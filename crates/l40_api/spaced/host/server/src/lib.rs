@@ -48,6 +48,7 @@ use pplx_space_spaced_guest_protocol::{
 use pplx_space_spaced_protocol::proto::bridge_host::meta_server::{
     Meta as BridgeHostMeta, MetaServer as BridgeHostMetaServer,
 };
+use pplx_space_spaced_protocol::proto::bridge_host::volume_slots_server::VolumeSlotsServer as BridgeHostVolumeSlotsServer;
 use pplx_space_spaced_protocol::proto::bridge_host::{
     ActivityState as BridgeHostActivityState,
     RequestActiveForRequest as BridgeHostRequestActiveForRequest,
@@ -109,6 +110,7 @@ mod process;
 mod protocol;
 mod run;
 mod ssh_grant;
+mod volume_slots;
 mod volumes;
 
 pub use pplx_space_execution_spec::guest_image::QualifiedGuestAgent;
@@ -282,6 +284,7 @@ struct SpacedHostServiceInner {
     filesystem_admission: pplx_space_common_grpc::QueuedSlots,
     guest_readiness: GuestReadinessCoordinator,
     guest_signal_rate: std::sync::Mutex<GuestSignalRateState>,
+    slot_questions: volume_slots::SlotQuestions,
     #[cfg(any(test, feature = "test-support"))]
     host_peer_authorization: SpacedHostPeerAuthorization,
     host_peer_authorizer: UdsPeerAuthorizer,

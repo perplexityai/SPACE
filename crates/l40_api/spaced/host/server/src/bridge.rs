@@ -974,6 +974,7 @@ impl SpacedHostService {
                 ),
                 guest_readiness: GuestReadinessCoordinator::new(),
                 guest_signal_rate: std::sync::Mutex::new(GuestSignalRateState::default()),
+                slot_questions: Default::default(),
                 #[cfg(any(test, feature = "test-support"))]
                 host_peer_authorization: config.host_peer_authorization,
                 host_peer_authorizer: UdsPeerAuthorizer::new(
@@ -1188,6 +1189,11 @@ impl SpacedHostService {
                     .layer(pplx_space_grpc_server::grpc_trace_layer())
                     .add_service(
                         BridgeHostMetaServer::new(self.clone())
+                            .max_decoding_message_size(GUEST_BRIDGE_MAX_MESSAGE_SIZE)
+                            .max_encoding_message_size(GUEST_BRIDGE_MAX_MESSAGE_SIZE),
+                    )
+                    .add_service(
+                        BridgeHostVolumeSlotsServer::new(self.clone())
                             .max_decoding_message_size(GUEST_BRIDGE_MAX_MESSAGE_SIZE)
                             .max_encoding_message_size(GUEST_BRIDGE_MAX_MESSAGE_SIZE),
                     )

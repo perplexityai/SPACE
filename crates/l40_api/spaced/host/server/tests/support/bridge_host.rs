@@ -2,12 +2,19 @@ use pplx_space_net_common::proto::{
     EgressDefaultAction as NetworkPolicyAction, NetworkPolicyV1 as NetworkPolicyProto,
     NetworkPolicyVersion,
 };
+use pplx_space_spaced_guest_protocol::proto::volumes::{
+    GetVolumeSlotRequest, GetVolumeSlotResponse, VolumeSlotContent,
+};
 use pplx_space_spaced_host_server::{
     BridgeGuestConnector, SpacedHostPeerAuthorization, SpacedHostService, SpacedHostServiceConfig,
 };
 use pplx_space_spaced_protocol::proto::bridge_host::meta_client::MetaClient as BridgeHostClient;
+use pplx_space_spaced_protocol::proto::bridge_host::volume_slots_client::VolumeSlotsClient as BridgeHostVolumeSlotsClient;
 use pplx_space_spaced_protocol::proto::host_control::host_control_server::{
     HostControl, HostControlServer,
+};
+use pplx_space_spaced_protocol::proto::host_control::volume_slots_server::{
+    VolumeSlots as HostControlVolumeSlots, VolumeSlotsServer as HostControlVolumeSlotsServer,
 };
 use pplx_space_spaced_protocol::proto::host_control::{
     Accepted as HostControlAccepted, ActiveForAccepted as HostControlActiveForAccepted,
@@ -129,15 +136,89 @@ impl HostControl for MockHostControl {
     }
 }
 
-pub(crate) async fn connect_bridge_host(
-    socket_path: std::path::PathBuf,
-) -> BridgeHostClient<tonic::transport::Channel> {
+/// What the host-control side of the fixture answers a slot question with.
+#[derive(Clone)]
+pub(crate) enum SlotAnswer {
+    Content(Option<VolumeSlotContent>),
+    Fails(Status),
+    /// The question is held until its caller drops it.
+    Never,
+}
+
+/// The slot questions that reached the host-control side of the fixture.
+pub(crate) struct HostControlSlots {
+    answer: std::sync::Mutex<SlotAnswer>,
+    asked: std::sync::Mutex<Vec<u32>>,
+    dropped_unanswered: tokio::sync::Semaphore,
+}
+
+impl HostControlSlots {
+    pub(crate) fn answer_with(&self, answer: SlotAnswer) {
+        *self.answer.lock().unwrap() = answer;
+    }
+
+    /// The slot of each question, in the order they came.
+    pub(crate) fn asked(&self) -> Vec<u32> {
+        self.asked.lock().unwrap().clone()
+    }
+
+    pub(crate) async fn wait_for_questions(&self, count: usize) {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while self.asked.lock().unwrap().len() < count {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("host control did not get {count} slot questions"));
+    }
+
+    /// Waits until one more held question was dropped by its caller.
+    pub(crate) async fn wait_for_a_dropped_question(&self) {
+        tokio::time::timeout(Duration::from_secs(2), self.dropped_unanswered.acquire())
+            .await
+            .expect("the call to host control is dropped")
+            .expect("semaphore open")
+            .forget();
+    }
+}
+
+struct HeldQuestion(std::sync::Arc<HostControlSlots>);
+
+impl Drop for HeldQuestion {
+    fn drop(&mut self) {
+        self.0.dropped_unanswered.add_permits(1);
+    }
+}
+
+struct MockVolumeSlots(std::sync::Arc<HostControlSlots>);
+
+#[tonic::async_trait]
+impl HostControlVolumeSlots for MockVolumeSlots {
+    async fn get(
+        &self,
+        request: Request<GetVolumeSlotRequest>,
+    ) -> Result<Response<GetVolumeSlotResponse>, Status> {
+        let answer = self.0.answer.lock().unwrap().clone();
+        let held = matches!(answer, SlotAnswer::Never).then(|| HeldQuestion(self.0.clone()));
+        self.0.asked.lock().unwrap().push(request.into_inner().slot);
+        match answer {
+            SlotAnswer::Content(content) => Ok(Response::new(GetVolumeSlotResponse { content })),
+            SlotAnswer::Fails(status) => Err(status),
+            SlotAnswer::Never => {
+                let _held = held;
+                std::future::pending().await
+            }
+        }
+    }
+}
+
+async fn connect_bridge_host_channel(socket_path: std::path::PathBuf) -> tonic::transport::Channel {
     tokio::time::timeout(Duration::from_secs(2), async {
         loop {
             match pplx_space_spaced_client::connect_uds_channel("spaced bridge host", &socket_path)
                 .await
             {
-                Ok(channel) => return BridgeHostClient::new(channel),
+                Ok(channel) => return channel,
                 Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
             }
         }
@@ -146,9 +227,22 @@ pub(crate) async fn connect_bridge_host(
     .unwrap_or_else(|_| panic!("timed out connecting to {}", socket_path.display()))
 }
 
+pub(crate) async fn connect_bridge_host(
+    socket_path: std::path::PathBuf,
+) -> BridgeHostClient<tonic::transport::Channel> {
+    BridgeHostClient::new(connect_bridge_host_channel(socket_path).await)
+}
+
+pub(crate) async fn connect_bridge_host_volume_slots(
+    socket_path: std::path::PathBuf,
+) -> BridgeHostVolumeSlotsClient<tonic::transport::Channel> {
+    BridgeHostVolumeSlotsClient::new(connect_bridge_host_channel(socket_path).await)
+}
+
 pub(crate) struct BridgeHostFixture {
     _directory: tempfile::TempDir,
     pub(crate) calls: std::sync::Arc<std::sync::Mutex<Vec<HostControlCall>>>,
+    pub(crate) slots: std::sync::Arc<HostControlSlots>,
     pub(crate) bridge_host_socket_path: std::path::PathBuf,
     host_control_task: tokio::task::JoinHandle<()>,
     shutdown: CancellationToken,
@@ -189,9 +283,16 @@ impl BridgeHostFixture {
             fail,
             calls: calls.clone(),
         };
+        let slots = std::sync::Arc::new(HostControlSlots {
+            answer: std::sync::Mutex::new(SlotAnswer::Content(None)),
+            asked: Default::default(),
+            dropped_unanswered: tokio::sync::Semaphore::new(0),
+        });
+        let mock_slots = MockVolumeSlots(slots.clone());
         let host_control_task = tokio::spawn(async move {
             let _ = tonic::transport::Server::builder()
                 .add_service(HostControlServer::new(mock))
+                .add_service(HostControlVolumeSlotsServer::new(mock_slots))
                 .serve_with_incoming(UnixListenerStream::new(host_control_listener))
                 .await;
         });
@@ -219,11 +320,24 @@ impl BridgeHostFixture {
         Self {
             _directory: temp_dir,
             calls,
+            slots,
             bridge_host_socket_path,
             host_control_task,
             shutdown,
             service_task,
         }
+    }
+
+    /// Ends the host-control side: its socket file stays and nothing listens.
+    pub(crate) async fn stop_host_control(&self) {
+        self.host_control_task.abort();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !self.host_control_task.is_finished() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("host control stopped");
     }
 
     pub(crate) async fn stop(mut self) {

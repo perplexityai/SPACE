@@ -18,5 +18,7 @@ mod filesystem;
 mod meta;
 #[path = "it/process.rs"]
 mod process;
+#[path = "it/volume_slots.rs"]
+mod volume_slots;
 #[path = "it/volumes.rs"]
 mod volumes;
