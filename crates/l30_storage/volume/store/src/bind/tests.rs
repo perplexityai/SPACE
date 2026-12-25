@@ -1873,15 +1873,17 @@ fn broken_by_the_writes(code: &str) -> Vec<String> {
 /// Every `UPDATE` of `code` that names a table: the words between `UPDATE`
 /// and `SET`, and the text after `SET`. A table is written in letters,
 /// digits, spaces and `_ . " \ *` only, so the `UPDATE` of a lock and a word
-/// of the Rust code give nothing.
+/// of the Rust code give nothing. Words that name `volumes` are kept whatever
+/// else they hold, so a comment before the name does not hide a write.
 fn updates(code: &str) -> Vec<(&str, &str)> {
     code.split("update ")
         .skip(1)
         .filter_map(|after| after.split_once(" set "))
         .filter(|(table, _)| {
-            table
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || " _.\"\\*".contains(c))
+            names_volumes(table)
+                || table
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || " _.\"\\*".contains(c))
         })
         .collect()
 }
@@ -1899,12 +1901,17 @@ fn names_volumes(table: &str) -> bool {
     })
 }
 
-/// `text` without what stands in parentheses.
+/// `text` without what stands in parentheses or in single quotes. A
+/// parenthesis inside quotes opens and closes nothing.
 fn outside_parentheses(text: &str) -> String {
     let mut depth = 0_usize;
+    let mut quoted = false;
     let mut outside = String::new();
     for c in text.chars() {
         match c {
+            // A quote written twice inside quotes closes and opens again.
+            '\'' => quoted = !quoted,
+            _ if quoted => {}
             '(' => depth += 1,
             ')' => depth = depth.saturating_sub(1),
             _ if depth == 0 => outside.push(c),
@@ -1917,10 +1924,11 @@ fn outside_parentheses(text: &str) -> String {
 /// The statements of the bind verbs keep the rule of
 /// [`broken_by_the_writes`]. The examples show that the rule tells a
 /// statement that keeps it from one that breaks it. The second example names
-/// no state in its `WHERE`, and it sets the owner. The next two let every
-/// row pass with an `OR`: one right after the state, one after a later
-/// term. The next three write a volume in a form that the rule does not
-/// read, and the statement of another table is not a write of a volume.
+/// no state in its `WHERE`, and it sets the owner. Then come filters that let
+/// every row pass with an `OR`: right after the state, after a later term,
+/// and after a quoted parenthesis. Then come writes of a volume in a form
+/// that the rule does not read, one of them with a comment before the name.
+/// The statement of another table is not a write of a volume.
 #[test]
 fn every_write_of_a_volume_names_the_state_it_starts_from() {
     let kept = "\"update volumes set formatted_at = now() where id = $1 and bind_state = $2\"";
@@ -1942,6 +1950,10 @@ fn every_write_of_a_volume_names_the_state_it_starts_from() {
             "id = $1 and bind_state = $2 and node_asked_at is null or true",
             "an `or` beside the state",
         ),
+        (
+            "id = $1 and bind_state = $2 and failure_reason = '(' or true",
+            "an `or` beside the state",
+        ),
     ] {
         let statement = format!("formatted_at = now() where {filter}");
         assert_eq!(
@@ -1949,7 +1961,12 @@ fn every_write_of_a_volume_names_the_state_it_starts_from() {
             [format!("{broken}: {statement}")]
         );
     }
-    for table in ["only volumes", "public.volumes", "\\\"volumes\\\""] {
+    for table in [
+        "only volumes",
+        "public.volumes",
+        "\\\"volumes\\\"",
+        "/* x */ volumes",
+    ] {
         assert_eq!(
             broken_by_the_writes(&format!(
                 "\"update {table} set user_id = $2 where id = $1\""
