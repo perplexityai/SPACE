@@ -1420,7 +1420,7 @@ async fn an_attach_sends_the_serve_counter_it_is_given() {
     })
     .await;
     let request = AttachVolumeRequest {
-        serve_counter: 7,
+        serve_counter: (1 << 32) + 7,
         ..attach_request()
     };
     client
@@ -1430,7 +1430,7 @@ async fn an_attach_sends_the_serve_counter_it_is_given() {
 
     let bodies = bodies.lock().unwrap();
     // Field 13 as a varint is the byte 13 * 8, then the value. It comes last.
-    assert!(bodies[0].ends_with(&[13 << 3, 7]));
+    assert!(bodies[0].ends_with(&[13 << 3, 0x87, 0x80, 0x80, 0x80, 0x10]));
     // The five bytes before a gRPC message are its frame.
     let sent = AttachVolumeRequest::decode(&bodies[0][5..]).expect("a request");
     assert_eq!(sent, request);
@@ -1656,4 +1656,13 @@ fn a_layer_list_that_is_present_adds_only_field_12() {
         ..attach_request()
     };
     assert_eq!(empty.encode_to_vec().len(), without.len() + 2);
+}
+
+#[test]
+fn a_layer_size_above_32_bits_passes_decode_and_encode() {
+    // VolumeLayer.size_bytes is field 3, a varint. The value is (1 << 32) + 7,
+    // which a field of 32 bits cuts to 7.
+    let wire = [3 << 3, 0x87, 0x80, 0x80, 0x80, 0x10];
+    let layer = VolumeLayer::decode(&wire[..]).expect("a layer");
+    assert_eq!(layer.encode_to_vec(), wire);
 }
