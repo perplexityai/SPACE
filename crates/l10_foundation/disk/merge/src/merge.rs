@@ -234,6 +234,9 @@ pub enum Error {
 /// The volume that the [`Error::OtherVolume`] of a take-up names must take the
 /// job up to end it.
 ///
+/// A job file that cannot be read is removed, and no merged file is. For a
+/// file of version 1 the job file is the only file removed.
+///
 /// With `moved`, which says that the caller's record marks the volume as moved,
 /// it is refused with [`Error::DropAfterMove`] and no file changes.
 pub fn discard(directory: &Path, moved: bool) -> Result<Discarded, Error> {
@@ -246,6 +249,10 @@ pub fn discard(directory: &Path, moved: bool) -> Result<Discarded, Error> {
             found.state = State::Dropping;
             job::write(directory, &found)?;
             Ok(Discarded::Dropping)
+        }
+        Err(Error::UnknownVersion { version: 1 }) => {
+            job::remove_job_file_only(directory)?;
+            Ok(Discarded::Removed)
         }
         Err(Error::BrokenJob { .. } | Error::UnknownVersion { .. }) => {
             job::remove(directory)?;

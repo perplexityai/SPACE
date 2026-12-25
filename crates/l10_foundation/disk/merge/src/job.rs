@@ -14,7 +14,9 @@ use crate::merge::Error;
 /// Name of the job's file in the volume's directory.
 pub const JOB_FILE: &str = "merge-job.json";
 const TEMPORARY_FILE: &str = "merge-job.json.tmp";
-const VERSION: u64 = 1;
+/// The version of the job file's format. Every change of the format raises it,
+/// so that another build says that it does not know the version.
+const VERSION: u64 = 2;
 
 /// The name of a merged layer's file in the volume's directory.
 pub fn merged_file_name(merged: Uuid) -> String {
@@ -72,13 +74,7 @@ pub(crate) struct Job {
     pub(crate) tries: u32,
     /// Set once the layer was offered to a seal, and never unset. A seal can
     /// have taken it, so the merged file is not removed with the job.
-    /// A file without the field reads as offered, which removes less.
-    #[serde(default = "offered_if_absent")]
     pub(crate) offered: bool,
-}
-
-fn offered_if_absent() -> bool {
-    true
 }
 
 impl Job {
@@ -213,6 +209,11 @@ pub(crate) fn remove(directory: &Path) -> Result<(), Error> {
     remove_if_there(&directory.join(TEMPORARY_FILE))
         .and_then(|()| remove_if_there(&directory.join(JOB_FILE)))
         .map_err(io_error("remove the job file"))
+}
+
+/// Removes the job file and no other file.
+pub(crate) fn remove_job_file_only(directory: &Path) -> Result<(), Error> {
+    remove_if_there(&directory.join(JOB_FILE)).map_err(io_error("remove the job file"))
 }
 
 /// Removes what a dropped job left of its merged layer. No list names the
