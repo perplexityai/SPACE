@@ -335,6 +335,16 @@ pub(super) fn check_alignment(offset: u64, len: usize) -> Result<()> {
     Ok(())
 }
 
+/// Not in the ported source: an open refuses a virtual size that no IO can reach the end
+/// of.
+pub(super) fn ensure_whole_sectors(virtual_size: u64) -> Result<()> {
+    ensure!(
+        virtual_size.is_multiple_of(ALIGNMENT),
+        "the virtual size {virtual_size} is not a multiple of {ALIGNMENT} bytes"
+    );
+    Ok(())
+}
+
 pub(super) async fn verify_ht(
     file: &Arc<dyn VirtualFile>,
     is_trailer: bool,
@@ -390,6 +400,7 @@ async fn load_readonly_layer_metadata(file: Arc<dyn VirtualFile>) -> Result<Read
     let file_size = file.size().await?;
     verify_ht(&file, false, file_size).await?;
     let trailer = verify_ht(&file, true, file_size).await?;
+    ensure_whole_sectors(trailer.virtual_size.get())?;
     Ok(ReadOnlyLayerMetadata::new(&trailer))
 }
 

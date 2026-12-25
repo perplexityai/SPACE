@@ -91,6 +91,15 @@ impl Upper {
         LSMTFile::open(self.data.clone(), Some(self.index.clone()), None, lowers).await
     }
 
+    /// Makes the data file `len` bytes long, for records that name bytes of it.
+    pub(super) fn set_data_len(&self, len: u64) {
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .open(self.data_path())
+            .unwrap();
+        file.set_len(len).unwrap();
+    }
+
     /// Writes `records` to the index file, after its header.
     pub(super) fn write_records(&self, records: &[SegmentMapping]) {
         let file = fs::OpenOptions::new()
@@ -427,6 +436,7 @@ async fn open_loads_the_records_of_the_index_file_with_the_tag_of_the_upper_laye
             SegmentMapping::new(64, 16, 16, false, 0),
             SegmentMapping::new(128, 4, NO_PHYSICAL_OFFSET, true, 3),
         ]);
+        upper.set_data_len(32 * 512);
 
         let file = upper.open(vec![]).await.unwrap();
         assert_eq!(
@@ -488,6 +498,7 @@ async fn open_loads_the_records_of_the_index_file_with_the_tag_of_the_upper_laye
 async fn open_cuts_a_torn_record_from_the_end_of_the_index_file() {
     let upper = Upper::created(RwLayout::LogStructured, MIB).await;
     upper.write_records(&[SegmentMapping::new(8, 8, 8, false, 0)]);
+    upper.set_data_len(16 * 512);
     let file = fs::OpenOptions::new()
         .write(true)
         .open(upper.index_path())
@@ -613,6 +624,7 @@ async fn open_refuses_a_record_that_the_index_refuses() {
 async fn open_takes_255_lower_layers_and_refuses_256() {
     let upper = Upper::created(RwLayout::LogStructured, MIB).await;
     upper.write_records(&[SegmentMapping::new(8, 8, 8, false, 0)]);
+    upper.set_data_len(16 * 512);
     let lower: Arc<dyn VirtualFile> = Arc::new(CountingFile::default());
 
     assert_eq!(MAX_STACK_LAYERS, 255);

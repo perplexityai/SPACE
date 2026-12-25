@@ -22,6 +22,8 @@ mod port_local_offload;
 #[cfg(target_os = "linux")]
 mod port_readonly;
 #[cfg(target_os = "linux")]
+mod port_readwrite_dropped;
+#[cfg(target_os = "linux")]
 mod port_readwrite_open;
 #[cfg(target_os = "linux")]
 mod port_readwrite_read;

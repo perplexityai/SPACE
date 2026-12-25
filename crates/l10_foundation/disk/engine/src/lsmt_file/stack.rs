@@ -227,13 +227,14 @@ pub async fn stack_files(
     stacked.set_prealloc_chunk_size(upper_layer.get_prealloc_chunk_size());
     let mut uuids = lower_layers.uuids.clone();
     uuids.push(upper_layer.uuids.first().copied().unwrap_or_else(Uuid::nil));
-    stacked.uuids = uuids;
+    stacked.set_uuids(uuids)?;
     Ok(stacked)
 }
 
 pub async fn open_file_index(file: Arc<dyn VirtualFile>) -> Result<ReadOnlyIndex> {
     let file_size = file.size().await?;
     let trailer = verify_ht(&file, true, file_size).await?;
+    ensure_whole_sectors(trailer.virtual_size.get())?;
     let mappings =
         load_sealed_layer_index(&file, trailer.index_offset.get(), trailer.index_size.get())
             .await?;

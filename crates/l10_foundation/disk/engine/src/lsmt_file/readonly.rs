@@ -41,6 +41,7 @@ impl LSMTReadOnlyFile {
         verify_ht(&file, false, file_size).await?;
 
         let trailer = verify_ht(&file, true, file_size).await?;
+        ensure_whole_sectors(trailer.virtual_size.get())?;
 
         let mappings =
             load_sealed_layer_index(&file, trailer.index_offset.get(), trailer.index_size.get())

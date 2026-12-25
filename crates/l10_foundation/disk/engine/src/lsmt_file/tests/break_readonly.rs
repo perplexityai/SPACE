@@ -825,8 +825,7 @@ async fn break_21_open_files_ro_loads_at_most_32_layers_at_one_time() {
 // The size of a layer and the settings (cases 06, 08)
 // ---------------------------------------------------------------------------
 
-/// Holds what the code does at this head for a virtual size that is not a multiple of 512.
-/// It is not a statement that this is right.
+/// Holds that a virtual size that is not a multiple of 512 is refused.
 #[tokio::test]
 async fn break_06_a_virtual_size_that_is_not_a_multiple_of_512() {
     let dir = TempDir::new().unwrap();
@@ -837,23 +836,8 @@ async fn break_06_a_virtual_size_that_is_not_a_multiple_of_512() {
         Uuid::now_v7(),
         None,
     );
-    let ro = open_file_ro(file_of(&dir, "odd", &bytes)).await.unwrap();
-    assert_eq!(ro.size().await.unwrap(), 1000);
-    // Two sectors, counted whole.
-    assert_eq!(ro.data_stat().valid_data_size, 1024);
-
-    // `read_at` cuts the length to the size, and the cut length is refused.
-    let err = refused(ro.read_at(0, BLOCK).await);
-    assert_message(
-        &err,
-        "IO must be aligned to 512 bytes (offset: 0, len: 1000)",
-    );
-
-    // `read_at_into` gives the 1000 bytes and does not write after them.
-    let mut dst = vec![0xFF; BLOCK];
-    assert_eq!(ro.read_at_into(0, &mut dst).await.unwrap(), 1000);
-    assert_eq!(dst[..1000], [5; 1000]);
-    assert_eq!(dst[1000..], [0xFF; BLOCK - 1000]);
+    let err = refused(open_file_ro(file_of(&dir, "odd", &bytes)).await);
+    assert_message(&err, "the virtual size 1000 is not a multiple of 512 bytes");
 }
 
 /// Holds what the code does at this head: the read-only file has no top for `max_io_size`.

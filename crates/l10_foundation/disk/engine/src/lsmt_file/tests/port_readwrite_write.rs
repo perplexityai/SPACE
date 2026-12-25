@@ -1029,12 +1029,6 @@ async fn a_read_ends_at_the_virtual_size() {
         assert!(file.read_at(0, 0).await.unwrap().is_empty());
         assert!(file.read_at(1, 0).await.unwrap().is_empty());
     }
-
-    // The same at a virtual size that is no multiple of 512.
-    let upper = Upper::created(RwLayout::LogStructured, 4196).await;
-    let file = upper.open(vec![]).await.unwrap();
-    assert!(file.read_at(4196, 512).await.unwrap().is_empty());
-    assert!(file.read_at(4197, 512).await.unwrap().is_empty());
 }
 
 #[tokio::test]
