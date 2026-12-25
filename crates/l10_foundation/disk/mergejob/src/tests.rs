@@ -10,6 +10,7 @@ use pplx_space_disk_merge::{
 };
 use pplx_space_metrics_emit::test_capture::{CounterCaptureGuard, capture_counters_guard};
 use pplx_space_observability::test_capture::ensure_scoped_capture_safe;
+use tokio::sync::Notify;
 use tokio::time::sleep;
 use tracing_subscriber::fmt::MakeWriter;
 use uuid::Uuid;
@@ -877,6 +878,61 @@ async fn an_answer_that_comes_after_its_stay_ended_is_not_written() {
     assert_eq!(world.times(one, Call::Register).len(), 2);
     assert!(process.offer(one, 1).is_some());
     process.stop().await;
+}
+
+/// Waits for another thread, for 10 seconds at most.
+fn wait_for(done: impl Fn() -> bool) {
+    for _ in 0..10_000 {
+        if done() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    panic!("the driver did not get there");
+}
+
+// The driver runs on its own thread, so that this one can hold the lock of the
+// lists, as a caller does while it ends a serving.
+#[test]
+fn an_answer_is_not_written_while_the_caller_holds_the_list_lock() {
+    let world = World::new();
+    let one = volume(1);
+    world.serve(one, 70);
+    world.set(one, Call::Register, Mode::Held);
+    let stop = Arc::new(Notify::new());
+    let driver = std::thread::spawn({
+        let (world, stop) = (Arc::clone(&world), Arc::clone(&stop));
+        move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let process = world.start();
+                stop.notified().await;
+                process.stop().await;
+            });
+        }
+    });
+    wait_for(|| !world.times(one, Call::Register).is_empty());
+    let job = world.job_path(one);
+    let lists = world.hold_lists();
+    let before = fs::read_to_string(&job).unwrap();
+    let (reached, passes) = (world.reached(), world.passes());
+
+    world.release();
+    // The driver asks for the lock, at the latest once it has written.
+    wait_for(|| world.reached() > reached);
+    let while_held = fs::read_to_string(&job).unwrap();
+    lists.end(one);
+    drop(lists);
+    wait_for(|| world.passes() > passes);
+    let after = fs::read_to_string(&job).unwrap();
+    stop.notify_one();
+    driver.join().unwrap();
+
+    assert_eq!(while_held, before, "written under the caller's lock");
+    assert_eq!(after, before, "written after the serving ended");
 }
 
 // In the tests below the flag is set and the serving stays in the list.

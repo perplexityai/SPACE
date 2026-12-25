@@ -6,7 +6,7 @@
 
 `ServedLists` says which volumes are served. For each it gives the directory, the list of layers, the fence number, whether the record marks the volume as moved, an `epoch`, a number that grows each time the volume is served anew, and an `ended` flag, one for each serving, that the caller sets when the serving ends. Its `changes` channel says when any of that changed. The caller also fills the merge's `Helper`, `Registry`, `Uploader` and `LayerIds`, and hands over one `HelperGate`.
 
-`with_served` calls back under the lock that guards the volume's list, and the driver takes its own lock inside that call. So a caller may hold its list lock while it calls a method of `Driver`. It takes no other order of the two.
+`with_served` calls back under the lock that guards the volume's list, and the driver takes its own lock inside that call. So a caller may hold its list lock while it calls a method of `Driver`. The driver puts the result of an act back inside that call too, so a serving cannot end between the check of its flag and the write. It takes no other order of the two.
 
 `Helper::build` and `Uploader::upload` must end their work when their future is dropped. The driver drops an act at its time limit, at a volume that moved, at a volume that left and at one that is served anew. A volume served anew is taken up again, and its alarm counts start again.
 

@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::num::NonZeroUsize;
+use std::path::PathBuf;
 use std::pin::pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -16,7 +17,7 @@ use pplx_space_disk_merge::{
     UploadRequest, Uploader, merged_file_name,
 };
 use tempfile::TempDir;
-use tokio::sync::watch;
+use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use uuid::Uuid;
@@ -47,9 +48,20 @@ pub(crate) enum Mode {
     Refuse,
     /// The call panics.
     Panic,
+    /// The call answers once the test releases it.
+    Held,
     /// The serving ends and the next one starts, in the same directory and
     /// with no change sent, and then the call answers. Once.
     EndsTheStay,
+}
+
+/// The caller's lock of the lists, held by a test.
+pub(crate) struct Lists<'a>(MutexGuard<'a, BTreeMap<Uuid, Vol>>);
+
+impl Lists<'_> {
+    pub(crate) fn end(&self, volume: Uuid) {
+        self.0[&volume].ended.store(true, Ordering::Release);
+    }
 }
 
 struct Vol {
@@ -98,6 +110,9 @@ pub(crate) struct World {
     changes: watch::Sender<u64>,
     next_id: AtomicU64,
     passes: AtomicU64,
+    /// How often a driver asked for the lock of the lists.
+    reached: AtomicU64,
+    released: Semaphore,
     jump: Mutex<Option<Jump>>,
 }
 
@@ -182,6 +197,8 @@ impl World {
             changes: watch::Sender::new(0),
             next_id: AtomicU64::new(1_000),
             passes: AtomicU64::new(0),
+            reached: AtomicU64::new(0),
+            released: Semaphore::new(0),
             jump: Mutex::default(),
         })
     }
@@ -348,6 +365,23 @@ impl World {
         }
     }
 
+    pub(crate) fn hold_lists(&self) -> Lists<'_> {
+        Lists(self.lists())
+    }
+
+    pub(crate) fn reached(&self) -> u64 {
+        self.reached.load(Ordering::SeqCst)
+    }
+
+    /// Lets one held call answer.
+    pub(crate) fn release(&self) {
+        self.released.add_permits(1);
+    }
+
+    pub(crate) fn job_path(&self, volume: Uuid) -> PathBuf {
+        self.lists()[&volume].directory.path().join(JOB_FILE)
+    }
+
     /// How often a driver looked over the served volumes.
     pub(crate) fn passes(&self) -> u64 {
         self.passes.load(Ordering::Relaxed)
@@ -507,6 +541,10 @@ impl World {
             self.lists().get_mut(&volume).unwrap().next_stay();
             return Mode::Answer;
         }
+        if mode == Mode::Held {
+            self.released.acquire().await.unwrap().forget();
+            return Mode::Answer;
+        }
         if mode == Mode::Hang {
             let _hung = Hung {
                 world: self,
@@ -521,11 +559,13 @@ impl World {
 
 impl ServedLists for World {
     fn volumes(&self) -> Vec<Uuid> {
+        self.reached.fetch_add(1, Ordering::SeqCst);
         self.passes.fetch_add(1, Ordering::Relaxed);
         self.lists().keys().copied().collect()
     }
 
     fn with_served(&self, volume: Uuid, f: &mut dyn FnMut(Served<'_>)) {
+        self.reached.fetch_add(1, Ordering::SeqCst);
         if let Some(found) = self.lists().get(&volume) {
             f(Served {
                 directory: found.directory.path(),

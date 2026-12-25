@@ -689,15 +689,9 @@ where
         let mut state = self.state();
         match ended {
             Ok((task, ended)) => {
-                if let Some(volume) = state.get_mut(&ended.volume)
-                    && volume.flight.as_ref().is_some_and(|f| f.task == task)
-                {
-                    volume.flight = None;
-                    // The next serving reads the job as it is.
-                    if !volume.has_ended() {
-                        Self::commit(ended, volume);
-                    }
-                }
+                drop(state);
+                self.put_back(task, ended);
+                state = self.state();
             }
             // A panic of an act. A stopped act has no flight left.
             Err(error) => {
@@ -716,6 +710,34 @@ where
             if volume.blocked == Blocked::Gate {
                 volume.due = Some(Instant::now());
             }
+        }
+    }
+
+    /// Writes the result of an act into its job, if its serving still lasts.
+    ///
+    /// The check and the write are under the lock that guards the volume's
+    /// list, taken before the driver's own as in `pass`, so the serving
+    /// cannot end between the two.
+    fn put_back(&self, task: Id, ended: Ended) {
+        let id = ended.volume;
+        let is_of_the_act =
+            |volume: &&mut Volume| volume.flight.as_ref().is_some_and(|f| f.task == task);
+        let mut ended = Some(ended);
+        self.lists.with_served(id, &mut |served| {
+            let mut state = self.state();
+            if let Some(volume) = state.get_mut(&id).filter(is_of_the_act)
+                && volume.epoch == served.epoch
+                && !volume.has_ended()
+                && let Some(ended) = ended.take()
+            {
+                volume.flight = None;
+                Self::commit(ended, volume);
+            }
+        });
+        // Not written: the volume left or its serving is over. The next
+        // serving reads the job as it is.
+        if let Some(volume) = self.state().get_mut(&id).filter(is_of_the_act) {
+            volume.flight = None;
         }
     }
 
