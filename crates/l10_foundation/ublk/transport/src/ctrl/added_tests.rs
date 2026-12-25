@@ -2019,3 +2019,23 @@ async fn start_user_recovery_takes_a_refusal_after_eintr_at_the_deadline_as_the_
         assert_eq!(commands, 2);
     }
 }
+
+#[tokio::test]
+async fn start_dev_is_lost_when_the_command_sent_again_after_eintr_is_not_sent() {
+    let mut ctrl = ctrl_of(7, [Reply::completes(-libc::EINTR), ebadf()]);
+    let error = ctrl.start_dev().await.unwrap_err();
+    let text = "start_dev ctrl cmd: the outcome is unknown";
+    assert_lost(&error, CtrlOp::StartDev, text);
+    assert_eq!(ctrl.port.sent().len(), 2);
+    assert_not_started(&ctrl.update_size(8).await.unwrap_err());
+}
+
+#[tokio::test]
+async fn end_user_recovery_is_lost_when_the_command_sent_again_after_eintr_is_not_sent() {
+    let mut ctrl = ctrl_of(7, [Reply::completes(-libc::EINTR), ebadf()]);
+    let error = ctrl.end_user_recovery().await.unwrap_err();
+    let text = "end_user_recovery ctrl cmd: the outcome is unknown";
+    assert_lost(&error, CtrlOp::EndUserRecovery, text);
+    assert_eq!(ctrl.port.sent().len(), 2);
+    assert_not_started(&ctrl.update_size(8).await.unwrap_err());
+}

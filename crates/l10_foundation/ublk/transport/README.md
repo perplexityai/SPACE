@@ -126,15 +126,14 @@ Test names are module paths in this crate.
    `PortError::NotSent`), one whose outcome is unknown, so that the state of
    the device in the kernel is unknown (`Lost`, from
    `PortError::CompletionLost`, from `start_user_recovery` on an `EINTR` at or
-   after its deadline, and from `del_dev` and `start_user_recovery` when a
-   command that follows an `EINTR` of the same call is not sent), and one that
-   the kernel completed with an error (`Request`). `Submit` and `Request` keep
-   the cause and its errno. No command is sent again after a `Lost`. A `Lost`
-   confirms nothing: `del_dev` keeps the device id, and `start_dev` and
-   `end_user_recovery` do not count as succeeded. `start_dev` and
-   `end_user_recovery` still give `Submit` when a command that follows an
-   `EINTR` is not sent. After an `add_dev` with an id that the kernel chose,
-   the handle does not know the device (item 25). `WaitForDevError` tells an
+   after its deadline, and from `del_dev`, `start_dev`, `end_user_recovery` and
+   `start_user_recovery` when a command that follows an `EINTR` of the same call
+   is not sent), and one that the kernel completed with an error (`Request`).
+   `Submit` and `Request` keep the cause and its errno. No command is sent again
+   after a `Lost`. A `Lost` confirms nothing: `del_dev` keeps the device id, and
+   `start_dev` and `end_user_recovery` do not count as succeeded. After an
+   `add_dev` with an id that the kernel chose, the handle does not know the
+   device (item 25). `WaitForDevError` tells an
    open that a later try does not change (`Open`) from a node that did not
    appear (`NotAccessible`).
    Tests: `ctrl::added_tests::get_features_tells_a_command_that_was_not_sent_from_one_the_kernel_refused`,
@@ -143,6 +142,8 @@ Test names are module paths in this crate.
    `ctrl::added_tests::a_lost_completion_confirms_nothing`,
    `ctrl::added_tests::a_lost_completion_names_its_command_and_the_port_keeps_the_payload`,
    `ctrl::added_tests::del_dev_is_lost_when_the_command_sent_again_after_eintr_is_not_sent`,
+   `ctrl::added_tests::start_dev_is_lost_when_the_command_sent_again_after_eintr_is_not_sent`,
+   `ctrl::added_tests::end_user_recovery_is_lost_when_the_command_sent_again_after_eintr_is_not_sent`,
    `ctrl::added_tests::start_user_recovery_is_lost_when_a_command_after_eintr_is_not_sent`
    and `wait::added_tests::an_error_that_a_later_try_does_not_change_ends_the_wait_with_its_cause`.
 9. The text for a node that did not appear has no device id before the path,

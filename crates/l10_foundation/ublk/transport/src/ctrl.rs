@@ -419,6 +419,7 @@ impl<P: CtrlPort> UVMUblkCtrl<P> {
             queue_id: u16::MAX,
             ..Default::default()
         };
+        let mut interrupted = false;
         loop {
             let (res, _) = Self::send(
                 &self.port,
@@ -427,11 +428,20 @@ impl<P: CtrlPort> UVMUblkCtrl<P> {
                 Box::new(()),
             )
             .await
-            .map_err(|error| CtrlOp::StartDev.failed(error))?;
+            .map_err(|error| {
+                // A command before this one may have acted.
+                if interrupted {
+                    CtrlError::Lost {
+                        op: CtrlOp::StartDev,
+                    }
+                } else {
+                    CtrlOp::StartDev.failed(error)
+                }
+            })?;
             match res {
                 0 => break,
                 // if encounter EINTR, just retry
-                errno if errno == -libc::EINTR => continue,
+                errno if errno == -libc::EINTR => interrupted = true,
                 errno => return Err(CtrlOp::StartDev.refused(errno)),
             }
         }
@@ -579,6 +589,7 @@ impl<P: CtrlPort> UVMUblkCtrl<P> {
             queue_id: u16::MAX,
             ..Default::default()
         };
+        let mut interrupted = false;
         loop {
             let (res, _) = Self::send(
                 &self.port,
@@ -587,10 +598,19 @@ impl<P: CtrlPort> UVMUblkCtrl<P> {
                 Box::new(()),
             )
             .await
-            .map_err(|error| CtrlOp::EndUserRecovery.failed(error))?;
+            .map_err(|error| {
+                // A command before this one may have acted.
+                if interrupted {
+                    CtrlError::Lost {
+                        op: CtrlOp::EndUserRecovery,
+                    }
+                } else {
+                    CtrlOp::EndUserRecovery.failed(error)
+                }
+            })?;
             match res {
                 0 => break,
-                errno if errno == -libc::EINTR => continue,
+                errno if errno == -libc::EINTR => interrupted = true,
                 errno => return Err(CtrlOp::EndUserRecovery.refused(errno)),
             }
         }
