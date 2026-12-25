@@ -13,13 +13,14 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use std::error::Error;
 use std::fs;
+use std::future::Future;
 use std::io;
 use std::mem::size_of;
 use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, watch};
 use tokio::time::timeout;
 use zerocopy::little_endian::U64;
 use zerocopy::{FromBytes, IntoBytes};
@@ -1267,4 +1268,87 @@ fn a_runtime_that_is_shut_down_in_an_undo_leaves_the_mark() {
         let later = marked(&w.upper, w.data_len, w.index_len);
         timeout(LIMIT, later).await.expect("a later call hangs");
     });
+}
+
+/// How long a call is watched that must not end.
+const WATCHED: Duration = Duration::from_millis(500);
+
+/// A file that can say that a write of it still runs on the pool, as a `LocalFile` does
+/// whose writer was cut off. It counts the reads and the looks at its size.
+struct Unsettled {
+    inner: Arc<LocalFile>,
+    busy: watch::Sender<bool>,
+    looks: AtomicUsize,
+}
+
+impl Unsettled {
+    fn new(inner: &Arc<LocalFile>) -> Arc<Self> {
+        Arc::new(Self {
+            inner: inner.clone(),
+            busy: watch::Sender::new(false),
+            looks: AtomicUsize::new(0),
+        })
+    }
+
+    fn set_busy(&self, busy: bool) {
+        self.busy.send_replace(busy);
+    }
+
+    fn looks(&self) -> usize {
+        self.looks.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl VirtualFile for Unsettled {
+    async fn read_at(&self, offset: u64, len: usize) -> Result<Bytes> {
+        self.looks.fetch_add(1, Ordering::SeqCst);
+        self.inner.read_at(offset, len).await
+    }
+
+    async fn write_at(&self, offset: u64, data: &[u8]) -> Result<usize> {
+        self.inner.write_at(offset, data).await
+    }
+
+    async fn size(&self) -> Result<u64> {
+        self.looks.fetch_add(1, Ordering::SeqCst);
+        self.inner.size().await
+    }
+
+    async fn truncate(&self, size: u64) -> Result<()> {
+        self.inner.truncate(size).await
+    }
+
+    async fn sync(&self) -> Result<()> {
+        self.inner.sync().await
+    }
+
+    async fn wait_for_pool_writes(&self) {
+        self.busy.subscribe().wait_for(|busy| !*busy).await.unwrap();
+        self.inner.wait_for_pool_writes().await;
+    }
+}
+
+async fn still_runs<F: Future + Unpin>(call: &mut F) -> bool {
+    timeout(WATCHED, call).await.is_err()
+}
+
+#[tokio::test]
+async fn an_undo_changes_nothing_while_a_write_of_the_data_file_runs() {
+    let w = sealed().await;
+    let data = Unsettled::new(&w.upper.data);
+    data.set_busy(true);
+    let before = both(&w.upper);
+    let index = Some(w.upper.index.clone() as Arc<dyn VirtualFile>);
+    let mut call = pin!(undo_unfinished_seal(
+        data.clone(),
+        index,
+        w.data_len,
+        w.index_len
+    ));
+    assert!(still_runs(&mut call).await, "it did not wait");
+    assert_eq!(data.looks(), 1, "more than the header was read");
+    assert!(both(&w.upper) == before, "a file was changed");
+    data.set_busy(false);
+    assert!(call.await.unwrap());
 }

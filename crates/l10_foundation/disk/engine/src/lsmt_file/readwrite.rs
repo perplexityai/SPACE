@@ -454,7 +454,6 @@ pub async fn undo_unfinished_seal(
         index_file.is_some() == index_len.is_some(),
         "undo_unfinished_seal refused: an index file and its recorded length go together"
     );
-    data_file.wait_for_pool_writes().await;
     let header = undo_header(&data_file, "data").await?;
     // A write or a seal that was dropped still runs in its task, and the last step of a
     // seal can cut the file: it ends before anything here is read.
