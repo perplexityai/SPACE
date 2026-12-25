@@ -439,14 +439,11 @@ export function holdGroup(hold: Pick<NodeHold, 'reason' | 'lifecycle' | 'counted
 
 // `:force-upload-local-snapshots` lists the suspended sandboxes pinned to the
 // node that have no durable snapshot and no upload in flight. A hold has one
-// reason, so a `volume_bound` row can be such a sandbox too: its lifecycle,
-// placement and facts say it.
+// reason, so the reason does not say whether a row is such a sandbox: its
+// lifecycle, placement and facts do.
 const snapshotOnlyHere = (hold: Pick<NodeHold, 'lifecycle' | 'placement' | 'facts'>) =>
   hold.lifecycle === 'suspended' && (hold.placement === 'target' || hold.placement === 'both')
   && !hold.facts.durable_snapshot && !hold.facts.upload_in_flight;
-
-const uploadListsRow = (hold: NodeHold) =>
-  hold.reason === 'local_only_snapshot' || (hold.reason === 'volume_bound' && snapshotOnlyHere(hold));
 
 export interface HoldGroup {
   key: HoldGroupKey;
@@ -523,7 +520,7 @@ function summarizeKinds(rows: NodeHold[], nowMs: number): HoldKind[] {
 export function groupHolds(holds: NodeHold[], stage: DrainStage, nowMs: number): HoldGroup[] {
   return HOLD_GROUPS.map(({ key, title }) => ({ key, title, rows: holds.filter((h) => holdGroup(h, stage) === key) }))
     .filter((group) => group.rows.length > 0)
-    .map((group) => ({ ...group, open: group.key === 'needs_you', kinds: summarizeKinds(group.rows, nowMs), offersUpload: group.rows.some(uploadListsRow) }));
+    .map((group) => ({ ...group, open: group.key === 'needs_you', kinds: summarizeKinds(group.rows, nowMs), offersUpload: group.rows.some(snapshotOnlyHere) }));
 }
 
 // ------------------------------------------------------------- hold sentences
