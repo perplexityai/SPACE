@@ -952,6 +952,10 @@ fn record_fresh_route_error(
     let failure = RouteFailure::from(error);
     tracing::warn!(
         snapshot_id = %candidate.snapshot_id,
+        storage_location_id = candidate
+            .storage_location
+            .as_ref()
+            .map(|location| tracing::field::display(location.id)),
         reason = failure.metric_reason(),
         "snapshot storage route is not eligible; leaving unclaimed"
     );
