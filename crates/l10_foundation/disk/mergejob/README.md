@@ -22,7 +22,9 @@ A volume that comes back with a new directory leaves the job file, the merged fi
 
 `Driver::run` takes up each volume, with the moved flag, and then repeats decide, act and commit. Volumes are asked fullest list first. Acts of different volumes run side by side. Run one `run` per `Driver`.
 
-Seals stay with the caller: `ready_merge` gives the offer, and the caller answers `adopted`, `refused` or `not_taken`. `list_cut`, `drop_job` and `moved` pass the merge's calls through. So after a move, a `drop_job`, or a `list_cut` that takes a layer of the run, is refused with the merge's `DropAfterMove`.
+Seals stay with the caller: `ready_merge` gives the offer, and the caller answers `adopted`, `refused` or `not_taken`. `list_cut`, `drop_job` and `moved` pass the merge's calls through.
+
+When the store answers that a volume moved, the caller calls `Driver::moved`, before any `refused`. After a move, `refused`, `drop_job` and a `list_cut` that takes a layer of the run are refused with the merge's `DropAfterMove`, and a detach takes that error as done. `not_taken` is refused with `NotTakenAfterMove`, and `adopted` answers and writes nothing. A call about a volume that the driver has not taken up yet answers `NotTakenUp`, moved or not.
 
 | Case | Asked again |
 |---|---|

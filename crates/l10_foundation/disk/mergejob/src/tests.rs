@@ -1108,3 +1108,38 @@ async fn a_drop_of_a_moved_volume_is_refused_and_changes_no_file() {
     assert!(world.times(one, Call::Clear).is_empty());
     process.stop().await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn after_a_move_each_seal_answer_and_cut_is_answered_as_the_merge_says() {
+    let world = World::new();
+    let one = volume(1);
+    let process = stored(&world, one).await;
+    let offer = process.driver.ready_merge(one, 0).unwrap().unwrap();
+    let merged = offer.merged;
+    let other = world
+        .ids(one)
+        .into_iter()
+        .find(|id| !offer.run.contains(id))
+        .unwrap();
+    let files = world.files(one);
+    process.moved(one, 0).unwrap();
+
+    let refused = |error: &str| Err(format!("Merge({error})"));
+    assert_eq!(process.refused(one, 0, merged), refused("DropAfterMove"));
+    assert_eq!(
+        process.not_taken(one, 0, merged),
+        refused("NotTakenAfterMove")
+    );
+    assert_eq!(process.drop_job(one, 0), refused("DropAfterMove"));
+    assert_eq!(
+        process.list_cut(one, 0, &offer.run),
+        refused("DropAfterMove")
+    );
+    assert_eq!(process.list_cut(one, 0, &[other]), Ok(()));
+    assert_eq!(process.adopted(one, 0, merged), Ok(()));
+    assert_eq!(process.adopted(one, 0, merged), Ok(()));
+    sleep(TWO_HOURS).await;
+    assert_eq!(world.files(one), files);
+    assert!(world.times(one, Call::Clear).is_empty());
+    process.stop().await;
+}
