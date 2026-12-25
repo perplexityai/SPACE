@@ -139,6 +139,74 @@ fn s3_backend_rejects_bucket_root_during_preflight() {
     assert!(matches!(err, DeletePrefixError::InvalidUri));
 }
 
+/// The directory of one snapshot attempt in bucket `b`. 0x2e is the shard
+/// of `sandbox-1`.
+#[cfg(feature = "s3")]
+const INSIDE_THE_SNAPSHOT_TREE: &str =
+    "s3://b/clusters/c/suspend_snapshots/2e/sandbox-1/snap-1?region=us-east-1";
+
+/// An attempt that was written before the shard.
+#[cfg(feature = "s3")]
+const INSIDE_THE_SNAPSHOT_TREE_WITHOUT_A_SHARD: &str =
+    "s3://b/clusters/c/suspend_snapshots/sandbox-1/snap-1?region=us-east-1";
+
+/// The delete removes every object under the prefix. A prefix in the
+/// authorized bucket that is not the directory of one snapshot attempt,
+/// or below it, is refused before any S3 call, at the claim and at the
+/// delete alike.
+#[tokio::test(flavor = "current_thread")]
+#[cfg(feature = "s3")]
+async fn s3_backend_rejects_a_prefix_outside_the_snapshot_tree_without_s3_io() {
+    let backend = s3_backend_with_panic_client(Some("b"));
+    for key_prefix in [
+        "clusters/c",
+        "clusters/c/suspend_snapshots",
+        "clusters/c/suspend_snapshots/2e",
+        // Every attempt of one sandbox.
+        "clusters/c/suspend_snapshots/2e/sandbox-1",
+        "clusters/c/suspend_snapshots/sandbox-1",
+        // A shard that is not the shard of the sandbox.
+        "clusters/c/suspend_snapshots/2f/sandbox-1/snap-1",
+        "clusters/c/suspend_snapshots_old/2e/sandbox-1/snap-1",
+        "clusters/c/volumes",
+        "clusters/c/volumes/org-1/31/volume-1/layers",
+        "clusters/c/templates/seed",
+    ] {
+        let connection_string = format!("s3://b/{key_prefix}?region=us-east-1");
+        assert!(
+            backend.validate_route(&connection_string).is_err(),
+            "the claim must be refused for {key_prefix:?}"
+        );
+        let refusal = backend.delete_prefix(&connection_string).await;
+        assert!(
+            refusal.is_err(),
+            "the delete must be refused for {key_prefix:?}"
+        );
+    }
+    backend.validate_route(INSIDE_THE_SNAPSHOT_TREE).unwrap();
+    backend
+        .validate_route(INSIDE_THE_SNAPSHOT_TREE_WITHOUT_A_SHARD)
+        .unwrap();
+}
+
+#[test]
+#[cfg(feature = "s3")]
+fn s3_backend_names_the_prefix_it_refused_outside_the_snapshot_tree() {
+    let backend = s3_backend_with_panic_client(Some("b"));
+    let err = backend
+        .validate_route("s3://b/clusters/c/volumes/org-1?region=us-east-1")
+        .unwrap_err();
+    assert!(matches!(
+        &err,
+        DeletePrefixError::OutsideSnapshotTree { key_prefix }
+            if key_prefix == "clusters/c/volumes/org-1"
+    ));
+    assert_eq!(
+        err.to_string(),
+        "storage key prefix \"clusters/c/volumes/org-1\" is outside the snapshot tree"
+    );
+}
+
 // S3Client fake that returns a fixed set of keys then an empty
 // listing, so the success-mapping path can be exercised end to end.
 #[cfg(feature = "s3")]
@@ -177,7 +245,7 @@ async fn s3_backend_maps_deleted_and_already_gone() {
         Some("b".to_string()),
     );
     let outcome = deleted
-        .delete_prefix("s3://b/p?region=us-east-1")
+        .delete_prefix(INSIDE_THE_SNAPSHOT_TREE)
         .await
         .unwrap();
     assert_eq!(outcome, DeletePrefixOutcome::Deleted { count: 2 });
@@ -186,9 +254,6 @@ async fn s3_backend_maps_deleted_and_already_gone() {
         S3StorageBackend::new(Arc::new(CannedS3Client { keys: vec![] })),
         Some("b".to_string()),
     );
-    let outcome = empty
-        .delete_prefix("s3://b/p?region=us-east-1")
-        .await
-        .unwrap();
+    let outcome = empty.delete_prefix(INSIDE_THE_SNAPSHOT_TREE).await.unwrap();
     assert_eq!(outcome, DeletePrefixOutcome::AlreadyGone);
 }

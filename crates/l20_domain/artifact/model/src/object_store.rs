@@ -471,6 +471,69 @@ pub fn snapshot_attempt_key_prefix(
     }
 }
 
+/// Says whether `key_prefix` is the directory of one suspend-snapshot attempt,
+/// or a directory below one.
+///
+/// The segments after the last `suspend_snapshots` segment decide it. They
+/// must start in one of two ways:
+///
+/// - `<shard>/<sandbox_id>/<snapshot_id>`, the layout that
+///   [`snapshot_attempt_key_prefix`] writes. A first segment of two hex
+///   digits is always read as a shard, and it must be the shard that
+///   [`snapshot_shard`] gives for the sandbox.
+/// - `<sandbox_id>/<snapshot_id>`, the layout of an attempt that was written
+///   before the shard.
+///
+/// More segments may follow: the copy of a fork lives below the attempt it
+/// was copied from. Every other prefix is outside: one with no
+/// `suspend_snapshots` segment, the tree itself, one shard of it, and the
+/// directory of one sandbox in either layout, which holds every attempt of
+/// that sandbox. Empty segments do not count, and the identifiers are not
+/// parsed.
+///
+/// A cleanup that deletes every object under a stored prefix asks this first.
+/// A stored prefix that is wrong then cannot reach the snapshots of another
+/// attempt, or an object of another kind that lives in the same bucket.
+///
+/// # Examples
+///
+/// ```rust
+/// # use pplx_space_artifact_model::*;
+/// let attempt = snapshot_attempt_key_prefix("clusters/c", "abc123", "snap-1");
+/// assert!(is_inside_snapshot_tree(&attempt));
+/// assert!(is_inside_snapshot_tree("clusters/c/suspend_snapshots/abc123/snap-1"));
+/// // The directory of the sandbox holds all of its attempts.
+/// let sandbox = attempt.strip_suffix("/snap-1").unwrap();
+/// assert!(!is_inside_snapshot_tree(sandbox));
+/// assert!(!is_inside_snapshot_tree("clusters/c/suspend_snapshots/abc123"));
+/// assert!(!is_inside_snapshot_tree("clusters/c/suspend_snapshots"));
+/// assert!(!is_inside_snapshot_tree("clusters/c/templates/seed"));
+/// ```
+pub fn is_inside_snapshot_tree(key_prefix: &str) -> bool {
+    let segments: Vec<_> = key_prefix
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+        .collect();
+    let Some(marker) = segments
+        .iter()
+        .rposition(|segment| *segment == SUSPEND_SNAPSHOT_KEY_SEGMENT)
+    else {
+        return false;
+    };
+    match segments.get(marker + 1..) {
+        Some([shard, sandbox_id, _snapshot_id, ..]) if is_shard_segment(shard) => {
+            *shard == format!("{:02x}", snapshot_shard(sandbox_id))
+        }
+        Some([sandbox_id, _snapshot_id, ..]) => !is_shard_segment(sandbox_id),
+        _ => false,
+    }
+}
+
+/// Says whether `segment` has the form of a shard directory: two hex digits.
+fn is_shard_segment(segment: &str) -> bool {
+    segment.len() == 2 && segment.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
 /// Borrowed components of an artifact key produced by
 /// [`snapshot_object_key`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

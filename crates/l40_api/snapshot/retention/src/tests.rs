@@ -250,6 +250,7 @@ enum FakeErr {
     InvalidUri,
     Backend(String),
     OutOfScope,
+    OutsideSnapshotTree,
 }
 
 /// Fake backend registered under the `s3` scheme. Maps a connection
@@ -304,6 +305,11 @@ impl StorageBackend for FakeBackend {
                 backend: "s3",
                 container: "other-bucket".into(),
             }),
+            Some(Err(FakeErr::OutsideSnapshotTree)) => {
+                Err(DeletePrefixError::OutsideSnapshotTree {
+                    key_prefix: "clusters/test-cluster/volumes".into(),
+                })
+            }
             _ => Ok(()),
         }
     }
@@ -331,6 +337,11 @@ impl StorageBackend for FakeBackend {
                 backend: "s3",
                 container: "other-bucket".into(),
             }),
+            Some(Err(FakeErr::OutsideSnapshotTree)) => {
+                Err(DeletePrefixError::OutsideSnapshotTree {
+                    key_prefix: "clusters/test-cluster/volumes".into(),
+                })
+            }
             None => Ok(DeletePrefixOutcome::Deleted { count: 1 }),
         };
         Box::pin(async move {
@@ -350,12 +361,14 @@ fn registry_with(fake: Arc<FakeBackend>) -> StorageBackendRegistry {
 
 const TEST_BUCKET: &str = "example-snapshots";
 
+/// The URI of one snapshot attempt, in the shard of its sandbox.
 fn fixture_uri(snap: &str) -> String {
-    format!(
-        "s3://{TEST_BUCKET}\
-         /clusters/test-cluster/suspend_snapshots/aa/sandbox-{snap}/snap-{snap}\
-         ?region=us-east-1"
-    )
+    let attempt = pplx_space_artifact_model::snapshot_attempt_key_prefix(
+        "clusters/test-cluster",
+        &format!("sandbox-{snap}"),
+        &format!("snap-{snap}"),
+    );
+    format!("s3://{TEST_BUCKET}/{attempt}?region=us-east-1")
 }
 
 fn candidate(uri: &str, has_encrypted_fields: bool) -> PruneCandidate {
@@ -1085,6 +1098,62 @@ async fn t10_out_of_scope_candidate_skipped() {
     let report = r.tick().await;
     assert_eq!(report.bucket_out_of_scope, 1);
     assert!(sink.prune_calls().is_empty());
+}
+
+/// A route that the backend refuses as outside the snapshot tree is
+/// counted under its own name and is never claimed: a claim cannot be
+/// undone, and the bytes under such a prefix must stay.
+#[tokio::test(flavor = "current_thread")]
+async fn t10b_candidate_outside_the_snapshot_tree_is_skipped_before_claim() {
+    let sink = FakeSink::new();
+    let backend = FakeBackend::new();
+    let c = candidate(&fixture_uri("1"), false);
+    backend.set_error(candidate_route(&c), FakeErr::OutsideSnapshotTree);
+    sink.set_candidates(vec![c]);
+    let mut r = Reconciler::new(config(10), sink.clone(), registry_with(backend.clone()));
+
+    let capture = pplx_space_metrics_emit::test_capture::capture_counters_guard();
+    let report = r.tick().await;
+    let counters = capture.finish();
+
+    assert_eq!(report.outside_snapshot_tree, 1);
+    assert_eq!(report.bucket_out_of_scope, 0);
+    assert_eq!(report.backend_errors, 0);
+    assert!(sink.claim_calls().is_empty());
+    assert!(backend.calls().is_empty());
+    assert!(sink.prune_calls().is_empty());
+    assert!(counters.iter().any(|counter| {
+        counter.name == "snapshot_retention_sweeper.failed"
+            && counter
+                .tags
+                .iter()
+                .any(|tag| tag == "reason:outside_snapshot_tree")
+    }));
+}
+
+/// A row that was claimed before the route was refused stays parked: the
+/// refusal is not a transient backend error and the row is not finalized.
+#[tokio::test(flavor = "current_thread")]
+async fn t10c_claimed_row_outside_the_snapshot_tree_stays_parked() {
+    let sink = FakeSink::new();
+    let backend = FakeBackend::new();
+    let c = claimed_candidate(&fixture_uri("1"));
+    backend.set_error(candidate_route(&c), FakeErr::OutsideSnapshotTree);
+    sink.set_claimed(vec![c]);
+    let mut r = Reconciler::new(config(10), sink.clone(), registry_with(backend.clone()));
+
+    let capture = pplx_space_metrics_emit::test_capture::capture_counters_guard();
+    let report = r.tick().await;
+    let counters = capture.finish();
+
+    assert_eq!(report.outside_snapshot_tree, 1);
+    assert_eq!(report.backend_errors, 0);
+    assert_eq!(report.pruned, 0);
+    assert!(sink.prune_calls().is_empty());
+    assert!(counters.iter().any(|counter| {
+        counter.name == "snapshot_retention_sweeper.failed"
+            && counter.tags.iter().any(|tag| tag == "reason:parked_claim")
+    }));
 }
 
 #[tokio::test(flavor = "current_thread")]
