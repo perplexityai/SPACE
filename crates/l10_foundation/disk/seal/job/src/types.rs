@@ -140,9 +140,9 @@ impl From<PointName> for String {
 /// sandbox or the name, each new point gets a number higher than every one given
 /// before, in the order the calls are made. A repeat of a call gives the number
 /// it gave the first time. A name that [`note`](crate::note) refused as changed
-/// or not newest is given again with a new, higher number, if it is still
-/// wanted. After [`Error::Full`](crate::Error::Full) a repeat or a new number
-/// are both right.
+/// is given again with a new, higher number, and one refused as not newest with
+/// the newest layer and a new, higher number, if it is still wanted. After
+/// [`Error::Full`](crate::Error::Full) a repeat or a new number are both right.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct PointOrder(u64);

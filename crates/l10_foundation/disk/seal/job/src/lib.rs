@@ -32,11 +32,11 @@
 //! only with a new, higher one. After [`Error::Full`] nothing was kept, so a
 //! repeat or a new order are both right.
 //!
-//! [`InputError::PointRemoved`] is the answer for a name whose removal is owed,
-//! or that was dropped and not yet acknowledged. Neither it nor
-//! [`InputError::PointNotKnown`] means that the name was kept, and neither call
-//! wrote anything: the caller may repeat it without the name to have its layers
-//! taken in.
+//! [`InputError::PointRemoved`] is the answer for a name whose removal is owed
+//! at its order or a higher one, or that was dropped and not yet acknowledged.
+//! Neither it nor [`InputError::PointNotKnown`] means that the name was kept,
+//! and neither call wrote anything: the caller may repeat it without the name
+//! to have its layers taken in.
 //!
 //! Two limits follow from keeping one number:
 //!

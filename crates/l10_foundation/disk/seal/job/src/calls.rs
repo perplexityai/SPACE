@@ -53,14 +53,14 @@ fn save(dir: &JobDir, input: &VolumeInput<'_>, job: Job) -> Result<(), Error> {
 /// A name is waiting for a sandbox and a layer: the same three with the same
 /// order are not queued twice, and giving them again is accepted even after
 /// newer layers. With another order that is above the highest one taken, the
-/// call fails with [`InputError::PointChanged`]. Any other order that is not above the highest
-/// one taken adds nothing and fails: with [`InputError::PointRemoved`] when the
-/// removal of the name is owed, or the name is dropped and not yet acknowledged
-/// (the same sandbox, order and layer), and with
-/// [`InputError::PointNotKnown`] otherwise. That holds too for a name that this
-/// very call finds dropped. A refused call writes nothing, its layers
-/// included: the caller may repeat it without the name. The same name of
-/// another sandbox is another name.
+/// call fails with [`InputError::PointChanged`]. Any other order that is not
+/// above the highest one taken adds nothing and fails: with
+/// [`InputError::PointRemoved`] when a removal of the name at its order or a
+/// higher one is owed, or the name is dropped and not yet acknowledged (the
+/// same sandbox, order and layer), and with [`InputError::PointNotKnown`]
+/// otherwise. That holds too for a name that this very call finds dropped. A
+/// refused call writes nothing, its layers included: the caller may repeat it
+/// without the name. The same name of another sandbox is another name.
 ///
 /// [`Error::Full`] means that nothing was written: neither the name nor the new
 /// layers of this call. The next call that writes takes those layers in.
