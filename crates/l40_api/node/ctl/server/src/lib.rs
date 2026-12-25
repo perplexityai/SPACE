@@ -48,6 +48,7 @@ use tokio_util::sync::CancellationToken;
 use tonic::{Request, Response, Status};
 use tracing::Instrument as _;
 
+mod boot_id;
 mod cluster_reconcile_trigger;
 mod dirty_state;
 mod facets;
@@ -520,6 +521,9 @@ struct NodeCtlWorker {
     /// whose connection task runs on the test's runtime.
     node_manager: NodeManagerGrpcClient,
     orphan_inventory: Box<dyn OrphanInventoryObserver>,
+    /// The boot this node is in ([`boot_id::read`]), as each published status
+    /// carries it.
+    boot_id: Option<String>,
     /// What each published status says about S3-backed volumes comes from.
     volume_parts: Arc<dyn volume_ability_report::VolumePartSources>,
     runtime_provisioning: Arc<facets::Provisioning>,
@@ -803,6 +807,7 @@ pub async fn run(
         network_pool_status_reader,
         node_manager: node_manager.clone(),
         orphan_inventory: Box::new(orphan_inventory::Observer::default()),
+        boot_id: boot_id::read(&boot_id::KernelBootId),
         volume_parts: Arc::new(volume_ability_report::NodeProcessVolumeParts {
             calls: volume_ability_report::LocalVolumeCalls {
                 sandbox_manager: pplx_space_sbx_mgr_client::lazy(),
@@ -2096,6 +2101,7 @@ impl NodeCtlWorker {
                     sync_overrides: Vec::new(),
                     reads_twin_metadata,
                     serves_s3_volumes: Some(serves_s3_volumes),
+                    boot_id: self.boot_id.clone(),
                 };
             }
         };
@@ -2110,6 +2116,7 @@ impl NodeCtlWorker {
                     sync_overrides: Vec::new(),
                     reads_twin_metadata,
                     serves_s3_volumes: Some(serves_s3_volumes),
+                    boot_id: self.boot_id.clone(),
                 };
             }
         };
@@ -2120,6 +2127,7 @@ impl NodeCtlWorker {
             sync_overrides,
             reads_twin_metadata,
             serves_s3_volumes: Some(serves_s3_volumes),
+            boot_id: self.boot_id.clone(),
         }
     }
 

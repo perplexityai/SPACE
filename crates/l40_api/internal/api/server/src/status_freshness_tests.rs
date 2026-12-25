@@ -59,6 +59,7 @@ impl Node {
                 sync_overrides: Vec::new(),
                 reads_twin_metadata: None,
                 serves_s3_volumes: None,
+                boot_id: None,
             }),
             ..Default::default()
         }))

@@ -16,6 +16,7 @@ fn node_ctl(reconciliations: &[(&str, u64)]) -> NodeCtlStatus {
         sync_overrides: Vec::new(),
         reads_twin_metadata: None,
         serves_s3_volumes: None,
+        boot_id: None,
     }
 }
 

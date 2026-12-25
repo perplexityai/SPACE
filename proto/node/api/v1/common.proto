@@ -268,6 +268,11 @@ message NodeCtlStatus {
   // what the cluster stores; node-api's GetNodeInfo copy leaves it unset.
   // Absent or false means not able, including from nodes that predate it.
   optional bool serves_s3_volumes = 6;
+  // The boot this node is in: the kernel's boot id, a UUID in its 36
+  // character lower-case form. node-ctl reads it once when it starts and sends
+  // it in PublishNodeState; node-api's GetNodeInfo copy leaves it unset.
+  // Absent means not known, including from nodes that predate it.
+  optional string boot_id = 7;
 }
 
 // ── Template transfer messages ─────────────────────────────────────────────
