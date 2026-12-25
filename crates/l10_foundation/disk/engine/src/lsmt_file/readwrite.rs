@@ -345,7 +345,8 @@ impl Drop for SyncMark<'_> {
 }
 
 /// A refusal of [`undo_unfinished_seal`] that a second call does not change. Every other
-/// error of it is that of a call on a file, and the call can be made again.
+/// error of it is that of a call on a file. After most of them the call can be made again;
+/// after a failed sync a second call proves nothing, as the comment on that function says.
 fn undo_refusal(what: impl std::fmt::Display) -> FileError {
     FileError::msg(format!("undo_unfinished_seal refused: {what}"))
 }
@@ -372,6 +373,15 @@ async fn undo_header(file: &Arc<dyn VirtualFile>, name: &str) -> Result<HeaderTr
 ///
 /// Every wait and every check comes before the first change: a call that is refused, or
 /// that is dropped while it waits, leaves both files as they were.
+///
+/// Do not drop this call once it can have begun to change the data file, so do not put a
+/// time limit around it. The cut and the zero block can still run after the drop, and files
+/// opened anew do not wait for them. If it was dropped, call it again on the same file
+/// objects and let it end before the upper is opened for write.
+///
+/// A failed sync is not mended by a second call. That call can find nothing to change and
+/// answer `Ok(false)` while the change of the first one is not on the disk. Do not open the
+/// upper for write on that answer.
 pub async fn undo_unfinished_seal(
     data_file: Arc<dyn VirtualFile>,
     index_file: Option<Arc<dyn VirtualFile>>,
