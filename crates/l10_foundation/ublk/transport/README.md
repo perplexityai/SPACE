@@ -123,21 +123,27 @@ Test names are module paths in this crate.
    and `ctrl::added_tests::end_user_recovery_sends_the_process_id_and_retries_on_eintr`.
 8. Errors are typed, not `anyhow::Error`. `CtrlError` tells three cases apart:
    a command that did not reach the kernel (`Submit`, from
-   `PortError::NotSent`), one whose completion did not come back, so that the
-   state of the device in the kernel is unknown (`Lost`, from
-   `PortError::CompletionLost`, and from `start_user_recovery` on an `EINTR`
-   at or after its deadline), and one that the kernel completed with an
-   error (`Request`). `Submit` and `Request` keep the cause and its errno. No
-   command is sent again after a `Lost`. A `Lost` confirms nothing: `del_dev`
-   keeps the device id, and `start_dev` and `end_user_recovery` do not count
-   as succeeded. After an `add_dev` with an id that the kernel chose, the
-   handle does not know the device (item 25). `WaitForDevError`
-   tells an open that a later try does not change (`Open`) from a node that did
-   not appear (`NotAccessible`).
+   `PortError::NotSent`), one whose outcome is unknown, so that the state of
+   the device in the kernel is unknown (`Lost`, from
+   `PortError::CompletionLost`, from `start_user_recovery` on an `EINTR` at or
+   after its deadline, and from `del_dev` and `start_user_recovery` when a
+   command that follows an `EINTR` of the same call is not sent), and one that
+   the kernel completed with an error (`Request`). `Submit` and `Request` keep
+   the cause and its errno. No command is sent again after a `Lost`. A `Lost`
+   confirms nothing: `del_dev` keeps the device id, and `start_dev` and
+   `end_user_recovery` do not count as succeeded. `start_dev` and
+   `end_user_recovery` still give `Submit` when a command that follows an
+   `EINTR` is not sent. After an `add_dev` with an id that the kernel chose,
+   the handle does not know the device (item 25). `WaitForDevError` tells an
+   open that a later try does not change (`Open`) from a node that did not
+   appear (`NotAccessible`).
    Tests: `ctrl::added_tests::get_features_tells_a_command_that_was_not_sent_from_one_the_kernel_refused`,
    `ctrl::added_tests::a_lost_completion_is_lost_and_a_command_not_sent_is_submit`,
    `ctrl::added_tests::no_command_is_sent_again_after_a_lost_completion`,
-   `ctrl::added_tests::a_lost_completion_confirms_nothing`
+   `ctrl::added_tests::a_lost_completion_confirms_nothing`,
+   `ctrl::added_tests::a_lost_completion_names_its_command_and_the_port_keeps_the_payload`,
+   `ctrl::added_tests::del_dev_is_lost_when_the_command_sent_again_after_eintr_is_not_sent`,
+   `ctrl::added_tests::start_user_recovery_is_lost_when_a_command_after_eintr_is_not_sent`
    and `wait::added_tests::an_error_that_a_later_try_does_not_change_ends_the_wait_with_its_cause`.
 9. The text for a node that did not appear has no device id before the path,
    which holds the id.
@@ -191,30 +197,40 @@ Test names are module paths in this crate.
     sends again waits again or finds no device. If the number became free and
     another `add_dev` took it between the two commands, the second command
     deletes that new device. This crate cannot tell. No test covers that case.
+    After a `del_dev` that fails with `CtrlError::Lost`, the caller must not
+    call `stop_dev` or `del_dev` again on the handle, because the number may
+    by then belong to another device. The handle does not refuse the call.
     Tests: `ctrl::added_tests::del_dev_takes_enodev_after_eintr_as_a_device_that_is_deleted`,
     `ctrl::added_tests::del_dev_after_eintr_fails_with_any_errno_but_enodev`
     and `ctrl::added_tests::del_dev_fails_with_the_errno_of_any_other_result`.
 18. An `add_dev` that the kernel refuses leaves the handle with the device
-    info that it had, but with the device id `u32::MAX`, which is no id.
-    Upstream's handle keeps what the kernel wrote. A later `add_dev` of the
-    handle asks the kernel to choose the id, also when the builder had set one.
-    An `add_dev` that is not sent leaves the handle unchanged.
+    info that it had. Upstream's handle keeps what the kernel wrote. The device
+    id stays, and a started device stays started, if an earlier `add_dev` of
+    the handle succeeded and no `del_dev` since then may have deleted the
+    device. Else the device id is `u32::MAX`, which is no id, and a later
+    `add_dev` of the handle asks the kernel to choose the id, also when the
+    builder had set one. That includes a handle that was built with the id of
+    a device and only started or recovered it. An `add_dev` that is not sent
+    leaves the handle unchanged, as does one that is dropped or ends in `Lost`.
     Tests: `ctrl::added_tests::add_dev_that_the_kernel_refuses_leaves_the_handle_without_a_device_id`,
-    `ctrl::added_tests::an_add_dev_after_a_refused_one_asks_the_kernel_to_choose_the_id`
-    and `ctrl::added_tests::add_dev_that_is_not_sent_leaves_the_device_info`.
+    `ctrl::added_tests::an_add_dev_after_a_refused_one_asks_the_kernel_to_choose_the_id`,
+    `ctrl::added_tests::add_dev_that_is_not_sent_leaves_the_device_info`
+    and `ctrl::added_tests::a_second_add_dev_that_fails_keeps_the_device_of_the_handle`.
 19. A handle with no device id sends no command for a device: `del_dev`,
     `start_dev`, `stop_dev`, `set_params`, `get_params`, `get_dev_info`,
     `start_user_recovery`, `end_user_recovery` and `update_size` fail with
     `CtrlError::NoDevice`.
     Test: `ctrl::added_tests::a_handle_without_a_device_id_sends_no_device_command`.
-20. `update_size` fails with `CtrlError::NotStarted`, and sends nothing,
-    unless a `start_dev` or `end_user_recovery` of the handle succeeded, and
-    after it no `stop_dev` or `del_dev` of the handle succeeded and no
-    `add_dev` of the handle completed. A handle with no device id fails with
-    `CtrlError::NoDevice` before this check (item 19), as after an `add_dev`
-    that the kernel refused or a `del_dev` that succeeded (item 24). This check
-    is at the call: a future that was made before `stop_dev` still sends its
-    command. A delete is different (item 24).
+20. `update_size` fails with `CtrlError::NotStarted`, and sends nothing, unless
+    a `start_dev` or `end_user_recovery` of the handle succeeded, and after it
+    no `stop_dev` or `del_dev` of the handle succeeded and no `add_dev` of the
+    handle replaced or dropped the device id (item 18). A handle with no device
+    id fails with `CtrlError::NoDevice` before this check (item 19), as after a
+    refused `add_dev` that left no id (item 18) or a `del_dev` that succeeded
+    (item 24). This check is at the call: a future that was made before
+    `stop_dev` still sends its command. A `stop_dev` that is dropped or ends in
+    `Lost` leaves the device counted as started. A delete is different (item
+    24).
     Tests: `ctrl::added_tests::update_size_before_a_start_sends_nothing`,
     `ctrl::added_tests::update_size_is_sent_after_end_user_recovery`,
     `ctrl::added_tests::update_size_after_stop_dev_or_del_dev_sends_nothing`,
@@ -239,11 +255,14 @@ Test names are module paths in this crate.
     first one, which it sends for every `timeout`, also `Duration::ZERO`. The
     pause after `EBUSY` ends at the deadline; upstream pauses 20 ms also past
     it, and then sends the command once more. An `EINTR` at or after the
-    deadline fails with `CtrlError::Lost`; upstream sends the command again.
+    deadline fails with `CtrlError::Lost`, so a `timeout` of zero never retries
+    an `EINTR`; upstream sends the command again.
     Tests: `ctrl::added_tests::start_user_recovery_ends_its_pause_at_the_deadline_and_sends_no_more`,
     `ctrl::added_tests::start_user_recovery_fails_with_ebusy_when_the_timeout_is_over`,
-    `ctrl::added_tests::start_user_recovery_sends_nothing_after_eintr_at_the_deadline`
-    and `ctrl::added_tests::start_user_recovery_retries_eintr_with_no_pause_before_the_deadline`.
+    `ctrl::added_tests::start_user_recovery_sends_nothing_after_eintr_at_the_deadline`,
+    `ctrl::added_tests::start_user_recovery_retries_eintr_with_no_pause_before_the_deadline`,
+    `ctrl::added_tests::start_user_recovery_does_not_pause_after_ebusy_past_the_deadline`
+    and `ctrl::added_tests::start_user_recovery_takes_a_refusal_after_eintr_at_the_deadline_as_the_outcome`.
 24. After a `del_dev` that succeeded the handle holds no device id:
     `dev_info.dev_id` is `u32::MAX`, and the rest of `dev_info` stays. The
     number can be another device's from then on. A later device command of
@@ -256,27 +275,33 @@ Test names are module paths in this crate.
     A future of `update_size` that was made before a delete, and is first
     polled after `del_dev` sent its first command, sends nothing and fails
     with `CtrlError::NoDevice`, also after a later `add_dev` of the handle.
+    So does one that is made after a delete that was dropped after its first
+    poll or ended in `Lost`, until an `add_dev` succeeds, although the handle
+    still has its number.
     Each device of a handle has a flag, which `del_dev` sets before that
     command and which the future checks under the same lock that it holds
     while the port takes its command. A delete that the kernel refused, or
     that was not sent, restores the flag, unless an `EINTR` came first. A
-    delete that is dropped, or whose completion does not come back, leaves it
-    set, and so does a later delete that is refused.
+    delete that is dropped after its first poll, or that ends in `Lost`, leaves
+    it set, and so does a later delete that is refused.
     Tests: `ctrl::added_tests::a_del_dev_that_succeeds_leaves_the_handle_without_a_device_id`,
     `ctrl::added_tests::get_cdev_path_after_a_del_dev_that_succeeds_names_no_device`,
     `ctrl::added_tests::update_size_after_stop_dev_or_del_dev_sends_nothing`,
     `ctrl::added_tests::an_update_size_made_before_a_delete_sends_nothing_during_or_after_it`,
     `ctrl::added_tests::a_delete_that_the_kernel_did_not_act_on_lets_an_earlier_update_size_send`,
-    `ctrl::added_tests::a_delete_that_may_have_happened_keeps_an_earlier_update_size_unsent`
-    and `ctrl::added_tests::update_size_holds_the_delete_flag_while_the_port_takes_the_command`,
+    `ctrl::added_tests::a_delete_that_may_have_happened_keeps_an_earlier_update_size_unsent`,
+    `ctrl::added_tests::a_delete_waits_until_the_port_has_taken_a_resize`,
+    `ctrl::added_tests::a_new_device_of_the_handle_can_be_resized_after_a_delete`,
+    `ctrl::added_tests::a_delete_dropped_before_its_first_poll_changes_nothing`,
     and the two examples of `dev_info`.
 25. After a `Lost` the kernel may have acted. After an `add_dev` with an id that
     the kernel chose, nothing in this crate finds that device again. The way to
     find it belongs to the unit of work that adds the port on a real ring.
-    After a `start_user_recovery` that ends in `Lost` on an `EINTR`, the
-    recovery may or may not have begun.
+    After a `start_user_recovery` that ends in `Lost` on or after an `EINTR`,
+    the recovery may or may not have begun.
     Tests: `ctrl::added_tests::a_lost_completion_confirms_nothing` and
-    `ctrl::added_tests::start_user_recovery_sends_nothing_after_eintr_at_the_deadline`.
+    `ctrl::added_tests::start_user_recovery_sends_nothing_after_eintr_at_the_deadline`
+    (the other cases of `Lost`: item 8).
 
 ## Known behaviour, as upstream
 

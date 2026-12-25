@@ -158,11 +158,12 @@ pub(crate) struct ScriptedCtrlPort {
     /// The payloads of the commands whose completion was lost.
     lost: Mutex<Vec<Owned>>,
     freed: Arc<AtomicUsize>,
-    /// Runs inside each `submit`, with the command number.
+    /// Runs inside each `submit`, with the command number, before the port
+    /// records the command. Calls on two threads can be inside it at once.
     on_submit: Mutex<Option<SubmitHook>>,
 }
 
-type SubmitHook = Box<dyn Fn(u32) + Send>;
+type SubmitHook = Arc<dyn Fn(u32) + Send + Sync>;
 
 impl ScriptedCtrlPort {
     pub(crate) fn new(script: impl IntoIterator<Item = Reply>) -> Self {
@@ -184,8 +185,8 @@ impl ScriptedCtrlPort {
     }
 
     /// Makes `hook` run inside each `submit` from now on.
-    pub(crate) fn on_submit(&self, hook: impl Fn(u32) + Send + 'static) {
-        *self.on_submit.lock().unwrap() = Some(Box::new(hook));
+    pub(crate) fn on_submit(&self, hook: impl Fn(u32) + Send + Sync + 'static) {
+        *self.on_submit.lock().unwrap() = Some(Arc::new(hook));
     }
 
     /// The number of commands that the port holds.
@@ -273,7 +274,9 @@ impl CtrlPort for ScriptedCtrlPort {
         cmd: [u8; 80],
         payload: Box<T>,
     ) -> impl Future<Output = Result<(i32, Box<T>), PortError>> + Send {
-        if let Some(hook) = &*self.on_submit.lock().unwrap() {
+        // The hook runs with no lock of the port held.
+        let hook = self.on_submit.lock().unwrap().clone();
+        if let Some(hook) = hook {
             hook(op);
         }
         let header = Header::parse(&cmd);

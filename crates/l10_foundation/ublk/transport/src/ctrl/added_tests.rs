@@ -5,8 +5,9 @@
 use std::future::Future;
 use std::io;
 use std::pin::{Pin, pin};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::task::{Context, Poll, Waker};
+use std::thread;
 
 use super::scripted_port::{Header, Reply, ScriptedCtrlPort, Sent};
 use super::*;
@@ -114,6 +115,7 @@ fn the_handle_holds_the_builders_values_or_defaults_the_pid_and_the_cdev_path() 
     assert_eq!((info.owner_uid, info.owner_gid), (0, 0));
     assert_eq!((info.reserved1, info.reserved2), (0, 0));
     assert_eq!(set.get_cdev_path(), PathBuf::from("/dev/ublkc7"));
+    assert_eq!(set.dev_info().dev_id, 7);
 }
 
 #[test]
@@ -1663,7 +1665,8 @@ async fn no_command_is_sent_again_after_a_lost_completion() {
 
 #[tokio::test]
 async fn a_lost_completion_confirms_nothing() {
-    // A delete keeps the number, so the delete can be sent again.
+    // A delete keeps the number. The handle does not refuse a second delete,
+    // although a caller must not send one (see `del_dev`).
     let mut ctrl = ctrl_of(7, [lost(), Reply::completes(0)]);
     ctrl.del_dev().await.unwrap_err();
     assert_eq!(dev_info_fields(&ctrl.dev_info), built(7));
@@ -1773,14 +1776,246 @@ async fn a_delete_that_may_have_happened_keeps_an_earlier_update_size_unsent() {
     assert_eq!(ctrl.port.sent().len(), 2);
 }
 
+#[test]
+fn a_delete_waits_until_the_port_has_taken_a_resize() {
+    let mut ctrl = started([Reply::completes(0), Reply::completes(0)]);
+    let resize = ctrl.update_size(8);
+    let port = Arc::clone(&ctrl.port);
+    let (begin, begun) = mpsc::channel();
+    let (end, ended) = mpsc::channel();
+    let ended = Mutex::new(ended);
+    port.on_submit(move |op| {
+        if op == UPDATE_SIZE {
+            begin.send(()).unwrap();
+            // The delete can reach the port only if the resize lets it. The
+            // wait ends at once then, and after the time limit otherwise.
+            let _ = ended
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_millis(500));
+        }
+    });
+    let delete = thread::spawn(move || {
+        begun.recv().unwrap();
+        let mut context = Context::from_waker(Waker::noop());
+        let poll = pin!(ctrl.del_dev()).poll(&mut context);
+        assert!(matches!(poll, Poll::Ready(Ok(()))));
+        end.send(()).unwrap();
+    });
+    let mut context = Context::from_waker(Waker::noop());
+    let poll = pin!(resize).poll(&mut context);
+    assert!(matches!(poll, Poll::Ready(Ok(()))));
+    delete.join().unwrap();
+    let ops: Vec<_> = port.sent().iter().map(|sent| sent.op).collect();
+    assert_eq!(ops, [START_DEV, UPDATE_SIZE, DEL_DEV]);
+}
+
 #[tokio::test]
-async fn update_size_holds_the_delete_flag_while_the_port_takes_the_command() {
-    let ctrl = started([Reply::completes(0)]);
-    let flag = Arc::clone(&ctrl.deleting);
-    let held = Arc::new(AtomicBool::new(false));
-    let seen = Arc::clone(&held);
-    ctrl.port
-        .on_submit(move |_| seen.store(flag.try_lock().is_err(), Ordering::Relaxed));
+async fn del_dev_is_lost_when_the_command_sent_again_after_eintr_is_not_sent() {
+    let mut ctrl = ctrl_of(7, [Reply::completes(-libc::EINTR), ebadf()]);
+    let error = ctrl.del_dev().await.unwrap_err();
+    let text = "del_dev ctrl cmd: the outcome is unknown";
+    assert_lost(&error, CtrlOp::DelDev, text);
+    assert_eq!(ctrl.port.sent(), vec![bare(DEL_DEV, 7, 0); 2]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn start_user_recovery_is_lost_when_a_command_after_eintr_is_not_sent() {
+    let eintr = || Reply::completes(-libc::EINTR);
+    // Right after the EINTR, and after an EBUSY that followed it.
+    for script in [vec![eintr(), ebadf()], vec![eintr(), busy(), ebadf()]] {
+        let commands = script.len();
+        let mut ctrl = ctrl_of(7, script);
+        let timeout = Duration::from_secs(1);
+        let error = ctrl.start_user_recovery(timeout).await.unwrap_err();
+        assert_recovery_unknown(&error);
+        assert_eq!(ctrl.port.sent().len(), commands);
+    }
+
+    // With no EINTR before it, no command can have acted.
+    let mut ctrl = ctrl_of(7, [busy(), ebadf()]);
+    let timeout = Duration::from_secs(1);
+    let error = ctrl.start_user_recovery(timeout).await.unwrap_err();
+    let text = "send start_user_recovery ctrl cmd to ring";
+    assert_not_sent(&error, CtrlOp::StartUserRecovery, text);
+}
+
+#[tokio::test]
+async fn a_second_add_dev_that_fails_keeps_the_device_of_the_handle() {
+    let added = || Reply::writes(&dev_info_bytes(KERNEL_WROTE));
+    let mut other = KERNEL_WROTE;
+    other[5] = 9;
+    let refused = || Reply::writes(&dev_info_bytes(other)).and_completes(-libc::EEXIST);
+    let mut ctrl = ctrl_of(
+        u32::MAX,
+        [
+            added(),
+            Reply::completes(0),
+            refused(),
+            Reply::completes(0),
+            lost(),
+            Reply::completes(0).later(),
+            Reply::completes(0),
+            Reply::completes(0),
+        ],
+    );
+    ctrl.add_dev().await.unwrap();
+    ctrl.start_dev().await.unwrap();
+
+    let error = ctrl.add_dev().await.unwrap_err();
+    assert_refused(&error, CtrlOp::AddDev, libc::EEXIST, "add_dev ctrl request");
+    assert_eq!(dev_info_fields(&ctrl.dev_info), KERNEL_WROTE);
+    // The device stays started.
     ctrl.update_size(8).await.unwrap();
-    assert!(held.load(Ordering::Relaxed));
+
+    // One whose completion is lost, and one that is dropped.
+    ctrl.add_dev().await.unwrap_err();
+    {
+        let mut call = pin!(ctrl.add_dev());
+        let mut context = Context::from_waker(Waker::noop());
+        assert!(call.as_mut().poll(&mut context).is_pending());
+    }
+    assert_eq!(dev_info_fields(&ctrl.dev_info), KERNEL_WROTE);
+
+    ctrl.stop_dev().await.unwrap();
+    ctrl.del_dev().await.unwrap();
+    let sent = ctrl.port.sent();
+    assert_eq!((sent[6].op, sent[6].header.dev_id), (STOP_DEV, 5));
+    assert_eq!((sent[7].op, sent[7].header.dev_id), (DEL_DEV, 5));
+
+    // After a delete that may have happened, the number may not be the
+    // handle's any more: a refused add_dev drops it.
+    let mut ctrl = ctrl_of(u32::MAX, [added(), lost(), refused()]);
+    ctrl.add_dev().await.unwrap();
+    ctrl.del_dev().await.unwrap_err();
+    ctrl.add_dev().await.unwrap_err();
+    let error = ctrl.del_dev().await.unwrap_err();
+    assert_no_device(&error, CtrlOp::DelDev, "del_dev needs a device id");
+    assert_eq!(ctrl.port.sent().len(), 3);
+}
+
+#[tokio::test]
+async fn a_new_device_of_the_handle_can_be_resized_after_a_delete() {
+    // A delete that succeeded, and one whose completion is lost.
+    for (delete, deleted) in [(Reply::completes(0), true), (lost(), false)] {
+        let mut ctrl = started([
+            delete,
+            Reply::writes(&dev_info_bytes(KERNEL_WROTE)),
+            Reply::completes(0),
+            Reply::completes(0),
+        ]);
+        assert_eq!(ctrl.del_dev().await.is_ok(), deleted);
+        ctrl.add_dev().await.unwrap();
+        ctrl.start_dev().await.unwrap();
+        ctrl.update_size(8).await.unwrap();
+        assert_eq!(ctrl.port.sent()[4], bare(UPDATE_SIZE, 5, 8));
+    }
+}
+
+#[tokio::test]
+async fn a_delete_dropped_before_its_first_poll_changes_nothing() {
+    let mut ctrl = started([Reply::completes(0)]);
+    let resize = ctrl.update_size(8);
+    drop(ctrl.del_dev());
+    resize.await.unwrap();
+    assert_eq!(dev_info_fields(&ctrl.dev_info), built(7));
+    assert_eq!(ctrl.port.sent()[1], bare(UPDATE_SIZE, 7, 8));
+}
+
+/// With the test of `add_dev`, `del_dev`, `stop_dev` and `get_features`
+/// above, this covers each command.
+#[tokio::test]
+async fn a_lost_completion_names_its_command_and_the_port_keeps_the_payload() {
+    let kept = |ctrl: &UVMUblkCtrl<ScriptedCtrlPort>| {
+        assert_eq!((ctrl.port.lost(), ctrl.port.freed()), (1, 0));
+    };
+    let mut ctrl = ctrl_of(7, [lost()]);
+    let error = ctrl.start_dev().await.unwrap_err();
+    let text = "start_dev ctrl cmd: the outcome is unknown";
+    assert_lost(&error, CtrlOp::StartDev, text);
+    kept(&ctrl);
+    let mut ctrl = ctrl_of(7, [lost()]);
+    let error = ctrl.end_user_recovery().await.unwrap_err();
+    let text = "end_user_recovery ctrl cmd: the outcome is unknown";
+    assert_lost(&error, CtrlOp::EndUserRecovery, text);
+    kept(&ctrl);
+    let mut ctrl = ctrl_of(7, [lost()]);
+    let timeout = Duration::from_secs(1);
+    let error = ctrl.start_user_recovery(timeout).await.unwrap_err();
+    assert_recovery_unknown(&error);
+    kept(&ctrl);
+    let mut ctrl = ctrl_of(7, [lost()]);
+    let params = ublk_sys::ublk_params::default();
+    let error = ctrl.set_params(params).await.unwrap_err();
+    let text = "set_params ctrl cmd: the outcome is unknown";
+    assert_lost(&error, CtrlOp::SetParams, text);
+    kept(&ctrl);
+    let ctrl = ctrl_of(7, [lost()]);
+    let Err(error) = ctrl.get_params().await else {
+        panic!("a lost completion gives no parameters");
+    };
+    let text = "get_params ctrl cmd: the outcome is unknown";
+    assert_lost(&error, CtrlOp::GetParams, text);
+    kept(&ctrl);
+
+    // The handle does not take what the kernel wrote.
+    let reply = Reply::writes(&dev_info_bytes(KERNEL_WROTE)).and_is_lost();
+    let mut ctrl = ctrl_of(7, [reply]);
+    let error = ctrl.get_dev_info().await.unwrap_err();
+    let text = "get_dev_info ctrl cmd: the outcome is unknown";
+    assert_lost(&error, CtrlOp::GetDevInfo, text);
+    assert_eq!(dev_info_fields(&ctrl.dev_info), built(7));
+    kept(&ctrl);
+
+    // The handle stays started: a later resize is sent.
+    let ctrl = started([lost(), Reply::completes(0)]);
+    let error = ctrl.update_size(8).await.unwrap_err();
+    let text = "update_size ctrl cmd: the outcome is unknown";
+    assert_lost(&error, CtrlOp::UpdateSize, text);
+    kept(&ctrl);
+    ctrl.update_size(16).await.unwrap();
+    assert_eq!(ctrl.port.sent().len(), 3);
+}
+
+/// Starts a recovery with a timeout of 40 ms and `script`, whose last reply
+/// is marked `later`. That reply comes `late` after the deadline. Checks that
+/// the call ends there, and returns its error and the number of commands.
+async fn recovery_answered_late(script: Vec<Reply>, late: Duration) -> (CtrlError, usize) {
+    let timeout = Duration::from_millis(40);
+    let start = tokio::time::Instant::now();
+    let mut ctrl = ctrl_of(7, script);
+    let port = Arc::clone(&ctrl.port);
+    let mut call = pin!(ctrl.start_user_recovery(timeout));
+    let mut context = Context::from_waker(Waker::noop());
+    assert!(call.as_mut().poll(&mut context).is_pending());
+    tokio::time::advance(timeout + late).await;
+    port.complete();
+    let error = call.await.unwrap_err();
+    assert_eq!(start.elapsed(), timeout + late);
+    (error, port.sent().len())
+}
+
+#[tokio::test(start_paused = true)]
+async fn start_user_recovery_does_not_pause_after_ebusy_past_the_deadline() {
+    // A pause of 0 would end at the next step of the clock, 1 ms.
+    let late = Duration::from_nanos(1);
+    let (error, commands) = recovery_answered_late(vec![busy().later()], late).await;
+    let text = "start_user_recovery ctrl request";
+    assert_refused(&error, CtrlOp::StartUserRecovery, libc::EBUSY, text);
+    assert_eq!(commands, 1);
+}
+
+// The last answer decides: a refusal after `EINTR` is a known outcome.
+#[tokio::test(start_paused = true)]
+async fn start_user_recovery_takes_a_refusal_after_eintr_at_the_deadline_as_the_outcome() {
+    for errno in [libc::EBUSY, libc::ENODEV, libc::EINVAL] {
+        let script = vec![
+            Reply::completes(-libc::EINTR),
+            Reply::completes(-errno).later(),
+        ];
+        let (error, commands) = recovery_answered_late(script, Duration::ZERO).await;
+        let text = "start_user_recovery ctrl request";
+        assert_refused(&error, CtrlOp::StartUserRecovery, errno, text);
+        assert_eq!(commands, 2);
+    }
 }

@@ -278,8 +278,10 @@ pub enum CtrlError {
         source: io::Error,
     },
     /// The command was sent, and its outcome is not known: the state of the
-    /// device in the kernel is unknown. Its completion did not come back, or
-    /// `start_user_recovery` got `EINTR` at or after its deadline.
+    /// device in the kernel is unknown. Its completion did not come back,
+    /// `start_user_recovery` got `EINTR` at or after its deadline, or
+    /// `del_dev` or `start_user_recovery` got `EINTR` and a later command of
+    /// the same call was not sent.
     #[error("{op} ctrl cmd: the outcome is unknown")]
     Lost { op: CtrlOp },
     /// The kernel completed the command with a result other than 0.
@@ -290,8 +292,9 @@ pub enum CtrlError {
         source: io::Error,
     },
     /// The handle has no device id. Nothing was sent.
-    /// Also: a delete of that device has begun, for a future of `update_size`
-    /// that was made before it.
+    /// Also, for a future of `update_size` that is first polled after a
+    /// delete of its device began: whether it was made before the delete, or
+    /// after one that was dropped or ended in `Lost`.
     #[error("{op} needs a device id")]
     NoDevice { op: CtrlOp },
     /// The handle did not start its device. Nothing was sent.
