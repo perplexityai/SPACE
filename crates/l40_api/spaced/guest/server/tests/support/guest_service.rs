@@ -15,8 +15,11 @@ use pplx_space_spaced_protocol::proto::bridge_host::{
     RequestShutdownRequest as BridgeHostShutdownRequest, RequestShutdownResponse,
     SetActivityStateRequest, SetActivityStateResponse,
 };
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::net::{UnixListener, UnixStream};
+use tokio_stream::StreamExt;
 use tokio_stream::wrappers::UnixListenerStream;
 use tokio_util::sync::CancellationToken;
 use tonic::{Request, Response, Status};
@@ -119,20 +122,22 @@ impl VolumeSlots for MockVolumeSlots {
 pub(crate) async fn start_mock_bridge_host(
     socket_path: std::path::PathBuf,
 ) -> (tokio::task::JoinHandle<()>, BridgeHostCalls) {
-    start_mock_bridge_host_that_says(socket_path, None).await
+    start_mock_bridge_host_that_says(socket_path, None, Arc::default()).await
 }
 
 /// A bridge host that also says what its volume slots hold.
 pub(crate) async fn start_mock_bridge_host_with_slots(
     socket_path: std::path::PathBuf,
     slots: HostVolumeSlots,
+    connections: Arc<AtomicUsize>,
 ) -> (tokio::task::JoinHandle<()>, BridgeHostCalls) {
-    start_mock_bridge_host_that_says(socket_path, Some(slots)).await
+    start_mock_bridge_host_that_says(socket_path, Some(slots), connections).await
 }
 
 async fn start_mock_bridge_host_that_says(
     socket_path: std::path::PathBuf,
     slots: Option<HostVolumeSlots>,
+    connections: Arc<AtomicUsize>,
 ) -> (tokio::task::JoinHandle<()>, BridgeHostCalls) {
     let listener = match UnixListener::bind(&socket_path) {
         Ok(listener) => listener,
@@ -153,7 +158,10 @@ async fn start_mock_bridge_host_that_says(
         let _ = tonic::transport::Server::builder()
             .add_service(MetaServer::new(mock))
             .add_optional_service(volume_slots)
-            .serve_with_incoming(UnixListenerStream::new(listener))
+            .serve_with_incoming(UnixListenerStream::new(listener).map(move |accepted| {
+                connections.fetch_add(1, Ordering::SeqCst);
+                accepted
+            }))
             .await;
     });
     (task, calls)

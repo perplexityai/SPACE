@@ -128,18 +128,12 @@ impl SlotHost for BridgeSlotHost {
     ) -> Result<Option<SlotContent>, NoAnswer> {
         // The call runs on the runtime, and this thread only waits for it.
         let service = self.service.clone();
-        let asked = self.runtime.spawn(async move {
-            let question = service.host_volume_slot(slot);
-            // The bridge has its own limit; the shorter of the two ends it.
-            // A dropped question gives back its place among the calls to
-            // the host.
-            match left {
-                Some(left) => tokio::time::timeout(left, question)
-                    .await
-                    .unwrap_or_else(|late| Err(Status::deadline_exceeded(late.to_string()))),
-                None => question.await,
-            }
-        });
+        // The bridge has its own limit; the shorter of the two ends the
+        // question. One that is dropped gives back its place among the
+        // calls to the host.
+        let asked = self
+            .runtime
+            .spawn(async move { service.host_volume_slot(slot, left).await });
         let answer = self
             .runtime
             .block_on(asked)
@@ -298,7 +292,8 @@ impl BridgeGuestVolumes for SpacedGuestService {
         let call = volumes.admit()?;
         let execution = self.inner.execution.clone();
         // A guest that cannot name the owner cannot take a new volume, so
-        // that is asked first in the check's turn and the path is not read.
+        // that is asked before the path is read, with no lock held: a lookup
+        // that stalls stops no other volume call.
         let owner = run(call, admission, VolumeFailure::MountFailed, move |mounts| {
             let mut owner = None;
             mounts.check(&check, &mut || {

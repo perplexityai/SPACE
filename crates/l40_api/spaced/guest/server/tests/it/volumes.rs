@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -330,6 +331,8 @@ struct Guest {
     host: tokio::task::JoinHandle<()>,
     host_slots: HostVolumeSlots,
     host_calls: Arc<Mutex<Vec<BridgeHostCall>>>,
+    /// The connections that the host has accepted.
+    host_connections: Arc<AtomicUsize>,
     _directory: tempfile::TempDir,
 }
 
@@ -359,9 +362,15 @@ impl Guest {
             .lock()
             .expect("host slots lock")
             .insert(0, slot_content(VOLUME_ID, 1));
+        let host_connections = Arc::<AtomicUsize>::default();
         let (host, host_calls) = match kind {
             Host::SaysItsSlots => {
-                start_mock_bridge_host_with_slots(host_socket.clone(), host_slots.clone()).await
+                start_mock_bridge_host_with_slots(
+                    host_socket.clone(),
+                    host_slots.clone(),
+                    host_connections.clone(),
+                )
+                .await
             }
             Host::CannotSayItsSlots => start_mock_bridge_host(host_socket.clone()).await,
         };
@@ -375,6 +384,7 @@ impl Guest {
             host,
             host_slots,
             host_calls,
+            host_connections,
             _directory: directory,
         }
     }
@@ -944,6 +954,38 @@ async fn a_host_that_never_answers_is_not_waited_for_past_the_time_of_the_call()
         .mount(mount_request("/data", VolumeAccess::Write))
         .await
         .expect("the next mount of the slot");
+    guest.stop().await;
+}
+
+/// A connection to the host on which a question is cut at the end of the
+/// call's time is not used again: it may be what does not answer.
+#[tokio::test]
+async fn a_question_cut_at_the_time_of_the_call_drops_its_connection() {
+    let guest = Guest::start(Some(GuestVolumes::new(FakeSystem::default()))).await;
+    let mut client = guest.volumes();
+    let request = || mount_request("/data", VolumeAccess::Write);
+    client.mount(request()).await.expect("the first mount");
+    let connections = guest.host_connections.load(Ordering::SeqCst);
+    client.mount(request()).await.expect("the same mount again");
+    assert_eq!(guest.host_connections.load(Ordering::SeqCst), connections);
+
+    guest.host_holds(0, Some(slot_content(NEVER_ANSWERED, 1)));
+    let late = refusal(guest.volumes().mount(MountVolumeRequest {
+        time_left: Some(duration_from_millis(200)),
+        ..mount_request("/data", VolumeAccess::Write)
+    }))
+    .await;
+    assert!(late.is_ok(), "the question was not cut");
+    guest.host_holds(0, Some(slot_content(VOLUME_ID, 1)));
+    client
+        .mount(request())
+        .await
+        .expect("the mount after the cut question");
+
+    assert_eq!(
+        guest.host_connections.load(Ordering::SeqCst),
+        connections + 1
+    );
     guest.stop().await;
 }
 

@@ -390,8 +390,18 @@ trait Clock: Send + Sync {
         Instant::now()
     }
 
-    /// Told how long a call is about to wait at a lock, at most.
-    fn waits(&self, _left: Duration) {}
+    /// Waits at `freed` until a lock is given back, for `time` at most.
+    fn wait_at<'a>(
+        &self,
+        freed: &Condvar,
+        held: MutexGuard<'a, BTreeSet<u32>>,
+        time: Duration,
+    ) -> MutexGuard<'a, BTreeSet<u32>> {
+        freed
+            .wait_timeout(held, time)
+            .unwrap_or_else(PoisonError::into_inner)
+            .0
+    }
 }
 
 struct SystemClock;
@@ -425,19 +435,21 @@ impl<'a> WaitLimit<'a> {
     }
 }
 
-/// One lock for each key that has a call in progress: a slot by its number,
-/// and the guest as a whole by `()`. A key with no call takes no room, so a
-/// caller cannot grow the guest with slot numbers.
+/// The key of the one lock of the guest as a whole.
+const GUEST: u32 = 0;
+
+/// One lock for each key that has a call in progress. A key with no call
+/// takes no room, so a caller cannot grow the guest with slot numbers.
 #[derive(Default)]
-struct Locks<K> {
-    held: Mutex<BTreeSet<K>>,
+struct Locks {
+    held: Mutex<BTreeSet<u32>>,
     freed: Condvar,
 }
 
-impl<K: Copy + Ord> Locks<K> {
+impl Locks {
     /// Waits for the call in progress of the key, then holds the key until
     /// the answer is dropped.
-    fn hold(&self, key: K) -> Lock<'_, K> {
+    fn hold(&self, key: u32) -> Lock<'_> {
         // The set guards no other data, so a panic of another call leaves
         // nothing to distrust.
         let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
@@ -454,7 +466,7 @@ impl<K: Copy + Ord> Locks<K> {
     /// says. `None` is a call whose time ended first: it holds nothing. A
     /// call whose time has ended does not take a key that is free either, so
     /// it starts nothing late.
-    fn hold_within(&self, key: K, limit: Option<WaitLimit<'_>>) -> Option<Lock<'_, K>> {
+    fn hold_within(&self, key: u32, limit: Option<WaitLimit<'_>>) -> Option<Lock<'_>> {
         let Some(limit) = limit else {
             return Some(self.hold(key));
         };
@@ -467,22 +479,17 @@ impl<K: Copy + Ord> Locks<K> {
             if held.insert(key) {
                 return Some(Lock { locks: self, key });
             }
-            limit.clock.waits(left);
-            held = self
-                .freed
-                .wait_timeout(held, left)
-                .unwrap_or_else(PoisonError::into_inner)
-                .0;
+            held = limit.clock.wait_at(&self.freed, held, left);
         }
     }
 }
 
-struct Lock<'a, K: Ord> {
-    locks: &'a Locks<K>,
-    key: K,
+struct Lock<'a> {
+    locks: &'a Locks,
+    key: u32,
 }
 
-impl<K: Ord> Drop for Lock<'_, K> {
+impl Drop for Lock<'_> {
     fn drop(&mut self) {
         self.locks
             .held
@@ -554,8 +561,8 @@ enum Target<Folder> {
 /// a time, and one call of a slot asks the host at a time.
 pub struct Volumes<S> {
     system: S,
-    slots: Locks<u32>,
-    serial: Locks<()>,
+    slots: Locks,
+    serial: Locks,
     /// The claim of the last unmount of each slot that was answered "done".
     /// It is read and written under the lock of the slot. An unmount is done
     /// only for a slot that has a disk, so the notes are no more than the
@@ -586,14 +593,16 @@ impl<S: VolumeSystem> Volumes<S> {
     /// A request can say how long the call may wait for its turn, as a
     /// mount request does. A check whose time ends before its turn fails
     /// with [`VolumeFailure::DeadlineExceeded`] and has read nothing of the
-    /// guest. A check that has its turn is not cut.
+    /// guest's mounts and paths. A check that reads them is not cut.
     pub fn check(&self, request: &VolumeMountCheck) -> Result<(), VolumeError> {
         self.check_at_turn(request, || Ok(()))
     }
 
-    /// [`Self::check`], with `first` run when the check has its turn and
-    /// before it reads the guest. A check whose time ends before its turn
-    /// does not run it.
+    /// [`Self::check`], with `first` run after the check had its turn and
+    /// before it reads the guest. It runs with no lock held, so one that
+    /// does not end stops no other call, and the check then waits for its
+    /// turn again. A check whose time ends before its first turn does not
+    /// run it.
     pub fn check_at_turn<E: From<VolumeError>>(
         &self,
         request: &VolumeMountCheck,
@@ -603,13 +612,16 @@ impl<S: VolumeSystem> Volumes<S> {
         let limit = WaitLimit::from_now(self.clock.as_ref(), request.time_left());
         // A check waits for a mount in progress, so it never answers for a
         // path between the making of its directory and the bind.
-        let _serial = self.serial.hold_within((), limit).ok_or_else(|| {
-            VolumeError::new(
-                VolumeFailure::DeadlineExceeded,
-                "the time of the check ended before its turn; it read nothing",
-            )
-        })?;
+        let turn = |message: &'static str| {
+            self.serial
+                .hold_within(GUEST, limit)
+                .ok_or_else(|| VolumeError::new(VolumeFailure::DeadlineExceeded, message))
+        };
+        drop(turn(
+            "the time of the check ended before its turn; it read nothing",
+        )?);
         first()?;
+        let _serial = turn("the time of the check ended before it read the mounts of the guest")?;
         Ok(self.read_places(request)?)
     }
 
@@ -733,7 +745,10 @@ impl<S: VolumeSystem> Volumes<S> {
         }
         // From here the call has its turn and its time limit ends: a mount
         // that was cut half way would leave what an unmount has to find.
-        let _serial = self.serial.hold_within((), limit).ok_or_else(out_of_time)?;
+        let _serial = self
+            .serial
+            .hold_within(GUEST, limit)
+            .ok_or_else(out_of_time)?;
         let base = base_path(slot);
 
         let mounts = self
@@ -1249,7 +1264,10 @@ impl<S: VolumeSystem> Volumes<S> {
             return Err(out_of_time());
         }
         answer?;
-        let _serial = self.serial.hold_within((), limit).ok_or_else(out_of_time)?;
+        let _serial = self
+            .serial
+            .hold_within(GUEST, limit)
+            .ok_or_else(out_of_time)?;
         let (disk, of_slots, _) = self.disk(slot, VolumeFailure::UnmountFailed)?;
         self.release(&disk, slot, Some(&of_slots))?;
         self.unmounted().insert(slot, request.claim().clone());

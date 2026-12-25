@@ -2369,9 +2369,19 @@ impl Clock for ManualClock {
         self.start + *self.moved.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn waits(&self, left: Duration) {
+    fn wait_at<'a>(
+        &self,
+        freed: &Condvar,
+        held: std::sync::MutexGuard<'a, BTreeSet<u32>>,
+        time: Duration,
+    ) -> std::sync::MutexGuard<'a, BTreeSet<u32>> {
         let mut waits = self.waits.lock().unwrap_or_else(PoisonError::into_inner);
-        waits.push(left);
+        waits.push(time);
+        drop(waits);
+        freed
+            .wait_timeout(held, time)
+            .unwrap_or_else(PoisonError::into_inner)
+            .0
     }
 }
 
@@ -2433,6 +2443,36 @@ fn a_mount_whose_time_ends_before_its_turn_mounts_nothing_and_holds_nothing() {
 
         assert_eq!(fake.mount_table(), three_places_table(), "{row}");
     }
+}
+
+/// What a check runs before it reads the guest, as the lookup of an account,
+/// holds no lock: while one does not end, a mount of a slot does.
+#[test]
+fn a_check_whose_first_step_does_not_end_stops_no_mount() {
+    let (volumes, _fake) = guest();
+    let check = check_request(vec![root_at("/mnt/checked")]);
+    let mount = mount_of(1, SECOND, vec![root_at("/mnt/two")]);
+    let (started, is_started) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+
+    std::thread::scope(|scope| {
+        let checked = scope.spawn(|| {
+            volumes.volumes.check_at_turn(&check, move || {
+                let _ = started.send(());
+                let _ = released.recv();
+                Ok::<_, VolumeError>(())
+            })
+        });
+        let runs = is_started.recv_timeout(Duration::from_secs(10)).is_ok();
+        let second = scope.spawn(|| volumes.mount(&mount));
+        let ended = came_true(Duration::from_secs(10), || second.is_finished());
+        let _ = release.send(());
+
+        assert!(runs, "the check did not run its first step");
+        assert!(ended, "the mount waited for the check");
+        assert_eq!(second.join().ok(), Some(Ok(())), "the mount");
+        assert_eq!(checked.join().ok(), Some(Ok(())), "the check");
+    });
 }
 
 /// A mount with a time waits for its turn as a mount without one does, and
