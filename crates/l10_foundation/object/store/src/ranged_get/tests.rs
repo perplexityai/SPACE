@@ -446,6 +446,16 @@ async fn a_range_lands_in_the_buffer_and_is_pinned(#[case] offset: usize, #[case
     assert!(fixture.recorder.recoveries().is_empty());
 }
 
+#[test]
+fn the_interceptor_that_keeps_the_answer_status_has_its_own_name() {
+    use aws_smithy_runtime_api::client::interceptors::Intercept;
+
+    assert_eq!(
+        super::AnswerStatus(Arc::default()).name(),
+        "pplx-space-object-store-ranged-read-status"
+    );
+}
+
 #[tokio::test]
 async fn an_empty_buffer_sends_no_request() {
     let fixture = fixture([]).await;
@@ -525,12 +535,14 @@ async fn a_body_that_fails_once_is_read_again_from_the_start(
         (1, kind, true),
         "{fault:?}",
     );
+    assert_eq!(failed_target.bucket.as_deref(), Some("synthetic-bucket"));
     assert_eq!(failed_target.key.as_deref(), Some(KEY));
     assert_eq!(failed_target.range, seen(offset, len).range);
     assert_eq!(failed_target.chunk_index, None);
     let recoveries = fixture.recorder.recoveries();
     assert_eq!(recoveries.len(), 1, "{fault:?}");
     assert_eq!(recoveries[0].1.attempts, 2, "{fault:?}");
+    assert_eq!(recoveries[0].0.bucket.as_deref(), Some("synthetic-bucket"));
     assert_eq!(recoveries[0].0.range, seen(offset, len).range);
 }
 
@@ -971,7 +983,16 @@ async fn the_read_runs_inside_a_spawned_task() {
 /// the stall is never seen by the read and nothing can be reported.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_dropped_read_leaves_the_store_usable_and_reports_nothing() {
-    let fixture = fixture([Reply::Stall]).await;
+    // The stall limit is far away. With a short one, a loaded machine can cut
+    // the read that follows the drop, which adds a request and a report. The
+    // dropped read needs no limit: it is not polled after its reply stalls.
+    let fixture = fixture_with_grace(
+        [Reply::Stall],
+        S3Timeouts::resolve(|_| None),
+        None,
+        Duration::from_secs(60),
+    )
+    .await;
     let mut dst = vec![UNREAD; 32 * 1024];
 
     {
