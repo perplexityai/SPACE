@@ -7,8 +7,8 @@ use sqlx::PgPool;
 use super::test_support::{SnapshotSeed, SnapshotStamps, snapshot_stamps, upsert_snapshot};
 use super::{
     EnvironmentRefsWrite, EnvironmentRefusal, LocalBackupReportedAt, NodeStatusPublication,
-    environment_evidence, environment_refusal, fresh_serves_s3_volumes, reads_twin_metadata,
-    serves_s3_volumes, upsert_from_publish,
+    environment_evidence, environment_refusal, reads_twin_metadata, serves_s3_volumes,
+    serves_s3_volumes_on_fresh_snapshot, upsert_from_publish,
 };
 
 async fn evidence(pool: &PgPool, node: NodeId) -> TestResult<bool> {
@@ -389,9 +389,10 @@ async fn only_a_true_flag_reads_twin_metadata() -> TestResult {
 
 /// Only a `node_ctl` document whose `serves_s3_volumes` is JSON `true` says
 /// the node serves S3-backed volumes, and only while the snapshot is fresh
-/// does the fresh predicate accept it. Neither is ever NULL.
+/// does the predicate that also asks for freshness accept it. Neither is
+/// ever NULL.
 #[tokio::test(flavor = "current_thread")]
-async fn only_a_fresh_true_flag_serves_s3_volumes() -> TestResult {
+async fn only_a_true_flag_on_a_fresh_snapshot_serves_s3_volumes() -> TestResult {
     let db = pg_test_db().await?;
     let node = NodeId::new();
     insert_ready_worker_node(&db.pool, node).await?;
@@ -399,7 +400,7 @@ async fn only_a_fresh_true_flag_serves_s3_volumes() -> TestResult {
     let statement = sql!(format!(
         "SELECT {}, {} FROM node_status_snapshots nss WHERE nss.node_id = $1",
         serves_s3_volumes("nss"),
-        fresh_serves_s3_volumes("nss")
+        serves_s3_volumes_on_fresh_snapshot("nss")
     ));
     for (document, says_so) in [
         (None, false),
@@ -435,6 +436,47 @@ async fn only_a_fresh_true_flag_serves_s3_volumes() -> TestResult {
             );
         }
     }
+    Ok(())
+}
+
+/// A known limit: a publication without a node-ctl status renews the snapshot
+/// and keeps the stored document, so an older `true` is still read.
+#[tokio::test(flavor = "current_thread")]
+async fn a_publication_without_node_status_keeps_the_stored_s3_volume_flag() -> TestResult {
+    let db = pg_test_db().await?;
+    let node = NodeId::new();
+    insert_ready_worker_node(&db.pool, node).await?;
+    upsert_snapshot(&db.pool, node, SnapshotSeed::default()).await?;
+    sqlx::query(
+        "UPDATE node_status_snapshots
+         SET node_ctl = '{\"serves_s3_volumes\": true}'::jsonb,
+             stale_after = clock_timestamp() - interval '1 second'
+         WHERE node_id = $1",
+    )
+    .bind(node)
+    .execute(&db.pool)
+    .await?;
+
+    upsert_from_publish(
+        &db.pool,
+        &stamping(
+            node,
+            false,
+            LocalBackupReportedAt::Preserve,
+            EnvironmentRefsWrite::Preserve,
+        ),
+    )
+    .await?;
+
+    let statement = sql!(format!(
+        "SELECT {} FROM node_status_snapshots nss WHERE nss.node_id = $1",
+        serves_s3_volumes_on_fresh_snapshot("nss")
+    ));
+    let serves = sqlx::query_scalar::<_, bool>(sqlx::AssertSqlSafe(statement))
+        .bind(node)
+        .fetch_one(&db.pool)
+        .await?;
+    assert!(serves);
     Ok(())
 }
 

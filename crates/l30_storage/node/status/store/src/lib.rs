@@ -470,17 +470,19 @@ pub fn reads_twin_metadata(snapshot_alias: &str) -> String {
 /// without the key, with it `null`, or with any value but JSON `true` is
 /// FALSE, never NULL, so the predicate can be negated safely. Says nothing
 /// about freshness: a caller that acts on it uses
-/// [`fresh_serves_s3_volumes`].
+/// [`serves_s3_volumes_on_fresh_snapshot`].
 pub fn serves_s3_volumes(snapshot_alias: &str) -> String {
     format!("COALESCE({snapshot_alias}.node_ctl -> 'serves_s3_volumes' = 'true'::jsonb, FALSE)")
 }
 
-/// [`serves_s3_volumes`] from a snapshot that's fresh: `stale_after` hasn't
+/// [`serves_s3_volumes`] on a snapshot that's fresh: `stale_after` hasn't
 /// passed at the statement's own time, as [`environment_evidence`] measures
-/// it. A missing or stale snapshot is FALSE, never NULL. Like
-/// [`environment_evidence`], it says nothing about whether the node is
-/// reachable: a caller choosing a node also requires `reachable IS TRUE`.
-pub fn fresh_serves_s3_volumes(snapshot_alias: &str) -> String {
+/// it. The snapshot is fresh; the `node_ctl` document is the one of the node's
+/// last status publication and can be older. A missing or stale snapshot is
+/// FALSE, never NULL. Like [`environment_evidence`], it says nothing about
+/// whether the node is reachable: a caller choosing a node also requires
+/// `reachable IS TRUE`.
+pub fn serves_s3_volumes_on_fresh_snapshot(snapshot_alias: &str) -> String {
     format!(
         "COALESCE({serves} AND {fresh}, FALSE)",
         serves = serves_s3_volumes(snapshot_alias),
