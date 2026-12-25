@@ -567,11 +567,13 @@ impl<H: SlotHost, V: SlotHypervisor, G: GuestVolumes> SandboxVolumes<H, V, G> {
     /// the guest, the jail or the hypervisor. For a node that started again
     /// while the sandbox ran: call it once for each record whose
     /// [`recorded_hold`] is of this sandbox, before any command. `backend`
-    /// is the disk of the record's volume. Answers what the slot holds
-    /// now; see [`VolumeSlots::restore`].
+    /// is the disk of the record's volume and `name` the one name of that
+    /// disk's directory under the node's volume root. Answers what the
+    /// slot holds now; see [`VolumeSlots::restore`].
     pub fn restore(
         &mut self,
         hold: &RecordedHold,
+        name: &str,
         backend: Box<dyn DriveBackend>,
     ) -> Result<SlotState, RestoreError> {
         if hold.sandbox_id != self.sandbox_id {
@@ -580,7 +582,7 @@ impl<H: SlotHost, V: SlotHypervisor, G: GuestVolumes> SandboxVolumes<H, V, G> {
         self.check_free(hold.slot).map_err(RestoreError::Slot)?;
         let state = self
             .slots
-            .restore(hold.slot, backend, hold.confirmed)
+            .restore(hold.slot, name, backend, hold.confirmed)
             .map_err(RestoreError::Slot)?;
         self.attached.insert(
             hold.slot,
@@ -659,8 +661,10 @@ impl<H: SlotHost, V: SlotHypervisor, G: GuestVolumes> SandboxVolumes<H, V, G> {
     }
 
     /// Puts the disk behind `backend` into the slot and mounts it in the
-    /// guest. The guest is asked about the path before the disk connects.
-    /// When the guest does not mount, the disk is taken out again.
+    /// guest. `name` is the one name of the disk's directory under the
+    /// node's volume root. The guest is asked about the path before the
+    /// disk connects. When the guest does not mount, the disk is taken out
+    /// again.
     ///
     /// `record` is the record of the request's volume. The command is
     /// written to it before the first step, and the answer after the last.
@@ -677,6 +681,7 @@ impl<H: SlotHost, V: SlotHypervisor, G: GuestVolumes> SandboxVolumes<H, V, G> {
     pub async fn attach_volume<S: RecordStore>(
         &mut self,
         request: &AttachVolume,
+        name: &str,
         backend: Box<dyn DriveBackend>,
         record: &mut OperationRecord<S>,
     ) -> Result<VolumeAttachOutcome, RecordError> {
@@ -730,7 +735,7 @@ impl<H: SlotHost, V: SlotHypervisor, G: GuestVolumes> SandboxVolumes<H, V, G> {
             }
             return answer;
         }
-        let outcome = self.attach_steps(request, backend, record).await;
+        let outcome = self.attach_steps(request, name, backend, record).await;
         let outcome = settle(
             record,
             &request.operation_id,
@@ -748,6 +753,7 @@ impl<H: SlotHost, V: SlotHypervisor, G: GuestVolumes> SandboxVolumes<H, V, G> {
     async fn attach_steps<S: RecordStore>(
         &mut self,
         request: &AttachVolume,
+        name: &str,
         backend: Box<dyn DriveBackend>,
         record: &mut OperationRecord<S>,
     ) -> VolumeAttachOutcome {
@@ -773,7 +779,7 @@ impl<H: SlotHost, V: SlotHypervisor, G: GuestVolumes> SandboxVolumes<H, V, G> {
         }
         if let Err(error) = self
             .slots
-            .attach(request.slot, request.access, backend)
+            .attach(request.slot, request.access, name, backend)
             .await
         {
             tracing::warn!(operation_id = %request.operation_id, slot = request.slot, %error, "the disk did not get into the slot");

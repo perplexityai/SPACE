@@ -5463,6 +5463,7 @@ dependencies = [
 name = "pplx-space-artifact-model"
 version = "0.8.3"
 dependencies = [
+ "pplx-space-accounts",
  "pplx-space-byte-size",
  "pplx-space-content-digest",
  "pplx-space-cpu-arch",
@@ -6831,6 +6832,14 @@ dependencies = [
  "pplx-space-host-linux",
  "rstest",
  "thiserror 2.0.20",
+]
+
+[[package]]
+name = "pplx-space-disk-merge"
+version = "0.8.3"
+dependencies = [
+ "thiserror 2.0.20",
+ "uuid",
 ]
 
 [[package]]
