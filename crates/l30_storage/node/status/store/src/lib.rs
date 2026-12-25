@@ -481,7 +481,9 @@ pub fn serves_s3_volumes(snapshot_alias: &str) -> String {
 /// last status publication and can be older. A missing or stale snapshot is
 /// FALSE, never NULL. Like [`environment_evidence`], it says nothing about
 /// whether the node is reachable: a caller choosing a node also requires
-/// `reachable IS TRUE`.
+/// `reachable IS TRUE`. The freshness is also renewed, without the document,
+/// by [`create_failure::record_create_failure`], the Direct substrate's mark
+/// of a failed create.
 pub fn serves_s3_volumes_on_fresh_snapshot(snapshot_alias: &str) -> String {
     format!(
         "COALESCE({serves} AND {fresh}, FALSE)",
