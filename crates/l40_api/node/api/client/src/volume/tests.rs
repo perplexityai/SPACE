@@ -1,6 +1,7 @@
 use std::convert::Infallible;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -1107,4 +1108,80 @@ async fn a_volume_call_sends_the_token_of_the_file_in_one_authorization_header()
         .await;
     assert_eq!(detach, Ok(replies_with_proof().1));
     assert_eq!(*worker.authorizations.lock().unwrap(), [true, true]);
+}
+
+/// Stalls more calls than the reads that may run at once. The runtime counts
+/// the threads it starts, which on this kind of runtime are those of the
+/// blocking pool: a read that waits in the pipe holds one.
+#[test]
+fn stalled_token_reads_hold_no_more_than_their_cap_of_threads() {
+    let Some(pipe) = enter_client_process_with_token_pipe() else {
+        return;
+    };
+    let started = Arc::new(AtomicU64::new(0));
+    let count = started.clone();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .on_thread_start(move || {
+            count.fetch_add(1, Ordering::SeqCst);
+        })
+        .build()
+        .expect("build the runtime");
+    runtime.block_on(async {
+        let (mut client, received) = client_of(Code::Unimplemented).await;
+        let before = started.load(Ordering::SeqCst);
+        let reads = || started.load(Ordering::SeqCst) - before;
+        let limit = Duration::from_millis(100);
+        let mut first_four = Vec::new();
+        for _ in 0..4 {
+            let call = client.attach_volume_once(attach_request(), limit);
+            first_four.push(tokio::time::timeout(HUNG, call).await.expect("it ends"));
+        }
+        let reads_of_four = reads();
+
+        // A fifth call, and a sixth that shows the error of the token read.
+        let since = Instant::now();
+        let call = client.detach_volume_once(detach_request(), limit);
+        let fifth = tokio::time::timeout(HUNG, call).await.expect("it ends");
+        let took = since.elapsed();
+        let read = bearer_token_within(SpaceBearerToken::NodeApi, limit);
+        let sixth = tokio::time::timeout(HUNG, read).await.expect("it ends");
+        let reads_of_all = reads();
+        let sent = received.lock().unwrap().len();
+
+        // The reads end: opening the pipe to write wakes each of them. The
+        // next call reads a plain file put in the place of the pipe. This runs
+        // before the asserts, so a failed one finds no read that still waits.
+        let writer = open_to_write(&pipe);
+        let file = pipe.with_extension("next");
+        std::fs::write(&file, OWNED_TOKEN).expect("write the next token file");
+        std::fs::rename(&file, &pipe).expect("replace the pipe");
+        write_token(writer);
+
+        assert_eq!(reads_of_four, 4);
+        assert_eq!(first_four, [Ok(ATTACH_UNKNOWN); 4]);
+        assert_eq!(reads_of_all, 4, "a read beyond the cap started");
+        assert_eq!(sent, 0, "a request was sent");
+        assert!(took >= limit && took < limit + SLACK, "took {took:?}");
+        assert_eq!(fifth, Ok(DETACH_UNKNOWN));
+        // The error of the token read names the token, not the worker.
+        let status = sixth.expect_err("no token was written");
+        assert_eq!(
+            (status.code(), status.message()),
+            (
+                Code::DeadlineExceeded,
+                "no bearer token inside the time limit"
+            )
+        );
+
+        let call = client.attach_volume_once(attach_request(), AMPLE_TIME);
+        let attach = tokio::time::timeout(HUNG, call).await.expect("it ends");
+        // The worker of this test does not know the method, and says so.
+        assert_eq!(
+            attach.map(|reply| reply.outcome()),
+            Ok(AttachOutcome::LiveAttachUnsupported)
+        );
+        assert_eq!(received.lock().unwrap().len(), 1);
+    });
+    runtime.shutdown_timeout(SLACK);
 }

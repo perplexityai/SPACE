@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use pplx_space_bearer_token::{SpaceBearerToken, space_bearer_metadata};
 use pplx_space_guest_process::{normalize_volume_mount_subpath, validate_volume_mount_paths};
+use tokio::sync::Semaphore;
 use tonic::metadata::{Ascii, MetadataValue};
 
 use crate::connected::RuntimeClient;
@@ -225,15 +226,28 @@ fn detach_reply(
     }
 }
 
+/// A read that stalls keeps its thread, so only this many run at once.
+const MAX_TOKEN_READS: usize = 4;
+/// One permit for each token read of this process, held until the read ends.
+static TOKEN_READS: Semaphore = Semaphore::const_new(MAX_TOKEN_READS);
+
 /// Reads the bearer token of `kind` on the blocking pool and waits for it no
-/// longer than `time_left`. A read of the token file can stall, and a timer
-/// cannot cut short a read that runs inside the future it times. The result of
-/// a read that ends late is dropped.
+/// longer than `time_left`, the wait for a free read included. A read of the
+/// token file can stall, and a timer cannot cut short a read that runs inside
+/// the future it times. The result of a read that ends late is dropped.
 async fn bearer_token_within(
     kind: SpaceBearerToken,
     time_left: Duration,
 ) -> Result<MetadataValue<Ascii>, tonic::Status> {
-    let read = tokio::task::spawn_blocking(move || space_bearer_metadata(kind));
+    let read = async {
+        let permit = TOKEN_READS.acquire().await;
+        tokio::task::spawn_blocking(move || {
+            // Held by the thread of the read, also when no one waits for it.
+            let _permit = permit;
+            space_bearer_metadata(kind)
+        })
+        .await
+    };
     let unattached = |error: &dyn std::fmt::Display| {
         tonic::Status::unavailable(format!(
             "failed to attach {} bearer token: {error}",
