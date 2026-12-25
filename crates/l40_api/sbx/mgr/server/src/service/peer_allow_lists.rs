@@ -79,6 +79,12 @@ pub(super) const ALLOW_LOCAL_BACKUP_INVENTORY: &[UdsPeerPrincipal] = &[
     UdsPeerPrincipal::Root,
     UdsPeerPrincipal::Service(user_names::SPACE_NODECTL),
 ];
+// node-ctl asks what this process can serve before it publishes the node's
+// abilities; root may ask by hand.
+pub(super) const ALLOW_SANDBOX_VOLUME_CAPABILITIES: &[UdsPeerPrincipal] = &[
+    UdsPeerPrincipal::Root,
+    UdsPeerPrincipal::Service(user_names::SPACE_NODECTL),
+];
 // A drain seals the node and evacuates every resident, and its cancel
 // unseals it. A preview changes nothing but answers what a drain would find
 // on the whole node. node-api relays both for the control plane and

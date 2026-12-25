@@ -2367,6 +2367,60 @@ pub(crate) mod service_tests {
     }
 
     #[tokio::test]
+    async fn sandbox_manager_does_not_yet_serve_s3_volumes() {
+        let service = service_for_teardown_test(crate::db::test_conn());
+
+        let answer = SandboxManager::get_volume_capabilities(
+            &service,
+            internal_request(crate::proto::GetVolumeCapabilitiesRequest {}),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+
+        assert!(!answer.serves_s3_volumes);
+    }
+
+    #[test]
+    fn only_node_ctl_and_root_may_ask_for_volume_capabilities() {
+        let authorizer = sandbox_peer_authorizer();
+        let service_peer = |uid, gid| PeerIdentity::new(uid, gid, None);
+        let node_ctl = service_peer(
+            users::SPACE_NODECTL.uid,
+            users::SPACE_NODECTL.primary_group.gid,
+        );
+        let node_api = service_peer(
+            users::SPACE_NODEAPI.uid,
+            users::SPACE_NODEAPI.primary_group.gid,
+        );
+
+        for allowed in [node_ctl.clone(), PeerIdentity::new(0, 0, None)] {
+            authorizer
+                .authorize_identity(
+                    allowed,
+                    "GetVolumeCapabilities",
+                    ALLOW_SANDBOX_VOLUME_CAPABILITIES,
+                )
+                .unwrap();
+        }
+        authorizer
+            .authorize_identity(
+                node_api,
+                "GetVolumeCapabilities",
+                ALLOW_SANDBOX_VOLUME_CAPABILITIES,
+            )
+            .unwrap_err();
+        // The capability RPC that predates this one stays closed to node-ctl.
+        authorizer
+            .authorize_identity(
+                node_ctl,
+                "GetExecutionCapabilities",
+                ALLOW_SANDBOX_OPERATOR_OR_TMPLMGR,
+            )
+            .unwrap_err();
+    }
+
+    #[tokio::test]
     async fn template_manager_start_is_an_explicit_local_producer() {
         let conn = crate::db::test_conn();
         let sandbox_id = SandboxId::new();

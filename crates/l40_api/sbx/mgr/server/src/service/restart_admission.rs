@@ -193,6 +193,7 @@ restart_rpcs! {
     SandboxApplyGuestUpdate => ("/space.sandbox.manager.v1.SandboxManager/ApplyGuestUpdate", StateWriter),
     SandboxRestartGuest => ("/space.sandbox.manager.v1.SandboxManager/RestartGuest", StateWriter),
     SandboxGetExecutionCapabilities => ("/space.sandbox.manager.v1.SandboxManager/GetExecutionCapabilities", ReadOnly),
+    SandboxGetVolumeCapabilities => ("/space.sandbox.manager.v1.SandboxManager/GetVolumeCapabilities", ReadOnly),
     HealthCheck => ("/grpc.health.v1.Health/Check", ReadOnly),
     HealthWatch => ("/grpc.health.v1.Health/Watch", ReadOnly),
     SandboxCreate => ("/space.sandbox.manager.v1.SandboxManager/Create", StateWriter),
