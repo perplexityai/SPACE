@@ -11,6 +11,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+libc = { workspace = true }
 pplx-space-atomic-file = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }

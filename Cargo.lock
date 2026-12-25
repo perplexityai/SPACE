@@ -6846,6 +6846,7 @@ dependencies = [
 name = "pplx-space-disk-seal-job"
 version = "0.8.3"
 dependencies = [
+ "libc",
  "pplx-space-atomic-file",
  "serde",
  "serde_json",

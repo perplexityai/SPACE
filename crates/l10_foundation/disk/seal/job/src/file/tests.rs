@@ -246,20 +246,12 @@ fn the_first_write_replaces_an_unreadable_file() {
 
 #[test]
 fn a_read_that_fails_is_an_error_and_not_an_empty_job() {
-    for linked in [false, true] {
-        let (temporary, dir) = job_dir();
-        let path = temporary.path().join(FILE_NAME);
-        if linked {
-            // A link to itself: neither the look nor the open can follow it.
-            std::os::unix::fs::symlink(&path, &path).unwrap();
-        } else {
-            std::fs::create_dir(&path).unwrap();
-        }
-        let seen = unsent(&dir, &input(&[]), NOW);
-        assert!(matches!(seen, Err(crate::Error::Io(_))), "{seen:?}");
-        let written = note(&dir, &input(&[]), Some(point("next", None)), NOW);
-        assert!(matches!(written, Err(crate::Error::Io(_))), "{written:?}");
-    }
+    let (temporary, dir) = job_dir();
+    std::fs::create_dir(temporary.path().join(FILE_NAME)).unwrap();
+    let seen = unsent(&dir, &input(&[]), NOW);
+    assert!(matches!(seen, Err(crate::Error::Io(_))), "{seen:?}");
+    let written = note(&dir, &input(&[]), Some(point("next", None)), NOW);
+    assert!(matches!(written, Err(crate::Error::Io(_))), "{written:?}");
 }
 
 #[test]
@@ -326,9 +318,13 @@ fn a_file_of_the_wrong_shape_is_unreadable() {
 
 #[test]
 fn an_open_that_fails_is_an_error_and_not_an_empty_job() {
-    let (temporary, dir) = job_dir();
-    // A link to itself cannot be opened, and is not a missing file.
-    std::os::unix::fs::symlink(FILE_NAME, temporary.path().join(FILE_NAME)).unwrap();
+    let temporary = tempfile::tempdir().unwrap();
+    let path = temporary.path().join("job");
+    std::fs::create_dir(&path).unwrap();
+    let dir = JobDir::open(&path, Durability::Ephemeral).unwrap();
+    // The directory's path now names a file, so nothing below it opens.
+    std::fs::remove_dir(&path).unwrap();
+    std::fs::write(&path, b"").unwrap();
     assert!(matches!(
         unsent(&dir, &input(&[]), NOW),
         Err(crate::Error::Io(_))
@@ -647,14 +643,33 @@ fn a_fifo_at_the_file_name_is_not_opened_and_the_next_write_replaces_it() {
 }
 
 #[test]
-fn a_link_to_a_progress_file_is_read_through() {
+fn a_link_to_a_progress_file_is_not_followed() {
     let (temporary, dir) = job_dir();
     let target = temporary.path().join("elsewhere");
-    std::fs::write(&target, bytes(&good())).unwrap();
-    std::os::unix::fs::symlink(target, temporary.path().join(FILE_NAME)).unwrap();
+    let kept = bytes(&good());
+    std::fs::write(&target, &kept).unwrap();
+    let path = temporary.path().join(FILE_NAME);
+    std::os::unix::fs::symlink(&target, &path).unwrap();
     let layers = [layer(1)];
     let answer = unsent(&dir, &input(&layers), NOW).unwrap();
-    assert_eq!(answer.report.unreadable, None);
-    // The file says the row of layer 1 is in.
-    assert!(answer.layers.is_empty());
+    assert_eq!(answer.report.unreadable, Some(Unreadable::NotAFile));
+    // The target says the row of layer 1 is in, and it was not read.
+    assert_eq!(answer.layers.len(), 1);
+    // The write replaces the link and leaves its target as it was.
+    let _report = note(&dir, &input(&layers), Some(point("next", None)), NOW).unwrap();
+    assert!(std::fs::symlink_metadata(&path).unwrap().is_file());
+    assert_eq!(std::fs::read(&target).unwrap(), kept);
+}
+
+#[test]
+fn a_link_to_nowhere_is_not_read_as_no_file() {
+    let (temporary, dir) = job_dir();
+    let target = temporary.path().join("nowhere");
+    let path = temporary.path().join(FILE_NAME);
+    std::os::unix::fs::symlink(&target, &path).unwrap();
+    let seen = unsent(&dir, &input(&[]), NOW).unwrap();
+    assert_eq!(seen.report.unreadable, Some(Unreadable::NotAFile));
+    let _report = note(&dir, &input(&[]), Some(point("next", None)), NOW).unwrap();
+    assert!(std::fs::symlink_metadata(&path).unwrap().is_file());
+    assert!(!target.exists());
 }

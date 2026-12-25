@@ -14,18 +14,11 @@ pub(crate) const FILE_NAME: &str = "seal-job";
 pub(crate) const TEMPORARY_NAME: &str = ".seal-job.tmp";
 const VERSION: u64 = 1;
 
-/// The open flag with which opening a FIFO does not wait for a writer. The
-/// crate has no dependency that names it.
-#[cfg(any(target_os = "linux", target_os = "android"))]
-const O_NONBLOCK: i32 = 0o4000;
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
-const O_NONBLOCK: i32 = 0x0004;
-
 /// Why a progress file could not be used.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum Unreadable {
-    /// What is at the file's name, after following a link, is a FIFO, a socket
-    /// or a device. Nothing is read from it. The next write replaces it.
+    /// What is at the file's name is a link, a FIFO, a socket or a device. A
+    /// link is not followed and nothing is read. The next write replaces it.
     #[error("the file is not a regular file")]
     NotAFile,
     /// The file is larger than [`MAX_FILE_BYTES`].
@@ -96,12 +89,14 @@ struct Stored {
 /// error, so that a passing fault loses no progress.
 pub(crate) fn load(dir: &JobDir, volume: VolumeId, bind_counter: u64) -> io::Result<Loaded> {
     let path = dir.path.join(FILE_NAME);
-    // Opening a FIFO without the flag waits for a writer that may never come.
-    // What was opened is then looked at, so that nothing can take its place in
-    // between. A directory is left to the read, which fails.
+    // A link would let another file be read as the job, and a link to nowhere
+    // would read as no file. Opening a FIFO without O_NONBLOCK waits for a
+    // writer that may never come. What was opened is then looked at, so that
+    // nothing can take its place in between. A directory is left to the read,
+    // which fails.
     let opened = OpenOptions::new()
         .read(true)
-        .custom_flags(O_NONBLOCK)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(&path);
     let file = match opened {
         Ok(file) => {
@@ -113,9 +108,9 @@ pub(crate) fn load(dir: &JobDir, volume: VolumeId, bind_counter: u64) -> io::Res
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             return Ok(Loaded::Job(Job::default()));
         }
-        // A socket cannot be opened at all.
+        // Neither a link nor a socket can be opened this way.
         Err(error) => {
-            return match std::fs::metadata(&path) {
+            return match std::fs::symlink_metadata(&path) {
                 Ok(found) if is_special(&found) => Ok(Loaded::Unreadable(Unreadable::NotAFile)),
                 _ => Err(error),
             };
@@ -127,7 +122,7 @@ pub(crate) fn load(dir: &JobDir, volume: VolumeId, bind_counter: u64) -> io::Res
     Ok(parse(&bytes, volume, bind_counter))
 }
 
-/// A FIFO, a socket or a device.
+/// A link, a FIFO, a socket or a device.
 fn is_special(found: &std::fs::Metadata) -> bool {
     !found.is_file() && !found.is_dir()
 }
