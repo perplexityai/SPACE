@@ -25,7 +25,6 @@ use pplx_space_request_rate_limits::{
 };
 use pplx_space_sandbox_admission_store::RequestRateBucket;
 
-use super::metrics::normalized_route_segments;
 use super::{ApiHttpSpanMetadata, session_auth};
 use crate::e2b::errors::E2bApiError;
 
@@ -220,18 +219,18 @@ pub(super) fn request_route(method: &Method, raw_path: &str, matched: Option<&st
 
 /// A refusal in the error shape of the API the path belongs to: native under
 /// `/v1` and `/api/v1`, ECW everywhere else, including ECW's template file
-/// upload callback, whose path also starts `v1` once its `/e2b/api` mount is
-/// stripped. A native refusal never reaches the native routes' request-id
-/// layer, so it is given its id here, as that layer would.
+/// upload callback, whose path on a dedicated host also starts `v1`. A
+/// native refusal never reaches the native routes' request-id layer, so it is
+/// given its id here, as that layer would.
 fn refused_response(headers: &HeaderMap, raw_path: &str, retry_after: Duration) -> Response {
     let segments = raw_path
         .trim_matches('/')
         .split('/')
         .filter(|segment| !segment.is_empty())
         .collect::<Vec<_>>();
-    let native = match normalized_route_segments(&segments) {
+    let native = match segments.as_slice() {
         ["v1", "internal", "e2b-files", ..] => false,
-        ["v1", ..] => true,
+        ["v1", ..] | ["api", "v1", ..] => true,
         _ => false,
     };
     if native {

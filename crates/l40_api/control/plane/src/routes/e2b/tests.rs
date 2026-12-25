@@ -1833,6 +1833,7 @@ async fn unmatched_routes_share_one_rate_limit_bucket() -> TestResult {
         (Method::GET, "/v1/unknown-b", true),
         (Method::POST, "/api/v1/unknown-c", true),
         (Method::GET, "/e2b/api/unknown-d", false),
+        (Method::GET, "/e2b/api/v1/unknown-f", false),
         (Method::from_bytes(b"ZZZ")?, "/v1/unknown-e", true),
     ] {
         let response = send_with_credential(&app, method, uri.to_string(), "e2b_rl_other").await?;
