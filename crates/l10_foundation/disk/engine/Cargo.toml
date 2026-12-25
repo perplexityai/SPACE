@@ -17,7 +17,7 @@ libc = { workspace = true }
 nix = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["rt"] }
+tokio = { workspace = true, features = ["rt", "sync"] }
 uuid = { workspace = true, features = ["v7"] }
 zerocopy = { workspace = true, features = ["derive"] }
 

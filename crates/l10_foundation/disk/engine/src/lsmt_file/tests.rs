@@ -6,12 +6,16 @@
 //! probes themselves. The upstream tests of the file helpers are in `tests/carried_file.rs`.
 
 mod carried_file;
+mod carried_readwrite;
 mod port_file;
+mod port_header;
 mod port_io;
 #[cfg(target_os = "linux")]
 mod port_local;
 #[cfg(target_os = "linux")]
 mod port_local_offload;
+#[cfg(target_os = "linux")]
+mod port_readwrite_open;
 #[cfg(target_os = "linux")]
 mod port_release_space;
 #[cfg(target_os = "linux")]
