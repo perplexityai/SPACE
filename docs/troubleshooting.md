@@ -119,7 +119,9 @@ durable, superseded or deleted, and a quarantined sandbox gets none of those
 answers.
 
 The reason code `volume_seal_failed` marks a sandbox whose volume could not be
-sealed. It always needs an operator, and no automatic recovery selects it.
+sealed. It always needs an operator, and no automatic recovery selects it. The
+detection and alert steps below are for the two suspend reasons above, not for
+this one.
 
 **Detect it.**
 
