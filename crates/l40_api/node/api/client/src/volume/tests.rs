@@ -1462,3 +1462,198 @@ async fn a_layer_list_reaches_the_worker_as_sent() {
     let received = AttachVolumeRequest::decode(&bodies[0][5..]).expect("a request");
     assert_eq!(received, request);
 }
+
+/// Frees every read stalled on `pipe`, and leaves a file with `token` there.
+/// The pipe is opened for both ends, so this never blocks, stalled read or not.
+fn release_stalled_reads(pipe: &std::path::Path, token: &str) {
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(pipe)
+        .unwrap();
+    let next = pipe.with_extension("next");
+    std::fs::write(&next, token).unwrap();
+    std::fs::rename(&next, pipe).unwrap(); // later reads get this file
+    drop(held); // stalled reads now end with an empty token
+}
+
+// The token read has its own end. Without it, or with a longer one, a call
+// outlives the limit its caller gave. The two calls run side by side.
+#[tokio::test]
+async fn a_token_read_that_never_ends_holds_each_call_only_to_its_limit() {
+    let Some(pipe) = enter_client_process_with_token_pipe() else {
+        return;
+    };
+    let (mut attacher, attaches) = client_of(Code::Unimplemented).await;
+    let (mut detacher, detaches) = client_of(Code::Unimplemented).await;
+    let limit = Duration::from_millis(800);
+    // A read that may take twice the limit ends after 1.6 s.
+    let late = Duration::from_millis(1200);
+    let started = Instant::now();
+    let attach = async {
+        let answer = attacher.attach_volume_once(attach_request(), limit).await;
+        (answer, started.elapsed())
+    };
+    let detach = async {
+        let answer = detacher.detach_volume_once(detach_request(), limit).await;
+        (answer, started.elapsed())
+    };
+    let ((attach, attach_took), (detach, detach_took)) = tokio::join!(attach, detach);
+    release_stalled_reads(&pipe, OWNED_TOKEN);
+    assert_eq!((attach, detach), (Ok(ATTACH_UNKNOWN), Ok(DETACH_UNKNOWN)));
+    for took in [attach_took, detach_took] {
+        assert!(took >= limit && took < late, "{took:?}");
+    }
+    assert!(attaches.lock().unwrap().is_empty());
+    assert!(detaches.lock().unwrap().is_empty());
+}
+
+/// A token read takes 800 ms of a 1.2 s limit, and the worker never answers.
+/// The call ends at the limit, not the limit after the read (2 s).
+async fn assert_the_wait_is_only_what_is_left(detach: bool) {
+    let Some(pipe) = enter_client_process_with_token_pipe() else {
+        return;
+    };
+    let worker = TimedWorker::default(); // never answers
+    let mut client = client_of_timed(worker.clone()).await;
+    let limit = Duration::from_millis(1200);
+    let late = Duration::from_millis(1600);
+    let writer = feed_after(&pipe, Duration::from_millis(800));
+    let started = Instant::now();
+    if detach {
+        let answer = client.detach_volume_once(detach_request(), limit).await;
+        assert_eq!(answer, Ok(DETACH_UNKNOWN));
+    } else {
+        let answer = client.attach_volume_once(attach_request(), limit).await;
+        assert_eq!(answer, Ok(ATTACH_UNKNOWN));
+    }
+    let took = started.elapsed();
+    writer.join().unwrap();
+    assert_eq!(
+        worker.deadlines().len(),
+        1,
+        "the slow read left time to send"
+    );
+    assert!(took >= limit && took < late, "{took:?}");
+}
+
+#[tokio::test]
+async fn an_attach_after_a_slow_token_read_waits_only_for_what_is_left() {
+    assert_the_wait_is_only_what_is_left(false).await;
+}
+
+#[tokio::test]
+async fn a_detach_after_a_slow_token_read_waits_only_for_what_is_left() {
+    assert_the_wait_is_only_what_is_left(true).await;
+}
+
+// A busy runtime lets the read win over the timer after the limit has passed.
+// Nothing is sent then, and the answer is unknown, not a refusal.
+#[tokio::test]
+async fn a_token_read_past_the_limit_by_a_busy_runtime_is_not_sent() {
+    let Some(pipe) = enter_client_process_with_token_pipe() else {
+        return;
+    };
+    let (mut client, received) = client_of(Code::Unimplemented).await;
+    let writer = feed_after(&pipe, Duration::from_millis(200));
+    let busy = async {
+        tokio::task::yield_now().await;
+        std::thread::sleep(SHORT_TIME + Duration::from_millis(500));
+    };
+    let call = client.attach_volume_once(attach_request(), SHORT_TIME);
+    let (attach, ()) = tokio::join!(call, busy);
+    writer.join().unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(attach, Ok(ATTACH_UNKNOWN));
+    assert!(received.lock().unwrap().is_empty());
+}
+
+/// The bytes of a hex string.
+fn unhex(hex: &str) -> Vec<u8> {
+    hex.as_bytes()
+        .chunks(2)
+        .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+        .collect()
+}
+
+// A round trip cannot see a field that moves to another number. These bytes
+// are written by hand from the numbers of the wire.
+#[test]
+fn the_bytes_of_a_layer_list_follow_the_field_numbers_of_the_wire() {
+    // Fields 1 to 8 of `attach_request()`, as before the list existed.
+    let before = unhex(ATTACH_WITHOUT_LIST_HEX);
+    let mut want = before.clone();
+    want.extend([
+        0x62, // AttachVolumeRequest.layer_list: field 12, length delimited (12*8+2)
+        0xa3, // the list is 163 bytes: low 7 bits, with the "more" bit
+        0x01, // 163: the rest (1*128)
+        0x08, // VolumeLayerList.list_version: field 1, varint
+        0x07, // 7
+        0x10, // VolumeLayerList.node_counter: field 2, varint
+        0x03, // 3
+        0x1a, // VolumeLayerList.org_id: field 3, length delimited
+        0x24, // 36 bytes
+    ]);
+    want.extend(b"44444444-0000-4000-8000-000000000001"); // org_id, 36 ASCII bytes
+    want.extend([
+        0x22, // VolumeLayerList.layers: field 4, length delimited
+        0x77, // one layer of 119 bytes
+        0x0a, // VolumeLayer.layer_id: field 1, length delimited
+        0x24, // 36 bytes
+    ]);
+    want.extend(b"22222222-0000-4000-8000-000000000000"); // layer_id
+    want.extend([
+        0x12, // VolumeLayer.home_volume_id: field 2, length delimited
+        0x24, // 36 bytes
+    ]);
+    want.extend(b"00000000-0000-4000-8000-000000000001"); // home_volume_id
+    want.extend([
+        0x18, // VolumeLayer.size_bytes: field 3, varint
+        0x80, // 4096: low 7 bits (0), with the "more" bit
+        0x20, // 4096: the rest (32*128)
+        0x20, // VolumeLayer.stored: field 4, varint
+        0x01, // true
+        0x2a, // VolumeLayer.sealed_node_id: field 5, length delimited
+        0x24, // 36 bytes
+    ]);
+    want.extend(b"33333333-0000-4000-8000-000000000001"); // sealed_node_id
+    let request = |list| AttachVolumeRequest {
+        layer_list: Some(list),
+        ..attach_request()
+    };
+    assert_eq!(request(layer_list(1)).encode_to_vec(), want);
+
+    // has_point true adds two bytes at the end, and both lengths grow by 2.
+    want[before.len() + 1] = 0xa5; // the list is now 165 bytes
+    let layer_length = before.len() + 3 + 4 + 38 + 1;
+    assert_eq!(want[layer_length], 0x77);
+    want[layer_length] = 0x79; // the layer is now 121 bytes
+    want.extend([
+        0x30, // VolumeLayer.has_point: field 6, varint
+        0x01, // true
+    ]);
+    let mut point = layer_list(1);
+    point.layers[0].has_point = true;
+    assert_eq!(request(point).encode_to_vec(), want);
+}
+
+// A present list, empty or not, is field 12 after the other fields.
+#[test]
+fn a_layer_list_that_is_present_adds_only_field_12() {
+    let without = attach_request().encode_to_vec();
+    for list in [VolumeLayerList::default(), layer_list(0), layer_list(2)] {
+        let request = AttachVolumeRequest {
+            layer_list: Some(list.clone()),
+            ..attach_request()
+        };
+        let mut want = without.clone();
+        prost::encoding::message::encode(12, &list, &mut want);
+        assert_eq!(request.encode_to_vec(), want, "{list:?}");
+        assert_eq!(want[without.len()], 0x62);
+    }
+    let empty = AttachVolumeRequest {
+        layer_list: Some(VolumeLayerList::default()),
+        ..attach_request()
+    };
+    assert_eq!(empty.encode_to_vec().len(), without.len() + 2);
+}
