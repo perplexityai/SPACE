@@ -45,72 +45,118 @@ unchanged.
 
 | File here | Upstream file | sha256 of the upstream file |
 |---|---|---|
-| `src/ctrl.rs` | `storage/ublk/src/ctrl.rs`, lines 109 to 198, 202 to 214 and 225 to 615 | `afde76a8174f67c5a83e14982325aae4b56af554be0fbfa44ce66161a099a231` |
+| `src/ctrl.rs` | `storage/ublk/src/ctrl.rs`, lines 109 to 198, 202 to 214, 225 to 595 and 599 to 614 | `afde76a8174f67c5a83e14982325aae4b56af554be0fbfa44ce66161a099a231` |
 | `src/linux_cap.rs` | `crates/linux-cap/src/lib.rs` | `0e4d50d43383755a62b1a7509d3d1f8ab987aaac4916dcd78f69b68dfba1e599` |
 | `src/ublk_caps.rs` | `storage/ublk/src/ublk_caps.rs` | `39be28f8e6be4ca9640dc652d4d10de1b20fc5e9f0fb969236b2386af80a32e4` |
 | `src/wait.rs` | `storage/ublk/src/lib.rs`, lines 58 to 93 | `89a504fc7d683e1ee53afce4f9f18ecf5d718d1ce4ab3d749eb1f34d1ddc309f` |
 
-Each file starts with a three-line notice. The changes to upstream lines:
+Each ported file names its source path and line range on its first lines. The
+tests that upstream keeps inside `ctrl.rs`, `linux_cap` and `ublk_caps.rs` are
+in `src/ctrl/tests.rs`, `src/linux_cap/tests.rs` and `src/ublk_caps/tests.rs`.
 
-- `ctrl.rs`: the handle has a type parameter, the port, and keeps it in an
-  `Arc` in a private field in place of upstream's public fields `ctrl_file`
-  and `ring`; the future of `update_size` has a clone of that `Arc`, where
-  upstream gives it a clone of the ring and the number of the file
-  descriptor of the control device, so a future of `update_size` that is
-  polled after the handle is dropped still reaches the control device, where
-  upstream's sends to a descriptor number that is closed by then or that
-  names another file; `update_size` has the bound `P: Send + Sync + 'static`;
-  `with_port` holds the lines of upstream's `build` that fill the device
-  info, and the lines of `build` that load the kernel module and open the
-  control device are not here; `get_features` gives the command header and
-  a heap buffer for the feature word to the port, where upstream builds an
-  io_uring entry and sends it to its ring; the memory of a control command
-  that the kernel writes is a heap buffer that the port owns until the
-  completion, upstream passes the address of a variable of the call, which
-  is freed when the call is dropped; the private function `send` takes the
-  port, writes the address and the length of the buffer into the header and
-  gives both to the port; `add_dev` and `get_dev_info` give the port a heap
-  copy of the
-  device info and store the copy that comes back in the handle, where
-  upstream passes the address of the field of the handle; after a call of
-  `add_dev` or `get_dev_info` that is dropped while its command is in
-  flight, the handle keeps the device info that it had, so after a dropped
-  `add_dev` the handle does not hold the id the kernel chose, where
-  upstream's kernel writes to the field of the handle at the completion;
-  in `start_dev` and `end_user_recovery`, the pid in data[0] is written with
-  u64::from(std::process::id()); upstream casts nix's i32 with as; the value is
-  the same; `set_params` and `get_params` give the port a heap copy of the
-  parameters as a `ParamsPayload`, a private struct of `ctrl/port.rs` with
-  the fields of `ublk_params` at their offsets and its 4 padding bytes as a
-  field, where upstream passes the address of a `ublk_params` of the call;
-  the 4 padding bytes of ublk_params (116-119) are zero in the memory the
-  kernel reads, upstream leaves them unset; the commands with no payload
-  give the port an empty
-  payload, with `addr` and `len` 0 as upstream; the error is `CtrlError` and not
-  `anyhow::Error`, with upstream's two texts for each command; the function
-  `encode` makes
-  the command bytes; the control command tail bytes 32-79 are zero, upstream
-  leaves them unset; an assertion holds that the header has no padding; the
-  last four lines declare `added_tests` and `scripted_port`.
-- `linux_cap.rs`: the mask word is taken with `get_mut` and not by index; the
-  capability number is converted with `try_from` and not with `as`; the doc
-  comment of `drop_effective_capability_for_current_thread` says that the
-  drop is not a security boundary; the doc comment of
-  `configure_current_process_capabilities` says that it changes the calling
-  thread only; `rustfmt` put one `prctl` call on one line; the last three
-  lines declare `added_tests`.
-- `ublk_caps.rs`: one added line, `use pplx_space_ublk_uapi as ublk_sys;`;
-  the last three lines declare `added_tests`.
-- `wait.rs`: the path and the schedule of tries are arguments of the private
-  function `wait_for_path`, which holds upstream's loop, and
-  `wait_for_ublk_dev` calls it with upstream's path and upstream's schedule;
-  upstream's two arrays of the schedule, `interval_ms` and `retry_times`, are
-  the constants `INTERVAL_MS` and `RETRY_TIMES` before the function, so that
-  a test can read them, with upstream's values and comment line and with the
-  types that rustc infers for upstream's arrays, `u64` and `i32`; the error
-  is `WaitForDevError` and not `anyhow::Error`; the text for a node that did
-  not appear has no device id before the path, which holds the id; the last
-  two lines declare `added_tests`.
+Compare each ported file with its source at the pin. Run this from this
+directory; it needs `git`, `curl`, `sed` and network access, ignores whitespace
+and prints the insertions and deletions per file:
+
+    re='^// Ported from AgentENV ([^ ]+)( L([0-9]+)-([0-9]+))? at ([0-9a-f]{40})$'; t=$(mktemp)
+    for f in $(grep -rlE "$re" src | sort); do
+      grep -E "$re" "$f" | while read -r line; do
+        src=$(sed -E "s#$re#\1#" <<<"$line"); a=$(sed -E "s#$re#\3#" <<<"$line")
+        b=$(sed -E "s#$re#\4#" <<<"$line"); sha=$(sed -E "s#$re#\5#" <<<"$line")
+        curl -fsSL "https://raw.githubusercontent.com/kvcache-ai/AgentENV/$sha/$src" | sed -n "${a:-1},${b:-\$}p"
+      done > "$t"
+      echo "== $f"; git diff --no-index -w --shortstat "$t" "$f"
+    done; rm -f "$t"
+
+Replace `--shortstat` with `-p` to print the full difference.
+
+## Differences from upstream
+
+Test names are module paths in this crate.
+
+1. A control command goes to the kernel through a `CtrlPort`. The handle has
+   the port as a type parameter and keeps it in a private field, in place of
+   upstream's public fields `ctrl_file` and `ring`. The function `encode` makes
+   the command bytes and `send` gives them, with the payload, to the port.
+   Test: `ctrl::added_tests::get_features_sends_one_command_and_returns_the_word_the_kernel_wrote`.
+2. The port owns the memory that the kernel writes, as a heap buffer, until the
+   completion. Upstream passes the address of a variable of the call, or of a
+   field of the handle, and a call dropped in flight frees it while the kernel
+   can still write.
+   Test: `ctrl::added_tests::the_port_keeps_the_reply_buffer_of_a_dropped_call_until_the_completion`.
+3. It follows from item 2 that a dropped `add_dev` or `get_dev_info` leaves the
+   device info of the handle as it was. After a dropped `add_dev` the handle
+   does not hold the id that the kernel chose.
+   Tests: `ctrl::added_tests::a_dropped_add_dev_leaves_the_handle_without_the_id_that_the_kernel_chose`
+   and `ctrl::added_tests::a_dropped_get_dev_info_leaves_the_device_info_of_the_handle`.
+4. The handle keeps the port in an `Arc`. The future of `update_size` has a
+   share of it, so it still reaches the control device after the handle is
+   dropped; upstream's holds the number of a closed file descriptor.
+   `update_size` has the bound `P: Send + Sync + 'static`.
+   Test: `ctrl::added_tests::update_size_reaches_the_port_after_the_handle_is_dropped`.
+5. Bytes 32 to 79 of a control command are zero; upstream leaves them unset. An
+   assertion at compile time holds that the header has no padding.
+   Test: `ctrl::added_tests::a_command_is_the_header_in_kernel_field_order_and_then_zeros`.
+6. The 4 padding bytes of `ublk_params` (116 to 119) are zero in the memory
+   that the kernel reads; upstream leaves them unset. `set_params` and
+   `get_params` give the port a `ParamsPayload`, a copy with the padding as a
+   field.
+   Test: `ctrl::added_tests::set_params_gives_the_kernel_each_field_at_its_offset_and_zeros_in_the_padding`.
+7. `start_dev` and `end_user_recovery` write the process id with
+   `u64::from(std::process::id())`; upstream casts an `i32` with `as`. The value
+   is the same.
+   Tests: `ctrl::added_tests::start_dev_sends_the_process_id_and_retries_on_eintr`
+   and `ctrl::added_tests::end_user_recovery_sends_the_process_id_and_retries_on_eintr`.
+8. Errors are typed, not `anyhow::Error`. `CtrlError` tells a command that did
+   not reach the kernel (`Submit`) from one that the kernel completed with an
+   error (`Request`), and keeps the cause and its errno. `WaitForDevError`
+   tells an open that a later try does not change (`Open`) from a node that did
+   not appear (`NotAccessible`).
+   Tests: `ctrl::added_tests::get_features_tells_a_command_that_was_not_sent_from_one_the_kernel_refused`
+   and `wait::added_tests::an_error_that_a_later_try_does_not_change_ends_the_wait_with_its_cause`.
+9. The text for a node that did not appear has no device id before the path,
+   which holds the id.
+   Test: `wait::added_tests::a_missing_path_is_tried_through_the_whole_schedule`.
+10. `wait_for_ublk_dev` calls a private `wait_for_path`, which holds upstream's
+    loop and takes the path and the schedule as arguments. The schedule is in
+    the constants `INTERVAL_MS` and `RETRY_TIMES`, with upstream's values.
+    Test: `wait::added_tests::the_default_schedule_is_upstreams`.
+11. `linux_cap` takes the mask word with `get_mut`, not by index, and converts
+    the capability number with `try_from`, not with `as`.
+    Tests: `linux_cap::added_tests::masks_hold_each_capability_once_in_the_word_it_belongs_to`
+    and `linux_cap::added_tests::numbers_outside_0_to_63_are_refused`.
+12. `ublk_caps.rs` takes upstream's `ublk_sys` names from
+    `pplx-space-ublk-uapi`.
+    Test: `ublk_caps::added_tests::local_definitions_equal_the_uapi_constants`.
+13. Comments and layout, with no test because no behaviour changes: two doc
+    comments of `linux_cap.rs` say that dropping a capability is not a security
+    boundary and that configuring the capabilities changes the calling thread
+    only; `rustfmt` puts one `prctl` call on one line; the tests are in sibling
+    files, by the test placement rule of this repository.
+
+## Not ported
+
+T1 of the port has the capability functions and the control commands. It leaves
+out of these files:
+
+- Zero copy (auto-registered buffers): no code here registers or uses such a
+  buffer, because nothing here does I/O. The builder keeps upstream's
+  `zero_copy` switch, which only sets the feature flag, and is off by default.
+- The startup recorder: it records the reads of a start for prefetch, and this
+  crate has no read path.
+- Hot swap of the image: this crate has no target that holds an image.
+- Module loading (`modprobe`, also through `sudo`), and the functions that ask
+  whether the module is there: loading a kernel module is a task of the host's
+  operator, not of a library. Opening `/dev/ublk-control` is not here either,
+  because no port reaches a kernel.
+- Log setup: the program that uses a library sets up its logging.
+- Metrics and slow-request tracking: they measure I/O requests, and this crate
+  has none.
+
+`delete_dev`, which stops and deletes a device by id, is not here: it needs a
+handle on the real control device.
+
+## Dependencies and new files
 
 The dependencies differ from those of upstream's crate,
 `storage/ublk/Cargo.toml`: `thiserror` is here in place of `anyhow`, for the
