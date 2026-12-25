@@ -1819,45 +1819,108 @@ fn statements() -> String {
 /// writes. The rule is for every statement that writes a `volumes` row, of
 /// the verbs of today and of a verb that is added later:
 ///
-/// - its `WHERE` names the row and then the state, or the states, that it
-///   starts from;
+/// - it is spelled `UPDATE volumes SET`, the one form that this rule reads;
+/// - its `WHERE` names the row and then, as a whole term, the state or the
+///   states that it starts from, and no `OR` outside parentheses stands
+///   beside them;
 /// - it sets neither the owner, the organization nor the creation time of
 ///   the volume;
 /// - it is no upsert, and no statement deletes a volume.
 ///
-/// A statement is read from `UPDATE volumes SET` to the end of its string.
+/// A statement is read from its `SET` to the end of its string.
 fn broken_by_the_writes(code: &str) -> Vec<String> {
-    const STARTS: [&str; 2] = [
-        "id = $1 and bind_state = $2",
-        "id = $1 and bind_state = any($2::text[])",
-    ];
+    const STATES: [&str; 2] = ["bind_state = $2", "bind_state = any($2::text[])"];
     let mut broken = Vec::new();
     for other in ["do update", "delete from volumes"] {
         if code.contains(other) {
             broken.push(format!("`{other}`"));
         }
     }
-    for write in code.split("update volumes set").skip(1) {
+    for (table, write) in updates(code) {
+        if table != "volumes" {
+            if names_volumes(table) {
+                broken.push(format!("not `update volumes set`: update {table} set"));
+            }
+            continue;
+        }
         let statement = write
             .split_once('"')
             .map_or(write, |(statement, _)| statement);
         let (set, filter) = statement.split_once(" where ").unwrap_or((statement, ""));
-        if !STARTS.iter().any(|start| filter.starts_with(start)) {
-            broken.push(format!("no state to start from:{statement}"));
+        let after_the_state = filter
+            .strip_prefix("id = $1 and ")
+            .and_then(|filter| STATES.iter().find_map(|state| filter.strip_prefix(state)));
+        let the_state_is_a_whole_term = after_the_state.is_some_and(|rest| {
+            rest.is_empty() || rest.starts_with(" and ") || rest.starts_with(" returning ")
+        });
+        if !the_state_is_a_whole_term {
+            broken.push(format!("no state to start from: {statement}"));
+        } else if outside_parentheses(filter)
+            .split(' ')
+            .any(|word| word == "or")
+        {
+            broken.push(format!("an `or` beside the state: {statement}"));
         }
         for column in ["created_at", "user_id", "org_id"] {
             if set.contains(column) {
-                broken.push(format!("{column} is set:{statement}"));
+                broken.push(format!("{column} is set: {statement}"));
             }
         }
     }
     broken
 }
 
+/// Every `UPDATE` of `code` that names a table: the words between `UPDATE`
+/// and `SET`, and the text after `SET`. A table is written in letters,
+/// digits, spaces and `_ . " \ *` only, so the `UPDATE` of a lock and a word
+/// of the Rust code give nothing.
+fn updates(code: &str) -> Vec<(&str, &str)> {
+    code.split("update ")
+        .skip(1)
+        .filter_map(|after| after.split_once(" set "))
+        .filter(|(table, _)| {
+            table
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || " _.\"\\*".contains(c))
+        })
+        .collect()
+}
+
+/// Whether `table`, the words between `UPDATE` and `SET`, names the table
+/// `volumes` in any spelling: after `ONLY`, with its schema, in quotes, with
+/// `*` or with an alias.
+fn names_volumes(table: &str) -> bool {
+    table.split(' ').any(|word| {
+        let name: String = word
+            .chars()
+            .filter(|c| !matches!(c, '"' | '\\' | '*'))
+            .collect();
+        name.rsplit('.').next() == Some("volumes")
+    })
+}
+
+/// `text` without what stands in parentheses.
+fn outside_parentheses(text: &str) -> String {
+    let mut depth = 0_usize;
+    let mut outside = String::new();
+    for c in text.chars() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            _ if depth == 0 => outside.push(c),
+            _ => {}
+        }
+    }
+    outside
+}
+
 /// The statements of the bind verbs keep the rule of
-/// [`broken_by_the_writes`]. Two examples show that the rule tells a
-/// statement that keeps it from one that breaks it: the second example
-/// names no state in its `WHERE`, and it sets the owner.
+/// [`broken_by_the_writes`]. The examples show that the rule tells a
+/// statement that keeps it from one that breaks it. The second example names
+/// no state in its `WHERE`, and it sets the owner. The next two let every
+/// row pass with an `OR`: one right after the state, one after a later
+/// term. The next three write a volume in a form that the rule does not
+/// read, and the statement of another table is not a write of a volume.
 #[test]
 fn every_write_of_a_volume_names_the_state_it_starts_from() {
     let kept = "\"update volumes set formatted_at = now() where id = $1 and bind_state = $2\"";
@@ -1870,6 +1933,32 @@ fn every_write_of_a_volume_names_the_state_it_starts_from() {
             "user_id is set: user_id = $2 where id = $1",
         ]
     );
+    for (filter, broken) in [
+        (
+            "id = $1 and bind_state = $2 or true",
+            "no state to start from",
+        ),
+        (
+            "id = $1 and bind_state = $2 and node_asked_at is null or true",
+            "an `or` beside the state",
+        ),
+    ] {
+        let statement = format!("formatted_at = now() where {filter}");
+        assert_eq!(
+            broken_by_the_writes(&format!("\"update volumes set {statement}\"")),
+            [format!("{broken}: {statement}")]
+        );
+    }
+    for table in ["only volumes", "public.volumes", "\\\"volumes\\\""] {
+        assert_eq!(
+            broken_by_the_writes(&format!(
+                "\"update {table} set user_id = $2 where id = $1\""
+            )),
+            [format!("not `update volumes set`: update {table} set")]
+        );
+    }
+    let other_table = "\"update volume_mounts set mounted_at = now() where volume_id = $1\"";
+    assert_eq!(broken_by_the_writes(other_table), Vec::<String>::new());
     assert_eq!(broken_by_the_writes(&statements()), Vec::<String>::new());
 }
 
