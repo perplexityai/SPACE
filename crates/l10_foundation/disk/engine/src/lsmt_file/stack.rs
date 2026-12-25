@@ -188,6 +188,9 @@ async fn verify_layer_order(
 // NOTE: the lower_layers.layers order is as following:
 // [top layer, top - 1 layer, ... , bottom layer].
 // Top means the newest (the direct parent of upper) and the bottom means the oldest (base layer).
+/// The returned file opens the files of `upper_layer` again, after its write tasks have
+/// ended. Do not write `upper_layer` after this call: the two would give out the same
+/// places of the files.
 pub async fn stack_files(
     upper_layer: &LSMTFile,
     lower_layers: &LSMTReadOnlyFile,
@@ -203,6 +206,12 @@ pub async fn stack_files(
         upper_layer.virtual_size.load(Ordering::Acquire) != 0,
         "stack_files: the virtual size of the write file is 0; create the write file \
          with the virtual size of the volume"
+    );
+    // Not in the ported source, which opens the write file again without the layers
+    // that it has.
+    ensure!(
+        upper_layer.lower_count() == 0,
+        "stack_files: the write file has lower layers already"
     );
     let lower_index = lower_layers
         .index_view

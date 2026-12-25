@@ -346,6 +346,25 @@ async fn a_hybrid_write_takes_the_place_of_a_zeroed_mapping_that_has_one() {
 }
 
 #[tokio::test]
+async fn a_hybrid_write_over_a_zeroed_mapping_that_is_not_the_first_keeps_its_offset() {
+    let upper = Upper::created(RwLayout::HybridLogStructured, MIB).await;
+    let data_file = fs::OpenOptions::new()
+        .write(true)
+        .open(upper.data_path())
+        .unwrap();
+    data_file.write_all_at(&[0xee; 4096], BLOCK).unwrap();
+    upper.write_records(&[SegmentMapping::new(8, 8, 8, true, 0)]);
+    let file = upper.open(vec![]).await.unwrap();
+
+    let data = pattern(4096, 13);
+    assert_eq!(file.write_at(4096, &data).await.unwrap(), 4096);
+    assert_eq!(upper_mappings(&file).await, [data_mapping(8, 8, 8)]);
+    assert_eq!(records_of(&upper).get(1), Some(&data_mapping(8, 8, 8)));
+    assert_eq!(file.read_at(0, 4096).await.unwrap(), &[0u8; 4096][..]);
+    assert_eq!(file.read_at(4096, 4096).await.unwrap(), &data[..]);
+}
+
+#[tokio::test]
 async fn a_write_gives_its_mapping_the_tag_of_the_upper_layer_and_its_record_tag_0() {
     for layout in LAYOUTS {
         let upper = Upper::created(layout, MIB).await;

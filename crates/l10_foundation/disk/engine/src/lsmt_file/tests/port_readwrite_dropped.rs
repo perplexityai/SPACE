@@ -10,7 +10,7 @@ use crate::lsmt_file::io::virtual_file::VirtualFile;
 use crate::lsmt_file::{LSMTFile, RwLayout, open_file_index, open_file_ro, open_files_ro};
 use async_trait::async_trait;
 use bytes::Bytes;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::Notify;
@@ -26,7 +26,6 @@ pub(super) struct Held {
     pub(super) landed: Arc<Notify>,
     /// The next write puts this many of its bytes into the file and returns an error.
     fail_after: Mutex<Option<usize>>,
-    failed_truncates: AtomicUsize,
 }
 
 impl Held {
@@ -38,7 +37,6 @@ impl Held {
             release: Arc::new(Notify::new()),
             landed: Arc::new(Notify::new()),
             fail_after: Mutex::new(None),
-            failed_truncates: AtomicUsize::new(0),
         })
     }
 
@@ -84,12 +82,6 @@ impl VirtualFile for Held {
     }
 
     async fn truncate(&self, size: u64) -> Result<()> {
-        let fails = self
-            .failed_truncates
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
-        if fails.is_ok() {
-            bail!("the truncate failed");
-        }
         self.inner.truncate(size).await
     }
 }
@@ -223,44 +215,102 @@ async fn a_write_whose_record_failed_is_in_no_index() {
     }
 }
 
+/// What a write gives after an append to the index file failed.
+const NO_WRITE: &str = "an earlier append to the index file failed: no write is taken until \
+                        the file is opened again";
+
 #[tokio::test]
-async fn the_records_of_a_failed_append_do_not_come_back_after_a_later_write() {
-    // How many cuts of the index file fail: none, or the one that follows the failure.
-    for failed_cuts in [0, 1] {
+async fn after_a_failed_append_no_write_is_taken_until_the_file_is_opened_again() {
+    // How many bytes of the two records of the failed write reach the index file.
+    for landed in [0, 5, 16, 31, 32] {
         let set = set(RwLayout::HybridLogStructured).await;
         set.file.write_at(8192, &pattern(4096, 1)).await.unwrap();
 
-        // Two records, one for each side of the block that the upper holds; both reach
-        // the file before the error.
-        set.index.fail_next_write(32);
-        set.index
-            .failed_truncates
-            .store(failed_cuts, Ordering::SeqCst);
-        let err = refused(set.file.write_at(0, &pattern(20480, 2)).await);
+        // One record for each side of the block that the upper holds.
+        set.index.fail_next_write(landed);
+        let failed = pattern(20480, 2);
+        let err = refused(set.file.write_at(0, &failed).await);
         assert_message(&err, "the write failed");
 
-        let later = pattern(4096, 3);
-        set.file.write_at(12288, &later).await.unwrap();
+        // A new block, and the block that would be written in place.
+        let before = set.upper.data.size().await.unwrap();
+        let bytes = set.file.read_at(0, 20480).await.unwrap();
+        for offset in [32768, 8192] {
+            let err = refused(set.file.write_at(offset, &pattern(4096, 3)).await);
+            assert_message(&err, NO_WRITE);
+        }
+        assert_eq!(set.upper.data.size().await.unwrap(), before, "{landed}");
+        assert!(
+            set.file.read_at(0, 20480).await.unwrap() == bytes,
+            "{landed}"
+        );
 
-        let bytes = read_and_reopened(&set, 20480).await;
-        assert!(block(&bytes, 3) == later, "{failed_cuts}");
-        assert!(block(&bytes, 0).iter().all(|byte| *byte == 0));
-        assert_eq!(records_of(&set.upper).len(), 2, "{failed_cuts}");
+        // The open takes the whole records, which name bytes of the failed write, and
+        // cuts the part of one.
+        let file = set.upper.open(vec![]).await.unwrap();
+        let read = file.read_at(0, 20480).await.unwrap();
+        let zeros = [0; 4096];
+        for (number, record) in [(0, 0), (1, 0), (3, 1), (4, 1)] {
+            let expected = match landed >= (record + 1) * 16 {
+                true => block(&failed, number),
+                false => &zeros[..],
+            };
+            assert!(block(&read, number) == expected, "{landed} {number}");
+        }
+        assert!(block(&read, 2) == block(&failed, 2), "{landed}");
+        assert_eq!(records_of(&set.upper).len(), 1 + landed / 16, "{landed}");
+
+        // What this open takes stays over the records of the failed write.
+        let later = pattern(20480, 4);
+        file.write_at(0, &later).await.unwrap();
+        drop(file);
+        let file = set.upper.open(vec![]).await.unwrap();
+        assert!(file.read_at(0, 20480).await.unwrap() == later, "{landed}");
     }
 }
 
 #[tokio::test]
-async fn an_index_file_that_cannot_be_cut_takes_no_record() {
-    let set = set(RwLayout::LogStructured).await;
+async fn a_write_that_waits_for_a_failed_write_is_refused() {
+    let set = set(RwLayout::HybridLogStructured).await;
+    set.file.write_at(8192, &pattern(4096, 1)).await.unwrap();
+
+    // The first write is held at its data and then fails its append. The second one is of
+    // the block that the upper holds: it would be written in place and add no record.
+    set.data.hold_next_write();
+    set.index.fail_next_write(0);
+    let (file, failed) = (set.file.clone(), pattern(12288, 2));
+    let first = tokio::spawn(async move { file.write_at(0, &failed).await });
+    set.data.reached.notified().await;
+    let file = set.file.clone();
+    let mut second = tokio::spawn(async move { file.write_at(8192, &pattern(4096, 3)).await });
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), &mut second)
+            .await
+            .is_err(),
+        "the second write did not wait"
+    );
+    set.data.release.notify_one();
+
+    assert_message(&refused(first.await.unwrap()), "the write failed");
+    assert_message(&refused(second.await.unwrap()), NO_WRITE);
+    let read = set.file.read_at(8192, 4096).await.unwrap();
+    assert!(read == pattern(12288, 2)[8192..]);
+}
+
+#[tokio::test]
+async fn a_write_beside_a_failed_append_adds_no_record() {
+    let set = set(RwLayout::HybridLogStructured).await;
+
+    set.data.hold_next_write();
+    let file = set.file.clone();
+    let beside = tokio::spawn(async move { file.write_at(32768, &pattern(4096, 3)).await });
+    set.data.reached.notified().await;
     set.index.fail_next_write(16);
-    set.index.failed_truncates.store(2, Ordering::SeqCst);
     let err = refused(set.file.write_at(0, &pattern(4096, 2)).await);
     assert_message(&err, "the write failed");
+    set.data.release.notify_one();
 
-    let err = refused(set.file.write_at(4096, &pattern(4096, 3)).await);
-    assert_message(&err, "the truncate failed");
-
-    set.file.write_at(8192, &pattern(4096, 4)).await.unwrap();
+    assert_message(&refused(beside.await.unwrap()), NO_WRITE);
     assert_eq!(records_of(&set.upper).len(), 1);
 }
 

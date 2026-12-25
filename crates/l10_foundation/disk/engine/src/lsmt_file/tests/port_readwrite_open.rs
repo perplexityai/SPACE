@@ -420,6 +420,14 @@ async fn open_gives_a_nil_uuid_for_a_header_without_one() {
         .open(upper.data_path())
         .unwrap();
     file.write_all_at(header.as_bytes(), 0).unwrap();
+    // The index file of the upper has the same field.
+    let (mut header, _) = block_at(&upper.index_path(), 0);
+    header.uuid = [0u8; 37];
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .open(upper.index_path())
+        .unwrap();
+    file.write_all_at(header.as_bytes(), 0).unwrap();
 
     let file = upper.open(vec![]).await.unwrap();
     assert_eq!(file.get_uuid(0).unwrap(), Uuid::nil());

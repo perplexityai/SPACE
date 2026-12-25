@@ -533,6 +533,15 @@ async fn open_files_ro_refuses_no_file_and_too_many_files() {
     assert_eq!(read_all(&ro).await[..BLOCK], [1; BLOCK]);
 }
 
+/// Without the check of the list this call never ends, so it has a time limit.
+#[tokio::test]
+async fn open_files_ro_of_no_file_ends_with_an_error() {
+    let answer = tokio::time::timeout(std::time::Duration::from_secs(10), open_files_ro(&[]))
+        .await
+        .expect("the call did not end");
+    assert_message(&refused(answer.map(drop)), "empty file list");
+}
+
 #[tokio::test]
 async fn open_files_ro_names_the_layer_that_fails() {
     let dir = TempDir::new().unwrap();
@@ -1180,6 +1189,18 @@ async fn extents_of_two_layers_that_touch_in_the_image_and_in_their_files_are_tw
 }
 
 #[tokio::test]
+async fn read_at_into_past_the_end_gives_the_bytes_up_to_it_and_leaves_the_rest() {
+    let dir = TempDir::new().unwrap();
+    let writes = [(0, 1), (BLOCK as u64, 2)];
+    let layer = write_layer(&dir, "short", 8192, &writes, Uuid::now_v7(), None);
+    let ro = open_file_ro(layer).await.unwrap();
+    let mut dst = vec![0xEE; 2 * BLOCK];
+    assert_eq!(ro.read_at_into(4096, &mut dst).await.unwrap(), BLOCK);
+    assert_eq!(dst[..BLOCK], [2; BLOCK]);
+    assert_eq!(dst[BLOCK..], [0xEE; BLOCK]);
+}
+
+#[tokio::test]
 async fn read_at_into_writes_zeros_over_the_buffer_for_a_zeroed_mapping() {
     let dir = TempDir::new().unwrap();
     let records = [SegmentMapping::new(8, 8, 0, true, 0)];
@@ -1247,7 +1268,7 @@ fn bad_lists() -> [[SegmentMapping; 2]; 2] {
         ],
         [
             SegmentMapping::new(0, 16, 8, false, 0),
-            SegmentMapping::new(8, 8, 24, false, 0),
+            SegmentMapping::new(8, 8, 16, false, 0),
         ],
     ]
 }

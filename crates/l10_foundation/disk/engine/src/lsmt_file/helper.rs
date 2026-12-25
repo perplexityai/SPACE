@@ -24,6 +24,10 @@ use crate::lsmt_file::io::virtual_file::VirtualFile;
 use crate::lsmt_index::format::{DiskSegmentMapping, HeaderTrailer};
 use crate::lsmt_index::index::{Segment, SegmentMapping};
 
+/// The offset of the record of length 0 that fills an unused place of an index: all 50
+/// bits set.
+const UNUSED_OFFSET: u64 = (1 << 50) - 1;
+
 /// Validate the headers and physical layout of an unsealed RW layer pair.
 ///
 /// This is intended for external tools that mutate an OverlayBD upper in place
@@ -345,26 +349,31 @@ pub(super) fn ensure_whole_sectors(virtual_size: u64) -> Result<()> {
     Ok(())
 }
 
+/// Not a function of the ported source, where this is the header branch of [`verify_ht`]:
+/// it is apart because `write_sparse_upper` holds its file by reference, not in an `Arc`.
+pub(super) async fn verify_header(file: &dyn VirtualFile) -> Result<HeaderTrailer> {
+    let mut bytes = vec![0u8; HEADER_SIZE as usize];
+    let read = file.read_at_into(0, &mut bytes).await?;
+    ensure!(
+        read >= size_of::<HeaderTrailer>(),
+        "failed to read file header."
+    );
+    let (head, _) = bytes.split_at(size_of::<HeaderTrailer>());
+    let ht = HeaderTrailer::read_from_bytes(head).map_err(|_| FileError::msg("Invalid header"))?;
+    ensure!(
+        ht.verify_magic() && ht.is_header(),
+        "header magic/type don't match"
+    );
+    Ok(ht)
+}
+
 pub(super) async fn verify_ht(
     file: &Arc<dyn VirtualFile>,
     is_trailer: bool,
     file_size: u64,
 ) -> Result<HeaderTrailer> {
     if !is_trailer {
-        let mut bytes = vec![0u8; HEADER_SIZE as usize];
-        let read = file.read_at_into(0, &mut bytes).await?;
-        ensure!(
-            read >= size_of::<HeaderTrailer>(),
-            "failed to read file header."
-        );
-        let (head, _) = bytes.split_at(size_of::<HeaderTrailer>());
-        let ht =
-            HeaderTrailer::read_from_bytes(head).map_err(|_| FileError::msg("Invalid header"))?;
-        ensure!(
-            ht.verify_magic() && ht.is_header(),
-            "header magic/type don't match"
-        );
-        Ok(ht)
+        verify_header(file.as_ref()).await
     } else {
         ensure!(file_size >= HEADER_SIZE, "File too small for trailer");
         let trailer_offset = file_size - HEADER_SIZE;
@@ -476,7 +485,23 @@ pub(super) async fn load_sealed_layer_index(
     );
     let count =
         usize::try_from(index_size).context("readonly layer index size does not fit usize")?;
-    load_index_and_reset_tags(file, index_offset, count).await
+    let mappings = load_index_and_reset_tags(file, index_offset, count).await?;
+    // Not in the ported source: the bytes of a record lie between the header block and
+    // the index.
+    for m in mappings.iter().filter(|m| !m.zeroed) {
+        let end = m
+            .moffset
+            .checked_add(u64::from(m.length()))
+            .and_then(|sector| sector.checked_mul(ALIGNMENT));
+        ensure!(
+            m.moffset >= HEADER_SIZE / ALIGNMENT && end.is_some_and(|end| end <= index_offset),
+            "sealed layer index has a mapping outside the data of the layer: {} sectors at \
+             sector {}",
+            m.length(),
+            m.moffset
+        );
+    }
+    Ok(mappings)
 }
 
 /// An empty vector with room for `count` items. Where the memory cannot be taken, the
@@ -527,9 +552,13 @@ async fn load_index(
             .map_err(|_| FileError::msg("Invalid DiskSegmentMapping"))?;
 
         let mut m = dm.to_memory()?;
-        if m.length() == 0 || m.offset() == u64::MAX {
+        // Not in the ported source, which skips every record of length 0: only the
+        // record of an unused place is skipped. A record of that offset with a length
+        // is that of the last sector that a record can name.
+        if m.offset() == UNUSED_OFFSET && m.length() == 0 {
             continue;
         }
+        ensure!(m.length() != 0, "the index has a record of length 0");
         ensure!(
             m.zeroed || m.has_physical_range(),
             "data mapping has no physical offset"
