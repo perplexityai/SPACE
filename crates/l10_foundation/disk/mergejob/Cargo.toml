@@ -19,8 +19,5 @@ tracing = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
-pplx-space-metrics-emit = { workspace = true, features = ["test-capture"] }
-pplx-space-observability = { workspace = true, features = ["test-capture"] }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt", "test-util"] }
-tracing-subscriber = { workspace = true }

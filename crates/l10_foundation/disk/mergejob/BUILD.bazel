@@ -38,7 +38,6 @@ space_rust_test(
     aliases = {
         "//crates/l10_foundation/disk/merge:lib": "pplx_space_disk_merge",
         "//crates/l10_foundation/metrics/emit:lib": "pplx_space_metrics_emit",
-        "//crates/l10_foundation/observability:lib": "pplx_space_observability",
     },
     crate_features = ["default"],
     crate_name = "pplx_space_disk_mergejob",
@@ -48,12 +47,10 @@ space_rust_test(
     deps = [
         "//crates/l10_foundation/disk/merge:lib",
         "//crates/l10_foundation/metrics/emit:lib",
-        "//crates/l10_foundation/observability:lib",
         "@crates//:tempfile-3.27.0",
         "@crates//:thiserror-2.0.20",
         "@crates//:tokio-1.53.3",
         "@crates//:tracing-0.1.44",
-        "@crates//:tracing-subscriber-0.3.23",
         "@crates//:uuid-1.26.1",
     ],
 )

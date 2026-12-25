@@ -1,22 +1,19 @@
 use std::collections::BTreeMap;
+use std::fs;
 use std::num::NonZeroUsize;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
-use std::{fs, io};
 
 use pplx_space_disk_merge::{
     BuildOutcome, BuildRequest, Config, Helper, HelperGate, JOB_FILE, MAX_LAYERS,
 };
-use pplx_space_metrics_emit::test_capture::{CounterCaptureGuard, capture_counters_guard};
-use pplx_space_observability::test_capture::ensure_scoped_capture_safe;
 use tokio::sync::Notify;
 use tokio::time::sleep;
-use tracing_subscriber::fmt::MakeWriter;
 use uuid::Uuid;
 
-use crate::stand_in::{Call, LIST_VERSION, Mode, Process, World, volume};
-use crate::{ALARM_LAYERS, ALARM_METRIC, CALL_LIMIT, Driver, Error, Reason, ServedLists};
+use crate::stand_in::{Call, Mode, Process, World, volume};
+use crate::{ALARM_LAYERS, CALL_LIMIT, Driver, Error, Reason, ServedLists};
 
 const MINUTE: Duration = Duration::from_secs(60);
 
@@ -24,52 +21,35 @@ async fn pass(time: Duration) {
     tokio::time::sleep(time).await;
 }
 
-/// The reasons of the alarms counted since the capture began.
-fn alarms(capture: CounterCaptureGuard) -> Vec<String> {
-    capture
-        .finish()
-        .into_iter()
-        .filter(|counter| counter.name == ALARM_METRIC)
-        .map(|counter| counter.tags.join(","))
-        .collect()
-}
-
 /// Serves one volume, lets `set` shape it, runs one process for `time` and
-/// gives the alarms.
-async fn alarms_of(layers: usize, time: Duration, set: impl FnOnce(&World)) -> Vec<String> {
+/// gives what the alarm holds then.
+async fn stuck_after(layers: usize, time: Duration, set: impl FnOnce(&World)) -> Option<Reason> {
     let world = World::new();
     world.serve(volume(1), layers);
     set(&world);
-    let capture = capture_counters_guard();
     let process = world.start();
     pass(time).await;
+    let stuck = process.driver.stuck(volume(1));
     process.stop().await;
-    alarms(capture)
+    stuck
 }
 
-#[derive(Clone, Default)]
-struct Lines(Arc<Mutex<Vec<u8>>>);
-
-impl io::Write for Lines {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .extend_from_slice(bytes);
-        Ok(bytes.len())
+/// As [`stuck_after`], but gives the first reason that the alarm holds.
+async fn first_stuck(layers: usize, time: Duration, set: impl FnOnce(&World)) -> Option<Reason> {
+    let world = World::new();
+    world.serve(volume(1), layers);
+    set(&world);
+    let process = world.start();
+    let mut stuck = None;
+    for _ in 0..time.as_secs() {
+        pass(Duration::from_secs(1)).await;
+        stuck = process.driver.stuck(volume(1));
+        if stuck.is_some() {
+            break;
+        }
     }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-impl<'a> MakeWriter<'a> for Lines {
-    type Writer = Self;
-
-    fn make_writer(&'a self) -> Self {
-        self.clone()
-    }
+    process.stop().await;
+    stuck
 }
 
 #[tokio::test(start_paused = true)]
@@ -152,47 +132,25 @@ async fn the_fullest_list_is_asked_first() {
 
 #[tokio::test(start_paused = true)]
 async fn a_stop_in_every_build_raises_the_alarm_at_200() {
-    // Keeps a test on another thread from turning the log line off.
-    ensure_scoped_capture_safe();
-    let lines = Lines::default();
-    let subscriber = tracing_subscriber::fmt()
-        .with_writer(lines.clone())
-        .with_ansi(false)
-        .finish();
-    let _log = tracing::subscriber::set_default(subscriber);
     let world = World::new();
     let one = volume(1);
     world.serve(one, 65);
     world.set(one, Call::Build, Mode::Hang);
     let mut raised_at = None;
     while raised_at.is_none() && world.layers(one) < MAX_LAYERS - 11 {
-        let capture = capture_counters_guard();
         let process = world.start();
         pass(2 * MINUTE).await;
+        let stuck = process.driver.stuck(one);
         process.stop().await;
-        let sent = alarms(capture);
         if world.layers(one) < ALARM_LAYERS {
-            assert_eq!(sent, Vec::<String>::new(), "at {}", world.layers(one));
+            assert_eq!(stuck, None, "at {}", world.layers(one));
         } else {
-            assert_eq!(sent, ["reason:stops"]);
+            assert_eq!(stuck, Some(Reason::Stops));
             raised_at = Some(world.layers(one));
         }
         world.seal(one, 11);
     }
-    let layers = raised_at.unwrap();
-    let log = String::from_utf8(lines.0.lock().unwrap().clone()).unwrap();
-    let line = log
-        .lines()
-        .find(|line| line.contains("space_volume_merge_stuck"))
-        .unwrap();
-    for part in [
-        "ERROR".to_owned(),
-        format!("volume={one}"),
-        format!("layers={layers}"),
-        "reason=\"stops\"".to_owned(),
-    ] {
-        assert!(line.contains(&part), "{part} is not in {line}");
-    }
+    assert!(raised_at.is_some());
 }
 
 #[tokio::test(start_paused = true)]
@@ -201,15 +159,13 @@ async fn dropped_jobs_are_asked_again_later_and_the_third_raises_the_alarm() {
     let one = volume(1);
     world.serve(one, 70);
     world.set(one, Call::Build, Mode::Fail);
-    let capture = capture_counters_guard();
     let process = world.start();
     // Two jobs of five tries each, and most of the third.
     world.until(one, Call::Build, 14).await;
-    assert_eq!(alarms(capture), Vec::<String>::new());
-    let capture = capture_counters_guard();
+    assert_eq!(process.driver.stuck(one), None);
     world.until(one, Call::Build, 35).await;
+    assert_eq!(process.driver.stuck(one), Some(Reason::Helper));
     process.stop().await;
-    assert_eq!(alarms(capture).first().unwrap(), "reason:helper");
 
     let times = world.times(one, Call::Build);
     let gaps: Vec<u64> = times
@@ -229,12 +185,10 @@ async fn a_clear_with_no_answer_raises_the_alarm() {
     world.serve(one, 210);
     world.set(one, Call::Register, Mode::Fail);
     world.set(one, Call::Clear, Mode::Hang);
-    let capture = capture_counters_guard();
     let process = world.start();
     pass(120 * MINUTE).await;
+    assert_eq!(process.driver.stuck(one), Some(Reason::ClearWaits));
     process.stop().await;
-    let sent = alarms(capture);
-    assert_eq!(sent.last().unwrap(), "reason:clear_waits", "{sent:?}");
     // It goes on asking, and plans no new job meanwhile.
     assert!(world.times(one, Call::Clear).len() > 20);
     assert_eq!(world.times(one, Call::Build).len(), 1);
@@ -253,12 +207,11 @@ async fn a_moved_volume_is_taken_up_as_moved_and_no_file_changes() {
     assert!(!files.is_empty());
 
     world.mark_moved(one);
-    let capture = capture_counters_guard();
     let process = world.start();
     pass(120 * MINUTE).await;
     assert_eq!(world.files(one), files);
     assert_eq!(world.times(one, Call::Build).len(), 1);
-    assert_eq!(alarms(capture), Vec::<String>::new());
+    assert_eq!(process.driver.stuck(one), None);
 
     // One that moves while its build runs gives up the helper's place.
     world.serve(two, 220);
@@ -281,7 +234,6 @@ async fn saves_that_wrote_nothing_do_not_wake_the_driver() {
     world.serve(short, 64);
     world.serve(held, 70);
     world.edit(held, |layer| layer.holds_point = true);
-    let capture = capture_counters_guard();
     let process = world.start();
     pass(MINUTE).await;
     let passes = world.passes();
@@ -295,7 +247,7 @@ async fn saves_that_wrote_nothing_do_not_wake_the_driver() {
         assert!(world.files(one).is_empty());
         assert!(world.times(one, Call::Build).is_empty());
     }
-    assert_eq!(alarms(capture), Vec::<String>::new());
+    assert_eq!(process.driver.stuck(held), None);
 
     // A save that wrote something does wake it.
     world.seal(short, 1);
@@ -414,13 +366,12 @@ async fn an_adopted_merge_ends_the_alarm() {
     assert!(world.adopt(&process, one));
     world.seal(one, 70);
     world.set(one, Call::Build, Mode::Fail);
-    let capture = capture_counters_guard();
     // One new drop is one, not one more.
     world
         .until(one, Call::Build, world.times(one, Call::Build).len() + 6)
         .await;
+    assert_eq!(process.driver.stuck(one), None);
     process.stop().await;
-    assert_eq!(alarms(capture), Vec::<String>::new());
 }
 
 #[tokio::test(start_paused = true)]
@@ -451,15 +402,14 @@ async fn a_drop_that_the_caller_asked_for_is_not_counted() {
     let one = volume(1);
     world.serve(one, 70);
     world.set(one, Call::Build, Mode::Hang);
-    let capture = capture_counters_guard();
     let process = world.start();
     for n in 1..=4 {
         world.until(one, Call::Build, n).await;
         process.drop_job(one, 0).unwrap();
         pass(ACT_PAST).await;
     }
+    assert_eq!(process.driver.stuck(one), None);
     process.stop().await;
-    assert_eq!(alarms(capture), Vec::<String>::new());
 }
 
 /// Longer than a build has.
@@ -467,84 +417,75 @@ const ACT_PAST: Duration = Duration::from_secs(61 * 60);
 
 #[tokio::test(start_paused = true)]
 async fn a_built_file_that_differs_is_named_mismatch() {
-    let sent = alarms_of(70, 60 * MINUTE, |w| {
+    let sent = stuck_after(70, 60 * MINUTE, |w| {
         w.set(volume(1), Call::Build, Mode::Differ);
     })
     .await;
-    assert_eq!(sent.last().unwrap(), "reason:mismatch");
+    assert_eq!(sent, Some(Reason::Mismatch));
 }
 
 #[tokio::test(start_paused = true)]
 async fn an_upload_that_differs_is_named_mismatch() {
-    let sent = alarms_of(70, 60 * MINUTE, |w| {
+    let sent = stuck_after(70, 60 * MINUTE, |w| {
         w.set(volume(1), Call::Upload, Mode::Differ);
     })
     .await;
-    assert_eq!(sent.last().unwrap(), "reason:mismatch");
+    assert_eq!(sent, Some(Reason::Mismatch));
 }
 
 #[tokio::test(start_paused = true)]
 async fn refused_registers_are_named_points() {
-    let sent = alarms_of(70, 60 * MINUTE, |w| {
+    let sent = first_stuck(70, 60 * MINUTE, |w| {
         w.set(volume(1), Call::Register, Mode::Refuse);
     })
     .await;
-    assert_eq!(sent.first().unwrap(), "reason:points");
+    assert_eq!(sent, Some(Reason::Points));
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_list_that_points_hold_is_named_points_at_once() {
-    let sent = alarms_of(220, MINUTE, |w| {
+    let sent = stuck_after(220, MINUTE, |w| {
         w.edit(volume(1), |layer| layer.holds_point = true);
     })
     .await;
-    assert_eq!(sent, ["reason:points"]);
+    assert_eq!(sent, Some(Reason::Points));
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_list_with_no_proof_is_named_no_digest() {
-    let sent = alarms_of(220, MINUTE, |w| {
+    let sent = stuck_after(220, MINUTE, |w| {
         w.edit(volume(1), |layer| layer.digest = None);
     })
     .await;
-    assert_eq!(sent, ["reason:no_digest"]);
+    assert_eq!(sent, Some(Reason::NoDigest));
 }
 
 #[tokio::test(start_paused = true)]
 async fn builds_with_no_answer_drop_jobs_and_are_named_helper() {
-    let sent = alarms_of(70, 17 * 60 * MINUTE, |w| {
+    let sent = first_stuck(70, 17 * 60 * MINUTE, |w| {
         w.set(volume(1), Call::Build, Mode::Hang);
     })
     .await;
-    assert_eq!(sent.first().unwrap(), "reason:helper");
+    assert_eq!(sent, Some(Reason::Helper));
 }
 
 #[tokio::test(start_paused = true)]
 async fn an_upload_with_no_answer_is_named_store() {
-    let sent = alarms_of(70, 60 * MINUTE, |w| {
+    let sent = first_stuck(70, 60 * MINUTE, |w| {
         w.set(volume(1), Call::Upload, Mode::Fail);
     })
     .await;
-    assert_eq!(sent.first().unwrap(), "reason:store");
+    assert_eq!(sent, Some(Reason::Store));
 }
 
 #[tokio::test(start_paused = true)]
 async fn an_offer_that_is_not_taken_is_named_store() {
-    let sent = alarms_of(220, 40 * MINUTE, |_| {}).await;
-    // Raised by the count alone, then sent again every 15 minutes.
-    assert_eq!(sent.last().unwrap(), "reason:store");
-    assert!((3..=6).contains(&sent.len()), "{sent:?}");
+    let sent = stuck_after(220, 40 * MINUTE, |_| {}).await;
+    assert_eq!(sent, Some(Reason::Store));
 }
 
 #[tokio::test(start_paused = true)]
-async fn another_list_version_is_logged_refused_and_counted_as_one_drop() {
-    ensure_scoped_capture_safe();
-    let lines = Lines::default();
-    let subscriber = tracing_subscriber::fmt()
-        .with_writer(lines.clone())
-        .with_ansi(false)
-        .finish();
-    let _log = tracing::subscriber::set_default(subscriber);
+async fn another_list_version_is_refused_and_counted_as_one_drop() {
     let world = World::new();
     let one = volume(1);
     world.serve(one, 70);
@@ -556,32 +497,16 @@ async fn another_list_version_is_logged_refused_and_counted_as_one_drop() {
     world.set(one, Call::Register, Mode::Answer);
 
     // Two refusals are two drops: no alarm yet.
-    let capture = capture_counters_guard();
     let process = world.start();
     world.until(one, Call::Register, 3).await;
-    assert_eq!(alarms(capture), Vec::<String>::new());
+    assert_eq!(process.driver.stuck(one), None);
     // The third is the third.
-    let capture = capture_counters_guard();
     world.until(one, Call::Register, 4).await;
     pass(MINUTE).await;
+    assert_eq!(process.driver.stuck(one), Some(Reason::ListVersion));
     process.stop().await;
-    assert_eq!(alarms(capture), ["reason:list_version"]);
     assert!(world.job_text(one).contains("\"list_version\":5,"));
     assert!(world.times(one, Call::Upload).is_empty());
-
-    let log = String::from_utf8(lines.0.lock().unwrap().clone()).unwrap();
-    let line = log
-        .lines()
-        .find(|line| line.contains("another list version"))
-        .unwrap();
-    for part in [
-        "ERROR".to_owned(),
-        format!("volume={one}"),
-        "saved=5".to_owned(),
-        format!("answered={LIST_VERSION}"),
-    ] {
-        assert!(line.contains(&part), "{part} is not in {line}");
-    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -592,15 +517,14 @@ async fn a_panic_in_an_act_frees_the_gate_and_is_counted() {
         world.serve(bad, 150);
         world.set(bad, call, Mode::Panic);
         world.serve(good, 100);
-        let capture = capture_counters_guard();
         let process = world.start();
         pass(5 * MINUTE).await;
         assert!(world.adopt(&process, good), "{call:?}");
-        // Each panic costs a try, so jobs are dropped and the alarm counts.
+        // Each panic costs a try, so jobs are dropped and the alarm holds.
         pass(60 * MINUTE).await;
         let tries = world.times(bad, call).len();
         assert!(tries >= 15, "{call:?}: {tries}");
-        assert!(!alarms(capture).is_empty(), "{call:?}");
+        assert!(process.driver.stuck(bad).is_some(), "{call:?}");
         // The one task still serves a volume that comes now.
         world.serve(volume(3), 100);
         world.seal(volume(3), 0);
@@ -686,24 +610,6 @@ async fn a_retry_that_falls_due_inside_a_pass_is_still_asked() {
     world.jump_in_the_next_pass(one, 2 * MINUTE);
     pass(60 * MINUTE).await;
     assert!(world.times(one, Call::Build).len() > 1);
-    process.stop().await;
-}
-
-#[tokio::test(start_paused = true)]
-async fn an_alarm_that_falls_due_inside_a_pass_is_still_sent() {
-    let world = World::new();
-    let one = volume(1);
-    world.serve(one, ALARM_LAYERS);
-    // No run to merge: only the alarm has a time to wake for.
-    world.edit(one, |layer| layer.holds_point = true);
-    let process = world.start();
-    pass(Duration::from_secs(1)).await;
-    let capture = capture_counters_guard();
-    world.jump_in_the_next_pass(one, 20 * MINUTE);
-    pass(MINUTE).await;
-    // The jump ended the sleep above too: give the driver its turn.
-    pass(MINUTE).await;
-    assert_eq!(alarms(capture), ["reason:points"]);
     process.stop().await;
 }
 

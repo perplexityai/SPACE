@@ -6870,12 +6870,10 @@ version = "0.8.3"
 dependencies = [
  "pplx-space-disk-merge",
  "pplx-space-metrics-emit",
- "pplx-space-observability",
  "tempfile",
  "thiserror 2.0.20",
  "tokio",
  "tracing",
- "tracing-subscriber",
  "uuid",
 ]
 
