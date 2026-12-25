@@ -468,9 +468,15 @@ async fn a_bad_job_file_is_an_error_until_discarded() {
             other => panic!("{content}: {other:?}"),
         }
         assert!(path.exists());
-        assert_eq!(discard(v.directory.path()).unwrap(), Discarded::Removed);
+        assert_eq!(
+            discard(v.directory.path(), false).unwrap(),
+            Discarded::Removed
+        );
         assert_eq!(v.restart().unwrap(), TakeUp::NoJob);
-        assert_eq!(discard(v.directory.path()).unwrap(), Discarded::NoJob);
+        assert_eq!(
+            discard(v.directory.path(), false).unwrap(),
+            Discarded::NoJob
+        );
     }
 }
 
