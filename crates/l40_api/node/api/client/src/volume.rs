@@ -5,10 +5,14 @@
 //!
 //! Each call has a time limit, which its caller gives. The worker is told the
 //! limit as the deadline of the call, and the client waits no longer than the
-//! limit itself. No answer inside the limit is an unknown outcome too.
-use std::time::Duration;
+//! limit itself. The bearer token is read inside the limit too: a call whose
+//! token is not read in time is not sent. No answer inside the limit is an
+//! unknown outcome.
+use std::time::{Duration, Instant};
 
+use pplx_space_bearer_token::{SpaceBearerToken, space_bearer_metadata};
 use pplx_space_guest_process::{normalize_volume_mount_subpath, validate_volume_mount_paths};
+use tonic::metadata::{Ascii, MetadataValue};
 
 use crate::connected::RuntimeClient;
 use crate::proto::{
@@ -221,15 +225,44 @@ fn detach_reply(
     }
 }
 
+/// Reads the bearer token of `kind` on the blocking pool and waits for it no
+/// longer than `time_left`. A read of the token file can stall, and a timer
+/// cannot cut short a read that runs inside the future it times. The result of
+/// a read that ends late is dropped.
+async fn bearer_token_within(
+    kind: SpaceBearerToken,
+    time_left: Duration,
+) -> Result<MetadataValue<Ascii>, tonic::Status> {
+    let read = tokio::task::spawn_blocking(move || space_bearer_metadata(kind));
+    let unattached = |error: &dyn std::fmt::Display| {
+        tonic::Status::unavailable(format!(
+            "failed to attach {} bearer token: {error}",
+            kind.as_str()
+        ))
+    };
+    match tokio::time::timeout(time_left, read).await {
+        Ok(Ok(Ok(token))) => Ok(token),
+        Ok(Ok(Err(error))) => Err(unattached(&error)),
+        Ok(Err(error)) => Err(unattached(&error)),
+        Err(_) => Err(tonic::Status::deadline_exceeded(
+            "no bearer token inside the time limit",
+        )),
+    }
+}
+
 /// Sends one request once, with `time_left` as the deadline of the call and as
-/// the longest wait for its answer. `send` is the call of `client` that takes
-/// the request.
+/// the longest wait of this function. The bearer token of `kind` is read first,
+/// inside that limit, and put on the request, so `client` must not attach one.
+/// `send` is the call of `client` that takes the request.
 ///
 /// A `time_left` of zero is an error, and nothing is sent. A `time_left` above
-/// [`MAX_CALL_TIME`] is cut to it. No answer in time gives the status
-/// DEADLINE_EXCEEDED, which each call reads as it reads a lost reply.
+/// [`MAX_CALL_TIME`] is cut to it. A token that is not read in time gives the
+/// status DEADLINE_EXCEEDED, and one that cannot be read gives UNAVAILABLE;
+/// the request is then not sent. No answer in time gives DEADLINE_EXCEEDED.
+/// Each call reads these as it reads a lost reply.
 async fn send_once<'c, Client, Request, Reply, Call>(
     client: &'c mut Client,
+    kind: SpaceBearerToken,
     request: Request,
     time_left: Duration,
     send: impl FnOnce(&'c mut Client, tonic::Request<Request>) -> Call,
@@ -241,9 +274,21 @@ where
         return Err(VolumeRequestError::ZeroTimeLimit);
     }
     let time_left = time_left.min(MAX_CALL_TIME);
+    let started = Instant::now();
+    let token = match bearer_token_within(kind, time_left).await {
+        Ok(token) => token,
+        Err(status) => return Ok(Err(status)),
+    };
+    let wait = time_left.saturating_sub(started.elapsed());
+    if wait.is_zero() {
+        return Ok(Err(tonic::Status::deadline_exceeded(
+            "no time left after the bearer token was read",
+        )));
+    }
     let mut call = tonic::Request::new(request);
     call.set_timeout(time_left);
-    Ok(tokio::time::timeout(time_left, send(client, call))
+    call.metadata_mut().insert("authorization", token);
+    Ok(tokio::time::timeout(wait, send(client, call))
         .await
         .unwrap_or_else(|_| {
             Err(tonic::Status::deadline_exceeded(
@@ -266,7 +311,8 @@ impl RuntimeClient {
         time_left: Duration,
     ) -> Result<AttachVolumeResponse, VolumeRequestError> {
         request.validate()?;
-        let sent = send_once(&mut self.worker, request, time_left, |worker, call| {
+        let (mut worker, kind) = self.worker_without_token();
+        let sent = send_once(&mut worker, kind, request, time_left, |worker, call| {
             worker.attach_volume(call)
         });
         Ok(attach_reply(sent.await?))
@@ -280,7 +326,8 @@ impl RuntimeClient {
         time_left: Duration,
     ) -> Result<DetachVolumeResponse, VolumeRequestError> {
         request.validate()?;
-        let sent = send_once(&mut self.worker, request, time_left, |worker, call| {
+        let (mut worker, kind) = self.worker_without_token();
+        let sent = send_once(&mut worker, kind, request, time_left, |worker, call| {
             worker.detach_volume(call)
         });
         Ok(detach_reply(sent.await?))
