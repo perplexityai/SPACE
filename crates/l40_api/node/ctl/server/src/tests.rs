@@ -901,19 +901,22 @@ async fn kubernetes_node_reconciles_give_no_s3_volume_label_when_told_no() {
     }
 }
 
-/// Every part says yes at the first read; node-api's answer is gone at any
-/// later one.
-#[derive(Default)]
-struct ChangingVolumeParts(std::sync::atomic::AtomicUsize);
+/// Every part but node-api says yes. node-api's answer is `first` at the first
+/// read and `later` at any later one.
+struct ChangingVolumeParts {
+    first: Option<bool>,
+    later: Option<bool>,
+    reads: std::sync::atomic::AtomicUsize,
+}
 
 #[tonic::async_trait]
 impl volume_ability_report::VolumePartSources for ChangingVolumeParts {
     async fn read(&self) -> volume_ability_report::VolumeParts {
-        let earlier = self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let earlier = self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         volume_ability_report::VolumeParts {
             sandbox_manager: Some(true),
             node_manager: Some(true),
-            node_api: (earlier == 0).then_some(true),
+            node_api: if earlier == 0 { self.first } else { self.later },
             device_check: Some(true),
         }
     }
@@ -948,32 +951,39 @@ impl OutboundPublisher for PublishedVolumeAbility {
 
 /// The Node label and the published status of one pass come from one read of
 /// the volume parts, so an answer that changes during the pass cannot split
-/// them.
+/// them, whether it turns from yes to unknown or from unknown to yes.
 #[tokio::test]
 async fn one_pass_gives_the_node_label_and_the_published_status_the_same_ability() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let cluster = Arc::new(PublishedVolumeAbility::default());
-    let (mut worker, _tx, _db, passes) =
-        worker_publishing_to(dir.path(), cluster.clone(), Box::new(NoOrphanInventory)).await;
-    let parts = Arc::new(ChangingVolumeParts::default());
-    worker.volume_parts = parts.clone();
+    for (first, later, serves) in [(Some(true), None, true), (None, Some(true), false)] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cluster = Arc::new(PublishedVolumeAbility::default());
+        let (mut worker, _tx, _db, passes) =
+            worker_publishing_to(dir.path(), cluster.clone(), Box::new(NoOrphanInventory)).await;
+        let parts = Arc::new(ChangingVolumeParts {
+            first,
+            later,
+            reads: Default::default(),
+        });
+        worker.volume_parts = parts.clone();
 
-    worker
-        .run_outbound_sync(
-            facets::periodic_outbound_refs(),
-            OutboundPass::Scheduled,
-            CancellationToken::new(),
-        )
-        .await;
+        worker
+            .run_outbound_sync(
+                facets::periodic_outbound_refs(),
+                OutboundPass::Scheduled,
+                CancellationToken::new(),
+            )
+            .await;
 
-    let labelled = passes.lock().expect("node-object passes lock")[0].1;
-    let published = cluster.0.lock().expect("published lock").clone();
-    assert!(!published.is_empty(), "the pass published nothing");
-    assert!(
-        published.iter().all(|serves| *serves == Some(labelled)),
-        "labelled {labelled}, published {published:?}"
-    );
-    assert_eq!(parts.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let labelled = passes.lock().expect("node-object passes lock")[0].1;
+        let published = cluster.0.lock().expect("published lock").clone();
+        assert!(!published.is_empty(), "the pass published nothing");
+        assert_eq!(labelled, serves, "node-api first {first:?}");
+        assert!(
+            published.iter().all(|published| *published == Some(serves)),
+            "labelled {labelled}, published {published:?}"
+        );
+        assert_eq!(parts.reads.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
 }
 
 /// One poll-loop tick, through the worker's real loop, publishes the periodic
