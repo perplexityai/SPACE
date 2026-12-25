@@ -14,6 +14,7 @@ use super::*;
 use crate::{Controller, template_manager, template_pull_requests};
 
 const NODE: &str = "space-worker-a";
+const MERGE_PATCH: &str = "application/merge-patch+json";
 
 /// Method, path, query and body of each request, in order.
 type Requests = Arc<Mutex<Vec<(Method, String, String, Value)>>>;
@@ -42,6 +43,55 @@ fn recording_client() -> (Client, Requests) {
     (Client::new(service, "default"), requests)
 }
 
+/// A client whose apiserver keeps one Node's labels. A merge patch sets or
+/// removes the keys it names. An apply sets them and removes none, as for a
+/// label that another field manager owns.
+fn node_holding(labels: Arc<Mutex<BTreeMap<String, String>>>) -> (Client, Requests) {
+    let requests = Requests::default();
+    let seen = Arc::clone(&requests);
+    let service = tower::service_fn(move |request: http::Request<kube::client::Body>| {
+        let seen = Arc::clone(&seen);
+        let labels = Arc::clone(&labels);
+        async move {
+            let method = request.method().clone();
+            let path = request.uri().path().to_owned();
+            let query = request.uri().query().unwrap_or_default().to_owned();
+            let merge = request.headers()[http::header::CONTENT_TYPE] == MERGE_PATCH;
+            let bytes = request.into_body().collect().await?.to_bytes();
+            let body: Value = serde_json::from_slice(&bytes)?;
+            let held = {
+                let mut labels = labels.lock().expect("labels");
+                match body.pointer("/metadata/labels") {
+                    Some(Value::Null) if merge => labels.clear(),
+                    Some(Value::Object(patched)) => {
+                        for (key, value) in patched {
+                            if let Some(value) = value.as_str() {
+                                labels.insert(key.clone(), value.to_owned());
+                            } else if merge {
+                                labels.remove(key);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                labels.clone()
+            };
+            seen.lock()
+                .expect("requests")
+                .push((method, path, query, body));
+            let node = json!({
+                "apiVersion": "v1",
+                "kind": "Node",
+                "metadata": {"name": NODE, "labels": held},
+            });
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(http::Response::new(
+                Full::from(serde_json::to_vec(&node)?).map_err(|never: Infallible| match never {}),
+            ))
+        }
+    });
+    (Client::new(service, "default"), requests)
+}
+
 fn metadata_with_label(value: Option<&str>) -> node_watch::NodeMetadata {
     node_watch::NodeMetadata {
         labels: value
@@ -52,53 +102,58 @@ fn metadata_with_label(value: Option<&str>) -> node_watch::NodeMetadata {
     }
 }
 
-fn applied_labels(current: Option<&str>, serves_s3_volumes: bool) -> Option<serde_json::Value> {
-    s3_volumes_label_apply(
-        "space-worker-a",
-        &metadata_with_label(current),
-        serves_s3_volumes,
-    )
-    .map(|apply| apply["metadata"]["labels"].clone())
+fn patched_labels(current: Option<&str>, serves_s3_volumes: bool) -> Option<Value> {
+    s3_volumes_label_patch(NODE, &metadata_with_label(current), serves_s3_volumes).map(|patch| {
+        match patch {
+            Patch::Apply(body) | Patch::Merge(body) => body["metadata"]["labels"].clone(),
+            other => panic!("{other:?}"),
+        }
+    })
 }
 
 #[test]
 fn the_label_is_added_when_the_node_serves_s3_volumes() {
     let added = serde_json::json!({"space.pplx.net/s3-volumes": "true"});
-    assert_eq!(applied_labels(None, true), Some(added.clone()));
-    assert_eq!(applied_labels(Some("false"), true), Some(added));
+    assert_eq!(patched_labels(None, true), Some(added.clone()));
+    assert_eq!(patched_labels(Some("false"), true), Some(added));
 }
 
 #[test]
 fn the_label_is_removed_when_the_node_does_not() {
     for current in ["true", "false"] {
         assert_eq!(
-            applied_labels(Some(current), false),
-            Some(serde_json::json!({}))
+            patched_labels(Some(current), false),
+            Some(json!({S3_VOLUMES_LABEL: null}))
         );
     }
 }
 
 #[test]
 fn a_current_node_is_not_patched() {
-    assert_eq!(applied_labels(Some("true"), true), None);
-    assert_eq!(applied_labels(None, false), None);
+    assert_eq!(patched_labels(Some("true"), true), None);
+    assert_eq!(patched_labels(None, false), None);
 }
 
 #[test]
 fn the_patch_force_owns_the_label_as_its_own_field_manager() {
-    let params = volume_ability_patch_params();
-    assert_eq!(
-        params.field_manager.as_deref(),
-        Some("space-node-ctl-volumes")
-    );
-    assert!(params.force);
+    for (patch, forced) in [
+        (Patch::Apply(Value::Null), true),
+        (Patch::Merge(Value::Null), false),
+    ] {
+        let params = volume_ability_patch_params(&patch);
+        assert_eq!(
+            params.field_manager.as_deref(),
+            Some("space-node-ctl-volumes")
+        );
+        assert_eq!(params.force, forced, "{patch:?}");
+    }
 }
 
 #[tokio::test]
 async fn the_node_is_patched_only_when_its_label_is_wrong() {
     for (current, serves, patched_labels) in [
         (None, true, Some(json!({S3_VOLUMES_LABEL: "true"}))),
-        (Some("true"), false, Some(json!({}))),
+        (Some("true"), false, Some(json!({S3_VOLUMES_LABEL: null}))),
         (Some("true"), true, None),
         (None, false, None),
     ] {
@@ -123,7 +178,7 @@ async fn the_node_is_patched_only_when_its_label_is_wrong() {
                 query.contains(&"fieldManager=space-node-ctl-volumes"),
                 "{query:?}"
             );
-            assert!(query.contains(&"force=true"), "{query:?}");
+            assert_eq!(query.contains(&"force=true"), serves, "{query:?}");
             assert_eq!(body["metadata"]["labels"], labels);
         }
     }
@@ -169,4 +224,34 @@ async fn the_label_is_written_only_once_the_node_cache_is_ready() {
         .map(|(.., body)| &body["metadata"]["labels"])
         .collect();
     assert_eq!(labels, [&json!({S3_VOLUMES_LABEL: "true"})]);
+}
+
+#[tokio::test]
+async fn a_label_another_field_manager_set_is_removed_and_the_others_stay() {
+    // Set by hand, so no apply from node-ctl's field manager can drop it.
+    let labels = Arc::new(Mutex::new(BTreeMap::from([
+        (S3_VOLUMES_LABEL.to_owned(), "true".to_owned()),
+        ("example.com/rack".to_owned(), "r1".to_owned()),
+    ])));
+    let (kube, requests) = node_holding(Arc::clone(&labels));
+    let (metadata, rx) = watch::channel(None);
+    let cache = node_watch::NodeMetadataCache::from_receiver(rx);
+
+    for _poll in 0..2 {
+        metadata.send_replace(Some(node_watch::NodeMetadata {
+            labels: labels.lock().expect("labels").clone(),
+            ..Default::default()
+        }));
+        let result = reconcile_s3_volumes_label(&kube, &cache, NODE, false).await;
+        assert!(result.is_ok(), "{result:?}");
+    }
+
+    let left = labels.lock().expect("labels").clone();
+    let sent = requests.lock().expect("requests").len();
+    let others = BTreeMap::from([("example.com/rack".to_owned(), "r1".to_owned())]);
+    assert_eq!(
+        (left, sent),
+        (others, 1),
+        "only the S3 volume label goes, and the second poll sends nothing"
+    );
 }

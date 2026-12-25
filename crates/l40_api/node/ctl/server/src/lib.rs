@@ -40,6 +40,7 @@ use pplx_space_node_mgr_client::{
 use pplx_space_service_lifecycle::DEFAULT_DRAIN_TIMEOUT;
 use pplx_space_service_mutex::{AcquireOutcome, ServiceMutex};
 use pplx_space_state_reconciliation::ReconcileReason;
+use pplx_space_template_mgr_client::TemplateManagerGrpcClient;
 use pplx_space_uds_peer_auth::{LocalRole, UdsPeerAccount, UdsPeerAuthorizer, UdsPeerPrincipal};
 use serde::Deserialize;
 use tokio::sync::mpsc;
@@ -519,6 +520,9 @@ struct NodeCtlWorker {
     /// client in production. A test gives its worker a client of its own,
     /// whose connection task runs on the test's runtime.
     node_manager: NodeManagerGrpcClient,
+    /// What a published status asks for `reads_twin_metadata`: the
+    /// process-wide lazy client in production, one of its own in a test.
+    template_manager: TemplateManagerGrpcClient,
     orphan_inventory: Box<dyn OrphanInventoryObserver>,
     /// What each published status says about S3-backed volumes comes from.
     volume_parts: Arc<dyn volume_ability_report::VolumePartSources>,
@@ -802,6 +806,7 @@ pub async fn run(
         resource_status_reader,
         network_pool_status_reader,
         node_manager: node_manager.clone(),
+        template_manager: pplx_space_template_mgr_client::lazy(),
         orphan_inventory: Box::new(orphan_inventory::Observer::default()),
         volume_parts: Arc::new(volume_ability_report::NodeProcessVolumeParts {
             calls: volume_ability_report::LocalVolumeCalls {
@@ -1899,7 +1904,7 @@ impl NodeCtlWorker {
             network_slots_leased: scheduling.leased,
             network_pool_max_slots: scheduling.max_slots,
             node_ctl: Some(self.node_ctl_status_for_publish(
-                twin_metadata_report::read().await,
+                twin_metadata_report::read(self.template_manager.clone()).await,
                 self.serves_s3_volumes().await,
             )),
         })
