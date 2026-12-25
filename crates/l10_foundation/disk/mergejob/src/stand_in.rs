@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::num::NonZeroUsize;
 use std::pin::pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Waker};
 use std::time::Duration;
@@ -47,6 +47,9 @@ pub(crate) enum Mode {
     Refuse,
     /// The call panics.
     Panic,
+    /// The serving ends and the next one starts, in the same directory and
+    /// with no change sent, and then the call answers. Once.
+    EndsTheStay,
 }
 
 struct Vol {
@@ -54,6 +57,16 @@ struct Vol {
     list: Vec<ListLayer>,
     moved: bool,
     epoch: u64,
+    ended: Arc<AtomicBool>,
+}
+
+impl Vol {
+    /// Ends this serving and starts the next.
+    fn next_stay(&mut self) {
+        self.ended.store(true, Ordering::Release);
+        self.ended = Arc::default();
+        self.epoch += 1;
+    }
 }
 
 #[derive(Default)]
@@ -196,6 +209,7 @@ impl World {
                 list: Vec::new(),
                 moved: false,
                 epoch: 0,
+                ended: Arc::default(),
             },
         );
         self.seal(volume, layers);
@@ -208,8 +222,14 @@ impl World {
             let mut lists = self.lists();
             let found = lists.get_mut(&volume).unwrap();
             found.directory = tempfile::tempdir().unwrap();
-            found.epoch += 1;
+            found.next_stay();
         }
+        self.changed();
+    }
+
+    /// As [`Self::serve_anew`], but the volume keeps its directory.
+    pub(crate) fn serve_again_in_place(&self, volume: Uuid) {
+        self.lists().get_mut(&volume).unwrap().next_stay();
         self.changed();
     }
 
@@ -224,7 +244,9 @@ impl World {
     }
 
     pub(crate) fn unserve(&self, volume: Uuid) {
-        self.lists().remove(&volume);
+        if let Some(gone) = self.lists().remove(&volume) {
+            gone.ended.store(true, Ordering::Release);
+        }
         self.changed();
     }
 
@@ -414,6 +436,11 @@ impl World {
                 .unwrap_or(Mode::Answer)
         };
         assert!(mode != Mode::Panic, "the stand-in panics");
+        if mode == Mode::EndsTheStay {
+            self.script().modes.remove(&(volume, call));
+            self.lists().get_mut(&volume).unwrap().next_stay();
+            return Mode::Answer;
+        }
         if mode == Mode::Hang {
             std::future::pending::<()>().await;
         }
@@ -435,6 +462,7 @@ impl ServedLists for World {
                 fence: 7,
                 moved: found.moved,
                 epoch: found.epoch,
+                ended: &found.ended,
             });
         }
         self.jump_if_looked(volume);

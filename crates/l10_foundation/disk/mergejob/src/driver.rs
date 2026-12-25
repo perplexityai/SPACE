@@ -4,6 +4,7 @@
 use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -45,6 +46,11 @@ pub struct Served<'a> {
     /// with every call about that serving, so that a late call of an earlier
     /// one does not act on a later one.
     pub epoch: u64,
+    /// One flag for each serving, not set while it lasts. The caller sets it
+    /// when the serving ends, before it starts the next one, and under the
+    /// lock of `with_served`. The driver only reads it, so that it can refuse
+    /// a call of an ended serving before it has looked at the next one.
+    pub ended: &'a Arc<AtomicBool>,
 }
 
 pub trait ServedLists: Send + Sync + 'static {
@@ -67,6 +73,8 @@ pub enum Error {
     NotTakenUp { volume: Uuid },
     #[error("volume {volume} is at serving {held}, the call was for {given}")]
     OtherEpoch { volume: Uuid, held: u64, given: u64 },
+    #[error("the serving {given} of volume {volume} has ended")]
+    ServingEnded { volume: Uuid, given: u64 },
     #[error(transparent)]
     Merge(#[from] pplx_space_disk_merge::Error),
 }
@@ -124,6 +132,7 @@ struct Flight {
 
 struct Volume {
     epoch: u64,
+    ended: Arc<AtomicBool>,
     merge: Option<VolumeMerge>,
     moved: bool,
     /// When to ask next. Nothing: at the next change or call.
@@ -135,9 +144,10 @@ struct Volume {
 }
 
 impl Volume {
-    fn new(epoch: u64, now: Instant) -> Self {
+    fn new(served: Served<'_>, now: Instant) -> Self {
         Self {
-            epoch,
+            epoch: served.epoch,
+            ended: Arc::clone(served.ended),
             merge: None,
             moved: false,
             due: Some(now),
@@ -146,6 +156,11 @@ impl Volume {
             take_up_failures: 0,
             alarm: Alarm::default(),
         }
+    }
+
+    /// Whether the serving that this holds is over.
+    fn has_ended(&self) -> bool {
+        self.ended.load(Ordering::Acquire)
     }
 
     fn stop_act(&mut self) {
@@ -367,10 +382,13 @@ where
     }
 
     /// The merged layer that a seal of `volume` may put in its run's place.
-    /// Nothing until the driver has taken up the serving `epoch`.
+    /// Nothing until the driver has taken up the serving `epoch`, and nothing
+    /// once it has ended.
     pub fn ready_merge(&self, volume: Uuid, epoch: u64) -> Result<Option<Offer>, Error> {
         let mut state = self.state();
-        let found = state.get_mut(&volume).filter(|v| v.epoch == epoch);
+        let found = state
+            .get_mut(&volume)
+            .filter(|v| v.epoch == epoch && !v.has_ended());
         match found.and_then(|v| v.merge.as_mut()) {
             Some(merge) => Ok(merge.ready_merge()?),
             None => Ok(None),
@@ -381,7 +399,7 @@ where
     ///
     /// This call and those below take the serving `epoch` of the volume, as
     /// `ready_merge` does, and are refused for another one than the driver
-    /// holds.
+    /// holds and for one that has ended.
     pub fn adopted(&self, volume: Uuid, epoch: u64, merged: Uuid) -> Result<(), Error> {
         self.answer(volume, epoch, |found, merge| {
             merge.adopted(merged)?;
@@ -413,6 +431,12 @@ where
     pub fn moved(&self, volume: Uuid, epoch: u64) -> Result<(), Error> {
         let mut state = self.state();
         match state.get_mut(&volume) {
+            Some(found) if found.epoch == epoch && found.has_ended() => {
+                return Err(Error::ServingEnded {
+                    volume,
+                    given: epoch,
+                });
+            }
             Some(found) if found.epoch == epoch => found.mark_moved(),
             Some(found) if found.epoch > epoch => {
                 return Err(Error::OtherEpoch {
@@ -445,6 +469,12 @@ where
             return Err(Error::OtherEpoch {
                 volume,
                 held: found.epoch,
+                given: epoch,
+            });
+        }
+        if found.has_ended() {
+            return Err(Error::ServingEnded {
+                volume,
                 given: epoch,
             });
         }
@@ -502,12 +532,10 @@ where
 
     fn look(&self, id: Uuid, served: Served<'_>, now: Instant, acts: &mut JoinSet<Ended>) {
         let mut state = self.state();
-        let volume = state
-            .entry(id)
-            .or_insert_with(|| Volume::new(served.epoch, now));
+        let volume = state.entry(id).or_insert_with(|| Volume::new(served, now));
         if volume.epoch != served.epoch {
             volume.stop_act();
-            *volume = Volume::new(served.epoch, now);
+            *volume = Volume::new(served, now);
         }
         let told = {
             let mut early = self.early();
@@ -647,7 +675,10 @@ where
                     && volume.flight.as_ref().is_some_and(|f| f.task == task)
                 {
                     volume.flight = None;
-                    Self::commit(ended, volume);
+                    // The next serving reads the job as it is.
+                    if !volume.has_ended() {
+                        Self::commit(ended, volume);
+                    }
                 }
             }
             // A panic of an act. A stopped act has no flight left.

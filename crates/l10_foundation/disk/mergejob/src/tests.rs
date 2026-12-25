@@ -716,3 +716,76 @@ async fn a_moved_told_before_the_first_look_is_kept() {
     assert!(world.times(one, Call::Build).is_empty());
     process.stop().await;
 }
+
+fn ended(one: Uuid) -> Result<(), String> {
+    Err(format!("ServingEnded {{ volume: {one}, given: 0 }}"))
+}
+
+/// The first stay has a stored layer that no seal has asked for.
+async fn stored(world: &Arc<World>, one: Uuid) -> Process {
+    world.serve(one, 70);
+    let process = world.start();
+    world.until(one, Call::Upload, 1).await;
+    pass(MINUTE).await;
+    process
+}
+
+// In the tests below the driver has not run since the stay ended.
+
+#[tokio::test(start_paused = true)]
+async fn an_ended_stay_is_given_no_offer() {
+    let world = World::new();
+    let one = volume(1);
+    let process = stored(&world, one).await;
+    world.serve_again_in_place(one);
+    let job = world.job_text(one);
+    assert_eq!(process.offer(one, 0), None);
+    assert_eq!(world.job_text(one), job);
+    process.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_seal_answer_of_an_ended_stay_is_refused_at_once() {
+    let world = World::new();
+    let one = volume(1);
+    let process = stored(&world, one).await;
+    let merged = process.offer(one, 0).unwrap();
+    world.serve_again_in_place(one);
+    let job = world.job_text(one);
+    assert_eq!(process.refused(one, 0, merged), ended(one));
+    assert_eq!(process.not_taken(one, 0, merged), ended(one));
+    assert_eq!(process.adopted(one, 0, merged), ended(one));
+    assert_eq!(world.job_text(one), job);
+    process.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_drop_cut_or_moved_of_an_ended_stay_is_refused_at_once() {
+    let world = World::new();
+    let one = volume(1);
+    world.serve(one, 70);
+    world.set(one, Call::Build, Mode::Hang);
+    let process = world.start();
+    world.until(one, Call::Build, 1).await;
+    world.serve_again_in_place(one);
+    let job = world.job_text(one);
+    assert_eq!(process.drop_job(one, 0), ended(one));
+    assert_eq!(process.list_cut(one, 0, &world.ids(one)), ended(one));
+    assert_eq!(process.moved(one, 0), ended(one));
+    assert_eq!(world.job_text(one), job);
+    process.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_answer_that_comes_after_its_stay_ended_is_not_written() {
+    let world = World::new();
+    let one = volume(1);
+    world.serve(one, 70);
+    world.set(one, Call::Register, Mode::EndsTheStay);
+    let process = world.start();
+    pass(10 * MINUTE).await;
+    // The new stay finds the job still built and registers it itself.
+    assert_eq!(world.times(one, Call::Register).len(), 2);
+    assert!(process.offer(one, 1).is_some());
+    process.stop().await;
+}

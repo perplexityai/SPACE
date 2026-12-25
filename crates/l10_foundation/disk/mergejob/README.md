@@ -4,12 +4,14 @@
 
 ## What the caller gives
 
-`ServedLists` says which volumes are served. For each it gives the directory, the list of layers, the fence number, whether the record marks the volume as moved and an `epoch`, a number that grows each time the volume is served anew. Its `changes` channel says when any of that changed. The caller also fills the merge's `Helper`, `Registry`, `Uploader` and `LayerIds`, and hands over one `HelperGate`.
+`ServedLists` says which volumes are served. For each it gives the directory, the list of layers, the fence number, whether the record marks the volume as moved an `epoch`, a number that grows each time the volume is served anew, and an `ended` flag, one for each serving, that the caller sets when the serving ends. Its `changes` channel says when any of that changed. The caller also fills the merge's `Helper`, `Registry`, `Uploader` and `LayerIds`, and hands over one `HelperGate`.
 
 `with_served` calls back under the lock that guards the volume's list, and the driver takes its own lock inside that call. So a caller may hold its list lock while it calls a method of `Driver`. It takes no other order of the two.
 
 `Helper::build` and `Uploader::upload` must end their work when their future is dropped. The driver drops an act at its time limit, at a volume that moved, at a volume that left and at one that is served anew. A volume served anew is taken up again, and its alarm counts start again. 
-The caller keeps the epoch of each serving it started and passes it with every call about that serving. `ready_merge` gives nothing for another serving than the driver holds. `adopted`, `refused`, `not_taken`, `list_cut` and `drop_job` refuse it with `OtherEpoch`, and with `NotTakenUp` when the driver holds none. `moved` refuses an earlier serving, and keeps a later one in mind until the driver looks at it, so it is not lost when it comes first. Until the driver has looked at a new serving it still holds the one before, and a late call for that one acts on it.
+The caller keeps the epoch of each serving it started and passes it with every call about that serving. `ready_merge` gives nothing for another serving than the driver holds. `adopted`, `refused`, `not_taken`, `list_cut` and `drop_job` refuse it with `OtherEpoch`, and with `NotTakenUp` when the driver holds none. `moved` refuses an earlier serving, and keeps a later one in mind until the driver looks at it, so it is not lost when it comes first.
+
+Until the driver has looked at a new serving it still holds the one before. The `ended` flag closes that gap: once it is set, `ready_merge` gives nothing, the other calls refuse that serving with `ServingEnded`, and the answer of an act that is still in flight is not written. The caller sets the flag under the lock of `with_served`, before it starts the next serving, and makes its calls under that lock too, or a serving can end while a call runs. The driver only reads the flag and calls nothing back.
 
 ## What the driver does
 
