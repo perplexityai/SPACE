@@ -27,9 +27,10 @@
 //! finished points.
 //!
 //! Repeat a [`note`] whose answer was lost or was [`Error::Io`] until it gets
-//! another answer. Treat an [`InputError`] as final for that order: give the
-//! name again only with a new, higher one. After [`Error::Full`] nothing was
-//! kept, so a repeat or a new order are both right.
+//! another answer, before a higher order of the same volume is given or
+//! removed. Treat an [`InputError`] as final for that order: give the name again
+//! only with a new, higher one. After [`Error::Full`] nothing was kept, so a
+//! repeat or a new order are both right.
 //!
 //! [`InputError::PointRemoved`] is the answer for a name whose removal is owed,
 //! or that was dropped and not yet acknowledged. Neither it nor
