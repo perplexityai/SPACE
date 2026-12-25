@@ -139,9 +139,10 @@ impl From<PointName> for String {
 /// the same hold as the call that gives it. Within one volume, whatever the
 /// sandbox or the name, each new point gets a number higher than every one given
 /// before, in the order the calls are made. A repeat of a call gives the number
-/// it gave the first time. A name that [`note`](crate::note) refused as changed,
-/// not newest or for lack of room is given again with a new, higher number, if
-/// it is still wanted.
+/// it gave the first time. A name that [`note`](crate::note) refused as changed
+/// or not newest is given again with a new, higher number, if it is still
+/// wanted. After [`Error::Full`](crate::Error::Full) a repeat or a new number
+/// are both right.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct PointOrder(u64);

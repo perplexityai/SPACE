@@ -22,6 +22,7 @@ fn good() -> Value {
         "version": 1,
         "volume": VOLUME,
         "bind_counter": 3,
+        "highest": null,
         "queue": [{"layer": {"id": id(1), "row": "in", "stored": false, "since_ms": 5}}],
         "wait": {"tries": 0, "not_before_ms": 0},
     })
@@ -775,5 +776,12 @@ fn an_order_written_as_text_makes_the_file_unreadable() {
     let mut value = good();
     let stored = json!({"drop": {"sandbox": sandbox(1), "name": "p", "order": "1"}});
     value["queue"].as_array_mut().unwrap().push(stored);
+    reads_as(&bytes(&value), Some(Unreadable::Malformed), 1);
+}
+
+#[test]
+fn a_file_without_the_highest_order_is_unreadable() {
+    let mut value = good();
+    value.as_object_mut().unwrap().remove("highest");
     reads_as(&bytes(&value), Some(Unreadable::Malformed), 1);
 }

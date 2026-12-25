@@ -52,13 +52,13 @@ fn save(dir: &JobDir, input: &VolumeInput<'_>, job: Job) -> Result<(), Error> {
 ///
 /// A name is waiting for a sandbox and a layer: the same three with the same
 /// order are not queued twice, and giving them again is accepted even after
-/// newer layers. With a higher order the call fails with
-/// [`InputError::PointChanged`]. Any other order that is not above the highest
+/// newer layers. With another order that is above the highest one taken, the
+/// call fails with [`InputError::PointChanged`]. Any other order that is not above the highest
 /// one taken adds nothing and fails: with [`InputError::PointRemoved`] when the
 /// removal of the name is owed, or the name is dropped and not yet acknowledged
 /// (the same sandbox, order and layer), and with
 /// [`InputError::PointNotKnown`] otherwise. That holds too for a name that this
-/// very call finds dropped. A call that fails writes nothing, its layers
+/// very call finds dropped. A refused call writes nothing, its layers
 /// included: the caller may repeat it without the name. The same name of
 /// another sandbox is another name.
 ///
@@ -193,8 +193,8 @@ pub fn list_cut(
 /// on record is passed over, so the call is safe to repeat. The report holds
 /// the dropped names still on record.
 ///
-/// A dropped name is never queued again, so the same sandbox, name, order and
-/// layer always mean the same record.
+/// While the file lasts, a dropped name is never queued again, so the same
+/// sandbox, name, order and layer always mean the same record.
 ///
 /// The layers of the input are taken in as [`note`] does. A name this call
 /// finds to be dropped can be acknowledged by the same call.

@@ -228,12 +228,19 @@ fn names_over_the_byte_budget_are_refused() {
     let each = super::waiting_len(&entry(0)).unwrap();
     let mut queued = MAX_POINT_BYTES / each - 2;
     job.queue = (0..queued).map(entry).collect();
-    while note(&mut job, &input(&[]), point(long(queued).as_str(), None)) == Ok(true) {
+    let mut answer;
+    while {
+        let at = u64::try_from(queued).unwrap();
+        let next = point_at(at, long(queued).as_str(), None);
+        answer = note(&mut job, &input(&[]), next);
+        answer == Ok(true)
+    } {
         queued += 1;
         assert!(queued < MAX_POINTS, "the byte budget never refused");
     }
     let bytes: usize = super::points(&job.queue).map(super::encoded_len).sum();
     assert!(bytes <= MAX_POINT_BYTES);
+    assert_eq!(answer, Err(Refused::Full));
 }
 
 fn remove(job: &mut Job, text: &str) {

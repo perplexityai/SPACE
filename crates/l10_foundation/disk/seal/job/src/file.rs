@@ -88,6 +88,9 @@ struct Stored {
     version: u64,
     volume: VolumeId,
     bind_counter: u64,
+    // Demanded, though it may be null: a missing one must not read as no order
+    // taken yet.
+    #[serde(deserialize_with = "Option::deserialize")]
     highest: Option<PointOrder>,
     queue: Vec<Entry>,
     wait: Wait,
