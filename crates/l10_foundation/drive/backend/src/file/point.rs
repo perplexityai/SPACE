@@ -197,7 +197,8 @@ impl FileDrive {
     /// Fails with [`DriveError::Io`] when a step fails: the write of the
     /// counter, the clone, on a file system that cannot clone, a sync or
     /// the rename. The counter is then the old number or the new one, and
-    /// the file is the old one, with the temporary name removed. When the
+    /// the file is the old one. The temporary name is removed, but for a
+    /// directory at that name: it stops the call and stays. When the
     /// last sync fails, the file is the new one and is not known to be
     /// durable. In each case the handle has no pin.
     pub fn put_point_back(&mut self, lock: &mut DriveLock, name: &str) -> Result<u64, DriveError> {
