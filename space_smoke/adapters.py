@@ -679,6 +679,32 @@ def _recorded_firewall_rules_env(recorded: str) -> dict[str, str | None]:
     return standing
 
 
+def _check_guarded_policy_writes_env(values: Mapping[str, str | None]) -> None:
+    for key, value in values.items():
+        if key not in GUARDED_POLICY_WRITES_ENV_KEYS:
+            raise ValueError(f"refusing non-guarded-policy-writes env key {key!r}")
+        if value is not None and value not in _GUARDED_POLICY_WRITES_VALUES:
+            raise ValueError(f"refusing guarded policy writes env value {value!r} for {key}")
+
+
+def _recorded_guarded_policy_writes_env(recorded: str) -> dict[str, str | None]:
+    """The standing guarded policy write settings a Lease recorded, refused unless every entry is restorable."""
+
+    try:
+        standing = json.loads(recorded)
+    except json.JSONDecodeError as error:
+        raise SmokeConfigurationError("the recorded guarded policy write settings are not JSON") from error
+    if not isinstance(standing, dict) or not standing:
+        raise SmokeConfigurationError("the recorded guarded policy write settings are not a mapping")
+    try:
+        _check_guarded_policy_writes_env(standing)
+    except ValueError as error:
+        raise SmokeConfigurationError(
+            f"the recorded guarded policy write settings hold an entry a restore cannot write: {error}"
+        ) from error
+    return standing
+
+
 def _recorded_template_campaign_env(recorded: str) -> dict[str, str | None]:
     """The standing campaign settings a Lease recorded, refused unless every entry is restorable."""
 
@@ -1307,6 +1333,24 @@ FIREWALL_RULES_ENV_KEYS: Mapping[str, Callable[[str], bool]] = {
     f"api:{FIREWALL_RULES_ENROLLMENT_ENV}": _FIREWALL_RULES_FLAG.__contains__,
     f"admin-api:{FIREWALL_RULES_ENROLLMENT_ENV}": _FIREWALL_RULES_FLAG.__contains__,
 }
+# The guarded cluster policy write settings
+# (`space_smoke/guarded_policy_writes.py`), keyed `<workload>:<key>` in the
+# order a run turns them on: every sender emits references before Sandbox
+# Manager requires them. The Kind charts render both off; Template Manager's
+# require setting stays as the chart renders it.
+GUARDED_POLICY_WRITES_ENV_ANNOTATION = "space.pplx.net/smoke-guarded-policy-writes-env"
+EMIT_GUARDED_POLICY_WRITES_ENV = "SPACE_EMIT_GUARDED_CLUSTER_POLICY_WRITES"
+REQUIRE_GUARDED_POLICY_WRITES_ENV = "SPACE_REQUIRE_GUARDED_CLUSTER_POLICY_WRITES"
+GUARDED_POLICY_WRITES_WORKLOADS = ("internal-api", "controller", "api", NODE_SANDBOX_MANAGER)
+GUARDED_POLICY_WRITES_ENV_KEYS = (
+    f"internal-api:{EMIT_GUARDED_POLICY_WRITES_ENV}",
+    f"controller:{EMIT_GUARDED_POLICY_WRITES_ENV}",
+    f"api:{EMIT_GUARDED_POLICY_WRITES_ENV}",
+    f"{NODE_SANDBOX_MANAGER}:{REQUIRE_GUARDED_POLICY_WRITES_ENV}",
+)
+_GUARDED_POLICY_WRITES_VALUES = frozenset({"", "true", "false"})
+# The reference a sandbox Pod is built with (crates/l40_api/sandbox/pod/src/lib.rs).
+EXPECTED_POLICY_REF_ANNOTATION = "space.pplx.net/expected-network-policy-ref"
 # The test-owned destinations' interface in each worker's host network
 # namespace, and the name their listeners run under.
 FIREWALL_RULES_DESTINATION_LINK = "space-smoke-fw"
@@ -5440,6 +5484,201 @@ class KindHarness:
         finally:
             release()
 
+    # --- guarded cluster policy writes --------------------------------------------
+
+    def guarded_policy_writes_env(self) -> dict[str, str | None]:
+        """`<workload>:<key>` literals of the guarded policy write settings, None where unset."""
+
+        env: dict[str, str | None] = {}
+        for key in GUARDED_POLICY_WRITES_ENV_KEYS:
+            workload, name = key.split(":", 1)
+            if workload == NODE_SANDBOX_MANAGER:
+                env[key] = self._daemonset_env_literal(
+                    f"space-{NODE_SANDBOX_MANAGER}", NODE_SANDBOX_MANAGER, name
+                )
+            else:
+                deployment = self._firewall_rules_deployment(workload)
+                if deployment is None:
+                    raise SmokeConfigurationError(f"the bench runs no {workload} Deployment")
+                env[key] = self._deployment_env_literals(deployment, (name,))[name]
+        return env
+
+    def set_guarded_policy_writes_env(
+        self,
+        values: Mapping[str, str | None],
+        *,
+        restore: bool,
+        record: Mapping[str, str | None] | None = None,
+    ) -> None:
+        """Write the guarded policy write settings, awaiting each workload before the next.
+
+        Forward order to turn them on, reverse to `restore`. Only under the
+        public API mutation Lease; `record`, written to the Lease in the same
+        guarded patch as its renewal before the write, is what the next
+        holder's repair puts back if this run is killed. The worker Sandbox
+        Manager DaemonSet is written under the worker-cordon Lease, held only
+        for that write.
+        """
+
+        _check_guarded_policy_writes_env(values)
+        action = "a guarded policy write settings write"
+        ownership = self._held_public_api_lease(action)
+        annotations = (
+            {GUARDED_POLICY_WRITES_ENV_ANNOTATION: json.dumps(dict(record), sort_keys=True)}
+            if record is not None
+            else None
+        )
+        self._renew_lease(ownership, action, annotations)
+        self._write_guarded_policy_writes_env(values, ownership=ownership, restore=restore)
+
+    def clear_guarded_policy_writes_env_record(self) -> None:
+        action = "clearing the guarded policy write settings record"
+        self._renew_lease(
+            self._held_public_api_lease(action), action, {GUARDED_POLICY_WRITES_ENV_ANNOTATION: None}
+        )
+
+    def running_guarded_policy_writes_require(self, node_name: str) -> str | None:
+        """The require literal on the Sandbox Manager pod running on that worker."""
+
+        return self._node_service_env(node_name, NODE_SANDBOX_MANAGER, REQUIRE_GUARDED_POLICY_WRITES_ENV).get(
+            REQUIRE_GUARDED_POLICY_WRITES_ENV
+        )
+
+    def _write_guarded_policy_writes_env(
+        self, values: Mapping[str, str | None], *, ownership: _LeaseOwnership, restore: bool
+    ) -> None:
+        self._require_isolated_kind("guarded policy writes env override")
+        order = reversed(GUARDED_POLICY_WRITES_WORKLOADS) if restore else iter(GUARDED_POLICY_WRITES_WORKLOADS)
+        for workload in order:
+            assignments = {
+                key.split(":", 1)[1]: value for key, value in values.items() if key.startswith(f"{workload}:")
+            }
+            if not assignments:
+                continue
+            self._renew_lease(ownership, f"a guarded policy writes write on {workload}")
+            if workload == NODE_SANDBOX_MANAGER:
+                self._write_guarded_policy_writes_sandbox_manager(assignments[REQUIRE_GUARDED_POLICY_WRITES_ENV])
+                continue
+            name = self._firewall_rules_deployment(workload)
+            if name is None:
+                raise SmokeConfigurationError(f"refusing a {workload} env write on a bench that runs none")
+            with self._fast_rollout(name, ownership):
+                self._renew_lease(ownership, f"a guarded policy writes write on {workload}")
+                if self._set_deployment_env_only(name, assignments):
+                    self._await_deployment_rollout(name, timeout=300)
+            if workload == "api":
+                self.wait_public_api_ready(timeout=300)
+
+    def _write_guarded_policy_writes_sandbox_manager(self, value: str | None) -> None:
+        """One write and rollout of the worker Sandbox Manager DaemonSet under the worker-cordon Lease.
+
+        Returns once every sandbox worker's Sandbox Manager pod runs with the value.
+        """
+
+        release = self.acquire_worker_cordon_mutation()
+        try:
+            self._set_daemonset_env(
+                {f"space-{NODE_SANDBOX_MANAGER}": value},
+                NODE_SANDBOX_MANAGER,
+                REQUIRE_GUARDED_POLICY_WRITES_ENV,
+                ownership=self._cordon_lease_ownership,
+                what="worker sandbox-manager",
+                rollout_timeout=600,
+            )
+            running = {node: self.running_guarded_policy_writes_require(node) for node in self.sandbox_pool_nodes()}
+            if any(found != value for found in running.values()):
+                raise SmokeConfigurationError(
+                    f"worker sandbox-manager pods run {running}, not {REQUIRE_GUARDED_POLICY_WRITES_ENV}={value!r}"
+                )
+        finally:
+            release()
+
+    def sandbox_pod_policy_refs(self, sandbox_id: str) -> list[dict[str, Any]]:
+        """Each of the sandbox's Pods: name, uid, node, phase, deletion and the reference it was built with."""
+
+        result = self.kubectl(
+            "get", "pods", "-l", f"{SANDBOX_ID_LABEL}={_sql_uuid(sandbox_id)}",
+            "-o", "json", timeout=15,
+            namespace=KIND_SANDBOX_NAMESPACE,
+        )
+        _require_ok(result, "list sandbox pods")
+        pods = []
+        for pod in json.loads(result.stdout or "{}").get("items", []):
+            metadata = pod.get("metadata") or {}
+            pods.append({
+                "pod_name": metadata.get("name"),
+                "uid": metadata.get("uid"),
+                "deleting": bool(metadata.get("deletionTimestamp")),
+                "phase": (pod.get("status") or {}).get("phase"),
+                "node_name": (pod.get("spec") or {}).get("nodeName"),
+                "expected_policy_ref": (metadata.get("annotations") or {}).get(EXPECTED_POLICY_REF_ANNOTATION),
+            })
+        return sorted(pods, key=lambda pod: str(pod["pod_name"]))
+
+    def sandbox_network_policy_document(self, sandbox_id: str) -> tuple[bytes, str]:
+        """The native `GET /v1/sandboxes/{id}/network-policy` body, as sent, and its ETag."""
+
+        resource = f"sandboxes/sbx_{quote(_sql_uuid(sandbox_id), safe='')}/network-policy"
+        request = Request(
+            self.config.api_url.rstrip("/") + "/v1/" + resource,
+            method="GET",
+            headers={"Authorization": "Bearer " + self._admin_token()},
+        )
+        try:
+            with _URL_OPEN(request, timeout=20) as response:
+                return response.read(), str(response.headers.get("ETag") or "")
+        except HTTPError as error:
+            raise RuntimeError(f"native GET /v1/{resource} returned HTTP {error.code}") from None
+        except (URLError, OSError, ValueError):
+            raise RuntimeError(f"native GET /v1/{resource} failed") from None
+
+    def sandbox_network_policy_generation(self, sandbox_id: str) -> int | None:
+        """The sandbox's `network_policy_generation` from the admin sandbox read."""
+
+        sandbox = self._admin(
+            "GET", f"sandboxes/sbx_{quote(_sql_uuid(sandbox_id), safe='')}", expect=(200,)
+        )
+        generation = sandbox.get("network_policy_generation") if isinstance(sandbox, dict) else None
+        return generation if isinstance(generation, int) and not isinstance(generation, bool) else None
+
+    def set_sandbox_network_policy(self, sandbox_id: str, policy: Mapping[str, object]) -> str:
+        """Queue the admin update that sets the sandbox's policy override; returns its operation id."""
+
+        status, _, body = self._admin_request(
+            "PATCH",
+            f"sandboxes/sbx_{quote(_sql_uuid(sandbox_id), safe='')}",
+            body={"network_policy": {"mode": "set", "policy": dict(policy)}},
+            idempotency_key=f"space-smoke-{uuid.uuid4()}",
+        )
+        if status != 202:
+            raise RuntimeError(f"the admin sandbox update returned HTTP {status}: {body[:500]!r}")
+        operation_id = json.loads(body).get("operation_id")
+        if not isinstance(operation_id, str) or not operation_id:
+            raise RuntimeError("the admin sandbox update named no operation")
+        return operation_id
+
+    def sandbox_route_pod_uid(self, sandbox_id: str) -> str | None:
+        """The Pod UID `space-sbxmgr health` names on the sandbox's node, None when it names none."""
+
+        node = self.sandbox_node_name(sandbox_id)
+        if node is None:
+            raise RuntimeError("the sandbox has no active node")
+        result = self._node_shell_exec(
+            node,
+            f"timeout 10s space-sbxmgr health {shlex.quote(_sql_uuid(sandbox_id))}",
+            timeout=15,
+        )
+        _require_ok(result, f"read space-sbxmgr health on {node}")
+        uids = [
+            value.strip()
+            for line in result.stdout.splitlines()
+            for key, separator, value in [line.partition(":")]
+            if separator and key.strip() == "Pod UID"
+        ]
+        if len(uids) > 1:
+            raise RuntimeError(f"space-sbxmgr health named {len(uids)} Pod UIDs")
+        return uids[0] if uids else None
+
     # --- firewall rules on the node --------------------------------------------
 
     def node_service_container(
@@ -6975,6 +7214,30 @@ class KindHarness:
                 "clearing the firewall rules settings record",
                 {FIREWALL_RULES_ENV_ANNOTATION: None},
             )
+        recorded_guarded = annotations.get(GUARDED_POLICY_WRITES_ENV_ANNOTATION)
+        if isinstance(recorded_guarded, str) and recorded_guarded:
+            standing_guarded = _recorded_guarded_policy_writes_env(recorded_guarded)
+            self._renew_lease(ownership, "an orphaned guarded policy write settings repair")
+            try:
+                self._write_guarded_policy_writes_env(standing_guarded, ownership=ownership, restore=True)
+            except SmokeConfigurationError as error:
+                raise SmokeConfigurationError(
+                    f"could not put back the guarded policy write settings {standing_guarded} an earlier run "
+                    f"recorded: {error}; the record stays on the Lease, so the next preflight retries the repair"
+                ) from error
+            after_guarded = {
+                key: value for key, value in self.guarded_policy_writes_env().items() if key in standing_guarded
+            }
+            if after_guarded != standing_guarded:
+                raise SmokeConfigurationError(
+                    f"the guarded policy write settings read {after_guarded} after their repair, not the "
+                    f"recorded {standing_guarded}"
+                )
+            self._renew_lease(
+                ownership,
+                "clearing the guarded policy write settings record",
+                {GUARDED_POLICY_WRITES_ENV_ANNOTATION: None},
+            )
         # Before the gate: a run turns the gate on first and these second.
         recorded_campaign = annotations.get(TEMPLATE_CAMPAIGN_ENV_ANNOTATION)
         if isinstance(recorded_campaign, str) and recorded_campaign:
@@ -7188,6 +7451,7 @@ class KindHarness:
             TEMPLATE_CAMPAIGN_ENV_ANNOTATION,
             NETWORK_POOL_MAX_SLOTS_ANNOTATION,
             FIREWALL_RULES_ENV_ANNOTATION,
+            GUARDED_POLICY_WRITES_ENV_ANNOTATION,
         )
         if not any(annotations.get(key) for key in recorded_keys):
             return False
@@ -7198,7 +7462,7 @@ class KindHarness:
             raise SmokeConfigurationError(
                 "refusing to run while the public API mutation Lease records a limiter fault, "
                 "worker network-slot setting, environment placement gate, activation-upgrade runtime policy, "
-                "template campaign or firewall rules settings "
+                "template campaign, firewall rules or guarded policy write settings "
                 f"(holder {spec.get('holderIdentity') or '<none>'}): {error}"
             ) from error
         release()

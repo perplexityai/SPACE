@@ -14,6 +14,7 @@ pub(super) async fn handle(command: Commands, client: &mut SandboxClient) {
 
 async fn handle_health(client: &mut SandboxClient, sandbox_id: SandboxSelector) {
     let sandbox = resolve_sandbox_state(client, &sandbox_id).await;
+    let pod_uid = pod_uid_line(&sandbox);
     let response = client
         .get_sandbox_health(GetSandboxHealthRequest {
             sandbox_id: sandbox.sandbox_id,
@@ -27,6 +28,9 @@ async fn handle_health(client: &mut SandboxClient, sandbox_id: SandboxSelector) 
     println!("Health:  {}", status.as_str_name());
     if let Some(evaluated_at) = response.evaluated_at.as_ref() {
         println!("Updated: {}", format_relative_timestamp(evaluated_at));
+    }
+    if let Some(line) = pod_uid {
+        println!("{line}");
     }
     println!();
 
@@ -56,6 +60,16 @@ async fn handle_health(client: &mut SandboxClient, sandbox_id: SandboxSelector) 
         }
     }
     println!("{table}");
+}
+
+/// The header line naming the Kubernetes Pod UID Sandbox Manager records
+/// for the sandbox's route, when it records one.
+fn pod_uid_line(sandbox: &SandboxInfo) -> Option<String> {
+    sandbox
+        .pod_uid
+        .as_deref()
+        .filter(|uid| !uid.is_empty())
+        .map(|uid| format!("Pod UID: {uid}"))
 }
 
 /// A listed sandbox that State no longer finds, shown from what List said,

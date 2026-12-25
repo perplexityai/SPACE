@@ -60,3 +60,21 @@ fn a_listed_sandbox_state_no_longer_finds_keeps_its_cleanup() {
     assert_eq!(info.lifecycle, Some(SandboxLifecycleState::Stopping as i32));
     assert_eq!(info.cleanup, Some(cleanup));
 }
+
+#[test]
+fn health_names_the_recorded_route_pod_uid_only_when_set() {
+    let routed = SandboxInfo {
+        pod_uid: Some("7d4c1f2e-0b8a-4f39-9a51-3c2e8d6b9f10".to_string()),
+        ..Default::default()
+    };
+    assert_eq!(
+        pod_uid_line(&routed).as_deref(),
+        Some("Pod UID: 7d4c1f2e-0b8a-4f39-9a51-3c2e8d6b9f10")
+    );
+    let empty = SandboxInfo {
+        pod_uid: Some(String::new()),
+        ..Default::default()
+    };
+    assert_eq!(pod_uid_line(&empty), None);
+    assert_eq!(pod_uid_line(&SandboxInfo::default()), None);
+}

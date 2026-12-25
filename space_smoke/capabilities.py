@@ -1478,6 +1478,79 @@ class ForwardRulesLabelControl(Protocol):
         ...
 
 
+class GuardedPolicyWritesControl(Protocol):
+    """Kind-only operations for the guarded cluster policy writes restore scenario.
+
+    The emit and require settings are read once per process at start, so the
+    scenario sets them on the Internal API, the cluster controller and the
+    public API Deployments and on the worker Sandbox Manager DaemonSet under
+    the public API mutation Lease, recording the standing literals on that
+    Lease first, and puts them back. The observables are the sandbox's Pods
+    and their annotation, the stored policy document, Sandbox Manager's
+    installed reference and route Pod UID, and the sandbox's traffic.
+    """
+
+    def acquire_public_api_mutation(self) -> Callable[[], None]: ...
+
+    def guarded_policy_writes_env(self) -> dict[str, str | None]:
+        """`<workload>:<key>` literals of the emit and require settings, None where unset."""
+        ...
+
+    def set_guarded_policy_writes_env(
+        self,
+        values: Mapping[str, str | None],
+        *,
+        restore: bool,
+        record: Mapping[str, str | None] | None = None,
+    ) -> None:
+        """Write the settings in turn-on order (reverse to `restore`), awaiting each rollout."""
+        ...
+
+    def clear_guarded_policy_writes_env_record(self) -> None: ...
+
+    def running_guarded_policy_writes_require(self, node_name: str) -> str | None:
+        """The require literal on the Sandbox Manager pod running on that worker."""
+        ...
+
+    def sandbox_pool_nodes(self) -> list[str]: ...
+
+    def control_plane_nodes(self) -> list[str]: ...
+
+    def pause_kube_scheduler(self, nodes: Sequence[str]) -> None: ...
+
+    def resume_kube_scheduler(self, nodes: Sequence[str]) -> None: ...
+
+    def cold_create_pod(self, sandbox_id: str) -> ColdCreatePod: ...
+
+    def sandbox_pod_policy_refs(self, sandbox_id: str) -> list[dict[str, Any]]:
+        """Each of the sandbox's Pods: name, uid, node, phase, deletion and its expected policy reference."""
+        ...
+
+    def sandbox_network_policy_document(self, sandbox_id: str) -> tuple[bytes, str]:
+        """The stored policy document's bytes as served and its ETag."""
+        ...
+
+    def sandbox_network_policy_generation(self, sandbox_id: str) -> int | None:
+        """The sandbox's policy generation from the admin sandbox read."""
+        ...
+
+    def set_sandbox_network_policy(self, sandbox_id: str, policy: Mapping[str, object]) -> str:
+        """Queue the admin update setting the sandbox's policy override; returns its operation id."""
+        ...
+
+    def admin_operation(self, operation_id: str) -> dict[str, Any]: ...
+
+    def network_policy_state(self, sandbox_id: str) -> Mapping[str, str]:
+        """Sandbox Manager's `network-state` fields on the sandbox's node."""
+        ...
+
+    def restore_portable(self, sandbox_id: str) -> bool: ...
+
+    def sandbox_route_pod_uid(self, sandbox_id: str) -> str | None:
+        """The Pod UID `space-sbxmgr health` names on the sandbox's node."""
+        ...
+
+
 @dataclass(frozen=True)
 class TemplateRecipe:
     """A Dockerfile-plus-SDK template definition, rendered by the SDK adapter."""
