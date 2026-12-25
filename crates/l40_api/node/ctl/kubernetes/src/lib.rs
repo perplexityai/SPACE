@@ -1,8 +1,8 @@
 //! node-ctl's Kubernetes Node publisher. On a Kubernetes worker it watches
 //! the worker's own Node object and writes what the node offers onto it:
 //! template presence labels and their content-hash annotations, environment
-//! labels, the host CPU label, the SSD headroom tier and placement-block
-//! labels, and network-slot capacity on the Node's status. It also serves the
+//! labels, the host CPU label, the S3 volume label, the SSD headroom tier and
+//! placement-block labels, and network-slot capacity on the Node's status. It also serves the
 //! template pull requests left on the Node as annotations, and removes each
 //! one once its pull is satisfied.
 
@@ -22,6 +22,7 @@ mod ssd_headroom_tier;
 mod template_manager;
 mod template_presence;
 mod template_pull_requests;
+mod volume_ability;
 
 /// The metrics the Node publisher records.
 mod metrics {
@@ -177,6 +178,24 @@ impl Controller {
         }
 
         host_cpu::reconcile_host_cpu(&self.kube, &self.node_cache, &self.node_name).await
+    }
+
+    pub async fn reconcile_s3_volumes_label(
+        &mut self,
+        serves_s3_volumes: bool,
+    ) -> Result<(), volume_ability::VolumeAbilityReconcileError> {
+        if self.node_cache.metadata().is_none() {
+            tracing::debug!(node_name = %self.node_name, "Kubernetes Node metadata cache is not ready; skipping S3 volume label reconcile");
+            return Ok(());
+        }
+
+        volume_ability::reconcile_s3_volumes_label(
+            &self.kube,
+            &self.node_cache,
+            &self.node_name,
+            serves_s3_volumes,
+        )
+        .await
     }
 
     pub async fn reconcile_ssd_headroom_tier(

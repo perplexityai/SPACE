@@ -13,6 +13,7 @@ space_rust_library(
         "src/template_manager.rs",
         "src/template_presence.rs",
         "src/template_pull_requests.rs",
+        "src/volume_ability.rs",
     ],
     aliases = {
         "//crates/l10_foundation/common/grpc/transport:lib": "pplx_space_common_grpc",
@@ -76,6 +77,8 @@ space_rust_test(
         "src/template_presence/tests.rs",
         "src/template_pull_requests.rs",
         "src/template_pull_requests/tests.rs",
+        "src/volume_ability.rs",
+        "src/volume_ability/tests.rs",
     ],
     aliases = {
         "//crates/l10_foundation/common/grpc/transport:lib": "pplx_space_common_grpc",

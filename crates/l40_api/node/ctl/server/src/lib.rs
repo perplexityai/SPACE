@@ -567,13 +567,13 @@ impl OutboundPublisher for ClusterApiPublisher {
 
 /// The node's Kubernetes object reconciles: template-presence node metadata,
 /// network-slot status capacity, the SSD placement labels, the host-CPU
-/// label and the environment labels. They ride the template-inventory publication (see
+/// label, the S3 volume label and the environment labels. They ride the template-inventory publication (see
 /// `NodeCtlWorker::run_outbound_sync`). A trait so a test can stand in for the
 /// Kubernetes controller.
 #[tonic::async_trait]
 trait NodeObjectReconciles: Send + Sync {
     /// Run each reconcile once; a failure is logged and the rest still run.
-    async fn reconcile_node_objects(&mut self);
+    async fn reconcile_node_objects(&mut self, serves_s3_volumes: bool);
 }
 
 /// Each tick's read-only orphan-inventory page from node-manager. A trait so
@@ -593,7 +593,7 @@ impl OrphanInventoryObserver for orphan_inventory::Observer {
 #[cfg(feature = "kubernetes")]
 #[tonic::async_trait]
 impl NodeObjectReconciles for kubernetes_controller::Controller {
-    async fn reconcile_node_objects(&mut self) {
+    async fn reconcile_node_objects(&mut self, serves_s3_volumes: bool) {
         if let Err(error) = self.reconcile_template_inventory().await {
             tracing::warn!(%error, "local Kubernetes template-inventory facet failed");
         }
@@ -605,6 +605,9 @@ impl NodeObjectReconciles for kubernetes_controller::Controller {
         }
         if let Err(error) = self.reconcile_host_cpu().await {
             tracing::warn!(%error, "local Kubernetes host-cpu reconcile failed");
+        }
+        if let Err(error) = self.reconcile_s3_volumes_label(serves_s3_volumes).await {
+            tracing::warn!(%error, "local Kubernetes S3 volume label reconcile failed");
         }
         if let Err(error) = self.reconcile_environment_labels().await {
             tracing::warn!(%error, "local Kubernetes environment-label reconcile failed");
@@ -1626,8 +1629,11 @@ impl NodeCtlWorker {
             OutboundPass::Scheduled => carries_template_inventory(&batch),
             OutboundPass::Retry => dirty_template_inventory,
         };
-        if reconcile_node_objects && let Some(node_objects) = &mut self.node_objects {
-            node_objects.reconcile_node_objects().await;
+        if reconcile_node_objects && self.node_objects.is_some() {
+            let serves_s3_volumes = self.serves_s3_volumes().await;
+            if let Some(node_objects) = &mut self.node_objects {
+                node_objects.reconcile_node_objects(serves_s3_volumes).await;
+            }
         }
 
         if !self.publisher.cluster_configured() {

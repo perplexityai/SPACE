@@ -493,8 +493,9 @@ fn warning_cache_disk_marks_published_node_full_for_direct_scheduling() {
     );
 }
 
-/// When each Kubernetes node-object reconcile pass ran.
-type NodeObjectPasses = Arc<Mutex<Vec<tokio::time::Instant>>>;
+/// When each Kubernetes node-object reconcile pass ran, and the S3 volume
+/// ability it was given.
+type NodeObjectPasses = Arc<Mutex<Vec<(tokio::time::Instant, bool)>>>;
 
 /// Stands in for the Kubernetes node-local controller: records the reconcile
 /// passes `run_outbound_sync` gives it.
@@ -502,11 +503,11 @@ struct RecordingNodeObjects(NodeObjectPasses);
 
 #[tonic::async_trait]
 impl NodeObjectReconciles for RecordingNodeObjects {
-    async fn reconcile_node_objects(&mut self) {
+    async fn reconcile_node_objects(&mut self, serves_s3_volumes: bool) {
         self.0
             .lock()
             .expect("node-object passes lock")
-            .push(tokio::time::Instant::now());
+            .push((tokio::time::Instant::now(), serves_s3_volumes));
     }
 }
 
@@ -654,6 +655,41 @@ fn outbound_completions(db: &SharedConnection) -> BTreeMap<String, u64> {
         .filter(|status| outbound.contains(&status.name.as_str()))
         .map(|status| (status.name, status.last_completed_at_unix_secs))
         .collect()
+}
+
+/// The Node reconciles are given the same S3 volume ability the published
+/// status carries.
+#[tokio::test]
+async fn node_object_reconciles_are_given_the_s3_volume_ability() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (mut worker, tx, _db, passes) = timer_test_worker(dir.path()).await;
+    worker.volume_parts = Arc::new(FixedVolumeParts(volume_ability_report::VolumeParts {
+        sandbox_manager: Some(true),
+        node_manager: Some(true),
+        node_api: Some(true),
+        device_check: Some(true),
+    }));
+    let shutdown = CancellationToken::new();
+    let task = tokio::spawn(worker.run(shutdown.child_token()));
+
+    tx.send(WorkItem::TimerTick {
+        next_due_at: now_secs() + DEFAULT_POLL_INTERVAL_SECS.cast_signed(),
+    })
+    .await
+    .expect("queue a timer tick");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while pass_count(&passes) == 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the timer tick did not reconcile Node objects"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let given = passes.lock().expect("node-object passes lock")[0].1;
+    assert!(given);
+
+    shutdown.cancel();
+    task.await.expect("worker task");
 }
 
 /// One poll-loop tick, through the worker's real loop, publishes the periodic
@@ -939,7 +975,7 @@ fn tick_starts(cluster: &ScriptedCluster, passes: &NodeObjectPasses) -> Vec<f64>
         .lock()
         .expect("node-object passes lock")
         .iter()
-        .map(|at| cluster.since_origin(*at))
+        .map(|(at, _)| cluster.since_origin(*at))
         .collect()
 }
 
