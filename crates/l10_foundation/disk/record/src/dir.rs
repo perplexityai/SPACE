@@ -23,6 +23,9 @@ mod tests;
 
 /// Whose record a change expects. A change of a record that differs in one
 /// of the three is refused and writes nothing.
+///
+/// A change does not look at the boot under which the record was written.
+/// The caller reads the record with its boot first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Identity<'a> {
     /// The volume that is served.
@@ -134,8 +137,11 @@ impl RecordDir {
     /// Writes the first record of the directory.
     ///
     /// When the same record is already there, the call is a repeat: it
-    /// writes nothing and is `Ok`. Any other file under the record's name
-    /// is [`RecordError::Exists`], and stays.
+    /// writes nothing and is `Ok`. A regular file with other bytes under
+    /// the record's name is [`RecordError::Exists`], and stays. What
+    /// [`RecordDir::read`] refuses before it parses is refused here with
+    /// the same error: a thing that is not a regular file, a file larger
+    /// than the limit, and a file that cannot be read.
     pub fn create(&self, record: &Record) -> Result<(), RecordError> {
         let bytes = encode(record)?;
         let _lock = self.lock()?;
@@ -190,12 +196,21 @@ impl RecordDir {
     /// Adds the time of a recovery, in milliseconds since boot, and returns
     /// the times that the record now keeps: the last [`MAX_RECOVERIES`],
     /// oldest first.
+    ///
+    /// A repeat with the time of the last recovery adds nothing: it writes
+    /// nothing, syncs the directory and returns the times as they are. So a
+    /// caller whose call failed at the directory sync, with the new record
+    /// in place already, calls again with the same time. Two recoveries
+    /// that follow each other with one time are kept as one.
     pub fn note_recovery(
         &self,
         identity: &Identity<'_>,
         at_ms: u64,
     ) -> Result<Vec<u64>, RecordError> {
         self.change(identity, |record| {
+            if record.recoveries.last() == Some(&at_ms) {
+                return Ok(());
+            }
             record.recoveries.push(at_ms);
             let extra = record.recoveries.len().saturating_sub(MAX_RECOVERIES);
             record.recoveries.drain(..extra);
@@ -256,10 +271,12 @@ impl RecordDir {
     /// left, and syncs the directory. No record is `Ok`.
     ///
     /// Nothing else is removed: the lock file, the directory and every file
-    /// that is not this crate's stay. A file that is not a record is an
-    /// error and stays, because its identity cannot be read. When the sync
-    /// fails, the call is [`RecordError::Io`] and the two files are gone
-    /// already; a repeat syncs again.
+    /// that is not this crate's stay. The crate never removes its lock file;
+    /// the one that removes the volume's directory removes it with the
+    /// directory. A file that is not a record is an error and stays, because
+    /// its identity cannot be read. When the sync fails, the call is
+    /// [`RecordError::Io`] and the two files are gone already; a repeat
+    /// syncs again.
     pub fn remove(&self, identity: &Identity<'_>) -> Result<(), RecordError> {
         let _lock = self.lock()?;
         if let Some(record) = self.load()? {
@@ -303,6 +320,11 @@ impl RecordDir {
 
     /// Takes the exclusive lock of the directory's changes. Dropping the
     /// file gives it back, on every way out of a change.
+    ///
+    /// The lock is on the file and not on its name, so the lock file must
+    /// stay while the directory is in use. When a hand unlinks it under a
+    /// change that holds it, the next change makes a new file and locks
+    /// that one: the two changes run at once.
     fn lock(&self) -> Result<File, RecordError> {
         // With `O_CREAT`, an absent name means that the directory is gone.
         let lock = self
@@ -340,6 +362,13 @@ impl RecordDir {
             Durability::Durable,
             |mut pending| pending.write_all(bytes),
         )?;
+        // A test fails the directory sync of a write here. As after the
+        // real failure, the new record is in place already.
+        #[cfg(test)]
+        if FAIL_NEXT_DIRECTORY_SYNC.take() {
+            let failed = io::Error::other("a test failed this sync");
+            return Err(pplx_space_atomic_file::AtomicWriteError::SyncDirectory(failed).into());
+        }
         Ok(())
     }
 
@@ -373,7 +402,8 @@ thread_local! {
 #[cfg(test)]
 thread_local! {
     /// Set by a test: the next [`sync_directory`] on this thread fails,
-    /// once, and syncs nothing.
+    /// once, and syncs nothing. When a write of a record comes first, that
+    /// write fails in its place, after its rename.
     static FAIL_NEXT_DIRECTORY_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -382,7 +412,7 @@ thread_local! {
 /// already there. So a test can tell that a call synced the directory, and
 /// can make one sync fail, which no directory on a healthy disk does. A new
 /// record is written by `write_at_with`, which syncs the pending file and
-/// the directory for itself.
+/// the directory for itself; a test fails that sync in `store`.
 fn sync_directory(directory: &File) -> io::Result<()> {
     #[cfg(test)]
     if FAIL_NEXT_DIRECTORY_SYNC.take() {

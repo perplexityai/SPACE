@@ -586,7 +586,45 @@ fn a_directory_sync_that_fails_is_an_io_error_of_a_repeat_and_of_remove() {
 }
 
 #[test]
+fn note_recovery_with_the_time_of_the_last_recovery_adds_nothing() {
+    let mut start = record(1);
+    start.recoveries.clear();
+    let (temp, dir) = with(&start);
+    assert_eq!(dir.note_recovery(&start.identity(), 5).unwrap(), [5]);
+    // A second call with the same time writes nothing and syncs.
+    let before = file(&temp);
+    SYNCED.take();
+    assert_eq!(dir.note_recovery(&start.identity(), 5).unwrap(), [5]);
+    assert_eq!(file(&temp), before);
+    assert_eq!(SYNCED.take(), [place(&temp)]);
+    // Only the last time counts: an earlier one is added again.
+    assert_eq!(dir.note_recovery(&start.identity(), 6).unwrap(), [5, 6]);
+    assert_eq!(dir.note_recovery(&start.identity(), 5).unwrap(), [5, 6, 5]);
+}
+
+#[test]
+fn a_note_recovery_whose_directory_sync_failed_is_repeated_and_kept_once() {
+    let mut start = record(1);
+    start.recoveries.clear();
+    let (_temp, dir) = with(&start);
+    // The directory sync of the first call fails. The new record is in
+    // place already, and the caller calls again.
+    FAIL_NEXT_DIRECTORY_SYNC.set(true);
+    assert_refused!(
+        dir.note_recovery(&start.identity(), 5),
+        RecordError::Store(_)
+    );
+    assert_eq!(dir.read(BOOT).unwrap().unwrap().recoveries, [5]);
+    assert_eq!(dir.note_recovery(&start.identity(), 5).unwrap(), [5]);
+}
+
+// No mode stops root, so as root this test is skipped, with a line that
+// says so.
+#[test]
 fn a_change_that_cannot_make_its_pending_file_is_a_store_error_and_the_record_stays() {
+    if !pplx_space_test_env::unprivileged_or_skip("be refused a new name in a directory") {
+        return;
+    }
     let start = record(1);
     let (temp, dir) = with(&start);
     let before = file(&temp);

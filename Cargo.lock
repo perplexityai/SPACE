@@ -6839,6 +6839,7 @@ version = "0.8.3"
 dependencies = [
  "nix 0.31.3",
  "pplx-space-atomic-file",
+ "pplx-space-test-env",
  "serde",
  "serde_json",
  "tempfile",

@@ -3,8 +3,9 @@
 //!
 //! The record says which layers the volume is made of, which file takes its
 //! writes, which device serves it and in which phase the serving is. The
-//! process that serves the volume writes it. The same process, or the next
-//! one after a restart, reads it to learn what was there.
+//! caller that starts the program which serves the volume writes the record
+//! before that program starts. The program reads it, and the caller reads it
+//! again after its own restart.
 //!
 //! This crate holds the record only: its types, its rules, and its durable
 //! read and write through [`RecordDir`]. It starts no process and opens no
@@ -17,9 +18,13 @@
 //! The file holds exactly the bytes that this crate writes for its record. A
 //! file that says the same in other bytes is refused: other spacing or key
 //! order, an unknown field, an array in the place of a map, `null` for an
-//! absent value, or another spelling of an ID. The format version is read
-//! first and is the only gate: a file of another version is refused for its
-//! version, whatever else it holds.
+//! absent value, or another spelling of an ID.
+//!
+//! Two checks come before the format version. A file larger than
+//! [`MAX_RECORD_BYTES`] is [`RecordError::TooLarge`]. A file that is not one
+//! JSON map with one version is [`RecordError::Malformed`], whatever version
+//! it has. Of every other file the version is read first: a file of another
+//! version is refused for its version, whatever else it holds.
 
 use std::collections::BTreeSet;
 use std::io;
@@ -304,8 +309,8 @@ pub enum Malformed {
     OtherBytes,
 }
 
-/// Why a call on a [`RecordDir`] failed. No variant carries bytes of the
-/// file or text of the caller.
+/// Why a call on a [`RecordDir`] failed. No variant carries text of the file
+/// or of the caller; some carry a number or a phase.
 #[derive(Debug, thiserror::Error)]
 pub enum RecordError {
     /// The directory, or a component of its path, does not exist.
@@ -315,8 +320,10 @@ pub enum RecordError {
     /// directory is not one.
     #[error("the path is not a directory")]
     NotADirectory,
-    /// The named file of this crate is a symlink, a directory or another
-    /// thing that is not a regular file.
+    /// The named file of this crate is a symlink, a directory, or another
+    /// thing that can be opened and is not a regular file, such as a FIFO.
+    /// A thing that cannot be opened, such as a socket, is
+    /// [`RecordError::Io`].
     #[error("{0} in the directory is not a regular file")]
     NotAFile(&'static str),
     /// The record file is larger than [`MAX_RECORD_BYTES`]. A file of that
