@@ -32,9 +32,9 @@
 //!   the drive's directory: the three names are the backend's. Each write
 //!   of the counter removes a file that is at the last one.
 //! - Keep nothing of its own at [`POINT_TEMPORARY_NAME`] or at a name of
-//!   the form `point-<name>.img` there either: those are the backend's
-//!   too. Each take and each put back of a point removes a file that is
-//!   at the first one.
+//!   the form `point-<name>~<identity>.img` there either: those are the
+//!   backend's too. Each take and each put back of a point removes a file
+//!   that is at the first one.
 //! - Compare [`Attachment::size`] with the size it expects. The size of a
 //!   drive is the length of its file, as the size of a block device is the
 //!   device's.
@@ -98,7 +98,7 @@ pub use counter::{SAVE_COUNTER_FILE_NAME, SAVE_COUNTER_TEMPORARY_NAME};
 pub use discard::{ATTACHED_ONCE_FILE_NAME, DISCARDED_DIRECTORY_NAME};
 use discard::{hold_the_name, refuse_discarded, remove_discarded};
 pub use lock::{DriveLock, KEPT_DIRECTORY_NAME, LOCK_FILE_NAME};
-pub use point::{POINT_NAME_MAX_BYTES, POINT_TEMPORARY_NAME};
+pub use point::{POINT_NAME_MAX_BYTES, POINT_TEMPORARY_NAME, Point};
 pub use retired::RETIRED_DIRECTORY_NAME;
 
 /// The name of a drive's file in the drive's directory.

@@ -186,6 +186,14 @@ pub enum DriveError {
     /// that was locked was no longer at the path of the lock.
     #[error("the drive's lock was not at its path when it was held")]
     LockMoved,
+    /// The name has a point, and its identity is not the one that the call
+    /// was given: another take made it.
+    #[error("the name has a point of another identity")]
+    OtherPoint,
+    /// The name is longer than the name of a point can be:
+    /// [`file::POINT_NAME_MAX_BYTES`].
+    #[error("point name of {0} bytes is longer than 212")]
+    PointNameTooLong(usize),
 }
 
 #[cfg(test)]

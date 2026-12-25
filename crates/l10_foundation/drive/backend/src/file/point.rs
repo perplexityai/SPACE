@@ -7,14 +7,26 @@
 //! a byte. On a file system that cannot clone, a take and a put back fail,
 //! with the error of the file system, and leave no file behind.
 //!
-//! The point `<name>` is the file `point-<name>.img` in the drive's
-//! directory. A name is the caller's: 1 to [`POINT_NAME_MAX_BYTES`] bytes,
-//! of ASCII letters, digits, `-`, `_` and `.` only, and not `.` or `..`.
-//! The limit is 245 bytes because the file name is `point-<name>.img` and
-//! a file name holds 255 bytes. Every call refuses another name with
-//! [`DriveError::Unsafe`] before it touches the host, and no name is cut
+//! The point `<name>` is the file `point-<name>~<identity>.img` in the
+//! drive's directory. A name is the caller's: 1 to [`POINT_NAME_MAX_BYTES`]
+//! bytes, of ASCII letters, digits, `-`, `_` and `.` only, and not `.` or
+//! `..`. The limit is 212 bytes because a file name holds 255 bytes. Every
+//! call that is given a longer name refuses it with
+//! [`DriveError::PointNameTooLong`], and another name that no point has
+//! with [`DriveError::Unsafe`], before it touches the host. No name is cut
 //! or changed. A caller that joins two names into one keeps the whole
-//! within the limit.
+//! within the limit. The names that the sandbox manager makes today are
+//! far under it: 25 bytes for a checkpoint with memory
+//! (`f-manual-<time>`), and 64 bytes for its longest snapshot name.
+//!
+//! A name can be used again after its point is dropped, so a name alone
+//! does not say which point a caller means. Each take gives its point an
+//! identity: one text, which the caller keeps and hands back as it is. It
+//! is 128 random bits from the OS, so two takes do not get the same one
+//! but by a chance too small to count. It is in the file name, so it is
+//! durable with the point, and both appear in one step. A put back and a
+//! drop are given the identity, and refuse a name whose point has another
+//! one with [`DriveError::OtherPoint`].
 //!
 //! A clone is made at [`POINT_TEMPORARY_NAME`] and synced there. Then it
 //! takes its name, and the directory is synced. So the name of a point, and
@@ -34,8 +46,8 @@
 //! - Take a point while no guest writes to the file.
 //! - Let no guest run on the file while it puts a point back, and attach
 //!   the file again from its path after that: the file is a new one.
-//! - Keep the number that [`FileDrive::take_point`] returns with the
-//!   save that the point belongs to.
+//! - Keep the number and the identity that [`FileDrive::take_point`]
+//!   returns with the save that the point belongs to.
 //! - Write the number that [`FileDrive::put_point_back`] returns into its
 //!   record of the save, durably, before it loads the save.
 //! - Give the hypervisor's user access to the file again after a put back.
@@ -44,12 +56,12 @@
 //!   [`FileDrive::retire`] refuses a drive that has one.
 
 use std::fs::File;
-use std::io;
+use std::io::{self, Read as _};
 use std::path::Path;
 
 use nix::errno::Errno;
-use nix::fcntl::{AtFlags, OFlag, openat, renameat};
-use nix::sys::stat::{Mode, fstatat};
+use nix::fcntl::{OFlag, openat, renameat};
+use nix::sys::stat::Mode;
 #[cfg(target_os = "linux")]
 use nix::sys::statfs::{BTRFS_SUPER_MAGIC, fstatfs};
 use pplx_space_nofollow_fs::contained_copy::require_single_link_regular_file;
@@ -77,15 +89,36 @@ const POINT_FILE_PREFIX: &str = "point-";
 /// What the file name of a point ends with.
 const POINT_FILE_SUFFIX: &str = ".img";
 
-/// The longest name of a point, in bytes: 245. The file name of such a
+/// What parts the name from the identity in the file name of a point. No
+/// name of a point holds it.
+const IDENTITY_SEPARATOR: char = '~';
+
+/// The length of an identity: 128 bits as hexadecimal digits.
+const IDENTITY_DIGITS: usize = 32;
+
+/// The longest name of a point, in bytes: 212. The file name of such a
 /// point is as long as the file systems in use take.
-pub const POINT_NAME_MAX_BYTES: usize =
-    NAME_MAX_BYTES - POINT_FILE_PREFIX.len() - POINT_FILE_SUFFIX.len();
+pub const POINT_NAME_MAX_BYTES: usize = NAME_MAX_BYTES
+    - POINT_FILE_PREFIX.len()
+    - IDENTITY_SEPARATOR.len_utf8()
+    - IDENTITY_DIGITS
+    - POINT_FILE_SUFFIX.len();
+
+/// A point as [`FileDrive::points`] lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Point {
+    pub name: String,
+    /// What [`FileDrive::take_point`] returned for this point. `None` for
+    /// a file `point-<name>.img`, which is not the drive's own point: no
+    /// call can put it back or drop it.
+    pub identity: Option<String>,
+}
 
 impl FileDrive {
     /// Takes the point `name`: a clone of the drive's file as it is now.
     /// It raises the drive's save counter by one and returns the number
-    /// from before the raise, once the point and the raise are durable.
+    /// from before the raise and the new point's identity, once the point
+    /// and the raise are durable.
     ///
     /// The steps, in this order, each durable before the next:
     ///
@@ -104,13 +137,20 @@ impl FileDrive {
     /// `lock` is the drive's lock, held by the caller: see
     /// [`FileDrive::lock`].
     ///
-    /// A name that has a point is refused, and that point stays as it is:
-    /// nothing here can tell whether it holds what the file holds now. So
-    /// a caller that repeats a take after a failure or a crash drops the
-    /// point first, which passes when there is none.
+    /// A name that has a point, of any identity, is refused, and that
+    /// point stays as it is: nothing here can tell whether it holds what
+    /// the file holds now.
+    ///
+    /// A take that fails or is cut short answers no identity, and can have
+    /// left a point. Before the caller repeats it, it lists the points and
+    /// drops the one under the name only when no record of the caller
+    /// holds its identity. It does so under a lock of its own that keeps
+    /// its other operations on the sandbox out, from before the list until
+    /// after the drop.
     ///
     /// Fails, with nothing changed and nothing raised:
     ///
+    /// - with [`DriveError::PointNameTooLong`] when `name` is too long;
     /// - with [`DriveError::Unsafe`] when `name` is not the name of a
     ///   point, when a symbolic link is on the way, or when the drive's
     ///   file is not a regular file with one name;
@@ -119,6 +159,8 @@ impl FileDrive {
     ///   retired;
     /// - with [`DriveError::Io`] when `lock` is not this drive's, and of
     ///   the kind `AlreadyExists` when the name has a point;
+    /// - with [`DriveError::Io`], with the error of the OS, when the OS
+    ///   gives no bits for the identity;
     /// - as [`FileDrive::raise_save_counter`] does for a counter that
     ///   cannot be read or is at the last number.
     ///
@@ -134,26 +176,32 @@ impl FileDrive {
     ///   the old number or the new one.
     ///
     /// After the last two a repeat is refused, since the name has a point:
-    /// the caller drops the point and takes it again.
-    pub fn take_point(&self, lock: &mut DriveLock, name: &str) -> Result<u64, DriveError> {
-        let point = point_file_name(name)?;
+    /// the caller drops the point, as above, and takes it again.
+    pub fn take_point(
+        &self,
+        lock: &mut DriveLock,
+        name: &str,
+    ) -> Result<(u64, String), DriveError> {
+        require_point_name(name)?;
         let directory = self.directory_under(lock)?;
         let file = self.open_in(&directory, DISK_FILE_NAME)?;
         let saved = self.read_counter(&directory)?;
         let next = saved.checked_add(1).ok_or_else(last_number)?;
-        if point_is_there(&directory, &point)? {
+        if !identities_of(&directory, name)?.is_empty() {
             return Err(DriveError::Io(io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 "the name has a point",
             )));
         }
+        let identity = new_identity().map_err(DriveError::Io)?;
+        let point = point_file_name(name, &identity);
         put_clone(&self.directory, &directory, &file, &point)?;
         write_counter(&directory, next)?;
-        Ok(saved)
+        Ok((saved, identity))
     }
 
-    /// Puts the point `name` back: the drive's file is then a new clone of
-    /// the point. It raises the drive's save counter by one and returns
+    /// Puts the point `name` of `identity` back: the drive's file is then
+    /// a new clone of the point. It raises the drive's save counter by one and returns
     /// the new number once the file is durable. The point stays, and can
     /// be put back again.
     ///
@@ -190,8 +238,12 @@ impl FileDrive {
     /// Fails, with nothing changed and the pin kept:
     ///
     /// - with [`DriveError::Unsafe`] when `name` is not the name of a
-    ///   point, when a symbolic link is on the way, or when the drive's
-    ///   file or the point is not a regular file with one name;
+    ///   point, when `identity` is empty, when a symbolic link is on the
+    ///   way, or when the drive's file or the point is not a regular file
+    ///   with one name;
+    /// - with [`DriveError::OtherPoint`] when the name has a point of
+    ///   another identity, and with [`DriveError::PointNameTooLong`] when
+    ///   `name` is too long;
     /// - with [`DriveError::Io`] before it touches the host when the drive
     ///   was named read-only, and when `lock` is not this drive's;
     /// - with [`DriveError::Missing`] when the root, the drive's
@@ -209,12 +261,20 @@ impl FileDrive {
     /// and stays. When the
     /// last sync fails, the file is the new one and is not known to be
     /// durable. In each case the handle has no pin.
-    pub fn put_point_back(&mut self, lock: &mut DriveLock, name: &str) -> Result<u64, DriveError> {
-        let point = point_file_name(name)?;
+    pub fn put_point_back(
+        &mut self,
+        lock: &mut DriveLock,
+        name: &str,
+        identity: &str,
+    ) -> Result<u64, DriveError> {
+        require_point(name, identity)?;
         self.refuse_read_only()?;
         let directory = self.directory_under(lock)?;
         drop(self.open_in(&directory, DISK_FILE_NAME)?);
-        let point = self.open_in(&directory, &point)?;
+        if !holds_point(&directory, name, identity)? {
+            return Err(DriveError::Missing);
+        }
+        let point = self.open_in(&directory, &point_file_name(name, identity))?;
         let before = self.read_counter(&directory)?;
         let raised = before.checked_add(1).ok_or_else(last_number)?;
         // The file that it pinned is not the drive's file after the
@@ -226,8 +286,17 @@ impl FileDrive {
         Ok(raised)
     }
 
-    /// Removes the point `name` and returns once that is durable. The
-    /// drive's file, its counter and its other points are not touched.
+    /// Removes the point `name` of `identity` and returns once that is
+    /// durable. The drive's file, its counter and its other points are not
+    /// touched. A name whose point has another identity is refused with
+    /// [`DriveError::OtherPoint`], and that point stays: the one that the
+    /// caller means is not there.
+    ///
+    /// A caller drops an identity that it got from
+    /// [`FileDrive::points`], not from its own records, only as
+    /// [`FileDrive::take_point`] tells for a take with no answer, or at the
+    /// end of the sandbox: then it lists the points and drops each, under
+    /// its own lock that keeps every other operation on the sandbox out.
     ///
     /// A point that is not there is no failure: the call passes, and syncs
     /// the directory then too, since a call before it can have removed the
@@ -239,12 +308,19 @@ impl FileDrive {
     /// [`FileDrive::lock`].
     ///
     /// Fails with [`DriveError::Unsafe`] when `name` is not the name of a
-    /// point or a symbolic link is on the way, with [`DriveError::Missing`]
-    /// when the root is absent, and with [`DriveError::Io`] when `lock` is
+    /// point, `identity` is empty or a symbolic link is on the way, with
+    /// [`DriveError::Missing`]
+    /// when the root is absent, with [`DriveError::PointNameTooLong`] when
+    /// `name` is too long, and with [`DriveError::Io`] when `lock` is
     /// not this drive's or a directory is at the point's file name, which
     /// stays.
-    pub fn drop_point(&self, lock: &mut DriveLock, name: &str) -> Result<(), DriveError> {
-        let point = point_file_name(name)?;
+    pub fn drop_point(
+        &self,
+        lock: &mut DriveLock,
+        name: &str,
+        identity: &str,
+    ) -> Result<(), DriveError> {
+        require_point(name, identity)?;
         let directory = match self.directory_under(lock) {
             // No drive, so no point, when there is a root.
             Err(DriveError::Missing) => {
@@ -252,11 +328,19 @@ impl FileDrive {
             }
             directory => directory?,
         };
-        remove_name(&directory, &point)?;
+        if holds_point(&directory, name, identity)? {
+            remove_name(&directory, &point_file_name(name, identity))?;
+        }
         sync_directory(&directory).map_err(DriveError::Io)
     }
 
-    /// Lists the names of the drive's points, in order.
+    /// Lists the drive's points, each with its identity, in the order of
+    /// their names. A name has one point, but for a file that was put
+    /// there by another hand: then each is listed. A file
+    /// `point-<name>.img` is listed with no identity, as not the drive's
+    /// own: it is not put back or removed by a drop, and `retire` and
+    /// `discard` refuse the drive that holds it, as for any name they are
+    /// not told.
     ///
     /// A name is on the list when the drive's directory holds the file
     /// name of that point. The drive's file, its counter, the temporary
@@ -272,18 +356,8 @@ impl FileDrive {
     /// directory is absent or the drive is retired, with
     /// [`DriveError::Unsafe`] when a symbolic link is on the way, and with
     /// [`DriveError::Io`] when `lock` is not this drive's.
-    pub fn points(&self, lock: &mut DriveLock) -> Result<Vec<String>, DriveError> {
-        let directory = self.directory_under(lock)?;
-        let mut points = Vec::new();
-        let entries = Dir::read_from(&directory).map_err(|errno| DriveError::Io(errno.into()))?;
-        for entry in entries {
-            let entry = entry.map_err(|errno| DriveError::Io(errno.into()))?;
-            if let Some(name) = entry.file_name().to_str().ok().and_then(point_name_of) {
-                points.push(name.to_owned());
-            }
-        }
-        points.sort();
-        Ok(points)
+    pub fn points(&self, lock: &mut DriveLock) -> Result<Vec<Point>, DriveError> {
+        read_points(&self.directory_under(lock)?)
     }
 
     /// The start of a call on points. Refuses a lock that is not this
@@ -329,29 +403,97 @@ fn is_point_name_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.')
 }
 
-/// The file name of the point `name`. Refuses a name that no point has.
-fn point_file_name(name: &str) -> Result<String, DriveError> {
+/// Refuses a name that no point has.
+fn require_point_name(name: &str) -> Result<(), DriveError> {
+    if name.len() > POINT_NAME_MAX_BYTES {
+        return Err(DriveError::PointNameTooLong(name.len()));
+    }
     if !is_point_name(name) {
         return Err(DriveError::Unsafe);
     }
-    Ok(format!("{POINT_FILE_PREFIX}{name}{POINT_FILE_SUFFIX}"))
+    Ok(())
 }
 
-/// The name of the point that has the file name `file_name`. `None` for
-/// every other name in a drive's directory.
-fn point_name_of(file_name: &str) -> Option<&str> {
-    let name = file_name
+/// Refuses a name that no point has, and no identity.
+fn require_point(name: &str, identity: &str) -> Result<(), DriveError> {
+    require_point_name(name)?;
+    if identity.is_empty() {
+        return Err(DriveError::Unsafe);
+    }
+    Ok(())
+}
+
+/// A new identity: 128 bits from the OS, as hexadecimal digits.
+fn new_identity() -> io::Result<String> {
+    #[cfg(test)]
+    {
+        if FAIL_NEXT_IDENTITY.take() {
+            return Err(io::Error::other("no bits for the identity"));
+        }
+    }
+    let mut bits = [0; 16];
+    File::open("/dev/urandom")?.read_exact(&mut bits)?;
+    Ok(format!("{:032x}", u128::from_ne_bytes(bits)))
+}
+
+/// The file name of the point `name` of `identity`.
+fn point_file_name(name: &str, identity: &str) -> String {
+    format!("{POINT_FILE_PREFIX}{name}{IDENTITY_SEPARATOR}{identity}{POINT_FILE_SUFFIX}")
+}
+
+/// The point, the drive's own or not, that has the file name `file_name`.
+/// `None` for every other name in a drive's directory.
+fn point_of(file_name: &str) -> Option<Point> {
+    let stem = file_name
         .strip_prefix(POINT_FILE_PREFIX)?
         .strip_suffix(POINT_FILE_SUFFIX)?;
-    is_point_name(name).then_some(name)
+    let (name, identity) = match stem.split_once(IDENTITY_SEPARATOR) {
+        Some((name, identity)) => (name, Some(identity)),
+        None => (stem, None),
+    };
+    let well_formed = identity.is_none_or(|identity| {
+        identity.len() == IDENTITY_DIGITS && identity.bytes().all(|byte| byte.is_ascii_hexdigit())
+    });
+    (is_point_name(name) && well_formed).then(|| Point {
+        name: name.to_owned(),
+        identity: identity.map(str::to_owned),
+    })
 }
 
-/// Whether `directory` holds the name `point`, whatever is at it.
-fn point_is_there(directory: &File, point: &str) -> Result<bool, DriveError> {
-    match fstatat(directory, point, AtFlags::AT_SYMLINK_NOFOLLOW) {
-        Ok(_) => Ok(true),
-        Err(Errno::ENOENT) => Ok(false),
-        Err(errno) => Err(DriveError::Io(errno.into())),
+/// The points in `directory`, in the order of their names, whatever is at
+/// each file name.
+fn read_points(directory: &File) -> Result<Vec<Point>, DriveError> {
+    let mut points = Vec::new();
+    let entries = Dir::read_from(directory).map_err(|errno| DriveError::Io(errno.into()))?;
+    for entry in entries {
+        let entry = entry.map_err(|errno| DriveError::Io(errno.into()))?;
+        if let Some(point) = entry.file_name().to_str().ok().and_then(point_of) {
+            points.push(point);
+        }
+    }
+    points.sort_by(|one, other| (&one.name, &one.identity).cmp(&(&other.name, &other.identity)));
+    Ok(points)
+}
+
+/// The identities of the points `name` in `directory`: one or none, but
+/// for a file that another hand put there.
+fn identities_of(directory: &File, name: &str) -> Result<Vec<String>, DriveError> {
+    let points = read_points(directory)?.into_iter();
+    let of_the_name = points.filter(|point| point.name == name);
+    Ok(of_the_name.filter_map(|point| point.identity).collect())
+}
+
+/// Whether `directory` holds the point `name` of `identity`. A name whose
+/// points all have another identity is refused.
+fn holds_point(directory: &File, name: &str, identity: &str) -> Result<bool, DriveError> {
+    let identities = identities_of(directory, name)?;
+    if identities.iter().any(|held| held == identity) {
+        return Ok(true);
+    }
+    if identities.is_empty() {
+        Ok(false)
+    } else {
+        Err(DriveError::OtherPoint)
     }
 }
 
@@ -416,6 +558,10 @@ pub(super) type CloneInATest = fn(&File, &File) -> io::Result<()>;
 
 #[cfg(test)]
 thread_local! {
+    /// Set by a test: the next identity is not made, as when the OS gives
+    /// no bits.
+    pub(super) static FAIL_NEXT_IDENTITY: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
     /// Set by a test: what [`clone_file`] runs on this thread in the place
     /// of the clone, with the file to clone and the empty file. A test
     /// refuses the clone with it, as a file system that cannot clone does,
