@@ -804,19 +804,21 @@ async fn the_wait_of_the_client_itself_is_under_twice_the_limit() {
         return;
     }
     let mut client = client_never_connected();
-    let limit = Duration::from_secs(1);
+    let limit = Duration::from_millis(700);
+    // Under twice the limit, with room for a loaded machine on both sides.
+    let late = limit * 7 / 4;
 
     let started = Instant::now();
     let attach = client.attach_volume_once(attach_request(), limit).await;
     let took = started.elapsed();
     assert_eq!(attach, Ok(ATTACH_UNKNOWN));
-    assert!(took >= limit && took < 2 * limit, "attach took {took:?}");
+    assert!(took >= limit && took < late, "attach took {took:?}");
 
     let started = Instant::now();
     let detach = client.detach_volume_once(detach_request(), limit).await;
     let took = started.elapsed();
     assert_eq!(detach, Ok(DETACH_UNKNOWN));
-    assert!(took >= limit && took < 2 * limit, "detach took {took:?}");
+    assert!(took >= limit && took < late, "detach took {took:?}");
 }
 
 /// Runs the test in a child whose token path is a named pipe, where a read
@@ -841,8 +843,24 @@ fn feed_after(pipe: &std::path::Path, delay: Duration) -> std::thread::JoinHandl
     })
 }
 
-/// How long a token read stalls where it must outlast the time limit.
-const STALL: Duration = Duration::from_secs(3);
+/// The latest a stalled token read is released. It is above [`SHORT_TIME`]
+/// plus [`SLACK`], so a call that waits for the read ends late.
+const STALL: Duration = Duration::from_secs(2);
+
+/// Writes the test token into `pipe` when the returned sender is dropped, or
+/// after [`STALL`] if the test cannot drop it because its call is stalled.
+fn feed_on_release(
+    pipe: &std::path::Path,
+) -> (std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>) {
+    let pipe = pipe.to_owned();
+    let (release, released) = std::sync::mpsc::channel();
+    let writer = std::thread::spawn(move || {
+        // Both ends of the wait, a drop and the bound, lead to the write.
+        let _ = released.recv_timeout(STALL);
+        std::fs::write(pipe, OWNED_TOKEN).expect("write the token into the pipe");
+    });
+    (release, writer)
+}
 
 #[tokio::test]
 async fn a_volume_call_whose_token_read_stalls_ends_in_time_and_is_never_sent() {
@@ -852,14 +870,15 @@ async fn a_volume_call_whose_token_read_stalls_ends_in_time_and_is_never_sent() 
     let (mut client, received) = client_of(Code::Unimplemented).await;
     let requests = || received.lock().unwrap().len();
     // Time for a request that was sent late to reach the worker.
-    let settle = Duration::from_millis(300);
+    let settle = Duration::from_millis(200);
 
-    let writer = feed_after(&pipe, STALL);
+    let (release, writer) = feed_on_release(&pipe);
     let started = Instant::now();
     let call = client.attach_volume_once(attach_request(), SHORT_TIME);
     let attach = tokio::time::timeout(HUNG, call).await.expect("it ends");
     let took = started.elapsed();
     let at_the_end = requests();
+    drop(release);
     writer.join().expect("the writer of the pipe");
     tokio::time::sleep(settle).await;
     let later = requests();
@@ -870,12 +889,13 @@ async fn a_volume_call_whose_token_read_stalls_ends_in_time_and_is_never_sent() 
     assert_eq!(attach, Ok(ATTACH_UNKNOWN));
     assert_eq!((at_the_end, later), (0, 0));
 
-    let writer = feed_after(&pipe, STALL);
+    let (release, writer) = feed_on_release(&pipe);
     let started = Instant::now();
     let call = client.detach_volume_once(detach_request(), SHORT_TIME);
     let detach = tokio::time::timeout(HUNG, call).await.expect("it ends");
     let took = started.elapsed();
     let at_the_end = requests();
+    drop(release);
     writer.join().expect("the writer of the pipe");
     tokio::time::sleep(settle).await;
     let later = requests();
