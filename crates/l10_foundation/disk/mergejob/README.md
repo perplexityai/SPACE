@@ -33,12 +33,12 @@ When the store answers that a volume moved, the caller calls `Driver::moved`, be
 | A step failed or had no answer in time | After 1 minute |
 | A clear failed | After 1 minute, doubled with each failure, at most 15 |
 | A drop was counted | After 1 minute, doubled with each drop in a row, at most 15 |
-| No run, unproven layers, or an offer waits | At the next change |
-| The helper gate is full | When an act of this call of `run` ends, or after 1 minute |
+| No run, unproven layers, an offer waits, or a build gained too little | At the next change |
+| The helper gate is full | When an act of this call of `run` ends, at the next change, or after 1 minute |
 
 A job that the merge gives up counts as a drop. One that the caller drops with `drop_job` or `refused`, one whose run left the list and one whose build gained too little do not count.
 
-A list above 64 layers is never given up. A list of 64 layers or fewer gets no new job with the default settings, and a job it already has ends after its tries. A clear that is owed is repeated until it is answered, however short the list. A panic inside an act ends that act only: it counts as a try and frees its place at the gate.
+A list above 64 layers is never given up. A list of 64 layers or fewer gets no new job with the default settings, and a job it already has ends after its tries. A clear that is owed is repeated until it is answered, however short the list. A panic inside an act ends that act only and frees its place at the gate. In a build, a register or an upload it counts as a try.
 
 The task wakes for a change, a call of the caller, the end of an act, a retry that is due, an alarm that holds and, for a volume whose current serving has not ended, the time limit of a dropped act that goes on. While an act of an earlier call of `run` goes on for such a volume, it also wakes each second. It wakes for nothing else. A save that wrote nothing adds no layer and must not send a change, so it wakes nothing: no pick, no job and no file write.
 
@@ -55,7 +55,7 @@ One ERROR line and one count of the metric `space_volume_merge_stuck`, when
 
 - the list has 200 layers or more, or
 - 3 jobs in a row were dropped and the list is above 64 layers. A refused list version counts as a drop, although the job is kept for its next try, or
-- an act that the driver dropped has not ended when its time limit, counted from its start, is over.
+- an act that the driver dropped before its time limit has not ended when that limit, counted from its start, is over. An act that was not dropped before and blocks past its limit does not raise this.
 
 It is sent again every 15 minutes while it holds, and at once when its reason changes. A merge that the record adopted clears the count of drops. The metric is tagged with `reason` only. The line carries the volume, the layer count and the reason.
 
@@ -66,7 +66,7 @@ It is sent again every 15 minutes while it holds, and at once when its reason ch
 | `mismatch` | The merged file differs from the run, or from its size or digest. |
 | `points` | A register was refused, or a list of 200 layers or more has no run to merge. |
 | `list_version` | A register answered another list version than the job holds. |
-| `no_digest` | The digest of layers of the run is not known. |
+| `no_digest` | The digest of layers of the run is not known, or a layer of the list has a digest of a wrong form. |
 | `helper` | The build failed or ran past its limit, it waits for the gate, or an act panicked. |
 | `store` | A call to the record or the store failed, the job or the list could not be used, or an offer is not taken. |
 | `old_act` | A dropped act has not ended within its time limit, and the volume waits for it. |
