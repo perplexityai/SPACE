@@ -551,39 +551,21 @@ async fn truncate_sync_and_discard_of_the_file_are_not_supported_yet() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn the_group_commit_buffer_goes_to_the_index_file_only_when_it_is_full() {
+async fn a_group_commit_size_above_0_is_refused() {
     for layout in LAYOUTS {
         let upper = Upper::created(layout, MIB).await;
         let file = upper.open(vec![]).await.unwrap();
-        // Room for three records.
-        file.set_index_group_commit(3 * RECORD as usize).unwrap();
-
-        let data = pattern(3 * 4096, 17);
-        let (first, rest) = data.split_at(4096);
-        let (second, third) = rest.split_at(4096);
-        file.write_at(0, first).await.unwrap();
-        file.write_at(8192, second).await.unwrap();
-        // The index in memory has both writes; the index file has none of them.
-        assert_eq!(upper_mappings(&file).await.len(), 2);
-        assert_eq!(index_len(&upper), BLOCK, "{layout:?}");
-        assert_eq!(file.read_at(8192, 4096).await.unwrap(), second);
-
-        file.write_at(16384, third).await.unwrap();
-        assert_eq!(index_len(&upper), BLOCK + 3 * RECORD, "{layout:?}");
-        let offsets: Vec<u64> = records_of(&upper)
-            .iter()
-            .map(SegmentMapping::offset)
-            .collect();
-        assert_eq!(offsets, [0, 16, 32]);
-
-        // The buffer is empty again: the next record waits for two more.
-        file.write_at(24576, first).await.unwrap();
-        assert_eq!(index_len(&upper), BLOCK + 3 * RECORD, "{layout:?}");
-        drop(file);
-
-        // Nothing writes a buffer that is not full: the record of the last write is lost.
-        let file = upper.open(vec![]).await.unwrap();
-        assert_eq!(upper_mappings(&file).await.len(), 3);
+        for size in [1, RECORD as usize, 3 * RECORD as usize, usize::MAX] {
+            let text = format!(
+                "index group commit size {size} is not 0: with a size above 0 a write \
+                 returns before its record is in the index file"
+            );
+            assert_message(&refused(file.set_index_group_commit(size)), &text);
+            assert_eq!(file.get_index_group_commit_size(), 0, "{layout:?}");
+        }
+        file.set_index_group_commit(0).unwrap();
+        file.write_at(0, &pattern(4096, 17)).await.unwrap();
+        assert_eq!(index_len(&upper), BLOCK + RECORD, "{layout:?}");
     }
 }
 

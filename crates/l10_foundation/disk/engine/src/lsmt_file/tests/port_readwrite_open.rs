@@ -764,11 +764,9 @@ async fn the_group_commit_size_and_the_chunk_size_are_what_was_set() {
         .await
         .unwrap();
 
-    file.set_index_group_commit(64).unwrap();
-    assert_eq!(file.get_index_group_commit_size(), 64);
-    assert_eq!(file.get_prealloc_chunk_size(), 0);
     file.set_index_group_commit(0).unwrap();
     assert_eq!(file.get_index_group_commit_size(), 0);
+    assert_eq!(file.get_prealloc_chunk_size(), 0);
 
     file.set_prealloc_chunk_size(16 * MIB);
     assert_eq!(file.get_prealloc_chunk_size(), 16 * MIB);

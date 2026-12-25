@@ -632,13 +632,13 @@ async fn stack_files_reads_the_lower_layers_and_writes_the_write_file() {
     let upper = Upper::created(RwLayout::LogStructured, 2 * MIB).await;
     let file = upper.open(vec![]).await.unwrap();
     file.set_max_io_size(8192).unwrap();
-    file.set_index_group_commit(4096).unwrap();
     file.set_prealloc_chunk_size(MIB);
+    let group_commit_size = file.get_index_group_commit_size();
 
     let stacked = stack_files(&file, &lower, true).await.unwrap();
     assert_eq!(stacked.size().await.unwrap(), 2 * MIB);
     assert_eq!(stacked.get_max_io_size(), 8192);
-    assert_eq!(stacked.get_index_group_commit_size(), 4096 / 16 * 16);
+    assert_eq!(stacked.get_index_group_commit_size(), group_commit_size);
     assert_eq!(stacked.get_prealloc_chunk_size(), MIB);
     // The lower layers newest first, then the write file.
     assert_eq!(stacked.get_uuid(0).unwrap(), ids[1]);

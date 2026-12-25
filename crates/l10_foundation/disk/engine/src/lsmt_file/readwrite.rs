@@ -576,6 +576,13 @@ impl LSMTFile {
     }
 
     pub fn set_index_group_commit(&self, buffer_size: usize) -> Result<()> {
+        // Not in the ported source, which takes every size: with a size above 0 the
+        // records of a write wait in memory.
+        ensure!(
+            buffer_size == 0,
+            "index group commit size {buffer_size} is not 0: with a size above 0 a write \
+             returns before its record is in the index file"
+        );
         self.group_commit_size.store(buffer_size, Ordering::Release);
         Ok(())
     }
