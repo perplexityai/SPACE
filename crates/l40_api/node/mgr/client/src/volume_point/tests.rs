@@ -81,6 +81,8 @@ fn reply(call: Call, outcome: i32) -> Reply {
             outcome,
             volumes: vec![SandboxVolume {
                 volume_id: VOLUME.into(),
+                attach_operation_id: "op-attach".into(),
+                path: "/volumes/0".into(),
                 ..Default::default()
             }],
         }),
@@ -403,6 +405,8 @@ fn entry(volume_id: &str, slot: u32, point_names: &[&str]) -> SandboxVolume {
     SandboxVolume {
         volume_id: volume_id.into(),
         slot,
+        attach_operation_id: "op-attach".into(),
+        path: format!("/volumes/{slot}"),
         point_names: point_names.iter().map(|&name| name.to_owned()).collect(),
         ..Default::default()
     }

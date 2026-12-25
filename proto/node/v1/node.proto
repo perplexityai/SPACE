@@ -1612,12 +1612,15 @@ message SandboxVolume {
   string volume_id = 1;
   // The drive slot that holds the disk, counted from 0.
   uint32 slot = 2;
-  // The operation_id of the attach that holds the volume.
+  // The operation_id of the attach that holds the volume. Never empty in a
+  // listed answer.
   string attach_operation_id = 3;
   // The number of that attach.
   uint64 attach_counter = 4;
   string filesystem_uuid = 5;
-  // Absolute guest path of the mount.
+  // Absolute guest path of the mount: it starts with a slash and has no empty
+  // part and no . or .. part, and it is not the root. A listed answer with any
+  // other path is no list.
   string path = 6;
   // The node has seen the disk in its slot. False proves nothing.
   bool disk_in_slot = 7;

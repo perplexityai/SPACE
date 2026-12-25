@@ -36,6 +36,7 @@ space_rust_library(
     ],
     aliases = {
         "//crates/l20_domain/execution/common:lib": "pplx_space_execution_common",
+        "//crates/l20_domain/guest/process:lib": "pplx_space_guest_process",
         "//crates/l20_domain/sandbox/model:lib": "pplx_space_sandbox_model",
         "//crates/l20_domain/snapshot/model:lib": "pplx_space_snapshot_model",
     },
@@ -47,6 +48,7 @@ space_rust_library(
     deps = [
         ":build_script",  # keep
         "//crates/l20_domain/execution/common:lib",  # keep
+        "//crates/l20_domain/guest/process:lib",
         "//crates/l20_domain/sandbox/model:lib",
         "//crates/l20_domain/snapshot/model:lib",
         "@crates//:prost-0.14.4",  # keep
@@ -67,6 +69,7 @@ space_rust_test(
     ],
     aliases = {
         "//crates/l20_domain/execution/common:lib": "pplx_space_execution_common",
+        "//crates/l20_domain/guest/process:lib": "pplx_space_guest_process",
         "//crates/l20_domain/sandbox/model:lib": "pplx_space_sandbox_model",
         "//crates/l20_domain/snapshot/model:lib": "pplx_space_snapshot_model",
     },
@@ -81,6 +84,7 @@ space_rust_test(
     deps = [
         ":build_script",  # keep
         "//crates/l20_domain/execution/common:lib",  # keep
+        "//crates/l20_domain/guest/process:lib",
         "//crates/l20_domain/sandbox/model:lib",
         "//crates/l20_domain/snapshot/model:lib",
         "@crates//:prost-0.14.4",  # keep

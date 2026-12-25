@@ -5,6 +5,7 @@
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
 
+use pplx_space_guest_process::validate_volume_mount_paths;
 use pplx_space_sandbox_model::SandboxId;
 use pplx_space_snapshot_model::SnapshotName;
 
@@ -56,6 +57,11 @@ pub enum VolumeListFault {
     DuplicateVolume,
     #[error("two listed volumes are in one slot")]
     DuplicateSlot,
+    #[error("a listed volume has no attach_operation_id")]
+    MissingAttachOperationId,
+    /// Not an absolute path in the one form the create of a volume mount keeps.
+    #[error("a listed path is not an absolute mount path")]
+    Path,
     /// An entry has more than [`MAX_LISTED_POINT_NAMES`].
     #[error("a listed volume has more than 256 point names")]
     PointNameCount,
@@ -118,6 +124,13 @@ fn check_point_names(names: &[String]) -> Result<(), VolumeListFault> {
         }
     }
     Ok(())
+}
+
+// The rule of a volume mount's create, and already in its canonical form:
+// absolute, not the root, with no empty, `.` or `..` part.
+fn is_mount_path(path: &str) -> bool {
+    validate_volume_mount_paths(&[path], &[])
+        .is_ok_and(|canonical| canonical.iter().any(|canonical| canonical.expose() == path))
 }
 
 // What a take and a put back have in common.
@@ -268,6 +281,12 @@ impl ListSandboxVolumesResponse {
             }
             if !slots.insert(volume.slot) {
                 return Err(VolumeListFault::DuplicateSlot);
+            }
+            if volume.attach_operation_id.is_empty() {
+                return Err(VolumeListFault::MissingAttachOperationId);
+            }
+            if !is_mount_path(&volume.path) {
+                return Err(VolumeListFault::Path);
             }
             check_point_names(&volume.point_names)?;
         }

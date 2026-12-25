@@ -8327,6 +8327,7 @@ dependencies = [
  "anyhow",
  "pplx-space-common-proto-build",
  "pplx-space-execution-common",
+ "pplx-space-guest-process",
  "pplx-space-sandbox-model",
  "pplx-space-snapshot-model",
  "prost",

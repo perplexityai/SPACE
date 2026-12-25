@@ -9,6 +9,8 @@ fn entry(volume_id: &str, slot: u32, point_names: &[&str]) -> SandboxVolume {
     SandboxVolume {
         volume_id: volume_id.into(),
         slot,
+        attach_operation_id: "op-attach".into(),
+        path: format!("/volumes/{slot}"),
         point_names: point_names.iter().map(|&name| name.to_owned()).collect(),
         ..Default::default()
     }
@@ -333,4 +335,46 @@ fn a_listed_answer_that_breaks_a_rule_of_the_wire_is_no_list() {
         volumes: vec![entry("", 0, &[])],
     };
     assert_eq!(unreadable.check_list(), Ok(()));
+}
+
+fn listed_one(volume: SandboxVolume) -> ListSandboxVolumesResponse {
+    ListSandboxVolumesResponse {
+        outcome: list_sandbox_volumes_response::Outcome::Listed.into(),
+        volumes: vec![entry(OTHER_VOLUME, 1, &[]), volume],
+    }
+}
+
+#[test]
+fn a_listed_entry_with_no_attach_operation_id_is_no_list() {
+    let answer = listed_one(SandboxVolume {
+        attach_operation_id: String::new(),
+        ..entry(VOLUME, 0, &[])
+    });
+    assert_eq!(
+        answer.check_list(),
+        Err(VolumeListFault::MissingAttachOperationId)
+    );
+    assert_eq!(answer.listed(), None);
+}
+
+#[test]
+fn a_listed_path_is_absolute_in_the_form_a_mount_keeps() {
+    let at = |path: &str| {
+        listed_one(SandboxVolume {
+            path: path.to_owned(),
+            ..entry(VOLUME, 0, &[])
+        })
+    };
+    for path in ["/data", "/a/b c", "/..a/b..", "/a/.hidden"] {
+        assert_eq!(at(path).check_list(), Ok(()), "{path:?}");
+    }
+    let long_part = format!("/{}", "a".repeat(256));
+    for path in [
+        "", "relative", "./a", "/", "//a", "/a//b", "/a/", "/.", "/a/./b", "/a/.", "/..",
+        "/a/../b", "/a\nb", &long_part,
+    ] {
+        let answer = at(path);
+        assert_eq!(answer.check_list(), Err(VolumeListFault::Path), "{path:?}");
+        assert_eq!(answer.listed(), None, "{path:?}");
+    }
 }
