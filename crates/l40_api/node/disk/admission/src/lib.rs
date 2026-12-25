@@ -1,11 +1,15 @@
 //! Node-local `/space/cache` allocation admission.
 
-use std::path::Path;
-use std::sync::Mutex;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use pplx_space_btrfs::{BtrfsError, FilesystemUsage, read_filesystem_usage};
 use pplx_space_host_linux::disk::{DiskStatus, statvfs_status};
+
+mod volumes;
+
+use volumes::VolumeFiles;
 
 const GIB: u64 = 1024 * 1024 * 1024;
 
@@ -135,6 +139,12 @@ pub struct CacheDiskAdmissionDecision {
     pub measurement: Option<CacheDiskMeasurement>,
     pub effective_available_bytes: u64,
     pub pending_reservation_bytes: u64,
+    /// What the volume files on the node may still write. Only a new sandbox
+    /// and a volume attach are judged with it taken off; state, reason and
+    /// `effective_available_bytes` are those of real free space.
+    pub volume_unwritten_bytes: u64,
+    /// Volume entries counted at the largest size because they cannot be read.
+    pub unreadable_volume_entries: u64,
     pub hard_floor_bytes: u64,
     pub stale_measurement: bool,
 }
@@ -154,16 +164,35 @@ pub enum CacheDiskAllocationClass {
     /// that restore or restart may have no other copy, so refusing it in
     /// `Warning` would strand the sandbox rather than move it.
     Standard,
+    /// A volume that gets a file on this node: admitted as [`Self::Standard`]
+    /// is, and only if the volume files leave room above the floor.
+    VolumeAttach,
 }
 
 impl CacheDiskAdmissionDecision {
     /// Whether this decision admits an allocation of `class`.
     pub fn admits(&self, class: CacheDiskAllocationClass) -> bool {
-        match self.scheduling_effect() {
-            CacheDiskSchedulingEffect::Open => true,
-            CacheDiskSchedulingEffect::WarnOnly => class == CacheDiskAllocationClass::Standard,
-            CacheDiskSchedulingEffect::Full | CacheDiskSchedulingEffect::Unavailable => false,
+        let effect = self.scheduling_effect();
+        let real_space_admits = matches!(
+            effect,
+            CacheDiskSchedulingEffect::Open | CacheDiskSchedulingEffect::WarnOnly
+        );
+        match class {
+            CacheDiskAllocationClass::NewSandbox => {
+                effect == CacheDiskSchedulingEffect::Open && self.fits_beside_volumes()
+            }
+            CacheDiskAllocationClass::Standard => real_space_admits,
+            CacheDiskAllocationClass::VolumeAttach => {
+                real_space_admits && self.fits_beside_volumes()
+            }
         }
+    }
+
+    /// Whether the floor still holds once the volume files are fully written.
+    fn fits_beside_volumes(&self) -> bool {
+        self.effective_available_bytes
+            .saturating_sub(self.volume_unwritten_bytes)
+            >= self.hard_floor_bytes
     }
 
     /// [`Self::admits`] for a [`CacheDiskAllocationClass::Standard`] allocation.
@@ -212,10 +241,27 @@ struct CachedMeasurement {
     measurement: CacheDiskMeasurement,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct CacheDiskAdmissionMonitor {
     last_good: Mutex<Option<CachedMeasurement>>,
     refresh_lock: Mutex<()>,
+    volumes: Mutex<VolumeFiles>,
+    /// Orders listings. Separate from `refresh_lock`: a slow listing must not
+    /// delay or age the disk measurement.
+    listing_lock: Mutex<()>,
+    volume_root: PathBuf,
+}
+
+impl Default for CacheDiskAdmissionMonitor {
+    fn default() -> Self {
+        Self {
+            last_good: Mutex::default(),
+            refresh_lock: Mutex::default(),
+            volumes: Mutex::new(VolumeFiles::UNKNOWN),
+            listing_lock: Mutex::default(),
+            volume_root: PathBuf::from(pplx_space_host_layout::paths::VOLUME_FILE_DIR),
+        }
+    }
 }
 
 impl CacheDiskAdmissionMonitor {
@@ -257,7 +303,58 @@ impl CacheDiskAdmissionMonitor {
             );
         }
 
-        evaluate_cache_disk_measurement(config, cached.measurement, pending_reservation_bytes)
+        let mut decision =
+            evaluate_cache_disk_measurement(config, cached.measurement, pending_reservation_bytes);
+        let volumes = *self.volumes.lock().unwrap_or_else(|e| e.into_inner());
+        decision.volume_unwritten_bytes = volumes.unwritten_bytes;
+        decision.unreadable_volume_entries = volumes.unreadable_entries;
+        decision
+    }
+
+    /// The first refresh after start. The volume files are listed ahead of the
+    /// probe, so a node with none is judged on real space from its first answer.
+    /// A listing still running after `wait` carries on by itself, and the
+    /// volumes count as unreadable until it ends.
+    pub fn refresh_first(
+        self: &Arc<Self>,
+        wait: Duration,
+    ) -> Result<CacheDiskMeasurement, CacheDiskProbeError> {
+        self.refresh_first_with(
+            wait,
+            volumes::list_volume_files,
+            read_cache_disk_measurement,
+        )
+    }
+
+    fn refresh_first_with(
+        self: &Arc<Self>,
+        wait: Duration,
+        list: impl FnOnce(&Path, VolumeFiles) -> VolumeFiles + Send + 'static,
+        probe: impl FnOnce() -> Result<CacheDiskMeasurement, CacheDiskProbeError>,
+    ) -> Result<CacheDiskMeasurement, CacheDiskProbeError> {
+        let (listed, has_listed) = std::sync::mpsc::channel();
+        let monitor = Arc::clone(self);
+        std::thread::spawn(move || {
+            monitor.refresh_volume_files_with(list);
+            // Nobody is left to tell when the listing outlasted the wait.
+            let _ = listed.send(());
+        });
+        let _ = has_listed.recv_timeout(wait);
+        self.refresh_with(CacheDiskRefreshKind::Periodic, Instant::now, probe)
+    }
+
+    /// Lists the volume files again. Blocks for as long as the file system
+    /// takes, and holds nothing the disk probe or a decision needs meanwhile.
+    /// Until the first listing ends the volumes count as unreadable.
+    pub fn refresh_volume_files(&self) {
+        self.refresh_volume_files_with(volumes::list_volume_files);
+    }
+
+    fn refresh_volume_files_with(&self, list: impl FnOnce(&Path, VolumeFiles) -> VolumeFiles) {
+        let _listing = self.listing_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let previous = *self.volumes.lock().unwrap_or_else(|e| e.into_inner());
+        let listed = list(&self.volume_root, previous);
+        *self.volumes.lock().unwrap_or_else(|e| e.into_inner()) = listed;
     }
 
     pub fn refresh(
@@ -385,6 +482,8 @@ pub fn evaluate_cache_disk_measurement(
             measurement: Some(measurement),
             effective_available_bytes,
             pending_reservation_bytes,
+            volume_unwritten_bytes: 0,
+            unreadable_volume_entries: 0,
             hard_floor_bytes,
             stale_measurement: false,
         };
@@ -400,6 +499,8 @@ pub fn evaluate_cache_disk_measurement(
             measurement: Some(measurement),
             effective_available_bytes,
             pending_reservation_bytes,
+            volume_unwritten_bytes: 0,
+            unreadable_volume_entries: 0,
             hard_floor_bytes,
             stale_measurement: false,
         };
@@ -413,6 +514,8 @@ pub fn evaluate_cache_disk_measurement(
             measurement: Some(measurement),
             effective_available_bytes,
             pending_reservation_bytes,
+            volume_unwritten_bytes: 0,
+            unreadable_volume_entries: 0,
             hard_floor_bytes,
             stale_measurement: false,
         };
@@ -425,6 +528,8 @@ pub fn evaluate_cache_disk_measurement(
         measurement: Some(measurement),
         effective_available_bytes,
         pending_reservation_bytes,
+        volume_unwritten_bytes: 0,
+        unreadable_volume_entries: 0,
         hard_floor_bytes,
         stale_measurement: false,
     }
@@ -449,6 +554,8 @@ fn disabled_decision(pending_reservation_bytes: u64) -> CacheDiskAdmissionDecisi
         measurement: None,
         effective_available_bytes: u64::MAX,
         pending_reservation_bytes,
+        volume_unwritten_bytes: 0,
+        unreadable_volume_entries: 0,
         hard_floor_bytes: 0,
         stale_measurement: false,
     }
@@ -466,6 +573,8 @@ fn unavailable_decision(
         measurement: None,
         effective_available_bytes: 0,
         pending_reservation_bytes,
+        volume_unwritten_bytes: 0,
+        unreadable_volume_entries: 0,
         hard_floor_bytes: config.min_available_bytes,
         stale_measurement: true,
     }

@@ -8139,10 +8139,14 @@ name = "pplx-space-node-disk-admission"
 version = "0.8.3"
 dependencies = [
  "pplx-space-btrfs",
+ "pplx-space-drive-backend",
  "pplx-space-host-layout",
  "pplx-space-host-linux",
+ "pplx-space-public-api",
  "pplx-space-test-hooks",
+ "tempfile",
  "thiserror 2.0.20",
+ "tracing",
 ]
 
 [[package]]
