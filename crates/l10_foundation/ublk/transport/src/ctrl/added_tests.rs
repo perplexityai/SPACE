@@ -627,6 +627,20 @@ async fn del_dev_fails_with_the_errno_of_any_other_result() {
 }
 
 #[tokio::test]
+async fn del_dev_after_eintr_fails_with_any_errno_but_enodev() {
+    let mut ctrl = ctrl_of(
+        7,
+        [
+            Reply::completes(-libc::EINTR),
+            Reply::completes(-libc::EBUSY),
+        ],
+    );
+    let error = ctrl.del_dev().await.unwrap_err();
+    assert_refused(&error, CtrlOp::DelDev, libc::EBUSY, "del_dev ctrl request");
+    assert_eq!(ctrl.port.sent().len(), 2);
+}
+
+#[tokio::test]
 async fn start_dev_sends_the_process_id_and_retries_on_eintr() {
     let mut ctrl = ctrl_of(7, [Reply::completes(-libc::EINTR), Reply::completes(0)]);
     ctrl.start_dev().await.unwrap();
@@ -1151,6 +1165,14 @@ async fn update_size_after_stop_dev_or_del_dev_sends_nothing() {
 async fn update_size_after_a_start_that_the_kernel_refused_sends_nothing() {
     let mut ctrl = ctrl_of(7, [Reply::completes(-libc::EEXIST)]);
     ctrl.start_dev().await.unwrap_err();
+    assert_not_started(&ctrl.update_size(8).await.unwrap_err());
+    assert_eq!(ctrl.port.sent().len(), 1);
+}
+
+#[tokio::test]
+async fn update_size_after_a_refused_end_user_recovery_sends_nothing() {
+    let mut ctrl = ctrl_of(7, [Reply::completes(-libc::EINVAL)]);
+    ctrl.end_user_recovery().await.unwrap_err();
     assert_not_started(&ctrl.update_size(8).await.unwrap_err());
     assert_eq!(ctrl.port.sent().len(), 1);
 }

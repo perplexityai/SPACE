@@ -177,7 +177,8 @@ Test names are module paths in this crate.
     sends again waits again or finds no device. If the number became free and
     another `add_dev` took it between the two commands, the second command
     deletes that new device. This crate cannot tell. No test covers that case.
-    Tests: `ctrl::added_tests::del_dev_takes_enodev_after_eintr_as_a_device_that_is_deleted`
+    Tests: `ctrl::added_tests::del_dev_takes_enodev_after_eintr_as_a_device_that_is_deleted`,
+    `ctrl::added_tests::del_dev_after_eintr_fails_with_any_errno_but_enodev`
     and `ctrl::added_tests::del_dev_fails_with_the_errno_of_any_other_result`.
 18. An `add_dev` that the kernel refuses leaves the handle with the device
     info that it had, but with the device id `u32::MAX`, which is no id.
@@ -202,7 +203,8 @@ Test names are module paths in this crate.
     Tests: `ctrl::added_tests::update_size_before_a_start_sends_nothing`,
     `ctrl::added_tests::update_size_is_sent_after_end_user_recovery`,
     `ctrl::added_tests::update_size_after_stop_dev_or_del_dev_sends_nothing`,
-    `ctrl::added_tests::update_size_after_a_start_that_the_kernel_refused_sends_nothing`
+    `ctrl::added_tests::update_size_after_a_start_that_the_kernel_refused_sends_nothing`,
+    `ctrl::added_tests::update_size_after_a_refused_end_user_recovery_sends_nothing`
     and `ctrl::added_tests::update_size_after_an_add_dev_of_the_handle_sends_nothing`.
 21. `CapabilitySets::current` and `has_effective_capabilities` answer for the
     calling thread, from `/proc/thread-self/status`; upstream reads
