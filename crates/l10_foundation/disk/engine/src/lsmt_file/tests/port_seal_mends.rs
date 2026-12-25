@@ -6,13 +6,16 @@ use super::port_readwrite_dropped::Held;
 use super::port_readwrite_open::{BLOCK, MIB, Upper, assert_message, refused};
 use super::port_readwrite_write::LAYOUTS;
 use crate::lsmt_file::io::virtual_file::VirtualFile;
-use crate::lsmt_file::{LSMTFile, RwLayout, open_file_ro, stack_files};
+use crate::lsmt_file::{LSMTFile, RwLayout, create_file_rw, open_file_ro, stack_files};
+use crate::lsmt_index::format::HeaderTrailer;
 use bytes::Bytes;
 use sha2::{Digest, Sha256};
 use std::future::Future;
+use std::sync::Arc;
 use std::task::{Context, Waker};
 use std::time::Duration;
 use uuid::Uuid;
+use zerocopy::FromBytes;
 
 #[tokio::test]
 async fn an_open_waits_for_a_seal_whose_future_was_dropped() {
@@ -127,6 +130,80 @@ async fn a_seal_after_a_failed_append_is_refused_and_writes_nothing() {
             .close_seal()
             .await
             .unwrap();
+    }
+}
+
+/// A write that failed can leave a part of a sector at the end of the data file of a
+/// log-structured upper. The records of the seal start on the next sector.
+#[tokio::test]
+async fn a_log_seal_after_a_failed_write_puts_its_index_on_a_sector() {
+    for written in [0, 256, 2048] {
+        let upper = Upper::created(RwLayout::LogStructured, MIB).await;
+        let data = Held::new(upper.data.clone());
+        let file = LSMTFile::open(data.clone(), Some(upper.index.clone()), None, vec![])
+            .await
+            .unwrap();
+        file.write_at(0, &[1; 4096]).await.unwrap();
+        data.fail_next_write(written);
+        refused(file.write_at(8 * 4096, &[2; 4096]).await);
+
+        let digest = file.close_seal().await.unwrap();
+
+        let sealed = contents_of_data(&upper).await;
+        let trailer = sealed.get(sealed.len() - 4096..).unwrap();
+        let (trailer, _) = HeaderTrailer::read_from_prefix(trailer).unwrap();
+        assert_eq!(trailer.index_offset.get() % 512, 0, "{written} bytes");
+        if let Some(digest) = digest {
+            let expected = format!("sha256:{}", hex::encode(Sha256::digest(&sealed)));
+            assert_eq!(digest.digest, expected, "{written} bytes");
+        }
+        let layer = open_file_ro(upper.data.clone()).await.unwrap();
+        assert!(layer.read_at(0, 4096).await.unwrap()[..] == [1; 4096]);
+    }
+}
+
+/// A guest block that reads as a sealed trailer changes nothing: a sealed upper is
+/// refused for writes in each layout, and opens as a layer with that block.
+#[tokio::test]
+async fn a_sealed_upper_with_a_guest_trailer_is_refused_for_writes_and_opens_as_a_layer() {
+    let other = Upper::created(RwLayout::LogStructured, MIB).await;
+    other
+        .open(vec![])
+        .await
+        .unwrap()
+        .close_seal()
+        .await
+        .unwrap();
+    let other = contents_of_data(&other).await;
+    let guest = other.slice(other.len() - 4096..);
+    let at = MIB - 4096;
+
+    for (layout, with_index) in [
+        (RwLayout::LogStructured, true),
+        (RwLayout::HybridLogStructured, true),
+        (RwLayout::Sparse, true),
+        (RwLayout::Sparse, false),
+    ] {
+        let upper = Upper::new();
+        let mut info = upper.info(layout, MIB);
+        if !with_index {
+            info.findex = None;
+        }
+        let file = create_file_rw(info).await.unwrap();
+        file.write_at(at, &guest).await.unwrap();
+        file.close_seal().await.unwrap();
+        drop(file);
+
+        let index = with_index.then(|| upper.index.clone() as Arc<dyn VirtualFile>);
+        assert_message(
+            &refused(LSMTFile::open(upper.data.clone(), index, None, vec![]).await),
+            "Cannot open a Sealed LSMT file in RW mode.",
+        );
+        let layer = open_file_ro(upper.data.clone()).await.unwrap();
+        assert!(
+            layer.read_at(at, 4096).await.unwrap() == guest,
+            "{layout:?}, index file: {with_index}"
+        );
     }
 }
 

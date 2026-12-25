@@ -1563,7 +1563,9 @@ impl LSMTFile {
         let index_offset = if self.file_type == LSMTFileType::HybridReadWrite {
             self.rw_data_append_offset.load(Ordering::Acquire)
         } else {
-            self.rw_data_file.size().await?
+            // Not in the ported source: a write that failed can have left a part of a
+            // sector at the end of the file.
+            self.rw_data_file.size().await?.next_multiple_of(ALIGNMENT)
         };
 
         // Read before the first write of the seal, so that a header that cannot be
