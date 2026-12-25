@@ -782,17 +782,54 @@ fn remove_instance_ro_snapshots(
     Ok(())
 }
 
-pub(super) fn neutralize_retained_cache(sandbox_id: &str) -> Result<bool, String> {
-    let cache_dir = format!("{CACHE_DIR}/{sandbox_id}");
-    neutralize_retained_cache_dir(Path::new(&cache_dir))
+/// The directories of a node that hold one directory for each sandbox. A
+/// sandbox's cleanup joins the sandbox's id to these to name the trees that
+/// it removes or rewrites.
+pub(super) struct SandboxRoots<'a> {
+    run: &'a str,
+    cache: &'a str,
+    jail: &'a str,
+    ssh_relay: &'a str,
+    net_gateway: &'a str,
+}
+
+impl SandboxRoots<'static> {
+    /// The roots of the host layout. The fields are private to this module,
+    /// so no module outside it can make a value with another root.
+    pub(super) const NODE: Self = Self {
+        run: RUN_DIR,
+        cache: CACHE_DIR,
+        jail: JAIL_DIR,
+        ssh_relay: paths::SSH_RELAY_RUN_DIR,
+        net_gateway: paths::NET_GATEWAY_RUN_DIR,
+    };
+}
+
+pub(super) fn neutralize_retained_cache(
+    roots: &SandboxRoots<'_>,
+    sandbox_id: &str,
+    runner: &mut impl CleanupCommandRunner,
+) -> Result<bool, String> {
+    let cache_dir = format!("{}/{sandbox_id}", roots.cache);
+    neutralize_retained_cache_dir(Path::new(&cache_dir), runner)
 }
 
 pub(crate) fn neutralize_retained_cache_owned_by_uid(
     sandbox_id: &str,
     uid: u32,
 ) -> Result<bool, RetainedCacheCleanupError> {
-    let cache_dir = format!("{CACHE_DIR}/{sandbox_id}");
-    neutralize_retained_cache_dir_owned_by_uid(Path::new(&cache_dir), uid)
+    let runner = &mut SystemCleanupCommandRunner;
+    neutralize_retained_cache_owned_by_uid_in(&SandboxRoots::NODE, sandbox_id, uid, runner)
+}
+
+fn neutralize_retained_cache_owned_by_uid_in(
+    roots: &SandboxRoots<'_>,
+    sandbox_id: &str,
+    uid: u32,
+    runner: &mut impl CleanupCommandRunner,
+) -> Result<bool, RetainedCacheCleanupError> {
+    let cache_dir = format!("{}/{sandbox_id}", roots.cache);
+    neutralize_retained_cache_dir_owned_by_uid(Path::new(&cache_dir), uid, runner)
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -803,25 +840,25 @@ pub(crate) enum RetainedCacheCleanupError {
     ConcurrentDelete { detail: String },
 }
 
-pub(super) fn neutralize_retained_cache_dir(cache_dir: &Path) -> Result<bool, String> {
+pub(super) fn neutralize_retained_cache_dir(
+    cache_dir: &Path,
+    runner: &mut impl CleanupCommandRunner,
+) -> Result<bool, String> {
     if !cache_dir.exists() {
         return Ok(false);
     }
-    neutralize_retained_cache_dir_with_runner(cache_dir, &mut SystemCleanupCommandRunner)
+    neutralize_retained_cache_dir_with_runner(cache_dir, runner)
 }
 
 pub(super) fn neutralize_retained_cache_dir_owned_by_uid(
     cache_dir: &Path,
     uid: u32,
+    runner: &mut impl CleanupCommandRunner,
 ) -> Result<bool, RetainedCacheCleanupError> {
     if !cache_dir.exists() {
         return Ok(false);
     }
-    neutralize_retained_cache_dir_owned_by_uid_with_runner(
-        cache_dir,
-        uid,
-        &mut SystemCleanupCommandRunner,
-    )
+    neutralize_retained_cache_dir_owned_by_uid_with_runner(cache_dir, uid, runner)
 }
 
 pub(super) fn neutralize_retained_cache_dir_with_runner(
@@ -961,11 +998,14 @@ pub(super) fn neutralize_retained_cache_dir_owned_by_uid_with_runner(
 }
 
 pub(super) async fn neutralize_retained_cache_blocking(
+    roots: &'static SandboxRoots<'static>,
     sandbox_id: &str,
     permit: &crate::lifecycle_limiter::LifecyclePermit,
 ) -> Result<bool, String> {
     let sandbox_id = sandbox_id.to_string();
-    spawn_lifecycle_blocking(permit, move || neutralize_retained_cache(&sandbox_id))
+    let neutralize =
+        move || neutralize_retained_cache(roots, &sandbox_id, &mut SystemCleanupCommandRunner);
+    spawn_lifecycle_blocking(permit, neutralize)
         .await
         .map_err(|error| format!("retained cache ownership cleanup task failed: {error}"))?
 }
@@ -1005,6 +1045,23 @@ pub(super) fn verify_path_absent(path: &str) -> Result<(), String> {
     } else {
         Ok(())
     }
+}
+
+/// The filesystem step of a sandbox's cleanup. Returns (errors, actions).
+pub(super) fn remove_sandbox_filesystem(
+    roots: &SandboxRoots<'_>,
+    sandbox_id: &str,
+) -> (Vec<String>, Vec<String>) {
+    let mut errors = Vec::new();
+    let mut actions = Vec::new();
+    let cache_dir = format!("{}/{sandbox_id}", roots.cache);
+    cleanup_action(
+        super::artifact_fs::remove(Path::new(&cache_dir)).map_err(|e| e.to_string()),
+        || format!("Removed {cache_dir}"),
+        &mut errors,
+        &mut actions,
+    );
+    (errors, actions)
 }
 
 pub(super) fn cleanup_action(
@@ -1141,11 +1198,13 @@ fn quiescence_wait_result(
 // Async wrapper around `cleanup_runtime_artifacts` so cleanup_sandbox doesn't
 // run umount2 / remove_dir_all on a Tokio worker thread.
 pub(super) async fn cleanup_runtime_artifacts_blocking(
+    roots: &'static SandboxRoots<'static>,
     sandbox_id: &str,
     permit: &crate::lifecycle_limiter::LifecyclePermit,
 ) -> Result<Vec<String>, Status> {
     let sandbox_id = sandbox_id.to_string();
-    spawn_lifecycle_blocking(permit, move || cleanup_runtime_artifacts(&sandbox_id))
+    let cleanup = move || cleanup_runtime_artifacts(roots, &sandbox_id);
+    spawn_lifecycle_blocking(permit, cleanup)
         .await
         .map_err(|error| {
             Status::internal(format!("runtime artifact cleanup task failed: {error}"))
@@ -1157,10 +1216,13 @@ pub(super) async fn cleanup_runtime_artifacts_blocking(
 #[error("runtime artifacts retained for cleanup retry: {}", .0.join("; "))]
 pub(super) struct RuntimeArtifactCleanupError(Vec<String>);
 
-fn cleanup_runtime_artifacts(sandbox_id: &str) -> Result<Vec<String>, JailCleanupError> {
+fn cleanup_runtime_artifacts(
+    roots: &SandboxRoots<'_>,
+    sandbox_id: &str,
+) -> Result<Vec<String>, JailCleanupError> {
     // All adapter roots must release their binds before shared device teardown.
     // Inspect by sandbox identity even if artifact metadata is missing or corrupt.
-    let alternate = format!("{JAIL_DIR}/cloud-hypervisor/{sandbox_id}");
+    let alternate = format!("{}/cloud-hypervisor/{sandbox_id}", roots.jail);
     let mut actions = cleanup_jail_root(
         &format!("{alternate}/root"),
         |path| unmount_if_present(path),
@@ -1170,15 +1232,15 @@ fn cleanup_runtime_artifacts(sandbox_id: &str) -> Result<Vec<String>, JailCleanu
         actions.push(format!("Removed {alternate}"));
     }
     // Before the control directory, whose presence makes a failed cleanup retry.
-    let ssh_relay = paths::ssh_relay_run_dir(sandbox_id);
+    let ssh_relay = paths::ssh_relay_run_dir_in(roots.ssh_relay, sandbox_id);
     if remove_dir_all_if_exists(&ssh_relay).map_err(JailCleanupError::Remove)? {
         actions.push(format!("Removed {ssh_relay}"));
     }
     actions.extend(cleanup_runtime_artifacts_at(
-        &paths::isolated_net_gateway_run_dir(sandbox_id),
-        &format!("{RUN_DIR}/{sandbox_id}"),
-        &format!("{JAIL_DIR}/firecracker/{sandbox_id}"),
-        &PathBuf::from(format!("{CACHE_DIR}/{sandbox_id}/instance")),
+        &paths::isolated_net_gateway_run_dir_in(roots.net_gateway, sandbox_id),
+        &format!("{}/{sandbox_id}", roots.run),
+        &format!("{}/firecracker/{sandbox_id}", roots.jail),
+        &PathBuf::from(format!("{}/{sandbox_id}/instance", roots.cache)),
         |path| unmount_if_present(path),
         || teardown_encrypted_volumes_blocking(sandbox_id),
     )?);
