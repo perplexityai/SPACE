@@ -11385,7 +11385,13 @@ name = "pplx-space-ublk-transport"
 version = "0.8.3"
 dependencies = [
  "libc",
+ "nix 0.31.3",
+ "pplx-space-test-env",
  "pplx-space-ublk-uapi",
+ "tempfile",
+ "thiserror 2.0.20",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

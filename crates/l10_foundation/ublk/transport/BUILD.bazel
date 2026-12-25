@@ -8,9 +8,12 @@ exports_files(
 space_rust_library(
     name = "lib",
     srcs = [
+        "src/ctrl.rs",
+        "src/ctrl/port.rs",
         "src/lib.rs",
         "src/linux_cap.rs",
         "src/ublk_caps.rs",
+        "src/wait.rs",
     ],
     aliases = {
         "//crates/l10_foundation/ublk/uapi:lib": "pplx_space_ublk_uapi",
@@ -23,7 +26,12 @@ space_rust_library(
     deps = [
         "//crates/l10_foundation/ublk/uapi:lib",
     ] + select({
-        "@platforms//os:linux": ["@crates//:libc-0.2.189"],
+        "@platforms//os:linux": [
+            "@crates//:libc-0.2.189",
+            "@crates//:nix-0.31.3",
+            "@crates//:thiserror-2.0.20",
+            "@crates//:tracing-0.1.44",
+        ],
         "//conditions:default": [],
     }),
 )
@@ -31,14 +39,21 @@ space_rust_library(
 space_rust_test(
     name = "unit_test",
     srcs = [
+        "src/ctrl.rs",
+        "src/ctrl/added_tests.rs",
+        "src/ctrl/port.rs",
+        "src/ctrl/scripted_port.rs",
         "src/lib.rs",
         "src/linux_cap.rs",
         "src/linux_cap/added_tests.rs",
         "src/ublk_caps.rs",
         "src/ublk_caps/added_tests.rs",
+        "src/wait.rs",
+        "src/wait/added_tests.rs",
     ],
     aliases = {
         "//crates/l10_foundation/ublk/uapi:lib": "pplx_space_ublk_uapi",
+        "//crates/test_support/test/env:lib": "pplx_space_test_env",
     },
     crate_features = ["default"],
     crate_name = "pplx_space_ublk_transport",
@@ -48,7 +63,15 @@ space_rust_test(
     deps = [
         "//crates/l10_foundation/ublk/uapi:lib",
     ] + select({
-        "@platforms//os:linux": ["@crates//:libc-0.2.189"],
+        "@platforms//os:linux": [
+            "//crates/test_support/test/env:lib",
+            "@crates//:libc-0.2.189",
+            "@crates//:nix-0.31.3",
+            "@crates//:tempfile-3.27.0",
+            "@crates//:thiserror-2.0.20",
+            "@crates//:tokio-1.53.3",
+            "@crates//:tracing-0.1.44",
+        ],
         "//conditions:default": [],
     }),
 )

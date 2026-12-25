@@ -1,0 +1,247 @@
+//! A control port for the tests. It answers each command from a script and
+//! does the kernel's part of a command: it writes the scripted bytes to the
+//! payload of the command.
+//!
+//! The port holds each command, with its payload, from the call of `submit`
+//! until `complete`. A reply that is not marked `later` is completed inside
+//! `submit`.
+
+use std::any::Any;
+use std::collections::VecDeque;
+use std::future::Future;
+use std::io;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use tokio::sync::oneshot;
+
+use super::{CtrlPort, Payload};
+
+/// The header of a control command, read from the command bytes at the
+/// offsets of `struct ublksrv_ctrl_cmd` in `include/uapi/linux/ublk_cmd.h`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct Header {
+    pub(crate) dev_id: u32,
+    pub(crate) queue_id: u16,
+    pub(crate) len: u16,
+    pub(crate) addr: u64,
+    pub(crate) data: u64,
+    pub(crate) dev_path_len: u16,
+    pub(crate) pad: u16,
+    pub(crate) reserved: u32,
+}
+
+impl Header {
+    pub(crate) fn parse(cmd: &[u8; 80]) -> Self {
+        Self {
+            dev_id: u32::from_ne_bytes(cmd[0..4].try_into().unwrap()),
+            queue_id: u16::from_ne_bytes(cmd[4..6].try_into().unwrap()),
+            len: u16::from_ne_bytes(cmd[6..8].try_into().unwrap()),
+            addr: u64::from_ne_bytes(cmd[8..16].try_into().unwrap()),
+            data: u64::from_ne_bytes(cmd[16..24].try_into().unwrap()),
+            dev_path_len: u16::from_ne_bytes(cmd[24..26].try_into().unwrap()),
+            pad: u16::from_ne_bytes(cmd[26..28].try_into().unwrap()),
+            reserved: u32::from_ne_bytes(cmd[28..32].try_into().unwrap()),
+        }
+    }
+}
+
+/// One command as the port got it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Sent {
+    pub(crate) op: u32,
+    pub(crate) header: Header,
+    /// The 48 bytes after the header.
+    pub(crate) tail: [u8; 48],
+}
+
+/// The answer to one command.
+pub(crate) struct Reply {
+    result: io::Result<i32>,
+    kernel_writes: Vec<u8>,
+    later: bool,
+}
+
+impl Reply {
+    /// The command completes with `res`, and the kernel writes nothing.
+    pub(crate) fn completes(res: i32) -> Self {
+        Self {
+            result: Ok(res),
+            kernel_writes: Vec::new(),
+            later: false,
+        }
+    }
+
+    /// The command completes with 0 after the kernel wrote `bytes` to the
+    /// payload.
+    pub(crate) fn writes(bytes: &[u8]) -> Self {
+        Self {
+            kernel_writes: bytes.to_vec(),
+            ..Self::completes(0)
+        }
+    }
+
+    /// The command does not reach the kernel.
+    pub(crate) fn not_sent(error: io::Error) -> Self {
+        Self {
+            result: Err(error),
+            ..Self::completes(0)
+        }
+    }
+
+    /// The command stays in flight until the test calls `complete`.
+    pub(crate) fn later(self) -> Self {
+        Self {
+            later: true,
+            ..self
+        }
+    }
+}
+
+/// A payload that the port owns. A drop with the payload still inside frees
+/// the payload, and is counted.
+struct Owned {
+    payload: Option<Box<dyn Any + Send>>,
+    freed: Arc<AtomicUsize>,
+}
+
+impl Drop for Owned {
+    fn drop(&mut self) {
+        if self.payload.is_some() {
+            self.freed.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+}
+
+/// A command in flight: the port sent it and did not complete it yet.
+struct Slot {
+    header: Header,
+    owned: Owned,
+    reply: Reply,
+    done: oneshot::Sender<(io::Result<i32>, Owned)>,
+}
+
+pub(crate) struct ScriptedCtrlPort {
+    script: Mutex<VecDeque<Reply>>,
+    sent: Mutex<Vec<Sent>>,
+    in_flight: Mutex<VecDeque<Slot>>,
+    freed: Arc<AtomicUsize>,
+}
+
+impl ScriptedCtrlPort {
+    pub(crate) fn new(script: impl IntoIterator<Item = Reply>) -> Self {
+        Self {
+            script: Mutex::new(script.into_iter().collect()),
+            sent: Mutex::new(Vec::new()),
+            in_flight: Mutex::new(VecDeque::new()),
+            freed: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    /// The commands so far. Panics when a scripted reply is left: each test
+    /// scripts exactly the commands that it expects.
+    pub(crate) fn sent(&self) -> Vec<Sent> {
+        assert_eq!(self.script.lock().unwrap().len(), 0, "replies left");
+        self.sent.lock().unwrap().clone()
+    }
+
+    /// The number of commands that the port holds.
+    pub(crate) fn in_flight(&self) -> usize {
+        self.in_flight.lock().unwrap().len()
+    }
+
+    /// The number of payloads that the port freed. A payload that went back
+    /// to its future is not one of them.
+    pub(crate) fn freed(&self) -> usize {
+        self.freed.load(Ordering::SeqCst)
+    }
+
+    /// The kernel's part of the oldest command in flight: the scripted bytes
+    /// are written to the payload that the port holds, and the command
+    /// completes. The payload goes to the future of the command, or is freed
+    /// when that future is gone. Returns the bytes of the payload after the
+    /// write.
+    pub(crate) fn complete(&self) -> Vec<u8> {
+        let slot = self.in_flight.lock().unwrap().pop_front();
+        let Slot {
+            header,
+            mut owned,
+            reply,
+            done,
+        } = slot.expect("a command in flight");
+        let payload = owned.payload.as_mut().expect("the port holds the payload");
+        let size = size_of_val::<dyn Any + Send>(&**payload);
+        let start = (&raw mut **payload).cast::<u8>();
+        assert_eq!(
+            (header.addr, usize::from(header.len)),
+            (start as u64, size),
+            "the header names the payload that the port holds"
+        );
+        assert!(reply.kernel_writes.len() <= size);
+        // SAFETY: `start` is the address of the `size` bytes of the payload,
+        // which `owned` holds. The assertion keeps the write inside them.
+        // Every byte pattern is a value of a `Payload`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                reply.kernel_writes.as_ptr(),
+                start,
+                reply.kernel_writes.len(),
+            );
+        }
+        // SAFETY: `start` is the address of the `size` bytes of the payload,
+        // which `owned` holds. A `Payload` has no padding, so each byte is
+        // set.
+        let after = unsafe { std::slice::from_raw_parts(start, size) }.to_vec();
+        // The send fails when the future is gone. `owned` is dropped then,
+        // and that frees the payload.
+        drop(done.send((reply.result, owned)));
+        after
+    }
+}
+
+impl super::port::sealed::Sealed for ScriptedCtrlPort {}
+
+impl CtrlPort for ScriptedCtrlPort {
+    /// `complete` asserts what a caller promises: that the header names the
+    /// payload.
+    unsafe fn submit<T: Payload>(
+        &self,
+        op: u32,
+        cmd: [u8; 80],
+        payload: Box<T>,
+    ) -> impl Future<Output = (io::Result<i32>, Box<T>)> + Send {
+        let header = Header::parse(&cmd);
+        self.sent.lock().unwrap().push(Sent {
+            op,
+            header,
+            tail: cmd[32..].try_into().unwrap(),
+        });
+        let reply = self.script.lock().unwrap().pop_front();
+        let reply = reply.expect("the script holds a reply for each command");
+        let later = reply.later;
+        let (done, completion) = oneshot::channel();
+        let slot = Slot {
+            header,
+            owned: Owned {
+                payload: Some(payload),
+                freed: Arc::clone(&self.freed),
+            },
+            reply,
+            done,
+        };
+        self.in_flight.lock().unwrap().push_back(slot);
+        if !later {
+            self.complete();
+        }
+        async move {
+            let (result, mut owned) = completion.await.expect("the port completes the command");
+            let payload = owned.payload.take().expect("a completion has the payload");
+            (
+                result,
+                payload
+                    .downcast::<T>()
+                    .expect("the payload of this command"),
+            )
+        }
+    }
+}
