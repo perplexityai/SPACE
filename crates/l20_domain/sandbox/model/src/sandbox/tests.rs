@@ -26,6 +26,7 @@ fn quarantine_reason_codes_round_trip_through_the_wire_vocabulary() {
         SandboxQuarantineReasonCode::Unspecified,
         SandboxQuarantineReasonCode::RuntimeProbeInconsistent,
         SandboxQuarantineReasonCode::SuspendSnapshotPublicationFailed,
+        SandboxQuarantineReasonCode::VolumeSealFailed,
         SandboxQuarantineReasonCode::OrphanedSandboxRowMissing,
         SandboxQuarantineReasonCode::CreateInterrupted,
         SandboxQuarantineReasonCode::ColdActivationInterrupted,

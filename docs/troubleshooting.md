@@ -118,6 +118,9 @@ shim releases a task only once sbx-manager answers that the execution is
 durable, superseded or deleted, and a quarantined sandbox gets none of those
 answers.
 
+The reason code `volume_seal_failed` marks a sandbox whose volume could not be
+sealed. It always needs an operator, and no automatic recovery selects it.
+
 **Detect it.**
 
 - On the node, `space-sbxmgr list` shows the sandbox's `STATE` as

@@ -557,6 +557,7 @@ fn quarantine_recovery_candidates_follow_the_complete_reason_policy() {
         SandboxQuarantineReasonCode::Unspecified,
         SandboxQuarantineReasonCode::RuntimeProbeInconsistent,
         SandboxQuarantineReasonCode::SuspendSnapshotPublicationFailed,
+        SandboxQuarantineReasonCode::VolumeSealFailed,
         SandboxQuarantineReasonCode::OrphanedSandboxRowMissing,
         SandboxQuarantineReasonCode::CreateInterrupted,
         SandboxQuarantineReasonCode::ColdActivationInterrupted,
