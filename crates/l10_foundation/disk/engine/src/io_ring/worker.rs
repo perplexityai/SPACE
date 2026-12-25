@@ -269,6 +269,10 @@ struct IoRingWorker<S: AsyncIoRingSQE> {
 /// It is `Send` and `Sync`: any thread can send through it, and it needs no
 /// runtime of the caller. The worker ends when every clone of the handle is
 /// dropped and no entry is queued or in flight.
+///
+/// A write that a caller has given up on is not taken back: it is still
+/// made, and can land over a newer write. See
+/// [send_io_with](Self::send_io_with).
 pub struct IoRingHandle<S: AsyncIoRingSQE = io_uring::squeue::Entry> {
     pub worker_id: usize,
     request_tx: mpsc::Sender<IoRingRequest<S>>,
@@ -485,6 +489,9 @@ impl<S: AsyncIoRingSQE> IoRingHandle<S> {
     /// [send_io_with](Self::send_io_with): a drop of this future does not
     /// take the entry back, and it runs at a later submit.
     ///
+    /// So a write that was given up is still made, and can land over a newer
+    /// write: do not give up a write and send it again.
+    ///
     /// # Safety
     ///
     /// Every address in `entry` must stay valid, and its memory must not be
@@ -517,6 +524,11 @@ impl<S: AsyncIoRingSQE> IoRingHandle<S> {
     /// While the kernel refuses every submit, `on_completion` is not called
     /// yet. A caller with a time limit only stops waiting: it does not free
     /// or use the memory, which comes back in the closure.
+    ///
+    /// A write that a caller stops waiting for is still made later, and can
+    /// land over a newer one. Send no new write to that range or file until
+    /// the closure of the old one got [Completion::Done] or
+    /// [Completion::NotQueued].
     ///
     /// `Err`: nothing was sent, and every part comes back.
     ///
