@@ -19,6 +19,7 @@ mod port_io;
 mod port_local;
 #[cfg(target_os = "linux")]
 mod port_local_offload;
+mod port_pool_writes;
 #[cfg(target_os = "linux")]
 mod port_readonly;
 #[cfg(target_os = "linux")]

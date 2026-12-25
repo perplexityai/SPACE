@@ -5,6 +5,7 @@ use crate::lsmt_file::backend::local::LocalFile;
 use crate::lsmt_file::error::Result;
 use crate::lsmt_file::helper::{load_index_and_reset_tags, verify_ht};
 use crate::lsmt_file::io::virtual_file::VirtualFile;
+use crate::lsmt_file::tests::port_local_offload::{hold_the_pool, runtime_with_one_pool_thread};
 use crate::lsmt_file::tests::port_readwrite_open::{BLOCK, MIB, Upper, assert_message, refused};
 use crate::lsmt_file::{LSMTFile, LayerDescriptor, RwLayout, create_file_rw, read_rw_parent_uuid};
 use crate::lsmt_index::format::{DiskSegmentMapping, HeaderTrailer};
@@ -693,4 +694,79 @@ async fn the_parent_id_of_a_file_with_no_header_is_refused() {
         &refused(read_rw_parent_uuid(&file).await),
         "header magic/type don't match",
     );
+}
+
+/// A task that was cancelled can leave a call of the data file running on the pool, with
+/// no range of the write file held. Only the wait for the pool writes holds the seal back.
+#[test]
+fn a_seal_waits_for_a_dropped_call_of_the_data_file() {
+    let runtime = runtime_with_one_pool_thread();
+    let upper = runtime.block_on(Upper::created(RwLayout::LogStructured, MIB));
+    let file = runtime.block_on(upper.open(vec![])).unwrap();
+    runtime.block_on(file.write_at(0, &[1; 4096])).unwrap();
+
+    let release = hold_the_pool(&runtime);
+    {
+        let _entered = runtime.enter();
+        let data = [2; 4096];
+        let mut call = Box::pin(upper.data.write_at(20 * BLOCK, &data));
+        let poll = call.as_mut().poll(&mut Context::from_waker(Waker::noop()));
+        assert!(poll.is_pending());
+    }
+
+    runtime.block_on(async {
+        let mut seal = Box::pin(file.close_seal());
+        // The task of the seal runs until it waits.
+        for _ in 0..8 {
+            let poll = seal.as_mut().poll(&mut Context::from_waker(Waker::noop()));
+            assert!(poll.is_pending());
+            tokio::task::yield_now().await;
+        }
+        release.send(()).unwrap();
+        seal.await.unwrap();
+    });
+
+    // The records start after the bytes of the dropped call, so it landed before them.
+    let data = fs::read(upper.data_path()).unwrap();
+    assert_eq!(trailer_of(&data).index_offset.get(), 21 * BLOCK);
+}
+
+#[test]
+fn a_seal_waits_for_a_dropped_write_that_still_runs_on_the_pool() {
+    let runtime = runtime_with_one_pool_thread();
+    let (upper, file) = runtime.block_on(async {
+        let upper = Upper::created(RwLayout::LogStructured, SIZE).await;
+        let file = upper.open(vec![]).await.unwrap();
+        write_three(&file).await;
+        (upper, file)
+    });
+    let _context = runtime.enter();
+    let release = hold_the_pool(&runtime);
+
+    // Longer than the records and the trailer block, which are 8192 bytes.
+    let data = vec![7u8; 16 * BLOCK as usize];
+    let mut write = Box::pin(file.write_at(20 * BLOCK, &data));
+    assert!(poll_once(write.as_mut()).is_pending());
+    drop(write);
+    let mut seal = Box::pin(file.close_seal());
+    assert!(poll_once(seal.as_mut()).is_pending());
+    release.send(()).unwrap();
+    let descriptor = runtime.block_on(seal).unwrap();
+
+    // The data, the dropped write, the records and the trailer block.
+    let sealed = fs::read(upper.data_path()).unwrap();
+    assert_eq!(sealed.len() as u64, 22 * BLOCK);
+    // The dropped write ran to its end, so the digest covers its bytes.
+    assert_eq!(
+        descriptor,
+        Some(LayerDescriptor {
+            digest: format!("sha256:{}", hex::encode(Sha256::digest(&sealed))),
+            size: sealed.len() as u64,
+        })
+    );
+    assert_eq!(trailer_of(&sealed).index_offset.get(), 20 * BLOCK);
+    let records = runtime.block_on(sealed_records(&upper));
+    assert_eq!(records.len(), 4);
+    // The dropped write: 16 blocks at block 20, after the header and the three writes.
+    assert_eq!(places(&records).last(), Some(&(160, 128, 32)));
 }

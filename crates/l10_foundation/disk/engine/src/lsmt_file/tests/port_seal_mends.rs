@@ -8,6 +8,9 @@ use super::port_readwrite_write::LAYOUTS;
 use crate::lsmt_file::io::virtual_file::VirtualFile;
 use crate::lsmt_file::{LSMTFile, RwLayout, open_file_ro, stack_files};
 use bytes::Bytes;
+use sha2::{Digest, Sha256};
+use std::future::Future;
+use std::task::{Context, Waker};
 use std::time::Duration;
 use uuid::Uuid;
 
@@ -56,6 +59,44 @@ async fn an_open_waits_for_a_seal_whose_future_was_dropped() {
             }
         }
     }
+}
+
+/// A write in place takes its range and no lock of the index, so only the wait for every
+/// range holds the seal back.
+#[tokio::test]
+async fn a_seal_waits_for_the_range_of_a_dropped_write_in_place() {
+    let upper = Upper::created(RwLayout::HybridLogStructured, MIB).await;
+    let data = Held::new(upper.data.clone());
+    let file = LSMTFile::open(data.clone(), Some(upper.index.clone()), None, vec![])
+        .await
+        .unwrap();
+    file.write_at(0, &[1; 4096]).await.unwrap();
+
+    data.hold_next_write();
+    {
+        let mut write = Box::pin(file.write_at(0, &[2; 4096]));
+        tokio::select! {
+            _ = &mut write => panic!("the write did not reach the data file"),
+            () = data.reached.notified() => {}
+        }
+    }
+
+    let mut seal = Box::pin(file.close_seal());
+    let poll = seal.as_mut().poll(&mut Context::from_waker(Waker::noop()));
+    assert!(poll.is_pending());
+    assert!(
+        file.waits_for_every_range(),
+        "the seal does not wait for the range of the write"
+    );
+    data.release.notify_one();
+    assert_eq!(seal.await.unwrap(), None);
+
+    // The block after the header is the one that the two writes wrote.
+    let sealed = contents_of_data(&upper).await;
+    assert_eq!(
+        Sha256::digest(sealed.get(4096..8192).unwrap()),
+        Sha256::digest([2; 4096])
+    );
 }
 
 #[tokio::test]

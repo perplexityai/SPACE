@@ -1475,6 +1475,12 @@ impl LSMTFile {
         self.seal_at_most(MAX_SEALED_INDEX_MAPPINGS).await
     }
 
+    /// For tests: a caller waits for every range.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn waits_for_every_range(&self) -> bool {
+        self.inflight.state.lock().exclusive_waiters > 0
+    }
+
     /// [`Self::close_seal`] for an index of at most `limit` records.
     pub(super) async fn seal_at_most(&self, limit: u64) -> Result<Option<LayerDescriptor>> {
         ensure!(
@@ -1503,6 +1509,11 @@ impl LSMTFile {
 
     /// The writes of [`Self::close_seal`], which calls it from a task of its own.
     async fn write_seal(&self, limit: u64) -> Result<Option<LayerDescriptor>> {
+        // Not in the ported source: a call on the data file whose future was
+        // dropped can still run on the pool. A write of this file holds its range
+        // until it ends, but a task that was cancelled leaves a call with no range.
+        self.rw_data_file.wait_for_pool_writes().await;
+
         self.flush_group_commit().await?;
 
         let virtual_size = self.virtual_size.load(Ordering::Acquire);

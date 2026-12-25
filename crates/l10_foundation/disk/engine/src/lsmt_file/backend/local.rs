@@ -20,10 +20,12 @@ use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::lsmt_file::aligned_buffer::AlignedBuffer;
 use crate::lsmt_file::io::virtual_file::{BlockingRead, VirtualFile};
 use crate::lsmt_file::sys;
+use tokio::sync::Notify;
 
 const DIRECT_IO_ALIGNMENT: usize = 512;
 #[cfg(test)]
@@ -151,6 +153,7 @@ impl LocalFileBuilder {
                 path,
                 file,
                 direct_io: self.direct_io,
+                pool_writes: PoolWrites::default(),
                 #[cfg(test)]
                 write_calls: std::sync::atomic::AtomicU64::new(0),
             }),
@@ -171,6 +174,27 @@ pub(crate) fn truncate_after_direct_io_setup(
     truncate && direct_io && !has_direct_io_open_flag
 }
 
+/// The pool tasks of one [`LocalFile`] that change the file and have not ended.
+#[derive(Default)]
+struct PoolWrites {
+    running: AtomicUsize,
+    none: Notify,
+}
+
+/// Counts one such task until it is dropped. The closure of the task owns it, so it is
+/// dropped when the closure returns or panics, and also when the runtime drops a closure
+/// that it never ran.
+struct PoolWrite(Arc<LocalFileInner>);
+
+impl Drop for PoolWrite {
+    fn drop(&mut self) {
+        let writes = &self.0.pool_writes;
+        if writes.running.fetch_sub(1, Ordering::SeqCst) == 1 {
+            writes.none.notify_waiters();
+        }
+    }
+}
+
 /// Shared state of a [`LocalFile`], held behind an `Arc`.
 ///
 /// Split out from `LocalFile` so that the `'static` closures handed to
@@ -181,6 +205,7 @@ struct LocalFileInner {
     path: PathBuf,
     file: File,
     direct_io: bool,
+    pool_writes: PoolWrites,
     /// Test-only probe counting synchronous positional-write submissions (the
     /// buffered small-write fast path plus explicit sync-pwrite calls).
     #[cfg(test)]
@@ -257,6 +282,25 @@ impl LocalFile {
             .await
             .map_err(|e| FileError::msg(format!("LocalFile {op} join blocking task failed: {e:?}")))
             .flatten()
+    }
+
+    /// [`Self::offload`] for an operation that changes the bytes or the size of the file:
+    /// the pool task is counted until it ends.
+    async fn offload_write<F, T>(&self, op: &'static str, f: F) -> Result<T>
+    where
+        F: FnOnce(&LocalFileInner) -> Result<T> + Send + 'static,
+        T: Send + 'static,
+    {
+        self.inner
+            .pool_writes
+            .running
+            .fetch_add(1, Ordering::SeqCst);
+        let counted = PoolWrite(self.inner.clone());
+        self.offload(op, move |inner| {
+            let _counted = counted;
+            f(inner)
+        })
+        .await
     }
 }
 
@@ -423,6 +467,18 @@ impl VirtualFile for LocalFile {
         Some(self)
     }
 
+    async fn wait_for_pool_writes(&self) {
+        let writes = &self.inner.pool_writes;
+        loop {
+            // Made before the count is read, so that the last task cannot end unseen.
+            let none = writes.none.notified();
+            if writes.running.load(Ordering::SeqCst) == 0 {
+                return;
+            }
+            none.await;
+        }
+    }
+
     /// Offloaded: the `pread` runs on the blocking pool, into memory that the
     /// pool task owns, and the bytes are then copied to `dst` on the calling
     /// thread. That is one copy, for a buffered file and for direct I/O alike:
@@ -485,7 +541,7 @@ impl VirtualFile for LocalFile {
         } else {
             Bytes::copy_from_slice(buf)
         };
-        self.offload("write_at", move |inner| inner.write_at_sync(offset, &data))
+        self.offload_write("write_at", move |inner| inner.write_at_sync(offset, &data))
             .await
     }
 
@@ -493,7 +549,7 @@ impl VirtualFile for LocalFile {
         if data.is_empty() {
             return Ok(0);
         }
-        self.offload("write_bytes_at", move |inner| {
+        self.offload_write("write_bytes_at", move |inner| {
             inner.write_at_sync(offset, &data)
         })
         .await
@@ -513,7 +569,7 @@ impl VirtualFile for LocalFile {
     /// journal commit. It is never on the per-I/O path here (only LSMT
     /// create/resize), so the offload is free.
     async fn truncate(&self, size: u64) -> Result<()> {
-        self.offload("truncate", move |inner| {
+        self.offload_write("truncate", move |inner| {
             inner.file.set_len(size)?;
             Ok(())
         })
@@ -586,7 +642,7 @@ impl VirtualFile for LocalFile {
         // as zeros, and a range too small to cover a block releases nothing and
         // still succeeds. Real syscall failures are still propagated, unlike the
         // eviction hints below.
-        self.offload("discard", move |inner| {
+        self.offload_write("discard", move |inner| {
             sys::release_space_hint(inner.file.as_fd(), offset, len)
                 .with_context(|| format!("discard {len} bytes at offset {offset}"))
         })
@@ -597,7 +653,7 @@ impl VirtualFile for LocalFile {
         if len == 0 {
             return Ok(true);
         }
-        self.offload(
+        self.offload_write(
             "preallocate",
             move |inner| match sys::preallocate_extending(inner.file.as_fd(), offset, len) {
                 Ok(()) => Ok(true),
