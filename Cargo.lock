@@ -6834,6 +6834,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "pplx-space-disk-merge"
+version = "0.8.3"
+dependencies = [
+ "thiserror 2.0.20",
+ "uuid",
+]
+
+[[package]]
 name = "pplx-space-domain-name"
 version = "0.8.3"
 dependencies = [
