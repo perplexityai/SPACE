@@ -337,13 +337,15 @@ impl FileDrive {
     ///
     /// Fails with [`DriveError::Missing`] when the root is absent, with
     /// [`DriveError::Unsafe`] when a symbolic link is on the way to the
-    /// directory or to the record, when the directory is not one, or when
-    /// one of the `others` is not one name, and with [`DriveError::Io`]
-    /// when `lock` is not this drive's or the directory holds a name that
-    /// is not the drive's and not one of the `others`. Nothing is written
-    /// or removed then. A point is such a name: the caller drops the
-    /// points of a drive before it retires the drive. The name
-    /// [`POINT_TEMPORARY_NAME`] is the drive's, and goes with its file.
+    /// directory or to the record, when the directory is not one, when a
+    /// directory is at one of the drive's names or of the `others` in it,
+    /// or when one of the `others` is not one name, and with
+    /// [`DriveError::Io`] when `lock` is not this drive's or the directory
+    /// holds a name that is not the drive's and not one of the `others`.
+    /// Nothing is written or removed then. A point is such a name: the
+    /// caller drops the points of a drive before it retires the drive. The
+    /// name [`POINT_TEMPORARY_NAME`] is the drive's, and goes with its
+    /// file.
     ///
     /// Fails with [`DriveError::Unsafe`] when what is at
     /// [`DISCARDED_DIRECTORY_NAME`] in the kept directory is not a
@@ -353,12 +355,11 @@ impl FileDrive {
     /// it was; of what the `discard` left, the drive's names and the
     /// `others` are gone.
     ///
-    /// After the record it can stop part of the way: on an I/O error, on a
-    /// directory at one of the drive's names or at one of the `others`,
-    /// which stays, or on a name put into the directory while it runs. The
-    /// drive is then retired and is whole, or has no counter, or is its
-    /// directory with no file. The counter is gone, and durably so, before
-    /// the file is touched.
+    /// After the record it can stop part of the way: on an I/O error, or
+    /// on a directory or another name that was put into the drive's
+    /// directory while it runs, which stays. The drive is then retired and
+    /// is whole, or has no counter, or is its directory with no file. The
+    /// counter is gone, and durably so, before the file is touched.
     pub fn retire(self, lock: &mut DriveLock, others: &[&str]) -> Result<(), DriveError> {
         if !others.iter().copied().all(is_one_name) {
             return Err(DriveError::Unsafe);
@@ -371,6 +372,7 @@ impl FileDrive {
         };
         if directory.is_some() {
             self.refuse_unknown_names(others)?;
+            self.refuse_a_directory_in_it()?;
         }
         // What a `discard` moved and did not remove holds the drive's
         // bytes. Before the record, so that a failure here leaves a drive
@@ -379,6 +381,10 @@ impl FileDrive {
         // of what was moved is removed before it.
         self.sync_root()?;
         remove_discarded(lock, others)?;
+        #[cfg(test)]
+        if let Some(change) = BEFORE_RETIRE_RECORDS.take() {
+            change();
+        }
         self.record_retired()?;
         let Some(directory) = directory else {
             return Ok(());
@@ -429,6 +435,23 @@ impl FileDrive {
             ];
             if !own.iter().chain(others).any(|known| name == *known) {
                 return Err(DriveError::Io(io::ErrorKind::DirectoryNotEmpty.into()));
+            }
+        }
+        Ok(())
+    }
+
+    /// Refuses a directory at a name in the drive's directory. `retire`
+    /// and `discard` run it after [`FileDrive::refuse_unknown_names`], so
+    /// each name is one that they remove. A directory is not removed as a
+    /// name is: it would stop the removal part of the way, with the drive
+    /// gone.
+    fn refuse_a_directory_in_it(&self) -> Result<(), DriveError> {
+        for entry in fs::read_dir(&self.directory).map_err(DriveError::Io)? {
+            let kind = entry
+                .and_then(|entry| entry.file_type())
+                .map_err(DriveError::Io)?;
+            if kind.is_dir() {
+                return Err(DriveError::Unsafe);
             }
         }
         Ok(())
@@ -705,6 +728,16 @@ fn remove_name(directory: &File, name: &str) -> Result<(), DriveError> {
         Ok(()) | Err(Errno::ENOENT) => Ok(()),
         Err(errno) => Err(DriveError::Io(errno.into())),
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Set by a test: what the next `retire` on this thread runs, once,
+    /// after its checks and before it writes the record. A test puts a
+    /// directory into the drive's directory there, at the point where no
+    /// check can see it.
+    static BEFORE_RETIRE_RECORDS: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
 }
 
 #[cfg(test)]

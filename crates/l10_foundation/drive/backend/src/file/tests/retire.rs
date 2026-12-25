@@ -1,7 +1,7 @@
 use super::discard::{discarded, is_not_empty, move_directory};
 use super::*;
-use crate::file::FAIL_NEXT_DIRECTORY_SYNC;
 use crate::file::counter::SAVE_COUNTER_TEMPORARY_NAME;
+use crate::file::{BEFORE_RETIRE_RECORDS, FAIL_NEXT_DIRECTORY_SYNC, POINT_TEMPORARY_NAME};
 
 /// The names in the root when a drive is retired and gone: the records and
 /// the kept directories stay.
@@ -198,13 +198,50 @@ fn a_drive_that_lost_its_counter_is_held_until_it_is_retired() {
     assert_eq!(names_in_root(&host), LEFT);
 }
 
-/// A `retire` that stops at the file: the counter went before it, and what
-/// the caller keeps is still there. With the file still there, the drive has
-/// no counter, so no snapshot fits it and `create` gives it none.
+/// A directory cannot be removed as a name is, so it is looked for before
+/// the record. One at the temporary name of a point would otherwise stop
+/// `retire` after the counter and the file were gone.
 #[test]
-fn retire_leaves_a_directory_at_a_name_of_the_drive_and_no_counter_before_it() {
+fn retire_refuses_a_directory_at_the_temporary_name_of_a_point_and_removes_nothing() {
+    assert_retire_refuses(
+        "at the temporary name",
+        |host| fs::create_dir(host.directory().join(POINT_TEMPORARY_NAME)).unwrap(),
+        is_unsafe,
+    );
+}
+
+#[test]
+fn retire_refuses_a_directory_at_the_file_or_another_name_and_removes_nothing() {
+    assert_retire_refuses(
+        "at the file",
+        |host| host.put_directory_at_file(),
+        is_unsafe,
+    );
+    assert_retire_refuses(
+        "at the name of a new counter",
+        |host| fs::create_dir(host.directory().join(SAVE_COUNTER_TEMPORARY_NAME)).unwrap(),
+        is_unsafe,
+    );
+    assert_retire_refuses_with(
+        "at a name of the caller's",
+        &["record"],
+        |host| fs::create_dir(host.directory().join("record")).unwrap(),
+        is_unsafe,
+    );
+}
+
+/// A `retire` that stops at the file, on a directory that came after its
+/// checks: the counter went before it, and what the caller keeps is still
+/// there. The drive then has no counter, so no snapshot fits it and
+/// `create` gives it none.
+#[test]
+fn retire_leaves_a_directory_that_came_after_its_checks_and_no_counter_before_it() {
     let host = Host::with_drive();
-    host.put_directory_at_file();
+    let file = host.file();
+    BEFORE_RETIRE_RECORDS.set(Some(Box::new(move || {
+        fs::remove_file(&file).unwrap();
+        fs::create_dir(&file).unwrap();
+    })));
     fs::write(host.directory().join("record"), "kept").unwrap();
     let error = host.retire(&["record"]).unwrap_err();
     assert!(matches!(error, DriveError::Io(_)), "{error:?}");

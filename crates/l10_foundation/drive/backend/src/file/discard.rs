@@ -136,21 +136,6 @@ impl FileDrive {
             Err(error) => Err(DriveError::Io(error)),
         }
     }
-
-    /// Refuses a directory at a name in the drive's directory. It would
-    /// stop the removal after the move, for this `discard` and each later
-    /// one.
-    fn refuse_a_directory_in_it(&self) -> Result<(), DriveError> {
-        for entry in fs::read_dir(&self.directory).map_err(DriveError::Io)? {
-            let kind = entry
-                .and_then(|entry| entry.file_type())
-                .map_err(DriveError::Io)?;
-            if kind.is_dir() {
-                return Err(DriveError::Unsafe);
-            }
-        }
-        Ok(())
-    }
 }
 
 /// Opens what a `discard` moved into the kept directory, or what

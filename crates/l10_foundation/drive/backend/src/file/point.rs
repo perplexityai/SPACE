@@ -45,6 +45,7 @@
 
 use std::fs::File;
 use std::io;
+use std::path::Path;
 
 use nix::errno::Errno;
 use nix::fcntl::{AtFlags, OFlag, openat, renameat};
@@ -124,8 +125,9 @@ impl FileDrive {
     /// Fails with [`DriveError::Io`] when a step fails:
     ///
     /// - The clone, on a file system that cannot clone, its sync or the
-    ///   rename: no point is there, the temporary name is removed and
-    ///   nothing is raised.
+    ///   rename: no point is there and nothing is raised. The temporary
+    ///   name is removed. A removal that fails is logged: what stays
+    ///   there goes with the next take or put back, but for a directory.
     /// - The sync of the directory: the point is there and is not known
     ///   to be durable, and nothing is raised.
     /// - The raise: the point is there and is durable, and the counter is
@@ -145,7 +147,7 @@ impl FileDrive {
                 "the name has a point",
             )));
         }
-        put_clone(&directory, &file, &point)?;
+        put_clone(&self.directory, &directory, &file, &point)?;
         write_counter(&directory, next)?;
         Ok(saved)
     }
@@ -201,8 +203,10 @@ impl FileDrive {
     /// Fails with [`DriveError::Io`] when a step fails: the write of the
     /// counter, the clone, on a file system that cannot clone, a sync or
     /// the rename. The counter is then the old number or the new one, and
-    /// the file is the old one. The temporary name is removed, but for a
-    /// directory at that name: it stops the call and stays. When the
+    /// the file is the old one. The temporary name is removed, and a
+    /// removal that fails is logged: a file that stays there goes with
+    /// the next take or put back. A directory at that name stops the call
+    /// and stays. When the
     /// last sync fails, the file is the new one and is not known to be
     /// durable. In each case the handle has no pin.
     pub fn put_point_back(&mut self, lock: &mut DriveLock, name: &str) -> Result<u64, DriveError> {
@@ -218,7 +222,7 @@ impl FileDrive {
         // of the way leaves no pin either.
         self.pin = None;
         write_counter(&directory, raised)?;
-        put_clone(&directory, &point, DISK_FILE_NAME)?;
+        put_clone(&self.directory, &directory, &point, DISK_FILE_NAME)?;
         Ok(raised)
     }
 
@@ -362,9 +366,11 @@ fn last_number() -> DriveError {
 /// The clone is made at [`POINT_TEMPORARY_NAME`] (0600), after a file that
 /// an earlier call left there is removed. It is synced before it takes
 /// `name`, and `directory` is synced after. When a step before that last
-/// sync fails, the temporary name is removed and `name` is as it was. The
-/// caller holds the drive's lock: the temporary name is one for all.
-fn put_clone(directory: &File, source: &File, name: &str) -> Result<(), DriveError> {
+/// sync fails, `name` is as it was and the temporary name is removed; a
+/// removal that fails is logged with `drive`, the path of the drive's
+/// directory. The caller holds the drive's lock: the temporary name is one
+/// for all.
+fn put_clone(drive: &Path, directory: &File, source: &File, name: &str) -> Result<(), DriveError> {
     remove_name(directory, POINT_TEMPORARY_NAME)?;
     let flags =
         OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
@@ -378,7 +384,11 @@ fn put_clone(directory: &File, source: &File, name: &str) -> Result<(), DriveErr
         // removal, which is logged: a file that stays goes with the next
         // take or put back.
         if let Err(error) = remove_name(directory, POINT_TEMPORARY_NAME) {
-            tracing::warn!(error = %error, "failed to remove the temporary file of a clone");
+            tracing::warn!(
+                drive = %drive.display(),
+                error = ?error,
+                "failed to remove the temporary file of a clone"
+            );
         }
     }
     placed?;

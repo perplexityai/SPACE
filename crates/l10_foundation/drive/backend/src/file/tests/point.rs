@@ -1,5 +1,9 @@
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::io;
+#[cfg(target_os = "linux")]
+use std::process::Command;
+use std::sync::{Arc, Mutex};
 
 use nix::errno::Errno;
 
@@ -1104,6 +1108,11 @@ fn an_empty_clone_loses_the_no_copy_on_write_flag_when_its_source_has_none() {
     let copied = IFlags::NODUMP;
     let not_copied = IFlags::NODUMP | IFlags::NOCOW;
     assert_eq!(flags_for_the_clone(copied, not_copied), Some(copied));
+    // The flags are the clone's own: the source has none here.
+    assert_eq!(
+        flags_for_the_clone(IFlags::empty(), not_copied),
+        Some(IFlags::NODUMP)
+    );
     assert_eq!(flags_for_the_clone(copied, copied), None);
     assert_eq!(flags_for_the_clone(not_copied, not_copied), None);
     assert_eq!(flags_for_the_clone(not_copied, copied), None);
@@ -1124,8 +1133,54 @@ fn take_the_temporary_name(source: &File, clone: &File) -> io::Result<()> {
     refuse_the_clone(source, clone)
 }
 
+/// The level and the fields of one event.
+type Logged = (tracing::Level, BTreeMap<&'static str, String>);
+
+/// Keeps each event of the thread that it is set for.
+#[derive(Clone, Default)]
+struct Events(Arc<Mutex<Vec<Logged>>>);
+
+/// The fields of an event, each as it prints.
+#[derive(Default)]
+struct Fields(BTreeMap<&'static str, String>);
+
+impl tracing::field::Visit for Fields {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        self.0.insert(field.name(), format!("{value:?}"));
+    }
+}
+
+impl tracing::Subscriber for Events {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        let mut fields = Fields::default();
+        event.record(&mut fields);
+        let logged = (*event.metadata().level(), fields.0);
+        self.0.lock().unwrap().push(logged);
+    }
+
+    fn enter(&self, _: &tracing::span::Id) {}
+
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
 /// The answer is the failure of the step, and not that of the removal of
-/// the temporary name after it.
+/// the temporary name after it. The failure of the removal is one warning,
+/// with the drive and the cause.
+///
+/// No other test reaches the warning. One that did, on a thread with no
+/// subscriber, could turn the line off for this one.
 #[test]
 fn a_put_back_that_cannot_remove_the_temporary_name_answers_the_failure_of_its_step() {
     let host = with_point();
@@ -1140,11 +1195,30 @@ fn a_put_back_that_cannot_remove_the_temporary_name_answers_the_failure_of_its_s
     let stand_in: CloneInATest = take_the_temporary_name;
     CLONE_IN_A_TEST.set(Some(stand_in));
 
-    let answer = drive.put_point_back(&mut lock, POINT);
+    let events = Events::default();
+    let answer = tracing::subscriber::with_default(events.clone(), || {
+        drive.put_point_back(&mut lock, POINT)
+    });
     assert!(
         matches!(&answer, Err(error) if is_the_refusal(error)),
         "{answer:?}"
     );
+    // What an unlink of a directory answers.
+    let number = if cfg!(target_os = "linux") {
+        Errno::EISDIR
+    } else {
+        Errno::EPERM
+    };
+    let cause = DriveError::Io(io::Error::from_raw_os_error(number as i32));
+    let warning = BTreeMap::from([
+        (
+            "message",
+            "failed to remove the temporary file of a clone".to_owned(),
+        ),
+        ("drive", host.directory().display().to_string()),
+        ("error", format!("{cause:?}")),
+    ]);
+    assert_eq!(*events.0.lock().unwrap(), [(tracing::Level::WARN, warning)]);
     assert!(temporary(&host).is_dir(), "the directory is gone");
     assert_eq!(id_of(&host.file()), old, "the file is another");
     assert_eq!(fs::read(host.file()).unwrap(), bytes);
@@ -1174,6 +1248,27 @@ fn an_absent_btrfs_directory_is_a_failure_where_a_lane_requires_it() {
     assert!(with("unprivileged"));
     assert!(!with(""));
     assert!(!with("0"));
+}
+
+/// Each test of a real clone asks the guard of the module `cloning`. In a
+/// process that requires privilege and names no directory, all five fail
+/// there.
+#[cfg(target_os = "linux")]
+#[test]
+fn each_test_of_a_real_clone_fails_where_privilege_is_required_with_no_directory() {
+    let output = Command::new(std::env::current_exe().unwrap())
+        .arg("file::tests::point::cloning::")
+        .env_remove("CI")
+        .env_remove("SPACE_CI_REQUIRE_TEST_DEPS")
+        .env_remove("SPACE_NOCOW_TEST_BTRFS_DIR")
+        .env(pplx_space_test_env::REQUIRE_TEST_PRIVILEGE, "1")
+        .output()
+        .unwrap();
+    let printed = String::from_utf8_lossy(&output.stdout);
+    assert!(!output.status.success(), "{printed}");
+    assert!(printed.contains("0 passed; 5 failed"), "{printed}");
+    let refusal = "CI must provide the disposable NoCoW btrfs fixture";
+    assert_eq!(printed.matches(refusal).count(), 5, "{printed}");
 }
 
 /// The calls with the clone of the OS, on a file system that clones.
