@@ -357,7 +357,8 @@ async fn an_open_refuses_a_mapping_that_ends_past_the_data_file() {
 async fn an_open_refuses_a_virtual_size_that_is_no_multiple_of_512() {
     const TEXT: &str = "the virtual size 4196 is not a multiple of 512 bytes";
     for layout in LAYOUTS {
-        let upper = Upper::created(layout, 4196).await;
+        let upper = Upper::created(layout, MIB).await;
+        upper.set_virtual_size(4196);
         let err = refused(upper.open(vec![]).await);
         assert_message(&err, TEXT);
     }

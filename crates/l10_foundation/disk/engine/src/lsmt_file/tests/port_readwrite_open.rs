@@ -91,6 +91,17 @@ impl Upper {
         LSMTFile::open(self.data.clone(), Some(self.index.clone()), None, lowers).await
     }
 
+    /// Writes `virtual_size` into the headers of the two files: a size that no create
+    /// takes.
+    pub(super) fn set_virtual_size(&self, virtual_size: u64) {
+        for path in [self.data_path(), self.index_path()] {
+            let (mut header, _) = block_at(&path, 0);
+            header.virtual_size = virtual_size.into();
+            let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+            file.write_all_at(header.as_bytes(), 0).unwrap();
+        }
+    }
+
     /// Makes the data file `len` bytes long, for records that name bytes of it.
     pub(super) fn set_data_len(&self, len: u64) {
         let file = fs::OpenOptions::new()
@@ -352,15 +363,15 @@ async fn known_limit_create_leaves_the_header_block_when_it_refuses_a_missing_in
 #[tokio::test]
 async fn create_refuses_a_sparse_size_past_u64_max_before_it_writes() {
     // The data file of a sparse upper is the header block and the virtual size.
-    let largest = u64::MAX - BLOCK;
+    let largest = u64::MAX - BLOCK - 511;
     let data = Arc::new(CountingFile::default());
     let mut info = LayerInfo::new(data.clone(), None, largest);
     info.rw_layout = RwLayout::Sparse;
     create_file_rw(info).await.unwrap();
     assert_eq!(*data.writes.lock().unwrap(), [(0, BLOCK as usize)]);
-    assert_eq!(*data.truncated_to.lock().unwrap(), Some(u64::MAX));
+    assert_eq!(*data.truncated_to.lock().unwrap(), Some(u64::MAX - 511));
 
-    for virtual_size in [largest + 1, u64::MAX] {
+    for virtual_size in [u64::MAX - BLOCK + 1, u64::MAX] {
         let data = Arc::new(CountingFile::default());
         let index = Arc::new(CountingFile::default());
         let mut info = LayerInfo::new(data.clone(), Some(index.clone()), virtual_size);
@@ -375,10 +386,22 @@ async fn create_refuses_a_sparse_size_past_u64_max_before_it_writes() {
     // The sum is that of a sparse upper only: the other layouts take the size.
     let data = Arc::new(CountingFile::default());
     let index = Arc::new(CountingFile::default());
-    let info = LayerInfo::new(data.clone(), Some(index.clone()), u64::MAX);
+    let info = LayerInfo::new(data.clone(), Some(index.clone()), u64::MAX - 511);
     create_file_rw(info).await.unwrap();
     assert_eq!(*data.truncated_to.lock().unwrap(), None);
     assert_eq!(*index.writes.lock().unwrap(), [(0, BLOCK as usize)]);
+
+    // `u64::MAX` is no multiple of 512: refused with no byte written to either file.
+    let data = Arc::new(CountingFile::default());
+    let index = Arc::new(CountingFile::default());
+    let info = LayerInfo::new(data.clone(), Some(index.clone()), u64::MAX);
+    assert_message(
+        &refused(create_file_rw(info).await),
+        "the virtual size 18446744073709551615 is not a multiple of 512 bytes",
+    );
+    assert!(data.writes.lock().unwrap().is_empty());
+    assert!(index.writes.lock().unwrap().is_empty());
+    assert_eq!(*data.truncated_to.lock().unwrap(), None);
 }
 
 // ---------------------------------------------------------------------------

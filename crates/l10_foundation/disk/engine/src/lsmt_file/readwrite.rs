@@ -622,6 +622,8 @@ impl LSMTFile {
         } else {
             None
         };
+        // Not in the ported source, which makes a file that no open here takes.
+        ensure_whole_sectors(virtual_size)?;
         let header = rw_header(virtual_size, rw_layout, uuid, parent_uuid, user_tag)?;
         // Not in the ported source, which writes the headers over whatever the files
         // hold, so that the old mappings of the index file come back at the next open.

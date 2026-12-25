@@ -163,6 +163,20 @@ async fn a_guest_block_that_looks_like_a_trailer_does_not_stop_an_open() {
 }
 
 #[tokio::test]
+async fn a_guest_block_like_a_trailer_does_not_stop_a_sparse_upper_with_no_index_file() {
+    let upper = Upper::new();
+    let mut info = upper.info(SPARSE, MIB);
+    info.findex = None;
+    create_file_rw(info).await.unwrap();
+    let bytes = trailer_block(&upper.data_path());
+    let file = open_file_rw(upper.data.clone(), None).await.unwrap();
+    file.write_at(MIB - 4096, &bytes).await.unwrap();
+    drop(file);
+    let file = open_file_rw(upper.data.clone(), None).await;
+    assert!(file.is_ok(), "the upper does not open again");
+}
+
+#[tokio::test]
 async fn a_trailer_after_the_last_mapped_block_is_that_of_a_sealed_file() {
     for layout in [LOG, HYBRID] {
         let upper = Upper::created(layout, MIB).await;
@@ -266,6 +280,40 @@ async fn an_upper_record_of_length_0_is_refused() {
 }
 
 #[tokio::test]
+async fn an_upper_zeroed_record_of_length_0_is_refused() {
+    let upper = upper_with(0, 1).await;
+    upper.write_records(&[SegmentMapping::new(0, 0, 0, true, 0)]);
+    let err = refused(upper.open(vec![]).await);
+    assert_message(&err, "the index has a record of length 0");
+}
+
+#[tokio::test]
+async fn create_refuses_a_virtual_size_that_is_no_multiple_of_512() {
+    const TEXT: &str = "the virtual size 4196 is not a multiple of 512 bytes";
+    for layout in [LOG, HYBRID, SPARSE] {
+        let upper = Upper::new();
+        let err = refused(create_file_rw(upper.info(layout, 4196)).await);
+        assert_message(&err, TEXT);
+        assert!(
+            fs::read(upper.data_path()).unwrap().is_empty(),
+            "{layout:?}"
+        );
+        assert!(
+            fs::read(upper.index_path()).unwrap().is_empty(),
+            "{layout:?}"
+        );
+    }
+    for sparse in [false, true] {
+        let upper = Upper::new();
+        let index: Arc<dyn VirtualFile> = upper.index.clone();
+        let made = LSMTFile::create(upper.data.clone(), Some(index), 4196, sparse).await;
+        assert_message(&refused(made), TEXT);
+        assert!(fs::read(upper.data_path()).unwrap().is_empty(), "{sparse}");
+        assert!(fs::read(upper.index_path()).unwrap().is_empty(), "{sparse}");
+    }
+}
+
+#[tokio::test]
 async fn a_sealed_record_of_length_0_is_refused() {
     let err = refused(read_with_record(&[0; 16]).await);
     assert!(
@@ -299,7 +347,8 @@ async fn a_sealed_mapping_into_the_trailer_is_refused() {
 
 #[tokio::test]
 async fn an_open_of_an_odd_size_changes_no_file() {
-    let upper = Upper::created(LOG, 4196).await;
+    let upper = Upper::created(LOG, MIB).await;
+    upper.set_virtual_size(4196);
     // A part of a record at the end, which an open cuts off.
     let index = fs::OpenOptions::new()
         .write(true)
