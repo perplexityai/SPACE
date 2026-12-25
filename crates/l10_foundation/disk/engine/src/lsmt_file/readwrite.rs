@@ -561,8 +561,8 @@ impl LSMTFile {
                 for m in mappings {
                     mutable_index.insert(m)?;
                     if m.has_physical_range() {
-                        // Not in the ported source: a mapping of bytes that the data
-                        // file does not have is refused.
+                        // Not in the ported source: a mapping that ends past the data
+                        // file is refused.
                         ensure!(
                             m.moffset >= HEADER_SIZE / ALIGNMENT,
                             "the index file has a mapping inside the header block of the data \
@@ -1483,6 +1483,10 @@ impl LSMTFile {
     /// Gives the digest and the size of the sealed data file where the upper has kept a
     /// digest of all of it (a log-structured upper that held no data when it was made or
     /// opened), and `None` elsewhere.
+    ///
+    /// The trailer and the index can also reach the disk without all of the data: the
+    /// file then opens as a sealed layer with missing or wrong bytes. Use a sealed file
+    /// only after its data file was synced with Ok.
     pub async fn close_seal(&self) -> Result<Option<LayerDescriptor>> {
         self.seal_at_most(MAX_SEALED_INDEX_MAPPINGS).await
     }
