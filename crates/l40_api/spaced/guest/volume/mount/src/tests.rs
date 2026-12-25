@@ -4749,3 +4749,210 @@ fn a_pci_address_past_the_highest_value_of_a_part_gives_no_disk() {
         assert_eq!(pci_names("0000:00:00.1", above), [None, None], "{above}");
     }
 }
+
+const REFUSED_BESIDE_A_LEFT_MOUNT: Result<(), (VolumeFailure, &str)> =
+    Err((VolumeFailure::UnmountFailed, OFF_THE_BUS));
+
+/// The volume of slot 1 is mounted, then its disk leaves the bus. Gives the
+/// two rows that stay.
+fn lose_the_disk_of_slot_1(volumes: &Asked, fake: &Fake) -> Vec<MountEntry> {
+    let before = fake.mount_table().len();
+    let second = mount_of(1, SECOND, vec![root_at("/mnt/two")]);
+    assert_eq!(volumes.mount(&second), Ok(()));
+    fake.state().disks.retain(|disk| disk.name != "vdc");
+    let left = fake.mount_table().split_off(before);
+    assert_eq!(left.len(), 2);
+    left
+}
+
+/// What the caller of an unmount is told.
+fn told(volumes: &Asked, request: &VolumeUnmount) -> Result<(), (VolumeFailure, &'static str)> {
+    volumes
+        .unmount(request)
+        .map_err(|error| (error.failure(), error.message()))
+}
+
+/// The note of a done unmount is of its claim. A newer claim of the slot, with
+/// nothing mounted for it, is not done while a lost mount stays.
+#[test]
+fn a_new_claim_after_a_done_unmount_is_not_done_with_no_base() {
+    let (volumes, fake) = guest();
+    assert_eq!(volumes.mount(&write_first()), Ok(()));
+    let left = lose_the_disk_of_slot_1(&volumes, &fake);
+    assert_eq!(told(&volumes, &unmount_request(0)), Ok(()));
+
+    fake.state()
+        .host_says
+        .insert(0, Ok(Some(holds(VOLUME_ID, 2))));
+    let newer = validate_unmount_volume(UnmountVolumeRequest {
+        slot: 0,
+        volume_id: VOLUME_ID.to_owned(),
+        counter: 2,
+        time_left: None,
+    })
+    .unwrap();
+    assert_eq!(told(&volumes, &newer), REFUSED_BESIDE_A_LEFT_MOUNT);
+    assert_eq!(fake.mount_table(), left);
+}
+
+/// The read of the table that looks for a lost mount fails once. It is the
+/// third read of a call that had nothing to take off.
+#[test]
+fn an_unmount_whose_look_for_a_lost_mount_fails_notes_nothing() {
+    for (lost, of_the_repeat) in [(false, Ok(())), (true, REFUSED_BESIDE_A_LEFT_MOUNT)] {
+        let (volumes, fake) = guest();
+        if lost {
+            lose_the_disk_of_slot_1(&volumes, &fake);
+        }
+        let table = fake.mount_table();
+        let before = fake.state().table_reads;
+        fake.fault(Fault::MountsRead(before + 3));
+
+        assert_eq!(
+            told(&volumes, &unmount_request(0)),
+            Err((
+                VolumeFailure::UnmountFailed,
+                "the mount table could not be read"
+            )),
+            "lost: {lost}"
+        );
+        assert_eq!(fake.state().table_reads, before + 3, "lost: {lost}");
+        assert!(volumes.volumes.unmounted().is_empty(), "lost: {lost}");
+
+        assert_eq!(
+            told(&volumes, &unmount_request(0)),
+            of_the_repeat,
+            "lost: {lost}"
+        );
+        assert_eq!(fake.mount_table(), table, "lost: {lost}");
+    }
+}
+
+/// An unmount saw its base and then failed, so the guest keeps its claim and
+/// the device. An unmount of another claim at the slot, with the same device,
+/// is not judged by that. The repeat of the first one still is.
+#[test]
+fn what_a_failed_unmount_saw_at_the_base_does_not_count_for_another_claim() {
+    let (volumes, fake) = guest();
+    assert_eq!(volumes.mount(&write_first()), Ok(()));
+    let left = lose_the_disk_of_slot_1(&volumes, &fake);
+    fake.fault(Fault::DeviceHeld);
+    let first = volumes.unmount(&unmount_request(0)).unwrap_err();
+    assert_eq!(first.failure(), VolumeFailure::UnmountBusy);
+    fake.state().faults.clear();
+
+    fake.state()
+        .host_says
+        .insert(0, Ok(Some(holds("volume-b", 1))));
+    let of_b = validate_unmount_volume(UnmountVolumeRequest {
+        slot: 0,
+        volume_id: "volume-b".to_owned(),
+        counter: 1,
+        time_left: None,
+    })
+    .unwrap();
+    assert_eq!(told(&volumes, &of_b), REFUSED_BESIDE_A_LEFT_MOUNT);
+    assert!(volumes.volumes.unmounted().is_empty());
+
+    fake.state()
+        .host_says
+        .insert(0, Ok(Some(holds(VOLUME_ID, 1))));
+    assert_eq!(told(&volumes, &unmount_request(0)), Ok(()));
+    assert_eq!(fake.mount_table(), left);
+}
+
+/// An unmount that is done never saw the slot's disk at the base. A disk
+/// leaves the bus later with its mount. The repeat of the call is still done.
+#[test]
+fn an_unmount_that_is_done_stays_done_when_a_disk_leaves_the_bus_later() {
+    let (volumes, fake) = guest();
+    assert_eq!(told(&volumes, &unmount_request(0)), Ok(()));
+    let left = lose_the_disk_of_slot_1(&volumes, &fake);
+
+    assert_eq!(told(&volumes, &unmount_request(0)), Ok(()));
+    assert_eq!(fake.mount_table(), left);
+}
+
+/// The disk of slot 1 is gone and the disk of slot 0, next to it on the bus,
+/// is not. The mount that the gone disk left is still seen as such.
+#[test]
+fn a_left_mount_is_seen_while_the_disk_of_the_slot_below_is_on_the_bus() {
+    let (volumes, fake) = guest();
+    fake.mounted("/mnt/two", "vdc", "/", false);
+    fake.state().disks.retain(|disk| disk.name != "vdc");
+
+    assert_eq!(
+        told(&volumes, &unmount_request(0)),
+        REFUSED_BESIDE_A_LEFT_MOUNT
+    );
+    assert_eq!(fake.mount_table(), [entry_of("/mnt/two", 32, "/", false)]);
+}
+
+/// The time of a call is the caller's, neither more nor less. A mount holds its
+/// slot and the guest; a mount of that slot, an unmount of it and a check each
+/// come with half a second. Each answers "out of time" not before that and not
+/// after three times that.
+#[test]
+fn a_call_out_of_time_ends_at_its_time_and_not_at_a_multiple_of_it() {
+    let (volumes, fake) = guest();
+    let volumes = &volumes;
+    fake.hold_mount_calls();
+    let time = Duration::from_millis(500);
+    let late_mount = mount_within(time, 0, FIRST, "/mnt/late");
+    let late_unmount = unmount_within(time, 0);
+    let late_check = check_within(time, "/mnt/late");
+
+    std::thread::scope(|scope| {
+        let first = scope.spawn(|| volumes.mount(&three_places()));
+        let first_held = fake.a_mount_call_is_held();
+        // The three late calls run on their own thread, so a call that
+        // waits with no limit is seen here and let go, and does not hang the
+        // test.
+        let late = scope.spawn(|| {
+            let timed = |call: &dyn Fn() -> Result<(), VolumeFailure>| {
+                let from = Instant::now();
+                let answer = call();
+                (answer, from.elapsed())
+            };
+            [
+                (
+                    "mount",
+                    timed(&|| volumes.mount(&late_mount).map_err(|error| error.failure())),
+                ),
+                (
+                    "unmount",
+                    timed(&|| {
+                        volumes
+                            .unmount(&late_unmount)
+                            .map_err(|error| error.failure())
+                    }),
+                ),
+                (
+                    "check",
+                    timed(&|| volumes.check(&late_check).map_err(|error| error.failure())),
+                ),
+            ]
+        });
+        let all_ended = came_true(time * 12, || late.is_finished());
+        fake.let_mount_calls_go();
+        let answers = late.join().expect("the late calls ended");
+
+        assert!(
+            all_ended,
+            "a late call had not answered at twelve times its time, with the first mount still held"
+        );
+        assert!(first_held, "the first mount did not reach its mount call");
+        for (call, (answer, took)) in answers {
+            assert_eq!(answer, Err(VolumeFailure::DeadlineExceeded), "{call}");
+            assert!(
+                took >= time,
+                "{call} gave up after {took:?}, before {time:?}"
+            );
+            assert!(
+                took < time * 3,
+                "{call} waited {took:?}, its time was {time:?}"
+            );
+        }
+        assert_eq!(first.join().ok(), Some(Ok(())), "the mount in progress");
+    });
+}

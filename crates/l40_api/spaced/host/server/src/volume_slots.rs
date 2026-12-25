@@ -44,15 +44,23 @@ pub(super) struct SlotQuestions {
 }
 
 impl SlotQuestions {
-    /// Takes a question that comes at `now`, or refuses it when
-    /// [`SLOT_QUESTION_LIMIT`] were taken in the [`SLOT_QUESTION_WINDOW`]
-    /// before it. A refused question does not count.
-    fn admit(&self, now: Instant) -> bool {
+    /// Takes a question that comes at the instant `clock` gives, or refuses it
+    /// when [`SLOT_QUESTION_LIMIT`] were taken in the
+    /// [`SLOT_QUESTION_WINDOW`] before it. A refused question does not count.
+    ///
+    /// The clock is read under the lock, so the instants are taken in their
+    /// order. An instant before the last one taken is refused: the questions
+    /// that had left its window are no longer kept.
+    fn admit_by(&self, clock: impl FnOnce() -> Instant) -> bool {
         // The queue holds no state that a panic can leave half written.
         let mut arrivals = self
             .arrivals
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let now = clock();
+        if arrivals.back().is_some_and(|last| now < *last) {
+            return false;
+        }
         while arrivals
             .front()
             .is_some_and(|arrival| now.duration_since(*arrival) >= SLOT_QUESTION_WINDOW)
@@ -65,6 +73,11 @@ impl SlotQuestions {
         arrivals.push_back(now);
         true
     }
+
+    #[cfg(test)]
+    fn admit(&self, now: Instant) -> bool {
+        self.admit_by(|| now)
+    }
 }
 
 #[tonic::async_trait]
@@ -74,7 +87,7 @@ impl VolumeSlots for SpacedHostService {
         request: Request<GetVolumeSlotRequest>,
     ) -> Result<Response<GetVolumeSlotResponse>, Status> {
         self.authorize_bridge_host_peer(&request)?;
-        if !self.inner.slot_questions.admit(Instant::now()) {
+        if !self.inner.slot_questions.admit_by(Instant::now) {
             return Err(Status::resource_exhausted(
                 "guest volume slot question rate limit exceeded",
             ));
