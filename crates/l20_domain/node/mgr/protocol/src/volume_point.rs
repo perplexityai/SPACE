@@ -77,7 +77,7 @@ pub enum VolumeListFault {
 }
 
 // A sandbox ID has one text form: the one `SandboxId` prints.
-fn check_sandbox_id(value: &str) -> Result<(), VolumePointRequestError> {
+pub(crate) fn check_sandbox_id(value: &str) -> Result<(), VolumePointRequestError> {
     match value.parse::<SandboxId>() {
         Ok(id) if id.to_string() == value => Ok(()),
         _ => Err(VolumePointRequestError::SandboxId),
@@ -86,7 +86,7 @@ fn check_sandbox_id(value: &str) -> Result<(), VolumePointRequestError> {
 
 // The one text form a UUID has on this wire, so that two spellings of one
 // volume never compare unequal.
-fn check_volume_id(value: &str) -> Result<(), VolumePointRequestError> {
+pub(crate) fn check_volume_id(value: &str) -> Result<(), VolumePointRequestError> {
     let well_formed = value.len() == 36
         && value.bytes().enumerate().all(|(index, byte)| match index {
             8 | 13 | 18 | 23 => byte == b'-',
@@ -99,7 +99,7 @@ fn check_volume_id(value: &str) -> Result<(), VolumePointRequestError> {
     }
 }
 
-fn check_checkpoint_name(value: &str) -> Result<(), VolumePointRequestError> {
+pub(crate) fn check_checkpoint_name(value: &str) -> Result<(), VolumePointRequestError> {
     if value.len() > MAX_POINT_CHECKPOINT_NAME_BYTES || SnapshotName::parse(value).is_err() {
         return Err(VolumePointRequestError::CheckpointName);
     }

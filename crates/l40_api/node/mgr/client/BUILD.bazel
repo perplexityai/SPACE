@@ -7,6 +7,7 @@ space_rust_library(
         "src/execution_fence.rs",
         "src/lib.rs",
         "src/volume_point.rs",
+        "src/volume_seal.rs",
     ],
     aliases = {
         "//crates/l10_foundation/common/grpc/transport:lib": "pplx_space_common_grpc",
@@ -45,6 +46,8 @@ space_rust_test(
         "src/tests.rs",
         "src/volume_point.rs",
         "src/volume_point/tests.rs",
+        "src/volume_seal.rs",
+        "src/volume_seal/tests.rs",
     ],
     aliases = {
         "//crates/l10_foundation/common/grpc/transport:lib": "pplx_space_common_grpc",
