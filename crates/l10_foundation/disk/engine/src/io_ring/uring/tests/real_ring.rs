@@ -38,6 +38,10 @@ fn dev_null() -> File {
     File::open("/dev/null").expect("open /dev/null")
 }
 
+fn dev_zero() -> File {
+    File::open("/dev/zero").expect("open /dev/zero")
+}
+
 /// The fd of a ring: an open fd that the kernel refuses to put into a file
 /// table, with EBADF (9). An fd that is not open cannot be given to the
 /// crate, which takes borrowed fds only.
@@ -67,6 +71,7 @@ fn entries(ring: &AsyncIoRing) -> (u32, u32) {
 /// Every value at the builder's limit, but for the file table: the kernel
 /// bounds that one by the open-files limit of the process too, so the test
 /// asks for 16 and the builder's own test holds the limit of 8192.
+/// It opens 64 files, so it needs a limit of open files above 64.
 #[test]
 fn real_ring_builder_accepts_every_limit() {
     let at_limit = AsyncIoRingBuilder::new()
@@ -460,4 +465,114 @@ fn real_ring_buffer_index_1_is_slot_1_in_the_kernel() {
         slot_ends_with(&buffers, 1, "/2048"),
         "slot 1 stays: {buffers:?}"
     );
+}
+
+/// Fd N of the list of `set_fds` is slot N of the kernel's table, and the
+/// caller may close the fds after `build()`. The two files differ, and a file
+/// line of the kernel's list ends with the name of the file.
+#[test]
+fn real_ring_set_fds_puts_fd_n_into_slot_n() {
+    let (null, zero) = (dev_null(), dev_zero());
+    let fds = [null.as_fd(), zero.as_fd()];
+    let ring: AsyncIoRing = AsyncIoRingBuilder::new()
+        .set_fds(&fds)
+        .build()
+        .expect(REFUSED);
+    drop(null);
+    drop(zero);
+
+    let files = kernel_table(&ring, "UserFiles");
+    assert_eq!(files.len(), 2, "the table has two slots: {files:?}");
+    assert!(slot_ends_with(&files, 0, "null"), "slot 0: {files:?}");
+    assert!(slot_ends_with(&files, 1, "zero"), "slot 1: {files:?}");
+}
+
+/// Each of the four registration calls panics if it gets to its kernel call
+/// while the ring is mutably borrowed. A call that the index table refuses
+/// does not get there, and does not panic. The index of a registration or of
+/// an unregistration that panicked stays in use.
+#[test]
+fn real_ring_a_held_borrow_mut_panics_and_keeps_the_index() {
+    // Declared before the ring, so that it outlives the ring on every path.
+    let mut buf = [0u8; 8];
+    let builder = AsyncIoRingBuilder::new().nr_sparse_file(1);
+    let ring: AsyncIoRing = builder.nr_sparse_buffer(1).build().expect(REFUSED);
+    let files_full = refused("try to register too many files for io uring", None);
+    let buffers_full = refused("io uring try to register too many buffers", None);
+
+    let held = ring.borrow_mut();
+    let call = std::panic::AssertUnwindSafe(|| ring.register_fd(dev_null()).ok());
+    let panicked = std::panic::catch_unwind(call).is_err();
+    assert!(panicked, "register_fd under a held borrow_mut: no panic");
+    // SAFETY: `buf` is declared before `ring`, so it outlives the ring.
+    let call = std::panic::AssertUnwindSafe(|| unsafe { ring.register_buffer(&mut buf) }.ok());
+    let panicked = std::panic::catch_unwind(call).is_err();
+    assert!(
+        panicked,
+        "register_buffer under a held borrow_mut: no panic"
+    );
+
+    // Each table has one slot and its index is in use, so these calls are
+    // refused by the index tables, with the ring still mutably borrowed.
+    assert_eq!(refusal(ring.register_fd(dev_null())), files_full);
+    assert_eq!(refusal(ring.occupy_sparse_buffer_index()), buffers_full);
+    let unused = refused("try to unregister an unused file with id 5", None);
+    assert_eq!(refusal(ring.unregister_fd_sync(5)), unused);
+    let unused = refused("try to unregister an unused buffer with id 5", None);
+    assert_eq!(refusal(ring.unregister_buffer(5)), unused);
+
+    // Index 0 is in use, so its unregistrations get to the kernel call.
+    let call = std::panic::AssertUnwindSafe(|| ring.unregister_fd_sync(0).ok());
+    let panicked = std::panic::catch_unwind(call).is_err();
+    assert!(
+        panicked,
+        "unregister_fd_sync under a held borrow_mut: no panic"
+    );
+    let call = std::panic::AssertUnwindSafe(|| ring.unregister_buffer(0).ok());
+    let panicked = std::panic::catch_unwind(call).is_err();
+    assert!(
+        panicked,
+        "unregister_buffer under a held borrow_mut: no panic"
+    );
+    drop(held);
+
+    assert_eq!(refusal(ring.register_fd(dev_null())), files_full);
+    assert_eq!(refusal(ring.occupy_sparse_buffer_index()), buffers_full);
+}
+
+/// A clone is the same ring with the same two index tables: an index that is
+/// taken through one is taken for the other, and an index that is given back
+/// through one is free for the other.
+#[test]
+fn real_ring_a_clone_shares_the_tables() {
+    let builder = AsyncIoRingBuilder::new().nr_sparse_file(1);
+    let ring: AsyncIoRing = builder.nr_sparse_buffer(1).build().expect(REFUSED);
+    let clone = ring.clone();
+    let files_full = refused("try to register too many files for io uring", None);
+    let buffers_full = refused("io uring try to register too many buffers", None);
+
+    assert_eq!(ring.register_fd(dev_null()).expect("register fd"), 0);
+    assert_eq!(refusal(clone.register_fd(dev_null())), files_full);
+    clone
+        .unregister_fd_sync(0)
+        .expect("the clone unregisters index 0");
+    assert_eq!(clone.register_fd(dev_null()).expect("register fd"), 0);
+    assert_eq!(refusal(ring.register_fd(dev_null())), files_full);
+
+    assert_eq!(ring.occupy_sparse_buffer_index().expect("occupy"), 0);
+    assert_eq!(refusal(clone.occupy_sparse_buffer_index()), buffers_full);
+    clone
+        .release_sparse_buffer_index(0)
+        .expect("the clone releases index 0");
+    assert_eq!(clone.occupy_sparse_buffer_index().expect("occupy"), 0);
+    assert_eq!(refusal(ring.occupy_sparse_buffer_index()), buffers_full);
+}
+
+/// `build()` asks for `IORING_SETUP_SINGLE_ISSUER`: the kernel then takes the
+/// entries of the ring from one thread only.
+#[test]
+fn real_ring_single_issuer_is_set() {
+    let ring: AsyncIoRing = AsyncIoRingBuilder::new().build().expect(REFUSED);
+    let single_issuer = ring.borrow().params().is_setup_single_issuer();
+    assert!(single_issuer, "IORING_SETUP_SINGLE_ISSUER is not set");
 }

@@ -50,6 +50,32 @@ fn both_queues_over_their_limits_give_the_sqe_entries_refusal() {
     );
 }
 
+/// 65 fds and 4097 sparse buffers are both over their limits, so the text
+/// shows which check came first.
+#[test]
+fn too_many_fds_are_refused_before_too_many_sparse_buffers() {
+    let null = File::open("/dev/null").expect("open /dev/null");
+    let fds = [null.as_fd(); 65];
+    let both = AsyncIoRingBuilder::<Entry>::new()
+        .set_fds(&fds)
+        .nr_sparse_buffer(4097);
+    let refused = both.build().err().map(|err| err.to_string());
+    assert_eq!(refused.as_deref(), Some("try to register too much fds"));
+}
+
+/// A file table of 8193 is over its limit and also conflicts with the fds:
+/// the limit is checked first.
+#[test]
+fn a_file_table_over_its_limit_is_refused_before_the_conflict_with_fds() {
+    let null = File::open("/dev/null").expect("open /dev/null");
+    let fds = [null.as_fd(); 1];
+    let both = AsyncIoRingBuilder::<Entry>::new()
+        .set_fds(&fds)
+        .nr_sparse_file(8193);
+    let refused = both.build().err().map(|err| err.to_string());
+    assert_eq!(refused.as_deref(), Some("too large nr_sparse_file"));
+}
+
 /// The kernel is not asked here: a file table of 8192 also needs a soft
 /// open-files limit of 8192 or more, which a test runner may not have.
 #[test]
