@@ -50,6 +50,7 @@ pub enum SlotDeleteReason {
     CleanupPending,
     Cordoned,
     UnhealthyNode,
+    UnlabeledNode,
 }
 
 impl ProbeOutcome {
@@ -124,6 +125,7 @@ impl SlotDeleteReason {
             Self::CleanupPending => "cleanup_pending",
             Self::Cordoned => "cordoned",
             Self::UnhealthyNode => "unhealthy_node",
+            Self::UnlabeledNode => "unlabeled_node",
         }
     }
 }

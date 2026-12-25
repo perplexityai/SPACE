@@ -380,6 +380,49 @@ impl Reconciler {
         Ok(summary)
     }
 
+    /// Up to `most` open slots of `config` on workers that have gone without
+    /// the forward-rules label for [`FORWARD_RULES_LABEL_ABSENCE_WAIT`], for
+    /// the refill to retire. Empty unless the scope allows the retirement, a
+    /// worker has been without the label that long, and a ready worker in the
+    /// config's scope publishes it. A warming slot's node is read from the pod
+    /// cache.
+    ///
+    /// [`FORWARD_RULES_LABEL_ABSENCE_WAIT`]: super::node_health::FORWARD_RULES_LABEL_ABSENCE_WAIT
+    pub(super) async fn unlabeled_retirement_candidates(
+        &self,
+        config: &PoolConfig,
+        scope: NodeEvictionScope<'_>,
+        most: usize,
+    ) -> Result<Vec<RetirementCandidate>, WarmPoolError> {
+        if most == 0
+            || !scope.allow_unlabeled_retirement
+            || !scope.node_health.has_unlabeled_retirement_candidates()
+            || !scope.has_ready_labeled_worker()
+        {
+            return Ok(Vec::new());
+        }
+        let open_slots = self
+            .timed_postgres(
+                "unlabeled-node-open-slots",
+                self.store.open_slots(config.id),
+            )
+            .await?;
+        let warm_pods = cached_warm_pods_by_name(&self.pod_cache.store, config);
+        Ok(open_slots
+            .into_iter()
+            .filter_map(|slot| {
+                let cached_node = warm_pods
+                    .get(&slot.pod_name)
+                    .and_then(|pod| pod.node_name());
+                let node = slot.k8s_node_name.as_deref().or(cached_node)?.to_owned();
+                scope
+                    .is_long_unlabeled(&node)
+                    .then_some(RetirementCandidate { slot, node })
+            })
+            .take(most)
+            .collect())
+    }
+
     pub(super) async fn delete_mismatched_open_slots(
         &self,
         config: &PoolConfig,
@@ -663,6 +706,14 @@ impl Reconciler {
     }
 }
 
+/// An open slot on a worker without the forward-rules label, and that
+/// worker, picked by the config pass for the refill to retire.
+#[derive(Debug, Clone)]
+pub(super) struct RetirementCandidate {
+    pub(super) slot: PoolSlot,
+    pub(super) node: String,
+}
+
 pub(super) fn record_unhealthy_slot_eviction(
     summary: &mut ReconcileSummary,
     slot: &PoolSlot,
@@ -682,6 +733,13 @@ pub(super) fn record_unhealthy_slot_eviction(
             (
                 "warm_pool_evict_unhealthy_node",
                 "warm pool: evicted unclaimed slot from unhealthy node",
+            )
+        }
+        UnhealthyNodeReason::ForwardRulesLabelMissing => {
+            summary.deleted_unlabeled_node_slots += 1;
+            (
+                "warm_pool_evict_forward_rules_label_missing",
+                "warm pool: evicted unclaimed slot from node without the forward-rules label",
             )
         }
     };

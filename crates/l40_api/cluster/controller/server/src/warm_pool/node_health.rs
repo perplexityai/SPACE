@@ -6,7 +6,11 @@
 //! 1. Evict unclaimed slots off `Cordoned` or `NotReady` workers.
 //! 2. Fail open when `> 50%` of the fleet or a config's candidate worker set is
 //!    not-ready.
-//! 3. Cap warm-pool pod creation to remaining per-worker
+//! 3. Find the open slots of a config whose template policy has egress
+//!    forward rules on workers that have gone without the forward-rules label
+//!    for [`FORWARD_RULES_LABEL_ABSENCE_WAIT`], which the refill retires and
+//!    rebuilds within its slot budget.
+//! 4. Cap warm-pool pod creation to remaining per-worker
 //!    `space.pplx.net/network-slots` headroom via single-pass greedy
 //!    subtraction ([`NodeHealthSnapshot::reserve_slot_budget`]) in rotated
 //!    config order.
@@ -15,23 +19,32 @@ use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use k8s_openapi::api::core::v1::Node;
 use kube::runtime::reflector::Store;
 use pplx_space_control_plane::controllers::substrate::kubernetes::{
-    SandboxPodView, quantity_as_u64,
+    SandboxPodKey, SandboxPodView, quantity_as_u64,
 };
 use pplx_space_execution_spec::EnvironmentReference;
 use pplx_space_sandbox_pod::{
     NODE_SERVICES_NOT_READY_VALUE, NODE_SERVICES_READY_LABEL, NodeGroupPlacement,
-    SANDBOX_NETWORK_SLOTS_RESOURCE, SSD_PLACEMENT_BLOCKED_LABEL, SSD_PLACEMENT_BLOCKED_VALUE,
-    SandboxPodConfigValues, node_group_label, node_publishes_egress_forward_rules,
-    node_publishes_environment,
+    SANDBOX_NETWORK_SLOTS_RESOURCE, SANDBOX_POOL_ROLE_WARM, SSD_PLACEMENT_BLOCKED_LABEL,
+    SSD_PLACEMENT_BLOCKED_VALUE, SandboxPodConfigValues, node_group_label,
+    node_publishes_egress_forward_rules, node_publishes_environment,
 };
 
 /// Maximum `NotReady` share (`0.5`, matching `pplx_space_control_plane`) before warm-pool
 /// readiness eviction and required `node-services-ready` affinity fail open.
 const MAX_NOT_READY_NODE_SERVICES_FRACTION: f64 = 0.5;
+
+/// How long a worker must be seen without the egress forward-rules label, on
+/// every pass, before the slots of a forward-rules config on it are evicted.
+pub(super) const FORWARD_RULES_LABEL_ABSENCE_WAIT: Duration = Duration::from_secs(5 * 60);
+
+/// Most slots one config retires off workers without the forward-rules label
+/// in one pass.
+pub(super) const MAX_UNLABELED_RETIREMENTS_PER_CONFIG: usize = 2;
 
 /// Why an open warm-pool slot's host node requires eviction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,6 +54,10 @@ pub(super) enum UnhealthyNodeReason {
     /// Kubelet `Ready != True` or `node-services-ready=false` when
     /// `node_services_ready_affinity` is enabled and within the fail-open cap.
     NotReady,
+    /// The worker has gone without the egress forward-rules label for
+    /// [`FORWARD_RULES_LABEL_ABSENCE_WAIT`] while the config's template policy
+    /// has forward rules.
+    ForwardRulesLabelMissing,
 }
 
 /// Scoped node-health parameters shared by eviction and warming promotion.
@@ -50,6 +67,13 @@ pub(super) struct NodeEvictionScope<'a> {
     pub(super) allow_not_ready_eviction: bool,
     pub(super) placement: Option<&'a NodeGroupPlacement>,
     pub(super) required_environment: Option<&'a EnvironmentReference>,
+    /// Whether the config's template policy has egress forward rules, so its
+    /// candidate workers are only those that publish the forward-rules label.
+    pub(super) egress_forward_rules: bool,
+    /// Whether the refill may retire slots on workers without the
+    /// forward-rules label: the policy has forward rules and the config's
+    /// placement and environment were read this pass.
+    pub(super) allow_unlabeled_retirement: bool,
 }
 
 impl<'a> NodeEvictionScope<'a> {
@@ -60,12 +84,29 @@ impl<'a> NodeEvictionScope<'a> {
             allow_not_ready_eviction: false,
             placement: None,
             required_environment: None,
+            egress_forward_rules: false,
+            allow_unlabeled_retirement: false,
         }
     }
 
     pub(super) fn has_evictable_nodes(&self, pod_config: &SandboxPodConfigValues) -> bool {
         self.node_health
             .has_evictable_nodes(pod_config, self.allow_not_ready_eviction)
+    }
+
+    /// Whether `node_name` has gone without the forward-rules label for
+    /// [`FORWARD_RULES_LABEL_ABSENCE_WAIT`].
+    pub(super) fn is_long_unlabeled(&self, node_name: &str) -> bool {
+        self.node_health.is_long_unlabeled_worker(node_name)
+    }
+
+    /// Whether a ready worker in the config's scope publishes the
+    /// forward-rules label.
+    pub(super) fn has_ready_labeled_worker(&self) -> bool {
+        self.node_health
+            .candidate_workers(self.placement, self.required_environment, true)
+            .into_iter()
+            .any(node_kubelet_ready)
     }
 
     pub(super) fn reason(
@@ -79,7 +120,59 @@ impl<'a> NodeEvictionScope<'a> {
             self.allow_not_ready_eviction,
             self.placement,
             self.required_environment,
+            self.egress_forward_rules,
         )
+    }
+}
+
+/// When each base worker was first seen without the egress forward-rules
+/// label, kept by the reconciler across passes. The entry is dropped when a
+/// pass sees the label, does not see the node, or sees a new node UID under
+/// the same name, so the wait restarts. It is held in memory only: a new
+/// controller process starts with no entries and waits the full
+/// [`FORWARD_RULES_LABEL_ABSENCE_WAIT`] again.
+#[derive(Debug, Default)]
+pub(super) struct ForwardRulesLabelAbsence {
+    since: HashMap<String, (Option<String>, Instant)>,
+}
+
+impl ForwardRulesLabelAbsence {
+    /// Records `workers` as observed at `now` and returns the names of those
+    /// that have been without the label on every pass for at least
+    /// [`FORWARD_RULES_LABEL_ABSENCE_WAIT`].
+    fn observe<'a>(
+        &mut self,
+        workers: impl IntoIterator<Item = &'a Node>,
+        now: Instant,
+    ) -> HashSet<String> {
+        let mut seen = HashMap::new();
+        for node in workers {
+            let Some(name) = node.metadata.name.as_deref() else {
+                continue;
+            };
+            let labeled = node
+                .metadata
+                .labels
+                .as_ref()
+                .is_some_and(node_publishes_egress_forward_rules);
+            if labeled {
+                continue;
+            }
+            let uid = node.metadata.uid.clone();
+            let since = match self.since.get(name) {
+                Some((known_uid, since)) if *known_uid == uid => *since,
+                _ => now,
+            };
+            seen.insert(name.to_string(), (uid, since));
+        }
+        self.since = seen;
+        self.since
+            .iter()
+            .filter(|(_, (_, since))| {
+                now.saturating_duration_since(*since) >= FORWARD_RULES_LABEL_ABSENCE_WAIT
+            })
+            .map(|(name, _)| name.clone())
+            .collect()
     }
 }
 
@@ -127,6 +220,10 @@ pub(super) struct NodeHealthSnapshot {
     fleet_trusts_services_signal: bool,
     fleet_trusts_not_ready_eviction: bool,
     cordoned_by_name: HashSet<String>,
+    /// Base workers without the forward-rules label for at least
+    /// [`FORWARD_RULES_LABEL_ABSENCE_WAIT`], set by
+    /// [`Self::record_forward_rules_label_absence`].
+    long_unlabeled_workers: HashSet<String>,
     pod_store: Option<Store<SandboxPodView>>,
     budget_state: Mutex<SlotBudgetState>,
     budget_incomplete: AtomicBool,
@@ -223,6 +320,45 @@ impl NodeHealthSnapshot {
         }
     }
 
+    /// Records this snapshot's base workers in `absence` at `now` and keeps
+    /// the ones that have been without the forward-rules label for at least
+    /// [`FORWARD_RULES_LABEL_ABSENCE_WAIT`].
+    pub(super) fn record_forward_rules_label_absence(
+        &mut self,
+        absence: &mut ForwardRulesLabelAbsence,
+        pod_config: &SandboxPodConfigValues,
+        now: Instant,
+    ) {
+        let selector = pod_config.base_node_selector();
+        self.long_unlabeled_workers = absence.observe(
+            self.captured_nodes
+                .iter()
+                .map(Arc::as_ref)
+                .filter(|node| selector.matches(node)),
+            now,
+        );
+    }
+
+    /// Whether a worker has gone without the forward-rules label for
+    /// [`FORWARD_RULES_LABEL_ABSENCE_WAIT`] while some eligible worker
+    /// publishes it. Without both, no slot can move off an unlabeled worker,
+    /// so the pass skips the reads and the retirement for it.
+    pub(super) fn has_unlabeled_retirement_candidates(&self) -> bool {
+        !self.long_unlabeled_workers.is_empty()
+            && self.eligible_workers.iter().any(|node| {
+                node.metadata
+                    .labels
+                    .as_ref()
+                    .is_some_and(node_publishes_egress_forward_rules)
+            })
+    }
+
+    /// Whether `node_name` has gone without the forward-rules label for
+    /// [`FORWARD_RULES_LABEL_ABSENCE_WAIT`].
+    pub(super) fn is_long_unlabeled_worker(&self, node_name: &str) -> bool {
+        self.long_unlabeled_workers.contains(node_name)
+    }
+
     pub(super) fn mark_budget_incomplete(&self) {
         self.budget_incomplete.store(true, Ordering::Release);
     }
@@ -269,6 +405,7 @@ impl NodeHealthSnapshot {
         allow_not_ready_eviction: bool,
         placement: Option<&NodeGroupPlacement>,
         required_environment: Option<&EnvironmentReference>,
+        egress_forward_rules: bool,
     ) -> Option<UnhealthyNodeReason> {
         if self.cordoned_by_name.contains(node_name) {
             return Some(UnhealthyNodeReason::Cordoned);
@@ -283,18 +420,37 @@ impl NodeHealthSnapshot {
         if !node_is_not_ready_for_eviction(node) {
             return None;
         }
-        let candidates = self.candidate_workers(placement, required_environment, false);
-        if candidates.is_empty() {
+        if !self.scope_within_not_ready_cap(placement, required_environment, false) {
             return None;
         }
-        let candidate_not_ready = candidates
-            .iter()
-            .filter(|candidate| node_is_not_ready_for_eviction(candidate))
-            .count();
-        if !population_within_not_ready_cap(candidate_not_ready, candidates.len()) {
+        // For a forward-rules config judging a host that publishes the label,
+        // the labeled workers in scope must also be within the cap.
+        let labeled_host = egress_forward_rules
+            && node
+                .metadata
+                .labels
+                .as_ref()
+                .is_some_and(node_publishes_egress_forward_rules);
+        if labeled_host && !self.scope_within_not_ready_cap(placement, required_environment, true) {
             return None;
         }
         Some(UnhealthyNodeReason::NotReady)
+    }
+
+    /// Whether the candidate workers in scope, or only those that publish
+    /// the forward-rules label, are non-empty and within the NotReady cap.
+    fn scope_within_not_ready_cap(
+        &self,
+        placement: Option<&NodeGroupPlacement>,
+        required_environment: Option<&EnvironmentReference>,
+        labeled_only: bool,
+    ) -> bool {
+        let candidates = self.candidate_workers(placement, required_environment, labeled_only);
+        let not_ready = candidates
+            .iter()
+            .filter(|candidate| node_is_not_ready_for_eviction(candidate))
+            .count();
+        population_within_not_ready_cap(not_ready, candidates.len())
     }
 
     /// Keeps `node_services_ready_affinity` enabled only while fleet and
@@ -468,15 +624,46 @@ impl NodeHealthSnapshot {
         req: Option<&EnvironmentReference>,
         egress_forward_rules: bool,
     ) -> (usize, Option<u64>) {
+        match self.reserve_within_room(desired, 0, pc, pl, req, egress_forward_rules) {
+            Some((granted, avail)) => (granted, Some(avail)),
+            None => (desired, None),
+        }
+    }
+
+    /// Reserves up to `desired` retirements of a forward-rules config's open
+    /// slots from the labeled workers' free network slots, less `held_back`.
+    /// Grants none when no worker's free network slots are known.
+    pub(super) fn reserve_retirement_budget(
+        &self,
+        desired: usize,
+        held_back: u64,
+        pc: &SandboxPodConfigValues,
+        pl: Option<&NodeGroupPlacement>,
+        req: Option<&EnvironmentReference>,
+    ) -> usize {
+        self.reserve_within_room(desired, held_back, pc, pl, req, true)
+            .map_or(0, |(granted, _)| granted)
+    }
+
+    /// Reserves up to `desired` slots from the free network slots of the
+    /// workers that can schedule the config, less `held_back`, and returns
+    /// the grant with the free slots before it. `None` when no worker's free
+    /// network slots are known.
+    fn reserve_within_room(
+        &self,
+        desired: usize,
+        held_back: u64,
+        pc: &SandboxPodConfigValues,
+        pl: Option<&NodeGroupPlacement>,
+        req: Option<&EnvironmentReference>,
+        egress_forward_rules: bool,
+    ) -> Option<(usize, u64)> {
         let mut state = self.lock_budget();
         if !self.ensure_budget_initialized(&mut state, pc) {
-            return (desired, None);
+            return None;
         }
         let eff = self.effective_pool_pod_config(pc, pl, req, egress_forward_rules);
-        let workers = state
-            .workers
-            .as_mut()
-            .expect("initialized by ensure_budget_initialized");
+        let workers = state.workers.as_mut()?;
         let mut cand: Vec<&mut WorkerSlotHeadroom> = workers
             .iter_mut()
             .filter(|w| node_can_schedule_pool_config(&w.node, &eff, pl, req, egress_forward_rules))
@@ -485,12 +672,34 @@ impl NodeHealthSnapshot {
             .iter()
             .map(|w| w.free_slots)
             .fold(0, u64::saturating_add);
-        let granted = usize::try_from(u64::try_from(desired).unwrap_or(u64::MAX).min(avail))
+        let room = avail.saturating_sub(held_back);
+        let granted = usize::try_from(u64::try_from(desired).unwrap_or(u64::MAX).min(room))
             .unwrap_or(desired);
         for _ in 0..granted {
             subtract_pod_slots(&mut cand, 1);
         }
-        (granted, Some(avail))
+        Some((granted, avail))
+    }
+
+    /// The network slots requested by unbound Pods that the slot budget
+    /// doesn't charge: Pods without a node that are neither terminal nor
+    /// being deleted and aren't warm-pool Pods, from every scope. `0`
+    /// without a pod store.
+    pub(super) fn unbound_non_warm_pool_slots(&self) -> u64 {
+        let Some(pod_store) = self.pod_store.as_ref() else {
+            return 0;
+        };
+        pod_store
+            .state()
+            .iter()
+            .filter(|pod| {
+                pod.node_name().is_none_or(str::is_empty)
+                    && !pod.is_terminal()
+                    && !pod.is_deleting()
+                    && pod.label(SandboxPodKey::PoolRole) != Some(SANDBOX_POOL_ROLE_WARM)
+            })
+            .map(|pod| pod.network_slot_request().max(1))
+            .fold(0, u64::saturating_add)
     }
 
     fn ensure_budget_initialized(

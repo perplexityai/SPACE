@@ -58,7 +58,7 @@ fn enter_probe_process() -> bool {
     ])
 }
 
-fn forward_rule_policy() -> NetworkPolicyV1 {
+pub(super) fn forward_rule_policy() -> NetworkPolicyV1 {
     let mut policy = NetworkPolicyV1::deny_all();
     policy.tls_interception = pplx_space_net_common::TlsInterception::On;
     policy.egress.allow = vec![pplx_space_net_common::EgressDestinationV1::Domain(
@@ -681,6 +681,7 @@ async fn a_refill_planned_before_a_forward_rules_change_builds_no_slot(
     let planned = DeferredConfigRefill {
         counts_before_create: PoolSlotCounts::default(),
         desired_creates: 1,
+        retire: Vec::new(),
         placement: None,
         environment_read_warned: false,
         override_now: None,
@@ -694,6 +695,7 @@ async fn a_refill_planned_before_a_forward_rules_change_builds_no_slot(
             None,
             admitted_forward_rules,
             1,
+            0,
             &node_health,
             &pods,
         )
