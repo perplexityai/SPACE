@@ -6,8 +6,8 @@ use super::support::{Call, FENCE, Fault, Volume, id, layer, six};
 use crate::act::Outcome;
 use crate::job::WRITES_LEFT;
 use crate::{
-    ActKind, Committed, Decision, Discarded, Done, Error, HelperGate, JOB_FILE, RegisterOutcome,
-    Stage, Status, TakeUp, UploadOutcome, discard, merged_file_name,
+    ActKind, Committed, Decision, Discarded, Done, Error, HelperGate, JOB_FILE, Offer,
+    RegisterOutcome, Stage, Status, TakeUp, UploadOutcome, discard, merged_file_name,
 };
 
 #[tokio::test]
@@ -80,7 +80,7 @@ async fn an_offer_that_was_not_taken_lets_a_cut_end_the_job() {
     v.merge().list_cut(&[id(5), id(6)]).unwrap();
     assert_eq!(v.step().await, Some(Committed::Cleared { refused: None }));
     assert_eq!(v.world.clears(), [merged]);
-    assert!(v.files().is_empty());
+    assert_eq!(v.files(), BTreeSet::from([merged_file_name(merged)]));
 }
 
 #[tokio::test]
@@ -183,13 +183,13 @@ async fn a_result_that_comes_after_a_drop_is_thrown_away() {
 }
 
 #[tokio::test]
-async fn a_refused_adopt_removes_the_files_and_calls_nothing() {
+async fn a_refused_adopt_keeps_the_merged_file_and_calls_nothing() {
     let mut v = Volume::new(six());
     v.to(Stage::Stored).await;
     let merged = v.merge().ready_merge().unwrap().unwrap().merged;
     let calls = v.world.seen().calls.len();
     v.merge().refused(merged).unwrap();
-    assert!(v.files().is_empty());
+    assert_eq!(v.files(), BTreeSet::from([merged_file_name(merged)]));
     assert_eq!(v.merge().job(), None);
     assert_eq!(v.world.seen().calls.len(), calls);
 }
@@ -210,9 +210,10 @@ async fn an_offer_with_neither_the_layer_nor_its_run_is_an_error() {
         Discarded::Dropping
     );
     assert_eq!(v.restart().unwrap(), TakeUp::Dropped);
-    v.drain().await;
+    // One step clears the row. More steps would plan a new job.
+    assert_eq!(v.step().await, Some(Committed::Cleared { refused: None }));
     assert_eq!(v.world.clears(), [merged]);
-    assert!(v.files().is_empty());
+    assert_eq!(v.files(), BTreeSet::from([merged_file_name(merged)]));
 }
 
 #[tokio::test]
@@ -562,4 +563,105 @@ async fn the_clear_of_a_given_up_job_counts_its_tries_from_zero() {
         v.step().await,
         Some(Committed::Retry { tries: 1, .. })
     ));
+}
+
+/// A stored job whose layer the caller has as an offer.
+async fn offered() -> (Volume, Offer) {
+    let mut v = Volume::new(six());
+    v.to(Stage::Stored).await;
+    let offer = v.merge().ready_merge().unwrap().unwrap();
+    (v, offer)
+}
+
+/// The job is gone, with its clear and what a helper left, and the merged file
+/// of the offer is not.
+fn assert_only_the_job_went(v: &mut Volume, offer: &Offer, context: &str) {
+    assert_eq!(v.merge().job(), None, "{context}");
+    assert_eq!(v.files(), BTreeSet::from([offer.file.clone()]), "{context}");
+}
+
+/// The seal took the offer, and the caller's list does not show it yet.
+#[tokio::test]
+async fn a_discard_after_an_offer_keeps_the_merged_file() {
+    for without_field in [false, true] {
+        for answer in [None, Some(Fault::Refuse)] {
+            let context = format!("without the field {without_field}, clear {answer:?}");
+            let (mut v, offer) = offered().await;
+            v.stop();
+            if without_field {
+                let mut job = v.job_file().unwrap();
+                job.as_object_mut().unwrap().remove("offered");
+                let path = v.directory.path().join(JOB_FILE);
+                fs::write(path, serde_json::to_vec(&job).unwrap()).unwrap();
+            }
+
+            let dropped = discard(v.directory.path(), false).unwrap();
+            assert_eq!(dropped, Discarded::Dropping, "{context}");
+            assert_eq!(v.restart().unwrap(), TakeUp::Dropped, "{context}");
+            if let Some(fault) = answer {
+                v.world.fail_next(fault);
+            }
+            assert!(v.step().await.is_some(), "{context}");
+
+            assert_eq!(v.world.clears(), [offer.merged], "{context}");
+            assert_only_the_job_went(&mut v, &offer, &context);
+        }
+    }
+}
+
+/// An offer that is given back may have landed all the same.
+#[tokio::test]
+async fn a_drop_of_a_job_given_back_keeps_the_merged_file() {
+    for by_take_up in [false, true] {
+        for by_cut in [false, true] {
+            let context = format!("by take_up {by_take_up}, by cut {by_cut}");
+            let (mut v, offer) = offered().await;
+            if by_take_up {
+                assert_eq!(v.restart().unwrap(), TakeUp::Goes(Stage::Stored));
+            } else {
+                v.merge().not_taken(offer.merged).unwrap();
+            }
+
+            if by_cut {
+                v.merge().list_cut(&offer.run).unwrap();
+            } else {
+                v.merge().drop_job().unwrap();
+            }
+            assert!(v.step().await.is_some(), "{context}");
+
+            assert_only_the_job_went(&mut v, &offer, &context);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_refusal_of_a_listed_offer_keeps_the_merged_file() {
+    let (mut v, offer) = offered().await;
+    v.swap_in(&offer.run, offer.merged);
+    let temporary = format!("{}.tmp", offer.file);
+    fs::write(v.directory.path().join(temporary), b"part").unwrap();
+
+    v.merge().refused(offer.merged).unwrap();
+
+    assert_only_the_job_went(&mut v, &offer, "refused");
+}
+
+/// Without the field it is not known whether a list names the file.
+#[tokio::test]
+async fn a_job_file_that_does_not_say_whether_it_was_offered_keeps_the_merged_file() {
+    let mut v = Volume::new(six());
+    v.to(Stage::Stored).await;
+    let merged = v.merge().job().unwrap().1;
+    v.stop();
+    let mut job = v.job_file().unwrap();
+    job.as_object_mut().unwrap().remove("offered");
+    let path = v.directory.path().join(JOB_FILE);
+    fs::write(path, serde_json::to_vec(&job).unwrap()).unwrap();
+    v.restart().unwrap();
+
+    v.merge().drop_job().unwrap();
+    assert!(v.step().await.is_some(), "the clear");
+
+    assert_eq!(v.merge().job(), None);
+    assert_eq!(v.files(), BTreeSet::from([merged_file_name(merged)]));
 }

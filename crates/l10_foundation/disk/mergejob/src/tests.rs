@@ -524,7 +524,7 @@ async fn another_list_version_is_logged_refused_and_counted_as_one_drop() {
     pass(MINUTE).await;
     process.stop().await;
     assert_eq!(alarms(capture), ["reason:list_version"]);
-    assert!(world.job_text(one).contains("\"list_version\":5}"));
+    assert!(world.job_text(one).contains("\"list_version\":5,"));
     assert!(world.times(one, Call::Upload).is_empty());
 
     let log = String::from_utf8(lines.0.lock().unwrap().clone()).unwrap();

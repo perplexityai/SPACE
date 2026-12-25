@@ -79,11 +79,11 @@ When the store answers that the volume moved to another holder, the caller calls
 
 `drop_job` is refused also when there is no job, and a detach takes that error as done. The caller records the move before it changes anything else, and calls `moved`.
 
-Nothing here removes the job file, the merged file or a prepared row after a move. The job file and the merged file left on the node are removed by the node's sweep of old volume directories, and a prepared row of an older serving number is removed with the control plane's removal job. Neither is in this crate.
+Nothing here removes the job file, the merged file or a prepared row after a move. The job file and the merged file left on the node are for the planned sweep of old volume directories on the node, and a prepared row of an older serving number is for the planned removal job of the control plane. Neither is in the tree.
 
 An act that was handed out before still runs, and the mark does not reach its helper. A build is handed out only for a job that has offered nothing.
 
-At a seal that the store answers with "moved", the caller calls `moved` and not `refused`, because `refused` before `moved` removes the job file and the merged file.
+At a seal that the store answers with "moved", the caller calls `moved` and not `refused`, because `refused` before `moved` ends the job and removes its file.
 
 The mark is kept in memory only. After a start of the process, the caller tells `take_up` that its record marks the volume. `take_up` then reconciles nothing, changes no file and answers `TakeUp::Moved`, and the object is as after `moved`. `discard` takes the same mark. The job file is still read, so a broken file or the job of another volume is still an error.
 
@@ -95,7 +95,8 @@ The caller calls exactly one of `adopted`, `refused` or `not_taken` for each off
 
 - `not_taken`: the seal did not take the offer, and the caller still holds the volume. The job does not end. It is stored again.
 - `adopted`: the job file goes. The merged file is a layer now and stays.
-- `refused`: the caller no longer holds the volume. Both files go, and the control plane is not called.
+- `refused`: the caller no longer holds the volume. The job file goes, the merged file stays, and the control plane is not called.
+- A seal can have taken an offer although the caller's list does not show it. So the job file records that the layer was offered, and that stays through `not_taken`, `take_up` and `discard`. Such a job, when it is dropped, is cleared as any other and its job file goes, but its merged file stays. A job file without the record reads as offered.
 - A cut of a layer of the run (`list_cut`), `drop_job`, a helper that finds a difference, an upload that finds the file differs from its size or digest, a refused register, or too many failed tries of one step: the job is dropped. A cut that takes no layer of the run keeps the job. A cut or a drop while the layer is offered is an error. So is a drop, or a cut of the run, after the volume moved.
 - `decide` writes a try into the job before it hands out a build, a register or an upload. So a try that ends the whole process counts too, and a stop of the process while such an act is in flight costs one try. A step that succeeds starts the count again. When a step has had all its tries, `decide` drops the job.
 - A dropped job stays until its act in flight has ended. If the register was ever sent, it also stays until the clear gets an answer. The clear has no limit of tries.
@@ -151,7 +152,9 @@ The other answers are `{"version":1,"outcome":"mismatch"}`, `{"version":1,"outco
 
 A failure in steps 5 to 8 removes the temporary file. If only the sync of the directory fails, the file is already under its final name; the answer is `failed` and the next try replaces it.
 
-A repeat does every step again. It removes a temporary file that a killed process left, and its rename replaces a file under the final name. A dropped job removes both files.
+A repeat does every step again. It removes a temporary file that a killed process left, and its rename replaces a file under the final name. A dropped job removes both files, but not the merged file of a job whose layer was offered.
+
+The work of `Helper::build` must end when its future is dropped. A build that goes on after its act is gone could remove or rewrite a merged file that was offered meanwhile.
 
 Not here: the three steps on layer files (plan, build and compare) and the code that starts the process.
 
@@ -171,4 +174,5 @@ Not here: the three steps on layer files (plan, build and compare) and the code 
 - The job hands the size and the digest of the merged file to the upload and checks neither value itself. It checks only that the digest is 64 lower-case hex characters.
 - It does not look at points again after the pick: the control plane refuses a register when it must.
 - It does not decide when to run or how long to wait between tries; `pplx-space-disk-mergejob` does.
+- The merged file of an offered job that is dropped stays on the node. Nothing in this crate removes it. The file that a really refused offer leaves is for the planned node sweep, which removes it only with a proven second copy, or when no list names it and it is never offered again.
 - A discarded job file that could not be read may leave a merged file and a prepared row behind.
