@@ -19,11 +19,11 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, SendError, Sender, channel};
 use std::task::{Context, Poll, Waker};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tokio::task::{JoinSet, LocalSet};
 
-use super::{Flag, Got, LIMIT, all, block_on, channel_handle, got, reporter};
+use super::{ENDED, Flag, Got, LIMIT, all, block_on, channel_handle, got, reporter};
 use crate::io_ring::error::Error;
 use crate::io_ring::uring::{AsyncIoRing, AsyncIoRingBuilder, AsyncIoRingSQE};
 use crate::io_ring::worker::{
@@ -299,6 +299,7 @@ fn a_worker_that_stops_with_an_entry_in_flight_reports_may_be_in_flight() {
     let handle = IoRingHandle {
         worker_id: 9,
         request_tx,
+        limit: std::sync::Arc::new(tokio::sync::Semaphore::new(4096)),
     };
     let (reader, _writer) = pipe().expect("make a pipe");
     let buf = Box::leak(vec![0u8; 8].into_boxed_slice());
@@ -729,6 +730,62 @@ fn a_completion_loop_that_fails_is_the_error_of_the_worker() {
     );
 }
 
+/// A sender has its place in the channel when the completion loop fails, and
+/// sends after that. The worker waits for the request and answers it, while
+/// the handle lives.
+#[test]
+fn a_failed_worker_answers_a_request_sent_while_it_closes() {
+    in_own_process(
+        "a_failed_worker_answers_a_request_sent_while_it_closes",
+        || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("build a runtime");
+            let (handle, request_rx) = channel_handle(8);
+            let (queued_report, queued_rx) = reporter();
+            // SAFETY: a no-op has no address in it.
+            let sent = unsafe { handle.send_io_with(Nop::new().build(), 1u8, queued_report) };
+            assert!(sent.is_ok(), "{sent:?}");
+            let place = handle.request_tx.try_reserve().expect("a place");
+            let uring = AsyncIoRingBuilder::<Entry>::new().build().expect(REFUSED);
+            let worker = IoRingWorker {
+                worker_id: 7,
+                request_rx,
+                uring,
+            };
+            // The loop fails at its first call: the copy of the descriptor.
+            allow_no_new_fd();
+            let (report, rx) = reporter();
+            let tasks = LocalSet::new();
+            let ended = tasks.block_on(&rt, async {
+                let mut run = pin!(worker.run());
+                assert!(
+                    poll_once(run.as_mut()).is_pending(),
+                    "the worker did not wait for the reserved place"
+                );
+                place.send(IoRingRequest::Io {
+                    entry: Nop::new().build(),
+                    tx: Reply::new(2u8, report),
+                });
+                tokio::time::timeout(LIMIT, run).await
+            });
+            assert!(
+                matches!(&ended, Ok(Err(Error::Kernel("dup ring fd", _)))),
+                "{ended:?}"
+            );
+            assert_eq!(all(&rx), [Got::NotQueued(ENDED.to_owned(), 2)]);
+            drop_tasks(&rt, tasks);
+            let queued = all(&queued_rx);
+            assert!(
+                matches!(queued[..], [Got::NotQueued(..) | Got::MayBeInFlight]),
+                "{queued:?}"
+            );
+            assert_eq!(handle.limit.available_permits(), 4096);
+        },
+    );
+}
+
 #[test]
 fn a_ring_that_is_refused_at_the_start_is_an_error() {
     in_own_process("a_ring_that_is_refused_at_the_start_is_an_error", || {
@@ -856,6 +913,43 @@ fn a_read_at_an_offset_fills_the_buffer_that_comes_back() {
     ended_ok(thread);
 }
 
+/// The bytes land at the offset, and not at the start or at the end.
+#[test]
+fn a_write_at_an_offset_lands_at_the_offset() {
+    let dir = tempfile::tempdir().expect("make a directory");
+    let path = dir.path().join("file");
+    std::fs::write(&path, b"abcdef").expect("write the file");
+    let (handle, thread) = worker::<Entry>();
+    let file = File::options().write(true).open(&path);
+    let file = Arc::new(file.expect("open the file"));
+    let (report, rx) = reporter();
+    let sent = handle.write_at(file, b"xy".to_vec(), 3, report);
+    assert!(sent.is_ok(), "{sent:?}");
+    match rx.recv_timeout(LIMIT) {
+        Ok(Got::Done(2, (_, buf))) => assert_eq!(buf, b"xy"),
+        other => panic!("not two bytes written in the limit: {other:?}"),
+    }
+    assert_eq!(std::fs::read(&path).expect("read the file"), b"abcxyf");
+    drop(handle);
+    ended_ok(thread);
+}
+
+/// An entry that is refused for its skip flag is not counted as in flight,
+/// and takes no slot: the next entry gets slot 0 in its first generation.
+#[test]
+fn a_refused_skip_flag_takes_no_slot() {
+    let ring = AsyncIoRingBuilder::<Entry>::new().build().expect(REFUSED);
+    let skip = Nop::new().build().flags(Flags::SKIP_SUCCESS);
+    // SAFETY: a no-op has no address in it.
+    let sent = unsafe { ring.send(skip) };
+    assert!(sent.is_err());
+    assert_eq!(ring.inflight_req(), 0);
+    // SAFETY: a no-op has no address in it.
+    let sent = unsafe { ring.send(Nop::new().build()) };
+    let fut = sent.expect("queue a no-op");
+    assert_eq!(fut.as_user_data(), 1 << 32);
+}
+
 /// The kernel reads the offset `u64::MAX` as "at the position of the file".
 #[test]
 fn an_offset_above_the_largest_is_refused_by_read_at_and_write_at() {
@@ -884,6 +978,63 @@ fn an_offset_above_the_largest_is_refused_by_read_at_and_write_at() {
     let answer = rx.recv_timeout(LIMIT);
     assert!(matches!(answer, Ok(Got::Done(..))), "{answer:?}");
     assert_eq!(std::fs::read(&path).expect("read the file"), b"abcdef");
+    drop(handle);
+    ended_ok(thread);
+}
+
+/// The worker has at most 4096 requests without an end. The next one is
+/// refused with every part, `send_io` waits, and both work again when the
+/// requests have ended.
+#[test]
+fn a_worker_holds_at_most_4096_requests() {
+    let (handle, thread) = worker::<Entry>();
+    let (reader, writer) = pipe().expect("make a pipe");
+    let reader = Arc::new(File::from(OwnedFd::from(reader)));
+    let (done_tx, done_rx) = channel();
+    for _ in 0..4096 {
+        let done_tx = done_tx.clone();
+        let sent = handle.read_at(reader.clone(), vec![0u8; 1], 0, move |completion| {
+            let ended = matches!(completion, Completion::Done { result: 0, .. });
+            let _test_gone = done_tx.send(ended);
+        });
+        assert!(sent.is_ok(), "{sent:?}");
+    }
+    // The channel is empty again, so a refusal is not one of a full channel.
+    let empty = Instant::now();
+    while handle.request_tx.capacity() < 4096 {
+        assert!(
+            empty.elapsed() < LIMIT,
+            "the worker did not take the requests"
+        );
+        std::thread::yield_now();
+    }
+    let (report, _rx) = reporter();
+    let sent = handle.read_at(reader, vec![0u8; 3], 0, report);
+    let back = sent.expect_err("the request over the limit is refused");
+    assert_eq!(format!("{:?}", back.reason), "QueueFull");
+    assert_eq!(back.keep.1.len(), 3);
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("build a runtime");
+    rt.block_on(async {
+        // SAFETY: a no-op has no address in it.
+        let mut waits = pin!(unsafe { handle.send_io(Nop::new().build()) });
+        let early = tokio::time::timeout(Duration::from_millis(200), waits.as_mut()).await;
+        assert!(early.is_err(), "send_io did not wait: {early:?}");
+        drop(writer);
+        let ended = tokio::time::timeout(LIMIT, waits).await;
+        assert!(matches!(ended, Ok(Ok(0))), "{ended:?}");
+    });
+    for _ in 0..4096 {
+        assert_eq!(done_rx.recv_timeout(LIMIT), Ok(true));
+    }
+    let (report, rx) = reporter();
+    // SAFETY: a no-op has no address in it.
+    let sent = unsafe { handle.send_io_with(Nop::new().build(), 1u8, report) };
+    assert!(sent.is_ok(), "{sent:?}");
+    assert_eq!(rx.recv_timeout(LIMIT), Ok(Got::Done(0, 1)));
     drop(handle);
     ended_ok(thread);
 }

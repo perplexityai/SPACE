@@ -85,6 +85,7 @@ fn channel_handle(depth: usize) -> (IoRingHandle, mpsc::Receiver<IoRingRequest<E
     let handle = IoRingHandle {
         worker_id: 7,
         request_tx,
+        limit: std::sync::Arc::new(tokio::sync::Semaphore::new(4096)),
     };
     (handle, request_rx)
 }

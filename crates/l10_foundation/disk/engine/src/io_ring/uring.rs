@@ -3,7 +3,7 @@
 // (https://github.com/kvcache-ai/AgentENV). Copyright (c) 2026 AgentENV. MIT License:
 // see LICENSE-AgentENV.txt in this crate. Modified for SPACE by Perplexity AI.
 
-use io_uring::{IoUring, cqueue, squeue::EntryMarker as SQEMarker};
+use io_uring::{IoUring, cqueue, opcode, squeue::EntryMarker as SQEMarker};
 use std::cell::{Ref, RefCell};
 use std::io;
 use std::marker::PhantomData;
@@ -68,22 +68,67 @@ fn ring_is_borrowed() -> io::Error {
 const SKIP_SUCCESS_REFUSED: &str =
     "IOSQE_CQE_SKIP_SUCCESS is refused: a success of the entry would post no completion";
 
-/// Whether `entry` asks the kernel to post no completion when it succeeds.
-/// The request of such an entry would never end.
-fn posts_no_success_completion<S: AsyncIoRingSQE>(entry: &S) -> bool {
+/// The 4 bytes at offset `4 * N` of the `io_uring_sqe` of `entry`. The
+/// `io-uring` package has no getter for them.
+fn sqe_word<const N: usize, S: AsyncIoRingSQE>(entry: &S) -> [u8; 4] {
+    const { assert!(N < 16, "an io_uring_sqe has 64 bytes") };
     // `S` can only be `squeue::Entry` or `squeue::Entry128`: `AsyncIoRingSQE`
     // needs `EntryMarker` of the `io-uring` package, which is sealed there.
     // Both are `repr(C)`. `Entry` holds only the `io_uring_sqe` of the kernel,
-    // and `Entry128` starts with an `Entry`. That struct is `repr(C)` and
-    // begins with `opcode` and `flags`, one byte each, so `flags` is the byte
-    // at offset 1. The package has no getter for it.
-    let start = std::ptr::from_ref(entry).cast::<u8>();
-    // SAFETY: an entry has at least 64 bytes, so offset 1 is inside `entry`.
-    let second = unsafe { start.add(1) };
-    // SAFETY: `second` points at the initialized `flags` byte of `entry`,
-    // which is borrowed for this call.
-    let flags = unsafe { *second };
+    // and `Entry128` starts with an `Entry`.
+    let start = std::ptr::from_ref(entry).cast::<[u8; 4]>();
+    // SAFETY: an entry has at least 64 bytes and `N` is below 16, so the
+    // word is inside `entry`.
+    let word = unsafe { start.add(N) };
+    // SAFETY: `word` points at 4 initialized bytes of `entry`, which is
+    // borrowed for this call, and an array of bytes needs no alignment.
+    unsafe { word.read() }
+}
+
+/// Whether `entry` asks the kernel to post no completion when it succeeds.
+/// The request of such an entry would never end.
+fn posts_no_success_completion<S: AsyncIoRingSQE>(entry: &S) -> bool {
+    // `io_uring_sqe` begins with `opcode` and `flags`, one byte each.
+    let [_opcode, flags, ..] = sqe_word::<0, S>(entry);
     flags & io_uring::squeue::Flags::SKIP_SUCCESS.bits() != 0
+}
+
+/// `SPLICE_F_FD_IN_FIXED`: the input of a splice or tee is a slot.
+const SPLICE_FD_IN_FIXED: u32 = 1 << 31;
+
+/// `IORING_ASYNC_CANCEL_FD_FIXED`: a cancel names its file by a slot.
+const CANCEL_FD_FIXED: u32 = 1 << 3;
+
+/// The slots of the ring's file table whose files `entry` uses: the one in
+/// `fd` (`IOSQE_FIXED_FILE`, or a cancel by slot), and the input of a splice
+/// or tee.
+fn named_files<S: AsyncIoRingSQE>(entry: &S) -> [Option<u32>; 2] {
+    // The words of `io_uring_sqe`: 1 is `fd`, 7 the flags of the operation,
+    // 11 `splice_fd_in`.
+    let [code, flags, ..] = sqe_word::<0, S>(entry);
+    let op_flags = u32::from_ne_bytes(sqe_word::<7, S>(entry));
+    let fixed = flags & io_uring::squeue::Flags::FIXED_FILE.bits() != 0;
+    let cancel = code == opcode::AsyncCancel::CODE && op_flags & CANCEL_FD_FIXED != 0;
+    let splice = code == opcode::Splice::CODE || code == opcode::Tee::CODE;
+    let fd = (fixed || cancel).then(|| u32::from_ne_bytes(sqe_word::<1, S>(entry)));
+    let input = (splice && op_flags & SPLICE_FD_IN_FIXED != 0)
+        .then(|| u32::from_ne_bytes(sqe_word::<11, S>(entry)));
+    [fd, input]
+}
+
+const FILE_IN_USE: &str = "a request in flight names the file with id";
+
+/// `IORING_ENTER_GETEVENTS`.
+const ENTER_GETEVENTS: u32 = 1;
+
+/// Enters the kernel to take no entry and to wait for nothing. The kernel
+/// then moves the completions that did not fit into the completion queue, as
+/// far as there is room.
+fn flush_overflow<S: AsyncIoRingSQE>(ring: &IoUring<S>) -> io::Result<usize> {
+    let submitter = ring.submitter();
+    // SAFETY: the call submits nothing and passes no argument, so the kernel
+    // reads and writes no memory of this process but the ring's mappings.
+    unsafe { submitter.enter::<libc::sigset_t>(0, 0, ENTER_GETEVENTS, None) }
 }
 
 /// Calls `call` until its error is not EINTR.
@@ -381,8 +426,17 @@ impl<S: AsyncIoRingSQE> AsyncIoRing<S> {
                 let Ok(mut ring) = self.ring.try_borrow_mut() else {
                     return false;
                 };
-                let mut completion = ring.completion();
-                completion.next()
+                let mut next = ring.completion().next();
+                // What did not fit into the completion queue stays in the
+                // kernel until the ring is entered. A caller that only waits
+                // enters it no more, so it is done here.
+                if next.is_none() && ring.submission().cq_overflow() {
+                    match retry_on_eintr(|| flush_overflow(&ring)) {
+                        Ok(_) => next = ring.completion().next(),
+                        Err(err) => tracing::error!(?err, "the overflow flush failed"),
+                    }
+                }
+                next
             };
             let Some(cqe) = cqe else {
                 return true;
@@ -609,6 +663,19 @@ impl<S: AsyncIoRingSQE> AsyncIoRing<S> {
     /// Caller should not pass any user data in the entry. It will be overwritten
     /// by this function.
     ///
+    /// A slot of the file table that the entry uses (`IOSQE_FIXED_FILE`, the
+    /// fixed input of a splice or tee, a cancel by slot) stays bound until
+    /// the request ends:
+    /// [register_fd](Self::register_fd) and
+    /// [unregister_fd_sync](Self::unregister_fd_sync) refuse its index, also
+    /// after the future was dropped. Not held: a slot that an entry itself
+    /// changes (a files update, an open, accept, socket or close into a
+    /// slot), the slot whose file a message to another ring sends, and what
+    /// is changed through the submitter of a [borrow](Self::borrow). A
+    /// registered buffer needs no such hold: fixed I/O checks its address
+    /// against the buffer that is then in the slot, so it reaches the same
+    /// memory or fails.
+    ///
     /// `Err`: the entry was not queued, and no completion will come for it.
     /// The kind is `ResourceBusy` while a caller holds a
     /// [borrow](Self::borrow) of the ring. It is `InvalidInput` for an entry
@@ -634,9 +701,13 @@ impl<S: AsyncIoRingSQE> AsyncIoRing<S> {
             let refused = io::Error::new(io::ErrorKind::InvalidInput, SKIP_SUCCESS_REFUSED);
             return Err(refused);
         }
+        let files = named_files(&entry);
         let Some(fut) = self.prepare_fut() else {
             return Err(io::Error::other("no user data is left for a new entry"));
         };
+        let mut store = self.future_data_store.borrow_mut();
+        store.name_files(fut.as_user_data(), files);
+        drop(store);
         let entry = entry.user_data(fut.as_user_data());
         // SAFETY: the contract of this function is the one of `send_entry_`.
         let sent = unsafe { self.send_entry_(&entry) };
@@ -651,6 +722,14 @@ impl<S: AsyncIoRingSQE> AsyncIoRing<S> {
         Ok(fut)
     }
 
+    /// Refuses the index of a slot that a request in flight names.
+    fn file_is_free(&self, idx: u32) -> Result<(), Error> {
+        if self.future_data_store.borrow().names_file(idx) {
+            return Err(Error::IndexInUse(FILE_IN_USE, idx));
+        }
+        Ok(())
+    }
+
     /// Register a fd into the ring at runtime, returned the correspdoning index.
     ///
     /// You should set [nr_sparse_file](AsyncIoRingBuilder::nr_sparse_file) when build io uring.
@@ -660,6 +739,10 @@ impl<S: AsyncIoRingSQE> AsyncIoRing<S> {
     /// both, so a raw number could give an index with no file behind it. The
     /// ring keeps a reference of its own to the file: the caller may close the
     /// fd after the call.
+    ///
+    /// [Error::IndexInUse]: a request that [send](Self::send) queued names
+    /// the slot that this call would fill. It can succeed after that request
+    /// has ended.
     ///
     /// # Panics
     ///
@@ -674,16 +757,23 @@ impl<S: AsyncIoRingSQE> AsyncIoRing<S> {
         R: AsFd,
     {
         let raw = fd.as_fd().as_raw_fd();
-        self.inner.files.register(|idx| {
-            let ring = self.ring.borrow();
-            let updated = ring.submitter().register_files_update(idx, &[raw]);
-            updated.map(drop)
-        })
+        self.inner.files.register_if(
+            |idx| self.file_is_free(idx),
+            |idx| {
+                let ring = self.ring.borrow();
+                let updated = ring.submitter().register_files_update(idx, &[raw]);
+                updated.map(drop)
+            },
+        )
     }
 
     /// Unregister a single fd registered by [register_fd][Self::register_fd].
     ///
     /// The arguments is the index returned by [register_fd][Self::register_fd].
+    ///
+    /// [Error::IndexInUse]: a request that [send](Self::send) queued still
+    /// names the slot. The index stays in use: call again after that request
+    /// has ended.
     ///
     /// # Panics
     ///
@@ -691,6 +781,7 @@ impl<S: AsyncIoRingSQE> AsyncIoRing<S> {
     /// call. The index stays in use. A call that the index table refuses does
     /// not get there, and does not panic.
     pub fn unregister_fd_sync(&self, idx: u32) -> Result<(), Error> {
+        self.file_is_free(idx)?;
         self.inner.files.unregister(idx, || {
             let ring = self.ring.borrow();
             ring.submitter().register_files_update(idx, &[-1]).map(drop)

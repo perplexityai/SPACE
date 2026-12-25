@@ -5,11 +5,13 @@
 //! No runtime of these tests submits for them. A test calls `submit_queued`
 //! where a thread of a caller would call it before it sleeps.
 
-use io_uring::opcode::{AsyncCancel, Nop, PollAdd, Read};
+use io_uring::opcode::{
+    AsyncCancel, AsyncCancel2, Nop, PollAdd, Read, Splice, Tee, Write as WriteEntry,
+};
 use io_uring::squeue::{Entry, Entry128};
-use io_uring::types::Fd;
+use io_uring::types::{CancelBuilder, Fd, Fixed};
 use std::cell::RefCell;
-use std::io::{ErrorKind, Write, pipe};
+use std::io::{ErrorKind, Read as _, Write, pipe};
 use std::os::fd::{AsRawFd, RawFd};
 use std::pin::{Pin, pin};
 use std::rc::Rc;
@@ -451,5 +453,109 @@ fn a_submit_of_the_queue_that_is_interrupted_is_tried_again() {
         });
         assert_eq!((submitted.ok(), calls), (Some(1), 2));
         assert_eq!(fut.await, 0);
+    });
+}
+
+/// Says if the call was refused because a request names the index. The error
+/// is read as text, so this also builds where no such error exists.
+fn in_use<T: std::fmt::Debug>(called: &Result<T, Error>) -> bool {
+    format!("{called:?}").starts_with("Err(IndexInUse(")
+}
+
+/// A queued write names a slot. Until it has ended the slot is not emptied
+/// and gets no other file, also when its future was dropped.
+#[test]
+fn an_index_that_a_queued_write_names_keeps_its_file() {
+    let (mut first, first_writer) = pipe().expect("make a pipe");
+    let (_second, second_writer) = pipe().expect("make a pipe");
+    let builder = sized::<Entry>(8, 16).nr_sparse_file(4);
+    on_ring(builder, |ring| async move {
+        let slot = ring.register_fd(&first_writer).expect("register a pipe");
+        let byte: &'static [u8] = b"x";
+        let write = WriteEntry::new(Fixed(slot), byte.as_ptr(), 1).build();
+        // SAFETY: the entry names a static byte.
+        let written = unsafe { ring.send(write.clone()) };
+        let written = written.expect("queue a write");
+        // SAFETY: as above.
+        let dropped = unsafe { ring.send(write) };
+        drop(dropped.expect("queue a write"));
+
+        let emptied = ring.unregister_fd_sync(slot);
+        assert!(in_use(&emptied), "{emptied:?}");
+        let other = ring.register_fd(&second_writer).expect("register a pipe");
+        assert_ne!(other, slot);
+
+        submit(&ring);
+        assert_eq!(written.await, 1);
+        until(&ring, |ring| ring.inflight_req() == 0).await;
+        ring.unregister_fd_sync(slot).expect("no request names it");
+        let mut got = [0; 2];
+        first.read_exact(&mut got).expect("read both bytes");
+        assert_eq!(&got, b"xx");
+    });
+}
+
+/// A queued read names a slot with no file. No file is put there before the
+/// read has ended.
+#[test]
+fn an_empty_index_that_a_queued_read_names_is_not_filled() {
+    let (reader, _writer) = pipe().expect("make a pipe");
+    let builder = sized::<Entry>(8, 16).nr_sparse_file(4);
+    on_ring(builder, |ring| async move {
+        let buf = Box::leak(Box::new([0u8; 1]));
+        let read = Read::new(Fixed(0), buf.as_mut_ptr(), 1).build();
+        // SAFETY: the entry names a leaked byte.
+        let sent = unsafe { ring.send(read) };
+        let sent = sent.expect("queue a read");
+
+        let filled = ring.register_fd(&reader);
+        assert!(in_use(&filled), "{filled:?}");
+
+        submit(&ring);
+        assert_eq!(sent.await, -libc::EBADF);
+        assert_eq!(ring.register_fd(&reader).expect("register a pipe"), 0);
+    });
+}
+
+/// The input of a splice and of a tee, and a cancel by slot, name a slot in
+/// other places than the `fd` of a fixed entry.
+#[test]
+fn splice_tee_and_cancel_hold_the_index_that_they_name() {
+    let (reader, mut writer) = pipe().expect("make a pipe");
+    let (_out_reader, out) = pipe().expect("make a pipe");
+    writer.write_all(b"ab").expect("fill the pipe");
+    let builder = sized::<Entry>(8, 16).nr_sparse_file(4);
+    on_ring(builder, |ring| async move {
+        let slot = ring.register_fd(&reader).expect("register a pipe");
+        let out = Fd(out.as_raw_fd());
+        let entries = [
+            Splice::new(Fixed(slot), -1, out, -1, 1).build(),
+            Tee::new(Fixed(slot), out, 1).build(),
+            AsyncCancel2::new(CancelBuilder::fd(Fixed(slot))).build(),
+        ];
+        for entry in entries {
+            // SAFETY: none of the three entries has an address in it, and
+            // `out` stays open until each has ended.
+            let sent = unsafe { ring.send(entry) };
+            let sent = sent.expect("queue an entry");
+            let emptied = ring.unregister_fd_sync(slot);
+            assert!(in_use(&emptied), "{emptied:?}");
+            submit(&ring);
+            sent.await;
+        }
+        ring.unregister_fd_sync(slot).expect("no request names it");
+    });
+}
+
+/// More completions than the completion queue holds, and then nothing more is
+/// sent: each future still gets its value.
+#[test]
+fn a_caller_that_only_waits_gets_what_did_not_fit_in_the_queue() {
+    on_ring(sized::<Entry>(8, 16), |ring| async move {
+        let sent: Vec<RingFuture> = (0..24).map(|_| nop(&ring)).collect();
+        submit(&ring);
+        for fut in sent {
+            assert_eq!(fut.await, 0);
+        }
     });
 }

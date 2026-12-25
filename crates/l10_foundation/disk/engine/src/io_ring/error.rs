@@ -17,6 +17,9 @@ pub enum Error {
     /// The index is not in use. Nothing was changed.
     #[error("{0} {1}")]
     UnusedIndex(&'static str, u32),
+    /// A request in flight names the slot of this index. Nothing was changed.
+    #[error("{0} {1}")]
+    IndexInUse(&'static str, u32),
     /// The kernel refused the call that the text names.
     #[error("{0}")]
     Kernel(&'static str, #[source] io::Error),

@@ -23,6 +23,8 @@ struct RingFutureData {
     /// kernel delivered the CQE. `complete` will discard the late result
     /// and reclaim the slot.
     cancelled: bool,
+    /// The slots of the ring's file table that the entry names.
+    files: [Option<u32>; 2],
 }
 
 /// One place of the table. `data` is `None` while no request owns the slot.
@@ -80,9 +82,28 @@ impl FutureStore {
             waker: None,
             result: None,
             cancelled: false,
+            files: [None; 2],
         });
         self.in_flight = self.in_flight.saturating_add(1);
         Some((u64::from(slot.generation) << INDEX_BITS) | u64::from(index))
+    }
+
+    /// Records the slots of the ring's file table that the entry of a new
+    /// request names.
+    pub(crate) fn name_files(&mut self, user_data: u64, files: [Option<u32>; 2]) {
+        let found = Self::find(&mut self.slots, user_data);
+        if let Some(data) = found.and_then(|(_, slot)| slot.data.as_mut()) {
+            data.files = files;
+        }
+    }
+
+    /// Says if a request whose completion has not been taken names the slot
+    /// `idx` of the file table. It also does so after its future was dropped.
+    pub(crate) fn names_file(&self, idx: u32) -> bool {
+        self.slots.iter().any(|slot| {
+            let data = slot.data.as_ref();
+            data.is_some_and(|data| data.result.is_none() && data.files.contains(&Some(idx)))
+        })
     }
 
     /// Frees the slot of a request whose entry was not queued: no completion

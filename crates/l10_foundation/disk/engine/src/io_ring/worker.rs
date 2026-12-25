@@ -23,7 +23,7 @@ use std::thread::{JoinHandle, LocalKey};
 use std::time::Duration;
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc::error::TrySendError;
-use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio::task::{JoinSet, LocalSet};
 
 use crate::io_ring::error::Error;
@@ -31,6 +31,11 @@ use crate::io_ring::uring::{AsyncIoRing, AsyncIoRingBuilder, AsyncIoRingSQE};
 
 /// The number of requests that can wait in the channel of one worker.
 const QUEUE_DEPTH: usize = 4096;
+
+/// The number of requests of one worker that can be without an end: the ones
+/// in its channel and the ones in flight. It is the size of the completion
+/// queue of its ring.
+const MAX_REQUESTS: usize = 4096;
 
 const WORKER_ENDED: &str = "the io ring worker has ended";
 
@@ -163,8 +168,8 @@ impl<S, K, F> fmt::Debug for NotSent<S, K, F> {
 pub enum NotSentReason {
     /// The worker thread has ended.
     WorkerEnded,
-    /// As many requests as the channel holds wait for the worker. A later
-    /// call can succeed.
+    /// The worker has 4096 requests that have not ended, or its channel is
+    /// full. A later call can succeed.
     QueueFull,
     /// The offset given to [read_at](IoRingHandle::read_at) or
     /// [write_at](IoRingHandle::write_at) is above `i64::MAX`.
@@ -189,6 +194,8 @@ struct Reply {
     call: Option<Box<dyn FnOnce(Outcome) + Send>>,
     /// The entry is in the submission queue of the ring, or the kernel has it.
     in_flight: bool,
+    /// The place of the request under the limit of its worker.
+    counted: Option<OwnedSemaphorePermit>,
 }
 
 impl Reply {
@@ -213,6 +220,7 @@ impl Reply {
         Self {
             call: Some(Box::new(call)),
             in_flight: false,
+            counted: None,
         }
     }
 
@@ -235,6 +243,8 @@ impl Reply {
         let Some(call) = self.call.take() else {
             return;
         };
+        // Before the call: the closure can send the next request.
+        drop(self.counted.take());
         call(outcome);
     }
 }
@@ -283,6 +293,8 @@ struct IoRingWorker<S: AsyncIoRingSQE> {
 pub struct IoRingHandle<S: AsyncIoRingSQE = io_uring::squeue::Entry> {
     pub worker_id: usize,
     request_tx: mpsc::Sender<IoRingRequest<S>>,
+    /// [MAX_REQUESTS] places, shared by the clones of the handle.
+    limit: Arc<Semaphore>,
 }
 
 impl<S: AsyncIoRingSQE> Clone for IoRingHandle<S> {
@@ -290,6 +302,7 @@ impl<S: AsyncIoRingSQE> Clone for IoRingHandle<S> {
         Self {
             worker_id: self.worker_id,
             request_tx: self.request_tx.clone(),
+            limit: self.limit.clone(),
         }
     }
 }
@@ -333,6 +346,7 @@ pub fn spawn_io_ring_worker<S: AsyncIoRingSQE>(
         let handle = IoRingHandle {
             worker_id,
             request_tx,
+            limit: Arc::new(Semaphore::new(MAX_REQUESTS)),
         };
         return Ok((handle, thread));
     }
@@ -480,6 +494,17 @@ impl<S: AsyncIoRingSQE> IoRingWorker<S> {
                 }
             }
         };
+        if ended.is_err() {
+            // Each request in the channel is answered here, on this thread,
+            // also one whose place was taken before the close and that is
+            // sent after it: `recv` waits for it. No sender holds its place
+            // over a wait, so this ends.
+            self.request_rx.close();
+            while let Some(request) = self.request_rx.recv().await {
+                // The drop answers "not queued".
+                drop(request);
+            }
+        }
         // The closure holds the ring.
         drop(AFTER_SUBMIT.take());
         ended
@@ -489,7 +514,8 @@ impl<S: AsyncIoRingSQE> IoRingWorker<S> {
 impl<S: AsyncIoRingSQE> IoRingHandle<S> {
     /// Sends `entry` to the worker and waits for its result: the result
     /// field of the completion, as the kernel gave it. Nothing is sent
-    /// before the first poll. The future waits while the channel is full.
+    /// before the first poll. The future waits while the worker has 4096
+    /// requests that have not ended.
     ///
     /// While the kernel refuses every submit, this future does not resolve.
     /// A caller with a time limit uses
@@ -514,14 +540,19 @@ impl<S: AsyncIoRingSQE> IoRingHandle<S> {
     /// Do not change the flags of the file either: `O_APPEND`, set later,
     /// sends a write to the end of the file, with `Ok`.
     pub async unsafe fn send_io(&self, entry: S) -> Result<i32, SendIoError> {
+        // The semaphore is never closed, so this cannot fail.
+        let Ok(counted) = self.limit.clone().acquire_owned().await else {
+            return Err(SendIoError::NotQueued(io::Error::other(WORKER_ENDED)));
+        };
         let Ok(permit) = self.request_tx.reserve().await else {
             return Err(SendIoError::NotQueued(io::Error::other(WORKER_ENDED)));
         };
         let (result_tx, result_rx) = oneshot::channel();
-        let tx = Reply::new((), move |completion| {
+        let mut tx = Reply::new((), move |completion| {
             // The receiver is gone when the future of `send_io` was dropped.
             let _receiver_gone = result_tx.send(completion);
         });
+        tx.counted = Some(counted);
         permit.send(IoRingRequest::Io { entry, tx });
         match result_rx.await {
             Ok(Completion::Done { result, keep: () }) => Ok(result),
@@ -548,10 +579,13 @@ impl<S: AsyncIoRingSQE> IoRingHandle<S> {
     ///
     /// `on_completion` must return fast and must not block: every other
     /// completion of the worker waits behind it. It can send the next entry.
-    /// One case runs it on another thread: the worker thread has ended, and
-    /// the request was still in the channel. Then it gets
-    /// [Completion::NotQueued] on the thread that drops the channel, with no
-    /// runtime. A panic of the closure is caught and logged there.
+    /// It runs on the worker thread, also for a request that is in the
+    /// channel when the completion loop of the worker fails: it then gets
+    /// [Completion::NotQueued]. A panic of the closure is caught and logged.
+    /// One case can run it elsewhere: the worker thread unwinds from a panic
+    /// of its own loop while this call is between its place in the channel
+    /// and its send. The closure then runs when the last handle is dropped,
+    /// on the thread that drops it, with no runtime.
     ///
     /// # Safety
     ///
@@ -580,13 +614,21 @@ impl<S: AsyncIoRingSQE> IoRingHandle<S> {
         K: Send + 'static,
         F: FnOnce(Completion<K>) + Send + 'static,
     {
-        let permit = match self.request_tx.try_reserve() {
-            Ok(permit) => permit,
-            Err(err) => {
-                let reason = match err {
-                    TrySendError::Full(()) => NotSentReason::QueueFull,
-                    TrySendError::Closed(()) => NotSentReason::WorkerEnded,
-                };
+        // The place under the limit comes first, as in `send_io`: so the
+        // channel, as long as the limit, has room for each request that has
+        // one, and no sender waits for room in it.
+        let reserved = match self.limit.clone().try_acquire_owned() {
+            Ok(counted) => match self.request_tx.try_reserve() {
+                Ok(permit) => Ok((permit, counted)),
+                Err(TrySendError::Full(())) => Err(NotSentReason::QueueFull),
+                Err(TrySendError::Closed(())) => Err(NotSentReason::WorkerEnded),
+            },
+            Err(_) if self.request_tx.is_closed() => Err(NotSentReason::WorkerEnded),
+            Err(_) => Err(NotSentReason::QueueFull),
+        };
+        let (permit, counted) = match reserved {
+            Ok(reserved) => reserved,
+            Err(reason) => {
                 return Err(NotSent {
                     reason,
                     entry,
@@ -595,7 +637,8 @@ impl<S: AsyncIoRingSQE> IoRingHandle<S> {
                 });
             }
         };
-        let tx = Reply::new(keep, on_completion);
+        let mut tx = Reply::new(keep, on_completion);
+        tx.counted = Some(counted);
         permit.send(IoRingRequest::Io { entry, tx });
         Ok(())
     }
