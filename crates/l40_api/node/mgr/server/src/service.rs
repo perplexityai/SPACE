@@ -938,6 +938,7 @@ mod tests;
 pub(crate) mod trusted_paths;
 mod usage;
 pub(crate) mod validation;
+mod volume_empty;
 mod volume_points;
 mod volume_seal;
 
