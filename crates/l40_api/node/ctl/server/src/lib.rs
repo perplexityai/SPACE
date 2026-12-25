@@ -2046,6 +2046,7 @@ impl NodeCtlWorker {
                     reconciliations: Vec::new(),
                     sync_overrides: Vec::new(),
                     reads_twin_metadata,
+                    serves_s3_volumes: None,
                 };
             }
         };
@@ -2059,6 +2060,7 @@ impl NodeCtlWorker {
                     reconciliations: Vec::new(),
                     sync_overrides: Vec::new(),
                     reads_twin_metadata,
+                    serves_s3_volumes: None,
                 };
             }
         };
@@ -2068,6 +2070,7 @@ impl NodeCtlWorker {
             reconciliations,
             sync_overrides,
             reads_twin_metadata,
+            serves_s3_volumes: None,
         }
     }
 
