@@ -1,7 +1,7 @@
 use std::fs::TryLockError;
 use std::io;
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::*;
 use crate::file::lock::{BEFORE_LOCK_WAITS, LOCK_ATTEMPTS, in_attempts};
@@ -35,6 +35,16 @@ fn is_locked(file: &File) -> bool {
 
 fn is_other_lock(error: &DriveError) -> bool {
     matches!(error, DriveError::Io(error) if error.kind() == io::ErrorKind::InvalidInput)
+}
+
+fn is_timed_out(error: &DriveError) -> bool {
+    matches!(error, DriveError::Io(error) if error.kind() == io::ErrorKind::TimedOut)
+}
+
+/// `lock_until` with a deadline that only a lock which is never free
+/// reaches.
+fn lock_until_far(drive: &FileDrive) -> Result<DriveLock, DriveError> {
+    drive.lock_until(Instant::now() + START_BOUND)
 }
 
 #[test]
@@ -204,19 +214,20 @@ fn a_lock_is_held_until_it_is_dropped_and_holds_one_drive_only() {
     assert!(!is_held(&host));
 }
 
-/// Holds the drive's lock, starts a second lock and, once that one has
-/// opened the kept directory and the lock file and waits, runs `change`
-/// and lets the first go. Gives the answer of the lock that waited, and a
-/// descriptor of the lock file of before the change. The second lock is
-/// taken on another thread and comes back over a channel: a held lock can
-/// go to another thread.
+/// Holds the drive's lock, starts a second lock with `take` and, once
+/// that one has opened the kept directory and the lock file and waits,
+/// runs `change` and lets the first go. Gives the answer of the lock that
+/// waited, and a descriptor of the lock file of before the change. The
+/// second lock is taken on another thread and comes back over a channel:
+/// a held lock can go to another thread.
 ///
 /// The second lock says that the two are open from inside `lock`, at the
 /// step that only a test build has, right before it asks for the lock. So
 /// it holds what was at the two paths before `change`, whenever its
 /// thread runs: only its look after the wait can tell what `change` did.
-fn answer_of_a_lock_that_waited_through(
+fn answer_of_a_call_that_waited_through(
     host: &Host,
+    take: impl FnOnce(&FileDrive) -> Result<DriveLock, DriveError> + Send,
     change: impl FnOnce(),
 ) -> (Result<DriveLock, DriveError>, File) {
     let first = host.lock();
@@ -226,7 +237,7 @@ fn answer_of_a_lock_that_waited_through(
     std::thread::scope(|scope| {
         scope.spawn(|| {
             BEFORE_LOCK_WAITS.set(Some(Box::new(move || opened.send(()).unwrap())));
-            taken.send(host.drive().lock()).unwrap();
+            taken.send(take(&host.drive())).unwrap();
         });
         if opens.recv_timeout(START_BOUND).is_err() {
             // The second lock waits for the first, and the scope waits for
@@ -253,6 +264,13 @@ fn answer_of_a_lock_that_waited_through(
         drop(first);
         (wait.recv().unwrap(), before)
     })
+}
+
+fn answer_of_a_lock_that_waited_through(
+    host: &Host,
+    change: impl FnOnce(),
+) -> (Result<DriveLock, DriveError>, File) {
+    answer_of_a_call_that_waited_through(host, FileDrive::lock, change)
 }
 
 fn lock_that_waited_through(host: &Host, change: impl FnOnce()) -> (DriveLock, File) {
@@ -371,6 +389,150 @@ fn lock_gives_up_after_a_fixed_count_of_attempts_with_an_error_of_its_own() {
     assert_eq!(attempts, 1);
 }
 
+/// Holds the drive's lock and asks for it on another thread with
+/// `lock_until`, with a deadline `wait` after the request. Runs `then`
+/// with the answer and the time the call took, while the first lock is
+/// held still.
+fn with_a_lock_until_that_met_a_held_lock(
+    host: &Host,
+    wait: Duration,
+    then: impl FnOnce(Result<DriveLock, DriveError>, Duration),
+) {
+    let first = host.lock();
+    let (answered, answers) = mpsc::channel();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let start = Instant::now();
+            let answer = host.drive().lock_until(start + wait);
+            answered.send((answer, start.elapsed())).unwrap();
+        });
+        let Ok((answer, took)) = answers.recv_timeout(wait + START_BOUND) else {
+            // The call waits for the first lock, and the scope waits for
+            // the call: the first goes before the test fails.
+            drop(first);
+            panic!("lock_until was not back {START_BOUND:?} after its deadline");
+        };
+        then(answer, took);
+        drop(first);
+    });
+}
+
+/// The wait of `lock_until` has an end, the deadline, and the call is not
+/// back before it: a caller with 30 seconds gets all of them.
+#[test]
+fn lock_until_gives_up_at_its_deadline_and_not_before_while_another_holds_the_lock() {
+    let host = Host::empty();
+    let before = host.listing();
+    let wait = Duration::from_millis(300);
+    with_a_lock_until_that_met_a_held_lock(&host, wait, |answer, took| {
+        let error = answer.expect_err("a lock was given while another held it");
+        assert!(is_timed_out(&error), "{error:?}");
+        assert!(took >= wait, "gave up after {took:?}, before its deadline");
+        assert!(is_held(&host), "the first lock was let go");
+    });
+    assert!(!is_held(&host), "the call that gave up holds the lock");
+    assert_eq!(host.listing(), before, "the host changed");
+}
+
+/// A deadline that is past at the call leaves one request: a free lock is
+/// taken, and a held one is not waited for.
+#[test]
+fn lock_until_asks_once_when_its_deadline_is_past() {
+    let host = Host::empty();
+    let past = Instant::now();
+    let lock = host
+        .drive()
+        .lock_until(past)
+        .expect("a free lock was not taken");
+    assert!(is_held(&host));
+    drop(lock);
+    assert!(!is_held(&host));
+
+    with_a_lock_until_that_met_a_held_lock(&host, Duration::ZERO, |answer, _| {
+        let error = answer.expect_err("a lock was given while another held it");
+        assert!(is_timed_out(&error), "{error:?}");
+    });
+}
+
+/// A lock that is let go before the deadline is taken: the call asks
+/// again while it waits.
+#[test]
+fn lock_until_waits_for_the_first_lock_and_takes_it_when_it_is_let_go_in_time() {
+    let host = Host::empty();
+    let (answer, _) = answer_of_a_call_that_waited_through(&host, lock_until_far, || {});
+    let second = answer.expect("the lock that was let go was not taken");
+    assert!(is_held(&host));
+    drop(second);
+    assert!(!is_held(&host));
+}
+
+/// What `lock_until` makes and gives is what `lock` makes and gives: the
+/// place of the lock, and a lock that `create` takes as the drive's.
+#[test]
+fn lock_until_makes_the_place_that_lock_makes_and_gives_the_drives_lock() {
+    let host = Host::bare();
+    let mut lock = lock_until_far(&host.drive()).expect("no lock on a root with no drive");
+    assert_eq!(names_in(&host.root), [KEPT_DIRECTORY_NAME]);
+    assert_eq!(names_in(&kept_directories(&host)), [DIRECTORY]);
+    assert_eq!(names_in(&host.kept()), [LOCK_FILE_NAME]);
+    assert_eq!(lock.kept_path(), host.kept());
+    assert!(is_held(&host));
+
+    let made = host.drive().create(&mut lock, size());
+    assert!(made.is_ok(), "create refused this lock: {made:?}");
+    drop(lock);
+    assert!(!is_held(&host));
+}
+
+/// The failures of `lock` are those of `lock_until`, with nothing made.
+#[test]
+fn lock_until_fails_as_lock_does_and_makes_nothing() {
+    let host = Host::bare();
+    fs::remove_dir(&host.root).unwrap();
+    let before = host.listing();
+    let error = lock_until_far(&host.drive()).expect_err("a lock with no root");
+    assert!(is_missing(&error), "{error:?}");
+    assert_eq!(host.listing(), before);
+
+    let mut host = Host::bare();
+    host.link_root();
+    let before = host.listing();
+    let error = lock_until_far(&host.drive()).expect_err("a lock through a link at the root");
+    assert!(is_unsafe(&error), "{error:?}");
+    assert_eq!(host.listing(), before, "the host changed");
+}
+
+/// The look after the wait is the same with a deadline: the host removes
+/// the lock file while the call waits, and the lock it gives is on the
+/// file that the call makes at the path.
+#[test]
+fn a_lock_until_that_waited_is_at_the_path_when_the_lock_file_was_removed() {
+    let host = Host::empty();
+    let (answer, before) = answer_of_a_call_that_waited_through(&host, lock_until_far, || {
+        fs::remove_file(lock_file(&host)).unwrap()
+    });
+    let second = answer.expect("no lock was given at the path");
+    assert_lock_is_at_the_path(&host, &second);
+    assert!(!is_locked(&before), "the lock file that went away is held");
+}
+
+/// No lock is given through a link that the host put at the path of the
+/// kept directory while the call waited.
+#[test]
+fn a_lock_until_that_waited_is_not_given_through_a_link_at_the_path_of_the_kept_directory() {
+    let host = Host::empty();
+    let moved = host.outside("moved-kept");
+    let (answer, before) = answer_of_a_call_that_waited_through(&host, lock_until_far, || {
+        fs::rename(host.kept(), &moved).unwrap();
+        symlink(&moved, host.kept()).unwrap();
+    });
+    let Err(error) = answer else {
+        panic!("a lock was given through the link");
+    };
+    assert!(is_unsafe(&error), "{error:?}");
+    assert!(!is_locked(&before), "the lock file behind the link is held");
+}
+
 /// The flags of each descriptor that this process has open on `file`.
 #[cfg(target_os = "linux")]
 fn flags_of_descriptors_on(file: &fs::Metadata) -> Vec<i32> {
@@ -403,6 +565,26 @@ fn a_held_lock_is_one_descriptor_that_a_started_program_does_not_get() {
     assert_eq!(flags.len(), 1, "{flags:?}");
     assert_ne!(flags[0] & nix::fcntl::OFlag::O_CLOEXEC.bits(), 0);
     drop(lock);
+    assert_eq!(flags_of_descriptors_on(&file), [0; 0]);
+}
+
+/// A call that gave up has closed the lock file: nothing of it is left
+/// that could hold the lock later.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_lock_until_that_gave_up_keeps_no_descriptor_of_the_lock_file() {
+    let host = Host::empty();
+    let file = fs::metadata(lock_file(&host)).unwrap();
+    with_a_lock_until_that_met_a_held_lock(&host, Duration::from_millis(50), |answer, _| {
+        let error = answer.expect_err("a lock was given while another held it");
+        assert!(is_timed_out(&error), "{error:?}");
+        let flags = flags_of_descriptors_on(&file);
+        assert_eq!(
+            flags.len(),
+            1,
+            "descriptors beside the first lock's: {flags:?}"
+        );
+    });
     assert_eq!(flags_of_descriptors_on(&file), [0; 0]);
 }
 
