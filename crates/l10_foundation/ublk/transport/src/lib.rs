@@ -1,6 +1,6 @@
 //! Pieces of a ublk server: Linux capability handling for its threads, three
 //! ublk constants as upstream defines them, the control handle of a device
-//! with the first of its commands, and the wait for the block node of a
+//! with its control commands, and the wait for the block node of a
 //! device. Nothing here sends a command to a kernel yet.
 
 #[cfg(target_os = "linux")]

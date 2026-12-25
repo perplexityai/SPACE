@@ -21,6 +21,16 @@ const DEL_DEV: u32 = 0xc020_7505;
 const START_DEV: u32 = 0xc020_7506;
 /// `UBLK_U_CMD_STOP_DEV`, `_IOWR('u', 0x07, struct ublksrv_ctrl_cmd)`.
 const STOP_DEV: u32 = 0xc020_7507;
+/// `UBLK_U_CMD_SET_PARAMS`, `_IOWR('u', 0x08, struct ublksrv_ctrl_cmd)`.
+const SET_PARAMS: u32 = 0xc020_7508;
+/// `UBLK_U_CMD_GET_PARAMS`, `_IOR('u', 0x09, struct ublksrv_ctrl_cmd)`.
+const GET_PARAMS: u32 = 0x8020_7509;
+/// `UBLK_U_CMD_START_USER_RECOVERY`, `_IOWR('u', 0x10, struct ublksrv_ctrl_cmd)`.
+const START_USER_RECOVERY: u32 = 0xc020_7510;
+/// `UBLK_U_CMD_END_USER_RECOVERY`, `_IOWR('u', 0x11, struct ublksrv_ctrl_cmd)`.
+const END_USER_RECOVERY: u32 = 0xc020_7511;
+/// `UBLK_U_CMD_UPDATE_SIZE`, `_IOWR('u', 0x15, struct ublksrv_ctrl_cmd)`.
+const UPDATE_SIZE: u32 = 0xc020_7515;
 
 fn ctrl(script: impl IntoIterator<Item = Reply>) -> UVMUblkCtrl<ScriptedCtrlPort> {
     UVMUblkCtrlBuilder::new().with_port(ScriptedCtrlPort::new(script))
@@ -553,4 +563,434 @@ async fn stop_dev_sends_one_command_and_does_not_retry() {
     let mut ctrl = ctrl_of(7, [ebadf()]);
     let error = ctrl.stop_dev().await.unwrap_err();
     assert_not_sent(&error, CtrlOp::StopDev, "send stop_dev ctrl cmd to ring");
+}
+
+/// The parameters whose fields have the bytes of `bytes` at the offsets of
+/// `struct ublk_params` in `include/uapi/linux/ublk_cmd.h`. The struct has
+/// no field at the offsets 116 to 119: they are padding.
+fn params_at(bytes: &[u8; 136]) -> ublk_sys::ublk_params {
+    let u16_at = |at: usize| u16::from_ne_bytes(bytes[at..at + 2].try_into().unwrap());
+    let u32_at = |at: usize| u32::from_ne_bytes(bytes[at..at + 4].try_into().unwrap());
+    let u64_at = |at: usize| u64::from_ne_bytes(bytes[at..at + 8].try_into().unwrap());
+    ublk_sys::ublk_params {
+        len: u32_at(0),
+        types: u32_at(4),
+        basic: ublk_sys::ublk_param_basic {
+            attrs: u32_at(8),
+            logical_bs_shift: bytes[12],
+            physical_bs_shift: bytes[13],
+            io_opt_shift: bytes[14],
+            io_min_shift: bytes[15],
+            max_sectors: u32_at(16),
+            chunk_sectors: u32_at(20),
+            dev_sectors: u64_at(24),
+            virt_boundary_mask: u64_at(32),
+        },
+        discard: ublk_sys::ublk_param_discard {
+            discard_alignment: u32_at(40),
+            discard_granularity: u32_at(44),
+            max_discard_sectors: u32_at(48),
+            max_write_zeroes_sectors: u32_at(52),
+            max_discard_segments: u16_at(56),
+            reserved0: u16_at(58),
+        },
+        devt: ublk_sys::ublk_param_devt {
+            char_major: u32_at(60),
+            char_minor: u32_at(64),
+            disk_major: u32_at(68),
+            disk_minor: u32_at(72),
+        },
+        zoned: ublk_sys::ublk_param_zoned {
+            max_open_zones: u32_at(76),
+            max_active_zones: u32_at(80),
+            max_zone_append_sectors: u32_at(84),
+            reserved: bytes[88..108].try_into().unwrap(),
+        },
+        dma: ublk_sys::ublk_param_dma_align {
+            alignment: u32_at(108),
+            pad: bytes[112..116].try_into().unwrap(),
+        },
+        seg: ublk_sys::ublk_param_segment {
+            seg_boundary_mask: u64_at(120),
+            max_segment_size: u32_at(128),
+            max_segments: u16_at(132),
+            pad: bytes[134..136].try_into().unwrap(),
+        },
+    }
+}
+
+/// 136 bytes that start with `len` and `types`. Each other byte is `fill`
+/// of its offset.
+fn params_bytes(len: u32, types: u32, fill: impl Fn(usize) -> usize) -> [u8; 136] {
+    let mut bytes: [u8; 136] = std::array::from_fn(|at| u8::try_from(fill(at)).unwrap());
+    bytes[0..4].copy_from_slice(&len.to_ne_bytes());
+    bytes[4..8].copy_from_slice(&types.to_ne_bytes());
+    bytes
+}
+
+/// The one command of `sent`, with `addr` set to 0: `complete` of the
+/// scripted port asserted that `addr` was the address of the payload.
+fn only(sent: Vec<Sent>) -> Sent {
+    let [command] = <[Sent; 1]>::try_from(sent).expect("one command");
+    Sent {
+        header: Header {
+            addr: 0,
+            ..command.header
+        },
+        ..command
+    }
+}
+
+#[tokio::test]
+async fn set_params_gives_the_kernel_each_field_at_its_offset_and_zeros_in_the_padding() {
+    // No byte of the fields is 0, and no two are equal. `types` is
+    // `UBLK_PARAM_TYPE_BASIC | UBLK_PARAM_TYPE_DISCARD`.
+    let mut bytes = params_bytes(136, 0x3, |at| at + 1);
+    let mut ctrl = ctrl_of(7, [Reply::completes(0)]);
+    ctrl.set_params(params_at(&bytes)).await.unwrap();
+
+    bytes[116..120].fill(0);
+    assert_eq!(
+        only(ctrl.port.sent()),
+        Sent {
+            op: SET_PARAMS,
+            // Upstream sets no `queue_id` for this command.
+            header: Header {
+                dev_id: 7,
+                len: 136,
+                ..Header::default()
+            },
+            tail: [0; 48],
+            payload: bytes.to_vec(),
+        }
+    );
+    assert_eq!((ctrl.port.in_flight(), ctrl.port.freed()), (0, 0));
+
+    // `len` of the parameters is the caller's, as upstream: `set_params`
+    // does not write it. `len` of the header is the size of the payload.
+    let mut ctrl = ctrl_of(7, [Reply::completes(0)]);
+    let short = ublk_sys::ublk_params {
+        len: 8,
+        ..Default::default()
+    };
+    ctrl.set_params(short).await.unwrap();
+    let sent = only(ctrl.port.sent());
+    assert_eq!(sent.header.len, 136);
+    assert_eq!(sent.payload, params_bytes(8, 0, |_| 0));
+}
+
+#[tokio::test]
+async fn set_params_fails_with_the_errno_of_any_result_other_than_zero() {
+    for (res, errno) in [(-libc::EINVAL, libc::EINVAL), (1, -1)] {
+        let mut ctrl = ctrl_of(7, [Reply::completes(res)]);
+        let error = ctrl
+            .set_params(ublk_sys::ublk_params::default())
+            .await
+            .unwrap_err();
+        assert_refused(&error, CtrlOp::SetParams, errno, "set_params ctrl request");
+        assert_eq!(ctrl.port.sent().len(), 1);
+    }
+
+    let mut ctrl = ctrl_of(7, [ebadf()]);
+    let error = ctrl
+        .set_params(ublk_sys::ublk_params::default())
+        .await
+        .unwrap_err();
+    assert_not_sent(
+        &error,
+        CtrlOp::SetParams,
+        "send set_params ctrl cmd to ring",
+    );
+}
+
+#[tokio::test]
+async fn get_params_returns_the_parameters_that_the_kernel_wrote() {
+    // `types` is `UBLK_PARAM_TYPE_BASIC | UBLK_PARAM_TYPE_DISCARD |
+    // UBLK_PARAM_TYPE_DEVT`.
+    let wrote = params_bytes(136, 0x7, |at| 255 - at);
+    let ctrl = ctrl_of(7, [Reply::writes(&wrote)]);
+    let params = ctrl.get_params().await.unwrap();
+    assert_eq!((params.len, params.types), (136, 0x7));
+    assert_eq!(format!("{params:?}"), format!("{:?}", params_at(&wrote)));
+
+    // What the kernel read: `len` is the size of the payload, and each
+    // other byte is 0.
+    assert_eq!(
+        only(ctrl.port.sent()),
+        Sent {
+            op: GET_PARAMS,
+            header: Header {
+                dev_id: 7,
+                queue_id: u16::MAX,
+                len: 136,
+                ..Header::default()
+            },
+            tail: [0; 48],
+            payload: params_bytes(136, 0, |_| 0).to_vec(),
+        }
+    );
+    assert_eq!((ctrl.port.in_flight(), ctrl.port.freed()), (0, 0));
+
+    // A kernel that writes fewer bytes than the payload has: the fields
+    // after them are 0.
+    let ctrl = ctrl_of(7, [Reply::writes(&wrote[..112])]);
+    let params = ctrl.get_params().await.unwrap();
+    let mut first_112 = wrote;
+    first_112[112..].fill(0);
+    assert_eq!(
+        format!("{params:?}"),
+        format!("{:?}", params_at(&first_112))
+    );
+    assert_eq!(
+        params.dma.alignment,
+        u32::from_ne_bytes([147, 146, 145, 144])
+    );
+    assert_eq!(
+        (params.seg.seg_boundary_mask, params.seg.max_segment_size),
+        (0, 0)
+    );
+}
+
+#[tokio::test]
+async fn get_params_fails_with_the_errno_of_any_result_other_than_zero() {
+    // The kernel wrote parameters and then failed the command: the call
+    // returns the error and no parameters.
+    for (res, errno) in [(-libc::EINVAL, libc::EINVAL), (1, -1)] {
+        let wrote = params_bytes(136, 0x7, |at| 255 - at);
+        let ctrl = ctrl_of(7, [Reply::writes(&wrote).and_completes(res)]);
+        let error = ctrl.get_params().await.unwrap_err();
+        assert_refused(&error, CtrlOp::GetParams, errno, "get_params ctrl request");
+        assert_eq!(ctrl.port.sent().len(), 1);
+    }
+
+    let ctrl = ctrl_of(7, [ebadf()]);
+    let error = ctrl.get_params().await.unwrap_err();
+    assert_not_sent(
+        &error,
+        CtrlOp::GetParams,
+        "send get_params ctrl cmd to ring",
+    );
+}
+
+/// `-EBUSY`: the answer of the kernel while the server before this one has
+/// the device.
+fn busy() -> Reply {
+    Reply::completes(-libc::EBUSY)
+}
+
+// The time of tokio is paused from the start of the test: it moves only to
+// the end of a pause, so the test reads exact times.
+#[tokio::test(start_paused = true)]
+async fn start_user_recovery_sends_the_command_again_after_20_ms_while_the_kernel_answers_ebusy() {
+    let start = tokio::time::Instant::now();
+    let mut ctrl = ctrl_of(7, [busy(), busy(), Reply::completes(0)]);
+    ctrl.start_user_recovery(Duration::from_secs(1))
+        .await
+        .unwrap();
+    assert_eq!(start.elapsed(), Duration::from_millis(40));
+    assert_eq!(ctrl.port.sent(), vec![bare(START_USER_RECOVERY, 7, 0); 3]);
+    assert_eq!((ctrl.port.in_flight(), ctrl.port.freed()), (0, 0));
+}
+
+#[tokio::test(start_paused = true)]
+async fn start_user_recovery_fails_with_ebusy_when_the_timeout_is_over() {
+    // Commands at 0, 20 and 40 ms. The answer at 40 ms is at the deadline
+    // and not before it: it is the error.
+    let start = tokio::time::Instant::now();
+    let mut ctrl = ctrl_of(7, [busy(), busy(), busy()]);
+    let error = ctrl
+        .start_user_recovery(Duration::from_millis(40))
+        .await
+        .unwrap_err();
+    assert_refused(
+        &error,
+        CtrlOp::StartUserRecovery,
+        libc::EBUSY,
+        "start_user_recovery ctrl request",
+    );
+    assert_eq!(start.elapsed(), Duration::from_millis(40));
+    assert_eq!(ctrl.port.sent(), vec![bare(START_USER_RECOVERY, 7, 0); 3]);
+
+    // A timeout of 0: the time of the first answer is the deadline, and is
+    // not before it. One command, no pause.
+    let start = tokio::time::Instant::now();
+    let mut ctrl = ctrl_of(7, [busy()]);
+    let error = ctrl.start_user_recovery(Duration::ZERO).await.unwrap_err();
+    assert_eq!(error.errno(), Some(libc::EBUSY));
+    assert_eq!(start.elapsed(), Duration::ZERO);
+    assert_eq!(ctrl.port.sent().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn start_user_recovery_retries_eintr_with_no_pause_and_no_deadline() {
+    let start = tokio::time::Instant::now();
+    let mut ctrl = ctrl_of(
+        7,
+        [
+            Reply::completes(-libc::EINTR),
+            Reply::completes(-libc::EINTR),
+            Reply::completes(0),
+        ],
+    );
+    ctrl.start_user_recovery(Duration::ZERO).await.unwrap();
+    assert_eq!(start.elapsed(), Duration::ZERO);
+    assert_eq!(ctrl.port.sent(), vec![bare(START_USER_RECOVERY, 7, 0); 3]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn start_user_recovery_fails_at_once_with_the_errno_of_any_other_result() {
+    // 16 and 4 are EBUSY and EINTR and not their negations: no retry.
+    let start = tokio::time::Instant::now();
+    for (res, errno) in [
+        (-libc::EINVAL, libc::EINVAL),
+        (libc::EBUSY, -libc::EBUSY),
+        (libc::EINTR, -libc::EINTR),
+    ] {
+        let mut ctrl = ctrl_of(7, [Reply::completes(res)]);
+        let error = ctrl
+            .start_user_recovery(Duration::from_secs(1))
+            .await
+            .unwrap_err();
+        assert_refused(
+            &error,
+            CtrlOp::StartUserRecovery,
+            errno,
+            "start_user_recovery ctrl request",
+        );
+        assert_eq!(ctrl.port.sent().len(), 1);
+    }
+
+    let mut ctrl = ctrl_of(7, [ebadf()]);
+    let error = ctrl
+        .start_user_recovery(Duration::from_secs(1))
+        .await
+        .unwrap_err();
+    assert_not_sent(
+        &error,
+        CtrlOp::StartUserRecovery,
+        "send start_user_recovery ctrl cmd to ring",
+    );
+    assert_eq!(start.elapsed(), Duration::ZERO);
+}
+
+#[tokio::test]
+async fn end_user_recovery_sends_the_process_id_and_retries_on_eintr() {
+    let mut ctrl = ctrl_of(7, [Reply::completes(-libc::EINTR), Reply::completes(0)]);
+    ctrl.end_user_recovery().await.unwrap();
+    // `data[0]` is the id of the process that serves the device from now.
+    assert_eq!(ctrl.port.sent(), vec![bare(END_USER_RECOVERY, 7, pid()); 2]);
+}
+
+#[tokio::test]
+async fn end_user_recovery_fails_with_the_errno_of_any_other_result() {
+    // EBUSY is not retried here; 4 is EINTR and not its negation.
+    for (res, errno) in [(-libc::EBUSY, libc::EBUSY), (libc::EINTR, -libc::EINTR)] {
+        let mut ctrl = ctrl_of(7, [Reply::completes(res)]);
+        let error = ctrl.end_user_recovery().await.unwrap_err();
+        assert_refused(
+            &error,
+            CtrlOp::EndUserRecovery,
+            errno,
+            "end_user_recovery ctrl request",
+        );
+        assert_eq!(ctrl.port.sent().len(), 1);
+    }
+
+    let mut ctrl = ctrl_of(7, [ebadf()]);
+    let error = ctrl.end_user_recovery().await.unwrap_err();
+    assert_not_sent(
+        &error,
+        CtrlOp::EndUserRecovery,
+        "send end_user_recovery ctrl cmd to ring",
+    );
+    assert_eq!(ctrl.port.sent().len(), 1);
+}
+
+#[tokio::test]
+async fn update_size_sends_one_command_with_the_new_size() {
+    let ctrl = ctrl_of(7, [Reply::completes(0)]);
+    ctrl.update_size(0x0102_0304_0506_0708).await.unwrap();
+    // `data[0]` is the new size in sectors. The command has no payload.
+    assert_eq!(
+        ctrl.port.sent(),
+        vec![bare(UPDATE_SIZE, 7, 0x0102_0304_0506_0708)]
+    );
+    assert_eq!((ctrl.port.in_flight(), ctrl.port.freed()), (0, 0));
+}
+
+#[test]
+fn update_size_sends_nothing_before_the_first_poll() {
+    let ctrl = ctrl_of(7, [Reply::completes(0).later()]);
+    let mut call = Box::pin(ctrl.update_size(8));
+    // A command that the call sent would be in flight now.
+    assert_eq!(ctrl.port.in_flight(), 0);
+
+    let mut context = Context::from_waker(Waker::noop());
+    assert!(matches!(call.as_mut().poll(&mut context), Poll::Pending));
+    assert_eq!(ctrl.port.in_flight(), 1);
+    ctrl.port.complete();
+    assert!(matches!(
+        call.as_mut().poll(&mut context),
+        Poll::Ready(Ok(()))
+    ));
+    assert_eq!(ctrl.port.sent(), vec![bare(UPDATE_SIZE, 7, 8)]);
+}
+
+#[tokio::test]
+async fn update_size_names_the_device_that_the_handle_had_at_the_call() {
+    let mut ctrl = ctrl_of(7, [Reply::completes(0)]);
+    let call = ctrl.update_size(8);
+    // The future does not borrow the handle: the handle can change.
+    ctrl.dev_info.dev_id = 9;
+    call.await.unwrap();
+    assert_eq!(ctrl.port.sent(), vec![bare(UPDATE_SIZE, 7, 8)]);
+}
+
+#[tokio::test]
+async fn update_size_reaches_the_port_after_the_handle_is_dropped() {
+    let ctrl = ctrl_of(7, [Reply::completes(0)]);
+    let port = Arc::clone(&ctrl.port);
+    let call = ctrl.update_size(8);
+    drop(ctrl);
+    // The future has a share of the port, next to the one of the test.
+    assert_eq!(Arc::strong_count(&port), 2);
+
+    // `spawn` takes a future that is `Send` and `'static`.
+    tokio::spawn(call).await.unwrap().unwrap();
+    assert_eq!(port.sent(), vec![bare(UPDATE_SIZE, 7, 8)]);
+    assert_eq!(Arc::strong_count(&port), 1);
+}
+
+#[tokio::test]
+async fn update_size_fails_with_the_errno_of_any_result_and_does_not_retry() {
+    // Upstream's update_size has no retry: EINTR is an error like any other
+    // result that is not 0, also one above 0. A second command would find
+    // no reply in the script.
+    for (res, errno) in [
+        (-libc::EINTR, libc::EINTR),
+        (-libc::EOPNOTSUPP, libc::EOPNOTSUPP),
+        (libc::EINTR, -libc::EINTR),
+    ] {
+        let ctrl = ctrl_of(7, [Reply::completes(res)]);
+        let error = ctrl.update_size(8).await.unwrap_err();
+        assert_refused(
+            &error,
+            CtrlOp::UpdateSize,
+            errno,
+            "update_size ctrl request",
+        );
+        assert_eq!(ctrl.port.sent().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn update_size_tells_a_command_that_was_not_sent() {
+    let ctrl = ctrl_of(7, [ebadf()]);
+    let error = ctrl.update_size(8).await.unwrap_err();
+    assert_not_sent(
+        &error,
+        CtrlOp::UpdateSize,
+        "send update_size ctrl cmd to ring",
+    );
+    assert_eq!(ctrl.port.sent().len(), 1);
 }

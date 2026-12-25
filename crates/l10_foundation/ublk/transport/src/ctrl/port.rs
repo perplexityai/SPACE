@@ -77,6 +77,120 @@ impl sealed::Sealed for ublk_sys::ublksrv_ctrl_dev_info {}
 // type has no padding (the assertion above).
 unsafe impl Payload for ublk_sys::ublksrv_ctrl_dev_info {}
 
+/// `ublk_params` as the kernel reads and writes it: the fields of
+/// `ublk_params` at their offsets, and the 4 bytes of padding that
+/// `ublk_params` has between `dma` and `seg` as the field `pad`. A value that
+/// is made from a `ublk_params` has zeros there.
+#[repr(C)]
+pub(super) struct ParamsPayload {
+    len: u32,
+    types: u32,
+    basic: ublk_sys::ublk_param_basic,
+    discard: ublk_sys::ublk_param_discard,
+    devt: ublk_sys::ublk_param_devt,
+    zoned: ublk_sys::ublk_param_zoned,
+    dma: ublk_sys::ublk_param_dma_align,
+    pad: [u8; 4],
+    seg: ublk_sys::ublk_param_segment,
+}
+
+impl ParamsPayload {
+    /// What `GET_PARAMS` gives the kernel: `len` is the size of the
+    /// payload, and every other byte is 0.
+    pub(super) fn empty() -> Self {
+        Self::from(ublk_sys::ublk_params {
+            len: u32::from(Self::LEN),
+            ..Default::default()
+        })
+    }
+}
+
+impl From<ublk_sys::ublk_params> for ParamsPayload {
+    fn from(params: ublk_sys::ublk_params) -> Self {
+        let ublk_sys::ublk_params {
+            len,
+            types,
+            basic,
+            discard,
+            devt,
+            zoned,
+            dma,
+            seg,
+        } = params;
+        Self {
+            len,
+            types,
+            basic,
+            discard,
+            devt,
+            zoned,
+            dma,
+            pad: [0; 4],
+            seg,
+        }
+    }
+}
+
+impl From<ParamsPayload> for ublk_sys::ublk_params {
+    fn from(payload: ParamsPayload) -> Self {
+        let ParamsPayload {
+            len,
+            types,
+            basic,
+            discard,
+            devt,
+            zoned,
+            dma,
+            pad: _,
+            seg,
+        } = payload;
+        Self {
+            len,
+            types,
+            basic,
+            discard,
+            devt,
+            zoned,
+            dma,
+            seg,
+        }
+    }
+}
+
+// Each part of the parameters has no padding: its size is the sum of the
+// sizes of its fields.
+const _: () = {
+    assert!(size_of::<ublk_sys::ublk_param_basic>() == 4 + 4 + 2 * 4 + 2 * 8);
+    assert!(size_of::<ublk_sys::ublk_param_discard>() == 4 * 4 + 2 * 2);
+    assert!(size_of::<ublk_sys::ublk_param_devt>() == 4 * 4);
+    assert!(size_of::<ublk_sys::ublk_param_zoned>() == 3 * 4 + 20);
+    assert!(size_of::<ublk_sys::ublk_param_dma_align>() == 4 + 4);
+    assert!(size_of::<ublk_sys::ublk_param_segment>() == 8 + 4 + 2 + 2);
+};
+// The payload has no padding: its size is the sum of the sizes of its
+// fields. It has the size and the alignment of `ublk_params`, and each field
+// of `ublk_params` at the same offset.
+const _: () = {
+    use std::mem::offset_of;
+    use ublk_sys::ublk_params;
+    assert!(size_of::<ParamsPayload>() == 2 * 4 + 32 + 20 + 16 + 32 + 8 + 4 + 16);
+    assert!(size_of::<ParamsPayload>() == size_of::<ublk_params>());
+    assert!(align_of::<ParamsPayload>() == align_of::<ublk_params>());
+    assert!(offset_of!(ParamsPayload, len) == offset_of!(ublk_params, len));
+    assert!(offset_of!(ParamsPayload, types) == offset_of!(ublk_params, types));
+    assert!(offset_of!(ParamsPayload, basic) == offset_of!(ublk_params, basic));
+    assert!(offset_of!(ParamsPayload, discard) == offset_of!(ublk_params, discard));
+    assert!(offset_of!(ParamsPayload, devt) == offset_of!(ublk_params, devt));
+    assert!(offset_of!(ParamsPayload, zoned) == offset_of!(ublk_params, zoned));
+    assert!(offset_of!(ParamsPayload, dma) == offset_of!(ublk_params, dma));
+    assert!(offset_of!(ParamsPayload, seg) == offset_of!(ublk_params, seg));
+};
+impl sealed::Sealed for ParamsPayload {}
+// SAFETY: every field is an integer or an array of bytes, in this struct and
+// in its parts, so every byte pattern is a value. The type has no padding
+// (the assertions above).
+unsafe impl Payload for ParamsPayload {}
+
 pub(crate) mod sealed {
     pub trait Sealed {}
 }
@@ -90,6 +204,11 @@ pub enum CtrlOp {
     StartDev,
     StopDev,
     GetDevInfo,
+    SetParams,
+    GetParams,
+    StartUserRecovery,
+    EndUserRecovery,
+    UpdateSize,
 }
 
 impl CtrlOp {
@@ -115,6 +234,11 @@ impl fmt::Display for CtrlOp {
             Self::StartDev => "start_dev",
             Self::StopDev => "stop_dev",
             Self::GetDevInfo => "get_dev_info",
+            Self::SetParams => "set_params",
+            Self::GetParams => "get_params",
+            Self::StartUserRecovery => "start_user_recovery",
+            Self::EndUserRecovery => "end_user_recovery",
+            Self::UpdateSize => "update_size",
         })
     }
 }

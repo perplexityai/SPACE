@@ -30,6 +30,7 @@ space_rust_library(
             "@crates//:libc-0.2.189",
             "@crates//:nix-0.31.3",
             "@crates//:thiserror-2.0.20",
+            "@crates//:tokio-1.53.3",
             "@crates//:tracing-0.1.44",
         ],
         "//conditions:default": [],

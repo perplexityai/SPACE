@@ -8,6 +8,8 @@
 //! reaches a kernel yet; the tests answer the commands from a script.
 
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
 
 use pplx_space_ublk_uapi as ublk_sys;
 
@@ -15,6 +17,7 @@ use crate::ublk_caps;
 
 mod port;
 
+use port::ParamsPayload;
 pub use port::{CtrlError, CtrlOp, CtrlPort, Payload};
 
 pub struct UVMUblkCtrlBuilder<'a> {
@@ -126,7 +129,7 @@ impl<'a> UVMUblkCtrlBuilder<'a> {
         UVMUblkCtrl {
             name,
             dev_info,
-            port,
+            port: Arc::new(port),
         }
     }
 }
@@ -134,7 +137,9 @@ impl<'a> UVMUblkCtrlBuilder<'a> {
 pub struct UVMUblkCtrl<P> {
     pub name: String,
     pub dev_info: ublk_sys::ublksrv_ctrl_dev_info,
-    port: P,
+    /// Shared with each future of `update_size`, which does not borrow the
+    /// handle.
+    port: Arc<P>,
 }
 
 #[repr(C)]
@@ -170,7 +175,7 @@ impl<P: CtrlPort> UVMUblkCtrl<P> {
     /// Gives a command and its payload to the port. The port has the payload
     /// when this call returns; the future only waits for the completion.
     fn send<T: Payload>(
-        &self,
+        port: &P,
         op: u32,
         cmd: ublk_sys::ublksrv_ctrl_cmd,
         mut payload: Box<T>,
@@ -179,7 +184,7 @@ impl<P: CtrlPort> UVMUblkCtrl<P> {
         // SAFETY: `encode` wrote the address and the size of the payload into
         // the command. The payload is on the heap, so the move of the box
         // into the port does not move it.
-        unsafe { self.port.submit(op, cmd, payload) }
+        unsafe { port.submit(op, cmd, payload) }
     }
 
     /// UBLK_U_CMD_GET_FEATURES
@@ -189,14 +194,50 @@ impl<P: CtrlPort> UVMUblkCtrl<P> {
             ..Default::default()
         };
 
-        let (res, features) = self
-            .send(ublk_sys::UBLK_U_CMD_GET_FEATURES, cmd, Box::new(0u64))
-            .await;
+        let (res, features) = Self::send(
+            &self.port,
+            ublk_sys::UBLK_U_CMD_GET_FEATURES,
+            cmd,
+            Box::new(0u64),
+        )
+        .await;
         let res = res.map_err(|source| CtrlOp::GetFeatures.not_sent(source))?;
         if res != 0 {
             return Err(CtrlOp::GetFeatures.refused(res));
         }
         Ok(*features)
+    }
+
+    /// UBLK_U_CMD_UPDATE_SIZE
+    ///
+    /// The future does not borrow the handle: it has the device id that the
+    /// handle had at the call, and a share of the port.
+    pub fn update_size(
+        &self,
+        new_sectors: u64,
+    ) -> impl std::future::Future<Output = Result<(), CtrlError>> + Send + 'static
+    where
+        P: Send + Sync + 'static,
+    {
+        let dev_id = self.dev_info.dev_id;
+        let port = Arc::clone(&self.port);
+
+        async move {
+            let cmd = ublk_sys::ublksrv_ctrl_cmd {
+                dev_id,
+                queue_id: u16::MAX,
+                data: [new_sectors],
+                ..Default::default()
+            };
+
+            let (res, _) =
+                Self::send(&port, ublk_caps::UBLK_U_CMD_UPDATE_SIZE, cmd, Box::new(())).await;
+            let res = res.map_err(|source| CtrlOp::UpdateSize.not_sent(source))?;
+            if res != 0 {
+                return Err(CtrlOp::UpdateSize.refused(res));
+            }
+            Ok(())
+        }
     }
 
     /// UBLK_U_CMD_ADD_DEV
@@ -215,9 +256,13 @@ impl<P: CtrlPort> UVMUblkCtrl<P> {
             queue_id: u16::MAX,
             ..Default::default()
         };
-        let (res, dev_info) = self
-            .send(ublk_sys::UBLK_U_CMD_ADD_DEV, cmd, Box::new(self.dev_info))
-            .await;
+        let (res, dev_info) = Self::send(
+            &self.port,
+            ublk_sys::UBLK_U_CMD_ADD_DEV,
+            cmd,
+            Box::new(self.dev_info),
+        )
+        .await;
         // The kernel can write the device info and then fail the command.
         self.dev_info = *dev_info;
         let res = res.map_err(|source| CtrlOp::AddDev.not_sent(source))?;
@@ -235,9 +280,8 @@ impl<P: CtrlPort> UVMUblkCtrl<P> {
             ..Default::default()
         };
         loop {
-            let (res, _) = self
-                .send(ublk_sys::UBLK_U_CMD_DEL_DEV, cmd, Box::new(()))
-                .await;
+            let (res, _) =
+                Self::send(&self.port, ublk_sys::UBLK_U_CMD_DEL_DEV, cmd, Box::new(())).await;
             let res = res.map_err(|source| CtrlOp::DelDev.not_sent(source))?;
             match res {
                 0 => break,
@@ -259,9 +303,13 @@ impl<P: CtrlPort> UVMUblkCtrl<P> {
             ..Default::default()
         };
         loop {
-            let (res, _) = self
-                .send(ublk_sys::UBLK_U_CMD_START_DEV, cmd, Box::new(()))
-                .await;
+            let (res, _) = Self::send(
+                &self.port,
+                ublk_sys::UBLK_U_CMD_START_DEV,
+                cmd,
+                Box::new(()),
+            )
+            .await;
             let res = res.map_err(|source| CtrlOp::StartDev.not_sent(source))?;
             match res {
                 0 => break,
@@ -281,9 +329,8 @@ impl<P: CtrlPort> UVMUblkCtrl<P> {
             queue_id: u16::MAX,
             ..Default::default()
         };
-        let (res, _) = self
-            .send(ublk_sys::UBLK_U_CMD_STOP_DEV, cmd, Box::new(()))
-            .await;
+        let (res, _) =
+            Self::send(&self.port, ublk_sys::UBLK_U_CMD_STOP_DEV, cmd, Box::new(())).await;
         let res = res.map_err(|source| CtrlOp::StopDev.not_sent(source))?;
         tracing::info!(dev_id, res, "stop_dev ctrl cmd completed");
         if res != 0 {
@@ -302,13 +349,13 @@ impl<P: CtrlPort> UVMUblkCtrl<P> {
             dev_id: self.dev_info.dev_id,
             ..Default::default()
         };
-        let (res, dev_info) = self
-            .send(
-                ublk_sys::UBLK_U_CMD_GET_DEV_INFO,
-                cmd,
-                Box::new(self.dev_info),
-            )
-            .await;
+        let (res, dev_info) = Self::send(
+            &self.port,
+            ublk_sys::UBLK_U_CMD_GET_DEV_INFO,
+            cmd,
+            Box::new(self.dev_info),
+        )
+        .await;
         // The kernel can write the device info and then fail the command.
         self.dev_info = *dev_info;
         let res = res.map_err(|source| CtrlOp::GetDevInfo.not_sent(source))?;
@@ -316,6 +363,105 @@ impl<P: CtrlPort> UVMUblkCtrl<P> {
             return Err(CtrlOp::GetDevInfo.refused(res));
         }
         Ok(())
+    }
+
+    pub async fn set_params(&mut self, param: ublk_sys::ublk_params) -> Result<(), CtrlError> {
+        let cmd = ublk_sys::ublksrv_ctrl_cmd {
+            dev_id: self.dev_info.dev_id,
+            ..Default::default()
+        };
+        let (res, _) = Self::send(
+            &self.port,
+            ublk_sys::UBLK_U_CMD_SET_PARAMS,
+            cmd,
+            Box::new(ParamsPayload::from(param)),
+        )
+        .await;
+        let res = res.map_err(|source| CtrlOp::SetParams.not_sent(source))?;
+        if res != 0 {
+            return Err(CtrlOp::SetParams.refused(res));
+        }
+        Ok(())
+    }
+
+    /// UBLK_U_CMD_GET_PARAMS
+    pub async fn get_params(&self) -> Result<ublk_sys::ublk_params, CtrlError> {
+        let cmd = ublk_sys::ublksrv_ctrl_cmd {
+            dev_id: self.dev_info.dev_id,
+            queue_id: u16::MAX,
+            ..Default::default()
+        };
+        let (res, params) = Self::send(
+            &self.port,
+            ublk_sys::UBLK_U_CMD_GET_PARAMS,
+            cmd,
+            Box::new(ParamsPayload::empty()),
+        )
+        .await;
+        let res = res.map_err(|source| CtrlOp::GetParams.not_sent(source))?;
+        if res != 0 {
+            return Err(CtrlOp::GetParams.refused(res));
+        }
+        Ok((*params).into())
+    }
+
+    /// UBLK_U_CMD_START_USER_RECOVERY
+    ///
+    /// The kernel returns `EBUSY` until the previous ublk server has released
+    /// `/dev/ublkcN` and the device is quiesced, so retry until `timeout`.
+    pub async fn start_user_recovery(&mut self, timeout: Duration) -> Result<(), CtrlError> {
+        let cmd = ublk_sys::ublksrv_ctrl_cmd {
+            dev_id: self.dev_info.dev_id,
+            queue_id: u16::MAX,
+            ..Default::default()
+        };
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let (res, _) = Self::send(
+                &self.port,
+                ublk_sys::UBLK_U_CMD_START_USER_RECOVERY,
+                cmd,
+                Box::new(()),
+            )
+            .await;
+            let res = res.map_err(|source| CtrlOp::StartUserRecovery.not_sent(source))?;
+            match res {
+                0 => return Ok(()),
+                errno if errno == -libc::EINTR => continue,
+                errno if errno == -libc::EBUSY && tokio::time::Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                errno => return Err(CtrlOp::StartUserRecovery.refused(errno)),
+            }
+        }
+    }
+
+    /// UBLK_U_CMD_END_USER_RECOVERY
+    ///
+    /// Like START_DEV, this completes once every queue has fetched its
+    /// requests, and makes the current process the device's ublk server.
+    pub async fn end_user_recovery(&mut self) -> Result<(), CtrlError> {
+        let cmd = ublk_sys::ublksrv_ctrl_cmd {
+            data: [u64::from(std::process::id())],
+            dev_id: self.dev_info.dev_id,
+            queue_id: u16::MAX,
+            ..Default::default()
+        };
+        loop {
+            let (res, _) = Self::send(
+                &self.port,
+                ublk_sys::UBLK_U_CMD_END_USER_RECOVERY,
+                cmd,
+                Box::new(()),
+            )
+            .await;
+            let res = res.map_err(|source| CtrlOp::EndUserRecovery.not_sent(source))?;
+            match res {
+                0 => return Ok(()),
+                errno if errno == -libc::EINTR => continue,
+                errno => return Err(CtrlOp::EndUserRecovery.refused(errno)),
+            }
+        }
     }
 
     pub fn get_cdev_path(&self) -> PathBuf {
