@@ -95,11 +95,11 @@ pub(super) async fn drop_later_checks(pool: &PgPool) -> Result<(), sqlx::Error> 
 }
 
 /// Remove every foreign key of `volumes` on the bound sandbox, and every
-/// index of `volumes` on it but the key of the bind state, that a migration
-/// after the bind state added. Such a migration removes them in its own
-/// down, which runs before the down of the migration that added the column.
-/// Without that order PostgreSQL drops them with the column and says
-/// nothing.
+/// index of `volumes` on it or on the latest operation but the key of the
+/// bind state, that a migration after the bind state added. Such a migration
+/// removes them in its own down, which runs before the down of the migration
+/// that added the column. Without that order PostgreSQL drops them with the
+/// column and says nothing.
 async fn drop_later_keys(pool: &PgPool) -> Result<(), sqlx::Error> {
     sqlx::query(sql!(
         "DO $$
@@ -123,7 +123,7 @@ async fn drop_later_keys(pool: &PgPool) -> Result<(), sqlx::Error> {
                      ON a.attrelid = i.indrelid AND a.attnum = ANY (i.indkey::INT2[])
                   WHERE i.indrelid = 'volumes'::REGCLASS
                     AND i.indexrelid <> 'volumes_id_bound_sandbox_id_key'::REGCLASS
-                    AND a.attname = 'bound_sandbox_id'
+                    AND a.attname IN ('bound_sandbox_id', 'latest_operation_id')
              LOOP
                  EXECUTE format('DROP INDEX %I', later);
              END LOOP;
