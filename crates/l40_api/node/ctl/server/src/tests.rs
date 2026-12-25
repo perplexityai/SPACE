@@ -1295,8 +1295,30 @@ async fn dirty_node_status_syncs_do_not_put_off_the_inventory_retry() {
     );
 }
 
+/// Node processes that answer nothing, so that a reading of the volume parts
+/// holds only what node-api last reported to the service.
+struct SilentVolumeCalls;
+
+#[tonic::async_trait]
+impl volume_ability_report::VolumeCalls for SilentVolumeCalls {
+    async fn sandbox_manager(
+        &self,
+    ) -> Result<Response<pplx_space_sbx_mgr_client::proto::GetVolumeCapabilitiesResponse>, Status>
+    {
+        Err(Status::unimplemented("no sandbox-manager"))
+    }
+
+    async fn node_manager(
+        &self,
+    ) -> Result<Response<pplx_space_node_mgr_client::proto::GetVolumeCapabilitiesResponse>, Status>
+    {
+        Err(Status::unimplemented("no node-manager"))
+    }
+}
+
 #[tokio::test]
 async fn only_node_api_and_root_may_report_a_volume_capability() {
+    use volume_ability_report::VolumePartSources as _;
     let (tx, _drains) = mpsc::channel(1);
     let service = NodeCtlService::new(
         tx.clone(),
@@ -1304,27 +1326,64 @@ async fn only_node_api_and_root_may_report_a_volume_capability() {
         database::SharedConnection::new(database::Connection::open_in_memory()),
         None,
     );
-    let report_from = |uid: u32, gid: u32| {
-        let mut request = Request::new(ReportVolumeCapabilityRequest {
-            serves_s3_volumes: true,
-        });
+    let report_from = |uid: u32, gid: u32, serves_s3_volumes: bool| {
+        let mut request = Request::new(ReportVolumeCapabilityRequest { serves_s3_volumes });
         request
             .extensions_mut()
             .insert(pplx_space_uds_peer_auth::PeerIdentity::new(uid, gid, None));
         NodeCtl::report_volume_capability(&service, request)
     };
+    let recorded = volume_ability_report::NodeProcessVolumeParts {
+        calls: SilentVolumeCalls,
+        node_api: Arc::clone(&service.node_api_volume_report),
+    };
 
     for user in [users::SPACE_SBXMGR, users::SPACE_NODECTL] {
-        let refused = report_from(user.uid, user.primary_group.gid)
+        let refused = report_from(user.uid, user.primary_group.gid, true)
             .await
             .unwrap_err();
         assert_eq!(refused.code(), tonic::Code::PermissionDenied);
     }
+    assert_eq!(recorded.read().await.node_api, None);
+
     report_from(
         users::SPACE_NODEAPI.uid,
         users::SPACE_NODEAPI.primary_group.gid,
+        true,
     )
     .await
     .unwrap();
-    report_from(0, 0).await.unwrap();
+    assert_eq!(recorded.read().await.node_api, Some(true));
+    report_from(0, 0, false).await.unwrap();
+    assert_eq!(recorded.read().await.node_api, Some(false));
+}
+
+#[tokio::test]
+async fn an_unreadable_table_still_publishes_the_s3_volume_ability() {
+    for (drop_table, failed_read) in [
+        (
+            "DROP TABLE reconciliation_status",
+            "read reconciliation status failed: ",
+        ),
+        (
+            "DROP TABLE facet_sync_overrides",
+            "read sync overrides failed: ",
+        ),
+    ] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (worker, _tx, db, _passes) = timer_test_worker(dir.path()).await;
+        db.lock()
+            .expect("lock node-ctl db")
+            .raw()
+            .execute(drop_table, [])
+            .expect(drop_table);
+
+        for serves in [false, true] {
+            let status = worker.node_ctl_status_for_publish(None, serves);
+            assert!(!status.reachable, "{drop_table}");
+            let error = status.error.unwrap_or_default();
+            assert!(error.starts_with(failed_read), "{drop_table}: {error}");
+            assert_eq!(status.serves_s3_volumes, Some(serves), "{drop_table}");
+        }
+    }
 }
