@@ -105,7 +105,7 @@ impl KubernetesSubstrate {
             .and_then(|uid| PodUid::parse(uid).ok());
         let read = tokio::time::timeout(
             self.budgets.readiness_pod_get,
-            self.read_sandbox_pod_uncached_in_namespace(&launch.pod_namespace, &launch.pod_name),
+            self.read_pod_for_kill(&launch.pod_namespace, &launch.pod_name),
         )
         .await;
         let pod = match read {
@@ -208,6 +208,26 @@ impl KubernetesSubstrate {
             return Err(changed());
         }
         Ok(LaunchPod::Gone)
+    }
+
+    /// `None` only for a `Status` failure with code 404 and reason `NotFound`,
+    /// so that no answer short of the apiserver's "no such pod" counts. The
+    /// client's `get_opt` goes by the reason alone.
+    async fn read_pod_for_kill(
+        &self,
+        namespace: &str,
+        pod_name: &str,
+    ) -> Result<Option<SandboxPodView>, kube::Error> {
+        let pods: Api<Pod> = Api::namespaced(self.k8s.client.clone(), namespace);
+        match pods.get(pod_name).await {
+            Ok(pod) => Ok(Some(SandboxPodView::from(pod))),
+            Err(kube::Error::Api(status))
+                if status.is_failure() && status.code == 404 && status.reason == "NotFound" =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Retires a gone pod's execution as data-plane calls do, keeping the pod's

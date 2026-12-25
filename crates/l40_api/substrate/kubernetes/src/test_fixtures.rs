@@ -1282,6 +1282,8 @@ pub struct KubeRequest {
 
 pub enum KubeReply {
     Json(StatusCode, serde_json::Value),
+    /// A body that is not JSON, as something in front of the apiserver sends.
+    Text(StatusCode, &'static str),
     /// A watch that sends these `{"type": ..., "object": ...}` events, then
     /// ends.
     WatchEvents(Vec<serde_json::Value>),
@@ -1343,6 +1345,10 @@ where
                         .header("content-type", "application/json")
                         .body(once_body(serde_json::to_vec(&body)?))?,
                 ),
+                KubeReply::Text(status, body) => Ok(http::Response::builder()
+                    .status(status)
+                    .header("content-type", "text/plain")
+                    .body(once_body(body.as_bytes().to_vec()))?),
                 KubeReply::WatchEvents(events) => {
                     let mut lines = Vec::new();
                     for event in &events {

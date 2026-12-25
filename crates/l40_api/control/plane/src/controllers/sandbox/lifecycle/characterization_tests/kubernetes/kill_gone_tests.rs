@@ -824,6 +824,38 @@ async fn a_read_that_is_not_answered_is_not_absence(#[case] answer: NoAnswer) ->
     Ok(())
 }
 
+/// A 404 the apiserver did not make, as a proxy in front of it sends, and two
+/// answers that are each short of its "no such pod". The pod may be running.
+#[rstest::rstest]
+#[case::not_json(|| KubeReply::Text(StatusCode::NOT_FOUND, "404 page not found"))]
+#[case::another_reason(|| kube_status(StatusCode::NOT_FOUND, "RouteNotFound"))]
+#[case::not_a_status(|| KubeReply::Json(
+    StatusCode::NOT_FOUND,
+    serde_json::json!({ "code": 404, "reason": "NotFound" }),
+))]
+#[case::not_a_404(|| kube_status(StatusCode::INTERNAL_SERVER_ERROR, "NotFound"))]
+#[tokio::test(flavor = "current_thread")]
+async fn only_the_apiservers_not_found_is_absence(#[case] reply: fn() -> KubeReply) -> TestResult {
+    let db = pg_test_db_with_max_connections(4).await?;
+    let pool = &db.pool;
+    let (sandbox_id, _) = launched(pool, RouteIdentity::Published).await?;
+    let (client, log) = scripted_kube_client_async(move |_: KubeRequest| async move { reply() });
+    let before = stored(pool, sandbox_id).await?;
+
+    let error = kill(&over(pool, client), pool, sandbox_id)
+        .await?
+        .expect_err("absence is not shown");
+
+    assert_eq!(error.status(), StatusCode::SERVICE_UNAVAILABLE, "{error}");
+    assert!(
+        error.to_string().contains("the runtime could not be read"),
+        "{error}"
+    );
+    assert_eq!(stored(pool, sandbox_id).await?, before);
+    assert_eq!(pod_creates(&log), 0);
+    Ok(())
+}
+
 /// What takes the launch over after the direct read showed a ready pod and
 /// before the resolver reads the row.
 #[derive(Debug, Clone, Copy)]
