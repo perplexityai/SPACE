@@ -243,7 +243,11 @@ pub enum Refusal {
     /// Not final.
     #[error("the node of attachment {attachment_id} cannot be told")]
     NodeUnknown { attachment_id: VolumeAttachmentId },
-    /// The sandbox still has an open attachment or a live mount. Not final.
+    /// The sandbox still has an open attachment or a live mount. Not final: a
+    /// delete of the sandbox first has its road settle the attachment (a stop
+    /// and a settle through the node), then removes the sandbox. If it cannot
+    /// be settled yet, the delete stays pending with this reason and is
+    /// retried; it is never dropped and never forced.
     #[error("the sandbox still holds volume {volume_id}")]
     SandboxHoldsVolume { volume_id: VolumeId },
     /// A volume of the sandbox is marked for delete and is not gone yet. Not
@@ -718,8 +722,8 @@ pub enum EndProof {
     /// outcome or a late answer does not.
     AttachNeverSent { attachment_id: VolumeAttachmentId },
     /// The node answered that the attach failed and the disk was never
-    /// mounted. Ends that attachment only, and refuses a node that the sandbox
-    /// is not on. A sandbox whose node cannot be told accepts any.
+    /// mounted. Ends that attachment only, and only for the node it was made
+    /// on: any other node keeps it.
     AttachFailedNeverMounted(NeverMounted),
 }
 

@@ -509,8 +509,9 @@ impl State {
                     .is_some_and(|volume| !volume.delete_requested))
             .then_some(KeptWhy::NeverSaved),
             EndProof::AttachNeverSent { .. } | EndProof::AttachFailedNeverMounted(_) => {
+                // Only the node the attachment was made on can say so.
                 let other = matches!(proof, EndProof::AttachFailedNeverMounted(never)
-                    if self.run_node(row.sandbox_id).is_some_and(|node| node != never.node_id()));
+                    if row.node_id != never.node_id());
                 let live = self.rows.mounts.iter().any(|mount| {
                     mount.sandbox_id == row.sandbox_id
                         && mount.volume_id == row.volume_id
@@ -1699,6 +1700,18 @@ impl State {
             if !same {
                 return Err(Refusal::LayerConflict {
                     layer_id: layer_id(new.id),
+                });
+            }
+            // Before any answer for a repeat: a caller ends the attachment on
+            // it, which only the run that made the attachment may cause.
+            let claimed = self
+                .attachment(claim.attachment_id)
+                .filter(|row| row.volume_id == volume_id);
+            if claimed.is_some_and(|row| {
+                !self.of_vm(row.sandbox_id, volume_id, vm_run_id, claim.attachment_id)
+            }) {
+                return Err(Refusal::VmRunMismatch {
+                    attachment_id: claim.attachment_id,
                 });
             }
             if row.was_current {

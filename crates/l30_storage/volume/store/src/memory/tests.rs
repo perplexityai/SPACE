@@ -1353,6 +1353,44 @@ async fn a_save_is_taken_only_from_the_run_of_the_attachment() {
 }
 
 #[tokio::test]
+async fn a_repeat_from_another_run_is_refused() {
+    let w = World::new().await;
+    let open = w.mounted().await;
+    let held = claim(&open);
+    let layer = layer_on(w.node);
+    assert_eq!(w.save(&held, None, &layer).await.unwrap(), SaveLayer::Done);
+    let other = w.save_as("another", &held, None, &layer).await;
+    let mismatch = Refusal::VmRunMismatch {
+        attachment_id: open.attachment_id,
+    };
+    assert_eq!(refusal(other), mismatch);
+    let repeat = w.save(&held, None, &layer).await;
+    assert_eq!(repeat.unwrap(), SaveLayer::AlreadyDone);
+}
+
+#[tokio::test]
+async fn only_the_making_node_says_an_attachment_never_mounted() {
+    let w = World::new().await;
+    let data = [path("/data")];
+    w.reserve_all(&w.request(w.volume, &data)).await.unwrap();
+    let id = started(&w, "a").await.unwrap().attachment_id;
+    let mut tx = w.db.begin().await;
+    tx.cancel_mount(data[0].mount_id).await.unwrap();
+    tx.commit().unwrap();
+    let later = NodeId::new();
+    w.db.set_sandbox_node(w.sandbox, later).await;
+    for (node, ends) in [(later, 0), (w.node, 1)] {
+        let never = NeverMounted::from_answer(node, id, Some(false)).unwrap();
+        let mut tx = w.db.begin().await;
+        let proof = EndProof::AttachFailedNeverMounted(never);
+        let answer = tx.end_attachments(&[id], proof).await.unwrap();
+        tx.commit().unwrap();
+        assert_eq!(answer.ended.len(), ends);
+        assert_eq!(answer.kept.len(), 1 - ends);
+    }
+}
+
+#[tokio::test]
 async fn only_the_sandboxes_node_writes_and_a_stopped_one_keeps_it() {
     let w = World::new().await;
     let open = w.mounted().await;
