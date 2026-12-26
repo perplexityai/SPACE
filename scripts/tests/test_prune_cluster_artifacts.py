@@ -951,6 +951,7 @@ class PruneClusterArtifactsTests(unittest.TestCase):
         runner = postgres_runner_or_skip(self)
         schema = f"prune_cluster_artifacts_test_{uuid.uuid4().hex}"
         writer, no_volume, saved = SANDBOX_ONE, SANDBOX_TWO, SNAPSHOT_ONE
+        mounter = SNAPSHOT_TWO
 
         def execute_script(_args: argparse.Namespace, script: str) -> str:
             return execute_script_with_copy(runner, script)
@@ -967,7 +968,7 @@ class PruneClusterArtifactsTests(unittest.TestCase):
                 " pod_name text, state text, active boolean,"
                 " created_at timestamptz, updated_at timestamptz)"
             )
-            for sandbox_id in (writer, no_volume, saved):
+            for sandbox_id in (writer, no_volume, saved, mounter):
                 for generation in (1, 2, 3, 4):
                     day = f"2026-01-0{generation * 2}"
                     runner.execute(
@@ -977,12 +978,27 @@ class PruneClusterArtifactsTests(unittest.TestCase):
                     )
             every_old_run = sorted(
                 (sandbox_id, generation)
-                for sandbox_id in (writer, no_volume, saved)
+                for sandbox_id in (writer, no_volume, saved, mounter)
                 for generation in (1, 2, 3)
             )
 
             with mock.patch.object(prune, "psql_script", side_effect=execute_script):
                 self.assertEqual(listed(), every_old_run)
+
+                runner.execute(
+                    "CREATE TABLE volume_mounts (sandbox_id uuid, access text,"
+                    " created_at timestamptz)"
+                )
+                # Mounted during the second run; the read mount keeps nothing.
+                runner.execute(
+                    "INSERT INTO volume_mounts VALUES (%s, 'write', '2026-01-05'),"
+                    " (%s, 'read', '2026-01-05')",
+                    (mounter, saved),
+                )
+                kept = {(mounter, 2), (mounter, 3)}
+                self.assertEqual(
+                    listed(), [run for run in every_old_run if run not in kept]
+                )
 
                 runner.execute(
                     "CREATE TABLE volume_attachments (sandbox_id uuid, access text,"
@@ -998,7 +1014,7 @@ class PruneClusterArtifactsTests(unittest.TestCase):
                         "INSERT INTO volume_attachments VALUES (%s, %s, '2026-01-05', %s)",
                         (sandbox_id, access, detached_at),
                     )
-                kept = {(writer, 2), (writer, 3)}
+                kept |= {(writer, 2), (writer, 3)}
                 deletable = [run for run in every_old_run if run not in kept]
                 self.assertEqual(listed(), deletable)
 
@@ -1031,8 +1047,10 @@ class PruneClusterArtifactsTests(unittest.TestCase):
     def test_old_sandboxes_that_hold_a_volume_are_kept_in_postgres(self) -> None:
         runner = postgres_runner_or_skip(self)
         schema = f"prune_cluster_artifacts_test_{uuid.uuid4().hex}"
-        attached, mounted, ended, plain = sorted(str(uuid.uuid4()) for _ in range(4))
-        everyone = [attached, mounted, ended, plain]
+        attached, mounted, ended, plain, bound = sorted(
+            str(uuid.uuid4()) for _ in range(5)
+        )
+        everyone = [attached, mounted, ended, plain, bound]
         cutoff = "2026-01-08 00:00:00+00"
 
         def execute_script(_args: argparse.Namespace, script: str) -> str:
@@ -1087,6 +1105,9 @@ class PruneClusterArtifactsTests(unittest.TestCase):
                     self.assertEqual(listed(), everyone)
                     stale = prune.sandbox_candidate_rows(args, cutoff)
 
+                    runner.execute("CREATE TABLE volume_mounts (sandbox_id uuid)")
+                    runner.execute("INSERT INTO volume_mounts VALUES (%s)", (bound,))
+                    self.assertEqual(listed(), [attached, mounted, ended, plain])
                     runner.execute(
                         "CREATE TABLE volume_attachments (sandbox_id uuid,"
                         " detached_at timestamptz)"

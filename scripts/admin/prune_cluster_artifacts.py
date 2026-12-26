@@ -764,6 +764,7 @@ def volume_held_sandboxes(args: argparse.Namespace) -> set[str]:
     held: set[str] = set()
     for table, still_open in (
         ("volume_attachments", "detached_at IS NULL"),
+        ("volume_mounts", "TRUE"),
         ("sandbox_mounts", "unmounted_at IS NULL AND volume_id IS NOT NULL"),
     ):
         if table_present(args, table):
@@ -779,19 +780,23 @@ def volume_writer_guard(args: argparse.Namespace) -> str:
     """SQL that keeps the runs a sandbox needs while a write to a volume is unsaved.
 
     A write attachment that is still open is not saved: the volume store ends
-    one only after its save, or when it is given up. Its runs are the newest
-    one at or before the attach and every later one; with none before, all of
-    them. Empty where the volume tables do not exist.
+    one only after its save, or when it is given up. A write mount row is
+    removed only when its volume is released. For either, the runs are the
+    newest one at or before the row was made and every later one; with none
+    before, all of them. Empty where the volume tables do not exist.
     """
-    if not table_present(args, "volume_attachments"):
-        return ""
-    return """
+    guard = ""
+    for table, unsaved in (
+        ("volume_attachments", "a.access = 'write' AND a.detached_at IS NULL"),
+        ("volume_mounts", "a.access = 'write'"),
+    ):
+        if table_present(args, table):
+            guard += f"""
       AND NOT EXISTS (
           SELECT 1
-          FROM volume_attachments a
+          FROM {table} a
           WHERE a.sandbox_id = e.sandbox_id
-            AND a.access = 'write'
-            AND a.detached_at IS NULL
+            AND {unsaved}
             AND e.generation >= COALESCE(
                 (
                     SELECT MAX(s.generation)
@@ -802,6 +807,7 @@ def volume_writer_guard(args: argparse.Namespace) -> str:
                 e.generation
             )
       )"""
+    return guard
 
 
 def old_generation_rows(args: argparse.Namespace) -> list[dict[str, str]]:
@@ -1952,6 +1958,10 @@ BEGIN
         WHERE id IN (
             SELECT sandbox_id FROM volume_attachments WHERE detached_at IS NULL
         );
+    END IF;
+    IF to_regclass('volume_mounts') IS NOT NULL THEN
+        DELETE FROM deletable_sandboxes
+        WHERE id IN (SELECT sandbox_id FROM volume_mounts);
     END IF;
     IF to_regclass('sandbox_mounts') IS NOT NULL THEN
         DELETE FROM deletable_sandboxes
