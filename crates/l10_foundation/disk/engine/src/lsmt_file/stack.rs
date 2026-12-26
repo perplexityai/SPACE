@@ -281,6 +281,40 @@ pub async fn open_files_ro_within(
     let file = build_readonly_stack_from_merged(files, &metadata, merged)?;
     Ok((file, mappings))
 }
+/// `lower` with the sealed layer `file` on top: the file that [`open_files_ro`]
+/// gives for all of the layers. No index of `lower` is read again. While it is
+/// built, the two maps are both in memory.
+pub async fn stack_on_files_ro(
+    lower: &LSMTReadOnlyFile,
+    file: Arc<dyn VirtualFile>,
+) -> Result<LSMTReadOnlyFile> {
+    ensure!(
+        lower.layers.len() < MAX_STACK_LAYERS,
+        "stack_on_files_ro: no room for one more layer on {} lower layers",
+        lower.layers.len()
+    );
+    let upper = LSMTReadOnlyFile::open(file).await?;
+    let (Some(above), Some(below)) = (&upper.index_view, &lower.index_view) else {
+        return Err(FileError::msg("missing readonly index"));
+    };
+    let merged = Arc::new(above.stack_onto(below)?);
+    let virtual_size = match upper.virtual_size {
+        0 => lower.virtual_size,
+        size => size,
+    };
+    let mut layers = upper.layers.clone();
+    layers.extend_from_slice(&lower.layers);
+    let mut uuids = upper.uuids.clone();
+    uuids.extend_from_slice(&lower.uuids);
+    Ok(LSMTReadOnlyFile::from_merged_layers(
+        layers,
+        merged,
+        virtual_size,
+        uuids,
+        LSMTFileType::ReadOnly,
+    ))
+}
+
 pub(super) async fn verify_layer_order(
     layers: &[Arc<dyn VirtualFile>],
     uuids: &[Uuid],
