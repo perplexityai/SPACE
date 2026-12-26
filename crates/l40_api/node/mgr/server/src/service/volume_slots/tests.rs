@@ -31,9 +31,7 @@ use crate::proto::{
     CleanupSandboxRequest, ExecutionFence, GetVolumeSlotRequest, GetVolumeSlotResponse,
     ReleaseRequest, StopProcessRequest, VolumeSlotHeld,
 };
-use crate::runtime_supervisor_client::tests::{
-    SupervisorScript, scripted_client, stop_supervisor_server,
-};
+use crate::runtime_supervisor_client::tests::{SupervisorScript, scripted_in_process_client};
 use pplx_space_uds_peer_auth::PeerIdentity;
 
 /// The cause of a refusal, or nothing for an error that is no refusal.
@@ -825,7 +823,9 @@ async fn ended(ends: Ends, look_hangs: bool) -> (String, usize) {
     // A delete and a kill end at the stop of the runtime, which this
     // supervisor refuses, so that they touch nothing of the host.
     let refuses = matches!(ends, Ends::Delete | Ends::Kill);
-    let (_socket, client, server) = scripted_client(SupervisorScript {
+    // In process: a socket under a long test directory has a path too long
+    // to bind.
+    service.runtime_supervisor = scripted_in_process_client(SupervisorScript {
         stop_runtime: Some(Arc::new(move |_| {
             counted.fetch_add(1, Ordering::SeqCst);
             if refuses {
@@ -835,9 +835,7 @@ async fn ended(ends: Ends, look_hangs: bool) -> (String, usize) {
             }
         })),
         ..SupervisorScript::default()
-    })
-    .await;
-    service.runtime_supervisor = client;
+    });
     let hung = Hung::new();
     let mut calls = Vec::new();
     let hung_looks = if look_hangs { MAX_LOOKS } else { 0 };
@@ -900,7 +898,6 @@ async fn ended(ends: Ends, look_hangs: bool) -> (String, usize) {
     for call in calls {
         call.abort();
     }
-    stop_supervisor_server(server).await;
     let answer = match answer {
         Ok(()) => "done".to_owned(),
         Err(status) => format!("{:?}: {}", status.code(), status.message()),
