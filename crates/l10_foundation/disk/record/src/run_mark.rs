@@ -169,7 +169,12 @@ pub fn read_takeover(path: &Path) -> io::Result<Takeover> {
 }
 
 fn encode(word: &[u8; 6], owner_tag: u64, boot_id: &str) -> io::Result<Vec<u8>> {
-    if boot_id.is_empty() || boot_id.len() > BOOT_LEN || boot_id.contains([' ', '\n']) {
+    // Visible ASCII: the padding below counts characters and the file is read by
+    // its bytes, and a space ends the boot ID.
+    if boot_id.is_empty()
+        || boot_id.len() > BOOT_LEN
+        || !boot_id.bytes().all(|byte| byte.is_ascii_graphic())
+    {
         return Err(io::Error::from(io::ErrorKind::InvalidInput));
     }
     let mut bytes = word.to_vec();
@@ -284,13 +289,25 @@ enum Unstored {
     Write(io::Error),
 }
 
+/// An error when `path` no longer names `file`: what is stored there, no one
+/// who opens the path reads.
+fn still_named(file: &File, path: &Path) -> io::Result<()> {
+    let held = file.metadata()?;
+    let there = fs::symlink_metadata(path)?;
+    if (held.dev(), held.ino()) != (there.dev(), there.ino()) {
+        return Err(io::Error::other("the file of the word was replaced"));
+    }
+    Ok(())
+}
+
 /// Changes the word under the lock of the file, which holds across processes.
 /// Failed stays, and a word with other bytes becomes failed: what it said is
 /// lost. A read that gives an error says nothing of the word, so only failed,
 /// which needs no read, is written then.
 ///
-/// `Ok(true)`: the file says failed now.
-fn change(file: &File, word: &[u8; 6]) -> Result<bool, Unstored> {
+/// `Ok(true)`: the file says failed now. A file that `path` no longer names
+/// gives an error, whatever it took.
+fn change(file: &File, path: &Path, word: &[u8; 6]) -> Result<bool, Unstored> {
     file.lock().map_err(Unstored::Write)?;
     let changed = match read_again(|| read_file(file)) {
         Ok(Written {
@@ -317,6 +334,11 @@ fn change(file: &File, word: &[u8; 6]) -> Result<bool, Unstored> {
             _ => Err(Unstored::Unread(error)),
         },
     };
+    let changed = changed.and_then(|failed| {
+        still_named(file, path)
+            .map(|()| failed)
+            .map_err(Unstored::Write)
+    });
     let unlocked = file.unlock().map_err(Unstored::Write);
     changed.and_then(|failed| unlocked.map(|()| failed))
 }
@@ -324,7 +346,7 @@ fn change(file: &File, word: &[u8; 6]) -> Result<bool, Unstored> {
 /// Puts failed into the file of a volume. It is for a caller that heard of an
 /// error and must store it before it answers. With no file it is an error.
 pub fn set_run_mark_failed(path: &Path) -> io::Result<()> {
-    match change(&open(path)?, FAILED) {
+    match change(&open(path)?, path, FAILED) {
         Ok(_) => Ok(()),
         Err(Unstored::Unread(error) | Unstored::Damaged(error) | Unstored::Write(error)) => {
             Err(error)
@@ -504,6 +526,7 @@ impl RunMark {
             between();
             let passed = written.word == RunWord::Passed && written.owner_tag == owner_tag;
             file.write_all_at(&encode(GOOD, owner_tag, boot_id)?, 0)?;
+            still_named(&file, path)?;
             Ok(passed)
         });
         let unlocked = file.unlock();
@@ -538,7 +561,7 @@ impl RunMark {
 
     /// `false`: the word did not take it, or it says failed.
     fn write(&self, state: &mut State, word: &[u8; 6]) -> bool {
-        match change(&self.file, word) {
+        match change(&self.file, &self.path, word) {
             Ok(failed) => {
                 state.unread = false;
                 state.failed |= failed;

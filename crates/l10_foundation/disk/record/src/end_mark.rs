@@ -14,6 +14,7 @@ use nix::errno::Errno;
 use nix::fcntl::{OFlag, open, openat, renameat};
 use nix::sys::stat::Mode;
 use nix::unistd::{UnlinkatFlags, unlinkat};
+use uuid::Uuid;
 
 /// The directory of the mark in the volume's directory. Whoever makes the
 /// volume makes it, writable for the writer of the mark.
@@ -122,10 +123,14 @@ pub fn narrow_end_mark(directory: &Path) -> io::Result<()> {
 }
 
 /// Puts the mark on the disk, whole, before it returns.
+///
+/// Calls for one directory may overlap. Each one publishes only the file that it
+/// made and synced itself, under a name of its own, and the mark of the last
+/// rename stays. A process that ends inside a call can leave that file behind;
+/// nothing reads it.
 pub fn write_end_mark(directory: &Path, mark: &EndMark) -> io::Result<()> {
     let end = open_end_dir(directory)?;
-    let pending = format!("{END_MARK_FILE}.pending");
-    remove(&end, &pending)?;
+    let pending = format!("{END_MARK_FILE}.{}.pending", Uuid::now_v7().simple());
     let flags = OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_NOFOLLOW;
     let mode = Mode::from_bits_truncate(0o640);
     let mut file = File::from(openat(
@@ -134,6 +139,16 @@ pub fn write_end_mark(directory: &Path, mark: &EndMark) -> io::Result<()> {
         flags | OFlag::O_CLOEXEC,
         mode,
     )?);
+    let published = publish(&end, &pending, &mut file, mark);
+    if published.is_err() {
+        // This call's own file. Its error is the one to report.
+        let _ = remove(&end, &pending);
+    }
+    published
+}
+
+/// Fills the file `pending` and gives it the mark's name.
+fn publish(end: &File, pending: &str, file: &mut File, mark: &EndMark) -> io::Result<()> {
     // Other users of the group of the directory read the mark, whatever the
     // umask of the writer is.
     file.set_permissions(Permissions::from_mode(0o640))?;
@@ -144,7 +159,7 @@ pub fn write_end_mark(directory: &Path, mark: &EndMark) -> io::Result<()> {
     } = mark;
     writeln!(file, "v1 {device_id} {owner_tag} {boot_id}")?;
     file.sync_all()?;
-    renameat(&end, pending.as_str(), &end, END_MARK_FILE)?;
+    renameat(end, pending, end, END_MARK_FILE)?;
     end.sync_all()
 }
 
