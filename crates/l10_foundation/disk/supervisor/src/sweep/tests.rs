@@ -45,6 +45,8 @@ fn record_of(rig: &Rig, spec: &VolumeSpec, boot: &str, phase: Phase) {
         at_rest: phase == Phase::Stopping,
         flushed_at_stop: false,
         file_system_made: true,
+        writes_in_doubt: false,
+        rest_asked: false,
         recoveries: Vec::new(),
         deleted: false,
     };

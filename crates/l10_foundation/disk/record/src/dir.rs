@@ -178,7 +178,8 @@ impl RecordDir {
     }
 
     fn refuse_marked(&self) -> Result<(), RecordError> {
-        if self.flush_marked()? {
+        let in_doubt = || Ok::<_, RecordError>(self.load()?.is_some_and(|r| r.writes_in_doubt));
+        if self.flush_marked()? || in_doubt()? {
             return Err(RecordError::VolumeFailed(FailReason::FlushFailed));
         }
         Ok(())
@@ -248,6 +249,26 @@ impl RecordDir {
         .map(drop)
     }
 
+    /// Writes [`Record::rest_asked`]. A value that is there already is a
+    /// repeat: nothing is written and the call is `Ok`.
+    pub fn set_rest_asked(&self, identity: &Identity<'_>, asked: bool) -> Result<(), RecordError> {
+        self.change(identity, |record| {
+            record.rest_asked = asked;
+            Ok(())
+        })
+        .map(drop)
+    }
+
+    /// Writes [`Record::writes_in_doubt`]. Nothing takes it away. From then
+    /// on every step that the mark of a failed flush refuses is refused.
+    pub fn set_writes_in_doubt(&self, identity: &Identity<'_>) -> Result<(), RecordError> {
+        self.change(identity, |record| {
+            record.writes_in_doubt = true;
+            Ok(())
+        })
+        .map(drop)
+    }
+
     /// Writes [`Record::flushed_at_stop`]. See the field for what the caller
     /// must have seen before this call. A record in another phase than
     /// stopping is [`RecordError::Invalid`]. A record that says it already
@@ -285,6 +306,35 @@ impl RecordDir {
         self.restart(identity, Some(owner_tag), at_ms)
     }
 
+    /// Gives a record that is starting the tag of a device that is made again
+    /// for it, so that a late end of the old one ends nothing. The tag that
+    /// the record has is [`RecordError::SameOwnerTag`], a failed or marked
+    /// volume [`RecordError::VolumeFailed`], and a record in another phase
+    /// [`RecordError::PhaseMove`].
+    pub fn set_owner_tag(
+        &self,
+        identity: &Identity<'_>,
+        owner_tag: u64,
+    ) -> Result<(), RecordError> {
+        self.change(identity, |record| {
+            let from = record.phase;
+            if let Phase::Failed(reason) = from {
+                return Err(RecordError::VolumeFailed(reason));
+            }
+            self.refuse_marked()?;
+            if from != Phase::Starting {
+                let to = Phase::Starting;
+                return Err(RecordError::PhaseMove { from, to });
+            }
+            if owner_tag == record.owner_tag {
+                return Err(RecordError::SameOwnerTag);
+            }
+            record.owner_tag = owner_tag;
+            Ok(())
+        })
+        .map(drop)
+    }
+
     /// The move of [`RecordDir::start_again_as`] with the tag kept, for this
     /// crate's tests of the move. A record that is starting with a recovery is
     /// a repeat.
@@ -316,6 +366,7 @@ impl RecordDir {
                 return Err(RecordError::PhaseMove { from, to });
             }
             record.phase = Phase::Starting;
+            record.rest_asked = false;
             if let Some(owner_tag) = owner_tag {
                 record.owner_tag = owner_tag;
             }
@@ -346,6 +397,7 @@ impl RecordDir {
             self.refuse_marked()?;
             record.phase = Phase::Stopping;
             record.at_rest = true;
+            record.rest_asked = false;
             Ok(())
         })
         .map(drop)
@@ -633,6 +685,8 @@ impl RecordDir {
             if record.layers.len() >= MAX_LAYERS {
                 return Err(RecordError::LayersFull);
             }
+            // A rest that was asked for was one of the sealed file.
+            record.rest_asked = false;
             record.layers.push(layer);
             record.write = write;
             // What a stop saw says nothing of the new write file.

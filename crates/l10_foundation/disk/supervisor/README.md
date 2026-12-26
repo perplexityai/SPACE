@@ -68,7 +68,9 @@ own process as a library.
   `ThreadSync` also refuses what is not a block device with the endpoint's
   numbers. A volume whose record is failed is refused with its reason. A
   serve repeated while the record still starts, after its program is gone,
-  ends the old device first.
+  ends the old device first, and
+  the device that is made then has a new owner tag: an end of the old one that
+  had no answer can still come, and it ends nothing of the new one.
 - A record that another holds locked for too long is busy, and nothing was
   changed. A serve makes the move to serving again while the start has time
   left, and after that answers busy with the program left running. A clean
@@ -101,6 +103,14 @@ own process as a library.
   was noted, the record gets the mark. A write file that holds writes changes nothing.
   `stop` never writes the mark. The caller writes a seal's change to the
   record before it calls `rest`.
+- Before the program is asked, the record says that a rest is asked for
+  (`rest_asked`). The mark, a program that holds writes, a seal and a start
+  of the write file take it away. `start` finishes a served record that still has it,
+  by a sync and the same steps, so a `rest` that got no good answer is also
+  finished then. `start` does this for one volume after another, so each such
+  volume can make it up to `control_limit` longer, plus its record writes.
+  It is never read as rest. An older build refuses a record
+  that has it, so a node is not rolled back across it.
 - A serve of a record at rest takes its place, after the host said that the
   program is gone and the old device was ended. The device ID stays, the tag
   is new, and the old write file and the layer files that the new record does
@@ -256,7 +266,8 @@ own process as a library.
 
 A flush, and the last close, of a block device whose program stopped can wait
 without limit. So each sync runs on a thread of its own, the device is closed
-on one, and no verb, lock or `close` waits for either. A sync that is stuck
+on one, and no verb or lock waits for either. `close` waits for a sync only as
+the limits below say. A sync that is stuck
 keeps the device open until it returns, also after a stop. `close` does not
 give up the open devices: they are closed when the supervisor is dropped.
 
@@ -305,7 +316,11 @@ limit means no limit.
   directories with no record.
 - A failed sync that finds no record, after a `forget`, is only logged and
   counted. The write file can still be there.
-- `close` does not wait for a sync that runs.
+- `close` waits for a sync that runs no longer than the control limit, and at
+  most half of its own limit. A sync that still runs can then fail with nobody
+  to hear it: the record says `writes_in_doubt`, the volume reads as a failed
+  flush from then on, and no save of it is called good. Such a volume is not
+  brought back to good, also when the sync later ends well.
 - What a guest sees when its volume fails, and while a flush waits, is not
   shown.
 - A sync error that comes between the end of one supervisor and the open of
@@ -320,7 +335,8 @@ limit means no limit.
   record not at rest, and no later serve of the volume takes its place.
 - A supervisor and a program that both end after the program came to rest and
   before the record has the mark leave the record not at rest, and no later
-  serve of the volume takes its place.
+  serve of the volume takes its place. A supervisor alone that ends there is
+  finished by the next `start`.
 - A thread of a sync or of a close that never returns stays until the process
   ends.
 - No real disk failed. A test makes a failed directory sync at the
@@ -354,6 +370,11 @@ limit means no limit.
   stays removed. This holds for the removal of a deleted volume too.
 - A tree with more than 512 directories one inside the other is left. The
   start keeps a tree of another boot already at more than 64.
+- A `rest` that answers `NotInTime` can leave its intent in the record, and
+  the next start of a supervisor finishes that rest, so a guest that went on
+  writing then gets errors. Before `rest` has its first caller, one way back
+  must be named: a call that takes the intent away when the program says that
+  it serves, or the rule that such a `rest` ends the serve.
 - No test cuts the power or checks the syncs of a removal.
 - A change of a record has no time limit of its own. A write that hangs keeps
   its thread and the gate; a runtime that shuts down can wait for it.

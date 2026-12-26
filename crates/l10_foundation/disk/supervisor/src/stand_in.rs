@@ -345,6 +345,10 @@ pub(crate) struct TestDevices {
     pub(crate) fail_end: AtomicBool,
     /// An end never returns.
     pub(crate) hang_end: AtomicBool,
+    /// An end waits for `release_end`, and its answer is then kept.
+    pub(crate) hold_end: AtomicBool,
+    pub(crate) release_end: Notify,
+    pub(crate) late_ends: Mutex<Vec<(u64, Ended)>>,
     /// Run while a device is ended.
     pub(crate) at_end: Mutex<Option<Probe>>,
     log: Log,
@@ -382,6 +386,13 @@ impl Devices for TestDevices {
         }
         if self.hang_end.load(Ordering::SeqCst) {
             pending::<()>().await;
+        }
+        if self.hold_end.swap(false, Ordering::SeqCst) {
+            self.release_end.notified().await;
+            let other = lock(&self.tag).is_some_and(|tag| tag != owner_tag);
+            let answer = if other { Ended::NotOurs } else { Ended::Ended };
+            lock(&self.late_ends).push((owner_tag, answer));
+            return Ok(answer);
         }
         if self.fail_end.load(Ordering::SeqCst) {
             return Err("a made-up failure of the end".into());
@@ -641,6 +652,9 @@ impl Rig {
             calls: Mutex::default(),
         };
         let devices = TestDevices {
+            hold_end: AtomicBool::default(),
+            release_end: Notify::new(),
+            late_ends: Mutex::default(),
             tag: Mutex::default(),
             not_there: AtomicBool::default(),
             fail_end: AtomicBool::default(),

@@ -59,6 +59,10 @@ impl Supervisor {
     /// [`RecordError::NotTheWriteFile`], and nothing is written.
     ///
     /// [`RecordError::NotTheWriteFile`]: pplx_space_disk_record::RecordError::NotTheWriteFile
+    ///
+    /// After [`Rested::NotInTime`] or an error the program can be at rest
+    /// all the same, and the next [`Supervisor::start`] puts it there,
+    /// unless a seal came first.
     pub async fn rest(&self, volume: Uuid, limit: Duration) -> Result<Rested, Error> {
         Self::own(self.clone().rest_now(volume, limit)).await
     }
@@ -192,12 +196,25 @@ impl Supervisor {
         if left.is_zero() {
             return Ok(Rested::NotInTime);
         }
+        // The intent is on disk before the program can come to rest: a
+        // supervisor that goes away before the mark leaves the next one to
+        // ask again.
+        let identity = record.clone();
+        let intent = move |dir: &RecordDir| dir.set_rest_asked(&identity.identity(), true);
+        inner.change(&writing, volume, false, intent).await?;
+        inner.at(Step::RestIntended).await;
         let socket = inner.config.socket_of(volume);
         let asked = within(after(left), inner.control.rest(&socket, left)).await;
         let write = match asked {
             None | Some(Err(ControlError::TimedOut)) => return Ok(Rested::NotInTime),
             Some(Err(source)) => return Err(Error::Control { volume, source }),
-            Some(Ok(RestAnswer::HoldsWrites)) => return Ok(Rested::HoldsWrites),
+            Some(Ok(RestAnswer::HoldsWrites)) => {
+                // Nothing came to rest, so there is nothing to finish.
+                let identity = record.clone();
+                let undo = move |dir: &RecordDir| dir.set_rest_asked(&identity.identity(), false);
+                inner.change(&writing, volume, false, undo).await?;
+                return Ok(Rested::HoldsWrites);
+            }
             Some(Ok(RestAnswer::Resting { write })) => write,
         };
         inner.at(Step::RestAsked).await;
@@ -229,6 +246,29 @@ impl Supervisor {
         inner.change(&writing, volume, false, mark).await?;
         inner.at(Step::RestRecorded).await;
         Ok(Rested::AtRest)
+    }
+}
+
+impl Supervisor {
+    /// Finishes each rest that a supervisor before this one asked for and
+    /// did not record, by the same steps as [`Supervisor::rest`]: a sync of
+    /// the device, then the program. One that does not end leaves the intent
+    /// in the record, and the start goes on.
+    pub(crate) async fn finish_rests(&self) {
+        let volumes: Vec<Uuid> = self.inner.entries().keys().copied().collect();
+        for volume in volumes {
+            let Ok(Some(record)) = self.inner.read(volume).await else {
+                continue;
+            };
+            if !record.rest_asked || record.phase != Phase::Serving {
+                continue;
+            }
+            let limit = self.inner.config.control_limit;
+            let rested = self.clone().rest_now(volume, limit).await;
+            if !matches!(rested, Ok(Rested::AtRest | Rested::HoldsWrites)) {
+                tracing::warn!(%volume, ?rested, "a rest that was asked for did not end");
+            }
+        }
     }
 }
 
@@ -355,6 +395,8 @@ impl Inner {
             at_rest: false,
             flushed_at_stop: false,
             file_system_made: spec.file_system_made,
+            writes_in_doubt: false,
+            rest_asked: false,
             recoveries: Vec::new(),
             deleted: false,
         }

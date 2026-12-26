@@ -54,6 +54,8 @@ pub(crate) fn record(layers: u128) -> Record {
         at_rest: false,
         flushed_at_stop: false,
         file_system_made: false,
+        writes_in_doubt: false,
+        rest_asked: false,
         recoveries: vec![4],
         deleted: false,
     }

@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::time::Duration;
 
 use pplx_space_disk_record::{
-    FLUSH_FAILED_FILE, FailReason, Layer, LocalFile, NewWrite, Phase, Record, RecordDir,
-    RecordError, SealedLayer, WriteFile,
+    FLUSH_FAILED_FILE, FailReason, Layer, LocalFile, NewWrite, Phase, RECORD_FILE, Record,
+    RecordDir, RecordError, SealedLayer, WriteFile,
 };
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
@@ -147,6 +147,14 @@ async fn suspended(rig: &Rig, supervisor: &Supervisor, number: u128) -> VolumeSp
     spec
 }
 
+/// `record` with the intent of a rest.
+fn asked(record: Option<Record>) -> Option<Record> {
+    record.map(|mut record| {
+        record.rest_asked = true;
+        record
+    })
+}
+
 /// Makes the next task that reaches `step` wait for `inner.go`.
 fn stop_at(supervisor: &Supervisor, step: Cut) -> Arc<Notify> {
     let reached = Arc::new(Notify::new());
@@ -214,7 +222,8 @@ async fn the_mark_is_written_only_after_a_sync_that_ended_well_and_an_answer_tha
             ..
         })
     ));
-    assert_eq!(rig.record(spec.id), before);
+    // The program may have come to rest, so the intent stays.
+    assert_eq!(rig.record(spec.id), asked(before));
     rig.calls();
     let rested = supervisor.rest(spec.id, SECOND).await.unwrap();
     assert_eq!(rested, Rested::AtRest);
@@ -250,7 +259,7 @@ async fn a_rest_writes_no_mark_without_the_word_that_no_flush_failed() {
         word(7, Some(true)),
     ];
     *lock(&rig.control.script) = Some(VecDeque::from(answers));
-    let before = rig.record(spec.id);
+    let before = asked(rig.record(spec.id));
     for expected in [Rested::NotKnown, Rested::NotKnown, Rested::NotInTime] {
         let rested = supervisor.rest(spec.id, SECOND).await.unwrap();
         assert_eq!(rested, expected);
@@ -659,6 +668,8 @@ async fn a_volume_that_may_have_been_written_gets_no_mark() {
             at_rest: false,
             flushed_at_stop: false,
             file_system_made: true,
+            writes_in_doubt: false,
+            rest_asked: false,
             recoveries,
             deleted: false,
         };
@@ -2376,4 +2387,196 @@ async fn a_failure_of_the_first_serve_fails_the_third_after_its_seal() {
     seal_now(&rig, &supervisor, spec.id).await;
     fail_the_held_sync(&rig, old).await;
     still_failed(&rig, &supervisor, spec.id);
+}
+
+/// Takes a first supervisor to `step` of a rest and leaves its task there,
+/// as if the process had ended.
+async fn gone_at(rig: &Rig, step: Cut) -> (Supervisor, VolumeSpec) {
+    let (first, _) = rig.start().await;
+    let spec = rig.spec(1);
+    first.serve(spec.clone()).await.unwrap();
+    let reached = stop_at(&first, step);
+    let (one, id) = (first.clone(), spec.id);
+    drop(tokio::spawn(async move { one.rest(id, SECOND).await }));
+    reached.notified().await;
+    rig.calls();
+    (first, spec)
+}
+
+fn asks(rig: &Rig) -> usize {
+    rig.calls().iter().filter(|call| *call == "rest").count()
+}
+
+/// The next supervisor asks again when the first one goes away between the
+/// intent and the mark, and marks once.
+#[tokio::test]
+async fn a_rest_that_was_not_recorded_is_finished_by_the_next_supervisor() {
+    for step in [Cut::RestIntended, Cut::RestAsked] {
+        let rig = Rig::new();
+        let (_first, spec) = gone_at(&rig, step).await;
+        let record = rig.record(spec.id).unwrap();
+        assert!(record.rest_asked && !record.at_rest, "{step:?} {record:?}");
+        let syncs = rig.sync.syncs.asked.load(SeqCst);
+        let (next, _) = rig.start().await;
+        assert!(rig.sync.syncs.asked.load(SeqCst) > syncs, "{step:?}");
+        assert_eq!(asks(&rig), 1, "{step:?}");
+        let record = rig.record(spec.id).unwrap();
+        assert!(record.at_rest && !record.rest_asked, "{step:?} {record:?}");
+        assert_eq!(next.endpoint(spec.id), None, "{step:?}");
+        next.close().await.unwrap();
+        let (_third, _) = rig.start().await;
+        assert_eq!(asks(&rig), 0, "{step:?}");
+    }
+}
+
+/// The intent alone is not a mark: with no good answer the record is not at
+/// rest, and no later serve takes it as one.
+#[tokio::test]
+async fn the_intent_of_a_rest_alone_is_never_read_as_rest() {
+    let rig = Rig::new();
+    let (_first, spec) = gone_at(&rig, Cut::RestIntended).await;
+    // The open and the start each ask for health before the rest is asked.
+    let word = || says(MgrPhase::Serving, 7, 100);
+    *lock(&rig.control.script) = Some(VecDeque::from([word(), word(), Step::Fails]));
+    let (next, _) = rig.start().await;
+    assert_eq!(asks(&rig), 1);
+    let record = rig.record(spec.id).unwrap();
+    assert!(record.rest_asked && !record.at_rest, "{record:?}");
+    next.stop(spec.id, StopMode::Forced).await.unwrap();
+    assert!(!rig.record(spec.id).unwrap().at_rest);
+    let served = next.serve(self::next(&rig, &spec, 3001)).await;
+    assert!(why(served).is_some());
+}
+
+/// A program that holds writes did not come to rest: the intent goes away
+/// and the volume is served as before.
+#[tokio::test]
+async fn the_intent_of_a_rest_is_taken_away_when_the_program_holds_writes() {
+    let rig = Rig::new();
+    let (_first, spec) = gone_at(&rig, Cut::RestIntended).await;
+    let word = || says(MgrPhase::Serving, 7, 100);
+    let holds = Step::Rests(RestAnswer::HoldsWrites);
+    *lock(&rig.control.script) = Some(VecDeque::from([word(), word(), holds]));
+    let (next, _) = rig.start().await;
+    assert_eq!(asks(&rig), 1);
+    let record = rig.record(spec.id).unwrap();
+    assert!(!record.rest_asked && !record.at_rest, "{record:?}");
+    assert_eq!(record.phase, Phase::Serving);
+    assert!(next.endpoint(spec.id).is_some());
+}
+
+/// A volume that is started again after its rest did not end is served: the
+/// next supervisor must not put it at rest.
+#[tokio::test]
+async fn a_start_again_takes_the_intent_of_a_rest_away() {
+    let rig = Rig::new();
+    let (_first, spec) = gone_at(&rig, Cut::RestIntended).await;
+    let word = || says(MgrPhase::Serving, 7, 100);
+    *lock(&rig.control.script) = Some(VecDeque::from([word(), word(), Step::Fails]));
+    let (next, _) = rig.start().await;
+    *lock(&rig.control.script) = None;
+    next.stop(spec.id, StopMode::Forced).await.unwrap();
+    next.serve_again(spec.clone()).await.unwrap();
+    assert!(!rig.record(spec.id).unwrap().rest_asked);
+    next.close().await.unwrap();
+    rig.calls();
+    let (third, _) = rig.start().await;
+    assert_eq!(asks(&rig), 0);
+    assert!(third.endpoint(spec.id).is_some());
+}
+
+/// A seal after a rest that was not in time: the intent was one of the old
+/// write file, so the next supervisor does not put the volume at rest.
+#[tokio::test]
+async fn a_seal_takes_the_intent_of_a_rest_away() {
+    let rig = Rig::new();
+    let (first, _) = rig.start().await;
+    let spec = rig.spec(1);
+    first.serve(spec.clone()).await.unwrap();
+    *lock(&rig.control.script) = Some(VecDeque::from([Step::Hangs]));
+    let rested = first.rest(spec.id, SECOND).await.unwrap();
+    assert_eq!(rested, Rested::NotInTime);
+    assert!(rig.record(spec.id).unwrap().rest_asked);
+    *lock(&rig.control.script) = None;
+    seal_now(&rig, &first, spec.id).await;
+    assert!(!rig.record(spec.id).unwrap().rest_asked);
+    first.close().await.unwrap();
+    rig.calls();
+    let (next, _) = rig.start().await;
+    assert_eq!(asks(&rig), 0);
+    let record = rig.record(spec.id).unwrap();
+    assert!(
+        !record.at_rest && record.phase == Phase::Serving,
+        "{record:?}"
+    );
+    assert!(next.endpoint(spec.id).is_some());
+}
+
+#[tokio::test]
+async fn a_forget_of_a_kept_volume_that_was_refused_passes_once_the_cause_is_gone() {
+    let rig = Rig::new();
+    let (supervisor, _) = rig.start().await;
+    let spec = suspended(&rig, &supervisor, 1).await;
+    let mode = rig.kept(spec.id);
+    let before = rig.record(spec.id);
+    let refused = supervisor.forget(spec.id, mode).await;
+    assert_eq!(why(refused), Some(Why::LayerNotStored));
+    assert_eq!(rig.record(spec.id), before);
+    key(&supervisor, &spec, spec.write.id, "key-1")
+        .await
+        .unwrap();
+    let stray = rig.config.directory_of(spec.id).join("stray");
+    std::fs::write(&stray, b"made-up bytes").unwrap();
+    let refused = supervisor.forget(spec.id, mode).await;
+    assert_eq!(why(refused), Some(Why::FilesStand));
+    std::fs::remove_file(&stray).unwrap();
+    supervisor.forget(spec.id, mode).await.unwrap();
+    assert_eq!(rig.record(spec.id), None);
+}
+
+#[tokio::test]
+async fn a_forget_of_a_kept_volume_whose_record_cannot_be_read_removes_nothing() {
+    let rig = Rig::new();
+    let (supervisor, _) = rig.start().await;
+    let spec = suspended(&rig, &supervisor, 1).await;
+    let record = rig.config.directory_of(spec.id).join(RECORD_FILE);
+    std::fs::write(&record, b"made-up bytes").unwrap();
+    rig.calls();
+    let refused = supervisor.forget(spec.id, VolumeKept).await;
+    assert!(matches!(refused, Err(Error::Record { .. })), "{refused:?}");
+    assert_eq!(std::fs::read(&record).unwrap(), b"made-up bytes");
+    assert!(rig.calls().is_empty());
+}
+
+#[tokio::test]
+async fn a_forget_of_a_kept_volume_loses_to_a_serve_that_comes_while_it_waits() {
+    let rig = Rig::new();
+    let (supervisor, _) = rig.start().await;
+    let spec = suspended(&rig, &supervisor, 1).await;
+    key(&supervisor, &spec, spec.write.id, "key-1")
+        .await
+        .unwrap();
+    let again = next(&rig, &spec, 3001);
+    let directory = rig.config.directory_of(spec.id);
+    let files: Vec<_> = std::fs::read_dir(&directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|end| end == "data"))
+        .map(|path| (std::fs::read(&path).unwrap(), path))
+        .collect();
+    let mode = rig.kept(spec.id);
+    let reached = stop_at(&supervisor, Cut::ForgetDeviceEnded);
+    let (one, volume) = (supervisor.clone(), spec.id);
+    let forget = tokio::spawn(async move { one.forget(volume, mode).await });
+    reached.notified().await;
+    *lock(&supervisor.inner.stop_at) = None;
+    // The forget asked for a directory with no file; the serve needs them.
+    for (bytes, path) in files {
+        std::fs::write(path, bytes).unwrap();
+    }
+    supervisor.serve(again).await.unwrap();
+    supervisor.inner.go.notify_one();
+    assert_eq!(why(forget.await.unwrap()), Some(Why::Ended));
+    let record = rig.record(spec.id).unwrap();
+    assert_eq!(record.phase, Phase::Serving);
 }

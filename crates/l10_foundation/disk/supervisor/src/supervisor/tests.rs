@@ -19,6 +19,7 @@ use super::{
     DeviceEnd, Found, LastFlush, OpenReport, RootSync, Step as Cut, StopMode, Stopped, Supervisor,
     VolumeSpec,
 };
+use crate::Ended;
 use crate::ForgetMode::{VolumeDeleted, VolumeKept};
 use crate::Rested;
 use crate::control::RestAnswer;
@@ -57,6 +58,8 @@ fn written(spec: &VolumeSpec, device_id: u32, owner_tag: u64, phase: Phase) -> O
         at_rest: false,
         flushed_at_stop: false,
         file_system_made: true,
+        writes_in_doubt: false,
+        rest_asked: false,
         recoveries: Vec::new(),
         deleted: false,
     })
@@ -369,9 +372,9 @@ async fn a_serve_of_a_record_that_starts_goes_on_with_its_device_id_and_tag() {
     let (supervisor, _) = rig.start().await;
     rig.calls();
     assert_eq!(supervisor.serve(spec.clone()).await.unwrap(), device(9));
-    let start = "start 9 55 Some(Starting)";
+    let start = "start 9 100 Some(Starting)";
     assert_eq!(rig.calls()[..3], ["state", "end 9 55", start]);
-    assert_eq!(rig.record(spec.id), written(&spec, 9, 55, Phase::Serving));
+    assert_eq!(rig.record(spec.id), written(&spec, 9, 100, Phase::Serving));
     // Two serves of one volume at once run one after the other.
     let spec = rig.spec(2);
     let (one, other) = tokio::join!(supervisor.serve(spec.clone()), supervisor.serve(spec));
@@ -1525,7 +1528,7 @@ async fn a_repeated_serve_whose_program_is_gone_ends_the_old_device_before_the_s
     let (supervisor, _) = rig.start().await;
     rig.calls();
     supervisor.serve(spec).await.unwrap();
-    let start = "start 7 55 Some(Starting)";
+    let start = "start 7 100 Some(Starting)";
     assert_eq!(rig.calls()[..3], ["state", "end 7 55", start]);
 }
 
@@ -1617,7 +1620,7 @@ async fn a_serve_starts_nothing_while_the_old_device_cannot_be_ended() {
     assert_eq!(rig.calls(), ["state", "end 7 55"]);
     rig.devices.fail_end.store(false, SeqCst);
     supervisor.serve(spec).await.unwrap();
-    let start = "start 7 55 Some(Starting)";
+    let start = "start 7 100 Some(Starting)";
     assert_eq!(rig.calls()[..3], ["state", "end 7 55", start]);
 }
 
@@ -2265,8 +2268,17 @@ async fn a_rest_whose_mark_fails_after_the_write_leaves_no_endpoint() {
     // After the rest the program is asked whether a flush had failed.
     let word = says(MgrPhase::Serving, 7, 100);
     *lock(&rig.control.script) = Some(VecDeque::from([answer, word]));
+    // Armed once the intent is written, so that the mark is what fails.
+    let reached = Arc::new(Notify::new());
+    *lock(&supervisor.inner.stop_at) =
+        Some((crate::supervisor::Step::RestAsked, Arc::clone(&reached)));
+    let (one, id) = (supervisor.clone(), spec.id);
+    let rest = tokio::spawn(async move { one.rest(id, SECOND).await });
+    reached.notified().await;
     fail_next_change(&supervisor);
-    let rested = supervisor.rest(spec.id, SECOND).await;
+    *lock(&supervisor.inner.stop_at) = None;
+    supervisor.inner.go.notify_one();
+    let rested = rest.await.unwrap();
     assert!(matches!(rested, Err(Error::Record { .. })), "{rested:?}");
     assert_eq!(supervisor.endpoint(spec.id), None);
     let again = supervisor.rest(spec.id, SECOND).await.unwrap();
@@ -2306,4 +2318,29 @@ async fn a_program_that_is_starting_again_when_its_device_opens_is_not_served() 
         matches!(&served, Err(Error::StartFailed { cause: told, .. }) if *told == cause),
         "{served:?}"
     );
+}
+
+/// The end of an old device that lands after the device was made again is
+/// refused: it was sent for the old tag.
+#[tokio::test]
+async fn an_old_end_that_lands_late_ends_nothing_of_the_new_device() {
+    let mut rig = Rig::new();
+    rig.config.device_limit = 20 * MS;
+    let spec = rig.spec(1);
+    put(&rig, &spec, BOOT, 7, Phase::Starting);
+    let (first, _) = rig.start().await;
+    rig.devices.hold_end.store(true, SeqCst);
+    assert_eq!(device_error(first.serve(spec.clone()).await), NO_ANSWER);
+    let (next, _) = rig.start().await;
+    next.serve(spec.clone()).await.unwrap();
+    let tag = rig.record(spec.id).unwrap().owner_tag;
+    assert_ne!(tag, 55);
+    *lock(&rig.devices.tag) = Some(tag);
+    rig.devices.release_end.notify_one();
+    while lock(&rig.devices.late_ends).is_empty() {
+        tokio::task::yield_now().await;
+    }
+    let late = lock(&rig.devices.late_ends).clone();
+    assert!(matches!(late[..], [(55, Ended::NotOurs)]), "{late:?}");
+    assert_eq!(next.endpoint(spec.id), Some(device(7)));
 }

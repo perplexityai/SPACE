@@ -801,9 +801,16 @@ async fn a_supervisor_that_goes_away_at_any_step_is_finished_by_the_next_one() {
         let whole = run(verb, step, false).await;
         let finished = run(verb, step, true).await;
         // The tag of a new attach is taken before the old device is ended,
-        // so a supervisor that goes away there has used up exactly one.
-        let expected = if matches!((verb, step), (Verb::Replace, Step::ReplaceChecked)) {
-            let (first, next) = ("(Serving, 7, 101)", "(Serving, 7, 102)");
+        // so a supervisor that goes away there has used up exactly one. A
+        // device that the next one makes again has a tag of its own.
+        let changed = match (verb, step) {
+            (Verb::Replace, Step::ReplaceChecked | Step::ReplaceRecorded) => {
+                Some(("(Serving, 7, 101)", "(Serving, 7, 102)"))
+            }
+            (Verb::Serve, Step::ServeRecorded) => Some(("(Serving, 7, 100)", "(Serving, 7, 101)")),
+            _ => None,
+        };
+        let expected = if let Some((first, next)) = changed {
             assert!(whole.contains(first), "{whole}");
             whole.replace(first, next)
         } else {
@@ -2391,11 +2398,110 @@ async fn a_sync_that_waits_behind_another_starts_no_flush_after_a_close() {
     }
     supervisor.close().await.unwrap();
     rig.sync.syncs.release.notify_one();
-    assert_eq!(running.await.unwrap().unwrap(), Synced::Done);
+    // The close wrote that writes are in doubt, so this one is not done.
+    let ran = running.await.unwrap();
+    assert!(matches!(ran, Err(Error::Closed)), "{ran:?}");
     // A flush that began now would take this and answer.
     rig.sync.syncs.release.notify_one();
     let waited = timeout(10 * SECOND, waiting).await;
     let waited = waited.expect("the second call did not end").unwrap();
     assert!(matches!(waited, Err(Error::Closed)), "{waited:?}");
     assert_eq!(rig.sync.syncs.asked.load(SeqCst), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_close_that_leaves_a_sync_running_says_the_writes_are_in_doubt() {
+    let rig = Rig::new();
+    let (supervisor, spec) = served(&rig).await;
+    rig.sync.syncs.held.store(true, SeqCst);
+    let call = syncing(&rig, &supervisor, spec.id, 1).await;
+    let closed = timeout(60 * SECOND, supervisor.close()).await;
+    closed.expect("the close waits a short time only").unwrap();
+    assert!(rig.record(spec.id).unwrap().writes_in_doubt);
+    call.abort();
+    let (next, report) = rig.opened().await;
+    assert_eq!(report.volumes, [(spec.id, Found::FlushFailed)]);
+    let state = Some(VolumeState::Failed(FailReason::FlushFailed));
+    assert_eq!(next.state(spec.id), state);
+    assert_eq!(next.sync_device(spec.id, SECOND).await.unwrap(), FAILED);
+    let stopped = next.stop(spec.id, StopMode::Clean).await.unwrap();
+    assert_eq!(stopped.flush, LastFlush::Failed);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_sync_that_ends_while_the_close_waits_for_it_leaves_no_doubt() {
+    let rig = Rig::new();
+    let (supervisor, spec) = served(&rig).await;
+    rig.sync.syncs.held.store(true, SeqCst);
+    let call = syncing(&rig, &supervisor, spec.id, 1).await;
+    let other = supervisor.clone();
+    let closing = tokio::spawn(async move { other.close().await });
+    while supervisor.inner.usable().is_ok() {
+        tokio::task::yield_now().await;
+    }
+    rig.sync.syncs.release.notify_one();
+    closing.await.unwrap().unwrap();
+    assert!(!rig.record(spec.id).unwrap().writes_in_doubt);
+    drop(call);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_close_that_cannot_write_the_doubt_names_the_volume() {
+    let rig = Rig::new();
+    let (supervisor, spec) = served(&rig).await;
+    rig.sync.syncs.held.store(true, SeqCst);
+    let call = syncing(&rig, &supervisor, spec.id, 1).await;
+    lock(&supervisor.inner.unwritable).insert(spec.id);
+    let closed = supervisor.close().await;
+    assert_eq!(closed, unrecorded(&[spec.id]));
+    call.abort();
+}
+
+/// Closes over held syncs of `volumes` volumes while no read of a record
+/// comes back: the runtime's one blocking thread is held.
+fn close_while_no_record_can_be_read(volumes: u128) {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let mut rig = Rig::new();
+        rig.config.close_limit = Duration::from_millis(200);
+        let (supervisor, _) = rig.start().await;
+        rig.sync.syncs.held.store(true, SeqCst);
+        let (mut ids, mut calls) = (Vec::new(), Vec::new());
+        for number in 1..=volumes {
+            let spec = rig.spec(number);
+            supervisor.serve(spec.clone()).await.unwrap();
+            let nth = u64::try_from(number).unwrap();
+            calls.push(syncing(&rig, &supervisor, spec.id, nth).await);
+            ids.push(spec.id);
+        }
+        let (begun, has_begun) = std::sync::mpsc::channel::<()>();
+        let (release, hung) = std::sync::mpsc::channel::<()>();
+        let blocker = tokio::task::spawn_blocking(move || {
+            begun.send(()).unwrap();
+            let _ = hung.recv_timeout(20 * SECOND);
+        });
+        has_begun.recv_timeout(10 * SECOND).unwrap();
+        let closed = timeout(5 * SECOND, supervisor.close()).await;
+        release.send(()).unwrap();
+        blocker.await.unwrap();
+        for call in calls {
+            call.abort();
+        }
+        let closed = closed.expect("the close passed its limit");
+        assert_eq!(closed, unrecorded(&ids));
+    });
+}
+
+#[test]
+fn a_close_cut_while_it_reads_for_the_doubt_names_the_volume() {
+    close_while_no_record_can_be_read(1);
+}
+
+#[test]
+fn a_close_cut_at_its_first_read_for_the_doubt_names_every_volume() {
+    close_while_no_record_can_be_read(2);
 }
