@@ -9,8 +9,8 @@ use super::port_readwrite_open::{
 use crate::lsmt_file::backend::local::LocalFile;
 use crate::lsmt_file::error::{Result, bail};
 use crate::lsmt_file::io::virtual_file::VirtualFile;
-use crate::lsmt_file::{open_file_ro, open_file_rw};
 use crate::lsmt_file::{LSMTFile, LSMTFileType, LayerInfo, RwLayout, create_file_rw};
+use crate::lsmt_file::{open_file_ro, open_file_rw};
 use crate::lsmt_index::format::{DiskSegmentMapping, NO_PHYSICAL_OFFSET};
 use crate::lsmt_index::index::{LogIndex, ReadOnlyIndex, Segment, SegmentMapping};
 use async_trait::async_trait;
