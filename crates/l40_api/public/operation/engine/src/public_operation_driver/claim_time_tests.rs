@@ -398,9 +398,9 @@ async fn the_time_of_the_claim_counts_from_the_send_of_a_renewal() -> TestDbResu
 async fn work_whose_time_is_gone_before_the_attempt_never_runs() -> TestDbResult<()> {
     let db = pg_test_db().await?;
     let store = PublicOperationStore::new(db.pool.clone());
-    let claim = claimed(&store, OperationKind::WakeSandbox, "sbx_time_gone", SIX).await?;
+    let mut claim = claimed(&store, OperationKind::WakeSandbox, "sbx_time_gone", SIX).await?;
+    claim.1.claim_sent -= Duration::from_millis(5_500);
     let operation = claim.1.clone();
-    tokio::time::sleep(Duration::from_millis(5_500)).await;
     let (hand, execution) = work();
     hand.finish(result(OperationState::Succeeded, None));
     let ended = Driven::new(store, claim, SIX, execution).end().await?;

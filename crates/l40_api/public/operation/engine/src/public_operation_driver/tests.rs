@@ -486,6 +486,11 @@ async fn a_success_that_ends_with_json_null_is_stored_and_read_with_no_result() 
             .ok_or("the operation exists")?;
         assert_eq!(record.state, OperationState::Succeeded);
         assert_eq!(record.result, None, "{stored}");
+        let admin = store
+            .fetch_operation_admin(operation.id)
+            .await?
+            .ok_or("the operation exists")?;
+        assert_eq!(admin.result, None, "admin, {stored}");
     }
     Ok(())
 }

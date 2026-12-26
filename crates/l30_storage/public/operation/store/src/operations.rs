@@ -129,7 +129,11 @@ impl From<PublicOperationDecodeRow> for PublicOperationRow {
             progress_message: record.progress_message,
             terminal_error_code: record.terminal_error_code,
             terminal_error_json: record.terminal_error_json.map(|json| json.0),
-            result_json: record.result_json.map(|json| json.0),
+            // JSON null is no result, also in a row that already holds it.
+            result_json: record
+                .result_json
+                .map(|json| json.0)
+                .filter(|result| !result.is_null()),
             attempts: record.attempts,
             requested_at: record.requested_at,
             next_attempt_at: record.next_attempt_at,
