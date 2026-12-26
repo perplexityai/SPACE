@@ -1527,7 +1527,7 @@ async fn a_detach_waits_for_an_upload_in_flight_and_its_clear() {
     process.stop().await;
 }
 
-// After a move no act may touch the files, so the detach waits for none.
+// After a move the detach waits for no act: one that still runs can still write the merged file.
 #[tokio::test(start_paused = true)]
 async fn a_detach_after_a_move_is_done_while_the_build_goes_on() {
     let acts = ActsRuntime::new();
