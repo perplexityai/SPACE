@@ -1185,7 +1185,8 @@ async fn setup_claimed_k8s_create_execution(
     let updated_at: time::OffsetDateTime = sqlx::query_scalar(
         "UPDATE sandbox_k8s_executions \
          SET activation_attempt_id = $1, \
-             activation_attempt_expires_at = NOW() + INTERVAL '5 minutes' \
+             activation_attempt_expires_at = NOW() + INTERVAL '5 minutes', \
+             activation_attempt_target_state = 'started' \
          WHERE sandbox_id = $2 AND generation = 1 \
          RETURNING updated_at",
     )
