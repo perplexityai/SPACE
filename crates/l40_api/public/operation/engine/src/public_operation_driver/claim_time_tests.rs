@@ -497,6 +497,24 @@ async fn a_first_start_that_never_ran_still_expires_past_its_deadline() -> TestD
 }
 
 #[tokio::test]
+async fn a_create_canceled_at_hand_back_reads_as_never_started() -> TestDbResult<()> {
+    let db = pg_test_db().await?;
+    let store = PublicOperationStore::new(db.pool.clone());
+    let claim = late_claim(&store, OperationKind::CreateSandbox, "sbx_late_deleted").await?;
+    let operation = claim.1.clone();
+    create(&store, OperationKind::DeleteSandbox, "sbx_late_deleted").await?;
+    drive_late(store, claim).await??;
+    let stored = sqlx::query_as::<_, (String, bool, i32)>(sql!(
+        "SELECT state, started_at IS NULL, attempts FROM public_operations WHERE operation_id = $1"
+    ))
+    .bind(operation.id.as_uuid())
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(stored, ("canceled".to_owned(), true, 0));
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_late_second_claim_keeps_the_start_mark() -> TestDbResult<()> {
     let db = pg_test_db().await?;
     let store = PublicOperationStore::new(db.pool.clone());
@@ -545,13 +563,20 @@ async fn a_hand_back_that_fails_undoes_nothing() -> TestDbResult<()> {
     ] {
         sqlx::query(statement).execute(&db.pool).await?;
     }
-    drive_late(store, claim)
+    drive_late(store.clone(), claim)
         .await?
         .expect_err("the database refused the hand-back");
     assert_eq!(
         start_mark(&db.pool, &operation).await?,
         ("running".to_owned(), token, true)
     );
+    // The mark stays, so a takeover reads as a later start, which has no
+    // deadline gate: what a claimant lost before its work ran leaves too.
+    sqlx::query(sql!("DROP TRIGGER refuse_requeue ON public_operations"))
+        .execute(&db.pool)
+        .await?;
+    let taken = take_over(&db.pool, &store, &operation, SIX, true).await?;
+    assert_eq!(taken.1.age_at_first_claim_secs, None);
     Ok(())
 }
 
@@ -571,9 +596,11 @@ async fn work_that_ran_is_not_handed_back() -> TestDbResult<()> {
     assert!(hand.started());
     // The only connection of the replica, held: no renewal is answered.
     let held = driven.while_driving(pool.acquire()).await?;
+    tokio::time::pause();
     driven
         .while_driving(tokio::time::sleep(Duration::from_secs(7)))
         .await;
+    tokio::time::resume();
     // Free again, so that a release, were there one, would reach the row.
     drop(held);
     let (_, outcome) = driven.end().await??;

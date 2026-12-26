@@ -2853,6 +2853,22 @@ async fn release_claimed_operation(
         && kind == OperationKind::CreateSandbox.as_str()
         && let Some(delete_id) = superseding_delete_tx(&mut tx, input.operation_id).await?
     {
+        // Work that never ran keeps neither its attempt nor its start mark,
+        // canceled here as when it is queued again.
+        if input.undo_first_start {
+            operation_store::operations::requeue_claimed(
+                &mut tx,
+                input.operation_id,
+                &input.claim_token,
+                operation_store::operations::Requeue {
+                    progress_message: &input.progress_message,
+                    retry_after_secs: input.retry_after.as_secs_f64(),
+                    count_attempt: input.count_attempt,
+                    undo_first_start: true,
+                },
+            )
+            .await?;
+        }
         let duration_ms = cancel_superseded_create_tx(
             &mut tx,
             input.operation_id,
