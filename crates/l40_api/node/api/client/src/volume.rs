@@ -209,6 +209,8 @@ impl AttachVolumeRequest {
             Some("write_start")
         } else if !self.go_on_from_attachment_id.is_empty() {
             Some("go_on_from_attachment_id")
+        } else if self.discard_unsaved_writes {
+            Some("discard_unsaved_writes")
         } else {
             None
         }

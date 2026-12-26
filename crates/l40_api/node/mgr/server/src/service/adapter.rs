@@ -337,6 +337,11 @@ impl NodeManager for NodeManagerService {
                 "AttachSandboxVolume.write_start is not read yet",
             ));
         }
+        if request.discard_unsaved_writes {
+            return Err(Status::unimplemented(
+                "AttachSandboxVolume.discard_unsaved_writes is not read yet",
+            ));
+        }
         Err(Status::unimplemented(
             "attach of a sandbox volume is not served yet",
         ))

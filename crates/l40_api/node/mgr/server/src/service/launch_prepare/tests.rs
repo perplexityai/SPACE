@@ -1488,6 +1488,28 @@ async fn an_attach_that_names_how_its_write_file_begins_is_refused_by_name() {
 }
 
 #[tokio::test]
+async fn an_attach_that_discards_unsaved_writes_is_refused_by_name() {
+    use crate::proto::node_manager_server::NodeManager;
+    let service = crate::service::tests::service_tests::service_for_unit_tests().await;
+
+    let status = service
+        .attach_sandbox_volume(crate::service::tests::service_tests::root_request(
+            crate::proto::AttachSandboxVolumeRequest {
+                discard_unsaved_writes: true,
+                ..Default::default()
+            },
+        ))
+        .await
+        .unwrap_err();
+
+    assert_eq!(status.code(), tonic::Code::Unimplemented);
+    assert!(
+        status.message().contains("discard_unsaved_writes"),
+        "{status}"
+    );
+}
+
+#[tokio::test]
 async fn a_pause_that_names_volumes_to_restore_is_refused_by_name() {
     use crate::proto::node_manager_server::NodeManager;
     let service = crate::service::tests::service_tests::service_for_unit_tests().await;

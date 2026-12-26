@@ -1740,6 +1740,9 @@ message AttachSandboxVolumesForStartResponse {
     // the store says.
     space.node.v1.VolumeWriteStart write_start = 11;
     repeated string go_on_from_attachment_id = 12;
+    // For AttachSandboxVolumeRequest, copied as it is. False until the store
+    // says.
+    bool discard_unsaved_writes = 13;
   }
 
   Outcome outcome = 1;
