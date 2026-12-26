@@ -992,3 +992,122 @@ async fn an_inline_claim_after_a_long_insert_is_fresh() -> TestDbResult<()> {
     assert_eq!(report.succeeded, 1);
     Ok(())
 }
+
+/// The renewal waited for the row longer than a claim lives. It is stamped
+/// with the time it was sent, so it is stale when it is answered, and another
+/// claimant takes the operation at once.
+#[tokio::test]
+async fn a_renewal_answered_stale_does_not_let_the_work_go_on() -> TestDbResult<()> {
+    let db = pg_test_db_with_max_connections(8).await?;
+    let second = PublicOperationStore::new(db.pool.clone());
+    let pool = replica(&db, 2).await?;
+    let claim = claimed(&second, OperationKind::WakeSandbox, "sbx_stale_answer", SIX).await?;
+    let operation = claim.1.clone();
+    let (hand, execution) = work();
+    let first = PublicOperationStore::new(pool.clone());
+    let mut driven = Driven::new(first, claim, SIX, execution);
+    driven.poll_once().await;
+    assert!(hand.started());
+    let mut tx = db.pool.begin().await?;
+    let before = sqlx::query_scalar::<_, String>(sql!(
+        "SELECT claimed_at::text FROM public_operations WHERE operation_id = $1 FOR UPDATE"
+    ))
+    .bind(operation.id.as_uuid())
+    .fetch_one(&mut *tx)
+    .await?;
+    driven
+        .while_driving(tokio::time::sleep_until(
+            operation.claim_sent + Duration::from_secs(13),
+        ))
+        .await;
+    tx.commit().await?;
+    // The first is not polled here: its renewal is at the server already.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let (after, _) = sqlx::query_as::<_, (String, f64)>(sql!(
+        "SELECT claimed_at::text, EXTRACT(EPOCH FROM clock_timestamp() - claimed_at)::float8 FROM public_operations WHERE operation_id = $1"
+    ))
+    .bind(operation.id.as_uuid())
+    .fetch_one(&db.pool)
+    .await?;
+    assert_ne!(before, after, "the case needs an answered renewal");
+    let taken = claim_now(&second, operation.kind, SIX, true)
+        .await?
+        .ok_or("the second could not take the claim")?;
+    let ran_on = driven.work_runs(&hand).await;
+    let (_, outcome) = driven.end().await??;
+    let (_, token, _, _) = row(&db.pool, &operation).await?;
+    assert_eq!((outcome, token), (ExecutionOutcome::Lost, taken.0));
+    assert!(!ran_on, "the first runs beside the second");
+    Ok(())
+}
+
+/// A renewal never gets its answer, and another claimant that took the
+/// operation holds its row when the look reads it.
+#[tokio::test]
+async fn a_renewal_with_no_answer_does_not_run_the_work_beside_the_next_claimant()
+-> TestDbResult<()> {
+    let db = pg_test_db_with_max_connections(8).await?;
+    let second = PublicOperationStore::new(db.pool.clone());
+    let pool = replica(&db, 2).await?;
+    let claim = claimed(
+        &second,
+        OperationKind::WakeSandbox,
+        "sbx_no_answer_held",
+        SIX,
+    )
+    .await?;
+    let operation = claim.1.clone();
+    let (hand, execution) = work();
+    let first = PublicOperationStore::new(pool.clone());
+    let mut driven = Driven::new(first, claim, SIX, execution);
+    driven.poll_once().await;
+    assert!(hand.started());
+    for statement in [
+        sql!(
+            "CREATE FUNCTION hold_renewal() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF current_setting('test.hold_renewal', true) = '1' THEN PERFORM pg_advisory_xact_lock_shared(7701); END IF; RETURN NULL; END $$"
+        ),
+        sql!(
+            "CREATE TRIGGER hold_renewal BEFORE UPDATE ON public_operations FOR EACH STATEMENT EXECUTE FUNCTION hold_renewal()"
+        ),
+    ] {
+        sqlx::query(statement).execute(&db.pool).await?;
+    }
+    let mut no_answer = db.pool.begin().await?;
+    sqlx::query(sql!("SELECT pg_advisory_xact_lock(7701)"))
+        .execute(&mut *no_answer)
+        .await?;
+    let mut one = pool.acquire().await?;
+    let mut two = pool.acquire().await?;
+    for connection in [&mut one, &mut two] {
+        sqlx::query(sql!("SET test.hold_renewal = '1'"))
+            .execute(&mut **connection)
+            .await?;
+    }
+    let taken = driven
+        .while_driving(take_over(&db.pool, &second, &operation, SIX, false))
+        .await?;
+    let mut tx = db.pool.begin().await?;
+    sqlx::query(sql!(
+        "SELECT 1 FROM public_operations WHERE operation_id = $1 FOR UPDATE"
+    ))
+    .bind(operation.id.as_uuid())
+    .execute(&mut *tx)
+    .await?;
+    drop(one);
+    drop(two);
+    let mut beside = 0;
+    for _ in 0..20 {
+        driven
+            .while_driving(tokio::time::sleep(Duration::from_millis(100)))
+            .await;
+        beside += i32::from(driven.work_runs(&hand).await);
+    }
+    let (_, token, _, _) = row(&db.pool, &operation).await?;
+    assert_eq!(token, taken.0);
+    tx.commit().await?;
+    no_answer.commit().await?;
+    let (_, outcome) = driven.end().await??;
+    assert_eq!(outcome, ExecutionOutcome::Lost);
+    assert_eq!(beside, 0, "the first runs beside the second");
+    Ok(())
+}

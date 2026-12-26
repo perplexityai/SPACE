@@ -518,14 +518,21 @@ where
     if tokio::time::Instant::now() >= run_out.deadline() {
         return Ok(None);
     }
+    // Set while the latest renewal was answered too late to say that the claim
+    // is still held: the next one is sent at once and the work stays stopped.
+    let mut stopped = false;
     loop {
-        // The work is asked first, here and below: what has just finished is
-        // recorded, though its time ran out in the same moment.
-        tokio::select! {
-            biased;
-            executed = &mut execution => return Ok(Some(executed)),
-            () = &mut run_out => {}
-            () = renewals.due() => {}
+        if !stopped {
+            // The work is asked first, here and below: what has just finished
+            // is recorded, though its time ran out in the same moment. So a
+            // process that stood still polls its work once more before the
+            // stop.
+            tokio::select! {
+                biased;
+                executed = &mut execution => return Ok(Some(executed)),
+                () = &mut run_out => {}
+                () = renewals.due() => {}
+            }
         }
         let started = Instant::now();
         let sent = tokio::time::Instant::now();
@@ -534,11 +541,15 @@ where
         // renewal waits for the row of the operation, and an execution may
         // hold that row: one that stood still meanwhile would never let go
         // of it, and the two would wait for each other.
-        let answered = tokio::select! {
-            biased;
-            executed = &mut execution => return Ok(Some(executed)),
-            () = &mut run_out => None,
-            answered = &mut renewal => Some(answered),
+        let answered = if stopped {
+            None
+        } else {
+            tokio::select! {
+                biased;
+                executed = &mut execution => return Ok(Some(executed)),
+                () = &mut run_out => None,
+                answered = &mut renewal => Some(answered),
+            }
         };
         let renewed = match answered {
             Some(answered) => answered?,
@@ -548,21 +559,29 @@ where
                     claim_generation = operation.claim_generation,
                     phase = "claim_renewal",
                     result = "run_out",
-                    "public operation stopped until a renewal of its claim is answered"
+                    "public operation stopped until a renewal of its claim is answered in time"
                 );
                 loop {
-                    // Run out, but the row is held: no claimant can take the
-                    // operation meanwhile, and the holder may be this work.
-                    let locked = tokio::select! {
+                    // Run out, but the row is held, and the holder may be this
+                    // work. A look that fails says nothing: the next follows.
+                    let seen = tokio::select! {
                         biased;
                         answered = &mut renewal => break answered?,
-                        // A look that fails says nothing: only the renewal ends
-                        // the attempt, and the next look follows.
-                        locked = store.operation_row_is_locked(operation.id) => {
-                            locked.is_ok_and(|locked| locked)
-                        }
+                        seen = store.claimed_row_is_locked(claim_token, operation) => seen.ok(),
                     };
-                    let slice = tokio::time::sleep(LOCKED_ROW_RECHECK);
+                    // Another claimant may hold the row and not yet have
+                    // committed its claim: this work then runs beside it for
+                    // one `LOCKED_ROW_SLICE`.
+                    let locked = match seen {
+                        Some(Some(locked)) => locked,
+                        Some(None) => break false,
+                        None => false,
+                    };
+                    let slice = tokio::time::sleep(if locked {
+                        LOCKED_ROW_SLICE
+                    } else {
+                        LOCKED_ROW_RECHECK
+                    });
                     tokio::select! {
                         biased;
                         answered = &mut renewal => break answered?,
@@ -583,16 +602,20 @@ where
         if !renewed {
             return Ok(None);
         }
-        // An answer that took longer than the time it gives still says that
-        // the claim is held: the work goes on from the answer.
-        let now = tokio::time::Instant::now();
-        let from = if sent + holds_for > now { sent } else { now };
-        run_out.as_mut().reset(from + holds_for);
+        // An answer that took longer than the time it gives says only that the
+        // claim was held when the store stamped it.
+        stopped = sent + holds_for <= tokio::time::Instant::now();
+        if !stopped {
+            run_out.as_mut().reset(sent + holds_for);
+        }
     }
 }
 
 /// How long stopped work runs on a held row before the row is looked at again.
-const LOCKED_ROW_RECHECK: Duration = Duration::from_millis(50);
+const LOCKED_ROW_SLICE: Duration = Duration::from_millis(50);
+
+/// How long stopped work waits before a free row is looked at again.
+const LOCKED_ROW_RECHECK: Duration = Duration::from_millis(250);
 
 /// The execution half of [`drive_claimed_operation`]: run `execution` under
 /// the renewed claim, then record its result. Every exit returns how the

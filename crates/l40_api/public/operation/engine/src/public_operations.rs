@@ -854,11 +854,18 @@ impl PublicOperationStore {
         .await?)
     }
 
-    pub(crate) async fn operation_row_is_locked(
+    pub(crate) async fn claimed_row_is_locked(
         &self,
-        operation_id: OperationId,
-    ) -> Result<bool, PublicOperationStoreError> {
-        Ok(operation_store::operations::row_is_locked(&self.db, operation_id).await?)
+        claim_token: &str,
+        operation: &ClaimedPublicOperation,
+    ) -> Result<Option<bool>, PublicOperationStoreError> {
+        Ok(operation_store::operations::claimed_row_is_locked(
+            &self.db,
+            operation.id,
+            claim_token,
+            operation.claim_generation,
+        )
+        .await?)
     }
 
     pub async fn fail_claimed_operation(

@@ -1128,19 +1128,27 @@ pub async fn renew_claim(
     Ok(updated == 1)
 }
 
-/// Whether another transaction holds the row of `operation_id`, which must
-/// exist. Takes no lock that outlives the statement.
-pub async fn row_is_locked(
+/// `None` if the claim on `operation_id`, which must exist, is no longer
+/// `claim_token` at `claim_generation`. Else whether another transaction holds
+/// the row against an update of it. Takes no lock that outlives the statement.
+pub async fn claimed_row_is_locked(
     executor: impl Executor<'_>,
     operation_id: OperationId,
-) -> Result<bool, DbError> {
-    let free = sqlx::query(sql!(
-        "SELECT 1 FROM public_operations WHERE operation_id = $1 FOR UPDATE SKIP LOCKED"
+    claim_token: &str,
+    claim_generation: i64,
+) -> Result<Option<bool>, DbError> {
+    let (held, locked) = sqlx::query_as::<_, (bool, bool)>(sql!(
+        "SELECT COALESCE(claim_token = $2 AND claim_generation = $3, FALSE),
+                (SELECT 1 FROM public_operations WHERE operation_id = $1
+                 FOR NO KEY UPDATE SKIP LOCKED) IS NULL
+         FROM public_operations WHERE operation_id = $1"
     ))
     .bind(operation_id.as_uuid())
-    .fetch_optional(executor.into_sqlx())
+    .bind(claim_token)
+    .bind(claim_generation)
+    .fetch_one(executor.into_sqlx())
     .await?;
-    Ok(free.is_none())
+    Ok(held.then_some(locked))
 }
 
 /// Give the queued native sandbox create `operation_id` of `org_id`, which
