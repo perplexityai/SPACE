@@ -10,6 +10,8 @@ on:
         type: boolean
         default: false
     secrets:
+      BB_RBE_KEY:
+        required: false
       BB_RW_KEY:
         required: false
     outputs:
@@ -29,7 +31,7 @@ concurrency:
 env:
   # Optimize main and manual builds. PRs and queue builds reuse fastbuild.
   BAZEL_RELEASE_CONFIGS: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && '--config=release --config=release-opt' || '--config=release' }}
-  BB_RO_KEY: ${{ vars.BB_RO_KEY }}
+  BB_RBE_KEY: ${{ secrets.BB_RBE_KEY }}
 
 jobs:
   main-artifacts:

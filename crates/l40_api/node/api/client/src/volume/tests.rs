@@ -1,6 +1,7 @@
 use std::convert::Infallible;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -395,13 +396,17 @@ fn enter_client_process() -> bool {
     let tokens = tempfile::tempdir().expect("create test token directory");
     let node_api = tokens.path().join("node-api.token");
     std::fs::write(&node_api, OWNED_TOKEN).expect("write node-api token");
+    enter_client_process_with_token_path(node_api.as_os_str())
+}
+
+fn enter_client_process_with_token_path(path: &std::ffi::OsStr) -> bool {
     pplx_space_test_env::enter_test_process(&[
         (
             "SPACE_INTERNAL_RPC_INSECURE_DEV",
             Some(std::ffi::OsStr::new("true")),
         ),
         (SPACE_INTERNAL_TOKEN_ENV, None),
-        (SPACE_NODE_API_TOKEN_PATH_ENV, Some(node_api.as_os_str())),
+        (SPACE_NODE_API_TOKEN_PATH_ENV, Some(path)),
     ])
 }
 
@@ -489,10 +494,13 @@ async fn each_volume_call_is_sent_once_and_an_invalid_one_is_not_sent() {
 
 /// The time limit of a call that gets no answer.
 const SHORT_TIME: Duration = Duration::from_millis(500);
+/// How much later than its time limit a call may end on a loaded machine
+/// before a test calls it late. It is far below [`HUNG`].
+const SLACK: Duration = Duration::from_secs(1);
 /// [`SHORT_TIME`] as a worker is told it: in the unit that tonic picks for it.
 const SHORT_TIME_TOLD: &str = "500000u";
-/// A call that is not over by now does not keep its time limit. It is far
-/// above [`SHORT_TIME`] and far below [`CHANNEL_TIME`].
+/// Only here so that a call that never ends fails its test and does not hang
+/// it. It is far above [`SHORT_TIME`] and far below [`CHANNEL_TIME`].
 const HUNG: Duration = Duration::from_secs(10);
 /// The limits of a channel whose own limits must not end a call.
 const CHANNEL_TIME: Duration = Duration::from_secs(60);
@@ -502,6 +510,9 @@ const CHANNEL_TIME: Duration = Duration::from_secs(60);
 #[derive(Clone, Default)]
 struct TimedWorker {
     deadlines: Arc<Mutex<Vec<Option<String>>>>,
+    /// For each request: whether it had one `authorization` value and that was
+    /// the test token. No header value is kept.
+    authorizations: Arc<Mutex<Vec<bool>>>,
     replies: Option<(AttachVolumeResponse, DetachVolumeResponse)>,
 }
 
@@ -524,6 +535,12 @@ impl tower::Service<http::Request<Body>> for TimedWorker {
         let deadline = request.headers().get("grpc-timeout");
         let deadline = deadline.map(|value| value.to_str().expect("ASCII").to_owned());
         self.deadlines.lock().unwrap().push(deadline);
+        let expected = format!("Bearer {OWNED_TOKEN}");
+        let values: Vec<_> = request.headers().get_all("authorization").iter().collect();
+        self.authorizations
+            .lock()
+            .unwrap()
+            .push(values.len() == 1 && values[0].as_bytes() == expected.as_bytes());
         let Some((attach, detach)) = &self.replies else {
             return Box::pin(std::future::pending());
         };
@@ -608,7 +625,11 @@ async fn a_volume_call_with_no_answer_ends_at_its_time_limit() {
     let started = Instant::now();
     let call = client.attach_volume_once(attach_request(), SHORT_TIME);
     let attach = tokio::time::timeout(HUNG, call).await.expect("it ends");
-    assert!(started.elapsed() >= SHORT_TIME, "{:?}", started.elapsed());
+    let took = started.elapsed();
+    assert!(
+        took >= SHORT_TIME && took < SHORT_TIME + SLACK,
+        "attach took {took:?}"
+    );
     // No answer proves nothing: the outcome is unknown, with no evidence.
     assert_eq!(attach, Ok(ATTACH_UNKNOWN));
     assert_eq!(worker.deadlines(), [Some(SHORT_TIME_TOLD.to_owned())]);
@@ -616,7 +637,11 @@ async fn a_volume_call_with_no_answer_ends_at_its_time_limit() {
     let started = Instant::now();
     let call = client.detach_volume_once(detach_request(), SHORT_TIME);
     let detach = tokio::time::timeout(HUNG, call).await.expect("it ends");
-    assert!(started.elapsed() >= SHORT_TIME, "{:?}", started.elapsed());
+    let took = started.elapsed();
+    assert!(
+        took >= SHORT_TIME && took < SHORT_TIME + SLACK,
+        "detach took {took:?}"
+    );
     assert_eq!(detach, Ok(DETACH_UNKNOWN));
     // The worker was told the limit of each call, and got each call once.
     assert_eq!(
@@ -676,13 +701,9 @@ async fn a_volume_call_with_a_zero_time_limit_is_not_sent() {
     assert_eq!(received.lock().unwrap().len(), 1);
 }
 
-#[tokio::test]
-async fn a_volume_call_on_a_connection_never_made_ends_at_its_time_limit() {
-    if !enter_client_process() {
-        return;
-    }
-    // No worker is told a deadline here, so only the wait of the client can
-    // end the call.
+/// A client on a connection that is never made: no worker is told a deadline,
+/// so only the wait of the client itself can end a call.
+fn client_never_connected() -> RuntimeClient {
     let channel = node_api_endpoint("127.0.0.1:1", CHANNEL_TIME, CHANNEL_TIME)
         .unwrap()
         .connect_with_connector_lazy(tower::service_fn(|_: http::Uri| {
@@ -690,18 +711,36 @@ async fn a_volume_call_on_a_connection_never_made_ends_at_its_time_limit() {
                 Result<hyper_util::rt::TokioIo<tokio::net::TcpStream>, std::io::Error>,
             >()
         }));
-    let mut client = RuntimeClient::new(channel, "127.0.0.1:1");
+    RuntimeClient::new(channel, "127.0.0.1:1")
+}
+
+#[tokio::test]
+async fn a_volume_call_on_a_connection_never_made_ends_at_its_time_limit() {
+    if !enter_client_process() {
+        return;
+    }
+    // No worker is told a deadline here, so only the wait of the client can
+    // end the call.
+    let mut client = client_never_connected();
 
     let started = Instant::now();
     let call = client.attach_volume_once(attach_request(), SHORT_TIME);
     let attach = tokio::time::timeout(HUNG, call).await.expect("it ends");
-    assert!(started.elapsed() >= SHORT_TIME, "{:?}", started.elapsed());
+    let took = started.elapsed();
+    assert!(
+        took >= SHORT_TIME && took < SHORT_TIME + SLACK,
+        "attach took {took:?}"
+    );
     assert_eq!(attach, Ok(ATTACH_UNKNOWN));
 
     let started = Instant::now();
     let call = client.detach_volume_once(detach_request(), SHORT_TIME);
     let detach = tokio::time::timeout(HUNG, call).await.expect("it ends");
-    assert!(started.elapsed() >= SHORT_TIME, "{:?}", started.elapsed());
+    let took = started.elapsed();
+    assert!(
+        took >= SHORT_TIME && took < SHORT_TIME + SLACK,
+        "detach took {took:?}"
+    );
     assert_eq!(detach, Ok(DETACH_UNKNOWN));
 }
 
@@ -758,4 +797,391 @@ async fn an_answer_inside_the_time_limit_passes_unchanged() {
         worker.deadlines(),
         [Some("5000000u".to_owned()), Some("5000000u".to_owned())]
     );
+}
+
+#[tokio::test]
+async fn the_wait_of_the_client_itself_is_under_twice_the_limit() {
+    if !enter_client_process() {
+        return;
+    }
+    let mut client = client_never_connected();
+    let limit = Duration::from_millis(700);
+    // Under twice the limit, with room for a loaded machine on both sides.
+    let late = limit * 7 / 4;
+
+    let started = Instant::now();
+    let attach = client.attach_volume_once(attach_request(), limit).await;
+    let took = started.elapsed();
+    assert_eq!(attach, Ok(ATTACH_UNKNOWN));
+    assert!(took >= limit && took < late, "attach took {took:?}");
+
+    let started = Instant::now();
+    let detach = client.detach_volume_once(detach_request(), limit).await;
+    let took = started.elapsed();
+    assert_eq!(detach, Ok(DETACH_UNKNOWN));
+    assert!(took >= limit && took < late, "detach took {took:?}");
+}
+
+/// Runs the test in a child whose token path is a named pipe, where a read
+/// stalls until a writer opens the pipe. In the child, gives the path.
+fn enter_client_process_with_token_pipe() -> Option<std::path::PathBuf> {
+    let tokens = tempfile::tempdir().expect("create test token directory");
+    let pipe = tokens.path().join("node-api.token");
+    make_pipe(&pipe);
+    enter_client_process_with_token_path(pipe.as_os_str()).then(|| {
+        // The runtime of a test waits for a read that waits in the pipe, so a
+        // faulty test could hang: this ends the child process, which fails it.
+        std::thread::spawn(|| {
+            std::thread::sleep(HUNG * 3);
+            eprintln!("a test of the token pipe did not end");
+            std::process::exit(101);
+        });
+        let path = std::env::var_os(SPACE_NODE_API_TOKEN_PATH_ENV);
+        path.expect("the pipe of the parent").into()
+    })
+}
+
+fn make_pipe(pipe: &std::path::Path) {
+    let made = std::process::Command::new("mkfifo").arg(pipe).status();
+    assert!(made.expect("run mkfifo").success(), "mkfifo failed");
+}
+
+/// Puts a new pipe in the place of `pipe`. A token that was read is kept for a
+/// second under the time its file had, and a write into a pipe does not move
+/// that time on every file system (overlayfs does not). A new pipe has a new
+/// time, so the next call opens it and does not take the kept token.
+fn renew(pipe: &std::path::Path) {
+    let next = pipe.with_extension("next");
+    make_pipe(&next);
+    std::fs::rename(next, pipe).expect("put a new pipe in place");
+}
+
+/// The flag of Linux, and of macOS, for an open that does not wait.
+const O_NONBLOCK: i32 = if cfg!(target_os = "macos") {
+    0x4
+} else {
+    0o4000
+};
+
+/// Opens `pipe` to write as soon as a reader has it open. With no reader for
+/// [`HUNG`] it fails, so that no writer waits for ever.
+fn open_to_write(pipe: &std::path::Path) -> std::fs::File {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let since = Instant::now();
+    loop {
+        let opened = std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(O_NONBLOCK)
+            .open(pipe);
+        match opened {
+            Ok(writer) => return writer,
+            // The open fails while no reader has the pipe open.
+            Err(error) => assert!(
+                since.elapsed() < HUNG,
+                "no read opened the token pipe: {error}"
+            ),
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// Writes the test token into `writer`, the write end of a token pipe.
+fn write_token(mut writer: std::fs::File) {
+    std::io::Write::write_all(&mut writer, OWNED_TOKEN.as_bytes())
+        .expect("write the token into the pipe");
+}
+
+/// Writes the test token into `pipe` after `delay`.
+fn feed_after(pipe: &std::path::Path, delay: Duration) -> std::thread::JoinHandle<()> {
+    renew(pipe);
+    let pipe = pipe.to_owned();
+    std::thread::spawn(move || {
+        std::thread::sleep(delay);
+        write_token(open_to_write(&pipe));
+    })
+}
+
+/// The latest a stalled token read is released. It is above [`SHORT_TIME`]
+/// plus [`SLACK`], so a call that waits for the read ends late.
+const STALL: Duration = Duration::from_secs(2);
+
+/// Writes the test token into `pipe` when the returned sender is dropped, or
+/// after [`STALL`] if the test cannot drop it because its call is stalled.
+fn feed_on_release(
+    pipe: &std::path::Path,
+) -> (std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>) {
+    renew(pipe);
+    let pipe = pipe.to_owned();
+    let (release, released) = std::sync::mpsc::channel();
+    let writer = std::thread::spawn(move || {
+        // Both ends of the wait, a drop and the bound, lead to the write.
+        let _ = released.recv_timeout(STALL);
+        write_token(open_to_write(&pipe));
+    });
+    (release, writer)
+}
+
+/// Writes the test token into `pipe` `delay` after a reader has opened it, so
+/// the read takes `delay` or more, however late it starts.
+fn feed_once_read(pipe: &std::path::Path, delay: Duration) -> std::thread::JoinHandle<()> {
+    renew(pipe);
+    let pipe = pipe.to_owned();
+    std::thread::spawn(move || {
+        let writer = open_to_write(&pipe);
+        std::thread::sleep(delay);
+        write_token(writer);
+    })
+}
+
+/// Runs `call`, whose token read does not end, against the paused clock: it
+/// still runs just before [`SHORT_TIME`] and has ended just after it. The
+/// clock does not move by itself while the read runs, so only this moves it.
+async fn end_at_the_limit<T>(call: impl Future<Output = T>) -> T {
+    let step = Duration::from_millis(5);
+    let real = Instant::now();
+    let mut call = std::pin::pin!(call);
+    let mut poll = async || std::future::poll_fn(|cx| Poll::Ready(call.as_mut().poll(cx))).await;
+    assert!(poll().await.is_pending(), "ended before any time passed");
+    tokio::time::advance(SHORT_TIME - step).await;
+    assert!(poll().await.is_pending(), "ended before its limit");
+    tokio::time::advance(step * 2).await;
+    let Poll::Ready(answer) = poll().await else {
+        panic!("still runs after its limit");
+    };
+    // A read on the thread of the runtime would hold the call until the pipe
+    // is written, after [`STALL`].
+    let real = real.elapsed();
+    assert!(real < SLACK, "the call held the thread for {real:?}");
+    answer
+}
+
+#[tokio::test]
+async fn a_volume_call_whose_token_read_stalls_ends_in_time_and_is_never_sent() {
+    let Some(pipe) = enter_client_process_with_token_pipe() else {
+        return;
+    };
+    let (mut client, received) = client_of(Code::Unimplemented).await;
+    let requests = || received.lock().unwrap().len();
+    // Time for a request that was sent late to reach the worker.
+    let settle = Duration::from_millis(200);
+
+    let (release, writer) = feed_on_release(&pipe);
+    tokio::time::pause();
+    let attach = end_at_the_limit(client.attach_volume_once(attach_request(), SHORT_TIME)).await;
+    let at_the_end = requests();
+    drop(release);
+    writer.join().expect("the writer of the pipe");
+    // A request on its way needs real time to arrive.
+    tokio::time::resume();
+    tokio::time::sleep(settle).await;
+    let later = requests();
+    assert_eq!(attach, Ok(ATTACH_UNKNOWN));
+    assert_eq!((at_the_end, later), (0, 0));
+
+    let (release, writer) = feed_on_release(&pipe);
+    tokio::time::pause();
+    let detach = end_at_the_limit(client.detach_volume_once(detach_request(), SHORT_TIME)).await;
+    let at_the_end = requests();
+    drop(release);
+    writer.join().expect("the writer of the pipe");
+    // A request on its way needs real time to arrive.
+    tokio::time::resume();
+    tokio::time::sleep(settle).await;
+    let later = requests();
+    assert_eq!(detach, Ok(DETACH_UNKNOWN));
+    assert_eq!((at_the_end, later), (0, 0));
+}
+
+#[tokio::test]
+async fn a_token_read_inside_the_time_limit_leaves_the_call_its_limit() {
+    let Some(pipe) = enter_client_process_with_token_pipe() else {
+        return;
+    };
+    let worker = TimedWorker::default();
+    let mut client = client_of_timed(worker.clone()).await;
+    let delay = Duration::from_millis(200);
+
+    let writer = feed_after(&pipe, delay);
+    let started = Instant::now();
+    let call = client.attach_volume_once(attach_request(), SHORT_TIME);
+    let attach = tokio::time::timeout(HUNG, call).await.expect("it ends");
+    let took = started.elapsed();
+    writer.join().expect("the writer of the pipe");
+    assert!(
+        took >= SHORT_TIME && took < SHORT_TIME + SLACK,
+        "attach took {took:?}"
+    );
+    assert_eq!(attach, Ok(ATTACH_UNKNOWN));
+
+    let writer = feed_after(&pipe, delay);
+    let started = Instant::now();
+    let call = client.detach_volume_once(detach_request(), SHORT_TIME);
+    let detach = tokio::time::timeout(HUNG, call).await.expect("it ends");
+    let took = started.elapsed();
+    writer.join().expect("the writer of the pipe");
+    assert!(
+        took >= SHORT_TIME && took < SHORT_TIME + SLACK,
+        "detach took {took:?}"
+    );
+    assert_eq!(detach, Ok(DETACH_UNKNOWN));
+
+    // Both were sent, and the worker was told the limit of the caller.
+    assert_eq!(
+        worker.deadlines(),
+        [
+            Some(SHORT_TIME_TOLD.to_owned()),
+            Some(SHORT_TIME_TOLD.to_owned())
+        ]
+    );
+    assert_eq!(*worker.authorizations.lock().unwrap(), [true, true]);
+
+    // The calls above cannot tell a wait that the read has cut from a wait of
+    // the whole limit. Measure the wait after the read on the paused clock,
+    // which does not move while the read runs, on a connection never made.
+    // The read stays real: the client times it with the standard clock.
+    tokio::time::pause();
+    let mut client = client_never_connected();
+    let limit = Duration::from_secs(10);
+    let delay = Duration::from_millis(100);
+    // The read leaves at most `limit - delay`.
+    let most = limit - delay / 2;
+
+    let writer = feed_once_read(&pipe, delay);
+    let before = tokio::time::Instant::now();
+    let attach = client.attach_volume_once(attach_request(), limit).await;
+    let waited = before.elapsed();
+    assert_eq!(attach, Ok(ATTACH_UNKNOWN));
+    assert!(
+        waited > limit / 2 && waited < most,
+        "attach waited {waited:?} after the read"
+    );
+    writer.join().expect("the writer of the pipe");
+
+    let writer = feed_once_read(&pipe, delay);
+    let before = tokio::time::Instant::now();
+    let detach = client.detach_volume_once(detach_request(), limit).await;
+    let waited = before.elapsed();
+    assert_eq!(detach, Ok(DETACH_UNKNOWN));
+    assert!(
+        waited > limit / 2 && waited < most,
+        "detach waited {waited:?} after the read"
+    );
+    writer.join().expect("the writer of the pipe");
+}
+
+#[tokio::test]
+async fn a_volume_call_with_a_token_that_cannot_be_read_is_not_sent() {
+    let tokens = tempfile::tempdir().expect("create test token directory");
+    let missing = tokens.path().join("no-such.token");
+    if !enter_client_process_with_token_path(missing.as_os_str()) {
+        return;
+    }
+    let (mut client, received) = client_of(Code::Unimplemented).await;
+    let attach = client
+        .attach_volume_once(attach_request(), AMPLE_TIME)
+        .await;
+    assert_eq!(attach, Ok(ATTACH_UNKNOWN));
+    let detach = client
+        .detach_volume_once(detach_request(), AMPLE_TIME)
+        .await;
+    assert_eq!(detach, Ok(DETACH_UNKNOWN));
+    assert!(received.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_volume_call_sends_the_token_of_the_file_in_one_authorization_header() {
+    if !enter_client_process() {
+        return;
+    }
+    let worker = TimedWorker {
+        replies: Some(replies_with_proof()),
+        ..TimedWorker::default()
+    };
+    let mut client = client_of_timed(worker.clone()).await;
+    let attach = client
+        .attach_volume_once(attach_request(), AMPLE_TIME)
+        .await;
+    assert_eq!(attach, Ok(replies_with_proof().0));
+    let detach = client
+        .detach_volume_once(detach_request(), AMPLE_TIME)
+        .await;
+    assert_eq!(detach, Ok(replies_with_proof().1));
+    assert_eq!(*worker.authorizations.lock().unwrap(), [true, true]);
+}
+
+/// Stalls more calls than the reads that may run at once. The runtime counts
+/// the threads it starts, which on this kind of runtime are those of the
+/// blocking pool: a read that waits in the pipe holds one.
+#[test]
+fn stalled_token_reads_hold_no_more_than_their_cap_of_threads() {
+    let Some(pipe) = enter_client_process_with_token_pipe() else {
+        return;
+    };
+    let started = Arc::new(AtomicU64::new(0));
+    let count = started.clone();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .on_thread_start(move || {
+            count.fetch_add(1, Ordering::SeqCst);
+        })
+        .build()
+        .expect("build the runtime");
+    runtime.block_on(async {
+        let (mut client, received) = client_of(Code::Unimplemented).await;
+        let before = started.load(Ordering::SeqCst);
+        let reads = || started.load(Ordering::SeqCst) - before;
+        let limit = Duration::from_millis(100);
+        let mut first_four = Vec::new();
+        for _ in 0..4 {
+            let call = client.attach_volume_once(attach_request(), limit);
+            first_four.push(tokio::time::timeout(HUNG, call).await.expect("it ends"));
+        }
+        let reads_of_four = reads();
+
+        // A fifth call, and a sixth that shows the error of the token read.
+        let since = Instant::now();
+        let call = client.detach_volume_once(detach_request(), limit);
+        let fifth = tokio::time::timeout(HUNG, call).await.expect("it ends");
+        let took = since.elapsed();
+        let read = bearer_token_within(SpaceBearerToken::NodeApi, limit);
+        let sixth = tokio::time::timeout(HUNG, read).await.expect("it ends");
+        let reads_of_all = reads();
+        let sent = received.lock().unwrap().len();
+
+        // The reads end: opening the pipe to write wakes each of them. The
+        // next call reads a plain file put in the place of the pipe. This runs
+        // before the asserts, so a failed one finds no read that still waits.
+        let writer = open_to_write(&pipe);
+        let file = pipe.with_extension("next");
+        std::fs::write(&file, OWNED_TOKEN).expect("write the next token file");
+        std::fs::rename(&file, &pipe).expect("replace the pipe");
+        write_token(writer);
+
+        assert_eq!(reads_of_four, 4);
+        assert_eq!(first_four, [Ok(ATTACH_UNKNOWN); 4]);
+        assert_eq!(reads_of_all, 4, "a read beyond the cap started");
+        assert_eq!(sent, 0, "a request was sent");
+        assert!(took >= limit && took < limit + SLACK, "took {took:?}");
+        assert_eq!(fifth, Ok(DETACH_UNKNOWN));
+        // The error of the token read names the token, not the worker.
+        let status = sixth.expect_err("no token was written");
+        assert_eq!(
+            (status.code(), status.message()),
+            (
+                Code::DeadlineExceeded,
+                "no bearer token inside the time limit"
+            )
+        );
+
+        let call = client.attach_volume_once(attach_request(), AMPLE_TIME);
+        let attach = tokio::time::timeout(HUNG, call).await.expect("it ends");
+        // The worker of this test does not know the method, and says so.
+        assert_eq!(
+            attach.map(|reply| reply.outcome()),
+            Ok(AttachOutcome::LiveAttachUnsupported)
+        );
+        assert_eq!(received.lock().unwrap().len(), 1);
+    });
+    runtime.shutdown_timeout(SLACK);
 }
