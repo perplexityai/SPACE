@@ -1,3 +1,4 @@
+use pplx_space_node_api_client::proto::AttachMount;
 use std::time::Duration;
 
 use futures_util::FutureExt;
@@ -66,10 +67,23 @@ fn attach_request(operation_id: &str, volume_id: &str, slot: u32) -> AttachVolum
         sandbox_id: "sbx-a".into(),
         volume_id: volume_id.into(),
         slot,
-        path: format!("/data/{slot}"),
-        access: VolumeAccess::Write.into(),
-        subpath: None,
-        filesystem_uuid: "11111111-2222-4333-8444-555555555555".into(),
+        filesystem_uuid: String::new(),
+        attachment_id: "55555555-0000-4000-8000-000000000001".into(),
+        fencing_token: 7,
+        activation_attempt_id: "66666666-0000-4000-8000-000000000001".into(),
+        layers: Vec::new(),
+        size_limit_mib: 1024,
+        owner_uid: None,
+        owner_gid: None,
+        first_file: true,
+        vm_run_id: "88888888-0000-4000-8000-000000000001".into(),
+        mounts: vec![AttachMount {
+            mount_id: "77777777-0000-4000-8000-000000000001".into(),
+            path: format!("/data/{slot}"),
+            access: VolumeAccess::Write.into(),
+            subpath: None,
+        }],
+        ..Default::default()
     }
 }
 
@@ -79,6 +93,11 @@ fn detach_request(operation_id: &str, volume_id: &str, attach: &str) -> DetachVo
         sandbox_id: "sbx-a".into(),
         volume_id: volume_id.into(),
         attach_operation_id: attach.into(),
+        attachment_id: "55555555-0000-4000-8000-000000000001".into(),
+        mount_ids: Vec::new(),
+        all_mounts: true,
+        activation_attempt_id: "66666666-0000-4000-8000-000000000001".into(),
+        vm_run_id: "88888888-0000-4000-8000-000000000001".into(),
     }
 }
 
@@ -96,10 +115,8 @@ async fn detach(svc: &SimWorkerApiService, request: DetachVolumeRequest) -> Deta
 async fn attach_fills_the_named_slot_and_detach_frees_it() {
     let (_dir, svc, state) = worker().await;
 
-    let request = AttachVolumeRequest {
-        subpath: Some("nested/dir".into()),
-        ..attach_request("op-1", VOLUME_1, 1)
-    };
+    let mut request = attach_request("op-1", VOLUME_1, 1);
+    request.mounts[0].subpath = Some("nested/dir".into());
     let reply = attach(&svc, request.clone()).await;
     assert_eq!(reply.outcome(), A::Attached);
     assert_eq!(reply.cleanup, None);
@@ -148,10 +165,8 @@ async fn read_access_is_kept_and_a_read_only_disk_refuses_write() {
     assert_eq!(state.volume_slots("sbx-a").await, vec![]);
     assert_eq!(state.volume_steps().await, steps(0, 0, 0, 0));
 
-    let read = AttachVolumeRequest {
-        access: VolumeAccess::Read.into(),
-        ..attach_request("op-2", VOLUME_1, 0)
-    };
+    let mut read = attach_request("op-2", VOLUME_1, 0);
+    read.mounts[0].access = VolumeAccess::Read.into();
     assert_eq!(attach(&svc, read).await.outcome(), A::Attached);
     assert_eq!(
         state.volume_slots("sbx-a").await[0].access,
@@ -159,10 +174,8 @@ async fn read_access_is_kept_and_a_read_only_disk_refuses_write() {
     );
 
     // READ is also kept for a disk that could take writes.
-    let read = AttachVolumeRequest {
-        access: VolumeAccess::Read.into(),
-        ..attach_request("op-3", VOLUME_2, 1)
-    };
+    let mut read = attach_request("op-3", VOLUME_2, 1);
+    read.mounts[0].access = VolumeAccess::Read.into();
     assert_eq!(attach(&svc, read).await.outcome(), A::Attached);
     assert_eq!(
         state.volume_slots("sbx-a").await[1].access,
@@ -253,6 +266,31 @@ async fn each_refusal_takes_no_step_and_changes_no_slot() {
         ..good
     };
     assert_eq!(attach(&svc, accepted).await.outcome(), A::Attached);
+}
+
+#[tokio::test]
+async fn an_attach_that_sets_an_unread_field_is_refused_by_name() {
+    let (_dir, svc, state) = worker().await;
+    let mut new_file = attach_request("op-1", VOLUME_1, 0);
+    new_file.write_start = 1;
+    let mut go_on = attach_request("op-2", VOLUME_1, 0);
+    go_on.go_on_from_attachment_id = vec!["55555555-0000-4000-8000-000000000002".into()];
+    let mut discard = attach_request("op-3", VOLUME_1, 0);
+    discard.discard_unsaved_writes = true;
+    for (request, field) in [
+        (new_file, "write_start"),
+        (go_on, "go_on_from_attachment_id"),
+        (discard, "discard_unsaved_writes"),
+    ] {
+        let refused = svc.attach_volume(Request::new(request)).await;
+        let refused = refused.unwrap_err();
+        assert_eq!(refused.code(), tonic::Code::Unimplemented);
+        assert_eq!(
+            refused.message(),
+            format!("AttachVolume.{field} is not read yet")
+        );
+    }
+    assert_eq!(state.volume_slots("sbx-a").await, vec![]);
 }
 
 #[tokio::test]
@@ -449,10 +487,8 @@ async fn one_attach_uses_up_one_mount_fault() {
 async fn a_malformed_request_is_refused_and_leaves_no_record() {
     let (_dir, svc, state) = worker().await;
 
-    let malformed = AttachVolumeRequest {
-        path: "data".into(),
-        ..attach_request("op-1", VOLUME_1, 0)
-    };
+    let mut malformed = attach_request("op-1", VOLUME_1, 0);
+    malformed.mounts[0].path = "data".into();
     let refused = svc
         .attach_volume(Request::new(malformed))
         .await
@@ -633,6 +669,8 @@ async fn a_sandbox_that_stops_and_starts_again_holds_no_volume() {
     let (_dir, svc, state, first) = worker_with_a_held_volume().await;
 
     let stop = sbx::StopRequest {
+        activation_attempt_id: None,
+        forced: false,
         sandbox_id: "sbx-a".into(),
         template_filter: None,
         blocking: true,

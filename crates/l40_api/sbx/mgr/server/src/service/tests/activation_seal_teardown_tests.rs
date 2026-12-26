@@ -112,6 +112,8 @@ impl Teardown {
                 .map(drop),
             Self::Stop => service
                 .stop(internal_request(StopRequest {
+                    activation_attempt_id: None,
+                    forced: false,
                     sandbox_id,
                     template_filter: None,
                     blocking: false,

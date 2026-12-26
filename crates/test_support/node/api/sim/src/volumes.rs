@@ -10,8 +10,9 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use pplx_space_node_api_client::proto::{
-    AttachVolumeRequest, AttachVolumeResponse, DetachVolumeRequest, DetachVolumeResponse,
-    VolumeAccess, VolumeCleanupEvidence, attach_volume_response::Outcome as AttachOutcome,
+    AttachMount, AttachVolumeRequest, AttachVolumeResponse, DetachVolumeRequest,
+    DetachVolumeResponse, VolumeAccess, VolumeCleanupEvidence,
+    attach_volume_response::Outcome as AttachOutcome,
     detach_volume_response::Outcome as DetachOutcome,
 };
 use tonic::Status;
@@ -146,6 +147,9 @@ impl SimVolumes {
         request
             .validate()
             .map_err(|error| Status::invalid_argument(error.to_string()))?;
+        let [mount] = request.mounts.as_slice() else {
+            return Err(Status::unimplemented("the simulator takes one mount"));
+        };
         // The two calls share one space of operation_id: under the ID of a
         // detach an attach is other input.
         if self.detaches.contains_key(&request.operation_id) {
@@ -154,7 +158,7 @@ impl SimVolumes {
         if let Some(answer) = first_answer(&self.attaches, &request.operation_id, &request) {
             return answer;
         }
-        let (outcome, cleanup) = self.attach_new(&request, running);
+        let (outcome, cleanup) = self.attach_new(&request, mount, running);
         let reply = AttachVolumeResponse {
             outcome: outcome.into(),
             cleanup,
@@ -170,6 +174,7 @@ impl SimVolumes {
     fn attach_new(
         &mut self,
         request: &AttachVolumeRequest,
+        mount: &AttachMount,
         running: bool,
     ) -> (AttachOutcome, Option<VolumeCleanupEvidence>) {
         if self.already_attached(&request.volume_id) {
@@ -200,7 +205,7 @@ impl SimVolumes {
         if taken {
             return (AttachOutcome::SlotTaken, unused);
         }
-        let access = request.access();
+        let access = mount.access();
         if access == VolumeAccess::Write && self.read_only.contains(&request.volume_id) {
             return (AttachOutcome::ReadOnly, unused);
         }
@@ -224,8 +229,8 @@ impl SimVolumes {
                 slot: request.slot,
                 volume_id: request.volume_id.clone(),
                 attach_operation_id: request.operation_id.clone(),
-                path: request.path.clone(),
-                subpath: request.subpath.clone(),
+                path: mount.path.clone(),
+                subpath: mount.subpath.clone(),
                 filesystem_uuid: request.filesystem_uuid.clone(),
                 access,
                 mounted: !stuck,
@@ -251,6 +256,11 @@ impl SimVolumes {
         request
             .validate()
             .map_err(|error| Status::invalid_argument(error.to_string()))?;
+        if !request.all_mounts {
+            return Err(Status::unimplemented(
+                "the simulator removes all mounts or none",
+            ));
+        }
         if self.attaches.contains_key(&request.operation_id) {
             return Err(other_input());
         }

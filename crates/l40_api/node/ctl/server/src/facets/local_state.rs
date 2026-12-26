@@ -388,6 +388,10 @@ pub(super) fn published_sandbox_state(
         tracing::warn!(sandbox_id = %sandbox.sandbox_id, %error, "preserving cluster lifecycle after unknown node observation");
     }
     PublishedSandboxState {
+        volumes_closed: None,
+        booted_disk_slots: None,
+        lost_volume_ids: Vec::new(),
+        vm_run_id: String::new(),
         sandbox_id: sandbox.sandbox_id.clone(),
         present: true,
         template: sandbox.template.clone(),

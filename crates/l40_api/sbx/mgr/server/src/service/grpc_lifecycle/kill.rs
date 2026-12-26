@@ -51,7 +51,9 @@ impl SandboxManagerService {
                 })
                 .await
                 .map_err(|e| Status::internal(format!("send signal failed: {e}")))?;
-            return Ok(Response::new(KillResponse {}));
+            return Ok(Response::new(KillResponse {
+                volumes_closed: None,
+            }));
         }
 
         sandbox
@@ -136,7 +138,9 @@ impl SandboxManagerService {
             if let Some(error) = dispatch_error {
                 return Err(error);
             }
-            return Ok(Response::new(KillResponse {}));
+            return Ok(Response::new(KillResponse {
+                volumes_closed: None,
+            }));
         }
         if blocking {
             if let Err(error) = self
@@ -185,6 +189,8 @@ impl SandboxManagerService {
         if let Some(error) = dispatch_error {
             return Err(error);
         }
-        Ok(Response::new(KillResponse {}))
+        Ok(Response::new(KillResponse {
+            volumes_closed: None,
+        }))
     }
 }

@@ -1069,8 +1069,10 @@ type SnapshotType int32
 
 const (
 	SnapshotType_SNAPSHOT_TYPE_UNSPECIFIED SnapshotType = 0
-	SnapshotType_SNAPSHOT_TYPE_DISK        SnapshotType = 1 // Filesystem only (btrfs subvolume snapshot, local rollback only)
-	SnapshotType_SNAPSHOT_TYPE_FULL        SnapshotType = 2 // Complete checkpoint: disk state (btrfs snapshot of instance/) + VM state (vmstate + memory)
+	// Holds the root disk only, not the sandbox's volumes. A sandbox made from
+	// it starts without them, or is refused where the request asks for volumes.
+	SnapshotType_SNAPSHOT_TYPE_DISK SnapshotType = 1 // Filesystem only (btrfs subvolume snapshot, local rollback only)
+	SnapshotType_SNAPSHOT_TYPE_FULL SnapshotType = 2 // Complete checkpoint: disk state (btrfs snapshot of instance/) + VM state (vmstate + memory)
 )
 
 // Enum value maps for SnapshotType.
@@ -1959,6 +1961,371 @@ func (QuarantineRecoveryObservedOwner) EnumDescriptor() ([]byte, []int) {
 	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{32}
 }
 
+// How the write file of an attachment begins, as in space.node.v1.
+type VolumeWriteStart int32
+
+const (
+	// No word. A node that serves the attach refuses it by name.
+	VolumeWriteStart_VOLUME_WRITE_START_UNSPECIFIED VolumeWriteStart = 0
+	// A new write file. Refused when layers are named.
+	VolumeWriteStart_VOLUME_WRITE_START_NEW VolumeWriteStart = 1
+	// Go on with the write file of one of the attachments that
+	// go_on_from_attachment_id names.
+	VolumeWriteStart_VOLUME_WRITE_START_GO_ON VolumeWriteStart = 2
+	// The named layers, which end at the save's layer, and a new write file.
+	VolumeWriteStart_VOLUME_WRITE_START_BACK_TO_SAVE VolumeWriteStart = 3
+)
+
+// Enum value maps for VolumeWriteStart.
+var (
+	VolumeWriteStart_name = map[int32]string{
+		0: "VOLUME_WRITE_START_UNSPECIFIED",
+		1: "VOLUME_WRITE_START_NEW",
+		2: "VOLUME_WRITE_START_GO_ON",
+		3: "VOLUME_WRITE_START_BACK_TO_SAVE",
+	}
+	VolumeWriteStart_value = map[string]int32{
+		"VOLUME_WRITE_START_UNSPECIFIED":  0,
+		"VOLUME_WRITE_START_NEW":          1,
+		"VOLUME_WRITE_START_GO_ON":        2,
+		"VOLUME_WRITE_START_BACK_TO_SAVE": 3,
+	}
+)
+
+func (x VolumeWriteStart) Enum() *VolumeWriteStart {
+	p := new(VolumeWriteStart)
+	*p = x
+	return p
+}
+
+func (x VolumeWriteStart) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (VolumeWriteStart) Descriptor() protoreflect.EnumDescriptor {
+	return file_sandbox_manager_v1_manager_proto_enumTypes[33].Descriptor()
+}
+
+func (VolumeWriteStart) Type() protoreflect.EnumType {
+	return &file_sandbox_manager_v1_manager_proto_enumTypes[33]
+}
+
+func (x VolumeWriteStart) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use VolumeWriteStart.Descriptor instead.
+func (VolumeWriteStart) EnumDescriptor() ([]byte, []int) {
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{33}
+}
+
+type VolumeMountAccess int32
+
+const (
+	VolumeMountAccess_VOLUME_MOUNT_ACCESS_UNSPECIFIED VolumeMountAccess = 0
+	VolumeMountAccess_VOLUME_MOUNT_ACCESS_READ        VolumeMountAccess = 1
+	VolumeMountAccess_VOLUME_MOUNT_ACCESS_WRITE       VolumeMountAccess = 2
+)
+
+// Enum value maps for VolumeMountAccess.
+var (
+	VolumeMountAccess_name = map[int32]string{
+		0: "VOLUME_MOUNT_ACCESS_UNSPECIFIED",
+		1: "VOLUME_MOUNT_ACCESS_READ",
+		2: "VOLUME_MOUNT_ACCESS_WRITE",
+	}
+	VolumeMountAccess_value = map[string]int32{
+		"VOLUME_MOUNT_ACCESS_UNSPECIFIED": 0,
+		"VOLUME_MOUNT_ACCESS_READ":        1,
+		"VOLUME_MOUNT_ACCESS_WRITE":       2,
+	}
+)
+
+func (x VolumeMountAccess) Enum() *VolumeMountAccess {
+	p := new(VolumeMountAccess)
+	*p = x
+	return p
+}
+
+func (x VolumeMountAccess) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (VolumeMountAccess) Descriptor() protoreflect.EnumDescriptor {
+	return file_sandbox_manager_v1_manager_proto_enumTypes[34].Descriptor()
+}
+
+func (VolumeMountAccess) Type() protoreflect.EnumType {
+	return &file_sandbox_manager_v1_manager_proto_enumTypes[34]
+}
+
+func (x VolumeMountAccess) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use VolumeMountAccess.Descriptor instead.
+func (VolumeMountAccess) EnumDescriptor() ([]byte, []int) {
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{34}
+}
+
+type AttachSandboxVolumeResponse_Outcome int32
+
+const (
+	AttachSandboxVolumeResponse_OUTCOME_UNSPECIFIED AttachSandboxVolumeResponse_Outcome = 0
+	AttachSandboxVolumeResponse_OUTCOME_ATTACHED    AttachSandboxVolumeResponse_Outcome = 1
+	// The node was asked and says it failed; reason and taken_out are its own.
+	// Final for this attachment_id.
+	AttachSandboxVolumeResponse_OUTCOME_FAILED AttachSandboxVolumeResponse_Outcome = 2
+	// Nobody can say whether the volume is in: no answer of the node, or one
+	// that is not final. Not a failure: send the same request again.
+	AttachSandboxVolumeResponse_OUTCOME_UNKNOWN AttachSandboxVolumeResponse_Outcome = 3
+	// Nothing was done for this attachment: this server refused and did not ask
+	// the node, or the node rejected the first send ever of the request before
+	// it did anything (REASON_NODE_REFUSED). reason says why. Never the answer
+	// for a late or lost answer of the node. Where an earlier call may have
+	// left the disk in a VM that can still be there, the answer is
+	// OUTCOME_UNKNOWN instead.
+	AttachSandboxVolumeResponse_OUTCOME_REFUSED_BEFORE_NODE AttachSandboxVolumeResponse_Outcome = 4
+)
+
+// Enum value maps for AttachSandboxVolumeResponse_Outcome.
+var (
+	AttachSandboxVolumeResponse_Outcome_name = map[int32]string{
+		0: "OUTCOME_UNSPECIFIED",
+		1: "OUTCOME_ATTACHED",
+		2: "OUTCOME_FAILED",
+		3: "OUTCOME_UNKNOWN",
+		4: "OUTCOME_REFUSED_BEFORE_NODE",
+	}
+	AttachSandboxVolumeResponse_Outcome_value = map[string]int32{
+		"OUTCOME_UNSPECIFIED":         0,
+		"OUTCOME_ATTACHED":            1,
+		"OUTCOME_FAILED":              2,
+		"OUTCOME_UNKNOWN":             3,
+		"OUTCOME_REFUSED_BEFORE_NODE": 4,
+	}
+)
+
+func (x AttachSandboxVolumeResponse_Outcome) Enum() *AttachSandboxVolumeResponse_Outcome {
+	p := new(AttachSandboxVolumeResponse_Outcome)
+	*p = x
+	return p
+}
+
+func (x AttachSandboxVolumeResponse_Outcome) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (AttachSandboxVolumeResponse_Outcome) Descriptor() protoreflect.EnumDescriptor {
+	return file_sandbox_manager_v1_manager_proto_enumTypes[35].Descriptor()
+}
+
+func (AttachSandboxVolumeResponse_Outcome) Type() protoreflect.EnumType {
+	return &file_sandbox_manager_v1_manager_proto_enumTypes[35]
+}
+
+func (x AttachSandboxVolumeResponse_Outcome) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use AttachSandboxVolumeResponse_Outcome.Descriptor instead.
+func (AttachSandboxVolumeResponse_Outcome) EnumDescriptor() ([]byte, []int) {
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{185, 0}
+}
+
+// With OUTCOME_FAILED or OUTCOME_REFUSED_BEFORE_NODE. 1 to 22 are the numbers
+// of space.node.v1.AttachSandboxVolumeResponse.Reason; 32 and up are this
+// server's own.
+type AttachSandboxVolumeResponse_Reason int32
+
+const (
+	AttachSandboxVolumeResponse_REASON_UNSPECIFIED          AttachSandboxVolumeResponse_Reason = 0
+	AttachSandboxVolumeResponse_REASON_DEVICE_ATTACH_FAILED AttachSandboxVolumeResponse_Reason = 1
+	AttachSandboxVolumeResponse_REASON_MOUNT_FAILED         AttachSandboxVolumeResponse_Reason = 2
+	// Only with OUTCOME_UNKNOWN.
+	AttachSandboxVolumeResponse_REASON_ATTACH_OUTCOME_UNKNOWN  AttachSandboxVolumeResponse_Reason = 3
+	AttachSandboxVolumeResponse_REASON_SANDBOX_NOT_RUNNING     AttachSandboxVolumeResponse_Reason = 4
+	AttachSandboxVolumeResponse_REASON_SLOT_OUT_OF_RANGE       AttachSandboxVolumeResponse_Reason = 5
+	AttachSandboxVolumeResponse_REASON_SLOT_TAKEN              AttachSandboxVolumeResponse_Reason = 6
+	AttachSandboxVolumeResponse_REASON_VOLUME_ALREADY_ATTACHED AttachSandboxVolumeResponse_Reason = 7
+	AttachSandboxVolumeResponse_REASON_READ_ONLY               AttachSandboxVolumeResponse_Reason = 8
+	AttachSandboxVolumeResponse_REASON_PATH_NOT_EMPTY          AttachSandboxVolumeResponse_Reason = 9
+	AttachSandboxVolumeResponse_REASON_READ_ACCESS_UNSUPPORTED AttachSandboxVolumeResponse_Reason = 10
+	AttachSandboxVolumeResponse_REASON_WRONG_START             AttachSandboxVolumeResponse_Reason = 11
+	AttachSandboxVolumeResponse_REASON_STALE_TOKEN             AttachSandboxVolumeResponse_Reason = 12
+	AttachSandboxVolumeResponse_REASON_LAYER_UNAVAILABLE       AttachSandboxVolumeResponse_Reason = 13
+	AttachSandboxVolumeResponse_REASON_ATTACHMENT_CONFLICT     AttachSandboxVolumeResponse_Reason = 14
+	AttachSandboxVolumeResponse_REASON_PATH_CHECK_FAILED       AttachSandboxVolumeResponse_Reason = 15
+	AttachSandboxVolumeResponse_REASON_NO_DEFAULT_USER         AttachSandboxVolumeResponse_Reason = 16
+	AttachSandboxVolumeResponse_REASON_PATH_IS_MOUNT_POINT     AttachSandboxVolumeResponse_Reason = 17
+	AttachSandboxVolumeResponse_REASON_PATH_NOT_DIRECTORY      AttachSandboxVolumeResponse_Reason = 18
+	AttachSandboxVolumeResponse_REASON_FILESYSTEM_UUID_TAKEN   AttachSandboxVolumeResponse_Reason = 19
+	AttachSandboxVolumeResponse_REASON_UNSAVED_WRITES          AttachSandboxVolumeResponse_Reason = 20
+	AttachSandboxVolumeResponse_REASON_LOST_HERE               AttachSandboxVolumeResponse_Reason = 21
+	AttachSandboxVolumeResponse_REASON_OWNER_DIFFERS           AttachSandboxVolumeResponse_Reason = 22
+	// The node serves no volume slot.
+	AttachSandboxVolumeResponse_REASON_NO_VOLUME_SLOTS AttachSandboxVolumeResponse_Reason = 32
+	// activation_attempt_id or vm_run_id is empty.
+	AttachSandboxVolumeResponse_REASON_EMPTY_ID AttachSandboxVolumeResponse_Reason = 33
+	// This server has no record of what it launched the running VM with.
+	AttachSandboxVolumeResponse_REASON_NO_LAUNCH_RECORD AttachSandboxVolumeResponse_Reason = 34
+	AttachSandboxVolumeResponse_REASON_WRONG_VM         AttachSandboxVolumeResponse_Reason = 35
+	// The server could not keep that the sandbox has volumes.
+	AttachSandboxVolumeResponse_REASON_NOT_RECORDED AttachSandboxVolumeResponse_Reason = 36
+	// The node refused the request as a whole; detail says why.
+	AttachSandboxVolumeResponse_REASON_NODE_REFUSED AttachSandboxVolumeResponse_Reason = 37
+)
+
+// Enum value maps for AttachSandboxVolumeResponse_Reason.
+var (
+	AttachSandboxVolumeResponse_Reason_name = map[int32]string{
+		0:  "REASON_UNSPECIFIED",
+		1:  "REASON_DEVICE_ATTACH_FAILED",
+		2:  "REASON_MOUNT_FAILED",
+		3:  "REASON_ATTACH_OUTCOME_UNKNOWN",
+		4:  "REASON_SANDBOX_NOT_RUNNING",
+		5:  "REASON_SLOT_OUT_OF_RANGE",
+		6:  "REASON_SLOT_TAKEN",
+		7:  "REASON_VOLUME_ALREADY_ATTACHED",
+		8:  "REASON_READ_ONLY",
+		9:  "REASON_PATH_NOT_EMPTY",
+		10: "REASON_READ_ACCESS_UNSUPPORTED",
+		11: "REASON_WRONG_START",
+		12: "REASON_STALE_TOKEN",
+		13: "REASON_LAYER_UNAVAILABLE",
+		14: "REASON_ATTACHMENT_CONFLICT",
+		15: "REASON_PATH_CHECK_FAILED",
+		16: "REASON_NO_DEFAULT_USER",
+		17: "REASON_PATH_IS_MOUNT_POINT",
+		18: "REASON_PATH_NOT_DIRECTORY",
+		19: "REASON_FILESYSTEM_UUID_TAKEN",
+		20: "REASON_UNSAVED_WRITES",
+		21: "REASON_LOST_HERE",
+		22: "REASON_OWNER_DIFFERS",
+		32: "REASON_NO_VOLUME_SLOTS",
+		33: "REASON_EMPTY_ID",
+		34: "REASON_NO_LAUNCH_RECORD",
+		35: "REASON_WRONG_VM",
+		36: "REASON_NOT_RECORDED",
+		37: "REASON_NODE_REFUSED",
+	}
+	AttachSandboxVolumeResponse_Reason_value = map[string]int32{
+		"REASON_UNSPECIFIED":             0,
+		"REASON_DEVICE_ATTACH_FAILED":    1,
+		"REASON_MOUNT_FAILED":            2,
+		"REASON_ATTACH_OUTCOME_UNKNOWN":  3,
+		"REASON_SANDBOX_NOT_RUNNING":     4,
+		"REASON_SLOT_OUT_OF_RANGE":       5,
+		"REASON_SLOT_TAKEN":              6,
+		"REASON_VOLUME_ALREADY_ATTACHED": 7,
+		"REASON_READ_ONLY":               8,
+		"REASON_PATH_NOT_EMPTY":          9,
+		"REASON_READ_ACCESS_UNSUPPORTED": 10,
+		"REASON_WRONG_START":             11,
+		"REASON_STALE_TOKEN":             12,
+		"REASON_LAYER_UNAVAILABLE":       13,
+		"REASON_ATTACHMENT_CONFLICT":     14,
+		"REASON_PATH_CHECK_FAILED":       15,
+		"REASON_NO_DEFAULT_USER":         16,
+		"REASON_PATH_IS_MOUNT_POINT":     17,
+		"REASON_PATH_NOT_DIRECTORY":      18,
+		"REASON_FILESYSTEM_UUID_TAKEN":   19,
+		"REASON_UNSAVED_WRITES":          20,
+		"REASON_LOST_HERE":               21,
+		"REASON_OWNER_DIFFERS":           22,
+		"REASON_NO_VOLUME_SLOTS":         32,
+		"REASON_EMPTY_ID":                33,
+		"REASON_NO_LAUNCH_RECORD":        34,
+		"REASON_WRONG_VM":                35,
+		"REASON_NOT_RECORDED":            36,
+		"REASON_NODE_REFUSED":            37,
+	}
+)
+
+func (x AttachSandboxVolumeResponse_Reason) Enum() *AttachSandboxVolumeResponse_Reason {
+	p := new(AttachSandboxVolumeResponse_Reason)
+	*p = x
+	return p
+}
+
+func (x AttachSandboxVolumeResponse_Reason) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (AttachSandboxVolumeResponse_Reason) Descriptor() protoreflect.EnumDescriptor {
+	return file_sandbox_manager_v1_manager_proto_enumTypes[36].Descriptor()
+}
+
+func (AttachSandboxVolumeResponse_Reason) Type() protoreflect.EnumType {
+	return &file_sandbox_manager_v1_manager_proto_enumTypes[36]
+}
+
+func (x AttachSandboxVolumeResponse_Reason) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use AttachSandboxVolumeResponse_Reason.Descriptor instead.
+func (AttachSandboxVolumeResponse_Reason) EnumDescriptor() ([]byte, []int) {
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{185, 1}
+}
+
+// What is wrong with a layer, with REASON_LAYER_UNAVAILABLE; the numbers of
+// space.node.v1.AttachSandboxVolumeResponse.LayerFault.
+type AttachSandboxVolumeResponse_LayerFault int32
+
+const (
+	AttachSandboxVolumeResponse_LAYER_FAULT_UNSPECIFIED AttachSandboxVolumeResponse_LayerFault = 0
+	AttachSandboxVolumeResponse_LAYER_FAULT_OTHER_LIST  AttachSandboxVolumeResponse_LayerFault = 1
+	AttachSandboxVolumeResponse_LAYER_FAULT_MISSING     AttachSandboxVolumeResponse_LayerFault = 2
+	AttachSandboxVolumeResponse_LAYER_FAULT_SIZE        AttachSandboxVolumeResponse_LayerFault = 3
+	AttachSandboxVolumeResponse_LAYER_FAULT_DIGEST      AttachSandboxVolumeResponse_LayerFault = 4
+)
+
+// Enum value maps for AttachSandboxVolumeResponse_LayerFault.
+var (
+	AttachSandboxVolumeResponse_LayerFault_name = map[int32]string{
+		0: "LAYER_FAULT_UNSPECIFIED",
+		1: "LAYER_FAULT_OTHER_LIST",
+		2: "LAYER_FAULT_MISSING",
+		3: "LAYER_FAULT_SIZE",
+		4: "LAYER_FAULT_DIGEST",
+	}
+	AttachSandboxVolumeResponse_LayerFault_value = map[string]int32{
+		"LAYER_FAULT_UNSPECIFIED": 0,
+		"LAYER_FAULT_OTHER_LIST":  1,
+		"LAYER_FAULT_MISSING":     2,
+		"LAYER_FAULT_SIZE":        3,
+		"LAYER_FAULT_DIGEST":      4,
+	}
+)
+
+func (x AttachSandboxVolumeResponse_LayerFault) Enum() *AttachSandboxVolumeResponse_LayerFault {
+	p := new(AttachSandboxVolumeResponse_LayerFault)
+	*p = x
+	return p
+}
+
+func (x AttachSandboxVolumeResponse_LayerFault) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (AttachSandboxVolumeResponse_LayerFault) Descriptor() protoreflect.EnumDescriptor {
+	return file_sandbox_manager_v1_manager_proto_enumTypes[37].Descriptor()
+}
+
+func (AttachSandboxVolumeResponse_LayerFault) Type() protoreflect.EnumType {
+	return &file_sandbox_manager_v1_manager_proto_enumTypes[37]
+}
+
+func (x AttachSandboxVolumeResponse_LayerFault) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use AttachSandboxVolumeResponse_LayerFault.Descriptor instead.
+func (AttachSandboxVolumeResponse_LayerFault) EnumDescriptor() ([]byte, []int) {
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{185, 2}
+}
+
 type GuestUpdateStatusRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	SandboxId     string                 `protobuf:"bytes,1,opt,name=sandbox_id,json=sandboxId,proto3" json:"sandbox_id,omitempty"`
@@ -2725,8 +3092,14 @@ type CreateRequest struct {
 	// unguarded: such a create is refused when its policy or template default
 	// has forward rules.
 	ExpectedPolicyRef string `protobuf:"bytes,34,opt,name=expected_policy_ref,json=expectedPolicyRef,proto3" json:"expected_policy_ref,omitempty"`
-	unknownFields     protoimpl.UnknownFields
-	sizeCache         protoimpl.SizeCache
+	// The sandbox has volumes. A server that cannot start such a sandbox refuses
+	// the create. Absent is not known, never "no volumes".
+	HasVolumes *bool `protobuf:"varint,36,opt,name=has_volumes,json=hasVolumes,proto3,oneof" json:"has_volumes,omitempty"`
+	// Empty disk slots this start needs at least. Absent: no minimum.
+	// Passed to the autostart.
+	MinimumDiskSlots *uint32 `protobuf:"varint,35,opt,name=minimum_disk_slots,json=minimumDiskSlots,proto3,oneof" json:"minimum_disk_slots,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *CreateRequest) Reset() {
@@ -2960,6 +3333,20 @@ func (x *CreateRequest) GetExpectedPolicyRef() string {
 		return x.ExpectedPolicyRef
 	}
 	return ""
+}
+
+func (x *CreateRequest) GetHasVolumes() bool {
+	if x != nil && x.HasVolumes != nil {
+		return *x.HasVolumes
+	}
+	return false
+}
+
+func (x *CreateRequest) GetMinimumDiskSlots() uint32 {
+	if x != nil && x.MinimumDiskSlots != nil {
+		return *x.MinimumDiskSlots
+	}
+	return 0
 }
 
 type SetGuestConfigRequest struct {
@@ -3364,8 +3751,19 @@ type StartRequest struct {
 	// or default shape. Only a declared size can be refused for exceeding the
 	// node's guest memory policy; anything else is clamped as before.
 	MemoryDeclared bool `protobuf:"varint,22,opt,name=memory_declared,json=memoryDeclared,proto3" json:"memory_declared,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	// The volumes of this start, for the node's launch request. The VM is
+	// reported on only when every one of them is in and mounted; else the start
+	// fails, naming the volume, and the VM ends. Empty: no volumes.
+	ExpectedVolumes []*ExpectedVolume `protobuf:"bytes,23,rep,name=expected_volumes,json=expectedVolumes,proto3" json:"expected_volumes,omitempty"`
+	// Empty disk slots this start needs at least. Absent: no minimum.
+	MinimumDiskSlots *uint32 `protobuf:"varint,24,opt,name=minimum_disk_slots,json=minimumDiskSlots,proto3,oneof" json:"minimum_disk_slots,omitempty"`
+	// The sandbox has volumes. A server that cannot start such a sandbox refuses
+	// the start. One that does not know this field ignores it silently, so a
+	// start with it true goes only to a node that reports
+	// checks_expected_volumes. Absent is not known, never "no volumes".
+	HasVolumes    *bool `protobuf:"varint,25,opt,name=has_volumes,json=hasVolumes,proto3,oneof" json:"has_volumes,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *StartRequest) Reset() {
@@ -3524,6 +3922,27 @@ func (x *StartRequest) GetMemoryDeclared() bool {
 	return false
 }
 
+func (x *StartRequest) GetExpectedVolumes() []*ExpectedVolume {
+	if x != nil {
+		return x.ExpectedVolumes
+	}
+	return nil
+}
+
+func (x *StartRequest) GetMinimumDiskSlots() uint32 {
+	if x != nil && x.MinimumDiskSlots != nil {
+		return *x.MinimumDiskSlots
+	}
+	return 0
+}
+
+func (x *StartRequest) GetHasVolumes() bool {
+	if x != nil && x.HasVolumes != nil {
+		return *x.HasVolumes
+	}
+	return false
+}
+
 type StartResponse struct {
 	state        protoimpl.MessageState `protogen:"open.v1"`
 	SandboxId    string                 `protobuf:"bytes,1,opt,name=sandbox_id,json=sandboxId,proto3" json:"sandbox_id,omitempty"`
@@ -3642,8 +4061,24 @@ type StopRequest struct {
 	TemplateFilter *string `protobuf:"bytes,2,opt,name=template_filter,json=templateFilter,proto3,oneof" json:"template_filter,omitempty"`
 	Blocking       bool    `protobuf:"varint,3,opt,name=blocking,proto3" json:"blocking,omitempty"`                                // If true, wait until sandbox state is stopped
 	ImmediateKill  bool    `protobuf:"varint,4,opt,name=immediate_kill,json=immediateKill,proto3" json:"immediate_kill,omitempty"` // If true, skip SIGTERM grace and use SIGKILL immediately
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	// Stop although a volume cannot be saved. Set only when the user asks for a
+	// forced stop in words; never follows from immediate_kill. Nothing sets it
+	// yet.
+	Forced bool `protobuf:"varint,5,opt,name=forced,proto3" json:"forced,omitempty"`
+	// The id of the start that the caller means: the value of that start's
+	// route_identity.activation_attempt_id. In the database it is
+	// sandbox_k8s_executions.route_activation_id, not the column
+	// activation_attempt_id, which is a lease that is cleared when the attempt
+	// ends. Set: not checked yet, so the call is refused with UNIMPLEMENTED and
+	// nothing is stopped. Planned and not built: a later start with an id that the
+	// node has noted as ended is refused with FAILED_PRECONDITION and the
+	// metadata x-space-start-refusal = activation_attempt_ended and a message
+	// that begins with activation_attempt_ended, and the caller makes a new id. Absent: as before this field. A sandbox-manager from before this field
+	// ignores it and stops, so a caller sends it only where
+	// SandboxInfo.stop_checks_run is true.
+	ActivationAttemptId *string `protobuf:"bytes,6,opt,name=activation_attempt_id,json=activationAttemptId,proto3,oneof" json:"activation_attempt_id,omitempty"`
+	unknownFields       protoimpl.UnknownFields
+	sizeCache           protoimpl.SizeCache
 }
 
 func (x *StopRequest) Reset() {
@@ -3704,9 +4139,34 @@ func (x *StopRequest) GetImmediateKill() bool {
 	return false
 }
 
+func (x *StopRequest) GetForced() bool {
+	if x != nil {
+		return x.Forced
+	}
+	return false
+}
+
+func (x *StopRequest) GetActivationAttemptId() string {
+	if x != nil && x.ActivationAttemptId != nil {
+		return *x.ActivationAttemptId
+	}
+	return ""
+}
+
+// A Stop refused because a volume cannot be saved is an error, never this
+// message: FAILED_PRECONDITION with the metadata
+// x-space-cleanup-refusal-reason = volume_not_saved and
+// x-space-unsaved-volume-ids = volume IDs, comma-separated. That list may be
+// cut or missing: never read it as whole. The VM still runs and nothing was
+// ended.
 type StopResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	StoppedIds    []string               `protobuf:"bytes,1,rep,name=stopped_ids,json=stoppedIds,proto3" json:"stopped_ids,omitempty"`
+	state      protoimpl.MessageState `protogen:"open.v1"`
+	StoppedIds []string               `protobuf:"bytes,1,rep,name=stopped_ids,json=stoppedIds,proto3" json:"stopped_ids,omitempty"`
+	// The attachments that the closed VM had on. Absent: nothing may be ended.
+	VolumesClosed *VolumesClosed `protobuf:"bytes,2,opt,name=volumes_closed,json=volumesClosed,proto3,oneof" json:"volumes_closed,omitempty"`
+	// Set only after a forced stop: the volumes whose last save failed, so their
+	// unsaved work is lost. Empty: none.
+	LostVolumeIds []string `protobuf:"bytes,3,rep,name=lost_volume_ids,json=lostVolumeIds,proto3" json:"lost_volume_ids,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -3744,6 +4204,20 @@ func (*StopResponse) Descriptor() ([]byte, []int) {
 func (x *StopResponse) GetStoppedIds() []string {
 	if x != nil {
 		return x.StoppedIds
+	}
+	return nil
+}
+
+func (x *StopResponse) GetVolumesClosed() *VolumesClosed {
+	if x != nil {
+		return x.VolumesClosed
+	}
+	return nil
+}
+
+func (x *StopResponse) GetLostVolumeIds() []string {
+	if x != nil {
+		return x.LostVolumeIds
 	}
 	return nil
 }
@@ -3809,7 +4283,9 @@ func (x *KillRequest) GetBlocking() bool {
 }
 
 type KillResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// The attachments that the closed VM had on. Absent: nothing may be ended.
+	VolumesClosed *VolumesClosed `protobuf:"bytes,1,opt,name=volumes_closed,json=volumesClosed,proto3,oneof" json:"volumes_closed,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -3842,6 +4318,13 @@ func (x *KillResponse) ProtoReflect() protoreflect.Message {
 // Deprecated: Use KillResponse.ProtoReflect.Descriptor instead.
 func (*KillResponse) Descriptor() ([]byte, []int) {
 	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{20}
+}
+
+func (x *KillResponse) GetVolumesClosed() *VolumesClosed {
+	if x != nil {
+		return x.VolumesClosed
+	}
+	return nil
 }
 
 type DeleteRequest struct {
@@ -4470,8 +4953,16 @@ type SandboxInfo struct {
 	// `pod_uid` name. Absent without such a namespace, once the sandbox stops,
 	// and after a sandbox-manager restart; callers fall back to their own source.
 	ExternalAddress *string `protobuf:"bytes,60,opt,name=external_address,json=externalAddress,proto3,oneof" json:"external_address,omitempty"`
-	unknownFields   protoimpl.UnknownFields
-	sizeCache       protoimpl.SizeCache
+	// The empty disk slots the VM of this start booted with. Absent when not
+	// known.
+	BootedDiskSlots *uint32 `protobuf:"varint,61,opt,name=booted_disk_slots,json=bootedDiskSlots,proto3,oneof" json:"booted_disk_slots,omitempty"`
+	// Names the VM run this state describes. Empty when not known.
+	VmRunId string `protobuf:"bytes,62,opt,name=vm_run_id,json=vmRunId,proto3" json:"vm_run_id,omitempty"`
+	// This sandbox-manager checks which start a StopRequest means. Absent or
+	// false: it does not. Never set yet.
+	StopChecksRun *bool `protobuf:"varint,63,opt,name=stop_checks_run,json=stopChecksRun,proto3,oneof" json:"stop_checks_run,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *SandboxInfo) Reset() {
@@ -4880,6 +5371,27 @@ func (x *SandboxInfo) GetExternalAddress() string {
 		return *x.ExternalAddress
 	}
 	return ""
+}
+
+func (x *SandboxInfo) GetBootedDiskSlots() uint32 {
+	if x != nil && x.BootedDiskSlots != nil {
+		return *x.BootedDiskSlots
+	}
+	return 0
+}
+
+func (x *SandboxInfo) GetVmRunId() string {
+	if x != nil {
+		return x.VmRunId
+	}
+	return ""
+}
+
+func (x *SandboxInfo) GetStopChecksRun() bool {
+	if x != nil && x.StopChecksRun != nil {
+		return *x.StopChecksRun
+	}
+	return false
 }
 
 // A node-local cleanup recorded on a sandbox row. An activation records one,
@@ -5919,8 +6431,13 @@ type WakeRequest struct {
 	// without this field. A sandbox-manager that predates the field ignores it
 	// and wakes normally, where execution policy then refuses a blocked runtime.
 	RuntimeUpgrade *WakeRuntimeUpgrade `protobuf:"bytes,6,opt,name=runtime_upgrade,json=runtimeUpgrade,proto3,oneof" json:"runtime_upgrade,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	// The sandbox has volumes. A server that cannot start such a sandbox refuses
+	// the wake. One that does not know this field ignores it silently, so a
+	// wake with it true goes only to a node that reports
+	// checks_expected_volumes. Absent is not known, never "no volumes".
+	HasVolumes    *bool `protobuf:"varint,7,opt,name=has_volumes,json=hasVolumes,proto3,oneof" json:"has_volumes,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *WakeRequest) Reset() {
@@ -5993,6 +6510,13 @@ func (x *WakeRequest) GetRuntimeUpgrade() *WakeRuntimeUpgrade {
 		return x.RuntimeUpgrade
 	}
 	return nil
+}
+
+func (x *WakeRequest) GetHasVolumes() bool {
+	if x != nil && x.HasVolumes != nil {
+		return *x.HasVolumes
+	}
+	return false
 }
 
 // The runtime upgrade a Wake runs; see `WakeRequest.runtime_upgrade` and
@@ -6092,8 +6616,10 @@ type WakeStartContext struct {
 	ExpectedLocalArtifactId *string `protobuf:"bytes,14,opt,name=expected_local_artifact_id,json=expectedLocalArtifactId,proto3,oneof" json:"expected_local_artifact_id,omitempty"`
 	// Same contract as StartRequest.memory_declared.
 	MemoryDeclared bool `protobuf:"varint,15,opt,name=memory_declared,json=memoryDeclared,proto3" json:"memory_declared,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	// See `StartRequest.minimum_disk_slots`, which this is forwarded to.
+	MinimumDiskSlots *uint32 `protobuf:"varint,16,opt,name=minimum_disk_slots,json=minimumDiskSlots,proto3,oneof" json:"minimum_disk_slots,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *WakeStartContext) Reset() {
@@ -6201,6 +6727,13 @@ func (x *WakeStartContext) GetMemoryDeclared() bool {
 		return x.MemoryDeclared
 	}
 	return false
+}
+
+func (x *WakeStartContext) GetMinimumDiskSlots() uint32 {
+	if x != nil && x.MinimumDiskSlots != nil {
+		return *x.MinimumDiskSlots
+	}
+	return 0
 }
 
 type WakeResponse struct {
@@ -14100,8 +14633,12 @@ type GetExecutionCapabilitiesResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Protocol support only; each exact environment still requires admission.
 	EnvironmentSelection bool `protobuf:"varint,1,opt,name=environment_selection,json=environmentSelection,proto3" json:"environment_selection,omitempty"`
-	unknownFields        protoimpl.UnknownFields
-	sizeCache            protoimpl.SizeCache
+	// A start on this node is refused unless every volume it expects is in and
+	// mounted: this sandbox-manager runs that start and its node-manager checks
+	// it. An older sandbox-manager leaves this false.
+	StartsWithVolumes bool `protobuf:"varint,2,opt,name=starts_with_volumes,json=startsWithVolumes,proto3" json:"starts_with_volumes,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
 }
 
 func (x *GetExecutionCapabilitiesResponse) Reset() {
@@ -14137,6 +14674,13 @@ func (*GetExecutionCapabilitiesResponse) Descriptor() ([]byte, []int) {
 func (x *GetExecutionCapabilitiesResponse) GetEnvironmentSelection() bool {
 	if x != nil {
 		return x.EnvironmentSelection
+	}
+	return false
+}
+
+func (x *GetExecutionCapabilitiesResponse) GetStartsWithVolumes() bool {
+	if x != nil {
+		return x.StartsWithVolumes
 	}
 	return false
 }
@@ -14318,6 +14862,585 @@ func (x *SandboxEffectiveShape) GetAppliedMemoryMib() uint32 {
 	return 0
 }
 
+// A volume that a start must have in and mounted. It has the fields of
+// space.node.v1.ExpectedVolume.
+type ExpectedVolume struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// The bare UUID of the volume.
+	VolumeId string `protobuf:"bytes,1,opt,name=volume_id,json=volumeId,proto3" json:"volume_id,omitempty"`
+	// The attachment that puts it in: a UUID in lower case with hyphens.
+	AttachmentId  string `protobuf:"bytes,2,opt,name=attachment_id,json=attachmentId,proto3" json:"attachment_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ExpectedVolume) Reset() {
+	*x = ExpectedVolume{}
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[180]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ExpectedVolume) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ExpectedVolume) ProtoMessage() {}
+
+func (x *ExpectedVolume) ProtoReflect() protoreflect.Message {
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[180]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ExpectedVolume.ProtoReflect.Descriptor instead.
+func (*ExpectedVolume) Descriptor() ([]byte, []int) {
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{180}
+}
+
+func (x *ExpectedVolume) GetVolumeId() string {
+	if x != nil {
+		return x.VolumeId
+	}
+	return ""
+}
+
+func (x *ExpectedVolume) GetAttachmentId() string {
+	if x != nil {
+		return x.AttachmentId
+	}
+	return ""
+}
+
+// The attachments that a closed VM had on. It has the fields of
+// space.node.v1.VolumesClosed; this file does not import node.proto.
+type VolumesClosed struct {
+	state               protoimpl.MessageState `protogen:"open.v1"`
+	ActivationAttemptId string                 `protobuf:"bytes,1,opt,name=activation_attempt_id,json=activationAttemptId,proto3" json:"activation_attempt_id,omitempty"`
+	AttachmentIds       []string               `protobuf:"bytes,2,rep,name=attachment_ids,json=attachmentIds,proto3" json:"attachment_ids,omitempty"`
+	unknownFields       protoimpl.UnknownFields
+	sizeCache           protoimpl.SizeCache
+}
+
+func (x *VolumesClosed) Reset() {
+	*x = VolumesClosed{}
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[181]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *VolumesClosed) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*VolumesClosed) ProtoMessage() {}
+
+func (x *VolumesClosed) ProtoReflect() protoreflect.Message {
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[181]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use VolumesClosed.ProtoReflect.Descriptor instead.
+func (*VolumesClosed) Descriptor() ([]byte, []int) {
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{181}
+}
+
+func (x *VolumesClosed) GetActivationAttemptId() string {
+	if x != nil {
+		return x.ActivationAttemptId
+	}
+	return ""
+}
+
+func (x *VolumesClosed) GetAttachmentIds() []string {
+	if x != nil {
+		return x.AttachmentIds
+	}
+	return nil
+}
+
+type AttachSandboxVolumeRequest struct {
+	state     protoimpl.MessageState `protogen:"open.v1"`
+	SandboxId string                 `protobuf:"bytes,1,opt,name=sandbox_id,json=sandboxId,proto3" json:"sandbox_id,omitempty"`
+	// The start that made the VM the caller means, and that VM, both as the
+	// caller has read them from the node. Both required: an empty one is refused,
+	// and so is one that differs from what this server launched the VM with. It
+	// never fills them in, so a VM swapped in between is never given the disk.
+	ActivationAttemptId string `protobuf:"bytes,2,opt,name=activation_attempt_id,json=activationAttemptId,proto3" json:"activation_attempt_id,omitempty"`
+	VmRunId             string `protobuf:"bytes,3,opt,name=vm_run_id,json=vmRunId,proto3" json:"vm_run_id,omitempty"`
+	// The bare UUID of the volume.
+	VolumeId string `protobuf:"bytes,4,opt,name=volume_id,json=volumeId,proto3" json:"volume_id,omitempty"`
+	// Names this attachment, 1 to 128 visible ASCII characters.
+	AttachmentId string `protobuf:"bytes,5,opt,name=attachment_id,json=attachmentId,proto3" json:"attachment_id,omitempty"`
+	FencingToken uint64 `protobuf:"varint,6,opt,name=fencing_token,json=fencingToken,proto3" json:"fencing_token,omitempty"`
+	// The drive slot that takes the disk, counted from 0. The caller's store
+	// picks it; a taken slot or one the VM does not have is refused.
+	Slot uint32 `protobuf:"varint,7,opt,name=slot,proto3" json:"slot,omitempty"`
+	// Oldest first; none for a volume that was never saved.
+	Layers       []*VolumeLayer `protobuf:"bytes,8,rep,name=layers,proto3" json:"layers,omitempty"`
+	SizeLimitMib uint64         `protobuf:"varint,9,opt,name=size_limit_mib,json=sizeLimitMib,proto3" json:"size_limit_mib,omitempty"`
+	FirstFile    bool           `protobuf:"varint,10,opt,name=first_file,json=firstFile,proto3" json:"first_file,omitempty"`
+	Mounts       []*VolumeMount `protobuf:"bytes,11,rep,name=mounts,proto3" json:"mounts,omitempty"`
+	OwnerUid     *uint32        `protobuf:"varint,12,opt,name=owner_uid,json=ownerUid,proto3,oneof" json:"owner_uid,omitempty"`
+	OwnerGid     *uint32        `protobuf:"varint,13,opt,name=owner_gid,json=ownerGid,proto3,oneof" json:"owner_gid,omitempty"`
+	// Fields 15 to 18 are the node's, passed on as they came; the server never
+	// fills them in.
+	WriteStart VolumeWriteStart `protobuf:"varint,15,opt,name=write_start,json=writeStart,proto3,enum=space.sandbox.manager.v1.VolumeWriteStart" json:"write_start,omitempty"`
+	// With VOLUME_WRITE_START_GO_ON. As in space.node.v1.
+	GoOnFromAttachmentId []string `protobuf:"bytes,16,rep,name=go_on_from_attachment_id,json=goOnFromAttachmentId,proto3" json:"go_on_from_attachment_id,omitempty"`
+	// This is the first send ever for this attachment_id and this vm_run_id. It
+	// says nothing of the data: write_start alone says how the write file begins.
+	// Absent or false: not the first. Only when it is true and the node's first answer is
+	// INVALID_ARGUMENT or UNIMPLEMENTED may the caller take it that the request
+	// was refused before the node did anything.
+	FirstSendOfAttachment bool `protobuf:"varint,17,opt,name=first_send_of_attachment,json=firstSendOfAttachment,proto3" json:"first_send_of_attachment,omitempty"`
+	// As in space.node.v1: the writes after the last save are to be given up, for
+	// a user's own rollback only, and only with
+	// VOLUME_WRITE_START_BACK_TO_SAVE. The attach is not served yet.
+	DiscardUnsavedWrites bool `protobuf:"varint,18,opt,name=discard_unsaved_writes,json=discardUnsavedWrites,proto3" json:"discard_unsaved_writes,omitempty"`
+	unknownFields        protoimpl.UnknownFields
+	sizeCache            protoimpl.SizeCache
+}
+
+func (x *AttachSandboxVolumeRequest) Reset() {
+	*x = AttachSandboxVolumeRequest{}
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[182]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *AttachSandboxVolumeRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*AttachSandboxVolumeRequest) ProtoMessage() {}
+
+func (x *AttachSandboxVolumeRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[182]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use AttachSandboxVolumeRequest.ProtoReflect.Descriptor instead.
+func (*AttachSandboxVolumeRequest) Descriptor() ([]byte, []int) {
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{182}
+}
+
+func (x *AttachSandboxVolumeRequest) GetSandboxId() string {
+	if x != nil {
+		return x.SandboxId
+	}
+	return ""
+}
+
+func (x *AttachSandboxVolumeRequest) GetActivationAttemptId() string {
+	if x != nil {
+		return x.ActivationAttemptId
+	}
+	return ""
+}
+
+func (x *AttachSandboxVolumeRequest) GetVmRunId() string {
+	if x != nil {
+		return x.VmRunId
+	}
+	return ""
+}
+
+func (x *AttachSandboxVolumeRequest) GetVolumeId() string {
+	if x != nil {
+		return x.VolumeId
+	}
+	return ""
+}
+
+func (x *AttachSandboxVolumeRequest) GetAttachmentId() string {
+	if x != nil {
+		return x.AttachmentId
+	}
+	return ""
+}
+
+func (x *AttachSandboxVolumeRequest) GetFencingToken() uint64 {
+	if x != nil {
+		return x.FencingToken
+	}
+	return 0
+}
+
+func (x *AttachSandboxVolumeRequest) GetSlot() uint32 {
+	if x != nil {
+		return x.Slot
+	}
+	return 0
+}
+
+func (x *AttachSandboxVolumeRequest) GetLayers() []*VolumeLayer {
+	if x != nil {
+		return x.Layers
+	}
+	return nil
+}
+
+func (x *AttachSandboxVolumeRequest) GetSizeLimitMib() uint64 {
+	if x != nil {
+		return x.SizeLimitMib
+	}
+	return 0
+}
+
+func (x *AttachSandboxVolumeRequest) GetFirstFile() bool {
+	if x != nil {
+		return x.FirstFile
+	}
+	return false
+}
+
+func (x *AttachSandboxVolumeRequest) GetMounts() []*VolumeMount {
+	if x != nil {
+		return x.Mounts
+	}
+	return nil
+}
+
+func (x *AttachSandboxVolumeRequest) GetOwnerUid() uint32 {
+	if x != nil && x.OwnerUid != nil {
+		return *x.OwnerUid
+	}
+	return 0
+}
+
+func (x *AttachSandboxVolumeRequest) GetOwnerGid() uint32 {
+	if x != nil && x.OwnerGid != nil {
+		return *x.OwnerGid
+	}
+	return 0
+}
+
+func (x *AttachSandboxVolumeRequest) GetWriteStart() VolumeWriteStart {
+	if x != nil {
+		return x.WriteStart
+	}
+	return VolumeWriteStart_VOLUME_WRITE_START_UNSPECIFIED
+}
+
+func (x *AttachSandboxVolumeRequest) GetGoOnFromAttachmentId() []string {
+	if x != nil {
+		return x.GoOnFromAttachmentId
+	}
+	return nil
+}
+
+func (x *AttachSandboxVolumeRequest) GetFirstSendOfAttachment() bool {
+	if x != nil {
+		return x.FirstSendOfAttachment
+	}
+	return false
+}
+
+func (x *AttachSandboxVolumeRequest) GetDiscardUnsavedWrites() bool {
+	if x != nil {
+		return x.DiscardUnsavedWrites
+	}
+	return false
+}
+
+// It has the fields of space.node.v1.VolumeLayer; this file does not import
+// node.proto.
+type VolumeLayer struct {
+	state          protoimpl.MessageState `protogen:"open.v1"`
+	LayerId        string                 `protobuf:"bytes,1,opt,name=layer_id,json=layerId,proto3" json:"layer_id,omitempty"`
+	OriginVolumeId string                 `protobuf:"bytes,2,opt,name=origin_volume_id,json=originVolumeId,proto3" json:"origin_volume_id,omitempty"`
+	ParentLayerId  string                 `protobuf:"bytes,3,opt,name=parent_layer_id,json=parentLayerId,proto3" json:"parent_layer_id,omitempty"`
+	SizeBytes      uint64                 `protobuf:"varint,4,opt,name=size_bytes,json=sizeBytes,proto3" json:"size_bytes,omitempty"`
+	ContentSha256  string                 `protobuf:"bytes,5,opt,name=content_sha256,json=contentSha256,proto3" json:"content_sha256,omitempty"`
+	SourceNodeId   string                 `protobuf:"bytes,6,opt,name=source_node_id,json=sourceNodeId,proto3" json:"source_node_id,omitempty"`
+	InS3           bool                   `protobuf:"varint,7,opt,name=in_s3,json=inS3,proto3" json:"in_s3,omitempty"`
+	S3Bucket       string                 `protobuf:"bytes,8,opt,name=s3_bucket,json=s3Bucket,proto3" json:"s3_bucket,omitempty"`
+	S3Key          string                 `protobuf:"bytes,9,opt,name=s3_key,json=s3Key,proto3" json:"s3_key,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
+}
+
+func (x *VolumeLayer) Reset() {
+	*x = VolumeLayer{}
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[183]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *VolumeLayer) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*VolumeLayer) ProtoMessage() {}
+
+func (x *VolumeLayer) ProtoReflect() protoreflect.Message {
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[183]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use VolumeLayer.ProtoReflect.Descriptor instead.
+func (*VolumeLayer) Descriptor() ([]byte, []int) {
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{183}
+}
+
+func (x *VolumeLayer) GetLayerId() string {
+	if x != nil {
+		return x.LayerId
+	}
+	return ""
+}
+
+func (x *VolumeLayer) GetOriginVolumeId() string {
+	if x != nil {
+		return x.OriginVolumeId
+	}
+	return ""
+}
+
+func (x *VolumeLayer) GetParentLayerId() string {
+	if x != nil {
+		return x.ParentLayerId
+	}
+	return ""
+}
+
+func (x *VolumeLayer) GetSizeBytes() uint64 {
+	if x != nil {
+		return x.SizeBytes
+	}
+	return 0
+}
+
+func (x *VolumeLayer) GetContentSha256() string {
+	if x != nil {
+		return x.ContentSha256
+	}
+	return ""
+}
+
+func (x *VolumeLayer) GetSourceNodeId() string {
+	if x != nil {
+		return x.SourceNodeId
+	}
+	return ""
+}
+
+func (x *VolumeLayer) GetInS3() bool {
+	if x != nil {
+		return x.InS3
+	}
+	return false
+}
+
+func (x *VolumeLayer) GetS3Bucket() string {
+	if x != nil {
+		return x.S3Bucket
+	}
+	return ""
+}
+
+func (x *VolumeLayer) GetS3Key() string {
+	if x != nil {
+		return x.S3Key
+	}
+	return ""
+}
+
+// One guest path of a volume.
+type VolumeMount struct {
+	state   protoimpl.MessageState `protogen:"open.v1"`
+	MountId string                 `protobuf:"bytes,1,opt,name=mount_id,json=mountId,proto3" json:"mount_id,omitempty"`
+	Path    string                 `protobuf:"bytes,2,opt,name=path,proto3" json:"path,omitempty"`
+	Access  VolumeMountAccess      `protobuf:"varint,3,opt,name=access,proto3,enum=space.sandbox.manager.v1.VolumeMountAccess" json:"access,omitempty"`
+	// Path inside the volume. Absent: the whole volume.
+	Subpath       *string `protobuf:"bytes,4,opt,name=subpath,proto3,oneof" json:"subpath,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *VolumeMount) Reset() {
+	*x = VolumeMount{}
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[184]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *VolumeMount) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*VolumeMount) ProtoMessage() {}
+
+func (x *VolumeMount) ProtoReflect() protoreflect.Message {
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[184]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use VolumeMount.ProtoReflect.Descriptor instead.
+func (*VolumeMount) Descriptor() ([]byte, []int) {
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{184}
+}
+
+func (x *VolumeMount) GetMountId() string {
+	if x != nil {
+		return x.MountId
+	}
+	return ""
+}
+
+func (x *VolumeMount) GetPath() string {
+	if x != nil {
+		return x.Path
+	}
+	return ""
+}
+
+func (x *VolumeMount) GetAccess() VolumeMountAccess {
+	if x != nil {
+		return x.Access
+	}
+	return VolumeMountAccess_VOLUME_MOUNT_ACCESS_UNSPECIFIED
+}
+
+func (x *VolumeMount) GetSubpath() string {
+	if x != nil && x.Subpath != nil {
+		return *x.Subpath
+	}
+	return ""
+}
+
+type AttachSandboxVolumeResponse struct {
+	state   protoimpl.MessageState              `protogen:"open.v1"`
+	Outcome AttachSandboxVolumeResponse_Outcome `protobuf:"varint,1,opt,name=outcome,proto3,enum=space.sandbox.manager.v1.AttachSandboxVolumeResponse_Outcome" json:"outcome,omitempty"`
+	Reason  AttachSandboxVolumeResponse_Reason  `protobuf:"varint,2,opt,name=reason,proto3,enum=space.sandbox.manager.v1.AttachSandboxVolumeResponse_Reason" json:"reason,omitempty"`
+	// For people and logs.
+	Detail string `protobuf:"bytes,3,opt,name=detail,proto3" json:"detail,omitempty"`
+	// The node's: true when nothing of the volume is left in the VM.
+	TakenOut bool `protobuf:"varint,4,opt,name=taken_out,json=takenOut,proto3" json:"taken_out,omitempty"`
+	// The node's.
+	LayerFault AttachSandboxVolumeResponse_LayerFault `protobuf:"varint,5,opt,name=layer_fault,json=layerFault,proto3,enum=space.sandbox.manager.v1.AttachSandboxVolumeResponse_LayerFault" json:"layer_fault,omitempty"`
+	// The node's owner_uid and owner_gid. Both or neither. Absent: not said. Not
+	// sent yet.
+	OwnerUid      *uint32 `protobuf:"varint,6,opt,name=owner_uid,json=ownerUid,proto3,oneof" json:"owner_uid,omitempty"`
+	OwnerGid      *uint32 `protobuf:"varint,7,opt,name=owner_gid,json=ownerGid,proto3,oneof" json:"owner_gid,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *AttachSandboxVolumeResponse) Reset() {
+	*x = AttachSandboxVolumeResponse{}
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[185]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *AttachSandboxVolumeResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*AttachSandboxVolumeResponse) ProtoMessage() {}
+
+func (x *AttachSandboxVolumeResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[185]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use AttachSandboxVolumeResponse.ProtoReflect.Descriptor instead.
+func (*AttachSandboxVolumeResponse) Descriptor() ([]byte, []int) {
+	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{185}
+}
+
+func (x *AttachSandboxVolumeResponse) GetOutcome() AttachSandboxVolumeResponse_Outcome {
+	if x != nil {
+		return x.Outcome
+	}
+	return AttachSandboxVolumeResponse_OUTCOME_UNSPECIFIED
+}
+
+func (x *AttachSandboxVolumeResponse) GetReason() AttachSandboxVolumeResponse_Reason {
+	if x != nil {
+		return x.Reason
+	}
+	return AttachSandboxVolumeResponse_REASON_UNSPECIFIED
+}
+
+func (x *AttachSandboxVolumeResponse) GetDetail() string {
+	if x != nil {
+		return x.Detail
+	}
+	return ""
+}
+
+func (x *AttachSandboxVolumeResponse) GetTakenOut() bool {
+	if x != nil {
+		return x.TakenOut
+	}
+	return false
+}
+
+func (x *AttachSandboxVolumeResponse) GetLayerFault() AttachSandboxVolumeResponse_LayerFault {
+	if x != nil {
+		return x.LayerFault
+	}
+	return AttachSandboxVolumeResponse_LAYER_FAULT_UNSPECIFIED
+}
+
+func (x *AttachSandboxVolumeResponse) GetOwnerUid() uint32 {
+	if x != nil && x.OwnerUid != nil {
+		return *x.OwnerUid
+	}
+	return 0
+}
+
+func (x *AttachSandboxVolumeResponse) GetOwnerGid() uint32 {
+	if x != nil && x.OwnerGid != nil {
+		return *x.OwnerGid
+	}
+	return 0
+}
+
 type DrainNodeRequest_Drain struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// false: hold (running sandboxes keep running; everything else is made durable).
@@ -14331,7 +15454,7 @@ type DrainNodeRequest_Drain struct {
 
 func (x *DrainNodeRequest_Drain) Reset() {
 	*x = DrainNodeRequest_Drain{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[185]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[191]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -14343,7 +15466,7 @@ func (x *DrainNodeRequest_Drain) String() string {
 func (*DrainNodeRequest_Drain) ProtoMessage() {}
 
 func (x *DrainNodeRequest_Drain) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[185]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[191]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -14374,7 +15497,7 @@ type DrainNodeRequest_Cancel struct {
 
 func (x *DrainNodeRequest_Cancel) Reset() {
 	*x = DrainNodeRequest_Cancel{}
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[186]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[192]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -14386,7 +15509,7 @@ func (x *DrainNodeRequest_Cancel) String() string {
 func (*DrainNodeRequest_Cancel) ProtoMessage() {}
 
 func (x *DrainNodeRequest_Cancel) ProtoReflect() protoreflect.Message {
-	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[186]
+	mi := &file_sandbox_manager_v1_manager_proto_msgTypes[192]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -14479,7 +15602,7 @@ const file_sandbox_manager_v1_manager_proto_rawDesc = "" +
 	"\x18_last_auto_transition_atB\x12\n" +
 	"\x10_last_auto_errorB\x11\n" +
 	"\x0f_last_access_atB\x12\n" +
-	"\x10_last_command_at\"\xbc\x10\n" +
+	"\x10_last_command_at\"\xbc\x11\n" +
 	"\rCreateRequest\x12R\n" +
 	"\venvironment\x18\x1e \x01(\v20.space.sandbox.manager.v1.EnvironmentCreateInputR\venvironment\x12\x1a\n" +
 	"\btemplate\x18\x01 \x01(\tR\btemplate\x12\x14\n" +
@@ -14512,7 +15635,10 @@ const file_sandbox_manager_v1_manager_proto_rawDesc = "" +
 	"R\x13requiredEnvironment\x88\x01\x01\x12/\n" +
 	"\x11guest_config_json\x18  \x01(\tH\vR\x0fguestConfigJson\x88\x01\x01\x126\n" +
 	"\x17guest_config_generation\x18! \x01(\x04R\x15guestConfigGeneration\x12.\n" +
-	"\x13expected_policy_ref\x18\" \x01(\tR\x11expectedPolicyRef\x1a6\n" +
+	"\x13expected_policy_ref\x18\" \x01(\tR\x11expectedPolicyRef\x12$\n" +
+	"\vhas_volumes\x18$ \x01(\bH\fR\n" +
+	"hasVolumes\x88\x01\x01\x121\n" +
+	"\x12minimum_disk_slots\x18# \x01(\rH\rR\x10minimumDiskSlots\x88\x01\x01\x1a6\n" +
 	"\bEnvEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01B\x10\n" +
@@ -14527,7 +15653,9 @@ const file_sandbox_manager_v1_manager_proto_rawDesc = "" +
 	"\x1f_disk_io_max_operations_per_secB$\n" +
 	"\"_disk_io_max_bandwidth_mib_per_secB\x17\n" +
 	"\x15_required_environmentB\x14\n" +
-	"\x12_guest_config_json\"w\n" +
+	"\x12_guest_config_jsonB\x0e\n" +
+	"\f_has_volumesB\x15\n" +
+	"\x13_minimum_disk_slots\"w\n" +
 	"\x15SetGuestConfigRequest\x12\x1d\n" +
 	"\n" +
 	"sandbox_id\x18\x01 \x01(\tR\tsandboxId\x12\x1f\n" +
@@ -14573,8 +15701,7 @@ const file_sandbox_manager_v1_manager_proto_rawDesc = "" +
 	"\t_log_pathB\x11\n" +
 	"\x0f_vsock_uds_pathB\x11\n" +
 	"\x0f_route_identityB\x12\n" +
-	"\x10_effective_shape\"\xec\n" +
-	"\n" +
+	"\x10_effective_shape\"\xc1\f\n" +
 	"\fStartRequest\x12\x1d\n" +
 	"\n" +
 	"sandbox_id\x18\x01 \x01(\tR\tsandboxId\x12\x17\n" +
@@ -14600,7 +15727,11 @@ const file_sandbox_manager_v1_manager_proto_rawDesc = "" +
 	"R\x17activationAutoLifecycle\x88\x01\x01\x12@\n" +
 	"\x1aexpected_local_artifact_id\x18\x14 \x01(\tH\vR\x17expectedLocalArtifactId\x88\x01\x01\x12D\n" +
 	"\x1ccold_boot_target_environment\x18\x15 \x01(\tH\fR\x19coldBootTargetEnvironment\x88\x01\x01\x12'\n" +
-	"\x0fmemory_declared\x18\x16 \x01(\bR\x0ememoryDeclaredB\a\n" +
+	"\x0fmemory_declared\x18\x16 \x01(\bR\x0ememoryDeclared\x12S\n" +
+	"\x10expected_volumes\x18\x17 \x03(\v2(.space.sandbox.manager.v1.ExpectedVolumeR\x0fexpectedVolumes\x121\n" +
+	"\x12minimum_disk_slots\x18\x18 \x01(\rH\rR\x10minimumDiskSlots\x88\x01\x01\x12$\n" +
+	"\vhas_volumes\x18\x19 \x01(\bH\x0eR\n" +
+	"hasVolumes\x88\x01\x01B\a\n" +
 	"\x05_vcpuB\r\n" +
 	"\v_memory_mibB\r\n" +
 	"\v_checkpointB\r\n" +
@@ -14613,7 +15744,9 @@ const file_sandbox_manager_v1_manager_proto_rawDesc = "" +
 	" _operation_activation_attempt_idB\x1c\n" +
 	"\x1a_activation_auto_lifecycleB\x1d\n" +
 	"\x1b_expected_local_artifact_idB\x1f\n" +
-	"\x1d_cold_boot_target_environment\"\xbe\x03\n" +
+	"\x1d_cold_boot_target_environmentB\x15\n" +
+	"\x13_minimum_disk_slotsB\x0e\n" +
+	"\f_has_volumes\"\xbe\x03\n" +
 	"\rStartResponse\x12\x1d\n" +
 	"\n" +
 	"sandbox_id\x18\x01 \x01(\tR\tsandboxId\x12\x10\n" +
@@ -14626,23 +15759,31 @@ const file_sandbox_manager_v1_manager_proto_rawDesc = "" +
 	"\x0eroute_identity\x18\b \x01(\v2+.space.net.gateway.v1.SpaceApiRouteIdentityH\x00R\rrouteIdentity\x88\x01\x01\x12]\n" +
 	"\x0feffective_shape\x18\t \x01(\v2/.space.sandbox.manager.v1.SandboxEffectiveShapeH\x01R\x0eeffectiveShape\x88\x01\x01B\x11\n" +
 	"\x0f_route_identityB\x12\n" +
-	"\x10_effective_shape\"\xb1\x01\n" +
+	"\x10_effective_shape\"\x9c\x02\n" +
 	"\vStopRequest\x12\x1d\n" +
 	"\n" +
 	"sandbox_id\x18\x01 \x01(\tR\tsandboxId\x12,\n" +
 	"\x0ftemplate_filter\x18\x02 \x01(\tH\x00R\x0etemplateFilter\x88\x01\x01\x12\x1a\n" +
 	"\bblocking\x18\x03 \x01(\bR\bblocking\x12%\n" +
-	"\x0eimmediate_kill\x18\x04 \x01(\bR\rimmediateKillB\x12\n" +
-	"\x10_template_filter\"/\n" +
+	"\x0eimmediate_kill\x18\x04 \x01(\bR\rimmediateKill\x12\x16\n" +
+	"\x06forced\x18\x05 \x01(\bR\x06forced\x127\n" +
+	"\x15activation_attempt_id\x18\x06 \x01(\tH\x01R\x13activationAttemptId\x88\x01\x01B\x12\n" +
+	"\x10_template_filterB\x18\n" +
+	"\x16_activation_attempt_id\"\xbf\x01\n" +
 	"\fStopResponse\x12\x1f\n" +
 	"\vstopped_ids\x18\x01 \x03(\tR\n" +
-	"stoppedIds\"`\n" +
+	"stoppedIds\x12S\n" +
+	"\x0evolumes_closed\x18\x02 \x01(\v2'.space.sandbox.manager.v1.VolumesClosedH\x00R\rvolumesClosed\x88\x01\x01\x12&\n" +
+	"\x0flost_volume_ids\x18\x03 \x03(\tR\rlostVolumeIdsB\x11\n" +
+	"\x0f_volumes_closed\"`\n" +
 	"\vKillRequest\x12\x1d\n" +
 	"\n" +
 	"sandbox_id\x18\x01 \x01(\tR\tsandboxId\x12\x16\n" +
 	"\x06signal\x18\x02 \x01(\rR\x06signal\x12\x1a\n" +
-	"\bblocking\x18\x03 \x01(\bR\bblocking\"\x0e\n" +
-	"\fKillResponse\"\x85\x02\n" +
+	"\bblocking\x18\x03 \x01(\bR\bblocking\"v\n" +
+	"\fKillResponse\x12S\n" +
+	"\x0evolumes_closed\x18\x01 \x01(\v2'.space.sandbox.manager.v1.VolumesClosedH\x00R\rvolumesClosed\x88\x01\x01B\x11\n" +
+	"\x0f_volumes_closed\"\x85\x02\n" +
 	"\rDeleteRequest\x12\x1d\n" +
 	"\n" +
 	"sandbox_id\x18\x01 \x01(\tR\tsandboxId\x12,\n" +
@@ -14682,7 +15823,7 @@ const file_sandbox_manager_v1_manager_proto_rawDesc = "" +
 	"\x0emetadata_valid\x18\x04 \x01(\bR\rmetadataValidB\v\n" +
 	"\t_template\"b\n" +
 	"\x12CleanupTargetBatch\x12L\n" +
-	"\atargets\x18\x01 \x03(\v22.space.sandbox.manager.v1.CleanupTargetObservationR\atargets\"\x9f \n" +
+	"\atargets\x18\x01 \x03(\v22.space.sandbox.manager.v1.CleanupTargetObservationR\atargets\"\xc3!\n" +
 	"\vSandboxInfo\x12\x1d\n" +
 	"\n" +
 	"sandbox_id\x18\x01 \x01(\tR\tsandboxId\x12\x1f\n" +
@@ -14742,7 +15883,10 @@ const file_sandbox_manager_v1_manager_proto_rawDesc = "" +
 	"\tlifecycle\x189 \x01(\x0e2/.space.sandbox.manager.v1.SandboxLifecycleStateH$R\tlifecycle\x88\x01\x01\x12i\n" +
 	"!current_local_artifact_created_at\x18: \x01(\v2\x1a.google.protobuf.TimestampH%R\x1dcurrentLocalArtifactCreatedAt\x88\x01\x01\x12G\n" +
 	"\acleanup\x18; \x01(\v2(.space.sandbox.manager.v1.SandboxCleanupH&R\acleanup\x88\x01\x01\x12.\n" +
-	"\x10external_address\x18< \x01(\tH'R\x0fexternalAddress\x88\x01\x01B\v\n" +
+	"\x10external_address\x18< \x01(\tH'R\x0fexternalAddress\x88\x01\x01\x12/\n" +
+	"\x11booted_disk_slots\x18= \x01(\rH(R\x0fbootedDiskSlots\x88\x01\x01\x12\x1a\n" +
+	"\tvm_run_id\x18> \x01(\tR\avmRunId\x12+\n" +
+	"\x0fstop_checks_run\x18? \x01(\bH)R\rstopChecksRun\x88\x01\x01B\v\n" +
 	"\t_templateB\x06\n" +
 	"\x04_pidB\f\n" +
 	"\n" +
@@ -14789,7 +15933,9 @@ const file_sandbox_manager_v1_manager_proto_rawDesc = "" +
 	"\"_current_local_artifact_created_atB\n" +
 	"\n" +
 	"\b_cleanupB\x13\n" +
-	"\x11_external_address\"\xa9\x01\n" +
+	"\x11_external_addressB\x14\n" +
+	"\x12_booted_disk_slotsB\x12\n" +
+	"\x10_stop_checks_run\"\xa9\x01\n" +
 	"\x0eSandboxCleanup\x12R\n" +
 	"\n" +
 	"completion\x18\x01 \x01(\x0e22.space.sandbox.manager.v1.SandboxCleanupCompletionR\n" +
@@ -14888,7 +16034,7 @@ const file_sandbox_manager_v1_manager_proto_rawDesc = "" +
 	"\x0eResumeResponse\x12W\n" +
 	"\x0eroute_identity\x18\x01 \x01(\v2+.space.net.gateway.v1.SpaceApiRouteIdentityH\x00R\rrouteIdentity\x88\x01\x01\x12X\n" +
 	"\x0feffective_shape\x18\x02 \x01(\v2/.space.sandbox.manager.v1.SandboxEffectiveShapeR\x0eeffectiveShapeB\x11\n" +
-	"\x0f_route_identity\"\xd3\x03\n" +
+	"\x0f_route_identity\"\x89\x04\n" +
 	"\vWakeRequest\x12\x1d\n" +
 	"\n" +
 	"sandbox_id\x18\x01 \x01(\tR\tsandboxId\x12\x1a\n" +
@@ -14896,15 +16042,18 @@ const file_sandbox_manager_v1_manager_proto_rawDesc = "" +
 	"\rstart_context\x18\x03 \x01(\v2*.space.sandbox.manager.v1.WakeStartContextH\x00R\fstartContext\x88\x01\x01\x12L\n" +
 	"\ftarget_state\x18\x04 \x01(\x0e2).space.sandbox.manager.v1.WakeTargetStateR\vtargetState\x12c\n" +
 	"\x14implicit_wake_source\x18\x05 \x01(\x0e21.space.sandbox.manager.v1.AutoLifecycleWakeSourceR\x12implicitWakeSource\x12Z\n" +
-	"\x0fruntime_upgrade\x18\x06 \x01(\v2,.space.sandbox.manager.v1.WakeRuntimeUpgradeH\x01R\x0eruntimeUpgrade\x88\x01\x01B\x10\n" +
+	"\x0fruntime_upgrade\x18\x06 \x01(\v2,.space.sandbox.manager.v1.WakeRuntimeUpgradeH\x01R\x0eruntimeUpgrade\x88\x01\x01\x12$\n" +
+	"\vhas_volumes\x18\a \x01(\bH\x02R\n" +
+	"hasVolumes\x88\x01\x01B\x10\n" +
 	"\x0e_start_contextB\x12\n" +
-	"\x10_runtime_upgrade\"\xaa\x02\n" +
+	"\x10_runtime_upgradeB\x0e\n" +
+	"\f_has_volumes\"\xaa\x02\n" +
 	"\x12WakeRuntimeUpgrade\x12!\n" +
 	"\foperation_id\x18\x01 \x01(\tR\voperationId\x12-\n" +
 	"\x12target_environment\x18\x02 \x01(\tR\x11targetEnvironment\x12[\n" +
 	"\rauthorization\x18\x03 \x01(\v25.space.sandbox.manager.v1.RuntimeUpgradeAuthorizationR\rauthorization\x12D\n" +
 	"\x1ccheckpoint_local_artifact_id\x18\x04 \x01(\tH\x00R\x19checkpointLocalArtifactId\x88\x01\x01B\x1f\n" +
-	"\x1d_checkpoint_local_artifact_id\"\xc1\a\n" +
+	"\x1d_checkpoint_local_artifact_id\"\x8b\b\n" +
 	"\x10WakeStartContext\x12\x17\n" +
 	"\x04vcpu\x18\x01 \x01(\rH\x00R\x04vcpu\x88\x01\x01\x12\"\n" +
 	"\n" +
@@ -14919,7 +16068,9 @@ const file_sandbox_manager_v1_manager_proto_rawDesc = "" +
 	"\x19activation_auto_lifecycle\x18\f \x01(\v2-.space.sandbox.manager.v1.AutoLifecyclePolicyH\aR\x17activationAutoLifecycle\x88\x01\x01\x12G\n" +
 	"\x1dexpected_execution_generation\x18\r \x01(\x03H\bR\x1bexpectedExecutionGeneration\x88\x01\x01\x12@\n" +
 	"\x1aexpected_local_artifact_id\x18\x0e \x01(\tH\tR\x17expectedLocalArtifactId\x88\x01\x01\x12'\n" +
-	"\x0fmemory_declared\x18\x0f \x01(\bR\x0ememoryDeclaredB\a\n" +
+	"\x0fmemory_declared\x18\x0f \x01(\bR\x0ememoryDeclared\x121\n" +
+	"\x12minimum_disk_slots\x18\x10 \x01(\rH\n" +
+	"R\x10minimumDiskSlots\x88\x01\x01B\a\n" +
 	"\x05_vcpuB\r\n" +
 	"\v_memory_mibB\r\n" +
 	"\v_netns_pathB\x1e\n" +
@@ -14929,7 +16080,8 @@ const file_sandbox_manager_v1_manager_proto_rawDesc = "" +
 	" _operation_activation_attempt_idB\x1c\n" +
 	"\x1a_activation_auto_lifecycleB \n" +
 	"\x1e_expected_execution_generationB\x1d\n" +
-	"\x1b_expected_local_artifact_id\"\xd6\x02\n" +
+	"\x1b_expected_local_artifact_idB\x15\n" +
+	"\x13_minimum_disk_slots\"\xd6\x02\n" +
 	"\fWakeResponse\x12\x1d\n" +
 	"\n" +
 	"sandbox_id\x18\x01 \x01(\tR\tsandboxId\x12H\n" +
@@ -15603,9 +16755,10 @@ const file_sandbox_manager_v1_manager_proto_rawDesc = "" +
 	"sandbox_id\x18\x01 \x01(\tR\tsandboxId\"6\n" +
 	"\x18WaitTemplateAppsResponse\x12\x1a\n" +
 	"\bwarnings\x18\x01 \x03(\tR\bwarnings\"!\n" +
-	"\x1fGetExecutionCapabilitiesRequest\"W\n" +
+	"\x1fGetExecutionCapabilitiesRequest\"\x87\x01\n" +
 	" GetExecutionCapabilitiesResponse\x123\n" +
-	"\x15environment_selection\x18\x01 \x01(\bR\x14environmentSelection\"R\n" +
+	"\x15environment_selection\x18\x01 \x01(\bR\x14environmentSelection\x12.\n" +
+	"\x13starts_with_volumes\x18\x02 \x01(\bR\x11startsWithVolumes\"R\n" +
 	"\x16EnvironmentCreateInput\x12\x1c\n" +
 	"\treference\x18\x01 \x01(\tR\treference\x12\x1a\n" +
 	"\btemplate\x18\x02 \x01(\tR\btemplate\"n\n" +
@@ -15621,7 +16774,114 @@ const file_sandbox_manager_v1_manager_proto_rawDesc = "" +
 	"\x05_vcpuB\r\n" +
 	"\v_memory_mibB\x0f\n" +
 	"\r_applied_vcpuB\x15\n" +
-	"\x13_applied_memory_mibJ\x04\b\x03\x10\x04J\x04\b\x04\x10\x05R\bdisk_mibR\x0eapplied_limits*\x9f\x02\n" +
+	"\x13_applied_memory_mibJ\x04\b\x03\x10\x04J\x04\b\x04\x10\x05R\bdisk_mibR\x0eapplied_limits\"R\n" +
+	"\x0eExpectedVolume\x12\x1b\n" +
+	"\tvolume_id\x18\x01 \x01(\tR\bvolumeId\x12#\n" +
+	"\rattachment_id\x18\x02 \x01(\tR\fattachmentId\"j\n" +
+	"\rVolumesClosed\x122\n" +
+	"\x15activation_attempt_id\x18\x01 \x01(\tR\x13activationAttemptId\x12%\n" +
+	"\x0eattachment_ids\x18\x02 \x03(\tR\rattachmentIds\"\xb4\x06\n" +
+	"\x1aAttachSandboxVolumeRequest\x12\x1d\n" +
+	"\n" +
+	"sandbox_id\x18\x01 \x01(\tR\tsandboxId\x122\n" +
+	"\x15activation_attempt_id\x18\x02 \x01(\tR\x13activationAttemptId\x12\x1a\n" +
+	"\tvm_run_id\x18\x03 \x01(\tR\avmRunId\x12\x1b\n" +
+	"\tvolume_id\x18\x04 \x01(\tR\bvolumeId\x12#\n" +
+	"\rattachment_id\x18\x05 \x01(\tR\fattachmentId\x12#\n" +
+	"\rfencing_token\x18\x06 \x01(\x04R\ffencingToken\x12\x12\n" +
+	"\x04slot\x18\a \x01(\rR\x04slot\x12=\n" +
+	"\x06layers\x18\b \x03(\v2%.space.sandbox.manager.v1.VolumeLayerR\x06layers\x12$\n" +
+	"\x0esize_limit_mib\x18\t \x01(\x04R\fsizeLimitMib\x12\x1d\n" +
+	"\n" +
+	"first_file\x18\n" +
+	" \x01(\bR\tfirstFile\x12=\n" +
+	"\x06mounts\x18\v \x03(\v2%.space.sandbox.manager.v1.VolumeMountR\x06mounts\x12 \n" +
+	"\towner_uid\x18\f \x01(\rH\x00R\bownerUid\x88\x01\x01\x12 \n" +
+	"\towner_gid\x18\r \x01(\rH\x01R\bownerGid\x88\x01\x01\x12K\n" +
+	"\vwrite_start\x18\x0f \x01(\x0e2*.space.sandbox.manager.v1.VolumeWriteStartR\n" +
+	"writeStart\x126\n" +
+	"\x18go_on_from_attachment_id\x18\x10 \x03(\tR\x14goOnFromAttachmentId\x127\n" +
+	"\x18first_send_of_attachment\x18\x11 \x01(\bR\x15firstSendOfAttachment\x124\n" +
+	"\x16discard_unsaved_writes\x18\x12 \x01(\bR\x14discardUnsavedWritesB\f\n" +
+	"\n" +
+	"_owner_uidB\f\n" +
+	"\n" +
+	"_owner_gidJ\x04\b\x0e\x10\x0fR\x0fexecution_fence\"\xaf\x02\n" +
+	"\vVolumeLayer\x12\x19\n" +
+	"\blayer_id\x18\x01 \x01(\tR\alayerId\x12(\n" +
+	"\x10origin_volume_id\x18\x02 \x01(\tR\x0eoriginVolumeId\x12&\n" +
+	"\x0fparent_layer_id\x18\x03 \x01(\tR\rparentLayerId\x12\x1d\n" +
+	"\n" +
+	"size_bytes\x18\x04 \x01(\x04R\tsizeBytes\x12%\n" +
+	"\x0econtent_sha256\x18\x05 \x01(\tR\rcontentSha256\x12$\n" +
+	"\x0esource_node_id\x18\x06 \x01(\tR\fsourceNodeId\x12\x13\n" +
+	"\x05in_s3\x18\a \x01(\bR\x04inS3\x12\x1b\n" +
+	"\ts3_bucket\x18\b \x01(\tR\bs3Bucket\x12\x15\n" +
+	"\x06s3_key\x18\t \x01(\tR\x05s3Key\"\xac\x01\n" +
+	"\vVolumeMount\x12\x19\n" +
+	"\bmount_id\x18\x01 \x01(\tR\amountId\x12\x12\n" +
+	"\x04path\x18\x02 \x01(\tR\x04path\x12C\n" +
+	"\x06access\x18\x03 \x01(\x0e2+.space.sandbox.manager.v1.VolumeMountAccessR\x06access\x12\x1d\n" +
+	"\asubpath\x18\x04 \x01(\tH\x00R\asubpath\x88\x01\x01B\n" +
+	"\n" +
+	"\b_subpath\"\x8f\f\n" +
+	"\x1bAttachSandboxVolumeResponse\x12W\n" +
+	"\aoutcome\x18\x01 \x01(\x0e2=.space.sandbox.manager.v1.AttachSandboxVolumeResponse.OutcomeR\aoutcome\x12T\n" +
+	"\x06reason\x18\x02 \x01(\x0e2<.space.sandbox.manager.v1.AttachSandboxVolumeResponse.ReasonR\x06reason\x12\x16\n" +
+	"\x06detail\x18\x03 \x01(\tR\x06detail\x12\x1b\n" +
+	"\ttaken_out\x18\x04 \x01(\bR\btakenOut\x12a\n" +
+	"\vlayer_fault\x18\x05 \x01(\x0e2@.space.sandbox.manager.v1.AttachSandboxVolumeResponse.LayerFaultR\n" +
+	"layerFault\x12 \n" +
+	"\towner_uid\x18\x06 \x01(\rH\x00R\bownerUid\x88\x01\x01\x12 \n" +
+	"\towner_gid\x18\a \x01(\rH\x01R\bownerGid\x88\x01\x01\"\x82\x01\n" +
+	"\aOutcome\x12\x17\n" +
+	"\x13OUTCOME_UNSPECIFIED\x10\x00\x12\x14\n" +
+	"\x10OUTCOME_ATTACHED\x10\x01\x12\x12\n" +
+	"\x0eOUTCOME_FAILED\x10\x02\x12\x13\n" +
+	"\x0fOUTCOME_UNKNOWN\x10\x03\x12\x1f\n" +
+	"\x1bOUTCOME_REFUSED_BEFORE_NODE\x10\x04\"\xb4\x06\n" +
+	"\x06Reason\x12\x16\n" +
+	"\x12REASON_UNSPECIFIED\x10\x00\x12\x1f\n" +
+	"\x1bREASON_DEVICE_ATTACH_FAILED\x10\x01\x12\x17\n" +
+	"\x13REASON_MOUNT_FAILED\x10\x02\x12!\n" +
+	"\x1dREASON_ATTACH_OUTCOME_UNKNOWN\x10\x03\x12\x1e\n" +
+	"\x1aREASON_SANDBOX_NOT_RUNNING\x10\x04\x12\x1c\n" +
+	"\x18REASON_SLOT_OUT_OF_RANGE\x10\x05\x12\x15\n" +
+	"\x11REASON_SLOT_TAKEN\x10\x06\x12\"\n" +
+	"\x1eREASON_VOLUME_ALREADY_ATTACHED\x10\a\x12\x14\n" +
+	"\x10REASON_READ_ONLY\x10\b\x12\x19\n" +
+	"\x15REASON_PATH_NOT_EMPTY\x10\t\x12\"\n" +
+	"\x1eREASON_READ_ACCESS_UNSUPPORTED\x10\n" +
+	"\x12\x16\n" +
+	"\x12REASON_WRONG_START\x10\v\x12\x16\n" +
+	"\x12REASON_STALE_TOKEN\x10\f\x12\x1c\n" +
+	"\x18REASON_LAYER_UNAVAILABLE\x10\r\x12\x1e\n" +
+	"\x1aREASON_ATTACHMENT_CONFLICT\x10\x0e\x12\x1c\n" +
+	"\x18REASON_PATH_CHECK_FAILED\x10\x0f\x12\x1a\n" +
+	"\x16REASON_NO_DEFAULT_USER\x10\x10\x12\x1e\n" +
+	"\x1aREASON_PATH_IS_MOUNT_POINT\x10\x11\x12\x1d\n" +
+	"\x19REASON_PATH_NOT_DIRECTORY\x10\x12\x12 \n" +
+	"\x1cREASON_FILESYSTEM_UUID_TAKEN\x10\x13\x12\x19\n" +
+	"\x15REASON_UNSAVED_WRITES\x10\x14\x12\x14\n" +
+	"\x10REASON_LOST_HERE\x10\x15\x12\x18\n" +
+	"\x14REASON_OWNER_DIFFERS\x10\x16\x12\x1a\n" +
+	"\x16REASON_NO_VOLUME_SLOTS\x10 \x12\x13\n" +
+	"\x0fREASON_EMPTY_ID\x10!\x12\x1b\n" +
+	"\x17REASON_NO_LAUNCH_RECORD\x10\"\x12\x13\n" +
+	"\x0fREASON_WRONG_VM\x10#\x12\x17\n" +
+	"\x13REASON_NOT_RECORDED\x10$\x12\x17\n" +
+	"\x13REASON_NODE_REFUSED\x10%\"\x8c\x01\n" +
+	"\n" +
+	"LayerFault\x12\x1b\n" +
+	"\x17LAYER_FAULT_UNSPECIFIED\x10\x00\x12\x1a\n" +
+	"\x16LAYER_FAULT_OTHER_LIST\x10\x01\x12\x17\n" +
+	"\x13LAYER_FAULT_MISSING\x10\x02\x12\x14\n" +
+	"\x10LAYER_FAULT_SIZE\x10\x03\x12\x16\n" +
+	"\x12LAYER_FAULT_DIGEST\x10\x04B\f\n" +
+	"\n" +
+	"_owner_uidB\f\n" +
+	"\n" +
+	"_owner_gid*\x9f\x02\n" +
 	"\x19GuestUpdateOperationPhase\x12,\n" +
 	"(GUEST_UPDATE_OPERATION_PHASE_UNSPECIFIED\x10\x00\x12(\n" +
 	"$GUEST_UPDATE_OPERATION_PHASE_PENDING\x10\x01\x12'\n" +
@@ -15820,14 +17080,24 @@ const file_sandbox_manager_v1_manager_proto_rawDesc = "" +
 	"*DRAIN_PENDING_REASON_INVALID_SUSPENDED_PIN\x10\x0e*\x8d\x01\n" +
 	"\x1fQuarantineRecoveryObservedOwner\x122\n" +
 	".QUARANTINE_RECOVERY_OBSERVED_OWNER_UNSPECIFIED\x10\x00\x126\n" +
-	"2QUARANTINE_RECOVERY_OBSERVED_OWNER_LEGACY_RECOVERY\x10\x012\x93L\n" +
+	"2QUARANTINE_RECOVERY_OBSERVED_OWNER_LEGACY_RECOVERY\x10\x01*\x95\x01\n" +
+	"\x10VolumeWriteStart\x12\"\n" +
+	"\x1eVOLUME_WRITE_START_UNSPECIFIED\x10\x00\x12\x1a\n" +
+	"\x16VOLUME_WRITE_START_NEW\x10\x01\x12\x1c\n" +
+	"\x18VOLUME_WRITE_START_GO_ON\x10\x02\x12#\n" +
+	"\x1fVOLUME_WRITE_START_BACK_TO_SAVE\x10\x03*u\n" +
+	"\x11VolumeMountAccess\x12#\n" +
+	"\x1fVOLUME_MOUNT_ACCESS_UNSPECIFIED\x10\x00\x12\x1c\n" +
+	"\x18VOLUME_MOUNT_ACCESS_READ\x10\x01\x12\x1d\n" +
+	"\x19VOLUME_MOUNT_ACCESS_WRITE\x10\x022\x98M\n" +
 	"\x0eSandboxManager\x12w\n" +
 	"\x11GuestUpdateStatus\x122.space.sandbox.manager.v1.GuestUpdateStatusRequest\x1a..space.sandbox.manager.v1.GuestUpdateOperation\x12u\n" +
 	"\x10ApplyGuestUpdate\x121.space.sandbox.manager.v1.ApplyGuestUpdateRequest\x1a..space.sandbox.manager.v1.GuestUpdateOperation\x12m\n" +
 	"\fRestartGuest\x12-.space.sandbox.manager.v1.RestartGuestRequest\x1a..space.sandbox.manager.v1.GuestUpdateOperation\x12\x91\x01\n" +
 	"\x18GetExecutionCapabilities\x129.space.sandbox.manager.v1.GetExecutionCapabilitiesRequest\x1a:.space.sandbox.manager.v1.GetExecutionCapabilitiesResponse\x12[\n" +
 	"\x06Create\x12'.space.sandbox.manager.v1.CreateRequest\x1a(.space.sandbox.manager.v1.CreateResponse\x12s\n" +
-	"\x0eSetGuestConfig\x12/.space.sandbox.manager.v1.SetGuestConfigRequest\x1a0.space.sandbox.manager.v1.SetGuestConfigResponse\x12X\n" +
+	"\x0eSetGuestConfig\x12/.space.sandbox.manager.v1.SetGuestConfigRequest\x1a0.space.sandbox.manager.v1.SetGuestConfigResponse\x12\x82\x01\n" +
+	"\x13AttachSandboxVolume\x124.space.sandbox.manager.v1.AttachSandboxVolumeRequest\x1a5.space.sandbox.manager.v1.AttachSandboxVolumeResponse\x12X\n" +
 	"\x05Start\x12&.space.sandbox.manager.v1.StartRequest\x1a'.space.sandbox.manager.v1.StartResponse\x12U\n" +
 	"\x04Stop\x12%.space.sandbox.manager.v1.StopRequest\x1a&.space.sandbox.manager.v1.StopResponse\x12U\n" +
 	"\x04Kill\x12%.space.sandbox.manager.v1.KillRequest\x1a&.space.sandbox.manager.v1.KillResponse\x12[\n" +
@@ -15919,8 +17189,8 @@ func file_sandbox_manager_v1_manager_proto_rawDescGZIP() []byte {
 	return file_sandbox_manager_v1_manager_proto_rawDescData
 }
 
-var file_sandbox_manager_v1_manager_proto_enumTypes = make([]protoimpl.EnumInfo, 33)
-var file_sandbox_manager_v1_manager_proto_msgTypes = make([]protoimpl.MessageInfo, 187)
+var file_sandbox_manager_v1_manager_proto_enumTypes = make([]protoimpl.EnumInfo, 38)
+var file_sandbox_manager_v1_manager_proto_msgTypes = make([]protoimpl.MessageInfo, 193)
 var file_sandbox_manager_v1_manager_proto_goTypes = []any{
 	(GuestUpdateOperationPhase)(0),                         // 0: space.sandbox.manager.v1.GuestUpdateOperationPhase
 	(BootMode)(0),                                          // 1: space.sandbox.manager.v1.BootMode
@@ -15955,651 +17225,674 @@ var file_sandbox_manager_v1_manager_proto_goTypes = []any{
 	(DrainFindingCode)(0),                                  // 30: space.sandbox.manager.v1.DrainFindingCode
 	(DrainPendingReason)(0),                                // 31: space.sandbox.manager.v1.DrainPendingReason
 	(QuarantineRecoveryObservedOwner)(0),                   // 32: space.sandbox.manager.v1.QuarantineRecoveryObservedOwner
-	(*GuestUpdateStatusRequest)(nil),                       // 33: space.sandbox.manager.v1.GuestUpdateStatusRequest
-	(*ApplyGuestUpdateRequest)(nil),                        // 34: space.sandbox.manager.v1.ApplyGuestUpdateRequest
-	(*RestartGuestRequest)(nil),                            // 35: space.sandbox.manager.v1.RestartGuestRequest
-	(*GuestUpdateOperation)(nil),                           // 36: space.sandbox.manager.v1.GuestUpdateOperation
-	(*AutoLifecycleWakePolicy)(nil),                        // 37: space.sandbox.manager.v1.AutoLifecycleWakePolicy
-	(*AutoLifecycleConditionSet)(nil),                      // 38: space.sandbox.manager.v1.AutoLifecycleConditionSet
-	(*AutoLifecycleStage)(nil),                             // 39: space.sandbox.manager.v1.AutoLifecycleStage
-	(*AutoLifecyclePolicy)(nil),                            // 40: space.sandbox.manager.v1.AutoLifecyclePolicy
-	(*AutoLifecycleConditionStatus)(nil),                   // 41: space.sandbox.manager.v1.AutoLifecycleConditionStatus
-	(*AutoLifecycleStatus)(nil),                            // 42: space.sandbox.manager.v1.AutoLifecycleStatus
-	(*CreateRequest)(nil),                                  // 43: space.sandbox.manager.v1.CreateRequest
-	(*SetGuestConfigRequest)(nil),                          // 44: space.sandbox.manager.v1.SetGuestConfigRequest
-	(*SetGuestConfigResponse)(nil),                         // 45: space.sandbox.manager.v1.SetGuestConfigResponse
-	(*SshRelayChunk)(nil),                                  // 46: space.sandbox.manager.v1.SshRelayChunk
-	(*CreateResponse)(nil),                                 // 47: space.sandbox.manager.v1.CreateResponse
-	(*StartRequest)(nil),                                   // 48: space.sandbox.manager.v1.StartRequest
-	(*StartResponse)(nil),                                  // 49: space.sandbox.manager.v1.StartResponse
-	(*StopRequest)(nil),                                    // 50: space.sandbox.manager.v1.StopRequest
-	(*StopResponse)(nil),                                   // 51: space.sandbox.manager.v1.StopResponse
-	(*KillRequest)(nil),                                    // 52: space.sandbox.manager.v1.KillRequest
-	(*KillResponse)(nil),                                   // 53: space.sandbox.manager.v1.KillResponse
-	(*DeleteRequest)(nil),                                  // 54: space.sandbox.manager.v1.DeleteRequest
-	(*DeleteResponse)(nil),                                 // 55: space.sandbox.manager.v1.DeleteResponse
-	(*StateRequest)(nil),                                   // 56: space.sandbox.manager.v1.StateRequest
-	(*StateResponse)(nil),                                  // 57: space.sandbox.manager.v1.StateResponse
-	(*GetEnvRequest)(nil),                                  // 58: space.sandbox.manager.v1.GetEnvRequest
-	(*GetEnvResponse)(nil),                                 // 59: space.sandbox.manager.v1.GetEnvResponse
-	(*ListRequest)(nil),                                    // 60: space.sandbox.manager.v1.ListRequest
-	(*ScanCleanupTargetsRequest)(nil),                      // 61: space.sandbox.manager.v1.ScanCleanupTargetsRequest
-	(*CleanupTargetObservation)(nil),                       // 62: space.sandbox.manager.v1.CleanupTargetObservation
-	(*CleanupTargetBatch)(nil),                             // 63: space.sandbox.manager.v1.CleanupTargetBatch
-	(*SandboxInfo)(nil),                                    // 64: space.sandbox.manager.v1.SandboxInfo
-	(*SandboxCleanup)(nil),                                 // 65: space.sandbox.manager.v1.SandboxCleanup
-	(*SandboxHealthObservation)(nil),                       // 66: space.sandbox.manager.v1.SandboxHealthObservation
-	(*SandboxComponentHealth)(nil),                         // 67: space.sandbox.manager.v1.SandboxComponentHealth
-	(*GetSandboxHealthRequest)(nil),                        // 68: space.sandbox.manager.v1.GetSandboxHealthRequest
-	(*GetSandboxHealthResponse)(nil),                       // 69: space.sandbox.manager.v1.GetSandboxHealthResponse
-	(*TransitionReceipt)(nil),                              // 70: space.sandbox.manager.v1.TransitionReceipt
-	(*SandboxListElement)(nil),                             // 71: space.sandbox.manager.v1.SandboxListElement
-	(*ListResponse)(nil),                                   // 72: space.sandbox.manager.v1.ListResponse
-	(*ListBuildReferencingSandboxesRequest)(nil),           // 73: space.sandbox.manager.v1.ListBuildReferencingSandboxesRequest
-	(*ListBuildReferencingSandboxesResponse)(nil),          // 74: space.sandbox.manager.v1.ListBuildReferencingSandboxesResponse
-	(*GetDiskUsageRequest)(nil),                            // 75: space.sandbox.manager.v1.GetDiskUsageRequest
-	(*MissingDiskUsageId)(nil),                             // 76: space.sandbox.manager.v1.MissingDiskUsageId
-	(*GetDiskUsageResponse)(nil),                           // 77: space.sandbox.manager.v1.GetDiskUsageResponse
-	(*PauseRequest)(nil),                                   // 78: space.sandbox.manager.v1.PauseRequest
-	(*PauseResponse)(nil),                                  // 79: space.sandbox.manager.v1.PauseResponse
-	(*ResumeRequest)(nil),                                  // 80: space.sandbox.manager.v1.ResumeRequest
-	(*ResumeResponse)(nil),                                 // 81: space.sandbox.manager.v1.ResumeResponse
-	(*WakeRequest)(nil),                                    // 82: space.sandbox.manager.v1.WakeRequest
-	(*WakeRuntimeUpgrade)(nil),                             // 83: space.sandbox.manager.v1.WakeRuntimeUpgrade
-	(*WakeStartContext)(nil),                               // 84: space.sandbox.manager.v1.WakeStartContext
-	(*WakeResponse)(nil),                                   // 85: space.sandbox.manager.v1.WakeResponse
-	(*CreateSnapshotRequest)(nil),                          // 86: space.sandbox.manager.v1.CreateSnapshotRequest
-	(*CreateSnapshotResponse)(nil),                         // 87: space.sandbox.manager.v1.CreateSnapshotResponse
-	(*SnapshotCreationIdentity)(nil),                       // 88: space.sandbox.manager.v1.SnapshotCreationIdentity
-	(*CurrentSandboxSnapshotSource)(nil),                   // 89: space.sandbox.manager.v1.CurrentSandboxSnapshotSource
-	(*CreateSnapshotSource)(nil),                           // 90: space.sandbox.manager.v1.CreateSnapshotSource
-	(*DurableArtifactSnapshotSource)(nil),                  // 91: space.sandbox.manager.v1.DurableArtifactSnapshotSource
-	(*PublishedDurableArtifact)(nil),                       // 92: space.sandbox.manager.v1.PublishedDurableArtifact
-	(*CreateTemplateBaseSnapshotRequest)(nil),              // 93: space.sandbox.manager.v1.CreateTemplateBaseSnapshotRequest
-	(*CreateTemplateBaseSnapshotResponse)(nil),             // 94: space.sandbox.manager.v1.CreateTemplateBaseSnapshotResponse
-	(*SuspendRequest)(nil),                                 // 95: space.sandbox.manager.v1.SuspendRequest
-	(*PublishedArtifact)(nil),                              // 96: space.sandbox.manager.v1.PublishedArtifact
-	(*SuspendResponse)(nil),                                // 97: space.sandbox.manager.v1.SuspendResponse
-	(*CurrentInstanceSource)(nil),                          // 98: space.sandbox.manager.v1.CurrentInstanceSource
-	(*EnqueueArtifactBackupRequest)(nil),                   // 99: space.sandbox.manager.v1.EnqueueArtifactBackupRequest
-	(*EnqueueArtifactBackupResponse)(nil),                  // 100: space.sandbox.manager.v1.EnqueueArtifactBackupResponse
-	(*EvictClusterDeletedSandboxRequest)(nil),              // 101: space.sandbox.manager.v1.EvictClusterDeletedSandboxRequest
-	(*EvictClusterDeletedSandboxResponse)(nil),             // 102: space.sandbox.manager.v1.EvictClusterDeletedSandboxResponse
-	(*RuntimeUpgradeAuthorization)(nil),                    // 103: space.sandbox.manager.v1.RuntimeUpgradeAuthorization
-	(*UpgradeRuntimeRequest)(nil),                          // 104: space.sandbox.manager.v1.UpgradeRuntimeRequest
-	(*RuntimeUpgradeStageFrom)(nil),                        // 105: space.sandbox.manager.v1.RuntimeUpgradeStageFrom
-	(*UpgradeRuntimeResponse)(nil),                         // 106: space.sandbox.manager.v1.UpgradeRuntimeResponse
-	(*GetRuntimeUpgradeRequest)(nil),                       // 107: space.sandbox.manager.v1.GetRuntimeUpgradeRequest
-	(*AbandonRuntimeUpgradeRequest)(nil),                   // 108: space.sandbox.manager.v1.AbandonRuntimeUpgradeRequest
-	(*AbandonRuntimeUpgradeResponse)(nil),                  // 109: space.sandbox.manager.v1.AbandonRuntimeUpgradeResponse
-	(*GetRuntimeUpgradeResponse)(nil),                      // 110: space.sandbox.manager.v1.GetRuntimeUpgradeResponse
-	(*EnableSnapshotsRequest)(nil),                         // 111: space.sandbox.manager.v1.EnableSnapshotsRequest
-	(*EnableSnapshotsResponse)(nil),                        // 112: space.sandbox.manager.v1.EnableSnapshotsResponse
-	(*DisableSnapshotsRequest)(nil),                        // 113: space.sandbox.manager.v1.DisableSnapshotsRequest
-	(*DisableSnapshotsResponse)(nil),                       // 114: space.sandbox.manager.v1.DisableSnapshotsResponse
-	(*ListSnapshotsRequest)(nil),                           // 115: space.sandbox.manager.v1.ListSnapshotsRequest
-	(*ListSnapshotsResponse)(nil),                          // 116: space.sandbox.manager.v1.ListSnapshotsResponse
-	(*SnapshotDetail)(nil),                                 // 117: space.sandbox.manager.v1.SnapshotDetail
-	(*SnapshotLocation)(nil),                               // 118: space.sandbox.manager.v1.SnapshotLocation
-	(*DeleteSnapshotsRequest)(nil),                         // 119: space.sandbox.manager.v1.DeleteSnapshotsRequest
-	(*DeleteSnapshotsResponse)(nil),                        // 120: space.sandbox.manager.v1.DeleteSnapshotsResponse
-	(*RollbackRequest)(nil),                                // 121: space.sandbox.manager.v1.RollbackRequest
-	(*RollbackResponse)(nil),                               // 122: space.sandbox.manager.v1.RollbackResponse
-	(*StatsRequest)(nil),                                   // 123: space.sandbox.manager.v1.StatsRequest
-	(*StatsResponse)(nil),                                  // 124: space.sandbox.manager.v1.StatsResponse
-	(*UpdateRequest)(nil),                                  // 125: space.sandbox.manager.v1.UpdateRequest
-	(*UpdateResponse)(nil),                                 // 126: space.sandbox.manager.v1.UpdateResponse
-	(*SpacedPingGuestRequest)(nil),                         // 127: space.sandbox.manager.v1.SpacedPingGuestRequest
-	(*SpacedPingGuestResponse)(nil),                        // 128: space.sandbox.manager.v1.SpacedPingGuestResponse
-	(*SpacedGetStatusRequest)(nil),                         // 129: space.sandbox.manager.v1.SpacedGetStatusRequest
-	(*SpacedGetStatusResponse)(nil),                        // 130: space.sandbox.manager.v1.SpacedGetStatusResponse
-	(*SpacedVersionInfo)(nil),                              // 131: space.sandbox.manager.v1.SpacedVersionInfo
-	(*SpacedWaitReadyRequest)(nil),                         // 132: space.sandbox.manager.v1.SpacedWaitReadyRequest
-	(*SpacedWaitReadyResponse)(nil),                        // 133: space.sandbox.manager.v1.SpacedWaitReadyResponse
-	(*SpacedStatRequest)(nil),                              // 134: space.sandbox.manager.v1.SpacedStatRequest
-	(*SpacedListRequest)(nil),                              // 135: space.sandbox.manager.v1.SpacedListRequest
-	(*SpacedReadRequest)(nil),                              // 136: space.sandbox.manager.v1.SpacedReadRequest
-	(*SpacedWriteRequest)(nil),                             // 137: space.sandbox.manager.v1.SpacedWriteRequest
-	(*SpacedWriteBatchRequest)(nil),                        // 138: space.sandbox.manager.v1.SpacedWriteBatchRequest
-	(*SpacedMkdirRequest)(nil),                             // 139: space.sandbox.manager.v1.SpacedMkdirRequest
-	(*SpacedRemoveRequest)(nil),                            // 140: space.sandbox.manager.v1.SpacedRemoveRequest
-	(*SpacedRenameRequest)(nil),                            // 141: space.sandbox.manager.v1.SpacedRenameRequest
-	(*SpacedNormalizeWatchRootRequest)(nil),                // 142: space.sandbox.manager.v1.SpacedNormalizeWatchRootRequest
-	(*SpacedWatchRequest)(nil),                             // 143: space.sandbox.manager.v1.SpacedWatchRequest
-	(*SpacedCreateWatcherRequest)(nil),                     // 144: space.sandbox.manager.v1.SpacedCreateWatcherRequest
-	(*SpacedGetWatcherEventsRequest)(nil),                  // 145: space.sandbox.manager.v1.SpacedGetWatcherEventsRequest
-	(*SpacedRemoveWatcherRequest)(nil),                     // 146: space.sandbox.manager.v1.SpacedRemoveWatcherRequest
-	(*SpacedEnableFileChangesRequest)(nil),                 // 147: space.sandbox.manager.v1.SpacedEnableFileChangesRequest
-	(*SpacedDisableFileChangesRequest)(nil),                // 148: space.sandbox.manager.v1.SpacedDisableFileChangesRequest
-	(*SpacedGetModifiedFilesRequest)(nil),                  // 149: space.sandbox.manager.v1.SpacedGetModifiedFilesRequest
-	(*SpacedStartProcessRequest)(nil),                      // 150: space.sandbox.manager.v1.SpacedStartProcessRequest
-	(*SpacedConnectProcessRequest)(nil),                    // 151: space.sandbox.manager.v1.SpacedConnectProcessRequest
-	(*SpacedListProcessesRequest)(nil),                     // 152: space.sandbox.manager.v1.SpacedListProcessesRequest
-	(*SpacedListProcessesResponse)(nil),                    // 153: space.sandbox.manager.v1.SpacedListProcessesResponse
-	(*SpacedSendSignalRequest)(nil),                        // 154: space.sandbox.manager.v1.SpacedSendSignalRequest
-	(*SpacedSendInputRequest)(nil),                         // 155: space.sandbox.manager.v1.SpacedSendInputRequest
-	(*SpacedCloseStdinRequest)(nil),                        // 156: space.sandbox.manager.v1.SpacedCloseStdinRequest
-	(*SpacedResizePtyRequest)(nil),                         // 157: space.sandbox.manager.v1.SpacedResizePtyRequest
-	(*SpacedKillProcessRequest)(nil),                       // 158: space.sandbox.manager.v1.SpacedKillProcessRequest
-	(*SetAutoLifecyclePolicyRequest)(nil),                  // 159: space.sandbox.manager.v1.SetAutoLifecyclePolicyRequest
-	(*SetAutoLifecyclePolicyResponse)(nil),                 // 160: space.sandbox.manager.v1.SetAutoLifecyclePolicyResponse
-	(*TouchAutoLifecycleRequest)(nil),                      // 161: space.sandbox.manager.v1.TouchAutoLifecycleRequest
-	(*AccessIdleUpdate)(nil),                               // 162: space.sandbox.manager.v1.AccessIdleUpdate
-	(*TouchAutoLifecycleResponse)(nil),                     // 163: space.sandbox.manager.v1.TouchAutoLifecycleResponse
-	(*GetNetworkPolicyRequest)(nil),                        // 164: space.sandbox.manager.v1.GetNetworkPolicyRequest
-	(*GetNetworkPolicyResponse)(nil),                       // 165: space.sandbox.manager.v1.GetNetworkPolicyResponse
-	(*SetNetworkPolicyRequest)(nil),                        // 166: space.sandbox.manager.v1.SetNetworkPolicyRequest
-	(*SetNetworkPolicyResponse)(nil),                       // 167: space.sandbox.manager.v1.SetNetworkPolicyResponse
-	(*TemplateNetworkPolicyUpdatedRequest)(nil),            // 168: space.sandbox.manager.v1.TemplateNetworkPolicyUpdatedRequest
-	(*TemplateNetworkPolicyUpdatedResponse)(nil),           // 169: space.sandbox.manager.v1.TemplateNetworkPolicyUpdatedResponse
-	(*CycleNetGatewayRequest)(nil),                         // 170: space.sandbox.manager.v1.CycleNetGatewayRequest
-	(*CycleNetGatewayResponse)(nil),                        // 171: space.sandbox.manager.v1.CycleNetGatewayResponse
-	(*AdoptPoolSandboxRequest)(nil),                        // 172: space.sandbox.manager.v1.AdoptPoolSandboxRequest
-	(*AdoptPoolSandboxResponse)(nil),                       // 173: space.sandbox.manager.v1.AdoptPoolSandboxResponse
-	(*CloneFromDonorRequest)(nil),                          // 174: space.sandbox.manager.v1.CloneFromDonorRequest
-	(*CloneFromDonorResponse)(nil),                         // 175: space.sandbox.manager.v1.CloneFromDonorResponse
-	(*SpacedOpenLoopbackBridgeRequest)(nil),                // 176: space.sandbox.manager.v1.SpacedOpenLoopbackBridgeRequest
-	(*SpacedCloseLoopbackBridgeRequest)(nil),               // 177: space.sandbox.manager.v1.SpacedCloseLoopbackBridgeRequest
-	(*ResolveSandboxMemoryRequest)(nil),                    // 178: space.sandbox.manager.v1.ResolveSandboxMemoryRequest
-	(*ResolveSandboxMemoryResponse)(nil),                   // 179: space.sandbox.manager.v1.ResolveSandboxMemoryResponse
-	(*NetworkPolicyDetail)(nil),                            // 180: space.sandbox.manager.v1.NetworkPolicyDetail
-	(*PrepareTeardownSuspendRequest)(nil),                  // 181: space.sandbox.manager.v1.PrepareTeardownSuspendRequest
-	(*PrepareTeardownSuspendResponse)(nil),                 // 182: space.sandbox.manager.v1.PrepareTeardownSuspendResponse
-	(*RestoreArtifactAsNewContext)(nil),                    // 183: space.sandbox.manager.v1.RestoreArtifactAsNewContext
-	(*AutoLifecycleDeleteReceipt)(nil),                     // 184: space.sandbox.manager.v1.AutoLifecycleDeleteReceipt
-	(*ListAutoLifecycleDeleteReceiptsRequest)(nil),         // 185: space.sandbox.manager.v1.ListAutoLifecycleDeleteReceiptsRequest
-	(*ListAutoLifecycleDeleteReceiptsResponse)(nil),        // 186: space.sandbox.manager.v1.ListAutoLifecycleDeleteReceiptsResponse
-	(*AcknowledgeAutoLifecycleDeleteReceiptsRequest)(nil),  // 187: space.sandbox.manager.v1.AcknowledgeAutoLifecycleDeleteReceiptsRequest
-	(*AcknowledgeAutoLifecycleDeleteReceiptsResponse)(nil), // 188: space.sandbox.manager.v1.AcknowledgeAutoLifecycleDeleteReceiptsResponse
-	(*PendingLocalBackup)(nil),                             // 189: space.sandbox.manager.v1.PendingLocalBackup
-	(*ListPendingLocalBackupsRequest)(nil),                 // 190: space.sandbox.manager.v1.ListPendingLocalBackupsRequest
-	(*ListPendingLocalBackupsResponse)(nil),                // 191: space.sandbox.manager.v1.ListPendingLocalBackupsResponse
-	(*DrainNodeRequest)(nil),                               // 192: space.sandbox.manager.v1.DrainNodeRequest
-	(*DrainNodeResponse)(nil),                              // 193: space.sandbox.manager.v1.DrainNodeResponse
-	(*DrainReport)(nil),                                    // 194: space.sandbox.manager.v1.DrainReport
-	(*CancelResult)(nil),                                   // 195: space.sandbox.manager.v1.CancelResult
-	(*DrainEvacuated)(nil),                                 // 196: space.sandbox.manager.v1.DrainEvacuated
-	(*DrainPending)(nil),                                   // 197: space.sandbox.manager.v1.DrainPending
-	(*DrainBlocked)(nil),                                   // 198: space.sandbox.manager.v1.DrainBlocked
-	(*PreviewDrainNodeRequest)(nil),                        // 199: space.sandbox.manager.v1.PreviewDrainNodeRequest
-	(*PreviewDrainNodeResponse)(nil),                       // 200: space.sandbox.manager.v1.PreviewDrainNodeResponse
-	(*DrainPreviewEvidence)(nil),                           // 201: space.sandbox.manager.v1.DrainPreviewEvidence
-	(*DrainOrphanInventoryCoverage)(nil),                   // 202: space.sandbox.manager.v1.DrainOrphanInventoryCoverage
-	(*DrainPreviewRow)(nil),                                // 203: space.sandbox.manager.v1.DrainPreviewRow
-	(*DrainFinding)(nil),                                   // 204: space.sandbox.manager.v1.DrainFinding
-	(*QuarantineRecoveryObservation)(nil),                  // 205: space.sandbox.manager.v1.QuarantineRecoveryObservation
-	(*WaitTemplateAppsRequest)(nil),                        // 206: space.sandbox.manager.v1.WaitTemplateAppsRequest
-	(*WaitTemplateAppsResponse)(nil),                       // 207: space.sandbox.manager.v1.WaitTemplateAppsResponse
-	(*GetExecutionCapabilitiesRequest)(nil),                // 208: space.sandbox.manager.v1.GetExecutionCapabilitiesRequest
-	(*GetExecutionCapabilitiesResponse)(nil),               // 209: space.sandbox.manager.v1.GetExecutionCapabilitiesResponse
-	(*EnvironmentCreateInput)(nil),                         // 210: space.sandbox.manager.v1.EnvironmentCreateInput
-	(*PromoteSuspendUpload)(nil),                           // 211: space.sandbox.manager.v1.PromoteSuspendUpload
-	(*SandboxEffectiveShape)(nil),                          // 212: space.sandbox.manager.v1.SandboxEffectiveShape
-	nil,                                                    // 213: space.sandbox.manager.v1.CreateRequest.EnvEntry
-	nil,                                                    // 214: space.sandbox.manager.v1.GetEnvResponse.EnvEntry
-	nil,                                                    // 215: space.sandbox.manager.v1.GetDiskUsageResponse.UsageBytesEntry
-	nil,                                                    // 216: space.sandbox.manager.v1.UpdateRequest.ProcessEnvEntry
-	nil,                                                    // 217: space.sandbox.manager.v1.AdoptPoolSandboxRequest.EnvEntry
-	(*DrainNodeRequest_Drain)(nil),                         // 218: space.sandbox.manager.v1.DrainNodeRequest.Drain
-	(*DrainNodeRequest_Cancel)(nil),                        // 219: space.sandbox.manager.v1.DrainNodeRequest.Cancel
-	(*v1.Promotion)(nil),                                   // 220: space.spaced.update.v1.Promotion
-	(*v1.Status)(nil),                                      // 221: space.spaced.update.v1.Status
-	(*durationpb.Duration)(nil),                            // 222: google.protobuf.Duration
-	(*timestamppb.Timestamp)(nil),                          // 223: google.protobuf.Timestamp
-	(*v11.NetworkPolicyV1)(nil),                            // 224: space.net.policy.v1.NetworkPolicyV1
-	(v11.PolicyAuthority)(0),                               // 225: space.net.policy.v1.PolicyAuthority
-	(*v12.SpaceApiRouteIdentity)(nil),                      // 226: space.net.gateway.v1.SpaceApiRouteIdentity
-	(v11.NetworkPolicySource)(0),                           // 227: space.net.policy.v1.NetworkPolicySource
-	(*v13.ExecutionMetadata)(nil),                          // 228: space.execution.v1.ExecutionMetadata
-	(v12.SandboxSubstrateKind)(0),                          // 229: space.net.gateway.v1.SandboxSubstrateKind
-	(*v14.StatRequest)(nil),                                // 230: space.spaced.operations.v1.StatRequest
-	(*v14.ListRequest)(nil),                                // 231: space.spaced.operations.v1.ListRequest
-	(*v14.ReadRequest)(nil),                                // 232: space.spaced.operations.v1.ReadRequest
-	(*v14.WriteRequest)(nil),                               // 233: space.spaced.operations.v1.WriteRequest
-	(*v14.WriteBatchRequest)(nil),                          // 234: space.spaced.operations.v1.WriteBatchRequest
-	(*v14.MkdirRequest)(nil),                               // 235: space.spaced.operations.v1.MkdirRequest
-	(*v14.RemoveRequest)(nil),                              // 236: space.spaced.operations.v1.RemoveRequest
-	(*v14.RenameRequest)(nil),                              // 237: space.spaced.operations.v1.RenameRequest
-	(*v14.NormalizeWatchRootRequest)(nil),                  // 238: space.spaced.operations.v1.NormalizeWatchRootRequest
-	(*v14.WatchRequest)(nil),                               // 239: space.spaced.operations.v1.WatchRequest
-	(*v14.CreateWatcherRequest)(nil),                       // 240: space.spaced.operations.v1.CreateWatcherRequest
-	(*v14.GetWatcherEventsRequest)(nil),                    // 241: space.spaced.operations.v1.GetWatcherEventsRequest
-	(*v14.RemoveWatcherRequest)(nil),                       // 242: space.spaced.operations.v1.RemoveWatcherRequest
-	(*v14.EnableFileChangesRequest)(nil),                   // 243: space.spaced.operations.v1.EnableFileChangesRequest
-	(*v14.DisableFileChangesRequest)(nil),                  // 244: space.spaced.operations.v1.DisableFileChangesRequest
-	(*v14.GetModifiedFilesRequest)(nil),                    // 245: space.spaced.operations.v1.GetModifiedFilesRequest
-	(*v14.StartRequest)(nil),                               // 246: space.spaced.operations.v1.StartRequest
-	(*v14.ConnectProcessRequest)(nil),                      // 247: space.spaced.operations.v1.ConnectProcessRequest
-	(*v14.ListProcessesRequest)(nil),                       // 248: space.spaced.operations.v1.ListProcessesRequest
-	(*v14.ProcessInfo)(nil),                                // 249: space.spaced.operations.v1.ProcessInfo
-	(*v14.SendSignalRequest)(nil),                          // 250: space.spaced.operations.v1.SendSignalRequest
-	(*v14.SendInputRequest)(nil),                           // 251: space.spaced.operations.v1.SendInputRequest
-	(*v14.CloseStdinRequest)(nil),                          // 252: space.spaced.operations.v1.CloseStdinRequest
-	(*v14.ResizePtyRequest)(nil),                           // 253: space.spaced.operations.v1.ResizePtyRequest
-	(*v14.KillRequest)(nil),                                // 254: space.spaced.operations.v1.KillRequest
-	(v11.NetworkPolicyApplyDecision)(0),                    // 255: space.net.policy.v1.NetworkPolicyApplyDecision
-	(*v14.OpenLoopbackBridgeRequest)(nil),                  // 256: space.spaced.operations.v1.OpenLoopbackBridgeRequest
-	(*v14.CloseLoopbackBridgeRequest)(nil),                 // 257: space.spaced.operations.v1.CloseLoopbackBridgeRequest
-	(*v12.ServicePortIngressFrame)(nil),                    // 258: space.net.gateway.v1.ServicePortIngressFrame
-	(*v14.StatResponse)(nil),                               // 259: space.spaced.operations.v1.StatResponse
-	(*v14.FileInfo)(nil),                                   // 260: space.spaced.operations.v1.FileInfo
-	(*v14.FileChunk)(nil),                                  // 261: space.spaced.operations.v1.FileChunk
-	(*v14.WriteResponse)(nil),                              // 262: space.spaced.operations.v1.WriteResponse
-	(*v14.WriteBatchResponse)(nil),                         // 263: space.spaced.operations.v1.WriteBatchResponse
-	(*v14.MkdirResponse)(nil),                              // 264: space.spaced.operations.v1.MkdirResponse
-	(*v14.RemoveResponse)(nil),                             // 265: space.spaced.operations.v1.RemoveResponse
-	(*v14.RenameResponse)(nil),                             // 266: space.spaced.operations.v1.RenameResponse
-	(*v14.NormalizeWatchRootResponse)(nil),                 // 267: space.spaced.operations.v1.NormalizeWatchRootResponse
-	(*v14.FileEvent)(nil),                                  // 268: space.spaced.operations.v1.FileEvent
-	(*v14.CreateWatcherResponse)(nil),                      // 269: space.spaced.operations.v1.CreateWatcherResponse
-	(*v14.GetWatcherEventsResponse)(nil),                   // 270: space.spaced.operations.v1.GetWatcherEventsResponse
-	(*v14.RemoveWatcherResponse)(nil),                      // 271: space.spaced.operations.v1.RemoveWatcherResponse
-	(*v14.EnableFileChangesResponse)(nil),                  // 272: space.spaced.operations.v1.EnableFileChangesResponse
-	(*v14.DisableFileChangesResponse)(nil),                 // 273: space.spaced.operations.v1.DisableFileChangesResponse
-	(*v14.GetModifiedFilesResponse)(nil),                   // 274: space.spaced.operations.v1.GetModifiedFilesResponse
-	(*v14.ProcessEvent)(nil),                               // 275: space.spaced.operations.v1.ProcessEvent
-	(*v14.SendSignalResponse)(nil),                         // 276: space.spaced.operations.v1.SendSignalResponse
-	(*v14.SendInputResponse)(nil),                          // 277: space.spaced.operations.v1.SendInputResponse
-	(*v14.CloseStdinResponse)(nil),                         // 278: space.spaced.operations.v1.CloseStdinResponse
-	(*v14.ResizePtyResponse)(nil),                          // 279: space.spaced.operations.v1.ResizePtyResponse
-	(*v14.KillResponse)(nil),                               // 280: space.spaced.operations.v1.KillResponse
-	(*v14.OpenLoopbackBridgeResponse)(nil),                 // 281: space.spaced.operations.v1.OpenLoopbackBridgeResponse
-	(*v14.CloseLoopbackBridgeResponse)(nil),                // 282: space.spaced.operations.v1.CloseLoopbackBridgeResponse
+	(VolumeWriteStart)(0),                                  // 33: space.sandbox.manager.v1.VolumeWriteStart
+	(VolumeMountAccess)(0),                                 // 34: space.sandbox.manager.v1.VolumeMountAccess
+	(AttachSandboxVolumeResponse_Outcome)(0),               // 35: space.sandbox.manager.v1.AttachSandboxVolumeResponse.Outcome
+	(AttachSandboxVolumeResponse_Reason)(0),                // 36: space.sandbox.manager.v1.AttachSandboxVolumeResponse.Reason
+	(AttachSandboxVolumeResponse_LayerFault)(0),            // 37: space.sandbox.manager.v1.AttachSandboxVolumeResponse.LayerFault
+	(*GuestUpdateStatusRequest)(nil),                       // 38: space.sandbox.manager.v1.GuestUpdateStatusRequest
+	(*ApplyGuestUpdateRequest)(nil),                        // 39: space.sandbox.manager.v1.ApplyGuestUpdateRequest
+	(*RestartGuestRequest)(nil),                            // 40: space.sandbox.manager.v1.RestartGuestRequest
+	(*GuestUpdateOperation)(nil),                           // 41: space.sandbox.manager.v1.GuestUpdateOperation
+	(*AutoLifecycleWakePolicy)(nil),                        // 42: space.sandbox.manager.v1.AutoLifecycleWakePolicy
+	(*AutoLifecycleConditionSet)(nil),                      // 43: space.sandbox.manager.v1.AutoLifecycleConditionSet
+	(*AutoLifecycleStage)(nil),                             // 44: space.sandbox.manager.v1.AutoLifecycleStage
+	(*AutoLifecyclePolicy)(nil),                            // 45: space.sandbox.manager.v1.AutoLifecyclePolicy
+	(*AutoLifecycleConditionStatus)(nil),                   // 46: space.sandbox.manager.v1.AutoLifecycleConditionStatus
+	(*AutoLifecycleStatus)(nil),                            // 47: space.sandbox.manager.v1.AutoLifecycleStatus
+	(*CreateRequest)(nil),                                  // 48: space.sandbox.manager.v1.CreateRequest
+	(*SetGuestConfigRequest)(nil),                          // 49: space.sandbox.manager.v1.SetGuestConfigRequest
+	(*SetGuestConfigResponse)(nil),                         // 50: space.sandbox.manager.v1.SetGuestConfigResponse
+	(*SshRelayChunk)(nil),                                  // 51: space.sandbox.manager.v1.SshRelayChunk
+	(*CreateResponse)(nil),                                 // 52: space.sandbox.manager.v1.CreateResponse
+	(*StartRequest)(nil),                                   // 53: space.sandbox.manager.v1.StartRequest
+	(*StartResponse)(nil),                                  // 54: space.sandbox.manager.v1.StartResponse
+	(*StopRequest)(nil),                                    // 55: space.sandbox.manager.v1.StopRequest
+	(*StopResponse)(nil),                                   // 56: space.sandbox.manager.v1.StopResponse
+	(*KillRequest)(nil),                                    // 57: space.sandbox.manager.v1.KillRequest
+	(*KillResponse)(nil),                                   // 58: space.sandbox.manager.v1.KillResponse
+	(*DeleteRequest)(nil),                                  // 59: space.sandbox.manager.v1.DeleteRequest
+	(*DeleteResponse)(nil),                                 // 60: space.sandbox.manager.v1.DeleteResponse
+	(*StateRequest)(nil),                                   // 61: space.sandbox.manager.v1.StateRequest
+	(*StateResponse)(nil),                                  // 62: space.sandbox.manager.v1.StateResponse
+	(*GetEnvRequest)(nil),                                  // 63: space.sandbox.manager.v1.GetEnvRequest
+	(*GetEnvResponse)(nil),                                 // 64: space.sandbox.manager.v1.GetEnvResponse
+	(*ListRequest)(nil),                                    // 65: space.sandbox.manager.v1.ListRequest
+	(*ScanCleanupTargetsRequest)(nil),                      // 66: space.sandbox.manager.v1.ScanCleanupTargetsRequest
+	(*CleanupTargetObservation)(nil),                       // 67: space.sandbox.manager.v1.CleanupTargetObservation
+	(*CleanupTargetBatch)(nil),                             // 68: space.sandbox.manager.v1.CleanupTargetBatch
+	(*SandboxInfo)(nil),                                    // 69: space.sandbox.manager.v1.SandboxInfo
+	(*SandboxCleanup)(nil),                                 // 70: space.sandbox.manager.v1.SandboxCleanup
+	(*SandboxHealthObservation)(nil),                       // 71: space.sandbox.manager.v1.SandboxHealthObservation
+	(*SandboxComponentHealth)(nil),                         // 72: space.sandbox.manager.v1.SandboxComponentHealth
+	(*GetSandboxHealthRequest)(nil),                        // 73: space.sandbox.manager.v1.GetSandboxHealthRequest
+	(*GetSandboxHealthResponse)(nil),                       // 74: space.sandbox.manager.v1.GetSandboxHealthResponse
+	(*TransitionReceipt)(nil),                              // 75: space.sandbox.manager.v1.TransitionReceipt
+	(*SandboxListElement)(nil),                             // 76: space.sandbox.manager.v1.SandboxListElement
+	(*ListResponse)(nil),                                   // 77: space.sandbox.manager.v1.ListResponse
+	(*ListBuildReferencingSandboxesRequest)(nil),           // 78: space.sandbox.manager.v1.ListBuildReferencingSandboxesRequest
+	(*ListBuildReferencingSandboxesResponse)(nil),          // 79: space.sandbox.manager.v1.ListBuildReferencingSandboxesResponse
+	(*GetDiskUsageRequest)(nil),                            // 80: space.sandbox.manager.v1.GetDiskUsageRequest
+	(*MissingDiskUsageId)(nil),                             // 81: space.sandbox.manager.v1.MissingDiskUsageId
+	(*GetDiskUsageResponse)(nil),                           // 82: space.sandbox.manager.v1.GetDiskUsageResponse
+	(*PauseRequest)(nil),                                   // 83: space.sandbox.manager.v1.PauseRequest
+	(*PauseResponse)(nil),                                  // 84: space.sandbox.manager.v1.PauseResponse
+	(*ResumeRequest)(nil),                                  // 85: space.sandbox.manager.v1.ResumeRequest
+	(*ResumeResponse)(nil),                                 // 86: space.sandbox.manager.v1.ResumeResponse
+	(*WakeRequest)(nil),                                    // 87: space.sandbox.manager.v1.WakeRequest
+	(*WakeRuntimeUpgrade)(nil),                             // 88: space.sandbox.manager.v1.WakeRuntimeUpgrade
+	(*WakeStartContext)(nil),                               // 89: space.sandbox.manager.v1.WakeStartContext
+	(*WakeResponse)(nil),                                   // 90: space.sandbox.manager.v1.WakeResponse
+	(*CreateSnapshotRequest)(nil),                          // 91: space.sandbox.manager.v1.CreateSnapshotRequest
+	(*CreateSnapshotResponse)(nil),                         // 92: space.sandbox.manager.v1.CreateSnapshotResponse
+	(*SnapshotCreationIdentity)(nil),                       // 93: space.sandbox.manager.v1.SnapshotCreationIdentity
+	(*CurrentSandboxSnapshotSource)(nil),                   // 94: space.sandbox.manager.v1.CurrentSandboxSnapshotSource
+	(*CreateSnapshotSource)(nil),                           // 95: space.sandbox.manager.v1.CreateSnapshotSource
+	(*DurableArtifactSnapshotSource)(nil),                  // 96: space.sandbox.manager.v1.DurableArtifactSnapshotSource
+	(*PublishedDurableArtifact)(nil),                       // 97: space.sandbox.manager.v1.PublishedDurableArtifact
+	(*CreateTemplateBaseSnapshotRequest)(nil),              // 98: space.sandbox.manager.v1.CreateTemplateBaseSnapshotRequest
+	(*CreateTemplateBaseSnapshotResponse)(nil),             // 99: space.sandbox.manager.v1.CreateTemplateBaseSnapshotResponse
+	(*SuspendRequest)(nil),                                 // 100: space.sandbox.manager.v1.SuspendRequest
+	(*PublishedArtifact)(nil),                              // 101: space.sandbox.manager.v1.PublishedArtifact
+	(*SuspendResponse)(nil),                                // 102: space.sandbox.manager.v1.SuspendResponse
+	(*CurrentInstanceSource)(nil),                          // 103: space.sandbox.manager.v1.CurrentInstanceSource
+	(*EnqueueArtifactBackupRequest)(nil),                   // 104: space.sandbox.manager.v1.EnqueueArtifactBackupRequest
+	(*EnqueueArtifactBackupResponse)(nil),                  // 105: space.sandbox.manager.v1.EnqueueArtifactBackupResponse
+	(*EvictClusterDeletedSandboxRequest)(nil),              // 106: space.sandbox.manager.v1.EvictClusterDeletedSandboxRequest
+	(*EvictClusterDeletedSandboxResponse)(nil),             // 107: space.sandbox.manager.v1.EvictClusterDeletedSandboxResponse
+	(*RuntimeUpgradeAuthorization)(nil),                    // 108: space.sandbox.manager.v1.RuntimeUpgradeAuthorization
+	(*UpgradeRuntimeRequest)(nil),                          // 109: space.sandbox.manager.v1.UpgradeRuntimeRequest
+	(*RuntimeUpgradeStageFrom)(nil),                        // 110: space.sandbox.manager.v1.RuntimeUpgradeStageFrom
+	(*UpgradeRuntimeResponse)(nil),                         // 111: space.sandbox.manager.v1.UpgradeRuntimeResponse
+	(*GetRuntimeUpgradeRequest)(nil),                       // 112: space.sandbox.manager.v1.GetRuntimeUpgradeRequest
+	(*AbandonRuntimeUpgradeRequest)(nil),                   // 113: space.sandbox.manager.v1.AbandonRuntimeUpgradeRequest
+	(*AbandonRuntimeUpgradeResponse)(nil),                  // 114: space.sandbox.manager.v1.AbandonRuntimeUpgradeResponse
+	(*GetRuntimeUpgradeResponse)(nil),                      // 115: space.sandbox.manager.v1.GetRuntimeUpgradeResponse
+	(*EnableSnapshotsRequest)(nil),                         // 116: space.sandbox.manager.v1.EnableSnapshotsRequest
+	(*EnableSnapshotsResponse)(nil),                        // 117: space.sandbox.manager.v1.EnableSnapshotsResponse
+	(*DisableSnapshotsRequest)(nil),                        // 118: space.sandbox.manager.v1.DisableSnapshotsRequest
+	(*DisableSnapshotsResponse)(nil),                       // 119: space.sandbox.manager.v1.DisableSnapshotsResponse
+	(*ListSnapshotsRequest)(nil),                           // 120: space.sandbox.manager.v1.ListSnapshotsRequest
+	(*ListSnapshotsResponse)(nil),                          // 121: space.sandbox.manager.v1.ListSnapshotsResponse
+	(*SnapshotDetail)(nil),                                 // 122: space.sandbox.manager.v1.SnapshotDetail
+	(*SnapshotLocation)(nil),                               // 123: space.sandbox.manager.v1.SnapshotLocation
+	(*DeleteSnapshotsRequest)(nil),                         // 124: space.sandbox.manager.v1.DeleteSnapshotsRequest
+	(*DeleteSnapshotsResponse)(nil),                        // 125: space.sandbox.manager.v1.DeleteSnapshotsResponse
+	(*RollbackRequest)(nil),                                // 126: space.sandbox.manager.v1.RollbackRequest
+	(*RollbackResponse)(nil),                               // 127: space.sandbox.manager.v1.RollbackResponse
+	(*StatsRequest)(nil),                                   // 128: space.sandbox.manager.v1.StatsRequest
+	(*StatsResponse)(nil),                                  // 129: space.sandbox.manager.v1.StatsResponse
+	(*UpdateRequest)(nil),                                  // 130: space.sandbox.manager.v1.UpdateRequest
+	(*UpdateResponse)(nil),                                 // 131: space.sandbox.manager.v1.UpdateResponse
+	(*SpacedPingGuestRequest)(nil),                         // 132: space.sandbox.manager.v1.SpacedPingGuestRequest
+	(*SpacedPingGuestResponse)(nil),                        // 133: space.sandbox.manager.v1.SpacedPingGuestResponse
+	(*SpacedGetStatusRequest)(nil),                         // 134: space.sandbox.manager.v1.SpacedGetStatusRequest
+	(*SpacedGetStatusResponse)(nil),                        // 135: space.sandbox.manager.v1.SpacedGetStatusResponse
+	(*SpacedVersionInfo)(nil),                              // 136: space.sandbox.manager.v1.SpacedVersionInfo
+	(*SpacedWaitReadyRequest)(nil),                         // 137: space.sandbox.manager.v1.SpacedWaitReadyRequest
+	(*SpacedWaitReadyResponse)(nil),                        // 138: space.sandbox.manager.v1.SpacedWaitReadyResponse
+	(*SpacedStatRequest)(nil),                              // 139: space.sandbox.manager.v1.SpacedStatRequest
+	(*SpacedListRequest)(nil),                              // 140: space.sandbox.manager.v1.SpacedListRequest
+	(*SpacedReadRequest)(nil),                              // 141: space.sandbox.manager.v1.SpacedReadRequest
+	(*SpacedWriteRequest)(nil),                             // 142: space.sandbox.manager.v1.SpacedWriteRequest
+	(*SpacedWriteBatchRequest)(nil),                        // 143: space.sandbox.manager.v1.SpacedWriteBatchRequest
+	(*SpacedMkdirRequest)(nil),                             // 144: space.sandbox.manager.v1.SpacedMkdirRequest
+	(*SpacedRemoveRequest)(nil),                            // 145: space.sandbox.manager.v1.SpacedRemoveRequest
+	(*SpacedRenameRequest)(nil),                            // 146: space.sandbox.manager.v1.SpacedRenameRequest
+	(*SpacedNormalizeWatchRootRequest)(nil),                // 147: space.sandbox.manager.v1.SpacedNormalizeWatchRootRequest
+	(*SpacedWatchRequest)(nil),                             // 148: space.sandbox.manager.v1.SpacedWatchRequest
+	(*SpacedCreateWatcherRequest)(nil),                     // 149: space.sandbox.manager.v1.SpacedCreateWatcherRequest
+	(*SpacedGetWatcherEventsRequest)(nil),                  // 150: space.sandbox.manager.v1.SpacedGetWatcherEventsRequest
+	(*SpacedRemoveWatcherRequest)(nil),                     // 151: space.sandbox.manager.v1.SpacedRemoveWatcherRequest
+	(*SpacedEnableFileChangesRequest)(nil),                 // 152: space.sandbox.manager.v1.SpacedEnableFileChangesRequest
+	(*SpacedDisableFileChangesRequest)(nil),                // 153: space.sandbox.manager.v1.SpacedDisableFileChangesRequest
+	(*SpacedGetModifiedFilesRequest)(nil),                  // 154: space.sandbox.manager.v1.SpacedGetModifiedFilesRequest
+	(*SpacedStartProcessRequest)(nil),                      // 155: space.sandbox.manager.v1.SpacedStartProcessRequest
+	(*SpacedConnectProcessRequest)(nil),                    // 156: space.sandbox.manager.v1.SpacedConnectProcessRequest
+	(*SpacedListProcessesRequest)(nil),                     // 157: space.sandbox.manager.v1.SpacedListProcessesRequest
+	(*SpacedListProcessesResponse)(nil),                    // 158: space.sandbox.manager.v1.SpacedListProcessesResponse
+	(*SpacedSendSignalRequest)(nil),                        // 159: space.sandbox.manager.v1.SpacedSendSignalRequest
+	(*SpacedSendInputRequest)(nil),                         // 160: space.sandbox.manager.v1.SpacedSendInputRequest
+	(*SpacedCloseStdinRequest)(nil),                        // 161: space.sandbox.manager.v1.SpacedCloseStdinRequest
+	(*SpacedResizePtyRequest)(nil),                         // 162: space.sandbox.manager.v1.SpacedResizePtyRequest
+	(*SpacedKillProcessRequest)(nil),                       // 163: space.sandbox.manager.v1.SpacedKillProcessRequest
+	(*SetAutoLifecyclePolicyRequest)(nil),                  // 164: space.sandbox.manager.v1.SetAutoLifecyclePolicyRequest
+	(*SetAutoLifecyclePolicyResponse)(nil),                 // 165: space.sandbox.manager.v1.SetAutoLifecyclePolicyResponse
+	(*TouchAutoLifecycleRequest)(nil),                      // 166: space.sandbox.manager.v1.TouchAutoLifecycleRequest
+	(*AccessIdleUpdate)(nil),                               // 167: space.sandbox.manager.v1.AccessIdleUpdate
+	(*TouchAutoLifecycleResponse)(nil),                     // 168: space.sandbox.manager.v1.TouchAutoLifecycleResponse
+	(*GetNetworkPolicyRequest)(nil),                        // 169: space.sandbox.manager.v1.GetNetworkPolicyRequest
+	(*GetNetworkPolicyResponse)(nil),                       // 170: space.sandbox.manager.v1.GetNetworkPolicyResponse
+	(*SetNetworkPolicyRequest)(nil),                        // 171: space.sandbox.manager.v1.SetNetworkPolicyRequest
+	(*SetNetworkPolicyResponse)(nil),                       // 172: space.sandbox.manager.v1.SetNetworkPolicyResponse
+	(*TemplateNetworkPolicyUpdatedRequest)(nil),            // 173: space.sandbox.manager.v1.TemplateNetworkPolicyUpdatedRequest
+	(*TemplateNetworkPolicyUpdatedResponse)(nil),           // 174: space.sandbox.manager.v1.TemplateNetworkPolicyUpdatedResponse
+	(*CycleNetGatewayRequest)(nil),                         // 175: space.sandbox.manager.v1.CycleNetGatewayRequest
+	(*CycleNetGatewayResponse)(nil),                        // 176: space.sandbox.manager.v1.CycleNetGatewayResponse
+	(*AdoptPoolSandboxRequest)(nil),                        // 177: space.sandbox.manager.v1.AdoptPoolSandboxRequest
+	(*AdoptPoolSandboxResponse)(nil),                       // 178: space.sandbox.manager.v1.AdoptPoolSandboxResponse
+	(*CloneFromDonorRequest)(nil),                          // 179: space.sandbox.manager.v1.CloneFromDonorRequest
+	(*CloneFromDonorResponse)(nil),                         // 180: space.sandbox.manager.v1.CloneFromDonorResponse
+	(*SpacedOpenLoopbackBridgeRequest)(nil),                // 181: space.sandbox.manager.v1.SpacedOpenLoopbackBridgeRequest
+	(*SpacedCloseLoopbackBridgeRequest)(nil),               // 182: space.sandbox.manager.v1.SpacedCloseLoopbackBridgeRequest
+	(*ResolveSandboxMemoryRequest)(nil),                    // 183: space.sandbox.manager.v1.ResolveSandboxMemoryRequest
+	(*ResolveSandboxMemoryResponse)(nil),                   // 184: space.sandbox.manager.v1.ResolveSandboxMemoryResponse
+	(*NetworkPolicyDetail)(nil),                            // 185: space.sandbox.manager.v1.NetworkPolicyDetail
+	(*PrepareTeardownSuspendRequest)(nil),                  // 186: space.sandbox.manager.v1.PrepareTeardownSuspendRequest
+	(*PrepareTeardownSuspendResponse)(nil),                 // 187: space.sandbox.manager.v1.PrepareTeardownSuspendResponse
+	(*RestoreArtifactAsNewContext)(nil),                    // 188: space.sandbox.manager.v1.RestoreArtifactAsNewContext
+	(*AutoLifecycleDeleteReceipt)(nil),                     // 189: space.sandbox.manager.v1.AutoLifecycleDeleteReceipt
+	(*ListAutoLifecycleDeleteReceiptsRequest)(nil),         // 190: space.sandbox.manager.v1.ListAutoLifecycleDeleteReceiptsRequest
+	(*ListAutoLifecycleDeleteReceiptsResponse)(nil),        // 191: space.sandbox.manager.v1.ListAutoLifecycleDeleteReceiptsResponse
+	(*AcknowledgeAutoLifecycleDeleteReceiptsRequest)(nil),  // 192: space.sandbox.manager.v1.AcknowledgeAutoLifecycleDeleteReceiptsRequest
+	(*AcknowledgeAutoLifecycleDeleteReceiptsResponse)(nil), // 193: space.sandbox.manager.v1.AcknowledgeAutoLifecycleDeleteReceiptsResponse
+	(*PendingLocalBackup)(nil),                             // 194: space.sandbox.manager.v1.PendingLocalBackup
+	(*ListPendingLocalBackupsRequest)(nil),                 // 195: space.sandbox.manager.v1.ListPendingLocalBackupsRequest
+	(*ListPendingLocalBackupsResponse)(nil),                // 196: space.sandbox.manager.v1.ListPendingLocalBackupsResponse
+	(*DrainNodeRequest)(nil),                               // 197: space.sandbox.manager.v1.DrainNodeRequest
+	(*DrainNodeResponse)(nil),                              // 198: space.sandbox.manager.v1.DrainNodeResponse
+	(*DrainReport)(nil),                                    // 199: space.sandbox.manager.v1.DrainReport
+	(*CancelResult)(nil),                                   // 200: space.sandbox.manager.v1.CancelResult
+	(*DrainEvacuated)(nil),                                 // 201: space.sandbox.manager.v1.DrainEvacuated
+	(*DrainPending)(nil),                                   // 202: space.sandbox.manager.v1.DrainPending
+	(*DrainBlocked)(nil),                                   // 203: space.sandbox.manager.v1.DrainBlocked
+	(*PreviewDrainNodeRequest)(nil),                        // 204: space.sandbox.manager.v1.PreviewDrainNodeRequest
+	(*PreviewDrainNodeResponse)(nil),                       // 205: space.sandbox.manager.v1.PreviewDrainNodeResponse
+	(*DrainPreviewEvidence)(nil),                           // 206: space.sandbox.manager.v1.DrainPreviewEvidence
+	(*DrainOrphanInventoryCoverage)(nil),                   // 207: space.sandbox.manager.v1.DrainOrphanInventoryCoverage
+	(*DrainPreviewRow)(nil),                                // 208: space.sandbox.manager.v1.DrainPreviewRow
+	(*DrainFinding)(nil),                                   // 209: space.sandbox.manager.v1.DrainFinding
+	(*QuarantineRecoveryObservation)(nil),                  // 210: space.sandbox.manager.v1.QuarantineRecoveryObservation
+	(*WaitTemplateAppsRequest)(nil),                        // 211: space.sandbox.manager.v1.WaitTemplateAppsRequest
+	(*WaitTemplateAppsResponse)(nil),                       // 212: space.sandbox.manager.v1.WaitTemplateAppsResponse
+	(*GetExecutionCapabilitiesRequest)(nil),                // 213: space.sandbox.manager.v1.GetExecutionCapabilitiesRequest
+	(*GetExecutionCapabilitiesResponse)(nil),               // 214: space.sandbox.manager.v1.GetExecutionCapabilitiesResponse
+	(*EnvironmentCreateInput)(nil),                         // 215: space.sandbox.manager.v1.EnvironmentCreateInput
+	(*PromoteSuspendUpload)(nil),                           // 216: space.sandbox.manager.v1.PromoteSuspendUpload
+	(*SandboxEffectiveShape)(nil),                          // 217: space.sandbox.manager.v1.SandboxEffectiveShape
+	(*ExpectedVolume)(nil),                                 // 218: space.sandbox.manager.v1.ExpectedVolume
+	(*VolumesClosed)(nil),                                  // 219: space.sandbox.manager.v1.VolumesClosed
+	(*AttachSandboxVolumeRequest)(nil),                     // 220: space.sandbox.manager.v1.AttachSandboxVolumeRequest
+	(*VolumeLayer)(nil),                                    // 221: space.sandbox.manager.v1.VolumeLayer
+	(*VolumeMount)(nil),                                    // 222: space.sandbox.manager.v1.VolumeMount
+	(*AttachSandboxVolumeResponse)(nil),                    // 223: space.sandbox.manager.v1.AttachSandboxVolumeResponse
+	nil,                                                    // 224: space.sandbox.manager.v1.CreateRequest.EnvEntry
+	nil,                                                    // 225: space.sandbox.manager.v1.GetEnvResponse.EnvEntry
+	nil,                                                    // 226: space.sandbox.manager.v1.GetDiskUsageResponse.UsageBytesEntry
+	nil,                                                    // 227: space.sandbox.manager.v1.UpdateRequest.ProcessEnvEntry
+	nil,                                                    // 228: space.sandbox.manager.v1.AdoptPoolSandboxRequest.EnvEntry
+	(*DrainNodeRequest_Drain)(nil),                         // 229: space.sandbox.manager.v1.DrainNodeRequest.Drain
+	(*DrainNodeRequest_Cancel)(nil),                        // 230: space.sandbox.manager.v1.DrainNodeRequest.Cancel
+	(*v1.Promotion)(nil),                                   // 231: space.spaced.update.v1.Promotion
+	(*v1.Status)(nil),                                      // 232: space.spaced.update.v1.Status
+	(*durationpb.Duration)(nil),                            // 233: google.protobuf.Duration
+	(*timestamppb.Timestamp)(nil),                          // 234: google.protobuf.Timestamp
+	(*v11.NetworkPolicyV1)(nil),                            // 235: space.net.policy.v1.NetworkPolicyV1
+	(v11.PolicyAuthority)(0),                               // 236: space.net.policy.v1.PolicyAuthority
+	(*v12.SpaceApiRouteIdentity)(nil),                      // 237: space.net.gateway.v1.SpaceApiRouteIdentity
+	(v11.NetworkPolicySource)(0),                           // 238: space.net.policy.v1.NetworkPolicySource
+	(*v13.ExecutionMetadata)(nil),                          // 239: space.execution.v1.ExecutionMetadata
+	(v12.SandboxSubstrateKind)(0),                          // 240: space.net.gateway.v1.SandboxSubstrateKind
+	(*v14.StatRequest)(nil),                                // 241: space.spaced.operations.v1.StatRequest
+	(*v14.ListRequest)(nil),                                // 242: space.spaced.operations.v1.ListRequest
+	(*v14.ReadRequest)(nil),                                // 243: space.spaced.operations.v1.ReadRequest
+	(*v14.WriteRequest)(nil),                               // 244: space.spaced.operations.v1.WriteRequest
+	(*v14.WriteBatchRequest)(nil),                          // 245: space.spaced.operations.v1.WriteBatchRequest
+	(*v14.MkdirRequest)(nil),                               // 246: space.spaced.operations.v1.MkdirRequest
+	(*v14.RemoveRequest)(nil),                              // 247: space.spaced.operations.v1.RemoveRequest
+	(*v14.RenameRequest)(nil),                              // 248: space.spaced.operations.v1.RenameRequest
+	(*v14.NormalizeWatchRootRequest)(nil),                  // 249: space.spaced.operations.v1.NormalizeWatchRootRequest
+	(*v14.WatchRequest)(nil),                               // 250: space.spaced.operations.v1.WatchRequest
+	(*v14.CreateWatcherRequest)(nil),                       // 251: space.spaced.operations.v1.CreateWatcherRequest
+	(*v14.GetWatcherEventsRequest)(nil),                    // 252: space.spaced.operations.v1.GetWatcherEventsRequest
+	(*v14.RemoveWatcherRequest)(nil),                       // 253: space.spaced.operations.v1.RemoveWatcherRequest
+	(*v14.EnableFileChangesRequest)(nil),                   // 254: space.spaced.operations.v1.EnableFileChangesRequest
+	(*v14.DisableFileChangesRequest)(nil),                  // 255: space.spaced.operations.v1.DisableFileChangesRequest
+	(*v14.GetModifiedFilesRequest)(nil),                    // 256: space.spaced.operations.v1.GetModifiedFilesRequest
+	(*v14.StartRequest)(nil),                               // 257: space.spaced.operations.v1.StartRequest
+	(*v14.ConnectProcessRequest)(nil),                      // 258: space.spaced.operations.v1.ConnectProcessRequest
+	(*v14.ListProcessesRequest)(nil),                       // 259: space.spaced.operations.v1.ListProcessesRequest
+	(*v14.ProcessInfo)(nil),                                // 260: space.spaced.operations.v1.ProcessInfo
+	(*v14.SendSignalRequest)(nil),                          // 261: space.spaced.operations.v1.SendSignalRequest
+	(*v14.SendInputRequest)(nil),                           // 262: space.spaced.operations.v1.SendInputRequest
+	(*v14.CloseStdinRequest)(nil),                          // 263: space.spaced.operations.v1.CloseStdinRequest
+	(*v14.ResizePtyRequest)(nil),                           // 264: space.spaced.operations.v1.ResizePtyRequest
+	(*v14.KillRequest)(nil),                                // 265: space.spaced.operations.v1.KillRequest
+	(v11.NetworkPolicyApplyDecision)(0),                    // 266: space.net.policy.v1.NetworkPolicyApplyDecision
+	(*v14.OpenLoopbackBridgeRequest)(nil),                  // 267: space.spaced.operations.v1.OpenLoopbackBridgeRequest
+	(*v14.CloseLoopbackBridgeRequest)(nil),                 // 268: space.spaced.operations.v1.CloseLoopbackBridgeRequest
+	(*v12.ServicePortIngressFrame)(nil),                    // 269: space.net.gateway.v1.ServicePortIngressFrame
+	(*v14.StatResponse)(nil),                               // 270: space.spaced.operations.v1.StatResponse
+	(*v14.FileInfo)(nil),                                   // 271: space.spaced.operations.v1.FileInfo
+	(*v14.FileChunk)(nil),                                  // 272: space.spaced.operations.v1.FileChunk
+	(*v14.WriteResponse)(nil),                              // 273: space.spaced.operations.v1.WriteResponse
+	(*v14.WriteBatchResponse)(nil),                         // 274: space.spaced.operations.v1.WriteBatchResponse
+	(*v14.MkdirResponse)(nil),                              // 275: space.spaced.operations.v1.MkdirResponse
+	(*v14.RemoveResponse)(nil),                             // 276: space.spaced.operations.v1.RemoveResponse
+	(*v14.RenameResponse)(nil),                             // 277: space.spaced.operations.v1.RenameResponse
+	(*v14.NormalizeWatchRootResponse)(nil),                 // 278: space.spaced.operations.v1.NormalizeWatchRootResponse
+	(*v14.FileEvent)(nil),                                  // 279: space.spaced.operations.v1.FileEvent
+	(*v14.CreateWatcherResponse)(nil),                      // 280: space.spaced.operations.v1.CreateWatcherResponse
+	(*v14.GetWatcherEventsResponse)(nil),                   // 281: space.spaced.operations.v1.GetWatcherEventsResponse
+	(*v14.RemoveWatcherResponse)(nil),                      // 282: space.spaced.operations.v1.RemoveWatcherResponse
+	(*v14.EnableFileChangesResponse)(nil),                  // 283: space.spaced.operations.v1.EnableFileChangesResponse
+	(*v14.DisableFileChangesResponse)(nil),                 // 284: space.spaced.operations.v1.DisableFileChangesResponse
+	(*v14.GetModifiedFilesResponse)(nil),                   // 285: space.spaced.operations.v1.GetModifiedFilesResponse
+	(*v14.ProcessEvent)(nil),                               // 286: space.spaced.operations.v1.ProcessEvent
+	(*v14.SendSignalResponse)(nil),                         // 287: space.spaced.operations.v1.SendSignalResponse
+	(*v14.SendInputResponse)(nil),                          // 288: space.spaced.operations.v1.SendInputResponse
+	(*v14.CloseStdinResponse)(nil),                         // 289: space.spaced.operations.v1.CloseStdinResponse
+	(*v14.ResizePtyResponse)(nil),                          // 290: space.spaced.operations.v1.ResizePtyResponse
+	(*v14.KillResponse)(nil),                               // 291: space.spaced.operations.v1.KillResponse
+	(*v14.OpenLoopbackBridgeResponse)(nil),                 // 292: space.spaced.operations.v1.OpenLoopbackBridgeResponse
+	(*v14.CloseLoopbackBridgeResponse)(nil),                // 293: space.spaced.operations.v1.CloseLoopbackBridgeResponse
 }
 var file_sandbox_manager_v1_manager_proto_depIdxs = []int32{
-	220, // 0: space.sandbox.manager.v1.ApplyGuestUpdateRequest.promotion:type_name -> space.spaced.update.v1.Promotion
+	231, // 0: space.sandbox.manager.v1.ApplyGuestUpdateRequest.promotion:type_name -> space.spaced.update.v1.Promotion
 	0,   // 1: space.sandbox.manager.v1.GuestUpdateOperation.phase:type_name -> space.sandbox.manager.v1.GuestUpdateOperationPhase
-	221, // 2: space.sandbox.manager.v1.GuestUpdateOperation.guest:type_name -> space.spaced.update.v1.Status
+	232, // 2: space.sandbox.manager.v1.GuestUpdateOperation.guest:type_name -> space.spaced.update.v1.Status
 	3,   // 3: space.sandbox.manager.v1.AutoLifecycleWakePolicy.on:type_name -> space.sandbox.manager.v1.AutoLifecycleWakeSource
 	7,   // 4: space.sandbox.manager.v1.AutoLifecycleConditionSet.id:type_name -> space.sandbox.manager.v1.AutoLifecycleConditionSetId
 	4,   // 5: space.sandbox.manager.v1.AutoLifecycleConditionSet.kind:type_name -> space.sandbox.manager.v1.AutoLifecycleConditionKind
 	5,   // 6: space.sandbox.manager.v1.AutoLifecycleConditionSet.activity_source:type_name -> space.sandbox.manager.v1.AutoLifecycleActivitySource
-	222, // 7: space.sandbox.manager.v1.AutoLifecycleConditionSet.max_guest_idle_extension:type_name -> google.protobuf.Duration
+	233, // 7: space.sandbox.manager.v1.AutoLifecycleConditionSet.max_guest_idle_extension:type_name -> google.protobuf.Duration
 	7,   // 8: space.sandbox.manager.v1.AutoLifecycleStage.condition_set:type_name -> space.sandbox.manager.v1.AutoLifecycleConditionSetId
-	222, // 9: space.sandbox.manager.v1.AutoLifecycleStage.at:type_name -> google.protobuf.Duration
+	233, // 9: space.sandbox.manager.v1.AutoLifecycleStage.at:type_name -> google.protobuf.Duration
 	2,   // 10: space.sandbox.manager.v1.AutoLifecycleStage.action:type_name -> space.sandbox.manager.v1.AutoLifecycleIdleAction
-	37,  // 11: space.sandbox.manager.v1.AutoLifecyclePolicy.wake:type_name -> space.sandbox.manager.v1.AutoLifecycleWakePolicy
-	38,  // 12: space.sandbox.manager.v1.AutoLifecyclePolicy.condition_sets:type_name -> space.sandbox.manager.v1.AutoLifecycleConditionSet
-	39,  // 13: space.sandbox.manager.v1.AutoLifecyclePolicy.stages:type_name -> space.sandbox.manager.v1.AutoLifecycleStage
+	42,  // 11: space.sandbox.manager.v1.AutoLifecyclePolicy.wake:type_name -> space.sandbox.manager.v1.AutoLifecycleWakePolicy
+	43,  // 12: space.sandbox.manager.v1.AutoLifecyclePolicy.condition_sets:type_name -> space.sandbox.manager.v1.AutoLifecycleConditionSet
+	44,  // 13: space.sandbox.manager.v1.AutoLifecyclePolicy.stages:type_name -> space.sandbox.manager.v1.AutoLifecycleStage
 	7,   // 14: space.sandbox.manager.v1.AutoLifecycleConditionStatus.condition_set:type_name -> space.sandbox.manager.v1.AutoLifecycleConditionSetId
-	223, // 15: space.sandbox.manager.v1.AutoLifecycleConditionStatus.epoch_at:type_name -> google.protobuf.Timestamp
-	223, // 16: space.sandbox.manager.v1.AutoLifecycleConditionStatus.last_touched_at:type_name -> google.protobuf.Timestamp
-	41,  // 17: space.sandbox.manager.v1.AutoLifecycleStatus.conditions:type_name -> space.sandbox.manager.v1.AutoLifecycleConditionStatus
-	223, // 18: space.sandbox.manager.v1.AutoLifecycleStatus.next_auto_event_at:type_name -> google.protobuf.Timestamp
+	234, // 15: space.sandbox.manager.v1.AutoLifecycleConditionStatus.epoch_at:type_name -> google.protobuf.Timestamp
+	234, // 16: space.sandbox.manager.v1.AutoLifecycleConditionStatus.last_touched_at:type_name -> google.protobuf.Timestamp
+	46,  // 17: space.sandbox.manager.v1.AutoLifecycleStatus.conditions:type_name -> space.sandbox.manager.v1.AutoLifecycleConditionStatus
+	234, // 18: space.sandbox.manager.v1.AutoLifecycleStatus.next_auto_event_at:type_name -> google.protobuf.Timestamp
 	8,   // 19: space.sandbox.manager.v1.AutoLifecycleStatus.last_auto_transition:type_name -> space.sandbox.manager.v1.AutoLifecycleTransition
-	223, // 20: space.sandbox.manager.v1.AutoLifecycleStatus.last_auto_transition_at:type_name -> google.protobuf.Timestamp
-	223, // 21: space.sandbox.manager.v1.AutoLifecycleStatus.last_access_at:type_name -> google.protobuf.Timestamp
-	223, // 22: space.sandbox.manager.v1.AutoLifecycleStatus.last_command_at:type_name -> google.protobuf.Timestamp
-	210, // 23: space.sandbox.manager.v1.CreateRequest.environment:type_name -> space.sandbox.manager.v1.EnvironmentCreateInput
+	234, // 20: space.sandbox.manager.v1.AutoLifecycleStatus.last_auto_transition_at:type_name -> google.protobuf.Timestamp
+	234, // 21: space.sandbox.manager.v1.AutoLifecycleStatus.last_access_at:type_name -> google.protobuf.Timestamp
+	234, // 22: space.sandbox.manager.v1.AutoLifecycleStatus.last_command_at:type_name -> google.protobuf.Timestamp
+	215, // 23: space.sandbox.manager.v1.CreateRequest.environment:type_name -> space.sandbox.manager.v1.EnvironmentCreateInput
 	1,   // 24: space.sandbox.manager.v1.CreateRequest.boot_mode:type_name -> space.sandbox.manager.v1.BootMode
-	213, // 25: space.sandbox.manager.v1.CreateRequest.env:type_name -> space.sandbox.manager.v1.CreateRequest.EnvEntry
-	40,  // 26: space.sandbox.manager.v1.CreateRequest.auto_lifecycle:type_name -> space.sandbox.manager.v1.AutoLifecyclePolicy
-	224, // 27: space.sandbox.manager.v1.CreateRequest.network_policy:type_name -> space.net.policy.v1.NetworkPolicyV1
-	225, // 28: space.sandbox.manager.v1.CreateRequest.network_policy_authority:type_name -> space.net.policy.v1.PolicyAuthority
-	225, // 29: space.sandbox.manager.v1.CreateRequest.auto_lifecycle_authority:type_name -> space.net.policy.v1.PolicyAuthority
-	224, // 30: space.sandbox.manager.v1.CreateRequest.template_network_policy:type_name -> space.net.policy.v1.NetworkPolicyV1
-	225, // 31: space.sandbox.manager.v1.CreateRequest.template_network_policy_authority:type_name -> space.net.policy.v1.PolicyAuthority
-	226, // 32: space.sandbox.manager.v1.CreateRequest.route_identity:type_name -> space.net.gateway.v1.SpaceApiRouteIdentity
+	224, // 25: space.sandbox.manager.v1.CreateRequest.env:type_name -> space.sandbox.manager.v1.CreateRequest.EnvEntry
+	45,  // 26: space.sandbox.manager.v1.CreateRequest.auto_lifecycle:type_name -> space.sandbox.manager.v1.AutoLifecyclePolicy
+	235, // 27: space.sandbox.manager.v1.CreateRequest.network_policy:type_name -> space.net.policy.v1.NetworkPolicyV1
+	236, // 28: space.sandbox.manager.v1.CreateRequest.network_policy_authority:type_name -> space.net.policy.v1.PolicyAuthority
+	236, // 29: space.sandbox.manager.v1.CreateRequest.auto_lifecycle_authority:type_name -> space.net.policy.v1.PolicyAuthority
+	235, // 30: space.sandbox.manager.v1.CreateRequest.template_network_policy:type_name -> space.net.policy.v1.NetworkPolicyV1
+	236, // 31: space.sandbox.manager.v1.CreateRequest.template_network_policy_authority:type_name -> space.net.policy.v1.PolicyAuthority
+	237, // 32: space.sandbox.manager.v1.CreateRequest.route_identity:type_name -> space.net.gateway.v1.SpaceApiRouteIdentity
 	1,   // 33: space.sandbox.manager.v1.CreateResponse.boot_mode_used:type_name -> space.sandbox.manager.v1.BootMode
-	226, // 34: space.sandbox.manager.v1.CreateResponse.route_identity:type_name -> space.net.gateway.v1.SpaceApiRouteIdentity
-	212, // 35: space.sandbox.manager.v1.CreateResponse.effective_shape:type_name -> space.sandbox.manager.v1.SandboxEffectiveShape
+	237, // 34: space.sandbox.manager.v1.CreateResponse.route_identity:type_name -> space.net.gateway.v1.SpaceApiRouteIdentity
+	217, // 35: space.sandbox.manager.v1.CreateResponse.effective_shape:type_name -> space.sandbox.manager.v1.SandboxEffectiveShape
 	17,  // 36: space.sandbox.manager.v1.StartRequest.target_state:type_name -> space.sandbox.manager.v1.WakeTargetState
-	226, // 37: space.sandbox.manager.v1.StartRequest.route_identity:type_name -> space.net.gateway.v1.SpaceApiRouteIdentity
-	183, // 38: space.sandbox.manager.v1.StartRequest.restore_artifact_as_new:type_name -> space.sandbox.manager.v1.RestoreArtifactAsNewContext
-	40,  // 39: space.sandbox.manager.v1.StartRequest.activation_auto_lifecycle:type_name -> space.sandbox.manager.v1.AutoLifecyclePolicy
-	226, // 40: space.sandbox.manager.v1.StartResponse.route_identity:type_name -> space.net.gateway.v1.SpaceApiRouteIdentity
-	212, // 41: space.sandbox.manager.v1.StartResponse.effective_shape:type_name -> space.sandbox.manager.v1.SandboxEffectiveShape
-	64,  // 42: space.sandbox.manager.v1.StateResponse.sandboxes:type_name -> space.sandbox.manager.v1.SandboxInfo
-	214, // 43: space.sandbox.manager.v1.GetEnvResponse.env:type_name -> space.sandbox.manager.v1.GetEnvResponse.EnvEntry
-	62,  // 44: space.sandbox.manager.v1.CleanupTargetBatch.targets:type_name -> space.sandbox.manager.v1.CleanupTargetObservation
-	40,  // 45: space.sandbox.manager.v1.SandboxInfo.auto_lifecycle:type_name -> space.sandbox.manager.v1.AutoLifecyclePolicy
-	42,  // 46: space.sandbox.manager.v1.SandboxInfo.auto_lifecycle_status:type_name -> space.sandbox.manager.v1.AutoLifecycleStatus
-	223, // 47: space.sandbox.manager.v1.SandboxInfo.last_guest_ready_at:type_name -> google.protobuf.Timestamp
-	223, // 48: space.sandbox.manager.v1.SandboxInfo.last_guest_heartbeat_at:type_name -> google.protobuf.Timestamp
-	227, // 49: space.sandbox.manager.v1.SandboxInfo.applied_network_policy_source:type_name -> space.net.policy.v1.NetworkPolicySource
-	225, // 50: space.sandbox.manager.v1.SandboxInfo.network_policy_authority:type_name -> space.net.policy.v1.PolicyAuthority
-	225, // 51: space.sandbox.manager.v1.SandboxInfo.auto_lifecycle_authority:type_name -> space.net.policy.v1.PolicyAuthority
-	21,  // 52: space.sandbox.manager.v1.SandboxInfo.current_local_artifact_kind:type_name -> space.sandbox.manager.v1.ArtifactKind
-	22,  // 53: space.sandbox.manager.v1.SandboxInfo.current_local_artifact_origin:type_name -> space.sandbox.manager.v1.ArtifactOrigin
-	228, // 54: space.sandbox.manager.v1.SandboxInfo.execution:type_name -> space.execution.v1.ExecutionMetadata
-	70,  // 55: space.sandbox.manager.v1.SandboxInfo.transition_receipt:type_name -> space.sandbox.manager.v1.TransitionReceipt
-	13,  // 56: space.sandbox.manager.v1.SandboxInfo.health_status:type_name -> space.sandbox.manager.v1.SandboxHealthStatus
-	223, // 57: space.sandbox.manager.v1.SandboxInfo.health_observed_at:type_name -> google.protobuf.Timestamp
-	229, // 58: space.sandbox.manager.v1.SandboxInfo.route_provenance_substrate_kind:type_name -> space.net.gateway.v1.SandboxSubstrateKind
-	223, // 59: space.sandbox.manager.v1.SandboxInfo.state_changed_at:type_name -> google.protobuf.Timestamp
-	205, // 60: space.sandbox.manager.v1.SandboxInfo.quarantine_recovery:type_name -> space.sandbox.manager.v1.QuarantineRecoveryObservation
-	10,  // 61: space.sandbox.manager.v1.SandboxInfo.lifecycle:type_name -> space.sandbox.manager.v1.SandboxLifecycleState
-	223, // 62: space.sandbox.manager.v1.SandboxInfo.current_local_artifact_created_at:type_name -> google.protobuf.Timestamp
-	65,  // 63: space.sandbox.manager.v1.SandboxInfo.cleanup:type_name -> space.sandbox.manager.v1.SandboxCleanup
-	11,  // 64: space.sandbox.manager.v1.SandboxCleanup.completion:type_name -> space.sandbox.manager.v1.SandboxCleanupCompletion
-	12,  // 65: space.sandbox.manager.v1.SandboxCleanup.state:type_name -> space.sandbox.manager.v1.SandboxCleanupState
-	223, // 66: space.sandbox.manager.v1.SandboxHealthObservation.observed_at:type_name -> google.protobuf.Timestamp
-	15,  // 67: space.sandbox.manager.v1.SandboxHealthObservation.outcome:type_name -> space.sandbox.manager.v1.SandboxHealthProbeOutcome
-	14,  // 68: space.sandbox.manager.v1.SandboxComponentHealth.component:type_name -> space.sandbox.manager.v1.SandboxHealthComponent
-	66,  // 69: space.sandbox.manager.v1.SandboxComponentHealth.observations:type_name -> space.sandbox.manager.v1.SandboxHealthObservation
-	13,  // 70: space.sandbox.manager.v1.GetSandboxHealthResponse.status:type_name -> space.sandbox.manager.v1.SandboxHealthStatus
-	223, // 71: space.sandbox.manager.v1.GetSandboxHealthResponse.evaluated_at:type_name -> google.protobuf.Timestamp
-	14,  // 72: space.sandbox.manager.v1.GetSandboxHealthResponse.degraded_components:type_name -> space.sandbox.manager.v1.SandboxHealthComponent
-	67,  // 73: space.sandbox.manager.v1.GetSandboxHealthResponse.components:type_name -> space.sandbox.manager.v1.SandboxComponentHealth
-	10,  // 74: space.sandbox.manager.v1.SandboxListElement.lifecycle:type_name -> space.sandbox.manager.v1.SandboxLifecycleState
-	65,  // 75: space.sandbox.manager.v1.SandboxListElement.cleanup:type_name -> space.sandbox.manager.v1.SandboxCleanup
-	71,  // 76: space.sandbox.manager.v1.ListResponse.sandboxes:type_name -> space.sandbox.manager.v1.SandboxListElement
-	71,  // 77: space.sandbox.manager.v1.ListBuildReferencingSandboxesResponse.sandboxes:type_name -> space.sandbox.manager.v1.SandboxListElement
-	16,  // 78: space.sandbox.manager.v1.MissingDiskUsageId.reason:type_name -> space.sandbox.manager.v1.MissingDiskUsageReason
-	215, // 79: space.sandbox.manager.v1.GetDiskUsageResponse.usage_bytes:type_name -> space.sandbox.manager.v1.GetDiskUsageResponse.UsageBytesEntry
-	76,  // 80: space.sandbox.manager.v1.GetDiskUsageResponse.missing_ids:type_name -> space.sandbox.manager.v1.MissingDiskUsageId
-	40,  // 81: space.sandbox.manager.v1.ResumeRequest.activation_auto_lifecycle:type_name -> space.sandbox.manager.v1.AutoLifecyclePolicy
-	226, // 82: space.sandbox.manager.v1.ResumeResponse.route_identity:type_name -> space.net.gateway.v1.SpaceApiRouteIdentity
-	212, // 83: space.sandbox.manager.v1.ResumeResponse.effective_shape:type_name -> space.sandbox.manager.v1.SandboxEffectiveShape
-	84,  // 84: space.sandbox.manager.v1.WakeRequest.start_context:type_name -> space.sandbox.manager.v1.WakeStartContext
-	17,  // 85: space.sandbox.manager.v1.WakeRequest.target_state:type_name -> space.sandbox.manager.v1.WakeTargetState
-	3,   // 86: space.sandbox.manager.v1.WakeRequest.implicit_wake_source:type_name -> space.sandbox.manager.v1.AutoLifecycleWakeSource
-	83,  // 87: space.sandbox.manager.v1.WakeRequest.runtime_upgrade:type_name -> space.sandbox.manager.v1.WakeRuntimeUpgrade
-	103, // 88: space.sandbox.manager.v1.WakeRuntimeUpgrade.authorization:type_name -> space.sandbox.manager.v1.RuntimeUpgradeAuthorization
-	226, // 89: space.sandbox.manager.v1.WakeStartContext.route_identity:type_name -> space.net.gateway.v1.SpaceApiRouteIdentity
-	40,  // 90: space.sandbox.manager.v1.WakeStartContext.activation_auto_lifecycle:type_name -> space.sandbox.manager.v1.AutoLifecyclePolicy
-	9,   // 91: space.sandbox.manager.v1.WakeResponse.transition:type_name -> space.sandbox.manager.v1.WakeTransition
-	226, // 92: space.sandbox.manager.v1.WakeResponse.route_identity:type_name -> space.net.gateway.v1.SpaceApiRouteIdentity
-	212, // 93: space.sandbox.manager.v1.WakeResponse.effective_shape:type_name -> space.sandbox.manager.v1.SandboxEffectiveShape
-	18,  // 94: space.sandbox.manager.v1.CreateSnapshotRequest.type:type_name -> space.sandbox.manager.v1.SnapshotType
-	88,  // 95: space.sandbox.manager.v1.CreateSnapshotRequest.creation_identity:type_name -> space.sandbox.manager.v1.SnapshotCreationIdentity
-	90,  // 96: space.sandbox.manager.v1.CreateSnapshotRequest.source:type_name -> space.sandbox.manager.v1.CreateSnapshotSource
-	18,  // 97: space.sandbox.manager.v1.CreateSnapshotResponse.type:type_name -> space.sandbox.manager.v1.SnapshotType
-	96,  // 98: space.sandbox.manager.v1.CreateSnapshotResponse.published_artifact:type_name -> space.sandbox.manager.v1.PublishedArtifact
-	92,  // 99: space.sandbox.manager.v1.CreateSnapshotResponse.published_durable_artifact:type_name -> space.sandbox.manager.v1.PublishedDurableArtifact
-	19,  // 100: space.sandbox.manager.v1.CurrentSandboxSnapshotSource.lifecycle:type_name -> space.sandbox.manager.v1.SnapshotSourceLifecycle
-	89,  // 101: space.sandbox.manager.v1.CreateSnapshotSource.current_sandbox:type_name -> space.sandbox.manager.v1.CurrentSandboxSnapshotSource
-	91,  // 102: space.sandbox.manager.v1.CreateSnapshotSource.durable_artifact:type_name -> space.sandbox.manager.v1.DurableArtifactSnapshotSource
-	22,  // 103: space.sandbox.manager.v1.DurableArtifactSnapshotSource.destination_origin:type_name -> space.sandbox.manager.v1.ArtifactOrigin
-	20,  // 104: space.sandbox.manager.v1.SuspendRequest.format:type_name -> space.sandbox.manager.v1.SuspendSnapshotFormat
-	21,  // 105: space.sandbox.manager.v1.PublishedArtifact.artifact_kind:type_name -> space.sandbox.manager.v1.ArtifactKind
-	22,  // 106: space.sandbox.manager.v1.PublishedArtifact.origin:type_name -> space.sandbox.manager.v1.ArtifactOrigin
-	96,  // 107: space.sandbox.manager.v1.SuspendResponse.published_artifact:type_name -> space.sandbox.manager.v1.PublishedArtifact
-	21,  // 108: space.sandbox.manager.v1.EnqueueArtifactBackupRequest.expected_artifact_kind:type_name -> space.sandbox.manager.v1.ArtifactKind
-	98,  // 109: space.sandbox.manager.v1.EnqueueArtifactBackupRequest.current_instance:type_name -> space.sandbox.manager.v1.CurrentInstanceSource
-	211, // 110: space.sandbox.manager.v1.EnqueueArtifactBackupRequest.promote_suspend_upload:type_name -> space.sandbox.manager.v1.PromoteSuspendUpload
-	21,  // 111: space.sandbox.manager.v1.EnqueueArtifactBackupResponse.artifact_kind:type_name -> space.sandbox.manager.v1.ArtifactKind
-	103, // 112: space.sandbox.manager.v1.UpgradeRuntimeRequest.authorization:type_name -> space.sandbox.manager.v1.RuntimeUpgradeAuthorization
-	48,  // 113: space.sandbox.manager.v1.UpgradeRuntimeRequest.start:type_name -> space.sandbox.manager.v1.StartRequest
-	17,  // 114: space.sandbox.manager.v1.UpgradeRuntimeRequest.target_state:type_name -> space.sandbox.manager.v1.WakeTargetState
-	105, // 115: space.sandbox.manager.v1.UpgradeRuntimeRequest.stage_from:type_name -> space.sandbox.manager.v1.RuntimeUpgradeStageFrom
-	23,  // 116: space.sandbox.manager.v1.UpgradeRuntimeResponse.outcome:type_name -> space.sandbox.manager.v1.RuntimeUpgradeOutcome
-	49,  // 117: space.sandbox.manager.v1.UpgradeRuntimeResponse.start:type_name -> space.sandbox.manager.v1.StartResponse
-	24,  // 118: space.sandbox.manager.v1.GetRuntimeUpgradeResponse.status:type_name -> space.sandbox.manager.v1.RuntimeUpgradeStatus
-	25,  // 119: space.sandbox.manager.v1.GetRuntimeUpgradeResponse.phase:type_name -> space.sandbox.manager.v1.RuntimeUpgradePhase
-	117, // 120: space.sandbox.manager.v1.ListSnapshotsResponse.snapshots:type_name -> space.sandbox.manager.v1.SnapshotDetail
-	18,  // 121: space.sandbox.manager.v1.SnapshotDetail.type:type_name -> space.sandbox.manager.v1.SnapshotType
-	118, // 122: space.sandbox.manager.v1.SnapshotDetail.locations:type_name -> space.sandbox.manager.v1.SnapshotLocation
-	226, // 123: space.sandbox.manager.v1.RollbackRequest.route_identity:type_name -> space.net.gateway.v1.SpaceApiRouteIdentity
-	226, // 124: space.sandbox.manager.v1.RollbackResponse.route_identity:type_name -> space.net.gateway.v1.SpaceApiRouteIdentity
-	216, // 125: space.sandbox.manager.v1.UpdateRequest.process_env:type_name -> space.sandbox.manager.v1.UpdateRequest.ProcessEnvEntry
-	222, // 126: space.sandbox.manager.v1.SpacedGetStatusResponse.guest_uptime:type_name -> google.protobuf.Duration
-	131, // 127: space.sandbox.manager.v1.SpacedGetStatusResponse.host_version:type_name -> space.sandbox.manager.v1.SpacedVersionInfo
-	131, // 128: space.sandbox.manager.v1.SpacedGetStatusResponse.guest_version:type_name -> space.sandbox.manager.v1.SpacedVersionInfo
-	222, // 129: space.sandbox.manager.v1.SpacedWaitReadyRequest.timeout:type_name -> google.protobuf.Duration
-	222, // 130: space.sandbox.manager.v1.SpacedWaitReadyResponse.guest_uptime:type_name -> google.protobuf.Duration
-	212, // 131: space.sandbox.manager.v1.SpacedWaitReadyResponse.effective_shape:type_name -> space.sandbox.manager.v1.SandboxEffectiveShape
-	230, // 132: space.sandbox.manager.v1.SpacedStatRequest.operation:type_name -> space.spaced.operations.v1.StatRequest
-	231, // 133: space.sandbox.manager.v1.SpacedListRequest.operation:type_name -> space.spaced.operations.v1.ListRequest
-	232, // 134: space.sandbox.manager.v1.SpacedReadRequest.operation:type_name -> space.spaced.operations.v1.ReadRequest
-	233, // 135: space.sandbox.manager.v1.SpacedWriteRequest.operation:type_name -> space.spaced.operations.v1.WriteRequest
-	234, // 136: space.sandbox.manager.v1.SpacedWriteBatchRequest.operation:type_name -> space.spaced.operations.v1.WriteBatchRequest
-	235, // 137: space.sandbox.manager.v1.SpacedMkdirRequest.operation:type_name -> space.spaced.operations.v1.MkdirRequest
-	236, // 138: space.sandbox.manager.v1.SpacedRemoveRequest.operation:type_name -> space.spaced.operations.v1.RemoveRequest
-	237, // 139: space.sandbox.manager.v1.SpacedRenameRequest.operation:type_name -> space.spaced.operations.v1.RenameRequest
-	238, // 140: space.sandbox.manager.v1.SpacedNormalizeWatchRootRequest.operation:type_name -> space.spaced.operations.v1.NormalizeWatchRootRequest
-	239, // 141: space.sandbox.manager.v1.SpacedWatchRequest.operation:type_name -> space.spaced.operations.v1.WatchRequest
-	240, // 142: space.sandbox.manager.v1.SpacedCreateWatcherRequest.operation:type_name -> space.spaced.operations.v1.CreateWatcherRequest
-	241, // 143: space.sandbox.manager.v1.SpacedGetWatcherEventsRequest.operation:type_name -> space.spaced.operations.v1.GetWatcherEventsRequest
-	242, // 144: space.sandbox.manager.v1.SpacedRemoveWatcherRequest.operation:type_name -> space.spaced.operations.v1.RemoveWatcherRequest
-	243, // 145: space.sandbox.manager.v1.SpacedEnableFileChangesRequest.operation:type_name -> space.spaced.operations.v1.EnableFileChangesRequest
-	244, // 146: space.sandbox.manager.v1.SpacedDisableFileChangesRequest.operation:type_name -> space.spaced.operations.v1.DisableFileChangesRequest
-	245, // 147: space.sandbox.manager.v1.SpacedGetModifiedFilesRequest.operation:type_name -> space.spaced.operations.v1.GetModifiedFilesRequest
-	246, // 148: space.sandbox.manager.v1.SpacedStartProcessRequest.operation:type_name -> space.spaced.operations.v1.StartRequest
-	247, // 149: space.sandbox.manager.v1.SpacedConnectProcessRequest.operation:type_name -> space.spaced.operations.v1.ConnectProcessRequest
-	248, // 150: space.sandbox.manager.v1.SpacedListProcessesRequest.operation:type_name -> space.spaced.operations.v1.ListProcessesRequest
-	249, // 151: space.sandbox.manager.v1.SpacedListProcessesResponse.processes:type_name -> space.spaced.operations.v1.ProcessInfo
-	250, // 152: space.sandbox.manager.v1.SpacedSendSignalRequest.operation:type_name -> space.spaced.operations.v1.SendSignalRequest
-	251, // 153: space.sandbox.manager.v1.SpacedSendInputRequest.operation:type_name -> space.spaced.operations.v1.SendInputRequest
-	252, // 154: space.sandbox.manager.v1.SpacedCloseStdinRequest.operation:type_name -> space.spaced.operations.v1.CloseStdinRequest
-	253, // 155: space.sandbox.manager.v1.SpacedResizePtyRequest.operation:type_name -> space.spaced.operations.v1.ResizePtyRequest
-	254, // 156: space.sandbox.manager.v1.SpacedKillProcessRequest.operation:type_name -> space.spaced.operations.v1.KillRequest
-	40,  // 157: space.sandbox.manager.v1.SetAutoLifecyclePolicyRequest.policy:type_name -> space.sandbox.manager.v1.AutoLifecyclePolicy
-	225, // 158: space.sandbox.manager.v1.SetAutoLifecyclePolicyRequest.authority:type_name -> space.net.policy.v1.PolicyAuthority
-	40,  // 159: space.sandbox.manager.v1.SetAutoLifecyclePolicyResponse.effective_policy:type_name -> space.sandbox.manager.v1.AutoLifecyclePolicy
-	225, // 160: space.sandbox.manager.v1.SetAutoLifecyclePolicyResponse.authority:type_name -> space.net.policy.v1.PolicyAuthority
-	5,   // 161: space.sandbox.manager.v1.TouchAutoLifecycleRequest.source:type_name -> space.sandbox.manager.v1.AutoLifecycleActivitySource
-	223, // 162: space.sandbox.manager.v1.TouchAutoLifecycleRequest.observed_at:type_name -> google.protobuf.Timestamp
-	162, // 163: space.sandbox.manager.v1.TouchAutoLifecycleRequest.access_idle_update:type_name -> space.sandbox.manager.v1.AccessIdleUpdate
-	223, // 164: space.sandbox.manager.v1.AccessIdleUpdate.expires_at:type_name -> google.protobuf.Timestamp
-	223, // 165: space.sandbox.manager.v1.AccessIdleUpdate.extend_until:type_name -> google.protobuf.Timestamp
-	40,  // 166: space.sandbox.manager.v1.AccessIdleUpdate.reset_policy:type_name -> space.sandbox.manager.v1.AutoLifecyclePolicy
-	6,   // 167: space.sandbox.manager.v1.TouchAutoLifecycleResponse.result:type_name -> space.sandbox.manager.v1.AutoLifecycleTouchResult
-	180, // 168: space.sandbox.manager.v1.GetNetworkPolicyResponse.policies:type_name -> space.sandbox.manager.v1.NetworkPolicyDetail
-	224, // 169: space.sandbox.manager.v1.SetNetworkPolicyRequest.policy:type_name -> space.net.policy.v1.NetworkPolicyV1
-	225, // 170: space.sandbox.manager.v1.SetNetworkPolicyRequest.authority:type_name -> space.net.policy.v1.PolicyAuthority
-	224, // 171: space.sandbox.manager.v1.SetNetworkPolicyRequest.template_network_policy:type_name -> space.net.policy.v1.NetworkPolicyV1
-	225, // 172: space.sandbox.manager.v1.SetNetworkPolicyRequest.template_network_policy_authority:type_name -> space.net.policy.v1.PolicyAuthority
-	224, // 173: space.sandbox.manager.v1.SetNetworkPolicyResponse.effective_policy:type_name -> space.net.policy.v1.NetworkPolicyV1
-	227, // 174: space.sandbox.manager.v1.SetNetworkPolicyResponse.applied_source:type_name -> space.net.policy.v1.NetworkPolicySource
-	255, // 175: space.sandbox.manager.v1.SetNetworkPolicyResponse.apply_decision:type_name -> space.net.policy.v1.NetworkPolicyApplyDecision
-	225, // 176: space.sandbox.manager.v1.SetNetworkPolicyResponse.authority:type_name -> space.net.policy.v1.PolicyAuthority
-	224, // 177: space.sandbox.manager.v1.TemplateNetworkPolicyUpdatedRequest.policy:type_name -> space.net.policy.v1.NetworkPolicyV1
-	225, // 178: space.sandbox.manager.v1.TemplateNetworkPolicyUpdatedRequest.authority:type_name -> space.net.policy.v1.PolicyAuthority
-	255, // 179: space.sandbox.manager.v1.TemplateNetworkPolicyUpdatedResponse.apply_decision:type_name -> space.net.policy.v1.NetworkPolicyApplyDecision
-	217, // 180: space.sandbox.manager.v1.AdoptPoolSandboxRequest.env:type_name -> space.sandbox.manager.v1.AdoptPoolSandboxRequest.EnvEntry
-	40,  // 181: space.sandbox.manager.v1.AdoptPoolSandboxRequest.auto_lifecycle:type_name -> space.sandbox.manager.v1.AutoLifecyclePolicy
-	224, // 182: space.sandbox.manager.v1.AdoptPoolSandboxRequest.network_policy:type_name -> space.net.policy.v1.NetworkPolicyV1
-	225, // 183: space.sandbox.manager.v1.AdoptPoolSandboxRequest.network_policy_authority:type_name -> space.net.policy.v1.PolicyAuthority
-	224, // 184: space.sandbox.manager.v1.AdoptPoolSandboxRequest.template_network_policy:type_name -> space.net.policy.v1.NetworkPolicyV1
-	225, // 185: space.sandbox.manager.v1.AdoptPoolSandboxRequest.template_network_policy_authority:type_name -> space.net.policy.v1.PolicyAuthority
-	225, // 186: space.sandbox.manager.v1.AdoptPoolSandboxRequest.auto_lifecycle_authority:type_name -> space.net.policy.v1.PolicyAuthority
-	226, // 187: space.sandbox.manager.v1.AdoptPoolSandboxRequest.route_identity:type_name -> space.net.gateway.v1.SpaceApiRouteIdentity
-	226, // 188: space.sandbox.manager.v1.AdoptPoolSandboxResponse.route_identity:type_name -> space.net.gateway.v1.SpaceApiRouteIdentity
-	256, // 189: space.sandbox.manager.v1.SpacedOpenLoopbackBridgeRequest.operation:type_name -> space.spaced.operations.v1.OpenLoopbackBridgeRequest
-	257, // 190: space.sandbox.manager.v1.SpacedCloseLoopbackBridgeRequest.operation:type_name -> space.spaced.operations.v1.CloseLoopbackBridgeRequest
-	224, // 191: space.sandbox.manager.v1.NetworkPolicyDetail.effective_policy:type_name -> space.net.policy.v1.NetworkPolicyV1
-	227, // 192: space.sandbox.manager.v1.NetworkPolicyDetail.applied_source:type_name -> space.net.policy.v1.NetworkPolicySource
-	225, // 193: space.sandbox.manager.v1.NetworkPolicyDetail.authority:type_name -> space.net.policy.v1.PolicyAuthority
-	26,  // 194: space.sandbox.manager.v1.PrepareTeardownSuspendRequest.action:type_name -> space.sandbox.manager.v1.TeardownSuspendAction
-	27,  // 195: space.sandbox.manager.v1.PrepareTeardownSuspendResponse.outcome:type_name -> space.sandbox.manager.v1.TeardownSuspendOutcome
-	96,  // 196: space.sandbox.manager.v1.PrepareTeardownSuspendResponse.published_artifact:type_name -> space.sandbox.manager.v1.PublishedArtifact
-	21,  // 197: space.sandbox.manager.v1.RestoreArtifactAsNewContext.artifact_kind:type_name -> space.sandbox.manager.v1.ArtifactKind
-	224, // 198: space.sandbox.manager.v1.RestoreArtifactAsNewContext.network_policy:type_name -> space.net.policy.v1.NetworkPolicyV1
-	225, // 199: space.sandbox.manager.v1.RestoreArtifactAsNewContext.network_policy_authority:type_name -> space.net.policy.v1.PolicyAuthority
-	184, // 200: space.sandbox.manager.v1.ListAutoLifecycleDeleteReceiptsResponse.receipts:type_name -> space.sandbox.manager.v1.AutoLifecycleDeleteReceipt
-	21,  // 201: space.sandbox.manager.v1.PendingLocalBackup.artifact_kind:type_name -> space.sandbox.manager.v1.ArtifactKind
-	189, // 202: space.sandbox.manager.v1.ListPendingLocalBackupsResponse.pending:type_name -> space.sandbox.manager.v1.PendingLocalBackup
-	218, // 203: space.sandbox.manager.v1.DrainNodeRequest.drain:type_name -> space.sandbox.manager.v1.DrainNodeRequest.Drain
-	219, // 204: space.sandbox.manager.v1.DrainNodeRequest.cancel:type_name -> space.sandbox.manager.v1.DrainNodeRequest.Cancel
-	194, // 205: space.sandbox.manager.v1.DrainNodeResponse.drain:type_name -> space.sandbox.manager.v1.DrainReport
-	195, // 206: space.sandbox.manager.v1.DrainNodeResponse.cancel:type_name -> space.sandbox.manager.v1.CancelResult
-	196, // 207: space.sandbox.manager.v1.DrainReport.evacuated:type_name -> space.sandbox.manager.v1.DrainEvacuated
-	197, // 208: space.sandbox.manager.v1.DrainReport.pending:type_name -> space.sandbox.manager.v1.DrainPending
-	198, // 209: space.sandbox.manager.v1.DrainReport.blocked:type_name -> space.sandbox.manager.v1.DrainBlocked
-	21,  // 210: space.sandbox.manager.v1.DrainEvacuated.artifact_kind:type_name -> space.sandbox.manager.v1.ArtifactKind
-	28,  // 211: space.sandbox.manager.v1.DrainPending.wait:type_name -> space.sandbox.manager.v1.DrainWait
-	223, // 212: space.sandbox.manager.v1.DrainPending.since:type_name -> google.protobuf.Timestamp
-	31,  // 213: space.sandbox.manager.v1.DrainPending.reason_code:type_name -> space.sandbox.manager.v1.DrainPendingReason
-	194, // 214: space.sandbox.manager.v1.PreviewDrainNodeResponse.report:type_name -> space.sandbox.manager.v1.DrainReport
-	201, // 215: space.sandbox.manager.v1.PreviewDrainNodeResponse.full_evidence:type_name -> space.sandbox.manager.v1.DrainPreviewEvidence
-	203, // 216: space.sandbox.manager.v1.DrainPreviewEvidence.rows:type_name -> space.sandbox.manager.v1.DrainPreviewRow
-	204, // 217: space.sandbox.manager.v1.DrainPreviewEvidence.findings:type_name -> space.sandbox.manager.v1.DrainFinding
-	202, // 218: space.sandbox.manager.v1.DrainPreviewEvidence.orphan_inventory_coverage:type_name -> space.sandbox.manager.v1.DrainOrphanInventoryCoverage
-	29,  // 219: space.sandbox.manager.v1.DrainOrphanInventoryCoverage.gateway_run_dirs:type_name -> space.sandbox.manager.v1.DrainOrphanResourceState
-	29,  // 220: space.sandbox.manager.v1.DrainOrphanInventoryCoverage.root_forward_chain:type_name -> space.sandbox.manager.v1.DrainOrphanResourceState
-	10,  // 221: space.sandbox.manager.v1.DrainPreviewRow.lifecycle:type_name -> space.sandbox.manager.v1.SandboxLifecycleState
-	12,  // 222: space.sandbox.manager.v1.DrainPreviewRow.cleanup:type_name -> space.sandbox.manager.v1.SandboxCleanupState
-	30,  // 223: space.sandbox.manager.v1.DrainFinding.code:type_name -> space.sandbox.manager.v1.DrainFindingCode
-	32,  // 224: space.sandbox.manager.v1.QuarantineRecoveryObservation.observed_owner:type_name -> space.sandbox.manager.v1.QuarantineRecoveryObservedOwner
-	223, // 225: space.sandbox.manager.v1.QuarantineRecoveryObservation.next_attempt_at:type_name -> google.protobuf.Timestamp
-	33,  // 226: space.sandbox.manager.v1.SandboxManager.GuestUpdateStatus:input_type -> space.sandbox.manager.v1.GuestUpdateStatusRequest
-	34,  // 227: space.sandbox.manager.v1.SandboxManager.ApplyGuestUpdate:input_type -> space.sandbox.manager.v1.ApplyGuestUpdateRequest
-	35,  // 228: space.sandbox.manager.v1.SandboxManager.RestartGuest:input_type -> space.sandbox.manager.v1.RestartGuestRequest
-	208, // 229: space.sandbox.manager.v1.SandboxManager.GetExecutionCapabilities:input_type -> space.sandbox.manager.v1.GetExecutionCapabilitiesRequest
-	43,  // 230: space.sandbox.manager.v1.SandboxManager.Create:input_type -> space.sandbox.manager.v1.CreateRequest
-	44,  // 231: space.sandbox.manager.v1.SandboxManager.SetGuestConfig:input_type -> space.sandbox.manager.v1.SetGuestConfigRequest
-	48,  // 232: space.sandbox.manager.v1.SandboxManager.Start:input_type -> space.sandbox.manager.v1.StartRequest
-	50,  // 233: space.sandbox.manager.v1.SandboxManager.Stop:input_type -> space.sandbox.manager.v1.StopRequest
-	52,  // 234: space.sandbox.manager.v1.SandboxManager.Kill:input_type -> space.sandbox.manager.v1.KillRequest
-	54,  // 235: space.sandbox.manager.v1.SandboxManager.Delete:input_type -> space.sandbox.manager.v1.DeleteRequest
-	56,  // 236: space.sandbox.manager.v1.SandboxManager.State:input_type -> space.sandbox.manager.v1.StateRequest
-	68,  // 237: space.sandbox.manager.v1.SandboxManager.GetSandboxHealth:input_type -> space.sandbox.manager.v1.GetSandboxHealthRequest
-	58,  // 238: space.sandbox.manager.v1.SandboxManager.GetEnv:input_type -> space.sandbox.manager.v1.GetEnvRequest
-	60,  // 239: space.sandbox.manager.v1.SandboxManager.List:input_type -> space.sandbox.manager.v1.ListRequest
-	61,  // 240: space.sandbox.manager.v1.SandboxManager.ScanCleanupTargets:input_type -> space.sandbox.manager.v1.ScanCleanupTargetsRequest
-	73,  // 241: space.sandbox.manager.v1.SandboxManager.ListBuildReferencingSandboxes:input_type -> space.sandbox.manager.v1.ListBuildReferencingSandboxesRequest
-	75,  // 242: space.sandbox.manager.v1.SandboxManager.GetDiskUsage:input_type -> space.sandbox.manager.v1.GetDiskUsageRequest
-	78,  // 243: space.sandbox.manager.v1.SandboxManager.Pause:input_type -> space.sandbox.manager.v1.PauseRequest
-	80,  // 244: space.sandbox.manager.v1.SandboxManager.Resume:input_type -> space.sandbox.manager.v1.ResumeRequest
-	82,  // 245: space.sandbox.manager.v1.SandboxManager.Wake:input_type -> space.sandbox.manager.v1.WakeRequest
-	86,  // 246: space.sandbox.manager.v1.SandboxManager.CreateSnapshot:input_type -> space.sandbox.manager.v1.CreateSnapshotRequest
-	206, // 247: space.sandbox.manager.v1.SandboxManager.WaitTemplateApps:input_type -> space.sandbox.manager.v1.WaitTemplateAppsRequest
-	93,  // 248: space.sandbox.manager.v1.SandboxManager.CreateTemplateBaseSnapshot:input_type -> space.sandbox.manager.v1.CreateTemplateBaseSnapshotRequest
-	95,  // 249: space.sandbox.manager.v1.SandboxManager.Suspend:input_type -> space.sandbox.manager.v1.SuspendRequest
-	181, // 250: space.sandbox.manager.v1.SandboxManager.PrepareTeardownSuspend:input_type -> space.sandbox.manager.v1.PrepareTeardownSuspendRequest
-	99,  // 251: space.sandbox.manager.v1.SandboxManager.EnqueueArtifactBackup:input_type -> space.sandbox.manager.v1.EnqueueArtifactBackupRequest
-	101, // 252: space.sandbox.manager.v1.SandboxManager.EvictClusterDeletedSandbox:input_type -> space.sandbox.manager.v1.EvictClusterDeletedSandboxRequest
-	104, // 253: space.sandbox.manager.v1.SandboxManager.UpgradeRuntime:input_type -> space.sandbox.manager.v1.UpgradeRuntimeRequest
-	107, // 254: space.sandbox.manager.v1.SandboxManager.GetRuntimeUpgrade:input_type -> space.sandbox.manager.v1.GetRuntimeUpgradeRequest
-	108, // 255: space.sandbox.manager.v1.SandboxManager.AbandonRuntimeUpgrade:input_type -> space.sandbox.manager.v1.AbandonRuntimeUpgradeRequest
-	111, // 256: space.sandbox.manager.v1.SandboxManager.EnableSnapshots:input_type -> space.sandbox.manager.v1.EnableSnapshotsRequest
-	113, // 257: space.sandbox.manager.v1.SandboxManager.DisableSnapshots:input_type -> space.sandbox.manager.v1.DisableSnapshotsRequest
-	115, // 258: space.sandbox.manager.v1.SandboxManager.ListSnapshots:input_type -> space.sandbox.manager.v1.ListSnapshotsRequest
-	119, // 259: space.sandbox.manager.v1.SandboxManager.DeleteSnapshots:input_type -> space.sandbox.manager.v1.DeleteSnapshotsRequest
-	121, // 260: space.sandbox.manager.v1.SandboxManager.Rollback:input_type -> space.sandbox.manager.v1.RollbackRequest
-	123, // 261: space.sandbox.manager.v1.SandboxManager.Stats:input_type -> space.sandbox.manager.v1.StatsRequest
-	125, // 262: space.sandbox.manager.v1.SandboxManager.Update:input_type -> space.sandbox.manager.v1.UpdateRequest
-	159, // 263: space.sandbox.manager.v1.SandboxManager.SetAutoLifecyclePolicy:input_type -> space.sandbox.manager.v1.SetAutoLifecyclePolicyRequest
-	161, // 264: space.sandbox.manager.v1.SandboxManager.TouchAutoLifecycle:input_type -> space.sandbox.manager.v1.TouchAutoLifecycleRequest
-	185, // 265: space.sandbox.manager.v1.SandboxManager.ListAutoLifecycleDeleteReceipts:input_type -> space.sandbox.manager.v1.ListAutoLifecycleDeleteReceiptsRequest
-	187, // 266: space.sandbox.manager.v1.SandboxManager.AcknowledgeAutoLifecycleDeleteReceipts:input_type -> space.sandbox.manager.v1.AcknowledgeAutoLifecycleDeleteReceiptsRequest
-	190, // 267: space.sandbox.manager.v1.SandboxManager.ListPendingLocalBackups:input_type -> space.sandbox.manager.v1.ListPendingLocalBackupsRequest
-	192, // 268: space.sandbox.manager.v1.SandboxManager.DrainNode:input_type -> space.sandbox.manager.v1.DrainNodeRequest
-	199, // 269: space.sandbox.manager.v1.SandboxManager.PreviewDrainNode:input_type -> space.sandbox.manager.v1.PreviewDrainNodeRequest
-	164, // 270: space.sandbox.manager.v1.SandboxManager.GetNetworkPolicy:input_type -> space.sandbox.manager.v1.GetNetworkPolicyRequest
-	166, // 271: space.sandbox.manager.v1.SandboxManager.SetNetworkPolicy:input_type -> space.sandbox.manager.v1.SetNetworkPolicyRequest
-	168, // 272: space.sandbox.manager.v1.SandboxManager.TemplateNetworkPolicyUpdated:input_type -> space.sandbox.manager.v1.TemplateNetworkPolicyUpdatedRequest
-	170, // 273: space.sandbox.manager.v1.SandboxManager.CycleNetGateway:input_type -> space.sandbox.manager.v1.CycleNetGatewayRequest
-	127, // 274: space.sandbox.manager.v1.SandboxManager.SpacedPingGuest:input_type -> space.sandbox.manager.v1.SpacedPingGuestRequest
-	129, // 275: space.sandbox.manager.v1.SandboxManager.SpacedGetStatus:input_type -> space.sandbox.manager.v1.SpacedGetStatusRequest
-	132, // 276: space.sandbox.manager.v1.SandboxManager.SpacedWaitReady:input_type -> space.sandbox.manager.v1.SpacedWaitReadyRequest
-	134, // 277: space.sandbox.manager.v1.SandboxManager.SpacedStat:input_type -> space.sandbox.manager.v1.SpacedStatRequest
-	135, // 278: space.sandbox.manager.v1.SandboxManager.SpacedList:input_type -> space.sandbox.manager.v1.SpacedListRequest
-	136, // 279: space.sandbox.manager.v1.SandboxManager.SpacedRead:input_type -> space.sandbox.manager.v1.SpacedReadRequest
-	137, // 280: space.sandbox.manager.v1.SandboxManager.SpacedWrite:input_type -> space.sandbox.manager.v1.SpacedWriteRequest
-	138, // 281: space.sandbox.manager.v1.SandboxManager.SpacedWriteBatch:input_type -> space.sandbox.manager.v1.SpacedWriteBatchRequest
-	139, // 282: space.sandbox.manager.v1.SandboxManager.SpacedMkdir:input_type -> space.sandbox.manager.v1.SpacedMkdirRequest
-	140, // 283: space.sandbox.manager.v1.SandboxManager.SpacedRemove:input_type -> space.sandbox.manager.v1.SpacedRemoveRequest
-	141, // 284: space.sandbox.manager.v1.SandboxManager.SpacedRename:input_type -> space.sandbox.manager.v1.SpacedRenameRequest
-	142, // 285: space.sandbox.manager.v1.SandboxManager.SpacedNormalizeWatchRoot:input_type -> space.sandbox.manager.v1.SpacedNormalizeWatchRootRequest
-	143, // 286: space.sandbox.manager.v1.SandboxManager.SpacedWatch:input_type -> space.sandbox.manager.v1.SpacedWatchRequest
-	144, // 287: space.sandbox.manager.v1.SandboxManager.SpacedCreateWatcher:input_type -> space.sandbox.manager.v1.SpacedCreateWatcherRequest
-	145, // 288: space.sandbox.manager.v1.SandboxManager.SpacedGetWatcherEvents:input_type -> space.sandbox.manager.v1.SpacedGetWatcherEventsRequest
-	146, // 289: space.sandbox.manager.v1.SandboxManager.SpacedRemoveWatcher:input_type -> space.sandbox.manager.v1.SpacedRemoveWatcherRequest
-	147, // 290: space.sandbox.manager.v1.SandboxManager.SpacedEnableFileChanges:input_type -> space.sandbox.manager.v1.SpacedEnableFileChangesRequest
-	148, // 291: space.sandbox.manager.v1.SandboxManager.SpacedDisableFileChanges:input_type -> space.sandbox.manager.v1.SpacedDisableFileChangesRequest
-	149, // 292: space.sandbox.manager.v1.SandboxManager.SpacedGetModifiedFiles:input_type -> space.sandbox.manager.v1.SpacedGetModifiedFilesRequest
-	150, // 293: space.sandbox.manager.v1.SandboxManager.SpacedStartProcess:input_type -> space.sandbox.manager.v1.SpacedStartProcessRequest
-	151, // 294: space.sandbox.manager.v1.SandboxManager.SpacedConnectProcess:input_type -> space.sandbox.manager.v1.SpacedConnectProcessRequest
-	152, // 295: space.sandbox.manager.v1.SandboxManager.SpacedListProcesses:input_type -> space.sandbox.manager.v1.SpacedListProcessesRequest
-	154, // 296: space.sandbox.manager.v1.SandboxManager.SpacedSendSignal:input_type -> space.sandbox.manager.v1.SpacedSendSignalRequest
-	155, // 297: space.sandbox.manager.v1.SandboxManager.SpacedSendInput:input_type -> space.sandbox.manager.v1.SpacedSendInputRequest
-	156, // 298: space.sandbox.manager.v1.SandboxManager.SpacedCloseStdin:input_type -> space.sandbox.manager.v1.SpacedCloseStdinRequest
-	157, // 299: space.sandbox.manager.v1.SandboxManager.SpacedResizePty:input_type -> space.sandbox.manager.v1.SpacedResizePtyRequest
-	158, // 300: space.sandbox.manager.v1.SandboxManager.SpacedKillProcess:input_type -> space.sandbox.manager.v1.SpacedKillProcessRequest
-	176, // 301: space.sandbox.manager.v1.SandboxManager.SpacedOpenLoopbackBridge:input_type -> space.sandbox.manager.v1.SpacedOpenLoopbackBridgeRequest
-	177, // 302: space.sandbox.manager.v1.SandboxManager.SpacedCloseLoopbackBridge:input_type -> space.sandbox.manager.v1.SpacedCloseLoopbackBridgeRequest
-	258, // 303: space.sandbox.manager.v1.SandboxManager.ServicePortIngress:input_type -> space.net.gateway.v1.ServicePortIngressFrame
-	172, // 304: space.sandbox.manager.v1.SandboxManager.AdoptPoolSandbox:input_type -> space.sandbox.manager.v1.AdoptPoolSandboxRequest
-	174, // 305: space.sandbox.manager.v1.SandboxManager.CloneFromDonor:input_type -> space.sandbox.manager.v1.CloneFromDonorRequest
-	178, // 306: space.sandbox.manager.v1.SandboxManager.ResolveSandboxMemory:input_type -> space.sandbox.manager.v1.ResolveSandboxMemoryRequest
-	36,  // 307: space.sandbox.manager.v1.SandboxManager.GuestUpdateStatus:output_type -> space.sandbox.manager.v1.GuestUpdateOperation
-	36,  // 308: space.sandbox.manager.v1.SandboxManager.ApplyGuestUpdate:output_type -> space.sandbox.manager.v1.GuestUpdateOperation
-	36,  // 309: space.sandbox.manager.v1.SandboxManager.RestartGuest:output_type -> space.sandbox.manager.v1.GuestUpdateOperation
-	209, // 310: space.sandbox.manager.v1.SandboxManager.GetExecutionCapabilities:output_type -> space.sandbox.manager.v1.GetExecutionCapabilitiesResponse
-	47,  // 311: space.sandbox.manager.v1.SandboxManager.Create:output_type -> space.sandbox.manager.v1.CreateResponse
-	45,  // 312: space.sandbox.manager.v1.SandboxManager.SetGuestConfig:output_type -> space.sandbox.manager.v1.SetGuestConfigResponse
-	49,  // 313: space.sandbox.manager.v1.SandboxManager.Start:output_type -> space.sandbox.manager.v1.StartResponse
-	51,  // 314: space.sandbox.manager.v1.SandboxManager.Stop:output_type -> space.sandbox.manager.v1.StopResponse
-	53,  // 315: space.sandbox.manager.v1.SandboxManager.Kill:output_type -> space.sandbox.manager.v1.KillResponse
-	55,  // 316: space.sandbox.manager.v1.SandboxManager.Delete:output_type -> space.sandbox.manager.v1.DeleteResponse
-	57,  // 317: space.sandbox.manager.v1.SandboxManager.State:output_type -> space.sandbox.manager.v1.StateResponse
-	69,  // 318: space.sandbox.manager.v1.SandboxManager.GetSandboxHealth:output_type -> space.sandbox.manager.v1.GetSandboxHealthResponse
-	59,  // 319: space.sandbox.manager.v1.SandboxManager.GetEnv:output_type -> space.sandbox.manager.v1.GetEnvResponse
-	72,  // 320: space.sandbox.manager.v1.SandboxManager.List:output_type -> space.sandbox.manager.v1.ListResponse
-	63,  // 321: space.sandbox.manager.v1.SandboxManager.ScanCleanupTargets:output_type -> space.sandbox.manager.v1.CleanupTargetBatch
-	74,  // 322: space.sandbox.manager.v1.SandboxManager.ListBuildReferencingSandboxes:output_type -> space.sandbox.manager.v1.ListBuildReferencingSandboxesResponse
-	77,  // 323: space.sandbox.manager.v1.SandboxManager.GetDiskUsage:output_type -> space.sandbox.manager.v1.GetDiskUsageResponse
-	79,  // 324: space.sandbox.manager.v1.SandboxManager.Pause:output_type -> space.sandbox.manager.v1.PauseResponse
-	81,  // 325: space.sandbox.manager.v1.SandboxManager.Resume:output_type -> space.sandbox.manager.v1.ResumeResponse
-	85,  // 326: space.sandbox.manager.v1.SandboxManager.Wake:output_type -> space.sandbox.manager.v1.WakeResponse
-	87,  // 327: space.sandbox.manager.v1.SandboxManager.CreateSnapshot:output_type -> space.sandbox.manager.v1.CreateSnapshotResponse
-	207, // 328: space.sandbox.manager.v1.SandboxManager.WaitTemplateApps:output_type -> space.sandbox.manager.v1.WaitTemplateAppsResponse
-	94,  // 329: space.sandbox.manager.v1.SandboxManager.CreateTemplateBaseSnapshot:output_type -> space.sandbox.manager.v1.CreateTemplateBaseSnapshotResponse
-	97,  // 330: space.sandbox.manager.v1.SandboxManager.Suspend:output_type -> space.sandbox.manager.v1.SuspendResponse
-	182, // 331: space.sandbox.manager.v1.SandboxManager.PrepareTeardownSuspend:output_type -> space.sandbox.manager.v1.PrepareTeardownSuspendResponse
-	100, // 332: space.sandbox.manager.v1.SandboxManager.EnqueueArtifactBackup:output_type -> space.sandbox.manager.v1.EnqueueArtifactBackupResponse
-	102, // 333: space.sandbox.manager.v1.SandboxManager.EvictClusterDeletedSandbox:output_type -> space.sandbox.manager.v1.EvictClusterDeletedSandboxResponse
-	106, // 334: space.sandbox.manager.v1.SandboxManager.UpgradeRuntime:output_type -> space.sandbox.manager.v1.UpgradeRuntimeResponse
-	110, // 335: space.sandbox.manager.v1.SandboxManager.GetRuntimeUpgrade:output_type -> space.sandbox.manager.v1.GetRuntimeUpgradeResponse
-	109, // 336: space.sandbox.manager.v1.SandboxManager.AbandonRuntimeUpgrade:output_type -> space.sandbox.manager.v1.AbandonRuntimeUpgradeResponse
-	112, // 337: space.sandbox.manager.v1.SandboxManager.EnableSnapshots:output_type -> space.sandbox.manager.v1.EnableSnapshotsResponse
-	114, // 338: space.sandbox.manager.v1.SandboxManager.DisableSnapshots:output_type -> space.sandbox.manager.v1.DisableSnapshotsResponse
-	116, // 339: space.sandbox.manager.v1.SandboxManager.ListSnapshots:output_type -> space.sandbox.manager.v1.ListSnapshotsResponse
-	120, // 340: space.sandbox.manager.v1.SandboxManager.DeleteSnapshots:output_type -> space.sandbox.manager.v1.DeleteSnapshotsResponse
-	122, // 341: space.sandbox.manager.v1.SandboxManager.Rollback:output_type -> space.sandbox.manager.v1.RollbackResponse
-	124, // 342: space.sandbox.manager.v1.SandboxManager.Stats:output_type -> space.sandbox.manager.v1.StatsResponse
-	126, // 343: space.sandbox.manager.v1.SandboxManager.Update:output_type -> space.sandbox.manager.v1.UpdateResponse
-	160, // 344: space.sandbox.manager.v1.SandboxManager.SetAutoLifecyclePolicy:output_type -> space.sandbox.manager.v1.SetAutoLifecyclePolicyResponse
-	163, // 345: space.sandbox.manager.v1.SandboxManager.TouchAutoLifecycle:output_type -> space.sandbox.manager.v1.TouchAutoLifecycleResponse
-	186, // 346: space.sandbox.manager.v1.SandboxManager.ListAutoLifecycleDeleteReceipts:output_type -> space.sandbox.manager.v1.ListAutoLifecycleDeleteReceiptsResponse
-	188, // 347: space.sandbox.manager.v1.SandboxManager.AcknowledgeAutoLifecycleDeleteReceipts:output_type -> space.sandbox.manager.v1.AcknowledgeAutoLifecycleDeleteReceiptsResponse
-	191, // 348: space.sandbox.manager.v1.SandboxManager.ListPendingLocalBackups:output_type -> space.sandbox.manager.v1.ListPendingLocalBackupsResponse
-	193, // 349: space.sandbox.manager.v1.SandboxManager.DrainNode:output_type -> space.sandbox.manager.v1.DrainNodeResponse
-	200, // 350: space.sandbox.manager.v1.SandboxManager.PreviewDrainNode:output_type -> space.sandbox.manager.v1.PreviewDrainNodeResponse
-	165, // 351: space.sandbox.manager.v1.SandboxManager.GetNetworkPolicy:output_type -> space.sandbox.manager.v1.GetNetworkPolicyResponse
-	167, // 352: space.sandbox.manager.v1.SandboxManager.SetNetworkPolicy:output_type -> space.sandbox.manager.v1.SetNetworkPolicyResponse
-	169, // 353: space.sandbox.manager.v1.SandboxManager.TemplateNetworkPolicyUpdated:output_type -> space.sandbox.manager.v1.TemplateNetworkPolicyUpdatedResponse
-	171, // 354: space.sandbox.manager.v1.SandboxManager.CycleNetGateway:output_type -> space.sandbox.manager.v1.CycleNetGatewayResponse
-	128, // 355: space.sandbox.manager.v1.SandboxManager.SpacedPingGuest:output_type -> space.sandbox.manager.v1.SpacedPingGuestResponse
-	130, // 356: space.sandbox.manager.v1.SandboxManager.SpacedGetStatus:output_type -> space.sandbox.manager.v1.SpacedGetStatusResponse
-	133, // 357: space.sandbox.manager.v1.SandboxManager.SpacedWaitReady:output_type -> space.sandbox.manager.v1.SpacedWaitReadyResponse
-	259, // 358: space.sandbox.manager.v1.SandboxManager.SpacedStat:output_type -> space.spaced.operations.v1.StatResponse
-	260, // 359: space.sandbox.manager.v1.SandboxManager.SpacedList:output_type -> space.spaced.operations.v1.FileInfo
-	261, // 360: space.sandbox.manager.v1.SandboxManager.SpacedRead:output_type -> space.spaced.operations.v1.FileChunk
-	262, // 361: space.sandbox.manager.v1.SandboxManager.SpacedWrite:output_type -> space.spaced.operations.v1.WriteResponse
-	263, // 362: space.sandbox.manager.v1.SandboxManager.SpacedWriteBatch:output_type -> space.spaced.operations.v1.WriteBatchResponse
-	264, // 363: space.sandbox.manager.v1.SandboxManager.SpacedMkdir:output_type -> space.spaced.operations.v1.MkdirResponse
-	265, // 364: space.sandbox.manager.v1.SandboxManager.SpacedRemove:output_type -> space.spaced.operations.v1.RemoveResponse
-	266, // 365: space.sandbox.manager.v1.SandboxManager.SpacedRename:output_type -> space.spaced.operations.v1.RenameResponse
-	267, // 366: space.sandbox.manager.v1.SandboxManager.SpacedNormalizeWatchRoot:output_type -> space.spaced.operations.v1.NormalizeWatchRootResponse
-	268, // 367: space.sandbox.manager.v1.SandboxManager.SpacedWatch:output_type -> space.spaced.operations.v1.FileEvent
-	269, // 368: space.sandbox.manager.v1.SandboxManager.SpacedCreateWatcher:output_type -> space.spaced.operations.v1.CreateWatcherResponse
-	270, // 369: space.sandbox.manager.v1.SandboxManager.SpacedGetWatcherEvents:output_type -> space.spaced.operations.v1.GetWatcherEventsResponse
-	271, // 370: space.sandbox.manager.v1.SandboxManager.SpacedRemoveWatcher:output_type -> space.spaced.operations.v1.RemoveWatcherResponse
-	272, // 371: space.sandbox.manager.v1.SandboxManager.SpacedEnableFileChanges:output_type -> space.spaced.operations.v1.EnableFileChangesResponse
-	273, // 372: space.sandbox.manager.v1.SandboxManager.SpacedDisableFileChanges:output_type -> space.spaced.operations.v1.DisableFileChangesResponse
-	274, // 373: space.sandbox.manager.v1.SandboxManager.SpacedGetModifiedFiles:output_type -> space.spaced.operations.v1.GetModifiedFilesResponse
-	275, // 374: space.sandbox.manager.v1.SandboxManager.SpacedStartProcess:output_type -> space.spaced.operations.v1.ProcessEvent
-	275, // 375: space.sandbox.manager.v1.SandboxManager.SpacedConnectProcess:output_type -> space.spaced.operations.v1.ProcessEvent
-	153, // 376: space.sandbox.manager.v1.SandboxManager.SpacedListProcesses:output_type -> space.sandbox.manager.v1.SpacedListProcessesResponse
-	276, // 377: space.sandbox.manager.v1.SandboxManager.SpacedSendSignal:output_type -> space.spaced.operations.v1.SendSignalResponse
-	277, // 378: space.sandbox.manager.v1.SandboxManager.SpacedSendInput:output_type -> space.spaced.operations.v1.SendInputResponse
-	278, // 379: space.sandbox.manager.v1.SandboxManager.SpacedCloseStdin:output_type -> space.spaced.operations.v1.CloseStdinResponse
-	279, // 380: space.sandbox.manager.v1.SandboxManager.SpacedResizePty:output_type -> space.spaced.operations.v1.ResizePtyResponse
-	280, // 381: space.sandbox.manager.v1.SandboxManager.SpacedKillProcess:output_type -> space.spaced.operations.v1.KillResponse
-	281, // 382: space.sandbox.manager.v1.SandboxManager.SpacedOpenLoopbackBridge:output_type -> space.spaced.operations.v1.OpenLoopbackBridgeResponse
-	282, // 383: space.sandbox.manager.v1.SandboxManager.SpacedCloseLoopbackBridge:output_type -> space.spaced.operations.v1.CloseLoopbackBridgeResponse
-	258, // 384: space.sandbox.manager.v1.SandboxManager.ServicePortIngress:output_type -> space.net.gateway.v1.ServicePortIngressFrame
-	173, // 385: space.sandbox.manager.v1.SandboxManager.AdoptPoolSandbox:output_type -> space.sandbox.manager.v1.AdoptPoolSandboxResponse
-	175, // 386: space.sandbox.manager.v1.SandboxManager.CloneFromDonor:output_type -> space.sandbox.manager.v1.CloneFromDonorResponse
-	179, // 387: space.sandbox.manager.v1.SandboxManager.ResolveSandboxMemory:output_type -> space.sandbox.manager.v1.ResolveSandboxMemoryResponse
-	307, // [307:388] is the sub-list for method output_type
-	226, // [226:307] is the sub-list for method input_type
-	226, // [226:226] is the sub-list for extension type_name
-	226, // [226:226] is the sub-list for extension extendee
-	0,   // [0:226] is the sub-list for field type_name
+	237, // 37: space.sandbox.manager.v1.StartRequest.route_identity:type_name -> space.net.gateway.v1.SpaceApiRouteIdentity
+	188, // 38: space.sandbox.manager.v1.StartRequest.restore_artifact_as_new:type_name -> space.sandbox.manager.v1.RestoreArtifactAsNewContext
+	45,  // 39: space.sandbox.manager.v1.StartRequest.activation_auto_lifecycle:type_name -> space.sandbox.manager.v1.AutoLifecyclePolicy
+	218, // 40: space.sandbox.manager.v1.StartRequest.expected_volumes:type_name -> space.sandbox.manager.v1.ExpectedVolume
+	237, // 41: space.sandbox.manager.v1.StartResponse.route_identity:type_name -> space.net.gateway.v1.SpaceApiRouteIdentity
+	217, // 42: space.sandbox.manager.v1.StartResponse.effective_shape:type_name -> space.sandbox.manager.v1.SandboxEffectiveShape
+	219, // 43: space.sandbox.manager.v1.StopResponse.volumes_closed:type_name -> space.sandbox.manager.v1.VolumesClosed
+	219, // 44: space.sandbox.manager.v1.KillResponse.volumes_closed:type_name -> space.sandbox.manager.v1.VolumesClosed
+	69,  // 45: space.sandbox.manager.v1.StateResponse.sandboxes:type_name -> space.sandbox.manager.v1.SandboxInfo
+	225, // 46: space.sandbox.manager.v1.GetEnvResponse.env:type_name -> space.sandbox.manager.v1.GetEnvResponse.EnvEntry
+	67,  // 47: space.sandbox.manager.v1.CleanupTargetBatch.targets:type_name -> space.sandbox.manager.v1.CleanupTargetObservation
+	45,  // 48: space.sandbox.manager.v1.SandboxInfo.auto_lifecycle:type_name -> space.sandbox.manager.v1.AutoLifecyclePolicy
+	47,  // 49: space.sandbox.manager.v1.SandboxInfo.auto_lifecycle_status:type_name -> space.sandbox.manager.v1.AutoLifecycleStatus
+	234, // 50: space.sandbox.manager.v1.SandboxInfo.last_guest_ready_at:type_name -> google.protobuf.Timestamp
+	234, // 51: space.sandbox.manager.v1.SandboxInfo.last_guest_heartbeat_at:type_name -> google.protobuf.Timestamp
+	238, // 52: space.sandbox.manager.v1.SandboxInfo.applied_network_policy_source:type_name -> space.net.policy.v1.NetworkPolicySource
+	236, // 53: space.sandbox.manager.v1.SandboxInfo.network_policy_authority:type_name -> space.net.policy.v1.PolicyAuthority
+	236, // 54: space.sandbox.manager.v1.SandboxInfo.auto_lifecycle_authority:type_name -> space.net.policy.v1.PolicyAuthority
+	21,  // 55: space.sandbox.manager.v1.SandboxInfo.current_local_artifact_kind:type_name -> space.sandbox.manager.v1.ArtifactKind
+	22,  // 56: space.sandbox.manager.v1.SandboxInfo.current_local_artifact_origin:type_name -> space.sandbox.manager.v1.ArtifactOrigin
+	239, // 57: space.sandbox.manager.v1.SandboxInfo.execution:type_name -> space.execution.v1.ExecutionMetadata
+	75,  // 58: space.sandbox.manager.v1.SandboxInfo.transition_receipt:type_name -> space.sandbox.manager.v1.TransitionReceipt
+	13,  // 59: space.sandbox.manager.v1.SandboxInfo.health_status:type_name -> space.sandbox.manager.v1.SandboxHealthStatus
+	234, // 60: space.sandbox.manager.v1.SandboxInfo.health_observed_at:type_name -> google.protobuf.Timestamp
+	240, // 61: space.sandbox.manager.v1.SandboxInfo.route_provenance_substrate_kind:type_name -> space.net.gateway.v1.SandboxSubstrateKind
+	234, // 62: space.sandbox.manager.v1.SandboxInfo.state_changed_at:type_name -> google.protobuf.Timestamp
+	210, // 63: space.sandbox.manager.v1.SandboxInfo.quarantine_recovery:type_name -> space.sandbox.manager.v1.QuarantineRecoveryObservation
+	10,  // 64: space.sandbox.manager.v1.SandboxInfo.lifecycle:type_name -> space.sandbox.manager.v1.SandboxLifecycleState
+	234, // 65: space.sandbox.manager.v1.SandboxInfo.current_local_artifact_created_at:type_name -> google.protobuf.Timestamp
+	70,  // 66: space.sandbox.manager.v1.SandboxInfo.cleanup:type_name -> space.sandbox.manager.v1.SandboxCleanup
+	11,  // 67: space.sandbox.manager.v1.SandboxCleanup.completion:type_name -> space.sandbox.manager.v1.SandboxCleanupCompletion
+	12,  // 68: space.sandbox.manager.v1.SandboxCleanup.state:type_name -> space.sandbox.manager.v1.SandboxCleanupState
+	234, // 69: space.sandbox.manager.v1.SandboxHealthObservation.observed_at:type_name -> google.protobuf.Timestamp
+	15,  // 70: space.sandbox.manager.v1.SandboxHealthObservation.outcome:type_name -> space.sandbox.manager.v1.SandboxHealthProbeOutcome
+	14,  // 71: space.sandbox.manager.v1.SandboxComponentHealth.component:type_name -> space.sandbox.manager.v1.SandboxHealthComponent
+	71,  // 72: space.sandbox.manager.v1.SandboxComponentHealth.observations:type_name -> space.sandbox.manager.v1.SandboxHealthObservation
+	13,  // 73: space.sandbox.manager.v1.GetSandboxHealthResponse.status:type_name -> space.sandbox.manager.v1.SandboxHealthStatus
+	234, // 74: space.sandbox.manager.v1.GetSandboxHealthResponse.evaluated_at:type_name -> google.protobuf.Timestamp
+	14,  // 75: space.sandbox.manager.v1.GetSandboxHealthResponse.degraded_components:type_name -> space.sandbox.manager.v1.SandboxHealthComponent
+	72,  // 76: space.sandbox.manager.v1.GetSandboxHealthResponse.components:type_name -> space.sandbox.manager.v1.SandboxComponentHealth
+	10,  // 77: space.sandbox.manager.v1.SandboxListElement.lifecycle:type_name -> space.sandbox.manager.v1.SandboxLifecycleState
+	70,  // 78: space.sandbox.manager.v1.SandboxListElement.cleanup:type_name -> space.sandbox.manager.v1.SandboxCleanup
+	76,  // 79: space.sandbox.manager.v1.ListResponse.sandboxes:type_name -> space.sandbox.manager.v1.SandboxListElement
+	76,  // 80: space.sandbox.manager.v1.ListBuildReferencingSandboxesResponse.sandboxes:type_name -> space.sandbox.manager.v1.SandboxListElement
+	16,  // 81: space.sandbox.manager.v1.MissingDiskUsageId.reason:type_name -> space.sandbox.manager.v1.MissingDiskUsageReason
+	226, // 82: space.sandbox.manager.v1.GetDiskUsageResponse.usage_bytes:type_name -> space.sandbox.manager.v1.GetDiskUsageResponse.UsageBytesEntry
+	81,  // 83: space.sandbox.manager.v1.GetDiskUsageResponse.missing_ids:type_name -> space.sandbox.manager.v1.MissingDiskUsageId
+	45,  // 84: space.sandbox.manager.v1.ResumeRequest.activation_auto_lifecycle:type_name -> space.sandbox.manager.v1.AutoLifecyclePolicy
+	237, // 85: space.sandbox.manager.v1.ResumeResponse.route_identity:type_name -> space.net.gateway.v1.SpaceApiRouteIdentity
+	217, // 86: space.sandbox.manager.v1.ResumeResponse.effective_shape:type_name -> space.sandbox.manager.v1.SandboxEffectiveShape
+	89,  // 87: space.sandbox.manager.v1.WakeRequest.start_context:type_name -> space.sandbox.manager.v1.WakeStartContext
+	17,  // 88: space.sandbox.manager.v1.WakeRequest.target_state:type_name -> space.sandbox.manager.v1.WakeTargetState
+	3,   // 89: space.sandbox.manager.v1.WakeRequest.implicit_wake_source:type_name -> space.sandbox.manager.v1.AutoLifecycleWakeSource
+	88,  // 90: space.sandbox.manager.v1.WakeRequest.runtime_upgrade:type_name -> space.sandbox.manager.v1.WakeRuntimeUpgrade
+	108, // 91: space.sandbox.manager.v1.WakeRuntimeUpgrade.authorization:type_name -> space.sandbox.manager.v1.RuntimeUpgradeAuthorization
+	237, // 92: space.sandbox.manager.v1.WakeStartContext.route_identity:type_name -> space.net.gateway.v1.SpaceApiRouteIdentity
+	45,  // 93: space.sandbox.manager.v1.WakeStartContext.activation_auto_lifecycle:type_name -> space.sandbox.manager.v1.AutoLifecyclePolicy
+	9,   // 94: space.sandbox.manager.v1.WakeResponse.transition:type_name -> space.sandbox.manager.v1.WakeTransition
+	237, // 95: space.sandbox.manager.v1.WakeResponse.route_identity:type_name -> space.net.gateway.v1.SpaceApiRouteIdentity
+	217, // 96: space.sandbox.manager.v1.WakeResponse.effective_shape:type_name -> space.sandbox.manager.v1.SandboxEffectiveShape
+	18,  // 97: space.sandbox.manager.v1.CreateSnapshotRequest.type:type_name -> space.sandbox.manager.v1.SnapshotType
+	93,  // 98: space.sandbox.manager.v1.CreateSnapshotRequest.creation_identity:type_name -> space.sandbox.manager.v1.SnapshotCreationIdentity
+	95,  // 99: space.sandbox.manager.v1.CreateSnapshotRequest.source:type_name -> space.sandbox.manager.v1.CreateSnapshotSource
+	18,  // 100: space.sandbox.manager.v1.CreateSnapshotResponse.type:type_name -> space.sandbox.manager.v1.SnapshotType
+	101, // 101: space.sandbox.manager.v1.CreateSnapshotResponse.published_artifact:type_name -> space.sandbox.manager.v1.PublishedArtifact
+	97,  // 102: space.sandbox.manager.v1.CreateSnapshotResponse.published_durable_artifact:type_name -> space.sandbox.manager.v1.PublishedDurableArtifact
+	19,  // 103: space.sandbox.manager.v1.CurrentSandboxSnapshotSource.lifecycle:type_name -> space.sandbox.manager.v1.SnapshotSourceLifecycle
+	94,  // 104: space.sandbox.manager.v1.CreateSnapshotSource.current_sandbox:type_name -> space.sandbox.manager.v1.CurrentSandboxSnapshotSource
+	96,  // 105: space.sandbox.manager.v1.CreateSnapshotSource.durable_artifact:type_name -> space.sandbox.manager.v1.DurableArtifactSnapshotSource
+	22,  // 106: space.sandbox.manager.v1.DurableArtifactSnapshotSource.destination_origin:type_name -> space.sandbox.manager.v1.ArtifactOrigin
+	20,  // 107: space.sandbox.manager.v1.SuspendRequest.format:type_name -> space.sandbox.manager.v1.SuspendSnapshotFormat
+	21,  // 108: space.sandbox.manager.v1.PublishedArtifact.artifact_kind:type_name -> space.sandbox.manager.v1.ArtifactKind
+	22,  // 109: space.sandbox.manager.v1.PublishedArtifact.origin:type_name -> space.sandbox.manager.v1.ArtifactOrigin
+	101, // 110: space.sandbox.manager.v1.SuspendResponse.published_artifact:type_name -> space.sandbox.manager.v1.PublishedArtifact
+	21,  // 111: space.sandbox.manager.v1.EnqueueArtifactBackupRequest.expected_artifact_kind:type_name -> space.sandbox.manager.v1.ArtifactKind
+	103, // 112: space.sandbox.manager.v1.EnqueueArtifactBackupRequest.current_instance:type_name -> space.sandbox.manager.v1.CurrentInstanceSource
+	216, // 113: space.sandbox.manager.v1.EnqueueArtifactBackupRequest.promote_suspend_upload:type_name -> space.sandbox.manager.v1.PromoteSuspendUpload
+	21,  // 114: space.sandbox.manager.v1.EnqueueArtifactBackupResponse.artifact_kind:type_name -> space.sandbox.manager.v1.ArtifactKind
+	108, // 115: space.sandbox.manager.v1.UpgradeRuntimeRequest.authorization:type_name -> space.sandbox.manager.v1.RuntimeUpgradeAuthorization
+	53,  // 116: space.sandbox.manager.v1.UpgradeRuntimeRequest.start:type_name -> space.sandbox.manager.v1.StartRequest
+	17,  // 117: space.sandbox.manager.v1.UpgradeRuntimeRequest.target_state:type_name -> space.sandbox.manager.v1.WakeTargetState
+	110, // 118: space.sandbox.manager.v1.UpgradeRuntimeRequest.stage_from:type_name -> space.sandbox.manager.v1.RuntimeUpgradeStageFrom
+	23,  // 119: space.sandbox.manager.v1.UpgradeRuntimeResponse.outcome:type_name -> space.sandbox.manager.v1.RuntimeUpgradeOutcome
+	54,  // 120: space.sandbox.manager.v1.UpgradeRuntimeResponse.start:type_name -> space.sandbox.manager.v1.StartResponse
+	24,  // 121: space.sandbox.manager.v1.GetRuntimeUpgradeResponse.status:type_name -> space.sandbox.manager.v1.RuntimeUpgradeStatus
+	25,  // 122: space.sandbox.manager.v1.GetRuntimeUpgradeResponse.phase:type_name -> space.sandbox.manager.v1.RuntimeUpgradePhase
+	122, // 123: space.sandbox.manager.v1.ListSnapshotsResponse.snapshots:type_name -> space.sandbox.manager.v1.SnapshotDetail
+	18,  // 124: space.sandbox.manager.v1.SnapshotDetail.type:type_name -> space.sandbox.manager.v1.SnapshotType
+	123, // 125: space.sandbox.manager.v1.SnapshotDetail.locations:type_name -> space.sandbox.manager.v1.SnapshotLocation
+	237, // 126: space.sandbox.manager.v1.RollbackRequest.route_identity:type_name -> space.net.gateway.v1.SpaceApiRouteIdentity
+	237, // 127: space.sandbox.manager.v1.RollbackResponse.route_identity:type_name -> space.net.gateway.v1.SpaceApiRouteIdentity
+	227, // 128: space.sandbox.manager.v1.UpdateRequest.process_env:type_name -> space.sandbox.manager.v1.UpdateRequest.ProcessEnvEntry
+	233, // 129: space.sandbox.manager.v1.SpacedGetStatusResponse.guest_uptime:type_name -> google.protobuf.Duration
+	136, // 130: space.sandbox.manager.v1.SpacedGetStatusResponse.host_version:type_name -> space.sandbox.manager.v1.SpacedVersionInfo
+	136, // 131: space.sandbox.manager.v1.SpacedGetStatusResponse.guest_version:type_name -> space.sandbox.manager.v1.SpacedVersionInfo
+	233, // 132: space.sandbox.manager.v1.SpacedWaitReadyRequest.timeout:type_name -> google.protobuf.Duration
+	233, // 133: space.sandbox.manager.v1.SpacedWaitReadyResponse.guest_uptime:type_name -> google.protobuf.Duration
+	217, // 134: space.sandbox.manager.v1.SpacedWaitReadyResponse.effective_shape:type_name -> space.sandbox.manager.v1.SandboxEffectiveShape
+	241, // 135: space.sandbox.manager.v1.SpacedStatRequest.operation:type_name -> space.spaced.operations.v1.StatRequest
+	242, // 136: space.sandbox.manager.v1.SpacedListRequest.operation:type_name -> space.spaced.operations.v1.ListRequest
+	243, // 137: space.sandbox.manager.v1.SpacedReadRequest.operation:type_name -> space.spaced.operations.v1.ReadRequest
+	244, // 138: space.sandbox.manager.v1.SpacedWriteRequest.operation:type_name -> space.spaced.operations.v1.WriteRequest
+	245, // 139: space.sandbox.manager.v1.SpacedWriteBatchRequest.operation:type_name -> space.spaced.operations.v1.WriteBatchRequest
+	246, // 140: space.sandbox.manager.v1.SpacedMkdirRequest.operation:type_name -> space.spaced.operations.v1.MkdirRequest
+	247, // 141: space.sandbox.manager.v1.SpacedRemoveRequest.operation:type_name -> space.spaced.operations.v1.RemoveRequest
+	248, // 142: space.sandbox.manager.v1.SpacedRenameRequest.operation:type_name -> space.spaced.operations.v1.RenameRequest
+	249, // 143: space.sandbox.manager.v1.SpacedNormalizeWatchRootRequest.operation:type_name -> space.spaced.operations.v1.NormalizeWatchRootRequest
+	250, // 144: space.sandbox.manager.v1.SpacedWatchRequest.operation:type_name -> space.spaced.operations.v1.WatchRequest
+	251, // 145: space.sandbox.manager.v1.SpacedCreateWatcherRequest.operation:type_name -> space.spaced.operations.v1.CreateWatcherRequest
+	252, // 146: space.sandbox.manager.v1.SpacedGetWatcherEventsRequest.operation:type_name -> space.spaced.operations.v1.GetWatcherEventsRequest
+	253, // 147: space.sandbox.manager.v1.SpacedRemoveWatcherRequest.operation:type_name -> space.spaced.operations.v1.RemoveWatcherRequest
+	254, // 148: space.sandbox.manager.v1.SpacedEnableFileChangesRequest.operation:type_name -> space.spaced.operations.v1.EnableFileChangesRequest
+	255, // 149: space.sandbox.manager.v1.SpacedDisableFileChangesRequest.operation:type_name -> space.spaced.operations.v1.DisableFileChangesRequest
+	256, // 150: space.sandbox.manager.v1.SpacedGetModifiedFilesRequest.operation:type_name -> space.spaced.operations.v1.GetModifiedFilesRequest
+	257, // 151: space.sandbox.manager.v1.SpacedStartProcessRequest.operation:type_name -> space.spaced.operations.v1.StartRequest
+	258, // 152: space.sandbox.manager.v1.SpacedConnectProcessRequest.operation:type_name -> space.spaced.operations.v1.ConnectProcessRequest
+	259, // 153: space.sandbox.manager.v1.SpacedListProcessesRequest.operation:type_name -> space.spaced.operations.v1.ListProcessesRequest
+	260, // 154: space.sandbox.manager.v1.SpacedListProcessesResponse.processes:type_name -> space.spaced.operations.v1.ProcessInfo
+	261, // 155: space.sandbox.manager.v1.SpacedSendSignalRequest.operation:type_name -> space.spaced.operations.v1.SendSignalRequest
+	262, // 156: space.sandbox.manager.v1.SpacedSendInputRequest.operation:type_name -> space.spaced.operations.v1.SendInputRequest
+	263, // 157: space.sandbox.manager.v1.SpacedCloseStdinRequest.operation:type_name -> space.spaced.operations.v1.CloseStdinRequest
+	264, // 158: space.sandbox.manager.v1.SpacedResizePtyRequest.operation:type_name -> space.spaced.operations.v1.ResizePtyRequest
+	265, // 159: space.sandbox.manager.v1.SpacedKillProcessRequest.operation:type_name -> space.spaced.operations.v1.KillRequest
+	45,  // 160: space.sandbox.manager.v1.SetAutoLifecyclePolicyRequest.policy:type_name -> space.sandbox.manager.v1.AutoLifecyclePolicy
+	236, // 161: space.sandbox.manager.v1.SetAutoLifecyclePolicyRequest.authority:type_name -> space.net.policy.v1.PolicyAuthority
+	45,  // 162: space.sandbox.manager.v1.SetAutoLifecyclePolicyResponse.effective_policy:type_name -> space.sandbox.manager.v1.AutoLifecyclePolicy
+	236, // 163: space.sandbox.manager.v1.SetAutoLifecyclePolicyResponse.authority:type_name -> space.net.policy.v1.PolicyAuthority
+	5,   // 164: space.sandbox.manager.v1.TouchAutoLifecycleRequest.source:type_name -> space.sandbox.manager.v1.AutoLifecycleActivitySource
+	234, // 165: space.sandbox.manager.v1.TouchAutoLifecycleRequest.observed_at:type_name -> google.protobuf.Timestamp
+	167, // 166: space.sandbox.manager.v1.TouchAutoLifecycleRequest.access_idle_update:type_name -> space.sandbox.manager.v1.AccessIdleUpdate
+	234, // 167: space.sandbox.manager.v1.AccessIdleUpdate.expires_at:type_name -> google.protobuf.Timestamp
+	234, // 168: space.sandbox.manager.v1.AccessIdleUpdate.extend_until:type_name -> google.protobuf.Timestamp
+	45,  // 169: space.sandbox.manager.v1.AccessIdleUpdate.reset_policy:type_name -> space.sandbox.manager.v1.AutoLifecyclePolicy
+	6,   // 170: space.sandbox.manager.v1.TouchAutoLifecycleResponse.result:type_name -> space.sandbox.manager.v1.AutoLifecycleTouchResult
+	185, // 171: space.sandbox.manager.v1.GetNetworkPolicyResponse.policies:type_name -> space.sandbox.manager.v1.NetworkPolicyDetail
+	235, // 172: space.sandbox.manager.v1.SetNetworkPolicyRequest.policy:type_name -> space.net.policy.v1.NetworkPolicyV1
+	236, // 173: space.sandbox.manager.v1.SetNetworkPolicyRequest.authority:type_name -> space.net.policy.v1.PolicyAuthority
+	235, // 174: space.sandbox.manager.v1.SetNetworkPolicyRequest.template_network_policy:type_name -> space.net.policy.v1.NetworkPolicyV1
+	236, // 175: space.sandbox.manager.v1.SetNetworkPolicyRequest.template_network_policy_authority:type_name -> space.net.policy.v1.PolicyAuthority
+	235, // 176: space.sandbox.manager.v1.SetNetworkPolicyResponse.effective_policy:type_name -> space.net.policy.v1.NetworkPolicyV1
+	238, // 177: space.sandbox.manager.v1.SetNetworkPolicyResponse.applied_source:type_name -> space.net.policy.v1.NetworkPolicySource
+	266, // 178: space.sandbox.manager.v1.SetNetworkPolicyResponse.apply_decision:type_name -> space.net.policy.v1.NetworkPolicyApplyDecision
+	236, // 179: space.sandbox.manager.v1.SetNetworkPolicyResponse.authority:type_name -> space.net.policy.v1.PolicyAuthority
+	235, // 180: space.sandbox.manager.v1.TemplateNetworkPolicyUpdatedRequest.policy:type_name -> space.net.policy.v1.NetworkPolicyV1
+	236, // 181: space.sandbox.manager.v1.TemplateNetworkPolicyUpdatedRequest.authority:type_name -> space.net.policy.v1.PolicyAuthority
+	266, // 182: space.sandbox.manager.v1.TemplateNetworkPolicyUpdatedResponse.apply_decision:type_name -> space.net.policy.v1.NetworkPolicyApplyDecision
+	228, // 183: space.sandbox.manager.v1.AdoptPoolSandboxRequest.env:type_name -> space.sandbox.manager.v1.AdoptPoolSandboxRequest.EnvEntry
+	45,  // 184: space.sandbox.manager.v1.AdoptPoolSandboxRequest.auto_lifecycle:type_name -> space.sandbox.manager.v1.AutoLifecyclePolicy
+	235, // 185: space.sandbox.manager.v1.AdoptPoolSandboxRequest.network_policy:type_name -> space.net.policy.v1.NetworkPolicyV1
+	236, // 186: space.sandbox.manager.v1.AdoptPoolSandboxRequest.network_policy_authority:type_name -> space.net.policy.v1.PolicyAuthority
+	235, // 187: space.sandbox.manager.v1.AdoptPoolSandboxRequest.template_network_policy:type_name -> space.net.policy.v1.NetworkPolicyV1
+	236, // 188: space.sandbox.manager.v1.AdoptPoolSandboxRequest.template_network_policy_authority:type_name -> space.net.policy.v1.PolicyAuthority
+	236, // 189: space.sandbox.manager.v1.AdoptPoolSandboxRequest.auto_lifecycle_authority:type_name -> space.net.policy.v1.PolicyAuthority
+	237, // 190: space.sandbox.manager.v1.AdoptPoolSandboxRequest.route_identity:type_name -> space.net.gateway.v1.SpaceApiRouteIdentity
+	237, // 191: space.sandbox.manager.v1.AdoptPoolSandboxResponse.route_identity:type_name -> space.net.gateway.v1.SpaceApiRouteIdentity
+	267, // 192: space.sandbox.manager.v1.SpacedOpenLoopbackBridgeRequest.operation:type_name -> space.spaced.operations.v1.OpenLoopbackBridgeRequest
+	268, // 193: space.sandbox.manager.v1.SpacedCloseLoopbackBridgeRequest.operation:type_name -> space.spaced.operations.v1.CloseLoopbackBridgeRequest
+	235, // 194: space.sandbox.manager.v1.NetworkPolicyDetail.effective_policy:type_name -> space.net.policy.v1.NetworkPolicyV1
+	238, // 195: space.sandbox.manager.v1.NetworkPolicyDetail.applied_source:type_name -> space.net.policy.v1.NetworkPolicySource
+	236, // 196: space.sandbox.manager.v1.NetworkPolicyDetail.authority:type_name -> space.net.policy.v1.PolicyAuthority
+	26,  // 197: space.sandbox.manager.v1.PrepareTeardownSuspendRequest.action:type_name -> space.sandbox.manager.v1.TeardownSuspendAction
+	27,  // 198: space.sandbox.manager.v1.PrepareTeardownSuspendResponse.outcome:type_name -> space.sandbox.manager.v1.TeardownSuspendOutcome
+	101, // 199: space.sandbox.manager.v1.PrepareTeardownSuspendResponse.published_artifact:type_name -> space.sandbox.manager.v1.PublishedArtifact
+	21,  // 200: space.sandbox.manager.v1.RestoreArtifactAsNewContext.artifact_kind:type_name -> space.sandbox.manager.v1.ArtifactKind
+	235, // 201: space.sandbox.manager.v1.RestoreArtifactAsNewContext.network_policy:type_name -> space.net.policy.v1.NetworkPolicyV1
+	236, // 202: space.sandbox.manager.v1.RestoreArtifactAsNewContext.network_policy_authority:type_name -> space.net.policy.v1.PolicyAuthority
+	189, // 203: space.sandbox.manager.v1.ListAutoLifecycleDeleteReceiptsResponse.receipts:type_name -> space.sandbox.manager.v1.AutoLifecycleDeleteReceipt
+	21,  // 204: space.sandbox.manager.v1.PendingLocalBackup.artifact_kind:type_name -> space.sandbox.manager.v1.ArtifactKind
+	194, // 205: space.sandbox.manager.v1.ListPendingLocalBackupsResponse.pending:type_name -> space.sandbox.manager.v1.PendingLocalBackup
+	229, // 206: space.sandbox.manager.v1.DrainNodeRequest.drain:type_name -> space.sandbox.manager.v1.DrainNodeRequest.Drain
+	230, // 207: space.sandbox.manager.v1.DrainNodeRequest.cancel:type_name -> space.sandbox.manager.v1.DrainNodeRequest.Cancel
+	199, // 208: space.sandbox.manager.v1.DrainNodeResponse.drain:type_name -> space.sandbox.manager.v1.DrainReport
+	200, // 209: space.sandbox.manager.v1.DrainNodeResponse.cancel:type_name -> space.sandbox.manager.v1.CancelResult
+	201, // 210: space.sandbox.manager.v1.DrainReport.evacuated:type_name -> space.sandbox.manager.v1.DrainEvacuated
+	202, // 211: space.sandbox.manager.v1.DrainReport.pending:type_name -> space.sandbox.manager.v1.DrainPending
+	203, // 212: space.sandbox.manager.v1.DrainReport.blocked:type_name -> space.sandbox.manager.v1.DrainBlocked
+	21,  // 213: space.sandbox.manager.v1.DrainEvacuated.artifact_kind:type_name -> space.sandbox.manager.v1.ArtifactKind
+	28,  // 214: space.sandbox.manager.v1.DrainPending.wait:type_name -> space.sandbox.manager.v1.DrainWait
+	234, // 215: space.sandbox.manager.v1.DrainPending.since:type_name -> google.protobuf.Timestamp
+	31,  // 216: space.sandbox.manager.v1.DrainPending.reason_code:type_name -> space.sandbox.manager.v1.DrainPendingReason
+	199, // 217: space.sandbox.manager.v1.PreviewDrainNodeResponse.report:type_name -> space.sandbox.manager.v1.DrainReport
+	206, // 218: space.sandbox.manager.v1.PreviewDrainNodeResponse.full_evidence:type_name -> space.sandbox.manager.v1.DrainPreviewEvidence
+	208, // 219: space.sandbox.manager.v1.DrainPreviewEvidence.rows:type_name -> space.sandbox.manager.v1.DrainPreviewRow
+	209, // 220: space.sandbox.manager.v1.DrainPreviewEvidence.findings:type_name -> space.sandbox.manager.v1.DrainFinding
+	207, // 221: space.sandbox.manager.v1.DrainPreviewEvidence.orphan_inventory_coverage:type_name -> space.sandbox.manager.v1.DrainOrphanInventoryCoverage
+	29,  // 222: space.sandbox.manager.v1.DrainOrphanInventoryCoverage.gateway_run_dirs:type_name -> space.sandbox.manager.v1.DrainOrphanResourceState
+	29,  // 223: space.sandbox.manager.v1.DrainOrphanInventoryCoverage.root_forward_chain:type_name -> space.sandbox.manager.v1.DrainOrphanResourceState
+	10,  // 224: space.sandbox.manager.v1.DrainPreviewRow.lifecycle:type_name -> space.sandbox.manager.v1.SandboxLifecycleState
+	12,  // 225: space.sandbox.manager.v1.DrainPreviewRow.cleanup:type_name -> space.sandbox.manager.v1.SandboxCleanupState
+	30,  // 226: space.sandbox.manager.v1.DrainFinding.code:type_name -> space.sandbox.manager.v1.DrainFindingCode
+	32,  // 227: space.sandbox.manager.v1.QuarantineRecoveryObservation.observed_owner:type_name -> space.sandbox.manager.v1.QuarantineRecoveryObservedOwner
+	234, // 228: space.sandbox.manager.v1.QuarantineRecoveryObservation.next_attempt_at:type_name -> google.protobuf.Timestamp
+	221, // 229: space.sandbox.manager.v1.AttachSandboxVolumeRequest.layers:type_name -> space.sandbox.manager.v1.VolumeLayer
+	222, // 230: space.sandbox.manager.v1.AttachSandboxVolumeRequest.mounts:type_name -> space.sandbox.manager.v1.VolumeMount
+	33,  // 231: space.sandbox.manager.v1.AttachSandboxVolumeRequest.write_start:type_name -> space.sandbox.manager.v1.VolumeWriteStart
+	34,  // 232: space.sandbox.manager.v1.VolumeMount.access:type_name -> space.sandbox.manager.v1.VolumeMountAccess
+	35,  // 233: space.sandbox.manager.v1.AttachSandboxVolumeResponse.outcome:type_name -> space.sandbox.manager.v1.AttachSandboxVolumeResponse.Outcome
+	36,  // 234: space.sandbox.manager.v1.AttachSandboxVolumeResponse.reason:type_name -> space.sandbox.manager.v1.AttachSandboxVolumeResponse.Reason
+	37,  // 235: space.sandbox.manager.v1.AttachSandboxVolumeResponse.layer_fault:type_name -> space.sandbox.manager.v1.AttachSandboxVolumeResponse.LayerFault
+	38,  // 236: space.sandbox.manager.v1.SandboxManager.GuestUpdateStatus:input_type -> space.sandbox.manager.v1.GuestUpdateStatusRequest
+	39,  // 237: space.sandbox.manager.v1.SandboxManager.ApplyGuestUpdate:input_type -> space.sandbox.manager.v1.ApplyGuestUpdateRequest
+	40,  // 238: space.sandbox.manager.v1.SandboxManager.RestartGuest:input_type -> space.sandbox.manager.v1.RestartGuestRequest
+	213, // 239: space.sandbox.manager.v1.SandboxManager.GetExecutionCapabilities:input_type -> space.sandbox.manager.v1.GetExecutionCapabilitiesRequest
+	48,  // 240: space.sandbox.manager.v1.SandboxManager.Create:input_type -> space.sandbox.manager.v1.CreateRequest
+	49,  // 241: space.sandbox.manager.v1.SandboxManager.SetGuestConfig:input_type -> space.sandbox.manager.v1.SetGuestConfigRequest
+	220, // 242: space.sandbox.manager.v1.SandboxManager.AttachSandboxVolume:input_type -> space.sandbox.manager.v1.AttachSandboxVolumeRequest
+	53,  // 243: space.sandbox.manager.v1.SandboxManager.Start:input_type -> space.sandbox.manager.v1.StartRequest
+	55,  // 244: space.sandbox.manager.v1.SandboxManager.Stop:input_type -> space.sandbox.manager.v1.StopRequest
+	57,  // 245: space.sandbox.manager.v1.SandboxManager.Kill:input_type -> space.sandbox.manager.v1.KillRequest
+	59,  // 246: space.sandbox.manager.v1.SandboxManager.Delete:input_type -> space.sandbox.manager.v1.DeleteRequest
+	61,  // 247: space.sandbox.manager.v1.SandboxManager.State:input_type -> space.sandbox.manager.v1.StateRequest
+	73,  // 248: space.sandbox.manager.v1.SandboxManager.GetSandboxHealth:input_type -> space.sandbox.manager.v1.GetSandboxHealthRequest
+	63,  // 249: space.sandbox.manager.v1.SandboxManager.GetEnv:input_type -> space.sandbox.manager.v1.GetEnvRequest
+	65,  // 250: space.sandbox.manager.v1.SandboxManager.List:input_type -> space.sandbox.manager.v1.ListRequest
+	66,  // 251: space.sandbox.manager.v1.SandboxManager.ScanCleanupTargets:input_type -> space.sandbox.manager.v1.ScanCleanupTargetsRequest
+	78,  // 252: space.sandbox.manager.v1.SandboxManager.ListBuildReferencingSandboxes:input_type -> space.sandbox.manager.v1.ListBuildReferencingSandboxesRequest
+	80,  // 253: space.sandbox.manager.v1.SandboxManager.GetDiskUsage:input_type -> space.sandbox.manager.v1.GetDiskUsageRequest
+	83,  // 254: space.sandbox.manager.v1.SandboxManager.Pause:input_type -> space.sandbox.manager.v1.PauseRequest
+	85,  // 255: space.sandbox.manager.v1.SandboxManager.Resume:input_type -> space.sandbox.manager.v1.ResumeRequest
+	87,  // 256: space.sandbox.manager.v1.SandboxManager.Wake:input_type -> space.sandbox.manager.v1.WakeRequest
+	91,  // 257: space.sandbox.manager.v1.SandboxManager.CreateSnapshot:input_type -> space.sandbox.manager.v1.CreateSnapshotRequest
+	211, // 258: space.sandbox.manager.v1.SandboxManager.WaitTemplateApps:input_type -> space.sandbox.manager.v1.WaitTemplateAppsRequest
+	98,  // 259: space.sandbox.manager.v1.SandboxManager.CreateTemplateBaseSnapshot:input_type -> space.sandbox.manager.v1.CreateTemplateBaseSnapshotRequest
+	100, // 260: space.sandbox.manager.v1.SandboxManager.Suspend:input_type -> space.sandbox.manager.v1.SuspendRequest
+	186, // 261: space.sandbox.manager.v1.SandboxManager.PrepareTeardownSuspend:input_type -> space.sandbox.manager.v1.PrepareTeardownSuspendRequest
+	104, // 262: space.sandbox.manager.v1.SandboxManager.EnqueueArtifactBackup:input_type -> space.sandbox.manager.v1.EnqueueArtifactBackupRequest
+	106, // 263: space.sandbox.manager.v1.SandboxManager.EvictClusterDeletedSandbox:input_type -> space.sandbox.manager.v1.EvictClusterDeletedSandboxRequest
+	109, // 264: space.sandbox.manager.v1.SandboxManager.UpgradeRuntime:input_type -> space.sandbox.manager.v1.UpgradeRuntimeRequest
+	112, // 265: space.sandbox.manager.v1.SandboxManager.GetRuntimeUpgrade:input_type -> space.sandbox.manager.v1.GetRuntimeUpgradeRequest
+	113, // 266: space.sandbox.manager.v1.SandboxManager.AbandonRuntimeUpgrade:input_type -> space.sandbox.manager.v1.AbandonRuntimeUpgradeRequest
+	116, // 267: space.sandbox.manager.v1.SandboxManager.EnableSnapshots:input_type -> space.sandbox.manager.v1.EnableSnapshotsRequest
+	118, // 268: space.sandbox.manager.v1.SandboxManager.DisableSnapshots:input_type -> space.sandbox.manager.v1.DisableSnapshotsRequest
+	120, // 269: space.sandbox.manager.v1.SandboxManager.ListSnapshots:input_type -> space.sandbox.manager.v1.ListSnapshotsRequest
+	124, // 270: space.sandbox.manager.v1.SandboxManager.DeleteSnapshots:input_type -> space.sandbox.manager.v1.DeleteSnapshotsRequest
+	126, // 271: space.sandbox.manager.v1.SandboxManager.Rollback:input_type -> space.sandbox.manager.v1.RollbackRequest
+	128, // 272: space.sandbox.manager.v1.SandboxManager.Stats:input_type -> space.sandbox.manager.v1.StatsRequest
+	130, // 273: space.sandbox.manager.v1.SandboxManager.Update:input_type -> space.sandbox.manager.v1.UpdateRequest
+	164, // 274: space.sandbox.manager.v1.SandboxManager.SetAutoLifecyclePolicy:input_type -> space.sandbox.manager.v1.SetAutoLifecyclePolicyRequest
+	166, // 275: space.sandbox.manager.v1.SandboxManager.TouchAutoLifecycle:input_type -> space.sandbox.manager.v1.TouchAutoLifecycleRequest
+	190, // 276: space.sandbox.manager.v1.SandboxManager.ListAutoLifecycleDeleteReceipts:input_type -> space.sandbox.manager.v1.ListAutoLifecycleDeleteReceiptsRequest
+	192, // 277: space.sandbox.manager.v1.SandboxManager.AcknowledgeAutoLifecycleDeleteReceipts:input_type -> space.sandbox.manager.v1.AcknowledgeAutoLifecycleDeleteReceiptsRequest
+	195, // 278: space.sandbox.manager.v1.SandboxManager.ListPendingLocalBackups:input_type -> space.sandbox.manager.v1.ListPendingLocalBackupsRequest
+	197, // 279: space.sandbox.manager.v1.SandboxManager.DrainNode:input_type -> space.sandbox.manager.v1.DrainNodeRequest
+	204, // 280: space.sandbox.manager.v1.SandboxManager.PreviewDrainNode:input_type -> space.sandbox.manager.v1.PreviewDrainNodeRequest
+	169, // 281: space.sandbox.manager.v1.SandboxManager.GetNetworkPolicy:input_type -> space.sandbox.manager.v1.GetNetworkPolicyRequest
+	171, // 282: space.sandbox.manager.v1.SandboxManager.SetNetworkPolicy:input_type -> space.sandbox.manager.v1.SetNetworkPolicyRequest
+	173, // 283: space.sandbox.manager.v1.SandboxManager.TemplateNetworkPolicyUpdated:input_type -> space.sandbox.manager.v1.TemplateNetworkPolicyUpdatedRequest
+	175, // 284: space.sandbox.manager.v1.SandboxManager.CycleNetGateway:input_type -> space.sandbox.manager.v1.CycleNetGatewayRequest
+	132, // 285: space.sandbox.manager.v1.SandboxManager.SpacedPingGuest:input_type -> space.sandbox.manager.v1.SpacedPingGuestRequest
+	134, // 286: space.sandbox.manager.v1.SandboxManager.SpacedGetStatus:input_type -> space.sandbox.manager.v1.SpacedGetStatusRequest
+	137, // 287: space.sandbox.manager.v1.SandboxManager.SpacedWaitReady:input_type -> space.sandbox.manager.v1.SpacedWaitReadyRequest
+	139, // 288: space.sandbox.manager.v1.SandboxManager.SpacedStat:input_type -> space.sandbox.manager.v1.SpacedStatRequest
+	140, // 289: space.sandbox.manager.v1.SandboxManager.SpacedList:input_type -> space.sandbox.manager.v1.SpacedListRequest
+	141, // 290: space.sandbox.manager.v1.SandboxManager.SpacedRead:input_type -> space.sandbox.manager.v1.SpacedReadRequest
+	142, // 291: space.sandbox.manager.v1.SandboxManager.SpacedWrite:input_type -> space.sandbox.manager.v1.SpacedWriteRequest
+	143, // 292: space.sandbox.manager.v1.SandboxManager.SpacedWriteBatch:input_type -> space.sandbox.manager.v1.SpacedWriteBatchRequest
+	144, // 293: space.sandbox.manager.v1.SandboxManager.SpacedMkdir:input_type -> space.sandbox.manager.v1.SpacedMkdirRequest
+	145, // 294: space.sandbox.manager.v1.SandboxManager.SpacedRemove:input_type -> space.sandbox.manager.v1.SpacedRemoveRequest
+	146, // 295: space.sandbox.manager.v1.SandboxManager.SpacedRename:input_type -> space.sandbox.manager.v1.SpacedRenameRequest
+	147, // 296: space.sandbox.manager.v1.SandboxManager.SpacedNormalizeWatchRoot:input_type -> space.sandbox.manager.v1.SpacedNormalizeWatchRootRequest
+	148, // 297: space.sandbox.manager.v1.SandboxManager.SpacedWatch:input_type -> space.sandbox.manager.v1.SpacedWatchRequest
+	149, // 298: space.sandbox.manager.v1.SandboxManager.SpacedCreateWatcher:input_type -> space.sandbox.manager.v1.SpacedCreateWatcherRequest
+	150, // 299: space.sandbox.manager.v1.SandboxManager.SpacedGetWatcherEvents:input_type -> space.sandbox.manager.v1.SpacedGetWatcherEventsRequest
+	151, // 300: space.sandbox.manager.v1.SandboxManager.SpacedRemoveWatcher:input_type -> space.sandbox.manager.v1.SpacedRemoveWatcherRequest
+	152, // 301: space.sandbox.manager.v1.SandboxManager.SpacedEnableFileChanges:input_type -> space.sandbox.manager.v1.SpacedEnableFileChangesRequest
+	153, // 302: space.sandbox.manager.v1.SandboxManager.SpacedDisableFileChanges:input_type -> space.sandbox.manager.v1.SpacedDisableFileChangesRequest
+	154, // 303: space.sandbox.manager.v1.SandboxManager.SpacedGetModifiedFiles:input_type -> space.sandbox.manager.v1.SpacedGetModifiedFilesRequest
+	155, // 304: space.sandbox.manager.v1.SandboxManager.SpacedStartProcess:input_type -> space.sandbox.manager.v1.SpacedStartProcessRequest
+	156, // 305: space.sandbox.manager.v1.SandboxManager.SpacedConnectProcess:input_type -> space.sandbox.manager.v1.SpacedConnectProcessRequest
+	157, // 306: space.sandbox.manager.v1.SandboxManager.SpacedListProcesses:input_type -> space.sandbox.manager.v1.SpacedListProcessesRequest
+	159, // 307: space.sandbox.manager.v1.SandboxManager.SpacedSendSignal:input_type -> space.sandbox.manager.v1.SpacedSendSignalRequest
+	160, // 308: space.sandbox.manager.v1.SandboxManager.SpacedSendInput:input_type -> space.sandbox.manager.v1.SpacedSendInputRequest
+	161, // 309: space.sandbox.manager.v1.SandboxManager.SpacedCloseStdin:input_type -> space.sandbox.manager.v1.SpacedCloseStdinRequest
+	162, // 310: space.sandbox.manager.v1.SandboxManager.SpacedResizePty:input_type -> space.sandbox.manager.v1.SpacedResizePtyRequest
+	163, // 311: space.sandbox.manager.v1.SandboxManager.SpacedKillProcess:input_type -> space.sandbox.manager.v1.SpacedKillProcessRequest
+	181, // 312: space.sandbox.manager.v1.SandboxManager.SpacedOpenLoopbackBridge:input_type -> space.sandbox.manager.v1.SpacedOpenLoopbackBridgeRequest
+	182, // 313: space.sandbox.manager.v1.SandboxManager.SpacedCloseLoopbackBridge:input_type -> space.sandbox.manager.v1.SpacedCloseLoopbackBridgeRequest
+	269, // 314: space.sandbox.manager.v1.SandboxManager.ServicePortIngress:input_type -> space.net.gateway.v1.ServicePortIngressFrame
+	177, // 315: space.sandbox.manager.v1.SandboxManager.AdoptPoolSandbox:input_type -> space.sandbox.manager.v1.AdoptPoolSandboxRequest
+	179, // 316: space.sandbox.manager.v1.SandboxManager.CloneFromDonor:input_type -> space.sandbox.manager.v1.CloneFromDonorRequest
+	183, // 317: space.sandbox.manager.v1.SandboxManager.ResolveSandboxMemory:input_type -> space.sandbox.manager.v1.ResolveSandboxMemoryRequest
+	41,  // 318: space.sandbox.manager.v1.SandboxManager.GuestUpdateStatus:output_type -> space.sandbox.manager.v1.GuestUpdateOperation
+	41,  // 319: space.sandbox.manager.v1.SandboxManager.ApplyGuestUpdate:output_type -> space.sandbox.manager.v1.GuestUpdateOperation
+	41,  // 320: space.sandbox.manager.v1.SandboxManager.RestartGuest:output_type -> space.sandbox.manager.v1.GuestUpdateOperation
+	214, // 321: space.sandbox.manager.v1.SandboxManager.GetExecutionCapabilities:output_type -> space.sandbox.manager.v1.GetExecutionCapabilitiesResponse
+	52,  // 322: space.sandbox.manager.v1.SandboxManager.Create:output_type -> space.sandbox.manager.v1.CreateResponse
+	50,  // 323: space.sandbox.manager.v1.SandboxManager.SetGuestConfig:output_type -> space.sandbox.manager.v1.SetGuestConfigResponse
+	223, // 324: space.sandbox.manager.v1.SandboxManager.AttachSandboxVolume:output_type -> space.sandbox.manager.v1.AttachSandboxVolumeResponse
+	54,  // 325: space.sandbox.manager.v1.SandboxManager.Start:output_type -> space.sandbox.manager.v1.StartResponse
+	56,  // 326: space.sandbox.manager.v1.SandboxManager.Stop:output_type -> space.sandbox.manager.v1.StopResponse
+	58,  // 327: space.sandbox.manager.v1.SandboxManager.Kill:output_type -> space.sandbox.manager.v1.KillResponse
+	60,  // 328: space.sandbox.manager.v1.SandboxManager.Delete:output_type -> space.sandbox.manager.v1.DeleteResponse
+	62,  // 329: space.sandbox.manager.v1.SandboxManager.State:output_type -> space.sandbox.manager.v1.StateResponse
+	74,  // 330: space.sandbox.manager.v1.SandboxManager.GetSandboxHealth:output_type -> space.sandbox.manager.v1.GetSandboxHealthResponse
+	64,  // 331: space.sandbox.manager.v1.SandboxManager.GetEnv:output_type -> space.sandbox.manager.v1.GetEnvResponse
+	77,  // 332: space.sandbox.manager.v1.SandboxManager.List:output_type -> space.sandbox.manager.v1.ListResponse
+	68,  // 333: space.sandbox.manager.v1.SandboxManager.ScanCleanupTargets:output_type -> space.sandbox.manager.v1.CleanupTargetBatch
+	79,  // 334: space.sandbox.manager.v1.SandboxManager.ListBuildReferencingSandboxes:output_type -> space.sandbox.manager.v1.ListBuildReferencingSandboxesResponse
+	82,  // 335: space.sandbox.manager.v1.SandboxManager.GetDiskUsage:output_type -> space.sandbox.manager.v1.GetDiskUsageResponse
+	84,  // 336: space.sandbox.manager.v1.SandboxManager.Pause:output_type -> space.sandbox.manager.v1.PauseResponse
+	86,  // 337: space.sandbox.manager.v1.SandboxManager.Resume:output_type -> space.sandbox.manager.v1.ResumeResponse
+	90,  // 338: space.sandbox.manager.v1.SandboxManager.Wake:output_type -> space.sandbox.manager.v1.WakeResponse
+	92,  // 339: space.sandbox.manager.v1.SandboxManager.CreateSnapshot:output_type -> space.sandbox.manager.v1.CreateSnapshotResponse
+	212, // 340: space.sandbox.manager.v1.SandboxManager.WaitTemplateApps:output_type -> space.sandbox.manager.v1.WaitTemplateAppsResponse
+	99,  // 341: space.sandbox.manager.v1.SandboxManager.CreateTemplateBaseSnapshot:output_type -> space.sandbox.manager.v1.CreateTemplateBaseSnapshotResponse
+	102, // 342: space.sandbox.manager.v1.SandboxManager.Suspend:output_type -> space.sandbox.manager.v1.SuspendResponse
+	187, // 343: space.sandbox.manager.v1.SandboxManager.PrepareTeardownSuspend:output_type -> space.sandbox.manager.v1.PrepareTeardownSuspendResponse
+	105, // 344: space.sandbox.manager.v1.SandboxManager.EnqueueArtifactBackup:output_type -> space.sandbox.manager.v1.EnqueueArtifactBackupResponse
+	107, // 345: space.sandbox.manager.v1.SandboxManager.EvictClusterDeletedSandbox:output_type -> space.sandbox.manager.v1.EvictClusterDeletedSandboxResponse
+	111, // 346: space.sandbox.manager.v1.SandboxManager.UpgradeRuntime:output_type -> space.sandbox.manager.v1.UpgradeRuntimeResponse
+	115, // 347: space.sandbox.manager.v1.SandboxManager.GetRuntimeUpgrade:output_type -> space.sandbox.manager.v1.GetRuntimeUpgradeResponse
+	114, // 348: space.sandbox.manager.v1.SandboxManager.AbandonRuntimeUpgrade:output_type -> space.sandbox.manager.v1.AbandonRuntimeUpgradeResponse
+	117, // 349: space.sandbox.manager.v1.SandboxManager.EnableSnapshots:output_type -> space.sandbox.manager.v1.EnableSnapshotsResponse
+	119, // 350: space.sandbox.manager.v1.SandboxManager.DisableSnapshots:output_type -> space.sandbox.manager.v1.DisableSnapshotsResponse
+	121, // 351: space.sandbox.manager.v1.SandboxManager.ListSnapshots:output_type -> space.sandbox.manager.v1.ListSnapshotsResponse
+	125, // 352: space.sandbox.manager.v1.SandboxManager.DeleteSnapshots:output_type -> space.sandbox.manager.v1.DeleteSnapshotsResponse
+	127, // 353: space.sandbox.manager.v1.SandboxManager.Rollback:output_type -> space.sandbox.manager.v1.RollbackResponse
+	129, // 354: space.sandbox.manager.v1.SandboxManager.Stats:output_type -> space.sandbox.manager.v1.StatsResponse
+	131, // 355: space.sandbox.manager.v1.SandboxManager.Update:output_type -> space.sandbox.manager.v1.UpdateResponse
+	165, // 356: space.sandbox.manager.v1.SandboxManager.SetAutoLifecyclePolicy:output_type -> space.sandbox.manager.v1.SetAutoLifecyclePolicyResponse
+	168, // 357: space.sandbox.manager.v1.SandboxManager.TouchAutoLifecycle:output_type -> space.sandbox.manager.v1.TouchAutoLifecycleResponse
+	191, // 358: space.sandbox.manager.v1.SandboxManager.ListAutoLifecycleDeleteReceipts:output_type -> space.sandbox.manager.v1.ListAutoLifecycleDeleteReceiptsResponse
+	193, // 359: space.sandbox.manager.v1.SandboxManager.AcknowledgeAutoLifecycleDeleteReceipts:output_type -> space.sandbox.manager.v1.AcknowledgeAutoLifecycleDeleteReceiptsResponse
+	196, // 360: space.sandbox.manager.v1.SandboxManager.ListPendingLocalBackups:output_type -> space.sandbox.manager.v1.ListPendingLocalBackupsResponse
+	198, // 361: space.sandbox.manager.v1.SandboxManager.DrainNode:output_type -> space.sandbox.manager.v1.DrainNodeResponse
+	205, // 362: space.sandbox.manager.v1.SandboxManager.PreviewDrainNode:output_type -> space.sandbox.manager.v1.PreviewDrainNodeResponse
+	170, // 363: space.sandbox.manager.v1.SandboxManager.GetNetworkPolicy:output_type -> space.sandbox.manager.v1.GetNetworkPolicyResponse
+	172, // 364: space.sandbox.manager.v1.SandboxManager.SetNetworkPolicy:output_type -> space.sandbox.manager.v1.SetNetworkPolicyResponse
+	174, // 365: space.sandbox.manager.v1.SandboxManager.TemplateNetworkPolicyUpdated:output_type -> space.sandbox.manager.v1.TemplateNetworkPolicyUpdatedResponse
+	176, // 366: space.sandbox.manager.v1.SandboxManager.CycleNetGateway:output_type -> space.sandbox.manager.v1.CycleNetGatewayResponse
+	133, // 367: space.sandbox.manager.v1.SandboxManager.SpacedPingGuest:output_type -> space.sandbox.manager.v1.SpacedPingGuestResponse
+	135, // 368: space.sandbox.manager.v1.SandboxManager.SpacedGetStatus:output_type -> space.sandbox.manager.v1.SpacedGetStatusResponse
+	138, // 369: space.sandbox.manager.v1.SandboxManager.SpacedWaitReady:output_type -> space.sandbox.manager.v1.SpacedWaitReadyResponse
+	270, // 370: space.sandbox.manager.v1.SandboxManager.SpacedStat:output_type -> space.spaced.operations.v1.StatResponse
+	271, // 371: space.sandbox.manager.v1.SandboxManager.SpacedList:output_type -> space.spaced.operations.v1.FileInfo
+	272, // 372: space.sandbox.manager.v1.SandboxManager.SpacedRead:output_type -> space.spaced.operations.v1.FileChunk
+	273, // 373: space.sandbox.manager.v1.SandboxManager.SpacedWrite:output_type -> space.spaced.operations.v1.WriteResponse
+	274, // 374: space.sandbox.manager.v1.SandboxManager.SpacedWriteBatch:output_type -> space.spaced.operations.v1.WriteBatchResponse
+	275, // 375: space.sandbox.manager.v1.SandboxManager.SpacedMkdir:output_type -> space.spaced.operations.v1.MkdirResponse
+	276, // 376: space.sandbox.manager.v1.SandboxManager.SpacedRemove:output_type -> space.spaced.operations.v1.RemoveResponse
+	277, // 377: space.sandbox.manager.v1.SandboxManager.SpacedRename:output_type -> space.spaced.operations.v1.RenameResponse
+	278, // 378: space.sandbox.manager.v1.SandboxManager.SpacedNormalizeWatchRoot:output_type -> space.spaced.operations.v1.NormalizeWatchRootResponse
+	279, // 379: space.sandbox.manager.v1.SandboxManager.SpacedWatch:output_type -> space.spaced.operations.v1.FileEvent
+	280, // 380: space.sandbox.manager.v1.SandboxManager.SpacedCreateWatcher:output_type -> space.spaced.operations.v1.CreateWatcherResponse
+	281, // 381: space.sandbox.manager.v1.SandboxManager.SpacedGetWatcherEvents:output_type -> space.spaced.operations.v1.GetWatcherEventsResponse
+	282, // 382: space.sandbox.manager.v1.SandboxManager.SpacedRemoveWatcher:output_type -> space.spaced.operations.v1.RemoveWatcherResponse
+	283, // 383: space.sandbox.manager.v1.SandboxManager.SpacedEnableFileChanges:output_type -> space.spaced.operations.v1.EnableFileChangesResponse
+	284, // 384: space.sandbox.manager.v1.SandboxManager.SpacedDisableFileChanges:output_type -> space.spaced.operations.v1.DisableFileChangesResponse
+	285, // 385: space.sandbox.manager.v1.SandboxManager.SpacedGetModifiedFiles:output_type -> space.spaced.operations.v1.GetModifiedFilesResponse
+	286, // 386: space.sandbox.manager.v1.SandboxManager.SpacedStartProcess:output_type -> space.spaced.operations.v1.ProcessEvent
+	286, // 387: space.sandbox.manager.v1.SandboxManager.SpacedConnectProcess:output_type -> space.spaced.operations.v1.ProcessEvent
+	158, // 388: space.sandbox.manager.v1.SandboxManager.SpacedListProcesses:output_type -> space.sandbox.manager.v1.SpacedListProcessesResponse
+	287, // 389: space.sandbox.manager.v1.SandboxManager.SpacedSendSignal:output_type -> space.spaced.operations.v1.SendSignalResponse
+	288, // 390: space.sandbox.manager.v1.SandboxManager.SpacedSendInput:output_type -> space.spaced.operations.v1.SendInputResponse
+	289, // 391: space.sandbox.manager.v1.SandboxManager.SpacedCloseStdin:output_type -> space.spaced.operations.v1.CloseStdinResponse
+	290, // 392: space.sandbox.manager.v1.SandboxManager.SpacedResizePty:output_type -> space.spaced.operations.v1.ResizePtyResponse
+	291, // 393: space.sandbox.manager.v1.SandboxManager.SpacedKillProcess:output_type -> space.spaced.operations.v1.KillResponse
+	292, // 394: space.sandbox.manager.v1.SandboxManager.SpacedOpenLoopbackBridge:output_type -> space.spaced.operations.v1.OpenLoopbackBridgeResponse
+	293, // 395: space.sandbox.manager.v1.SandboxManager.SpacedCloseLoopbackBridge:output_type -> space.spaced.operations.v1.CloseLoopbackBridgeResponse
+	269, // 396: space.sandbox.manager.v1.SandboxManager.ServicePortIngress:output_type -> space.net.gateway.v1.ServicePortIngressFrame
+	178, // 397: space.sandbox.manager.v1.SandboxManager.AdoptPoolSandbox:output_type -> space.sandbox.manager.v1.AdoptPoolSandboxResponse
+	180, // 398: space.sandbox.manager.v1.SandboxManager.CloneFromDonor:output_type -> space.sandbox.manager.v1.CloneFromDonorResponse
+	184, // 399: space.sandbox.manager.v1.SandboxManager.ResolveSandboxMemory:output_type -> space.sandbox.manager.v1.ResolveSandboxMemoryResponse
+	318, // [318:400] is the sub-list for method output_type
+	236, // [236:318] is the sub-list for method input_type
+	236, // [236:236] is the sub-list for extension type_name
+	236, // [236:236] is the sub-list for extension extendee
+	0,   // [0:236] is the sub-list for field type_name
 }
 
 func init() { file_sandbox_manager_v1_manager_proto_init() }
@@ -16618,6 +17911,8 @@ func file_sandbox_manager_v1_manager_proto_init() {
 	file_sandbox_manager_v1_manager_proto_msgTypes[15].OneofWrappers = []any{}
 	file_sandbox_manager_v1_manager_proto_msgTypes[16].OneofWrappers = []any{}
 	file_sandbox_manager_v1_manager_proto_msgTypes[17].OneofWrappers = []any{}
+	file_sandbox_manager_v1_manager_proto_msgTypes[18].OneofWrappers = []any{}
+	file_sandbox_manager_v1_manager_proto_msgTypes[20].OneofWrappers = []any{}
 	file_sandbox_manager_v1_manager_proto_msgTypes[21].OneofWrappers = []any{}
 	file_sandbox_manager_v1_manager_proto_msgTypes[29].OneofWrappers = []any{}
 	file_sandbox_manager_v1_manager_proto_msgTypes[31].OneofWrappers = []any{}
@@ -16680,13 +17975,16 @@ func file_sandbox_manager_v1_manager_proto_init() {
 	file_sandbox_manager_v1_manager_proto_msgTypes[171].OneofWrappers = []any{}
 	file_sandbox_manager_v1_manager_proto_msgTypes[172].OneofWrappers = []any{}
 	file_sandbox_manager_v1_manager_proto_msgTypes[179].OneofWrappers = []any{}
+	file_sandbox_manager_v1_manager_proto_msgTypes[182].OneofWrappers = []any{}
+	file_sandbox_manager_v1_manager_proto_msgTypes[184].OneofWrappers = []any{}
+	file_sandbox_manager_v1_manager_proto_msgTypes[185].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_sandbox_manager_v1_manager_proto_rawDesc), len(file_sandbox_manager_v1_manager_proto_rawDesc)),
-			NumEnums:      33,
-			NumMessages:   187,
+			NumEnums:      38,
+			NumMessages:   193,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

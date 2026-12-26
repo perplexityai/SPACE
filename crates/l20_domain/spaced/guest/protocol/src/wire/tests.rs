@@ -246,6 +246,7 @@ fn volume_calls_keep_their_wire_form() {
     // A guest in a dormant snapshot decodes what a newer host sends, so the
     // field numbers and the service name cannot move.
     let mount = MountVolumeRequest {
+        vm_run_id: String::new(),
         slot: 1,
         path: "/d".to_string(),
         access: VolumeAccess::Write as i32,
@@ -259,6 +260,7 @@ fn volume_calls_keep_their_wire_form() {
         ]
     );
     let unmount = UnmountVolumeRequest {
+        vm_run_id: String::new(),
         slot: 1,
         path: "/d".to_string(),
     };

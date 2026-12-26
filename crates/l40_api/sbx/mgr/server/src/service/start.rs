@@ -281,6 +281,28 @@ fn interrupted_restore_action(
     }
 }
 
+/// Refuses by name the fields of a start that nothing acts on yet.
+pub(super) fn refuse_unbuilt_start_fields(req: &StartRequest) -> Result<(), Status> {
+    // Not handed to the node yet, so a start would report a VM on without them.
+    if !req.expected_volumes.is_empty() {
+        return Err(Status::unimplemented(
+            "Start.expected_volumes is not supported yet",
+        ));
+    }
+    // Nor is the start held until they are mounted.
+    if req.has_volumes == Some(true) {
+        return Err(Status::unimplemented(
+            "Start.has_volumes is not supported yet",
+        ));
+    }
+    if req.minimum_disk_slots.is_some_and(|slots| slots > 0) {
+        return Err(Status::unimplemented(
+            "Start.minimum_disk_slots is not supported yet",
+        ));
+    }
+    Ok(())
+}
+
 impl StartSandboxContext {
     fn preparation_claim(
         &self,
@@ -305,6 +327,7 @@ impl StartSandboxContext {
     }
 
     fn from_request(req: &StartRequest) -> Result<Self, Status> {
+        refuse_unbuilt_start_fields(req)?;
         Self::from_request_on_node(req, &NodeIdentitySource::from_process())
     }
 
@@ -2808,6 +2831,10 @@ impl SandboxManagerService {
         // inside the Firecracker jail root, which launch_sandbox creates.
         let jailer_result = node_client
             .launch_sandbox(LaunchSandboxRequest {
+                first_send_of_vm_run_id: false,
+                activation_attempt_id: String::new(),
+                empty_disk_slots: 0,
+                vm_run_id: String::new(),
                 execution_fence: Some(execution_fence.into()),
                 sandbox_id: id.clone(),
                 uid: sbx_uid,

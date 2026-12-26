@@ -854,6 +854,10 @@ impl NodeManagerService {
         };
 
         Ok(Response::new(InspectSandboxResponse {
+            volumes_held: None,
+            activation_attempt_id: None,
+            vm_run_id: None,
+            volume_slot_count: None,
             execution_fence: self
                 .pool
                 .execution_fence(sandbox_id)

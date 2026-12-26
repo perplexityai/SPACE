@@ -781,7 +781,7 @@ impl SandboxManagerService {
             let fc_create_started_at = std::time::Instant::now();
             self.ensure_teardown_suspend_owner_for_durability(&sandbox.id, durability)?;
             let request = crate::service::snapshot_capture::bind(
-                CaptureVmStateRequest {
+                CaptureVmStateRequest { volume_ids_to_restore: Vec::new(),
                     execution_fence: sandbox.node_execution_fence(),
                     sandbox_id: sandbox.id.clone(),
                     artifacts: crate::service::snapshot_capture::artifacts(),

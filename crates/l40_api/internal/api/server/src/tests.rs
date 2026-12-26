@@ -5824,6 +5824,7 @@ async fn begin_artifact_backup_from_node(
     service
         .begin_artifact_backup(request_from_node(
             BeginArtifactBackupRequest {
+                empty_disk_slots: None,
                 sandbox_id: sandbox_id.to_string(),
                 local_artifact_id: local_artifact_id.to_string(),
                 artifact_kind: artifact_kind as i32,
@@ -5860,6 +5861,7 @@ async fn begin_artifact_backup_with_storage_uri(
     service
         .begin_artifact_backup(request_from_node(
             BeginArtifactBackupRequest {
+                empty_disk_slots: None,
                 sandbox_id: input.sandbox_id.to_string(),
                 local_artifact_id: input.local_artifact_id.to_string(),
                 artifact_kind: input.artifact_kind as i32,
@@ -6813,6 +6815,7 @@ async fn begin_artifact_backup_rejects_missing_execution_metadata() -> TestResul
     let err = fixture
         .service
         .begin_artifact_backup(Request::new(BeginArtifactBackupRequest {
+            empty_disk_slots: None,
             sandbox_id: sandbox_id.to_string(),
             local_artifact_id: local_artifact_id.to_string(),
             artifact_kind: pplx_space_sbx_mgr_client::proto::ArtifactKind::Disk as i32,
@@ -6851,6 +6854,7 @@ async fn begin_artifact_backup_persists_capture_host_cpu() -> TestResult {
                       capture_host_cpu: Option<&str>| {
         fixture.service.begin_artifact_backup(request_from_node(
             BeginArtifactBackupRequest {
+                empty_disk_slots: None,
                 sandbox_id: sandbox_id.to_string(),
                 local_artifact_id: LocalArtifactId::new().to_string(),
                 artifact_kind: artifact_kind as i32,
@@ -9413,5 +9417,168 @@ async fn node_template_and_policy_reads_follow_placement() -> TestResult {
         "retiring sandbox host: desired templates"
     );
     assert_eq!(active.sandboxes, vec![sandbox_id.to_string()]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_save_report_that_names_where_a_new_layer_lives_is_refused_by_name() -> TestResult {
+    let Some(fixture) = cluster_fixture().await? else {
+        return Ok(());
+    };
+    for (bucket, key, code) in [
+        ("", "", tonic::Code::Unimplemented),
+        ("bucket", "", tonic::Code::InvalidArgument),
+        ("", "key", tonic::Code::InvalidArgument),
+    ] {
+        let mut report = pplx_space_node_api_client::proto::VolumesSavedReport::default();
+        report.volumes.push(Default::default());
+        report.volumes[0].new_layers.push(Default::default());
+        report.volumes[0].new_layers[0].s3_bucket = bucket.into();
+        report.volumes[0].new_layers[0].s3_key = key.into();
+
+        let status = fixture
+            .service
+            .report_volumes_saved(Request::new(report))
+            .await
+            .unwrap_err();
+
+        assert_eq!(status.code(), code, "{bucket:?} {key:?}: {status}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_backup_that_names_empty_disk_slots_is_refused_by_name() -> TestResult {
+    let Some(fixture) = cluster_fixture().await? else {
+        return Ok(());
+    };
+    let sandbox_id = seed_sandbox(&fixture.db.pool).await?;
+    let backup_attempt_id = SnapshotId::from_uuid(Uuid::now_v7());
+
+    let status = fixture
+        .service
+        .begin_artifact_backup(request_from_node(
+            BeginArtifactBackupRequest {
+                sandbox_id: sandbox_id.to_string(),
+                local_artifact_id: LocalArtifactId::new().to_string(),
+                artifact_kind: pplx_space_sbx_mgr_client::proto::ArtifactKind::Full as i32,
+                backup_attempt_id: backup_attempt_id.to_string(),
+                storage_uri: test_storage_uri(sandbox_id, backup_attempt_id),
+                artifact_origin: pplx_space_sbx_mgr_client::proto::ArtifactOrigin::Suspend as i32,
+                execution: Some(test_snapshot_execution()),
+                empty_disk_slots: Some(1),
+                ..Default::default()
+            },
+            TEST_WORKER_IP,
+        ))
+        .await
+        .unwrap_err();
+
+    assert_eq!(status.code(), tonic::Code::Unimplemented, "{status}");
+    assert!(status.message().contains("empty_disk_slots"), "{status}");
+    Ok(())
+}
+
+/// Zero empty disk slots is a backup with none, so it is begun like one that
+/// names none. Any other count is refused before a row is written.
+#[tokio::test]
+async fn a_backup_with_zero_empty_disk_slots_is_begun_like_one_that_names_none() -> TestResult {
+    let Some(fixture) = cluster_fixture().await? else {
+        return Ok(());
+    };
+    let sandbox_id = seed_sandbox(&fixture.db.pool).await?;
+    let backup_attempt_id = SnapshotId::from_uuid(Uuid::now_v7());
+    let named = BeginArtifactBackupRequest {
+        sandbox_id: sandbox_id.to_string(),
+        local_artifact_id: LocalArtifactId::new().to_string(),
+        artifact_kind: pplx_space_sbx_mgr_client::proto::ArtifactKind::Full as i32,
+        backup_attempt_id: backup_attempt_id.to_string(),
+        storage_uri: test_storage_uri(sandbox_id, backup_attempt_id),
+        artifact_origin: pplx_space_sbx_mgr_client::proto::ArtifactOrigin::Suspend as i32,
+        execution: Some(test_snapshot_execution()),
+        ..Default::default()
+    };
+    let begin = |empty_disk_slots| {
+        let request = BeginArtifactBackupRequest {
+            empty_disk_slots,
+            ..named.clone()
+        };
+        fixture
+            .service
+            .begin_artifact_backup(request_from_node(request, TEST_WORKER_IP))
+    };
+    let rows = || {
+        sqlx::query_scalar::<_, i64>(sql!("SELECT COUNT(*) FROM snapshots WHERE id = $1"))
+            .bind(backup_attempt_id)
+            .fetch_one(&fixture.db.pool)
+    };
+
+    let status = begin(Some(1)).await.unwrap_err();
+    assert_eq!(status.code(), tonic::Code::Unimplemented, "{status}");
+    assert_eq!(rows().await?, 0);
+
+    let unsaid = begin(None).await?.into_inner();
+    let zero = begin(Some(0)).await?.into_inner();
+    assert_eq!(zero, unsaid);
+    assert_eq!(rows().await?, 1);
+    Ok(())
+}
+
+/// The volume and layer reports of a node are not built. Behind the real auth
+/// layer an admitted caller is told so by name, and any other caller is turned
+/// away before the handler.
+#[cfg(feature = "kubernetes")]
+#[tokio::test]
+async fn unbuilt_volume_reports_of_a_node_are_refused_by_name_behind_auth() -> TestResult {
+    use pplx_space_node_api_client::proto as node_api;
+    use pplx_space_rpc_auth::test_support::{projected_token, service_account_status};
+
+    let fixture = cluster_fixture().await?.expect("Postgres required");
+    let mut harness = serve_reviewed(fixture.service, "workers", None, None, |_| {
+        service_account_status("space-cluster-api", "system:serviceaccount:space:intruder")
+    })
+    .await?;
+    let client = &mut harness.client;
+    let unlisted = projected_token("unlisted");
+
+    macro_rules! refused {
+        ($($method:ident $request:ident)*) => {$({
+            for (token, expected) in [
+                (Some(REVIEWED_STATIC_TOKEN), Code::Unimplemented),
+                (Some(unlisted.as_str()), Code::PermissionDenied),
+                (None, Code::Unauthenticated),
+            ] {
+                let mut request = Request::new(node_api::$request::default());
+                if let Some(token) = token {
+                    request
+                        .metadata_mut()
+                        .insert("authorization", format!("Bearer {token}").parse()?);
+                }
+                let status = client
+                    .$method(request)
+                    .await
+                    .map(|_| ())
+                    .expect_err(stringify!($method));
+                assert_eq!(status.code(), expected, "{}: {status}", stringify!($method));
+                if expected == Code::Unimplemented {
+                    assert_eq!(
+                        status.message(),
+                        concat!(stringify!($method), " is not implemented yet")
+                    );
+                }
+            }
+        })*};
+    }
+    refused!(
+        report_saved_state_ended SavedStateEndedReport
+        check_before_seal CheckBeforeSealRequest
+        attach_sandbox_volumes_for_start AttachSandboxVolumesForStartRequest
+        report_volume_mounts ReportVolumeMountsRequest
+        may_use_merged_layer MayUseMergedLayerRequest
+        register_merged_layer RegisterMergedLayerRequest
+        clear_merged_layer ClearMergedLayerRequest
+        report_layer_backed_up LayerBackedUpReport
+        list_layers_to_back_up ListLayersToBackUpRequest
+    );
     Ok(())
 }

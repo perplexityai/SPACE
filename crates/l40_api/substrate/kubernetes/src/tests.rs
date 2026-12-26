@@ -17810,9 +17810,8 @@ mod kubernetes_tests {
             Some(14_400)
         );
         for bad in ["0", "-1", "abc", "14.5"] {
-            let err =
-                parse_optional_positive_i64("SPACE_GPU_ACTIVE_DEADLINE_SECONDS", Some(bad))
-                    .unwrap_err();
+            let err = parse_optional_positive_i64("SPACE_GPU_ACTIVE_DEADLINE_SECONDS", Some(bad))
+                .unwrap_err();
             assert!(
                 matches!(
                     err,

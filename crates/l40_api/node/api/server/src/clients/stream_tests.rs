@@ -25,15 +25,45 @@ async fn volume_calls_answer_unsupported_and_prove_nothing() {
         sandbox_id: "sbx-1".into(),
         volume_id: "00000000-0000-4000-8000-000000000001".into(),
         slot: 0,
-        path: "/data".into(),
-        access: crate::proto::VolumeAccess::Write.into(),
-        subpath: None,
-        filesystem_uuid: "11111111-2222-4333-8444-555555555555".into(),
+        filesystem_uuid: String::new(),
+        attachment_id: "55555555-0000-4000-8000-000000000001".into(),
+        fencing_token: 7,
+        activation_attempt_id: "66666666-0000-4000-8000-000000000001".into(),
+        layers: Vec::new(),
+        size_limit_mib: 1024,
+        owner_uid: None,
+        owner_gid: None,
+        first_file: true,
+        vm_run_id: "88888888-0000-4000-8000-000000000001".into(),
+        mounts: vec![crate::proto::AttachMount {
+            mount_id: "77777777-0000-4000-8000-000000000001".into(),
+            path: "/data".into(),
+            access: crate::proto::VolumeAccess::Write.into(),
+            subpath: None,
+        }],
+        ..Default::default()
     };
-    let trailing_slash = crate::proto::AttachVolumeRequest {
-        path: "/data/".into(),
-        ..named.clone()
-    };
+    let mut new_file = named.clone();
+    new_file.write_start = 1;
+    let mut go_on = named.clone();
+    go_on.go_on_from_attachment_id = vec!["55555555-0000-4000-8000-000000000002".into()];
+    let mut discard = named.clone();
+    discard.discard_unsaved_writes = true;
+    for (unread, field) in [
+        (new_file, "write_start"),
+        (go_on, "go_on_from_attachment_id"),
+        (discard, "discard_unsaved_writes"),
+    ] {
+        let refused = worker.attach_volume(Request::new(unread)).await;
+        let refused = refused.unwrap_err();
+        assert_eq!(refused.code(), tonic::Code::Unimplemented);
+        assert_eq!(
+            refused.message(),
+            format!("AttachVolume.{field} is not read yet")
+        );
+    }
+    let mut trailing_slash = named.clone();
+    trailing_slash.mounts[0].path = "/data/".into();
     for malformed in [Default::default(), trailing_slash] {
         let refused = worker.attach_volume(Request::new(malformed)).await;
         assert_eq!(refused.unwrap_err().code(), tonic::Code::InvalidArgument);
@@ -56,6 +86,11 @@ async fn volume_calls_answer_unsupported_and_prove_nothing() {
             sandbox_id: "sbx-1".into(),
             volume_id: "00000000-0000-4000-8000-000000000001".into(),
             attach_operation_id: "op-1".into(),
+            attachment_id: "55555555-0000-4000-8000-000000000001".into(),
+            mount_ids: Vec::new(),
+            all_mounts: true,
+            vm_run_id: "88888888-0000-4000-8000-000000000001".into(),
+            activation_attempt_id: "66666666-0000-4000-8000-000000000001".into(),
         }))
         .await;
     let detach = detach.unwrap().into_inner();

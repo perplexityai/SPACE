@@ -1531,3 +1531,453 @@ async fn unread_streamed_reads_do_not_hold_up_unary_calls() {
         .expect("a unary call waited behind unread streamed reads")
         .unwrap();
 }
+
+#[tokio::test]
+async fn a_read_of_held_volumes_is_refused_until_it_is_built() {
+    let service =
+        service_with_limiter(UdsPerSandboxLimiter::for_tests_with_reserved(1, 1, 8)).await;
+
+    let status = service
+        .get_sandbox_volumes_held(Request::new(Default::default()))
+        .await
+        .unwrap_err();
+
+    assert_eq!(status.code(), tonic::Code::Unimplemented);
+}
+
+/// A node-manager that keeps each call it gets and answers `code`.
+async fn recording_node_manager(
+    code: tonic::Code,
+    message: &'static str,
+) -> (
+    WorkerApiService,
+    FakeNodeManager,
+    Arc<std::sync::Mutex<Vec<(String, bytes::Bytes)>>>,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("node-manager.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let clients = node_manager_clients(&socket).await;
+    let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let kept = calls.clone();
+    let backend = axum::Router::new().fallback(move |uri: http::Uri, body: bytes::Bytes| {
+        kept.lock().unwrap().push((uri.path().to_string(), body));
+        async move {
+            http::Response::builder()
+                .header("content-type", "application/grpc")
+                .header("grpc-status", (code as i32).to_string())
+                .header("grpc-message", message)
+                .body(axum::body::Body::empty())
+                .unwrap()
+        }
+    });
+    let server = tokio::spawn(async move { axum::serve(listener, backend).await.unwrap() });
+    (
+        service_with_clients(clients),
+        FakeNodeManager { _dir: dir, server },
+        calls,
+    )
+}
+
+fn manager_attach_request() -> pplx_space_sbx_mgr_client::proto::AttachSandboxVolumeRequest {
+    pplx_space_sbx_mgr_client::proto::AttachSandboxVolumeRequest {
+        sandbox_id: "sbx".into(),
+        attachment_id: "attachment".into(),
+        fencing_token: 7,
+        first_send_of_attachment: true,
+        ..Default::default()
+    }
+}
+
+/// An attach says whether it is the first send of its attachment, so no layer
+/// may send it a second time, whatever the first one ran into.
+#[tokio::test]
+async fn an_attach_through_the_client_reaches_the_sandbox_manager_once_and_unchanged() {
+    use prost::Message as _;
+    let tokens = tempfile::tempdir().unwrap();
+    let token = tokens.path().join("node-api.token");
+    std::fs::write(&token, "volume-forward-test-token").unwrap();
+    if !pplx_space_test_env::enter_test_process(&[
+        (
+            "SPACE_INTERNAL_RPC_INSECURE_DEV",
+            Some(std::ffi::OsStr::new("true")),
+        ),
+        ("SPACE_NODE_API_TOKEN_PATH", Some(token.as_os_str())),
+    ]) {
+        return;
+    }
+    // What a restarting backend answers, which other calls retry. The fake
+    // serves the sandbox-manager's calls on the same connection.
+    let (service, _node, calls) = recording_node_manager(
+        tonic::Code::Unavailable,
+        pplx_space_node_mgr_client::SHUTTING_DOWN_MESSAGE,
+    )
+    .await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(
+        tonic::transport::Server::builder()
+            .add_service(crate::proto::worker_api_server::WorkerApiServer::new(
+                service,
+            ))
+            .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
+    );
+    let channel = tonic::transport::Endpoint::from_shared(format!("http://{address}"))
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut client =
+        pplx_space_node_api_client::connected::RuntimeClient::new(channel, address.to_string());
+
+    let status = client
+        .attach_running_sandbox_volume_once(manager_attach_request(), Duration::from_secs(10))
+        .await
+        .unwrap()
+        .unwrap_err();
+
+    assert_eq!(status.code(), tonic::Code::Unavailable, "{status}");
+    let calls = calls.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(
+        calls[0].0,
+        "/space.sandbox.manager.v1.SandboxManager/AttachSandboxVolume"
+    );
+    // Past the five bytes that frame a gRPC message.
+    let sent =
+        pplx_space_sbx_mgr_client::proto::AttachSandboxVolumeRequest::decode(&calls[0].1[5..])
+            .unwrap();
+    assert_eq!(sent, manager_attach_request());
+    server.abort();
+}
+
+#[tokio::test]
+async fn a_node_volume_call_is_passed_on_only_for_the_control_plane() {
+    let (service, _node, calls) = recording_node_manager(tonic::Code::Unimplemented, "").await;
+    let mut unprivileged = Request::new(manager_attach_request());
+    unprivileged
+        .extensions_mut()
+        .insert(pplx_space_rpc_auth::NodeApiAuthenticatedCaller::unprivileged_workload_for_test());
+
+    let denied = service
+        .attach_running_sandbox_volume(unprivileged)
+        .await
+        .unwrap_err();
+
+    assert_eq!(denied.code(), tonic::Code::PermissionDenied, "{denied}");
+    assert!(calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn the_volume_questions_reach_the_node_only_for_the_control_plane() {
+    use pplx_space_node_mgr_client::proto::{
+        ListHeldVolumeFilesRequest, SettleVolumeAttachmentsRequest,
+    };
+    let (service, _node, calls) = recording_node_manager(tonic::Code::Unimplemented, "").await;
+    let unprivileged =
+        pplx_space_rpc_auth::NodeApiAuthenticatedCaller::unprivileged_workload_for_test;
+
+    let mut settle = Request::new(SettleVolumeAttachmentsRequest::default());
+    settle.extensions_mut().insert(unprivileged());
+    let mut list = Request::new(ListHeldVolumeFilesRequest::default());
+    list.extensions_mut().insert(unprivileged());
+    let settle = service.settle_volume_attachments(settle).await.unwrap_err();
+    let list = service.list_held_volume_files(list).await.unwrap_err();
+    assert_eq!(settle.code(), tonic::Code::PermissionDenied, "{settle}");
+    assert_eq!(list.code(), tonic::Code::PermissionDenied, "{list}");
+    assert!(calls.lock().unwrap().is_empty());
+}
+
+macro_rules! each_node_volume_call {
+    ($run:ident) => {
+        $run!(attach_running_sandbox_volume, attach_running_sandbox_volume_once, "AttachSandboxVolume",
+            pplx_space_sbx_mgr_client, "space.sandbox.manager.v1.SandboxManager",
+            AttachSandboxVolumeRequest, { sandbox_id: "sbx".into(), fencing_token: 7 });
+        $run!(settle_volume_attachments, settle_volume_attachments_once, "SettleVolumeAttachments",
+            pplx_space_node_mgr_client, "space.node.v1.NodeManager",
+            SettleVolumeAttachmentsRequest, { sandbox_id: "sbx".into(), vm_run_id: "run".into() });
+        $run!(list_held_volume_files, list_held_volume_files_once, "ListHeldVolumeFiles",
+            pplx_space_node_mgr_client, "space.node.v1.NodeManager",
+            ListHeldVolumeFilesRequest, { });
+        $run!(release_volume, release_volume_once, "ReleaseVolume",
+            pplx_space_node_mgr_client, "space.node.v1.NodeManager",
+            ReleaseVolumeRequest, { volume_id: "vol".into(), delete_token: 9 });
+        $run!(test_sandbox_save, test_sandbox_save_once, "TestSandboxSave",
+            pplx_space_node_mgr_client, "space.node.v1.NodeManager",
+            TestSandboxSaveRequest, { sandbox_id: "sbx".into(), flush: true });
+        $run!(seal_sandbox_volumes, seal_sandbox_volumes_once, "SealSandboxVolumes",
+            pplx_space_node_mgr_client, "space.node.v1.NodeManager",
+            SealSandboxVolumesRequest, { sandbox_id: "sbx".into(), save_id: "save".into() });
+        $run!(sync_sandbox_devices, sync_sandbox_devices_once, "SyncSandboxDevices",
+            pplx_space_node_mgr_client, "space.node.v1.NodeManager",
+            SyncSandboxDevicesRequest, { sandbox_id: "sbx".into() });
+        $run!(get_sandbox_save_rows, get_sandbox_save_rows_once, "GetSandboxSaveRows",
+            pplx_space_node_mgr_client, "space.node.v1.NodeManager",
+            GetSandboxSaveRowsRequest, { sandbox_id: "sbx".into(), wait: true });
+        $run!(record_volume_saved, record_volume_saved_once, "RecordVolumeSaved",
+            pplx_space_node_mgr_client, "space.node.v1.NodeManager",
+            RecordVolumeSavedRequest, { sandbox_id: "sbx".into(), volume_id: "vol".into() });
+        $run!(record_volume_save_refused, record_volume_save_refused_once, "RecordVolumeSaveRefused",
+            pplx_space_node_mgr_client, "space.node.v1.NodeManager",
+            RecordVolumeSaveRefusedRequest, { sandbox_id: "sbx".into(), bar_attachment: true });
+    };
+}
+
+/// Every retryable code, for each forwarded volume call: the backend gets exactly one
+/// call, at its own path, with the request unchanged, and the caller gets the
+/// backend's code.
+#[tokio::test]
+async fn each_volume_call_reaches_the_node_once_and_unchanged() {
+    use prost::Message as _;
+    let tokens = tempfile::tempdir().unwrap();
+    let token = tokens.path().join("node-api.token");
+    std::fs::write(&token, "volume-forward-test-token").unwrap();
+    if !pplx_space_test_env::enter_test_process(&[
+        (
+            "SPACE_INTERNAL_RPC_INSECURE_DEV",
+            Some(std::ffi::OsStr::new("true")),
+        ),
+        ("SPACE_NODE_API_TOKEN_PATH", Some(token.as_os_str())),
+    ]) {
+        return;
+    }
+    for (code, message) in [
+        (
+            tonic::Code::Unavailable,
+            pplx_space_node_mgr_client::SHUTTING_DOWN_MESSAGE,
+        ),
+        (tonic::Code::Unavailable, "connection reset"),
+        (tonic::Code::ResourceExhausted, "busy"),
+        (tonic::Code::Aborted, "aborted"),
+        (tonic::Code::DeadlineExceeded, "late"),
+        (tonic::Code::Unknown, "transport error"),
+        // An old node-manager that has none of the calls.
+        (tonic::Code::Unimplemented, ""),
+    ] {
+        let (service, _node, calls) = recording_node_manager(code, message).await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(crate::proto::worker_api_server::WorkerApiServer::new(
+                    service,
+                ))
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
+        );
+        let channel = tonic::transport::Endpoint::from_shared(format!("http://{address}"))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        let mut client =
+            pplx_space_node_api_client::connected::RuntimeClient::new(channel, address.to_string());
+        let mut sent = 0usize;
+        macro_rules! one {
+            ($method:ident, $once:ident, $rpc:literal, $backend:ident, $path:literal, $request:ident, { $($field:ident : $value:expr),* }) => {{
+                #[allow(clippy::needless_update)]
+                let request = $backend::proto::$request {
+                    $($field: $value,)*
+                    ..Default::default()
+                };
+                let status = client
+                    .$once(request.clone(), Duration::from_secs(10))
+                    .await
+                    .unwrap()
+                    .unwrap_err();
+                assert_eq!(status.code(), code, "{}: {status}", $rpc);
+                sent += 1;
+                let calls = calls.lock().unwrap();
+                assert_eq!(calls.len(), sent, "{} under {code:?}", $rpc);
+                assert_eq!(calls[sent - 1].0, concat!("/", $path, "/", $rpc));
+                let got = $backend::proto::$request::decode(
+                    &calls[sent - 1].1[5..],
+                )
+                .unwrap();
+                assert_eq!(got, request, "{}", $rpc);
+            }};
+        }
+        each_node_volume_call!(one);
+        assert_eq!(sent, 10);
+        server.abort();
+    }
+}
+
+/// None of these calls is passed on for a caller that is not the control
+/// plane, and the denial names the call.
+#[tokio::test]
+async fn each_volume_call_is_denied_by_name_to_another_caller() {
+    let (service, _node, calls) = recording_node_manager(tonic::Code::Unavailable, "").await;
+    let mut denied = 0usize;
+    macro_rules! one {
+        ($method:ident, $once:ident, $rpc:literal, $backend:ident, $path:literal, $request:ident, { $($field:ident : $value:expr),* }) => {{
+            #[allow(clippy::needless_update)]
+            let mut request = Request::new($backend::proto::$request {
+                $($field: $value,)*
+                ..Default::default()
+            });
+            request.extensions_mut().insert(
+                pplx_space_rpc_auth::NodeApiAuthenticatedCaller::unprivileged_workload_for_test(),
+            );
+            let status = service.$method(request).await.unwrap_err();
+            assert_eq!(status.code(), tonic::Code::PermissionDenied, "{status}");
+            // The one call whose WorkerApi name is not the backend's.
+            let called = match $rpc {
+                "AttachSandboxVolume" => "AttachRunningSandboxVolume",
+                same => same,
+            };
+            assert!(status.message().contains(called), "{status}");
+            denied += 1;
+        }};
+    }
+    each_node_volume_call!(one);
+    assert_eq!(denied, 10);
+    assert!(calls.lock().unwrap().is_empty());
+}
+
+/// The bytes of a caller that has none of the new fields.
+#[test]
+fn an_old_callers_attach_is_read_with_the_new_fields_at_their_defaults() {
+    use prost::Message as _;
+    // Field 1, a string of three bytes, and nothing else.
+    let old =
+        pplx_space_node_mgr_client::proto::AttachSandboxVolumeRequest::decode(&b"\x0a\x03sbx"[..])
+            .unwrap();
+    assert_eq!(old.sandbox_id, "sbx");
+    assert_eq!(old.write_start, 0);
+    assert!(old.go_on_from_attachment_id.is_empty());
+    assert!(!old.first_send_of_attachment);
+}
+
+/// node-manager is given five minutes for a volume call, so that it answers
+/// first, and a caller that allows less still ends the call to it sooner.
+#[tokio::test]
+async fn a_volume_call_gives_the_node_five_minutes_unless_the_caller_gives_less() {
+    struct Ended(tokio::sync::mpsc::UnboundedSender<()>);
+    impl Drop for Ended {
+        fn drop(&mut self) {
+            let _ = self.0.send(());
+        }
+    }
+    fn timeout_of(value: &str) -> Duration {
+        let (digits, unit) = value.split_at(value.len() - 1);
+        let digits: u64 = digits.parse().unwrap();
+        match unit {
+            "H" => Duration::from_secs(digits * 3600),
+            "M" => Duration::from_secs(digits * 60),
+            "S" => Duration::from_secs(digits),
+            "m" => Duration::from_millis(digits),
+            "u" => Duration::from_micros(digits),
+            "n" => Duration::from_nanos(digits),
+            unit => panic!("grpc-timeout unit {unit}"),
+        }
+    }
+
+    let tokens = tempfile::tempdir().unwrap();
+    let token = tokens.path().join("node-api.token");
+    std::fs::write(&token, "volume-forward-test-token").unwrap();
+    if !pplx_space_test_env::enter_test_process(&[
+        (
+            "SPACE_INTERNAL_RPC_INSECURE_DEV",
+            Some(std::ffi::OsStr::new("true")),
+        ),
+        ("SPACE_NODE_API_TOKEN_PATH", Some(token.as_os_str())),
+    ]) {
+        return;
+    }
+
+    // A node-manager that never answers, and says what it was given and when
+    // the call to it was dropped.
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("node-manager.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let clients = node_manager_clients(&socket).await;
+    let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let (ended, mut ends) = tokio::sync::mpsc::unbounded_channel();
+    let backend = axum::Router::new().fallback(move |headers: http::HeaderMap| {
+        let given = headers
+            .get("grpc-timeout")
+            .map(|value| value.to_str().unwrap().to_owned());
+        sent.send(given).unwrap();
+        let ended = Ended(ended.clone());
+        async move {
+            let _ended = ended;
+            std::future::pending::<()>().await
+        }
+    });
+    let node_manager = tokio::spawn(async move { axum::serve(listener, backend).await.unwrap() });
+    let _node_manager = FakeNodeManager {
+        _dir: dir,
+        server: node_manager,
+    };
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(
+        tonic::transport::Server::builder()
+            .add_service(crate::proto::worker_api_server::WorkerApiServer::new(
+                service_with_clients(clients),
+            ))
+            .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
+    );
+    let channel = tonic::transport::Endpoint::from_shared(format!("http://{address}"))
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut client =
+        pplx_space_node_api_client::connected::RuntimeClient::new(channel, address.to_string());
+
+    macro_rules! limited {
+        ($once:ident, $request:ty) => {{
+            // A caller with far longer than the limit: node-manager gets the limit.
+            let patient = client.$once(<$request>::default(), Duration::from_secs(3600));
+            let given = tokio::select! {
+                answered = patient => panic!("{} was answered: {answered:?}", stringify!($once)),
+                given = tokio::time::timeout(Duration::from_secs(60), received.recv()) => {
+                    given.expect("no call reached node-manager").unwrap()
+                }
+            };
+            let given = given.expect("node-manager was given no grpc-timeout");
+            assert_eq!(
+                timeout_of(&given),
+                Duration::from_secs(300),
+                "{}: {given}",
+                stringify!($once)
+            );
+            tokio::time::timeout(Duration::from_secs(30), ends.recv())
+                .await
+                .expect("the abandoned call to node-manager did not end");
+
+            // A caller with less: the call to node-manager ends with the caller's.
+            let status = client
+                .$once(<$request>::default(), Duration::from_secs(2))
+                .await
+                .unwrap()
+                .unwrap_err();
+            tokio::time::timeout(Duration::from_secs(60), received.recv())
+                .await
+                .expect("no call reached node-manager")
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(30), ends.recv())
+                .await
+                .expect("the call to node-manager outlived the caller's limit");
+            assert!(
+                matches!(
+                    status.code(),
+                    tonic::Code::Cancelled | tonic::Code::DeadlineExceeded
+                ),
+                "{}: {status}",
+                stringify!($once)
+            );
+        }};
+    }
+    limited!(
+        release_volume_once,
+        pplx_space_node_mgr_client::proto::ReleaseVolumeRequest
+    );
+    limited!(
+        attach_running_sandbox_volume_once,
+        pplx_space_sbx_mgr_client::proto::AttachSandboxVolumeRequest
+    );
+    server.abort();
+}

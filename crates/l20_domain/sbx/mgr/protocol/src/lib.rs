@@ -368,6 +368,9 @@ pub fn direct_restore_start_request(
     suspend_restore_source_node: Option<String>,
 ) -> proto::StartRequest {
     proto::StartRequest {
+        expected_volumes: Vec::new(),
+        has_volumes: None,
+        minimum_disk_slots: None,
         activation_auto_lifecycle: None,
         operation_activation_attempt_id: None,
         restore_artifact_as_new: None,

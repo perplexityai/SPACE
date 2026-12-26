@@ -252,6 +252,8 @@ async fn pool_tick(db: &crate::db::SharedConnection) -> PoolResult<PoolTickOutco
             eprintln!("[pool-manager] cleaning up failed pool sandbox {short}");
             if let Err(error) = sbx_client
                 .stop(pplx_space_sbx_mgr_client::proto::StopRequest {
+                    activation_attempt_id: None,
+                    forced: false,
                     sandbox_id: sbx.sandbox_id.clone(),
                     template_filter: None,
                     blocking: true,
@@ -472,6 +474,8 @@ async fn do_create_from_base(
 
     let create_resp = sbx_client
         .create(pplx_space_sbx_mgr_client::proto::CreateRequest {
+            has_volumes: None,
+            minimum_disk_slots: None,
             expected_policy_ref: String::new(),
             environment: None,
             template: template.to_string(),
@@ -517,6 +521,9 @@ async fn do_create_from_base(
     let result = async {
         sbx_client
             .start(pplx_space_sbx_mgr_client::proto::StartRequest {
+                expected_volumes: Vec::new(),
+                has_volumes: None,
+                minimum_disk_slots: None,
                 activation_auto_lifecycle: None,
                 operation_activation_attempt_id: None,
                 restore_artifact_as_new: None,
@@ -553,6 +560,8 @@ async fn do_create_from_base(
         eprintln!("[pool-manager] cleaning up sandbox {short} after error: {e}");
         if let Err(stop_error) = sbx_client
             .stop(pplx_space_sbx_mgr_client::proto::StopRequest {
+                activation_attempt_id: None,
+                forced: false,
                 sandbox_id: sandbox_id.clone(),
                 template_filter: None,
                 blocking: true,
@@ -633,6 +642,9 @@ async fn do_clone_and_start(
     let result = async {
         sbx_client
             .start(pplx_space_sbx_mgr_client::proto::StartRequest {
+                expected_volumes: Vec::new(),
+                has_volumes: None,
+                minimum_disk_slots: None,
                 activation_auto_lifecycle: None,
                 operation_activation_attempt_id: None,
                 restore_artifact_as_new: None,
@@ -669,6 +681,8 @@ async fn do_clone_and_start(
         eprintln!("[pool-manager] cleaning up cloned sandbox {short} after error: {e}");
         if let Err(stop_error) = sbx_client
             .stop(pplx_space_sbx_mgr_client::proto::StopRequest {
+                activation_attempt_id: None,
+                forced: false,
                 sandbox_id: sandbox_id.clone(),
                 template_filter: None,
                 blocking: true,

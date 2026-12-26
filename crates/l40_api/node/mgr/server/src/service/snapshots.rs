@@ -367,6 +367,13 @@ impl NodeManagerService {
     ) -> Result<Response<PauseSandboxResponse>, Status> {
         self.authorize_peer(&request, "PauseSandbox", ALLOW_NODE_ADMIN_OR_SBXMGR)?;
         let req = request.into_inner();
+        // Not built yet, refused: a caller must not take a pause with this
+        // list as checked.
+        if !req.volume_ids_to_restore.is_empty() {
+            return Err(Status::unimplemented(
+                "PauseSandbox.volume_ids_to_restore is not checked yet",
+            ));
+        }
         let balloon_hint_timeout = req.balloon_hint_timeout_ms.map(balloon_hint_timeout);
         self.set_vm_paused(
             req.sandbox_id,

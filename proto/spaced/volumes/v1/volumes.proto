@@ -29,6 +29,10 @@ message MountVolumeRequest {
   // guest mounts only a device that carries exactly this file system, and
   // never creates one.
   string filesystem_uuid = 5;
+  // The VM the caller means: the random UUID, lower case with hyphens, made by
+  // the sandbox manager at each VM start. Required. Whoever checks it answers another VM with
+  // FAILED_PRECONDITION and the reason volume-wrong-vm, and does nothing.
+  string vm_run_id = 10;
 }
 message MountVolumeResponse {}
 
@@ -37,5 +41,9 @@ message UnmountVolumeRequest {
   // left alone.
   uint32 slot = 1;
   string path = 2;
+  // The VM the caller means: the random UUID, lower case with hyphens, made by
+  // the sandbox manager at each VM start. Required. Whoever checks it answers another VM with
+  // FAILED_PRECONDITION and the reason volume-wrong-vm, and does nothing.
+  string vm_run_id = 6;
 }
 message UnmountVolumeResponse {}

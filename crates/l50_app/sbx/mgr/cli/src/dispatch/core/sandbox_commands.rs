@@ -121,6 +121,8 @@ fn local_create_request(
     auto_lifecycle: Option<AutoLifecyclePolicy>,
 ) -> CreateRequest {
     let mut request = CreateRequest {
+        has_volumes: None,
+        minimum_disk_slots: None,
         expected_policy_ref: String::new(),
         environment: None,
         template: input.template,
@@ -258,6 +260,9 @@ fn local_start_request(
     let cold_boot = checkpoint.as_deref().unwrap_or("").is_empty();
     let memory_declared = memory.is_some() && cold_boot && !from_warm;
     StartRequest {
+        expected_volumes: Vec::new(),
+        has_volumes: None,
+        minimum_disk_slots: None,
         activation_auto_lifecycle: None,
         operation_activation_attempt_id: None,
         restore_artifact_as_new: None,
