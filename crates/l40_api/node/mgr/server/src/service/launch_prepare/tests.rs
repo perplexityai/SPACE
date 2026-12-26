@@ -1350,10 +1350,12 @@ async fn a_confirm_of_start_volumes_is_refused_until_it_is_built() {
     use crate::proto::node_manager_server::NodeManager;
     let service = crate::service::tests::service_tests::service_for_unit_tests().await;
 
-    let status =
-        NodeManager::confirm_start_volumes(&service, tonic::Request::new(Default::default()))
-            .await
-            .unwrap_err();
+    let status = NodeManager::confirm_start_volumes(
+        &service,
+        crate::service::tests::service_tests::root_request(Default::default()),
+    )
+    .await
+    .unwrap_err();
 
     assert_eq!(status.code(), tonic::Code::Unimplemented);
 }
@@ -1363,10 +1365,12 @@ async fn an_attach_of_a_sandbox_volume_is_refused_until_it_is_built() {
     use crate::proto::node_manager_server::NodeManager;
     let service = crate::service::tests::service_tests::service_for_unit_tests().await;
 
-    let status =
-        NodeManager::attach_sandbox_volume(&service, tonic::Request::new(Default::default()))
-            .await
-            .unwrap_err();
+    let status = NodeManager::attach_sandbox_volume(
+        &service,
+        crate::service::tests::service_tests::root_request(Default::default()),
+    )
+    .await
+    .unwrap_err();
 
     assert_eq!(status.code(), tonic::Code::Unimplemented);
 }
