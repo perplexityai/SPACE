@@ -2,7 +2,9 @@
 //! seal wrote, with the records read and checked a piece at a time and no index built. It
 //! is not in the ported source.
 
-use super::helper::{ensure_whole_sectors, mappings_of, try_vec_with_capacity, verify_ht};
+use super::helper::{
+    ensure_trailer_of_header, ensure_whole_sectors, mappings_of, try_vec_with_capacity, verify_ht,
+};
 use super::types::{ALIGNMENT, HEADER_SIZE, MAX_SEALED_INDEX_MAPPINGS};
 use crate::lsmt_file::error::{Context, Result, ensure};
 use crate::lsmt_file::io::virtual_file::VirtualFile;
@@ -50,9 +52,10 @@ impl ListCheck {
 pub(super) async fn check_sealed_layer(file: &Arc<dyn VirtualFile>) -> Result<()> {
     let file_size = file.size().await?;
 
-    verify_ht(file, false, file_size).await?;
+    let header = verify_ht(file, false, file_size).await?;
 
     let trailer = verify_ht(file, true, file_size).await?;
+    ensure_trailer_of_header(&header, &trailer)?;
     ensure_whole_sectors(trailer.virtual_size.get())?;
     let (index_offset, index_size) = (trailer.index_offset.get(), trailer.index_size.get());
 

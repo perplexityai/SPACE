@@ -5,7 +5,7 @@ use std::sync::Arc;
 use sha2::{Digest, Sha256};
 use zerocopy::FromBytes;
 
-use super::helper::{check_version, verify_ht};
+use super::helper::{check_version, ensure_trailer_of_header, verify_ht};
 use super::types::HEADER_SIZE;
 use crate::lsmt_file::error::{FileError, Result, ensure};
 use crate::lsmt_file::io::virtual_file::VirtualFile;
@@ -19,7 +19,7 @@ const CHUNK: u64 = 1 << 20;
 /// file: index, padding and trailer block. The data of the layer is not read.
 ///
 /// Refused: a file whose first block is not a header or whose last block is not the trailer
-/// of a sealed data file, an index offset inside the header or inside the trailer block,
+/// of a sealed data file, a trailer with another id than the header, an index offset inside the header or inside the trailer block,
 /// and a read that gives fewer bytes than were asked for.
 ///
 /// Call it only for a file known to be sealed: after this process got a good answer from
@@ -47,6 +47,7 @@ pub async fn meta_sha256(file: &Arc<dyn VirtualFile>) -> Result<String> {
     hasher.update(header);
 
     let trailer = verify_ht(file, true, size).await?;
+    ensure_trailer_of_header(&fields, &trailer)?;
     let mut offset = trailer.index_offset.get();
     ensure!(
         (HEADER_SIZE..=size - HEADER_SIZE).contains(&offset),

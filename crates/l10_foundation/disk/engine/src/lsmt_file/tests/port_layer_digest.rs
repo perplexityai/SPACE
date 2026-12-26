@@ -157,6 +157,15 @@ async fn meta_sha256_refuses_a_file_that_is_no_layer() {
     );
 
     let trailer_at = bytes.len() - BLOCK;
+    let writes = [(0, 1), (8192, 2)];
+    let other = write_layer(&dir, "other", MIB, &writes, Uuid::from_u128(2), None);
+    let mut mixed = bytes.clone();
+    mixed[trailer_at..].copy_from_slice(&whole(other.as_ref()).await[trailer_at..]);
+    let mixed = file_of(&dir, "mixed", &mixed).await;
+    assert_message(
+        &refused(meta_sha256(&mixed).await),
+        "the trailer has another id than the header",
+    );
     for (name, offset) in [("in-header", BLOCK - 1), ("in-trailer", trailer_at + 1)] {
         let mut wrong = bytes.clone();
         wrong[trailer_at + INDEX_OFFSET_AT..][..8].copy_from_slice(&(offset as u64).to_le_bytes());

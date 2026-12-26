@@ -448,6 +448,7 @@ async fn the_read_back_refuses_what_an_open_refuses() {
         ("trailer magic", block(last, |h| h.magic0 = 0.into())),
         ("trailer type", block(last, HeaderTrailer::set_header)),
         ("trailer version", block(last, |h| h.version = 9)),
+        ("another id in the trailer", block(last, |h| h.uuid[0] ^= 1)),
         ("short trailer", short(last + 100)),
         ("virtual size", block(last, |h| h.virtual_size = 513.into())),
         (
