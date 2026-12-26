@@ -1,5 +1,5 @@
 //! The schema that the `volume_layers_attachments_snapshots` migration and the
-//! two index migrations after it add, tested with their own files.
+//! three index migrations after it add, tested with their own files.
 //!
 //! The statements of a release that does not know the new schema are copied
 //! here as text, so a later change of the store's verbs does not change what
@@ -29,7 +29,7 @@ const UP: &str = include_str!(
 const DOWN: &str = include_str!(
     "../../../../../db/postgres/20261226070500_volume_layers_attachments_snapshots.down.sql"
 );
-const INDEXES: [(&str, &str); 2] = [
+const INDEXES: [(&str, &str); 3] = [
     (
         include_str!(
             "../../../../../db/postgres/20261226070501_volumes_current_layer_id_index.up.sql"
@@ -41,6 +41,14 @@ const INDEXES: [(&str, &str); 2] = [
     (
         include_str!("../../../../../db/postgres/20261226070502_volumes_deleted_at_index.up.sql"),
         include_str!("../../../../../db/postgres/20261226070502_volumes_deleted_at_index.down.sql"),
+    ),
+    (
+        include_str!(
+            "../../../../../db/postgres/20261226070503_volume_snapshots_volume_id_index.up.sql"
+        ),
+        include_str!(
+            "../../../../../db/postgres/20261226070503_volume_snapshots_volume_id_index.down.sql"
+        ),
     ),
 ];
 
@@ -247,7 +255,7 @@ async fn insert_snapshot(
     .map(|_| ())
 }
 
-/// The down of the two indexes and then of the tables, as the migrator undoes
+/// The down of the three indexes and then of the tables, as the migrator undoes
 /// them: newest first.
 async fn down_indexes(pool: &PgPool) -> Result<(), sqlx::Error> {
     for (_, down) in INDEXES.iter().rev() {

@@ -644,6 +644,8 @@ mod in_use_tests;
 #[cfg(test)]
 mod mount_facts_schema_tests;
 #[cfg(test)]
+mod mount_path_tests;
+#[cfg(test)]
 mod owner_schema_tests;
 #[cfg(test)]
 mod read_rules_tests;

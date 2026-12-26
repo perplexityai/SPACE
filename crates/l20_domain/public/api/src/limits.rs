@@ -59,6 +59,10 @@ pub const MAX_SANDBOX_DISK_MIB: u32 = (MAX_SANDBOX_ROOTFS_BYTES / (1024 * 1024))
 /// Largest volume a native create request can ask for (512 GiB).
 pub const MAX_VOLUME_MIB: u64 = 512 * 1024;
 
+/// Maximum UTF-8 byte length of the path of a mount. The volume store and its
+/// table refuse a longer one.
+pub const MAX_VOLUME_MOUNT_PATH_BYTES: usize = 1024;
+
 /// Maximum UTF-8 byte length of the `host_path` of a local mount source.
 pub const MAX_MOUNT_HOST_PATH_BYTES: usize = 4096;
 /// Maximum UTF-8 byte length of the `bucket` of an object store mount source.

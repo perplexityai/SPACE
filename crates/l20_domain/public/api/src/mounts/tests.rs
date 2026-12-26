@@ -181,13 +181,17 @@ fn admit_rejects_parent_dir_segments_without_resolving_them() {
 }
 
 /// Text that is not UTF-8 cannot be a `&str`; the JSON layer refuses it first.
+/// The length limit is of the canonical form, which is what is stored.
 #[test]
 fn admit_rejects_control_characters_and_over_long_paths() {
-    let longest = format!("/{}", "x".repeat(255)).repeat(16);
-    assert_eq!(longest.len(), 4096);
-    admit(&[mount("/data"), mount(&longest)]).unwrap();
+    let longest = format!("/{}", "x".repeat(255)).repeat(4);
+    assert_eq!(longest.len(), 1024);
+    let trailing_slash = format!("{longest}/");
+    admit(&[mount("/data"), mount(&trailing_slash)]).unwrap();
 
-    let too_long = format!("{longest}/");
+    let three = format!("/{}", "x".repeat(255)).repeat(3);
+    let too_long = format!("{three}/{}/y", "x".repeat(254));
+    assert_eq!(too_long.len(), 1025);
     let long_name = format!("/work/{}", "x".repeat(256));
     for path in ["/wo\0rk", "/wo\nrk", "/wo\u{7f}rk", &too_long, &long_name] {
         assert_eq!(rejection(mount(path)), PathInvalid { index: 1 });
