@@ -2092,6 +2092,9 @@ impl LSMTFile {
                 if m.zeroed {
                     m.moffset = NO_PHYSICAL_OFFSET;
                 }
+                // Not in the ported source: the records go out in pieces, so each is
+                // checked here, before the first write.
+                DiskSegmentMapping::from_memory(&m)?;
                 // Not in the ported source: mappings that are adjacent become one record.
                 push_merged(&mut compact_index, m);
             }

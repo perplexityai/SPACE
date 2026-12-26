@@ -422,3 +422,43 @@ async fn a_seal_of_many_records_writes_the_same_file() {
         "21688320 d6ff79e5a67cd1cc5cea92cddafba446d483f8d62ebd900bcc0ad4b15c9e43dd"
     );
 }
+
+/// The size and the digest of a file.
+async fn state(file: &LocalFile) -> (u64, String) {
+    let size = file.size().await.unwrap();
+    let bytes = file
+        .read_at(0, usize::try_from(size).unwrap())
+        .await
+        .unwrap();
+    let digest = Sha256::digest(&bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    (size, digest)
+}
+
+/// The newer of two records at the last offset that a record can have cuts the older one,
+/// and the part that is left starts past that offset. Their data places are apart, so the
+/// join does not take the part back. It comes after more records than one write of the
+/// index holds.
+#[tokio::test]
+async fn a_seal_that_refuses_a_record_writes_nothing() {
+    let last = (1 << 50) - 1;
+    let upper = Upper::created(RwLayout::LogStructured, MIB).await;
+    upper.set_virtual_size((1 << 59) + MIB);
+    let mut records: Vec<_> = (0..70_000)
+        .map(|n| SegmentMapping::new(n * 16, 8, 8, false, 0))
+        .collect();
+    records.push(SegmentMapping::new(last, 2, 8, false, 0));
+    records.push(SegmentMapping::new(last, 1, 16, false, 0));
+    upper.write_records(&records);
+    upper.set_data_len(17 * 512);
+    let file = upper.open(vec![]).await.unwrap();
+    let data = state(&upper.data).await;
+    let index = state(&upper.index).await;
+
+    file.close_seal().await.unwrap_err();
+
+    assert_eq!(state(&upper.data).await, data, "the data file");
+    assert_eq!(state(&upper.index).await, index, "the index file");
+}
