@@ -20,6 +20,8 @@ use crate::lsmt_file::error::{Context, FileError, Result, bail, ensure};
 use crate::lsmt_file::helper::check_version;
 use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
+use futures_util::FutureExt;
+use futures_util::stream::{FuturesOrdered, StreamExt};
 use std::cmp::min;
 use std::collections::{BTreeMap, BTreeSet};
 use std::mem::size_of;
@@ -35,6 +37,7 @@ use crate::lsmt_file::io::vfile_io::{
     DirectRead, DirectWrite, FileReader, FileWriter, read_exact, write_exact, write_exact_bytes,
 };
 use crate::lsmt_file::io::virtual_file::VirtualFile;
+use crate::lsmt_file::read_back::check_sealed_layer;
 use crate::lsmt_file::readonly::LSMTReadOnlyFile;
 use crate::lsmt_file::types::MAX_SEALED_INDEX_MAPPINGS;
 use crate::lsmt_index::format::{DiskSegmentMapping, HeaderTrailer, NO_PHYSICAL_OFFSET};
@@ -382,6 +385,9 @@ const SEAL_WINDOW: usize = 4096;
 
 /// The count of records that the seal encodes and writes in one piece: 1 MiB of them.
 const SEAL_PIECE_RECORDS: usize = (1 << 20) / size_of::<DiskSegmentMapping>();
+
+/// The most pieces of records that the seal writes at the same time.
+const SEAL_WRITES_IN_FLIGHT: usize = 4;
 
 /// The largest chunk of one preallocation, in bytes.
 const MAX_PREALLOC_CHUNK: u64 = 1 << 30;
@@ -2176,40 +2182,23 @@ impl LSMTFile {
 
         let virtual_size = self.virtual_size.load(Ordering::Acquire);
         let end_blk = virtual_size.div_ceil(ALIGNMENT);
-        // Not in the ported source, which lists every mapping under one lock of the index
-        // and merges after: the list is walked in windows, so that neither the lock nor the
-        // thread is held for the whole walk, and merged while it grows. No write runs, so
-        // the mappings stay as they are. A window ends where a mapping starts, or at a
-        // multiple of 4,294,967,295 sectors, the largest query.
-        let mut compact_index = Vec::new();
-        let mut window = Vec::new();
-        let mut blk = 0;
-        while blk < end_blk {
-            let query_max = u64::from(u32::MAX);
-            let mut end = end_blk.min((blk / query_max + 1) * query_max);
-            {
-                let idx = self.index.read().await;
-                if let Some(next) = idx.upper.offset_after(blk, SEAL_WINDOW) {
-                    end = end.min(next);
+        // Not in the ported source: the records go out while the index is walked, so a
+        // refusal of the index or of a record has to be known before the first write. No
+        // write runs, so the mappings stay as they are. Where their count and the size of
+        // the disk do not rule a refusal out, a first walk looks and writes nothing.
+        let mappings = self.index.read().await.upper.len();
+        if !no_refusal(mappings, end_blk, limit) {
+            let mut walk = SealWalk::new(self, end_blk);
+            let mut count = 0;
+            loop {
+                let records = walk.piece().await?;
+                if records.is_empty() {
+                    break;
                 }
-                let count = u32::try_from(end - blk).unwrap_or(u32::MAX);
-                idx.upper.lookup(Segment::new(blk, count), &mut window);
+                count += records.len();
             }
-            for mut m in window.drain(..) {
-                m.tag = 0;
-                if m.zeroed {
-                    m.moffset = NO_PHYSICAL_OFFSET;
-                }
-                // Not in the ported source: the records go out in pieces, so each is
-                // checked here, before the first write.
-                DiskSegmentMapping::from_memory(&m)?;
-                // Not in the ported source: mappings that are adjacent become one record.
-                push_merged(&mut compact_index, m);
-            }
-            blk = end;
-            tokio::task::yield_now().await;
+            ensure_index_fits(count, limit)?;
         }
-        ensure_index_fits(compact_index.len(), limit)?;
 
         // Append the sealed index right after committed data. For hybrid uppers
         // that may have preallocated beyond committed writes, use the logical
@@ -2245,7 +2234,7 @@ impl LSMTFile {
             &header,
             virtual_size,
             index_offset,
-            &compact_index,
+            SealWalk::new(self, end_blk),
             &mut tracker,
         )
         .await?;
@@ -2255,12 +2244,9 @@ impl LSMTFile {
             self.rw_data_file.truncate(final_size).await?;
         }
 
-        // The read-back makes its own list of the records.
-        drop(compact_index);
-
         // Not in the ported source, which reads nothing back: the answer is `Ok` only
         // for a file that opens as a layer.
-        LSMTReadOnlyFile::open(self.rw_data_file.clone())
+        check_sealed_layer(&self.rw_data_file)
             .await
             .context("the sealed file does not open as a layer")?;
 
@@ -2664,40 +2650,136 @@ impl LSMTFile {
     }
 }
 
-/// Writes the end of a layer file from `index_offset` of `file`: the records of
-/// `mappings`, bytes 0xff to a multiple of 512, zero bytes to a multiple of 4096 and the
-/// trailer block, which is `header` with the given virtual size, the place and the count of
-/// the records and the flags of a sealed data file. Returns the size of the layer file.
+/// The records of the sealed index of an upper, taken from its index in windows of
+/// [`SEAL_WINDOW`] mappings, so that neither the lock nor the thread is held for the whole
+/// walk. A window ends where a mapping starts, or at a multiple of 4,294,967,295 sectors,
+/// the largest query. No write may run while a walk does.
+struct SealWalk {
+    file: LSMTFile,
+    blk: u64,
+    end_blk: u64,
+    window: Vec<SegmentMapping>,
+    /// The records that are not given out yet. A later mapping can still join the last.
+    records: Vec<SegmentMapping>,
+}
+
+impl SealWalk {
+    fn new(file: &LSMTFile, end_blk: u64) -> Self {
+        Self {
+            file: LSMTFile {
+                state: Arc::clone(&file.state),
+            },
+            blk: 0,
+            end_blk,
+            window: Vec::new(),
+            records: Vec::new(),
+        }
+    }
+
+    /// The next records, [`SEAL_PIECE_RECORDS`] of them until the last piece; none at
+    /// the end.
+    async fn piece(&mut self) -> Result<Vec<SegmentMapping>> {
+        while self.blk < self.end_blk && self.records.len() <= SEAL_PIECE_RECORDS {
+            let query_max = u64::from(u32::MAX);
+            let mut end = self.end_blk.min((self.blk / query_max + 1) * query_max);
+            {
+                let idx = self.file.index.read().await;
+                if let Some(next) = idx.upper.offset_after(self.blk, SEAL_WINDOW) {
+                    end = end.min(next);
+                }
+                let count = u32::try_from(end - self.blk).unwrap_or(u32::MAX);
+                idx.upper
+                    .lookup(Segment::new(self.blk, count), &mut self.window);
+            }
+            for mut m in self.window.drain(..) {
+                m.tag = 0;
+                if m.zeroed {
+                    m.moffset = NO_PHYSICAL_OFFSET;
+                }
+                // Not in the ported source: each mapping is checked before it is joined.
+                DiskSegmentMapping::from_memory(&m)?;
+                // Not in the ported source: mappings that are adjacent become one record.
+                push_merged(&mut self.records, m);
+            }
+            self.blk = end;
+            tokio::task::yield_now().await;
+        }
+        let count = self.records.len().min(SEAL_PIECE_RECORDS);
+        Ok(self.records.drain(..count).collect())
+    }
+}
+
+/// Whether the seal of `mappings` mappings, on a disk of `end_blk` sectors, cannot be
+/// refused for its index. A mapping gives at most one record, so the records are at most
+/// `limit`. Each record lies below `end_blk`, so its offset fits its field. Its length
+/// and its physical range are those of a mapping that the index took, or a part or a
+/// join of such, which fit theirs.
+pub(super) fn no_refusal(mappings: usize, end_blk: u64, limit: u64) -> bool {
+    u64::try_from(mappings).is_ok_and(|mappings| mappings <= limit) && end_blk <= 1 << 50
+}
+
+/// Writes the end of a layer file from `index_offset` of `file`: the records of `walk`,
+/// bytes 0xff to a multiple of 512, zero bytes to a multiple of 4096 and the trailer
+/// block, which is `header` with the given virtual size, the place and the count of the
+/// records and the flags of a sealed data file. Returns the size of the layer file.
 /// `tracker` takes each byte that is written. A write that takes fewer bytes than it is
-/// given is an error. There is no sync.
-pub(super) async fn write_layer_tail(
+/// given is an error. There is no sync. At most [`SEAL_WRITES_IN_FLIGHT`] pieces of the
+/// records are written at a time; no byte after them is written before all of them are,
+/// and none of their writes runs when this function returns.
+async fn write_layer_tail(
     file: &Arc<dyn VirtualFile>,
     header: &HeaderTrailer,
     virtual_size: u64,
     index_offset: u64,
-    mappings: &[SegmentMapping],
+    walk: SealWalk,
     tracker: &mut Option<AppendDigestTracker>,
 ) -> Result<u64> {
     // Not in the ported source, which encodes all records and writes them in one call:
     // the records go out in pieces, so that no encode or write is as long as the index.
-    let mut index_bytes = Vec::new();
+    let mut walk = walk;
     let mut records_len = 0u64;
-    for piece in mappings.chunks(SEAL_PIECE_RECORDS) {
-        index_bytes.clear();
-        for m in piece {
-            let dm = DiskSegmentMapping::from_memory(m)?;
-            index_bytes.extend_from_slice(dm.as_bytes());
+    let mut count = 0u64;
+    let mut writes = FuturesOrdered::new();
+    let mut failed = None;
+    while failed.is_none() {
+        let piece = walk
+            .piece()
+            .await
+            .and_then(|records| Ok((records.len(), encode_records(&records)?)));
+        let (records, bytes) = match piece {
+            Ok((0, _)) => break,
+            Ok(piece) => piece,
+            Err(err) => {
+                failed = Some(err);
+                break;
+            }
+        };
+        if writes.len() == SEAL_WRITES_IN_FLIGHT
+            && let Some(written) = writes.next().await
+        {
+            take_write(written, tracker, &mut failed);
+            if failed.is_some() {
+                break;
+            }
         }
-
-        let remainder = index_bytes.len() % ALIGNMENT_USIZE;
-        if remainder != 0 {
-            let pad = ALIGNMENT_USIZE - remainder;
-            index_bytes.extend(vec![0xff; pad]);
+        let offset = index_offset + records_len;
+        records_len += bytes.len() as u64;
+        count += records as u64;
+        writes.push_back(async move {
+            write_whole(file, offset, &bytes).await?;
+            Ok((offset, bytes))
+        });
+        // Starts the write, so that it goes on while the walk makes the next piece.
+        if let Some(Some(written)) = writes.next().now_or_never() {
+            take_write(written, tracker, &mut failed);
         }
-
-        write_whole(file, index_offset + records_len, &index_bytes).await?;
-        LSMTFile::absorb_seal_bytes(tracker, index_offset + records_len, &index_bytes);
-        records_len += index_bytes.len() as u64;
+    }
+    // Every write that has started is waited for, also after one has failed.
+    while let Some(written) = writes.next().await {
+        take_write(written, tracker, &mut failed);
+    }
+    if let Some(err) = failed {
+        return Err(err);
     }
 
     let mut trailer_offset = index_offset + records_len;
@@ -2712,7 +2794,7 @@ pub(super) async fn write_layer_tail(
     let mut trailer = *header;
     trailer.virtual_size = U64::new(virtual_size);
     trailer.index_offset = U64::new(index_offset);
-    trailer.index_size = U64::new(mappings.len() as u64);
+    trailer.index_size = U64::new(count);
 
     trailer.set_sealed();
     trailer.set_data_file();
@@ -2727,6 +2809,36 @@ pub(super) async fn write_layer_tail(
     LSMTFile::absorb_seal_bytes(tracker, trailer_offset, &trailer_buf);
 
     Ok(trailer_offset + 4096)
+}
+
+/// Takes the answer of a write of records, in the order of their places in the file.
+/// `tracker` takes the bytes until a write has failed; `failed` keeps the first error.
+fn take_write(
+    written: Result<(u64, Vec<u8>)>,
+    tracker: &mut Option<AppendDigestTracker>,
+    failed: &mut Option<FileError>,
+) {
+    match written {
+        Ok((offset, bytes)) if failed.is_none() => {
+            LSMTFile::absorb_seal_bytes(tracker, offset, &bytes);
+        }
+        Ok(_) => {}
+        Err(err) => {
+            failed.get_or_insert(err);
+        }
+    }
+}
+
+/// The bytes of a piece of the records, with the bytes 0xff to a multiple of 512, which
+/// only the last piece has.
+fn encode_records(records: &[SegmentMapping]) -> Result<Vec<u8>> {
+    let len = std::mem::size_of_val(records).next_multiple_of(ALIGNMENT_USIZE);
+    let mut bytes = Vec::with_capacity(len);
+    for m in records {
+        bytes.extend_from_slice(DiskSegmentMapping::from_memory(m)?.as_bytes());
+    }
+    bytes.resize(bytes.len().next_multiple_of(ALIGNMENT_USIZE), 0xff);
+    Ok(bytes)
 }
 
 /// Not in the ported source: refuses an index of more than `limit` records.

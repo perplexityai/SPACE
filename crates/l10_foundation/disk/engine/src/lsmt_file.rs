@@ -6,6 +6,7 @@ pub mod error;
 mod helper;
 pub mod io;
 mod layer_digest;
+mod read_back;
 mod readonly;
 mod readwrite;
 mod stack;
