@@ -2599,7 +2599,9 @@ fn rebind_artifact_snapshot_identity(
     rebind_artifact_snapshot_owner(meta.sandbox.as_mut(), target_owner)
 }
 
-fn publish_rebound_sandbox_artifact_metadata(
+/// The record of a disk-only child. It names no empty disk slots: the parent's
+/// are not on its disk, so its cold start takes the count of the node it is on.
+pub(super) fn publish_rebound_sandbox_artifact_metadata(
     meta: &crate::snapshot_upload::SnapshotMeta,
     sandbox_dir: &std::path::Path,
 ) -> Result<(), crate::snapshot_restore::RestoreError> {
@@ -2621,7 +2623,6 @@ fn publish_rebound_sandbox_artifact_metadata(
         })?;
     let cpu_budget = execution.cpu_budget();
     let guest_memory = execution.guest_memory();
-    let empty_disk_slots = execution.empty_disk_slots();
     let execution = execution.into_execution();
     let template = meta.source.template_id.parse().map_err(|error| {
         crate::snapshot_restore::RestoreError::Other(format!(
@@ -2646,8 +2647,7 @@ fn publish_rebound_sandbox_artifact_metadata(
         content_hash,
     )
     .with_cpu_budget(cpu_budget)
-    .with_guest_memory(guest_memory)
-    .with_empty_disk_slots(empty_disk_slots);
+    .with_guest_memory(guest_memory);
     let metadata_path = sandbox_dir.join("metadata.json");
     let bytes = serde_json::to_vec_pretty(&sandbox_metadata).map_err(|error| {
         crate::snapshot_restore::RestoreError::Other(format!(

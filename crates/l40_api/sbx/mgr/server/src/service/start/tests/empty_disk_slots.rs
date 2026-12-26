@@ -460,3 +460,30 @@ async fn an_unreadable_launch_count_refuses_captures_until_the_next_start() {
     assert_eq!(booted_slots(&fixture, &error), 0);
     shut_down(fixture).await;
 }
+
+/// A disk-only fork boots the slot count of the node it starts on, not the
+/// count of its parent.
+#[rstest::rstest]
+#[case::a_parent_with_slots_on_a_node_without(2, 0)]
+#[case::a_parent_without_slots_on_a_node_with(0, 1)]
+#[case::a_parent_with_more_slots_than_the_node_gives(2, 1)]
+#[tokio::test]
+async fn a_disk_only_fork_boots_the_slots_of_its_node(#[case] parent: u8, #[case] setting: u8) {
+    let fixture = fixture(EmptyDiskSlots::new(setting).unwrap());
+    keep_a_disk(&fixture);
+    let (mut meta, _) = crate::service::recovery_cross_node::tests::disk_artifact_meta();
+    meta.sandbox_id = fixture.id.clone();
+    meta.execution = meta
+        .execution
+        .map(|execution| execution.with_empty_disk_slots(EmptyDiskSlots::new(parent).unwrap()));
+    crate::service::recovery_cross_node::publish_rebound_sandbox_artifact_metadata(
+        &meta,
+        &fixture.sandbox_dir,
+    )
+    .unwrap();
+
+    let error = cold_start(&fixture).await;
+
+    assert_eq!(booted_slots(&fixture, &error), setting, "{error:?}");
+    shut_down(fixture).await;
+}
