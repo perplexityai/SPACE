@@ -162,6 +162,8 @@ space_rust_test(
         "//crates/l40_api/sbx/mgr/client:lib",
         "//crates/l40_api/template/mgr/client:lib",  # keep
         "//crates/test_support/test/env:lib",
+        "@crates//:bytes-1.12.1",
+        "@crates//:http-body-util-0.1.5",
         "@crates//:hyper-util-0.1.20",
         "@crates//:prost-0.14.4",  # keep
         "@crates//:prost-types-0.14.4",  # keep

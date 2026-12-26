@@ -793,13 +793,18 @@ async fn a_lost_reply_is_unknown_until_the_same_request_reads_the_record() {
     .await
     .unwrap();
     let mut client = RuntimeClient::new(channel, server.endpoint());
+    // Far above the time of an answer, and below the limits of the channel.
+    let time_left = Duration::from_secs(5);
 
     server
         .state()
         .fail_next_volume_step(Fault::LostAttachReply)
         .await;
     let request = attach_request("op-1", VOLUME_1, 0);
-    let lost = client.attach_volume_once(request.clone()).await.unwrap();
+    let lost = client
+        .attach_volume_once(request.clone(), time_left)
+        .await
+        .unwrap();
     assert_eq!(lost.outcome(), A::AttachOutcomeUnknown);
     assert_eq!(
         lost.failure_reason(),
@@ -809,12 +814,12 @@ async fn a_lost_reply_is_unknown_until_the_same_request_reads_the_record() {
     // The one send did attach; the client did not send a second time.
     assert_eq!(server.state().volume_steps().await, steps(1, 1, 0, 0));
 
-    let read = client.attach_volume_once(request).await.unwrap();
+    let read = client.attach_volume_once(request, time_left).await.unwrap();
     assert_eq!(read.outcome(), A::Attached);
     assert_eq!(server.state().volume_steps().await, steps(1, 1, 0, 0));
 
     let detach = detach_request("op-2", VOLUME_1, "op-1");
-    let reply = client.detach_volume_once(detach).await.unwrap();
+    let reply = client.detach_volume_once(detach, time_left).await.unwrap();
     assert_eq!(reply.outcome(), D::Detached);
     assert!(reply.disconnected());
     assert_eq!(server.state().volume_slots("sbx-a").await, vec![]);

@@ -11,7 +11,8 @@
 //! used up on this host. [`FileDrive::discard`] takes away a drive that
 //! was never attached and leaves its name free. [`FileDrive::lock`] gives
 //! the drive's lock, which is on a file under [`KEPT_DIRECTORY_NAME`] that
-//! stays in both cases.
+//! stays in both cases, and waits for it with no limit;
+//! [`FileDrive::lock_until`] gives up at a deadline.
 //!
 //! The file is on this host only. When the host is lost, the drive's data
 //! is lost with it, and only this host can attach the drive again.

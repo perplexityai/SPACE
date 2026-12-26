@@ -11,8 +11,9 @@
 //! runs them.
 //!
 //! A later migration can add a `CHECK` of `volumes` that reads a column of
-//! this one. The down of that migration runs before this one's, so a test
-//! that runs this down to its end first removes such a `CHECK`.
+//! this one, or an index of `volumes` on one. The down of that migration runs
+//! before this one's, so a test that runs this down to its end first removes
+//! such a `CHECK` and such an index ([`drop_later`]).
 //!
 //! No verb of the store writes the new columns or a slot row yet, so the
 //! tests write them with their own statements.
@@ -117,6 +118,40 @@ async fn delete_slots(pool: &PgPool) -> Result<(), sqlx::Error> {
         .execute(pool)
         .await
         .map(|_| ())
+}
+
+/// Remove what a migration after this one added on its columns: every later
+/// `CHECK` ([`drop_later_checks`]) and every index of `volumes` that has a
+/// column of this migration in its key. A migration that adds such an index
+/// removes it in its own down, which runs before this one's. Without that
+/// order PostgreSQL drops the index with the column and says nothing.
+async fn drop_later(pool: &PgPool) -> Result<(), sqlx::Error> {
+    drop_later_checks(pool).await?;
+    sqlx::query(sql!(
+        "DO $$
+         DECLARE
+             later REGCLASS;
+         BEGIN
+             FOR later IN
+                 SELECT i.indexrelid::REGCLASS
+                   FROM pg_index i
+                  WHERE i.indrelid = 'volumes'::REGCLASS
+                    AND EXISTS (SELECT 1
+                                  FROM pg_attribute a
+                                 WHERE a.attrelid = i.indrelid
+                                   AND a.attnum = ANY (i.indkey::INT2[])
+                                   AND a.attname IN ('node_id', 'filesystem_uuid',
+                                                     'node_asked_at', 'formatted_at',
+                                                     'command_counter'))
+             LOOP
+                 EXECUTE format('DROP INDEX %s', later);
+             END LOOP;
+         END;
+         $$"
+    ))
+    .execute(pool)
+    .await
+    .map(|_| ())
 }
 
 /// A volume that a release without the new columns inserts has no node, no
@@ -330,7 +365,7 @@ async fn the_slot_of_a_volume_and_the_slots_of_a_sandbox_are_read_by_index() -> 
 #[tokio::test]
 async fn the_down_and_the_up_change_only_the_mount_facts_and_the_slots() -> TestResult {
     let db = pg_test_db().await?;
-    drop_later_checks(&db.pool).await?;
+    drop_later(&db.pool).await?;
     let kept = new_volume(&db.pool).await?;
     let with = catalog(&db.pool).await?;
 
@@ -404,7 +439,7 @@ async fn the_down_refuses_while_a_volume_has_a_node_a_file_system_an_operation_o
     const ONE_SLOT: &str = "while 0 volume(s) have a node, a file system or a started operation \
                             and 1 slot(s) are held";
     let db = pg_test_db_with_max_connections(4).await?;
-    drop_later_checks(&db.pool).await?;
+    drop_later(&db.pool).await?;
     let id = new_volume(&db.pool).await?;
     let sandbox = new_sandbox(&db.pool).await?;
     let other = new_sandbox(&db.pool).await?;
@@ -508,7 +543,7 @@ async fn the_down_refuses_an_operation_started_while_it_waited_for_its_lock() ->
 #[tokio::test]
 async fn the_down_and_the_up_of_the_slots_give_up_on_a_lock_after_one_second() -> TestResult {
     let db = pg_test_db_with_max_connections(4).await?;
-    drop_later_checks(&db.pool).await?;
+    drop_later(&db.pool).await?;
     let with = catalog(&db.pool).await?;
     for (file, name) in [(DOWN, "down"), (UP, "up")] {
         let before = catalog(&db.pool).await?;
@@ -544,7 +579,7 @@ async fn the_down_and_the_up_of_the_slots_give_up_on_a_lock_after_one_second() -
 async fn a_down_or_an_up_of_the_slots_that_fails_between_two_statements_changes_nothing()
 -> TestResult {
     let db = pg_test_db().await?;
-    drop_later_checks(&db.pool).await?;
+    drop_later(&db.pool).await?;
     let kept = new_volume(&db.pool).await?;
     let with = catalog(&db.pool).await?;
 

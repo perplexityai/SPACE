@@ -6,11 +6,17 @@
 //! not in the drive's directory: it is there before the drive is made and
 //! after it is retired or discarded, and nothing here removes it. The
 //! caller can keep files of its own in it, under other names.
+//!
+//! [`FileDrive::lock`] waits for the lock with no limit.
+//! [`FileDrive::lock_until`] is the same call with a time at which it gives
+//! up, for a caller whose own work has a limit.
 
-use std::fs::{self, File};
+use std::fs::{self, File, TryLockError};
 use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use super::{FileDrive, io_error, sync_directory};
 use crate::DriveError;
@@ -25,10 +31,15 @@ pub const LOCK_FILE_NAME: &str = "lock";
 /// How many times [`FileDrive::lock`] takes the lock before it gives up.
 pub(super) const LOCK_ATTEMPTS: usize = 3;
 
+/// The longest that [`FileDrive::lock_until`] sleeps between two requests
+/// for a lock that another holds.
+const LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(10);
+
 /// The lock of one drive, held until it is dropped.
 ///
 /// While it is held, every other [`FileDrive::lock`] of the same drive
-/// waits, in this process and in every other on the host.
+/// waits, in this process and in every other on the host, and every
+/// [`FileDrive::lock_until`] waits until its deadline.
 ///
 /// It is a lock in the directory it was taken in. When the root or the
 /// kept directory is put aside or replaced after that, it is no lock of
@@ -97,12 +108,39 @@ impl FileDrive {
     /// [`DriveError::LockMoved`] when the lock was not at its path after
     /// each of the attempts.
     pub fn lock(&self) -> Result<DriveLock, DriveError> {
-        in_attempts(|| self.lock_once())
+        in_attempts(|| self.lock_once(None))
     }
 
-    /// One attempt of `lock`. `None`: the lock was taken and let go,
-    /// because it was not at its path.
-    fn lock_once(&self) -> Result<Option<DriveLock>, DriveError> {
+    /// Takes the drive's lock as [`FileDrive::lock`] does, and gives up
+    /// when another still holds it at `deadline`.
+    ///
+    /// It asks for the lock without a wait and, while another holds it,
+    /// again after a short sleep, the last time at the deadline or after
+    /// it. So it asks once also when the deadline is past at the call, and
+    /// it does not give up before the deadline. It has no place in a
+    /// queue: between two of its requests another caller can take a lock
+    /// that was let go.
+    ///
+    /// The deadline bounds the wait for the lock and nothing else. The
+    /// steps before the wait, which make the place of the lock and sync
+    /// it, and the look after it take the time that the host takes. When
+    /// the lock was not at its path, each new attempt has the same
+    /// deadline.
+    ///
+    /// What it makes, what the lock is, and each failure of
+    /// [`FileDrive::lock`] are the same here. It fails also with
+    /// [`DriveError::Io`] of the kind `TimedOut` when another held the lock
+    /// at the deadline. It holds no lock then, and the place of the lock
+    /// stays as [`FileDrive::lock`] leaves it. A thread that holds the
+    /// lock of a drive and asks for it again gets this answer.
+    pub fn lock_until(&self, deadline: Instant) -> Result<DriveLock, DriveError> {
+        in_attempts(|| self.lock_once(Some(deadline)))
+    }
+
+    /// One attempt of `lock`, or of `lock_until` with its deadline.
+    /// `None`: the lock was taken and let go, because it was not at its
+    /// path.
+    fn lock_once(&self, deadline: Option<Instant>) -> Result<Option<DriveLock>, DriveError> {
         let all = self.open_or_make_directory(&self.root.join(KEPT_DIRECTORY_NAME))?;
         let kept_path = self.kept_path()?;
         let kept = self.open_or_make_directory(&kept_path)?;
@@ -121,7 +159,10 @@ impl FileDrive {
                 step();
             }
         }
-        locked.lock().map_err(DriveError::Io)?;
+        match deadline {
+            None => locked.lock().map_err(DriveError::Io)?,
+            Some(deadline) => lock_before(&locked, deadline)?,
+        }
         // The wait can have been long. The drop lets the lock go.
         if !is_at(&kept, &kept_path)? || !is_at(&locked, &lock_path)? {
             return Ok(None);
@@ -183,6 +224,48 @@ pub(super) fn in_attempts<T>(
     Err(DriveError::LockMoved)
 }
 
+/// Takes the lock on `file`, or fails with an error of the kind `TimedOut`
+/// when another holds it at `deadline`. The last request comes at the
+/// deadline or after it: the clock is read before each request, so time
+/// that passes after a request does not count as that request's time.
+pub(super) fn lock_before(file: &File, deadline: Instant) -> Result<(), DriveError> {
+    loop {
+        let last = clock() >= deadline;
+        match file.try_lock() {
+            Ok(()) => return Ok(()),
+            Err(TryLockError::WouldBlock) => {
+                #[cfg(test)]
+                {
+                    if let Some(step) = AFTER_A_REFUSED_REQUEST.take() {
+                        step();
+                    }
+                }
+            }
+            Err(TryLockError::Error(error)) => return Err(DriveError::Io(error)),
+        }
+        if last {
+            return Err(DriveError::Io(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "another held the drive's lock at the deadline",
+            )));
+        }
+        let left = deadline.saturating_duration_since(clock());
+        thread::sleep(left.min(LOCK_RETRY_INTERVAL));
+    }
+}
+
+/// The time that `lock_before` reads its deadline against: the time of
+/// this host, or in a test build the time that the test set on this thread.
+fn clock() -> Instant {
+    #[cfg(test)]
+    {
+        if let Some(time) = TIME_OF_TEST.get() {
+            return time;
+        }
+    }
+    Instant::now()
+}
+
 #[cfg(test)]
 thread_local! {
     /// Set by a test: what the next attempt of `lock` on this thread runs,
@@ -191,6 +274,17 @@ thread_local! {
     /// open. What the host changes after that, the attempt finds by its
     /// look after the wait and in no other way.
     pub(super) static BEFORE_LOCK_WAITS: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
+
+    /// Set by a test: what the next request of `lock_before` on this thread
+    /// that finds the lock held runs, once, when it has that answer. A test
+    /// holds the call up there.
+    pub(super) static AFTER_A_REFUSED_REQUEST: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
+
+    /// Set by a test: the time that `lock_before` on this thread reads, in
+    /// the place of the time of the host.
+    pub(super) static TIME_OF_TEST: std::cell::Cell<Option<Instant>> =
         const { std::cell::Cell::new(None) };
 }
 

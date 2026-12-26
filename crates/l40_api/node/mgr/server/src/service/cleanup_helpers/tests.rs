@@ -3,6 +3,8 @@ use super::{
     wait_for_cleanup_quiescence_with,
 };
 use std::cell::{Cell, RefCell};
+use std::os::unix::fs::{MetadataExt, symlink};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 #[test]
@@ -770,5 +772,229 @@ fn jail_cleanup_removes_planted_symlinks_without_following_them() {
                 b"retained backing data"
             );
         }
+    }
+}
+
+/// Every entry of the tree at `root`, with all that a removal, a rewrite or
+/// a replacement of the entry changes.
+fn tree_record(root: &Path) -> Vec<String> {
+    let mut record = Vec::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(path) = pending.pop() {
+        let entry = std::fs::symlink_metadata(&path).unwrap();
+        let content = if entry.is_dir() {
+            pending.extend(
+                std::fs::read_dir(&path)
+                    .unwrap()
+                    .map(|child| child.unwrap().path()),
+            );
+            Vec::new()
+        } else if entry.is_symlink() {
+            std::fs::read_link(&path)
+                .unwrap()
+                .into_os_string()
+                .into_encoded_bytes()
+        } else {
+            std::fs::read(&path).unwrap()
+        };
+        record.push(format!(
+            "{:?} dev={} inode={} mode={:o} uid={} gid={} links={} size={} mtime={}.{:09} \
+             ctime={}.{:09} content={content:?}",
+            path.strip_prefix(root).unwrap(),
+            entry.dev(),
+            entry.ino(),
+            entry.mode(),
+            entry.uid(),
+            entry.gid(),
+            entry.nlink(),
+            entry.size(),
+            entry.mtime(),
+            entry.mtime_nsec(),
+            entry.ctime(),
+            entry.ctime_nsec(),
+        ));
+    }
+    record.sort();
+    record
+}
+
+/// Does what the system runner does, over a tree the test owns: the same
+/// removal and the same ownership walk. The walk assigns the tree's own
+/// owner, because only root can give a file to another one. Keeps every path
+/// it is handed.
+struct OwnOwnerRunner {
+    uid: u32,
+    gid: u32,
+    handed: Vec<PathBuf>,
+}
+
+impl super::CleanupCommandRunner for OwnOwnerRunner {
+    fn run(&mut self, program: &str, args: &[&str]) -> Result<String, super::CleanupCommandError> {
+        // The one command on this path asks whether a snapshot is a
+        // subvolume. The snapshot of this fixture is a plain directory.
+        assert_eq!(
+            (program, &args[..3]),
+            ("btrfs", &["property", "get", "-ts"][..])
+        );
+        self.handed.push(args[3].into());
+        Err(super::CleanupCommandError::NotSubvolume {
+            program: program.into(),
+            args: args.join(" "),
+            status: "exit status: 1".into(),
+            detail: "ERROR: Could not get subvolume flags: Invalid argument".into(),
+        })
+    }
+
+    fn remove_tree(&mut self, path: &Path) -> Result<(), super::CleanupCommandError> {
+        self.handed.push(path.into());
+        super::super::artifact_fs::delete(path)
+            .map_err(|error| super::CleanupCommandError::Message(error.to_string()))
+    }
+
+    fn set_readonly(&mut self, path: &Path, _: bool) -> Result<(), super::CleanupCommandError> {
+        panic!("no read-only snapshot exists in this fixture: {path:?}");
+    }
+
+    fn rewrite_ownership(
+        &mut self,
+        root: &str,
+        prune_snapshots: bool,
+        uid: Option<u32>,
+    ) -> Result<(), super::CleanupCommandError> {
+        self.handed.push(root.into());
+        super::super::permission_tree::rewrite(
+            Path::new(root),
+            prune_snapshots,
+            uid,
+            self.uid,
+            self.gid,
+        )
+        .map_err(|source| super::CleanupCommandError::Execution {
+            program: "cache ownership rewrite".into(),
+            source,
+        })
+    }
+}
+
+#[rstest::rstest]
+#[case::filesystem_removed(false)]
+#[case::filesystem_kept(true)]
+fn sandbox_cleanup_leaves_the_volume_tree_whole(#[case] keep_filesystem: bool) {
+    use super::paths;
+    let id = "018f03b0-1832-7000-8000-000000000002";
+    // Each path the cleanup of this sandbox removes, rewrites or checks,
+    // built as the cleanup builds it.
+    let cgroups = [
+        format!("/sys/fs/cgroup/space/sbx-{id}"),
+        format!("/sys/fs/cgroup/space/{id}"),
+    ];
+    let fixed = [
+        format!("{}/cloud-hypervisor/{id}", super::JAIL_DIR),
+        paths::ssh_relay_run_dir(id),
+        paths::isolated_net_gateway_run_dir(id),
+        format!("{}/{id}", super::RUN_DIR),
+        format!("{}/firecracker/{id}", super::JAIL_DIR),
+        format!("{}/{id}", super::CACHE_DIR),
+    ];
+
+    // The same paths on a node whose root is a directory of this test. The
+    // ownership walk refuses a root it reaches through a link.
+    let temp = tempfile::tempdir().unwrap();
+    let node = temp.path().canonicalize().unwrap();
+    let on_node = |path: &str| format!("{}{path}", node.display());
+    let [alternate_jail, ssh_relay, gateway, run, jail, cache] =
+        fixed.clone().map(|path| on_node(&path));
+    let instance = Path::new(&cache).join("instance");
+    for directory in [
+        format!("{alternate_jail}/root"),
+        ssh_relay.clone(),
+        gateway.clone(),
+        run.clone(),
+        format!("{jail}/root"),
+        format!("{cache}/instance"),
+        format!("{cache}/snapshots/s1"),
+    ] {
+        std::fs::create_dir_all(directory).unwrap();
+    }
+    std::fs::write(instance.join("rootfs.ext4"), b"sandbox rootfs").unwrap();
+    std::fs::write(format!("{cache}/metadata.json"), b"{}").unwrap();
+    std::fs::write(format!("{run}/fc.pid"), b"identity").unwrap();
+
+    // A volume of each kind, and one of each kind that bears the sandbox's
+    // id: a removal that joins the id to the wrong root takes it.
+    let volumes = PathBuf::from(on_node(paths::VOLUME_CACHE_DIR));
+    let file_root = PathBuf::from(on_node(paths::VOLUME_FILE_DIR));
+    let layer_root = PathBuf::from(on_node(paths::VOLUME_LAYER_DIR));
+    std::fs::create_dir_all(&file_root).unwrap();
+    for volume in ["volume-1", id] {
+        let layers = layer_root.join(volume);
+        std::fs::create_dir_all(layers.join("layer-0")).unwrap();
+        std::fs::write(layers.join("layer-0/data"), b"layer data").unwrap();
+        symlink("layer-0", layers.join("top")).unwrap();
+        std::fs::write(file_root.join(volume), b"volume data").unwrap();
+    }
+    // Links into the volume tree, which a sandbox can plant in its own trees.
+    symlink(layer_root.join(id), format!("{cache}/planted")).unwrap();
+    symlink(&file_root, format!("{jail}/root/planted")).unwrap();
+    let before = tree_record(&volumes);
+
+    // The removals of `cleanup_runtime_artifacts`, then the filesystem step
+    // of `cleanup_sandbox_phases`, in their order.
+    super::cleanup_jail_root(
+        &format!("{alternate_jail}/root"),
+        |_| Ok(false),
+        || Ok(Vec::new()),
+    )
+    .unwrap();
+    assert!(super::remove_dir_all_if_exists(&alternate_jail).unwrap());
+    assert!(super::remove_dir_all_if_exists(&ssh_relay).unwrap());
+    super::cleanup_runtime_artifacts_at(
+        &gateway,
+        &run,
+        &jail,
+        &instance,
+        |_| Ok(false),
+        || panic!("no encrypted device exists in this fixture"),
+    )
+    .unwrap();
+    if keep_filesystem {
+        let owner = std::fs::metadata(&cache).unwrap();
+        let mut runner = OwnOwnerRunner {
+            uid: owner.uid(),
+            gid: owner.gid(),
+            handed: Vec::new(),
+        };
+        assert!(
+            super::neutralize_retained_cache_dir_with_runner(Path::new(&cache), &mut runner)
+                .unwrap()
+        );
+        // The walk ran, and on nothing but the sandbox's own cache.
+        assert_eq!(std::fs::metadata(&cache).unwrap().mode() & 0o777, 0o770);
+        assert!(runner.handed.contains(&PathBuf::from(&cache)));
+        for path in runner.handed {
+            assert!(path.starts_with(&cache), "{path:?}");
+        }
+        assert_eq!(
+            std::fs::read(instance.join("rootfs.ext4")).unwrap(),
+            b"sandbox rootfs"
+        );
+    } else {
+        assert!(super::super::artifact_fs::remove(Path::new(&cache)).unwrap());
+        assert!(!Path::new(&cache).exists());
+    }
+
+    assert_eq!(tree_record(&volumes), before);
+    for removed in [&alternate_jail, &ssh_relay, &gateway, &run, &jail] {
+        assert!(!Path::new(removed).exists(), "{removed}");
+    }
+    for path in fixed.iter().chain(&cgroups) {
+        assert!(
+            !Path::new(path).starts_with(paths::VOLUME_CACHE_DIR),
+            "{path} lies in the volume tree"
+        );
+        assert!(
+            !Path::new(paths::VOLUME_CACHE_DIR).starts_with(path),
+            "{path} holds the volume tree"
+        );
     }
 }

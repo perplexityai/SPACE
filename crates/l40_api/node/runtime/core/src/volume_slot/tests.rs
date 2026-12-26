@@ -1,7 +1,6 @@
 use std::collections::VecDeque;
 use std::fs::File;
 use std::os::fd::AsFd as _;
-use std::os::unix::fs::MetadataExt as _;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -12,11 +11,18 @@ use super::*;
 
 mod volumes;
 
-/// Every call the fakes got, in order, and the file each bind was given.
+/// What a bind or an unbind named: the slot's path, the name of the disk's
+/// directory and the file.
+type Named = (String, String, Option<DiskFile>);
+
+/// Every call the fakes got, in order, the file each bind was given, and
+/// what each bind and each unbind named.
 #[derive(Default)]
 struct Calls {
     log: Vec<String>,
     bound: Vec<(u64, u64)>,
+    bind_names: Vec<Named>,
+    unbind_names: Vec<Named>,
 }
 
 type Shared = Arc<Mutex<Calls>>;
@@ -45,10 +51,44 @@ fn identity(file: &File) -> (u64, u64) {
     (found.dev(), found.ino())
 }
 
+/// The name each test gives with a disk, where the name is not the point.
+const DATA: &str = "data";
+
+/// Which file `file` is now, read by the test itself.
+fn file_of(file: &File) -> DiskFile {
+    let found = file.metadata().unwrap();
+    DiskFile {
+        device: found.dev(),
+        inode: found.ino(),
+        size: found.len(),
+    }
+}
+
+fn named(jail_path: &str, name: &str, file: Option<DiskFile>) -> Named {
+    (jail_path.to_owned(), name.to_owned(), file)
+}
+
+fn bind_named(calls: &Shared, named: Named) {
+    calls.lock().unwrap().bind_names.push(named);
+}
+
+fn unbind_named(calls: &Shared, named: Named) {
+    calls.lock().unwrap().unbind_names.push(named);
+}
+
+fn bind_names(calls: &Shared) -> Vec<Named> {
+    calls.lock().unwrap().bind_names.clone()
+}
+
+fn unbind_names(calls: &Shared) -> Vec<Named> {
+    calls.lock().unwrap().unbind_names.clone()
+}
+
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum BackendFault {
     None,
     Prepare,
+    Pinned,
     Flush,
     Release,
 }
@@ -93,6 +133,9 @@ impl DriveBackend for FakeBackend {
 
     fn pinned(&self) -> Result<BorrowedFd<'_>, DriveError> {
         self.note("pinned");
+        if self.fault == BackendFault::Pinned {
+            return Err(DriveError::Unavailable);
+        }
         if self.pinned {
             Ok(self.disk.as_fd())
         } else {
@@ -155,17 +198,25 @@ struct FakeHost {
 }
 
 impl SlotHost for FakeHost {
-    fn bind(&mut self, jail_path: &str, disk: BorrowedFd<'_>) -> io::Result<()> {
+    fn bind(
+        &mut self,
+        jail_path: &str,
+        name: &str,
+        file: DiskFile,
+        disk: BorrowedFd<'_>,
+    ) -> io::Result<()> {
         note(&self.calls, format!("bind {jail_path}"));
         bound(&self.calls, &File::from(disk.try_clone_to_owned()?));
+        bind_named(&self.calls, named(jail_path, name, Some(file)));
         if next(&self.binds) == Answer::Fails {
             return Err(io::Error::other("bind"));
         }
         Ok(())
     }
 
-    fn unbind(&mut self, jail_path: &str) -> io::Result<()> {
+    fn unbind(&mut self, jail_path: &str, name: &str, file: Option<DiskFile>) -> io::Result<()> {
         note(&self.calls, format!("unbind {jail_path}"));
+        unbind_named(&self.calls, named(jail_path, name, file));
         if next(&self.unbinds) == Answer::Fails {
             return Err(io::Error::other("unbind"));
         }
@@ -255,7 +306,7 @@ async fn attach_binds_the_pinned_disk_and_then_reopens_the_drive() {
 
     let attachment = sandbox
         .slots
-        .attach(1, DiskAccess::Write, disk)
+        .attach(1, DiskAccess::Write, DATA, disk)
         .await
         .unwrap();
 
@@ -273,7 +324,7 @@ async fn a_sandbox_holds_a_disk_in_each_slot() {
         let disk = backend(&sandbox.calls);
         sandbox
             .slots
-            .attach(slot, DiskAccess::Write, disk)
+            .attach(slot, DiskAccess::Write, DATA, disk)
             .await
             .unwrap();
     }
@@ -323,7 +374,7 @@ async fn each_refusal_releases_the_backend_and_touches_no_slot() {
             let held = backend(&sandbox.calls);
             sandbox
                 .slots
-                .attach(0, DiskAccess::Write, held)
+                .attach(0, DiskAccess::Write, DATA, held)
                 .await
                 .unwrap();
         }
@@ -331,7 +382,11 @@ async fn each_refusal_releases_the_backend_and_touches_no_slot() {
         let mut disk = backend(&sandbox.calls);
         disk.read_only = read_only;
 
-        let error = sandbox.slots.attach(slot, access, disk).await.unwrap_err();
+        let error = sandbox
+            .slots
+            .attach(slot, access, DATA, disk)
+            .await
+            .unwrap_err();
 
         let named = match name {
             "no slots" => matches!(error, AttachError::NoSlots),
@@ -360,7 +415,7 @@ async fn read_access_is_refused_on_a_writable_disk_too() {
 
     let error = sandbox
         .slots
-        .attach(0, DiskAccess::Read, disk)
+        .attach(0, DiskAccess::Read, DATA, disk)
         .await
         .unwrap_err();
 
@@ -376,7 +431,7 @@ async fn each_failed_step_leaves_the_placeholder_and_releases_the_backend() {
     disk.fault = BackendFault::Prepare;
     let error = sandbox
         .slots
-        .attach(1, DiskAccess::Write, disk)
+        .attach(1, DiskAccess::Write, DATA, disk)
         .await
         .unwrap_err();
     assert!(matches!(error, AttachError::Backend(DriveError::Missing)));
@@ -388,7 +443,7 @@ async fn each_failed_step_leaves_the_placeholder_and_releases_the_backend() {
     let disk = backend(&sandbox.calls);
     let error = sandbox
         .slots
-        .attach(1, DiskAccess::Write, disk)
+        .attach(1, DiskAccess::Write, DATA, disk)
         .await
         .unwrap_err();
     assert!(matches!(error, AttachError::Bind(_)));
@@ -400,7 +455,7 @@ async fn each_failed_step_leaves_the_placeholder_and_releases_the_backend() {
     let disk = backend(&sandbox.calls);
     let error = sandbox
         .slots
-        .attach(1, DiskAccess::Write, disk)
+        .attach(1, DiskAccess::Write, DATA, disk)
         .await
         .unwrap_err();
     assert!(matches!(error, AttachError::Reopen(_)));
@@ -415,7 +470,7 @@ async fn each_failed_step_leaves_the_placeholder_and_releases_the_backend() {
     let disk = backend(&sandbox.calls);
     sandbox
         .slots
-        .attach(1, DiskAccess::Write, disk)
+        .attach(1, DiskAccess::Write, DATA, disk)
         .await
         .unwrap();
     assert_eq!(sandbox.slots.state(1), SlotState::Attached);
@@ -440,7 +495,7 @@ async fn an_attach_that_cannot_be_undone_keeps_the_slot_and_the_backend() {
 
         let error = sandbox
             .slots
-            .attach(1, DiskAccess::Write, disk)
+            .attach(1, DiskAccess::Write, DATA, disk)
             .await
             .unwrap_err();
 
@@ -455,7 +510,7 @@ async fn an_attach_that_cannot_be_undone_keeps_the_slot_and_the_backend() {
         let other = backend(&sandbox.calls);
         let error = sandbox
             .slots
-            .attach(1, DiskAccess::Write, other)
+            .attach(1, DiskAccess::Write, DATA, other)
             .await
             .unwrap_err();
         assert!(matches!(error, AttachError::SlotTaken(1)), "{name}");
@@ -478,7 +533,7 @@ async fn detach_puts_the_placeholder_back_before_it_releases_the_backend() {
     let disk = backend(&sandbox.calls);
     sandbox
         .slots
-        .attach(1, DiskAccess::Write, disk)
+        .attach(1, DiskAccess::Write, DATA, disk)
         .await
         .unwrap();
     clear(&sandbox.calls);
@@ -503,7 +558,7 @@ async fn a_detach_that_fails_keeps_the_disk_and_its_backend() {
     let disk = backend(&sandbox.calls);
     sandbox
         .slots
-        .attach(1, DiskAccess::Write, disk)
+        .attach(1, DiskAccess::Write, DATA, disk)
         .await
         .unwrap();
 
@@ -540,7 +595,7 @@ async fn a_call_dropped_at_the_hypervisor_keeps_the_disk_in_the_slot() {
     // The caller gives up an attach that the hypervisor does not answer.
     answer(&sandbox.reopens, &[Answer::Hangs]);
     let disk = backend(&sandbox.calls);
-    let attach = sandbox.slots.attach(1, DiskAccess::Write, disk);
+    let attach = sandbox.slots.attach(1, DiskAccess::Write, DATA, disk);
     tokio::time::timeout(wait, attach).await.unwrap_err();
     assert_eq!(log(&sandbox.calls), lines(&[&ATTACH]));
     assert_eq!(sandbox.slots.state(1), SlotState::Unconfirmed);
@@ -554,7 +609,7 @@ async fn a_call_dropped_at_the_hypervisor_keeps_the_disk_in_the_slot() {
     let disk = backend(&sandbox.calls);
     sandbox
         .slots
-        .attach(1, DiskAccess::Write, disk)
+        .attach(1, DiskAccess::Write, DATA, disk)
         .await
         .unwrap();
     clear(&sandbox.calls);
@@ -572,7 +627,7 @@ async fn a_release_that_fails_still_frees_the_slot() {
     disk.fault = BackendFault::Release;
     sandbox
         .slots
-        .attach(0, DiskAccess::Write, disk)
+        .attach(0, DiskAccess::Write, DATA, disk)
         .await
         .unwrap();
 
@@ -596,7 +651,7 @@ async fn a_flush_reaches_each_held_disk_and_names_the_one_that_fails() {
         let disk = backend(&sandbox.calls);
         sandbox
             .slots
-            .attach(slot, DiskAccess::Write, disk)
+            .attach(slot, DiskAccess::Write, DATA, disk)
             .await
             .unwrap();
     }
@@ -607,7 +662,7 @@ async fn a_flush_reaches_each_held_disk_and_names_the_one_that_fails() {
     disk.fault = BackendFault::Flush;
     sandbox
         .slots
-        .attach(1, DiskAccess::Write, disk)
+        .attach(1, DiskAccess::Write, DATA, disk)
         .await
         .unwrap();
     let error = sandbox.slots.flush_paused().unwrap_err();
@@ -656,5 +711,142 @@ async fn the_firecracker_client_reopens_a_slot_with_a_patch_of_its_drive() {
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(&body).unwrap(),
         serde_json::json!({"drive_id": "slot_3", "path_on_host": "/slot_3.img"})
+    );
+}
+
+#[tokio::test]
+async fn a_bind_is_given_the_name_and_the_file_of_the_pinned_disk() {
+    let mut sandbox = sandbox(2);
+    let disk = backend(&sandbox.calls);
+    disk.disk.set_len(3 * 4096).unwrap();
+    let file = file_of(&disk.disk);
+    assert_eq!(file.size, 3 * 4096);
+    assert_eq!((file.device, file.inode), identity(&disk.disk));
+
+    sandbox
+        .slots
+        .attach(1, DiskAccess::Write, "volume-7", disk)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        bind_names(&sandbox.calls),
+        vec![named("/slot_1.img", "volume-7", Some(file))]
+    );
+    assert_eq!(unbind_names(&sandbox.calls), Vec::new());
+}
+
+#[tokio::test]
+async fn each_unbind_names_what_the_bind_of_its_slot_named() {
+    let mut sandbox = sandbox(2);
+    let mut at_bind = Vec::new();
+    let mut disks = Vec::new();
+    for (slot, name, bytes) in [(0, "first", 4096), (1, "second", 2 * 4096)] {
+        let disk = backend(&sandbox.calls);
+        disk.disk.set_len(bytes).unwrap();
+        at_bind.push(named(
+            &slot_names(slot).jail_path,
+            name,
+            Some(file_of(&disk.disk)),
+        ));
+        disks.push(disk.disk.try_clone().unwrap());
+        sandbox
+            .slots
+            .attach(slot, DiskAccess::Write, name, disk)
+            .await
+            .unwrap();
+    }
+    assert_eq!(bind_names(&sandbox.calls), at_bind);
+    assert_ne!(at_bind[0].2, at_bind[1].2);
+
+    // The slot kept what the bind named and does not read the file again:
+    // a file that grew since is still named as it was bound.
+    disks[1].set_len(5 * 4096).unwrap();
+    sandbox.slots.detach(1).await.unwrap();
+    sandbox.slots.detach(0).await.unwrap();
+
+    at_bind.reverse();
+    assert_eq!(unbind_names(&sandbox.calls), at_bind);
+}
+
+#[tokio::test]
+async fn the_undo_of_an_attach_names_what_its_bind_named() {
+    let mut sandbox = sandbox(2);
+    answer(&sandbox.reopens, &[Answer::Fails]);
+    let disk = backend(&sandbox.calls);
+    disk.disk.set_len(4096).unwrap();
+    let file = file_of(&disk.disk);
+
+    let error = sandbox
+        .slots
+        .attach(1, DiskAccess::Write, "volume-7", disk)
+        .await
+        .unwrap_err();
+
+    assert!(matches!(error, AttachError::Reopen(_)));
+    let at_bind = vec![named("/slot_1.img", "volume-7", Some(file))];
+    assert_eq!(bind_names(&sandbox.calls), at_bind);
+    assert_eq!(unbind_names(&sandbox.calls), at_bind);
+}
+
+#[tokio::test]
+async fn a_restored_slot_names_the_file_that_the_restore_found() {
+    let mut sandbox = sandbox(2);
+    let disk = backend(&sandbox.calls);
+    disk.disk.set_len(4096).unwrap();
+    let file = file_of(&disk.disk);
+
+    let state = sandbox.slots.restore(1, "volume-7", disk, true).unwrap();
+
+    // The restore asked nothing of the jail.
+    assert_eq!(state, SlotState::Attached);
+    assert_eq!(log(&sandbox.calls), lines(&[&["prepare", "pinned"]]));
+    assert_eq!(bind_names(&sandbox.calls), Vec::new());
+
+    sandbox.slots.detach(1).await.unwrap();
+    assert_eq!(
+        unbind_names(&sandbox.calls),
+        vec![named("/slot_1.img", "volume-7", Some(file))]
+    );
+}
+
+#[tokio::test]
+async fn a_restored_slot_whose_disk_did_not_open_names_no_file() {
+    let mut sandbox = sandbox(2);
+    let mut disk = backend(&sandbox.calls);
+    disk.disk.set_len(4096).unwrap();
+    disk.fault = BackendFault::Prepare;
+
+    let state = sandbox.slots.restore(1, "volume-7", disk, true).unwrap();
+
+    assert_eq!(state, SlotState::Unconfirmed);
+    assert_eq!(log(&sandbox.calls), lines(&[&["prepare"]]));
+
+    // The slot is still freed by a detach, and the unbind has the name to
+    // go by.
+    sandbox.slots.detach(1).await.unwrap();
+    assert_eq!(
+        unbind_names(&sandbox.calls),
+        vec![named("/slot_1.img", "volume-7", None)]
+    );
+    assert_eq!(sandbox.slots.state(1), SlotState::Empty);
+}
+
+#[tokio::test]
+async fn a_restored_slot_whose_disk_gave_no_endpoint_is_not_certain() {
+    let mut sandbox = sandbox(2);
+    let mut disk = backend(&sandbox.calls);
+    disk.fault = BackendFault::Pinned;
+
+    let state = sandbox.slots.restore(1, "volume-7", disk, true).unwrap();
+
+    // The node could not say which file the slot holds.
+    assert_eq!(state, SlotState::Unconfirmed);
+    assert_eq!(log(&sandbox.calls), lines(&[&["prepare", "pinned"]]));
+
+    sandbox.slots.detach(1).await.unwrap();
+    assert_eq!(
+        unbind_names(&sandbox.calls),
+        vec![named("/slot_1.img", "volume-7", None)]
     );
 }

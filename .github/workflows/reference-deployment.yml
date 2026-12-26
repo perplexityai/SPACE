@@ -61,7 +61,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
-      BB_RO_KEY: ${{ vars.BB_RO_KEY }}
+      BB_RBE_KEY: ${{ secrets.BB_RBE_KEY }}
       BB_READ_ONLY: "1"
     steps:
       - name: Check out SPACE
@@ -154,7 +154,7 @@ jobs:
       cluster_name: ${{ steps.nodes.outputs.cluster_name }}
     env:
       AWS_REGION: ${{ vars.REFERENCE_AWS_REGION || 'us-east-1' }}
-      BB_RO_KEY: ${{ vars.BB_RO_KEY }}
+      BB_RBE_KEY: ${{ secrets.BB_RBE_KEY }}
       BB_READ_ONLY: "1"
       TF_IN_AUTOMATION: "1"
       TF_INPUT: "0"
@@ -274,7 +274,7 @@ jobs:
       id-token: write
     env:
       AWS_REGION: ${{ vars.REFERENCE_AWS_REGION || 'us-east-1' }}
-      BB_RO_KEY: ${{ vars.BB_RO_KEY }}
+      BB_RBE_KEY: ${{ secrets.BB_RBE_KEY }}
       BB_READ_ONLY: "1"
       TF_IN_AUTOMATION: "1"
       TF_INPUT: "0"

@@ -264,3 +264,346 @@ fn twin_metadata_key_is_beside_the_shared_one_and_round_trips() {
         );
     }
 }
+
+const LAYER_ORG: &str = "6f1c2b9e-3d4a-4c5b-8e7f-90a1b2c3d4e5";
+const LAYER_VOLUME: &str = "01234567-89ab-7def-8123-456789abcdef";
+const LAYER_ID: &str = "019e3e2d-7038-7c40-b8fa-b226d6a702c3";
+const LAYER_KEY: &str = "volumes/6f1c2b9e-3d4a-4c5b-8e7f-90a1b2c3d4e5/31/01234567-89ab-7def-8123-456789abcdef/layers/019e3e2d-7038-7c40-b8fa-b226d6a702c3";
+
+fn id(text: &str) -> Uuid {
+    Uuid::try_parse(text).unwrap()
+}
+
+/// The key of three UUIDs, each one wrapped in the type of its place.
+fn layer_key_of(key_prefix: &str, org: Uuid, volume: Uuid, layer: Uuid) -> String {
+    volume_layer_object_key(
+        key_prefix,
+        OrgId::from_uuid(org),
+        VolumeId::from_uuid(volume),
+        VolumeLayerId::from_uuid(layer),
+    )
+}
+
+fn fixture_layer_key(key_prefix: &str) -> String {
+    layer_key_of(key_prefix, id(LAYER_ORG), id(LAYER_VOLUME), id(LAYER_ID))
+}
+
+/// Identifiers from a fixed seed (SplitMix64), so a failure names the same
+/// values on each run.
+struct Ids(u64);
+
+impl Ids {
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    fn next_id(&mut self) -> Uuid {
+        Uuid::from_u64_pair(self.next_u64(), self.next_u64())
+    }
+
+    fn next_ids(&mut self) -> (OrgId, VolumeId, VolumeLayerId) {
+        (
+            OrgId::from_uuid(self.next_id()),
+            VolumeId::from_uuid(self.next_id()),
+            VolumeLayerId::from_uuid(self.next_id()),
+        )
+    }
+}
+
+#[test]
+fn volume_layer_identifiers_keep_the_uuid_and_write_the_form_of_the_key() {
+    let upper = LAYER_VOLUME.to_uppercase();
+    let volume_id = VolumeId::from_uuid(id(&upper));
+    assert_eq!(volume_id.as_uuid(), id(LAYER_VOLUME));
+    assert_eq!(volume_id.to_string(), LAYER_VOLUME);
+    assert_eq!(
+        format!("{volume_id:?}"),
+        format!("VolumeId({LAYER_VOLUME})")
+    );
+    assert_eq!(volume_id, VolumeId::from_uuid(id(LAYER_VOLUME)));
+    assert_ne!(volume_id, VolumeId::from_uuid(id(LAYER_ID)));
+
+    let upper = LAYER_ID.to_uppercase();
+    let layer_id = VolumeLayerId::from_uuid(id(&upper));
+    assert_eq!(layer_id.as_uuid(), id(LAYER_ID));
+    assert_eq!(layer_id.to_string(), LAYER_ID);
+    assert_eq!(
+        format!("{layer_id:?}"),
+        format!("VolumeLayerId({LAYER_ID})")
+    );
+    assert_eq!(layer_id, VolumeLayerId::from_uuid(id(LAYER_ID)));
+    assert_ne!(layer_id, VolumeLayerId::from_uuid(id(LAYER_VOLUME)));
+
+    // The written forms are the segments of the key, and the organization
+    // is written in the same form.
+    let org_id = OrgId::from_uuid(id(LAYER_ORG));
+    assert_eq!(
+        volume_layer_object_key("", org_id, volume_id, layer_id),
+        format!("volumes/{org_id}/31/{volume_id}/layers/{layer_id}"),
+    );
+}
+
+#[test]
+fn volume_layer_key_layout_is_org_shard_volume_layer() {
+    // The whole key is written out, shard included, so a change of the
+    // layout or of the shard function fails here and not only in a compare
+    // of the function with itself.
+    assert_eq!(fixture_layer_key(""), LAYER_KEY);
+    assert_eq!(
+        layer_key_of(
+            "",
+            id("019e3e2d-7038-7c40-b8fa-b226d6a702c3"),
+            id("6f1c2b9e-3d4a-4c5b-8e7f-90a1b2c3d4e5"),
+            id("01234567-89ab-7def-8123-456789abcdef"),
+        ),
+        "volumes/019e3e2d-7038-7c40-b8fa-b226d6a702c3/08/6f1c2b9e-3d4a-4c5b-8e7f-90a1b2c3d4e5/layers/01234567-89ab-7def-8123-456789abcdef",
+    );
+}
+
+#[test]
+fn volume_layer_key_prefix_is_joined_with_single_slash() {
+    let expected = format!("clusters/xyz/{LAYER_KEY}");
+    for prefix in [
+        "clusters/xyz",
+        "/clusters/xyz/",
+        "clusters/xyz/",
+        "//clusters/xyz",
+    ] {
+        assert_eq!(fixture_layer_key(prefix), expected, "prefix={prefix}");
+    }
+    for prefix in ["", "/", "//"] {
+        assert_eq!(fixture_layer_key(prefix), LAYER_KEY, "prefix={prefix:?}");
+    }
+}
+
+#[test]
+fn volume_layer_key_writes_an_identifier_in_one_form() {
+    // An identifier that was read from text in another form gives the same
+    // key as the hyphenated lowercase form.
+    for (org, volume, layer) in [
+        (
+            LAYER_ORG.to_uppercase(),
+            LAYER_VOLUME.to_uppercase(),
+            LAYER_ID.to_uppercase(),
+        ),
+        (
+            LAYER_ORG.replace('-', ""),
+            LAYER_VOLUME.replace('-', ""),
+            LAYER_ID.replace('-', ""),
+        ),
+        (
+            format!("{{{LAYER_ORG}}}"),
+            format!("urn:uuid:{LAYER_VOLUME}"),
+            format!("{{{LAYER_ID}}}"),
+        ),
+    ] {
+        assert_eq!(
+            layer_key_of("", id(&org), id(&volume), id(&layer)),
+            LAYER_KEY,
+        );
+    }
+}
+
+#[test]
+fn volume_layer_shard_is_the_snapshot_shard_of_the_volume_alone() {
+    let mut ids = Ids(1);
+    let mut seen = [false; SNAPSHOT_SHARD_COUNT as usize];
+    for _ in 0..2_000 {
+        let (org_id, volume_id, layer_id) = ids.next_ids();
+        let key = volume_layer_object_key("", org_id, volume_id, layer_id);
+        let shard = snapshot_shard(&volume_id.to_string());
+        assert_eq!(
+            key,
+            format!("volumes/{org_id}/{shard:02x}/{volume_id}/layers/{layer_id}"),
+        );
+        seen[usize::from(shard)] = true;
+
+        // Another organization and another layer keep the shard of the
+        // volume.
+        let (other_org, _, other_layer) = ids.next_ids();
+        let other = volume_layer_object_key("", other_org, volume_id, other_layer);
+        assert_eq!(other.split('/').nth(2), key.split('/').nth(2));
+    }
+    // 2,000 volumes reach each of the 64 shards.
+    assert!(seen.iter().all(|shard| *shard), "{seen:?}");
+}
+
+#[test]
+fn volume_layer_keys_of_distinct_identifiers_never_collide() {
+    let mut ids = Ids(2);
+    let mut keys = std::collections::HashSet::new();
+    for _ in 0..500 {
+        let (org, volume, layer) = (ids.next_id(), ids.next_id(), ids.next_id());
+        let other = ids.next_id();
+        // The four keys differ in one UUID each; a key with two UUIDs in
+        // each other's place is one more. The types stop such a call, so
+        // the UUIDs are wrapped here in the type of the place they take.
+        for key in [
+            layer_key_of("", org, volume, layer),
+            layer_key_of("", other, volume, layer),
+            layer_key_of("", org, other, layer),
+            layer_key_of("", org, volume, other),
+            layer_key_of("", volume, org, layer),
+            layer_key_of("", org, layer, volume),
+            layer_key_of("", layer, volume, org),
+        ] {
+            assert!(keys.insert(key.clone()), "{key} was made twice");
+        }
+    }
+    assert_eq!(keys.len(), 3_500);
+}
+
+#[test]
+fn volume_layer_key_parser_round_trips_each_key() {
+    let mut ids = Ids(3);
+    for round in 0..2_000 {
+        let (org_id, volume_id, layer_id) = ids.next_ids();
+        let (given, key_prefix) = [
+            ("", ""),
+            ("p", "p"),
+            ("/clusters/xyz/", "clusters/xyz"),
+            ("a//b", "a//b"),
+            ("volumes", "volumes"),
+        ][round % 5];
+        let key = volume_layer_object_key(given, org_id, volume_id, layer_id);
+        let parts = parse_volume_layer_object_key(&key);
+        assert_eq!(
+            parts,
+            Some(VolumeLayerKeyParts {
+                key_prefix,
+                org_id,
+                volume_id,
+                layer_id,
+            }),
+            "{key}",
+        );
+        let parts = parts.unwrap();
+        assert_eq!(
+            volume_layer_object_key(
+                parts.key_prefix,
+                parts.org_id,
+                parts.volume_id,
+                parts.layer_id
+            ),
+            key,
+        );
+    }
+}
+
+#[test]
+fn volume_layer_key_parser_takes_a_key_under_a_prefix_that_holds_a_layer_key() {
+    // The identifiers are those of the last five segments, also when the
+    // prefix is itself a key of a layer.
+    let org_id = OrgId::from_uuid(id(LAYER_VOLUME));
+    let volume_id = VolumeId::from_uuid(id(LAYER_ID));
+    let layer_id = VolumeLayerId::from_uuid(id(LAYER_ORG));
+    let key = volume_layer_object_key(LAYER_KEY, org_id, volume_id, layer_id);
+    assert_eq!(
+        parse_volume_layer_object_key(&key),
+        Some(VolumeLayerKeyParts {
+            key_prefix: LAYER_KEY,
+            org_id,
+            volume_id,
+            layer_id,
+        }),
+    );
+}
+
+#[test]
+fn volume_layer_key_parser_refuses_each_other_shard() {
+    assert!(parse_volume_layer_object_key(LAYER_KEY).is_some());
+    let mut refused = 0;
+    for shard in 0..=0xff_u32 {
+        let key = LAYER_KEY.replacen("/31/", &format!("/{shard:02x}/"), 1);
+        if shard == 0x31 {
+            assert_eq!(key, LAYER_KEY);
+            continue;
+        }
+        assert_eq!(parse_volume_layer_object_key(&key), None, "{key}");
+        refused += 1;
+    }
+    assert_eq!(refused, 255);
+    for shard in ["", "1", "031", "3 1", "0x31", "3l"] {
+        let key = LAYER_KEY.replacen("/31/", &format!("/{shard}/"), 1);
+        assert_ne!(key, LAYER_KEY);
+        assert_eq!(parse_volume_layer_object_key(&key), None, "{key}");
+    }
+}
+
+#[test]
+fn volume_layer_key_parser_refuses_an_identifier_in_another_form() {
+    for text in [LAYER_ORG, LAYER_VOLUME, LAYER_ID] {
+        for other in [
+            text.to_uppercase(),
+            text.replacen('a', "A", 1),
+            text.replace('-', ""),
+            format!("{{{text}}}"),
+            format!("urn:uuid:{text}"),
+            format!(" {text}"),
+            format!("{text} "),
+            format!("{text}0"),
+            text.chars().skip(1).collect(),
+            text.replacen('-', "_", 1),
+            text.replacen('0', "g", 1),
+            String::new(),
+        ] {
+            let key = LAYER_KEY.replacen(text, &other, 1);
+            assert_ne!(key, LAYER_KEY, "{other:?}");
+            assert_eq!(parse_volume_layer_object_key(&key), None, "{key}");
+        }
+    }
+}
+
+#[test]
+fn volume_layer_key_parser_refuses_a_key_of_another_shape() {
+    for key in [
+        String::new(),
+        "/".to_string(),
+        "volumes".to_string(),
+        LAYER_ID.to_string(),
+        // A slash or a segment too many.
+        format!("/{LAYER_KEY}"),
+        format!("//{LAYER_KEY}"),
+        format!("p//{LAYER_KEY}"),
+        format!("/p/{LAYER_KEY}"),
+        format!("{LAYER_KEY}/"),
+        format!("{LAYER_KEY}/extra"),
+        format!("{LAYER_KEY}.index"),
+        LAYER_KEY.replacen("/layers/", "/layers//", 1),
+        LAYER_KEY.replacen("/layers/", "/layers/x/", 1),
+        LAYER_KEY.replacen("/31/", "/31/31/", 1),
+        // A segment too few.
+        LAYER_KEY.replacen("volumes/", "", 1),
+        LAYER_KEY.replacen("/31/", "/", 1),
+        LAYER_KEY.replacen("/layers/", "/", 1),
+        LAYER_KEY.replacen(&format!("/{LAYER_ID}"), "", 1),
+        LAYER_KEY.replacen(&format!("{LAYER_ORG}/"), "", 1),
+        // A segment with another name.
+        LAYER_KEY.replacen("volumes/", "volume/", 1),
+        LAYER_KEY.replacen("volumes/", "Volumes/", 1),
+        LAYER_KEY.replacen("volumes/", "xvolumes/", 1),
+        LAYER_KEY.replacen("volumes/", "suspend_snapshots/", 1),
+        LAYER_KEY.replacen("/layers/", "/layer/", 1),
+        LAYER_KEY.replacen("/layers/", "/LAYERS/", 1),
+        LAYER_KEY.replacen("/layers/", "/layersx/", 1),
+        // The organization and the volume in each other's place: the shard
+        // is that of another identifier (0x08 is not 0x31).
+        format!("volumes/{LAYER_VOLUME}/31/{LAYER_ORG}/layers/{LAYER_ID}"),
+        LAYER_KEY.replace('/', "\\"),
+        LAYER_KEY.to_uppercase(),
+    ] {
+        assert_ne!(key, LAYER_KEY);
+        assert_eq!(parse_volume_layer_object_key(&key), None, "{key:?}");
+    }
+}
+
+#[test]
+fn volume_layer_key_is_not_a_snapshot_key_and_a_snapshot_key_is_no_layer_key() {
+    assert_eq!(parse_snapshot_object_key(LAYER_KEY), None);
+    let snapshot = snapshot_object_key("", LAYER_VOLUME, LAYER_ID, SnapshotArtifact::Memory);
+    assert_eq!(parse_volume_layer_object_key(&snapshot), None);
+}

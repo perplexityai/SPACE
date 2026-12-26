@@ -3278,6 +3278,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "io-uring"
+version = "0.7.17"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "42a8b27af47f173c8ccb750868620435d2afc8190ca314356f9dc29470274123"
+dependencies = [
+ "bitflags 2.13.2",
+ "cfg-if",
+ "libc",
+]
+
+[[package]]
 name = "ipnet"
 version = "2.12.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5463,6 +5474,7 @@ dependencies = [
 name = "pplx-space-artifact-model"
 version = "0.8.3"
 dependencies = [
+ "pplx-space-accounts",
  "pplx-space-byte-size",
  "pplx-space-content-digest",
  "pplx-space-cpu-arch",
@@ -6815,11 +6827,20 @@ version = "0.8.3"
 dependencies = [
  "async-trait",
  "bytes",
+ "futures-util",
+ "io-uring",
  "libc",
  "nix 0.31.3",
+ "parking_lot",
+ "pplx-space-test-env",
+ "rand 0.10.2",
+ "serde",
+ "serde_json",
+ "sha2 0.11.0",
  "tempfile",
  "thiserror 2.0.20",
  "tokio",
+ "tracing",
  "uuid",
  "zerocopy",
 ]
@@ -6831,6 +6852,49 @@ dependencies = [
  "pplx-space-host-linux",
  "rstest",
  "thiserror 2.0.20",
+]
+
+[[package]]
+name = "pplx-space-disk-merge"
+version = "0.8.3"
+dependencies = [
+ "hex",
+ "pplx-space-atomic-file",
+ "pplx-space-test-env",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2 0.11.0",
+ "tempfile",
+ "thiserror 2.0.20",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "pplx-space-disk-mkfs"
+version = "0.8.3"
+dependencies = [
+ "libc",
+ "nix 0.31.3",
+ "tempfile",
+ "thiserror 2.0.20",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "pplx-space-disk-record"
+version = "0.8.3"
+dependencies = [
+ "nix 0.31.3",
+ "pplx-space-atomic-file",
+ "pplx-space-test-env",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.20",
+ "uuid",
 ]
 
 [[package]]
@@ -6852,6 +6916,14 @@ dependencies = [
  "pplx-space-test-env",
  "tempfile",
  "thiserror 2.0.20",
+]
+
+[[package]]
+name = "pplx-space-drive-test-fixtures"
+version = "0.8.3"
+dependencies = [
+ "pplx-space-byte-size",
+ "pplx-space-drive-backend",
 ]
 
 [[package]]
@@ -8688,7 +8760,9 @@ version = "0.8.3"
 dependencies = [
  "libc",
  "nix 0.31.3",
+ "pplx-space-procfs",
  "pplx-space-reflink",
+ "pplx-space-test-env",
  "rustix",
  "tempfile",
  "thiserror 2.0.20",

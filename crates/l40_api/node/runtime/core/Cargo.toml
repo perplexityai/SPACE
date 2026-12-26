@@ -12,10 +12,10 @@ workspace = true
 
 [features]
 default = []
-host-runtime = ["pplx-space-sandbox-model/serde", "dep:aws-lc-rs", "dep:nix", "dep:rustix", "dep:subtle", "dep:zeroize", "dep:pplx-space-transparent-proxy-socket", "dep:pplx-space-metrics-emit", "dep:pplx-space-cgroup-v2", "dep:pplx-space-atomic-file", "dep:pplx-space-pidfd-process"]
+host-runtime = ["pplx-space-sandbox-model/serde", "dep:aws-lc-rs", "dep:nix", "dep:subtle", "dep:zeroize", "dep:pplx-space-transparent-proxy-socket", "dep:pplx-space-metrics-emit", "dep:pplx-space-cgroup-v2", "dep:pplx-space-atomic-file", "dep:pplx-space-pidfd-process"]
 # The node's root-owned store of runtime releases and guest kernels, which
 # node-manager publishes into.
-artifact-store = ["dep:rustix", "rustix/fs"]
+artifact-store = []
 test-support = ["artifact-store", "pplx-space-execution-catalog/test-support"]
 
 [dependencies]
@@ -26,7 +26,7 @@ aws-lc-rs = { workspace = true, optional = true }
 subtle = { workspace = true, optional = true }
 zeroize = { workspace = true, optional = true }
 libc = { workspace = true }
-rustix = { workspace = true, features = ["thread"], optional = true }
+rustix = { workspace = true, features = ["fs", "thread"] }
 nix = { workspace = true, features = ["fs", "sched", "process", "resource", "time", "user"], optional = true }
 serde = { workspace = true, features = ["derive"] }
 hyper-util = { workspace = true, features = ["tokio"] }
