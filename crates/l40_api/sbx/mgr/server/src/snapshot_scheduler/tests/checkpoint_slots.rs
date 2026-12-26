@@ -71,6 +71,8 @@ impl Case {
 
 struct Outcome {
     result: Result<CheckpointCompletion, String>,
+    /// The `runtime.json` that was on disk when the memory capture was asked for.
+    at_capture: Option<Vec<u8>>,
     /// Every node-manager call, in arrival order.
     calls: Vec<String>,
     /// The snapshot names node-manager was asked to delete.
@@ -129,6 +131,7 @@ async fn checkpoint(case: Case) -> Outcome {
     }
     let snapshot_dir = sandbox_dir.join("snapshots").join(NAME);
     let deleted = Arc::new(Mutex::new(Vec::new()));
+    let at_capture = Arc::new(Mutex::new(None));
     let node = crate::node_manager_transport::fake::FakeNodeManager::default()
         .unary("SyncGuest", |_: SyncGuestRequest| Ok(SyncGuestResponse {}))
         .unary("CreateBtrfsSnapshot", {
@@ -145,8 +148,12 @@ async fn checkpoint(case: Case) -> Outcome {
                 Ok(CreateBtrfsSnapshotResponse {})
             }
         })
-        .unary("CaptureVmState", |_: CaptureVmStateRequest| {
-            Ok(CaptureVmStateResponse::default())
+        .unary("CaptureVmState", {
+            let (seen, path) = (Arc::clone(&at_capture), snapshot_dir.join("runtime.json"));
+            move |_: CaptureVmStateRequest| {
+                *seen.lock().unwrap() = std::fs::read(&path).ok();
+                Ok(CaptureVmStateResponse::default())
+            }
         })
         .unary("DeleteBtrfsSnapshot", {
             let deleted = Arc::clone(&deleted);
@@ -193,8 +200,10 @@ async fn checkpoint(case: Case) -> Outcome {
         .unwrap()
         .examined;
     let deleted = deleted.lock().unwrap().clone();
+    let at_capture = at_capture.lock().unwrap().clone();
     Outcome {
         result,
+        at_capture,
         calls: node.calls(),
         deleted,
         state,
@@ -214,6 +223,50 @@ async fn a_checkpoint_with_slots_records_their_count() {
             .unwrap();
     assert_eq!(runtime.empty_disk_slots().count(), 2);
     assert!(outcome.deleted.is_empty(), "{:?}", outcome.deleted);
+}
+
+/// Node-manager finishes a capture whose sandbox-manager stopped, and what it
+/// leaves can be rolled back to: with slots the count is on disk before that.
+#[tokio::test]
+async fn the_count_of_a_vm_with_slots_is_written_before_the_memory_capture() {
+    let outcome = checkpoint(Case {
+        launched: Some(2),
+        ..Case::paused(Record::Slots(2))
+    })
+    .await;
+
+    let runtime: SnapshotExecutionMetadata =
+        serde_json::from_slice(&outcome.at_capture.expect("runtime.json before the capture"))
+            .unwrap();
+    assert_eq!(runtime.empty_disk_slots().count(), 2);
+
+    // Without slots the file is written after the capture, as on `main`.
+    let outcome = checkpoint(Case::paused(Record::Slots(0))).await;
+    assert_eq!(outcome.at_capture, None);
+    assert!(outcome.snapshot_dir.join("runtime.json").is_file());
+}
+
+/// A count that cannot be written stops the checkpoint before the memory
+/// capture. Without slots the capture runs as it did.
+#[tokio::test]
+async fn a_count_that_cannot_be_written_stops_before_the_memory_capture() {
+    for (slots, captured) in [(2, false), (0, true)] {
+        let outcome = checkpoint(Case {
+            runtime_json_writable: false,
+            launched: Some(slots),
+            ..Case::paused(Record::Slots(slots))
+        })
+        .await;
+
+        assert_eq!(
+            outcome.calls.iter().any(|call| call == "CaptureVmState"),
+            captured,
+            "{slots}: {:?}",
+            outcome.calls
+        );
+        assert_eq!(outcome.result.is_ok(), captured, "{slots}");
+        assert_eq!(outcome.state, SandboxStatus::Unowned(SandboxState::Paused));
+    }
 }
 
 /// The checkpoint is on disk and the VM is back in its state when the write

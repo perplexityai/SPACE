@@ -1107,6 +1107,13 @@ fn finish_checkpoint_success(
     Ok(())
 }
 
+fn no_count_in_checkpoint(snapshot_name: &str, slots: EmptyDiskSlots) -> String {
+    format!(
+        "checkpoint {snapshot_name} of a VM with {} empty disk slots has no runtime.json; a restore would boot it without them",
+        slots.count()
+    )
+}
+
 /// Perform a full checkpoint: pause vCPUs, snapshot VM state + memory, then resume.
 /// On any error, try to resume the VM and restore its prior stable state. If
 /// the resume outcome is uncertain, preserve the runtime behind quarantine.
@@ -1319,6 +1326,37 @@ pub async fn do_checkpoint(
         )
         .await);
     }
+    // With slots the count is on disk before the memory capture: node-manager
+    // finishes a capture whose sandbox-manager stopped, and a directory with
+    // memory and no count rolls back to a VM without its slot drives. Without
+    // slots it is written after the resume, and the pause is no longer.
+    let count_written_in_pause = slots_before_the_pause.count() > 0;
+    if count_written_in_pause
+        && write_snapshot_execution_sidecar(
+            &snapshot_dir,
+            &sandbox_metadata_path,
+            sandbox_id,
+            snapshot_name,
+        )
+        .is_err()
+    {
+        let error = rollback_checkpoint_failure(
+            ctx,
+            &mut node_client,
+            sandbox_id,
+            execution_fence.clone(),
+            previous_state,
+            no_count_in_checkpoint(snapshot_name, slots_before_the_pause),
+        )
+        .await;
+        return Err(discard_incomplete_checkpoint(
+            &mut node_client,
+            sandbox_id,
+            snapshot_name,
+            error,
+        )
+        .await);
+    }
     if let Err(e) = node_client
         .capture_vm_state(crate::service::snapshot_capture::bind(
             CaptureVmStateRequest {
@@ -1413,21 +1451,22 @@ pub async fn do_checkpoint(
         "full",
         retention_tier,
     );
-    if let Err(not_written) = write_snapshot_execution_sidecar(
-        &snapshot_dir,
-        &sandbox_metadata_path,
-        sandbox_id,
-        snapshot_name,
-    ) {
+    // Not written a second time: a later read of the record must not replace
+    // the count of a VM with slots.
+    if !count_written_in_pause
+        && let Err(not_written) = write_snapshot_execution_sidecar(
+            &snapshot_dir,
+            &sandbox_metadata_path,
+            sandbox_id,
+            snapshot_name,
+        )
+    {
         // The saved VM state names the slot drives. Without `runtime.json` a
         // restore takes the path of a snapshot from before the count existed
         // and boots none, so this checkpoint is not one to keep.
         let slots = not_written.0.unwrap_or(slots_before_the_pause);
         if slots.count() > 0 {
-            let error = format!(
-                "checkpoint {snapshot_name} of a VM with {} empty disk slots has no runtime.json; a restore would boot it without them",
-                slots.count()
-            );
+            let error = no_count_in_checkpoint(snapshot_name, slots);
             let error = match lifecycle_error {
                 Some(reason) => format!("{error}; {reason}"),
                 None => error,
