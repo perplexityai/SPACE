@@ -365,6 +365,11 @@ limit means no limit.
   stays removed. This holds for the removal of a deleted volume too.
 - A tree with more than 512 directories one inside the other is left. The
   start keeps a tree of another boot already at more than 64.
+- A `rest` that answers `NotInTime` can leave its intent in the record, and
+  the next start of a supervisor finishes that rest, so a guest that went on
+  writing then gets errors. Before `rest` has its first caller, one way back
+  must be named: a call that takes the intent away when the program says that
+  it serves, or the rule that such a `rest` ends the serve.
 - No test cuts the power or checks the syncs of a removal.
 - A change of a record has no time limit of its own. A write that hangs keeps
   its thread and the gate; a runtime that shuts down can wait for it.
