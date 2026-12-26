@@ -1664,11 +1664,18 @@ async fn create_refuses_requested_mounts_and_nothing_else() -> TestDbResult<()> 
         // A body that is an array names no field, and is taken as before.
         .chain([(r#"["seed:latest"]"#.to_string(), StatusCode::ACCEPTED)])
         .map(|(body, expected)| (body.into_bytes(), expected))
-        // Bytes that are no UTF-8, in a value the create skips.
-        .chain([(
-            b"{\"template\":\"seed:latest\",\"zzz\":\"\xff\",\"mounts\":[{}]}".to_vec(),
-            StatusCode::BAD_REQUEST,
-        )]);
+        .chain([
+            // Bytes that are no UTF-8, in a value the create skips.
+            (
+                b"{\"template\":\"seed:latest\",\"zzz\":\"\xff\",\"mounts\":[{}]}".to_vec(),
+                StatusCode::BAD_REQUEST,
+            ),
+            // White space before the object.
+            (
+                b" \t\r\n{\"template\":\"seed:latest\",\"mounts\":[{}]}".to_vec(),
+                StatusCode::BAD_REQUEST,
+            ),
+        ]);
 
         let request = axum::http::Request::post("/v1/sandboxes")
             .header("authorization", format!("Bearer {KEY}"))
