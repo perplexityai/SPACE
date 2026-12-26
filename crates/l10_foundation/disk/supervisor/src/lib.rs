@@ -357,9 +357,6 @@ pub enum Why {
     NotAtRest,
     /// A start failed and its record does not have the mark yet: ask again.
     RestPending,
-    /// The record names a layer with no key, and the caller of a forget did
-    /// not say that the volume was deleted.
-    LayerNotStored,
     /// A flush had failed and the record did not say so yet. The record says
     /// it now, and the call removed nothing: ask again, and the same call
     /// goes on.

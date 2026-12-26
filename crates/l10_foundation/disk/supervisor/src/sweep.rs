@@ -5,9 +5,9 @@
 //! the record names is gone with that boot.
 //!
 //! A tree that may hold the only copy of data stays: its record is not at
-//! rest or names a layer with no key, or it holds a regular file that its record does not
-//! name. A tree whose record names another volume stays too, and is logged
-//! as an error.
+//! rest or names a layer with no key, or it holds a regular file that its
+//! record does not name. A tree whose record names another volume stays too,
+//! and is logged as an error.
 
 use std::ffi::CStr;
 use std::fs::File;

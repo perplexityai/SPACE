@@ -12,7 +12,7 @@ use tokio::time::timeout;
 use uuid::Uuid;
 
 use super::{DeviceSync as _, Synced, ThreadSync, is_the_device};
-use crate::ForgetMode::VolumeKept;
+use crate::ForgetMode::VolumeDeleted;
 use crate::stand_in::{How, Probe, Rig, Syncs, device, lock};
 use crate::supervisor::{Step, StopMode, Supervisor, VolumeSpec, VolumeState};
 use crate::{CloseError, Endpoint, Error, StartFailure, Why};
@@ -302,7 +302,7 @@ async fn a_forget_writes_a_failed_flush_before_it_looks_at_the_record() {
     let rig = Rig::new();
     let (supervisor, spec, writable) = unwritten_failure(&rig).await;
     writable();
-    let forgotten = supervisor.forget(spec.id, VolumeKept).await;
+    let forgotten = supervisor.forget(spec.id, VolumeDeleted).await;
     let news = matches!(
         forgotten,
         Err(Error::Refused {
@@ -312,14 +312,14 @@ async fn a_forget_writes_a_failed_flush_before_it_looks_at_the_record() {
     );
     assert!(news, "{forgotten:?}");
     // A failed volume whose program runs is not forgotten.
-    let forgotten = supervisor.forget(spec.id, VolumeKept).await;
+    let forgotten = supervisor.forget(spec.id, VolumeDeleted).await;
     assert!(
         matches!(forgotten, Err(Error::StillRunning { .. })),
         "{forgotten:?}"
     );
     assert_eq!(phase_of(&rig, spec.id), Some(FLUSH));
     rig.host.die(spec.id);
-    supervisor.forget(spec.id, VolumeKept).await.unwrap();
+    supervisor.forget(spec.id, VolumeDeleted).await.unwrap();
     assert_eq!(rig.record(spec.id), None);
 }
 
@@ -329,7 +329,7 @@ async fn a_forget_of_a_serving_record_with_an_unwritten_failed_flush_removes_not
     let (supervisor, spec, writable) = unwritten_failure(&rig).await;
     writable();
     rig.host.die(spec.id);
-    let forgotten = supervisor.forget(spec.id, VolumeKept).await;
+    let forgotten = supervisor.forget(spec.id, VolumeDeleted).await;
     let news = matches!(
         forgotten,
         Err(Error::Refused { volume, phase: FLUSH, why: Why::JustFailed }) if volume == spec.id
@@ -345,7 +345,7 @@ async fn a_stop_and_a_forget_that_cannot_write_a_failed_flush_do_nothing() {
     let (supervisor, spec, writable) = unwritten_failure(&rig).await;
     let stopped = supervisor.stop(spec.id, StopMode::Forced).await;
     assert!(matches!(stopped, Err(Error::Record { .. })), "{stopped:?}");
-    let forgotten = supervisor.forget(spec.id, VolumeKept).await;
+    let forgotten = supervisor.forget(spec.id, VolumeDeleted).await;
     assert!(
         matches!(forgotten, Err(Error::Record { .. })),
         "{forgotten:?}"
@@ -399,7 +399,7 @@ async fn a_stuck_sync_delays_no_stop_no_close_and_no_other_volume() {
         let synced = supervisor.sync_device(other.id, SECOND).await;
         assert_eq!(synced.unwrap(), Synced::NotInTime);
         supervisor.stop(spec.id, StopMode::Forced).await.unwrap();
-        supervisor.forget(spec.id, VolumeKept).await.unwrap();
+        supervisor.forget(spec.id, VolumeDeleted).await.unwrap();
         supervisor.close().await.unwrap();
     };
     let ended = timeout(60 * SECOND, others).await;
@@ -431,7 +431,7 @@ async fn the_descriptor_is_open_before_the_endpoint_is_answered_and_is_kept_to_t
     supervisor.stop(spec.id, StopMode::Forced).await.unwrap();
     assert!(all_closed(&rig.sync.syncs));
     assert_eq!(supervisor.state(spec.id), Some(VolumeState::Stopping));
-    supervisor.forget(spec.id, VolumeKept).await.unwrap();
+    supervisor.forget(spec.id, VolumeDeleted).await.unwrap();
     assert_eq!(supervisor.state(spec.id), None);
     // A new open takes a served volume with its device held.
     let other = rig.spec(2);
@@ -636,7 +636,7 @@ async fn a_close_of_the_descriptor_that_never_returns_holds_up_nothing() {
     rig.sync.syncs.hang_close.store(true, SeqCst);
     let begin = std::time::Instant::now();
     supervisor.stop(spec.id, StopMode::Forced).await.unwrap();
-    supervisor.forget(spec.id, VolumeKept).await.unwrap();
+    supervisor.forget(spec.id, VolumeDeleted).await.unwrap();
     supervisor.serve(rig.spec(2)).await.unwrap();
     supervisor.close().await.unwrap();
     assert!(Syncs::reaches(&rig.sync.syncs.closed, 1));
@@ -693,7 +693,10 @@ async fn run(verb: Verb, step: Step, stopped: bool) -> String {
                     format!("{:?}", stop.ok())
                 }
                 // A repeat of a forget that removed the record finds no device.
-                Verb::Forget => format!("{}", supervisor.forget(spec.id, VolumeKept).await.is_ok()),
+                Verb::Forget => format!(
+                    "{}",
+                    supervisor.forget(spec.id, VolumeDeleted).await.is_ok()
+                ),
                 Verb::Sync => {
                     let sync = supervisor.sync_device(spec.id, Duration::MAX).await;
                     format!("{:?}", sync.ok())
@@ -928,7 +931,7 @@ async fn a_sync_that_fails_when_its_record_is_gone_answers_failed() {
     rig.sync.syncs.held.store(true, SeqCst);
     let call = syncing(&rig, &supervisor, spec.id, 1).await;
     supervisor.stop(spec.id, StopMode::Forced).await.unwrap();
-    supervisor.forget(spec.id, VolumeKept).await.unwrap();
+    supervisor.forget(spec.id, VolumeDeleted).await.unwrap();
     rig.sync.syncs.fail.store(true, SeqCst);
     rig.sync.syncs.release.notify_one();
     assert_eq!(call.await.unwrap().unwrap(), FAILED);

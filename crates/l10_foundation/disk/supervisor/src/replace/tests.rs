@@ -13,7 +13,7 @@ use tokio::sync::Notify;
 use uuid::Uuid;
 
 use super::Rested;
-use crate::ForgetMode::{VolumeDeleted, VolumeKept};
+use crate::ForgetMode::VolumeDeleted;
 use crate::control::RestAnswer;
 use crate::stand_in::{BOOT, How, Rig, Step, device, lock};
 use crate::supervisor::Step as Cut;
@@ -593,35 +593,6 @@ async fn stopped_with_a_layer(rig: &Rig, supervisor: &Supervisor, key: Option<&s
     supervisor.rest(spec.id, SECOND).await.unwrap();
     supervisor.stop(spec.id, StopMode::Clean).await.unwrap();
     spec.id
-}
-
-#[tokio::test]
-async fn forget_of_a_volume_that_lives_on_is_refused_while_a_layer_has_no_key() {
-    for (key, is_refused) in [(None, true), (Some("key-1"), false)] {
-        let rig = Rig::new();
-        let (supervisor, _) = rig.start().await;
-        let volume = stopped_with_a_layer(&rig, &supervisor, key).await;
-        let before = rig.record(volume);
-        rig.calls();
-        let forgotten = supervisor.forget(volume, VolumeKept).await;
-        if is_refused {
-            assert!(
-                matches!(
-                    forgotten,
-                    Err(Error::Refused {
-                        why: Why::LayerNotStored,
-                        ..
-                    })
-                ),
-                "{forgotten:?}"
-            );
-            assert_eq!(rig.record(volume), before);
-            assert!(rig.calls().is_empty());
-        } else {
-            forgotten.unwrap();
-            assert_eq!(rig.record(volume), None);
-        }
-    }
 }
 
 #[tokio::test]

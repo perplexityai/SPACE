@@ -9,8 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::time::Duration;
 
 use pplx_space_disk_record::{
-    FailReason, LOCK_FILE, Layer, LocalFile, NewWrite, Phase, RECORD_FILE, Record, RecordDir,
-    RecordError, SealedLayer,
+    FailReason, LOCK_FILE, Layer, LocalFile, Phase, RECORD_FILE, Record, RecordDir, RecordError,
 };
 use tokio::sync::Notify;
 use tokio::time::Instant;
@@ -19,7 +18,7 @@ use uuid::Uuid;
 use super::{
     DeviceEnd, Found, OpenReport, RootSync, Step as Cut, StopMode, Stopped, Supervisor, VolumeSpec,
 };
-use crate::ForgetMode::VolumeKept;
+use crate::ForgetMode::VolumeDeleted;
 use crate::Rested;
 use crate::control::RestAnswer;
 use crate::control::{BlockNumber, MgrPhase};
@@ -260,7 +259,7 @@ async fn a_device_id_is_the_lowest_free_one_and_is_held_until_the_record_is_forg
         supervisor.serve(spec.clone()).await,
         Err(Error::NoDeviceId { .. })
     ));
-    supervisor.forget(first, VolumeKept).await.unwrap();
+    supervisor.forget(first, VolumeDeleted).await.unwrap();
     assert_eq!(supervisor.serve(spec.clone()).await.unwrap(), device(7));
     // A tag is taken from the source for each serve of a new volume, also
     // for the two that found no free ID.
@@ -468,7 +467,7 @@ async fn a_record_of_another_boot_is_listed_and_no_verb_touches_it() {
         .unwrap_err();
     assert!(other_boot(served) && other_boot(stopped));
     assert!(other_boot(
-        supervisor.forget(spec.id, VolumeKept).await.unwrap_err()
+        supervisor.forget(spec.id, VolumeDeleted).await.unwrap_err()
     ));
     assert_eq!(bytes(&rig, spec.id), before);
     assert!(rig.calls().is_empty());
@@ -757,7 +756,7 @@ async fn a_stop_whose_kill_fails_or_leaves_the_program_is_an_error() {
     assert!(matches!(stopped, Err(Error::StillRunning { volume }) if volume == spec.id));
     assert_eq!(phase_of(&rig, spec.id), Some(Phase::Stopping));
     // The record stays while the program runs.
-    let forgotten = supervisor.forget(spec.id, VolumeKept).await;
+    let forgotten = supervisor.forget(spec.id, VolumeDeleted).await;
     assert!(matches!(forgotten, Err(Error::StillRunning { volume }) if volume == spec.id));
     rig.host.fail_kill.store(true, SeqCst);
     let host_error = |result: Result<(), Error>| match result {
@@ -772,7 +771,7 @@ async fn a_stop_whose_kill_fails_or_leaves_the_program_is_an_error() {
     // A host that does not say whether the program runs is an error.
     rig.host.mute.store(true, SeqCst);
     assert_eq!(
-        host_error(supervisor.forget(spec.id, VolumeKept).await.map(drop)),
+        host_error(supervisor.forget(spec.id, VolumeDeleted).await.map(drop)),
         NO_ANSWER
     );
     assert_eq!(phase_of(&rig, spec.id), Some(Phase::Stopping));
@@ -801,7 +800,7 @@ async fn forget_is_refused_while_the_record_starts_or_serves_and_removes_only_th
     let rig = Rig::new();
     let (supervisor, _) = rig.start().await;
     supervisor
-        .forget(Uuid::from_u128(9), VolumeKept)
+        .forget(Uuid::from_u128(9), VolumeDeleted)
         .await
         .unwrap();
     let starting = rig.spec(1);
@@ -813,7 +812,7 @@ async fn forget_is_refused_while_the_record_starts_or_serves_and_removes_only_th
     rig.calls();
     for (spec, phase) in [(&starting, Phase::Starting), (&serving, Phase::Serving)] {
         let before = bytes(&rig, spec.id);
-        let forgotten = supervisor.forget(spec.id, VolumeKept).await;
+        let forgotten = supervisor.forget(spec.id, VolumeDeleted).await;
         assert_eq!(refused(forgotten), Some((phase, Why::NotStopped)));
         assert_eq!(bytes(&rig, spec.id), before);
     }
@@ -824,13 +823,13 @@ async fn forget_is_refused_while_the_record_starts_or_serves_and_removes_only_th
     put(&rig, &ended, BOOT, 8, used_up);
     supervisor.stop(serving.id, StopMode::Forced).await.unwrap();
     for spec in [&serving, &ended] {
-        supervisor.forget(spec.id, VolumeKept).await.unwrap();
+        supervisor.forget(spec.id, VolumeDeleted).await.unwrap();
         let entries = std::fs::read_dir(rig.config.directory_of(spec.id)).unwrap();
         let mut names: Vec<_> = entries.map(|entry| entry.unwrap().file_name()).collect();
         names.sort();
         assert_eq!(names, [LOCK_FILE, "write.data"]);
         assert_eq!(supervisor.endpoint(spec.id), None);
-        supervisor.forget(spec.id, VolumeKept).await.unwrap();
+        supervisor.forget(spec.id, VolumeDeleted).await.unwrap();
     }
 }
 
@@ -968,7 +967,7 @@ async fn the_longest_limit_is_no_limit_and_a_limit_of_zero_is_refused() {
     assert_eq!(supervisor.serve(spec.clone()).await.unwrap(), device(7));
     let stopped = supervisor.stop(spec.id, StopMode::Clean).await.unwrap();
     assert_eq!((stopped.clean_answered, stopped.killed), (true, false));
-    supervisor.forget(spec.id, VolumeKept).await.unwrap();
+    supervisor.forget(spec.id, VolumeDeleted).await.unwrap();
     assert_eq!(longest.record(spec.id), None);
 }
 
@@ -992,10 +991,10 @@ async fn after_a_close_every_call_is_closed_and_nothing_is_written() {
     let forced = supervisor.stop(absent, StopMode::Forced).await;
     assert!(closed(clean.map(drop)) && closed(forced.map(drop)));
     assert!(closed(
-        supervisor.forget(stopped.id, VolumeKept).await.map(drop)
+        supervisor.forget(stopped.id, VolumeDeleted).await.map(drop)
     ));
     assert!(closed(
-        supervisor.forget(absent, VolumeKept).await.map(drop)
+        supervisor.forget(absent, VolumeDeleted).await.map(drop)
     ));
     assert!(closed(supervisor.start().await.map(drop)));
     assert!(closed(supervisor.volumes().await.map(drop)));
@@ -1090,7 +1089,7 @@ async fn a_forget_runs_to_its_end_when_its_caller_goes_away() {
     let (supervisor, _) = rig.start().await;
     rig.calls();
     rig.host.hold_state.store(true, SeqCst);
-    let caller = tokio::spawn(async move { supervisor.forget(spec.id, VolumeKept).await });
+    let caller = tokio::spawn(async move { supervisor.forget(spec.id, VolumeDeleted).await });
     let begin = Instant::now();
     while lock(&rig.log).is_empty() {
         assert!(begin.elapsed() < SECOND, "the forget asked nothing");
@@ -1219,9 +1218,9 @@ async fn adv_forget_twice(fault: bool) {
     supervisor.stop(one.id, StopMode::Forced).await.unwrap();
     if fault {
         fail_next_change(&supervisor);
-        supervisor.forget(one.id, VolumeKept).await.unwrap_err();
+        supervisor.forget(one.id, VolumeDeleted).await.unwrap_err();
     }
-    supervisor.forget(one.id, VolumeKept).await.unwrap();
+    supervisor.forget(one.id, VolumeDeleted).await.unwrap();
     assert_eq!(rig.record(one.id), None);
     for number in 2..=4 {
         let served = supervisor.serve(rig.spec(number)).await;
@@ -1266,7 +1265,7 @@ async fn a_forget_of_a_volume_whose_record_is_gone_gives_the_device_id_back() {
     supervisor.serve(one.clone()).await.unwrap();
     supervisor.stop(one.id, StopMode::Forced).await.unwrap();
     std::fs::remove_file(rig.config.directory_of(one.id).join(RECORD_FILE)).unwrap();
-    supervisor.forget(one.id, VolumeKept).await.unwrap();
+    supervisor.forget(one.id, VolumeDeleted).await.unwrap();
     assert_eq!(supervisor.serve(rig.spec(2)).await.unwrap(), device(7));
 }
 
@@ -1299,10 +1298,10 @@ async fn a_record_that_cannot_be_read_after_its_failed_removal_holds_its_device_
     supervisor.serve(one.clone()).await.unwrap();
     supervisor.stop(one.id, StopMode::Forced).await.unwrap();
     fail_next_change(&supervisor);
-    // The forget reads first and again before the removal; the read that
-    // fails is the one after the sync.
-    fail_read(&supervisor, 3);
-    let forgotten = supervisor.forget(one.id, VolumeKept).await;
+    // The forget reads first; the read that fails is the one after the
+    // failed removal.
+    fail_read(&supervisor, 2);
+    let forgotten = supervisor.forget(one.id, VolumeDeleted).await;
     assert!(
         matches!(forgotten, Err(Error::Record { .. })),
         "{forgotten:?}"
@@ -1315,7 +1314,7 @@ async fn a_record_that_cannot_be_read_after_its_failed_removal_holds_its_device_
         matches!(second, Err(Error::NoDeviceId { .. })),
         "{second:?}"
     );
-    supervisor.forget(one.id, VolumeKept).await.unwrap();
+    supervisor.forget(one.id, VolumeDeleted).await.unwrap();
     assert_eq!(supervisor.serve(two).await.unwrap(), device(7));
 }
 
@@ -1328,7 +1327,7 @@ async fn a_failed_removal_that_leaves_no_record_gives_the_device_id_back_at_once
     supervisor.serve(one.clone()).await.unwrap();
     supervisor.stop(one.id, StopMode::Forced).await.unwrap();
     fail_next_change(&supervisor);
-    let forgotten = supervisor.forget(one.id, VolumeKept).await;
+    let forgotten = supervisor.forget(one.id, VolumeDeleted).await;
     assert!(
         matches!(forgotten, Err(Error::Record { .. })),
         "{forgotten:?}"
@@ -1411,13 +1410,13 @@ async fn forget_keeps_the_record_and_the_device_id_until_the_device_is_ended() {
         .stop(spec.id, StopMode::Forced)
         .await
         .unwrap_err();
-    let forgotten = supervisor.forget(spec.id, VolumeKept).await;
+    let forgotten = supervisor.forget(spec.id, VolumeDeleted).await;
     assert_eq!(device_error(forgotten), "a made-up failure of the end");
     assert_eq!(phase_of(&rig, spec.id), Some(Phase::Stopping));
     assert_eq!(supervisor.serve(rig.spec(2)).await.unwrap(), device(8));
     rig.devices.fail_end.store(false, SeqCst);
     rig.devices.not_there.store(true, SeqCst);
-    let forgotten = supervisor.forget(spec.id, VolumeKept).await.unwrap();
+    let forgotten = supervisor.forget(spec.id, VolumeDeleted).await.unwrap();
     assert_eq!(forgotten, DeviceEnd::NotThere);
     assert_eq!(rig.record(spec.id), None);
     assert_eq!(supervisor.serve(rig.spec(3)).await.unwrap(), device(7));
@@ -1452,7 +1451,7 @@ async fn a_device_with_another_owner_tag_is_never_ended() {
     let stopped = supervisor.stop(spec.id, StopMode::Forced).await;
     assert_eq!(device_error(stopped), other);
     assert_eq!(
-        device_error(supervisor.forget(spec.id, VolumeKept).await),
+        device_error(supervisor.forget(spec.id, VolumeDeleted).await),
         other
     );
     assert_eq!(phase_of(&rig, spec.id), Some(Phase::Stopping));
@@ -1468,7 +1467,7 @@ async fn a_device_with_another_owner_tag_is_never_ended() {
         .unwrap();
     let stopped = supervisor.stop(failed.id, StopMode::Forced).await.unwrap();
     assert_eq!(stopped.device, DeviceEnd::NotOurs);
-    let forgotten = supervisor.forget(failed.id, VolumeKept).await.unwrap();
+    let forgotten = supervisor.forget(failed.id, VolumeDeleted).await.unwrap();
     assert_eq!(forgotten, DeviceEnd::NotOurs);
     assert_eq!(rig.record(failed.id), None);
     assert_eq!(supervisor.serve(rig.spec(3)).await.unwrap(), device(9));
@@ -1487,7 +1486,7 @@ async fn a_device_end_that_hangs_ends_at_its_limit() {
     assert_eq!(begin.elapsed().as_secs(), 10);
     // The record and the device ID stay, and no second call is made while the
     // first one runs.
-    let forgotten = supervisor.forget(spec.id, VolumeKept).await.unwrap();
+    let forgotten = supervisor.forget(spec.id, VolumeDeleted).await.unwrap();
     assert_eq!(forgotten, DeviceEnd::NotInTime);
     assert_eq!(phase_of(&rig, spec.id), Some(Phase::Stopping));
     assert_eq!(ends(&rig), ["end 7 100"]);
@@ -1558,7 +1557,7 @@ async fn a_stop_and_a_forget_drop_the_descriptor_before_the_device_ends() {
     supervisor.fail_flush(other.id).await.unwrap();
     rig.host.die(other.id);
     want.store(2, SeqCst);
-    supervisor.forget(other.id, VolumeKept).await.unwrap();
+    supervisor.forget(other.id, VolumeDeleted).await.unwrap();
     assert_eq!(*lock(&seen), [true, true]);
 }
 
@@ -1574,7 +1573,7 @@ async fn a_forget_keeps_the_record_of_a_flush_that_failed_while_the_device_ended
         one.inner.entries().get_mut(&id).unwrap().flush_failed = true;
         fail_next_change(&one);
     }));
-    let forgotten = supervisor.forget(spec.id, VolumeKept).await;
+    let forgotten = supervisor.forget(spec.id, VolumeDeleted).await;
     assert!(
         matches!(forgotten, Err(Error::Record { .. })),
         "{forgotten:?}"
@@ -1598,14 +1597,14 @@ async fn a_forget_that_writes_a_failed_flush_keeps_the_record_until_the_next_one
     supervisor.fail_flush(spec.id).await.unwrap_err();
     lock(&supervisor.inner.unwritable).remove(&spec.id);
     rig.calls();
-    let forgotten = supervisor.forget(spec.id, VolumeKept).await;
+    let forgotten = supervisor.forget(spec.id, VolumeDeleted).await;
     assert!(found_a_flush(&forgotten), "{forgotten:?}");
     let failed = FailReason::FlushFailed;
     assert_eq!(phase_of(&rig, spec.id), Some(Phase::Failed(failed)));
     assert_eq!(supervisor.state(spec.id), Some(VolumeState::Failed(failed)));
     assert!(ends(&rig).is_empty());
     assert_eq!(supervisor.serve(rig.spec(2)).await.unwrap(), device(8));
-    let forgotten = supervisor.forget(spec.id, VolumeKept).await.unwrap();
+    let forgotten = supervisor.forget(spec.id, VolumeDeleted).await.unwrap();
     assert_eq!(forgotten, DeviceEnd::Ended);
     assert_eq!(rig.record(spec.id), None);
     assert_eq!(supervisor.serve(rig.spec(3)).await.unwrap(), device(7));
@@ -1621,7 +1620,7 @@ async fn a_forget_keeps_the_record_of_a_flush_it_finds_after_the_device_ended() 
     *lock(&rig.devices.at_end) = Some(Arc::new(move || {
         one.inner.entries().get_mut(&id).unwrap().flush_failed = true;
     }));
-    let forgotten = supervisor.forget(spec.id, VolumeKept).await;
+    let forgotten = supervisor.forget(spec.id, VolumeDeleted).await;
     *lock(&rig.devices.at_end) = None;
     assert!(found_a_flush(&forgotten), "{forgotten:?}");
     let failed = FailReason::FlushFailed;
@@ -1632,7 +1631,7 @@ async fn a_forget_keeps_the_record_of_a_flush_it_finds_after_the_device_ended() 
     rig.calls();
     // The next forget asks for the end again; the device is not there.
     rig.devices.not_there.store(true, SeqCst);
-    let forgotten = supervisor.forget(spec.id, VolumeKept).await.unwrap();
+    let forgotten = supervisor.forget(spec.id, VolumeDeleted).await.unwrap();
     assert_eq!(forgotten, DeviceEnd::NotThere);
     assert_eq!(ends(&rig), ["end 7 100"]);
     assert_eq!(rig.record(spec.id), None);
@@ -1662,7 +1661,7 @@ async fn a_serve_that_waited_for_the_old_device_makes_no_volume_after_a_forget()
     let rig = Rig::new();
     let (supervisor, spec, served) = held_serve(&rig).await;
     supervisor.stop(spec.id, StopMode::Forced).await.unwrap();
-    supervisor.forget(spec.id, VolumeKept).await.unwrap();
+    supervisor.forget(spec.id, VolumeDeleted).await.unwrap();
     rig.calls();
     supervisor.inner.go.notify_one();
     let served = served.await.unwrap();
@@ -1688,7 +1687,7 @@ async fn a_serve_that_waited_for_the_old_device_leaves_a_record_that_replaced_it
     let rig = Rig::new();
     let (supervisor, spec, served) = held_serve(&rig).await;
     supervisor.stop(spec.id, StopMode::Forced).await.unwrap();
-    supervisor.forget(spec.id, VolumeKept).await.unwrap();
+    supervisor.forget(spec.id, VolumeDeleted).await.unwrap();
     supervisor.serve(spec.clone()).await.unwrap();
     let new = rig.record(spec.id);
     rig.calls();
@@ -1773,7 +1772,7 @@ async fn a_failed_start_whose_program_could_not_be_killed_starts_no_second_one()
     let again = supervisor.serve(spec.clone()).await;
     assert_eq!(refused(again), Some((Phase::Stopping, Why::Ended)));
     assert!(rig.calls().is_empty());
-    let forgotten = supervisor.forget(spec.id, VolumeKept).await;
+    let forgotten = supervisor.forget(spec.id, VolumeDeleted).await;
     let running = matches!(forgotten, Err(Error::StillRunning { volume }) if volume == spec.id);
     assert!(running, "{forgotten:?}");
     assert_eq!(phase_of(&rig, spec.id), Some(Phase::Stopping));
@@ -1857,48 +1856,4 @@ async fn a_rest_whose_mark_fails_after_the_write_leaves_no_endpoint() {
     let again = supervisor.rest(spec.id, SECOND).await.unwrap();
     assert_eq!(again, Rested::AtRest);
     assert_eq!(supervisor.endpoint(spec.id), None);
-}
-
-#[tokio::test]
-async fn a_forget_keeps_the_record_of_a_layer_sealed_while_the_device_ended() {
-    let rig = Rig::new();
-    let (supervisor, spec) = serving(&rig).await;
-    supervisor.stop(spec.id, StopMode::Forced).await.unwrap();
-    let told = Arc::new(Notify::new());
-    *lock(&supervisor.inner.stop_at) = Some((Cut::ForgetDeviceEnded, Arc::clone(&told)));
-    let (one, volume) = (supervisor.clone(), spec.id);
-    let forgetting = tokio::spawn(async move { one.forget(volume, VolumeKept).await });
-    told.notified().await;
-    let record = rig.record(spec.id).unwrap();
-    let sealed = SealedLayer {
-        id: record.write.id,
-        size: 10,
-        local: LocalFile {
-            file: record.write.data.clone(),
-            digest: None,
-        },
-        key: None,
-    };
-    let next = NewWrite {
-        id: Uuid::from_u128(77),
-        data: "next.data".to_owned(),
-        index: "next.index".to_owned(),
-    };
-    let dir = RecordDir::open(&rig.config.directory_of(spec.id)).unwrap();
-    dir.seal(&record.identity(), record.write.id, sealed, next)
-        .unwrap();
-    let after_seal = rig.record(spec.id);
-    supervisor.inner.go.notify_one();
-    let forgotten = forgetting.await.unwrap();
-    assert!(
-        matches!(
-            forgotten,
-            Err(Error::Refused {
-                why: Why::LayerNotStored,
-                ..
-            })
-        ),
-        "{forgotten:?}"
-    );
-    assert_eq!(rig.record(spec.id), after_seal);
 }

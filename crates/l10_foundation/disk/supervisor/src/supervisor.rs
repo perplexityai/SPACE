@@ -77,8 +77,6 @@ pub struct Stopped {
 /// What the caller of [`Supervisor::forget`] says of the volume.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ForgetMode {
-    /// The volume lives on. A record that names a layer with no key stays.
-    VolumeKept,
     /// The volume was deleted, so no layer of it is needed again.
     VolumeDeleted,
 }
@@ -330,12 +328,6 @@ fn same_serve(record: &Record, spec: &VolumeSpec) -> Result<(), Why> {
         && record.layers.iter().zip(&spec.layers).all(|(here, asked)| here.is_listed_as(asked))
         && record.write == spec.write;
     if same { Ok(()) } else { Err(Why::OtherSpec) }
-}
-
-/// Why a forget that keeps the volume keeps `record` too.
-fn kept_for(record: &Record) -> Option<Why> {
-    let unstored = record.layers.iter().any(|layer| layer.key.is_none());
-    unstored.then_some(Why::LayerNotStored)
 }
 
 /// Whether the program that answers is the one of the record.
@@ -1492,10 +1484,8 @@ impl Supervisor {
     /// on. When the flush fails while the device is ended, the device can be
     /// ended and the record still there; the next forget removes it.
     ///
-    /// A record that names a layer with no key is [`Error::Refused`] with
-    /// [`Why::LayerNotStored`], and nothing is done, unless `mode` is
-    /// [`ForgetMode::VolumeDeleted`]. The layer's file can be the only copy,
-    /// and the next boot's start removes no tree that has no record.
+    /// There is no forget of a volume that lives on yet: its record can be
+    /// the only pointer to its writes.
     ///
     /// The record is the only pointer to a write file that may hold bytes
     /// that nobody else has. So it never goes in one step: a record that
@@ -1522,12 +1512,6 @@ impl Supervisor {
         }
         if let phase @ (Phase::Starting | Phase::Serving) = record.phase {
             let why = Why::NotStopped;
-            return Err(Error::Refused { volume, phase, why });
-        }
-        if mode == ForgetMode::VolumeKept
-            && let Some(why) = kept_for(&record)
-        {
-            let phase = record.phase;
             return Err(Error::Refused { volume, phase, why });
         }
         inner.gone(volume).await?;
@@ -1562,33 +1546,11 @@ impl Supervisor {
         if device == DeviceEnd::NotOurs {
             inner.foreign().insert(record.device_id);
         }
-        // Read again: a seal can have added a layer with no key while the
-        // device was ended.
-        if mode == ForgetMode::VolumeKept
-            && let Some(why) = inner.read(volume).await?.as_ref().and_then(kept_for)
-        {
-            let phase = record.phase;
-            return Err(Error::Refused { volume, phase, why });
-        }
         let writing = inner.writing().await?;
-        // A seal by another owner can still come in here, so the removal
-        // looks once more, under the record's lock.
-        let phase = record.phase;
-        let left = Arc::new(AtomicBool::default());
-        let found = Arc::clone(&left);
         let remove = move |dir: &RecordDir| match mode {
-            ForgetMode::VolumeKept => {
-                let removed = dir.remove_stored(&record.identity())?;
-                found.store(!removed, SeqCst);
-                Ok(())
-            }
             ForgetMode::VolumeDeleted => dir.remove(&record.identity()),
         };
         match inner.change(&writing, volume, false, remove).await {
-            Ok(()) if left.load(SeqCst) => {
-                let why = Why::LayerNotStored;
-                Err(Error::Refused { volume, phase, why })
-            }
             Ok(()) => {
                 inner.at(Step::ForgetRemoved).await;
                 inner.remove_entry(volume);
