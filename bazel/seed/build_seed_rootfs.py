@@ -2,7 +2,7 @@
 
 Split into two cacheable stages:
 1. ``base`` (``//bazel/seed:base_rootfs``): assembles the Ubuntu 26.04 (resolute)
-   minimal bootable ext4 image from Bazel-managed ``rules_distroless`` apt
+   minimal bootable ext4 image from Bazel-managed ``perplexity_rules_distroless`` apt
    layers, CA certificates, and checked-in static guest configuration under
    ``bazel/seed/rootfs_files/``. Has zero dependency on ``spaced`` or
    ``spaced-svc`` so Rust edits reuse the cached base image.
@@ -168,7 +168,7 @@ MASKED_SYSTEMD_UNITS = (
 )
 
 # Standard Debian update-alternatives symlinks normally created by package
-# postinst scripts (rules_distroless unpacks .deb data without running postinst).
+# postinst scripts (perplexity_rules_distroless unpacks .deb data without running postinst).
 _DEBIAN_ALTERNATIVES: tuple[tuple[str, str, str], ...] = (
     ("awk", "usr/bin/awk", "/usr/bin/mawk"),
     ("nawk", "usr/bin/nawk", "/usr/bin/mawk"),

@@ -1,0 +1,22 @@
+sources:
+  - urls: [https://snapshot.ubuntu.com/ubuntu/20261201T000000Z]
+    suites: [noble, noble-updates, noble-security]
+    components: [main, universe]
+    architectures: [amd64]
+    # The lockfile pins every package by SHA-256.
+    allow_unsigned: true
+
+packages:
+  - btrfs-progs
+  - ca-certificates
+  - containerd
+  - cryptsetup-bin
+  - dmsetup
+  - e2fsprogs
+  - iproute2
+  - kmod
+  - nftables
+  - openssh-client
+  - procps
+  - sudo
+  - util-linux

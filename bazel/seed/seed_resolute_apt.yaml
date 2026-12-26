@@ -1,0 +1,49 @@
+sources:
+  - urls: [https://snapshot.ubuntu.com/ubuntu/20260908T000000Z]
+    suites: [resolute, resolute-updates, resolute-security]
+    components: [main, universe]
+    architectures: [amd64, arm64]
+    # The lockfile pins every package by SHA-256.
+    allow_unsigned: true
+
+packages:
+  - apt
+  - base-files
+  - base-passwd
+  - bash
+  - ca-certificates
+  - coreutils
+  - curl
+  - dash
+  - diffutils
+  - dpkg
+  - findutils
+  - gnu-coreutils
+  - grep
+  - gzip
+  - hostname
+  - iproute2
+  - iputils-ping
+  - kmod
+  - libc-bin
+  - libpam-modules
+  - libpam-modules-bin
+  - libpam-runtime
+  - login
+  - mawk
+  - mount
+  - ncurses-base
+  - netbase
+  - openssh-client
+  - openssh-server
+  - passwd
+  - procps
+  - python3
+  - sed
+  - sudo
+  - sudo-rs
+  - systemd
+  - systemd-sysv
+  - tar
+  - tzdata
+  - util-linux
