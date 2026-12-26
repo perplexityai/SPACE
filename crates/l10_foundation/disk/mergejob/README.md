@@ -18,16 +18,19 @@ Until the driver has looked at a new serving it still holds the one before. The 
 
 Before an ordinary detach the caller calls `Driver::detach`, under the lock of `with_served`. It drops the job, and from then on the driver plans no new one for that serving. It answers `Detach::NotYet` while a job is left, and until then the caller keeps the serving in the list and asks again: a sent register still needs its clear, which the driver repeats until it is answered. An offer must be answered first.
 
-With no job left the answer is one of two, and the serving may end on both:
+With no job left the answer is one of three, and the serving may end on all of them:
 
 | Answer | The first caller |
 |---|---|
 | `Detach::Done` | Ends the serving. |
-| `Detach::DoneClearRefused` | Ends the serving, does not take the prepared row as removed, notes the volume and has the row removed by other means. Asking again gives the same answer. |
+| `Detach::DoneClearRefused` | Ends the serving, does not take the prepared row as removed, notes the volume and has the row removed by other means. |
+| `Detach::DoneClearUnknown` | Ends the serving, does not take the row as removed, notes the volume and has the row checked by other means. |
 
-The control plane answers a clear with no when the row is not this serving's to remove. The merge then ends the job and the driver does not send that clear again, so a row may be left. The driver writes a WARN line with the volume, the merged layer and the reason. One refused clear in a serving is enough, also when a later clear succeeds. An answer that comes after a move is not counted. The driver holds this in memory for the serving only: a next serving starts without it, and so does a new process, so `Done` does not prove that no row is left.
+The control plane answers a clear with no when the row is not this serving's to remove. The merge then ends the job and, as a rule, the driver does not send that clear again. It does send it again when the merge could not write the job file after the answer, or got no result because the serving ended, and a later serving finds the job in the same directory. Each refusal that the driver hears is a WARN line with the volume, the merged layer and the reason.
 
-A serving that ends before `detach` gave `Done` or `DoneClearRefused`, at a stop of the process or a forced detach, leaves the clear to whoever opens the same directory next; for a volume that never comes back the caller has to remove the row by other means.
+The driver notes a row when it sends a register or a clear for it, by volume and merged layer. It notes a refusal the moment it hears it, and keeps both in memory across servings, moves, a new call of `run` and a volume that leaves the list and comes back. A note goes only when a clear of that same row is answered as done, when the record is seen to hold the row's layer, by `adopted` or in the list, or, for a row never refused, when its register is refused. So `DoneClearUnknown` is also the answer after a move that comes once a register was sent, answered or not; a refusal of the same volume comes first. A good clear of another row changes nothing, and a removal by other means is not seen, so later servings of the volume answer the same until the process ends. Memory grows by one note per row that never goes, also for volumes that left for good. A new process starts with none, so `Done` does not prove that no row is left.
+
+A serving that ends before `detach` gave an answer other than `NotYet`, at a stop of the process or a forced detach, leaves the clear to whoever opens the same directory next; for a volume that never comes back the caller has to remove the row by other means.
 
 A volume that comes back with a new directory leaves the job file, the merged file and any prepared row of its first serving behind. The driver reads only the new directory and calls no clear for the old job.
 

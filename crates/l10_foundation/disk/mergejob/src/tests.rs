@@ -1672,30 +1672,186 @@ async fn a_detach_says_that_a_clear_was_refused() {
     process.moved(one, 0).unwrap();
     assert_eq!(process.detach(one, 0), Ok(Detach::DoneClearRefused));
 
-    // The next serving does not have it.
-    world.serve_again_in_place(one);
-    world.until(one, Call::Upload, 3).await;
-    assert_eq!(process.detach(one, 1), Ok(Detach::NotYet));
-    world.release();
-    pass(MINUTE).await;
-    assert_eq!(process.detach(one, 1), Ok(Detach::Done));
     process.stop().await;
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_refusal_that_comes_after_a_move_is_not_told() {
-    let world = World::new();
-    let one = volume(1);
+/// A process whose first clear of `one` is sent and answered as `clear` says.
+async fn first_clear(world: &Arc<World>, one: Uuid, clear: Mode) -> Process {
     world.serve(one, 70);
-    world.set(one, Call::Clear, Mode::Refuse);
+    world.set(one, Call::Clear, clear);
     world.set(one, Call::Upload, Mode::Held);
-    world.move_during(one, Call::Clear);
     let process = world.start();
     world.until(one, Call::Upload, 1).await;
     process.drop_job(one, 0).unwrap();
     world.release();
     world.until(one, Call::Clear, 1).await;
-    pass(MINUTE).await;
-    assert_eq!(process.detach(one, 0), Ok(Detach::Done));
+    pass(SECOND).await;
+    process
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refusal_that_comes_after_a_move_is_told() {
+    let world = World::new();
+    let one = volume(1);
+    world.move_during(one, Call::Clear);
+    let process = first_clear(&world, one, Mode::Refuse).await;
+    assert_eq!(process.detach(one, 0), Ok(Detach::DoneClearRefused));
     process.stop().await;
+}
+
+// The next serving has a new directory, so it has no job and sends no clear.
+#[tokio::test(start_paused = true)]
+async fn a_refusal_that_comes_after_its_serving_ended_is_told_by_the_next() {
+    let world = World::new();
+    let one = volume(1);
+    world.end_during(one, Call::Clear);
+    let process = first_clear(&world, one, Mode::Refuse).await;
+    world.serve_anew(one);
+    world.cut(one, 1);
+    pass(MINUTE).await;
+    assert_eq!(world.times(one, Call::Clear).len(), 1);
+    assert_eq!(process.detach(one, 1), Ok(Detach::DoneClearRefused));
+    process.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refusal_is_told_by_a_later_serving_also_after_the_volume_left() {
+    let world = World::new();
+    let one = volume(1);
+    let process = first_clear(&world, one, Mode::Refuse).await;
+    world.unserve(one);
+    pass(MINUTE).await;
+    let uploads = world.times(one, Call::Upload).len();
+    world.serve(one, 70);
+    world.until(one, Call::Upload, uploads + 1).await;
+    // A good clear of another row takes nothing back.
+    world.set(one, Call::Clear, Mode::Answer);
+    assert_eq!(process.detach(one, 0), Ok(Detach::NotYet));
+    world.release();
+    pass(MINUTE).await;
+    assert_eq!(world.times(one, Call::Clear).len(), 2);
+    assert_eq!(process.detach(one, 0), Ok(Detach::DoneClearRefused));
+    process.stop().await;
+}
+
+// The next serving finds the job still owing its clear and sends it again.
+#[tokio::test(start_paused = true)]
+async fn a_good_clear_of_the_row_takes_a_refusal_back() {
+    let world = World::new();
+    let one = volume(1);
+    world.end_during(one, Call::Clear);
+    let process = first_clear(&world, one, Mode::Refuse).await;
+    world.set(one, Call::Clear, Mode::Answer);
+    world.serve_again_in_place(one);
+    pass(MINUTE).await;
+    assert_eq!(world.times(one, Call::Clear).len(), 2);
+    assert_eq!(process.detach(one, 1), Ok(Detach::NotYet));
+    world.release();
+    pass(2 * MINUTE).await;
+    assert_eq!(process.detach(one, 1), Ok(Detach::Done));
+    process.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_detach_after_a_move_says_that_a_call_has_no_answer() {
+    for (call, mode) in [
+        (Call::Register, Mode::Hang),
+        (Call::Register, Mode::Fail),
+        (Call::Clear, Mode::Hang),
+        (Call::Clear, Mode::Fail),
+        // The register was answered and no clear is owed yet.
+        (Call::Upload, Mode::Hang),
+    ] {
+        let world = World::new();
+        let one = volume(1);
+        let process = if call == Call::Clear {
+            first_clear(&world, one, mode).await
+        } else {
+            world.serve(one, 70);
+            world.set(one, call, mode);
+            let process = world.start();
+            world.until(one, call, 1).await;
+            pass(SECOND).await;
+            process
+        };
+        process.moved(one, 0).unwrap();
+        let got = process.detach(one, 0);
+        assert_eq!(got, Ok(Detach::DoneClearUnknown), "{call:?} {mode:?}");
+        process.stop().await;
+    }
+}
+
+// The clear is answered and the driver has not put its result back.
+#[tokio::test(start_paused = true)]
+async fn a_refusal_heard_is_told_when_the_result_of_the_clear_is_lost() {
+    for lost_by in ["a move by the call", "a move in the record", "a new run"] {
+        let acts = ActsRuntime::new();
+        let world = World::new();
+        let one = volume(1);
+        world.serve(one, 70);
+        world.set(one, Call::Clear, Mode::Refuse);
+        world.set(one, Call::Upload, Mode::Held);
+        let mut process = world.start_with_acts_on(Some(acts.handle()));
+        while world.times(one, Call::Upload).is_empty() {
+            pass(SECOND).await;
+            acts.turn();
+        }
+        process.drop_job(one, 0).unwrap();
+        world.release();
+        while world.times(one, Call::Clear).is_empty() {
+            pass(SECOND).await;
+            acts.turn();
+        }
+        match lost_by {
+            "a move by the call" => process.moved(one, 0).unwrap(),
+            "a move in the record" => {
+                world.mark_moved(one);
+                pass(SECOND).await;
+            }
+            _ => {
+                // The clear that the new run sends is never answered.
+                world.set(one, Call::Clear, Mode::Hang);
+                process = process.run_again().await;
+                pass(SECOND).await;
+                process.moved(one, 0).unwrap();
+            }
+        }
+        let got = process.detach(one, 0);
+        assert_eq!(got, Ok(Detach::DoneClearRefused), "{lost_by}");
+        process.stop().await;
+    }
+}
+
+// The new process sends the clear that is owed, and no register.
+#[tokio::test(start_paused = true)]
+async fn a_detach_after_a_move_says_that_a_clear_of_an_older_row_has_no_answer() {
+    let world = World::new();
+    let one = volume(1);
+    first_clear(&world, one, Mode::Hang).await.stop().await;
+    let process = world.start();
+    world.until(one, Call::Clear, 2).await;
+    process.moved(one, 0).unwrap();
+    assert_eq!(process.detach(one, 0), Ok(Detach::DoneClearUnknown));
+    process.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_row_whose_layer_the_record_took_is_not_told() {
+    for told in [true, false] {
+        let world = World::new();
+        let one = volume(1);
+        let process = stored(&world, one).await;
+        let offer = process.driver.ready_merge(one, 0).unwrap().unwrap();
+        // The next job sends no register.
+        world.set(one, Call::Build, Mode::Hang);
+        if told {
+            process.adopted(one, 0, offer.merged).unwrap();
+        } else {
+            world.land(one, &offer);
+            pass(SECOND).await;
+        }
+        process.moved(one, 0).unwrap();
+        assert_eq!(process.detach(one, 0), Ok(Detach::Done), "{told}");
+        process.stop().await;
+    }
 }

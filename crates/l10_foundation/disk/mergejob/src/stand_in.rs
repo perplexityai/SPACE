@@ -91,6 +91,8 @@ struct Script {
     uploads: Vec<UploadRequest>,
     /// A call during which the record names a move.
     moves: Option<(Uuid, Call)>,
+    /// A call during which the serving ends, with no next one yet.
+    ends: Option<(Uuid, Call)>,
     files_at_move: BTreeMap<String, Vec<u8>>,
 }
 
@@ -382,6 +384,11 @@ impl World {
         self.script().moves = Some((volume, call));
     }
 
+    /// The serving ends while `call` runs, before its answer.
+    pub(crate) fn end_during(&self, volume: Uuid, call: Call) {
+        self.script().ends = Some((volume, call));
+    }
+
     /// The files of the volume when the record named the move.
     pub(crate) fn files_at_move(&self) -> BTreeMap<String, Vec<u8>> {
         self.script().files_at_move.clone()
@@ -639,6 +646,11 @@ impl World {
             script.files_at_move = files;
         }
         assert!(mode != Mode::Panic, "the stand-in panics");
+        let ends = self.script().ends == Some((volume, call));
+        if ends {
+            self.script().ends = None;
+            self.set_ended(volume);
+        }
         if mode == Mode::EndsTheStay {
             self.script().modes.remove(&(volume, call));
             self.lists().get_mut(&volume).unwrap().next_stay();
