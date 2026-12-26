@@ -80,5 +80,7 @@ mod port_undo;
 #[cfg(target_os = "linux")]
 mod port_undo_dropped;
 #[cfg(target_os = "linux")]
+mod port_undo_guards;
+#[cfg(target_os = "linux")]
 mod port_version;
 pub(crate) mod probe;

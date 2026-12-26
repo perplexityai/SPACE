@@ -295,7 +295,8 @@ impl Drop for InflightExclusiveGuard {
 
 /// The count of the write tasks of one write file that have not ended, under its uuid, so
 /// that an open of the same files can wait for them. An open counts itself too, and its cut
-/// of a torn index tail. It holds in this process only.
+/// of a torn index tail. An open, an undo and a `sync_for_undo` are counted alone: no other
+/// task is counted beside one. It holds in this process only.
 static WRITE_TASKS: parking_lot::Mutex<BTreeMap<Uuid, Weak<watch::Sender<usize>>>> =
     parking_lot::Mutex::new(BTreeMap::new());
 
@@ -310,31 +311,40 @@ fn write_tasks(uuid: Uuid) -> Arc<watch::Sender<usize>> {
     tasks
 }
 
+/// The value of the count while a task is counted alone.
+const ALONE: usize = usize::MAX;
+
 /// One write task, counted until it is dropped.
 struct WriteTask(Arc<watch::Sender<usize>>);
 
 impl WriteTask {
-    fn count(tasks: &Arc<watch::Sender<usize>>) -> Self {
-        tasks.send_modify(|count| *count += 1);
-        Self(Arc::clone(tasks))
+    /// Waits while a task is counted alone and counts one more, in one step.
+    async fn count(tasks: &Arc<watch::Sender<usize>>) -> Result<Self> {
+        Self::claim(tasks, |count| (count != ALONE).then(|| count + 1)).await
     }
-}
 
-impl WriteTask {
-    /// Waits until no task is counted and counts one, in one step, so that two callers
-    /// cannot both get past the wait.
+    /// Waits until no task is counted and counts one alone, in one step, so that two
+    /// callers cannot both get past the wait.
     async fn alone(tasks: &Arc<watch::Sender<usize>>) -> Result<Self> {
+        Self::claim(tasks, |count| (count == 0).then_some(ALONE)).await
+    }
+
+    /// `next` gives the count with this task in it, or `None` while the task must wait.
+    async fn claim(
+        tasks: &Arc<watch::Sender<usize>>,
+        next: fn(usize) -> Option<usize>,
+    ) -> Result<Self> {
         let mut seen = tasks.subscribe();
         loop {
-            seen.wait_for(|count| *count == 0)
+            seen.wait_for(|count| next(*count).is_some())
                 .await
                 .context("wait for the write tasks")?;
             let claimed = tasks.send_if_modified(|count| {
-                let free = *count == 0;
-                if free {
-                    *count = 1;
+                let claimed = next(*count);
+                if let Some(claimed) = claimed {
+                    *count = claimed;
                 }
-                free
+                claimed.is_some()
             });
             if claimed {
                 return Ok(Self(Arc::clone(tasks)));
@@ -345,7 +355,9 @@ impl WriteTask {
 
 impl Drop for WriteTask {
     fn drop(&mut self) {
-        self.0.send_modify(|count| *count -= 1);
+        self.0.send_modify(|count| {
+            *count = if *count == ALONE { 0 } else { *count - 1 };
+        });
     }
 }
 
@@ -542,6 +554,11 @@ pub async fn undo_unfinished_seal(
         "undo_unfinished_seal refused: an index file and its recorded length go together"
     );
     let header = undo_header(&data_file, "data").await?;
+    // An index file has a header that reads too, and the cut would take its records.
+    ensure!(
+        header.is_data_file(),
+        "undo_unfinished_seal refused: the data file is not a data file"
+    );
     // A write or a seal that was dropped still runs in its task, and the last step of a
     // seal can cut the file: it ends before anything here is read.
     let uuid = parse_uuid_field(&header.uuid).unwrap_or_else(Uuid::nil);
@@ -789,7 +806,7 @@ pub struct LsmtState {
     rw_tag: usize,
     sealed: AtomicBool,
     /// A write call passed its checks on this object.
-    wrote: AtomicBool,
+    pub(super) wrote: AtomicBool,
     /// [`LSMTFile::took_write`]: unlike `wrote` it counts what the files held at the open.
     pub(super) took_write: AtomicBool,
     /// [`LSMTFile::stop_writes_if_unwritten`] found the write file empty; `sealed` is set too.
@@ -1991,6 +2008,9 @@ impl LSMTFile {
         let start_blk = offset / ALIGNMENT;
         let end_blk = start_blk + data.len() as u64 / ALIGNMENT;
         let range = self.inflight.acquire_write(start_blk, end_blk).await;
+        // Before the checks and the marks of a write that was let in: an undo of these
+        // files through another object ends first, and a drop in this wait leaves no mark.
+        let counted = WriteTask::count(&self.write_tasks).await?;
         self.ensure_not_replaced()?;
         self.ensure_not_stopped()?;
         ensure!(!self.sealed.load(Ordering::Acquire), "File is sealed.");
@@ -2007,7 +2027,6 @@ impl LSMTFile {
             state: Arc::clone(&self.state),
         };
         let data = Bytes::copy_from_slice(data);
-        let counted = WriteTask::count(&self.write_tasks);
         let task = tokio::spawn(async move {
             let _counted = counted;
             let _range = range;
@@ -2034,8 +2053,9 @@ impl LSMTFile {
     /// limit of its own: it waits without limit for a write in flight and for a call on a
     /// file that hangs.
     ///
-    /// The call first waits for the writes in flight and for a `sync` that runs; a write
-    /// that comes then waits too. A drop of the call in these waits changes nothing: the
+    /// The call first waits for the writes in flight, for a `sync` that runs and for an
+    /// open, an undo or a `sync_for_undo` of the same write file through another object; a
+    /// write that comes then waits too. A drop of the call in these waits changes nothing: the
     /// waiting writes go on, and the call can be made again. After them the call is refused
     /// where a sync of this file has failed or the file is sealed already, with nothing
     /// written. Otherwise the file is sealed from there on: it takes no write, also when
@@ -2086,23 +2106,23 @@ impl LSMTFile {
             state: Arc::clone(&self.state),
         };
         let measured = async move {
-            file.write_tasks
-                .subscribe()
-                .wait_for(|count| *count == 0)
-                .await
-                .context("wait for the write tasks")?;
             let exclusive = file.inflight.acquire_exclusive().await;
+            // Before the wait for the count: the file that `stack_files` returned can
+            // write without end, and this object is refused whatever it does.
+            file.ensure_not_replaced()?;
             ensure!(
                 !file.sealed.load(Ordering::Acquire),
                 "sync_for_undo: the file is sealed"
             );
+            // Alone, so that no undo and no seal of these files runs beside the reading of
+            // the lengths.
+            let alone = WriteTask::alone(&file.write_tasks).await?;
             file.rw_data_file.wait_for_pool_writes().await;
             if let Some(ref index) = file.rw_index_file {
                 index.wait_for_pool_writes().await;
             }
-            let counted = WriteTask::count(&file.write_tasks);
             joined(tokio::spawn(async move {
-                let _counted = counted;
+                let _alone = alone;
                 let _exclusive = exclusive;
                 file.sync().await?;
                 let data_len = file.rw_data_file.size().await?;
@@ -2130,6 +2150,9 @@ impl LSMTFile {
         // reads go on. Then the lock of `sync`, with no await from there to the task of
         // the seal.
         let frozen = self.inflight.freeze_writes().await;
+        // An undo of these files through another object would cut off what this seal
+        // writes: it ends first. Before the flag, so that a drop here changes nothing too.
+        let counted = WriteTask::count(&self.write_tasks).await?;
         {
             let _no_sync = self.sync_lock.lock().await;
             self.ensure_not_replaced()?;
@@ -2156,7 +2179,6 @@ impl LSMTFile {
         let file = Self {
             state: Arc::clone(&self.state),
         };
-        let counted = WriteTask::count(&self.write_tasks);
         joined(tokio::spawn(async move {
             let _counted = counted;
             let _frozen = frozen;
