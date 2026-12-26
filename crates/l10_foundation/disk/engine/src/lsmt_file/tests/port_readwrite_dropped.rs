@@ -1,12 +1,15 @@
 //! Tests of a write whose future is dropped or whose pool call fails, and of the two
 //! refusals of an open that go with them. They are not in the ported source.
 
+use super::port_readonly::{chain, write_layer};
 use super::port_readwrite_open::{BLOCK, MIB, Upper, assert_message, refused, until_waits};
 use super::port_readwrite_write::{LAYOUTS, data_mapping, pattern, records_of, upper_mappings};
 use crate::lsmt_file::backend::local::LocalFile;
 use crate::lsmt_file::error::{Result, bail};
 use crate::lsmt_file::io::virtual_file::VirtualFile;
-use crate::lsmt_file::{LSMTFile, RwLayout, create_file_rw};
+use crate::lsmt_file::{
+    LSMTFile, RwLayout, create_file_rw, open_file_index, open_file_ro, open_files_ro,
+};
 use async_trait::async_trait;
 use bytes::Bytes;
 use std::fs;
@@ -362,6 +365,13 @@ async fn an_open_refuses_a_virtual_size_that_is_no_multiple_of_512() {
         let err = refused(upper.open(vec![]).await);
         assert_message(&err, TEXT);
     }
+
+    let dir = tempfile::tempdir().unwrap();
+    let layer: Arc<dyn VirtualFile> = write_layer(&dir, "layer", 4196, &[], Uuid::now_v7(), None);
+    assert_message(&refused(open_file_ro(layer.clone()).await), TEXT);
+    assert_message(&refused(open_file_index(layer.clone()).await), TEXT);
+    let err = refused(open_files_ro(&[layer]).await);
+    assert!(chain(&err).contains(TEXT), "{}", chain(&err));
 }
 
 /// An index file that can hold the reads of its header, and that holds its first cut. A held

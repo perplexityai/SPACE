@@ -297,6 +297,23 @@ pub trait LogIndex: Send + Sync {
 #[derive(Debug, Default, Clone)]
 pub struct ReadOnlyIndex {
     mappings: Vec<SegmentMapping>,
+    /// Not in the ported source: the smallest size, in sectors, of the layers that the
+    /// index is of, when one of them has a size. No layer under them shows through at or
+    /// past it, in a merge or a stack made of this index.
+    size: Option<u64>,
+}
+
+/// The part of `mapping` below the sector `end`, if there is one.
+fn below(mut mapping: SegmentMapping, end: Option<u64>) -> Option<SegmentMapping> {
+    if let Some(end) = end {
+        if mapping.offset() >= end {
+            return None;
+        }
+        if mapping.end() > end {
+            mapping.segment.backward_end_to(end);
+        }
+    }
+    Some(mapping)
 }
 
 impl ReadOnlyIndex {
@@ -331,7 +348,38 @@ impl ReadOnlyIndex {
                 _ => return Err(IndexError::InvalidMappingList { position }),
             }
         }
-        Ok(Self { mappings })
+        Ok(Self {
+            mappings,
+            size: None,
+        })
+    }
+
+    /// Not in the ported source: the index of a layer of `sectors` sectors. The layer
+    /// shows nothing at or past its size, and hides there all that lies under it. A size
+    /// of 0 is no size: it cuts nothing.
+    pub(crate) fn with_size(mut self, sectors: u64) -> Self {
+        if sectors == 0 {
+            return self;
+        }
+        // The mappings are cut at this size only: those of a merged index that lie past
+        // its smallest size are of layers over the one that is that small.
+        self.mappings = self
+            .mappings
+            .into_iter()
+            .filter_map(|mapping| below(mapping, Some(sectors)))
+            .collect();
+        self.size = self.size.into_iter().chain([sectors]).min();
+        self
+    }
+
+    /// [`ReadOnlyIndex::with_size`] for a shared index, which is copied only when a
+    /// mapping of it reaches past the size.
+    pub(crate) fn shared_with_size(self: Arc<Self>, sectors: u64) -> Arc<Self> {
+        let past = self.mappings.last().is_some_and(|m| m.end() > sectors);
+        if sectors == 0 || !past {
+            return self;
+        }
+        Arc::new(Self::clone(&self).with_size(sectors))
     }
 
     /// The tag of a mapping is the position of its index in `indexes`. Not in the
@@ -346,10 +394,18 @@ impl ReadOnlyIndex {
         }
         let mut mi = MutableIndex::new();
 
+        // Not in the ported source: an index is cut at the smallest size of the ones
+        // over it, so that what one of them cut off does not come back.
+        let mut size: Option<u64> = None;
+        let mut ends = Vec::with_capacity(indexes.len());
+        for idx in indexes {
+            ends.push(size);
+            size = size.into_iter().chain(idx.size).min();
+        }
+
         // At most 256 indexes, checked above, so each index gets the tag of its position.
-        for (tag, idx) in (0..=u8::MAX).zip(indexes).rev() {
-            for m in &idx.mappings {
-                let mut m_new = *m;
+        for ((tag, idx), end) in (0..=u8::MAX).zip(indexes).zip(ends).rev() {
+            for mut m_new in idx.mappings.iter().filter_map(|m| below(*m, end)) {
                 // tag = 0 means the newest/top layer
                 // The smaller the tag is, the newer the data is
                 m_new.tag = tag;
@@ -360,6 +416,7 @@ impl ReadOnlyIndex {
         // Every mapping came out of a `ReadOnlyIndex`: normalized and checked.
         Ok(Self {
             mappings: mi.dump(),
+            size,
         })
     }
 
@@ -374,12 +431,15 @@ impl ReadOnlyIndex {
     pub fn stack_onto(&self, lower: &ReadOnlyIndex) -> Result<Self, IndexError> {
         let mut mi = MutableIndex::new();
         for m in &lower.mappings {
+            // Before the cut, so that a full tag is refused whatever the sizes are.
             let mut m_new = *m;
             let Some(tag) = m.tag.checked_add(1) else {
                 return Err(IndexError::LowerTagFull { tag: m.tag });
             };
             m_new.tag = tag;
-            mi.insert_checked(m_new);
+            if let Some(m_new) = below(m_new, self.size) {
+                mi.insert_checked(m_new);
+            }
         }
         for m in &self.mappings {
             let mut m_new = *m;
@@ -389,6 +449,7 @@ impl ReadOnlyIndex {
         // As in `merge`: every mapping is normalized and checked.
         Ok(Self {
             mappings: mi.dump(),
+            size: self.size.into_iter().chain(lower.size).min(),
         })
     }
 
