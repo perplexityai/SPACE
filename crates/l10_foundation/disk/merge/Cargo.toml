@@ -20,6 +20,9 @@ thiserror = { workspace = true }
 tokio = { workspace = true, features = ["sync"] }
 uuid = { workspace = true, features = ["serde"] }
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+rustix = { workspace = true, features = ["thread"] }
+
 [dev-dependencies]
 pplx-space-test-env = { workspace = true }
 tempfile = { workspace = true }
