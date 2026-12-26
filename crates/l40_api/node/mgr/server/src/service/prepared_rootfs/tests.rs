@@ -14,12 +14,12 @@ fn handoff_io_rejects_redirected_inputs() {
     use std::os::unix::fs::symlink;
 
     for redirected_instance in [false, true] {
-        let cache = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
+        let cache = crate::test_dirs::tempdir();
         let instance = cache
             .path()
             .join(SandboxId::new().to_string())
             .join("instance");
-        let outside = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
+        let outside = crate::test_dirs::tempdir();
         fs::create_dir_all(instance.parent().unwrap()).unwrap();
         fs::write(outside.path().join(IN_PROGRESS_MARKER), "1").unwrap();
         fs::write(outside.path().join("rootfs.ext4"), "sentinel").unwrap();
@@ -48,7 +48,7 @@ fn handoff_io_rejects_redirected_inputs() {
         );
     }
     for shape in ["directory", "fifo", "hardlink", "oversized"] {
-        let cache = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
+        let cache = crate::test_dirs::tempdir();
         let instance = cache
             .path()
             .join(SandboxId::new().to_string())
@@ -82,7 +82,7 @@ struct PreparedRootfsFixture {
 
 #[fixture]
 async fn prepared_rootfs() -> PreparedRootfsFixture {
-    let tempdir = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
+    let tempdir = crate::test_dirs::tempdir();
     let sandbox_id = SandboxId::new();
     PreparedRootfsFixture {
         rootfs_path: tempdir
