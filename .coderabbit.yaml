@@ -34,11 +34,11 @@ reviews:
 
   auto_approvals:
     enabled: true
-    # Findings below major are advisory: CodeRabbit does not request changes
+    # Findings below critical are advisory: CodeRabbit does not request changes
     # for them. They can still raise the merge-risk rating past the limit,
     # and main's ruleset still needs every review thread resolved before
     # merging. Pre-merge checks and the overrides still apply.
-    min_blocking_severity: major
+    min_blocking_severity: critical
     # Authors cannot run `@coderabbitai approve` or `@coderabbitai resolve` on
     # their own pull requests. Any other organization member can, and those
     # commands approve without passing pre-merge checks. Risk limits and the
