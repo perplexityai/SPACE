@@ -2,7 +2,8 @@ use pplx_space_accounts::NodeId;
 use pplx_space_node_model::{NodeDrainPhase, SubstrateKind};
 #[cfg(feature = "kubernetes")]
 use pplx_space_node_registration_store::lookup::{self as node_lookup, K8sNodeIdentity};
-use pplx_space_node_registration_store::{drain_reads, drained_node, orphan_reap_refusal};
+use pplx_space_node_registration_store::{drain_reads, drained_node, locks, orphan_reap_refusal};
+use pplx_space_postgres_pool::TxSettings as _;
 use pplx_space_snapshot_model::SnapshotId;
 
 use pplx_space_events::{SandboxEventDetails, SandboxEventTrigger};
@@ -14,6 +15,8 @@ use pplx_space_snapshot_store::lost::{
     fail_quiet_full_uploads_from_node, lock_creating_full_uploads_from_node,
 };
 use sqlx::PgPool;
+
+use crate::node_drain::store::DRAIN_COMPLETION_LOCK_TIMEOUT;
 
 use crate::gone_node_write_off::{
     emit_lost_and_failed, fail_gone_node_residents_tx, node_identity_holds,
@@ -90,6 +93,29 @@ impl NodeDbStore {
     }
 }
 
+impl NodeDbStore {
+    /// Open the transaction of a guarded move out of `drained`, with the wait
+    /// for the `nodes` row bounded by at most [`DRAIN_COMPLETION_LOCK_TIMEOUT`],
+    /// the limit of node-drain's completion. A shorter `lock_timeout` that is
+    /// in force for the session stays: the bound is lowered to the limit and
+    /// never raised to it. `run_tick` walks the drained nodes one after the
+    /// other, so a long wait on one row holds every node behind it. The wait
+    /// ends as `55P03`, which the reconciler reads with
+    /// [`is_lock_wait_timeout`](super::is_lock_wait_timeout) as "ask again on
+    /// the next tick".
+    async fn begin_with_bounded_lock_wait(
+        &self,
+    ) -> Result<sqlx::Transaction<'static, sqlx::Postgres>, sqlx::Error> {
+        let mut tx = self.pool.begin().await?;
+        // The bound is for the whole transaction: the value it replaced is
+        // not put back.
+        let _replaced = tx
+            .lower_local_lock_timeout(DRAIN_COMPLETION_LOCK_TIMEOUT)
+            .await?;
+        Ok(tx)
+    }
+}
+
 impl DrainedNodeTerminatorSink for NodeDbStore {
     async fn list_drained_nodes(&self) -> Result<Vec<NodeId>, sqlx::Error> {
         // Scoped to Kubernetes-managed rows. Direct/admin rows must not be
@@ -142,9 +168,19 @@ impl DrainedNodeTerminatorSink for NodeDbStore {
         //
         // `drain_last_error` is explicitly cleared so a stale error from
         // a prior phase doesn't carry into the new state.
-        drained_node::mark_terminating(&self.pool, node_id, self.residency_evidence)
-            .await
-            .map_err(sqlx::Error::from)
+        //
+        // The `NOT EXISTS` reads the statement's own snapshot, and the UPDATE
+        // takes a lock that a `FOR KEY SHARE` on this row passes. A writer that
+        // adds a blocker while it holds a lock on this row could commit after
+        // that snapshot. `FOR UPDATE` on the row, in a statement of its own,
+        // orders the two: the guarded statement starts after that writer has
+        // committed, or the writer waits for this commit.
+        let mut tx = self.begin_with_bounded_lock_wait().await?;
+        locks::lock_node_for_update(&mut *tx, node_id).await?;
+        let marked =
+            drained_node::mark_terminating(&mut *tx, node_id, self.residency_evidence).await?;
+        tx.commit().await?;
+        Ok(marked)
     }
 
     async fn delete_drained_node_if_orphan(
@@ -152,14 +188,20 @@ impl DrainedNodeTerminatorSink for NodeDbStore {
         node_id: NodeId,
         expected_uid: Option<String>,
     ) -> Result<OrphanDeleteOutcome, sqlx::Error> {
-        if drained_node::delete_if_orphan(
-            &self.pool,
+        // The lock comes first for the reason `mark_terminating` gives. A
+        // DELETE waits for a lock on its row, but then checks its guards
+        // against the snapshot it took before the wait.
+        let mut tx = self.begin_with_bounded_lock_wait().await?;
+        locks::lock_node_for_update(&mut *tx, node_id).await?;
+        let deleted = drained_node::delete_if_orphan(
+            &mut *tx,
             node_id,
             expected_uid.as_deref(),
             self.residency_evidence,
         )
-        .await?
-        {
+        .await?;
+        tx.commit().await?;
+        if deleted {
             return Ok(OrphanDeleteOutcome::Deleted);
         }
         // Refused: re-evaluate each guard separately so the caller can log

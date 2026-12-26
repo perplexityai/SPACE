@@ -252,9 +252,10 @@ pub(crate) fn is_lock_timeout(error: &DbError) -> bool {
 ///
 /// It does **not** cover the two terms that aren't attributed through
 /// `active_node_id`: the in-flight evacuation set (process-local) and the
-/// snapshot blockers (pinned via `target_node_id`). Those keep the pre-existing
-/// pre-check-only behavior, and a row landing in either window parks the node in
-/// `drained` exactly as it does today.
+/// drain-gate blockers (a pin through `target_node_id`, an upload sourced from
+/// the node, a bound volume). This statement leaves both to the pre-check. The
+/// completion edge runs [`drain_completion_query`] instead, which adds the
+/// drain-gate blockers; the in-flight evacuation set stays pre-check only.
 /// Which population the `draining → drained` write refuses on.
 ///
 /// Two different jobs used to share one predicate, and that conflated them: the
@@ -321,6 +322,32 @@ fn set_drain_phase_query(residency: ResidencyEvidence, scope: GuardScope) -> Str
           WHERE id = $1
             AND drain_phase = $4
             AND drain_engine IS NULL{resident_guard}"
+    )
+}
+
+/// The `draining -> drained` statement: [`set_drain_phase_query`] plus the
+/// drain-gate blockers, under the same `$1..$4`.
+///
+/// `handle_draining_node` counts the blockers in a read of its own
+/// (`count_drain_blocking_sandboxes_on_node`), in every environment and
+/// whatever the scope. A blocker that commits after that read was not seen by
+/// the write: a volume bound to a `suspended` sandbox names the node through
+/// neither placement column, so the residency guard cannot see it. The
+/// statement repeats the count's own fragment, so the write refuses what the
+/// read refused and nothing more.
+///
+/// The repeat closes the window only because `set_drain_phase` takes the
+/// `nodes` row `FOR UPDATE` in a statement of its own first: a transaction that
+/// holds a lock on that row while it adds a blocker has committed before this
+/// statement takes its snapshot, or waits until this one has committed.
+fn drain_completion_query(residency: ResidencyEvidence, scope: GuardScope) -> String {
+    let phase_write = set_drain_phase_query(residency, scope);
+    let blockers = pplx_space_sandbox_portability::drain_gate_blockers_for_node("$1");
+    format!(
+        "{phase_write}
+            AND NOT EXISTS (
+                {blockers}
+            )"
     )
 }
 
@@ -5371,7 +5398,11 @@ impl NodeDrainSink for SubstrateSink {
             (true, false) => GuardScope::Resident,
             (true, true) => GuardScope::Wide,
         };
-        let query = set_drain_phase_query(self.residency_evidence, scope);
+        let query = if completing_drain {
+            drain_completion_query(self.residency_evidence, scope)
+        } else {
+            set_drain_phase_query(self.residency_evidence, scope)
+        };
         let result = if completing_drain {
             // Serialized against *one* interleaving of concurrent sandbox
             // attachment, and only one. The guard is a
