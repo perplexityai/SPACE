@@ -14,6 +14,12 @@ use super::*;
 use crate::tests::{assert_refused, id, malformed_as, record};
 use crate::{Check, FailReason, MAX_ID_BYTES, MAX_NAME_BYTES, MAX_TEXT_BYTES, Malformed, to_bytes};
 
+const REASONS: [FailReason; 3] = [
+    FailReason::TriesUsedUp,
+    FailReason::NotOurs,
+    FailReason::FlushFailed,
+];
+
 const BOOT: &str = "boot-a";
 
 /// The longest that a call may take before a test says that it hangs.
@@ -396,6 +402,40 @@ fn a_phase_moves_forward_only_and_a_failed_one_never() {
 }
 
 #[test]
+fn a_failed_flush_is_a_final_reason_and_moves_to_no_other() {
+    let [tries, not_ours, flush] = [
+        FailReason::TriesUsedUp,
+        FailReason::NotOurs,
+        FailReason::FlushFailed,
+    ]
+    .map(Phase::Failed);
+    // Only a phase that has not failed moves to the failed flush.
+    let before = [Phase::Starting, Phase::Serving, Phase::Stopping];
+    for other in before.into_iter().chain([tries, not_ours, flush]) {
+        for (from, to) in [(other, flush), (flush, other)] {
+            let mut start = record(1);
+            start.phase = from;
+            let (temp, dir) = with(&start);
+            let unchanged = file(&temp);
+            let moved = dir.set_phase(&start.identity(), to);
+            if to == flush && before.contains(&from) {
+                moved.unwrap();
+                start.phase = to;
+                assert_eq!(dir.read(BOOT).unwrap(), Some(start), "{from:?} to {to:?}");
+                continue;
+            }
+            if from == to {
+                moved.unwrap();
+            } else {
+                let refused = RecordError::PhaseMove { from, to };
+                assert_eq!(moved.unwrap_err().to_string(), refused.to_string());
+            }
+            assert_eq!(file(&temp), unchanged, "{from:?} to {to:?}");
+        }
+    }
+}
+
+#[test]
 fn note_recovery_keeps_the_last_16_times_oldest_first() {
     let mut start = record(1);
     start.recoveries.clear();
@@ -645,6 +685,15 @@ fn a_note_recovery_whose_directory_sync_failed_is_repeated_and_kept_once() {
     );
     assert_eq!(dir.read(BOOT).unwrap().unwrap().recoveries, [5]);
     assert_eq!(dir.note_recovery(&start.identity(), 5).unwrap(), [5]);
+}
+
+#[test]
+fn a_create_whose_directory_sync_failed_is_an_error_with_the_record_in_place() {
+    let start = record(1);
+    let (_temp, dir) = open();
+    FAIL_NEXT_DIRECTORY_SYNC.set(true);
+    assert_refused!(dir.create(&start), RecordError::Store(_));
+    assert_eq!(dir.read(BOOT).unwrap(), Some(start));
 }
 
 // No mode stops root, so as root this test is skipped, with a line that
@@ -1066,4 +1115,525 @@ fn a_seal_fills_the_last_place_of_the_layers_and_the_next_one_is_refused() {
     let refused = dir.seal(&identity, id(1001), sealed(1001), next(1002));
     assert_refused!(refused, RecordError::LayersFull);
     assert_eq!(file(&temp), before);
+}
+
+/// A directory that holds `record(layers)` at rest, and that record.
+fn rested(layers: u128) -> (TempDir, RecordDir, Record) {
+    let mut old = record(layers);
+    old.phase = Phase::Stopping;
+    old.at_rest = true;
+    let (temp, dir) = with(&old);
+    (temp, dir, old)
+}
+
+/// The record of a new attach after `old`, as a caller gives it: the same
+/// list with no local file, a new owner tag and a new write file.
+fn attached(old: &Record) -> Record {
+    let mut new = old.clone();
+    new.phase = Phase::Starting;
+    new.at_rest = false;
+    new.recoveries.clear();
+    new.owner_tag += 1;
+    for layer in &mut new.layers {
+        layer.local = None;
+    }
+    let write = next(2000);
+    new.write = WriteFile {
+        id: write.id,
+        parent: None,
+        data: write.data,
+        index: write.index,
+    };
+    listed(&mut new);
+    new
+}
+
+/// Names the last layer as the parent of the write file.
+fn listed(new: &mut Record) {
+    new.write.parent = new.layers.last().map(|layer| layer.id);
+}
+
+/// A layer that the caller lists and that is stored away from the host.
+fn stored(number: u128) -> Layer {
+    Layer {
+        id: id(number),
+        size: 1,
+        key: Some(format!("key-{number}")),
+        local: None,
+    }
+}
+
+/// Replaces `old` with `new`. A refusal must leave the record file as it was.
+fn attach_to(
+    temp: &TempDir,
+    dir: &RecordDir,
+    old: &Record,
+    new: Record,
+) -> Result<Record, RecordError> {
+    let before = file(temp);
+    let written = dir.replace(&old.identity(), Replace::Attach(new));
+    if written.is_err() {
+        assert_eq!(file(temp), before);
+        assert!(lock_is_free(dir));
+    }
+    written
+}
+
+fn ids(record: &Record) -> Vec<Uuid> {
+    record.layers.iter().map(|layer| layer.id).collect()
+}
+
+#[test]
+fn rest_moves_to_stopping_and_marks_in_one_change() {
+    for phase in [Phase::Starting, Phase::Serving, Phase::Stopping] {
+        let mut start = record(1);
+        start.phase = phase;
+        let (temp, dir) = with(&start);
+        let (_, inode) = file(&temp);
+        // The directory sync after the first rename fails, so the file holds
+        // what that one rename wrote.
+        FAIL_NEXT_DIRECTORY_SYNC.set(true);
+        let failed = dir.rest(&start.identity(), start.write.id);
+        assert_refused!(failed, RecordError::Store(_), phase);
+        start.phase = Phase::Stopping;
+        start.at_rest = true;
+        assert_eq!(dir.read(BOOT).unwrap(), Some(start.clone()), "{phase:?}");
+        assert_ne!(file(&temp).1, inode, "{phase:?}");
+        assert_eq!(names(&temp), [RECORD_FILE, LOCK_FILE]);
+        // A repeat writes nothing and syncs.
+        let before = file(&temp);
+        SYNCED.take();
+        dir.rest(&start.identity(), start.write.id).unwrap();
+        assert_eq!(file(&temp), before, "{phase:?}");
+        assert_eq!(SYNCED.take(), [place(&temp)], "{phase:?}");
+    }
+}
+
+#[test]
+fn rest_is_refused_for_a_failed_record_and_for_another_write_file() {
+    for reason in REASONS {
+        let mut start = record(1);
+        start.phase = Phase::Failed(reason);
+        let (temp, dir) = with(&start);
+        let before = file(&temp);
+        let refused = dir.rest(&start.identity(), start.write.id);
+        assert_refused!(refused, RecordError::VolumeFailed(said) if said == reason, reason);
+        assert_eq!(file(&temp), before, "{reason:?}");
+    }
+    let (_, _, at_rest) = rested(1);
+    for start in [record(1), at_rest] {
+        let (temp, dir) = with(&start);
+        let before = file(&temp);
+        for other in [id(1), id(999)] {
+            let refused = dir.rest(&start.identity(), other);
+            assert_refused!(refused, RecordError::NotTheWriteFile, other);
+        }
+        let mut identity = start.identity();
+        identity.owner_tag += 1;
+        let refused = dir.rest(&identity, start.write.id);
+        assert_refused!(refused, RecordError::OtherOwner);
+        assert_eq!(file(&temp), before);
+    }
+}
+
+#[test]
+fn a_record_at_rest_takes_no_seal_and_loses_the_mark_when_it_fails() {
+    for reason in REASONS {
+        let start = record(1);
+        let (temp, dir) = with(&start);
+        let seal = |write: u128| {
+            let identity = start.identity();
+            dir.seal(&identity, id(write), sealed(write), next(write + 1))
+        };
+        seal(1000).unwrap();
+        dir.rest(&start.identity(), id(1001)).unwrap();
+        let before = file(&temp);
+        // Neither a new seal nor a repeat of the last one.
+        for write in [1001, 1000] {
+            assert_refused!(seal(write), RecordError::AtRest, write);
+        }
+        assert_eq!(file(&temp), before);
+        dir.set_list_version(&start.identity(), 9).unwrap();
+        let mut expected = dir.read(BOOT).unwrap().unwrap();
+        assert!(expected.at_rest);
+        let failed = Phase::Failed(reason);
+        dir.set_phase(&start.identity(), failed).unwrap();
+        expected.phase = failed;
+        expected.at_rest = false;
+        assert_eq!(dir.read(BOOT).unwrap(), Some(expected), "{reason:?}");
+    }
+}
+
+#[test]
+fn an_attach_is_refused_while_the_old_record_is_not_at_rest() {
+    let failed = REASONS.map(Phase::Failed);
+    let live = [Phase::Starting, Phase::Serving, Phase::Stopping];
+    for phase in live.into_iter().chain(failed) {
+        let mut old = record(1);
+        old.phase = phase;
+        let (temp, dir) = with(&old);
+        let refused = attach_to(&temp, &dir, &old, attached(&old));
+        match phase {
+            Phase::Failed(reason) => {
+                assert_refused!(refused, RecordError::VolumeFailed(said) if said == reason, phase);
+            }
+            _ => assert_refused!(refused, RecordError::NotAtRest { phase: said } if said == phase),
+        }
+    }
+
+    // A record at rest, and each new record that is not a new start of it.
+    let (temp, dir, old) = rested(1);
+    let spoiled = |spoil: fn(&mut Record)| {
+        let mut new = attached(&old);
+        spoil(&mut new);
+        attach_to(&temp, &dir, &old, new)
+    };
+    let spoils: [fn(&mut Record); 3] = [
+        |new| new.phase = Phase::Serving,
+        |new| new.at_rest = true,
+        |new| new.recoveries = vec![4],
+    ];
+    for (case, spoil) in spoils.into_iter().enumerate() {
+        assert_refused!(spoiled(spoil), RecordError::NotANewStart, case);
+    }
+    let other_boot = spoiled(|new| new.boot_id = "boot-b".into());
+    assert_refused!(other_boot, RecordError::OtherBoot);
+    let other_volume = spoiled(|new| new.volume_id = "volume-b".into());
+    assert_refused!(other_volume, RecordError::OtherVolume);
+    let same_tag = spoiled(|new| new.owner_tag -= 1);
+    assert_refused!(same_tag, RecordError::SameOwnerTag);
+
+    // Another attach with the old identity finds the new one.
+    attach_to(&temp, &dir, &old, attached(&old)).unwrap();
+    let mut other = attached(&old);
+    other.owner_tag += 1;
+    let late = attach_to(&temp, &dir, &old, other);
+    assert_refused!(late, RecordError::OtherOwner);
+}
+
+#[test]
+fn a_replace_whose_directory_sync_failed_is_repeated_and_answers_as_the_first_call() {
+    let (temp, dir, old) = rested(1);
+    let new = attached(&old);
+    let replace = |new: &Record| dir.replace(&old.identity(), Replace::Attach(new.clone()));
+    // The directory sync of the first call fails. The new record is in
+    // place already.
+    FAIL_NEXT_DIRECTORY_SYNC.set(true);
+    assert_refused!(replace(&new), RecordError::Store(_));
+    let there = dir.read(BOOT).unwrap().unwrap();
+    assert_eq!(there.owner_tag, new.owner_tag);
+    let before = file(&temp);
+    // No success while the sync does not succeed.
+    FAIL_NEXT_DIRECTORY_SYNC.set(true);
+    assert_refused!(replace(&new), RecordError::Io(_));
+    SYNCED.take();
+    assert_eq!(replace(&new).unwrap(), there);
+    assert_eq!(SYNCED.take(), [place(&temp)]);
+    // Another record under the old identity is not a repeat.
+    let mut other = new.clone();
+    other.node_counter += 1;
+    assert_refused!(replace(&other), RecordError::OtherOwner);
+    assert_eq!(file(&temp), before);
+}
+
+#[test]
+fn an_attach_keeps_a_local_layer_only_when_its_id_is_in_the_list() {
+    let mut old = record(3);
+    old.layers[2].key = None;
+    old.phase = Phase::Stopping;
+    old.at_rest = true;
+    let (temp, dir) = with(&old);
+    let mut new = attached(&old);
+    new.list_version += 1;
+    new.layers[2].key = None;
+    new.layers.remove(1);
+    new.layers.push(stored(4));
+    listed(&mut new);
+    let written = attach_to(&temp, &dir, &old, new.clone()).unwrap();
+    let mut expected = new;
+    expected.layers = vec![old.layers[0].clone(), old.layers[2].clone(), stored(4)];
+    assert_eq!(written, expected);
+    assert_eq!(dir.read(BOOT).unwrap(), Some(expected));
+}
+
+#[test]
+fn an_attach_whose_list_lacks_the_last_local_layer_is_refused() {
+    let (temp, dir, old) = rested(3);
+    for keep in [2, 0] {
+        let mut new = attached(&old);
+        new.list_version += 1;
+        new.layers.truncate(keep);
+        new.layers.push(stored(4));
+        listed(&mut new);
+        let refused = attach_to(&temp, &dir, &old, new);
+        assert_refused!(refused, RecordError::ListLacksLayer, keep);
+    }
+}
+
+#[test]
+fn an_attach_with_the_same_list_version_and_another_list_is_refused() {
+    let (temp, dir, old) = rested(3);
+    let changes: [fn(&mut Vec<Layer>); 4] = [
+        |layers| drop(layers.remove(0)),
+        |layers| layers.swap(0, 1),
+        |layers| layers.insert(0, stored(4)),
+        |layers| layers.push(stored(4)),
+    ];
+    for (case, change) in changes.into_iter().enumerate() {
+        let mut new = attached(&old);
+        change(&mut new.layers);
+        listed(&mut new);
+        let refused = attach_to(&temp, &dir, &old, new);
+        assert_refused!(refused, RecordError::OtherList, case);
+    }
+    attach_to(&temp, &dir, &old, attached(&old)).unwrap();
+}
+
+#[test]
+fn an_attach_with_a_layer_that_is_neither_here_nor_stored_is_refused() {
+    let (temp, dir, old) = rested(1);
+    let mut new = attached(&old);
+    new.list_version += 1;
+    let mut nowhere = stored(4);
+    nowhere.key = None;
+    new.layers.push(nowhere);
+    listed(&mut new);
+    let refused = attach_to(&temp, &dir, &old, new);
+    assert_refused!(refused, RecordError::Invalid(Check::LayerSource));
+}
+
+#[test]
+fn an_attach_with_a_size_a_key_or_a_file_that_differs_is_refused() {
+    let (temp, dir, old) = rested(2);
+    let differs: [fn(&mut Layer); 4] = [
+        |layer| layer.size += 1,
+        |layer| layer.key = Some("another".into()),
+        |layer| layer.local.as_mut().unwrap().file = "another".into(),
+        |layer| layer.local.as_mut().unwrap().digest = Some("f".repeat(64)),
+    ];
+    for (case, differ) in differs.into_iter().enumerate() {
+        let mut new = attached(&old);
+        new.layers[0].local = old.layers[0].local.clone();
+        differ(&mut new.layers[0]);
+        let refused = attach_to(&temp, &dir, &old, new);
+        assert_refused!(refused, RecordError::LayerDiffers, case);
+    }
+    // A value that the list leaves out is no difference.
+    let mut new = attached(&old);
+    new.layers[0].key = None;
+    new.layers[0].local = old.layers[0].local.clone();
+    new.layers[0].local.as_mut().unwrap().digest = None;
+    let written = attach_to(&temp, &dir, &old, new).unwrap();
+    assert_eq!(written.layers, old.layers);
+}
+
+#[test]
+fn an_attach_with_a_lower_counter_or_list_version_is_refused() {
+    let (temp, dir, old) = rested(1);
+    let spoiled = |spoil: fn(&mut Record)| {
+        let mut new = attached(&old);
+        spoil(&mut new);
+        attach_to(&temp, &dir, &old, new)
+    };
+    let bind = spoiled(|new| new.bind_counter -= 1);
+    assert_refused!(
+        bind,
+        RecordError::BindCounterLower {
+            stored: 7,
+            asked: 6
+        }
+    );
+    let counter = spoiled(|new| new.node_counter -= 1);
+    assert_refused!(
+        counter,
+        RecordError::NodeCounterLower {
+            stored: 5,
+            asked: 4
+        }
+    );
+    let list = spoiled(|new| new.list_version -= 1);
+    assert_refused!(
+        list,
+        RecordError::ListVersionLower {
+            stored: 3,
+            asked: 2
+        }
+    );
+    let holder = spoiled(|new| new.holder = "holder-b".into());
+    assert_refused!(holder, RecordError::OtherHolder);
+    // Higher ones are taken, and with them another holder.
+    let higher = spoiled(|new| {
+        new.bind_counter += 1;
+        new.node_counter += 1;
+        new.holder = "holder-b".into();
+    });
+    assert_eq!(higher.unwrap().holder, "holder-b");
+}
+
+#[test]
+fn an_attach_that_uses_an_old_write_file_or_layer_again_is_refused() {
+    let (temp, dir, old) = rested(2);
+    let again: [fn(&mut Record); 7] = [
+        |new| new.write.id = id(1000),
+        // A layer that left the list: its ID is used all the same.
+        |new| new.write.id = id(1),
+        |new| new.write.data = "write.data".into(),
+        |new| new.write.data = "write.index".into(),
+        |new| new.write.index = "write.data".into(),
+        |new| new.write.data = "layer-1".into(),
+        |new| new.write.index = "layer-2".into(),
+    ];
+    for (case, spoil) in again.into_iter().enumerate() {
+        let mut new = attached(&old);
+        new.list_version += 1;
+        new.layers.remove(0);
+        spoil(&mut new);
+        let refused = attach_to(&temp, &dir, &old, new);
+        assert_refused!(refused, RecordError::UsedAgain, case);
+    }
+}
+
+#[test]
+fn an_attach_that_gives_a_layer_a_file_of_the_old_record_is_refused() {
+    let mut old = record(3);
+    old.layers[2].local = None;
+    old.phase = Phase::Stopping;
+    old.at_rest = true;
+    let (temp, dir) = with(&old);
+    let local = |name: &str| {
+        Some(LocalFile {
+            file: name.into(),
+            digest: None,
+        })
+    };
+    // The old record holds layer 3 with no local copy.
+    for name in ["write.data", "write.index"] {
+        let mut new = attached(&old);
+        new.layers[2].local = local(name);
+        let refused = attach_to(&temp, &dir, &old, new);
+        assert_refused!(refused, RecordError::UsedAgain, name);
+    }
+    // Layer 4 is new to the list and gets the file of layer 1, which left.
+    let mut new = attached(&old);
+    new.list_version += 1;
+    new.layers.remove(0);
+    new.layers.push(stored(4));
+    new.layers[2].local = local("layer-1");
+    listed(&mut new);
+    let refused = attach_to(&temp, &dir, &old, new);
+    assert_refused!(refused, RecordError::UsedAgain);
+    // The file that the old record has for the layer itself is taken.
+    let mut new = attached(&old);
+    new.layers[1].local = old.layers[1].local.clone();
+    attach_to(&temp, &dir, &old, new).unwrap();
+}
+
+#[test]
+fn a_replace_that_stopped_before_its_rename_leaves_the_old_record() {
+    let (temp, dir, old) = rested(1);
+    let pending = temp.path().join(PENDING_FILE);
+    // A directory at the pending name stops a replace before its rename.
+    std::fs::create_dir(&pending).unwrap();
+    let refused = attach_to(&temp, &dir, &old, attached(&old));
+    assert_refused!(refused, RecordError::NotAFile(PENDING_FILE));
+    assert_eq!(dir.read(BOOT).unwrap(), Some(old.clone()));
+    std::fs::remove_dir(&pending).unwrap();
+    // What a replace that stopped in its write leaves there.
+    std::fs::write(&pending, b"half a record").unwrap();
+    assert_eq!(dir.read(BOOT).unwrap(), Some(old.clone()));
+    let written = attach_to(&temp, &dir, &old, attached(&old)).unwrap();
+    assert_eq!(dir.read(BOOT).unwrap(), Some(written));
+    assert_eq!(names(&temp), [RECORD_FILE, LOCK_FILE]);
+}
+
+#[test]
+fn of_two_replaces_from_one_record_exactly_one_wins() {
+    for _round in 0..20 {
+        let (_temp, dir, old) = rested(1);
+        let mut second = attached(&old);
+        second.owner_tag += 1;
+        let (dir, old, barrier) = (&dir, &old, &Barrier::new(2));
+        let results = thread::scope(|scope| {
+            let replaces = [attached(old), second].map(|new| {
+                scope.spawn(move || {
+                    barrier.wait();
+                    dir.replace(&old.identity(), Replace::Attach(new))
+                })
+            });
+            replaces.map(|replace| replace.join().unwrap())
+        });
+        let winner = match results {
+            [Ok(winner), Err(RecordError::OtherOwner)] => winner,
+            [Err(RecordError::OtherOwner), Ok(winner)] => winner,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(dir.read(BOOT).unwrap(), Some(winner));
+    }
+}
+
+#[test]
+fn no_layer_is_put_before_one_that_stays_and_none_that_left_comes_back() {
+    let (temp, dir, old) = rested(2);
+
+    // Layer 9 takes the place of layer 1.
+    let mut new = attached(&old);
+    new.list_version += 1;
+    new.layers[0] = stored(9);
+    listed(&mut new);
+    let second = attach_to(&temp, &dir, &old, new).unwrap();
+    assert_eq!(ids(&second), [id(9), id(2)]);
+
+    // A seal, a rest, and an attach with the same list.
+    dir.seal(&second.identity(), id(2000), sealed(2000), next(2001))
+        .unwrap();
+    dir.rest(&second.identity(), id(2001)).unwrap();
+    let second = dir.read(BOOT).unwrap().unwrap();
+    let mut new = attached(&second);
+    new.write.id = id(3000);
+    new.write.data = "data-3000".into();
+    new.write.index = "index-3000".into();
+    let third = attach_to(&temp, &dir, &second, new).unwrap();
+    assert_eq!(ids(&third), [id(9), id(2), id(2000)]);
+    assert_eq!(third.layers, second.layers);
+
+    // Layer 8 takes the place of layers 9 and 2, before the sealed one.
+    dir.rest(&third.identity(), id(3000)).unwrap();
+    let third = dir.read(BOOT).unwrap().unwrap();
+    let mut new = attached(&third);
+    new.list_version += 1;
+    new.layers.drain(..2);
+    new.layers.insert(0, stored(8));
+    listed(&mut new);
+    new.write.id = id(4000);
+    new.write.data = "data-4000".into();
+    new.write.index = "index-4000".into();
+    let fourth = attach_to(&temp, &dir, &third, new).unwrap();
+    assert_eq!(ids(&fourth), [id(8), id(2000)]);
+    assert_eq!(fourth.layers[1], third.layers[2]);
+}
+
+#[test]
+fn an_attach_whose_list_drops_a_layer_with_no_key_is_refused() {
+    let mut old = record(3);
+    old.layers[1].key = None;
+    old.phase = Phase::Stopping;
+    old.at_rest = true;
+    let (temp, dir) = with(&old);
+    let mut new = attached(&old);
+    new.list_version += 1;
+    new.layers.remove(1);
+    listed(&mut new);
+    let refused = attach_to(&temp, &dir, &old, new);
+    assert_refused!(refused, RecordError::ListDropsLayerWithNoKey);
+}
+
+#[test]
+fn an_attach_whose_list_turns_two_layers_round_is_refused() {
+    let (temp, dir, old) = rested(3);
+    let mut new = attached(&old);
+    new.list_version += 1;
+    new.layers.swap(0, 1);
+    listed(&mut new);
+    let refused = attach_to(&temp, &dir, &old, new);
+    assert_refused!(refused, RecordError::ListTurnsLayers);
 }

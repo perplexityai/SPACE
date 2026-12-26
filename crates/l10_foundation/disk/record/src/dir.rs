@@ -86,6 +86,18 @@ pub struct NewWrite {
     pub index: String,
 }
 
+/// What [`RecordDir::replace`] puts in the place of a record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Replace {
+    /// The record of a new attach of the volume, in the same boot.
+    ///
+    /// Its layers are the volume's list, as the caller has it now. A layer
+    /// that the old record holds too keeps the old record's local file,
+    /// digest and key where the list gives none.
+    Attach(Record),
+}
+
 /// The directory of one volume, held open.
 ///
 /// Each call opens this crate's files through the directory's descriptor,
@@ -137,6 +149,13 @@ impl RecordDir {
         Ok(Some(record))
     }
 
+    /// Reads the record of whatever boot, for a caller that asks which files
+    /// it names before it removes any. It gives no right to serve or change
+    /// the volume. `None` is as for [`RecordDir::read`].
+    pub fn read_of_any_boot(&self) -> Result<Option<Record>, RecordError> {
+        self.load()
+    }
+
     /// Writes the first record of the directory.
     ///
     /// When the same record is already there, the call is a repeat: it
@@ -159,7 +178,8 @@ impl RecordDir {
     ///
     /// The phase that the record already has writes nothing and is `Ok`. A
     /// move that [`Phase::can_move_to`] does not allow is
-    /// [`RecordError::PhaseMove`].
+    /// [`RecordError::PhaseMove`]. A move to a failed phase ends the rest of
+    /// a record.
     pub fn set_phase(&self, identity: &Identity<'_>, phase: Phase) -> Result<(), RecordError> {
         self.change(identity, |record| {
             let from = record.phase;
@@ -167,9 +187,73 @@ impl RecordDir {
                 return Err(RecordError::PhaseMove { from, to: phase });
             }
             record.phase = phase;
+            if matches!(phase, Phase::Failed(_)) {
+                record.at_rest = false;
+            }
             Ok(())
         })
         .map(drop)
+    }
+
+    /// Puts the record at rest: in one rename it gets [`Record::at_rest`]
+    /// and phase [`Phase::Stopping`]. See the field for what the caller must
+    /// have seen before this call.
+    ///
+    /// `expected_write` is the ID of the write file that the caller saw at
+    /// rest; a record with another one is [`RecordError::NotTheWriteFile`].
+    /// A failed record is [`RecordError::VolumeFailed`]. A record that is at
+    /// rest already is a repeat: nothing is written and the call is `Ok`.
+    pub fn rest(&self, old: &Identity<'_>, expected_write: Uuid) -> Result<(), RecordError> {
+        self.change(old, |record| {
+            if let Phase::Failed(reason) = record.phase {
+                return Err(RecordError::VolumeFailed(reason));
+            }
+            if record.write.id != expected_write {
+                return Err(RecordError::NotTheWriteFile);
+            }
+            record.phase = Phase::Stopping;
+            record.at_rest = true;
+            Ok(())
+        })
+        .map(drop)
+    }
+
+    /// Replaces the record in one rename, under the lock, and returns the
+    /// record that it wrote. No other file of the directory changes: the old
+    /// write file and the files of layers that the new record does not name
+    /// stay.
+    ///
+    /// [`Replace::Attach`] takes a record at rest of the same boot. A failed
+    /// record is [`RecordError::VolumeFailed`], and any other record that is
+    /// not at rest is [`RecordError::NotAtRest`]. The new record is in phase
+    /// starting, with no recovery times. It names the same volume and
+    /// another owner tag. Its counters and list version do not go down, and
+    /// its holder changes only with a higher bind counter. Its write file
+    /// has an ID and two names that the old record does not use. A local file
+    /// that it gives a layer is the one that the old record has for that
+    /// layer, or has a name that the old record does not use. With the
+    /// old list version it has the same layer IDs in the same order; with a
+    /// higher one it holds the old record's last layer. Where a listed layer
+    /// is in the old record, the two agree on every value that both give.
+    ///
+    /// A record that is refused writes nothing. The same call again, while
+    /// the record is still as that call wrote it, writes nothing, syncs the
+    /// directory and returns the record. So a caller whose call failed at
+    /// the directory sync, with the new record in place already, calls
+    /// again. Every other call with the old identity is refused, because the
+    /// record has the new one.
+    pub fn replace(&self, old: &Identity<'_>, with: Replace) -> Result<Record, RecordError> {
+        let Replace::Attach(new) = with;
+        let _lock = self.lock()?;
+        let there = self.load()?.ok_or(RecordError::NoRecord)?;
+        if is_replaced(&there, old, &new) {
+            sync_directory(&self.dir)?;
+            return Ok(there);
+        }
+        old.check(&there)?;
+        let written = attach(&there, new)?;
+        self.store(&encode(&written)?)?;
+        Ok(written)
     }
 
     /// Raises the record's list version: the version of the volume's list
@@ -230,7 +314,8 @@ impl RecordDir {
     /// [`RecordError::NotTheWriteFile`]. A record that already shows exactly
     /// the result of this seal is a repeat: nothing is written and the call
     /// is `Ok`. A record with [`MAX_LAYERS`] layers is
-    /// [`RecordError::LayersFull`].
+    /// [`RecordError::LayersFull`]. A record at rest is
+    /// [`RecordError::AtRest`], also for a repeat.
     pub fn seal(
         &self,
         identity: &Identity<'_>,
@@ -254,6 +339,9 @@ impl RecordDir {
             index: next.index,
         };
         self.change(identity, |record| {
+            if record.at_rest {
+                return Err(RecordError::AtRest);
+            }
             if record.layers.last() == Some(&layer) && record.write == write {
                 return Ok(());
             }
@@ -392,6 +480,150 @@ impl RecordDir {
         }
         Ok(Some(file))
     }
+}
+
+/// The record of a new attach after `old`: `new`, with what `old` has of
+/// its listed layers. [`Record::check`] runs on the result before it is
+/// written.
+fn attach(old: &Record, mut new: Record) -> Result<Record, RecordError> {
+    if new.boot_id != old.boot_id {
+        return Err(RecordError::OtherBoot);
+    }
+    if let Phase::Failed(reason) = old.phase {
+        return Err(RecordError::VolumeFailed(reason));
+    }
+    if old.phase != Phase::Stopping || !old.at_rest {
+        return Err(RecordError::NotAtRest { phase: old.phase });
+    }
+    if new.phase != Phase::Starting || new.at_rest || !new.recoveries.is_empty() {
+        return Err(RecordError::NotANewStart);
+    }
+    if new.volume_id != old.volume_id {
+        return Err(RecordError::OtherVolume);
+    }
+    if new.owner_tag == old.owner_tag {
+        return Err(RecordError::SameOwnerTag);
+    }
+    if new.bind_counter < old.bind_counter {
+        let (stored, asked) = (old.bind_counter, new.bind_counter);
+        return Err(RecordError::BindCounterLower { stored, asked });
+    }
+    if new.node_counter < old.node_counter {
+        let (stored, asked) = (old.node_counter, new.node_counter);
+        return Err(RecordError::NodeCounterLower { stored, asked });
+    }
+    if new.list_version < old.list_version {
+        let (stored, asked) = (old.list_version, new.list_version);
+        return Err(RecordError::ListVersionLower { stored, asked });
+    }
+    if new.bind_counter == old.bind_counter && new.holder != old.holder {
+        return Err(RecordError::OtherHolder);
+    }
+    let mut ids = old.layers.iter().map(|layer| layer.id);
+    if new.write.id == old.write.id || ids.any(|id| id == new.write.id) {
+        return Err(RecordError::UsedAgain);
+    }
+    let local = old.layers.iter().filter_map(|layer| layer.local.as_ref());
+    let used: Vec<&String> = local
+        .map(|local| &local.file)
+        .chain([&old.write.data, &old.write.index])
+        .collect();
+    if used.contains(&&new.write.data) || used.contains(&&new.write.index) {
+        return Err(RecordError::UsedAgain);
+    }
+    for layer in &new.layers {
+        let Some(given) = &layer.local else { continue };
+        let had = old.layers.iter().find(|here| here.id == layer.id);
+        let had = had.and_then(|here| here.local.as_ref());
+        if had.is_none_or(|had| had.file != given.file) && used.contains(&&given.file) {
+            return Err(RecordError::UsedAgain);
+        }
+    }
+    let place = |id: Uuid| new.layers.iter().position(|layer| layer.id == id);
+    let listed = new.layers.iter().map(|layer| layer.id);
+    if new.list_version == old.list_version {
+        if !listed.eq(old.layers.iter().map(|layer| layer.id)) {
+            return Err(RecordError::OtherList);
+        }
+    } else if let Some(last) = old.layers.last()
+        && !new.layers.iter().any(|layer| layer.id == last.id)
+    {
+        return Err(RecordError::ListLacksLayer);
+    }
+    let mut stored_here_only = old.layers.iter().filter(|layer| layer.key.is_none());
+    if stored_here_only.any(|layer| place(layer.id).is_none()) {
+        return Err(RecordError::ListDropsLayerWithNoKey);
+    }
+    if !old
+        .layers
+        .iter()
+        .filter_map(|layer| place(layer.id))
+        .is_sorted()
+    {
+        return Err(RecordError::ListTurnsLayers);
+    }
+    for layer in &mut new.layers {
+        if let Some(here) = old.layers.iter().find(|here| here.id == layer.id) {
+            take_over(layer, here)?;
+        }
+    }
+    Ok(new)
+}
+
+/// Whether `there` is what a replace of the record of `old` with `new` wrote.
+/// The old owner tag is not in `there`, so it cannot be compared.
+fn is_replaced(there: &Record, old: &Identity<'_>, new: &Record) -> bool {
+    if old.volume_id != there.volume_id
+        || old.bind_counter > there.bind_counter
+        || old.owner_tag == there.owner_tag
+    {
+        return false;
+    }
+    let mut new = new.clone();
+    for layer in &mut new.layers {
+        let here = there.layers.iter().find(|here| here.id == layer.id);
+        if here.is_some_and(|here| take_over(layer, here).is_err()) {
+            return false;
+        }
+    }
+    new == *there
+}
+
+impl Layer {
+    /// Whether `listed`, a layer of a list, asks for this layer of a record:
+    /// what the list does not say, also a digest, the record has.
+    pub fn is_listed_as(&self, listed: &Layer) -> bool {
+        let mut listed = listed.clone();
+        take_over(&mut listed, self).is_ok() && listed == *self
+    }
+}
+
+/// Gives a listed layer what the record has of it and the list does not say.
+fn take_over(listed: &mut Layer, here: &Layer) -> Result<(), RecordError> {
+    if listed.size != here.size {
+        return Err(RecordError::LayerDiffers);
+    }
+    keep(&mut listed.key, here.key.as_ref())?;
+    match (&mut listed.local, &here.local) {
+        (Some(given), Some(had)) => {
+            if given.file != had.file {
+                return Err(RecordError::LayerDiffers);
+            }
+            keep(&mut given.digest, had.digest.as_ref())?;
+        }
+        (given @ None, had) => given.clone_from(had),
+        (Some(_), None) => {}
+    }
+    Ok(())
+}
+
+fn keep(given: &mut Option<String>, had: Option<&String>) -> Result<(), RecordError> {
+    match (given.as_ref(), had) {
+        (Some(one), Some(other)) if one != other => return Err(RecordError::LayerDiffers),
+        (None, _) => *given = had.cloned(),
+        (Some(_), _) => {}
+    }
+    Ok(())
 }
 
 #[cfg(test)]

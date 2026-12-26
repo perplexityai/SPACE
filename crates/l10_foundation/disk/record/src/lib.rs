@@ -40,7 +40,7 @@ mod dir;
 #[cfg(test)]
 mod tests;
 
-pub use dir::{Identity, NewWrite, RecordDir, SealedLayer};
+pub use dir::{Identity, NewWrite, RecordDir, Replace, SealedLayer};
 
 /// The format version that this crate reads and writes.
 pub const FORMAT_VERSION: u32 = 1;
@@ -98,6 +98,13 @@ pub struct Record {
     pub owner_tag: u64,
     /// How far the serving is.
     pub phase: Phase,
+    /// Whether the volume is at rest: its last writer is gone, the sync of
+    /// the device ended well after that, and the write file took no write
+    /// since the last seal and takes none again. This crate can check none
+    /// of the three; the caller must have seen all of them. An empty write
+    /// file is no proof. The file leaves the field out when it is false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub at_rest: bool,
     /// The times of the last recoveries in milliseconds since boot, oldest
     /// first, given by the caller.
     pub recoveries: Vec<u64>,
@@ -145,7 +152,8 @@ pub struct WriteFile {
 }
 
 /// How far the serving of the volume is. A phase moves forward only, and
-/// [`Phase::Failed`] is final.
+/// [`Phase::Failed`] is final. Only [`RecordDir::replace`] starts again, with
+/// the record of a new attach.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Phase {
@@ -161,9 +169,17 @@ pub enum Phase {
 
 impl Phase {
     /// Whether a record in this phase can move to `next`: only to a later
-    /// phase. No phase is later than a failed one, with either reason.
+    /// phase. No phase is later than a failed one, with any reason.
     pub fn can_move_to(self, next: Self) -> bool {
         self.rank() < next.rank()
+    }
+
+    /// Whether the write file of a record in this phase may still become a
+    /// layer. The write file of a volume that failed never becomes a layer;
+    /// its files stay on the disk. A record at rest takes no seal either,
+    /// which its phase does not say.
+    pub fn can_seal_write_file(self) -> bool {
+        !matches!(self, Self::Failed(_))
     }
 
     fn rank(self) -> u8 {
@@ -184,6 +200,8 @@ pub enum FailReason {
     TriesUsedUp,
     /// The device belongs to another owner.
     NotOurs,
+    /// A flush failed.
+    FlushFailed,
 }
 
 /// The rule of [`Record::check`] that a record breaks.
@@ -220,6 +238,8 @@ pub enum Check {
     Name,
     /// Two files of the record have one name.
     NameRepeated,
+    /// The record is at rest in another phase than [`Phase::Stopping`].
+    RestPhase,
 }
 
 impl Record {
@@ -240,6 +260,9 @@ impl Record {
         }
         if self.recoveries.len() > MAX_RECOVERIES {
             return Err(Check::RecoveryCount);
+        }
+        if self.at_rest && self.phase != Phase::Stopping {
+            return Err(Check::RestPhase);
         }
         let mut ids = BTreeSet::new();
         let mut names = BTreeSet::new();
@@ -371,6 +394,67 @@ pub enum RecordError {
         /// The phase that was asked for.
         to: Phase,
     },
+    /// The volume failed, so the call is refused.
+    #[error("the volume failed: {0:?}")]
+    VolumeFailed(FailReason),
+    /// The record to replace is not at rest.
+    #[error("the record is not at rest, in phase {phase:?}")]
+    NotAtRest {
+        /// The phase in the record.
+        phase: Phase,
+    },
+    /// A record at rest takes no seal.
+    #[error("the record is at rest")]
+    AtRest,
+    /// The record of a new attach is not in phase starting, is at rest, or
+    /// has recovery times.
+    #[error("the new record is not a new start")]
+    NotANewStart,
+    /// The record of a new attach has the owner tag of the old one.
+    #[error("the new record has the old owner tag")]
+    SameOwnerTag,
+    /// The bind counter does not go down.
+    #[error("the bind counter does not go down from {stored} to {asked}")]
+    BindCounterLower {
+        /// The bind counter in the record.
+        stored: u64,
+        /// The bind counter that was asked for.
+        asked: u64,
+    },
+    /// The node counter does not go down.
+    #[error("the node counter does not go down from {stored} to {asked}")]
+    NodeCounterLower {
+        /// The node counter in the record.
+        stored: u64,
+        /// The node counter that was asked for.
+        asked: u64,
+    },
+    /// Another holder needs a higher bind counter.
+    #[error("another holder with the same bind counter")]
+    OtherHolder,
+    /// The new write file has the ID or a file name that the old record
+    /// uses, or a layer is given a file name that the old record uses for
+    /// something else.
+    #[error("an ID or a file name of the old record is used again")]
+    UsedAgain,
+    /// The list lacks a layer of the old record that has no key: its file
+    /// can be the only copy.
+    #[error("the list lacks a layer that has no key")]
+    ListDropsLayerWithNoKey,
+    /// The list has two layers of the old record in another order.
+    #[error("the list has layers of the record in another order")]
+    ListTurnsLayers,
+    /// With the list version of the old record, the layers are not the same
+    /// IDs in the same order.
+    #[error("another list of layers with the same list version")]
+    OtherList,
+    /// The new list does not hold the last layer of the old record.
+    #[error("the list lacks the last layer of the record")]
+    ListLacksLayer,
+    /// A listed layer says another size, key, file or digest than the old
+    /// record says for that layer.
+    #[error("a listed layer differs from the one in the record")]
+    LayerDiffers,
     /// The list version does not go down.
     #[error("the list version does not go down from {stored} to {asked}")]
     ListVersionLower {
