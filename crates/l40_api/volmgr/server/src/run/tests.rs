@@ -530,7 +530,11 @@ async fn mutex_timeout_closes_passive_readiness_and_keeps_waiting() {
 
     let waiter_health = Arc::clone(&health);
     let waiter_shutdown = shutdown.clone();
+    let (started, waiter_started) = tokio::sync::oneshot::channel();
     let waiter = tokio::spawn(async move {
+        started
+            .send(())
+            .expect("test waits for the waiter to start");
         acquire_service_mutex(
             &mutex_path,
             &waiter_shutdown,
@@ -539,18 +543,27 @@ async fn mutex_timeout_closes_passive_readiness_and_keeps_waiting() {
         )
         .await
     });
-    // The budget starts when the waiter first runs, which a loaded machine can
-    // delay, so wait for the change instead of sleeping past the budget.
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while health_status(&health_path, "readiness").await != ServingStatus::NotServing {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
+    // The 30 ms budget starts in the waiter's first poll, which a loaded
+    // machine can delay, so time the check from there. That poll does not yield
+    // before setting its deadline, so this later 50 ms timer cannot expire
+    // first, however late either one is served.
+    waiter_started.await.expect("waiter starts");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    // Both timers may expire together; let the waiter run before looking.
+    tokio::task::yield_now().await;
+
+    assert!(!waiter.is_finished());
+    // The 30 s only guards against a hung check.
+    let readiness = tokio::time::timeout(
+        Duration::from_secs(30),
+        health_status(&health_path, "readiness"),
+    )
     .await
-    .expect("an exhausted passive budget must fail closed");
-    assert!(
-        !waiter.is_finished(),
-        "failing closed must not restart the waiter"
+    .expect("health check answers");
+    assert_eq!(
+        readiness,
+        ServingStatus::NotServing,
+        "an exhausted passive budget must fail closed without restarting"
     );
 
     drop(predecessor_mutex);
