@@ -586,6 +586,7 @@ async fn worker_publishing_to(
         node_manager: pplx_space_node_mgr_client::lazy_at(&dir.join("node-manager.sock")),
         template_manager: template_manager_at(&dir.join("template-manager.sock")),
         orphan_inventory,
+        boot_id: None,
         volume_parts: Arc::new(FixedVolumeParts(Default::default())),
         volume_answer: Default::default(),
         runtime_provisioning: Arc::default(),
@@ -1676,5 +1677,92 @@ async fn an_unreadable_table_still_publishes_the_s3_volume_ability() {
             assert!(error.starts_with(failed_read), "{drop_table}: {error}");
             assert_eq!(status.serves_s3_volumes, Some(serves), "{drop_table}");
         }
+    }
+}
+
+const BOOT: &str = "0f8fad5b-d9cb-469f-a165-70867728950e";
+
+/// The boot id each facet's publication was handed.
+#[derive(Default)]
+struct RecordingCluster(Mutex<Vec<(facets::FacetKind, Option<String>)>>);
+
+#[tonic::async_trait]
+impl OutboundPublisher for RecordingCluster {
+    fn cluster_configured(&self) -> bool {
+        true
+    }
+
+    async fn publish(
+        &self,
+        facet: facets::FacetKind,
+        _node_id: &str,
+        _node_role: Option<NodeRole>,
+        _scope: facets::FacetScope,
+        node_status: Option<PublishedNodeStatus>,
+    ) -> Result<ReconcileStats, facets::OutboundError> {
+        let boot_id = node_status
+            .and_then(|status| status.node_ctl)
+            .and_then(|status| status.boot_id);
+        self.0
+            .lock()
+            .expect("publications lock")
+            .push((facet, boot_id));
+        Ok(ReconcileStats::default())
+    }
+}
+
+/// The cluster stores the node-ctl status of whichever publication arrives, so
+/// every facet of a pass has to carry it, not only node status.
+#[tokio::test]
+async fn every_facet_publication_carries_the_boot_id() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cluster = Arc::new(RecordingCluster::default());
+    let (mut worker, _tx, _db, _passes) =
+        worker_publishing_to(dir.path(), cluster.clone(), Box::new(NoOrphanInventory)).await;
+    worker.boot_id = Some(BOOT.to_string());
+
+    worker
+        .publish_outbound(
+            facets::periodic_outbound_refs(),
+            OutboundPass::Scheduled,
+            CancellationToken::new(),
+        )
+        .await;
+
+    let published = cluster.0.lock().expect("publications lock");
+    for facet in PERIODIC_OUTBOUND {
+        assert!(
+            published.iter().any(|(sent, _)| *sent == facet),
+            "{facet:?} was not published"
+        );
+    }
+    for (facet, boot_id) in published.iter() {
+        assert_eq!(boot_id.as_deref(), Some(BOOT), "{facet:?}");
+    }
+}
+
+/// A status that reports node-ctl's own database as unreadable still says which
+/// boot the node is in.
+#[tokio::test]
+async fn an_unreachable_node_ctl_status_still_carries_the_boot_id() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (mut worker, _tx, db, _passes) = timer_test_worker(dir.path()).await;
+    worker.boot_id = Some(BOOT.to_string());
+
+    for (table, reachable) in [
+        (None, true),
+        (Some("facet_sync_overrides"), false),
+        (Some("reconciliation_status"), false),
+    ] {
+        if let Some(table) = table {
+            db.lock()
+                .expect("lock node-ctl db")
+                .raw()
+                .execute_batch(&format!("DROP TABLE {table}"))
+                .expect("drop table");
+        }
+        let status = worker.node_ctl_status_for_publish(None, false);
+        assert_eq!(status.reachable, reachable, "{table:?}");
+        assert_eq!(status.boot_id.as_deref(), Some(BOOT), "{table:?}");
     }
 }

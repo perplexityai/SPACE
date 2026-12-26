@@ -180,3 +180,48 @@ async fn a_create_failure_makes_a_stale_volume_ability_fresh_again() -> TestResu
     assert!(serves().await?);
     Ok(())
 }
+
+/// A known limit: a failed-create mark moves `observed_at` and keeps the stored
+/// boot id, so a record that already names another boot than the stored one
+/// reads as another boot seen after it, although nothing was published since.
+#[tokio::test(flavor = "current_thread")]
+async fn a_create_failure_carries_a_differing_boot_id_past_the_record() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let node_id = NodeId::new();
+    insert_ready_worker_node(&db.pool, node_id).await?;
+    published(&db.pool, node_id).await?;
+    sqlx::query(sql!(
+        "UPDATE node_status_snapshots
+         SET node_ctl = '{\"boot_id\": \"0f8fad5b-d9cb-469f-a165-70867728950e\"}'::JSONB
+         WHERE node_id = $1"
+    ))
+    .bind(node_id)
+    .execute(&db.pool)
+    .await?;
+    // The record names a boot the node never published.
+    let statement = sql!(format!(
+        "SELECT {} FROM node_status_snapshots nss WHERE nss.node_id = $1",
+        crate::node_seen_in_another_boot_after(
+            "nss",
+            "'7c9e6679-7425-40de-944b-e07fc1f90ae7'::uuid",
+            "$2::timestamptz",
+        )
+    ));
+    let made_at: time::OffsetDateTime = sqlx::query_scalar(sql!("SELECT clock_timestamp()"))
+        .fetch_one(&db.pool)
+        .await?;
+    let seen = || {
+        sqlx::query_scalar::<_, bool>(sqlx::AssertSqlSafe(statement.as_str()))
+            .bind(node_id)
+            .bind(made_at)
+            .fetch_one(&db.pool)
+    };
+    assert!(!seen().await?);
+
+    record_create_failure(&db.pool, node_id, true, "refused", 10, "ready").await?;
+
+    assert!(seen().await?);
+    Ok(())
+}
