@@ -382,7 +382,6 @@ impl<H: Helper, R: Send + Sync, U: Send + Sync> Helper for Watched<H, R, U> {
 impl<H: Send + Sync, R: Registry, U: Send + Sync> Registry for Watched<H, R, U> {
     async fn register(&self, request: RegistryRequest<'_>) -> RegisterOutcome {
         let (volume, merged) = (request.volume, request.merged);
-        self.rows.sent(volume, merged);
         let outcome = self.registry.register(request).await;
         if matches!(outcome, RegisterOutcome::Refused { .. }) {
             self.rows.not_made(volume, merged);
@@ -399,7 +398,6 @@ impl<H: Send + Sync, R: Registry, U: Send + Sync> Registry for Watched<H, R, U> 
 
     async fn clear(&self, request: ClearRequest<'_>) -> RegistryOutcome {
         let (volume, merged) = (request.volume, request.merged);
-        self.rows.sent(volume, merged);
         let outcome = self.registry.clear(request).await;
         match &outcome {
             RegistryOutcome::Unreachable { .. } => self.saw(Reason::ClearWaits),
@@ -871,6 +869,13 @@ where
 
     fn start(&self, id: Uuid, act: Act, volume: &mut Volume, acts: &mut JoinSet<Ended>) {
         let kind = Kind::of(&act);
+        // Noted here, under the lock of the volumes, and not by the task of
+        // the act: a detach must not miss a call that is about to go out.
+        match act.kind() {
+            ActKind::Register(call) => self.rows.sent(id, call.merged),
+            ActKind::Clear(call) => self.rows.sent(id, call.merged),
+            ActKind::Build(_) | ActKind::Upload(_) => {}
+        }
         let ports = Watched {
             helper: Arc::clone(&self.helper),
             registry: Arc::clone(&self.registry),
