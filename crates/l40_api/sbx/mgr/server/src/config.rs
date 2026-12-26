@@ -70,6 +70,12 @@ impl SandboxConfig {
         }
     }
 
+    /// Whether a VM has no empty disk slot to speak of: this node gives none
+    /// and no launch recorded one. Captures then do nothing about slots.
+    pub fn no_empty_disk_slots(&self, launched: Option<EmptyDiskSlots>) -> bool {
+        self.empty_disk_slots.is_zero() && launched.is_none_or(|slots| slots.is_zero())
+    }
+
     pub fn disk_io_burst_secs(&self) -> NonZeroU32 {
         self.disk_io_burst_secs
             .unwrap_or(pplx_space_execution_spec::DEFAULT_DISK_IO_BURST_SECS)

@@ -1098,10 +1098,12 @@ impl SandboxManagerService {
             })?;
         // Read again: a record lost during the capture is not a count of zero.
         let empty_disk_slots = self.refuse_donor_clone_without_slot_count(&donor)?;
-        let snapshot_execution =
+        let mut snapshot_execution =
             super::tail_support::sandbox_snapshot_execution_metadata_in(self.cache_root(), &donor)
-                .map_err(|error| Status::failed_precondition(error.to_string()))?
-                .with_empty_disk_slots(empty_disk_slots);
+                .map_err(|error| Status::failed_precondition(error.to_string()))?;
+        if let Some(count) = empty_disk_slots {
+            snapshot_execution = snapshot_execution.with_empty_disk_slots(count);
+        }
         let bytes = serde_json::to_vec(&snapshot_execution).map_err(|error| {
             Status::internal(format!("encode donor checkpoint identity: {error}"))
         })?;

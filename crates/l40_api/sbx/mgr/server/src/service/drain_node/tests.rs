@@ -4906,10 +4906,10 @@ fn insert_in_status(conn: &crate::db::Connection, status: SandboxStatus) -> Stri
     id
 }
 
-/// A paused sandbox with guest maintenance waiting and no record is refused
-/// for the maintenance by the Suspend RPC and the drain alike.
+/// The slot work leaves a paused sandbox with guest maintenance waiting as it
+/// was: the Suspend RPC refuses it and the drain reports no refusal for it.
 #[tokio::test]
-async fn a_drain_and_a_suspend_give_one_reason_for_a_paused_guest_update() {
+async fn a_drain_reports_a_paused_guest_update_as_without_slots() {
     use crate::db::guest_updates::{Action, Admission, Intent, admit};
     let conn = crate::db::test_conn();
     let sandbox = pplx_space_sandbox_model::SandboxId::new();
@@ -4940,10 +4940,7 @@ async fn a_drain_and_a_suspend_give_one_reason_for_a_paused_guest_update() {
     let service = SandboxManagerService::new_with_config(
         conn,
         crate::service::SandboxManagerServiceOptions::for_test_in(scratch.path()),
-        crate::config::SandboxConfig {
-            empty_disk_slots: pplx_space_execution_spec::EmptyDiskSlots::new(2).unwrap(),
-            ..Default::default()
-        },
+        crate::config::SandboxConfig::default(),
     );
 
     let report = preview_then_drain(&service, DrainScans::default()).await;
@@ -4958,22 +4955,21 @@ async fn a_drain_and_a_suspend_give_one_reason_for_a_paused_guest_update() {
         .await
         .unwrap_err();
 
-    assert!(
-        refused.message().contains("guest maintenance"),
-        "{refused:?}"
+    assert_eq!(
+        refused.message(),
+        "resume the paused execution to settle its pending guest maintenance before capture"
     );
     assert!(
-        report.pending[0].reason.ends_with(&format!(
-            "the node refuses its suspend: can't be made durable: {}",
-            refused.message()
-        )),
-        "{:?}: {refused:?}",
+        !report.pending[0]
+            .reason
+            .contains("the node refuses its suspend"),
+        "{:?}",
         report.pending
     );
 }
 
 /// The planner leaves a pool member to the warm pool, so the drain asks
-/// nothing of its record.
+/// nothing of its record, and sizes its memory as of any running sandbox.
 #[tokio::test]
 async fn a_drain_reads_no_record_for_a_pool_member() {
     let scratch = tempfile::tempdir().unwrap();
@@ -4996,7 +4992,8 @@ async fn a_drain_reads_no_record_for_a_pool_member() {
 
     let row = |id: &str| reads.rows.iter().find(|row| row.sandbox_id == id).unwrap();
     assert_eq!(row(&member).suspend_refusal, None);
-    assert_eq!(row(&member).snapshot_bytes, 0);
+    assert_eq!(row(&member).snapshot_bytes, row(&other).snapshot_bytes);
+    assert_ne!(row(&member).snapshot_bytes, 0);
     assert!(row(&other).suspend_refusal.is_some());
 }
 

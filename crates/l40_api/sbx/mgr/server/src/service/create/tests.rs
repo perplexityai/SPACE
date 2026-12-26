@@ -1173,6 +1173,15 @@ async fn a_restore_tells_the_load_its_empty_disk_slots(
         create_cache_dir: Some(cache),
         ..SandboxManagerServiceOptions::for_test()
     };
+    // Where there is no slot anywhere, the restore writes no count.
+    if told == Some(0) {
+        conn.execute_batch(
+            "CREATE TEMP TRIGGER refuse_count BEFORE UPDATE OF launched_empty_disk_slots, \
+             launched_empty_disk_slots_execution ON sandboxes \
+             BEGIN SELECT RAISE(ABORT, 'test: a count was written'); END;",
+        )
+        .unwrap();
+    }
     let mut service = SandboxManagerService::new_with_options(conn, options);
     service.config.empty_disk_slots = setting.try_into().unwrap();
 

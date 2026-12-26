@@ -1011,19 +1011,17 @@ impl SandboxManagerService {
                     .current_local_artifact_id
                     .zip(row.current_local_artifact_kind)
                     .map(|(artifact, kind)| (artifact.to_string(), kind)),
-                suspend_refusal: (row.pool_template.is_none()
-                    && matches!(
-                        row.state,
-                        SandboxStatus::Unowned(SandboxState::Started | SandboxState::Paused)
-                    ))
+                suspend_refusal: matches!(
+                    row.state,
+                    SandboxStatus::Unowned(SandboxState::Started | SandboxState::Paused)
+                )
                 .then(|| self.drain_suspend_refusal(row))
                 .flatten(),
                 capture_hold: self.suspend_capture_hold(row, pending_backups.contains_key(&row.id)),
-                snapshot_bytes: if row.pool_template.is_none()
-                    && matches!(
-                        row.state,
-                        SandboxStatus::Unowned(SandboxState::Started | SandboxState::Paused)
-                    ) {
+                snapshot_bytes: if matches!(
+                    row.state,
+                    SandboxStatus::Unowned(SandboxState::Started | SandboxState::Paused)
+                ) {
                     crate::service::tail_support::sandbox_guest_memory(&row.id)
                         .map_or(unknown_snapshot_bytes, |memory| memory.as_bytes())
                 } else {
@@ -1049,15 +1047,21 @@ impl SandboxManagerService {
     }
 
     /// Why the Suspend RPC would refuse to suspend `row`, as the drain
-    /// reports it: the RPC's questions, in the RPC's order.
+    /// reports it.
     fn drain_suspend_refusal(&self, row: &crate::db::SandboxRow) -> Option<String> {
-        // Pool members never reach here: the caller leaves them to the
-        // warm-pool reconciler, as the planner does.
-        self.ensure_snapshot_restore_supported("suspend")
-            .and_then(|()| self.refuse_paused_guest_update(row))
-            .and_then(|()| self.ensure_memory_state_supported(row, "suspend"))
+        // Pool members never reach here: the planner leaves them to the
+        // warm-pool reconciler.
+        self.ensure_memory_state_supported(row, "suspend")
             .and_then(|()| self.ensure_no_plaintext_pool_cow_for_snapshots(row, "suspend"))
-            .and_then(|()| self.refuse_suspend_without_slot_count(row))
+            .and_then(|()| self.ensure_snapshot_restore_supported("suspend"))
+            .and_then(|()| {
+                // The planner asks nothing of a pool member, so neither is
+                // its record read.
+                if row.pool_template.is_some() {
+                    return Ok(());
+                }
+                self.refuse_suspend_without_slot_count(row).map(drop)
+            })
             .err()
             .map(|status| format!("can't be made durable: {}", status.message()))
     }

@@ -82,6 +82,8 @@ pub struct SandboxRow {
     pub execution_metadata: Option<ExecutionMetadata>,
     pub space_api_route_identity: SpaceApiRouteIdentity,
     pub spaced_endpoint_proof: Option<SpacedEndpointProof>,
+    /// As [`super::launched_empty_disk_slots`] reads it.
+    pub launched_empty_disk_slots: Option<pplx_space_execution_spec::EmptyDiskSlots>,
 }
 
 impl SandboxRow {
@@ -193,6 +195,30 @@ fn lifecycle_column(row: &rusqlite::Row<'_>) -> rusqlite::Result<SandboxState> {
 fn user_column(row: &rusqlite::Row<'_>) -> rusqlite::Result<SandboxOwner> {
     SandboxOwner::parse(row.get::<_, String>("user")?)
         .map_err(|error| column_error(row, "user", Type::Text, Box::new(error)))
+}
+
+/// The launched slot count of a selected row, by the rule of
+/// [`super::launched_empty_disk_slots`].
+fn launched_slots_of_row(
+    row: &rusqlite::Row,
+) -> rusqlite::Result<Option<pplx_space_execution_spec::EmptyDiskSlots>> {
+    let Some(count) = row.get::<_, Option<u32>>("launched_empty_disk_slots")? else {
+        return Ok(None);
+    };
+    let written_for = row.get::<_, Option<String>>("launched_empty_disk_slots_execution")?;
+    if written_for.is_some() && written_for != row.get::<_, Option<String>>("node_execution_id")? {
+        return Ok(Some(Default::default()));
+    }
+    pplx_space_execution_spec::EmptyDiskSlots::try_from(count)
+        .map(Some)
+        .map_err(|error| {
+            column_error(
+                row,
+                "launched_empty_disk_slots",
+                Type::Integer,
+                Box::new(error),
+            )
+        })
 }
 
 pub(super) fn row_to_sandbox(row: &rusqlite::Row) -> rusqlite::Result<SandboxRow> {
@@ -354,6 +380,7 @@ pub(super) fn row_to_sandbox(row: &rusqlite::Row) -> rusqlite::Result<SandboxRow
             )
         })?;
     Ok(SandboxRow {
+        launched_empty_disk_slots: launched_slots_of_row(row)?,
         guest_image: row
             .get::<_, Option<String>>("guest_image_contract_json")?
             .map(|raw| {

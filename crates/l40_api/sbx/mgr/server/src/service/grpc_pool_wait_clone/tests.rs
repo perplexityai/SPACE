@@ -1298,12 +1298,13 @@ async fn a_donor_without_a_record_is_captured_where_the_node_gives_no_slot() {
 }
 
 /// A donor without a record is captured when its jail holds no slot file, on a
-/// node that gives slots too, and is refused by the files when it holds some,
-/// on a node that gives none too.
+/// node that gives slots too, and is refused by the files when it holds some.
+/// A node that gives no slot, of a donor with none recorded, looks at neither.
 #[rstest::rstest]
 #[case::no_slot_file(2, &[], true)]
 #[case::no_slot_file_and_none_given(0, &[], true)]
-#[case::slot_files(0, &["slot_0.img", "slot_1.img"], false)]
+#[case::slot_files(2, &["slot_0.img", "slot_1.img"], false)]
+#[case::slot_files_and_none_given(0, &["slot_0.img", "slot_1.img"], true)]
 #[tokio::test]
 async fn a_donor_without_a_record_is_judged_by_its_jail(
     #[case] setting: u8,

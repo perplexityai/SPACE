@@ -8,11 +8,13 @@ use super::*;
 /// record the rest of the metadata is built from can be gone by now.
 fn with_slot_count(
     mut metadata: crate::snapshot_upload::SnapshotMeta,
-    count: pplx_space_execution_spec::EmptyDiskSlots,
+    count: Option<pplx_space_execution_spec::EmptyDiskSlots>,
 ) -> crate::snapshot_upload::SnapshotMeta {
-    metadata.execution = metadata
-        .execution
-        .map(|execution| execution.with_empty_disk_slots(count));
+    if let Some(count) = count {
+        metadata.execution = metadata
+            .execution
+            .map(|execution| execution.with_empty_disk_slots(count));
+    }
     metadata
 }
 

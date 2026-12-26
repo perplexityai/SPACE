@@ -3823,12 +3823,13 @@ async fn a_suspend_never_records_no_slots_for_a_lost_record(
 
 /// A record that is lost before a suspend does not keep a VM whose jail holds
 /// no slot file from being suspended, on a node that gives slots too. Slot
-/// files there refuse the suspend before the capture, on a node that gives
-/// none too.
+/// files there refuse the suspend before the capture. A node that gives no
+/// slot, of a VM with none recorded, looks at neither.
 #[rstest::rstest]
 #[case::no_slot_file(2, &[], true)]
 #[case::no_slot_file_and_none_given(0, &[], true)]
-#[case::slot_files(0, &["slot_0.img", "slot_1.img"], false)]
+#[case::slot_files(2, &["slot_0.img", "slot_1.img"], false)]
+#[case::slot_files_and_none_given(0, &["slot_0.img", "slot_1.img"], true)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_suspend_with_a_lost_record_looks_at_the_jail(
     #[case] setting: u8,

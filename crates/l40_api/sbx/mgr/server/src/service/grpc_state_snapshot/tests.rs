@@ -305,11 +305,13 @@ async fn template_snapshot_without_a_slot_record_is_refused_before_checkpointing
 
 /// A sandbox without a record gets to the checkpoint of its base snapshot when
 /// its jail holds no slot file, on a node that gives slots too, and is refused
-/// by the files when it holds some, on a node that gives none too.
+/// by the files when it holds some. A node that gives no slot, of a sandbox
+/// with none recorded, looks at neither.
 #[rstest::rstest]
 #[case::no_slot_file(2, &[], true)]
 #[case::no_slot_file_and_none_given(0, &[], true)]
-#[case::slot_files(0, &["slot_0.img", "slot_1.img"], false)]
+#[case::slot_files(2, &["slot_0.img", "slot_1.img"], false)]
+#[case::slot_files_and_none_given(0, &["slot_0.img", "slot_1.img"], true)]
 #[tokio::test]
 async fn template_snapshot_without_a_record_is_judged_by_the_jail(
     #[case] setting: u8,

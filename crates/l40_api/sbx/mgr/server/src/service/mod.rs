@@ -1097,6 +1097,11 @@ impl SandboxManagerService {
         id: &str,
         slots: pplx_space_execution_spec::EmptyDiskSlots,
     ) -> Result<(), Status> {
+        // No write for no slot: the column's default and the row's execution
+        // both read as 0.
+        if slots.is_zero() && self.config.empty_disk_slots.is_zero() {
+            return Ok(());
+        }
         let db = self.db_conn()?;
         crate::db::set_launched_empty_disk_slots(&db, id, slots).map_err(|error| {
             Status::internal(format!("record the empty disk slots of {id}: {error}"))
@@ -1107,7 +1112,8 @@ impl SandboxManagerService {
     /// many empty disk slots it has and its VM can have some
     /// ([`crate::snapshot_scheduler::empty_disk_slots_of_sandbox`]): a
     /// snapshot without the count restores without those drives. Otherwise
-    /// gives the count. Called before the capture changes anything, and again by the
+    /// gives the count, or `None` where there is no slot to count and nothing
+    /// is read. Called before the capture changes anything, and again by the
     /// suspend, donor clone and base snapshot for the count they record.
     fn refuse_capture_without_slot_count(
         &self,
@@ -1115,7 +1121,13 @@ impl SandboxManagerService {
         sandbox: &crate::db::SandboxRow,
         refused: &str,
         way_out: fn(&str, &crate::db::SandboxRow) -> &'static str,
-    ) -> Result<pplx_space_execution_spec::EmptyDiskSlots, Status> {
+    ) -> Result<Option<pplx_space_execution_spec::EmptyDiskSlots>, Status> {
+        if self
+            .config
+            .no_empty_disk_slots(sandbox.launched_empty_disk_slots)
+        {
+            return Ok(None);
+        }
         let id = &sandbox.id;
         let path = crate::snapshot_scheduler::sandbox_metadata_path_in(self.cache_root(), id);
         let launched = crate::db::launched_empty_disk_slots(db, id)
@@ -1123,11 +1135,11 @@ impl SandboxManagerService {
         crate::snapshot_scheduler::empty_disk_slots_of_sandbox(
             crate::snapshot_scheduler::recorded_empty_disk_slots(&path),
             launched,
-            &self.config,
             sandbox,
             self.cache_root(),
             crate::snapshot_scheduler::SlotCountUse::OtherCapture,
         )
+        .map(Some)
         .map_err(|error| {
             let way_out = way_out(&error, sandbox);
             Status::failed_precondition(format!(
@@ -1139,7 +1151,7 @@ impl SandboxManagerService {
     fn refuse_donor_clone_without_slot_count(
         &self,
         donor: &crate::db::SandboxRow,
-    ) -> Result<pplx_space_execution_spec::EmptyDiskSlots, Status> {
+    ) -> Result<Option<pplx_space_execution_spec::EmptyDiskSlots>, Status> {
         self.refuse_capture_without_slot_count(
             &*self.db_conn()?,
             donor,
@@ -1152,7 +1164,7 @@ impl SandboxManagerService {
         &self,
         db: &crate::db::Connection,
         sandbox: &crate::db::SandboxRow,
-    ) -> Result<pplx_space_execution_spec::EmptyDiskSlots, Status> {
+    ) -> Result<Option<pplx_space_execution_spec::EmptyDiskSlots>, Status> {
         self.refuse_capture_without_slot_count(
             db,
             sandbox,
@@ -1167,7 +1179,7 @@ impl SandboxManagerService {
     fn refuse_suspend_without_slot_count(
         &self,
         sandbox: &crate::db::SandboxRow,
-    ) -> Result<pplx_space_execution_spec::EmptyDiskSlots, Status> {
+    ) -> Result<Option<pplx_space_execution_spec::EmptyDiskSlots>, Status> {
         self.suspend_slot_count(sandbox).map_err(|refused| {
             if sandbox.state.is_unowned(SandboxState::Paused)
                 && (self.sandbox_runtime_live)(&sandbox.id)
@@ -1184,7 +1196,7 @@ impl SandboxManagerService {
     fn suspend_slot_count(
         &self,
         sandbox: &crate::db::SandboxRow,
-    ) -> Result<pplx_space_execution_spec::EmptyDiskSlots, Status> {
+    ) -> Result<Option<pplx_space_execution_spec::EmptyDiskSlots>, Status> {
         self.refuse_capture_without_slot_count(
             &*self.db_conn()?,
             sandbox,

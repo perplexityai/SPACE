@@ -291,9 +291,9 @@ async fn a_checkpoint_without_slots_stays_complete_without_runtime_json() {
     );
 }
 
-/// A VM with slots whose record is lost is not a VM without them, whatever the
-/// node's setting says: the slot files in its jail refuse the checkpoint,
-/// before the row is written and before node-manager is reached.
+/// A VM with slots whose record is lost is not a VM without them: on a node
+/// that gives slots, the slot files in its jail refuse the checkpoint, before
+/// the row is written and before node-manager is reached.
 #[tokio::test]
 async fn slot_files_in_the_jail_refuse_a_checkpoint_with_a_lost_record() {
     for state in [SandboxState::Paused, SandboxState::Started] {
@@ -304,6 +304,7 @@ async fn slot_files_in_the_jail_refuse_a_checkpoint_with_a_lost_record() {
             ] {
                 let outcome = checkpoint(Case {
                     state,
+                    setting: 2,
                     jail: Some(jail),
                     ..Case::paused(record)
                 })
@@ -319,6 +320,26 @@ async fn slot_files_in_the_jail_refuse_a_checkpoint_with_a_lost_record() {
                     "{state:?}"
                 );
             }
+        }
+    }
+}
+
+/// A node that gives no slot, of a VM with none recorded, checkpoints as if
+/// there were no slots: it reads neither the record nor the jail.
+#[tokio::test]
+async fn a_checkpoint_at_no_slots_asks_neither_record_nor_jail() {
+    for launched in [Some(0), None] {
+        for record in [Record::Unreadable, Record::Absent, Record::Directory] {
+            let outcome = checkpoint(Case {
+                launched,
+                jail: Some(&["slot_0.img"]),
+                scheduled: true,
+                ..Case::paused(record)
+            })
+            .await;
+
+            assert!(outcome.result.is_ok(), "{launched:?}");
+            assert_eq!(outcome.artifacts, 1, "{launched:?}");
         }
     }
 }

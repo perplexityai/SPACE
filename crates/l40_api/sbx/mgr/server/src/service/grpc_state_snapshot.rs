@@ -2036,10 +2036,12 @@ impl SandboxManagerService {
             // zero.
             let empty_disk_slots =
                 self.refuse_base_snapshot_without_slot_count(&*self.db_conn()?, &sandbox)?;
-            let snapshot_execution =
+            let mut snapshot_execution =
                 sandbox_snapshot_execution_metadata_in(self.cache_root(), &sandbox)
-                    .map_err(|error| Status::failed_precondition(error.to_string()))?
-                    .with_empty_disk_slots(empty_disk_slots);
+                    .map_err(|error| Status::failed_precondition(error.to_string()))?;
+            if let Some(count) = empty_disk_slots {
+                snapshot_execution = snapshot_execution.with_empty_disk_slots(count);
+            }
             let runtime_metadata =
                 serde_json::to_vec_pretty(&snapshot_execution).map_err(|error| {
                     Status::internal(format!(
