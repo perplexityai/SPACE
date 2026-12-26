@@ -500,6 +500,41 @@ async fn reserve_volume_refuses_a_volume_with_an_open_attachment_or_mount() -> T
     Ok(())
 }
 
+/// A closed attachment and an ended mount hold nothing: the volume takes a
+/// reservation.
+#[tokio::test]
+async fn reserve_volume_takes_a_volume_whose_attachment_or_mount_has_ended() -> TestResult {
+    let attachment = sql!(
+        "INSERT INTO volume_attachments (id, volume_id, sandbox_id, access, slot, detached_at)
+         VALUES ($1, $2, $3, 'write', 0, now())"
+    );
+    let mount = sql!(
+        "INSERT INTO sandbox_mounts
+             (id, sandbox_id, path, source_type, volume_id, access, operation_id, unmounted_at)
+         VALUES ($1, $3, '/data', 'volume', $2, 'write', $1, now())"
+    );
+    for (case, ended) in [("closed attachment", attachment), ("ended mount", mount)] {
+        let db = test_db().await?;
+        insert(&db.pool, id(1)).await?;
+        sqlx::query(ended)
+            .bind(Uuid::now_v7())
+            .bind(id(1))
+            .bind(sandbox(1))
+            .execute(&db.pool)
+            .await?;
+        let mut tx = begin(&db.pool).await?;
+        let reserved = reservation(id(1), sandbox(2), operation(2), &[DATA]);
+        let answer = reserve_volume(&mut tx, &reserved).await?;
+        tx.commit().await?;
+        let taken = Reserve::Reserved {
+            device_slot: 0,
+            command_counter: 1,
+        };
+        assert_eq!(answer, taken, "{case}");
+    }
+    Ok(())
+}
+
 /// A reservation binds an available volume: it is `attaching`, bound to the
 /// sandbox, its latest operation is the reservation's, and it has one mount
 /// row for each path, with the subpath and the access as given, and slot 0

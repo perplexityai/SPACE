@@ -1,6 +1,8 @@
 //! What the reads take from the attachment and mount tables: which volume is
 //! in use, which is tied to a sandbox, and which is gone.
 
+use std::collections::BTreeSet;
+
 use pplx_space_accounts::{OrgId, UserId};
 use pplx_space_db_test_fixtures::plan::{PLAN_CACHE_MODES, explain_prepared};
 use pplx_space_db_test_fixtures::{SEED_ORG_ID, SEED_USER_ID, pg_test_db};
@@ -279,9 +281,19 @@ async fn an_expired_volume_with_history_or_a_started_delete_counts_as_live() -> 
         assert_eq!(seen(&db.pool, id).await?, None, "{table}");
         assert_eq!(rows(&db.pool).await?, live, "{table}");
     }
+    // A table added to the question needs its own case above.
+    let history = crate::HISTORY_SQL.to_ascii_lowercase();
+    let words: Vec<_> = history.split_whitespace().collect();
+    let asked: BTreeSet<_> = words
+        .windows(2)
+        .filter(|pair| matches!(pair[0], "from" | "join"))
+        .map(|pair| pair[1])
+        .collect();
+    assert_eq!(asked, BTreeSet::from(tables));
+
     let db = pg_test_db().await?;
-    // A table that can refer to a volume needs its own case above, unless it
-    // is excepted here by name, with the reason.
+    // So does a table that can refer to a volume, unless it is excepted here
+    // by name, with the reason.
     let excepted: &[(&str, &str)] = &[];
     let referring: Vec<String> = sqlx::query_scalar(sql!(
         "SELECT DISTINCT conrelid::regclass::text FROM pg_constraint
