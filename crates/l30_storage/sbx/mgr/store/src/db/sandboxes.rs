@@ -1558,8 +1558,13 @@ db_private_outside_tests! {
             return Ok(Vec::new());
         };
         let mut statement = conn.prepare(sql!(
-            "SELECT rowid, id, state, current_local_artifact_id, cleanup_state FROM sandboxes
-         WHERE rowid >= ?1 AND rowid <= ?2 ORDER BY rowid LIMIT 128"
+            "SELECT s.rowid, s.id, s.state, s.current_local_artifact_id, s.cleanup_state,
+                    qs.source, qs.reason_code
+               FROM sandboxes s
+               LEFT JOIN sandbox_quarantine_state qs ON qs.sandbox_id = s.id
+              WHERE s.rowid >= ?1 AND s.rowid <= ?2
+              ORDER BY s.rowid
+              LIMIT 128"
         ))?;
         let mut rows = statement.query([scan.next, through])?;
         let mut candidates = Vec::new();
@@ -1597,6 +1602,13 @@ db_private_outside_tests! {
                 Some(SandboxState::Paused | SandboxState::Resuming | SandboxState::Checkpointing) => !scan.runtime_exits,
                 Some(SandboxState::Suspending) => {
                     !scan.runtime_exits && matches!(row.get_ref(3)?, rusqlite::types::ValueRef::Null)
+                }
+                Some(SandboxState::Quarantined) => {
+                    !scan.runtime_exits
+                        && row.get::<_, Option<String>>(5).ok().flatten().as_deref()
+                            == Some(SandboxQuarantineSource::SbxManager.as_str())
+                        && row.get::<_, Option<String>>(6).ok().flatten().as_deref()
+                            == Some(SandboxQuarantineReasonCode::ResidentResumeFailed.as_str())
                 }
                 _ => false,
             };

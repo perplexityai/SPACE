@@ -189,3 +189,50 @@ async fn service_route_row_joins_the_route_identity_only_while_placed() -> TestD
     assert!(service_route_row(pool, SandboxId::new()).await?.is_none());
     Ok(())
 }
+
+#[tokio::test]
+async fn lock_route_identity_for_execution_fences_node_and_generation() -> TestDbResult<()> {
+    let db = pg_test_db().await?;
+    let pool = &db.pool;
+    let node_id = NodeId::new();
+    let other_node = NodeId::new();
+    insert_direct_worker(pool, node_id, "http://10.0.0.4:9800").await?;
+    insert_direct_worker(pool, other_node, "http://10.0.0.5:9800").await?;
+
+    let sandbox_id = insert_suspended_sandbox(
+        pool,
+        OrgId::from_uuid(SEED_ORG_ID),
+        UserId::from_uuid(SEED_USER_ID),
+    )
+    .await?;
+    sqlx::query(sql!(
+        "INSERT INTO sandbox_direct_route_identities (
+             sandbox_id, route_generation, current_node_id, substrate_kind,
+             execution_generation, activation_attempt_id
+         )
+         VALUES ($1, 9, $2, 'space', 9, $3)"
+    ))
+    .bind(sandbox_id)
+    .bind(node_id)
+    .bind(Uuid::now_v7())
+    .execute(pool)
+    .await?;
+
+    let mut tx = pplx_space_postgres_pool::Db::from(pool.clone())
+        .begin()
+        .await?;
+    assert!(
+        !super::lock_route_identity_for_execution(&mut tx, sandbox_id, node_id, 8).await?,
+        "stale Direct execution generation must be refused"
+    );
+    assert!(
+        !super::lock_route_identity_for_execution(&mut tx, sandbox_id, other_node, 9).await?,
+        "wrong Direct owner node must be refused"
+    );
+    assert!(
+        super::lock_route_identity_for_execution(&mut tx, sandbox_id, node_id, 9).await?,
+        "matching Direct owner node and execution generation must lock"
+    );
+    tx.rollback().await?;
+    Ok(())
+}
