@@ -6,7 +6,8 @@
 //!
 //! A tree that may hold the only copy of a layer stays: its record names a
 //! layer with no key, or it holds a regular file that its record does not
-//! name.
+//! name. A tree whose record names another volume stays too, and is logged
+//! as an error.
 
 use std::ffi::CStr;
 use std::fs::File;
@@ -138,7 +139,10 @@ async fn remove_tree(inner: &Inner, volume: Uuid) -> Result<(), Halt> {
         return Err(Halt::Left(why.to_owned()));
     }
     let (at, record_at) = (Arc::clone(&top), path.clone());
-    if let Some(why) = blocking(move || keeps(&record_at, &at)).await?? {
+    if let Some(why) = blocking(move || keeps(volume, &record_at, &at)).await?? {
+        if why == OTHER_VOLUME {
+            tracing::error!(%volume, "{why}");
+        }
         return Err(Halt::Left(why.to_owned()));
     }
     loop {
@@ -162,13 +166,20 @@ fn mount_of(directory: &File) -> io::Result<u64> {
     found.ok_or_else(|| io::Error::other("the mount of a directory cannot be read"))
 }
 
-/// Why the tree under `top` stays, when it may hold the only copy of a
-/// layer.
-fn keeps(path: &Path, top: &File) -> io::Result<Option<&'static str>> {
+/// Why a tree with the record of another volume stays.
+const OTHER_VOLUME: &str = "the record names another volume";
+
+/// Why the tree under `top` stays, when it is not known to be the tree of
+/// `volume` or may hold the only copy of a layer.
+fn keeps(volume: Uuid, path: &Path, top: &File) -> io::Result<Option<&'static str>> {
     let read = RecordDir::open(path).and_then(|dir| dir.read_of_any_boot());
     let Some(record) = read.map_err(io::Error::other)? else {
         return Ok(Some("the record is gone"));
     };
+    // A record of another boot is read without its volume being asked for.
+    if record.volume_id != volume.to_string() {
+        return Ok(Some(OTHER_VOLUME));
+    }
     if record.layers.iter().any(|layer| layer.key.is_none()) {
         return Ok(Some("a layer in the record has no key"));
     }

@@ -146,6 +146,8 @@ limit means no limit.
 - No real program came to rest: the stand-in does. A write that a holder of
   the device makes between the sync and the program's answer is not kept out
   here; the caller's unbind before `rest` is what does that.
+- The start keeps a tree of another boot whose record names another volume,
+  lists it and logs an error.
 - The start keeps a tree of another boot, and lists it, when its record names
   a layer with no key or when it holds a regular file that its record does
   not name: either can be the only copy of a layer. Nothing gives that disk

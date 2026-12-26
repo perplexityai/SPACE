@@ -503,6 +503,22 @@ async fn a_tree_whose_record_is_gone_at_the_second_look_is_kept() {
     assert_eq!(under(directory), before);
 }
 
+// A record that was restored into the wrong volume's directory.
+#[tokio::test]
+async fn a_tree_whose_record_names_another_volume_is_left() {
+    let rig = Rig::new();
+    let (spec, other) = (stale(&rig, 1), stale(&rig, 2));
+    let directory = rig.config.directory_of(spec.id);
+    let from = rig.config.directory_of(other.id).join(RECORD_FILE);
+    std::fs::copy(from, directory.join(RECORD_FILE)).unwrap();
+    let before = under(directory.clone());
+    let (supervisor, _) = rig.opened().await;
+    let done = supervisor.start().await.unwrap();
+    assert_eq!(under(directory), before);
+    let why = "the record names another volume";
+    assert_eq!(done, report(&[other.id], &[(spec.id, why)], 0));
+}
+
 /// A mount needs a mount namespace of its own, which CI does not give:
 /// `unshare -rm cargo test -p pplx-space-disk-supervisor mounted -- --ignored`
 #[tokio::test]
