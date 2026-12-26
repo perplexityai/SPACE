@@ -568,6 +568,18 @@ fn the_largest_record_is_700_460_bytes_and_one_more_of_anything_breaks_a_rule() 
     assert_eq!(bytes.len(), 700_460);
     assert!(bytes.len() < MAX_RECORD_BYTES);
     assert_eq!(decode(&bytes).unwrap(), quotes);
+    // The record of a replace keeps two numbers of the old one beside it.
+    let replaced = Some(Replaced {
+        owner_tag: u64::MAX,
+        bind_counter: u64::MAX,
+    });
+    let after = encode_after(&quotes, replaced).unwrap();
+    assert_eq!(after.len(), 700_547);
+    assert!(after.len() < MAX_RECORD_BYTES);
+    let (record, kept) = decode_after(&after).unwrap();
+    assert_eq!(record, quotes);
+    let kept = kept.map(|kept| (kept.owner_tag, kept.bind_counter));
+    assert_eq!(kept, Some((u64::MAX, u64::MAX)));
     // No character takes more than two bytes for one of its own: the
     // other one that is written as two is the same size, and the rest are
     // smaller.
