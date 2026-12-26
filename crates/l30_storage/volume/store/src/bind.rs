@@ -54,6 +54,33 @@
 //! the same under the row lock, so the statement finds its row; if it does
 //! not, it returns no row, which is an error, and nothing is written.
 //!
+//! A verb that takes a mount forward runs only for a sandbox that is there:
+//! [`reserve_volume`], [`mark_node_asked`], [`confirm_volume_formatted`],
+//! [`confirm_volume_attached`] and a cleanup pass of
+//! [`begin_volume_operation`]. Before it locks the volume, each locks the
+//! row of the sandbox and tests under that lock that the row is not
+//! `deleted` and not `deleting`. The lock stays until the caller's
+//! transaction ends. So a statement that marks the sandbox waits for the
+//! commit of a verb that is open, and a verb that starts while a mark is
+//! open waits for it and is then refused: the answer names the sandbox and
+//! nothing is written. No write of a forward verb commits after a mark has
+//! committed. The four verbs of a mount lock the row `FOR SHARE`, so two of
+//! them for one sandbox do not wait for each other. A cleanup pass locks it
+//! `FOR NO KEY UPDATE`, so a pass and a mount of one sandbox run one after
+//! the other. None of them writes the sandbox row. A delete of the sandbox
+//! waits as long as the transaction of a forward verb is open, so the
+//! caller commits it before it calls a node or a guest.
+//!
+//! This order holds only where each statement sees what committed before
+//! it: in a `READ COMMITTED` transaction. A forward verb reads the level
+//! of the caller's transaction in the statement that takes the lock and is
+//! refused at any other level, before it locks or writes anything.
+//!
+//! Every verb takes its locks in one order: the sandbox row first, then
+//! the `volumes` row. The verbs that end a mount or free a volume lock no
+//! sandbox row and do not test the sandbox: they run also while it is
+//! `deleted` or `deleting`, and after its row is gone.
+//!
 //! No verb here changes `created_at`, so the time in use does not move the
 //! expiry time of a volume. One that returns to `available` after its
 //! lifetime is expired at once, and the next expiry pass deletes it.
@@ -198,6 +225,12 @@ pub enum Reserve {
     NotFound,
     /// The volume is in use, in this state. Nothing changed.
     InUse(BindState),
+    /// The sandbox has no row, or its row is `deleted` or `deleting`.
+    /// Nothing changed.
+    SandboxGone,
+    /// The caller's transaction is not `READ COMMITTED`. No row was locked
+    /// and nothing changed.
+    NotReadCommitted,
     /// The sandbox already has a mount at one of the paths, or the
     /// reservation names one path twice. Nothing changed.
     PathTaken,
@@ -227,6 +260,13 @@ pub enum Refusal {
     /// The volume is on another node, this one. No verb moves a volume
     /// between nodes.
     OtherNode(Uuid),
+    /// The sandbox of the volume is `deleted` or `deleting`. Only a verb
+    /// that takes a mount forward answers this; the mount ends by its
+    /// cleanup, and the caller sends a new one.
+    SandboxGone,
+    /// The caller's transaction is not `READ COMMITTED`. Only a verb that
+    /// takes a mount forward answers this. No row was locked.
+    NotReadCommitted,
 }
 
 /// What a verb that moves a reserved volume, or records a fact of its
@@ -274,9 +314,98 @@ pub enum AskNode {
 struct Locked {
     state: BindState,
     latest_operation_id: Option<Uuid>,
+    bound_sandbox_id: Option<Uuid>,
     node_id: Option<Uuid>,
     node_asked: bool,
     formatted: bool,
+}
+
+/// How a forward verb locks the row of the sandbox.
+#[derive(Clone, Copy)]
+enum SandboxLock {
+    /// A verb of a mount. Two of them do not wait for each other; a
+    /// statement that writes the row waits for both.
+    Share,
+    /// A cleanup pass. A verb of a mount waits for it, and it for them.
+    NoKeyUpdate,
+}
+
+/// What a forward verb read in the statement that locks the sandbox row.
+struct HeldSandbox {
+    /// The caller's transaction is `READ COMMITTED`. When it is not, no
+    /// row is locked.
+    read_committed: bool,
+    /// The sandbox that the statement looked for: the one the verb names,
+    /// or the one the volume was bound to when the statement started.
+    sandbox_id: Option<Uuid>,
+    /// That sandbox has its row, the row is not `deleted` and not
+    /// `deleting`, and it is locked until the caller's transaction ends.
+    here: bool,
+}
+
+/// The statement of [`hold_sandbox`] with the row lock `lock`.
+fn hold_sandbox_sql(lock: &str) -> String {
+    sql!(format!(
+        "SELECT current_setting('transaction_isolation') = 'read committed' AS read_committed,
+                asked.id AS sandbox_id,
+                held.id IS NOT NULL AS here
+           FROM (SELECT COALESCE($1::UUID,
+                                 (SELECT v.bound_sandbox_id
+                                    FROM volumes v
+                                   WHERE v.id = $2
+                                     AND v.org_id = $3)) AS id) asked
+           LEFT JOIN LATERAL (SELECT s.id
+                                FROM sandboxes s
+                               WHERE s.id = asked.id
+                                 AND s.lifecycle NOT IN ('deleted', 'deleting')
+                                 AND current_setting('transaction_isolation') = 'read committed'
+                                 {lock}) held ON TRUE"
+    ))
+}
+
+/// Lock the row of a sandbox until the caller's transaction ends, and test
+/// under the lock that it is not `deleted` and not `deleting`. The sandbox
+/// is `named`, or else the one that the volume is bound to.
+///
+/// A statement of another transaction that has written the row and has not
+/// committed makes this one wait; it then reads what that one committed.
+/// A row that is `deleted` or `deleting` is not locked, and no row is
+/// locked in a transaction that is not `READ COMMITTED`: there a statement
+/// does not see what committed after the transaction took its snapshot,
+/// so the test would not hold.
+async fn hold_sandbox(
+    tx: &mut Tx<'_>,
+    named: Option<Uuid>,
+    org_id: OrgId,
+    volume_id: Uuid,
+    lock: SandboxLock,
+) -> Result<HeldSandbox, DbError> {
+    static SHARE: LazyLock<String> = LazyLock::new(|| hold_sandbox_sql("FOR SHARE"));
+    static NO_KEY_UPDATE: LazyLock<String> =
+        LazyLock::new(|| hold_sandbox_sql("FOR NO KEY UPDATE"));
+    let query = match lock {
+        SandboxLock::Share => SHARE.as_str(),
+        SandboxLock::NoKeyUpdate => NO_KEY_UPDATE.as_str(),
+    };
+    let row = sqlx::query(sqlx::AssertSqlSafe(query))
+        .bind(named)
+        .bind(volume_id)
+        .bind(org_id)
+        .fetch_one(tx.into_sqlx())
+        .await?;
+    Ok(HeldSandbox {
+        read_committed: row.try_get("read_committed")?,
+        sandbox_id: row.try_get("sandbox_id")?,
+        here: row.try_get("here")?,
+    })
+}
+
+/// The error of a forward verb that finds its volume bound to another
+/// sandbox than the one it looked for before it locked the volume. No verb
+/// moves a bound volume to another sandbox under one operation, so the
+/// verbs of this crate leave no such row. Nothing is written.
+fn other_sandbox() -> DbError {
+    unreadable("a volume went to another sandbox under one operation")
 }
 
 /// Lock the `volumes` row `volume_id` of `org_id` until the caller's
@@ -293,7 +422,7 @@ async fn lock_volume(
     static QUERY: LazyLock<String> = LazyLock::new(|| {
         let expired = expired_sql();
         sql!(format!(
-            "SELECT v.bind_state, v.latest_operation_id, v.node_id,
+            "SELECT v.bind_state, v.latest_operation_id, v.bound_sandbox_id, v.node_id,
                     v.node_asked_at IS NOT NULL AS node_asked,
                     v.formatted_at IS NOT NULL AS formatted,
                     ({expired}) AS expired
@@ -317,6 +446,7 @@ async fn lock_volume(
     Ok(Some(Locked {
         state: BindState::from_word(row.try_get("bind_state")?)?,
         latest_operation_id: row.try_get("latest_operation_id")?,
+        bound_sandbox_id: row.try_get("bound_sandbox_id")?,
         node_id: row.try_get("node_id")?,
         node_asked: row.try_get("node_asked")?,
         formatted: row.try_get("formatted")?,
@@ -462,6 +592,13 @@ async fn insert_mounts(
 /// of one sandbox run at the same time, the second waits for the first to
 /// end and then judges what the first left.
 ///
+/// The verb locks the row of the sandbox `FOR SHARE` before it locks the
+/// volume. A sandbox that has no row, or whose row is `deleted` or
+/// `deleting`, takes no volume, see [`Reserve::SandboxGone`]. The caller's
+/// transaction is `READ COMMITTED`: only there the verb reads a mark of
+/// the sandbox that committed after the transaction began. At another
+/// level the answer is [`Reserve::NotReadCommitted`].
+///
 /// The three writes are in a savepoint of the caller's transaction: a
 /// refusal or an error after the first of them undoes it.
 pub async fn reserve_volume(
@@ -479,11 +616,18 @@ pub async fn reserve_volume(
     if mounts.is_empty() {
         return Ok(Reserve::NoMountPath);
     }
+    let held = hold_sandbox(tx, Some(sandbox_id), org_id, volume_id, SandboxLock::Share).await?;
+    if !held.read_committed {
+        return Ok(Reserve::NotReadCommitted);
+    }
     let Some(locked) = lock_volume(tx, org_id, volume_id).await? else {
         return Ok(Reserve::NotFound);
     };
     if !takes_a_reservation(locked.state) {
         return Ok(Reserve::InUse(locked.state));
+    }
+    if !held.here {
+        return Ok(Reserve::SandboxGone);
     }
 
     // The slot and the mount rows reference the bound sandbox, so the
@@ -595,9 +739,22 @@ fn open(step: Step, locked: &Locked) -> Result<(), Refusal> {
     }
 }
 
-/// Lock the volume and judge `step` for the operation `operation_id`: only
-/// the latest operation of the volume takes a step. `None` when
-/// the step is open.
+/// Judge `step` for the operation `operation_id` from what the verb has
+/// locked: only the latest operation of the volume takes a step. `None`
+/// when the step is open.
+fn refusal_for(locked: Option<&Locked>, operation_id: Uuid, step: Step) -> Option<Refusal> {
+    let Some(locked) = locked else {
+        return Some(Refusal::NotFound);
+    };
+    if locked.latest_operation_id != Some(operation_id) {
+        return Some(Refusal::OtherOperation);
+    }
+    open(step, locked).err()
+}
+
+/// Lock the volume and judge `step` for the operation `operation_id`, for
+/// a step that ends a mount or frees a volume. `None` when the step is
+/// open. The sandbox is not locked and not tested.
 async fn refusal_of(
     tx: &mut Tx<'_>,
     org_id: OrgId,
@@ -605,13 +762,37 @@ async fn refusal_of(
     operation_id: Uuid,
     step: Step,
 ) -> Result<Option<Refusal>, DbError> {
-    let Some(locked) = lock_volume(tx, org_id, volume_id).await? else {
-        return Ok(Some(Refusal::NotFound));
-    };
-    if locked.latest_operation_id != Some(operation_id) {
-        return Ok(Some(Refusal::OtherOperation));
+    let locked = lock_volume(tx, org_id, volume_id).await?;
+    Ok(refusal_for(locked.as_ref(), operation_id, step))
+}
+
+/// Lock the sandbox of the volume `FOR SHARE`, then the volume, and judge
+/// `step` for the operation `operation_id`, for a step that takes a mount
+/// forward. `None` when the step is open.
+///
+/// A step that the volume itself refuses keeps that answer. One that is
+/// open is refused when the sandbox is `deleted` or `deleting`.
+async fn forward_refusal_of(
+    tx: &mut Tx<'_>,
+    org_id: OrgId,
+    volume_id: Uuid,
+    operation_id: Uuid,
+    step: Step,
+) -> Result<Option<Refusal>, DbError> {
+    let held = hold_sandbox(tx, None, org_id, volume_id, SandboxLock::Share).await?;
+    if !held.read_committed {
+        return Ok(Some(Refusal::NotReadCommitted));
     }
-    Ok(open(step, &locked).err())
+    let locked = lock_volume(tx, org_id, volume_id).await?;
+    if let Some(refusal) = refusal_for(locked.as_ref(), operation_id, step) {
+        return Ok(Some(refusal));
+    }
+    // The sandbox was read before the volume was locked. The lock that
+    // this transaction holds is of the sandbox the volume was bound to then.
+    if locked.and_then(|locked| locked.bound_sandbox_id) != held.sandbox_id {
+        return Err(other_sandbox());
+    }
+    Ok((!held.here).then_some(Refusal::SandboxGone))
 }
 
 /// The owner of the file system as a row holds it: both columns or none,
@@ -707,6 +888,13 @@ async fn write_node_asked(
 /// Refused when the volume is on another node ([`Refusal::OtherNode`]),
 /// when another operation reserved the volume last and when the volume is
 /// not `attaching`.
+///
+/// The verb locks the row of the sandbox `FOR SHARE` before it locks the
+/// volume, and is refused while the sandbox is `deleted` or `deleting`
+/// ([`Refusal::SandboxGone`]), also when it is sent a second time. The
+/// caller's transaction is `READ COMMITTED`: only there the verb reads a
+/// mark of the sandbox that committed after the transaction began. At
+/// another level the answer is [`Refusal::NotReadCommitted`].
 pub async fn mark_node_asked(
     tx: &mut Tx<'_>,
     org_id: OrgId,
@@ -717,7 +905,7 @@ pub async fn mark_node_asked(
     owner: FilesystemOwner,
 ) -> Result<AskNode, DbError> {
     let step = Step::AskNode(node_id);
-    if let Some(refusal) = refusal_of(tx, org_id, volume_id, operation_id, step).await? {
+    if let Some(refusal) = forward_refusal_of(tx, org_id, volume_id, operation_id, step).await? {
         return Ok(AskNode::Refused(refusal));
     }
     let facts = write_node_asked(
@@ -763,13 +951,20 @@ async fn write_formatted(
 /// Refused while no node was asked ([`Refusal::NodeNotAsked`]), when
 /// another operation reserved the volume last and when the volume is not
 /// `attaching`.
+///
+/// The verb locks the row of the sandbox `FOR SHARE` before it locks the
+/// volume, and is refused while the sandbox is `deleted` or `deleting`
+/// ([`Refusal::SandboxGone`]). The caller's transaction is `READ
+/// COMMITTED`, for the reason that [`mark_node_asked`] gives; at another
+/// level the answer is [`Refusal::NotReadCommitted`].
 pub async fn confirm_volume_formatted(
     tx: &mut Tx<'_>,
     org_id: OrgId,
     volume_id: Uuid,
     operation_id: Uuid,
 ) -> Result<Transition, DbError> {
-    if let Some(refusal) = refusal_of(tx, org_id, volume_id, operation_id, Step::Formatted).await? {
+    let step = Step::Formatted;
+    if let Some(refusal) = forward_refusal_of(tx, org_id, volume_id, operation_id, step).await? {
         return Ok(Transition::Refused(refusal));
     }
     write_formatted(tx, volume_id, operation_id).await?;
@@ -809,13 +1004,21 @@ async fn write_attached(
 /// the file system is not made ([`Refusal::NotFormatted`]), when another
 /// operation reserved the volume last and when the volume is not
 /// `attaching`.
+///
+/// The verb locks the row of the sandbox `FOR SHARE` before it locks the
+/// volume, and is refused while the sandbox is `deleted` or `deleting`
+/// ([`Refusal::SandboxGone`]): no mount is confirmed after a mark of the
+/// sandbox has committed. The caller's transaction is `READ COMMITTED`,
+/// for the reason that [`mark_node_asked`] gives; at another level the
+/// answer is [`Refusal::NotReadCommitted`].
 pub async fn confirm_volume_attached(
     tx: &mut Tx<'_>,
     org_id: OrgId,
     volume_id: Uuid,
     operation_id: Uuid,
 ) -> Result<Transition, DbError> {
-    if let Some(refusal) = refusal_of(tx, org_id, volume_id, operation_id, Step::Confirm).await? {
+    let step = Step::Confirm;
+    if let Some(refusal) = forward_refusal_of(tx, org_id, volume_id, operation_id, step).await? {
         return Ok(Transition::Refused(refusal));
     }
     write_attached(tx, volume_id, operation_id).await?;
@@ -974,6 +1177,24 @@ pub enum Begin {
     /// volume is not in a state that an operation of this kind begins from.
     /// Nothing changed, and the caller stops.
     OtherOperation,
+    /// A cleanup pass on a volume whose sandbox is `deleted` or `deleting`.
+    /// Nothing changed. The removal of the sandbox takes the volume.
+    SandboxGone,
+    /// A cleanup pass in a transaction that is not `READ COMMITTED`. No
+    /// row was locked and nothing changed.
+    NotReadCommitted,
+}
+
+/// Whether an operation of `kind` takes a mount forward, so that it runs
+/// only for a sandbox that is there. A cleanup pass does: its commands go
+/// to the node of a sandbox that still runs. The removal of the sandbox
+/// does not: it runs while the sandbox is `deleting` or `deleted`, and its
+/// caller holds the sandbox.
+const fn goes_forward(kind: OperationKind) -> bool {
+    match kind {
+        OperationKind::CleanupPass => true,
+        OperationKind::SandboxRemoval => false,
+    }
 }
 
 /// The words of `states`, as one array parameter of a statement.
@@ -1027,13 +1248,48 @@ async fn write_begun(tx: &mut Tx<'_>, operation: &VolumeOperation) -> Result<Opt
 /// The store does not know the result of an operation. A caller that begins
 /// only for an operation without a final result tests that in this
 /// transaction, with its own statement.
+///
+/// A cleanup pass locks the row of the sandbox `FOR NO KEY UPDATE` before
+/// it locks the volume, so it does not run at the same time as a verb of a
+/// mount for that sandbox: each then reads what the other committed. It
+/// does not begin while the sandbox is `deleted` or `deleting`
+/// ([`Begin::SandboxGone`]). Its transaction is `READ COMMITTED`, the level
+/// at which it reads what committed after the transaction began; at
+/// another level the answer is [`Begin::NotReadCommitted`]. The removal of
+/// a sandbox locks and tests no sandbox row here.
 pub async fn begin_volume_operation(
     tx: &mut Tx<'_>,
     operation: &VolumeOperation,
 ) -> Result<Begin, DbError> {
-    let locked = lock_volume(tx, operation.org_id, operation.volume_id).await?;
-    if locked.is_none() {
+    let VolumeOperation {
+        org_id,
+        volume_id,
+        kind,
+        ..
+    } = *operation;
+    let held = if goes_forward(kind) {
+        let lock = SandboxLock::NoKeyUpdate;
+        let held = hold_sandbox(tx, None, org_id, volume_id, lock).await?;
+        if !held.read_committed {
+            return Ok(Begin::NotReadCommitted);
+        }
+        Some(held)
+    } else {
+        None
+    };
+    let Some(locked) = lock_volume(tx, org_id, volume_id).await? else {
         return Ok(Begin::NotFound);
+    };
+    // A pass that the volume itself refuses keeps that answer.
+    let begins = locked.latest_operation_id == Some(operation.expected_operation_id)
+        && begins_from(kind).contains(&locked.state);
+    if let Some(held) = held.filter(|_| begins) {
+        if locked.bound_sandbox_id != held.sandbox_id {
+            return Err(other_sandbox());
+        }
+        if !held.here {
+            return Ok(Begin::SandboxGone);
+        }
     }
     Ok(match write_begun(tx, operation).await? {
         Some(command_counter) => Begin::Begun { command_counter },
@@ -1770,5 +2026,7 @@ mod binding_tests;
 mod owner_tests;
 #[cfg(test)]
 mod release_tests;
+#[cfg(test)]
+mod sandbox_tests;
 #[cfg(test)]
 mod tests;
