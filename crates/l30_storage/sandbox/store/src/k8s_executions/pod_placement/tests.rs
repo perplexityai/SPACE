@@ -261,6 +261,29 @@ async fn record_confirmed_pod_ip_takes_only_an_unaddressed_created_row_of_the_po
         read_execution(pool, unaddressed_recovering, 1).await?,
         unaddressed_recovering_before
     );
+
+    // Non-live sandbox lifecycles must not promote an unaddressed `created` row.
+    for lifecycle in ["deleting", "suspended", "quarantined", "failed"] {
+        let non_live = insert_sandbox(pool).await?;
+        insert_execution(pool, non_live, 1, "created", true, Some("uid-nl"), None).await?;
+        sqlx::query(sql!(
+            "UPDATE sandbox_k8s_executions SET pod_ip = NULL WHERE sandbox_id = $1 AND generation = 1"
+        ))
+        .bind(non_live)
+        .execute(pool)
+        .await?;
+        sqlx::query(sql!("UPDATE sandboxes SET lifecycle = $2 WHERE id = $1"))
+            .bind(non_live)
+            .bind(lifecycle)
+            .execute(pool)
+            .await?;
+        let nl_before = read_execution(pool, non_live, 1).await?;
+        assert!(
+            !record_confirmed_pod_ip(pool, non_live, 1, "uid-nl", "10.1.0.8").await?,
+            "lifecycle {lifecycle} must reject node-reported IP confirmation"
+        );
+        assert_eq!(read_execution(pool, non_live, 1).await?, nl_before);
+    }
     Ok(())
 }
 
