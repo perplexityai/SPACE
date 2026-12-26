@@ -390,19 +390,16 @@ async fn slot_files_in_the_jail_refuse_a_checkpoint_with_a_lost_record() {
 /// there were no slots: it reads neither the record nor the jail.
 #[tokio::test]
 async fn a_checkpoint_at_no_slots_asks_neither_record_nor_jail() {
-    for launched in [Some(0), None] {
-        for record in [Record::Unreadable, Record::Absent, Record::Directory] {
-            let outcome = checkpoint(Case {
-                launched,
-                jail: Some(&["slot_0.img"]),
-                scheduled: true,
-                ..Case::paused(record)
-            })
-            .await;
+    for record in [Record::Unreadable, Record::Absent, Record::Directory] {
+        let outcome = checkpoint(Case {
+            jail: Some(&["slot_0.img"]),
+            scheduled: true,
+            ..Case::paused(record)
+        })
+        .await;
 
-            assert!(outcome.result.is_ok(), "{launched:?}");
-            assert_eq!(outcome.artifacts, 1, "{launched:?}");
-        }
+        assert!(outcome.result.is_ok(), "{:?}", outcome.result);
+        assert_eq!(outcome.artifacts, 1);
     }
 }
 
@@ -713,4 +710,52 @@ async fn a_checkpoint_over_an_unreadable_launch_count_is_refused() {
     assert!(error.contains("launch count in the database"), "{error}");
     assert!(outcome.calls.is_empty(), "{:?}", outcome.calls);
     assert_eq!(outcome.state, SandboxStatus::Unowned(SandboxState::Paused));
+}
+
+/// A row rebuilt for a lost sandbox has no launch count, which is not a count
+/// of none: its record is read at a setting of zero too. Where the record
+/// cannot be read and the jail cannot be seen, a node that gives no slot saves
+/// the VM and a node that gives slots refuses.
+#[tokio::test]
+async fn a_rebuilt_row_reads_its_record_and_refuses_only_what_a_node_with_slots_cannot_see() {
+    let outcome = checkpoint(Case {
+        launched: None,
+        ..Case::paused(Record::Slots(2))
+    })
+    .await;
+    assert_eq!(outcome.result, Ok(CheckpointCompletion::Complete));
+    let at_capture: SnapshotExecutionMetadata = serde_json::from_slice(
+        &outcome
+            .at_capture
+            .expect("the count of its record, before the capture"),
+    )
+    .unwrap();
+    assert_eq!(at_capture.empty_disk_slots().count(), 2);
+
+    for (setting, saved) in [(0, true), (2, false)] {
+        for jails_unreadable in [false, true] {
+            let outcome = checkpoint(Case {
+                setting,
+                jails_unreadable,
+                launched: None,
+                ..Case::paused(Record::Unreadable)
+            })
+            .await;
+            assert_eq!(
+                outcome.result.is_ok(),
+                saved,
+                "setting {setting}, jails unreadable {jails_unreadable}: {:?}",
+                outcome.result
+            );
+        }
+    }
+
+    // Slot files that are found refuse at a setting of zero too.
+    let outcome = checkpoint(Case {
+        launched: None,
+        jail: Some(&["slot_0.img"]),
+        ..Case::paused(Record::Unreadable)
+    })
+    .await;
+    assert!(outcome.result.is_err(), "{:?}", outcome.result);
 }

@@ -1157,6 +1157,7 @@ impl SandboxManagerService {
             sandbox,
             self.cache_root(),
             crate::snapshot_scheduler::SlotCountUse::OtherCapture,
+            !self.config.empty_disk_slots.is_zero(),
         )
         .map(Some)
         .map_err(|error| {

@@ -284,6 +284,7 @@ pub(crate) fn empty_disk_slots_of_sandbox(
     sandbox: &crate::db::SandboxRow,
     cache_root: &Path,
     use_of_count: SlotCountUse,
+    node_gives_slots: bool,
 ) -> Result<EmptyDiskSlots, String> {
     recorded.or_else(|error| {
         // Only a Firecracker guest boots with slots. An unknown runtime is
@@ -306,6 +307,15 @@ pub(crate) fn empty_disk_slots_of_sandbox(
             )),
             Err(unseen) => match launched {
                 Some(none) => Ok(none),
+                None if !node_gives_slots => {
+                    tracing::warn!(
+                        sandbox_id = %sandbox.id,
+                        %error,
+                        %unseen,
+                        "no launch count and no look into the jail; saving as without empty disk slots, as this node gives none"
+                    );
+                    Ok(EmptyDiskSlots::default())
+                }
                 None => {
                     if use_of_count == SlotCountUse::Checkpoint
                         && matches!(unseen, UnseenJail::LookFailed(_))
@@ -1208,6 +1218,7 @@ pub async fn do_checkpoint(
                 &sandbox,
                 &ctx.cache_root,
                 SlotCountUse::Checkpoint,
+                !ctx.config.empty_disk_slots.is_zero(),
             )
             .map_err(|error| {
                 let way_out = way_out_of_refused_capture(&error, &sandbox);
