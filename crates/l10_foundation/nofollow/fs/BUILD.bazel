@@ -46,6 +46,7 @@ space_rust_test(
     aliases = {
         "//crates/l10_foundation/procfs:lib": "pplx_space_procfs",
         "//crates/l10_foundation/reflink:lib": "pplx_space_reflink",
+        "//crates/test_support/test/env:lib": "pplx_space_test_env",
     },
     crate_features = ["default"],
     crate_name = "pplx_space_nofollow_fs",
@@ -58,6 +59,7 @@ space_rust_test(
     visibility = ["//visibility:public"],
     deps = [
         "//crates/l10_foundation/reflink:lib",
+        "//crates/test_support/test/env:lib",
         "@crates//:libc-0.2.189",
         "@crates//:nix-0.31.3",
         "@crates//:tempfile-3.27.0",

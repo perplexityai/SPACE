@@ -44,7 +44,23 @@ fn in_private_mounts(test: &str, body: fn()) {
     eprintln!("{test}: {RAN}");
 }
 
-fn bind(source: &Path, target: &Path) {
+/// A bind mount, unmounted on drop, also on a panic. Declare it after the
+/// tree: a temporary directory with a mount in it cannot be removed.
+struct Bound(PathBuf);
+
+impl Drop for Bound {
+    fn drop(&mut self) {
+        let status = Command::new("umount").arg(&self.0).status();
+        let unmounted = status.as_ref().is_ok_and(|status| status.success());
+        // A second panic would abort and hide the first.
+        if !std::thread::panicking() {
+            assert!(unmounted, "umount {}: {status:?}", self.0.display());
+        }
+    }
+}
+
+#[must_use = "the mount goes away when this is dropped"]
+fn bind(source: &Path, target: &Path) -> Bound {
     let status = Command::new("mount")
         .arg("--bind")
         .arg(source)
@@ -52,6 +68,7 @@ fn bind(source: &Path, target: &Path) {
         .status()
         .unwrap();
     assert!(status.success(), "mount --bind: {status}");
+    Bound(target.to_owned())
 }
 
 /// The tree, and beside it a directory and a file to mount from.
@@ -74,7 +91,7 @@ fn a_mount_from_the_same_file_system_keeps_the_tree() {
         || {
             let tree = tree_with_sources();
             tree.dir("top/zz");
-            bind(&tree.path("volume"), &tree.path("top/zz"));
+            let _mount = bind(&tree.path("volume"), &tree.path("top/zz"));
             // The device number cannot tell this mount from its surroundings.
             assert_eq!(device(&tree, "top/zz"), device(&tree, "top"));
             let before = tree.snapshot();
@@ -97,7 +114,7 @@ fn a_file_bound_on_a_file_deep_in_the_tree_keeps_the_tree() {
             let tree = tree_with_sources();
             tree.dir("top/m/deep/deeper");
             tree.file("top/m/deep/deeper/file", "under");
-            bind(&tree.path("image"), &tree.path("top/m/deep/deeper/file"));
+            let _mount = bind(&tree.path("image"), &tree.path("top/m/deep/deeper/file"));
             assert_eq!(
                 device(&tree, "top/m/deep/deeper/file"),
                 device(&tree, "top")
@@ -115,7 +132,7 @@ fn a_mount_on_the_top_directory_keeps_it() {
         "same_mount::tests::mounts::a_mount_on_the_top_directory_keeps_it",
         || {
             let tree = tree_with_sources();
-            bind(&tree.path("volume"), &tree.path("top"));
+            let _mount = bind(&tree.path("volume"), &tree.path("top"));
             let before = tree.snapshot();
             assert_mounted(tree.remove(), "top");
             assert_eq!(tree.snapshot(), before);
@@ -131,7 +148,7 @@ fn a_file_bound_on_the_top_name_is_told_as_a_mount() {
             let tree = Tree::empty();
             tree.file("top", "under");
             tree.file("image", "image");
-            bind(&tree.path("image"), &tree.path("top"));
+            let _mount = bind(&tree.path("image"), &tree.path("top"));
             let done = tree.remove();
             println!("file bound on the top name: {done:?}");
             assert_mounted(done, "top");
@@ -141,18 +158,18 @@ fn a_file_bound_on_the_top_name_is_told_as_a_mount() {
 }
 
 /// Mounts `source` on `target` when the first pass is over: the hook runs
-/// first in the second.
-fn remove_with_a_late_mount(tree: &Tree, source: &str, target: &str) {
-    let mut mounted = false;
+/// first in the second. The mount is returned for the checks through it.
+fn remove_with_a_late_mount(tree: &Tree, source: &str, target: &str) -> Option<Bound> {
+    let mut mount = None;
     let mut hook = |_: &File| {
-        if !mounted {
-            bind(&tree.path(source), &tree.path(target));
-            mounted = true;
+        if mount.is_none() {
+            mount = Some(bind(&tree.path(source), &tree.path(target)));
         }
         Ok(Visit::Walk)
     };
     let result = remove_tree(&tree.parent, "top".as_ref(), &Limits::default(), &mut hook);
     assert_mounted(result, target);
+    mount
 }
 
 #[test]
@@ -161,7 +178,7 @@ fn a_directory_mounted_between_the_passes_loses_nothing() {
         "same_mount::tests::mounts::a_directory_mounted_between_the_passes_loses_nothing",
         || {
             let tree = tree_with_sources();
-            remove_with_a_late_mount(&tree, "volume", "top/m");
+            let _mount = remove_with_a_late_mount(&tree, "volume", "top/m");
             assert_eq!(
                 fs::read_to_string(tree.path("volume/below/data")).unwrap(),
                 "data"
@@ -181,7 +198,7 @@ fn a_file_mounted_between_the_passes_loses_nothing() {
         "same_mount::tests::mounts::a_file_mounted_between_the_passes_loses_nothing",
         || {
             let tree = tree_with_sources();
-            remove_with_a_late_mount(&tree, "image", "top/z");
+            let _mount = remove_with_a_late_mount(&tree, "image", "top/z");
             assert_eq!(fs::read_to_string(tree.path("image")).unwrap(), "image");
             assert_eq!(fs::read_to_string(tree.path("top/z")).unwrap(), "image");
         },
@@ -195,9 +212,10 @@ fn a_mount_over_an_entered_directory_is_not_removed() {
         || {
             let tree = tree_with_sources();
             let entered = tree.inode("top/m");
+            let mut mounts = Vec::new();
             let mut hook = |directory: &File| {
                 if inode_of(directory) == entered {
-                    bind(&tree.path("volume"), &tree.path("top/m"));
+                    mounts.push(bind(&tree.path("volume"), &tree.path("top/m")));
                 }
                 Ok(Visit::Walk)
             };
@@ -221,8 +239,9 @@ fn a_file_mounted_by_another_path_is_told_as_a_mount() {
         || {
             let tree = tree_with_sources();
             tree.dir("alias");
-            bind(&tree.path("top"), &tree.path("alias"));
-            bind(&tree.path("image"), &tree.path("alias/m/inner"));
+            let _alias = bind(&tree.path("top"), &tree.path("alias"));
+            // Dropped first, as it is inside the other.
+            let _inner = bind(&tree.path("image"), &tree.path("alias/m/inner"));
             let done = tree.remove();
             println!("file mounted by another path: {done:?}");
             assert_mounted(done, "top/m/inner");

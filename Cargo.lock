@@ -8714,6 +8714,7 @@ dependencies = [
  "nix 0.31.3",
  "pplx-space-procfs",
  "pplx-space-reflink",
+ "pplx-space-test-env",
  "rustix",
  "tempfile",
  "thiserror 2.0.20",

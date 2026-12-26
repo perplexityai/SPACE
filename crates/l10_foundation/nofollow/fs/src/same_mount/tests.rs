@@ -421,24 +421,20 @@ fn a_name_that_has_gone_is_passed_over_in_both_passes() {
 
 #[test]
 fn a_directory_that_cannot_be_listed_keeps_the_whole_tree() {
+    if !pplx_space_test_env::unprivileged_or_skip("be refused an unreadable directory") {
+        return;
+    }
     let tree = Tree::new();
     let locked = tree.path("top/m");
     fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
-    // Root opens it in spite of its mode, and then there is nothing to show.
-    let refused = File::open(&locked).is_err();
     let result = tree.remove();
-    if refused {
-        assert_eq!(
-            assert_io(result, "top/m").kind(),
-            io::ErrorKind::PermissionDenied
-        );
-        fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
-        assert!(tree.there("top/a"));
-        assert!(tree.there("top/m/inner"));
-    } else {
-        eprintln!("this user opens a mode 000 directory; the refusal was not tried");
-        assert!(result.unwrap());
-    }
+    assert_eq!(
+        assert_io(result, "top/m").kind(),
+        io::ErrorKind::PermissionDenied
+    );
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(tree.there("top/a"));
+    assert!(tree.there("top/m/inner"));
 }
 
 #[test]
