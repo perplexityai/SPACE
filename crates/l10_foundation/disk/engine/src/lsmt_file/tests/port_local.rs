@@ -16,7 +16,8 @@
 //! names the call.
 
 use crate::lsmt_file::backend::local::{
-    LocalFile, LocalFileBuilder, read_in_units, truncate_after_direct_io_setup,
+    LocalFile, LocalFileBuilder, check_direct_io_alignment, read_in_units,
+    truncate_after_direct_io_setup,
 };
 use crate::lsmt_file::error::{FileError, FileErrorKind};
 use crate::lsmt_file::io::virtual_file::{BlockingRead, VirtualFile};
@@ -1181,6 +1182,24 @@ fn a_read_in_sectors_stops_after_a_count_that_ends_inside_a_sector() {
     };
     assert_eq!(read(512, Err(Errno::EINVAL)), (Ok(612), vec![4096, 4608]));
     assert_eq!(read(1, Ok(0)), (Ok(612), vec![4096, 4608, 4708]));
+}
+
+#[test]
+fn direct_io_is_refused_for_a_file_that_needs_an_alignment_above_512() {
+    let path = Path::new("/disk/layer");
+    for supported in [None, Some((0, 0)), Some((4, 512)), Some((512, 512))] {
+        check_direct_io_alignment(path, supported).unwrap();
+    }
+    for (memory, offset) in [(4096, 512), (512, 4096)] {
+        let refused = check_direct_io_alignment(path, Some((memory, offset))).unwrap_err();
+        assert_eq!(
+            refused.to_string(),
+            format!(
+                "direct I/O on /disk/layer needs an alignment of {memory} bytes for memory \
+                 and {offset} for offsets; only 512 is supported"
+            )
+        );
+    }
 }
 
 /// A buffered read goes on after a short count that ends inside a sector. `/proc/kallsyms`

@@ -138,8 +138,14 @@ impl LocalFileBuilder {
             options.truncate(false);
         }
 
+        // Asked before the open too: a file must not be emptied by an open that is refused.
+        if self.direct_io && self.truncate {
+            check_direct_io_alignment(&path, sys::direct_io_alignment(&path))?;
+        }
+
         let file = options.open(&path)?;
         if self.direct_io {
+            check_direct_io_alignment(&path, sys::direct_io_alignment(&path))?;
             // Platforms with no open-time flag finish the job here (macOS
             // `fcntl(F_NOCACHE)`). Propagating the failure rather than quietly
             // handing back a cached file keeps `direct_io(true)` meaning one
@@ -164,6 +170,21 @@ impl LocalFileBuilder {
             }),
         })
     }
+}
+
+/// Refuses direct I/O on a file that needs more than [`DIRECT_IO_ALIGNMENT`]. `reported` is
+/// the alignment of memory and of offsets that the system reports for the file, if it does.
+pub(crate) fn check_direct_io_alignment(path: &Path, reported: Option<(u32, u32)>) -> Result<()> {
+    let Some((memory, offset)) = reported else {
+        return Ok(());
+    };
+    ensure!(
+        memory.max(offset) as usize <= DIRECT_IO_ALIGNMENT,
+        "direct I/O on {} needs an alignment of {memory} bytes for memory and {offset} for \
+         offsets; only {DIRECT_IO_ALIGNMENT} is supported",
+        path.display()
+    );
+    Ok(())
 }
 
 /// Whether [`LocalFileBuilder::open`] cuts the file to length 0 after the setup of direct

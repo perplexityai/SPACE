@@ -4,8 +4,15 @@
 //! Open-time flags, and post-open setup, that differ by platform.
 
 use std::fs::File;
+use std::path::Path;
 
 use super::SysResult;
+
+/// The alignment that direct I/O on the file at `path` needs, for memory and for offsets, or
+/// `None` where the kernel or the file system does not report it (`STATX_DIOALIGN`).
+pub fn direct_io_alignment(path: &Path) -> Option<(u32, u32)> {
+    imp::direct_io_alignment(path)
+}
 
 /// The open flag requesting cache-bypassing I/O, or `None` on platforms that
 /// express it after open instead (see [`enable_direct_io`]).
@@ -49,11 +56,40 @@ pub fn enable_direct_io(file: &File) -> SysResult<()> {
 
 #[cfg(target_os = "linux")]
 mod imp {
+    use std::ffi::CString;
     use std::fs::File;
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Path;
 
     use super::super::SysResult;
 
     pub(super) const DIRECT_IO_OPEN_FLAG: Option<i32> = Some(libc::O_DIRECT);
+
+    // `libc` does not give `statx` for every C library, so the call is made by number and
+    // the result is read as 32-bit words, at the offsets of `struct statx`.
+    const STATX_DIOALIGN: u32 = 0x2000;
+    const MASK_WORD: usize = 0;
+    const MEMORY_ALIGN_WORD: usize = 152 / 4;
+    const OFFSET_ALIGN_WORD: usize = 156 / 4;
+
+    pub(super) fn direct_io_alignment(path: &Path) -> Option<(u32, u32)> {
+        let path = CString::new(path.as_os_str().as_bytes()).ok()?;
+        let mut words = [0u32; 256 / 4];
+        // SAFETY: `path` is NUL-terminated and `words` has the 256 bytes of `struct statx`,
+        // which the kernel writes. Both live through the call.
+        let ret = unsafe {
+            libc::syscall(
+                libc::SYS_statx,
+                libc::AT_FDCWD,
+                path.as_ptr(),
+                0,
+                STATX_DIOALIGN,
+                words.as_mut_ptr(),
+            )
+        };
+        (ret == 0 && words[MASK_WORD] & STATX_DIOALIGN != 0)
+            .then(|| (words[MEMORY_ALIGN_WORD], words[OFFSET_ALIGN_WORD]))
+    }
 
     /// `O_DIRECT` was set at open time, so there is nothing left to do.
     pub(super) fn enable_direct_io(_file: &File) -> SysResult<()> {
@@ -70,6 +106,11 @@ mod imp {
 
     /// Darwin has no open-time flag for this; see [`enable_direct_io`].
     pub(super) const DIRECT_IO_OPEN_FLAG: Option<i32> = None;
+
+    /// Darwin has no alignment rule for this to report.
+    pub(super) fn direct_io_alignment(_path: &std::path::Path) -> Option<(u32, u32)> {
+        None
+    }
 
     pub(super) fn enable_direct_io(file: &File) -> SysResult<()> {
         // SAFETY: `file` owns a live descriptor and `F_NOCACHE` takes an int by
@@ -89,6 +130,10 @@ mod imp {
     use super::super::{SysError, SysResult};
 
     pub(super) const DIRECT_IO_OPEN_FLAG: Option<i32> = None;
+
+    pub(super) fn direct_io_alignment(_path: &std::path::Path) -> Option<(u32, u32)> {
+        None
+    }
 
     pub(super) fn enable_direct_io(_file: &File) -> SysResult<()> {
         Err(SysError::Unsupported("direct_io"))
