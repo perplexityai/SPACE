@@ -177,6 +177,34 @@ async fn a_guest_block_like_a_trailer_does_not_stop_a_sparse_upper_with_no_index
 }
 
 #[tokio::test]
+async fn a_trailer_past_the_virtual_size_is_that_of_a_sealed_sparse_file() {
+    for with_index in [true, false] {
+        let upper = Upper::new();
+        let mut info = upper.info(SPARSE, MIB);
+        if !with_index {
+            info.findex = None;
+        }
+        create_file_rw(info).await.unwrap();
+        let trailer = trailer_block(&upper.data_path());
+        let data = fs::OpenOptions::new()
+            .write(true)
+            .open(upper.data_path())
+            .unwrap();
+        let end = data.metadata().unwrap().len();
+        assert_eq!(end, BLOCK + MIB);
+        data.write_all_at(&trailer, end).unwrap();
+
+        let index: Option<Arc<dyn VirtualFile>> = if with_index {
+            Some(upper.index.clone())
+        } else {
+            None
+        };
+        let err = refused(open_file_rw(upper.data.clone(), index).await);
+        assert_message(&err, "Cannot open a Sealed LSMT file in RW mode.");
+    }
+}
+
+#[tokio::test]
 async fn a_trailer_after_the_last_mapped_block_is_that_of_a_sealed_file() {
     for layout in [LOG, HYBRID] {
         let upper = Upper::created(layout, MIB).await;
