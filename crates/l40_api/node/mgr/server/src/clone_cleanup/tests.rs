@@ -150,21 +150,32 @@ fn a_tree_over_the_name_budget_goes_in_two_tries() {
 }
 
 #[test]
-fn every_try_that_the_time_budget_cuts_leaves_less() {
+fn every_try_that_the_budget_cuts_leaves_less() {
     let temp = tempfile::tempdir().unwrap();
-    for name in 0..20_000 {
+    for name in 0..10 {
         File::create(temp.path().join(name.to_string())).unwrap();
     }
     let root = File::open(temp.path()).unwrap();
-    let mut left = 20_000;
-    loop {
+    let there = || std::fs::read_dir(temp.path()).unwrap().count();
+    let try_with = |remaining, deadline| {
         let mut budget = Budget {
-            remaining: usize::MAX,
-            deadline: Instant::now() + Duration::from_millis(5),
+            remaining,
+            deadline,
             mounts: Mounts::default(),
         };
-        let result = remove_contents(&root, &mut budget, 0);
-        let now = std::fs::read_dir(temp.path()).unwrap().count();
+        remove_contents(&root, &mut budget, 0)
+    };
+    // A deadline that has passed removes nothing.
+    assert!(matches!(
+        try_with(usize::MAX, Instant::now()),
+        Err(CloneDisposalError::BudgetExhausted)
+    ));
+    assert_eq!(there(), 10);
+    // The entry budget cuts the walk at a set entry, however slow the machine.
+    let (mut left, mut cut) = (10, 0);
+    loop {
+        let result = try_with(3, Instant::now() + Duration::from_secs(60));
+        let now = there();
         match result {
             Ok(()) => {
                 assert_eq!(now, 0);
@@ -173,8 +184,9 @@ fn every_try_that_the_time_budget_cuts_leaves_less() {
             Err(CloneDisposalError::BudgetExhausted) => assert!(now < left, "{now} of {left}"),
             Err(error) => panic!("{error}"),
         }
-        left = now;
+        (left, cut) = (now, cut + 1);
     }
+    assert!(cut > 0, "no try was cut");
 }
 
 #[test]
