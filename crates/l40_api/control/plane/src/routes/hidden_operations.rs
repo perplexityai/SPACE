@@ -11,6 +11,11 @@
 //! integration key asserting a federated owner, the org SPACE materialized for
 //! that owner, not the key's org and not the upstream org id.
 //!
+//!
+//! The operations of the volumes API are stricter about the env list. In a
+//! deployment that has a flag provider only the flag opens one, for the org
+//! and the operation it targets; the list opens one only where no provider is
+//! installed. See [`HiddenOperationsGate::allows`].
 //! This module only answers the question, through [`visible`]. The native
 //! router's own checks that apply the answer are in
 //! [`public::hidden_operations`](super::public::hidden_operations).
@@ -118,6 +123,17 @@ impl HiddenOperationsGate {
     /// is always visible. The env list opens an org whatever the flag says;
     /// the flag opens others only while its env master is on, and falls back
     /// closed.
+    ///
+    /// A volume operation ([`is_volume_operation`]) is the exception. Where a
+    /// flag provider is installed the env list does not open it, so a list
+    /// that opens the other hidden operations to an org, or to every org,
+    /// opens no volume operation: the flag alone does. An installed provider
+    /// that cannot answer leaves the flag at its fallback, closed, and does
+    /// not bring the list back, because
+    /// [`FeatureFlagClient::is_configured`] says whether a provider is
+    /// installed and not whether it is ready. Only a deployment with no
+    /// provider, which has no flag to open anything, opens a volume operation
+    /// by the list.
     fn allows(&self, flags: &FeatureFlagClient, org_id: OrgId, operation: NativeOperation) -> bool {
         if !operation.status().is_hidden_by_default() {
             return true;
@@ -127,7 +143,8 @@ impl HiddenOperationsGate {
             EnabledOrgs::All => true,
             EnabledOrgs::Listed(orgs) => orgs.contains(&org_id),
         };
-        listed
+        let by_list = listed && !(is_volume_operation(operation) && flags.is_configured());
+        by_list
             || flags.gate_enabled_with_attributes(
                 self.flag_enabled,
                 SPACE_NATIVE_HIDDEN_OPERATIONS_FLAG,
@@ -138,6 +155,15 @@ impl HiddenOperationsGate {
                 )]),
             )
     }
+}
+
+/// Whether `operation` belongs to the volumes API: its path is under
+/// `/v1/volumes`, or its operation id names a volume, as the id of an
+/// operation that mounts one in a sandbox does. The names decide and no list
+/// does, so an operation that the manifest gains for volumes is a volume
+/// operation here from the commit that adds it.
+fn is_volume_operation(operation: NativeOperation) -> bool {
+    operation.path().starts_with("/v1/volumes") || operation.operation_id().contains("Volume")
 }
 
 fn parse_orgs(raw: &str) -> Result<EnabledOrgs, HiddenOperationsConfigError> {

@@ -188,8 +188,11 @@ unchanged.
 its env master, `SPACE_NATIVE_HIDDEN_OPERATIONS_FLAG_ENABLED` (on by default),
 is how a deployment closes every org the flag opened without touching the flag
 source. Orgs listed in `SPACE_NATIVE_HIDDEN_OPERATIONS_ORGS` stay open either
-way. Its subject is SPACE's own org id: for a federated owner, the org SPACE
-materialized for it, not the upstream org id the integrator sends.
+way, but for the operations of the volumes API: where a flag provider is
+installed, the list opens none of them and only the flag does, for the org and
+the operation it targets. Its subject is SPACE's own org id: for a federated
+owner, the org SPACE materialized for it, not the upstream org id the
+integrator sends.
 
 Sandbox-fork admission is controlled solely by `SPACE_SANDBOX_FORK_ENABLED`,
 which defaults to `true`. Set it to `false` on the API service and redeploy to

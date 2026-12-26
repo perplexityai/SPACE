@@ -270,8 +270,10 @@ pub const SPACE_CLUSTER_API_CLIENT_SIDE_BALANCING_FLAG: BoolFlag =
 /// `SPACE_NATIVE_HIDDEN_OPERATIONS_FLAG_ENABLED` env master (on by default) by
 /// [`policy`]: turning the master off closes every org the flag opened. An org
 /// listed in `SPACE_NATIVE_HIDDEN_OPERATIONS_ORGS`, the provider-free override,
-/// is enabled whatever the flag or its master says. Falls back off: a provider
-/// that cannot answer means hidden.
+/// is enabled whatever the flag or its master says, but for the operations of
+/// the volumes API: where a provider is installed, the list opens none of
+/// them and only this flag does. Falls back off: a provider that cannot
+/// answer means hidden.
 pub const SPACE_NATIVE_HIDDEN_OPERATIONS_FLAG: BoolFlag =
     BoolFlag::new("space-native-hidden-operations", false);
 
