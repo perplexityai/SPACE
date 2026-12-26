@@ -11,13 +11,14 @@ output directory:
 - each sandbox's Tempo searches (`{span.sandbox_id="<uuid>"}`, its failed
   traces first) and the traces they name, fetched by ID;
 - each sandbox's Loki lines that mention it;
-- the same for each other sandbox those lines report failing, such as a fork
-  child whose create the API rolled back before any id reached the scenario;
 - a Prometheus snapshot of the `space_*` series over the run, summed by
   service;
 - the metrics pipeline's own account of the run: the Collector's and
   Prometheus's newest log entries, and the counters each keeps of the points
-  it received, sent, refused and dropped.
+  it received, sent, refused and dropped;
+- last, so they never spend the budget those counters need, the traces and
+  lines of each other sandbox the lines above report failing, such as a fork
+  child whose create the API rolled back before any id reached the scenario.
 
 With no failed scenario to name a sandbox (a step that failed before or
 between scenarios), it saves the window's error traces, the Prometheus
@@ -491,9 +492,12 @@ def failed_peers(body: bytes, known: Iterable[str]) -> list[str]:
         return peers
     for stream in streams if isinstance(streams, list) else ():
         for value in (stream.get("values") or ()) if isinstance(stream, dict) else ():
+            # Loki sends each value as [timestamp, line]; skip any other shape.
+            if not (isinstance(value, list) and len(value) > 1 and isinstance(value[1], str)):
+                continue
             try:
                 entry = json.loads(value[1])
-            except (json.JSONDecodeError, IndexError, TypeError):
+            except json.JSONDecodeError:
                 continue
             if not isinstance(entry, dict):
                 continue
@@ -536,11 +540,12 @@ def collect(collector: Collector, args: argparse.Namespace) -> None:
         sandboxes = export_order(scenarios)
         if len(sandboxes) > MAX_SANDBOXES:
             collector.error("sandboxes", f"{len(sandboxes)} found; kept the first {MAX_SANDBOXES}")
-        summary = {}
+        summary: dict[str, dict[str, object]] = {}
         peers: dict[str, list[str]] = {}
-        queue = deque(sandboxes[:MAX_SANDBOXES])
-        while queue:
-            sandbox_id = queue.popleft()
+        scenario_sandboxes = sandboxes[:MAX_SANDBOXES]
+        pending: deque[str] = deque()
+
+        def export(sandbox_id: str) -> None:
             label = f"sandbox-{sandbox_id}"
             # A busy sandbox has more traces than the bound, so take first
             # those with a span in error status. That is a span its
@@ -556,25 +561,33 @@ def collect(collector: Collector, args: argparse.Namespace) -> None:
             line_count, body = collector.logs(label, sandbox_id)
             summary[sandbox_id] = {"trace_ids": trace_ids, "loki_lines": line_count}
             if body is None:
-                continue
-            # A failed peer joins only while the cap has room, after the
+                return
+            # A failed peer joins only while the cap has room left by the
             # scenarios' own sandboxes, so it never displaces one of them.
-            room = MAX_SANDBOXES - len(summary) - len(queue)
-            found = failed_peers(body, [*summary, *queue, *sandboxes])[: max(room, 0)]
+            planned = set(scenario_sandboxes) | set(summary) | set(pending)
+            room = MAX_SANDBOXES - len(planned)
+            found = failed_peers(body, planned)[: max(room, 0)]
             if found:
                 peers[sandbox_id] = found
-                queue.extend(found)
-        collector.index["sandboxes"] = summary
-        if peers:
-            collector.index["failed_peers"] = peers
+                pending.extend(found)
+
+        for sandbox_id in scenario_sandboxes:
+            export(sandbox_id)
         if not sandboxes:
             collector.index["error_trace_ids"] = collector.traces(
                 "errors",
                 [("errors", '{resource.service.name=~"space-.+|containerd-shim-space-v2" && status=error}')],
                 MAX_ERROR_TRACES,
             )
+        # Run-wide counters before optional peer exports, which may spend
+        # the remaining budget.
         collector.metrics()
         collector.pipeline_metrics()
+        while pending:
+            export(pending.popleft())
+        collector.index["sandboxes"] = summary
+        if peers:
+            collector.index["failed_peers"] = peers
     finally:
         collector.close()
 
