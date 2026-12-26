@@ -583,7 +583,8 @@ empty_disk_slots = 2
 The default is 0: the VM boots with its root disk alone, and its configuration
 is the one from before slots existed. The largest count is
 `EmptyDiskSlots::MAX` in `crates/l20_domain/execution/spec`; a node refuses to
-load a larger one.
+load a larger one. The sandbox manager reads the file only when it starts, so
+restart it after you edit the setting.
 
 The setting counts when a sandbox cold-boots: when it is created without a
 snapshot to restore, started after a stop, or moved to a new runtime version.
@@ -630,14 +631,16 @@ is for the whole cluster.
 A checkpoint of a VM with slots is complete only when its `runtime.json` holds
 the count. When the sandbox's `metadata.json` is missing or cannot be read, a
 checkpoint, a suspend, a clone of a pool donor and a template's base snapshot
-first look for the slot files in the VM's jail, whatever the node's setting.
-Where the jail holds one, they are refused and no snapshot is saved. Where it
-holds none, they go on with a count of 0. Where there is no jail, they are
-refused if the node's setting gives the sandbox a count above 0, and go on with
-0 if not. Where the look at the jail fails with an error, a checkpoint is
-refused whatever the setting is, and counted as
-`sandbox.checkpoint.refused_jail_unread`; a suspend, a donor clone and a base
-snapshot then follow the setting, as with no jail.
+take the count the VM was launched with, which the sandbox manager writes to its
+database before each launch. Where that count is 0 or not recorded, they look
+for slot files in the VM's jail. Where the jail holds one, they are refused and
+no snapshot is saved. Where it holds none, they go on with a count of 0. Where
+there is no jail, or the look at it fails, they go on with 0 if the launch
+recorded 0, and are refused if no count is recorded. The node's setting plays no
+part. No count is recorded for a sandbox whose database row was rebuilt from
+what was found on the node, until its next launch. A checkpoint refused after a
+failed look is counted as `sandbox.checkpoint.refused_jail_unread`. A Cloud
+Hypervisor or gVisor sandbox has no slot.
 
 A `metadata.json` that is there and does not parse is not the same as a missing
 one. A donor clone and a base snapshot read it again after their capture for the
@@ -665,10 +668,11 @@ have an operator repair the record.
 
 A pool donor is deleted.
 
-When the count is known and `runtime.json` cannot be written, the checkpoint
-fails and node-manager is asked to delete its directory. The delete can fail;
-the incomplete directory then stays, and the error names the checkpoint to
-delete. With no slots, a checkpoint goes as before.
+When the count is known and `runtime.json` cannot be written, as when
+`metadata.json` is lost, the checkpoint fails and node-manager is asked to
+delete its directory. The delete can fail; the incomplete directory then stays,
+and the error names the checkpoint to delete. With no slots, a checkpoint goes
+as before.
 
 A suspend, a donor clone and a base snapshot read the record again for the
 count they record, so the same holds for one lost between the two reads: a
@@ -677,15 +681,12 @@ snapshot after it. The VM is left paused. After a refused clone the donor's `sna
 captured files, with no new `runtime.json`. A refused base snapshot removes its
 staged files.
 
-One case is not covered: the setting is 0, the VM has slots from an earlier boot
-or restore, its `metadata.json` is missing or cannot be read, and there is no
-jail, or, for a suspend, a donor clone or a base snapshot, the look at it fails.
-The capture is then not refused and takes no count. What a restore of it does is
-not proven: no test restores one.
-
 Never lower `empty_disk_slots` to 0 on a node that still runs VMs with slots:
 drain the node first, with the setting unchanged, and see that none is left.
-
+Then leave the node drained, so that no snapshot with slots is restored on it,
+until the setting is raised again or the node is retired. A restored VM has its
+snapshot's slots whatever the setting is, and if it is refused a capture as
+above, a stop and a start can bring it back with none.
 
 ## Object storage and snapshots
 

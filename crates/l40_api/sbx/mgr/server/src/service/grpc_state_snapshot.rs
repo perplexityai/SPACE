@@ -1958,7 +1958,7 @@ impl SandboxManagerService {
                 req.cache_partition.as_deref(),
                 sandbox.execution_metadata.as_ref(),
             )?;
-            self.refuse_base_snapshot_without_slot_count(&sandbox)?;
+            self.refuse_base_snapshot_without_slot_count(&db, &sandbox)?;
             sandbox
                 .state
                 .transition(SandboxState::Checkpointing)
@@ -2034,7 +2034,8 @@ impl SandboxManagerService {
 
             // Read again: a record lost during the capture is not a count of
             // zero.
-            let empty_disk_slots = self.refuse_base_snapshot_without_slot_count(&sandbox)?;
+            let empty_disk_slots =
+                self.refuse_base_snapshot_without_slot_count(&*self.db_conn()?, &sandbox)?;
             let snapshot_execution =
                 sandbox_snapshot_execution_metadata_in(self.cache_root(), &sandbox)
                     .map_err(|error| Status::failed_precondition(error.to_string()))?

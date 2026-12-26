@@ -10998,3 +10998,45 @@ fn cleanup_and_eviction_keep_the_capture_attempt_until_physical_work_settles() {
 }
 
 mod published_suspend;
+
+/// The launched slot count belongs to one VM. A later launch replaces it, one
+/// by an older release, which writes neither column and boots no slot, ends
+/// it, and a row an older release inserts has none to lose.
+#[test]
+fn a_launched_slot_count_never_outlives_its_execution() {
+    use pplx_space_execution_spec::EmptyDiskSlots;
+
+    let conn = test_conn();
+    let id = "019d84bd-280d-7331-99c6-b63377f3a3a2";
+    insert_test_sandbox(
+        &conn,
+        TestSandboxInsert::new(id, "slots", SandboxState::Started),
+    );
+    let read = || launched_empty_disk_slots(&conn, id).unwrap();
+    let launch = |execution: &str| {
+        conn.execute(
+            "UPDATE sandboxes SET node_execution_id = ?2 WHERE id = ?1",
+            rusqlite::params![id, execution],
+        )
+        .unwrap();
+    };
+    let count = |slots: u8| EmptyDiskSlots::new(slots).unwrap();
+    // The insert names no slot column, as an older release's does not.
+    assert_eq!(read(), Some(count(0)));
+
+    launch("first");
+    set_launched_empty_disk_slots(&conn, id, count(2)).unwrap();
+    assert_eq!(read(), Some(count(2)));
+    set_launched_empty_disk_slots(&conn, id, count(3)).unwrap();
+    assert_eq!(read(), Some(count(3)));
+    // Rolled back, launched again, rolled forward.
+    launch("by an older release");
+    assert_eq!(read(), Some(count(0)));
+    set_launched_empty_disk_slots(&conn, id, count(1)).unwrap();
+    assert_eq!(read(), Some(count(1)));
+
+    forget_launched_empty_disk_slots(&conn, id).unwrap();
+    assert_eq!(read(), None);
+    launch("by an older release, again");
+    assert_eq!(read(), None);
+}

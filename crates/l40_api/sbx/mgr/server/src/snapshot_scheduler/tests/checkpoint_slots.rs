@@ -3,9 +3,9 @@
 //! drives, and a restore boots the count that file records. A checkpoint
 //! whose count is known and not recorded is deleted. One whose record is lost
 //! is refused before the VM is touched when the VM's jail holds slot files,
-//! when a look at it fails, or when there is no jail on a node that gives the
-//! sandbox slots. A VM without
-//! slots checkpoints as it did before the count existed.
+//! or when no launch recorded its count and the jail cannot be listed. The
+//! node's setting plays no part. A VM without slots checkpoints as it did
+//! before the count existed.
 
 use std::sync::{Arc, Mutex};
 
@@ -47,6 +47,8 @@ struct Case {
     /// A file takes the place of the jails' directory, so a look into any
     /// jail fails.
     jails_unreadable: bool,
+    /// The count the VM was launched with; `None` when none was recorded.
+    launched: Option<u8>,
 }
 
 impl Case {
@@ -62,6 +64,7 @@ impl Case {
             scheduled: false,
             jail: None,
             jails_unreadable: false,
+            launched: Some(0),
         }
     }
 }
@@ -164,6 +167,16 @@ async fn checkpoint(case: Case) -> Outcome {
         )
         .unwrap();
     }
+
+    match case.launched {
+        Some(count) => crate::db::set_launched_empty_disk_slots(
+            &ctx.db.lock().unwrap(),
+            &sandbox_id,
+            count.try_into().unwrap(),
+        ),
+        None => crate::db::forget_launched_empty_disk_slots(&ctx.db.lock().unwrap(), &sandbox_id),
+    }
+    .unwrap();
 
     let result = if case.scheduled {
         do_scheduled_checkpoint(&ctx, &sandbox_id, NAME).await
@@ -336,7 +349,7 @@ async fn a_lost_record_does_not_stop_a_checkpoint_of_a_jail_without_slots(#[case
 }
 
 /// A jail that is there and fails the look may hold slot files, so a lost
-/// record refuses the checkpoint even where the node gives no slot. A file where
+/// record with no launched count refuses the checkpoint. A file where
 /// the jails' directory belongs fails the look for every user, root too.
 #[tokio::test]
 async fn a_lost_record_and_a_failed_look_at_the_jail_refuse_the_checkpoint() {
@@ -344,6 +357,7 @@ async fn a_lost_record_and_a_failed_look_at_the_jail_refuse_the_checkpoint() {
         for record in [Record::Unreadable, Record::Absent] {
             let outcome = checkpoint(Case {
                 state,
+                launched: None,
                 jails_unreadable: true,
                 ..Case::paused(record)
             })
@@ -373,6 +387,7 @@ async fn a_record_that_cannot_be_read_refuses_the_checkpoint_where_the_node_give
     for state in [SandboxState::Paused, SandboxState::Started] {
         let outcome = checkpoint(Case {
             state,
+            launched: None,
             setting: 2,
             ..Case::paused(Record::Unreadable)
         })
@@ -423,15 +438,15 @@ async fn a_record_that_cannot_be_read_does_not_stop_a_checkpoint_where_the_node_
     }
 }
 
-/// Each launch writes the record, so a sandbox without one has lost it, and
-/// the count of a VM with slots is not known. Where the node gives slots and
-/// there is no jail to look at, its checkpoint is refused before the row is written and before node-manager is
-/// reached.
+/// A sandbox with no record, no launched count and no jail has a count that
+/// is not known: its checkpoint is refused before the row is written and
+/// before node-manager is reached.
 #[tokio::test]
 async fn a_sandbox_without_a_record_is_refused_a_checkpoint_where_the_node_gives_slots() {
     for state in [SandboxState::Paused, SandboxState::Started] {
         let outcome = checkpoint(Case {
             state,
+            launched: None,
             setting: 2,
             scheduled: true,
             ..Case::paused(Record::Absent)
@@ -460,6 +475,7 @@ async fn a_sandbox_without_a_record_is_refused_a_checkpoint_where_the_node_gives
 #[tokio::test]
 async fn a_record_whose_read_fails_is_not_taken_as_absent_where_the_node_gives_slots() {
     let outcome = checkpoint(Case {
+        launched: None,
         setting: 2,
         ..Case::paused(Record::Directory)
     })
@@ -475,6 +491,72 @@ async fn a_record_whose_read_fails_is_not_taken_as_absent_where_the_node_gives_s
     assert_eq!(outcome.calls, Vec::<String>::new());
     assert_eq!(outcome.state, SandboxStatus::Unowned(SandboxState::Paused));
     assert!(!outcome.snapshot_dir.parent().unwrap().exists());
+}
+
+/// A VM launched without slots checkpoints as it did before the count
+/// existed, whatever became of its record and its jail and whatever the node
+/// gives now.
+#[tokio::test]
+async fn a_vm_launched_without_slots_checkpoints_whatever_is_lost() {
+    for record in [Record::Absent, Record::Unreadable, Record::Directory] {
+        for setting in [0, 2] {
+            for jails_unreadable in [false, true] {
+                let outcome = checkpoint(Case {
+                    setting,
+                    jails_unreadable,
+                    ..Case::paused(record)
+                })
+                .await;
+
+                assert_eq!(
+                    outcome.result,
+                    Ok(CheckpointCompletion::Complete),
+                    "setting {setting}, unreadable {jails_unreadable}"
+                );
+            }
+        }
+    }
+}
+
+/// With no record, no launched count and no jail, a node whose setting is 0
+/// does not make the count zero.
+#[tokio::test]
+async fn a_count_nothing_gives_is_not_taken_from_the_nodes_setting() {
+    for state in [SandboxState::Paused, SandboxState::Started] {
+        let outcome = checkpoint(Case {
+            state,
+            launched: None,
+            scheduled: true,
+            ..Case::paused(Record::Absent)
+        })
+        .await;
+
+        let error = outcome.result.unwrap_err();
+        assert!(error.contains("no launch recorded the count"), "{error}");
+        assert_eq!(outcome.calls, Vec::<String>::new(), "{state:?}");
+        assert_eq!(outcome.state, SandboxStatus::Unowned(state));
+        assert_eq!(outcome.artifacts, 0, "{state:?}");
+    }
+}
+
+/// The launched count of a VM with slots holds where the record is lost: a
+/// checkpoint, which cannot write `runtime.json` without the record, is
+/// discarded and not published as one without slots.
+#[tokio::test]
+async fn a_checkpoint_knows_the_launched_count_of_a_lost_record() {
+    let outcome = checkpoint(Case {
+        launched: Some(2),
+        jails_unreadable: true,
+        scheduled: true,
+        ..Case::paused(Record::Absent)
+    })
+    .await;
+
+    let error = outcome.result.unwrap_err();
+    assert!(error.contains("2 empty disk slots"), "{error}");
+    assert_eq!(outcome.artifacts, 0);
+    assert_eq!(outcome.deleted, vec![NAME.to_string()]);
+    assert_eq!(outcome.state, SandboxStatus::Unowned(SandboxState::Paused));
 }
 
 /// The host layout names one cache directory for every spelling of a sandbox

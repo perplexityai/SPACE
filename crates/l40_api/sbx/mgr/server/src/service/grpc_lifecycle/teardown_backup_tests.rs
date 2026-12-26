@@ -1112,6 +1112,8 @@ async fn a_first_look_refusal_says_resume_only_of_a_paused_vm(
         service.config.empty_disk_slots = EmptyDiskSlots::new(2).unwrap();
         service.sandbox_runtime_live = Arc::new(move |_| vm_live);
         let id = sandbox.to_string();
+        // No launch recorded the count of this VM.
+        crate::db::forget_launched_empty_disk_slots(&service.db_conn().unwrap(), &id).unwrap();
 
         let refused = service
             .suspend(internal_request(crate::proto::SuspendRequest {
@@ -3763,6 +3765,10 @@ async fn a_suspend_never_records_no_slots_for_a_lost_record(
             due_capture_service_on(fake, scratch.path(), &volume, SandboxState::Paused);
         service.config.empty_disk_slots = EmptyDiskSlots::new(setting).unwrap();
         let id = sandbox.to_string();
+        // Where the node gives slots, no launch recorded the count of the VM.
+        if setting > 0 {
+            crate::db::forget_launched_empty_disk_slots(&service.db_conn().unwrap(), &id).unwrap();
+        }
         let sandbox_dir = service.cache_root().join(&id);
         std::fs::create_dir_all(&sandbox_dir).unwrap();
         let mut metadata = pplx_space_artifact_model::SandboxArtifactMetadata::new(
@@ -3890,6 +3896,59 @@ async fn a_suspend_with_a_lost_record_looks_at_the_jail(
     .await;
 }
 
+/// A VM whose record is lost and whose jail cannot be looked at has the
+/// slots it was launched with, on a node that gives none now too: a suspend
+/// records that count. A VM without slots is suspended as before.
+#[rstest::rstest]
+#[case::a_vm_with_two_slots(2)]
+#[case::a_vm_without_slots(0)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_suspend_with_a_lost_record_and_an_unseen_jail_records_the_launched_count(
+    #[case] launched: u8,
+) {
+    use super::retired_teardown_tests::{drain, with_cluster_api};
+    use pplx_space_execution_spec::EmptyDiskSlots;
+    use pplx_space_node_mgr_client::proto as node;
+
+    with_cluster_api(BackupControlPlane::default(), async || {
+        let scratch = tempfile::tempdir().unwrap();
+        let volume = FakeVolumeManager::serve(Transfers::Completed);
+        let fake =
+            capture_node().unary("CaptureVmState", |request: node::CaptureVmStateRequest| {
+                let dir = std::path::PathBuf::from(request.storage.unwrap().directory.unwrap());
+                for file in ["memory", "vmstate", "rootfs.ext4"] {
+                    std::fs::write(dir.join(file), file).unwrap();
+                }
+                Ok(node::CaptureVmStateResponse {})
+            });
+        let (service, _node, sandbox) =
+            due_capture_service_on(fake, scratch.path(), &volume, SandboxState::Paused);
+        assert!(service.config.empty_disk_slots.is_zero());
+        let id = sandbox.to_string();
+        let launched = EmptyDiskSlots::new(launched).unwrap();
+        crate::db::set_launched_empty_disk_slots(&service.db_conn().unwrap(), &id, launched)
+            .unwrap();
+        let sandbox_dir = service.cache_root().join(&id);
+        std::fs::create_dir_all(&sandbox_dir).unwrap();
+        // A file where the jails' directory belongs fails every look.
+        std::fs::write(service.cache_root().join("jails"), b"").unwrap();
+
+        let outcome = Box::pin(service.run_due_auto_lifecycle(&id)).await;
+
+        assert!(outcome.is_ok(), "{outcome:?}");
+        let snapshot = canonical_suspend_snapshot_dir(&sandbox_dir).join("snapshot.json");
+        let written: crate::snapshot_upload::SnapshotMeta =
+            serde_json::from_slice(&std::fs::read(&snapshot).unwrap()).unwrap();
+        assert_eq!(
+            written.execution.unwrap().empty_disk_slots(),
+            launched,
+            "{outcome:?}"
+        );
+        drain(&service).await;
+    })
+    .await;
+}
+
 /// The text says that the sandbox is paused and that Resume takes it back, and
 /// says it before the way out that loses its memory.
 #[track_caller]
@@ -3983,6 +4042,8 @@ async fn a_suspend_refused_after_the_pause_leaves_a_sandbox_resume_takes_back(
             due_capture_service_on(fake, scratch.path(), &volume, SandboxState::Started);
         service.config.empty_disk_slots = EmptyDiskSlots::new(2).unwrap();
         let id = sandbox.to_string();
+        // No launch recorded the count of this VM.
+        crate::db::forget_launched_empty_disk_slots(&service.db_conn().unwrap(), &id).unwrap();
         let sandbox_dir = service.cache_root().join(&id);
         std::fs::create_dir_all(&sandbox_dir).unwrap();
         let mut metadata = pplx_space_artifact_model::SandboxArtifactMetadata::new(

@@ -546,6 +546,12 @@ async fn a_suspend_without_a_record_is_refused_before_the_pause() {
         for (record, saved) in [(None, None), (Some(&b"{"[..]), None), (None, Some(&bound))] {
             let case = format!("{state:?}, {record:?}, bound {}", saved.is_some());
             let suspend = Suspend::new(state, 2, record);
+            // No launch recorded the count of this VM.
+            crate::db::forget_launched_empty_disk_slots(
+                &suspend.service.db_conn().unwrap(),
+                &suspend.id,
+            )
+            .unwrap();
             if let Some(saved) = saved {
                 let db = suspend.service.db_conn().unwrap();
                 crate::db::upsert_sandbox_execution_metadata(&db, &suspend.id, saved).unwrap();
@@ -648,6 +654,8 @@ async fn a_teardown_suspend_without_a_record_leaves_the_vm_and_records_why() {
     let generation = pplx_space_sandbox_model::ExecutionGeneration::new(7).unwrap();
     {
         let db = suspend.service.db_conn().unwrap();
+        // No launch recorded the count of this VM.
+        crate::db::forget_launched_empty_disk_slots(&db, &suspend.id).unwrap();
         crate::db::update_space_api_route_identity(
             &db,
             sandbox_id,

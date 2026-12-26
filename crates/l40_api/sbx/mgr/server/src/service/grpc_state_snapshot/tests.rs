@@ -250,6 +250,8 @@ async fn template_snapshot_without_a_slot_record_is_refused_before_checkpointing
         let conn = crate::db::test_conn();
         let id = SandboxId::new().to_string();
         insert_test_sandbox(&conn, &id, SandboxState::Paused);
+        // No launch recorded the count of this VM.
+        crate::db::forget_launched_empty_disk_slots(&conn, &id).unwrap();
         crate::db::update_user(
             &conn,
             &id,
@@ -383,6 +385,8 @@ async fn a_template_lost_record_during_its_capture_refuses_the_base_snapshot() {
     let conn = crate::db::test_conn();
     let id = SandboxId::new().to_string();
     insert_test_sandbox(&conn, &id, SandboxState::Paused);
+    // No launch recorded the count of this VM.
+    crate::db::forget_launched_empty_disk_slots(&conn, &id).unwrap();
     crate::db::update_user(
         &conn,
         &id,

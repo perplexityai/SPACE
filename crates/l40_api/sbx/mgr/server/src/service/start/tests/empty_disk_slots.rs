@@ -256,6 +256,12 @@ fn booted_slots(fixture: &Fixture, error: &Status) -> u8 {
     let launched = fixture.asks.launched.lock().unwrap().clone();
     assert_eq!(launched.len(), 1, "{launched:?}: {error:?}");
     let slots = EmptyDiskSlots::try_from(launched[0]).unwrap();
+    // Written before the launch the node refuses.
+    assert_eq!(
+        crate::db::launched_empty_disk_slots(&fixture.service.db_conn().unwrap(), &fixture.id)
+            .unwrap(),
+        Some(slots),
+    );
     let prepared = fixture.asks.prepared.lock().unwrap().clone();
     assert_eq!(prepared.len(), 1, "{prepared:?}");
     let (vm_config, metadata_json) = &prepared[0];

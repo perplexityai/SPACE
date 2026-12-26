@@ -1242,6 +1242,12 @@ async fn a_donor_without_a_record_is_refused_before_its_capture() {
     for record in [None, Some(&b"{"[..])] {
         let case = format!("{record:?}");
         let donor = PausedDonor::new(2, record);
+        // No launch recorded the count of this VM.
+        crate::db::forget_launched_empty_disk_slots(
+            &donor.service.db.lock().unwrap(),
+            &donor.donor,
+        )
+        .unwrap();
         let before = snapshot(&donor.service.db.lock().unwrap());
 
         let status = donor.clone_from().await;
@@ -1345,6 +1351,14 @@ async fn a_donor_lost_record_during_its_capture_is_not_read_as_no_slots() {
         ))
         .unwrap();
         let mut donor = PausedDonor::new(setting, Some(&record));
+        // Where the node gives slots, no launch recorded the count of the VM.
+        if setting > 0 {
+            crate::db::forget_launched_empty_disk_slots(
+                &donor.service.db.lock().unwrap(),
+                &donor.donor,
+            )
+            .unwrap();
+        }
         let directory = donor.cache.path().join(&donor.donor);
         let path = directory.join("metadata.json");
         let node = FakeNodeManager::default()

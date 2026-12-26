@@ -1007,6 +1007,8 @@ async fn a_restore_boots_the_empty_disk_slots_its_snapshot_recorded(
     let snapshot = suspended_local_snapshot(&conn, &cache);
     write_snapshot_sidecar(&cache, &snapshot, &snapshot.producer, recorded);
     let asks = RestoreAsks::default();
+    // The count of an earlier VM of the sandbox, which the restore replaces.
+    crate::db::set_launched_empty_disk_slots(&conn, &snapshot.id, 5u8.try_into().unwrap()).unwrap();
     let node = node_manager_recording_a_restore(&snapshot, &asks);
     let service = SandboxManagerService::new_with_options(
         conn,
@@ -1018,6 +1020,12 @@ async fn a_restore_boots_the_empty_disk_slots_its_snapshot_recorded(
     );
 
     let error = failed_suspend_restore(&service, &snapshot.id).await;
+
+    // Written before the launch the node refuses.
+    assert_eq!(
+        crate::db::launched_empty_disk_slots(&service.db_conn().unwrap(), &snapshot.id).unwrap(),
+        Some(booted.try_into().unwrap()),
+    );
 
     assert_eq!(
         *asks.launched.lock().unwrap(),

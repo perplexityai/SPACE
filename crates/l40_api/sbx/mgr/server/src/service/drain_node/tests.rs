@@ -4981,6 +4981,8 @@ async fn a_drain_reads_no_record_for_a_pool_member() {
     let member = insert_in_status(&conn, SandboxState::Started.into());
     crate::db::set_pool_template(&conn, &member, Some("seed")).unwrap();
     let other = insert_in_status(&conn, SandboxState::Started.into());
+    // No launch recorded the count of this VM.
+    crate::db::forget_launched_empty_disk_slots(&conn, &other).unwrap();
     let service = SandboxManagerService::new_with_config(
         conn,
         crate::service::SandboxManagerServiceOptions::for_test_in(scratch.path()),
@@ -6508,6 +6510,10 @@ async fn a_drain_reports_a_suspend_that_a_lost_record_refuses() {
     let conn = crate::db::test_conn();
     let lost = [S::Started, S::Paused].map(|state| insert_in_status(&conn, state.into()));
     let recorded = insert_in_status(&conn, S::Started.into());
+    // No launch recorded the count of this VM.
+    for id in &lost {
+        crate::db::forget_launched_empty_disk_slots(&conn, id).unwrap();
+    }
     let directory = scratch.path().join("cache").join(&recorded);
     std::fs::create_dir_all(&directory).unwrap();
     let record = pplx_space_artifact_model::SandboxArtifactMetadata::new(

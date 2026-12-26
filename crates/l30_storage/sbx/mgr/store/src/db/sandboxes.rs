@@ -875,6 +875,58 @@ pub fn update_snapshots_enabled(conn: &Connection, id: &str, enabled: bool) -> R
     Ok(())
 }
 
+/// Record the empty disk slots a VM of the sandbox is about to be launched
+/// with, for the node execution the row names now.
+pub fn set_launched_empty_disk_slots(
+    conn: &Connection,
+    id: &str,
+    slots: pplx_space_execution_spec::EmptyDiskSlots,
+) -> Result<()> {
+    conn.execute(
+        "UPDATE sandboxes SET launched_empty_disk_slots = ?1,
+         launched_empty_disk_slots_execution = node_execution_id, updated_at = ?2
+         WHERE id = ?3",
+        params![u32::from(slots), now()?, id],
+    )?;
+    Ok(())
+}
+
+/// Mark the launch count of a row as not known: the row was rebuilt for a
+/// sandbox this database had lost, whose VM may still run.
+pub fn forget_launched_empty_disk_slots(conn: &Connection, id: &str) -> Result<()> {
+    conn.execute(
+        "UPDATE sandboxes SET launched_empty_disk_slots = NULL,
+         launched_empty_disk_slots_execution = NULL WHERE id = ?1",
+        params![id],
+    )?;
+    Ok(())
+}
+
+/// The empty disk slots the sandbox's VM was launched with; `None` when no
+/// launch has recorded them. A count written for another node execution means
+/// an older release, which has no slots, launched the current one.
+pub fn launched_empty_disk_slots(
+    conn: &Connection,
+    id: &str,
+) -> Result<Option<pplx_space_execution_spec::EmptyDiskSlots>> {
+    let count: Option<u32> = conn.query_row(
+        "SELECT CASE
+             WHEN launched_empty_disk_slots IS NULL THEN NULL
+             WHEN launched_empty_disk_slots_execution IS NULL
+                  OR launched_empty_disk_slots_execution IS node_execution_id
+                 THEN launched_empty_disk_slots
+             ELSE 0
+         END
+         FROM sandboxes WHERE id = ?1",
+        params![id],
+        |row| row.get(0),
+    )?;
+    count
+        .map(pplx_space_execution_spec::EmptyDiskSlots::try_from)
+        .transpose()
+        .map_err(Error::to_sql_conversion)
+}
+
 /// Check the observation against the current incarnation before replaying
 /// guest setup. The caller holds the wake and cleanup fences across setup.
 pub fn startup_resident_witness_current(conn: &Connection, observed: &SandboxRow) -> Result<bool> {

@@ -2495,6 +2495,9 @@ impl SandboxManagerService {
             &owner_kind,
             recorded_empty_disk_slots,
         );
+        // Also kept in the database, for a capture that finds the record lost.
+        self.record_launched_slots(id, empty_disk_slots)
+            .map_err(|status| activation_cleanup.failure(status))?;
         let boot = pplx_space_node_runtime_core::boot::GuestBoot {
             guest: prepare_source.execution.guest(),
             cpus: pplx_space_execution_spec::VcpuCount::try_from_u32(vcpu).map_err(|error| {
