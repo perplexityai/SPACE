@@ -26,11 +26,13 @@ pub(super) fn clone_disposal_status(error: crate::clone_cleanup::CloneDisposalEr
     match error {
         CloneDisposalError::RootIdentity
         | CloneDisposalError::SharedRoot
-        | CloneDisposalError::UnexpectedRuntime
-        | CloneDisposalError::Mounted { .. } => Status::failed_precondition(error.to_string()),
+        | CloneDisposalError::UnexpectedRuntime => Status::failed_precondition(error.to_string()),
         #[cfg(target_os = "linux")]
         CloneDisposalError::FilesystemRoot => Status::failed_precondition(error.to_string()),
-        CloneDisposalError::BudgetExhausted => Status::unavailable(error.to_string()),
+        // A mount can go away, so the caller tries again.
+        CloneDisposalError::BudgetExhausted | CloneDisposalError::Mounted { .. } => {
+            Status::unavailable(error.to_string())
+        }
         CloneDisposalError::Io(source) => {
             tracing::warn!(error = %source, "prepared clone disposal filesystem failure; retry permitted");
             Status::unavailable("prepared clone disposal filesystem operation failed")

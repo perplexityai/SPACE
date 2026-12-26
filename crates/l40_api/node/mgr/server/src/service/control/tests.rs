@@ -373,7 +373,7 @@ mod self_bind {
                 assert_eq!(names(&tree), before, "kept whole");
                 assert_eq!(
                     result.expect_err("refused").code(),
-                    tonic::Code::FailedPrecondition
+                    tonic::Code::Unavailable
                 );
                 umount(&tree);
                 let result = call();
