@@ -100,6 +100,11 @@ pub const PROTECTED_VOLUME_MOUNT_PATHS: &[&str] = &[
 /// Longest volume id a request may carry, in bytes.
 pub const MAX_VOLUME_ID_BYTES: usize = 128;
 
+/// Longest path a volume is mounted at, in bytes. The kernel takes a path
+/// of this length and no longer one, since it counts the end byte of the
+/// path too. A mount at a longer path could not be taken off by its name.
+pub const MAX_VOLUME_MOUNT_PATH_BYTES: usize = 4095;
+
 /// Most places one request may mount a volume at.
 pub const MAX_VOLUME_MOUNT_ENTRIES: usize = 16;
 
@@ -318,19 +323,31 @@ fn validate_volume_mount_entries(
 }
 
 fn validate_volume_mount_path_list(paths: &[&str]) -> Result<Vec<GuestPath>, Status> {
-    validate_volume_mount_paths(paths, PROTECTED_VOLUME_MOUNT_PATHS).map_err(|error| match error {
-        VolumeMountPathError::Invalid(_) => VolumeFailure::PathInvalid.status(
-            "volume mount path must be absolute, bounded, control-free, and traversal-free",
-        ),
-        VolumeMountPathError::Overlap(..) => VolumeFailure::PathsOverlap
-            .status("no volume mount path may equal another or be inside another"),
-        // What is left is the root, a protected path, or a protected list
-        // that does not parse: all refuse.
-        VolumeMountPathError::Reserved(_) | VolumeMountPathError::InvalidProtected(_) => {
-            VolumeFailure::PathReserved
-                .status("volume mount path is the root or is inside a protected path")
-        }
-    })
+    let invalid = || {
+        VolumeFailure::PathInvalid
+            .status("volume mount path must be absolute, bounded, control-free, and traversal-free")
+    };
+    let paths =
+        validate_volume_mount_paths(paths, PROTECTED_VOLUME_MOUNT_PATHS).map_err(|error| {
+            match error {
+                VolumeMountPathError::Invalid(_) => invalid(),
+                VolumeMountPathError::Overlap(..) => VolumeFailure::PathsOverlap
+                    .status("no volume mount path may equal another or be inside another"),
+                // What is left is the root, a protected path, or a protected list
+                // that does not parse: all refuse.
+                VolumeMountPathError::Reserved(_) | VolumeMountPathError::InvalidProtected(_) => {
+                    VolumeFailure::PathReserved
+                        .status("volume mount path is the root or is inside a protected path")
+                }
+            }
+        })?;
+    // The bound of a guest path is one byte over what the kernel takes as
+    // the name of a mount, so the path is measured here as it will be used.
+    let too_long = |path: &GuestPath| path.expose().len() > MAX_VOLUME_MOUNT_PATH_BYTES;
+    if paths.iter().any(too_long) {
+        return Err(invalid());
+    }
+    Ok(paths)
 }
 
 fn validate_volume_mount_subpath(

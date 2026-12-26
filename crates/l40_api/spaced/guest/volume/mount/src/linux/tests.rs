@@ -292,7 +292,8 @@ fn the_mount_table_is_read_with_device_shown_directory_path_and_access() {
 38 22 254:80 / /mnt/sealed rw,relatime - ext4 /dev/vdf ro
 ";
     let not_text = |path: &[u8]| PathBuf::from(OsString::from_vec(path.to_vec()));
-    let entry = |path: &str, major, minor, root: &str, read_only| MountEntry {
+    let entry = |id, path: &str, major, minor, root: &str, read_only| MountEntry {
+        id,
         path: PathBuf::from(path),
         device: DeviceNumber { major, minor },
         root: PathBuf::from(root),
@@ -305,19 +306,19 @@ fn the_mount_table_is_read_with_device_shown_directory_path_and_access() {
     assert_eq!(
         system(&base).mounts().map_err(|error| error.kind()),
         Ok(vec![
-            entry("/", 254, 0, "/", false),
-            entry("/proc", 0, 21, "/", false),
-            entry("/mnt/data", 254, 16, "/", false),
-            entry("/mnt/read", 254, 32, "/", true),
-            entry("/mnt/remounted", 254, 48, "/", true),
-            entry("/mnt/with space\ttab\\slash", 254, 64, "/sub", false),
-            entry("/mnt/models", 254, 16, "/models/v 1", false),
+            entry(22, "/", 254, 0, "/", false),
+            entry(23, "/proc", 0, 21, "/", false),
+            entry(31, "/mnt/data", 254, 16, "/", false),
+            entry(32, "/mnt/read", 254, 32, "/", true),
+            entry(33, "/mnt/remounted", 254, 48, "/", true),
+            entry(34, "/mnt/with space\ttab\\slash", 254, 64, "/sub", false),
+            entry(35, "/mnt/models", 254, 16, "/models/v 1", false),
             MountEntry {
                 path: not_text(b"/mnt/caf\xff au lait"),
-                ..entry("", 0, 45, "/", false)
+                ..entry(36, "", 0, 45, "/", false)
             },
-            entry("/mnt/over", 0, 46, "/", true),
-            entry("/mnt/sealed", 254, 80, "/", true),
+            entry(37, "/mnt/over", 0, 46, "/", true),
+            entry(38, "/mnt/sealed", 254, 80, "/", true),
         ])
     );
 }
@@ -336,6 +337,8 @@ fn a_mount_table_row_of_unknown_form_fails_the_whole_read() {
         "31 22 254:16 / /mnt/data\\04 rw - ext4 /dev/vdb rw",
         "31 22 254:16 / /mnt/data\\777 rw - ext4 /dev/vdb rw",
         "31 22 254:16 /mod\\9els /mnt/data rw - ext4 /dev/vdb rw",
+        "3x 22 254:16 / /mnt/data rw - ext4 /dev/vdb rw",
+        "-31 22 254:16 / /mnt/data rw - ext4 /dev/vdb rw",
     ] {
         let table = format!("{good}\n{bad}\n");
         let error = parse_mount_table(&table).unwrap_err();
@@ -359,7 +362,8 @@ fn the_mount_of_a_path_is_the_row_with_the_kernels_id_of_it() {
 31 22 254:16 / /mnt/data rw,nosuid,nodev,relatime shared:9 - ext4 /dev/vdb rw
 40 22 0:44 / /mnt rw,relatime - tmpfs tmpfs rw
 ";
-    let entry = |path: &str, major, minor| MountEntry {
+    let entry = |id, path: &str, major, minor| MountEntry {
+        id,
         path: PathBuf::from(path),
         device: DeviceNumber { major, minor },
         root: PathBuf::from("/"),
@@ -368,11 +372,11 @@ fn the_mount_of_a_path_is_the_row_with_the_kernels_id_of_it() {
 
     assert_eq!(
         mount_with_id(table, 40).unwrap(),
-        Some(entry("/mnt", 0, 44))
+        Some(entry(40, "/mnt", 0, 44))
     );
     assert_eq!(
         mount_with_id(table, 31).unwrap(),
-        Some(entry("/mnt/data", 254, 16))
+        Some(entry(31, "/mnt/data", 254, 16))
     );
     assert_eq!(mount_with_id(table, 4).unwrap(), None);
     assert_eq!(mount_with_id(table, 3).unwrap(), None);
@@ -398,6 +402,7 @@ fn the_mount_of_a_path_is_found_past_a_row_with_a_path_that_is_not_text() {
     assert_eq!(
         system(&base).mount_at(&base).map_err(|error| error.kind()),
         Ok(Some(MountEntry {
+            id,
             path: PathBuf::from("/mnt/data"),
             device: DeviceNumber {
                 major: 254,
@@ -907,7 +912,7 @@ fn a_bind_by_root_shows_the_held_source_on_the_held_target() {
     // The bind is read and taken off before any check, so a check that
     // fails leaves no mount behind.
     let shown = fs::read_to_string(base.join("target/file"));
-    let taken_off = system.unmount(&base.join("target"));
+    let taken_off = take_off(&system, &base.join("target"));
 
     bound.unwrap();
     assert_eq!(shown.unwrap(), "x");
@@ -916,15 +921,250 @@ fn a_bind_by_root_shows_the_held_source_on_the_held_target() {
     assert!(base.join("volume/models/file").is_file());
 }
 
-#[test]
-fn an_unmount_of_a_path_that_is_no_mount_fails_and_is_not_busy() {
-    let (_directory, base) = real_tempdir();
+/// Shows the directory at `shown` on the directory at `onto`, by their
+/// names, as another program of the guest could do it. From then on each
+/// name below `onto` leads into `shown`.
+fn cover(onto: &Path, shown: &Path) {
+    nix::mount::mount(Some(shown), onto, None::<&str>, BIND_FLAGS, None::<&str>).unwrap();
+}
 
-    let error = system(&base).unmount(&base).unwrap_err();
+/// Needs root. The source of a bind is the directory that the call holds,
+/// also when its name leads to another directory by the time of the bind.
+/// Here another mount covers the volume between the hold and the bind, so
+/// the name of the held source leads to a directory of that other mount. A
+/// bind by the name of the source shows the other directory and fails here.
+#[test]
+fn a_bind_by_root_shows_the_held_source_after_its_name_came_to_lead_elsewhere() {
+    if !pplx_space_test_env::root_or_skip("bind a held directory whose name leads elsewhere") {
+        return;
+    }
+    let (_directory, base) = real_tempdir();
+    let system = system(&base);
+    let (source, target) = bind_ends(&system, &base);
+    fs::create_dir_all(base.join("other/models")).unwrap();
+    fs::write(base.join("other/models/file"), "y").unwrap();
+    cover(&base.join("volume"), &base.join("other"));
+    let by_name = fs::read_to_string(base.join("volume/models/file"));
+
+    let bound = system.bind(&source, &target);
+    // Each mount is taken off before any check, so a check that fails
+    // leaves no mount behind.
+    let shown = fs::read_to_string(base.join("target/file"));
+    let taken_off = take_off(&system, &base.join("target"));
+    let uncovered = take_off(&system, &base.join("volume"));
+
+    assert_eq!(
+        by_name.unwrap(),
+        "y",
+        "the name leads to the other directory"
+    );
+    bound.unwrap();
+    assert_eq!(shown.unwrap(), "x");
+    taken_off.unwrap();
+    uncovered.unwrap();
+    assert_eq!(
+        fs::read_to_string(base.join("volume/models/file")).unwrap(),
+        "x"
+    );
+}
+
+/// Needs root. The target of a bind is the directory that the call holds,
+/// also when its name leads to another directory by the time of the bind.
+/// Here another mount covers the parent of the target between the hold and
+/// the bind. The bind goes on the held directory, under that other mount, so
+/// the name shows nothing of the volume until the other mount is off. A bind
+/// by the name of the target goes on the directory of the other mount and
+/// fails here.
+#[test]
+fn a_bind_by_root_goes_on_the_held_target_after_its_name_came_to_lead_elsewhere() {
+    if !pplx_space_test_env::root_or_skip("bind on a held directory whose name leads elsewhere") {
+        return;
+    }
+    let (_directory, base) = real_tempdir();
+    let system = system(&base);
+    let root = volume(&base);
+    fs::create_dir_all(base.join("place/target")).unwrap();
+    let target = held(&system, &base.join("place/target"));
+    let models = system.folder_below(&root, Path::new("models"), &mut Vec::new());
+    let source = models.unwrap().unwrap();
+    fs::write(base.join("volume/models/file"), "x").unwrap();
+    fs::create_dir_all(base.join("elsewhere/target")).unwrap();
+    cover(&base.join("place"), &base.join("elsewhere"));
+    let by_name = base.join("place/target");
+
+    let bound = system.bind(&source, &target);
+    // Each mount is taken off before any check, so a check that fails
+    // leaves no mount behind. A bind that went on the directory of the
+    // other mount is at the name now, and the first unmount takes it off;
+    // after a bind on the held directory the name is no mount, and that
+    // unmount fails.
+    let on_the_other = by_name.join("file").exists();
+    let other_taken_off = take_off(&system, &by_name);
+    let uncovered = take_off(&system, &base.join("place"));
+    let shown = fs::read_to_string(by_name.join("file"));
+    let taken_off = take_off(&system, &by_name);
+
+    bound.unwrap();
+    assert!(
+        !on_the_other,
+        "the bind went on the directory of the other mount"
+    );
+    assert!(other_taken_off.is_err());
+    uncovered.unwrap();
+    assert_eq!(shown.unwrap(), "x");
+    taken_off.unwrap();
+    assert!(!by_name.join("file").exists());
+    assert!(base.join("volume/models/file").is_file());
+}
+
+/// Takes off the mount at the path as an unmount of the guest does: by the
+/// last name of the path in its held parent.
+fn take_off(system: &LinuxSystem, path: &Path) -> Result<(), UnmountError> {
+    let place = system.mount_place(path).map_err(UnmountError::Other)?;
+    let (parent, _) = place.ok_or_else(|| UnmountError::Other(invalid("no directory")))?;
+    system.unmount(&parent, path.file_name().unwrap_or_default())
+}
+
+#[test]
+fn an_unmount_of_a_name_that_is_no_mount_fails_and_is_not_busy() {
+    let (_directory, base) = real_tempdir();
+    fs::create_dir(base.join("plain")).unwrap();
+
+    let error = take_off(&system(&base), &base.join("plain")).unwrap_err();
 
     // EINVAL for root, EPERM for anyone else.
     assert!(matches!(error, UnmountError::Other(_)));
-    assert!(base.exists());
+    assert!(base.join("plain").exists());
+}
+
+/// With the guest's own kernel, and without a mount of its own: the place of
+/// a path is its parent, held, and the id of the mount that the last name
+/// leads into. `/proc` is a mount of every Linux system, so its name in `/`
+/// leads into another mount than `/` is in. A path whose parent or last
+/// name is no directory, or is reached through a link, has no place.
+#[test]
+fn the_place_of_a_mount_is_its_held_parent_and_the_mount_its_last_name_leads_into() {
+    let (_directory, base) = real_tempdir();
+    fs::create_dir_all(base.join("outer/inner")).unwrap();
+    fs::write(base.join("outer/file"), b"").unwrap();
+    symlink(base.join("outer/inner"), base.join("outer/link")).unwrap();
+    symlink(base.join("outer"), base.join("outer-link")).unwrap();
+    let system = LinuxSystem::new();
+
+    let around = system.mount_at(&base).unwrap().expect("a mount holds it");
+    let place = system.mount_place(&base.join("outer/inner")).unwrap();
+    assert_eq!(
+        place.map(|(parent, id)| (inode_of(&parent), id)),
+        Some((inode_at(&base.join("outer")), around.id))
+    );
+
+    let proc = system.mount_at(Path::new("/proc")).unwrap();
+    let proc = proc.expect("a mount at /proc");
+    assert_eq!(proc.path.as_path(), Path::new("/proc"));
+    let place = system.mount_place(Path::new("/proc")).unwrap();
+    assert_eq!(
+        place.map(|(root, id)| (inode_of(&root), id)),
+        Some((inode_at(Path::new("/")), proc.id))
+    );
+    let of_the_root = system.mount_at(Path::new("/")).unwrap();
+    assert_ne!(Some(proc.id), of_the_root.map(|mount| mount.id));
+
+    for no_place in [
+        base.join("outer/absent"),
+        base.join("outer/file"),
+        base.join("outer/link"),
+        base.join("outer-link/inner"),
+        base.join("absent/inner"),
+        PathBuf::from("/"),
+    ] {
+        let place = system.mount_place(&no_place).unwrap();
+        assert!(place.is_none(), "{}", no_place.display());
+    }
+}
+
+/// The held parent is the directory, not its name. After the names above a
+/// path change, the name in the held parent still leads to the directory
+/// that was there before, and the path leads to another one.
+#[test]
+fn a_name_in_the_held_parent_leads_to_the_same_directory_after_the_names_above_it_change() {
+    let (_directory, base) = real_tempdir();
+    for (parent, marker) in [("a", "of a"), ("c", "of c")] {
+        fs::create_dir_all(base.join(parent).join("data")).unwrap();
+        fs::write(base.join(parent).join("data/marker"), marker).unwrap();
+    }
+    let system = LinuxSystem::new();
+    let path = base.join("a/data");
+    let (parent, _) = system.mount_place(&path).unwrap().expect("a place");
+
+    fs::rename(base.join("a"), base.join("b")).unwrap();
+    fs::rename(base.join("c"), base.join("a")).unwrap();
+    fs::rename(base.join("b"), base.join("c")).unwrap();
+
+    let by_the_parent = name_in(&parent, OsStr::new("data")).join("marker");
+    assert_eq!(fs::read_to_string(by_the_parent).unwrap(), "of a");
+    assert_eq!(fs::read_to_string(path.join("marker")).unwrap(), "of c");
+    let (parent_now, _) = system.mount_place(&path).unwrap().expect("a place");
+    assert_ne!(inode_of(&parent_now), inode_of(&parent));
+    assert_eq!(inode_of(&parent), inode_at(&base.join("c")));
+}
+
+/// Needs root. Two binds at `a/data` and `c/data`, and the directories `a`
+/// and `c` change names after the guest found the place of the first bind.
+/// The path of the first bind then leads into the second: its place shows
+/// the id of the second. The unmount of the name in the parent that was
+/// held before takes off the first bind and leaves the second.
+#[test]
+fn an_unmount_by_root_takes_off_the_mount_in_the_held_parent_after_the_names_above_it_changed() {
+    if !pplx_space_test_env::root_or_skip("unmount a bind by its name in a held directory") {
+        return;
+    }
+    let (_directory, base) = real_tempdir();
+    let system = system(&base);
+    let mut bound = Vec::new();
+    for (parent, source) in [("a", "one"), ("c", "two")] {
+        fs::create_dir_all(base.join(parent).join("data")).unwrap();
+        fs::create_dir(base.join(source)).unwrap();
+        fs::write(base.join(source).join("file"), source).unwrap();
+        let onto = held(&system, &base.join(parent).join("data"));
+        let Walk::Folder(shown) = walk(&base.join(source), None).unwrap() else {
+            panic!("no directory to bind");
+        };
+        bound.push(system.bind(&shown, &onto));
+    }
+    let first = system.mount_place(&base.join("a/data"));
+    let second = system.mount_place(&base.join("c/data"));
+
+    let renamed = fs::rename(base.join("a"), base.join("b"))
+        .and_then(|()| fs::rename(base.join("c"), base.join("a")))
+        .and_then(|()| fs::rename(base.join("b"), base.join("c")));
+    let at_the_path = system.mount_place(&base.join("a/data"));
+    let taken_off = match &first {
+        Ok(Some((parent, _))) => system.unmount(parent, OsStr::new("data")),
+        _ => Err(UnmountError::Other(invalid("no place of the first bind"))),
+    };
+    let first_shown = fs::read_to_string(base.join("c/data/file"));
+    let second_shown = fs::read_to_string(base.join("a/data/file"));
+    // Each bind that is left is taken off before any check, so a check that
+    // fails leaves no mount behind.
+    let second_taken_off = take_off(&system, &base.join("a/data"));
+    let _ = take_off(&system, &base.join("c/data"));
+
+    for bind in bound {
+        bind.unwrap();
+    }
+    renamed.unwrap();
+    let (_, first_id) = first.unwrap().expect("the place of the first bind");
+    let (_, second_id) = second.unwrap().expect("the place of the second bind");
+    assert_ne!(first_id, second_id);
+    let (_, id_at_the_path) = at_the_path.unwrap().expect("a place at the path");
+    assert_eq!(id_at_the_path, second_id);
+    taken_off.unwrap();
+    assert_eq!(
+        first_shown.map_err(|error| error.kind()),
+        Err(io::ErrorKind::NotFound)
+    );
+    assert_eq!(second_shown.unwrap(), "two");
+    second_taken_off.unwrap();
 }
 
 /// A plain file opens exclusively, so only the check of the node keeps the
@@ -996,8 +1236,9 @@ fn a_volume_is_mounted_for_writing_without_set_user_id_and_devices_and_never_det
 
 /// A guest whose mount table is a file as the kernel writes it, read by the
 /// reader of a Linux guest. The kernel's part of an unmount is done on the
-/// file: the last row with the path goes. An unmount makes no other call
-/// that changes the guest, so each of those fails here.
+/// file: the place of a path is its parent and the id of the last row with
+/// the path, and the last row with the path goes. An unmount makes no other
+/// call that changes the guest, so each of those fails here.
 struct GuestWithATableFile {
     linux: LinuxSystem,
     unmounted: Mutex<Vec<PathBuf>>,
@@ -1007,8 +1248,18 @@ fn not_of_an_unmount<T>() -> io::Result<T> {
     Err(io::Error::other("an unmount makes no such call"))
 }
 
+impl GuestWithATableFile {
+    /// The index of the last row with the path as its mount point.
+    fn last_at(rows: &[&[u8]], path: &Path) -> Option<usize> {
+        let at_the_path = |row: &&[u8]| {
+            row.split(|byte| *byte == b' ').nth(4) == Some(path.as_os_str().as_bytes())
+        };
+        rows.iter().rposition(at_the_path)
+    }
+}
+
 impl VolumeSystem for GuestWithATableFile {
-    type Folder = ();
+    type Folder = PathBuf;
 
     fn virtio_disks(&self) -> io::Result<Vec<VirtioDisk>> {
         let disk = |name: &str, minor, bus_device: &str| VirtioDisk {
@@ -1041,60 +1292,67 @@ impl VolumeSystem for GuestWithATableFile {
         not_of_an_unmount()
     }
 
-    fn find_folder(&self, _path: &Path) -> io::Result<Found<()>> {
+    fn find_folder(&self, _path: &Path) -> io::Result<Found<PathBuf>> {
         not_of_an_unmount()
     }
 
-    fn make_folder(&self, _path: &Path) -> io::Result<Found<()>> {
+    fn make_folder(&self, _path: &Path) -> io::Result<Found<PathBuf>> {
         not_of_an_unmount()
     }
 
-    fn private_folder(&self, _parent: &Path, _name: &str) -> io::Result<()> {
+    fn private_folder(&self, _parent: &Path, _name: &str) -> io::Result<PathBuf> {
         not_of_an_unmount()
     }
 
-    fn mount(&self, _disk: &VirtioDisk, _onto: &()) -> io::Result<()> {
+    fn mount(&self, _disk: &VirtioDisk, _onto: &PathBuf) -> io::Result<()> {
         not_of_an_unmount()
     }
 
-    fn mounted_root(&self, _disk: &VirtioDisk, _path: &Path) -> io::Result<()> {
+    fn mounted_root(&self, _disk: &VirtioDisk, _path: &Path) -> io::Result<PathBuf> {
         not_of_an_unmount()
     }
 
     fn folder_below(
         &self,
-        _root: &(),
+        _root: &PathBuf,
         _subpath: &Path,
         _made: &mut Vec<PathBuf>,
-    ) -> io::Result<Option<()>> {
+    ) -> io::Result<Option<PathBuf>> {
         not_of_an_unmount()
     }
 
-    fn remove_below(&self, _root: &(), _subpath: &Path) -> io::Result<()> {
+    fn remove_below(&self, _root: &PathBuf, _subpath: &Path) -> io::Result<()> {
         not_of_an_unmount()
     }
 
-    fn bind(&self, _source: &(), _onto: &()) -> io::Result<()> {
+    fn bind(&self, _source: &PathBuf, _onto: &PathBuf) -> io::Result<()> {
         not_of_an_unmount()
     }
 
-    fn unmount(&self, path: &Path) -> Result<(), UnmountError> {
+    fn mount_place(&self, path: &Path) -> io::Result<Option<(PathBuf, u64)>> {
+        let table = fs::read(&self.linux.mount_table)?;
+        let rows: Vec<&[u8]> = rows(&table).collect();
+        let (Some(parent), Some(last)) = (path.parent(), Self::last_at(&rows, path)) else {
+            return Ok(None);
+        };
+        let row = rows.get(last).copied().and_then(parse_mount_row);
+        let row = row.ok_or_else(|| invalid("a mount table row of unknown form"))?;
+        Ok(Some((parent.to_owned(), row.id)))
+    }
+
+    fn unmount(&self, parent: &PathBuf, name: &OsStr) -> Result<(), UnmountError> {
+        let path = parent.join(name);
         let file = &self.linux.mount_table;
         let table = fs::read(file).map_err(UnmountError::Other)?;
         let mut rows: Vec<&[u8]> = table.split_inclusive(|byte| *byte == b'\n').collect();
-        let at_the_path = |row: &&[u8]| {
-            row.split(|byte| *byte == b' ').nth(4) == Some(path.as_os_str().as_bytes())
-        };
-        let last = rows
-            .iter()
-            .rposition(at_the_path)
+        let last = Self::last_at(&rows, &path)
             .ok_or_else(|| UnmountError::Other(invalid("no mount is at the path")))?;
         rows.remove(last);
         fs::write(file, rows.concat()).map_err(UnmountError::Other)?;
         self.unmounted
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .push(path.to_owned());
+            .push(path);
         Ok(())
     }
 
