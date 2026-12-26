@@ -318,6 +318,7 @@ members = [
     "crates/l10_foundation/ublk/uapi",
     "crates/l10_foundation/disk/engine",
     "crates/l10_foundation/disk/merge",
+    "crates/l10_foundation/disk/record",
 ]
 
 [workspace.package]
@@ -391,6 +392,7 @@ hmac = "0.13"
 hyper = "1.11.1"
 hyper-util = "0.1"
 insta = "1"
+io-uring = "0.7"
 jiff = "0.2"
 jsonschema = { version = "0.56", default-features = false }
 k8s-openapi = "0.28"
