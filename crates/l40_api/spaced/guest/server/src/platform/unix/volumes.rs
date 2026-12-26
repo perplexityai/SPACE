@@ -28,9 +28,8 @@ use crate::platform::unix::SpacedGuestService;
 /// call in progress. So the calls that run are counted, and a call over the
 /// bound is refused at once: a call that waited for a place would hold its
 /// request with no bound, and its caller could not tell it from one that
-/// runs. The bound also leaves most of the calls to the host, of which each
-/// mount and unmount makes one, to the other work of the guest.
-const MAX_CONCURRENT_VOLUME_CALLS: usize = 8;
+/// runs.
+pub(super) const MAX_CONCURRENT_VOLUME_CALLS: usize = 8;
 
 /// The volume mounts of a guest, over the system calls it is built with.
 #[derive(Clone)]

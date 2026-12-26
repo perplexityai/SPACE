@@ -658,8 +658,9 @@ impl<S: VolumeSystem> Volumes<S> {
         Ok(())
     }
 
-    /// Mounts the slot's disk and shows it at each path of the request, all
-    /// of them or none.
+    /// Mounts the slot's disk and shows it at each path of the request. A
+    /// success shows it at all of them. A failure can leave it at some: a
+    /// mount that cannot be taken off again, as one that is in use, stays.
     ///
     /// The order: each path is found without following a link, tested, made
     /// if missing and held open; the device is mounted once, at the base of
@@ -680,9 +681,11 @@ impl<S: VolumeSystem> Volumes<S> {
     /// shows a virtio disk that the bus does not give now: such a mount
     /// stayed when its disk left the bus, and it can show the volume of the
     /// call. A refusal changes nothing in the guest. A failure after the
-    /// device was mounted takes every mount of the device off again and asks
+    /// device was mounted takes the mounts of the device off again and asks
     /// whether something in the guest still holds the device open, as an
-    /// unmount does; [`MountError::aftermath`] says whether both ended well
+    /// unmount does. A mount that cannot be taken off, as one that is in
+    /// use, stays, and the mount at the base stays with it: the undo is then
+    /// not complete. [`MountError::aftermath`] says whether both ended well
     /// and whether a path showed the device.
     ///
     /// The call removes a directory only inside the volume, only one it made
@@ -859,7 +862,8 @@ impl<S: VolumeSystem> Volumes<S> {
 
         // The binds change the mounts, and so does the undo of a failure.
         self.at_base().remove(&slot);
-        // From here a failure takes every mount of the device off again.
+        // From here a failure takes the mounts of the device off again, but
+        // for each that cannot be taken off.
         let Err(error) = self.bind_all(&disk, &base, &held, &mut facts, slot) else {
             return Ok(());
         };

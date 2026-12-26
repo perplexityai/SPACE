@@ -365,6 +365,11 @@ struct SpacedGuestServiceInner {
     host_connector_type: HostConnectorType,
     bridge_host_channel: LazyClient<tonic::transport::Channel>,
     bridge_host_calls: Arc<Semaphore>,
+    /// The questions about volume slots, apart from the other calls to the
+    /// host: a guest whose other calls are at their bound still learns what
+    /// a slot holds. A volume call asks one question at a time, so there is
+    /// one permit for each volume call that may run.
+    volume_slot_questions: Arc<Semaphore>,
     bridge_retry_policy: RetryPolicy,
     local_socket_path: Option<PathBuf>,
     bridge_socket_path: Option<PathBuf>,
@@ -469,6 +474,9 @@ impl SpacedGuestService {
                 host_connector_type: config.host_connector_type,
                 bridge_host_channel: LazyClient::new(),
                 bridge_host_calls: Arc::new(Semaphore::new(MAX_CONCURRENT_BRIDGE_HOST_CALLS)),
+                volume_slot_questions: Arc::new(Semaphore::new(
+                    volumes::MAX_CONCURRENT_VOLUME_CALLS,
+                )),
                 bridge_retry_policy: DEFAULT_COMMAND_RETRY_POLICY,
                 local_socket_path: config.local_socket_path,
                 bridge_socket_path: config.bridge_socket_path,
@@ -711,17 +719,20 @@ impl SpacedGuestService {
         F: Fn(BridgeHostClient<tonic::transport::Channel>) -> Fut + Clone,
         Fut: std::future::Future<Output = Result<Response<T>, Status>>,
     {
-        self.call_bridge_host_service(command, BridgeHostClient::new, call, None)
+        let calls = &self.inner.bridge_host_calls;
+        self.call_bridge_host_service(command, calls, BridgeHostClient::new, call, None)
             .await
     }
 
     /// Calls one service of the bridge host. Every service shares the one
-    /// connection; `client` makes the service's client over it. A call that
+    /// connection; `client` makes the service's client over it. The call holds
+    /// a permit of `calls`, and is refused when none is free. A call that
     /// is cut at the end of `left`, the time its caller has, drops the
     /// connection it was on: that may be what did not answer.
     async fn call_bridge_host_service<C, T, F, Fut>(
         &self,
         command: &'static str,
+        calls: &Arc<Semaphore>,
         client: fn(tonic::transport::Channel) -> C,
         call: F,
         until: Option<tokio::time::Instant>,
@@ -730,16 +741,11 @@ impl SpacedGuestService {
         F: Fn(C) -> Fut + Clone,
         Fut: std::future::Future<Output = Result<Response<T>, Status>>,
     {
-        let _call_permit = self
-            .inner
-            .bridge_host_calls
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| {
-                crate::platform::unix::refused(Status::resource_exhausted(
-                    "too many concurrent bridge-host calls",
-                ))
-            })?;
+        let _call_permit = calls.clone().try_acquire_owned().map_err(|_| {
+            crate::platform::unix::refused(Status::resource_exhausted(
+                "too many concurrent bridge-host calls",
+            ))
+        })?;
         let failed_generation = FailedGeneration::default();
         let answer = pplx_space_spaced_client::retry_status_with_context_and_retry_hook(
             "spaced bridge host",
@@ -805,6 +811,7 @@ impl SpacedGuestService {
     ) -> Result<GetVolumeSlotResponse, Status> {
         self.call_bridge_host_service(
             "bridge_host_get_volume_slot",
+            &self.inner.volume_slot_questions,
             BridgeHostVolumeSlotsClient::new,
             |mut client| async move { client.get(GetVolumeSlotRequest { slot }).await },
             until,

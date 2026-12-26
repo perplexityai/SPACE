@@ -63,10 +63,15 @@ impl Meta for MockBridgeHost {
         &self,
         request: Request<RequestActiveForRequest>,
     ) -> Result<Response<RequestActiveForResponse>, Status> {
+        let request = request.into_inner();
+        let never_answered = request.hold_for == Some(NEVER_ANSWERED_HOLD);
         self.0
             .lock()
             .unwrap()
-            .push(BridgeHostCall::ActiveFor(request.into_inner()));
+            .push(BridgeHostCall::ActiveFor(request));
+        if never_answered {
+            std::future::pending::<()>().await;
+        }
         Ok(Response::new(RequestActiveForResponse { outcome: None }))
     }
 
@@ -81,6 +86,12 @@ impl Meta for MockBridgeHost {
         Ok(Response::new(RequestShutdownResponse { outcome: None }))
     }
 }
+
+/// A request to stay active for this time is taken and never answered.
+pub(crate) const NEVER_ANSWERED_HOLD: prost_types::Duration = prost_types::Duration {
+    seconds: 987,
+    nanos: 0,
+};
 
 /// What a mock bridge host holds in its volume slots. A slot that is not
 /// named holds nothing.

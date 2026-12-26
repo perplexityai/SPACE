@@ -39,7 +39,13 @@ message MountVolumeRequest {
   reserved 2, 3, 4;
   reserved "path", "access", "subpath";
 
-  // Zero-based index of the disk slot whose block device is mounted.
+  // Zero-based index of the disk slot whose block device is mounted. The
+  // guest finds the device by its place on the bus: slot 0 is the first
+  // virtio disk after the root disk, slot 1 the next one. A sandbox starts
+  // with its slots. Each is a drive from the start, with a small placeholder
+  // until a disk is attached, so an empty slot is not a gap. The guest relies
+  // on the host for the order of the drives and for no gap: the bus does not
+  // show it that either is wrong.
   uint32 slot = 1;
   // UUID of the file system the caller expects on the slot's device, in the
   // hyphenated lower-case form only. The guest mounts only a device that

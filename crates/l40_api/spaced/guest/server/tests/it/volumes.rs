@@ -20,7 +20,7 @@ use pplx_space_spaced_guest_protocol::proto::volumes::{
     VolumeMountEntry, VolumeOwner, VolumeSlotContent, VolumeSlotState,
 };
 use pplx_space_spaced_guest_protocol::{VolumeFailure, VolumeMountAftermath};
-use pplx_space_spaced_guest_server::{GuestVolumes, SpacedGuestServiceConfig};
+use pplx_space_spaced_guest_server::{GuestVolumes, SpacedGuestService, SpacedGuestServiceConfig};
 use pplx_space_spaced_guest_volume_mount::{
     DeviceNumber, Found, MountEntry, UnmountError, VirtioDisk, VolumeSystem,
 };
@@ -30,7 +30,7 @@ use uuid::Uuid;
 
 use crate::guest_meta::duration_from_millis;
 use crate::guest_service::{
-    AWAY_TWICE, BridgeHostCall, HostVolumeSlots, NEVER_ANSWERED, connect_uds,
+    AWAY_TWICE, BridgeHostCall, HostVolumeSlots, NEVER_ANSWERED, NEVER_ANSWERED_HOLD, connect_uds,
     create_guest_service_with, create_ready_guest_service_with, start_mock_bridge_host,
     start_mock_bridge_host_with_slots,
 };
@@ -50,6 +50,10 @@ const BASE: &str = "/run/space-volumes/0";
 
 /// The most volume calls the guest runs at one time.
 const VOLUME_CALLS_AT_ONE_TIME: u32 = 8;
+
+/// The most calls to the host that the guest runs at one time, without its
+/// questions about volume slots.
+const HOST_CALLS_AT_ONE_TIME: usize = 32;
 
 /// The longest that the fake system holds a call. A test that passes lets
 /// the call go long before. A test that fails may let nothing go, and the
@@ -327,6 +331,7 @@ impl VolumeSystem for FakeSystem {
 /// these tests name, until a test changes `host_slots`.
 struct Guest {
     channel: tonic::transport::Channel,
+    agent: SpacedGuestService,
     shutdown: CancellationToken,
     service: tokio::task::JoinHandle<()>,
     host: tokio::task::JoinHandle<()>,
@@ -377,9 +382,11 @@ impl Guest {
         };
         let (service, shutdown) =
             create_ready_guest_service_with(host_socket, None, Some(guest_socket.clone()), adjust);
+        let agent = service.clone();
         let service = tokio::spawn(async move { service.run().await.expect("service stopped") });
         Self {
             channel: connect_uds(guest_socket).await,
+            agent,
             shutdown,
             service,
             host,
@@ -987,6 +994,53 @@ async fn a_question_cut_at_the_time_of_the_call_drops_its_connection() {
         guest.host_connections.load(Ordering::SeqCst),
         connections + 1
     );
+    guest.stop().await;
+}
+
+/// The other calls to the host fill their bound, and the host answers none of
+/// them. The guest still asks what a slot holds, so it takes a mount and an
+/// unmount.
+#[tokio::test]
+async fn a_slot_question_is_asked_while_the_other_calls_to_the_host_fill_their_bound() {
+    let guest = Guest::start(Some(GuestVolumes::new(FakeSystem::default()))).await;
+    let never_answered =
+        Duration::try_from(NEVER_ANSWERED_HOLD).expect("a time that is not negative");
+    let held: Vec<_> = (0..HOST_CALLS_AT_ONE_TIME)
+        .map(|_| {
+            let agent = guest.agent.clone();
+            tokio::spawn(async move { agent.request_host_active_for(never_answered).await })
+        })
+        .collect();
+    wait_until("the host has each call", || {
+        guest.host_calls.lock().expect("host calls lock").len() == HOST_CALLS_AT_ONE_TIME
+    })
+    .await;
+    let over = guest
+        .agent
+        .request_host_active_for(Duration::from_secs(1))
+        .await
+        .expect_err("a call over the bound");
+    assert_eq!(over.code(), Code::ResourceExhausted);
+
+    guest
+        .volumes()
+        .mount(mount_request("/data", VolumeAccess::Write))
+        .await
+        .expect("the mount");
+    guest
+        .volumes()
+        .unmount(unmount_request())
+        .await
+        .expect("the unmount");
+
+    assert_eq!(guest.asked_slots(), [0, 0]);
+    assert!(
+        held.iter().all(|call| !call.is_finished()),
+        "the bound was not full for the whole test"
+    );
+    for call in held {
+        call.abort();
+    }
     guest.stop().await;
 }
 
