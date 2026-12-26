@@ -414,7 +414,14 @@ fn a_file_name_is_one_plain_component_of_at_most_255_bytes() {
     let bad = [
         "", ".", "..", "a/b", "/", "a\0b", "a\nb", "a\u{7f}", "a\u{85}",
     ];
-    let own = [RECORD_FILE, PENDING_FILE, LOCK_FILE, &too_long];
+    let own = [
+        RECORD_FILE,
+        RECORD_DELETED_FILE,
+        PENDING_FILE,
+        LOCK_FILE,
+        FLUSH_FAILED_FILE,
+        &too_long,
+    ];
     for place in places {
         let mut named = record(1);
         *place(&mut named) = longest.clone();

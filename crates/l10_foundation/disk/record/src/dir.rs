@@ -7,16 +7,16 @@ use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 
 use nix::errno::Errno;
-use nix::fcntl::{OFlag, open, openat};
-use nix::sys::stat::Mode;
+use nix::fcntl::{AtFlags, OFlag, open, openat};
+use nix::sys::stat::{Mode, fstatat};
 use nix::unistd::{UnlinkatFlags, unlinkat};
 use pplx_space_atomic_file::{Durability, WriteOptions, write_at_with};
 use uuid::Uuid;
 
 use crate::{
-    LOCK_FILE, Layer, LocalFile, MAX_LAYERS, MAX_RECORD_BYTES, MAX_RECOVERIES, PENDING_FILE, Phase,
-    RECORD_FILE, Record, RecordError, Replaced, WriteFile, decode, decode_after, encode,
-    encode_after,
+    FLUSH_FAILED_FILE, LOCK_FILE, Layer, LocalFile, MAX_LAYERS, MAX_RECORD_BYTES, MAX_RECOVERIES,
+    PENDING_FILE, Phase, RECORD_DELETED_FILE, RECORD_FILE, Record, RecordError, Replaced,
+    WriteFile, decode, decode_after, encode, encode_after,
 };
 
 #[cfg(test)]
@@ -137,6 +137,11 @@ impl RecordDir {
 
     /// Reads the record. `None` means that no file has the record's name,
     /// and nothing else: every other state of the file is an error.
+    ///
+    /// A directory that holds [`RECORD_DELETED_FILE`] is
+    /// [`RecordError::Deleted`], and one that holds [`FLUSH_FAILED_FILE`] is
+    /// [`RecordError::FlushFailedMark`], with a record or without. Each call
+    /// that reads the record refuses the same.
     ///
     /// A record that was written under another boot than `boot_id` is
     /// [`RecordError::OtherBoot`].
@@ -476,7 +481,11 @@ impl RecordDir {
     }
 
     fn load_bytes(&self) -> Result<Option<Vec<u8>>, RecordError> {
-        let Some(file) = self.open_own(RECORD_FILE, OFlag::O_RDONLY)? else {
+        let file = self.open_own(RECORD_FILE, OFlag::O_RDONLY)?;
+        // Looked at after the open: a later build renames the record to the
+        // deleted name, and a look before the open could miss both names.
+        self.refuse_later_names()?;
+        let Some(file) = file else {
             return Ok(None);
         };
         let mut bytes = Vec::new();
@@ -486,6 +495,22 @@ impl RecordDir {
             return Err(RecordError::TooLarge);
         }
         Ok(Some(bytes))
+    }
+
+    /// Refuses a directory that holds a name that only a later build writes.
+    /// Any entry with the name counts, and no symlink is followed.
+    fn refuse_later_names(&self) -> Result<(), RecordError> {
+        for (name, refusal) in [
+            (RECORD_DELETED_FILE, RecordError::Deleted),
+            (FLUSH_FAILED_FILE, RecordError::FlushFailedMark),
+        ] {
+            match fstatat(&self.dir, name, AtFlags::AT_SYMLINK_NOFOLLOW) {
+                Ok(_) => return Err(refusal),
+                Err(Errno::ENOENT) => {}
+                Err(errno) => return Err(RecordError::Io(errno.into())),
+            }
+        }
+        Ok(())
     }
 
     fn store(&self, bytes: &[u8]) -> Result<(), RecordError> {
