@@ -598,11 +598,11 @@ fn a_caller_that_only_waits_gets_what_did_not_fit_in_the_queue() {
     });
 }
 
-/// A message to a ring posts a completion there with a `user_data` that the
-/// sender chooses. One that names a request of the target is refused; one
-/// below `1 << 32` arrives and is counted as a stray.
+/// `send` takes no message to a ring, whatever its `user_data`: one that
+/// names a request of the target would end it, and the content of any other
+/// would be lost in the target.
 #[test]
-fn a_message_that_names_a_request_of_its_target_is_refused() {
+fn a_message_to_a_ring_is_refused() {
     on_ring(sized::<Entry>(8, 16), |target| async move {
         let sender: AsyncIoRing = sized(8, 16).build().expect(REFUSED);
         let (reader, mut writer) = pipe().expect("a pipe");
@@ -611,26 +611,20 @@ fn a_message_that_names_a_request_of_its_target_is_refused() {
         let to_target = target.borrow().as_raw_fd();
         let named = pending.as_user_data();
         let slot = DestinationSlot::try_from_slot_target(0).expect("slot 0");
-        let forged = [
+        let messages = [
             MsgRingData::new(Fd(to_target), 7, named, None).build(),
             MsgRingSendFd::new(Fd(to_target), Fixed(0), slot, named).build(),
+            MsgRingData::new(Fd(to_target), 7, u64::from(u32::MAX), None).build(),
         ];
-        for entry in forged {
+        for entry in messages {
             // SAFETY: a message to a ring has no address of this process.
             let sent = unsafe { sender.send(entry) };
             let kind = sent.map(|_| ()).map_err(|err| err.kind());
             assert_eq!(kind, Err(ErrorKind::InvalidInput));
         }
-        let stray = MsgRingData::new(Fd(to_target), 7, u64::from(u32::MAX), None).build();
-        // SAFETY: a message to a ring has no address of this process.
-        let sent = unsafe { sender.send(stray) };
-        let _message = sent.expect("send a stray message");
-        submit(&sender);
-        while target.stray_completions() == 0 {
-            tokio::task::yield_now().await;
-        }
         writer.write_all(b"data").expect("write to the pipe");
         assert_eq!(pending.await, 4);
         assert_eq!(&buf[..], b"data");
+        assert_eq!(target.stray_completions(), 0);
     });
 }

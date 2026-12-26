@@ -14,7 +14,7 @@ use std::task::{Context, Poll};
 use tokio::io::unix::AsyncFd;
 
 use crate::io_ring::error::Error;
-use crate::io_ring::future_store::{FIRST_TRACKED_USER_DATA, FutureStore};
+use crate::io_ring::future_store::{FutureStore};
 use crate::io_ring::sparse_table::{BUFFERS, FILES, SparseTable};
 
 /// The completion of one entry that [send](AsyncIoRing::send) queued. Its
@@ -103,7 +103,7 @@ const OPCODE_REFUSED: &str = "the opcode of the entry is refused: send does not 
 
 /// The opcodes that [send](AsyncIoRing::send) takes. The result of each is a
 /// plain number: none returns a new descriptor that a dropped future would leak.
-const ALLOWED_OPCODES: [u8; 11] = [
+const ALLOWED_OPCODES: [u8; 10] = [
     opcode::Nop::CODE,
     opcode::Read::CODE,
     opcode::Write::CODE,
@@ -114,7 +114,6 @@ const ALLOWED_OPCODES: [u8; 11] = [
     opcode::AsyncCancel::CODE,
     opcode::Splice::CODE,
     opcode::Tee::CODE,
-    opcode::MsgRingData::CODE,
 ];
 
 /// Why [send](AsyncIoRing::send) does not take `entry` for its flags or its
@@ -132,20 +131,6 @@ fn unsupported<S: AsyncIoRingSQE>(entry: &S) -> Option<&'static str> {
     } else {
         None
     }
-}
-
-const TRACKED_MESSAGE_REFUSED: &str = "a message with a user_data of 1 << 32 or more is refused: it would end a request of its target";
-
-/// Whether `entry` is a message to a ring that posts there a completion in the
-/// form of a `user_data` of [send](AsyncIoRing::send). The target would take
-/// it as the end of one of its own requests.
-fn posts_a_tracked_message<S: AsyncIoRingSQE>(entry: &S) -> bool {
-    let [code, ..] = sqe_word::<0, S>(entry);
-    // Words 2 and 3 are `off`: the `user_data` that a message posts.
-    let [a, b, c, d] = sqe_word::<2, S>(entry);
-    let [e, f, g, h] = sqe_word::<3, S>(entry);
-    let posted = u64::from_ne_bytes([a, b, c, d, e, f, g, h]);
-    code == opcode::MsgRingData::CODE && posted >= FIRST_TRACKED_USER_DATA
 }
 
 /// `SPLICE_F_FD_IN_FIXED`: the input of a splice or tee is a slot.
@@ -746,9 +731,7 @@ impl<S: AsyncIoRingSQE> AsyncIoRing<S> {
     /// The kind is `ResourceBusy` while a caller holds a
     /// [borrow](Self::borrow) of the ring. It is `InvalidInput` for an entry
     /// with the flag `IOSQE_CQE_SKIP_SUCCESS`, which posts no completion when
-    /// it succeeds. It is also `InvalidInput` for a message to a ring
-    /// (`IORING_OP_MSG_RING`) whose `user_data` is `1 << 32` or more: its
-    /// target would take it as the end of one of its own requests.
+    /// it succeeds.
     ///
     /// The kind is `InvalidInput` too, and the error names the reason, for
     /// what this function does not support:
@@ -758,8 +741,8 @@ impl<S: AsyncIoRingSQE> AsyncIoRing<S> {
     /// - `IOSQE_BUFFER_SELECT`: the future does not give the number of the
     ///   buffer that the kernel picks.
     /// - An opcode that is not one of: no-op, read, write, fixed read and
-    ///   write, fsync, poll add, async cancel, splice, tee and message to a
-    ///   ring.
+    ///   write, fsync, poll add, async cancel, splice and tee. A message to a
+    ///   ring is not one of them: its target would not receive what it carries.
     ///
     /// An entry that the kernel answers more than once completes at its last
     /// completion; the results before it are dropped. An entry that a caller
@@ -791,10 +774,6 @@ impl<S: AsyncIoRingSQE> AsyncIoRing<S> {
         }
         if let Some(reason) = unsupported(&entry) {
             let refused = io::Error::new(io::ErrorKind::InvalidInput, reason);
-            return Err(refused);
-        }
-        if posts_a_tracked_message(&entry) {
-            let refused = io::Error::new(io::ErrorKind::InvalidInput, TRACKED_MESSAGE_REFUSED);
             return Err(refused);
         }
         let files = named_files(&entry);
