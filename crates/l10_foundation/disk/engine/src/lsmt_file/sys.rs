@@ -23,12 +23,14 @@ mod file_sync;
 mod open_flags;
 mod page_cache;
 mod release_space;
+mod reserve_space;
 mod sparse;
 
 pub use file_sync::start_writeback;
 pub use open_flags::{direct_io_open_flag, enable_direct_io};
 pub use page_cache::evict_page_cache;
 pub use release_space::release_space_hint;
+pub use reserve_space::preallocate_extending;
 pub use sparse::sparse_extents_are_reliable;
 
 /// Failure of a platform primitive.
