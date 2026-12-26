@@ -1286,6 +1286,7 @@ message AttachSandboxVolumeResponse {
   // (REASON_ATTACH_OUTCOME_UNKNOWN, and also REASON_UNSPECIFIED and a number the
   // caller does not know). With two failed volumes it names the first
   // in the start's volume order; the report ends all of the start's attachments.
+  // FILE_MARKED_USED is reported as REASON_FILE_MARKED_USED.
   //
   // Taking the disk out after a failed mount is part of the same mount, inside
   // the node. In every case where the disk may still be in, the answer is
@@ -1359,6 +1360,13 @@ message AttachSandboxVolumeResponse {
     REASON_LOST_HERE = 21;
     // The owner given is not the guest's. No node answers it yet.
     REASON_OWNER_DIFFERS = 22;
+    // VOLUME_WRITE_START_GO_ON only: the node's write file was last written by
+    // an attachment that the request does not name. Nothing changed.
+    REASON_NOT_THE_LAST_WRITER = 23;
+    // VOLUME_WRITE_START_NEW or BACK_TO_SAVE: the node's write file may have
+    // been given to a VM, or the node cannot tell, so it is not replaced.
+    // Answered with taken_out = true. Nothing changed.
+    REASON_FILE_MARKED_USED = 24;
   }
 
   // What is wrong with a layer, with REASON_LAYER_UNAVAILABLE.

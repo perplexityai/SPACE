@@ -83,6 +83,7 @@ fn attach_request(operation_id: &str, volume_id: &str, slot: u32) -> AttachVolum
             access: VolumeAccess::Write.into(),
             subpath: None,
         }],
+        ..Default::default()
     }
 }
 
@@ -265,6 +266,28 @@ async fn each_refusal_takes_no_step_and_changes_no_slot() {
         ..good
     };
     assert_eq!(attach(&svc, accepted).await.outcome(), A::Attached);
+}
+
+#[tokio::test]
+async fn an_attach_that_sets_an_unread_field_is_refused_by_name() {
+    let (_dir, svc, state) = worker().await;
+    let mut new_file = attach_request("op-1", VOLUME_1, 0);
+    new_file.write_start = 1;
+    let mut go_on = attach_request("op-2", VOLUME_1, 0);
+    go_on.go_on_from_attachment_id = vec!["55555555-0000-4000-8000-000000000002".into()];
+    for (request, field) in [
+        (new_file, "write_start"),
+        (go_on, "go_on_from_attachment_id"),
+    ] {
+        let refused = svc.attach_volume(Request::new(request)).await;
+        let refused = refused.unwrap_err();
+        assert_eq!(refused.code(), tonic::Code::Unimplemented);
+        assert_eq!(
+            refused.message(),
+            format!("AttachVolume.{field} is not read yet")
+        );
+    }
+    assert_eq!(state.volume_slots("sbx-a").await, vec![]);
 }
 
 #[tokio::test]

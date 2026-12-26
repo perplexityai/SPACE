@@ -42,6 +42,7 @@ fn attach_request() -> AttachVolumeRequest {
             access: VolumeAccess::Write.into(),
             subpath: None,
         }],
+        ..Default::default()
     }
 }
 

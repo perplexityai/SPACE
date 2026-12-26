@@ -1054,6 +1054,11 @@ impl WorkerApi for WorkerApiService {
             .get_ref()
             .validate()
             .map_err(|refused| Status::invalid_argument(refused.to_string()))?;
+        if let Some(field) = request.get_ref().unread_field() {
+            return Err(Status::unimplemented(format!(
+                "AttachVolume.{field} is not read yet"
+            )));
+        }
         Ok(Response::new(crate::proto::AttachVolumeResponse {
             outcome: crate::proto::attach_volume_response::Outcome::LiveAttachUnsupported.into(),
             cleanup: None,

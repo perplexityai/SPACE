@@ -41,7 +41,24 @@ async fn volume_calls_answer_unsupported_and_prove_nothing() {
             access: crate::proto::VolumeAccess::Write.into(),
             subpath: None,
         }],
+        ..Default::default()
     };
+    let mut new_file = named.clone();
+    new_file.write_start = 1;
+    let mut go_on = named.clone();
+    go_on.go_on_from_attachment_id = vec!["55555555-0000-4000-8000-000000000002".into()];
+    for (unread, field) in [
+        (new_file, "write_start"),
+        (go_on, "go_on_from_attachment_id"),
+    ] {
+        let refused = worker.attach_volume(Request::new(unread)).await;
+        let refused = refused.unwrap_err();
+        assert_eq!(refused.code(), tonic::Code::Unimplemented);
+        assert_eq!(
+            refused.message(),
+            format!("AttachVolume.{field} is not read yet")
+        );
+    }
     let mut trailing_slash = named.clone();
     trailing_slash.mounts[0].path = "/data/".into();
     for malformed in [Default::default(), trailing_slash] {
