@@ -1628,3 +1628,22 @@ async fn a_tree_that_is_mounted_at_its_volume_directory_is_left() {
     assert_eq!(after, before);
     assert_eq!(done, report(&[], &kept, 0));
 }
+
+#[tokio::test]
+async fn a_deleted_record_of_another_volume_takes_no_tree() {
+    let rig = Rig::new();
+    let (spec, other) = (stale(&rig, 1), stale(&rig, 2));
+    let directory = rig.config.directory_of(spec.id);
+    let theirs = rig.config.directory_of(other.id);
+    let dir = RecordDir::open(&theirs).unwrap();
+    let record = dir.read_of_any_boot().unwrap().unwrap();
+    dir.mark_deleted(&record.identity()).unwrap();
+    std::fs::copy(theirs.join(RECORD_FILE), directory.join(RECORD_FILE)).unwrap();
+    let before = under(directory.clone());
+    let (supervisor, _) = rig.opened().await;
+    let done = started(&supervisor).await;
+    assert_eq!(under(directory), before);
+    assert_eq!(done.kept.len(), 1, "{done:?}");
+    assert_eq!(done.kept[0].reason, KeptReason::OtherVolume);
+    assert_eq!(done.removed, [other.id]);
+}
