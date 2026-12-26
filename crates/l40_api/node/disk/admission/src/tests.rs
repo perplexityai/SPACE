@@ -64,6 +64,8 @@ fn scheduling_effect_is_the_single_admission_policy_mapping() {
         effective_available_bytes: 0,
         pending_reservation_bytes: 0,
         volume_unwritten_bytes: 0,
+        unreadable_volume_bytes: 0,
+        unreadable_volumes_only: false,
         unreadable_volume_entries: 0,
         volumes_unknown: false,
         listed_available_bytes: None,
@@ -1591,5 +1593,223 @@ fn a_volume_seen_by_a_listing_cut_short_keeps_the_reading_beside_it() {
         let decision = monitor.evaluate_cached(config(), 64 * GIB);
         assert_eq!(decision.volume_unwritten_bytes, 0, "{case}");
         assert_eq!(admitted(&decision), [false, true, false], "{case}");
+    }
+}
+
+mod bad_entry_and_start {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc;
+
+    const SIZES: [(u64, u64); 6] = [
+        (80, 200),
+        (250, 1024),
+        (500, 1024),
+        (565, 1024),
+        (900, 1900),
+        (1500, 1900),
+    ];
+
+    fn started_over(root: &Path, free: u64, total: u64) -> CacheDiskAdmissionDecision {
+        let monitor = Arc::new(monitor_over(root));
+        monitor
+            .refresh_first_with(
+                Duration::from_secs(10),
+                volumes::list_volume_files,
+                move || Ok(measurement(free * GIB, total * GIB)),
+            )
+            .unwrap();
+        monitor.evaluate_cached(CacheDiskAdmissionConfig::default(), 0)
+    }
+
+    /// One bad entry, no volume. Every size that main admits must admit here.
+    fn no_size_is_refused(kind: &str, root: &Path) {
+        let mut refused = Vec::new();
+        for (free, total) in SIZES {
+            let here = started_over(root, free, total);
+            let main = evaluate_cache_disk_measurement(
+                CacheDiskAdmissionConfig::default(),
+                measurement(free * GIB, total * GIB),
+                0,
+            );
+            let new =
+                |d: &CacheDiskAdmissionDecision| d.admits(CacheDiskAllocationClass::NewSandbox);
+            if new(&main) && !new(&here) {
+                refused.push((free, total));
+            }
+        }
+        assert!(
+            refused.is_empty(),
+            "{kind}: new sandboxes refused at (free, total) GiB {refused:?}"
+        );
+    }
+
+    #[test]
+    fn a_broken_link_and_no_volume_refuses_no_new_sandbox() {
+        let root = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink("/nowhere/at/all", root.path().join("gone")).unwrap();
+        no_size_is_refused("broken-link", root.path());
+    }
+
+    #[test]
+    fn a_link_to_an_empty_folder_and_no_volume_refuses_no_new_sandbox() {
+        let root = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(elsewhere.path(), root.path().join("link")).unwrap();
+        no_size_is_refused("link-to-empty", root.path());
+    }
+
+    #[test]
+    fn a_folder_named_disk_img_and_no_volume_refuses_no_new_sandbox() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("x").join("disk.img")).unwrap();
+        no_size_is_refused("disk.img-is-folder", root.path());
+    }
+
+    #[test]
+    fn control_no_entry_a_plain_file_and_an_empty_folder_refuse_nothing() {
+        let root = tempfile::tempdir().unwrap();
+        no_size_is_refused("empty-root", root.path());
+        std::fs::write(root.path().join("stray"), b"x").unwrap();
+        std::fs::create_dir(root.path().join("empty")).unwrap();
+        no_size_is_refused("plain-stray", root.path());
+        no_size_is_refused("absent-root", &root.path().join("absent"));
+    }
+
+    /// The start with no volume, where call number `hangs_at` of the disk look
+    /// never comes back. Answers whether the start ended in 10 s, and the looks.
+    fn start_with_a_hung_look(hangs_at: usize) -> (bool, usize) {
+        let root = tempfile::tempdir().unwrap();
+        let monitor = Arc::new(monitor_over(root.path()));
+        let looks = Arc::new(AtomicUsize::new(0));
+        let (free, held) = mpsc::channel::<()>();
+        let held = Arc::new(Mutex::new(held));
+        let (ended, has_ended) = mpsc::channel();
+        let counted = Arc::clone(&looks);
+        let start = std::thread::spawn(move || {
+            let result = monitor.refresh_first_with(
+                Duration::from_secs(2),
+                volumes::list_volume_files,
+                move || {
+                    if counted.fetch_add(1, Ordering::SeqCst) + 1 == hangs_at {
+                        let _ = held.lock().unwrap().recv();
+                    }
+                    Ok(measurement(500 * GIB, 1024 * GIB))
+                },
+            );
+            let _ = ended.send(result.is_ok());
+        });
+        let done = has_ended.recv_timeout(Duration::from_secs(10)).is_ok();
+        let seen = looks.load(Ordering::SeqCst);
+        drop(free);
+        start.join().unwrap();
+        (done, seen)
+    }
+
+    #[test]
+    fn control_a_start_with_no_hung_look_ends() {
+        assert!(start_with_a_hung_look(99).0);
+    }
+
+    #[test]
+    fn a_start_with_no_volume_ends_when_a_second_look_hangs() {
+        let (ended, looks) = start_with_a_hung_look(2);
+        assert!(ended, "the start waits for a second look ({looks} looks)");
+    }
+
+    #[test]
+    fn control_an_attach_is_still_refused_beside_a_bad_entry() {
+        let root = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink("/nowhere/at/all", root.path().join("gone")).unwrap();
+        for (free, total) in &SIZES[..3] {
+            let decision = started_over(root.path(), *free, *total);
+            assert!(
+                !decision.admits(CacheDiskAllocationClass::VolumeAttach),
+                "{free} of {total}"
+            );
+            assert_eq!(decision.unreadable_volume_entries, 1);
+        }
+    }
+
+    #[test]
+    fn a_bad_entry_beside_a_volume_adds_nothing_to_what_a_new_sandbox_is_charged() {
+        let root = tempfile::tempdir().unwrap();
+        sparse_volume(root.path(), "a", 400 * GIB);
+        std::os::unix::fs::symlink("/nowhere/at/all", root.path().join("gone")).unwrap();
+
+        let roomy = started_over(root.path(), 500, 1024);
+        assert_eq!(admitted(&roomy), [true, true, false]);
+        // The volume that can be read is still charged.
+        let tight = started_over(root.path(), 440, 1024);
+        assert_eq!(admitted(&tight), [false, true, false]);
+    }
+
+    #[test]
+    fn a_bad_entry_holds_a_new_sandbox_to_no_older_free_space_reading() {
+        let root = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink("/nowhere/at/all", root.path().join("gone")).unwrap();
+        let monitor = monitor_over(root.path());
+        list_with_free(&monitor, measurement(10 * GIB, 1024 * GIB));
+
+        let freed = refresh(
+            &monitor,
+            CacheDiskRefreshKind::Periodic,
+            measurement(500 * GIB, 1024 * GIB),
+        );
+        assert!(freed.admits(CacheDiskAllocationClass::NewSandbox));
+    }
+
+    #[test]
+    fn a_start_ends_when_the_listing_and_then_the_look_hang() {
+        let root = tempfile::tempdir().unwrap();
+        let monitor = Arc::new(monitor_over(root.path()));
+        let (finish, may_finish) = mpsc::channel::<()>();
+        let (free, held) = mpsc::channel::<()>();
+        let held = Arc::new(Mutex::new(held));
+        let (ended, has_ended) = mpsc::channel();
+        let first = Arc::clone(&monitor);
+        let start = std::thread::spawn(move || {
+            let result = first.refresh_first_with(
+                Duration::from_millis(100),
+                move |_, previous| {
+                    let _ = may_finish.recv();
+                    previous.clone()
+                },
+                move || {
+                    let _ = held.lock().unwrap().recv();
+                    Ok(small_disk())
+                },
+            );
+            let _ = ended.send(result.is_ok());
+        });
+        let result = has_ended.recv_timeout(Duration::from_secs(10));
+        let state = monitor.evaluate_cached(config(), 0).state;
+        drop(finish);
+        drop(free);
+        start.join().unwrap();
+        assert_eq!(result, Ok(false), "the start waits for the look");
+        assert_eq!(state, CacheDiskAdmissionState::Unavailable);
+    }
+
+    #[test]
+    fn a_look_slower_than_the_wait_is_the_only_one_after_a_listing_in_time() {
+        let root = tempfile::tempdir().unwrap();
+        let monitor = Arc::new(monitor_over(root.path()));
+        let looks = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&looks);
+        monitor
+            .refresh_first_with(
+                Duration::from_millis(200),
+                volumes::list_volume_files,
+                move || {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(600));
+                    Ok(small_disk())
+                },
+            )
+            .unwrap();
+        assert_eq!(looks.load(Ordering::SeqCst), 1);
+        let decision = monitor.evaluate_cached(config(), 0);
+        assert_eq!(decision.state, CacheDiskAdmissionState::Ready);
     }
 }

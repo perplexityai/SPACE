@@ -16,6 +16,8 @@ fn warning_refuses_only_a_new_sandbox_rootfs() {
         effective_available_bytes: u64::MAX,
         pending_reservation_bytes: 0,
         volume_unwritten_bytes: 0,
+        unreadable_volume_bytes: 0,
+        unreadable_volumes_only: false,
         unreadable_volume_entries: 0,
         volumes_unknown: false,
         listed_available_bytes: None,
@@ -581,4 +583,47 @@ async fn a_listing_asked_for_before_a_hold_does_not_release_it() {
     finish.send(()).unwrap();
     earlier.await.unwrap();
     assert_eq!(held(&admission), 7 * GIB);
+}
+
+mod bad_entry {
+    use super::*;
+
+    /// The call that a sandbox start makes, on a node with no volume and one
+    /// bad entry in the volume folder: 500 GiB free of 1024 GiB.
+    async fn a_new_sandbox_is_admitted(kind: &str, root: &Path) {
+        let admission = node_over(root);
+        list(&admission).await;
+        let new = outcome(admission.reserve(DiskAllocationOperation::PrepareSandbox, None));
+        let status = admission.cache_disk_status();
+        assert_eq!(
+            new, "admitted",
+            "{kind}; the node says {}",
+            status.admission_reason
+        );
+    }
+
+    #[tokio::test]
+    async fn mgr_a_broken_link_refuses_no_new_sandbox() {
+        let root = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink("/nowhere/at/all", root.path().join("gone")).unwrap();
+        a_new_sandbox_is_admitted("broken-link", root.path()).await;
+    }
+
+    #[tokio::test]
+    async fn control_mgr_an_empty_folder_refuses_no_new_sandbox() {
+        let root = tempfile::tempdir().unwrap();
+        a_new_sandbox_is_admitted("empty-root", root.path()).await;
+    }
+
+    #[tokio::test]
+    async fn control_mgr_an_attach_is_still_refused_beside_a_bad_entry() {
+        let root = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink("/nowhere/at/all", root.path().join("gone")).unwrap();
+        let admission = node_over(root.path());
+        list(&admission).await;
+        assert_eq!(
+            outcome(admission.reserve_volume_attach(GIB)),
+            "volume_does_not_fit"
+        );
+    }
 }

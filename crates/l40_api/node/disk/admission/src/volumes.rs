@@ -14,8 +14,9 @@ use std::path::Path;
 use pplx_space_drive_backend::file::DISK_FILE_NAME;
 use pplx_space_public_api::limits::MAX_VOLUME_MIB;
 
-/// Counted for a volume whose file cannot be read: the largest size a volume
-/// can be created with, so that an unknown is never counted as nothing.
+/// Counted against a volume attach for a volume whose file cannot be read: the
+/// largest size a volume can be created with, so that an attach never takes an
+/// unknown for nothing.
 const UNREADABLE_VOLUME_BYTES: u64 = MAX_VOLUME_MIB * 1024 * 1024;
 
 /// Counted for a layered volume that cannot be read: the bound of the largest
@@ -50,6 +51,9 @@ pub enum VolumeEntry {
 pub(crate) struct VolumeFiles {
     /// Bytes not yet written, summed over the volumes of the root.
     pub(crate) unwritten_bytes: u64,
+    /// The part of `unwritten_bytes` counted for entries that cannot be read.
+    /// A new sandbox is not judged with it.
+    pub(crate) unreadable_bytes: u64,
     /// Entries that could not be read and count the largest amount, and one
     /// for a root that could not be listed.
     pub(crate) unreadable_entries: u64,
@@ -57,8 +61,8 @@ pub(crate) struct VolumeFiles {
     pub(crate) unlisted: bool,
     /// The volumes this listing counted. None when it did not reach the end.
     pub(crate) counted: BTreeSet<OsString>,
-    /// A listing cut short saw a volume, itself or before. It names none, so
-    /// nothing is released for it.
+    /// This listing, or one cut short, saw a volume it could read. A cut one
+    /// names none, so nothing is released for it.
     pub(crate) saw_volume: bool,
 }
 
@@ -172,19 +176,31 @@ fn invalid(what: &'static str) -> io::Error {
 fn list_root(
     root: &Path,
     previous: &VolumeFiles,
-    unreadable_bytes: u64,
+    unreadable_charge: u64,
     unwritten_of: fn(&Path) -> io::Result<u64>,
 ) -> VolumeFiles {
-    let unlisted = |listed: VolumeFiles| VolumeFiles {
-        unwritten_bytes: previous.unwritten_bytes.max(listed.unwritten_bytes),
-        unreadable_entries: previous
-            .unreadable_entries
-            .max(listed.unreadable_entries.saturating_add(1)),
-        unlisted: true,
-        counted: BTreeSet::new(),
-        saw_volume: previous.saw_volume
-            || !previous.counted.is_empty()
-            || !listed.counted.is_empty(),
+    let readable =
+        |files: &VolumeFiles| files.unwritten_bytes.saturating_sub(files.unreadable_bytes);
+    let unlisted = |listed: VolumeFiles| {
+        let unwritten_bytes = previous.unwritten_bytes.max(listed.unwritten_bytes);
+        VolumeFiles {
+            unwritten_bytes,
+            unreadable_bytes: unwritten_bytes
+                .saturating_sub(readable(previous).max(readable(&listed))),
+            unreadable_entries: previous
+                .unreadable_entries
+                .max(listed.unreadable_entries.saturating_add(1)),
+            unlisted: true,
+            counted: BTreeSet::new(),
+            // Counted beyond the unreadable ones: a volume that could be read.
+            // One of those entries stands for an unlisted root, not a volume.
+            saw_volume: previous.saw_volume
+                || previous.counted.len() as u64
+                    > previous
+                        .unreadable_entries
+                        .saturating_sub(u64::from(previous.unlisted))
+                || listed.saw_volume,
+        }
     };
     let entries = match fs::read_dir(root) {
         Ok(entries) => entries,
@@ -206,6 +222,7 @@ fn list_root(
         let unwritten = match entry_unwritten(&entry, unwritten_of) {
             Ok(bytes) => {
                 listed.counted.insert(entry.file_name());
+                listed.saw_volume = true;
                 Some(bytes)
             }
             // Nothing to count yet, or an entry of the root that is no directory.
@@ -216,18 +233,19 @@ fn list_root(
             }
             Err(error) => {
                 // Debug form: others may choose the name.
-                tracing::warn!(volume = ?entry.file_name(), %error, "cannot read a volume");
+                tracing::warn!(volume = ?entry.file_name(), %error, "cannot read a volume; its largest size counts against volume attaches");
                 None
             }
         };
         if unwritten.is_none() {
-            // Charged the largest amount, so it is counted.
+            // An attach is charged the largest amount, so it is counted.
             listed.counted.insert(entry.file_name());
             listed.unreadable_entries = listed.unreadable_entries.saturating_add(1);
+            listed.unreadable_bytes = listed.unreadable_bytes.saturating_add(unreadable_charge);
         }
         listed.unwritten_bytes = listed
             .unwritten_bytes
-            .saturating_add(unwritten.unwrap_or(unreadable_bytes));
+            .saturating_add(unwritten.unwrap_or(unreadable_charge));
     }
     listed
 }
