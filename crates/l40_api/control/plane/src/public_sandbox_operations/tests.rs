@@ -2821,19 +2821,28 @@ async fn external_lifecycle_executor_stamps_stop_and_activation_while_internal_c
 }
 
 #[derive(Clone, Copy)]
-enum Unwritable {
+enum AfterTheAck {
     /// Every read of a whole sandbox fails: it reads the owner too.
     SandboxReads,
     /// Every write of the sandbox's route fails.
     Route,
+    /// The row reads fine and says the sandbox is stopped.
+    RowStopped,
+    /// The row reads fine and says the sandbox is started.
+    RowStarted,
+    /// The row is gone.
+    RowGone,
 }
 
-impl Unwritable {
+impl AfterTheAck {
     fn statements(self) -> Vec<&'static str> {
         match self {
             Self::SandboxReads => {
                 vec![sql!("ALTER TABLE users RENAME TO users_unreadable")]
             }
+            Self::RowStopped => vec![sql!("UPDATE sandboxes SET lifecycle = 'stopped'")],
+            Self::RowStarted => vec![sql!("UPDATE sandboxes SET lifecycle = 'started'")],
+            Self::RowGone => vec![sql!("DELETE FROM sandboxes")],
             Self::Route => vec![
                 sql!(
                     "CREATE FUNCTION refuse_route() RETURNS trigger LANGUAGE plpgsql
@@ -2852,17 +2861,21 @@ impl Unwritable {
 /// A rollback the node has acknowledged is done. If the sandbox cannot be read
 /// back, a failed operation would have it rolled back a second time. A route that
 /// cannot be written is different: nothing else repairs it, so the rollback is
-/// not done and is asked for again. The state told is the one asked for: a
-/// later read of the sandbox answers from its row, so a delete in between shows
-/// there.
+/// not done and is asked for again. A row that can be read says the state, even
+/// when it is not the one asked for; a row that is gone says deleted. Only when
+/// the read fails is the state the one asked for.
 #[rstest::rstest]
-#[case::left_stopped(false, Unwritable::SandboxReads, Some("stopped"))]
-#[case::restarted(true, Unwritable::SandboxReads, Some("running"))]
-#[case::route_not_written(true, Unwritable::Route, None)]
+#[case::left_stopped(false, AfterTheAck::SandboxReads, Some("stopped"))]
+#[case::restarted(true, AfterTheAck::SandboxReads, Some("running"))]
+#[case::route_not_written(true, AfterTheAck::Route, None)]
+#[case::row_stopped_meanwhile(true, AfterTheAck::RowStopped, Some("stopped"))]
+#[case::row_started_meanwhile(false, AfterTheAck::RowStarted, Some("running"))]
+#[case::row_gone_meanwhile(false, AfterTheAck::RowGone, Some("deleted"))]
+#[case::row_gone_while_restarting(true, AfterTheAck::RowGone, None)]
 #[tokio::test]
-async fn an_acknowledged_rollback_succeeds_when_the_sandbox_cannot_be_read_back(
+async fn an_acknowledged_rollback_succeeds_with_the_rows_state_or_else_the_asked_one(
     #[case] auto_restart: bool,
-    #[case] broken: Unwritable,
+    #[case] broken: AfterTheAck,
     #[case] state: Option<&str>,
 ) -> TestResult {
     use pplx_space_node_api_sim::scripted_worker::{
@@ -2902,7 +2915,7 @@ async fn an_acknowledged_rollback_succeeds_when_the_sandbox_cannot_be_read_back(
         ScriptedReply::message(&RollbackResponse {
             sandbox_id: sandbox_id.to_string(),
             rolled_back_to: "before".to_owned(),
-            route_identity: matches!(broken, Unwritable::Route).then(|| route(10)),
+            route_identity: matches!(broken, AfterTheAck::Route).then(|| route(10)),
         }),
     )]);
     let pool = db.pool.clone();
@@ -2965,7 +2978,7 @@ async fn an_acknowledged_rollback_succeeds_when_the_sandbox_cannot_be_read_back(
         },
     )
     .await?;
-    if matches!(broken, Unwritable::Route) {
+    if matches!(broken, AfterTheAck::Route) {
         // A restart reserves its route from the one the sandbox has now.
         sqlx::query(sql!(
             "INSERT INTO sandbox_direct_route_identities (
@@ -3004,6 +3017,21 @@ async fn an_acknowledged_rollback_succeeds_when_the_sandbox_cannot_be_read_back(
     assert_eq!(worker.received("WorkerApi/RollbackSandbox").len(), 1);
     let Some(state) = state else {
         assert_eq!(result.state, OperationState::Queued, "{result:?}");
+        if matches!(broken, AfterTheAck::RowGone) {
+            // The route write finds no row. Asked again, there is no sandbox.
+            assert_eq!(result.retry_after, Some(std::time::Duration::from_secs(5)));
+            assert!(
+                result
+                    .progress_message
+                    .contains("not assigned to an active worker node"),
+                "{result:?}"
+            );
+            let again = executor.execute(&operation).await;
+            assert_eq!(again.state, OperationState::Failed, "{again:?}");
+            assert_eq!(again.progress_message, "sandbox not found", "{again:?}");
+            assert_eq!(worker.received("WorkerApi/RollbackSandbox").len(), 1);
+            return Ok(());
+        }
         // Once the route can be written again, asking again ends it.
         sqlx::query(sql!(
             "DROP TRIGGER refuse_route ON sandbox_direct_route_identities"
