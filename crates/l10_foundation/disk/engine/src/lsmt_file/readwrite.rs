@@ -548,6 +548,10 @@ async fn undo_header(file: &Arc<dyn VirtualFile>, name: &str) -> Result<HeaderTr
 /// The wait and the mark are in this process only. Copies of an upper have the same uuid,
 /// so a copy waits and shares the mark.
 ///
+/// The wait for the files covers blocking write calls. It does not cover writes submitted
+/// through an io_uring ring, nor work still under way in the kernel when the file under the
+/// upper is on a network or ublk device.
+///
 /// A block at the end of the data file is taken for its trailer only when it holds the uuid
 /// of the data file header. This rests on two conditions: the uuid of a write file is never
 /// nil, and it is never handed to the guest.

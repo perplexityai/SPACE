@@ -296,7 +296,8 @@ impl LocalFile {
     /// nothing. `path` is only what errors and [`Self::path`] give. Direct I/O, with its
     /// alignment rules, is on where the descriptor has the `O_DIRECT` flag; on a platform
     /// without that open flag the file is buffered. A descriptor with `O_APPEND` is
-    /// refused.
+    /// refused, and so is one with direct I/O on a file that needs more than 512 bytes of
+    /// alignment, as [`LocalFileBuilder::open`] refuses it.
     ///
     /// The flags are read once, in this call: no other holder of the descriptor, or of a
     /// copy of it, may change them after the file is handed over. `O_APPEND` set later
@@ -316,6 +317,9 @@ impl LocalFile {
         );
         let direct_io = sys::direct_io_open_flag().is_some_and(|flag| flags & flag != 0);
         let writable = flags & libc::O_ACCMODE != libc::O_RDONLY;
+        if direct_io {
+            check_direct_io_alignment(&path, sys::direct_io_alignment(&file))?;
+        }
         Ok(Self::holding(path, file, direct_io, writable))
     }
 
