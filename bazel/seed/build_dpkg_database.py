@@ -101,6 +101,8 @@ def _read_deb(path: Path) -> tuple[bytes, bytes]:
             raise ValueError(f"invalid ar header: {path}")
         name = header[:16].decode("ascii").rstrip().removesuffix("/")
         size = int(header[48:58])
+        if size < 0:
+            raise ValueError(f"invalid ar member size: {path}")
         offset += _AR_HEADER_SIZE
         if offset + size > len(content):
             raise ValueError(f"truncated ar member {name}: {path}")

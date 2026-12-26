@@ -181,11 +181,14 @@ class BuildDpkgDatabaseTest(unittest.TestCase):
     def test_rejects_malformed_packages(self) -> None:
         control, data = _tar({"./control": SYSTEMD_CONTROL}), _tar({"./a": b"x"})
         valid = _ar({"control.tar.gz": control, "data.tar.gz": data})
+        version = _ar({"debian-binary": b"2.0\n"})
         for content, message in (
             (data, "not a Debian package"),
             (_ar({"control.tar.gz": control}), "expected a control and a data archive"),
             (_ar({"control.tar.gz": control, "control.tar.xz": control}), "duplicate control"),
             (valid[: -len(data) // 2], "truncated ar member"),
+            # Without the check, this never ends: the next header is the same one again.
+            (version[:56] + b"-60".ljust(10) + version[66:], "invalid ar member size"),
         ):
             deb = self.tmp / "malformed.deb"
             deb.write_bytes(content)
