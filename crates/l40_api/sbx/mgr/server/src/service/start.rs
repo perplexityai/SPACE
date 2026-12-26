@@ -21,7 +21,7 @@ use super::create_support::{
     checkpoint_start_response_for_existing_started_sandbox, emit_runtime_activated_event,
     guest_console_logs_enabled, resolve_template_paths_for_start,
     stage_base_snapshot_runtime_metadata, template_runtime_defaults_for_sandbox_start,
-    template_source_for_sandbox_prepare, write_warm_start_restaged,
+    template_source_for_sandbox_prepare_in, write_warm_start_restaged,
 };
 use super::network_runtime::{
     launch_net_gateway_via_node, net_gateway_launch_config, register_net_gateway_launch,
@@ -2160,10 +2160,11 @@ impl SandboxManagerService {
             "fresh.template_prepare_source",
             START_TEMPLATE_RESOLUTION_TIMEOUT,
             &sandbox.id,
-            template_source_for_sandbox_prepare(
+            template_source_for_sandbox_prepare_in(
                 &self.node_manager,
                 self.template_resolver.as_ref(),
                 &sandbox,
+                self.kept_disk_root(),
             ),
         )
         .await?;
@@ -2477,23 +2478,10 @@ impl SandboxManagerService {
         // metadata all take this value, so the drives the VM boots with, the
         // files the node creates for them and the count a snapshot records
         // are the same.
-        let recorded_empty_disk_slots =
-            super::tail_support::recorded_empty_disk_slots(self.cache_root(), id).unwrap_or_else(
-                |error| {
-                    // The start writes this record anew, as it did before the
-                    // count existed, so a record it cannot read does not stop it.
-                    tracing::warn!(
-                        sandbox_id = %id,
-                        %error,
-                        "cannot read the recorded empty disk slots; taking the node's setting"
-                    );
-                    Default::default()
-                },
-            );
         let empty_disk_slots = self.config.cold_boot_empty_disk_slots(
             prepare_source.execution.runtime().kind,
             &owner_kind,
-            recorded_empty_disk_slots,
+            prepare_source.empty_disk_slots,
         );
         // Also kept in the database, for a capture that finds the record lost.
         self.record_launched_slots(id, empty_disk_slots)

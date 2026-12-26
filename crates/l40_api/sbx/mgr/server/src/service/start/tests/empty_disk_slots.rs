@@ -200,6 +200,7 @@ fn fixture(setting: EmptyDiskSlots) -> Fixture {
         },
     );
     service.config.empty_disk_slots = setting;
+    service.kept_disks_in_cache_root = true;
     Fixture {
         service,
         id,
@@ -210,8 +211,15 @@ fn fixture(setting: EmptyDiskSlots) -> Fixture {
     }
 }
 
-/// Writes the record of a boot of the fixture's sandbox with `slots`.
+/// The disk the sandbox's last boot left on the node.
+fn keep_a_disk(fixture: &Fixture) {
+    std::fs::write(fixture.sandbox_dir.join("instance/rootfs.ext4"), b"disk").unwrap();
+}
+
+/// Writes the record and the disk of a boot of the fixture's sandbox with
+/// `slots`.
 fn record_a_boot_with(fixture: &Fixture, slots: EmptyDiskSlots) {
+    keep_a_disk(fixture);
     let row = crate::db::get_sandbox(&fixture.service.db.lock().unwrap(), &fixture.id)
         .unwrap()
         .unwrap();
@@ -360,5 +368,30 @@ async fn a_start_refused_on_a_draining_node_goes_on_after_the_cancel() {
     let error = cold_start(&fixture).await;
 
     assert_eq!(booted_slots(&fixture, &error), 2, "{error:?}");
+    shut_down(fixture).await;
+}
+
+/// At a setting of zero a cold start reads the sandbox's record only as part
+/// of reading the disk it keeps, and not at all without one.
+#[rstest::rstest]
+#[case::no_disk(false, 0)]
+#[case::a_kept_disk(true, 1)]
+#[tokio::test]
+async fn at_no_slots_a_cold_start_reads_the_record_only_with_a_kept_disk(
+    #[case] kept: bool,
+    #[case] reads: usize,
+) {
+    use crate::service::tail_support::METADATA_READS;
+    let fixture = fixture(EmptyDiskSlots::default());
+    record_a_boot_with(&fixture, EmptyDiskSlots::default());
+    if !kept {
+        std::fs::remove_file(fixture.sandbox_dir.join("instance/rootfs.ext4")).unwrap();
+    }
+    let before = METADATA_READS.get();
+
+    let error = cold_start(&fixture).await;
+
+    assert_eq!(METADATA_READS.get() - before, reads, "{error:?}");
+    assert_eq!(booted_slots(&fixture, &error), 0);
     shut_down(fixture).await;
 }

@@ -362,6 +362,9 @@ pub struct SandboxManagerService {
     cleanup_run_dir: Option<PathBuf>,
     #[cfg(test)]
     create_cache_dir: Option<PathBuf>,
+    /// Set by a test whose fresh start reads its kept disk in `create_cache_dir`.
+    #[cfg(test)]
+    kept_disks_in_cache_root: bool,
     /// See [`SandboxManagerServiceOptions::pause_reconciliation_backoff`].
     #[cfg(test)]
     pause_reconciliation_backoff: Option<Duration>,
@@ -1082,6 +1085,17 @@ pub enum RefundInterruptedSnapshotUploadAttemptsError {
 }
 
 impl SandboxManagerService {
+    /// Where a fresh start looks for a kept disk: the cache root. A test's own
+    /// root stands in only where the test asks, as later VM work has its own
+    /// fixtures.
+    fn kept_disk_root(&self) -> &Path {
+        #[cfg(test)]
+        if !self.kept_disks_in_cache_root {
+            return Path::new(CACHE_DIR);
+        }
+        self.cache_root()
+    }
+
     /// The sandbox cache root: [`CACHE_DIR`], or a test's own root.
     pub(super) fn cache_root(&self) -> &Path {
         #[cfg(test)]
@@ -2017,6 +2031,8 @@ impl SandboxManagerService {
             cleanup_run_dir: options.cleanup_run_dir,
             #[cfg(test)]
             create_cache_dir: options.create_cache_dir,
+            #[cfg(test)]
+            kept_disks_in_cache_root: false,
             #[cfg(test)]
             pause_reconciliation_backoff: options.pause_reconciliation_backoff,
             drain_state,

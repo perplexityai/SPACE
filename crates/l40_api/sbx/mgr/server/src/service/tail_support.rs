@@ -38,11 +38,19 @@ pub(super) fn host_architecture() -> Result<pplx_space_cpu_arch::Arch, RuntimeAr
         })
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How often this thread has read a sandbox's `metadata.json`.
+    pub(super) static METADATA_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn sandbox_artifact_metadata_in(
     cache_dir: &std::path::Path,
     sandbox_id: &str,
 ) -> Result<Option<pplx_space_artifact_model::SandboxArtifactMetadata>, RuntimeArtifactReadError> {
     let path = cache_dir.join(sandbox_id).join("metadata.json");
+    #[cfg(test)]
+    METADATA_READS.with(|reads| reads.set(reads.get() + 1));
     match std::fs::read(&path) {
         Ok(bytes) => serde_json::from_slice(&bytes)
             .map(Some)
@@ -55,6 +63,7 @@ fn sandbox_artifact_metadata_in(
 /// The empty disk slots the sandbox's last boot or restore recorded on this
 /// node: none when it has no `metadata.json` here. A record that cannot be
 /// read is an error for the caller to decide, not a count of zero.
+#[cfg(test)]
 pub(super) fn recorded_empty_disk_slots(
     cache_dir: &std::path::Path,
     sandbox_id: &str,
@@ -180,9 +189,27 @@ pub(super) fn sandbox_execution_metadata_in(
     cache_dir: &std::path::Path,
     sandbox_id: &str,
 ) -> Result<pplx_space_execution_spec::ExecutionMetadata, RuntimeArtifactReadError> {
+    sandbox_disk_record_in(cache_dir, sandbox_id).map(|(execution, _)| execution)
+}
+
+/// One read of the record beside a sandbox's disk: the execution that
+/// prepared it, and its empty disk slots.
+pub(super) fn sandbox_disk_record_in(
+    cache_dir: &std::path::Path,
+    sandbox_id: &str,
+) -> Result<
+    (
+        pplx_space_execution_spec::ExecutionMetadata,
+        pplx_space_execution_spec::EmptyDiskSlots,
+    ),
+    RuntimeArtifactReadError,
+> {
     match sandbox_artifact_metadata_in(cache_dir, sandbox_id)? {
-        Some(metadata) => Ok(metadata.execution),
-        None => initial_firecracker_execution_metadata(),
+        Some(metadata) => Ok((metadata.execution, metadata.empty_disk_slots)),
+        None => Ok((
+            initial_firecracker_execution_metadata()?,
+            Default::default(),
+        )),
     }
 }
 
