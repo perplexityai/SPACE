@@ -3,3 +3,5 @@
 //! write.
 
 pub mod contained_copy;
+#[cfg(target_os = "linux")]
+pub mod same_mount;

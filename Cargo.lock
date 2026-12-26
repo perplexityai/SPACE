@@ -8712,6 +8712,7 @@ version = "0.8.3"
 dependencies = [
  "libc",
  "nix 0.31.3",
+ "pplx-space-procfs",
  "pplx-space-reflink",
  "rustix",
  "tempfile",
