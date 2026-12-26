@@ -368,7 +368,9 @@ async fn a_renewal_that_errors_stops_the_work_and_leaves_the_claim() -> TestDbRe
         &unreachable,
         &claim_token,
         &operation,
-        DEFAULT_CLAIM_STALE_AFTER,
+        // A failed renewal is asked again while the claim's time lasts, so a
+        // short claim keeps the test short.
+        Duration::from_secs(6),
         RenewalsByHand(due),
         work,
     )
