@@ -178,7 +178,8 @@ impl RecordDir {
     }
 
     fn refuse_marked(&self) -> Result<(), RecordError> {
-        if self.flush_marked()? {
+        let in_doubt = || Ok::<_, RecordError>(self.load()?.is_some_and(|r| r.writes_in_doubt));
+        if self.flush_marked()? || in_doubt()? {
             return Err(RecordError::VolumeFailed(FailReason::FlushFailed));
         }
         Ok(())
@@ -243,6 +244,16 @@ impl RecordDir {
                 record.at_rest = false;
                 record.flushed_at_stop = false;
             }
+            Ok(())
+        })
+        .map(drop)
+    }
+
+    /// Writes [`Record::writes_in_doubt`]. Nothing takes it away. From then
+    /// on every step that the mark of a failed flush refuses is refused.
+    pub fn set_writes_in_doubt(&self, identity: &Identity<'_>) -> Result<(), RecordError> {
+        self.change(identity, |record| {
+            record.writes_in_doubt = true;
             Ok(())
         })
         .map(drop)

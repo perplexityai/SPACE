@@ -71,6 +71,7 @@ fn record() -> Record {
         at_rest: false,
         flushed_at_stop: false,
         file_system_made: false,
+        writes_in_doubt: false,
         recoveries: Vec::new(),
         deleted: false,
     }

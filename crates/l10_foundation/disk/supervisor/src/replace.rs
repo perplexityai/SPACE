@@ -355,6 +355,7 @@ impl Inner {
             at_rest: false,
             flushed_at_stop: false,
             file_system_made: spec.file_system_made,
+            writes_in_doubt: false,
             recoveries: Vec::new(),
             deleted: false,
         }

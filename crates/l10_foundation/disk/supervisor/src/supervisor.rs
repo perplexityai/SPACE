@@ -1,6 +1,6 @@
 //! The supervisor and its verbs.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::future::pending;
 use std::io;
 use std::os::unix::fs::DirBuilderExt as _;
@@ -26,7 +26,7 @@ use crate::sweep::Hook;
 use crate::sweep::{
     StartReport, files_stand, record_of_any_boot, remove_deleted, remove_empty, sweep,
 };
-use crate::sync::{AFTER_CLOSE, DeviceSync, Hold, Job, ServeId};
+use crate::sync::{AFTER_CLOSE, DeviceSync, Hold, Job, ServeId, runs_sync};
 use crate::{
     CloseError, Config, Devices, Ended, Endpoint, Error, FillError, Host, HostState, MgrSpec,
     OwnerTags, StartFailure, Unreadable, VolumeList, Why, after, metrics, within,
@@ -111,7 +111,13 @@ pub(crate) fn mark_found(directory: &std::path::Path) -> Result<bool, RecordErro
             return Err(RecordError::Io(error));
         }
     }
-    RecordDir::open(directory)?.flush_marked()
+    let dir = RecordDir::open(directory)?;
+    Ok(dir.flush_marked()? || in_doubt(&dir)?)
+}
+
+fn in_doubt(dir: &RecordDir) -> Result<bool, RecordError> {
+    let record = dir.read_of_any_boot()?;
+    Ok(record.is_some_and(|record| record.writes_in_doubt))
 }
 
 /// The longest wait of a stop for the program's word on its flushes.
@@ -351,6 +357,10 @@ pub(crate) struct Inner {
     closed: Arc<RwLock<bool>>,
     /// Set at the first poll of the first close. No call is taken after it.
     closing: AtomicBool,
+    /// The syncs of devices that may still run, for the last look of a close.
+    pub(crate) syncing: Mutex<Vec<(Uuid, ServeId, Job)>>,
+    /// The volumes whose record could not say that a sync still ran.
+    doubt_unwritten: Mutex<BTreeSet<Uuid>>,
     /// Held by one close at a time, so that none of them shuts the gate
     /// before the writes of failed flushes of another are done.
     close_turn: Arc<tokio::sync::Mutex<()>>,
@@ -437,7 +447,8 @@ fn flush_had_failed(directory: &std::path::Path) -> bool {
     };
     let failed = Phase::Failed(FailReason::FlushFailed);
     matches!(dir.flush_marked(), Ok(true))
-        || matches!(dir.read_of_any_boot(), Ok(Some(record)) if record.phase == failed)
+        || matches!(dir.read_of_any_boot(), Ok(Some(record))
+            if record.phase == failed || record.writes_in_doubt)
 }
 
 /// A file that a record names.
@@ -820,6 +831,64 @@ impl Inner {
     /// volume's lock: the verb that holds one writes the failure itself or
     /// meets [`Error::Closed`]. Each write is a task of its own, so that one
     /// that hangs holds up no other.
+    fn doubt_unwritten(&self) -> MutexGuard<'_, BTreeSet<Uuid>> {
+        let unwritten = self.doubt_unwritten.lock();
+        unwritten.unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn syncing(&self) -> MutexGuard<'_, Vec<(Uuid, ServeId, Job)>> {
+        self.syncing.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn syncs_running(&self) -> impl Iterator<Item = (Uuid, ServeId)> {
+        let running = self.syncing();
+        let running = running.iter().filter(|(_, _, job)| runs_sync(job));
+        let running: Vec<_> = running.map(|&(volume, serve, _)| (volume, serve)).collect();
+        running.into_iter()
+    }
+
+    /// The last look of a close at the syncs of devices. A sync that still
+    /// runs after a short wait ([`Config::control_limit`], and at most half
+    /// the close's time) can fail with nobody left to hear it, so the record of its volume says that the writes are in doubt.
+    async fn doubt_running_syncs(&self) {
+        let jobs: Vec<Job> = self
+            .syncing()
+            .iter()
+            .map(|(_, _, job)| job.clone())
+            .collect();
+        let wait = self.config.control_limit.min(self.config.close_limit / 2);
+        within(after(wait), async {
+            for mut job in jobs {
+                while runs_sync(&job) && job.changed().await.is_ok() {}
+            }
+        })
+        .await;
+        for (volume, serve) in self.syncs_running() {
+            if let Err(error) = self.doubt(volume, serve).await {
+                tracing::error!(%volume, %error, "a sync still runs and the record does not say it");
+                self.doubt_unwritten().insert(volume);
+            }
+        }
+    }
+
+    async fn doubt(&self, volume: Uuid, serve: ServeId) -> Result<(), Error> {
+        let serve = self
+            .entries()
+            .get(&volume)
+            .filter(|entry| entry.takes_failure_of(serve))
+            .map_or(serve, |entry| (entry.device_id, entry.owner_tag));
+        let record = self.read(volume).await?;
+        // A record of another serve, or a deleted one, needs no word.
+        let Some(record) = record
+            .filter(|record| (record.device_id, record.owner_tag) == serve && !record.deleted)
+        else {
+            return Ok(());
+        };
+        let writing = self.writing_failure().await?;
+        let doubt = move |dir: &RecordDir| dir.set_writes_in_doubt(&record.identity());
+        self.change(&writing, volume, false, doubt).await
+    }
+
     fn record_failures(self: &Arc<Self>, until: Option<Instant>) -> Vec<JoinHandle<()>> {
         // After a close, or with one that waits, nothing more is written.
         if !matches!(self.closed.try_read(), Ok(closed) if !*closed) {
@@ -862,6 +931,10 @@ impl Inner {
             }
         })
         .await;
+        // Before the gate shuts: the record still takes a write.
+        if turn.is_some() {
+            within(deadline, inner.doubt_running_syncs()).await;
+        }
         let writes_ended = if turn.is_some() {
             let mut gate = Box::pin(Arc::clone(&inner.closed).write_owned());
             // The gate is polled before the deadline, so the close is in its
@@ -890,7 +963,9 @@ impl Inner {
             let entries = inner.entries();
             inner.close_looked.store(true, SeqCst);
             let found = Inner::unrecorded(&entries).into_iter();
-            found.map(|(volume, _)| volume).collect()
+            let mut found: BTreeSet<Uuid> = found.map(|(volume, _)| volume).collect();
+            found.extend(inner.doubt_unwritten().iter().copied());
+            found.into_iter().collect()
         };
         for &volume in &unrecorded {
             metrics::unrecorded(
@@ -1002,6 +1077,10 @@ impl Inner {
     }
 
     /// `Ok` until a close was asked for.
+    pub(crate) fn closing(&self) -> bool {
+        self.closing.load(SeqCst)
+    }
+
     pub(crate) fn usable(&self) -> Result<(), Error> {
         match self.closing.load(SeqCst) {
             false => Ok(()),
@@ -1467,6 +1546,7 @@ impl Inner {
             at_rest: false,
             flushed_at_stop: false,
             file_system_made: spec.file_system_made,
+            writes_in_doubt: false,
             recoveries: Vec::new(),
             deleted: false,
         };
@@ -1693,6 +1773,8 @@ impl Supervisor {
             unmarked: Mutex::default(),
             closed: Arc::default(),
             closing: AtomicBool::default(),
+            syncing: Mutex::default(),
+            doubt_unwritten: Mutex::default(),
             close_turn: Arc::default(),
             close_looked: AtomicBool::default(),
             #[cfg(test)]
@@ -1875,8 +1957,12 @@ impl Supervisor {
     /// flush that the record does not say yet. It waits for no volume's
     /// lock. Then it waits for the steps that write: a change of a
     /// record, one call that starts or ends a program, or the removal of one
-    /// entry of a tree. It does not wait for the health calls of a start,
-    /// nor for a sync that runs.
+    /// entry of a tree. It does not wait for the health calls of a start.
+    ///
+    /// It waits for a sync that runs no longer than
+    /// [`Config::control_limit`], and at most half of its own limit. The
+    /// record of a volume whose sync still runs then says that its writes
+    /// are in doubt, and the next supervisor reads that as a failed flush.
     ///
     /// A close that is asked for while another runs waits for that one
     /// first, so no close returns before the failures are written or named.
@@ -1911,8 +1997,12 @@ impl Supervisor {
             let entries = self.inner.entries();
             self.inner.close_looked.store(true, SeqCst);
             let left = Inner::unrecorded(&entries).into_iter();
-            let unrecorded: Vec<Uuid> = left.map(|(volume, _)| volume).collect();
+            let mut left: BTreeSet<Uuid> = left.map(|(volume, _)| volume).collect();
             drop(entries);
+            // No record can be written now: a sync that runs is in doubt.
+            left.extend(self.inner.syncs_running().map(|(volume, _)| volume));
+            left.extend(self.inner.doubt_unwritten().iter().copied());
+            let unrecorded: Vec<Uuid> = left.into_iter().collect();
             for &volume in &unrecorded {
                 metrics::unrecorded(volume, "the runtime ended before the close did");
             }
