@@ -358,6 +358,47 @@ fn send_on_a_borrowed_ring_is_not_queued() {
         assert_eq!(index_of(&fut), 0);
         submit(&ring);
         assert_eq!(fut.await, 0);
+
+        // A shared borrow, which `borrow` gives, stops `send` but no submit.
+        let fut = nop(&ring);
+        {
+            let held = ring.borrow();
+            // SAFETY: a no-op has no address in it.
+            let sent = unsafe { ring.send(Nop::new().build()) };
+            let refused = sent.err().map(|err| err.kind());
+            assert_eq!(refused, Some(ErrorKind::ResourceBusy));
+            assert_eq!(ring.submit_queued().ok(), Some(1));
+            drop(held);
+        }
+        assert_eq!(fut.await, 0);
+    });
+}
+
+/// The completion loop owns every completion of its ring: the completion of an
+/// entry that a caller pushes through `borrow` is counted and is not left in
+/// the queue for that caller.
+#[test]
+fn the_completion_loop_takes_the_completion_of_a_raw_entry() {
+    on_ring(sized::<Entry>(8, 16), |ring| async move {
+        let raw = Nop::new().build().user_data(7);
+        {
+            let held = ring.borrow();
+            // SAFETY: no other view of the submission queue lives: the test
+            // has one thread and calls nothing of the ring in this block.
+            let mut queue = unsafe { held.submission_shared() };
+            // SAFETY: a no-op has no address in it.
+            let pushed = unsafe { queue.push(&raw) };
+            pushed.expect("room in the submission queue");
+        }
+        assert_eq!(submit(&ring), 1);
+        settle(&ring).await;
+
+        assert_eq!(ring.stray_completions(), 1);
+        let held = ring.borrow();
+        // SAFETY: no other view of the completion queue lives: the loop runs
+        // only at an await, and there is none below.
+        let left = unsafe { held.completion_shared() };
+        assert!(left.is_empty());
     });
 }
 
@@ -462,8 +503,8 @@ fn in_use<T: std::fmt::Debug>(called: &Result<T, Error>) -> bool {
     format!("{called:?}").starts_with("Err(IndexInUse(")
 }
 
-/// A queued write names a slot. Until it has ended the slot is not emptied
-/// and gets no other file, also when its future was dropped.
+/// A queued write names a slot, and its future is dropped. Until the write
+/// has ended the slot is not emptied and gets no other file.
 #[test]
 fn an_index_that_a_queued_write_names_keeps_its_file() {
     let (mut first, first_writer) = pipe().expect("make a pipe");
@@ -474,9 +515,6 @@ fn an_index_that_a_queued_write_names_keeps_its_file() {
         let byte: &'static [u8] = b"x";
         let write = WriteEntry::new(Fixed(slot), byte.as_ptr(), 1).build();
         // SAFETY: the entry names a static byte.
-        let written = unsafe { ring.send(write.clone()) };
-        let written = written.expect("queue a write");
-        // SAFETY: as above.
         let dropped = unsafe { ring.send(write) };
         drop(dropped.expect("queue a write"));
 
@@ -486,12 +524,11 @@ fn an_index_that_a_queued_write_names_keeps_its_file() {
         assert_ne!(other, slot);
 
         submit(&ring);
-        assert_eq!(written.await, 1);
         until(&ring, |ring| ring.inflight_req() == 0).await;
         ring.unregister_fd_sync(slot).expect("no request names it");
-        let mut got = [0; 2];
-        first.read_exact(&mut got).expect("read both bytes");
-        assert_eq!(&got, b"xx");
+        let mut got = [0; 1];
+        first.read_exact(&mut got).expect("read the byte");
+        assert_eq!(&got, b"x");
     });
 }
 

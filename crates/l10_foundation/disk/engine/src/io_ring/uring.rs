@@ -468,6 +468,13 @@ impl<S: AsyncIoRingSQE> AsyncIoRing<S> {
     /// [submit_queued](Self::submit_queued). While a caller holds a
     /// [borrow](Self::borrow) of the ring, this task yields and tries again.
     ///
+    /// It takes every completion of the ring, also that of an entry that a
+    /// caller pushed itself through a borrow: such a completion is counted in
+    /// [stray_completions](Self::stray_completions) and its result is lost.
+    /// Work past [send](Self::send) needs a ring of its own. Do not read the
+    /// completion queue through a borrow while this runs: a completion that is
+    /// taken there never reaches its request.
+    ///
     /// # Panics
     ///
     /// tokio panics when the runtime of this thread has no I/O driver.
@@ -686,6 +693,8 @@ impl<S: AsyncIoRingSQE> AsyncIoRing<S> {
     /// completion; the results before it are dropped. An entry that a caller
     /// pushes itself, through `submission_shared` of a borrow, must have a
     /// `user_data` below `1 << 32`: such a value names no request of this function.
+    /// Its result is lost on a ring where
+    /// [handle_completion](Self::handle_completion) runs: see there.
     ///
     /// # Safety
     ///
