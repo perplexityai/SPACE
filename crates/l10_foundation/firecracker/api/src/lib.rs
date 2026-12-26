@@ -172,6 +172,22 @@ impl FcApiClient {
         .await
     }
 
+    /// Make Firecracker open `path_on_host` again and serve it as the drive.
+    /// The path may be the one the drive has: the file at it may have
+    /// changed. The drive's other settings stay as they are.
+    pub async fn update_drive_path(
+        &self,
+        drive_id: &str,
+        path_on_host: &str,
+    ) -> Result<(), FcApiError> {
+        self.request(
+            "PATCH",
+            &format!("/drives/{drive_id}"),
+            &serde_json::json!({"drive_id": drive_id, "path_on_host": path_on_host}),
+        )
+        .await
+    }
+
     /// Query the VM state.
     pub async fn get_vm_state(&self) -> Result<FirecrackerVmState, FcApiError> {
         let v = self.get_json("/").await?;

@@ -1,9 +1,13 @@
-//! Object-key derivation and tunables for template and snapshot artifacts.
+//! Object-key derivation and tunables for template and snapshot artifacts,
+//! and the object keys of the stored layers of a volume.
 //!
 //! Builder/template-manager (templates) and sandbox-manager (snapshots) use
 //! the helpers here so they agree on object keys without coordination. Keys
 //! are a pure function of the artifact identifier plus an optional key
-//! prefix; nothing about the key flows on the wire.
+//! prefix; nothing about the key flows on the wire. The key of a volume's
+//! stored layer has its layout here for the same reason: it is a pure
+//! function of the identifiers of the organization, the volume and the
+//! layer plus the key prefix ([`volume_layer_object_key`]).
 //!
 //! Also re-exports [`StorageUri`] from `pplx-space-storage-uri` — the
 //! self-describing connection-string format used by
@@ -28,8 +32,10 @@
 
 use std::str::FromStr;
 
+use pplx_space_accounts::OrgId;
 use pplx_space_content_digest::ContentHash;
 use pplx_space_template_model::TemplateName;
+use uuid::Uuid;
 
 /// Number of prefix shards under `suspend_snapshots/` in object storage.
 ///
@@ -501,6 +507,270 @@ pub fn parse_snapshot_object_key(object_key: &str) -> Option<SnapshotObjectKeyPa
         sandbox_id,
         snapshot_id,
         file_name,
+    })
+}
+
+const VOLUME_KEY_SEGMENT: &str = "volumes";
+const VOLUME_LAYER_KEY_SEGMENT: &str = "layers";
+
+/// Identifier of a volume, as [`volume_layer_object_key`] writes it.
+///
+/// The organization, the volume and the layer are three UUIDs of one key.
+/// Each has a type of its own ([`OrgId`], `VolumeId`, [`VolumeLayerId`]), so
+/// a call that names two of them in each other's place does not compile.
+///
+/// # Examples
+///
+/// ```rust
+/// # use pplx_space_artifact_model::*;
+/// # use uuid::Uuid;
+/// let value = Uuid::try_parse("01234567-89AB-7DEF-8123-456789ABCDEF")?;
+/// let volume_id = VolumeId::from_uuid(value);
+/// assert_eq!(volume_id.as_uuid(), value);
+/// assert_eq!(volume_id.to_string(), "01234567-89ab-7def-8123-456789abcdef");
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct VolumeId(Uuid);
+
+impl VolumeId {
+    /// Wraps the UUID of a volume.
+    pub const fn from_uuid(value: Uuid) -> Self {
+        Self(value)
+    }
+
+    /// Returns the UUID of the volume.
+    pub const fn as_uuid(self) -> Uuid {
+        self.0
+    }
+}
+
+/// Writes the hyphenated lowercase form, the form inside an object key.
+impl std::fmt::Display for VolumeId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0.as_hyphenated())
+    }
+}
+
+/// Identifier of one stored layer of a volume, as
+/// [`volume_layer_object_key`] writes it. See [`VolumeId`] for why it is a
+/// type of its own.
+///
+/// # Examples
+///
+/// ```rust
+/// # use pplx_space_artifact_model::*;
+/// # use uuid::Uuid;
+/// let value = Uuid::try_parse("019E3E2D-7038-7C40-B8FA-B226D6A702C3")?;
+/// let layer_id = VolumeLayerId::from_uuid(value);
+/// assert_eq!(layer_id.as_uuid(), value);
+/// assert_eq!(layer_id.to_string(), "019e3e2d-7038-7c40-b8fa-b226d6a702c3");
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct VolumeLayerId(Uuid);
+
+impl VolumeLayerId {
+    /// Wraps the UUID of a layer.
+    pub const fn from_uuid(value: Uuid) -> Self {
+        Self(value)
+    }
+
+    /// Returns the UUID of the layer.
+    pub const fn as_uuid(self) -> Uuid {
+        self.0
+    }
+}
+
+/// Writes the hyphenated lowercase form, the form inside an object key.
+impl std::fmt::Display for VolumeLayerId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0.as_hyphenated())
+    }
+}
+
+/// Returns the object-store key of one stored layer of a volume.
+///
+/// Layout: `<key_prefix>/volumes/<org_id>/<shard>/<volume_id>/layers/<layer_id>`.
+/// Each identifier is written in the hyphenated lowercase form, and `<shard>`
+/// is the two-hex-digit value of [`snapshot_shard`] over that form of
+/// `volume_id`, so each organization has its own [`SNAPSHOT_SHARD_COUNT`]
+/// prefixes and a script can rebuild a key from the three identifiers alone.
+///
+/// - `org_id` comes first: one prefix holds the layers of one organization.
+/// - `volume_id` is the volume that wrote the layer. A volume that was made
+///   from another one reads that volume's layers under that volume's
+///   identifier and writes its own layers under its own.
+/// - `layer_id` names the layer. One key holds one layer, and the bytes
+///   under a key do not change once they are written.
+///
+/// The key prefix is joined as [`snapshot_object_key`] joins it: slashes at
+/// its two ends are dropped, and `""` gives a key with no prefix. The
+/// function is total, as an identifier has one written form with no slash in
+/// it, and distinct identifiers give distinct keys. The three identifiers
+/// have three types, so a call with two of them in each other's place does
+/// not compile.
+///
+/// # Examples
+///
+/// ```rust
+/// # use pplx_space_accounts::OrgId;
+/// # use pplx_space_artifact_model::*;
+/// # use uuid::Uuid;
+/// let org_id = OrgId::from_uuid(Uuid::try_parse("6f1c2b9e-3d4a-4c5b-8e7f-90a1b2c3d4e5")?);
+/// let volume_id =
+///     VolumeId::from_uuid(Uuid::try_parse("01234567-89ab-7def-8123-456789abcdef")?);
+/// let layer_id =
+///     VolumeLayerId::from_uuid(Uuid::try_parse("019e3e2d-7038-7c40-b8fa-b226d6a702c3")?);
+/// assert_eq!(
+///     volume_layer_object_key("", org_id, volume_id, layer_id),
+///     "volumes/6f1c2b9e-3d4a-4c5b-8e7f-90a1b2c3d4e5/31/01234567-89ab-7def-8123-456789abcdef/layers/019e3e2d-7038-7c40-b8fa-b226d6a702c3",
+/// );
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+pub fn volume_layer_object_key(
+    key_prefix: &str,
+    org_id: OrgId,
+    volume_id: VolumeId,
+    layer_id: VolumeLayerId,
+) -> String {
+    let mut buffer = Uuid::encode_buffer();
+    let volume = volume_id
+        .as_uuid()
+        .as_hyphenated()
+        .encode_lower(&mut buffer);
+    let shard = snapshot_shard(volume);
+    let body = format!(
+        "{VOLUME_KEY_SEGMENT}/{org}/{shard:02x}/{volume}/{VOLUME_LAYER_KEY_SEGMENT}/{layer}",
+        org = org_id.as_uuid().as_hyphenated(),
+        layer = layer_id.as_uuid().as_hyphenated(),
+    );
+    let trimmed = key_prefix.trim_matches('/');
+    if trimmed.is_empty() {
+        body
+    } else {
+        format!("{trimmed}/{body}")
+    }
+}
+
+/// The first example is the call as it is meant, and it compiles. Each of the
+/// three that follow has two identifiers in each other's place, and the
+/// compiler refuses it: the organization and the volume, the volume and the
+/// layer, the organization and the layer.
+///
+/// ```rust
+/// # use pplx_space_accounts::OrgId;
+/// # use pplx_space_artifact_model::*;
+/// # use uuid::Uuid;
+/// let org_id = OrgId::from_uuid(Uuid::nil());
+/// let volume_id = VolumeId::from_uuid(Uuid::nil());
+/// let layer_id = VolumeLayerId::from_uuid(Uuid::nil());
+/// let _key: String = volume_layer_object_key("", org_id, volume_id, layer_id);
+/// ```
+///
+/// ```compile_fail,E0308
+/// # use pplx_space_accounts::OrgId;
+/// # use pplx_space_artifact_model::*;
+/// # use uuid::Uuid;
+/// let org_id = OrgId::from_uuid(Uuid::nil());
+/// let volume_id = VolumeId::from_uuid(Uuid::nil());
+/// let layer_id = VolumeLayerId::from_uuid(Uuid::nil());
+/// let _key: String = volume_layer_object_key("", volume_id, org_id, layer_id);
+/// ```
+///
+/// ```compile_fail,E0308
+/// # use pplx_space_accounts::OrgId;
+/// # use pplx_space_artifact_model::*;
+/// # use uuid::Uuid;
+/// let org_id = OrgId::from_uuid(Uuid::nil());
+/// let volume_id = VolumeId::from_uuid(Uuid::nil());
+/// let layer_id = VolumeLayerId::from_uuid(Uuid::nil());
+/// let _key: String = volume_layer_object_key("", org_id, layer_id, volume_id);
+/// ```
+///
+/// ```compile_fail,E0308
+/// # use pplx_space_accounts::OrgId;
+/// # use pplx_space_artifact_model::*;
+/// # use uuid::Uuid;
+/// let org_id = OrgId::from_uuid(Uuid::nil());
+/// let volume_id = VolumeId::from_uuid(Uuid::nil());
+/// let layer_id = VolumeLayerId::from_uuid(Uuid::nil());
+/// let _key: String = volume_layer_object_key("", layer_id, volume_id, org_id);
+/// ```
+#[cfg(doctest)]
+const _SWAPPED_VOLUME_LAYER_IDENTIFIERS_DO_NOT_COMPILE: () = ();
+
+/// Components of a key produced by [`volume_layer_object_key`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub struct VolumeLayerKeyParts<'a> {
+    /// The key prefix, with no slash at its two ends; `""` for a key that
+    /// has none.
+    pub key_prefix: &'a str,
+    pub org_id: OrgId,
+    pub volume_id: VolumeId,
+    pub layer_id: VolumeLayerId,
+}
+
+/// Recognizes a key that [`volume_layer_object_key`] produces, and no other
+/// string.
+///
+/// `Some(parts)` means that `volume_layer_object_key` gives exactly
+/// `object_key` back for `parts`. A key is refused when an identifier is not
+/// in the hyphenated lowercase form, when the shard is not the shard of the
+/// volume, when a segment is missing, added or renamed, and when the key
+/// prefix has a slash at one of its ends. `parts.key_prefix` has no slash at
+/// its two ends, so a caller with a set key prefix compares it with that
+/// prefix after `trim_matches('/')`: a set prefix `"/a/"` comes back as `"a"`.
+///
+/// # Examples
+///
+/// ```rust
+/// # use pplx_space_accounts::OrgId;
+/// # use pplx_space_artifact_model::*;
+/// # use uuid::Uuid;
+/// let org_id = OrgId::from_uuid(Uuid::try_parse("6f1c2b9e-3d4a-4c5b-8e7f-90a1b2c3d4e5")?);
+/// let volume_id =
+///     VolumeId::from_uuid(Uuid::try_parse("01234567-89ab-7def-8123-456789abcdef")?);
+/// let layer_id =
+///     VolumeLayerId::from_uuid(Uuid::try_parse("019e3e2d-7038-7c40-b8fa-b226d6a702c3")?);
+/// let key = volume_layer_object_key("clusters/xyz", org_id, volume_id, layer_id);
+/// assert_eq!(
+///     parse_volume_layer_object_key(&key),
+///     Some(VolumeLayerKeyParts {
+///         key_prefix: "clusters/xyz",
+///         org_id,
+///         volume_id,
+///         layer_id,
+///     }),
+/// );
+/// assert_eq!(parse_volume_layer_object_key(&key.to_uppercase()), None);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+pub fn parse_volume_layer_object_key(object_key: &str) -> Option<VolumeLayerKeyParts<'_>> {
+    let mut segments = object_key.rsplit('/');
+    let layer_id = VolumeLayerId::from_uuid(Uuid::try_parse(segments.next()?).ok()?);
+    let _layers = segments.next()?;
+    let volume_id = VolumeId::from_uuid(Uuid::try_parse(segments.next()?).ok()?);
+    let _shard = segments.next()?;
+    let org_id = OrgId::from_uuid(Uuid::try_parse(segments.next()?).ok()?);
+    // The identifiers are read by their place only. The compare with the key
+    // that they give is the whole test: it holds the two segment names, the
+    // shard and the one written form of an identifier.
+    let body = volume_layer_object_key("", org_id, volume_id, layer_id);
+    let before = object_key.strip_suffix(body.as_str())?;
+    let key_prefix = if before.is_empty() {
+        before
+    } else {
+        before.strip_suffix('/')?
+    };
+    if key_prefix != key_prefix.trim_matches('/') || key_prefix.is_empty() != before.is_empty() {
+        return None;
+    }
+    Some(VolumeLayerKeyParts {
+        key_prefix,
+        org_id,
+        volume_id,
+        layer_id,
     })
 }
 
