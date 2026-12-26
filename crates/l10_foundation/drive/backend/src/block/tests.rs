@@ -164,6 +164,14 @@ fn a_node_with_no_device_behind_it_is_unavailable_and_another_one_replaced() {
         )))
     };
     assert!(matches!(drive.check(), Err(DriveError::Unavailable)));
+    let other = drive.kernel.open;
+    drive.kernel.open = |_, _| Err(DriveError::Io(io::Error::from_raw_os_error(nix::libc::EIO)));
+    let found = drive.check();
+    assert!(
+        matches!(&found, Err(DriveError::Io(error)) if error.raw_os_error() == Some(nix::libc::EIO)),
+        "{found:?}"
+    );
+    drive.kernel.open = other;
     fs::rename(&path, root.path().join("old")).unwrap();
     assert!(matches!(drive.check(), Err(DriveError::Missing)));
     File::create(&path).unwrap();
@@ -225,14 +233,48 @@ fn the_contract_holds_for_a_writable_and_a_read_only_device() {
     }
 }
 
+/// A node with a file where its folder was cannot be looked at.
+#[test]
+fn a_node_that_cannot_be_looked_at_is_an_io_error() {
+    let root = tempfile::tempdir().unwrap();
+    let folder = root.path().join("folder");
+    fs::create_dir(&folder).unwrap();
+    let path = folder.join("ublkb0");
+    File::create(&path).unwrap().set_len(4096).unwrap();
+    let mut drive = drive(&root, &path, STAND_IN);
+    drive.prepare().unwrap();
+    drive.kernel.open = |_, _| {
+        Err(DriveError::Io(io::Error::from_raw_os_error(
+            nix::libc::ENXIO,
+        )))
+    };
+    fs::remove_dir_all(&folder).unwrap();
+    File::create(&folder).unwrap();
+    let found = drive.check();
+    assert!(
+        matches!(&found, Err(DriveError::Io(error)) if error.kind() == io::ErrorKind::NotADirectory),
+        "{found:?}"
+    );
+}
+
+#[test]
+fn a_path_through_a_file_is_unsafe() {
+    let (root, file) = device(4096);
+    let found = drive(&root, &file.join("ublkb0"), STAND_IN).prepare();
+    assert!(matches!(found, Err(DriveError::Unsafe)), "{found:?}");
+}
+
 /// Run by hand in a guest VM that has the device; it only reads.
 #[test]
 #[ignore = "needs a block device: SPACE_TEST_BLOCK_DEVICE and SPACE_TEST_BLOCK_DEVICE_BYTES"]
 fn a_block_device_of_the_kernel_is_pinned_with_its_size() {
     let path = PathBuf::from(std::env::var_os("SPACE_TEST_BLOCK_DEVICE").unwrap());
     let bytes = std::env::var("SPACE_TEST_BLOCK_DEVICE_BYTES").unwrap();
+    let sysfs = Path::new("/sys/class/block").join(path.file_name().unwrap());
+    let said = fs::read_to_string(sysfs.join("ro")).unwrap();
     let mut drive = BlockDrive::new("/dev".into(), path);
     let attachment = drive.prepare().unwrap();
+    assert_eq!(attachment.read_only(), said.trim() == "1");
     assert_eq!(attachment.size().as_bytes(), bytes.parse::<u64>().unwrap());
     drive.check().unwrap();
     drive.flush().unwrap();
