@@ -29,6 +29,19 @@ fn listed(handle: &CacheDiskAdmissionHandle) -> (u64, u64) {
     (number("unwritten_bytes: "), number("unreadable_entries: "))
 }
 
+#[test]
+fn a_new_handle_lists_the_node_volume_folder() {
+    let handle = CacheDiskAdmissionHandle::new(enabled());
+
+    // The monitor has no reader for its folder, so its debug text is read.
+    let folder = Path::new(pplx_space_host_layout::paths::VOLUME_FILE_DIR);
+    let monitor = format!("{:?}", handle.monitor);
+    assert!(
+        monitor.contains(&format!("volume_root: {folder:?},")),
+        "{monitor}"
+    );
+}
+
 #[tokio::test]
 async fn a_node_with_no_volume_folder_has_listed_nothing_at_its_first_answer() {
     assert!(!Path::new(pplx_space_host_layout::paths::VOLUME_FILE_DIR).exists());
