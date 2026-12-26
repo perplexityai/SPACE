@@ -1,11 +1,21 @@
-load("//bazel:rust.bzl", "space_rust_library", "space_rust_test")
+load("//bazel:rust.bzl", "space_privileged_rbe_test_wrapper", "space_rust_library", "space_rust_test")
 
 # No crate depends on this crate. The visibility of lib and unit_test names this package; Bazel also lets //bazel see them, because the macros _space_rust_library and _space_rust_test of bazel/rust.bzl make them. A target in the package of another crate that names the library does not build.
 # gazelle:rust_visibility //crates/l10_foundation/disk/engine:__pkg__
 
+exports_files(
+    ["Cargo.toml"],
+    visibility = ["//bazel:__pkg__"],
+)
+
 space_rust_library(
     name = "lib",
     srcs = [
+        "src/io_ring.rs",
+        "src/io_ring/error.rs",
+        "src/io_ring/id_allocator.rs",
+        "src/io_ring/sparse_table.rs",
+        "src/io_ring/uring.rs",
         "src/lib.rs",
         "src/lsmt_file.rs",
         "src/lsmt_file/aligned_buffer.rs",
@@ -43,12 +53,32 @@ space_rust_library(
         "@crates//:tokio-1.53.3",
         "@crates//:uuid-1.26.1",
         "@crates//:zerocopy-0.8.57",
-    ],
+    ] + select({
+        "@platforms//os:linux": ["@crates//:io-uring-0.7.17"],
+        "//conditions:default": [],
+    }),
 )
+
+# The tests of `io_ring::uring::tests::real_ring` ask the kernel for a real
+# io_uring. The ordinary and the privileged target run the same libtest binary:
+# `unit_test` skips these tests, and `privileged_unit_test` runs only them. The
+# wrapper's inventory check compares these substrings to the nextest group.
+_PRIVILEGED_FILTERS = ["io_ring::uring::tests::real_ring::"]
 
 space_rust_test(
     name = "unit_test",
     srcs = [
+        "src/io_ring.rs",
+        "src/io_ring/error.rs",
+        "src/io_ring/id_allocator.rs",
+        "src/io_ring/id_allocator/tests.rs",
+        "src/io_ring/id_allocator/tests/carried.rs",
+        "src/io_ring/id_allocator/tests/port.rs",
+        "src/io_ring/sparse_table.rs",
+        "src/io_ring/sparse_table/tests.rs",
+        "src/io_ring/uring.rs",
+        "src/io_ring/uring/tests.rs",
+        "src/io_ring/uring/tests/real_ring.rs",
         "src/lib.rs",
         "src/lsmt_file.rs",
         "src/lsmt_file/aligned_buffer.rs",
@@ -102,6 +132,7 @@ space_rust_test(
     crate_name = "pplx_space_disk_engine",
     crate_root = "src/lib.rs",
     edition = "2024",
+    privileged_filters = _PRIVILEGED_FILTERS,
     proc_macro_deps = ["@crates//:async-trait-0.1.92"],
     visibility = ["//crates/l10_foundation/disk/engine:__pkg__"],
     deps = [
@@ -109,6 +140,7 @@ space_rust_test(
         "@crates//:bytes-1.12.1",
         "@crates//:libc-0.2.189",
         "@crates//:nix-0.31.3",
+        "@crates//:rand-0.10.2",
         "@crates//:serde-1.0.229",
         "@crates//:serde_json-1.0.157",
         "@crates//:tempfile-3.27.0",
@@ -116,5 +148,17 @@ space_rust_test(
         "@crates//:tokio-1.53.3",
         "@crates//:uuid-1.26.1",
         "@crates//:zerocopy-0.8.57",
-    ],
+    ] + select({
+        "@platforms//os:linux": ["@crates//:io-uring-0.7.17"],
+        "//conditions:default": [],
+    }),
+)
+
+# Runs only the tests that `unit_test` skips, in a Firecracker RBE microVM:
+# they need a kernel and a sandbox that allow io_uring.
+space_privileged_rbe_test_wrapper(
+    name = "privileged_unit_test",
+    default_filters = _PRIVILEGED_FILTERS,
+    tags = ["privileged-rbe"],
+    test_target = ":unit_test",
 )
