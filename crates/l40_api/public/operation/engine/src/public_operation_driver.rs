@@ -1076,4 +1076,6 @@ fn is_native_terminalized_kind(api_product: ApiProduct, kind: OperationKind) -> 
 }
 
 #[cfg(test)]
+mod claim_time_tests;
+#[cfg(test)]
 mod tests;
