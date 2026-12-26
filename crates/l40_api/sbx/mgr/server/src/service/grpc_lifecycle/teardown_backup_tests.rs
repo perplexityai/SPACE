@@ -1083,6 +1083,82 @@ fn due_capture_service_on(
     (service, node, sandbox_id)
 }
 
+/// A suspend of a sandbox that was already paused is refused at the first look
+/// and leaves it paused, so the refusal says that Resume takes it back. Of a
+/// running sandbox, or a paused one whose VM is gone, it does not say that.
+#[rstest::rstest]
+#[case::paused(SandboxState::Paused, true)]
+#[case::running(SandboxState::Started, true)]
+#[case::paused_vm_gone(SandboxState::Paused, false)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_first_look_refusal_says_resume_only_of_a_paused_vm(
+    #[case] state: SandboxState,
+    #[case] vm_live: bool,
+) {
+    use super::retired_teardown_tests::{drain, with_cluster_api};
+    use crate::service::activation_support::internal_request;
+    use crate::service::auth_lookup::RESUME_HOST_ANSWERS;
+    use pplx_space_execution_spec::EmptyDiskSlots;
+    use pplx_space_node_mgr_client::proto as node;
+
+    let cluster = with_cluster_api(BackupControlPlane::default(), async || {
+        let scratch = tempfile::tempdir().unwrap();
+        let volume = FakeVolumeManager::serve(Transfers::Completed);
+        let fake = capture_node().unary("ResumeSandbox", |_: node::ResumeSandboxRequest| {
+            Ok(node::ResumeSandboxResponse {})
+        });
+        let (mut service, node, sandbox) =
+            due_capture_service_on(fake, scratch.path(), &volume, state);
+        service.config.empty_disk_slots = EmptyDiskSlots::new(2).unwrap();
+        service.sandbox_runtime_live = Arc::new(move |_| vm_live);
+        let id = sandbox.to_string();
+        // No launch recorded the count of this VM.
+        crate::db::forget_launched_empty_disk_slots(&service.db_conn().unwrap(), &id).unwrap();
+
+        let refused = service
+            .suspend(internal_request(crate::proto::SuspendRequest {
+                sandbox_id: id.clone(),
+                blocking: true,
+                format: 0,
+            }))
+            .await
+            .unwrap_err();
+        assert!(
+            refused
+                .message()
+                .contains("cannot read the recorded empty disk slots"),
+            "{refused:?}"
+        );
+        assert!(node.calls().is_empty(), "{:?}", node.calls());
+        if state == SandboxState::Paused && vm_live {
+            assert_says_resume_first(refused.message());
+            assert_says_resume_first(&service.drain_report_reason(&id));
+            // The drain's report sealed nothing by itself; the drain did.
+            service.activation_seal.unseal(&service.db, 1).unwrap();
+            service
+                .resume(internal_request(crate::proto::ResumeRequest {
+                    sandbox_id: id.clone(),
+                    blocking: true,
+                    ready_timeout_secs: Some(1),
+                    ..Default::default()
+                }))
+                .await
+                .unwrap();
+            let row = service.lookup_sandbox(&id).unwrap();
+            assert!(
+                row.state.is_unowned(SandboxState::Started),
+                "{:?}",
+                row.state
+            );
+            assert_eq!(node.calls().last().unwrap(), "ResumeSandbox");
+        } else {
+            assert!(!refused.message().contains("Resume"), "{refused:?}");
+        }
+        drain(&service).await;
+    });
+    RESUME_HOST_ANSWERS.scope((), Box::pin(cluster)).await;
+}
+
 /// Restore publishes an unstamped pin. A due idle suspend must be able to
 /// confirm that exact backup without a node drain or a local upload job.
 #[rstest::rstest]
@@ -1464,6 +1540,13 @@ async fn idle_suspend_waits_out_a_slow_source_inspection() {
         let row = service.lookup_sandbox(&id).unwrap();
         assert!(row.state.is_unowned(SandboxState::Suspended));
         assert_eq!(uploads(&service, &id).len(), 1);
+        // The upload runs on the worker: the case waits for its end, within
+        // this bound. How it ends is not this case's subject.
+        service
+            .snapshot_upload_worker
+            .wait_for_job(&only_upload(&service, &id).job_id, Duration::from_secs(10))
+            .await
+            .unwrap();
         drain(&service).await;
     })
     .await;
@@ -3629,4 +3712,511 @@ async fn an_upload_polls_the_transfers_a_concurrent_handoff_staged_before_a_publ
         assert_eq!(finalized, expected);
     })
     .await;
+}
+
+/// A suspend reads the record again for the slot count its snapshot records.
+/// One lost since the first look refuses before the capture, where the VM can
+/// stay paused. One lost during the capture changes nothing: the count was read
+/// before it. Neither is a count of zero.
+#[rstest::rstest]
+#[case::before_the_capture("SyncGuest", 2, None)]
+#[case::during_the_capture("CaptureVmState", 2, Some(2))]
+#[case::no_slot_given("SyncGuest", 0, Some(0))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_suspend_never_records_no_slots_for_a_lost_record(
+    #[case] lost_at: &'static str,
+    #[case] setting: u8,
+    #[case] recorded: Option<u8>,
+) {
+    use super::retired_teardown_tests::{drain, with_cluster_api};
+    use pplx_space_execution_spec::EmptyDiskSlots;
+    use pplx_space_node_mgr_client::proto as node;
+
+    with_cluster_api(BackupControlPlane::default(), async || {
+        let scratch = tempfile::tempdir().unwrap();
+        let volume = FakeVolumeManager::serve(Transfers::Completed);
+        let record = Arc::new(std::sync::OnceLock::<std::path::PathBuf>::new());
+        let lose = {
+            let record = Arc::clone(&record);
+            move |at: &str| {
+                if at == lost_at {
+                    std::fs::remove_file(record.get().unwrap()).unwrap();
+                }
+            }
+        };
+        let lose_at_sync = lose.clone();
+        let fake = capture_node()
+            .unary("SyncGuest", move |_: node::SyncGuestRequest| {
+                lose_at_sync("SyncGuest");
+                Ok(node::SyncGuestResponse {})
+            })
+            .unary(
+                "CaptureVmState",
+                move |request: node::CaptureVmStateRequest| {
+                    let dir = std::path::PathBuf::from(request.storage.unwrap().directory.unwrap());
+                    for file in ["memory", "vmstate", "rootfs.ext4"] {
+                        std::fs::write(dir.join(file), file).unwrap();
+                    }
+                    lose("CaptureVmState");
+                    Ok(node::CaptureVmStateResponse {})
+                },
+            );
+        let (mut service, node, sandbox) =
+            due_capture_service_on(fake, scratch.path(), &volume, SandboxState::Paused);
+        service.config.empty_disk_slots = EmptyDiskSlots::new(setting).unwrap();
+        let id = sandbox.to_string();
+        // Where the node gives slots, no launch recorded the count of the VM.
+        if setting > 0 {
+            crate::db::forget_launched_empty_disk_slots(&service.db_conn().unwrap(), &id).unwrap();
+        }
+        let sandbox_dir = service.cache_root().join(&id);
+        std::fs::create_dir_all(&sandbox_dir).unwrap();
+        let mut metadata = pplx_space_artifact_model::SandboxArtifactMetadata::new(
+            sandbox,
+            pplx_space_execution_spec::ExecutionMetadata::initial_firecracker(
+                pplx_space_cpu_arch::Arch::X86_64,
+                vec![],
+            ),
+            "seed".parse().unwrap(),
+            None,
+        );
+        metadata.empty_disk_slots = EmptyDiskSlots::new(2).unwrap();
+        std::fs::write(
+            sandbox_dir.join("metadata.json"),
+            serde_json::to_vec(&metadata).unwrap(),
+        )
+        .unwrap();
+        record.set(sandbox_dir.join("metadata.json")).unwrap();
+
+        let outcome = Box::pin(service.run_due_auto_lifecycle(&id)).await;
+
+        let snapshot = canonical_suspend_snapshot_dir(&sandbox_dir).join("snapshot.json");
+        let row = service.lookup_sandbox(&id).unwrap();
+        match recorded {
+            None => {
+                assert!(
+                    !node.calls().iter().any(|call| call == "CaptureVmState"),
+                    "{outcome:?}: {:?}",
+                    node.calls()
+                );
+                assert!(!snapshot.exists(), "{outcome:?}");
+                assert!(
+                    row.state.is_unowned(SandboxState::Paused),
+                    "{:?}",
+                    row.state
+                );
+            }
+            Some(count) => {
+                let written: crate::snapshot_upload::SnapshotMeta =
+                    serde_json::from_slice(&std::fs::read(&snapshot).unwrap()).unwrap();
+                assert_eq!(
+                    written.execution.unwrap().empty_disk_slots(),
+                    EmptyDiskSlots::new(count).unwrap(),
+                    "{outcome:?}"
+                );
+            }
+        }
+        drain(&service).await;
+    })
+    .await;
+}
+
+/// A record that is lost before a suspend does not keep a VM whose jail holds
+/// no slot file from being suspended, on a node that gives slots too. Slot
+/// files there refuse the suspend before the capture, on a node that gives
+/// none too.
+#[rstest::rstest]
+#[case::no_slot_file(2, &[], true)]
+#[case::no_slot_file_and_none_given(0, &[], true)]
+#[case::slot_files(0, &["slot_0.img", "slot_1.img"], false)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_suspend_with_a_lost_record_looks_at_the_jail(
+    #[case] setting: u8,
+    #[case] files: &'static [&'static str],
+    #[case] suspended: bool,
+) {
+    use super::retired_teardown_tests::{drain, with_cluster_api};
+    use pplx_space_execution_spec::EmptyDiskSlots;
+    use pplx_space_node_mgr_client::proto as node;
+
+    with_cluster_api(BackupControlPlane::default(), async || {
+        let scratch = tempfile::tempdir().unwrap();
+        let volume = FakeVolumeManager::serve(Transfers::Completed);
+        let fake =
+            capture_node().unary("CaptureVmState", |request: node::CaptureVmStateRequest| {
+                let dir = std::path::PathBuf::from(request.storage.unwrap().directory.unwrap());
+                for file in ["memory", "vmstate", "rootfs.ext4"] {
+                    std::fs::write(dir.join(file), file).unwrap();
+                }
+                Ok(node::CaptureVmStateResponse {})
+            });
+        let (mut service, node, sandbox) =
+            due_capture_service_on(fake, scratch.path(), &volume, SandboxState::Paused);
+        service.config.empty_disk_slots = EmptyDiskSlots::new(setting).unwrap();
+        let id = sandbox.to_string();
+        let sandbox_dir = service.cache_root().join(&id);
+        std::fs::create_dir_all(&sandbox_dir).unwrap();
+        std::fs::write(sandbox_dir.join("metadata.json"), b"{").unwrap();
+        let jail = service.cache_root().join("jails").join(&id);
+        std::fs::create_dir_all(&jail).unwrap();
+        for file in files {
+            std::fs::write(jail.join(file), b"").unwrap();
+        }
+
+        let outcome = Box::pin(service.run_due_auto_lifecycle(&id)).await;
+
+        let snapshot = canonical_suspend_snapshot_dir(&sandbox_dir).join("snapshot.json");
+        if suspended {
+            assert!(outcome.is_ok(), "{outcome:?}");
+            let written: crate::snapshot_upload::SnapshotMeta =
+                serde_json::from_slice(&std::fs::read(&snapshot).unwrap()).unwrap();
+            assert_eq!(
+                written.execution.unwrap().empty_disk_slots(),
+                EmptyDiskSlots::default(),
+                "{outcome:?}"
+            );
+        } else {
+            let refused = format!("{:?}", outcome.unwrap_err());
+            assert!(refused.contains(&files.join(", ")), "{refused}");
+            assert!(
+                !node.calls().iter().any(|call| call == "CaptureVmState"),
+                "{:?}",
+                node.calls()
+            );
+            assert!(!snapshot.exists());
+            let row = service.lookup_sandbox(&id).unwrap();
+            assert!(
+                row.state.is_unowned(SandboxState::Paused),
+                "{:?}",
+                row.state
+            );
+        }
+        drain(&service).await;
+    })
+    .await;
+}
+
+/// A VM whose record is lost and whose jail cannot be looked at has the
+/// slots it was launched with, on a node that gives none now too: a suspend
+/// records that count. A VM without slots is suspended as before.
+#[rstest::rstest]
+#[case::a_vm_with_two_slots(Some(2))]
+#[case::a_vm_without_slots(Some(0))]
+#[case::a_vm_with_no_recorded_count(None)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_suspend_with_a_lost_record_and_an_unseen_jail_records_the_launched_count(
+    #[case] recorded: Option<u8>,
+) {
+    use super::retired_teardown_tests::{drain, with_cluster_api};
+    use pplx_space_execution_spec::EmptyDiskSlots;
+    use pplx_space_node_mgr_client::proto as node;
+
+    with_cluster_api(BackupControlPlane::default(), async || {
+        let scratch = tempfile::tempdir().unwrap();
+        let volume = FakeVolumeManager::serve(Transfers::Completed);
+        let fake =
+            capture_node().unary("CaptureVmState", |request: node::CaptureVmStateRequest| {
+                let dir = std::path::PathBuf::from(request.storage.unwrap().directory.unwrap());
+                for file in ["memory", "vmstate", "rootfs.ext4"] {
+                    std::fs::write(dir.join(file), file).unwrap();
+                }
+                Ok(node::CaptureVmStateResponse {})
+            });
+        let (service, _node, sandbox) =
+            due_capture_service_on(fake, scratch.path(), &volume, SandboxState::Paused);
+        assert!(service.config.empty_disk_slots.is_zero());
+        let id = sandbox.to_string();
+        let launched = EmptyDiskSlots::new(recorded.unwrap_or(0)).unwrap();
+        match recorded {
+            Some(_) => {
+                crate::db::set_launched_empty_disk_slots(&service.db_conn().unwrap(), &id, launched)
+            }
+            None => crate::db::forget_launched_empty_disk_slots(&service.db_conn().unwrap(), &id),
+        }
+        .unwrap();
+        let sandbox_dir = service.cache_root().join(&id);
+        std::fs::create_dir_all(&sandbox_dir).unwrap();
+        // A file where the jails' directory belongs fails every look.
+        std::fs::write(service.cache_root().join("jails"), b"").unwrap();
+
+        let outcome = Box::pin(service.run_due_auto_lifecycle(&id)).await;
+
+        assert!(outcome.is_ok(), "{outcome:?}");
+        let snapshot = canonical_suspend_snapshot_dir(&sandbox_dir).join("snapshot.json");
+        let written: crate::snapshot_upload::SnapshotMeta =
+            serde_json::from_slice(&std::fs::read(&snapshot).unwrap()).unwrap();
+        assert_eq!(
+            written.execution.unwrap().empty_disk_slots(),
+            launched,
+            "{outcome:?}"
+        );
+        drain(&service).await;
+    })
+    .await;
+}
+
+/// The text says that the sandbox is paused and that Resume takes it back, and
+/// says it before the way out that loses its memory.
+#[track_caller]
+fn assert_says_resume_first(text: &str) {
+    let paused = text.find("the sandbox is left paused: Resume brings it back on the same VM");
+    let stop = text.find("a stop ends the VM");
+    assert!(
+        matches!((paused, stop), (Some(paused), Some(stop)) if paused < stop),
+        "{text}"
+    );
+    assert_eq!(text.matches("left paused").count(), 1, "{text}");
+    assert!(
+        text.contains("on a draining node, cancel the drain first"),
+        "{text}"
+    );
+    assert!(text.contains("a next suspend is refused"), "{text}");
+}
+
+/// One due pass as the scheduler runs it: the pass is refused and the refusal
+/// recorded.
+async fn idle_pass(service: &SandboxManagerService, sandbox: SandboxId) {
+    let id = sandbox.to_string();
+    let refused = Box::pin(service.run_due_auto_lifecycle(&id))
+        .await
+        .unwrap_err();
+    service
+        .handle_auto_lifecycle_error(&id, sandbox, &refused)
+        .await;
+}
+
+fn idle_suspend_error(service: &SandboxManagerService, id: &str) -> String {
+    let row = service.lookup_sandbox(id).unwrap();
+    row.auto_lifecycle_state.last_auto_error.unwrap()
+}
+
+/// What the pod-end suspend's job keeps of its last failure.
+fn teardown_job_error(service: &SandboxManagerService, id: &str) -> String {
+    let db = service.db.lock().unwrap();
+    db.query_row(
+        "SELECT error FROM jobs WHERE kind = 'teardown_suspend' AND subject_id = ?1",
+        [id],
+        |row| row.get(0),
+    )
+    .unwrap()
+}
+
+/// The record can go between a suspend's two looks, after the pause. The
+/// refusal then leaves the sandbox paused, whichever road asked, and Resume
+/// takes it back: no node-manager call ends or replaces its VM. The host's
+/// net-gateway and guest are stood in for, so this shows neither.
+#[rstest::rstest]
+#[case::suspend_rpc("rpc")]
+#[case::idle_suspend("idle")]
+#[case::pod_end_suspend("pod_end")]
+#[case::drain("drain")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_suspend_refused_after_the_pause_leaves_a_sandbox_resume_takes_back(
+    #[case] road: &'static str,
+) {
+    use super::pause_resume::GUEST_PREPARATION;
+    use super::retired_teardown_tests::{drain, with_cluster_api};
+    use crate::service::activation_support::internal_request;
+    use crate::service::auth_lookup::RESUME_HOST_ANSWERS;
+    use pplx_space_execution_spec::EmptyDiskSlots;
+    use pplx_space_node_mgr_client::proto as node;
+
+    let guest_flushes: super::pause_resume::GuestPreparation =
+        Arc::new(|_| Box::pin(async { Ok(()) }));
+    let cluster = with_cluster_api(BackupControlPlane::default(), async || {
+        let scratch = tempfile::tempdir().unwrap();
+        let volume = FakeVolumeManager::serve(Transfers::Completed);
+        let record = Arc::new(std::sync::OnceLock::<std::path::PathBuf>::new());
+        let fences = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let at_pause = (Arc::clone(&record), Arc::clone(&fences));
+        let at_resume = Arc::clone(&fences);
+        let fake = capture_node()
+            .unary("PauseSandbox", move |request: node::PauseSandboxRequest| {
+                // The first look passed and the second has not run yet.
+                std::fs::remove_file(at_pause.0.get().unwrap()).unwrap();
+                at_pause.1.lock().unwrap().push(request.execution_fence);
+                Ok(node::PauseSandboxResponse {})
+            })
+            .unary(
+                "ResumeSandbox",
+                move |request: node::ResumeSandboxRequest| {
+                    at_resume.lock().unwrap().push(request.execution_fence);
+                    Ok(node::ResumeSandboxResponse {})
+                },
+            );
+        let (mut service, node, sandbox) =
+            due_capture_service_on(fake, scratch.path(), &volume, SandboxState::Started);
+        service.config.empty_disk_slots = EmptyDiskSlots::new(2).unwrap();
+        let id = sandbox.to_string();
+        // No launch recorded the count of this VM.
+        crate::db::forget_launched_empty_disk_slots(&service.db_conn().unwrap(), &id).unwrap();
+        let sandbox_dir = service.cache_root().join(&id);
+        std::fs::create_dir_all(&sandbox_dir).unwrap();
+        let mut metadata = pplx_space_artifact_model::SandboxArtifactMetadata::new(
+            sandbox,
+            pplx_space_execution_spec::ExecutionMetadata::initial_firecracker(
+                pplx_space_cpu_arch::Arch::X86_64,
+                vec![],
+            ),
+            "seed".parse().unwrap(),
+            None,
+        );
+        metadata.empty_disk_slots = EmptyDiskSlots::new(2).unwrap();
+        std::fs::write(
+            sandbox_dir.join("metadata.json"),
+            serde_json::to_vec(&metadata).unwrap(),
+        )
+        .unwrap();
+        record.set(sandbox_dir.join("metadata.json")).unwrap();
+        let suspend = || {
+            service.suspend(internal_request(crate::proto::SuspendRequest {
+                sandbox_id: id.clone(),
+                blocking: true,
+                format: 0,
+            }))
+        };
+        let resume = || {
+            service.resume(internal_request(crate::proto::ResumeRequest {
+                sandbox_id: id.clone(),
+                blocking: true,
+                ready_timeout_secs: Some(1),
+                ..Default::default()
+            }))
+        };
+
+        let refused = match road {
+            "rpc" => Some(suspend().await.unwrap_err()),
+            "idle" => {
+                idle_pass(&service, sandbox).await;
+                None
+            }
+            "pod_end" => {
+                let generation =
+                    pplx_space_sandbox_model::ExecutionGeneration::new(GENERATION).unwrap();
+                crate::db::begin_teardown_suspend_operation(
+                    &service.db.lock().unwrap(),
+                    &id,
+                    generation,
+                )
+                .unwrap();
+                Some(
+                    service
+                        .drive_teardown_suspend(sandbox, generation, SandboxEventTrigger::System)
+                        .await
+                        .unwrap_err(),
+                )
+            }
+            "drain" => Some(service.refuse_first_drain_suspend(&id).await),
+            other => panic!("{other}"),
+        };
+        if let Some(refused) = refused {
+            assert!(
+                refused
+                    .message()
+                    .contains("cannot read the recorded empty disk slots"),
+                "{refused:?}"
+            );
+            assert_says_resume_first(refused.message());
+        }
+        // What a later look shows, of a sandbox that is by now paused: the
+        // drain report, and the record a retry writes over the first one.
+        match road {
+            "idle" => {
+                assert_says_resume_first(&idle_suspend_error(&service, &id));
+                let db = service.db.lock().unwrap();
+                let mut state = crate::db::read::sandbox(&db, &id)
+                    .unwrap()
+                    .unwrap()
+                    .auto_lifecycle_state;
+                state.last_auto_error = None;
+                state.next_auto_event_at = Some(0);
+                crate::db::update_auto_lifecycle_state(&db, &id, &state).unwrap();
+                drop(db);
+                idle_pass(&service, sandbox).await;
+                assert_says_resume_first(&idle_suspend_error(&service, &id));
+            }
+            "pod_end" => {
+                assert_says_resume_first(&teardown_job_error(&service, &id));
+                let generation =
+                    pplx_space_sandbox_model::ExecutionGeneration::new(GENERATION).unwrap();
+                let again = service
+                    .drive_teardown_suspend(sandbox, generation, SandboxEventTrigger::System)
+                    .await
+                    .unwrap_err();
+                assert_says_resume_first(again.message());
+                assert_says_resume_first(&teardown_job_error(&service, &id));
+            }
+            "drain" => assert_says_resume_first(&service.drain_report_reason(&id)),
+            _ => {}
+        }
+        let row = service.lookup_sandbox(&id).unwrap();
+        assert!(
+            row.state.is_unowned(SandboxState::Paused),
+            "{:?}",
+            row.state
+        );
+        assert!(
+            !node.calls().iter().any(|call| call == "CaptureVmState"),
+            "{:?}",
+            node.calls()
+        );
+
+        // A drain seals the node: no road back until it is cancelled.
+        if road == "drain" {
+            let sealed = resume().await.unwrap_err();
+            assert!(
+                sealed
+                    .message()
+                    .contains(crate::activation_seal::ACTIVATIONS_SEALED_MARKER),
+                "{sealed:?}"
+            );
+            service.activation_seal.unseal(&service.db, 1).unwrap();
+        }
+        resume().await.unwrap();
+
+        let row = service.lookup_sandbox(&id).unwrap();
+        assert!(
+            row.state.is_unowned(SandboxState::Started),
+            "{:?}",
+            row.state
+        );
+        let calls = node.calls();
+        assert_eq!(
+            calls,
+            [
+                "PauseSandbox",
+                "SyncGuest",
+                "PrepareSandboxArtifactDir",
+                "ResumeSandbox"
+            ]
+        );
+        {
+            let fences = fences.lock().unwrap();
+            assert_eq!(fences.len(), 2, "{calls:?}");
+            assert_eq!(fences[0], fences[1], "resume must address the paused VM");
+        }
+
+        // The record is still lost: the next suspend stops before the pause.
+        let again = suspend().await.unwrap_err();
+        assert!(
+            again
+                .message()
+                .contains("cannot read the recorded empty disk slots"),
+            "{again:?}"
+        );
+        let row = service.lookup_sandbox(&id).unwrap();
+        assert!(
+            row.state.is_unowned(SandboxState::Started),
+            "{:?}",
+            row.state
+        );
+        assert_eq!(fences.lock().unwrap().len(), 2);
+        drain(&service).await;
+    });
+    GUEST_PREPARATION
+        .scope(
+            guest_flushes,
+            RESUME_HOST_ANSWERS.scope((), Box::pin(cluster)),
+        )
+        .await;
 }

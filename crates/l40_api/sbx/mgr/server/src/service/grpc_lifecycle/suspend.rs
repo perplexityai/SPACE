@@ -30,6 +30,7 @@ impl CaptureHold {
 }
 
 fn completed_suspend_retry_response(
+    cache_root: &std::path::Path,
     sandbox: &crate::db::SandboxRow,
     blocking: bool,
     requested_format: pplx_space_sbx_mgr_client::proto::SuspendSnapshotFormat,
@@ -44,7 +45,7 @@ fn completed_suspend_retry_response(
         return Ok(None);
     };
     if requested_format != pplx_space_sbx_mgr_client::proto::SuspendSnapshotFormat::Unspecified {
-        let sandbox_dir = std::path::PathBuf::from(format!("{CACHE_DIR}/{}", sandbox.id));
+        let sandbox_dir = cache_root.join(&sandbox.id);
         let snapshot_dir = canonical_suspend_snapshot_dir(&sandbox_dir);
         let recorded_format = reupload_format_from_sidecar(&snapshot_dir.to_string_lossy())?;
         ensure_completed_suspend_retry_format(requested_format, recorded_format)?;
@@ -292,9 +293,12 @@ impl SandboxManagerService {
         // retrying must return that exact committed artifact instead of trying
         // to suspend an already-suspended VM again.
         let sandbox = self.lookup_sandbox(&context.sandbox_id)?;
-        if let Some(response) =
-            completed_suspend_retry_response(&sandbox, context.blocking, context.requested_format)?
-        {
+        if let Some(response) = completed_suspend_retry_response(
+            self.cache_root(),
+            &sandbox,
+            context.blocking,
+            context.requested_format,
+        )? {
             return Ok(Response::new(response));
         }
         // Waiting for lifecycle locks belongs to the request. Once acquired,
@@ -400,6 +404,21 @@ impl SandboxManagerService {
         self.ensure_memory_state_supported(&sandbox, "suspend")?;
         self.ensure_not_pool_sandbox_for_snapshots(&sandbox, "suspend")?;
         self.ensure_no_plaintext_pool_cow_for_snapshots(&sandbox, "suspend")?;
+        // Any other state is refused below in its own words, which the node
+        // drain reads.
+        if sandbox.state.is_unowned(SandboxState::Started)
+            || sandbox.state.is_unowned(SandboxState::Paused)
+        {
+            // The guest update above was settled before this look, so the
+            // refusal says so.
+            self.refuse_suspend_without_slot_count(&sandbox)
+                .map_err(|refused| {
+                    Status::failed_precondition(format!(
+                        "{}; a guest update that was waiting, if any, was finished or cancelled before this refusal",
+                        refused.message()
+                    ))
+                })?;
+        }
         let local_artifact_id = LocalArtifactId::new();
         // Stamp encryption on every event this suspend emits: it selects the
         // suspend and restore code path and is immutable, so a timeline that

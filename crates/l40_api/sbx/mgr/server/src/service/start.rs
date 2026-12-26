@@ -2468,10 +2468,36 @@ impl SandboxManagerService {
         .map_err(|error| activation_cleanup.failure(error))?;
 
         // The runtime adapter owns device names and configuration syntax.
-        let is_builder = sandbox.user.kind() == SandboxOwnerKind::Builder;
+        let owner_kind = sandbox.user.kind();
+        let is_builder = owner_kind == SandboxOwnerKind::Builder;
         let guest_cid = alloc.slot.checked_add(3).ok_or_else(|| {
             activation_cleanup.failure(Status::internal("allocated guest CID overflows"))
         })?;
+        // The boot configuration, the launch request and the sandbox's
+        // metadata all take this value, so the drives the VM boots with, the
+        // files the node creates for them and the count a snapshot records
+        // are the same.
+        let recorded_empty_disk_slots =
+            super::tail_support::recorded_empty_disk_slots(self.cache_root(), id).unwrap_or_else(
+                |error| {
+                    // The start writes this record anew, as it did before the
+                    // count existed, so a record it cannot read does not stop it.
+                    tracing::warn!(
+                        sandbox_id = %id,
+                        %error,
+                        "cannot read the recorded empty disk slots; taking the node's setting"
+                    );
+                    Default::default()
+                },
+            );
+        let empty_disk_slots = self.config.cold_boot_empty_disk_slots(
+            prepare_source.execution.runtime().kind,
+            &owner_kind,
+            recorded_empty_disk_slots,
+        );
+        // Also kept in the database, for a capture that finds the record lost.
+        self.record_launched_slots(id, empty_disk_slots)
+            .map_err(|status| activation_cleanup.failure(status))?;
         let boot = pplx_space_node_runtime_core::boot::GuestBoot {
             guest: prepare_source.execution.guest(),
             cpus: pplx_space_execution_spec::VcpuCount::try_from_u32(vcpu).map_err(|error| {
@@ -2498,6 +2524,7 @@ impl SandboxManagerService {
             .map_err(|error| {
                 activation_cleanup.failure(Status::failed_precondition(error.to_string()))
             })?,
+            empty_disk_slots,
         };
         let vm_config = pplx_space_node_runtime_core::boot::configuration(
             prepare_source.execution.runtime().kind,
@@ -2554,6 +2581,7 @@ impl SandboxManagerService {
                                 .map_err(|error| Status::invalid_argument(error.to_string()))?,
                         ),
                         None,
+                        empty_disk_slots,
                     )?,
                     runtime: sandbox.runtime.clone(),
                     template_dir: prepare_template_dir,
@@ -2824,6 +2852,7 @@ impl SandboxManagerService {
                 execution_selection_mode: selection_mode as i32,
                 rootfs_block_device_path,
                 launch_disk_source: None,
+                empty_disk_slots: empty_disk_slots.into(),
             })
             .instrument(tracing::info_span!(
                 "sbxmgr.start.node.launch_firecracker",

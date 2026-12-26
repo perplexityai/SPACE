@@ -1,4 +1,4 @@
-use super::{GuestBoot, object};
+use super::{EmptyDiskSlot, GuestBoot, object};
 use pplx_space_execution_spec::{BalloonConfig, BalloonMode, RateLimiter};
 use pplx_space_firecracker_api::FirecrackerBalloon;
 use serde_json::{Value, json};
@@ -25,6 +25,16 @@ pub(super) fn configuration(input: &GuestBoot<'_>) -> Value {
     if let Some(rate) = input.disk_rate {
         drive.insert("rate_limiter".into(), super::token_buckets(&rate));
     }
+    // The slots follow the root disk in index order, so a slot's place
+    // among the guest's drives depends only on its index.
+    let drives: Vec<Value> = std::iter::once(Value::Object(drive))
+        .chain(
+            input
+                .empty_disk_slots
+                .slots()
+                .map(|slot| empty_disk_slot(slot, input.disk_rate)),
+        )
+        .collect();
     let mut net = object([
         (
             "iface_id",
@@ -50,7 +60,7 @@ pub(super) fn configuration(input: &GuestBoot<'_>) -> Value {
             "boot-source",
             json!({"kernel_image_path": "/vmlinux.bin", "boot_args": super::command_line(input, &devices, &uart, "ttyS0")}),
         ),
-        ("drives", json!([drive])),
+        ("drives", Value::Array(drives)),
         ("machine-config", json!(machine)),
         ("network-interfaces", json!([net])),
         (
@@ -62,6 +72,23 @@ pub(super) fn configuration(input: &GuestBoot<'_>) -> Value {
         config.insert("balloon".into(), balloon_json(balloon));
     }
     Value::Object(config)
+}
+
+/// A slot's placeholder drive. It is writable because Firecracker fixes a
+/// drive's read-only flag at boot. It takes the root disk's rate limiter
+/// because a drive keeps its limiter when the file behind it changes: a disk
+/// that takes the slot later is limited from its first request.
+fn empty_disk_slot(slot: EmptyDiskSlot, rate: Option<RateLimiter>) -> Value {
+    let mut drive = object([
+        ("drive_id", json!(slot.drive_id())),
+        ("path_on_host", json!(slot.jailed_path())),
+        ("is_root_device", json!(false)),
+        ("is_read_only", json!(false)),
+    ]);
+    if let Some(rate) = rate {
+        drive.insert("rate_limiter".into(), super::token_buckets(&rate));
+    }
+    Value::Object(drive)
 }
 
 /// A Firecracker `rate_limiter` object, as a drive or network interface

@@ -4,6 +4,18 @@
 
 use super::*;
 
+/// `metadata` with the slot count the suspend read before its capture. The
+/// record the rest of the metadata is built from can be gone by now.
+fn with_slot_count(
+    mut metadata: crate::snapshot_upload::SnapshotMeta,
+    count: pplx_space_execution_spec::EmptyDiskSlots,
+) -> crate::snapshot_upload::SnapshotMeta {
+    metadata.execution = metadata
+        .execution
+        .map(|execution| execution.with_empty_disk_slots(count));
+    metadata
+}
+
 pub(in crate::service) fn encrypted_snapshot_prepare_error_status(
     error: crate::snapshot_encryption::EncryptedSnapshotPrepareError,
 ) -> Status {
@@ -658,6 +670,23 @@ impl SandboxManagerService {
                 reason.to_owned(),
             );
         };
+        // Read the record again for the count this snapshot records: one lost
+        // since the first look must not become a count of zero. Refused here,
+        // before the capture, the VM can stay paused.
+        let empty_disk_slots = self.suspend_slot_count(&sandbox).map_err(|refused| {
+            let recorded = self.record_suspend_snapshot_publication_failure_without_capture(
+                &sandbox.id,
+                refused.message(),
+            );
+            let refused = match recorded {
+                SuspendSnapshotPublicationFailurePersistence::RolledBackToPaused => {
+                    say_left_paused(&refused)
+                }
+                _ => refused,
+            };
+            record_artifact_stage_failure(refused.message());
+            refused
+        })?;
         if let Err(e) = node_client
             .prepare_sandbox_artifact_dir(PrepareSandboxArtifactDirRequest {
                 sandbox_id: sandbox.id.clone(),
@@ -708,7 +737,7 @@ impl SandboxManagerService {
                     true,
                     None,
                 ) {
-                    Ok(metadata) => metadata,
+                    Ok(metadata) => with_slot_count(metadata, empty_disk_slots),
                     Err(status) => {
                         let reason =
                             format!("local artifact metadata construction failed: {status}");
@@ -1059,7 +1088,7 @@ impl SandboxManagerService {
                     // source: the retained bundle is not readable here.
                     captured_rootfs.and_then(crate::btrfs_via_nodemgr::CapturedRootfs::source_id),
                 ) {
-                    Ok(metadata) => metadata,
+                    Ok(metadata) => with_slot_count(metadata, empty_disk_slots),
                     Err(status) => {
                         let reason =
                             format!("local artifact metadata construction failed: {status}");

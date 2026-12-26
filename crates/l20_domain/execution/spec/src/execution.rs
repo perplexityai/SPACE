@@ -12,7 +12,7 @@ use std::str::FromStr;
 use serde::{Deserialize, Deserializer, Serialize, de};
 
 use super::size::MemorySize;
-use super::{Arch, Digest, HostCpu, RuntimeKind, VcpuCount};
+use super::{Arch, Digest, EmptyDiskSlots, HostCpu, RuntimeKind, VcpuCount};
 
 mod sort_key;
 pub use sort_key::{VersionSortKey, VersionSortKeyError};
@@ -480,6 +480,14 @@ pub struct SnapshotExecutionMetadata {
         serde(default, skip_serializing_if = "Option::is_none")
     )]
     host_cpu: Option<HostCpu>,
+    /// Empty disk slots the captured VM booted with. Its saved state names
+    /// their drives, so a restore must boot the same count. Absent, as in
+    /// every snapshot written before the count existed, means zero.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "EmptyDiskSlots::is_zero")
+    )]
+    empty_disk_slots: EmptyDiskSlots,
 }
 
 impl SnapshotExecutionMetadata {
@@ -492,6 +500,7 @@ impl SnapshotExecutionMetadata {
             cpu_budget: None,
             guest_memory: None,
             host_cpu: None,
+            empty_disk_slots: EmptyDiskSlots::default(),
         })
     }
 
@@ -522,6 +531,15 @@ impl SnapshotExecutionMetadata {
         self.host_cpu.as_ref()
     }
 
+    pub fn with_empty_disk_slots(mut self, slots: EmptyDiskSlots) -> Self {
+        self.empty_disk_slots = slots;
+        self
+    }
+
+    pub const fn empty_disk_slots(&self) -> EmptyDiskSlots {
+        self.empty_disk_slots
+    }
+
     pub const fn execution(&self) -> &ExecutionMetadata {
         &self.execution
     }
@@ -539,10 +557,12 @@ impl SnapshotExecutionMetadata {
             cpu_budget,
             guest_memory,
             host_cpu: _,
+            empty_disk_slots,
         } = self;
         *execution == other.execution
             && *cpu_budget == other.cpu_budget
             && *guest_memory == other.guest_memory
+            && *empty_disk_slots == other.empty_disk_slots
     }
 
     pub fn into_execution(self) -> ExecutionMetadata {
@@ -565,6 +585,8 @@ struct SnapshotExecutionMetadataWire {
     /// instead of making the whole row unreadable.
     #[serde(default)]
     host_cpu: Option<serde_json::Value>,
+    #[serde(default)]
+    empty_disk_slots: EmptyDiskSlots,
 }
 
 #[cfg(feature = "serde")]
@@ -585,6 +607,7 @@ impl<'de> Deserialize<'de> for SnapshotExecutionMetadata {
                             .and_then(serde_json::Value::as_str)
                             .and_then(|raw| HostCpu::parse(raw).ok()),
                     )
+                    .with_empty_disk_slots(wire.empty_disk_slots)
             })
             .map_err(de::Error::custom)
     }

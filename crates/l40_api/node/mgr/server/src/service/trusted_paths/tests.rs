@@ -147,3 +147,72 @@ fn bind_target_creation_rejects_links_and_keeps_existing_contents() {
         std::fs::metadata(temp.path().join("pinned")).unwrap().ino()
     );
 }
+
+/// A new file cannot fail the real check without a race, so the check is
+/// passed in: the file a failed call made is gone and its name is free.
+#[test]
+fn a_created_file_that_fails_its_check_is_removed() {
+    let temp = tempfile::tempdir().unwrap();
+    let directory = std::fs::File::open(temp.path()).unwrap();
+    let name = std::ffi::OsStr::new("slot_0.img");
+
+    let error = create_empty_file_with(&directory, name, |_| {
+        Err(path_error("injected check failure"))
+    })
+    .unwrap_err();
+
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+    assert!(
+        error.message().ends_with("injected check failure"),
+        "{error}"
+    );
+    let gone = std::fs::symlink_metadata(temp.path().join(name)).unwrap_err();
+    assert_eq!(gone.kind(), std::io::ErrorKind::NotFound);
+    create_empty_file(&directory, name).unwrap();
+}
+
+/// The removal is only for a file the call made: a name that was taken
+/// before the call keeps what it names.
+#[test]
+fn an_existing_name_is_refused_and_kept() {
+    let temp = tempfile::tempdir().unwrap();
+    let directory = std::fs::File::open(temp.path()).unwrap();
+    let victim = temp.path().join("victim");
+    std::fs::write(&victim, b"private").unwrap();
+    let taken = temp.path().join("slot_0.img");
+
+    std::fs::write(&taken, b"existing").unwrap();
+    create_empty_file(&directory, "slot_0.img".as_ref()).unwrap_err();
+    assert_eq!(std::fs::read(&taken).unwrap(), b"existing");
+    std::fs::remove_file(&taken).unwrap();
+
+    symlink(&victim, &taken).unwrap();
+    create_empty_file(&directory, "slot_0.img".as_ref()).unwrap_err();
+    assert_eq!(std::fs::read_link(&taken).unwrap(), victim);
+    assert_eq!(std::fs::read(&victim).unwrap(), b"private");
+}
+
+/// When the file cannot be removed either, the error keeps its code and
+/// names the file that is left.
+#[test]
+fn a_created_file_that_cannot_be_removed_is_named_in_the_error() {
+    let temp = tempfile::tempdir().unwrap();
+    let directory = std::fs::File::open(temp.path()).unwrap();
+    let name = std::ffi::OsStr::new("slot_0.img");
+    let path = temp.path().join(name);
+
+    let error = create_empty_file_with(&directory, name, |_| {
+        // Taking the name away first makes the removal fail.
+        std::fs::remove_file(&path).unwrap();
+        Err(path_error("injected check failure"))
+    })
+    .unwrap_err();
+
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+    assert!(
+        error
+            .message()
+            .contains("injected check failure; could not remove slot_0.img (ENOENT"),
+        "{error}"
+    );
+}

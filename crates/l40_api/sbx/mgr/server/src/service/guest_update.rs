@@ -18,6 +18,8 @@ use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use tonic::{Request, Response, Status};
+
+const PAUSED_GUEST_UPDATE: &str = "resume the paused execution to settle its pending guest maintenance before capture; on a draining node cancel the drain first, or delete the sandbox";
 use uuid::Uuid;
 
 pub(super) mod automatic;
@@ -489,12 +491,28 @@ impl SandboxManagerService {
             .state
             .is_unowned(SandboxState::Paused)
         {
-            return Err(Status::failed_precondition(
-                "resume the paused execution to settle its pending guest maintenance before capture",
-            ));
+            return Err(Status::failed_precondition(PAUSED_GUEST_UPDATE));
         }
         let priority = self.write_gate.subscribe_capture_requests(sandbox);
         self.drive_guest_update(record, true, false, priority).await
+    }
+
+    /// The refusal [`Self::settle_guest_update_for_lifecycle`] would give the
+    /// paused `row`, asked without writing.
+    pub(super) fn refuse_paused_guest_update(
+        &self,
+        row: &crate::db::SandboxRow,
+    ) -> Result<(), Status> {
+        if !row.state.is_unowned(SandboxState::Paused) || row.cleanup_completion.is_some() {
+            return Ok(());
+        }
+        let record =
+            crate::db::read::active_guest_update(&*self.db_conn()?, &row.id).map_err(internal)?;
+        // A record of an earlier execution is retired, not waited for.
+        if record.is_some_and(|record| row.node_execution_id == Some(record.intent.execution)) {
+            return Err(Status::failed_precondition(PAUSED_GUEST_UPDATE));
+        }
+        Ok(())
     }
 
     fn guest_update_execution_fence(

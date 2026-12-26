@@ -26,6 +26,7 @@ use crate::node_manager_transport::{
 };
 use crate::service::SandboxManagerServiceOptions;
 use crate::service::activation_support::internal_request;
+use pplx_space_execution_spec::EmptyDiskSlots;
 use pplx_space_node_mgr_client::proto::{PauseSandboxRequest, PauseSandboxResponse};
 use pplx_space_sbx_mgr_client::proto::SuspendSnapshotFormat;
 
@@ -441,5 +442,278 @@ async fn cancelled_suspend_keeps_preparation_owned_but_never_detaches_lock_waite
             node.calls().is_empty(),
             "preparation refusal must precede capture"
         );
+    }
+}
+
+/// A suspend of the sandbox whose cache directory, under the test's own root,
+/// holds `record` as its `metadata.json`, on a node whose setting is `setting`
+/// empty disk slots. The `suspending` write is rejected, so a suspend that is
+/// not refused before it stops there.
+struct Suspend {
+    service: SandboxManagerService,
+    id: String,
+    node: crate::node_manager_transport::fake::ServedNodeManager,
+    scratch: tempfile::TempDir,
+}
+
+impl Suspend {
+    fn new(state: SandboxState, setting: u8, record: Option<&[u8]>) -> Self {
+        let scratch = tempfile::tempdir().unwrap();
+        let conn = crate::db::test_conn();
+        let id = SandboxId::new().to_string();
+        crate::service::reconcile::tests::insert_encrypted_test_sandbox(&conn, &id, state);
+        conn.execute_batch(&format!(
+            "CREATE TEMP TRIGGER begin_suspend_tripwire
+             BEFORE UPDATE OF state ON sandboxes WHEN NEW.state = 'suspending'
+             BEGIN SELECT RAISE(ABORT, '{TRIPWIRE}'); END"
+        ))
+        .unwrap();
+        let sandbox_dir = scratch.path().join("cache").join(&id);
+        std::fs::create_dir_all(&sandbox_dir).unwrap();
+        if let Some(record) = record {
+            std::fs::write(sandbox_dir.join("metadata.json"), record).unwrap();
+        }
+        let node = FakeNodeManager::default()
+            .unary("PauseSandbox", |_: PauseSandboxRequest| {
+                Ok(PauseSandboxResponse {})
+            })
+            .serve();
+        let service = SandboxManagerService::new_with_config(
+            conn,
+            SandboxManagerServiceOptions {
+                node_manager: node.connector(),
+                ..SandboxManagerServiceOptions::for_test_in(scratch.path())
+            },
+            crate::config::SandboxConfig {
+                empty_disk_slots: EmptyDiskSlots::new(setting).unwrap(),
+                ..Default::default()
+            },
+        );
+        Self {
+            service,
+            id,
+            node,
+            scratch,
+        }
+    }
+
+    async fn call(&self) -> Status {
+        let prepare: GuestPreparation = Arc::new(|_| Box::pin(async { Ok(()) }));
+        GUEST_PREPARATION
+            .scope(
+                prepare,
+                self.service.suspend(internal_request(SuspendRequest {
+                    sandbox_id: self.id.clone(),
+                    blocking: true,
+                    format: SuspendSnapshotFormat::Unspecified as i32,
+                })),
+            )
+            .await
+            .unwrap_err()
+    }
+
+    /// Every path under the cache root.
+    fn files(&self) -> Vec<std::path::PathBuf> {
+        let mut found = Vec::new();
+        let mut pending = vec![self.scratch.path().join("cache")];
+        while let Some(directory) = pending.pop() {
+            for entry in std::fs::read_dir(directory).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    pending.push(path.clone());
+                }
+                found.push(path);
+            }
+        }
+        found.sort();
+        found
+    }
+}
+
+#[tokio::test]
+async fn a_suspend_without_a_record_is_refused_before_the_pause() {
+    let bound = pplx_space_node_runtime_core::catalog::CompiledEnvironment::for_architecture(
+        pplx_space_cpu_arch::Arch::X86_64,
+    )
+    .unwrap()
+    .into_iter()
+    .find(|environment| environment.supports_memory_state())
+    .unwrap()
+    .definition()
+    .execution_requirements()
+    .unwrap();
+    for state in [SandboxState::Started, SandboxState::Paused] {
+        for (record, saved) in [(None, None), (Some(&b"{"[..]), None), (None, Some(&bound))] {
+            let case = format!("{state:?}, {record:?}, bound {}", saved.is_some());
+            let suspend = Suspend::new(state, 2, record);
+            // No launch recorded the count of this VM.
+            crate::db::forget_launched_empty_disk_slots(
+                &suspend.service.db_conn().unwrap(),
+                &suspend.id,
+            )
+            .unwrap();
+            if let Some(saved) = saved {
+                let db = suspend.service.db_conn().unwrap();
+                crate::db::upsert_sandbox_execution_metadata(&db, &suspend.id, saved).unwrap();
+            }
+            let before = snapshot(&suspend.service.db_conn().unwrap());
+            let files = suspend.files();
+
+            let status = suspend.call().await;
+
+            assert_eq!(
+                status.code(),
+                tonic::Code::FailedPrecondition,
+                "{case}: {status:?}"
+            );
+            assert!(
+                status.message().starts_with(&format!(
+                    "suspend refused: cannot read the recorded empty disk slots of sandbox {}: ",
+                    suspend.id
+                )),
+                "{case}: {status:?}"
+            );
+            assert!(
+                !status.message().contains(
+                    pplx_space_rpc_contracts::node_drain_signals::SUSPEND_SANDBOX_FAILED_MARKER
+                ),
+                "{case}: {status:?}"
+            );
+            // What the refusal left done, and its way out. A stop and a start
+            // write the record again only where it is missing and the start
+            // can do without it.
+            let restartable = record.is_none() && saved.is_none();
+            let way_out = if restartable {
+                "fewer slots than it has now, and with none where the setting is 0"
+            } else {
+                "copy out the data you need, or have an operator repair the record"
+            };
+            assert_eq!(
+                status.message().contains("stop and start"),
+                restartable,
+                "{case}: {status:?}"
+            );
+            for said in [
+                "; no snapshot was saved; ",
+                way_out,
+                "a guest update that was waiting, if any, was finished or cancelled",
+            ] {
+                assert!(status.message().contains(said), "{case}: {status:?}");
+            }
+            assert_unchanged(&case, &before, &suspend.service.db_conn().unwrap());
+            assert_eq!(suspend.node.calls(), Vec::<String>::new(), "{case}");
+            assert_eq!(suspend.files(), files, "{case}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_suspend_without_a_record_goes_on_where_the_node_gives_none() {
+    for (setting, builder) in [(0, false), (2, true)] {
+        let suspend = Suspend::new(SandboxState::Paused, setting, None);
+        if builder {
+            crate::db::update_user(
+                &suspend.service.db_conn().unwrap(),
+                &suspend.id,
+                &pplx_space_accounts::BUILDER_SANDBOX_OWNER,
+            )
+            .unwrap();
+        }
+
+        let status = suspend.call().await;
+
+        assert_eq!(
+            status.message(),
+            format!("db error: {TRIPWIRE}"),
+            "setting {setting}"
+        );
+    }
+}
+
+/// The node drain reads the failed sandbox's answer to stop asking.
+#[tokio::test]
+async fn a_failed_sandbox_keeps_its_own_suspend_answer() {
+    let suspend = Suspend::new(SandboxState::Failed, 2, None);
+
+    let status = suspend.call().await;
+
+    assert!(
+        status
+            .message()
+            .contains(pplx_space_rpc_contracts::node_drain_signals::SUSPEND_SANDBOX_FAILED_MARKER),
+        "{status:?}"
+    );
+}
+
+/// The suspend at the end of a pod leaves the sandbox as it was, and its job
+/// records why.
+#[tokio::test]
+async fn a_teardown_suspend_without_a_record_leaves_the_vm_and_records_why() {
+    let suspend = Suspend::new(SandboxState::Started, 2, None);
+    let sandbox_id: SandboxId = suspend.id.parse().unwrap();
+    let generation = pplx_space_sandbox_model::ExecutionGeneration::new(7).unwrap();
+    {
+        let db = suspend.service.db_conn().unwrap();
+        // No launch recorded the count of this VM.
+        crate::db::forget_launched_empty_disk_slots(&db, &suspend.id).unwrap();
+        crate::db::update_space_api_route_identity(
+            &db,
+            sandbox_id,
+            &pplx_space_sandbox_model::SpaceApiRouteIdentity {
+                execution_generation: Some(generation),
+                ..Default::default()
+            },
+            crate::auto_lifecycle_delete_receipts::RouteIdentityProvenance::Unfenced,
+        )
+        .unwrap();
+        crate::db::begin_teardown_suspend_operation(&db, &suspend.id, generation).unwrap();
+    }
+    let files = suspend.files();
+
+    let error = suspend
+        .service
+        .drive_teardown_suspend(sandbox_id, generation, SandboxEventTrigger::System)
+        .await
+        .unwrap_err();
+
+    assert!(
+        error.message().starts_with("suspend refused: "),
+        "{error:?}"
+    );
+    assert_eq!(suspend.node.calls(), Vec::<String>::new());
+    assert_eq!(suspend.files(), files);
+    let db = suspend.service.db_conn().unwrap();
+    let row = crate::db::get_sandbox(&db, &suspend.id).unwrap().unwrap();
+    assert_eq!(row.state, SandboxStatus::from(SandboxState::Started));
+    let job = crate::db::latest_teardown_suspend_operation(&db, &suspend.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        job.status,
+        crate::db::TeardownSuspendOperationStatus::Running
+    );
+    let recorded: String = db
+        .query_row(
+            "SELECT error FROM jobs WHERE job_id = ?1",
+            [job.job_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(recorded, error.message());
+}
+
+#[tokio::test]
+async fn a_suspend_with_a_failed_look_and_setting_0_goes_on() {
+    for record in [None, Some(&b"{"[..])] {
+        let suspend = Suspend::new(SandboxState::Paused, 0, record);
+        // A file where the jails' directory belongs fails every look into a jail.
+        let jails = suspend.scratch.path().join("cache").join("jails");
+        std::fs::write(&jails, b"").unwrap();
+        let looked = std::fs::symlink_metadata(jails.join(&suspend.id)).unwrap_err();
+        assert_ne!(looked.kind(), std::io::ErrorKind::NotFound);
+
+        let status = suspend.call().await;
+
+        assert_eq!(status.message(), format!("db error: {TRIPWIRE}"));
     }
 }

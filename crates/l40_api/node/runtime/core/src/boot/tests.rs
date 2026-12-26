@@ -29,6 +29,7 @@ pub(crate) fn input() -> GuestBoot<'static> {
         console: false,
         builder: false,
         source: BootSource::LinuxDirect,
+        empty_disk_slots: EmptyDiskSlots::default(),
     }
 }
 
@@ -525,5 +526,213 @@ fn balloon_device_json_matches_firecracker_contract_for_each_mode() {
         assert_eq!(firecracker::balloon_json(config), expected, "{config:?}");
         // What Firecracker reports back for the device maps to the same mode.
         assert_eq!(firecracker::balloon_mode(reported), config.mode());
+    }
+}
+
+fn firecracker_config(boot: &GuestBoot<'_>) -> Value {
+    serde_json::from_str(&configuration(RuntimeKind::Firecracker, boot).unwrap()).unwrap()
+}
+
+fn with_slots(count: u8) -> GuestBoot<'static> {
+    let mut boot = input();
+    boot.empty_disk_slots = EmptyDiskSlots::new(count).unwrap();
+    boot
+}
+
+fn fixture_rate_limiter() -> Value {
+    json!({
+        "bandwidth": { "size": 1_048_576, "refill_time": 1000 },
+        "ops": { "size": 100, "refill_time": 1000 }
+    })
+}
+
+fn root_drive() -> Value {
+    json!({
+        "drive_id": "rootfs",
+        "path_on_host": "/rootfs.ext4",
+        "is_root_device": true,
+        "is_read_only": false,
+        "rate_limiter": fixture_rate_limiter()
+    })
+}
+
+fn slot_drive(index: u8) -> Value {
+    json!({
+        "drive_id": format!("slot_{index}"),
+        "path_on_host": format!("/slot_{index}.img"),
+        "is_root_device": false,
+        "is_read_only": false,
+        "rate_limiter": fixture_rate_limiter()
+    })
+}
+
+#[test]
+fn firecracker_boots_the_root_disk_first_then_each_empty_slot_in_order() {
+    let without = firecracker_config(&with_slots(0));
+    assert_eq!(without["drives"], json!([root_drive()]));
+    for count in [1, 2, EmptyDiskSlots::MAX] {
+        let mut config = firecracker_config(&with_slots(count));
+        let mut expected = vec![root_drive()];
+        expected.extend((0..count).map(slot_drive));
+        assert_eq!(config["drives"], Value::Array(expected), "{count} slots");
+        // Slots change the drive list and nothing else: the kernel command
+        // line still names the root disk as the first drive.
+        config["drives"] = json!([root_drive()]);
+        assert_eq!(config, without, "{count} slots");
+        assert!(
+            config["boot-source"]["boot_args"]
+                .as_str()
+                .unwrap()
+                .contains(" root=/dev/vda ")
+        );
+    }
+    assert_eq!(
+        firecracker_config(&with_slots(2))["drives"][2],
+        json!({
+            "drive_id": "slot_1",
+            "path_on_host": "/slot_1.img",
+            "is_root_device": false,
+            "is_read_only": false,
+            "rate_limiter": fixture_rate_limiter()
+        })
+    );
+}
+
+#[test]
+fn firecracker_slots_take_the_root_disk_rate_limiter_or_none() {
+    let mut boot = with_slots(2);
+    boot.disk_rate = Some(RateLimiter {
+        bandwidth: TokenBucket {
+            size: 7,
+            refill_time_ms: 11,
+        },
+        operations: TokenBucket {
+            size: 13,
+            refill_time_ms: 17,
+        },
+    });
+    let limiter = json!({
+        "bandwidth": { "size": 7, "refill_time": 11 },
+        "ops": { "size": 13, "refill_time": 17 }
+    });
+    let drives = firecracker_config(&boot)["drives"].clone();
+    for drive in drives.as_array().unwrap() {
+        assert_eq!(drive["rate_limiter"], limiter, "{drive}");
+    }
+    // A boot with no disk limit, as a template build's, leaves every drive
+    // without one.
+    boot.disk_rate = None;
+    let drives = firecracker_config(&boot)["drives"].clone();
+    assert_eq!(drives.as_array().unwrap().len(), 3);
+    for drive in drives.as_array().unwrap() {
+        assert_eq!(drive.get("rate_limiter"), None, "{drive}");
+    }
+}
+
+#[test]
+fn cloud_hypervisor_refuses_empty_disk_slots_and_gvisor_stays_unsupported() {
+    for count in [1, EmptyDiskSlots::MAX] {
+        let error = configuration(RuntimeKind::CloudHypervisor, &with_slots(count)).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                BootConfigError::UnsupportedFeature {
+                    runtime: RuntimeKind::CloudHypervisor,
+                    feature: "empty disk slots",
+                }
+            ),
+            "{error}"
+        );
+        assert_eq!(
+            error.to_string(),
+            "empty disk slots is not qualified for runtime cloud-hypervisor"
+        );
+    }
+    for count in [0, 1] {
+        assert!(matches!(
+            configuration(RuntimeKind::Gvisor, &with_slots(count)),
+            Err(BootConfigError::UnsupportedRuntime(RuntimeKind::Gvisor))
+        ));
+    }
+}
+
+/// Every option the Firecracker adapter renders, on the other architecture.
+fn full_x86_64_input() -> GuestBoot<'static> {
+    let mut boot = input();
+    boot.guest.architecture = Arch::X86_64;
+    boot.console = true;
+    boot.huge_pages = true;
+    boot.network_rate = boot.disk_rate;
+    boot.balloon = Some(BalloonConfig::new(BalloonDevice::FreePageReporting, 1));
+    boot
+}
+
+/// What the adapters rendered before slots existed. A guest with zero slots
+/// must render it unchanged, byte for byte: templates and snapshots taken
+/// before slots boot and restore with it.
+struct RenderedBeforeSlots {
+    firecracker: &'static str,
+    firecracker_x86_64: &'static str,
+    cloud_hypervisor: &'static str,
+}
+
+/// serde_json writes the keys of an object sorted, unless a crate anywhere
+/// in the build turns on its `preserve_order` feature.
+const BEFORE_SLOTS_SORTED_KEYS: RenderedBeforeSlots = RenderedBeforeSlots {
+    firecracker: r#"{"boot-source":{"boot_args":"reboot=k panic=1 pci=off rw root=/dev/vda transparent_hugepage=never 8250.nr_uarts=0 ip=169.254.0.21::169.254.0.22:255.255.255.252:instance:eth0:off","kernel_image_path":"/vmlinux.bin"},"drives":[{"drive_id":"rootfs","is_read_only":false,"is_root_device":true,"path_on_host":"/rootfs.ext4","rate_limiter":{"bandwidth":{"refill_time":1000,"size":1048576},"ops":{"refill_time":1000,"size":100}}}],"machine-config":{"mem_size_mib":1024,"smt":false,"vcpu_count":2},"network-interfaces":[{"guest_mac":"02:00:00:00:00:01","host_dev_name":"tap0","iface_id":"eth0"}],"vsock":{"guest_cid":3,"uds_path":"/v.sock"}}"#,
+    firecracker_x86_64: r#"{"balloon":{"amount_mib":0,"deflate_on_oom":false,"free_page_hinting":false,"free_page_reporting":true,"stats_polling_interval_s":1},"boot-source":{"boot_args":"reboot=k panic=1 pci=off i8042.noaux i8042.nomux i8042.dumbkbd rw root=/dev/vda clocksource=kvm-clock transparent_hugepage=never 8250.nr_uarts=1 console=ttyS0 systemd.log_target=console systemd.log_level=info ip=169.254.0.21::169.254.0.22:255.255.255.252:instance:eth0:off","kernel_image_path":"/vmlinux.bin"},"drives":[{"drive_id":"rootfs","is_read_only":false,"is_root_device":true,"path_on_host":"/rootfs.ext4","rate_limiter":{"bandwidth":{"refill_time":1000,"size":1048576},"ops":{"refill_time":1000,"size":100}}}],"machine-config":{"huge_pages":"2M","mem_size_mib":1024,"smt":false,"vcpu_count":2},"network-interfaces":[{"guest_mac":"02:00:00:00:00:01","host_dev_name":"tap0","iface_id":"eth0","rx_rate_limiter":{"bandwidth":{"refill_time":1000,"size":1048576},"ops":{"refill_time":1000,"size":100}},"tx_rate_limiter":{"bandwidth":{"refill_time":1000,"size":1048576},"ops":{"refill_time":1000,"size":100}}}],"vsock":{"guest_cid":3,"uds_path":"/v.sock"}}"#,
+    cloud_hypervisor: r#"{"console":{"mode":"Off"},"cpus":{"boot_vcpus":2,"max_vcpus":2},"disks":[{"backing_files":false,"id":"rootfs","image_type":"Raw","path":"/rootfs.ext4","rate_limiter_config":{"bandwidth":{"refill_time":1000,"size":1048576},"ops":{"refill_time":1000,"size":100}},"readonly":false}],"landlock_enable":true,"landlock_rules":[{"access":"rw","path":"/state"}],"memory":{"hugepages":false,"shared":false,"size":1073741824,"thp":false},"net":[{"id":"eth0","mac":"02:00:00:00:00:01","num_queues":2,"tap":"tap0"}],"payload":{"cmdline":"reboot=k panic=1 net.ifnames=0 rw root=/dev/vda transparent_hugepage=never ip=169.254.0.21::169.254.0.22:255.255.255.252:instance:eth0:off","kernel":"/vmlinux.bin"},"serial":{"mode":"Off"},"vsock":{"cid":3,"id":"space-vsock","socket":"/v.sock"}}"#,
+};
+
+/// With `preserve_order` the keys come out in the order the adapter wrote
+/// them.
+const BEFORE_SLOTS_INSERTION_ORDER: RenderedBeforeSlots = RenderedBeforeSlots {
+    firecracker: r#"{"boot-source":{"kernel_image_path":"/vmlinux.bin","boot_args":"reboot=k panic=1 pci=off rw root=/dev/vda transparent_hugepage=never 8250.nr_uarts=0 ip=169.254.0.21::169.254.0.22:255.255.255.252:instance:eth0:off"},"drives":[{"drive_id":"rootfs","path_on_host":"/rootfs.ext4","is_root_device":true,"is_read_only":false,"rate_limiter":{"bandwidth":{"size":1048576,"refill_time":1000},"ops":{"size":100,"refill_time":1000}}}],"machine-config":{"vcpu_count":2,"mem_size_mib":1024,"smt":false},"network-interfaces":[{"iface_id":"eth0","guest_mac":"02:00:00:00:00:01","host_dev_name":"tap0"}],"vsock":{"guest_cid":3,"uds_path":"/v.sock"}}"#,
+    firecracker_x86_64: r#"{"boot-source":{"kernel_image_path":"/vmlinux.bin","boot_args":"reboot=k panic=1 pci=off i8042.noaux i8042.nomux i8042.dumbkbd rw root=/dev/vda clocksource=kvm-clock transparent_hugepage=never 8250.nr_uarts=1 console=ttyS0 systemd.log_target=console systemd.log_level=info ip=169.254.0.21::169.254.0.22:255.255.255.252:instance:eth0:off"},"drives":[{"drive_id":"rootfs","path_on_host":"/rootfs.ext4","is_root_device":true,"is_read_only":false,"rate_limiter":{"bandwidth":{"size":1048576,"refill_time":1000},"ops":{"size":100,"refill_time":1000}}}],"machine-config":{"vcpu_count":2,"mem_size_mib":1024,"smt":false,"huge_pages":"2M"},"network-interfaces":[{"iface_id":"eth0","guest_mac":"02:00:00:00:00:01","host_dev_name":"tap0","rx_rate_limiter":{"bandwidth":{"size":1048576,"refill_time":1000},"ops":{"size":100,"refill_time":1000}},"tx_rate_limiter":{"bandwidth":{"size":1048576,"refill_time":1000},"ops":{"size":100,"refill_time":1000}}}],"vsock":{"guest_cid":3,"uds_path":"/v.sock"},"balloon":{"amount_mib":0,"deflate_on_oom":false,"stats_polling_interval_s":1,"free_page_hinting":false,"free_page_reporting":true}}"#,
+    cloud_hypervisor: r#"{"cpus":{"boot_vcpus":2,"max_vcpus":2},"memory":{"size":1073741824,"shared":false,"hugepages":false,"thp":false},"payload":{"kernel":"/vmlinux.bin","cmdline":"reboot=k panic=1 net.ifnames=0 rw root=/dev/vda transparent_hugepage=never ip=169.254.0.21::169.254.0.22:255.255.255.252:instance:eth0:off"},"disks":[{"id":"rootfs","path":"/rootfs.ext4","readonly":false,"image_type":"Raw","backing_files":false,"rate_limiter_config":{"bandwidth":{"size":1048576,"refill_time":1000},"ops":{"size":100,"refill_time":1000}}}],"net":[{"id":"eth0","tap":"tap0","mac":"02:00:00:00:00:01","num_queues":2}],"vsock":{"id":"space-vsock","cid":3,"socket":"/v.sock"},"serial":{"mode":"Off"},"console":{"mode":"Off"},"landlock_enable":true,"landlock_rules":[{"path":"/state","access":"rw"}]}"#,
+};
+
+/// The rendering of the build this test runs in.
+fn rendered_before_slots() -> &'static RenderedBeforeSlots {
+    match json!({"b": 0, "a": 0}).to_string().as_str() {
+        r#"{"a":0,"b":0}"# => &BEFORE_SLOTS_SORTED_KEYS,
+        r#"{"b":0,"a":0}"# => &BEFORE_SLOTS_INSERTION_ORDER,
+        other => panic!("serde_json orders the keys of an object in an unknown way: {other}"),
+    }
+}
+
+#[test]
+fn zero_slots_render_the_configurations_from_before_slots_byte_for_byte() {
+    let before = rendered_before_slots();
+    assert_eq!(input().empty_disk_slots.count(), 0);
+    assert_eq!(
+        configuration(RuntimeKind::Firecracker, &input()).unwrap(),
+        before.firecracker
+    );
+    assert_eq!(
+        configuration(RuntimeKind::Firecracker, &full_x86_64_input()).unwrap(),
+        before.firecracker_x86_64
+    );
+    assert_eq!(
+        configuration(RuntimeKind::CloudHypervisor, &input()).unwrap(),
+        before.cloud_hypervisor
+    );
+}
+
+/// A build tests only the rendering of its own key order. This holds the
+/// other one to it: the two differ in the order of keys and in nothing else.
+#[test]
+fn both_key_orders_pin_the_same_configurations() {
+    let (sorted, inserted) = (&BEFORE_SLOTS_SORTED_KEYS, &BEFORE_SLOTS_INSERTION_ORDER);
+    for (sorted, inserted) in [
+        (sorted.firecracker, inserted.firecracker),
+        (sorted.firecracker_x86_64, inserted.firecracker_x86_64),
+        (sorted.cloud_hypervisor, inserted.cloud_hypervisor),
+    ] {
+        assert_ne!(sorted, inserted);
+        assert_eq!(
+            serde_json::from_str::<Value>(sorted).unwrap(),
+            serde_json::from_str::<Value>(inserted).unwrap()
+        );
     }
 }

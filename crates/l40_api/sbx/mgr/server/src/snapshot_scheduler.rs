@@ -7,6 +7,7 @@
 
 use std::collections::HashMap;
 use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -24,7 +25,7 @@ use pplx_space_artifact_model::SandboxArtifactMetadata;
 use pplx_space_events::{
     SandboxEventDetails, SandboxEventSource, SandboxEventType, emit_sandbox_event,
 };
-use pplx_space_execution_spec::SnapshotExecutionMetadata;
+use pplx_space_execution_spec::{EmptyDiskSlots, RuntimeKind, SnapshotExecutionMetadata};
 use pplx_space_node_mgr_client::proto::{
     CaptureVmStateRequest, PauseSandboxRequest, ResumeSandboxRequest, SyncGuestRequest,
 };
@@ -144,11 +145,201 @@ fn checkpoint_sidecar_execution_metadata(
     Ok(SnapshotExecutionMetadata::new(metadata.execution)?
         .with_cpu_budget(metadata.cpu_budget)
         .with_guest_memory(metadata.guest_memory)
+        .with_empty_disk_slots(metadata.empty_disk_slots)
         .with_host_cpu(pplx_space_execution_spec::HostCpu::current().cloned()))
 }
 
-fn write_snapshot_execution_sidecar(snapshot_dir: &str, sandbox_id: &str, snapshot_name: &str) {
-    let sandbox_metadata_path = pplx_space_host_layout::paths::sandbox_metadata_path(sandbox_id);
+/// The sandbox's `metadata.json` under `cache_root`. The directory name is
+/// the one the host layout gives the sandbox, so every spelling of its ID
+/// names the file the layout names.
+pub(crate) fn sandbox_metadata_path_in(cache_root: &Path, sandbox_id: &str) -> PathBuf {
+    let layout_dir = pplx_space_host_layout::paths::sandbox_cache_dir(sandbox_id);
+    let directory = Path::new(&layout_dir)
+        .file_name()
+        .unwrap_or(std::ffi::OsStr::new(sandbox_id));
+    cache_root.join(directory).join("metadata.json")
+}
+
+/// Starts the error of a record that is not there, as against one that is there
+/// and cannot be read.
+const NO_RECORD: &str = "no metadata.json at ";
+
+/// The empty disk slots the sandbox's record on this node holds. `Err` when
+/// there is no record or it cannot be read; neither is a count of zero. Each
+/// launch writes the record, so a sandbox without one has lost it.
+pub(crate) fn recorded_empty_disk_slots(metadata_path: &Path) -> Result<EmptyDiskSlots, String> {
+    let bytes = match std::fs::read(metadata_path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(format!("{NO_RECORD}{}", metadata_path.display()));
+        }
+        Err(error) => return Err(format!("read {}: {error}", metadata_path.display())),
+    };
+    serde_json::from_slice::<SandboxArtifactMetadata>(&bytes)
+        .map(|metadata| metadata.empty_disk_slots)
+        .map_err(|error| format!("parse {}: {error}", metadata_path.display()))
+}
+
+/// The way out of a capture that is refused over a missing record that the start
+/// can do without. It reads no count, so it gives the node's setting. A draining node
+/// refuses that start until its drain is cancelled.
+const STOP_AND_START: &str = "a stop ends the VM and what is in its memory is lost, and the next start takes the slot count from this node's setting, so the sandbox can come back with fewer slots than it has now, and with none where the setting is 0; to go on, delete the sandbox, or, after cancelling any drain of its node, stop and start the sandbox to write the record again";
+
+/// The way out where a stop can leave the sandbox unable to start: over a root
+/// disk on the node, a start refuses a damaged record, and takes a missing one
+/// for an execution that a saved environment does not match.
+const DO_NOT_STOP: &str = "this refusal leaves the VM as it is; do not stop the sandbox, because a stop may leave it unable to start; copy out the data you need, or have an operator repair the record";
+
+/// What to tell of a capture refused because the slots cannot be counted, from
+/// the error of the read of the record and the sandbox's saved execution.
+pub(crate) fn way_out_of_refused_capture(
+    error: &str,
+    sandbox: &crate::db::SandboxRow,
+) -> &'static str {
+    let names_an_environment = sandbox
+        .execution_metadata
+        .as_ref()
+        .is_some_and(|saved| saved.environment().is_some());
+    if error.starts_with(NO_RECORD) && !names_an_environment {
+        STOP_AND_START
+    } else {
+        DO_NOT_STOP
+    }
+}
+
+/// The jail root of the sandbox's Firecracker VM. A test with a cache root of
+/// its own keeps the jails beneath that root.
+fn sandbox_jail_root_in(cache_root: &Path, sandbox_id: &str) -> PathBuf {
+    #[cfg(test)]
+    if cache_root != Path::new(pplx_space_host_layout::paths::SANDBOX_CACHE_DIR) {
+        return cache_root.join("jails").join(sandbox_id);
+    }
+    #[cfg(not(test))]
+    let _ = cache_root;
+    pplx_space_host_layout::paths::jail_root(sandbox_id)
+}
+
+/// Why the jail of a VM gave no list of its slot files.
+#[derive(Debug, thiserror::Error)]
+enum UnseenJail {
+    #[error("no jail at {}", .0.display())]
+    Absent(PathBuf),
+    #[error("{0}")]
+    LookFailed(String),
+}
+
+/// The capture that asks for the count.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SlotCountUse {
+    Checkpoint,
+    /// A suspend, a donor clone or a template's base snapshot.
+    OtherCapture,
+}
+
+/// The names of the empty disk slot files in the jail at `jail_root`. A jail
+/// that is not there was not looked at: a VM that is gone is no VM without
+/// slots.
+fn empty_disk_slot_files(jail_root: &Path) -> Result<Vec<String>, UnseenJail> {
+    let present = |path: &Path| match std::fs::symlink_metadata(path) {
+        Ok(found) => Ok(Some(found)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(UnseenJail::LookFailed(format!(
+            "look at {}: {error}",
+            path.display()
+        ))),
+    };
+    if !present(jail_root)?.is_some_and(|found| found.is_dir()) {
+        return Err(UnseenJail::Absent(jail_root.to_path_buf()));
+    }
+    let mut files = Vec::new();
+    for slot in EmptyDiskSlots::new(EmptyDiskSlots::MAX)
+        .into_iter()
+        .flat_map(EmptyDiskSlots::slots)
+    {
+        let name = slot.file_name();
+        if present(&jail_root.join(&name))?.is_some() {
+            files.push(name);
+        }
+    }
+    Ok(files)
+}
+
+/// The empty disk slots the sandbox has, from `recorded`, the read of its
+/// record. A record that cannot be read is not a count of zero: the count is
+/// then the one its VM was `launched` with, or what the jail of the VM shows.
+/// Slot files of a VM with no count are returned, by name, for the caller to
+/// refuse with. A jail that gave no list of them refuses only where this node's
+/// setting is above 0 and no launch recorded a count: at 0 the count is zero.
+pub(crate) fn empty_disk_slots_of_sandbox(
+    recorded: Result<EmptyDiskSlots, String>,
+    launched: Option<EmptyDiskSlots>,
+    config: &crate::config::SandboxConfig,
+    sandbox: &crate::db::SandboxRow,
+    cache_root: &Path,
+    use_of_count: SlotCountUse,
+) -> Result<EmptyDiskSlots, String> {
+    recorded.or_else(|error| {
+        // Only a Firecracker guest boots with slots. An unknown runtime is
+        // taken as that one.
+        let other_runtime = sandbox
+            .execution_metadata
+            .as_ref()
+            .is_some_and(|saved| saved.runtime().kind != RuntimeKind::Firecracker);
+        if other_runtime {
+            return Ok(EmptyDiskSlots::default());
+        }
+        if let Some(slots) = launched.filter(|slots| !slots.is_zero()) {
+            return Ok(slots);
+        }
+        match empty_disk_slot_files(&sandbox_jail_root_in(cache_root, &sandbox.id)) {
+            Ok(files) if files.is_empty() => Ok(EmptyDiskSlots::default()),
+            Ok(files) => Err(format!(
+                "{error}; the jail of its VM holds {}",
+                files.join(", ")
+            )),
+            Err(unseen) => match launched {
+                Some(none) => Ok(none),
+                None if config.empty_disk_slots.is_zero() => {
+                    tracing::warn!(
+                        sandbox_id = %sandbox.id,
+                        %error,
+                        %unseen,
+                        "the disk slot count is not recorded and the jail was not looked at: taken as none"
+                    );
+                    Ok(EmptyDiskSlots::default())
+                }
+                None => {
+                    if use_of_count == SlotCountUse::Checkpoint
+                        && matches!(unseen, UnseenJail::LookFailed(_))
+                    {
+                        crate::metrics::sandbox::worker::sandbox_checkpoint_refused_jail_unread();
+                    }
+                    Err(format!(
+                        "{error}; {unseen}; no launch recorded the count of its VM"
+                    ))
+                }
+            },
+        }
+    })
+}
+
+/// A checkpoint's `runtime.json` was not written. Holds the empty disk slots
+/// of the sandbox's record when the record was read at that time, and `None`
+/// when it was not.
+struct SidecarNotWritten(Option<EmptyDiskSlots>);
+
+/// Write the checkpoint's `runtime.json` from the sandbox's record at
+/// `sandbox_metadata_path`. `Ok` only when the file is on disk. Every failure
+/// is logged and returned for the caller to decide: a checkpoint of a VM
+/// without empty disk slots is complete without the file, one of a VM with
+/// slots is not.
+fn write_snapshot_execution_sidecar(
+    snapshot_dir: &str,
+    sandbox_metadata_path: &Path,
+    sandbox_id: &str,
+    snapshot_name: &str,
+) -> Result<(), SidecarNotWritten> {
+    let sandbox_metadata_path = sandbox_metadata_path.display().to_string();
     let bytes = match std::fs::read(&sandbox_metadata_path) {
         Ok(bytes) => bytes,
         Err(error) => {
@@ -159,7 +350,7 @@ fn write_snapshot_execution_sidecar(snapshot_dir: &str, sandbox_id: &str, snapsh
                 %error,
                 "failed to read sandbox execution metadata for scheduled snapshot"
             );
-            return;
+            return Err(SidecarNotWritten(None));
         }
     };
     let metadata = match serde_json::from_slice::<SandboxArtifactMetadata>(&bytes) {
@@ -172,9 +363,10 @@ fn write_snapshot_execution_sidecar(snapshot_dir: &str, sandbox_id: &str, snapsh
                 %error,
                 "failed to parse sandbox execution metadata for scheduled snapshot"
             );
-            return;
+            return Err(SidecarNotWritten(None));
         }
     };
+    let not_written = SidecarNotWritten(Some(metadata.empty_disk_slots));
     let execution = match checkpoint_sidecar_execution_metadata(metadata) {
         Ok(execution) => execution,
         Err(error) => {
@@ -184,7 +376,7 @@ fn write_snapshot_execution_sidecar(snapshot_dir: &str, sandbox_id: &str, snapsh
                 %error,
                 "sandbox execution metadata is not valid for scheduled snapshot"
             );
-            return;
+            return Err(not_written);
         }
     };
     let path = format!("{snapshot_dir}/runtime.json");
@@ -197,7 +389,7 @@ fn write_snapshot_execution_sidecar(snapshot_dir: &str, sandbox_id: &str, snapsh
                 %error,
                 "failed to serialize scheduled snapshot execution metadata"
             );
-            return;
+            return Err(not_written);
         }
     };
     if let Err(error) = write_file_atomic(&path, &contents) {
@@ -208,7 +400,9 @@ fn write_snapshot_execution_sidecar(snapshot_dir: &str, sandbox_id: &str, snapsh
             %error,
             "failed to write scheduled snapshot execution metadata"
         );
+        return Err(not_written);
     }
+    Ok(())
 }
 
 const CACHE_DIR: &str = pplx_space_host_layout::paths::SANDBOX_CACHE_DIR;
@@ -261,6 +455,20 @@ pub struct CheckpointContext {
     /// The artifact locks each capture takes, admitting it as a node-local
     /// artifact producer.
     pub(crate) write_gate: crate::service::write_gate::NodeWriteGate,
+    /// This node's sandbox settings: a checkpoint needs the empty disk slots
+    /// the node gives a sandbox.
+    pub(crate) config: crate::config::SandboxConfig,
+    /// The sandbox cache root: [`CACHE_DIR`], or a test's own root.
+    pub(crate) cache_root: PathBuf,
+}
+
+#[cfg(test)]
+impl CheckpointContext {
+    /// A cache root that nothing creates, for a test whose checkpoints read
+    /// and write no file.
+    pub(crate) fn absent_cache_root() -> PathBuf {
+        std::env::temp_dir().join(format!("space-sbx-mgr-test-{}", uuid::Uuid::now_v7()))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -918,8 +1126,13 @@ pub async fn do_checkpoint(
     let sandbox_id_typed = sandbox_id
         .parse::<SandboxId>()
         .map_err(|error| format!("invalid sandbox ID: {error}"))?;
+    // The sandbox's record holds the empty disk slots the VM booted with. It
+    // is read here, before any state changes, so that a checkpoint that
+    // cannot know the count can be refused with the VM untouched.
+    let sandbox_metadata_path = sandbox_metadata_path_in(&ctx.cache_root, sandbox_id);
+    let recorded_slots = recorded_empty_disk_slots(&sandbox_metadata_path);
     // 1. Read sandbox, check state, and transition to Checkpointing atomically
-    let (previous_state, execution_fence, execution) = {
+    let (previous_state, execution_fence, execution, slots_before_the_pause) = {
         let db = lock_db(ctx)?;
         let sandbox =
             crate::db::read::sandbox(&db, sandbox_id).map_err(|e| format!("db error: {e}"))?;
@@ -976,12 +1189,32 @@ pub async fn do_checkpoint(
         // The check above admits only an unowned started or paused row.
         let previous_state = sandbox.state.lifecycle();
 
+        // A VM may have slots that its record cannot count, and a checkpoint
+        // without their count restores without the drives.
+        let launched = crate::db::launched_empty_disk_slots(&db, sandbox_id)
+            .map_err(|e| format!("db error: {e}"))?;
+        let slots_before_the_pause = empty_disk_slots_of_sandbox(
+            recorded_slots,
+            launched,
+            &ctx.config,
+            &sandbox,
+            &ctx.cache_root,
+            SlotCountUse::Checkpoint,
+        )
+        .map_err(|error| {
+            let way_out = way_out_of_refused_capture(&error, &sandbox);
+            format!(
+                "checkpoint refused: cannot read the recorded empty disk slots of sandbox {sandbox_id}: {error}; no snapshot was saved; {way_out}"
+            )
+        })?;
+
         // Transition to Checkpointing while still holding the lock
         begin_checkpoint_state(&db, sandbox_id)?;
         (
             previous_state,
             sandbox.node_execution_fence(),
             sandbox.execution_metadata.clone(),
+            slots_before_the_pause,
         )
     };
     if previous_state == SandboxState::Started {
@@ -1057,7 +1290,10 @@ pub async fn do_checkpoint(
     // This captures disk state at the exact pause point. VM state files (vmstate, memory)
     // are then written into this same directory, making it a self-contained checkpoint.
     // Uses node-manager RPC (runs as root) for btrfs operations.
-    let snapshot_dir = format!("{CACHE_DIR}/{sandbox_id}/snapshots/{snapshot_name}");
+    let snapshot_dir = format!(
+        "{}/{sandbox_id}/snapshots/{snapshot_name}",
+        ctx.cache_root.display()
+    );
     if let Err(e) = node_client
         .create_btrfs_snapshot(
             pplx_space_node_mgr_client::proto::CreateBtrfsSnapshotRequest {
@@ -1186,7 +1422,34 @@ pub async fn do_checkpoint(
         "full",
         retention_tier,
     );
-    write_snapshot_execution_sidecar(&snapshot_dir, sandbox_id, snapshot_name);
+    if let Err(not_written) = write_snapshot_execution_sidecar(
+        &snapshot_dir,
+        &sandbox_metadata_path,
+        sandbox_id,
+        snapshot_name,
+    ) {
+        // The saved VM state names the slot drives. Without `runtime.json` a
+        // restore takes the path of a snapshot from before the count existed
+        // and boots none, so this checkpoint is not one to keep.
+        let slots = not_written.0.unwrap_or(slots_before_the_pause);
+        if slots.count() > 0 {
+            let error = format!(
+                "checkpoint {snapshot_name} of a VM with {} empty disk slots has no runtime.json; a restore would boot it without them",
+                slots.count()
+            );
+            let error = match lifecycle_error {
+                Some(reason) => format!("{error}; {reason}"),
+                None => error,
+            };
+            return Err(discard_incomplete_checkpoint(
+                &mut node_client,
+                sandbox_id,
+                snapshot_name,
+                error,
+            )
+            .await);
+        }
+    }
 
     Ok(match lifecycle_error {
         Some(reason) => CheckpointCompletion::CompleteWithLifecycleError(reason),

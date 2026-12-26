@@ -287,3 +287,38 @@ fn an_unencrypted_checkpoint_may_name_no_template() {
     materialize(root.path(), &staged(), &requested, Some(b"{}"), false).unwrap();
     assert!(root.path().join("metadata.json").exists());
 }
+
+/// A staged disk gets the request's record byte for byte, so the count of
+/// empty disk slots the sandbox manager put in it reaches `metadata.json`.
+#[test]
+fn a_staged_disk_writes_the_empty_disk_slots_of_the_record_it_is_sent() {
+    use pplx_space_execution_spec::EmptyDiskSlots;
+
+    let id = requested().sandbox_id;
+    for count in [0u8, 3] {
+        let slots = EmptyDiskSlots::new(count).unwrap();
+        let json = serde_json::to_string(
+            &SandboxArtifactMetadata::new(
+                id,
+                ExecutionMetadata::initial_firecracker(Arch::X86_64, vec![]),
+                TemplateName::parse("base").unwrap(),
+                None,
+            )
+            .with_empty_disk_slots(slots),
+        )
+        .unwrap();
+        let record = validated_metadata(&id.to_string(), &json).unwrap().unwrap();
+        let root = staged_checkpoint_with(None);
+
+        assert_eq!(
+            materialize(root.path(), &staged(), &requested(), Some(&record), false).unwrap(),
+            (StagedDiskPart::Written, StagedDiskPart::NotRequested),
+            "count {count}"
+        );
+
+        let written = fs::read(root.path().join("metadata.json")).unwrap();
+        assert_eq!(written, json.as_bytes(), "count {count}");
+        let parsed: SandboxArtifactMetadata = serde_json::from_slice(&written).unwrap();
+        assert_eq!(parsed.empty_disk_slots, slots, "count {count}");
+    }
+}

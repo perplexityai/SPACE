@@ -26,6 +26,14 @@ impl SandboxManagerService {
             .unwrap_err()
     }
 
+    /// What the drain's report says of `id`, which its plan refuses.
+    pub(in crate::service) fn drain_report_reason(&self, id: &str) -> String {
+        self.begin_drain(1, EVACUATE).unwrap();
+        let reads = self.read_plan_reads().unwrap();
+        let pass = plan(&reads.rows, &reads.inputs);
+        reason_of(&pass, id, "refused").unwrap()
+    }
+
     pub(in crate::service) async fn run_retained_upload_pass(&self) {
         let reads = self.read_plan_reads().unwrap();
         let mut pass = plan(&reads.rows, &reads.inputs);
@@ -4898,6 +4906,100 @@ fn insert_in_status(conn: &crate::db::Connection, status: SandboxStatus) -> Stri
     id
 }
 
+/// A paused sandbox with guest maintenance waiting and no record is refused
+/// for the maintenance by the Suspend RPC and the drain alike.
+#[tokio::test]
+async fn a_drain_and_a_suspend_give_one_reason_for_a_paused_guest_update() {
+    use crate::db::guest_updates::{Action, Admission, Intent, admit};
+    let conn = crate::db::test_conn();
+    let sandbox = pplx_space_sandbox_model::SandboxId::new();
+    let id = sandbox.to_string();
+    crate::db::fixture::insert_test_sandbox(&conn, &id, SandboxState::Stopped);
+    let episode = crate::db::test_fixtures::state_write_fixtures::begin_cold_start(&conn, &id);
+    assert!(crate::db::mark_start_succeeded(&conn, &id, Some(episode.id)).unwrap());
+    let execution = crate::db::read::sandbox(&conn, &id)
+        .unwrap()
+        .unwrap()
+        .node_execution_id
+        .unwrap();
+    let intent = Intent {
+        operation: uuid::Uuid::now_v7(),
+        sandbox,
+        execution,
+        action: Action::Restart,
+        force: false,
+        configuration_revision: 1,
+    };
+    let deadline = jiff::Timestamp::now().as_second() + 360;
+    assert!(matches!(
+        admit(&conn, intent, deadline).unwrap(),
+        Admission::Accepted(_)
+    ));
+    crate::db::test_fixtures::state_write_fixtures::force_state(&conn, &id, SandboxState::Paused);
+    let scratch = tempfile::tempdir().unwrap();
+    let service = SandboxManagerService::new_with_config(
+        conn,
+        crate::service::SandboxManagerServiceOptions::for_test_in(scratch.path()),
+        crate::config::SandboxConfig {
+            empty_disk_slots: pplx_space_execution_spec::EmptyDiskSlots::new(2).unwrap(),
+            ..Default::default()
+        },
+    );
+
+    let report = preview_then_drain(&service, DrainScans::default()).await;
+    let refused = service
+        .suspend(crate::service::activation_support::internal_request(
+            crate::proto::SuspendRequest {
+                sandbox_id: id.clone(),
+                blocking: true,
+                format: 0,
+            },
+        ))
+        .await
+        .unwrap_err();
+
+    assert!(
+        refused.message().contains("guest maintenance"),
+        "{refused:?}"
+    );
+    assert!(
+        report.pending[0].reason.ends_with(&format!(
+            "the node refuses its suspend: can't be made durable: {}",
+            refused.message()
+        )),
+        "{:?}: {refused:?}",
+        report.pending
+    );
+}
+
+/// The planner leaves a pool member to the warm pool, so the drain asks
+/// nothing of its record.
+#[tokio::test]
+async fn a_drain_reads_no_record_for_a_pool_member() {
+    let scratch = tempfile::tempdir().unwrap();
+    let conn = crate::db::test_conn();
+    let member = insert_in_status(&conn, SandboxState::Started.into());
+    crate::db::set_pool_template(&conn, &member, Some("seed")).unwrap();
+    let other = insert_in_status(&conn, SandboxState::Started.into());
+    // No launch recorded the count of this VM.
+    crate::db::forget_launched_empty_disk_slots(&conn, &other).unwrap();
+    let service = SandboxManagerService::new_with_config(
+        conn,
+        crate::service::SandboxManagerServiceOptions::for_test_in(scratch.path()),
+        crate::config::SandboxConfig {
+            empty_disk_slots: pplx_space_execution_spec::EmptyDiskSlots::new(2).unwrap(),
+            ..Default::default()
+        },
+    );
+
+    let reads = service.read_plan_reads().unwrap();
+
+    let row = |id: &str| reads.rows.iter().find(|row| row.sandbox_id == id).unwrap();
+    assert_eq!(row(&member).suspend_refusal, None);
+    assert_eq!(row(&member).snapshot_bytes, 0);
+    assert!(row(&other).suspend_refusal.is_some());
+}
+
 /// Delete `sandbox_id` as the Delete RPC does: admission's `deleting` and
 /// intent, then the row-intent completion that removes the row.
 fn delete_sandbox(conn: &crate::db::Connection, sandbox_id: &str) {
@@ -6396,5 +6498,58 @@ fn valid_orphan_coverage() -> pplx_space_node_mgr_client::proto::OrphanInventory
     OrphanInventoryCoverage {
         gateway_run_dirs: S::Enumerated.into(),
         root_forward_chain: S::Absent.into(),
+    }
+}
+
+/// The drain asks what the Suspend RPC would refuse. A sandbox whose slots
+/// cannot be counted is reported as refused, not as work for the drain.
+#[tokio::test]
+async fn a_drain_reports_a_suspend_that_a_lost_record_refuses() {
+    use SandboxState as S;
+    let scratch = tempfile::tempdir().unwrap();
+    let conn = crate::db::test_conn();
+    let lost = [S::Started, S::Paused].map(|state| insert_in_status(&conn, state.into()));
+    let recorded = insert_in_status(&conn, S::Started.into());
+    // No launch recorded the count of this VM.
+    for id in &lost {
+        crate::db::forget_launched_empty_disk_slots(&conn, id).unwrap();
+    }
+    let directory = scratch.path().join("cache").join(&recorded);
+    std::fs::create_dir_all(&directory).unwrap();
+    let record = pplx_space_artifact_model::SandboxArtifactMetadata::new(
+        recorded.parse().unwrap(),
+        pplx_space_execution_spec::ExecutionMetadata::initial_firecracker(
+            pplx_space_cpu_arch::Arch::X86_64,
+            vec![],
+        ),
+        "seed".parse().unwrap(),
+        None,
+    );
+    std::fs::write(
+        directory.join("metadata.json"),
+        serde_json::to_vec(&record).unwrap(),
+    )
+    .unwrap();
+    let service = SandboxManagerService::new_with_config(
+        conn,
+        crate::service::SandboxManagerServiceOptions::for_test_in(scratch.path()),
+        crate::config::SandboxConfig {
+            empty_disk_slots: pplx_space_execution_spec::EmptyDiskSlots::new(2).unwrap(),
+            ..Default::default()
+        },
+    );
+
+    let report = preview_then_drain(&service, DrainScans::default()).await;
+
+    assert_eq!(report.pending.len(), 3);
+    for entry in &report.pending {
+        let refused = entry.reason.contains(
+            "the node refuses its suspend: can't be made durable: suspend refused: \
+             cannot read the recorded empty disk slots of sandbox",
+        );
+        assert_eq!(refused, lost.contains(&entry.sandbox_id), "{entry:?}");
+        if refused {
+            assert_eq!(entry.wait(), WireWait::External, "{entry:?}");
+        }
     }
 }

@@ -48,24 +48,35 @@ impl DiskIoCeiling {
         self.0.map(NonZeroU64::get)
     }
 
-    /// A missing/disabled limiter is unlimited. Preserve lower assignments and
-    /// bandwidth, and retain the current refill window when reducing a rate.
-    fn update(self, configuration: &Value) -> Result<Option<(String, TokenBucket)>, Status> {
+    /// The operations buckets to lower: of the root drive and of every other
+    /// writable drive. A missing/disabled limiter is unlimited. Preserve lower
+    /// assignments and bandwidth, and retain the current refill window when
+    /// reducing a rate.
+    fn update(self, configuration: &Value) -> Result<Vec<(String, TokenBucket)>, Status> {
         if self.0.is_none() {
-            return Ok(None);
+            return Ok(Vec::new());
         }
-        let roots: Vec<_> = configuration
+        let drives = configuration
             .get("drives")
             .and_then(Value::as_array)
-            .ok_or_else(|| Status::failed_precondition("Firecracker config has no drives"))?
-            .iter()
-            .filter(|drive| drive.get("is_root_device").and_then(Value::as_bool) == Some(true))
-            .collect();
-        let [drive] = roots.as_slice() else {
+            .ok_or_else(|| Status::failed_precondition("Firecracker config has no drives"))?;
+        let is_root =
+            |drive: &&Value| drive.get("is_root_device").and_then(Value::as_bool) == Some(true);
+        if drives.iter().filter(is_root).count() != 1 {
             return Err(Status::failed_precondition(
                 "expected exactly one root drive",
             ));
-        };
+        }
+        drives
+            .iter()
+            .filter(|drive| {
+                is_root(drive) || drive.get("is_read_only").and_then(Value::as_bool) != Some(true)
+            })
+            .filter_map(|drive| self.drive_update(drive).transpose())
+            .collect()
+    }
+
+    fn drive_update(self, drive: &Value) -> Result<Option<(String, TokenBucket)>, Status> {
         let id = drive
             .get("drive_id")
             .and_then(Value::as_str)
@@ -75,19 +86,19 @@ impl DiskIoCeiling {
                         .bytes()
                         .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
             })
-            .ok_or_else(|| Status::failed_precondition("invalid root drive identity"))?;
+            .ok_or_else(|| Status::failed_precondition("invalid drive identity"))?;
         let ops = drive.pointer("/rate_limiter/ops");
         let bucket =
             ops.filter(|value| !value.is_null())
                 .map(|ops| {
                     let size = ops.get("size").and_then(Value::as_u64).ok_or_else(|| {
-                        Status::failed_precondition("invalid root operations size")
+                        Status::failed_precondition("invalid drive operations size")
                     })?;
                     let refill_time_ms = ops
                         .get("refill_time")
                         .and_then(Value::as_u64)
                         .ok_or_else(|| {
-                            Status::failed_precondition("invalid root operations refill time")
+                            Status::failed_precondition("invalid drive operations refill time")
                         })?;
                     Ok::<_, Status>(TokenBucket {
                         size,
@@ -95,10 +106,9 @@ impl DiskIoCeiling {
                     })
                 })
                 .transpose()?;
-        let Some(bucket) = self.capped_bucket(bucket)? else {
-            return Ok(None);
-        };
-        Ok(Some((id.to_owned(), bucket)))
+        Ok(self
+            .capped_bucket(bucket)?
+            .map(|bucket| (id.to_owned(), bucket)))
     }
 
     fn capped_bucket(self, bucket: Option<TokenBucket>) -> Result<Option<TokenBucket>, Status> {
@@ -206,33 +216,33 @@ impl DiskIoCeiling {
     }
 
     pub(super) fn clamp_config(self, config: &mut Value) -> Result<bool, Status> {
-        let Some((id, bucket)) = self.update(config)? else {
-            return Ok(false);
-        };
-        let drive = config
-            .get_mut("drives")
-            .and_then(Value::as_array_mut)
-            .and_then(|drives| {
-                drives.iter_mut().find(|drive| {
-                    drive.get("drive_id").and_then(Value::as_str) == Some(id.as_str())
+        let updates = self.update(config)?;
+        for (id, bucket) in &updates {
+            let drive = config
+                .get_mut("drives")
+                .and_then(Value::as_array_mut)
+                .and_then(|drives| {
+                    drives.iter_mut().find(|drive| {
+                        drive.get("drive_id").and_then(Value::as_str) == Some(id.as_str())
+                    })
                 })
-            })
-            .and_then(Value::as_object_mut)
-            .ok_or_else(|| Status::failed_precondition("invalid root drive"))?;
-        let limiter = drive.entry("rate_limiter").or_insert(Value::Null);
-        if limiter.is_null() {
-            *limiter = json!({});
+                .and_then(Value::as_object_mut)
+                .ok_or_else(|| Status::failed_precondition("invalid drive"))?;
+            let limiter = drive.entry("rate_limiter").or_insert(Value::Null);
+            if limiter.is_null() {
+                *limiter = json!({});
+            }
+            limiter
+                .as_object_mut()
+                .ok_or_else(|| Status::failed_precondition("invalid drive rate limiter"))?
+                .insert(
+                    "ops".to_owned(),
+                    json!({
+                        "size":bucket.size,"refill_time":bucket.refill_time_ms,"one_time_burst":0
+                    }),
+                );
         }
-        limiter
-            .as_object_mut()
-            .ok_or_else(|| Status::failed_precondition("invalid drive rate limiter"))?
-            .insert(
-                "ops".to_owned(),
-                json!({
-                    "size":bucket.size,"refill_time":bucket.refill_time_ms,"one_time_burst":0
-                }),
-            );
-        Ok(true)
+        Ok(!updates.is_empty())
     }
 
     pub(super) async fn enforce(
@@ -250,17 +260,20 @@ impl DiskIoCeiling {
         {
             return Ok(Enforcement::AwaitingSnapshot);
         }
-        let Some((id, bucket)) = self.update(&configuration)? else {
+        let updates = self.update(&configuration)?;
+        if updates.is_empty() {
             return Ok(Enforcement::Verified { updated: false });
-        };
-        client
-            .update_drive_operations(&id, bucket.size, bucket.refill_time_ms)
-            .await
-            .map_err(api_error)?;
+        }
+        for (id, bucket) in updates {
+            client
+                .update_drive_operations(&id, bucket.size, bucket.refill_time_ms)
+                .await
+                .map_err(api_error)?;
+        }
         // An unchanged limiter is not patched: periodically replenishing the
         // bucket would itself let a guest exceed its sustained allowance.
         let observed = client.configuration().await.map_err(api_error)?;
-        if self.update(&observed)?.is_some() {
+        if !self.update(&observed)?.is_empty() {
             return Err(Status::unavailable(
                 "Firecracker did not apply the disk IOPS ceiling",
             ));
@@ -277,7 +290,7 @@ fn default_bucket(rate: u64) -> TokenBucket {
 }
 
 fn api_error(error: crate::fc_api::FcApiError) -> Status {
-    Status::unavailable(format!("enforce rootfs disk IOPS ceiling: {error}"))
+    Status::unavailable(format!("enforce disk IOPS ceiling: {error}"))
 }
 
 /// A verification is valid only for this particular leased VM. The cache is

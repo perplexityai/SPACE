@@ -1913,6 +1913,14 @@ pub(super) fn spawn_resume_clock_sync(
     reason: pplx_space_spaced_host_client::proto::ResumeReason,
     operation: &'static str,
 ) {
+    // A test that answers for the host owns no spaced-host socket to notify.
+    #[cfg(test)]
+    if super::auth_lookup::RESUME_HOST_ANSWERS
+        .try_with(|()| ())
+        .is_ok()
+    {
+        return;
+    }
     // Intentionally outside lifecycle drain: this five-second best-effort
     // notification invalidates host readiness and updates the guest clock,
     // but never writes manager lifecycle persistence. Shutdown may abandon it.

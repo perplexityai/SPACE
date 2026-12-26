@@ -154,7 +154,7 @@ because disabling it by mistake would leave every create queued forever.
 | `SPACE_RUNTIME_SUPERVISOR_USAGE_INTERVAL_SECS` | 300 | Seconds between two usage observations of one metered sandbox (see `SPACE_SANDBOX_USAGE_ACCOUNTING`), from 30 to 3600. Running time is confirmed about once a minute, so a shorter interval adds little. The supervisor reads it once at startup from the node's environment file, and a value outside the range makes it exit. |
 | `SPACE_NODEMGR_BTRFS_BALANCE_ENABLED` | on | |
 | `SPACE_NODEMGR_DISK_IO_RESERVATION_ENABLED` | off | |
-| `SPACE_NODEMGR_DISK_IO_MAX_OPERATIONS_PER_SEC` | unset | Operator ceiling for each Firecracker root drive. Set a positive integer (for example `1000`) on node-manager and restart it. Applies to new boots, restores and running VMs, independently of saved assignments. See [guest disk I/O](space/design/guest-io.md#operator-ceiling). |
+| `SPACE_NODEMGR_DISK_IO_MAX_OPERATIONS_PER_SEC` | unset | Operator ceiling for each writable drive of a Firecracker VM. Set a positive integer (for example `1000`) on node-manager and restart it. Applies to new boots, restores and running VMs, independently of saved assignments. See [guest disk I/O](space/design/guest-io.md#operator-ceiling). |
 | `SPACE_NODEMGR_FIREWALL_RULES_SYNC_ENABLED` | off | Whether a worker's node-manager, on Linux, takes firewall rule assignments from node-ctl, applies them to every sandbox network namespace, and answers verification rounds under manager epoch 1. The first accepted assignment binds the node ID it names, recorded in `/space/run/node-manager/firewall-assignment.json`, and assignments for any other node ID are refused; to rebind, drain the worker or keep it out of launch service, stop node-manager, delete that file, restart it, then restart node-ctl so it delivers, and return the worker to launch service once that delivery is accepted; from the restart until that delivery is accepted, launches go unchecked, on whatever rules their slots last had, unless its record is in place but couldn't be made durable. On, once a worker has accepted an assignment, each pool slot that a create, a pooled reset, startup recovery or ready adoption makes ready gets that assignment installed and read back first (revalidation reads first and installs only on a mismatch), which adds that nft work; a slot whose nft install fails still becomes ready and reports `INSTALL_REFUSED`, and one whose install job panics becomes ready unverified and without `INSTALL_REFUSED`; either way, its launch reads the slot back and installs on a mismatch. One whose namespace can't be opened for the install isn't made ready until a retry reaches nft. While the record can't be read or isn't durable, a slot becomes ready with no install at all, and launches are refused. At startup, recovery reads the accepted ruleset back in each degraded idle slot it finds healthy, holding the slot meanwhile, and installs it on a mismatch before marking it Ready, unless that install job panics, as above. A sandbox start that finds every free slot held this way, as during create, reset or repair, is refused rather than waiting. It also gates every sandbox launch: each goes ahead only once its own slot reads back as matching it. Before the first acceptance, launches go ahead unchecked; a record that can't be read, one in place but not made durable, or an ended binding, refuses them. A launch doesn't wait for the node-wide pass to finish: it waits at most 30 s in all for an assignment being accepted and, if the pass is applying the launch's own slot at that moment, for that one slot's apply (the pass leaves a slot a launch holds until the end of its run), then reads its own slot back and, unless it already matches, installs the assignment there and reads it again, under nft's 2 × 5 s, 120 s and 2 × 5 s budgets, so the check can take about 170 s plus untimed slot-store and scheduling waits: longer than node-manager's 120 s request limit, which the launch's preparation also spends. A launch request that hits that limit first fails with `DEADLINE_EXCEEDED`, but node-manager still finishes the check and launches only on a match. An assignment being accepted behind a slow launch holds back every new launch on that worker until the delivery's deadline (node-ctl's 10 s, or up to 100 s when it carries a question), and a launch still behind it after 30 s is refused with "an acceptance is still running". Only a replay of the accepted assignment holds back no launch, and still reruns the node-wide pass if its last run had finished, or otherwise joins the run in progress, which doesn't recheck the slots it already reached; an older generation, the same generation with another revision, another node's assignment or one that doesn't decode takes the order as before, so queued behind a slow launch it holds back new launches and is then refused. Each refusal logs a warning and counts `node_mgr.firewall_rules.launch_refused`, tagged with its `reason`; compare it with the count of `node_mgr.lifecycle.handler_ms{method:LaunchSandbox}`. Only the runtime launch is checked: a restore's snapshot load and resume, and a standalone boot, run after it, so an assignment accepted in between reaches that guest only when the node-wide pass reaches its slot, as for any running guest; a resume un-pauses a guest that was checked on a slot that stays leased, and sidecars need no check, since the rules filter only traffic from the guest's tap. One restarting over a readable record reruns the node-wide pass from it and admits launches whose slot reads back as matching it, with no new delivery, even under a new node ID. A slot whose install nft refused, timed out, was killed or couldn't start reports `INSTALL_REFUSED` with nft's error until an install there verifies, or until a newer assignment generation is accepted, which forgets the error without one. Meanwhile a read that finds the slot matching reports it `VERIFIED`, and a later mismatching read reports the remembered error again. That memory is in-process only, so after a restart the slot's revalidation or the pass installs again and a repeated failure is reported anew. Before accepting a new generation, node-manager installs and reads back its ruleset in a fresh network namespace no sandbox uses, under one 5 s nft budget that starts after untimed scheduling and namespace creation, without holding up launches, and never accepts one that doesn't hold there, so the node keeps its accepted assignment and launches on it. That refusal is answered with nft's error, logged at warn and counted as `node_mgr.firewall_rules.assignment_trial` with `outcome:refused`; the check charges the item's attempt as "the node refused the install" with that error, the next round's delivery tries it again, as does node-ctl's refetch (see `SPACE_NODECTL_FIREWALL_RULES_REFETCH_SECS`), and the item fails once its attempts are spent. A trial that can't finish or tell is `outcome:untested` and refuses the delivery as unavailable, so node-ctl retries it, and an item whose rounds stay unanswered ends as no current proof at its attempt deadline. Replays and older generations aren't tried. Under a node-wide binding, node-manager then installs and reads it back in one idle Ready slot, under the same 5 s budget, while holding back new launches, and answers a refusal there as it does a trial's; one that can't tell or finds every idle slot held refuses the delivery as unavailable, and each try counts as an `assignment_trial` too. With no idle Ready slot, or a slot store that can't list them, the generation is accepted on the trial alone, so a ruleset only the pool's slots refuse still reaches the record. Only one slot is tried, so a refusal particular to another slot still shows only as that slot's `INSTALL_REFUSED`. A slot keeps what its try left until its next apply reads it back, so before the first acceptance a launch on it runs unchecked on that, even a ruleset that wasn't accepted. Before this is allowed outside Kind, the Internal API, cluster controller and node-ctl in the rollback floor must read that reason and a node's refusal: an older controller can't read a node's report that holds either, and leaves every later check of that node waiting until it rolls forward, and an older node-ctl drops nft's error, and drops a node's refusal so the Internal API refuses that report as malformed. To take the control plane back to a release that reads a slot's `INSTALL_REFUSED` but not a node's refusal, leave this on, so launches stay gated on each worker's accepted record, and turn `SPACE_NODECTL_FIREWALL_RULES_ENABLED` off on each worker and restart its node-ctl, which then fetches, syncs and reports nothing. Confirm each worker's node-ctl logged `firewall rules delivery` with `delivers` false, since one still delivering can store a refusal at any time. Wait 300 s, the firewall rules store's `REPORT_MAX_AGE`, after the last of those restarts, since a report sent before one can still be accepted while its round is pending and younger than that; meanwhile those workers' rounds go unanswered, so an item can end as no current proof. Then strip the stored node refusals with `UPDATE firewall_rules_node_observations SET accepted_report = accepted_report - 'install_refused' WHERE accepted_report ? 'install_refused'`, which that controller reads as an unsettled answer and asks again. Before downgrading, and again once every Internal API replica runs that release, confirm `SELECT count(*) FROM firewall_rules_node_observations WHERE accepted_report ? 'install_refused'` returns 0; if not, find the worker still delivering, turn it off, wait 300 s again and strip again. Turn node-ctl delivery back on only once every Internal API replica runs that release, which refuses a node's refusal as malformed instead of storing it. The strip repairs no slot's `INSTALL_REFUSED`, so a controller older than that reason still leaves those checks waiting. This setting also needs node-ctl delivery and Internal API enrollment for the same workers, or no assignment arrives and launches stay unchecked until the first acceptance. With those, a rollout issues its targets an assignment, and a worker registered after a start that has none is saved on the adopted revision, if there is one, by its first Fetch, and moved to the rollout's by its completion if it's live then. A record this release can't read, such as one a newer release wrote, refuses deliveries and launches until a release that can read it starts, or until the file is removed and node-ctl delivers again, which needs no node-manager restart; drain the worker or keep it out of launch service until that delivery is accepted; launches go unchecked once a delivery carrying an assignment reopens the store with none accepted; one whose record is in place but couldn't be made durable leaves the store unavailable, refusing launches until a later such delivery reopens it. node-ctl retries a refused delivery from a startup or wake pass after 1 s, doubling up to 60 s (a refetch's pass waits for the next refetch), and delivers at once when it restarts. Read at startup, which logs the value it read and its decision; an unrecognized value reads as off. |
 | `SPACE_NODECTL_ADVERTISE_SANDBOX_RESOURCE_CAPACITY` | off | node-ctl with the Kubernetes controller: also advertise the node's sandbox capacity on the Node's `status.capacity`, beside `space.pplx.net/network-slots`, as `space.pplx.net/sandbox-vcpu` (node-manager's `SPACE_NODEMGR_VCPU_ADMISSION_MAX_CONFIGURED_VCPUS` bound, or `4294967295` when unbounded, so vCPU never limits placement there) and `space.pplx.net/sandbox-memory-mib` (`MemTotal` less node-manager's memory admission reserve, capped at `SPACE_NODEMGR_MEMORY_ADMISSION_MAX_CONFIGURED_MEMORY_MIB` when that is set). Like `network-slots`, each is the node's total, not what is free: kube-scheduler subtracts the requests of the pods already bound to the node. While node-manager can't read node memory, node-ctl keeps the Node's current memory value; turning the switch off withdraws both resources. Step 1 of the two-step rollout: turn it on for every node-ctl, check that every worker Node lists both resources, then turn on `SPACE_SANDBOX_POD_RESOURCE_REQUESTS`. node-ctl writes all three resources in one status apply, so where a Node status admission fence enforces the resources node-ctl may write (on Kind, the node-ctl chart's allowlist), install the fence that admits `sandbox-vcpu` and `sandbox-memory-mib` before turning this on: an older fence denies the whole apply, `network-slots` included, and leaves network-slot capacity stale. To recover, turn this off and let node-ctl reconcile. A listed resource doesn't prove a current report: a node-manager that reports no sandbox capacity leaves both values as they were, and unreadable memory leaves the memory value, so before step 2 also check that every worker's node-manager runs a release that reports sandbox capacity. Read at startup. |
 | `SPACE_NODECTL_FIREWALL_RULES_REFETCH_SECS` | 300 | node-ctl on workers that deliver firewall rules (`SPACE_NODECTL_FIREWALL_RULES_ENABLED` on): how often, in seconds, it fetches its assignment again when no `FirewallRulesChanged` wake came, so an assignment whose wake was lost, or whose Sync was refused or never answered, still reaches node-manager without a restart. `0` turns it off; any other value is moved into 60..=86400; blank or unset is the default, and an unreadable value logs a warning and reads as the default. Each refetch is due its period, plus or minus 25% at random, after the last pass ended, so workers started together drift apart, and it runs only between passes, never alongside one: a wake during a refetch adds one more pass, as during any other. A refetch runs a wake's path, with one saving: when the fetched assignment (node ID, generation and revision) is the one node-manager last accepted from this node-ctl, it syncs nothing, unless a round about that generation is pending (one about another, as an abort leaves, isn't asked), when it sends that question alone, which doesn't rerun the node-wide pass; it takes node-manager's round-cache lock and, for a new round, waits for any running pass and then for other rounds' sweeps. So an unchanged, accepted refetch costs one Fetch on the Internal API (a few indexed reads, no writes) and no node-manager call. A ruleset node-manager refused is synced again by the first refetch at least 3600 s after the refusal, or sooner when a round about it is pending and still young enough to ask, since each Sync reruns node-manager's trial install; a wake still syncs it at once. Every refusal logs an error with nft's message, and node-manager counts each such trial as `node_mgr.firewall_rules.assignment_trial` with `outcome:refused`, so a worker that keeps refusing shows in both about once an hour, on its last accepted rules, until node-manager accepts or its assignment changes. A refetch whose Fetch, Sync or Report fails isn't retried: it logs a warning, and the next refetch, or a wake meanwhile, fetches again. node-ctl remembers node-manager's answer in memory only, from the Sync's reply; a Sync with no reply in time, or one that fails, forgets it, as does a question sent alone that gets no observation, so the next refetch syncs in full. Outside a round it can't see node-manager lose an assignment it accepted, as when its record is deleted, so restart node-ctl after that. A refetch that finds an assignment different from the last one synced logs it at info, since a wake should have delivered it. Keep it on wherever the cluster controller sets `SPACE_FIREWALL_RULES_CONTROLLER_OFFLINE_SKIP_AFTER_SECS`: completion moves a target it skips to the adopted revision, and a worker that misses that wake gets the revision only from a refetch or a restart. Read at startup and logged, as `refetch_secs`, with the `firewall rules delivery` line. |
@@ -569,6 +569,127 @@ free-page hinting then runs one hinting pass bounded by this time; timeouts and
 errors are logged and the snapshot proceeds. Unset, suspend makes no balloon
 calls.
 
+### Empty disk slots
+
+A Firecracker sandbox can cold-boot with empty disk slots: small placeholder
+drives after its root disk, so that a disk can be put in one later without a
+restart of the VM. `empty_disk_slots` in the node's `/space/etc/sandbox.toml`
+sets how many:
+
+```toml
+empty_disk_slots = 2
+```
+
+The default is 0: the VM boots with its root disk alone, and its configuration
+is the one from before slots existed. The largest count is
+`EmptyDiskSlots::MAX` in `crates/l20_domain/execution/spec`; a node refuses to
+load a larger one. The sandbox manager reads the file only when it starts, so
+restart it after you edit the setting.
+
+The setting counts when a sandbox cold-boots: when it is created without a
+snapshot to restore, started after a stop, or moved to a new runtime version.
+It does not count for Cloud Hypervisor or gVisor sandboxes, nor for the sandbox
+of a template build; those boot with no slot.
+
+A VM restored from a snapshot has the slots that snapshot recorded, whatever
+the setting is at that time. A pool donor or a template's base snapshot made
+before the setting was raised gives its sandboxes the old count until it is
+made again.
+
+A sandbox keeps the slots it had. Its cold boot takes the larger of the setting
+and the count the sandbox recorded on the node at its last boot or restore, so
+a lower setting takes no slot away, and neither does 0.
+
+Slot `i` is the drive `slot_<i>`, a sparse 1 MiB file `slot_<i>.img` in the root
+of the VM's Firecracker jail
+(`/space/cache/firecracker/jails/firecracker/<sandbox id>/root`), writable, with
+the rate limiter of the root disk. The node creates the files when it launches
+the VM and refuses the launch when it cannot.
+
+Raise `empty_disk_slots` above 0 only when the whole cluster runs a release
+that has this setting: the control plane (API, internal API and cluster
+controller), every node manager and every sandbox manager. Upgrade them in
+that order, then set it. Test a boot, a snapshot and a restore with slots on,
+with the jailer and the product guest, in a separate deployment before
+production. An older release does not know the count. For example, an internal
+API on the older release registers a snapshot without it, and a node manager
+on the older release creates no slot files.
+
+A downgrade to a release without this setting is not supported once a sandbox or
+a snapshot with slots exists, stopped sandboxes included. Setting the count back
+to 0 gives no slot to a sandbox that has none; it takes none from a sandbox or a
+snapshot that has them, and ending the VMs does not either. No procedure for
+such a downgrade has been tested.
+
+Two files carry the count. The sandbox's `metadata.json` is written with schema
+version 5 when the count is above 0; a sandbox with a guest image keeps schema
+version 4 and adds the count. An older sandbox manager refuses to read that file
+in either version. The `runtime.json` of a checkpoint has no version of its own:
+an older reader takes the file and drops the count. This is why the rule above
+is for the whole cluster.
+
+A checkpoint of a VM with slots is complete only when its `runtime.json` holds
+the count. When the sandbox's `metadata.json` is missing or cannot be read, a
+checkpoint, a suspend, a clone of a pool donor and a template's base snapshot
+take the count the VM was launched with, which the sandbox manager writes to its
+database before each launch. Where that count is 0 or not recorded, they look
+for slot files in the VM's jail. Where the jail holds one, they are refused and
+no snapshot is saved. Where it holds none, they go on with a count of 0. Where
+there is no jail, or the look at it fails, they go on with 0 if the launch
+recorded 0. With no count recorded, they are refused if the node's setting is
+above 0 and go on with 0 if it is 0. No count is recorded for a sandbox whose
+database row was rebuilt from what was found on the node, until its next launch.
+So at 0, such a sandbox that was restored with slots, with no readable record and
+no jail to look in, is captured with a count of 0, without its drives.
+A checkpoint refused after a failed look is counted as
+`sandbox.checkpoint.refused_jail_unread`. A Cloud Hypervisor or gVisor sandbox
+has no slot.
+
+A `metadata.json` that is there and does not parse is not the same as a missing
+one. A donor clone and a base snapshot read it again after their capture for the
+rest of what they record, and fail then, also where the count was taken as 0.
+
+Where one is refused, a suspend of a running sandbox has by then finished
+or cancelled a guest update that was waiting; a paused sandbox with one waiting
+is refused for that first, and a resume settles it. A node drain reports such a
+sandbox as one it cannot make durable.
+
+Where the record is missing and the sandbox's saved execution names no
+environment, stopping and starting the sandbox writes the record again with the
+node's setting as the count, so the sandbox can come back with fewer slots than
+it had, and with none where the setting is 0. A stop ends the VM and what is in
+its memory is lost. On a draining node, undrain the node and let the cancel
+finish before the stop and the start: a drain doesn't move a stopped sandbox,
+and the node refuses to start one. Or delete the sandbox, and its disk with it.
+
+Do not stop the sandbox where the record is there and cannot be read, or where
+it is missing and the saved execution names an environment. A stop may then
+leave it unable to start: over a root disk on the node, a start refuses a
+damaged record, and takes a missing one for an execution other than the saved
+one. The refusal itself leaves the VM as it is. Copy out the data you need, or
+have an operator repair the record.
+
+A pool donor is deleted.
+
+When the count is known and `runtime.json` cannot be written, as when
+`metadata.json` is lost, the checkpoint fails and node-manager is asked to
+delete its directory. The delete can fail; the incomplete directory then stays,
+and the error names the checkpoint to delete. With no slots, a checkpoint goes
+as before.
+
+A suspend, a donor clone and a base snapshot read the record again for the
+count they record, so the same holds for one lost between the two reads: a
+refusal then comes to a suspend before its capture, and to a clone and a base
+snapshot after it. The VM is left paused. After a refused clone the donor's `snapshot/` directory keeps the
+captured files, with no new `runtime.json`. A refused base snapshot removes its
+staged files.
+
+Never lower `empty_disk_slots` to 0 on a node that still runs VMs with slots:
+drain the node first, with the setting unchanged, and see that none is left.
+Then leave the node drained, so that no snapshot with slots is restored on it,
+until the setting is raised again or the node is retired. A restored VM has its
+snapshot's slots whatever the setting is, and if it is refused a capture as
+above, a stop and a start can bring it back with none.
 
 ## Object storage and snapshots
 

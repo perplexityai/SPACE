@@ -3,7 +3,7 @@ use super::*;
 fn configuration(operations: Value) -> Value {
     json!({"drives":[{"drive_id":"rootfs","is_root_device":true,"rate_limiter":{
         "ops":operations,"bandwidth":{"size":3145728000_u64,"refill_time":30000}
-    }},{"drive_id":"data","is_root_device":false}]})
+    }},{"drive_id":"data","is_root_device":false,"is_read_only":true}]})
 }
 
 #[test]
@@ -63,6 +63,112 @@ fn operator_ceiling_preserves_lower_assignments_bandwidth_and_other_drives() {
         builder["drives"][0]["rate_limiter"]
             .get("bandwidth")
             .is_none()
+    );
+}
+
+/// A cold boot gives every empty disk slot the root drive's assigned limit. A
+/// node ceiling below it bounds each writable drive, not the root drive alone.
+#[test]
+fn a_cold_boot_config_caps_every_writable_drive() {
+    let assigned = json!({"ops":{"size":300000,"refill_time":30000},
+        "bandwidth":{"size":1024,"refill_time":1000}});
+    let drive = |id: &str, root: bool, read_only: bool, limiter: &Value| {
+        json!({"drive_id":id,"is_root_device":root,"is_read_only":read_only,
+            "rate_limiter":limiter})
+    };
+    let mut config = json!({"drives":[
+        drive("rootfs", true, false, &assigned),
+        drive("slot_0", false, false, &assigned),
+        drive("slot_1", false, false, &Value::Null),
+        drive("image", false, true, &assigned),
+    ]});
+    let ceiling = DiskIoCeiling::parse(Some("1000")).unwrap();
+
+    assert!(ceiling.clamp_config(&mut config).unwrap());
+
+    for index in 0..3 {
+        let limiter = &config["drives"][index]["rate_limiter"];
+        assert_eq!(limiter["ops"]["size"], 30000, "drive {index}");
+        assert_eq!(limiter["ops"]["refill_time"], 30000, "drive {index}");
+    }
+    assert_eq!(
+        config["drives"][1]["rate_limiter"]["bandwidth"],
+        assigned["bandwidth"]
+    );
+    assert_eq!(config["drives"][3]["rate_limiter"], assigned);
+}
+
+/// A running or restored VM is patched drive by drive, and verified only when
+/// every writable drive is within the ceiling.
+#[tokio::test]
+async fn live_enforcement_patches_every_writable_drive() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let directory = tempfile::tempdir().unwrap();
+    let socket = directory.path().join("fc.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let server = tokio::spawn(async move {
+        let limited = json!({"ops":{"size":300000,"refill_time":30000}});
+        let mut config = json!({"drives":[
+            {"drive_id":"rootfs","is_root_device":true,"is_read_only":false,"rate_limiter":limited},
+            {"drive_id":"slot_0","is_root_device":false,"is_read_only":false,"rate_limiter":limited},
+        ]});
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let request = loop {
+                let mut bytes = [0_u8; 4096];
+                let count = stream.read(&mut bytes).await.unwrap();
+                assert!(count > 0);
+                request.extend_from_slice(&bytes[..count]);
+                let text = String::from_utf8_lossy(&request);
+                let Some((header, body)) = text.split_once("\r\n\r\n") else {
+                    continue;
+                };
+                let length = header
+                    .to_ascii_lowercase()
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length:")?.trim().parse().ok())
+                    .unwrap_or(0);
+                if body.len() >= length {
+                    break text.into_owned();
+                }
+            };
+            let mut body = "{}".to_owned();
+            if let Some(patch) = request.strip_prefix("PATCH /drives/") {
+                let id = patch.split(' ').next().unwrap().to_owned();
+                let update: Value =
+                    serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+                let drives = config["drives"].as_array_mut().unwrap();
+                let drive = drives.iter_mut().find(|d| d["drive_id"] == *id).unwrap();
+                drive["rate_limiter"]["ops"] = update["rate_limiter"]["ops"].clone();
+                sent.send((id, update["rate_limiter"]["ops"]["size"].clone()))
+                    .unwrap();
+            } else {
+                body = config.to_string();
+            }
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+        }
+    });
+    let ceiling = DiskIoCeiling::parse(Some("500")).unwrap();
+
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        ceiling.enforce(&crate::fc_api::FcApiClient::new(&socket)),
+    )
+    .await
+    .unwrap();
+    server.abort();
+
+    assert_eq!(result.unwrap(), Enforcement::Verified { updated: true });
+    let patched: Vec<_> = std::iter::from_fn(|| received.try_recv().ok()).collect();
+    assert_eq!(
+        patched,
+        ["rootfs", "slot_0"].map(|id| (id.to_owned(), json!(15000)))
     );
 }
 

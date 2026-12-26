@@ -256,12 +256,15 @@ fn staged_disk_metadata_json(
         crate::service::tail_support::checkpoint_execution_metadata(&checkpoint.to_string_lossy())
             .map_err(super::node_effects::artifact_read_refusal)?;
     let (cpu_budget, guest_memory) = (producer.cpu_budget(), producer.guest_memory());
+    // The checkpoint's VM had these slots; the staged disk is the same sandbox's.
+    let empty_disk_slots = producer.empty_disk_slots();
     Ok(
         crate::service::tail_support::sandbox_artifact_metadata_json(
             sandbox,
             producer.into_execution(),
             cpu_budget,
             guest_memory,
+            empty_disk_slots,
         )?,
     )
 }

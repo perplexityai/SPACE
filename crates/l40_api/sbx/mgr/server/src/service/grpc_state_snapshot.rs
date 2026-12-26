@@ -1278,6 +1278,8 @@ impl SandboxManagerService {
                 health_lifecycle: self.watchdog.lifecycle_epochs(),
                 node_manager: self.node_manager.clone(),
                 write_gate: self.write_gate.clone(),
+                config: self.config.clone(),
+                cache_root: self.cache_root().to_path_buf(),
             };
 
             let completion = crate::snapshot_scheduler::do_checkpoint(&ctx, id, &snapshot_name)
@@ -1956,6 +1958,7 @@ impl SandboxManagerService {
                 req.cache_partition.as_deref(),
                 sandbox.execution_metadata.as_ref(),
             )?;
+            self.refuse_base_snapshot_without_slot_count(&db, &sandbox)?;
             sandbox
                 .state
                 .transition(SandboxState::Checkpointing)
@@ -1965,8 +1968,11 @@ impl SandboxManagerService {
         };
 
         let staging_dir = format!(
-            "{CACHE_DIR}/{}/template-snapshot-staging/{}vcpu-{}mib",
-            sandbox.id, req.vcpu, req.memory_mib
+            "{}/{}/template-snapshot-staging/{}vcpu-{}mib",
+            self.cache_root().display(),
+            sandbox.id,
+            req.vcpu,
+            req.memory_mib
         );
         let checkpoint_started = Instant::now();
         tracing::debug!(
@@ -2026,8 +2032,14 @@ impl SandboxManagerService {
             )
             .map_err(|e| Status::internal(format!("rename vmstate -> vmstate.base: {e}")))?;
 
-            let snapshot_execution = sandbox_snapshot_execution_metadata(&sandbox)
-                .map_err(|error| Status::failed_precondition(error.to_string()))?;
+            // Read again: a record lost during the capture is not a count of
+            // zero.
+            let empty_disk_slots =
+                self.refuse_base_snapshot_without_slot_count(&*self.db_conn()?, &sandbox)?;
+            let snapshot_execution =
+                sandbox_snapshot_execution_metadata_in(self.cache_root(), &sandbox)
+                    .map_err(|error| Status::failed_precondition(error.to_string()))?
+                    .with_empty_disk_slots(empty_disk_slots);
             let runtime_metadata =
                 serde_json::to_vec_pretty(&snapshot_execution).map_err(|error| {
                     Status::internal(format!(

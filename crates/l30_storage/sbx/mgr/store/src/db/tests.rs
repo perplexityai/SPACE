@@ -10998,3 +10998,111 @@ fn cleanup_and_eviction_keep_the_capture_attempt_until_physical_work_settles() {
 }
 
 mod published_suspend;
+
+/// The launched slot count belongs to one VM. A later launch replaces it, one
+/// by an older release, which writes neither column and boots no slot, ends
+/// it, and a row an older release inserts has none to lose.
+#[test]
+fn a_launched_slot_count_never_outlives_its_execution() {
+    use pplx_space_execution_spec::EmptyDiskSlots;
+
+    let conn = test_conn();
+    let id = "019d84bd-280d-7331-99c6-b63377f3a3a2";
+    insert_test_sandbox(
+        &conn,
+        TestSandboxInsert::new(id, "slots", SandboxState::Started),
+    );
+    let read = || launched_empty_disk_slots(&conn, id).unwrap();
+    let launch = |execution: &str| {
+        conn.execute(
+            "UPDATE sandboxes SET node_execution_id = ?2 WHERE id = ?1",
+            rusqlite::params![id, execution],
+        )
+        .unwrap();
+    };
+    let count = |slots: u8| EmptyDiskSlots::new(slots).unwrap();
+    // The insert names no slot column, as an older release's does not.
+    assert_eq!(read(), Some(count(0)));
+
+    launch("first");
+    set_launched_empty_disk_slots(&conn, id, count(2)).unwrap();
+    assert_eq!(read(), Some(count(2)));
+    set_launched_empty_disk_slots(&conn, id, count(3)).unwrap();
+    assert_eq!(read(), Some(count(3)));
+    // Rolled back, launched again, rolled forward.
+    launch("by an older release");
+    assert_eq!(read(), Some(count(0)));
+    set_launched_empty_disk_slots(&conn, id, count(1)).unwrap();
+    assert_eq!(read(), Some(count(1)));
+
+    forget_launched_empty_disk_slots(&conn, id).unwrap();
+    assert_eq!(read(), None);
+    launch("by an older release, again");
+    assert_eq!(read(), None);
+}
+
+#[test]
+fn a_predecessor_handed_back_by_cleanup_does_not_keep_the_failed_launch_count() {
+    use pplx_space_execution_spec::EmptyDiskSlots;
+    use pplx_space_node_mgr_protocol::execution_fence::ExecutionFence;
+
+    let conn = test_conn();
+    let id = "019d84bd-280d-7331-99c6-b63377f3a3a2";
+    insert_test_sandbox(
+        &conn,
+        TestSandboxInsert::new(id, "slots", SandboxState::Stopped),
+    );
+    let (first, failed) = (
+        SandboxActivationAttemptId::new(),
+        SandboxActivationAttemptId::new(),
+    );
+    let activate = |current: SandboxActivationAttemptId, previous: Option<String>, slots: u8| {
+        conn.execute(
+            "UPDATE sandboxes SET node_execution_id = ?2, previous_node_execution_id = ?3,
+             node_execution_retired = 0 WHERE id = ?1",
+            rusqlite::params![id, current.to_string(), previous],
+        )
+        .unwrap();
+        set_launched_empty_disk_slots(&conn, id, EmptyDiskSlots::new(slots).unwrap()).unwrap();
+    };
+    activate(first, None, 2);
+    activate(failed, Some(first.to_string()), 3);
+
+    let fence = ExecutionFence::new(failed, Some(first));
+    assert!(acknowledge_node_cleanup(&conn, id, fence, Some(first)).unwrap());
+
+    // Neither launch's count: there is no VM to have one.
+    assert_eq!(
+        launched_empty_disk_slots(&conn, id).unwrap(),
+        Some(EmptyDiskSlots::default())
+    );
+}
+
+#[test]
+fn the_launched_slot_migration_goes_down_and_up_over_a_recorded_count() {
+    use pplx_space_execution_spec::EmptyDiskSlots;
+
+    let conn = test_conn();
+    let id = "019d84bd-280d-7331-99c6-b63377f3a3a2";
+    insert_test_sandbox(
+        &conn,
+        TestSandboxInsert::new(id, "slots", SandboxState::Started),
+    );
+    set_launched_empty_disk_slots(&conn, id, EmptyDiskSlots::new(2).unwrap()).unwrap();
+
+    conn.execute_batch(include_str!(
+        "../../../../../../../db/sandbox-manager/20261226150000_sandbox_launched_empty_disk_slots.down.sql"
+    ))
+    .unwrap();
+    launched_empty_disk_slots(&conn, id).unwrap_err();
+    conn.execute_batch(include_str!(
+        "../../../../../../../db/sandbox-manager/20261226150000_sandbox_launched_empty_disk_slots.up.sql"
+    ))
+    .unwrap();
+
+    // The count is gone with the columns: the row reads as an older one.
+    assert_eq!(
+        launched_empty_disk_slots(&conn, id).unwrap(),
+        Some(EmptyDiskSlots::default())
+    );
+}

@@ -65,8 +65,8 @@ Node-manager accepts `SPACE_NODEMGR_DISK_IO_MAX_OPERATIONS_PER_SEC`, a positive
 integer maximum for each VM's root-drive operations/s. Unset means no operator
 ceiling; the assigned default remains 10,000 operations/s. For example, setting
 it to `1000` bounds a 10,000 operations/s assignment at 1,000 while leaving a
-500 operations/s assignment unchanged. Bandwidth and additional drives are
-unchanged. The ceiling also covers builder VMs on nodes where it is configured.
+500 operations/s assignment unchanged. It applies to the root drive and to every other writable drive, each with its own
+allowance. Bandwidth and read-only drives are unchanged. The ceiling also covers builder VMs on nodes where it is configured.
 An empty, zero, malformed or out-of-range value prevents node-manager startup.
 To leave builds exempt, configure worker node-manager workloads rather than
 shared worker/builder values.
@@ -77,7 +77,7 @@ the ceiling in their jail configuration. Configuration is published through a
 pinned source and temporary-file rename, with no file or directory fsync,
 whether or not a ceiling is set. The unset case preserves the original bytes.
 Snapshot loads clamp the saved assignment before applying it, then verify the
-loaded drive before adoption or resume. Reusing an existing cold-boot VM also
+loaded drives before adoption or resume. Reusing an existing cold-boot VM also
 verifies the ceiling before returning its launch response. An idle restore
 launch skips that check until `RestoreVmState` installs the drives. The sweep
 keeps a VM with no drives pending, without a failure or a verified-cache entry.

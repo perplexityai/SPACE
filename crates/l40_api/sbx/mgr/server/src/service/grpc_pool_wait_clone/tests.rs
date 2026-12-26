@@ -1123,3 +1123,273 @@ async fn a_hung_node_is_refused_at_the_liveness_bound_before_the_donor_lock() {
         1
     );
 }
+
+/// A paused pool donor whose cache directory, under the test's own root, holds
+/// `record` as its `metadata.json`, on a node whose setting is `setting` empty
+/// disk slots. The template resolves and node-manager's capture fails, so a
+/// clone that is not refused before its capture stops there.
+struct PausedDonor {
+    service: SandboxManagerService,
+    donor: String,
+    node: crate::node_manager_transport::fake::ServedNodeManager,
+    cache: tempfile::TempDir,
+    _template: tempfile::TempDir,
+}
+
+impl PausedDonor {
+    fn new(setting: u8, record: Option<&[u8]>) -> Self {
+        use crate::node_manager_transport::fake::FakeNodeManager;
+        use crate::template_resolver::fake::FakeTemplateResolver;
+        use pplx_space_node_mgr_client::proto::{
+            CaptureVmStateRequest, CaptureVmStateResponse, CloneCapabilitiesRequest,
+            CloneCapabilitiesResponse,
+        };
+        use pplx_space_template_mgr_client::lookup_scope::TemplateLookupScope;
+        use pplx_space_template_mgr_client::proto::{GetTemplateResponse, TemplateRef};
+
+        let (mut service, donor, episode) = armed_clone();
+        let donor = donor.to_string();
+        {
+            let db = service.db.lock().unwrap();
+            assert!(crate::db::complete_pool_clone(&db, &donor, episode).unwrap());
+            crate::db::update_user(&db, &donor, &TEMPLATE_MANAGER_SANDBOX_OWNER).unwrap();
+            crate::db::set_pool_template(&db, &donor, Some("seed")).unwrap();
+            crate::db::test_fixtures::state_write_fixtures::force_state(
+                &db,
+                &donor,
+                SandboxState::Paused,
+            );
+        }
+        service.config.empty_disk_slots =
+            pplx_space_execution_spec::EmptyDiskSlots::new(setting).unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        service.create_cache_dir = Some(cache.path().to_owned());
+        std::fs::create_dir(cache.path().join(&donor)).unwrap();
+        if let Some(record) = record {
+            std::fs::write(cache.path().join(&donor).join("metadata.json"), record).unwrap();
+        }
+        let template = tempfile::tempdir().unwrap();
+        std::fs::write(template.path().join("metadata.json"), serde_json::json!({
+            "arch": std::env::consts::ARCH,
+            "spaced_version": pplx_space_spaced_protocol::spaced_version(),
+            "spaced_compatibility_family": pplx_space_spaced_guest_protocol::spaced_compatibility_family(),
+        }).to_string()).unwrap();
+        let directory = template.path().to_str().unwrap().to_string();
+        service.template_resolver = Arc::new(FakeTemplateResolver::new(move || {
+            let mut response = Response::new(GetTemplateResponse {
+                template: Some(TemplateRef {
+                    name: "seed".into(),
+                    content_hash: Some("sha256:test".into()),
+                    tag: None,
+                    environment: None,
+                }),
+                template_dir: directory.clone(),
+                arch: std::env::consts::ARCH.into(),
+                network_policy_authority: crate::db::PolicyAuthority::Local.as_proto_i32(),
+                auto_lifecycle_authority: crate::db::PolicyAuthority::Local.as_proto_i32(),
+                ..Default::default()
+            });
+            TemplateLookupScope::LocalExecution.receipt(&mut response);
+            Ok(response)
+        }));
+        let node = FakeNodeManager::default()
+            .unary("GetCloneCapabilities", |_: CloneCapabilitiesRequest| {
+                Ok(CloneCapabilitiesResponse::default())
+            })
+            .unary("CaptureVmState", |_: CaptureVmStateRequest| {
+                Err::<CaptureVmStateResponse, _>(Status::unavailable("capture failed"))
+            })
+            .serve();
+        service.node_manager = node.connector();
+        Self {
+            service,
+            donor,
+            node,
+            cache,
+            _template: template,
+        }
+    }
+
+    async fn clone_from(&self) -> Status {
+        use pplx_space_host_layout::identities::users;
+
+        let mut request = Request::new(CloneFromDonorRequest {
+            donor_sandbox_id: self.donor.clone(),
+            template: "seed".into(),
+            owner: TEMPLATE_MANAGER_SANDBOX_OWNER.to_string(),
+            pool_template: Some("seed".into()),
+        });
+        request.extensions_mut().insert(PeerIdentity::new(
+            users::SPACE_TMPLMGR.uid,
+            users::SPACE_TMPLMGR.primary_group.gid,
+            None,
+        ));
+        self.service.clone_from_donor(request).await.unwrap_err()
+    }
+
+    fn captured(&self) -> bool {
+        self.node
+            .calls()
+            .iter()
+            .any(|method| method == "CaptureVmState")
+    }
+}
+
+#[tokio::test]
+async fn a_donor_without_a_record_is_refused_before_its_capture() {
+    use crate::db::test_fixtures::state_write_fixtures::{assert_unchanged, snapshot};
+
+    for record in [None, Some(&b"{"[..])] {
+        let case = format!("{record:?}");
+        let donor = PausedDonor::new(2, record);
+        // No launch recorded the count of this VM.
+        crate::db::forget_launched_empty_disk_slots(
+            &donor.service.db.lock().unwrap(),
+            &donor.donor,
+        )
+        .unwrap();
+        let before = snapshot(&donor.service.db.lock().unwrap());
+
+        let status = donor.clone_from().await;
+
+        assert_eq!(
+            status.code(),
+            tonic::Code::FailedPrecondition,
+            "{case}: {status:?}"
+        );
+        assert!(
+            status.message().starts_with(&format!(
+                "clone refused: cannot read the recorded empty disk slots of pool donor {}: ",
+                donor.donor
+            )),
+            "{case}: {status:?}"
+        );
+        assert!(
+            status.message().ends_with("delete the pool sandbox"),
+            "{case}: {status:?}"
+        );
+        assert!(!donor.captured(), "{case}: {:?}", donor.node.calls());
+        assert_unchanged(&case, &before, &donor.service.db.lock().unwrap());
+        assert!(
+            !donor
+                .cache
+                .path()
+                .join(&donor.donor)
+                .join("snapshot")
+                .exists(),
+            "{case}"
+        );
+        assert_eq!(
+            std::fs::read_dir(donor.cache.path()).unwrap().count(),
+            1,
+            "{case}: a child directory was made"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_donor_without_a_record_is_captured_where_the_node_gives_no_slot() {
+    let donor = PausedDonor::new(0, None);
+
+    let status = donor.clone_from().await;
+
+    assert_eq!(status.code(), tonic::Code::Unavailable, "{status:?}");
+    assert!(donor.captured(), "{:?}", donor.node.calls());
+}
+
+/// A donor without a record is captured when its jail holds no slot file, on a
+/// node that gives slots too, and is refused by the files when it holds some,
+/// on a node that gives none too.
+#[rstest::rstest]
+#[case::no_slot_file(2, &[], true)]
+#[case::no_slot_file_and_none_given(0, &[], true)]
+#[case::slot_files(0, &["slot_0.img", "slot_1.img"], false)]
+#[tokio::test]
+async fn a_donor_without_a_record_is_judged_by_its_jail(
+    #[case] setting: u8,
+    #[case] files: &'static [&'static str],
+    #[case] captured: bool,
+) {
+    let donor = PausedDonor::new(setting, None);
+    let jail = donor.cache.path().join("jails").join(&donor.donor);
+    std::fs::create_dir_all(&jail).unwrap();
+    for file in files {
+        std::fs::write(jail.join(file), b"").unwrap();
+    }
+
+    let status = donor.clone_from().await;
+
+    assert_eq!(donor.captured(), captured, "{status:?}");
+    if captured {
+        assert_eq!(status.code(), tonic::Code::Unavailable, "{status:?}");
+    } else {
+        assert_eq!(status.code(), tonic::Code::FailedPrecondition, "{status:?}");
+        assert!(status.message().contains(&files.join(", ")), "{status:?}");
+    }
+}
+
+/// The donor's record is read again after its capture. One lost in between
+/// refuses the clone where the node gives slots.
+#[tokio::test]
+async fn a_donor_lost_record_during_its_capture_is_not_read_as_no_slots() {
+    use crate::db::test_fixtures::state_write_fixtures::{assert_unchanged, snapshot};
+    use crate::node_manager_transport::fake::FakeNodeManager;
+    use pplx_space_node_mgr_client::proto::{
+        CaptureVmStateRequest, CaptureVmStateResponse, CloneCapabilitiesRequest,
+        CloneCapabilitiesResponse,
+    };
+
+    for (setting, refused) in [(2, true), (0, false)] {
+        let record = serde_json::to_vec(&pplx_space_artifact_model::SandboxArtifactMetadata::new(
+            SandboxId::new(),
+            pplx_space_execution_spec::ExecutionMetadata::initial_firecracker(
+                pplx_space_cpu_arch::Arch::X86_64,
+                vec![],
+            ),
+            "seed".parse().unwrap(),
+            None,
+        ))
+        .unwrap();
+        let mut donor = PausedDonor::new(setting, Some(&record));
+        // Where the node gives slots, no launch recorded the count of the VM.
+        if setting > 0 {
+            crate::db::forget_launched_empty_disk_slots(
+                &donor.service.db.lock().unwrap(),
+                &donor.donor,
+            )
+            .unwrap();
+        }
+        let directory = donor.cache.path().join(&donor.donor);
+        let path = directory.join("metadata.json");
+        let node = FakeNodeManager::default()
+            .unary("GetCloneCapabilities", |_: CloneCapabilitiesRequest| {
+                Ok(CloneCapabilitiesResponse::default())
+            })
+            .unary("CaptureVmState", move |_: CaptureVmStateRequest| {
+                std::fs::remove_file(&path).unwrap();
+                Ok(CaptureVmStateResponse {})
+            })
+            .serve();
+        donor.service.node_manager = node.connector();
+        donor.node = node;
+        let before = snapshot(&donor.service.db.lock().unwrap());
+
+        let status = donor.clone_from().await;
+
+        let identity = directory.join("snapshot").join("runtime.json");
+        assert!(donor.captured(), "setting {setting}: {status:?}");
+        assert_eq!(
+            status.message().starts_with(&format!(
+                "clone refused: cannot read the recorded empty disk slots of pool donor {}: ",
+                donor.donor
+            )),
+            refused,
+            "setting {setting}: {status:?}"
+        );
+        assert_eq!(identity.exists(), !refused, "setting {setting}: {status:?}");
+        if refused {
+            assert_eq!(status.code(), tonic::Code::FailedPrecondition, "{status:?}");
+            assert_unchanged("lost record", &before, &donor.service.db.lock().unwrap());
+        }
+    }
+}
