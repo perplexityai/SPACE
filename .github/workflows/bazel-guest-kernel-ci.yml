@@ -3,6 +3,8 @@ name: Bazel Guest Kernel CI
 on:
   workflow_call:
     secrets:
+      BB_RBE_KEY:
+        required: false
       BB_RW_KEY:
         required: false
   workflow_dispatch:
@@ -15,9 +17,10 @@ permissions:
   contents: read
 
 env:
-  # Weakened Safeguards Are Justified: read-only BuildBuddy API key is intentionally
-  # ungated on PRs/forks so runs pull cached RBE artifacts without write access.
-  BB_RO_KEY: ${{ vars.BB_RO_KEY }}
+  # Weakened Safeguards Are Justified: the read-only BuildBuddy key is outside
+  # the ci environment so same-repository PRs get RBE and cache reads. GitHub
+  # withholds it from fork PRs, which build locally.
+  BB_RBE_KEY: ${{ secrets.BB_RBE_KEY }}
 
 jobs:
   guest-kernel:

@@ -31,6 +31,8 @@ pub use pplx_space_fs_verity as verity;
 
 pub mod snapshot_files;
 
+pub mod volume_file;
+
 pub mod volume_slot;
 
 pub mod proto {
