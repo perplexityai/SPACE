@@ -1,12 +1,154 @@
 //! The walk of the volumes root: every record that is there.
 
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use pplx_space_disk_record::{Phase, Record, RecordDir, RecordError};
 use uuid::Uuid;
 
-use crate::supervisor::mark_found;
+use crate::supervisor::{blocking, mark_found};
+use crate::{Error, Supervisor};
+
+/// The file of a sealed layer on this host, see [`Supervisor::sealed_layer`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SealedLayer {
+    /// The layer's file in the volume's directory.
+    pub path: PathBuf,
+    /// The length of the file in bytes.
+    pub length: u64,
+    /// The digest of the file. No answer has one yet.
+    pub digest: Option<[u8; 32]>,
+}
+
+/// Why [`Supervisor::sealed_layer`] cannot say what there is.
+#[derive(Debug, thiserror::Error)]
+pub enum ReadError {
+    /// The supervisor is closed.
+    #[error("the supervisor is closed")]
+    Closed,
+    /// The volumes root is not a directory that can be looked at.
+    #[error("the volumes root could not be read")]
+    Root(#[source] io::Error),
+    /// The record cannot be read: it is damaged, it names another volume or
+    /// it is of another boot.
+    #[error("volume {volume}: the record could not be read")]
+    Record {
+        /// The volume.
+        volume: Uuid,
+        /// What the read said.
+        #[source]
+        source: Error,
+    },
+    /// The record has the layer, with no file on this host.
+    #[error("volume {volume}: layer {layer} has no file on this host")]
+    NotLocal {
+        /// The volume.
+        volume: Uuid,
+        /// The layer.
+        layer: Uuid,
+    },
+    /// The file that the record names is not there, or cannot be looked at.
+    #[error("volume {volume}: the file of layer {layer} could not be looked at")]
+    File {
+        /// The volume.
+        volume: Uuid,
+        /// The layer.
+        layer: Uuid,
+        /// The system's error.
+        #[source]
+        source: io::Error,
+    },
+    /// A directory, a symlink or another thing has the file's name.
+    #[error("volume {volume}: the file of layer {layer} is not a regular file")]
+    NotAFile {
+        /// The volume.
+        volume: Uuid,
+        /// The layer.
+        layer: Uuid,
+    },
+    /// The file does not have the length that the record says.
+    #[error("volume {volume}: layer {layer} has {found} bytes, not {recorded}")]
+    Length {
+        /// The volume.
+        volume: Uuid,
+        /// The layer.
+        layer: Uuid,
+        /// The length in the record.
+        recorded: u64,
+        /// The length of the file.
+        found: u64,
+    },
+}
+
+impl Supervisor {
+    /// The file of the sealed layer `layer_id` of the volume, as the record
+    /// and the file are now.
+    ///
+    /// `None` says that the volume has no such layer: it has no directory or
+    /// no record, its record does not list the layer, or the volume is to be
+    /// deleted. Whatever cannot be said is an error, never `None`: so is a
+    /// layer that the record lists with no file here.
+    ///
+    /// No lock is taken and nothing is waited for. A writer replaces the
+    /// record in one step, so a call reads the old record or the new one. A
+    /// layer is in a record only once its seal is proven, so a volume that is
+    /// marked failed answers its sealed layers too. A record of another boot
+    /// is an error.
+    pub async fn sealed_layer(
+        &self,
+        volume_id: Uuid,
+        layer_id: Uuid,
+    ) -> Result<Option<SealedLayer>, ReadError> {
+        let (volume, layer) = (volume_id, layer_id);
+        let inner = &self.inner;
+        inner.usable().map_err(|_| ReadError::Closed)?;
+        let failed = |source| ReadError::Record { volume, source };
+        let Some(record) = inner.read(volume).await.map_err(failed)? else {
+            // A root that is not there holds no record, and says nothing.
+            let root = inner.config.volumes_root.clone();
+            let found = blocking(move || std::fs::metadata(root)).await;
+            return match found.map_err(failed)? {
+                Ok(root) if root.is_dir() => Ok(None),
+                Ok(_) => Err(ReadError::Root(io::ErrorKind::NotADirectory.into())),
+                Err(error) => Err(ReadError::Root(error)),
+            };
+        };
+        if record.deleted || inner.unmarked().contains(&volume) {
+            return Ok(None);
+        }
+        let Some(found) = record.layers.into_iter().find(|there| there.id == layer) else {
+            return Ok(None);
+        };
+        let Some(local) = found.local else {
+            return Err(ReadError::NotLocal { volume, layer });
+        };
+        let path = inner.config.directory_of(volume).join(local.file);
+        let looked = path.clone();
+        let there = blocking(move || std::fs::symlink_metadata(looked)).await;
+        let there = there.map_err(failed)?.map_err(|source| ReadError::File {
+            volume,
+            layer,
+            source,
+        })?;
+        if !there.is_file() {
+            return Err(ReadError::NotAFile { volume, layer });
+        }
+        let (recorded, length) = (found.size, there.len());
+        if length != recorded {
+            return Err(ReadError::Length {
+                volume,
+                layer,
+                recorded,
+                found: length,
+            });
+        }
+        Ok(Some(SealedLayer {
+            path,
+            length,
+            digest: None,
+        }))
+    }
+}
 
 /// An entry of the volumes root that could not be read as a volume. It is
 /// listed and never changed.

@@ -17,8 +17,9 @@ use crate::{after, within};
 
 use super::{
     Answer, Control, ControlError, DEFAULT_MAX_PEERS, DEFAULT_REQUEST_LIMIT, Health,
-    MAX_MESSAGE_BYTES, Refusal, Request, RestAnswer, SOCKET_MODE, decode_answer, decode_request,
-    encode_answer, encode_request,
+    MAX_MESSAGE_BYTES, Refusal, Request, RestAnswer, SOCKET_MODE, SealGoOn, SealGoingOn, SealHeld,
+    SealHold, SealRefusal, SealSwitch, SealSwitched, decode_answer, decode_request, encode_answer,
+    encode_request,
 };
 
 /// What came from a peer in the place of one line.
@@ -92,6 +93,45 @@ impl Control for SocketControl {
         match Self::call(socket, Request::Rest, limit).await? {
             Answer::Resting { write } => Ok(RestAnswer::Resting { write }),
             Answer::HoldsWrites => Ok(RestAnswer::HoldsWrites),
+            _ => Err(ControlError::OtherAnswer),
+        }
+    }
+
+    async fn seal_hold(
+        &self,
+        socket: &Path,
+        ask: SealHold,
+        limit: Duration,
+    ) -> Result<Result<SealHeld, SealRefusal>, ControlError> {
+        match Self::call(socket, Request::SealHold(ask), limit).await? {
+            Answer::SealHeld(held) => Ok(Ok(held)),
+            Answer::SealRefused(refusal) => Ok(Err(refusal)),
+            _ => Err(ControlError::OtherAnswer),
+        }
+    }
+
+    async fn seal_switch(
+        &self,
+        socket: &Path,
+        ask: SealSwitch,
+        limit: Duration,
+    ) -> Result<Result<SealSwitched, SealRefusal>, ControlError> {
+        match Self::call(socket, Request::SealSwitch(ask), limit).await? {
+            Answer::SealSwitched(switched) => Ok(Ok(switched)),
+            Answer::SealRefused(refusal) => Ok(Err(refusal)),
+            _ => Err(ControlError::OtherAnswer),
+        }
+    }
+
+    async fn seal_go_on(
+        &self,
+        socket: &Path,
+        ask: SealGoOn,
+        limit: Duration,
+    ) -> Result<Result<SealGoingOn, SealRefusal>, ControlError> {
+        match Self::call(socket, Request::SealGoOn(ask), limit).await? {
+            Answer::SealGoingOn(going) => Ok(Ok(going)),
+            Answer::SealRefused(refusal) => Ok(Err(refusal)),
             _ => Err(ControlError::OtherAnswer),
         }
     }

@@ -41,7 +41,64 @@ pub enum Rested {
     Failed(FailReason),
 }
 
+/// What a volume at rest, or one that holds writes, has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Counted {
+    /// The count of layers in the record.
+    pub layers: usize,
+    /// Whether the write file took a write; `None` is not known.
+    pub took_write: Option<bool>,
+    /// The serve counter of the record.
+    pub serve_counter: u64,
+}
+
+impl Counted {
+    /// Whether a file system may be made on the volume: only with no layer
+    /// and the program's word that the write file took no write.
+    pub fn may_make_file_system(&self) -> bool {
+        self.layers == 0 && self.took_write == Some(false)
+    }
+}
+
+/// How [`Supervisor::rest_and_count`] went.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Count {
+    /// The count and the word.
+    Said(Counted),
+    /// As [`Rested::NotInTime`].
+    NotInTime,
+    /// As [`Rested::NotKnown`].
+    NotKnown,
+    /// The volume failed.
+    Failed(FailReason),
+}
+
 impl Supervisor {
+    /// Puts a volume at rest as [`Supervisor::rest`] does, then asks its
+    /// program how it is and counts the layers in the record. The volume's
+    /// lock is held from the request to rest to the answer.
+    ///
+    /// This call is for the end of a serving: a stop, a suspend or an
+    /// unmount. It is never for a checkpoint of a running sandbox, which is
+    /// a seal. After a count that allows a file system, the caller serves
+    /// the volume anew before it makes one.
+    ///
+    /// A program that came to rest takes no write from then on, and the
+    /// record is marked at rest: to write again, the volume is stopped and
+    /// served with a higher serve counter. A write file that holds writes is
+    /// said as `took_write` `Some(true)`, and nothing changes. A program
+    /// that is not the one of the record is an error. The call runs to its
+    /// end also when its caller goes away, as long as the runtime lives.
+    pub async fn rest_and_count(&self, volume: Uuid, limit: Duration) -> Result<Count, Error> {
+        let (rested, count) = Self::own(self.clone().rest_now(volume, limit, true)).await?;
+        Ok(count.unwrap_or(match rested {
+            Rested::NotInTime => Count::NotInTime,
+            Rested::Failed(reason) => Count::Failed(reason),
+            // The other two come with a count.
+            Rested::NotKnown | Rested::AtRest | Rested::HoldsWrites => Count::NotKnown,
+        }))
+    }
+
     /// Puts a volume at rest, so that it can be served again in this boot.
     ///
     /// The caller has sealed the write file and unbound the device, and
@@ -64,7 +121,8 @@ impl Supervisor {
     /// all the same, and the next [`Supervisor::start`] puts it there,
     /// unless a seal came first.
     pub async fn rest(&self, volume: Uuid, limit: Duration) -> Result<Rested, Error> {
-        Self::own(self.clone().rest_now(volume, limit)).await
+        let rest = self.clone().rest_now(volume, limit, false);
+        Self::own(rest).await.map(|(rested, _)| rested)
     }
 
     /// Starts a stopped volume on the same write file, when its last flush
@@ -109,7 +167,7 @@ impl Supervisor {
             return Err(record_error(volume, RecordError::SameOwnerTag));
         }
         inner.gone(volume).await?;
-        let end = inner.end_device(held, volume, serve, record.phase);
+        let end = inner.end_device(held, volume, serve);
         if end.await? == DeviceEnd::NotInTime {
             let source = NO_ANSWER.into();
             return Err(Error::Device { volume, source });
@@ -146,16 +204,32 @@ impl Supervisor {
         inner.bring_up(held, volume, record).await
     }
 
-    async fn rest_now(self, volume: Uuid, limit: Duration) -> Result<Rested, Error> {
+    /// The rest, and with `counts` the count after it.
+    async fn rest_now(
+        self,
+        volume: Uuid,
+        limit: Duration,
+        counts: bool,
+    ) -> Result<(Rested, Option<Count>), Error> {
         let inner = &self.inner;
         inner.usable()?;
         let deadline = after(limit);
+        let control_limit = inner.config.control_limit;
+        let remaining = || {
+            deadline.map_or(control_limit, |deadline| {
+                let left = deadline.saturating_duration_since(Instant::now());
+                left.min(control_limit)
+            })
+        };
         let gate = inner.locks.gate(&volume);
         let Some(held) = within(deadline, gate.lock()).await else {
-            return Ok(Rested::NotInTime);
+            return Ok((Rested::NotInTime, None));
         };
         let serve = match inner.to_rest(volume).await? {
-            (_, Some(answer)) => return Ok(answer),
+            (record, Some(answer)) => {
+                let left = counts.then(&remaining);
+                return inner.counted(volume, &record, answer, left).await;
+            }
             (record, None) => (record.device_id, record.owner_tag),
         };
         drop(held);
@@ -165,36 +239,32 @@ impl Supervisor {
         });
         match self.clone().sync_now(volume, left).await? {
             Synced::Done => {}
-            Synced::NotInTime => return Ok(Rested::NotInTime),
+            Synced::NotInTime => return Ok((Rested::NotInTime, None)),
             // `sync_now` never answers this. The arm is here because the
             // type has it.
-            Synced::NotKnown => return Ok(Rested::NotKnown),
-            Synced::Failed(reason) => return Ok(Rested::Failed(reason)),
+            Synced::NotKnown => return Ok((Rested::NotKnown, None)),
+            Synced::Failed(reason) => return Ok((Rested::Failed(reason), None)),
         }
         let Some(_held) = within(deadline, gate.lock()).await else {
-            return Ok(Rested::NotInTime);
+            return Ok((Rested::NotInTime, None));
         };
         let record = match inner.to_rest(volume).await? {
-            (_, Some(answer)) => return Ok(answer),
+            (record, Some(answer)) => {
+                let left = counts.then(&remaining);
+                return inner.counted(volume, &record, answer, left).await;
+            }
             // The sync was of an attachment that is not there any more.
             (record, None) if (record.device_id, record.owner_tag) != serve => {
-                return Ok(Rested::NotInTime);
+                return Ok((Rested::NotInTime, None));
             }
             (record, None) => record,
         };
         // One step that writes, from the request on: a close waits for the
         // mark of a program that came to rest.
         let writing = inner.writing().await?;
-        let control_limit = inner.config.control_limit;
-        let remaining = || {
-            deadline.map_or(control_limit, |deadline| {
-                let left = deadline.saturating_duration_since(Instant::now());
-                left.min(control_limit)
-            })
-        };
         let left = remaining();
         if left.is_zero() {
-            return Ok(Rested::NotInTime);
+            return Ok((Rested::NotInTime, None));
         }
         // The intent is on disk before the program can come to rest: a
         // supervisor that goes away before the mark leaves the next one to
@@ -206,14 +276,18 @@ impl Supervisor {
         let socket = inner.config.socket_of(volume);
         let asked = within(after(left), inner.control.rest(&socket, left)).await;
         let write = match asked {
-            None | Some(Err(ControlError::TimedOut)) => return Ok(Rested::NotInTime),
+            None | Some(Err(ControlError::TimedOut)) => return Ok((Rested::NotInTime, None)),
             Some(Err(source)) => return Err(Error::Control { volume, source }),
             Some(Ok(RestAnswer::HoldsWrites)) => {
                 // Nothing came to rest, so there is nothing to finish.
                 let identity = record.clone();
                 let undo = move |dir: &RecordDir| dir.set_rest_asked(&identity.identity(), false);
                 inner.change(&writing, volume, false, undo).await?;
-                return Ok(Rested::HoldsWrites);
+                // `counted` takes the gate of a step that writes for itself.
+                drop(writing);
+                let left = counts.then(&remaining);
+                let rested = Rested::HoldsWrites;
+                return inner.counted(volume, &record, rested, left).await;
             }
             Some(Ok(RestAnswer::Resting { write })) => write,
         };
@@ -230,22 +304,25 @@ impl Supervisor {
             // `fail` takes the gate of a step that writes for itself.
             drop(writing);
             let reason = inner.fail(volume, serve).await?;
-            return Ok(Rested::Failed(reason));
+            return Ok((Rested::Failed(reason), None));
         }
         match word {
             Ok(true) => {}
-            Ok(false) => return Ok(Rested::NotKnown),
-            Err(ControlError::TimedOut) => return Ok(Rested::NotInTime),
+            Ok(false) => return Ok((Rested::NotKnown, None)),
+            Err(ControlError::TimedOut) => return Ok((Rested::NotInTime, None)),
             Err(source) => return Err(Error::Control { volume, source }),
         }
         // The record refuses a write file that is not its own.
-        let mark = move |dir: &RecordDir| dir.rest(&record.identity(), write);
+        let marked = record.clone();
+        let mark = move |dir: &RecordDir| dir.rest(&marked.identity(), write);
         // The program rests, so the endpoint goes before the record moves: a
         // write that fails can have left the mark in place.
         inner.note(volume, serve, VolumeState::Stopping);
         inner.change(&writing, volume, false, mark).await?;
         inner.at(Step::RestRecorded).await;
-        Ok(Rested::AtRest)
+        drop(writing);
+        let left = counts.then(&remaining);
+        inner.counted(volume, &record, Rested::AtRest, left).await
     }
 }
 
@@ -264,8 +341,8 @@ impl Supervisor {
                 continue;
             }
             let limit = self.inner.config.control_limit;
-            let rested = self.clone().rest_now(volume, limit).await;
-            if !matches!(rested, Ok(Rested::AtRest | Rested::HoldsWrites)) {
+            let rested = self.clone().rest_now(volume, limit, false).await;
+            if !matches!(rested, Ok((Rested::AtRest | Rested::HoldsWrites, _))) {
                 tracing::warn!(%volume, ?rested, "a rest that was asked for did not end");
             }
         }
@@ -273,6 +350,49 @@ impl Supervisor {
 }
 
 impl Inner {
+    /// `rested`, and with a `limit` the count that goes with it. The caller
+    /// holds the volume's lock and no gate of a step that writes.
+    async fn counted(
+        &self,
+        volume: Uuid,
+        record: &Record,
+        rested: Rested,
+        limit: Option<Duration>,
+    ) -> Result<(Rested, Option<Count>), Error> {
+        let Some(limit) = limit else {
+            return Ok((rested, None));
+        };
+        if !matches!(rested, Rested::AtRest | Rested::HoldsWrites) {
+            return Ok((rested, None));
+        }
+        let health = match self.health(volume, limit).await {
+            Ok(health) => health,
+            Err(ControlError::TimedOut) => return Ok((Rested::NotInTime, None)),
+            Err(source) => return Err(Error::Control { volume, source }),
+        };
+        let serve = (record.device_id, record.owner_tag);
+        if (health.device_id, health.owner_tag) != serve {
+            let source = ControlError::OtherAnswer;
+            return Err(Error::Control { volume, source });
+        }
+        if health.flush_failed == Some(true) {
+            self.hear(volume, serve);
+            let reason = self.fail(volume, serve).await?;
+            return Ok((Rested::Failed(reason), None));
+        }
+        let took_write = if rested == Rested::HoldsWrites {
+            Some(true)
+        } else {
+            health.took_write
+        };
+        let counted = Counted {
+            layers: record.layers.len(),
+            took_write,
+            serve_counter: record.serve_counter,
+        };
+        Ok((rested, Some(Count::Said(counted))))
+    }
+
     /// The record that [`Supervisor::serve_again`] may start.
     async fn to_start_again(&self, spec: &VolumeSpec) -> Result<Record, Error> {
         let volume = spec.id;
@@ -289,6 +409,11 @@ impl Inner {
         let why = match same_serve(&record, spec) {
             Err(why) => why,
             Ok(()) => match phase {
+                // A program would write where the undo of the seal cuts. The
+                // keeper of the seal ends it; this call does not.
+                Phase::Stopping if record.coming_write.is_some() || record.held_seal.is_some() => {
+                    Why::SealUnfinished
+                }
                 Phase::Stopping if !record.flush_known() => return Ok(record),
                 Phase::Stopping | Phase::Failed(_) => Why::Ended,
                 Phase::Starting | Phase::Serving => Why::NotStopped,
@@ -309,6 +434,13 @@ impl Inner {
             // Its endpoint was never answered: there is nothing to suspend.
             phase @ Phase::Starting => {
                 let why = Why::NotLive;
+                return Err(Error::Refused { volume, phase, why });
+            }
+            // A program that came to rest during a seal would take no write
+            // again, and the record would not take the rest. Said here, so
+            // that nothing is synced for a rest that is refused.
+            phase @ (Phase::Serving | Phase::Stopping) if record.held_seal.is_some() => {
+                let why = Why::SealUnfinished;
                 return Err(Error::Refused { volume, phase, why });
             }
             Phase::Serving | Phase::Stopping => None,
@@ -350,8 +482,11 @@ impl Inner {
         record: &Record,
     ) -> bool {
         let serve = (record.device_id, record.owner_tag);
-        let ended = self.end_device(held, volume, serve, Phase::Stopping).await;
-        if !matches!(ended, Ok(DeviceEnd::Ended | DeviceEnd::NotThere)) {
+        let ended = self.end_device(held, volume, serve);
+        if !matches!(
+            ended.await,
+            Ok(DeviceEnd::Ended | DeviceEnd::NotThere | DeviceEnd::NotOurs)
+        ) {
             return false;
         }
         self.at(Step::FailedStartEnded).await;
@@ -387,6 +522,7 @@ impl Inner {
             bind_counter: spec.bind_counter,
             list_version: spec.list_version,
             node_counter: spec.node_counter,
+            serve_counter: spec.serve_counter,
             layers: spec.layers,
             write: spec.write,
             device_id: old.device_id,
@@ -399,6 +535,8 @@ impl Inner {
             rest_asked: false,
             recoveries: Vec::new(),
             deleted: false,
+            coming_write: None,
+            held_seal: None,
         }
     }
 

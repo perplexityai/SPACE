@@ -28,6 +28,8 @@ use std::path::Path;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use pplx_space_disk_record::WriteFile;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -51,7 +53,7 @@ pub const DEFAULT_MAX_PEERS: usize = 16;
 pub const SOCKET_MODE: u32 = 0o600;
 
 /// What a caller asks of a program.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Request {
     /// How the program is.
@@ -72,6 +74,133 @@ pub enum Request {
     /// Else the answer is [`Answer::HoldsWrites`], and nothing changes. The
     /// caller checks none of this.
     Rest,
+    /// The first request of a seal, see [`SealHold`].
+    SealHold(SealHold),
+    /// The second request of a seal, see [`SealSwitch`].
+    SealSwitch(SealSwitch),
+    /// The third request of a seal, see [`SealGoOn`].
+    SealGoOn(SealGoOn),
+}
+
+/// The first request of a seal, verb `seal_hold`: hold new writes, end
+/// those in progress and sync the write file.
+///
+/// A seal is three requests, so that the caller's record can name the new
+/// write file before it takes any write, see
+/// [`Supervisor::switch_write_file`](crate::Supervisor::switch_write_file).
+/// Each request names its seal by an ID that the caller gives. A held write
+/// stays held until the caller says so: the program has no time limit that
+/// refuses or releases anything. A repeated [`SealHold`] of the held seal
+/// answers the same lengths, and a repeated [`SealSwitch`] of a switched
+/// seal answers [`SealSwitched`] again. [`SealGoOn`] closes its seal ID,
+/// also one that the program never saw, and a later [`SealHold`] or
+/// [`SealSwitch`] with a closed ID is [`SealRefusal::NotHeld`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SealHold {
+    /// The ID of this seal.
+    pub seal: Uuid,
+    /// The ID of the write file to seal.
+    pub write: Uuid,
+}
+
+/// The answer to [`SealHold`]. Writes are held from here on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SealHeld {
+    /// The ID of this seal.
+    pub seal: Uuid,
+    /// The ID of the write file to seal.
+    pub write: Uuid,
+    /// The length of its data file in bytes, read after its sync ended.
+    pub length: u64,
+    /// The length of its index file in bytes, read after its sync ended.
+    pub index_length: u64,
+    /// The size in bytes of the volume that the files say.
+    pub virtual_size: u64,
+    /// Whether the write file took a write, read after the writes were held
+    /// and the sync ended. A discard and a write of zeroes are writes.
+    /// `None` says nothing, and the file is then sealed. After `Some(false)`
+    /// there is nothing to seal, and the caller sends [`SealGoOn`].
+    pub took_write: Option<bool>,
+}
+
+/// The second request of a seal, verb `seal_switch`: seal the write file,
+/// sync it, open the new one and stack the two. The caller sends it only
+/// after its record names the new file and the length of the old one.
+/// Writes stay held.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SealSwitch {
+    /// The ID of this seal.
+    pub seal: Uuid,
+    /// The ID of the write file to seal.
+    pub write: Uuid,
+    /// The write file that comes after it.
+    pub coming: WriteFile,
+}
+
+/// The answer to [`SealSwitch`]. It has no digest: the digest of the layer
+/// is computed later, while writes run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SealSwitched {
+    /// The ID of this seal.
+    pub seal: Uuid,
+    /// The ID of the sealed layer.
+    pub write: Uuid,
+    /// The ID of the write file that comes after it.
+    pub coming: Uuid,
+    /// The length of the sealed layer's data file in bytes.
+    pub length: u64,
+}
+
+/// The third request of a seal, verb `seal_go_on`: let writes go on. Only
+/// the caller sends it, also when the seal did not take place.
+///
+/// A go-on for a seal that the program does not hold releases no other
+/// seal and answers [`SealGoingOn`] with the current write file.
+///
+/// After a switch it sends it only when its record says the sealed layer and
+/// the new write file. After [`SealRefusal::Undone`] it first takes the
+/// coming file out of its record and syncs the record: with the coming file
+/// still there, a later recovery would cut the old file back to the length
+/// of [`SealHeld`] and lose what was written after.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SealGoOn {
+    /// The ID of this seal.
+    pub seal: Uuid,
+    /// The ID of the write file that the seal was asked for.
+    pub write: Uuid,
+}
+
+/// The answer to [`SealGoOn`]. The seal was switched when `current` is the
+/// ID of the write file that [`SealSwitch`] named as coming.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SealGoingOn {
+    /// The ID of this seal.
+    pub seal: Uuid,
+    /// The ID of the write file that the seal was asked for.
+    pub write: Uuid,
+    /// The ID of the write file that takes writes now.
+    pub current: Uuid,
+}
+
+/// Why a program did not do a request of a seal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SealRefusal {
+    /// The program holds no writes for that seal: there was no
+    /// [`SealHold`], or a [`SealGoOn`] closed the seal ID.
+    NotHeld,
+    /// Another write file, or another file to come, than the seal in
+    /// progress names.
+    OtherFile,
+    /// The seal failed in the switch and was undone well, as when the
+    /// sealed file could not be opened. The old file is the write file
+    /// again, at the length of [`SealHeld`], and it is open. Writes go on
+    /// with [`SealGoOn`].
+    Undone,
+    /// The volume failed: the seal could not be undone, as when the old
+    /// file could not be set back or opened again. Writes never go on, and
+    /// the files stay.
+    Failed,
 }
 
 /// What a program answers.
@@ -90,6 +219,14 @@ pub enum Answer {
     /// The answer to [`Request::Rest`]: the write file holds writes, so the
     /// program goes on as before.
     HoldsWrites,
+    /// The answer to [`Request::SealHold`].
+    SealHeld(SealHeld),
+    /// The answer to [`Request::SealSwitch`].
+    SealSwitched(SealSwitched),
+    /// The answer to [`Request::SealGoOn`].
+    SealGoingOn(SealGoingOn),
+    /// The program did not do a request of a seal.
+    SealRefused(SealRefusal),
     /// The request was not taken.
     Refused(Refusal),
 }
@@ -145,6 +282,10 @@ pub struct Health {
     /// [`pplx_space_disk_record::FLUSH_FAILED_FILE`] is the same word on
     /// disk, for after the program.
     pub flush_failed: Option<bool>,
+    /// Whether the write file took a write since it was made. `None` says
+    /// nothing, so it is not known. A program that goes on after a recovery
+    /// cannot know it and says nothing.
+    pub took_write: Option<bool>,
 }
 
 /// The numbers of a block device.
@@ -155,6 +296,11 @@ pub struct BlockNumber {
     /// The minor number.
     pub minor: u32,
 }
+
+/// The reason of a failed phase with which a program says that the add of
+/// its device was refused because the number has a device already. It adds
+/// nothing after it said this.
+pub const NUMBER_TAKEN: &str = "device number taken";
 
 /// How far a program is.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -220,13 +366,65 @@ pub trait Control: Send + Sync {
         let _ = (socket, limit);
         Err(ControlError::Refused(Refusal::UnknownVerb))
     }
+    /// Sends the first request of a seal, see [`SealHold`]. The call ends
+    /// within `limit`. A fill that does not have the three requests of a
+    /// seal refuses them as a program that does not know the verb does.
+    async fn seal_hold(
+        &self,
+        socket: &Path,
+        ask: SealHold,
+        limit: Duration,
+    ) -> Result<Result<SealHeld, SealRefusal>, ControlError> {
+        let _ = (socket, ask, limit);
+        Err(ControlError::Refused(Refusal::UnknownVerb))
+    }
+    /// Sends the second request of a seal, see [`SealSwitch`].
+    async fn seal_switch(
+        &self,
+        socket: &Path,
+        ask: SealSwitch,
+        limit: Duration,
+    ) -> Result<Result<SealSwitched, SealRefusal>, ControlError> {
+        let _ = (socket, ask, limit);
+        Err(ControlError::Refused(Refusal::UnknownVerb))
+    }
+    /// Sends the third request of a seal, see [`SealGoOn`].
+    async fn seal_go_on(
+        &self,
+        socket: &Path,
+        ask: SealGoOn,
+        limit: Duration,
+    ) -> Result<Result<SealGoingOn, SealRefusal>, ControlError> {
+        let _ = (socket, ask, limit);
+        Err(ControlError::Refused(Refusal::UnknownVerb))
+    }
 }
 
 /// A request as its line says it.
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
 struct RequestLine {
     version: u64,
     verb: String,
+    // Read only for the verbs that have them, so that a verb which this
+    // side does not know is refused as one, whatever its fields hold.
+    seal: Option<serde_json::Value>,
+    write: Option<serde_json::Value>,
+    coming: Option<serde_json::Value>,
+}
+
+/// A request as it is written. The fields of a verb have their types here,
+/// so that their order on the line does not change with the features of the
+/// build.
+#[derive(Serialize)]
+struct SentLine {
+    version: u64,
+    verb: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    seal: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    write: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    coming: Option<WriteFile>,
 }
 
 /// An answer as its line says it. An absent field is `None`.
@@ -251,9 +449,23 @@ struct AnswerLine {
     #[serde(skip_serializing_if = "Option::is_none")]
     flush_failed: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    seal: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     write: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     refusal: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    length: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    index_length: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    virtual_size: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    took_write: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    coming: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    current: Option<String>,
 }
 
 fn line(message: &impl Serialize) -> io::Result<Vec<u8>> {
@@ -263,14 +475,25 @@ fn line(message: &impl Serialize) -> io::Result<Vec<u8>> {
 }
 
 pub(crate) fn encode_request(request: Request) -> io::Result<Vec<u8>> {
-    let verb = match request {
-        Request::Health => "health",
-        Request::Stop => "stop",
-        Request::Rest => "rest",
+    let (verb, seal, write, coming) = match request {
+        Request::Health => ("health", None, None, None),
+        Request::Stop => ("stop", None, None, None),
+        Request::Rest => ("rest", None, None, None),
+        Request::SealHold(ask) => ("seal_hold", Some(ask.seal), Some(ask.write), None),
+        Request::SealSwitch(ask) => (
+            "seal_switch",
+            Some(ask.seal),
+            Some(ask.write),
+            Some(ask.coming),
+        ),
+        Request::SealGoOn(ask) => ("seal_go_on", Some(ask.seal), Some(ask.write), None),
     };
-    line(&RequestLine {
+    line(&SentLine {
         version: PROTOCOL_VERSION.into(),
-        verb: verb.into(),
+        verb,
+        seal,
+        write,
+        coming,
     })
 }
 
@@ -279,12 +502,32 @@ pub(crate) fn decode_request(line: &[u8]) -> Result<Request, Refusal> {
     if line.version != u64::from(PROTOCOL_VERSION) {
         return Err(Refusal::Version);
     }
+    let (seal, write) = (line.seal, line.write);
     match line.verb.as_str() {
         "health" => Ok(Request::Health),
         "stop" => Ok(Request::Stop),
         "rest" => Ok(Request::Rest),
+        "seal_hold" => Ok(Request::SealHold(SealHold {
+            seal: field(seal)?,
+            write: field(write)?,
+        })),
+        "seal_switch" => Ok(Request::SealSwitch(SealSwitch {
+            seal: field(seal)?,
+            write: field(write)?,
+            coming: field(line.coming)?,
+        })),
+        "seal_go_on" => Ok(Request::SealGoOn(SealGoOn {
+            seal: field(seal)?,
+            write: field(write)?,
+        })),
         _ => Err(Refusal::UnknownVerb),
     }
+}
+
+/// A field that the verb of a request needs.
+fn field<T: DeserializeOwned>(value: Option<serde_json::Value>) -> Result<T, Refusal> {
+    let value = value.ok_or(Refusal::Malformed)?;
+    serde_json::from_value(value).map_err(|_| Refusal::Malformed)
 }
 
 /// The longest start of `reason` that fits [`MAX_REASON_BYTES`] and ends
@@ -319,6 +562,7 @@ pub(crate) fn encode_answer(answer: &Answer) -> io::Result<Vec<u8>> {
             out.block = health.block;
             out.mappings = health.mappings;
             out.flush_failed = health.flush_failed;
+            out.took_write = health.took_write;
         }
         Answer::Stopped => out.answer = "stopped".into(),
         Answer::Resting { write } => {
@@ -326,6 +570,38 @@ pub(crate) fn encode_answer(answer: &Answer) -> io::Result<Vec<u8>> {
             out.write = Some(write.to_string());
         }
         Answer::HoldsWrites => out.answer = "holds_writes".into(),
+        Answer::SealHeld(held) => {
+            out.answer = "seal_held".into();
+            out.seal = Some(held.seal.to_string());
+            out.write = Some(held.write.to_string());
+            out.length = Some(held.length);
+            out.index_length = Some(held.index_length);
+            out.virtual_size = Some(held.virtual_size);
+            out.took_write = held.took_write;
+        }
+        Answer::SealSwitched(switched) => {
+            out.answer = "seal_switched".into();
+            out.seal = Some(switched.seal.to_string());
+            out.write = Some(switched.write.to_string());
+            out.coming = Some(switched.coming.to_string());
+            out.length = Some(switched.length);
+        }
+        Answer::SealGoingOn(going) => {
+            out.answer = "seal_going_on".into();
+            out.seal = Some(going.seal.to_string());
+            out.write = Some(going.write.to_string());
+            out.current = Some(going.current.to_string());
+        }
+        Answer::SealRefused(refusal) => {
+            let name = match refusal {
+                SealRefusal::NotHeld => "not_held",
+                SealRefusal::OtherFile => "other_file",
+                SealRefusal::Undone => "undone",
+                SealRefusal::Failed => "failed",
+            };
+            out.answer = "seal_refused".into();
+            out.refusal = Some(name.into());
+        }
         Answer::Refused(refusal) => {
             let name = match refusal {
                 Refusal::UnknownVerb => "unknown_verb",
@@ -356,6 +632,33 @@ pub(crate) fn decode_answer(line: &[u8]) -> Result<Answer, ControlError> {
             .map(|write| Answer::Resting { write })
             .ok_or(ControlError::Malformed),
         "holds_writes" => Ok(Answer::HoldsWrites),
+        "seal_held" => Ok(Answer::SealHeld(SealHeld {
+            seal: id(line.seal)?,
+            write: id(line.write)?,
+            length: line.length.ok_or(ControlError::Malformed)?,
+            index_length: line.index_length.ok_or(ControlError::Malformed)?,
+            virtual_size: line.virtual_size.ok_or(ControlError::Malformed)?,
+            took_write: line.took_write,
+        })),
+        "seal_switched" => Ok(Answer::SealSwitched(SealSwitched {
+            seal: id(line.seal)?,
+            write: id(line.write)?,
+            coming: id(line.coming)?,
+            length: line.length.ok_or(ControlError::Malformed)?,
+        })),
+        "seal_going_on" => Ok(Answer::SealGoingOn(SealGoingOn {
+            seal: id(line.seal)?,
+            write: id(line.write)?,
+            current: id(line.current)?,
+        })),
+        "seal_refused" => match line.refusal.as_deref() {
+            Some("not_held") => Ok(Answer::SealRefused(SealRefusal::NotHeld)),
+            Some("other_file") => Ok(Answer::SealRefused(SealRefusal::OtherFile)),
+            Some("undone") => Ok(Answer::SealRefused(SealRefusal::Undone)),
+            Some("failed") => Ok(Answer::SealRefused(SealRefusal::Failed)),
+            Some(_) => Err(ControlError::OtherAnswer),
+            None => Err(ControlError::Malformed),
+        },
         "refused" => match line.refusal.as_deref() {
             Some("unknown_verb") => Ok(Answer::Refused(Refusal::UnknownVerb)),
             Some("version") => Ok(Answer::Refused(Refusal::Version)),
@@ -366,6 +669,11 @@ pub(crate) fn decode_answer(line: &[u8]) -> Result<Answer, ControlError> {
         },
         _ => Err(ControlError::OtherAnswer),
     }
+}
+
+fn id(text: Option<String>) -> Result<Uuid, ControlError> {
+    text.and_then(|text| Uuid::parse_str(&text).ok())
+        .ok_or(ControlError::Malformed)
 }
 
 fn decode_health(line: AnswerLine) -> Result<Health, ControlError> {
@@ -387,5 +695,6 @@ fn decode_health(line: AnswerLine) -> Result<Health, ControlError> {
         block: line.block,
         mappings: line.mappings,
         flush_failed: line.flush_failed,
+        took_write: line.took_write,
     })
 }

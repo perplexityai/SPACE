@@ -1,8 +1,9 @@
 //! Test fills: a stand-in for ublk-mgr on a real Unix socket, and fills of
 //! the caller's traits. Nothing here makes a block device.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::pending;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -23,11 +24,13 @@ use uuid::Uuid;
 
 use crate::control::{
     Answer, BlockNumber, Control, ControlError, ControlHandler, Health, MgrPhase, Request,
-    RestAnswer, ServeOptions, SocketControl, bind_control, serve_control,
+    RestAnswer, SealGoOn, SealGoingOn, SealHeld, SealHold, SealRefusal, SealSwitch, SealSwitched,
+    ServeOptions, SocketControl, bind_control, serve_control,
 };
 use crate::{
-    Config, DeviceSync, Devices, Ended, Endpoint, Error, FillError, HeldDevice, Host, HostState,
-    MgrSpec, OpenReport, OwnerTags, Parts, Supervisor, VolumeSpec,
+    Config, DeviceSync, Devices, Ended, Endpoint, Error, FileHeader, FillError, HeldDevice, Host,
+    HostState, MgrSpec, Mismatch, OpenReport, OwnerTags, Parts, SealUndo, Supervisor, UndoError,
+    VolumeSpec,
 };
 
 pub(crate) const BOOT: &str = "boot-a";
@@ -52,6 +55,10 @@ pub(crate) struct StandIn {
     pub(crate) health: Mutex<Health>,
     serving_at: Instant,
     hang: bool,
+    /// How many of the next switches do their work and answer nothing.
+    pub(crate) lost_switches: AtomicU64,
+    /// Whether the answer to a hold says nothing of writes.
+    pub(crate) silent_on_writes: AtomicBool,
     /// The write file and its state, under one lock: the check for a rest
     /// and the rest are one act.
     written: Mutex<Written>,
@@ -64,16 +71,39 @@ struct Written {
     took_write: bool,
     /// Whether the program is at rest.
     resting: bool,
+    /// The data and index files of the write file.
+    files: Option<(PathBuf, PathBuf)>,
+    /// The seal that no go-on has ended.
+    seal: Option<Seal>,
+    /// The seal IDs that a go-on closed.
+    closed: HashSet<Uuid>,
+    /// What the next switch answers in place of sealing.
+    refuse_switch: Option<SealRefusal>,
 }
+
+/// A seal in progress, with the first answer of each request.
+struct Seal {
+    held: SealHeld,
+    switched: Option<(WriteFile, Result<SealSwitched, SealRefusal>)>,
+}
+
+/// The volume size that every stand-in says.
+pub(crate) const VIRTUAL_SIZE: u64 = 1 << 30;
 
 impl StandIn {
     /// A write of a guest: the stand-in has no device, so a test makes it
     /// here. `false` means that it is refused.
     pub(crate) fn guest_write(&self) -> bool {
         let mut written = lock(&self.written);
-        let taken = !written.resting;
+        let taken = !written.resting && written.seal.is_none();
         written.took_write |= taken;
         taken
+    }
+
+    /// What the health says of writes from here on. A new program says
+    /// nothing.
+    pub(crate) fn says_took_write(&self, word: Option<bool>) {
+        lock(&self.health).took_write = word;
     }
 
     /// A seal: the program goes on with an empty write file.
@@ -81,6 +111,116 @@ impl StandIn {
         let mut written = lock(&self.written);
         written.write = Some(write);
         written.took_write = false;
+    }
+
+    /// The next switch fails with `refusal`.
+    pub(crate) fn refuse_switch(&self, refusal: SealRefusal) {
+        lock(&self.written).refuse_switch = Some(refusal);
+    }
+
+    fn seal_hold(&self, ask: SealHold) -> Result<SealHeld, SealRefusal> {
+        let mut written = lock(&self.written);
+        if written.closed.contains(&ask.seal) {
+            return Err(SealRefusal::NotHeld);
+        }
+        if let Some(seal) = &written.seal {
+            let same = seal.held.seal == ask.seal && seal.held.write == ask.write;
+            return same.then_some(seal.held).ok_or(SealRefusal::OtherFile);
+        }
+        if written.write != Some(ask.write) {
+            return Err(SealRefusal::OtherFile);
+        }
+        let (data, index) = written.files.as_ref().ok_or(SealRefusal::OtherFile)?;
+        let length = |file: &PathBuf| std::fs::metadata(file).map_or(0, |found| found.len());
+        let held = SealHeld {
+            seal: ask.seal,
+            write: ask.write,
+            length: length(data),
+            index_length: length(index),
+            virtual_size: VIRTUAL_SIZE,
+            took_write: (!self
+                .silent_on_writes
+                .load(std::sync::atomic::Ordering::SeqCst))
+            .then_some(written.took_write),
+        };
+        written.seal = Some(Seal {
+            held,
+            switched: None,
+        });
+        Ok(held)
+    }
+
+    fn seal_switch(&self, ask: SealSwitch) -> Result<SealSwitched, SealRefusal> {
+        let mut written = lock(&self.written);
+        let written = &mut *written;
+        let seal = written.seal.as_mut();
+        let seal = seal.filter(|seal| seal.held.seal == ask.seal);
+        let seal = seal.ok_or(SealRefusal::NotHeld)?;
+        if seal.held.write != ask.write {
+            return Err(SealRefusal::OtherFile);
+        }
+        if let Some((coming, answer)) = &seal.switched {
+            return if *coming == ask.coming {
+                *answer
+            } else {
+                Err(SealRefusal::OtherFile)
+            };
+        }
+        let answer = match written.refuse_switch.take() {
+            Some(refusal) => Err(refusal),
+            None => {
+                let (data, _) = written.files.as_ref().ok_or(SealRefusal::OtherFile)?;
+                let length = made_up_seal(data, &ask.coming).map_err(|_| SealRefusal::Failed)?;
+                Ok(SealSwitched {
+                    seal: ask.seal,
+                    write: ask.write,
+                    coming: ask.coming.id,
+                    length,
+                })
+            }
+        };
+        seal.switched = Some((ask.coming, answer));
+        answer
+    }
+
+    fn seal_go_on(&self, ask: SealGoOn) -> Result<SealGoingOn, SealRefusal> {
+        let mut written = lock(&self.written);
+        let held = written.seal.take_if(|seal| seal.held.seal == ask.seal);
+        let Some(seal) = held else {
+            written.closed.insert(ask.seal);
+            return Ok(SealGoingOn {
+                seal: ask.seal,
+                write: ask.write,
+                current: written.write.ok_or(SealRefusal::NotHeld)?,
+            });
+        };
+        let refused = if seal.held.write != ask.write {
+            Some(SealRefusal::OtherFile)
+        } else if matches!(seal.switched, Some((_, Err(SealRefusal::Failed)))) {
+            Some(SealRefusal::Failed)
+        } else {
+            None
+        };
+        if let Some(refusal) = refused {
+            written.seal = Some(seal);
+            return Err(refusal);
+        }
+        let mut current = ask.write;
+        if let Some((coming, Ok(_))) = seal.switched {
+            current = coming.id;
+            written.write = Some(coming.id);
+            written.took_write = false;
+            if let Some((data, index)) = &mut written.files {
+                *data = data.with_file_name(coming.data);
+                *index = index.with_file_name(coming.index);
+            }
+        }
+        written.closed.insert(ask.seal);
+        Ok(SealGoingOn {
+            seal: ask.seal,
+            write: ask.write,
+            current,
+        })
     }
 
     fn rest(&self) -> Answer {
@@ -95,6 +235,18 @@ impl StandIn {
     }
 }
 
+/// Appends a made-up seal to `data`, syncs it and makes the files to come.
+/// It answers the length of the sealed file.
+fn made_up_seal(data: &Path, coming: &WriteFile) -> std::io::Result<u64> {
+    let mut sealed = std::fs::OpenOptions::new().append(true).open(data)?;
+    sealed.write_all(b"a made-up seal")?;
+    sealed.sync_all()?;
+    for name in [&coming.data, &coming.index] {
+        std::fs::write(data.with_file_name(name), b"")?;
+    }
+    Ok(sealed.metadata()?.len())
+}
+
 #[async_trait]
 impl ControlHandler for StandIn {
     async fn handle(&self, request: Request) -> Answer {
@@ -104,6 +256,20 @@ impl ControlHandler for StandIn {
         match request {
             Request::Stop => Answer::Stopped,
             Request::Rest => self.rest(),
+            Request::SealHold(ask) => self
+                .seal_hold(ask)
+                .map_or_else(Answer::SealRefused, Answer::SealHeld),
+            Request::SealSwitch(ask) => {
+                let answer = self.seal_switch(ask);
+                if self.lost_switches.load(Ordering::SeqCst) > 0 {
+                    self.lost_switches.fetch_sub(1, Ordering::SeqCst);
+                    pending::<()>().await;
+                }
+                answer.map_or_else(Answer::SealRefused, Answer::SealSwitched)
+            }
+            Request::SealGoOn(ask) => self
+                .seal_go_on(ask)
+                .map_or_else(Answer::SealRefused, Answer::SealGoingOn),
             Request::Health => {
                 let mut health = lock(&self.health).clone();
                 if health.phase == MgrPhase::Serving && Instant::now() < self.serving_at {
@@ -154,6 +320,8 @@ pub(crate) struct TestHost {
     pub(crate) stuck: AtomicBool,
     /// A kill is `Ok` and the program stays.
     pub(crate) unkillable: AtomicBool,
+    /// Every stop and every "does it run" is an error: the host does not know.
+    pub(crate) unknown: AtomicBool,
     /// A kill is an error.
     pub(crate) fail_kill: AtomicBool,
     /// A kill never returns.
@@ -242,7 +410,11 @@ impl Host for TestHost {
         }
         let record = RecordDir::open(&spec.directory)?.read(&spec.boot_id)?;
         let write = record.as_ref().map(|record| record.write.id);
-        let data = record.map(|record| spec.directory.join(record.write.data));
+        let files = record.map(|record| {
+            let at = |name| spec.directory.join(name);
+            (at(record.write.data), at(record.write.index))
+        });
+        let data = files.as_ref().map(|(data, _)| data.clone());
         let wait = if let How::Late(wait) = how {
             wait
         } else {
@@ -260,13 +432,20 @@ impl Host for TestHost {
                 block: *lock(&self.block),
                 mappings: None,
                 flush_failed: Some(false),
+                took_write: None,
             }),
             serving_at: Instant::now() + wait * 2,
             hang: how == How::Hang,
+            lost_switches: AtomicU64::new(0),
+            silent_on_writes: AtomicBool::default(),
             written: Mutex::new(Written {
                 write,
                 took_write: false,
                 resting: false,
+                files,
+                seal: None,
+                closed: HashSet::new(),
+                refuse_switch: None,
             }),
         });
         let task = (how != How::Phantom)
@@ -283,6 +462,9 @@ impl Host for TestHost {
         let probe = lock(&self.at_end).clone();
         if let Some(probe) = probe {
             probe();
+        }
+        if self.unknown.load(Ordering::SeqCst) {
+            return Err("not known".into());
         }
         if !kill {
             if self.stuck.load(Ordering::SeqCst) {
@@ -313,6 +495,9 @@ impl Host for TestHost {
         }
         if self.mute.load(Ordering::SeqCst) {
             pending::<()>().await;
+        }
+        if self.unknown.load(Ordering::SeqCst) {
+            return Err("not known".into());
         }
         if self.fail_state.load(Ordering::SeqCst) {
             return Err("a made-up failure".into());
@@ -349,6 +534,8 @@ pub(crate) struct TestDevices {
     pub(crate) hold_end: AtomicBool,
     pub(crate) release_end: Notify,
     pub(crate) late_ends: Mutex<Vec<(u64, Ended)>>,
+    /// What an end answers, for a device that it cannot say is gone.
+    pub(crate) unended: Mutex<Option<Ended>>,
     /// Run while a device is ended.
     pub(crate) at_end: Mutex<Option<Probe>>,
     log: Log,
@@ -358,6 +545,8 @@ pub(crate) struct TestDevices {
     pub(crate) renumber: AtomicBool,
     /// A directory to move away, and where to, when a device is named.
     pub(crate) moves: Mutex<Option<(PathBuf, PathBuf)>>,
+    /// The IDs whose device was ended: none that had another's tag.
+    pub(crate) ended: Mutex<Vec<u32>>,
 }
 
 #[async_trait]
@@ -385,7 +574,7 @@ impl Devices for TestDevices {
             probe();
         }
         if self.hang_end.load(Ordering::SeqCst) {
-            pending::<()>().await;
+            self.release_end.notified().await;
         }
         if self.hold_end.swap(false, Ordering::SeqCst) {
             self.release_end.notified().await;
@@ -397,14 +586,17 @@ impl Devices for TestDevices {
         if self.fail_end.load(Ordering::SeqCst) {
             return Err("a made-up failure of the end".into());
         }
+        if let Some(answer) = *lock(&self.unended) {
+            return Ok(answer);
+        }
         if lock(&self.tag).is_some_and(|tag| tag != owner_tag) {
             return Ok(Ended::NotOurs);
         }
-        Ok(if self.not_there.load(Ordering::SeqCst) {
-            Ended::NotThere
-        } else {
-            Ended::Ended
-        })
+        if self.not_there.load(Ordering::SeqCst) {
+            return Ok(Ended::NotThere);
+        }
+        lock(&self.ended).push(device_id);
+        Ok(Ended::Ended)
     }
 }
 
@@ -578,6 +770,45 @@ impl Control for TestControl {
             Some(Step::Hangs) => pending().await,
         }
     }
+
+    async fn seal_hold(
+        &self,
+        socket: &Path,
+        ask: SealHold,
+        limit: Duration,
+    ) -> Result<Result<SealHeld, SealRefusal>, ControlError> {
+        match self.note("seal_hold", limit) {
+            None => SocketControl.seal_hold(socket, ask, limit).await,
+            Some(Step::Hangs) => pending().await,
+            Some(_) => Err(ControlError::Closed),
+        }
+    }
+
+    async fn seal_switch(
+        &self,
+        socket: &Path,
+        ask: SealSwitch,
+        limit: Duration,
+    ) -> Result<Result<SealSwitched, SealRefusal>, ControlError> {
+        match self.note("seal_switch", limit) {
+            None => SocketControl.seal_switch(socket, ask, limit).await,
+            Some(Step::Hangs) => pending().await,
+            Some(_) => Err(ControlError::Closed),
+        }
+    }
+
+    async fn seal_go_on(
+        &self,
+        socket: &Path,
+        ask: SealGoOn,
+        limit: Duration,
+    ) -> Result<Result<SealGoingOn, SealRefusal>, ControlError> {
+        match self.note("seal_go_on", limit) {
+            None => SocketControl.seal_go_on(socket, ask, limit).await,
+            Some(Step::Hangs) => pending().await,
+            Some(_) => Err(ControlError::Closed),
+        }
+    }
 }
 
 /// What a scripted control says for the device `device_id` with `tag`.
@@ -590,7 +821,82 @@ pub(crate) fn says(phase: MgrPhase, device_id: u32, owner_tag: u64) -> Step {
         block: None,
         mappings: None,
         flush_failed: Some(false),
+        took_write: None,
     })
+}
+
+/// The test fill of [`SealUndo`], on the stand-in's made-up files: a seal
+/// only appends to the data file, and a coming file is empty.
+#[derive(Default)]
+pub(crate) struct TestUndo {
+    /// The header of a write file says another size.
+    pub(crate) other_size: AtomicBool,
+    /// The call that answers passing errors, by its name, and how many more.
+    pub(crate) passing: Mutex<Option<(&'static str, u64)>>,
+    /// How many such errors it answered.
+    pub(crate) passed: AtomicU64,
+}
+
+impl TestUndo {
+    fn fail_passing(&self, call: &str) -> Result<(), UndoError> {
+        match &mut *lock(&self.passing) {
+            Some((name, left)) if *name == call && *left > 0 => *left -= 1,
+            _ => return Ok(()),
+        }
+        self.passed.fetch_add(1, Ordering::SeqCst);
+        Err(std::io::Error::other("a made-up I/O error").into())
+    }
+}
+
+fn length(file: &Path) -> u64 {
+    std::fs::metadata(file).map_or(0, |found| found.len())
+}
+
+#[async_trait]
+impl SealUndo for TestUndo {
+    async fn holds_no_data(&self, data: &Path, index: &Path) -> Result<bool, UndoError> {
+        self.fail_passing("look")?;
+        Ok(length(data) == 0 && length(index) == 0)
+    }
+
+    async fn undo_unfinished_seal(
+        &self,
+        data: &Path,
+        index: Option<&Path>,
+        data_len: u64,
+        index_len: u64,
+    ) -> Result<bool, UndoError> {
+        self.fail_passing("cut")?;
+        let name = if !data.exists() {
+            Some(Mismatch::FileMissing)
+        } else if index.map_or(0, length) != index_len {
+            Some(Mismatch::IndexLength)
+        } else {
+            (length(data) < data_len).then_some(Mismatch::ShorterData)
+        };
+        if let Some(name) = name {
+            return Err(UndoError::Refused { name });
+        }
+        let cut = length(data) > data_len;
+        if cut {
+            let file = std::fs::OpenOptions::new().write(true).open(data)?;
+            file.set_len(data_len)?;
+        }
+        Ok(cut)
+    }
+
+    /// The write file of the volume in `<root>/<volume>/`, as [`Rig::bare`]
+    /// numbers it.
+    async fn header(&self, data: &Path, _: &Path) -> Result<FileHeader, UndoError> {
+        self.fail_passing("header")?;
+        let volume = data.parent().and_then(Path::file_name);
+        let volume = volume.and_then(|name| name.to_str()).unwrap();
+        let other = u64::from(self.other_size.load(Ordering::SeqCst));
+        Ok(FileHeader {
+            id: Uuid::from_u128(Uuid::parse_str(volume).unwrap().as_u128() + 1000),
+            virtual_size: VIRTUAL_SIZE + other,
+        })
+    }
 }
 
 /// A volumes root and a run root in a temp directory, with the fills.
@@ -603,6 +909,7 @@ pub(crate) struct Rig {
     pub(crate) devices: Arc<TestDevices>,
     pub(crate) tags: Arc<Tags>,
     pub(crate) sync: Arc<TestSync>,
+    pub(crate) undo: Arc<TestUndo>,
 }
 
 impl Rig {
@@ -633,6 +940,7 @@ impl Rig {
             block: Mutex::default(),
             stuck: AtomicBool::default(),
             unkillable: AtomicBool::default(),
+            unknown: AtomicBool::default(),
             fail_kill: AtomicBool::default(),
             hang_kill: AtomicBool::default(),
             fail_state: AtomicBool::default(),
@@ -659,6 +967,8 @@ impl Rig {
             not_there: AtomicBool::default(),
             fail_end: AtomicBool::default(),
             hang_end: AtomicBool::default(),
+            unended: Mutex::default(),
+            ended: Mutex::default(),
             at_end: Mutex::default(),
             log: Arc::clone(&log),
             fail: AtomicBool::default(),
@@ -682,6 +992,7 @@ impl Rig {
                 fail_once: AtomicBool::default(),
             }),
             sync: Arc::new(sync),
+            undo: Arc::default(),
         }
     }
 
@@ -693,6 +1004,7 @@ impl Rig {
             devices: self.devices.clone(),
             tags: self.tags.clone(),
             sync: self.sync.clone(),
+            undo: self.undo.clone(),
         };
         Supervisor::open(self.config.clone(), parts).await
     }
@@ -719,6 +1031,7 @@ impl Rig {
             bind_counter: 1,
             list_version: 1,
             node_counter: 1,
+            serve_counter: 1,
             layers: Vec::new(),
             write: WriteFile {
                 id: Uuid::from_u128(number + 1000),

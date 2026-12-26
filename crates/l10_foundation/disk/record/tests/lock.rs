@@ -27,17 +27,18 @@ impl Holder {
     fn of(directory: &Path) -> Self {
         let path = directory.join(LOCK_FILE);
         let mut command = Command::new("flock");
-        command.arg("--exclusive").arg(&path).arg("cat");
-        command.stdin(Stdio::piped()).stdout(Stdio::null());
-        let holder = Self(command.spawn().unwrap());
-        // Until that process has the lock, it can be taken here.
-        let probe = File::open(&path).unwrap();
-        let asked = Instant::now();
-        while probe.try_lock().is_ok() {
-            probe.unlock().unwrap();
-            assert!(asked.elapsed() < Duration::from_secs(20), "no holder");
-            thread::sleep(Duration::from_millis(5));
-        }
+        command.arg("--exclusive").arg(&path);
+        command.args(["sh", "-c", "echo up; exec cat"]);
+        command.stdin(Stdio::piped()).stdout(Stdio::piped());
+        let mut holder = Self(command.spawn().unwrap());
+        // `flock` runs the command once it has the lock, so its word says
+        // that it holds it. A probe of the lock cannot: a process that the
+        // other test starts holds, until its exec, a copy of a lock file that
+        // was just closed here.
+        let mut up = String::new();
+        let out = holder.0.stdout.as_mut().unwrap();
+        BufReader::new(out).read_line(&mut up).unwrap();
+        assert_eq!(up, "up\n");
         holder
     }
 }
@@ -58,6 +59,7 @@ fn record() -> Record {
         bind_counter: 7,
         list_version: 3,
         node_counter: 5,
+        serve_counter: 4,
         layers: Vec::new(),
         write: WriteFile {
             id: Uuid::from_u128(1000),
@@ -75,6 +77,8 @@ fn record() -> Record {
         rest_asked: false,
         recoveries: Vec::new(),
         deleted: false,
+        coming_write: None,
+        held_seal: None,
     }
 }
 

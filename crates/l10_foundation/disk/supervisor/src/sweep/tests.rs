@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::Duration;
 
 use pplx_space_disk_record::{
-    FLUSH_FAILED_FILE, FailReason, LOCK_FILE, Layer, LocalFile, PENDING_FILE, Phase,
+    FLUSH_FAILED_FILE, FailReason, LOCK_FILE, Layer, LocalFile, NewWrite, PENDING_FILE, Phase,
     RECORD_DELETED_FILE, RECORD_FILE, Record, RecordDir, RecordError,
 };
 use tokio::sync::Notify;
@@ -37,6 +37,7 @@ fn record_of(rig: &Rig, spec: &VolumeSpec, boot: &str, phase: Phase) {
         bind_counter: spec.bind_counter,
         list_version: spec.list_version,
         node_counter: spec.node_counter,
+        serve_counter: spec.serve_counter,
         layers: spec.layers.clone(),
         write: spec.write.clone(),
         device_id: 7,
@@ -49,6 +50,8 @@ fn record_of(rig: &Rig, spec: &VolumeSpec, boot: &str, phase: Phase) {
         rest_asked: false,
         recoveries: Vec::new(),
         deleted: false,
+        coming_write: None,
+        held_seal: None,
     };
     let dir = RecordDir::open(&rig.config.directory_of(spec.id)).unwrap();
     dir.create(&record).unwrap();
@@ -1003,7 +1006,11 @@ async fn a_deletion_writes_no_failed_flush_and_goes_on_at_the_first_call() {
     let (supervisor, _) = rig.start().await;
     let spec = rig.spec(1);
     supervisor.serve(spec.clone()).await.unwrap();
-    supervisor.stop(spec.id, StopMode::Clean).await.unwrap();
+    let _ = supervisor
+        .stop(spec.id, StopMode::Clean)
+        .await
+        .unwrap()
+        .seen();
     mark_of_flush(&rig, spec.id);
     let forgotten = supervisor.forget(spec.id, ForgetMode::VolumeDeleted);
     forgotten.await.unwrap();
@@ -1030,7 +1037,11 @@ async fn deleted_and_left(rig: &Rig) -> Supervisor {
     let (supervisor, _) = rig.start().await;
     let spec = rig.spec(1);
     supervisor.serve(spec.clone()).await.unwrap();
-    supervisor.stop(spec.id, StopMode::Clean).await.unwrap();
+    let _ = supervisor
+        .stop(spec.id, StopMode::Clean)
+        .await
+        .unwrap()
+        .seen();
     mark_of_flush(rig, spec.id);
     stops_once(&supervisor);
     let stopped = supervisor.forget(spec.id, ForgetMode::VolumeDeleted).await;
@@ -1053,7 +1064,11 @@ async fn a_forget_of_a_deleted_volume_with_no_record_takes_only_an_empty_directo
     // A forget of the kept volume leaves the lock file and the directory.
     let spec = rig.spec(1);
     supervisor.serve(spec.clone()).await.unwrap();
-    supervisor.stop(spec.id, StopMode::Clean).await.unwrap();
+    let _ = supervisor
+        .stop(spec.id, StopMode::Clean)
+        .await
+        .unwrap()
+        .seen();
     let kept = rig.kept(spec.id);
     supervisor.forget(spec.id, kept).await.unwrap();
     let directory = rig.config.directory_of(spec.id);
@@ -1190,6 +1205,13 @@ async fn a_delete_cut_after_a_renamed_mark_is_finished_by_a_forget_and_by_a_star
 
 #[tokio::test]
 async fn a_record_that_a_full_disk_marked_is_removed_last() {
+    // Looked at directly: the removal below depends on the order of a read.
+    let top = tempfile::tempdir().unwrap();
+    for name in [RECORD_FILE, RECORD_DELETED_FILE, LOCK_FILE, "data"] {
+        std::fs::write(top.path().join(name), b"").unwrap();
+    }
+    let listed = super::data_entries(&std::fs::File::open(top.path()).unwrap()).unwrap();
+    assert_eq!(listed, ["data"]);
     let rig = Rig::new();
     let spec = full(&rig, BOOT);
     let directory = rig.config.directory_of(spec.id);
@@ -1226,7 +1248,11 @@ async fn a_kept_volume_whose_write_file_stands_after_its_stop_keeps_its_record()
     let (supervisor, _) = rig.start().await;
     let spec = rig.spec(1);
     supervisor.serve(spec.clone()).await.unwrap();
-    supervisor.stop(spec.id, StopMode::Clean).await.unwrap();
+    let _ = supervisor
+        .stop(spec.id, StopMode::Clean)
+        .await
+        .unwrap()
+        .seen();
     let mode = rig.kept(spec.id);
     let data = rig.config.directory_of(spec.id).join(&spec.write.data);
     std::fs::write(&data, b"made-up guest bytes").unwrap();
@@ -1265,7 +1291,11 @@ async fn a_forget_answers_while_another_holder_keeps_the_lock_and_removes_nothin
         let (spec, directory) = if with_record {
             let spec = rig.spec(1);
             supervisor.serve(spec.clone()).await.unwrap();
-            supervisor.stop(spec.id, StopMode::Clean).await.unwrap();
+            let _ = supervisor
+                .stop(spec.id, StopMode::Clean)
+                .await
+                .unwrap()
+                .seen();
             let directory = rig.config.directory_of(spec.id);
             (spec, directory)
         } else {
@@ -1407,12 +1437,108 @@ async fn a_tree_that_is_too_deep_to_walk_is_kept_with_no_size() {
     }
 }
 
+#[tokio::test]
+async fn a_record_of_another_format_is_kept_by_the_start_and_by_every_call() {
+    // Each of another boot, so that a record that could be read would go.
+    let older = concat!(
+        r#"{"version":1,"boot_id":"boot-z","volume_id":"@","holder":"holder-a","#,
+        r#""bind_counter":7,"list_version":3,"node_counter":5,"layers":[],"write":"#,
+        r#"{"id":"00000000-0000-0000-0000-0000000003e8","parent":null,"#,
+        r#""data":"write.data","index":"write.index"},"#,
+        r#""device_id":9,"owner_tag":11,"phase":"stopping","recoveries":[]}"#,
+    );
+    let newer = older.replace("\"version\":1", "\"version\":3");
+    for text in [older.to_owned(), newer] {
+        for name in [RECORD_FILE, RECORD_DELETED_FILE] {
+            let rig = Rig::new();
+            let spec = rig.spec(1);
+            let directory = rig.config.directory_of(spec.id);
+            let text = text.replace('@', &spec.id.to_string());
+            std::fs::write(directory.join(name), text).unwrap();
+            std::fs::write(directory.join(LOCK_FILE), b"").unwrap();
+            let before = under(rig.config.volumes_root.clone());
+
+            let (supervisor, _) = rig.opened().await;
+            let started = supervisor.start().await.unwrap();
+            let left: Vec<_> = started.left.iter().map(|left| &left.name).collect();
+            assert_eq!(left, [&spec.id.to_string()]);
+            assert!(
+                started.left[0].why.contains("format version"),
+                "{started:?}"
+            );
+            assert!(started.removed.is_empty(), "{started:?}");
+
+            let (volume, limit) = (spec.id, Duration::from_secs(5));
+            let next = NewWrite {
+                id: Uuid::from_u128(2000),
+                data: "data-2000".to_owned(),
+                index: "index-2000".to_owned(),
+            };
+            let refused = [
+                ("serve", supervisor.serve(spec.clone()).await.err()),
+                (
+                    "serve_again",
+                    supervisor.serve_again(spec.clone()).await.err(),
+                ),
+                ("stop", supervisor.stop(volume, StopMode::Clean).await.err()),
+                (
+                    "forced stop",
+                    supervisor.stop(volume, StopMode::Forced).await.err(),
+                ),
+                ("rest", supervisor.rest(volume, limit).await.err()),
+                (
+                    "rest_and_count",
+                    supervisor.rest_and_count(volume, limit).await.err(),
+                ),
+                (
+                    "switch",
+                    supervisor.switch_write_file(volume, next).await.err(),
+                ),
+                (
+                    "set_layer_key",
+                    supervisor
+                        .set_layer_key(volume, "holder-a", 7, Uuid::from_u128(1), "key")
+                        .await
+                        .err(),
+                ),
+                (
+                    "remove_write_file",
+                    supervisor
+                        .remove_write_file(volume, "holder-a", 7)
+                        .await
+                        .err(),
+                ),
+                (
+                    "forget as kept",
+                    supervisor
+                        .forget(volume, ForgetMode::VolumeKept)
+                        .await
+                        .err(),
+                ),
+                (
+                    "forget as deleted",
+                    supervisor
+                        .forget(volume, ForgetMode::VolumeDeleted)
+                        .await
+                        .err(),
+                ),
+            ];
+            for (call, error) in refused {
+                let error = format!("{error:?}");
+                assert!(error.contains("UnsupportedVersion"), "{call}: {error}");
+            }
+            supervisor.close().await.unwrap();
+            assert_eq!(under(rig.config.volumes_root.clone()), before);
+        }
+    }
+}
+
 /// A delete ends from every state a record can be in, before and after a
 /// reboot. A failed flush, said by the record or by its mark alone, changes
 /// that for no other verb.
 #[tokio::test]
 async fn a_delete_ends_from_every_state_of_a_record() {
-    use FailReason::{FlushFailed, NotOurs, TriesUsedUp};
+    use FailReason::{FlushFailed, NotOurs, SealFailed, TriesUsedUp};
     // The phase, whether it is at rest, and whether the mark is there.
     let rows = [
         (Phase::Starting, false, false),
@@ -1421,16 +1547,20 @@ async fn a_delete_ends_from_every_state_of_a_record() {
         (Phase::Stopping, true, false),
         (Phase::Failed(TriesUsedUp), false, false),
         (Phase::Failed(NotOurs), false, false),
+        (Phase::Failed(SealFailed), false, false),
         (Phase::Failed(FlushFailed), false, false),
         (Phase::Failed(FlushFailed), false, true),
         (Phase::Starting, false, true),
         (Phase::Serving, false, true),
         (Phase::Stopping, false, true),
     ];
-    // The boot of the record, and whether the start ran before the delete.
-    for (boot, started) in [(BOOT, true), (EARLIER, false), (EARLIER, true)] {
+    // The boot of the record, whether the start ran before the delete, and
+    // whether another's device has the record's number.
+    let boots = [(BOOT, true), (EARLIER, false), (EARLIER, true)];
+    let cases = boots.map(|boot| [(boot, false), (boot, true)]);
+    for ((boot, started), other) in cases.into_iter().flatten() {
         for (phase, at_rest, marked) in rows {
-            let row = format!("{boot} {started} {phase:?} {at_rest} {marked}");
+            let row = format!("{boot} {started} {other} {phase:?} {at_rest} {marked}");
             let rig = Rig::new();
             let spec = stale(&rig, 1);
             let directory = rig.config.directory_of(spec.id);
@@ -1441,6 +1571,9 @@ async fn a_delete_ends_from_every_state_of_a_record() {
             });
             if marked {
                 std::fs::write(directory.join(FLUSH_FAILED_FILE), b"").unwrap();
+            }
+            if other {
+                *lock(&rig.devices.tag) = Some(1);
             }
             let supervisor = if started {
                 rig.start().await.0
@@ -1469,6 +1602,8 @@ async fn a_delete_ends_from_every_state_of_a_record() {
                 deleted = supervisor.forget(spec.id, ForgetMode::VolumeDeleted).await;
             }
             assert!(deleted.is_ok(), "{row}: {deleted:?}");
+            let ended = lock(&rig.devices.ended).clone();
+            assert!(!other || ended.is_empty(), "{row}: {ended:?}");
             assert!(!directory.exists(), "{row}");
             let again = supervisor.forget(spec.id, ForgetMode::VolumeDeleted).await;
             assert!(matches!(again, Ok(DeviceEnd::NotThere)), "{row}: {again:?}");

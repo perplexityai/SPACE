@@ -2,22 +2,27 @@
 //! stand-in and the test fills. Every value is made up.
 
 use std::sync::Arc;
+use std::sync::LazyLock;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering::SeqCst;
 use std::time::Duration;
 
 use pplx_space_disk_record::{
-    FLUSH_FAILED_FILE, FailReason, Layer, LocalFile, NewWrite, Phase, RECORD_FILE, RecordDir,
-    RecordError, SealedLayer,
+    ComingWrite, FLUSH_FAILED_FILE, FailReason, Layer, LocalFile, NewWrite, Phase, RECORD_FILE,
+    Record, RecordDir, RecordError, SealedLayer,
 };
 use pplx_space_metrics_emit::test_capture::{CounterCaptureGuard, capture_counters_guard};
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
+use tracing::Dispatch;
+use tracing::subscriber::NoSubscriber;
 use uuid::Uuid;
 
-use super::{DeviceSync as _, GoodSync, SealSync, Synced, ThreadSync, is_the_device};
+use super::{DeviceSync as _, Synced, ThreadSync, is_the_device};
 use crate::ForgetMode::{self, VolumeDeleted, VolumeKept};
+use crate::Sealed;
+use crate::StopOutcome;
 use crate::control::MgrPhase;
 use crate::metrics::UNRECORDED;
 use crate::stand_in::{How, Probe, Rig, Step as Answer, Syncs, device, lock, says};
@@ -304,7 +309,11 @@ async fn a_stop_writes_a_failed_flush_before_it_stops() {
     let rig = Rig::new();
     let (supervisor, spec, writable) = unwritten_failure(&rig).await;
     writable();
-    supervisor.stop(spec.id, StopMode::Forced).await.unwrap();
+    let _ = supervisor
+        .stop(spec.id, StopMode::Forced)
+        .await
+        .unwrap()
+        .seen();
     assert_eq!(phase_of(&rig, spec.id), Some(FLUSH));
 }
 
@@ -407,7 +416,11 @@ async fn a_sync_that_waits_over_the_forget_of_a_failed_volume_reads_failed() {
     let waiting = syncing(&rig, &supervisor, spec.id, 1).await;
     tokio::time::sleep(SECOND).await;
     supervisor.fail_flush(spec.id).await.unwrap();
-    supervisor.stop(spec.id, StopMode::Forced).await.unwrap();
+    let _ = supervisor
+        .stop(spec.id, StopMode::Forced)
+        .await
+        .unwrap()
+        .seen();
     supervisor.forget(spec.id, VolumeDeleted).await.unwrap();
     assert_eq!(phase_of(&rig, spec.id), None);
     rig.sync.syncs.release.notify_one();
@@ -426,7 +439,11 @@ async fn a_stuck_sync_delays_no_stop_no_close_and_no_other_volume() {
         supervisor.serve(other.clone()).await.unwrap();
         let synced = supervisor.sync_device(other.id, SECOND).await;
         assert_eq!(synced.unwrap(), Synced::NotInTime);
-        supervisor.stop(spec.id, StopMode::Forced).await.unwrap();
+        let _ = supervisor
+            .stop(spec.id, StopMode::Forced)
+            .await
+            .unwrap()
+            .seen();
         supervisor.forget(spec.id, rig.kept(spec.id)).await.unwrap();
         supervisor.close().await.unwrap();
     };
@@ -456,7 +473,11 @@ async fn the_descriptor_is_open_before_the_endpoint_is_answered_and_is_kept_to_t
     }
     assert_eq!(rig.sync.syncs.opened.load(SeqCst), 1);
     assert_eq!(rig.sync.syncs.closed.load(SeqCst), 0);
-    supervisor.stop(spec.id, StopMode::Clean).await.unwrap();
+    let _ = supervisor
+        .stop(spec.id, StopMode::Clean)
+        .await
+        .unwrap()
+        .seen();
     assert!(all_closed(&rig.sync.syncs));
     assert_eq!(supervisor.state(spec.id), Some(VolumeState::Stopping));
     supervisor.forget(spec.id, rig.kept(spec.id)).await.unwrap();
@@ -504,7 +525,11 @@ async fn a_stop_drops_the_descriptor_before_the_program_is_asked_to_end() {
             lock(&seen).push(Syncs::reaches(&syncs.closed, want));
         });
         *lock(&rig.host.at_end) = Some(probe);
-        supervisor.stop(volume, StopMode::Forced).await.unwrap();
+        let _ = supervisor
+            .stop(volume, StopMode::Forced)
+            .await
+            .unwrap()
+            .seen();
         assert_eq!(*lock(&held), [true], "stop {want}");
     }
 }
@@ -664,7 +689,11 @@ async fn a_close_of_the_descriptor_that_never_returns_holds_up_nothing() {
     let (supervisor, spec) = served(&rig).await;
     rig.sync.syncs.hang_close.store(true, SeqCst);
     let begin = std::time::Instant::now();
-    supervisor.stop(spec.id, StopMode::Forced).await.unwrap();
+    let _ = supervisor
+        .stop(spec.id, StopMode::Forced)
+        .await
+        .unwrap()
+        .seen();
     supervisor.forget(spec.id, rig.kept(spec.id)).await.unwrap();
     supervisor.serve(rig.spec(2)).await.unwrap();
     supervisor.close().await.unwrap();
@@ -709,12 +738,13 @@ async fn run(verb: Verb, step: Step, stopped: bool) -> String {
     }
     if matches!(verb, Verb::Replace) {
         first.rest(spec.id, SECOND).await.unwrap();
-        first.stop(spec.id, StopMode::Forced).await.unwrap();
+        let _ = first.stop(spec.id, StopMode::Forced).await.unwrap().seen();
         let dir = RecordDir::open(&rig.config.directory_of(spec.id)).unwrap();
         let record = rig.record(spec.id).unwrap();
         dir.set_layer_stored(&record.identity(), spec.layers[0].id, "key-1")
             .unwrap();
         // The next attach of the volume, with a new write file.
+        spec.serve_counter += 1;
         spec.write.id = Uuid::from_u128(3001);
         spec.write.data = "next.data".to_owned();
         spec.write.index = "next.index".to_owned();
@@ -722,7 +752,7 @@ async fn run(verb: Verb, step: Step, stopped: bool) -> String {
         std::fs::write(directory.join(&spec.write.data), b"made-up bytes").unwrap();
     }
     if matches!(verb, Verb::Forget) {
-        first.stop(spec.id, StopMode::Clean).await.unwrap();
+        let _ = first.stop(spec.id, StopMode::Clean).await.unwrap().seen();
     }
     // The step of a failed sync is reached by a failure. The fill gives it
     // again after the new open; a real device may not.
@@ -1004,7 +1034,11 @@ async fn a_sync_that_fails_when_its_record_is_gone_is_counted() {
     let (supervisor, spec) = served(&rig).await;
     rig.sync.syncs.held.store(true, SeqCst);
     let call = syncing(&rig, &supervisor, spec.id, 1).await;
-    supervisor.stop(spec.id, StopMode::Forced).await.unwrap();
+    let _ = supervisor
+        .stop(spec.id, StopMode::Forced)
+        .await
+        .unwrap()
+        .seen();
     supervisor.forget(spec.id, rig.kept(spec.id)).await.unwrap();
     let capture = capture_counters_guard();
     rig.sync.syncs.fail.store(true, SeqCst);
@@ -1117,7 +1151,7 @@ async fn a_record_that_cannot_take_the_failed_flush_stops_no_other_volume() {
     assert_eq!(next.state(spec.id), state);
     assert!(next.endpoint(other.id).is_some());
     lock(&next.inner.unwritable).remove(&spec.id);
-    next.stop(spec.id, StopMode::Forced).await.unwrap();
+    let _ = next.stop(spec.id, StopMode::Forced).await.unwrap().seen();
     assert_eq!(phase_of(&rig, spec.id), Some(FLUSH));
 }
 
@@ -1207,10 +1241,66 @@ async fn a_stop_writes_a_failed_flush_that_only_the_program_knew() {
         let rig = Rig::new();
         let (supervisor, spec) = served(&rig).await;
         program_says(&rig, spec.id, Some(true));
-        let stopped = supervisor.stop(spec.id, mode).await.unwrap();
+        let stopped = supervisor.stop(spec.id, mode).await.unwrap().seen();
         assert_eq!(stopped.flush, LastFlush::Failed, "{mode:?}");
         assert_eq!(phase_of(&rig, spec.id), Some(FLUSH), "{mode:?}");
         assert!(!marked(&rig, spec.id), "{mode:?}");
+    }
+}
+
+#[tokio::test]
+async fn only_a_stop_with_a_good_last_flush_is_clean() {
+    let rig = Rig::new();
+    let (supervisor, spec) = served(&rig).await;
+    let first = supervisor.stop(spec.id, StopMode::Clean).await.unwrap();
+    assert!(matches!(first, StopOutcome::Clean(_)), "{first:?}");
+    // The repeat sees no program and answers from the record.
+    let again = supervisor.stop(spec.id, StopMode::Clean).await.unwrap();
+    assert!(matches!(again, StopOutcome::Clean(_)), "{again:?}");
+}
+
+#[tokio::test]
+async fn a_stop_after_a_failed_flush_is_not_clean() {
+    for mode in [StopMode::Clean, StopMode::Forced] {
+        let rig = Rig::new();
+        let (supervisor, spec) = served(&rig).await;
+        program_says(&rig, spec.id, Some(true));
+        let stopped = supervisor.stop(spec.id, mode).await.unwrap();
+        assert!(matches!(stopped, StopOutcome::NotClean(_)), "{stopped:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_stop_that_the_program_did_not_vouch_for_is_not_known() {
+    for mode in [StopMode::Clean, StopMode::Forced] {
+        let rig = Rig::new();
+        let (supervisor, spec) = served(&rig).await;
+        program_says(&rig, spec.id, None);
+        let stopped = supervisor.stop(spec.id, mode).await.unwrap();
+        assert!(matches!(stopped, StopOutcome::NotKnown(_)), "{stopped:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_killed_program_is_not_clean_only_when_it_had_answered() {
+    for answers in [true, false] {
+        let rig = Rig::new();
+        let (supervisor, _) = rig.start().await;
+        *lock(&rig.host.how) = How::Phantom;
+        let serving = || says(MgrPhase::Serving, 7, 100);
+        *lock(&rig.control.script) = Some([serving(), serving()].into());
+        let spec = rig.spec(1);
+        supervisor.serve(spec.clone()).await.unwrap();
+        // Any step that is not a failure answers a stop.
+        let end = if answers { serving() } else { Answer::Hangs };
+        *lock(&rig.control.script) = Some([serving(), end].into());
+        rig.host.stuck.store(true, SeqCst);
+        let stopped = supervisor.stop(spec.id, StopMode::Clean).await.unwrap();
+        let seen = stopped.seen();
+        assert_eq!((seen.clean_answered, seen.killed), (answers, true));
+        let not_clean = matches!(stopped, StopOutcome::NotClean(_));
+        let not_known = matches!(stopped, StopOutcome::NotKnown(_));
+        assert_eq!((not_clean, not_known), (answers, !answers), "{stopped:?}");
     }
 }
 
@@ -1225,7 +1315,11 @@ async fn a_stop_of_a_silent_program_waits_one_second_for_its_word_and_goes_on() 
     supervisor.serve(spec.clone()).await.unwrap();
     *lock(&rig.control.script) = Some([Answer::Hangs].into());
     let begin = tokio::time::Instant::now();
-    let stopped = supervisor.stop(spec.id, StopMode::Forced).await.unwrap();
+    let stopped = supervisor
+        .stop(spec.id, StopMode::Forced)
+        .await
+        .unwrap()
+        .seen();
     assert_eq!(begin.elapsed(), SECOND);
     let asked = lock(&rig.control.calls).last().map(|call| call.1);
     assert_eq!(asked, Some(SECOND));
@@ -1251,7 +1345,7 @@ async fn an_older_program_that_does_not_say_is_read_as_no_failure_known() {
     let found = [(spec.id, Found::Adopted(device(7)))];
     assert_eq!(report.volumes, found);
     // And "no failure known" is not "flushed": the stop marks nothing.
-    let stopped = next.stop(spec.id, StopMode::Clean).await.unwrap();
+    let stopped = next.stop(spec.id, StopMode::Clean).await.unwrap().seen();
     assert_eq!(
         (stopped.clean_answered, stopped.flush),
         (true, LastFlush::NotKnown)
@@ -1266,7 +1360,11 @@ async fn a_clean_stop_while_a_sync_still_runs_marks_nothing() {
     let (supervisor, spec) = served(&rig).await;
     rig.sync.syncs.held.store(true, SeqCst);
     let call = syncing(&rig, &supervisor, spec.id, 1).await;
-    let stopped = supervisor.stop(spec.id, StopMode::Clean).await.unwrap();
+    let stopped = supervisor
+        .stop(spec.id, StopMode::Clean)
+        .await
+        .unwrap()
+        .seen();
     assert_eq!(stopped.flush, LastFlush::NotKnown);
     assert!(!marked(&rig, spec.id));
     call.abort();
@@ -1283,7 +1381,7 @@ async fn a_stop_that_cannot_write_the_mark_ends_and_does_not_say_none_failed() {
     told.notified().await;
     lock(&supervisor.inner.unwritable).insert(spec.id);
     supervisor.inner.go.notify_one();
-    let stopped = stop.await.unwrap().unwrap();
+    let stopped = stop.await.unwrap().unwrap().seen();
     lock(&supervisor.inner.unwritable).remove(&spec.id);
     assert_eq!(
         (stopped.clean_answered, stopped.killed, stopped.flush),
@@ -1307,136 +1405,11 @@ async fn a_served_volume_is_opened_before_its_state_says_serving() {
     assert_eq!(*lock(&seen), Some((Some(VolumeState::Starting), None)));
 }
 
-fn layer_of(write: Uuid) -> SealedLayer {
-    SealedLayer {
-        id: write,
-        size: 10,
-        local: LocalFile {
-            file: "layer.data".to_owned(),
-            digest: None,
-        },
-        key: None,
-    }
-}
-
 fn next_write(number: u128) -> NewWrite {
     NewWrite {
         id: Uuid::from_u128(number),
         data: format!("write{number}.data"),
         index: format!("write{number}.index"),
-    }
-}
-
-async fn good_sync(supervisor: &Supervisor, volume: Uuid) -> GoodSync {
-    match supervisor.sync_for_seal(volume, SECOND).await.unwrap() {
-        SealSync::Good(synced) => synced,
-        other => panic!("{other:?}"),
-    }
-}
-
-#[tokio::test]
-async fn a_seal_takes_the_value_of_a_good_sync_of_the_write_file_it_seals_and_of_no_other() {
-    let rig = Rig::new();
-    let (supervisor, spec) = served(&rig).await;
-    let write = spec.write.id;
-    let first = good_sync(&supervisor, spec.id).await;
-    let late = good_sync(&supervisor, spec.id).await;
-    // The program is asked only after the sync.
-    assert_eq!(rig.calls()[..3], ["state", "sync", "health"]);
-    let sealed = supervisor.seal(first, layer_of(write), next_write(2001));
-    sealed.await.unwrap();
-    let record = rig.record(spec.id).unwrap();
-    assert_eq!(record.layers.last().unwrap().id, write);
-    assert_eq!(record.write.id, Uuid::from_u128(2001));
-    // The second value is of the file that is a layer now.
-    let other = supervisor.seal(late, layer_of(write), next_write(2002));
-    let other = other.await;
-    assert!(
-        matches!(
-            other,
-            Err(Error::Record {
-                source: RecordError::NotTheWriteFile,
-                ..
-            })
-        ),
-        "{other:?}"
-    );
-    assert_eq!(rig.record(spec.id), Some(record));
-}
-
-#[tokio::test]
-async fn no_value_for_a_seal_without_a_good_sync_and_the_programs_word() {
-    let rig = Rig::new();
-    let (supervisor, spec) = served(&rig).await;
-    let sync = || supervisor.sync_for_seal(spec.id, Duration::from_millis(200));
-    let before = rig.record(spec.id);
-    // No sync, though time is left and the program would give its word.
-    rig.host.fail_state.store(true, SeqCst);
-    let unsynced = sync().await.unwrap();
-    assert!(matches!(unsynced, SealSync::NotInTime), "{unsynced:?}");
-    rig.host.fail_state.store(false, SeqCst);
-    rig.sync.syncs.held.store(true, SeqCst);
-    let late = sync().await.unwrap();
-    assert!(matches!(late, SealSync::NotInTime), "{late:?}");
-    rig.sync.syncs.held.store(false, SeqCst);
-    rig.sync.syncs.release.notify_one();
-    program_says(&rig, spec.id, None);
-    let unsaid = sync().await.unwrap();
-    assert!(matches!(unsaid, SealSync::NotKnown), "{unsaid:?}");
-    program_says(&rig, spec.id, Some(false));
-    let stand_in = rig.host.stand_in(spec.id);
-    lock(&stand_in.health).device_id += 1;
-    let not_ours = sync().await.unwrap();
-    assert!(matches!(not_ours, SealSync::NotKnown), "{not_ours:?}");
-    lock(&stand_in.health).device_id -= 1;
-    assert_eq!(rig.record(spec.id), before);
-    program_says(&rig, spec.id, Some(true));
-    let told = sync().await.unwrap();
-    let failed = SealSync::Failed(FailReason::FlushFailed);
-    assert_eq!(format!("{told:?}"), format!("{failed:?}"));
-    assert_eq!(phase_of(&rig, spec.id), Some(FLUSH));
-}
-
-#[tokio::test]
-async fn a_sync_that_failed_gives_no_value_for_a_seal() {
-    let rig = Rig::new();
-    let (supervisor, spec) = served(&rig).await;
-    rig.sync.syncs.fail.store(true, SeqCst);
-    let synced = supervisor.sync_for_seal(spec.id, SECOND).await.unwrap();
-    assert!(matches!(synced, SealSync::Failed(_)), "{synced:?}");
-}
-
-#[tokio::test]
-async fn a_value_seals_nothing_after_a_failed_flush_or_a_stop() {
-    for stop in [false, true] {
-        let rig = Rig::new();
-        let (supervisor, spec) = served(&rig).await;
-        let synced = good_sync(&supervisor, spec.id).await;
-        if stop {
-            supervisor.stop(spec.id, StopMode::Clean).await.unwrap();
-        } else {
-            supervisor.fail_flush(spec.id).await.unwrap();
-        }
-        let before = rig.record(spec.id);
-        let sealed = supervisor.seal(synced, layer_of(spec.write.id), next_write(2001));
-        let sealed = sealed.await;
-        assert!(
-            matches!(
-                sealed,
-                Err(Error::Refused {
-                    why: Why::Ended,
-                    ..
-                })
-            ),
-            "{sealed:?}"
-        );
-        assert_eq!(rig.record(spec.id), before);
-        let again = supervisor.sync_for_seal(spec.id, SECOND).await;
-        if stop {
-            assert!(matches!(again, Err(Error::Refused { .. })), "{again:?}");
-        } else {
-            assert!(matches!(again, Ok(SealSync::Failed(_))), "{again:?}");
-        }
     }
 }
 
@@ -1457,7 +1430,7 @@ async fn a_program_that_says_a_flush_failed_fails_a_sync_also_with_no_mark() {
 
 #[tokio::test]
 async fn a_mark_of_a_program_that_is_gone_fails_the_volume_at_every_verb() {
-    for verb in ["serve", "stop", "forget", "sync", "seal", "rest", "open"] {
+    for verb in ["serve", "stop", "forget", "sync", "switch", "rest", "open"] {
         let rig = Rig::new();
         let (supervisor, spec) = served(&rig).await;
         rig.host.die(spec.id);
@@ -1466,7 +1439,7 @@ async fn a_mark_of_a_program_that_is_gone_fails_the_volume_at_every_verb() {
         let (answered, supervisor) = match verb {
             "serve" => (supervisor.serve(spec).await.is_err(), supervisor),
             "stop" => {
-                let stopped = supervisor.stop(id, StopMode::Forced).await.unwrap();
+                let stopped = supervisor.stop(id, StopMode::Forced).await.unwrap().seen();
                 (stopped.flush == LastFlush::Failed, supervisor)
             }
             "forget" => {
@@ -1484,10 +1457,10 @@ async fn a_mark_of_a_program_that_is_gone_fails_the_volume_at_every_verb() {
                 let synced = supervisor.sync_device(id, SECOND).await.unwrap();
                 (synced == FAILED, supervisor)
             }
-            "seal" => {
-                let synced = supervisor.sync_for_seal(id, SECOND).await.unwrap();
-                let failed = matches!(synced, SealSync::Failed(FailReason::FlushFailed));
-                (failed, supervisor)
+            "switch" => {
+                let switched = supervisor.switch_write_file(id, next_write(2001)).await;
+                let failed = Sealed::Failed(FailReason::FlushFailed);
+                (switched.unwrap() == failed, supervisor)
             }
             "rest" => {
                 let rested = supervisor.rest(id, SECOND).await.unwrap();
@@ -1517,7 +1490,7 @@ async fn a_mark_that_comes_while_a_stop_ends_the_program_leaves_no_good_last_flu
         let directory = rig.config.directory_of(spec.id);
         let during: Probe = Arc::new(move || leave_mark(&directory));
         *lock(&rig.host.at_end) = Some(during);
-        let stopped = supervisor.stop(spec.id, mode).await.unwrap();
+        let stopped = supervisor.stop(spec.id, mode).await.unwrap().seen();
         assert_eq!(stopped.flush, LastFlush::Failed, "{mode:?}");
         assert_eq!(phase_of(&rig, spec.id), Some(FLUSH), "{mode:?}");
         assert!(!marked(&rig, spec.id), "{mode:?}");
@@ -1550,35 +1523,22 @@ async fn a_mark_that_comes_while_the_device_syncs_fails_the_sync_and_the_rest() 
 }
 
 #[tokio::test]
-async fn a_mark_that_comes_during_a_seal_refuses_it_by_name() {
-    // While the program is asked after the last flush. It says that no
-    // flush failed.
+async fn a_mark_that_comes_during_a_switch_fails_the_volume() {
+    // While the program is asked after the hold. It says that no flush
+    // failed.
     let rig = Rig::new();
     let (supervisor, spec) = served(&rig).await;
+    assert!(rig.host.stand_in(spec.id).guest_write());
     let directory = rig.config.directory_of(spec.id);
     let during: Probe = Arc::new(move || leave_mark(&directory));
     *lock(&rig.control.at_health) = Some(during);
-    let synced = supervisor.sync_for_seal(spec.id, SECOND).await.unwrap();
-    assert!(
-        matches!(synced, SealSync::Failed(FailReason::FlushFailed)),
-        "{synced:?}"
-    );
-    assert_eq!(phase_of(&rig, spec.id), Some(FLUSH));
-
-    // Between a good sync and the seal that takes its value.
-    let rig = Rig::new();
-    let (supervisor, spec) = served(&rig).await;
-    let synced = good_sync(&supervisor, spec.id).await;
-    leave_mark(&rig.config.directory_of(spec.id));
-    let write = spec.write.id;
-    let sealed = supervisor
-        .seal(synced, layer_of(write), next_write(2001))
+    let switched = supervisor
+        .switch_write_file(spec.id, next_write(2001))
         .await;
-    assert!(
-        matches!(&sealed, Err(Error::Refused { phase: FLUSH, .. })),
-        "{sealed:?}"
-    );
-    assert_eq!(rig.record(spec.id).unwrap().write.id, write);
+    let failed = Sealed::Failed(FailReason::FlushFailed);
+    assert_eq!(switched.unwrap(), failed);
+    assert_eq!(phase_of(&rig, spec.id), Some(FLUSH));
+    assert_eq!(rig.record(spec.id).unwrap().write.id, spec.write.id);
 }
 
 #[tokio::test]
@@ -1638,7 +1598,11 @@ async fn a_forget_while_the_program_is_asked_after_a_sync_still_reads_failed() {
         tokio::task::yield_now().await;
     }
     supervisor.fail_flush(spec.id).await.unwrap();
-    supervisor.stop(spec.id, StopMode::Forced).await.unwrap();
+    let _ = supervisor
+        .stop(spec.id, StopMode::Forced)
+        .await
+        .unwrap()
+        .seen();
     supervisor.forget(spec.id, VolumeDeleted).await.unwrap();
     assert!(!call.is_finished(), "the forget came too late");
     assert_eq!(call.await.unwrap().unwrap(), FAILED);
@@ -1671,18 +1635,25 @@ fn fail_look(directory: &std::path::Path) {
 
 #[tokio::test]
 async fn a_look_for_the_mark_that_fails_is_good_at_no_verb_and_writes_no_failure() {
-    for verb in ["serve", "sync", "seal", "rest", "stop", "forget"] {
+    for verb in ["serve", "sync", "switch", "rest", "stop", "forget"] {
         let rig = Rig::new();
         let (supervisor, spec) = served(&rig).await;
         if verb == "forget" {
-            supervisor.stop(spec.id, StopMode::Forced).await.unwrap();
+            let _ = supervisor
+                .stop(spec.id, StopMode::Forced)
+                .await
+                .unwrap()
+                .seen();
         }
         fail_look(&rig.config.directory_of(spec.id));
         let id = spec.id;
         let good = match verb {
             "serve" => supervisor.serve(spec).await.is_ok(),
             "sync" => supervisor.sync_device(id, SECOND).await.is_ok(),
-            "seal" => supervisor.sync_for_seal(id, SECOND).await.is_ok(),
+            "switch" => supervisor
+                .switch_write_file(id, next_write(2001))
+                .await
+                .is_ok(),
             "rest" => supervisor.rest(id, SECOND).await.is_ok(),
             "stop" => supervisor.stop(id, StopMode::Clean).await.is_ok(),
             _ => supervisor.forget(id, VolumeKept).await.is_ok(),
@@ -1700,7 +1671,11 @@ async fn an_open_that_cannot_look_for_the_mark_reports_the_volume_lost_in_every_
         let rig = Rig::new();
         let (supervisor, spec) = served(&rig).await;
         if phase == Phase::Stopping {
-            supervisor.stop(spec.id, StopMode::Forced).await.unwrap();
+            let _ = supervisor
+                .stop(spec.id, StopMode::Forced)
+                .await
+                .unwrap()
+                .seen();
         }
         supervisor.close().await.unwrap();
         if phase == Phase::Starting {
@@ -1736,7 +1711,11 @@ async fn a_look_that_fails_during_a_sync_or_a_stop_leaves_it_not_known() {
     let directory = rig.config.directory_of(spec.id);
     let during: Probe = Arc::new(move || fail_look(&directory));
     *lock(&rig.host.at_end) = Some(during);
-    let stopped = supervisor.stop(spec.id, StopMode::Clean).await.unwrap();
+    let stopped = supervisor
+        .stop(spec.id, StopMode::Clean)
+        .await
+        .unwrap()
+        .seen();
     assert_eq!(stopped.flush, LastFlush::NotKnown);
     assert!(!marked(&rig, spec.id));
 }
@@ -1787,7 +1766,7 @@ async fn a_sync_never_answers_for_a_serve_that_took_the_place_of_its_own() {
         if old_failed {
             supervisor.fail_flush(id).await.unwrap();
         }
-        supervisor.stop(id, StopMode::Forced).await.unwrap();
+        let _ = supervisor.stop(id, StopMode::Forced).await.unwrap().seen();
         let mode = if old_failed {
             VolumeDeleted
         } else {
@@ -1819,7 +1798,11 @@ async fn a_folder_under_the_name_of_the_mark_keeps_the_record_until_the_volume_i
     let mark = rig.config.directory_of(spec.id).join(FLUSH_FAILED_FILE);
     let kept = rig.kept(spec.id);
     std::fs::create_dir(&mark).unwrap();
-    supervisor.stop(spec.id, StopMode::Forced).await.unwrap();
+    let _ = supervisor
+        .stop(spec.id, StopMode::Forced)
+        .await
+        .unwrap()
+        .seen();
     assert_eq!(phase_of(&rig, spec.id), Some(FLUSH));
     for _ in 0..2 {
         let forgotten = supervisor.forget(spec.id, kept).await;
@@ -1852,6 +1835,10 @@ impl tracing::field::Visit for ErrorLines {
         }
     }
 }
+
+/// A second subscriber for the whole test process. With only one, `tracing`
+/// can keep, for every thread, what a thread with none says of a line.
+static BYSTANDER: LazyLock<Dispatch> = LazyLock::new(|| Dispatch::new(NoSubscriber::new()));
 
 impl tracing::Subscriber for ErrorLines {
     fn register_callsite(
@@ -2023,8 +2010,16 @@ async fn a_failure_noted_inside_a_clean_stop_is_told(at: Step) {
     flag(&supervisor, spec.id);
     supervisor.inner.go.notify_one();
     let stopped = timeout(20 * SECOND, stop).await.expect("the stop ends");
-    assert_eq!(stopped.unwrap().unwrap().flush, LastFlush::Failed, "{at:?}");
-    let next = supervisor.stop(spec.id, StopMode::Clean).await.unwrap();
+    assert_eq!(
+        stopped.unwrap().unwrap().seen().flush,
+        LastFlush::Failed,
+        "{at:?}"
+    );
+    let next = supervisor
+        .stop(spec.id, StopMode::Clean)
+        .await
+        .unwrap()
+        .seen();
     assert_eq!(next.flush, LastFlush::Failed, "{at:?}");
     assert_eq!(phase_of(&rig, spec.id), Some(FLUSH), "{at:?}");
 }
@@ -2033,7 +2028,11 @@ async fn a_failure_noted_inside_a_clean_stop_is_told(at: Step) {
 async fn a_clean_stop_with_nothing_noted_says_none_failed() {
     let rig = Rig::new();
     let (supervisor, spec) = served(&rig).await;
-    let stopped = supervisor.stop(spec.id, StopMode::Clean).await.unwrap();
+    let stopped = supervisor
+        .stop(spec.id, StopMode::Clean)
+        .await
+        .unwrap()
+        .seen();
     assert_eq!(stopped.flush, LastFlush::NoneFailed);
 }
 
@@ -2059,36 +2058,13 @@ async fn a_stop_of_a_record_that_failed_before_says_failed_with_nothing_noted() 
         .get_mut(&spec.id)
         .unwrap()
         .flush_failed = false;
-    let stopped = supervisor.stop(spec.id, StopMode::Clean).await.unwrap();
+    let stopped = supervisor
+        .stop(spec.id, StopMode::Clean)
+        .await
+        .unwrap()
+        .seen();
     assert_eq!(stopped.flush, LastFlush::Failed);
     assert_eq!(phase_of(&rig, spec.id), Some(FLUSH));
-}
-
-#[tokio::test]
-async fn a_seal_made_while_the_sync_runs_gives_no_value() {
-    let rig = Rig::new();
-    let (supervisor, spec) = served(&rig).await;
-    let first = good_sync(&supervisor, spec.id).await;
-    let told = Arc::new(Notify::new());
-    *lock(&supervisor.inner.stop_at) = Some((Step::SyncAsked, Arc::clone(&told)));
-    let (one, id) = (supervisor.clone(), spec.id);
-    let held = tokio::spawn(async move { one.sync_for_seal(id, 10 * SECOND).await });
-    told.notified().await;
-    *lock(&supervisor.inner.stop_at) = None;
-    let sealed = supervisor.seal(first, layer_of(spec.write.id), next_write(3001));
-    sealed.await.unwrap();
-    supervisor.inner.go.notify_one();
-    let answer = timeout(20 * SECOND, held).await.expect("the sync ends");
-    match answer.unwrap().unwrap() {
-        SealSync::NotInTime => {}
-        SealSync::Good(synced) => {
-            let next = next_write(3002);
-            let sealed = supervisor.seal(synced, layer_of(spec.write.id), next);
-            let sealed = sealed.await;
-            panic!("a value for a write file that is a layer now: {sealed:?}");
-        }
-        other => panic!("{other:?}"),
-    }
 }
 
 /// The first change of a record from here on waits for a word, and says
@@ -2237,6 +2213,42 @@ async fn a_close_with_no_time_left_says_writes_can_happen_and_tells_when_they_en
     assert_eq!(again, Ok(()));
 }
 
+/// The record's three steps of a seal of the write file of `record`.
+fn seal_steps(
+    rig: &Rig,
+    volume: Uuid,
+    record: &Record,
+    next: NewWrite,
+) -> [Result<(), RecordError>; 3] {
+    let dir = RecordDir::open(&rig.config.directory_of(volume)).unwrap();
+    let (who, write) = (record.identity(), record.write.id);
+    let coming = ComingWrite {
+        syncing: false,
+        id: next.id,
+        data: next.data.clone(),
+        index: next.index.clone(),
+        old_data_len: 0,
+        old_index_len: 0,
+        virtual_size: 1 << 30,
+    };
+    let opened = dir.open_seal(&who, write, &next);
+    let begun = dir.begin_seal(&who, write, coming);
+    let sealed = SealedLayer {
+        id: write,
+        size: 10,
+        local: LocalFile {
+            file: "layer.data".to_owned(),
+            digest: None,
+        },
+        key: None,
+    };
+    let finished = dir.finish_seal(&who, write, sealed, next.id);
+    if finished.is_ok() {
+        dir.close_seal(&who, next.id).unwrap();
+    }
+    [opened, begun, finished]
+}
+
 #[tokio::test]
 async fn a_late_sync_error_of_the_earlier_serve_fails_the_volume_after_a_seal() {
     let rig = Rig::new();
@@ -2250,9 +2262,10 @@ async fn a_late_sync_error_of_the_earlier_serve_fails_the_volume_after_a_seal() 
     rig.sync.syncs.held.store(false, SeqCst);
     supervisor.stop(spec.id, StopMode::Forced).await.unwrap();
     supervisor.serve_again(spec.clone()).await.unwrap();
-    let synced = good_sync(&supervisor, spec.id).await;
-    let sealed = supervisor.seal(synced, layer_of(spec.write.id), next_write(2001));
-    sealed.await.unwrap();
+    let record = rig.record(spec.id).unwrap();
+    for step in seal_steps(&rig, spec.id, &record, next_write(2001)) {
+        step.unwrap();
+    }
     rig.sync.syncs.fail.store(true, SeqCst);
     rig.sync.syncs.release.notify_one();
     old.await.unwrap().unwrap();
@@ -2263,22 +2276,16 @@ async fn a_late_sync_error_of_the_earlier_serve_fails_the_volume_after_a_seal() 
 async fn a_good_sync_of_the_earlier_serve_does_not_seal_after_a_serve_again() {
     let rig = Rig::new();
     let (supervisor, spec) = served(&rig).await;
-    let synced = good_sync(&supervisor, spec.id).await;
+    let earlier = rig.record(spec.id).unwrap();
     supervisor.stop(spec.id, StopMode::Forced).await.unwrap();
     supervisor.serve_again(spec.clone()).await.unwrap();
     let before = rig.record(spec.id);
-    let sealed = supervisor.seal(synced, layer_of(spec.write.id), next_write(2001));
-    let refused = sealed.await;
-    assert!(
-        matches!(
-            refused,
-            Err(Error::Refused {
-                why: Why::Ended,
-                ..
-            })
-        ),
-        "{refused:?}"
-    );
+    for refused in seal_steps(&rig, spec.id, &earlier, next_write(2001)) {
+        assert!(
+            matches!(refused, Err(RecordError::OtherOwner)),
+            "{refused:?}"
+        );
+    }
     assert_eq!(rig.record(spec.id), before);
 }
 
@@ -2319,28 +2326,6 @@ async fn a_close_whose_caller_goes_away_still_closes() {
     drop(writing);
     let served = supervisor.serve(rig.spec(2)).await;
     assert!(matches!(served, Err(Error::Closed)), "{served:?}");
-}
-
-#[tokio::test]
-async fn a_sync_for_a_seal_answers_at_its_limit_while_a_record_write_hangs() {
-    let rig = Rig::new();
-    let (supervisor, spec) = served(&rig).await;
-    let (release, hung) = std::sync::mpsc::channel::<()>();
-    let hung = std::sync::Mutex::new(hung);
-    *lock(&supervisor.inner.at_change) = Some(Arc::new(move || {
-        let _ = lock(&hung).recv_timeout(20 * SECOND);
-        Ok(())
-    }));
-    // A failure that is noted and not written yet: the sync writes it first.
-    let record = rig.record(spec.id).unwrap();
-    let serve = (record.device_id, record.owner_tag);
-    supervisor.inner.note_flush_failed(spec.id, serve);
-    let limit = Duration::from_millis(200);
-    let synced = timeout(10 * SECOND, supervisor.sync_for_seal(spec.id, limit)).await;
-    let synced = synced.expect("the sync passed its limit").unwrap();
-    assert!(matches!(synced, SealSync::NotInTime), "{synced:?}");
-    release.send(()).unwrap();
-    until_failed(&rig, spec.id).await;
 }
 
 /// The runtime has one blocking thread and the test holds it, so the read of
@@ -2386,7 +2371,7 @@ async fn a_close_that_leaves_a_sync_running_says_the_writes_are_in_doubt() {
     let state = Some(VolumeState::Failed(FailReason::FlushFailed));
     assert_eq!(next.state(spec.id), state);
     assert_eq!(next.sync_device(spec.id, SECOND).await.unwrap(), FAILED);
-    let stopped = next.stop(spec.id, StopMode::Clean).await.unwrap();
+    let stopped = next.stop(spec.id, StopMode::Clean).await.unwrap().seen();
     assert_eq!(stopped.flush, LastFlush::Failed);
 }
 
@@ -2466,4 +2451,113 @@ fn a_close_cut_while_it_reads_for_the_doubt_names_the_volume() {
 #[test]
 fn a_close_cut_at_its_first_read_for_the_doubt_names_every_volume() {
     close_while_no_record_can_be_read(2);
+}
+
+#[tokio::test]
+async fn a_good_flush_after_a_failed_one_does_not_make_a_stop_clean() {
+    for reopened in [false, true] {
+        let rig = Rig::new();
+        let (mut supervisor, spec) = served(&rig).await;
+        rig.sync.syncs.fail.store(true, SeqCst);
+        let synced = supervisor.sync_device(spec.id, Duration::MAX).await;
+        assert_eq!(synced.unwrap(), FAILED);
+        // From here on the device syncs and the program knows of nothing.
+        rig.sync.syncs.fail.store(false, SeqCst);
+        program_says(&rig, spec.id, Some(false));
+        if reopened {
+            supervisor.close().await.unwrap();
+            supervisor = rig.start().await.0;
+        }
+        let stopped = supervisor.stop(spec.id, StopMode::Clean).await.unwrap();
+        assert!(matches!(stopped, StopOutcome::NotClean(_)), "{stopped:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stop_is_clean_only_when_its_device_is_gone() {
+    #[derive(Debug, Clone, Copy)]
+    enum End {
+        Absent,
+        Others,
+        Late,
+    }
+    for end in [End::Absent, End::Others, End::Late] {
+        for failed in [false, true] {
+            let rig = Rig::new();
+            let (supervisor, spec) = served(&rig).await;
+            match end {
+                End::Absent => rig.devices.not_there.store(true, SeqCst),
+                // Another's from the end on: before it, the device is ours.
+                End::Others => {
+                    let devices = rig.devices.clone();
+                    let taken = move || *lock(&devices.tag) = Some(1);
+                    *lock(&rig.devices.at_end) = Some(Arc::new(taken));
+                }
+                End::Late => rig.devices.hang_end.store(true, SeqCst),
+            }
+            program_says(&rig, spec.id, Some(failed));
+            let stopped = supervisor.stop(spec.id, StopMode::Clean).await;
+            // Another's device at the end is never clean.
+            if matches!(end, End::Others) {
+                let stopped = stopped.unwrap();
+                let right = match stopped {
+                    StopOutcome::NotKnown(_) => !failed,
+                    StopOutcome::NotClean(_) => failed,
+                    StopOutcome::Clean(_) | StopOutcome::NotEnded(_) => false,
+                };
+                assert!(right, "{failed}: {stopped:?}");
+                assert!(lock(&rig.devices.ended).is_empty(), "{failed}");
+                continue;
+            }
+            let stopped = stopped.unwrap();
+            let right = match stopped {
+                StopOutcome::Clean(_) => !failed && matches!(end, End::Absent),
+                StopOutcome::NotClean(_) => failed && matches!(end, End::Absent),
+                StopOutcome::NotEnded(seen) => {
+                    // The failed flush is said and recorded all the same.
+                    let said = seen.flush == LastFlush::Failed;
+                    let kept = phase_of(&rig, spec.id) == Some(FLUSH);
+                    matches!(end, End::Late) && said == failed && kept == failed
+                }
+                StopOutcome::NotKnown(_) => false,
+            };
+            assert!(right, "{end:?} {failed}: {stopped:?}");
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_stop_that_ends_the_device_answers_what_the_first_one_saw() {
+    for failed in [false, true] {
+        let rig = Rig::new();
+        let (supervisor, spec) = served(&rig).await;
+        program_says(&rig, spec.id, Some(failed));
+        rig.devices.hang_end.store(true, SeqCst);
+        let first = supervisor.stop(spec.id, StopMode::Clean).await.unwrap();
+        assert!(matches!(first, StopOutcome::NotEnded(_)), "{first:?}");
+        rig.devices.hang_end.store(false, SeqCst);
+        rig.devices.release_end.notify_one();
+        let again = supervisor.stop(spec.id, StopMode::Clean).await.unwrap();
+        let right = match again {
+            StopOutcome::Clean(_) => !failed,
+            StopOutcome::NotClean(_) => failed,
+            StopOutcome::NotEnded(_) | StopOutcome::NotKnown(_) => false,
+        };
+        assert!(right, "{failed}: {again:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_later_serve_takes_no_good_flush_from_the_serve_before_it() {
+    let rig = Rig::new();
+    let (supervisor, mut spec) = served(&rig).await;
+    supervisor.rest(spec.id, SECOND).await.unwrap();
+    let first = supervisor.stop(spec.id, StopMode::Clean).await.unwrap();
+    assert!(matches!(first, StopOutcome::Clean(_)), "{first:?}");
+    spec.bind_counter += 1;
+    spec.serve_counter += 1;
+    supervisor.serve(spec.clone()).await.unwrap();
+    assert!(!marked(&rig, spec.id));
+    let stopped = supervisor.stop(spec.id, StopMode::Forced).await.unwrap();
+    assert!(matches!(stopped, StopOutcome::NotKnown(_)), "{stopped:?}");
 }
