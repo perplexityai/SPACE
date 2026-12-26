@@ -481,6 +481,7 @@ async fn capture_leader_election_spans_both_target_id_forms() {
             claim_generation: 1,
             traceparent: None,
             age_at_first_claim_secs: None,
+            claim_sent: tokio::time::Instant::now(),
         };
 
         let mut payload = frozen(source);

@@ -1,3 +1,6 @@
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use pplx_space_accounts::OrgId;
 use pplx_space_db_test_fixtures::{SEED_ORG_ID, TestDbResult, pg_test_db};
 use pplx_space_postgres_pool::Executor as _;
@@ -223,7 +226,7 @@ async fn each_exit_of_an_execution_returns_how_it_ended() -> TestDbResult<()> {
                     store.clone(),
                     "taken".to_owned(),
                     OperationExecutionConfig {
-                        claim_stale_after: Duration::from_millis(30),
+                        claim_stale_after: Duration::from_secs(3),
                         ..config
                     },
                     operation,
@@ -311,6 +314,7 @@ async fn a_renewal_that_waits_for_the_row_of_the_execution_does_not_stop_the_exe
             &store,
             &claim_token,
             &operation,
+            DEFAULT_CLAIM_STALE_AFTER,
             RenewalsByHand(due),
             execution,
         ),
@@ -319,6 +323,116 @@ async fn a_renewal_that_waits_for_the_row_of_the_execution_does_not_stop_the_exe
     .map_err(|_| "the execution and the renewal wait for each other")??;
 
     assert_eq!(executed, Some("the answer"));
+    Ok(())
+}
+
+/// Says when the execution that holds it was dropped.
+struct SaysWhenDropped(Arc<AtomicBool>);
+
+impl Drop for SaysWhenDropped {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Work that never ends, and a mark that it was stopped.
+fn unending_work() -> (impl Future<Output = ()> + Send, Arc<AtomicBool>) {
+    let stopped = Arc::new(AtomicBool::new(false));
+    let held = SaysWhenDropped(Arc::clone(&stopped));
+    let work = async move {
+        let _held = held;
+        std::future::pending().await
+    };
+    (work, stopped)
+}
+
+/// A renewal that the store does not answer ends the attempt: the work stops
+/// and the claim stays as it was, for a later claimant once it is stale.
+#[tokio::test]
+async fn a_renewal_that_errors_stops_the_work_and_leaves_the_claim() -> TestDbResult<()> {
+    let db = pg_test_db().await?;
+    let store = PublicOperationStore::new(db.pool.clone());
+    let (claim_token, operation) =
+        claimed(&store, OperationKind::WakeSandbox, "sbx_renewal_errors").await?;
+    // Nothing listens on port 1.
+    let unreachable = PublicOperationStore::new(
+        sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(Duration::from_millis(200))
+            .connect_lazy("postgres://space@127.0.0.1:1/space")?,
+    );
+    let (fall_due, due) = tokio::sync::mpsc::unbounded_channel();
+    fall_due.send(())?;
+    let (work, stopped) = unending_work();
+
+    let ended = run_under_renewed_claim(
+        &unreachable,
+        &claim_token,
+        &operation,
+        DEFAULT_CLAIM_STALE_AFTER,
+        RenewalsByHand(due),
+        work,
+    )
+    .await;
+
+    assert!(ended.is_err(), "the store error ends it: {ended:?}");
+    assert!(stopped.load(Ordering::SeqCst), "the work is stopped");
+    assert!(
+        store
+            .renew_claimed_operation(&claim_token, &operation)
+            .await?,
+        "the claim is still this one"
+    );
+    Ok(())
+}
+
+/// A renewal clock that panics where the next renewal falls due.
+struct PanickingRenewals;
+
+impl RenewalClock for PanickingRenewals {
+    async fn due(&mut self) {
+        panic!("the renewal panics");
+    }
+}
+
+/// The renewal runs in the future of the attempt, so its panic takes the work
+/// with it: none runs on under a claim that nothing renews.
+#[tokio::test]
+async fn a_renewal_that_panics_stops_the_work_and_leaves_the_claim() -> TestDbResult<()> {
+    let db = pg_test_db().await?;
+    let store = PublicOperationStore::new(db.pool.clone());
+    let (claim_token, operation) =
+        claimed(&store, OperationKind::WakeSandbox, "sbx_renewal_panics").await?;
+    let (work, stopped) = unending_work();
+
+    let attempt = tokio::spawn({
+        let (store, claim_token, operation) =
+            (store.clone(), claim_token.clone(), operation.clone());
+        async move {
+            run_under_renewed_claim(
+                &store,
+                &claim_token,
+                &operation,
+                DEFAULT_CLAIM_STALE_AFTER,
+                PanickingRenewals,
+                work,
+            )
+            .await
+            .map(drop)
+        }
+    });
+    let ended = tokio::time::timeout(Duration::from_secs(30), attempt).await?;
+
+    assert!(
+        ended.as_ref().is_err_and(tokio::task::JoinError::is_panic),
+        "{ended:?}"
+    );
+    assert!(stopped.load(Ordering::SeqCst), "the work is stopped");
+    assert!(
+        store
+            .renew_claimed_operation(&claim_token, &operation)
+            .await?,
+        "the claim is still this one"
+    );
     Ok(())
 }
 

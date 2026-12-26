@@ -491,11 +491,12 @@ impl RenewalClock for tokio::time::Interval {
 
 /// Run `execution` to its end and renew the claim each time `renewals` has
 /// one due. `None` means that the claim is lost: another claimant owns the
-/// operation.
+/// operation, or may soon, because no renewal succeeded in time.
 async fn run_under_renewed_claim<F>(
     store: &PublicOperationStore,
     claim_token: &str,
     operation: &ClaimedPublicOperation,
+    claim_stale_after: Duration,
     mut renewals: impl RenewalClock,
     execution: F,
 ) -> Result<Option<F::Output>, PublicOperationStoreError>
@@ -503,18 +504,29 @@ where
     F: Future,
 {
     let mut execution = std::pin::pin!(execution);
-    loop {
+    // The work stops this long after the send of the last renewal that
+    // succeeded, a sixth before another claimant may take the operation: a
+    // renewal that gets no answer must not leave the work running beside it.
+    let holds_for = claim_stale_after - claim_stale_after / 6;
+    // Before the first renewal it counts from the send of the claim. Work
+    // whose time is already gone never runs.
+    let mut run_out = std::pin::pin!(tokio::time::sleep_until(operation.claim_sent + holds_for));
+    while tokio::time::Instant::now() < run_out.deadline() {
         tokio::select! {
+            biased;
+            () = &mut run_out => break,
             executed = &mut execution => return Ok(Some(executed)),
             () = renewals.due() => {}
         }
         let started = Instant::now();
+        let sent = tokio::time::Instant::now();
         // The execution runs on while the store answers the renewal. A
         // renewal waits for the row of the operation, and an execution may
         // hold that row: one that stood still meanwhile would never let go
         // of it, and the two would wait for each other.
         let renewed = tokio::select! {
             biased;
+            () = &mut run_out => break,
             executed = &mut execution => return Ok(Some(executed)),
             renewed = store.renew_claimed_operation(claim_token, operation) => renewed?,
         };
@@ -529,7 +541,16 @@ where
         if !renewed {
             return Ok(None);
         }
+        run_out.as_mut().reset(sent + holds_for);
     }
+    tracing::warn!(
+        operation_id = %operation.id,
+        claim_generation = operation.claim_generation,
+        phase = "claim_renewal",
+        result = "run_out",
+        "public operation stopped: no renewal of its claim succeeded in time"
+    );
+    Ok(None)
 }
 
 /// The execution half of [`drive_claimed_operation`]: run `execution` under
@@ -551,13 +572,14 @@ where
     let api_product_label = api_product.as_str();
     let kind = operation.kind;
     let attempts = operation.attempts;
-    let mut renewals = tokio::time::interval(claim_renewal_interval(config.claim_stale_after));
+    let period = claim_renewal_interval(config.claim_stale_after);
+    let mut renewals = tokio::time::interval_at(operation.claim_sent + period, period);
     renewals.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    renewals.tick().await;
     let Some(result) = run_under_renewed_claim(
         &store,
         &claim_token,
         &operation,
+        config.claim_stale_after,
         renewals,
         Box::pin(execution),
     )

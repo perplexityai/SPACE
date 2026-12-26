@@ -1126,9 +1126,10 @@ async fn claim_created_operation_tx(
     operation_id: OperationId,
 ) -> Result<(String, ClaimedPublicOperation), PublicOperationStoreError> {
     let claim_token = new_admission_claim_token();
+    let claim_sent = tokio::time::Instant::now();
     let row =
         operation_store::operations::claim_created(&mut *tx, operation_id, &claim_token).await?;
-    let operation = ClaimedPublicOperation::try_from(row)?;
+    let operation = ClaimedPublicOperation::try_from((row, claim_sent))?;
     operation_store::events::append(
         &mut *tx,
         operation.id,
@@ -1891,6 +1892,10 @@ pub struct ClaimedPublicOperation {
     /// clock, when this claim, its first start, took it. `None` once the
     /// operation has started before, including a reclaimed stale claim.
     pub age_at_first_claim_secs: Option<u32>,
+    /// When the statement that claimed the operation was about to be sent, so
+    /// no later than the row's `claimed_at`. It bounds how long the work may
+    /// run before a renewal succeeds.
+    pub claim_sent: tokio::time::Instant,
 }
 
 impl ClaimedPublicOperation {
@@ -2551,6 +2556,8 @@ async fn claim_operations(
     }
 
     let claim_token = new_claim_token();
+    // `claimed_at` is the time this transaction starts at.
+    let claim_sent = tokio::time::Instant::now();
     let mut tx = db.begin().await?;
     let keyed = mode == ClaimMode::Keyed;
     if keyed {
@@ -2611,7 +2618,7 @@ async fn claim_operations(
     let mut queue_waits = Vec::with_capacity(claimed.operations.len());
     for row in claimed.operations {
         let row = row?;
-        let operation = ClaimedPublicOperation::try_from(row.operation)?;
+        let operation = ClaimedPublicOperation::try_from((row.operation, claim_sent))?;
         // A stale reclaim was already running, so its wait is not queue time.
         queue_waits.push((!row.reclaimed).then_some(row.queue_wait_ms));
         operation_store::events::append(
@@ -3290,10 +3297,12 @@ impl TryFrom<operation_store::idempotency::OperationKeyRow> for PublicIdempotenc
     }
 }
 
-impl TryFrom<ClaimedPublicOperationRow> for ClaimedPublicOperation {
+impl TryFrom<(ClaimedPublicOperationRow, tokio::time::Instant)> for ClaimedPublicOperation {
     type Error = PublicOperationStoreError;
 
-    fn try_from(row: ClaimedPublicOperationRow) -> Result<Self, Self::Error> {
+    fn try_from(
+        (row, claim_sent): (ClaimedPublicOperationRow, tokio::time::Instant),
+    ) -> Result<Self, Self::Error> {
         Ok(Self {
             id: OperationId::from_uuid(row.operation_id),
             org_id: row.org_id,
@@ -3315,6 +3324,7 @@ impl TryFrom<ClaimedPublicOperationRow> for ClaimedPublicOperation {
             age_at_first_claim_secs: row
                 .age_at_first_claim_secs
                 .map(|secs| u32::try_from(secs.max(0)).unwrap_or(u32::MAX)),
+            claim_sent,
         })
     }
 }
