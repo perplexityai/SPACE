@@ -6,13 +6,17 @@ use super::port_readwrite_write::{LAYOUTS, data_mapping, pattern, records_of, up
 use crate::lsmt_file::backend::local::LocalFile;
 use crate::lsmt_file::error::{Result, bail};
 use crate::lsmt_file::io::virtual_file::VirtualFile;
-use crate::lsmt_file::{LSMTFile, RwLayout};
+use crate::lsmt_file::{LSMTFile, RwLayout, create_file_rw};
 use async_trait::async_trait;
 use bytes::Bytes;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::fs;
+use std::io::Write;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, Semaphore};
+use tokio::task::JoinHandle;
+use uuid::Uuid;
 
 /// A file of an upper whose next write can be held or made to fail. A held write goes on
 /// after its future is dropped, as a task of the blocking pool does.
@@ -358,4 +362,180 @@ async fn an_open_refuses_a_virtual_size_that_is_no_multiple_of_512() {
         let err = refused(upper.open(vec![]).await);
         assert_message(&err, TEXT);
     }
+}
+
+/// An index file that can hold the reads of its header, and that holds its first cut. A held
+/// cut goes on after its future is dropped, as a task of the blocking pool does.
+struct CutGate {
+    inner: Arc<LocalFile>,
+    /// The reads of the header block that have begun, and the permits that let them go on.
+    reads: AtomicUsize,
+    read_on: Semaphore,
+    cuts: AtomicUsize,
+    cut_on: Arc<Notify>,
+    cut_landed: Arc<Notify>,
+}
+
+impl CutGate {
+    fn new(inner: Arc<LocalFile>, reads: usize) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            reads: AtomicUsize::new(0),
+            read_on: Semaphore::new(reads),
+            cuts: AtomicUsize::new(0),
+            cut_on: Arc::new(Notify::new()),
+            cut_landed: Arc::new(Notify::new()),
+        })
+    }
+
+    fn cuts(&self) -> usize {
+        self.cuts.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl VirtualFile for CutGate {
+    async fn read_at(&self, offset: u64, len: usize) -> Result<Bytes> {
+        if offset == 0 {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            self.read_on.acquire().await.unwrap().forget();
+        }
+        self.inner.read_at(offset, len).await
+    }
+
+    async fn write_at(&self, offset: u64, data: &[u8]) -> Result<usize> {
+        self.inner.write_at(offset, data).await
+    }
+
+    async fn size(&self) -> Result<u64> {
+        self.inner.size().await
+    }
+
+    async fn truncate(&self, size: u64) -> Result<()> {
+        if self.cuts.fetch_add(1, Ordering::SeqCst) != 0 {
+            return self.inner.truncate(size).await;
+        }
+        let (inner, on) = (self.inner.clone(), self.cut_on.clone());
+        let landed = self.cut_landed.clone();
+        let pool = tokio::spawn(async move {
+            on.notified().await;
+            let cut = inner.truncate(size).await;
+            landed.notify_one();
+            cut
+        });
+        pool.await.unwrap()
+    }
+}
+
+/// An upper with one block of data and a part of a record after its records. Its uuid is its
+/// own, so no other test counts under it.
+async fn torn_upper() -> (Upper, Uuid) {
+    let upper = Upper::new();
+    let uuid = Uuid::now_v7();
+    let mut info = upper.info(RwLayout::LogStructured, MIB);
+    info.uuid = uuid;
+    let file = create_file_rw(info).await.unwrap();
+    file.write_at(0, &pattern(4096, 1)).await.unwrap();
+    drop(file);
+    fs::OpenOptions::new()
+        .append(true)
+        .open(upper.index_path())
+        .unwrap()
+        .write_all(&[0xff; 5])
+        .unwrap();
+    (upper, uuid)
+}
+
+fn spawn_open(upper: &Upper, index: &Arc<CutGate>) -> JoinHandle<Result<LSMTFile>> {
+    let (data, index) = (upper.data.clone(), index.clone());
+    tokio::spawn(async move { LSMTFile::open(data, Some(index), None, vec![]).await })
+}
+
+/// Gives the other tasks their turns until `done`. The limit is for a failed test.
+async fn until(what: &str, done: impl Fn() -> bool) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !done() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect(what);
+}
+
+#[tokio::test]
+async fn the_cut_of_a_dropped_open_removes_no_record_of_a_later_open() {
+    let (upper, uuid) = torn_upper().await;
+    let index = CutGate::new(upper.index.clone(), 100);
+
+    let first = spawn_open(&upper, &index);
+    until("no cut began", || index.cuts() == 1).await;
+    first.abort();
+    assert!(first.await.err().unwrap().is_cancelled());
+
+    let second = spawn_open(&upper, &index);
+    until("the second open neither ended nor waited", || {
+        second.is_finished() || LSMTFile::waiting_opens(uuid) == 1
+    })
+    .await;
+    let early = second.is_finished();
+    if !early {
+        index.cut_on.notify_one();
+    }
+    let file = second.await.unwrap().unwrap();
+    file.write_at(8 * 4096, &pattern(4096, 2)).await.unwrap();
+    if early {
+        index.cut_on.notify_one();
+    }
+    index.cut_landed.notified().await;
+    drop(file);
+
+    let file = upper.open(vec![]).await.unwrap();
+    let bytes = file.read_at(0, 9 * 4096).await.unwrap();
+    assert!(block(&bytes, 0) == pattern(4096, 1));
+    assert!(block(&bytes, 8) == pattern(4096, 2), "a record is lost");
+    assert!(!early, "the second open did not wait for the cut");
+}
+
+#[tokio::test]
+async fn two_opens_of_a_torn_upper_are_not_in_the_cut_together() {
+    let (upper, uuid) = torn_upper().await;
+    let index = CutGate::new(upper.index.clone(), 0);
+
+    let opens = [spawn_open(&upper, &index), spawn_open(&upper, &index)];
+    // Both are held at the header of the index file, or one of them waits for the other.
+    until("the two opens did not start", || {
+        let reads = index.reads.load(Ordering::SeqCst);
+        reads == 2 || (reads == 1 && LSMTFile::waiting_opens(uuid) == 1)
+    })
+    .await;
+    index.read_on.add_permits(100);
+    until("the two opens did not come to the cut", || {
+        index.cuts() == 2 || (index.cuts() == 1 && LSMTFile::waiting_opens(uuid) == 1)
+    })
+    .await;
+    let inside = index.cuts();
+    index.cut_on.notify_one();
+    for open in opens {
+        open.await.unwrap().unwrap();
+    }
+    assert_eq!(inside, 1, "two opens were inside the cut");
+}
+
+#[tokio::test]
+async fn a_dropped_open_that_cuts_nothing_does_not_hold_the_next_open() {
+    let (upper, _) = torn_upper().await;
+    drop(upper.open(vec![]).await.unwrap());
+    let index = CutGate::new(upper.index.clone(), 0);
+
+    let first = spawn_open(&upper, &index);
+    until("no header was read", || {
+        index.reads.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    first.abort();
+    assert!(first.await.err().unwrap().is_cancelled());
+
+    let second = tokio::time::timeout(Duration::from_secs(10), upper.open(vec![]));
+    second.await.expect("the next open waits").unwrap();
+    assert_eq!(index.cuts(), 0);
 }

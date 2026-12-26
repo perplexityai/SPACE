@@ -750,6 +750,26 @@ async fn open_takes_a_last_block_with_a_record_after_its_first_sector_for_data()
 }
 
 #[tokio::test]
+async fn open_takes_a_last_block_with_a_record_of_its_first_sector_for_data() {
+    let upper = Upper::created(RwLayout::LogStructured, MIB).await;
+    // Only the first sector of the last block has a record, and it reads as the trailer of
+    // this file.
+    upper.write_records(&[SegmentMapping::new(0, 1, 8, false, 0)]);
+    upper.set_data_len(2 * BLOCK);
+    let trailer = own_trailer(&upper);
+    fs::OpenOptions::new()
+        .write(true)
+        .open(upper.data_path())
+        .unwrap()
+        .write_all_at(trailer.as_bytes(), BLOCK)
+        .unwrap();
+
+    let file = upper.open(vec![]).await.unwrap();
+    let sector = file.read_at(0, 512).await.unwrap();
+    assert!(trailer.as_bytes().starts_with(&sector) || sector.starts_with(trailer.as_bytes()));
+}
+
+#[tokio::test]
 async fn open_takes_a_trailer_with_another_uuid_for_data() {
     let upper = Upper::created(RwLayout::LogStructured, MIB).await;
     let file = upper.open(vec![]).await.unwrap();
