@@ -1130,10 +1130,15 @@ async fn a_read_ends_at_the_virtual_size() {
         assert_eq!(tail, &stack.shadow[61440..]);
         let tail = file.read_at(65024, 4096).await.unwrap();
         assert_eq!(tail, &stack.shadow[65024..]);
-        // A read at the end or past it, or of no bytes, gives no bytes.
+        // A read of whole sectors at the end or past it, or of no bytes, gives no
+        // bytes.
         assert!(file.read_at(65536, 512).await.unwrap().is_empty());
         assert!(file.read_at(1 << 40, 512).await.unwrap().is_empty());
-        assert!(file.read_at(u64::MAX, 512).await.unwrap().is_empty());
+        assert!(file.read_at(u64::MAX - 511, 512).await.unwrap().is_empty());
+        assert_message(
+            &refused(file.read_at(u64::MAX, 512).await),
+            "IO must be aligned to 512 bytes (offset: 18446744073709551615, len: 512)",
+        );
         assert!(file.read_at(0, 0).await.unwrap().is_empty());
         assert!(file.read_at(1, 0).await.unwrap().is_empty());
     }
