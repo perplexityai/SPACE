@@ -6,8 +6,8 @@ use super::port_readwrite_write::pattern;
 use crate::lsmt_file::error::{FileError, FileErrorKind};
 use crate::lsmt_file::io::virtual_file::VirtualFile;
 use crate::lsmt_file::{
-    RwLayout, UnknownVersionError, create_file_rw, open_file_index, open_file_ro, open_files_ro,
-    read_rw_parent_uuid, undo_unfinished_seal, validate_rw_header_pair_paths,
+    RwLayout, UnknownVersionError, create_file_rw, is_lsmt, open_file_index, open_file_ro,
+    open_files_ro, read_rw_parent_uuid, undo_unfinished_seal, validate_rw_header_pair_paths,
 };
 use std::error::Error;
 use std::fs;
@@ -184,4 +184,22 @@ async fn an_undo_changes_no_file_of_another_format_version() {
     // No refusal left a mark.
     assert!(undo().await.unwrap());
     upper.open(vec![]).await.unwrap();
+}
+
+#[tokio::test]
+async fn is_lsmt_does_not_answer_that_a_layer_of_another_version_is_no_layer() {
+    let (upper, trailer) = sealed().await;
+    let path = upper.data_path();
+    for (in_header, in_trailer, block, pair) in [
+        ((2, 1), KNOWN, "header", (2, 1)),
+        (KNOWN, (2, 1), "trailer", (2, 1)),
+        ((1, 2), (3, 3), "header", (1, 2)),
+    ] {
+        set_version(&path, 0, in_header);
+        set_version(&path, trailer, in_trailer);
+        assert_refused(&refused(is_lsmt(upper.data.clone()).await), block, pair);
+    }
+    set_version(&path, 0, KNOWN);
+    set_version(&path, trailer, KNOWN);
+    assert_eq!(is_lsmt(upper.data.clone()).await.unwrap(), 1);
 }

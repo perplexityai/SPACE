@@ -7,8 +7,8 @@ use super::helper::*;
 use super::readonly::LSMTReadOnlyFile;
 use super::readwrite::LSMTFile;
 use super::types::*;
-use crate::lsmt_file::error::Result;
 use crate::lsmt_file::error::{Context, FileError, ensure};
+use crate::lsmt_file::error::{FileErrorKind, Result};
 use futures_util::stream::{self, StreamExt};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -279,16 +279,19 @@ pub async fn open_file_index(file: Arc<dyn VirtualFile>) -> Result<ReadOnlyIndex
     Ok(ReadOnlyIndex::new(mappings)?)
 }
 
-pub async fn is_lsmt(file: Arc<dyn VirtualFile>) -> i32 {
+pub async fn is_lsmt(file: Arc<dyn VirtualFile>) -> Result<i32> {
     let file_size = match file.size().await {
         Ok(s) => s,
-        Err(_) => return 0,
+        Err(_) => return Ok(0),
     };
-    if verify_ht(&file, false, file_size).await.is_err() {
-        return 0;
+    // The header and then the trailer. Not in the source: a block of another format version
+    // is an error, so that no caller takes such a layer for a file that is none.
+    for is_trailer in [false, true] {
+        match verify_ht(&file, is_trailer, file_size).await {
+            Ok(_) => {}
+            Err(error) if error.kind() == FileErrorKind::UnknownVersion => return Err(error),
+            Err(_) => return Ok(0),
+        }
     }
-    if verify_ht(&file, true, file_size).await.is_ok() {
-        return 1;
-    }
-    0
+    Ok(1)
 }
