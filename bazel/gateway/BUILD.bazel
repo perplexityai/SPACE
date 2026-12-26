@@ -35,11 +35,25 @@ _DATA = [
 
 _TOOLCHAINS = ["@rules_python//python:current_py_toolchain"]
 
+# Bazel fetches the pinned public TLS identity (MODULE.bazel) before the
+# test starts. Only targets that run the TLS suite depend on it.
+_TLS_IDENTITY = [
+    "@tls_authority_identity_cert//file",
+    "@tls_authority_identity_key//file",
+    "@tls_authority_identity_license//file",
+]
+
+_TLS_IDENTITY_ARGS = ["--tls-identity-file=$(rlocationpath %s)" % label for label in _TLS_IDENTITY]
+
+_SUITE_ARGS = {"tls-authority/on": _TLS_IDENTITY_ARGS}
+
+_SUITE_DATA = {"tls-authority/on": _TLS_IDENTITY}
+
 sh_binary(
     name = "traffic",
     srcs = _RUNNER,
-    args = _ARGS + _ALL_SUITES,
-    data = _DATA + ["//:nftables_inputs"],
+    args = _ARGS + _TLS_IDENTITY_ARGS + _ALL_SUITES,
+    data = _DATA + _TLS_IDENTITY + ["//:nftables_inputs"],
     toolchains = _TOOLCHAINS,
     visibility = ["//bazel:__pkg__"],
     deps = ["@rules_shell//shell/runfiles"],
@@ -57,14 +71,14 @@ sh_test(
 )
 
 # Host nftables and mount/network/PID namespaces require privileged local
-# execution. The DNS relay and pinned public TLS identity use the network.
+# execution. The DNS relay uses the network.
 [
     sh_test(
         name = name,
         size = "enormous",
         srcs = _RUNNER,
-        args = _ARGS + ["--suite=" + directory],
-        data = _DATA + ["//:nftables_inputs"],
+        args = _ARGS + _SUITE_ARGS.get(directory, []) + ["--suite=" + directory],
+        data = _DATA + _SUITE_DATA.get(directory, []) + ["//:nftables_inputs"],
         tags = [
             "external",
             "functional_test",
