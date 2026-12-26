@@ -2,17 +2,21 @@
 //! them back a piece at a time. They are not in the ported source.
 
 use super::port_readwrite_open::{BLOCK, MIB, Upper, refused};
+use super::port_readwrite_write::{LAYOUTS, pattern};
 use super::port_seal_guards::{ends, run_a_while};
 use crate::lsmt_file::backend::local::LocalFile;
 use crate::lsmt_file::error::{Result, bail};
 use crate::lsmt_file::io::virtual_file::VirtualFile;
 use crate::lsmt_file::read_back::{CHECKED_ON, ListCheck, PIECE_RECORDS, check_sealed_layer};
 use crate::lsmt_file::readwrite::no_refusal;
-use crate::lsmt_file::{LSMTReadOnlyFile, RwLayout, open_file_ro, undo_unfinished_seal};
+use crate::lsmt_file::{
+    LSMTReadOnlyFile, LayerDescriptor, RwLayout, open_file_ro, undo_unfinished_seal,
+};
 use crate::lsmt_index::format::{DiskSegmentMapping, HeaderTrailer, NO_PHYSICAL_OFFSET};
 use crate::lsmt_index::index::{ReadOnlyIndex, SegmentMapping};
 use async_trait::async_trait;
 use bytes::Bytes;
+use sha2::{Digest, Sha256};
 use std::mem::size_of;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -482,4 +486,109 @@ async fn the_read_back_refuses_what_an_open_refuses() {
             "{name}"
         );
     }
+}
+
+#[tokio::test]
+async fn a_write_of_the_last_sector_is_read_from_the_sealed_file() {
+    for layout in LAYOUTS {
+        let upper = Upper::created(layout, MIB).await;
+        let file = upper.open(vec![]).await.unwrap();
+        let data = pattern(512, 1);
+        file.write_at(MIB - 512, &data).await.unwrap();
+
+        file.close_seal().await.unwrap();
+
+        let sealed = open_file_ro(upper.data.clone()).await.unwrap();
+        let read = sealed.read_at(MIB - 512, 512).await.unwrap();
+        assert!(read == data, "{layout:?}");
+    }
+}
+
+#[tokio::test]
+async fn the_read_back_refuses_a_bad_last_record_that_is_alone_in_its_piece() {
+    let border = PIECE_RECORDS as u64;
+    let upper = upper_of(RwLayout::LogStructured, &apart(border + 1)).await;
+    let file = upper.open(vec![]).await.unwrap();
+    file.close_seal().await.unwrap();
+    let index = trailer(&whole(upper.data.as_ref()).await)
+        .index_offset
+        .get();
+    let at = |length, moffset| SegmentMapping::new(border * 16, length, moffset, false, 0);
+
+    for (name, bad) in [("length 0", at(0, 8)), ("data in the header", at(8, 1))] {
+        let file: Arc<dyn VirtualFile> = Arc::new(Falsified {
+            inner: upper.data.clone(),
+            change: record(index, border, bytes_of(bad)),
+        });
+        let read_back = check_sealed_layer(&file).await;
+        assert!(read_back.is_err(), "{name}: the read-back takes the file");
+        assert_eq!(
+            format!("{:#}", read_back.unwrap_err()),
+            format!("{:#}", refused(LSMTReadOnlyFile::open(file).await)),
+            "{name}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_seal_of_three_pieces_writes_each_record_at_its_place() {
+    let records = apart(PIECE_RECORDS as u64 * 2 + 100);
+    let upper = upper_of(RwLayout::LogStructured, &records).await;
+    let file = upper.open(vec![]).await.unwrap();
+
+    file.close_seal().await.unwrap();
+
+    let bytes = whole(upper.data.as_ref()).await;
+    let trailer = trailer(&bytes);
+    assert_eq!(trailer.index_size.get(), records.len() as u64);
+    let from = usize::try_from(trailer.index_offset.get()).unwrap();
+    // What one write of the whole index holds.
+    let mut expected: Vec<u8> = records.iter().flat_map(|m| bytes_of(*m)).collect();
+    expected.resize(expected.len().next_multiple_of(512), 0xff);
+    assert!(bytes[from..from + expected.len()] == expected[..]);
+}
+
+/// The upper holds only its header when it is open, so it keeps a digest of its data file.
+#[tokio::test]
+async fn the_digest_takes_two_full_pieces_in_the_order_of_their_places() {
+    let upper = Upper::created(RwLayout::LogStructured, 1024 * MIB).await;
+    let data = Writes::new(upper.data.clone());
+    let file =
+        crate::lsmt_file::LSMTFile::open(data.clone(), Some(upper.index.clone()), None, vec![])
+            .await
+            .unwrap();
+    // Every second sector, so that no two records join.
+    for n in 0..PIECE_RECORDS as u64 * 2 {
+        file.write_at(n * 1024, &[1; 512]).await.unwrap();
+    }
+    data.arm(0, 0);
+    let mut seal = Box::pin(file.close_seal());
+    let both = async {
+        while data.running.load(Ordering::SeqCst) < 2 {
+            assert!(run_a_while(&mut seal).await.is_none(), "the seal ended");
+        }
+    };
+    ends(both, "two writes were not made").await;
+
+    // The second piece is written first.
+    data.let_go.send_replace(0b10);
+    let second = async {
+        while data.running.load(Ordering::SeqCst) > 1 {
+            assert!(run_a_while(&mut seal).await.is_none(), "the seal ended");
+        }
+    };
+    ends(second, "the second write did not end").await;
+    data.let_go.send_replace(u64::MAX);
+    let descriptor = ends(seal, "the seal").await.unwrap();
+
+    let lengths: Vec<usize> = data.made().iter().take(2).map(|(_, len)| *len).collect();
+    assert_eq!(lengths, [1 << 20, 1 << 20]);
+    let bytes = whole(upper.data.as_ref()).await;
+    assert_eq!(
+        descriptor,
+        Some(LayerDescriptor {
+            digest: format!("sha256:{}", hex::encode(Sha256::digest(&bytes))),
+            size: bytes.len() as u64,
+        })
+    );
 }
