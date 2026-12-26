@@ -50,6 +50,8 @@ nodeFence:
     - space.pplx.net/ssd-headroom-tier
     - space.pplx.net/ssd-placement-blocked
     - space.pplx.net/host-cpu
+    # S3_VOLUMES_LABEL
+    - space.pplx.net/s3-volumes
   allowedLabelKeyPrefixes:
     # TEMPLATE_BUILD_LABEL_KEY_PREFIX: per ready local template build, a
     # partition-less key (shared with the build's twins) and, when its
