@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::time::Duration;
 
 use pplx_space_disk_record::{
-    FLUSH_FAILED_FILE, FailReason, Layer, LocalFile, NewWrite, Phase, Record, RecordDir,
-    RecordError, SealedLayer, WriteFile,
+    FLUSH_FAILED_FILE, FailReason, Layer, LocalFile, NewWrite, Phase, RECORD_FILE, Record,
+    RecordDir, RecordError, SealedLayer, WriteFile,
 };
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
@@ -2506,4 +2506,73 @@ async fn a_seal_takes_the_intent_of_a_rest_away() {
         "{record:?}"
     );
     assert!(next.endpoint(spec.id).is_some());
+}
+
+#[tokio::test]
+async fn a_forget_of_a_kept_volume_that_was_refused_passes_once_the_cause_is_gone() {
+    let rig = Rig::new();
+    let (supervisor, _) = rig.start().await;
+    let spec = suspended(&rig, &supervisor, 1).await;
+    let mode = rig.kept(spec.id);
+    let before = rig.record(spec.id);
+    let refused = supervisor.forget(spec.id, mode).await;
+    assert_eq!(why(refused), Some(Why::LayerNotStored));
+    assert_eq!(rig.record(spec.id), before);
+    key(&supervisor, &spec, spec.write.id, "key-1")
+        .await
+        .unwrap();
+    let stray = rig.config.directory_of(spec.id).join("stray");
+    std::fs::write(&stray, b"made-up bytes").unwrap();
+    let refused = supervisor.forget(spec.id, mode).await;
+    assert_eq!(why(refused), Some(Why::FilesStand));
+    std::fs::remove_file(&stray).unwrap();
+    supervisor.forget(spec.id, mode).await.unwrap();
+    assert_eq!(rig.record(spec.id), None);
+}
+
+#[tokio::test]
+async fn a_forget_of_a_kept_volume_whose_record_cannot_be_read_removes_nothing() {
+    let rig = Rig::new();
+    let (supervisor, _) = rig.start().await;
+    let spec = suspended(&rig, &supervisor, 1).await;
+    let record = rig.config.directory_of(spec.id).join(RECORD_FILE);
+    std::fs::write(&record, b"made-up bytes").unwrap();
+    rig.calls();
+    let refused = supervisor.forget(spec.id, VolumeKept).await;
+    assert!(matches!(refused, Err(Error::Record { .. })), "{refused:?}");
+    assert_eq!(std::fs::read(&record).unwrap(), b"made-up bytes");
+    assert!(rig.calls().is_empty());
+}
+
+#[tokio::test]
+async fn a_forget_of_a_kept_volume_loses_to_a_serve_that_comes_while_it_waits() {
+    let rig = Rig::new();
+    let (supervisor, _) = rig.start().await;
+    let spec = suspended(&rig, &supervisor, 1).await;
+    key(&supervisor, &spec, spec.write.id, "key-1")
+        .await
+        .unwrap();
+    let again = next(&rig, &spec, 3001);
+    let directory = rig.config.directory_of(spec.id);
+    let files: Vec<_> = std::fs::read_dir(&directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|end| end == "data"))
+        .map(|path| (std::fs::read(&path).unwrap(), path))
+        .collect();
+    let mode = rig.kept(spec.id);
+    let reached = stop_at(&supervisor, Cut::ForgetDeviceEnded);
+    let (one, volume) = (supervisor.clone(), spec.id);
+    let forget = tokio::spawn(async move { one.forget(volume, mode).await });
+    reached.notified().await;
+    *lock(&supervisor.inner.stop_at) = None;
+    // The forget asked for a directory with no file; the serve needs them.
+    for (bytes, path) in files {
+        std::fs::write(path, bytes).unwrap();
+    }
+    supervisor.serve(again).await.unwrap();
+    supervisor.inner.go.notify_one();
+    assert_eq!(why(forget.await.unwrap()), Some(Why::Ended));
+    let record = rig.record(spec.id).unwrap();
+    assert_eq!(record.phase, Phase::Serving);
 }
