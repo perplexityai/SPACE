@@ -4,12 +4,20 @@
 
 use super::port_readwrite_open::{BLOCK, MIB, Upper, assert_message, refused};
 use crate::lsmt_file::backend::local::LocalFile;
+use crate::lsmt_file::error::Result;
 use crate::lsmt_file::io::virtual_file::VirtualFile;
 use crate::lsmt_file::{DataStat, LSMTFile, RwLayout};
 use crate::lsmt_index::format::NO_PHYSICAL_OFFSET;
 use crate::lsmt_index::index::{ReadOnlyIndex, Segment, SegmentMapping};
+use async_trait::async_trait;
+use bytes::Bytes;
 use std::fs;
+use std::pin::pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+use tokio::sync::Notify;
+use tokio::time::timeout;
 
 const TIB: u64 = 1 << 40;
 
@@ -26,6 +34,66 @@ fn stat(total_data_size: u64, valid_data_size: u64) -> DataStat {
 // ---------------------------------------------------------------------------
 // data_stat
 // ---------------------------------------------------------------------------
+
+/// A data file that, once armed, holds the answer of one `size` call after it has it.
+struct HeldSize {
+    inner: Arc<LocalFile>,
+    armed: AtomicBool,
+    reached: Notify,
+    release: Notify,
+}
+
+#[async_trait]
+impl VirtualFile for HeldSize {
+    async fn read_at(&self, offset: u64, len: usize) -> Result<Bytes> {
+        self.inner.read_at(offset, len).await
+    }
+
+    async fn write_at(&self, offset: u64, data: &[u8]) -> Result<usize> {
+        self.inner.write_at(offset, data).await
+    }
+
+    async fn size(&self) -> Result<u64> {
+        let size = self.inner.size().await;
+        if self.armed.swap(false, Ordering::SeqCst) {
+            self.reached.notify_one();
+            self.release.notified().await;
+        }
+        size
+    }
+}
+
+#[tokio::test]
+async fn data_stat_counts_no_write_that_its_size_does_not_hold() {
+    let upper = Upper::created(RwLayout::LogStructured, MIB).await;
+    let data = Arc::new(HeldSize {
+        inner: upper.data.clone(),
+        armed: AtomicBool::new(false),
+        reached: Notify::new(),
+        release: Notify::new(),
+    });
+    let file = LSMTFile::open(data.clone(), Some(upper.index.clone()), None, vec![])
+        .await
+        .unwrap();
+    file.write_at(0, &[1; 4096]).await.unwrap();
+
+    data.armed.store(true, Ordering::SeqCst);
+    let mut held = pin!(file.data_stat());
+    tokio::select! {
+        _ = &mut held => panic!("data_stat did not ask for the size"),
+        () = data.reached.notified() => {}
+    }
+    // The write ends here only if it does not wait for `data_stat`.
+    let mut write = pin!(file.write_at(4096, &[2; 4096]));
+    let early = timeout(Duration::from_millis(500), &mut write).await;
+    data.release.notify_one();
+
+    assert_eq!(held.await.unwrap(), stat(4096, 4096));
+    if early.is_err() {
+        write.await.unwrap();
+    }
+    assert_eq!(file.data_stat().await.unwrap(), stat(8192, 8192));
+}
 
 #[tokio::test]
 async fn data_stat_of_a_log_upper_counts_each_appended_byte_and_each_mapped_sector_once() {

@@ -927,6 +927,12 @@ impl LSMTFile {
             check_undo_mark(undone)?;
         }
         let data_file_size = rw_data_file.size().await?;
+        // Not in the ported source: a shorter file has lost a part of its header block,
+        // and a write at its end would land inside that block.
+        ensure!(
+            data_file_size >= HEADER_SIZE,
+            "data file is smaller than its header: {data_file_size} bytes"
+        );
         let rw_layout = Self::rw_layout_from_header(&header)?.ensure_supported()?;
         ensure_whole_sectors(header.virtual_size.get())?;
         // Not in the ported source: without an index file the mappings of a sparse upper
@@ -943,7 +949,9 @@ impl LSMTFile {
         // Not in the ported source, which takes any trailer in the last block for that of
         // a sealed file. The last block of an unsealed file can be a block of the guest:
         // for a sparse upper it lies inside the virtual size, and for the others a
-        // mapping of the index file names it.
+        // mapping of the index file names a sector of it. The trailer of this file has
+        // the uuid of its header. That holds only while the uuid of a write file is not
+        // nil and is not handed to the guest.
         let sparse_end = header.virtual_size.get().saturating_add(HEADER_SIZE);
         let last_block = if data_file_size >= HEADER_SIZE + 4096
             && (rw_layout != RwLayout::Sparse || data_file_size > sparse_end)
@@ -979,7 +987,7 @@ impl LSMTFile {
         let other_version = last_block
             .and_then(Result::err)
             .filter(|error| error.kind() == FileErrorKind::UnknownVersion);
-        let trailer_sector = data_file_size.saturating_sub(HEADER_SIZE) / ALIGNMENT;
+        let last_block_start = data_file_size.saturating_sub(HEADER_SIZE);
         let mut trailer_is_mapped = false;
 
         let rw_tag = lower_layers.len();
@@ -1064,8 +1072,7 @@ impl LSMTFile {
                             );
                         };
                         max_mapped_data_end = max_mapped_data_end.max(phys_end);
-                        trailer_is_mapped |=
-                            m.moffset <= trailer_sector && trailer_sector < phys_end / ALIGNMENT;
+                        trailer_is_mapped |= phys_end > last_block_start;
                     }
                 }
             }
@@ -1086,10 +1093,6 @@ impl LSMTFile {
         let lower_index = lower_index.map(|lower| lower.shared_with_size(size));
         let combo_index = ComboIndex::new(mutable_index, lower_index, rw_tag)?;
         let file_type = rw_layout.file_type();
-        // After every refusal, so that an open that is refused changes no file.
-        if let Some(ref idx_file) = rw_index_file {
-            Self::truncate_torn_index_tail(idx_file).await?;
-        }
         let initial_append_offset = match rw_layout {
             RwLayout::HybridLogStructured => {
                 max_mapped_data_end.min(data_file_size).max(HEADER_SIZE)
@@ -1107,6 +1110,10 @@ impl LSMTFile {
             .with_context(|| {
                 format!("initialize append digest tracker for rw data size {data_file_size}")
             })?;
+        // After every refusal, so that an open that is refused changes no file.
+        if let Some(ref idx_file) = rw_index_file {
+            Self::truncate_torn_index_tail(idx_file).await?;
+        }
 
         // A sparse upper writes in place and has no record of it until a seal.
         let took_write = rw_layout == RwLayout::Sparse
@@ -1505,8 +1512,11 @@ impl LSMTFile {
     /// 32 bits: the mappings of the sectors from `begin_blk` to `end_blk`, from queries
     /// whose count fits 32 bits.
     async fn lookup_sectors(&self, begin_blk: u64, end_blk: u64) -> Vec<SegmentMapping> {
+        Self::lookup_sectors_in(&*self.index.read().await, begin_blk, end_blk)
+    }
+
+    fn lookup_sectors_in(idx: &ComboIndex, begin_blk: u64, end_blk: u64) -> Vec<SegmentMapping> {
         let mut mappings = Vec::new();
-        let idx = self.index.read().await;
         let mut blk = begin_blk;
         while blk < end_blk {
             let count = u32::try_from(end_blk - blk).unwrap_or(u32::MAX);
@@ -1518,6 +1528,10 @@ impl LSMTFile {
 
     pub async fn data_stat(&self) -> Result<DataStat> {
         self.ensure_reads_not_moved()?;
+        // Not in the ported source, which reads the size first: a write that ends between
+        // the two is then in the valid size and not in the total size. One guard is held
+        // over both, and a second one is not taken: behind a waiting writer it would hang.
+        let idx = self.index.read().await;
         let total = if self.file_type == LSMTFileType::HybridReadWrite {
             self.rw_data_append_offset
                 .load(Ordering::Acquire)
@@ -1526,9 +1540,8 @@ impl LSMTFile {
             self.rw_data_file.size().await?.saturating_sub(HEADER_SIZE)
         };
         let virtual_size = self.virtual_size.load(Ordering::Acquire);
-        let mappings = self
-            .lookup_sectors(0, virtual_size.div_ceil(ALIGNMENT))
-            .await;
+        let mappings = Self::lookup_sectors_in(&idx, 0, virtual_size.div_ceil(ALIGNMENT));
+        drop(idx);
         let valid_blocks: u64 = mappings
             .iter()
             .map(|m| m.length() as u64 * (!m.zeroed as u64))
