@@ -742,7 +742,15 @@ impl Inner {
         if health.flush_failed == Some(true) {
             return Err(StartFailure::FlushFailed);
         }
-        Ok(hold)
+        // It can have stopped serving while the device was opened.
+        match health.phase {
+            MgrPhase::Serving => Ok(hold),
+            MgrPhase::Starting => Err(StartFailure::NoAnswer {
+                last: "the program starts".to_owned(),
+            }),
+            MgrPhase::Stopping => Err(StartFailure::MgrStopping),
+            MgrPhase::Failed(reason) => Err(StartFailure::MgrFailed(reason)),
+        }
     }
 
     /// Whether the volume's program left the mark of a failed flush. An error
@@ -2444,8 +2452,24 @@ impl Supervisor {
             return Err(Error::Refused { volume, phase, why });
         }
         let writing = inner.writing().await?;
-        let remove = move |dir: &RecordDir| dir.remove(&record.identity());
+        // A seal by another owner can still come in here, so the removal
+        // looks once more, under the record's lock.
+        let phase = record.phase;
+        let left = Arc::new(AtomicBool::default());
+        let found = Arc::clone(&left);
+        let remove = move |dir: &RecordDir| match mode {
+            ForgetMode::VolumeKept => {
+                let removed = dir.remove_stored(&record.identity())?;
+                found.store(!removed, SeqCst);
+                Ok(())
+            }
+            ForgetMode::VolumeDeleted => dir.remove(&record.identity()),
+        };
         match inner.change(&writing, volume, false, remove).await {
+            Ok(()) if left.load(SeqCst) => {
+                let why = Why::LayerNotStored;
+                Err(Error::Refused { volume, phase, why })
+            }
             Ok(()) => {
                 inner.at(Step::ForgetRemoved).await;
                 inner.remove_entry(volume);

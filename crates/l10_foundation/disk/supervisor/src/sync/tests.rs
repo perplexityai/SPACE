@@ -2274,3 +2274,64 @@ async fn a_good_sync_of_the_earlier_serve_does_not_seal_after_a_serve_again() {
     );
     assert_eq!(rig.record(spec.id), before);
 }
+
+#[tokio::test]
+async fn a_sync_answers_at_its_limit_while_the_write_of_its_failure_hangs() {
+    let rig = Rig::new();
+    let (supervisor, spec) = served(&rig).await;
+    let (release, hung) = std::sync::mpsc::channel::<()>();
+    let hung = std::sync::Mutex::new(hung);
+    *lock(&supervisor.inner.at_change) = Some(Arc::new(move || {
+        let _ = lock(&hung).recv_timeout(20 * SECOND);
+        Ok(())
+    }));
+    // A failure that is noted and not written yet: the sync writes it first.
+    let record = rig.record(spec.id).unwrap();
+    let serve = (record.device_id, record.owner_tag);
+    supervisor.inner.note_flush_failed(spec.id, serve);
+    let limit = Duration::from_millis(200);
+    let synced = timeout(10 * SECOND, supervisor.sync_device(spec.id, limit)).await;
+    let synced = synced.expect("the sync passed its limit");
+    assert_eq!(synced.unwrap(), Synced::NotInTime);
+    release.send(()).unwrap();
+    until_failed(&rig, spec.id).await;
+}
+
+#[tokio::test]
+async fn a_close_whose_caller_goes_away_still_closes() {
+    let rig = Rig::new();
+    let (supervisor, _) = served(&rig).await;
+    let writing = supervisor.inner.writing().await.unwrap();
+    let other = supervisor.clone();
+    let closing = tokio::spawn(async move { other.close().await });
+    while supervisor.inner.usable().is_ok() {
+        tokio::task::yield_now().await;
+    }
+    closing.abort();
+    assert!(closing.await.unwrap_err().is_cancelled());
+    drop(writing);
+    let served = supervisor.serve(rig.spec(2)).await;
+    assert!(matches!(served, Err(Error::Closed)), "{served:?}");
+}
+
+#[tokio::test]
+async fn a_sync_for_a_seal_answers_at_its_limit_while_a_record_write_hangs() {
+    let rig = Rig::new();
+    let (supervisor, spec) = served(&rig).await;
+    let (release, hung) = std::sync::mpsc::channel::<()>();
+    let hung = std::sync::Mutex::new(hung);
+    *lock(&supervisor.inner.at_change) = Some(Arc::new(move || {
+        let _ = lock(&hung).recv_timeout(20 * SECOND);
+        Ok(())
+    }));
+    // A failure that is noted and not written yet: the sync writes it first.
+    let record = rig.record(spec.id).unwrap();
+    let serve = (record.device_id, record.owner_tag);
+    supervisor.inner.note_flush_failed(spec.id, serve);
+    let limit = Duration::from_millis(200);
+    let synced = timeout(10 * SECOND, supervisor.sync_for_seal(spec.id, limit)).await;
+    let synced = synced.expect("the sync passed its limit").unwrap();
+    assert!(matches!(synced, SealSync::NotInTime), "{synced:?}");
+    release.send(()).unwrap();
+    until_failed(&rig, spec.id).await;
+}

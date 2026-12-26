@@ -271,7 +271,11 @@ impl Supervisor {
     /// [`Supervisor::close`] that error is not written: one ERROR line and
     /// one count say it.
     pub async fn sync_device(&self, volume: Uuid, limit: Duration) -> Result<Synced, Error> {
-        Self::own(self.clone().sync_and_ask(volume, limit)).await
+        // The reads and writes of the record have no limit of their own, so
+        // the caller's wait does. The sync runs on with its lock and gate.
+        let sync = Self::own(self.clone().sync_and_ask(volume, limit));
+        let answered = within(after(limit), sync).await;
+        answered.unwrap_or(Ok(Synced::NotInTime))
     }
 
     /// A sync, and after a good one the program's word: a program that could
@@ -418,7 +422,10 @@ impl Supervisor {
     /// have stopped the writes to the device before this call, which nothing
     /// here checks.
     pub async fn sync_for_seal(&self, volume: Uuid, limit: Duration) -> Result<SealSync, Error> {
-        Self::own(self.clone().sync_for_seal_now(volume, limit)).await
+        // As in `sync_device`: the record's reads and writes have no limit.
+        let sync = Self::own(self.clone().sync_for_seal_now(volume, limit));
+        let answered = within(after(limit), sync).await;
+        answered.unwrap_or(Ok(SealSync::NotInTime))
     }
 
     async fn sync_for_seal_now(self, volume: Uuid, limit: Duration) -> Result<SealSync, Error> {
