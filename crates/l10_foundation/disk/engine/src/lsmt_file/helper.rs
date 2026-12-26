@@ -563,6 +563,15 @@ async fn load_index(
     let read = file.read_at_into(offset, &mut raw_bytes).await?;
     ensure!(read >= size_bytes, "Index file too short");
 
+    mappings_of(&raw_bytes, count, reset_tag)
+}
+
+/// The mappings that the `count` records in `raw_bytes` hold.
+pub(super) fn mappings_of(
+    raw_bytes: &[u8],
+    count: usize,
+    reset_tag: bool,
+) -> Result<Vec<SegmentMapping>> {
     let mut mappings = try_vec_with_capacity::<SegmentMapping>(count, || {
         format!("cannot take memory for {count} index mappings")
     })?;

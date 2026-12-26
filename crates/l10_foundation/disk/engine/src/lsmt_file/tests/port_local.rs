@@ -20,18 +20,21 @@ use crate::lsmt_file::backend::local::{
 };
 use crate::lsmt_file::error::{FileError, FileErrorKind};
 use crate::lsmt_file::io::virtual_file::{BlockingRead, VirtualFile};
+use crate::lsmt_file::sys;
 use crate::lsmt_file::tests::probe::{
     direct_io_is_refused, filesystem_type, pages_stay_in_the_page_cache, resident_pages,
 };
 use bytes::Bytes;
 use nix::errno::Errno;
+use nix::fcntl::{OFlag, openat};
+use nix::sys::stat::Mode;
 use pplx_space_test_env::{disk_tempdir, enter_test_process};
 use std::error::Error;
 use std::fs;
 use std::io::{self, PipeReader, PipeWriter};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
-use std::path::Path;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tempfile::TempDir;
 
@@ -1050,4 +1053,181 @@ async fn the_four_xattr_calls_give_the_error_of_the_default_of_the_trait() {
         assert_eq!(err.kind(), FileErrorKind::Other, "{text}");
         assert!(err.source().is_none(), "{text}");
     }
+}
+
+/// A descriptor of `path` for reads and writes, with `flags`, made without `LocalFile`.
+fn descriptor(path: &Path, flags: i32) -> fs::File {
+    fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(flags)
+        .open(path)
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_file_from_a_descriptor_is_the_file_of_its_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("data");
+    let by_path = LocalFile::new(&path).unwrap();
+    by_path.write_at(0, DIGITS).await.unwrap();
+    let label = dir.path().join("a name that no file has");
+    let by_file = LocalFile::from_file(descriptor(&path, 0), label.clone()).unwrap();
+    assert_eq!(by_file.path(), label);
+    assert!(!label.exists());
+    assert_eq!(by_file.size().await.unwrap(), 10);
+    assert_eq!(by_file.read_at(0, 10).await.unwrap(), DIGITS);
+    // Neither an offset nor a length of whole sectors: the file is buffered.
+    by_file.write_at(3, b"ab").await.unwrap();
+    by_file.sync().await.unwrap();
+    assert_eq!(by_path.read_at(0, 10).await.unwrap(), &b"012ab56789"[..]);
+}
+
+#[tokio::test]
+async fn a_descriptor_with_o_direct_has_the_rules_of_direct_io() {
+    let dir = disk_tempdir().unwrap();
+    if direct_io_is_refused("a_descriptor_with_o_direct", dir.path()) {
+        return;
+    }
+    let path = dir.path().join("data");
+    let by_path = open_direct(&path);
+    let flag = sys::direct_io_open_flag().unwrap();
+    let by_file = LocalFile::from_file(descriptor(&path, flag), path.clone()).unwrap();
+    for (offset, len) in [(1, SECTOR), (0, 1)] {
+        let data = vec![7u8; len];
+        let want = by_path.write_at(offset, &data).await.unwrap_err();
+        let got = by_file.write_at(offset, &data).await.unwrap_err();
+        assert_eq!(got.to_string(), want.to_string());
+    }
+    by_file.write_at(0, &[7; SECTOR]).await.unwrap();
+    by_file.sync().await.unwrap();
+    assert_eq!(by_file.size().await.unwrap(), SECTOR as u64);
+    assert_eq!(by_file.read_at(1, 3).await.unwrap(), &[7u8; 3][..]);
+    assert_eq!(by_path.read_at(1, 3).await.unwrap(), &[7u8; 3][..]);
+}
+
+#[tokio::test]
+async fn a_file_opened_under_a_folder_works_after_the_folder_is_renamed() {
+    let dir = tempfile::tempdir().unwrap();
+    let (old, new) = (dir.path().join("old"), dir.path().join("new"));
+    fs::create_dir(&old).unwrap();
+    let folder = fs::File::open(&old).unwrap();
+    let fd = openat(
+        &folder,
+        "data",
+        OFlag::O_RDWR | OFlag::O_CREAT,
+        Mode::S_IRUSR | Mode::S_IWUSR,
+    )
+    .unwrap();
+    let file = LocalFile::from_file(fd.into(), old.join("data")).unwrap();
+    fs::rename(&old, &new).unwrap();
+    file.write_at(0, DIGITS).await.unwrap();
+    file.sync().await.unwrap();
+    assert_eq!(file.read_at(0, 10).await.unwrap(), DIGITS);
+    assert_eq!(fs::read(new.join("data")).unwrap(), DIGITS);
+    assert!(!old.exists());
+}
+
+#[test]
+fn a_descriptor_that_is_open_for_append_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("data");
+    fs::write(&path, DIGITS).unwrap();
+    let file = descriptor(&path, OFlag::O_APPEND.bits());
+    let err = LocalFile::from_file(file, path.clone()).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        format!(
+            "{} is open for append: a write would not go to its offset",
+            path.display()
+        )
+    );
+    assert_eq!(fs::read(&path).unwrap(), DIGITS);
+}
+
+/// Makes `fcntl(_, F_GETFL)` of the calling thread, and of no other, fail with `EBADF`, by
+/// a seccomp filter. No open descriptor makes the call fail, and a `File` over a number
+/// that names none aborts the process when it is dropped. The filter cannot be taken off:
+/// it ends with the thread.
+fn refuse_the_read_of_flags_in_this_thread() {
+    /// The offsets of `nr` and of the low half of `args[1]` in `seccomp_data`, on a
+    /// little-endian machine.
+    const CALL: u32 = 0;
+    const COMMAND: u32 = 24;
+    let step = |code: u32, jt: u8, jf: u8, k: u32| libc::sock_filter {
+        code: u16::try_from(code).unwrap(),
+        jt,
+        jf,
+        k,
+    };
+    let load = libc::BPF_LD | libc::BPF_W | libc::BPF_ABS;
+    let equal = libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K;
+    let answer = libc::BPF_RET | libc::BPF_K;
+    let mut filter = [
+        step(load, 0, 0, CALL),
+        step(equal, 0, 3, u32::try_from(libc::SYS_fcntl).unwrap()),
+        step(load, 0, 0, COMMAND),
+        step(equal, 0, 1, libc::F_GETFL.unsigned_abs()),
+        step(
+            answer,
+            0,
+            0,
+            libc::SECCOMP_RET_ERRNO | libc::EBADF.unsigned_abs(),
+        ),
+        step(answer, 0, 0, libc::SECCOMP_RET_ALLOW),
+    ];
+    let program = libc::sock_fprog {
+        len: u16::try_from(filter.len()).unwrap(),
+        filter: filter.as_mut_ptr(),
+    };
+    let (one, zero): (libc::c_ulong, libc::c_ulong) = (1, 0);
+    let mode = libc::c_ulong::from(libc::SECCOMP_MODE_FILTER);
+    // SAFETY: the call takes numbers only and changes the calling thread only.
+    let kept = unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, one, zero, zero, zero) };
+    assert_eq!(kept, 0, "{}", io::Error::last_os_error());
+    // SAFETY: `program` and the filter it points to live past the call, which copies them.
+    let set = unsafe { libc::prctl(libc::PR_SET_SECCOMP, mode, &raw const program) };
+    assert_eq!(set, 0, "{}", io::Error::last_os_error());
+}
+
+#[test]
+fn a_descriptor_whose_flags_cannot_be_read_is_an_error_that_names_the_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("data");
+    fs::write(&path, DIGITS).unwrap();
+    let file = descriptor(&path, 0);
+    let err = std::thread::spawn(move || {
+        refuse_the_read_of_flags_in_this_thread();
+        LocalFile::from_file(file, PathBuf::from("/no/flags")).unwrap_err()
+    })
+    .join()
+    .unwrap();
+    assert_context(
+        &err,
+        os(Errno::EBADF),
+        "read the flags of /no/flags",
+        &Errno::EBADF.to_string(),
+    );
+}
+
+#[test]
+fn a_refused_descriptor_is_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("data");
+    fs::write(&path, DIGITS).unwrap();
+    let file = descriptor(&path, OFlag::O_APPEND.bits());
+    assert_eq!(open_flags_of(&path).len(), 1);
+    LocalFile::from_file(file, path.clone()).unwrap_err();
+    assert_eq!(open_flags_of(&path), Vec::<i32>::new());
+}
+
+#[test]
+fn a_file_from_a_descriptor_leaves_no_descriptor_open_when_it_is_dropped() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("data");
+    fs::write(&path, DIGITS).unwrap();
+    let file = LocalFile::from_file(descriptor(&path, 0), path.clone()).unwrap();
+    assert_eq!(open_flags_of(&path).len(), 1);
+    drop(file);
+    assert_eq!(open_flags_of(&path), Vec::<i32>::new());
 }

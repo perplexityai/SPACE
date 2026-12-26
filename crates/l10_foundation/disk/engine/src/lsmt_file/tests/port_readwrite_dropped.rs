@@ -9,6 +9,7 @@ use crate::lsmt_file::error::{Result, bail};
 use crate::lsmt_file::io::virtual_file::VirtualFile;
 use crate::lsmt_file::{
     LSMTFile, RwLayout, create_file_rw, open_file_index, open_file_ro, open_files_ro,
+    undo_unfinished_seal,
 };
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -548,4 +549,43 @@ async fn a_dropped_open_that_cuts_nothing_does_not_hold_the_next_open() {
     let second = tokio::time::timeout(Duration::from_secs(10), upper.open(vec![]));
     second.await.expect("the next open waits").unwrap();
     assert_eq!(index.cuts(), 0);
+}
+
+#[tokio::test]
+async fn an_undo_changes_nothing_while_an_open_is_at_its_index_header() {
+    let (upper, uuid) = torn_upper().await;
+    let file = upper.open(vec![]).await.unwrap();
+    let limit = Duration::from_secs(10);
+    let (data_len, index_len) = file.sync_for_undo(limit).await.unwrap();
+    drop(file);
+    // A seal that did not end left a block past the recorded length.
+    fs::OpenOptions::new()
+        .append(true)
+        .open(upper.data_path())
+        .unwrap()
+        .write_all(&[0xff; 4096])
+        .unwrap();
+    let len = || fs::metadata(upper.data_path()).unwrap().len();
+    let index = CutGate::new(upper.index.clone(), 0);
+
+    let open = spawn_open(&upper, &index);
+    until("no header was read", || {
+        index.reads.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    let (data, plain) = (upper.data.clone(), upper.index.clone());
+    let undo =
+        tokio::spawn(
+            async move { undo_unfinished_seal(data, Some(plain), data_len, index_len).await },
+        );
+    until("the undo neither ended nor waited", || {
+        undo.is_finished() || LSMTFile::waiting_opens(uuid) == 1
+    })
+    .await;
+    assert_eq!(len(), data_len + 4096, "the undo did not wait for the open");
+
+    index.read_on.add_permits(100);
+    open.await.unwrap().unwrap();
+    assert!(undo.await.unwrap().unwrap());
+    assert_eq!(len(), data_len);
 }

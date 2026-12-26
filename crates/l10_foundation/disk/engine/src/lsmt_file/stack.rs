@@ -31,8 +31,9 @@ pub async fn create_file_rw(args: LayerInfo) -> Result<LSMTFile> {
     .await
 }
 
-/// Do not write an older file object of the same two files after this call, and have no write of
-/// it waiting: a write that this file has acknowledged could be lost.
+/// One open for write at a time; the caller holds the lock. Do not write an older file object
+/// of the same two files after this call, and have no write of it waiting: a write that this
+/// file has acknowledged could be lost.
 pub async fn open_file_rw(
     fdata: Arc<dyn VirtualFile>,
     findex: Option<Arc<dyn VirtualFile>>,
@@ -201,6 +202,34 @@ pub async fn stack_files(
     lower_layers: &LSMTReadOnlyFile,
     check_order: bool,
 ) -> Result<LSMTFile> {
+    stack_files_from(&upper_layer, lower_layers, check_order).await
+}
+
+/// [`stack_files`] on a write file that the caller keeps. Its tests read the state in
+/// which the call leaves the first object.
+///
+/// The returned file opens the files of `upper_layer` again. The call waits for the writes,
+/// seals and syncs of `upper_layer` that are in flight, and for an undo of its files, and
+/// holds back the writes, seals and syncs that come while it runs. It also holds back the
+/// reads of a hybrid or sparse upper; a read of a log-structured upper does not wait. The
+/// call has no time limit: it waits as long as a write, a seal, a sync or an undo that
+/// hangs. When it succeeds, every later write, seal and sync of `upper_layer` is an error,
+/// also one that was waiting. When it fails or its future is dropped, `upper_layer` goes
+/// on as before. The mark is in that object only: it does not stop another open of the
+/// same files.
+///
+/// Once the call has succeeded, `read_at`, `read_at_into`, `data_stat` and `seek_data` of
+/// `upper_layer` are refused too, with an error of the kind `FileErrorKind::Moved` that has
+/// `MovedError` in its cause chain: make the call again on the returned file. That holds
+/// for every range, also an empty one or one past the end, and for a read that was waiting.
+/// A read of a log-structured upper that began before the switch may still end with the old
+/// bytes. `index`, `mapping_count`, `size` and `took_write` still answer from the old
+/// object, the first two as it was at the call.
+pub(super) async fn stack_files_from(
+    upper_layer: &LSMTFile,
+    lower_layers: &LSMTReadOnlyFile,
+    check_order: bool,
+) -> Result<LSMTFile> {
     if check_order {
         // From 0, so that every pair is compared. The source passes 1.
         verify_layer_order(&lower_layers.layers, &lower_layers.uuids, 0).await?;
@@ -218,6 +247,9 @@ pub async fn stack_files(
         upper_layer.lower_count() == 0,
         "stack_files: the write file has lower layers already"
     );
+    // Not in the ported source: held to the end, so that no call of the first object runs
+    // beside the open of the second one.
+    let _held = upper_layer.hold_for_stack().await;
     // Not in the ported source: the second object over the files would not know that the
     // first one is sealed.
     upper_layer.ensure_can_be_stacked()?;
@@ -245,6 +277,12 @@ pub async fn stack_files(
     let mut uuids = lower_layers.uuids.clone();
     uuids.push(upper_layer.uuids.first().copied().unwrap_or_else(Uuid::nil));
     stacked.set_uuids(uuids)?;
+    // A write that left nothing in the files is not seen by the open above.
+    if upper_layer.took_write() {
+        stacked.took_write.store(true, Ordering::SeqCst);
+    }
+    // After the last call that can fail: a refused or dropped stack changes nothing.
+    upper_layer.mark_replaced();
     Ok(stacked)
 }
 

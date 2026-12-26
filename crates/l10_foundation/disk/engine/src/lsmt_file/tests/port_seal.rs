@@ -869,3 +869,18 @@ async fn a_sealed_file_is_not_answered_as_stopped() {
     assert!(!file.stop_writes_if_unwritten().await.unwrap());
     assert_message(&refused(file.write_at(0, &[7u8; 512]).await), SEALED);
 }
+
+#[tokio::test]
+async fn a_seal_is_ok_only_for_a_layer_that_opens() {
+    let upper = Upper::created(RwLayout::LogStructured, SIZE).await;
+    let file = upper.open(vec![]).await.unwrap();
+    file.write_at(0, &[1u8; 4096]).await.unwrap();
+    // The header block is damaged under the open file.
+    upper.data.write_at(0, &[0xaa; 32]).await.unwrap();
+
+    assert_message(
+        &refused(file.close_seal().await),
+        "the sealed file does not open as a layer",
+    );
+    assert_message(&refused(file.write_at(0, &[7u8; 512]).await), SEALED);
+}
