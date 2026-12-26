@@ -22,6 +22,7 @@
 //! helpers of the source that they call. The two tests of direct I/O take their directory
 //! from `disk_tempdir` and call the probe `direct_io_is_refused` first.
 
+use super::port_readwrite_open::until_waits;
 use crate::lsmt_file::backend::local::LocalFile;
 use crate::lsmt_file::error::{FileError, Result};
 use crate::lsmt_file::helper::*;
@@ -496,13 +497,13 @@ async fn test_hybrid_read_waits_for_in_place_write() {
     data_file.wait_for_blocked_write().await;
 
     let reader = lsmt.clone();
-    let mut read_task = Box::pin(tokio::spawn(async move {
-        reader.read_at(0, 4096).await.unwrap()
-    }));
-    tokio::select! {
-        _ = &mut read_task => panic!("hybrid read completed during in-place write"),
-        _ = tokio::time::sleep(std::time::Duration::from_millis(20)) => {}
-    }
+    let waits = lsmt.waits();
+    let read_task = tokio::spawn(async move { reader.read_at(0, 4096).await.unwrap() });
+    until_waits(&lsmt, waits, || read_task.is_finished()).await;
+    assert!(
+        !read_task.is_finished(),
+        "hybrid read completed during in-place write"
+    );
 
     data_file.release_blocked_write();
     write_task.await.unwrap();
@@ -529,13 +530,15 @@ async fn test_hybrid_concurrent_in_place_writes_are_serialized() {
     data_file.wait_for_blocked_write().await;
 
     let second_writer = lsmt.clone();
-    let mut second_task = Box::pin(tokio::spawn(async move {
+    let waits = lsmt.waits();
+    let second_task = tokio::spawn(async move {
         second_writer.write_at(0, &[0x30; 4096]).await.unwrap();
-    }));
-    tokio::select! {
-        _ = &mut second_task => panic!("second in-place write completed while first write held the lock"),
-        _ = tokio::time::sleep(std::time::Duration::from_millis(20)) => {}
-    }
+    });
+    until_waits(&lsmt, waits, || second_task.is_finished()).await;
+    assert!(
+        !second_task.is_finished(),
+        "second in-place write completed while first write held the lock"
+    );
 
     data_file.release_blocked_write();
     first_task.await.unwrap();

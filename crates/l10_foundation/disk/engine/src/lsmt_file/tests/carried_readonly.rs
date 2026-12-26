@@ -62,15 +62,21 @@ async fn create_lsmt_env(dir: &TempDir, vsize: u64) -> (Arc<LocalFile>, Arc<Loca
 
 // Only used by the Linux-gated sparse tests.
 #[cfg(target_os = "linux")]
-async fn create_sparse_lsmt_env(dir: &TempDir, vsize: u64) -> (Arc<LocalFile>, LSMTFile) {
+async fn create_sparse_lsmt_env(
+    dir: &TempDir,
+    vsize: u64,
+) -> (Arc<LocalFile>, Arc<LocalFile>, LSMTFile) {
     let data_path = dir.path().join("sparse-data.lsmt");
     let data_file = Arc::new(LocalFile::new(&data_path).expect("create sparse data file"));
 
-    let lsmt = LSMTFile::create(data_file.clone(), None, vsize, true)
+    // With an index file: a sparse upper without one takes no lower layer.
+    let index_path = dir.path().join("sparse-index.lsmt");
+    let index_file = Arc::new(LocalFile::new(&index_path).expect("create sparse index file"));
+    let lsmt = LSMTFile::create(data_file.clone(), Some(index_file.clone()), vsize, true)
         .await
         .expect("create sparse LSMTFile failed");
 
-    (data_file, lsmt)
+    (data_file, index_file, lsmt)
 }
 
 async fn load_base_index(data_file: Arc<LocalFile>) -> ReadOnlyIndex {
@@ -218,12 +224,12 @@ async fn test_stack_files_with_sparse_upper_and_sparse_lower() {
     let base_ro = LSMTReadOnlyFile::open(base_data).await.unwrap();
 
     let upper_dir = TempDir::new().unwrap();
-    let (upper_data, upper_lsmt) = create_sparse_lsmt_env(&upper_dir, vsize).await;
+    let (upper_data, upper_index, upper_lsmt) = create_sparse_lsmt_env(&upper_dir, vsize).await;
     drop(upper_lsmt);
 
     let lsmt_stacked = LSMTFile::open(
         upper_data,
-        None,
+        Some(upper_index),
         base_ro.index_view.clone(),
         base_ro.layers.clone(),
     )
@@ -262,7 +268,7 @@ async fn test_stack_files_with_sparse_upper_and_multiple_sparse_lowers() {
     let lower = open_files_ro(&lower_files).await.unwrap();
 
     let upper_dir = TempDir::new().unwrap();
-    let (_upper_data, upper_lsmt) = create_sparse_lsmt_env(&upper_dir, vsize).await;
+    let (_, _, upper_lsmt) = create_sparse_lsmt_env(&upper_dir, vsize).await;
 
     let stacked = stack_files(&upper_lsmt, &lower, false).await.unwrap();
     assert_eq!(stacked.file_type(), LSMTFileType::SparseReadWrite);

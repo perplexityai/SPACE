@@ -26,6 +26,19 @@ use zerocopy::{FromBytes, IntoBytes};
 pub(super) const BLOCK: u64 = 4096;
 pub(super) const RECORD: u64 = 16;
 pub(super) const MIB: u64 = 1024 * 1024;
+/// Gives the tasks of the runtime their turns until a call of `file` has gone to wait
+/// after it had gone to wait `before` times, or until `ended` says that there is none to
+/// wait for. The limit is for a failed test, not for a passing one.
+pub(super) async fn until_waits(file: &LSMTFile, before: usize, ended: impl Fn() -> bool) {
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while !ended() && file.waits() == before {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("no call ended or went to wait");
+}
+
 /// The size of one I/O that `create` and `open` start with.
 const DEFAULT_IO_SIZE: usize = 4 * 1024 * 1024;
 /// The largest size of one I/O: 2047 blocks of 4096 bytes, 16376 sectors.
@@ -339,24 +352,26 @@ async fn create_refuses_a_log_or_a_hybrid_upper_without_an_index_file() {
     }
 }
 
-/// A known limit, not a wanted result: `create` writes the header block of the data file
-/// before it looks for the index file, so the refusal leaves that block in the data file.
 #[tokio::test]
-async fn known_limit_create_leaves_the_header_block_when_it_refuses_a_missing_index_file() {
+async fn create_refuses_a_missing_index_file_before_it_writes_and_takes_one_after() {
     for layout in [RwLayout::LogStructured, RwLayout::HybridLogStructured] {
         let upper = Upper::new();
-        assert_eq!(fs::metadata(upper.data_path()).unwrap().len(), 0);
         let mut info = upper.info(layout, MIB);
         info.findex = None;
         let err = refused(create_file_rw(info).await);
         assert_message(&err, "missing index file for non-sparse LSMT create");
+        assert_eq!(
+            fs::metadata(upper.data_path()).unwrap().len(),
+            0,
+            "{layout:?}"
+        );
+        assert_eq!(
+            fs::metadata(upper.index_path()).unwrap().len(),
+            0,
+            "{layout:?}"
+        );
 
-        // The data file holds what a create that is not refused writes to it.
-        let left = fs::read(upper.data_path()).unwrap();
-        assert_eq!(left.len() as u64, BLOCK, "{layout:?}");
-        let twin = Upper::created(layout, MIB).await;
-        assert!(left == fs::read(twin.data_path()).unwrap(), "{layout:?}");
-        assert_eq!(fs::metadata(upper.index_path()).unwrap().len(), 0);
+        create_file_rw(upper.info(layout, MIB)).await.unwrap();
     }
 }
 

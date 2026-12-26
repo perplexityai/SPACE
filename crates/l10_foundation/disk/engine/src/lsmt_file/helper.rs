@@ -20,6 +20,7 @@ use zerocopy::little_endian::{U32, U64};
 use zerocopy::{FromBytes, IntoBytes};
 
 use crate::lsmt_file::aligned_buffer::AlignedBuffer;
+use crate::lsmt_file::io::vfile_io::{DirectWrite, write_exact};
 use crate::lsmt_file::io::virtual_file::VirtualFile;
 use crate::lsmt_index::format::{DiskSegmentMapping, HeaderTrailer};
 use crate::lsmt_index::index::{Segment, SegmentMapping};
@@ -217,7 +218,7 @@ pub(super) async fn write_header_block(
 ) -> Result<()> {
     let mut header_buf = AlignedBuffer::new(HEADER_SIZE as usize, ALIGNMENT_USIZE)?;
     copy_header_block(header_buf.as_mut(), header);
-    file.write_at(0, header_buf.as_ref()).await?;
+    write_exact(&DirectWrite, file.as_ref(), 0, header_buf.as_ref()).await?;
     Ok(())
 }
 
