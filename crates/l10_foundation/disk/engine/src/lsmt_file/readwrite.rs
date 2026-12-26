@@ -237,6 +237,7 @@ impl Drop for InflightExclusiveGuard {
 /// The count of the write tasks of one write file that have not ended, under its uuid, so
 /// that an open of the same files can wait for them. An open counts itself too, and its cut
 /// of a torn index tail. It holds in this process only.
+/// Two opens of one uuid in one process break the count.
 static WRITE_TASKS: parking_lot::Mutex<BTreeMap<Uuid, Weak<watch::Sender<usize>>>> =
     parking_lot::Mutex::new(BTreeMap::new());
 
@@ -784,6 +785,28 @@ impl LSMTFile {
         Ok(true)
     }
 
+    /// Not in the ported source: refuses an index in which two mappings share a sector of
+    /// the data file. A sort of the ranges by their place, then one pass.
+    fn check_physical_ranges_disjoint(index: &MutableIndex) -> Result<()> {
+        let mut ranges: Vec<(u64, u64)> = index
+            .dump()
+            .iter()
+            .filter(|m| m.has_physical_range())
+            .map(|m| (m.moffset, m.mend()))
+            .collect();
+        ranges.sort_unstable();
+        for pair in ranges.windows(2) {
+            if let [(_, end), (next, _)] = pair {
+                ensure!(
+                    next >= end,
+                    "the index file maps two sectors of the disk to sector {next} of the data \
+                     file"
+                );
+            }
+        }
+        Ok(())
+    }
+
     // NOTE: the lower_layers order is as following:
     // [top layer, top - 1 layer, ... , bottom layer].
     // Top means the newest (the direct parent of upper) and the bottom means the oldest (base layer).
@@ -798,6 +821,15 @@ impl LSMTFile {
         let size_before = rw_data_file.size().await?;
 
         let header = verify_ht(&rw_data_file, false, size_before).await?;
+        // Not in the ported source, which takes the header of any file of this format.
+        ensure!(
+            header.is_data_file(),
+            "the data file has the header of an index file"
+        );
+        ensure!(
+            !header.is_sealed(),
+            "the header of the data file has the sealed flag"
+        );
         // Not in the ported source: a write task of this write file, of a file object that
         // is dropped or still lives, ends before its files are read. So does another open
         // of it and the cut of that open: this one is counted until it ends.
@@ -815,6 +847,21 @@ impl LSMTFile {
         );
         let rw_layout = Self::rw_layout_from_header(&header)?.ensure_supported()?;
         ensure_whole_sectors(header.virtual_size.get())?;
+        // Not in the ported source, which takes a sparse data file of any length: one that
+        // is cut short reads zeros where bytes were written. A longer one can hold what a
+        // seal that did not finish left past the image.
+        if rw_layout == RwLayout::Sparse {
+            let image_end = header
+                .virtual_size
+                .get()
+                .checked_add(HEADER_SIZE)
+                .context("sparse RW virtual size overflow")?;
+            ensure!(
+                data_file_size >= image_end,
+                "sparse RW data file is cut short: {data_file_size} bytes, at least {image_end} \
+                 expected"
+            );
+        }
         // Not in the ported source: without an index file the mappings of a sparse upper
         // are its extents, which the file system gives in blocks of its own size. A block
         // with one written sector would hide the other sectors of the lower layers.
@@ -901,6 +948,11 @@ impl LSMTFile {
                 index_uuid == data_uuid,
                 "the index file has another uuid than the data file"
             );
+            ensure!(
+                !idx_header.is_sealed(),
+                "the header of the index file has the sealed flag"
+            );
+            check_rw_index_header(&header, &idx_header)?;
             let stride = size_of::<DiskSegmentMapping>() as u64;
             rw_index_append_offset = idx_file_size - (idx_file_size - HEADER_SIZE) % stride;
             if rw_index_append_offset > HEADER_SIZE {
@@ -940,6 +992,12 @@ impl LSMTFile {
             }
         } else {
             bail!("missing index file for non-sparse LSMT open");
+        }
+
+        // Not in the ported source: a hybrid upper writes a mapped sector in place, a
+        // backed zero too, so no two sectors of the disk may name one sector of the file.
+        if rw_layout == RwLayout::HybridLogStructured {
+            Self::check_physical_ranges_disjoint(&mutable_index)?;
         }
 
         if ends_in_trailer && !trailer_is_mapped {
@@ -1089,6 +1147,15 @@ impl LSMTFile {
             "missing index file for non-sparse LSMT create"
         );
         write_header_block(&rw_data_file, &header).await?;
+        // Not in the ported source: two handles of one file both look empty above, and the
+        // header of the index file would replace that of the data file. An index file that
+        // is no longer empty is the data file, which is made empty again.
+        if let Some(ref idx_file) = rw_index_file
+            && idx_file.size().await? != 0
+        {
+            rw_data_file.truncate(0).await?;
+            bail!("create: the data file and the index file are one file");
+        }
 
         if let Some(size) = sparse_data_size {
             rw_data_file.truncate(size).await?;
@@ -1424,6 +1491,9 @@ impl LSMTFile {
 
     pub async fn seek_data(&self, begin: u64, end: u64, segs: &mut Vec<Segment>) -> Result<usize> {
         self.ensure_reads_not_moved()?;
+        // Not in the ported source, which looks up to `end`: past the virtual size there is
+        // nothing to read, and a large `end` takes many queries under the index lock.
+        let end = end.min(self.virtual_size.load(Ordering::Acquire));
         if end <= begin {
             return Ok(0);
         }
@@ -1808,7 +1878,13 @@ impl LSMTFile {
             // is taken before anything is written to it, and never given back.
             self.advance_data_append_offset(phys_offset, chunk_len)?;
             let data_file = self.rw_data_file.as_ref();
-            write_exact_bytes(writer, data_file, phys_offset, chunk.clone()).await?;
+            // Not in the ported source, which leaves the tracker in place when the write
+            // fails: the file can hold a part of the chunk, which the tracker has not seen.
+            if let Err(err) = write_exact_bytes(writer, data_file, phys_offset, chunk.clone()).await
+            {
+                *self.append_digest.lock().await = None;
+                return Err(err);
+            }
             let mut tracker = self.append_digest.lock().await;
             if let Some(state) = tracker.as_mut()
                 && state.absorb(phys_offset, &chunk).is_err()
