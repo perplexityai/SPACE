@@ -1275,6 +1275,37 @@ async fn a_file_from_a_descriptor_is_the_file_of_its_path() {
 }
 
 #[tokio::test]
+async fn a_descriptor_that_cannot_write_is_refused_every_change_by_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("data");
+    fs::write(&path, DIGITS).unwrap();
+    let file = LocalFile::from_file(fs::File::open(&path).unwrap(), path.clone()).unwrap();
+    for (op, result) in [
+        ("write_at", file.write_at(0, b"x").await.map(drop)),
+        (
+            "write_bytes_at",
+            file.write_bytes_at(0, Bytes::from_static(b"x"))
+                .await
+                .map(drop),
+        ),
+        ("truncate", file.truncate(0).await),
+        ("discard", file.discard(0, 4096).await),
+        ("preallocate", file.preallocate(0, 4096).await.map(drop)),
+    ] {
+        let err = result.unwrap_err();
+        let start = format!("LocalFile {op} refused: ");
+        assert!(err.to_string().starts_with(&start), "{err}");
+    }
+    assert_eq!(file.read_at(0, 10).await.unwrap(), DIGITS);
+    assert_eq!(fs::read(&path).unwrap(), DIGITS);
+
+    let write_only = fs::OpenOptions::new().write(true).open(&path).unwrap();
+    let file = LocalFile::from_file(write_only, path.clone()).unwrap();
+    file.write_at(3, b"ab").await.unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"012ab56789");
+}
+
+#[tokio::test]
 async fn a_descriptor_with_o_direct_has_the_rules_of_direct_io() {
     let dir = disk_tempdir().unwrap();
     if direct_io_is_refused("a_descriptor_with_o_direct", dir.path()) {
