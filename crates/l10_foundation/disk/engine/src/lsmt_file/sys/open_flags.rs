@@ -39,7 +39,9 @@ pub fn direct_io_open_flag() -> Option<i32> {
 /// for direct I/O to bypass caching for correctness.
 ///
 /// Point 2 is a rule for the caller. This function checks no offset, length or
-/// buffer, macOS does not either, and no code of this crate does yet: a caller
+/// buffer, and macOS does not either. `LocalFile` keeps the rules for its own
+/// file: it refuses a direct write whose offset or length is not a multiple of
+/// 512 bytes, and it aligns the buffer and its reads itself. Any other caller
 /// keeps the Linux alignment rules on macOS itself.
 pub fn enable_direct_io(file: &File) -> SysResult<()> {
     imp::enable_direct_io(file)
