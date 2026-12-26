@@ -79,6 +79,22 @@ pub enum Error {
     Merge(#[from] pplx_space_disk_merge::Error),
 }
 
+/// What [`Driver::detach`] found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Detach {
+    /// A job is left. Keep serving the volume and ask again.
+    NotYet,
+    /// No job is left to drive, and the driver holds no refused clear of this
+    /// serving. The serving may end.
+    Done,
+    /// No job is left to drive, but the control plane refused a clear of this
+    /// serving, so a prepared row may be left that the driver does not ask to
+    /// remove again. The serving may end, and asking again changes nothing. Do
+    /// not take the row as removed: note the volume and have the row removed
+    /// by other means.
+    DoneClearRefused,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Build,
@@ -146,13 +162,21 @@ impl Running {
     }
 }
 
+/// What a serving holds for [`Driver::detach`].
+#[derive(Default)]
+struct Detaching {
+    /// The caller is detaching the serving: no new job is planned.
+    asked: bool,
+    /// The control plane refused a clear. No later clear takes this back.
+    clear_refused: bool,
+}
+
 struct Volume {
     epoch: u64,
     ended: Arc<AtomicBool>,
     merge: Option<VolumeMerge>,
     moved: bool,
-    /// The caller is detaching the serving: no new job is planned.
-    detaching: bool,
+    detaching: Detaching,
     /// When to ask next. Nothing: at the next change or call.
     due: Option<Instant>,
     blocked: Blocked,
@@ -168,7 +192,7 @@ impl Volume {
             ended: Arc::clone(served.ended),
             merge: None,
             moved: false,
-            detaching: false,
+            detaching: Detaching::default(),
             due: Some(now),
             blocked: Blocked::No,
             flight: None,
@@ -260,6 +284,8 @@ struct Watched<H, R, U> {
     registry: Arc<R>,
     uploader: Arc<U>,
     failure: Mutex<Option<Reason>>,
+    /// Why the control plane refused the act's clear.
+    refused: Mutex<Option<String>>,
 }
 
 impl<H, R, U> Watched<H, R, U> {
@@ -295,8 +321,12 @@ impl<H: Send + Sync, R: Registry, U: Send + Sync> Registry for Watched<H, R, U> 
 
     async fn clear(&self, request: ClearRequest<'_>) -> RegistryOutcome {
         let outcome = self.registry.clear(request).await;
-        if matches!(outcome, RegistryOutcome::Unreachable { .. }) {
-            self.saw(Reason::ClearWaits);
+        match &outcome {
+            RegistryOutcome::Unreachable { .. } => self.saw(Reason::ClearWaits),
+            RegistryOutcome::Refused { reason } => {
+                *self.refused.lock().unwrap_or_else(PoisonError::into_inner) = Some(reason.clone());
+            }
+            RegistryOutcome::Done => {}
         }
         outcome
     }
@@ -320,6 +350,7 @@ struct Ended {
     kind: Kind,
     done: Option<Done>,
     failure: Option<Reason>,
+    refused: Option<String>,
 }
 
 /// See `README.md`.
@@ -475,22 +506,34 @@ where
     }
 
     /// Drops the job ahead of a detach and plans no new one for this serving.
-    /// True when no job is left to drive, so no clear is owed and the serving
-    /// may end. Until then the caller keeps serving the volume and asks again.
+    /// Until no job is left to drive the answer is [`Detach::NotYet`]: the
+    /// caller keeps serving the volume and asks again. Then it is
+    /// [`Detach::Done`], or [`Detach::DoneClearRefused`] if the control plane
+    /// refused a clear of this serving, now or earlier; see [`Detach`] for
+    /// what to do. The refusal is held in memory for the serving only, so a
+    /// serving after it, or a new process, does not tell it.
     /// A volume that moved has nothing to wait for. An act of it that still
-    /// runs can still write the merged file. An offer must be answered first.
-    pub fn detach(&self, volume: Uuid, epoch: u64) -> Result<bool, Error> {
-        let mut done = false;
+    /// runs can still write the merged file, and a refusal that comes after
+    /// the move is not counted. An offer must be answered first.
+    pub fn detach(&self, volume: Uuid, epoch: u64) -> Result<Detach, Error> {
+        let mut found = Detach::NotYet;
         self.answer(volume, epoch, |_, detaching, merge| {
-            match merge.drop_job() {
-                Ok(_) => done = merge.job().is_none(),
-                Err(pplx_space_disk_merge::Error::DropAfterMove) => done = true,
+            let done = match merge.drop_job() {
+                Ok(_) => merge.job().is_none(),
+                Err(pplx_space_disk_merge::Error::DropAfterMove) => true,
                 Err(error) => return Err(error),
+            };
+            detaching.asked = true;
+            if done {
+                found = if detaching.clear_refused {
+                    Detach::DoneClearRefused
+                } else {
+                    Detach::Done
+                };
             }
-            *detaching = true;
             Ok(())
         })?;
-        Ok(done)
+        Ok(found)
     }
 
     /// The store answered that `volume` moved. That is final for the serving
@@ -529,7 +572,7 @@ where
         epoch: u64,
         call: impl FnOnce(
             &mut Alarm,
-            &mut bool,
+            &mut Detaching,
             &mut VolumeMerge,
         ) -> Result<(), pplx_space_disk_merge::Error>,
     ) -> Result<(), Error> {
@@ -698,7 +741,7 @@ where
         let Some(merge) = &mut volume.merge else {
             return;
         };
-        if volume.detaching && before.is_none() {
+        if volume.detaching.asked && before.is_none() {
             volume.blocked = Blocked::No;
             volume.due = None;
             return;
@@ -753,6 +796,7 @@ where
             registry: Arc::clone(&self.registry),
             uploader: Arc::clone(&self.uploader),
             failure: Mutex::default(),
+            refused: Mutex::default(),
         };
         let until = Instant::now() + kind.limit();
         let act = async move {
@@ -760,11 +804,17 @@ where
                 .await
                 .ok();
             let failure = *ports.failure.lock().unwrap_or_else(PoisonError::into_inner);
+            let refused = ports
+                .refused
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
             Ended {
                 volume: id,
                 kind,
                 done,
                 failure,
+                refused,
             }
         };
         let handle = self.spawn(acts, act);
@@ -858,9 +908,20 @@ where
             kind,
             done,
             failure,
+            refused,
         } = ended;
         let reason = failure.unwrap_or(kind.reason());
         let before = volume.job();
+        // Taken from the control plane's answer and not from what the merge
+        // makes of it: the merge can fail to write after it has the answer.
+        // An answer that comes after a move changes nothing.
+        if let Some(why) = refused
+            && !volume.moved
+        {
+            let merged = before.map(|(_, merged)| merged);
+            tracing::warn!(volume = %id, ?merged, why, "the clear of a dropped merge job was refused");
+            volume.detaching.clear_refused = true;
+        }
         let (Some(merge), Some(done)) = (&mut volume.merge, done) else {
             tracing::warn!(volume = %id, act = ?kind, "an act of a merge ran past its limit");
             volume.alarm.failed(reason);

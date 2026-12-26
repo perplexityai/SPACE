@@ -23,7 +23,7 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use uuid::Uuid;
 
-use crate::{Driver, Served, ServedLists};
+use crate::{Detach, Driver, Served, ServedLists};
 
 /// The list version that the control plane answers to every register.
 pub(crate) const LIST_VERSION: u64 = 41;
@@ -178,7 +178,7 @@ impl Process {
             .map_err(|error| format!("{error:?}"))
     }
 
-    pub(crate) fn detach(&self, volume: Uuid, epoch: u64) -> Result<bool, String> {
+    pub(crate) fn detach(&self, volume: Uuid, epoch: u64) -> Result<Detach, String> {
         self.driver
             .detach(volume, epoch)
             .map_err(|error| format!("{error:?}"))
@@ -735,6 +735,9 @@ impl Registry for World {
     async fn clear(&self, request: ClearRequest<'_>) -> RegistryOutcome {
         match self.call(request.volume, Call::Clear).await {
             Mode::Answer => RegistryOutcome::Done,
+            Mode::Refuse => RegistryOutcome::Refused {
+                reason: "not this serving's row".to_owned(),
+            },
             _ => unreachable(),
         }
     }

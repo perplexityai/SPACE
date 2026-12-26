@@ -14,7 +14,7 @@ use tokio::time::sleep;
 use uuid::Uuid;
 
 use crate::stand_in::{Call, Mode, Process, World, volume};
-use crate::{ALARM_LAYERS, CALL_LIMIT, Driver, Error, Reason, ServedLists};
+use crate::{ALARM_LAYERS, CALL_LIMIT, Detach, Driver, Error, Reason, ServedLists};
 
 const MINUTE: Duration = Duration::from_secs(60);
 
@@ -582,13 +582,13 @@ async fn a_detach_is_done_once_the_row_is_cleared_and_plans_no_new_job() {
     world.until(one, Call::Upload, 1).await;
     pass(MINUTE).await;
     // The register has landed, so a row is owed its clear.
-    assert!(!process.detach(one, 0).unwrap());
+    assert_eq!(process.detach(one, 0), Ok(Detach::NotYet));
     pass(5 * MINUTE).await;
-    assert!(!process.detach(one, 0).unwrap());
+    assert_eq!(process.detach(one, 0), Ok(Detach::NotYet));
 
     world.set(one, Call::Clear, Mode::Answer);
     pass(20 * MINUTE).await;
-    assert!(process.detach(one, 0).unwrap());
+    assert_eq!(process.detach(one, 0), Ok(Detach::Done));
     // The list still has a run, and no job is planned for it.
     world.seal(one, 1);
     pass(20 * MINUTE).await;
@@ -1540,12 +1540,12 @@ async fn a_detach_waits_for_a_build_in_flight() {
     let process = world.start();
     world.until(one, Call::Build, 1).await;
     for _ in 0..3 {
-        assert!(!process.detach(one, 0).unwrap());
+        assert_eq!(process.detach(one, 0), Ok(Detach::NotYet));
         pass(5 * MINUTE).await;
     }
     world.release();
     pass(MINUTE).await;
-    assert!(process.detach(one, 0).unwrap());
+    assert_eq!(process.detach(one, 0), Ok(Detach::Done));
     assert!(world.files(one).is_empty());
     pass(20 * MINUTE).await;
     assert_eq!(world.times(one, Call::Build).len(), 1);
@@ -1562,13 +1562,13 @@ async fn a_detach_waits_for_an_upload_in_flight_and_its_clear() {
     let process = world.start();
     world.until(one, Call::Upload, 1).await;
     for _ in 0..3 {
-        assert!(!process.detach(one, 0).unwrap());
+        assert_eq!(process.detach(one, 0), Ok(Detach::NotYet));
         pass(5 * MINUTE).await;
     }
     assert!(world.times(one, Call::Clear).is_empty());
     world.release();
     pass(MINUTE).await;
-    assert!(process.detach(one, 0).unwrap());
+    assert_eq!(process.detach(one, 0), Ok(Detach::Done));
     assert_eq!(world.times(one, Call::Clear).len(), 1);
     assert!(world.files(one).is_empty());
     process.stop().await;
@@ -1587,7 +1587,7 @@ async fn a_detach_after_a_move_is_done_while_the_build_goes_on() {
     acts.turn();
     assert_eq!(world.times(one, Call::Build).len(), 1);
     process.moved(one, 0).unwrap();
-    assert!(process.detach(one, 0).unwrap());
+    assert_eq!(process.detach(one, 0), Ok(Detach::Done));
     assert!(world.dropped(one, Call::Build).is_empty());
     acts.turn();
     assert_eq!(world.dropped(one, Call::Build).len(), 1);
@@ -1619,9 +1619,9 @@ async fn a_detach_goes_on_once_the_offer_is_answered() {
     let got = process.detach(one, 0).unwrap_err();
     assert!(got.contains("DropWhileOffered"), "{got}");
     process.not_taken(one, 0, merged).unwrap();
-    assert!(!process.detach(one, 0).unwrap());
+    assert_eq!(process.detach(one, 0), Ok(Detach::NotYet));
     pass(MINUTE).await;
-    assert!(process.detach(one, 0).unwrap());
+    assert_eq!(process.detach(one, 0), Ok(Detach::Done));
     assert_eq!(world.times(one, Call::Clear).len(), 1);
     process.stop().await;
 }
@@ -1632,7 +1632,7 @@ async fn a_detach_does_not_reach_the_next_serving() {
     let one = volume(1);
     world.set(one, Call::Clear, Mode::Fail);
     let process = stored(&world, one).await;
-    assert!(!process.detach(one, 0).unwrap());
+    assert_eq!(process.detach(one, 0), Ok(Detach::NotYet));
     pass(MINUTE).await;
     world.serve_again_in_place(one);
     let got = process.detach(one, 0).unwrap_err();
@@ -1643,5 +1643,59 @@ async fn a_detach_does_not_reach_the_next_serving() {
     assert!(got.starts_with("OtherEpoch"), "{got}");
     // The next serving clears the row and merges anew.
     assert_eq!(world.times(one, Call::Build).len(), 2);
+    process.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_detach_says_that_a_clear_was_refused() {
+    let world = World::new();
+    let one = volume(1);
+    world.serve(one, 70);
+    world.set(one, Call::Clear, Mode::Refuse);
+    world.set(one, Call::Upload, Mode::Held);
+    let process = world.start();
+    world.until(one, Call::Upload, 1).await;
+    process.drop_job(one, 0).unwrap();
+    world.release();
+    world.until(one, Call::Clear, 1).await;
+    // A later job of the same serving is cleared.
+    world.set(one, Call::Clear, Mode::Answer);
+    world.until(one, Call::Upload, 2).await;
+    assert_eq!(process.detach(one, 0), Ok(Detach::NotYet));
+    world.release();
+    pass(MINUTE).await;
+    assert_eq!(world.times(one, Call::Clear).len(), 2);
+    for _ in 0..2 {
+        assert_eq!(process.detach(one, 0), Ok(Detach::DoneClearRefused));
+        pass(MINUTE).await;
+    }
+    process.moved(one, 0).unwrap();
+    assert_eq!(process.detach(one, 0), Ok(Detach::DoneClearRefused));
+
+    // The next serving does not have it.
+    world.serve_again_in_place(one);
+    world.until(one, Call::Upload, 3).await;
+    assert_eq!(process.detach(one, 1), Ok(Detach::NotYet));
+    world.release();
+    pass(MINUTE).await;
+    assert_eq!(process.detach(one, 1), Ok(Detach::Done));
+    process.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refusal_that_comes_after_a_move_is_not_told() {
+    let world = World::new();
+    let one = volume(1);
+    world.serve(one, 70);
+    world.set(one, Call::Clear, Mode::Refuse);
+    world.set(one, Call::Upload, Mode::Held);
+    world.move_during(one, Call::Clear);
+    let process = world.start();
+    world.until(one, Call::Upload, 1).await;
+    process.drop_job(one, 0).unwrap();
+    world.release();
+    world.until(one, Call::Clear, 1).await;
+    pass(MINUTE).await;
+    assert_eq!(process.detach(one, 0), Ok(Detach::Done));
     process.stop().await;
 }
