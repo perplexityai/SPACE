@@ -24,6 +24,8 @@ mod port_readonly;
 #[cfg(target_os = "linux")]
 mod port_readwrite_dropped;
 #[cfg(target_os = "linux")]
+mod port_readwrite_guards;
+#[cfg(target_os = "linux")]
 mod port_readwrite_held;
 #[cfg(target_os = "linux")]
 mod port_readwrite_mends;
