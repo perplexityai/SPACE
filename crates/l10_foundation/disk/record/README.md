@@ -12,8 +12,10 @@ these parts refuses a record that has any of them and changes nothing. A record
 with none of them has the same bytes as before, and that build reads it.
 
 So the way back from such a record is a build that has these parts. There is no
-converter. A stop after the rename of a changed record into place is the same
-case: the new record stands, and a build that has these parts goes on from it.
+converter. If the process stops after the rename and the host stays up, the new
+record stands, and a build that has these parts goes on from it. After a host
+crash before the directory is synced, the old record may come back; read the
+record before you act on it.
 
 No build that serves volumes shipped before this record form. The build that
 first turns volumes on is the oldest one to go back to.
