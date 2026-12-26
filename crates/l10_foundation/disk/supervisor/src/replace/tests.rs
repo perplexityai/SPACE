@@ -2,7 +2,7 @@
 
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::sync::atomic::Ordering::SeqCst;
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::time::Duration;
 
 use pplx_space_disk_record::{
@@ -19,7 +19,7 @@ use crate::control::{MgrPhase, RestAnswer};
 use crate::stand_in::{BOOT, How, Rig, Step, device, lock, says};
 use crate::supervisor::{Step as Cut, UNLOOKABLE};
 use crate::sweep::KeptReason;
-use crate::{Error, StopMode, Supervisor, Synced, VolumeSpec, Why};
+use crate::{Error, SealSync, StopMode, Supervisor, Synced, VolumeSpec, Why};
 
 const SECOND: Duration = Duration::from_secs(1);
 
@@ -2171,4 +2171,205 @@ async fn a_forget_keeps_the_record_of_a_layer_sealed_just_before_the_rest() {
         "{forgotten:?}"
     );
     assert_eq!(rig.record(spec.id), before);
+}
+
+// A failed flush that is told late, over serves of one write file: also where
+// a change of the record says it failed and the read after it fails.
+
+const FAILED: Phase = Phase::Failed(FailReason::FlushFailed);
+
+/// A volume whose program is gone while a sync of its device still hangs.
+async fn hung(rig: &Rig) -> (Supervisor, VolumeSpec, JoinHandle<Synced>) {
+    let (supervisor, _) = rig.start().await;
+    let spec = rig.spec(1);
+    supervisor.serve(spec.clone()).await.unwrap();
+    let old = held_sync(rig, &supervisor, spec.id).await;
+    supervisor.stop(spec.id, StopMode::Forced).await.unwrap();
+    (supervisor, spec, old)
+}
+
+/// A good sync of the serve that runs now, then the seal of its file.
+async fn seal_now(rig: &Rig, supervisor: &Supervisor, volume: Uuid) {
+    let synced = match supervisor.sync_for_seal(volume, SECOND).await.unwrap() {
+        SealSync::Good(synced) => synced,
+        other => panic!("{other:?}"),
+    };
+    let record = rig.record(volume).unwrap();
+    let layer = SealedLayer {
+        id: record.write.id,
+        size: 10,
+        local: LocalFile {
+            file: record.write.data.clone(),
+            digest: None,
+        },
+        key: None,
+    };
+    let file = NewWrite {
+        id: Uuid::from_u128(2001),
+        data: "write2001.data".to_owned(),
+        index: "write2001.index".to_owned(),
+    };
+    supervisor.seal(synced, layer, file).await.unwrap();
+}
+
+fn rest_mark(rig: &Rig, volume: Uuid) {
+    let record = rig.record(volume).unwrap();
+    let dir = RecordDir::open(&rig.config.directory_of(volume)).unwrap();
+    dir.rest(&record.identity(), record.write.id).unwrap();
+}
+
+/// Makes the next change of the record say that it failed, though it is
+/// written, and the read after it fail. With `tell`, the held sync fails
+/// inside that change.
+fn lose(rig: &Rig, supervisor: &Supervisor, volume: Uuid, tell: bool) {
+    let inner = Arc::downgrade(&supervisor.inner);
+    let syncs = Arc::clone(&rig.sync.syncs);
+    let once = AtomicBool::new(false);
+    let hook = move || {
+        if once.swap(true, SeqCst) {
+            return Ok(());
+        }
+        let inner = inner.upgrade().unwrap();
+        if tell {
+            syncs.fail.store(true, SeqCst);
+            syncs.release.notify_one();
+            let noted = || inner.entries().get(&volume).is_some_and(|e| e.flush_failed);
+            for _ in 0..5000 {
+                if noted() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert!(noted(), "the failure was not noted inside the change");
+        }
+        inner.reads_to_a_failure.store(1, SeqCst);
+        inner.fail_next_change.store(true, SeqCst);
+        Ok(())
+    };
+    *lock(&supervisor.inner.at_change) = Some(Arc::new(hook));
+}
+
+/// A call whose change of the record is lost as [`lose`] does it: a serve
+/// again, or with `attach` a new attach.
+async fn lost_call(
+    rig: &Rig,
+    supervisor: &Supervisor,
+    spec: &VolumeSpec,
+    attach: bool,
+    tell: bool,
+) {
+    let before = rig.record(spec.id).unwrap().owner_tag;
+    let step = if attach {
+        Cut::ReplaceChecked
+    } else {
+        Cut::ServeDeviceEnded
+    };
+    let reached = stop_at(supervisor, step);
+    let (one, two) = (supervisor.clone(), spec.clone());
+    let mut call = tokio::spawn(async move {
+        if attach {
+            one.serve(two).await
+        } else {
+            one.serve_again(two).await
+        }
+    });
+    // A call that ends before its step fails the test: it never hangs it.
+    tokio::select! {
+        done = &mut call => panic!("the call ended before its step: {done:?}"),
+        () = reached.notified() => {}
+    }
+    *lock(&supervisor.inner.stop_at) = None;
+    lose(rig, supervisor, spec.id, tell);
+    supervisor.inner.go.notify_one();
+    let called = call.await.unwrap();
+    *lock(&supervisor.inner.at_change) = None;
+    supervisor.inner.reads_to_a_failure.store(0, SeqCst);
+    assert!(called.is_err(), "{called:?}");
+    assert_ne!(rig.record(spec.id).unwrap().owner_tag, before);
+}
+
+fn still_failed(rig: &Rig, supervisor: &Supervisor, volume: Uuid) {
+    assert_eq!(rig.record(volume).unwrap().phase, FAILED);
+    assert_eq!(supervisor.endpoint(volume), None);
+}
+
+async fn ends_failed(rig: &Rig, supervisor: &Supervisor, volume: Uuid) {
+    let synced = supervisor.sync_device(volume, SECOND).await;
+    assert!(
+        matches!(synced, Ok(Synced::Failed(FailReason::FlushFailed))),
+        "{synced:?}"
+    );
+    still_failed(rig, supervisor, volume);
+}
+
+#[tokio::test]
+async fn a_failure_told_while_an_attach_loses_its_read_fails_the_next_serve() {
+    let rig = Rig::new();
+    let (supervisor, spec, old) = hung(&rig).await;
+    rest_mark(&rig, spec.id);
+    let mut again = next(&rig, &spec, 3001);
+    again.write = spec.write.clone();
+    again.bind_counter += 1;
+    lost_call(&rig, &supervisor, &again, true, true).await;
+    old.await.unwrap();
+    rig.sync.syncs.fail.store(false, SeqCst);
+    let _ = supervisor.serve(again).await;
+    ends_failed(&rig, &supervisor, spec.id).await;
+}
+
+/// The record is moved by hand. A new attach with another file whose read is
+/// lost leaves the entry of the old file: a second lost read, of a serve again
+/// of the new file, must not put its tag on that entry.
+#[tokio::test]
+async fn a_lost_read_puts_its_tag_on_no_entry_of_another_serve() {
+    let rig = Rig::new();
+    let (supervisor, _) = rig.start().await;
+    let spec = rig.spec(1);
+    supervisor.serve(spec.clone()).await.unwrap();
+    seal(&rig, spec.id, 2001);
+    let mut sealed = next_unmarked(&rig, &spec, 2001);
+    sealed.write = rig.record(spec.id).unwrap().write;
+    let old = held_sync(&rig, &supervisor, spec.id).await;
+    supervisor.stop(spec.id, StopMode::Forced).await.unwrap();
+    rest_mark(&rig, spec.id);
+    let mut other = next(&rig, &sealed, 3001);
+    other.bind_counter += 1;
+    lost_call(&rig, &supervisor, &other, true, false).await;
+    let record = rig.record(spec.id).unwrap();
+    let dir = RecordDir::open(&rig.config.directory_of(spec.id)).unwrap();
+    dir.set_phase(&record.identity(), Phase::Stopping).unwrap();
+    lost_call(&rig, &supervisor, &other, false, false).await;
+    supervisor.serve(other).await.unwrap();
+    fail_the_held_sync(&rig, old).await;
+    let synced = supervisor.sync_device(spec.id, SECOND).await;
+    assert!(matches!(synced, Ok(Synced::Done)), "{synced:?}");
+    assert_eq!(rig.record(spec.id).unwrap().phase, Phase::Serving);
+    assert!(supervisor.endpoint(spec.id).is_some());
+}
+
+/// The record is moved by hand: it has the tag of the lost read, and no call
+/// has noted it when the serve again comes.
+#[tokio::test]
+async fn a_serve_again_from_a_tag_that_was_not_noted_takes_the_failure() {
+    let rig = Rig::new();
+    let (supervisor, spec, old) = hung(&rig).await;
+    lost_call(&rig, &supervisor, &spec, false, false).await;
+    let record = rig.record(spec.id).unwrap();
+    let dir = RecordDir::open(&rig.config.directory_of(spec.id)).unwrap();
+    dir.set_phase(&record.identity(), Phase::Stopping).unwrap();
+    fail_the_held_sync(&rig, old).await;
+    let _ = supervisor.serve_again(spec.clone()).await;
+    ends_failed(&rig, &supervisor, spec.id).await;
+}
+
+#[tokio::test]
+async fn a_failure_of_the_first_serve_fails_the_third_after_its_seal() {
+    let rig = Rig::new();
+    let (supervisor, spec, old) = hung(&rig).await;
+    supervisor.serve_again(spec.clone()).await.unwrap();
+    supervisor.stop(spec.id, StopMode::Forced).await.unwrap();
+    supervisor.serve_again(spec.clone()).await.unwrap();
+    seal_now(&rig, &supervisor, spec.id).await;
+    fail_the_held_sync(&rig, old).await;
+    still_failed(&rig, &supervisor, spec.id);
 }
