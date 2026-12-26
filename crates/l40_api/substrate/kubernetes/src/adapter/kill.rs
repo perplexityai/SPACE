@@ -137,7 +137,7 @@ impl KubernetesSubstrate {
                 && may_settle
                 && !pod.is_deleting()
             {
-                self.delete_launch_pod(&launch, &uid).await;
+                self.delete_launch_pod(sandbox_id, &launch, &uid).await;
             }
             return Err(kill_not_finished("the runtime is still there"));
         }
@@ -334,18 +334,38 @@ impl KubernetesSubstrate {
     }
 
     /// Best effort: the kill answers 503 either way, and its retry reads again.
-    async fn delete_launch_pod(&self, launch: &NewestLaunch, uid: &PodUid) {
-        let pods: Api<Pod> = Api::namespaced(self.k8s.client.clone(), &launch.pod_namespace);
-        match pods
-            .delete(&launch.pod_name, &pod_delete_params(uid, None))
+    ///
+    /// The pod may hold the only copy of a suspending guest's state, and its
+    /// uid does not change when a suspend takes it. So the launch is checked
+    /// again here, and its row stays locked until the apiserver has answered.
+    async fn delete_launch_pod(&self, sandbox_id: SandboxId, seen: &NewestLaunch, uid: &PodUid) {
+        let row = match self
+            .store
+            .lock_launch_for_pod_delete(sandbox_id, seen)
             .await
         {
-            Ok(_) => {}
-            Err(kube::Error::Api(response)) if matches!(response.code, 404 | 409) => {}
+            Ok(Some(row)) => row,
+            Ok(None) => return,
             Err(error) => {
-                let pod_name = launch.pod_name.as_str();
+                tracing::warn!(%sandbox_id, %error, "a kill could not check a pod before deleting it");
+                return;
+            }
+        };
+        let pod_name = seen.pod_name.as_str();
+        let pods: Api<Pod> = Api::namespaced(self.k8s.client.clone(), &seen.pod_namespace);
+        let params = pod_delete_params(uid, None);
+        let delete = pods.delete(pod_name, &params);
+        match tokio::time::timeout(self.budgets.readiness_pod_get, delete).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(kube::Error::Api(response))) if matches!(response.code, 404 | 409) => {}
+            Ok(Err(error)) => {
                 tracing::warn!(%pod_name, %error, "a kill could not delete a pod");
             }
+            Err(_) => tracing::warn!(%pod_name, "a kill's pod delete was not answered"),
+        }
+        // Nothing was written; this only releases the lock before the answer.
+        if let Err(error) = row.rollback().await {
+            tracing::warn!(%sandbox_id, %error, "a kill could not release a sandbox row");
         }
     }
 }

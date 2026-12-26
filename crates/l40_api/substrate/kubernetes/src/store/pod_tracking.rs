@@ -99,6 +99,47 @@ impl K8sStore {
             .db_context("failed to read the sandbox's newest launch")
     }
 
+    /// The sandbox's row, locked, when a kill may delete the pod of `seen`:
+    /// the newest launch still reads as it did before the apiserver was asked,
+    /// and no suspend owns its teardown or has registered an upload. A suspend
+    /// claim writes the row, so none lands while the caller holds the
+    /// transaction.
+    pub(crate) async fn lock_launch_for_pod_delete(
+        &self,
+        sandbox_id: SandboxId,
+        seen: &NewestLaunch,
+    ) -> Result<Option<Tx<'static>>, SubstrateError> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .db_context("failed to start the pod-delete check")?;
+        let Some((lifecycle, node_id, drain)) =
+            Self::lock_sandbox_for_pod_teardown_in(&mut tx, sandbox_id).await?
+        else {
+            return Ok(None);
+        };
+        if Self::suspend_or_v2_drain_owns_pod_teardown(&lifecycle, node_id.zip(drain)).is_some() {
+            return Ok(None);
+        }
+        // A node's suspend upload is registered while the row may still read
+        // `started`.
+        let upload = pplx_space_snapshot_store::upload::reconnect_upload(
+            &mut tx,
+            sandbox_id,
+            Some(seen.generation),
+        )
+        .await
+        .db_context("failed to check for a suspend upload")?;
+        if upload.is_some() {
+            return Ok(None);
+        }
+        let now = newest_launch(&mut tx, sandbox_id)
+            .await
+            .db_context("failed to re-read the sandbox's newest launch")?;
+        Ok((now.as_ref() == Some(seen)).then_some(tx))
+    }
+
     /// Records that a kill found the pod of `seen` gone: under the sandbox's
     /// lock, and only while the newest launch still reads as it did before
     /// the apiserver was asked, stamps the row `stopped`. A quarantined or

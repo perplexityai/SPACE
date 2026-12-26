@@ -1450,6 +1450,7 @@ impl super::lifecycle_controller::LifecycleController {
             // counting.
             let mut suspend_teardown = None;
             let mut effective_shape = None;
+            let mut stop_recorded = false;
             let result: Result<
                 (Option<SandboxLifecycleStatus>, serde_json::Value),
                 ControllerError,
@@ -1934,8 +1935,14 @@ impl super::lifecycle_controller::LifecycleController {
                         } else {
                             Some(self.substrate.runtime_client(typed_id, charge).await?)
                         };
-                        if let Some(mut client) = client {
-                            run_stop_or_kill(&mut client, action, typed_id).await?;
+                        match client {
+                            Some(mut client) => {
+                                run_stop_or_kill(&mut client, action, typed_id).await?;
+                            }
+                            // The substrate recorded the stop of the launch it
+                            // checked; a stamp by sandbox id could land on a
+                            // later one.
+                            None => stop_recorded = true,
                         }
                         Ok((Some(SandboxLifecycleStatus::Stopped), body))
                     }
@@ -2061,7 +2068,9 @@ impl super::lifecycle_controller::LifecycleController {
                 self.forget_live_sandbox(suspend_teardown).await;
             }
             if let Some(status) = status {
-                if let Some(stamp) = post_action_stamp(action, self.substrate.capabilities()) {
+                if !stop_recorded
+                    && let Some(stamp) = post_action_stamp(action, self.substrate.capabilities())
+                {
                     maybe_update_sandbox_lifecycle(db, id, stamp).await;
                 }
                 if status == SandboxLifecycleStatus::Started {

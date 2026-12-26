@@ -1344,3 +1344,174 @@ async fn a_kill_does_not_dial_a_restoring_or_unsettled_pod(
     assert_eq!(pod_creates(&log), 0);
     Ok(())
 }
+
+/// What another writer does to a launch after a kill has read its row.
+#[derive(Debug, Clone, Copy)]
+enum Meanwhile {
+    SuspendClaims,
+    /// A v2 drain's node suspends the sandbox while its row reads `started`.
+    NodeDrainStarts,
+    UploadRegisters,
+    RowMoves,
+}
+
+async fn meanwhile(
+    pool: &PgPool,
+    sandbox_id: SandboxId,
+    pod_uid: &str,
+    by: Meanwhile,
+) -> TestResult {
+    match by {
+        Meanwhile::SuspendClaims => {
+            let claimed = pplx_space_sandbox_store::suspend::claim(
+                pool,
+                sandbox_id,
+                pplx_space_sandbox_model::ExecutionGeneration::new(1)?,
+                &pplx_space_k8s_ids::PodUid::parse(pod_uid)?,
+                pplx_space_sandbox_model::SandboxLifecycle::Started,
+            )
+            .await?;
+            assert!(claimed, "the suspend takes the launch");
+        }
+        Meanwhile::NodeDrainStarts => {
+            let drained = sqlx::query(sql!(
+                "UPDATE nodes SET drain_engine = 'v2', drain_phase = 'draining'
+                  WHERE id = (SELECT active_node_id FROM sandboxes WHERE id = $1)"
+            ))
+            .bind(sandbox_id)
+            .execute(pool)
+            .await?;
+            assert_eq!(drained.rows_affected(), 1);
+        }
+        Meanwhile::UploadRegisters => {
+            crate::controllers::substrate::kubernetes::test_fixtures::insert_suspend_snapshot(
+                pool,
+                sandbox_id,
+                pplx_space_snapshot_model::SnapshotId::new(),
+                "s3://space-test/kill-gone?region=us-east-1",
+                uuid::Uuid::now_v7(),
+                pplx_space_snapshot_model::SnapshotState::Creating,
+                None,
+            )
+            .await?;
+        }
+        Meanwhile::RowMoves => {
+            pplx_space_sandbox_test_fixtures::matrix::stored_lifecycle(
+                pool, sandbox_id, "stopping",
+            )
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+/// The pod may hold the only copy of the guest's state, and its uid does not
+/// change when a suspend takes it.
+#[rstest::rstest]
+#[case::suspend_claims(Meanwhile::SuspendClaims)]
+#[case::node_drain_starts(Meanwhile::NodeDrainStarts)]
+#[case::upload_registers(Meanwhile::UploadRegisters)]
+#[case::row_moves(Meanwhile::RowMoves)]
+#[tokio::test(flavor = "current_thread")]
+async fn a_launch_taken_during_a_kill_keeps_its_pod(#[case] by: Meanwhile) -> TestResult {
+    let db = pg_test_db_with_max_connections(4).await?;
+    let pool = &db.pool;
+    let (sandbox_id, pod) = launched(pool, RouteIdentity::Published).await?;
+    let uid = pod.metadata.uid.clone().ok_or("a uid")?;
+    let (seen, reads) = (pool.clone(), Arc::new(AtomicUsize::new(0)));
+    let (client, log) = scripted_kube_client_async(move |request: KubeRequest| {
+        let (pool, pod, uid) = (seen.clone(), pod.clone(), uid.clone());
+        let reads = Arc::clone(&reads);
+        async move {
+            if request.method != axum::http::Method::GET {
+                return kube_status(StatusCode::OK, "Success");
+            }
+            // The first read is the worker lookup's; the second is the kill's
+            // own, made after it has read the row.
+            if reads.fetch_add(1, Ordering::SeqCst) == 1 {
+                meanwhile(&pool, sandbox_id, &uid, by)
+                    .await
+                    .expect("the other writer");
+            }
+            pod_reply(&pod)
+        }
+    });
+
+    let error = substrate_kill(&over(pool, client), sandbox_id)
+        .await?
+        .expect_err("the pod was there");
+
+    // The kill got as far as its decision about the pod.
+    assert!(error.to_string().contains("still there"), "{error}");
+    assert!(deletes(&log).is_empty(), "{:?}", deletes(&log));
+    Ok(())
+}
+
+/// Whether another transaction could write the sandbox's row right now.
+async fn row_is_free(pool: &PgPool, sandbox_id: SandboxId) -> bool {
+    sqlx::query(sql!(
+        "SELECT id FROM sandboxes WHERE id = $1 FOR UPDATE NOWAIT"
+    ))
+    .bind(sandbox_id)
+    .execute(pool)
+    .await
+    .is_ok()
+}
+
+/// A suspend claim writes the row, so it cannot land between the check and the
+/// delete. A delete that is never answered still lets go of the row and the
+/// caller.
+#[tokio::test(flavor = "current_thread")]
+async fn a_kill_holds_the_row_while_it_deletes() -> TestResult {
+    let db = pg_test_db_with_max_connections(4).await?;
+    let pool = &db.pool;
+    let (sandbox_id, pod) = launched(pool, RouteIdentity::Published).await?;
+    let free: Arc<std::sync::Mutex<Vec<bool>>> = Default::default();
+    let (seen, asked) = (pool.clone(), Arc::clone(&free));
+    let (client, log) = scripted_kube_client_async(move |request: KubeRequest| {
+        let (pool, pod, asked) = (seen.clone(), pod.clone(), Arc::clone(&asked));
+        async move {
+            if request.method != axum::http::Method::DELETE {
+                return pod_reply(&pod);
+            }
+            let free = row_is_free(&pool, sandbox_id).await;
+            asked.lock().expect("mutex poisoned").push(free);
+            KubeReply::Hang
+        }
+    });
+
+    let error = kill(&over(pool, client), pool, sandbox_id)
+        .await?
+        .expect_err("the pod was there");
+
+    assert_eq!(error.status(), StatusCode::SERVICE_UNAVAILABLE, "{error}");
+    assert_eq!(deletes(&log).len(), 1);
+    assert_eq!(*free.lock().expect("mutex poisoned"), [false]);
+    assert!(row_is_free(pool, sandbox_id).await);
+    Ok(())
+}
+
+/// The substrate records the stop of the launch it checked. A later launch,
+/// here one that lands as that record commits, is not stamped over.
+#[tokio::test(flavor = "current_thread")]
+async fn a_launch_after_a_gone_one_is_not_stamped_stopped() -> TestResult {
+    let db = pg_test_db_with_max_connections(4).await?;
+    let pool = &db.pool;
+    let (sandbox_id, _) = launched(pool, RouteIdentity::Published).await?;
+    sqlx::raw_sql(sql!(
+        "CREATE FUNCTION launch_again() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN UPDATE sandboxes SET lifecycle = 'starting' WHERE id = NEW.id; RETURN NULL; END $$;
+         CREATE CONSTRAINT TRIGGER launch_again AFTER UPDATE ON sandboxes
+         DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
+         WHEN (OLD.lifecycle = 'started' AND NEW.lifecycle = 'stopped')
+         EXECUTE FUNCTION launch_again()"
+    ))
+    .execute(pool)
+    .await?;
+    let (client, _) = pod_store_apiserver(&[])?;
+
+    kill(&over(pool, client), pool, sandbox_id).await??;
+
+    assert_eq!(lifecycle(pool, sandbox_id).await?, "starting");
+    Ok(())
+}
