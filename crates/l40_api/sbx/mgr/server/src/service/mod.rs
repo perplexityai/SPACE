@@ -1136,10 +1136,7 @@ impl SandboxManagerService {
         refused: &str,
         way_out: fn(&str, &crate::db::SandboxRow) -> &'static str,
     ) -> Result<Option<pplx_space_execution_spec::EmptyDiskSlots>, Status> {
-        if self
-            .config
-            .no_empty_disk_slots(sandbox.launched_empty_disk_slots)
-        {
+        if self.no_slots_to_count(sandbox) {
             return Ok(None);
         }
         let id = &sandbox.id;
@@ -1162,16 +1159,37 @@ impl SandboxManagerService {
         })
     }
 
+    /// Asked before the database is locked: where there is no slot to count, a
+    /// capture's check takes no lock.
+    fn no_slots_to_count(&self, sandbox: &crate::db::SandboxRow) -> bool {
+        self.config
+            .no_empty_disk_slots(sandbox.launched_empty_disk_slots)
+    }
+
     fn refuse_donor_clone_without_slot_count(
         &self,
         donor: &crate::db::SandboxRow,
     ) -> Result<Option<pplx_space_execution_spec::EmptyDiskSlots>, Status> {
+        if self.no_slots_to_count(donor) {
+            return Ok(None);
+        }
         self.refuse_capture_without_slot_count(
             &*self.db_conn()?,
             donor,
             "clone refused: cannot read the recorded empty disk slots of pool donor",
             |_, _| "delete the pool sandbox",
         )
+    }
+
+    /// The second look of a template's base snapshot.
+    fn base_snapshot_slot_count(
+        &self,
+        sandbox: &crate::db::SandboxRow,
+    ) -> Result<Option<pplx_space_execution_spec::EmptyDiskSlots>, Status> {
+        if self.no_slots_to_count(sandbox) {
+            return Ok(None);
+        }
+        self.refuse_base_snapshot_without_slot_count(&*self.db_conn()?, sandbox)
     }
 
     fn refuse_base_snapshot_without_slot_count(
@@ -1211,6 +1229,9 @@ impl SandboxManagerService {
         &self,
         sandbox: &crate::db::SandboxRow,
     ) -> Result<Option<pplx_space_execution_spec::EmptyDiskSlots>, Status> {
+        if self.no_slots_to_count(sandbox) {
+            return Ok(None);
+        }
         self.refuse_capture_without_slot_count(
             &*self.db_conn()?,
             sandbox,

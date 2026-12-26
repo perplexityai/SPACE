@@ -395,3 +395,30 @@ async fn at_no_slots_a_cold_start_reads_the_record_only_with_a_kept_disk(
     assert_eq!(booted_slots(&fixture, &error), 0);
     shut_down(fixture).await;
 }
+
+/// Where there is no slot to count, a capture's check takes no database lock.
+#[tokio::test]
+async fn at_no_slots_and_no_count_a_capture_check_does_not_wait_for_the_database() {
+    let fixture = fixture(EmptyDiskSlots::default());
+    let service = &fixture.service;
+    let row = crate::db::get_sandbox(&service.db.lock().unwrap(), &fixture.id)
+        .unwrap()
+        .unwrap();
+    let held = service.db.lock().unwrap();
+    let (answer, answers) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        let row = &row;
+        scope.spawn(move || {
+            answer.send(service.refuse_donor_clone_without_slot_count(row).unwrap())?;
+            answer.send(service.suspend_slot_count(row).unwrap())?;
+            answer.send(service.base_snapshot_slot_count(row).unwrap())
+        });
+        let got: Vec<_> = (0..3)
+            .map_while(|_| answers.recv_timeout(Duration::from_secs(5)).ok())
+            .collect();
+        // Released before the assertion, so that a check that waits can end.
+        drop(held);
+        assert_eq!(got, [None, None, None]);
+    });
+    shut_down(fixture).await;
+}
