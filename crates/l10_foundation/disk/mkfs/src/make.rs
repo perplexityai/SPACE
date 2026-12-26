@@ -163,7 +163,7 @@ pub(crate) fn make_and_read_back(
     run(Tool::E2fsck, &wanted.e2fsck, &check, device, deadline, kill)?;
     serve.confirm(Asked::BeforeMade)?;
     // The limit is for the whole call: a late answer makes nothing "made".
-    if Instant::now() >= deadline {
+    if child::now() >= deadline {
         return Err(MkfsError::TimedOut(Tool::E2fsck));
     }
     Ok(made)

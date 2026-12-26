@@ -67,7 +67,7 @@ pub(crate) fn run(
     deadline: Instant,
     kill: Kill,
 ) -> io::Result<Ended> {
-    if Instant::now() >= deadline {
+    if now() >= deadline {
         return Ok(Ended::TimedOut);
     }
     let (output, input) = io::pipe()?;
@@ -98,7 +98,7 @@ pub(crate) fn run(
             });
         }
         // A tool that cannot be asked about is stopped like a late one.
-        if waited.is_err() || Instant::now() >= deadline {
+        if waited.is_err() || now() >= deadline {
             if let Err(error) = kill(&mut child.0) {
                 tracing::warn!(%error, "could not kill a file system tool");
             }
@@ -106,6 +106,19 @@ pub(crate) fn run(
             return waited.map(|_| Ended::TimedOut);
         }
         thread::sleep(EXIT_POLL);
+    }
+}
+
+/// The clock of every deadline check. A test moves it on for its own thread,
+/// so that it does not have to wait.
+pub(crate) fn now() -> Instant {
+    #[cfg(test)]
+    {
+        Instant::now() + tests::ahead()
+    }
+    #[cfg(not(test))]
+    {
+        Instant::now()
     }
 }
 

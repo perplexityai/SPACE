@@ -12,7 +12,7 @@ use tempfile::TempDir;
 use super::*;
 use crate::{
     Asked, NewWriteFile, ReadBack, Served, Tool, bounded,
-    child::tests::{sleeper, stand_in, state, tool, wait_for},
+    child::tests::{move_clock_to, sleeper, stand_in, state, tool, wait_for},
     superblock,
 };
 
@@ -106,7 +106,7 @@ fn make_with_last_answer(after_deadline: bool) -> Result<Made, MkfsError> {
     let image = image(SIZE);
     let file = new_write_file(&image, SIZE);
     let deadline = Instant::now() + Duration::from_secs(5);
-    let wake = if after_deadline {
+    let answered_at = if after_deadline {
         deadline + Duration::from_millis(10)
     } else {
         deadline - Duration::from_secs(2)
@@ -117,7 +117,7 @@ fn make_with_last_answer(after_deadline: bool) -> Result<Made, MkfsError> {
         ask: &mut || {
             asked += 1;
             if asked == 2 {
-                thread::sleep(wake.saturating_duration_since(Instant::now()));
+                move_clock_to(answered_at);
             }
             Some(SERVED)
         },
