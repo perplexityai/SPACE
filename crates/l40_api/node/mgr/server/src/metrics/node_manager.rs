@@ -364,6 +364,13 @@ pub fn btrfs_receive_stream_salvaged() {
     counter("node_mgr.btrfs_receive.stream_salvaged", 1, &[]);
 }
 
+/// `node_mgr.snapshot_removal.mount_refused`: a snapshot or staging folder was
+/// kept because a mount is in it. No tags; the matching error log names the
+/// sandbox and the folder.
+pub fn snapshot_removal_mount_refused() {
+    counter("node_mgr.snapshot_removal.mount_refused", 1, &[]);
+}
+
 /// `node_mgr.btrfs_receive.failed`: a restore's `btrfs receive` failed for a
 /// reason other than cancellation, after node-manager tried to salvage a send
 /// restarted mid-pipe from the staged stream. No lease or sandbox tag; the

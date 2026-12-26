@@ -50,7 +50,23 @@ pub(crate) fn run_in_private_mounts(test: &str, body: fn()) {
     eprintln!("{test}: {RAN}");
 }
 
-pub(crate) fn bind(source: &Path, target: &Path) {
+/// A bind mount, unmounted on drop, also on a panic. Declare it after the
+/// tree: a temporary directory with a mount in it cannot be removed.
+pub(crate) struct Bound(PathBuf);
+
+impl Drop for Bound {
+    fn drop(&mut self) {
+        let status = Command::new("umount").arg(&self.0).status();
+        let unmounted = status.as_ref().is_ok_and(|status| status.success());
+        // A second panic would abort and hide the first.
+        if !std::thread::panicking() {
+            assert!(unmounted, "umount {}: {status:?}", self.0.display());
+        }
+    }
+}
+
+#[must_use = "the mount goes away when this is dropped"]
+pub(crate) fn bind(source: &Path, target: &Path) -> Bound {
     let status = Command::new("mount")
         .arg("--bind")
         .arg(source)
@@ -58,6 +74,7 @@ pub(crate) fn bind(source: &Path, target: &Path) {
         .status()
         .unwrap();
     assert!(status.success(), "mount --bind: {status}");
+    Bound(target.to_owned())
 }
 
 /// Puts a directory and a file in `top`, with a mount source outside it for
@@ -109,7 +126,7 @@ fn remove_at_keeps(which: usize, path: &str) {
     let top = temp.path().join("top");
     let [directory, file] = mount_points(temp.path(), &top);
     let (source, target) = if which == 0 { directory } else { file };
-    bind(&source, &target);
+    let _bound = bind(&source, &target);
     let parent = File::open(temp.path()).unwrap();
     let result = remove_at(&parent, "top".as_ref());
     assert_kept_and_mounted(&source, &target);
@@ -137,7 +154,7 @@ fn remove_at_keeps_a_mount_on_the_top() {
         let [(volume, _), _] = mount_points(temp.path(), &temp.path().join("other"));
         let top = temp.path().join("top");
         std::fs::create_dir(&top).unwrap();
-        bind(&volume, &top);
+        let _bound = bind(&volume, &top);
         let parent = File::open(temp.path()).unwrap();
         let result = remove_at(&parent, "top".as_ref());
         assert_kept_and_mounted(&volume, &top);
@@ -149,7 +166,7 @@ fn dispose_keeps(which: usize, path: &str) {
     let prepared = Prepared::new();
     let [directory, file] = mount_points(&prepared.root, &prepared.root.join("cache/target"));
     let (source, target) = if which == 0 { directory } else { file };
-    bind(&source, &target);
+    let _bound = bind(&source, &target);
     let result = dispose(
         &prepared.root.join("cache"),
         &prepared.root.join("run"),
@@ -181,7 +198,7 @@ fn a_walk_for_subvolumes_does_not_enter_a_mount() {
         let temp = tempfile::tempdir().unwrap();
         let top = temp.path().join("top");
         let [(source, target), _] = mount_points(temp.path(), &top);
-        bind(&source, &target);
+        let _bound = bind(&source, &target);
         let mut budget = Budget {
             remaining: 100,
             deadline: Instant::now() + Duration::from_secs(60),
@@ -198,7 +215,7 @@ fn a_pinned_mount_is_not_deleted_as_a_subvolume() {
         let temp = tempfile::tempdir().unwrap();
         let top = temp.path().join("top");
         let [(source, target), _] = mount_points(temp.path(), &top);
-        bind(&source, &target);
+        let _bound = bind(&source, &target);
         let pinned = File::open(&target).unwrap();
         let path = target.canonicalize().unwrap();
         assert_mounted(
@@ -221,7 +238,7 @@ fn links_and_a_fifo_are_removed_without_being_followed() {
             std::fs::create_dir(&source).unwrap();
             std::fs::create_dir(&elsewhere).unwrap();
             std::fs::write(source.join("data"), b"bytes on another mount").unwrap();
-            bind(&source, &elsewhere);
+            let _bound = bind(&source, &elsewhere);
             let top = root.join("top");
             std::fs::create_dir(&top).unwrap();
             std::os::unix::fs::symlink(elsewhere.join("data"), top.join("far")).unwrap();
@@ -270,7 +287,7 @@ fn a_subvolume_with_a_mount_below_is_not_deleted() {
         std::fs::create_dir(&source).unwrap();
         std::fs::write(source.join("data"), "data").unwrap();
         std::fs::create_dir_all(&below).unwrap();
-        bind(&source, &below);
+        let _bound = bind(&source, &below);
         SUBVOLUMES.set(Some(Box::new(|_| panic!("offered to the delete"))));
         let result = destroy_pinned_subvolume(&File::open(temp.path().join("top")).unwrap());
         SUBVOLUMES.set(None);

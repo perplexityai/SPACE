@@ -225,6 +225,8 @@ mod unlink_mount {
     use std::path::{Path, PathBuf};
     use std::process::Command;
 
+    use crate::clone_cleanup::tests::mounts::bind;
+
     const CHILD: &str = "UNLINK_MOUNT_TEST_CHILD";
 
     /// Runs `body` alone in a child with its own user and mount namespace.
@@ -260,18 +262,6 @@ mod unlink_mount {
         println!("{test}: ran with real mounts");
     }
 
-    fn run(command: &str, args: &[&Path]) -> bool {
-        Command::new(command).args(args).status().unwrap().success()
-    }
-    fn bind(source: &Path, target: &Path) {
-        assert!(
-            run("mount", &[Path::new("--bind"), source, target]),
-            "mount --bind {target:?}"
-        );
-    }
-    fn umount(target: &Path) {
-        assert!(run("umount", &[target]), "umount {target:?}");
-    }
     fn mounted(target: &Path) -> bool {
         let info = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
         info.lines()
@@ -332,13 +322,13 @@ mod unlink_mount {
                     } else {
                         file(tree.join("m"), "under");
                     }
-                    bind(&tree, &alias);
+                    let _alias = bind(&tree, &alias);
                     let target = alias.join("m");
-                    if leaf == "folder" {
-                        bind(&volume, &target);
+                    let mounted_on_target = if leaf == "folder" {
+                        bind(&volume, &target)
                     } else {
-                        bind(&volume.join("top"), &target);
-                    }
+                        bind(&volume.join("top"), &target)
+                    };
                     let result = super::super::remove(&tree);
                     say(&format!("{leaf} mounted by another path"), &result);
                     assert_volume(&volume);
@@ -352,7 +342,7 @@ mod unlink_mount {
                         "{}",
                         error.message()
                     );
-                    umount(&target);
+                    drop(mounted_on_target);
                     assert!(super::super::remove(&tree).unwrap() && !tree.exists());
                 }
             },

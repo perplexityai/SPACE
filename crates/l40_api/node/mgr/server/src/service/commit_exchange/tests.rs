@@ -1334,7 +1334,7 @@ fn remove_beside_a_mount_without_a_table(entry: &str) {
     std::fs::write(volume.join("inner/data"), "data").unwrap();
     let snapshot = root.join("snapshot");
     std::fs::create_dir_all(snapshot.join("below")).unwrap();
-    bind(&volume, &snapshot.join("below"));
+    let _bound = bind(&volume, &snapshot.join("below"));
     let checked = refuse_if_booted_from(Some((1, 2)), &snapshot)
         .unwrap()
         .unwrap();
@@ -1419,7 +1419,7 @@ fn remove_with_a_mount(mounted: &str, entry: &str, table: bool) -> (Result<bool,
     std::fs::create_dir_all(&snapshot).unwrap();
     std::fs::write(snapshot.join("file"), "x").unwrap();
     std::fs::create_dir_all(root.join(mounted)).unwrap();
-    bind(&volume, &root.join(mounted));
+    let _bound = bind(&volume, &root.join(mounted));
     let checked = refuse_if_booted_from(Some((1, 2)), &snapshot)
         .unwrap()
         .unwrap();
