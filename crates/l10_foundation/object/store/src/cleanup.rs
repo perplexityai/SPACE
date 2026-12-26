@@ -24,9 +24,7 @@ use aws_smithy_types::error::metadata::ProvideErrorMetadata;
 use pplx_space_s3_http_client::{DEFAULT_POOL_IDLE_TIMEOUT, s3_http_client_without_proxy};
 use tracing::warn;
 
-use crate::{
-    ObjectCredentials, ObjectTarget, S3ObjectStore, S3Operation, classify_s3_sdk_error,
-};
+use crate::{ObjectCredentials, ObjectTarget, S3ObjectStore, S3Operation, classify_s3_sdk_error};
 
 #[derive(Debug, thiserror::Error)]
 #[error("S3 {operation} failed: {message}")]
