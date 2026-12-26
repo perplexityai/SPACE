@@ -234,13 +234,22 @@ impl World {
     }
 
     pub(crate) fn start_with_acts_on(self: &Arc<Self>, acts: Option<Handle>) -> Process {
+        self.start_with_places(NonZeroUsize::MIN, acts)
+    }
+
+    /// With `places` builds at the helper gate at a time.
+    pub(crate) fn start_with_places(
+        self: &Arc<Self>,
+        places: NonZeroUsize,
+        acts: Option<Handle>,
+    ) -> Process {
         let driver = Arc::new(Driver::new(
             Arc::clone(self),
             Arc::clone(self),
             Arc::clone(self),
             Arc::clone(self),
             self.clone(),
-            HelperGate::new(NonZeroUsize::MIN),
+            HelperGate::new(places),
             Config::default(),
         ));
         *driver.acts_on.lock().unwrap() = acts;

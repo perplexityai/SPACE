@@ -1176,6 +1176,36 @@ async fn nothing_starts_for_a_volume_until_its_stopped_act_has_ended() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_next_serving_does_not_build_while_the_stopped_build_goes_on() {
+    let acts = ActsRuntime::new();
+    let world = World::new();
+    let one = volume(1);
+    world.serve(one, 70);
+    world.set(one, Call::Build, Mode::Hang);
+    // A second place at the gate, so that the gate does not hide a second build.
+    let places = NonZeroUsize::new(2).unwrap();
+    let process = world.start_with_places(places, Some(acts.handle()));
+    pass(SECOND).await;
+    acts.turn();
+    assert_eq!(world.times(one, Call::Build).len(), 1);
+
+    world.serve_again_in_place(one);
+    pass(5 * MINUTE).await;
+    // The stopped build has not let go of the temporary file yet.
+    assert!(world.dropped(one, Call::Build).is_empty());
+    assert_eq!(world.job(one).1, 1);
+
+    for _ in 0..2 {
+        acts.turn();
+        pass(SECOND).await;
+    }
+    acts.turn();
+    assert_eq!(world.dropped(one, Call::Build).len(), 1);
+    assert_eq!(world.times(one, Call::Build).len(), 2);
+    process.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_second_call_of_run_waits_for_the_acts_of_the_first() {
     let acts = ActsRuntime::new();
     let world = World::new();
