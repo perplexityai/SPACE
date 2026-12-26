@@ -93,8 +93,7 @@ fn posts_no_success_completion<S: AsyncIoRingSQE>(entry: &S) -> bool {
     flags & io_uring::squeue::Flags::SKIP_SUCCESS.bits() != 0
 }
 
-const TRACKED_MESSAGE_REFUSED: &str =
-    "a message with a user_data of 1 << 32 or more is refused: it would end a request of its target";
+const TRACKED_MESSAGE_REFUSED: &str = "a message with a user_data of 1 << 32 or more is refused: it would end a request of its target";
 
 /// Whether `entry` is a message to a ring that posts there a completion in the
 /// form of a `user_data` of [send](AsyncIoRing::send). The target would take
