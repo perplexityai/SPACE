@@ -354,53 +354,97 @@ async fn validation_and_create_reject_driver_overrides_without_mutating_space() 
     assert!(space.mutations().is_empty());
 }
 
+fn with_image(id: &str, image: &str) -> DriverSandbox {
+    let mut sandbox = gateway_sandbox(id, &[]);
+    let spec = sandbox.spec.as_mut().unwrap();
+    spec.template.as_mut().unwrap().image = image.to_owned();
+    sandbox
+}
+
 #[tokio::test]
-async fn create_accepts_only_the_configured_template_explicit_or_default() {
+async fn create_runs_only_the_pin_and_records_substitutions() {
+    const DIGEST: &str =
+        "seed@sha256:1111111111111111111111111111111111111111111111111111111111111111";
+    for enabled in [false, true] {
+        let space = FakeSpace::new();
+        let mut cfg = config();
+        cfg.default_image = "seed:pinned".into();
+        if enabled {
+            cfg.admit_default_image_revisions = true;
+        }
+        let driver = SpaceComputeDriver::new(cfg, space.api(), CancellationToken::new());
+        let mut missing = gateway_sandbox("missing", &[]);
+        missing.spec.as_mut().unwrap().template = None;
+        create(&driver, missing).await.unwrap();
+        create(&driver, with_image("blank", "  ")).await.unwrap();
+        create(&driver, with_image("exact", "seed:pinned"))
+            .await
+            .unwrap();
+
+        for (id, image) in [("tag", "seed:other"), ("digest", DIGEST)] {
+            let sandbox = with_image(id, image);
+            let validation = driver
+                .validate_sandbox_create(Request::new(ValidateSandboxCreateRequest {
+                    sandbox: Some(sandbox.clone()),
+                }))
+                .await;
+            let result = create(&driver, sandbox).await;
+            if enabled {
+                validation.unwrap();
+                result.unwrap();
+            } else {
+                for error in [validation.unwrap_err(), result.unwrap_err()] {
+                    assert_eq!(error.code(), tonic::Code::InvalidArgument);
+                    assert_eq!(
+                        error.message(),
+                        "only the configured SPACE template is available"
+                    );
+                }
+            }
+        }
+
+        let requests = space.create_requests();
+        let mut expected = vec![None, None, None];
+        if enabled {
+            expected.extend([Some("seed:other"), Some(DIGEST)]);
+        }
+        assert_eq!(requests.len(), expected.len());
+        for (request, original) in requests.iter().zip(expected) {
+            assert_eq!(request.template.to_string(), "seed:pinned");
+            let binding = Binding::from_metadata(&request.metadata).unwrap().unwrap();
+            assert_eq!(binding.template, request.template);
+            assert_eq!(
+                binding
+                    .requested_template
+                    .as_ref()
+                    .map(ToString::to_string)
+                    .as_deref(),
+                original
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn revision_opt_in_still_rejects_other_names_and_malformed_images() {
     let space = FakeSpace::new();
-    let driver = driver(&space);
-    let mut with_image = gateway_sandbox("sb-2", &[]);
-    with_image
-        .spec
-        .as_mut()
-        .unwrap()
-        .template
-        .as_mut()
-        .unwrap()
-        .image = "seed:latest".to_owned();
-    let mut private = gateway_sandbox("sb-4", &[]);
-    private
-        .spec
-        .as_mut()
-        .unwrap()
-        .template
-        .as_mut()
-        .unwrap()
-        .image = "python:3".to_owned();
-    assert_eq!(
-        create(&driver, private).await.unwrap_err().code(),
-        tonic::Code::InvalidArgument
-    );
-    let mut bad_image = gateway_sandbox("sb-3", &[]);
-    bad_image
-        .spec
-        .as_mut()
-        .unwrap()
-        .template
-        .as_mut()
-        .unwrap()
-        .image = "ghcr.io/example/sandbox:latest".to_owned();
-
-    create(&driver, gateway_sandbox("sb-1", &[])).await.unwrap();
-    create(&driver, with_image).await.unwrap();
-    let rejected = create(&driver, bad_image).await.unwrap_err();
-
-    let templates: Vec<_> = space
-        .create_requests()
-        .iter()
-        .map(|request| request.template.to_string())
-        .collect();
-    assert_eq!(templates, ["seed:latest", "seed:latest"]);
-    assert_eq!(rejected.code(), tonic::Code::InvalidArgument, "{rejected}");
+    let mut cfg = config();
+    cfg.admit_default_image_revisions = true;
+    let driver = SpaceComputeDriver::new(cfg, space.api(), CancellationToken::new());
+    for image in [
+        "python:3",
+        "seed-extra:latest",
+        "ghcr.io/example/sandbox:latest",
+        ":latest",
+        "@sha256:111111111111",
+        "seed:",
+        "seed@invalid",
+        "seed:other@sha256:111111111111",
+    ] {
+        let error = create(&driver, with_image("bad", image)).await.unwrap_err();
+        assert_eq!(error.code(), tonic::Code::InvalidArgument, "{image}");
+    }
+    assert!(space.mutations().is_empty());
 }
 
 // The Gateway hands these three codes to its caller unchanged; any other

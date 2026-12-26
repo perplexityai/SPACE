@@ -130,6 +130,9 @@ pub struct DriverConfig {
     pub space_api_endpoint: SpaceApiEndpoint,
     /// Default SPACE sandbox template advertised in `GetCapabilities`.
     pub default_image: String,
+    /// Opt in to substituting the operator's pin for other revisions of
+    /// the same template. This never allows a different template to run.
+    pub admit_default_image_revisions: bool,
     /// Whether the OpenShell Gateway manages sandbox stop/start across restarts.
     ///
     /// Advertising `true` makes the Gateway call `StopSandbox` on graceful
@@ -155,6 +158,7 @@ impl DriverConfig {
             socket_path,
             space_api_endpoint,
             default_image: DEFAULT_SANDBOX_IMAGE.to_owned(),
+            admit_default_image_revisions: false,
             gateway_manages_lifecycle: false,
             gateway_endpoint: None,
             session_store: None,

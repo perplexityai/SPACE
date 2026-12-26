@@ -45,6 +45,26 @@ fn session_recovery_is_opt_in_and_requires_a_gateway() {
 }
 
 #[test]
+fn revision_admission_is_opt_in_and_keeps_advertising_the_pin() {
+    let default = driver_config(parse(ENDPOINT, &[]).unwrap()).unwrap();
+    assert!(!default.admit_default_image_revisions);
+    let cli = parse(
+        ENDPOINT,
+        &[
+            "--default-image=seed:pinned",
+            "--admit-default-image-revisions",
+        ],
+    )
+    .unwrap();
+    let enabled = driver_config(cli).unwrap();
+    assert!(enabled.admit_default_image_revisions);
+    assert_eq!(
+        build_capabilities_response(&enabled).default_image,
+        "seed:pinned"
+    );
+}
+
+#[test]
 fn lifecycle_management_is_not_advertised_by_default() {
     assert!(!advertised_lifecycle(&[]));
 }
