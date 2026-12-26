@@ -242,9 +242,11 @@ pub enum MkfsError {
     /// A trial run did not end in time and was killed.
     #[error("the trial run of {0:?} did not end in time; the device was not touched")]
     TrialTimedOut(Tool),
-    /// Not known whether the file system was made: treat it as not made. No
-    /// tool is left running.
-    #[error("{0:?} did not end in time and was killed")]
+    /// The time limit passed: a tool was killed or not started, or the last
+    /// answer of the serve came too late, which is told as `E2fsck`, the last
+    /// tool. Not known whether the file system was made: treat it as not made.
+    /// No tool is left running.
+    #[error("the time limit passed at the {0:?} step")]
     TimedOut(Tool),
     /// Not known whether the file system was made, and work goes on.
     #[error("the time limit passed and the work is still running")]
@@ -279,8 +281,9 @@ fn io(step: &'static str) -> impl FnOnce(std::io::Error) -> MkfsError {
 /// kernel ends this process with `SIGXFSZ`.
 ///
 /// The kernel kills a tool if this process dies, but killed is not gone: a tool
-/// stuck in the kernel can outlive this process. After a restart the caller
-/// takes the exclusive claim on the device first.
+/// stuck in the kernel can outlive this process. An exclusive open of the device
+/// does not prove that an earlier attempt is over: after a restart the caller
+/// must prove that it is, or fence it off.
 pub fn make_file_system(
     file: NewWriteFile,
     wanted: Wanted,

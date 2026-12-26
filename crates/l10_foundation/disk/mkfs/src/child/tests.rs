@@ -1,4 +1,5 @@
 use std::{
+    cell::RefCell,
     env, fs,
     os::unix::process::ExitStatusExt as _,
     path::{Path, PathBuf},
@@ -64,6 +65,19 @@ pub(crate) fn state(pid_file: &Path) -> Option<char> {
     let pid = fs::read_to_string(pid_file).unwrap();
     let stat = fs::read_to_string(format!("/proc/{}/stat", pid.trim())).ok()?;
     stat.rsplit_once(") ")?.1.chars().next()
+}
+
+type AtTheLook = Box<dyn FnOnce(u32)>;
+
+thread_local! {
+    static AT_THE_LOOK: RefCell<Option<AtTheLook>> = const { RefCell::new(None) };
+}
+
+/// Runs what a test set for the next look of its own thread at a tool.
+pub(super) fn at_the_look(pid: u32) {
+    if let Some(hook) = AT_THE_LOOK.take() {
+        hook(pid);
+    }
 }
 
 fn device() -> fs::File {
@@ -139,6 +153,47 @@ fn a_tool_that_writes_more_than_the_pipe_holds_does_not_block() {
         panic!("{ended:?}");
     };
     assert_eq!((status.code(), status.signal()), (Some(0), None));
+}
+
+#[test]
+fn what_a_tool_wrote_just_before_it_was_seen_to_end_is_kept() {
+    let dir = TempDir::new().unwrap();
+    let go = dir.path().join("go");
+    let program = stand_in(
+        dir.path(),
+        "late",
+        &format!(
+            "PATH=/usr/bin:/bin\nn=0\n\
+             while [ ! -e '{}' ] && [ $n -lt 6000 ]; do sleep 0.01; n=$((n+1)); done\n\
+             echo last words\nexit 3",
+            go.display()
+        ),
+    );
+    // The tool writes and ends between what the thread did last and its look.
+    AT_THE_LOOK.set(Some(Box::new(move |pid| {
+        fs::write(go, "").unwrap();
+        let stat = format!("/proc/{pid}/stat");
+        wait_for("the tool to end", || {
+            let stat = fs::read_to_string(&stat).unwrap();
+            stat.rsplit_once(") ").unwrap().1.starts_with('Z')
+        });
+    })));
+
+    let ended = run(
+        &program,
+        &[],
+        &device(),
+        Instant::now() + Duration::from_secs(60),
+        Child::kill,
+    )
+    .unwrap();
+
+    assert!(AT_THE_LOOK.take().is_none(), "the hook did not run");
+    let Ended::Exited { status, output } = ended else {
+        panic!("{ended:?}");
+    };
+    assert_eq!(status.code(), Some(3));
+    assert_eq!(output, "last words");
 }
 
 #[test]

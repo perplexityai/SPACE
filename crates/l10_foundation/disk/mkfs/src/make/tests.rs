@@ -3,6 +3,7 @@ use std::{
     os::unix::fs::FileExt,
     path::{Path, PathBuf},
     process::{Child, Command},
+    thread,
     time::Duration,
 };
 
@@ -97,6 +98,49 @@ fn make(image: &Image, size: u64, wanted: &Wanted, limit: Duration) -> Result<Ma
         Instant::now() + limit,
         Child::kill,
     )
+}
+
+/// Makes with a serve whose last answer comes `after` the deadline, or that
+/// before it.
+fn make_with_last_answer(after_deadline: bool) -> Result<Made, MkfsError> {
+    let image = image(SIZE);
+    let file = new_write_file(&image, SIZE);
+    let deadline = Instant::now() + Duration::from_millis(1500);
+    let wake = if after_deadline {
+        deadline + Duration::from_millis(10)
+    } else {
+        deadline - Duration::from_millis(100)
+    };
+    let mut asked = 0;
+    let serve = Serve {
+        file: &file,
+        ask: &mut || {
+            asked += 1;
+            if asked == 2 {
+                thread::sleep(wake.saturating_duration_since(Instant::now()));
+            }
+            Some(SERVED)
+        },
+        number_at: &mut number_asked_for,
+    };
+    make_and_read_back(&image.file, serve, &wanted(), deadline, Child::kill)
+}
+
+#[test]
+fn a_last_answer_after_the_limit_is_not_made() {
+    let result = make_with_last_answer(true);
+
+    assert!(
+        matches!(result, Err(MkfsError::TimedOut(Tool::E2fsck))),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn a_last_answer_just_inside_the_limit_is_made() {
+    let result = make_with_last_answer(false);
+
+    assert!(result.is_ok(), "{result:?}");
 }
 
 fn changed_answers() -> [Option<Served>; 5] {
@@ -262,33 +306,50 @@ fn a_failed_tool_is_its_own_error() {
 
 #[test]
 fn each_tool_is_killed_at_the_time_limit() {
-    for tool in [Tool::Mke2fs, Tool::E2fsck] {
-        let image = image(SIZE);
-        let (program, pid) = sleeper(image.dir.path(), 30);
-        let mut wanted = wanted();
-        match tool {
-            Tool::Mke2fs => wanted.mke2fs = program,
-            Tool::E2fsck => wanted.e2fsck = program,
+    // Side by side, so that the test waits for one limit only.
+    thread::scope(|scope| {
+        for tool in [Tool::Mke2fs, Tool::E2fsck] {
+            scope.spawn(move || {
+                let image = image(SIZE);
+                let (program, pid) = sleeper(image.dir.path(), 30);
+                let mut wanted = wanted();
+                match tool {
+                    Tool::Mke2fs => wanted.mke2fs = program,
+                    Tool::E2fsck => wanted.e2fsck = program,
+                }
+
+                let result = make(&image, SIZE, &wanted, Duration::from_millis(1500));
+
+                assert!(
+                    matches!(result, Err(MkfsError::TimedOut(ran)) if ran == tool),
+                    "{result:?}"
+                );
+                assert_eq!(state(&pid), None);
+            });
         }
-
-        let result = make(&image, SIZE, &wanted, Duration::from_secs(3));
-
-        assert!(
-            matches!(result, Err(MkfsError::TimedOut(ran)) if ran == tool),
-            "{result:?}"
-        );
-        assert_eq!(state(&pid), None);
-    }
+    });
 }
 
 /// Runs the work as the public call does, with a kill that does nothing: the
-/// tool is then like one the kernel cannot stop yet.
-fn unkillable(dir: &Path) -> (MkfsError, PathBuf) {
+/// tool is then like one the kernel cannot stop yet. It runs until the test
+/// releases it, or for about a minute if the test fails first.
+fn unkillable(dir: &Path) -> (MkfsError, PathBuf, PathBuf) {
     let image = image(SIZE);
-    let (program, pid) = sleeper(dir, 5);
+    let pid = dir.join("pid");
+    let release = dir.join("release");
+    let program = stand_in(
+        dir,
+        "held",
+        &format!(
+            "PATH=/usr/bin:/bin\necho $$ > '{0}.new' && mv '{0}.new' '{0}'\nn=0\n\
+             while [ ! -e '{1}' ] && [ $n -lt 6000 ]; do sleep 0.01; n=$((n+1)); done",
+            pid.display(),
+            release.display()
+        ),
+    );
     let mut wanted = wanted();
     wanted.mke2fs = program;
-    let error = bounded(Duration::from_secs(2), move || {
+    let error = bounded(Duration::from_millis(1200), move || {
         let deadline = Instant::now() + Duration::from_secs(1);
         let file = new_write_file(&image, SIZE);
         let serve = Serve {
@@ -298,21 +359,22 @@ fn unkillable(dir: &Path) -> (MkfsError, PathBuf) {
         };
         make_and_read_back(&image.file, serve, &wanted, deadline, |_| Ok(()))
     })
-    .expect_err("the tool is still asleep");
-    (error, pid)
+    .expect_err("the tool is still held");
+    (error, pid, release)
 }
 
 #[test]
 fn a_tool_that_does_not_go_is_handed_back_and_reaped_later() {
     let dir = TempDir::new().unwrap();
 
-    let (error, pid) = unkillable(dir.path());
+    let (error, pid, release) = unkillable(dir.path());
 
     let MkfsError::NotKnownStillRunning(mut running) = error else {
         panic!("{error:?}");
     };
     assert!(!running.child_ended());
     assert!(state(&pid).is_some());
+    fs::write(release, "").unwrap();
     wait_for("the tool to end", || running.child_ended());
     assert_eq!(state(&pid), None);
 }
@@ -321,9 +383,11 @@ fn a_tool_that_does_not_go_is_handed_back_and_reaped_later() {
 fn a_tool_is_reaped_when_the_handle_is_dropped() {
     let dir = TempDir::new().unwrap();
 
-    let (error, pid) = unkillable(dir.path());
+    let (error, pid, release) = unkillable(dir.path());
     assert!(state(&pid).is_some());
     drop(error);
+    assert!(state(&pid).is_some());
+    fs::write(release, "").unwrap();
 
     wait_for("the tool to be reaped", || state(&pid).is_none());
 }

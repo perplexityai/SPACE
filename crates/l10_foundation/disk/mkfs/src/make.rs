@@ -162,6 +162,10 @@ pub(crate) fn make_and_read_back(
     let check = ["-f", "-n", DEVICE_AS_STDIN].map(str::to_owned);
     run(Tool::E2fsck, &wanted.e2fsck, &check, device, deadline, kill)?;
     serve.confirm(Asked::BeforeMade)?;
+    // The limit is for the whole call: a late answer makes nothing "made".
+    if Instant::now() >= deadline {
+        return Err(MkfsError::TimedOut(Tool::E2fsck));
+    }
     Ok(made)
 }
 

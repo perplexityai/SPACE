@@ -87,7 +87,7 @@ pub(crate) fn run(
         command.spawn()?
     });
     loop {
-        let waited = child.0.try_wait();
+        let waited = look(&mut child.0);
         // After the look at the tool: all that a tool that has ended wrote is in
         // the pipe by now.
         output.read();
@@ -107,6 +107,13 @@ pub(crate) fn run(
         }
         thread::sleep(EXIT_POLL);
     }
+}
+
+/// Whether the tool has ended. What it wrote is read only after this look.
+fn look(child: &mut Child) -> io::Result<Option<ExitStatus>> {
+    #[cfg(test)]
+    tests::at_the_look(child.id());
+    child.try_wait()
 }
 
 /// Has the kernel kill the child if the thread that starts it ends.

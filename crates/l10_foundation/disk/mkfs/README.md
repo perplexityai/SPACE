@@ -71,7 +71,8 @@ sparse_super large_file huge_file dir_nlink extra_isize metadata_csum`. No
 
 ## Time limit
 
-The limit covers the whole call. At the limit a running tool is killed. If a
+The limit covers the whole call: if the serve's last answer comes after it, the
+answer is `TimedOut`, never `Made`. At the limit a running tool is killed. If a
 trial run does not end in time, the answer is `TrialTimedOut` and the device was
 not touched. For a later tool that is gone shortly after, the answer is
 `TimedOut`. If a tool is not gone, or the device or the serve does not answer,
@@ -90,8 +91,9 @@ reaps it, also when the handle is dropped.
   never used for a second make. A caller that cannot tell which it got does not
   use it again.
 - The kernel kills a tool if this process dies, but killed is not gone: a tool
-  stuck in the kernel can outlive this process. After a restart the caller takes
-  the exclusive claim on the device first.
+  stuck in the kernel can outlive this process. An exclusive open of the device
+  does not prove that an earlier attempt is over: after a restart the caller
+  must prove that it is, or fence it off.
 - Both tool paths must name the programs themselves, not wrapper scripts: only
   the process started here is killed with this one.
 
