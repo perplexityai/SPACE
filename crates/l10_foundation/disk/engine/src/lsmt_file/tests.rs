@@ -81,6 +81,8 @@ mod port_sys;
 #[cfg(target_os = "linux")]
 mod port_undo;
 #[cfg(target_os = "linux")]
+mod port_undo_cut;
+#[cfg(target_os = "linux")]
 mod port_undo_dropped;
 #[cfg(target_os = "linux")]
 mod port_version;
