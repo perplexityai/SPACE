@@ -4,7 +4,9 @@ space_rust_library(
     name = "lib",
     srcs = [
         "src/dir.rs",
+        "src/end_mark.rs",
         "src/lib.rs",
+        "src/run_mark.rs",
     ],
     aliases = {
         "//crates/l10_foundation/atomic/file:lib": "pplx_space_atomic_file",
@@ -29,7 +31,9 @@ space_rust_test(
     srcs = [
         "src/dir.rs",
         "src/dir/tests.rs",
+        "src/end_mark.rs",
         "src/lib.rs",
+        "src/run_mark.rs",
         "src/tests.rs",
     ],
     aliases = {

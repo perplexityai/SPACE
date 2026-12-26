@@ -7,10 +7,13 @@
 //! before that program starts. The program reads it, and the caller reads it
 //! again after its own restart.
 //!
-//! This crate holds the record only: its types, its rules, and its durable
-//! read and write through [`RecordDir`]. It starts no process and opens no
-//! device and no layer file. It reads no clock: the boot ID and each time
-//! come from the caller.
+//! This crate holds the record: its types, its rules, and its durable read
+//! and write through [`RecordDir`]. It also holds two small files that stand
+//! beside the record: the mark of a device whose end has begun ([`EndMark`])
+//! and the word of a volume's writes ([`RunMark`]), with the hand-over file of
+//! a takeover ([`Takeover`]). It starts no process and opens no device and no
+//! layer file. It reads no clock: the boot ID and each time come from the
+//! caller.
 //!
 //! One function, [`Record::check`], holds every rule of a record. It runs on
 //! each record that is read and on each record before it is written.
@@ -37,10 +40,22 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 mod dir;
+mod end_mark;
+mod run_mark;
 #[cfg(test)]
 mod tests;
 
 pub use dir::{Identity, NewWrite, RecordDir, Replace, SealedLayer};
+pub use end_mark::{
+    END_DIR, END_MARK_FILE, EndMark, clear_end_mark, narrow_end_mark, open_end_dir, read_end_mark,
+    write_end_mark,
+};
+pub use run_mark::{
+    RunMark, RunWord, Takeover, WordTrouble, Written, begin_run_mark_check, end_run_mark_check,
+    end_run_mark_check_of_ended, look_at_run_mark, read_run_mark, read_takeover,
+    remove_run_mark_unless_failed, run_mark_path, run_mark_unbegun, run_mark_unbegun_path,
+    set_run_mark_failed, takeover_path, write_takeover,
+};
 
 /// The format version that this crate reads and writes.
 pub const FORMAT_VERSION: u32 = 1;
