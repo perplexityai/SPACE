@@ -80,6 +80,11 @@ impl DiskSegmentMapping {
         })
     }
 
+    /// The length as stored, without a check.
+    pub(crate) fn length(&self) -> u32 {
+        self.fields().length()
+    }
+
     /// The fields as stored, without a check.
     fn fields(&self) -> SegmentMapping {
         let low = self.data_low.get();

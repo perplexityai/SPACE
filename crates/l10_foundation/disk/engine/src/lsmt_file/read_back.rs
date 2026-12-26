@@ -3,7 +3,8 @@
 //! is not in the ported source.
 
 use super::helper::{
-    ensure_trailer_of_header, ensure_whole_sectors, mappings_of, try_vec_with_capacity, verify_ht,
+    CountedCheck, ensure_trailer_of_header, ensure_whole_sectors, mappings_of,
+    try_vec_with_capacity, verify_ht,
 };
 use super::types::{ALIGNMENT, HEADER_SIZE, MAX_SEALED_INDEX_MAPPINGS};
 use crate::lsmt_file::error::{Context, Result, ensure};
@@ -24,6 +25,7 @@ pub(super) static CHECKED_ON: std::sync::Mutex<Vec<std::thread::ThreadId>> =
 /// The checks that `ReadOnlyIndex::new` makes of a list, for a list that comes in pieces.
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct ListCheck {
+    counted: CountedCheck,
     floor: u64,
     position: usize,
 }
@@ -120,6 +122,7 @@ fn check_piece(
     if let Ok(mut threads) = CHECKED_ON.lock() {
         threads.push(std::thread::current().id());
     }
+    list.counted.take(raw)?;
     let mappings = mappings_of(raw, records, true)?;
     // The bytes of a record lie between the header block and the index.
     for m in mappings.iter().filter(|m| !m.zeroed) {

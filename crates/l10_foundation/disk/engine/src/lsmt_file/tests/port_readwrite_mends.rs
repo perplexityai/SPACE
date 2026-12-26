@@ -336,7 +336,7 @@ async fn create_refuses_a_virtual_size_that_is_no_multiple_of_512() {
 async fn a_sealed_record_of_length_0_is_refused() {
     let err = refused(read_with_record(&[0; 16]).await);
     assert!(
-        format!("{err:?}").contains("a record of length 0"),
+        format!("{err:?}").contains("has length 0 and is not a padding record"),
         "{err:?}"
     );
 }
