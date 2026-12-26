@@ -1614,14 +1614,24 @@ fn stalled_token_reads_hold_no_more_than_their_cap_of_threads() {
     runtime.shutdown_timeout(SLACK);
 }
 
+fn check_detach_uuid(field: &'static str, set: fn(&mut DetachVolumeRequest, String)) {
+    let malformed = Err(VolumeRequestError::NotAUuid(field));
+    for (value, checked) in [
+        ("99999999-0000-4000-8000-000000000001", Ok(())),
+        ("", Err(VolumeRequestError::Missing(field))),
+        ("run-1", malformed),
+        ("AAAAAAAA-0000-4000-8000-000000000001", malformed),
+        ("99999999000040008000000000000001", malformed),
+    ] {
+        let mut request = detach_request();
+        set(&mut request, value.into());
+        assert_eq!(request.validate(), checked, "{field} {value:?}");
+    }
+}
+
 #[test]
 fn a_detach_names_its_vm_by_uuid() {
-    let mut request = detach_request();
-    request.vm_run_id.clear();
-    assert_eq!(
-        request.validate(),
-        Err(VolumeRequestError::Missing("vm_run_id"))
-    );
+    check_detach_uuid("vm_run_id", |request, value| request.vm_run_id = value);
 }
 
 #[test]
@@ -1670,12 +1680,9 @@ fn an_attach_has_no_layer_in_s3_above_one_that_is_not() {
 
 #[test]
 fn a_detach_names_its_start_by_uuid() {
-    let mut request = detach_request();
-    request.activation_attempt_id.clear();
-    assert_eq!(
-        request.validate(),
-        Err(VolumeRequestError::Missing("activation_attempt_id"))
-    );
+    check_detach_uuid("activation_attempt_id", |request, value| {
+        request.activation_attempt_id = value;
+    });
 }
 
 #[test]

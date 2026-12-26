@@ -1774,7 +1774,10 @@ async fn each_volume_call_reaches_the_node_once_and_unchanged() {
         let mut sent = 0usize;
         macro_rules! one {
             ($method:ident, $once:ident, $rpc:literal, $backend:ident, $path:literal, $request:ident, { $($field:ident : $value:expr),* }) => {{
-                #[allow(clippy::needless_update)]
+                #[allow(
+                    clippy::needless_update,
+                    reason = "some calls name every field of their request, the others need the base"
+                )]
                 let request = $backend::proto::$request {
                     $($field: $value,)*
                     ..Default::default()
@@ -1810,7 +1813,10 @@ async fn each_volume_call_is_denied_by_name_to_another_caller() {
     let mut denied = 0usize;
     macro_rules! one {
         ($method:ident, $once:ident, $rpc:literal, $backend:ident, $path:literal, $request:ident, { $($field:ident : $value:expr),* }) => {{
-            #[allow(clippy::needless_update)]
+            #[allow(
+                clippy::needless_update,
+                reason = "some calls name every field of their request, the others need the base"
+            )]
             let mut request = Request::new($backend::proto::$request {
                 $($field: $value,)*
                 ..Default::default()
@@ -1949,15 +1955,23 @@ async fn a_volume_call_gives_the_node_five_minutes_unless_the_caller_gives_less(
                 .expect("the abandoned call to node-manager did not end");
 
             // A caller with less: the call to node-manager ends with the caller's.
-            let status = client
-                .$once(<$request>::default(), Duration::from_secs(2))
+            let limit = Duration::from_secs(2);
+            let mut hurried = std::pin::pin!(client.$once(<$request>::default(), limit));
+            tokio::select! {
+                answered = &mut hurried => panic!("{} was answered: {answered:?}", stringify!($once)),
+                given = tokio::time::timeout(Duration::from_secs(60), received.recv()) => {
+                    given.expect("no call reached node-manager").unwrap();
+                }
+            }
+            // The clock stands still only for the step: the sockets below need real time.
+            tokio::time::pause();
+            tokio::time::advance(limit).await;
+            tokio::time::resume();
+            let status = tokio::time::timeout(Duration::from_secs(30), hurried)
                 .await
+                .expect("the call outlived its own limit")
                 .unwrap()
                 .unwrap_err();
-            tokio::time::timeout(Duration::from_secs(60), received.recv())
-                .await
-                .expect("no call reached node-manager")
-                .unwrap();
             tokio::time::timeout(Duration::from_secs(30), ends.recv())
                 .await
                 .expect("the call to node-manager outlived the caller's limit");

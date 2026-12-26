@@ -1045,16 +1045,20 @@ impl WorkerApi for WorkerApiService {
 
     // This worker has no code yet that puts a disk into a slot. It says so
     // with an outcome instead of UNIMPLEMENTED, and sends no evidence: it has
-    // not looked at any slot, so it can prove nothing about the volume.
+    // not looked at any slot, so it can prove nothing about the volume. A caller
+    // that predates attachment_id gets the same outcome: it would read an error
+    // as an attach that may have happened.
     async fn attach_volume(
         &self,
         request: Request<crate::proto::AttachVolumeRequest>,
     ) -> Result<Response<crate::proto::AttachVolumeResponse>, Status> {
-        request
-            .get_ref()
-            .validate()
-            .map_err(|refused| Status::invalid_argument(refused.to_string()))?;
-        if let Some(field) = request.get_ref().unread_field() {
+        let request = request.get_ref();
+        if !request.predates_attachment_id() {
+            request
+                .validate()
+                .map_err(|refused| Status::invalid_argument(refused.to_string()))?;
+        }
+        if let Some(field) = request.unread_field() {
             return Err(Status::unimplemented(format!(
                 "AttachVolume.{field} is not read yet"
             )));
@@ -1174,10 +1178,12 @@ impl WorkerApi for WorkerApiService {
         &self,
         request: Request<crate::proto::DetachVolumeRequest>,
     ) -> Result<Response<crate::proto::DetachVolumeResponse>, Status> {
-        request
-            .get_ref()
-            .validate()
-            .map_err(|refused| Status::invalid_argument(refused.to_string()))?;
+        let request = request.get_ref();
+        if !request.predates_attachment_id() {
+            request
+                .validate()
+                .map_err(|refused| Status::invalid_argument(refused.to_string()))?;
+        }
         Ok(Response::new(crate::proto::DetachVolumeResponse {
             outcome: crate::proto::detach_volume_response::Outcome::LiveAttachUnsupported.into(),
             cleanup: None,

@@ -147,9 +147,6 @@ impl SimVolumes {
         request
             .validate()
             .map_err(|error| Status::invalid_argument(error.to_string()))?;
-        let [mount] = request.mounts.as_slice() else {
-            return Err(Status::unimplemented("the simulator takes one mount"));
-        };
         // The two calls share one space of operation_id: under the ID of a
         // detach an attach is other input.
         if self.detaches.contains_key(&request.operation_id) {
@@ -158,6 +155,9 @@ impl SimVolumes {
         if let Some(answer) = first_answer(&self.attaches, &request.operation_id, &request) {
             return answer;
         }
+        let [mount] = request.mounts.as_slice() else {
+            return Err(Status::unimplemented("the simulator takes one mount"));
+        };
         let (outcome, cleanup) = self.attach_new(&request, mount, running);
         let reply = AttachVolumeResponse {
             outcome: outcome.into(),
@@ -256,16 +256,16 @@ impl SimVolumes {
         request
             .validate()
             .map_err(|error| Status::invalid_argument(error.to_string()))?;
-        if !request.all_mounts {
-            return Err(Status::unimplemented(
-                "the simulator removes all mounts or none",
-            ));
-        }
         if self.attaches.contains_key(&request.operation_id) {
             return Err(other_input());
         }
         if let Some(answer) = first_answer(&self.detaches, &request.operation_id, &request) {
             return answer;
+        }
+        if !request.all_mounts {
+            return Err(Status::unimplemented(
+                "the simulator removes all mounts or none",
+            ));
         }
         let (outcome, cleanup) = self.detach_new(&request, running);
         let reply = DetachVolumeResponse {

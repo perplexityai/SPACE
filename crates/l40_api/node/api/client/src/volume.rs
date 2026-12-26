@@ -216,6 +216,26 @@ impl AttachVolumeRequest {
         }
     }
 
+    /// True for a well-formed request of a caller that predates `attachment_id`
+    /// and `mounts`: the fields such a caller sends pass their checks, and every
+    /// newer field is absent. The path, access and subpath it also sends are no
+    /// longer read. [`Self::validate`] refuses this request.
+    pub fn predates_attachment_id(&self) -> bool {
+        let old_fields = Self {
+            operation_id: self.operation_id.clone(),
+            sandbox_id: self.sandbox_id.clone(),
+            volume_id: self.volume_id.clone(),
+            slot: self.slot,
+            filesystem_uuid: self.filesystem_uuid.clone(),
+            ..Default::default()
+        };
+        *self == old_fields
+            && present(&self.operation_id, "operation_id").is_ok()
+            && present(&self.sandbox_id, "sandbox_id").is_ok()
+            && lower_hyphenated_uuid(&self.volume_id, "volume_id").is_ok()
+            && lower_hyphenated_uuid(&self.filesystem_uuid, "filesystem_uuid").is_ok()
+    }
+
     /// Checks what the worker would refuse as malformed: the IDs are present,
     /// the volume and, when given, its file system are named by UUID, each mount is named
     /// once with its path, its access is READ or WRITE, and its path and subpath
@@ -256,6 +276,22 @@ impl AttachVolumeRequest {
 }
 
 impl DetachVolumeRequest {
+    /// As [`AttachVolumeRequest::predates_attachment_id`].
+    pub fn predates_attachment_id(&self) -> bool {
+        let old_fields = Self {
+            operation_id: self.operation_id.clone(),
+            sandbox_id: self.sandbox_id.clone(),
+            volume_id: self.volume_id.clone(),
+            attach_operation_id: self.attach_operation_id.clone(),
+            ..Default::default()
+        };
+        *self == old_fields
+            && present(&self.operation_id, "operation_id").is_ok()
+            && present(&self.sandbox_id, "sandbox_id").is_ok()
+            && lower_hyphenated_uuid(&self.volume_id, "volume_id").is_ok()
+            && present(&self.attach_operation_id, "attach_operation_id").is_ok()
+    }
+
     pub fn validate(&self) -> Result<(), VolumeRequestError> {
         present(&self.operation_id, "operation_id")?;
         present(&self.sandbox_id, "sandbox_id")?;

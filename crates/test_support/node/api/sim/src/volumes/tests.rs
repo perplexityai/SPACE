@@ -5,6 +5,7 @@ use futures_util::FutureExt;
 use pplx_space_node_api_client::AttachFailureReason;
 use pplx_space_node_api_client::connected::{RuntimeClient, node_api_endpoint};
 use pplx_space_node_api_client::proto::worker_api_server::WorkerApi;
+use pplx_space_node_mgr_client::proto::VolumeLayer;
 use pplx_space_sbx_mgr_client::proto as sbx;
 use tonic::{Code, Request};
 
@@ -117,6 +118,20 @@ async fn attach_fills_the_named_slot_and_detach_frees_it() {
 
     let mut request = attach_request("op-1", VOLUME_1, 1);
     request.mounts[0].subpath = Some("nested/dir".into());
+    // A file system is named only for a volume that has a saved layer.
+    request.filesystem_uuid = "11111111-0000-4000-8000-000000000001".into();
+    request.first_file = false;
+    request.layers = vec![VolumeLayer {
+        layer_id: "22222222-0000-4000-8000-000000000001".into(),
+        origin_volume_id: VOLUME_1.into(),
+        parent_layer_id: String::new(),
+        size_bytes: 4096,
+        content_sha256: "ab".repeat(32),
+        source_node_id: "33333333-0000-4000-8000-000000000001".into(),
+        in_s3: true,
+        s3_bucket: "bucket".into(),
+        s3_key: "key".into(),
+    }];
     let reply = attach(&svc, request.clone()).await;
     assert_eq!(reply.outcome(), A::Attached);
     assert_eq!(reply.cleanup, None);
@@ -441,6 +456,59 @@ async fn an_operation_id_of_one_call_is_refused_for_the_other_call() {
     );
     assert_eq!(state.volume_slots("sbx-a").await, vec![]);
     assert_eq!(state.volume_steps().await, free);
+}
+
+#[tokio::test]
+async fn a_used_operation_id_is_refused_before_an_untaken_mount_shape() {
+    let (_dir, svc, state) = worker().await;
+    let two_mounts = |operation_id: &str| {
+        let mut request = attach_request(operation_id, VOLUME_1, 0);
+        request.mounts.push(AttachMount {
+            mount_id: "77777777-0000-4000-8000-000000000002".into(),
+            path: "/more".into(),
+            ..request.mounts[0].clone()
+        });
+        request
+    };
+    let one_of_the_mounts = |operation_id: &str| DetachVolumeRequest {
+        all_mounts: false,
+        mount_ids: vec!["77777777-0000-4000-8000-000000000001".into()],
+        ..detach_request(operation_id, VOLUME_1, "op-1")
+    };
+    let attached = attach(&svc, attach_request("op-1", VOLUME_1, 0)).await;
+    assert_eq!(attached.outcome(), A::Attached);
+    let detached = detach(&svc, detach_request("op-2", VOLUME_1, "op-1")).await;
+    assert_eq!(detached.outcome(), D::Detached);
+    let before = state.volume_steps().await;
+
+    // Each ID is used by one call and is other input for both. A new ID gets
+    // to the shape, which leaves no record: the second pass reads the same.
+    for (operation_id, code) in [
+        ("op-1", Code::AlreadyExists),
+        ("op-2", Code::AlreadyExists),
+        ("op-3", Code::Unimplemented),
+        ("op-3", Code::Unimplemented),
+    ] {
+        let request = Request::new(two_mounts(operation_id));
+        let refused = svc.attach_volume(request).await.unwrap_err();
+        assert_eq!(refused.code(), code, "attach {operation_id}");
+        let request = Request::new(one_of_the_mounts(operation_id));
+        let refused = svc.detach_volume(request).await.unwrap_err();
+        assert_eq!(refused.code(), code, "detach {operation_id}");
+    }
+
+    // A malformed request is refused as such, also under a used ID.
+    let mut malformed = two_mounts("op-1");
+    malformed.mounts[1].path = malformed.mounts[0].path.clone();
+    let refused = svc.attach_volume(Request::new(malformed)).await;
+    assert_eq!(refused.unwrap_err().code(), Code::InvalidArgument);
+    let mut malformed = one_of_the_mounts("op-2");
+    malformed.all_mounts = true;
+    let refused = svc.detach_volume(Request::new(malformed)).await;
+    assert_eq!(refused.unwrap_err().code(), Code::InvalidArgument);
+
+    assert_eq!(state.volume_slots("sbx-a").await, vec![]);
+    assert_eq!(state.volume_steps().await, before);
 }
 
 #[tokio::test]

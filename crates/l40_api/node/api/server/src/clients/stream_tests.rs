@@ -102,6 +102,74 @@ async fn volume_calls_answer_unsupported_and_prove_nothing() {
     assert!(!detach.disconnected());
 }
 
+/// The bytes of a caller that predates attachment_id. It reads an error as a
+/// disk that may be in its slot, so it must still be told "unsupported".
+#[tokio::test]
+async fn a_caller_older_than_attachment_id_is_still_answered_unsupported() {
+    use crate::proto::{
+        AttachVolumeRequest, DetachVolumeRequest, attach_volume_response::Outcome as Attach,
+        detach_volume_response::Outcome as Detach,
+    };
+    use prost::Message as _;
+
+    let worker = WorkerApiService::new(clients());
+    let volume = b"\x1a\x2400000000-0000-4000-8000-000000000001";
+    let named = [&b"\x0a\x04op-1\x12\x05sbx-1"[..], volume].concat();
+    // slot 1, path "/data", access WRITE, subpath "sub" and filesystem_uuid.
+    let attach = [
+        &named[..],
+        b"\x20\x01\x2a\x05/data\x30\x02\x3a\x03sub",
+        b"\x42\x2411111111-0000-4000-8000-000000000001",
+    ]
+    .concat();
+    let attach = AttachVolumeRequest::decode(&attach[..]).unwrap();
+    // attach_operation_id "op-0".
+    let detach = [&named[..], b"\x22\x04op-0"].concat();
+    let detach = DetachVolumeRequest::decode(&detach[..]).unwrap();
+
+    let reply = worker.attach_volume(Request::new(attach.clone())).await;
+    let reply = reply.unwrap().into_inner();
+    assert_eq!(reply.outcome(), Attach::LiveAttachUnsupported);
+    assert_eq!(reply.cleanup, None);
+    let reply = worker.detach_volume(Request::new(detach.clone())).await;
+    let reply = reply.unwrap().into_inner();
+    assert_eq!(reply.outcome(), Detach::LiveAttachUnsupported);
+    assert_eq!(reply.cleanup, None);
+
+    // An old request with a bad field of its own, and one with a newer field
+    // but not all of them, are malformed.
+    let attaches: [fn(&mut AttachVolumeRequest); 6] = [
+        |r| r.operation_id.clear(),
+        |r| r.sandbox_id.clear(),
+        |r| r.volume_id = "vol".into(),
+        |r| r.filesystem_uuid.clear(),
+        |r| r.attachment_id = "55555555-0000-4000-8000-000000000001".into(),
+        |r| r.mounts = vec![Default::default()],
+    ];
+    for (row, change) in attaches.into_iter().enumerate() {
+        let mut request = attach.clone();
+        change(&mut request);
+        let refused = worker.attach_volume(Request::new(request)).await;
+        let refused = refused.unwrap_err();
+        assert_eq!(refused.code(), tonic::Code::InvalidArgument, "{row}");
+    }
+    let detaches: [fn(&mut DetachVolumeRequest); 6] = [
+        |r| r.operation_id.clear(),
+        |r| r.sandbox_id.clear(),
+        |r| r.volume_id = "vol".into(),
+        |r| r.attach_operation_id.clear(),
+        |r| r.attachment_id = "55555555-0000-4000-8000-000000000001".into(),
+        |r| r.all_mounts = true,
+    ];
+    for (row, change) in detaches.into_iter().enumerate() {
+        let mut request = detach.clone();
+        change(&mut request);
+        let refused = worker.detach_volume(Request::new(request)).await;
+        let refused = refused.unwrap_err();
+        assert_eq!(refused.code(), tonic::Code::InvalidArgument, "{row}");
+    }
+}
+
 struct SilentBody {
     dropped: Arc<AtomicBool>,
     polled: Arc<AtomicBool>,
