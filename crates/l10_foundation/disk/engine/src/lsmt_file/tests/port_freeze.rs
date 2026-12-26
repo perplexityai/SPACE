@@ -145,7 +145,7 @@ async fn assert_reads_end(file: &LSMTFile, what: &str) {
     for (block, byte) in [(0, 1), (2, 2), (4, 0), (MIB / BLOCK - 1, 0)] {
         let read = file.read_at(block * BLOCK, LEN);
         let read = ends(read, what).await.unwrap();
-        assert!(read.iter().all(|&b| b == byte), "{what}: block {block}");
+        assert_eq!(&read[..], &[byte; LEN], "{what}: block {block}");
     }
 }
 
@@ -248,7 +248,7 @@ async fn a_read_in_flight_does_not_delay_a_seal() {
 
         set.data.release.notify_one();
         let read = ends(read, "the read").await.unwrap().unwrap();
-        assert!(read.iter().all(|&b| b == 1), "{layout:?}");
+        assert_eq!(&read[..], &[1; LEN], "{layout:?}");
     }
 }
 
@@ -297,7 +297,7 @@ async fn a_seal_dropped_while_it_waits_for_a_write_changes_nothing() {
         for byte in [1, 6, 8, 10] {
             let block = if byte == 1 { 0 } else { u64::from(byte) };
             let read = layer.read_at(block * BLOCK, LEN).await.unwrap();
-            assert!(read.iter().all(|&b| b == byte), "{layout:?} {block}");
+            assert_eq!(&read[..], &[byte; LEN], "{layout:?} {block}");
         }
     }
 }
