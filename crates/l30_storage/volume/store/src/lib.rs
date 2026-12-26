@@ -342,8 +342,10 @@ pub struct LockedVolume {
 /// waited, and miss a row that the transaction it waited for inserted. An
 /// insert of a row that refers to a volume takes a key-share lock on the
 /// volume row for the foreign key. So it waits for this lock, and this lock
-/// waits for it: the second statement sees every such row that can be there
-/// before the caller's transaction ends. An expired row stays locked too.
+/// waits for it: the second statement sees every such insert that can be
+/// there before the caller's transaction ends. An update of such a row takes
+/// no lock on the volume row, so a writer that updates an attachment or a
+/// mount locks the volume row first. An expired row stays locked too.
 ///
 /// It takes the caller's open transaction and nothing else, so the lock has
 /// a transaction to last in. A call with a pool, or with a connection that
@@ -553,7 +555,8 @@ pub enum VolumeRows {
     /// it is not expired, it has history, or a delete has started on it.
     Live,
     /// Every one of the rows is expired and has no history: an expiry pass is
-    /// to delete them all.
+    /// to delete them all. A row still marked by the old columns is counted
+    /// here, but the expiry pass leaves it.
     ExpiredOnly,
 }
 
@@ -571,6 +574,9 @@ impl VolumeRows {
 
 /// Classify the volume rows whose `user_id` is `user_id`; see
 /// [`VolumeRows`]. One statement, so the answer is of one snapshot.
+///
+/// Before the first caller (the delete of a user), the expiry pass and this
+/// verb must judge by one rule, with a test on a kept row.
 pub async fn user_volume_rows(
     executor: impl Executor<'_>,
     user_id: UserId,
@@ -592,6 +598,9 @@ pub async fn user_volume_rows(
 
 /// Classify the volume rows whose `org_id` is `org_id`, whichever users own
 /// them; see [`VolumeRows`]. One statement, so the answer is of one snapshot.
+///
+/// Before the first caller (the delete of an organization), the expiry pass
+/// and this verb must judge by one rule, with a test on a kept row.
 pub async fn org_volume_rows(
     executor: impl Executor<'_>,
     org_id: OrgId,
