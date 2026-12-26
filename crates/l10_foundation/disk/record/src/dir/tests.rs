@@ -599,6 +599,28 @@ fn remove_is_ok_again_when_the_record_is_gone_and_no_change_finds_one() {
 }
 
 #[test]
+fn a_remove_repeated_after_a_new_create_leaves_the_new_record() {
+    let old = record(1);
+    let (_temp, dir) = with(&old);
+    dir.remove(&old.identity()).unwrap();
+    let mut new = old.clone();
+    new.bind_counter += 1;
+    new.owner_tag += 1;
+    dir.create(&new).unwrap();
+    assert_refused!(dir.remove(&old.identity()), RecordError::OtherBind);
+    assert_eq!(dir.read(BOOT).unwrap(), Some(new));
+}
+
+#[test]
+fn a_create_repeated_after_a_remove_writes_the_record_again() {
+    let start = record(1);
+    let (_temp, dir) = with(&start);
+    dir.remove(&start.identity()).unwrap();
+    dir.create(&start).unwrap();
+    assert_eq!(dir.read(BOOT).unwrap(), Some(start));
+}
+
+#[test]
 fn remove_syncs_the_directory_with_a_record_there_and_with_none() {
     let start = record(1);
     let (temp, dir) = with(&start);
@@ -1334,6 +1356,31 @@ fn a_replace_whose_directory_sync_failed_is_repeated_and_answers_as_the_first_ca
     other.node_counter += 1;
     assert_refused!(replace(&other), RecordError::OtherOwner);
     assert_eq!(file(&temp), before);
+}
+
+#[test]
+fn a_record_that_no_attach_writes_is_not_a_repeat_of_a_replace() {
+    type Change = fn(&RecordDir, &Record);
+    let failed: Change = |dir, there| {
+        let phase = Phase::Failed(FailReason::FlushFailed);
+        dir.set_phase(&there.identity(), phase).unwrap();
+    };
+    let at_rest: Change = |dir, there| {
+        dir.rest(&there.identity(), there.write.id).unwrap();
+    };
+    let recovered: Change = |dir, there| {
+        dir.note_recovery(&there.identity(), 5).unwrap();
+    };
+    for change in [failed, at_rest, recovered] {
+        let (temp, dir, old) = rested(1);
+        let replace = |new| dir.replace(&old.identity(), Replace::Attach(new));
+        let there = replace(attached(&old)).unwrap();
+        change(&dir, &there);
+        let changed = dir.read(BOOT).unwrap().unwrap();
+        let before = file(&temp);
+        assert_refused!(replace(changed), RecordError::OtherOwner);
+        assert_eq!(file(&temp), before);
+    }
 }
 
 #[test]

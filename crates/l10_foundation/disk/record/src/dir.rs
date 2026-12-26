@@ -139,6 +139,9 @@ impl RecordDir {
     ///
     /// A record that was written under another boot than `boot_id` is
     /// [`RecordError::OtherBoot`].
+    ///
+    /// The call is not told which volume it is for: the caller compares the
+    /// volume ID of the record.
     pub fn read(&self, boot_id: &str) -> Result<Option<Record>, RecordError> {
         let Some(record) = self.load()? else {
             return Ok(None);
@@ -164,6 +167,9 @@ impl RecordDir {
     /// [`RecordDir::read`] refuses before it parses is refused here with
     /// the same error: a thing that is not a regular file, a file larger
     /// than the limit, and a file that cannot be read.
+    ///
+    /// A volume has one owner. The call is safe to repeat only while no
+    /// other change came between: after a remove it writes the record again.
     pub fn create(&self, record: &Record) -> Result<(), RecordError> {
         let bytes = encode(record)?;
         let _lock = self.lock()?;
@@ -242,6 +248,9 @@ impl RecordDir {
     /// the directory sync, with the new record in place already, calls
     /// again. Every other call with the old identity is refused, because the
     /// record has the new one.
+    ///
+    /// The old owner tag is not kept, so a repeat cannot compare it: the
+    /// caller holds the volume's lock and compares the tag itself.
     pub fn replace(&self, old: &Identity<'_>, with: Replace) -> Result<Record, RecordError> {
         let Replace::Attach(new) = with;
         let _lock = self.lock()?;
@@ -289,6 +298,9 @@ impl RecordDir {
     /// caller whose call failed at the directory sync, with the new record
     /// in place already, calls again with the same time. Two recoveries
     /// that follow each other with one time are kept as one.
+    ///
+    /// A volume has one owner. The call is safe to repeat only while no
+    /// other change came between.
     pub fn note_recovery(
         &self,
         identity: &Identity<'_>,
@@ -368,6 +380,9 @@ impl RecordDir {
     /// its identity cannot be read. When the sync fails, the call is
     /// [`RecordError::Io`] and the two files are gone already; a repeat
     /// syncs again.
+    ///
+    /// A volume has one owner. The call is safe to repeat only while no
+    /// other change came between.
     pub fn remove(&self, identity: &Identity<'_>) -> Result<(), RecordError> {
         let _lock = self.lock()?;
         if let Some(record) = self.load()? {
@@ -495,7 +510,7 @@ fn attach(old: &Record, mut new: Record) -> Result<Record, RecordError> {
     if old.phase != Phase::Stopping || !old.at_rest {
         return Err(RecordError::NotAtRest { phase: old.phase });
     }
-    if new.phase != Phase::Starting || new.at_rest || !new.recoveries.is_empty() {
+    if !is_new_start(&new) {
         return Err(RecordError::NotANewStart);
     }
     if new.volume_id != old.volume_id {
@@ -570,10 +585,16 @@ fn attach(old: &Record, mut new: Record) -> Result<Record, RecordError> {
     Ok(new)
 }
 
+/// Whether `record` can be the record of an attach that has just begun.
+fn is_new_start(record: &Record) -> bool {
+    record.phase == Phase::Starting && !record.at_rest && record.recoveries.is_empty()
+}
+
 /// Whether `there` is what a replace of the record of `old` with `new` wrote.
 /// The old owner tag is not in `there`, so it cannot be compared.
 fn is_replaced(there: &Record, old: &Identity<'_>, new: &Record) -> bool {
-    if old.volume_id != there.volume_id
+    if !is_new_start(new)
+        || old.volume_id != there.volume_id
         || old.bind_counter > there.bind_counter
         || old.owner_tag == there.owner_tag
     {
