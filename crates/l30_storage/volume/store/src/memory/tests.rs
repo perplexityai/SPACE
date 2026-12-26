@@ -2101,6 +2101,9 @@ async fn a_sandbox_delete_marks_only_volumes_of_sandbox_lifetime() {
         assert_eq!(answer.mounts_closed, 1, "{lifetime}");
         assert_eq!(answer.ended.ended.len(), 1, "{lifetime}");
         let rows = w.db.rows().await;
-        assert_eq!(rows.volumes[&w.volume].delete_requested, marks, "{lifetime}");
+        assert_eq!(
+            rows.volumes[&w.volume].delete_requested, marks,
+            "{lifetime}"
+        );
     }
 }

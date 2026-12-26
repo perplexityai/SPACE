@@ -629,13 +629,10 @@ impl State {
         let marked: Vec<VolumeId> = only_here
             .into_iter()
             .filter(|id| {
-                self.rows
-                    .volumes
-                    .get_mut(id)
-                    .is_some_and(|volume| {
-                        volume.lifetime == "sandbox"
-                            && !std::mem::replace(&mut volume.delete_requested, true)
-                    })
+                self.rows.volumes.get_mut(id).is_some_and(|volume| {
+                    volume.lifetime == "sandbox"
+                        && !std::mem::replace(&mut volume.delete_requested, true)
+                })
             })
             .collect();
         let mut mounts_closed = 0;
