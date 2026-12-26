@@ -136,6 +136,13 @@ pub struct Record {
     /// not know the field refuses a record that has it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub writes_in_doubt: bool,
+    /// The program is about to be asked to come to rest, and the record does
+    /// not have the mark of [`Record::at_rest`] yet. A program that answered
+    /// takes no later write, so a supervisor that finds this asks again and
+    /// writes the mark. The file leaves the field out when it is false, and a
+    /// reader that does not know the field refuses a record that has it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rest_asked: bool,
     /// The caller has said that the making of the volume's file system
     /// ended. It is written before the first program that is told so starts,
     /// and it does not go back for the same write file. `false` says that it

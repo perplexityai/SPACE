@@ -100,6 +100,12 @@ own process as a library.
   was noted, the record gets the mark. A write file that holds writes changes nothing.
   `stop` never writes the mark. The caller writes a seal's change to the
   record before it calls `rest`.
+- Before the program is asked, the record says that a rest is asked for
+  (`rest_asked`). The mark, a program that holds writes and a start of the
+  write file take it away. `start` finishes a served record that still has it,
+  by a sync and the same steps, so a `rest` that got no good answer is also
+  finished then. It is never read as rest. An older build refuses a record
+  that has it, so a node is not rolled back across it.
 - A serve of a record at rest takes its place, after the host said that the
   program is gone and the old device was ended. The device ID stays, the tag
   is new, and the old write file and the layer files that the new record does
@@ -319,7 +325,8 @@ limit means no limit.
   record not at rest, and no later serve of the volume takes its place.
 - A supervisor and a program that both end after the program came to rest and
   before the record has the mark leave the record not at rest, and no later
-  serve of the volume takes its place.
+  serve of the volume takes its place. A supervisor alone that ends there is
+  finished by the next `start`.
 - A thread of a sync or of a close that never returns stays until the process
   ends.
 - No real disk failed. A test makes a failed directory sync at the

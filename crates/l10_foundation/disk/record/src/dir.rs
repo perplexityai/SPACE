@@ -249,6 +249,16 @@ impl RecordDir {
         .map(drop)
     }
 
+    /// Writes [`Record::rest_asked`]. A value that is there already is a
+    /// repeat: nothing is written and the call is `Ok`.
+    pub fn set_rest_asked(&self, identity: &Identity<'_>, asked: bool) -> Result<(), RecordError> {
+        self.change(identity, |record| {
+            record.rest_asked = asked;
+            Ok(())
+        })
+        .map(drop)
+    }
+
     /// Writes [`Record::writes_in_doubt`]. Nothing takes it away. From then
     /// on every step that the mark of a failed flush refuses is refused.
     pub fn set_writes_in_doubt(&self, identity: &Identity<'_>) -> Result<(), RecordError> {
@@ -327,6 +337,7 @@ impl RecordDir {
                 return Err(RecordError::PhaseMove { from, to });
             }
             record.phase = Phase::Starting;
+            record.rest_asked = false;
             if let Some(owner_tag) = owner_tag {
                 record.owner_tag = owner_tag;
             }
@@ -357,6 +368,7 @@ impl RecordDir {
             self.refuse_marked()?;
             record.phase = Phase::Stopping;
             record.at_rest = true;
+            record.rest_asked = false;
             Ok(())
         })
         .map(drop)
