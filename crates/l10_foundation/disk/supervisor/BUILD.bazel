@@ -16,7 +16,9 @@ space_rust_library(
         "src/scan.rs",
         "src/supervisor.rs",
         "src/sweep.rs",
+        "src/switch.rs",
         "src/sync.rs",
+        "src/undo.rs",
     ],
     aliases = {
         "//crates/l10_foundation/disk/record:lib": "pplx_space_disk_record",
@@ -63,8 +65,11 @@ space_rust_test(
         "src/sweep.rs",
         "src/sweep/tests.rs",
         "src/sweep/tests/mounts.rs",
+        "src/switch.rs",
+        "src/switch/tests.rs",
         "src/sync.rs",
         "src/sync/tests.rs",
+        "src/undo.rs",
     ],
     aliases = {
         "//crates/l10_foundation/disk/record:lib": "pplx_space_disk_record",
@@ -115,8 +120,11 @@ space_rust_test(
         "src/sweep.rs",
         "src/sweep/tests.rs",
         "src/sweep/tests/mounts.rs",
+        "src/switch.rs",
+        "src/switch/tests.rs",
         "src/sync.rs",
         "src/sync/tests.rs",
+        "src/undo.rs",
     ],
     aliases = {
         "//crates/l10_foundation/disk/record:lib": "pplx_space_disk_record",

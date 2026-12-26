@@ -42,8 +42,10 @@ mod tests;
 
 pub use dir::{Identity, NewWrite, RecordDir, Replace, SealedLayer};
 
-/// The format version that this crate reads and writes.
-pub const FORMAT_VERSION: u32 = 1;
+/// The format version that this crate reads and writes. A change of the
+/// record's fields raises it, so that each side refuses the other's records
+/// by their number.
+pub const FORMAT_VERSION: u32 = 2;
 /// The record's name in the volume's directory.
 pub const RECORD_FILE: &str = "server.json";
 /// The name of the file that a change fills and then renames over the record.
@@ -116,6 +118,9 @@ pub struct Record {
     /// A counter that the caller gives at the create. The record stores it
     /// and never changes it.
     pub node_counter: u64,
+    /// The caller's number of the serve that wrote this record. It is never
+    /// 0, and each new attach has a higher one.
+    pub serve_counter: u64,
     /// The sealed layers, oldest first.
     pub layers: Vec<Layer>,
     /// The file that takes the volume's writes.
@@ -169,6 +174,44 @@ pub struct Record {
     /// The file leaves the field out when it is false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub deleted: bool,
+    /// The seal of the write file that has begun and has not finished:
+    /// while it is here, bytes of the seal may follow the noted lengths in
+    /// the write file, and no program opens that file for writes before an
+    /// undo answered good. The file leaves the field out when there is
+    /// none, and a reader that does not know the field refuses a record
+    /// that has it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coming_write: Option<ComingWrite>,
+    /// The ID of the seal whose program may hold writes: written before the
+    /// program is asked to hold them and taken away only after it answered
+    /// a go-on. It is the ID of the seal's new write file. The file leaves
+    /// the field out when there is none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_seal: Option<Uuid>,
+}
+
+/// The write file that takes over when the running seal finishes, with what
+/// an undo of that seal needs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComingWrite {
+    /// The new file's ID.
+    pub id: Uuid,
+    /// The name of the new data file.
+    pub data: String,
+    /// The name of the new index file.
+    pub index: String,
+    /// The length of the old data file before the seal's first byte.
+    pub old_data_len: u64,
+    /// The length of the old index file before the seal's first byte.
+    pub old_index_len: u64,
+    /// The size of the volume that the old files say.
+    pub virtual_size: u64,
+    /// Written before an undo syncs the old data file that it cut, and taken
+    /// away after that sync ended well. A record that still says it may have
+    /// lost a write of that file to a sync that failed, and a later sync
+    /// would not say so again. The file leaves the field out when it is false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub syncing: bool,
 }
 
 /// One sealed layer of the volume. It has a key, a local file, or both.
@@ -293,6 +336,8 @@ pub enum FailReason {
     NotOurs,
     /// A flush failed.
     FlushFailed,
+    /// A seal did not finish and could not be undone. The files are kept.
+    SealFailed,
 }
 
 /// The rule of [`Record::check`] that a record breaks.
@@ -307,6 +352,8 @@ pub enum Check {
     /// The holder is empty, longer than [`MAX_ID_BYTES`], or has a control
     /// character.
     Holder,
+    /// The serve counter is 0.
+    ServeCounter,
     /// There are more than [`MAX_LAYERS`] layers.
     LayerCount,
     /// There are more than [`MAX_RECOVERIES`] recovery times.
@@ -339,6 +386,8 @@ pub enum Check {
     /// The record says flushed at the stop in another phase than
     /// [`Phase::Stopping`].
     FlushPhase,
+    /// The record is at rest with a seal that has not finished.
+    SealAtRest,
 }
 
 impl Record {
@@ -360,6 +409,9 @@ impl Record {
         }
         if !is_text(&self.holder, MAX_ID_BYTES) {
             return Err(Check::Holder);
+        }
+        if self.serve_counter == 0 {
+            return Err(Check::ServeCounter);
         }
         if self.layers.len() > MAX_LAYERS {
             return Err(Check::LayerCount);
@@ -410,7 +462,18 @@ impl Record {
             return Err(Check::WriteParent);
         }
         take_name(&mut names, &self.write.data)?;
-        take_name(&mut names, &self.write.index)
+        take_name(&mut names, &self.write.index)?;
+        if let Some(coming) = &self.coming_write {
+            if self.at_rest {
+                return Err(Check::SealAtRest);
+            }
+            if !ids.insert(coming.id) {
+                return Err(Check::IdRepeated);
+            }
+            take_name(&mut names, &coming.data)?;
+            take_name(&mut names, &coming.index)?;
+        }
+        Ok(())
     }
 }
 
@@ -578,6 +641,14 @@ pub enum RecordError {
         asked: u64,
     },
     /// The node counter does not go down.
+    /// A new attach did not give a higher serve counter.
+    #[error("the serve counter {asked} is not higher than {stored}")]
+    ServeCounterNotHigher {
+        /// The counter in the record.
+        stored: u64,
+        /// The counter that was asked for.
+        asked: u64,
+    },
     #[error("the node counter does not go down from {stored} to {asked}")]
     NodeCounterLower {
         /// The node counter in the record.
@@ -607,6 +678,21 @@ pub enum RecordError {
     /// The new list does not hold the last layer of the old record.
     #[error("the list lacks the last layer of the record")]
     ListLacksLayer,
+    /// A seal of the write file has begun and has not finished.
+    #[error("a seal of the write file has not finished")]
+    SealUnfinished,
+    /// The record has no unfinished seal with that new write file.
+    #[error("the record has no such unfinished seal")]
+    NoSuchSeal,
+    /// A seal begins only on a serving record.
+    #[error("no seal begins in phase {phase:?}")]
+    NotServing {
+        /// The phase in the record.
+        phase: Phase,
+    },
+    /// The layer has no file whose digest the record could hold.
+    #[error("the layer has no local file")]
+    NoLayerFile,
     /// The record lists no sealed layer with that ID.
     #[error("the record lists no layer with that ID")]
     NoLayer,
@@ -715,9 +801,7 @@ fn decode(bytes: &[u8]) -> Result<Record, RecordError> {
 fn decode_after(bytes: &[u8]) -> Result<(Record, Option<Replaced>), RecordError> {
     // The version comes first: a later format may hold anything else.
     let Version { version, .. } = serde_json::from_slice(bytes).map_err(malformed)?;
-    if version != u64::from(FORMAT_VERSION) {
-        return Err(RecordError::UnsupportedVersion { found: version });
-    }
+    refuse_version(version)?;
     let record: Record = serde_json::from_slice(bytes).map_err(malformed)?;
     record.check().map_err(RecordError::Invalid)?;
     let beside: Beside = serde_json::from_slice(bytes).map_err(malformed)?;
@@ -737,6 +821,22 @@ fn decode_after(bytes: &[u8]) -> Result<(Record, Option<Replaced>), RecordError>
         return Err(RecordError::Malformed(Malformed::OtherBytes));
     }
     Ok((record, replaced))
+}
+
+fn refuse_version(found: u64) -> Result<(), RecordError> {
+    if found != u64::from(FORMAT_VERSION) {
+        return Err(RecordError::UnsupportedVersion { found });
+    }
+    Ok(())
+}
+
+/// Refuses a file that says another format version. A file that says no
+/// version passes: the caller refuses it for what it is.
+fn refuse_other_format(bytes: &[u8]) -> Result<(), RecordError> {
+    match serde_json::from_slice::<Version>(bytes) {
+        Ok(Version { version, .. }) => refuse_version(version),
+        Err(_) => Ok(()),
+    }
 }
 
 // Only the class of the error is kept: its text can quote the file.

@@ -17,9 +17,10 @@ use uuid::Uuid;
 use crate::{
     FLUSH_FAILED_FILE, FailReason, LOCK_FILE, Layer, LocalFile, MAX_LAYERS, MAX_RECORD_BYTES,
     MAX_RECOVERIES, PENDING_FILE, Phase, RECORD_DELETED_FILE, RECORD_FILE, Record, RecordError,
-    Replaced, WriteFile, decode_after, encode, encode_after,
+    Replaced, WriteFile, decode_after, encode, encode_after, refuse_other_format,
 };
 
+mod seal;
 #[cfg(test)]
 mod tests;
 
@@ -213,11 +214,13 @@ impl RecordDir {
         let bytes = encode(record)?;
         refuse_stored(record)?;
         let _lock = self.lock()?;
-        match self.load_bytes(RECORD_FILE)? {
-            None if self
-                .open_own(RECORD_DELETED_FILE, OFlag::O_RDONLY)?
-                .is_some() =>
-            {
+        let there = self.load_bytes(RECORD_FILE)?;
+        if let Some(there) = &there {
+            refuse_other_format(there)?;
+        }
+        match there {
+            None if let Some(deleted) = self.load_bytes(RECORD_DELETED_FILE)? => {
+                refuse_other_format(&deleted)?;
                 Err(RecordError::Deleted)
             }
             None if self.flush_marked()? => Err(RecordError::MarkWithoutRecord),
@@ -269,6 +272,26 @@ impl RecordDir {
         .map(drop)
     }
 
+    /// Writes another device ID into a record in phase starting, after the
+    /// add of its number was refused. In another phase it is
+    /// [`RecordError::Invalid`].
+    pub fn set_device_id(
+        &self,
+        identity: &Identity<'_>,
+        device_id: u32,
+    ) -> Result<(), RecordError> {
+        self.change(identity, |record| {
+            let from = record.phase;
+            if from != Phase::Starting {
+                let to = Phase::Starting;
+                return Err(RecordError::PhaseMove { from, to });
+            }
+            record.device_id = device_id;
+            Ok(())
+        })
+        .map(drop)
+    }
+
     /// Writes [`Record::flushed_at_stop`]. See the field for what the caller
     /// must have seen before this call. A record in another phase than
     /// stopping is [`RecordError::Invalid`]. A record that says it already
@@ -286,6 +309,9 @@ impl RecordDir {
     /// starting, on the same write file, and notes `at_ms` as a recovery.
     /// With that time a failed start of it is never taken for the start of
     /// a new write file, which is put at rest.
+    ///
+    /// While a seal has not ended it is [`RecordError::SealUnfinished`]: a
+    /// program would write where the undo of the seal cuts.
     ///
     /// A failed record, and a directory that holds [`FLUSH_FAILED_FILE`],
     /// are [`RecordError::VolumeFailed`]. A record in another phase, or with
@@ -358,6 +384,9 @@ impl RecordDir {
                 return Err(RecordError::VolumeFailed(reason));
             }
             self.refuse_marked()?;
+            if record.coming_write.is_some() || record.held_seal.is_some() {
+                return Err(RecordError::SealUnfinished);
+            }
             if owner_tag.is_none() && from == Phase::Starting && !record.recoveries.is_empty() {
                 return Ok(());
             }
@@ -394,6 +423,9 @@ impl RecordDir {
             if record.write.id != expected_write {
                 return Err(RecordError::NotTheWriteFile);
             }
+            if record.coming_write.is_some() || record.held_seal.is_some() {
+                return Err(RecordError::SealUnfinished);
+            }
             self.refuse_marked()?;
             record.phase = Phase::Stopping;
             record.at_rest = true;
@@ -412,7 +444,8 @@ impl RecordDir {
     /// record is [`RecordError::VolumeFailed`], and any other record that is
     /// not at rest is [`RecordError::NotAtRest`]. The new record is in phase
     /// starting, with no recovery times. It names the same volume and
-    /// another owner tag. Its counters and list version do not go down, and
+    /// another `owner_tag`. Its bind and node counters and its list version do
+    /// not go down, its serve counter is higher, and
     /// its holder changes only with a higher bind counter. Its write file
     /// has an ID and two names that the old record does not use, but for one
     /// case: when neither record lists a layer and both say
@@ -610,90 +643,40 @@ impl RecordDir {
         .map(|record| record.recoveries)
     }
 
-    /// Seals the write file: in one rename it becomes the last layer, and
-    /// `next` becomes the write file with that layer as its parent.
-    ///
-    /// `expected_write` is the ID of the write file that the caller sealed;
-    /// `sealed` must have the same ID. A record with another write file is
-    /// [`RecordError::NotTheWriteFile`]. A record that already shows exactly
-    /// the result of this seal, or that result with a key that the layer got
-    /// since, is a repeat: nothing is written and the call is `Ok`, also on a
-    /// failed record. A failed record takes no new seal:
-    /// [`RecordError::VolumeFailed`]. A record with [`MAX_LAYERS`] layers is
-    /// [`RecordError::LayersFull`]. A record at rest is
-    /// [`RecordError::AtRest`], also for a repeat. A record in phase
-    /// stopping without [`Record::flushed_at_stop`] is
-    /// [`RecordError::NotFlushed`]; the seal takes the mark away with the
-    /// write file that it was about.
-    ///
-    /// This check does not cover a record that does not stop: its program
-    /// can be dead, or nobody may have asked about its last flush. So the
-    /// caller seals such a record only after a sync that ended well and a
-    /// health answer from the program of this device ID and owner tag that
-    /// says that no flush had failed. This crate can check neither.
-    pub fn seal(
+    /// Moves the sealed write file to the layers, for
+    /// [`RecordDir::finish_seal`].
+    fn push_sealed(
         &self,
-        identity: &Identity<'_>,
+        record: &mut Record,
         expected_write: Uuid,
-        sealed: SealedLayer,
-        next: NewWrite,
+        layer: Layer,
+        write: WriteFile,
     ) -> Result<(), RecordError> {
-        if sealed.id != expected_write {
-            return Err(RecordError::SealedLayerId);
+        if record.at_rest {
+            return Err(RecordError::AtRest);
         }
-        let layer = Layer {
-            id: sealed.id,
-            size: sealed.size,
-            key: sealed.key,
-            stored: false,
-            local: Some(sealed.local),
-            object: None,
-        };
-        let write = WriteFile {
-            id: next.id,
-            parent: Some(layer.id),
-            data: next.data,
-            index: next.index,
-        };
-        self.change(identity, |record| {
-            if record.at_rest {
-                return Err(RecordError::AtRest);
-            }
-            // A repeat also finds a layer that has got its object since.
-            let sealed_before = |last: &Layer| {
-                let mut asked = layer.clone();
-                asked.key = asked.key.or_else(|| last.key.clone());
-                asked.stored = last.stored;
-                asked.object = last.object.clone();
-                *last == asked
-            };
-            if record.layers.last().is_some_and(sealed_before) && record.write == write {
-                return Ok(());
-            }
-            if record.write.id != expected_write {
-                return Err(RecordError::NotTheWriteFile);
-            }
-            // A failed volume can have lost a write, and a layer cut from
-            // it would keep that loss.
-            if let Phase::Failed(reason) = record.phase {
-                return Err(RecordError::VolumeFailed(reason));
-            }
-            self.refuse_marked()?;
-            if record.phase == Phase::Stopping && !record.flushed_at_stop {
-                return Err(RecordError::NotFlushed);
-            }
-            if record.layers.len() >= MAX_LAYERS {
-                return Err(RecordError::LayersFull);
-            }
-            // A rest that was asked for was one of the sealed file.
-            record.rest_asked = false;
-            record.layers.push(layer);
-            record.write = write;
-            // What a stop saw says nothing of the new write file.
-            record.flushed_at_stop = false;
-            Ok(())
-        })
-        .map(drop)
+        if record.write.id != expected_write {
+            return Err(RecordError::NotTheWriteFile);
+        }
+        // A failed volume can have lost a write, and a layer cut from
+        // it would keep that loss.
+        if let Phase::Failed(reason) = record.phase {
+            return Err(RecordError::VolumeFailed(reason));
+        }
+        self.refuse_marked()?;
+        if record.phase == Phase::Stopping && !record.flushed_at_stop {
+            return Err(RecordError::NotFlushed);
+        }
+        if record.layers.len() >= MAX_LAYERS {
+            return Err(RecordError::LayersFull);
+        }
+        // A rest that was asked for was one of the sealed file.
+        record.rest_asked = false;
+        record.layers.push(layer);
+        record.write = write;
+        // What a stop saw says nothing of the new write file.
+        record.flushed_at_stop = false;
+        Ok(())
     }
 
     /// Marks the record: its volume was deleted. From then on the record
@@ -1051,6 +1034,12 @@ fn attach(old: &Record, mut new: Record) -> Result<Record, RecordError> {
         if had.is_none_or(|had| had.file != given.file) && used.contains(&&given.file) {
             return Err(RecordError::UsedAgain);
         }
+    }
+    // After the used names: a late copy of an old serve is told that it
+    // gives them again.
+    if new.serve_counter <= old.serve_counter {
+        let (stored, asked) = (old.serve_counter, new.serve_counter);
+        return Err(RecordError::ServeCounterNotHigher { stored, asked });
     }
     let place = |id: Uuid| new.layers.iter().position(|layer| layer.id == id);
     let listed = new.layers.iter().map(|layer| layer.id);

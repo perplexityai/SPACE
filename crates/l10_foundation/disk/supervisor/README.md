@@ -53,6 +53,11 @@ own process as a library.
   `<volumes root>/<volume ID>`, save what is needed, and remove the directory.
   The `StartReport` of the running supervisor keeps listing it until the next
   one starts.
+- `sealed_layer` answers one sealed layer of a volume: the path and length of
+  its file, and no digest yet. `None` says that the volume has no such layer,
+  also when it is to be deleted; whatever cannot be said is an error. It takes
+  no lock. A volume that is marked failed answers too; a record of another boot
+  is an error.
 - `local_layers` answers the sealed layers of a volume that have a file on
   this host, from a record of this boot only. It is the one source from which
   a caller may start an upload or a commit of a layer.
@@ -157,15 +162,15 @@ own process as a library.
   one second: a program that could not write the mark says it only there. A
   sync is done only when that health says that no flush had failed. With no
   answer, a health of another serve or one without the field, it is not
-  known: nothing is written, and a later call may be done. `sync_for_seal`
-  gives no `GoodSync` then, and `rest` marks no record. A failure that only the
+  known: nothing is written, and a later call may be done. `rest` then
+  marks no record. A failure that only the
   health told is kept in memory when the record cannot be written, and a later
   call writes it. It is lost if the supervisor restarts while the program is gone: a serving
   record is then reported lost, and a stopping one has no mark of a good flush.
 - A look for the mark that itself fails says neither: the volume is not known
   to be good, and nothing is written to say that it failed. `open` reports it
   lost, a serve starts no program into service and marks no rest, a sync is not
-  known or an error, and `seal`, `rest`, `stop` and `forget` are errors. A
+  known or an error, and `switch_write_file`, `rest`, `stop` and `forget` are errors. A
   `stop` whose look fails only after the program ended goes on, writes no mark
   of a good flush and answers that it is not known. A later call whose look succeeds goes by what it
   finds.
@@ -186,15 +191,17 @@ own process as a library.
   ends the program and then ends the device. It waits for no sync. Before
   the record moves it asks the program once, for at most one second, whether
   a flush failed, also in a forced stop.
+  A stop that is `Ok` answers a `StopOutcome`, which the caller matches on:
+  `NotEnded` when the device is not known to be gone, and then the caller
+  stops again; else `Clean` when the record says that no flush had failed,
+  `NotClean` when a flush failed or the program answered and then had to be
+  killed, `NotKnown` else.
 - A failed record takes no new seal, whatever the reason: a failed volume can
   have lost a write. A repeat of a seal that was done stays `Ok`.
-- A record in the stopping phase takes a seal only with `flushed_at_stop`.
-  A serving record needs no field: `seal` seals it and takes a `GoodSync`,
-  which only `sync_for_seal` gives, after a good sync of that device and a
-  health of that serve that says that no flush had failed. The limits:
-  `RecordDir::seal` asks for no such value; a write after the sync is not
-  seen, so the caller stops the writes first; and the program is not asked
-  again at the seal. `stop` writes that
+- A record in the stopping phase finishes a seal only with `flushed_at_stop`.
+  A serving record needs no field: `switch_write_file` seals it, after the
+  program synced the write file with writes held and then said that no flush
+  had failed. `stop` writes that
   field after a clean stop whose program said that no flush had failed,
   answered the request and ended without a kill, with no sync still running.
   A forced stop, a kill, a silent program and a program that does not send
@@ -282,6 +289,8 @@ program, for both sides. A program takes three requests:
 
 - `health`: how it is.
 - `stop`: end the serving.
+- `seal_hold`, `seal_switch`, `seal_go_on`: the three requests of a seal. `switch_write_file` sends
+  them.
 - `rest`: take no further write, unless the write file holds writes since
   the last seal. `rest` sends it.
 
@@ -294,6 +303,39 @@ is done after it, also when the call is an error.
 
 Every path and every limit comes from the `Config`. `Duration::MAX` as a
 limit means no limit.
+
+## The switch of the write file
+
+`switch_write_file` seals the write file of a serving volume and gives it a
+new one. The program holds writes from the first request to the go-on, and
+only the go-on lets them go on: no time limit sends it. The record says the ID
+of the seal before the first request, the coming file and the old lengths
+before the seal's first byte, and the result before the go-on. Until the
+second request is answered it is repeated, also by a later supervisor. A hold
+of more than two seconds is said as an error, again each minute, and the gauge
+`disk.supervisor.seal.oldest_hold_ms` says the age of the oldest one. While a
+seal has not ended, the volume takes no other switch, no rest and no repeat of
+its serve; `stop` and `forget` still work. After such a `stop`, `serve_again`
+is refused as `SealUnfinished`, and asks and starts nothing, until the seal has
+ended.
+
+When the `Host` says that the program is gone, a seal that the record does not
+say as finished is undone through `SealUndo`, the disk engine's part: the old
+data file is cut to the noted length and synced, its header is checked against
+the record, the coming file is removed, and the record drops the seal. Only a
+named `Mismatch` fails the volume and keeps its files: data in the coming file,
+another index length, a data file shorter than noted, a missing file or
+another header fail it as `SealFailed`. A failed sync of the cut file fails it
+as `FlushFailed`, because a new open of the file is not told of that failure
+and a second sync would end well. The record says `syncing` from before that
+sync until it ended well, so a supervisor that ends in between, or a power
+loss, leaves a volume that is not opened again, also when nothing was lost.
+This covers the supervisor's own sync and not one that a `SealUndo` makes
+inside its cut: that one must end this way too before the first real seal.
+After any other error nothing fails: the record
+stays as it is, the volume is not served, the cause is logged, and the undo is
+made again from its first step. The crate has no real `SealUndo` yet, and the
+undo serves no volume again by itself.
 
 ## Not proven here
 

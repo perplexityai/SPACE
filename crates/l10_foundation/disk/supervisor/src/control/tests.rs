@@ -11,6 +11,7 @@ use tokio::time::Instant;
 
 use super::*;
 use crate::stand_in::{Rig, own_uid};
+use pplx_space_disk_record::WriteFile;
 
 /// A limit that no test reaches.
 const LONG: Duration = Duration::from_secs(20);
@@ -24,6 +25,9 @@ impl ControlHandler for Says {
             Request::Health => Answer::Health(self.0.clone()),
             Request::Stop => Answer::Stopped,
             Request::Rest => Answer::HoldsWrites,
+            Request::SealHold(_) | Request::SealSwitch(_) | Request::SealGoOn(_) => {
+                Answer::Refused(Refusal::UnknownVerb)
+            }
         }
     }
 }
@@ -37,6 +41,7 @@ fn health(phase: MgrPhase) -> Health {
         block: None,
         mappings: None,
         flush_failed: None,
+        took_write: None,
     }
 }
 
@@ -152,6 +157,11 @@ async fn a_health_goes_round_in_every_phase_with_and_without_the_fields_that_may
             let served = serve(says.clone());
             assert_eq!(ask(&served.socket).await, says);
         }
+        for took_write in [None, Some(false), Some(true)] {
+            says.took_write = took_write;
+            let served = serve(says.clone());
+            assert_eq!(ask(&served.socket).await, says);
+        }
     }
 }
 
@@ -197,11 +207,12 @@ fn the_lines_are_the_documented_bytes() {
     });
     all.mappings = Some(3);
     all.flush_failed = Some(true);
+    all.took_write = Some(false);
     assert_eq!(
         answer(Answer::Health(all)),
         "{\"version\":1,\"answer\":\"health\",\"phase\":\"failed\",\"reason\":\"a made-up reason\",\
          \"device_id\":7,\"owner_tag\":9,\"oldest_request_age_ms\":1500,\
-         \"block\":{\"major\":250,\"minor\":7},\"mappings\":3,\"flush_failed\":true}\n"
+         \"block\":{\"major\":250,\"minor\":7},\"mappings\":3,\"flush_failed\":true,\"took_write\":false}\n"
     );
     let text = answer(Answer::Health(health(MgrPhase::Starting)));
     assert_eq!(text.matches("starting").count(), 1);
@@ -579,6 +590,15 @@ async fn a_program_that_does_not_know_the_request_refuses_it_by_name() {
     let (_temp, socket) = answers(line(unknown));
     let controls: [&dyn Control; 2] = [&SocketControl, &Before];
     for control in controls {
+        let write = Uuid::from_u128(1);
+        let seal = Uuid::from_u128(9);
+        let held = control
+            .seal_hold(&socket, SealHold { seal, write }, LONG)
+            .await;
+        assert!(
+            matches!(held, Err(ControlError::Refused(Refusal::UnknownVerb))),
+            "{held:?}"
+        );
         let refused = control.rest(&socket, LONG).await;
         assert!(
             matches!(refused, Err(ControlError::Refused(Refusal::UnknownVerb))),
@@ -616,5 +636,227 @@ async fn an_answer_to_rest_that_is_none_of_its_two_is_never_resting() {
             matches!(got, Err(ControlError::OtherAnswer)),
             "{kind}: {got:?}"
         );
+    }
+}
+
+/// The write file to come, as the requests of a seal name it.
+fn coming(number: u128) -> WriteFile {
+    WriteFile {
+        id: Uuid::from_u128(number),
+        parent: None,
+        data: format!("data-{number}"),
+        index: format!("index-{number}"),
+    }
+}
+
+#[test]
+fn the_lines_of_a_seal_are_these_bytes_and_are_read_back() {
+    let (write, next) = (Uuid::from_u128(1), Uuid::from_u128(2));
+    let seal = Uuid::from_u128(3);
+    let id = |number: u8| format!(r#""00000000-0000-0000-0000-00000000000{number}""#);
+    let (one, two, three) = (id(1), id(2), id(3));
+    let requests = [
+        (
+            Request::SealHold(SealHold { seal, write }),
+            format!(r#"{{"version":1,"verb":"seal_hold","seal":{three},"write":{one}}}"#),
+        ),
+        (
+            Request::SealSwitch(SealSwitch {
+                seal,
+                write,
+                coming: coming(2),
+            }),
+            format!(
+                r#"{{"version":1,"verb":"seal_switch","seal":{three},"write":{one},"coming":{{"id":{two},"data":"data-2","index":"index-2"}}}}"#
+            ),
+        ),
+        (
+            Request::SealGoOn(SealGoOn { seal, write }),
+            format!(r#"{{"version":1,"verb":"seal_go_on","seal":{three},"write":{one}}}"#),
+        ),
+    ];
+    for (request, text) in requests {
+        assert_eq!(encode_request(request.clone()).unwrap(), line(&text));
+        assert_eq!(decode_request(&line(&text)), Ok(request));
+    }
+    let held = |took_write| {
+        Answer::SealHeld(SealHeld {
+            seal,
+            write,
+            length: 3,
+            index_length: 4,
+            virtual_size: 5,
+            took_write,
+        })
+    };
+    let lengths = r#""length":3,"index_length":4,"virtual_size":5"#;
+    let mut answers = vec![
+        (
+            held(Some(false)),
+            format!(
+                r#"{{"version":1,"answer":"seal_held","seal":{three},"write":{one},{lengths},"took_write":false}}"#
+            ),
+        ),
+        (
+            held(None),
+            format!(
+                r#"{{"version":1,"answer":"seal_held","seal":{three},"write":{one},{lengths}}}"#
+            ),
+        ),
+        (
+            Answer::SealSwitched(SealSwitched {
+                seal,
+                write,
+                coming: next,
+                length: 3,
+            }),
+            format!(
+                r#"{{"version":1,"answer":"seal_switched","seal":{three},"write":{one},"length":3,"coming":{two}}}"#
+            ),
+        ),
+        (
+            Answer::SealGoingOn(SealGoingOn {
+                seal,
+                write,
+                current: next,
+            }),
+            format!(
+                r#"{{"version":1,"answer":"seal_going_on","seal":{three},"write":{one},"current":{two}}}"#
+            ),
+        ),
+    ];
+    for (refusal, name) in [
+        (SealRefusal::NotHeld, "not_held"),
+        (SealRefusal::OtherFile, "other_file"),
+        (SealRefusal::Undone, "undone"),
+        (SealRefusal::Failed, "failed"),
+    ] {
+        let text = format!(r#"{{"version":1,"answer":"seal_refused","refusal":"{name}"}}"#);
+        answers.push((Answer::SealRefused(refusal), text));
+    }
+    for (answer, text) in answers {
+        assert_eq!(encode_answer(&answer).unwrap(), line(&text));
+        assert_eq!(decode_answer(&line(&text)).unwrap(), answer);
+    }
+}
+
+#[test]
+fn a_seal_line_without_a_field_that_it_needs_is_malformed() {
+    let write = "00000000-0000-0000-0000-000000000001";
+    for request in [
+        r#"{"version":1,"verb":"seal_hold"}"#.to_owned(),
+        format!(r#"{{"version":1,"verb":"seal_hold","write":"{write}"}}"#),
+        format!(r#"{{"version":1,"verb":"seal_go_on","seal":"{write}","write":7}}"#),
+        format!(r#"{{"version":1,"verb":"seal_switch","seal":"{write}","write":"{write}"}}"#),
+    ] {
+        let read = decode_request(&line(&request));
+        assert_eq!(read, Err(Refusal::Malformed), "{request}");
+    }
+    // A verb that this side does not know is that, whatever it holds.
+    let later = line(r#"{"version":1,"verb":"seal_later","write":7}"#);
+    assert_eq!(decode_request(&later), Err(Refusal::UnknownVerb));
+    let held = format!(
+        r#"{{"version":1,"answer":"seal_held","seal":"{write}","write":"{write}","length":1,"virtual_size":1}}"#
+    );
+    let got = decode_answer(&line(&held));
+    assert!(matches!(got, Err(ControlError::Malformed)), "{got:?}");
+}
+
+/// A served volume, its program's socket and its write file.
+async fn sealable() -> (Rig, crate::Supervisor, Uuid, PathBuf, Uuid) {
+    let rig = Rig::new();
+    let (supervisor, _) = rig.start().await;
+    let spec = rig.spec(1);
+    supervisor.serve(spec.clone()).await.unwrap();
+    let socket = rig.config.socket_of(spec.id);
+    (rig, supervisor, spec.id, socket, spec.write.id)
+}
+
+#[tokio::test]
+async fn a_program_holds_writes_from_the_hold_to_the_go_on_and_repeats_its_first_answers() {
+    let (rig, _supervisor, volume, socket, write) = sealable().await;
+    let program = rig.host.stand_in(volume);
+    assert!(program.guest_write());
+    let seal = Uuid::from_u128(9);
+    let hold = async || {
+        let asked = SocketControl.seal_hold(&socket, SealHold { seal, write }, LONG);
+        asked.await.unwrap()
+    };
+    let switch = async |number| {
+        let coming = coming(number);
+        let ask = SealSwitch {
+            seal,
+            write,
+            coming,
+        };
+        SocketControl.seal_switch(&socket, ask, LONG).await.unwrap()
+    };
+    let go_on = async || {
+        let asked = SocketControl.seal_go_on(&socket, SealGoOn { seal, write }, LONG);
+        asked.await.unwrap()
+    };
+    assert_eq!(switch(2).await, Err(SealRefusal::NotHeld));
+    let held = hold().await.unwrap();
+    assert_eq!(held.took_write, Some(true));
+    assert!(!program.guest_write());
+
+    let switched = switch(2).await.unwrap();
+    assert_eq!(switched.coming, coming(2).id);
+    assert!(switched.length > held.length);
+    assert!(!program.guest_write());
+    // The repeats: the first answer, and nothing done twice.
+    assert_eq!(hold().await, Ok(held));
+    assert_eq!(switch(2).await, Ok(switched));
+    assert_eq!(switch(3).await, Err(SealRefusal::OtherFile));
+
+    let going = go_on().await.unwrap();
+    assert_eq!(going.current, coming(2).id);
+    assert_eq!(go_on().await, Ok(going));
+    assert!(program.guest_write());
+    // The go-on closed the seal ID.
+    assert_eq!(hold().await, Err(SealRefusal::NotHeld));
+    assert_eq!(switch(2).await, Err(SealRefusal::NotHeld));
+}
+
+#[tokio::test]
+async fn a_go_on_closes_a_seal_that_the_program_never_saw_and_releases_no_other() {
+    let (rig, _supervisor, volume, socket, write) = sealable().await;
+    let program = rig.host.stand_in(volume);
+    let (held, late) = (Uuid::from_u128(8), Uuid::from_u128(9));
+    let hold = async |seal| {
+        let asked = SocketControl.seal_hold(&socket, SealHold { seal, write }, LONG);
+        asked.await.unwrap()
+    };
+    hold(held).await.unwrap();
+    let go_on = SealGoOn { seal: late, write };
+    let going = SocketControl.seal_go_on(&socket, go_on, LONG).await;
+    assert_eq!(going.unwrap().map(|going| going.current), Ok(write));
+    assert!(!program.guest_write());
+    assert_eq!(hold(late).await, Err(SealRefusal::NotHeld));
+}
+
+#[tokio::test]
+async fn a_switch_that_was_undone_goes_on_with_the_old_file_and_a_failed_one_never() {
+    for (refusal, goes_on) in [(SealRefusal::Undone, true), (SealRefusal::Failed, false)] {
+        let (rig, _supervisor, volume, socket, write) = sealable().await;
+        let program = rig.host.stand_in(volume);
+        program.refuse_switch(refusal);
+        let seal = Uuid::from_u128(9);
+        let held = SocketControl.seal_hold(&socket, SealHold { seal, write }, LONG);
+        held.await.unwrap().unwrap();
+        let ask = SealSwitch {
+            seal,
+            write,
+            coming: coming(2),
+        };
+        let switched = SocketControl.seal_switch(&socket, ask, LONG);
+        assert_eq!(switched.await.unwrap(), Err(refusal));
+        let going = SocketControl.seal_go_on(&socket, SealGoOn { seal, write }, LONG);
+        let going = going.await.unwrap();
+        assert_eq!(
+            going.map(|going| going.current).ok(),
+            goes_on.then_some(write)
+        );
+        assert_eq!(program.guest_write(), goes_on);
     }
 }

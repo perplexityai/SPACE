@@ -19,7 +19,7 @@ use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::Instant;
 use uuid::Uuid;
 
-use crate::control::{Control, ControlError, Health, MgrPhase};
+use crate::control::{Control, ControlError, Health, MgrPhase, NUMBER_TAKEN};
 use crate::scan::{Scan, read_record, scan};
 #[cfg(test)]
 use crate::sweep::Hook;
@@ -29,13 +29,15 @@ use crate::sweep::{
 use crate::sync::{AFTER_CLOSE, DeviceSync, Hold, Job, ServeId, runs_sync};
 use crate::{
     CloseError, Config, Devices, Ended, Endpoint, Error, FillError, Host, HostState, MgrSpec,
-    OwnerTags, StartFailure, Unreadable, VolumeList, Why, after, metrics, within,
+    OwnerTags, SealUndo, StartFailure, Unreadable, VolumeList, Why, after, metrics, within,
 };
 
 /// The mode of a volume's directory that the supervisor makes.
 const DIRECTORY_MODE: u32 = 0o700;
 /// The text for a fill that does not answer.
 pub(crate) const NO_ANSWER: &str = "no answer within the limit";
+/// Why a start ends after a refused add whose number may still hold ours.
+pub(crate) const NUMBER_NOT_KNOWN: &str = "not known whether our device is off the refused ID";
 
 /// The volume to serve, as the caller gives it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,6 +52,9 @@ pub struct VolumeSpec {
     pub list_version: u64,
     /// A counter of the caller; the record stores it.
     pub node_counter: u64,
+    /// The caller's number of this serve, never 0. The record keeps it. A
+    /// new attach gives a higher one; a repeat of a serve gives the same.
+    pub serve_counter: u64,
     /// The sealed layers, oldest first.
     pub layers: Vec<Layer>,
     /// The file that takes the volume's writes.
@@ -82,9 +87,66 @@ pub struct Stopped {
     pub flush: LastFlush,
 }
 
+/// How a stop ended, for the caller to match on.
+///
+/// [`StopOutcome::NotEnded`] is not a stop that is done: the device is not
+/// known to be gone, so the caller stops the volume again. The record, the
+/// device ID and the write file stay held until then. It wins over the other
+/// kinds, and [`Stopped::flush`] still says a failed flush.
+///
+/// Only [`StopOutcome::Clean`] says that no flush of the serve had failed, the
+/// last one included, and that its device is gone. A failed flush stays one
+/// after a later good one: the record keeps it, and a program keeps its word
+/// until it ends.
+#[must_use = "only StopOutcome::Clean says that the volume ended well"]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopOutcome {
+    /// The device is not known to be ended: [`DeviceEnd::NotInTime`].
+    NotEnded(Stopped),
+    /// The record says that no flush had failed, [`LastFlush::NoneFailed`],
+    /// and the device is ended or was not there.
+    Clean(Stopped),
+    /// A flush failed, or the program answered the request to end, did not
+    /// end in time and was killed.
+    NotClean(Stopped),
+    /// Nothing says either: the program did not answer, a forced stop asked
+    /// it nothing, it did not say that no flush had failed, a sync still
+    /// ran, or the ID holds another's device ([`DeviceEnd::NotOurs`]). A
+    /// volume whose ID another's device took never answers `Clean`, also
+    /// when its last flush was good. A repeat of a clean
+    /// stop answers from the record: it is `Clean` when an earlier stop of
+    /// that serve wrote the good flush and the device is gone now.
+    NotKnown(Stopped),
+}
+
+impl StopOutcome {
+    fn of(stopped: Stopped) -> Self {
+        match (stopped.device, stopped.flush) {
+            (DeviceEnd::NotInTime, _) => Self::NotEnded(stopped),
+            (DeviceEnd::Ended | DeviceEnd::NotThere, LastFlush::NoneFailed) => Self::Clean(stopped),
+            (_, LastFlush::Failed) => Self::NotClean(stopped),
+            (_, LastFlush::NotKnown) if stopped.clean_answered && stopped.killed => {
+                Self::NotClean(stopped)
+            }
+            _ => Self::NotKnown(stopped),
+        }
+    }
+
+    /// What the stop saw, for a test that is not about the kind.
+    #[cfg(test)]
+    pub(crate) fn seen(self) -> Stopped {
+        match self {
+            Self::NotEnded(seen)
+            | Self::Clean(seen)
+            | Self::NotClean(seen)
+            | Self::NotKnown(seen) => seen,
+        }
+    }
+}
+
 /// What this stop knows of the volume's last flush. A repeat of a stop
-/// sees no program and answers [`LastFlush::NotKnown`]; the record keeps
-/// what the first one saw.
+/// answers [`LastFlush::NoneFailed`] when the record says that an earlier
+/// stop of the same serve saw it, and [`LastFlush::NotKnown`] else.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LastFlush {
     /// A flush failed, and the record says so.
@@ -92,7 +154,8 @@ pub enum LastFlush {
     /// Not known. A layer made of such a write file is not known to be good.
     NotKnown,
     /// The program said that no flush had failed, then answered the request
-    /// to end and ended without a kill, and the record says so.
+    /// to end and ended without a kill, and the record says so, from this
+    /// stop or an earlier one of the same serve.
     NoneFailed,
 }
 
@@ -152,8 +215,9 @@ pub enum DeviceEnd {
     /// The device is another's and stays. This is an answer only for a volume
     /// that failed as not ours; for any other it is [`Error::Device`].
     NotOurs,
-    /// No answer within [`Config::device_limit`]. The device is not known to
-    /// be ended; the call to end it runs on.
+    /// The device is not known to be ended: no answer within
+    /// [`Config::device_limit`], and the call to end it runs on, or an answer
+    /// of [`Ended::StillHeld`] or [`Ended::NotKnown`].
     NotInTime,
 }
 
@@ -194,6 +258,8 @@ pub struct Parts {
     pub tags: Arc<dyn OwnerTags>,
     /// Holds a device open and syncs it.
     pub sync: Arc<dyn DeviceSync>,
+    /// Undoes a seal whose program is gone.
+    pub undo: Arc<dyn SealUndo>,
 }
 
 /// A point of a verb. A test stops a supervisor at one, as the end of its
@@ -219,6 +285,18 @@ pub(crate) enum Step {
     ReplaceChecked,
     ReplaceRecorded,
     FailedStartEnded,
+    SealOpened,
+    SealHeld,
+    SealRecorded,
+    SealDropped,
+    SealSwitched,
+    SealFinished,
+    SealWentOn,
+    UndoChecked,
+    UndoSyncing,
+    UndoCut,
+    UndoRemoved,
+    UndoDropped,
 }
 
 /// What [`Supervisor::open`] found for one record of this boot.
@@ -270,6 +348,8 @@ pub struct OpenReport {
 /// One volume in memory. A later task that watches a volume keeps its own
 /// state here.
 pub(crate) struct Entry {
+    /// The ID that a new attach picked, until its record names it.
+    pub(crate) coming_id: Option<u32>,
     pub(crate) device_id: u32,
     pub(crate) owner_tag: u64,
     state: VolumeState,
@@ -301,6 +381,7 @@ pub(crate) struct Entry {
 impl Entry {
     fn new((device_id, owner_tag): ServeId, state: VolumeState) -> Self {
         Self {
+            coming_id: None,
             device_id,
             owner_tag,
             state,
@@ -343,12 +424,23 @@ pub(crate) struct Inner {
     devices: Arc<dyn Devices>,
     pub(crate) tags: Arc<dyn OwnerTags>,
     sync: Arc<dyn DeviceSync>,
+    pub(crate) undo: Arc<dyn SealUndo>,
     /// A count that grows with each change of a volume's state.
     changes: watch::Sender<u64>,
     /// One lock for each volume: its verbs run one at a time.
     pub(crate) locks: Arc<KeyedLock<Uuid>>,
     /// An entry for each record of this boot, in every phase.
     entries: Mutex<HashMap<Uuid, Entry>>,
+    /// The volumes whose program may hold writes for a seal, and since when
+    /// this supervisor knows it.
+    pub(crate) holds: Mutex<HashMap<Uuid, tokio::time::Instant>>,
+    /// Coming write files of seals whose record may say that a sync runs,
+    /// while this process knows that none failed: none was made since that
+    /// was written, or it ended well.
+    pub(crate) sync_not_lost: Mutex<HashSet<Uuid>>,
+    /// Set by a test: the next sync of a cut data file fails.
+    #[cfg(test)]
+    pub(crate) fail_cut_sync: AtomicBool,
     /// Device IDs of forgotten volumes whose device is another's.
     foreign: Mutex<HashSet<u32>>,
     /// The volumes whose deletion a forget asked for and could not mark in
@@ -380,6 +472,9 @@ pub(crate) struct Inner {
     /// before its work.
     #[cfg(test)]
     pub(crate) unwritable: Mutex<HashSet<Uuid>>,
+    /// Every change of a record fails in the same way, until a test clears it.
+    #[cfg(test)]
+    pub(crate) fail_changes: AtomicBool,
     /// Set by a test: the read of a record that brings this count to zero
     /// fails. Zero fails no read.
     #[cfg(test)]
@@ -408,7 +503,7 @@ pub(crate) struct Inner {
 }
 
 /// The proof that a close waits: held for one step that writes.
-type Gate<'a> = RwLockReadGuard<'a, bool>;
+pub(crate) type Gate<'a> = RwLockReadGuard<'a, bool>;
 
 /// The supervisor of the ublk-mgr programs of the volumes under one root.
 /// A clone is another handle to the same supervisor.
@@ -525,12 +620,23 @@ pub(crate) fn same_serve(record: &Record, spec: &VolumeSpec) -> Result<(), Why> 
     let same = record.holder == spec.holder
         && record.list_version == spec.list_version
         && record.node_counter == spec.node_counter
+        && record.serve_counter == spec.serve_counter
         && record.layers.len() == spec.layers.len()
         // A replace takes over a key, a local file and its digest that the
         // list did not give; a repeat of that serve gives none again.
         && record.layers.iter().zip(&spec.layers).all(|(here, asked)| here.is_listed_as(asked))
         && record.write == spec.write;
     if same { Ok(()) } else { Err(Why::OtherSpec) }
+}
+
+/// What [`Inner::draw_again`] did.
+enum Drawn {
+    /// The record has another ID.
+    Another,
+    /// No other ID can be had; the record is as it was.
+    NoNumber,
+    /// Not shown that the old ID holds nothing of ours; nothing was changed.
+    NotShown,
 }
 
 /// Whether the program that answers is the one of the record.
@@ -816,6 +922,18 @@ impl Inner {
         }
     }
 
+    /// Looks after each seal that the records say has not ended.
+    async fn tend_held(self: &Arc<Self>) {
+        let volumes: Vec<Uuid> = self.entries().keys().copied().collect();
+        for volume in volumes {
+            match self.read(volume).await {
+                Ok(Some(record)) if record.held_seal.is_some() => self.tend(volume),
+                Ok(_) => {}
+                Err(error) => tracing::error!(%volume, %error, "a seal may not have ended"),
+            }
+        }
+    }
+
     /// The serves with a failed flush that no record is known to say, in
     /// the order of their volumes.
     fn unrecorded(entries: &HashMap<Uuid, Entry>) -> Vec<(Uuid, ServeId)> {
@@ -1043,12 +1161,16 @@ impl Inner {
 
     /// Ends the device of one serve of the volume, whose record is in `phase`.
     /// `held` is the volume's lock: it is given up before the wait.
+    ///
+    /// The caller has seen the program gone, as [`Host`] says it, before it
+    /// calls this: no add of ours can land after that. So
+    /// [`DeviceEnd::NotOurs`] says that our device is gone too, since a
+    /// number holds one device and a device does not move.
     pub(crate) async fn end_device(
         &self,
         held: impl Sized,
         volume: Uuid,
         serve: ServeId,
-        phase: Phase,
     ) -> Result<DeviceEnd, Error> {
         // A close waits for this step, as for a call that ends a program.
         let _writing = self.writing().await?;
@@ -1064,11 +1186,20 @@ impl Inner {
             source: source.into(),
         };
         let lost = || Error::Task("the end of a device had no answer".to_owned());
-        match answered.ok_or_else(lost)?.map_err(failed)? {
-            Ended::Ended => Ok(DeviceEnd::Ended),
-            Ended::NotThere => Ok(DeviceEnd::NotThere),
-            Ended::NotOurs if phase == Phase::Failed(FailReason::NotOurs) => Ok(DeviceEnd::NotOurs),
-            Ended::NotOurs => Err(failed("the device has another owner tag".to_owned())),
+        let ended = answered.ok_or_else(lost)?.map_err(failed)?;
+        match ended {
+            Ended::Ended | Ended::NotThere => {
+                self.foreign().remove(&serve.0);
+                Ok(match ended {
+                    Ended::Ended => DeviceEnd::Ended,
+                    _ => DeviceEnd::NotThere,
+                })
+            }
+            Ended::NotOurs => {
+                self.foreign().insert(serve.0);
+                Ok(DeviceEnd::NotOurs)
+            }
+            Ended::StillHeld | Ended::NotKnown => Ok(DeviceEnd::NotInTime),
         }
     }
 
@@ -1141,7 +1272,7 @@ impl Inner {
     }
 
     /// Runs one call that acts on a program, as one step that writes.
-    async fn step<T>(&self, call: impl Future<Output = T>) -> Result<T, Error> {
+    pub(crate) async fn step<T>(&self, call: impl Future<Output = T>) -> Result<T, Error> {
         let _gate = self.writing().await?;
         Ok(call.await)
     }
@@ -1239,12 +1370,15 @@ impl Inner {
         });
         let changed = done.await?;
         #[cfg(test)]
-        let changed = changed.and_then(|()| match self.fail_next_change.swap(false, SeqCst) {
-            true => Err(record_error(
-                volume,
-                RecordError::Io(io::Error::other("a test failed this sync")),
-            )),
-            false => Ok(()),
+        let changed = changed.and_then(|()| {
+            let once = self.fail_next_change.swap(false, SeqCst);
+            match once || self.fail_changes.load(SeqCst) {
+                true => Err(record_error(
+                    volume,
+                    RecordError::Io(io::Error::other("a test failed this sync")),
+                )),
+                false => Ok(()),
+            }
         });
         changed
     }
@@ -1315,8 +1449,7 @@ impl Inner {
         volume: Uuid,
         serve: ServeId,
     ) -> Result<DeviceEnd, Error> {
-        let phase = Phase::Failed(FailReason::NotOurs);
-        self.end_device(held, volume, serve, phase).await
+        self.end_device(held, volume, serve).await
     }
 
     /// Removes the tree of a volume whose record is marked deleted.
@@ -1326,6 +1459,42 @@ impl Inner {
         self.at(Step::ForgetRemoved).await;
         self.remove_entry(volume);
         Ok(())
+    }
+
+    /// The record of `volume` whose write file this holder and bind can
+    /// have removed now. The caller holds the volume's lock.
+    async fn to_remove(
+        &self,
+        volume: Uuid,
+        holder: &str,
+        bind_counter: u64,
+    ) -> Result<Record, Error> {
+        let record = self.read(volume).await?;
+        let mut record = record.ok_or(Error::NoRecord { volume })?;
+        let refused = |record: &Record, why| {
+            let phase = record.phase;
+            Err(Error::Refused { volume, phase, why })
+        };
+        if record.deleted || self.unmarked().contains(&volume) {
+            return refused(&record, Why::Deleted);
+        }
+        if record.bind_counter != bind_counter {
+            return refused(&record, Why::OtherBind);
+        }
+        if record.holder != holder {
+            return refused(&record, Why::OtherHolder);
+        }
+        self.settle(volume, &mut record).await?;
+        match record.phase {
+            Phase::Failed(_) => return refused(&record, Why::Ended),
+            Phase::Starting | Phase::Serving => return refused(&record, Why::NotStopped),
+            Phase::Stopping if !record.at_rest => return refused(&record, Why::NotAtRest),
+            Phase::Stopping => {}
+        }
+        if let Some(why) = stays(&record, Named::WriteFile) {
+            return refused(&record, why);
+        }
+        Ok(record)
     }
 
     /// Frees the volume's device ID after a change of its record that
@@ -1344,7 +1513,11 @@ impl Inner {
     }
 
     /// One health call that ends within `limit`, whatever the fill does.
-    async fn health(&self, volume: Uuid, limit: Duration) -> Result<Health, ControlError> {
+    pub(crate) async fn health(
+        &self,
+        volume: Uuid,
+        limit: Duration,
+    ) -> Result<Health, ControlError> {
         let socket = self.config.socket_of(volume);
         let call = self.control.health(&socket, limit);
         within(after(limit), call)
@@ -1555,6 +1728,51 @@ impl Inner {
         Ok(())
     }
 
+    /// Picks the lowest free device ID for `volume`, whose own it may be,
+    /// and lets `take` hold it while the entries are locked. With none free,
+    /// each ID that held another's device is asked again first.
+    async fn take_device_id(
+        &self,
+        volume: Uuid,
+        take: impl Fn(&mut HashMap<Uuid, Entry>, u32),
+    ) -> Result<u32, Error> {
+        let pick = || {
+            let mut entries = self.entries();
+            let mut taken = self.foreign().clone();
+            for (other, entry) in entries.iter() {
+                if *other != volume {
+                    taken.extend([entry.device_id].into_iter().chain(entry.coming_id));
+                }
+            }
+            let first = self.config.first_device_id;
+            let mut range = first..first.saturating_add(self.config.device_id_count);
+            let device_id = range.find(|device_id| !taken.contains(device_id))?;
+            take(&mut entries, device_id);
+            Some(device_id)
+        };
+        if let Some(device_id) = pick() {
+            return Ok(device_id);
+        }
+        self.ask_foreign(volume).await?;
+        pick().ok_or(Error::NoDeviceId { volume })
+    }
+
+    /// Frees each ID of another's device that has no device now. The end is
+    /// asked with a tag that no device has, so it ends none.
+    async fn ask_foreign(&self, volume: Uuid) -> Result<(), Error> {
+        let held: Vec<u32> = self.foreign().iter().copied().collect();
+        let deadline = after(self.config.device_limit);
+        for device_id in held {
+            let tag = self.tags.next();
+            let tag = tag.map_err(|source| Error::Tag { volume, source })?;
+            let asked = within(deadline, self.devices.end(device_id, tag)).await;
+            if matches!(asked, Some(Ok(Ended::NotThere))) {
+                self.foreign().remove(&device_id);
+            }
+        }
+        Ok(())
+    }
+
     /// Takes a free device ID, makes the volume's directory and writes the
     /// first record of the volume, in phase starting.
     async fn create(&self, spec: VolumeSpec) -> Result<Record, Error> {
@@ -1563,18 +1781,11 @@ impl Inner {
         // Before anything is taken or written: with no tag there is no serve.
         let tag = self.tags.next();
         let owner_tag = tag.map_err(|source| Error::Tag { volume, source })?;
-        let device_id = {
-            let mut entries = self.entries();
-            let mut taken = self.foreign().clone();
-            taken.extend(entries.values().map(|entry| entry.device_id));
-            let first = self.config.first_device_id;
-            let mut range = first..first.saturating_add(self.config.device_id_count);
-            let free = range.find(|device_id| !taken.contains(device_id));
-            let device_id = free.ok_or(Error::NoDeviceId { volume })?;
+        let take = |entries: &mut HashMap<Uuid, Entry>, device_id| {
             let entry = Entry::new((device_id, owner_tag), VolumeState::Starting);
             entries.insert(volume, entry);
-            device_id
         };
+        let device_id = self.take_device_id(volume, take).await?;
         self.changed();
         let record = Record {
             boot_id: self.config.boot_id.clone(),
@@ -1583,6 +1794,7 @@ impl Inner {
             bind_counter: spec.bind_counter,
             list_version: spec.list_version,
             node_counter: spec.node_counter,
+            serve_counter: spec.serve_counter,
             layers: spec.layers,
             write: spec.write,
             device_id,
@@ -1595,6 +1807,8 @@ impl Inner {
             rest_asked: false,
             recoveries: Vec::new(),
             deleted: false,
+            coming_write: None,
+            held_seal: None,
         };
         let new = record.clone();
         match self
@@ -1646,6 +1860,9 @@ impl Inner {
                         }
                         MgrPhase::Starting => last = "the program starts".to_owned(),
                         MgrPhase::Stopping => return Err(StartFailure::MgrStopping),
+                        MgrPhase::Failed(reason) if reason == NUMBER_TAKEN => {
+                            return Err(StartFailure::NumberTaken);
+                        }
                         MgrPhase::Failed(reason) => return Err(StartFailure::MgrFailed(reason)),
                     }
                 }
@@ -1660,6 +1877,48 @@ impl Inner {
         }
     }
 
+    /// After a refused add. Another number is drawn only when both are
+    /// shown: our program has ended, and the device at the old number is
+    /// another's or is not there, with no add of ours open. Then the old
+    /// number is listed as another's and the new one goes into the record.
+    async fn draw_again(
+        &self,
+        volume: Uuid,
+        record: &mut Record,
+        deadline: Option<Instant>,
+    ) -> Result<Drawn, Error> {
+        let kill = within(after(self.config.stop_limit), self.host.stop(volume, true));
+        if !matches!(kill.await, Some(Ok(()))) || self.gone(volume).await.is_err() {
+            return Ok(Drawn::NotShown);
+        }
+        // The fill ends the device only if it has our tag. One of our tag is
+        // an end too, and yet no proof that the refused add was the only one.
+        let serve = (record.device_id, record.owner_tag);
+        let end = within(deadline, self.end_device((), volume, serve)).await;
+        if !matches!(end, Some(Ok(DeviceEnd::NotOurs | DeviceEnd::NotThere))) {
+            return Ok(Drawn::NotShown);
+        }
+        self.foreign().insert(record.device_id);
+        let coming = |entries: &mut HashMap<Uuid, Entry>, device_id| {
+            if let Some(entry) = entries.get_mut(&volume) {
+                entry.coming_id = Some(device_id);
+            }
+        };
+        let Ok(device_id) = self.take_device_id(volume, coming).await else {
+            return Ok(Drawn::NoNumber);
+        };
+        let of = record.clone();
+        let gate = self.writing().await?;
+        let draw = move |dir: &RecordDir| dir.set_device_id(&of.identity(), device_id);
+        self.while_busy(&gate, volume, deadline, draw).await?;
+        record.device_id = device_id;
+        if let Some(entry) = self.entries().get_mut(&volume) {
+            entry.device_id = device_id;
+            entry.coming_id = None;
+        }
+        Ok(Drawn::Another)
+    }
+
     /// Brings the volume of a record in phase starting to serving. When
     /// that fails, it kills the program and moves the record to stopping,
     /// and then puts it at rest if it can; after a failed flush the record
@@ -1671,24 +1930,40 @@ impl Inner {
         volume: Uuid,
         record: Record,
     ) -> Result<Endpoint, Error> {
-        let spec = MgrSpec {
-            volume,
-            directory: self.config.directory_of(volume),
-            socket: self.config.socket_of(volume),
-            device_id: record.device_id,
-            owner_tag: record.owner_tag,
-            boot_id: self.config.boot_id.clone(),
+        let mut record = record;
+        let deadline = after(self.config.start_limit);
+        // A record that is not known to be off a device is not put at rest.
+        let mut not_shown = false;
+        let mut started = loop {
+            let spec = MgrSpec {
+                volume,
+                directory: self.config.directory_of(volume),
+                socket: self.config.socket_of(volume),
+                device_id: record.device_id,
+                owner_tag: record.owner_tag,
+                boot_id: self.config.boot_id.clone(),
+            };
+            let started = match self.step(within(deadline, self.host.start(&spec))).await? {
+                Some(Ok(())) => {
+                    self.at(Step::ServeStarted).await;
+                    self.poll(&spec, deadline).await
+                }
+                Some(Err(error)) => Err(StartFailure::Host(error.to_string())),
+                None => Err(StartFailure::Host(NO_ANSWER.to_owned())),
+            };
+            if !matches!(started, Err(StartFailure::NumberTaken)) {
+                break started;
+            }
+            match self.draw_again(volume, &mut record, deadline).await? {
+                Drawn::Another => {}
+                Drawn::NoNumber => break started,
+                Drawn::NotShown => {
+                    not_shown = true;
+                    break Err(StartFailure::Devices(NUMBER_NOT_KNOWN.to_owned()));
+                }
+            }
         };
         let serve = (record.device_id, record.owner_tag);
-        let deadline = after(self.config.start_limit);
-        let mut started = match self.step(within(deadline, self.host.start(&spec))).await? {
-            Some(Ok(())) => {
-                self.at(Step::ServeStarted).await;
-                self.poll(&spec, deadline).await
-            }
-            Some(Err(error)) => Err(StartFailure::Host(error.to_string())),
-            None => Err(StartFailure::Host(NO_ANSWER.to_owned())),
-        };
         // A program that could not say it may still have left the mark.
         let mut unknown = false;
         match self.marked(volume).await {
@@ -1768,6 +2043,7 @@ impl Inner {
                 let at_rest = moved
                     && !left_running
                     && !unknown
+                    && !not_shown
                     && self.rest_failed_start(held, volume, &before).await;
                 Err(Error::StartFailed {
                     volume,
@@ -1802,6 +2078,7 @@ impl Supervisor {
             devices,
             tags,
             sync,
+            undo,
         } = parts;
         config.check()?;
         let scan = Inner::scan(&config).await?;
@@ -1812,9 +2089,14 @@ impl Supervisor {
             devices,
             tags,
             sync,
+            undo,
             changes: watch::Sender::new(0),
             locks: Arc::default(),
             entries: Mutex::new(HashMap::new()),
+            holds: Mutex::default(),
+            sync_not_lost: Mutex::default(),
+            #[cfg(test)]
+            fail_cut_sync: AtomicBool::default(),
             foreign: Mutex::default(),
             unmarked: Mutex::default(),
             closed: Arc::default(),
@@ -1829,6 +2111,8 @@ impl Supervisor {
             fail_next_change: AtomicBool::default(),
             #[cfg(test)]
             unwritable: Mutex::default(),
+            #[cfg(test)]
+            fail_changes: AtomicBool::default(),
             #[cfg(test)]
             reads_to_a_failure: AtomicUsize::default(),
             started: OnceCell::new(),
@@ -1896,8 +2180,8 @@ impl Supervisor {
     /// waits for it and answers the first report. A start that ends with an
     /// error lets nothing in, and a repeat runs the removal again.
     ///
-    /// This is also the one place that starts works in the background. There
-    /// is none yet.
+    /// Works in the background start here for each volume whose record says
+    /// a seal that has not ended, see [`Supervisor::switch_write_file`].
     pub async fn start(&self) -> Result<StartReport, Error> {
         Self::own(self.clone().start_now()).await
     }
@@ -1909,7 +2193,9 @@ impl Supervisor {
             // Before a tree is removed and before anything is let in.
             inner.write_failures().await;
             self.finish_rests().await;
-            sweep(inner).await
+            let report = sweep(inner).await?;
+            inner.tend_held().await;
+            Ok(report)
         };
         let report = inner.started.get_or_try_init(first).await?;
         Ok(report.clone())
@@ -2103,8 +2389,9 @@ impl Supervisor {
     /// A serve whose [`VolumeSpec::file_system_made`] is `false` changes
     /// nothing and asks no program or device anything. It is
     /// [`Why::FileSystemMade`] when the record says that the file system is
-    /// made, and [`Error::FileSystemNotMade`] otherwise. A new attach that
-    /// may not take the old record's place is refused before anything is
+    /// made, and [`Error::FileSystemNotMade`] otherwise. A serve counter of 0
+    /// is [`Error::NoServeCounter`], and nothing is read for it. A new attach
+    /// that may not take the old record's place is refused before anything is
     /// ended or written.
     pub async fn serve(&self, spec: VolumeSpec) -> Result<Endpoint, Error> {
         Self::own(self.clone().serve_now(spec)).await
@@ -2114,6 +2401,9 @@ impl Supervisor {
         let (inner, volume) = (&self.inner, spec.id);
         inner.usable()?;
         inner.started(volume)?;
+        if spec.serve_counter == 0 {
+            return Err(Error::NoServeCounter { volume });
+        }
         // A program opens the write file to serve and to write.
         if !spec.file_system_made {
             return Err(inner.not_made(volume).await);
@@ -2125,7 +2415,7 @@ impl Supervisor {
         let mut tag = None;
         // The lock is given up while an old device is ended, and the record
         // is then read again.
-        let (held, mut record, remade) = loop {
+        let (held, mut record, written, remade) = loop {
             let held = gate.lock().await;
             let found = inner.read(volume).await?;
             // A forget can have come in the wait: no volume is made again.
@@ -2139,7 +2429,7 @@ impl Supervisor {
             let Some(mut record) = found else {
                 let record = inner.create(spec.clone()).await?;
                 inner.at(Step::ServeRecorded).await;
-                break (held, record, false);
+                break (held, record, true, false);
             };
             // A failed flush that is not in the record yet goes there
             // first.
@@ -2184,11 +2474,19 @@ impl Supervisor {
                 // The record is replaced only after the program and the old
                 // device are gone.
                 if ended.is_some() && !inner.ending(volume) {
+                    // Held until the record names it.
+                    let coming = |entries: &mut HashMap<Uuid, Entry>, device_id| {
+                        let own = entries.entry(volume);
+                        let own = own.or_insert_with(|| Entry::new(serve, VolumeState::Stopping));
+                        own.coming_id = Some(device_id);
+                    };
+                    let mut new = new;
+                    new.device_id = inner.take_device_id(volume, coming).await?;
                     let record = inner.attach_again(volume, new, record).await?;
-                    break (held, record, false);
+                    break (held, record, true, false);
                 }
                 inner.gone(volume).await?;
-                let end = inner.end_device(held, volume, serve, phase);
+                let end = inner.end_device(held, volume, serve);
                 if end.await? == DeviceEnd::NotInTime {
                     let source = NO_ANSWER.into();
                     return Err(Error::Device { volume, source });
@@ -2221,6 +2519,10 @@ impl Supervisor {
                             return Err(refused(Why::NotLive));
                         }
                     };
+                    // A volume whose seal has not ended is not served again.
+                    if record.held_seal.is_some() {
+                        return Err(refused(Why::SealUnfinished));
+                    }
                     // The device is held before anyone reads the endpoint.
                     inner.keep(volume, hold);
                     inner.note(volume, serve, VolumeState::Serving(endpoint.clone()));
@@ -2230,16 +2532,16 @@ impl Supervisor {
             // Nothing is started while an end of the device has no answer,
             // and a program that is gone can have left its device.
             if ended.is_some() && !inner.ending(volume) {
-                break (held, record, true);
+                break (held, record, false, true);
             }
             match inner.state(volume).await {
-                Ok(HostState::Running) => break (held, record, false),
+                Ok(HostState::Running) => break (held, record, false, false),
                 Ok(HostState::Gone) => {}
                 Err(source) => return Err(Error::Host { volume, source }),
             }
             let serve = (record.device_id, record.owner_tag);
             inner.note(volume, serve, VolumeState::Starting);
-            let end = inner.end_device(held, volume, serve, record.phase);
+            let end = inner.end_device(held, volume, serve);
             if end.await? == DeviceEnd::NotInTime {
                 let source = NO_ANSWER.into();
                 return Err(Error::Device { volume, source });
@@ -2254,6 +2556,17 @@ impl Supervisor {
         }
         let serve = (record.device_id, record.owner_tag);
         inner.note(volume, serve, VolumeState::Starting);
+        // An earlier call wrote this record and can have failed to sync its
+        // directory. A move to the phase that it has writes nothing and syncs
+        // it: no program starts on a record that a crash could take away.
+        // A retag has written and synced the record.
+        if !written && !remade {
+            let writing = inner.writing().await?;
+            let there = record.clone();
+            let sync = move |dir: &RecordDir| dir.set_phase(&there.identity(), there.phase);
+            let deadline = after(inner.config.start_limit);
+            inner.while_busy(&writing, volume, deadline, sync).await?;
+        }
         inner.bring_up(held, volume, record).await
     }
 
@@ -2303,7 +2616,9 @@ impl Supervisor {
     /// the host says that the program is gone.
     ///
     /// Then the device is ended with [`Devices::end`], with no lock of the
-    /// volume held, and [`Stopped::device`] says what became of it.
+    /// volume held, and [`Stopped::device`] says what became of it. A stop
+    /// that is `Ok` says only that the program is gone: the caller matches on
+    /// the [`StopOutcome`] to learn how it ended.
     ///
     /// Only a clean stop whose program said that no flush had failed,
     /// answered the request and ended by itself, with no sync still running,
@@ -2319,10 +2634,10 @@ impl Supervisor {
     /// may still be owed elsewhere. [`Supervisor::forget`] removes it. The
     /// stop runs to its end also when its caller goes away, as long as the
     /// runtime lives.
-    pub async fn stop(&self, volume: Uuid, mode: StopMode) -> Result<Stopped, Error> {
+    pub async fn stop(&self, volume: Uuid, mode: StopMode) -> Result<StopOutcome, Error> {
         let stopped = Self::own(self.clone().stop_now(volume, mode)).await;
         // Each write of the record comes before the device is ended.
-        stopped.map_err(|error| match error {
+        stopped.map(StopOutcome::of).map_err(|error| match error {
             Error::Record {
                 source: RecordError::Busy,
                 ..
@@ -2339,6 +2654,7 @@ impl Supervisor {
         let record = inner.read(volume).await?;
         let mut record = record.ok_or(Error::NoRecord { volume })?;
         inner.settle(volume, &mut record).await?;
+        let flushed = record.flushed_at_stop;
         let said_none = inner.ask_flush(volume, &mut record).await?;
         let writing = inner.writing().await?;
         let serve = (record.device_id, record.owner_tag);
@@ -2405,7 +2721,12 @@ impl Supervisor {
             inner.good_flush_written(volume);
             stopped.flush = LastFlush::NoneFailed;
         }
-        stopped.device = inner.end_device(held, volume, serve, phase).await?;
+        // An earlier stop of this serve saw the good flush. Each new serve
+        // writes a record without the word.
+        if flushed && matches!(mark, Ok(false)) {
+            stopped.flush = LastFlush::NoneFailed;
+        }
+        stopped.device = inner.end_device(held, volume, serve).await?;
         inner.at(Step::StopDeviceEnded).await;
         // A flush can have failed while the volume was stopped.
         if failed || inner.flush_failed(volume, serve) {
@@ -2569,7 +2890,7 @@ impl Supervisor {
             _ => VolumeState::Stopping,
         };
         inner.note(volume, serve, state);
-        let device = inner.end_device(held, volume, serve, record.phase).await?;
+        let device = inner.end_device(held, volume, serve).await?;
         if device == DeviceEnd::NotInTime {
             return Ok(device);
         }
@@ -2699,33 +3020,24 @@ impl Supervisor {
         inner.usable()?;
         inner.started(volume)?;
         let gate = inner.locks.gate(&volume);
-        let _held = gate.lock().await;
-        let record = inner.read(volume).await?;
-        let mut record = record.ok_or(Error::NoRecord { volume })?;
-        let refused = |record: &Record, why| {
-            let phase = record.phase;
-            Err(Error::Refused { volume, phase, why })
-        };
-        if record.deleted || inner.unmarked().contains(&volume) {
-            return refused(&record, Why::Deleted);
-        }
-        if record.bind_counter != bind_counter {
-            return refused(&record, Why::OtherBind);
-        }
-        if record.holder != holder {
-            return refused(&record, Why::OtherHolder);
-        }
-        inner.settle(volume, &mut record).await?;
-        match record.phase {
-            Phase::Failed(_) => return refused(&record, Why::Ended),
-            Phase::Starting | Phase::Serving => return refused(&record, Why::NotStopped),
-            Phase::Stopping if !record.at_rest => return refused(&record, Why::NotAtRest),
-            Phase::Stopping => {}
-        }
-        if let Some(why) = stays(&record, Named::WriteFile) {
-            return refused(&record, why);
-        }
+        let held = gate.lock().await;
+        let record = inner.to_remove(volume, &holder, bind_counter).await?;
         // A program that runs can have the file open.
+        inner.gone(volume).await?;
+        // And so can a device that is not ended.
+        let serve = (record.device_id, record.owner_tag);
+        let end = inner.end_device(held, volume, serve);
+        if end.await? == DeviceEnd::NotInTime {
+            let source = NO_ANSWER.into();
+            return Err(Error::Device { volume, source });
+        }
+        let _held = gate.lock().await;
+        // The lock was free: the record and the program are asked again.
+        let record = inner.to_remove(volume, &holder, bind_counter).await?;
+        if (record.device_id, record.owner_tag) != serve {
+            let (phase, why) = (record.phase, Why::Ended);
+            return Err(Error::Refused { volume, phase, why });
+        }
         inner.gone(volume).await?;
         let writing = inner.writing().await?;
         let remove = move |dir: &RecordDir| dir.remove_write_file(&record.identity());

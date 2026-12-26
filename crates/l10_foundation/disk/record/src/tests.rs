@@ -27,8 +27,8 @@ fn layer(number: u128) -> Layer {
         size: 1,
         key: Some(format!("key-{number}")),
         stored: false,
-        local: Some(local),
         object: None,
+        local: Some(local),
     }
 }
 
@@ -41,6 +41,7 @@ pub(crate) fn record(layers: u128) -> Record {
         bind_counter: 7,
         list_version: 3,
         node_counter: 5,
+        serve_counter: 4,
         layers: (1..=layers).map(layer).collect(),
         write: WriteFile {
             id: id(1000),
@@ -58,6 +59,8 @@ pub(crate) fn record(layers: u128) -> Record {
         rest_asked: false,
         recoveries: vec![4],
         deleted: false,
+        coming_write: None,
+        held_seal: None,
     }
 }
 
@@ -81,8 +84,8 @@ const WRITE: &str = concat!(
 
 /// The file of `record(1)`.
 const TEXT: &str = concat!(
-    r#"{"version":1,"boot_id":"boot-a","volume_id":"volume-a","holder":"holder-a","#,
-    r#""bind_counter":7,"list_version":3,"node_counter":5,"layers":"#,
+    r#"{"version":2,"boot_id":"boot-a","volume_id":"volume-a","holder":"holder-a","#,
+    r#""bind_counter":7,"list_version":3,"node_counter":5,"serve_counter":4,"layers":"#,
     r#"[{"id":"00000000-0000-0000-0000-000000000001","size":1,"key":"key-1","#,
     r#""local":{"file":"layer-1","digest":"#,
     r#""0000000000000000000000000000000000000000000000000000000000000001"}}],"write":"#,
@@ -281,8 +284,8 @@ fn the_mark_is_refused_in_every_phase_but_stopping() {
 #[test]
 fn what_is_kept_of_a_replaced_record_is_both_fields_or_neither() {
     for field in ["replaced_owner_tag", "replaced_bind_counter"] {
-        let one = format!("{{\"version\":1,\"{field}\":1,");
-        let text = TEXT.replacen("{\"version\":1,", &one, 1);
+        let one = format!("{{\"version\":2,\"{field}\":1,");
+        let text = TEXT.replacen("{\"version\":2,", &one, 1);
         assert_ne!(text, TEXT);
         assert_eq!(
             how(decode(text.as_bytes())),
@@ -294,8 +297,15 @@ fn what_is_kept_of_a_replaced_record_is_both_fields_or_neither() {
 
 #[test]
 fn another_version_is_refused_with_its_number_before_the_rest_is_read() {
-    for found in [0, 2, u64::from(u32::MAX), u64::from(u32::MAX) + 1, u64::MAX] {
-        let in_record = TEXT.replace("\"version\":1", &format!("\"version\":{found}"));
+    for found in [
+        0,
+        1,
+        3,
+        u64::from(u32::MAX),
+        u64::from(u32::MAX) + 1,
+        u64::MAX,
+    ] {
+        let in_record = TEXT.replace("\"version\":2", &format!("\"version\":{found}"));
         let in_other = format!("{{\"later\":[],\"version\":{found}}}");
         for text in [in_record, in_other] {
             let refused = decode(text.as_bytes());
@@ -303,14 +313,14 @@ fn another_version_is_refused_with_its_number_before_the_rest_is_read() {
         }
     }
     // A field of this version beside the record is not read before that.
-    let other = decode(br#"{"version":2,"replaced_owner_tag":"later"}"#);
-    assert_refused!(other, RecordError::UnsupportedVersion { found: 2 });
+    let other = decode(br#"{"version":3,"replaced_owner_tag":"later"}"#);
+    assert_refused!(other, RecordError::UnsupportedVersion { found: 3 });
     for version in "-1 1.0 1.5 1e0 \"1\" null [1] 18446744073709551616".split(' ') {
-        let refused = with_field("version", "1", |_| format!("\"version\":{version},"));
+        let refused = with_field("version", "2", |_| format!("\"version\":{version},"));
         assert_eq!(how(refused), Malformed::Parse, "{version}");
     }
     for change in [|_: &str| String::new(), |field: &str| field.repeat(2)] {
-        assert_eq!(how(with_field("version", "1", change)), Malformed::Parse);
+        assert_eq!(how(with_field("version", "2", change)), Malformed::Parse);
     }
 }
 
@@ -421,7 +431,14 @@ fn a_file_name_is_one_plain_component_of_at_most_255_bytes() {
     let bad = [
         "", ".", "..", "a/b", "/", "a\0b", "a\nb", "a\u{7f}", "a\u{85}",
     ];
-    let own = [RECORD_FILE, PENDING_FILE, LOCK_FILE, &too_long];
+    let own = [
+        RECORD_FILE,
+        RECORD_DELETED_FILE,
+        PENDING_FILE,
+        LOCK_FILE,
+        FLUSH_FAILED_FILE,
+        &too_long,
+    ];
     for place in places {
         let mut named = record(1);
         *place(&mut named) = longest.clone();
@@ -543,6 +560,7 @@ fn largest(fill: char) -> Record {
     for (number, layer) in largest.layers.iter_mut().enumerate() {
         layer.size = u64::MAX;
         layer.key = Some(grown(MAX_TEXT_BYTES));
+        layer.stored = true;
         let local = layer.local.as_mut().unwrap();
         local.file = name(number);
         assert!(local.digest.is_some());
@@ -552,23 +570,39 @@ fn largest(fill: char) -> Record {
     largest.write.index = name(MAX_LAYERS + 1);
     largest.device_id = u32::MAX;
     largest.owner_tag = u64::MAX;
-    largest.phase = Phase::Failed(FailReason::TriesUsedUp);
+    // Longer than any failed phase, together with its flush mark.
+    largest.phase = Phase::Stopping;
+    largest.flushed_at_stop = true;
+    largest.file_system_made = true;
+    largest.deleted = true;
     largest.recoveries = vec![u64::MAX; MAX_RECOVERIES];
+    largest.serve_counter = u64::MAX;
+    largest.coming_write = Some(ComingWrite {
+        id: id(1001),
+        data: name(MAX_LAYERS + 2),
+        index: name(MAX_LAYERS + 3),
+        old_data_len: u64::MAX,
+        old_index_len: u64::MAX,
+        virtual_size: u64::MAX,
+        syncing: true,
+    });
+    largest.held_seal = Some(id(1001));
     largest
 }
 
 #[test]
-fn the_largest_record_is_700_460_bytes_and_one_more_of_anything_breaks_a_rule() {
+fn the_largest_record_is_705_390_bytes_and_one_more_of_anything_breaks_a_rule() {
     type Grow = fn(&mut Record);
     // By hand: 13 for the version, 269 + 271 + 268 for the three IDs,
-    // 3 * 36 for the three counters, 255 layers of 2,736 and their 254
-    // commas and the key with its brackets (697,946), 1,143 for the write
-    // file, 23 + 33 for the device and the owner, 35 for the phase, 350
-    // for the recoveries and 1 for the last brace.
+    // 3 * 36 for the three counters, 255 layers of 2,750 and their 254
+    // commas and the key with its brackets (701,516), 1,143 for the write
+    // file, 23 + 33 for the device and the owner, 19 for the phase, 62 for
+    // the three marks, 350 for the recoveries, 1,314 for the serve counter,
+    // the coming write and the held seal, and 1 for the last brace.
     let quotes = largest('"');
     assert_eq!(quotes.check(), Ok(()));
     let bytes = encode(&quotes).unwrap();
-    assert_eq!(bytes.len(), 700_460);
+    assert_eq!(bytes.len(), 705_390);
     assert!(bytes.len() < MAX_RECORD_BYTES);
     assert_eq!(decode(&bytes).unwrap(), quotes);
     // The record of a replace keeps two numbers of the old one beside it.
@@ -577,7 +611,7 @@ fn the_largest_record_is_700_460_bytes_and_one_more_of_anything_breaks_a_rule() 
         bind_counter: u64::MAX,
     });
     let after = encode_after(&quotes, replaced).unwrap();
-    assert_eq!(after.len(), 700_547);
+    assert_eq!(after.len(), 705_477);
     assert!(after.len() < MAX_RECORD_BYTES);
     let (record, kept) = decode_after(&after).unwrap();
     assert_eq!(record, quotes);
@@ -586,14 +620,15 @@ fn the_largest_record_is_700_460_bytes_and_one_more_of_anything_breaks_a_rule() 
     // No character takes more than two bytes for one of its own: the
     // other one that is written as two is the same size, and the rest are
     // smaller.
-    assert_eq!(encode(&largest('\\')).unwrap().len(), 700_460);
-    assert!(encode(&largest('a')).unwrap().len() < 700_460);
-    assert!(encode(&largest('é')).unwrap().len() < 700_460);
-    assert!(encode(&largest('\u{10348}')).unwrap().len() < 700_460);
+    assert_eq!(encode(&largest('\\')).unwrap().len(), 705_390);
+    assert!(encode(&largest('a')).unwrap().len() < 705_390);
+    assert!(encode(&largest('é')).unwrap().len() < 705_390);
+    assert!(encode(&largest('\u{10348}')).unwrap().len() < 705_390);
     // The shorter phases and the other reason make a smaller file.
     let mut other = quotes.clone();
-    other.phase = Phase::Failed(FailReason::NotOurs);
-    assert!(encode(&other).unwrap().len() < 700_460);
+    other.phase = Phase::Failed(FailReason::TriesUsedUp);
+    other.flushed_at_stop = false;
+    assert!(encode(&other).unwrap().len() < 705_390);
 
     let more: [(Grow, Check); 8] = [
         (|record| record.boot_id.push('"'), Check::BootId),
@@ -628,4 +663,61 @@ fn the_largest_record_is_700_460_bytes_and_one_more_of_anything_breaks_a_rule() 
     let digest = longer.layers[0].local.as_mut().unwrap().digest.as_mut();
     digest.unwrap().push('0');
     assert_eq!(longer.check(), Err(Check::Digest));
+}
+
+/// A record with an unfinished seal whose new write file is 1001.
+fn sealing() -> Record {
+    let mut record = record(1);
+    record.phase = Phase::Serving;
+    record.coming_write = Some(ComingWrite {
+        id: id(1001),
+        data: "next.data".into(),
+        index: "next.index".into(),
+        old_data_len: 8192,
+        old_index_len: 4096,
+        virtual_size: 1 << 30,
+        syncing: false,
+    });
+    record.held_seal = Some(id(1001));
+    record
+}
+
+#[test]
+fn an_unfinished_seal_is_written_last_and_a_record_without_one_reads_as_before() {
+    let tail = concat!(
+        r#","coming_write":{"id":"00000000-0000-0000-0000-0000000003e9","#,
+        r#""data":"next.data","index":"next.index","old_data_len":8192,"#,
+        r#""old_index_len":4096,"virtual_size":1073741824},"#,
+        r#""held_seal":"00000000-0000-0000-0000-0000000003e9"}"#,
+    );
+    let old = TEXT.replace(r#""phase":"starting""#, r#""phase":"serving""#);
+    let new = format!("{}{tail}", old.strip_suffix('}').unwrap());
+    assert_eq!(encode(&sealing()).unwrap(), new.as_bytes());
+    assert_eq!(decode(new.as_bytes()).unwrap(), sealing());
+    let read = decode(TEXT.as_bytes()).unwrap();
+    assert_eq!((read.coming_write, read.held_seal), (None, None));
+}
+
+#[test]
+fn an_unfinished_seal_uses_no_id_and_no_name_twice_and_no_record_at_rest_has_one() {
+    let with = |change: fn(&mut ComingWrite)| {
+        let mut record = sealing();
+        change(record.coming_write.as_mut().unwrap());
+        broken(&record)
+    };
+    assert_eq!(with(|coming| coming.id = id(1000)), Check::IdRepeated);
+    assert_eq!(with(|coming| coming.id = id(1)), Check::IdRepeated);
+    assert_eq!(
+        with(|coming| coming.data = "write.data".into()),
+        Check::NameRepeated
+    );
+    assert_eq!(
+        with(|coming| coming.index = "layer-1".into()),
+        Check::NameRepeated
+    );
+    assert_eq!(with(|coming| coming.data = "a/b".into()), Check::Name);
+    let mut rested = sealing();
+    rested.phase = Phase::Stopping;
+    rested.at_rest = true;
+    assert_eq!(broken(&rested), Check::SealAtRest);
 }

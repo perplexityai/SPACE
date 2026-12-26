@@ -20,6 +20,7 @@
 //! [`Host`] starts and ends a program, [`Devices`] names and ends a block device,
 //! [`OwnerTags`] gives the tag of a new device, and [`DeviceSync`] opens and
 //! syncs a device; [`ThreadSync`] is its fill for a device's node.
+//! [`SealUndo`] undoes a seal whose program is gone.
 //! [`control::Control`] is the call to one program; its fill
 //! [`control::SocketControl`] and the serving side of the same protocol are
 //! in [`control`].
@@ -47,16 +48,43 @@ mod scan;
 mod stand_in;
 mod supervisor;
 mod sweep;
+mod switch;
 mod sync;
+mod undo;
 
-pub use replace::Rested;
-pub use scan::{Unreadable, VolumeInfo, VolumeList};
+/// What a seal of a volume answers its caller, see
+/// [`Supervisor::switch_write_file`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sealed {
+    /// The write file is a sealed layer, and a new one takes the writes.
+    Layer {
+        /// The ID of the sealed layer.
+        layer: uuid::Uuid,
+        /// The length of its data file in bytes.
+        length: u64,
+    },
+    /// The write file took no write, so there is no new layer.
+    NothingWritten,
+    /// The program held no writes for the seal, as after a go-on of the
+    /// same ID. Writes went on, and nothing was sealed.
+    HoldRanOut,
+    /// The seal failed in the switch and was undone well. Nothing was sealed
+    /// and the volume goes on with its write file. A suspend that asked for
+    /// the seal is refused, and the guest runs.
+    Undone,
+    /// The volume must not go on, with this reason. Its files stay.
+    Failed(pplx_space_disk_record::FailReason),
+}
+
+pub use replace::{Count, Counted, Rested};
+pub use scan::{ReadError, SealedLayer, Unreadable, VolumeInfo, VolumeList};
 pub use supervisor::{
-    DeviceEnd, ForgetMode, Found, LastFlush, OpenReport, Parts, StopMode, Stopped, Supervisor,
-    VolumeSpec, VolumeState,
+    DeviceEnd, ForgetMode, Found, LastFlush, OpenReport, Parts, StopMode, StopOutcome, Stopped,
+    Supervisor, VolumeSpec, VolumeState,
 };
 pub use sweep::{Kept, KeptReason, Left, StartReport};
-pub use sync::{DeviceSync, GoodSync, HeldDevice, SealSync, Synced, ThreadSync};
+pub use sync::{DeviceSync, HeldDevice, Synced, ThreadSync};
+pub use undo::{FileHeader, Mismatch, SealUndo, UndoError};
 
 /// The default of [`Config::start_limit`].
 pub const DEFAULT_START_LIMIT: Duration = Duration::from_secs(30);
@@ -224,7 +252,18 @@ pub trait Host: Send + Sync {
     /// Starts the program. A program that already runs is `Ok`.
     async fn start(&self, spec: &MgrSpec) -> Result<(), FillError>;
     /// Ends the program, with a kill when `kill` is set. `Ok` means that
-    /// the program is gone; a program that was not there is `Ok`.
+    /// the program is gone; a program shown not to be there is `Ok`.
+    ///
+    /// Gone, here and in [`Host::state`], is the whole process: a wait for
+    /// it has returned, or its pidfd reads as ended. A kill that was only
+    /// sent, a free lock of the server and a dead device do not show it.
+    /// No other process may share its io_uring. After this the supervisor
+    /// takes another's device at the program's number to mean that ours is
+    /// gone, since an add of the program can no longer run. A host that
+    /// cannot show it answers an error: then nothing is known and the call
+    /// is asked again. After a restart of its caller, a host either shows
+    /// it by a pid, start time and boot ID that it kept itself, or answers
+    /// that error.
     async fn stop(&self, volume: Uuid, kill: bool) -> Result<(), FillError>;
     /// Whether the program runs. It is told by the program's process and
     /// never by the state of its device, which can read live when no
@@ -260,6 +299,9 @@ pub trait Devices: Send + Sync {
     /// a delete that does not wait for the last close. It must not block the
     /// thread that polls it. The supervisor runs the call in a task of its
     /// own and waits for it at most [`Config::device_limit`].
+    /// The call must resolve only when its delete has ended, with no limit of
+    /// its own that answers earlier: while it runs the supervisor starts no
+    /// second delete of the device, and after its answer it may.
     async fn end(&self, device_id: u32, owner_tag: u64) -> Result<Ended, FillError>;
 }
 
@@ -272,6 +314,12 @@ pub enum Ended {
     NotThere,
     /// The device has another tag. Nothing was ended.
     NotOurs,
+    /// The delete was asked for, and another process still holds the device.
+    /// The volume stays held, and a later call asks again.
+    StillHeld,
+    /// Whether the device is gone is not known. The volume stays held, and it
+    /// is served nowhere until a later call says that the device is gone.
+    NotKnown,
 }
 
 /// The source of the tags that mark whose device a device is.
@@ -304,6 +352,10 @@ pub enum StartFailure {
     /// The program says that it failed.
     #[error("the program failed: {0}")]
     MgrFailed(String),
+    /// The program says that another's device has the ID
+    /// ([`control::NUMBER_TAKEN`]).
+    #[error("another's device has the device ID")]
+    NumberTaken,
     /// The program says that it stops.
     #[error("the program stops")]
     MgrStopping,
@@ -400,6 +452,10 @@ pub enum Why {
     /// The volume's directory holds more than its record, and the caller of a
     /// forget did not say that the volume was deleted.
     FilesStand,
+    /// A seal of the write file has begun and has not ended.
+    SealUnfinished,
+    /// The program did not say that no flush had failed: ask again.
+    FlushNotSaid,
 }
 
 /// Why [`Supervisor::close`] cannot say that every failed flush is in its
@@ -483,6 +539,12 @@ pub enum Error {
     /// system has ended. Nothing was changed.
     #[error("volume {volume}: no word that the making of the file system has ended")]
     FileSystemNotMade {
+        /// The volume.
+        volume: Uuid,
+    },
+    /// The serve gave no serve counter. Nothing was changed.
+    #[error("volume {volume}: the serve counter is 0")]
+    NoServeCounter {
         /// The volume.
         volume: Uuid,
     },

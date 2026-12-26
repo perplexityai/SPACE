@@ -17,14 +17,13 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use nix::sys::stat::{major, minor};
-use pplx_space_disk_record::{FailReason, NewWrite, Phase, Record, RecordDir, SealedLayer};
+use pplx_space_disk_record::{FailReason, Phase, Record, RecordDir};
 use tokio::sync::{Mutex, oneshot, watch};
 use tokio::time::Instant;
 use uuid::Uuid;
 
-use crate::control::ControlError;
 use crate::supervisor::{Inner, Step, Supervisor, VolumeState, WORD_LIMIT};
-use crate::{Endpoint, Error, FillError, HostState, Why, after, metrics, within};
+use crate::{Endpoint, Error, FillError, HostState, after, metrics, within};
 
 /// Opens the block device of a served volume, to sync it later.
 #[async_trait]
@@ -198,32 +197,6 @@ pub enum Synced {
     /// that word. The writes are not known to be good, and a later call may
     /// be `Done`.
     NotKnown,
-}
-
-/// What [`Supervisor::sync_for_seal`] gives for a good sync and
-/// [`Supervisor::seal`] takes: the serve and the write file that were synced.
-/// Only this module makes one, and a seal uses it up.
-#[derive(Debug)]
-pub struct GoodSync {
-    volume: Uuid,
-    serve: ServeId,
-    write: Uuid,
-}
-
-/// How [`Supervisor::sync_for_seal`] went.
-#[derive(Debug)]
-pub enum SealSync {
-    /// The sync ended well, and then the program said that no flush had
-    /// failed.
-    Good(GoodSync),
-    /// No value: the limit passed, no program answered, or the serve or its
-    /// write file changed meanwhile. A later call may give one.
-    NotInTime,
-    /// No value: the program answered, and did not say for this serve that no
-    /// flush had failed.
-    NotKnown,
-    /// The volume failed for this reason, and its record says so.
-    Failed(FailReason),
 }
 
 /// How one sync of a device ended.
@@ -422,140 +395,6 @@ impl Supervisor {
         }
     }
 
-    /// Syncs the device of a serving volume, as [`Supervisor::sync_device`]
-    /// does, and then asks its program whether a flush failed. Only both
-    /// ending well give the value that [`Supervisor::seal`] takes. A record
-    /// that starts or stops is refused; a stopped one is sealed by the mark
-    /// that its stop wrote.
-    ///
-    /// The value says nothing of a write after the sync: the caller must
-    /// have stopped the writes to the device before this call, which nothing
-    /// here checks.
-    pub async fn sync_for_seal(&self, volume: Uuid, limit: Duration) -> Result<SealSync, Error> {
-        // As in `sync_device`: the record's reads and writes have no limit.
-        let sync = Self::own(self.clone().sync_for_seal_now(volume, limit));
-        let answered = within(after(limit), sync).await;
-        answered.unwrap_or(Ok(SealSync::NotInTime))
-    }
-
-    async fn sync_for_seal_now(self, volume: Uuid, limit: Duration) -> Result<SealSync, Error> {
-        let inner = &self.inner;
-        inner.usable()?;
-        let deadline = after(limit);
-        let remaining = || {
-            deadline.map_or(limit, |deadline| {
-                deadline.saturating_duration_since(Instant::now())
-            })
-        };
-        let gate = inner.locks.gate(&volume);
-        let Some(held) = within(deadline, gate.lock()).await else {
-            return Ok(SealSync::NotInTime);
-        };
-        // The write file is named before the sync: a seal meanwhile makes
-        // the value of another file.
-        let (serve, write) = match inner.to_seal(volume).await? {
-            Ok(found) => found,
-            Err(reason) => return Ok(SealSync::Failed(reason)),
-        };
-        drop(held);
-        // With no lock held: a sync that hangs must not hold up a stop.
-        match self.clone().sync_now(volume, remaining()).await? {
-            Synced::Done => {}
-            Synced::NotInTime => return Ok(SealSync::NotInTime),
-            // `sync_now` never answers this. The arm is here because the
-            // type has it.
-            Synced::NotKnown => return Ok(SealSync::NotKnown),
-            Synced::Failed(reason) => return Ok(SealSync::Failed(reason)),
-        }
-        let Some(_held) = within(deadline, gate.lock()).await else {
-            return Ok(SealSync::NotInTime);
-        };
-        match inner.to_seal(volume).await? {
-            Ok(found) if found != (serve, write) => return Ok(SealSync::NotInTime),
-            Ok(_) => {}
-            Err(reason) => return Ok(SealSync::Failed(reason)),
-        }
-        let left = remaining().min(inner.config.control_limit);
-        if left.is_zero() {
-            return Ok(SealSync::NotInTime);
-        }
-        let word = inner.flush_word(volume, serve, left).await;
-        // The mark may have come while the program was asked.
-        if inner.marked(volume).await? {
-            inner.hear(volume, serve);
-        }
-        if inner.flush_failed(volume, serve) {
-            return inner.fail(volume, serve).await.map(SealSync::Failed);
-        }
-        match word {
-            Ok(true) => Ok(SealSync::Good(GoodSync {
-                volume,
-                serve,
-                write,
-            })),
-            Ok(false) => Ok(SealSync::NotKnown),
-            Err(ControlError::TimedOut) => Ok(SealSync::NotInTime),
-            Err(source) => Err(Error::Control { volume, source }),
-        }
-    }
-
-    /// Seals the write file that `synced` is of: it becomes the last layer
-    /// and `next` the write file, as [`RecordDir::seal`] does it. The record
-    /// must still serve with the same device ID and owner tag and name that
-    /// write file, and no failed flush may be noted. The value is used up
-    /// also when the call fails.
-    ///
-    /// The program is not asked again: a failure that it would tell only
-    /// after [`Supervisor::sync_for_seal`] is not seen here. And
-    /// [`RecordDir::seal`] is open to any caller that holds the directory:
-    /// only this verb asks for the value.
-    ///
-    /// A stop that was turned away at its first write of the record, with
-    /// [`Error::StopNotDone`] and the record still serving, left the record
-    /// and the program unchanged: a value from before it stays good. The
-    /// supervisor's memory says stopping, so [`Supervisor::endpoint`]
-    /// answers `None` until a serve gives the endpoint again. A stop again
-    /// ends the volume. Once a stop has moved the record, every seal is
-    /// refused.
-    pub async fn seal(
-        &self,
-        synced: GoodSync,
-        sealed: SealedLayer,
-        next: NewWrite,
-    ) -> Result<(), Error> {
-        Self::own(self.clone().seal_now(synced, sealed, next)).await
-    }
-
-    async fn seal_now(
-        self,
-        synced: GoodSync,
-        sealed: SealedLayer,
-        next: NewWrite,
-    ) -> Result<(), Error> {
-        let inner = &self.inner;
-        inner.usable()?;
-        let GoodSync {
-            volume,
-            serve,
-            write,
-        } = synced;
-        let gate = inner.locks.gate(&volume);
-        let _held = gate.lock().await;
-        let record = inner.read(volume).await?;
-        let mut record = record.ok_or(Error::NoRecord { volume })?;
-        // A failed flush that is not in the record yet goes there first.
-        inner.settle(volume, &mut record).await?;
-        let phase = record.phase;
-        if phase != Phase::Serving || serve_of(&record) != serve {
-            let why = Why::Ended;
-            return Err(Error::Refused { volume, phase, why });
-        }
-        let writing = inner.writing().await?;
-        // The record refuses a write file that is not its own.
-        let change = move |dir: &RecordDir| dir.seal(&record.identity(), write, sealed, next);
-        inner.change(&writing, volume, false, change).await
-    }
-
     /// Fails a volume whose program says that a flush failed. When the call
     /// returns `Ok`, the record says failed; a record that had failed before
     /// keeps its reason. The failure is noted in memory before anything that
@@ -605,22 +444,6 @@ fn serve_of(record: &Record) -> ServeId {
 }
 
 impl Inner {
-    /// The serve and the write file of a serving record, or the reason of a
-    /// failed one. The caller holds the volume's lock.
-    async fn to_seal(&self, volume: Uuid) -> Result<Result<(ServeId, Uuid), FailReason>, Error> {
-        let record = self.read(volume).await?;
-        let mut record = record.ok_or(Error::NoRecord { volume })?;
-        self.settle(volume, &mut record).await?;
-        let why = match record.phase {
-            Phase::Failed(reason) => return Ok(Err(reason)),
-            Phase::Serving => return Ok(Ok((serve_of(&record), record.write.id))),
-            Phase::Starting => Why::NotLive,
-            Phase::Stopping => Why::Ended,
-        };
-        let phase = record.phase;
-        Err(Error::Refused { volume, phase, why })
-    }
-
     /// What a sync call has to do, from the record and the entry. The caller
     /// holds the volume's lock.
     async fn ask(&self, volume: Uuid) -> Result<Ask, Error> {
