@@ -87,11 +87,23 @@ const DEFAULT_NATIVE_IDLE_TIMEOUT_SECS: u64 = 6 * 60 * 60;
 const NATIVE_CREATE_POOL_CLAIM_ENV: &str = "SPACE_NATIVE_CREATE_POOL_CLAIM_ENABLED";
 const DEFAULT_NATIVE_CREATE_POOL_CLAIM_ENABLED: bool = false;
 
-/// The body of a native create, refused when it asks for `mounts`: no volume
-/// can be mounted yet, and a create that drops the field would answer yes to a
-/// sandbox without its data. A null or empty `mounts` asks for nothing, and
-/// other unknown keys are accepted.
-pub struct CreateBody(CreateSandboxRequest);
+/// The body of a native create. A new create that asks for `mounts` is
+/// refused: no volume can be mounted yet, and a create that drops the field
+/// would answer yes to a sandbox without its data. A null or empty `mounts`
+/// asks for nothing, and other unknown keys are accepted.
+pub struct CreateBody {
+    request: CreateSandboxRequest,
+    asks_for_mounts: bool,
+}
+
+impl From<CreateSandboxRequest> for CreateBody {
+    fn from(request: CreateSandboxRequest) -> Self {
+        Self {
+            request,
+            asks_for_mounts: false,
+        }
+    }
+}
 
 impl<S: Send + Sync> FromRequest<S> for CreateBody {
     type Rejection = PublicApiError;
@@ -112,14 +124,10 @@ impl<S: Send + Sync> FromRequest<S> for CreateBody {
         let request = Request::from_parts(parts, Body::from(bytes.clone()));
         let PublicJson(create) =
             PublicJson::<CreateSandboxRequest>::from_request(request, state).await?;
-        if asks_for_mounts(&bytes) {
-            return Err(PublicApiError::bad_request_with_reason(
-                "mounts is not supported",
-                None,
-                Some("mounts".to_string()),
-            ));
-        }
-        Ok(Self(create))
+        Ok(Self {
+            request: create,
+            asks_for_mounts: asks_for_mounts(&bytes),
+        })
     }
 }
 
@@ -152,10 +160,10 @@ pub async fn create_sandbox(
     federated: Option<Extension<AuthFederatedOwner>>,
     Extension(tenant): Extension<Tenant>,
     headers: HeaderMap,
-    CreateBody(request): CreateBody,
+    body: CreateBody,
 ) -> Result<impl IntoResponse, PublicApiError> {
     let idempotency_key = idempotency_key(&headers)?;
-    let template_name = request.template.name().as_str().to_owned();
+    let template_name = body.request.template.name().as_str().to_owned();
     let owner = federated
         .as_ref()
         .map(|Extension(AuthFederatedOwner(owner))| owner);
@@ -180,7 +188,7 @@ pub async fn create_sandbox(
         org.id,
         actor.id,
         &idempotency_key,
-        request,
+        body,
         federated_create,
         tenant,
         pool_claims,
@@ -294,7 +302,7 @@ pub(crate) async fn create_native_sandbox_operation(
     org_id: OrgId,
     actor_user_id: UserId,
     idempotency_key: &IdempotencyKey,
-    request: CreateSandboxRequest,
+    body: impl Into<CreateBody>,
     federated_create: Option<crate::fork_operations::ForkFederatedCreateContext>,
     tenant: Tenant,
     pool_claims: Option<NativeCreatePoolClaims<'_>>,
@@ -302,6 +310,10 @@ pub(crate) async fn create_native_sandbox_operation(
     inline: Option<&InlineLifecycle>,
     resource_limits: ResourceLimits,
 ) -> Result<SandboxOperationResponse, PublicApiError> {
+    let CreateBody {
+        request,
+        asks_for_mounts,
+    } = body.into();
     let (request, mut fingerprint) = prepare_native_create_request(request)?;
     if let Some(profiles) = federated_create
         .as_ref()
@@ -327,6 +339,40 @@ pub(crate) async fn create_native_sandbox_operation(
         key: idempotency_key,
         request_fingerprint: &fingerprint,
     };
+    // A recorded create is replayed as before; only a new one is refused.
+    if asks_for_mounts {
+        let admission = store
+            .begin_operation_admission(org_id, ApiProduct::Native, &idempotency)
+            .await?;
+        match admission.observation().clone() {
+            ObservePublicOperationIdempotency::Existing(operation_id) => {
+                admission.finish().await?;
+                if let Some(context) = &federated_create {
+                    store
+                        .renew_queued_native_create_grant(
+                            org_id,
+                            actor_user_id,
+                            operation_id,
+                            context,
+                        )
+                        .await?;
+                }
+                return sandbox_operation_response(&store, org_id, operation_id).await;
+            }
+            ObservePublicOperationIdempotency::Conflict { .. } => {
+                return Err(PublicApiError::idempotency_conflict(
+                    "idempotency key was already used with a different request body",
+                ));
+            }
+            ObservePublicOperationIdempotency::Missing => {
+                return Err(PublicApiError::bad_request_with_reason(
+                    "mounts is not supported",
+                    None,
+                    Some("mounts".to_string()),
+                ));
+            }
+        }
+    }
     match check_ceiling_or_resolve_existing(
         &store,
         org_id,

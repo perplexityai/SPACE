@@ -1714,6 +1714,71 @@ async fn create_refuses_requested_mounts_and_nothing_else() -> TestDbResult<()> 
     .await
 }
 
+/// Creates were accepted with `mounts` dropped before they were refused, and a
+/// retry of one must still get the create it was promised.
+#[tokio::test]
+async fn create_with_mounts_replays_a_recorded_create_and_refuses_a_new_one() -> TestDbResult<()> {
+    Box::pin(async {
+        const KEY: &str = "mounts-replay-test-key";
+        let db = pg_test_db().await?;
+        insert_creatorless_api_key(&db.pool, "mounts-replay-test", KEY).await?;
+        let state = AppState::from_pool(db.pool.clone()).await?;
+        let app = axum::Router::new()
+            .nest("/v1", crate::routes::public::v1_router(state.clone()))
+            .with_state(state);
+        let create = async |key: &str, body: &str| -> TestDbResult<_> {
+            let request = axum::http::Request::post("/v1/sandboxes")
+                .header("authorization", format!("Bearer {KEY}"))
+                .header(IDEMPOTENCY_KEY_HEADER, key)
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(body.to_string()))?;
+            let response = tower::ServiceExt::oneshot(app.clone(), request).await?;
+            let status = response.status();
+            let answer = axum::body::to_bytes(response.into_body(), 1024 * 1024).await?;
+            Ok((
+                status,
+                serde_json::from_slice::<serde_json::Value>(&answer)?,
+            ))
+        };
+        let recorded = async || -> TestDbResult<(i64, i64)> {
+            Ok(sqlx::query_as(
+                "SELECT (SELECT COUNT(*) FROM public_operations), \
+                        (SELECT COUNT(*) FROM sandboxes)",
+            )
+            .fetch_one(&db.pool)
+            .await?)
+        };
+        let mounts = r#"{"template":"seed:latest","mounts":[{"path":"/data"}]}"#;
+
+        // The dropped field was never part of the request's fingerprint, so
+        // this records what an accepted create with mounts recorded.
+        let (status, first) = create("replayed", r#"{"template":"seed:latest"}"#).await?;
+        assert_eq!(status, StatusCode::ACCEPTED, "{first}");
+        let before = recorded().await?;
+
+        let (status, replay) = create("replayed", mounts).await?;
+        assert_eq!(status, StatusCode::ACCEPTED, "{replay}");
+        assert_eq!(replay["operation_id"], first["operation_id"]);
+        assert_eq!(replay["sandbox_id"], first["sandbox_id"]);
+
+        let (status, refused) = create("new", mounts).await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+        assert_eq!(refused["code"], "invalid_request", "{refused}");
+        assert_eq!(
+            refused["details"],
+            serde_json::json!([{"key": "field", "value": "mounts"}]),
+            "{refused}"
+        );
+
+        let other = r#"{"template":"other:latest","mounts":[{}]}"#;
+        let (status, conflict) = create("replayed", other).await?;
+        assert_eq!(status, StatusCode::CONFLICT, "{conflict}");
+        assert_eq!(recorded().await?, before);
+        Ok(())
+    })
+    .await
+}
+
 /// A `deleted` tombstone is gone to the public API: `GET /v1/sandboxes/{id}`
 /// answers 404 and `GET /v1/sandboxes` leaves it out.
 #[tokio::test]
