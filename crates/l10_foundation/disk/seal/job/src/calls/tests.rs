@@ -565,24 +565,28 @@ fn list_cut_names_a_name_whose_layer_was_never_listed() {
 
 #[test]
 fn a_layer_file_may_not_take_the_progress_file_s_name_or_its_temporary_s() {
-    for taken in [FILE_NAME, TEMPORARY_NAME] {
+    let spellings = [
+        FILE_NAME.to_owned(),
+        TEMPORARY_NAME.to_owned(),
+        FILE_NAME.to_ascii_uppercase(),
+        TEMPORARY_NAME.to_ascii_uppercase(),
+        "Seal-Job".to_owned(),
+        ".Seal-Job.Tmp".to_owned(),
+    ];
+    for taken in spellings {
         let (temporary, dir) = job_dir();
         let mut odd = layer(1);
-        odd.file_name = taken.to_owned();
+        odd.file_name = taken.clone();
         let layers = [odd];
         let input = input(&layers);
-        let refused = [
-            note(&dir, &input, None, NOW).err(),
-            decide(&dir, &input, NOW).err(),
-            unsent(&dir, &input, NOW).err(),
-        ];
-        for error in refused {
+        for (call, run) in CALLS {
+            let error = run(&dir, &input).err();
             assert!(
                 matches!(
                     error,
                     Some(Error::Input(InputError::FileName { layer })) if layer == id(1)
                 ),
-                "{taken}: {error:?}"
+                "{taken} {call}: {error:?}"
             );
         }
         assert_eq!(std::fs::read_dir(temporary.path()).unwrap().count(), 0);
@@ -679,6 +683,8 @@ fn a_write_that_fails_is_an_error_of_every_call_that_writes() {
     assert!(matches!(failed, Error::Io(_)), "decide");
     let failed = list_cut(&dir, &input, &[], NOW).unwrap_err();
     assert!(matches!(failed, Error::Io(_)), "list_cut");
+    let failed = acknowledge_dropped(&dir, &input, &[], NOW).unwrap_err();
+    assert!(matches!(failed, Error::Io(_)), "acknowledge_dropped");
 }
 
 #[test]

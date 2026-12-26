@@ -252,8 +252,9 @@ fn is_plain_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= MAX_FILE_NAME_BYTES
         && name != "."
-        && name != FILE_NAME
-        && name != TEMPORARY_NAME
+        // Only ASCII case is folded here.
+        && !name.eq_ignore_ascii_case(FILE_NAME)
+        && !name.eq_ignore_ascii_case(TEMPORARY_NAME)
         && name != ".."
         && !name.contains(['/', '\0'])
 }
@@ -311,7 +312,7 @@ pub enum InputError {
     },
     /// A layer's file name is not a plain name, is longer than
     /// [`MAX_FILE_NAME_BYTES`] bytes, or is the name of the progress file or
-    /// of its temporary.
+    /// of its temporary in any ASCII case.
     #[error("layer {layer} has a file name that is not a plain name")]
     FileName {
         /// The layer with the bad name.

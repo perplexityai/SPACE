@@ -411,11 +411,13 @@ fn an_unknown_field_anywhere_makes_the_file_unreadable() {
         }}));
     let mut in_wait = good();
     in_wait["wait"]["extra"] = json!(0);
-    let mut in_drop = good();
-    in_drop["queue"]
-        .as_array_mut()
-        .unwrap()
-        .push(json!({"drop": {"sandbox": sandbox(1), "name": "n", "extra": 0}}));
+    let removal = json!({"drop": {"sandbox": sandbox(1), "name": "n", "order": 1}});
+    let mut plain_drop = good();
+    plain_drop["queue"].as_array_mut().unwrap().push(removal);
+    // Reads as good, so the extra field below is the only fault.
+    reads_as(&bytes(&plain_drop), None, 0);
+    let mut in_drop = plain_drop;
+    in_drop["queue"][1]["drop"]["extra"] = json!(0);
     for value in [top, in_layer, in_point, in_wait, in_drop] {
         reads_as(&bytes(&value), Some(Unreadable::Malformed), 1);
     }

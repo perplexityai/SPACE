@@ -169,7 +169,9 @@ pub fn left(dir: &JobDir, input: &VolumeInput<'_>, now_ms: u64) -> Result<Left, 
 /// Forgets layers that were taken out of the volume's layer list, and every
 /// name that points at them. The input must no longer hold those layers. The
 /// report names each name taken out, until [`acknowledge_dropped`] is told of
-/// it. No name may be given for a layer once it was cut.
+/// it. No name may be given for a layer once it was cut. After a layer has left
+/// the list, the caller repeats `list_cut` with its ID before the next
+/// [`decide`], also after a restart.
 pub fn list_cut(
     dir: &JobDir,
     input: &VolumeInput<'_>,
