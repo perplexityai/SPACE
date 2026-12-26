@@ -8,7 +8,9 @@
 //! No removal here enters, unlinks or deletes anything that is mounted: the
 //! mount number of each name is checked first. Nothing is unmounted. What was
 //! removed before the mount was met stays removed.
-//! A subvolume is deleted whole, after the check of its own number only.
+//! A subvolume is deleted whole, after the check of its own number and a look
+//! in the mount table for mounts at or below it. A snapshot is looked up the
+//! same way before anything in it is removed.
 //! A check that cannot be made, because a number cannot be read or a
 //! directory or name to compare cannot be opened, is logged once for the
 //! removal, which goes on as it would without that check. Only two numbers
@@ -71,6 +73,16 @@ impl CloneDisposalError {
 #[cfg(not(target_os = "linux"))]
 fn mount_number(_file: &File) -> io::Result<u64> {
     Ok(0)
+}
+
+/// Lets a test stand in for the mount table on its own thread.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) mod listed_mounts {
+    thread_local! {
+        pub(crate) static TABLE: std::cell::RefCell<Option<Result<String, ()>>> = const {
+            std::cell::RefCell::new(None)
+        };
+    }
 }
 
 /// The mount checks of one removal.
@@ -266,16 +278,16 @@ pub(crate) fn remove_at(parent: &File, name: &OsStr) -> Result<bool, CloneDispos
 /// holding a nested subvolume fails with ENOTEMPTY rather than taking it too.
 /// Returns false when `directory` isn't a subvolume root.
 pub(crate) fn destroy_pinned_subvolume(directory: &File) -> Result<bool, CloneDisposalError> {
-    require_no_mount_on(directory)?;
-    delete_subvolume(directory)
+    let mounts = Mounts::default();
+    require_no_mount_on(directory, &mounts)?;
+    delete_unmounted_subvolume(directory, &mounts)
 }
 
 /// Refuses the directory a caller pinned if it is the top of a mount: its
 /// `..` is then on another mount.
 #[cfg(target_os = "linux")]
-fn require_no_mount_on(directory: &File) -> Result<(), CloneDisposalError> {
+fn require_no_mount_on(directory: &File, mounts: &Mounts) -> Result<(), CloneDisposalError> {
     use std::os::fd::AsRawFd;
-    let mounts = Mounts::default();
     let pinned = OFlag::O_PATH | OFlag::O_CLOEXEC;
     let above = match openat(directory, "..", pinned, Mode::empty()) {
         Ok(fd) => File::from(fd),
@@ -297,7 +309,7 @@ fn require_no_mount_on(directory: &File) -> Result<(), CloneDisposalError> {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn require_no_mount_on(_directory: &File) -> Result<(), CloneDisposalError> {
+fn require_no_mount_on(_directory: &File, _mounts: &Mounts) -> Result<(), CloneDisposalError> {
     Ok(())
 }
 
@@ -375,18 +387,105 @@ fn remove_contents(
     walk_contents(root, budget, depth, false)
 }
 
+/// A mount point as the mount table writes it, with its octal escapes undone.
+#[cfg(target_os = "linux")]
+fn mount_point(written: &str) -> PathBuf {
+    use std::os::unix::ffi::OsStringExt;
+    let mut bytes = Vec::with_capacity(written.len());
+    let mut rest = written.as_bytes();
+    while let Some((&byte, tail)) = rest.split_first() {
+        let escaped = tail
+            .get(..3)
+            .filter(|_| byte == b'\\')
+            .and_then(|digits| std::str::from_utf8(digits).ok())
+            .and_then(|digits| u8::from_str_radix(digits, 8).ok());
+        bytes.push(escaped.unwrap_or(byte));
+        rest = escaped.and_then(|_| tail.get(3..)).unwrap_or(tail);
+    }
+    std::ffi::OsString::from_vec(bytes).into()
+}
+
+#[cfg(target_os = "linux")]
+fn mount_table() -> io::Result<String> {
+    #[cfg(test)]
+    if let Some(table) = listed_mounts::TABLE.with_borrow(Clone::clone) {
+        return table.map_err(|()| io::Error::other("no mount table"));
+    }
+    std::fs::read("/proc/self/mountinfo").map(|table| String::from_utf8_lossy(&table).into_owned())
+}
+
+/// Refuses `directory` if the mount table lists a mount at or below it.
+#[cfg(target_os = "linux")]
+fn require_no_mount_in(directory: &File, mounts: &Mounts) -> Result<(), CloneDisposalError> {
+    use pplx_space_procfs::mountinfo::parse_mountinfo_line;
+    use std::os::fd::AsRawFd;
+    let path = std::fs::read_link(format!("/proc/self/fd/{}", directory.as_raw_fd()));
+    let (path, table) = match path.and_then(|path| Ok((path, mount_table()?))) {
+        Ok(read) => read,
+        Err(error) => {
+            mounts.unchecked(&error);
+            return Ok(());
+        }
+    };
+    let below = table
+        .lines()
+        .filter_map(parse_mountinfo_line)
+        .map(|line| mount_point(line.point))
+        .find(|point| point.starts_with(&path));
+    match below {
+        Some(path) => Err(CloneDisposalError::Mounted { path }),
+        None => Ok(()),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn require_no_mount_in(_directory: &File, _mounts: &Mounts) -> Result<(), CloneDisposalError> {
+    Ok(())
+}
+
+/// [`require_no_mount_in`] for a caller that removes a tree by itself.
+pub(crate) fn require_no_mount_in_tree(directory: &File) -> Result<(), CloneDisposalError> {
+    require_no_mount_in(directory, &Mounts::default())
+}
+
+/// [`delete_subvolume`], refused while a mount is listed at or below it.
+fn delete_unmounted_subvolume(
+    directory: &File,
+    mounts: &Mounts,
+) -> Result<bool, CloneDisposalError> {
+    if may_be_subvolume(directory)? {
+        require_no_mount_in(directory, mounts)?;
+    }
+    delete_subvolume(directory)
+}
+
+#[cfg(target_os = "linux")]
+fn may_be_subvolume(directory: &File) -> io::Result<bool> {
+    #[cfg(test)]
+    if tests::stands_in() {
+        return Ok(true);
+    }
+    // Only btrfs subvolume roots have inode 256.
+    Ok(directory.metadata()?.ino() == 256)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn may_be_subvolume(_directory: &File) -> io::Result<bool> {
+    Ok(false)
+}
+
 fn delete_subvolume_tree(
     directory: &File,
     budget: &mut Budget,
     depth: usize,
 ) -> Result<bool, CloneDisposalError> {
-    match delete_subvolume(directory) {
+    match delete_unmounted_subvolume(directory, &budget.mounts) {
         Err(CloneDisposalError::Io(error)) if error.raw_os_error() == Some(libc::ENOTEMPTY) => {
             // A subvolume can contain other subvolumes, even when the outer
             // root is read-only. Remove child subvolumes by ID without writing
             // ordinary files in that read-only tree, then retry the root.
             walk_contents(directory, budget, depth, true)?;
-            delete_subvolume(directory)
+            delete_unmounted_subvolume(directory, &budget.mounts)
         }
         result => result,
     }

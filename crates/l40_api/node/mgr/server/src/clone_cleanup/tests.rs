@@ -13,6 +13,11 @@ thread_local! {
     };
 }
 
+/// Whether a test stands in for the btrfs delete by ID on this thread.
+pub(super) fn stands_in() -> bool {
+    SUBVOLUMES.with_borrow(Option::is_some)
+}
+
 /// Lets a test stand in for the btrfs delete by ID on its own thread.
 #[cfg(target_os = "linux")]
 pub(super) fn stand_in(directory: &File) -> Option<io::Result<bool>> {
@@ -274,7 +279,7 @@ fn a_plain_folder_passes_the_mount_check() {
     std::fs::create_dir(&plain).unwrap();
     std::fs::write(plain.join("file"), b"x").unwrap();
     let directory = File::open(&plain).unwrap();
-    let checked = require_no_mount_on(&directory);
+    let checked = require_no_mount_on(&directory, &Mounts::default());
     assert!(
         checked.is_ok(),
         "require_no_mount_on on a plain folder: {checked:?}"
@@ -491,4 +496,45 @@ fn an_unread_parent_still_refuses_a_differing_child_deeper() {
         "{removed:?}"
     );
     assert!(there(&deep));
+}
+
+/// A mount table that lists one mount, at `point`.
+#[cfg(target_os = "linux")]
+fn table_with(point: &Path) -> String {
+    format!("2 1 0:1 / {} rw - tmpfs none rw\n", point.display())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_subvolume_with_a_mount_listed_below_is_not_deleted() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    std::fs::create_dir_all(root.join("top/below")).unwrap();
+    std::fs::write(root.join("top/below/data"), "data").unwrap();
+    listed_mounts::TABLE.set(Some(Ok(table_with(&root.join("top/below")))));
+    SUBVOLUMES.set(Some(Box::new(|_| panic!("offered to the delete"))));
+    for result in [
+        destroy_pinned_subvolume(&File::open(root.join("top")).unwrap()),
+        remove_at(&File::open(&root).unwrap(), "top".as_ref()),
+    ] {
+        assert!(
+            matches!(&result, Err(CloneDisposalError::Mounted { path }) if path.ends_with("top/below")),
+            "{result:?}"
+        );
+    }
+    listed_mounts::TABLE.set(None);
+    SUBVOLUMES.set(None);
+    assert!(there(&root.join("top/below/data")));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_mount_table_that_cannot_be_read_does_not_stop_a_delete() {
+    let temp = tempfile::tempdir().unwrap();
+    listed_mounts::TABLE.set(Some(Err(())));
+    SUBVOLUMES.set(Some(Box::new(|_| Ok(true))));
+    let destroyed = destroy_pinned_subvolume(&File::open(temp.path()).unwrap());
+    listed_mounts::TABLE.set(None);
+    SUBVOLUMES.set(None);
+    assert!(matches!(destroyed, Ok(true)), "{destroyed:?}");
 }

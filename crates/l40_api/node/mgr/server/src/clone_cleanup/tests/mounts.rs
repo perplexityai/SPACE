@@ -254,3 +254,25 @@ fn links_and_a_fifo_are_removed_without_being_followed() {
         },
     );
 }
+
+#[test]
+fn a_subvolume_with_a_mount_below_is_not_deleted() {
+    in_private_mounts("a_subvolume_with_a_mount_below_is_not_deleted", || {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source");
+        // The mount table writes a space as an escape.
+        let below = temp.path().join("top/a b");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::write(source.join("data"), "data").unwrap();
+        std::fs::create_dir_all(&below).unwrap();
+        bind(&source, &below);
+        SUBVOLUMES.set(Some(Box::new(|_| panic!("offered to the delete"))));
+        let result = destroy_pinned_subvolume(&File::open(temp.path().join("top")).unwrap());
+        SUBVOLUMES.set(None);
+        assert!(
+            matches!(&result, Err(CloneDisposalError::Mounted { path }) if path.ends_with("top/a b")),
+            "{result:?}"
+        );
+        assert!(below.join("data").is_file());
+    });
+}

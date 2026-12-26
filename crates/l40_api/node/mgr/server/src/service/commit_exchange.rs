@@ -709,7 +709,9 @@ pub(super) fn refuse_if_booted_artifact(
 /// the snapshot directory checked by [`refuse_if_booted_at`]. A replaced snapshot
 /// is refused rather than deleted.
 pub(super) fn remove_checked(checked: &CheckedSnapshot, path: &Path) -> Result<bool, Status> {
-    use crate::clone_cleanup::{CloneDisposalError, destroy_pinned_subvolume};
+    use crate::clone_cleanup::{
+        CloneDisposalError, destroy_pinned_subvolume, require_no_mount_in_tree,
+    };
     use nix::unistd::UnlinkatFlags;
     let changed = || Status::aborted("the snapshot changed after its booted check; retry");
     let (identity, resolved) = match checked.kind {
@@ -725,6 +727,7 @@ pub(super) fn remove_checked(checked: &CheckedSnapshot, path: &Path) -> Result<b
     if !same_identity(&snapshot, identity)? {
         return Err(changed());
     }
+    require_no_mount_in_tree(&snapshot).map_err(artifact_fs::error)?;
     let Some(booted) = resolved else {
         if !names.is_empty() {
             return Err(Status::failed_precondition(

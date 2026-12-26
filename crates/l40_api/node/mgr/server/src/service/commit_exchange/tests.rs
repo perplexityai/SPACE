@@ -1297,3 +1297,25 @@ fn nested_deletes_in_booted_plain_snapshot_refuse_while_other_snapshot_deletes()
     rm(&snap_b);
     fx.remove_subvolumes();
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_snapshot_with_a_mount_below_is_not_removed() {
+    use crate::clone_cleanup::listed_mounts::TABLE;
+    let temp = tempfile::tempdir().unwrap();
+    let snapshot = temp.path().canonicalize().unwrap().join("snapshot");
+    std::fs::create_dir_all(snapshot.join("below")).unwrap();
+    std::fs::write(snapshot.join("below/data"), "data").unwrap();
+    let checked = refuse_if_booted_from(Some((1, 2)), &snapshot)
+        .unwrap()
+        .unwrap();
+    let point = snapshot.join("below");
+    TABLE.set(Some(Ok(format!(
+        "2 1 0:1 / {} rw - tmpfs none rw\n",
+        point.display()
+    ))));
+    let refused = remove_checked(&checked, &snapshot);
+    TABLE.set(None);
+    assert_eq!(code(refused), tonic::Code::FailedPrecondition);
+    assert!(point.join("data").is_file());
+}
