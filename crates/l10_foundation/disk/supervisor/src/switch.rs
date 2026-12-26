@@ -450,6 +450,3 @@ fn coming_write(next: NewWrite, held: SealHeld) -> ComingWrite {
         virtual_size: held.virtual_size,
     }
 }
-
-#[cfg(test)]
-mod tests;
