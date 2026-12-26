@@ -617,7 +617,39 @@ async fn check_create_rollback_ownership(
     let current = pplx_space_sandbox_store::get(db, sandbox_id)
         .await
         .map_err(|err| internal_error("CAS fetch failed", sandbox_store_db_error(err)))?;
-    Ok(current.map(|record| sandbox_store::create::create_rollback_row_matches(&record, fence)))
+    Ok(current.map(|record| {
+        let owned = sandbox_store::create::create_rollback_row_matches(&record, fence);
+        if !owned {
+            log_create_ownership_winner(sandbox_id, &record, fence);
+        }
+        owned
+    }))
+}
+
+/// Name the row state that took a create's sandbox away: a lost-ownership
+/// 409 otherwise leaves no record of which writer won or what it wrote.
+fn log_create_ownership_winner(
+    sandbox_id: SandboxId,
+    record: &pplx_space_sandbox_store::SandboxRecord,
+    fence: sandbox_store::create::CreateRollbackFence,
+) {
+    tracing::warn!(
+        %sandbox_id,
+        lifecycle = %record.lifecycle,
+        placement = %record.placement,
+        active_node_id = ?record.active_node_id,
+        target_node_id = ?record.target_node_id,
+        restore_lease_token = ?record.restore_lease_token,
+        lifecycle_changed_at = %record.lifecycle_changed_at,
+        updated_at = %record.updated_at,
+        created_at_matches = record.created_at == fence.created_at,
+        fence_active_node_id = ?fence.active_node_id,
+        fence_restore_lease_token = ?fence.restore_lease_token,
+        fence_execution_generation = ?fence.execution_generation,
+        fence_activation_attempt_id = ?fence.activation_attempt_id,
+        fence_only_failed = fence.only_failed,
+        "sandbox create lost ownership: another writer moved the row out of this create's fence"
+    );
 }
 
 async fn try_delete_unclaimed_failed_create(
