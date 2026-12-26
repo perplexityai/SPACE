@@ -14,6 +14,7 @@ import datetime as dt
 import io
 import json
 import re
+import string
 import subprocess
 import sys
 import urllib.parse
@@ -357,6 +358,35 @@ def parse_snapshot_sweeper_uri(uri: str) -> tuple[str, str]:
     return bucket, key_prefix
 
 
+def snapshot_shard(sandbox_id: str) -> int:
+    """`snapshot_shard` of crates/l20_domain/artifact/model: FNV-1a 64 modulo 64. Keep them alike."""
+    digest = 0xCBF29CE484222325
+    for byte in sandbox_id.encode():
+        digest = ((digest ^ byte) * 0x100000001B3) % 2**64
+    return digest % 64
+
+
+def is_inside_snapshot_tree(key_prefix: str) -> bool:
+    """Says whether `key_prefix` names one snapshot attempt, or a directory below one.
+
+    After the last `suspend_snapshots` segment it must go on as
+    `<shard>/<sandbox>/<attempt>`, with the shard of that sandbox, or as
+    `<sandbox>/<attempt>`, the layout before the shard. What deletes a detached
+    row deletes every object under its prefix, so only such a row is detached.
+    """
+    segments = [segment for segment in key_prefix.split("/") if segment]
+    if "suspend_snapshots" not in segments:
+        return False
+    while "suspend_snapshots" in segments:
+        segments = segments[segments.index("suspend_snapshots") + 1 :]
+    if len(segments) < 2:
+        return False
+    first = segments[0]
+    if len(first) != 2 or not set(first) <= set(string.hexdigits):
+        return True
+    return len(segments) >= 3 and first == f"{snapshot_shard(segments[1]):02x}"
+
+
 def canonical_s3_prefix_uri(uri: str) -> str:
     bucket, key = parse_s3_uri(uri)
     return f"s3://{bucket}/{key}"
@@ -465,7 +495,7 @@ def classify_snapshot_storage_rows(
             reason = "encrypted_unsupported"
         else:
             try:
-                bucket, _key = parse_snapshot_sweeper_uri(storage_uri)
+                bucket, key_prefix = parse_snapshot_sweeper_uri(storage_uri)
             except ValueError:
                 decision = "skip"
                 reason = "parse_uri"
@@ -476,6 +506,9 @@ def classify_snapshot_storage_rows(
                 elif bucket != scoped_bucket:
                     decision = "skip"
                     reason = "bucket_out_of_scope"
+                elif not is_inside_snapshot_tree(key_prefix):
+                    decision = "skip"
+                    reason = "outside_snapshot_tree"
         classified.append(
             SnapshotStorageRow(
                 sandbox_id=parse_uuid(row["sandbox_id"]),

@@ -17,6 +17,7 @@ use uuid::Uuid;
 use crate::lsmt_file::io::virtual_file::VirtualFile;
 use crate::lsmt_index::index::ReadOnlyIndex;
 
+/// The two files must be fresh and held by nobody else: see [`LSMTFile::create`].
 pub async fn create_file_rw(args: LayerInfo) -> Result<LSMTFile> {
     LSMTFile::create_with_metadata(
         args.fdata.clone(),
