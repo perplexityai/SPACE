@@ -6843,6 +6843,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "pplx-space-disk-seal-job"
+version = "0.8.3"
+dependencies = [
+ "pplx-space-atomic-file",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.20",
+ "uuid",
+]
+
+[[package]]
 name = "pplx-space-domain-name"
 version = "0.8.3"
 dependencies = [
