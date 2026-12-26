@@ -639,6 +639,15 @@ async fn close_seal_onto_puts_the_sealed_file_on_the_merged_layers() {
             assert_eq!(stack.get_uuid(1).unwrap(), MERGED, "{about}");
             let files = stack.get_lower_files();
             assert_eq!(files.len(), 2 + usize::from(keep_bottom), "{about}");
+            // The returned object reads through the very files that were given.
+            let given = lowers.get_lower_files();
+            assert!(
+                files[1..]
+                    .iter()
+                    .zip(&given)
+                    .all(|(a, b)| Arc::ptr_eq(a, b)),
+                "{about}"
+            );
 
             // The header is as it was made; the trailer names the merged layer.
             let data = std::fs::read(&path).unwrap();
