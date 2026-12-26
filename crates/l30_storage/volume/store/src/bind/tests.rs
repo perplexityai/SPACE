@@ -427,6 +427,79 @@ pub(crate) async fn slot_of(
     .await?)
 }
 
+/// A volume that the attachment or mount tables show in use takes no
+/// reservation, although its state word says `available` and it is past its
+/// lifetime. A volume within its lifetime takes none either when the row is
+/// committed while the reservation waits for the volume.
+#[tokio::test]
+async fn reserve_volume_refuses_a_volume_with_an_open_attachment_or_mount() -> TestResult {
+    let attachment = sql!(
+        "INSERT INTO volume_attachments (id, volume_id, sandbox_id, access, slot)
+         VALUES ($1, $2, $3, 'write', 0)"
+    );
+    let mount = sql!(
+        "INSERT INTO sandbox_mounts
+             (id, sandbox_id, path, source_type, volume_id, access, operation_id)
+         VALUES ($1, $3, '/data', 'volume', $2, 'write', $1)"
+    );
+    let mut answers = Vec::new();
+    for (case, open, waits) in [
+        ("attachment", attachment, false),
+        ("mount", mount, false),
+        ("attachment while waiting", attachment, true),
+        ("mount while waiting", mount, true),
+    ] {
+        let db = test_db().await?;
+        insert(&db.pool, id(1)).await?;
+        // A lock that waits judges expiry without the row it waited for, so
+        // an expired volume would read as not found there.
+        if !waits {
+            backdate(&db.pool, id(1), HOUR).await?;
+        }
+        let mut holder = db.pool.begin().await?;
+        sqlx::query(open)
+            .bind(Uuid::now_v7())
+            .bind(id(1))
+            .bind(sandbox(1))
+            .execute(&mut *holder)
+            .await?;
+        let holder = if waits {
+            Some(holder)
+        } else {
+            holder.commit().await?;
+            None
+        };
+        let pool = db.pool.clone();
+        let reserve = tokio::spawn(async move {
+            let mut tx = begin(&pool).await?;
+            let reserved = reservation(id(1), sandbox(2), operation(2), &[DATA]);
+            let answer = reserve_volume(&mut tx, &reserved).await?;
+            tx.commit().await?;
+            Ok::<_, DbError>(answer)
+        });
+        if let Some(mut holder) = holder {
+            let waited = wait_until_blocked(&mut *holder, || reserve.is_finished()).await;
+            holder.commit().await?;
+            assert_eq!(waited, Ok(()), "{case}");
+        }
+        let answer = reserve.await??;
+        let mounts = mounts_of(&db.pool, id(1)).await?;
+        let untouched = mounts.is_empty() && slot_of(&db.pool, id(1)).await?.is_none();
+        answers.push((case, answer, untouched));
+    }
+    let refused = Reserve::InUse(BindState::Attached);
+    assert_eq!(
+        answers,
+        [
+            ("attachment", refused, true),
+            ("mount", refused, true),
+            ("attachment while waiting", refused, true),
+            ("mount while waiting", refused, true),
+        ]
+    );
+    Ok(())
+}
+
 /// A reservation binds an available volume: it is `attaching`, bound to the
 /// sandbox, its latest operation is the reservation's, and it has one mount
 /// row for each path, with the subpath and the access as given, and slot 0

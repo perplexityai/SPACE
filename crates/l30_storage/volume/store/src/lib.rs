@@ -170,6 +170,9 @@ macro_rules! in_use_sql {
     };
 }
 
+/// [`in_use_sql`], for the reservation to ask on its own.
+const IN_USE_SQL: &str = in_use_sql!();
+
 /// The rule that a volume is not in use, as [`delete_volume`], the expiry
 /// pass and the verbs that write `bind_state` judge it, on a `volumes` row
 /// aliased `v`: its state word is `available`, it names no sandbox, and no
@@ -502,6 +505,24 @@ pub async fn volume_is_held(executor: impl Executor<'_>, id: Uuid) -> Result<boo
     Ok(held.unwrap_or(false))
 }
 
+static PRUNE_QUERY: LazyLock<String> = LazyLock::new(|| {
+    let expired = expired_sql();
+    sql!(format!(
+        "WITH candidates AS (
+             SELECT v.id
+               FROM volumes v
+              WHERE {expired}
+              ORDER BY v.created_at ASC, v.id ASC
+              LIMIT $1
+                FOR UPDATE OF v SKIP LOCKED
+         )
+         DELETE FROM volumes v
+          USING candidates c
+          WHERE v.id = c.id
+            AND {expired}"
+    ))
+});
+
 /// Delete up to `max_records` expired volumes, oldest first by `created_at`
 /// and then by `id`, and return how many it deleted: 0 when none is expired.
 ///
@@ -516,46 +537,36 @@ pub async fn volume_is_held(executor: impl Executor<'_>, id: Uuid) -> Result<boo
 /// A volume that was reserved after the statement began is in use, not
 /// expired, and stays. The rule is the expiry rule alone: the call takes no
 /// retention.
+///
+/// Cost: `max_records` limits what is deleted, not what is judged. The rule
+/// asks the attachment and mount tables about each volume it judges, and the
+/// `DELETE` can judge every volume again, so with many expired volumes not
+/// yet deleted one call costs time in proportion to them, as
+/// [`count_expired_volumes`] does.
 pub async fn prune_expired_volumes(
     executor: impl Executor<'_>,
     max_records: i64,
 ) -> Result<u64, DbError> {
-    static QUERY: LazyLock<String> = LazyLock::new(|| {
-        let expired = expired_sql();
-        sql!(format!(
-            "WITH candidates AS (
-                 SELECT v.id
-                   FROM volumes v
-                  WHERE {expired}
-                  ORDER BY v.created_at ASC, v.id ASC
-                  LIMIT $1
-                    FOR UPDATE OF v SKIP LOCKED
-             )
-             DELETE FROM volumes v
-              USING candidates c
-              WHERE v.id = c.id
-                AND {expired}"
-        ))
-    });
-    let result = sqlx::query(sqlx::AssertSqlSafe(QUERY.as_str()))
+    let result = sqlx::query(sqlx::AssertSqlSafe(PRUNE_QUERY.as_str()))
         .bind(max_records)
         .execute(executor.into_sqlx())
         .await?;
     Ok(result.rows_affected())
 }
 
+static COUNT_QUERY: LazyLock<String> = LazyLock::new(|| {
+    let expired = expired_sql();
+    sql!(format!(
+        "SELECT COUNT(*)
+           FROM volumes v
+          WHERE {expired}"
+    ))
+});
+
 /// The number of expired volume rows that [`prune_expired_volumes`] has not
 /// deleted yet.
 pub async fn count_expired_volumes(executor: impl Executor<'_>) -> Result<i64, DbError> {
-    static QUERY: LazyLock<String> = LazyLock::new(|| {
-        let expired = expired_sql();
-        sql!(format!(
-            "SELECT COUNT(*)
-               FROM volumes v
-              WHERE {expired}"
-        ))
-    });
-    let count = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(QUERY.as_str()))
+    let count = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(COUNT_QUERY.as_str()))
         .fetch_one(executor.into_sqlx())
         .await?;
     Ok(count)

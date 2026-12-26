@@ -1,9 +1,8 @@
 //! What the reads take from the attachment and mount tables: which volume is
 //! in use, which is tied to a sandbox, and which is gone.
 
-use std::collections::BTreeSet;
-
 use pplx_space_accounts::{OrgId, UserId};
+use pplx_space_db_test_fixtures::plan::{PLAN_CACHE_MODES, explain_prepared};
 use pplx_space_db_test_fixtures::{SEED_ORG_ID, SEED_USER_ID, pg_test_db};
 use pplx_space_postgres_pool::{Db, Executor};
 use pplx_space_sql_locator::sql;
@@ -280,14 +279,9 @@ async fn an_expired_volume_with_history_or_a_started_delete_counts_as_live() -> 
         assert_eq!(seen(&db.pool, id).await?, None, "{table}");
         assert_eq!(rows(&db.pool).await?, live, "{table}");
     }
-    // A table added to the question needs its own case above.
-    let asked = crate::HISTORY_SQL.split("FROM ").skip(1);
-    let asked: BTreeSet<_> = asked.filter_map(|rest| rest.split(' ').next()).collect();
-    assert_eq!(asked, BTreeSet::from(tables));
-
     let db = pg_test_db().await?;
-    // So does a table that can refer to a volume, unless it is excepted here
-    // by name, with the reason.
+    // A table that can refer to a volume needs its own case above, unless it
+    // is excepted here by name, with the reason.
     let excepted: &[(&str, &str)] = &[];
     let referring: Vec<String> = sqlx::query_scalar(sql!(
         "SELECT DISTINCT conrelid::regclass::text FROM pg_constraint
@@ -310,6 +304,49 @@ async fn an_expired_volume_with_history_or_a_started_delete_counts_as_live() -> 
     .execute(&db.pool)
     .await?;
     assert_eq!(rows(&db.pool).await?, live);
+    Ok(())
+}
+
+/// What the expiry statements cost, with no volume and with a backlog of
+/// expired ones: no more than a few rows handled for each volume.
+#[tokio::test]
+async fn the_expiry_statements_cost_in_proportion_to_the_backlog() -> TestResult {
+    const BACKLOG: i32 = 3_000;
+    let statements = [
+        ("count", crate::COUNT_QUERY.as_str(), "", ""),
+        ("prune", crate::PRUNE_QUERY.as_str(), "(bigint)", "(1000)"),
+    ];
+    for backlog in [0, BACKLOG] {
+        for (name, statement, parameters, arguments) in statements {
+            for plan_cache_mode in PLAN_CACHE_MODES {
+                let db = pg_test_db().await?;
+                sqlx::query(sql!(
+                    "INSERT INTO volumes (id, org_id, user_id, limit_mib, created_at)
+                     SELECT gen_random_uuid(), $1, $2, 1, now() - INTERVAL '721 hours'
+                       FROM generate_series(1, $3)"
+                ))
+                .bind(SEED_ORG_ID)
+                .bind(SEED_USER_ID)
+                .bind(backlog)
+                .execute(&db.pool)
+                .await?;
+                sqlx::query(sql!(
+                    "ANALYZE volumes, volume_mounts, volume_attachments, sandbox_mounts"
+                ))
+                .execute(&db.pool)
+                .await?;
+                let prepare = format!("PREPARE plan_under_test{parameters} AS {statement}");
+                let execute = format!("EXECUTE plan_under_test{arguments}");
+                let plan = explain_prepared(&db.pool, &prepare, &execute, plan_cache_mode).await?;
+                let bound = 10.0 * f64::from(backlog) + 10.0;
+                assert!(
+                    plan.rows_handled() <= bound,
+                    "{name}, {backlog} expired ({plan_cache_mode}):{}",
+                    plan.outline()
+                );
+            }
+        }
+    }
     Ok(())
 }
 

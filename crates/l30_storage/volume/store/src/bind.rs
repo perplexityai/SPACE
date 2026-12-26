@@ -69,7 +69,7 @@ use sqlx::Row;
 use sqlx::postgres::PgRow;
 use uuid::Uuid;
 
-use crate::expired_sql;
+use crate::{IN_USE_SQL, expired_sql};
 
 /// Whether a volume is in use. The word is what the `bind_state` column
 /// holds.
@@ -323,6 +323,24 @@ async fn lock_volume(
     }))
 }
 
+/// Whether the attachment or mount tables show volume `volume_id` in use.
+///
+/// Call it with the volume locked. It is a statement of its own so that it
+/// sees what a transaction that [`lock_volume`] waited for has committed: a
+/// new attachment or mount takes a key lock on the volume's row, so none
+/// can be added until the caller's transaction ends.
+async fn in_use_by_the_tables(tx: &mut Tx<'_>, volume_id: Uuid) -> Result<bool, DbError> {
+    static QUERY: LazyLock<String> = LazyLock::new(|| {
+        sql!(format!(
+            "SELECT {IN_USE_SQL} FROM volumes v WHERE v.id = $1"
+        ))
+    });
+    Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(QUERY.as_str()))
+        .bind(volume_id)
+        .fetch_one(tx.into_sqlx())
+        .await?)
+}
+
 /// Remove the mount rows and the slot of a volume. A volume returns to
 /// `available` only after this: the rows reference the sandbox that the
 /// volume is bound to.
@@ -454,6 +472,9 @@ async fn insert_mounts(
 /// path, the lowest free slot of the sandbox, and the command counter one
 /// higher.
 ///
+/// A volume with an open attachment or mount is refused as
+/// [`BindState::Attached`], whatever its state word says.
+///
 /// A volume in use is refused with its state, see [`Reserve::InUse`]. A
 /// sandbox can hold several volumes, each at paths and at a slot of its
 /// own; a path that the sandbox already has is refused, see
@@ -482,8 +503,13 @@ pub async fn reserve_volume(
     let Some(locked) = lock_volume(tx, org_id, volume_id).await? else {
         return Ok(Reserve::NotFound);
     };
-    if !takes_a_reservation(locked.state) {
-        return Ok(Reserve::InUse(locked.state));
+    // The word can say available while the tables hold the volume.
+    let state = match locked.state {
+        BindState::Available if in_use_by_the_tables(tx, volume_id).await? => BindState::Attached,
+        state => state,
+    };
+    if !takes_a_reservation(state) {
+        return Ok(Reserve::InUse(state));
     }
 
     // The slot and the mount rows reference the bound sandbox, so the
