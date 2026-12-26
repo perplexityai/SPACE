@@ -1483,3 +1483,118 @@ async fn after_a_move_each_seal_answer_and_cut_is_answered_as_the_merge_says() {
     assert!(world.times(one, Call::Clear).is_empty());
     process.stop().await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_detach_waits_for_a_build_in_flight() {
+    let world = World::new();
+    let one = volume(1);
+    world.serve(one, 70);
+    world.set(one, Call::Build, Mode::Held);
+    let process = world.start();
+    world.until(one, Call::Build, 1).await;
+    for _ in 0..3 {
+        assert!(!process.detach(one, 0).unwrap());
+        pass(5 * MINUTE).await;
+    }
+    world.release();
+    pass(MINUTE).await;
+    assert!(process.detach(one, 0).unwrap());
+    assert!(world.files(one).is_empty());
+    pass(20 * MINUTE).await;
+    assert_eq!(world.times(one, Call::Build).len(), 1);
+    assert!(world.times(one, Call::Register).is_empty());
+    process.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_detach_waits_for_an_upload_in_flight_and_its_clear() {
+    let world = World::new();
+    let one = volume(1);
+    world.serve(one, 70);
+    world.set(one, Call::Upload, Mode::Held);
+    let process = world.start();
+    world.until(one, Call::Upload, 1).await;
+    for _ in 0..3 {
+        assert!(!process.detach(one, 0).unwrap());
+        pass(5 * MINUTE).await;
+    }
+    assert!(world.times(one, Call::Clear).is_empty());
+    world.release();
+    pass(MINUTE).await;
+    assert!(process.detach(one, 0).unwrap());
+    assert_eq!(world.times(one, Call::Clear).len(), 1);
+    assert!(world.files(one).is_empty());
+    process.stop().await;
+}
+
+// After a move no act may touch the files, so the detach waits for none.
+#[tokio::test(start_paused = true)]
+async fn a_detach_after_a_move_is_done_while_the_build_goes_on() {
+    let acts = ActsRuntime::new();
+    let world = World::new();
+    let one = volume(1);
+    world.serve(one, 70);
+    world.set(one, Call::Build, Mode::Hang);
+    let process = world.start_with_acts_on(Some(acts.handle()));
+    pass(SECOND).await;
+    acts.turn();
+    assert_eq!(world.times(one, Call::Build).len(), 1);
+    process.moved(one, 0).unwrap();
+    assert!(process.detach(one, 0).unwrap());
+    assert!(world.dropped(one, Call::Build).is_empty());
+    acts.turn();
+    assert_eq!(world.dropped(one, Call::Build).len(), 1);
+    process.stop().await;
+}
+
+// A volume that is never taken up has no job the driver could drop.
+#[tokio::test(start_paused = true)]
+async fn a_detach_of_a_volume_with_a_broken_job_file_is_refused() {
+    let world = World::new();
+    let one = volume(1);
+    world.serve(one, 70);
+    world.write_job_file(one, b"x");
+    let process = world.start();
+    for _ in 0..5 {
+        pass(60 * MINUTE).await;
+        let got = process.detach(one, 0).unwrap_err();
+        assert!(got.starts_with("NotTakenUp"), "{got}");
+    }
+    process.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_detach_goes_on_once_the_offer_is_answered() {
+    let world = World::new();
+    let one = volume(1);
+    let process = stored(&world, one).await;
+    let merged = process.offer(one, 0).unwrap();
+    let got = process.detach(one, 0).unwrap_err();
+    assert!(got.contains("DropWhileOffered"), "{got}");
+    process.not_taken(one, 0, merged).unwrap();
+    assert!(!process.detach(one, 0).unwrap());
+    pass(MINUTE).await;
+    assert!(process.detach(one, 0).unwrap());
+    assert_eq!(world.times(one, Call::Clear).len(), 1);
+    process.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_detach_does_not_reach_the_next_serving() {
+    let world = World::new();
+    let one = volume(1);
+    world.set(one, Call::Clear, Mode::Fail);
+    let process = stored(&world, one).await;
+    assert!(!process.detach(one, 0).unwrap());
+    pass(MINUTE).await;
+    world.serve_again_in_place(one);
+    let got = process.detach(one, 0).unwrap_err();
+    assert!(got.starts_with("ServingEnded"), "{got}");
+    world.set(one, Call::Clear, Mode::Answer);
+    pass(20 * MINUTE).await;
+    let got = process.detach(one, 0).unwrap_err();
+    assert!(got.starts_with("OtherEpoch"), "{got}");
+    // The next serving clears the row and merges anew.
+    assert_eq!(world.times(one, Call::Build).len(), 2);
+    process.stop().await;
+}
