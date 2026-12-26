@@ -1403,6 +1403,11 @@ impl SandboxManagerService {
             .revalidate(id)
             .await
             .map_err(|e| activation_cleanup.failure(e))?;
+        // A count of 0 is told only where this node gives no slot either;
+        // else the node manager looks for slot files.
+        let told_empty_disk_slots = (!captured_slots.is_zero()
+            || self.config.empty_disk_slots.is_zero())
+        .then(|| u32::from(captured_slots));
         let (load_snapshot_result, spaced_host_result) = {
             let mut snapshot_client = node_client.clone();
             let mut spaced_host_client = node_client.clone();
@@ -1422,6 +1427,7 @@ impl SandboxManagerService {
                                 sandbox.disk_io_limits,
                             )
                             .map(super::start::drive_rate_limit_proto),
+                        empty_disk_slots: told_empty_disk_slots,
                     })
                     .instrument(tracing::info_span!(
                         "sbxmgr.restore.node.load_snapshot",

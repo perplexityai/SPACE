@@ -1121,3 +1121,84 @@ async fn a_restore_refuses_empty_disk_slots_it_cannot_boot_before_it_changes_any
     );
     stop_service_tasks(&service).await;
 }
+
+/// The load of a restore says how many empty disk slots the VM has. It says 0
+/// only where this node gives none either, and else leaves the count out.
+#[rstest::rstest]
+#[case::none_anywhere(None, 0, Some(0))]
+#[case::none_in_the_snapshot_on_a_node_with_slots(None, 2, None)]
+#[case::a_snapshot_with_slots(Some(3), 0, Some(3))]
+#[tokio::test]
+async fn a_restore_tells_the_load_its_empty_disk_slots(
+    #[case] recorded: Option<u64>,
+    #[case] setting: u8,
+    #[case] told: Option<u32>,
+) {
+    use pplx_space_node_mgr_client::proto::{
+        LaunchRequest, LaunchResponse, LaunchSandboxResponse, RestoreVmStateRequest,
+        RestoreVmStateResponse,
+    };
+    use pplx_space_sbx_mgr_client::proto::WakeTargetState;
+
+    let directory = tempfile::tempdir().unwrap();
+    let cache = directory.path().join("cache");
+    let conn = crate::db::test_conn();
+    let snapshot = suspended_local_snapshot(&conn, &cache);
+    write_snapshot_sidecar(&cache, &snapshot, &snapshot.producer, recorded);
+    let allocations = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let loads = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let node = restore_node_manager(&snapshot, &allocations)
+        .unary("LaunchSandbox", |_: LaunchSandboxRequest| {
+            Ok(LaunchSandboxResponse {
+                pid: 4242,
+                ..Default::default()
+            })
+        })
+        .unary("Launch", |_: LaunchRequest| {
+            Ok(LaunchResponse {
+                pid: 4243,
+                ..Default::default()
+            })
+        })
+        .unary("RestoreVmState", {
+            let loads = Arc::clone(&loads);
+            move |request: RestoreVmStateRequest| {
+                loads.lock().unwrap().push(request.empty_disk_slots);
+                Ok(RestoreVmStateResponse {})
+            }
+        })
+        .serve();
+    let options = SandboxManagerServiceOptions {
+        node_manager: node.connector(),
+        create_cache_dir: Some(cache),
+        ..SandboxManagerServiceOptions::for_test()
+    };
+    let mut service = SandboxManagerService::new_with_options(conn, options);
+    service.config.empty_disk_slots = setting.try_into().unwrap();
+
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        service.start_sandbox_with_upgrade_authority(
+            StartRequest {
+                sandbox_id: snapshot.id.clone(),
+                checkpoint: Some("suspend".into()),
+                blocking: true,
+                target_state: WakeTargetState::Paused as i32,
+                ..Default::default()
+            },
+            false,
+            crate::service::activation_support::IdentityFreeDirectActivationAuthority::LocalProducer,
+            crate::service::start::StartAdmission::default(),
+        ),
+    )
+    .await
+    .expect("the restore finishes within 30 seconds")
+    .expect("node-manager accepts every call of the restore");
+
+    assert_eq!(*loads.lock().unwrap(), [told]);
+    service.shutdown_token.cancel();
+    service.task_tracker.close();
+    tokio::time::timeout(Duration::from_secs(30), service.task_tracker.wait())
+        .await
+        .expect("service tasks stop within 30 seconds of shutdown");
+}

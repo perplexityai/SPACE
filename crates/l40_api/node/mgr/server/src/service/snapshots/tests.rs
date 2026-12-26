@@ -861,7 +861,7 @@ async fn a_load_gives_every_drive_the_sandboxs_rate_limit() {
         fixture.service.finish_load_snapshot(
             &fixture.lease,
             &fixture.lease.sandbox_id,
-            Some(&limiter),
+            Some((&limiter, None)),
             jail.path().to_str().unwrap(),
             "/vmstate",
             "/memory",
@@ -912,7 +912,7 @@ async fn a_failed_look_for_a_slot_file_fails_the_load() {
         fixture.service.finish_load_snapshot(
             &fixture.lease,
             &fixture.lease.sandbox_id,
-            Some(&limiter),
+            Some((&limiter, None)),
             jail.path().to_str().unwrap(),
             "/vmstate",
             "/memory",
@@ -1290,6 +1290,7 @@ async fn load_with_slots(
     loops: bool,
     limited: bool,
     refuse: Option<&'static str>,
+    recorded: Option<u32>,
 ) -> (Result<(), String>, Vec<String>, Option<Option<i32>>) {
     use crate::proto::{DriveRateLimit, TokenBucket};
     use pplx_space_execution_spec::{EmptyDiskSlot, EmptyDiskSlots};
@@ -1372,7 +1373,7 @@ async fn load_with_slots(
         fixture.service.finish_load_snapshot(
             &lease,
             &id,
-            limited.then_some(&limiter),
+            limited.then_some((&limiter, recorded)),
             jail.path().to_str().unwrap(),
             "/vmstate",
             "/memory",
@@ -1414,7 +1415,7 @@ fn patched_drives(requests: &[String]) -> Vec<&str> {
 
 #[tokio::test]
 async fn a_load_without_slot_files_patches_rootfs_alone() {
-    let (result, requests, vm) = load_with_slots(0, false, true, None).await;
+    let (result, requests, vm) = load_with_slots(0, false, true, None, None).await;
     assert_eq!(result, Ok(()));
     assert_eq!(patched_drives(&requests), ["rootfs"]);
     assert_eq!(vm, None, "the VM of a good load lives");
@@ -1422,7 +1423,7 @@ async fn a_load_without_slot_files_patches_rootfs_alone() {
 
 #[tokio::test]
 async fn a_load_without_a_limiter_patches_nothing() {
-    let (result, requests, vm) = load_with_slots(2, false, false, None).await;
+    let (result, requests, vm) = load_with_slots(2, false, false, None, None).await;
     assert_eq!(result, Ok(()));
     assert_eq!(patched_drives(&requests), Vec::<&str>::new());
     assert_eq!(vm, None);
@@ -1430,7 +1431,7 @@ async fn a_load_without_a_limiter_patches_nothing() {
 
 #[tokio::test]
 async fn a_refused_slot_patch_fails_the_load_and_ends_the_vm() {
-    let (result, requests, vm) = load_with_slots(2, false, true, Some("slot_1")).await;
+    let (result, requests, vm) = load_with_slots(2, false, true, Some("slot_1"), None).await;
     let error = result.expect_err("a refused slot PATCH fails the load");
     assert!(error.contains("apply slot_1 rate limit"), "{error}");
     assert_eq!(patched_drives(&requests), ["rootfs", "slot_0", "slot_1"]);
@@ -1443,7 +1444,7 @@ async fn a_refused_slot_patch_fails_the_load_and_ends_the_vm() {
 
 #[tokio::test]
 async fn a_failed_look_for_a_slot_file_ends_the_loaded_vm() {
-    let (result, requests, vm) = load_with_slots(2, true, true, None).await;
+    let (result, requests, vm) = load_with_slots(2, true, true, None, None).await;
     let error = result.expect_err("a failed look fails the load");
     assert!(error.contains("look for slot_0.img"), "{error}");
     assert_eq!(patched_drives(&requests), Vec::<&str>::new());
@@ -1452,4 +1453,25 @@ async fn a_failed_look_for_a_slot_file_ends_the_loaded_vm() {
         "nothing resumes: {requests:?}"
     );
     assert_eq!(vm, Some(Some(9)), "the loaded VM is killed");
+}
+
+/// Only a sender that says there is no slot keeps the node from looking for
+/// slot files. The first slot's name is a link to itself, so a look fails.
+#[rstest::rstest]
+#[case::not_told(None, false)]
+#[case::told_there_is_none(Some(0), true)]
+#[case::told_there_are_some(Some(1), false)]
+#[tokio::test]
+async fn a_load_looks_for_slot_files_unless_told_there_are_none(
+    #[case] recorded: Option<u32>,
+    #[case] loads: bool,
+) {
+    let (result, requests, _) = load_with_slots(1, true, true, None, recorded).await;
+    if loads {
+        assert_eq!(result, Ok(()));
+        assert_eq!(patched_drives(&requests), ["rootfs"]);
+    } else {
+        let error = result.expect_err("a failed look fails the load");
+        assert!(error.contains("look for slot_0.img"), "{error}");
+    }
 }

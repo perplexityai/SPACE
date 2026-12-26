@@ -889,7 +889,9 @@ impl NodeManagerService {
                 self.finish_load_snapshot(
                     &lease,
                     req.sandbox_id.as_str(),
-                    rootfs_limiter.as_ref(),
+                    rootfs_limiter
+                        .as_ref()
+                        .map(|limiter| (limiter, req.empty_disk_slots)),
                     &jail_root,
                     &fc_snapshot_path,
                     &fc_mem_file_path,
@@ -933,7 +935,9 @@ impl NodeManagerService {
         self.finish_load_snapshot(
             &lease,
             req.sandbox_id.as_str(),
-            rootfs_limiter.as_ref(),
+            rootfs_limiter
+                .as_ref()
+                .map(|limiter| (limiter, req.empty_disk_slots)),
             &jail_root,
             &fc_snapshot_path,
             &fc_mem_file_path,
@@ -950,7 +954,8 @@ impl NodeManagerService {
         &self,
         lease: &SlotInfo,
         sandbox_id: &str,
-        rootfs_limiter: Option<&pplx_space_execution_spec::RateLimiter>,
+        // With the slot count the sender told, if it told one.
+        drive_limits: Option<(&pplx_space_execution_spec::RateLimiter, Option<u32>)>,
         jail_root: &str,
         fc_snapshot_path: &str,
         fc_mem_file_path: &str,
@@ -985,15 +990,15 @@ impl NodeManagerService {
         // from. Replace them with the sandbox's own while the VM is still
         // paused; a sandbox must not run under another VM's limits. A cold boot
         // gives each empty disk slot the root disk's limiter, and so does this.
-        if let Some(limiter) = rootfs_limiter {
+        if let Some((limiter, empty_disk_slots)) = drive_limits {
             let limiter = crate::fc_api::rate_limiter_json(limiter);
             // The launch staged a file for each slot the snapshot has. A
             // failed look is no absent slot: it would keep another VM's limit.
             let mut drive_ids = vec!["rootfs".to_owned()];
-            for slot in EmptyDiskSlots::new(EmptyDiskSlots::MAX)
-                .into_iter()
-                .flat_map(EmptyDiskSlots::slots)
-            {
+            let looked_for = EmptyDiskSlots::new(EmptyDiskSlots::MAX)
+                .ok()
+                .filter(|_| empty_disk_slots != Some(0));
+            for slot in looked_for.into_iter().flat_map(EmptyDiskSlots::slots) {
                 match Path::new(jail_root).join(slot.file_name()).try_exists() {
                     Ok(true) => drive_ids.push(slot.drive_id()),
                     Ok(false) => {}

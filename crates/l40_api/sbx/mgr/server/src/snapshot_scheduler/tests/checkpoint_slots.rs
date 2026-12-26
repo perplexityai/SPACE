@@ -552,6 +552,23 @@ async fn a_count_nothing_gives_is_zero_only_where_the_nodes_setting_is_zero() {
     }
 }
 
+/// On a node whose setting is 0, a record that cannot be read and a jail that
+/// cannot be looked at do not stop the checkpoint of a sandbox with no count.
+#[tokio::test]
+async fn a_record_that_cannot_be_read_and_a_failed_look_save_where_no_slot_is_recorded() {
+    for record in [Record::Unreadable, Record::Directory] {
+        let outcome = checkpoint(Case {
+            launched: None,
+            jails_unreadable: true,
+            ..Case::paused(record)
+        })
+        .await;
+
+        assert_eq!(outcome.result, Ok(CheckpointCompletion::Complete));
+        assert!(outcome.deleted.is_empty(), "{:?}", outcome.deleted);
+    }
+}
+
 /// The launched count of a VM with slots holds where the record is lost: a
 /// checkpoint, which cannot write `runtime.json` without the record, is
 /// discarded and not published as one without slots.

@@ -1983,6 +1983,10 @@ message RestoreVmStateRequest {
   VmStateStorage storage = 3;
   ExecutionFence execution_fence = 4;
   DriveRateLimit rootfs_rate_limit = 5;
+  // The empty disk slots the restored VM has. Absent means the sender does not
+  // tell, and the node looks in the jail for slot files. 0 says there is none
+  // to look for.
+  optional uint32 empty_disk_slots = 6;
 }
 message RestoreVmStateResponse {}
 

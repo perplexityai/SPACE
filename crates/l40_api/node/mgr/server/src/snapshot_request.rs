@@ -83,6 +83,7 @@ impl TryFrom<RestoreVmStateRequest> for StateRestore {
             storage: SnapshotStorage::parse(storage, snapshot_path, mem_file_path)?,
             execution_fence,
             rootfs_rate_limit: request.rootfs_rate_limit,
+            empty_disk_slots: request.empty_disk_slots,
         })
     }
 }
@@ -104,6 +105,7 @@ pub(crate) struct StateRestore {
     pub storage: SnapshotStorage,
     pub execution_fence: ParsedExecutionFence,
     pub rootfs_rate_limit: Option<DriveRateLimit>,
+    pub empty_disk_slots: Option<u32>,
 }
 
 /// The parsed identity and its canonical spelling for existing path/store APIs.

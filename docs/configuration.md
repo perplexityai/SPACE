@@ -586,6 +586,9 @@ is the one from before slots existed. The largest count is
 load a larger one. The sandbox manager reads the file only when it starts, so
 restart it after you edit the setting.
 
+A slot is a placeholder: bytes written to a placeholder drive are lost. No
+snapshot holds them, and each launch, a restore too, creates its file anew.
+
 The setting counts when a sandbox cold-boots: when it is created without a
 snapshot to restore, started after a stop, or moved to a new runtime version.
 It does not count for Cloud Hypervisor or gVisor sandboxes, nor for the sandbox

@@ -38,6 +38,7 @@ fn capture_and_restore_preserve_storage_and_execution_ownership() {
             "/snapshot/staging"
         );
         let restore = StateRestore::try_from(RestoreVmStateRequest {
+            empty_disk_slots: None,
             sandbox_id: id.into(),
             artifacts: files,
             storage: Some(storage),
