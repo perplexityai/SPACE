@@ -6852,9 +6852,12 @@ dependencies = [
 name = "pplx-space-disk-merge"
 version = "0.8.3"
 dependencies = [
+ "hex",
  "pplx-space-atomic-file",
+ "pplx-space-test-env",
  "serde",
  "serde_json",
+ "sha2 0.11.0",
  "tempfile",
  "thiserror 2.0.20",
  "tokio",
