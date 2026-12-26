@@ -162,20 +162,38 @@ pub(super) fn parse_uuid_field(field: &[u8]) -> Option<Uuid> {
 /// that a new file is given, up to the first zero byte.
 pub async fn read_rw_parent_uuid(data_file: &Arc<dyn VirtualFile>) -> Result<Option<Uuid>> {
     let header = verify_ht(data_file, false, 0).await?;
-    let field = header.parent_uuid;
-    let text = field.split(|b| *b == 0).next().unwrap_or(&field);
+    hyphenated_parent(&header.parent_uuid)
+        .context("the parent id of the header is not a hyphenated UUID")
+}
+
+/// The parent id in the trailer of the sealed layer whose file is `file`. It reads the
+/// last block and changes no file.
+///
+/// `None` is an empty field or the nil uuid. The only other accepted text is that of
+/// [`read_rw_parent_uuid`].
+pub async fn read_sealed_parent_uuid(file: &Arc<dyn VirtualFile>) -> Result<Option<Uuid>> {
+    let size = file.size().await?;
+    let trailer = verify_ht(file, true, size).await?;
+    let parent = hyphenated_parent(&trailer.parent_uuid)
+        .context("the parent id of the trailer is not a hyphenated UUID")?;
+    Ok(parent.filter(|uuid| !uuid.is_nil()))
+}
+
+/// The parent field `field`, up to its first zero byte: `Some(None)` when that is empty,
+/// and `None` when it is other text than a hyphenated uuid.
+fn hyphenated_parent(field: &[u8]) -> Option<Option<Uuid>> {
+    let text = field.split(|b| *b == 0).next().unwrap_or(field);
     if text.is_empty() {
-        return Ok(None);
+        return Some(None);
     }
     std::str::from_utf8(text)
         .ok()
         .filter(|text| text.len() == uuid::fmt::Hyphenated::LENGTH)
         .and_then(|text| Uuid::try_parse(text).ok())
         .map(Some)
-        .context("the parent id of the header is not a hyphenated UUID")
 }
 
-fn fill_uuid_field(dst: &mut [u8], uuid: Option<Uuid>) {
+pub(super) fn fill_uuid_field(dst: &mut [u8], uuid: Option<Uuid>) {
     dst.fill(0);
     if let Some(u) = uuid {
         let s = u.hyphenated().to_string();

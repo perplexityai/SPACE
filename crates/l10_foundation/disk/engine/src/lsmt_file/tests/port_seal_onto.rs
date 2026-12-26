@@ -1,4 +1,5 @@
-//! Tests of `close_seal_and_reopen` and `close_seal_onto_lowers` beyond those of the source.
+//! Tests of `close_seal_and_reopen`, `close_seal_onto_lowers` and `close_seal_onto` beyond
+//! those of the source.
 
 use super::port_readonly::write_layer;
 use super::port_readwrite_open::{MIB, Upper, assert_message, refused};
@@ -9,12 +10,14 @@ use crate::lsmt_file::error::{FileError, FileErrorKind, Result, SealedNotReopene
 use crate::lsmt_file::io::virtual_file::VirtualFile;
 use crate::lsmt_file::stack::stack_files_from;
 use crate::lsmt_file::{
-    LSMTFile, LSMTFileType, LSMTReadOnlyFile, MAX_STACK_LAYERS, RwLayout, create_file_rw,
-    open_file_ro, open_file_rw, open_files_ro, stack_files, undo_unfinished_seal,
+    LSMTFile, LSMTFileType, LSMTReadOnlyFile, LayerInfo, MAX_STACK_LAYERS, RwLayout,
+    create_file_rw, open_file_ro, open_file_rw, open_files_ro, stack_files, undo_unfinished_seal,
 };
+use crate::lsmt_index::format::HeaderTrailer;
 use crate::lsmt_index::index::ReadOnlyIndex;
 use async_trait::async_trait;
 use bytes::Bytes;
+use sha2::{Digest, Sha256};
 use std::error::Error;
 use std::pin::pin;
 use std::sync::Arc;
@@ -23,6 +26,7 @@ use std::time::Duration;
 use tempfile::TempDir;
 use tokio::time::timeout;
 use uuid::Uuid;
+use zerocopy::FromBytes;
 
 const BLOCK_LEN: usize = 4096;
 /// The blocks that the tests compare.
@@ -562,4 +566,464 @@ async fn a_write_file_taken_up_again_is_sealed_onto_lowers_that_check_in_order()
     let plain = create_file_rw(info).await.unwrap();
     let file = stack_files(plain, &sealed, true).await.unwrap();
     assert!(image(&file).await == bytes);
+}
+
+// ---------------------------------------------------------------------------
+// close_seal_onto
+// ---------------------------------------------------------------------------
+
+const MERGED: Uuid = Uuid::from_u128(9);
+
+/// Lower layers that read as those of [`Stacked`], as their files, oldest first.
+fn merged_files(dir: &TempDir, keep_bottom: bool) -> Vec<Arc<dyn VirtualFile>> {
+    let one = Uuid::from_u128(1);
+    if keep_bottom {
+        let bottom = write_layer(
+            dir,
+            "bottom",
+            MIB,
+            &[(0, 1), (4096, 2), (8192, 3)],
+            one,
+            None,
+        );
+        let top = write_layer(
+            dir,
+            "merged",
+            MIB,
+            &[(4096, 4), (12288, 5)],
+            MERGED,
+            Some(one),
+        );
+        vec![bottom, top]
+    } else {
+        let writes = [(0, 1), (4096, 4), (8192, 3), (12288, 5)];
+        vec![write_layer(dir, "merged", MIB, &writes, MERGED, None)]
+    }
+}
+
+async fn merged(dir: &TempDir, keep_bottom: bool) -> LSMTReadOnlyFile {
+    open_files_ro(&merged_files(dir, keep_bottom))
+        .await
+        .unwrap()
+}
+
+/// The parent field of the header block and of the trailer block of `data`.
+fn parents(data: &[u8]) -> [String; 2] {
+    [0, data.len() - BLOCK_LEN].map(|at| {
+        let (block, _) = HeaderTrailer::read_from_prefix(&data[at..]).unwrap();
+        String::from_utf8_lossy(&block.parent_uuid)
+            .trim_end_matches('\0')
+            .to_string()
+    })
+}
+
+#[tokio::test]
+async fn close_seal_onto_puts_the_sealed_file_on_the_merged_layers() {
+    for layout in LAYOUTS {
+        for keep_bottom in [false, true] {
+            let about = format!("{layout:?} {keep_bottom}");
+            let stacked = Stacked::new(layout).await;
+            let dir = tempfile::tempdir().unwrap();
+            let lowers = merged(&dir, keep_bottom).await;
+            stacked.file.set_max_io_size(2 * BLOCK_LEN).unwrap();
+            let before = image(&stacked.file).await;
+            let path = stacked.upper.data_path();
+            let header = std::fs::read(&path).unwrap()[..BLOCK_LEN].to_vec();
+
+            let (stack, descriptor) = stacked.file.close_seal_onto(&lowers, MERGED).await.unwrap();
+
+            assert!(image(&stack).await == before, "{about}");
+            assert_eq!(stack.file_type(), LSMTFileType::ReadOnly);
+            assert_eq!(stack.size().await.unwrap(), MIB);
+            assert_eq!(stack.get_max_io_size(), 2 * BLOCK_LEN);
+            assert_eq!(stack.get_uuid(0).unwrap(), stacked.uuid, "{about}");
+            assert_eq!(stack.get_uuid(1).unwrap(), MERGED, "{about}");
+            let files = stack.get_lower_files();
+            assert_eq!(files.len(), 2 + usize::from(keep_bottom), "{about}");
+            // The returned object reads through the very files that were given.
+            let given = lowers.get_lower_files();
+            assert!(
+                files[1..]
+                    .iter()
+                    .zip(&given)
+                    .all(|(a, b)| Arc::ptr_eq(a, b)),
+                "{about}"
+            );
+
+            // The header is as it was made; the trailer names the merged layer.
+            let data = std::fs::read(&path).unwrap();
+            assert!(data[..BLOCK_LEN] == header[..], "{about}");
+            let [made_with, sealed_with] = parents(&data);
+            assert_eq!(made_with, "", "{about}");
+            assert_eq!(sealed_with, MERGED.to_string(), "{about}");
+            // The digest is that of the file with this trailer.
+            match descriptor {
+                Some(descriptor) => {
+                    let digest = hex::encode(Sha256::digest(&data));
+                    assert_eq!(descriptor.digest, format!("sha256:{digest}"), "{about}");
+                    assert_eq!(descriptor.size, data.len() as u64, "{about}");
+                }
+                None => assert_ne!(layout, RwLayout::LogStructured, "{about}"),
+            }
+
+            // Read again from the files, byte for byte.
+            let oldest_first: Vec<_> = files.iter().rev().cloned().collect();
+            let opened = open_files_ro(&oldest_first).await.unwrap();
+            assert!(image(&opened).await == before, "{about}");
+            let (_upper, file) = upper_on(&opened, layout).await;
+            assert!(image(&file).await == before, "{about}");
+        }
+    }
+}
+
+/// A merge of every layer above the bottom one, under a write file that names the old top.
+#[tokio::test]
+async fn close_seal_onto_names_the_merged_layer_where_the_header_names_the_old_top() {
+    for layout in LAYOUTS {
+        let stacked = Stacked::new(layout).await;
+        let old_top = stacked.lower.get_uuid(0).unwrap();
+        let upper = Upper::new();
+        let mut info = upper.info(layout, MIB);
+        info.uuid = Uuid::now_v7();
+        info.parent_uuid = Some(old_top);
+        let plain = create_file_rw(info).await.unwrap();
+        let file = stack_files(plain, &stacked.lower, true).await.unwrap();
+        file.write_at(0, &block(6)).await.unwrap();
+        let before = image(&file).await;
+        let dir = tempfile::tempdir().unwrap();
+        let lowers = merged(&dir, true).await;
+
+        let (stack, _) = file.close_seal_onto(&lowers, MERGED).await.unwrap();
+
+        assert!(image(&stack).await == before, "{layout:?}");
+        let data = std::fs::read(upper.data_path()).unwrap();
+        assert_eq!(
+            parents(&data),
+            [old_top.to_string(), MERGED.to_string()],
+            "{layout:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn close_seal_onto_puts_a_write_file_without_layers_on_the_given_ones() {
+    for layout in LAYOUTS {
+        let upper = Upper::created(layout, MIB).await;
+        let file = upper.open(vec![]).await.unwrap();
+        file.write_at(0, &block(6)).await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let lowers = merged(&dir, false).await;
+
+        let (stack, _) = file.close_seal_onto(&lowers, MERGED).await.unwrap();
+
+        let got = image(&stack).await;
+        assert!(got[..BLOCK_LEN] == block(6)[..], "{layout:?}");
+        // A block that only the given layer holds.
+        assert!(got[8192..8192 + BLOCK_LEN] == [3; BLOCK_LEN], "{layout:?}");
+        assert_eq!(stack.get_lower_files().len(), 2, "{layout:?}");
+    }
+}
+
+/// `close_seal_onto` is refused with `message`, and the write file goes on: nothing was
+/// written to its data file, it takes a write and it can be sealed.
+async fn assert_goes_on(stacked: &Stacked, lowers: &LSMTReadOnlyFile, parent: Uuid, message: &str) {
+    let path = stacked.upper.data_path();
+    let data = std::fs::read(&path).unwrap();
+
+    assert_message(
+        &refused(stacked.file.close_seal_onto(lowers, parent).await),
+        message,
+    );
+
+    assert!(std::fs::read(&path).unwrap() == data, "{message}");
+    stacked.file.write_at(20480, &block(8)).await.unwrap();
+    stacked.file.close_seal_onto_lowers().await.unwrap();
+}
+
+#[tokio::test]
+async fn close_seal_onto_is_refused_for_a_parent_that_is_not_the_top() {
+    for layout in LAYOUTS {
+        // The top of the old layers, an inner layer of the new ones, and the nil uuid.
+        for parent in [Uuid::from_u128(2), Uuid::from_u128(1), Uuid::nil()] {
+            let stacked = Stacked::new(layout).await;
+            let dir = tempfile::tempdir().unwrap();
+            let lowers = merged(&dir, true).await;
+            assert_goes_on(
+                &stacked,
+                &lowers,
+                parent,
+                &format!(
+                    "close_seal_onto: the parent {parent} is not the uuid {MERGED} of the top of \
+                     the lower layers"
+                ),
+            )
+            .await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn close_seal_onto_is_refused_for_a_top_without_a_uuid() {
+    let stacked = Stacked::new(RwLayout::LogStructured).await;
+    let dir = tempfile::tempdir().unwrap();
+    let layer = write_layer(&dir, "nil", MIB, &[], Uuid::nil(), None);
+    let lowers = open_file_ro(layer).await.unwrap();
+
+    assert_goes_on(
+        &stacked,
+        &lowers,
+        Uuid::nil(),
+        "close_seal_onto: the top of the lower layers has no uuid",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn close_seal_onto_is_refused_for_lower_layers_without_a_merged_index() {
+    let stacked = Stacked::new(RwLayout::LogStructured).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut lowers = merged(&dir, false).await;
+    lowers.index_view = None;
+
+    assert_goes_on(
+        &stacked,
+        &lowers,
+        MERGED,
+        "close_seal_onto: the lower layers have no merged index",
+    )
+    .await;
+}
+
+/// `count` layers that pass the order check: one file that names itself as its parent.
+async fn many(dir: &TempDir, count: usize) -> LSMTReadOnlyFile {
+    let layer = write_layer(dir, "many", MIB, &[], MERGED, Some(MERGED));
+    let layers: Vec<Arc<dyn VirtualFile>> = vec![layer; count];
+    open_files_ro(&layers).await.unwrap()
+}
+
+#[tokio::test]
+async fn close_seal_onto_is_refused_with_no_room_for_one_more_layer() {
+    let stacked = Stacked::new(RwLayout::LogStructured).await;
+    let dir = tempfile::tempdir().unwrap();
+    let lowers = many(&dir, MAX_STACK_LAYERS).await;
+
+    assert_goes_on(
+        &stacked,
+        &lowers,
+        MERGED,
+        "close_seal_onto: no room for one more layer on 255 lower layers",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn close_seal_onto_counts_the_room_on_the_given_layers() {
+    // The last free place of the given layers.
+    let stacked = Stacked::new(RwLayout::LogStructured).await;
+    let dir = tempfile::tempdir().unwrap();
+    let lowers = many(&dir, MAX_STACK_LAYERS - 1).await;
+    let (stack, _) = stacked.file.close_seal_onto(&lowers, MERGED).await.unwrap();
+    assert_eq!(stack.get_lower_files().len(), MAX_STACK_LAYERS);
+
+    // A write file with no room of its own, on a merged layer that leaves room.
+    let upper = Upper::created(RwLayout::LogStructured, MIB).await;
+    let file = on_lower_layers(&upper, MAX_STACK_LAYERS, true).await;
+    let lowers = merged(&dir, false).await;
+    let (stack, _) = file.close_seal_onto(&lowers, MERGED).await.unwrap();
+    assert_eq!(stack.get_lower_files().len(), 2);
+}
+
+#[tokio::test]
+async fn close_seal_onto_is_refused_for_a_virtual_size_that_does_not_fit() {
+    // Lower layers larger than the write file.
+    let stacked = Stacked::new(RwLayout::LogStructured).await;
+    let dir = tempfile::tempdir().unwrap();
+    let layer = write_layer(&dir, "large", 2 * MIB, &[], MERGED, None);
+    assert_goes_on(
+        &stacked,
+        &open_file_ro(layer).await.unwrap(),
+        MERGED,
+        "close_seal_onto: the virtual size 1048576 of the write file is 0 or under the 2097152 \
+         of the lower layers",
+    )
+    .await;
+
+    // A write file of size 0, whose sealed layer would not give the stack its size.
+    let upper = Upper::created(RwLayout::LogStructured, 0).await;
+    let file = upper.open(vec![]).await.unwrap();
+    let layer = write_layer(&dir, "none", 0, &[], MERGED, None);
+    assert_message(
+        &refused(
+            file.close_seal_onto(&open_file_ro(layer).await.unwrap(), MERGED)
+                .await,
+        ),
+        "close_seal_onto: the virtual size 0 of the write file is 0 or under the 0 of the lower \
+         layers",
+    );
+    file.close_seal().await.unwrap();
+}
+
+#[tokio::test]
+async fn close_seal_onto_is_refused_for_lower_layers_that_do_not_check_in_order() {
+    let stacked = Stacked::new(RwLayout::LogStructured).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (base, other) = (Uuid::from_u128(1), Uuid::from_u128(7));
+    let layers: [Arc<dyn VirtualFile>; 2] = [
+        write_layer(&dir, "base", MIB, &[], base, None),
+        write_layer(&dir, "merged", MIB, &[], MERGED, Some(other)),
+    ];
+
+    assert_goes_on(
+        &stacked,
+        &open_files_ro(&layers).await.unwrap(),
+        MERGED,
+        &format!("parent uuid mismatch at layer 1: got {base}, expected {other}"),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn close_seal_onto_is_refused_when_a_lower_layer_cannot_be_read() {
+    let stacked = Stacked::new(RwLayout::LogStructured).await;
+    let dir = tempfile::tempdir().unwrap();
+    let base = write_layer(&dir, "base", MIB, &[], Uuid::from_u128(1), None);
+    let top = Gate::new(write_layer(
+        &dir,
+        "merged",
+        MIB,
+        &[],
+        MERGED,
+        Some(Uuid::from_u128(1)),
+    ));
+    let layers: [Arc<dyn VirtualFile>; 2] = [base, top.clone()];
+    let lowers = open_files_ro(&layers).await.unwrap();
+    let data = std::fs::read(stacked.upper.data_path()).unwrap();
+
+    top.fail_next_call();
+    refused(stacked.file.close_seal_onto(&lowers, MERGED).await);
+
+    assert!(std::fs::read(stacked.upper.data_path()).unwrap() == data);
+    stacked.file.write_at(20480, &block(8)).await.unwrap();
+    stacked.file.close_seal_onto(&lowers, MERGED).await.unwrap();
+}
+
+/// The road back from a seal onto merged layers that failed part of the way.
+#[tokio::test]
+async fn a_failed_close_seal_onto_can_be_undone_and_made_again() {
+    for layout in LAYOUTS {
+        let stacked = Stacked::new(layout).await;
+        let before = image(&stacked.file).await;
+        let dir = tempfile::tempdir().unwrap();
+        let lowers = merged(&dir, false).await;
+        let (data_len, index_len) = stacked.file.sync_for_undo(LIMIT).await.unwrap();
+        stacked.data.fail_from_here(1);
+
+        let error = refused(stacked.file.close_seal_onto(&lowers, MERGED).await);
+
+        assert_eq!(error.kind(), FileErrorKind::Other, "{layout:?}");
+        refused(stacked.file.write_at(0, &block(8)).await);
+        let index: Arc<dyn VirtualFile> = stacked.upper.index.clone();
+        undo_unfinished_seal(stacked.upper.data.clone(), Some(index), data_len, index_len)
+            .await
+            .unwrap();
+        // Back on the old layers, and then the same seal again.
+        let plain = stacked.upper.open(vec![]).await.unwrap();
+        let again = stack_files(plain, &stacked.lower, true).await.unwrap();
+        assert!(image(&again).await == before, "{layout:?}");
+        let (stack, _) = again.close_seal_onto(&lowers, MERGED).await.unwrap();
+        assert!(image(&stack).await == before, "{layout:?}");
+        let data = std::fs::read(stacked.upper.data_path()).unwrap();
+        assert_eq!(parents(&data)[1], MERGED.to_string(), "{layout:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_reopen_that_fails_after_a_good_close_seal_onto_is_sealed_not_reopened() {
+    let dir = tempfile::tempdir().unwrap();
+    let lowers = merged(&dir, false).await;
+    for layout in LAYOUTS {
+        let (_upper, data, file) = counted(layout).await;
+        file.close_seal().await.unwrap();
+        let of_the_seal = data.count.load(Ordering::SeqCst);
+
+        let (upper, data, file) = counted(layout).await;
+        data.fail_at.store(of_the_seal, Ordering::SeqCst);
+        let error = refused(file.close_seal_onto(&lowers, MERGED).await);
+
+        assert_eq!(error.kind(), FileErrorKind::SealedNotReopened, "{layout:?}");
+        assert!(not_reopened(&error).is_some(), "{layout:?}");
+        let sealed = std::fs::read(upper.data_path()).unwrap();
+        assert_eq!(parents(&sealed)[1], MERGED.to_string(), "{layout:?}");
+    }
+}
+
+/// The order check reads the parent of the sealed layer from its trailer: its header names the
+/// old top.
+#[tokio::test]
+async fn a_stack_of_close_seal_onto_checks_in_order_after_a_reopen_from_its_files() {
+    for layout in LAYOUTS {
+        let dir = tempfile::tempdir().unwrap();
+        let (one, two) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let base = write_layer(&dir, "base", MIB, &[(0, 1)], one, None);
+        let old = write_layer(&dir, "old", MIB, &[(4096, 2)], two, Some(one));
+        let new = write_layer(&dir, "merged", MIB, &[(4096, 2)], MERGED, Some(one));
+        let layers: [Arc<dyn VirtualFile>; 2] = [base.clone(), old.clone()];
+        let lower = open_files_ro(&layers).await.unwrap();
+        // A write file made on the old layers, so that its header names the old top.
+        let upper = Upper::new();
+        let mut info = upper.info(layout, MIB);
+        info.uuid = Uuid::now_v7();
+        info.parent_uuid = Some(two);
+        let plain = create_file_rw(info).await.unwrap();
+        let file = stack_files(plain, &lower, true).await.unwrap();
+        file.write_at(16384, &block(7)).await.unwrap();
+        let before = image(&file).await;
+        let layers: [Arc<dyn VirtualFile>; 2] = [base.clone(), new.clone()];
+        let merged = open_files_ro(&layers).await.unwrap();
+
+        file.close_seal_onto(&merged, MERGED).await.unwrap();
+
+        let sealed: Arc<dyn VirtualFile> = upper.data.clone();
+        let layers = [base.clone(), new as Arc<dyn VirtualFile>, sealed.clone()];
+        let opened = open_files_ro(&layers).await.unwrap();
+        let (_next, again) = {
+            let next = Upper::created(layout, MIB).await;
+            let plain = next.open(vec![]).await.unwrap();
+            let again = stack_files(plain, &opened, true).await.unwrap();
+            (next, again)
+        };
+        assert!(image(&again).await == before, "{layout:?}");
+
+        let layers = [base as Arc<dyn VirtualFile>, old, sealed];
+        let opened = open_files_ro(&layers).await.unwrap();
+        let next = Upper::created(layout, MIB).await;
+        let plain = next.open(vec![]).await.unwrap();
+        assert_message(
+            &refused(stack_files(plain, &opened, true).await),
+            &format!("parent uuid mismatch at layer 1: got {two}, expected {MERGED}"),
+        );
+    }
+}
+
+/// Without its index file, the mappings of a sparse upper are its extents, which the file
+/// system gives in blocks of its own size: it is sealed onto no lower layer.
+#[tokio::test]
+async fn close_seal_onto_refuses_a_sparse_upper_without_an_index_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let layer = write_layer(&dir, "base", MIB, &[], Uuid::from_u128(1), None);
+    let lower = open_files_ro(&[layer]).await.unwrap();
+    let path = dir.path().join("upper");
+    let data = Arc::new(LocalFile::new(path.clone()).unwrap());
+    let mut info = LayerInfo::new(data, None, MIB);
+    info.rw_layout = RwLayout::Sparse;
+    info.uuid = Uuid::now_v7();
+    let file = create_file_rw(info).await.unwrap();
+    let before = std::fs::read(&path).unwrap();
+
+    let top = lower.get_uuid(0).unwrap();
+    let err = refused(file.close_seal_onto(&lower, top).await.map(drop));
+
+    let wanted = "a sparse upper without an index file takes no lower layer";
+    assert!(err.to_string().contains(wanted), "{err}");
+    assert!(std::fs::read(&path).unwrap() == before);
 }

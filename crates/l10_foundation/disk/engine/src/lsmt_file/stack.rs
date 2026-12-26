@@ -152,7 +152,7 @@ pub async fn open_files_ro(files: &[Arc<dyn VirtualFile>]) -> Result<LSMTReadOnl
     let merged = merge_readonly_indexes(files, &metadata).await?;
     build_readonly_stack_from_merged(files, &metadata, merged)
 }
-async fn verify_layer_order(
+pub(super) async fn verify_layer_order(
     layers: &[Arc<dyn VirtualFile>],
     uuids: &[Uuid],
     start_layer: usize,
@@ -178,7 +178,9 @@ async fn verify_layer_order(
 
         if i + 1 < layers.len() {
             let size = layer.size().await?;
-            let ht = verify_ht(layer, false, size).await?;
+            // The trailer, not the header: a seal can write another parent into the
+            // trailer only.
+            let ht = verify_ht(layer, true, size).await?;
             parent_uuid = parse_uuid_field(&ht.parent_uuid).filter(|u| !u.is_nil());
             ensure!(
                 parent_uuid.is_some(),

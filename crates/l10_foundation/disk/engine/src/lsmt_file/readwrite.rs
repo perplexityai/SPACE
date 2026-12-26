@@ -39,6 +39,7 @@ use crate::lsmt_file::io::vfile_io::{
 use crate::lsmt_file::io::virtual_file::VirtualFile;
 use crate::lsmt_file::read_back::check_sealed_layer;
 use crate::lsmt_file::readonly::LSMTReadOnlyFile;
+use crate::lsmt_file::stack::verify_layer_order;
 use crate::lsmt_file::types::MAX_SEALED_INDEX_MAPPINGS;
 use crate::lsmt_index::format::{DiskSegmentMapping, HeaderTrailer, NO_PHYSICAL_OFFSET};
 use crate::lsmt_index::index::{
@@ -846,6 +847,9 @@ pub struct LsmtState {
     writeback: Arc<AsyncWriteback>,
 }
 
+const SPARSE_WITHOUT_INDEX: &str = "a sparse upper without an index file takes no lower layer: an open \
+takes every sector of an allocated block as written, and those would hide the lower layers";
+
 impl LSMTFile {
     /// The times that a call has gone to wait for a range or for the index.
     #[cfg(test)]
@@ -944,8 +948,7 @@ impl LSMTFile {
             rw_layout != RwLayout::Sparse
                 || rw_index_file.is_some()
                 || (lower_index.is_none() && lower_layers.is_empty()),
-            "a sparse upper without an index file takes no lower layer: an open takes every \
-             sector of an allocated block as written, and those would hide the lower layers"
+            "{SPARSE_WITHOUT_INDEX}"
         );
 
         // Not in the ported source, which takes any trailer in the last block for that of
@@ -2131,6 +2134,12 @@ impl LSMTFile {
 
     /// [`Self::close_seal`] for an index of at most `limit` records.
     pub(super) async fn seal_at_most(&self, limit: u64) -> Result<Option<LayerDescriptor>> {
+        self.seal(limit, None).await
+    }
+
+    /// The seal of [`Self::seal_at_most`]. `parent` is the parent id of the trailer;
+    /// `None` leaves the one of the header.
+    async fn seal(&self, limit: u64, parent: Option<Uuid>) -> Result<Option<LayerDescriptor>> {
         // Not in the ported source, which sets the flag first and then takes every range:
         // here the writes are frozen first, so that a drop in a wait changes nothing, and
         // reads go on. Then the lock of `sync`, with no await from there to the task of
@@ -2166,13 +2175,17 @@ impl LSMTFile {
         joined(tokio::spawn(async move {
             let _counted = counted;
             let _frozen = frozen;
-            file.write_seal(limit).await
+            file.write_seal(limit, parent).await
         }))
         .await
     }
 
     /// The writes of [`Self::close_seal`], which calls it from a task of its own.
-    async fn write_seal(&self, limit: u64) -> Result<Option<LayerDescriptor>> {
+    async fn write_seal(
+        &self,
+        limit: u64,
+        parent: Option<Uuid>,
+    ) -> Result<Option<LayerDescriptor>> {
         // Not in the ported source: a call on the data file whose future was
         // dropped can still run on the pool. A write of this file holds its range
         // until it ends, but a task that was cancelled leaves a call with no range.
@@ -2219,12 +2232,16 @@ impl LSMTFile {
             header_bytes.len() >= size_of::<HeaderTrailer>(),
             "failed to read rw data header when sealing"
         );
-        let header = header_bytes
+        let mut header = header_bytes
             .get(..size_of::<HeaderTrailer>())
             .and_then(|bytes| HeaderTrailer::read_from_bytes(bytes).ok())
             .context("invalid rw data header")?;
         // The trailer is a copy of this header.
         check_version(&header, "header")?;
+        // Only this copy, for the trailer: the header block of the file is not written.
+        if parent.is_some() {
+            fill_uuid_field(&mut header.parent_uuid, parent);
+        }
 
         // close_seal flips `sealed` before reaching this point, so this lock
         // only protects digest state while the final seal bytes are appended.
@@ -2368,7 +2385,15 @@ impl LSMTFile {
     pub async fn close_seal_and_reopen(
         &self,
     ) -> Result<(LSMTReadOnlyFile, Option<LayerDescriptor>)> {
-        let descriptor = self.close_seal().await?;
+        self.seal_and_reopen(None).await
+    }
+
+    /// [`Self::close_seal_and_reopen`] with the parent id of [`Self::seal`].
+    async fn seal_and_reopen(
+        &self,
+        parent: Option<Uuid>,
+    ) -> Result<(LSMTReadOnlyFile, Option<LayerDescriptor>)> {
+        let descriptor = self.seal(MAX_SEALED_INDEX_MAPPINGS, parent).await?;
         match self.reopen_sealed().await {
             Ok(reopened) => Ok((reopened, descriptor)),
             Err(cause) => Err(FileError::sealed_not_reopened(descriptor, cause)),
@@ -2434,18 +2459,90 @@ impl LSMTFile {
             "close_seal_onto_lowers: the lower layers have no merged index"
         );
         let (sealed, descriptor) = self.close_seal_and_reopen().await?;
-        match self.put_on_lowers(sealed, lower_index) {
+        let lowers = self.layers.iter().take(self.rw_tag);
+        let lower_uuids = self.uuids.iter().take(self.rw_tag);
+        match self.put_on_lowers(sealed, lower_index, lowers, lower_uuids) {
             Ok(stack) => Ok((stack, descriptor)),
             Err(cause) => Err(FileError::sealed_not_reopened(descriptor, cause)),
         }
     }
 
-    /// The layer `sealed` on the lower layers of this file, whose merged index is
-    /// `lower_index`.
-    fn put_on_lowers(
+    /// Seals the write file and returns it on top of `lowers`, which take the place of its
+    /// own lower layers: for example a stack in which one merged layer stands for several
+    /// old ones. `parent` is the uuid of the top of `lowers`. The seal writes it as the
+    /// parent in the trailer of the sealed layer; the header of the write file is not
+    /// written and keeps the parent that the file was made with.
+    ///
+    /// The caller makes sure that `lowers` read as the lower layers that this file has:
+    /// the call does not compare them. A write file without lower layers can be sealed
+    /// onto `lowers` too; it then reads them wherever it holds nothing itself.
+    ///
+    /// Refused with nothing changed, so that this file goes on as before: `lowers` with no
+    /// room for one more layer in [`MAX_STACK_LAYERS`], or without their merged index; a
+    /// top of `lowers` without a uuid; a `parent` that is another one; a virtual size of
+    /// this file that is 0 or under that of `lowers`; `lowers` that `stack_files` with
+    /// `check_order` true refuses, or whose blocks cannot be read for that check; and each
+    /// refusal of [`Self::close_seal`].
+    ///
+    /// Once the seal has begun, a failure or a drop is as for
+    /// [`Self::close_seal_onto_lowers`], and so is the road back with
+    /// [`undo_unfinished_seal`]. The call does not sync.
+    pub async fn close_seal_onto(
+        &self,
+        lowers: &LSMTReadOnlyFile,
+        parent: Uuid,
+    ) -> Result<(LSMTReadOnlyFile, Option<LayerDescriptor>)> {
+        // As `open`: the sealed layer would hide what its extents cover.
+        ensure!(
+            self.file_type != LSMTFileType::SparseReadWrite || self.rw_index_file.is_some(),
+            "{SPARSE_WITHOUT_INDEX}"
+        );
+        ensure!(
+            lowers.layers.len() < MAX_STACK_LAYERS,
+            "close_seal_onto: no room for one more layer on {} lower layers",
+            lowers.layers.len()
+        );
+        let Some(lower_index) = lowers.index_view.clone() else {
+            return Err(FileError::msg(
+                "close_seal_onto: the lower layers have no merged index",
+            ));
+        };
+        let top = lowers.uuids.first().copied().unwrap_or_else(Uuid::nil);
+        ensure!(
+            !top.is_nil(),
+            "close_seal_onto: the top of the lower layers has no uuid"
+        );
+        ensure!(
+            parent == top,
+            "close_seal_onto: the parent {parent} is not the uuid {top} of the top of the lower \
+             layers"
+        );
+        let virtual_size = self.virtual_size.load(Ordering::Acquire);
+        ensure!(
+            virtual_size != 0 && lowers.virtual_size <= virtual_size,
+            "close_seal_onto: the virtual size {virtual_size} of the write file is 0 or under \
+             the {} of the lower layers",
+            lowers.virtual_size
+        );
+        // Before the seal: a layer that fails this check would fail it again in the
+        // `stack_files` of the next write file.
+        verify_layer_order(&lowers.layers, &lowers.uuids, 0).await?;
+        let (sealed, descriptor) = self.seal_and_reopen(Some(parent)).await?;
+        let layers = lowers.layers.iter();
+        match self.put_on_lowers(sealed, Some(lower_index), layers, lowers.uuids.iter()) {
+            Ok(stack) => Ok((stack, descriptor)),
+            Err(cause) => Err(FileError::sealed_not_reopened(descriptor, cause)),
+        }
+    }
+
+    /// The layer `sealed` on `lowers`, newest first, whose uuids are `lower_uuids` and
+    /// whose merged index is `lower_index`.
+    fn put_on_lowers<'a>(
         &self,
         sealed: LSMTReadOnlyFile,
         lower_index: Option<Arc<ReadOnlyIndex>>,
+        lowers: impl Iterator<Item = &'a Arc<dyn VirtualFile>>,
+        lower_uuids: impl Iterator<Item = &'a Uuid>,
     ) -> Result<LSMTReadOnlyFile> {
         let sealed_index = sealed
             .index_view
@@ -2455,10 +2552,18 @@ impl LSMTFile {
             Some(lower) => Arc::new(sealed_index.stack_onto(&lower)?),
             None => sealed_index,
         };
-        let lowers = self.layers.iter().take(self.rw_tag);
-        let layers = sealed.layers.iter().chain(lowers).cloned().collect();
-        let lower_uuids = self.uuids.iter().take(self.rw_tag);
-        let uuids = sealed.uuids.iter().chain(lower_uuids).copied().collect();
+        let layers = sealed
+            .layers
+            .iter()
+            .cloned()
+            .chain(lowers.cloned())
+            .collect();
+        let uuids = sealed
+            .uuids
+            .iter()
+            .copied()
+            .chain(lower_uuids.copied())
+            .collect();
         let stack = LSMTReadOnlyFile::from_merged_layers(
             layers,
             index,

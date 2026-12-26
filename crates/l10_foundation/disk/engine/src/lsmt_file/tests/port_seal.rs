@@ -7,7 +7,10 @@ use crate::lsmt_file::helper::{load_index_and_reset_tags, verify_ht};
 use crate::lsmt_file::io::virtual_file::VirtualFile;
 use crate::lsmt_file::tests::port_local_offload::{hold_the_pool, runtime_with_one_pool_thread};
 use crate::lsmt_file::tests::port_readwrite_open::{BLOCK, MIB, Upper, assert_message, refused};
-use crate::lsmt_file::{LSMTFile, LayerDescriptor, RwLayout, create_file_rw, read_rw_parent_uuid};
+use crate::lsmt_file::{
+    LSMTFile, LayerDescriptor, RwLayout, create_file_rw, read_rw_parent_uuid,
+    read_sealed_parent_uuid,
+};
 use crate::lsmt_index::format::{DiskSegmentMapping, HeaderTrailer};
 use crate::lsmt_index::index::SegmentMapping;
 use async_trait::async_trait;
@@ -693,6 +696,87 @@ async fn the_parent_id_of_a_file_with_no_header_is_refused() {
     assert_message(
         &refused(read_rw_parent_uuid(&file).await),
         "header magic/type don't match",
+    );
+}
+
+/// Seals `upper` as a layer whose header names [`PARENT`], then puts `text` into the field
+/// of the parent id of its trailer.
+async fn sealed_with_parent_field(upper: &Upper, text: &[u8]) -> Arc<dyn VirtualFile> {
+    let mut info = upper.info(RwLayout::LogStructured, SIZE);
+    info.parent_uuid = Some(PARENT);
+    let file = create_file_rw(info).await.unwrap();
+    write_three(&file).await;
+    file.close_seal().await.unwrap();
+    let mut data = fs::read(upper.data_path()).unwrap();
+    let at = data.len() - BLOCK as usize;
+    let (_, last) = data.split_at_mut(at);
+    let (head, _) = last.split_at_mut(size_of::<HeaderTrailer>());
+    let mut trailer = HeaderTrailer::read_from_bytes(head).unwrap();
+    trailer.parent_uuid.fill(0);
+    let (start, _) = trailer.parent_uuid.split_at_mut(text.len());
+    start.copy_from_slice(text);
+    head.copy_from_slice(trailer.as_bytes());
+    fs::write(upper.data_path(), data).unwrap();
+    upper.data.clone()
+}
+
+#[tokio::test]
+async fn the_parent_id_of_a_sealed_layer_is_read_from_its_trailer() {
+    let other = Uuid::from_u128(7);
+    let upper = Upper::new();
+    let file = sealed_with_parent_field(&upper, other.to_string().as_bytes()).await;
+    let data = fs::read(upper.data_path()).unwrap();
+
+    assert_eq!(read_sealed_parent_uuid(&file).await.unwrap(), Some(other));
+
+    assert!(fs::read(upper.data_path()).unwrap() == data);
+}
+
+#[tokio::test]
+async fn an_empty_parent_field_and_the_nil_uuid_of_a_trailer_are_no_parent() {
+    let nil = Uuid::nil().to_string();
+    for field in [b"".as_slice(), nil.as_bytes()] {
+        let upper = Upper::new();
+        let file = sealed_with_parent_field(&upper, field).await;
+        assert_eq!(read_sealed_parent_uuid(&file).await.unwrap(), None);
+    }
+}
+
+#[tokio::test]
+async fn only_a_hyphenated_uuid_of_a_trailer_is_a_parent_id() {
+    let hyphenated = PARENT.hyphenated().to_string();
+    let simple = PARENT.simple().to_string();
+    let (short, _) = hyphenated.split_at(35);
+    for field in [
+        simple.as_bytes(),
+        short.as_bytes(),
+        b"not a uuid",
+        &[0xff; 36],
+    ] {
+        let upper = Upper::new();
+        let file = sealed_with_parent_field(&upper, field).await;
+        assert_message(
+            &refused(read_sealed_parent_uuid(&file).await),
+            "the parent id of the trailer is not a hyphenated UUID",
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_parent_id_of_a_file_with_no_trailer_is_refused() {
+    let upper = Upper::new();
+    let file: Arc<dyn VirtualFile> = upper.data.clone();
+    assert_message(
+        &refused(read_sealed_parent_uuid(&file).await),
+        "File too small for trailer",
+    );
+    // A write file that has a parent in its header and is not sealed.
+    let mut info = upper.info(RwLayout::LogStructured, SIZE);
+    info.parent_uuid = Some(PARENT);
+    write_three(&create_file_rw(info).await.unwrap()).await;
+    assert_message(
+        &refused(read_sealed_parent_uuid(&file).await),
+        "trailer magic, trailer type, file type or sealedness doesn't match",
     );
 }
 

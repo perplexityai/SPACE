@@ -861,10 +861,10 @@ async fn stack_files_without_check_order_takes_the_nil_uuid_as_a_parent() {
     }
 }
 
-/// The order check reads the parent field of the first block of a layer, while an open of
-/// the layer reads its last block. The two differ here.
+/// A seal can write another parent into the last block than the first block of the file
+/// has, so the order check reads the last block, as an open of the layer does.
 #[tokio::test]
-async fn stack_files_with_check_order_compares_the_parent_of_the_first_block() {
+async fn stack_files_with_check_order_compares_the_parent_of_the_last_block() {
     let dir = TempDir::new().unwrap();
     let [base_id, wrong_id] = [(); 2].map(|()| Uuid::now_v7());
     let base = write_layer(&dir, "base", MIB, &[(0, 1)], base_id, None);
@@ -875,12 +875,12 @@ async fn stack_files_with_check_order_compares_the_parent_of_the_first_block() {
         file_of(&dir, name, &bytes)
     };
 
-    let right_first = top("right_first", base_id, wrong_id);
-    stack_checked(&[base.clone(), right_first]).await.unwrap();
+    let right_last = top("right_last", wrong_id, base_id);
+    stack_checked(&[base.clone(), right_last]).await.unwrap();
 
-    let wrong_first = top("wrong_first", wrong_id, base_id);
+    let wrong_last = top("wrong_last", base_id, wrong_id);
     assert_message(
-        &refused(stack_checked(&[base, wrong_first]).await),
+        &refused(stack_checked(&[base, wrong_last]).await),
         &format!("parent uuid mismatch at layer 1: got {base_id}, expected {wrong_id}"),
     );
 }
