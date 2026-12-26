@@ -264,6 +264,7 @@ impl DiskAdmission {
             detail = %decision.detail,
             volume_unwritten_bytes = decision.volume_unwritten_bytes,
             volumes_unknown = decision.volumes_unknown,
+            unreadable_volume_entries = decision.unreadable_volume_entries,
             "disk allocation rejected"
         );
         Err(Status::resource_exhausted(format!(
