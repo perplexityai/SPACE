@@ -235,6 +235,7 @@ impl Drop for InflightExclusiveGuard {
 /// The count of the write tasks of one write file that have not ended, under its uuid, so
 /// that an open of the same files can wait for them. An open counts itself too, and its cut
 /// of a torn index tail. It holds in this process only.
+/// Two opens of one uuid in one process break the count.
 static WRITE_TASKS: parking_lot::Mutex<BTreeMap<Uuid, Weak<watch::Sender<usize>>>> =
     parking_lot::Mutex::new(BTreeMap::new());
 

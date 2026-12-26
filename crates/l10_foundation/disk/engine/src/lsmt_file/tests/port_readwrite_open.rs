@@ -45,9 +45,6 @@ pub(super) async fn until_waits(file: &LSMTFile, before: usize, ended: impl Fn()
 const DEFAULT_IO_SIZE: usize = 4 * 1024 * 1024;
 /// The largest size of one I/O: 2047 blocks of 4096 bytes, 16376 sectors.
 pub(super) const LARGEST_IO_SIZE: usize = 8_384_512;
-/// The uuid of a header that a test writes itself. An `Upper` has one of its own: the
-/// write tasks of all files with one uuid in the process are counted together.
-const UPPER_UUID: Uuid = Uuid::from_u128(0x0123_4567_89ab_cdef_fedc_ba98_7654_3210);
 const PARENT_UUID: Uuid = Uuid::from_u128(0xfedc_ba98_7654_3210_0123_4567_89ab_cdef);
 
 /// The error of a call that must be refused.
@@ -938,7 +935,7 @@ async fn open_refuses_a_lower_index_with_the_tag_of_no_lower_layer() {
 
 /// The header block of a sparse upper of `virtual_size`.
 fn sparse_header_block(virtual_size: u64) -> Vec<u8> {
-    let header = rw_header(virtual_size, RwLayout::Sparse, UPPER_UUID, None, None).unwrap();
+    let header = rw_header(virtual_size, RwLayout::Sparse, Uuid::now_v7(), None, None).unwrap();
     let mut block = header.as_bytes().to_vec();
     block.resize(BLOCK as usize, 0);
     block
