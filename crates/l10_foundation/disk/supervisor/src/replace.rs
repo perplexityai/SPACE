@@ -129,10 +129,12 @@ impl Supervisor {
         drop(writing);
         let record = inner.read(volume).await;
         // Also after a failed change: a record can have the new tag then.
-        if let Ok(Some(now)) = &record
-            && now.owner_tag == owner_tag
-        {
-            inner.note_again(volume, serve, (now.device_id, owner_tag));
+        match &record {
+            Ok(Some(now)) if now.owner_tag == owner_tag => {
+                inner.note_again(volume, serve, (now.device_id, owner_tag));
+            }
+            Err(_) => inner.may_be_again(volume, serve, owner_tag),
+            _ => {}
         }
         changed?;
         let record = record?.ok_or(Error::NoRecord { volume })?;
@@ -389,17 +391,21 @@ impl Inner {
         let serve = (old.device_id, old.owner_tag);
         // With no layer a new attach may take the old write file again.
         let same_file = old.write.id == new.write.id;
+        let next_tag = new.owner_tag;
         let replace = move |dir: &RecordDir| {
             let replaced = dir.replace(&before.identity(), Replace::Attach(new));
             replaced.map(drop)
         };
         let changed = self.change(&writing, volume, false, replace).await;
         // Also after a failed change: the new record can be there then.
-        if same_file
-            && let Ok(Some(now)) = self.read(volume).await
-            && now.owner_tag != serve.1
-        {
-            self.note_again(volume, serve, (now.device_id, now.owner_tag));
+        if same_file {
+            match self.read(volume).await {
+                Ok(Some(now)) if now.owner_tag != serve.1 => {
+                    self.note_again(volume, serve, (now.device_id, now.owner_tag));
+                }
+                Err(_) => self.may_be_again(volume, serve, next_tag),
+                _ => {}
+            }
         }
         changed?;
         self.at(Step::ReplaceRecorded).await;

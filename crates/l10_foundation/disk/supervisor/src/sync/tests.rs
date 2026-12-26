@@ -2243,6 +2243,28 @@ async fn a_close_with_no_time_left_says_writes_can_happen_and_tells_when_they_en
 }
 
 #[tokio::test]
+async fn a_late_sync_error_of_the_earlier_serve_fails_the_volume_after_a_seal() {
+    let rig = Rig::new();
+    let (supervisor, spec) = served(&rig).await;
+    rig.sync.syncs.held.store(true, SeqCst);
+    let (one, volume) = (supervisor.clone(), spec.id);
+    let old = tokio::spawn(async move { one.sync_device(volume, Duration::MAX).await });
+    while rig.sync.syncs.asked.load(SeqCst) < 1 {
+        tokio::task::yield_now().await;
+    }
+    rig.sync.syncs.held.store(false, SeqCst);
+    supervisor.stop(spec.id, StopMode::Forced).await.unwrap();
+    supervisor.serve_again(spec.clone()).await.unwrap();
+    let synced = good_sync(&supervisor, spec.id).await;
+    let sealed = supervisor.seal(synced, layer_of(spec.write.id), next_write(2001));
+    sealed.await.unwrap();
+    rig.sync.syncs.fail.store(true, SeqCst);
+    rig.sync.syncs.release.notify_one();
+    old.await.unwrap().unwrap();
+    assert_eq!(phase_of(&rig, spec.id), Some(FLUSH));
+}
+
+#[tokio::test]
 async fn a_good_sync_of_the_earlier_serve_does_not_seal_after_a_serve_again() {
     let rig = Rig::new();
     let (supervisor, spec) = served(&rig).await;

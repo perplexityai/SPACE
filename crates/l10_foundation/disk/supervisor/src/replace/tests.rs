@@ -371,6 +371,31 @@ async fn a_late_sync_error_fails_a_new_attach_that_keeps_the_write_file() {
 }
 
 #[tokio::test]
+async fn a_late_sync_error_is_kept_when_the_new_tag_of_a_serve_again_is_not_read_back() {
+    let rig = Rig::new();
+    let (supervisor, _) = rig.start().await;
+    let spec = rig.spec(1);
+    supervisor.serve(spec.clone()).await.unwrap();
+    let old = held_sync(&rig, &supervisor, spec.id).await;
+    supervisor.stop(spec.id, StopMode::Forced).await.unwrap();
+    // The change writes the new tag, says it failed, and the read after it
+    // fails too.
+    let inner = Arc::downgrade(&supervisor.inner);
+    *lock(&supervisor.inner.at_change) = Some(Arc::new(move || {
+        let inner = inner.upgrade().unwrap();
+        inner.fail_next_change.store(true, SeqCst);
+        inner.reads_to_a_failure.store(1, SeqCst);
+        Ok(())
+    }));
+    supervisor.serve_again(spec.clone()).await.unwrap_err();
+    *lock(&supervisor.inner.at_change) = None;
+    supervisor.serve(spec.clone()).await.unwrap();
+    fail_the_held_sync(&rig, old).await;
+    let phase = rig.record(spec.id).unwrap().phase;
+    assert_eq!(phase, Phase::Failed(FailReason::FlushFailed));
+}
+
+#[tokio::test]
 async fn a_failed_start_does_not_put_a_volume_that_was_served_again_at_rest() {
     let rig = Rig::new();
     let (supervisor, _) = rig.start().await;

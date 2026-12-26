@@ -536,9 +536,7 @@ impl Supervisor {
         let writing = inner.writing().await?;
         // The record refuses a write file that is not its own.
         let change = move |dir: &RecordDir| dir.seal(&record.identity(), write, sealed, next);
-        inner.change(&writing, volume, false, change).await?;
-        inner.drop_earlier(volume);
-        Ok(())
+        inner.change(&writing, volume, false, change).await
     }
 
     /// Fails a volume whose program says that a flush failed. When the call

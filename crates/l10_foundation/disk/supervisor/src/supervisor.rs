@@ -282,8 +282,12 @@ pub(crate) struct Entry {
     /// waits holds it, and no other note is left for it then.
     pub(crate) forgotten_failed: Arc<AtomicBool>,
     /// The owner tags of the earlier serves of the same write file. A failed
-    /// flush of one of them is one of this serve.
+    /// flush of one of them is one of this serve, also after a seal: the
+    /// layer holds what that serve wrote.
     earlier: Vec<u64>,
+    /// The tag of a later serve of the same write file that the record can
+    /// have: the change that writes it failed, and so did the read after it.
+    next: Option<u64>,
 }
 
 impl Entry {
@@ -300,7 +304,16 @@ impl Entry {
             saw_good_flush: false,
             forgotten_failed: Arc::default(),
             earlier: Vec::new(),
+            next: None,
         }
+    }
+
+    /// Takes over the failed flush of `had`, noted already or told later.
+    fn follow(&mut self, had: Entry) {
+        self.flush_failed = had.flush_failed;
+        self.forgotten_failed = had.forgotten_failed;
+        self.earlier = had.earlier;
+        self.earlier.push(had.owner_tag);
     }
 
     /// Whether a failed flush of `serve` is one of this entry's: of its own
@@ -543,7 +556,14 @@ impl Inner {
                 }
                 entry.state = state;
             }
-            _ => drop(entries.insert(volume, Entry::new(serve, state))),
+            _ => {
+                let mut entry = Entry::new(serve, state);
+                let had = entries.remove(&volume);
+                if let Some(had) = had.filter(|had| had.next == Some(serve.1)) {
+                    entry.follow(had);
+                }
+                entries.insert(volume, entry);
+            }
         }
         drop(entries);
         self.changed();
@@ -556,22 +576,25 @@ impl Inner {
         let mut entry = Entry::new(new, VolumeState::Starting);
         let mut entries = self.entries();
         let had = entries.remove(&volume);
-        if let Some(had) = had.filter(|had| (had.device_id, had.owner_tag) == old) {
-            entry.flush_failed = had.flush_failed;
-            entry.forgotten_failed = had.forgotten_failed;
-            entry.earlier = had.earlier;
+        let of_old = |had: &Entry| (had.device_id, had.owner_tag) == old || had.next == Some(old.1);
+        if let Some(had) = had.filter(of_old) {
+            entry.follow(had);
         }
-        entry.earlier.push(old.1);
+        if !entry.earlier.contains(&old.1) {
+            entry.earlier.push(old.1);
+        }
         entries.insert(volume, entry);
         drop(entries);
         self.changed();
     }
 
-    /// The write file of the volume's serve has been sealed: what an earlier
-    /// serve wrote is no longer in the write file.
-    pub(crate) fn drop_earlier(&self, volume: Uuid) {
-        if let Some(entry) = self.entries().get_mut(&volume) {
-            entry.earlier.clear();
+    /// Notes that the record can have `tag` now, for a serve of the write file
+    /// that `old` has. The entry of that serve takes the failed flush along.
+    pub(crate) fn may_be_again(&self, volume: Uuid, old: ServeId, tag: u64) {
+        let mut entries = self.entries();
+        let entry = entries.get_mut(&volume);
+        if let Some(entry) = entry.filter(|entry| (entry.device_id, entry.owner_tag) == old) {
+            entry.next = Some(tag);
         }
     }
 
