@@ -955,3 +955,51 @@ async fn a_reopen_that_fails_after_a_good_close_seal_onto_is_sealed_not_reopened
         assert_eq!(parents(&sealed)[1], MERGED.to_string(), "{layout:?}");
     }
 }
+
+/// The order check reads the parent of the sealed layer from its trailer: its header names the
+/// old top.
+#[tokio::test]
+async fn a_stack_of_close_seal_onto_checks_in_order_after_a_reopen_from_its_files() {
+    for layout in LAYOUTS {
+        let dir = tempfile::tempdir().unwrap();
+        let (one, two) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let base = write_layer(&dir, "base", MIB, &[(0, 1)], one, None);
+        let old = write_layer(&dir, "old", MIB, &[(4096, 2)], two, Some(one));
+        let new = write_layer(&dir, "merged", MIB, &[(4096, 2)], MERGED, Some(one));
+        let layers: [Arc<dyn VirtualFile>; 2] = [base.clone(), old.clone()];
+        let lower = open_files_ro(&layers).await.unwrap();
+        // A write file made on the old layers, so that its header names the old top.
+        let upper = Upper::new();
+        let mut info = upper.info(layout, MIB);
+        info.uuid = Uuid::now_v7();
+        info.parent_uuid = Some(two);
+        let plain = create_file_rw(info).await.unwrap();
+        let file = stack_files(&plain, &lower, true).await.unwrap();
+        file.write_at(16384, &block(7)).await.unwrap();
+        let before = image(&file).await;
+        let layers: [Arc<dyn VirtualFile>; 2] = [base.clone(), new.clone()];
+        let merged = open_files_ro(&layers).await.unwrap();
+
+        file.close_seal_onto(&merged, MERGED).await.unwrap();
+
+        let sealed: Arc<dyn VirtualFile> = upper.data.clone();
+        let layers = [base.clone(), new as Arc<dyn VirtualFile>, sealed.clone()];
+        let opened = open_files_ro(&layers).await.unwrap();
+        let (_next, again) = {
+            let next = Upper::created(layout, MIB).await;
+            let plain = next.open(vec![]).await.unwrap();
+            let again = stack_files(&plain, &opened, true).await.unwrap();
+            (next, again)
+        };
+        assert!(image(&again).await == before, "{layout:?}");
+
+        let layers = [base as Arc<dyn VirtualFile>, old, sealed];
+        let opened = open_files_ro(&layers).await.unwrap();
+        let next = Upper::created(layout, MIB).await;
+        let plain = next.open(vec![]).await.unwrap();
+        assert_message(
+            &refused(stack_files(&plain, &opened, true).await),
+            &format!("parent uuid mismatch at layer 1: got {two}, expected {MERGED}"),
+        );
+    }
+}
