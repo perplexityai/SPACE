@@ -632,7 +632,10 @@ impl State {
                 self.rows
                     .volumes
                     .get_mut(id)
-                    .is_some_and(|volume| !std::mem::replace(&mut volume.delete_requested, true))
+                    .is_some_and(|volume| {
+                        volume.lifetime == "sandbox"
+                            && !std::mem::replace(&mut volume.delete_requested, true)
+                    })
             })
             .collect();
         let mut mounts_closed = 0;

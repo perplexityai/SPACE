@@ -37,6 +37,8 @@ mod tests;
 pub struct VolumeRow {
     /// `s3` or `ebs`.
     pub volume_type: String,
+    /// `sandbox` unless the volume outlives the sandboxes that mount it.
+    pub lifetime: String,
     pub current_layer: Option<LayerId>,
     pub fencing_token: FencingToken,
     pub delete_requested: bool,
@@ -201,6 +203,7 @@ impl MemVolumes {
             id,
             VolumeRow {
                 volume_type: volume_type.to_owned(),
+                lifetime: "sandbox".to_owned(),
                 current_layer: None,
                 fencing_token: 0,
                 delete_requested: false,
@@ -217,6 +220,12 @@ impl MemVolumes {
         if let Some(volume) = self.state.lock().await.rows.volumes.get_mut(&id) {
             volume.org_id = Some(org_id);
             volume.limit_mib = limit_mib;
+        }
+    }
+
+    pub async fn set_volume_lifetime(&self, id: VolumeId, lifetime: &str) {
+        if let Some(volume) = self.state.lock().await.rows.volumes.get_mut(&id) {
+            lifetime.clone_into(&mut volume.lifetime);
         }
     }
 

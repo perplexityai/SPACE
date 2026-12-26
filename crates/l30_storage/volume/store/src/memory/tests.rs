@@ -2085,3 +2085,22 @@ async fn an_attach_never_sent_keeps_a_mount_that_worked() {
     }];
     assert_eq!(answer.kept, kept);
 }
+
+#[tokio::test]
+async fn a_sandbox_delete_marks_only_volumes_of_sandbox_lifetime() {
+    for (lifetime, marks) in [("sandbox", true), ("user", false)] {
+        let w = World::new().await;
+        w.db.set_volume_lifetime(w.volume, lifetime).await;
+        w.mounted().await;
+        let mut tx = w.db.begin().await;
+        let proof = EndProof::NodeHoldsNothing;
+        let answer = tx.delete_sandbox_volumes(w.sandbox, proof).await.unwrap();
+        tx.commit().unwrap();
+        let marked = if marks { vec![w.volume] } else { Vec::new() };
+        assert_eq!(answer.marked, marked, "{lifetime}");
+        assert_eq!(answer.mounts_closed, 1, "{lifetime}");
+        assert_eq!(answer.ended.ended.len(), 1, "{lifetime}");
+        let rows = w.db.rows().await;
+        assert_eq!(rows.volumes[&w.volume].delete_requested, marks, "{lifetime}");
+    }
+}
