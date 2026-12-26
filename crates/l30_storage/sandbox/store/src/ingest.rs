@@ -782,7 +782,9 @@ pub async fn record_published_idle_deadlines(
 /// [`converge_published_restoring_to_started`], which exempts every row marked
 /// for the node-drain redrive (`evacuation_restore_target`), it exempts only a
 /// `restoring` row marked for a stopped re-placement, the drain's restore in
-/// flight; the statement's comment says why.
+/// flight; the statement's comment says why. It also exempts a `restoring`
+/// row whose fork restore lease is live: the node reports the staged disk
+/// `stopped` before it boots it.
 pub async fn converge_published_stopped(
     executor: impl GuardedWriteHandle,
     node_id: NodeId,
@@ -804,6 +806,11 @@ pub async fn converge_published_stopped(
             AND NOT (
                 LOWER(TRIM(s.lifecycle)) = 'restoring'
                 AND s.evacuation_restore_target IS NOT DISTINCT FROM 'stopped'
+            )
+            AND NOT (
+                LOWER(TRIM(s.lifecycle)) = 'restoring'
+                AND s.preserve_local_artifact_on_restore_failure
+                AND (s.restore_lease_expires_at > NOW()) IS TRUE
             )
           ORDER BY s.id
             FOR NO KEY UPDATE OF s"
@@ -851,6 +858,15 @@ pub async fn converge_published_stopped(
            AND NOT (
                LOWER(TRIM(s.lifecycle)) = 'restoring'
                AND s.evacuation_restore_target IS NOT DISTINCT FROM 'stopped'
+           )
+           -- A live fork restore (only a fork's create sets the preserve
+           -- flag on a `restoring` row) is left to that create, whose
+           -- finalize needs the lease token that leaving `restoring` clears.
+           -- Once the lease expires, the report converges the row.
+           AND NOT (
+               LOWER(TRIM(s.lifecycle)) = 'restoring'
+               AND s.preserve_local_artifact_on_restore_failure
+               AND (s.restore_lease_expires_at > NOW()) IS TRUE
            )
            AND (
                SELECT 1

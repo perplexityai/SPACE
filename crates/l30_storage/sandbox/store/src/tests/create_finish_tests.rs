@@ -487,3 +487,101 @@ async fn create_rollback_claim_and_owned_delete_guard_witnesses_and_aborted_xact
     assert_claim_rejected(cid, cf, taken, Superseded).await?;
     Ok(())
 }
+
+/// A fork's node publishes the staged disk as `stopped` before it boots it, so
+/// the report must leave the row to the create that holds the lease. An expired
+/// fork lease, and a restore that is not a fork, still converge.
+#[tokio::test(flavor = "current_thread")]
+async fn a_stopped_report_leaves_a_live_fork_restore_to_its_create() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+
+    for (fork, lease_secs, kept) in [
+        (true, 300.0_f64, true),
+        (true, -1.0, false),
+        (false, 300.0, false),
+    ] {
+        let case = format!("fork={fork} lease_secs={lease_secs}");
+        let (id, sandbox_id) = seed_sbx(pool, "restoring").await?;
+        let (token, node) = (Uuid::now_v7(), NodeId::new());
+        set_restore_lease(pool, id, token, Some(node)).await?;
+        sqlx::query(sql!(
+            "UPDATE sandboxes
+                SET preserve_local_artifact_on_restore_failure = $2,
+                    restore_lease_expires_at = NOW() + make_interval(secs => $3)
+              WHERE id = $1"
+        ))
+        .bind(id)
+        .bind(fork)
+        .bind(lease_secs)
+        .execute(pool)
+        .await?;
+
+        let published = serde_json::json!([{ "sandbox_id": id, "published_lifecycle": "stopped" }]);
+        let converged = crate::ingest::converge_published_stopped(pool, node, published).await?;
+        assert_eq!(converged.contains(&sandbox_id), !kept, "{case}");
+
+        let finalized = create::finalize_created(
+            pool,
+            sandbox_id,
+            "started",
+            "on_node",
+            Some(node),
+            true,
+            Some(token),
+        )
+        .await?;
+        assert_eq!(finalized, kept, "{case}");
+    }
+    Ok(())
+}
+
+/// One census names every VM on the node, so keeping the restoring fork must
+/// not keep its running neighbour; and once the create's worker is gone and the
+/// lease runs out, the next census takes the fork too.
+#[tokio::test(flavor = "current_thread")]
+async fn a_stopped_census_takes_the_neighbour_now_and_the_fork_after_its_lease() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let node = NodeId::new();
+    let (fork, fork_id) = seed_sbx(pool, "restoring").await?;
+    set_restore_lease(pool, fork, Uuid::now_v7(), Some(node)).await?;
+    sqlx::query(sql!(
+        "UPDATE sandboxes
+            SET preserve_local_artifact_on_restore_failure = TRUE,
+                restore_lease_expires_at = NOW() + INTERVAL '5 minutes'
+          WHERE id = $1"
+    ))
+    .bind(fork)
+    .execute(pool)
+    .await?;
+    let (running, running_id) = seed_sbx(pool, "started").await?;
+    sqlx::query(sql!(
+        "UPDATE sandboxes SET active_node_id = $2 WHERE id = $1"
+    ))
+    .bind(running)
+    .bind(node)
+    .execute(pool)
+    .await?;
+    let census = serde_json::json!([
+        { "sandbox_id": fork, "published_lifecycle": "stopped" },
+        { "sandbox_id": running, "published_lifecycle": "stopped" },
+    ]);
+
+    let first = crate::ingest::converge_published_stopped(pool, node, census.clone()).await?;
+    assert_eq!(first, vec![running_id]);
+
+    sqlx::query(sql!(
+        "UPDATE sandboxes SET restore_lease_expires_at = NOW() - INTERVAL '1 second' WHERE id = $1"
+    ))
+    .bind(fork)
+    .execute(pool)
+    .await?;
+    let second = crate::ingest::converge_published_stopped(pool, node, census).await?;
+    assert_eq!(second, vec![fork_id]);
+    Ok(())
+}
