@@ -91,7 +91,10 @@ async fn open_refuses_an_index_header_that_does_not_agree_with_the_data_header()
         ),
     ] {
         let upper = Upper::created(data, MIB).await;
-        let other = Upper::created(index, MIB).await;
+        // One uuid for both: the check of the uuids must not answer first.
+        let mut other = Upper::new();
+        other.uuid = upper.uuid;
+        create_file_rw(other.info(index, MIB)).await.unwrap();
         put_header(&upper.index_path(), &header_of(&other.index_path()));
         refused_open(&upper, message).await;
     }
