@@ -81,6 +81,7 @@ REDIS_BACKED_RUST_TESTS = [
 PRIVILEGED_RBE_RUST_TESTS = [
     "//crates/l10_foundation/disk/engine:privileged_unit_test",
     "//crates/l10_foundation/netns:unit_test",
+    "//crates/l10_foundation/ublk/transport:integration_capability",
     "//crates/l30_storage/db/migrate:unit_test",
     "//crates/l40_api/build/mgr/engine:integration_oci_public_api",
     "//crates/l40_api/credmgr/server:unit_test",
