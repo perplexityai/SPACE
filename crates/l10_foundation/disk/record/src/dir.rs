@@ -251,6 +251,11 @@ impl RecordDir {
     ///
     /// The old owner tag is not kept, so a repeat cannot compare it: the
     /// caller holds the volume's lock and compares the tag itself.
+    ///
+    /// The caller gives each attach an owner tag that no attach of the volume
+    /// had before. This crate compares a new tag only with the one in the
+    /// record, and a tag that is used again lets a late call of an earlier
+    /// owner change or remove the record of a later one.
     pub fn replace(&self, old: &Identity<'_>, with: Replace) -> Result<Record, RecordError> {
         let Replace::Attach(new) = with;
         let _lock = self.lock()?;
@@ -325,7 +330,8 @@ impl RecordDir {
     /// `sealed` must have the same ID. A record with another write file is
     /// [`RecordError::NotTheWriteFile`]. A record that already shows exactly
     /// the result of this seal is a repeat: nothing is written and the call
-    /// is `Ok`. A record with [`MAX_LAYERS`] layers is
+    /// is `Ok`, also on a failed record. A failed record takes no new seal:
+    /// [`RecordError::VolumeFailed`]. A record with [`MAX_LAYERS`] layers is
     /// [`RecordError::LayersFull`]. A record at rest is
     /// [`RecordError::AtRest`], also for a repeat.
     pub fn seal(
@@ -359,6 +365,11 @@ impl RecordDir {
             }
             if record.write.id != expected_write {
                 return Err(RecordError::NotTheWriteFile);
+            }
+            // A failed volume can have lost a write, and a layer cut from
+            // it would keep that loss.
+            if let Phase::Failed(reason) = record.phase {
+                return Err(RecordError::VolumeFailed(reason));
             }
             if record.layers.len() >= MAX_LAYERS {
                 return Err(RecordError::LayersFull);

@@ -467,6 +467,22 @@ fn a_seal_makes_the_write_file_the_last_layer_and_a_repeat_writes_nothing() {
 }
 
 #[test]
+fn a_failed_record_takes_no_new_seal_and_answers_a_repeat_of_an_old_one() {
+    let start = record(1);
+    let (temp, dir) = with(&start);
+    let identity = start.identity();
+    let seal = |write, after| dir.seal(&identity, id(write), sealed(write), next(after));
+    seal(1000, 1001).unwrap();
+    let phase = Phase::Failed(FailReason::FlushFailed);
+    dir.set_phase(&identity, phase).unwrap();
+    let before = file(&temp);
+    let refused = seal(1001, 1002);
+    assert_refused!(refused, RecordError::VolumeFailed(FailReason::FlushFailed));
+    seal(1000, 1001).unwrap();
+    assert_eq!(file(&temp), before);
+}
+
+#[test]
 fn a_seal_that_does_not_fit_the_record_is_refused_and_writes_nothing() {
     let start = record(1);
     let (temp, dir) = with(&start);
