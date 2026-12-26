@@ -1419,6 +1419,19 @@ async fn an_index_past_the_drives_the_node_knows_of_is_no_slot() {
 
         assert_eq!(refused(answer), expected, "slot {slot_index}");
     }
+
+    // With every look taken none is made, and the count still refuses.
+    let _taken = service
+        .volume_slot_looks
+        .try_acquire_many(u32::try_from(MAX_LOOKS).unwrap())
+        .unwrap();
+    let request = root_request(GetVolumeSlotRequest {
+        sandbox_id: sandbox_id.clone(),
+        execution_fence: Some(fence.clone()),
+        slot_index: 2,
+    });
+    let answer = service.get_volume_slot(request).await;
+    assert_eq!(refused(answer), "no-such-slot");
 }
 
 #[tokio::test]

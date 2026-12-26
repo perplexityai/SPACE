@@ -306,20 +306,27 @@ impl NodeManagerService {
         let index = slot_index(req.slot_index)?;
         let looked_at = req.sandbox_id.clone();
         let asked_of = req.sandbox_id.clone();
-        let count = self.known_slot_count(&req.sandbox_id);
-        self.read_volume_slot(
-            req.sandbox_id,
-            req.execution_fence,
-            // Refused here, so a caller of an execution that ended still gets
-            // the refusal of its fence.
-            move |user| match count {
-                Some(count) if index >= count => Err(Refusal::NoSuchSlot.status()),
-                _ => kernel_look(&looked_at, user, index),
-            },
-            || self.held_in_slot(&asked_of, index),
-        )
-        .await
-        .map(Response::new)
+        let past_count = self
+            .known_slot_count(&req.sandbox_id)
+            .is_some_and(|count| index >= count);
+        let answer = self
+            .read_volume_slot(
+                req.sandbox_id,
+                req.execution_fence,
+                move |user| match past_count {
+                    true => Ok(Look::NotMade),
+                    false => kernel_look(&looked_at, user, index),
+                },
+                || self.held_in_slot(&asked_of, index),
+            )
+            .await?;
+        // Refused after the read: a caller of an execution that ended still
+        // gets the refusal of its fence, and a look that was not made because
+        // all were busy does not turn into an answer.
+        if past_count {
+            return Err(Refusal::NoSuchSlot.status());
+        }
+        Ok(Response::new(answer))
     }
 }
 
