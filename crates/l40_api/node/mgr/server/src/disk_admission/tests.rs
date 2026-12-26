@@ -1,4 +1,7 @@
+use std::path::Path;
+
 use super::*;
+use pplx_space_node_disk_admission::CacheDiskAdmissionMonitor;
 
 /// In the `Warning` band only a template clone, which places a sandbox that has
 /// no disk here, is refused. Preparing over a retained rootfs must still pass:
@@ -14,6 +17,8 @@ fn warning_refuses_only_a_new_sandbox_rootfs() {
         pending_reservation_bytes: 0,
         volume_unwritten_bytes: 0,
         unreadable_volume_entries: 0,
+        volumes_unknown: false,
+        listed_available_bytes: None,
         hard_floor_bytes: 0,
         stale_measurement: false,
     };
@@ -248,7 +253,16 @@ async fn a_volume_being_made_is_held_against_new_work_only() {
 
 #[tokio::test]
 async fn a_layered_attach_holds_all_that_its_write_files_may_take() {
-    let admission = node_with(500, 0).await;
+    let mut admission = node_with(500, 0).await;
+    assert_eq!(
+        outcome(admission.reserve_layered_volume_attach(GIB)),
+        "layered_volumes_not_counted"
+    );
+    let measurement = admission.handle.scripted;
+    admission.handle.set_monitor(
+        CacheDiskAdmissionMonitor::new("unused".into()).with_layered_volume_root("unused".into()),
+    );
+    admission.handle.scripted = measurement;
     // 400 GiB fit in the free space; with the room beside it they take 425 GiB.
     let volume = admission.reserve_layered_volume_attach(400 * GIB).unwrap();
     assert_eq!(
@@ -312,28 +326,137 @@ async fn a_volume_reservation_grown_as_another_operation_is_judged_as_a_volume()
     );
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_dropped_volume_create_release_holds_until_the_listing_ends() {
-    let mut admission = node_with(500, 0).await;
-    let (finish, may_finish) = std::sync::mpsc::channel::<()>();
-    admission.handle.before_listing = Some(Arc::new(std::sync::Mutex::new(may_finish)));
+/// A node that lists `root` and reads 500 GiB free beside each listing.
+fn node_over(root: &Path) -> DiskAdmission {
+    let free = pplx_space_host_linux::disk::DiskStatus {
+        total_bytes: 1024 * GIB,
+        free_bytes: 500 * GIB,
+        available_bytes: 500 * GIB,
+    };
+    let measurement = pplx_space_node_disk_admission::CacheDiskMeasurement {
+        status: free,
+        btrfs: None,
+    };
+    let mut handle = CacheDiskAdmissionHandle::new_for_test(CacheDiskAdmissionConfig::default());
+    handle.set_monitor(CacheDiskAdmissionMonitor::new(root.to_path_buf()));
+    handle.listing_probe = Some(measurement);
+    DiskAdmission {
+        handle,
+        pending_reservation_bytes: Arc::default(),
+        pending_volume_bytes: Arc::default(),
+        unknown_reservations: Arc::default(),
+    }
+}
+
+async fn list(admission: &DiskAdmission) {
+    admission
+        .handle
+        .list_volume_files_then_release(None)
+        .await
+        .unwrap();
+}
+
+fn held(admission: &DiskAdmission) -> u64 {
+    admission.pending_volume_bytes.load(Ordering::Acquire)
+}
+
+fn make_volume(root: &Path, name: &str) {
+    std::fs::create_dir(root.join(name)).unwrap();
+    std::fs::File::create(root.join(name).join("disk.img"))
+        .unwrap()
+        .set_len(7 * GIB)
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_volume_is_refused_by_name_while_the_listing_is_unknown() {
+    let parent = tempfile::tempdir().unwrap();
+    let root = parent.path().join("files");
+    std::fs::write(&root, b"x").unwrap();
+    let admission = node_over(&root);
+    list(&admission).await;
+
+    assert_eq!(
+        outcome(admission.reserve_volume_attach(GIB)),
+        "volume_listing_unknown"
+    );
+    assert_eq!(
+        outcome(admission.reserve(DiskAllocationOperation::PrepareSandbox, None)),
+        "admitted"
+    );
+}
+
+#[tokio::test]
+async fn room_for_a_new_volume_stays_held_until_a_listing_counts_it() {
+    let parent = tempfile::tempdir().unwrap();
+    let root = parent.path().join("files");
+    std::fs::create_dir(&root).unwrap();
+    let admission = node_over(&root);
+    list(&admission).await;
     let reservation = admission.reserve_volume_attach(7 * GIB).unwrap();
 
-    let release = admission.release_after_volume_create(reservation);
-    tokio::time::timeout(std::time::Duration::from_millis(50), release)
-        .await
-        .expect_err("the listing is stalled");
+    // The root cannot be listed.
+    std::fs::remove_dir(&root).unwrap();
+    std::fs::write(&root, b"x").unwrap();
+    let new = || VolumeEntry::Plain("new".into());
     assert_eq!(
-        admission.pending_volume_bytes.load(Ordering::Acquire),
-        7 * GIB
+        admission
+            .release_after_volume_create(reservation, new())
+            .await,
+        VolumeRelease::NotCounted
     );
+    assert_eq!(held(&admission), 7 * GIB);
 
-    finish.send(()).unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        while admission.pending_volume_bytes.load(Ordering::Acquire) != 0 {
-            tokio::task::yield_now().await;
+    // It lists again, without the volume.
+    std::fs::remove_file(&root).unwrap();
+    std::fs::create_dir(&root).unwrap();
+    list(&admission).await;
+    assert_eq!(held(&admission), 7 * GIB);
+
+    make_volume(&root, "new");
+    list(&admission).await;
+    assert_eq!(held(&admission), 0);
+
+    let reservation = admission.reserve_volume_attach(7 * GIB).unwrap();
+    assert_eq!(
+        admission
+            .release_after_volume_create(reservation, new())
+            .await,
+        VolumeRelease::Done
+    );
+    assert_eq!(held(&admission), 0);
+}
+
+/// Dropped after one poll and before any: the hold is already handed over.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dropped_volume_create_release_holds_until_the_listing_ends() {
+    for poll in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let mut admission = node_over(root.path());
+        list(&admission).await;
+        let (finish, may_finish) = std::sync::mpsc::channel::<()>();
+        admission.handle.before_listing = Some(Arc::new(std::sync::Mutex::new(may_finish)));
+        let reservation = admission.reserve_volume_attach(7 * GIB).unwrap();
+        make_volume(root.path(), "new");
+
+        let release =
+            admission.release_after_volume_create(reservation, VolumeEntry::Plain("new".into()));
+        if poll {
+            tokio::time::timeout(std::time::Duration::from_millis(50), release)
+                .await
+                .expect_err("the listing is stalled");
+        } else {
+            drop(release);
         }
-    })
-    .await
-    .expect("released after the listing");
+        assert_eq!(held(&admission), 7 * GIB, "polled: {poll}");
+
+        finish.send(()).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while held(&admission) != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("released after the listing");
+    }
 }

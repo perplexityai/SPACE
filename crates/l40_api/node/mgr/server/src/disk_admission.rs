@@ -5,7 +5,7 @@ use crate::disk_admission::cache_handle::CacheDiskAdmissionHandle;
 use pplx_space_node_disk_admission::{
     CacheDiskAdmissionConfig, CacheDiskAdmissionDecision, CacheDiskAdmissionReason,
     CacheDiskAdmissionState as CoreCacheDiskAdmissionState, CacheDiskAllocationClass,
-    CacheDiskRefreshKind, layered_volume_bound,
+    CacheDiskRefreshKind, VolumeEntry, layered_volume_bound,
 };
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -53,6 +53,15 @@ impl DiskAllocationOperation {
             Self::VolumeAttach => CacheDiskAllocationClass::VolumeAttach,
         }
     }
+}
+
+/// What became of the room held for a new volume.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VolumeRelease {
+    /// A listing counts the volume, so nothing is held for it any more.
+    Done,
+    /// No listing has counted the volume yet. The room stays held until one does.
+    NotCounted,
 }
 
 #[derive(Clone, Debug)]
@@ -200,10 +209,17 @@ impl DiskAdmission {
     /// [`Self::reserve_volume_attach`] for a layered volume of `size_bytes`:
     /// holds all that its write files may take. Nothing is written yet at an
     /// attach, so the same release applies once its record is there.
+    /// Refused while no layered root is set: its record would never be counted.
     pub fn reserve_layered_volume_attach(
         &self,
         size_bytes: u64,
     ) -> Result<DiskAdmissionReservation, Status> {
+        if !self.handle.counts_layered_volumes() {
+            return Err(Status::resource_exhausted(format!(
+                "node disk admission rejected {}: layered_volumes_not_counted",
+                DiskAllocationOperation::VolumeAttach.as_str()
+            )));
+        }
         self.reserve_volume_attach(layered_volume_bound(size_bytes))
     }
 
@@ -244,6 +260,7 @@ impl DiskAdmission {
             reason = %decision.reason,
             detail = %decision.detail,
             volume_unwritten_bytes = decision.volume_unwritten_bytes,
+            volumes_unknown = decision.volumes_unknown,
             "disk allocation rejected"
         );
         Err(Status::resource_exhausted(format!(
@@ -351,14 +368,32 @@ impl DiskAdmission {
         reservation.release();
     }
 
-    /// Lists the volume files again before the reservation goes, so that the
-    /// new file is counted from the moment its reservation is not. The listing
-    /// owns the reservation: dropping this future does not release it.
-    pub async fn release_after_volume_create(&self, reservation: DiskAdmissionReservation) {
-        if let Err(error) = self.handle.list_volume_files_then_drop(reservation).await {
-            tracing::warn!(%error, "volume file listing failed after volume create");
+    /// Lists the volume files again, and lets the reservation go only once a
+    /// listing counts `volume`, so that the new file is counted from the moment
+    /// its reservation is not. The reservation is handed over before this
+    /// returns: dropping the future, polled or not, does not release it. Call
+    /// it from within a Tokio runtime.
+    pub fn release_after_volume_create(
+        &self,
+        reservation: DiskAdmissionReservation,
+        volume: VolumeEntry,
+    ) -> impl Future<Output = VolumeRelease> + Send + use<> {
+        let listing = self
+            .handle
+            .list_volume_files_then_release(Some((volume, Box::new(reservation))));
+        let admission = self.clone();
+        async move {
+            let done = listing.await.unwrap_or_else(|error| {
+                tracing::warn!(%error, "volume file listing failed after volume create");
+                false
+            });
+            admission.emit_metrics();
+            if done {
+                VolumeRelease::Done
+            } else {
+                VolumeRelease::NotCounted
+            }
         }
-        self.emit_metrics();
     }
 
     pub async fn refresh_after_external_allocation(&self) {
@@ -383,6 +418,9 @@ fn refusal_name(
             if decision.state == CoreCacheDiskAdmissionState::Ready =>
         {
             "disk_committed_to_volumes"
+        }
+        DiskAllocationOperation::VolumeAttach if real_space_admits && decision.volumes_unknown => {
+            "volume_listing_unknown"
         }
         DiskAllocationOperation::VolumeAttach
             if real_space_admits

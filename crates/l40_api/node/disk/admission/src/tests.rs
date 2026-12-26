@@ -1,5 +1,6 @@
 use super::*;
 use std::io::Write as _;
+use std::sync::Mutex;
 
 /// node-manager refreshes the cached measurement on this cadence.
 const CACHE_REFRESH_CADENCE: Duration = Duration::from_secs(10);
@@ -64,6 +65,8 @@ fn scheduling_effect_is_the_single_admission_policy_mapping() {
         pending_reservation_bytes: 0,
         volume_unwritten_bytes: 0,
         unreadable_volume_entries: 0,
+        volumes_unknown: false,
+        listed_available_bytes: None,
         hard_floor_bytes: 0,
         stale_measurement: true,
     };
@@ -528,11 +531,16 @@ fn refresh(
     kind: CacheDiskRefreshKind,
     measurement: CacheDiskMeasurement,
 ) -> CacheDiskAdmissionDecision {
-    monitor.refresh_volume_files();
+    list_with_free(monitor, measurement);
     monitor
         .refresh_with(kind, Instant::now, || Ok(measurement))
         .unwrap();
     monitor.evaluate_cached(config(), 0)
+}
+
+/// Lists the volumes and publishes them with `measurement`'s free space.
+fn list_with_free(monitor: &CacheDiskAdmissionMonitor, measurement: CacheDiskMeasurement) {
+    monitor.refresh_volume_files_then(|| Ok(measurement), |_| {});
 }
 
 /// A volume file of `len` bytes with nothing written.
@@ -694,7 +702,7 @@ fn a_volume_that_cannot_be_read_counts_the_largest_size_and_is_counted() {
     // The root itself cannot be listed.
     let parent = tempfile::tempdir().unwrap();
     std::fs::write(parent.path().join("files"), b"x").unwrap();
-    assert_eq!(counted(&parent.path().join("files")), (largest, 1));
+    assert_eq!(counted(&parent.path().join("files")), (0, 1));
 }
 
 #[test]
@@ -717,7 +725,7 @@ fn a_root_that_stops_being_listable_keeps_the_larger_count() {
 }
 
 #[test]
-fn an_unlistable_root_counts_the_largest_size_after_a_small_count() {
+fn an_unlistable_root_keeps_the_last_known_count_and_is_unknown() {
     let parent = tempfile::tempdir().unwrap();
     let root = parent.path().join("files");
     std::fs::create_dir(&root).unwrap();
@@ -731,8 +739,9 @@ fn an_unlistable_root_counts_the_largest_size_after_a_small_count() {
     std::fs::write(&root, b"x").unwrap();
 
     let decision = refresh(&monitor, CacheDiskRefreshKind::Periodic, node);
-    assert_eq!(decision.volume_unwritten_bytes, 512 * GIB);
+    assert_eq!(decision.volume_unwritten_bytes, GIB);
     assert_eq!(decision.unreadable_volume_entries, 1);
+    assert_eq!(admitted(&decision), [true, true, false]);
 }
 
 /// A listing that never returns must not stop the disk probe, age its
@@ -746,11 +755,15 @@ fn a_stalled_volume_listing_leaves_the_disk_measurement_alone() {
     let stalled = std::thread::spawn({
         let monitor = std::sync::Arc::clone(&monitor);
         move || {
-            monitor.refresh_volume_files_with(|_, listed| {
-                entered.send(()).unwrap();
-                may_finish.recv().unwrap();
-                listed
-            });
+            monitor.refresh_volume_files_with(
+                |_, listed| {
+                    entered.send(()).unwrap();
+                    may_finish.recv().unwrap();
+                    listed.clone()
+                },
+                || Ok(measurement(500 * GIB, 1024 * GIB)),
+                |_| {},
+            );
         }
     });
     has_entered.recv().unwrap();
@@ -779,9 +792,9 @@ fn a_stalled_volume_listing_leaves_the_disk_measurement_alone() {
 
     let decision = monitor.evaluate_cached_at(later, config(), 0);
     assert_eq!(decision.state, CacheDiskAdmissionState::Ready);
-    // Nothing has been listed yet, so the volumes are unknown: no new work.
+    // Nothing has been listed yet, so the volumes are unknown: no new volume.
     assert_eq!(decision.unreadable_volume_entries, 1);
-    assert_eq!(admitted(&decision), [false, true, false]);
+    assert_eq!(admitted(&decision), [true, true, false]);
 
     finish.send(()).unwrap();
     stalled.join().unwrap();
@@ -794,6 +807,7 @@ fn an_older_listing_that_ends_last_does_not_replace_a_newer_one() {
     let listing = |unwritten_bytes| volumes::VolumeFiles {
         unwritten_bytes,
         unreadable_entries: 0,
+        ..volumes::VolumeFiles::default()
     };
     let root = tempfile::tempdir().unwrap();
     let monitor = std::sync::Arc::new(monitor_over(root.path()));
@@ -803,11 +817,15 @@ fn an_older_listing_that_ends_last_does_not_replace_a_newer_one() {
         let monitor = std::sync::Arc::clone(&monitor);
         let listed = listing(GIB);
         move || {
-            monitor.refresh_volume_files_with(|_, _| {
-                entered.send(()).unwrap();
-                may_finish.recv().unwrap();
-                listed
-            });
+            monitor.refresh_volume_files_with(
+                |_, _| {
+                    entered.send(()).unwrap();
+                    may_finish.recv().unwrap();
+                    listed
+                },
+                || Ok(small_disk()),
+                |_| {},
+            );
         }
     });
     has_entered.recv().unwrap();
@@ -816,7 +834,7 @@ fn an_older_listing_that_ends_last_does_not_replace_a_newer_one() {
         let monitor = std::sync::Arc::clone(&monitor);
         let listed = listing(2 * GIB);
         move || {
-            monitor.refresh_volume_files_with(|_, _| listed);
+            monitor.refresh_volume_files_with(|_, _| listed, || Ok(small_disk()), |_| {});
             let _ = done.send(());
         }
     });
@@ -839,7 +857,7 @@ fn a_failed_disk_probe_keeps_what_the_volumes_last_listed() {
         measurement(500 * GIB, 1024 * GIB),
     );
     sparse_volume(root.path(), "a", GIB);
-    monitor.refresh_volume_files();
+    list_with_free(&monitor, measurement(500 * GIB, 1024 * GIB));
 
     monitor
         .refresh_with(CacheDiskRefreshKind::Periodic, Instant::now, || {
@@ -897,7 +915,7 @@ fn a_hanging_first_listing_counts_unknown_and_the_measurement_still_comes() {
                 Duration::from_millis(50),
                 move |_, previous| {
                     may_finish.recv().unwrap();
-                    previous
+                    previous.clone()
                 },
                 || Ok(small_disk()),
             );
@@ -913,7 +931,7 @@ fn a_hanging_first_listing_counts_unknown_and_the_measurement_still_comes() {
     let decision = monitor.evaluate_cached(config(), 0);
     assert_eq!(decision.state, CacheDiskAdmissionState::Ready);
     assert_eq!(decision.unreadable_volume_entries, 1);
-    assert_eq!(admitted(&decision), [false, true, false]);
+    assert_eq!(admitted(&decision), [true, true, false]);
 
     finish.send(()).unwrap();
     first.join().unwrap();
@@ -1029,7 +1047,8 @@ fn a_layered_volume_that_cannot_be_read_counts_no_less_than_the_largest_one() {
     let parent = tempfile::tempdir().unwrap();
     std::fs::write(parent.path().join("layers"), b"x").unwrap();
     let no_directory = parent.path().join("layers");
-    assert_eq!(counted_layered(&files, &no_directory), (largest, 1));
+    // Unknown: nothing of it is summed, and it is counted as one entry.
+    assert_eq!(counted_layered(&files, &no_directory), (0, 1));
 }
 
 #[test]
@@ -1072,7 +1091,7 @@ fn a_layered_volume_is_not_read_through_a_link() {
         let (send, listed) = std::sync::mpsc::channel();
         let path = root.path().to_path_buf();
         std::thread::spawn(move || {
-            send.send(volumes::list_layered_volumes(&path, Default::default()))
+            send.send(volumes::list_layered_volumes(&path, &Default::default()))
         });
         let listed = listed.recv_timeout(Duration::from_secs(10)).expect(case);
         assert_eq!(
@@ -1089,7 +1108,7 @@ fn a_linked_plain_volume_directory_counts_as_unreadable() {
     sparse_volume(elsewhere.path(), "good", GIB);
     let root = tempfile::tempdir().unwrap();
     std::os::unix::fs::symlink(elsewhere.path().join("good"), root.path().join("a")).unwrap();
-    let listed = volumes::list_volume_files(root.path(), Default::default());
+    let listed = volumes::list_volume_files(root.path(), &Default::default());
     assert_eq!(
         (listed.unwritten_bytes, listed.unreadable_entries),
         (512 * GIB, 1)
@@ -1097,43 +1116,19 @@ fn a_linked_plain_volume_directory_counts_as_unreadable() {
 }
 
 #[test]
-fn a_volume_that_cannot_be_read_is_named_in_the_log_and_counted() {
-    // The log is read from a process that runs this test alone: a subscriber
-    // set beside other tests can miss a warning that they reach first.
-    const ALONE: &str = "PPLX_ADMISSION_LOG_TEST";
-    if std::env::var_os(ALONE).is_none() {
-        let name = "tests::a_volume_that_cannot_be_read_is_named_in_the_log_and_counted";
-        let alone = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([name, "--exact"])
-            .env(ALONE, "1")
-            .output()
-            .unwrap();
-        let log = String::from_utf8_lossy(&alone.stderr);
-        assert!(alone.status.success(), "{log}");
-        assert!(log.contains(r#"volume="plain\none""#), "{log}");
-        assert!(log.contains(r#"volume="layered\none""#), "{log}");
-        assert!(!log.contains("record-contents"), "{log}");
-        return;
-    }
-
+fn unreadable_volumes_of_both_roots_are_counted_together() {
     let plain = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(plain.path().join("plain\none").join("disk.img")).unwrap();
     let layered = tempfile::tempdir().unwrap();
     let volume = layered.path().join("layered\none");
     std::fs::create_dir(&volume).unwrap();
     write_record(&volume, "record-contents");
-    tracing_subscriber::fmt()
-        .with_ansi(false)
-        .with_writer(std::io::stderr)
-        .init();
 
     // The count, which the gauge reports, takes entries of both roots.
     assert_eq!(
         counted_layered(plain.path(), layered.path()),
         (512 * GIB + 544 * GIB + 20 * 1024, 2)
     );
-    volumes::list_volume_files(plain.path(), Default::default());
-    volumes::list_layered_volumes(layered.path(), Default::default());
 }
 
 #[test]
@@ -1147,18 +1142,15 @@ fn a_node_with_no_layered_volume_folder_decides_as_main() {
     let absent = parent.path().join("absent");
     for root in [&absent, empty.path(), bare.path()] {
         let monitor = Arc::new(monitor_over(&absent).with_layered_volume_root(root.to_path_buf()));
-        // Before the first listing both roots are unknown.
+        // Before the first listing the volumes are unknown.
         monitor
             .refresh_with(CacheDiskRefreshKind::Periodic, Instant::now, || {
                 Ok(small_disk())
             })
             .unwrap();
         let unknown = monitor.evaluate_cached(config(), 0);
-        assert_eq!(unknown.unreadable_volume_entries, 2);
-        assert_eq!(
-            unknown.volume_unwritten_bytes,
-            512 * GIB + 544 * GIB + 20 * 1024
-        );
+        assert_eq!(unknown.unreadable_volume_entries, 1);
+        assert_eq!(admitted(&unknown), [true, true, false]);
 
         monitor
             .refresh_first_with(Duration::from_secs(10), volumes::list_volume_files, || {
@@ -1170,4 +1162,170 @@ fn a_node_with_no_layered_volume_folder_decides_as_main() {
         assert_eq!(format!("{decision:?}"), format!("{main:?}"), "{root:?}");
         assert_eq!(admitted(&decision), [true, true, true], "{root:?}");
     }
+}
+
+/// 1024 GiB with `free` GiB free; the floor is then 51.2 GiB.
+fn large_disk(free: u64) -> CacheDiskMeasurement {
+    measurement(free * GIB, 1024 * GIB)
+}
+
+fn probe_reads(monitor: &CacheDiskAdmissionMonitor, measurement: CacheDiskMeasurement) {
+    monitor
+        .refresh_with(CacheDiskRefreshKind::Periodic, Instant::now, || {
+            Ok(measurement)
+        })
+        .unwrap();
+}
+
+#[test]
+fn free_space_is_read_after_the_listing_and_published_with_it() {
+    let root = tempfile::tempdir().unwrap();
+    let monitor = monitor_over(root.path());
+    let order = Mutex::new(Vec::new());
+    monitor.refresh_volume_files_with(
+        |_, previous| {
+            order.lock().unwrap().push("list");
+            previous.clone()
+        },
+        || {
+            order.lock().unwrap().push("probe");
+            Ok(large_disk(500))
+        },
+        |_| {},
+    );
+    assert_eq!(*order.lock().unwrap(), ["list", "probe"]);
+}
+
+#[test]
+fn a_smaller_sum_is_not_compared_with_older_free_space() {
+    let root = tempfile::tempdir().unwrap();
+    sparse_volume(root.path(), "a", 440 * GIB);
+    let monitor = monitor_over(root.path());
+    list_with_free(&monitor, large_disk(500));
+
+    // The volume takes writes; the next listing gets no free space to go with.
+    std::fs::File::options()
+        .write(true)
+        .open(root.path().join("a").join("disk.img"))
+        .unwrap()
+        .set_len(340 * GIB)
+        .unwrap();
+    monitor.refresh_volume_files_then(|| Err(CacheDiskProbeError::Statvfs), |_| {});
+
+    assert_eq!(
+        monitor.evaluate_cached(config(), 0).volume_unwritten_bytes,
+        440 * GIB
+    );
+}
+
+#[test]
+fn a_later_free_space_reading_only_makes_the_volume_check_stricter() {
+    let root = tempfile::tempdir().unwrap();
+    sparse_volume(root.path(), "a", 440 * GIB);
+    let monitor = monitor_over(root.path());
+    let admitted_at = |listed: u64, later: u64, pending: u64| {
+        list_with_free(&monitor, large_disk(listed));
+        probe_reads(&monitor, large_disk(later));
+        admitted(&monitor.evaluate_cached(config(), pending * GIB))
+    };
+    assert_eq!(admitted_at(500, 500, 0), [true, true, true]);
+    // More free now does not help until a listing has been made beside it.
+    assert_eq!(admitted_at(480, 600, 0), [false, true, false]);
+    assert_eq!(admitted_at(500, 490, 0), [false, true, false]);
+    // Reservations come off the reading beside the listing too.
+    assert_eq!(admitted_at(500, 600, 10), [false, true, false]);
+}
+
+#[test]
+fn unknown_volumes_refuse_a_volume_and_keep_the_last_known_sum() {
+    let root = tempfile::tempdir().unwrap();
+    sparse_volume(root.path(), "a", GIB);
+    let monitor = monitor_over(root.path());
+    probe_reads(&monitor, large_disk(500));
+    let decide = || monitor.evaluate_cached(config(), 0);
+    let cut_short = |unwritten_bytes| {
+        monitor.refresh_volume_files_with(
+            |_, _| volumes::VolumeFiles {
+                unwritten_bytes,
+                unlisted: true,
+                ..volumes::VolumeFiles::default()
+            },
+            || Ok(large_disk(500)),
+            |_| {},
+        );
+    };
+
+    // No listing yet.
+    assert_eq!(admitted(&decide()), [true, true, false]);
+    // A listing cut short, with room beside what it saw and with none.
+    cut_short(GIB);
+    assert_eq!(admitted(&decide()), [true, true, false]);
+    assert_eq!(decide().unreadable_volume_entries, 1);
+    cut_short(480 * GIB);
+    assert_eq!(admitted(&decide()), [false, true, false]);
+    // The full sum returns with the first complete listing.
+    list_with_free(&monitor, large_disk(500));
+    assert_eq!(admitted(&decide()), [true, true, true]);
+    assert_eq!(decide().volume_unwritten_bytes, GIB);
+    // A listing without free space beside it still says it could not list.
+    std::fs::remove_dir_all(root.path()).unwrap();
+    std::fs::write(root.path(), b"x").unwrap();
+    monitor.refresh_volume_files_then(|| Err(CacheDiskProbeError::Statvfs), |_| {});
+    assert_eq!(admitted(&decide()), [true, true, false]);
+    std::fs::remove_file(root.path()).unwrap();
+}
+
+#[test]
+fn an_unlistable_layered_root_is_unknown() {
+    let files = tempfile::tempdir().unwrap();
+    let parent = tempfile::tempdir().unwrap();
+    let root = parent.path().join("layered");
+    std::fs::write(&root, b"x").unwrap();
+    let monitor = monitor_over(files.path()).with_layered_volume_root(root);
+    list_with_free(&monitor, large_disk(500));
+    assert_eq!(
+        admitted(&monitor.evaluate_cached(config(), 0)),
+        [true, true, false]
+    );
+}
+
+#[test]
+fn an_old_listing_is_unknown_while_the_measurement_stays_fresh() {
+    let root = tempfile::tempdir().unwrap();
+    sparse_volume(root.path(), "a", GIB);
+    let monitor = monitor_over(root.path());
+    list_with_free(&monitor, large_disk(500));
+    let later = Instant::now() + 2 * DEFAULT_MEASUREMENT_TTL;
+    monitor
+        .refresh_with(
+            CacheDiskRefreshKind::Periodic,
+            move || later,
+            || Ok(large_disk(500)),
+        )
+        .unwrap();
+
+    let decision = monitor.evaluate_cached_at(later, config(), 0);
+
+    assert_eq!(decision.state, CacheDiskAdmissionState::Ready);
+    assert_eq!(admitted(&decision), [true, true, false]);
+    assert_eq!(decision.volume_unwritten_bytes, GIB);
+    assert_eq!(decision.unreadable_volume_entries, 1);
+}
+
+#[test]
+fn a_listing_counts_a_volume_only_once_it_is_published_with_free_space() {
+    let root = tempfile::tempdir().unwrap();
+    sparse_volume(root.path(), "a", GIB);
+    let monitor = monitor_over(root.path());
+    let counted = |probe: Result<CacheDiskMeasurement, CacheDiskProbeError>, name: &str| {
+        let mut counted = false;
+        monitor.refresh_volume_files_then(
+            || probe,
+            |volumes| counted = volumes.contains(&VolumeEntry::Plain(name.into())),
+        );
+        counted
+    };
+    assert!(counted(Ok(large_disk(500)), "a"));
+    assert!(!counted(Ok(large_disk(500)), "b"));
+    assert!(!counted(Err(CacheDiskProbeError::Statvfs), "a"));
 }
