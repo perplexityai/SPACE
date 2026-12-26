@@ -33,6 +33,8 @@ pub(crate) struct VolumeParts {
     pub(crate) node_manager: Option<bool>,
     pub(crate) node_api: Option<bool>,
     pub(crate) device_check: Option<bool>,
+    /// When the report behind `node_api` stops counting.
+    pub(crate) node_api_expires: Option<Instant>,
 }
 
 /// Where node-ctl reads [`VolumeParts`] from. A trait so a test can stand in
@@ -92,20 +94,46 @@ impl NodeApiReport {
             Some((Instant::now(), serves_s3_volumes));
     }
 
-    fn current(&self) -> Option<bool> {
+    /// What was reported and when that stops counting; `None` once it has.
+    fn current(&self) -> Option<(bool, Instant)> {
         let report = *self.0.lock().unwrap_or_else(PoisonError::into_inner);
         report
             .filter(|(at, _)| at.elapsed() < NODE_API_REPORT_LIFETIME)
-            .map(|(_, serves_s3_volumes)| serves_s3_volumes)
+            .map(|(at, serves_s3_volumes)| (serves_s3_volumes, at + NODE_API_REPORT_LIFETIME))
     }
+}
+
+/// Whether the node serves S3-backed volumes, and until when that holds.
+/// The default doesn't.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct VolumeAbility(Option<Instant>);
+
+impl VolumeAbility {
+    /// Whether the node serves them now.
+    pub(crate) fn holds(self) -> bool {
+        self.0.is_some_and(|until| Instant::now() < until)
+    }
+
+    /// Whether it did when this was taken, whatever the time is now.
+    pub(crate) fn was_true(self) -> bool {
+        self.0.is_some()
+    }
+}
+
+/// One finished read of [`VolumeParts`].
+#[derive(Clone, Copy)]
+struct Reading {
+    at: Instant,
+    serves: bool,
+    node_api_expires: Option<Instant>,
 }
 
 /// The last answer about the node, and the read of [`VolumeParts`] still under
 /// way, so that a pass never waits for a process that hangs.
 #[derive(Default)]
 pub(crate) struct VolumeAnswer {
-    reading: Option<JoinHandle<(Instant, bool)>>,
-    last: Option<(Instant, bool)>,
+    reading: Option<JoinHandle<Reading>>,
+    last: Option<Reading>,
 }
 
 impl VolumeAnswer {
@@ -115,20 +143,30 @@ impl VolumeAnswer {
         if self.reading.is_none() {
             let sources = Arc::clone(sources);
             self.reading = Some(tokio::spawn(async move {
-                let serves = serves_s3_volumes(sources.read().await);
-                (Instant::now(), serves)
+                let parts = sources.read().await;
+                Reading {
+                    at: Instant::now(),
+                    serves: serves_s3_volumes(parts),
+                    node_api_expires: parts.node_api_expires,
+                }
             }));
         }
     }
 
-    /// The newest answer there is now; `None` before the first. An answer older
-    /// than one wait for a process plus one `pass_interval` reads as `false`.
-    pub(crate) async fn current(&mut self, pass_interval: Duration) -> Option<bool> {
+    /// The newest answer there is now; `None` before the first. A true answer
+    /// holds for one wait for a process plus one `pass_interval`, and no longer
+    /// than the node-api report it was read with.
+    pub(crate) async fn current(&mut self, pass_interval: Duration) -> Option<VolumeAbility> {
         // Lets a read whose processes have already answered finish.
         tokio::task::yield_now().await;
         self.take_finished().await;
-        self.last
-            .map(|(at, serves)| serves && at.elapsed() < ANSWER_TIMEOUT + pass_interval)
+        self.last.map(|reading| {
+            let stale = reading.at + ANSWER_TIMEOUT + pass_interval;
+            let until = reading
+                .node_api_expires
+                .map_or(stale, |expires| stale.min(expires));
+            VolumeAbility((reading.serves && Instant::now() < until).then_some(until))
+        })
     }
 
     async fn take_finished(&mut self) {
@@ -153,11 +191,13 @@ impl<C: VolumeCalls> VolumePartSources for NodeProcessVolumeParts<C> {
             answered(self.calls.sandbox_manager()),
             answered(self.calls.node_manager()),
         );
+        let node_api = self.node_api.current();
         VolumeParts {
             sandbox_manager: sandbox_manager.map(|answer| answer.serves_s3_volumes),
             node_manager: node_manager.as_ref().map(|answer| answer.serves_s3_volumes),
-            node_api: self.node_api.current(),
+            node_api: node_api.map(|(serves_s3_volumes, _)| serves_s3_volumes),
             device_check: node_manager.and_then(|answer| answer.device_check),
+            node_api_expires: node_api.map(|(_, expires)| expires),
         }
     }
 }
@@ -179,6 +219,7 @@ pub(crate) fn serves_s3_volumes(parts: VolumeParts) -> bool {
         node_manager,
         node_api,
         device_check,
+        node_api_expires: _,
     } = parts;
     [sandbox_manager, node_manager, node_api, device_check]
         .into_iter()

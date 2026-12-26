@@ -46,6 +46,9 @@ pub struct Controller {
     resource_status_reader: NodeResourceStatusReader,
     read_inventory: ReadExecutionInventory,
     advertise_sandbox_resource_capacity: bool,
+    /// The S3 volume label was asked for and no removal has succeeded since.
+    /// The Node cache can be behind that write.
+    s3_volumes_label_asked: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -99,6 +102,7 @@ impl Controller {
             resource_status_reader,
             read_inventory,
             advertise_sandbox_resource_capacity,
+            s3_volumes_label_asked: false,
         }))
     }
 
@@ -189,13 +193,21 @@ impl Controller {
             return Ok(());
         }
 
-        volume_ability::reconcile_s3_volumes_label(
-            &self.kube,
-            &self.node_cache,
-            &self.node_name,
-            serves_s3_volumes,
-        )
-        .await
+        if !serves_s3_volumes && self.s3_volumes_label_asked {
+            volume_ability::remove_s3_volumes_label(&self.kube, &self.node_name).await?;
+        } else {
+            // Before the call: a write that reports an error may have landed.
+            self.s3_volumes_label_asked |= serves_s3_volumes;
+            volume_ability::reconcile_s3_volumes_label(
+                &self.kube,
+                &self.node_cache,
+                &self.node_name,
+                serves_s3_volumes,
+            )
+            .await?;
+        }
+        self.s3_volumes_label_asked &= serves_s3_volumes;
+        Ok(())
     }
 
     pub async fn reconcile_ssd_headroom_tier(

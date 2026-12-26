@@ -1671,19 +1671,19 @@ impl NodeCtlWorker {
             OutboundPass::Retry => dirty_template_inventory,
         };
         // The Node label and the published status must agree within a pass, so
-        // the status reuses what the label was given.
+        // the status starts from what the label was given.
         let mut label_given = None;
         if reconcile_node_objects && let Some(node_objects) = &mut self.node_objects {
             self.volume_answer.start(&self.volume_parts).await;
             node_objects.reconcile_node_objects().await;
             let answer = self.volume_answer.current(self.poll_interval).await;
             // Before the first answer the label stays as it is.
-            if let Some(serves_s3_volumes) = answer {
+            if let Some(ability) = answer {
                 node_objects
-                    .reconcile_s3_volume_ability(serves_s3_volumes)
+                    .reconcile_s3_volume_ability(ability.holds())
                     .await;
             }
-            label_given = Some(answer.unwrap_or(false));
+            label_given = Some(answer.unwrap_or_default());
         }
 
         if !self.publisher.cluster_configured() {
@@ -1911,7 +1911,7 @@ impl NodeCtlWorker {
 
     async fn node_status_for_publish(
         &mut self,
-        label_given: Option<bool>,
+        label_given: Option<volume_ability_report::VolumeAbility>,
     ) -> Option<PublishedNodeStatus> {
         if label_given.is_none() {
             self.volume_answer.start(&self.volume_parts).await;
@@ -1919,8 +1919,23 @@ impl NodeCtlWorker {
         let scheduling = self.scheduling_status_for_publish().await;
         let reads_twin_metadata = twin_metadata_report::read(self.template_manager.clone()).await;
         let serves_s3_volumes = match label_given {
-            Some(label_given) => label_given,
-            None => self.volume_answer.current(self.poll_interval).await == Some(true),
+            Some(given) => {
+                let holds = given.holds();
+                // It can run out while the label is written or the status is
+                // read. The label then goes too.
+                if given.was_true()
+                    && !holds
+                    && let Some(node_objects) = &mut self.node_objects
+                {
+                    node_objects.reconcile_s3_volume_ability(false).await;
+                }
+                holds
+            }
+            None => self
+                .volume_answer
+                .current(self.poll_interval)
+                .await
+                .is_some_and(volume_ability_report::VolumeAbility::holds),
         };
         Some(PublishedNodeStatus {
             scheduling_status: scheduling.status as i32,

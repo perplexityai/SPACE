@@ -646,6 +646,7 @@ async fn the_published_status_carries_the_s3_volume_ability() {
         node_manager: Some(true),
         node_api: Some(true),
         device_check: Some(true),
+        node_api_expires: None,
     };
     let one_part_unknown = volume_ability_report::VolumeParts {
         device_check: None,
@@ -688,6 +689,7 @@ async fn node_object_reconciles_are_given_the_s3_volume_ability() {
         node_manager: Some(true),
         node_api: Some(true),
         device_check: Some(true),
+        node_api_expires: None,
     }));
     let shutdown = CancellationToken::new();
     let task = tokio::spawn(worker.run(shutdown.child_token()));
@@ -698,15 +700,22 @@ async fn node_object_reconciles_are_given_the_s3_volume_ability() {
     .await
     .expect("queue a timer tick");
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-    while pass_count(&passes) == 0 {
+    let given = loop {
+        let given = passes
+            .lock()
+            .expect("node-object passes lock")
+            .first()
+            .and_then(|(_, given)| *given);
+        if let Some(given) = given {
+            break given;
+        }
         assert!(
             tokio::time::Instant::now() < deadline,
-            "the timer tick did not reconcile Node objects"
+            "the timer tick did not give the Node reconciles the ability"
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    let given = passes.lock().expect("node-object passes lock")[0].1;
-    assert_eq!(given, Some(true));
+    };
+    assert!(given);
 
     shutdown.cancel();
     task.await.expect("worker task");
@@ -882,6 +891,7 @@ async fn one_pass_labels_and_publishes_the_same_s3_volume_ability() {
         node_manager: Some(true),
         node_api: Some(true),
         device_check: Some(true),
+        node_api_expires: None,
     };
     let older_sandbox_manager = volume_ability_report::VolumeParts {
         sandbox_manager: None,
@@ -1010,33 +1020,46 @@ async fn a_status_with_no_answer_yet_offers_no_s3_volumes() {
     assert_eq!(node_ctl.serves_s3_volumes, Some(false));
 }
 
-/// Every part says yes, after a short while.
-struct SlowVolumeParts;
+/// Every part says yes, but only once the Node reconciles are under way.
+struct AnswersDuringReconciles {
+    reconciling: Arc<tokio::sync::Notify>,
+    answered: Arc<tokio::sync::Notify>,
+}
 
 #[tonic::async_trait]
-impl volume_ability_report::VolumePartSources for SlowVolumeParts {
+impl volume_ability_report::VolumePartSources for AnswersDuringReconciles {
     async fn read(&self) -> volume_ability_report::VolumeParts {
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        self.reconciling.notified().await;
+        self.answered.notify_one();
         volume_ability_report::VolumeParts {
             sandbox_manager: Some(true),
             node_manager: Some(true),
             node_api: Some(true),
             device_check: Some(true),
+            node_api_expires: None,
         }
     }
 }
 
-/// Node reconciles that take longer than the read of the volume parts.
-struct SlowNodeObjects(Arc<std::sync::Mutex<Vec<bool>>>);
+/// Node reconciles that end only after the volume parts were read.
+struct WaitingNodeObjects {
+    reconciling: Arc<tokio::sync::Notify>,
+    answered: Arc<tokio::sync::Notify>,
+    labels: Arc<std::sync::Mutex<Vec<bool>>>,
+}
 
 #[tonic::async_trait]
-impl NodeObjectReconciles for SlowNodeObjects {
+impl NodeObjectReconciles for WaitingNodeObjects {
     async fn reconcile_node_objects(&mut self) {
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        self.reconciling.notify_one();
+        self.answered.notified().await;
     }
 
     async fn reconcile_s3_volume_ability(&mut self, serves_s3_volumes: bool) {
-        self.0.lock().expect("labels lock").push(serves_s3_volumes);
+        self.labels
+            .lock()
+            .expect("labels lock")
+            .push(serves_s3_volumes);
     }
 }
 
@@ -1052,9 +1075,74 @@ async fn a_first_pass_takes_an_answer_that_arrives_during_its_other_work() {
         .origin
         .set(tokio::time::Instant::now())
         .expect("set once");
-    worker.volume_parts = Arc::new(SlowVolumeParts);
+    let reconciling = Arc::<tokio::sync::Notify>::default();
+    let answered = Arc::<tokio::sync::Notify>::default();
+    worker.volume_parts = Arc::new(AnswersDuringReconciles {
+        reconciling: reconciling.clone(),
+        answered: answered.clone(),
+    });
     let labels = Arc::new(std::sync::Mutex::new(Vec::new()));
-    worker.node_objects = Some(Box::new(SlowNodeObjects(labels.clone())));
+    worker.node_objects = Some(Box::new(WaitingNodeObjects {
+        reconciling,
+        answered,
+        labels: labels.clone(),
+    }));
+
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        worker.run_outbound_sync(
+            facets::periodic_outbound_refs(),
+            OutboundPass::Scheduled,
+            CancellationToken::new(),
+        ),
+    )
+    .await
+    .expect("the read did not start before the Node reconciles");
+
+    assert_eq!(*labels.lock().expect("labels lock"), [true]);
+    let published = cluster.abilities.lock().expect("abilities lock").clone();
+    assert_eq!(published, [Some(true)]);
+}
+
+/// Node reconciles during which an answer's time runs out: writing the label
+/// takes two seconds.
+struct SlowLabel(Arc<std::sync::Mutex<Vec<bool>>>);
+
+#[tonic::async_trait]
+impl NodeObjectReconciles for SlowLabel {
+    async fn reconcile_node_objects(&mut self) {}
+
+    async fn reconcile_s3_volume_ability(&mut self, serves_s3_volumes: bool) {
+        self.0.lock().expect("labels lock").push(serves_s3_volumes);
+        if serves_s3_volumes {
+            tokio::time::advance(Duration::from_secs(2)).await;
+        }
+    }
+}
+
+/// An answer that expires while the Node is labelled is not published, and the
+/// label it gave is taken back in the same pass.
+#[tokio::test]
+async fn an_ability_that_expires_while_the_node_is_labelled_is_taken_back() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cluster = ScriptedCluster::new(Duration::ZERO, |_, _, _| None);
+    let (mut worker, _tx, _db, _passes) =
+        worker_publishing_to(dir.path(), cluster.clone(), Box::new(NoOrphanInventory)).await;
+    // Paused only now: opening the database waits on real time.
+    tokio::time::pause();
+    cluster
+        .origin
+        .set(tokio::time::Instant::now())
+        .expect("set once");
+    worker.volume_parts = Arc::new(FixedVolumeParts(volume_ability_report::VolumeParts {
+        sandbox_manager: Some(true),
+        node_manager: Some(true),
+        node_api: Some(true),
+        device_check: Some(true),
+        node_api_expires: Some(tokio::time::Instant::now() + Duration::from_secs(1)),
+    }));
+    let labels = Arc::new(std::sync::Mutex::new(Vec::new()));
+    worker.node_objects = Some(Box::new(SlowLabel(labels.clone())));
 
     worker
         .run_outbound_sync(
@@ -1064,9 +1152,9 @@ async fn a_first_pass_takes_an_answer_that_arrives_during_its_other_work() {
         )
         .await;
 
-    assert_eq!(*labels.lock().expect("labels lock"), [true]);
+    assert_eq!(*labels.lock().expect("labels lock"), [true, false]);
     let published = cluster.abilities.lock().expect("abilities lock").clone();
-    assert_eq!(published, [Some(true)]);
+    assert_eq!(published, [Some(false)]);
 }
 
 /// One publish the scripted cluster saw, in seconds after the worker started.

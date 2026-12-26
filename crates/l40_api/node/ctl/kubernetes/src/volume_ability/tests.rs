@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::convert::Infallible;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -184,13 +185,10 @@ async fn the_node_is_patched_only_when_its_label_is_wrong() {
     }
 }
 
-#[tokio::test]
-async fn the_label_is_written_only_once_the_node_cache_is_ready() {
+fn controller(kube: Client, rx: watch::Receiver<Option<node_watch::NodeMetadata>>) -> Controller {
     let timeout = Duration::from_secs(1);
-    let (kube, requests) = recording_client();
-    let (metadata, rx) = watch::channel(None);
-    let mut controller = Controller {
-        kube: kube.clone(),
+    Controller {
+        kube,
         node_name: NODE.to_owned(),
         node_cache: node_watch::NodeMetadataCache::from_receiver(rx),
         tmpl: template_manager::Client::new(timeout, timeout),
@@ -201,7 +199,86 @@ async fn the_label_is_written_only_once_the_node_cache_is_ready() {
         resource_status_reader: NodeResourceStatusReader::new(),
         read_inventory: || Box::pin(async { None }),
         advertise_sandbox_resource_capacity: false,
-    };
+        s3_volumes_label_asked: false,
+    }
+}
+
+/// A client whose apiserver records each label change and, while `fails` is
+/// set, answers it with an error.
+fn failing_client(fails: Arc<AtomicBool>) -> (Client, Arc<Mutex<Vec<Value>>>) {
+    let sent = Arc::<Mutex<Vec<Value>>>::default();
+    let seen = Arc::clone(&sent);
+    let service = tower::service_fn(move |request: http::Request<kube::client::Body>| {
+        let seen = Arc::clone(&seen);
+        let fails = Arc::clone(&fails);
+        async move {
+            let bytes = request.into_body().collect().await?.to_bytes();
+            let body: Value = serde_json::from_slice(&bytes)?;
+            seen.lock()
+                .expect("sent")
+                .push(body["metadata"]["labels"].clone());
+            let (code, answer) = if fails.load(Ordering::SeqCst) {
+                (
+                    500,
+                    json!({"kind": "Status", "apiVersion": "v1", "code": 500}),
+                )
+            } else {
+                let node = json!({"apiVersion": "v1", "kind": "Node", "metadata": {"name": NODE}});
+                (200, node)
+            };
+            let mut response = http::Response::new(
+                Full::from(serde_json::to_vec(&answer)?)
+                    .map_err(|never: Infallible| match never {}),
+            );
+            *response.status_mut() = http::StatusCode::from_u16(code)?;
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(response)
+        }
+    });
+    (Client::new(service, "default"), sent)
+}
+
+/// The Node cache can be behind node-ctl's own write, and a write that reports
+/// an error may have landed. A label this run asked for is removed all the
+/// same, until a removal succeeds. A node that serves volumes keeps it.
+#[tokio::test]
+async fn a_label_asked_for_is_removed_while_the_cache_does_not_show_it() {
+    let fails = Arc::new(AtomicBool::new(false));
+    let (kube, sent) = failing_client(Arc::clone(&fails));
+    let (_metadata, rx) = watch::channel(Some(metadata_with_label(None)));
+    let mut controller = controller(kube, rx);
+
+    for (apiserver_fails, serves) in [
+        (true, true),
+        (true, false),
+        (false, false),
+        (false, false),
+        (false, true),
+        (false, true),
+    ] {
+        fails.store(apiserver_fails, Ordering::SeqCst);
+        let result = controller.reconcile_s3_volumes_label(serves).await;
+        assert_eq!(result.is_err(), apiserver_fails, "{serves}: {result:?}");
+    }
+
+    let removal = json!({S3_VOLUMES_LABEL: null});
+    let label = json!({S3_VOLUMES_LABEL: "true"});
+    assert_eq!(
+        *sent.lock().expect("sent"),
+        [
+            label.clone(),
+            removal.clone(),
+            removal,
+            label.clone(),
+            label
+        ]
+    );
+}
+
+#[tokio::test]
+async fn the_label_is_written_only_once_the_node_cache_is_ready() {
+    let (kube, requests) = recording_client();
+    let (metadata, rx) = watch::channel(None);
+    let mut controller = controller(kube.clone(), rx);
 
     let skipped = controller.reconcile_s3_volumes_label(true).await;
     assert!(skipped.is_ok(), "{skipped:?}");

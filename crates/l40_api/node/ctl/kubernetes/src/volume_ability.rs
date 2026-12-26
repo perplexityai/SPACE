@@ -45,17 +45,42 @@ pub async fn reconcile_s3_volumes_label(
         return Ok(());
     };
 
+    patch_node(kube, node_name, &patch).await?;
+    tracing::info!(%node_name, serves_s3_volumes, "S3 volume label reconciled");
+    Ok(())
+}
+
+/// Take [`S3_VOLUMES_LABEL`] off the Node without asking the cache whether it
+/// is there.
+pub async fn remove_s3_volumes_label(
+    kube: &Client,
+    node_name: &str,
+) -> Result<(), VolumeAbilityReconcileError> {
+    patch_node(kube, node_name, &s3_volumes_label_removal()).await?;
+    tracing::info!(%node_name, "S3 volume label removed");
+    Ok(())
+}
+
+async fn patch_node(
+    kube: &Client,
+    node_name: &str,
+    patch: &Patch<serde_json::Value>,
+) -> Result<(), VolumeAbilityReconcileError> {
     let nodes: Api<Node> = Api::all(kube.clone());
     nodes
-        .patch(node_name, &volume_ability_patch_params(&patch), &patch)
+        .patch(node_name, &volume_ability_patch_params(patch), patch)
         .await
         .map_err(|source| VolumeAbilityReconcileError::PatchNode {
             node_name: node_name.to_owned(),
             source: Box::new(source),
         })?;
-
-    tracing::info!(%node_name, serves_s3_volumes, "S3 volume label reconciled");
     Ok(())
+}
+
+fn s3_volumes_label_removal() -> Patch<serde_json::Value> {
+    Patch::Merge(serde_json::json!({
+        "metadata": {"labels": {S3_VOLUMES_LABEL: null}}
+    }))
 }
 
 /// The patch that gives the Node the wanted label, or `None` when it already
@@ -83,9 +108,7 @@ fn s3_volumes_label_patch(
                 "labels": {S3_VOLUMES_LABEL: value},
             }
         })),
-        None => Patch::Merge(serde_json::json!({
-            "metadata": {"labels": {S3_VOLUMES_LABEL: null}}
-        })),
+        None => s3_volumes_label_removal(),
     })
 }
 
