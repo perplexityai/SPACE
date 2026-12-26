@@ -179,6 +179,7 @@ fn a_cause_that_is_not_plain_words_is_not_shown() {
     for hidden in [
         "failed to apply endpoint http://made-up:made-up-password@198.51.100.7:9000",
         "no host in //made-up:made-up-password@198.51.100.7",
+        "failed to apply endpoint http://store.example/data",
         "authorization: AWS4-HMAC-SHA256 Credential=MADEUPKEYID7731",
         "x-amz-security-token: made+up/session=token",
         "query ?X-Amz-Signature=5f1c9e77ab",
