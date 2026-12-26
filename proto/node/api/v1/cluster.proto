@@ -5,6 +5,7 @@ import "execution/v1/execution.proto";
 import "google/protobuf/timestamp.proto";
 
 import "node/api/v1/common.proto";
+import "node/api/v1/worker.proto";
 import "net/policy/v1/policy.proto";
 import "node/v1/node.proto";
 import "sandbox/manager/v1/manager.proto";
@@ -189,6 +190,75 @@ service ClusterApi {
   // restoration and source-node release barrier.
   rpc BeginArtifactBackup(BeginArtifactBackupRequest) returns (BeginArtifactBackupResponse);
   rpc FinalizeArtifactBackup(FinalizeArtifactBackupRequest) returns (FinalizeArtifactBackupResponse);
+
+  // The calls below go from a node about the layers of its volumes. The
+  // server takes the calling node from the connection, as for the artifact
+  // backup calls. Each is safe to send again.
+
+  // The node no longer holds the saved state of an artifact.
+  rpc ReportSavedStateEnded(SavedStateEndedReport) returns (SavedStateEndedAnswer);
+  // One save of all the volumes attached to a sandbox, taken whole or not at
+  // all. For a stop or a suspend the VM is shown off before the first such
+  // report goes out. If any file failed or is not known, no stop or suspend
+  // report is sent and the VM runs on; the finished files go as timed saves.
+  rpc ReportVolumesSaved(VolumesSavedReport) returns (VolumesSavedAnswer);
+  // Asked before a save seals a file. No seal starts unless the answer is
+  // PROCEED. One call covers every volume of the save: all or none. A candidate
+  // with no entry in the answer or listed twice, and every candidate of an
+  // answer with an empty list, is never PROCEED: the caller does not seal it.
+  rpc CheckBeforeSeal(CheckBeforeSealRequest) returns (CheckBeforeSealResponse);
+  // The sandbox manager of the machine asks this for the volumes of a start.
+  // The answer goes only to the machine and VM run that asked. It holds no key
+  // or S3 credential: the volume program gets its rights its own way. The
+  // launch may be sent after the answer, and the volumes are then attached and
+  // mounted on the machine. The control plane sends no node-api AttachVolume,
+  // neither at start nor later: that call keeps answering
+  // LIVE_ATTACH_UNSUPPORTED. No lock on the sandbox's row is held over this
+  // call. Served to sandbox-manager accounts only.
+  rpc AttachSandboxVolumesForStart(AttachSandboxVolumesForStartRequest) returns (AttachSandboxVolumesForStartResponse);
+  // The result of all the volume mounts of a start, reported once. A failed
+  // report ends the start's attachments with no save, so what was written to a
+  // mounted volume before that is not saved. Programs that the template starts
+  // run from boot and can write before ConfirmStartVolumes. Served to the same
+  // accounts
+  // as AttachSandboxVolumesForStart, behind the same check.
+  rpc ReportVolumeMounts(ReportVolumeMountsRequest) returns (ReportVolumeMountsResponse);
+  // The three merged layer calls. The server checks the peer, that the node
+  // holds the attachment and that every layer named is of this volume. It
+  // computes each S3 key itself, from its own organization and volume, and
+  // refuses a different one. UNIMPLEMENTED means there is no merging here: it is
+  // never a failure that may pass.
+  //
+  // A node asks whether a merged layer M may be used. With NO, refusal says
+  // whether to give M up or to ask again later. A failure to decide (busy) is a
+  // gRPC error, never a NO. The call changes nothing and is safe to repeat.
+  rpc MayUseMergedLayer(MayUseMergedLayerRequest) returns (MayUseMergedLayerResponse);
+  // A node records a merged layer M before it starts M's upload. The row has no
+  // stored date yet: CheckBeforeSeal marks it stored. With NO, refusal says
+  // whether to give M up or to ask again later. A failure to decide (busy) is a
+  // gRPC error, never a NO. A repeat with the same values answers REGISTERED
+  // again; the same merged_layer_id with other values is NO. After a clear of
+  // that ID it is NO, also when the two calls run at once.
+  //
+  // A node that registers M and dies before the upload leaves it to the server's
+  // clean-up job: a row that is not stored, whose token is no longer current and
+  // that no layer list names. The object is deleted only after the row is marked
+  // as going, and its key is never used again.
+  rpc RegisterMergedLayer(RegisterMergedLayerRequest) returns (RegisterMergedLayerResponse);
+  // Gives up a merged layer M. NO is final. A failure that may pass is a gRPC
+  // error. Safe to send again. For an ID that was never registered the server
+  // writes its row, already marked for delete, and answers CLEARED. A normal
+  // layer, and an M that is current or a parent, is never marked. The server
+  // never touches S3 itself.
+  //
+  // After NO because the token is old, the old holder removes nothing: no row
+  // and no object. M belongs to the holder of the newer token, or else to the
+  // server's clean-up job.
+  rpc ClearMergedLayer(ClearMergedLayerRequest) returns (ClearMergedLayerResponse);
+  // One layer and all below it are now in S3.
+  rpc ReportLayerBackedUp(LayerBackedUpReport) returns (LayerBackedUpAnswer);
+  // The layers of a node that are not in S3 yet.
+  rpc ListLayersToBackUp(ListLayersToBackUpRequest) returns (ListLayersToBackUpResponse);
   rpc TouchArtifactBackup(TouchArtifactBackupRequest) returns (TouchArtifactBackupResponse);
   // Two request shapes. A location request reads where a ready backup lives,
   // only for a node the sandbox is placed on. A readiness query lets any
@@ -1241,6 +1311,18 @@ message PublishedSandboxState {
   // verifiably installed at `observed_network_policy_generation`. Empty when
   // Sandbox Manager reports none, as when the gateway doesn't verify digests.
   string observed_network_policy_ref = 43;
+  // The attachments that a closed VM of the sandbox had on. Absent: nothing may
+  // be ended.
+  optional space.node.v1.VolumesClosed volumes_closed = 45;
+  // Set only after a forced stop: the volumes whose last save failed, so their
+  // unsaved work is lost. Empty: none.
+  repeated string lost_volume_ids = 47;
+  // The empty disk slots the VM of this start booted with, as Sandbox Manager
+  // reports it. Absent when not known.
+  optional uint32 booted_disk_slots = 44;
+  // Names the VM run this state describes, as Sandbox Manager reports it.
+  // Empty when not known.
+  string vm_run_id = 46;
 }
 
 message PublishedTemplateState {
@@ -1360,6 +1442,543 @@ message PublishedNodeStatus {
   optional NodeCtlStatus node_ctl = 10;
 }
 
+message SavedStateEndedReport {
+  string sandbox_id = 1;
+  string local_artifact_id = 2;
+}
+
+message SavedStateEndedAnswer {
+  enum Outcome {
+    OUTCOME_UNSPECIFIED = 0;
+    // Ended by this call; ended_count says how many.
+    OUTCOME_ENDED = 1;
+    // Nothing left to end, also when there was never anything.
+    OUTCOME_ALREADY_ENDED = 2;
+    // The sandbox is paused on this artifact or is starting from it.
+    OUTCOME_IN_USE = 3;
+    OUTCOME_STALE_OR_UNKNOWN_SANDBOX = 4;
+  }
+
+  Outcome outcome = 1;
+  // Set only with OUTCOME_ENDED.
+  uint32 ended_count = 2;
+}
+
+// For STOP, SUSPEND and CHECKPOINT every volume attached to the sandbox is in
+// one report. An ORIGIN_TIMED report may name any subset: it records only those
+// layers, ends nothing and writes no saved state. The server records all of a
+// report or none of it.
+message VolumesSavedReport {
+  enum Origin {
+    // Refused.
+    ORIGIN_UNSPECIFIED = 0;
+    ORIGIN_CHECKPOINT = 1;
+    // The node sends it only once the VM is confirmed off. Recording it ends an
+    // attachment only where the facts in held allow it (see
+    // space.node.v1.VolumesHeld). A timed save and a checkpoint end
+    // nothing. No layer of a volume with an open attachment is released or
+    // deleted. When a suspend fails and the VM resumes in place, the saved
+    // layers are recorded with ORIGIN_TIMED.
+    ORIGIN_SUSPEND = 2;
+    ORIGIN_STOP = 3;
+    ORIGIN_TIMED = 4;
+  }
+
+  message SavedVolume {
+    string volume_id = 1;
+    string attachment_id = 2;
+    uint64 fencing_token = 3;
+    // The layer the server is expected to hold as the newest one. Absent
+    // before the first save.
+    optional string built_on_layer_id = 4;
+    // The layers this save made, oldest first: none, one or two, the second
+    // built on the first. More are refused. A volume appears once in a report.
+    // The server records the calling node as their source, whatever
+    // source_node_id says.
+    repeated space.node.v1.VolumeLayer new_layers = 5;
+    // Set when the first of new_layers was sealed on top of a merged layer M
+    // that is not recorded yet: the server records M and that layer in one
+    // transaction. Absent: no merged file, also from an older node. Nothing
+    // fills it yet.
+    optional MergedSave merged = 6;
+    // With ORIGIN_STOP and ORIGIN_SUSPEND: what the node holds of this volume,
+    // read with the VM off. This report's own save counts neither as unanswered
+    // nor as written since the last save. The server checks it, in the
+    // transaction that records the report, as space.node.v1.VolumesHeld says.
+    // Absent, a volume_id other than the one above, or facts that do not allow
+    // the end: the attachment stays open, an alarm names it, and the rest of the
+    // report is still recorded. So does a layer of the server's own chain of the
+    // volume that held does not name as sealed and synced and that is not
+    // recorded as stored, and a layer named twice.
+    //
+    // held names no start of its own: the server ends an attachment only if it
+    // belongs to the report's activation_attempt_id, is this node's with this
+    // token and is still current. The same save sent again has its held judged
+    // again, so fuller facts end an attachment that an earlier report left open,
+    // in the same transaction. A late repeat, after the volume was attached
+    // again, ends nothing.
+    optional space.node.v1.VolumesHeld.Volume held = 7;
+  }
+
+  string sandbox_id = 1;
+  // Set only for a checkpoint or a suspend.
+  optional string local_artifact_id = 2;
+  Origin origin = 3;
+  repeated SavedVolume volumes = 4;
+  // Only the node's own word for its resend: carried and logged, and nothing
+  // stored depends on it. A save is the same save by its layer ID: the same ID
+  // with the same volume, built-on layer, size and content is done already,
+  // and with other content it is refused.
+  string save_id = 5;
+  // The start of the sandbox whose disks were saved. Required.
+  string activation_attempt_id = 6;
+  // The run ID of the VM that made the save, which a resend repeats. Required:
+  // a report with none is answered OUTCOME_VM_RUN_ID_MISSING and nothing is
+  // recorded, and one that names another run than the attachment's is answered
+  // OUTCOME_VM_RUN_MISMATCH. The server does not guess it from the attachment,
+  // and there is no other way for an older caller.
+  string vm_run_id = 8;
+}
+
+// A merged layer M that a saved file was sealed on top of.
+message MergedSave {
+  // The top layer of the run of layers that M replaces.
+  string run_top_layer_id = 1;
+  // The layer below M. Empty when M is the first layer.
+  string parent_layer_id = 2;
+  // M itself.
+  space.node.v1.VolumeLayer layer = 3;
+}
+
+message CheckBeforeSealRequest {
+  message SealCandidate {
+    string volume_id = 1;
+    string attachment_id = 2;
+    uint64 fencing_token = 3;
+    // The layer the server is expected to hold as the newest one. Absent
+    // before the first save.
+    optional string built_on_layer_id = 4;
+    // As in VolumesSavedReport.
+    optional MergedSave merged = 5;
+  }
+
+  string sandbox_id = 1;
+  // The start of the sandbox whose disks are to be saved.
+  string activation_attempt_id = 2;
+  VolumesSavedReport.Origin origin = 3;
+  repeated SealCandidate volumes = 4;
+}
+
+message CheckBeforeSealResponse {
+  enum Outcome {
+    // Not PROCEED: no seal of that volume starts.
+    OUTCOME_UNSPECIFIED = 0;
+    OUTCOME_PROCEED = 1;
+    // May pass on a repeat.
+    OUTCOME_NOT_YET = 2;
+    // The stack is counted as it will be after the save.
+    OUTCOME_STACK_FULL = 3;
+    OUTCOME_MERGED_NEVER_USABLE = 4;
+    // Final: an old writer token never passes again. Not to be repeated.
+    OUTCOME_STALE_TOKEN = 5;
+    OUTCOME_ATTACHMENT_ENDED = 6;
+    // A mount of the volume is running, so it is not sealed now.
+    OUTCOME_MOUNT_RUNNING = 7;
+  }
+
+  message VolumeCheck {
+    string volume_id = 1;
+    Outcome outcome = 2;
+  }
+
+  reserved 1, 2;
+  // One for every candidate. A refused volume never hides the others.
+  repeated VolumeCheck volumes = 3;
+}
+
+message VolumesSavedAnswer {
+  enum Outcome {
+    // Not known, never saved. A reader takes a value that it does not know as
+    // this one.
+    OUTCOME_UNSPECIFIED = 0;
+    OUTCOME_DONE = 1;
+    OUTCOME_ALREADY_DONE = 2;
+    // Final: an old writer token never passes again. Not to be repeated.
+    OUTCOME_STALE_TOKEN = 3;
+    OUTCOME_WRONG_BUILT_ON_LAYER = 4;
+    OUTCOME_ATTACHMENT_ENDED = 5;
+    // The report does not name the volumes attached to the sandbox.
+    OUTCOME_VOLUME_SET_MISMATCH = 6;
+    OUTCOME_MOUNT_RUNNING = 7;
+    OUTCOME_SAVED_STATE_ENDED = 8;
+    // Not final: nothing was recorded. The node repeats the same save, releases
+    // nothing and records no refused save.
+    OUTCOME_PARENT_NOT_RECORDED = 9;
+    // A file sealed on top of a merged layer M could not be recorded with it: M
+    // is refused for good (marked for delete, another volume or other content
+    // included), or the stack would be full. Nothing is recorded, the
+    // file and M stay, the volume takes no new save, nothing is deleted, and a
+    // person must look. Not to be repeated. A stale token stays STALE_TOKEN.
+    OUTCOME_MERGED_FAULT = 10;
+    // A stop or a delete set the sandbox stopping. Final for a suspend: the node
+    // does not repeat it, sends its finished files as plain (timed) saves and
+    // drops only the saved memory.
+    OUTCOME_SANDBOX_STOPPING = 11;
+    // The next three are final. After each the node keeps the file, counts it and
+    // does not resend it. A MARKED_FOR_DELETE file of a volume that is deleted
+    // goes with its ReleaseVolume. Any other such file stays until a person
+    // removes it.
+    // These three speak of the new layer or its parent only. Any fault of a
+    // merged layer (marked for delete, another volume, other content) is
+    // OUTCOME_MERGED_FAULT.
+    // The new layer or its parent is marked for delete, also when the volume
+    // itself lives. Do not try again; raise an alarm, as for OTHER_CONTENT.
+    OUTCOME_MARKED_FOR_DELETE = 12;
+    // The new layer or its parent belongs to another volume. Do not try again;
+    // raise an alarm.
+    OUTCOME_OTHER_VOLUME = 13;
+    // The layer ID already stands for another digest, size, parent or merged
+    // layer. Do not try again; raise an alarm.
+    OUTCOME_OTHER_CONTENT = 14;
+    // The report has no vm_run_id. Nothing is recorded. Final: do not send it
+    // again; raise an alarm.
+    OUTCOME_VM_RUN_ID_MISSING = 15;
+    // The report's vm_run_id is not the attachment's run. Final: do not send it
+    // again; raise an alarm.
+    OUTCOME_VM_RUN_MISMATCH = 16;
+    // The row of a named layer is being removed: nothing is recorded. The node
+    // keeps its bytes and asks for a new row. A node that does not know this
+    // value takes the answer as unknown. Not sent yet.
+    OUTCOME_LAYER_ROW_REMOVED = 17;
+  }
+
+  Outcome outcome = 1;
+  // The volume at fault, with OUTCOME_STALE_TOKEN, OUTCOME_WRONG_BUILT_ON_LAYER,
+  // OUTCOME_ATTACHMENT_ENDED, OUTCOME_PARENT_NOT_RECORDED, OUTCOME_MERGED_FAULT,
+  // OUTCOME_MARKED_FOR_DELETE, OUTCOME_OTHER_VOLUME, OUTCOME_OTHER_CONTENT and
+  // OUTCOME_VM_RUN_MISMATCH.
+  string volume_id = 2;
+}
+
+// Names no node: the server takes it from the connection.
+message AttachSandboxVolumesForStartRequest {
+  // A volume that stays in the slot it has.
+  message KeptVolume {
+    string volume_id = 1;
+    uint32 slot = 2;
+  }
+
+  string sandbox_id = 1;
+  // The control plane's ID of this activation attempt, one per start and the
+  // same on a repeat. Empty is refused. It is not the node execution ID.
+  string activation_attempt_id = 2;
+  // Made before this call: the VM run the volumes are attached to.
+  string vm_run_id = 3;
+  // How many volume slots the VM boots with.
+  uint32 booted_slots = 4;
+  repeated KeptVolume keep = 5;
+}
+
+message AttachSandboxVolumesForStartResponse {
+  enum Outcome {
+    OUTCOME_UNSPECIFIED = 0;
+    // Also the answer to a repeat, with the same attachment IDs.
+    OUTCOME_ATTACHED = 1;
+    // Nothing is attached. Ask again.
+    OUTCOME_NOT_PLACED_YET = 2;
+    OUTCOME_REFUSED = 3;
+    OUTCOME_STALE_START = 4;
+  }
+
+  enum Reason {
+    REASON_UNSPECIFIED = 0;
+    // No node can take the volume now. Try again shortly.
+    REASON_UNAVAILABLE = 1;
+    // Try again shortly.
+    REASON_IN_USE = 2;
+    // Try again shortly.
+    REASON_NO_FREE_SLOT = 3;
+    // Try again shortly: a merge makes room.
+    REASON_STACK_FULL = 4;
+    // Final.
+    REASON_NOT_REQUESTED = 5;
+    // Final.
+    REASON_SANDBOX_GONE = 6;
+    // Final.
+    REASON_ATTACHMENT_CONFLICT = 7;
+    // Final.
+    REASON_READ_ONLY = 8;
+    // Try again shortly: not a final error.
+    REASON_UNSAVED_ATTACHMENT_OPEN = 9;
+    // Final.
+    REASON_SAVED_STATE_ENDED = 10;
+    // Try again shortly.
+    REASON_ONLY_COPY_ON_ANOTHER_NODE = 11;
+    // Final.
+    REASON_NOT_PLACED_ON_THIS_NODE = 12;
+    // The volume is being deleted or is gone. Final.
+    REASON_VOLUME_GONE = 13;
+    // The sandbox had volumes and none of its mounts is open.
+    REASON_VOLUMES_ENDED = 14;
+  }
+
+  // Everything needed to put one volume in and mount it.
+  message AttachedVolume {
+    string volume_id = 1;
+    string attachment_id = 2;
+    uint64 fencing_token = 3;
+    uint32 slot = 4;
+    // Oldest first: names and places in S3, no credential.
+    repeated space.node.v1.VolumeLayer layers = 5;
+    uint64 size_limit_mib = 6;
+    // The volume was never saved.
+    bool first_file = 7;
+    repeated AttachMount mounts = 8;
+    optional uint32 owner_uid = 9;
+    optional uint32 owner_gid = 10;
+    // For AttachSandboxVolumeRequest, copied as they are. Unspecified until
+    // the store says.
+    space.node.v1.VolumeWriteStart write_start = 11;
+    string go_on_from_attachment_id = 12;
+  }
+
+  Outcome outcome = 1;
+  // With OUTCOME_REFUSED. With OUTCOME_NOT_PLACED_YET it is unset, or
+  // REASON_UNSAVED_ATTACHMENT_OPEN: an attachment of an earlier VM run is
+  // still being closed. A reader that ignores it there asks again as before.
+  Reason reason = 2;
+  // The volume at fault, with OUTCOME_REFUSED, when there is one.
+  string volume_id = 3;
+  // With OUTCOME_ATTACHED.
+  repeated AttachedVolume volumes = 4;
+  // With OUTCOME_ATTACHED: the sandbox was read and no volume of it is to be
+  // mounted. An empty list without this says nothing about its volumes.
+  bool no_mounts = 5;
+}
+
+// Names no node: the server takes it from the connection.
+message ReportVolumeMountsRequest {
+  message Mount {
+    string volume_id = 1;
+    string attachment_id = 2;
+    uint64 fencing_token = 3;
+    string mount_id = 4;
+    // owner_uid and owner_gid of the node's answer to this attach, as they are.
+    // Both or neither. Absent: the node did not say. Nothing records them yet.
+    optional uint32 owner_uid = 5;
+    optional uint32 owner_gid = 6;
+  }
+
+  message Failure {
+    enum Reason {
+      REASON_UNSPECIFIED = 0;
+      REASON_DEVICE_ATTACH_FAILED = 1;
+      REASON_MOUNT_FAILED = 2;
+      REASON_ATTACH_OUTCOME_UNKNOWN = 3;
+      // space.node.v1.AttachSandboxVolumeResponse.REASON_LOST_HERE. Not
+      // recorded yet: such a report is refused with UNIMPLEMENTED.
+      REASON_LOST_HERE = 4;
+    }
+
+    // The volume at fault.
+    string volume_id = 1;
+    Reason reason = 2;
+  }
+
+  string sandbox_id = 1;
+  // The start's one activation attempt ID. Not the node execution ID.
+  string activation_attempt_id = 2;
+  string vm_run_id = 3;
+  // Every mount of the start, whether or not it failed.
+  repeated Mount mounts = 4;
+  // Absent: all of them are made.
+  optional Failure failure = 5;
+  // The start is that of a create with autostart, not a wake. Required: absent
+  // is not known, never "not a create", and such a report is refused with
+  // nothing recorded.
+  optional bool of_create = 6;
+}
+
+message ReportVolumeMountsResponse {
+  enum Outcome {
+    OUTCOME_UNSPECIFIED = 0;
+    OUTCOME_RECORDED = 1;
+    // A repeat.
+    OUTCOME_ALREADY_DONE = 2;
+    // The attachment has ended, or this is not the current start.
+    OUTCOME_STALE = 3;
+  }
+
+  Outcome outcome = 1;
+}
+
+// Why a merged layer M is refused. Only PARENT_NOT_BACKED_UP may be asked again;
+// with every other value M is given up. On UNSPECIFIED or a number the caller
+// does not know, it does not repeat the call blindly.
+enum MergedLayerRefusal {
+  MERGED_LAYER_REFUSAL_UNSPECIFIED = 0;
+  MERGED_LAYER_REFUSAL_STALE_TOKEN = 1;
+  MERGED_LAYER_REFUSAL_ATTACHMENT_ENDED = 2;
+  // Other values stand under this merged_layer_id, or it is another volume's.
+  MERGED_LAYER_REFUSAL_OTHER_LAYER = 3;
+  // The layers do not form a run that M can replace.
+  MERGED_LAYER_REFUSAL_NO_SUCH_PARENT = 4;
+  MERGED_LAYER_REFUSAL_PARENT_NOT_IN_VOLUME = 5;
+  MERGED_LAYER_REFUSAL_PARENT_BEING_DELETED = 6;
+  // A layer under M is not recorded or not in S3 yet. Ask again later, at most 5
+  // times in all; then give M up.
+  MERGED_LAYER_REFUSAL_PARENT_NOT_BACKED_UP = 7;
+  // M itself was cleared or is marked for delete.
+  MERGED_LAYER_REFUSAL_MERGED_CLEARED = 8;
+  // The key is not the one the server computes.
+  MERGED_LAYER_REFUSAL_OTHER_KEY = 9;
+}
+
+message MayUseMergedLayerRequest {
+  string volume_id = 1;
+  string attachment_id = 2;
+  uint64 fencing_token = 3;
+  // The layers M replaces, oldest first. Never empty: the last one is the top
+  // finished layer.
+  repeated string run_layer_ids = 4;
+  // M's own UUID.
+  string merged_layer_id = 5;
+  // Of the whole file.
+  uint64 size_bytes = 6;
+  // SHA-256 of the whole file: 64 lower-case hexadecimal digits.
+  string sha256 = 7;
+  // The full key, as the upload gave it.
+  string s3_key = 8;
+}
+
+message MayUseMergedLayerResponse {
+  enum Outcome {
+    OUTCOME_UNSPECIFIED = 0;
+    OUTCOME_YES = 1;
+    OUTCOME_NO = 2;
+  }
+
+  Outcome outcome = 1;
+  // With OUTCOME_NO, a short text for the log.
+  string reason = 2;
+  // With OUTCOME_NO.
+  MergedLayerRefusal refusal = 3;
+}
+
+message RegisterMergedLayerRequest {
+  string volume_id = 1;
+  string attachment_id = 2;
+  uint64 fencing_token = 3;
+  // The layers M replaces, oldest first. Never empty: the last one is the top
+  // finished layer.
+  repeated string run_layer_ids = 4;
+  // M's own UUID.
+  string merged_layer_id = 5;
+  // Of the whole file.
+  uint64 size_bytes = 6;
+  // SHA-256 of the whole file: 64 lower-case hexadecimal digits.
+  string sha256 = 7;
+  // The full key the upload will use, computed before it by
+  // pplx_space_artifact_model::volume_layer_object_key(key_prefix, org_id,
+  // volume_id, layer_id). Required.
+  string s3_key = 8;
+}
+
+message RegisterMergedLayerResponse {
+  enum Outcome {
+    OUTCOME_UNSPECIFIED = 0;
+    OUTCOME_REGISTERED = 1;
+    OUTCOME_NO = 2;
+  }
+
+  Outcome outcome = 1;
+  // With OUTCOME_NO, a short text for the log.
+  string reason = 2;
+  // With OUTCOME_NO.
+  MergedLayerRefusal refusal = 3;
+}
+
+message ClearMergedLayerRequest {
+  string volume_id = 1;
+  uint64 fencing_token = 2;
+  string merged_layer_id = 3;
+  string attachment_id = 4;
+  // The S3 key of M.
+  string object_key = 5;
+}
+
+message ClearMergedLayerResponse {
+  enum Outcome {
+    OUTCOME_UNSPECIFIED = 0;
+    // Also when no row existed.
+    OUTCOME_CLEARED = 1;
+    // Something names M, or an attachment holds it. Never read as cleared. Final
+    // for this merge: the node does not ask again and does not touch the object.
+    // It KEEPS its local file, always: that goes only after a clear yes. The
+    // object is left to a clean-up job of the server, and merging is not served
+    // before that job runs. A later merge takes a new ID.
+    OUTCOME_STILL_HELD = 2;
+    OUTCOME_NO = 3;
+  }
+
+  Outcome outcome = 1;
+  // With OUTCOME_NO, a short text for the log.
+  string reason = 2;
+}
+
+// Names no node: the server takes it from the connection.
+message LayerBackedUpReport {
+  string layer_id = 1;
+  // 64 lower case hex digits, with no prefix.
+  string content_sha256 = 2;
+}
+
+message LayerBackedUpAnswer {
+  enum Outcome {
+    OUTCOME_UNSPECIFIED = 0;
+    OUTCOME_DONE = 1;
+    OUTCOME_ALREADY_DONE = 2;
+    OUTCOME_UNKNOWN_LAYER = 3;
+    OUTCOME_SHA256_MISMATCH = 4;
+    OUTCOME_WRONG_NODE = 5;
+    OUTCOME_DELETE_REQUESTED = 6;
+    // A lower layer is not marked yet: wait and send again.
+    OUTCOME_BELOW_NOT_BACKED_UP = 7;
+  }
+
+  Outcome outcome = 1;
+  // The lower layer, with OUTCOME_BELOW_NOT_BACKED_UP.
+  string below_layer_id = 2;
+}
+
+message ListLayersToBackUpRequest {
+  // The server answers only when the calling node is this one.
+  string source_node_id = 1;
+  // Only layers after this one in the order of the answer. Absent: from the
+  // start.
+  optional string after_layer_id = 2;
+}
+
+message LayerToBackUp {
+  string layer_id = 1;
+  // Empty for the first layer.
+  string parent_layer_id = 2;
+  string volume_id = 3;
+  string s3_bucket = 4;
+  string s3_key = 5;
+  uint64 size_bytes = 6;
+  string content_sha256 = 7;
+}
+
+message ListLayersToBackUpResponse {
+  // In a fixed order by layer ID (not by age), starting after after_layer_id,
+  // at most 1000. A child listed before its parent is refused and taken on the
+  // next full pass from the start.
+  repeated LayerToBackUp layers = 1;
+  // More layers follow the last one listed.
+  bool has_more = 2;
+}
+
 // Terminal lifecycle state a backup attempt can be transitioned into by
 // `FinalizeArtifactBackup`. `creating` is the implicit starting state set by
 // `BeginArtifactBackup` and is not selectable here.
@@ -1418,6 +2037,11 @@ message BeginArtifactBackupRequest {
   // infers from a running teardown, or one a node that predates the field
   // sends, fences the registration but orders nothing.
   bool execution_generation_names_capture = 12;
+  // How many empty disk slots the captured VM booted with. The count is
+  // part of the snapshot's identity: a restore boots the same drives.
+  // Absent means none, which is what a sender that predates the field
+  // sends; a sender names the count only when it is above zero.
+  optional uint32 empty_disk_slots = 13;
 }
 
 message BeginArtifactBackupResponse {

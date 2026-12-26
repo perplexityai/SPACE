@@ -198,6 +198,7 @@ restart_rpcs! {
     SandboxCreate => ("/space.sandbox.manager.v1.SandboxManager/Create", StateWriter),
     SandboxStart => ("/space.sandbox.manager.v1.SandboxManager/Start", StateWriter),
     SandboxStop => ("/space.sandbox.manager.v1.SandboxManager/Stop", StateWriter),
+    SandboxAttachVolume => ("/space.sandbox.manager.v1.SandboxManager/AttachSandboxVolume", StateWriter),
     SandboxKill => ("/space.sandbox.manager.v1.SandboxManager/Kill", StateWriter),
     SandboxDelete => ("/space.sandbox.manager.v1.SandboxManager/Delete", StateWriter),
     SandboxListAutoLifecycleDeleteReceipts => ("/space.sandbox.manager.v1.SandboxManager/ListAutoLifecycleDeleteReceipts", ReadOnlyWithNarrowStateWrites),

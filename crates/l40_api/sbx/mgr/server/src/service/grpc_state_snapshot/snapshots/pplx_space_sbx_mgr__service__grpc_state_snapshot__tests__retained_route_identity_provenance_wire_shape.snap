@@ -63,4 +63,7 @@ SandboxInfo {
     current_local_artifact_created_at: None,
     cleanup: None,
     external_address: None,
+    booted_disk_slots: None,
+    vm_run_id: "",
+    stop_checks_run: None,
 }

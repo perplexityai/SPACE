@@ -26,6 +26,7 @@ fn capture_and_restore_preserve_storage_and_execution_ownership() {
             artifacts("/vmstate".into(), "/memory".into())
         };
         let capture = StateCapture::try_from(CaptureVmStateRequest {
+            volume_ids_to_restore: Vec::new(),
             sandbox_id: id.into(),
             environment_reference: Some(reference.into()),
             artifacts: files.clone(),

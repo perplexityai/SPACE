@@ -55,6 +55,8 @@ async fn cancelled_cleanup_rpcs_preserve_admitted_termination_strength() {
             match operation {
                 "stop" => rpc_service
                     .stop(internal_request(StopRequest {
+                        activation_attempt_id: None,
+                        forced: false,
                         sandbox_id: rpc_id,
                         template_filter: None,
                         blocking,

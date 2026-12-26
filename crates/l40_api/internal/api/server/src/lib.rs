@@ -997,6 +997,12 @@ impl ClusterApiService {
                  prefix the node uploads under"
             )));
         }
+        // Not recorded yet, so a restore would not have the disk slots.
+        if req.empty_disk_slots.is_some_and(|slots| slots > 0) {
+            return Err(Status::unimplemented(
+                "BeginArtifactBackup.empty_disk_slots is not recorded yet",
+            ));
+        }
         let execution_metadata = snapshot_execution_metadata(req.execution.as_ref())?
             .with_host_cpu(capture_host_cpu(
                 req.capture_host_cpu.as_deref(),

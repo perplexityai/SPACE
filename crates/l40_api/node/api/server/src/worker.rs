@@ -78,6 +78,28 @@ fn check_policy_mutation_authority(
     }
 }
 
+/// How long node-api gives node-manager for a volume call. It is above every
+/// wait that a volume call's proto comment names, so node-manager answers
+/// first; the caller's own deadline still ends the call sooner.
+const NODE_VOLUME_CALL_LIMIT: Duration = Duration::from_secs(5 * 60);
+
+/// Passes a volume call to node-manager: the request as it is, sent once. A
+/// caller of an attach marks its first send, so nothing here may send again.
+macro_rules! fwd_node_volume {
+    ($self:ident, $rpc:literal, $method:ident, $request:ident) => {{
+        require_policy_mutation_authority(&$request).map_err(|_| {
+            Status::permission_denied(concat!(
+                "caller is not authorized to call ",
+                $rpc,
+                ": only the control plane makes it"
+            ))
+        })?;
+        let mut request = Request::new($request.into_inner());
+        request.set_timeout(NODE_VOLUME_CALL_LIMIT);
+        $self.clients.node().$method(request).await
+    }};
+}
+
 /// The node drain's authority: the control plane's, which a policy mutation
 /// also needs, refused with a denial that names `rpc`.
 fn require_node_drain_authority<T>(request: &Request<T>, rpc: &str) -> Result<(), Status> {
@@ -1036,6 +1058,111 @@ impl WorkerApi for WorkerApiService {
             outcome: crate::proto::attach_volume_response::Outcome::LiveAttachUnsupported.into(),
             cleanup: None,
         }))
+    }
+
+    async fn settle_volume_attachments(
+        &self,
+        r: Request<pplx_space_node_mgr_client::proto::SettleVolumeAttachmentsRequest>,
+    ) -> Result<Response<pplx_space_node_mgr_client::proto::SettleVolumeAttachmentsResponse>, Status>
+    {
+        fwd_node_volume!(
+            self,
+            "SettleVolumeAttachments",
+            settle_volume_attachments,
+            r
+        )
+    }
+
+    async fn list_held_volume_files(
+        &self,
+        r: Request<pplx_space_node_mgr_client::proto::ListHeldVolumeFilesRequest>,
+    ) -> Result<Response<pplx_space_node_mgr_client::proto::ListHeldVolumeFilesResponse>, Status>
+    {
+        fwd_node_volume!(self, "ListHeldVolumeFiles", list_held_volume_files, r)
+    }
+
+    async fn attach_running_sandbox_volume(
+        &self,
+        r: Request<pplx_space_sbx_mgr_client::proto::AttachSandboxVolumeRequest>,
+    ) -> Result<Response<pplx_space_sbx_mgr_client::proto::AttachSandboxVolumeResponse>, Status>
+    {
+        require_policy_mutation_authority(&r).map_err(|_| {
+            Status::permission_denied(
+                "caller is not authorized to call AttachRunningSandboxVolume: only the control plane makes it",
+            )
+        })?;
+        record_sandbox_id(&tracing::Span::current(), &r.get_ref().sandbox_id);
+        let mut request = Request::new(r.into_inner());
+        request.set_timeout(NODE_VOLUME_CALL_LIMIT);
+        self.clients.sbx().attach_sandbox_volume(request).await
+    }
+
+    async fn release_volume(
+        &self,
+        r: Request<pplx_space_node_mgr_client::proto::ReleaseVolumeRequest>,
+    ) -> Result<Response<pplx_space_node_mgr_client::proto::ReleaseVolumeResponse>, Status> {
+        fwd_node_volume!(self, "ReleaseVolume", release_volume, r)
+    }
+
+    async fn test_sandbox_save(
+        &self,
+        r: Request<pplx_space_node_mgr_client::proto::TestSandboxSaveRequest>,
+    ) -> Result<Response<pplx_space_node_mgr_client::proto::TestSandboxSaveResponse>, Status> {
+        fwd_node_volume!(self, "TestSandboxSave", test_sandbox_save, r)
+    }
+
+    async fn seal_sandbox_volumes(
+        &self,
+        r: Request<pplx_space_node_mgr_client::proto::SealSandboxVolumesRequest>,
+    ) -> Result<Response<pplx_space_node_mgr_client::proto::SealSandboxVolumesResponse>, Status>
+    {
+        fwd_node_volume!(self, "SealSandboxVolumes", seal_sandbox_volumes, r)
+    }
+
+    async fn sync_sandbox_devices(
+        &self,
+        r: Request<pplx_space_node_mgr_client::proto::SyncSandboxDevicesRequest>,
+    ) -> Result<Response<pplx_space_node_mgr_client::proto::SyncSandboxDevicesResponse>, Status>
+    {
+        fwd_node_volume!(self, "SyncSandboxDevices", sync_sandbox_devices, r)
+    }
+
+    async fn get_sandbox_save_rows(
+        &self,
+        r: Request<pplx_space_node_mgr_client::proto::GetSandboxSaveRowsRequest>,
+    ) -> Result<Response<pplx_space_node_mgr_client::proto::GetSandboxSaveRowsResponse>, Status>
+    {
+        fwd_node_volume!(self, "GetSandboxSaveRows", get_sandbox_save_rows, r)
+    }
+
+    async fn record_volume_saved(
+        &self,
+        r: Request<pplx_space_node_mgr_client::proto::RecordVolumeSavedRequest>,
+    ) -> Result<Response<pplx_space_node_mgr_client::proto::RecordVolumeSavedResponse>, Status>
+    {
+        fwd_node_volume!(self, "RecordVolumeSaved", record_volume_saved, r)
+    }
+
+    async fn record_volume_save_refused(
+        &self,
+        r: Request<pplx_space_node_mgr_client::proto::RecordVolumeSaveRefusedRequest>,
+    ) -> Result<Response<pplx_space_node_mgr_client::proto::RecordVolumeSaveRefusedResponse>, Status>
+    {
+        fwd_node_volume!(
+            self,
+            "RecordVolumeSaveRefused",
+            record_volume_save_refused,
+            r
+        )
+    }
+
+    async fn get_sandbox_volumes_held(
+        &self,
+        _: Request<crate::proto::GetSandboxVolumesHeldRequest>,
+    ) -> Result<Response<crate::proto::GetSandboxVolumesHeldResponse>, Status> {
+        Err(Status::unimplemented(
+            "get_sandbox_volumes_held is not implemented yet",
+        ))
     }
 
     async fn detach_volume(

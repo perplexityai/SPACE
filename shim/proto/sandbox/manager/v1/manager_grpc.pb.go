@@ -27,6 +27,7 @@ const (
 	SandboxManager_GetExecutionCapabilities_FullMethodName               = "/space.sandbox.manager.v1.SandboxManager/GetExecutionCapabilities"
 	SandboxManager_Create_FullMethodName                                 = "/space.sandbox.manager.v1.SandboxManager/Create"
 	SandboxManager_SetGuestConfig_FullMethodName                         = "/space.sandbox.manager.v1.SandboxManager/SetGuestConfig"
+	SandboxManager_AttachSandboxVolume_FullMethodName                    = "/space.sandbox.manager.v1.SandboxManager/AttachSandboxVolume"
 	SandboxManager_Start_FullMethodName                                  = "/space.sandbox.manager.v1.SandboxManager/Start"
 	SandboxManager_Stop_FullMethodName                                   = "/space.sandbox.manager.v1.SandboxManager/Stop"
 	SandboxManager_Kill_FullMethodName                                   = "/space.sandbox.manager.v1.SandboxManager/Kill"
@@ -126,6 +127,12 @@ type SandboxManagerClient interface {
 	// Persist and (when running) dynamically apply declarative guest configuration
 	// to an existing sandbox via spaced.
 	SetGuestConfig(ctx context.Context, in *SetGuestConfigRequest, opts ...grpc.CallOption) (*SetGuestConfigResponse, error)
+	// Puts one volume into a slot of a running sandbox and mounts it, without a
+	// restart. Never wakes a sandbox. An attachment_id is one operation: the same
+	// request sent again is answered for it and repeats no effect, and a new try
+	// after OUTCOME_FAILED or OUTCOME_REFUSED_BEFORE_NODE takes a new attachment_id.
+	// There is no detach.
+	AttachSandboxVolume(ctx context.Context, in *AttachSandboxVolumeRequest, opts ...grpc.CallOption) (*AttachSandboxVolumeResponse, error)
 	// Start a sandbox: fresh boot, or restore from checkpoint/suspend state.
 	Start(ctx context.Context, in *StartRequest, opts ...grpc.CallOption) (*StartResponse, error)
 	// Stop sandboxes (SIGTERM + grace period + SIGKILL, then cleanup).
@@ -448,6 +455,16 @@ func (c *sandboxManagerClient) SetGuestConfig(ctx context.Context, in *SetGuestC
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(SetGuestConfigResponse)
 	err := c.cc.Invoke(ctx, SandboxManager_SetGuestConfig_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *sandboxManagerClient) AttachSandboxVolume(ctx context.Context, in *AttachSandboxVolumeRequest, opts ...grpc.CallOption) (*AttachSandboxVolumeResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(AttachSandboxVolumeResponse)
+	err := c.cc.Invoke(ctx, SandboxManager_AttachSandboxVolume_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -1286,6 +1303,12 @@ type SandboxManagerServer interface {
 	// Persist and (when running) dynamically apply declarative guest configuration
 	// to an existing sandbox via spaced.
 	SetGuestConfig(context.Context, *SetGuestConfigRequest) (*SetGuestConfigResponse, error)
+	// Puts one volume into a slot of a running sandbox and mounts it, without a
+	// restart. Never wakes a sandbox. An attachment_id is one operation: the same
+	// request sent again is answered for it and repeats no effect, and a new try
+	// after OUTCOME_FAILED or OUTCOME_REFUSED_BEFORE_NODE takes a new attachment_id.
+	// There is no detach.
+	AttachSandboxVolume(context.Context, *AttachSandboxVolumeRequest) (*AttachSandboxVolumeResponse, error)
 	// Start a sandbox: fresh boot, or restore from checkpoint/suspend state.
 	Start(context.Context, *StartRequest) (*StartResponse, error)
 	// Stop sandboxes (SIGTERM + grace period + SIGKILL, then cleanup).
@@ -1571,6 +1594,9 @@ func (UnimplementedSandboxManagerServer) Create(context.Context, *CreateRequest)
 }
 func (UnimplementedSandboxManagerServer) SetGuestConfig(context.Context, *SetGuestConfigRequest) (*SetGuestConfigResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method SetGuestConfig not implemented")
+}
+func (UnimplementedSandboxManagerServer) AttachSandboxVolume(context.Context, *AttachSandboxVolumeRequest) (*AttachSandboxVolumeResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method AttachSandboxVolume not implemented")
 }
 func (UnimplementedSandboxManagerServer) Start(context.Context, *StartRequest) (*StartResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method Start not implemented")
@@ -1922,6 +1948,24 @@ func _SandboxManager_SetGuestConfig_Handler(srv interface{}, ctx context.Context
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(SandboxManagerServer).SetGuestConfig(ctx, req.(*SetGuestConfigRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _SandboxManager_AttachSandboxVolume_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(AttachSandboxVolumeRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(SandboxManagerServer).AttachSandboxVolume(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: SandboxManager_AttachSandboxVolume_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(SandboxManagerServer).AttachSandboxVolume(ctx, req.(*AttachSandboxVolumeRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -3242,6 +3286,10 @@ var SandboxManager_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "SetGuestConfig",
 			Handler:    _SandboxManager_SetGuestConfig_Handler,
+		},
+		{
+			MethodName: "AttachSandboxVolume",
+			Handler:    _SandboxManager_AttachSandboxVolume_Handler,
 		},
 		{
 			MethodName: "Start",

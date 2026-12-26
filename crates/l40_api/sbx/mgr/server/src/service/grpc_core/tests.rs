@@ -410,6 +410,8 @@ impl CleanupRpc {
                 Self::Stop => service
                     .stop(peer_request(
                         StopRequest {
+                            activation_attempt_id: None,
+                            forced: false,
                             sandbox_id: sandbox_id.to_owned(),
                             template_filter,
                             blocking,
@@ -672,6 +674,8 @@ async fn nonblocking_cleanup_returns_once_admitted_and_honors_skip_node_publish(
                                 metadata,
                                 extensions,
                                 StopRequest {
+                                    activation_attempt_id: None,
+                                    forced: false,
                                     sandbox_id: id.clone(),
                                     template_filter: None,
                                     blocking: false,

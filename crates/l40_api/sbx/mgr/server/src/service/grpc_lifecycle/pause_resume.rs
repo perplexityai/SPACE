@@ -152,6 +152,7 @@ pub(super) async fn pause_with_reconciliation(
     for attempt in 0..PAUSE_RECONCILIATION_ATTEMPTS {
         match node_client
             .pause_sandbox(PauseSandboxRequest {
+                volume_ids_to_restore: Vec::new(),
                 execution_fence: execution_fence.clone(),
                 sandbox_id: sandbox_id_string.clone(),
                 // A retry follows a failed or unconfirmed pause and must not
@@ -478,6 +479,21 @@ impl SandboxManagerService {
         request: Request<WakeRequest>,
     ) -> Result<Response<WakeResponse>, Status> {
         let req = request.get_ref();
+        // A woken VM would be reported on without its volumes.
+        if req.has_volumes == Some(true) {
+            return Err(Status::unimplemented(
+                "Wake.has_volumes is not supported yet",
+            ));
+        }
+        if req
+            .start_context
+            .as_ref()
+            .is_some_and(|context| context.minimum_disk_slots.is_some_and(|slots| slots > 0))
+        {
+            return Err(Status::unimplemented(
+                "Wake.start_context.minimum_disk_slots is not supported yet",
+            ));
+        }
         let target_state = wake_target_state_from_proto(req.target_state)?;
         let activity =
             match crate::proto::AutoLifecycleWakeSource::try_from(req.implicit_wake_source) {

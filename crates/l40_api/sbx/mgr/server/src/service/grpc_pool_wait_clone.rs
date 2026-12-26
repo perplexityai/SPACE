@@ -1075,7 +1075,7 @@ impl SandboxManagerService {
                 pplx_space_node_mgr_client::MEMORY_CAPTURE_WAIT_TIMEOUT,
             ),
             node_client.capture_vm_state(super::snapshot_capture::bind(
-                pplx_space_node_mgr_client::proto::CaptureVmStateRequest {
+                pplx_space_node_mgr_client::proto::CaptureVmStateRequest { volume_ids_to_restore: Vec::new(),
                     sandbox_id: donor_id.clone(),
                     execution_fence: donor.node_execution_fence(),
                     artifacts: super::snapshot_capture::artifacts(),

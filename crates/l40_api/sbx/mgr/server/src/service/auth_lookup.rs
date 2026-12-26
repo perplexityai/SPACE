@@ -976,6 +976,7 @@ impl SandboxManagerService {
             Err(status) => {
                 let (rollback_vm_state, status) = match node_client
                     .pause_sandbox(PauseSandboxRequest {
+                        volume_ids_to_restore: Vec::new(),
                         execution_fence: sandbox.node_execution_fence(),
                         sandbox_id: sandbox.id.clone(),
                         balloon_hint_timeout_ms: None,

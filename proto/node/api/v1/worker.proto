@@ -123,10 +123,45 @@ service WorkerApi {
   // one space of operation_id: an ID that an attach used is other input for a
   // detach and is refused, and the other way.
   rpc DetachVolume(DetachVolumeRequest) returns (DetachVolumeResponse);
+  // What this node holds of a sandbox's volumes. Changes nothing. Served to the
+  // control plane's identity only.
+  rpc GetSandboxVolumesHeld(GetSandboxVolumesHeldRequest) returns (GetSandboxVolumesHeldResponse);
+
+  // Passed to SandboxManager.AttachSandboxVolume of this node: the request and
+  // the answer as they are, sent once. Served to the control plane's identity
+  // only. The sandbox manager does not serve it yet and answers UNIMPLEMENTED.
+  rpc AttachRunningSandboxVolume(space.sandbox.manager.v1.AttachSandboxVolumeRequest) returns (space.sandbox.manager.v1.AttachSandboxVolumeResponse);
+  // The calls below are passed to the NodeManager call of the same name: the
+  // request as it is, sent once, never again on any failure. Served to the
+  // control plane's identity only. A call that ends in a status, or in a lost
+  // connection, says nothing of what the node did: the result is not known.
+  // The node serves none of them yet and answers UNIMPLEMENTED.
+  rpc ReleaseVolume(space.node.v1.ReleaseVolumeRequest) returns (space.node.v1.ReleaseVolumeResponse);
+  rpc SettleVolumeAttachments(space.node.v1.SettleVolumeAttachmentsRequest) returns (space.node.v1.SettleVolumeAttachmentsResponse);
+  rpc ListHeldVolumeFiles(space.node.v1.ListHeldVolumeFilesRequest) returns (space.node.v1.ListHeldVolumeFilesResponse);
+  rpc TestSandboxSave(space.node.v1.TestSandboxSaveRequest) returns (space.node.v1.TestSandboxSaveResponse);
+  rpc SealSandboxVolumes(space.node.v1.SealSandboxVolumesRequest) returns (space.node.v1.SealSandboxVolumesResponse);
+  rpc SyncSandboxDevices(space.node.v1.SyncSandboxDevicesRequest) returns (space.node.v1.SyncSandboxDevicesResponse);
+  rpc GetSandboxSaveRows(space.node.v1.GetSandboxSaveRowsRequest) returns (space.node.v1.GetSandboxSaveRowsResponse);
+  rpc RecordVolumeSaved(space.node.v1.RecordVolumeSavedRequest) returns (space.node.v1.RecordVolumeSavedResponse);
+  rpc RecordVolumeSaveRefused(space.node.v1.RecordVolumeSaveRefusedRequest) returns (space.node.v1.RecordVolumeSaveRefusedResponse);
 
   // ── Node-level orchestration ───────────────────────────────────────────────
 
   rpc TriggerStateReconciliation(TriggerStateReconciliationRequest) returns (TriggerStateReconciliationResponse);
+}
+
+message GetSandboxVolumesHeldRequest {
+  string sandbox_id = 1;
+  // As GetSandboxHeldStateRequest.save_id. Not read yet.
+  optional string save_id = 2;
+}
+
+message GetSandboxVolumesHeldResponse {
+  // Absent is unknown: end no attachment.
+  optional space.node.v1.VolumesHeld volumes_held = 1;
+  // The answering node's own registered node ID.
+  string node_id = 2;
 }
 
 message AttachVolumeRequest {
@@ -137,15 +172,74 @@ message AttachVolumeRequest {
   // The drive slot of the sandbox that takes the disk, counted from 0. The
   // caller picks it.
   uint32 slot = 4;
-  // Absolute guest path of the mount, in canonical form.
-  string path = 5;
-  VolumeAccess access = 6;
-  // Canonical relative path inside the volume. Absent: the whole volume.
-  optional string subpath = 7;
+  // Were path, access and subpath of the one mount.
+  reserved 5, 6, 7;
+  reserved "path", "access", "subpath";
   // UUID of the file system the volume holds, in lower case with hyphens.
   // The guest mounts the device of the slot only when it carries this UUID.
-  // No worker makes a file system in this call.
+  // With first_file it is empty: the node picks the UUID of the new file system
+  // at random, keeps it in its own record of the file it made and gives the
+  // same file back to a repeat with the same attachment_id. The control plane
+  // neither sends nor stores it. It may be empty with layers too; the node
+  // then reads the UUID from the disk it builds, and the check against a wrong
+  // disk is the layer IDs only. A node whose record of this volume is in
+  // the older counter form refuses (OLD_RECORD).
   string filesystem_uuid = 8;
+  // Names this attachment: a UUID in lower case with hyphens. An ID is never
+  // used for a second attachment. One attachment is one disk in one slot, with
+  // one or more mounts. A later call adds mounts to it: the same attachment_id,
+  // slot and volume, a new operation_id and only the new mounts. The mounts it
+  // already has are not touched. Every refusal of such a later call has
+  // cleanup.disconnected false, also OUTCOME_PATH_NOT_EMPTY: the disk stays in.
+  // A failure it reports is about the new path and is not one of the volume.
+  string attachment_id = 9;
+  // The fencing token of the volume. A worker refuses a token lower than the
+  // one it holds for the volume, and takes an equal one only with the same
+  // attachment_id. 0 or absent: not given, and refused.
+  uint64 fencing_token = 10;
+  // The start of the sandbox this attach is for: the activation_attempt_id
+  // that SPACE gave that start and that the node reports for the sandbox.
+  string activation_attempt_id = 11;
+  // The layers of the volume, oldest first. Empty only with first_file.
+  repeated space.node.v1.VolumeLayer layers = 12;
+  // The size of a new file in MiB, 1 to 524288. Required, also with layers.
+  uint64 size_limit_mib = 13;
+  // The user that owns the folder of a new file. Absent: not given.
+  optional uint32 owner_uid = 14;
+  // The group that owns the folder of a new file. Absent: not given.
+  optional uint32 owner_gid = 15;
+  // The volume was never saved: it has no saved layer. The node makes a new file
+  // for this attachment_id, once, and never takes or formats over an older file
+  // of the volume. Refused: no layers without it, it with layers, and it with a
+  // filesystem_uuid.
+  bool first_file = 16;
+  // The mounts this call makes, 1 to 32, no mount_id and no path twice. Paths
+  // that overlap are the worker's to refuse.
+  // All of them are mounted or none is: the node undoes the mounts of a call
+  // that fails, and only those. The same operation_id with the same list reads
+  // the same answer; with another list it is refused with ALREADY_EXISTS and
+  // nothing changes.
+  repeated AttachMount mounts = 17;
+  // The VM the caller means: the random UUID, lower case with hyphens, that the
+  // sandbox manager makes at each VM start and that is kept over a restart of
+  // the node program. Required. If another VM runs, the request is refused with
+  // OUTCOME_WRONG_VM and nothing is done. That refusal and
+  // OUTCOME_ATTACHMENT_ENDED win over the replay of a stored answer.
+  string vm_run_id = 18;
+}
+
+message AttachMount {
+  // Names this mount within its attachment: a UUID in lower case with hyphens.
+  string mount_id = 1;
+  // Absolute guest path of the mount, in canonical form.
+  string path = 2;
+  // How this mount is made. It is a mount flag and no write guard: it protects
+  // nothing against a guest with root. A call after which every mount of the
+  // attachment would be read-only is refused
+  // (OUTCOME_ALL_MOUNTS_READ_ONLY).
+  VolumeAccess access = 3;
+  // Canonical relative path inside the volume. Absent: the whole volume.
+  optional string subpath = 4;
 }
 
 enum VolumeAccess {
@@ -161,7 +255,9 @@ message AttachVolumeResponse {
     OUTCOME_ATTACHED = 1;
     // The disk did not reach the slot.
     OUTCOME_DEVICE_ATTACH_FAILED = 2;
-    // The disk reached the slot and the guest mount failed.
+    // The disk reached the slot and a guest mount failed. Every mount of this
+    // call is undone. A disk that other mounts hold stays in, and cleanup then
+    // says disconnected false.
     OUTCOME_MOUNT_FAILED = 3;
     // The worker cannot say whether the disk is in the slot.
     OUTCOME_ATTACH_OUTCOME_UNKNOWN = 4;
@@ -176,12 +272,40 @@ message AttachVolumeResponse {
     OUTCOME_SLOT_OUT_OF_RANGE = 7;
     // Another volume is in the slot.
     OUTCOME_SLOT_TAKEN = 8;
-    // The volume is already in a slot on this worker.
+    // The volume is already in a slot on this worker under another
+    // attachment_id.
     OUTCOME_VOLUME_ALREADY_ATTACHED = 9;
-    // WRITE was asked for and the disk or the slot is read-only.
+    // A writable mount was asked for and the disk or the slot is read-only.
     OUTCOME_READ_ONLY = 10;
     // The guest path held entries, so the disk was not put into the slot.
     OUTCOME_PATH_NOT_EMPTY = 11;
+    // The attachment that attachment_id names has already ended.
+    OUTCOME_ATTACHMENT_ENDED = 12;
+    // The sandbox runs another start than activation_attempt_id names.
+    OUTCOME_WRONG_START = 13;
+    // fencing_token is lower than the worker's, or equal to it under another
+    // attachment_id.
+    OUTCOME_STALE_TOKEN = 14;
+    // A layer the request names is missing or does not match.
+    OUTCOME_LAYER_MISSING_OR_MISMATCH = 15;
+    // The worker's record of this volume is in an older form that keeps a
+    // command counter; the call refuses it and never reads it as empty.
+    OUTCOME_OLD_RECORD = 16;
+    // first_file disagrees with the request: it is not set and no layer is
+    // named, or it is set with layers or with a filesystem_uuid. Nothing is made
+    // or changed.
+    OUTCOME_FIRST_FILE_MISMATCH = 17;
+    // A mount failed and it, or another mount of this call, could not be
+    // undone. The attachment and the slot stay held. Never a proof that the
+    // volume is unused.
+    OUTCOME_MOUNT_UNDO_FAILED = 18;
+    // The attachment already has a mount with this mount_id or this path.
+    // Nothing is changed.
+    OUTCOME_MOUNT_CONFLICT = 19;
+    // Every mount of the attachment would be read-only. Nothing is changed.
+    OUTCOME_ALL_MOUNTS_READ_ONLY = 20;
+    // vm_run_id does not name the VM that runs. Nothing is done.
+    OUTCOME_WRONG_VM = 21;
   }
   Outcome outcome = 1;
   VolumeCleanupEvidence cleanup = 2;
@@ -192,8 +316,25 @@ message DetachVolumeRequest {
   string sandbox_id = 2;
   string volume_id = 3;
   // The operation_id of the AttachVolume call that put the volume into its
-  // slot. A detach that names an earlier attachment changes nothing.
+  // slot; a later call that added mounts does not change it.
+  // A detach that names an earlier attachment changes nothing.
   string attach_operation_id = 4;
+  // The attachment to end: the attachment_id of its AttachVolume call. A
+  // worker remembers an ended attachment by this ID, also when the detach
+  // arrives before the attach.
+  string attachment_id = 5;
+  // The mounts to remove, or all_mounts: exactly one of the two. Both and
+  // neither are refused. A mount_id the attachment does not hold counts as
+  // removed. The disk leaves the slot only when no mount remains. At most 32.
+  // The mounts that remain may all be read-only.
+  repeated string mount_ids = 6;
+  bool all_mounts = 7;
+  // The VM the caller means, as in AttachVolumeRequest. Required. If another VM
+  // runs, the request is refused with OUTCOME_WRONG_VM and nothing is done.
+  string vm_run_id = 8;
+  // The start of the sandbox this detach is for, as in AttachVolumeRequest.
+  // Required.
+  string activation_attempt_id = 9;
 }
 
 message DetachVolumeResponse {
@@ -210,6 +351,14 @@ message DetachVolumeResponse {
     OUTCOME_SANDBOX_NOT_RUNNING = 6;
     // No slot of the sandbox holds this volume under attach_operation_id.
     OUTCOME_ATTACHMENT_NOT_FOUND = 7;
+    // The worker's record of this volume is in an older form that keeps a
+    // command counter; the call refuses it and never reads it as empty.
+    OUTCOME_OLD_RECORD = 8;
+    // The named mounts are gone and the disk stays in its slot for the others.
+    // Never a proof that the volume is unused.
+    OUTCOME_MOUNTS_REMOVED = 9;
+    // vm_run_id does not name the VM that runs. Nothing is done.
+    OUTCOME_WRONG_VM = 10;
   }
   Outcome outcome = 1;
   VolumeCleanupEvidence cleanup = 2;

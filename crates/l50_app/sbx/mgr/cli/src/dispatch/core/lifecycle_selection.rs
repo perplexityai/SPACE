@@ -25,6 +25,8 @@ impl Mutation {
     ) -> MutationRequest {
         match self {
             Self::Stop { immediate_kill } => MutationRequest::Stop(StopRequest {
+                activation_attempt_id: None,
+                forced: false,
                 sandbox_id: id,
                 template_filter,
                 blocking,

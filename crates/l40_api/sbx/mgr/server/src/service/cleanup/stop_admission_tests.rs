@@ -402,6 +402,8 @@ async fn stop_refused_before_admission_is_marked_not_admitted() {
     let service = isolated_service(conn, scratch.path());
     service.shutdown_token.cancel();
     let mut request = Request::new(StopRequest {
+        activation_attempt_id: None,
+        forced: false,
         sandbox_id: sandbox_id.to_string(),
         template_filter: None,
         blocking: false,
@@ -442,6 +444,8 @@ async fn stop_rpc_admits_nothing_without_a_live_runtime() {
             let service = isolated_service(conn, scratch.path());
             let before = snapshot(&service.db_conn().unwrap());
             let mut request = Request::new(StopRequest {
+                activation_attempt_id: None,
+                forced: false,
                 sandbox_id: sandbox_id.to_string(),
                 template_filter: None,
                 blocking,

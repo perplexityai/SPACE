@@ -8,22 +8,26 @@
 //! limit itself. The bearer token is read inside the limit too: a call whose
 //! token is not read in time is not sent. No answer inside the limit is an
 //! unknown outcome.
+use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use pplx_space_bearer_token::{SpaceBearerToken, space_bearer_metadata};
 use pplx_space_guest_process::{normalize_volume_mount_subpath, validate_volume_mount_paths};
+use pplx_space_node_mgr_client::proto::VolumeLayer;
 use tokio::sync::Semaphore;
 use tonic::metadata::{Ascii, MetadataValue};
 
 use crate::connected::RuntimeClient;
 use crate::proto::{
-    AttachVolumeRequest, AttachVolumeResponse, DetachVolumeRequest, DetachVolumeResponse,
-    VolumeAccess, VolumeCleanupEvidence, attach_volume_response::Outcome as AttachOutcome,
+    AttachMount, AttachVolumeRequest, AttachVolumeResponse, DetachVolumeRequest,
+    DetachVolumeResponse, VolumeAccess, VolumeCleanupEvidence,
+    attach_volume_response::Outcome as AttachOutcome,
     detach_volume_response::Outcome as DetachOutcome,
 };
 
-/// Why a volume request is not sent. It names the field, or says that the
-/// time limit is zero, and never carries the text of a guest path.
+/// Why a volume request is not sent. It names the field, says what is wrong
+/// with the layers, or says that the time limit is zero, and never carries the
+/// text of a guest path.
 #[derive(Debug, Clone, Copy, Eq, PartialEq, thiserror::Error)]
 pub enum VolumeRequestError {
     #[error("missing {0}")]
@@ -36,6 +40,26 @@ pub enum VolumeRequestError {
     InvalidSubpath,
     #[error("{0} is not a UUID in lower case with hyphens")]
     NotAUuid(&'static str),
+    #[error("fencing_token is 0 or above the largest signed 64-bit value")]
+    InvalidFencingToken,
+    #[error("size_limit_mib is not from 1 to 524288")]
+    InvalidSizeLimit,
+    #[error("no layer is named and first_file is not set")]
+    NoLayerWithoutFirstFile,
+    #[error("first_file is set and layers are named")]
+    LayersWithFirstFile,
+    #[error("first_file is set and filesystem_uuid is not empty")]
+    FilesystemUuidWithFirstFile,
+    #[error("no mount is named")]
+    NoMounts,
+    #[error("more than 32 mounts are named")]
+    TooManyMounts,
+    #[error("{0} is named twice")]
+    Duplicate(&'static str),
+    #[error("give mount_ids or all_mounts, exactly one of the two")]
+    MountSelection,
+    #[error("layers: {0}")]
+    Layers(&'static str),
     #[error("the time limit is zero")]
     ZeroTimeLimit,
 }
@@ -43,6 +67,15 @@ pub enum VolumeRequestError {
 /// The longest time limit of a volume call. A longer one is cut to this: the
 /// deadline header of a call cannot carry every duration.
 const MAX_CALL_TIME: Duration = Duration::from_secs(60 * 60);
+
+/// The most layers an attach request may name.
+const MAX_VOLUME_LAYERS: usize = 255;
+
+/// The most mounts one attach or detach request may name.
+const MAX_MOUNTS: usize = 32;
+
+/// The largest size an attach request may give for a new file.
+const MAX_SIZE_LIMIT_MIB: u64 = 524_288;
 
 /// The reason a failed attach leaves on its volume. [`Self::as_str`] is stable.
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -73,7 +106,9 @@ fn present(value: &str, field: &'static str) -> Result<(), VolumeRequestError> {
 // volume or file system never compare unequal.
 fn lower_hyphenated_uuid(value: &str, field: &'static str) -> Result<(), VolumeRequestError> {
     present(value, field)?;
+    // The nil UUID names nothing.
     let well_formed = value.len() == 36
+        && value != "00000000-0000-0000-0000-000000000000"
         && value.bytes().enumerate().all(|(index, byte)| match index {
             8 | 13 | 18 | 23 => byte == b'-',
             _ => matches!(byte, b'0'..=b'9' | b'a'..=b'f'),
@@ -85,38 +120,124 @@ fn lower_hyphenated_uuid(value: &str, field: &'static str) -> Result<(), VolumeR
     }
 }
 
+fn check_layers(layers: &[VolumeLayer]) -> Result<(), VolumeRequestError> {
+    use VolumeRequestError::Layers;
+
+    if layers.len() > MAX_VOLUME_LAYERS {
+        return Err(Layers("more than 255 layers"));
+    }
+    let mut named = HashSet::with_capacity(layers.len());
+    let mut below = "";
+    let mut below_in_s3 = true;
+    for layer in layers {
+        lower_hyphenated_uuid(&layer.layer_id, "layer_id")?;
+        lower_hyphenated_uuid(&layer.origin_volume_id, "origin_volume_id")?;
+        if layer.parent_layer_id != below {
+            return Err(Layers(
+                "a layer's parent is not the layer before it, or the first has one",
+            ));
+        }
+        below = &layer.layer_id;
+        if layer.in_s3 && !below_in_s3 {
+            return Err(Layers("a layer is in S3 above one that is not"));
+        }
+        below_in_s3 = layer.in_s3;
+        lower_hyphenated_uuid(&layer.source_node_id, "source_node_id")?;
+        let digest = layer.content_sha256.as_bytes();
+        if digest.len() != 64
+            || !digest
+                .iter()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return Err(Layers("content_sha256 is not 64 lower-case hex digits"));
+        }
+        if layer.s3_bucket.is_empty() || layer.s3_key.is_empty() {
+            return Err(Layers("a layer has no bucket or key"));
+        }
+        if !named.insert(&layer.layer_id) {
+            return Err(Layers("a layer is named twice"));
+        }
+    }
+    Ok(())
+}
+
 fn proves_unused(cleanup: Option<VolumeCleanupEvidence>) -> bool {
     cleanup.is_some_and(|proof| proof.disconnected && proof.never_exposed_to_workload)
 }
 
-impl AttachVolumeRequest {
-    /// Checks what the worker would refuse as malformed: the IDs are present,
-    /// the volume and its file system are named by UUID, the access is READ
-    /// or WRITE, and the path and the subpath are already in the canonical
-    /// form the public API admits. Whether the slot exists is the worker's
-    /// answer, not a check here. Protected paths and paths that overlap are
-    /// still the caller's or the worker's to refuse.
-    pub fn validate(&self) -> Result<(), VolumeRequestError> {
-        present(&self.operation_id, "operation_id")?;
-        present(&self.sandbox_id, "sandbox_id")?;
-        lower_hyphenated_uuid(&self.volume_id, "volume_id")?;
-        lower_hyphenated_uuid(&self.filesystem_uuid, "filesystem_uuid")?;
-        if !matches!(self.access(), VolumeAccess::Read | VolumeAccess::Write) {
-            return Err(VolumeRequestError::UnsupportedAccess(self.access));
+fn check_mounts(mounts: &[AttachMount]) -> Result<(), VolumeRequestError> {
+    if mounts.is_empty() {
+        return Err(VolumeRequestError::NoMounts);
+    }
+    if mounts.len() > MAX_MOUNTS {
+        return Err(VolumeRequestError::TooManyMounts);
+    }
+    let mut ids = HashSet::new();
+    let mut paths = HashSet::new();
+    for mount in mounts {
+        lower_hyphenated_uuid(&mount.mount_id, "mount_id")?;
+        if !ids.insert(mount.mount_id.as_str()) {
+            return Err(VolumeRequestError::Duplicate("mount_id"));
         }
-        let canonical = validate_volume_mount_paths(&[&self.path], &[])
+        if !matches!(mount.access(), VolumeAccess::Read | VolumeAccess::Write) {
+            return Err(VolumeRequestError::UnsupportedAccess(mount.access));
+        }
+        let canonical = validate_volume_mount_paths(&[&mount.path], &[])
             .map_err(|_| VolumeRequestError::InvalidPath)?;
-        if canonical.first().map(|path| path.expose()) != Some(self.path.as_str()) {
+        if canonical.first().map(|path| path.expose()) != Some(mount.path.as_str()) {
             return Err(VolumeRequestError::InvalidPath);
         }
-        if let Some(subpath) = self.subpath.as_deref() {
+        if !paths.insert(mount.path.as_str()) {
+            return Err(VolumeRequestError::Duplicate("path"));
+        }
+        if let Some(subpath) = mount.subpath.as_deref() {
             let canonical = normalize_volume_mount_subpath(subpath)
                 .map_err(|_| VolumeRequestError::InvalidSubpath)?;
             if canonical.expose() != subpath {
                 return Err(VolumeRequestError::InvalidSubpath);
             }
         }
-        Ok(())
+    }
+    Ok(())
+}
+
+impl AttachVolumeRequest {
+    /// Checks what the worker would refuse as malformed: the IDs are present,
+    /// the volume and, when given, its file system are named by UUID, each mount is named
+    /// once with its path, its access is READ or WRITE, and its path and subpath
+    /// are already in the canonical form the public API admits. Whether the slot exists is the worker's
+    /// answer, not a check here. Protected paths and paths that overlap are
+    /// still the caller's or the worker's to refuse. The attachment and the
+    /// start are named by UUID, the fencing token and the size of a new file
+    /// are in range, and each layer is well formed, named once and the parent
+    /// of the next. Either layers are named, or `first_file` is set and no file
+    /// system is named.
+    pub fn validate(&self) -> Result<(), VolumeRequestError> {
+        present(&self.operation_id, "operation_id")?;
+        present(&self.sandbox_id, "sandbox_id")?;
+        lower_hyphenated_uuid(&self.volume_id, "volume_id")?;
+        if !self.filesystem_uuid.is_empty() {
+            lower_hyphenated_uuid(&self.filesystem_uuid, "filesystem_uuid")?;
+        }
+        check_mounts(&self.mounts)?;
+        lower_hyphenated_uuid(&self.attachment_id, "attachment_id")?;
+        if self.fencing_token == 0 || self.fencing_token > i64::MAX.unsigned_abs() {
+            return Err(VolumeRequestError::InvalidFencingToken);
+        }
+        lower_hyphenated_uuid(&self.activation_attempt_id, "activation_attempt_id")?;
+        lower_hyphenated_uuid(&self.vm_run_id, "vm_run_id")?;
+        if !(1..=MAX_SIZE_LIMIT_MIB).contains(&self.size_limit_mib) {
+            return Err(VolumeRequestError::InvalidSizeLimit);
+        }
+        check_layers(&self.layers)?;
+        match (self.first_file, self.layers.is_empty()) {
+            (false, true) => Err(VolumeRequestError::NoLayerWithoutFirstFile),
+            (true, false) => Err(VolumeRequestError::LayersWithFirstFile),
+            (true, true) if !self.filesystem_uuid.is_empty() => {
+                Err(VolumeRequestError::FilesystemUuidWithFirstFile)
+            }
+            _ => Ok(()),
+        }
     }
 }
 
@@ -125,17 +246,41 @@ impl DetachVolumeRequest {
         present(&self.operation_id, "operation_id")?;
         present(&self.sandbox_id, "sandbox_id")?;
         lower_hyphenated_uuid(&self.volume_id, "volume_id")?;
-        present(&self.attach_operation_id, "attach_operation_id")
+        present(&self.attach_operation_id, "attach_operation_id")?;
+        lower_hyphenated_uuid(&self.attachment_id, "attachment_id")?;
+        lower_hyphenated_uuid(&self.vm_run_id, "vm_run_id")?;
+        lower_hyphenated_uuid(&self.activation_attempt_id, "activation_attempt_id")?;
+        // An empty request never takes the disk out.
+        if self.all_mounts != self.mount_ids.is_empty() {
+            return Err(VolumeRequestError::MountSelection);
+        }
+        if self.mount_ids.len() > MAX_MOUNTS {
+            return Err(VolumeRequestError::TooManyMounts);
+        }
+        let mut ids = HashSet::new();
+        for mount_id in &self.mount_ids {
+            lower_hyphenated_uuid(mount_id, "mount_id")?;
+            if !ids.insert(mount_id) {
+                return Err(VolumeRequestError::Duplicate("mount_id"));
+            }
+        }
+        Ok(())
     }
 }
 
 impl AttachVolumeResponse {
     /// The reason to record on the volume. `None` with an outcome other than
-    /// ATTACHED is a refusal: the worker took no step for this request.
+    /// ATTACHED is a refusal of this request, and no proof that the worker never
+    /// took a step for it: a repeat of an attach whose answer was lost can read
+    /// ATTACHMENT_ENDED, WRONG_START, STALE_TOKEN or WRONG_VM. On a later call
+    /// that adds mounts, a reason is about the new path and is not to be
+    /// recorded on the volume.
     pub fn failure_reason(&self) -> Option<AttachFailureReason> {
         match self.outcome() {
             AttachOutcome::DeviceAttachFailed => Some(AttachFailureReason::DeviceAttachFailed),
-            AttachOutcome::MountFailed => Some(AttachFailureReason::MountFailed),
+            AttachOutcome::MountFailed | AttachOutcome::MountUndoFailed => {
+                Some(AttachFailureReason::MountFailed)
+            }
             AttachOutcome::AttachOutcomeUnknown | AttachOutcome::Unspecified => {
                 Some(AttachFailureReason::AttachOutcomeUnknown)
             }
@@ -146,14 +291,25 @@ impl AttachVolumeResponse {
             | AttachOutcome::SlotTaken
             | AttachOutcome::VolumeAlreadyAttached
             | AttachOutcome::ReadOnly
-            | AttachOutcome::PathNotEmpty => None,
+            | AttachOutcome::PathNotEmpty
+            | AttachOutcome::AttachmentEnded
+            | AttachOutcome::WrongStart
+            | AttachOutcome::StaleToken
+            | AttachOutcome::LayerMissingOrMismatch
+            | AttachOutcome::OldRecord
+            | AttachOutcome::FirstFileMismatch
+            | AttachOutcome::MountConflict
+            | AttachOutcome::AllMountsReadOnly
+            | AttachOutcome::WrongVm => None,
         }
     }
 
     /// True only when the attach did not succeed and the worker proves both
     /// that the disk is in no slot and that the workload never reached it.
     /// A volume that another attachment holds and an unknown outcome are
-    /// never proof, whatever evidence comes along. A worker that predates
+    /// never proof, whatever evidence comes along; nor are an ended
+    /// attachment, another start or VM, a stale token, a bad layer, an old record, a
+    /// `first_file` or mount conflict, or a mount that could not be undone. A worker that predates
     /// the call sends no evidence, so its refusal is no proof either.
     ///
     /// The answer tells of this operation at the time of the answer. It is
@@ -346,6 +502,63 @@ impl RuntimeClient {
         });
         Ok(detach_reply(sent.await?))
     }
+}
+
+macro_rules! node_volume_calls_sent_once {
+    ($($once:ident => $method:ident, $request:ty, $response:ty;)*) => {
+        impl RuntimeClient {
+            $(
+                /// Sends the request once, with `time_left` as the deadline
+                /// of the call, and never again. An error status, or none in
+                /// time, leaves the result not known. The outer error means
+                /// that nothing was sent.
+                pub async fn $once(
+                    &mut self,
+                    request: $request,
+                    time_left: Duration,
+                ) -> Result<Result<tonic::Response<$response>, tonic::Status>, VolumeRequestError> {
+                    let (mut worker, kind) = self.worker_without_token();
+                    send_once(&mut worker, kind, request, time_left, |worker, call| {
+                        worker.$method(call)
+                    })
+                    .await
+                }
+            )*
+        }
+    };
+}
+
+node_volume_calls_sent_once! {
+    settle_volume_attachments_once => settle_volume_attachments,
+        pplx_space_node_mgr_client::proto::SettleVolumeAttachmentsRequest,
+        pplx_space_node_mgr_client::proto::SettleVolumeAttachmentsResponse;
+    list_held_volume_files_once => list_held_volume_files,
+        pplx_space_node_mgr_client::proto::ListHeldVolumeFilesRequest,
+        pplx_space_node_mgr_client::proto::ListHeldVolumeFilesResponse;
+    attach_running_sandbox_volume_once => attach_running_sandbox_volume,
+        pplx_space_sbx_mgr_client::proto::AttachSandboxVolumeRequest,
+        pplx_space_sbx_mgr_client::proto::AttachSandboxVolumeResponse;
+    release_volume_once => release_volume,
+        pplx_space_node_mgr_client::proto::ReleaseVolumeRequest,
+        pplx_space_node_mgr_client::proto::ReleaseVolumeResponse;
+    test_sandbox_save_once => test_sandbox_save,
+        pplx_space_node_mgr_client::proto::TestSandboxSaveRequest,
+        pplx_space_node_mgr_client::proto::TestSandboxSaveResponse;
+    seal_sandbox_volumes_once => seal_sandbox_volumes,
+        pplx_space_node_mgr_client::proto::SealSandboxVolumesRequest,
+        pplx_space_node_mgr_client::proto::SealSandboxVolumesResponse;
+    sync_sandbox_devices_once => sync_sandbox_devices,
+        pplx_space_node_mgr_client::proto::SyncSandboxDevicesRequest,
+        pplx_space_node_mgr_client::proto::SyncSandboxDevicesResponse;
+    get_sandbox_save_rows_once => get_sandbox_save_rows,
+        pplx_space_node_mgr_client::proto::GetSandboxSaveRowsRequest,
+        pplx_space_node_mgr_client::proto::GetSandboxSaveRowsResponse;
+    record_volume_saved_once => record_volume_saved,
+        pplx_space_node_mgr_client::proto::RecordVolumeSavedRequest,
+        pplx_space_node_mgr_client::proto::RecordVolumeSavedResponse;
+    record_volume_save_refused_once => record_volume_save_refused,
+        pplx_space_node_mgr_client::proto::RecordVolumeSaveRefusedRequest,
+        pplx_space_node_mgr_client::proto::RecordVolumeSaveRefusedResponse;
 }
 
 #[cfg(test)]
