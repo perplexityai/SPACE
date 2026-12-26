@@ -10,8 +10,12 @@ use super::*;
 struct NoMounts;
 
 impl Mounts for NoMounts {
-    fn check(&self, _: &VolumeMountCheck) -> Result<(), VolumeError> {
-        Ok(())
+    fn check(
+        &self,
+        _: &VolumeMountCheck,
+        first: &mut dyn FnMut() -> Result<(), Refusal>,
+    ) -> Result<(), Refusal> {
+        first()
     }
 
     fn mount(&self, _: &VolumeMount, _: &dyn SlotHost) -> Result<(), MountError> {
@@ -160,4 +164,55 @@ fn a_lookup_with_no_owner_is_one_of_two_stable_reasons() {
         ))),
         Some(VolumeFailure::MountFailed)
     );
+}
+
+/// The runtime gets to the question only after the time of the call has
+/// passed. The question has no more time for that.
+#[test]
+fn a_volume_question_polled_late_ends_at_the_time_of_its_call() {
+    let left = Duration::from_secs(1);
+    let folder = tempfile::tempdir().expect("a folder");
+    let path = folder.path().join("host.sock");
+    // Takes the connection and answers nothing.
+    let _listener = std::os::unix::net::UnixListener::bind(&path).expect("a silent host");
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .expect("a runtime");
+    let entered = runtime.enter();
+    let service = SpacedGuestService::with_config(
+        tokio_util::sync::CancellationToken::new(),
+        crate::SpacedGuestServiceConfig {
+            host_connector_type: crate::HostConnectorType::Uds(path),
+            ..Default::default()
+        },
+    )
+    .expect("guest service");
+    let started = tokio::time::Instant::now();
+    drop(entered);
+    let before = runtime.metrics().num_alive_tasks();
+    let host = BridgeSlotHost {
+        service,
+        runtime: runtime.handle().clone(),
+    };
+    let (told, answer) = tokio::sync::oneshot::channel();
+    let asking = std::thread::spawn(move || {
+        let runtime = host.runtime.clone();
+        let _entered = runtime.enter();
+        let _ = told.send(host.slot(0, Some(left)).is_err());
+    });
+    // The question is handed to the runtime, which does not run yet.
+    while runtime.metrics().num_alive_tasks() == before {
+        std::thread::yield_now();
+    }
+
+    let ended = runtime.block_on(async {
+        tokio::time::advance(left).await;
+        assert!(answer.await.expect("an end"), "no host answered");
+        started.elapsed()
+    });
+
+    assert!(ended < left + left / 2, "ended after {ended:?}");
+    asking.join().expect("the asking thread");
 }

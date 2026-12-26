@@ -1365,7 +1365,11 @@ impl VolumeSystem for GuestWithATableFile {
 struct HoldsTheVolume;
 
 impl SlotHost for HoldsTheVolume {
-    fn slot(&self, _slot: u32) -> Result<Option<SlotContent>, NoAnswer> {
+    fn slot(
+        &self,
+        _slot: u32,
+        _: Option<std::time::Duration>,
+    ) -> Result<Option<SlotContent>, NoAnswer> {
         Ok(Some(SlotContent {
             volume_id: "volume-a".to_owned(),
             counter: 1,
@@ -1395,6 +1399,7 @@ fn an_unmount_reads_past_a_path_of_another_device_that_is_not_text_and_leaves_it
         slot: 0,
         volume_id: "volume-a".to_owned(),
         counter: 1,
+        time_left: None,
     })
     .unwrap();
 

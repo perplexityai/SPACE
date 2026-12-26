@@ -31,11 +31,12 @@ impl FailedGeneration {
 
     /// Invalidates a failed attempt without clearing a replacement channel.
     pub async fn invalidate<T: Clone>(&self, client: &LazyClient<T>) {
-        let generation = self
+        // The record stays: a caller that is cut while it waits for the
+        // channel invalidates again.
+        let generation = *self
             .0
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take();
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(generation) = generation {
             client.clear_if_generation(generation).await;
         }

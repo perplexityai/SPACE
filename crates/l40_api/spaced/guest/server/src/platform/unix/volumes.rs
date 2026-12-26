@@ -82,14 +82,24 @@ impl std::fmt::Debug for GuestVolumes {
 }
 
 trait Mounts: Send + Sync {
-    fn check(&self, request: &VolumeMountCheck) -> Result<(), VolumeError>;
+    /// `first` is run when the check has its turn, before it reads the
+    /// guest.
+    fn check(
+        &self,
+        request: &VolumeMountCheck,
+        first: &mut dyn FnMut() -> Result<(), Refusal>,
+    ) -> Result<(), Refusal>;
     fn mount(&self, request: &VolumeMount, host: &dyn SlotHost) -> Result<(), MountError>;
     fn unmount(&self, request: &VolumeUnmount, host: &dyn SlotHost) -> Result<(), VolumeError>;
 }
 
 impl<S: VolumeSystem> Mounts for Volumes<S> {
-    fn check(&self, request: &VolumeMountCheck) -> Result<(), VolumeError> {
-        Volumes::check(self, request)
+    fn check(
+        &self,
+        request: &VolumeMountCheck,
+        first: &mut dyn FnMut() -> Result<(), Refusal>,
+    ) -> Result<(), Refusal> {
+        Volumes::check_at_turn(self, request, first)
     }
 
     fn mount(&self, request: &VolumeMount, host: &dyn SlotHost) -> Result<(), MountError> {
@@ -111,12 +121,21 @@ struct BridgeSlotHost {
 impl SlotHost for BridgeSlotHost {
     /// Every failure of the call is "no answer": a host that is away, one
     /// that does not know the question, and one that is too slow.
-    fn slot(&self, slot: u32) -> Result<Option<SlotContent>, NoAnswer> {
+    fn slot(
+        &self,
+        slot: u32,
+        left: Option<std::time::Duration>,
+    ) -> Result<Option<SlotContent>, NoAnswer> {
         // The call runs on the runtime, and this thread only waits for it.
         let service = self.service.clone();
+        // Set here, so that a question that starts late has no more time.
+        let until = left.and_then(|left| tokio::time::Instant::now().checked_add(left));
+        // The bridge has its own limit; the shorter of the two ends the
+        // question. One that is dropped gives back its place among the
+        // calls to the host.
         let asked = self
             .runtime
-            .spawn(async move { service.host_volume_slot(slot).await });
+            .spawn(async move { service.host_volume_slot(slot, until).await });
         let answer = self
             .runtime
             .block_on(asked)
@@ -275,11 +294,20 @@ impl BridgeGuestVolumes for SpacedGuestService {
         let call = volumes.admit()?;
         let execution = self.inner.execution.clone();
         // A guest that cannot name the owner cannot take a new volume, so
-        // that is asked first and the path is not read.
+        // that is asked before the path is read, with no lock held: a lookup
+        // that stalls stops no other volume call.
         let owner = run(call, admission, VolumeFailure::MountFailed, move |mounts| {
-            let owner = default_owner(execution.default_operation_owner())?;
-            mounts.check(&check)?;
-            Ok::<_, Refusal>(owner)
+            let mut owner = None;
+            mounts.check(&check, &mut || {
+                owner = Some(default_owner(execution.default_operation_owner())?);
+                Ok(())
+            })?;
+            owner.ok_or_else(|| {
+                Refusal::new(
+                    VolumeFailure::MountFailed,
+                    "the default user of the guest was not looked up",
+                )
+            })
         })
         .await?;
         Ok(Response::new(CheckVolumeMountResponse {

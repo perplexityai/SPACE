@@ -711,17 +711,20 @@ impl SpacedGuestService {
         F: Fn(BridgeHostClient<tonic::transport::Channel>) -> Fut + Clone,
         Fut: std::future::Future<Output = Result<Response<T>, Status>>,
     {
-        self.call_bridge_host_service(command, BridgeHostClient::new, call)
+        self.call_bridge_host_service(command, BridgeHostClient::new, call, None)
             .await
     }
 
     /// Calls one service of the bridge host. Every service shares the one
-    /// connection; `client` makes the service's client over it.
+    /// connection; `client` makes the service's client over it. A call that
+    /// is cut at the end of `left`, the time its caller has, drops the
+    /// connection it was on: that may be what did not answer.
     async fn call_bridge_host_service<C, T, F, Fut>(
         &self,
         command: &'static str,
         client: fn(tonic::transport::Channel) -> C,
         call: F,
+        until: Option<tokio::time::Instant>,
     ) -> Result<Response<T>, Status>
     where
         F: Fn(C) -> Fut + Clone,
@@ -738,7 +741,7 @@ impl SpacedGuestService {
                 ))
             })?;
         let failed_generation = FailedGeneration::default();
-        pplx_space_spaced_client::retry_status_with_context_and_retry_hook(
+        let answer = pplx_space_spaced_client::retry_status_with_context_and_retry_hook(
             "spaced bridge host",
             command,
             self.inner.bridge_retry_policy,
@@ -766,8 +769,22 @@ impl SpacedGuestService {
                     .invalidate(&self.inner.bridge_host_channel)
                     .await;
             },
-        )
-        .await
+        );
+        let Some(until) = until else {
+            return answer.await;
+        };
+        // A call that runs out of time cannot tell a channel that hangs from
+        // one that is slow. It drops the channel at the cost of one
+        // reconnect, and the generation keeps a newer one.
+        match tokio::time::timeout_at(until, answer).await {
+            Ok(answer) => answer,
+            Err(late) => {
+                failed_generation
+                    .invalidate(&self.inner.bridge_host_channel)
+                    .await;
+                Err(Status::deadline_exceeded(late.to_string()))
+            }
+        }
     }
 
     async fn call_bridge_host<T, F, Fut>(&self, command: &'static str, call: F) -> Result<T, Status>
@@ -781,11 +798,16 @@ impl SpacedGuestService {
     }
 
     /// Asks the host what it holds in a disk slot of this sandbox.
-    async fn host_volume_slot(&self, slot: u32) -> Result<GetVolumeSlotResponse, Status> {
+    async fn host_volume_slot(
+        &self,
+        slot: u32,
+        until: Option<tokio::time::Instant>,
+    ) -> Result<GetVolumeSlotResponse, Status> {
         self.call_bridge_host_service(
             "bridge_host_get_volume_slot",
             BridgeHostVolumeSlotsClient::new,
             |mut client| async move { client.get(GetVolumeSlotRequest { slot }).await },
+            until,
         )
         .await
         .map(Response::into_inner)
