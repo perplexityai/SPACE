@@ -84,19 +84,20 @@ pub enum Error {
 pub enum Detach {
     /// A job is left. Keep serving the volume and ask again.
     NotYet,
-    /// No job is left to drive, and this process knows of no row of the volume
+    /// No job is left to drive, and this driver knows of no row of the volume
     /// that may be left. The serving may end.
     Done,
     /// No job is left to drive, but the control plane refused to clear a row
     /// of this volume, in this serving or an earlier one of this process, so
     /// that row may be left. The serving may end, and as a rule asking again
-    /// gives the same answer. Do not take the row as removed: note the volume and have the
-    /// row removed by other means.
+    /// gives the same answer. Do not take the row as removed: note the volume
+    /// and have the row removed by other means.
     DoneClearRefused,
     /// No job is left to drive, but a register was sent for a row of this
-    /// volume, and this process heard neither that the row was cleared nor
-    /// that the record took its layer, as after a move. The serving may end. Do not take the row as removed: note the volume and have the
-    /// row checked by other means.
+    /// volume, and this driver heard neither that the row was cleared nor
+    /// that the record took its layer, as after a move. The serving may end.
+    /// Do not take the row as removed: note the volume and have the row
+    /// checked by other means.
     DoneClearUnknown,
 }
 
@@ -104,13 +105,15 @@ pub enum Detach {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Row {
     /// A register or a clear was sent and the row is not known to be gone.
-    Open,
+    /// With `once`, one register is all that was ever sent for it.
+    Open { once: bool },
     /// The control plane refused to clear it.
     Refused,
 }
 
 /// The rows that may be left, by volume and then by merged layer. It outlives
-/// servings, moves and a volume that leaves the list.
+/// servings, moves and a volume that leaves the list. It is of one driver, so
+/// a process runs one driver.
 #[derive(Default)]
 struct Rows(Mutex<HashMap<Uuid, HashMap<Uuid, Row>>>);
 
@@ -119,11 +122,26 @@ impl Rows {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// A call of the row is about to be sent.
-    fn sent(&self, volume: Uuid, merged: Uuid) {
+    /// A call of the row is about to be sent. `register` says which.
+    fn sent(&self, volume: Uuid, merged: Uuid, register: bool) {
         let mut rows = self.lock();
         let of_volume = rows.entry(volume).or_default();
-        of_volume.entry(merged).or_insert(Row::Open);
+        of_volume
+            .entry(merged)
+            .and_modify(|row| {
+                if *row == (Row::Open { once: true }) {
+                    *row = Row::Open { once: false };
+                }
+            })
+            .or_insert(Row::Open { once: register });
+    }
+
+    /// A job that was taken up says that a register was sent for its row, by
+    /// a driver that may have heard no answer.
+    fn found(&self, volume: Uuid, merged: Uuid) {
+        let mut rows = self.lock();
+        let of_volume = rows.entry(volume).or_default();
+        of_volume.entry(merged).or_insert(Row::Open { once: false });
     }
 
     fn refused(&self, volume: Uuid, merged: Uuid) {
@@ -136,10 +154,10 @@ impl Rows {
         self.take(volume, merged, |_| true);
     }
 
-    /// The control plane refused the register, so it made no row. That says
-    /// nothing of a refused clear.
+    /// The control plane refused a register. If it was the only one, there is
+    /// no row. An earlier one with no answer may still have made it.
     fn not_made(&self, volume: Uuid, merged: Uuid) {
-        self.take(volume, merged, |row| row == Row::Open);
+        self.take(volume, merged, |row| row == Row::Open { once: true });
     }
 
     /// A row whose layer the record holds was taken.
@@ -221,6 +239,7 @@ enum Blocked {
     HeldBack,
     Gate,
     Offer,
+    Held,
 }
 
 struct Flight {
@@ -418,6 +437,7 @@ impl<H: Send + Sync, R: Send + Sync, U: Uploader> Uploader for Watched<H, R, U> 
         let outcome = self.uploader.upload(request).await;
         match &outcome {
             UploadOutcome::Differs { .. } => self.saw(Reason::Mismatch),
+            UploadOutcome::Refused { .. } => self.saw(Reason::UploadRefused),
             UploadOutcome::Unreachable { .. } => self.saw(Reason::Store),
             UploadOutcome::Stored { .. } => {}
         }
@@ -773,6 +793,7 @@ where
                 _ if late => Reason::OldAct,
                 Blocked::NoRun if layers >= self.config.pick.size_rule_off_from => Reason::Points,
                 Blocked::Unproven => Reason::NoDigest,
+                Blocked::Held => Reason::UploadRefused,
                 blocked => volume.alarm.known().unwrap_or(match blocked {
                     Blocked::Offer => Reason::Store,
                     Blocked::Gate => Reason::Helper,
@@ -798,6 +819,13 @@ where
         );
         match taken {
             Ok((merge, found, _)) => {
+                // Noted before any call: a detach may come first, and after a
+                // move none follows.
+                if let Some(merged) = merge.row_may_be()
+                    && served.list.iter().all(|layer| layer.id != merged)
+                {
+                    self.rows.found(id, merged);
+                }
                 if matches!(found, TakeUp::Adopted(_)) {
                     volume.alarm.merged();
                 }
@@ -843,6 +871,7 @@ where
             Ok(Decision::Unproven { .. }) => (Blocked::Unproven, None),
             Ok(Decision::HeldBack) => (Blocked::HeldBack, None),
             Ok(Decision::Ready) => (Blocked::Offer, None),
+            Ok(Decision::Held) => (Blocked::Held, None),
             Ok(Decision::Moved) => (Blocked::No, None),
             // An offer given back had landed, as a take-up can find.
             Ok(Decision::Adopted(_)) => {
@@ -872,8 +901,8 @@ where
         // Noted here, under the lock of the volumes, and not by the task of
         // the act: a detach must not miss a call that is about to go out.
         match act.kind() {
-            ActKind::Register(call) => self.rows.sent(id, call.merged),
-            ActKind::Clear(call) => self.rows.sent(id, call.merged),
+            ActKind::Register(call) => self.rows.sent(id, call.merged, true),
+            ActKind::Clear(call) => self.rows.sent(id, call.merged, false),
             ActKind::Build(_) | ActKind::Upload(_) => {}
         }
         let ports = Watched {
@@ -1014,6 +1043,11 @@ where
                 } else {
                     FIRST_WAIT
                 }
+            }
+            Ok((Committed::Held { reason: why }, _)) => {
+                tracing::error!(volume = %id, why, "the store refused a merged file; the job is held");
+                volume.alarm.failed(reason);
+                Duration::ZERO
             }
             Ok((Committed::Dropped { reason: why }, _)) => {
                 tracing::warn!(volume = %id, act = ?kind, why, "a merge job was dropped");

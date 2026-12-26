@@ -155,6 +155,12 @@ pub enum UploadOutcome {
     Differs {
         reason: String,
     },
+    /// The store will not take the file, and asking again gives the same. The
+    /// job is held: its file and its row stay, no step runs and nothing is
+    /// offered, until the job is dropped.
+    Refused {
+        reason: String,
+    },
     /// The store could not be reached. The step is tried again.
     Unreachable {
         reason: String,

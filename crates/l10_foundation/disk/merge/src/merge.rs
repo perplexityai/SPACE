@@ -97,7 +97,8 @@ pub struct Offer {
 /// What a caller that waits for a merged layer needs to know.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Status {
-    /// No job, or a dropped one, or the volume moved: no layer will come.
+    /// No job, a dropped or a held one, or the volume moved: no layer will
+    /// come.
     NoJob,
     Working(Step),
     /// The merged layer is stored: [`VolumeMerge::ready_merge`] gives it.
@@ -133,6 +134,9 @@ pub enum Decision {
     InFlight,
     /// The merged layer is stored and waits for a seal.
     Ready,
+    /// The store refused the merged file for good. Nothing runs until the job
+    /// is dropped, by the caller or because the list loses its run.
+    Held,
     /// This call ended a dropped job. The next one may plan a new job.
     Dropped,
     /// The list names the merged layer of a job that offered it: an offer
@@ -142,7 +146,7 @@ pub enum Decision {
 
 fn status_of(job: Option<&Job>) -> Status {
     match job.map(Job::stage) {
-        None | Some(Stage::Dropping) => Status::NoJob,
+        None | Some(Stage::Held | Stage::Dropping) => Status::NoJob,
         Some(Stage::Planned) => Status::Working(Step::Planned),
         Some(Stage::Built) => Status::Working(Step::Built),
         Some(Stage::Registered) => Status::Working(Step::Registered),
@@ -159,6 +163,8 @@ pub enum Committed {
     Retry { tries: u32, reason: String },
     /// The job is dropped, for this reason. It may still need a clear.
     Dropped { reason: String },
+    /// The store refused the merged file, for this reason: the job is held.
+    Held { reason: String },
     /// The result was thrown away: its job was dropped meanwhile, it is of
     /// an act of another object (an older one of this directory, or another
     /// volume's), or it does not fit the stage of the job. When this ends a
@@ -490,6 +496,15 @@ impl VolumeMerge {
         self.status.subscribe()
     }
 
+    /// The merged layer of the job, if a register was sent for it, so that
+    /// the control plane may hold a row of it.
+    pub fn row_may_be(&self) -> Option<Uuid> {
+        self.job
+            .as_ref()
+            .filter(|job| job.register_asked)
+            .map(|job| job.merged)
+    }
+
     /// The layers whose local files a sweep must keep: the run and the merged
     /// layer, while a job is alive. A dropped job pins nothing, also while its
     /// build still runs; that build then fails or its result is thrown away.
@@ -563,7 +578,11 @@ impl VolumeMerge {
         };
         if matches!(
             job.state,
-            State::Planned | State::Built { .. } | State::Registered { .. } | State::Stored { .. }
+            State::Planned
+                | State::Built { .. }
+                | State::Registered { .. }
+                | State::Stored { .. }
+                | State::Held { .. }
         ) {
             if holds(list, job.merged) {
                 // Only a stored job can have offered it. The file is a layer
@@ -646,6 +665,7 @@ impl VolumeMerge {
                 ActKind::Upload(request)
             }
             State::Stored { .. } | State::Offered { .. } => return Ok(Decision::Ready),
+            State::Held { .. } => return Ok(Decision::Held),
             State::Dropping if job.register_asked => ActKind::Clear(self.clear_call(&job, fence)),
             State::Dropping => {
                 self.settle()?;
@@ -755,6 +775,12 @@ impl VolumeMerge {
             (State::Registered { .. }, Outcome::Upload(UploadOutcome::Differs { reason })) => {
                 self.drop_job()?;
                 return Ok(Committed::Dropped { reason });
+            }
+            (State::Registered { built }, Outcome::Upload(UploadOutcome::Refused { reason })) => {
+                job.state = State::Held { built };
+                job.tries = 0;
+                self.store(job)?;
+                return Ok(Committed::Held { reason });
             }
             (State::Registered { built }, Outcome::Upload(UploadOutcome::Stored { key }))
                 if is_key(&key) =>

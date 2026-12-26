@@ -16,7 +16,7 @@ pub const JOB_FILE: &str = "merge-job.json";
 pub(crate) const JOB_TEMPORARY_FILE: &str = "merge-job.json.tmp";
 /// The version of the job file's format. Every change of the format raises it,
 /// so that another build says that it does not know the version.
-pub(crate) const VERSION: u64 = 3;
+pub(crate) const VERSION: u64 = 4;
 
 /// The name of a merged layer's file in the volume's directory.
 pub fn merged_file_name(merged: Uuid) -> String {
@@ -37,6 +37,8 @@ pub enum Stage {
     Registered,
     Stored,
     Offered,
+    /// The store refused the merged file for good.
+    Held,
     Dropping,
 }
 
@@ -55,6 +57,7 @@ pub(crate) enum State {
     Registered { built: Built },
     Stored { built: Built, key: String },
     Offered { built: Built, key: String },
+    Held { built: Built },
     Dropping,
 }
 
@@ -103,6 +106,7 @@ impl Job {
             State::Registered { .. } => Stage::Registered,
             State::Stored { .. } => Stage::Stored,
             State::Offered { .. } => Stage::Offered,
+            State::Held { .. } => Stage::Held,
             State::Dropping => Stage::Dropping,
         }
     }
@@ -160,7 +164,8 @@ pub(crate) fn read(directory: &Path) -> Result<Option<Job>, Error> {
     if let State::Built { built }
     | State::Registered { built }
     | State::Stored { built, .. }
-    | State::Offered { built, .. } = &job.state
+    | State::Offered { built, .. }
+    | State::Held { built } = &job.state
         && !is_digest(&built.digest)
     {
         return Err(Error::BrokenJob {
@@ -169,7 +174,10 @@ pub(crate) fn read(directory: &Path) -> Result<Option<Job>, Error> {
     }
     if matches!(
         job.state,
-        State::Registered { .. } | State::Stored { .. } | State::Offered { .. }
+        State::Registered { .. }
+            | State::Stored { .. }
+            | State::Offered { .. }
+            | State::Held { .. }
     ) && job.list_version.is_none()
     {
         return Err(Error::BrokenJob {
