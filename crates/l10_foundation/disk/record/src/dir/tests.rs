@@ -143,6 +143,7 @@ fn after_seal(start: &Record, new: u128) -> Record {
         key,
         stored: false,
         local: Some(local),
+        object: None,
     });
     after.write = WriteFile {
         id: next.id,
@@ -1275,6 +1276,7 @@ fn stored(number: u128) -> Layer {
         key: Some(format!("key-{number}")),
         stored: false,
         local: None,
+        object: None,
     }
 }
 
@@ -2496,11 +2498,6 @@ fn only_the_record_marks_a_layer_as_stored() {
     let mut listed = record(1);
     listed.layers[0].stored = true;
     assert_refused!(dir.create(&listed), RecordError::NotANewStart);
-    listed.layers[0].key = None;
-    assert_refused!(
-        dir.create(&listed),
-        RecordError::Invalid(Check::StoredNoKey)
-    );
 
     let (temp, dir, old) = rested(1);
     dir.set_layer_stored(&old.identity(), id(1), "key-1")

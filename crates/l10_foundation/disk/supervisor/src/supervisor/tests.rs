@@ -439,6 +439,7 @@ fn layer(number: u128, key: Option<&str>) -> Layer {
         size: 1,
         key: key.map(str::to_owned),
         stored: false,
+        object: None,
         local: key.is_none().then_some(LocalFile { file, digest }),
     }
 }

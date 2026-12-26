@@ -615,6 +615,7 @@ async fn a_replace_after_a_failed_flush_takes_no_layer_from_that_write_file() {
         size: 1,
         key: None,
         stored: false,
+        object: None,
         local: Some(LocalFile {
             file: "layer-77".to_owned(),
             digest: None,
@@ -701,6 +702,7 @@ async fn run(verb: Verb, step: Step, stopped: bool) -> String {
             size: 5,
             key: Some("key-1".to_owned()),
             stored: false,
+            object: None,
             local: None,
         }];
     }
