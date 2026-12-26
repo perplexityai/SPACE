@@ -1896,3 +1896,33 @@ fn every_change_keeps_the_replaced_owners_tag() {
     open().remove(&third.identity()).unwrap();
     assert_eq!(open().read(BOOT).unwrap(), None);
 }
+
+/// The identity of the record that is there now is not the identity that was
+/// replaced: it gets no answer of a repeat.
+#[test]
+fn the_current_identity_gets_no_answer_of_a_repeat() {
+    let (temp, dir, old) = rested(1);
+    let new = attached(&old);
+    let there = dir
+        .replace(&old.identity(), Replace::Attach(new.clone()))
+        .unwrap();
+    let before = file(&temp);
+    let refused = dir.replace(&there.identity(), Replace::Attach(new));
+    assert_refused!(refused, RecordError::NotAtRest { .. });
+    assert_eq!(file(&temp), before);
+}
+
+/// A bind counter one over the replaced one is not the replaced identity.
+#[test]
+fn an_identity_one_bind_counter_ahead_gets_no_answer_of_a_repeat() {
+    let (temp, dir, old) = rested(1);
+    let new = attached(&old);
+    dir.replace(&old.identity(), Replace::Attach(new.clone()))
+        .unwrap();
+    let before = file(&temp);
+    let mut ahead = old.clone();
+    ahead.bind_counter += 1;
+    let refused = dir.replace(&ahead.identity(), Replace::Attach(new));
+    assert_refused!(refused, RecordError::OtherBind);
+    assert_eq!(file(&temp), before);
+}
