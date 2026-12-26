@@ -67,6 +67,17 @@ pub const LOCK_FILE: &str = "server.lock";
 /// flush while the file is there. It goes with a record that says failed, and before it. With
 /// no record it stays, and no new record is written beside it.
 pub const FLUSH_FAILED_FILE: &str = "flush-failed";
+/// The name that a volume's server keeps in the volume's directory until it
+/// has ended well. No file of a record takes it.
+pub const SERVER_OPEN_FILE: &str = "server-open";
+/// The name of the file in the volume's directory that a server locks for as
+/// long as its process runs. No file of a record takes it. It goes only with
+/// the whole directory.
+pub const DEVICE_LOCK_FILE: &str = "device.lock";
+/// Starts the name of the empty file that a server makes in the volume's
+/// directory for a write file. No file of a record takes a name that starts
+/// so.
+pub const WRITE_MARK_PREFIX: &str = "write-mark-";
 /// The largest record file, in bytes. Every record that passes the check
 /// makes a smaller file; the test
 /// `the_largest_record_that_passes_the_check_is_written_under_the_file_limit`
@@ -176,13 +187,32 @@ pub struct Layer {
     /// The store holds the whole layer under [`Layer::key`]: it was read
     /// back with an equal length and digest. Only then is a local file of
     /// the layer a copy that can go. A key alone does not say so. It is set
-    /// by [`RecordDir::set_layer_stored`] alone, and the file leaves the
-    /// field out when it is false.
+    /// by [`RecordDir::set_layer_stored`] alone. The file leaves the field out when it is
+    /// false, and a file without it reads as false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stored: bool,
     /// The layer's file in the volume's directory.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub local: Option<LocalFile>,
+    /// What the store says of the object under [`Layer::key`]. The file
+    /// leaves the field out when there is none, and a file without it reads
+    /// as none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub object: Option<ObjectFacts>,
+}
+
+/// The facts of a layer's stored object.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObjectFacts {
+    /// The object's ETag as S3 returns it, with its quotes: 1 to
+    /// [`MAX_ID_BYTES`] bytes with no control character.
+    pub etag: String,
+    /// The SHA-256 of the object, in the form of [`LocalFile::digest`].
+    pub sha256: String,
+    /// The SHA-256 of the first `HEADER_SIZE` bytes of the layer followed by
+    /// all bytes from the trailer's `index_offset` to the end of the file
+    /// (index, padding, trailer block), in the same form.
+    pub meta_sha256: String,
 }
 
 /// A layer's file in the volume's directory.
@@ -283,11 +313,14 @@ pub enum Check {
     RecoveryCount,
     /// A layer has neither a key nor a local file.
     LayerSource,
-    /// A layer is marked as stored and has no key.
-    StoredNoKey,
     /// A key is empty, longer than [`MAX_TEXT_BYTES`], or has a control
     /// character.
     Key,
+    /// A layer has the facts of an object and no key.
+    ObjectNoKey,
+    /// An ETag is empty, longer than [`MAX_ID_BYTES`], or has a control
+    /// character.
+    Etag,
     /// A digest is not [`DIGEST_HEX_BYTES`] characters, each one of `0-9`
     /// or `a-f`.
     Digest,
@@ -346,11 +379,19 @@ impl Record {
             if layer.key.is_none() && layer.local.is_none() {
                 return Err(Check::LayerSource);
             }
-            if layer.stored && layer.key.is_none() {
-                return Err(Check::StoredNoKey);
-            }
             if !layer.key.as_deref().is_none_or(is_long_text) {
                 return Err(Check::Key);
+            }
+            if let Some(object) = &layer.object {
+                if layer.key.is_none() {
+                    return Err(Check::ObjectNoKey);
+                }
+                if !is_text(&object.etag, MAX_ID_BYTES) {
+                    return Err(Check::Etag);
+                }
+                if !is_digest(&object.sha256) || !is_digest(&object.meta_sha256) {
+                    return Err(Check::Digest);
+                }
             }
             if !ids.insert(layer.id) {
                 return Err(Check::IdRepeated);
@@ -396,8 +437,11 @@ fn take_name<'a>(names: &mut BTreeSet<&'a str>, name: &'a str) -> Result<(), Che
         PENDING_FILE,
         LOCK_FILE,
         FLUSH_FAILED_FILE,
+        SERVER_OPEN_FILE,
+        DEVICE_LOCK_FILE,
     ]
-    .contains(&name);
+    .contains(&name)
+        || name.starts_with(WRITE_MARK_PREFIX);
     if !is_text(name, MAX_NAME_BYTES) || name.contains('/') || name == "." || name == ".." || own {
         return Err(Check::Name);
     }

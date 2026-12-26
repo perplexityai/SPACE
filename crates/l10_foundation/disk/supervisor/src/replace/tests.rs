@@ -117,6 +117,7 @@ fn next_unmarked(rig: &Rig, spec: &VolumeSpec, write: u128) -> VolumeSpec {
         .iter()
         .map(|layer| Layer {
             stored: false,
+            object: None,
             local: None,
             ..layer.clone()
         })
@@ -1325,6 +1326,7 @@ async fn an_attach_that_names_a_file_of_the_old_record_again_removes_nothing() {
                         digest: None,
                     }),
                     stored: false,
+                    object: None,
                 });
                 again.write.parent = Some(Uuid::from_u128(5000));
             }
@@ -1869,6 +1871,7 @@ async fn the_writes_of_a_clean_stop_with_no_seal_stay_over_a_new_boot() {
                 size,
                 key,
                 stored: false,
+                object: None,
                 local: None,
             }];
             spec.write.parent = Some(id);
@@ -2079,6 +2082,7 @@ async fn every_refusal_of_the_record_comes_before_the_old_device_is_ended() {
                 size: 5,
                 key: Some("made-up-key".to_owned()),
                 stored: false,
+                object: None,
                 local: None,
             }];
         }),
