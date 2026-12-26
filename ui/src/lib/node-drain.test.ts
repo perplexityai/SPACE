@@ -406,6 +406,51 @@ test('a bound volume has its own explanation and offers Undrain only before term
   assert.match(holdSentence(row, NOW, 600, 'parked', 'terminating'), /cannot be terminated until the sandbox is deleted\.$/);
 });
 
+// A hold has one reason. A `volume_bound` row can be a suspended sandbox whose
+// only snapshot is on the same node. The upload lists that sandbox, so its
+// group offers the upload and its sentence says what the upload leaves.
+test('a suspended sandbox pinned here with a bound volume and no durable snapshot still offers the upload', () => {
+  const facts = { ...hold('x').facts, volume_on_node: true };
+  const listed: [string, HoldRow][] = [
+    ['target only', hold('volume_bound', { lifecycle: 'suspended', placement: 'target', facts })],
+    ['active and target', hold('volume_bound', { lifecycle: 'suspended', placement: 'both', facts })],
+  ];
+  const notListed: [string, HoldRow][] = [
+    ['durable', hold('volume_bound', { lifecycle: 'suspended', placement: 'target', facts: { ...facts, durable_snapshot: true } })],
+    ['uploading', hold('volume_bound', { lifecycle: 'suspended', placement: 'target', facts: { ...facts, upload_in_flight: true } })],
+    ['pinned elsewhere', hold('volume_bound', { lifecycle: 'suspended', placement: 'volume', facts })],
+    ['active only', hold('volume_bound', { lifecycle: 'suspended', placement: 'active', facts })],
+    ['started', hold('volume_bound', { placement: 'both', facts })],
+  ];
+  const clause = / It is also suspended with its only snapshot on this node's disk; uploading the snapshot does not release the node\.$/;
+  for (const stage of STAGES) {
+    const phase = stage === 'parked' ? 'drained' : null;
+    for (const [name, row] of listed) {
+      assert.equal(groupHolds([row], stage, NOW)[0].offersUpload, true, `${name}, ${stage}`);
+      assert.match(holdSentence(row, NOW, 600, stage, phase), clause, `${name}, ${stage}`);
+    }
+    for (const [name, row] of notListed) {
+      assert.equal(groupHolds([row], stage, NOW)[0].offersUpload, false, `${name}, ${stage}`);
+      assert.doesNotMatch(holdSentence(row, NOW, 600, stage, phase), /snapshot/, `${name}, ${stage}`);
+    }
+    assert.equal(groupHolds([hold('local_only_snapshot', { lifecycle: 'suspended', placement: 'target' })], stage, NOW)[0].offersUpload, true, stage);
+  }
+});
+
+// The upload lists a sandbox by its lifecycle, placement and snapshot, not by
+// the one reason the hold shows.
+test('a hold of another reason offers the upload when the upload lists its sandbox', () => {
+  const facts = { ...hold('x').facts, evacuation_restore_target: 'started' };
+  for (const stage of STAGES) {
+    const offers = (over: Partial<HoldRow>) =>
+      groupHolds([hold('evacuating', { lifecycle: 'suspended', placement: 'target', facts, ...over })], stage, NOW)[0].offersUpload;
+    assert.equal(offers({}), true, stage);
+    assert.equal(offers({ facts: { ...facts, durable_snapshot: true } }), false, `durable, ${stage}`);
+    assert.equal(offers({ facts: { ...facts, upload_in_flight: true } }), false, `uploading, ${stage}`);
+    assert.equal(offers({ placement: 'active' }), false, `not pinned here, ${stage}`);
+  }
+});
+
 test('the same evacuation explanation covers a restore and a parked stopped sandbox', () => {
   const groups = groupHolds(['restoring', 'stopped'].map((lifecycle) => hold('evacuating', { lifecycle })), 'parked', NOW);
   assert.deepEqual(groups.map((g) => g.key), ['handled_automatically', 'blocks_terminate']);
