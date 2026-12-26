@@ -1670,6 +1670,14 @@ async fn create_refuses_requested_mounts_and_nothing_else() -> TestDbResult<()> 
             StatusCode::BAD_REQUEST,
         )]);
 
+        let request = axum::http::Request::post("/v1/sandboxes")
+            .header("authorization", format!("Bearer {KEY}"))
+            .header(IDEMPOTENCY_KEY_HEADER, "mounts-content-type")
+            .header("content-type", "text/plain")
+            .body(axum::body::Body::from(vec![b' '; 3 * 1024 * 1024]))?;
+        let response = tower::ServiceExt::oneshot(app.clone(), request).await?;
+        assert_eq!(response.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+
         for (index, (body, expected)) in cases.enumerate() {
             let request = axum::http::Request::post("/v1/sandboxes")
                 .header("authorization", format!("Bearer {KEY}"))

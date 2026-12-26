@@ -98,6 +98,14 @@ impl<S: Send + Sync> FromRequest<S> for CreateBody {
 
     async fn from_request(request: Request, state: &S) -> Result<Self, Self::Rejection> {
         let (parts, body) = request.into_parts();
+        // The content type is refused before the body is read, as `Json` does:
+        // an oversized body of another type is a 415, not a 413.
+        let probe = Request::from_parts(parts.clone(), Body::empty());
+        if let Err(rejection @ JsonRejection::MissingJsonContentType(_)) =
+            Json::<IgnoredAny>::from_request(probe, state).await
+        {
+            return Err(rejection.into());
+        }
         let bytes = Bytes::from_request(Request::from_parts(parts.clone(), body), state)
             .await
             .map_err(|rejection| PublicApiError::from(JsonRejection::from(rejection)))?;
