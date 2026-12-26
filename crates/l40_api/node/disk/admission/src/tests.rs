@@ -1815,19 +1815,89 @@ mod bad_entry_and_start {
         let monitor = Arc::new(monitor_over(root.path()));
         let looks = Arc::new(AtomicUsize::new(0));
         let counted = Arc::clone(&looks);
-        monitor
-            .refresh_first_with(
+        let result = monitor.refresh_first_with(
+            Duration::from_millis(200),
+            volumes::list_volume_files,
+            move || {
+                counted.fetch_add(1, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(600));
+                Ok(small_disk())
+            },
+        );
+        assert!(matches!(result, Err(CacheDiskProbeError::TimedOut)));
+        assert_eq!(looks.load(Ordering::SeqCst), 1);
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        while monitor.evaluate_cached(config(), 0).state != CacheDiskAdmissionState::Ready {
+            assert!(
+                std::time::Instant::now() < until,
+                "the look was not published"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let decision = monitor.evaluate_cached(config(), 0);
+        assert_eq!(decision.state, CacheDiskAdmissionState::Ready);
+    }
+
+    #[test]
+    fn a_start_ends_when_the_look_after_a_listing_in_time_hangs() {
+        let root = tempfile::tempdir().unwrap();
+        let monitor = Arc::new(monitor_over(root.path()));
+        let looks = Arc::new(AtomicUsize::new(0));
+        let (free, held) = mpsc::channel::<()>();
+        let held = Arc::new(Mutex::new(held));
+        let (ended, has_ended) = mpsc::channel();
+        let first = Arc::clone(&monitor);
+        let counted = Arc::clone(&looks);
+        let start = std::thread::spawn(move || {
+            let result = first.refresh_first_with(
                 Duration::from_millis(200),
                 volumes::list_volume_files,
                 move || {
                     counted.fetch_add(1, Ordering::SeqCst);
-                    std::thread::sleep(Duration::from_millis(600));
+                    let _ = held.lock().unwrap().recv();
                     Ok(small_disk())
                 },
-            )
-            .unwrap();
+            );
+            let _ = ended.send(matches!(result, Err(CacheDiskProbeError::TimedOut)));
+        });
+        let result = has_ended.recv_timeout(Duration::from_secs(10));
+        let seen = looks.load(Ordering::SeqCst);
+        drop(free);
+        start.join().unwrap();
+        assert_eq!(result, Ok(true), "the start waits for the look");
+        assert_eq!(seen, 1);
+
+        // The look that was given up on still publishes what it read.
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        while monitor.evaluate_cached(config(), 0).state != CacheDiskAdmissionState::Ready {
+            assert!(
+                std::time::Instant::now() < until,
+                "the look was not published"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
         assert_eq!(looks.load(Ordering::SeqCst), 1);
-        let decision = monitor.evaluate_cached(config(), 0);
-        assert_eq!(decision.state, CacheDiskAdmissionState::Ready);
+    }
+
+    #[test]
+    fn a_listing_and_a_look_that_are_each_within_the_wait_end_the_start_with_the_look() {
+        let root = tempfile::tempdir().unwrap();
+        let monitor = Arc::new(monitor_over(root.path()));
+        let looks = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&looks);
+        let result = monitor.refresh_first_with(
+            Duration::from_secs(2),
+            |root, previous| {
+                std::thread::sleep(Duration::from_millis(1200));
+                volumes::list_volume_files(root, previous)
+            },
+            move || {
+                counted.fetch_add(1, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(1200));
+                Ok(small_disk())
+            },
+        );
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(looks.load(Ordering::SeqCst), 1);
     }
 }

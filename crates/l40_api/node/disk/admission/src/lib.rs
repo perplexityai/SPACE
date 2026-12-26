@@ -1,6 +1,7 @@
 //! Node-local `/space/cache` allocation admission.
 
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -429,6 +430,8 @@ impl CacheDiskAdmissionMonitor {
     /// A listing still running after `wait` carries on by itself, and the
     /// volumes are unknown until it ends. The disk is then probed with `wait`
     /// as its limit, so that a probe that hangs cannot hold up the start.
+    /// When the listing ends in time, the probe that follows it has a further
+    /// `wait` of its own, so this blocks for up to twice `wait`.
     pub fn refresh_first(
         self: &Arc<Self>,
         wait: Duration,
@@ -467,10 +470,13 @@ impl CacheDiskAdmissionMonitor {
         });
         // A listing that ended in time is followed by the one look a start
         // takes anyway.
-        if has_listed.recv_timeout(wait).is_ok()
-            && let Ok(Some(result)) = has_published.recv()
-        {
-            return result;
+        if has_listed.recv_timeout(wait).is_ok() {
+            match has_published.recv_timeout(wait) {
+                Ok(Some(result)) => return result,
+                // The look hangs. A second one would only wait behind it.
+                Err(RecvTimeoutError::Timeout) => return Err(CacheDiskProbeError::TimedOut),
+                Ok(None) | Err(RecvTimeoutError::Disconnected) => {}
+            }
         }
         let (looked, has_looked) = std::sync::mpsc::channel();
         let monitor = Arc::clone(self);
