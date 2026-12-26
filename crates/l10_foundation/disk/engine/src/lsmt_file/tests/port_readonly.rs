@@ -13,13 +13,14 @@ use crate::lsmt_file::readonly::read_step;
 use crate::lsmt_file::types::MAX_SEALED_INDEX_MAPPINGS;
 use crate::lsmt_file::{
     DataStat, LSMTFile, LSMTFileType, LSMTReadOnlyFile, MAX_STACK_LAYERS, RwLayout, is_lsmt,
-    open_file_index, open_file_ro, open_files_ro, stack_files, write_sparse_upper,
+    open_file_index, open_file_ro, open_files_ro, stack_files,
 };
 use crate::lsmt_index::format::{DiskSegmentMapping, HeaderTrailer};
 use crate::lsmt_index::index::{ReadOnlyIndex, Segment, SegmentMapping};
 use async_trait::async_trait;
 use bytes::Bytes;
 use std::error::Error;
+use std::os::unix::fs::FileExt;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1551,7 +1552,12 @@ async fn a_sparse_upper_without_an_index_takes_no_stack_after_a_write_into_it() 
     let upper = LSMTFile::create(file.clone(), None, MIB, true)
         .await
         .unwrap();
-    write_sparse_upper(&file, 0, &[9u8; 512]).await.unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .write_all_at(&[9u8; 512], BLOCK as u64)
+        .unwrap();
     let before = std::fs::read(&path).unwrap();
     let err = refused(stack_files(upper, &lower, false).await.map(drop));
     assert!(

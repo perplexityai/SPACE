@@ -295,3 +295,28 @@ async fn read_at_into_takes_an_empty_buffer_at_any_offset_and_refuses_a_read_off
     );
     assert_eq!(buffer, [0xEE; 512]);
 }
+
+// ---------------------------------------------------------------------------
+// read_at
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_write_file_checks_the_length_asked_for_before_the_cut_to_the_size() {
+    let upper = Upper::created(RwLayout::LogStructured, 512).await;
+    let file = upper.open(vec![]).await.unwrap();
+    file.write_at(0, &[7; 512]).await.unwrap();
+    for (offset, len) in [(0, 513), (513, 512)] {
+        let text = format!("IO must be aligned to 512 bytes (offset: {offset}, len: {len})");
+        assert_message(&refused(file.read_at(offset, len).await), &text);
+        let mut dst = vec![0; len];
+        assert_message(&refused(file.read_at_into(offset, &mut dst).await), &text);
+    }
+    assert_eq!(file.read_at(0, 1024).await.unwrap(), &[7; 512][..]);
+    let mut dst = [0; 1024];
+    assert_eq!(file.read_at_into(0, &mut dst).await.unwrap(), 512);
+    assert_eq!(dst[..512], [7; 512]);
+    for offset in [0, 1] {
+        assert!(file.read_at(offset, 0).await.unwrap().is_empty());
+        assert_eq!(file.read_at_into(offset, &mut []).await.unwrap(), 0);
+    }
+}

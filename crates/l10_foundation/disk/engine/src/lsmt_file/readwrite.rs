@@ -1,6 +1,7 @@
 // Ported from AgentENV storage/overlaybd/src/lsmt/file/readwrite.rs L1-133 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // Ported from AgentENV storage/overlaybd/src/lsmt/file/readwrite.rs L157-175 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
-// Ported from AgentENV storage/overlaybd/src/lsmt/file/readwrite.rs L195-579 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
+// Ported from AgentENV storage/overlaybd/src/lsmt/file/readwrite.rs L195-255 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
+// Ported from AgentENV storage/overlaybd/src/lsmt/file/readwrite.rs L267-579 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // Ported from AgentENV storage/overlaybd/src/lsmt/file/readwrite.rs L606-766 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // Ported from AgentENV storage/overlaybd/src/lsmt/file/readwrite.rs L812-860 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // Ported from AgentENV storage/overlaybd/src/lsmt/file/readwrite.rs L951-1073 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
@@ -282,31 +283,6 @@ struct PlannedHybridOp {
     needs_index_update: bool,
 }
 
-/// Write data to an already prepared sparse upper without rebuilding its index.
-/// The caller excludes concurrent writes; sealing collects the sparse extents.
-///
-/// Not in the ported source, which writes at any offset: `offset` and the length must be
-/// multiples of 512, and the write must end inside the virtual size of the header.
-pub async fn write_sparse_upper(
-    file: &crate::lsmt_file::backend::local::LocalFile,
-    offset: u64,
-    data: &[u8],
-) -> Result<usize> {
-    let header = verify_header(file).await?;
-    check_alignment(offset, data.len())?;
-    let virtual_size = header.virtual_size.get();
-    let end = offset.checked_add(data.len() as u64);
-    ensure!(
-        end.is_some_and(|end| end <= virtual_size),
-        "write of {} bytes at offset {offset} ends past the virtual size {virtual_size}",
-        data.len()
-    );
-    let at = HEADER_SIZE.checked_add(offset);
-    let at = at.context("sparse RW data offset overflow")?;
-    write_exact(&DirectWrite, file, at, data).await?;
-    Ok(data.len())
-}
-
 /// Not in the ported source, where the fields are those of [`Self`]'s owner: they are
 /// behind an `Arc`, so that the task of a write holds them until it ends.
 pub struct LSMTFile {
@@ -578,7 +554,13 @@ impl LSMTFile {
             RwLayout::HybridLogStructured => {
                 max_mapped_data_end.min(data_file_size).max(HEADER_SIZE)
             }
-            RwLayout::Sparse | RwLayout::LogStructured => data_file_size,
+            RwLayout::Sparse => data_file_size,
+            // Not in the ported source, which takes the size as it is, so a file that a
+            // cut-off write left off a sector takes no write. Nothing is cut and no
+            // record names the gap. The checks of the records keep the real size.
+            RwLayout::LogStructured => data_file_size
+                .checked_next_multiple_of(ALIGNMENT)
+                .context("the data file size does not round up to a sector")?,
         };
         let append_digest = Self::initial_append_digest(&rw_data_file, file_type, data_file_size)
             .await
@@ -1600,7 +1582,13 @@ impl LSMTFile {
 impl VirtualFile for LSMTFile {
     async fn read_at(&self, offset: u64, len: usize) -> Result<Bytes> {
         let virtual_size = self.virtual_size.load(Ordering::Acquire);
-        if len == 0 || offset >= virtual_size {
+        if len == 0 {
+            return Ok(Bytes::new());
+        }
+        // The length asked for, as `read_at_into` checks it: the cut below can leave
+        // whole sectors of a length that has a part of one.
+        check_alignment(offset, len)?;
+        if offset >= virtual_size {
             return Ok(Bytes::new());
         }
         let read_len = min(len as u64, virtual_size - offset) as usize;
