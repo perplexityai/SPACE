@@ -1660,12 +1660,17 @@ pub async fn scrub_finished_payload_path(
 
 /// Up to `limit` finished operations past their `gc_after` by the database
 /// clock, earliest first.
+///
+/// An operation that still lists a volume release
+/// ([`remember_volume_releases`]) is not one of them: it is the only record
+/// of the node.
 pub async fn due_for_gc(executor: impl Executor<'_>, limit: i64) -> Result<Vec<Uuid>, DbError> {
     Ok(sqlx::query_scalar::<_, Uuid>(sql!(
         "SELECT operation_id
          FROM public_operations
          WHERE state IN ($2, $3, $4, $5)
            AND gc_after <= NOW()
+           AND payload_json -> 'volume_releases' IS NULL
          ORDER BY gc_after ASC, operation_id ASC
          LIMIT $1"
     ))

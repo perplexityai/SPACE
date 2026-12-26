@@ -2777,6 +2777,7 @@ impl VolumeSteps for MemTx {
                 sized(new)?;
                 if let Some(row) = state.row(new.id) {
                     let same = same_file(&row.layer, new)
+                        && row.layer.storage == new.storage
                         && row.layer.volume_id == volume_id
                         && row.layer.parent_id == parent_id;
                     return Ok(if same {
@@ -2852,6 +2853,7 @@ impl VolumeSteps for MemTx {
                 sized(merged)?;
                 if let Some(row) = state.row(merged.id) {
                     let same = same_file(&row.layer, merged)
+                        && row.layer.storage == merged.storage
                         && row.layer.volume_id == claim.volume_id.as_uuid()
                         && row.layer.parent_id == parent_id;
                     return Ok(if same {
@@ -3083,7 +3085,10 @@ impl VolumeSteps for MemTx {
     }
 
     async fn node_volume_holds(&mut self, node_id: NodeId) -> Result<NodeVolumeHolds, StepError> {
-        let attachments = self.work.open().filter(|row| row.node_id == node_id);
+        let attachments = self
+            .work
+            .open()
+            .filter(|row| self.work.open_run_on(row.sandbox_id, node_id).is_ok());
         let layers = self
             .work
             .unstored()
