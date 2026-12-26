@@ -4,11 +4,14 @@
 //!
 //! No test asks the later write to end before the dropped one has landed: it may wait for it.
 
+use super::port_readonly::write_layer;
 use super::port_readwrite_open::{BLOCK, MIB};
 use super::port_readwrite_write::LAYOUTS;
 use crate::lsmt_file::error::Result;
 use crate::lsmt_file::io::virtual_file::VirtualFile;
-use crate::lsmt_file::{LSMTFile, LayerInfo, RwLayout, create_file_rw, open_file_rw};
+use crate::lsmt_file::{
+    LSMTFile, LayerInfo, RwLayout, create_file_rw, open_file_ro, open_file_rw, stack_files,
+};
 use async_trait::async_trait;
 use bytes::Bytes;
 use std::future::Future;
@@ -18,6 +21,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 use tokio::sync::Notify;
+use uuid::Uuid;
 
 const BLOCK_LEN: usize = 4096;
 
@@ -302,6 +306,20 @@ async fn an_open_waits_for_a_write_task_of_the_same_files() {
     let file = done_after_the_write(&data, opening).await.unwrap();
     assert_eq!(
         file.read_at(0, BLOCK_LEN).await.unwrap()[..],
+        [2; BLOCK_LEN]
+    );
+}
+
+#[tokio::test]
+async fn stack_files_waits_for_a_write_task_of_the_write_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let layer = write_layer(&dir, "layer", MIB, &[(BLOCK, 1)], Uuid::now_v7(), None);
+    let lower = open_file_ro(layer).await.unwrap();
+    let (data, _index, file) = files_with_a_held_write().await;
+    let stacking = stack_files(&file, &lower, false);
+    let stacked = done_after_the_write(&data, stacking).await.unwrap();
+    assert_eq!(
+        stacked.read_at(0, BLOCK_LEN).await.unwrap()[..],
         [2; BLOCK_LEN]
     );
 }

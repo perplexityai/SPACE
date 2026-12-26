@@ -365,6 +365,13 @@ impl LSMTFile {
         }
     }
 
+    /// The uuids of a file that no write task holds yet.
+    pub(super) fn set_uuids(&mut self, uuids: Vec<Uuid>) -> Result<()> {
+        let state = Arc::get_mut(&mut self.state).context("the file is already shared")?;
+        state.uuids = uuids;
+        Ok(())
+    }
+
     pub fn index(&self) -> Arc<RwLock<ComboIndex>> {
         self.index.clone()
     }

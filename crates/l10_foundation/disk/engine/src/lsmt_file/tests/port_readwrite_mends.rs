@@ -1,13 +1,15 @@
 //! Tests of the refusals and limits that the ported source does not have: what an open
-//! takes from the files, what a create takes, and what a write of the index or
+//! takes from the files, what a create and a stack take, and what a write of the index or
 //! of a sparse upper may leave behind. `Rigged` is a file in memory whose writes a test can
 //! make fail.
 
+use super::port_readonly::write_layer;
 use super::port_readwrite_open::{BLOCK, MIB, RECORD, Upper, assert_message, refused};
 use crate::lsmt_file::error::{Result, bail};
 use crate::lsmt_file::io::virtual_file::VirtualFile;
 use crate::lsmt_file::{
-    LSMTFile, LayerInfo, RwLayout, create_file_rw, open_file_rw, write_sparse_upper,
+    LSMTFile, LayerInfo, RwLayout, create_file_rw, open_file_ro, open_file_rw, stack_files,
+    write_sparse_upper,
 };
 use crate::lsmt_index::format::{DiskSegmentMapping, HeaderTrailer};
 use crate::lsmt_index::index::SegmentMapping;
@@ -17,12 +19,15 @@ use std::fs;
 use std::os::unix::fs::FileExt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use tempfile::TempDir;
 use uuid::Uuid;
 use zerocopy::{FromBytes, IntoBytes};
 
 const LOG: RwLayout = RwLayout::LogStructured;
 const HYBRID: RwLayout = RwLayout::HybridLogStructured;
 const SPARSE: RwLayout = RwLayout::Sparse;
+/// Where a layer of one block has its one index record: after the header and the block.
+const RECORD_AT: u64 = 8192;
 
 /// A file in memory. A write after its header block writes at most `fails_after` bytes and
 /// returns an error; `usize::MAX` writes all and returns no error.
@@ -309,19 +314,35 @@ async fn create_refuses_a_virtual_size_that_is_no_multiple_of_512() {
 }
 
 #[tokio::test]
+async fn a_sealed_record_of_length_0_is_refused() {
+    let err = refused(read_with_record(&[0; 16]).await);
+    assert!(
+        format!("{err:?}").contains("a record of length 0"),
+        "{err:?}"
+    );
+}
+
+#[tokio::test]
 async fn a_record_of_an_unused_place_is_skipped() {
-    let upper = upper_with(0, 1).await;
     let unused = SegmentMapping::new((1 << 50) - 1, 0, 0, false, 0);
     let record = DiskSegmentMapping::from_memory(&unused).unwrap();
-    let index = fs::OpenOptions::new()
-        .write(true)
-        .open(upper.index_path())
-        .unwrap();
-    index
-        .write_all_at(record.as_bytes(), BLOCK + RECORD)
-        .unwrap();
-    let file = upper.open(vec![]).await.unwrap();
-    assert_eq!(byte_at(&file, 0).await, 1);
+    let read = read_with_record(record.as_bytes()).await.unwrap();
+    assert!(read.iter().all(|byte| *byte == 0));
+}
+
+#[tokio::test]
+async fn a_sealed_mapping_into_the_header_is_refused() {
+    refused_as_outside_the_data(0).await;
+}
+
+#[tokio::test]
+async fn a_sealed_mapping_into_the_index_is_refused() {
+    refused_as_outside_the_data(16).await;
+}
+
+#[tokio::test]
+async fn a_sealed_mapping_into_the_trailer_is_refused() {
+    refused_as_outside_the_data(24).await;
 }
 
 #[tokio::test]
@@ -351,6 +372,41 @@ async fn a_refused_open_keeps_a_torn_index_tail() {
     let before = files_of(&upper);
     refused(upper.open(vec![]).await);
     assert!(files_of(&upper) == before, "a file changed");
+}
+
+#[tokio::test]
+async fn a_stacked_write_file_keeps_its_uuid() {
+    let dir = TempDir::new().unwrap();
+    let first = write_layer(&dir, "first", MIB, &[(0, 1)], Uuid::now_v7(), None);
+    let second = write_layer(&dir, "second", MIB, &[(0, 2)], Uuid::now_v7(), None);
+    let first = open_file_ro(first).await.unwrap();
+    let second = open_file_ro(second).await.unwrap();
+    let upper = Upper::created(LOG, MIB).await;
+    let old = upper.open(vec![]).await.unwrap();
+    let uuid = old.get_uuid(0).unwrap();
+
+    let stacked = stack_files(&old, &first, false).await.unwrap();
+    assert_eq!(stacked.get_uuid(1).unwrap(), uuid);
+    // A refusal of a write file that has lower layers is right too.
+    if let Ok(again) = stack_files(&stacked, &second, false).await {
+        assert_eq!(again.get_uuid(1).unwrap(), uuid);
+    }
+}
+
+#[tokio::test]
+async fn a_second_stack_does_not_lose_the_first_layer() {
+    let dir = TempDir::new().unwrap();
+    let first = write_layer(&dir, "first", MIB, &[(0, 1)], Uuid::now_v7(), None);
+    let second = write_layer(&dir, "second", MIB, &[(4096, 2)], Uuid::now_v7(), None);
+    let first = open_file_ro(first).await.unwrap();
+    let second = open_file_ro(second).await.unwrap();
+    let upper = Upper::created(LOG, MIB).await;
+    let old = upper.open(vec![]).await.unwrap();
+    let stacked = stack_files(&old, &first, false).await.unwrap();
+    assert_eq!(byte_at(&stacked, 0).await, 1, "the first stack");
+
+    let err = refused(stack_files(&stacked, &second, false).await);
+    assert_message(&err, "stack_files: the write file has lower layers already");
 }
 
 #[tokio::test]
@@ -440,4 +496,33 @@ fn trailer_block(path: &std::path::Path) -> Vec<u8> {
     head.copy_from_slice(trailer.as_bytes());
     rest.fill(0);
     bytes
+}
+
+/// Opens a layer of one block of 7s whose one index record is replaced by `record`, and
+/// reads the block. An error of the open or of the read is the error of the call.
+async fn read_with_record(record: &[u8]) -> Result<Vec<u8>> {
+    let dir = TempDir::new().unwrap();
+    let layer = write_layer(&dir, "layer", MIB, &[(0, 7)], Uuid::now_v7(), None);
+    let good = open_file_ro(layer.clone()).await.unwrap();
+    assert_eq!(good.read_at(0, 4096).await.unwrap(), block(7));
+
+    fs::OpenOptions::new()
+        .write(true)
+        .open(dir.path().join("layer.data"))
+        .unwrap()
+        .write_all_at(record, RECORD_AT)
+        .unwrap();
+    let file = open_file_ro(layer).await?;
+    Ok(file.read_at(0, 4096).await?.to_vec())
+}
+
+/// A record of 8 sectors with its data at sector `at` of a sealed layer is refused.
+async fn refused_as_outside_the_data(at: u64) {
+    let mapping = SegmentMapping::new(0, 8, at, false, 0);
+    let record = DiskSegmentMapping::from_memory(&mapping).unwrap();
+    let err = refused(read_with_record(record.as_bytes()).await);
+    assert!(
+        format!("{err:?}").contains("a mapping outside the data of the layer"),
+        "{err:?}"
+    );
 }

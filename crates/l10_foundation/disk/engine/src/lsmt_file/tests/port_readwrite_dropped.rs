@@ -1,18 +1,20 @@
 //! Tests of a write whose future is dropped or whose pool call fails, and of the two
 //! refusals of an open that go with them. They are not in the ported source.
 
+use super::port_readonly::{chain, write_layer};
 use super::port_readwrite_open::{BLOCK, MIB, Upper, assert_message, refused};
 use super::port_readwrite_write::{LAYOUTS, data_mapping, pattern, records_of, upper_mappings};
 use crate::lsmt_file::backend::local::LocalFile;
 use crate::lsmt_file::error::{Result, bail};
 use crate::lsmt_file::io::virtual_file::VirtualFile;
-use crate::lsmt_file::{LSMTFile, RwLayout};
+use crate::lsmt_file::{LSMTFile, RwLayout, open_file_index, open_file_ro, open_files_ro};
 use async_trait::async_trait;
 use bytes::Bytes;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::Notify;
+use uuid::Uuid;
 
 /// A file of an upper whose next write can be held or made to fail. A held write goes on
 /// after its future is dropped, as a task of the blocking pool does.
@@ -360,4 +362,11 @@ async fn an_open_refuses_a_virtual_size_that_is_no_multiple_of_512() {
         let err = refused(upper.open(vec![]).await);
         assert_message(&err, TEXT);
     }
+
+    let dir = tempfile::tempdir().unwrap();
+    let layer: Arc<dyn VirtualFile> = write_layer(&dir, "layer", 4196, &[], Uuid::now_v7(), None);
+    assert_message(&refused(open_file_ro(layer.clone()).await), TEXT);
+    assert_message(&refused(open_file_index(layer.clone()).await), TEXT);
+    let err = refused(open_files_ro(&[layer]).await);
+    assert!(chain(&err).contains(TEXT), "{}", chain(&err));
 }
