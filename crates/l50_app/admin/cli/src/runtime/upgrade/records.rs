@@ -269,4 +269,9 @@ pub(super) struct PendingBuildJob {
     pub(super) error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) prior_release_ids: Option<Vec<Uuid>>,
+    /// True once `/admin/api/v1/cluster` was re-verified after the build POST was accepted.
+    /// Always serialized on active entries so older CLIs (`#[serde(deny_unknown_fields)]`)
+    /// fail closed in `state --reset` instead of unlinking an unsettled ledger.
+    #[serde(default)]
+    pub(super) cluster_verified: bool,
 }
