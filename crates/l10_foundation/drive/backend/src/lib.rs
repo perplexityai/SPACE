@@ -21,6 +21,7 @@ use std::path::{Path, PathBuf};
 
 use pplx_space_byte_size::DiskSize;
 
+pub mod block;
 pub mod file;
 
 /// The sector size a virtio block device counts in.
