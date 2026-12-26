@@ -2295,6 +2295,59 @@ async fn a_run_that_names_no_node_sends_the_writer_back_to_the_save() {
 }
 
 #[tokio::test]
+async fn a_run_that_names_no_node_before_any_run_row_sends_the_writer_back_to_the_save() {
+    let w = World::new().await;
+    let open = w.mounted().await;
+    w.db.set_sandbox_unplaced(w.sandbox).await;
+    w.db.add_run_row(w.sandbox, w.node).await;
+    w.end(open.attachment_id).await.unwrap();
+    let next = started(&w, "b").await.unwrap();
+    assert_eq!(next.write_start, WriteStart::BackToSave);
+}
+
+#[tokio::test]
+async fn an_attach_older_than_every_run_row_keeps_the_writer_on_its_node() {
+    for moved in [true, false] {
+        let mut w = World::new().await;
+        let open = w.mounted().await;
+        if moved {
+            w.node = NodeId::new();
+        }
+        w.db.add_run_row(w.sandbox, w.node).await;
+        w.end(open.attachment_id).await.unwrap();
+        let next = started(&w, "b").await;
+        if moved {
+            let volume_id = w.volume;
+            let elsewhere = Refusal::PinnedToAnotherNode { volume_id };
+            assert_eq!(refusal(next), elsewhere);
+        } else {
+            let from = open.attachment_id;
+            assert_eq!(next.unwrap().write_start, WriteStart::GoOn { from });
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_open_attachment_of_an_ended_run_is_listed_as_left_over() {
+    for has_rows in [true, false] {
+        let w = World::new().await;
+        if has_rows {
+            w.db.add_run_row(w.sandbox, w.node).await;
+        }
+        let open = w.mounted().await;
+        w.db.end_sandbox_run(w.sandbox).await;
+        let mut tx = w.db.begin().await;
+        let listed = tx.sandboxes_with_leftover_volumes(None, 10).await.unwrap();
+        let listed: Vec<_> = listed
+            .iter()
+            .map(|left| (left.attachment_id, left.sandbox_gone))
+            .collect();
+        let wanted = has_rows.then_some((open.attachment_id, false));
+        assert_eq!(listed, Vec::from_iter(wanted));
+    }
+}
+
+#[tokio::test]
 async fn only_a_deleted_sandbox_with_no_open_run_ends_all_its_attachments() {
     let w = World::new().await;
     w.db.add_run_row(w.sandbox, w.node).await;

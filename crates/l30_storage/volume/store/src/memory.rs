@@ -269,10 +269,10 @@ impl MemVolumes {
         let seq = state.seq;
         match (state.run_rows.get_mut(&sandbox_id), node) {
             (Some(rows), Some(node)) => rows.push((seq, node)),
-            (Some(_), None) => {
+            (_, None) => {
                 state.unnamed_runs.insert(sandbox_id, seq);
             }
-            (None, _) => {}
+            (None, Some(_)) => {}
         }
     }
 

@@ -1043,8 +1043,11 @@ impl State {
         };
         let opened = self.opened_at.get(&from.id).copied().unwrap_or_default();
         // The run that was open at the attach, and every later one.
-        let since = runs.iter().rposition(|&(seq, _)| seq < opened).unwrap_or(0);
-        if runs.iter().skip(since).any(|&(_, node)| node != node_id) {
+        let since = runs.iter().rposition(|&(seq, _)| seq < opened);
+        // With no run row from before the attach, only the attachment names its node.
+        let attached_elsewhere = since.is_none() && from.node_id != node_id;
+        let mut later = runs.iter().skip(since.unwrap_or(0));
+        if attached_elsewhere || later.any(|&(_, node)| node != node_id) {
             return Err(Refusal::PinnedToAnotherNode { volume_id });
         }
         // A run that names no node may have run elsewhere.
@@ -2507,6 +2510,8 @@ impl VolumeSteps for MemTx {
             .filter(|row| {
                 state.gone_sandboxes.contains(&row.sandbox_id)
                     || state.idle_sandboxes.contains(&row.sandbox_id)
+                    || (state.run_rows.contains_key(&row.sandbox_id)
+                        && !state.runs.contains_key(&row.sandbox_id))
             })
             .filter(|row| after.is_none_or(|after| row.id > after))
             .collect();
