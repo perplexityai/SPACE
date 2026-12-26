@@ -28,6 +28,7 @@ use nix::errno::Errno;
 use pplx_space_test_env::{disk_tempdir, enter_test_process};
 use std::error::Error;
 use std::fs;
+use std::future::Future;
 use std::io::{self, PipeReader, PipeWriter};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -705,6 +706,69 @@ async fn seek_data_and_seek_hole_refuse_an_offset_past_the_offset_type_and_repor
     assert_eq!(err.kind(), os(Errno::ESPIPE), "{err}");
 }
 
+/// Awaits `call` while the only thread of the blocking pool is held by a task that ends
+/// when another task of the runtime runs. A call that waits for the pool gives that task
+/// its turn; a call that makes its system call on the thread of the runtime ends first.
+async fn assert_another_task_runs_while_it_waits<F: Future>(call: F) -> F::Output {
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    drop(tokio::task::spawn_blocking(move || released.recv().is_ok()));
+    let other = tokio::spawn(async move { release.send(()).unwrap() });
+    let answer = call.await;
+    assert!(
+        other.is_finished(),
+        "the call ended before the other task ran"
+    );
+    answer
+}
+
+#[test]
+fn seek_data_and_seek_hole_wait_on_the_blocking_pool() {
+    let dir = tempdir();
+    let path = dir.path().join("seek-on-the-pool.bin");
+    fs::write(&path, pattern(4096)).unwrap();
+    let file = LocalFile::open_ro(&path).unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let data = assert_another_task_runs_while_it_waits(file.seek_data(0)).await;
+        assert_eq!(data.unwrap(), Some(0));
+        let hole = assert_another_task_runs_while_it_waits(file.seek_hole(0)).await;
+        assert_eq!(hole.unwrap(), Some(4096));
+    });
+}
+
+/// `truncate` without `write` is refused before the open call, with or without `create` and
+/// direct I/O: a file that is there keeps its bytes, and a path without a file gets none.
+#[test]
+fn truncate_without_write_access_is_refused_before_the_open() {
+    let dir = tempdir();
+    let path = dir.path().join("kept.bin");
+    fs::write(&path, DIGITS).unwrap();
+    let missing = dir.path().join("missing.bin");
+    for (create, direct_io) in [(false, false), (false, true), (true, false), (true, true)] {
+        for path in [&path, &missing] {
+            let err = LocalFile::builder()
+                .write(false)
+                .truncate(true)
+                .create(create)
+                .direct_io(direct_io)
+                .open(path)
+                .unwrap_err();
+            let text = format!("open {}", path.display());
+            assert_context(
+                &err,
+                FileErrorKind::Io(io::ErrorKind::InvalidInput),
+                &text,
+                "truncate needs write access",
+            );
+        }
+    }
+    assert_eq!(fs::read(&path).unwrap(), DIGITS);
+    assert!(!missing.exists());
+}
+
 /// A discard in the middle of a file of 16 chunks gives the blocks of the range back, keeps
 /// the size and the bytes around it, and leaves a hole. On Linux the range then reads as
 /// zeros.
@@ -1008,6 +1072,8 @@ fn a_call_on_a_runtime_that_is_shut_down_is_an_error_that_names_the_call() {
             ("start_writeback", file.start_writeback(0, 4096).await.err()),
             ("evict_range", file.evict_range(0, 4096).await.err()),
             ("evict_all", file.evict_all().await.err()),
+            ("seek_data", file.seek_data(0).await.err()),
+            ("seek_hole", file.seek_hole(0).await.err()),
         ]
     });
     for (call, err) in failures {

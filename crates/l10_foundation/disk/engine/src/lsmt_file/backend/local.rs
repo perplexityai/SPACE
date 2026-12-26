@@ -105,6 +105,13 @@ impl LocalFileBuilder {
     /// Open the file at the given path with the configured options.
     pub fn open(self, path: impl AsRef<Path>) -> Result<LocalFile> {
         let path = path.as_ref().to_path_buf();
+        if self.truncate && !self.write {
+            let refused = std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "truncate needs write access",
+            );
+            return Err(refused).with_context(|| format!("open {}", path.display()));
+        }
         let mut options = OpenOptions::new();
         options
             .read(self.read)
@@ -460,6 +467,9 @@ impl VirtualFile for LocalFile {
     /// lock exclusively, so it can queue behind in-flight writeback or a
     /// journal commit. It is never on the per-I/O path here (only LSMT
     /// create/resize), so the offload is free.
+    ///
+    /// Dropping the future after it was polled does not cancel the pool task, which may
+    /// still cut or extend the file later.
     async fn truncate(&self, size: u64) -> Result<()> {
         self.offload("truncate", move |inner| {
             inner.file.set_len(size)?;
@@ -478,40 +488,49 @@ impl VirtualFile for LocalFile {
         .await
     }
 
+    /// Offloaded: `lseek` searches the extents of the file. It needs a Tokio runtime, as
+    /// every call on the blocking pool does.
     async fn seek_data(&self, offset: u64) -> Result<Option<u64>> {
-        let fd = self.inner.file.as_raw_fd();
         let off = LocalFileInner::to_off_t(offset)?;
-        // SAFETY: `fd` is the descriptor of the file that `self.inner` keeps open, and
-        // `lseek` only reads its scalar arguments.
-        let result = unsafe { libc::lseek(fd, off, libc::SEEK_DATA) };
-        if result < 0 {
-            let err = Errno::last();
-            if err == Errno::ENXIO {
-                return Ok(None);
+        self.offload("seek_data", move |inner| {
+            let fd = inner.file.as_raw_fd();
+            // SAFETY: `fd` is the descriptor of the file that `inner` keeps open, and
+            // `lseek` only reads its scalar arguments.
+            let result = unsafe { libc::lseek(fd, off, libc::SEEK_DATA) };
+            if result < 0 {
+                let err = Errno::last();
+                if err == Errno::ENXIO {
+                    return Ok(None);
+                }
+                return Err(err.into());
             }
-            return Err(err.into());
-        }
-        let val = u64::try_from(result)
-            .context(format!("seek_data returned negative offset {result}"))?;
-        Ok(Some(val))
+            let val = u64::try_from(result)
+                .context(format!("seek_data returned negative offset {result}"))?;
+            Ok(Some(val))
+        })
+        .await
     }
 
+    /// Offloaded, and needs a Tokio runtime, as [`Self::seek_data`].
     async fn seek_hole(&self, offset: u64) -> Result<Option<u64>> {
-        let fd = self.inner.file.as_raw_fd();
         let off = LocalFileInner::to_off_t(offset)?;
-        // SAFETY: `fd` is the descriptor of the file that `self.inner` keeps open, and
-        // `lseek` only reads its scalar arguments.
-        let result = unsafe { libc::lseek(fd, off, libc::SEEK_HOLE) };
-        if result < 0 {
-            let err = Errno::last();
-            if err == Errno::ENXIO {
-                return Ok(None);
+        self.offload("seek_hole", move |inner| {
+            let fd = inner.file.as_raw_fd();
+            // SAFETY: `fd` is the descriptor of the file that `inner` keeps open, and
+            // `lseek` only reads its scalar arguments.
+            let result = unsafe { libc::lseek(fd, off, libc::SEEK_HOLE) };
+            if result < 0 {
+                let err = Errno::last();
+                if err == Errno::ENXIO {
+                    return Ok(None);
+                }
+                return Err(err.into());
             }
-            return Err(err.into());
-        }
-        let val = u64::try_from(result)
-            .context(format!("seek_hole returned negative offset {result}"))?;
-        Ok(Some(val))
+            let val = u64::try_from(result)
+                .context(format!("seek_hole returned negative offset {result}"))?;
+            Ok(Some(val))
+        })
+        .await
     }
 
     /// Offloaded: releasing space is real filesystem work — on Linux, freeing
