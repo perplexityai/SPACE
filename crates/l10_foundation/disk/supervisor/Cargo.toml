@@ -1,0 +1,29 @@
+[package]
+name = "pplx-space-disk-supervisor"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+async-trait = { workspace = true }
+nix = { workspace = true, features = ["dir", "fs"] }
+pplx-space-disk-record = { workspace = true }
+pplx-space-keyed-lock = { workspace = true }
+pplx-space-metrics-emit = { workspace = true }
+pplx-space-procfs = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+tracing = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }

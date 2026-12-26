@@ -6876,6 +6876,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "pplx-space-disk-supervisor"
+version = "0.8.3"
+dependencies = [
+ "async-trait",
+ "nix 0.31.3",
+ "pplx-space-disk-record",
+ "pplx-space-keyed-lock",
+ "pplx-space-metrics-emit",
+ "pplx-space-procfs",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.20",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "pplx-space-domain-name"
 version = "0.8.3"
 dependencies = [

@@ -591,7 +591,8 @@ fn decode_after(bytes: &[u8]) -> Result<(Record, Option<Replaced>), RecordError>
             bind_counter,
         });
     // Serde takes more than one text for a record. Only the one that this
-    // crate writes is a record file, so equal records have equal files.
+    // crate writes is a record file, so equal records with the same kept
+    // fields have equal files.
     if file_bytes(&record, replaced)? != bytes {
         return Err(RecordError::Malformed(Malformed::OtherBytes));
     }

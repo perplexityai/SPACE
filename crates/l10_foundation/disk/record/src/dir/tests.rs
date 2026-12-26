@@ -342,12 +342,13 @@ fn a_digest_is_64_lower_case_hex_characters_for_the_check_and_for_a_read() {
 #[test]
 fn a_change_under_another_identity_is_refused_and_writes_nothing() {
     type Verb = fn(&RecordDir, &Identity<'_>) -> Result<(), RecordError>;
-    let verbs: [Verb; 5] = [
+    let verbs: [Verb; 6] = [
         |dir, identity| dir.set_phase(identity, Phase::Serving),
         |dir, identity| dir.set_list_version(identity, 9),
         |dir, identity| dir.note_recovery(identity, 5).map(drop),
         |dir, identity| dir.seal(identity, id(1000), sealed(1000), next(1001)),
         |dir, identity| dir.remove(identity),
+        |dir, identity| dir.remove_stored(identity).map(drop),
     ];
     let start = record(1);
     let (temp, dir) = with(&start);
@@ -1387,7 +1388,8 @@ fn an_attach_is_refused_while_the_old_record_is_not_at_rest() {
 #[test]
 fn a_replace_whose_directory_sync_failed_is_repeated_and_answers_as_the_first_call() {
     let (temp, dir, old) = rested(1);
-    let new = attached(&old);
+    let mut new = attached(&old);
+    new.bind_counter += 1;
     let replace = |new: &Record| dir.replace(&old.identity(), Replace::Attach(new.clone()));
     // The directory sync of the first call fails. The new record is in
     // place already.
@@ -1405,7 +1407,7 @@ fn a_replace_whose_directory_sync_failed_is_repeated_and_answers_as_the_first_ca
     // Another record under the old identity is not a repeat.
     let mut other = new.clone();
     other.node_counter += 1;
-    assert_refused!(replace(&other), RecordError::OtherOwner);
+    assert_refused!(replace(&other), RecordError::OtherBind);
     assert_eq!(file(&temp), before);
 }
 
@@ -1456,7 +1458,8 @@ fn only_the_replaced_identity_gets_the_answer_of_a_repeat() {
 #[test]
 fn a_repeat_of_a_replace_with_another_bind_counter_is_refused() {
     let (temp, dir, old) = rested(1);
-    let new = attached(&old);
+    let mut new = attached(&old);
+    new.bind_counter += 1;
     let written = dir
         .replace(&old.identity(), Replace::Attach(new.clone()))
         .unwrap();
@@ -1770,4 +1773,174 @@ fn an_attach_whose_list_turns_two_layers_round_is_refused() {
     listed(&mut new);
     let refused = attach_to(&temp, &dir, &old, new);
     assert_refused!(refused, RecordError::ListTurnsLayers);
+}
+
+#[test]
+fn only_the_record_that_a_replace_wrote_counts_as_that_replace() {
+    let old = record(2);
+    let new = attached(&old);
+    // What the replace wrote: the new record with the layer files of the old.
+    let mut there = new.clone();
+    for (layer, had) in there.layers.iter_mut().zip(&old.layers) {
+        layer.local.clone_from(&had.local);
+    }
+    assert!(is_replaced(&there, &old.identity(), &new));
+    let mut other = old.clone();
+    other.bind_counter -= 1;
+    assert!(is_replaced(&there, &other.identity(), &new));
+    let mut other = old.clone();
+    other.volume_id = "volume-b".into();
+    assert!(!is_replaced(&there, &other.identity(), &new));
+    let mut different = new.clone();
+    different.holder = "holder-b".into();
+    assert!(!is_replaced(&there, &old.identity(), &different));
+    let mut different = new.clone();
+    different.layers[0].size += 1;
+    assert!(!is_replaced(&there, &old.identity(), &different));
+}
+
+#[test]
+fn a_listed_layer_may_leave_out_what_the_record_has_and_may_say_nothing_else() {
+    let here = record(1).layers.remove(0);
+    let bare = Layer {
+        key: None,
+        local: None,
+        ..here.clone()
+    };
+    let mut no_digest = here.clone();
+    no_digest.local.as_mut().unwrap().digest = None;
+    for listed in [&here, &bare, &no_digest] {
+        assert!(here.is_listed_as(listed), "{listed:?}");
+    }
+    let mut size = here.clone();
+    size.size += 1;
+    let mut key = here.clone();
+    key.key = Some("key-other".to_owned());
+    let mut file = here.clone();
+    file.local.as_mut().unwrap().file = "layer-other".to_owned();
+    let mut digest = here.clone();
+    digest.local.as_mut().unwrap().digest = Some("2".repeat(64));
+    for listed in [&size, &key, &file, &digest] {
+        assert!(!here.is_listed_as(listed), "{listed:?}");
+    }
+    // What the record does not have, a list cannot bring in.
+    let with_key = Layer {
+        local: None,
+        ..here.clone()
+    };
+    let with_file = Layer {
+        key: None,
+        ..here.clone()
+    };
+    for listed in [&with_key, &with_file] {
+        assert!(!bare.is_listed_as(listed), "{listed:?}");
+    }
+}
+
+#[test]
+fn a_read_of_any_boot_gives_the_record_of_another_boot_and_writes_nothing() {
+    let (temp, dir) = open();
+    assert_eq!(dir.read_of_any_boot().unwrap(), None);
+    let mut start = record(1);
+    start.boot_id = "boot-z".into();
+    dir.create(&start).unwrap();
+    let before = file(&temp);
+    assert_refused!(dir.read(BOOT), RecordError::OtherBoot);
+    assert_eq!(dir.read_of_any_boot().unwrap(), Some(start));
+    assert_eq!(file(&temp), before);
+    // A record that cannot be read is an error, never no record.
+    std::fs::write(temp.path().join(RECORD_FILE), b"{").unwrap();
+    let cut = dir.read_of_any_boot();
+    assert!(cut.is_err(), "{cut:?}");
+}
+
+/// Every change of a record that has the tag beside it, each after a new
+/// open: the change works and the file reads.
+#[test]
+fn every_change_keeps_the_replaced_owners_tag() {
+    let (temp, dir, old) = rested(1);
+    let new = dir
+        .replace(&old.identity(), Replace::Attach(attached(&old)))
+        .unwrap();
+    drop(dir);
+    let open = || RecordDir::open(temp.path()).unwrap();
+    let who = new.identity();
+    open().set_phase(&who, Phase::Serving).unwrap();
+    open().set_list_version(&who, new.list_version + 1).unwrap();
+    assert_eq!(open().note_recovery(&who, 5).unwrap(), [5]);
+    open()
+        .seal(&who, new.write.id, sealed(2000), next(2001))
+        .unwrap();
+    open().rest(&who, id(2001)).unwrap();
+    let rested = open().read(BOOT).unwrap().unwrap();
+    assert!(rested.at_rest);
+    let tags = |temp: &TempDir| {
+        let text = String::from_utf8(file(temp).0).unwrap();
+        text.matches("replaced_owner_tag").count()
+    };
+    assert_eq!(tags(&temp), 1);
+    let text = String::from_utf8(file(&temp).0).unwrap();
+    assert!(text.contains(&format!("\"replaced_owner_tag\":{},", old.owner_tag)));
+    let mut third = attached(&rested);
+    let write = next(3000);
+    (third.write.id, third.write.data, third.write.index) = (write.id, write.data, write.index);
+    third.bind_counter += 1;
+    let third = open()
+        .replace(&rested.identity(), Replace::Attach(third))
+        .unwrap();
+    let text = String::from_utf8(file(&temp).0).unwrap();
+    assert!(text.contains(&format!("\"replaced_owner_tag\":{},", rested.owner_tag)));
+    let counter = format!("\"replaced_bind_counter\":{},", rested.bind_counter);
+    assert!(text.contains(&counter));
+    // A create with the same record is not told that the record is its own.
+    assert_refused!(open().create(&third), RecordError::Exists);
+    open().remove(&third.identity()).unwrap();
+    assert_eq!(open().read(BOOT).unwrap(), None);
+}
+
+/// The identity of the record that is there now is not the identity that was
+/// replaced: it gets no answer of a repeat.
+#[test]
+fn the_current_identity_gets_no_answer_of_a_repeat() {
+    let (temp, dir, old) = rested(1);
+    let new = attached(&old);
+    let there = dir
+        .replace(&old.identity(), Replace::Attach(new.clone()))
+        .unwrap();
+    let before = file(&temp);
+    let refused = dir.replace(&there.identity(), Replace::Attach(new));
+    assert_refused!(refused, RecordError::NotAtRest { .. });
+    assert_eq!(file(&temp), before);
+}
+
+/// A bind counter one over the replaced one is not the replaced identity.
+#[test]
+fn an_identity_one_bind_counter_ahead_gets_no_answer_of_a_repeat() {
+    let (temp, dir, old) = rested(1);
+    let new = attached(&old);
+    dir.replace(&old.identity(), Replace::Attach(new.clone()))
+        .unwrap();
+    let before = file(&temp);
+    let mut ahead = old.clone();
+    ahead.bind_counter += 1;
+    let refused = dir.replace(&ahead.identity(), Replace::Attach(new));
+    assert_refused!(refused, RecordError::OtherBind);
+    assert_eq!(file(&temp), before);
+}
+
+#[test]
+fn a_remove_of_stored_layers_leaves_a_record_with_a_layer_that_has_no_key() {
+    let (temp, dir, old) = rested(1);
+    let new = dir
+        .replace(&old.identity(), Replace::Attach(attached(&old)))
+        .unwrap();
+    let layer = SealedLayer {
+        key: None,
+        ..sealed(2000)
+    };
+    dir.seal(&new.identity(), new.write.id, layer, next(2001))
+        .unwrap();
+    let before = file(&temp).0;
+    assert!(!dir.remove_stored(&new.identity()).unwrap());
+    assert_eq!(file(&temp).0, before);
 }
