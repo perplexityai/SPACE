@@ -3,7 +3,7 @@ name: Quarantined smoke backlog (non-blocking)
 on:
   workflow_call:
     secrets:
-      BB_RW_KEY:
+      BB_RBE_KEY:
         required: false
   workflow_dispatch:
 
@@ -24,7 +24,7 @@ jobs:
     permissions:
       contents: read
     env:
-      BB_RW_KEY: ${{ secrets.BB_RW_KEY }}
+      BB_RBE_KEY: ${{ secrets.BB_RBE_KEY }}
       BB_READ_ONLY: "1"
       SPACE_SMOKE_SCENARIO_PACKAGES: ""
     steps:

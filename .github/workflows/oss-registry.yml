@@ -21,7 +21,7 @@ permissions:
   contents: read
 
 env:
-  BB_RW_KEY: ${{ secrets.BB_RW_KEY }}
+  BB_RBE_KEY: ${{ secrets.BB_RBE_KEY }}
   BB_READ_ONLY: "1"
 
 jobs:

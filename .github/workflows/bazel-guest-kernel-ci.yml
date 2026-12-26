@@ -3,6 +3,8 @@ name: Bazel Guest Kernel CI
 on:
   workflow_call:
     secrets:
+      BB_RBE_KEY:
+        required: false
       BB_RW_KEY:
         required: false
   workflow_dispatch:
@@ -13,6 +15,12 @@ concurrency:
 
 permissions:
   contents: read
+
+env:
+  # Weakened Safeguards Are Justified: the read-only BuildBuddy key is outside
+  # the ci environment so same-repository PRs get RBE and cache reads. GitHub
+  # withholds it from fork PRs, which build locally.
+  BB_RBE_KEY: ${{ secrets.BB_RBE_KEY }}
 
 jobs:
   guest-kernel:
@@ -25,7 +33,7 @@ jobs:
     # hermetic QEMU TCG boot smoke tests on RBE alongside the shell unit tests.
     environment: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE' && 'ci' || '' }}
     env:
-      BB_RW_KEY: ${{ secrets.BB_RW_KEY }}
+      BB_RW_KEY: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE' && secrets.BB_RW_KEY || '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

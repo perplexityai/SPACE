@@ -467,16 +467,15 @@ Two reusable workflows run the Bazel Kind lanes on
   (`Bazel Kind Direct CI`).** Runs on affected pull requests, nightly, pushes to `main`,
   and `workflow_dispatch` as a 5-shard matrix, one job per
   `bazel test --config=kind-test-hooks //bazel/systemtest:kind_direct_smoke_shard_<n>_test`.
-  - **BuildBuddy key:** Same-repository PRs, scheduled and manual runs use
-    `secrets.BB_RW_KEY` for RBE and the remote cache without uploading local
-    results. GitHub withholds the secret from fork PRs, so those run Bazel
-    locally without RBE or the remote cache. Local results are uploaded only on
-    `push` events to `refs/heads/main` in `perplexityai/SPACE`, where the job
-    uses `environment: ci`.
+  - **BuildBuddy keys:** Same-repository PRs, nightly and manual runs use the
+    read-only `secrets.BB_RBE_KEY` for RBE and cache reads. GitHub withholds
+    secrets from fork PRs, so those build on the runner without RBE or the
+    remote cache. Write access (`secrets.BB_RW_KEY`, gated by
+    `environment: ci`) is enabled strictly on `push` events to
+    `refs/heads/main` in `perplexityai/SPACE`.
 - **[`.github/workflows/bazel-kind-matrix-ci.yml`](../../.github/workflows/bazel-kind-matrix-ci.yml)
-  (`Bazel Kind Matrix CI`).** Its test jobs use
-  `secrets.BB_RW_KEY` when available, with `BB_READ_ONLY: "1"` so they never
-  upload local results, and run:
+  (`Bazel Kind Matrix CI`).** Uses read-only BuildBuddy access
+  (`BB_RBE_KEY`, `BB_READ_ONLY: "1"`) to pull cached RBE artifacts and runs:
   - `kind-smoke`: 14-shard Kubernetes + Firecracker smoke matrix
     (`//bazel/systemtest:kind_smoke_shard_{1..14}_test`,
     `telemetry_mode="otel"`, `storage_credentials="exchange"`) on `main` pushes

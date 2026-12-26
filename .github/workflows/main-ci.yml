@@ -50,7 +50,7 @@ jobs:
         id: launcher
         timeout-minutes: 10
         env:
-          BB_RW_KEY: ${{ secrets.BB_RW_KEY }}
+          BB_RBE_KEY: ${{ secrets.BB_RBE_KEY }}
         run: >-
           bazel run --output_groups=-clippy_checks,-rustfmt_checks
           --script_path="$RUNNER_TEMP/infra-images" //ci/scripts:infra_images
@@ -67,7 +67,7 @@ jobs:
         if: ${{ !cancelled() && steps.launcher.outcome == 'success' }}
         timeout-minutes: 15
         env:
-          BB_RW_KEY: ${{ secrets.BB_RW_KEY }}
+          BB_RBE_KEY: ${{ secrets.BB_RBE_KEY }}
         run: >-
           bazel run --output_groups=-clippy_checks,-rustfmt_checks
           --script_path="$RUNNER_TEMP/kind-node-push" //bazel/kind_node:push
@@ -85,7 +85,7 @@ jobs:
     permissions:
       contents: read
     secrets:
-      BB_RW_KEY: ${{ secrets.BB_RW_KEY }}
+      BB_RBE_KEY: ${{ secrets.BB_RBE_KEY }}
 
   # Bazel build and test of //..., lint, migration guards checked per landed
   # commit, the main-only tests, the Windows guest tests, and the bazel-diff
@@ -98,6 +98,7 @@ jobs:
       actions: read
       contents: read
     secrets:
+      BB_RBE_KEY: ${{ secrets.BB_RBE_KEY }}
       BB_RW_KEY: ${{ secrets.BB_RW_KEY }}
 
   bazel_host_tests:
@@ -106,7 +107,7 @@ jobs:
     permissions:
       contents: read
     secrets:
-      BB_RW_KEY: ${{ secrets.BB_RW_KEY }}
+      BB_RBE_KEY: ${{ secrets.BB_RBE_KEY }}
 
   bazel_dependency_vetting:
     if: github.repository == 'perplexityai/SPACE'
@@ -114,7 +115,7 @@ jobs:
     permissions:
       contents: read
     secrets:
-      BB_RW_KEY: ${{ secrets.BB_RW_KEY }}
+      BB_RBE_KEY: ${{ secrets.BB_RBE_KEY }}
 
   bazel_gateway_traffic:
     if: github.repository == 'perplexityai/SPACE'
@@ -122,7 +123,7 @@ jobs:
     permissions:
       contents: read
     secrets:
-      BB_RW_KEY: ${{ secrets.BB_RW_KEY }}
+      BB_RBE_KEY: ${{ secrets.BB_RBE_KEY }}
 
   main-artifacts:
     if: github.repository == 'perplexityai/SPACE'
@@ -130,6 +131,7 @@ jobs:
     permissions:
       contents: read
     secrets:
+      BB_RBE_KEY: ${{ secrets.BB_RBE_KEY }}
       BB_RW_KEY: ${{ secrets.BB_RW_KEY }}
 
   # Publishes the images main-artifacts verified to the private ECR
@@ -149,6 +151,7 @@ jobs:
       contents: read
       id-token: write
     env:
+      BB_RBE_KEY: ${{ secrets.BB_RBE_KEY }}
       BAZEL_RELEASE_CONFIGS: ${{ needs.main-artifacts.outputs.release_configs }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -162,9 +165,8 @@ jobs:
       - name: Build the push scripts
         shell: bash
         env:
-          # main-artifacts already built and uploaded these outputs, so read
-          # them from the cache without uploading local results.
-          BB_RW_KEY: ${{ secrets.BB_RW_KEY }}
+          # This job has no BuildBuddy writer key; main-artifacts already
+          # built and uploaded these outputs, so read them from the cache.
           BB_READ_ONLY: "1"
         run: |
           set -euo pipefail
@@ -217,6 +219,7 @@ jobs:
     permissions:
       contents: read
     secrets:
+      BB_RBE_KEY: ${{ secrets.BB_RBE_KEY }}
       BB_RW_KEY: ${{ secrets.BB_RW_KEY }}
 
   bazel_kind_matrix:
@@ -228,6 +231,7 @@ jobs:
       contents: read
       packages: read
     secrets:
+      BB_RBE_KEY: ${{ secrets.BB_RBE_KEY }}
       BB_RW_KEY: ${{ secrets.BB_RW_KEY }}
 
   bazel_kind_direct:
@@ -237,6 +241,7 @@ jobs:
       contents: read
       packages: read
     secrets:
+      BB_RBE_KEY: ${{ secrets.BB_RBE_KEY }}
       BB_RW_KEY: ${{ secrets.BB_RW_KEY }}
 
   space-ci:

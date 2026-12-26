@@ -48,19 +48,23 @@ case "$command" in
     exec "${BAZEL_REAL:?}" "${startup[@]}" "$command" "${common_flags[@]}" "$@"
     ;;
   build|test|run|coverage|fetch|aquery|cquery)
-    upload=--noremote_upload_local_results
-    # Only primary main-push jobs upload local results, and they require the
-    # key. Jobs that execute host-local tests (service-backed and privileged
-    # Rust suites) set BB_READ_ONLY=1 so they never upload local test results.
+    # Only primary main-push jobs hold the writer key and upload local results.
+    # Everything else reads through the read-only BB_RBE_KEY. Jobs on main that
+    # execute host-local tests (service-backed and privileged Rust suites) set
+    # BB_READ_ONLY=1 so they never upload local test results.
     if [[ "${BB_READ_ONLY:-}" != "1" &&
           "${GITHUB_EVENT_NAME:-}" == push && "${GITHUB_REF:-}" == refs/heads/main &&
           "${GITHUB_REPOSITORY:-}" == perplexityai/SPACE &&
           "$(git -C "${GITHUB_WORKSPACE:?}" rev-parse HEAD)" == "${GITHUB_SHA:-}" ]]; then
       : "${BB_RW_KEY:?Main CI requires the BuildBuddy writer key BB_RW_KEY}"
+      key=$BB_RW_KEY
       upload=--remote_upload_local_results
-    elif [[ -z "${BB_RW_KEY:-}" ]]; then
+    elif [[ -n "${BB_RBE_KEY:-}" ]]; then
+      key=$BB_RBE_KEY
+      upload=--noremote_upload_local_results
+    else
       # GitHub withholds secrets from fork pull requests.
-      echo "::warning::BB_RW_KEY is unset; running Bazel locally without BuildBuddy RBE/cache." >&2
+      echo "::warning::BB_RBE_KEY is unset; running Bazel locally without BuildBuddy RBE/cache." >&2
       exec "${BAZEL_REAL:?}" "${startup[@]}" "$command" "${common_flags[@]}" "$@"
     fi
     metadata_flags=(
@@ -74,8 +78,8 @@ case "$command" in
       metadata_flags+=("--build_metadata=RUNNER_IMAGE_VERSION=${ImageVersion}")
     fi
     exec "${BAZEL_REAL:?}" "${startup[@]}" "$command" --config=bb-workflow \
-      "--remote_header=x-buildbuddy-api-key=$BB_RW_KEY" \
-      "--bes_header=x-buildbuddy-api-key=$BB_RW_KEY" \
+      "--remote_header=x-buildbuddy-api-key=$key" \
+      "--bes_header=x-buildbuddy-api-key=$key" \
       "${common_flags[@]}" "$upload" \
       "${metadata_flags[@]}" "$@"
     ;;

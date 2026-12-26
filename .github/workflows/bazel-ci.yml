@@ -3,6 +3,8 @@ name: Bazel CI
 on:
   workflow_call:
     secrets:
+      BB_RBE_KEY:
+        required: false
       BB_RW_KEY:
         required: false
   workflow_dispatch:
@@ -17,6 +19,9 @@ concurrency:
   group: bazel-ci-${{ github.event_name }}-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+env:
+  BB_RBE_KEY: ${{ secrets.BB_RBE_KEY }}
+
 jobs:
   bazel:
     name: Bazel build and test
@@ -27,7 +32,7 @@ jobs:
       windows_guest_tests_artifact: windows-guest-tests-${{ github.run_id }}-${{ github.run_attempt }}
     environment: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE' && 'ci' || '' }}
     env:
-      BB_RW_KEY: ${{ secrets.BB_RW_KEY }}
+      BB_RW_KEY: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE' && secrets.BB_RW_KEY || '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -48,7 +53,15 @@ jobs:
           )
           bep_json="$(mktemp "${RUNNER_TEMP:-/tmp}/windows-bep.XXXXXX.json")"
           trap 'rm -f "${bep_json}"' EXIT
-          bazel test "${PROFILE_FLAGS[@]}" --config=ci --build_tests_only=false \
+          # privileged-rbe tests need root. BuildBuddy gives them a microVM;
+          # without a key (fork pull requests) they run in the next step.
+          CI_CONFIG=(--config=ci)
+          if [[ -z "${BB_RBE_KEY}" && -z "${BB_RW_KEY}" ]]; then
+            CI_CONFIG+=(--config=ci-no-rbe)
+            # The non-root companions expect a root-owned installation root.
+            sudo mkdir -p /space
+          fi
+          bazel test "${PROFILE_FLAGS[@]}" "${CI_CONFIG[@]}" --build_tests_only=false \
             --build_tag_filters=-kind-direct,-kind-smoke,-kind-firewall-rules,-guest-kernel \
             --profile=bazel-profiles/test.profile.gz \
             --experimental_remote_download_regex='^bazel-out/[^/]+/bin/bazel/windows-guest-tests/.*\.exe$' \
@@ -72,6 +85,16 @@ jobs:
           for exe in "${WINDOWS_GUEST_TESTS[@]}"; do
             cp "$exe" "windows-guest-tests/$(basename "$exe")"
           done
+      # Only the test binaries are elevated, through sudo; Bazel stays non-root.
+      - name: Run privileged tests on the runner without BuildBuddy
+        if: ${{ env.BB_RBE_KEY == '' && env.BB_RW_KEY == '' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          bazel test --config=ci --config=ci-no-rbe-privileged \
+            --output_groups=-clippy_checks,-rustfmt_checks \
+            --profile=bazel-profiles/privileged.profile.gz \
+            --test_output=errors //...
       - name: Run main-only tests
         if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
         shell: bash
@@ -109,7 +132,7 @@ jobs:
     timeout-minutes: 30
     environment: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE' && 'ci' || '' }}
     env:
-      BB_RW_KEY: ${{ secrets.BB_RW_KEY }}
+      BB_RW_KEY: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE' && secrets.BB_RW_KEY || '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -248,7 +271,6 @@ jobs:
     # Weakened Safeguards Are Justified: cache publication is an optimization; PR gates fail open on cache miss.
     continue-on-error: true
     env:
-      BB_RW_KEY: ${{ secrets.BB_RW_KEY }}
       BB_READ_ONLY: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
