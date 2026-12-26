@@ -846,6 +846,9 @@ pub struct LsmtState {
     writeback: Arc<AsyncWriteback>,
 }
 
+const SPARSE_WITHOUT_INDEX: &str = "a sparse upper without an index file takes no lower layer: an open \
+takes every sector of an allocated block as written, and those would hide the lower layers";
+
 impl LSMTFile {
     /// The times that a call has gone to wait for a range or for the index.
     #[cfg(test)]
@@ -943,8 +946,7 @@ impl LSMTFile {
             rw_layout != RwLayout::Sparse
                 || rw_index_file.is_some()
                 || (lower_index.is_none() && lower_layers.is_empty()),
-            "a sparse upper without an index file takes no lower layer: an open takes every \
-             sector of an allocated block as written, and those would hide the lower layers"
+            "{SPARSE_WITHOUT_INDEX}"
         );
 
         // Not in the ported source, which takes any trailer in the last block for that of
@@ -2473,6 +2475,11 @@ impl LSMTFile {
         lowers: &LSMTReadOnlyFile,
         parent: Uuid,
     ) -> Result<(LSMTReadOnlyFile, Option<LayerDescriptor>)> {
+        // As `open`: the sealed layer would hide what its extents cover.
+        ensure!(
+            self.file_type != LSMTFileType::SparseReadWrite || self.rw_index_file.is_some(),
+            "{SPARSE_WITHOUT_INDEX}"
+        );
         ensure!(
             lowers.layers.len() < MAX_STACK_LAYERS,
             "close_seal_onto: no room for one more layer on {} lower layers",

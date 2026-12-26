@@ -10,8 +10,8 @@ use crate::lsmt_file::error::{FileError, FileErrorKind, Result, SealedNotReopene
 use crate::lsmt_file::io::virtual_file::VirtualFile;
 use crate::lsmt_file::stack::stack_files_from;
 use crate::lsmt_file::{
-    LSMTFile, LSMTFileType, LSMTReadOnlyFile, MAX_STACK_LAYERS, RwLayout, create_file_rw,
-    open_file_ro, open_file_rw, open_files_ro, stack_files, undo_unfinished_seal,
+    LSMTFile, LSMTFileType, LSMTReadOnlyFile, LayerInfo, MAX_STACK_LAYERS, RwLayout,
+    create_file_rw, open_file_ro, open_file_rw, open_files_ro, stack_files, undo_unfinished_seal,
 };
 use crate::lsmt_index::format::HeaderTrailer;
 use crate::lsmt_index::index::ReadOnlyIndex;
@@ -1003,4 +1003,27 @@ async fn a_stack_of_close_seal_onto_checks_in_order_after_a_reopen_from_its_file
             &format!("parent uuid mismatch at layer 1: got {two}, expected {MERGED}"),
         );
     }
+}
+
+/// Without its index file, the mappings of a sparse upper are its extents, which the file
+/// system gives in blocks of its own size: it is sealed onto no lower layer.
+#[tokio::test]
+async fn close_seal_onto_refuses_a_sparse_upper_without_an_index_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let layer = write_layer(&dir, "base", MIB, &[], Uuid::from_u128(1), None);
+    let lower = open_files_ro(&[layer]).await.unwrap();
+    let path = dir.path().join("upper");
+    let data = Arc::new(LocalFile::new(path.clone()).unwrap());
+    let mut info = LayerInfo::new(data, None, MIB);
+    info.rw_layout = RwLayout::Sparse;
+    info.uuid = Uuid::now_v7();
+    let file = create_file_rw(info).await.unwrap();
+    let before = std::fs::read(&path).unwrap();
+
+    let top = lower.get_uuid(0).unwrap();
+    let err = refused(file.close_seal_onto(&lower, top).await.map(drop));
+
+    let wanted = "a sparse upper without an index file takes no lower layer";
+    assert!(err.to_string().contains(wanted), "{err}");
+    assert!(std::fs::read(&path).unwrap() == before);
 }
