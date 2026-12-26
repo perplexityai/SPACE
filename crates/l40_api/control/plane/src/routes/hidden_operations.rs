@@ -11,6 +11,10 @@
 //! integration key asserting a federated owner, the org SPACE materialized for
 //! that owner, not the key's org and not the upstream org id.
 //!
+//! The operations of the volumes API are not opened by either. One flag of
+//! their own, `space-native-volume-operations`, told apart by `operation_id`,
+//! opens them, and nothing else does. See `HiddenOperationsGate::allows`.
+//!
 //! This module only answers the question, through [`visible`]. The native
 //! router's own checks that apply the answer are in
 //! [`public::hidden_operations`](super::public::hidden_operations).
@@ -22,6 +26,7 @@ use pplx_space_accounts::OrgId;
 use pplx_space_env_vars::env_flag;
 use pplx_space_feature_flags::{
     Attributes, FeatureFlagClient, SPACE_NATIVE_HIDDEN_OPERATIONS_FLAG,
+    SPACE_NATIVE_VOLUME_OPERATIONS_FLAG,
 };
 use pplx_space_public_api::routes::NativeOperation;
 
@@ -114,12 +119,43 @@ impl HiddenOperationsGate {
         })
     }
 
-    /// Whether `org_id` may use `operation`. Every operation not marked hidden
-    /// is always visible. The env list opens an org whatever the flag says;
+    /// Whether `org_id` may use `operation`. An operation not marked hidden
+    /// is always visible, unless it is a volume operation. The env list opens an org whatever the flag says;
     /// the flag opens others only while its env master is on, and falls back
     /// closed.
+    ///
+    /// A volume operation ([`is_volume_operation`]) is the exception: only
+    /// the `space-native-volume-operations` flag opens it, for the org and the
+    /// operation id it targets. The env list, the hidden operations' flag and
+    /// its env master have no part in it. The flag falls back closed, so a
+    /// deployment with no flag provider, or with one that cannot answer, has
+    /// no volume operations.
     fn allows(&self, flags: &FeatureFlagClient, org_id: OrgId, operation: NativeOperation) -> bool {
-        if !operation.status().is_hidden_by_default() {
+        let hidden = operation.status().is_hidden_by_default();
+        self.allows_marked(flags, org_id, operation, hidden)
+    }
+
+    /// [`Self::allows`] with the hidden mark given, so tests can take it away.
+    fn allows_marked(
+        &self,
+        flags: &FeatureFlagClient,
+        org_id: OrgId,
+        operation: NativeOperation,
+        hidden: bool,
+    ) -> bool {
+        let subject = org_id.to_string();
+        let attributes = Attributes::from([(
+            "operation_id".to_owned(),
+            operation.operation_id().to_owned().into(),
+        )]);
+        if is_volume_operation(operation) {
+            return flags.bool_value_with_attributes(
+                SPACE_NATIVE_VOLUME_OPERATIONS_FLAG,
+                &subject,
+                attributes,
+            );
+        }
+        if !hidden {
             return true;
         }
         let listed = match &self.orgs {
@@ -131,13 +167,23 @@ impl HiddenOperationsGate {
             || flags.gate_enabled_with_attributes(
                 self.flag_enabled,
                 SPACE_NATIVE_HIDDEN_OPERATIONS_FLAG,
-                &org_id.to_string(),
-                Attributes::from([(
-                    "operation_id".to_owned(),
-                    operation.operation_id().to_owned().into(),
-                )]),
+                &subject,
+                attributes,
             )
     }
+}
+
+/// Whether `operation` belongs to the volumes API: its path is under
+/// `/v1/volumes`, or its operation id names a volume, as the id of an
+/// operation that mounts one in a sandbox does. The names decide and no list
+/// does, so an operation that the manifest gains for volumes is a volume
+/// operation here from the commit that adds it.
+pub(crate) fn is_volume_operation(operation: NativeOperation) -> bool {
+    names_volume(operation.path(), operation.operation_id())
+}
+
+fn names_volume(path: &str, operation_id: &str) -> bool {
+    path.starts_with("/v1/volumes") || operation_id.contains("Volume")
 }
 
 fn parse_orgs(raw: &str) -> Result<EnabledOrgs, HiddenOperationsConfigError> {

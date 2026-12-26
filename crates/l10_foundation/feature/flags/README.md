@@ -141,6 +141,7 @@ can match on beyond the subject.
 | `space-net-gateway-known-egress-domains` | JSON object | sandbox id | none | the deployment's local list |
 | `space-cluster-api-client-side-balancing` | boolean | `sandbox:`/`session:`/`org:` prefixed id | `cluster_id` | off |
 | `space-native-hidden-operations` | boolean | SPACE org id | `operation_id` | off |
+| `space-native-volume-operations` | boolean | SPACE org id | `operation_id` | off |
 | `space-native-inline-operations` | boolean | SPACE org id | none | on |
 | `space-snapshot-retention-config` | JSON object | cluster id | none | env-configured limits |
 | `space-idle-delete-enabled` | boolean | cluster id | none | off |
@@ -190,6 +191,11 @@ is how a deployment closes every org the flag opened without touching the flag
 source. Orgs listed in `SPACE_NATIVE_HIDDEN_OPERATIONS_ORGS` stay open either
 way. Its subject is SPACE's own org id: for a federated owner, the org SPACE
 materialized for it, not the upstream org id the integrator sends.
+
+The operations of the volumes API are opened by `space-native-volume-operations`
+alone, with the same subject and attribute. Neither the env list nor
+`space-native-hidden-operations` opens them, and without a flag provider they
+stay hidden.
 
 Sandbox-fork admission is controlled solely by `SPACE_SANDBOX_FORK_ENABLED`,
 which defaults to `true`. Set it to `false` on the API service and redeploy to
