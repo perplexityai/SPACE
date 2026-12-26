@@ -237,6 +237,78 @@ async fn close_seal_onto_lowers_takes_the_last_free_layer() {
 }
 
 #[tokio::test]
+async fn the_stack_of_the_last_free_layer_takes_a_new_write_file() {
+    let upper = Upper::created(RwLayout::LogStructured, MIB).await;
+    let file = on_lower_layers(&upper, MAX_STACK_LAYERS - 1, true).await;
+    file.write_at(0, &block(1)).await.unwrap();
+    let (stack, _) = file.close_seal_onto_lowers().await.unwrap();
+
+    let (_next_upper, next) = upper_on(&stack, RwLayout::LogStructured).await;
+    next.write_at(4096, &block(2)).await.unwrap();
+
+    let got = image(&next).await;
+    assert!(got[..BLOCK_LEN] == block(1)[..]);
+    assert!(got[4096..2 * BLOCK_LEN] == block(2)[..]);
+}
+
+/// A write file on the two layers of `stacked`, opened with `open`, which is given no id
+/// of them. `open` takes the layers newest first.
+async fn opened_on_lowers(stacked: &Stacked) -> (Upper, LSMTFile) {
+    let upper = Upper::new();
+    let mut info = upper.info(RwLayout::LogStructured, MIB);
+    info.uuid = Uuid::now_v7();
+    info.parent_uuid = Some(Uuid::from_u128(2));
+    create_file_rw(info).await.unwrap();
+    let layers: Vec<Arc<dyn VirtualFile>> = vec![
+        stacked.lower_files[1].clone(),
+        stacked.lower_files[0].clone(),
+    ];
+    let file = LSMTFile::open(
+        upper.data.clone(),
+        Some(upper.index.clone()),
+        stacked.lower.index_view(),
+        layers,
+    )
+    .await
+    .unwrap();
+    (upper, file)
+}
+
+#[tokio::test]
+async fn the_stack_of_lower_layers_given_to_open_passes_the_order_check() {
+    let stacked = Stacked::new(RwLayout::LogStructured).await;
+    let (_upper, file) = opened_on_lowers(&stacked).await;
+    file.write_at(0, &block(6)).await.unwrap();
+    let (stack, _) = file.close_seal_onto_lowers().await.unwrap();
+
+    assert_eq!(stack.get_uuid(1).unwrap(), Uuid::from_u128(2));
+    assert_eq!(stack.get_uuid(2).unwrap(), Uuid::from_u128(1));
+    let next_upper = Upper::new();
+    let mut info = next_upper.info(RwLayout::LogStructured, MIB);
+    info.uuid = Uuid::now_v7();
+    info.parent_uuid = Some(stack.get_uuid(0).unwrap());
+    let plain = create_file_rw(info).await.unwrap();
+    let next = stack_files(plain, &stack, true).await.unwrap();
+    assert!(image(&next).await[..BLOCK_LEN] == block(6)[..]);
+}
+
+#[tokio::test]
+async fn an_unread_id_of_a_lower_layer_refuses_before_the_seal() {
+    let stacked = Stacked::new(RwLayout::LogStructured).await;
+    let (_upper, file) = opened_on_lowers(&stacked).await;
+    stacked.lower_files[1].fail_next_call();
+
+    assert_message(
+        &refused(file.close_seal_onto_lowers().await),
+        "the call failed",
+    );
+
+    // Nothing is sealed, and the call can be made again.
+    file.write_at(0, &block(6)).await.unwrap();
+    file.close_seal_onto_lowers().await.unwrap();
+}
+
+#[tokio::test]
 async fn close_seal_onto_lowers_is_refused_for_lower_layers_without_a_merged_index() {
     let upper = Upper::created(RwLayout::LogStructured, MIB).await;
     let file = on_lower_layers(&upper, 1, false).await;
