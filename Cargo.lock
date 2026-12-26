@@ -6868,6 +6868,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "pplx-space-disk-mkfs"
+version = "0.8.3"
+dependencies = [
+ "libc",
+ "nix 0.31.3",
+ "tempfile",
+ "thiserror 2.0.20",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "pplx-space-disk-record"
 version = "0.8.3"
 dependencies = [
