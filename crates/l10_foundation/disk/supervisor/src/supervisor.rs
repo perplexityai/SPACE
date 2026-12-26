@@ -828,11 +828,7 @@ impl Inner {
         found
     }
 
-    /// Begins, for each volume with a failed flush that its record may not
-    /// say, one write of the failure into the record. It waits for no
-    /// volume's lock: the verb that holds one writes the failure itself or
-    /// meets [`Error::Closed`]. Each write is a task of its own, so that one
-    /// that hangs holds up no other.
+    /// The volumes whose record could not be told of a sync that still ran.
     fn doubt_unwritten(&self) -> MutexGuard<'_, BTreeSet<Uuid>> {
         let unwritten = self.doubt_unwritten.lock();
         unwritten.unwrap_or_else(PoisonError::into_inner)
@@ -851,8 +847,11 @@ impl Inner {
 
     /// The last look of a close at the syncs of devices. A sync that still
     /// runs after a short wait ([`Config::control_limit`], and at most half
-    /// the close's time) can fail with nobody left to hear it, so the record of its volume says that the writes are in doubt.
-    async fn doubt_running_syncs(&self) {
+    /// the close's time) can fail with nobody left to hear it, so the record
+    /// of its volume says that the writes are in doubt. `said` gets each
+    /// volume whose record needs no more word; the close may cut this call
+    /// anywhere, so what is not in it is not known to be said.
+    async fn doubt_running_syncs(&self, said: &mut BTreeSet<Uuid>) {
         let jobs: Vec<Job> = self
             .syncing()
             .iter()
@@ -866,9 +865,14 @@ impl Inner {
         })
         .await;
         for (volume, serve) in self.syncs_running() {
-            if let Err(error) = self.doubt(volume, serve).await {
-                tracing::error!(%volume, %error, "a sync still runs and the record does not say it");
-                self.doubt_unwritten().insert(volume);
+            match self.doubt(volume, serve).await {
+                Ok(()) => {
+                    said.insert(volume);
+                }
+                Err(error) => {
+                    tracing::error!(%volume, %error, "a sync still runs and the record does not say it");
+                    self.doubt_unwritten().insert(volume);
+                }
             }
         }
     }
@@ -891,6 +895,11 @@ impl Inner {
         self.change(&writing, volume, false, doubt).await
     }
 
+    /// Begins, for each volume with a failed flush that its record may not
+    /// say, one write of the failure into the record. It waits for no
+    /// volume's lock: the verb that holds one writes the failure itself or
+    /// meets [`Error::Closed`]. Each write is a task of its own, so that one
+    /// that hangs holds up no other.
     fn record_failures(self: &Arc<Self>, until: Option<Instant>) -> Vec<JoinHandle<()>> {
         // After a close, or with one that waits, nothing more is written.
         if !matches!(self.closed.try_read(), Ok(closed) if !*closed) {
@@ -934,8 +943,9 @@ impl Inner {
         })
         .await;
         // Before the gate shuts: the record still takes a write.
+        let mut said = BTreeSet::new();
         if turn.is_some() {
-            within(deadline, inner.doubt_running_syncs()).await;
+            within(deadline, inner.doubt_running_syncs(&mut said)).await;
         }
         let writes_ended = if turn.is_some() {
             let mut gate = Box::pin(Arc::clone(&inner.closed).write_owned());
@@ -967,6 +977,9 @@ impl Inner {
             let found = Inner::unrecorded(&entries).into_iter();
             let mut found: BTreeSet<Uuid> = found.map(|(volume, _)| volume).collect();
             found.extend(inner.doubt_unwritten().iter().copied());
+            // Also a volume that the limit left before its record said it.
+            let running = inner.syncs_running().map(|(volume, _)| volume);
+            found.extend(running.filter(|volume| !said.contains(volume)));
             found.into_iter().collect()
         };
         for &volume in &unrecorded {
@@ -1078,11 +1091,12 @@ impl Inner {
         let _ = step;
     }
 
-    /// `Ok` until a close was asked for.
+    /// Whether a close was asked for.
     pub(crate) fn closing(&self) -> bool {
         self.closing.load(SeqCst)
     }
 
+    /// `Ok` until a close was asked for.
     pub(crate) fn usable(&self) -> Result<(), Error> {
         match self.closing.load(SeqCst) {
             false => Ok(()),

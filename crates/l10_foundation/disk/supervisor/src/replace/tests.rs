@@ -2480,3 +2480,30 @@ async fn a_start_again_takes_the_intent_of_a_rest_away() {
     assert_eq!(asks(&rig), 0);
     assert!(third.endpoint(spec.id).is_some());
 }
+
+/// A seal after a rest that was not in time: the intent was one of the old
+/// write file, so the next supervisor does not put the volume at rest.
+#[tokio::test]
+async fn a_seal_takes_the_intent_of_a_rest_away() {
+    let rig = Rig::new();
+    let (first, _) = rig.start().await;
+    let spec = rig.spec(1);
+    first.serve(spec.clone()).await.unwrap();
+    *lock(&rig.control.script) = Some(VecDeque::from([Step::Hangs]));
+    let rested = first.rest(spec.id, SECOND).await.unwrap();
+    assert_eq!(rested, Rested::NotInTime);
+    assert!(rig.record(spec.id).unwrap().rest_asked);
+    *lock(&rig.control.script) = None;
+    seal_now(&rig, &first, spec.id).await;
+    assert!(!rig.record(spec.id).unwrap().rest_asked);
+    first.close().await.unwrap();
+    rig.calls();
+    let (next, _) = rig.start().await;
+    assert_eq!(asks(&rig), 0);
+    let record = rig.record(spec.id).unwrap();
+    assert!(
+        !record.at_rest && record.phase == Phase::Serving,
+        "{record:?}"
+    );
+    assert!(next.endpoint(spec.id).is_some());
+}
