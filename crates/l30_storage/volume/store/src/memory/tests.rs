@@ -1172,7 +1172,9 @@ impl World {
 
     async fn stop(&self) {
         let mut tx = self.db.begin().await;
-        tx.end_sandbox_attachments(self.sandbox, EndProof::NodeHoldsNothing)
+        let open = tx.open_attachments(self.sandbox).await.unwrap();
+        let ids: Vec<_> = open.iter().map(|row| row.attachment_id).collect();
+        tx.end_attachments(&ids, EndProof::NodeHoldsNothing)
             .await
             .unwrap();
         tx.commit().unwrap();
@@ -1293,22 +1295,18 @@ async fn a_registered_merged_layer_with_no_object_has_a_day() {
 
 #[tokio::test]
 async fn each_kind_of_seal_stops_at_its_stack_limit() {
-    let w = World::new().await;
-    let open = w.mounted().await;
-    let mut layers = Vec::new();
     for (kind, limit) in [
         (SealKind::Timed, TIMED_STACK_LAYERS),
         (SealKind::Checkpoint, CHECKPOINT_STACK_LAYERS),
         (SealKind::Stop, MAX_STACK_LAYERS),
         (SealKind::Suspend, MAX_STACK_LAYERS),
     ] {
+        let w = World::new().await;
+        let open = w.mounted().await;
+        let mut layers = Vec::new();
         for depth in [limit - 1, limit] {
-            let missing = depth.saturating_sub(layers.len());
+            let missing = depth - layers.len();
             w.stored_layers(&open, &mut layers, missing).await;
-            // Suspend asks at the depth that the stop case left.
-            if layers.len() != depth {
-                continue;
-            }
             let volumes = [seal(claim(&open), layers.last().map(id_of), None)];
             let mut tx = w.db.begin().await;
             let answer = tx.check_before_seal(w.sandbox, w.node, kind, &volumes);
@@ -1320,15 +1318,17 @@ async fn each_kind_of_seal_stops_at_its_stack_limit() {
             };
             assert_eq!(answer.await.unwrap(), wanted, "{kind:?} at {depth}");
         }
-    }
-    // A start is refused as a checkpoint is, before the VM starts.
-    w.stop().await;
-    assert_eq!(
-        refusal(w.attach(&w.volumes(), &[]).await),
-        Refusal::StackFull {
-            volume_id: w.volume
+        // A start is refused as a checkpoint is, before the VM starts.
+        if kind == SealKind::Checkpoint {
+            w.stop().await;
+            assert_eq!(
+                refusal(w.attach(&w.volumes(), &[]).await),
+                Refusal::StackFull {
+                    volume_id: w.volume
+                }
+            );
         }
-    );
+    }
 }
 
 #[tokio::test]
@@ -2012,7 +2012,8 @@ async fn a_lost_machine_keeps_a_volume_that_was_never_saved() {
         why: KeptWhy::NeverSaved,
     }];
     let mut tx = w.db.begin().await;
-    let lost = tx.end_sandbox_attachments(w.sandbox, EndProof::MachineLost);
+    let ids = [one.attachment_id];
+    let lost = tx.end_attachments(&ids, EndProof::MachineLost);
     let lost = lost.await.unwrap();
     assert!(lost.ended.is_empty());
     assert_eq!(lost.kept, kept);
@@ -2022,7 +2023,7 @@ async fn a_lost_machine_keeps_a_volume_that_was_never_saved() {
     let held = refusal(started(&w, "b").await);
     assert!(matches!(held, Refusal::UnsavedAttachmentOpen { .. }));
     let mut tx = w.db.begin().await;
-    let asked = tx.end_sandbox_attachments(w.sandbox, EndProof::NodeHoldsNothing);
+    let asked = tx.end_attachments(&ids, EndProof::NodeHoldsNothing);
     assert_eq!(asked.await.unwrap().ended.len(), 1);
 }
 
@@ -2106,4 +2107,182 @@ async fn a_sandbox_delete_marks_only_volumes_of_sandbox_lifetime() {
             "{lifetime}"
         );
     }
+}
+
+#[tokio::test]
+async fn a_new_run_is_neither_idle_nor_going_down() {
+    for going_down in [true, false] {
+        let w = World::new().await;
+        w.mounted().await;
+        if going_down {
+            w.db.set_sandbox_going_down(w.sandbox).await;
+        } else {
+            w.db.set_no_active_run(w.sandbox).await;
+        }
+        w.db.set_sandbox_node(w.sandbox, w.node).await;
+        let more = [path("/more")];
+        let again = w.reserve_all(&w.request(w.volume, &more)).await;
+        assert!(again.is_ok(), "going down: {going_down}, {again:?}");
+    }
+}
+
+#[tokio::test]
+async fn one_report_names_a_new_layer_id_once() {
+    let w = World::new().await;
+    let other = w.other_volume().await;
+    let (data, more) = ([path("/data")], [path("/more")]);
+    let one = w.reserve(&w.request(w.volume, &data)).await.unwrap();
+    let two = w.reserve(&w.request(other, &more)).await.unwrap();
+    let mut tx = w.db.begin().await;
+    for (mounts, attached) in [(&data, one), (&more, two)] {
+        tx.confirm_mounted(mounts[0].mount_id, attached.attachment_id)
+            .await
+            .unwrap();
+    }
+    let open = tx.open_attachments(w.sandbox).await.unwrap();
+    tx.commit().unwrap();
+    let layer = layer_on(w.node);
+    let report: Vec<_> = open
+        .iter()
+        .map(|open| saved_volume(open, None, Some(layer.clone())))
+        .collect();
+    let mut tx = w.db.begin().await;
+    let out = tx.record_saved_state(
+        w.sandbox,
+        w.node,
+        &w.vm,
+        LocalArtifactId::new(),
+        SavedOrigin::Checkpoint,
+        &report,
+        Some(&BUCKET),
+    );
+    let layer_id = id_of(&layer);
+    assert_eq!(refusal(out.await), Refusal::LayerConflict { layer_id });
+}
+
+#[tokio::test]
+async fn a_repeated_attach_refuses_a_volume_marked_for_delete() {
+    let w = World::new().await;
+    let data = [path("/data")];
+    w.reserve_all(&w.request(w.volume, &data)).await.unwrap();
+    done(w.attach(&w.volumes(), &[]).await.unwrap());
+    w.db.set_delete_requested(w.volume).await;
+    let volume_id = w.volume;
+    assert_eq!(
+        refusal(w.attach(&w.volumes(), &[]).await),
+        Refusal::VolumeUnavailable { volume_id }
+    );
+}
+
+#[tokio::test]
+async fn a_first_save_compares_the_storage_of_the_merged_layer() {
+    let w = World::new().await;
+    let open = w.mounted().await;
+    let mut layers = Vec::new();
+    w.stored_layers(&open, &mut layers, 1).await;
+    let mut merged = MergedLayer {
+        run_top: layers[0].id,
+        parent_id: None,
+        layer: layer_on(w.node),
+    };
+    let held = claim(&open);
+    let mut tx = w.db.begin().await;
+    tx.insert_merged_layer(&held, None, &merged.layer)
+        .await
+        .unwrap();
+    let built_on = Some(id_of(&layers[0]));
+    let volumes = [seal(held, built_on, Some(&merged))];
+    let check = tx.check_before_seal(w.sandbox, w.node, SealKind::Timed, &volumes);
+    assert_eq!(check.await.unwrap(), SealCheck::Proceed);
+    merged.layer.storage = LayerStorage::S3 {
+        bucket: "elsewhere".to_owned(),
+        object_key: merged.layer.id.to_string(),
+    };
+    let new = layer_on(w.node);
+    let saved = tx.save_layer(
+        w.node,
+        &w.vm,
+        &held,
+        built_on,
+        &new,
+        Some(&BUCKET),
+        Some(&merged),
+    );
+    let why = MergedUnusable::OtherContent;
+    assert_eq!(saved.await.unwrap(), SaveLayer::MergedUnusable(why));
+}
+
+#[tokio::test]
+async fn a_stopped_attachments_node_needs_every_run_to_agree() {
+    // The next run is on the same node, on another one, or names none.
+    for next in [Some(true), Some(false), None] {
+        let w = World::new().await;
+        w.db.add_run_row(w.sandbox, w.node).await;
+        let open = w.mounted().await;
+        match next {
+            Some(true) => w.db.add_run_row(w.sandbox, w.node).await,
+            Some(false) => w.db.add_run_row(w.sandbox, NodeId::new()).await,
+            None => w.db.set_sandbox_unplaced(w.sandbox).await,
+        }
+        w.db.end_sandbox_run(w.sandbox).await;
+        let mut tx = w.db.begin().await;
+        let pin = tx.node_pin(PinBy::Sandbox(w.sandbox)).await;
+        if next == Some(true) {
+            assert_eq!(pin.unwrap(), [w.node].into());
+        } else {
+            let attachment_id = open.attachment_id;
+            assert_eq!(refusal(pin), Refusal::NodeUnknown { attachment_id });
+        }
+    }
+}
+
+#[tokio::test]
+async fn only_a_deleted_sandbox_with_no_open_run_ends_all_its_attachments() {
+    let w = World::new().await;
+    w.db.add_run_row(w.sandbox, w.node).await;
+    let open = w.mounted().await;
+    let sandbox_id = w.sandbox;
+    let refused = Refusal::SandboxNotDeleted { sandbox_id };
+    // Live; no open run but not deleted; deleted with an open run.
+    for case in 0..3 {
+        match case {
+            1 => w.db.end_sandbox_run(w.sandbox).await,
+            2 => {
+                w.db.add_run_row(w.sandbox, w.node).await;
+                w.db.remove_sandbox(w.sandbox).await;
+            }
+            _ => {}
+        }
+        let mut tx = w.db.begin().await;
+        let out = tx.end_sandbox_attachments(w.sandbox, EndProof::NodeHoldsNothing);
+        assert_eq!(refusal(out.await), refused, "case {case}");
+    }
+    w.db.end_sandbox_run(w.sandbox).await;
+    let mut tx = w.db.begin().await;
+    let out = tx.end_sandbox_attachments(w.sandbox, EndProof::NodeHoldsNothing);
+    let ended = out.await.unwrap().ended;
+    assert_eq!(ended[0].attachment_id, open.attachment_id);
+}
+
+#[tokio::test]
+async fn a_late_repeat_of_a_stop_leaves_the_new_writer_alone() {
+    let w = World::new().await;
+    let old = w.mounted().await;
+    w.end(old.attachment_id).await.unwrap();
+    w.db.set_sandbox_node(w.sandbox, w.node).await;
+    let mut tx = w.db.begin().await;
+    let volumes = w.volumes();
+    let next = tx.attach_for_new_vm(w.sandbox, w.node, "next", SLOTS, &volumes, &[]);
+    let new = done(next.await.unwrap()).volumes[0].attachment;
+    tx.commit().unwrap();
+
+    assert!(w.end(old.attachment_id).await.unwrap().is_empty());
+    let mut tx = w.db.begin().await;
+    let wide = tx.end_sandbox_attachments(w.sandbox, EndProof::NodeHoldsNothing);
+    let sandbox_id = w.sandbox;
+    assert_eq!(
+        refusal(wide.await),
+        Refusal::SandboxNotDeleted { sandbox_id }
+    );
+    assert_eq!(tx.open_attachments(w.sandbox).await.unwrap(), [new]);
 }

@@ -13,7 +13,7 @@
 //!
 //! Before a step inserts a mount, attachment or saved state, or changes
 //! `current_layer_id`, it locks the volume row and refuses a volume whose
-//! delete has been asked for.
+//! delete has been asked for; an attach does so on a repeat too.
 //!
 //! While the old expiry job runs, every verb that makes, attaches or deletes a
 //! volume also writes `bind_state = 'kept'` and the nil UUID to
@@ -220,6 +220,9 @@ pub enum Refusal {
     VolumeNotFound { volume_id: VolumeId },
     #[error("sandbox {sandbox_id} is gone")]
     SandboxGone { sandbox_id: SandboxId },
+    /// The sandbox is not deleted, or a run of it is still open.
+    #[error("sandbox {sandbox_id} is not deleted")]
+    SandboxNotDeleted { sandbox_id: SandboxId },
     #[error("volume {volume_id} holds data and cannot be added to a running sandbox")]
     VolumeHasData { volume_id: VolumeId },
     #[error("no disk slot is free for volume {volume_id}")]
@@ -290,6 +293,7 @@ impl Refusal {
                 | Self::PinnedToAnotherNode { .. }
                 | Self::NotPlacedYet { .. }
                 | Self::NodeUnknown { .. }
+                | Self::SandboxNotDeleted { .. }
                 | Self::SandboxHoldsVolume { .. }
                 | Self::VolumeDeleteUnfinished { .. }
         )
@@ -1112,7 +1116,8 @@ pub trait VolumeSteps: Send {
     /// its token stays; the sandbox's other open attachments are ended, and
     /// [`Attached::ended`] names them. When every one is reused and none is
     /// ended the answer is [`Attach::AlreadyDone`], so the same call twice
-    /// gives the same ids.
+    /// gives the same ids. A volume marked for delete is
+    /// [`Refusal::VolumeUnavailable`], on a repeat too.
     ///
     /// Volumes in `saved` (a resume) must be on that layer and get that slot;
     /// the rest get the lowest free slot. A `saved` entry whose saved state
@@ -1335,15 +1340,19 @@ pub trait VolumeSteps: Send {
     ) -> step!('a, Ended);
 
     /// Ends every open attachment of the sandbox, on the terms of
-    /// [`Self::end_attachments`]. Repeating it returns none.
+    /// [`Self::end_attachments`]. Only for a sandbox that is deleted (no row,
+    /// or a row that reads `deleted`) and has no open run row, else
+    /// [`Refusal::SandboxNotDeleted`], so that a late repeat never ends what a
+    /// new run attached. A sandbox without run rows is covered by `deleted`
+    /// alone. A stop uses [`Self::end_attachments`] with exact ids.
     fn end_sandbox_attachments<'a>(
         &'a mut self,
         sandbox_id: SandboxId,
         proof: EndProof,
     ) -> step!('a, Ended);
 
-    /// [`Self::end_sandbox_attachments`] for many sandboxes, on the same
-    /// terms: for the paths that write off a gone node, in the run's
+    /// Ends every open attachment of many sandboxes, on the terms of
+    /// [`Self::end_attachments`]: for the paths that write off a gone node, in the run's
     /// transaction, so with [`EndProof::MachineLost`].
     fn end_attachments_of_sandboxes<'a>(
         &'a mut self,
@@ -1480,7 +1489,7 @@ pub trait VolumeSteps: Send {
     /// sandbox's node ([`Refusal::NotOnSandboxNode`]), writable
     /// ([`Refusal::ReadOnly`]), `built_on` current, and room in the stack for
     /// this kind. With a merged layer also: it is registered with this
-    /// content, is this volume's, not marked for delete, stands for a run of
+    /// content and storage, is this volume's, not marked for delete, stands for a run of
     /// the volume's own layers that ends at `built_on`, and every layer under
     /// it is in the object store. Its own object is there too: the caller
     /// uploads it before it asks. On [`SealCheck::Proceed`] the merged layer's
@@ -1522,7 +1531,11 @@ pub trait VolumeSteps: Send {
     /// whatever [`Self::save_layer`] wrote in it.
     ///
     /// A stop keeps no saved state: it is one [`Self::save_layer`] for each
-    /// changed volume and then [`Self::end_sandbox_attachments`].
+    /// changed volume and then [`Self::end_attachments`] on the ids of the
+    /// run's attachments, never the sandbox-wide verb.
+    ///
+    /// Two volumes of one report with the same new layer id are refused with
+    /// [`Refusal::LayerConflict`].
     #[expect(
         clippy::too_many_arguments,
         reason = "one argument for each fact of the save"

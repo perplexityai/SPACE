@@ -669,12 +669,39 @@ impl State {
         Ok(closed)
     }
 
-    /// The node an attachment is on: that of the open run, or of the attach
-    /// once no run is open. `None` while the open run names none.
+    /// The node an attachment is on: that of the open run. With none, the one
+    /// node that every run since the attach names, or of the attach where the
+    /// sandbox has no run rows. `None` where that cannot be told.
     fn on_node(&self, row: &AttachmentRow) -> Option<NodeId> {
-        match self.runs.get(&row.sandbox_id) {
-            Some(run) => *run,
-            None => Some(row.node_id),
+        let sandbox_id = row.sandbox_id;
+        if let Some(&run) = self.runs.get(&sandbox_id)
+            && !self.idle_sandboxes.contains(&sandbox_id)
+        {
+            return run;
+        }
+        let Some(runs) = self.run_rows.get(&sandbox_id) else {
+            return Some(row.node_id);
+        };
+        let opened = self.opened_at.get(&row.id).copied().unwrap_or_default();
+        if self.unnamed_runs.get(&sandbox_id) > Some(&opened) {
+            return None;
+        }
+        let since = runs.iter().rposition(|&(seq, _)| seq < opened).unwrap_or(0);
+        let mut nodes = runs.iter().skip(since).map(|&(_, node)| node);
+        let first = nodes.next().unwrap_or(row.node_id);
+        nodes.all(|node| node == first).then_some(first)
+    }
+
+    /// Whether the sandbox-wide end may run: its row is gone and no run row of
+    /// it is open.
+    fn deleted_for_good(&self, sandbox_id: SandboxId) -> Result<(), Refusal> {
+        let open_run_row = self.run_rows.contains_key(&sandbox_id)
+            && self.runs.contains_key(&sandbox_id)
+            && !self.idle_sandboxes.contains(&sandbox_id);
+        if self.gone_sandboxes.contains(&sandbox_id) && !open_run_row {
+            Ok(())
+        } else {
+            Err(Refusal::SandboxNotDeleted { sandbox_id })
         }
     }
 
@@ -754,6 +781,10 @@ impl State {
                     && volumes.get(&row.volume_id) == Some(&row.access)
             });
         let mut ids: Vec<_> = reused.iter().map(|row| row.id).collect();
+        // Also on a repeat: no answer hands out a volume that is being deleted.
+        for &volume_id in volumes.keys() {
+            self.volume(volume_id)?;
+        }
         if stale.is_empty() && reused.len() == volumes.len() {
             return Ok(Attach::AlreadyDone(self.attached(&ids)));
         }
@@ -811,7 +842,6 @@ impl State {
             }
         }
         for (count, (&volume_id, &access)) in volumes.iter().enumerate() {
-            self.volume(volume_id)?;
             if reused.iter().any(|row| row.volume_id == volume_id) {
                 continue;
             }
@@ -1534,7 +1564,10 @@ impl State {
         };
         if row.layer.volume_id != ours {
             Some(No::OtherVolume)
-        } else if !same_file(&row.layer, &merged.layer) || row.layer.parent_id != merged.parent_id {
+        } else if !same_file(&row.layer, &merged.layer)
+            || row.layer.storage != merged.layer.storage
+            || row.layer.parent_id != merged.parent_id
+        {
             Some(No::OtherContent)
         } else if self.deleting(merged.layer.id) {
             Some(No::MarkedForDelete)
@@ -1929,6 +1962,14 @@ impl State {
     ) -> Result<SaveOutcome, Refusal> {
         for new in volumes.iter().filter_map(|saved| saved.new_layer.as_ref()) {
             sized(new)?;
+        }
+        let mut new_ids = BTreeSet::new();
+        for new in volumes.iter().filter_map(|saved| saved.new_layer.as_ref()) {
+            if !new_ids.insert(new.id) {
+                return Err(Refusal::LayerConflict {
+                    layer_id: layer_id(new.id),
+                });
+            }
         }
         let target = |saved: &SavedVolume| {
             saved
@@ -2364,6 +2405,7 @@ impl VolumeSteps for MemTx {
             "end_sandbox_attachments",
             |answer: &Ended| !answer.ended.is_empty(),
             |state| {
+                state.deleted_for_good(sandbox_id)?;
                 let ids = state.open_ids(sandbox_id);
                 Ok::<_, Refusal>(state.end_by(&ids, proof))
             },

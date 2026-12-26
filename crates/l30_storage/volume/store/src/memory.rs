@@ -123,6 +123,8 @@ struct State {
     /// The runs of a sandbox that has run rows, in order. One with none here
     /// stands for a sandbox that has no rows to read.
     run_rows: BTreeMap<SandboxId, Vec<(u64, NodeId)>>,
+    /// Where in that order the newest run row with no node was made.
+    unnamed_runs: BTreeMap<SandboxId, u64>,
     /// Where in that order each attachment was made.
     opened_at: BTreeMap<VolumeAttachmentId, u64>,
     /// Ended attachments under which nothing was ever written.
@@ -261,10 +263,16 @@ impl MemVolumes {
     async fn open_run(&self, sandbox_id: SandboxId, node: Option<NodeId>) {
         let mut state = self.state.lock().await;
         state.runs.insert(sandbox_id, node);
+        state.idle_sandboxes.remove(&sandbox_id);
+        state.going_down_sandboxes.remove(&sandbox_id);
         state.seq += 1;
         let seq = state.seq;
-        if let (Some(rows), Some(node)) = (state.run_rows.get_mut(&sandbox_id), node) {
-            rows.push((seq, node));
+        match (state.run_rows.get_mut(&sandbox_id), node) {
+            (Some(rows), Some(node)) => rows.push((seq, node)),
+            (Some(_), None) => {
+                state.unnamed_runs.insert(sandbox_id, seq);
+            }
+            (None, _) => {}
         }
     }
 
