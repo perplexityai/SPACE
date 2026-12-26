@@ -298,7 +298,8 @@ impl Drop for InflightExclusiveGuard {
 }
 
 /// The count of the write tasks of one write file that have not ended, under its uuid, so
-/// that an open of the same files can wait for them. It holds in this process only.
+/// that an open of the same files can wait for them. An open counts itself too, and its cut
+/// of a torn index tail. It holds in this process only.
 static WRITE_TASKS: parking_lot::Mutex<BTreeMap<Uuid, Weak<watch::Sender<usize>>>> =
     parking_lot::Mutex::new(BTreeMap::new());
 
@@ -518,9 +519,9 @@ async fn undo_header(file: &Arc<dyn VirtualFile>, name: &str) -> Result<HeaderTr
 /// file is only read, and no byte that a mapping of it names is changed. It may be `None`,
 /// with `None` for its length, for a sparse upper only.
 ///
-/// A call first waits for the writes, seals and undos of the uuid that still run; one that
-/// is dropped there changes nothing. The checks and the change then run in a task of their
-/// own, which goes on when the call is dropped. A later undo and a later
+/// A call first waits for the writes, seals, undos and opens of the uuid that still run;
+/// one that is dropped there changes nothing. The checks and the change then run in a task of
+/// their own, which goes on when the call is dropped. A later undo and a later
 /// [`LSMTFile::open`] of the uuid wait for it, so they wait as long as a call on a file
 /// that hangs. A refused call changes no file.
 ///
@@ -856,6 +857,12 @@ impl LSMTFile {
         self.state.inflight.waits.load(Ordering::Acquire)
     }
 
+    /// The opens that wait for the count of `uuid`.
+    #[cfg(test)]
+    pub(crate) fn waiting_opens(uuid: Uuid) -> usize {
+        write_tasks(uuid).receiver_count()
+    }
+
     fn holding(state: LsmtState) -> Self {
         Self {
             state: Arc::new(state),
@@ -918,24 +925,13 @@ impl LSMTFile {
 
         let header = verify_ht(&rw_data_file, false, size_before).await?;
         // Not in the ported source: a write task of this write file, of a file object that
-        // is dropped or still lives, ends before its files are read.
+        // is dropped or still lives, ends before its files are read. So does another open
+        // of it and the cut of that open: this one is counted until it ends.
         let write_tasks = write_tasks(parse_uuid_field(&header.uuid).unwrap_or_else(Uuid::nil));
-        write_tasks
-            .subscribe()
-            .wait_for(|count| *count == 0)
-            .await
-            .context("wait for the write tasks")?;
-        let undone = parse_uuid_field(&header.uuid).unwrap_or_else(Uuid::nil);
-        if check_undo_mark(undone).is_err() {
-            // The mark of an undo that still runs is no failure. No undo can begin while
-            // this borrow of the count is held, so a mark that is seen then is of a dead one.
-            let mut seen = write_tasks.subscribe();
-            let _idle = seen
-                .wait_for(|count| *count == 0)
-                .await
-                .context("wait for the write tasks")?;
-            check_undo_mark(undone)?;
-        }
+        let counted = WriteTask::alone(&write_tasks).await?;
+        // No undo can begin while this open is counted, so a mark that is seen here is of
+        // an undo that did not end well.
+        check_undo_mark(parse_uuid_field(&header.uuid).unwrap_or_else(Uuid::nil))?;
         let data_file_size = rw_data_file.size().await?;
         // Not in the ported source: a shorter file has lost a part of its header block,
         // and a write at its end would land inside that block.
@@ -1121,7 +1117,15 @@ impl LSMTFile {
             })?;
         // After every refusal, so that an open that is refused changes no file.
         if let Some(ref idx_file) = rw_index_file {
-            Self::truncate_torn_index_tail(idx_file).await?;
+            // The cut can go on in the blocking pool after the caller has given up. It runs
+            // in a task of its own that keeps the count until it has ended, so that a later
+            // open cannot take records that the old length would cut off.
+            let idx_file = Arc::clone(idx_file);
+            let cut = tokio::spawn(async move {
+                let _counted = counted;
+                Self::truncate_torn_index_tail(&idx_file).await
+            });
+            cut.await.context("the cut of the torn index tail")??;
         }
 
         // A sparse upper writes in place and has no record of it until a seal.
