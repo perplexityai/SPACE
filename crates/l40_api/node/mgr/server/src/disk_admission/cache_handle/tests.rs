@@ -52,6 +52,27 @@ async fn a_node_with_no_volume_folder_has_listed_nothing_at_its_first_answer() {
     assert_eq!(listed(&handle), (0, 0));
 }
 
+/// The start waits for its first listing, also when that takes a while.
+#[tokio::test]
+async fn the_first_answer_waits_for_a_long_first_listing() {
+    const VOLUMES: u64 = 5_000;
+    let root = tempfile::tempdir().unwrap();
+    for number in 0..VOLUMES {
+        sparse_volume(root.path(), &number.to_string());
+    }
+    let handle = CacheDiskAdmissionHandle {
+        config: enabled(),
+        monitor: Arc::new(CacheDiskAdmissionMonitor::new(root.path().to_path_buf())),
+        scripted: None,
+        before_listing: None,
+    };
+
+    // The result is the disk probe's, which fails on a host with no cache disk.
+    let _ = handle.first_refresh().await;
+
+    assert_eq!(listed(&handle), (VOLUMES * GIB, 0));
+}
+
 /// Yields until `done`, moving the paused clock by `step` each time.
 async fn until(what: &str, step: Duration, mut done: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(10);
