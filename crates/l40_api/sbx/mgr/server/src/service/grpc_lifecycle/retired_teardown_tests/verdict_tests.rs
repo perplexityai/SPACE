@@ -19,6 +19,7 @@ async fn retired_execution_off_its_node_still_releases() {
             service.settle_teardown_suspend_drive(
                 refused.sandbox_id,
                 generation(GENERATION),
+                service.latest_teardown_job(refused.sandbox_id),
                 Err(refused.error.clone()),
             ),
         )
@@ -71,6 +72,7 @@ async fn an_unanswered_drive_verdict_is_asked_again_at_the_settle() {
                 service.settle_teardown_suspend_drive(
                     refused.sandbox_id,
                     generation(GENERATION),
+                    service.latest_teardown_job(refused.sandbox_id),
                     Err(error),
                 ),
             )
@@ -126,7 +128,12 @@ async fn direct_refusal_off_its_node_releases_on_the_first_drive() {
         );
         tokio::time::timeout(
             Duration::from_secs(5),
-            service.settle_teardown_suspend_drive(sandbox_id, generation(GENERATION), Err(error)),
+            service.settle_teardown_suspend_drive(
+                sandbox_id,
+                generation(GENERATION),
+                service.latest_teardown_job(sandbox_id),
+                Err(error),
+            ),
         )
         .await
         .expect("the release should complete")
@@ -177,6 +184,7 @@ async fn unanswered_probe_off_its_node_keeps_the_teardown_running() {
                 service.settle_teardown_suspend_drive(
                     refused.sandbox_id,
                     generation(GENERATION),
+                    service.latest_teardown_job(refused.sandbox_id),
                     Err(refused.error.clone()),
                 ),
             )
@@ -546,6 +554,7 @@ async fn assert_held_and_unregistered(drive: RedrivenRefusal) {
         drive.service.settle_teardown_suspend_drive(
             drive.sandbox_id,
             generation(GENERATION),
+            drive.service.latest_teardown_job(drive.sandbox_id),
             Err(error),
         ),
     )
@@ -638,6 +647,7 @@ async fn refused_new_attempt_after_an_admitted_probe_releases() {
             drive.service.settle_teardown_suspend_drive(
                 drive.sandbox_id,
                 generation(GENERATION),
+                drive.service.latest_teardown_job(drive.sandbox_id),
                 Err(error),
             ),
         )

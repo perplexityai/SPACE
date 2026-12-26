@@ -31,8 +31,8 @@ use crate::db::{
     claim_failed_restoring_sandbox_for_eviction, claim_quarantined_sandbox_for_eviction,
     claim_stopped_sandbox_for_eviction, claim_suspended_sandbox_for_eviction,
     claim_teardown_suspend_failed_sandbox_for_eviction, fail_teardown_suspend_backup_operation,
-    insert_local_artifact, insert_restore_transfer_scope, mark_cleanup_required,
-    mark_cross_node_restore_staging_failed, mark_quarantined_from_state,
+    insert_local_artifact, insert_restore_transfer_scope, latest_teardown_suspend_operation,
+    mark_cleanup_required, mark_cross_node_restore_staging_failed, mark_quarantined_from_state,
     pin_suspended_artifact_for_cleanup, publish_restored_disk_as_new,
     publish_restored_suspended_artifact, publish_restored_suspended_without_artifact,
     publish_stopped_artifact, recover_interrupted_pause_state,
@@ -195,7 +195,13 @@ fn eviction_claims_move_the_row_to_deleting_and_close_its_teardown_job() {
     begin_teardown_suspend(&conn, &stuck, generation(7), staged).unwrap();
     stage_teardown_suspend_artifact(&conn, &stuck, generation(7), staged, &snapshot_path(&stuck))
         .unwrap();
-    assert!(fail_teardown_suspend_backup_operation(&conn, &stuck, generation(7), staged).unwrap());
+    let job = latest_teardown_suspend_operation(&conn, &stuck)
+        .unwrap()
+        .unwrap()
+        .job_id;
+    assert!(
+        fail_teardown_suspend_backup_operation(&conn, &stuck, generation(7), job, staged).unwrap()
+    );
     seed_receipt(&conn, &stuck, SandboxState::Started);
     backdate(&conn, &stuck);
     assert_accepts(

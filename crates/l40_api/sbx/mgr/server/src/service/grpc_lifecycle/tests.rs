@@ -1595,6 +1595,7 @@ async fn permanently_refused_teardown_backup_marks_the_suspending_row_terminal()
             .record_teardown_suspend_driver_failure(
                 sandbox_id,
                 execution_generation,
+                service.latest_teardown_job(sandbox_id),
                 &error,
                 Some(&OrgSnapshotConfigResolution::ClusterRowMissing),
             )
@@ -1983,7 +1984,13 @@ async fn teardown_suspend_preserves_retryable_and_superseded_driver_work() {
         Status::not_found("runtime RPC object missing"),
     ] {
         service
-            .record_teardown_suspend_driver_failure(sandbox_id, generation, &error, None)
+            .record_teardown_suspend_driver_failure(
+                sandbox_id,
+                generation,
+                service.latest_teardown_job(sandbox_id),
+                &error,
+                None,
+            )
             .unwrap();
         let db = service.db.lock().unwrap();
         assert_eq!(
@@ -2062,6 +2069,7 @@ async fn teardown_suspend_registration_failure_closes_only_the_requested_generat
         .record_teardown_suspend_driver_failure(
             sandbox_id,
             generation,
+            service.latest_teardown_job(sandbox_id),
             &transient,
             Some(&OrgSnapshotConfigResolution::ClusterRowMissing),
         )
@@ -2070,6 +2078,7 @@ async fn teardown_suspend_registration_failure_closes_only_the_requested_generat
         .record_teardown_suspend_driver_failure(
             sandbox_id,
             ExecutionGeneration::new(6).unwrap(),
+            service.latest_teardown_job(sandbox_id),
             &missing,
             Some(&OrgSnapshotConfigResolution::ClusterRowMissing),
         )
@@ -2101,6 +2110,7 @@ async fn teardown_suspend_registration_failure_closes_only_the_requested_generat
             .record_teardown_suspend_driver_failure(
                 sandbox_id,
                 generation,
+                service.latest_teardown_job(sandbox_id),
                 &missing,
                 Some(&resolution),
             )
@@ -2134,6 +2144,7 @@ async fn teardown_suspend_registration_failure_closes_only_the_requested_generat
         .record_teardown_suspend_driver_failure(
             sandbox_id,
             generation,
+            service.latest_teardown_job(sandbox_id),
             &stale_missing,
             Some(&OrgSnapshotConfigResolution::ClusterRowMissing),
         )
@@ -2165,6 +2176,7 @@ async fn teardown_suspend_registration_failure_closes_only_the_requested_generat
         .record_teardown_suspend_driver_failure(
             sandbox_id,
             generation,
+            service.latest_teardown_job(sandbox_id),
             &missing,
             Some(&OrgSnapshotConfigResolution::ClusterRowMissing),
         )
@@ -2193,6 +2205,7 @@ async fn teardown_suspend_registration_failure_closes_only_the_requested_generat
         .record_teardown_suspend_driver_failure(
             sandbox_id,
             generation,
+            service.latest_teardown_job(sandbox_id),
             &missing,
             Some(&OrgSnapshotConfigResolution::ClusterRowMissing),
         )
