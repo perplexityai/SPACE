@@ -1859,3 +1859,33 @@ async fn the_cut_waits_for_an_accepted_write_whose_caller_dropped_it() {
     data.truncate(GROWN).await.unwrap();
     cut_then_seal_and_undo(&upper, &data, file, image, THREE_BLOCKS_END).await;
 }
+
+#[tokio::test]
+async fn a_refused_sync_for_undo_cuts_nothing() {
+    for (fail_sync, message) in [
+        (true, "An earlier sync of this file failed."),
+        (
+            false,
+            "an earlier append to the index file failed: no write is taken until the file is \
+             opened again",
+        ),
+    ] {
+        let w = written(Shape::Plain(RwLayout::HybridLogStructured)).await;
+        let (upper, data) = (w.upper, w.data);
+        drop(w.file);
+        data.truncate(GROWN).await.unwrap();
+        let index = Gate::new(upper.index.clone());
+        let file = LSMTFile::open(data.clone(), Some(index.clone()), None, vec![])
+            .await
+            .unwrap();
+        if fail_sync {
+            data.fail_syncs();
+            file.sync().await.unwrap_err();
+        } else {
+            index.torn.store(0, Ordering::SeqCst);
+            file.write_at(16384, &pattern(4096, 3)).await.unwrap_err();
+        }
+        assert_message(&refused(file.sync_for_undo(LIMIT).await), message);
+        assert_eq!(data.size().await.unwrap(), GROWN, "{message}");
+    }
+}

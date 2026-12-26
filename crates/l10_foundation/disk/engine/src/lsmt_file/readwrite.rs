@@ -1478,6 +1478,18 @@ impl LSMTFile {
         Ok(())
     }
 
+    /// What `sync` refuses before it calls a file. `sync_for_undo` asks it before its cut
+    /// too, so that a refused call changes nothing.
+    fn check_can_sync(&self) -> Result<()> {
+        ensure!(
+            !self.sync_failed.load(Ordering::Acquire),
+            "An earlier sync of this file failed."
+        );
+        // Not in the ported source: after a failed append to the index file the file is
+        // to be opened again, as for a write.
+        self.check_index_appends()
+    }
+
     fn advance_index_append_offset(
         &self,
         _idx: &RwLockWriteGuard<'_, ComboIndex>,
@@ -2104,8 +2116,9 @@ impl LSMTFile {
     /// had started goes on to its end in its own task, with the writes held back until
     /// then; only its own failure marks the file. It needs a runtime with a timer.
     ///
-    /// The caller must hold one write open per upper, or bytes are lost: the cut goes by the
-    /// append end of this object, and nothing here stops a second open of the same files.
+    /// The caller must hold one write open per upper, in any process, or bytes are lost: the
+    /// cut goes by the append end of this object, and nothing here stops a second open of the
+    /// same files. A new process opens them only when the old one is gone, not only killed.
     pub async fn sync_for_undo(&self, limit: Duration) -> Result<(u64, Option<u64>)> {
         let file = Self {
             state: Arc::clone(&self.state),
@@ -2129,6 +2142,7 @@ impl LSMTFile {
             joined(tokio::spawn(async move {
                 let _alone = alone;
                 let _exclusive = exclusive;
+                file.check_can_sync()?;
                 file.cut_tail_past_the_bound().await?;
                 file.sync().await?;
                 let data_len = file.rw_data_file.size().await?;
@@ -2154,8 +2168,9 @@ impl LSMTFile {
     /// open took the append end back to the last mapped one, so no mapping names a byte past
     /// it. The caller holds every range of the file.
     ///
-    /// The caller must hold one write open per upper, or bytes are lost: this object knows
-    /// only its own mappings, so the cut removes what another open wrote past its append end.
+    /// The caller must hold one write open per upper, in any process, or bytes are lost: this
+    /// object knows only its own mappings, so the cut removes what another open wrote past its
+    /// append end.
     async fn cut_tail_past_the_bound(&self) -> Result<()> {
         if self.file_type != LSMTFileType::HybridReadWrite {
             return Ok(());
@@ -2855,13 +2870,7 @@ impl VirtualFile for LSMTFile {
     async fn sync(&self) -> Result<()> {
         let _one_at_a_time = self.sync_lock.lock().await;
         self.ensure_not_replaced()?;
-        ensure!(
-            !self.sync_failed.load(Ordering::Acquire),
-            "An earlier sync of this file failed."
-        );
-        // Not in the ported source: after a failed append to the index file the file is
-        // to be opened again, as for a write.
-        self.check_index_appends()?;
+        self.check_can_sync()?;
         self.flush_group_commit()
             .await
             .inspect_err(|_| self.sync_failed.store(true, Ordering::Release))?;
