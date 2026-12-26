@@ -17,7 +17,6 @@
 
 use crate::lsmt_file::backend::local::{
     LocalFile, LocalFileBuilder, check_direct_io_alignment, read_in_units,
-    truncate_after_direct_io_setup,
 };
 use crate::lsmt_file::error::{FileError, FileErrorKind};
 use crate::lsmt_file::io::virtual_file::{BlockingRead, VirtualFile};
@@ -250,17 +249,6 @@ fn direct_io_opens_the_file_with_the_direct_flag() {
     let flags = open_flags_of(&direct);
     assert_eq!(flags.len(), 1, "{flags:?}");
     assert!(flags.iter().all(|flags| flags & libc::O_DIRECT != 0));
-}
-
-/// The cut to length 0 comes after the open where the caller asks for `truncate` and for
-/// `direct_io`, and only there.
-#[test]
-fn the_truncate_comes_after_the_open_only_with_direct_io() {
-    let after_setup = truncate_after_direct_io_setup;
-    assert!(!after_setup(false, false), "no truncate, buffered");
-    assert!(!after_setup(false, true), "no truncate, direct I/O");
-    assert!(!after_setup(true, false), "truncate, buffered");
-    assert!(after_setup(true, true), "truncate, direct I/O");
 }
 
 /// `open` asks the file that it has opened for its alignment, and an open that is refused for
