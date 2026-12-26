@@ -226,6 +226,12 @@ message AttachVolumeRequest {
   // OUTCOME_WRONG_VM and nothing is done. That refusal and
   // OUTCOME_ATTACHMENT_ENDED win over the replay of a stored answer.
   string vm_run_id = 18;
+  // How the node begins the write file. No worker reads it yet: a request that
+  // sets it is refused with UNIMPLEMENTED.
+  space.node.v1.VolumeWriteStart write_start = 19;
+  // The earlier attachments to go on from, with write_start. No worker reads it
+  // yet: a request that names one is refused with UNIMPLEMENTED.
+  repeated string go_on_from_attachment_id = 20;
 }
 
 message AttachMount {

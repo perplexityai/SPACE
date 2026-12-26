@@ -796,6 +796,11 @@ impl WorkerApi for SimWorkerApiService {
         request: Request<AttachVolumeRequest>,
     ) -> Result<Response<AttachVolumeResponse>, Status> {
         let request = request.into_inner();
+        if let Some(field) = request.unread_field() {
+            return Err(Status::unimplemented(format!(
+                "AttachVolume.{field} is not read yet"
+            )));
+        }
         let sandbox_id = request.sandbox_id.clone();
         let attach =
             |volumes: &mut crate::volumes::SimVolumes, running| volumes.attach(request, running);

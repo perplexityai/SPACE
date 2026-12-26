@@ -202,6 +202,18 @@ fn check_mounts(mounts: &[AttachMount]) -> Result<(), VolumeRequestError> {
 }
 
 impl AttachVolumeRequest {
+    /// The field this request sets that no worker reads yet. Serving the attach
+    /// without it would begin the write file in a way the caller did not ask for.
+    pub fn unread_field(&self) -> Option<&'static str> {
+        if self.write_start != 0 {
+            Some("write_start")
+        } else if !self.go_on_from_attachment_id.is_empty() {
+            Some("go_on_from_attachment_id")
+        } else {
+            None
+        }
+    }
+
     /// Checks what the worker would refuse as malformed: the IDs are present,
     /// the volume and, when given, its file system are named by UUID, each mount is named
     /// once with its path, its access is READ or WRITE, and its path and subpath
