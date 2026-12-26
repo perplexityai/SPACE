@@ -31,6 +31,17 @@ pub mod paths {
     pub const SANDBOX_CACHE_DIR: &str = "/space/cache/firecracker/sandboxes";
     /// Reserved staging directory for cross-sandbox durable artifact copies.
     pub const FORK_COPY_STAGING_DIR_NAME: &str = ".fork-copies";
+    /// The tree of every volume's files on a node. Only a volume's own
+    /// cleanup removes a file in it; ending, evicting or reaping a sandbox
+    /// removes none.
+    pub const VOLUME_CACHE_DIR: &str = "/space/cache/volumes";
+    /// Root of the volumes that are one plain file each. Only that volume's
+    /// cleanup removes its file.
+    pub const VOLUME_FILE_DIR: &str = "/space/cache/volumes/files";
+    /// Root of the volumes that are made of layers, one directory for each
+    /// volume. Only that volume's cleanup removes its directory or a file
+    /// in it.
+    pub const VOLUME_LAYER_DIR: &str = "/space/cache/volumes/layers";
     /// Firecracker jail directory root.
     pub const FIRECRACKER_JAIL_DIR: &str = "/space/cache/firecracker/jails";
     /// Firecracker's log file, in its jail root.

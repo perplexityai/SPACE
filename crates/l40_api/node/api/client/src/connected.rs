@@ -129,6 +129,18 @@ impl RuntimeClient {
         }
     }
 
+    /// A worker client on this connection with no bearer interceptor, and a
+    /// token kind. Its caller puts the token on each request itself.
+    /// The kind is the one that `RuntimeClient::new` gives `worker`; the test of
+    /// the one `authorization` header pins it for the volume calls, but does not
+    /// compare it with `worker`.
+    pub(super) fn worker_without_token(
+        &self,
+    ) -> (WorkerApiClient<GrpcClientTrace<Channel>>, SpaceBearerToken) {
+        let transport = wrap_grpc_client_channel(self.channel.clone());
+        (WorkerApiClient::new(transport), SpaceBearerToken::NodeApi)
+    }
+
     /// A client on a channel a cache keeps while `watch` is open.
     pub fn kept(
         channel: Channel,
@@ -260,6 +272,8 @@ pub fn retrying_worker_node_api(
 /// local token read/mount failure fails the call with `Status::unavailable`, not a
 /// header-less request the node rejects as a 401) and the client trace layer.
 /// Every node-api client is built through this so auth is attached in one place.
+/// The two volume calls are the one exception: they read the token themselves,
+/// before the send, inside their time limit.
 pub fn node_api_channel(
     channel: Channel,
     kind: SpaceBearerToken,
