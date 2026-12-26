@@ -485,6 +485,23 @@ pub async fn delete_volume(
     Ok(result.rows_affected() > 0)
 }
 
+/// Whether [`delete_volume`] must not be run for the volume `id`: a state
+/// word, a sandbox or a mount row holds it, although [`lock_volume_owner`] may
+/// read it as free, or some row refers to it, so that the delete would fail.
+/// `false` for no row.
+pub async fn volume_is_held(executor: impl Executor<'_>, id: Uuid) -> Result<bool, DbError> {
+    static QUERY: LazyLock<String> = LazyLock::new(|| {
+        sql!(format!(
+            "SELECT NOT {AVAILABLE_SQL} OR {HISTORY_SQL} FROM volumes v WHERE v.id = $1"
+        ))
+    });
+    let held: Option<bool> = sqlx::query_scalar(sqlx::AssertSqlSafe(QUERY.as_str()))
+        .bind(id)
+        .fetch_optional(executor.into_sqlx())
+        .await?;
+    Ok(held.unwrap_or(false))
+}
+
 /// Delete up to `max_records` expired volumes, oldest first by `created_at`
 /// and then by `id`, and return how many it deleted: 0 when none is expired.
 ///
