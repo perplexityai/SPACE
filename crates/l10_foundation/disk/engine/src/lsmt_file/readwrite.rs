@@ -1080,6 +1080,11 @@ impl LSMTFile {
         }))
     }
 
+    /// The caller gives two fresh files that nobody else holds, and gets this by creating each
+    /// of them exclusively (as `std::fs::File::create_new` does). This function cannot check it:
+    /// `VirtualFile` does not say which file is behind it, and `LocalFile::open_rw` also opens a
+    /// file that is there. A call that shares a file with another can write over its header. A
+    /// refused call may leave a header; the caller throws the pair away.
     pub async fn create(
         rw_data_file: Arc<dyn VirtualFile>,
         rw_index_file: Option<Arc<dyn VirtualFile>>,
@@ -1148,13 +1153,12 @@ impl LSMTFile {
         );
         write_header_block(&rw_data_file, &header).await?;
         // Not in the ported source: two handles of one file both look empty above, and the
-        // header of the index file would replace that of the data file. An index file that
-        // is no longer empty is the data file, which is made empty again.
+        // header of the index file would replace that of the data file. So would another
+        // call that makes the same pair. An index file that is no longer empty is refused.
         if let Some(ref idx_file) = rw_index_file
             && idx_file.size().await? != 0
         {
-            rw_data_file.truncate(0).await?;
-            bail!("create: the data file and the index file are one file");
+            return Err(refuse_taken_index(&rw_data_file, idx_file, &header).await);
         }
 
         if let Some(size) = sparse_data_size {
