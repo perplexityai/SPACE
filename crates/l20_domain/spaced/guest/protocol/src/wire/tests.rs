@@ -196,6 +196,11 @@ fn volume_failures_keep_their_wire_reason_and_code() {
         ),
         (SlotLeaving, "volume-slot-leaving", Code::FailedPrecondition),
         (
+            AttachmentEnded,
+            "volume-attachment-ended",
+            Code::FailedPrecondition,
+        ),
+        (
             PathNotDirectory,
             "volume-path-not-directory",
             Code::FailedPrecondition,

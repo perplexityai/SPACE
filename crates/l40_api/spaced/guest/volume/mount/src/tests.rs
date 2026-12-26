@@ -2855,8 +2855,9 @@ fn a_slot_with_no_call_in_progress_holds_no_lock() {
 /// the path leads into the other mount. The call fails and its undo runs.
 /// The bind is under the other mount, so the undo cannot take it off; it
 /// stays, and with it the mount at the base. The answer says that a path was
-/// bound and that the undo is not complete, and the repeat is refused for
-/// the path.
+/// bound and that the undo is not complete. The repeat is refused because
+/// its attachment ended, and a mount of a new attachment is refused for the
+/// path.
 #[test]
 fn a_mount_whose_path_another_mount_hides_right_after_the_bind_is_not_confirmed() {
     let (volumes, fake) = guest();
@@ -2889,7 +2890,14 @@ fn a_mount_whose_path_another_mount_hides_right_after_the_bind_is_not_confirmed(
     );
 
     let repeat = volumes.mount(&write_first()).unwrap_err();
-    assert_eq!(repeat.failure(), VolumeFailure::PathIsMountPoint);
+    assert_eq!(repeat.failure(), VolumeFailure::AttachmentEnded);
+
+    fake.state()
+        .host_says
+        .insert(0, Ok(Some(holds(VOLUME_ID, 2))));
+    let newer = mount_of_attachment(2, 0, FIRST, vec![root_at(PATH)]);
+    let newer = volumes.mount(&newer).unwrap_err();
+    assert_eq!(newer.failure(), VolumeFailure::PathIsMountPoint);
 }
 
 /// Each row is a failure after every test passed and before the device is
@@ -3192,6 +3200,104 @@ fn a_mount_that_fails_after_a_bind_while_the_device_is_held_says_the_undo_is_not
         );
         assert_eq!(error.aftermath(), aftermath(true, false), "{fault:?}");
         assert_eq!(fake.mount_table(), NO_MOUNT, "{fault:?}");
+    }
+}
+
+/// A mount that the guest had to undo ends its attachment, whether the undo
+/// is complete or not, and also when the failure came before the first bind.
+/// The guest refuses that attachment by name though the host still says that
+/// the volume may be mounted: the refused call reads nothing and changes
+/// nothing. It takes the unmount of that attachment, and a mount of a new
+/// one. The old one stays refused after the new one was mounted and
+/// unmounted.
+#[test]
+fn a_mount_of_an_attachment_whose_mount_was_undone_is_refused_and_a_new_attachment_is_taken() {
+    type Arrange = fn(&Fake);
+    let rows: [(&str, Arrange, VolumeMountAftermath); 3] = [
+        (
+            "the undo is complete",
+            |fake| fake.fault(Fault::Bind(PathBuf::from(PATH))),
+            aftermath(true, true),
+        ),
+        (
+            "the undo is not complete",
+            |fake| {
+                fake.fault(Fault::Bind(PathBuf::from(PATH)));
+                fake.fault(Fault::DeviceHeld);
+            },
+            aftermath(true, false),
+        ),
+        (
+            "the failure is before the first bind",
+            |fake| fake.fault(Fault::MountsRead(2)),
+            aftermath(false, true),
+        ),
+    ];
+    let ended = |volumes: &Asked, fake: &Fake, row: &str| {
+        let (changes, reads) = (fake.changes(), fake.reads());
+        let refused = volumes.mount(&write_first()).unwrap_err();
+        assert_eq!(
+            refused.failure().as_str(),
+            "volume-attachment-ended",
+            "{row}"
+        );
+        assert!(refused.message().contains("new attachment id"), "{row}");
+        assert_eq!(refused.aftermath(), NOT_KNOWN, "{row}");
+        assert_eq!(fake.changes(), changes, "{row}");
+        assert_eq!(fake.reads(), reads, "{row}");
+    };
+    for (row, arrange, left) in rows {
+        let (volumes, fake) = guest();
+        arrange(&fake);
+        let undone = volumes.mount(&write_first()).unwrap_err();
+        assert_eq!(undone.failure(), VolumeFailure::MountFailed, "{row}");
+        assert_eq!(undone.aftermath(), left, "{row}");
+        fake.state().faults.clear();
+
+        ended(&volumes, &fake, row);
+        ended(&volumes, &fake, row);
+        assert_eq!(volumes.unmount(&unmount_request(0)), Ok(()), "{row}");
+        ended(&volumes, &fake, row);
+
+        fake.state()
+            .host_says
+            .insert(0, Ok(Some(holds(VOLUME_ID, 2))));
+        let newer = mount_of_attachment(2, 0, FIRST, vec![root_at(PATH)]);
+        assert_eq!(volumes.mount(&newer), Ok(()), "{row}");
+        assert_eq!(
+            fake.mount_table(),
+            [entry(BASE, "/"), entry(PATH, "/")],
+            "{row}"
+        );
+        let newer = validate_unmount_volume(UnmountVolumeRequest {
+            slot: 0,
+            volume_id: VOLUME_ID.to_owned(),
+            vm_run_id: VM_RUN_ID.to_owned(),
+            attachment_id: attachment(2),
+            time_left: None,
+        })
+        .unwrap();
+        assert_eq!(volumes.unmount(&newer), Ok(()), "{row}");
+
+        // A host that names the old attachment again does not bring it back.
+        fake.state().host_says.remove(&0);
+        ended(&volumes, &fake, row);
+        assert_eq!(fake.mount_table(), NO_MOUNT, "{row}");
+    }
+}
+
+/// A mount that failed before the guest mounted the device undid nothing, so
+/// the same attachment may be mounted by the next call.
+#[test]
+fn a_mount_that_failed_before_the_device_was_mounted_does_not_end_its_attachment() {
+    for fault in [Fault::MountsRead(1), Fault::Mount] {
+        let (volumes, fake) = guest();
+        fake.fault(fault.clone());
+        volumes.mount(&write_first()).unwrap_err();
+        assert_eq!(fake.mount_table(), NO_MOUNT, "{fault:?}");
+        fake.state().faults.clear();
+
+        assert_eq!(volumes.mount(&write_first()), Ok(()), "{fault:?}");
     }
 }
 

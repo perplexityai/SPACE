@@ -18,12 +18,15 @@
 //! answer also says whether the volume may be mounted or is leaving: a mount
 //! is taken only of a volume that may be mounted, an unmount of both.
 //!
-//! The one thing the guest notes is the last unmount of each slot that it
+//! The guest notes two things. One is the last unmount of each slot that it
 //! answered "done": the volume and the attachment it named. A mount
 //! that names them is refused, whatever the host says, so a mount that comes
-//! after the unmount of its own attachment mounts nothing. The note is in
-//! memory: it is gone when the agent starts again, and from then on only the
-//! answer of the host keeps such a mount out.
+//! after the unmount of its own attachment mounts nothing. The other is the
+//! attachment of each mount that the guest had to undo. A mount that names
+//! one is refused, and a new attachment is needed; an unmount that names one
+//! is taken, since an undo can leave a mount behind. The notes are in
+//! memory: they are gone when the agent starts again, and from then on only
+//! the answer of the host keeps such a mount out.
 //!
 //! The mount at the base of a slot says which disk the slot has. The guest
 //! makes it before the first path of a volume and takes it off after the
@@ -588,6 +591,9 @@ pub struct Volumes<S> {
     /// only for a slot that has a disk, so the notes are no more than the
     /// disks.
     unmounted: Mutex<BTreeMap<u32, VolumeClaim>>,
+    /// The slot and the id of each attachment whose mount this guest had to
+    /// undo. An id is kept until the agent ends, one for each such mount.
+    ended: Mutex<BTreeSet<(u32, String)>>,
     clock: Arc<dyn Clock>,
     /// For each slot, the claim of an unmount that found the slot's device,
     /// and no other, at the base, and that device. It is kept for the repeat
@@ -603,6 +609,7 @@ impl<S: VolumeSystem> Volumes<S> {
             slots: Locks::default(),
             serial: Locks::default(),
             unmounted: Mutex::new(BTreeMap::new()),
+            ended: Mutex::new(BTreeSet::new()),
             clock: Arc::new(SystemClock),
             at_base: Mutex::new(BTreeMap::new()),
         }
@@ -714,14 +721,16 @@ impl<S: VolumeSystem> Volumes<S> {
     ///
     /// Before all of that the call asks `host` what the slot holds, under the
     /// lock of the slot. A call the host does not confirm, a call that names
-    /// another VM run, volume or attachment than the host does, and a call for a volume
-    /// that is leaving the slot read nothing and change nothing in the guest.
+    /// another VM run, volume or attachment than the host does, and a call
+    /// for a volume that is leaving the slot read nothing and change nothing in the guest.
     /// So a mount that waited for the lock, or that comes late, mounts
     /// nothing once the host has made the slot "leaving". A call that names
     /// the volume and attachment of the last unmount of the slot that this
     /// guest answered "done" is refused the same way, also when the host
     /// says that the volume may be mounted: a mount after that unmount needs
-    /// a new attachment id.
+    /// a new attachment id. So does a mount after one that this guest had to
+    /// undo: the attachment of that one is refused with
+    /// [`VolumeFailure::AttachmentEnded`].
     ///
     /// A request can say how long the call may wait for its turn. The time
     /// runs from the start of the call, through the wait for the call in
@@ -764,6 +773,13 @@ impl<S: VolumeSystem> Volumes<S> {
             return Err(unknown(VolumeError::new(
                 VolumeFailure::SlotLeaving,
                 "the volume is leaving the slot",
+            )));
+        }
+        let attachment = (slot, request.claim().attachment_id().to_owned());
+        if self.ended().contains(&attachment) {
+            return Err(unknown(VolumeError::new(
+                VolumeFailure::AttachmentEnded,
+                "the guest undid a mount of this attachment; a mount needs a new attachment id",
             )));
         }
         if self.unmounted().get(&slot) == Some(request.claim()) {
@@ -887,6 +903,8 @@ impl<S: VolumeSystem> Volumes<S> {
         let Err(error) = self.bind_all(&disk, &base, &held, &mut facts, slot) else {
             return Ok(());
         };
+        // Before the undo, so that no end of it lets the attachment back in.
+        self.ended().insert(attachment);
         let undone = self.release(&disk, slot, None, &mut false);
         if let Err(left) = &undone {
             tracing::warn!(
@@ -1361,6 +1379,11 @@ impl<S: VolumeSystem> Volumes<S> {
         self.unmounted
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn ended(&self) -> MutexGuard<'_, BTreeSet<(u32, String)>> {
+        // A panic of another call cannot leave a note half written.
+        self.ended.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn at_base(&self) -> MutexGuard<'_, BTreeMap<u32, (VolumeClaim, DeviceNumber)>> {

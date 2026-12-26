@@ -161,6 +161,9 @@ pub enum VolumeFailure {
     /// attachment, and a mount after it needs a new attachment id. Nothing
     /// changed in the guest.
     SlotLeaving,
+    /// This guest had to undo a mount of the attachment the call names. A
+    /// mount needs a new attachment id. Nothing changed in the guest.
+    AttachmentEnded,
     /// The mount path, or a part of it, exists and is not a directory.
     PathNotDirectory,
     /// The mount path is a directory that has entries.
@@ -201,7 +204,7 @@ pub enum VolumeFailure {
 }
 
 impl VolumeFailure {
-    pub const ALL: [Self; 28] = [
+    pub const ALL: [Self; 29] = [
         Self::EntriesInvalid,
         Self::EntriesUnsupported,
         Self::AccessInvalid,
@@ -217,6 +220,7 @@ impl VolumeFailure {
         Self::WrongVm,
         Self::SlotMismatch,
         Self::SlotLeaving,
+        Self::AttachmentEnded,
         Self::PathNotDirectory,
         Self::PathNotEmpty,
         Self::PathIsMountPoint,
@@ -250,6 +254,7 @@ impl VolumeFailure {
             Self::WrongVm => "volume-wrong-vm",
             Self::SlotMismatch => "volume-slot-mismatch",
             Self::SlotLeaving => "volume-slot-leaving",
+            Self::AttachmentEnded => "volume-attachment-ended",
             Self::PathNotDirectory => "volume-path-not-directory",
             Self::PathNotEmpty => "volume-path-not-empty",
             Self::PathIsMountPoint => "volume-path-is-mount-point",
@@ -289,6 +294,7 @@ impl VolumeFailure {
             Self::WrongVm
             | Self::SlotMismatch
             | Self::SlotLeaving
+            | Self::AttachmentEnded
             | Self::PathNotDirectory
             | Self::PathNotEmpty
             | Self::PathIsMountPoint

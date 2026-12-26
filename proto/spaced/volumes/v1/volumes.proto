@@ -61,7 +61,10 @@ message MountVolumeRequest {
   // of the slot's device off again, also the mount of the device that an
   // earlier call left. A mount that is in use stays, and the failure then
   // says `space-volume-undo-complete: false`. A directory the guest made for
-  // a path stays.
+  // a path stays. The guest then refuses each later mount of that attachment
+  // with `volume-attachment-ended`, whether the undo was complete or not: a
+  // mount after it needs a new attachment id. An unmount of the attachment is
+  // still taken. The guest keeps this in memory until its agent starts again.
   //
   // One call makes the paths of a volume. When a path of the guest shows the
   // volume already, a request whose paths all show it is a repeat: it
