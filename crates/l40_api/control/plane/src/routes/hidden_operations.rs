@@ -11,9 +11,9 @@
 //! integration key asserting a federated owner, the org SPACE materialized for
 //! that owner, not the key's org and not the upstream org id.
 //!
-//! The operations of the volumes API are not opened by either. Each has a flag
-//! of its own, `space-native-volume-operations`, and nothing else opens one.
-//! See [`HiddenOperationsGate::allows`].
+//! The operations of the volumes API are not opened by either. One flag of
+//! their own, `space-native-volume-operations`, told apart by `operation_id`,
+//! opens them, and nothing else does. See `HiddenOperationsGate::allows`.
 //!
 //! This module only answers the question, through [`visible`]. The native
 //! router's own checks that apply the answer are in
@@ -167,7 +167,11 @@ impl HiddenOperationsGate {
 /// does, so an operation that the manifest gains for volumes is a volume
 /// operation here from the commit that adds it.
 fn is_volume_operation(operation: NativeOperation) -> bool {
-    operation.path().starts_with("/v1/volumes") || operation.operation_id().contains("Volume")
+    names_volume(operation.path(), operation.operation_id())
+}
+
+fn names_volume(path: &str, operation_id: &str) -> bool {
+    path.starts_with("/v1/volumes") || operation_id.contains("Volume")
 }
 
 fn parse_orgs(raw: &str) -> Result<EnabledOrgs, HiddenOperationsConfigError> {

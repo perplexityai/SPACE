@@ -179,6 +179,23 @@ fn the_volume_operations_are_the_hidden_ones_that_name_a_volume() {
     }
 }
 
+/// The manifest has no operation that only one of the two names, so each is
+/// given alone here.
+#[test]
+fn the_path_alone_or_the_id_alone_makes_a_volume_operation() {
+    for (path, operation_id, expected) in [
+        ("/v1/volumes/{id}/attach", "attachSandbox", true),
+        ("/v1/sandboxes/{id}/mounts", "mountVolume", true),
+        ("/v1/sandboxes", "createSandbox", false),
+    ] {
+        assert_eq!(
+            names_volume(path, operation_id),
+            expected,
+            "{path} {operation_id}"
+        );
+    }
+}
+
 /// Nothing but their own flag opens a volume operation: not the env list, not
 /// the flag of the hidden operations, and not a missing or failing provider.
 /// The same settings still open the other hidden operations.

@@ -403,9 +403,10 @@ fn volume_flag_for(enabled: EnabledOrgs) -> FeatureFlagClient {
     FeatureFlagClient::from_provider(VolumeFlag(enabled))
 }
 
-/// With their flag off, every volume route answers as an unmounted one and
-/// reaches no store, also for an org that has the hidden operations on by the
-/// env list and by their flag. With the flag on the same requests are served.
+/// With their flag off, or on for another org only, every volume route answers
+/// as an unmounted one and reaches no store, also for an org that has the hidden
+/// operations on by the env list and by their flag. With the flag on the same
+/// requests are served.
 #[tokio::test]
 async fn volume_routes_are_refused_with_the_volume_flag_off() -> TestDbResult<()> {
     let db = pg_test_db().await?;
@@ -425,6 +426,10 @@ async fn volume_routes_are_refused_with_the_volume_flag_off() -> TestDbResult<()
         SPACE_NATIVE_HIDDEN_OPERATIONS_FLAG.key(),
         true,
     )]));
+    let other = OrgId::from_uuid(Uuid::from_u128(2));
+    let on_elsewhere = app(volume_flag_for(EnabledOrgs::Listed(BTreeSet::from([
+        other,
+    ]))));
     let on = app(volume_flag_for(EnabledOrgs::All));
     for prefix in ["/v1", "/api/v1"] {
         let collection = format!("{prefix}/volumes");
@@ -446,10 +451,12 @@ async fn volume_routes_are_refused_with_the_volume_flag_off() -> TestDbResult<()
                 StatusCode::NOT_FOUND,
             ),
         ] {
-            let (status, _, refused) =
-                send(&off, method.clone(), path, Some("owner"), idem, &[], body).await;
-            assert_eq!(status, StatusCode::NOT_FOUND, "{method} {path}");
-            assert_eq!(refused["message"], "route not found", "{method} {path}");
+            for closed in [&off, &on_elsewhere] {
+                let (status, _, refused) =
+                    send(closed, method.clone(), path, Some("owner"), idem, &[], body).await;
+                assert_eq!(status, StatusCode::NOT_FOUND, "{method} {path}");
+                assert_eq!(refused["message"], "route not found", "{method} {path}");
+            }
             let (status, _, served) =
                 send(&on, method.clone(), path, Some("owner"), idem, &[], body).await;
             assert_eq!(status, served_status, "{method} {path}: {served}");
