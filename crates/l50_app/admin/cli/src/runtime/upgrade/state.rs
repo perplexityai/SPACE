@@ -563,6 +563,26 @@ impl UpgradeStateStore {
         write_state_file_atomic(&self.path, file_name, &bytes, lock)
     }
 
+    pub(super) fn remove_with_lock(
+        &self,
+        lock: Option<&StateFileLock>,
+    ) -> Result<bool, StateFileError> {
+        let file_name = validate_file_path(&self.path)?;
+        if self.dry_run {
+            return Ok(false);
+        }
+        let owned_lock;
+        let lock = match lock {
+            Some(lock) => lock,
+            None => {
+                owned_lock = acquire_state_lock(&self.path, file_name)?;
+                &owned_lock
+            }
+        };
+        let existed = self.load_with_lock(Some(lock))?.is_some();
+        remove_state_file(&self.path, file_name, lock, existed)
+    }
+
     pub(super) fn reset(&self) -> Result<bool, StateFileError> {
         let file_name = validate_file_path(&self.path)?;
         if self.dry_run {
