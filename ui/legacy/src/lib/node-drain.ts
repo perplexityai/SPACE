@@ -385,10 +385,20 @@ export function holdGroup(hold: Pick<NodeHold, 'reason' | 'lifecycle' | 'counted
   }
 }
 
+// `:force-upload-local-snapshots` lists the suspended sandboxes pinned to the
+// node that have no durable snapshot and no upload in flight. A hold has one
+// reason, so the reason does not say whether a row is such a sandbox: its
+// lifecycle, placement and facts do.
+const snapshotOnlyHere = (hold: Pick<NodeHold, 'lifecycle' | 'placement' | 'facts'>) =>
+  hold.lifecycle === 'suspended' && (hold.placement === 'target' || hold.placement === 'both')
+  && !hold.facts.durable_snapshot && !hold.facts.upload_in_flight;
+
 export interface HoldGroup {
   key: HoldGroupKey;
   title: string;
   rows: NodeHold[];
+  // A row of the group is one `Upload local snapshots` lists.
+  offersUpload: boolean;
 }
 
 // The non-empty groups in `HOLD_GROUPS` order, each keeping the API's row
@@ -396,7 +406,8 @@ export interface HoldGroup {
 // first).
 export function groupHolds(holds: NodeHold[], stage: DrainStage): HoldGroup[] {
   return HOLD_GROUPS.map(({ key, title }) => ({ key, title, rows: holds.filter((h) => holdGroup(h, stage) === key) }))
-    .filter((group) => group.rows.length > 0);
+    .filter((group) => group.rows.length > 0)
+    .map((group) => ({ ...group, offersUpload: group.rows.some(snapshotOnlyHere) }));
 }
 
 // ------------------------------------------------------------- hold sentences
@@ -443,7 +454,9 @@ function heldSentence(hold: NodeHold, nowMs: number, stuckAfterSecs: number, sta
         // The API refuses Undrain on a terminating node.
         parked: `${here} The node cannot be terminated until the sandbox is deleted${phase === 'drained' ? '; Undrain returns the node to service' : ''}.`,
       };
-      return sentences[stage];
+      // The upload makes that snapshot durable; the volume still holds the node.
+      const snapshot = snapshotOnlyHere(hold) ? " It is also suspended with its only snapshot on this node's disk; uploading the snapshot does not release the node." : '';
+      return `${sentences[stage]}${snapshot}`;
     }
     case 'census_absent':
       return `The database says this sandbox is ${hold.lifecycle} here, but the node's latest sandbox report does not list it: a row with nothing behind it on the node.`;

@@ -967,7 +967,7 @@ export default function NodeDetailPage() {
                       <Space align="center" style={{ marginBottom: 6 }} wrap>
                         <Title level={5} style={{ margin: 0, fontSize: 'var(--type-body)' }}>{group.title}</Title>
                         <StatusPill tone="neutral"><span className="space-tabular">{group.rows.length}</span></StatusPill>
-                        {uploadAction && group.rows.some((h) => h.reason === 'local_only_snapshot') ? (
+                        {uploadAction && group.offersUpload ? (
                           actionButton(uploadAction, 'small')
                         ) : null}
                       </Space>
