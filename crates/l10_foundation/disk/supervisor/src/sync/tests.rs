@@ -1883,6 +1883,18 @@ impl tracing::Subscriber for ErrorLines {
     fn exit(&self, _: &tracing::span::Id) {}
 }
 
+/// Keeps this thread's ERROR lines while the guard lives.
+fn error_lines() -> (ErrorLines, tracing::subscriber::DefaultGuard) {
+    // With one subscriber alive, tracing asks only the thread that first
+    // reaches a log place, and keeps the "no" of a test without one. A second,
+    // which lives as long as the process, makes it ask them all.
+    static SECOND: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
+    SECOND.get_or_init(|| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()));
+    let lines = ErrorLines::default();
+    let guard = tracing::subscriber::set_default(lines.clone());
+    (lines, guard)
+}
+
 /// Polls a close once and drops it, as a caller does that gives up.
 async fn close_and_give_up(supervisor: &Supervisor) {
     let mut close = Box::pin(supervisor.close());
@@ -1987,8 +1999,7 @@ async fn a_close_that_passes_its_limit_writes_an_error_line() {
     let mut rig = Rig::new();
     rig.config.close_limit = Duration::from_millis(100);
     let (supervisor, _) = served(&rig).await;
-    let lines = ErrorLines::default();
-    let _guard = tracing::subscriber::set_default(lines.clone());
+    let (lines, _guard) = error_lines();
     let writing = supervisor.inner.writing().await.unwrap();
     let closed = supervisor.close().await.unwrap_err();
     assert!(!closed.writes_ended);
@@ -2116,8 +2127,7 @@ async fn until(done: impl Fn() -> bool) {
 async fn a_dropped_close_names_the_failure_it_cannot_write() {
     let rig = Rig::new();
     let (supervisor, spec, writable) = unwritten_failure(&rig).await;
-    let lines = ErrorLines::default();
-    let _guard = tracing::subscriber::set_default(lines.clone());
+    let (lines, _guard) = error_lines();
     close_and_give_up(&supervisor).await;
     until(|| {
         lock(&lines.0)
