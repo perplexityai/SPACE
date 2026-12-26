@@ -65,12 +65,14 @@ use aws_smithy_runtime_api::client::interceptors::context::{
 use aws_smithy_runtime_api::client::orchestrator::OrchestratorError;
 use aws_smithy_runtime_api::client::runtime_components::RuntimeComponents;
 use aws_smithy_types::config_bag::{ConfigBag, Storable, StoreReplace};
-use aws_smithy_types::error::display::DisplayErrorContext;
 use aws_smithy_types::error::metadata::ProvideErrorMetadata;
 use aws_smithy_types::timeout::TimeoutConfig;
 use tracing::{debug, info, warn};
 
-use crate::{S3Operation, is_s3_rate_limited};
+use crate::failure::{
+    CHECKSUM_MISMATCH, NO_ANSWER, REQUEST_ID_HEADER, cause_chain, shown_error_code, shown_upload_id,
+};
+use crate::{S3Operation, StoreFailure, is_s3_rate_limited};
 
 /// What one S3 request addresses, as far as the request input names it.
 /// Logged with attempt reports; never used as a metric tag.
@@ -112,7 +114,11 @@ pub(crate) struct FailedAttempt {
     pub(crate) will_retry: bool,
     pub(crate) elapsed: Duration,
     pub(crate) http_status: Option<u16>,
+    /// Error code of the answer when it is on the list of codes that are
+    /// shown, and `other` when it is not.
     pub(crate) error_code: Option<String>,
+    /// For an attempt that the store answered: its status, code and request
+    /// id. For one with no answer: its cause.
     pub(crate) error: String,
 }
 
@@ -151,7 +157,7 @@ impl AttemptReporter for LogAndCount {
             error_code = failure.error_code.as_deref(),
             bucket = target.bucket.as_deref(),
             key = target.key.as_deref(),
-            upload_id = target.upload_id.as_deref(),
+            upload_id = target.upload_id.as_deref().map(shown_upload_id),
             part_number = target.part_number,
             range = target.range.as_deref(),
             chunk_index = target.chunk_index,
@@ -167,7 +173,7 @@ impl AttemptReporter for LogAndCount {
             elapsed_ms = millis(recovery.elapsed),
             bucket = target.bucket.as_deref(),
             key = target.key.as_deref(),
-            upload_id = target.upload_id.as_deref(),
+            upload_id = target.upload_id.as_deref().map(shown_upload_id),
             part_number = target.part_number,
             range = target.range.as_deref(),
             chunk_index = target.chunk_index,
@@ -218,7 +224,7 @@ impl AttemptObserver {
                 elapsed,
                 http_status: None,
                 error_code: None,
-                error: DisplayErrorContext(error).to_string(),
+                error: cause_chain(error),
             },
         );
     }
@@ -290,9 +296,14 @@ impl Intercept for AttemptObserver {
             let http_status = context
                 .response()
                 .map(|response| response.status().as_u16());
-            tracker
-                .lock()
-                .end_attempt(context.output_or_error().and_then(Result::err), http_status);
+            let request_id = context
+                .response()
+                .and_then(|response| response.headers().get(REQUEST_ID_HEADER));
+            tracker.lock().end_attempt(
+                context.output_or_error().and_then(Result::err),
+                http_status,
+                request_id,
+            );
         }
         Ok(())
     }
@@ -407,6 +418,25 @@ fn service_error_code(error: &Error) -> Option<&str> {
     None
 }
 
+/// What a report says of one failed attempt. An attempt that the store
+/// answered reads as its status, its code and its request id. One with no
+/// answer reads as its cause when the connection or a timeout ended it, and
+/// as a fixed text for any other end.
+fn attempt_failure_text(
+    error: &OrchestratorError<Error>,
+    http_status: Option<u16>,
+    error_code: Option<&str>,
+    request_id: Option<&str>,
+) -> String {
+    if let Some(status) = http_status {
+        return StoreFailure::answered(status, error_code, request_id).to_string();
+    }
+    if error.as_connector_error().is_some() || error.is_timeout_error() {
+        return cause_chain(error);
+    }
+    NO_ANSWER.to_string()
+}
+
 /// Classifies why one attempt failed.
 ///
 /// Connector timeouts come from two places. The HTTP client's connect (and,
@@ -455,14 +485,20 @@ pub(crate) fn classify_attempt_failure<E>(
 
 /// Classifies why reading a response body failed.
 ///
-/// A transport failure carries an `io::Error` in its source chain: hyper
+/// A body that does not match its checksum arrived in full and is damaged:
+/// it is [`S3AttemptFailureKind::Other`], an unreadable body. Neither the
+/// connection nor a stall ended it.
+///
+/// Otherwise, a transport failure carries an `io::Error` in its source chain: hyper
 /// reports a reset, a closed connection, and a body that ends before its
 /// `Content-Length` that way. The other producer on this path is download
 /// stalled-stream protection, whose error type is private to
 /// aws-smithy-runtime, so a body failure without an I/O source is a stall
 /// cut.
 pub(crate) fn classify_body_read_failure(error: &ByteStreamError) -> S3AttemptFailureKind {
-    if has_source::<std::io::Error>(error) {
+    if any_source(error, |error| error.to_string().contains(CHECKSUM_MISMATCH)) {
+        S3AttemptFailureKind::Other
+    } else if has_source::<std::io::Error>(error) {
         S3AttemptFailureKind::Io
     } else {
         S3AttemptFailureKind::StalledStream
@@ -569,12 +605,17 @@ impl Execution {
         self.open_attempt = Some(Instant::now());
     }
 
-    fn end_attempt(&mut self, error: Option<&OrchestratorError<Error>>, http_status: Option<u16>) {
+    fn end_attempt(
+        &mut self,
+        error: Option<&OrchestratorError<Error>>,
+        http_status: Option<u16>,
+        request_id: Option<&str>,
+    ) {
         let Some(started_at) = self.open_attempt.take() else {
             // Another interceptor failed this attempt before our
             // `read_before_attempt` ran; count it from here.
             self.begin_attempt(None);
-            return self.end_attempt(error, http_status);
+            return self.end_attempt(error, http_status, request_id);
         };
         let Some(error) = error else {
             return;
@@ -587,8 +628,8 @@ impl Execution {
             will_retry: false,
             elapsed: started_at.elapsed(),
             http_status,
-            error_code: error_code.map(str::to_string),
-            error: DisplayErrorContext(error).to_string(),
+            error_code: error_code.map(|code| shown_error_code(code).to_string()),
+            error: attempt_failure_text(error, http_status, error_code, request_id),
         });
     }
 
