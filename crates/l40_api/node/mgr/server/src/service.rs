@@ -787,12 +787,13 @@ impl NodeManagerService {
     }
 
     /// [`Self::wait_for_sandbox_work`] for a resume. A wait that runs out while
-    /// only artifact work, which never changes the VM or its slot, held the
-    /// sandbox is refused before start
-    /// ([`pplx_space_common_grpc::refused_before_start`]): the resume did
-    /// nothing, and no other holder changed the VM, so its caller may keep
-    /// the state it had before asking. Any other holder, exclusive or shared,
-    /// or a shutdown, leaves the plain refusal.
+    /// only artifact work, which never changes Firecracker's pause or run
+    /// state and never changes the sandbox's slot lease, held the sandbox is
+    /// refused with
+    /// [`pplx_space_node_mgr_client::ResumeRefusedBehindArtifactWork`]: the
+    /// resume did nothing, and no other holder changed the VM, so its caller
+    /// may keep the state it had before asking. Any other holder, exclusive
+    /// or shared, or a shutdown, leaves the plain refusal.
     async fn wait_for_resume_work(
         &self,
         sandbox_id: &str,
@@ -805,8 +806,8 @@ impl NodeManagerService {
                 if watch.no_holder_but_artifact_work() {
                     // The hint does not pace retries: each retry waits the
                     // whole claim-wait limit again before it is refused.
-                    pplx_space_common_grpc::refused_before_start(
-                        Status::unavailable(RESUME_WAIT_TIMED_OUT_BEHIND_ARTIFACT_WORK),
+                    pplx_space_node_mgr_client::ResumeRefusedBehindArtifactWork.into_status(
+                        RESUME_WAIT_TIMED_OUT_BEHIND_ARTIFACT_WORK,
                         SANDBOX_WORK_REFUSED_RETRY_AFTER,
                     )
                 } else {
