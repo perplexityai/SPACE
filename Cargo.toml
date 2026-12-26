@@ -318,6 +318,7 @@ members = [
     "crates/l10_foundation/ublk/uapi",
     "crates/l10_foundation/disk/engine",
     "crates/l10_foundation/disk/merge",
+    "crates/l10_foundation/disk/mkfs",
     "crates/l10_foundation/disk/record",
 ]
 
