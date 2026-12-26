@@ -235,6 +235,35 @@ fn a_kernel_that_does_not_say_whether_a_name_is_a_mount_point_is_named() {
     assert_eq!(CauseClass::of(&status), CauseClass::Unchanged);
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn a_block_device_at_a_slot_counts_only_as_a_mount() {
+    use rustix::fs::{AtFlags, FileType, StatxAttributes, StatxFlags, statx};
+
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::write(directory.path().join("slot_0.img"), b"placeholder").unwrap();
+    let view = open_directory(directory.path());
+    let wanted = StatxFlags::TYPE | StatxFlags::INO | StatxFlags::SIZE;
+    // The kernel's answer for a real file, turned into the one for a block
+    // device that no mount is on.
+    let found = || {
+        let mut answer = statx(&view, "slot_0.img", AtFlags::SYMLINK_NOFOLLOW, wanted).unwrap();
+        answer.stx_mode = u16::try_from(FileType::BlockDevice.as_raw_mode()).unwrap();
+        answer
+            .stx_attributes_mask
+            .insert(StatxAttributes::MOUNT_ROOT);
+        answer.stx_attributes.remove(StatxAttributes::MOUNT_ROOT);
+        answer
+    };
+
+    let status = slot_look_of(&found()).unwrap_err();
+    assert_eq!(cause(&status), "unsafe-slot");
+
+    let mut mounted = found();
+    mounted.stx_attributes.insert(StatxAttributes::MOUNT_ROOT);
+    assert!(slot_look_of(&mounted).unwrap().mounted);
+}
+
 // The jail's own view.
 
 /// Stands in for the process table.

@@ -355,3 +355,19 @@ async fn each_of_two_leases_is_the_lease_of_the_call_for_its_own_identifier() {
     );
     assert_eq!(records(), before);
 }
+
+#[tokio::test]
+async fn a_look_whose_thread_ends_without_an_answer_did_not_finish() {
+    let service = service_for_unit_tests().await;
+
+    // `resume_unwind` ends the thread without the panic hook: nothing is printed.
+    let looked = service
+        .bounded_look(|| std::panic::resume_unwind(Box::new(())))
+        .await;
+
+    let Err(status) = looked else {
+        panic!("a thread that gave no answer was taken for a look");
+    };
+    assert_eq!(status.code(), tonic::Code::Internal);
+    assert_eq!(status.message(), "the look at a disk slot did not finish");
+}
