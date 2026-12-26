@@ -19,6 +19,7 @@ fn space_volmgr_svc() -> Command {
         "SPACE_VOLUME_REGION",
         "SPACE_CREDMGR_VOLUME_ROLE_ARN",
         "SPACE_SNAPSHOT_BUCKET",
+        "SPACE_VOLUME_STREAM_PUSH_BUFFER_BUDGET_BYTES",
     ] {
         command.env_remove(name);
     }
