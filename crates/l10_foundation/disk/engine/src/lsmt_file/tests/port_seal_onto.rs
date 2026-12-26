@@ -666,6 +666,35 @@ async fn close_seal_onto_puts_the_sealed_file_on_the_merged_layers() {
     }
 }
 
+/// A merge of every layer above the bottom one, under a write file that names the old top.
+#[tokio::test]
+async fn close_seal_onto_names_the_merged_layer_where_the_header_names_the_old_top() {
+    for layout in LAYOUTS {
+        let stacked = Stacked::new(layout).await;
+        let old_top = stacked.lower.get_uuid(0).unwrap();
+        let upper = Upper::new();
+        let mut info = upper.info(layout, MIB);
+        info.uuid = Uuid::now_v7();
+        info.parent_uuid = Some(old_top);
+        let plain = create_file_rw(info).await.unwrap();
+        let file = stack_files(&plain, &stacked.lower, true).await.unwrap();
+        file.write_at(0, &block(6)).await.unwrap();
+        let before = image(&file).await;
+        let dir = tempfile::tempdir().unwrap();
+        let lowers = merged(&dir, true).await;
+
+        let (stack, _) = file.close_seal_onto(&lowers, MERGED).await.unwrap();
+
+        assert!(image(&stack).await == before, "{layout:?}");
+        let data = std::fs::read(upper.data_path()).unwrap();
+        assert_eq!(
+            parents(&data),
+            [old_top.to_string(), MERGED.to_string()],
+            "{layout:?}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn close_seal_onto_puts_a_write_file_without_layers_on_the_given_ones() {
     for layout in LAYOUTS {
