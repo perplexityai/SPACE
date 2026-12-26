@@ -1700,6 +1700,7 @@ async fn reopen_seal_and_undo(upper: &Upper, data: &Arc<Gate>, image: Vec<u8>) {
     let file = open_gated(upper, data).await;
     let (data_len, index_len) = file.sync_for_undo(LIMIT).await.unwrap();
     println!("recorded length {data_len}, the bound of the offset of this index {LONGEST}");
+    assert!(data_len <= LONGEST, "recorded length {data_len}");
     file.close_seal().await.unwrap();
     drop(file);
     println!("sealed length {}", upper.data.size().await.unwrap());

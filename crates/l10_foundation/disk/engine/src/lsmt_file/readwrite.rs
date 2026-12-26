@@ -2091,7 +2091,8 @@ impl LSMTFile {
     }
 
     /// Syncs the file and gives the length of its data file and of its index file, for
-    /// [`undo_unfinished_seal`]. `None` stands for the index file that a sparse upper does
+    /// [`undo_unfinished_seal`]. Before that it cuts a hybrid data file that is longer than that
+    /// call takes back to the append end. `None` stands for the index file that a sparse upper does
     /// not have. A seal job calls it before [`Self::close_seal`].
     ///
     /// The call waits for every write, also one whose caller has dropped it, and holds back
@@ -2124,6 +2125,7 @@ impl LSMTFile {
             joined(tokio::spawn(async move {
                 let _alone = alone;
                 let _exclusive = exclusive;
+                file.cut_tail_past_the_bound().await?;
                 file.sync().await?;
                 let data_len = file.rw_data_file.size().await?;
                 let index_len = match file.rw_index_file {
@@ -2141,6 +2143,24 @@ impl LSMTFile {
                     "sync_for_undo: the lengths are not known: the time limit of {limit:?} ended"
                 )))
             })
+    }
+
+    /// Cuts a hybrid data file that is longer than [`undo_unfinished_seal`] takes, back to
+    /// the append end. Appends that failed before the last open can leave such a file: the
+    /// open took the append end back to the last mapped one, so no mapping names a byte past
+    /// it. The caller holds every range of the file.
+    async fn cut_tail_past_the_bound(&self) -> Result<()> {
+        if self.file_type != LSMTFileType::HybridReadWrite {
+            return Ok(());
+        }
+        let append_end = self.rw_data_append_offset.load(Ordering::Acquire);
+        let longest = longest_before_seal(append_end, self.virtual_size.load(Ordering::Acquire));
+        if self.rw_data_file.size().await? > longest {
+            self.rw_data_file.truncate(append_end).await?;
+            self.rw_data_preallocated_end
+                .store(append_end, Ordering::Release);
+        }
+        Ok(())
     }
 
     /// [`Self::close_seal`] for an index of at most `limit` records.
