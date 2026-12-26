@@ -2,10 +2,11 @@
 //! that drive the real store over HTTP.
 
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use aws_sdk_s3::config::StalledStreamProtectionConfig;
 use aws_sdk_s3::config::retry::RetryConfig;
+use aws_smithy_async::time::TimeSource;
 use axum::Router;
 
 use crate::attempts::{
@@ -80,9 +81,24 @@ pub(crate) fn every_class(attempt: Duration, operation: Duration) -> S3Timeouts 
     }
 }
 
-/// A store wired exactly like production apart from the bounds under test.
-/// Retry backoff is shortened so wall time is spent in the attempts
-/// themselves; the strategy and its three attempts are the SDK standard.
+/// Wall-clock time that advances with Tokio's clock. Stalled-stream protection
+/// reads its throughput windows from it, so pausing Tokio's clock pauses them.
+#[derive(Debug)]
+struct TokioClock {
+    epoch: SystemTime,
+    started_at: tokio::time::Instant,
+}
+
+impl TimeSource for TokioClock {
+    fn now(&self) -> SystemTime {
+        self.epoch + self.started_at.elapsed()
+    }
+}
+
+/// A store wired exactly like production apart from the bounds under test and
+/// a time source that follows Tokio's clock. Retry backoff is shortened so wall
+/// time is spent in the attempts themselves; the strategy and its three
+/// attempts are the SDK standard.
 pub(crate) fn store(
     timeouts: S3Timeouts,
     stall_grace: Duration,
@@ -101,6 +117,10 @@ pub(crate) fn store_with_pool_idle(
     let attempts = AttemptObserver::new(recorder.clone());
     let conf = s3_base_config(timeouts, pool_idle_timeout, attempts.clone())
         .retry_config(RetryConfig::standard().with_initial_backoff(Duration::from_millis(10)))
+        .time_source(TokioClock {
+            epoch: SystemTime::now(),
+            started_at: tokio::time::Instant::now(),
+        })
         .stalled_stream_protection(
             StalledStreamProtectionConfig::enabled()
                 .grace_period(stall_grace)

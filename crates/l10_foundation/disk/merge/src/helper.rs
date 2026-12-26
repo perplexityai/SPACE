@@ -204,7 +204,7 @@ pub fn read_request(input: &mut impl io::Read) -> Result<BuildRequest, HelperErr
     Ok(request)
 }
 
-fn is_plain_name(name: &str) -> bool {
+pub(crate) fn is_plain_name(name: &str) -> bool {
     !matches!(name, "" | "." | "..")
         && name.len() <= NAME_LIMIT
         && !name.contains(['/', '\\', '\0'])

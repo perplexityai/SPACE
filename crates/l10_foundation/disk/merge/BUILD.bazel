@@ -39,6 +39,7 @@ space_rust_test(
         "src/merge.rs",
         "src/merge/tests.rs",
         "src/merge/tests/drops.rs",
+        "src/merge/tests/guards.rs",
         "src/merge/tests/sources.rs",
         "src/merge/tests/steps.rs",
         "src/merge/tests/support.rs",

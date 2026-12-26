@@ -75,12 +75,14 @@ async fn the_straight_path_writes_each_step() {
         calls[1..],
         [
             Call::Register {
+                volume: v.volume,
                 fence: FENCE,
                 run,
                 merged,
                 size: 40
             },
             Call::Upload {
+                volume: v.volume,
                 merged,
                 size: 40,
                 digest: digest_of(merged)
@@ -236,6 +238,11 @@ async fn an_upload_that_differs_drops_the_job_at_once() {
     assert_eq!(v.world.clears(), [merged]);
     assert!(v.files().is_empty());
     let seen = v.world.seen();
+    assert!(seen.calls.contains(&Call::Clear {
+        volume: v.volume,
+        fence: FENCE,
+        merged
+    }));
     assert!(seen.rows.is_empty());
     let uploads = seen
         .calls

@@ -288,9 +288,11 @@ fn a_file_that_cannot_be_synced_is_not_put_in_place() {
     );
 }
 
+// Root opens a directory whatever its mode says, so run it by name as an
+// ordinary user; as root it reports a skip.
 #[test]
+#[ignore = "requires a non-root user to be refused the open of a directory"]
 fn a_directory_that_cannot_be_synced_fails_after_the_rename() {
-    // Root opens a directory whatever its mode says.
     if !pplx_space_test_env::unprivileged_or_skip("be refused the open of a directory") {
         return;
     }
@@ -432,7 +434,10 @@ fn a_request_reads_back_as_written() {
         run_mappings: 100,
         per_cent: 100,
     });
-    for request in [request, Case::new().request] {
+    // A run that starts at the oldest layer has none under it.
+    let mut oldest = Case::new().request;
+    oldest.under = None;
+    for request in [request, oldest, Case::new().request] {
         let mut wire = Vec::new();
         write_request(&request, &mut wire).unwrap();
         assert_eq!(read_request(&mut wire.as_slice()).unwrap(), request);

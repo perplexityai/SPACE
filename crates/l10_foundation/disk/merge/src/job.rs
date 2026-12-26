@@ -13,7 +13,7 @@ use crate::merge::Error;
 
 /// Name of the job's file in the volume's directory.
 pub const JOB_FILE: &str = "merge-job.json";
-const TEMPORARY_FILE: &str = "merge-job.json.tmp";
+pub(crate) const JOB_TEMPORARY_FILE: &str = "merge-job.json.tmp";
 /// The version of the job file's format. Every change of the format raises it,
 /// so that another build says that it does not know the version.
 pub(crate) const VERSION: u64 = 3;
@@ -152,6 +152,11 @@ pub(crate) fn read(directory: &Path) -> Result<Option<Job>, Error> {
             reason: "the run is not one".to_owned(),
         });
     }
+    if matches!(job.state, State::Offered { .. }) && !job.offered {
+        return Err(Error::BrokenJob {
+            reason: "an offered job has no record of the offer".to_owned(),
+        });
+    }
     if let State::Built { built }
     | State::Registered { built }
     | State::Stored { built, .. }
@@ -201,7 +206,7 @@ pub(crate) fn write(directory: &Path, job: &Job) -> Result<(), Error> {
     write_at_with(
         &parent,
         OsStr::new(JOB_FILE),
-        WriteOptions::fixed(OsStr::new(TEMPORARY_FILE)),
+        WriteOptions::fixed(OsStr::new(JOB_TEMPORARY_FILE)),
         Durability::Ephemeral,
         |mut file| file.write_all(&bytes),
     )
@@ -220,7 +225,7 @@ pub(crate) fn remove_if_there(path: &Path) -> io::Result<()> {
 }
 
 pub(crate) fn remove(directory: &Path) -> Result<(), Error> {
-    remove_if_there(&directory.join(TEMPORARY_FILE))
+    remove_if_there(&directory.join(JOB_TEMPORARY_FILE))
         .and_then(|()| remove_if_there(&directory.join(JOB_FILE)))
         .map_err(io_error("remove the job file"))
 }
