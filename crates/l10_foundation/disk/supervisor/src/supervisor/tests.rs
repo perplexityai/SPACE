@@ -2272,3 +2272,37 @@ async fn a_rest_whose_mark_fails_after_the_write_leaves_no_endpoint() {
     assert_eq!(again, Rested::AtRest);
     assert_eq!(supervisor.endpoint(spec.id), None);
 }
+
+#[tokio::test]
+async fn a_stop_that_cannot_write_a_failed_flush_is_an_error_and_ends_nothing() {
+    let rig = Rig::new();
+    let (supervisor, spec) = serving(&rig).await;
+    // Told in memory only: the record does not say it yet.
+    supervisor.inner.note_flush_failed(spec.id, (7, 100));
+    lock(&supervisor.inner.unwritable).insert(spec.id);
+    let stopped = supervisor.stop(spec.id, StopMode::Forced).await;
+    assert!(stopped.is_err(), "{stopped:?}");
+    assert_eq!(phase_of(&rig, spec.id), Some(Phase::Serving));
+    assert!(ends(&rig).is_empty());
+    lock(&supervisor.inner.unwritable).remove(&spec.id);
+    supervisor.stop(spec.id, StopMode::Forced).await.unwrap();
+    let failed = Phase::Failed(FailReason::FlushFailed);
+    assert_eq!(phase_of(&rig, spec.id), Some(failed));
+}
+
+#[tokio::test]
+async fn a_program_that_is_starting_again_when_its_device_opens_is_not_served() {
+    let rig = Rig::new();
+    let (supervisor, _) = rig.start().await;
+    let serving = says(MgrPhase::Serving, 7, 100);
+    let starting = says(MgrPhase::Starting, 7, 100);
+    *lock(&rig.control.script) = Some([serving, starting].into());
+    let served = supervisor.serve(rig.spec(1)).await;
+    let cause = StartFailure::NoAnswer {
+        last: "the program starts".to_owned(),
+    };
+    assert!(
+        matches!(&served, Err(Error::StartFailed { cause: told, .. }) if *told == cause),
+        "{served:?}"
+    );
+}
