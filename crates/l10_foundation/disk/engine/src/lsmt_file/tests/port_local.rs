@@ -191,7 +191,15 @@ async fn each_builder_option_changes_how_the_file_is_opened() {
         .unwrap();
     assert_eq!(no_write.read_at(0, 2).await.unwrap().as_ref(), b"a1");
     let err = no_write.write_at(0, b"b").await.unwrap_err();
-    assert_eq!(err.kind(), os(Errno::EBADF), "{err}");
+    assert_eq!(
+        err.kind(),
+        FileErrorKind::Io(std::io::ErrorKind::PermissionDenied),
+        "{err}"
+    );
+    assert!(
+        err.to_string().starts_with("LocalFile write_at refused: "),
+        "{err}"
+    );
     // `create` is true by default, and no file is created without write access: the open
     // fails also for a file that is there.
     LocalFile::builder().write(false).open(&path).unwrap_err();
@@ -346,12 +354,29 @@ async fn new_creates_and_truncates_and_open_ro_and_open_rw_do_not_truncate() {
     let read_only = LocalFile::open_ro(&path).unwrap();
     assert_eq!(read_only.read_at(0, 10).await.unwrap().as_ref(), DIGITS);
     let err = read_only.write_at(0, b"a").await.unwrap_err();
-    assert_eq!(err.kind(), os(Errno::EBADF), "{err}");
+    assert_eq!(
+        err.kind(),
+        FileErrorKind::Io(std::io::ErrorKind::PermissionDenied),
+        "{err}"
+    );
+    assert!(
+        err.to_string().starts_with("LocalFile write_at refused: "),
+        "{err}"
+    );
     let err = read_only
         .write_bytes_at(0, Bytes::from_static(b"a"))
         .await
         .unwrap_err();
-    assert_eq!(err.kind(), os(Errno::EBADF), "{err}");
+    assert_eq!(
+        err.kind(),
+        FileErrorKind::Io(std::io::ErrorKind::PermissionDenied),
+        "{err}"
+    );
+    assert!(
+        err.to_string()
+            .starts_with("LocalFile write_bytes_at refused: "),
+        "{err}"
+    );
 
     let err = LocalFile::open_rw(&missing, false).unwrap_err();
     assert_eq!(err.kind(), os(Errno::ENOENT), "{err}");
@@ -648,7 +673,15 @@ async fn size_follows_truncate_and_truncate_needs_a_file_open_for_writing() {
 
     let read_only = LocalFile::open_ro(&path).unwrap();
     let err = read_only.truncate(0).await.unwrap_err();
-    assert_eq!(err.kind(), os(Errno::EINVAL), "{err}");
+    assert_eq!(
+        err.kind(),
+        FileErrorKind::Io(std::io::ErrorKind::PermissionDenied),
+        "{err}"
+    );
+    assert!(
+        err.to_string().starts_with("LocalFile truncate refused: "),
+        "{err}"
+    );
     assert_eq!(read_only.size().await.unwrap(), 10);
     read_only.sync().await.unwrap();
 }
@@ -805,8 +838,9 @@ async fn discard_releases_the_blocks_of_the_range_and_keeps_the_size() {
     assert_eq!(&read[12 * chunk..], &data[12 * chunk..]);
 }
 
-/// A discard of no bytes returns before the call, which a file that is not open for writing
-/// refuses. A discard that fails names its range, and its kind is that of the error number.
+/// A discard of no bytes makes no call. A file that was not opened for writing refuses a
+/// discard of any length. A discard that fails names its range, and its kind is that of the
+/// error number.
 #[tokio::test]
 async fn an_empty_discard_does_nothing_and_a_failed_discard_names_its_range() {
     let dir = tempdir();
@@ -814,16 +848,21 @@ async fn an_empty_discard_does_nothing_and_a_failed_discard_names_its_range() {
     fs::write(&path, pattern(8192)).unwrap();
     let read_only = LocalFile::open_ro(&path).unwrap();
 
-    read_only.discard(0, 0).await.unwrap();
-    let err = read_only.discard(0, 4096).await.unwrap_err();
-    assert_context(
-        &err,
-        os(Errno::EBADF),
-        "discard 4096 bytes at offset 0",
-        &Errno::EBADF.to_string(),
-    );
+    for len in [0, 4096] {
+        let err = read_only.discard(0, len).await.unwrap_err();
+        assert_eq!(
+            err.kind(),
+            FileErrorKind::Io(std::io::ErrorKind::PermissionDenied),
+            "{err}"
+        );
+        assert!(
+            err.to_string().starts_with("LocalFile discard refused: "),
+            "{err}"
+        );
+    }
 
     let file = LocalFile::open_rw(&path, false).unwrap();
+    file.discard(0, 0).await.unwrap();
     let err = file.discard(u64::MAX, 2).await.unwrap_err();
     assert_context(
         &err,
@@ -879,14 +918,19 @@ async fn preallocate_answers_false_without_fallocate_and_names_the_range_of_a_fa
     let path = dir.path().join("refused.bin");
     fs::write(&path, DIGITS).unwrap();
     let read_only = LocalFile::open_ro(&path).unwrap();
-    let err = read_only.preallocate(0, 4096).await.unwrap_err();
-    assert_context(
-        &err,
-        os(Errno::EBADF),
-        "preallocate 4096 bytes at offset 0",
-        &Errno::EBADF.to_string(),
-    );
-    assert!(read_only.preallocate(0, 0).await.unwrap());
+    for len in [4096, 0] {
+        let err = read_only.preallocate(0, len).await.unwrap_err();
+        assert_eq!(
+            err.kind(),
+            FileErrorKind::Io(std::io::ErrorKind::PermissionDenied),
+            "{err}"
+        );
+        assert!(
+            err.to_string()
+                .starts_with("LocalFile preallocate refused: "),
+            "{err}"
+        );
+    }
 
     let file = LocalFile::open_rw(&path, false).unwrap();
     let err = file.preallocate(PAST_OFFSET_TYPE, 1).await.unwrap_err();
@@ -1137,4 +1181,42 @@ fn a_read_in_sectors_stops_after_a_count_that_ends_inside_a_sector() {
     };
     assert_eq!(read(512, Err(Errno::EINVAL)), (Ok(612), vec![4096, 4608]));
     assert_eq!(read(1, Ok(0)), (Ok(612), vec![4096, 4608, 4708]));
+}
+
+/// A file that was opened for reading refuses each change by name, before the blocking pool:
+/// there is no runtime here. The path is that of a descriptor that can write.
+#[test]
+fn a_read_only_open_refuses_each_change_by_name_without_the_pool() {
+    let dir = tempdir();
+    let path = dir.path().join("read-only.bin");
+    fs::write(&path, DIGITS).unwrap();
+    let writer = fs::OpenOptions::new().write(true).open(&path).unwrap();
+    let file = LocalFile::open_ro(format!("/proc/self/fd/{}", writer.as_raw_fd())).unwrap();
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    let one = Bytes::from_static(b"a");
+    let mut calls = [
+        (
+            "write_at",
+            Box::pin(async { file.write_at(0, b"a").await.map(drop) })
+                as std::pin::Pin<Box<dyn Future<Output = Result<(), FileError>>>>,
+        ),
+        (
+            "write_bytes_at",
+            Box::pin(async { file.write_bytes_at(0, one).await.map(drop) }),
+        ),
+        ("truncate", Box::pin(async { file.truncate(0).await })),
+        ("discard", Box::pin(async { file.discard(0, 4096).await })),
+        (
+            "preallocate",
+            Box::pin(async { file.preallocate(0, 4096).await.map(drop) }),
+        ),
+    ];
+    for (op, call) in &mut calls {
+        let std::task::Poll::Ready(Err(err)) = call.as_mut().poll(&mut context) else {
+            panic!("{op} must be refused at once");
+        };
+        let start = format!("LocalFile {op} refused: ");
+        assert!(err.to_string().starts_with(&start), "{err}");
+    }
+    assert_eq!(fs::read(&path).unwrap(), DIGITS);
 }

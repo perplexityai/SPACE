@@ -158,6 +158,7 @@ impl LocalFileBuilder {
                 path,
                 file,
                 direct_io: self.direct_io,
+                writable: self.write,
                 #[cfg(test)]
                 write_calls: std::sync::atomic::AtomicU64::new(0),
             }),
@@ -221,12 +222,17 @@ struct LocalFileInner {
     path: PathBuf,
     file: File,
     direct_io: bool,
+    /// Whether the file was opened with `write`. The descriptor is not asked: on macOS an
+    /// open of `/dev/fd/N` duplicates the descriptor `N` with the access that it has.
+    writable: bool,
     /// Test-only probe counting synchronous positional-write submissions (the
     /// buffered small-write fast path plus explicit sync-pwrite calls).
     #[cfg(test)]
     write_calls: std::sync::atomic::AtomicU64,
 }
 
+/// A started write, discard or preallocation runs to its end even if the caller stops waiting
+/// for it, so a caller that repairs the same range must wait for it.
 pub struct LocalFile {
     inner: Arc<LocalFileInner>,
 }
@@ -305,6 +311,19 @@ impl LocalFileInner {
     #[cfg(test)]
     fn write_calls(&self) -> u64 {
         self.write_calls.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Refuses a change of a file that was not opened for writing, by the name of the call.
+    fn require_write(&self, op: &str) -> Result<()> {
+        if self.writable {
+            return Ok(());
+        }
+        Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)).with_context(|| {
+            format!(
+                "LocalFile {op} refused: {} was not opened for writing",
+                self.path.display()
+            )
+        })
     }
 
     fn to_off_t(offset: u64) -> Result<libc::off_t> {
@@ -504,6 +523,7 @@ impl VirtualFile for LocalFile {
     /// its payload should prefer [`Self::write_bytes_at`], which copies it
     /// only for direct I/O from a buffer that is not aligned.
     async fn write_at(&self, offset: u64, buf: &[u8]) -> Result<usize> {
+        self.inner.require_write("write_at")?;
         if buf.is_empty() {
             return Ok(0);
         }
@@ -520,6 +540,7 @@ impl VirtualFile for LocalFile {
     }
 
     async fn write_bytes_at(&self, offset: u64, data: Bytes) -> Result<usize> {
+        self.inner.require_write("write_bytes_at")?;
         if data.is_empty() {
             return Ok(0);
         }
@@ -546,6 +567,7 @@ impl VirtualFile for LocalFile {
     /// Dropping the future after it was polled does not cancel the pool task, which may
     /// still cut or extend the file later.
     async fn truncate(&self, size: u64) -> Result<()> {
+        self.inner.require_write("truncate")?;
         self.offload("truncate", move |inner| {
             inner.file.set_len(size)?;
             Ok(())
@@ -621,6 +643,7 @@ impl VirtualFile for LocalFile {
     /// macOS's `F_PUNCHHOLE` does not — but a read racing an in-flight discard
     /// has no defined result either way.
     async fn discard(&self, offset: u64, len: u64) -> Result<()> {
+        self.inner.require_write("discard")?;
         if len == 0 {
             return Ok(());
         }
@@ -636,6 +659,7 @@ impl VirtualFile for LocalFile {
     }
 
     async fn preallocate(&self, offset: u64, len: u64) -> Result<bool> {
+        self.inner.require_write("preallocate")?;
         if len == 0 {
             return Ok(true);
         }
@@ -708,5 +732,7 @@ impl VirtualFile for LocalFile {
     }
 }
 
+#[cfg(test)]
+mod port_tests;
 #[cfg(test)]
 mod tests;
