@@ -806,6 +806,73 @@ fn insert_volume_paths(paths: &mut Map<String, Value>, idempotency_key_parameter
             }
         }),
     );
+    paths.insert(
+        "/sandboxes/{sandbox_id}/mounts".to_string(),
+        json!({
+            "post": {
+                "summary": "Mount a volume in a running sandbox",
+                "description": "Starts an `attach_volume` operation and returns its id; the volume is mounted when that operation succeeds. A retry with the same key and body returns the same operation id. A request that is refused changes nothing.",
+                "parameters": [idempotency_key_parameter.clone()],
+                "requestBody": {
+                    "required": true,
+                    "content": {
+                        "application/json": {
+                            "schema": {
+                                "type": "object",
+                                "required": ["source", "path", "access"],
+                                "additionalProperties": false,
+                                "properties": {
+                                    "source": {
+                                        "type": "object",
+                                        "required": ["type", "volume_id"],
+                                        "additionalProperties": false,
+                                        "properties": {
+                                            "type": { "const": "volume" },
+                                            "volume_id": { "type": "string" }
+                                        }
+                                    },
+                                    "path": {
+                                        "type": "string",
+                                        "description": "An absolute path in the sandbox. It may not be a path that the sandbox reserves, and it may not overlap another mount of the sandbox."
+                                    },
+                                    "access": { "const": "write" },
+                                    "subpath": {
+                                        "type": "string",
+                                        "description": "A folder in the volume to mount in place of its root."
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+                "responses": {
+                    "202": {
+                        "description": "Mount operation accepted",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "required": ["operation_id", "sandbox_id"],
+                                    "properties": {
+                                        "operation_id": { "type": "string" },
+                                        "sandbox_id": { "type": "string" }
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    "400": { "description": "Invalid request" },
+                    "401": { "description": "Unauthorized" },
+                    "403": { "description": "Owner assertion rejected" },
+                    "404": { "description": "Sandbox or volume not found" },
+                    "409": { "description": "Idempotency conflict, volume in use, sandbox not running, or mount limit reached" },
+                    "412": { "description": "Runtime does not support live mounts" },
+                    "422": { "description": "Invalid request body" },
+                    "503": { "description": "Storage temporarily unavailable" }
+                }
+            }
+        }),
+    );
 }
 
 fn insert_snapshot_paths(paths: &mut Map<String, Value>) {

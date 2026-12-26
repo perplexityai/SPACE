@@ -302,6 +302,45 @@ impl From<PublicOperationExecutionResult> for OperationExecutionResult {
     }
 }
 
+/// How an execution ended its operation in a transaction of its own.
+#[derive(Debug, Clone, PartialEq)]
+pub enum OperationEnd {
+    /// [`complete_claimed_operation_tx`](crate::public_operations::complete_claimed_operation_tx)
+    /// returned `duration_ms`.
+    Succeeded { duration_ms: f64 },
+    /// [`fail_claimed_operation_tx`](crate::public_operations::fail_claimed_operation_tx)
+    /// returned `duration_ms` for `terminal_error_code`.
+    Failed {
+        terminal_error_code: PublicErrorCode,
+        duration_ms: f64,
+    },
+}
+
+/// What an execution hands to [`drive_claimed_execution`].
+#[derive(Debug, Clone)]
+pub enum OperationExecution {
+    /// A result that the driver records under the claim, as
+    /// [`drive_claimed_operation`] does. It is boxed because it is several
+    /// times the size of an end.
+    Result(Box<OperationExecutionResult>),
+    /// The execution ended the operation itself, in the transaction that
+    /// holds its own last writes, and the commit of that transaction has
+    /// returned. The driver records nothing for it and only counts it. An
+    /// execution that does not know whether its commit took effect does not
+    /// answer this: it reads what the store holds, in this run or the next.
+    Ended(OperationEnd),
+}
+
+/// What a renewal that the store refuses means for an execution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RefusedRenewal {
+    /// Another claimant holds the operation.
+    Lost,
+    /// As [`Self::Lost`], unless the operation has ended: then the
+    /// execution may have ended it itself, and its answer tells.
+    LostUnlessEnded,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TickReport {
     pub claimed: usize,
@@ -404,6 +443,69 @@ pub async fn drive_claimed_operation<F>(
 where
     F: Future<Output = OperationExecutionResult>,
 {
+    // Heap-pin `execution` before the driver's state machines embed it: each
+    // async layer that takes it by value holds it once more, and a caller in
+    // an unoptimized build pays for all of them on its stack.
+    let execution = Box::pin(async move { OperationExecution::Result(Box::new(execution.await)) });
+    drive_claimed(
+        store,
+        claim_token,
+        config,
+        operation,
+        executor,
+        RefusedRenewal::Lost,
+        execution,
+    )
+    .await
+}
+
+/// [`drive_claimed_operation`] for an execution that may end its operation
+/// itself, in the transaction of its own last writes, and then hands back
+/// [`OperationExecution::Ended`]. The driver records nothing for that
+/// answer: it counts the operation as it counts one whose result it records.
+///
+/// The execution's commit ends the claim, so a renewal that runs between
+/// that commit and the answer is refused. Before the driver reads a refused
+/// renewal as a lost claim it reads whether the operation has ended, and if
+/// so waits one renewal interval for the answer. An operation that another
+/// claimant ended gets no such answer and is lost, as before.
+pub async fn drive_claimed_execution<F>(
+    store: PublicOperationStore,
+    claim_token: String,
+    config: OperationExecutionConfig,
+    operation: ClaimedPublicOperation,
+    executor: OperationExecutor,
+    execution: F,
+) -> Result<TickReport, PublicOperationStoreError>
+where
+    F: Future<Output = OperationExecution>,
+{
+    // Heap-pinned for the same reason as in [`drive_claimed_operation`].
+    let execution = Box::pin(execution);
+    drive_claimed(
+        store,
+        claim_token,
+        config,
+        operation,
+        executor,
+        RefusedRenewal::LostUnlessEnded,
+        execution,
+    )
+    .await
+}
+
+async fn drive_claimed<F>(
+    store: PublicOperationStore,
+    claim_token: String,
+    config: OperationExecutionConfig,
+    operation: ClaimedPublicOperation,
+    executor: OperationExecutor,
+    refused_renewal: RefusedRenewal,
+    execution: F,
+) -> Result<TickReport, PublicOperationStoreError>
+where
+    F: Future<Output = OperationExecution>,
+{
     let operation_id = operation.id;
     let api_product = operation.api_product;
     let api_product_label = api_product.as_str();
@@ -453,12 +555,13 @@ where
     }
     crate::metrics::operations::claimed_by(api_product_label, kind.as_str(), executor);
     let started_at = Instant::now();
-    let (report, outcome) = match execute_and_record(
+    let (report, outcome) = match execute_and_count(
         store,
         claim_token,
         config,
         operation,
         executor,
+        refused_renewal,
         execution,
     )
     .await
@@ -479,6 +582,7 @@ where
 /// The execution half of [`drive_claimed_operation`]: run `execution` under
 /// the renewed claim, then record its result. Every exit returns how the
 /// execution ended beside the report of what it recorded.
+#[cfg(test)]
 async fn execute_and_record<F>(
     store: PublicOperationStore,
     claim_token: String,
@@ -490,37 +594,141 @@ async fn execute_and_record<F>(
 where
     F: Future<Output = OperationExecutionResult>,
 {
+    execute_and_count(
+        store,
+        claim_token,
+        config,
+        operation,
+        executor,
+        RefusedRenewal::Lost,
+        async move { OperationExecution::Result(Box::new(execution.await)) },
+    )
+    .await
+}
+
+/// When the claim of a running execution is renewed.
+trait RenewalClock {
+    /// Waits until the next renewal is due. A wait that is dropped loses no
+    /// renewal.
+    async fn due(&mut self);
+
+    /// Counts a whole interval from now to the next renewal.
+    fn restart(&mut self);
+}
+
+impl RenewalClock for tokio::time::Interval {
+    async fn due(&mut self) {
+        self.tick().await;
+    }
+
+    fn restart(&mut self) {
+        self.reset();
+    }
+}
+
+/// Run `execution` to its answer and renew the claim each time `renewals`
+/// has one due. `None` means that the claim is lost: another claimant owns
+/// the operation, or ended it.
+async fn run_under_renewed_claim<F>(
+    store: &PublicOperationStore,
+    claim_token: &str,
+    operation: &ClaimedPublicOperation,
+    refused_renewal: RefusedRenewal,
+    mut renewals: impl RenewalClock,
+    execution: F,
+) -> Result<Option<OperationExecution>, PublicOperationStoreError>
+where
+    F: Future<Output = OperationExecution>,
+{
+    let mut execution = std::pin::pin!(execution);
+    loop {
+        tokio::select! {
+            executed = &mut execution => return Ok(Some(executed)),
+            () = renewals.due() => {}
+        }
+        let started = Instant::now();
+        // The execution runs on while the store answers the renewal. An
+        // execution that ends its own operation holds the row of the
+        // operation from its ending statement to its commit, and the renewal
+        // waits for that row: an execution that stood still meanwhile would
+        // never commit, and the two would wait for each other.
+        let renewed = tokio::select! {
+            biased;
+            executed = &mut execution => return Ok(Some(executed)),
+            renewed = store.renew_claimed_operation(claim_token, operation) => renewed?,
+        };
+        tracing::info!(
+            operation_id = %operation.id,
+            claim_generation = operation.claim_generation,
+            phase = "claim_renewal",
+            result = if renewed { "renewed" } else { "lost" },
+            elapsed_ms = started.elapsed().as_millis(),
+            "public operation lease renewal completed"
+        );
+        if renewed {
+            continue;
+        }
+        // The execution's own commit ends the claim. If the operation has
+        // ended, the answer that follows that commit tells whether this
+        // execution ended it. The answer has one renewal interval to come.
+        if refused_renewal == RefusedRenewal::LostUnlessEnded
+            && operation_ended(store, operation).await?
+        {
+            renewals.restart();
+            return Ok(tokio::select! {
+                biased;
+                executed = &mut execution => match executed {
+                    ended @ OperationExecution::Ended(_) => Some(ended),
+                    OperationExecution::Result(_) => None,
+                },
+                () = renewals.due() => None,
+            });
+        }
+        return Ok(None);
+    }
+}
+
+/// The execution half of [`drive_claimed`]: run `execution` under the
+/// renewed claim, then record its result, or count the end that it made
+/// itself. Every exit returns how the execution ended beside the report of
+/// what was recorded or counted.
+async fn execute_and_count<F>(
+    store: PublicOperationStore,
+    claim_token: String,
+    config: OperationExecutionConfig,
+    operation: ClaimedPublicOperation,
+    executor: OperationExecutor,
+    refused_renewal: RefusedRenewal,
+    execution: F,
+) -> Result<(TickReport, ExecutionOutcome), PublicOperationStoreError>
+where
+    F: Future<Output = OperationExecution>,
+{
     let operation_id = operation.id;
     let api_product = operation.api_product;
     let api_product_label = api_product.as_str();
     let kind = operation.kind;
     let attempts = operation.attempts;
-    let renew_every = claim_renewal_interval(config.claim_stale_after);
-    let mut renewal = tokio::time::interval(renew_every);
-    renewal.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    renewal.tick().await;
-    let mut execution = Box::pin(execution);
-    let result = loop {
-        tokio::select! {
-            result = &mut execution => break result,
-            _ = renewal.tick() => {
-                let started = Instant::now();
-                let renewed = store
-                    .renew_claimed_operation(&claim_token, &operation)
-                    .await?;
-                tracing::info!(
-                    operation_id = %operation_id,
-                    claim_generation = operation.claim_generation,
-                    phase = "claim_renewal",
-                    result = if renewed { "renewed" } else { "lost" },
-                    elapsed_ms = started.elapsed().as_millis(),
-                    "public operation lease renewal completed"
-                );
-                // Another claimant owns the operation: nothing to record.
-                if !renewed {
-                    return Ok((TickReport::default(), ExecutionOutcome::Lost));
-                }
-            }
+    let mut renewals = tokio::time::interval(claim_renewal_interval(config.claim_stale_after));
+    renewals.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    renewals.tick().await;
+    let executed = run_under_renewed_claim(
+        &store,
+        &claim_token,
+        &operation,
+        refused_renewal,
+        renewals,
+        execution,
+    )
+    .await?;
+    let Some(executed) = executed else {
+        // Another claimant owns the operation: nothing to record.
+        return Ok((TickReport::default(), ExecutionOutcome::Lost));
+    };
+    let result = match executed {
+        OperationExecution::Result(result) => *result,
+        OperationExecution::Ended(end) => {
+            return Ok(count_ended(end, api_product_label, kind, executor));
         }
     };
     let mut report = TickReport::default();
@@ -902,6 +1110,79 @@ pub(crate) fn with_carried_error(
         }
     }
     evidence
+}
+
+/// Whether the store holds `operation` as `succeeded` or `failed`.
+async fn operation_ended(
+    store: &PublicOperationStore,
+    operation: &ClaimedPublicOperation,
+) -> Result<bool, PublicOperationStoreError> {
+    let record = store
+        .fetch_operation(operation.org_id, operation.id)
+        .await?;
+    Ok(record.is_some_and(|record| {
+        matches!(
+            record.state,
+            OperationState::Succeeded | OperationState::Failed
+        )
+    }))
+}
+
+/// Count an operation that its execution ended in a transaction of its own,
+/// with the metrics of one whose result the driver recorded. Nothing is
+/// written: the execution's transaction holds the state and the event.
+fn count_ended(
+    end: OperationEnd,
+    api_product_label: &str,
+    kind: OperationKind,
+    executor: OperationExecutor,
+) -> (TickReport, ExecutionOutcome) {
+    let mut report = TickReport::default();
+    let (state, outcome, duration_ms) = match end {
+        OperationEnd::Succeeded { duration_ms } => {
+            report.succeeded += 1;
+            (
+                OperationState::Succeeded,
+                ExecutionOutcome::Succeeded,
+                duration_ms,
+            )
+        }
+        OperationEnd::Failed {
+            terminal_error_code,
+            duration_ms,
+        } => {
+            let terminal_error_label = terminal_error_code.as_str();
+            let span = tracing::Span::current();
+            span.record("otel.status_code", "ERROR");
+            span.record("otel.status_description", terminal_error_label);
+            report.failed += 1;
+            crate::metrics::operations::failed(
+                api_product_label,
+                kind.as_str(),
+                terminal_error_label,
+                executor,
+            );
+            (
+                OperationState::Failed,
+                ExecutionOutcome::Failed,
+                duration_ms,
+            )
+        }
+    };
+    crate::metrics::operations::completed_by(
+        api_product_label,
+        kind.as_str(),
+        state.as_str(),
+        executor,
+    );
+    crate::metrics::operations::duration_by(
+        api_product_label,
+        kind.as_str(),
+        state.as_str(),
+        executor,
+        duration_ms,
+    );
+    (report, outcome)
 }
 
 fn record_lost_claim(

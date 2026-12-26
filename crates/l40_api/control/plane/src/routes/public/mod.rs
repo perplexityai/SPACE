@@ -31,6 +31,7 @@ pub(crate) mod sessions;
 pub(crate) mod snapshots;
 mod templates;
 mod timeout;
+mod volume_mounts;
 pub(crate) mod volumes;
 
 fn method_filter(method: NativeHttpMethod) -> MethodFilter {
@@ -94,6 +95,7 @@ fn mounted_operations() -> Vec<(NativeOperation, MethodRouter<AppState>)> {
         mount(native::CREATE_VOLUME, volumes::create_volume),
         mount(native::GET_VOLUME, volumes::get_volume),
         mount(native::DELETE_VOLUME, volumes::delete_volume),
+        mount(native::MOUNT_VOLUME, volume_mounts::mount_volume),
         mount(native::LIST_SANDBOXES, sandboxes::list_sandboxes),
         mount(native::GET_SANDBOX, sandboxes::get_sandbox),
         mount(native::UPDATE_SANDBOX, sandboxes::update_sandbox),
@@ -293,6 +295,13 @@ pub fn v1_router(state: AppState) -> Router<AppState> {
                 native::CREATE_VOLUME | native::GET_VOLUME | native::DELETE_VOLUME
             )
         });
+    }
+    // The mount call needs the volume store and its admission. Where one is
+    // absent the route is not mounted: a route that only refused in its
+    // handler would first check the sandbox it names, and so tell an unknown
+    // sandbox from a known one.
+    if state.volume_store.is_none() || state.volume_mounts.is_none() {
+        operations.retain(|(operation, _)| !matches!(*operation, native::MOUNT_VOLUME));
     }
     native_router(state, operations)
 }

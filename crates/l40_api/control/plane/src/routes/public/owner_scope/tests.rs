@@ -4,15 +4,25 @@ use axum::{
     body::Body,
     http::{Method, StatusCode},
 };
-use pplx_space_accounts::OrgId;
+use pplx_space_accounts::{OrgId, UserId};
 use pplx_space_db_test_fixtures::{SEED_ORG_ID, SEED_USER_ID, TestDb, TestDbResult, pg_test_db};
-use pplx_space_public_api::OperationId;
+use pplx_space_public_api::{OperationId, PublicVolumeId};
 use pplx_space_public_operation_store::operations;
 use pplx_space_sql_locator::sql;
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, sync::Arc};
 use tower::ServiceExt;
 use uuid::Uuid;
+
+use crate::{
+    public_volume_mount_operations::{
+        admission::VolumeMountAdmission, fakes::InMemoryMountStateStore,
+    },
+    routes::public::volumes::{
+        CreateVolumeStoreInput, DeleteVolumeError, StoredVolume, VolumeStore, VolumeStoreError,
+        VolumeStoreFuture, VolumeUnavailable,
+    },
+};
 
 const KEY: &str = "native-federated-test-key";
 const ORG: &str = "8a3f64c2-1f2b-4c4e-9a90-1f0d4f6f5a01";
@@ -22,6 +32,34 @@ const GRANT: &str = "opaque-native-create-grant";
 struct Fixture {
     db: TestDb,
     app: Router,
+}
+
+/// The volume store of a deployment that serves the volume mount call. It
+/// holds no volume: owner authorization answers the requests of these tests
+/// before a handler reads one.
+struct NoVolumes;
+
+impl VolumeStore for NoVolumes {
+    fn create_volume(&self, _input: CreateVolumeStoreInput) -> VolumeStoreFuture<'_> {
+        Box::pin(async { Err(VolumeStoreError::ServiceUnavailable) })
+    }
+
+    fn get_volume(
+        &self,
+        _org_id: OrgId,
+        _volume_id: PublicVolumeId,
+    ) -> VolumeStoreFuture<'_, Option<StoredVolume>, VolumeUnavailable> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn delete_available_volume(
+        &self,
+        _org_id: OrgId,
+        _volume_id: PublicVolumeId,
+        _owner_user_id: UserId,
+    ) -> VolumeStoreFuture<'_, (), DeleteVolumeError> {
+        Box::pin(async { Err(DeleteVolumeError::NotFound) })
+    }
 }
 
 async fn fixture() -> TestDbResult<Fixture> {
@@ -48,6 +86,13 @@ async fn fixture() -> TestDbResult<Fixture> {
             Some(r#"["0"]"#),
         )?,
     };
+    // The router mounts the volume mount call only where its two stores are,
+    // and the sweeps cover that call too.
+    state.volume_store = Some(Arc::new(NoVolumes));
+    state.volume_mounts = Some(VolumeMountAdmission {
+        store: Arc::new(InMemoryMountStateStore::new()),
+        protected_paths: Vec::new(),
+    });
     let app = Router::new()
         .nest("/v1", crate::routes::public::v1_router(state.clone()))
         .with_state(state);
@@ -1171,14 +1216,16 @@ async fn every_path_id_route_rejects_a_malformed_id_and_hides_an_unknown_one(
         }
         swept.insert(operation.path());
     }
-    // Guards the sweep itself: point reads, `:action` suffixes, sub-resources
-    // and both operation routes.
+    // Guards the sweep itself: point reads, `:action` suffixes, sub-resources,
+    // both operation routes and the volume mount call, which the router
+    // mounts only where the deployment has its two stores.
     for path in [
         pplx_space_public_api::routes::GET_SANDBOX.path(),
         pplx_space_public_api::routes::SUSPEND_SANDBOX.path(),
         pplx_space_public_api::routes::LIST_PROCESSES.path(),
         pplx_space_public_api::routes::GET_OPERATION.path(),
         pplx_space_public_api::routes::LIST_OPERATION_EVENTS.path(),
+        pplx_space_public_api::routes::MOUNT_VOLUME.path(),
     ] {
         assert!(swept.contains(path), "{path} was not swept");
     }

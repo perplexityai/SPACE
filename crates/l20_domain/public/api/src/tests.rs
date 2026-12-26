@@ -942,3 +942,24 @@ fn set_sandbox_privilege_elevation_request_validates_and_converts() {
         "unknown fields must be rejected"
     );
 }
+
+#[cfg(feature = "serde")]
+#[test]
+fn a_volume_mount_operation_has_its_kind_and_no_result_of_its_own() {
+    assert_eq!(
+        "attach_volume".parse::<OperationKind>().unwrap(),
+        OperationKind::AttachVolume
+    );
+    assert_eq!(OperationKind::AttachVolume.as_str(), "attach_volume");
+
+    // The result of an operation is a closed set of tagged values: a reader
+    // of it refuses a tag that it does not know. A mount adds none, so every
+    // reader of the set reads the operation of a mount.
+    let of_a_mount = serde_json::json!({
+        "type": "volume_mount",
+        "volume_id": PublicVolumeId::new().to_string(),
+        "sandbox_id": PublicSandboxId::new().to_string()
+    });
+    let refused = serde_json::from_value::<PublicOperationResult>(of_a_mount).unwrap_err();
+    assert!(refused.to_string().contains("volume_mount"), "{refused}");
+}

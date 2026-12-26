@@ -600,6 +600,7 @@ wire_enum_open_schema!(OperationKind, "operation kind", {
     DropSandboxMemory => "drop_sandbox_memory",
     DeleteTemplate => "delete_template",
     CreateSession => "create_session",
+    AttachVolume => "attach_volume",
 });
 
 open_wire_enum!(OperationTargetType, "operation target type", {

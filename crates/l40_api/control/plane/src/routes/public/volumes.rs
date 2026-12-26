@@ -31,6 +31,7 @@ use crate::{
     federated_identity::FederatedOwner,
     middleware::auth::{AuthFederatedOwner, AuthOrg, AuthUser},
     public_operations::HttpOperationMethod,
+    public_volume_mount_operations::admission::VOLUME_IN_USE_REASON,
     routes::{AppState, mirror},
 };
 #[cfg(test)]
@@ -124,7 +125,7 @@ pub struct VolumeRecord {
     pub created_at: OffsetDateTime,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VolumeAccess {
     Write,
@@ -437,7 +438,7 @@ pub(super) async fn delete_volume(
         Err(DeleteVolumeError::NotFound) => Err(volume_not_found()),
         Err(DeleteVolumeError::InUse) => Err(PublicApiError::conflict_with_reason(
             "Volume is already reserved or attached.",
-            "volume_in_use",
+            VOLUME_IN_USE_REASON,
         )),
         Err(DeleteVolumeError::Unavailable(_)) => Err(PublicApiError::service_unavailable(
             "Storage temporarily unavailable.",
