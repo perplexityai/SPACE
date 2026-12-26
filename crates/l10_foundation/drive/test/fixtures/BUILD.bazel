@@ -1,0 +1,45 @@
+load("//bazel:rust.bzl", "space_rust_library", "space_rust_test")
+
+# The backend's unit tests build the contract as a module of their own: there
+# the backend crate under test is not the one that :lib links.
+exports_files(
+    ["src/contract.rs"],
+    visibility = ["//crates/l10_foundation/drive/backend:__pkg__"],
+)
+
+space_rust_library(
+    name = "lib",
+    testonly = True,
+    srcs = [
+        "src/contract.rs",
+        "src/lib.rs",
+    ],
+    aliases = {
+        "//crates/l10_foundation/drive/backend:lib": "pplx_space_drive_backend",
+    },
+    crate_features = ["default"],
+    crate_name = "pplx_space_drive_test_fixtures",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = ["//crates/l10_foundation/drive/backend:lib"],
+)
+
+space_rust_test(
+    name = "consumer",
+    srcs = ["tests/consumer.rs"],
+    aliases = {
+        "//crates/l10_foundation/byte/size:lib": "pplx_space_byte_size",
+        "//crates/l10_foundation/drive/backend:lib": "pplx_space_drive_backend",
+    },
+    crate_features = ["default"],
+    crate_name = "consumer",
+    crate_root = "tests/consumer.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        ":lib",
+        "//crates/l10_foundation/byte/size:lib",
+        "//crates/l10_foundation/drive/backend:lib",
+    ],
+)

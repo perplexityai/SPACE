@@ -6916,6 +6916,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "pplx-space-drive-test-fixtures"
+version = "0.8.3"
+dependencies = [
+ "pplx-space-byte-size",
+ "pplx-space-drive-backend",
+]
+
+[[package]]
 name = "pplx-space-durations"
 version = "0.8.3"
 dependencies = [
