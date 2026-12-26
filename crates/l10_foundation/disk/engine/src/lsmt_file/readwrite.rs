@@ -4,9 +4,8 @@
 // Ported from AgentENV storage/overlaybd/src/lsmt/file/readwrite.rs L895-909 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // Ported from AgentENV storage/overlaybd/src/lsmt/file/readwrite.rs L951-1073 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // Ported from AgentENV storage/overlaybd/src/lsmt/file/readwrite.rs L1189-1418 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
-// Ported from AgentENV storage/overlaybd/src/lsmt/file/readwrite.rs L1435-1540 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
-// Ported from AgentENV storage/overlaybd/src/lsmt/file/readwrite.rs L1550-1553 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
-// Ported from AgentENV storage/overlaybd/src/lsmt/file/readwrite.rs L1637-1798 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
+// Ported from AgentENV storage/overlaybd/src/lsmt/file/readwrite.rs L1435-1553 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
+// Ported from AgentENV storage/overlaybd/src/lsmt/file/readwrite.rs L1558-1798 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // Ported from AgentENV storage/overlaybd/src/lsmt/file/readwrite.rs L1809-1839 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // Ported from AgentENV storage/overlaybd/src/lsmt/file/readwrite.rs L1844-1846 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // Ported from AgentENV storage/overlaybd/src/lsmt/file/readwrite.rs L1853-1861 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
@@ -2262,8 +2261,75 @@ impl LSMTFile {
         Ok(())
     }
 
+    /// [`Self::close_seal`], then the sealed data file opened as a layer of its own,
+    /// without the lower layers, with the `max_io_size` of this file. A failure after the
+    /// seal has begun leaves this file as `close_seal` says.
+    pub async fn close_seal_and_reopen(
+        &self,
+    ) -> Result<(LSMTReadOnlyFile, Option<LayerDescriptor>)> {
+        let descriptor = self.close_seal().await?;
+        let reopened = LSMTReadOnlyFile::open(self.rw_data_file.clone()).await?;
+        reopened.set_max_io_size(self.get_max_io_size())?;
+        Ok((reopened, descriptor))
+    }
+
     pub fn lower_count(&self) -> usize {
         self.rw_tag
+    }
+
+    /// Seals the write file and returns it on top of the lower layers of this file: the
+    /// stack that a new write file goes on, with [`crate::lsmt_file::create_file_rw`] and
+    /// [`crate::lsmt_file::stack_files`]. The lower layers are not read again, since their
+    /// files, uuids and merged index are in memory: a failed read after the seal could not
+    /// leave the write file as it was.
+    ///
+    /// Refused with nothing changed, so that this file goes on as before: more lower
+    /// layers than leave room for one more in [`MAX_STACK_LAYERS`]; lower layers without
+    /// their merged index; and each refusal of [`Self::close_seal`].
+    ///
+    /// Once the seal has begun this file takes no write, also when the call fails or is
+    /// dropped. The data file can then hold no seal, a part of one or all of it.
+    /// [`undo_unfinished_seal`], with the lengths that [`Self::sync_for_undo`] gave before
+    /// this call, takes the seal off, and [`Self::open`] takes the files with their lower
+    /// layers again.
+    ///
+    /// As `close_seal`, the call does not sync: until the caller has synced the data file,
+    /// a crash can lose the seal. This object still answers reads after the call.
+    pub async fn close_seal_onto_lowers(
+        &self,
+    ) -> Result<(LSMTReadOnlyFile, Option<LayerDescriptor>)> {
+        ensure!(
+            self.rw_tag < MAX_STACK_LAYERS,
+            "close_seal_onto_lowers: no room for one more layer on {} lower layers",
+            self.rw_tag
+        );
+        let lower_index = self.index.read().await.lower.clone();
+        ensure!(
+            self.rw_tag == 0 || lower_index.is_some(),
+            "close_seal_onto_lowers: the lower layers have no merged index"
+        );
+        let (sealed, descriptor) = self.close_seal_and_reopen().await?;
+        let sealed_index = sealed
+            .index_view
+            .clone()
+            .context("sealed upper has no readonly index")?;
+        let index = match lower_index {
+            Some(lower) => Arc::new(sealed_index.stack_onto(&lower)?),
+            None => sealed_index,
+        };
+        let lowers = self.layers.iter().take(self.rw_tag);
+        let layers = sealed.layers.iter().chain(lowers).cloned().collect();
+        let lower_uuids = self.uuids.iter().take(self.rw_tag);
+        let uuids = sealed.uuids.iter().chain(lower_uuids).copied().collect();
+        let stack = LSMTReadOnlyFile::from_merged_layers(
+            layers,
+            index,
+            sealed.virtual_size,
+            uuids,
+            LSMTFileType::ReadOnly,
+        );
+        stack.set_max_io_size(self.get_max_io_size())?;
+        Ok((stack, descriptor))
     }
 
     pub fn get_index_group_commit_size(&self) -> usize {

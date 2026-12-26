@@ -75,7 +75,7 @@ impl Gate {
         })
     }
 
-    fn fail_from_here(&self, fail_at: usize) {
+    pub(super) fn fail_from_here(&self, fail_at: usize) {
         self.calls.store(0, Ordering::SeqCst);
         self.fail_at.store(fail_at, Ordering::SeqCst);
     }

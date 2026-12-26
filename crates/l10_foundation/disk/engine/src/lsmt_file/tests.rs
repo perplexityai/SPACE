@@ -60,6 +60,8 @@ mod port_seal;
 mod port_seal_guards;
 #[cfg(target_os = "linux")]
 mod port_seal_mends;
+#[cfg(target_os = "linux")]
+mod port_seal_onto;
 mod port_sealed_index;
 #[cfg(target_os = "linux")]
 mod port_stack;

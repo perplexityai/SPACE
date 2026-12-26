@@ -161,16 +161,6 @@ pub(super) fn write_layer(
     layer(dir, name, virtual_size, &writes, uuid, parent)
 }
 
-/// The helper of the upstream tests of the same name, with the layer written by hand.
-pub(super) async fn create_sealed_layer(
-    dir: &TempDir,
-    name: &str,
-    virtual_size: u64,
-    writes: &[(u64, u8)],
-) -> Arc<LocalFile> {
-    write_layer(dir, name, virtual_size, writes, Uuid::now_v7(), None)
-}
-
 /// A layer of `blocks` blocks that are each their own read: the data stands in the file in
 /// the reverse of the order of the image. Block `n` holds the byte `n + 1`.
 fn fragmented(dir: &TempDir, blocks: usize) -> Arc<LocalFile> {
