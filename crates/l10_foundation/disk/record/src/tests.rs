@@ -26,7 +26,9 @@ fn layer(number: u128) -> Layer {
         id: id(number),
         size: 1,
         key: Some(format!("key-{number}")),
+        stored: false,
         local: Some(local),
+        object: None,
     }
 }
 

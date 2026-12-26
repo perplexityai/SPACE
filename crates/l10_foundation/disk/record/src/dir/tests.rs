@@ -130,7 +130,9 @@ fn after_seal(start: &Record, new: u128) -> Record {
         id,
         size,
         key,
+        stored: false,
         local: Some(local),
+        object: None,
     });
     after.write = WriteFile {
         id: next.id,
@@ -1232,7 +1234,9 @@ fn stored(number: u128) -> Layer {
         id: id(number),
         size: 1,
         key: Some(format!("key-{number}")),
+        stored: false,
         local: None,
+        object: None,
     }
 }
 
