@@ -15007,8 +15007,12 @@ type AttachSandboxVolumeRequest struct {
 	// INVALID_ARGUMENT or UNIMPLEMENTED may the caller take it that the request
 	// was refused before the node did anything.
 	FirstSendOfAttachment bool `protobuf:"varint,17,opt,name=first_send_of_attachment,json=firstSendOfAttachment,proto3" json:"first_send_of_attachment,omitempty"`
-	unknownFields         protoimpl.UnknownFields
-	sizeCache             protoimpl.SizeCache
+	// As in space.node.v1: the writes after the last save are to be given up, for
+	// a user's own rollback only, and only with
+	// VOLUME_WRITE_START_BACK_TO_SAVE. The attach is not served yet.
+	DiscardUnsavedWrites bool `protobuf:"varint,18,opt,name=discard_unsaved_writes,json=discardUnsavedWrites,proto3" json:"discard_unsaved_writes,omitempty"`
+	unknownFields        protoimpl.UnknownFields
+	sizeCache            protoimpl.SizeCache
 }
 
 func (x *AttachSandboxVolumeRequest) Reset() {
@@ -15149,6 +15153,13 @@ func (x *AttachSandboxVolumeRequest) GetGoOnFromAttachmentId() []string {
 func (x *AttachSandboxVolumeRequest) GetFirstSendOfAttachment() bool {
 	if x != nil {
 		return x.FirstSendOfAttachment
+	}
+	return false
+}
+
+func (x *AttachSandboxVolumeRequest) GetDiscardUnsavedWrites() bool {
+	if x != nil {
+		return x.DiscardUnsavedWrites
 	}
 	return false
 }
@@ -16769,7 +16780,7 @@ const file_sandbox_manager_v1_manager_proto_rawDesc = "" +
 	"\rattachment_id\x18\x02 \x01(\tR\fattachmentId\"j\n" +
 	"\rVolumesClosed\x122\n" +
 	"\x15activation_attempt_id\x18\x01 \x01(\tR\x13activationAttemptId\x12%\n" +
-	"\x0eattachment_ids\x18\x02 \x03(\tR\rattachmentIds\"\xfe\x05\n" +
+	"\x0eattachment_ids\x18\x02 \x03(\tR\rattachmentIds\"\xb4\x06\n" +
 	"\x1aAttachSandboxVolumeRequest\x12\x1d\n" +
 	"\n" +
 	"sandbox_id\x18\x01 \x01(\tR\tsandboxId\x122\n" +
@@ -16790,7 +16801,8 @@ const file_sandbox_manager_v1_manager_proto_rawDesc = "" +
 	"\vwrite_start\x18\x0f \x01(\x0e2*.space.sandbox.manager.v1.VolumeWriteStartR\n" +
 	"writeStart\x126\n" +
 	"\x18go_on_from_attachment_id\x18\x10 \x03(\tR\x14goOnFromAttachmentId\x127\n" +
-	"\x18first_send_of_attachment\x18\x11 \x01(\bR\x15firstSendOfAttachmentB\f\n" +
+	"\x18first_send_of_attachment\x18\x11 \x01(\bR\x15firstSendOfAttachment\x124\n" +
+	"\x16discard_unsaved_writes\x18\x12 \x01(\bR\x14discardUnsavedWritesB\f\n" +
 	"\n" +
 	"_owner_uidB\f\n" +
 	"\n" +

@@ -275,9 +275,12 @@ async fn an_attach_that_sets_an_unread_field_is_refused_by_name() {
     new_file.write_start = 1;
     let mut go_on = attach_request("op-2", VOLUME_1, 0);
     go_on.go_on_from_attachment_id = vec!["55555555-0000-4000-8000-000000000002".into()];
+    let mut discard = attach_request("op-3", VOLUME_1, 0);
+    discard.discard_unsaved_writes = true;
     for (request, field) in [
         (new_file, "write_start"),
         (go_on, "go_on_from_attachment_id"),
+        (discard, "discard_unsaved_writes"),
     ] {
         let refused = svc.attach_volume(Request::new(request)).await;
         let refused = refused.unwrap_err();

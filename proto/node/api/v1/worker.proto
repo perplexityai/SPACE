@@ -232,6 +232,9 @@ message AttachVolumeRequest {
   // The earlier attachments to go on from, with write_start. No worker reads it
   // yet: a request that names one is refused with UNIMPLEMENTED.
   repeated string go_on_from_attachment_id = 20;
+  // As on space.node.v1.AttachSandboxVolumeRequest. No worker reads it yet: a
+  // request that sets it is refused with UNIMPLEMENTED.
+  bool discard_unsaved_writes = 21;
 }
 
 message AttachMount {

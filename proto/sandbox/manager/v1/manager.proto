@@ -2614,6 +2614,10 @@ message AttachSandboxVolumeRequest {
   // INVALID_ARGUMENT or UNIMPLEMENTED may the caller take it that the request
   // was refused before the node did anything.
   bool first_send_of_attachment = 17;
+  // As in space.node.v1: the writes after the last save are to be given up, for
+  // a user's own rollback only, and only with
+  // VOLUME_WRITE_START_BACK_TO_SAVE. The attach is not served yet.
+  bool discard_unsaved_writes = 18;
 }
 
 // How the write file of an attachment begins, as in space.node.v1.

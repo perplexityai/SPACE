@@ -1260,6 +1260,15 @@ message AttachSandboxVolumeRequest {
   // INVALID_ARGUMENT or UNIMPLEMENTED may the caller take it that the request
   // was refused before the node did anything. The node does not read it yet.
   bool first_send_of_attachment = 17;
+  // The writes after the last save are to be given up. Only the control plane
+  // sets it, and only for a user's own rollback. False: the node refuses with
+  // REASON_UNSAVED_WRITES where writes would be lost. Valid only with
+  // VOLUME_WRITE_START_BACK_TO_SAVE; with anything else it is refused by name.
+  // For a node that reads it: the old write file is set aside under its name
+  // and kept until the rolled-back sandbox has started and the volume has a new
+  // save, and goes back if the rollback fails. No node reads it yet: a request
+  // that sets it is refused with UNIMPLEMENTED.
+  bool discard_unsaved_writes = 18;
 }
 
 message AttachSandboxVolumeResponse {
@@ -1361,7 +1370,10 @@ message AttachSandboxVolumeResponse {
     // The owner given is not the guest's. No node answers it yet.
     REASON_OWNER_DIFFERS = 22;
     // VOLUME_WRITE_START_GO_ON only: the node's write file was last written by
-    // an attachment that the request does not name. Nothing changed.
+    // an attachment that the request does not name. Answered with
+    // taken_out = true: no disk of this volume went into the VM. Final: the
+    // same request is not tried again. No file is made. Nothing changed. No
+    // node answers it yet.
     REASON_NOT_THE_LAST_WRITER = 23;
     // VOLUME_WRITE_START_NEW or BACK_TO_SAVE: the node's write file may have
     // been given to a VM, or the node cannot tell, so it is not replaced.
@@ -2678,6 +2690,20 @@ message WakeVolume {
   uint64 size_limit_mib = 10;
   // The current token.
   uint64 fencing_token = 11;
+  // As on AttachSandboxVolumeRequest, with the same values, except that
+  // VOLUME_WRITE_START_UNSPECIFIED is refused by name on a wake and is never
+  // VOLUME_WRITE_START_GO_ON. A rollback that loads memory says
+  // VOLUME_WRITE_START_BACK_TO_SAVE with the layer list of that save. The wake
+  // is not served yet: the whole call is refused with UNIMPLEMENTED.
+  VolumeWriteStart write_start = 12;
+  // As on AttachSandboxVolumeRequest.
+  bool discard_unsaved_writes = 13;
+  // The snapshot_id of the memory image that was saved together with this layer
+  // list. Required with VOLUME_WRITE_START_BACK_TO_SAVE: memory and volume come
+  // from the same save, so a missing value, or one that differs from the
+  // request's snapshot_id, is refused by name. As with the whole call, no node
+  // does this yet.
+  optional string saved_with_snapshot_id = 14;
 }
 
 message RestoreVmStateWithVolumesResponse {
@@ -2717,11 +2743,17 @@ message RestoreVmStateWithVolumesResponse {
       OUTCOME_OLD_OR_UNREADABLE_RECORD = 10;
       OUTCOME_NOT_TRIED = 11;
       OUTCOME_UNKNOWN = 12;
+      // As AttachSandboxVolumeResponse.REASON_LAYER_UNAVAILABLE.
+      OUTCOME_LAYER_UNAVAILABLE = 13;
+      // As AttachSandboxVolumeResponse.REASON_UNSAVED_WRITES.
+      OUTCOME_UNSAVED_WRITES = 14;
     }
 
     string volume_id = 1;
     string attachment_id = 2;
     Outcome outcome = 3;
+    // With OUTCOME_LAYER_UNAVAILABLE.
+    AttachSandboxVolumeResponse.LayerFault layer_fault = 4;
   }
 
   Outcome outcome = 1;

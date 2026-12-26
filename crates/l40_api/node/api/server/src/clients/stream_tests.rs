@@ -47,9 +47,12 @@ async fn volume_calls_answer_unsupported_and_prove_nothing() {
     new_file.write_start = 1;
     let mut go_on = named.clone();
     go_on.go_on_from_attachment_id = vec!["55555555-0000-4000-8000-000000000002".into()];
+    let mut discard = named.clone();
+    discard.discard_unsaved_writes = true;
     for (unread, field) in [
         (new_file, "write_start"),
         (go_on, "go_on_from_attachment_id"),
+        (discard, "discard_unsaved_writes"),
     ] {
         let refused = worker.attach_volume(Request::new(unread)).await;
         let refused = refused.unwrap_err();
