@@ -1,6 +1,9 @@
 // Ported from AgentENV storage/overlaybd/src/lsmt/file/helper.rs L1-29 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
-// Ported from AgentENV storage/overlaybd/src/lsmt/file/helper.rs L33-144 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
-// Ported from AgentENV storage/overlaybd/src/lsmt/file/helper.rs L912-1017 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
+// Ported from AgentENV storage/overlaybd/src/lsmt/file/helper.rs L33-171 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
+// Ported from AgentENV storage/overlaybd/src/lsmt/file/helper.rs L180-209 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
+// Ported from AgentENV storage/overlaybd/src/lsmt/file/helper.rs L787-796 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
+// Ported from AgentENV storage/overlaybd/src/lsmt/file/helper.rs L912-1067 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
+// Ported from AgentENV storage/overlaybd/src/lsmt/file/helper.rs L1121-1177 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // (https://github.com/kvcache-ai/AgentENV). Copyright (c) 2026 AgentENV. MIT License:
 // see LICENSE-AgentENV.txt in this crate. Modified for SPACE by Perplexity AI.
 use super::types::*;
@@ -10,11 +13,19 @@ use std::mem::size_of;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::sync::Arc;
-use zerocopy::FromBytes;
+use uuid::Uuid;
+use zerocopy::little_endian::{U32, U64};
+use zerocopy::{FromBytes, IntoBytes};
 
+use crate::lsmt_file::aligned_buffer::AlignedBuffer;
+use crate::lsmt_file::io::vfile_io::{DirectWrite, write_exact};
 use crate::lsmt_file::io::virtual_file::VirtualFile;
 use crate::lsmt_index::format::{DiskSegmentMapping, HeaderTrailer};
 use crate::lsmt_index::index::{Segment, SegmentMapping};
+
+/// The offset of the record of length 0 that fills an unused place of an index: all 50
+/// bits set.
+const UNUSED_OFFSET: u64 = (1 << 50) - 1;
 
 /// Validate the headers and physical layout of an unsealed RW layer pair.
 ///
@@ -131,6 +142,84 @@ pub fn validate_rw_header_pair_paths(
     Ok(())
 }
 
+pub(super) fn parse_uuid_field(field: &[u8]) -> Option<Uuid> {
+    let end = field.iter().position(|b| *b == 0).unwrap_or(field.len());
+    if end == 0 {
+        return None;
+    }
+    let s = std::str::from_utf8(field.get(..end)?).ok()?;
+    Uuid::parse_str(s).ok()
+}
+
+fn fill_uuid_field(dst: &mut [u8], uuid: Option<Uuid>) {
+    dst.fill(0);
+    if let Some(u) = uuid {
+        let s = u.hyphenated().to_string();
+        let bytes = s.as_bytes();
+        let n = bytes.len().min(dst.len().saturating_sub(1));
+        let (head, _) = dst.split_at_mut(n);
+        let (text, _) = bytes.split_at(n);
+        head.copy_from_slice(text);
+    }
+}
+
+fn fill_user_tag(dst: &mut [u8], user_tag: Option<&[u8]>) -> Result<()> {
+    dst.fill(0);
+    if let Some(tag) = user_tag {
+        ensure!(
+            tag.len() <= dst.len(),
+            "user tag of {} bytes is longer than the {} bytes of its header field",
+            tag.len(),
+            dst.len()
+        );
+        let n = tag.len().min(dst.len());
+        let (head, _) = dst.split_at_mut(n);
+        head.copy_from_slice(tag);
+    }
+    Ok(())
+}
+
+pub(super) fn rw_header(
+    virtual_size: u64,
+    rw_layout: RwLayout,
+    uuid: Uuid,
+    parent_uuid: Option<Uuid>,
+    user_tag: Option<&[u8]>,
+) -> Result<HeaderTrailer> {
+    let mut header = HeaderTrailer::new();
+    header.size = U32::new(size_of::<HeaderTrailer>() as u32);
+    header.virtual_size = U64::new(virtual_size);
+
+    header.set_header();
+    header.set_data_file();
+    match rw_layout {
+        RwLayout::LogStructured => {}
+        RwLayout::Sparse => header.set_sparse_rw(),
+        RwLayout::HybridLogStructured => header.set_hybrid_rw(),
+    }
+
+    header.set_uuid(&uuid);
+    fill_uuid_field(&mut header.parent_uuid, parent_uuid);
+    fill_user_tag(&mut header.user_tag, user_tag)?;
+    Ok(header)
+}
+
+fn copy_header_block(dst: &mut [u8], header: &HeaderTrailer) {
+    dst.fill(0);
+    let (head, _) = dst.split_at_mut(size_of::<HeaderTrailer>());
+    head.copy_from_slice(header.as_bytes());
+}
+
+pub(super) async fn write_header_block(
+    file: &Arc<dyn VirtualFile>,
+    header: &HeaderTrailer,
+) -> Result<()> {
+    let mut header_buf = AlignedBuffer::new(HEADER_SIZE as usize, ALIGNMENT_USIZE)?;
+    copy_header_block(header_buf.as_mut(), header);
+    write_exact(&DirectWrite, file.as_ref(), 0, header_buf.as_ref()).await?;
+    Ok(())
+}
+
 /// Scan the `file` via seek_data and seek_hole, and creating the [SegmentMapping]s
 /// based on its filled ranges.
 ///
@@ -145,7 +234,7 @@ pub fn validate_rw_header_pair_paths(
 /// *allocated*. The trap is that allocated is not the same as written. APFS
 /// speculatively allocates around scattered writes — a gap smaller than roughly
 /// 16-20 MiB between two written blocks gets allocated whole, see
-/// [`crate::lsmt_file::sys::sparse_extents_are_reliable`] — so a range can be reported as
+/// `crate::lsmt_file::sys::sparse_extents_are_reliable` — so a range can be reported as
 /// data without anyone ever having written it.
 ///
 /// This function therefore reports allocation and leaves the interpretation to
@@ -155,7 +244,7 @@ pub fn validate_rw_header_pair_paths(
 ///   reading allocation as written is **catastrophic**: a speculatively
 ///   allocated block gets claimed as owned by the upper, the upper holds a hole
 ///   there, so the read returns zeros and masks every lower layer. That caller
-///   gates on [`crate::lsmt_file::sys::sparse_extents_are_reliable`].
+///   gates on `crate::lsmt_file::sys::sparse_extents_are_reliable`.
 /// - Packaging a raw image into a sealed layer
 ///   (`crate::tools::package_raw_as_overlaybd`) only needs **allocated**, and
 ///   is happy to copy more than necessary: every reported range is read out of
@@ -236,4 +325,130 @@ pub async fn create_mappings_from_sparse(
         cursor = end;
     }
     Ok(mappings)
+}
+
+pub(super) fn check_alignment(offset: u64, len: usize) -> Result<()> {
+    ensure!(
+        offset.is_multiple_of(ALIGNMENT) && len.is_multiple_of(ALIGNMENT_USIZE),
+        "IO must be aligned to {} bytes (offset: {}, len: {})",
+        ALIGNMENT,
+        offset,
+        len
+    );
+    Ok(())
+}
+
+/// Not in the ported source: an open refuses a virtual size that no IO can reach the end
+/// of.
+pub(super) fn ensure_whole_sectors(virtual_size: u64) -> Result<()> {
+    ensure!(
+        virtual_size.is_multiple_of(ALIGNMENT),
+        "the virtual size {virtual_size} is not a multiple of {ALIGNMENT} bytes"
+    );
+    Ok(())
+}
+
+/// The trailer that the block `bytes` holds, or an error when it holds none. `bytes` has
+/// at least the size of a [`HeaderTrailer`].
+pub(super) fn parse_trailer(bytes: &[u8]) -> Result<HeaderTrailer> {
+    let (head, _) = bytes.split_at(size_of::<HeaderTrailer>());
+    let ht = HeaderTrailer::read_from_bytes(head).map_err(|_| FileError::msg("Invalid trailer"))?;
+    ensure!(
+        ht.verify_magic() && ht.is_trailer() && ht.is_data_file() && ht.is_sealed(),
+        "trailer magic, trailer type, file type or sealedness doesn't match"
+    );
+    Ok(ht)
+}
+
+pub(super) async fn verify_ht(
+    file: &Arc<dyn VirtualFile>,
+    is_trailer: bool,
+    file_size: u64,
+) -> Result<HeaderTrailer> {
+    if !is_trailer {
+        let mut bytes = vec![0u8; HEADER_SIZE as usize];
+        let read = file.read_at_into(0, &mut bytes).await?;
+        ensure!(
+            read >= size_of::<HeaderTrailer>(),
+            "failed to read file header."
+        );
+        let (head, _) = bytes.split_at(size_of::<HeaderTrailer>());
+        let ht =
+            HeaderTrailer::read_from_bytes(head).map_err(|_| FileError::msg("Invalid header"))?;
+        ensure!(
+            ht.verify_magic() && ht.is_header(),
+            "header magic/type don't match"
+        );
+        Ok(ht)
+    } else {
+        ensure!(file_size >= HEADER_SIZE, "File too small for trailer");
+        let trailer_offset = file_size - HEADER_SIZE;
+        let mut bytes = vec![0u8; HEADER_SIZE as usize];
+        let read = file.read_at_into(trailer_offset, &mut bytes).await?;
+        ensure!(
+            read >= size_of::<HeaderTrailer>(),
+            "failed to read file trailer."
+        );
+        parse_trailer(&bytes)
+    }
+}
+
+async fn load_index(
+    file: &Arc<dyn VirtualFile>,
+    offset: u64,
+    count: usize,
+    reset_tag: bool,
+) -> Result<Vec<SegmentMapping>> {
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+
+    let size_bytes = count
+        .checked_mul(size_of::<DiskSegmentMapping>())
+        .context("index size overflow")?;
+    let file_size = file.size().await?;
+    ensure!(
+        offset
+            .checked_add(size_bytes as u64)
+            .is_some_and(|end| end <= file_size),
+        "index range exceeds file size"
+    );
+    let mut raw_bytes = vec![0u8; size_bytes];
+    let read = file.read_at_into(offset, &mut raw_bytes).await?;
+    ensure!(read >= size_bytes, "Index file too short");
+
+    let mut mappings = Vec::with_capacity(count);
+    let stride = size_of::<DiskSegmentMapping>();
+
+    for bytes in raw_bytes.chunks_exact(stride) {
+        let dm = DiskSegmentMapping::read_from_bytes(bytes)
+            .map_err(|_| FileError::msg("Invalid DiskSegmentMapping"))?;
+
+        let mut m = dm.to_memory()?;
+        // Not in the ported source, which skips every record of length 0: only the
+        // record of an unused place is skipped. A record of that offset with a length
+        // is that of the last sector that a record can name.
+        if m.offset() == UNUSED_OFFSET && m.length() == 0 {
+            continue;
+        }
+        ensure!(m.length() != 0, "the index has a record of length 0");
+        ensure!(
+            m.zeroed || m.has_physical_range(),
+            "data mapping has no physical offset"
+        );
+        if reset_tag {
+            m.tag = 0;
+        }
+        mappings.push(m);
+    }
+
+    Ok(mappings)
+}
+
+pub(super) async fn load_index_and_reset_tags(
+    file: &Arc<dyn VirtualFile>,
+    offset: u64,
+    count: usize,
+) -> Result<Vec<SegmentMapping>> {
+    load_index(file, offset, count, true).await
 }

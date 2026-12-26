@@ -15,14 +15,18 @@ async-trait = { workspace = true }
 bytes = { workspace = true }
 libc = { workspace = true }
 nix = { workspace = true }
+parking_lot = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
+sha2 = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["rt"] }
+tokio = { workspace = true, features = ["rt", "sync"] }
+tracing = { workspace = true }
 uuid = { workspace = true, features = ["v7"] }
 zerocopy = { workspace = true, features = ["derive"] }
 
 [dev-dependencies]
 pplx-space-test-env = { workspace = true }
+rand = { workspace = true }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
-tokio = { workspace = true, features = ["macros", "rt"] }
+tokio = { workspace = true, features = ["macros", "rt", "time"] }
