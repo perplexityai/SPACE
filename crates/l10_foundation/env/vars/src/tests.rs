@@ -99,6 +99,15 @@ fn a_setting_that_is_not_unicode_is_refused_by_name() {
 }
 
 #[test]
+fn the_snapshots_bucket_is_not_read_while_volumes_are_off() {
+    let mut environment = map(&[]);
+    environment
+        .0
+        .insert(SNAPSHOTS, OsString::from_vec(vec![0xff]));
+    assert_eq!(volume_settings(&environment), Ok(None));
+}
+
+#[test]
 fn valid_positive_f64_accepts_only_finite_positive() {
     assert_eq!(valid_positive_f64(6.0), Some(6.0));
     assert_eq!(valid_positive_f64(0.0), None);

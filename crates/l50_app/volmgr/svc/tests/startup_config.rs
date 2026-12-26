@@ -113,3 +113,51 @@ fn volumes_without_a_snapshots_bucket_stop_the_start() {
         "unexpected stderr: {stderr}"
     );
 }
+
+#[test]
+fn volumes_off_or_in_their_own_bucket_reach_the_next_check() {
+    for environment in [
+        &[][..],
+        &[("SPACE_SNAPSHOT_BUCKET", "snapshots")],
+        &[
+            ("SPACE_VOLUME_BUCKET", ""),
+            ("SPACE_VOLUME_KEY_PREFIX", "  "),
+            ("SPACE_VOLUME_REGION", ""),
+            ("SPACE_CREDMGR_VOLUME_ROLE_ARN", "  "),
+        ],
+        &[
+            ("SPACE_VOLUME_BUCKET", "volumes"),
+            ("SPACE_SNAPSHOT_BUCKET", "snapshots"),
+        ],
+    ] {
+        let output = volume_start(environment).output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success());
+        assert!(
+            stderr.contains("duplicate pull priority band minimum 100"),
+            "{environment:?}: unexpected stderr: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn the_credential_probe_does_not_read_the_volume_settings() {
+    let output = volume_start(&[
+        ("SPACE_VOLUME_BUCKET", "shared"),
+        ("SPACE_SNAPSHOT_BUCKET", "shared"),
+        ("SPACE_CREDMGR_ENDPOINT", "unix://"),
+    ])
+    .arg("--check-volume-credentials")
+    .output()
+    .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(
+        stderr.contains("SPACE_CREDMGR_ENDPOINT"),
+        "unexpected stderr: {stderr}"
+    );
+    assert!(
+        !stderr.contains("SPACE_VOLUME_BUCKET"),
+        "unexpected stderr: {stderr}"
+    );
+}

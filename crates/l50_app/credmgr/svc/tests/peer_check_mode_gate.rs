@@ -112,3 +112,28 @@ fn the_node_agent_does_not_read_the_volume_settings() {
     assert!(output.contains("SPACE_UDS_PEER_PROCESS_CHECK"), "{output}");
     assert!(!output.contains("SPACE_VOLUME_BUCKET"), "{output}");
 }
+
+#[test]
+fn an_authority_with_volumes_off_or_in_their_own_bucket_reaches_the_next_check() {
+    for environment in [
+        &[][..],
+        &[("SPACE_SNAPSHOT_BUCKET", "snapshots")],
+        &[
+            ("SPACE_VOLUME_BUCKET", ""),
+            ("SPACE_VOLUME_KEY_PREFIX", "  "),
+            ("SPACE_VOLUME_REGION", ""),
+            ("SPACE_CREDMGR_VOLUME_ROLE_ARN", "  "),
+        ],
+        &[
+            ("SPACE_VOLUME_BUCKET", "volumes"),
+            ("SPACE_SNAPSHOT_BUCKET", "snapshots"),
+        ],
+    ] {
+        let (success, output) = run_role("authority", environment);
+        assert!(!success, "{environment:?}: {output}");
+        assert!(
+            output.contains("SPACE_UDS_PEER_PROCESS_CHECK"),
+            "{environment:?}: {output}"
+        );
+    }
+}
