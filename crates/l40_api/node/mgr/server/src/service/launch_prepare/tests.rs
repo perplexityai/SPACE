@@ -1472,7 +1472,10 @@ async fn an_attach_that_names_how_its_write_file_begins_is_refused_by_name() {
             .attach_sandbox_volume(crate::service::tests::service_tests::root_request(
                 crate::proto::AttachSandboxVolumeRequest {
                     write_start,
-                    go_on_from_attachment_id: go_on_from.into(),
+                    go_on_from_attachment_id: Some(go_on_from.to_owned())
+                        .filter(|id| !id.is_empty())
+                        .into_iter()
+                        .collect(),
                     ..Default::default()
                 },
             ))
@@ -1626,7 +1629,10 @@ async fn an_attach_is_refused_by_name_or_as_before() {
             .attach_sandbox_volume(crate::service::tests::service_tests::root_request(
                 crate::proto::AttachSandboxVolumeRequest {
                     write_start,
-                    go_on_from_attachment_id: go_on_from.into(),
+                    go_on_from_attachment_id: Some(go_on_from.to_owned())
+                        .filter(|id| !id.is_empty())
+                        .into_iter()
+                        .collect(),
                     ..Default::default()
                 },
             ))

@@ -1739,7 +1739,7 @@ message AttachSandboxVolumesForStartResponse {
     // For AttachSandboxVolumeRequest, copied as they are. Unspecified until
     // the store says.
     space.node.v1.VolumeWriteStart write_start = 11;
-    string go_on_from_attachment_id = 12;
+    repeated string go_on_from_attachment_id = 12;
   }
 
   Outcome outcome = 1;

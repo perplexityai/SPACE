@@ -1197,9 +1197,10 @@ enum VolumeWriteStart {
   // the volume is there already, the node goes on only for the same
   // attachment_id, and else refuses.
   VOLUME_WRITE_START_NEW = 1;
-  // Go on with the write file of the attachment that
-  // go_on_from_attachment_id names. Refused without that ID, and when the
-  // node's own record holds another one: a refusal never turns into
+  // Go on with the node's write file of the volume. Refused without an ID in
+  // go_on_from_attachment_id, with more than 32, and when the node's own record
+  // names neither one of them nor this request's attachment_id: a refusal
+  // never turns into
   // VOLUME_WRITE_START_BACK_TO_SAVE. Layers must be named whenever the volume
   // has any saved layer, the whole current list, and are empty only for a
   // volume that was never saved; the node refuses a list that differs from its
@@ -1244,8 +1245,10 @@ message AttachSandboxVolumeRequest {
   // A node that does not know this field and the next ignores them silently,
   // so no node may serve this call without reading them.
   VolumeWriteStart write_start = 15;
-  // With VOLUME_WRITE_START_GO_ON.
-  string go_on_from_attachment_id = 16;
+  // With VOLUME_WRITE_START_GO_ON: every attachment that may have written the
+  // file since the last one shown to work, newest first, at most 32 and never
+  // empty. The node manager passes the list on unchanged.
+  repeated string go_on_from_attachment_id = 16;
   // This is the first send ever for this attachment_id and this vm_run_id.
   // Set true only by a caller whose client never sends the call again by
   // itself, at any layer. It says nothing of the data: write_start alone says

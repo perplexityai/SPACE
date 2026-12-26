@@ -2606,8 +2606,8 @@ message AttachSandboxVolumeRequest {
   // Fields 15 to 17 are the node's, passed on as they came; the server never
   // fills them in.
   VolumeWriteStart write_start = 15;
-  // With VOLUME_WRITE_START_GO_ON.
-  string go_on_from_attachment_id = 16;
+  // With VOLUME_WRITE_START_GO_ON. As in space.node.v1.
+  repeated string go_on_from_attachment_id = 16;
   // This is the first send ever for this attachment_id and this vm_run_id. It
   // says nothing of the data: write_start alone says how the write file begins.
   // Absent or false: not the first. Only when it is true and the node's first answer is
@@ -2622,7 +2622,7 @@ enum VolumeWriteStart {
   VOLUME_WRITE_START_UNSPECIFIED = 0;
   // A new write file. Refused when layers are named.
   VOLUME_WRITE_START_NEW = 1;
-  // Go on with the write file of the attachment that
+  // Go on with the write file of one of the attachments that
   // go_on_from_attachment_id names.
   VOLUME_WRITE_START_GO_ON = 2;
   // The named layers, which end at the save's layer, and a new write file.

@@ -1969,7 +1969,7 @@ const (
 	VolumeWriteStart_VOLUME_WRITE_START_UNSPECIFIED VolumeWriteStart = 0
 	// A new write file. Refused when layers are named.
 	VolumeWriteStart_VOLUME_WRITE_START_NEW VolumeWriteStart = 1
-	// Go on with the write file of the attachment that
+	// Go on with the write file of one of the attachments that
 	// go_on_from_attachment_id names.
 	VolumeWriteStart_VOLUME_WRITE_START_GO_ON VolumeWriteStart = 2
 	// The named layers, which end at the save's layer, and a new write file.
@@ -14999,8 +14999,8 @@ type AttachSandboxVolumeRequest struct {
 	// Fields 15 to 17 are the node's, passed on as they came; the server never
 	// fills them in.
 	WriteStart VolumeWriteStart `protobuf:"varint,15,opt,name=write_start,json=writeStart,proto3,enum=space.sandbox.manager.v1.VolumeWriteStart" json:"write_start,omitempty"`
-	// With VOLUME_WRITE_START_GO_ON.
-	GoOnFromAttachmentId string `protobuf:"bytes,16,opt,name=go_on_from_attachment_id,json=goOnFromAttachmentId,proto3" json:"go_on_from_attachment_id,omitempty"`
+	// With VOLUME_WRITE_START_GO_ON. As in space.node.v1.
+	GoOnFromAttachmentId []string `protobuf:"bytes,16,rep,name=go_on_from_attachment_id,json=goOnFromAttachmentId,proto3" json:"go_on_from_attachment_id,omitempty"`
 	// This is the first send ever for this attachment_id and this vm_run_id. It
 	// says nothing of the data: write_start alone says how the write file begins.
 	// Absent or false: not the first. Only when it is true and the node's first answer is
@@ -15139,11 +15139,11 @@ func (x *AttachSandboxVolumeRequest) GetWriteStart() VolumeWriteStart {
 	return VolumeWriteStart_VOLUME_WRITE_START_UNSPECIFIED
 }
 
-func (x *AttachSandboxVolumeRequest) GetGoOnFromAttachmentId() string {
+func (x *AttachSandboxVolumeRequest) GetGoOnFromAttachmentId() []string {
 	if x != nil {
 		return x.GoOnFromAttachmentId
 	}
-	return ""
+	return nil
 }
 
 func (x *AttachSandboxVolumeRequest) GetFirstSendOfAttachment() bool {
@@ -16789,7 +16789,7 @@ const file_sandbox_manager_v1_manager_proto_rawDesc = "" +
 	"\towner_gid\x18\r \x01(\rH\x01R\bownerGid\x88\x01\x01\x12K\n" +
 	"\vwrite_start\x18\x0f \x01(\x0e2*.space.sandbox.manager.v1.VolumeWriteStartR\n" +
 	"writeStart\x126\n" +
-	"\x18go_on_from_attachment_id\x18\x10 \x01(\tR\x14goOnFromAttachmentId\x127\n" +
+	"\x18go_on_from_attachment_id\x18\x10 \x03(\tR\x14goOnFromAttachmentId\x127\n" +
 	"\x18first_send_of_attachment\x18\x11 \x01(\bR\x15firstSendOfAttachmentB\f\n" +
 	"\n" +
 	"_owner_uidB\f\n" +
