@@ -1301,8 +1301,12 @@ impl SandboxManagerService {
             .revalidate(id)
             .await
             .map_err(|e| activation_cleanup.failure(e))?;
-        self.record_launched_slots(id, captured_slots)
-            .map_err(|status| activation_cleanup.failure(status))?;
+        self.record_launched_slots(
+            id,
+            captured_slots,
+            sandbox.launched_empty_disk_slots_unreadable,
+        )
+        .map_err(|status| activation_cleanup.failure(status))?;
         let (jailer_result, netgtw_result) = {
             let mut jailer_client = node_client.clone();
             let mut netgtw_client = node_client.clone();

@@ -422,3 +422,41 @@ async fn at_no_slots_and_no_count_a_capture_check_does_not_wait_for_the_database
     });
     shut_down(fixture).await;
 }
+
+/// The other captures refuse an unreadable launch count by name too, and the
+/// next cold start records the count of its VM, at a setting of zero too.
+#[tokio::test]
+async fn an_unreadable_launch_count_refuses_captures_until_the_next_start() {
+    let fixture = fixture(EmptyDiskSlots::default());
+    record_a_boot_with(&fixture, EmptyDiskSlots::default());
+    let service = &fixture.service;
+    let row = || {
+        crate::db::get_sandbox(&service.db.lock().unwrap(), &fixture.id)
+            .unwrap()
+            .unwrap()
+    };
+    service
+        .db
+        .lock()
+        .unwrap()
+        .execute("UPDATE sandboxes SET launched_empty_disk_slots = 'two'", [])
+        .unwrap();
+    let bad = row();
+
+    for refused in [
+        service.refuse_donor_clone_without_slot_count(&bad),
+        service.suspend_slot_count(&bad),
+        service.base_snapshot_slot_count(&bad),
+    ] {
+        let refused = refused.expect_err("an unreadable count is not saved as none");
+        assert!(
+            refused.message().contains("launch count in the database"),
+            "{refused:?}"
+        );
+    }
+
+    let error = cold_start(&fixture).await;
+
+    assert_eq!(booted_slots(&fixture, &error), 0);
+    shut_down(fixture).await;
+}

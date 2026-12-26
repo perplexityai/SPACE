@@ -190,6 +190,12 @@ const STOP_AND_START: &str = "a stop ends the VM and what is in its memory is lo
 /// for an execution that a saved environment does not match.
 const DO_NOT_STOP: &str = "this refusal leaves the VM as it is; do not stop the sandbox, because a stop may leave it unable to start; copy out the data you need, or have an operator repair the record";
 
+/// Why a capture of a sandbox whose stored launch count is no count is refused.
+pub(crate) const UNREADABLE_LAUNCH_COUNT: &str =
+    "the launch count in the database is not one this release can have written";
+
+pub(crate) const WAY_OUT_OF_UNREADABLE_LAUNCH_COUNT: &str = "this refusal leaves the VM as it is; a stop and start records the count of the new VM and loses what is in memory, or delete the sandbox";
+
 /// What to tell of a capture refused because the slots cannot be counted, from
 /// the error of the read of the record and the sandbox's saved execution.
 pub(crate) fn way_out_of_refused_capture(
@@ -1187,6 +1193,11 @@ pub async fn do_checkpoint(
         // A VM may have slots that its record cannot count, and a checkpoint
         // without their count restores without the drives. It is counted
         // before any state changes, so a refusal leaves the VM untouched.
+        if sandbox.launched_empty_disk_slots_unreadable {
+            return Err(format!(
+                "checkpoint refused: cannot read the recorded empty disk slots of sandbox {sandbox_id}: {UNREADABLE_LAUNCH_COUNT}; no snapshot was saved; {WAY_OUT_OF_UNREADABLE_LAUNCH_COUNT}"
+            ));
+        }
         let launched = sandbox.launched_empty_disk_slots;
         let slots_before_the_pause = if ctx.config.no_empty_disk_slots(launched) {
             Default::default()

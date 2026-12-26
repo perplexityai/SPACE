@@ -911,7 +911,7 @@ pub fn launched_empty_disk_slots(
     conn: &Connection,
     id: &str,
 ) -> Result<Option<pplx_space_execution_spec::EmptyDiskSlots>> {
-    let count: Option<i64> = conn.query_row(
+    let stored: rusqlite::types::Value = conn.query_row(
         "SELECT CASE
              WHEN launched_empty_disk_slots IS NULL THEN NULL
              WHEN launched_empty_disk_slots_execution IS NULL
@@ -923,7 +923,10 @@ pub fn launched_empty_disk_slots(
         params![id],
         |row| row.get(0),
     )?;
-    Ok(count.and_then(|count| super::sandbox_row::recorded_slots(count, id)))
+    if stored == rusqlite::types::Value::Null {
+        return Ok(None);
+    }
+    Ok(super::sandbox_row::recorded_slots(&stored, id))
 }
 
 /// Check the observation against the current incarnation before replaying

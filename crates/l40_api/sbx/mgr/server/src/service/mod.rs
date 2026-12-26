@@ -1110,10 +1110,11 @@ impl SandboxManagerService {
         &self,
         id: &str,
         slots: pplx_space_execution_spec::EmptyDiskSlots,
+        replaces_unreadable: bool,
     ) -> Result<(), Status> {
         // No write for no slot: the column's default and the row's execution
-        // both read as 0.
-        if slots.is_zero() && self.config.empty_disk_slots.is_zero() {
+        // both read as 0. A stored value that is no count is written over.
+        if slots.is_zero() && self.config.empty_disk_slots.is_zero() && !replaces_unreadable {
             return Ok(());
         }
         let db = self.db_conn()?;
@@ -1140,6 +1141,13 @@ impl SandboxManagerService {
             return Ok(None);
         }
         let id = &sandbox.id;
+        if sandbox.launched_empty_disk_slots_unreadable {
+            return Err(Status::failed_precondition(format!(
+                "{refused} {id}: {}; no snapshot was saved; {}",
+                crate::snapshot_scheduler::UNREADABLE_LAUNCH_COUNT,
+                crate::snapshot_scheduler::WAY_OUT_OF_UNREADABLE_LAUNCH_COUNT,
+            )));
+        }
         let path = crate::snapshot_scheduler::sandbox_metadata_path_in(self.cache_root(), id);
         let launched = crate::db::launched_empty_disk_slots(db, id)
             .map_err(|error| Status::internal(format!("db error: {error}")))?;
@@ -1162,8 +1170,10 @@ impl SandboxManagerService {
     /// Asked before the database is locked: where there is no slot to count, a
     /// capture's check takes no lock.
     fn no_slots_to_count(&self, sandbox: &crate::db::SandboxRow) -> bool {
-        self.config
-            .no_empty_disk_slots(sandbox.launched_empty_disk_slots)
+        !sandbox.launched_empty_disk_slots_unreadable
+            && self
+                .config
+                .no_empty_disk_slots(sandbox.launched_empty_disk_slots)
     }
 
     fn refuse_donor_clone_without_slot_count(

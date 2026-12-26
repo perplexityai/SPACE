@@ -176,6 +176,15 @@ async fn checkpoint(case: Case) -> Outcome {
     }
 
     match case.launched {
+        Some(count) if count > EmptyDiskSlots::MAX => ctx
+            .db
+            .lock()
+            .unwrap()
+            .execute(
+                &format!("UPDATE sandboxes SET launched_empty_disk_slots = {count}"),
+                [],
+            )
+            .map(|_| ()),
         Some(count) => crate::db::set_launched_empty_disk_slots(
             &ctx.db.lock().unwrap(),
             &sandbox_id,
@@ -687,4 +696,21 @@ fn the_checkpoint_reads_the_metadata_file_the_host_layout_names() {
             "{spelling}"
         );
     }
+}
+
+/// A stored count that no launch of this release can have written is not a
+/// count of zero: the checkpoint is refused by name and the VM is left as it
+/// was, at a setting of zero too and with a record that reads.
+#[tokio::test]
+async fn a_checkpoint_over_an_unreadable_launch_count_is_refused() {
+    let outcome = checkpoint(Case {
+        launched: Some(99),
+        ..Case::paused(Record::Slots(2))
+    })
+    .await;
+
+    let error = outcome.result.unwrap_err();
+    assert!(error.contains("launch count in the database"), "{error}");
+    assert!(outcome.calls.is_empty(), "{:?}", outcome.calls);
+    assert_eq!(outcome.state, SandboxStatus::Unowned(SandboxState::Paused));
 }
