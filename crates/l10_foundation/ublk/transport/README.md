@@ -132,7 +132,7 @@ Test names are module paths in this crate.
    `Submit` and `Request` keep the cause and its errno. No command is sent again
    after a `Lost`. A `Lost` confirms nothing: `del_dev` keeps the device id, and
    `start_dev` and `end_user_recovery` do not count as succeeded. After an
-   `add_dev` with an id that the kernel chose, the handle does not know the
+   `add_dev` of a handle that held no device, the handle does not know the
    device (item 25). `WaitForDevError` tells an
    open that a later try does not change (`Open`) from a node that did not
    appear (`NotAccessible`).
@@ -200,7 +200,10 @@ Test names are module paths in this crate.
     deletes that new device. This crate cannot tell. No test covers that case.
     After a `del_dev` that fails with `CtrlError::Lost`, the caller must not
     call `stop_dev` or `del_dev` again on the handle, because the number may
-    by then belong to another device. The handle does not refuse the call.
+    by then belong to another device. After such a delete, one that was refused
+    after an `EINTR` answer or one that was dropped, the handle sends neither
+    command and fails them with `Lost`, until an `add_dev` of the handle
+    succeeds.
     Tests: `ctrl::added_tests::del_dev_takes_enodev_after_eintr_as_a_device_that_is_deleted`,
     `ctrl::added_tests::del_dev_after_eintr_fails_with_any_errno_but_enodev`
     and `ctrl::added_tests::del_dev_fails_with_the_errno_of_any_other_result`.
@@ -211,8 +214,10 @@ Test names are module paths in this crate.
     device. Else the device id is `u32::MAX`, which is no id, and a later
     `add_dev` of the handle asks the kernel to choose the id, also when the
     builder had set one. That includes a handle that was built with the id of
-    a device and only started or recovered it. An `add_dev` that is not sent
-    leaves the handle unchanged, as does one that is dropped or ends in `Lost`.
+    a device and only started or recovered it. An `add_dev` that is not sent,
+    is dropped or ends in `Lost` leaves no device id either, unless the handle
+    added or started the device of that id and no `del_dev` since then may have
+    deleted it.
     Tests: `ctrl::added_tests::add_dev_that_the_kernel_refuses_leaves_the_handle_without_a_device_id`,
     `ctrl::added_tests::an_add_dev_after_a_refused_one_asks_the_kernel_to_choose_the_id`,
     `ctrl::added_tests::add_dev_that_is_not_sent_leaves_the_device_info`
@@ -295,8 +300,8 @@ Test names are module paths in this crate.
     `ctrl::added_tests::a_new_device_of_the_handle_can_be_resized_after_a_delete`,
     `ctrl::added_tests::a_delete_dropped_before_its_first_poll_changes_nothing`,
     and the two examples of `dev_info`.
-25. After a `Lost` the kernel may have acted. After an `add_dev` with an id that
-    the kernel chose, nothing in this crate finds that device again. The way to
+25. After a `Lost` the kernel may have acted. After an `add_dev` that left the
+    handle with no id, nothing in this crate finds that device again. The way to
     find it belongs to the unit of work that adds the port on a real ring.
     After a `start_user_recovery` that ends in `Lost` on or after an `EINTR`,
     the recovery may or may not have begun.

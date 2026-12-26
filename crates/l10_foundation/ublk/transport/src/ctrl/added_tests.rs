@@ -1665,13 +1665,12 @@ async fn no_command_is_sent_again_after_a_lost_completion() {
 
 #[tokio::test]
 async fn a_lost_completion_confirms_nothing() {
-    // A delete keeps the number. The handle does not refuse a second delete,
-    // although a caller must not send one (see `del_dev`).
-    let mut ctrl = ctrl_of(7, [lost(), Reply::completes(0)]);
+    // A delete keeps the number, and the handle sends no second delete.
+    let mut ctrl = ctrl_of(7, [lost()]);
     ctrl.del_dev().await.unwrap_err();
     assert_eq!(dev_info_fields(&ctrl.dev_info), built(7));
-    ctrl.del_dev().await.unwrap();
-    assert_eq!(ctrl.port.sent(), vec![bare(DEL_DEV, 7, 0); 2]);
+    ctrl.del_dev().await.unwrap_err();
+    assert_eq!(ctrl.port.sent(), vec![bare(DEL_DEV, 7, 0)]);
 
     // Neither way to start a device counts.
     let mut ctrl = ctrl_of(7, [lost()]);
@@ -1746,12 +1745,12 @@ async fn a_delete_that_the_kernel_did_not_act_on_lets_an_earlier_update_size_sen
 #[tokio::test]
 async fn a_delete_that_may_have_happened_keeps_an_earlier_update_size_unsent() {
     // No answer, and a refusal after an EINTR: the driver may have marked
-    // the device. A later refused delete does not lift it.
+    // the device. A later delete does not lift it.
     let eintr = Reply::completes(-libc::EINTR);
     for (script, deletes) in [
         (vec![lost()], 1),
-        (vec![lost(), Reply::completes(-libc::EPERM)], 2),
-        (vec![eintr, Reply::completes(-libc::EPERM)], 1),
+        (vec![lost()], 2),
+        (vec![eintr, Reply::completes(-libc::EPERM)], 2),
     ] {
         let commands = script.len();
         let mut ctrl = started(script);

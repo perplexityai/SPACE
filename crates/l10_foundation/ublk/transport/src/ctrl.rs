@@ -125,6 +125,7 @@ impl<'a> UVMUblkCtrlBuilder<'a> {
             dev_info,
             port: Arc::new(port),
             added: false,
+            delete_unknown: false,
             started: false,
             deleting: Arc::default(),
         }
@@ -148,6 +149,9 @@ pub struct UVMUblkCtrl<P> {
     /// device. Each device of the handle has its own flag, which the futures
     /// of `update_size` for that device share.
     deleting: Arc<Mutex<bool>>,
+    /// A `del_dev` was dropped or got no answer: the number may be another
+    /// device's now.
+    delete_unknown: bool,
 }
 
 /// The flag holds a `bool`, which a panic cannot leave half written.
@@ -212,6 +216,15 @@ impl<P: CtrlPort> UVMUblkCtrl<P> {
             u32::MAX => Err(CtrlError::NoDevice { op }),
             dev_id => Ok(dev_id),
         }
+    }
+
+    /// The id for a command that ends the device of the number.
+    fn device_id_to_end(&self, op: CtrlOp) -> Result<u32, CtrlError> {
+        let dev_id = self.device_id(op)?;
+        if self.delete_unknown {
+            return Err(CtrlError::Lost { op });
+        }
+        Ok(dev_id)
     }
 
     /// Gives a command and its payload to the port. The port has the payload
@@ -362,6 +375,7 @@ impl<P: CtrlPort> UVMUblkCtrl<P> {
         }
         self.dev_info = *dev_info;
         self.added = true;
+        self.delete_unknown = false;
         self.started = false;
         // A new device: a future for the one before keeps the old flag.
         self.deleting = Arc::default();
@@ -371,19 +385,22 @@ impl<P: CtrlPort> UVMUblkCtrl<P> {
     /// After a delete that succeeded the handle holds no device id: the number
     /// can be another device's from then on. The rest of `dev_info` stays.
     ///
-    /// After a delete that failed with [`CtrlError::Lost`] or was dropped, do
-    /// not call `stop_dev` or `del_dev` again on this handle: the number may
-    /// by then belong to another device. The handle does not refuse the call.
+    /// After a delete that failed with [`CtrlError::Lost`], was refused after
+    /// an `EINTR` answer or was dropped, the number may belong to another
+    /// device. `stop_dev` and `del_dev` on this
+    /// handle then send nothing and fail with [`CtrlError::Lost`], until an
+    /// `add_dev` of the handle succeeds.
     #[tracing::instrument(skip_all, fields(dev_id=self.dev_info.dev_id), err(Debug))]
     pub async fn del_dev(&mut self) -> Result<(), CtrlError> {
         let cmd = ublk_sys::ublksrv_ctrl_cmd {
-            dev_id: self.device_id(CtrlOp::DelDev)?,
+            dev_id: self.device_id_to_end(CtrlOp::DelDev)?,
             queue_id: u16::MAX,
             ..Default::default()
         };
         // Marked before the first command: a delete that is dropped, or gets
         // no answer, leaves the flag set.
         let before = std::mem::replace(&mut *lock(&self.deleting), true);
+        self.delete_unknown = true;
         let mut interrupted = false;
         loop {
             let sent =
@@ -403,6 +420,7 @@ impl<P: CtrlPort> UVMUblkCtrl<P> {
                 Err(_) if interrupted => CtrlError::Lost { op: CtrlOp::DelDev },
                 Err(error) => CtrlOp::DelDev.failed(error),
             };
+            self.delete_unknown = interrupted || matches!(error, CtrlError::Lost { .. });
             // After an EINTR the driver may have marked the device already.
             if !interrupted && !matches!(error, CtrlError::Lost { .. }) {
                 *lock(&self.deleting) = before;
@@ -410,6 +428,7 @@ impl<P: CtrlPort> UVMUblkCtrl<P> {
             return Err(error);
         }
         self.added = false;
+        self.delete_unknown = false;
         self.started = false;
         self.dev_info.dev_id = u32::MAX;
         Ok(())
@@ -453,7 +472,7 @@ impl<P: CtrlPort> UVMUblkCtrl<P> {
     }
 
     pub async fn stop_dev(&mut self) -> Result<(), CtrlError> {
-        let dev_id = self.device_id(CtrlOp::StopDev)?;
+        let dev_id = self.device_id_to_end(CtrlOp::StopDev)?;
         tracing::debug!(dev_id, "begin to stop_dev");
         let cmd = ublk_sys::ublksrv_ctrl_cmd {
             dev_id,

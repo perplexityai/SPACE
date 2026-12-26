@@ -277,11 +277,12 @@ pub enum CtrlError {
         #[source]
         source: io::Error,
     },
-    /// The command was sent, and its outcome is not known: the state of the
-    /// device in the kernel is unknown. Its completion did not come back,
-    /// `start_user_recovery` got `EINTR` at or after its deadline, or
-    /// `del_dev` or `start_user_recovery` got `EINTR` and a later command of
-    /// the same call was not sent.
+    /// The state of the device in the kernel is unknown. The command was sent
+    /// and its completion did not come back, `start_user_recovery` got `EINTR`
+    /// at or after its deadline, or `del_dev` or `start_user_recovery` got
+    /// `EINTR` and a later command of the same call was not sent. `stop_dev`
+    /// and `del_dev` also fail so, and send nothing, after a delete of the
+    /// handle that may have happened.
     #[error("{op} ctrl cmd: the outcome is unknown")]
     Lost { op: CtrlOp },
     /// The kernel completed the command with a result other than 0.
