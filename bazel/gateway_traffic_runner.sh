@@ -35,11 +35,16 @@ control=""
 build_git_sha_file=""
 python_bin="python3"
 suites=()
+tls_identity_files=()
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --suite=*)
       suites+=("${1#--suite=}")
+      shift
+      ;;
+    --tls-identity-file=*)
+      tls_identity_files+=("${1#--tls-identity-file=}")
       shift
       ;;
     --check-wiring)
@@ -78,6 +83,12 @@ gateway="$(resolve_runfile "${gateway}")"
 control="$(resolve_runfile "${control}")"
 [[ -n "$gateway" && -x "$gateway" ]] || { echo "Missing gateway binary: $gateway" >&2; exit 1; }
 [[ -n "$control" && -x "$control" ]] || { echo "Missing control binary: $control" >&2; exit 1; }
+
+# Resolve before prepare_work_root changes the working directory. Keep the
+# runfile's own name (-s): the runner matches files to their pins by name.
+for i in "${!tls_identity_files[@]}"; do
+  tls_identity_files[i]="$(realpath -s "$(resolve_runfile "${tls_identity_files[i]}")")"
+done
 
 if [[ -n "$build_git_sha_file" ]]; then
   build_git_sha_file="$(resolve_runfile "${build_git_sha_file}")"
@@ -356,11 +367,12 @@ run_isolated_suite() {
   relay_dir=""
 }
 
-# Keep the pinned peer identity single-sourced in tls-authority/run.py.
+# Bazel downloads the identity (MODULE.bazel). Check it against the reviewed
+# pins in tls-authority/run.py so the two copies cannot drift.
 prepare_public_origin() {
   tls_identity_dir="$(mktemp -d /tmp/space-public-origin.XXXXXXXX)"
-  "$python_bin" - "$tls_identity_dir" <<'PY'
-import hashlib, importlib.util, subprocess, sys, urllib.request
+  "$python_bin" - "$tls_identity_dir" "${tls_identity_files[@]}" <<'PY'
+import hashlib, importlib.util, subprocess, sys
 from pathlib import Path
 
 spec = importlib.util.spec_from_file_location(
@@ -371,9 +383,11 @@ mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mod)
 
 identity = Path(sys.argv[1])
+sources = {Path(source).name: Path(source) for source in sys.argv[2:]}
+if sorted(sources) != sorted(mod.ASSETS):
+    raise ValueError(f"public test identity files {sorted(sources)} do not match {sorted(mod.ASSETS)}")
 for name, digest in mod.ASSETS.items():
-    with urllib.request.urlopen(f"{mod.SOURCE}/{name}", timeout=30) as response:
-        content = response.read(128 * 1024 + 1)
+    content = sources[name].read_bytes()
     if hashlib.sha256(content).hexdigest() != digest:
         raise ValueError(f"public test identity checksum mismatch: {name}")
     path = identity / name
