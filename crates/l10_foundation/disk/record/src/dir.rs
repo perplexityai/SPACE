@@ -16,7 +16,7 @@ use uuid::Uuid;
 use crate::{
     FLUSH_FAILED_FILE, LOCK_FILE, Layer, LocalFile, MAX_LAYERS, MAX_RECORD_BYTES, MAX_RECOVERIES,
     PENDING_FILE, Phase, RECORD_DELETED_FILE, RECORD_FILE, Record, RecordError, WriteFile, decode,
-    encode,
+    decode_after, encode, encode_after,
 };
 
 #[cfg(test)]
@@ -145,6 +145,9 @@ impl RecordDir {
     ///
     /// A record that was written under another boot than `boot_id` is
     /// [`RecordError::OtherBoot`].
+    ///
+    /// The call is not told which volume it is for: the caller compares the
+    /// volume ID of the record.
     pub fn read(&self, boot_id: &str) -> Result<Option<Record>, RecordError> {
         let Some(record) = self.load()? else {
             return Ok(None);
@@ -170,6 +173,9 @@ impl RecordDir {
     /// [`RecordDir::read`] refuses before it parses is refused here with
     /// the same error: a thing that is not a regular file, a file larger
     /// than the limit, and a file that cannot be read.
+    ///
+    /// A volume has one owner. The call is safe to repeat only while no
+    /// other change came between: after a remove it writes the record again.
     pub fn create(&self, record: &Record) -> Result<(), RecordError> {
         let bytes = encode(record)?;
         let _lock = self.lock()?;
@@ -248,17 +254,26 @@ impl RecordDir {
     /// the directory sync, with the new record in place already, calls
     /// again. Every other call with the old identity is refused, because the
     /// record has the new one.
+    ///
+    /// The file keeps the old owner tag beside the new record, so only the
+    /// identity that this call replaced gets the answer of a repeat. An
+    /// earlier owner gets [`RecordError::OtherOwner`].
+    ///
+    /// The caller gives each attach an owner tag that no attach of the volume
+    /// had before. This crate compares a new tag only with the one in the
+    /// record, and a tag that is used again lets a late call of an earlier
+    /// owner change or remove the record of a later one.
     pub fn replace(&self, old: &Identity<'_>, with: Replace) -> Result<Record, RecordError> {
         let Replace::Attach(new) = with;
         let _lock = self.lock()?;
-        let there = self.load()?.ok_or(RecordError::NoRecord)?;
-        if is_replaced(&there, old, &new) {
+        let (there, replaced) = self.load_after()?.ok_or(RecordError::NoRecord)?;
+        if replaced == Some(old.owner_tag) && is_replaced(&there, old, &new) {
             sync_directory(&self.dir)?;
             return Ok(there);
         }
         old.check(&there)?;
         let written = attach(&there, new)?;
-        self.store(&encode(&written)?)?;
+        self.store(&encode_after(&written, Some(there.owner_tag))?)?;
         Ok(written)
     }
 
@@ -295,6 +310,9 @@ impl RecordDir {
     /// caller whose call failed at the directory sync, with the new record
     /// in place already, calls again with the same time. Two recoveries
     /// that follow each other with one time are kept as one.
+    ///
+    /// A volume has one owner. The call is safe to repeat only while no
+    /// other change came between.
     pub fn note_recovery(
         &self,
         identity: &Identity<'_>,
@@ -319,7 +337,8 @@ impl RecordDir {
     /// `sealed` must have the same ID. A record with another write file is
     /// [`RecordError::NotTheWriteFile`]. A record that already shows exactly
     /// the result of this seal is a repeat: nothing is written and the call
-    /// is `Ok`. A record with [`MAX_LAYERS`] layers is
+    /// is `Ok`, also on a failed record. A failed record takes no new seal:
+    /// [`RecordError::VolumeFailed`]. A record with [`MAX_LAYERS`] layers is
     /// [`RecordError::LayersFull`]. A record at rest is
     /// [`RecordError::AtRest`], also for a repeat.
     pub fn seal(
@@ -354,6 +373,11 @@ impl RecordDir {
             if record.write.id != expected_write {
                 return Err(RecordError::NotTheWriteFile);
             }
+            // A failed volume can have lost a write, and a layer cut from
+            // it would keep that loss.
+            if let Phase::Failed(reason) = record.phase {
+                return Err(RecordError::VolumeFailed(reason));
+            }
             if record.layers.len() >= MAX_LAYERS {
                 return Err(RecordError::LayersFull);
             }
@@ -374,6 +398,9 @@ impl RecordDir {
     /// its identity cannot be read. When the sync fails, the call is
     /// [`RecordError::Io`] and the two files are gone already; a repeat
     /// syncs again.
+    ///
+    /// A volume has one owner. The call is safe to repeat only while no
+    /// other change came between.
     pub fn remove(&self, identity: &Identity<'_>) -> Result<(), RecordError> {
         let _lock = self.lock()?;
         if let Some(record) = self.load()? {
@@ -403,14 +430,14 @@ impl RecordDir {
         step: impl FnOnce(&mut Record) -> Result<(), RecordError>,
     ) -> Result<Record, RecordError> {
         let _lock = self.lock()?;
-        let before = self.load()?.ok_or(RecordError::NoRecord)?;
+        let (before, replaced) = self.load_after()?.ok_or(RecordError::NoRecord)?;
         identity.check(&before)?;
         let mut after = before.clone();
         step(&mut after)?;
         if after == before {
             sync_directory(&self.dir)?;
         } else {
-            self.store(&encode(&after)?)?;
+            self.store(&encode_after(&after, replaced)?)?;
         }
         Ok(after)
     }
@@ -433,6 +460,12 @@ impl RecordDir {
 
     fn load(&self) -> Result<Option<Record>, RecordError> {
         self.load_bytes()?.map(|bytes| decode(&bytes)).transpose()
+    }
+
+    fn load_after(&self) -> Result<Option<(Record, Option<u64>)>, RecordError> {
+        self.load_bytes()?
+            .map(|bytes| decode_after(&bytes))
+            .transpose()
     }
 
     fn load_bytes(&self) -> Result<Option<Vec<u8>>, RecordError> {
@@ -521,7 +554,7 @@ fn attach(old: &Record, mut new: Record) -> Result<Record, RecordError> {
     if old.phase != Phase::Stopping || !old.at_rest {
         return Err(RecordError::NotAtRest { phase: old.phase });
     }
-    if new.phase != Phase::Starting || new.at_rest || !new.recoveries.is_empty() {
+    if !is_new_start(&new) {
         return Err(RecordError::NotANewStart);
     }
     if new.volume_id != old.volume_id {
@@ -596,10 +629,17 @@ fn attach(old: &Record, mut new: Record) -> Result<Record, RecordError> {
     Ok(new)
 }
 
+/// Whether `record` can be the record of an attach that has just begun.
+fn is_new_start(record: &Record) -> bool {
+    record.phase == Phase::Starting && !record.at_rest && record.recoveries.is_empty()
+}
+
 /// Whether `there` is what a replace of the record of `old` with `new` wrote.
-/// The old owner tag is not in `there`, so it cannot be compared.
+/// The old owner tag is not in `there`: the caller compares the one that the
+/// file keeps beside it.
 fn is_replaced(there: &Record, old: &Identity<'_>, new: &Record) -> bool {
-    if old.volume_id != there.volume_id
+    if !is_new_start(new)
+        || old.volume_id != there.volume_id
         || old.bind_counter > there.bind_counter
         || old.owner_tag == there.owner_tag
     {

@@ -467,6 +467,22 @@ fn a_seal_makes_the_write_file_the_last_layer_and_a_repeat_writes_nothing() {
 }
 
 #[test]
+fn a_failed_record_takes_no_new_seal_and_answers_a_repeat_of_an_old_one() {
+    let start = record(1);
+    let (temp, dir) = with(&start);
+    let identity = start.identity();
+    let seal = |write, after| dir.seal(&identity, id(write), sealed(write), next(after));
+    seal(1000, 1001).unwrap();
+    let phase = Phase::Failed(FailReason::FlushFailed);
+    dir.set_phase(&identity, phase).unwrap();
+    let before = file(&temp);
+    let refused = seal(1001, 1002);
+    assert_refused!(refused, RecordError::VolumeFailed(FailReason::FlushFailed));
+    seal(1000, 1001).unwrap();
+    assert_eq!(file(&temp), before);
+}
+
+#[test]
 fn a_seal_that_does_not_fit_the_record_is_refused_and_writes_nothing() {
     let start = record(1);
     let (temp, dir) = with(&start);
@@ -596,6 +612,28 @@ fn remove_is_ok_again_when_the_record_is_gone_and_no_change_finds_one() {
         Malformed::Parse
     );
     assert_eq!(file(&temp).0, b"{}");
+}
+
+#[test]
+fn a_remove_repeated_after_a_new_create_leaves_the_new_record() {
+    let old = record(1);
+    let (_temp, dir) = with(&old);
+    dir.remove(&old.identity()).unwrap();
+    let mut new = old.clone();
+    new.bind_counter += 1;
+    new.owner_tag += 1;
+    dir.create(&new).unwrap();
+    assert_refused!(dir.remove(&old.identity()), RecordError::OtherBind);
+    assert_eq!(dir.read(BOOT).unwrap(), Some(new));
+}
+
+#[test]
+fn a_create_repeated_after_a_remove_writes_the_record_again() {
+    let start = record(1);
+    let (_temp, dir) = with(&start);
+    dir.remove(&start.identity()).unwrap();
+    dir.create(&start).unwrap();
+    assert_eq!(dir.read(BOOT).unwrap(), Some(start));
 }
 
 #[test]
@@ -1368,6 +1406,50 @@ fn a_replace_whose_directory_sync_failed_is_repeated_and_answers_as_the_first_ca
     let mut other = new.clone();
     other.node_counter += 1;
     assert_refused!(replace(&other), RecordError::OtherOwner);
+    assert_eq!(file(&temp), before);
+}
+
+#[test]
+fn a_record_that_no_attach_writes_is_not_a_repeat_of_a_replace() {
+    type Change = fn(&RecordDir, &Record);
+    let failed: Change = |dir, there| {
+        let phase = Phase::Failed(FailReason::FlushFailed);
+        dir.set_phase(&there.identity(), phase).unwrap();
+    };
+    let at_rest: Change = |dir, there| {
+        dir.rest(&there.identity(), there.write.id).unwrap();
+    };
+    let recovered: Change = |dir, there| {
+        dir.note_recovery(&there.identity(), 5).unwrap();
+    };
+    for change in [failed, at_rest, recovered] {
+        let (temp, dir, old) = rested(1);
+        let replace = |new| dir.replace(&old.identity(), Replace::Attach(new));
+        let there = replace(attached(&old)).unwrap();
+        change(&dir, &there);
+        let changed = dir.read(BOOT).unwrap().unwrap();
+        let before = file(&temp);
+        assert_refused!(replace(changed), RecordError::OtherOwner);
+        assert_eq!(file(&temp), before);
+    }
+}
+
+#[test]
+fn only_the_replaced_identity_gets_the_answer_of_a_repeat() {
+    let (temp, dir, first) = rested(1);
+    let second = dir
+        .replace(&first.identity(), Replace::Attach(attached(&first)))
+        .unwrap();
+    dir.rest(&second.identity(), second.write.id).unwrap();
+    let second = dir.read(BOOT).unwrap().unwrap();
+    let mut new = attached(&second);
+    let write = next(3000);
+    (new.write.id, new.write.data, new.write.index) = (write.id, write.data, write.index);
+    let replace = |old: &Record| dir.replace(&old.identity(), Replace::Attach(new.clone()));
+    let third = replace(&second).unwrap();
+    let before = file(&temp);
+    assert_refused!(replace(&first), RecordError::OtherOwner);
+    assert_eq!(replace(&second).unwrap(), third);
     assert_eq!(file(&temp), before);
 }
 

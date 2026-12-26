@@ -506,6 +506,11 @@ pub enum RecordError {
 #[derive(Serialize)]
 struct Versioned<'a> {
     version: u32,
+    /// The owner tag of the record that a replace wrote this one over. It
+    /// is kept beside the record: a repeat of that replace compares it. The
+    /// file leaves the field out when no replace wrote the record.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    replaced_owner_tag: Option<u64>,
     #[serde(flatten)]
     record: &'a Record,
 }
@@ -513,6 +518,7 @@ struct Versioned<'a> {
 #[derive(Deserialize)]
 struct Version {
     version: u64,
+    replaced_owner_tag: Option<u64>,
     // With a flattened field serde takes a map only. Without it, an array
     // of one number would be a version.
     #[serde(flatten)]
@@ -521,13 +527,25 @@ struct Version {
 
 /// The bytes of the record file for a record that passes the check.
 fn encode(record: &Record) -> Result<Vec<u8>, RecordError> {
-    record.check().map_err(RecordError::Invalid)?;
-    to_bytes(record)
+    encode_after(record, None)
 }
 
+/// [`encode`] for a record that a replace wrote over the one of
+/// `replaced_owner_tag`.
+fn encode_after(record: &Record, replaced_owner_tag: Option<u64>) -> Result<Vec<u8>, RecordError> {
+    record.check().map_err(RecordError::Invalid)?;
+    file_bytes(record, replaced_owner_tag)
+}
+
+#[cfg(test)]
 fn to_bytes(record: &Record) -> Result<Vec<u8>, RecordError> {
+    file_bytes(record, None)
+}
+
+fn file_bytes(record: &Record, replaced_owner_tag: Option<u64>) -> Result<Vec<u8>, RecordError> {
     let versioned = Versioned {
         version: FORMAT_VERSION,
+        replaced_owner_tag,
         record,
     };
     Ok(serde_json::to_vec(&versioned).map_err(io::Error::from)?)
@@ -535,8 +553,17 @@ fn to_bytes(record: &Record) -> Result<Vec<u8>, RecordError> {
 
 /// The record that the bytes of a record file hold.
 fn decode(bytes: &[u8]) -> Result<Record, RecordError> {
+    decode_after(bytes).map(|(record, _)| record)
+}
+
+/// [`decode`], with the owner tag that the file keeps beside the record.
+fn decode_after(bytes: &[u8]) -> Result<(Record, Option<u64>), RecordError> {
     // The version comes first: a later format may hold anything else.
-    let Version { version, .. } = serde_json::from_slice(bytes).map_err(malformed)?;
+    let Version {
+        version,
+        replaced_owner_tag,
+        ..
+    } = serde_json::from_slice(bytes).map_err(malformed)?;
     if version != u64::from(FORMAT_VERSION) {
         return Err(RecordError::UnsupportedVersion { found: version });
     }
@@ -544,10 +571,10 @@ fn decode(bytes: &[u8]) -> Result<Record, RecordError> {
     record.check().map_err(RecordError::Invalid)?;
     // Serde takes more than one text for a record. Only the one that this
     // crate writes is a record file, so equal records have equal files.
-    if to_bytes(&record)? != bytes {
+    if file_bytes(&record, replaced_owner_tag)? != bytes {
         return Err(RecordError::Malformed(Malformed::OtherBytes));
     }
-    Ok(record)
+    Ok((record, replaced_owner_tag))
 }
 
 // Only the class of the error is kept: its text can quote the file.
