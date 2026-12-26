@@ -769,6 +769,9 @@ impl Uploader for World {
             Mode::Differ => UploadOutcome::Differs {
                 reason: "not the file".to_owned(),
             },
+            Mode::Refuse => UploadOutcome::Refused {
+                reason: "too large".to_owned(),
+            },
             _ => UploadOutcome::Unreachable {
                 reason: "no answer".to_owned(),
             },

@@ -1856,6 +1856,39 @@ async fn a_row_whose_layer_the_record_took_is_not_told() {
     }
 }
 
+// The first register may still land after the second was refused.
+#[tokio::test(start_paused = true)]
+async fn a_refused_register_after_one_with_no_answer_is_not_told_as_no_row() {
+    let world = World::new();
+    let one = volume(1);
+    world.serve(one, 70);
+    world.set(one, Call::Register, Mode::Fail);
+    let process = world.start();
+    world.until(one, Call::Register, 1).await;
+    world.set(one, Call::Register, Mode::Refuse);
+    world.until(one, Call::Register, 2).await;
+    pass(SECOND).await;
+    assert_eq!(process.detach(one, 0), Ok(Detach::DoneClearUnknown));
+    process.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_row_of_a_job_taken_up_as_moved_is_not_told_as_gone() {
+    let world = World::new();
+    let one = volume(1);
+    world.serve(one, 70);
+    world.set(one, Call::Upload, Mode::Held);
+    let first = world.start();
+    world.until(one, Call::Upload, 1).await;
+    first.stop().await;
+    world.mark_moved(one);
+    let process = world.start();
+    pass(SECOND).await;
+    assert_eq!(process.detach(one, 0), Ok(Detach::DoneClearUnknown));
+    process.stop().await;
+}
+
+// The act of the register is spawned and has not run.
 #[tokio::test(start_paused = true)]
 async fn a_register_that_is_about_to_go_out_is_not_missed_by_a_detach() {
     let acts = ActsRuntime::new();
@@ -1871,5 +1904,36 @@ async fn a_register_that_is_about_to_go_out_is_not_missed_by_a_detach() {
     assert!(world.times(one, Call::Register).is_empty());
     process.moved(one, 0).unwrap();
     assert_eq!(process.detach(one, 0), Ok(Detach::DoneClearUnknown));
+    process.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refused_upload_holds_the_job_also_after_a_restart() {
+    let world = World::new();
+    let one = volume(1);
+    world.serve(one, 70);
+    world.set(one, Call::Upload, Mode::Refuse);
+    let mut process = world.start();
+    world.until(one, Call::Upload, 1).await;
+    pass(60 * MINUTE).await;
+    let held = world.files(one);
+    assert_eq!(held.len(), 2, "the job file and the merged file");
+    for restarted in [false, true] {
+        if restarted {
+            process.stop().await;
+            process = world.start();
+        }
+        pass(60 * MINUTE).await;
+        assert_eq!(world.times(one, Call::Register).len(), 1, "{restarted}");
+        assert_eq!(world.times(one, Call::Upload).len(), 1, "{restarted}");
+        assert!(world.times(one, Call::Clear).is_empty(), "{restarted}");
+        assert_eq!(process.offer(one, 0), None, "{restarted}");
+        assert_eq!(world.files(one), held, "{restarted}");
+    }
+    // A list that loses the run drops the job and clears its row.
+    world.cut(one, 1);
+    pass(MINUTE).await;
+    assert_eq!(world.times(one, Call::Clear).len(), 1);
+    assert!(world.files(one).is_empty());
     process.stop().await;
 }
