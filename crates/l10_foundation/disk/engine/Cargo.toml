@@ -13,12 +13,22 @@ workspace = true
 [dependencies]
 async-trait = { workspace = true }
 bytes = { workspace = true }
+futures-util = { workspace = true }
 libc = { workspace = true }
 nix = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
 thiserror = { workspace = true }
-uuid = { workspace = true }
+tokio = { workspace = true, features = ["rt"] }
+uuid = { workspace = true, features = ["v7"] }
 zerocopy = { workspace = true, features = ["derive"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+io-uring = { workspace = true }
+
 [dev-dependencies]
+pplx-space-test-env = { workspace = true }
+serde_json = { workspace = true }
+# The carried upstream tests shuffle and draw ids from a seeded generator.
+rand = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt"] }
