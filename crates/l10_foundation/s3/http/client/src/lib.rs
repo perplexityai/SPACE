@@ -42,6 +42,16 @@ pub const DEFAULT_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(3);
 /// timeout has to be set on the connector builder: a connector function
 /// ignores the outer builder's pool settings.
 pub fn s3_http_client(pool_idle_timeout: Duration) -> SharedHttpClient {
+    client(pool_idle_timeout, ProxyConfig::from_env)
+}
+
+/// [`s3_http_client`] that connects to the endpoint itself, whatever proxy the
+/// environment names.
+pub fn s3_http_client_without_proxy(pool_idle_timeout: Duration) -> SharedHttpClient {
+    client(pool_idle_timeout, ProxyConfig::disabled)
+}
+
+fn client(pool_idle_timeout: Duration, proxy: fn() -> ProxyConfig) -> SharedHttpClient {
     Builder::new().build_with_connector_fn(move |settings, runtime_components| {
         let mut connector = ConnectorBuilder::default()
             .pool_idle_timeout(pool_idle_timeout)
@@ -52,7 +62,7 @@ pub fn s3_http_client(pool_idle_timeout: Duration) -> SharedHttpClient {
         if let Some(components) = runtime_components {
             connector.set_sleep_impl(components.sleep_impl());
         }
-        connector.set_proxy_config(Some(ProxyConfig::from_env()));
+        connector.set_proxy_config(Some(proxy()));
         connector.build()
     })
 }

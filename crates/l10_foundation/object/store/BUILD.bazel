@@ -5,6 +5,7 @@ space_rust_library(
     srcs = [
         "src/attempts.rs",
         "src/cached_credentials.rs",
+        "src/cleanup.rs",
         "src/content_md5.rs",
         "src/copy.rs",
         "src/download.rs",
@@ -56,6 +57,7 @@ space_rust_test(
         "src/attempts.rs",
         "src/attempts/tests.rs",
         "src/cached_credentials.rs",
+        "src/cleanup.rs",
         "src/content_md5.rs",
         "src/content_md5/tests.rs",
         "src/copy.rs",

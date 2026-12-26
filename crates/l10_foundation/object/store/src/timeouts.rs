@@ -115,6 +115,8 @@ impl S3Operation {
             Self::GetObject
             | Self::HeadObject
             | Self::CreateMultipartUpload
+            | Self::DeleteObject
+            | Self::ListMultipartUploads
             | Self::AbortMultipartUpload => S3TimeoutClass::Request,
             Self::PutObject | Self::UploadPart => S3TimeoutClass::BodyUpload,
             Self::CompleteMultipartUpload | Self::CopyObject | Self::UploadPartCopy => {

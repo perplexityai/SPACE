@@ -33,7 +33,9 @@ use pplx_space_s3_http_client::{DEFAULT_POOL_IDLE_TIMEOUT, s3_http_client};
 
 mod attempts;
 mod cached_credentials;
+mod cleanup;
 pub use cached_credentials::CachedDefaultChainCredentials;
+pub use cleanup::{CleanupError, LeftoverObject, Leftovers, ObjectCleanup, OpenUpload};
 mod content_md5;
 mod copy;
 mod download;
@@ -561,8 +563,10 @@ enum S3Operation {
     CompleteMultipartUpload,
     CopyObject,
     CreateMultipartUpload,
+    DeleteObject,
     GetObject,
     HeadObject,
+    ListMultipartUploads,
     PutObject,
     UploadPart,
     UploadPartCopy,
@@ -575,8 +579,10 @@ impl S3Operation {
             Self::CompleteMultipartUpload => "CompleteMultipartUpload",
             Self::CopyObject => "CopyObject",
             Self::CreateMultipartUpload => "CreateMultipartUpload",
+            Self::DeleteObject => "DeleteObject",
             Self::GetObject => "GetObject",
             Self::HeadObject => "HeadObject",
+            Self::ListMultipartUploads => "ListMultipartUploads",
             Self::PutObject => "PutObject",
             Self::UploadPart => "UploadPart",
             Self::UploadPartCopy => "UploadPartCopy",
