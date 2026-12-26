@@ -12,6 +12,7 @@
 //! [`GUEST_PREPARATION`] replaces guest preparation, which would dial the
 //! host's spaced-host socket. node-manager is a test-served fake.
 
+use pplx_space_sbx_mgr_client::proto::StopRequest;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::super::pause_resume::{GUEST_PREPARATION, GuestPreparation};
@@ -477,6 +478,12 @@ impl Suspend {
             .unary("PauseSandbox", |_: PauseSandboxRequest| {
                 Ok(PauseSandboxResponse {})
             })
+            .unary(
+                "CleanupSandbox",
+                |_: pplx_space_node_mgr_client::proto::CleanupSandboxRequest| {
+                    Ok(pplx_space_node_mgr_client::proto::CleanupSandboxResponse::default())
+                },
+            )
             .serve();
         let service = SandboxManagerService::new_with_config(
             conn,
@@ -715,5 +722,61 @@ async fn a_suspend_with_a_failed_look_and_setting_0_goes_on() {
         let status = suspend.call().await;
 
         assert_eq!(status.message(), format!("db error: {TRIPWIRE}"));
+    }
+}
+
+/// A count over the limit, in the database or in the record, refuses a suspend
+/// by name before node-manager is reached, and a stop still ends the sandbox.
+#[tokio::test]
+async fn a_count_over_the_limit_refuses_a_suspend_and_not_a_stop() {
+    for (in_database, said) in [
+        (true, "launch count in the database"),
+        (false, "count that no node can have: 200"),
+    ] {
+        let record = (!in_database).then_some(&br#"{"empty_disk_slots":200}"#[..]);
+        let suspend = Suspend::new(SandboxState::Paused, 2, record);
+        std::fs::create_dir_all(suspend.scratch.path().join("cache/jails").join(&suspend.id))
+            .unwrap();
+        let count = if in_database { 200 } else { 0 };
+        suspend
+            .service
+            .db_conn()
+            .unwrap()
+            .execute(
+                &format!("UPDATE sandboxes SET launched_empty_disk_slots = {count}"),
+                [],
+            )
+            .unwrap();
+
+        let status = suspend.call().await;
+
+        assert_eq!(status.code(), tonic::Code::FailedPrecondition, "{status:?}");
+        for part in ["suspend refused", said, "no snapshot was saved"] {
+            assert!(status.message().contains(part), "{status:?}");
+        }
+        assert_eq!(suspend.node.calls(), Vec::<String>::new(), "{said}");
+
+        // A stop looks for a runtime to end.
+        std::fs::create_dir_all(suspend.scratch.path().join(&suspend.id)).unwrap();
+        std::os::unix::fs::symlink(
+            suspend.scratch.path(),
+            suspend.scratch.path().join(&suspend.id).join("fc.pid"),
+        )
+        .unwrap();
+        suspend
+            .service
+            .stop(internal_request(StopRequest {
+                sandbox_id: suspend.id.clone(),
+                template_filter: None,
+                blocking: true,
+                immediate_kill: false,
+            }))
+            .await
+            .unwrap();
+        assert_eq!(
+            suspend.service.lookup_sandbox(&suspend.id).unwrap().state,
+            SandboxStatus::from(SandboxState::Stopped),
+            "{said}"
+        );
     }
 }

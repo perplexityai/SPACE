@@ -27,6 +27,8 @@ enum Record {
     Absent,
     Slots(u8),
     Unreadable,
+    /// A count above the largest a node can have.
+    OverLimit,
     /// A directory at the file's name. A read of it fails for every user,
     /// root too, and not because the name is absent.
     Directory,
@@ -111,6 +113,7 @@ async fn checkpoint(case: Case) -> Outcome {
             .unwrap(),
         ),
         Record::Unreadable => Some(b"{".to_vec()),
+        Record::OverLimit => Some(br#"{"empty_disk_slots":200}"#.to_vec()),
         Record::Directory => {
             std::fs::create_dir(sandbox_dir.join("metadata.json")).unwrap();
             None
@@ -758,4 +761,33 @@ async fn a_rebuilt_row_reads_its_record_and_refuses_only_what_a_node_with_slots_
     })
     .await;
     assert!(outcome.result.is_err(), "{:?}", outcome.result);
+}
+
+/// A record that holds a count no node can have is not one of no slots: the
+/// checkpoint is refused by name before node-manager is reached, whatever the
+/// launch recorded and though the jail holds no slot file.
+#[tokio::test]
+async fn a_record_over_the_limit_refuses_the_checkpoint() {
+    for (setting, launched) in [(2, Some(0)), (2, Some(2)), (2, None), (0, None)] {
+        let outcome = checkpoint(Case {
+            setting,
+            launched,
+            jail: Some(&[]),
+            ..Case::paused(Record::OverLimit)
+        })
+        .await;
+
+        let case = format!("setting {setting}, launched {launched:?}");
+        let error = outcome.result.expect_err(&case);
+        assert!(
+            error.contains("count that no node can have: 200"),
+            "{case}: {error}"
+        );
+        assert!(outcome.calls.is_empty(), "{case}: {:?}", outcome.calls);
+        assert_eq!(
+            outcome.state,
+            SandboxStatus::Unowned(SandboxState::Paused),
+            "{case}"
+        );
+    }
 }

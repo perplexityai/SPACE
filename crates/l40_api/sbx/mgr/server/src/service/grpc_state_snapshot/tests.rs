@@ -694,3 +694,97 @@ fn cleanup_owner_names_the_cleanup_and_nothing_else() {
         assert_eq!(cleanup_owner(status), expected, "{status}");
     }
 }
+
+/// A count over the limit, in the database or in the record, refuses a base
+/// snapshot by name before node-manager is reached, and a stop still ends the
+/// sandbox.
+#[tokio::test]
+async fn a_count_over_the_limit_refuses_a_base_snapshot_and_not_a_stop() {
+    use crate::service::tests::service_tests::insert_test_sandbox;
+    use pplx_space_accounts::SandboxOwnerKind;
+    use pplx_space_node_mgr_client::proto::{CleanupSandboxRequest, CleanupSandboxResponse};
+    use pplx_space_sbx_mgr_client::proto::StopRequest;
+
+    for (in_database, said) in [
+        (true, "launch count in the database"),
+        (false, "count that no node can have: 200"),
+    ] {
+        let scratch = tempfile::tempdir().unwrap();
+        let conn = crate::db::test_conn();
+        let id = SandboxId::new().to_string();
+        insert_test_sandbox(&conn, &id, SandboxState::Paused);
+        let count = if in_database { 200 } else { 0 };
+        conn.execute(
+            &format!("UPDATE sandboxes SET launched_empty_disk_slots = {count}"),
+            [],
+        )
+        .unwrap();
+        crate::db::update_user(
+            &conn,
+            &id,
+            SandboxOwnerKind::TemplateManager.reserved_owner().unwrap(),
+        )
+        .unwrap();
+        let sandbox_dir = scratch.path().join("cache").join(&id);
+        std::fs::create_dir_all(&sandbox_dir).unwrap();
+        std::fs::create_dir_all(scratch.path().join("cache/jails").join(&id)).unwrap();
+        if !in_database {
+            std::fs::write(
+                sandbox_dir.join("metadata.json"),
+                r#"{"empty_disk_slots":200}"#,
+            )
+            .unwrap();
+        }
+        let node = crate::node_manager_transport::fake::FakeNodeManager::default()
+            .unary("CleanupSandbox", |_: CleanupSandboxRequest| {
+                Ok(CleanupSandboxResponse::default())
+            })
+            .serve();
+        let service = SandboxManagerService::new_with_config(
+            conn,
+            crate::service::SandboxManagerServiceOptions {
+                node_manager: node.connector(),
+                ..crate::service::SandboxManagerServiceOptions::for_test_in(scratch.path())
+            },
+            crate::config::SandboxConfig {
+                empty_disk_slots: pplx_space_execution_spec::EmptyDiskSlots::new(2).unwrap(),
+                ..Default::default()
+            },
+        );
+
+        let error = service
+            .create_template_base_snapshot(internal_request(CreateTemplateBaseSnapshotRequest {
+                sandbox_id: id.clone(),
+                vcpu: 1,
+                memory_mib: 128,
+                cache_partition: None,
+            }))
+            .await
+            .unwrap_err();
+
+        assert_eq!(error.code(), tonic::Code::FailedPrecondition, "{error:?}");
+        for part in ["template base snapshot refused", said] {
+            assert!(error.message().contains(part), "{error:?}");
+        }
+        assert_eq!(node.calls(), Vec::<String>::new(), "{said}");
+
+        // A stop looks for a runtime to end.
+        std::fs::create_dir_all(scratch.path().join(&id)).unwrap();
+        std::os::unix::fs::symlink(scratch.path(), scratch.path().join(&id).join("fc.pid"))
+            .unwrap();
+        service
+            .stop(internal_request(StopRequest {
+                sandbox_id: id.clone(),
+                template_filter: None,
+                blocking: true,
+                immediate_kill: false,
+            }))
+            .await
+            .unwrap();
+        assert_eq!(
+            service.lookup_sandbox(&id).unwrap().state,
+            SandboxStatus::from(SandboxState::Stopped),
+            "{said}"
+        );
+    }
+}

@@ -177,7 +177,23 @@ pub(crate) fn recorded_empty_disk_slots(metadata_path: &Path) -> Result<EmptyDis
     };
     serde_json::from_slice::<SandboxArtifactMetadata>(&bytes)
         .map(|metadata| metadata.empty_disk_slots)
-        .map_err(|error| format!("parse {}: {error}", metadata_path.display()))
+        .map_err(|error| match count_no_node_can_have(&bytes) {
+            Some(count) => format!("{NOT_A_COUNT}{count} in {}", metadata_path.display()),
+            None => format!("parse {}: {error}", metadata_path.display()),
+        })
+}
+
+/// Starts the error of a record whose count is over the limit or no number.
+/// Neither the launch nor the jail stands in for such a record.
+const NOT_A_COUNT: &str = "the record holds an empty disk slot count that no node can have: ";
+
+fn count_no_node_can_have(record: &[u8]) -> Option<serde_json::Value> {
+    let record: serde_json::Value = serde_json::from_slice(record).ok()?;
+    let count = record.get("empty_disk_slots")?;
+    let valid = count
+        .as_u64()
+        .is_some_and(|count| count <= u64::from(EmptyDiskSlots::MAX));
+    (!valid).then(|| count.clone())
 }
 
 /// The way out of a capture that is refused over a missing record that the start
@@ -295,6 +311,9 @@ pub(crate) fn empty_disk_slots_of_sandbox(
             .is_some_and(|saved| saved.runtime().kind != RuntimeKind::Firecracker);
         if other_runtime {
             return Ok(EmptyDiskSlots::default());
+        }
+        if error.starts_with(NOT_A_COUNT) {
+            return Err(error);
         }
         if let Some(slots) = launched.filter(|slots| !slots.is_zero()) {
             return Ok(slots);

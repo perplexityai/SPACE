@@ -658,6 +658,9 @@ Hypervisor or gVisor sandbox has no slot.
 A stored launch count that is out of range or not an integer reads as not
 recorded, and a capture over it is refused by name with the VM left as it is. A
 plain stop still works, and the next start writes the count of its VM over it.
+A capture that reads a `metadata.json` whose count is above the limit, or is not
+a number, refuses it by name too, whatever the launch recorded and the jail
+shows.
 
 A `metadata.json` that is there and does not parse is not the same as a missing
 one. A donor clone and a base snapshot read it again after their capture for the
