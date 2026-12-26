@@ -147,6 +147,50 @@ where
         .is_some())
 }
 
+async fn lock_partial_move_campaign_phase<C>(
+    tx: &mut C,
+    id: CampaignId,
+) -> Result<Option<(String, CampaignPhase)>, DbError>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
+    let (rol, can, pau) = (
+        CampaignPhase::Rolling.as_str(),
+        CampaignPhase::Canary.as_str(),
+        CampaignPhase::Paused.as_str(),
+    );
+    let p: Option<String> = sqlx::query_scalar(sql!(
+        "SELECT phase FROM runtime_upgrade_campaigns WHERE id = $1"
+    ))
+    .bind(id)
+    .fetch_optional((&mut *tx).into_sqlx())
+    .await?;
+    let Some(p) = p else { return Ok(None) };
+    if p == rol
+        && let Some(k) = sqlx::query_scalar::<_, String>(sql!(
+            "SELECT kind FROM runtime_upgrade_campaigns WHERE id = $1 AND phase = $2 FOR SHARE"
+        ))
+        .bind(id)
+        .bind(rol)
+        .fetch_optional((&mut *tx).into_sqlx())
+        .await?
+    {
+        return Ok(Some((k, CampaignPhase::Rolling)));
+    }
+    if p == can || p == rol || p == pau {
+        let lp = [can, rol, pau];
+        let l: Option<(String, String)> = sqlx::query_as(sql!(
+            "SELECT kind, phase FROM runtime_upgrade_campaigns WHERE id = $1 AND phase = ANY($2) FOR UPDATE"
+        ))
+        .bind(id)
+        .bind(&lp[..])
+        .fetch_optional((&mut *tx).into_sqlx())
+        .await?;
+        return Ok(l.and_then(|(k, ph)| ph.parse::<CampaignPhase>().ok().map(|cp| (k, cp))));
+    }
+    Ok(None)
+}
+
 /// Record inside `tx` that `item`'s live `in_flight` lease committed partial
 /// progress, fenced by the campaign phase lock, handoff lock, `canary`
 /// exclusivity, and `sandbox_memory_drops` single-drop finality. Pass an open
@@ -155,8 +199,7 @@ pub async fn mark_leased_partial_move<C>(tx: &mut C, item: &LeasedItem) -> Resul
 where
     for<'a> &'a mut C: Executor<'a>,
 {
-    let Some((lk, lp)) = lock_leasing_campaign_phase(&mut *tx, item.campaign_id, None).await?
-    else {
+    let Some((lk, lp)) = lock_partial_move_campaign_phase(&mut *tx, item.campaign_id).await? else {
         return Ok(false);
     };
     lock_lease_handoff(&mut *tx, item.subject_kind, Handoff::Renewal).await?;
@@ -169,15 +212,66 @@ where
         .bind(item.subject_id)
         .fetch_optional((&mut *tx).into_sqlx())
         .await?;
-    let active = [ItemPhase::InFlight.as_str(), ItemPhase::Pending.as_str()];
+    // O(1) PK fast path: once this lease already carries a partial-move receipt,
+    // skip the redundant UPDATE and pending-receipt scan (except single-drop finality
+    // refusal). Evaluated after FOR UPDATE so lease expiry is fenced across lock waits.
+    // In canary, still check that no sibling finished Done or holds an in-flight receipt,
+    // without deadlocking against another pending rolling receipt.
+    let row: Option<(bool, Option<bool>)> = sqlx::query_as(sql!(
+        "SELECT started, (last_error = $4 OR starts_with(last_error, $5))
+         FROM runtime_upgrade_items
+         WHERE campaign_id = $1 AND subject_kind = $2 AND subject_id = $3
+           AND phase = $6 AND lease_token = $7 AND lease_expires_at > clock_timestamp()"
+    ))
+    .bind(item.campaign_id)
+    .bind(item.subject_kind.as_str())
+    .bind(item.subject_id)
+    .bind(RUN_STARTED)
+    .bind(STARTED_HOLD_PREFIX)
+    .bind(ItemPhase::InFlight.as_str())
+    .bind(item.lease_token)
+    .fetch_optional((&mut *tx).into_sqlx())
+    .await?;
+    let Some((started, has_receipt)) = row else {
+        return Ok(false);
+    };
+    if started && has_receipt == Some(true) {
+        if lk == CampaignKind::SandboxMemoryDrops.as_str() {
+            return Ok(false);
+        }
+        if lp != CampaignPhase::Canary {
+            return Ok(true);
+        }
+        let ok: bool = sqlx::query_scalar(sql!(
+            "SELECT NOT EXISTS (SELECT 1 FROM runtime_upgrade_items o WHERE o.campaign_id = $1 AND o.phase = $3 AND o.subject_id <> $2)
+                AND NOT EXISTS (SELECT 1 FROM runtime_upgrade_items o WHERE o.campaign_id = $1 AND o.phase = $4 AND o.subject_id <> $2
+                                AND o.last_error IS NOT NULL AND (o.last_error = $5 OR starts_with(o.last_error, $6)
+                                    OR o.last_error = ANY($7) OR EXISTS (SELECT 1 FROM unnest($8::text[]) p WHERE starts_with(o.last_error, p))))"
+        ))
+        .bind(item.campaign_id)
+        .bind(item.subject_id)
+        .bind(ItemPhase::Done.as_str())
+        .bind(ItemPhase::InFlight.as_str())
+        .bind(RUN_STARTED)
+        .bind(STARTED_HOLD_PREFIX)
+        .bind(TARGET_RECEIPT_EXACT)
+        .bind(TARGET_RECEIPT_PREFIXES)
+        .fetch_one((&mut *tx).into_sqlx())
+        .await?;
+        return Ok(ok);
+    }
     let q = sqlx::query(sql!(
         "UPDATE runtime_upgrade_items
-         SET last_error = CASE WHEN last_error = $6 OR starts_with(last_error, $7) THEN last_error
+         SET started = TRUE,
+             last_error = CASE WHEN last_error = $6 OR starts_with(last_error, $7) THEN last_error
              WHEN last_error IS NULL OR last_error = '' OR starts_with(last_error, $8) THEN $6 ELSE left($7 || last_error, $9) END
          WHERE campaign_id = $1 AND subject_kind = $2 AND subject_id = $3 AND phase = $4 AND lease_token = $5 AND lease_expires_at > clock_timestamp()
            AND (NOT $13 OR last_error IS NULL OR (last_error <> $6 AND NOT starts_with(last_error, $7)))
            AND (NOT $10 OR (NOT EXISTS (SELECT 1 FROM runtime_upgrade_items o WHERE o.campaign_id = $1 AND o.phase = $11 AND o.subject_id <> $3)
-               AND NOT EXISTS (SELECT 1 FROM runtime_upgrade_items o WHERE o.campaign_id = $1 AND o.phase = ANY($12) AND o.subject_id <> $3
+               AND NOT EXISTS (SELECT 1 FROM runtime_upgrade_items o WHERE o.campaign_id = $1 AND o.phase = $12 AND o.subject_id <> $3
+                                 AND o.last_error IS NOT NULL AND (o.last_error = $6 OR starts_with(o.last_error, $7)
+                                     OR o.last_error = ANY($14) OR EXISTS (SELECT 1 FROM unnest($15::text[]) p WHERE starts_with(o.last_error, p))))
+               AND NOT EXISTS (SELECT 1 FROM runtime_upgrade_items o WHERE o.campaign_id = $1 AND o.phase = $4 AND o.subject_id <> $3
                                  AND o.last_error IS NOT NULL AND (o.last_error = $6 OR starts_with(o.last_error, $7)
                                      OR o.last_error = ANY($14) OR EXISTS (SELECT 1 FROM unnest($15::text[]) p WHERE starts_with(o.last_error, p))))))"
     ));
@@ -193,7 +287,7 @@ where
         .bind(ItemError::MAX_CHARS as i32)
         .bind(lp == CampaignPhase::Canary)
         .bind(ItemPhase::Done.as_str())
-        .bind(&active[..])
+        .bind(ItemPhase::Pending.as_str())
         .bind(lk == CampaignKind::SandboxMemoryDrops.as_str())
         .bind(TARGET_RECEIPT_EXACT)
         .bind(TARGET_RECEIPT_PREFIXES)

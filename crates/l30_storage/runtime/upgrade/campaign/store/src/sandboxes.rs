@@ -23,6 +23,8 @@ pub use self::fences::{
     StoppedExecutionOwnership, external_activation_since, external_stop_since,
     stopped_execution_ownership,
 };
+#[cfg(test)]
+pub(crate) use self::pending_target::STARTED_PENDING_TARGET;
 pub use self::pending_target::{
     StartedPendingTargetPage, StartedPendingTargetSandbox, started_pending_target_sandboxes,
     stopped_pending_target_sandboxes,
@@ -30,7 +32,7 @@ pub use self::pending_target::{
 pub use crate::direct::live_execution_evidence;
 use crate::{CampaignId, ItemPhase, SubjectKind};
 
-pub(super) fn min_uuid_after(after: Option<uuid::Uuid>) -> Option<uuid::Uuid> {
+pub(crate) fn min_uuid_after(after: Option<uuid::Uuid>) -> Option<uuid::Uuid> {
     match after {
         None => Some(uuid::Uuid::nil()),
         Some(id) => id.as_u128().checked_add(1).map(uuid::Uuid::from_u128),
