@@ -354,7 +354,7 @@ const MOVED: &str = "moved: use the returned object";
 #[track_caller]
 fn assert_moved(error: FileError) {
     assert_eq!(error.to_string(), MOVED);
-    assert_eq!(error.kind(), FileErrorKind::Moved);
+    assert_eq!(error.kind(), FileErrorKind::Other);
     let mut causes = std::iter::successors(error.source(), |&cause| cause.source());
     assert!(causes.any(|cause| cause.is::<MovedError>()));
 }

@@ -299,7 +299,9 @@ impl Drop for InflightExclusiveGuard {
 
 /// The count of the write tasks of one write file that have not ended, under its uuid, so
 /// that an open of the same files can wait for them. An open counts itself too, and its cut
-/// of a torn index tail. It holds in this process only.
+/// of a torn index tail. An open, an undo and a `sync_for_undo` are counted alone: no other
+/// task is counted beside one. It holds in this process only.
+/// Two opens of one uuid in one process break the count.
 static WRITE_TASKS: parking_lot::Mutex<BTreeMap<Uuid, Weak<watch::Sender<usize>>>> =
     parking_lot::Mutex::new(BTreeMap::new());
 
@@ -314,31 +316,40 @@ fn write_tasks(uuid: Uuid) -> Arc<watch::Sender<usize>> {
     tasks
 }
 
+/// The value of the count while a task is counted alone.
+const ALONE: usize = usize::MAX;
+
 /// One write task, counted until it is dropped.
 struct WriteTask(Arc<watch::Sender<usize>>);
 
 impl WriteTask {
-    fn count(tasks: &Arc<watch::Sender<usize>>) -> Self {
-        tasks.send_modify(|count| *count += 1);
-        Self(Arc::clone(tasks))
+    /// Waits while a task is counted alone and counts one more, in one step.
+    async fn count(tasks: &Arc<watch::Sender<usize>>) -> Result<Self> {
+        Self::claim(tasks, |count| (count != ALONE).then(|| count + 1)).await
     }
-}
 
-impl WriteTask {
-    /// Waits until no task is counted and counts one, in one step, so that two callers
-    /// cannot both get past the wait.
+    /// Waits until no task is counted and counts one alone, in one step, so that two
+    /// callers cannot both get past the wait.
     async fn alone(tasks: &Arc<watch::Sender<usize>>) -> Result<Self> {
+        Self::claim(tasks, |count| (count == 0).then_some(ALONE)).await
+    }
+
+    /// `next` gives the count with this task in it, or `None` while the task must wait.
+    async fn claim(
+        tasks: &Arc<watch::Sender<usize>>,
+        next: fn(usize) -> Option<usize>,
+    ) -> Result<Self> {
         let mut seen = tasks.subscribe();
         loop {
-            seen.wait_for(|count| *count == 0)
+            seen.wait_for(|count| next(*count).is_some())
                 .await
                 .context("wait for the write tasks")?;
             let claimed = tasks.send_if_modified(|count| {
-                let free = *count == 0;
-                if free {
-                    *count = 1;
+                let claimed = next(*count);
+                if let Some(claimed) = claimed {
+                    *count = claimed;
                 }
-                free
+                claimed.is_some()
             });
             if claimed {
                 return Ok(Self(Arc::clone(tasks)));
@@ -349,7 +360,9 @@ impl WriteTask {
 
 impl Drop for WriteTask {
     fn drop(&mut self) {
-        self.0.send_modify(|count| *count -= 1);
+        self.0.send_modify(|count| {
+            *count = if *count == ALONE { 0 } else { *count - 1 };
+        });
     }
 }
 
@@ -549,6 +562,11 @@ pub async fn undo_unfinished_seal(
         "undo_unfinished_seal refused: an index file and its recorded length go together"
     );
     let header = undo_header(&data_file, "data").await?;
+    // An index file has a header that reads too, and the cut would take its records.
+    ensure!(
+        header.is_data_file(),
+        "undo_unfinished_seal refused: the data file is not a data file"
+    );
     // A write or a seal that was dropped still runs in its task, and the last step of a
     // seal can cut the file: it ends before anything here is read.
     let uuid = parse_uuid_field(&header.uuid).unwrap_or_else(Uuid::nil);
@@ -800,7 +818,7 @@ pub struct LsmtState {
     rw_tag: usize,
     sealed: AtomicBool,
     /// A write call passed its checks on this object.
-    wrote: AtomicBool,
+    pub(super) wrote: AtomicBool,
     /// [`LSMTFile::took_write`]: unlike `wrote` it counts what the files held at the open.
     pub(super) took_write: AtomicBool,
     /// [`LSMTFile::stop_writes_if_unwritten`] found the write file empty; `sealed` is set too.
@@ -911,6 +929,28 @@ impl LSMTFile {
         Ok(true)
     }
 
+    /// Not in the ported source: refuses an index in which two mappings share a sector of
+    /// the data file. A sort of the ranges by their place, then one pass.
+    fn check_physical_ranges_disjoint(index: &MutableIndex) -> Result<()> {
+        let mut ranges: Vec<(u64, u64)> = index
+            .dump()
+            .iter()
+            .filter(|m| m.has_physical_range())
+            .map(|m| (m.moffset, m.mend()))
+            .collect();
+        ranges.sort_unstable();
+        for pair in ranges.windows(2) {
+            if let [(_, end), (next, _)] = pair {
+                ensure!(
+                    next >= end,
+                    "the index file maps two sectors of the disk to sector {next} of the data \
+                     file"
+                );
+            }
+        }
+        Ok(())
+    }
+
     // NOTE: the lower_layers order is as following:
     // [top layer, top - 1 layer, ... , bottom layer].
     // Top means the newest (the direct parent of upper) and the bottom means the oldest (base layer).
@@ -928,6 +968,15 @@ impl LSMTFile {
         let size_before = rw_data_file.size().await?;
 
         let header = verify_ht(&rw_data_file, false, size_before).await?;
+        // Not in the ported source, which takes the header of any file of this format.
+        ensure!(
+            header.is_data_file(),
+            "the data file has the header of an index file"
+        );
+        ensure!(
+            !header.is_sealed(),
+            "the header of the data file has the sealed flag"
+        );
         // Not in the ported source: a write task of this write file, of a file object that
         // is dropped or still lives, ends before its files are read. So does another open
         // of it and the cut of that open: this one is counted until it ends.
@@ -945,6 +994,21 @@ impl LSMTFile {
         );
         let rw_layout = Self::rw_layout_from_header(&header)?.ensure_supported()?;
         ensure_whole_sectors(header.virtual_size.get())?;
+        // Not in the ported source, which takes a sparse data file of any length: one that
+        // is cut short reads zeros where bytes were written. A longer one can hold what a
+        // seal that did not finish left past the image.
+        if rw_layout == RwLayout::Sparse {
+            let image_end = header
+                .virtual_size
+                .get()
+                .checked_add(HEADER_SIZE)
+                .context("sparse RW virtual size overflow")?;
+            ensure!(
+                data_file_size >= image_end,
+                "sparse RW data file is cut short: {data_file_size} bytes, at least {image_end} \
+                 expected"
+            );
+        }
         // Not in the ported source: without an index file the mappings of a sparse upper
         // are its extents, which the file system gives in blocks of its own size. A block
         // with one written sector would hide the other sectors of the lower layers.
@@ -1053,6 +1117,11 @@ impl LSMTFile {
                 index_uuid == data_uuid,
                 "the index file has another uuid than the data file"
             );
+            ensure!(
+                !idx_header.is_sealed(),
+                "the header of the index file has the sealed flag"
+            );
+            check_rw_index_header(&header, &idx_header)?;
             let stride = size_of::<DiskSegmentMapping>() as u64;
             rw_index_append_offset = idx_file_size - (idx_file_size - HEADER_SIZE) % stride;
             if rw_index_append_offset > HEADER_SIZE {
@@ -1092,6 +1161,12 @@ impl LSMTFile {
             }
         } else {
             bail!("missing index file for non-sparse LSMT open");
+        }
+
+        // Not in the ported source: a hybrid upper writes a mapped sector in place, a
+        // backed zero too, so no two sectors of the disk may name one sector of the file.
+        if rw_layout == RwLayout::HybridLogStructured {
+            Self::check_physical_ranges_disjoint(&mutable_index)?;
         }
 
         if ends_in_trailer && !trailer_is_mapped {
@@ -1244,6 +1319,15 @@ impl LSMTFile {
             "missing index file for non-sparse LSMT create"
         );
         write_header_block(&rw_data_file, &header).await?;
+        // Not in the ported source: two handles of one file both look empty above, and the
+        // header of the index file would replace that of the data file. An index file that
+        // is no longer empty is the data file, which is made empty again.
+        if let Some(ref idx_file) = rw_index_file
+            && idx_file.size().await? != 0
+        {
+            rw_data_file.truncate(0).await?;
+            bail!("create: the data file and the index file are one file");
+        }
 
         if let Some(size) = sparse_data_size {
             rw_data_file.truncate(size).await?;
@@ -1478,6 +1562,18 @@ impl LSMTFile {
         Ok(())
     }
 
+    /// What `sync` refuses before it calls a file. `sync_for_undo` asks it before its cut
+    /// too, so that a refused call changes nothing.
+    fn check_can_sync(&self) -> Result<()> {
+        ensure!(
+            !self.sync_failed.load(Ordering::Acquire),
+            "An earlier sync of this file failed."
+        );
+        // Not in the ported source: after a failed append to the index file the file is
+        // to be opened again, as for a write.
+        self.check_index_appends()
+    }
+
     fn advance_index_append_offset(
         &self,
         _idx: &RwLockWriteGuard<'_, ComboIndex>,
@@ -1579,6 +1675,9 @@ impl LSMTFile {
 
     pub async fn seek_data(&self, begin: u64, end: u64, segs: &mut Vec<Segment>) -> Result<usize> {
         self.ensure_reads_not_moved()?;
+        // Not in the ported source, which looks up to `end`: past the virtual size there is
+        // nothing to read, and a large `end` takes many queries under the index lock.
+        let end = end.min(self.virtual_size.load(Ordering::Acquire));
         if end <= begin {
             return Ok(0);
         }
@@ -1963,7 +2062,13 @@ impl LSMTFile {
             // is taken before anything is written to it, and never given back.
             self.advance_data_append_offset(phys_offset, chunk_len)?;
             let data_file = self.rw_data_file.as_ref();
-            write_exact_bytes(writer, data_file, phys_offset, chunk.clone()).await?;
+            // Not in the ported source, which leaves the tracker in place when the write
+            // fails: the file can hold a part of the chunk, which the tracker has not seen.
+            if let Err(err) = write_exact_bytes(writer, data_file, phys_offset, chunk.clone()).await
+            {
+                *self.append_digest.lock().await = None;
+                return Err(err);
+            }
             let mut tracker = self.append_digest.lock().await;
             if let Some(state) = tracker.as_mut()
                 && state.absorb(phys_offset, &chunk).is_err()
@@ -2009,6 +2114,9 @@ impl LSMTFile {
         let start_blk = offset / ALIGNMENT;
         let end_blk = start_blk + data.len() as u64 / ALIGNMENT;
         let range = self.inflight.acquire_write(start_blk, end_blk).await;
+        // Before the checks and the marks of a write that was let in: an undo of these
+        // files through another object ends first, and a drop in this wait leaves no mark.
+        let counted = WriteTask::count(&self.write_tasks).await?;
         self.ensure_not_replaced()?;
         self.ensure_not_stopped()?;
         ensure!(!self.sealed.load(Ordering::Acquire), "File is sealed.");
@@ -2025,7 +2133,6 @@ impl LSMTFile {
             state: Arc::clone(&self.state),
         };
         let data = Bytes::copy_from_slice(data);
-        let counted = WriteTask::count(&self.write_tasks);
         let task = tokio::spawn(async move {
             let _counted = counted;
             let _range = range;
@@ -2052,8 +2159,9 @@ impl LSMTFile {
     /// limit of its own: it waits without limit for a write in flight and for a call on a
     /// file that hangs.
     ///
-    /// The call first waits for the writes in flight and for a `sync` that runs; a write
-    /// that comes then waits too. A drop of the call in these waits changes nothing: the
+    /// The call first waits for the writes in flight, for a `sync` that runs and for an
+    /// open, an undo or a `sync_for_undo` of the same write file through another object; a
+    /// write that comes then waits too. A drop of the call in these waits changes nothing: the
     /// waiting writes go on, and the call can be made again. After them the call is refused
     /// where a sync of this file has failed or the file is sealed already, with nothing
     /// written. Otherwise the file is sealed from there on: it takes no write, also when
@@ -2089,7 +2197,8 @@ impl LSMTFile {
     }
 
     /// Syncs the file and gives the length of its data file and of its index file, for
-    /// [`undo_unfinished_seal`]. `None` stands for the index file that a sparse upper does
+    /// [`undo_unfinished_seal`]. Before that it cuts a hybrid data file that is longer than that
+    /// call takes back to the append end. `None` stands for the index file that a sparse upper does
     /// not have. A seal job calls it before [`Self::close_seal`].
     ///
     /// The call waits for every write, also one whose caller has dropped it, and holds back
@@ -2099,30 +2208,35 @@ impl LSMTFile {
     /// When `limit` ends first the answer is an error and no length is known. A sync that
     /// had started goes on to its end in its own task, with the writes held back until
     /// then; only its own failure marks the file. It needs a runtime with a timer.
+    ///
+    /// The caller must hold one write open per upper, in any process, or bytes are lost: the
+    /// cut goes by the append end of this object, and nothing here stops a second open of the
+    /// same files. A new process opens them only when the old one is gone, not only killed.
     pub async fn sync_for_undo(&self, limit: Duration) -> Result<(u64, Option<u64>)> {
         let file = Self {
             state: Arc::clone(&self.state),
         };
         let measured = async move {
-            file.write_tasks
-                .subscribe()
-                .wait_for(|count| *count == 0)
-                .await
-                .context("wait for the write tasks")?;
             let exclusive = file.inflight.acquire_exclusive().await;
+            // Before the wait for the count: the file that `stack_files` returned can
+            // write without end, and this object is refused whatever it does.
+            file.ensure_not_replaced()?;
             ensure!(
                 !file.sealed.load(Ordering::Acquire),
                 "sync_for_undo: the file is sealed"
             );
+            // Alone, so that no undo and no seal of these files runs beside the reading of
+            // the lengths.
+            let alone = WriteTask::alone(&file.write_tasks).await?;
             file.rw_data_file.wait_for_pool_writes().await;
             if let Some(ref index) = file.rw_index_file {
                 index.wait_for_pool_writes().await;
             }
-            let counted = WriteTask::count(&file.write_tasks);
             joined(tokio::spawn(async move {
-                let _counted = counted;
+                let _alone = alone;
                 let _exclusive = exclusive;
-                file.cut_tail_too_long_for_undo().await?;
+                file.check_can_sync()?;
+                file.cut_tail_past_the_bound().await?;
                 file.sync().await?;
                 let data_len = file.rw_data_file.size().await?;
                 let index_len = match file.rw_index_file {
@@ -2142,20 +2256,26 @@ impl LSMTFile {
             })
     }
 
-    /// Cuts the data file of a hybrid upper back to its append end when it is longer than
-    /// [`undo_unfinished_seal`] takes. No mapping points past the append end. The caller
-    /// holds every range.
-    async fn cut_tail_too_long_for_undo(&self) -> Result<()> {
+    /// Cuts a hybrid data file that is longer than [`undo_unfinished_seal`] takes, back to
+    /// the append end. Appends that failed before the last open can leave such a file: the
+    /// open took the append end back to the last mapped one, so no mapping names a byte past
+    /// it. The caller holds every range of the file.
+    ///
+    /// The caller must hold one write open per upper, in any process, or bytes are lost: this
+    /// object knows only its own mappings, so the cut removes what another open wrote past its
+    /// append end.
+    async fn cut_tail_past_the_bound(&self) -> Result<()> {
         if self.file_type != LSMTFileType::HybridReadWrite {
             return Ok(());
         }
         // A replaced object has an old append end, and the files are no longer its own.
         self.ensure_not_replaced()?;
-        let end = self.rw_data_append_offset.load(Ordering::Acquire);
-        let longest = longest_before_seal(end, self.virtual_size.load(Ordering::Acquire));
+        let append_end = self.rw_data_append_offset.load(Ordering::Acquire);
+        let longest = longest_before_seal(append_end, self.virtual_size.load(Ordering::Acquire));
         if self.rw_data_file.size().await? > longest {
-            self.rw_data_file.truncate(end).await?;
-            self.rw_data_preallocated_end.store(end, Ordering::Release);
+            self.rw_data_file.truncate(append_end).await?;
+            self.rw_data_preallocated_end
+                .store(append_end, Ordering::Release);
         }
         Ok(())
     }
@@ -2173,6 +2293,9 @@ impl LSMTFile {
         // reads go on. Then the lock of `sync`, with no await from there to the task of
         // the seal.
         let frozen = self.inflight.freeze_writes().await;
+        // An undo of these files through another object would cut off what this seal
+        // writes: it ends first. Before the flag, so that a drop here changes nothing too.
+        let counted = WriteTask::count(&self.write_tasks).await?;
         {
             let _no_sync = self.sync_lock.lock().await;
             self.ensure_not_replaced()?;
@@ -2199,7 +2322,6 @@ impl LSMTFile {
         let file = Self {
             state: Arc::clone(&self.state),
         };
-        let counted = WriteTask::count(&self.write_tasks);
         joined(tokio::spawn(async move {
             let _counted = counted;
             let _frozen = frozen;
@@ -3070,13 +3192,7 @@ impl VirtualFile for LSMTFile {
     async fn sync(&self) -> Result<()> {
         let _one_at_a_time = self.sync_lock.lock().await;
         self.ensure_not_replaced()?;
-        ensure!(
-            !self.sync_failed.load(Ordering::Acquire),
-            "An earlier sync of this file failed."
-        );
-        // Not in the ported source: after a failed append to the index file the file is
-        // to be opened again, as for a write.
-        self.check_index_appends()?;
+        self.check_can_sync()?;
         self.flush_group_commit()
             .await
             .inspect_err(|_| self.sync_failed.store(true, Ordering::Release))?;

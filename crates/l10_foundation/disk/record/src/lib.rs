@@ -1,0 +1,455 @@
+//! The record of one served volume: one JSON file in the volume's directory
+//! on the host that serves it.
+//!
+//! The record says which layers the volume is made of, which file takes its
+//! writes, which device serves it and in which phase the serving is. The
+//! caller that starts the program which serves the volume writes the record
+//! before that program starts. The program reads it, and the caller reads it
+//! again after its own restart.
+//!
+//! This crate holds the record only: its types, its rules, and its durable
+//! read and write through [`RecordDir`]. It starts no process and opens no
+//! device and no layer file. It reads no clock: the boot ID and each time
+//! come from the caller.
+//!
+//! One function, [`Record::check`], holds every rule of a record. It runs on
+//! each record that is read and on each record before it is written.
+//!
+//! The file holds exactly the bytes that this crate writes for its record. A
+//! file that says the same in other bytes is refused: other spacing or key
+//! order, an unknown field, an array in the place of a map, `null` for an
+//! absent value, or another spelling of an ID.
+//!
+//! Two checks come before the format version. A file larger than
+//! [`MAX_RECORD_BYTES`] is [`RecordError::TooLarge`]. A file that is not one
+//! JSON map with one version is [`RecordError::Malformed`], whatever version
+//! it has. Of every other file the version is read first: a file of another
+//! version is refused for its version, whatever else it holds. A map that
+//! the parser cannot read whole, as one nested too deep, is `Malformed` too:
+//! that does not prove an older format, so do not delete a file for it.
+
+use std::collections::BTreeSet;
+use std::io;
+
+use pplx_space_atomic_file::AtomicWriteError;
+use serde::de::IgnoredAny;
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+mod dir;
+#[cfg(test)]
+mod tests;
+
+pub use dir::{Identity, NewWrite, RecordDir, SealedLayer};
+
+/// The format version that this crate reads and writes.
+pub const FORMAT_VERSION: u32 = 1;
+/// The record's name in the volume's directory.
+pub const RECORD_FILE: &str = "server.json";
+/// The name of the file that a change fills and then renames over the record.
+pub const PENDING_FILE: &str = "server.json.pending";
+/// The name of the file that a change locks while it runs.
+pub const LOCK_FILE: &str = "server.lock";
+/// The largest record file, in bytes. Every record that passes the check
+/// makes a smaller file; the test
+/// `the_largest_record_that_passes_the_check_is_written_under_the_file_limit`
+/// holds that.
+pub const MAX_RECORD_BYTES: usize = 1 << 20;
+/// The most layers that a record holds.
+pub const MAX_LAYERS: usize = 255;
+/// The most recovery times that a record keeps.
+pub const MAX_RECOVERIES: usize = 16;
+/// The longest file name, in bytes.
+pub const MAX_NAME_BYTES: usize = 255;
+/// The longest boot ID, volume ID and holder, in bytes.
+pub const MAX_ID_BYTES: usize = 128;
+/// The longest key, in bytes.
+pub const MAX_TEXT_BYTES: usize = 1024;
+/// The length of a digest, in bytes: a SHA-256 in lower-case hex.
+pub const DIGEST_HEX_BYTES: usize = 64;
+
+/// What the record file holds, without its format version.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Record {
+    /// The boot of the host under which the record was written, given by
+    /// the caller. A record of another boot describes a device that is gone.
+    pub boot_id: String,
+    /// The volume that is served.
+    pub volume_id: String,
+    /// The one that the volume is served to, as the caller names it. The
+    /// record stores it and never changes it.
+    pub holder: String,
+    /// The volume's bind counter, given by the caller. With the volume ID
+    /// and the owner tag it says whose record this is.
+    pub bind_counter: u64,
+    /// The version of the volume's list of layers that this record's layers
+    /// rest on. The caller raises it; it never goes down.
+    pub list_version: u64,
+    /// A counter that the caller gives at the create. The record stores it
+    /// and never changes it.
+    pub node_counter: u64,
+    /// The sealed layers, oldest first.
+    pub layers: Vec<Layer>,
+    /// The file that takes the volume's writes.
+    pub write: WriteFile,
+    /// The ID of the device that serves the volume.
+    pub device_id: u32,
+    /// The tag that the owner of the device gave it.
+    pub owner_tag: u64,
+    /// How far the serving is.
+    pub phase: Phase,
+    /// The times of the last recoveries in milliseconds since boot, oldest
+    /// first, given by the caller.
+    pub recoveries: Vec<u64>,
+}
+
+/// One sealed layer of the volume. It has a key, a local file, or both.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Layer {
+    /// The layer's ID.
+    pub id: Uuid,
+    /// The layer's size, given by the caller.
+    pub size: u64,
+    /// The key under which the layer is stored away from the host.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    /// The layer's file in the volume's directory.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local: Option<LocalFile>,
+}
+
+/// A layer's file in the volume's directory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalFile {
+    /// The file's name: one plain path component.
+    pub file: String,
+    /// The SHA-256 of the file in lower-case hex: [`DIGEST_HEX_BYTES`]
+    /// characters, each one of `0-9` or `a-f`. The crate checks this form
+    /// and gives the digest no other meaning.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub digest: Option<String>,
+}
+
+/// The file that takes the volume's writes, with its index.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WriteFile {
+    /// The ID that the file has as a layer once it is sealed.
+    pub id: Uuid,
+    /// The last sealed layer; absent when the volume has no layer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent: Option<Uuid>,
+    /// The name of the data file in the volume's directory.
+    pub data: String,
+    /// The name of the index file in the volume's directory.
+    pub index: String,
+}
+
+/// How far the serving of the volume is. A phase moves forward only, and
+/// [`Phase::Failed`] is final.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Phase {
+    /// The device is being set up.
+    Starting,
+    /// The device takes reads and writes.
+    Serving,
+    /// The device is being taken down.
+    Stopping,
+    /// The serving ended and will not be tried again.
+    Failed(FailReason),
+}
+
+impl Phase {
+    /// Whether a record in this phase can move to `next`: only to a later
+    /// phase. No phase is later than a failed one, with either reason.
+    pub fn can_move_to(self, next: Self) -> bool {
+        self.rank() < next.rank()
+    }
+
+    fn rank(self) -> u8 {
+        match self {
+            Self::Starting => 0,
+            Self::Serving => 1,
+            Self::Stopping => 2,
+            Self::Failed(_) => 3,
+        }
+    }
+}
+
+/// Why the serving failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FailReason {
+    /// Every allowed recovery was used.
+    TriesUsedUp,
+    /// The device belongs to another owner.
+    NotOurs,
+}
+
+/// The rule of [`Record::check`] that a record breaks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Check {
+    /// The boot ID is empty, longer than [`MAX_ID_BYTES`], or has a control
+    /// character; NUL is one.
+    BootId,
+    /// The volume ID is empty, longer than [`MAX_ID_BYTES`], or has a
+    /// control character.
+    VolumeId,
+    /// The holder is empty, longer than [`MAX_ID_BYTES`], or has a control
+    /// character.
+    Holder,
+    /// There are more than [`MAX_LAYERS`] layers.
+    LayerCount,
+    /// There are more than [`MAX_RECOVERIES`] recovery times.
+    RecoveryCount,
+    /// A layer has neither a key nor a local file.
+    LayerSource,
+    /// A key is empty, longer than [`MAX_TEXT_BYTES`], or has a control
+    /// character.
+    Key,
+    /// A digest is not [`DIGEST_HEX_BYTES`] characters, each one of `0-9`
+    /// or `a-f`.
+    Digest,
+    /// Two layers have one ID, or the write file has the ID of a layer.
+    IdRepeated,
+    /// The write file's parent is not the last layer, or there is a parent
+    /// and no layer.
+    WriteParent,
+    /// A file name is empty, longer than [`MAX_NAME_BYTES`], `.` or `..`,
+    /// one of this crate's own names, or has `/` or a control character.
+    Name,
+    /// Two files of the record have one name.
+    NameRepeated,
+}
+
+impl Record {
+    /// Checks every rule of a record. The crate runs it on each record that
+    /// it reads and on each one before it writes it.
+    pub fn check(&self) -> Result<(), Check> {
+        if !is_text(&self.boot_id, MAX_ID_BYTES) {
+            return Err(Check::BootId);
+        }
+        if !is_text(&self.volume_id, MAX_ID_BYTES) {
+            return Err(Check::VolumeId);
+        }
+        if !is_text(&self.holder, MAX_ID_BYTES) {
+            return Err(Check::Holder);
+        }
+        if self.layers.len() > MAX_LAYERS {
+            return Err(Check::LayerCount);
+        }
+        if self.recoveries.len() > MAX_RECOVERIES {
+            return Err(Check::RecoveryCount);
+        }
+        let mut ids = BTreeSet::new();
+        let mut names = BTreeSet::new();
+        for layer in &self.layers {
+            if layer.key.is_none() && layer.local.is_none() {
+                return Err(Check::LayerSource);
+            }
+            if !layer.key.as_deref().is_none_or(is_long_text) {
+                return Err(Check::Key);
+            }
+            if !ids.insert(layer.id) {
+                return Err(Check::IdRepeated);
+            }
+            if let Some(local) = &layer.local {
+                if !local.digest.as_deref().is_none_or(is_digest) {
+                    return Err(Check::Digest);
+                }
+                take_name(&mut names, &local.file)?;
+            }
+        }
+        if !ids.insert(self.write.id) {
+            return Err(Check::IdRepeated);
+        }
+        if self.write.parent != self.layers.last().map(|layer| layer.id) {
+            return Err(Check::WriteParent);
+        }
+        take_name(&mut names, &self.write.data)?;
+        take_name(&mut names, &self.write.index)
+    }
+}
+
+fn is_text(text: &str, max_bytes: usize) -> bool {
+    (1..=max_bytes).contains(&text.len()) && !text.chars().any(char::is_control)
+}
+
+fn is_long_text(text: &str) -> bool {
+    is_text(text, MAX_TEXT_BYTES)
+}
+
+// A digest is a SHA-256 in lower-case hex. Only this form is checked.
+fn is_digest(text: &str) -> bool {
+    let is_hex = |byte: u8| matches!(byte, b'0'..=b'9' | b'a'..=b'f');
+    text.len() == DIGEST_HEX_BYTES && text.bytes().all(is_hex)
+}
+
+// A name is one plain path component, so it stays in the volume's directory,
+// and it is not a name of this crate, so no layer file replaces the record.
+fn take_name<'a>(names: &mut BTreeSet<&'a str>, name: &'a str) -> Result<(), Check> {
+    let own = [RECORD_FILE, PENDING_FILE, LOCK_FILE].contains(&name);
+    if !is_text(name, MAX_NAME_BYTES) || name.contains('/') || name == "." || name == ".." || own {
+        return Err(Check::Name);
+    }
+    if !names.insert(name) {
+        return Err(Check::NameRepeated);
+    }
+    Ok(())
+}
+
+/// How a record file that is not a record is wrong.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Malformed {
+    /// The file ends before the record does. An empty file is one.
+    Cut,
+    /// The file is not JSON, or a field is absent or repeated, or its value
+    /// has the wrong type or is out of the range of its number.
+    Parse,
+    /// The file is the JSON of a record, but not the bytes that this crate
+    /// writes for that record.
+    OtherBytes,
+}
+
+/// Why a call on a [`RecordDir`] failed. No variant carries text of the file
+/// or of the caller; some carry a number or a phase.
+#[derive(Debug, thiserror::Error)]
+pub enum RecordError {
+    /// The directory, or a component of its path, does not exist.
+    #[error("the directory does not exist")]
+    NoDirectory,
+    /// The path names something that is not a directory; a symlink to a
+    /// directory is not one.
+    #[error("the path is not a directory")]
+    NotADirectory,
+    /// The named file of this crate is a symlink, a directory, or another
+    /// thing that can be opened and is not a regular file, such as a FIFO.
+    /// A thing that cannot be opened, such as a socket, is
+    /// [`RecordError::Io`].
+    #[error("{0} in the directory is not a regular file")]
+    NotAFile(&'static str),
+    /// The record file is larger than [`MAX_RECORD_BYTES`]. A file of that
+    /// size is not parsed.
+    #[error("the record is larger than {MAX_RECORD_BYTES} bytes")]
+    TooLarge,
+    /// The file is not a record.
+    #[error("the record file is malformed: {0:?}")]
+    Malformed(Malformed),
+    /// The file has another format version. A version that is not a whole
+    /// number from 0 to `u64::MAX` is [`Malformed::Parse`].
+    #[error("the record file has format version {found}, not {FORMAT_VERSION}")]
+    UnsupportedVersion {
+        /// The version in the file.
+        found: u64,
+    },
+    /// The record was written under another boot of the host.
+    #[error("the record is of another boot")]
+    OtherBoot,
+    /// The record breaks a rule of [`Record::check`].
+    #[error("the record breaks a rule: {0:?}")]
+    Invalid(Check),
+    /// The directory holds another record than the one to create.
+    #[error("another record is there")]
+    Exists,
+    /// The directory holds no record to change.
+    #[error("no record is there")]
+    NoRecord,
+    /// The record is of another volume.
+    #[error("the record is of another volume")]
+    OtherVolume,
+    /// The record is of another bind of the volume.
+    #[error("the record is of another bind counter")]
+    OtherBind,
+    /// The record is of another owner.
+    #[error("the record is of another owner tag")]
+    OtherOwner,
+    /// The phase does not move that way.
+    #[error("the phase does not move from {from:?} to {to:?}")]
+    PhaseMove {
+        /// The phase in the record.
+        from: Phase,
+        /// The phase that was asked for.
+        to: Phase,
+    },
+    /// The list version does not go down.
+    #[error("the list version does not go down from {stored} to {asked}")]
+    ListVersionLower {
+        /// The list version in the record.
+        stored: u64,
+        /// The list version that was asked for.
+        asked: u64,
+    },
+    /// The seal expects another write file than the record has.
+    #[error("the record has another write file")]
+    NotTheWriteFile,
+    /// The sealed layer does not have the ID of the write file that the
+    /// seal expects.
+    #[error("the sealed layer has another ID than the expected write file")]
+    SealedLayerId,
+    /// The record has [`MAX_LAYERS`] layers and takes no more.
+    #[error("the record has {MAX_LAYERS} layers")]
+    LayersFull,
+    /// A system call on the directory or one of its files failed.
+    #[error("record file I/O")]
+    Io(#[from] io::Error),
+    /// Writing the new record failed. Unless the step is the directory
+    /// sync, the old record is still there.
+    #[error("write the record")]
+    Store(#[from] AtomicWriteError<io::Error>),
+}
+
+#[derive(Serialize)]
+struct Versioned<'a> {
+    version: u32,
+    #[serde(flatten)]
+    record: &'a Record,
+}
+
+#[derive(Deserialize)]
+struct Version {
+    version: u64,
+    // With a flattened field serde takes a map only. Without it, an array
+    // of one number would be a version.
+    #[serde(flatten)]
+    _rest: IgnoredAny,
+}
+
+/// The bytes of the record file for a record that passes the check.
+fn encode(record: &Record) -> Result<Vec<u8>, RecordError> {
+    record.check().map_err(RecordError::Invalid)?;
+    to_bytes(record)
+}
+
+fn to_bytes(record: &Record) -> Result<Vec<u8>, RecordError> {
+    let versioned = Versioned {
+        version: FORMAT_VERSION,
+        record,
+    };
+    Ok(serde_json::to_vec(&versioned).map_err(io::Error::from)?)
+}
+
+/// The record that the bytes of a record file hold.
+fn decode(bytes: &[u8]) -> Result<Record, RecordError> {
+    // The version comes first: a later format may hold anything else.
+    let Version { version, .. } = serde_json::from_slice(bytes).map_err(malformed)?;
+    if version != u64::from(FORMAT_VERSION) {
+        return Err(RecordError::UnsupportedVersion { found: version });
+    }
+    let record: Record = serde_json::from_slice(bytes).map_err(malformed)?;
+    record.check().map_err(RecordError::Invalid)?;
+    // Serde takes more than one text for a record. Only the one that this
+    // crate writes is a record file, so equal records have equal files.
+    if to_bytes(&record)? != bytes {
+        return Err(RecordError::Malformed(Malformed::OtherBytes));
+    }
+    Ok(record)
+}
+
+// Only the class of the error is kept: its text can quote the file.
+fn malformed(error: serde_json::Error) -> RecordError {
+    use serde_json::error::Category;
+    RecordError::Malformed(match error.classify() {
+        Category::Eof => Malformed::Cut,
+        Category::Syntax | Category::Data | Category::Io => Malformed::Parse,
+    })
+}

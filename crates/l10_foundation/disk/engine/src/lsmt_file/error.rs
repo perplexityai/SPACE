@@ -45,10 +45,6 @@ pub enum FileErrorKind {
     UnknownVersion,
     /// An error that carries no OS error number and is not an `io::Error`.
     Other,
-    /// Not a fault of a file: a read of a write file that `stack_files` has replaced. The
-    /// error has [`MovedError`] in its cause chain. Make the call again on the file that
-    /// `stack_files` returned.
-    Moved,
     /// The seal of `close_seal_and_reopen` or `close_seal_onto_lowers` ended well, so the
     /// data file is a whole layer, and what came after it failed. The error has
     /// [`SealedNotReopenedError`] in its cause chain. The write file takes no write and no
@@ -59,7 +55,7 @@ pub enum FileErrorKind {
 /// The cause of a refused read of a write file that `stack_files` has replaced.
 #[derive(Debug, thiserror::Error)]
 #[error("the file was stacked: the object that stack_files returned has its files")]
-pub struct MovedError;
+pub(crate) struct MovedError;
 
 /// The cause of an error of the kind [`FileErrorKind::SealedNotReopened`]. `source()`
 /// gives the error of what failed after the seal.
@@ -142,9 +138,6 @@ impl FileError {
             Repr::Message(_) => return FileErrorKind::Other,
             Repr::Wrapped(cause) | Repr::Context { source: cause, .. } => cause,
         };
-        if cause.is::<MovedError>() {
-            return FileErrorKind::Moved;
-        }
         if cause.is::<SealedNotReopenedError>() {
             return FileErrorKind::SealedNotReopened;
         }

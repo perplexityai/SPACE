@@ -252,5 +252,6 @@ or (package(pplx-space-net-gateway) and test(=tcp_proxy::tests::tls_interception
 or (package(pplx-space-net-gateway-client) and test(=tests::sandbox_connections_ignore_replaced_alias_and_reject_legacy_only_gateway))
 or (package(pplx-space-db-migrate) and test(/^bootstrap_roles::tests::postgres_bootstrap_tests::/))
 or (package(pplx-space-db-migrate) and test(/^bootstrap_roles::tests::execution_record_view_tests::/))
+or (package(pplx-space-disk-engine) and test(/^io_ring::uring::tests::real_ring::/))
 '''
 test-group = "privileged"
