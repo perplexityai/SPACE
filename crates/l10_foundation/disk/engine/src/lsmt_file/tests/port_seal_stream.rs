@@ -211,9 +211,21 @@ async fn a_seal_with_a_hole_in_its_records_is_undone() {
             .unwrap();
         let data_before = whole(upper.data.as_ref()).await;
         let index_before = whole(upper.index.as_ref()).await;
-        data.arm(u64::MAX, 0b10);
-
-        refused(file.close_seal().await);
+        // The first write is held until the third is made. The seal takes the answers in
+        // their order, so it does not see the failure of the second before that.
+        data.arm(0b110, 0b10);
+        let mut seal = Box::pin(file.close_seal());
+        let three = async {
+            while data.made().len() < 3 {
+                assert!(
+                    run_a_while(&mut seal).await.is_none(),
+                    "{layout:?}: the seal ended"
+                );
+            }
+        };
+        ends(three, "three writes were not made").await;
+        data.let_go.send_replace(u64::MAX);
+        refused(ends(seal, "the seal").await);
 
         let made = data.made();
         assert_eq!(made.len(), 3, "{layout:?}: records only");
