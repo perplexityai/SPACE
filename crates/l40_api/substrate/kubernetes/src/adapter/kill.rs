@@ -1,10 +1,6 @@
-//! A kill no worker can be reached for. It succeeds only once the newest
-//! launch's pod is shown gone, and it never creates one.
-//!
-//! The resolver that data-plane calls use takes a replacement pod found under
-//! the recorded name into the row, and deletes terminal pods. A kill runs it
-//! only after a direct read showed a ready pod that is not known to be another
-//! launch's.
+//! A kill whose launch has lost its pod. Once a direct read shows the pod of
+//! the newest launch gone, the kill settles that launch and creates no pod.
+//! Every other kill goes on as any call that needs a worker does.
 //!
 //! The gone pod's execution is retired by the cleanup data-plane calls use,
 //! which refuses once the execution has moved since it was read.
@@ -19,9 +15,6 @@
 //! Nor does it settle a `started` sandbox whose lost pod left nothing to
 //! restore from now. Where recovery would refuse or wait, the kill answers in
 //! recovery's words and writes nothing.
-//!
-//! Where nothing recorded can ever show the pod gone, the kill answers as
-//! data-plane calls do, without asking for a retry.
 //!
 //! The row then reads `stopped`, so a create that was on its way for a sandbox
 //! that was not stopped is refused at its claim. Not covered: a process that
@@ -51,18 +44,7 @@ fn kill_may_settle(lifecycle: &str) -> bool {
     )
 }
 
-/// What a direct read of the newest launch's pod showed.
-pub(super) enum LaunchPod {
-    /// No pod, and the row records that the sandbox no longer runs.
-    Gone,
-    /// A ready pod, not known to be another launch's: its worker is asked.
-    Ready {
-        generation: i64,
-        pod_uid: Option<String>,
-    },
-}
-
-pub(super) fn kill_not_finished(why: &str) -> ControllerError {
+fn kill_not_finished(why: &str) -> ControllerError {
     ControllerError::service_unavailable(format!("kill not finished: {why}; retry"))
 }
 
@@ -73,16 +55,14 @@ fn unassigned_sandbox() -> ControllerError {
 }
 
 impl KubernetesSubstrate {
-    /// Reads the newest launch's pod from the apiserver itself. Anything that
-    /// is neither of the two answers is a 503.
-    pub(super) async fn read_launch_for_kill(
+    /// Settles the newest launch if the apiserver itself shows its pod gone.
+    /// `false` where it does not: the pod is there, the read failed, or no
+    /// pod uid is recorded to ask about. An error means the pod is gone and
+    /// the kill cannot be recorded, so no pod may be created for it either.
+    pub(super) async fn settle_gone_launch_for_kill(
         &self,
         sandbox_id: SandboxId,
-    ) -> Result<LaunchPod, ControllerError> {
-        self.store
-            .require_sandbox(sandbox_id)
-            .await
-            .map_err(ControllerError::from)?;
+    ) -> Result<bool, ControllerError> {
         // Read before the apiserver is asked, so that the cleanup refuses an
         // execution that anything else has claimed since.
         let execution = self
@@ -96,74 +76,41 @@ impl KubernetesSubstrate {
             .await
             .map_err(ControllerError::from)?
         else {
-            return Err(unassigned_sandbox());
+            return Ok(false);
         };
-        let uid = launch
+        let Some(uid) = launch
             .pod_uid
             .as_deref()
             .map(str::trim)
-            .and_then(|uid| PodUid::parse(uid).ok());
+            .and_then(|uid| PodUid::parse(uid).ok())
+        else {
+            return Ok(false);
+        };
         let read = tokio::time::timeout(
             self.budgets.readiness_pod_get,
             self.read_pod_for_kill(&launch.pod_namespace, &launch.pod_name),
         )
         .await;
-        let pod = match read {
-            Ok(Ok(pod)) => pod,
+        match read {
+            Ok(Ok(None)) => {}
+            Ok(Ok(Some(_))) => return Ok(false),
             Ok(Err(error)) => {
                 tracing::warn!(%sandbox_id, %error, "a kill could not read the launch's pod");
-                return Err(kill_not_finished("the runtime could not be read"));
+                return Ok(false);
             }
-            Err(_) => return Err(kill_not_finished("the runtime could not be read")),
-        };
+            Err(_) => {
+                tracing::warn!(%sandbox_id, "a kill's read of the launch's pod was not answered");
+                return Ok(false);
+            }
+        }
         let may_settle =
             kill_may_settle(&launch.lifecycle) && !launch.attempt_live && !launch.upgrade_unsettled;
-        if let Some(pod) = pod {
-            // A pod of another launch under the name is left alone.
-            if uid
-                .as_ref()
-                .is_some_and(|uid| pod.uid() != Some(uid.as_str()))
-            {
-                return Err(kill_not_finished("the runtime is still there"));
-            }
-            // A ready pod's worker may only be slow to answer.
-            if pod.is_ready() && !pod.is_terminal() && !pod.is_deleting() {
-                return Ok(LaunchPod::Ready {
-                    generation: launch.generation,
-                    pod_uid: pod.uid().map(str::to_owned),
-                });
-            }
-            if let Some(uid) = uid
-                && may_settle
-                && !pod.is_deleting()
-            {
-                self.delete_launch_pod(sandbox_id, &launch, &uid).await;
-            }
-            return Err(kill_not_finished("the runtime is still there"));
-        }
         if is_suspended_lifecycle(&launch.lifecycle) {
             return Err(unassigned_sandbox());
         }
         if !may_settle {
             return Err(kill_not_finished("other work holds the sandbox"));
         }
-        let Some(uid) = uid else {
-            use SandboxLifecycle as L;
-            // No create is on its way to record a uid for these.
-            let failed_recovery = execution.as_ref().is_some_and(|row| {
-                row.generation == launch.generation
-                    && row.state == ActiveExecutionState::RecoveryFailed
-            });
-            let settled = matches!(
-                launch.lifecycle.parse::<L>(),
-                Ok(L::Created | L::Paused | L::Stopped | L::Quarantined | L::Failed)
-            );
-            return Err(if failed_recovery || settled {
-                unassigned_sandbox()
-            } else {
-                kill_not_finished("the launch's identity is not recorded yet")
-            });
-        };
         self.refuse_as_recovery_would(sandbox_id, &launch, &uid, execution.as_ref())
             .await
             .map_err(ControllerError::from)?;
@@ -207,7 +154,7 @@ impl KubernetesSubstrate {
         {
             return Err(changed());
         }
-        Ok(LaunchPod::Gone)
+        Ok(true)
     }
 
     /// `None` only for a `Status` failure with code 404 and reason `NotFound`,
@@ -255,37 +202,6 @@ impl KubernetesSubstrate {
         Ok(())
     }
 
-    /// The worker of the pod the direct read showed, and of no other: resolving
-    /// may meet a newer launch, which the kill leaves alone.
-    pub(super) async fn ready_launch_client(
-        &self,
-        sandbox_id: SandboxId,
-        generation: i64,
-        pod_uid: Option<&str>,
-    ) -> Result<RuntimeClient, ControllerError> {
-        let still_there = || kill_not_finished("the runtime is still there");
-        let pod = match self.resolve_pod_instance(sandbox_id).await {
-            Ok(Some(pod)) => pod,
-            Ok(None) => return Err(still_there()),
-            Err(error) => {
-                tracing::warn!(%sandbox_id, %error, "a kill could not reach a ready pod");
-                return Err(still_there());
-            }
-        };
-        if pod.sandbox_restoring || pod.unsettled_stopped_upgrade {
-            return Err(still_there());
-        }
-        if pod.generation != generation || pod.pod_uid.as_ref().map(PodUid::as_str) != pod_uid {
-            return Err(kill_not_finished(
-                "the sandbox changed while it was checked",
-            ));
-        }
-        self.kept_worker_client(&pod).await.map_err(|error| {
-            tracing::warn!(%sandbox_id, %error, "a kill could not reach a ready pod");
-            still_there()
-        })
-    }
-
     /// Returns what a recovery of this sandbox would refuse or wait on. Only
     /// reads, so nothing has changed when it does.
     async fn refuse_as_recovery_would(
@@ -331,41 +247,5 @@ impl KubernetesSubstrate {
         self.started_recovery_pin_or_refusal(sandbox_id, generation, context)
             .await
             .map(drop)
-    }
-
-    /// Best effort: the kill answers 503 either way, and its retry reads again.
-    ///
-    /// The pod may hold the only copy of a suspending guest's state, and its
-    /// uid does not change when a suspend takes it. So the launch is checked
-    /// again here, and its row stays locked until the apiserver has answered.
-    async fn delete_launch_pod(&self, sandbox_id: SandboxId, seen: &NewestLaunch, uid: &PodUid) {
-        let row = match self
-            .store
-            .lock_launch_for_pod_delete(sandbox_id, seen)
-            .await
-        {
-            Ok(Some(row)) => row,
-            Ok(None) => return,
-            Err(error) => {
-                tracing::warn!(%sandbox_id, %error, "a kill could not check a pod before deleting it");
-                return;
-            }
-        };
-        let pod_name = seen.pod_name.as_str();
-        let pods: Api<Pod> = Api::namespaced(self.k8s.client.clone(), &seen.pod_namespace);
-        let params = pod_delete_params(uid, None);
-        let delete = pods.delete(pod_name, &params);
-        match tokio::time::timeout(self.budgets.readiness_pod_get, delete).await {
-            Ok(Ok(_)) => {}
-            Ok(Err(kube::Error::Api(response))) if matches!(response.code, 404 | 409) => {}
-            Ok(Err(error)) => {
-                tracing::warn!(%pod_name, %error, "a kill could not delete a pod");
-            }
-            Err(_) => tracing::warn!(%pod_name, "a kill's pod delete was not answered"),
-        }
-        // Nothing was written; this only releases the lock before the answer.
-        if let Err(error) = row.rollback().await {
-            tracing::warn!(%sandbox_id, %error, "a kill could not release a sandbox row");
-        }
     }
 }

@@ -758,25 +758,12 @@ impl SubstrateAdapter for KubernetesSubstrate {
     async fn kill_client(
         &self,
         sandbox_id: SandboxId,
-        _charge: pplx_space_substrate::RecoveryCharge,
+        charge: pplx_space_substrate::RecoveryCharge,
     ) -> Result<Option<RuntimeClient>, ControllerError> {
-        // The read-only lookup first: it changes no pod and no row.
-        match self.probe_runtime_client(sandbox_id).await {
-            Ok(Some(client)) => return Ok(Some(client)),
-            Ok(None) => {}
-            Err(error) => tracing::warn!(%sandbox_id, %error, "a kill could not look up a worker"),
+        if self.settle_gone_launch_for_kill(sandbox_id).await? {
+            return Ok(None);
         }
-        match self.read_launch_for_kill(sandbox_id).await? {
-            super::kill::LaunchPod::Gone => Ok(None),
-            // The row may only lack the pod's address, which this path records.
-            super::kill::LaunchPod::Ready {
-                generation,
-                pod_uid,
-            } => self
-                .ready_launch_client(sandbox_id, generation, pod_uid.as_deref())
-                .await
-                .map(Some),
-        }
+        self.runtime_client(sandbox_id, charge).await.map(Some)
     }
 
     async fn probe_runtime_client(

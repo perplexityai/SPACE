@@ -364,9 +364,9 @@ async fn wake_refuses_teardown_and_terminal_lifecycles_before_admission(
 }
 
 /// No action writes the lifecycle it would have reached, as on direct, but
-/// two of them fail differently. On direct every action is a 503 because
+/// three of them fail differently. On direct every action is a 503 because
 /// no worker is placed. Here the [`unavailable_apiserver`] has no pod and
-/// refuses creates with a 503. Wake and stop take the recovering
+/// refuses creates with a 503. Wake, stop and kill take the recovering
 /// runtime path, which tries to recreate the pod. After the refused create,
 /// `ensure_pod_exists` reads the pod back uncached; this double answers 404,
 /// so the create fails as a 500 (`failed to create sandbox pod`). An
@@ -412,8 +412,8 @@ async fn unreachable_runtime_fails_actions_without_writing_lifecycle() -> TestRe
         (
             SandboxAction::Kill,
             "started",
-            StatusCode::SERVICE_UNAVAILABLE,
-            false,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            true,
         ),
         (
             SandboxAction::Pause,

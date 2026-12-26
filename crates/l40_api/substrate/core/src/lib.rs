@@ -1652,9 +1652,9 @@ pub trait SubstrateAdapter: Send + Sync {
         sandbox_id: SandboxId,
     ) -> Result<Option<RuntimeClient>, ControllerError>;
 
-    /// The worker a kill asks. `None` means the substrate has shown that
-    /// nothing runs the sandbox, and has recorded it, so there is no one to
-    /// ask. A substrate that can show that must not create execution here.
+    /// The worker a kill asks. `None` means the substrate has shown that the
+    /// sandbox's execution is gone, and has recorded it, so there is no one to
+    /// ask. A substrate that has shown that must not create execution here.
     async fn kill_client(
         &self,
         sandbox_id: SandboxId,
