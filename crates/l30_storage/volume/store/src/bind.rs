@@ -69,7 +69,7 @@ use sqlx::Row;
 use sqlx::postgres::PgRow;
 use uuid::Uuid;
 
-use crate::expired_sql;
+use crate::{IN_USE_SQL, expired_sql};
 
 /// Whether a volume is in use. The word is what the `bind_state` column
 /// holds.
@@ -283,35 +283,40 @@ struct Locked {
 /// transaction ends, and read its bind state.
 ///
 /// `None` when no row has that id, when the row is of another organization
-/// and when the volume is expired, as [`crate::volume_by_id`] reads it. Only
-/// an available volume expires, so a bound volume is found at any age.
+/// and when the volume is expired. Only an available volume that no open
+/// attachment or mount holds expires, so a volume in use is found at any age.
 async fn lock_volume(
     tx: &mut Tx<'_>,
     org_id: OrgId,
     volume_id: Uuid,
 ) -> Result<Option<Locked>, DbError> {
-    static QUERY: LazyLock<String> = LazyLock::new(|| {
-        let expired = expired_sql();
-        sql!(format!(
-            "SELECT v.bind_state, v.latest_operation_id, v.node_id,
-                    v.node_asked_at IS NOT NULL AS node_asked,
-                    v.formatted_at IS NOT NULL AS formatted,
-                    ({expired}) AS expired
-               FROM volumes v
-              WHERE v.id = $1
-                AND v.org_id = $2
-                FOR UPDATE"
-        ))
-    });
-    let row = sqlx::query(sqlx::AssertSqlSafe(QUERY.as_str()))
-        .bind(volume_id)
-        .bind(org_id)
-        .fetch_optional(tx.into_sqlx())
-        .await?;
+    let row = sqlx::query(sql!(
+        "SELECT v.bind_state, v.latest_operation_id, v.node_id,
+                v.node_asked_at IS NOT NULL AS node_asked,
+                v.formatted_at IS NOT NULL AS formatted
+           FROM volumes v
+          WHERE v.id = $1
+            AND v.org_id = $2
+            FOR UPDATE"
+    ))
+    .bind(volume_id)
+    .bind(org_id)
+    .fetch_optional((&mut *tx).into_sqlx())
+    .await?;
     let Some(row) = row else {
         return Ok(None);
     };
-    if row.try_get::<bool, _>("expired")? {
+    // A statement of its own: after a wait for the lock, the first one would
+    // judge by the other tables as they were before the wait.
+    static EXPIRED: LazyLock<String> = LazyLock::new(|| {
+        let expired = expired_sql();
+        sql!(format!("SELECT ({expired}) FROM volumes v WHERE v.id = $1"))
+    });
+    let expired: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(EXPIRED.as_str()))
+        .bind(volume_id)
+        .fetch_one(tx.into_sqlx())
+        .await?;
+    if expired {
         return Ok(None);
     }
     Ok(Some(Locked {
@@ -321,6 +326,24 @@ async fn lock_volume(
         node_asked: row.try_get("node_asked")?,
         formatted: row.try_get("formatted")?,
     }))
+}
+
+/// Whether the attachment or mount tables show volume `volume_id` in use.
+///
+/// Call it with the volume locked. It is a statement of its own so that it
+/// sees what a transaction that [`lock_volume`] waited for has committed: a
+/// new attachment or mount takes a key lock on the volume's row, so none
+/// can be added until the caller's transaction ends.
+async fn in_use_by_the_tables(tx: &mut Tx<'_>, volume_id: Uuid) -> Result<bool, DbError> {
+    static QUERY: LazyLock<String> = LazyLock::new(|| {
+        sql!(format!(
+            "SELECT {IN_USE_SQL} FROM volumes v WHERE v.id = $1"
+        ))
+    });
+    Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(QUERY.as_str()))
+        .bind(volume_id)
+        .fetch_one(tx.into_sqlx())
+        .await?)
 }
 
 /// Remove the mount rows and the slot of a volume. A volume returns to
@@ -454,6 +477,10 @@ async fn insert_mounts(
 /// path, the lowest free slot of the sandbox, and the command counter one
 /// higher.
 ///
+/// A volume whose state word says `available` while an open attachment or
+/// mount holds it is refused as [`BindState::Attached`], which here does not
+/// confirm a finished attach. Any other state word is answered as it is.
+///
 /// A volume in use is refused with its state, see [`Reserve::InUse`]. A
 /// sandbox can hold several volumes, each at paths and at a slot of its
 /// own; a path that the sandbox already has is refused, see
@@ -482,8 +509,14 @@ pub async fn reserve_volume(
     let Some(locked) = lock_volume(tx, org_id, volume_id).await? else {
         return Ok(Reserve::NotFound);
     };
-    if !takes_a_reservation(locked.state) {
-        return Ok(Reserve::InUse(locked.state));
+    // Only `available` is answered as attached when the tables hold the
+    // volume. That means held, not a finished attach.
+    let state = match locked.state {
+        BindState::Available if in_use_by_the_tables(tx, volume_id).await? => BindState::Attached,
+        state => state,
+    };
+    if !takes_a_reservation(state) {
+        return Ok(Reserve::InUse(state));
     }
 
     // The slot and the mount rows reference the bound sandbox, so the

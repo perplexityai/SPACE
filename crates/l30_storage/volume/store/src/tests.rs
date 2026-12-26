@@ -1126,16 +1126,10 @@ async fn set_bind_state(executor: impl Executor<'_>, volume: Uuid, state: &str) 
     Ok(())
 }
 
-/// The lock reads whether the volume is free. To the database a volume is
-/// `available` or it is not: a row with any other word, here the three that
-/// the API has and one that it does not have, with the sandbox that the
-/// table asks for such a row, reads as not free. The lock returns such a
-/// row with its owner and holds it, so the caller can tell a volume in use
-/// from one that is not there. Available again, the row reads as free. For
-/// each of the three conditions alone:
-/// [`lock_volume_owner_reads_free_only_when_each_of_the_three_holds`].
+/// The bind state of a row does not count: with any word, and the sandbox
+/// that the table asks for such a row, the lock reads the volume as free.
 #[tokio::test]
-async fn lock_volume_owner_reads_a_row_that_is_not_available_as_not_free() -> TestResult {
+async fn lock_volume_owner_does_not_judge_by_the_bind_state() -> TestResult {
     let db = pg_test_db().await?;
     insert_the_bound_sandbox(&db.pool).await?;
     let org = OrgId::from_uuid(SEED_ORG_ID);
@@ -1149,7 +1143,7 @@ async fn lock_volume_owner_reads_a_row_that_is_not_available_as_not_free() -> Te
         let locked = lock_volume_owner(&mut tx, org, vol(1)).await?;
         let in_use = LockedVolume {
             user_id,
-            free: false,
+            free: true,
         };
         assert_eq!(locked, Some(in_use), "{state}");
         let beside = lock_volume_owner(&mut tx, org, vol(2)).await?;
@@ -1198,14 +1192,11 @@ async fn insert_mount(executor: impl Executor<'_>, volume: Uuid, path: &str) -> 
     Ok(())
 }
 
-/// The lock reads a volume as free only when all three hold: the word is
-/// `available`, the row names no sandbox, and no mount row names the volume.
-/// The constraints of the tables make the three agree, so the test takes
-/// two of them away and sets each of the three alone: a word that is not
-/// `available`, a sandbox, a mount row. Each of those volumes is not free.
-/// So is one with all three. A volume with none of them is free.
+/// None of the old facts counts: a word that is not `available`, a sandbox on
+/// the row, or a `volume_mounts` row. The test takes two constraints away to
+/// set each alone. Each volume reads as free.
 #[tokio::test]
-async fn lock_volume_owner_reads_free_only_when_each_of_the_three_holds() -> TestResult {
+async fn lock_volume_owner_does_not_judge_by_the_old_three_conditions() -> TestResult {
     let db = pg_test_db().await?;
     insert_the_bound_sandbox(&db.pool).await?;
     drop_the_constraints_of_a_bound_volume(&db.pool).await?;
@@ -1232,10 +1223,10 @@ async fn lock_volume_owner_reads_free_only_when_each_of_the_three_holds() -> Tes
 
     let mut tx = Db::from(db.pool.clone()).begin().await?;
     for (volume, free, what) in [
-        (vol(1), false, "the word alone"),
-        (vol(2), false, "the sandbox alone"),
-        (vol(3), false, "a mount row alone"),
-        (vol(4), false, "all three"),
+        (vol(1), true, "the word alone"),
+        (vol(2), true, "the sandbox alone"),
+        (vol(3), true, "a mount row alone"),
+        (vol(4), true, "all three"),
         (vol(5), true, "none of the three"),
     ] {
         let locked = lock_volume_owner(&mut tx, org, volume).await?;
@@ -1308,7 +1299,15 @@ async fn lock_volume_owner_reads_the_owner_that_a_writer_committed_while_it_wait
         .bind(other)
         .execute(&mut *writer)
         .await?;
-    set_bind_state(&mut *writer, vol(1), "attached").await?;
+    sqlx::query(sql!(
+        "INSERT INTO volume_attachments (id, volume_id, sandbox_id, access, slot)
+         VALUES ($1, $2, $3, 'write', 0)"
+    ))
+    .bind(id(901))
+    .bind(vol(1))
+    .bind(id(900))
+    .execute(&mut *writer)
+    .await?;
     let db_of_the_lock = Db::from(db.pool.clone());
     let lock = tokio::spawn(async move {
         let mut tx = db_of_the_lock.begin().await?;
@@ -1329,27 +1328,32 @@ async fn lock_volume_owner_reads_the_owner_that_a_writer_committed_while_it_wait
     Ok(())
 }
 
-/// The lock reads the mount rows after it has the row, not as they were when
-/// it asked. A writer inserts a mount row of the volume and commits while
-/// the lock waits: the insert holds a key-share lock on the volume row for
-/// its foreign key, which is what the lock waits for. The lock then reads
-/// the volume as not free. The row itself still says `available` with no
-/// sandbox: the test takes away the constraint that would refuse that, so
-/// the mount row is all that says the volume is in use. One statement that
-/// locks the row and reads the mount rows would read it as free.
+/// The lock reads the mounts after it has the row, not as they were when it
+/// asked. A writer inserts a mount of the volume and commits while the lock
+/// waits: the insert holds a key-share lock on the volume row for its foreign
+/// key, which is what the lock waits for. The lock then reads the volume as
+/// not free.
 #[tokio::test]
 async fn lock_volume_owner_reads_a_mount_row_that_a_writer_committed_while_it_waited() -> TestResult
 {
     let db = pg_test_db().await?;
     insert_the_bound_sandbox(&db.pool).await?;
-    drop_the_constraints_of_a_bound_volume(&db.pool).await?;
     let org = OrgId::from_uuid(SEED_ORG_ID);
     insert(&db.pool, vol(1)).await?;
 
     // The writer has one of the pool's two connections and the lock the
     // other, so the polls run on the writer's.
     let mut writer = db.pool.begin().await?;
-    insert_mount(&mut *writer, vol(1), "/data").await?;
+    sqlx::query(sql!(
+        "INSERT INTO sandbox_mounts
+             (id, sandbox_id, path, source_type, volume_id, access, operation_id)
+         VALUES ($1, $2, '/data', 'volume', $3, 'write', $1)"
+    ))
+    .bind(id(901))
+    .bind(id(900))
+    .bind(vol(1))
+    .execute(&mut *writer)
+    .await?;
     let db_of_the_lock = Db::from(db.pool.clone());
     let lock = tokio::spawn(async move {
         let mut tx = db_of_the_lock.begin().await?;

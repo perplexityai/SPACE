@@ -280,7 +280,8 @@ impl PostgresVolumeStore {
     /// Delete the volume `id` of `org_id` if its user is `owner_user_id` and
     /// it is free. The user is checked first: a row of another user is
     /// `NotFound` also when it is in use. A free row of that user that the
-    /// store's delete leaves is `NotFound` too.
+    /// store's delete leaves is `NotFound`; a row that an older fact holds, or
+    /// that other rows refer to, is `InUse`.
     async fn delete(
         &self,
         org_id: OrgId,
@@ -302,10 +303,15 @@ impl PostgresVolumeStore {
         if !row.free {
             return Ok(Deleted::InUse);
         }
-        // The store's delete removes no row in three cases: no row has the
-        // id, the row is of another organization, the row is expired. A
-        // read finds no volume in each of them, so each is `NotFound`, the
-        // answer of the read. None of them is `InUse`.
+        // The lock reads the open attachments and mounts. A row may still be
+        // held by its state word, its sandbox or its `volume_mounts` rows, or
+        // have ended rows that refer to it: the store's delete would leave it
+        // or fail, and it is in use. Else that delete removes no row when no
+        // row has the id, the row is of another organization or the row is
+        // expired. A read finds no volume in each of them.
+        if pplx_space_volume_store::volume_is_held(&mut tx, id).await? {
+            return Ok(Deleted::InUse);
+        }
         let removed = pplx_space_volume_store::delete_volume(&mut tx, org_id, id).await?;
         tx.commit().await?;
         Ok(if removed {

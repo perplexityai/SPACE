@@ -43,7 +43,9 @@ space_rust_test(
         "src/lib.rs",
         "src/mount_facts_schema_tests.rs",
         "src/owner_schema_tests.rs",
+        "src/read_rules_tests.rs",
         "src/tests.rs",
+        "src/volume_tables_schema_tests.rs",
     ],
     aliases = {
         "//crates/l10_foundation/sql/locator:lib": "pplx_space_sql_locator",

@@ -1624,3 +1624,160 @@ async fn the_service_state_has_no_volume_store() -> TestDbResult<()> {
     assert!(state.volume_store.is_none());
     Ok(())
 }
+
+/// Attach the volume of the row `id` to `sandbox`, and leave it attached.
+async fn attach_row(
+    executor: impl sqlx::PgExecutor<'_>,
+    id: PublicVolumeId,
+    sandbox: Uuid,
+) -> Result<(), sqlx::Error> {
+    let insert = sqlx::query(sql!(
+        "INSERT INTO volume_attachments (id, volume_id, sandbox_id, access, slot)
+         VALUES ($1, $2, $3, 'write', 0)"
+    ));
+    let insert = insert.bind(Uuid::now_v7()).bind(id.as_uuid());
+    insert.bind(sandbox).execute(executor).await.map(|_| ())
+}
+
+/// The attachment form of the test above: the row also has an open
+/// attachment, and it is deleted once that row is gone.
+#[tokio::test]
+async fn an_http_delete_of_an_attached_volume_is_409_until_the_attachment_row_is_gone()
+-> TestDbResult<()> {
+    let db = pg_test_db().await?;
+    let key = "bound-key";
+    let (http, app, _, id) = app_with_a_volume(&db, key, "bound-1").await?;
+    let org_id = OrgId::from_uuid(SEED_ORG_ID);
+    let user = user_of_row(&db.pool, id).await?;
+    let sandbox_id = a_sandbox_with_its_row(&db.pool, user, org_id).await?;
+    attach_row(&db.pool, id, sandbox_id).await?;
+    let sandbox = Some(sandbox_id);
+
+    for (state, reason) in [
+        ("attaching", None),
+        ("attached", None),
+        ("failed_bound", Some("mount_failed")),
+        ("a_later_word", None),
+    ] {
+        let set = set_bind_of_row(&db.pool, id, state, sandbox, reason).await?;
+        assert_eq!(set, 1, "{state}");
+        let bound = bind_of_row(&db.pool, id).await?;
+        assert_eq!(bound.0, state);
+        let other = store(&db)
+            .delete_available_volume(org_id, id, UserId::new())
+            .await;
+        assert!(
+            matches!(other, Err(DeleteVolumeError::NotFound)),
+            "{state} {other:?}"
+        );
+        let direct = store(&db).delete_available_volume(org_id, id, user).await;
+        assert!(
+            matches!(direct, Err(DeleteVolumeError::InUse)),
+            "{state} {direct:?}"
+        );
+        let calls = http.delete_calls.load(Ordering::SeqCst);
+        let (status, error) = item(&app, Method::DELETE, key, id).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{state}");
+        assert_eq!(error["code"], "conflict");
+        assert_eq!(error["message"], "Volume is already reserved or attached.");
+        assert_eq!(error["retryable"], false);
+        assert_eq!(
+            error["details"],
+            json!([{"key": "reason", "value": "volume_in_use"}])
+        );
+        assert_eq!(http.delete_calls.load(Ordering::SeqCst), calls + 1);
+        assert_eq!(counts(&db.pool).await, (1, 1));
+        assert_eq!(bind_of_row(&db.pool, id).await?, bound, "{state}");
+        assert_eq!(user_of_row(&db.pool, id).await?, user);
+    }
+
+    let set = set_bind_of_row(&db.pool, id, "available", None, None).await?;
+    assert_eq!(set, 1);
+    // A closed attachment would still refer to the row and stop its delete.
+    sqlx::query(sql!("DELETE FROM volume_attachments WHERE volume_id = $1"))
+        .bind(id.as_uuid())
+        .execute(&db.pool)
+        .await?;
+    assert_eq!(
+        item(&app, Method::DELETE, key, id).await,
+        (StatusCode::NO_CONTENT, Value::Null)
+    );
+    assert_eq!(counts(&db.pool).await, (0, 1));
+    Ok(())
+}
+
+/// The attachment form of the waiting delete: the other session also writes
+/// an open attachment.
+#[tokio::test]
+async fn an_http_delete_that_waits_while_the_volume_is_attached_is_409_and_leaves_the_row()
+-> TestDbResult<()> {
+    let db = pplx_space_db_test_fixtures::pg_test_db_with_max_connections(4).await?;
+    let key = "late-bound-key";
+    let (store, app, _, id) = app_with_a_volume(&db, key, "late-bound-1").await?;
+    let org_id = OrgId::from_uuid(SEED_ORG_ID);
+    let user = user_of_row(&db.pool, id).await?;
+    let sandbox = a_sandbox_with_its_row(&db.pool, user, org_id).await?;
+
+    let side = PgPool::connect(&db.database_url).await?;
+    let mut holder = side.begin().await?;
+    sqlx::query(sql!("SELECT id FROM volumes WHERE id = $1 FOR UPDATE"))
+        .bind(id.as_uuid())
+        .execute(&mut *holder)
+        .await?;
+    // The holder ends before any assert, so a failure leaves no blocked request.
+    let hand_over = async {
+        let seen = lock_waiters(&side, 1).await;
+        let bound = set_bind_of_row(&mut *holder, id, "attaching", Some(sandbox), None).await;
+        let attached = attach_row(&mut *holder, id, sandbox).await;
+        (seen, bound, attached, holder.commit().await)
+    };
+    let (late, (seen, bound, attached, committed)) =
+        tokio::join!(item(&app, Method::DELETE, key, id), hand_over);
+    committed?;
+    assert_eq!(seen, Ok(()));
+    assert_eq!(bound?, 1);
+    attached?;
+    assert_eq!(late.0, StatusCode::CONFLICT);
+    assert_eq!(
+        late.1["details"],
+        json!([{"key": "reason", "value": "volume_in_use"}])
+    );
+    assert_eq!(store.delete_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(counts(&db.pool).await, (1, 1));
+    assert_eq!(
+        bind_of_row(&db.pool, id).await?,
+        ("attaching".to_owned(), Some(sandbox), None)
+    );
+    Ok(())
+}
+
+/// A mount that has ended leaves its row, and that row refers to the volume:
+/// the delete answers 409 and does not fail on the reference.
+#[tokio::test]
+async fn an_http_delete_of_an_old_volume_whose_mount_ended_is_409_and_leaves_the_row()
+-> TestDbResult<()> {
+    let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+    let key = "ended-mount-key";
+    let (_, app, _, id) = app_with_a_volume(&db, key, "ended-mount-1").await?;
+    let org_id = OrgId::from_uuid(SEED_ORG_ID);
+    let user = user_of_row(&db.pool, id).await?;
+    let sandbox = a_sandbox_with_its_row(&db.pool, user, org_id).await?;
+    let insert = sqlx::query(sql!(
+        "INSERT INTO sandbox_mounts (id, sandbox_id, path, source_type, volume_id,
+                access, operation_id, mounted_at, unmounted_at)
+         VALUES ($1, $2, '/data', 'volume', $3, 'write', $4, now(), now())"
+    ));
+    let insert = insert.bind(Uuid::now_v7()).bind(sandbox).bind(id.as_uuid());
+    insert.bind(Uuid::now_v7()).execute(&db.pool).await?;
+    sqlx::query(sql!(
+        "UPDATE volumes SET created_at = now() - INTERVAL '3650 days' WHERE id = $1"
+    ))
+    .bind(id.as_uuid())
+    .execute(&db.pool)
+    .await?;
+
+    let answer = item(&app, Method::DELETE, key, id).await;
+    assert_eq!(answer.0, StatusCode::CONFLICT);
+    assert_eq!(counts(&db.pool).await, (1, 1));
+    Ok(())
+}

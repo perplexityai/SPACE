@@ -228,8 +228,8 @@ where
 }
 
 /// Four volumes are an hour past 720 hours and differ only in their state.
-/// The available one is expired for every verb and a pass deletes it. The
-/// three in use are not expired for any verb, and the pass leaves them.
+/// The reads do not judge by the state, so they take each as expired. The
+/// count and the pass do: only the available one is expired for them.
 ///
 /// One transaction seeds the rows and calls the verbs, so they all judge by
 /// one `now()`. Each volume has an org and a user of its own, so each owner
@@ -260,18 +260,13 @@ async fn a_volume_in_use_does_not_expire() -> TestResult {
             bind(&mut *tx, volume, state, sandbox).await?;
         }
     }
-    for (volume, org, user, state) in cases {
-        let in_use = state.is_some();
-        let rows = if in_use {
-            VolumeRows::Live
-        } else {
-            VolumeRows::ExpiredOnly
-        };
+    for (volume, org, user, _) in cases {
+        let rows = VolumeRows::ExpiredOnly;
         let by_user = user_volume_rows(&mut *tx, UserId::from_uuid(user)).await?;
         let by_org = org_volume_rows(&mut *tx, OrgId::from_uuid(org)).await?;
         assert_eq!((by_user, by_org), (rows, rows), "volume {volume}");
         let by_id = volume_by_id(&mut *tx, OrgId::from_uuid(org), volume).await?;
-        assert_eq!(by_id.is_some(), in_use, "volume {volume}");
+        assert!(by_id.is_none(), "volume {volume}");
     }
     assert_eq!(count_expired_volumes(&mut *tx).await?, 1);
 
@@ -329,9 +324,9 @@ async fn delete_volume_leaves_a_volume_in_use() -> TestResult {
 }
 
 /// The time in use does not move the expiry time. A volume that is older
-/// than 720 hours is not expired while it is in use, and it is expired from
-/// the instant it is available again: no verb reads it, a delete reports
-/// nothing removed, and a pass deletes it.
+/// than 720 hours is not expired for the count while its state says in use,
+/// though no read returns it. Available again, it is expired for every verb: a
+/// delete reports nothing removed, and a pass deletes it.
 #[tokio::test]
 async fn a_volume_that_is_available_again_expires_by_its_first_age() -> TestResult {
     let db = pg_test_db().await?;
@@ -343,7 +338,7 @@ async fn a_volume_that_is_available_again_expires_by_its_first_age() -> TestResu
         backdate(&mut *tx, &[volume], HOUR).await?;
         let sandbox = new_sandbox(&mut *tx).await?;
         bind(&mut *tx, volume, state, sandbox).await?;
-        assert!(volume_by_id(&mut *tx, org, volume).await?.is_some());
+        assert_eq!(volume_by_id(&mut *tx, org, volume).await?, None);
         assert_eq!(count_expired_volumes(&mut *tx).await?, 0, "{state:?}");
 
         unbind(&mut *tx, volume).await?;
@@ -491,15 +486,11 @@ async fn free_and_deleted(pool: &PgPool, id: Uuid) -> TestResult<(Option<bool>, 
     Ok((locked.map(|row| row.free), deleted))
 }
 
-/// The lock and the delete agree on which volume is free, for every state
-/// word, when the word is all that tells: the check that ties the word to a
-/// sandbox is dropped, so the row names no sandbox and has no mount row.
-/// An available volume is free and a delete under the lock removes it. With
-/// each of the other words, the three of today and one of a later release,
-/// the lock says that the volume is not free and the delete leaves it. From
-/// the second step on the volume is an hour past its age: available, it is
-/// expired and the lock finds no row; in use, it is not expired, and the
-/// lock finds it.
+/// An available volume is free and a delete under the lock removes it. Then,
+/// an hour past its age, the lock finds no row and the delete leaves it: by
+/// the expiry rule while it is available, and by its state with each of the
+/// other words, which the lock does not judge by. The check that ties the word
+/// to a sandbox is dropped, so the row names no sandbox and has no mount row.
 #[tokio::test]
 async fn the_lock_and_the_delete_agree_on_which_volume_is_free() -> TestResult {
     let db = pg_test_db().await?;
@@ -523,7 +514,7 @@ async fn the_lock_and_the_delete_agree_on_which_volume_is_free() -> TestResult {
         .execute(&db.pool)
         .await?;
         let answers = free_and_deleted(&db.pool, id(1)).await?;
-        assert_eq!(answers, (Some(false), false), "{word}");
+        assert_eq!(answers, (None, false), "{word}");
     }
     let last = (id(1), "detaching".to_owned(), None, 0);
     assert_eq!(held_rows(&db.pool).await?, [last]);
@@ -626,8 +617,8 @@ async fn let_go(pool: &PgPool, id: Uuid, held_by: HeldBy) -> TestResult {
 }
 
 /// Volumes 1 and 2 are both an hour past their age, and volume 2 is held.
-/// Volume 1 differs only in that, and it is expired. The reads and the count
-/// take volume 2 as live, a pass deletes volume 1 and keeps volume 2, and a
+/// Volume 1 differs only in that, and it is expired. The count takes volume 2
+/// as live, the reads do not, a pass deletes volume 1 and keeps volume 2, and a
 /// second pass changes nothing. Once volume 2 is let go it is expired by the
 /// same age, and a pass deletes it.
 async fn a_held_volume_does_not_expire(held_by: HeldBy) -> TestResult {
@@ -641,7 +632,7 @@ async fn a_held_volume_does_not_expire(held_by: HeldBy) -> TestResult {
 
     assert_eq!(count_expired_volumes(&db.pool).await?, 1, "{held_by:?}");
     assert!(volume_by_id(&db.pool, org, id(1)).await?.is_none());
-    assert!(volume_by_id(&db.pool, org, id(2)).await?.is_some());
+    assert!(volume_by_id(&db.pool, org, id(2)).await?.is_none());
     assert_eq!(prune_expired_volumes(&db.pool, 10).await?, 1);
     assert_eq!(
         held_rows(&db.pool).await?,
@@ -650,7 +641,13 @@ async fn a_held_volume_does_not_expire(held_by: HeldBy) -> TestResult {
     );
     assert_eq!(prune_expired_volumes(&db.pool, 10).await?, 0);
     assert_eq!(held_rows(&db.pool).await?, [held], "{held_by:?}");
-    assert_eq!(user_volume_rows(&db.pool, user).await?, VolumeRows::Live);
+    // To the reads a `volume_mounts` row is history; the word and the sandbox
+    // of a row are nothing.
+    let rows = match held_by {
+        HeldBy::MountRow => VolumeRows::Live,
+        HeldBy::Word | HeldBy::Sandbox => VolumeRows::ExpiredOnly,
+    };
+    assert_eq!(user_volume_rows(&db.pool, user).await?, rows);
 
     let_go(&db.pool, id(2), held_by).await?;
     assert_eq!(
@@ -664,8 +661,8 @@ async fn a_held_volume_does_not_expire(held_by: HeldBy) -> TestResult {
 
 /// Volumes 1 and 2 are both young, and volume 2 is held. A delete of volume
 /// 2 reports that it removed nothing, twice, and the row and what holds it
-/// are as they were. The lock gives the same answer as the delete: volume 2
-/// is not free, volume 1 is. The same delete removes volume 1, and removes
+/// are as they were. The lock does not judge by what holds it and says that
+/// both are free. The same delete removes volume 1, and removes
 /// volume 2 once it is let go.
 async fn a_delete_leaves_a_held_volume(held_by: HeldBy) -> TestResult {
     let db = pg_test_db().await?;
@@ -681,7 +678,7 @@ async fn a_delete_leaves_a_held_volume(held_by: HeldBy) -> TestResult {
         assert_eq!(held_rows(&db.pool).await?, before, "{held_by:?}");
     }
     let held_answers = free_and_deleted(&db.pool, id(2)).await?;
-    assert_eq!(held_answers, (Some(false), false), "{held_by:?}");
+    assert_eq!(held_answers, (Some(true), false), "{held_by:?}");
     let free_answers = free_and_deleted(&db.pool, id(1)).await?;
     assert_eq!(free_answers, (Some(true), true), "{held_by:?}");
     assert_eq!(held_rows(&db.pool).await?, before, "{held_by:?}");
