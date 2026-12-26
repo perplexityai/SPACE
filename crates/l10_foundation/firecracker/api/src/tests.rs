@@ -171,6 +171,29 @@ async fn drive_operations_request_matches_firecracker_contract() {
     assert!(body["rate_limiter"].get("bandwidth").is_none());
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn drive_path_request_matches_firecracker_contract() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("firecracker.socket");
+    let firecracker = one_request(&socket);
+
+    FcApiClient::new(&socket)
+        .update_drive_path("slot_0", "/slot_0.img")
+        .await
+        .unwrap();
+    // A client that sends nothing must fail the test, not hang it.
+    let (head, body) = tokio::time::timeout(Duration::from_secs(5), firecracker)
+        .await
+        .expect("no PATCH reached the socket")
+        .unwrap();
+    assert_eq!(head.lines().next(), Some("PATCH /drives/slot_0 HTTP/1.1"));
+    // Any other key would change a setting the drive got at boot.
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&body).unwrap(),
+        serde_json::json!({"drive_id": "slot_0", "path_on_host": "/slot_0.img"})
+    );
+}
+
 #[test]
 fn balloon_device_json_parses_for_each_mode() {
     let device = |amount_mib, deflate_on_oom, stats_polling_interval_s, hinting, reporting| {

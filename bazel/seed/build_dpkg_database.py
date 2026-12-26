@@ -1,9 +1,9 @@
 """Write the dpkg database for packages unpacked without dpkg.
 
 rules_distroless unpacks .deb payloads directly, so the seed gets every
-resolved package's files but no record of them. Its `dpkg_status` lists only
-the packages requested in `apt.install`, which leaves APT unable to see
-transitive dependencies such as `libc6` and reporting them as unmet. This tool
+resolved package's files but not the records dpkg would keep. Its
+`dpkg_status` has a `status` record per package but no `info/` files, which
+dpkg needs to upgrade or remove a package cleanly. This tool
 writes `/var/lib/dpkg` from the same control and data archives the seed
 unpacks: one `status` record per package, plus the `info/` file lists,
 checksums, conffiles, and maintainer scripts dpkg reads when the package is

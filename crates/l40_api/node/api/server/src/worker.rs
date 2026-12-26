@@ -1026,8 +1026,12 @@ impl WorkerApi for WorkerApiService {
     // not looked at any slot, so it can prove nothing about the volume.
     async fn attach_volume(
         &self,
-        _: Request<crate::proto::AttachVolumeRequest>,
+        request: Request<crate::proto::AttachVolumeRequest>,
     ) -> Result<Response<crate::proto::AttachVolumeResponse>, Status> {
+        request
+            .get_ref()
+            .validate()
+            .map_err(|refused| Status::invalid_argument(refused.to_string()))?;
         Ok(Response::new(crate::proto::AttachVolumeResponse {
             outcome: crate::proto::attach_volume_response::Outcome::LiveAttachUnsupported.into(),
             cleanup: None,
@@ -1036,8 +1040,12 @@ impl WorkerApi for WorkerApiService {
 
     async fn detach_volume(
         &self,
-        _: Request<crate::proto::DetachVolumeRequest>,
+        request: Request<crate::proto::DetachVolumeRequest>,
     ) -> Result<Response<crate::proto::DetachVolumeResponse>, Status> {
+        request
+            .get_ref()
+            .validate()
+            .map_err(|refused| Status::invalid_argument(refused.to_string()))?;
         Ok(Response::new(crate::proto::DetachVolumeResponse {
             outcome: crate::proto::detach_volume_response::Outcome::LiveAttachUnsupported.into(),
             cleanup: None,
