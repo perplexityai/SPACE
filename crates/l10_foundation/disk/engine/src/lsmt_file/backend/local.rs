@@ -1,0 +1,637 @@
+// Ported from AgentENV storage/overlaybd/src/backend/local.rs L1-14 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
+// Ported from AgentENV storage/overlaybd/src/backend/local.rs L17-17 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
+// Ported from AgentENV storage/overlaybd/src/backend/local.rs L20-197 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
+// Ported from AgentENV storage/overlaybd/src/backend/local.rs L202-209 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
+// Ported from AgentENV storage/overlaybd/src/backend/local.rs L237-291 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
+// Ported from AgentENV storage/overlaybd/src/backend/local.rs L302-397 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
+// Ported from AgentENV storage/overlaybd/src/backend/local.rs L586-642 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
+// Ported from AgentENV storage/overlaybd/src/backend/local.rs L687-847 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
+// Ported from AgentENV storage/overlaybd/src/backend/local.rs L869-871 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
+// (https://github.com/kvcache-ai/AgentENV). Copyright (c) 2026 AgentENV. MIT License:
+// see LICENSE-AgentENV.txt in this crate. Modified for SPACE by Perplexity AI.
+use crate::lsmt_file::error::{Context, FileError, Result, ensure};
+use async_trait::async_trait;
+use bytes::Bytes;
+use nix::errno::Errno;
+use std::cmp::min;
+use std::fmt;
+use std::fs::{File, OpenOptions};
+use std::os::fd::{AsFd, AsRawFd};
+use std::os::unix::fs::{FileExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use crate::lsmt_file::aligned_buffer::AlignedBuffer;
+use crate::lsmt_file::io::virtual_file::{BlockingRead, VirtualFile};
+use crate::lsmt_file::sys;
+
+const DIRECT_IO_ALIGNMENT: usize = 512;
+#[cfg(test)]
+const BUFFERED_PWRITE_FAST_PATH_MAX: usize = 4096;
+
+/// Builder for constructing a [`LocalFile`] with a fluent API.
+///
+/// # Example
+/// ```ignore
+/// let file = LocalFile::builder()
+///     .read(true)
+///     .write(true)
+///     .create(true)
+///     .open(path)?;
+/// ```
+pub struct LocalFileBuilder {
+    read: bool,
+    write: bool,
+    create: bool,
+    truncate: bool,
+    mode: u32,
+    direct_io: bool,
+}
+
+impl Default for LocalFileBuilder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LocalFileBuilder {
+    pub fn new() -> Self {
+        Self {
+            read: true,
+            write: true,
+            create: true,
+            truncate: false,
+            mode: 0o644,
+            direct_io: false,
+        }
+    }
+
+    /// Set whether reading is enabled (default: `true`).
+    pub fn read(mut self, read: bool) -> Self {
+        self.read = read;
+        self
+    }
+
+    /// Set whether writing is enabled (default: `true`).
+    pub fn write(mut self, write: bool) -> Self {
+        self.write = write;
+        self
+    }
+
+    /// Set whether the file should be created if it doesn't exist (default: `true`).
+    pub fn create(mut self, create: bool) -> Self {
+        self.create = create;
+        self
+    }
+
+    /// Set whether the file should be truncated on open (default: `false`).
+    pub fn truncate(mut self, truncate: bool) -> Self {
+        self.truncate = truncate;
+        self
+    }
+
+    /// Set the file permission mode (default: `0o644`).
+    pub fn mode(mut self, mode: u32) -> Self {
+        self.mode = mode;
+        self
+    }
+
+    /// Enable O_DIRECT for aligned I/O (default: `false`).
+    pub fn direct_io(mut self, direct_io: bool) -> Self {
+        self.direct_io = direct_io;
+        self
+    }
+
+    /// Open the file at the given path with the configured options.
+    pub fn open(self, path: impl AsRef<Path>) -> Result<LocalFile> {
+        let path = path.as_ref().to_path_buf();
+        if self.truncate && !self.write {
+            let refused = std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "truncate needs write access",
+            );
+            return Err(refused).with_context(|| format!("open {}", path.display()));
+        }
+        let mut options = OpenOptions::new();
+        options
+            .read(self.read)
+            .write(self.write)
+            .create(self.create)
+            .truncate(self.truncate)
+            .mode(self.mode);
+
+        if self.direct_io
+            && let Some(flag) = sys::direct_io_open_flag()
+        {
+            options.custom_flags(flag);
+        }
+
+        // Where direct I/O is set up after the open, the setup can fail. A file must not
+        // be emptied by an open that then returns an error, so there the open call does
+        // not truncate and the cut to length 0 comes after the setup.
+        let truncate_after_setup = truncate_after_direct_io_setup(
+            self.truncate,
+            self.direct_io,
+            sys::direct_io_open_flag().is_some(),
+        );
+        if truncate_after_setup {
+            options.truncate(false);
+        }
+
+        let file = options.open(&path)?;
+        if self.direct_io {
+            // Platforms with no open-time flag finish the job here (macOS
+            // `fcntl(F_NOCACHE)`). Propagating the failure rather than quietly
+            // handing back a cached file keeps `direct_io(true)` meaning one
+            // thing everywhere, including the alignment rules enforced in
+            // `write_at_sync`.
+            sys::enable_direct_io(&file)
+                .with_context(|| format!("enable direct io on {}", path.display()))?;
+        }
+        if truncate_after_setup {
+            file.set_len(0)
+                .with_context(|| format!("truncate {} after direct io setup", path.display()))?;
+        }
+
+        Ok(LocalFile {
+            inner: Arc::new(LocalFileInner {
+                path,
+                file,
+                direct_io: self.direct_io,
+                #[cfg(test)]
+                write_calls: std::sync::atomic::AtomicU64::new(0),
+            }),
+        })
+    }
+}
+
+/// Whether [`LocalFileBuilder::open`] cuts the file to length 0 after the setup of direct
+/// I/O, and not in the open call.
+///
+/// It does so only where the caller asks for `truncate` and for `direct_io` and the
+/// platform has no open flag for direct I/O. In every other case the open call truncates.
+pub(crate) fn truncate_after_direct_io_setup(
+    truncate: bool,
+    direct_io: bool,
+    has_direct_io_open_flag: bool,
+) -> bool {
+    truncate && direct_io && !has_direct_io_open_flag
+}
+
+/// Shared state of a [`LocalFile`], held behind an `Arc`.
+///
+/// Split out from `LocalFile` so that the `'static` closures handed to
+/// [`tokio::task::spawn_blocking`] can own a cheap `Arc` clone. A closure that
+/// borrowed `&self` instead would not outlive the async method's frame, which
+/// `spawn_blocking`'s `'static` bound rejects.
+struct LocalFileInner {
+    path: PathBuf,
+    file: File,
+    direct_io: bool,
+    /// Test-only probe counting synchronous positional-write submissions (the
+    /// buffered small-write fast path plus explicit sync-pwrite calls).
+    #[cfg(test)]
+    write_calls: std::sync::atomic::AtomicU64,
+}
+
+pub struct LocalFile {
+    inner: Arc<LocalFileInner>,
+}
+
+impl fmt::Debug for LocalFile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LocalFile")
+            .field("path", &self.inner.path)
+            .finish_non_exhaustive()
+    }
+}
+
+impl LocalFile {
+    /// Create a [`LocalFileBuilder`].
+    ///
+    /// The builder defaults to read+write+create, mode 0o644, no truncate, no
+    /// direct I/O – the same defaults the old `LocalFileOpenOptions::default()`
+    /// had.
+    pub fn builder() -> LocalFileBuilder {
+        LocalFileBuilder::new()
+    }
+
+    /// Convenience: create-and-truncate (equivalent to the old `LocalFile::new`).
+    pub fn new(path: impl AsRef<Path>) -> Result<Self> {
+        Self::builder().truncate(true).open(path)
+    }
+
+    /// Convenience: open read-only (equivalent to the old `LocalFile::open_ro`).
+    pub fn open_ro(path: impl AsRef<Path>) -> Result<Self> {
+        Self::builder().write(false).create(false).open(path)
+    }
+
+    /// Convenience: open read-write with optional create (equivalent to the old
+    /// `LocalFile::open_rw`).
+    pub fn open_rw(path: impl AsRef<Path>, create: bool) -> Result<Self> {
+        Self::builder().create(create).open(path)
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.inner.path
+    }
+
+    /// Test-only probe: number of synchronous positional-write submissions issued
+    /// through the buffered small-write fast path and
+    /// [`Self::write_at_sync_pwrite`].
+    #[cfg(test)]
+    pub fn write_calls(&self) -> u64 {
+        self.inner.write_calls()
+    }
+
+    /// Run one blocking file operation on the Tokio blocking pool.
+    ///
+    /// The closure receives an owned `Arc<LocalFileInner>` clone rather than a
+    /// borrow of `self`, which is what lets it satisfy `spawn_blocking`'s
+    /// `'static` bound.
+    ///
+    /// On the ublk queue threads (`current_thread` runtime driving a
+    /// `LocalSet`) awaiting the join handle parks the runtime, which runs the
+    /// `on_thread_park` io_uring submit and lets the other queue tasks make
+    /// progress — the whole point of not running these syscalls inline.
+    async fn offload<F, T>(&self, op: &'static str, f: F) -> Result<T>
+    where
+        F: FnOnce(&LocalFileInner) -> Result<T> + Send + 'static,
+        T: Send + 'static,
+    {
+        let inner = self.inner.clone();
+        tokio::task::spawn_blocking(move || f(&inner))
+            .await
+            .map_err(|e| FileError::msg(format!("LocalFile {op} join blocking task failed: {e:?}")))
+            .flatten()
+    }
+}
+
+impl LocalFileInner {
+    /// Test-only probe, see [`LocalFile::write_calls`].
+    #[cfg(test)]
+    fn write_calls(&self) -> u64 {
+        self.write_calls.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn to_off_t(offset: u64) -> Result<libc::off_t> {
+        libc::off_t::try_from(offset).context(format!("offset {offset} does not fit in off_t"))
+    }
+
+    /// Read as most `buf.len()` bytes into `buf`.
+    ///
+    /// Return the number of read bytes.
+    fn read_into_at(file: &File, offset: u64, buf: &mut [u8]) -> Result<usize> {
+        let mut read = 0;
+        while read < buf.len() {
+            let read_offset = offset
+                .checked_add(read as u64)
+                .context("read_up_to_at offset overflow")?;
+            let (_, rest) = buf.split_at_mut(read);
+            match file.read_at(rest, read_offset) {
+                Ok(0) => break,
+                Ok(n) => read += n,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {
+                    continue;
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(read)
+    }
+
+    fn align_down(value: u64, alignment: u64) -> u64 {
+        debug_assert!(alignment.is_power_of_two());
+        value & !(alignment - 1)
+    }
+
+    fn align_up(value: u64, alignment: u64) -> u64 {
+        debug_assert!(alignment.is_power_of_two());
+        value.saturating_add(alignment - 1) & !(alignment - 1)
+    }
+
+    /// Read at most `len` bytes (as much as possible) started at `offset`.
+    ///
+    /// Note the returned Bytes might be shorter than `len`.
+    fn read_buffered_at(&self, offset: u64, len: usize) -> Result<Bytes> {
+        let mut buf = vec![0u8; len];
+        let n = Self::read_into_at(&self.file, offset, &mut buf)?;
+        buf.truncate(n);
+        Ok(Bytes::from(buf))
+    }
+
+    fn read_direct_at(&self, offset: u64, len: usize) -> Result<Bytes> {
+        let size = self.file.metadata()?.len();
+        if offset >= size {
+            return Ok(Bytes::new());
+        }
+
+        let expected = min((size - offset) as usize, len);
+        let alignment = DIRECT_IO_ALIGNMENT as u64;
+        let aligned_offset = Self::align_down(offset, alignment);
+        let head =
+            usize::try_from(offset - aligned_offset).context("read offset delta overflow")?;
+        let aligned_end = Self::align_up(offset + expected as u64, alignment);
+        let aligned_len = usize::try_from(aligned_end.saturating_sub(aligned_offset))
+            .context("aligned read length overflow")?;
+        let mut buffer = AlignedBuffer::new(aligned_len, DIRECT_IO_ALIGNMENT)?;
+        let got = Self::read_into_at(&self.file, aligned_offset, buffer.as_mut())?;
+        if got <= head {
+            return Ok(Bytes::new());
+        }
+        let tail = (head + expected).min(got);
+        let buffer = buffer.into_sub_range(head..tail)?;
+        Ok(Bytes::from_owner(buffer))
+    }
+
+    fn read_at_sync(&self, offset: u64, len: usize) -> Result<Bytes> {
+        if len == 0 {
+            return Ok(Bytes::new());
+        }
+        if self.direct_io {
+            return self.read_direct_at(offset, len);
+        }
+        self.read_buffered_at(offset, len)
+    }
+
+    fn read_at_into_sync(&self, offset: u64, dst: &mut [u8]) -> Result<usize> {
+        if dst.is_empty() {
+            return Ok(0);
+        }
+        if self.direct_io {
+            let data = self.read_direct_at(offset, dst.len())?;
+            let n = data.len();
+            let (dst, _) = dst.split_at_mut(n);
+            dst.copy_from_slice(&data);
+            return Ok(n);
+        }
+        Self::read_into_at(&self.file, offset, dst)
+    }
+
+    fn write_at_sync(&self, offset: u64, buf: &[u8]) -> Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if self.direct_io {
+            ensure!(
+                offset.is_multiple_of(DIRECT_IO_ALIGNMENT as u64),
+                "write_at_sync: offset {offset} is not aligned to {DIRECT_IO_ALIGNMENT}"
+            );
+            ensure!(
+                buf.len().is_multiple_of(DIRECT_IO_ALIGNMENT),
+                "write_at_sync: buf len {} is not aligned to {DIRECT_IO_ALIGNMENT}",
+                buf.len()
+            );
+        }
+        #[cfg(test)]
+        self.write_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if self.direct_io && !(buf.as_ptr() as usize).is_multiple_of(DIRECT_IO_ALIGNMENT) {
+            let mut aligned = AlignedBuffer::new(buf.len(), DIRECT_IO_ALIGNMENT)?;
+            aligned.as_mut().copy_from_slice(buf);
+            self.file.write_all_at(aligned.as_ref(), offset)?;
+            return Ok(buf.len());
+        }
+        self.file.write_all_at(buf, offset)?;
+        Ok(buf.len())
+    }
+}
+
+impl BlockingRead for LocalFile {
+    /// Synchronous positional read into `dst` for callers already executing on
+    /// a dedicated blocking pool thread.
+    fn read_at_into_sync(&self, offset: u64, dst: &mut [u8]) -> Result<usize> {
+        self.inner.read_at_into_sync(offset, dst)
+    }
+}
+
+#[async_trait]
+impl VirtualFile for LocalFile {
+    async fn read_at(&self, offset: u64, len: usize) -> Result<Bytes> {
+        if len == 0 {
+            return Ok(Bytes::new());
+        }
+        self.offload("read_at", move |inner| inner.read_at_sync(offset, len))
+            .await
+    }
+
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
+
+    fn into_blocking_read(self: Arc<Self>) -> Option<Arc<dyn BlockingRead>> {
+        Some(self)
+    }
+
+    /// TODO: this blocks the calling thread for the duration of the `pread`.
+    /// It cannot be offloaded with [`tokio::task::spawn_blocking`] because the
+    /// closure would have to capture `dst: &mut [u8]`, which does not satisfy
+    /// `spawn_blocking`'s `'static` bound; and because a `spawn_blocking` task
+    /// cannot be cancelled,
+    /// a raw-pointer workaround would let the blocking write outlive a dropped
+    /// future and scribble over freed memory. Making this properly async needs
+    /// either an ownership-passing variant of the trait method (hand the buffer
+    /// in and get it back, like `tokio-uring` does) or `block_in_place` gated
+    /// on the runtime flavor.
+    async fn read_at_into(&self, offset: u64, dst: &mut [u8]) -> Result<usize> {
+        self.inner.read_at_into_sync(offset, dst)
+    }
+
+    /// TODO: blocks the calling thread — see [`Self::read_at_into`] for why the
+    /// borrowed `buf` keeps this off `spawn_blocking`. Callers that already own
+    /// their payload should prefer [`Self::write_bytes_at`], which does offload.
+    async fn write_at(&self, offset: u64, buf: &[u8]) -> Result<usize> {
+        self.inner.write_at_sync(offset, buf)
+    }
+
+    async fn write_bytes_at(&self, offset: u64, data: Bytes) -> Result<usize> {
+        if data.is_empty() {
+            return Ok(0);
+        }
+        self.offload("write_bytes_at", move |inner| {
+            inner.write_at_sync(offset, &data)
+        })
+        .await
+    }
+
+    /// Deliberately inline: this is a bare `fstat`, served from the cached
+    /// inode with no I/O, and callers hit it often enough (LSMT stack open,
+    /// cache-store size refresh) that a `spawn_blocking` round trip would cost
+    /// more than the syscall it offloads.
+    async fn size(&self) -> Result<u64> {
+        Ok(self.inner.file.metadata()?.len())
+    }
+
+    /// Offloaded: `ftruncate` is cheap when growing a sparse file, but a shrink
+    /// has to invalidate page cache and free extents while holding the inode
+    /// lock exclusively, so it can queue behind in-flight writeback or a
+    /// journal commit. It is never on the per-I/O path here (only LSMT
+    /// create/resize), so the offload is free.
+    ///
+    /// Dropping the future after it was polled does not cancel the pool task, which may
+    /// still cut or extend the file later.
+    async fn truncate(&self, size: u64) -> Result<()> {
+        self.offload("truncate", move |inner| {
+            inner.file.set_len(size)?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Offloaded: `fsync` has unbounded latency — it waits for writeback of
+    /// every dirty page plus a device flush.
+    async fn sync(&self) -> Result<()> {
+        self.offload("sync", |inner| {
+            inner.file.sync_all()?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Offloaded: `lseek` searches the extents of the file. It needs a Tokio runtime, as
+    /// every call on the blocking pool does.
+    async fn seek_data(&self, offset: u64) -> Result<Option<u64>> {
+        let off = LocalFileInner::to_off_t(offset)?;
+        self.offload("seek_data", move |inner| {
+            let fd = inner.file.as_raw_fd();
+            // SAFETY: `fd` is the descriptor of the file that `inner` keeps open, and
+            // `lseek` only reads its scalar arguments.
+            let result = unsafe { libc::lseek(fd, off, libc::SEEK_DATA) };
+            if result < 0 {
+                let err = Errno::last();
+                if err == Errno::ENXIO {
+                    return Ok(None);
+                }
+                return Err(err.into());
+            }
+            let val = u64::try_from(result)
+                .context(format!("seek_data returned negative offset {result}"))?;
+            Ok(Some(val))
+        })
+        .await
+    }
+
+    /// Offloaded, and needs a Tokio runtime, as [`Self::seek_data`].
+    async fn seek_hole(&self, offset: u64) -> Result<Option<u64>> {
+        let off = LocalFileInner::to_off_t(offset)?;
+        self.offload("seek_hole", move |inner| {
+            let fd = inner.file.as_raw_fd();
+            // SAFETY: `fd` is the descriptor of the file that `inner` keeps open, and
+            // `lseek` only reads its scalar arguments.
+            let result = unsafe { libc::lseek(fd, off, libc::SEEK_HOLE) };
+            if result < 0 {
+                let err = Errno::last();
+                if err == Errno::ENXIO {
+                    return Ok(None);
+                }
+                return Err(err.into());
+            }
+            let val = u64::try_from(result)
+                .context(format!("seek_hole returned negative offset {result}"))?;
+            Ok(Some(val))
+        })
+        .await
+    }
+
+    /// Offloaded: releasing space is real filesystem work — on Linux, freeing
+    /// extents plus a journal commit — not a hint, and it sits on a
+    /// guest-triggerable path: a guest `fstrim` reaches here in a loop from
+    /// `LSMTFile::discard_range`. Inline it would stall every in-flight I/O on
+    /// the ublk queue thread.
+    ///
+    /// The yield point this adds only widens an existing window:
+    /// `discard_range` takes the index write lock *after* this call returns, so
+    /// a concurrent read can already resolve through the pre-discard mapping.
+    /// What it finds there is unspecified — Linux's punch zeroes the range,
+    /// macOS's `F_PUNCHHOLE` does not — but a read racing an in-flight discard
+    /// has no defined result either way.
+    async fn discard(&self, offset: u64, len: u64) -> Result<()> {
+        if len == 0 {
+            return Ok(());
+        }
+        // A hint about space only: it makes no promise that the range reads back
+        // as zeros, and a range too small to cover a block releases nothing and
+        // still succeeds. Real syscall failures are still propagated, unlike the
+        // eviction hints below.
+        self.offload("discard", move |inner| {
+            sys::release_space_hint(inner.file.as_fd(), offset, len)
+                .with_context(|| format!("discard {len} bytes at offset {offset}"))
+        })
+        .await
+    }
+
+    async fn preallocate(&self, offset: u64, len: u64) -> Result<bool> {
+        if len == 0 {
+            return Ok(true);
+        }
+        self.offload(
+            "preallocate",
+            move |inner| match sys::preallocate_extending(inner.file.as_fd(), offset, len) {
+                Ok(()) => Ok(true),
+                Err(err) if err.is_unsupported() => Ok(false),
+                Err(err) => {
+                    Err(err).with_context(|| format!("preallocate {len} bytes at offset {offset}"))
+                }
+            },
+        )
+        .await
+    }
+
+    async fn start_writeback(&self, offset: u64, len: u64) -> Result<bool> {
+        if len == 0 {
+            return Ok(true);
+        }
+        if self.inner.direct_io {
+            return Ok(false);
+        }
+        self.offload("start_writeback", move |inner| {
+            match sys::start_writeback(inner.file.as_fd(), offset, len) {
+                Ok(()) => Ok(true),
+                Err(err) if err.is_unsupported() => Ok(false),
+                Err(err) => Err(err)
+                    .with_context(|| format!("start_writeback {len} bytes at offset {offset}")),
+            }
+        })
+        .await
+    }
+
+    /// Offloaded: dropping page-cache residency is advisory, but servicing it
+    /// still walks the cache over the range and can queue behind writeback of
+    /// any dirty page it finds. No caller is on a hot path — the only in-tree
+    /// ones are the ZFile checksum/decompress retry branches — so the offload
+    /// costs nothing. Awaiting it keeps the ordering those retries rely on: the
+    /// eviction completes before the range is re-read.
+    async fn evict_range(&self, offset: u64, len: u64) -> Result<()> {
+        self.offload("evict_range", move |inner| {
+            match sys::evict_page_cache(inner.file.as_fd(), offset, len) {
+                // Advisory, so an unsupported platform is not a failure: dropping
+                // cache residency never changes what a read returns. It has to be
+                // swallowed rather than propagated because `zfile` calls
+                // `evict_range`/`evict_all` with `?` while writing, so turning "this
+                // platform has no posix_fadvise" into an error would break ZFile
+                // writes on macOS outright. Real errno failures still propagate.
+                Err(err) if err.is_unsupported() => Ok(()),
+                other => other.map_err(Into::into),
+            }
+        })
+        .await
+    }
+
+    /// Offloaded for the same reason as [`Self::evict_range`], and more so:
+    /// `len == 0` means "to end of file", so this walks the page cache of an
+    /// entire layer file.
+    async fn evict_all(&self) -> Result<()> {
+        // A zero length means "through end of file". Unsupported is swallowed for
+        // the same reason as in `evict_range`.
+        self.offload("evict_all", |inner| {
+            match sys::evict_page_cache(inner.file.as_fd(), 0, 0) {
+                Err(err) if err.is_unsupported() => Ok(()),
+                other => other.map_err(Into::into),
+            }
+        })
+        .await
+    }
+}
+
+#[cfg(test)]
+mod tests;
