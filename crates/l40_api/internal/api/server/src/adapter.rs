@@ -861,10 +861,20 @@ impl ClusterApi for ClusterApiService {
                         return None;
                     }
                 };
+                let expected_policy_ref =
+                    super::guarded_policy_writes::expected_template_policy_ref(
+                        &template,
+                        &row.network_policy_json,
+                        row.network_policy_generation,
+                        self.guarded_cluster_policy_writes,
+                    )
+                    .map(|reference| reference.to_string())
+                    .unwrap_or_default();
                 Some(TemplateNetworkPolicyState {
                     template,
                     policy: Some(common_network_policy_to_proto(&row.network_policy_json)),
                     generation: db_generation_to_proto(row.network_policy_generation),
+                    expected_policy_ref,
                 })
             })
             .collect();

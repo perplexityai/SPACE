@@ -54,7 +54,7 @@ pplx-space-service-lifecycle = { workspace = true }
 pplx-space-service-mutex = { workspace = true }
 pplx-space-execution-catalog = { workspace = true }
 pplx-space-execution-common = { workspace = true }
-pplx-space-net-common = { workspace = true }
+pplx-space-net-common = { workspace = true, features = ["serde"] }
 pplx-space-grpc-metrics = { workspace = true }
 pplx-space-metrics-emit = { workspace = true }
 pplx-space-reconcile-metrics = { workspace = true }
