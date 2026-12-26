@@ -12,12 +12,14 @@ workspace = true
 
 [dependencies]
 prost = { workspace = true }
+thiserror = { workspace = true }
 tonic = { workspace = true }
 tonic-prost = { workspace = true }
 
 # internal
 pplx-space-sandbox-model = { workspace = true }
 pplx-space-execution-common = { workspace = true }
+pplx-space-guest-process = { workspace = true }
 pplx-space-snapshot-model = { workspace = true }
 
 [build-dependencies]

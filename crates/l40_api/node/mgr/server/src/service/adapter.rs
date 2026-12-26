@@ -400,6 +400,34 @@ impl NodeManager for NodeManagerService {
         NodeManagerService::restore_instance_snapshot(self, request).await
     }
 
+    async fn point_volume(
+        &self,
+        request: Request<crate::proto::PointVolumeRequest>,
+    ) -> Result<Response<crate::proto::PointVolumeResponse>, Status> {
+        NodeManagerService::point_volume(self, request).await
+    }
+
+    async fn restore_volume_point(
+        &self,
+        request: Request<crate::proto::RestoreVolumePointRequest>,
+    ) -> Result<Response<crate::proto::RestoreVolumePointResponse>, Status> {
+        NodeManagerService::restore_volume_point(self, request).await
+    }
+
+    async fn drop_volume_points(
+        &self,
+        request: Request<crate::proto::DropVolumePointsRequest>,
+    ) -> Result<Response<crate::proto::DropVolumePointsResponse>, Status> {
+        NodeManagerService::drop_volume_points(self, request).await
+    }
+
+    async fn list_sandbox_volumes(
+        &self,
+        request: Request<crate::proto::ListSandboxVolumesRequest>,
+    ) -> Result<Response<crate::proto::ListSandboxVolumesResponse>, Status> {
+        NodeManagerService::list_sandbox_volumes(self, request).await
+    }
+
     async fn commit_attempt_disk(
         &self,
         request: Request<crate::proto::CommitAttemptDiskRequest>,

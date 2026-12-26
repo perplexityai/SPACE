@@ -27,6 +27,7 @@ pub mod proto {
 
 pub mod capture_receipt;
 pub mod execution_fence;
+pub mod volume_point;
 pub mod volume_stamp;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

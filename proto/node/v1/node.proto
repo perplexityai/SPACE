@@ -150,6 +150,17 @@ service NodeManager {
   // snapshot, leaving every other snapshot in place. The runtime must be
   // stopped. Only `d-operation-` snapshots are accepted.
   rpc RestoreInstanceSnapshot(RestoreInstanceSnapshotRequest) returns (RestoreInstanceSnapshotResponse);
+  // Take a point of one volume of a sandbox: the state of its disk, kept under
+  // (sandbox_id, checkpoint_name). The VM must be paused.
+  rpc PointVolume(PointVolumeRequest) returns (PointVolumeResponse);
+  // Put a volume's disk back to the point under (sandbox_id,
+  // checkpoint_name). The runtime must be stopped.
+  rpc RestoreVolumePoint(RestoreVolumePointRequest) returns (RestoreVolumePointResponse);
+  // Drop the points of one volume under some checkpoint names. A volume takes
+  // this call whether it is mounted, not mounted or gone.
+  rpc DropVolumePoints(DropVolumePointsRequest) returns (DropVolumePointsResponse);
+  // The volumes that the node's records say a sandbox holds. It only reads.
+  rpc ListSandboxVolumes(ListSandboxVolumesRequest) returns (ListSandboxVolumesResponse);
   // Make an attempt's disk clone (see LaunchDiskSource) the sandbox's
   // instance/ by atomically exchanging the two subvolumes. Unlike
   // RestoreInstanceSnapshot it runs while the VM runs, and requires the VM's
@@ -1451,6 +1462,178 @@ message RollbackBtrfsSnapshotRequest {
 }
 message RollbackBtrfsSnapshotResponse {
   repeated string pruned_snapshots = 1;  // snapshots newer than target that were deleted
+}
+
+// ─── Volume point messages ─────────────────────────────────────────────
+
+// What the node can prove about the points and the disk of the request's
+// volume. A field that is false, and a message that is absent, prove nothing.
+message VolumePointEvidence {
+  // No point is left under the request's (sandbox_id, checkpoint_name).
+  bool no_point = 1;
+  // The disk holds the bytes it held before the call.
+  bool disk_not_replaced = 2;
+}
+
+message PointVolumeRequest {
+  string sandbox_id = 1;
+  // The bare UUID of the volume, not its public ID, in lower case with hyphens.
+  string volume_id = 2;
+  string checkpoint_name = 3;
+  // attach_operation_id and attach_counter name the attach that holds the
+  // volume, as ListSandboxVolumes gave them. The node compares them with its
+  // record and writes nothing to it: the call opens no operation of its own.
+  string attach_operation_id = 4;
+  uint64 attach_counter = 5;
+  ExecutionFence execution_fence = 6;
+}
+
+// A take under a key that has a point, while its checkpoint is not yet made,
+// replaces the point: the old one is dropped and a new one is taken.
+message PointVolumeResponse {
+  enum Outcome {
+    OUTCOME_UNSPECIFIED = 0;
+    // One durable point is under the key, with save_counter as its number.
+    OUTCOME_POINT_TAKEN = 1;
+    // A step ran and failed. With evidence.no_point, no point is left under
+    // the key.
+    OUTCOME_POINT_FAILED = 2;
+    // The outcome could not be learned: a point may or may not have been taken.
+    OUTCOME_POINT_OUTCOME_UNKNOWN = 3;
+    // The outcomes below refuse the request before any step is taken.
+    //
+    // This node, or this volume's kind, takes no points; nothing changed.
+    OUTCOME_POINTS_UNSUPPORTED = 4;
+    // The node's record does not hold this attach at this counter for this
+    // sandbox with the disk in the slot, or the node holds no such volume.
+    OUTCOME_FENCE_MISMATCH = 5;
+    // execution_fence does not name the sandbox's execution.
+    OUTCOME_EXECUTION_SUPERSEDED = 6;
+    OUTCOME_SANDBOX_NOT_PAUSED = 7;
+    // The checkpoint of this name is already on the node, so its point is not
+    // replaced. Nothing changed.
+    OUTCOME_CHECKPOINT_EXISTS = 8;
+  }
+  Outcome outcome = 1;
+  // The disk's save number, the number that tells whether saved memory fits
+  // the disk, as the last take read it before it raised it. Only with
+  // OUTCOME_POINT_TAKEN. 0 is a real number.
+  optional uint64 save_counter = 2;
+  VolumePointEvidence evidence = 3;
+}
+
+message RestoreVolumePointRequest {
+  string sandbox_id = 1;
+  // The bare UUID of the volume, not its public ID, in lower case with hyphens.
+  string volume_id = 2;
+  string checkpoint_name = 3;
+  // As in PointVolumeRequest.
+  string attach_operation_id = 4;
+  uint64 attach_counter = 5;
+  ExecutionFence execution_fence = 6;
+}
+
+message RestoreVolumePointResponse {
+  enum Outcome {
+    OUTCOME_UNSPECIFIED = 0;
+    // At the answer the disk held the point's bytes, durable, under
+    // save_counter.
+    OUTCOME_POINT_RESTORED = 1;
+    // With evidence.disk_not_replaced, the disk holds the bytes from before
+    // the call; its number may be higher.
+    OUTCOME_RESTORE_FAILED = 2;
+    // The outcome could not be learned.
+    OUTCOME_RESTORE_OUTCOME_UNKNOWN = 3;
+    // The outcomes below refuse the request before any step is taken.
+    //
+    // This node, or this volume's kind, takes no points; nothing changed.
+    OUTCOME_POINTS_UNSUPPORTED = 4;
+    OUTCOME_FENCE_MISMATCH = 5;
+    OUTCOME_EXECUTION_SUPERSEDED = 6;
+    OUTCOME_SANDBOX_NOT_STOPPED = 7;
+    // There is no point under the key. Nothing changed and no number was
+    // raised.
+    OUTCOME_POINT_NOT_FOUND = 8;
+  }
+  Outcome outcome = 1;
+  // The disk's save number after the put back. A put back raises the number
+  // and never sets it back: the same request again puts back again and answers
+  // a higher number.
+  optional uint64 save_counter = 2;
+  VolumePointEvidence evidence = 3;
+}
+
+message DropVolumePointsRequest {
+  string sandbox_id = 1;
+  // The bare UUID of the volume, not its public ID, in lower case with hyphens.
+  string volume_id = 2;
+  // 1 to 64 names, none twice.
+  repeated string checkpoint_names = 3;
+}
+
+message DropVolumePointsResponse {
+  enum Outcome {
+    OUTCOME_UNSPECIFIED = 0;
+    // At the answer no point under any of the keys was on the node. A drop of
+    // a point that is not there succeeds.
+    OUTCOME_POINTS_DROPPED = 1;
+    // Some of the points may be gone.
+    OUTCOME_DROP_FAILED = 2;
+    // The outcome could not be learned.
+    OUTCOME_DROP_OUTCOME_UNKNOWN = 3;
+    // This node, or this volume's kind, takes no points; nothing changed.
+    OUTCOME_POINTS_UNSUPPORTED = 4;
+  }
+  Outcome outcome = 1;
+}
+
+message ListSandboxVolumesRequest {
+  string sandbox_id = 1;
+}
+
+message ListSandboxVolumesResponse {
+  enum Outcome {
+    OUTCOME_UNSPECIFIED = 0;
+    // volumes is the whole answer, and an empty list is a true one. Only this
+    // outcome may be read as a list.
+    OUTCOME_LISTED = 1;
+    OUTCOME_LIST_UNREADABLE = 2;
+    // This node has no list. It is not an empty list and proves nothing about
+    // the sandbox's volumes.
+    OUTCOME_LIST_UNSUPPORTED = 3;
+  }
+  Outcome outcome = 1;
+  repeated SandboxVolume volumes = 2;
+}
+
+// One volume that the node's records say a sandbox holds.
+message SandboxVolume {
+  // The bare UUID of the volume, not its public ID, in lower case with hyphens.
+  string volume_id = 1;
+  // The drive slot that holds the disk, counted from 0.
+  uint32 slot = 2;
+  // The operation_id of the attach that holds the volume. Never empty in a
+  // listed answer.
+  string attach_operation_id = 3;
+  // The number of that attach.
+  uint64 attach_counter = 4;
+  string filesystem_uuid = 5;
+  // Absolute guest path of the mount: it starts with a slash and has no empty
+  // part and no . or .. part, and it is not the root. A listed answer with any
+  // other path is no list.
+  string path = 6;
+  // The node has seen the disk in its slot. False proves nothing.
+  bool disk_in_slot = 7;
+  // The disk's save number. Absent when the volume has no number or it was not
+  // read; absent proves nothing.
+  optional uint64 save_counter = 8;
+  // The checkpoint names of this sandbox that have a point of this volume, in
+  // byte order, no name twice. When the sandbox has more than 256 points of the
+  // volume, these are the first 256 in byte order, and point_names_complete is
+  // false.
+  repeated string point_names = 9;
+  // True proves that point_names are all of them. False proves nothing.
+  bool point_names_complete = 10;
 }
 
 message GetDiskUsageRequest {
