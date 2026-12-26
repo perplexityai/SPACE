@@ -431,7 +431,7 @@ async fn a_close_waits_for_the_entry_that_is_removed_and_nothing_is_removed_afte
         let supervisor = supervisor.clone();
         tokio::spawn(async move { supervisor.close().await })
     };
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    until(|| supervisor.inner.usable().is_err()).await;
     assert!(!closing.is_finished());
     release.send(()).unwrap();
     closing.await.unwrap().unwrap();

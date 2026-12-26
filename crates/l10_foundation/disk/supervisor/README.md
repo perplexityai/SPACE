@@ -134,6 +134,9 @@ limit means no limit.
   it failed as not ours. The ID is then held until the next `open`.
 - A start that fails and cannot kill its program or end its device leaves the
   record not at rest, and no later serve of the volume takes its place.
+- A supervisor and a program that both end after the program came to rest and
+  before the record has the mark leave the record not at rest, and no later
+  serve of the volume takes its place.
 - A thread of a sync or of a close that never returns stays until the process
   ends.
 - No real disk failed. A test makes a failed directory sync at the

@@ -108,8 +108,10 @@ impl Supervisor {
         }
         // The record refuses a write file that is not its own.
         let mark = move |dir: &RecordDir| dir.rest(&record.identity(), write);
-        inner.change(&writing, volume, false, mark).await?;
+        // The program rests, so the endpoint goes before the record moves: a
+        // write that fails can have left the mark in place.
         inner.note(volume, serve, VolumeState::Stopping);
+        inner.change(&writing, volume, false, mark).await?;
         inner.at(Step::RestRecorded).await;
         Ok(Rested::AtRest)
     }

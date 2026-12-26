@@ -418,6 +418,26 @@ impl RecordDir {
         if let Some(record) = self.load()? {
             identity.check(&record)?;
         }
+        self.unlink()
+    }
+
+    /// [`RecordDir::remove`] for a record that names no layer without a key.
+    /// Such a layer's file can be the only copy and the record the only
+    /// pointer to it, so then nothing is removed and the answer is `false`.
+    /// The look and the removal are under one hold of the record's lock.
+    pub fn remove_stored(&self, identity: &Identity<'_>) -> Result<bool, RecordError> {
+        let _lock = self.lock()?;
+        if let Some(record) = self.load()? {
+            identity.check(&record)?;
+            if record.layers.iter().any(|layer| layer.key.is_none()) {
+                return Ok(false);
+            }
+        }
+        self.unlink().map(|()| true)
+    }
+
+    /// The removal of the two files. The caller holds the record's lock.
+    fn unlink(&self) -> Result<(), RecordError> {
         // Refuses what is not a file at the pending name before anything
         // is removed.
         self.open_own(PENDING_FILE, OFlag::O_RDONLY)?;

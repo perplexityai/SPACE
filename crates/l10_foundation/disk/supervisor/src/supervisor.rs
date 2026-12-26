@@ -332,6 +332,12 @@ fn same_serve(record: &Record, spec: &VolumeSpec) -> Result<(), Why> {
     if same { Ok(()) } else { Err(Why::OtherSpec) }
 }
 
+/// Why a forget that keeps the volume keeps `record` too.
+fn kept_for(record: &Record) -> Option<Why> {
+    let unstored = record.layers.iter().any(|layer| layer.key.is_none());
+    unstored.then_some(Why::LayerNotStored)
+}
+
 /// Whether the program that answers is the one of the record.
 fn ours(device_id: u32, owner_tag: u64, health: &Health) -> Result<(), StartFailure> {
     if (health.device_id, health.owner_tag) == (device_id, owner_tag) {
@@ -433,7 +439,15 @@ impl Inner {
             last: error.to_string(),
         })?;
         ours(device_id, owner_tag, &health)?;
-        Ok(hold)
+        // It can have stopped serving while the device was opened.
+        match health.phase {
+            MgrPhase::Serving => Ok(hold),
+            MgrPhase::Starting => Err(StartFailure::NoAnswer {
+                last: "the program starts".to_owned(),
+            }),
+            MgrPhase::Stopping => Err(StartFailure::MgrStopping),
+            MgrPhase::Failed(reason) => Err(StartFailure::MgrFailed(reason)),
+        }
     }
 
     /// Writes a failed flush that is not in the record yet, before a verb
@@ -1148,6 +1162,18 @@ impl Supervisor {
     /// the volume goes on with them. A verb runs to its end also when its
     /// caller goes away, as long as the runtime lives.
     pub async fn close(&self) -> Result<(), CloseError> {
+        // A task of its own: a caller that goes away leaves no half close.
+        let done = tokio::spawn(self.clone().close_now()).await;
+        // A close that did not end cannot say that the writes ended.
+        done.unwrap_or_else(|_| {
+            Err(CloseError {
+                unrecorded: Vec::new(),
+                writes_ended: false,
+            })
+        })
+    }
+
+    async fn close_now(self) -> Result<(), CloseError> {
         let inner = &self.inner;
         let deadline = after(inner.config.close_limit);
         let writes = inner.record_failures();
@@ -1498,9 +1524,10 @@ impl Supervisor {
             let why = Why::NotStopped;
             return Err(Error::Refused { volume, phase, why });
         }
-        let unstored = record.layers.iter().any(|layer| layer.key.is_none());
-        if unstored && mode == ForgetMode::VolumeKept {
-            let (phase, why) = (record.phase, Why::LayerNotStored);
+        if mode == ForgetMode::VolumeKept
+            && let Some(why) = kept_for(&record)
+        {
+            let phase = record.phase;
             return Err(Error::Refused { volume, phase, why });
         }
         inner.gone(volume).await?;
@@ -1535,9 +1562,33 @@ impl Supervisor {
         if device == DeviceEnd::NotOurs {
             inner.foreign().insert(record.device_id);
         }
+        // Read again: a seal can have added a layer with no key while the
+        // device was ended.
+        if mode == ForgetMode::VolumeKept
+            && let Some(why) = inner.read(volume).await?.as_ref().and_then(kept_for)
+        {
+            let phase = record.phase;
+            return Err(Error::Refused { volume, phase, why });
+        }
         let writing = inner.writing().await?;
-        let remove = move |dir: &RecordDir| dir.remove(&record.identity());
+        // A seal by another owner can still come in here, so the removal
+        // looks once more, under the record's lock.
+        let phase = record.phase;
+        let left = Arc::new(AtomicBool::default());
+        let found = Arc::clone(&left);
+        let remove = move |dir: &RecordDir| match mode {
+            ForgetMode::VolumeKept => {
+                let removed = dir.remove_stored(&record.identity())?;
+                found.store(!removed, SeqCst);
+                Ok(())
+            }
+            ForgetMode::VolumeDeleted => dir.remove(&record.identity()),
+        };
         match inner.change(&writing, volume, false, remove).await {
+            Ok(()) if left.load(SeqCst) => {
+                let why = Why::LayerNotStored;
+                Err(Error::Refused { volume, phase, why })
+            }
             Ok(()) => {
                 inner.at(Step::ForgetRemoved).await;
                 inner.remove_entry(volume);

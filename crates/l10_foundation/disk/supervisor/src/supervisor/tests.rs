@@ -9,7 +9,8 @@ use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::time::Duration;
 
 use pplx_space_disk_record::{
-    FailReason, LOCK_FILE, Layer, LocalFile, Phase, RECORD_FILE, Record, RecordDir, RecordError,
+    FailReason, LOCK_FILE, Layer, LocalFile, NewWrite, Phase, RECORD_FILE, Record, RecordDir,
+    RecordError, SealedLayer,
 };
 use tokio::sync::Notify;
 use tokio::time::Instant;
@@ -19,6 +20,8 @@ use super::{
     DeviceEnd, Found, OpenReport, RootSync, Step as Cut, StopMode, Stopped, Supervisor, VolumeSpec,
 };
 use crate::ForgetMode::VolumeKept;
+use crate::Rested;
+use crate::control::RestAnswer;
 use crate::control::{BlockNumber, MgrPhase};
 use crate::stand_in::{ABSENT, BOOT, How, Rig, Step, Syncs, device, lock, says};
 use crate::{Config, Error, Host as _, MgrSpec, StartFailure, Unreadable, VolumeInfo};
@@ -1296,8 +1299,9 @@ async fn a_record_that_cannot_be_read_after_its_failed_removal_holds_its_device_
     supervisor.serve(one.clone()).await.unwrap();
     supervisor.stop(one.id, StopMode::Forced).await.unwrap();
     fail_next_change(&supervisor);
-    // The forget reads first; the read that fails is the one after the sync.
-    fail_read(&supervisor, 2);
+    // The forget reads first and again before the removal; the read that
+    // fails is the one after the sync.
+    fail_read(&supervisor, 3);
     let forgotten = supervisor.forget(one.id, VolumeKept).await;
     assert!(
         matches!(forgotten, Err(Error::Record { .. })),
@@ -1813,4 +1817,88 @@ async fn a_record_that_starts_has_no_endpoint() {
     let found = Found::Starting { running: true };
     assert_eq!(report.volumes, [(spec.id, found)]);
     assert_eq!(next.endpoint(spec.id), None);
+}
+
+#[tokio::test]
+async fn a_program_that_stops_serving_while_its_device_opens_is_not_served() {
+    let failed = || "a made-up reason".to_owned();
+    let changes = [
+        (MgrPhase::Stopping, StartFailure::MgrStopping),
+        (
+            MgrPhase::Failed(failed()),
+            StartFailure::MgrFailed(failed()),
+        ),
+    ];
+    for (phase, expected) in changes {
+        let rig = Rig::new();
+        let (supervisor, _) = rig.start().await;
+        let script = [says(MgrPhase::Serving, 7, 100), says(phase, 7, 100)];
+        *lock(&rig.control.script) = Some(script.into());
+        let served = supervisor.serve(rig.spec(1)).await;
+        assert!(
+            matches!(&served, Err(Error::StartFailed { cause, .. }) if *cause == expected),
+            "{served:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_rest_whose_mark_fails_after_the_write_leaves_no_endpoint() {
+    let rig = Rig::new();
+    let (supervisor, spec) = serving(&rig).await;
+    let answer = Step::Rests(RestAnswer::Resting {
+        write: spec.write.id,
+    });
+    *lock(&rig.control.script) = Some(VecDeque::from([answer]));
+    fail_next_change(&supervisor);
+    let rested = supervisor.rest(spec.id, SECOND).await;
+    assert!(matches!(rested, Err(Error::Record { .. })), "{rested:?}");
+    assert_eq!(supervisor.endpoint(spec.id), None);
+    let again = supervisor.rest(spec.id, SECOND).await.unwrap();
+    assert_eq!(again, Rested::AtRest);
+    assert_eq!(supervisor.endpoint(spec.id), None);
+}
+
+#[tokio::test]
+async fn a_forget_keeps_the_record_of_a_layer_sealed_while_the_device_ended() {
+    let rig = Rig::new();
+    let (supervisor, spec) = serving(&rig).await;
+    supervisor.stop(spec.id, StopMode::Forced).await.unwrap();
+    let told = Arc::new(Notify::new());
+    *lock(&supervisor.inner.stop_at) = Some((Cut::ForgetDeviceEnded, Arc::clone(&told)));
+    let (one, volume) = (supervisor.clone(), spec.id);
+    let forgetting = tokio::spawn(async move { one.forget(volume, VolumeKept).await });
+    told.notified().await;
+    let record = rig.record(spec.id).unwrap();
+    let sealed = SealedLayer {
+        id: record.write.id,
+        size: 10,
+        local: LocalFile {
+            file: record.write.data.clone(),
+            digest: None,
+        },
+        key: None,
+    };
+    let next = NewWrite {
+        id: Uuid::from_u128(77),
+        data: "next.data".to_owned(),
+        index: "next.index".to_owned(),
+    };
+    let dir = RecordDir::open(&rig.config.directory_of(spec.id)).unwrap();
+    dir.seal(&record.identity(), record.write.id, sealed, next)
+        .unwrap();
+    let after_seal = rig.record(spec.id);
+    supervisor.inner.go.notify_one();
+    let forgotten = forgetting.await.unwrap();
+    assert!(
+        matches!(
+            forgotten,
+            Err(Error::Refused {
+                why: Why::LayerNotStored,
+                ..
+            })
+        ),
+        "{forgotten:?}"
+    );
+    assert_eq!(rig.record(spec.id), after_seal);
 }

@@ -1878,6 +1878,8 @@ fn every_change_keeps_the_replaced_owners_tag() {
         text.matches("replaced_owner_tag").count()
     };
     assert_eq!(tags(&temp), 1);
+    let text = String::from_utf8(file(&temp).0).unwrap();
+    assert!(text.contains(&format!("\"replaced_owner_tag\":{},", old.owner_tag)));
     let mut third = attached(&rested);
     let write = next(3000);
     (third.write.id, third.write.data, third.write.index) = (write.id, write.data, write.index);
@@ -1923,4 +1925,21 @@ fn an_identity_one_bind_counter_ahead_gets_no_answer_of_a_repeat() {
     let refused = dir.replace(&ahead.identity(), Replace::Attach(new));
     assert_refused!(refused, RecordError::OtherBind);
     assert_eq!(file(&temp), before);
+}
+
+#[test]
+fn a_remove_of_stored_layers_leaves_a_record_with_a_layer_that_has_no_key() {
+    let (temp, dir, old) = rested(1);
+    let new = dir
+        .replace(&old.identity(), Replace::Attach(attached(&old)))
+        .unwrap();
+    let layer = SealedLayer {
+        key: None,
+        ..sealed(2000)
+    };
+    dir.seal(&new.identity(), new.write.id, layer, next(2001))
+        .unwrap();
+    let before = file(&temp).0;
+    assert!(!dir.remove_stored(&new.identity()).unwrap());
+    assert_eq!(file(&temp).0, before);
 }

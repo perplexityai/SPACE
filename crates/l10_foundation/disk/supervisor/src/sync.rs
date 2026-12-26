@@ -230,7 +230,11 @@ impl Supervisor {
     /// [`Supervisor::close`] that error is not written: one ERROR line and
     /// one count say it.
     pub async fn sync_device(&self, volume: Uuid, limit: Duration) -> Result<Synced, Error> {
-        Self::own(self.clone().sync_now(volume, limit)).await
+        // The reads and writes of the record have no limit of their own, so
+        // the caller's wait does. The sync runs on with its lock and gate.
+        let sync = Self::own(self.clone().sync_now(volume, limit));
+        let answered = within(after(limit), sync).await;
+        answered.unwrap_or(Ok(Synced::NotInTime))
     }
 
     async fn sync_now(self, volume: Uuid, limit: Duration) -> Result<Synced, Error> {

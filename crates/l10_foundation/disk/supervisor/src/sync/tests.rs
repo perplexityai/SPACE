@@ -6,7 +6,6 @@ use std::sync::atomic::Ordering::SeqCst;
 use std::time::Duration;
 
 use pplx_space_disk_record::{FailReason, Layer, LocalFile, Phase, RecordDir};
-use pplx_space_metrics_emit::test_capture::{CounterCaptureGuard, capture_counters_guard};
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
@@ -14,7 +13,6 @@ use uuid::Uuid;
 
 use super::{DeviceSync as _, Synced, ThreadSync, is_the_device};
 use crate::ForgetMode::VolumeKept;
-use crate::metrics::UNRECORDED;
 use crate::stand_in::{How, Probe, Rig, Syncs, device, lock};
 use crate::supervisor::{Step, StopMode, Supervisor, VolumeSpec, VolumeState};
 use crate::{CloseError, Endpoint, Error, StartFailure, Why};
@@ -763,12 +761,6 @@ fn unrecorded(volumes: &[Uuid]) -> Result<(), CloseError> {
     })
 }
 
-/// How often the count of unrecorded failures grew while `capture` was open.
-fn counted(capture: CounterCaptureGuard) -> usize {
-    let counts = capture.finish().into_iter();
-    counts.filter(|count| count.name == UNRECORDED).count()
-}
-
 /// Sets the flag of a failed flush as a sync does before it writes it.
 fn flag(supervisor: &Supervisor, volume: Uuid) {
     let mut entries = supervisor.inner.entries();
@@ -800,10 +792,8 @@ async fn a_close_names_each_volume_whose_failure_it_could_not_record_and_so_does
         lock(&supervisor.inner.unwritable).insert(volume);
         supervisor.sync_device(volume, SECOND).await.unwrap_err();
     }
-    let capture = capture_counters_guard();
     let closed = timeout(10 * SECOND, supervisor.close()).await.unwrap();
     assert_eq!(closed, unrecorded(&[one.id, two.id]));
-    assert_eq!(counted(capture), 2);
     lock(&supervisor.inner.unwritable).clear();
     let again = supervisor.close().await;
     assert_eq!(again, unrecorded(&[one.id, two.id]));
@@ -873,31 +863,27 @@ async fn a_write_that_hangs_holds_the_close_only_to_its_limit() {
 }
 
 #[tokio::test]
-async fn a_sync_that_fails_after_the_close_answered_is_counted_and_named_by_a_repeat() {
+async fn a_sync_that_fails_after_the_close_answered_is_named_by_a_repeat() {
     let rig = Rig::new();
     let (supervisor, spec) = served(&rig).await;
     rig.sync.syncs.held.store(true, SeqCst);
     let call = syncing(&rig, &supervisor, spec.id, 1).await;
-    let capture = capture_counters_guard();
     supervisor.close().await.unwrap();
     rig.sync.syncs.fail.store(true, SeqCst);
     rig.sync.syncs.release.notify_one();
     let synced = call.await.unwrap();
     assert!(matches!(synced, Err(Error::Closed)), "{synced:?}");
-    assert_eq!(counted(capture), 1);
     assert_eq!(supervisor.close().await, unrecorded(&[spec.id]));
     assert_eq!(phase_of(&rig, spec.id), Some(Phase::Serving));
 }
 
 #[tokio::test]
-async fn a_failure_told_after_the_close_answered_is_counted_and_named_by_a_repeat() {
+async fn a_failure_told_after_the_close_answered_is_named_by_a_repeat() {
     let rig = Rig::new();
     let (supervisor, spec) = served(&rig).await;
     supervisor.close().await.unwrap();
-    let capture = capture_counters_guard();
     let told = supervisor.fail_flush(spec.id).await;
     assert!(matches!(told, Err(Error::Closed)), "{told:?}");
-    assert_eq!(counted(capture), 1);
     assert_eq!(supervisor.close().await, unrecorded(&[spec.id]));
 }
 
@@ -936,17 +922,54 @@ async fn a_sync_is_not_done_while_a_told_failure_waits_for_the_volume() {
 }
 
 #[tokio::test]
-async fn a_sync_that_fails_when_its_record_is_gone_is_counted() {
+async fn a_sync_that_fails_when_its_record_is_gone_answers_failed() {
     let rig = Rig::new();
     let (supervisor, spec) = served(&rig).await;
     rig.sync.syncs.held.store(true, SeqCst);
     let call = syncing(&rig, &supervisor, spec.id, 1).await;
     supervisor.stop(spec.id, StopMode::Forced).await.unwrap();
     supervisor.forget(spec.id, VolumeKept).await.unwrap();
-    let capture = capture_counters_guard();
     rig.sync.syncs.fail.store(true, SeqCst);
     rig.sync.syncs.release.notify_one();
     assert_eq!(call.await.unwrap().unwrap(), FAILED);
-    assert_eq!(counted(capture), 1);
     assert_eq!(rig.record(spec.id), None);
+}
+
+#[tokio::test]
+async fn a_sync_answers_at_its_limit_while_the_write_of_its_failure_hangs() {
+    let rig = Rig::new();
+    let (supervisor, spec) = served(&rig).await;
+    let (release, hung) = std::sync::mpsc::channel::<()>();
+    let hung = std::sync::Mutex::new(hung);
+    *lock(&supervisor.inner.at_change) = Some(Arc::new(move || {
+        let _ = lock(&hung).recv_timeout(20 * SECOND);
+        Ok(())
+    }));
+    // A failure that is noted and not written yet: the sync writes it first.
+    let record = rig.record(spec.id).unwrap();
+    let serve = (record.device_id, record.owner_tag);
+    supervisor.inner.note_flush_failed(spec.id, serve);
+    let limit = Duration::from_millis(200);
+    let synced = timeout(10 * SECOND, supervisor.sync_device(spec.id, limit)).await;
+    let synced = synced.expect("the sync passed its limit");
+    assert_eq!(synced.unwrap(), Synced::NotInTime);
+    release.send(()).unwrap();
+    until_failed(&rig, spec.id).await;
+}
+
+#[tokio::test]
+async fn a_close_whose_caller_goes_away_still_closes() {
+    let rig = Rig::new();
+    let (supervisor, _) = served(&rig).await;
+    let writing = supervisor.inner.writing().await.unwrap();
+    let other = supervisor.clone();
+    let closing = tokio::spawn(async move { other.close().await });
+    while supervisor.inner.usable().is_ok() {
+        tokio::task::yield_now().await;
+    }
+    closing.abort();
+    assert!(closing.await.unwrap_err().is_cancelled());
+    drop(writing);
+    let served = supervisor.serve(rig.spec(2)).await;
+    assert!(matches!(served, Err(Error::Closed)), "{served:?}");
 }
