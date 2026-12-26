@@ -73,19 +73,21 @@ single_version_override(
 #   CI run.
 # - bazel-contrib/rules_distroless#306 exports each dependency set's transitive
 #   package archives (`resolved_packages.bzl`), so //bazel/seed:dpkg_database
-#   can register every unpacked package, not only the requested ones
-#   `dpkg_status` records.
+#   can write the dpkg `info/` files for every unpacked package, which
+#   `dpkg_status` does not include.
 # - A dependency on a name resolves to the package with that name before any
-#   package that only provides it, as in APT. The package sets in
-#   MODULE.bazel.lock depend on this.
+#   package that only provides it, as in APT, and a required package resolves
+#   to its newest build across suites, including `-security`. The lockfile pins
+#   the package indices, not the resolved sets, so these rules decide which
+#   packages the images contain.
 # - Its dependencies support Bazel 9, so downstream modules need no
 #   aspect_bazel_lib version floor to build //bazel/seed.
 # Return to the upstream module once a BCR release includes all of these.
 archive_override(
     module_name = "rules_distroless",
-    integrity = "sha256-5vOW+jKOps5JK05lC6E0/8+GUE/rYZXxUcg/p9tow4E=",
-    strip_prefix = "rules_distroless-1c30f381e6b2ab6f85c6047a3dfb441d63aa986c",
-    urls = ["https://github.com/perplexityai/rules_distroless/archive/1c30f381e6b2ab6f85c6047a3dfb441d63aa986c.tar.gz"],
+    integrity = "sha256-FZxJNHfNUlxBOl+s/oco9HFzZbhM+hrAzwjp5hxqLQU=",
+    strip_prefix = "rules_distroless-feeba15bde6892772a4581fecdab826c6c42b6ca",
+    urls = ["https://github.com/perplexityai/rules_distroless/archive/feeba15bde6892772a4581fecdab826c6c42b6ca.tar.gz"],
 )
 
 single_version_override(
@@ -920,7 +922,8 @@ http_archive(
 apt = use_extension("@rules_distroless//apt:extensions.bzl", "apt", dev_dependency = True)
 apt.sources_list(
     # rules_distroless >= 0.10 requires either gpg_keys or explicit allow_unsigned;
-    # snapshot.ubuntu.com indices and .deb packages remain SHA-256 pinned in MODULE.bazel.lock.
+    # MODULE.bazel.lock pins the snapshot.ubuntu.com indices by SHA-256, and those
+    # indices pin every .deb.
     allow_unsigned = True,
     architectures = ["amd64"],
     components = [

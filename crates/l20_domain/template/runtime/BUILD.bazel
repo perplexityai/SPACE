@@ -2,7 +2,10 @@ load("//bazel:rust.bzl", "space_rust_library", "space_rust_test")
 
 space_rust_library(
     name = "lib",
-    srcs = ["src/lib.rs"],
+    srcs = [
+        "src/lib.rs",
+        "src/render.rs",
+    ],
     aliases = {
         "//crates/l20_domain/guest/process:lib": "pplx_space_guest_process",
     },
@@ -23,6 +26,7 @@ space_rust_test(
     name = "unit_test",
     srcs = [
         "src/lib.rs",
+        "src/render.rs",
         "src/tests.rs",
     ],
     aliases = {
