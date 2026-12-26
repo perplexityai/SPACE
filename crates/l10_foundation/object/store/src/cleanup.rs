@@ -2,6 +2,9 @@
 //! there, abort its open multipart uploads, and delete the object.
 //!
 //! Every call names one key. Nothing here removes by prefix.
+//!
+//! An error of these calls, and the line they log for it, repeat none of the
+//! store's reply but the HTTP status and a request id of the usual form.
 
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -9,6 +12,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use async_trait::async_trait;
 use aws_sdk_s3::Client;
 use aws_sdk_s3::error::SdkError;
+use aws_sdk_s3::operation::head_object::{HeadObjectError, HeadObjectOutput};
 use aws_smithy_runtime_api::box_error::BoxError;
 use aws_smithy_runtime_api::client::interceptors::Intercept;
 use aws_smithy_runtime_api::client::interceptors::context::FinalizerInterceptorContextRef;
@@ -16,11 +20,13 @@ use aws_smithy_runtime_api::client::runtime_components::RuntimeComponents;
 use aws_smithy_types::DateTime;
 use aws_smithy_types::config_bag::ConfigBag;
 use aws_smithy_types::date_time::Format;
-use aws_smithy_types::error::display::DisplayErrorContext;
 use aws_smithy_types::error::metadata::ProvideErrorMetadata;
 use pplx_space_s3_http_client::{DEFAULT_POOL_IDLE_TIMEOUT, s3_http_client_without_proxy};
+use tracing::warn;
 
-use crate::{ObjectCredentials, ObjectTarget, S3ObjectStore, S3Operation, observe_s3_error};
+use crate::{
+    ObjectCredentials, ObjectTarget, S3ObjectStore, S3Operation, classify_s3_sdk_error,
+};
 
 #[derive(Debug, thiserror::Error)]
 #[error("S3 {operation} failed: {message}")]
@@ -131,19 +137,63 @@ fn system_time(time: &DateTime) -> Option<SystemTime> {
     UNIX_EPOCH.checked_add(Duration::new(secs, time.subsec_nanos()))
 }
 
+/// What an error says of a failed call. The error code and the message of an
+/// answer are text the store chose, and can quote the request, so neither is
+/// repeated.
+fn failure_text<E>(err: &crate::S3SdkError<E>) -> String
+where
+    E: ProvideErrorMetadata,
+{
+    let Some(response) = err.raw_response() else {
+        let kind = classify_s3_sdk_error(err).kind;
+        return format!("the call failed with no answer ({kind})");
+    };
+    let request_id = match response.headers().get("x-amz-request-id") {
+        None => "none",
+        Some(id)
+            if (1..=128).contains(&id.len())
+                && id
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte)) =>
+        {
+            id
+        }
+        Some(_) => "not-shown",
+    };
+    format!(
+        "status {}, request id {request_id}",
+        response.status().as_u16()
+    )
+}
+
+/// Counts and logs a failed call, without the text of the store's reply.
 fn failed<E>(
     operation: S3Operation,
     target: &ObjectTarget<'_>,
     err: &crate::S3SdkError<E>,
 ) -> CleanupError
 where
-    E: ProvideErrorMetadata + std::error::Error + Send + Sync + 'static,
+    E: ProvideErrorMetadata,
 {
-    observe_s3_error(operation, target.bucket, target.key, err);
-    CleanupError {
-        operation: operation.as_str(),
-        message: DisplayErrorContext(err).to_string(),
-    }
+    let classification = classify_s3_sdk_error(err);
+    let http_status = classification.http_status_tag();
+    crate::metrics::s3_error(
+        operation.as_str(),
+        classification.kind.as_str(),
+        "other",
+        &http_status,
+    );
+    let message = failure_text(err);
+    warn!(
+        operation = operation.as_str(),
+        bucket = target.bucket,
+        key = target.key,
+        error_kind = classification.kind.as_str(),
+        http_status,
+        error = %message,
+        "S3 object-store operation failed"
+    );
+    CleanupError::new(operation.as_str(), message)
 }
 
 impl S3ObjectStore {
@@ -159,6 +209,33 @@ impl S3ObjectStore {
             .build();
         store.base = Client::from_conf(config);
         store
+    }
+
+    /// The object's headers, or `None` when there is no object.
+    async fn head_for_cleanup(
+        &self,
+        creds: &ObjectCredentials,
+        target: ObjectTarget<'_>,
+    ) -> Result<Option<HeadObjectOutput>, CleanupError> {
+        const OPERATION: S3Operation = S3Operation::HeadObject;
+        match self
+            .base
+            .head_object()
+            .bucket(target.bucket)
+            .key(target.key)
+            .customize()
+            .config_override(self.op_config(creds, &target, OPERATION))
+            .send()
+            .await
+        {
+            Ok(head) => Ok(Some(head)),
+            Err(SdkError::ServiceError(svc))
+                if matches!(svc.err(), HeadObjectError::NotFound(_)) =>
+            {
+                Ok(None)
+            }
+            Err(err) => Err(failed(OPERATION, &target, &err)),
+        }
     }
 
     async fn open_uploads(
@@ -231,11 +308,8 @@ impl ObjectCleanup for S3ObjectStore {
         let date = Arc::default();
         let uploads = self.open_uploads(creds, target, &date).await?;
         let object = self
-            .head_object(creds, target)
-            .await
-            .map_err(|error| {
-                CleanupError::new(S3Operation::HeadObject.as_str(), error.to_string())
-            })?
+            .head_for_cleanup(creds, target)
+            .await?
             .map(|head| LeftoverObject {
                 last_modified: head.last_modified().and_then(system_time),
             });
@@ -253,10 +327,7 @@ impl ObjectCleanup for S3ObjectStore {
         target: ObjectTarget<'_>,
     ) -> Result<Option<u64>, CleanupError> {
         const OPERATION: S3Operation = S3Operation::HeadObject;
-        let head = self
-            .head_object(creds, target)
-            .await
-            .map_err(|error| CleanupError::new(OPERATION.as_str(), error.to_string()))?;
+        let head = self.head_for_cleanup(creds, target).await?;
         head.map(|head| {
             head.content_length()
                 .and_then(|size| u64::try_from(size).ok())
@@ -307,3 +378,6 @@ impl ObjectCleanup for S3ObjectStore {
             .map_err(|err| failed(OPERATION, &target, &err))
     }
 }
+
+#[cfg(test)]
+mod error_text_tests;
