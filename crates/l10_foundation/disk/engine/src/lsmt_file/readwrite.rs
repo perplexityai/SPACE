@@ -2102,6 +2102,9 @@ impl LSMTFile {
     /// When `limit` ends first the answer is an error and no length is known. A sync that
     /// had started goes on to its end in its own task, with the writes held back until
     /// then; only its own failure marks the file. It needs a runtime with a timer.
+    ///
+    /// The caller must hold one write open per upper, or bytes are lost: the cut goes by the
+    /// append end of this object, and nothing here stops a second open of the same files.
     pub async fn sync_for_undo(&self, limit: Duration) -> Result<(u64, Option<u64>)> {
         let file = Self {
             state: Arc::clone(&self.state),
@@ -2149,6 +2152,9 @@ impl LSMTFile {
     /// the append end. Appends that failed before the last open can leave such a file: the
     /// open took the append end back to the last mapped one, so no mapping names a byte past
     /// it. The caller holds every range of the file.
+    ///
+    /// The caller must hold one write open per upper, or bytes are lost: this object knows
+    /// only its own mappings, so the cut removes what another open wrote past its append end.
     async fn cut_tail_past_the_bound(&self) -> Result<()> {
         if self.file_type != LSMTFileType::HybridReadWrite {
             return Ok(());
