@@ -19,7 +19,7 @@
 //! volume is free: the row says `available`, it names no sandbox, and no
 //! mount row names the volume. It deletes the row only when that user is
 //! the user of the volume that the request was authorized against and the
-//! volume is free. When the row went away, expired or got another user
+//! volume is free. When the row went away, is expired or got another user
 //! after the read of the request, the delete changes nothing and answers
 //! that there is no such volume. When the row has that user and the volume
 //! is not free, the delete changes nothing and answers that the volume is
@@ -29,6 +29,12 @@
 //! volume. Until the record expires, a retry of the create replays the
 //! first 201, for a volume that a read no longer finds. The key makes a new
 //! volume only after that.
+//!
+//! The delete judges expiry by the database's `now()`. That is the start
+//! time of its transaction, and it stays the same while the delete waits
+//! for the row lock. So the row is expired for the delete when it was old
+//! enough at that start, or when a concurrent change of `created_at`,
+//! committed during the wait, made it old enough.
 //!
 //! A read is one statement: the volume row of the id in the caller's
 //! organization, with the identity of its owner from the `users` row and the

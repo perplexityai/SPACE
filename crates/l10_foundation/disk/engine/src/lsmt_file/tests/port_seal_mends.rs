@@ -134,10 +134,12 @@ async fn a_seal_after_a_failed_append_is_refused_and_writes_nothing() {
 }
 
 /// A write that failed can leave a part of a sector at the end of the data file of a
-/// log-structured upper. The records of the seal start on the next sector.
+/// log-structured upper. The records of the seal start on the next sector. From the end of
+/// that part to the records the file holds zeros, and the block of the failed write reads
+/// as zeros in the layer.
 #[tokio::test]
 async fn a_log_seal_after_a_failed_write_puts_its_index_on_a_sector() {
-    for written in [0, 256, 2048] {
+    for written in [0, 1, 256, 513, 2048] {
         let upper = Upper::created(RwLayout::LogStructured, MIB).await;
         let data = Held::new(upper.data.clone());
         let file = LSMTFile::open(data.clone(), Some(upper.index.clone()), None, vec![])
@@ -153,12 +155,22 @@ async fn a_log_seal_after_a_failed_write_puts_its_index_on_a_sector() {
         let trailer = sealed.get(sealed.len() - 4096..).unwrap();
         let (trailer, _) = HeaderTrailer::read_from_prefix(trailer).unwrap();
         assert_eq!(trailer.index_offset.get() % 512, 0, "{written} bytes");
+        // The header block and the first write end at byte 8192, where the failed one starts.
+        let records_at = (8192 + written).next_multiple_of(512);
+        let index_offset = trailer.index_offset.get();
+        assert_eq!(index_offset, records_at as u64, "{written} bytes");
+        let part = sealed.get(8192..8192 + written).unwrap();
+        assert!(part.iter().all(|&byte| byte == 2), "{written} bytes");
+        let pad = sealed.get(8192 + written..records_at).unwrap();
+        assert!(pad.iter().all(|&byte| byte == 0), "{written} bytes");
         if let Some(digest) = digest {
             let expected = format!("sha256:{}", hex::encode(Sha256::digest(&sealed)));
             assert_eq!(digest.digest, expected, "{written} bytes");
         }
         let layer = open_file_ro(upper.data.clone()).await.unwrap();
         assert!(layer.read_at(0, 4096).await.unwrap()[..] == [1; 4096]);
+        let failed = layer.read_at(8 * 4096, 4096).await.unwrap();
+        assert!(failed[..] == [0; 4096], "{written} bytes");
     }
 }
 
@@ -228,7 +240,7 @@ async fn stack_files_refuses_a_write_file_whose_seal_failed() {
     refused(file.close_seal().await);
 
     assert_message(
-        &refused(stack_files(&file, &lower, false).await),
+        &refused(stack_files(file, &lower, false).await),
         "stack_files: the write file is sealed",
     );
 }
@@ -243,7 +255,7 @@ async fn stack_files_refuses_a_write_file_that_was_stopped() {
     assert!(file.stop_writes_if_unwritten().await.unwrap());
 
     assert_message(
-        &refused(stack_files(&file, &lower, false).await),
+        &refused(stack_files(file, &lower, false).await),
         "stack_files: the write file was stopped while it held nothing",
     );
 }
@@ -262,7 +274,7 @@ async fn stack_files_refuses_a_write_file_that_failed_a_sync() {
     refused(file.sync().await);
 
     assert_message(
-        &refused(stack_files(&file, &lower, false).await),
+        &refused(stack_files(file, &lower, false).await),
         "stack_files: a sync of the write file has failed",
     );
 }

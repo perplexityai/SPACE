@@ -316,7 +316,7 @@ async fn stack_files_waits_for_a_write_task_of_the_write_file() {
     let layer = write_layer(&dir, "layer", MIB, &[(BLOCK, 1)], Uuid::now_v7(), None);
     let lower = open_file_ro(layer).await.unwrap();
     let (data, _index, file) = files_with_a_held_write().await;
-    let stacking = stack_files(&file, &lower, false);
+    let stacking = stack_files(file, &lower, false);
     let stacked = done_after_the_write(&data, stacking).await.unwrap();
     assert_eq!(
         stacked.read_at(0, BLOCK_LEN).await.unwrap()[..],

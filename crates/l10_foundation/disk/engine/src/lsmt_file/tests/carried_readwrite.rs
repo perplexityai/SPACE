@@ -35,6 +35,7 @@
 //! helpers of the source that they call. The three tests of direct I/O take their directory
 //! from `disk_tempdir` and call the probe `direct_io_is_refused` first.
 
+use super::port_readwrite_open::until_waits;
 use crate::lsmt_file::backend::local::LocalFile;
 use crate::lsmt_file::error::{FileError, Result};
 use crate::lsmt_file::helper::*;
@@ -615,13 +616,13 @@ async fn test_hybrid_read_waits_for_in_place_write() {
     data_file.wait_for_blocked_write().await;
 
     let reader = lsmt.clone();
-    let mut read_task = Box::pin(tokio::spawn(async move {
-        reader.read_at(0, 4096).await.unwrap()
-    }));
-    tokio::select! {
-        _ = &mut read_task => panic!("hybrid read completed during in-place write"),
-        _ = tokio::time::sleep(std::time::Duration::from_millis(20)) => {}
-    }
+    let waits = lsmt.waits();
+    let read_task = tokio::spawn(async move { reader.read_at(0, 4096).await.unwrap() });
+    until_waits(&lsmt, waits, || read_task.is_finished()).await;
+    assert!(
+        !read_task.is_finished(),
+        "hybrid read completed during in-place write"
+    );
 
     data_file.release_blocked_write();
     write_task.await.unwrap();
@@ -648,13 +649,15 @@ async fn test_hybrid_concurrent_in_place_writes_are_serialized() {
     data_file.wait_for_blocked_write().await;
 
     let second_writer = lsmt.clone();
-    let mut second_task = Box::pin(tokio::spawn(async move {
+    let waits = lsmt.waits();
+    let second_task = tokio::spawn(async move {
         second_writer.write_at(0, &[0x30; 4096]).await.unwrap();
-    }));
-    tokio::select! {
-        _ = &mut second_task => panic!("second in-place write completed while first write held the lock"),
-        _ = tokio::time::sleep(std::time::Duration::from_millis(20)) => {}
-    }
+    });
+    until_waits(&lsmt, waits, || second_task.is_finished()).await;
+    assert!(
+        !second_task.is_finished(),
+        "second in-place write completed while first write held the lock"
+    );
 
     data_file.release_blocked_write();
     first_task.await.unwrap();
@@ -1313,6 +1316,22 @@ async fn load_base_index(data_file: Arc<LocalFile>) -> ReadOnlyIndex {
     ReadOnlyIndex::new(mappings).unwrap()
 }
 
+/// [`create_sparse_lsmt_env`] with an index file: a sparse upper without one takes no
+/// lower layer.
+#[cfg(target_os = "linux")]
+async fn create_indexed_sparse_lsmt_env(dir: &TempDir, vsize: u64) -> (Arc<LocalFile>, LSMTFile) {
+    let data_path = dir.path().join("sparse-data.lsmt");
+    let data_file = Arc::new(LocalFile::new(&data_path).expect("create sparse data file"));
+    let index_path = dir.path().join("sparse-index.lsmt");
+    let index_file = Arc::new(LocalFile::new(&index_path).expect("create sparse index file"));
+
+    let lsmt = LSMTFile::create(data_file.clone(), Some(index_file), vsize, true)
+        .await
+        .expect("create sparse LSMTFile failed");
+
+    (data_file, lsmt)
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn test_sparse_restack_twice_preserves_lower_chain() {
@@ -1329,8 +1348,8 @@ async fn test_sparse_restack_twice_preserves_lower_chain() {
     let lower0 = open_files_ro(&lower0_files).await.unwrap();
 
     let upper1_dir = TempDir::new().unwrap();
-    let (upper1_data, upper1_lsmt) = create_sparse_lsmt_env(&upper1_dir, vsize).await;
-    let stacked1 = stack_files(&upper1_lsmt, &lower0, false).await.unwrap();
+    let (upper1_data, upper1_lsmt) = create_indexed_sparse_lsmt_env(&upper1_dir, vsize).await;
+    let stacked1 = stack_files(upper1_lsmt, &lower0, false).await.unwrap();
     let payload1 = vec![0xB2; 4096];
     stacked1.write_at(4096, &payload1).await.unwrap();
     let (sealed1, _) = stacked1.close_seal_and_reopen().await.unwrap();
@@ -1346,8 +1365,8 @@ async fn test_sparse_restack_twice_preserves_lower_chain() {
     let lower1 = open_files_ro(&lower1_files).await.unwrap();
 
     let upper2_dir = TempDir::new().unwrap();
-    let (_upper2_data, upper2_lsmt) = create_sparse_lsmt_env(&upper2_dir, vsize).await;
-    let stacked2 = stack_files(&upper2_lsmt, &lower1, false).await.unwrap();
+    let (_upper2_data, upper2_lsmt) = create_indexed_sparse_lsmt_env(&upper2_dir, vsize).await;
+    let stacked2 = stack_files(upper2_lsmt, &lower1, false).await.unwrap();
     let payload2 = vec![0xC3; 4096];
     stacked2.write_at(8192, &payload2).await.unwrap();
     let (sealed2, _) = stacked2.close_seal_and_reopen().await.unwrap();
@@ -1362,8 +1381,8 @@ async fn test_sparse_restack_twice_preserves_lower_chain() {
     let lower2 = open_files_ro(&lower2_files).await.unwrap();
 
     let upper3_dir = TempDir::new().unwrap();
-    let (_upper3_data, upper3_lsmt) = create_sparse_lsmt_env(&upper3_dir, vsize).await;
-    let stacked3 = stack_files(&upper3_lsmt, &lower2, false).await.unwrap();
+    let (_upper3_data, upper3_lsmt) = create_indexed_sparse_lsmt_env(&upper3_dir, vsize).await;
+    let stacked3 = stack_files(upper3_lsmt, &lower2, false).await.unwrap();
     assert_eq!(stacked3.file_type(), LSMTFileType::SparseReadWrite);
 
     let got0 = stacked3.read_at(0, 4096).await.unwrap();
@@ -1428,7 +1447,7 @@ async fn test_close_seal_onto_lowers_keeps_metadata_whole_or_empty() {
     // restacked stack: one entry per layer.
     let stacked_dir = TempDir::new().unwrap();
     let (_, _, upper) = create_lsmt_env(&stacked_dir, vsize).await;
-    let stacked = stack_files(&upper, &lower_stack, false).await.unwrap();
+    let stacked = stack_files(upper, &lower_stack, false).await.unwrap();
     let (restacked, _) = stacked.close_seal_onto_lowers().await.unwrap();
     assert_eq!(restacked.layers.len(), 2);
 

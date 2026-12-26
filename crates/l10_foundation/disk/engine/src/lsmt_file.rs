@@ -20,7 +20,7 @@ pub use helper::{
 };
 pub use layer_digest::meta_sha256;
 pub use readonly::LSMTReadOnlyFile;
-pub use readwrite::{LSMTFile, UndoSyncError, undo_unfinished_seal, write_sparse_upper};
+pub use readwrite::{LSMTFile, UndoSyncError, undo_unfinished_seal};
 pub use stack::{create_file_rw, open_file_rw};
 pub use stack::{is_lsmt, open_file_index, open_file_ro, open_files_ro, stack_files};
 pub use types::{DataStat, LSMTFileType, LayerDescriptor, LayerInfo, MAX_STACK_LAYERS, RwLayout};

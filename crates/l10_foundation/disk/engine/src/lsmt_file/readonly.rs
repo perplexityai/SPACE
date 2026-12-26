@@ -21,6 +21,17 @@ use crate::lsmt_index::index::{LogIndex, ReadOnlyIndex, Segment, SegmentMapping}
 
 const MAX_CONCURRENT_SEGMENT_READS: usize = 8;
 
+/// The most bytes of one step of a read: the most whole 4 KiB blocks whose sectors a
+/// `u32` counts.
+const MAX_READ_STEP: u64 = (u32::MAX as u64 * ALIGNMENT) / 4096 * 4096;
+
+/// The bytes that one step of a read takes, and the count of its sectors.
+pub(super) fn read_step(remaining: usize, max_io_size: usize) -> (usize, u32) {
+    let step = min(remaining, max_io_size);
+    let step = usize::try_from(MAX_READ_STEP).map_or(step, |most| step.min(most));
+    (step, (step as u64).div_ceil(ALIGNMENT) as u32)
+}
+
 pub struct LSMTReadOnlyFile {
     pub(super) index: Arc<dyn LogIndex>,
     pub(super) index_view: Option<Arc<ReadOnlyIndex>>,
@@ -51,7 +62,7 @@ impl LSMTReadOnlyFile {
         let index = tokio::task::spawn_blocking(move || ReadOnlyIndex::new(mappings))
             .await
             .context("build the index")??;
-        let index = Arc::new(index);
+        let index = Arc::new(index.with_size(trailer.virtual_size.get() / ALIGNMENT));
         let uuid = parse_uuid_field(&trailer.uuid).unwrap_or_else(Uuid::nil);
 
         Ok(Self {
@@ -216,14 +227,14 @@ impl LSMTReadOnlyFile {
         }
 
         while remaining > 0 {
-            let step = min(remaining, max_io_size);
+            let (step, sectors) = read_step(remaining, max_io_size);
             let step_buf = buf
                 .get_mut(buf_pos..buf_pos + step)
                 .context("read step is past the buffer")?;
 
             let begin_blk = curr_offset / ALIGNMENT;
-            let count_blk = (step as u64).div_ceil(ALIGNMENT);
-            let query_segment = Segment::new(begin_blk, count_blk as u32);
+            let count_blk = u64::from(sectors);
+            let query_segment = Segment::new(begin_blk, sectors);
 
             let mut mappings: Vec<SegmentMapping> = Vec::new();
             self.index.lookup(query_segment, &mut mappings);
@@ -372,7 +383,13 @@ impl LSMTReadOnlyFile {
 #[async_trait]
 impl VirtualFile for LSMTReadOnlyFile {
     async fn read_at(&self, offset: u64, len: usize) -> Result<Bytes> {
-        if len == 0 || offset >= self.virtual_size {
+        if len == 0 {
+            return Ok(Bytes::new());
+        }
+        // The length asked for, as `read_at_into` checks it: the cut below can leave
+        // whole sectors of a length that has a part of one.
+        check_alignment(offset, len)?;
+        if offset >= self.virtual_size {
             return Ok(Bytes::new());
         }
         let read_len = std::cmp::min(len as u64, self.virtual_size - offset) as usize;

@@ -4,13 +4,13 @@
 //! bytes and its records, and that a refused write changed nothing.
 
 use super::port_readwrite_open::{
-    BLOCK, LARGEST_IO_SIZE, MIB, RECORD, Upper, assert_message, refused,
+    BLOCK, LARGEST_IO_SIZE, MIB, RECORD, Upper, assert_message, refused, until_waits,
 };
 use crate::lsmt_file::backend::local::LocalFile;
 use crate::lsmt_file::error::{Result, bail};
 use crate::lsmt_file::io::virtual_file::VirtualFile;
+use crate::lsmt_file::{open_file_ro, open_file_rw};
 use crate::lsmt_file::{LSMTFile, LSMTFileType, LayerInfo, RwLayout, create_file_rw};
-use crate::lsmt_file::{open_file_ro, open_file_rw, write_sparse_upper};
 use crate::lsmt_index::format::{DiskSegmentMapping, NO_PHYSICAL_OFFSET};
 use crate::lsmt_index::index::{LogIndex, ReadOnlyIndex, Segment, SegmentMapping};
 use async_trait::async_trait;
@@ -21,7 +21,6 @@ use std::io::Write;
 use std::os::unix::fs::FileExt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 use tokio::sync::Notify;
 use zerocopy::FromBytes;
 
@@ -229,17 +228,19 @@ async fn a_sparse_write_puts_its_bytes_at_their_offset_after_the_header() {
 }
 
 #[tokio::test]
-async fn write_sparse_upper_writes_after_the_header_of_a_sparse_upper() {
+async fn an_open_of_a_sparse_upper_without_an_index_file_finds_bytes_by_its_extents() {
     let upper = Upper::new();
     let mut info = LayerInfo::new(upper.data.clone(), None, MIB);
     info.rw_layout = RwLayout::Sparse;
     drop(create_file_rw(info).await.unwrap());
 
     let data = pattern(4096, 6);
-    assert_eq!(
-        write_sparse_upper(&upper.data, 8192, &data).await.unwrap(),
-        4096
-    );
+    fs::OpenOptions::new()
+        .write(true)
+        .open(upper.data_path())
+        .unwrap()
+        .write_all_at(&data, BLOCK + 8192)
+        .unwrap();
     assert_eq!(data_at(&upper, BLOCK + 8192, 4096), data);
     assert_eq!(data_len(&upper), BLOCK + MIB);
 
@@ -564,6 +565,26 @@ async fn a_log_write_takes_a_data_file_whose_length_is_not_a_multiple_of_512() {
         assert!(read[..4096] == pattern(4096, 39), "{tail}");
         assert!(read[4096..] == pattern(4096, 40), "{tail}");
     }
+}
+
+#[tokio::test]
+async fn a_whole_sector_with_no_record_is_never_read_and_the_next_write_goes_after_it() {
+    let upper = torn(512).await;
+    let before = fs::read(upper.data_path()).unwrap();
+    let file = upper.open(vec![]).await.unwrap();
+    file.write_at(4096, &pattern(4096, 40)).await.unwrap();
+    drop(file);
+
+    let data = fs::read(upper.data_path()).unwrap();
+    assert!(data.starts_with(&before));
+    assert_eq!(data.len(), before.len() + 4096);
+    let last = records_of(&upper).pop().unwrap();
+    assert_eq!(last.moffset, before.len() as u64 / 512);
+    let file = upper.open(vec![]).await.unwrap();
+    let mut image = vec![0; MIB as usize];
+    image[..4096].copy_from_slice(&pattern(4096, 39));
+    image[4096..8192].copy_from_slice(&pattern(4096, 40));
+    assert!(file.read_at(0, image.len()).await.unwrap() == image);
 }
 
 #[tokio::test]
@@ -1138,10 +1159,15 @@ async fn a_read_ends_at_the_virtual_size() {
         assert_eq!(tail, &stack.shadow[61440..]);
         let tail = file.read_at(65024, 4096).await.unwrap();
         assert_eq!(tail, &stack.shadow[65024..]);
-        // A read at the end or past it, or of no bytes, gives no bytes.
+        // A read of whole sectors at the end or past it, or of no bytes, gives no
+        // bytes.
         assert!(file.read_at(65536, 512).await.unwrap().is_empty());
         assert!(file.read_at(1 << 40, 512).await.unwrap().is_empty());
-        assert!(file.read_at(u64::MAX, 512).await.unwrap().is_empty());
+        assert!(file.read_at(u64::MAX - 511, 512).await.unwrap().is_empty());
+        assert_message(
+            &refused(file.read_at(u64::MAX, 512).await),
+            "IO must be aligned to 512 bytes (offset: 18446744073709551615, len: 512)",
+        );
         assert!(file.read_at(0, 0).await.unwrap().is_empty());
         assert!(file.read_at(1, 0).await.unwrap().is_empty());
     }
@@ -1293,13 +1319,13 @@ async fn an_in_place_write_of_a_hybrid_upper_waits_for_a_read_of_the_same_blocks
     let new = pattern(4096, 33);
     let writer = file.clone();
     let bytes = new.clone();
-    let mut write = Box::pin(tokio::spawn(async move {
-        writer.write_at(0, &bytes).await.unwrap()
-    }));
-    tokio::select! {
-        _ = &mut write => panic!("the write ended while the read held its blocks"),
-        () = tokio::time::sleep(Duration::from_millis(50)) => {}
-    }
+    let waits = file.waits();
+    let write = tokio::spawn(async move { writer.write_at(0, &bytes).await.unwrap() });
+    until_waits(&file, waits, || write.is_finished()).await;
+    assert!(
+        !write.is_finished(),
+        "the write ended while the read held its blocks"
+    );
     assert_eq!(data_at(&upper, BLOCK, 4096), old);
 
     data.go_on.notify_one();
@@ -1413,71 +1439,26 @@ impl VirtualFile for MemoryFile {
     }
 }
 
-/// A known limit, not a wanted result. `open` of a sparse upper without an index file
-/// takes the mappings of the upper from the extents of its data file and does not look
-/// at the file system. On a file that reports no holes, every block of the upper is a
-/// mapping of the upper, so the blocks that the upper never wrote read as zeros and the
-/// lower layer is not read. The twin with a file that reports its holes shows the open
-/// that is wanted.
+/// A sparse upper without an index file takes its mappings from the extents of its data
+/// file, so over a lower layer a file that reports no holes would hide all of it. Such an
+/// upper takes no lower layer, whatever its file reports.
 #[tokio::test]
-async fn known_limit_a_sparse_upper_on_a_file_that_reports_no_holes_hides_its_lower_layer() {
+async fn a_sparse_upper_without_an_index_file_refuses_a_lower_layer_on_each_kind_of_file() {
     const SIZE: usize = 65536;
-    let lower_dir = tempfile::tempdir().unwrap();
-    let lower_bytes = pattern(SIZE, 31);
-    fs::write(lower_dir.path().join("lower"), &lower_bytes).unwrap();
-    let lower: Arc<dyn VirtualFile> =
-        Arc::new(LocalFile::open_ro(lower_dir.path().join("lower")).unwrap());
-    let lower_index = Arc::new(ReadOnlyIndex::new(vec![data_mapping(0, 128, 0)]).unwrap());
-    let block = pattern(4096, 32);
-
     for seek in [Seek::WholeFile, Seek::Extents] {
+        let lower: Arc<dyn VirtualFile> = MemoryFile::new(Seek::Extents);
+        let lower_index = Arc::new(ReadOnlyIndex::new(vec![data_mapping(0, 128, 0)]).unwrap());
         let data = MemoryFile::new(seek);
         let mut info = LayerInfo::new(data.clone(), None, SIZE as u64);
         info.rw_layout = RwLayout::Sparse;
         drop(create_file_rw(info).await.unwrap());
+
+        let opened = LSMTFile::open(data.clone(), None, Some(lower_index), vec![lower]).await;
+        let err = refused(opened);
+        assert!(
+            err.to_string().contains("takes no lower layer"),
+            "{seek:?}: {err}"
+        );
         assert_eq!(data.len(), BLOCK + SIZE as u64);
-        // The upper holds one block: sectors 16 to 24 of the image.
-        data.write_at(BLOCK + 8192, &block).await.unwrap();
-
-        let file = LSMTFile::open(
-            data.clone(),
-            None,
-            Some(lower_index.clone()),
-            vec![lower.clone()],
-        )
-        .await
-        .unwrap();
-        let mappings = upper_mappings(&file).await;
-        let mut found = Vec::new();
-        let index = file.index();
-        index.read().await.lookup(Segment::new(0, 128), &mut found);
-        let read = file.read_at(0, SIZE).await.unwrap();
-
-        let mut wanted = lower_bytes.clone();
-        wanted[8192..12288].copy_from_slice(&block);
-        match seek {
-            Seek::WholeFile => {
-                // One mapping of the upper for all 128 sectors of the image.
-                let whole = SegmentMapping::new(0, 128, 8, false, 1);
-                assert_eq!(mappings, [whole]);
-                assert_eq!(found, [whole]);
-                // The block that was written is there; each other block is zeros, and
-                // not the bytes of the lower layer.
-                assert_eq!(&read[8192..12288], &block[..]);
-                assert_eq!(&read[..8192], &[0u8; 8192][..]);
-                assert!(read[12288..].iter().all(|byte| *byte == 0));
-                assert!(read != wanted);
-            }
-            Seek::Extents => {
-                // One mapping of the upper, for the block that was written.
-                let written = SegmentMapping::new(16, 8, 24, false, 1);
-                assert_eq!(mappings, [written]);
-                assert_eq!(
-                    found,
-                    [data_mapping(0, 16, 0), written, data_mapping(24, 104, 24)]
-                );
-                assert!(read == wanted);
-            }
-        }
     }
 }

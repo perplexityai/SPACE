@@ -80,6 +80,11 @@ impl Gate {
         self.fail_at.store(fail_at, Ordering::SeqCst);
     }
 
+    /// Whether a call has failed since `fail_from_here`.
+    fn has_failed(&self) -> bool {
+        self.calls.load(Ordering::SeqCst) > self.fail_at.load(Ordering::SeqCst)
+    }
+
     fn fails(&self) -> bool {
         self.calls.fetch_add(1, Ordering::SeqCst) == self.fail_at.load(Ordering::SeqCst)
     }
@@ -315,6 +320,12 @@ async fn a_seal_cut_off_at_any_of_its_writes_is_undone() {
             w.data.fail_from_here(failures);
             let sealed = w.file.close_seal().await;
             drop(w.file);
+            // A seal that fails on its own would fail again at every turn of this loop.
+            assert!(
+                sealed.is_ok() || w.data.has_failed(),
+                "{about}: the seal failed and no call did: {:?}",
+                sealed.err()
+            );
 
             undo(&w.upper, w.data_len, w.index_len).await.unwrap();
             assert_eq!(w.upper.data.size().await.unwrap(), w.data_len, "{about}");
@@ -816,6 +827,35 @@ async fn an_undo_takes_the_lengths_of_a_torn_upper_whose_seal_wrote_nothing() {
     assert!(!undo(&w.upper, data_len, index_len).await.unwrap());
     assert_eq!(w.upper.data.size().await.unwrap(), data_len);
     opens_and_writes(&w.upper, w.image, "after the undo").await;
+}
+
+#[tokio::test]
+async fn a_failed_seal_of_a_torn_log_upper_is_undone_and_written_again() {
+    for cut in [1, 513] {
+        let mut failures = 0;
+        loop {
+            let about = format!("{cut} bytes, {failures} calls");
+            let w = written(LOG).await;
+            w.data.torn.store(cut, Ordering::SeqCst);
+            refused(w.file.write_at(16384, &pattern(4096, 4)).await);
+            let (data_len, index_len) = w.file.sync_for_undo(LIMIT).await.unwrap();
+            assert_eq!(data_len, w.data_len + cut as u64, "{about}");
+            w.data.fail_from_here(failures);
+            let sealed = w.file.close_seal().await;
+            drop(w.file);
+            if sealed.is_ok() {
+                break;
+            }
+            assert!(w.data.has_failed(), "{about}: {:?}", sealed.err());
+
+            undo(&w.upper, data_len, index_len).await.unwrap();
+            assert_eq!(w.upper.data.size().await.unwrap(), data_len, "{about}");
+            opens_and_writes(&w.upper, w.image, &about).await;
+            failures += 1;
+        }
+        // The index, the pad to the trailer and the trailer.
+        assert!(failures >= 3, "{cut} bytes: {failures}");
+    }
 }
 
 #[tokio::test]

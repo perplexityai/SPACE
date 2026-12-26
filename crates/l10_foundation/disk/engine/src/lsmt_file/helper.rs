@@ -21,6 +21,7 @@ use zerocopy::little_endian::{U32, U64};
 use zerocopy::{FromBytes, IntoBytes};
 
 use crate::lsmt_file::aligned_buffer::AlignedBuffer;
+use crate::lsmt_file::io::vfile_io::{DirectWrite, write_exact};
 use crate::lsmt_file::io::virtual_file::VirtualFile;
 use crate::lsmt_index::format::{DiskSegmentMapping, HeaderTrailer};
 use crate::lsmt_index::index::{Segment, SegmentMapping};
@@ -257,13 +258,7 @@ pub(super) async fn write_header_block(
 ) -> Result<()> {
     let mut header_buf = AlignedBuffer::new(HEADER_SIZE as usize, ALIGNMENT_USIZE)?;
     copy_header_block(header_buf.as_mut(), header);
-    let written = file.write_at(0, header_buf.as_ref()).await?;
-    // Not in the ported source, which does not look at the count.
-    ensure!(
-        written == header_buf.as_ref().len(),
-        "short write of the header: {written} of {} bytes",
-        header_buf.as_ref().len()
-    );
+    write_exact(&DirectWrite, file.as_ref(), 0, header_buf.as_ref()).await?;
     Ok(())
 }
 
@@ -415,25 +410,6 @@ pub(super) fn check_version(ht: &HeaderTrailer, block: &'static str) -> Result<(
     Err(error).context(message)
 }
 
-/// Not a function of the ported source, where this is the header branch of [`verify_ht`]:
-/// it is apart because `write_sparse_upper` holds its file by reference, not in an `Arc`.
-pub(super) async fn verify_header(file: &dyn VirtualFile) -> Result<HeaderTrailer> {
-    let mut bytes = vec![0u8; HEADER_SIZE as usize];
-    let read = file.read_at_into(0, &mut bytes).await?;
-    ensure!(
-        read >= size_of::<HeaderTrailer>(),
-        "failed to read file header."
-    );
-    let (head, _) = bytes.split_at(size_of::<HeaderTrailer>());
-    let ht = HeaderTrailer::read_from_bytes(head).map_err(|_| FileError::msg("Invalid header"))?;
-    ensure!(
-        ht.verify_magic() && ht.is_header(),
-        "header magic/type don't match"
-    );
-    check_version(&ht, "header")?;
-    Ok(ht)
-}
-
 /// The trailer that the block `bytes` holds, or an error when it holds none. `bytes` has
 /// at least the size of a [`HeaderTrailer`].
 pub(super) fn parse_trailer(bytes: &[u8]) -> Result<HeaderTrailer> {
@@ -453,7 +429,21 @@ pub(super) async fn verify_ht(
     file_size: u64,
 ) -> Result<HeaderTrailer> {
     if !is_trailer {
-        verify_header(file.as_ref()).await
+        let mut bytes = vec![0u8; HEADER_SIZE as usize];
+        let read = file.read_at_into(0, &mut bytes).await?;
+        ensure!(
+            read >= size_of::<HeaderTrailer>(),
+            "failed to read file header."
+        );
+        let (head, _) = bytes.split_at(size_of::<HeaderTrailer>());
+        let ht =
+            HeaderTrailer::read_from_bytes(head).map_err(|_| FileError::msg("Invalid header"))?;
+        ensure!(
+            ht.verify_magic() && ht.is_header(),
+            "header magic/type don't match"
+        );
+        check_version(&ht, "header")?;
+        Ok(ht)
     } else {
         ensure!(file_size >= HEADER_SIZE, "File too small for trailer");
         let trailer_offset = file_size - HEADER_SIZE;

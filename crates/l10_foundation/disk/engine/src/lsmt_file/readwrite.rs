@@ -1,4 +1,5 @@
-// Ported from AgentENV storage/overlaybd/src/lsmt/file/readwrite.rs L1-579 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
+// Ported from AgentENV storage/overlaybd/src/lsmt/file/readwrite.rs L1-255 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
+// Ported from AgentENV storage/overlaybd/src/lsmt/file/readwrite.rs L267-579 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // Ported from AgentENV storage/overlaybd/src/lsmt/file/readwrite.rs L606-766 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // Ported from AgentENV storage/overlaybd/src/lsmt/file/readwrite.rs L812-860 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // Ported from AgentENV storage/overlaybd/src/lsmt/file/readwrite.rs L895-909 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
@@ -32,7 +33,9 @@ use uuid::Uuid;
 use zerocopy::little_endian::U64;
 use zerocopy::{FromBytes, IntoBytes};
 
-use crate::lsmt_file::io::vfile_io::{DirectRead, DirectWrite, FileReader, FileWriter, read_exact};
+use crate::lsmt_file::io::vfile_io::{
+    DirectRead, DirectWrite, FileReader, FileWriter, read_exact, write_exact, write_exact_bytes,
+};
 use crate::lsmt_file::io::virtual_file::VirtualFile;
 use crate::lsmt_file::read_back::check_sealed_layer;
 use crate::lsmt_file::readonly::LSMTReadOnlyFile;
@@ -114,6 +117,10 @@ impl InflightState {
 struct InflightRanges {
     state: parking_lot::Mutex<InflightState>,
     notify: Notify,
+    /// The times that a call has found a range or the index taken and gone to wait, so
+    /// that a test can tell that a call waits.
+    #[cfg(test)]
+    waits: AtomicUsize,
 }
 
 impl InflightRanges {
@@ -121,6 +128,8 @@ impl InflightRanges {
         Self {
             state: parking_lot::Mutex::new(InflightState::default()),
             notify: Notify::new(),
+            #[cfg(test)]
+            waits: AtomicUsize::new(0),
         }
     }
 
@@ -135,6 +144,8 @@ impl InflightRanges {
                     id,
                 };
             }
+            #[cfg(test)]
+            self.waits.fetch_add(1, Ordering::Release);
             notified.await;
         }
     }
@@ -169,6 +180,8 @@ impl InflightRanges {
             if let Ok(Some(guard)) = self.try_acquire_read_if(start, end, true) {
                 return guard;
             }
+            #[cfg(test)]
+            self.waits.fetch_add(1, Ordering::Release);
             notified.await;
         }
     }
@@ -749,33 +762,6 @@ fn layer_end(trailer: &HeaderTrailer) -> Option<u64> {
         .checked_add(HEADER_SIZE)
 }
 
-/// Write data to an already prepared sparse upper without rebuilding its index.
-/// The caller excludes concurrent writes; sealing collects the sparse extents.
-/// It looks at no flag of an [`LSMTFile`]: never call it on a file that was sealed or stopped.
-///
-/// Not in the ported source, which writes at any offset: `offset` and the length must be
-/// multiples of 512, and the write must end inside the virtual size of the header.
-pub async fn write_sparse_upper(
-    file: &crate::lsmt_file::backend::local::LocalFile,
-    offset: u64,
-    data: &[u8],
-) -> Result<usize> {
-    let header = verify_header(file).await?;
-    check_alignment(offset, data.len())?;
-    let virtual_size = header.virtual_size.get();
-    let end = offset.checked_add(data.len() as u64);
-    ensure!(
-        end.is_some_and(|end| end <= virtual_size),
-        "write of {} bytes at offset {offset} ends past the virtual size {virtual_size}",
-        data.len()
-    );
-    let at = HEADER_SIZE.checked_add(offset);
-    let at = at.context("sparse RW data offset overflow")?;
-    let written = file.write_at(at, data).await?;
-    ensure_written(at, written, data.len())?;
-    Ok(written)
-}
-
 /// Not in the ported source, where the fields are those of [`Self`]'s owner: they are
 /// behind an `Arc`, so that the task of a write holds them until it ends.
 pub struct LSMTFile {
@@ -861,6 +847,12 @@ pub struct LsmtState {
 }
 
 impl LSMTFile {
+    /// The times that a call has gone to wait for a range or for the index.
+    #[cfg(test)]
+    pub(crate) fn waits(&self) -> usize {
+        self.state.inflight.waits.load(Ordering::Acquire)
+    }
+
     fn holding(state: LsmtState) -> Self {
         Self {
             state: Arc::new(state),
@@ -944,6 +936,16 @@ impl LSMTFile {
         let data_file_size = rw_data_file.size().await?;
         let rw_layout = Self::rw_layout_from_header(&header)?.ensure_supported()?;
         ensure_whole_sectors(header.virtual_size.get())?;
+        // Not in the ported source: without an index file the mappings of a sparse upper
+        // are its extents, which the file system gives in blocks of its own size. A block
+        // with one written sector would hide the other sectors of the lower layers.
+        ensure!(
+            rw_layout != RwLayout::Sparse
+                || rw_index_file.is_some()
+                || (lower_index.is_none() && lower_layers.is_empty()),
+            "a sparse upper without an index file takes no lower layer: an open takes every \
+             sector of an allocated block as written, and those would hide the lower layers"
+        );
 
         // Not in the ported source, which takes any trailer in the last block for that of
         // a sealed file. The last block of an unsealed file can be a block of the guest:
@@ -1085,6 +1087,10 @@ impl LSMTFile {
             return Err(error);
         }
 
+        // Not in the ported source: what lies past the size of this layer stays hidden,
+        // also from a layer of a larger size that is put on the merge of these.
+        let size = header.virtual_size.get() / ALIGNMENT;
+        let lower_index = lower_index.map(|lower| lower.shared_with_size(size));
         let combo_index = ComboIndex::new(mutable_index, lower_index, rw_tag)?;
         let file_type = rw_layout.file_type();
         // After every refusal, so that an open that is refused changes no file.
@@ -1209,15 +1215,16 @@ impl LSMTFile {
                 "create: the index file is not empty: {index_size} bytes"
             );
         }
+        // Not in the ported source, which looks for the index file after it has written the
+        // header block: a refused call leaves the files as they are.
+        ensure!(
+            rw_index_file.is_some() || sparse_data_size.is_some(),
+            "missing index file for non-sparse LSMT create"
+        );
         write_header_block(&rw_data_file, &header).await?;
 
         if let Some(size) = sparse_data_size {
             rw_data_file.truncate(size).await?;
-        } else {
-            ensure!(
-                rw_index_file.is_some(),
-                "missing index file for non-sparse LSMT create"
-            );
         }
         if let Some(ref idx_file) = rw_index_file {
             let mut idx_header = header;
@@ -1470,6 +1477,14 @@ impl LSMTFile {
         Ok(())
     }
 
+    async fn write_index(&self) -> RwLockWriteGuard<'_, ComboIndex> {
+        #[cfg(test)]
+        if self.index.try_write().is_err() {
+            self.inflight.waits.fetch_add(1, Ordering::Release);
+        }
+        self.index.write().await
+    }
+
     async fn append_index_bytes<W: FileWriter>(
         &self,
         idx: &RwLockWriteGuard<'_, ComboIndex>,
@@ -1484,11 +1499,7 @@ impl LSMTFile {
             // while this one wrote its data.
             self.check_index_appends()?;
             let offset = self.index_append_offset(idx)?;
-            let appended = writer
-                .write(idx_file.as_ref(), offset, bytes)
-                .await
-                .and_then(|written| ensure_written(offset, written, bytes.len()));
-            if let Err(err) = appended {
+            if let Err(err) = write_exact(writer, idx_file.as_ref(), offset, bytes).await {
                 self.index_append_failed.store(true, Ordering::Release);
                 return Err(err);
             }
@@ -1763,7 +1774,7 @@ impl LSMTFile {
                 // disjoint writes run physical I/O concurrently without holding
                 // `self.index`.
                 let (ops, max_append_end, needs_index_update) = {
-                    let idx = self.index.write().await;
+                    let idx = self.write_index().await;
                     let fragments = Self::plan_hybrid_write(&idx.upper, current_offset, chunk_len)?;
                     let mut ops = Vec::with_capacity(fragments.len());
                     let mut max_append_end = 0u64;
@@ -1847,14 +1858,13 @@ impl LSMTFile {
                         end <= chunk.len(),
                         "hybrid write fragment is outside its chunk"
                     );
-                    let written = writer
-                        .write_bytes(
-                            self.rw_data_file.as_ref(),
-                            op.phys_offset,
-                            chunk.slice(op.data_offset..end),
-                        )
-                        .await?;
-                    ensure_written(op.phys_offset, written, op.len)?;
+                    write_exact_bytes(
+                        writer,
+                        self.rw_data_file.as_ref(),
+                        op.phys_offset,
+                        chunk.slice(op.data_offset..end),
+                    )
+                    .await?;
                 }
                 if max_append_end > 0 && self.prealloc_chunk_size.load(Ordering::Relaxed) == 0 {
                     self.writeback
@@ -1881,7 +1891,7 @@ impl LSMTFile {
                             disk_mappings.push(DiskSegmentMapping::from_memory(&m_disk)?);
                         }
                     }
-                    let mut idx = self.index.write().await;
+                    let mut idx = self.write_index().await;
                     self.append_index_mappings_generic(&idx, writer, &disk_mappings)
                         .await?;
                     for m_mem in mem_mappings {
@@ -1896,10 +1906,7 @@ impl LSMTFile {
 
             if self.file_type == LSMTFileType::SparseReadWrite {
                 let phys_offset = HEADER_SIZE + current_offset;
-                let written = writer
-                    .write_bytes(self.rw_data_file.as_ref(), phys_offset, chunk)
-                    .await?;
-                ensure_written(phys_offset, written, chunk_len)?;
+                write_exact_bytes(writer, self.rw_data_file.as_ref(), phys_offset, chunk).await?;
                 let m_mem = SegmentMapping::new(
                     start_blk,
                     (chunk_len / ALIGNMENT_USIZE) as u32,
@@ -1907,7 +1914,7 @@ impl LSMTFile {
                     false,
                     self.rw_tag as u8,
                 );
-                let mut idx = self.index.write().await;
+                let mut idx = self.write_index().await;
                 if self.rw_index_file.is_some() {
                     let mut m_disk = m_mem;
                     m_disk.tag = 0;
@@ -1922,15 +1929,13 @@ impl LSMTFile {
                 continue;
             }
 
-            let mut idx = self.index.write().await;
+            let mut idx = self.write_index().await;
             let phys_offset = self.data_append_offset()?;
             // Not in the ported source, which moves the cursor after the write: a place
             // is taken before anything is written to it, and never given back.
             self.advance_data_append_offset(phys_offset, chunk_len)?;
-            let written = writer
-                .write_bytes(self.rw_data_file.as_ref(), phys_offset, chunk.clone())
-                .await?;
-            ensure_written(phys_offset, written, chunk_len)?;
+            let data_file = self.rw_data_file.as_ref();
+            write_exact_bytes(writer, data_file, phys_offset, chunk.clone()).await?;
             let mut tracker = self.append_digest.lock().await;
             if let Some(state) = tracker.as_mut()
                 && state.absorb(phys_offset, &chunk).is_err()
@@ -2926,16 +2931,6 @@ fn ensure_index_fits(count: usize, limit: u64) -> Result<()> {
     Ok(())
 }
 
-/// Not in the ported source, which does not look at the count of a write of data or of
-/// the index: a write that a file took only part of is an error.
-fn ensure_written(offset: u64, written: usize, len: usize) -> Result<()> {
-    ensure!(
-        written == len,
-        "short write at offset {offset}: {written} of {len} bytes"
-    );
-    Ok(())
-}
-
 /// Not in the ported source, which does not look at the count of a write of the seal.
 async fn write_whole(file: &Arc<dyn VirtualFile>, offset: u64, bytes: &[u8]) -> Result<()> {
     let written = file.write_at(offset, bytes).await?;
@@ -2952,7 +2947,13 @@ impl VirtualFile for LSMTFile {
     async fn read_at(&self, offset: u64, len: usize) -> Result<Bytes> {
         self.ensure_reads_not_moved()?;
         let virtual_size = self.virtual_size.load(Ordering::Acquire);
-        if len == 0 || offset >= virtual_size {
+        if len == 0 {
+            return Ok(Bytes::new());
+        }
+        // The length asked for, as `read_at_into` checks it: the cut below can leave
+        // whole sectors of a length that has a part of one.
+        check_alignment(offset, len)?;
+        if offset >= virtual_size {
             return Ok(Bytes::new());
         }
         let read_len = min(len as u64, virtual_size - offset) as usize;

@@ -7,8 +7,8 @@ use super::helper::*;
 use super::readonly::LSMTReadOnlyFile;
 use super::readwrite::LSMTFile;
 use super::types::*;
-use crate::lsmt_file::error::{Context, FileError, ensure};
-use crate::lsmt_file::error::{FileErrorKind, Result};
+use crate::lsmt_file::error::{Context, FileError, FileErrorKind, Result, ensure};
+use crate::lsmt_file::types::ALIGNMENT;
 use futures_util::stream::{self, StreamExt};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -80,7 +80,9 @@ async fn merge_readonly_indexes(
     .map(|(layer_index, (file, metadata))| async move {
         let result = load_sealed_layer_index(&file, metadata.index_offset, metadata.index_size)
             .await
-            .and_then(|mappings| Ok(ReadOnlyIndex::new(mappings)?));
+            .and_then(|mappings| {
+                Ok(ReadOnlyIndex::new(mappings)?.with_size(metadata.virtual_size / ALIGNMENT))
+            });
         (layer_index, result)
     })
     .buffer_unordered(files.len().min(PARALLEL_LOAD_INDEX))
@@ -193,6 +195,20 @@ pub(super) async fn verify_layer_order(
 // NOTE: the lower_layers.layers order is as following:
 // [top layer, top - 1 layer, ... , bottom layer].
 // Top means the newest (the direct parent of upper) and the bottom means the oldest (base layer).
+/// The returned file opens the files of `upper_layer` again, after its write tasks have
+/// ended. It takes `upper_layer`, also when it refuses: two objects over the same files
+/// would give out the same places of them.
+pub async fn stack_files(
+    upper_layer: LSMTFile,
+    lower_layers: &LSMTReadOnlyFile,
+    check_order: bool,
+) -> Result<LSMTFile> {
+    stack_files_from(&upper_layer, lower_layers, check_order).await
+}
+
+/// [`stack_files`] on a write file that the caller keeps. Its tests read the state in
+/// which the call leaves the first object.
+///
 /// The returned file opens the files of `upper_layer` again. The call waits for the writes,
 /// seals and syncs of `upper_layer` that are in flight, and for an undo of its files, and
 /// holds back the writes, seals and syncs that come while it runs. It also holds back the
@@ -210,7 +226,7 @@ pub(super) async fn verify_layer_order(
 /// A read of a log-structured upper that began before the switch may still end with the old
 /// bytes. `index`, `mapping_count`, `size` and `took_write` still answer from the old
 /// object, the first two as it was at the call.
-pub async fn stack_files(
+pub(super) async fn stack_files_from(
     upper_layer: &LSMTFile,
     lower_layers: &LSMTReadOnlyFile,
     check_order: bool,
@@ -278,7 +294,7 @@ pub async fn open_file_index(file: Arc<dyn VirtualFile>) -> Result<ReadOnlyIndex
     let mappings =
         load_sealed_layer_index(&file, trailer.index_offset.get(), trailer.index_size.get())
             .await?;
-    Ok(ReadOnlyIndex::new(mappings)?)
+    Ok(ReadOnlyIndex::new(mappings)?.with_size(trailer.virtual_size.get() / ALIGNMENT))
 }
 
 pub async fn is_lsmt(file: Arc<dyn VirtualFile>) -> Result<i32> {

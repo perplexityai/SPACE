@@ -2,7 +2,10 @@ load("//bazel:rust.bzl", "space_rust_library", "space_rust_test")
 
 space_rust_library(
     name = "lib",
-    srcs = ["src/lib.rs"],
+    srcs = [
+        "src/bind.rs",
+        "src/lib.rs",
+    ],
     aliases = {
         "//crates/l10_foundation/sql/locator:lib": "pplx_space_sql_locator",
         "//crates/l20_domain/accounts:lib": "pplx_space_accounts",
@@ -29,7 +32,17 @@ space_rust_library(
 space_rust_test(
     name = "unit_test",
     srcs = [
+        "src/bind.rs",
+        "src/bind/abandoned_tests.rs",
+        "src/bind/binding_tests.rs",
+        "src/bind/owner_tests.rs",
+        "src/bind/release_tests.rs",
+        "src/bind/tests.rs",
+        "src/bind_state_schema_tests.rs",
+        "src/in_use_tests.rs",
         "src/lib.rs",
+        "src/mount_facts_schema_tests.rs",
+        "src/owner_schema_tests.rs",
         "src/tests.rs",
     ],
     aliases = {
@@ -40,6 +53,7 @@ space_rust_test(
         "//crates/test_support/db/test/fixtures:lib": "pplx_space_db_test_fixtures",
         "//crates/test_support/test/env:lib": "pplx_space_test_env",
     },
+    compile_data = ["//db:inputs"],
     crate_features = ["default"],
     crate_name = "pplx_space_volume_store",
     crate_root = "src/lib.rs",

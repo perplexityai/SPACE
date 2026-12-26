@@ -400,7 +400,7 @@ async fn write_header_block_refuses_a_short_write() {
     let err = write_header_block(&file, &header_of(RwLayout::LogStructured))
         .await
         .unwrap_err();
-    assert_message(&err, "short write of the header: 4095 of 4096 bytes");
+    assert_message(&err, "a write of 1 byte(s) at offset 4095 took 4095");
 }
 
 /// A buffered file of the file system gets the block, and `verify_ht` reads the header back.

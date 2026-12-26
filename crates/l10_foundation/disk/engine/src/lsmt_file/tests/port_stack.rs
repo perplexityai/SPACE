@@ -7,9 +7,9 @@ use super::port_readwrite_write::{LAYOUTS, pattern};
 use super::port_undo::{Call, Gate, undo_sync_error};
 use crate::lsmt_file::error::{FileError, FileErrorKind, MovedError};
 use crate::lsmt_file::io::virtual_file::VirtualFile;
+use crate::lsmt_file::stack::stack_files_from;
 use crate::lsmt_file::{
-    LSMTFile, LSMTReadOnlyFile, RwLayout, create_file_rw, open_file_ro, stack_files,
-    undo_unfinished_seal,
+    LSMTFile, LSMTReadOnlyFile, RwLayout, create_file_rw, open_file_ro, undo_unfinished_seal,
 };
 use crate::lsmt_index::index::Segment;
 use std::error::Error;
@@ -81,7 +81,9 @@ impl Stacking {
     }
 
     async fn stack(&self) -> LSMTFile {
-        stack_files(&self.old, &self.lower, false).await.unwrap()
+        stack_files_from(&self.old, &self.lower, false)
+            .await
+            .unwrap()
     }
 
     /// What an open of the two files gives after both objects are done with them.
@@ -170,7 +172,7 @@ async fn the_old_object_is_not_stacked_a_second_time() {
         let _stacked = stacking.stack().await;
 
         assert_message(
-            &refused(stack_files(&stacking.old, &stacking.lower, false).await),
+            &refused(stack_files_from(&stacking.old, &stacking.lower, false).await),
             REPLACED,
         );
     }
@@ -190,7 +192,7 @@ async fn a_write_that_waits_for_its_range_is_refused_by_stack_files() {
         stacking.data.reached().await;
         let mut second = pin!(old.write_at(4096, &second_bytes));
         timeout(SHORT, &mut second).await.unwrap_err();
-        let mut stacked = pin!(stack_files(old, &stacking.lower, false));
+        let mut stacked = pin!(stack_files_from(old, &stacking.lower, false));
         assert!(
             timeout(SHORT, &mut stacked).await.is_err(),
             "{layout:?}: stack_files did not wait for the write in flight"
@@ -217,7 +219,7 @@ async fn calls_that_wait_while_stack_files_opens_the_files_are_refused() {
         let stacking = Stacking::unwritten(layout).await;
         let old = &stacking.old;
         stacking.data.hold(Call::Size);
-        let mut stacked = pin!(stack_files(old, &stacking.lower, false));
+        let mut stacked = pin!(stack_files_from(old, &stacking.lower, false));
         assert!(timeout(SHORT, &mut stacked).await.is_err());
         stacking.data.reached().await;
         let bytes = block(2);
@@ -254,7 +256,7 @@ async fn stack_files_waits_for_a_sync_and_refuses_a_file_whose_sync_failed() {
         let mut sync = pin!(stacking.old.sync());
         timeout(SHORT, &mut sync).await.unwrap_err();
         stacking.data.reached().await;
-        let mut stacked = pin!(stack_files(&stacking.old, &stacking.lower, false));
+        let mut stacked = pin!(stack_files_from(&stacking.old, &stacking.lower, false));
         assert!(
             timeout(SHORT, &mut stacked).await.is_err(),
             "{layout:?}: stack_files did not wait for the sync"
@@ -275,7 +277,7 @@ async fn a_failed_stack_files_leaves_the_old_object_as_it_was() {
     for layout in LAYOUTS {
         let stacking = Stacking::new(layout).await;
         stacking.data.fail_next_call();
-        refused(stack_files(&stacking.old, &stacking.lower, false).await);
+        refused(stack_files_from(&stacking.old, &stacking.lower, false).await);
 
         stacking.old.write_at(4096, &block(2)).await.unwrap();
         stacking.old.sync().await.unwrap();
@@ -291,7 +293,7 @@ async fn a_dropped_stack_files_leaves_the_old_object_as_it_was() {
         let stacking = Stacking::new(layout).await;
         stacking.data.hold(Call::Size);
         {
-            let mut stacked = pin!(stack_files(&stacking.old, &stacking.lower, false));
+            let mut stacked = pin!(stack_files_from(&stacking.old, &stacking.lower, false));
             assert!(timeout(SHORT, &mut stacked).await.is_err());
             stacking.data.reached().await;
         }
@@ -306,7 +308,7 @@ async fn a_dropped_stack_files_leaves_the_old_object_as_it_was() {
         timeout(SHORT, &mut write).await.unwrap_err();
         stacking.data.reached().await;
         {
-            let mut stacked = pin!(stack_files(&stacking.old, &stacking.lower, false));
+            let mut stacked = pin!(stack_files_from(&stacking.old, &stacking.lower, false));
             assert!(timeout(SHORT, &mut stacked).await.is_err());
         }
         stacking.data.release();
@@ -336,7 +338,7 @@ async fn an_upper_marked_by_a_failed_undo_is_not_stacked_and_its_object_goes_on(
         let undo = undo_unfinished_seal(data, Some(index), data_len, index_len).await;
         assert!(undo_sync_error(&refused(undo)).is_some(), "{layout:?}");
 
-        let stacked = stack_files(old, &stacking.lower, false).await;
+        let stacked = stack_files_from(old, &stacking.lower, false).await;
         assert!(undo_sync_error(&refused(stacked)).is_some(), "{layout:?}");
 
         old.write_at(4096, &block(2)).await.unwrap();
@@ -478,7 +480,7 @@ async fn a_read_that_waits_while_stack_files_opens_the_files_is_refused() {
         let stacking = Stacking::new(layout).await;
         let old = &stacking.old;
         stacking.data.hold(Call::Size);
-        let mut stacked = pin!(stack_files(old, &stacking.lower, false));
+        let mut stacked = pin!(stack_files_from(old, &stacking.lower, false));
         assert!(timeout(SHORT, &mut stacked).await.is_err());
         stacking.data.reached().await;
         // A held block and one that is not held.
@@ -511,7 +513,7 @@ async fn a_read_in_flight_over_stack_files_gives_the_bytes_of_the_call() {
         let mut read = pin!(old.read_at(0, BLOCK_LEN));
         timeout(SHORT, &mut read).await.unwrap_err();
         stacking.data.reached().await;
-        let mut stacked = pin!(stack_files(old, &stacking.lower, false));
+        let mut stacked = pin!(stack_files_from(old, &stacking.lower, false));
         if layout == RwLayout::LogStructured {
             let stacked = timeout(LIMIT, stacked).await.unwrap().unwrap();
             // The block of the read and one more, before the read goes on.

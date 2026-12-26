@@ -1,6 +1,6 @@
 //! Tests of the refusals and limits that the ported source does not have: what an open
-//! takes from the files, what a create and a stack take, and what a write of the index or
-//! of a sparse upper may leave behind. `Rigged` is a file in memory whose writes a test can
+//! takes from the files, what a create and a stack take, and what a write of the index may
+//! leave behind. `Rigged` is a file in memory whose writes a test can
 //! make fail.
 
 use super::port_readonly::write_layer;
@@ -9,7 +9,6 @@ use crate::lsmt_file::error::{Result, bail};
 use crate::lsmt_file::io::virtual_file::VirtualFile;
 use crate::lsmt_file::{
     LSMTFile, LayerInfo, RwLayout, create_file_rw, open_file_ro, open_file_rw, stack_files,
-    write_sparse_upper,
 };
 use crate::lsmt_index::format::{DiskSegmentMapping, HeaderTrailer};
 use crate::lsmt_index::index::SegmentMapping;
@@ -174,6 +173,34 @@ async fn a_guest_block_like_a_trailer_does_not_stop_a_sparse_upper_with_no_index
     drop(file);
     let file = open_file_rw(upper.data.clone(), None).await;
     assert!(file.is_ok(), "the upper does not open again");
+}
+
+#[tokio::test]
+async fn a_trailer_past_the_virtual_size_is_that_of_a_sealed_sparse_file() {
+    for with_index in [true, false] {
+        let upper = Upper::new();
+        let mut info = upper.info(SPARSE, MIB);
+        if !with_index {
+            info.findex = None;
+        }
+        create_file_rw(info).await.unwrap();
+        let trailer = trailer_block(&upper.data_path());
+        let data = fs::OpenOptions::new()
+            .write(true)
+            .open(upper.data_path())
+            .unwrap();
+        let end = data.metadata().unwrap().len();
+        assert_eq!(end, BLOCK + MIB);
+        data.write_all_at(&trailer, end).unwrap();
+
+        let index: Option<Arc<dyn VirtualFile>> = if with_index {
+            Some(upper.index.clone())
+        } else {
+            None
+        };
+        let err = refused(open_file_rw(upper.data.clone(), index).await);
+        assert_message(&err, "Cannot open a Sealed LSMT file in RW mode.");
+    }
 }
 
 #[tokio::test]
@@ -378,19 +405,13 @@ async fn a_refused_open_keeps_a_torn_index_tail() {
 async fn a_stacked_write_file_keeps_its_uuid() {
     let dir = TempDir::new().unwrap();
     let first = write_layer(&dir, "first", MIB, &[(0, 1)], Uuid::now_v7(), None);
-    let second = write_layer(&dir, "second", MIB, &[(0, 2)], Uuid::now_v7(), None);
     let first = open_file_ro(first).await.unwrap();
-    let second = open_file_ro(second).await.unwrap();
     let upper = Upper::created(LOG, MIB).await;
     let old = upper.open(vec![]).await.unwrap();
     let uuid = old.get_uuid(0).unwrap();
 
-    let stacked = stack_files(&old, &first, false).await.unwrap();
+    let stacked = stack_files(old, &first, false).await.unwrap();
     assert_eq!(stacked.get_uuid(1).unwrap(), uuid);
-    // A refusal of a write file that has lower layers is right too.
-    if let Ok(again) = stack_files(&stacked, &second, false).await {
-        assert_eq!(again.get_uuid(1).unwrap(), uuid);
-    }
 }
 
 #[tokio::test]
@@ -402,47 +423,11 @@ async fn a_second_stack_does_not_lose_the_first_layer() {
     let second = open_file_ro(second).await.unwrap();
     let upper = Upper::created(LOG, MIB).await;
     let old = upper.open(vec![]).await.unwrap();
-    let stacked = stack_files(&old, &first, false).await.unwrap();
+    let stacked = stack_files(old, &first, false).await.unwrap();
     assert_eq!(byte_at(&stacked, 0).await, 1, "the first stack");
 
-    let err = refused(stack_files(&stacked, &second, false).await);
+    let err = refused(stack_files(stacked, &second, false).await);
     assert_message(&err, "stack_files: the write file has lower layers already");
-}
-
-#[tokio::test]
-async fn write_sparse_upper_refuses_an_offset_that_wraps_to_the_header() {
-    let upper = Upper::created(SPARSE, MIB).await;
-    let header = fs::read(upper.data_path()).unwrap();
-    // In a task: with overflow checks the sum panics, and the test shows that as a fail.
-    let data = upper.data.clone();
-    let wrap = u64::MAX - 4095;
-    let written =
-        tokio::spawn(async move { write_sparse_upper(&data, wrap, &[6; 4096]).await.is_err() })
-            .await;
-    assert!(
-        fs::read(upper.data_path()).unwrap() == header,
-        "the write went over the header"
-    );
-    assert!(
-        written.is_ok_and(|refused| refused),
-        "no error was returned"
-    );
-}
-
-#[tokio::test]
-async fn write_sparse_upper_refuses_a_write_past_the_virtual_size() {
-    let upper = Upper::created(SPARSE, MIB).await;
-    let written = write_sparse_upper(&upper.data, MIB, &block(6)).await;
-    let len = fs::metadata(upper.data_path()).unwrap().len();
-    assert_eq!(len, BLOCK + MIB, "the data file grew past the disk");
-    assert!(written.is_err(), "no error was returned");
-}
-
-#[tokio::test]
-async fn write_sparse_upper_refuses_a_part_of_a_sector() {
-    let upper = Upper::created(SPARSE, MIB).await;
-    refused(write_sparse_upper(&upper.data, 1, &block(6)).await);
-    refused(write_sparse_upper(&upper.data, 0, &[6; 100]).await);
 }
 
 #[tokio::test]
@@ -525,4 +510,280 @@ async fn refused_as_outside_the_data(at: u64) {
         format!("{err:?}").contains("a mapping outside the data of the layer"),
         "{err:?}"
     );
+}
+
+/// Tests of what the read-write file asks of the files under it: a write that a file takes
+/// only in part is continued or fails, and a sparse upper without an index file, which an
+/// open cannot recover sector by sector, takes no lower layer.
+mod under {
+    use super::super::port_readwrite_open::{BLOCK, MIB, Upper, assert_message, refused};
+    use crate::lsmt_file::error::Result;
+    use crate::lsmt_file::io::virtual_file::VirtualFile;
+    use crate::lsmt_file::{LSMTFile, LayerInfo, RwLayout, create_file_rw};
+    use crate::lsmt_index::index::{ReadOnlyIndex, SegmentMapping};
+    use async_trait::async_trait;
+    use bytes::Bytes;
+    use std::fs;
+    use std::os::unix::fs::FileExt;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    const SECTOR: usize = 512;
+    const NO_INDEX: &str = "a sparse upper without an index file takes no lower layer: an open takes \
+                            every sector of an allocated block as written, and those would hide the \
+                            lower layers";
+
+    /// A file in memory that takes at most `limit` bytes of a write and says `extra` more
+    /// than it took.
+    struct Short {
+        bytes: parking_lot::Mutex<Vec<u8>>,
+        limit: AtomicUsize,
+        extra: AtomicUsize,
+    }
+
+    impl Short {
+        fn holding(bytes: Vec<u8>) -> Arc<Self> {
+            Arc::new(Self {
+                bytes: parking_lot::Mutex::new(bytes),
+                limit: AtomicUsize::new(usize::MAX),
+                extra: AtomicUsize::new(0),
+            })
+        }
+
+        fn new() -> Arc<Self> {
+            Self::holding(Vec::new())
+        }
+
+        fn take_at_most(&self, limit: usize) {
+            self.limit.store(limit, Ordering::SeqCst);
+        }
+    }
+
+    #[async_trait]
+    impl VirtualFile for Short {
+        async fn read_at(&self, offset: u64, len: usize) -> Result<Bytes> {
+            let bytes = self.bytes.lock();
+            let start = usize::try_from(offset).unwrap().min(bytes.len());
+            let end = start.saturating_add(len).min(bytes.len());
+            Ok(Bytes::copy_from_slice(&bytes[start..end]))
+        }
+
+        async fn write_at(&self, offset: u64, data: &[u8]) -> Result<usize> {
+            // A write that takes nothing must not keep the only thread of the test for good.
+            tokio::task::yield_now().await;
+            let count = data.len().min(self.limit.load(Ordering::SeqCst));
+            let start = usize::try_from(offset).unwrap();
+            let mut bytes = self.bytes.lock();
+            if bytes.len() < start + count {
+                bytes.resize(start + count, 0);
+            }
+            bytes[start..start + count].copy_from_slice(&data[..count]);
+            Ok(count + self.extra.load(Ordering::SeqCst))
+        }
+
+        async fn size(&self) -> Result<u64> {
+            Ok(self.bytes.lock().len() as u64)
+        }
+
+        async fn truncate(&self, size: u64) -> Result<()> {
+            self.bytes.lock().resize(usize::try_from(size).unwrap(), 0);
+            Ok(())
+        }
+    }
+
+    const LAYOUTS: [RwLayout; 3] = [
+        RwLayout::LogStructured,
+        RwLayout::HybridLogStructured,
+        RwLayout::Sparse,
+    ];
+
+    async fn created(layout: RwLayout, data: &Arc<Short>, index: &Arc<Short>) -> Result<LSMTFile> {
+        let mut info = LayerInfo::new(data.clone(), Some(index.clone()), MIB);
+        info.rw_layout = layout;
+        create_file_rw(info).await
+    }
+
+    async fn reopened(data: &Arc<Short>, index: &Arc<Short>) -> LSMTFile {
+        LSMTFile::open(data.clone(), Some(index.clone()), None, vec![])
+            .await
+            .unwrap()
+    }
+
+    async fn bounded<T>(call: impl Future<Output = T>) -> T {
+        tokio::time::timeout(Duration::from_secs(10), call)
+            .await
+            .expect("the call did not end")
+    }
+
+    #[tokio::test]
+    async fn a_write_that_the_files_take_in_parts_is_whole_after_a_reopen() {
+        for layout in LAYOUTS {
+            // Header blocks, data and records each come in parts.
+            let (data, index) = (Short::new(), Short::new());
+            data.take_at_most(SECTOR + 1);
+            index.take_at_most(5);
+            let file = created(layout, &data, &index).await.unwrap();
+            let bytes = vec![7u8; 4 * SECTOR];
+            assert_eq!(file.write_at(BLOCK, &bytes).await.unwrap(), bytes.len());
+            assert_eq!(
+                file.read_at(BLOCK, bytes.len()).await.unwrap(),
+                &bytes[..],
+                "{layout:?}"
+            );
+            drop(file);
+            let file = reopened(&data, &index).await;
+            assert_eq!(
+                file.read_at(BLOCK, bytes.len()).await.unwrap(),
+                &bytes[..],
+                "{layout:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_write_that_a_file_takes_nothing_of_fails_and_is_not_published() {
+        for layout in LAYOUTS {
+            for (of_index, extra) in [(false, 0), (true, 0), (false, 4096), (true, 4096)] {
+                let (data, index) = (Short::new(), Short::new());
+                let file = created(layout, &data, &index).await.unwrap();
+                let stuck = if of_index { &index } else { &data };
+                // With `extra` the file takes a part and says more than it was given.
+                stuck.take_at_most(if extra == 0 { 0 } else { 8 });
+                stuck.extra.store(extra, Ordering::SeqCst);
+                let bytes = vec![7u8; 4 * SECTOR];
+                let written = bounded(file.write_at(BLOCK, &bytes)).await;
+                assert!(
+                    written.is_err(),
+                    "{layout:?} {of_index} {extra}: {written:?}"
+                );
+                let read = file.read_at(BLOCK, bytes.len()).await.unwrap();
+                assert_eq!(
+                    read,
+                    &vec![0u8; bytes.len()][..],
+                    "{layout:?} {of_index} {extra}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_create_whose_header_block_is_not_taken_fails() {
+        for of_index in [false, true] {
+            let (data, index) = (Short::new(), Short::new());
+            let stuck = if of_index { &index } else { &data };
+            stuck.take_at_most(0);
+            let made = bounded(created(RwLayout::LogStructured, &data, &index)).await;
+            assert!(made.is_err(), "{of_index}");
+        }
+    }
+
+    /// The index and the file of one lower layer whose sector `n` is filled with `n + 1`.
+    fn lower() -> (Arc<ReadOnlyIndex>, Arc<Short>, Vec<u8>) {
+        let image: Vec<u8> = (0..16u8).flat_map(|n| [n + 1; SECTOR]).collect();
+        let mut file = vec![0u8; BLOCK as usize];
+        file.extend_from_slice(&image);
+        let mapping = SegmentMapping::new(0, 16, BLOCK / SECTOR as u64, false, 0);
+        let index = Arc::new(ReadOnlyIndex::new(vec![mapping]).unwrap());
+        (index, Short::holding(file), image)
+    }
+
+    /// A sparse upper without an index file, and the path of its data file.
+    async fn sparse_without_index() -> Upper {
+        let upper = Upper::new();
+        let mut info = upper.info(RwLayout::Sparse, MIB);
+        info.findex = None;
+        create_file_rw(info).await.unwrap();
+        upper
+    }
+
+    #[tokio::test]
+    async fn a_sparse_upper_without_an_index_file_takes_no_lower_layer() {
+        for sector in 0..8 {
+            let upper = sparse_without_index().await;
+            let before = fs::read(upper.data_path()).unwrap();
+            let (index, lower_file, image) = lower();
+            let lowers: Vec<Arc<dyn VirtualFile>> = vec![lower_file];
+            let opened = LSMTFile::open(
+                upper.data.clone(),
+                None,
+                Some(index.clone()),
+                lowers.clone(),
+            )
+            .await;
+            match opened {
+                Err(err) => {
+                    assert_message(&err, NO_INDEX);
+                    assert!(fs::read(upper.data_path()).unwrap() == before, "{sector}");
+                }
+                // An open that takes the layer must keep its bytes beside the write.
+                Ok(file) => {
+                    let at = BLOCK + sector * SECTOR as u64;
+                    file.write_at(at, &[0xEE; SECTOR]).await.unwrap();
+                    drop(file);
+                    let file = LSMTFile::open(upper.data.clone(), None, Some(index), lowers)
+                        .await
+                        .unwrap();
+                    let mut want = image[BLOCK as usize..].to_vec();
+                    let from = usize::try_from(sector).unwrap() * SECTOR;
+                    want[from..from + SECTOR].fill(0xEE);
+                    let read = file.read_at(BLOCK, want.len()).await.unwrap();
+                    assert!(
+                        read == want[..],
+                        "sector {sector}: a neighbour lost the lower bytes"
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_sparse_upper_without_an_index_file_takes_neither_half_of_a_lower_layer() {
+        let upper = sparse_without_index().await;
+        fs::OpenOptions::new()
+            .write(true)
+            .open(upper.data_path())
+            .unwrap()
+            .write_all_at(&[0xEE; SECTOR], BLOCK + BLOCK)
+            .unwrap();
+        let before = fs::read(upper.data_path()).unwrap();
+        let (index, lower_file, _) = lower();
+        let only_index = LSMTFile::open(upper.data.clone(), None, Some(index), vec![]).await;
+        assert_message(&refused(only_index), NO_INDEX);
+        let only_file = LSMTFile::open(upper.data.clone(), None, None, vec![lower_file]).await;
+        assert_message(&refused(only_file), NO_INDEX);
+        assert!(fs::read(upper.data_path()).unwrap() == before);
+        LSMTFile::open(upper.data.clone(), None, None, vec![])
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn each_sector_of_an_indexed_sparse_upper_stays_alone_over_two_reopenings() {
+        for sector in 0..8 {
+            let upper = Upper::created(RwLayout::Sparse, MIB).await;
+            let (index, lower_file, image) = lower();
+            let lowers: Vec<Arc<dyn VirtualFile>> = vec![lower_file];
+            let open = || {
+                LSMTFile::open(
+                    upper.data.clone(),
+                    Some(upper.index.clone()),
+                    Some(index.clone()),
+                    lowers.clone(),
+                )
+            };
+            let mut want = image[BLOCK as usize..].to_vec();
+            let from = usize::try_from(sector).unwrap() * SECTOR;
+            want[from..from + SECTOR].fill(0xEE);
+            let file = open().await.unwrap();
+            let at = BLOCK + sector * SECTOR as u64;
+            file.write_at(at, &[0xEE; SECTOR]).await.unwrap();
+            for reopening in 0..2 {
+                drop(open().await.unwrap());
+                let again = open().await.unwrap();
+                let read = again.read_at(BLOCK, want.len()).await.unwrap();
+                assert!(read == want[..], "sector {sector}, reopening {reopening}");
+            }
+        }
+    }
 }

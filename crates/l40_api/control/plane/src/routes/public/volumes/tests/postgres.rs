@@ -1199,11 +1199,18 @@ async fn two_http_deletes_racing_on_one_volume_delete_it_once() -> TestDbResult<
 }
 
 /// A delete that passes the read and then waits for the row, while another
-/// session makes the row 720 hours old and commits. The delete applies the
-/// expiry rule to the row it gets: it deletes nothing and answers the 404 of
-/// an unknown id. Only the database clock and a real row lock show this.
+/// session changes the `created_at` of the row to 720 hours ago and commits.
+/// The delete applies the expiry rule to the row it gets: it deletes nothing
+/// and answers the 404 of an unknown id. Only the database clock and a real
+/// row lock show this.
+///
+/// The concurrent change of `created_at` is what expires the row here. The
+/// rule compares `created_at` with the database's `now()`, which is the
+/// start time of the delete's transaction and stays the same while the
+/// delete waits. So this test does not show a row that gets 720 hours old
+/// only by the time that passes during the wait.
 #[tokio::test]
-async fn an_http_delete_that_waits_while_the_row_expires_is_404_and_leaves_the_row()
+async fn an_http_delete_that_waits_while_a_concurrent_change_of_created_at_expires_the_row_is_404_and_leaves_the_row()
 -> TestDbResult<()> {
     let db = pplx_space_db_test_fixtures::pg_test_db_with_max_connections(4).await?;
     let key = "late-key";
@@ -1323,6 +1330,16 @@ async fn set_bind_of_row(
     Ok(done.rows_affected())
 }
 
+/// A started sandbox of the user of a volume, with its row, and its id. A
+/// bound volume names a sandbox that has its row.
+async fn a_sandbox_with_its_row(pool: &PgPool, user: UserId, org_id: OrgId) -> TestDbResult<Uuid> {
+    let sandbox = pplx_space_sandbox_model::SandboxId::new();
+    let started = pplx_space_sandbox_model::SandboxLifecycle::Started;
+    let seed = crate::test_support::SandboxSeed::new(sandbox, user, org_id, started);
+    crate::test_support::seed_sandbox(pool, seed).await?;
+    Ok(sandbox.as_uuid())
+}
+
 /// A row that is not available is the 409 of a volume in use for a delete,
 /// with the reason `volume_in_use`, and the row stays as it was. To the
 /// database a row is `available` or it is not, so each of the three states
@@ -1338,7 +1355,7 @@ async fn an_http_delete_of_a_row_that_is_not_available_is_409_and_leaves_the_row
     let (http, app, _, id) = app_with_a_volume(&db, key, "bound-1").await?;
     let org_id = OrgId::from_uuid(SEED_ORG_ID);
     let user = user_of_row(&db.pool, id).await?;
-    let sandbox = Some(Uuid::now_v7());
+    let sandbox = Some(a_sandbox_with_its_row(&db.pool, user, org_id).await?);
 
     for (state, reason) in [
         ("attaching", None),
@@ -1400,7 +1417,9 @@ async fn an_http_delete_that_waits_while_the_row_is_bound_is_409_and_leaves_the_
     let db = pplx_space_db_test_fixtures::pg_test_db_with_max_connections(4).await?;
     let key = "late-bound-key";
     let (store, app, _, id) = app_with_a_volume(&db, key, "late-bound-1").await?;
-    let sandbox = Uuid::now_v7();
+    let org_id = OrgId::from_uuid(SEED_ORG_ID);
+    let user = user_of_row(&db.pool, id).await?;
+    let sandbox = a_sandbox_with_its_row(&db.pool, user, org_id).await?;
 
     let side = PgPool::connect(&db.database_url).await?;
     let mut holder = side.begin().await?;

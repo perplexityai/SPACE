@@ -121,7 +121,7 @@ async fn a_write_that_fails_in_the_file_counts_also_on_the_stacked_file() {
     let dir = TempDir::new().unwrap();
     let layer = write_layer(&dir, "layer", MIB, &[(0, 1)], Uuid::now_v7(), None);
     let lower = open_file_ro(layer).await.unwrap();
-    let stacked = stack_files(&file, &lower, false).await.unwrap();
+    let stacked = stack_files(file, &lower, false).await.unwrap();
     assert!(stacked.took_write());
 }
 

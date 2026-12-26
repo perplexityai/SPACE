@@ -2,6 +2,9 @@ name: Bazel Host Tests CI
 
 on:
   workflow_call:
+    secrets:
+      BB_RBE_KEY:
+        required: false
     inputs:
       skip_btrfs:
         type: boolean
@@ -28,7 +31,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  BB_RO_KEY: ${{ vars.BB_RO_KEY }}
+  BB_RBE_KEY: ${{ secrets.BB_RBE_KEY }}
   BB_READ_ONLY: "1"
 
 jobs:
@@ -88,7 +91,7 @@ jobs:
           )
           runner_user="$(id -un)"
           runner_path="${PATH}"
-          preserve_vars="HOME,BAZEL_REAL,BAZEL_REPOSITORY_CACHE,BAZEL_REPO_CONTENTS_CACHE,BB_RO_KEY,BB_READ_ONLY,GITHUB_WORKSPACE,GITHUB_SHA,GITHUB_RUN_ID,GITHUB_RUN_ATTEMPT,GITHUB_EVENT_NAME,GITHUB_REF,GITHUB_REPOSITORY,SPACE_CI_REQUIRE_TEST_PRIVILEGE,SPACE_NOCOW_FIXTURE_DIR,SPACE_NOCOW_TEST_BTRFS_DIR,SPACE_NODEMGR_RECEIVE_TEST_BTRFS_DIR,SPACE_NODEMGR_TEST_BTRFS_DIR,SPACE_RUNNER_FINGERPRINT,SPACE_TEST_DISK_TMPDIR"
+          preserve_vars="HOME,BAZEL_REAL,BAZEL_REPOSITORY_CACHE,BAZEL_REPO_CONTENTS_CACHE,BB_RBE_KEY,BB_READ_ONLY,GITHUB_WORKSPACE,GITHUB_SHA,GITHUB_RUN_ID,GITHUB_RUN_ATTEMPT,GITHUB_EVENT_NAME,GITHUB_REF,GITHUB_REPOSITORY,SPACE_CI_REQUIRE_TEST_PRIVILEGE,SPACE_NOCOW_FIXTURE_DIR,SPACE_NOCOW_TEST_BTRFS_DIR,SPACE_NODEMGR_RECEIVE_TEST_BTRFS_DIR,SPACE_NODEMGR_TEST_BTRFS_DIR,SPACE_RUNNER_FINGERPRINT,SPACE_TEST_DISK_TMPDIR"
           # Weakened Safeguards Are Justified: Rust Clippy and rustfmt lints are enforced in bazel-rust-static-ci.yml; skip them here while clearing test:ci's -privileged-btrfs filter so all 9 privileged btrfs tests run.
           sudo --preserve-env="${preserve_vars}" \
             bash ci/scripts/with-nocow-test-filesystem.sh \
