@@ -192,7 +192,7 @@ fn hyphenated_parent(field: &[u8]) -> Option<Option<Uuid>> {
         .map(Some)
 }
 
-fn fill_uuid_field(dst: &mut [u8], uuid: Option<Uuid>) {
+pub(super) fn fill_uuid_field(dst: &mut [u8], uuid: Option<Uuid>) {
     dst.fill(0);
     if let Some(u) = uuid {
         let s = u.hyphenated().to_string();

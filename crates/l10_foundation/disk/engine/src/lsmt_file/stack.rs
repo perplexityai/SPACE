@@ -150,7 +150,7 @@ pub async fn open_files_ro(files: &[Arc<dyn VirtualFile>]) -> Result<LSMTReadOnl
     let merged = merge_readonly_indexes(files, &metadata).await?;
     build_readonly_stack_from_merged(files, &metadata, merged)
 }
-async fn verify_layer_order(
+pub(super) async fn verify_layer_order(
     layers: &[Arc<dyn VirtualFile>],
     uuids: &[Uuid],
     start_layer: usize,
