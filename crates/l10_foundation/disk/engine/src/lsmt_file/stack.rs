@@ -81,8 +81,9 @@ pub enum MappingsRefused {
         records: u64,
         top: u64,
     },
-    /// The map would pass the top with this layer: `mappings` is what it had
-    /// with the records of the layer added, or what it came to.
+    /// The map could pass the top with this layer: `mappings` is what it had
+    /// with two added for each record of the layer (one on an empty map), as a
+    /// record can cut an older mapping in two, or what it came to.
     #[error("the map would have {mappings} mappings at layer {layer}, over the top of {top}")]
     MapOverTop {
         layer: usize,
@@ -128,7 +129,8 @@ fn full_layer_bytes(volume_bytes: u64) -> u64 {
 
 /// One index for the layers, as [`ReadOnlyIndex::merge`] gives it. They are read and put
 /// into it oldest first, and only a few are kept at a time: as many bytes of records as one
-/// layer that has every block of the volume would have, or 1 MiB if that is more.
+/// layer that has every block of the volume would have, or 1 MiB if that is more. One
+/// index is always read whole, however large.
 async fn merge_readonly_indexes(
     files: &[Arc<dyn VirtualFile>],
     metadata: &[ReadOnlyLayerMetadata],
@@ -183,7 +185,13 @@ async fn merge_readonly_indexes(
             let size = (size > 0).then_some(size);
             let mappings = records.mappings().filter_map(move |m| below(m, size));
             let count = mappings.clone().count();
-            if let Some(asked) = fold.mappings_above(count, top).map_err(FileError::from)? {
+            // Strict: a record can cut an older mapping in two, so it can add two.
+            let most = if fold.is_empty() {
+                count
+            } else {
+                count.saturating_mul(2)
+            };
+            if let Some(asked) = fold.mappings_above(most, top).map_err(FileError::from)? {
                 return Err(over(asked).into());
             }
             fold.push_mappings(mappings, size)

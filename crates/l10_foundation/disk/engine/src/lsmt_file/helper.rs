@@ -652,13 +652,15 @@ pub(super) async fn load_sealed_layer_index(
     let records = read_sealed_records(file, index_offset, count).await?;
     // Not in the ported source, which parses on the runtime thread: an index of millions of
     // records would hold the thread for as long.
-    let mappings = tokio::task::spawn_blocking(move || mappings_of(&records, count, true))
-        .await
-        .context("parse the index")??;
-    for m in &mappings {
-        check_data_place(m, index_offset)?;
-    }
-    Ok(mappings)
+    tokio::task::spawn_blocking(move || -> Result<_> {
+        let mappings = mappings_of(&records, count, true)?;
+        for m in &mappings {
+            check_data_place(m, index_offset)?;
+        }
+        Ok(mappings)
+    })
+    .await
+    .context("parse the index")?
 }
 
 /// The count of the index of a sealed layer, after the checks of its place.
@@ -743,19 +745,23 @@ pub(super) async fn load_sealed_layer_records(
 ) -> Result<SealedRecords> {
     let count = sealed_index_count(file, index_offset, index_size).await?;
     let raw_bytes = read_sealed_records(file, index_offset, count).await?;
-    let (mut floor, mut position) = (0, 0);
-    for bytes in raw_bytes
-        .as_chunks::<{ size_of::<DiskSegmentMapping>() }>()
-        .0
-    {
-        let Some(mut m) = mapping_of(bytes, true)? else {
-            continue;
-        };
-        check_data_place(&m, index_offset)?;
-        admit(&mut m, &mut floor, position)?;
-        position += 1;
-    }
-    Ok(SealedRecords(raw_bytes))
+    tokio::task::spawn_blocking(move || -> Result<_> {
+        let (mut floor, mut position) = (0, 0);
+        for bytes in raw_bytes
+            .as_chunks::<{ size_of::<DiskSegmentMapping>() }>()
+            .0
+        {
+            let Some(mut m) = mapping_of(bytes, true)? else {
+                continue;
+            };
+            check_data_place(&m, index_offset)?;
+            admit(&mut m, &mut floor, position)?;
+            position += 1;
+        }
+        Ok(SealedRecords(raw_bytes))
+    })
+    .await
+    .context("check the index")?
 }
 
 /// The record with which the source fills the counted index of a compacted layer to a
@@ -812,8 +818,12 @@ async fn read_sealed_records(
         return Ok(Vec::new());
     }
     let records = read_records(file, offset, count).await?;
-    CountedCheck::default().take(&records)?;
-    Ok(records)
+    tokio::task::spawn_blocking(move || -> Result<_> {
+        CountedCheck::default().take(&records)?;
+        Ok(records)
+    })
+    .await
+    .context("check the index")?
 }
 
 /// An empty vector with room for `count` items. Where the memory cannot be taken, the
@@ -860,7 +870,11 @@ async fn load_index(
 
     let raw_bytes = read_records(file, offset, count).await?;
 
-    mappings_of(&raw_bytes, count, reset_tag)
+    // Not in the ported source, which parses on the runtime thread: an index of millions of
+    // records would hold the thread for as long.
+    tokio::task::spawn_blocking(move || mappings_of(&raw_bytes, count, reset_tag))
+        .await
+        .context("parse the index")?
 }
 
 /// The mapping of one record. `None` for the record of an unused place.

@@ -585,6 +585,11 @@ impl IndexFold {
         Ok(())
     }
 
+    /// Whether the map has no mapping yet.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.runs.is_empty()
+    }
+
     /// The mappings so far and `more`, where that is above `top`. The lists are
     /// put into one only where their lengths do not already show that it is not.
     pub fn mappings_above(&mut self, more: usize, top: u64) -> Result<Option<usize>, IndexError> {

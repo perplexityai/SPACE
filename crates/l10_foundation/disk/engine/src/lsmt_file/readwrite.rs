@@ -907,6 +907,11 @@ impl LSMTFile {
         let state = Arc::get_mut(&mut self.state).context("the file is already shared")?;
         let own = state.uuids.first().copied().unwrap_or_else(Uuid::nil);
         check_undo_mark(own)?;
+        // Such a writer takes no write until its files are opened again.
+        ensure!(
+            !state.index_append_failed.load(Ordering::Acquire),
+            "stack_files: an append to the index file has failed: open the file again"
+        );
         ensure!(
             state.file_type != LSMTFileType::SparseReadWrite
                 || state.rw_index_file.is_some()
