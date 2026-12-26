@@ -192,7 +192,10 @@ and error evolution, requires a separate crate-level policy before stabilization
   dropping its environment with the output. It closes its stdin and terminal
   descriptors when the process exits; a write still in flight then closes them
   when it returns. A caller-assigned process id stays in use for the whole
-  window. Records live in daemon memory and do not survive a daemon restart.
+  window, even when its record is evicted early: a start that reuses it is
+  refused as `process-replay-expired`. The daemon remembers 4,096
+  evictions, then forgets the one whose process completed first. Records and evicted ids live in daemon memory and do not
+  survive a daemon restart.
 
 This crate retains the running daemon contract. Embedders must provide isolation,
 authorization, account provisioning, final descendant teardown and a Tokio runtime

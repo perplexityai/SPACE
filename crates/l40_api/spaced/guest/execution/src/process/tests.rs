@@ -1411,6 +1411,115 @@ async fn a_repeated_start_whose_process_is_gone_says_its_replay_expired() {
     shut_down(&service).await;
 }
 
+// A record evicted under pressure leaves its process id claimed until its
+// retention would have ended: a start that reuses the id under a new key must
+// not run the command again.
+#[tokio::test]
+async fn an_evicted_process_id_stays_claimed_until_its_retention_ends() {
+    let service = cancellation_service();
+    let start = |key: &str, process_id: &str| {
+        Process::start(
+            &service,
+            Request::new(StartRequest {
+                command: vec!["/bin/sh".into(), "-c".into(), "exit 0".into()],
+                idempotency_key: Some(key.into()),
+                process_id: Some(process_id.into()),
+                ..Default::default()
+            }),
+        )
+    };
+    let mut events = start("first", "evicted")
+        .await
+        .expect("first start")
+        .into_inner();
+    while let Some(event) = events.next().await {
+        event.expect("first start's events");
+    }
+    drop(events);
+    let registry = &service.inner.processes;
+    // The process task may hold the record's slot briefly after the exit.
+    let held = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut held = Vec::new();
+        while !registry.records.is_empty() {
+            if let Ok(reservation) = registry.reserve() {
+                held.push(reservation);
+            }
+            tokio::task::yield_now().await;
+        }
+        held
+    })
+    .await
+    .expect("pressure evicts the completed record");
+    drop(held);
+
+    // A start's own reservation can evict the id it is about to claim.
+    assert!(matches!(
+        registry.claim(&ProcessId::parse("evicted").unwrap()),
+        Err(ProcessIdTaken::Evicted)
+    ));
+    let Err(error) = start("second", "evicted").await else {
+        panic!("an evicted process id must not start again");
+    };
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition, "{error:?}");
+    assert_eq!(
+        start_reason(&error),
+        Some(pplx_space_guest_process::status::PROCESS_REPLAY_EXPIRED)
+    );
+
+    // The refusal leaves another process's record alone, even with no free slot.
+    let events = start("survivor", "survivor").await.expect("survivor start");
+    let events = events.into_inner().collect::<Vec<_>>().await;
+    assert!(events.iter().all(Result::is_ok), "{events:?}");
+    let slots = registry.record_slots.available_permits();
+    let _held = registry
+        .record_slots
+        .try_acquire_many(slots.try_into().unwrap())
+        .expect("every free slot");
+    assert!(start("fourth", "evicted").await.is_err());
+    let survivor = ProcessId::parse("survivor").unwrap();
+    assert!(registry.is_published(&survivor));
+    // An eviction that resumes late can name an earlier process with this id.
+    registry.remove_completed(&survivor, tokio::time::Instant::now());
+    assert!(registry.is_published(&survivor));
+
+    for completed_at in registry.evicted_ids().0.values_mut() {
+        *completed_at -= COMPLETED_PROCESS_RETENTION + Duration::from_secs(1);
+    }
+    start("third", "evicted")
+        .await
+        .expect("the id is free once its retention ends");
+    service.cancel();
+}
+
+#[test]
+fn evicted_process_ids_expire_on_their_own_and_are_bounded() {
+    let mut evicted = EvictedProcessIds::default();
+    let now = tokio::time::Instant::now();
+    let id = |n: usize| ProcessId::parse(format!("process-{n}")).unwrap();
+    evicted.insert(id(0), now);
+    evicted.insert(
+        id(1),
+        now - COMPLETED_PROCESS_RETENTION - Duration::from_secs(1),
+    );
+    assert!(evicted.contains(&id(0)));
+    assert!(!evicted.contains(&id(1)), "an older claim expires first");
+    evicted.insert(
+        id(0),
+        now - COMPLETED_PROCESS_RETENTION - Duration::from_secs(1),
+    );
+    assert!(
+        evicted.contains(&id(0)),
+        "a late eviction keeps the newer claim"
+    );
+
+    for n in 1..=EVICTED_PROCESS_ID_LIMIT {
+        evicted.insert(id(n), now + Duration::from_millis(1));
+    }
+    assert_eq!(evicted.0.len(), EVICTED_PROCESS_ID_LIMIT);
+    assert!(!evicted.contains(&id(0)), "the oldest id is forgotten");
+    assert!(evicted.contains(&id(EVICTED_PROCESS_ID_LIMIT)));
+}
+
 fn start_reason(status: &Status) -> Option<&str> {
     status
         .metadata()
