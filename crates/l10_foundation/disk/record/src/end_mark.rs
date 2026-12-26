@@ -159,21 +159,31 @@ fn publish(end: &File, pending: &str, file: &mut File, mark: &EndMark) -> io::Re
     } = mark;
     writeln!(file, "v1 {device_id} {owner_tag} {boot_id}")?;
     file.sync_all()?;
+    // Held to the close of the directory, so that no clear removes this mark on
+    // the strength of the one that was there before.
+    end.lock()?;
     renameat(end, pending, end, END_MARK_FILE)?;
     end.sync_all()
 }
 
-/// Removes the mark, for a caller that has seen the device gone.
-pub fn clear_end_mark(directory: &Path) -> io::Result<()> {
+/// Removes the mark `seen`, for a caller that has seen the device it names
+/// gone. `Ok(false)`: the mark there is another one and stays. A mark that does
+/// not read is an error and stays too.
+pub fn clear_end_mark(directory: &Path, seen: &EndMark) -> io::Result<bool> {
     let end = match open_end_dir(directory) {
         Ok(end) => end,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(true),
         Err(error) => return Err(error),
     };
-    match remove(&end, END_MARK_FILE)? {
-        true => end.sync_all(),
-        false => Ok(()),
+    end.lock()?;
+    match read_end_mark(directory)? {
+        Some(there) if there != *seen => return Ok(false),
+        _ => {}
     }
+    if remove(&end, END_MARK_FILE)? {
+        end.sync_all()?;
+    }
+    Ok(true)
 }
 
 /// `false` when there was nothing of the name.

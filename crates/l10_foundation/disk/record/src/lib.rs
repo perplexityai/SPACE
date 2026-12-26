@@ -51,10 +51,10 @@ pub use end_mark::{
     write_end_mark,
 };
 pub use run_mark::{
-    RunMark, RunWord, Takeover, WordTrouble, Written, begin_run_mark_check, end_run_mark_check,
-    end_run_mark_check_of_ended, look_at_run_mark, read_run_mark, read_takeover,
-    remove_run_mark_unless_failed, run_mark_path, run_mark_unbegun, run_mark_unbegun_path,
-    set_run_mark_failed, takeover_path, write_takeover,
+    CheckProof, Flush, RunMark, RunWord, Takeover, WordTrouble, Written, begin_run_mark_check,
+    end_run_mark_check, end_run_mark_check_of_ended, look_at_run_mark, read_run_mark,
+    read_takeover, remove_run_mark_unless_failed, run_mark_path, run_mark_unbegun,
+    run_mark_unbegun_path, set_run_mark_failed, takeover_path, write_takeover,
 };
 
 /// The format version that this crate reads and writes.

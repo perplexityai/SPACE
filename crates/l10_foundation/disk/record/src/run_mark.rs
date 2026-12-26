@@ -8,16 +8,18 @@
 //! A check has the last byte of the file for itself. A flush writes the word
 //! only, so no flush takes the mark of a check away, however late it ends.
 
+use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read as _, Write as _};
 use std::os::unix::fs::MetadataExt as _;
 use std::os::unix::fs::{FileExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
 use std::time::Duration;
 
+use tokio::sync::watch;
 use uuid::Uuid;
 
 /// The words, all of one length.
@@ -64,6 +66,19 @@ pub enum RunWord {
     Checking,
     /// Good, and more: a check after the program's end went well.
     Passed,
+}
+
+/// How far a flush that went well shows that no write was lost. A flush that
+/// failed is neither: its caller calls [`set_run_mark_failed`] and never ends
+/// a check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckProof {
+    /// The flush went well, and it shows that no write was lost up to the
+    /// program's end.
+    UpToProgramEnd,
+    /// The flush went well, but it does not show that no write was lost as far
+    /// as the program's end.
+    NotUpToProgramEnd,
 }
 
 /// The content of the file.
@@ -117,6 +132,11 @@ pub fn takeover_path(socket: &Path, volume: Uuid) -> PathBuf {
 }
 
 /// Puts the file in place as a whole, and syncs it.
+///
+/// Calls for one path may overlap. Each one publishes only the file that it
+/// made and synced itself, under a name of its own, and the file of the last
+/// rename stays. A process that ends inside a call can leave that file behind;
+/// nothing reads it.
 pub fn write_takeover(path: &Path, takeover: &Takeover) -> io::Result<()> {
     let Takeover {
         recovery_at_ms: at,
@@ -128,18 +148,22 @@ pub fn write_takeover(path: &Path, takeover: &Takeover) -> io::Result<()> {
         "v1 {at} {} {} {} {} {boot_id}\n",
         data.0, data.1, index.0, index.1
     );
-    let pending = path.with_extension("takeover.pending");
-    let mut options = OpenOptions::new();
-    let mut file = options
+    let pending = path.with_extension(format!("takeover.{}.pending", Uuid::now_v7().simple()));
+    let mut file = OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(true)
+        .create_new(true)
         .open(&pending)?;
     // The server may run as another user.
-    file.set_permissions(fs::Permissions::from_mode(0o644))?;
-    file.write_all(line.as_bytes())?;
-    file.sync_all()?;
-    fs::rename(&pending, path)?;
+    let published = file
+        .set_permissions(fs::Permissions::from_mode(0o644))
+        .and_then(|()| file.write_all(line.as_bytes()))
+        .and_then(|()| file.sync_all())
+        .and_then(|()| fs::rename(&pending, path));
+    if published.is_err() {
+        // This call's own file. Its error is the one to report.
+        let _ = fs::remove_file(&pending);
+    }
+    published?;
     let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
     File::open(parent)?.sync_all()
 }
@@ -300,6 +324,17 @@ fn still_named(file: &File, path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Locks the file, unless `path` no longer names it: it was replaced or
+/// removed, and nobody reads what is written there.
+fn lock_named(file: &File, path: &Path) -> io::Result<()> {
+    file.lock()?;
+    let named = still_named(file, path);
+    if named.is_err() {
+        file.unlock()?;
+    }
+    named
+}
+
 /// Changes the word under the lock of the file, which holds across processes.
 /// Failed stays, and a word with other bytes becomes failed: what it said is
 /// lost. A read that gives an error says nothing of the word, so only failed,
@@ -308,7 +343,7 @@ fn still_named(file: &File, path: &Path) -> io::Result<()> {
 /// `Ok(true)`: the file says failed now. A file that `path` no longer names
 /// gives an error, whatever it took.
 fn change(file: &File, path: &Path, word: &[u8; 6]) -> Result<bool, Unstored> {
-    file.lock().map_err(Unstored::Write)?;
+    lock_named(file, path).map_err(Unstored::Write)?;
     let changed = match read_again(|| read_file(file)) {
         Ok(Written {
             word: RunWord::Failed,
@@ -345,6 +380,10 @@ fn change(file: &File, path: &Path, word: &[u8; 6]) -> Result<bool, Unstored> {
 
 /// Puts failed into the file of a volume. It is for a caller that heard of an
 /// error and must store it before it answers. With no file it is an error.
+///
+/// It does not ask which serve the word is of. The caller drops a report of a
+/// failure that is older than that serve: one from an earlier run would mark
+/// its successor failed.
 pub fn set_run_mark_failed(path: &Path) -> io::Result<()> {
     match change(&open(path)?, path, FAILED) {
         Ok(_) => Ok(()),
@@ -365,82 +404,170 @@ pub fn set_run_mark_failed(path: &Path) -> io::Result<()> {
 pub fn remove_run_mark_unless_failed(path: &Path, held: Option<&File>) -> io::Result<bool> {
     let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
     let sync = || File::open(parent)?.sync_all();
-    let there = match fs::symlink_metadata(path) {
-        Ok(there) => there,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return sync().map(|()| false),
-        Err(error) => return Err(error),
-    };
-    if let Some(held) = held {
-        let held = held.metadata()?;
-        if (held.dev(), held.ino()) != (there.dev(), there.ino()) {
+    loop {
+        // Held to the removal, so that no holder stores failed in between. A
+        // word that cannot be opened or locked takes no store either way.
+        let locked = open_as(path, false).ok().filter(|file| file.lock().is_ok());
+        if let Some(file) = &locked
+            && file.metadata()?.nlink() == 0
+        {
+            // Replaced while this waited: the word at the path is another.
+            continue;
+        }
+        let there = match fs::symlink_metadata(path) {
+            Ok(there) => there,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return sync().map(|()| false);
+            }
+            Err(error) => return Err(error),
+        };
+        if let Some(held) = held {
+            let held = held.metadata()?;
+            if (held.dev(), held.ino()) != (there.dev(), there.ino()) {
+                return Ok(false);
+            }
+        }
+        let said = match &locked {
+            Some(file) => read_again(|| read_file(file)),
+            None => read_again(|| read_file(&open_as(path, false)?)),
+        };
+        if matches!(said, Ok(written) if written.word == RunWord::Failed) {
             return Ok(false);
         }
+        match fs::remove_file(path) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+            _ => {}
+        }
+        return sync().map(|()| true);
     }
-    let said = look_at_run_mark(path);
-    if matches!(said, Ok(Some(written)) if written.word == RunWord::Failed) {
-        return Ok(false);
-    }
-    match fs::remove_file(path) {
-        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
-        _ => {}
-    }
-    sync().map(|()| true)
 }
 
 /// Stores that the files are about to be flushed by another than the server
 /// of the volume: that flush can take the one report of a lost write with it.
 /// Gives the word that was there when it was good, passed or in a flush. Only
 /// then may [`end_run_mark_check`] follow. A failed word and a check that is
-/// open stay as they are. An error means that nothing is stored, so the flush
+/// open stay as they are. A flush that the end of a check still finds is left
+/// by [`end_run_mark_check`] and made failed by
+/// [`end_run_mark_check_of_ended`]. An error means that nothing is stored, so the flush
 /// must not run.
 pub fn begin_run_mark_check(path: &Path) -> io::Result<Option<RunWord>> {
     let file = open(path)?;
-    file.lock()?;
+    lock_named(&file, path)?;
     let begun = read_file(&file).and_then(|written| match written.word {
         was @ (RunWord::Good | RunWord::Passed | RunWord::Flushing) => file
             .write_all_at(&[CHECK_OPEN], CHECK_AT as u64)
             .map(|()| Some(was)),
         RunWord::Failed | RunWord::Checking => Ok(None),
     });
+    let begun = begun.and_then(|was| still_named(&file, path).map(|()| was));
     let unlocked = file.unlock();
     unlocked.and(begun)
 }
 
-/// Ends a check that went well: `passed` when it shows that no write was lost
-/// up to the program's end. A flush or failed word stays.
-pub fn end_run_mark_check(path: &Path, passed: bool) -> io::Result<()> {
-    end_check(path, passed, false)
+/// Ends a check whose flush went well. With [`CheckProof::UpToProgramEnd`] a
+/// good word is then passed, with [`CheckProof::NotUpToProgramEnd`] it is
+/// good. A flush or failed word stays. `owner_tag` and `boot_id` are those of
+/// the serve that was checked: the word of another one is left as it is, and
+/// the call is an error.
+///
+/// A failed sync or flush is never made good: its caller calls
+/// [`set_run_mark_failed`], which stays for good, and never ends the check.
+pub fn end_run_mark_check(
+    path: &Path,
+    owner_tag: u64,
+    boot_id: &str,
+    proof: CheckProof,
+) -> io::Result<()> {
+    end_check(path, owner_tag, boot_id, proof, false)
 }
 
-/// Ends a check that went well and began when the writer had ended: the word
-/// is then passed, also over a flush that the writer never ended. A failed
-/// word stays.
-pub fn end_run_mark_check_of_ended(path: &Path) -> io::Result<()> {
-    end_check(path, true, true)
+/// Ends a check whose flush went well and that began when the writer had
+/// ended: a good word is then passed. A word left at flush becomes failed, for
+/// good: the writer never ended that flush well, and the report of a lost write
+/// may be gone with it. The call is `Ok` then too, so only the word says what
+/// came of it. A failed word stays. It names the serve as
+/// [`end_run_mark_check`] does.
+pub fn end_run_mark_check_of_ended(path: &Path, owner_tag: u64, boot_id: &str) -> io::Result<()> {
+    end_check(path, owner_tag, boot_id, CheckProof::UpToProgramEnd, true)
 }
 
-fn end_check(path: &Path, passed: bool, ended: bool) -> io::Result<()> {
+fn end_check(
+    path: &Path,
+    owner_tag: u64,
+    boot_id: &str,
+    proof: CheckProof,
+    ended: bool,
+) -> io::Result<()> {
     let file = open(path)?;
-    file.lock()?;
+    lock_named(&file, path)?;
     let stored = read_file(&file).and_then(|written| {
+        if written.owner_tag != owner_tag || written.boot_id != boot_id {
+            return Err(io::Error::other(
+                "the word of the writes is of another serve",
+            ));
+        }
         if written.word != RunWord::Checking {
             return Ok(());
         }
         let mut word = [0; 6];
         file.read_exact_at(&mut word, 0)?;
         // The word first: a process that ends here leaves the check open.
-        if word == *GOOD || word == *PASSED || (ended && word == *FLUSHING) {
-            file.write_all_at(if passed { PASSED } else { GOOD }, 0)?;
+        if ended && word == *FLUSHING {
+            file.write_all_at(FAILED, 0)?;
+        } else if word == *GOOD || word == *PASSED {
+            let proven = match proof {
+                CheckProof::UpToProgramEnd => PASSED,
+                CheckProof::NotUpToProgramEnd => GOOD,
+            };
+            file.write_all_at(proven, 0)?;
         }
         file.write_all_at(&[NO_CHECK], CHECK_AT as u64)
     });
+    let stored = stored.and_then(|()| still_named(&file, path));
     let unlocked = file.unlock();
     unlocked.and(stored)
 }
 
-#[derive(Default)]
+/// One flush that [`RunMark::begin_flush`] began. It goes back to
+/// [`RunMark::end_flush`] or [`RunMark::flush_not_run`]. To drop it instead,
+/// as a panic does, is [`RunMark::fail`]: the flush may have lost a write and
+/// nobody is left to tell.
+#[must_use = "a flush that is dropped without an end counts as failed"]
+pub struct Flush {
+    number: u64,
+    /// `None` once the flush was ended.
+    core: Option<Arc<Core>>,
+}
+
+impl std::fmt::Debug for Flush {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_tuple("Flush").field(&self.number).finish()
+    }
+}
+
+impl Drop for Flush {
+    fn drop(&mut self) {
+        if let Some(core) = self.core.take() {
+            core.fail();
+        }
+    }
+}
+
+/// What a flush that waits for earlier ones looks at.
+#[derive(Clone, Copy)]
+struct Progress {
+    /// The number of the oldest flush under way, `u64::MAX` with none.
+    oldest: u64,
+    failed: bool,
+}
+
 struct State {
-    flushes: usize,
+    /// The word, held open.
+    file: File,
+    /// The numbers of the flushes under way.
+    under_way: BTreeSet<u64>,
+    /// The number of the next flush.
+    next: u64,
     failed: bool,
     /// A change could not be written.
     unwritable: bool,
@@ -450,25 +577,38 @@ struct State {
 
 /// The file of a volume, held open by the server of the volume.
 pub struct RunMark {
-    file: File,
-    path: PathBuf,
+    core: Arc<Core>,
     /// See [`Self::took_over_passed`].
     passed: bool,
+}
+
+/// What a [`RunMark`] shares with the flushes it began.
+struct Core {
+    path: PathBuf,
     state: Mutex<State>,
+    progress: watch::Sender<Progress>,
     report: OnceLock<fn(&Path, WordTrouble)>,
 }
 
 impl RunMark {
-    /// Makes the file with the word good, for the first start of a device. A
+    /// Makes the file with the word good, for the first start of a device.
+    /// `opened` is the file that the caller keeps from that start until the
+    /// volume ends well: while it is there, or cannot be looked at, no word is
+    /// made, since an absent word then says that one was lost. A
     /// word that is there and is not good stays, and the call is an error: a
     /// failed word, a flush or a check that has not ended and a file that does
     /// not read all say that a write may be lost.
-    pub fn create(path: &Path, owner_tag: u64, boot_id: &str) -> io::Result<Self> {
-        // Locked until the rename, so that no holder that has not yet read the
-        // word stores a failure in between.
+    pub fn create(path: &Path, owner_tag: u64, boot_id: &str, opened: &Path) -> io::Result<Self> {
+        match fs::symlink_metadata(opened) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+            Ok(_) => return Err(io::Error::other("the volume was started before")),
+        }
+        // Locked until the rename. A holder that waits for this lock then finds
+        // a file without a name, and its change fails.
         let old = match open(path) {
             Ok(old) => {
-                old.lock()?;
+                lock_named(&old, path)?;
                 let written = read_again(|| read_file(&old))?;
                 if !matches!(written.word, RunWord::Good | RunWord::Passed)
                     || run_mark_unbegun(path, written.owner_tag)
@@ -480,21 +620,27 @@ impl RunMark {
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
             Err(error) => return Err(error),
         };
+        let bytes = encode(GOOD, owner_tag, boot_id)?;
+        // A name of this call's own, so that it publishes its own file only.
         let mut name = OsString::from(path);
-        name.push(".new");
+        name.push(format!(".{}.new", Uuid::now_v7().simple()));
         let made = PathBuf::from(name);
-        match fs::remove_file(&made) {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
-            _ => {}
-        }
         let file = OpenOptions::new()
             .read(true)
             .write(true)
             .create_new(true)
             .mode(0o600)
             .open(&made)?;
-        file.write_all_at(&encode(GOOD, owner_tag, boot_id)?, 0)?;
-        fs::rename(&made, path)?;
+        // With no old word there is no lock that orders two starts: a link
+        // does not replace, so only one of them puts its word there.
+        let published = file.write_all_at(&bytes, 0).and_then(|()| match old {
+            Some(_) => fs::rename(&made, path),
+            None => fs::hard_link(&made, path),
+        });
+        if published.is_err() || old.is_none() {
+            let _ = fs::remove_file(&made);
+        }
+        published?;
         drop(old);
         Ok(Self::held(file, path, false))
     }
@@ -515,7 +661,7 @@ impl RunMark {
         let file = open(path)?;
         // Read and written under one lock, so that a failure that another
         // process stores in between is not written over.
-        file.lock()?;
+        lock_named(&file, path)?;
         let taken = read_again(|| read_file(&file)).and_then(|written| {
             if !matches!(written.word, RunWord::Good | RunWord::Passed)
                 || written.boot_id != boot_id
@@ -535,22 +681,192 @@ impl RunMark {
     }
 
     fn held(file: File, path: &Path, passed: bool) -> Self {
-        Self {
-            file,
+        let core = Core {
             path: path.to_owned(),
-            passed,
-            state: Mutex::default(),
+            state: Mutex::new(State {
+                file,
+                under_way: BTreeSet::new(),
+                next: 0,
+                failed: false,
+                unwritable: false,
+                unread: false,
+            }),
+            progress: watch::Sender::new(Progress {
+                oldest: u64::MAX,
+                failed: false,
+            }),
             report: OnceLock::new(),
+        };
+        Self {
+            core: Arc::new(core),
+            passed,
         }
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+        self.core.state()
     }
 
     /// Who is told of a [`WordTrouble`]. The first call counts.
     pub fn report_to(&self, report: fn(&Path, WordTrouble)) {
-        let _ = self.report.set(report);
+        let _ = self.core.report.set(report);
+    }
+
+    /// Whether this server took the word over from a check that had passed
+    /// for its own owner tag: no write was lost up to the earlier server's end.
+    pub fn took_over_passed(&self) -> bool {
+        self.passed
+    }
+
+    /// Before a flush of the write file begins. `None`: the volume has failed
+    /// or the word did not take it, so the flush must not run, and no end of
+    /// it follows.
+    pub fn begin_flush(&self) -> Option<Flush> {
+        let mut state = self.state();
+        let begun = !state.failed && self.core.write(&mut state, FLUSHING);
+        let flush = begun.then(|| {
+            let number = state.next;
+            state.next += 1;
+            state.under_way.insert(number);
+            Flush {
+                number,
+                core: Some(Arc::clone(&self.core)),
+            }
+        });
+        self.core.publish(&state);
+        flush
+    }
+
+    /// After a flush has ended. The call itself counts it out and writes the
+    /// word, which is good only when no flush is under way and nothing has
+    /// failed. It is done also when the answer is never awaited.
+    ///
+    /// The answer comes when every flush begun before this call has ended;
+    /// one begun later does not extend the wait. An earlier one can hold the
+    /// report of a lost write of this flush. `true`: this flush was good, the
+    /// word took its end and nothing has failed by then. `false`: it must not
+    /// be answered as good. [`Self::fail`], a failed flush and a word that
+    /// cannot be written release every waiter with `false`.
+    ///
+    /// Whoever awaits the answer must not be needed by another flush to reach
+    /// its end: a caller that ends flushes one after another on one task must
+    /// await the answer elsewhere.
+    pub fn end_flush(
+        &self,
+        mut flush: Flush,
+        good: bool,
+    ) -> impl Future<Output = bool> + Send + use<> {
+        let mut state = self.state();
+        state.under_way.remove(&flush.number);
+        let stored = if good {
+            // Written also while another flush runs: another holder of the
+            // file may have put failed there.
+            let word = if state.under_way.is_empty() {
+                GOOD
+            } else {
+                FLUSHING
+            };
+            !state.failed && self.core.write(&mut state, word)
+        } else {
+            state.failed = true;
+            self.core.write(&mut state, FAILED);
+            false
+        };
+        // All under way now were begun before this call.
+        let (before, clear) = (state.next, state.under_way.is_empty());
+        self.core.publish(&state);
+        let mut progress = self.core.progress.subscribe();
+        drop(state);
+        // Ended: only now, so that a panic before here fails the volume.
+        flush.core = None;
+        async move {
+            if !stored || clear {
+                return stored;
+            }
+            let ended = progress.wait_for(|now| now.failed || now.oldest >= before);
+            // An error: nothing is left that could say how they ended.
+            ended.await.is_ok_and(|now| !now.failed)
+        }
+    }
+
+    /// A flush was begun and did not run. Nothing is written: the file stays
+    /// not good until a flush that did run ends well. If the writer ends
+    /// first, [`end_run_mark_check_of_ended`] makes it failed.
+    pub fn flush_not_run(&self, mut flush: Flush) {
+        let mut state = self.state();
+        state.under_way.remove(&flush.number);
+        self.core.publish(&state);
+        drop(state);
+        flush.core = None;
+    }
+
+    /// A write or a flush failed. It is in the file when this returns, unless
+    /// [`Self::is_unwritable`].
+    pub fn fail(&self) {
+        self.core.fail();
+    }
+
+    /// Whether this process has stored or heard of a failure. It reads no file.
+    pub fn has_failed(&self) -> bool {
+        self.state().failed
+    }
+
+    /// The word in the file that this server holds. A file that no path names
+    /// any more holds none.
+    fn held_word(file: &File) -> io::Result<Written> {
+        let written = read_again(|| read_file(file))?;
+        match file.metadata()?.nlink() {
+            0 => Err(io::Error::from(io::ErrorKind::InvalidData)),
+            _ => Ok(written),
+        }
+    }
+
+    /// Whether this process or the file says failed. A word that is damaged,
+    /// replaced or removed counts as failed. With an error it is not known.
+    pub fn is_failed(&self) -> io::Result<bool> {
+        let mut state = self.state();
+        if !state.failed {
+            match Self::held_word(&state.file) {
+                Ok(written) => state.failed = written.word == RunWord::Failed,
+                Err(error) if error.kind() == io::ErrorKind::InvalidData => return Ok(true),
+                Err(error) => return Err(error),
+            }
+            self.core.publish(&state);
+        }
+        Ok(state.failed)
+    }
+
+    /// Whether the file says good now.
+    pub fn reads_good(&self) -> bool {
+        self.says_good().unwrap_or(false)
+    }
+
+    /// The same, with an error when it is not known what the file says.
+    pub fn says_good(&self) -> io::Result<bool> {
+        let state = self.state();
+        if state.failed {
+            return Ok(false);
+        }
+        match Self::held_word(&state.file) {
+            // A check that was asked for and has not begun: see
+            // [`run_mark_unbegun_path`].
+            Ok(written) => Ok(matches!(written.word, RunWord::Good | RunWord::Passed)
+                && !run_mark_unbegun(&self.core.path, written.owner_tag)),
+            Err(error) if error.kind() == io::ErrorKind::InvalidData => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// A change could not be written, so the file may say good although a
+    /// write has failed. Every later write and flush must fail.
+    pub fn is_unwritable(&self) -> bool {
+        self.state().unwritable
+    }
+}
+
+impl Core {
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn report(&self, trouble: WordTrouble) {
@@ -559,9 +875,17 @@ impl RunMark {
         }
     }
 
+    /// Tells the flushes that wait what has changed.
+    fn publish(&self, state: &State) {
+        self.progress.send_replace(Progress {
+            oldest: state.under_way.first().copied().unwrap_or(u64::MAX),
+            failed: state.failed,
+        });
+    }
+
     /// `false`: the word did not take it, or it says failed.
     fn write(&self, state: &mut State, word: &[u8; 6]) -> bool {
-        match change(&self.file, &self.path, word) {
+        match change(&state.file, &self.path, word) {
             Ok(failed) => {
                 state.unread = false;
                 state.failed |= failed;
@@ -584,7 +908,7 @@ impl RunMark {
                 // A word that is left could be taken over, or be made good or
                 // passed by another. With none, a volume that a server left
                 // open is refused.
-                if let Err(error) = remove_run_mark_unless_failed(&self.path, Some(&self.file)) {
+                if let Err(error) = remove_run_mark_unless_failed(&self.path, Some(&state.file)) {
                     self.report(WordTrouble::NotRemoved(error.kind()));
                 }
                 false
@@ -592,91 +916,10 @@ impl RunMark {
         }
     }
 
-    /// Whether this server took the word over from a check that had passed
-    /// for its own owner tag: no write was lost up to the earlier server's end.
-    pub fn took_over_passed(&self) -> bool {
-        self.passed
-    }
-
-    /// Before a flush of the write file begins. `false`: the volume has failed
-    /// or the word did not take it, so the flush must not run, and no end of
-    /// it follows.
-    pub fn begin_flush(&self) -> bool {
-        let mut state = self.state();
-        if state.failed || !self.write(&mut state, FLUSHING) {
-            return false;
-        }
-        state.flushes += 1;
-        true
-    }
-
-    /// After a flush has ended. The word is good again only when no other
-    /// flush runs and nothing has failed. `false`: the flush must not be
-    /// answered as good, since it failed, the volume has failed, or the word
-    /// did not take this end.
-    pub fn end_flush(&self, good: bool) -> bool {
-        let mut state = self.state();
-        state.flushes = state.flushes.saturating_sub(1);
-        if !good {
-            state.failed = true;
-            self.write(&mut state, FAILED);
-            return false;
-        }
-        // Written also while another flush runs: another holder of the file
-        // may have put failed there.
-        let word = if state.flushes > 0 { FLUSHING } else { GOOD };
-        !state.failed && self.write(&mut state, word)
-    }
-
-    /// A flush was begun and did not run. Nothing is written: the file stays
-    /// not good until a flush that did run ends well.
-    pub fn flush_not_run(&self) {
-        let mut state = self.state();
-        state.flushes = state.flushes.saturating_sub(1);
-    }
-
-    /// A write or a flush failed. It is in the file when this returns, unless
-    /// [`Self::is_unwritable`].
-    pub fn fail(&self) {
+    fn fail(&self) {
         let mut state = self.state();
         state.failed = true;
         self.write(&mut state, FAILED);
-    }
-
-    /// Whether this process has stored or heard of a failure. It reads no file.
-    pub fn has_failed(&self) -> bool {
-        self.state().failed
-    }
-
-    /// Whether this process or the file says failed.
-    pub fn is_failed(&self) -> bool {
-        let mut state = self.state();
-        let said = read_file(&self.file);
-        state.failed |= matches!(said, Ok(written) if written.word == RunWord::Failed);
-        state.failed
-    }
-
-    /// Whether the file says good now.
-    pub fn reads_good(&self) -> bool {
-        self.says_good().unwrap_or(false)
-    }
-
-    /// The same, with an error when it is not known what the file says.
-    pub fn says_good(&self) -> io::Result<bool> {
-        let state = self.state();
-        if state.failed {
-            return Ok(false);
-        }
-        match read_again(|| read_file(&self.file)) {
-            Ok(written) => Ok(matches!(written.word, RunWord::Good | RunWord::Passed)),
-            Err(error) if error.kind() == io::ErrorKind::InvalidData => Ok(false),
-            Err(error) => Err(error),
-        }
-    }
-
-    /// A change could not be written, so the file may say good although a
-    /// write has failed. Every later write and flush must fail.
-    pub fn is_unwritable(&self) -> bool {
-        self.state().unwritable
+        self.publish(&state);
     }
 }
