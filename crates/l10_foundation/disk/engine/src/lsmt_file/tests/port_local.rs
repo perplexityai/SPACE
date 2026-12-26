@@ -16,7 +16,7 @@
 //! names the call.
 
 use crate::lsmt_file::backend::local::{
-    LocalFile, LocalFileBuilder, read_in_units, truncate_after_direct_io_setup,
+    LocalFile, LocalFileBuilder, check_direct_io_alignment, read_in_units,
 };
 use crate::lsmt_file::error::{FileError, FileErrorKind};
 use crate::lsmt_file::io::virtual_file::{BlockingRead, VirtualFile};
@@ -86,6 +86,16 @@ fn open_flags_of(path: &Path) -> Vec<i32> {
         flags.push(i32::from_str_radix(line.trim(), 8).unwrap());
     }
     flags
+}
+
+/// The open flags of the descriptor of `file`.
+fn open_flags_of_descriptor(file: &fs::File) -> i32 {
+    let info = fs::read_to_string(format!("/proc/self/fdinfo/{}", file.as_raw_fd())).unwrap();
+    let line = info
+        .lines()
+        .find_map(|line| line.strip_prefix("flags:"))
+        .expect("fdinfo has a line flags");
+    i32::from_str_radix(line.trim(), 8).unwrap()
 }
 
 /// A file opened for direct I/O, in a directory whose filesystem takes the open: the test
@@ -241,45 +251,39 @@ fn direct_io_opens_the_file_with_the_direct_flag() {
     assert!(flags.iter().all(|flags| flags & libc::O_DIRECT != 0));
 }
 
-/// The cut to length 0 comes after the setup of direct I/O only where the caller asks for
-/// `truncate` and for `direct_io` and the platform has no open flag for direct I/O. Linux
-/// has the flag, so no open of these tests takes that way: this test gives the decision
-/// each of its eight rows.
+/// `open` asks the file that it has opened for its alignment, and an open that is refused for
+/// the answer keeps the bytes, with `truncate` too.
 #[test]
-fn the_truncate_comes_after_the_direct_io_setup_only_without_an_open_flag() {
-    let after_setup = truncate_after_direct_io_setup;
+fn a_direct_open_asks_the_opened_file_and_a_refusal_keeps_its_bytes() {
+    let dir = disk_tempdir().unwrap();
+    if direct_io_is_refused(
+        "a_direct_open_asks_the_opened_file_and_a_refusal_keeps_its_bytes",
+        dir.path(),
+    ) {
+        return;
+    }
+    let path = dir.path().join("layer.bin");
+    fs::write(&path, DIGITS).unwrap();
+    let mut asked = None;
+    let refused = LocalFile::builder()
+        .direct_io(true)
+        .truncate(true)
+        .open_asking(&path, |file| {
+            // The one descriptor of the file, with the flag: not a second open of the path.
+            assert_eq!(open_flags_of(&path), [open_flags_of_descriptor(file)]);
+            assert!(open_flags_of_descriptor(file) & libc::O_DIRECT != 0);
+            asked = Some(file.metadata().unwrap().ino());
+            Some((4096, 4096))
+        })
+        .unwrap_err();
+    assert_eq!(asked, Some(fs::metadata(&path).unwrap().ino()));
     assert!(
-        !after_setup(false, false, false),
-        "no truncate, buffered, no open flag"
+        refused
+            .to_string()
+            .contains("needs an alignment of 4096 bytes for memory"),
+        "{refused}"
     );
-    assert!(
-        !after_setup(false, false, true),
-        "no truncate, buffered, an open flag"
-    );
-    assert!(
-        !after_setup(false, true, false),
-        "no truncate, direct I/O, no open flag"
-    );
-    assert!(
-        !after_setup(false, true, true),
-        "no truncate, direct I/O, an open flag"
-    );
-    assert!(
-        !after_setup(true, false, false),
-        "truncate, buffered, no open flag"
-    );
-    assert!(
-        !after_setup(true, false, true),
-        "truncate, buffered, an open flag"
-    );
-    assert!(
-        after_setup(true, true, false),
-        "truncate, direct I/O, no open flag"
-    );
-    assert!(
-        !after_setup(true, true, true),
-        "truncate, direct I/O, an open flag"
-    );
+    assert_eq!(fs::read(&path).unwrap(), DIGITS);
 }
 
 /// `truncate(true)` empties a file that has bytes, buffered and with direct I/O, and
@@ -1181,6 +1185,24 @@ fn a_read_in_sectors_stops_after_a_count_that_ends_inside_a_sector() {
     };
     assert_eq!(read(512, Err(Errno::EINVAL)), (Ok(612), vec![4096, 4608]));
     assert_eq!(read(1, Ok(0)), (Ok(612), vec![4096, 4608, 4708]));
+}
+
+#[test]
+fn direct_io_is_refused_for_a_file_that_needs_an_alignment_above_512() {
+    let path = Path::new("/disk/layer");
+    for supported in [None, Some((0, 0)), Some((4, 512)), Some((512, 512))] {
+        check_direct_io_alignment(path, supported).unwrap();
+    }
+    for (memory, offset) in [(4096, 512), (512, 4096)] {
+        let refused = check_direct_io_alignment(path, Some((memory, offset))).unwrap_err();
+        assert_eq!(
+            refused.to_string(),
+            format!(
+                "direct I/O on /disk/layer needs an alignment of {memory} bytes for memory \
+                 and {offset} for offsets; only 512 is supported"
+            )
+        );
+    }
 }
 
 /// A file that was opened for reading refuses each change by name, before the blocking pool:

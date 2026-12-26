@@ -104,7 +104,17 @@ impl LocalFileBuilder {
 
     /// Open the file at the given path with the configured options.
     pub fn open(self, path: impl AsRef<Path>) -> Result<LocalFile> {
-        let path = path.as_ref().to_path_buf();
+        self.open_asking(path.as_ref(), sys::direct_io_alignment)
+    }
+
+    /// [`Self::open`], where `ask` gives the alignment that direct I/O on the opened file
+    /// needs, if the system reports it.
+    pub(crate) fn open_asking(
+        self,
+        path: &Path,
+        ask: impl FnOnce(&File) -> Option<(u32, u32)>,
+    ) -> Result<LocalFile> {
+        let path = path.to_path_buf();
         if self.truncate && !self.write {
             let refused = std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -126,20 +136,17 @@ impl LocalFileBuilder {
             options.custom_flags(flag);
         }
 
-        // Where direct I/O is set up after the open, the setup can fail. A file must not
-        // be emptied by an open that then returns an error, so there the open call does
-        // not truncate and the cut to length 0 comes after the setup.
-        let truncate_after_setup = truncate_after_direct_io_setup(
-            self.truncate,
-            self.direct_io,
-            sys::direct_io_open_flag().is_some(),
-        );
+        // With direct I/O the open can still be refused once the file is open, and a file must
+        // not be emptied by an open that returns an error. So there the open call does not
+        // truncate, and the cut to length 0 comes after the checks.
+        let truncate_after_setup = truncate_after_direct_io_setup(self.truncate, self.direct_io);
         if truncate_after_setup {
             options.truncate(false);
         }
 
         let file = options.open(&path)?;
         if self.direct_io {
+            check_direct_io_alignment(&path, ask(&file))?;
             // Platforms with no open-time flag finish the job here (macOS
             // `fcntl(F_NOCACHE)`). Propagating the failure rather than quietly
             // handing back a cached file keeps `direct_io(true)` meaning one
@@ -148,7 +155,13 @@ impl LocalFileBuilder {
             sys::enable_direct_io(&file)
                 .with_context(|| format!("enable direct io on {}", path.display()))?;
         }
-        if truncate_after_setup {
+        // Only a regular file is cut, as with `O_TRUNC`.
+        if truncate_after_setup
+            && file
+                .metadata()
+                .with_context(|| format!("stat {}", path.display()))?
+                .is_file()
+        {
             file.set_len(0)
                 .with_context(|| format!("truncate {} after direct io setup", path.display()))?;
         }
@@ -166,17 +179,25 @@ impl LocalFileBuilder {
     }
 }
 
-/// Whether [`LocalFileBuilder::open`] cuts the file to length 0 after the setup of direct
-/// I/O, and not in the open call.
-///
-/// It does so only where the caller asks for `truncate` and for `direct_io` and the
-/// platform has no open flag for direct I/O. In every other case the open call truncates.
-pub(crate) fn truncate_after_direct_io_setup(
-    truncate: bool,
-    direct_io: bool,
-    has_direct_io_open_flag: bool,
-) -> bool {
-    truncate && direct_io && !has_direct_io_open_flag
+/// Refuses direct I/O on a file that needs more than [`DIRECT_IO_ALIGNMENT`]. `reported` is
+/// the alignment of memory and of offsets that the system reports for the file, if it does.
+pub(crate) fn check_direct_io_alignment(path: &Path, reported: Option<(u32, u32)>) -> Result<()> {
+    let Some((memory, offset)) = reported else {
+        return Ok(());
+    };
+    ensure!(
+        memory.max(offset) as usize <= DIRECT_IO_ALIGNMENT,
+        "direct I/O on {} needs an alignment of {memory} bytes for memory and {offset} for \
+         offsets; only {DIRECT_IO_ALIGNMENT} is supported",
+        path.display()
+    );
+    Ok(())
+}
+
+/// Whether [`LocalFileBuilder::open`] cuts the file to length 0 after the checks and the
+/// setup of direct I/O, and not in the open call.
+fn truncate_after_direct_io_setup(truncate: bool, direct_io: bool) -> bool {
+    truncate && direct_io
 }
 
 /// Read into `buf` with `pread`, from `offset` on, and return the count of bytes read. The
@@ -333,7 +354,7 @@ impl LocalFileInner {
     /// Read as most `buf.len()` bytes into `buf`.
     ///
     /// Return the number of read bytes.
-    fn read_into_at(file: &File, offset: u64, buf: &mut [u8]) -> Result<usize> {
+    fn read_into_at(file: &impl FileExt, offset: u64, buf: &mut [u8]) -> Result<usize> {
         read_in_units(offset, buf, 1, |rest, at| file.read_at(rest, at))
     }
 
