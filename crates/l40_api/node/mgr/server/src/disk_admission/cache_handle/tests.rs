@@ -1,0 +1,113 @@
+use std::path::Path;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc;
+use std::time::Instant;
+
+use super::*;
+
+const GIB: u64 = 1024 * 1024 * 1024;
+
+fn enabled() -> CacheDiskAdmissionConfig {
+    CacheDiskAdmissionConfig {
+        enabled: true,
+        ..CacheDiskAdmissionConfig::default()
+    }
+}
+
+/// The unwritten bytes and unreadable entries the monitor last listed. A
+/// decision shows them only beside a measurement of the real cache disk, which
+/// a test host does not have, so they are read from the monitor itself.
+fn listed(handle: &CacheDiskAdmissionHandle) -> (u64, u64) {
+    let text = format!("{:?}", handle.monitor);
+    let number = |field: &str| {
+        text.split_once(field)
+            .and_then(|(_, rest)| rest.split(|c: char| !c.is_ascii_digit()).next())
+            .and_then(|digits| digits.parse().ok())
+            .expect(field)
+    };
+    (number("unwritten_bytes: "), number("unreadable_entries: "))
+}
+
+#[tokio::test]
+async fn a_node_with_no_volume_folder_has_listed_nothing_at_its_first_answer() {
+    assert!(!Path::new(pplx_space_host_layout::paths::VOLUME_FILE_DIR).exists());
+
+    // The result is the disk probe's, which fails on a host with no cache disk.
+    let (handle, _) = CacheDiskAdmissionHandle::with_initial_refresh(enabled()).await;
+
+    assert_eq!(listed(&handle), (0, 0));
+}
+
+/// Yields until `done`, moving the paused clock by `step` each time.
+async fn until(what: &str, step: Duration, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !done() {
+        assert!(Instant::now() < deadline, "timed out: {what}");
+        tokio::time::advance(step).await;
+        tokio::task::yield_now().await;
+    }
+}
+
+fn sparse_volume(root: &Path, name: &str) {
+    std::fs::create_dir(root.join(name)).unwrap();
+    std::fs::File::create(root.join(name).join("disk.img"))
+        .unwrap()
+        .set_len(GIB)
+        .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_timer_counts_a_new_volume_and_probes_while_a_listing_hangs() {
+    const TICK: Duration = CACHE_DISK_ADMISSION_REFRESH_INTERVAL;
+    let root = tempfile::tempdir().unwrap();
+    // Each listing waits for one message.
+    let (allow_listing, listing_allowed) = mpsc::channel::<()>();
+    let handle = CacheDiskAdmissionHandle {
+        config: enabled(),
+        monitor: Arc::new(CacheDiskAdmissionMonitor::new(root.path().to_path_buf())),
+        scripted: None,
+        before_listing: Some(Arc::new(Mutex::new(listing_allowed))),
+    };
+    let probes = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&probes);
+    let probed = move || probes.load(Ordering::SeqCst);
+    let shutdown = CancellationToken::new();
+    let refresh_loop = handle.start_refresh_loop("test", shutdown.clone(), move |_| {
+        counted.fetch_add(1, Ordering::SeqCst);
+    });
+
+    until("a probe before any listing", Duration::ZERO, || {
+        probed() > 0
+    })
+    .await;
+    allow_listing.send(()).unwrap();
+    until("the first listing", Duration::ZERO, || {
+        listed(&handle) == (0, 0)
+    })
+    .await;
+
+    sparse_volume(root.path(), "made-after-start");
+    allow_listing.send(()).unwrap();
+    until("the timer to count the new volume", TICK, || {
+        listed(&handle) == (GIB, 0)
+    })
+    .await;
+
+    // No message now, so the next listing hangs.
+    sparse_volume(root.path(), "made-while-hanging");
+    let before = probed();
+    until("two more probes", TICK, || probed() >= before + 2).await;
+    assert_eq!(listed(&handle), (GIB, 0));
+
+    allow_listing.send(()).unwrap();
+    until("the held listing to finish", TICK, || {
+        listed(&handle) == (2 * GIB, 0)
+    })
+    .await;
+
+    // Frees a listing that may be waiting, so the runtime can stop.
+    drop(allow_listing);
+    shutdown.cancel();
+    refresh_loop.await.unwrap();
+}

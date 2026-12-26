@@ -245,3 +245,6 @@ pub fn emit_cache_disk_admission_metrics(decision: &CacheDiskAdmissionDecision) 
         );
     }
 }
+
+#[cfg(test)]
+mod tests;

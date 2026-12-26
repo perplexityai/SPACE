@@ -716,6 +716,25 @@ fn a_root_that_stops_being_listable_keeps_the_larger_count() {
     assert_eq!(decision.unreadable_volume_entries, 1);
 }
 
+#[test]
+fn an_unlistable_root_counts_the_largest_size_after_a_small_count() {
+    let parent = tempfile::tempdir().unwrap();
+    let root = parent.path().join("files");
+    std::fs::create_dir(&root).unwrap();
+    sparse_volume(&root, "a", GIB);
+    let monitor = monitor_over(&root);
+    let node = measurement(500 * GIB, 1024 * GIB);
+    let decision = refresh(&monitor, CacheDiskRefreshKind::Periodic, node);
+    assert_eq!(decision.volume_unwritten_bytes, GIB);
+
+    std::fs::remove_dir_all(&root).unwrap();
+    std::fs::write(&root, b"x").unwrap();
+
+    let decision = refresh(&monitor, CacheDiskRefreshKind::Periodic, node);
+    assert_eq!(decision.volume_unwritten_bytes, 512 * GIB);
+    assert_eq!(decision.unreadable_volume_entries, 1);
+}
+
 /// A listing that never returns must not stop the disk probe, age its
 /// measurement, or change what the node does for a sandbox it already holds.
 #[test]
