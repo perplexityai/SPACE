@@ -1,7 +1,7 @@
 //! Tests of a write whose future is dropped or whose pool call fails, and of the two
 //! refusals of an open that go with them. They are not in the ported source.
 
-use super::port_readwrite_open::{BLOCK, MIB, Upper, assert_message, refused};
+use super::port_readwrite_open::{BLOCK, MIB, Upper, assert_message, refused, until_waits};
 use super::port_readwrite_write::{LAYOUTS, data_mapping, pattern, records_of, upper_mappings};
 use crate::lsmt_file::backend::local::LocalFile;
 use crate::lsmt_file::error::{Result, bail};
@@ -120,16 +120,17 @@ async fn dropped_write(set: &Set, held: &Held, offset: u64, data: Vec<u8>) {
 /// Makes a second write while the dropped one is held, then lets the held call run. The
 /// second write is acknowledged when this returns.
 async fn write_beside(set: &Set, held: &Held, offset: u64, data: Vec<u8>) {
+    let waits = set.file.waits();
     let file = set.file.clone();
-    let mut second = tokio::spawn(async move { file.write_at(offset, &data).await });
-    // A write that does not wait for the held one is done in this time.
-    let early = tokio::time::timeout(Duration::from_millis(500), &mut second).await;
+    let second = tokio::spawn(async move { file.write_at(offset, &data).await });
+    // The held call is let go when the second write is done, or waits for it.
+    until_waits(&set.file, waits, || second.is_finished()).await;
     held.release.notify_one();
     held.landed.notified().await;
-    match early {
-        Ok(done) => done.unwrap().unwrap(),
-        Err(_) => second.await.unwrap().unwrap(),
-    };
+    let done = tokio::time::timeout(Duration::from_secs(10), second).await;
+    done.expect("the second write did not end")
+        .unwrap()
+        .unwrap();
 }
 
 /// The bytes of the first `len` of `file`, which an open of the two files gives too.
@@ -279,14 +280,11 @@ async fn a_write_that_waits_for_a_failed_write_is_refused() {
     let (file, failed) = (set.file.clone(), pattern(12288, 2));
     let first = tokio::spawn(async move { file.write_at(0, &failed).await });
     set.data.reached.notified().await;
+    let waits = set.file.waits();
     let file = set.file.clone();
-    let mut second = tokio::spawn(async move { file.write_at(8192, &pattern(4096, 3)).await });
-    assert!(
-        tokio::time::timeout(Duration::from_millis(500), &mut second)
-            .await
-            .is_err(),
-        "the second write did not wait"
-    );
+    let second = tokio::spawn(async move { file.write_at(8192, &pattern(4096, 3)).await });
+    until_waits(&set.file, waits, || second.is_finished()).await;
+    assert!(!second.is_finished(), "the second write did not wait");
     set.data.release.notify_one();
 
     assert_message(&refused(first.await.unwrap()), "the write failed");

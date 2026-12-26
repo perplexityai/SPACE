@@ -112,6 +112,48 @@ impl FileWriter for DirectWrite {
     }
 }
 
+/// Not in the ported source: the bytes that are left after a write that says it took
+/// `count` of `left` bytes at `offset`. A write that takes nothing, or says it took more
+/// than it was given, is an error: the caller would loop for good, or publish bytes that
+/// no file holds.
+fn check_written(offset: u64, left: usize, count: usize) -> Result<u64> {
+    if count == 0 || count > left {
+        bail!("a write of {left} byte(s) at offset {offset} took {count}");
+    }
+    offset.checked_add(count as u64).context("offset overflow")
+}
+
+/// Not in the ported source, which trusts one write: writes all of `data` at `offset`
+/// with the given `writer`. Loops over short writes.
+pub async fn write_exact<W: FileWriter>(
+    writer: &W,
+    file: &dyn VirtualFile,
+    mut offset: u64,
+    mut data: &[u8],
+) -> Result<()> {
+    while !data.is_empty() {
+        let count = writer.write(file, offset, data).await?;
+        offset = check_written(offset, data.len(), count)?;
+        data = data.get(count..).unwrap_or_default();
+    }
+    Ok(())
+}
+
+/// [`write_exact`] for owned bytes, through [`FileWriter::write_bytes`].
+pub async fn write_exact_bytes<W: FileWriter>(
+    writer: &W,
+    file: &dyn VirtualFile,
+    mut offset: u64,
+    mut data: Bytes,
+) -> Result<()> {
+    while !data.is_empty() {
+        let count = writer.write_bytes(file, offset, data.clone()).await?;
+        offset = check_written(offset, data.len(), count)?;
+        data = data.slice(count..);
+    }
+    Ok(())
+}
+
 /// Read exactly `dst.len()` bytes from `file` starting at `offset` using the
 /// given `reader`. Loops over short reads and fails on premature EOF.
 ///
