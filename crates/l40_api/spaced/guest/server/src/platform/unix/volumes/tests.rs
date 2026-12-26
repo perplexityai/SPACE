@@ -3,6 +3,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use pplx_space_guest_process::GuestUserName;
+use pplx_space_spaced_guest_protocol::proto::volumes::{VolumeAccess, VolumeMountEntry};
 
 use super::*;
 
@@ -215,4 +216,162 @@ fn a_volume_question_polled_late_ends_at_the_time_of_its_call() {
 
     assert!(ended < left + left / 2, "ended after {ended:?}");
     asking.join().expect("the asking thread");
+}
+
+/// The runtime of the agent stops while the host is asked. The thread that
+/// asks is let go with "no answer".
+#[test]
+fn a_volume_question_that_is_cut_off_has_no_answer() {
+    let limit = Duration::from_secs(10);
+    let folder = tempfile::tempdir().expect("a folder");
+    let path = folder.path().join("host.sock");
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("a runtime");
+    let entered = runtime.enter();
+    // Takes the connection and answers nothing.
+    let listener = tokio::net::UnixListener::bind(&path).expect("a silent host");
+    let host = BridgeSlotHost {
+        service: ready_guest(crate::SpacedGuestServiceConfig {
+            host_connector_type: crate::HostConnectorType::Uds(path),
+            ..Default::default()
+        }),
+        runtime: runtime.handle().clone(),
+    };
+    drop(entered);
+    let (told, answer) = mpsc::channel();
+    let asking = std::thread::spawn(move || {
+        let _ = told.send(host.slot(0, None).is_err());
+    });
+    let _asked = runtime
+        .block_on(async { tokio::time::timeout(limit, listener.accept()).await })
+        .expect("the host is asked in time")
+        .expect("a connection");
+
+    // Cuts the question off. No timer runs after it, so only the cut can end
+    // the question.
+    drop(runtime);
+
+    assert_eq!(answer.recv_timeout(limit), Ok(true), "the question ended");
+    asking.join().expect("the asking thread");
+}
+
+/// A guest that is ready. It needs a runtime around it.
+fn ready_guest(config: crate::SpacedGuestServiceConfig) -> SpacedGuestService {
+    let service =
+        SpacedGuestService::with_config(tokio_util::sync::CancellationToken::new(), config)
+            .expect("guest service");
+    service.ready();
+    service
+}
+
+fn guest_with(mounts: impl Mounts + 'static) -> SpacedGuestService {
+    ready_guest(crate::SpacedGuestServiceConfig {
+        volumes: Some(GuestVolumes::over(Arc::new(mounts))),
+        ..Default::default()
+    })
+}
+
+/// The reason and the words with which the guest refuses a check of a new
+/// path.
+async fn refused_check(guest: &SpacedGuestService) -> (Option<VolumeFailure>, String) {
+    let status = guest
+        .check_mount(Request::new(CheckVolumeMountRequest {
+            entries: vec![VolumeMountEntry {
+                path: "/mnt/data".to_owned(),
+                subpath: None,
+                access: VolumeAccess::Write.into(),
+            }],
+            time_left: None,
+        }))
+        .await
+        .expect_err("a check with no owner to answer");
+    (
+        VolumeFailure::from_status(&status),
+        status.message().to_owned(),
+    )
+}
+
+/// The account database is a file, which a process that may open no more
+/// files cannot read.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_check_whose_lookup_of_the_default_user_fails_answers_mount_failed() {
+    const CHILD: &str = "SPACE_SPACED_FAILED_OWNER_TEST_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        // The child takes every file it may open, so it is a process of its
+        // own, with a low limit.
+        let ended = std::process::Command::new("/bin/sh")
+            .args(["-c", "ulimit -n 256 && exec \"$0\" \"$@\""])
+            .arg(std::env::current_exe().expect("test executable"))
+            .args([
+                "--exact",
+                "platform::unix::volumes::tests::a_check_whose_lookup_of_the_default_user_fails_answers_mount_failed",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .expect("the child");
+        let said = String::from_utf8_lossy(&ended.stdout);
+        assert!(
+            ended.status.success() && said.contains("1 passed"),
+            "{said}{}",
+            String::from_utf8_lossy(&ended.stderr)
+        );
+        return;
+    }
+    let runtime = tokio::runtime::Runtime::new().expect("a runtime");
+    let entered = runtime.enter();
+    let guest = guest_with(NoMounts);
+    drop(entered);
+    let taken: Vec<_> = std::iter::from_fn(|| std::fs::File::open("/dev/null").ok()).collect();
+
+    let refused = runtime.block_on(refused_check(&guest));
+
+    drop(taken);
+    assert_eq!(
+        refused,
+        (
+            Some(VolumeFailure::MountFailed),
+            "the default user of the guest could not be looked up".to_owned()
+        )
+    );
+}
+
+/// A check that passes without the lookup of the owner.
+struct ChecksWithoutTheOwner;
+
+impl Mounts for ChecksWithoutTheOwner {
+    fn check(
+        &self,
+        _: &VolumeMountCheck,
+        _: &mut dyn FnMut() -> Result<(), Refusal>,
+    ) -> Result<(), Refusal> {
+        Ok(())
+    }
+
+    fn mount(&self, _: &VolumeMount, _: &dyn SlotHost) -> Result<(), MountError> {
+        Ok(())
+    }
+
+    fn unmount(&self, _: &VolumeUnmount, _: &dyn SlotHost) -> Result<(), VolumeError> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_check_that_did_not_look_the_default_user_up_answers_mount_failed_and_no_owner() {
+    assert_eq!(
+        refused_check(&guest_with(ChecksWithoutTheOwner)).await,
+        (
+            Some(VolumeFailure::MountFailed),
+            "the default user of the guest was not looked up".to_owned()
+        )
+    );
+}
+
+#[test]
+fn the_volumes_of_a_guest_are_named_in_its_configuration() {
+    assert_eq!(format!("{:?}", volumes()), "GuestVolumes { .. }");
 }

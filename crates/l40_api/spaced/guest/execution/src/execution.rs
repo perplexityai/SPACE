@@ -314,11 +314,11 @@ impl ExecutionService {
     /// [`DefaultOperationOwnerError::NotFound`] when the guest has no such
     /// account, [`DefaultOperationOwnerError::Lookup`] for any other failure.
     ///
-    /// `Lookup` has two sources, and no test reaches either. The first is an
-    /// account lookup that fails for another cause than a missing account:
-    /// the system's account database gives an error for the name or for its
-    /// groups, which a test here has no way to cause. The second is an
-    /// account with no numeric owner; an account on Unix always has one.
+    /// `Lookup` has two sources. The first is an account lookup that fails for
+    /// another cause than a missing account: the system's account database
+    /// gives an error for the name or for its groups. The second is an account
+    /// with no numeric owner; an account on Unix always has one, so no test
+    /// reaches that one.
     pub fn default_operation_owner(&self) -> Result<(u32, u32), DefaultOperationOwnerError> {
         let name = self.inner.default_operation_user.clone();
         let account = crate::identity::GuestAccount::resolve(name.clone()).map_err(|error| {

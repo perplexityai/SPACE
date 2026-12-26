@@ -214,11 +214,7 @@ impl VolumeSystem for LinuxSystem {
             made,
             owner: Some((Uid::from_raw(owner.st_uid), Gid::from_raw(owner.st_gid))),
         };
-        match walk_below(root.try_clone()?, subpath, Some(make))? {
-            Walk::Folder(folder) => Ok(Some(folder)),
-            Walk::NotFolder => Ok(None),
-            Walk::Absent => Err(invalid("a directory of the subpath went away")),
-        }
+        held_or_made(walk_below(root.try_clone()?, subpath, Some(make))?)
     }
 
     fn remove_below(&self, root: &OwnedFd, subpath: &Path) -> io::Result<()> {
@@ -282,6 +278,17 @@ fn free(opened: nix::Result<OwnedFd>) -> io::Result<bool> {
         Ok(_) => Ok(true),
         Err(Errno::EBUSY) => Ok(false),
         Err(error) => Err(error.into()),
+    }
+}
+
+/// What a walk that makes each missing directory of a subpath says. Such a
+/// walk finds a directory absent only when another took it away between the
+/// making and the open.
+fn held_or_made(walk: Walk) -> io::Result<Option<OwnedFd>> {
+    match walk {
+        Walk::Folder(folder) => Ok(Some(folder)),
+        Walk::NotFolder => Ok(None),
+        Walk::Absent => Err(invalid("a directory of the subpath went away")),
     }
 }
 

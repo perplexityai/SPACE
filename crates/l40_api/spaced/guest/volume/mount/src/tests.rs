@@ -1096,6 +1096,26 @@ fn the_same_mount_again_succeeds_and_changes_nothing() {
     assert_eq!(fake.mount_table(), three_places_table());
 }
 
+/// No request gets here with such a path beside another one: a mount refuses
+/// it before. The step is asked by itself, so that it stays right alone.
+#[test]
+fn a_path_that_shows_the_volume_already_is_not_held_and_the_other_path_is_made() {
+    let (volumes, fake) = guest();
+    let request = mount_of(0, FIRST, vec![root_at(PATH), root_at(MODELS)]);
+
+    let held = volumes
+        .volumes
+        .hold_targets(request.places(), vec![Target::Bound, Target::Missing], 0)
+        .unwrap();
+
+    let held: Vec<(&str, &Path)> = held
+        .iter()
+        .map(|(place, folder)| (place.path().expose(), guest_path(folder).unwrap()))
+        .collect();
+    assert_eq!(held, [(MODELS, Path::new(MODELS))]);
+    assert_eq!(fake.changes(), [make(MODELS)]);
+}
+
 /// A device at the base of its slot is the disk of the slot. A mount that
 /// stopped after the mount at the base is finished by its repeat, also
 /// beside a mount that the disk of another slot left when it went off the
