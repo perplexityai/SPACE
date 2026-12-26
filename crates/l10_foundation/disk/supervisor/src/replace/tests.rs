@@ -2126,3 +2126,49 @@ async fn every_refusal_of_the_record_comes_before_the_old_device_is_ended() {
         }
     }
 }
+
+#[tokio::test]
+async fn a_seal_on_a_volume_at_rest_is_refused() {
+    let rig = Rig::new();
+    let (supervisor, _) = rig.start().await;
+    let spec = suspended(&rig, &supervisor, 1).await;
+    let before = rig.record(spec.id).unwrap();
+    let sealed = SealedLayer {
+        id: before.write.id,
+        size: 10,
+        local: LocalFile {
+            file: before.write.data.clone(),
+            digest: None,
+        },
+        key: None,
+    };
+    let next = NewWrite {
+        id: Uuid::from_u128(77),
+        data: "next.data".to_owned(),
+        index: "next.index".to_owned(),
+    };
+    let dir = RecordDir::open(&rig.config.directory_of(spec.id)).unwrap();
+    let refused = dir.seal(&before.identity(), before.write.id, sealed, next);
+    assert!(matches!(refused, Err(RecordError::AtRest)), "{refused:?}");
+    assert_eq!(rig.record(spec.id), Some(before));
+}
+
+#[tokio::test]
+async fn a_forget_keeps_the_record_of_a_layer_sealed_just_before_the_rest() {
+    let rig = Rig::new();
+    let (supervisor, _) = rig.start().await;
+    let spec = suspended(&rig, &supervisor, 1).await;
+    let before = rig.record(spec.id);
+    let forgotten = supervisor.forget(spec.id, VolumeKept).await;
+    assert!(
+        matches!(
+            forgotten,
+            Err(Error::Refused {
+                why: Why::LayerNotStored,
+                ..
+            })
+        ),
+        "{forgotten:?}"
+    );
+    assert_eq!(rig.record(spec.id), before);
+}
