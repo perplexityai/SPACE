@@ -566,3 +566,5 @@ mod mount_facts_schema_tests;
 mod owner_schema_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod volume_tables_schema_tests;
