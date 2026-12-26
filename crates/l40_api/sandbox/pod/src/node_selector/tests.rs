@@ -8,6 +8,7 @@ use crate::{
     DEFAULT_SANDBOX_INTERNAL_CONTROL_TOKEN_KEY, DEFAULT_SANDBOX_INTERNAL_SECRET_NAME,
     DEFAULT_SANDBOX_INTERNAL_TOKEN_KEY, DEFAULT_SANDBOX_NODE_GROUP_PLACEMENT,
     DEFAULT_SANDBOX_NODE_SERVICES_READY_AFFINITY, DEFAULT_SANDBOX_POD_IMAGE,
+    DEFAULT_SANDBOX_RESTORE_HOST_CPU_PLACEMENT_ENABLED,
     DEFAULT_SANDBOX_RESTORE_SOURCE_NODE_HARD_PIN, DEFAULT_SANDBOX_RUNTIME_CLASS,
     DEFAULT_SANDBOX_SSD_HEADROOM_TIER_AFFINITY,
 };
@@ -40,6 +41,8 @@ fn config_values(extra: BTreeMap<String, String>) -> SandboxPodConfigValues {
         sandbox_resource_requests: false,
         node_group_placement: DEFAULT_SANDBOX_NODE_GROUP_PLACEMENT,
         sandbox_memory_headroom_guest_mib_per_mib: None,
+        restore_host_cpu_placement_enabled: DEFAULT_SANDBOX_RESTORE_HOST_CPU_PLACEMENT_ENABLED,
+        host_cpu_compatibility: pplx_space_host_cpu::HostCpuCompatibility::default(),
     }
 }
 

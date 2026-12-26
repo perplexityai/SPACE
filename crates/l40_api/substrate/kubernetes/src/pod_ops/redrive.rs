@@ -1148,6 +1148,16 @@ impl KubernetesSubstrate {
             let environment = self
                 .resolve_pod_environment(sandbox, &cross_node_context)
                 .await?;
+            // The successor drops the source pin, not the capture CPU: landing
+            // "anywhere" must still mean on a host that can load the snapshot.
+            let allowed_host_cpus = self
+                .restore_allowed_host_cpus(
+                    sandbox,
+                    &cross_node_context,
+                    node_group_placement.placement(),
+                    environment.as_ref(),
+                )
+                .await?;
 
             if runtime_upgrade.is_some() {
                 upgrade_pod_sent = true;
@@ -1176,6 +1186,7 @@ impl KubernetesSubstrate {
                         node_group_placement: node_group_placement.placement(),
                         environment,
                         client_id,
+                        allowed_host_cpus: &allowed_host_cpus,
                     },
                     cross_node_context,
                 ),
