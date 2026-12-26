@@ -557,19 +557,22 @@ impl TemplateNetworkPolicyCache {
             return Ok(None);
         }
         let deadline = tokio::time::Instant::now() + TEMPLATE_NETWORK_POLICY_WAIT_TIMEOUT;
-        let (policy, _changes) = self.check_hint(template, hint, deadline).await?;
+        let (policy, _changes) = self.check_hint(template, hint, false, deadline).await?;
         Ok(Some(policy))
     }
 
     /// Check `hint` against the policy Template Manager serves now, read
     /// without a build, which becomes the cached default. A Template Manager
     /// without that read is asked through the cache, in what is left of the
-    /// wait until `deadline`. Returns the policy the hint was checked against,
-    /// with the change notifications since it was asked for.
+    /// wait until `deadline`. With `requires_expected_content`, the policy
+    /// must also pass [`require_expected_default_content`]. Returns the policy
+    /// the hint was checked against, with the change notifications since it
+    /// was asked for.
     pub(crate) async fn check_hint(
         &self,
         template: &str,
         hint: &EffectiveNetworkPolicy,
+        requires_expected_content: bool,
         deadline: tokio::time::Instant,
     ) -> Result<(EffectiveNetworkPolicy, TemplatePolicyChanges), Status> {
         let (policy, changes, cached) = match self.read_current(template, deadline).await? {
@@ -590,7 +593,13 @@ impl TemplateNetworkPolicyCache {
                 (policy, changes, true)
             }
         };
-        let result = require_template_policy_hint(&policy, hint);
+        let result = require_template_policy_hint(&policy, hint).and_then(|()| {
+            if requires_expected_content {
+                require_expected_default_content(&policy, hint)
+            } else {
+                Ok(())
+            }
+        });
         if cached && result.is_err() {
             // A failed precondition must not pin a stale cache entry until TTL.
             // A fresh read already replaced it.
@@ -1028,6 +1037,29 @@ impl TemplateNetworkPolicyCacheState {
             },
         );
     }
+}
+
+/// The content check an update with an expected reference adds to
+/// [`require_template_policy_hint`], after that check passes: the served
+/// default it inherits, a local one or a cluster one at the same or a newer
+/// generation, has the expected content or is exactly deny-all. Any other
+/// content is refused; [`TemplateNetworkPolicyCache::check_hint`] adds the
+/// template-policy dependency marker, as for a conflict at the expected
+/// generation. node-controller then holds the template's inheritors: for a newer
+/// cluster default, until the cluster sends that default; for a local one,
+/// until it is removed, has the expected content or is exactly deny-all.
+fn require_expected_default_content(
+    served: &EffectiveNetworkPolicy,
+    expected: &EffectiveNetworkPolicy,
+) -> Result<(), Status> {
+    if served.policy_hash == expected.policy_hash
+        || served.policy_hash == network_policy_hash(&NetworkPolicy::deny_all())
+    {
+        return Ok(());
+    }
+    Err(Status::failed_precondition(
+        "template-manager serves a template policy with other content than the hint; retry with the served policy",
+    ))
 }
 
 /// Whether two answers for a template name the same default.
