@@ -1265,6 +1265,31 @@ async fn open_files_ro_refuses_a_bad_header_before_a_good_trailer() {
     );
 }
 
+/// What a write file with a forged last block looks like: its header has one id and the
+/// block at its end has another.
+#[tokio::test]
+async fn an_open_refuses_a_layer_whose_trailer_has_another_id_than_its_header() {
+    let dir = TempDir::new().unwrap();
+    let records = [SegmentMapping::new(0, 8, 8, false, 0)];
+    let layer = |id| sealed_bytes(8192, &[1; BLOCK], &records, id, None);
+    let mut bytes = layer(Uuid::now_v7());
+    let other = layer(Uuid::now_v7());
+    let end = bytes.len() - BLOCK;
+    bytes[end..].copy_from_slice(&other[end..]);
+    let file: Arc<dyn VirtualFile> = file_of(&dir, "spliced", &bytes);
+
+    const REFUSAL: &str = "the trailer has another id than the header";
+    assert_message(
+        &refused(open_file_ro(file.clone()).await.map(drop)),
+        REFUSAL,
+    );
+    let err = refused(open_files_ro(&[file]).await.map(drop));
+    assert_eq!(
+        chain(&err),
+        format!("failed to read readonly layer 0 metadata: {REFUSAL}")
+    );
+}
+
 /// A sealed layer whose index is `records`.
 fn with_index(dir: &TempDir, records: &[SegmentMapping]) -> Arc<LocalFile> {
     let bytes = sealed_bytes(16384, &[1; 2 * BLOCK], records, Uuid::now_v7(), None);

@@ -311,7 +311,8 @@ async fn an_unread_id_of_a_lower_layer_refuses_before_the_seal() {
 /// The uuid fields that name no layer: empty, the nil uuid and other text.
 const NO_UUID: [&[u8]; 3] = [b"", b"00000000-0000-0000-0000-000000000000", b"not a uuid"];
 
-/// Two layers, newest first, where the uuid field in the trailer of layer `bad` is `field`.
+/// Two layers, newest first, where the uuid field of layer `bad` is `field`, in its header
+/// and in its trailer as a writer makes them.
 async fn with_no_uuid(dir: &TempDir, bad: usize, field: &[u8]) -> LSMTReadOnlyFile {
     let one = Uuid::from_u128(1);
     let bottom = write_layer(dir, "bottom", MIB, &[(0, 1)], one, None);
@@ -319,12 +320,13 @@ async fn with_no_uuid(dir: &TempDir, bad: usize, field: &[u8]) -> LSMTReadOnlyFi
     let top = write_layer(dir, "top", MIB, &[(4096, 2)], two, Some(one));
     let path = dir.path().join(["top.data", "bottom.data"][bad]);
     let mut bytes = std::fs::read(&path).unwrap();
-    let at = bytes.len() - BLOCK_LEN;
-    let trailer = &mut bytes[at..at + size_of::<HeaderTrailer>()];
-    let mut changed = HeaderTrailer::read_from_bytes(trailer).unwrap();
-    changed.uuid = [0; 37];
-    changed.uuid[..field.len()].copy_from_slice(field);
-    trailer.copy_from_slice(changed.as_bytes());
+    for at in [0, bytes.len() - BLOCK_LEN] {
+        let block = &mut bytes[at..at + size_of::<HeaderTrailer>()];
+        let mut changed = HeaderTrailer::read_from_bytes(block).unwrap();
+        changed.uuid = [0; 37];
+        changed.uuid[..field.len()].copy_from_slice(field);
+        block.copy_from_slice(changed.as_bytes());
+    }
     std::fs::write(&path, bytes).unwrap();
     let layers: [Arc<dyn VirtualFile>; 2] = [bottom, top];
     open_files_ro(&layers).await.unwrap()

@@ -416,6 +416,54 @@ async fn an_undo_keeps_a_last_written_block_that_looks_like_a_trailer() {
     }
 }
 
+/// The guest's block has the id of this upper here, the closest that it can come to the
+/// trailer of a seal. A record names it, so it is data, also after a seal that failed.
+#[tokio::test]
+async fn an_undo_after_a_failed_seal_keeps_a_mapped_last_block_with_the_id_of_the_upper() {
+    let w = written(LOG).await;
+    w.file.close_seal().await.unwrap();
+    let end = w.upper.data.size().await.unwrap();
+    let sealed = w.upper.data.read_at(end - 4096, 4096).await.unwrap();
+
+    for layout in LAYOUTS {
+        let mut failures = 0;
+        loop {
+            let about = format!("{layout:?} {failures}");
+            let upper = Upper::new();
+            let mut info = upper.info(layout, MIB);
+            info.uuid = uuid::Uuid::now_v7();
+            create_file_rw(info).await.unwrap();
+            let mut forged = sealed.to_vec();
+            let mut trailer = trailer_at(&w.upper, end - 4096).await;
+            trailer.uuid = trailer_at(&upper, 0).await.uuid;
+            forged[..size_of::<HeaderTrailer>()].copy_from_slice(trailer.as_bytes());
+
+            let data = Gate::new(upper.data.clone());
+            let file = open_gated(&upper, &data).await;
+            // The last block of the image, so that it ends the data file of a sparse
+            // upper too.
+            file.write_at(MIB - 4096, &forged).await.unwrap();
+            let (data_len, index_len) = file.sync_for_undo(LIMIT).await.unwrap();
+            let bytes = fs::read(upper.data_path()).unwrap();
+            assert!(bytes[..data_len as usize].ends_with(&forged), "{about}");
+            data.fail_from_here(failures);
+            let outcome = file.close_seal().await;
+            drop(file);
+
+            undo(&upper, data_len, index_len).await.unwrap();
+            let mut image = vec![0; SIZE];
+            image[SIZE - 4096..].copy_from_slice(&forged);
+            opens_and_writes(&upper, image, &about).await;
+
+            if outcome.is_ok() {
+                break;
+            }
+            failures += 1;
+        }
+        assert!(failures > 0, "{layout:?}: no seal failed");
+    }
+}
+
 #[tokio::test]
 async fn a_record_that_was_added_after_the_lengths_is_refused_with_no_change() {
     for (shape, at) in [(LOG, 0usize), (PREALLOCATED, 32768)] {

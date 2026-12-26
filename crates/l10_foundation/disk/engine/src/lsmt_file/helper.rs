@@ -480,8 +480,14 @@ impl ReadOnlyLayerMetadata {
 
 async fn load_readonly_layer_metadata(file: Arc<dyn VirtualFile>) -> Result<ReadOnlyLayerMetadata> {
     let file_size = file.size().await?;
-    verify_ht(&file, false, file_size).await?;
+    let header = verify_ht(&file, false, file_size).await?;
     let trailer = verify_ht(&file, true, file_size).await?;
+    // A sealed file has its trailer from its own header. A write file has guest data at
+    // its end, which can have the form of a trailer.
+    ensure!(
+        trailer.uuid == header.uuid,
+        "the trailer has another id than the header"
+    );
     ensure_whole_sectors(trailer.virtual_size.get())?;
     Ok(ReadOnlyLayerMetadata::new(&trailer))
 }
