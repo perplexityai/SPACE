@@ -276,6 +276,30 @@ impl FlowOutcome {
             }
         }
     }
+
+    /// The opt-in OCSF decision record for this flow. A cancelled flow has no
+    /// record: cancellation can land before or after admission.
+    fn ocsf_decision(
+        &self,
+        sandbox_id: &'static str,
+        src: Option<SocketAddr>,
+        dst: SocketAddr,
+    ) -> Option<crate::ocsf::Decision> {
+        use crate::ocsf::{Decision, guardrail_rule};
+        let (tcp, reason) = (EgressProtocol::Tcp, self.metric_tags().1);
+        let blocked = |rule| Decision::blocked(sandbox_id, tcp, src, dst, reason, rule);
+        Some(match self {
+            Self::Cancelled => return None,
+            Self::Rejected(Rejection::Admission(TcpAdmissionDenial::DnsAttribution(deny))) => {
+                blocked(guardrail_rule(*deny))
+            }
+            Self::Rejected(_) => blocked(None),
+            Self::Relayed(_)
+            | Self::HandledDns { .. }
+            | Self::InspectedTls
+            | Self::RelayFailed(_) => Decision::allowed(sandbox_id, tcp, src, dst, reason),
+        })
+    }
 }
 
 /// Who refused the flow, and why. The state says it was refused; these say by
@@ -424,6 +448,8 @@ impl TcpProxy {
             permit,
         } = accepted;
         let _permit = permit;
+        // Read before `handle` takes the stream; only the decision record uses it.
+        let src = client.peer_addr().ok();
 
         self.stats.tcp_active.fetch_add(1, Ordering::Relaxed);
         let shutdown = self.shutdown_token.child_token();
@@ -438,6 +464,9 @@ impl TcpProxy {
             outcome = self.handle(client, dst, &shutdown) => outcome,
             _ = shutdown.cancelled() => (None, FlowOutcome::Cancelled),
         };
+        if let Some(decision) = outcome.ocsf_decision(self.sandbox_id, src, dst) {
+            decision.emit();
+        }
         self.record(dst, host.as_ref(), outcome);
         self.stats.tcp_active.fetch_sub(1, Ordering::Relaxed);
     }
