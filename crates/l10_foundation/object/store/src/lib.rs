@@ -35,7 +35,7 @@ mod attempts;
 mod cached_credentials;
 mod cleanup;
 pub use cached_credentials::CachedDefaultChainCredentials;
-pub use cleanup::{CleanupError, LeftoverObject, Leftovers, ObjectCleanup, OpenUpload};
+pub use cleanup::{CleanupError, LeftoverObject, Leftovers, OpenUpload};
 mod content_md5;
 mod copy;
 mod download;

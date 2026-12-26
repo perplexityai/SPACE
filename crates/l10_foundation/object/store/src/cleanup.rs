@@ -9,7 +9,6 @@
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use async_trait::async_trait;
 use aws_sdk_s3::Client;
 use aws_sdk_s3::error::SdkError;
 use aws_sdk_s3::operation::head_object::{HeadObjectError, HeadObjectOutput};
@@ -69,40 +68,6 @@ pub struct OpenUpload {
     pub upload_id: String,
     /// `None` when the store did not say.
     pub initiated: Option<SystemTime>,
-}
-
-#[async_trait]
-pub trait ObjectCleanup: Send + Sync {
-    /// The object and the open multipart uploads at exactly `target.key`.
-    async fn leftovers(
-        &self,
-        creds: &ObjectCredentials,
-        target: ObjectTarget<'_>,
-    ) -> Result<Leftovers, CleanupError>;
-
-    /// The size of the object at `target.key`, or `None` when there is none.
-    /// An object whose size the store does not give is an error.
-    async fn object_size(
-        &self,
-        creds: &ObjectCredentials,
-        target: ObjectTarget<'_>,
-    ) -> Result<Option<u64>, CleanupError>;
-
-    /// Aborts one open upload of `target.key`. An upload that is already gone
-    /// is not an error.
-    async fn abort_upload(
-        &self,
-        creds: &ObjectCredentials,
-        target: ObjectTarget<'_>,
-        upload_id: &str,
-    ) -> Result<(), CleanupError>;
-
-    /// Deletes the object at `target.key`. A missing object is not an error.
-    async fn delete_object(
-        &self,
-        creds: &ObjectCredentials,
-        target: ObjectTarget<'_>,
-    ) -> Result<(), CleanupError>;
 }
 
 /// Keeps the `Date` header of the last answer to one request.
@@ -294,11 +259,9 @@ impl S3ObjectStore {
             (key_marker, upload_id_marker) = next;
         }
     }
-}
 
-#[async_trait]
-impl ObjectCleanup for S3ObjectStore {
-    async fn leftovers(
+    /// The object and the open multipart uploads at exactly `target.key`.
+    pub async fn leftovers(
         &self,
         creds: &ObjectCredentials,
         target: ObjectTarget<'_>,
@@ -319,7 +282,9 @@ impl ObjectCleanup for S3ObjectStore {
         })
     }
 
-    async fn object_size(
+    /// The size of the object at `target.key`, or `None` when there is none.
+    /// An object whose size the store does not give is an error.
+    pub async fn object_size(
         &self,
         creds: &ObjectCredentials,
         target: ObjectTarget<'_>,
@@ -334,7 +299,9 @@ impl ObjectCleanup for S3ObjectStore {
         .transpose()
     }
 
-    async fn abort_upload(
+    /// Aborts one open upload of `target.key`. An upload that is already gone
+    /// is not an error.
+    pub async fn abort_upload(
         &self,
         creds: &ObjectCredentials,
         target: ObjectTarget<'_>,
@@ -358,7 +325,8 @@ impl ObjectCleanup for S3ObjectStore {
         }
     }
 
-    async fn delete_object(
+    /// Deletes the object at `target.key`. A missing object is not an error.
+    pub async fn delete_object(
         &self,
         creds: &ObjectCredentials,
         target: ObjectTarget<'_>,

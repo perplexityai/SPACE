@@ -1,4 +1,4 @@
-//! [`ObjectCleanup`] on the real client against an S3 stand-in that filters
+//! The clean-up calls on the real client against an S3 stand-in that filters
 //! uploads by prefix and pages them one at a time, as S3 may.
 
 use std::collections::BTreeSet;
@@ -11,7 +11,7 @@ use axum::http::{Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 
 use crate::test_support::{credentials, serve};
-use crate::{ObjectCleanup, ObjectTarget, S3ObjectStore};
+use crate::{ObjectTarget, S3ObjectStore};
 
 const KEY: &str = "layers/a";
 const NEIGHBOUR: &str = "layers/ab";

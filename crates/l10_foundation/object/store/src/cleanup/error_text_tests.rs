@@ -5,7 +5,7 @@ use axum::Router;
 use axum::http::StatusCode;
 
 use crate::test_support::{credentials, serve};
-use crate::{ObjectCleanup, ObjectTarget, S3ObjectStore};
+use crate::{ObjectTarget, S3ObjectStore};
 
 const QUOTED: &str = "QuotedByTheStore";
 
