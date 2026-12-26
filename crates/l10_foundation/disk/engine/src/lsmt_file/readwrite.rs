@@ -513,6 +513,10 @@ async fn undo_header(file: &Arc<dyn VirtualFile>, name: &str) -> Result<HeaderTr
 ///
 /// The wait and the mark are in this process only. Copies of an upper have the same uuid,
 /// so a copy waits and shares the mark.
+///
+/// A block at the end of the data file is taken for its trailer only when it holds the uuid
+/// of the data file header. This rests on two conditions: the uuid of a write file is never
+/// nil, and it is never handed to the guest.
 pub async fn undo_unfinished_seal(
     data_file: Arc<dyn VirtualFile>,
     index_file: Option<Arc<dyn VirtualFile>>,
@@ -620,9 +624,9 @@ async fn undo_counted(
 
     // A trailer of another format version is neither cut off nor blanked: it is looked for
     // where the file ends now and where it will end, before the first change.
-    trailer_at_end(&data_file, size, data_end).await?;
+    trailer_at_end(&data_file, size, data_end, &header).await?;
     if data_len < size {
-        trailer_at_end(&data_file, data_len, data_end).await?;
+        trailer_at_end(&data_file, data_len, data_end, &header).await?;
     }
 
     let mut changed = false;
@@ -630,7 +634,7 @@ async fn undo_counted(
         if size < data_len {
             // The last step of a seal of a hybrid upper cuts preallocated space off.
             let seal = if layout == RwLayout::HybridLogStructured {
-                trailer_at_end(&data_file, size, data_end).await?
+                trailer_at_end(&data_file, size, data_end, &header).await?
             } else {
                 None
             };
@@ -658,7 +662,7 @@ async fn undo_counted(
         changed = true;
     }
     // A seal that ended within the recorded length left its trailer at the end.
-    let trailer = trailer_at_end(&data_file, data_len, data_end).await?;
+    let trailer = trailer_at_end(&data_file, data_len, data_end, &header).await?;
     // Also before a `sync` with no change: the caller takes its `Ok` as the upper on disk.
     UNFINISHED_UNDOS.lock().insert(uuid);
     if trailer.is_some() {
@@ -685,6 +689,7 @@ async fn trailer_at_end(
     file: &Arc<dyn VirtualFile>,
     len: u64,
     data_end: u64,
+    header: &HeaderTrailer,
 ) -> Result<Option<HeaderTrailer>> {
     let Some(offset) = len
         .checked_sub(HEADER_SIZE)
@@ -699,7 +704,13 @@ async fn trailer_at_end(
     );
     match parse_trailer(&block) {
         Ok(trailer) => Ok(Some(trailer)),
-        Err(error) if error.kind() == FileErrorKind::UnknownVersion => Err(error),
+        // The uuid first, the version second: a block of another file is data.
+        Err(error) if error.kind() == FileErrorKind::UnknownVersion => {
+            match HeaderTrailer::read_from_prefix(block.as_ref()) {
+                Ok((other, _)) if other.uuid != header.uuid => Ok(Some(other)),
+                _ => Err(error),
+            }
+        }
         Err(_) => Ok(None),
     }
 }
@@ -892,6 +903,9 @@ impl LSMTFile {
     // Top means the newest (the direct parent of upper) and the bottom means the oldest (base layer).
     /// Do not write an older file object of the same two files after this call, and have no write of
     /// it waiting: a write that this file has acknowledged could be lost.
+    /// A block at the end of the data file is taken for its trailer only when it holds the uuid
+    /// of the data file header. This rests on two conditions: the uuid of a write file is never
+    /// nil, and it is never handed to the guest.
     pub async fn open(
         rw_data_file: Arc<dyn VirtualFile>,
         rw_index_file: Option<Arc<dyn VirtualFile>>,
@@ -935,6 +949,20 @@ impl LSMTFile {
             Some(verify_ht(&rw_data_file, true, data_file_size).await)
         } else {
             None
+        };
+        // Not in the ported source: the uuid first, the version second. A block without the
+        // uuid of the header is data of the guest, which no record may name yet.
+        let last_block = match last_block {
+            Some(Ok(trailer)) if trailer.uuid != header.uuid => None,
+            Some(Err(error)) if error.kind() == FileErrorKind::UnknownVersion => {
+                let at = data_file_size.saturating_sub(HEADER_SIZE);
+                let block = rw_data_file.read_at(at, HEADER_SIZE as usize).await?;
+                match HeaderTrailer::read_from_prefix(block.as_ref()) {
+                    Ok((other, _)) if other.uuid != header.uuid => None,
+                    _ => Some(Err(error)),
+                }
+            }
+            last_block => last_block,
         };
         let ends_in_trailer = matches!(last_block, Some(Ok(_)));
         // A trailer of another format version is that of a sealed file too. It is refused

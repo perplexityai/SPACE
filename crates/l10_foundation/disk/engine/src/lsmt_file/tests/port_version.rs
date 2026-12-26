@@ -1,7 +1,7 @@
 //! Tests of the refusal of a layer format version that this code does not know, which is
 //! not in the source.
 
-use super::port_readwrite_open::{MIB, Upper, refused};
+use super::port_readwrite_open::{MIB, Upper, assert_message, refused};
 use super::port_readwrite_write::pattern;
 use crate::lsmt_file::error::{FileError, FileErrorKind};
 use crate::lsmt_file::io::virtual_file::VirtualFile;
@@ -16,6 +16,7 @@ use std::iter::successors;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::sync::Arc;
+use uuid::Uuid;
 
 /// Where the version and the sub-version lie in a header or a trailer block.
 const VERSION_AT: u64 = 132;
@@ -204,4 +205,92 @@ async fn is_lsmt_does_not_answer_that_a_layer_of_another_version_is_no_layer() {
     set_version(&path, 0, KNOWN);
     set_version(&path, trailer, KNOWN);
     assert_eq!(is_lsmt(upper.data.clone()).await.unwrap(), 1);
+}
+
+/// The trailer block of a sealed file, with the uuid `uuid` and the pair `version`.
+async fn trailer_block(uuid: Uuid, version: (u8, u8)) -> Vec<u8> {
+    let made = Uuid::from_u128(7);
+    let upper = Upper::new();
+    let mut info = upper.info(RwLayout::LogStructured, MIB);
+    info.uuid = made;
+    create_file_rw(info).await.unwrap();
+    let file = upper.open(vec![]).await.unwrap();
+    file.close_seal().await.unwrap();
+    let end = upper.data.size().await.unwrap();
+    set_version(&upper.data_path(), end - BLOCK, version);
+    let bytes = fs::read(upper.data_path()).unwrap();
+    let mut block = bytes[bytes.len() - 4096..].to_vec();
+    let from = made.to_string();
+    let at = block
+        .windows(from.len())
+        .position(|window| window == from.as_bytes())
+        .unwrap();
+    block[at..at + from.len()].copy_from_slice(uuid.to_string().as_bytes());
+    block
+}
+
+/// A write file of `uuid` with one written block and after it `tail`, which no record
+/// names, and the lengths from before `tail`.
+async fn with_tail(uuid: Uuid, tail: &[u8]) -> (Upper, u64, Option<u64>) {
+    let upper = Upper::new();
+    let mut info = upper.info(RwLayout::LogStructured, MIB);
+    info.uuid = uuid;
+    create_file_rw(info).await.unwrap();
+    let file = upper.open(vec![]).await.unwrap();
+    file.write_at(0, &pattern(4096, 1)).await.unwrap();
+    let (data_len, index_len) = file
+        .sync_for_undo(std::time::Duration::from_secs(30))
+        .await
+        .unwrap();
+    drop(file);
+    let data = fs::OpenOptions::new()
+        .write(true)
+        .open(upper.data_path())
+        .unwrap();
+    data.write_all_at(tail, data.metadata().unwrap().len())
+        .unwrap();
+    (upper, data_len, index_len)
+}
+
+/// Another version and the known one, each with the uuid of another file and the nil uuid.
+fn not_its_own() -> [((u8, u8), Uuid); 4] {
+    let (other, nil) = (Uuid::from_u128(7), Uuid::nil());
+    [((2, 0), other), ((2, 0), nil), (KNOWN, other), (KNOWN, nil)]
+}
+
+#[tokio::test]
+async fn an_open_takes_a_trailer_without_the_uuid_of_the_file_for_data() {
+    for (version, uuid) in not_its_own() {
+        let tail = trailer_block(uuid, version).await;
+        let (upper, _, _) = with_tail(Uuid::now_v7(), &tail).await;
+        let file = upper.open(vec![]).await.unwrap();
+        assert!(file.read_at(0, 4096).await.unwrap() == pattern(4096, 1));
+    }
+}
+
+#[tokio::test]
+async fn an_undo_takes_a_trailer_without_the_uuid_of_the_file_for_data() {
+    for (version, uuid) in not_its_own() {
+        let tail = trailer_block(uuid, version).await;
+        let (upper, data_len, index_len) = with_tail(Uuid::now_v7(), &tail).await;
+        let index = upper.index.clone() as Arc<dyn VirtualFile>;
+        let undone = undo_unfinished_seal(upper.data.clone(), Some(index), data_len, index_len);
+        assert!(undone.await.unwrap());
+        upper.open(vec![]).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn an_open_refuses_a_last_block_that_is_a_trailer_with_the_uuid_of_the_file() {
+    for version in [KNOWN, (2, 0)] {
+        let uuid = Uuid::now_v7();
+        let tail = trailer_block(uuid, version).await;
+        let (upper, _, _) = with_tail(uuid, &tail).await;
+        let error = refused(upper.open(vec![]).await);
+        if version == KNOWN {
+            assert_message(&error, "Cannot open a Sealed LSMT file in RW mode.");
+        } else {
+            assert_refused(&error, "trailer", version);
+        }
+    }
 }
