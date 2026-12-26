@@ -1,17 +1,23 @@
 // Ported from AgentENV storage/overlaybd/src/lsmt/file/types.rs L1-22 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
-// Ported from AgentENV storage/overlaybd/src/lsmt/file/types.rs L108-122 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
-// Ported from AgentENV storage/overlaybd/src/lsmt/file/types.rs L237-242 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
+// Ported from AgentENV storage/overlaybd/src/lsmt/file/types.rs L108-155 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
+// Ported from AgentENV storage/overlaybd/src/lsmt/file/types.rs L166-227 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
+// Ported from AgentENV storage/overlaybd/src/lsmt/file/types.rs L235-242 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // Ported from AgentENV storage/overlaybd/src/lsmt/file/types.rs L279-306 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // (https://github.com/kvcache-ai/AgentENV). Copyright (c) 2026 AgentENV. MIT License:
 // see LICENSE-AgentENV.txt in this crate. Modified for SPACE by Perplexity AI.
+use crate::lsmt_file::error::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use uuid::Uuid;
 
 use crate::lsmt_file::io::virtual_file::VirtualFile;
 
 pub(super) const ALIGNMENT: u64 = 512;
+pub(super) const ALIGNMENT_USIZE: usize = 512;
 pub(super) const HEADER_SIZE: u64 = 4096;
+pub(super) const MAX_IO_SIZE: usize = 4 * 1024 * 1024; // 4MB
+pub(super) const ALIGNMENT_4K: usize = 4096;
 
 pub const MAX_STACK_LAYERS: usize = 255;
 
@@ -28,6 +34,110 @@ pub enum RwLayout {
     LogStructured,
     Sparse,
     HybridLogStructured,
+}
+
+impl RwLayout {
+    pub(super) fn file_type(self) -> LSMTFileType {
+        match self {
+            RwLayout::LogStructured => LSMTFileType::ReadWrite,
+            RwLayout::Sparse => LSMTFileType::SparseReadWrite,
+            RwLayout::HybridLogStructured => LSMTFileType::HybridReadWrite,
+        }
+    }
+
+    /// Reject a layout the current platform cannot support.
+    ///
+    /// `Sparse` pre-sizes the upper to the whole virtual disk and recovers "which
+    /// blocks were written" from the filesystem's extent map, so it only works
+    /// where unwritten regions are guaranteed to be reportable holes — see
+    /// [`crate::lsmt_file::sys::sparse_extents_are_reliable`].
+    ///
+    /// Called from every entry point that creates *or* opens an upper, not just
+    /// from the recovery scan in `create_mappings_from_sparse`. Guarding only the
+    /// scan would let an unsupported platform create a sparse upper, write to it
+    /// successfully, and then fail to reopen it on the next restart — surfacing
+    /// the problem after the data is already there instead of before.
+    pub(super) fn ensure_supported(self) -> Result<Self> {
+        ensure!(
+            self != RwLayout::Sparse || crate::lsmt_file::sys::sparse_extents_are_reliable(),
+            "sparse RW layout is not supported on this platform: it does not \
+             guarantee that unwritten regions are reported as holes, so the \
+             upper's extent map cannot be used to recover which blocks were \
+             written"
+        );
+        Ok(self)
+    }
+}
+
+#[derive(Debug)]
+pub(super) enum WriteFragment {
+    // Hybrid in-place writes intentionally share Sparse durability semantics:
+    // they overwrite the only physical upper copy and can expose a torn block
+    // after host crash. Snapshot correctness relies on upper-layer quiesce/sync.
+    InPlace {
+        data_offset: usize,
+        len: usize,
+        phys_offset: u64,
+    },
+    // Writing retained space must also publish a non-zero mapping. InPlace
+    // alone would leave this range reading as zero, including after reopen.
+    ReuseZero {
+        logical_offset: u64,
+        data_offset: usize,
+        len: usize,
+        phys_offset: u64,
+    },
+    Append {
+        logical_offset: u64,
+        data_offset: usize,
+        len: usize,
+    },
+}
+
+pub(super) struct AppendDigestTracker {
+    hasher: Sha256,
+    pub(super) offset: u64,
+}
+
+impl AppendDigestTracker {
+    pub(super) async fn from_header(file: &Arc<dyn VirtualFile>) -> Result<Self> {
+        let mut raw = vec![0u8; HEADER_SIZE as usize];
+        let read = file.read_at_into(0, &mut raw).await?;
+        ensure!(
+            read == HEADER_SIZE as usize,
+            "short read while initializing append digest tracker: expected {HEADER_SIZE}, got {read}"
+        );
+        let mut hasher = Sha256::new();
+        hasher.update(&raw);
+        Ok(Self {
+            hasher,
+            offset: HEADER_SIZE,
+        })
+    }
+
+    pub(super) fn absorb(&mut self, offset: u64, data: &[u8]) -> Result<()> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        ensure!(
+            offset == self.offset,
+            "append digest tracker saw out-of-order write at {offset}, expected {}",
+            self.offset
+        );
+        self.hasher.update(data);
+        self.offset = self
+            .offset
+            .checked_add(data.len() as u64)
+            .context("append digest size overflow")?;
+        Ok(())
+    }
+
+    /// SHA-256 of all bytes absorbed so far. The call clones the hasher and does not change
+    /// the tracker.
+    #[cfg(test)]
+    pub(super) fn digest(&self) -> [u8; 32] {
+        self.hasher.clone().finalize().into()
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
