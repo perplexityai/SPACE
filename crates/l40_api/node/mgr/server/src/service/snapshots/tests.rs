@@ -781,27 +781,16 @@ async fn load_snapshot_refuses_invalid_requests_before_staging_the_jail() {
     assert!(mismatches.is_empty(), "{mismatches:#?}");
 }
 
-/// A snapshot carries the drive limiters of the VM it was taken from. A load
-/// with the sandbox's own rate limit replaces the one of every empty disk slot
-/// too, so a disk that takes a slot later does not run under another VM's
-/// limits.
-#[tokio::test]
-async fn a_load_gives_every_drive_the_sandboxs_rate_limit() {
-    use crate::proto::{DriveRateLimit, TokenBucket};
-    use pplx_space_execution_spec::{EmptyDiskSlot, EmptyDiskSlots};
+/// A Firecracker API in the jail that accepts every request and records it.
+fn fake_firecracker(
+    jail: &std::path::Path,
+) -> (
+    tokio::task::JoinHandle<()>,
+    tokio::sync::mpsc::UnboundedReceiver<String>,
+) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    let fixture = SnapshotFixture::new().await;
-    let jail = tempfile::tempdir().unwrap();
-    for slot in EmptyDiskSlots::new(2)
-        .unwrap()
-        .slots()
-        .map(EmptyDiskSlot::file_name)
-    {
-        std::fs::write(jail.path().join(slot), b"").unwrap();
-    }
-    let listener = tokio::net::UnixListener::bind(jail.path().join("firecracker.sock")).unwrap();
-    let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let listener = tokio::net::UnixListener::bind(jail.join("firecracker.sock")).unwrap();
+    let (sent, received) = tokio::sync::mpsc::unbounded_channel();
     let server = tokio::spawn(async move {
         loop {
             let (mut stream, _) = listener.accept().await.unwrap();
@@ -833,6 +822,28 @@ async fn a_load_gives_every_drive_the_sandboxs_rate_limit() {
                 .unwrap();
         }
     });
+    (server, received)
+}
+
+/// A snapshot carries the drive limiters of the VM it was taken from. A load
+/// with the sandbox's own rate limit replaces the one of every empty disk slot
+/// too, so a disk that takes a slot later does not run under another VM's
+/// limits.
+#[tokio::test]
+async fn a_load_gives_every_drive_the_sandboxs_rate_limit() {
+    use crate::proto::{DriveRateLimit, TokenBucket};
+    use pplx_space_execution_spec::{EmptyDiskSlot, EmptyDiskSlots};
+
+    let fixture = SnapshotFixture::new().await;
+    let jail = tempfile::tempdir().unwrap();
+    for slot in EmptyDiskSlots::new(2)
+        .unwrap()
+        .slots()
+        .map(EmptyDiskSlot::file_name)
+    {
+        std::fs::write(jail.path().join(slot), b"").unwrap();
+    }
+    let (server, mut received) = fake_firecracker(jail.path());
     let limiter = super::drive_rate_limiter(&DriveRateLimit {
         bandwidth: Some(TokenBucket {
             size: 1024,
@@ -874,6 +885,45 @@ async fn a_load_gives_every_drive_the_sandboxs_rate_limit() {
         limited,
         ["rootfs", "slot_0", "slot_1"].map(|drive| (drive.to_owned(), own.clone()))
     );
+}
+
+/// A slot file the node cannot look at may be a drive with another VM's limit,
+/// so the load fails. A link to itself fails the look for every user.
+#[tokio::test]
+async fn a_failed_look_for_a_slot_file_fails_the_load() {
+    use crate::proto::{DriveRateLimit, TokenBucket};
+
+    let fixture = SnapshotFixture::new().await;
+    let jail = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink("slot_0.img", jail.path().join("slot_0.img")).unwrap();
+    let (server, _received) = fake_firecracker(jail.path());
+    let bucket = Some(TokenBucket {
+        size: 100,
+        refill_time_ms: 1000,
+    });
+    let limiter = super::drive_rate_limiter(&DriveRateLimit {
+        bandwidth: bucket,
+        operations: bucket,
+    })
+    .unwrap();
+
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        fixture.service.finish_load_snapshot(
+            &fixture.lease,
+            &fixture.lease.sandbox_id,
+            Some(&limiter),
+            jail.path().to_str().unwrap(),
+            "/vmstate",
+            "/memory",
+        ),
+    )
+    .await
+    .unwrap();
+    server.abort();
+
+    let status = result.expect_err("a failed look fails the load");
+    assert!(status.message().contains("look for slot_0.img"), "{status}");
 }
 
 /// A rollback prunes every snapshot that sorts after its target. Restoring an
@@ -1229,4 +1279,151 @@ async fn cloud_hypervisor_pre_capture_refusal_never_stops_the_runtime() {
     receipt.settle_error().await.unwrap();
     assert!(staging.join(REFUSED).exists());
     assert!(!staging.join(INTENT).exists());
+}
+
+/// Run the tail of a load against a fake Firecracker API. Slot files for
+/// `slots` slots; `refuse` names the drive whose PATCH is answered 400. A shell
+/// of our own stands in for the VM: its command line holds the sandbox id.
+async fn load_with_slots(
+    slots: u8,
+    limited: bool,
+    refuse: Option<&'static str>,
+) -> (Result<(), String>, Vec<String>, Option<Option<i32>>) {
+    use crate::proto::{DriveRateLimit, TokenBucket};
+    use pplx_space_execution_spec::{EmptyDiskSlot, EmptyDiskSlots};
+    use std::os::unix::process::ExitStatusExt as _;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let fixture = SnapshotFixture::new().await;
+    let jail = tempfile::tempdir().unwrap();
+    if slots > 0 {
+        for slot in EmptyDiskSlots::new(slots)
+            .unwrap()
+            .slots()
+            .map(EmptyDiskSlot::file_name)
+        {
+            std::fs::write(jail.path().join(slot), b"").unwrap();
+        }
+    }
+    let listener = tokio::net::UnixListener::bind(jail.path().join("firecracker.sock")).unwrap();
+    let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let server = tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let request = loop {
+                let mut bytes = [0_u8; 4096];
+                let count = stream.read(&mut bytes).await.unwrap();
+                assert!(count > 0);
+                request.extend_from_slice(&bytes[..count]);
+                let text = String::from_utf8_lossy(&request);
+                let Some((header, body)) = text.split_once("\r\n\r\n") else {
+                    continue;
+                };
+                let length = header
+                    .to_ascii_lowercase()
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length:")?.trim().parse().ok())
+                    .unwrap_or(0);
+                if body.len() >= length {
+                    break text.into_owned();
+                }
+            };
+            let line = request.lines().next().unwrap().replace(" HTTP/1.1", "");
+            let refused = refuse.is_some_and(|drive| line == format!("PATCH /drives/{drive}"));
+            sent.send(line).unwrap();
+            let answer: &[u8] = if refused {
+                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            } else {
+                b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            };
+            stream.write_all(answer).await.unwrap();
+        }
+    });
+    let limiter = super::drive_rate_limiter(&DriveRateLimit {
+        bandwidth: Some(TokenBucket {
+            size: 1024,
+            refill_time_ms: 1000,
+        }),
+        operations: Some(TokenBucket {
+            size: 100,
+            refill_time_ms: 1000,
+        }),
+    })
+    .unwrap();
+    let id = fixture.lease.sandbox_id.clone();
+    let mut vm = std::process::Command::new("sh")
+        .args(["-c", "read x", &id])
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    fixture.service.pool.set_pid(&id, vm.id()).unwrap();
+    let lease = fixture.service.pool.get(&id).unwrap().unwrap();
+
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        fixture.service.finish_load_snapshot(
+            &lease,
+            &id,
+            limited.then_some(&limiter),
+            jail.path().to_str().unwrap(),
+            "/vmstate",
+            "/memory",
+        ),
+    )
+    .await
+    .expect("the load ends within 60 s")
+    .map_err(|status| status.message().to_owned());
+    server.abort();
+    let mut ended = None;
+    for _ in 0..50 {
+        if let Some(status) = vm.try_wait().unwrap() {
+            ended = Some(status.signal());
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    if ended.is_none() {
+        // Our own child: closing its input ends it.
+        drop(vm.stdin.take());
+        let _ = vm.wait();
+    }
+    let requests: Vec<String> = std::iter::from_fn(|| received.try_recv().ok()).collect();
+    (result, requests, ended)
+}
+
+fn patched_drives(requests: &[String]) -> Vec<&str> {
+    requests
+        .iter()
+        .filter_map(|line| line.strip_prefix("PATCH /drives/"))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_load_without_slot_files_patches_rootfs_alone() {
+    let (result, requests, vm) = load_with_slots(0, true, None).await;
+    assert_eq!(result, Ok(()));
+    assert_eq!(patched_drives(&requests), ["rootfs"]);
+    assert_eq!(vm, None, "the VM of a good load lives");
+}
+
+#[tokio::test]
+async fn a_load_without_a_limiter_patches_nothing() {
+    let (result, requests, vm) = load_with_slots(2, false, None).await;
+    assert_eq!(result, Ok(()));
+    assert_eq!(patched_drives(&requests), Vec::<&str>::new());
+    assert_eq!(vm, None);
+}
+
+#[tokio::test]
+async fn a_refused_slot_patch_fails_the_load_and_ends_the_vm() {
+    let (result, requests, vm) = load_with_slots(2, true, Some("slot_1")).await;
+    let error = result.expect_err("a refused slot PATCH fails the load");
+    assert!(error.contains("apply slot_1 rate limit"), "{error}");
+    assert_eq!(patched_drives(&requests), ["rootfs", "slot_0", "slot_1"]);
+    assert!(
+        !requests.iter().any(|line| line.starts_with("PATCH /vm")),
+        "nothing resumes: {requests:?}"
+    );
+    assert_eq!(vm, Some(Some(9)), "the loaded VM is killed");
 }

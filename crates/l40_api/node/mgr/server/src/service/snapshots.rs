@@ -987,13 +987,28 @@ impl NodeManagerService {
         // gives each empty disk slot the root disk's limiter, and so does this.
         if let Some(limiter) = rootfs_limiter {
             let limiter = crate::fc_api::rate_limiter_json(limiter);
-            // The launch staged a file for each slot the snapshot has.
-            let slots = EmptyDiskSlots::new(EmptyDiskSlots::MAX)
+            // The launch staged a file for each slot the snapshot has. A
+            // failed look is no absent slot: it would keep another VM's limit.
+            let mut drive_ids = vec!["rootfs".to_owned()];
+            for slot in EmptyDiskSlots::new(EmptyDiskSlots::MAX)
                 .into_iter()
                 .flat_map(EmptyDiskSlots::slots)
-                .filter(|slot| Path::new(jail_root).join(slot.file_name()).exists())
-                .map(|slot| slot.drive_id());
-            for drive_id in std::iter::once("rootfs".to_owned()).chain(slots) {
+            {
+                match Path::new(jail_root).join(slot.file_name()).try_exists() {
+                    Ok(true) => drive_ids.push(slot.drive_id()),
+                    Ok(false) => {}
+                    Err(error) => {
+                        let status = Status::internal(format!(
+                            "look for {} after snapshot load failed: {error}",
+                            slot.file_name()
+                        ));
+                        self.rollback_loaded_snapshot(sandbox_id, "slot file look", &status)
+                            .await;
+                        return Err(status);
+                    }
+                }
+            }
+            for drive_id in drive_ids {
                 if let Err(error) = client.update_drive_rate_limiter(&drive_id, &limiter).await {
                     let status = Status::internal(format!(
                         "apply {drive_id} rate limit after snapshot load failed: {error}"

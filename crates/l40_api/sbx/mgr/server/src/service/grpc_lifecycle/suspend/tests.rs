@@ -693,3 +693,19 @@ async fn a_teardown_suspend_without_a_record_leaves_the_vm_and_records_why() {
         .unwrap();
     assert_eq!(recorded, error.message());
 }
+
+#[tokio::test]
+async fn a_suspend_with_a_failed_look_and_setting_0_goes_on() {
+    for record in [None, Some(&b"{"[..])] {
+        let suspend = Suspend::new(SandboxState::Paused, 0, record);
+        // A file where the jails' directory belongs fails every look into a jail.
+        let jails = suspend.scratch.path().join("cache").join("jails");
+        std::fs::write(&jails, b"").unwrap();
+        let looked = std::fs::symlink_metadata(jails.join(&suspend.id)).unwrap_err();
+        assert_ne!(looked.kind(), std::io::ErrorKind::NotFound);
+
+        let status = suspend.call().await;
+
+        assert_eq!(status.message(), format!("db error: {TRIPWIRE}"));
+    }
+}

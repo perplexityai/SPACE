@@ -759,7 +759,7 @@ pub async fn run(
     let disk_io_ceiling = crate::service::disk_io_ceiling::DiskIoCeiling::from_env()?;
     tracing::info!(
         maximum_iops = disk_io_ceiling.configured(),
-        "operator rootfs disk IOPS ceiling resolved; unset leaves assignments unchanged"
+        "operator disk IOPS ceiling resolved; unset leaves assignments unchanged"
     );
     let disk_metrics_config = crate::service::node_disk_metrics::NodeDiskMetricsConfig::default();
     let cgroup_reclaim_interval = crate::service::cgroup_reclaim::RECLAIM_INTERVAL;

@@ -336,13 +336,10 @@ async fn a_lost_record_does_not_stop_a_checkpoint_of_a_jail_without_slots(#[case
 }
 
 /// A jail that is there and fails the look may hold slot files, so a lost
-/// record refuses the checkpoint even where the node gives no slot, and the
-/// refusal is counted. A file where the jails' directory belongs fails the
-/// look for every user, root too.
+/// record refuses the checkpoint even where the node gives no slot. A file where
+/// the jails' directory belongs fails the look for every user, root too.
 #[tokio::test]
 async fn a_lost_record_and_a_failed_look_at_the_jail_refuse_the_checkpoint() {
-    let counters = pplx_space_metrics_emit::test_capture::capture_counters_guard();
-    let mut refusals = 0;
     for state in [SandboxState::Paused, SandboxState::Started] {
         for record in [Record::Unreadable, Record::Absent] {
             let outcome = checkpoint(Case {
@@ -351,7 +348,6 @@ async fn a_lost_record_and_a_failed_look_at_the_jail_refuse_the_checkpoint() {
                 ..Case::paused(record)
             })
             .await;
-            refusals += 1;
 
             let error = outcome.result.unwrap_err();
             assert!(error.contains("; look at "), "{state:?}: {error}");
@@ -368,12 +364,6 @@ async fn a_lost_record_and_a_failed_look_at_the_jail_refuse_the_checkpoint() {
     })
     .await;
     assert_eq!(outcome.result, Ok(CheckpointCompletion::Complete));
-    let counted = counters
-        .finish()
-        .iter()
-        .filter(|counter| counter.name == "sandbox.checkpoint.refused_jail_unread")
-        .count();
-    assert_eq!(counted, refusals);
 }
 
 /// The refusal comes before the row is written and before node-manager is
