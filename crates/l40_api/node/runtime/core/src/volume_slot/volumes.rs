@@ -39,9 +39,16 @@
 //! A command either does all of its steps, or leaves the sandbox as it was,
 //! or leaves the disk held: its slot stays taken, and the answer says that
 //! the disk's place is not known, until a detach succeeds.
+//!
+//! The guest asks the node what a slot holds before it takes a call to mount
+//! or to unmount. [`SlotReader`] answers with no lock of a volume or of a
+//! sandbox, because a command can hold them while the guest asks. It answers
+//! that the volume is leaving from before each call to unmount until the slot
+//! is free, so that a late call to mount mounts nothing after the unmount.
 
 use std::collections::BTreeMap;
 use std::future::Future;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use pplx_space_drive_backend::DriveBackend;
 use serde::de::DeserializeOwned;
@@ -539,6 +546,82 @@ struct Attached {
     operation_id: String,
     volume_id: String,
     path: String,
+    // The last call for the slot that the node sent, or was about to send, to
+    // the guest. `None` before the first one, and after the node started
+    // again: the answer is then that the node does not know.
+    guest_call: Option<GuestCall>,
+}
+
+#[derive(Clone, Copy)]
+struct GuestCall {
+    // The counter of the command that sends the call.
+    counter: u64,
+    // Set by a call to unmount, and never taken back: it ends when the slot
+    // is free.
+    leaving: bool,
+}
+
+/// The volume that a call to the guest is about, the counter of the command
+/// that makes the call, and the state the call puts the slot in.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SlotHolder {
+    pub volume_id: String,
+    /// The counter of the command that makes the call: of an attach, also
+    /// for the unmount after its mount failed, and of a detach for its own.
+    pub counter: u64,
+    /// The call is one to unmount: the node asked the guest to unmount the
+    /// slot, or is about to. The guest takes no call to mount for such a slot.
+    pub leaving: bool,
+}
+
+/// What the node answers the guest about one slot.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SlotAnswer {
+    /// This process cannot say what the slot holds. It permits no mount.
+    NotKnown,
+    /// The slot is kept for no volume.
+    Empty,
+    /// The slot is kept for this volume. Its disk can be out of the slot.
+    Held(SlotHolder),
+}
+
+/// What the slots of one sandbox hold, for the guest's question. It takes no
+/// lock of a volume or of a sandbox and reads no file: it reads what
+/// [`SandboxVolumes`] keeps of each slot, and that is written before a call
+/// for the slot goes to the guest.
+#[derive(Clone)]
+pub struct SlotReader {
+    count: u8,
+    attached: Slots,
+}
+
+impl SlotReader {
+    /// A slot that the sandbox does not have is not known, never empty.
+    pub fn answer(&self, slot: u8) -> SlotAnswer {
+        if slot >= self.count {
+            return SlotAnswer::NotKnown;
+        }
+        let attached = kept(&self.attached);
+        let Some(attached) = attached.get(&slot) else {
+            return SlotAnswer::Empty;
+        };
+        attached.guest_call.map_or(SlotAnswer::NotKnown, |call| {
+            SlotAnswer::Held(SlotHolder {
+                volume_id: attached.volume_id.clone(),
+                counter: call.counter,
+                leaving: call.leaving,
+            })
+        })
+    }
+}
+
+// What each slot is kept for, where the guest's question reads it.
+type Slots = Arc<Mutex<BTreeMap<u8, Attached>>>;
+
+// No holder of this lock waits or fails while it has it, and a map that a
+// writer left is whole after each of its steps.
+fn kept(slots: &Slots) -> MutexGuard<'_, BTreeMap<u8, Attached>> {
+    slots.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// The volumes of one sandbox.
@@ -546,7 +629,7 @@ pub struct SandboxVolumes<H, V, G> {
     sandbox_id: String,
     slots: VolumeSlots<H, V>,
     guest: G,
-    attached: BTreeMap<u8, Attached>,
+    attached: Slots,
 }
 
 impl<H: SlotHost, V: SlotHypervisor, G: GuestVolumes> SandboxVolumes<H, V, G> {
@@ -555,7 +638,16 @@ impl<H: SlotHost, V: SlotHypervisor, G: GuestVolumes> SandboxVolumes<H, V, G> {
             sandbox_id: sandbox_id.into(),
             slots,
             guest,
-            attached: BTreeMap::new(),
+            attached: Slots::default(),
+        }
+    }
+
+    /// The answers to the guest's question about the slots of this sandbox.
+    /// It stays true while this value changes.
+    pub fn slot_reader(&self) -> SlotReader {
+        SlotReader {
+            count: self.slots.count(),
+            attached: Arc::clone(&self.attached),
         }
     }
 
@@ -584,12 +676,13 @@ impl<H: SlotHost, V: SlotHypervisor, G: GuestVolumes> SandboxVolumes<H, V, G> {
             .slots
             .restore(hold.slot, name, backend, hold.confirmed)
             .map_err(RestoreError::Slot)?;
-        self.attached.insert(
+        kept(&self.attached).insert(
             hold.slot,
             Attached {
                 operation_id: hold.attach_operation_id.clone(),
                 volume_id: hold.volume_id.clone(),
                 path: hold.path.clone(),
+                guest_call: None,
             },
         );
         Ok(state)
@@ -614,12 +707,12 @@ impl<H: SlotHost, V: SlotHypervisor, G: GuestVolumes> SandboxVolumes<H, V, G> {
         volume_id: &str,
         record: &OperationRecord<S>,
     ) -> Result<Option<DiskAfter>, RecordError> {
-        let slot = self
-            .attached
+        let slot = kept(&self.attached)
             .iter()
-            .find(|(_, attached)| attached.volume_id == volume_id);
-        if let Some((slot, _)) = slot {
-            return Ok(Some(self.disk_in(*slot)));
+            .find(|(_, attached)| attached.volume_id == volume_id)
+            .map(|(slot, _)| *slot);
+        if let Some(slot) = slot {
+            return Ok(Some(self.disk_in(slot)));
         }
         Ok(record_hold(record)?.map(|_| DiskAfter::Unknown))
     }
@@ -628,7 +721,7 @@ impl<H: SlotHost, V: SlotHypervisor, G: GuestVolumes> SandboxVolumes<H, V, G> {
     // it and it is kept for no command.
     fn check_free(&self, slot: u8) -> Result<(), AttachError> {
         self.slots.check_free(slot)?;
-        if self.attached.contains_key(&slot) {
+        if kept(&self.attached).contains_key(&slot) {
             return Err(AttachError::SlotTaken(slot));
         }
         Ok(())
@@ -636,7 +729,7 @@ impl<H: SlotHost, V: SlotHypervisor, G: GuestVolumes> SandboxVolumes<H, V, G> {
 
     // Whether `slot` is kept for the volume under the attach `operation_id`.
     fn keeps(&self, slot: u8, volume_id: &str, operation_id: &str) -> bool {
-        self.attached.get(&slot).is_some_and(|attached| {
+        kept(&self.attached).get(&slot).is_some_and(|attached| {
             attached.volume_id == volume_id && attached.operation_id == operation_id
         })
     }
@@ -699,7 +792,7 @@ impl<H: SlotHost, V: SlotHypervisor, G: GuestVolumes> SandboxVolumes<H, V, G> {
             if matches!(&answer, Ok(outcome) if holds(outcome.disk()).is_none())
                 && self.keeps(request.slot, &request.volume_id, &request.operation_id)
             {
-                self.attached.remove(&request.slot);
+                kept(&self.attached).remove(&request.slot);
             }
             return answer;
         }
@@ -719,19 +812,20 @@ impl<H: SlotHost, V: SlotHypervisor, G: GuestVolumes> SandboxVolumes<H, V, G> {
         // The slot is the volume's from before the command is written, so
         // that no other volume gets a slot that a record names. It also
         // leaves what a detach needs when the call is dropped from here on.
-        self.attached.insert(
+        kept(&self.attached).insert(
             request.slot,
             Attached {
                 operation_id: request.operation_id.clone(),
                 volume_id: request.volume_id.clone(),
                 path: request.path.clone(),
+                guest_call: None,
             },
         );
         if let Some(answer) = recorded(record.begin(&command), VolumeAttachOutcome::Unknown) {
             // The command did not start. A write that failed late can have
             // left it in the record all the same, and the slot is then kept.
             if matches!(record_hold(record), Ok(None)) {
-                self.attached.remove(&request.slot);
+                kept(&self.attached).remove(&request.slot);
             }
             return answer;
         }
@@ -745,7 +839,7 @@ impl<H: SlotHost, V: SlotHypervisor, G: GuestVolumes> SandboxVolumes<H, V, G> {
         );
         // Free only once the record says that the slot holds nothing.
         if holds(outcome.disk()).is_none() {
-            self.attached.remove(&request.slot);
+            kept(&self.attached).remove(&request.slot);
         }
         Ok(outcome)
     }
@@ -792,6 +886,11 @@ impl<H: SlotHost, V: SlotHypervisor, G: GuestVolumes> SandboxVolumes<H, V, G> {
             path: request.path.clone(),
             subpath: request.subpath.clone(),
         };
+        let call = GuestCall {
+            counter: request.counter,
+            leaving: false,
+        };
+        self.before_guest_call(request.slot, call);
         let Err(error) = self.guest.mount(&mount).await else {
             return VolumeAttachOutcome::Attached;
         };
@@ -801,7 +900,7 @@ impl<H: SlotHost, V: SlotHypervisor, G: GuestVolumes> SandboxVolumes<H, V, G> {
             volume_id: request.volume_id.clone(),
             path: request.path.clone(),
         };
-        let disk = match self.take_out(&unmount).await {
+        let disk = match self.take_out(&unmount, request.counter).await {
             Ok(()) => DiskAfter::Disconnected,
             Err(_) => DiskAfter::Unknown,
         };
@@ -845,7 +944,7 @@ impl<H: SlotHost, V: SlotHypervisor, G: GuestVolumes> SandboxVolumes<H, V, G> {
             if matches!(&answer, Ok(outcome) if holds(outcome.disk()).is_none())
                 && let Some((unmount, true)) = self.held(request)
             {
-                self.attached.remove(&unmount.slot);
+                kept(&self.attached).remove(&unmount.slot);
             }
             return answer;
         }
@@ -879,7 +978,7 @@ impl<H: SlotHost, V: SlotHypervisor, G: GuestVolumes> SandboxVolumes<H, V, G> {
                 && record_hold(record)?.is_some_and(|hold| hold.sandbox_id != self.sandbox_id);
             record.saw(request.counter)?;
             if free {
-                self.attached.remove(&slot);
+                kept(&self.attached).remove(&slot);
             }
             return Ok(VolumeDetachOutcome::AttachmentNotFound {
                 disk: self.disk_in(slot),
@@ -893,7 +992,7 @@ impl<H: SlotHost, V: SlotHypervisor, G: GuestVolumes> SandboxVolumes<H, V, G> {
             if let Some(answer) = recorded(record.begin(&command), VolumeDetachOutcome::Unknown) {
                 return answer;
             }
-            let outcome = match self.take_out(&unmount).await {
+            let outcome = match self.take_out(&unmount, request.counter).await {
                 Ok(()) => VolumeDetachOutcome::Detached,
                 // One command has one answer. "In use" is true only of a
                 // slot that was certain before the command: of any other
@@ -915,7 +1014,7 @@ impl<H: SlotHost, V: SlotHypervisor, G: GuestVolumes> SandboxVolumes<H, V, G> {
         };
         // Free only once the record says that the slot holds nothing.
         if holds(outcome.disk()).is_none() {
-            self.attached.remove(&slot);
+            kept(&self.attached).remove(&slot);
         }
         Ok(outcome)
     }
@@ -924,7 +1023,7 @@ impl<H: SlotHost, V: SlotHypervisor, G: GuestVolumes> SandboxVolumes<H, V, G> {
     // volume, and whether the request names that slot, its path and the
     // attach that it is kept for.
     fn held(&self, request: &DetachVolume) -> Option<(GuestUnmount, bool)> {
-        self.attached
+        kept(&self.attached)
             .iter()
             .find(|(_, attached)| attached.volume_id == request.volume_id)
             .map(|(slot, attached)| {
@@ -950,10 +1049,28 @@ impl<H: SlotHost, V: SlotHypervisor, G: GuestVolumes> SandboxVolumes<H, V, G> {
         }
     }
 
+    // The slot's answer says what a call names before the call goes.
+    fn before_guest_call(&self, slot: u8, call: GuestCall) {
+        if let Some(attached) = kept(&self.attached).get_mut(&slot) {
+            attached.guest_call = Some(call);
+        }
+    }
+
     // Unmount in the guest, then the slot step. The caller gives the slot to
     // another volume only after the answer is written.
-    async fn take_out(&mut self, unmount: &GuestUnmount) -> Result<(), VolumeDetachOutcome> {
+    async fn take_out(
+        &mut self,
+        unmount: &GuestUnmount,
+        counter: u64,
+    ) -> Result<(), VolumeDetachOutcome> {
         let slot = unmount.slot;
+        // Also when the unmount fails or is cut: a call to mount that the
+        // guest gets late must mount nothing after it.
+        let call = GuestCall {
+            counter,
+            leaving: true,
+        };
+        self.before_guest_call(slot, call);
         if let Err(error) = self.guest.unmount(unmount).await {
             tracing::warn!(slot, %error, "the guest did not unmount the disk");
             return Err(VolumeDetachOutcome::UnmountFailed);

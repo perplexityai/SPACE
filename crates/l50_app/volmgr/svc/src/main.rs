@@ -5,6 +5,8 @@ use std::time::Duration;
 
 use anyhow::Context as _;
 use clap::Parser;
+use pplx_space_env_vars::ProcessEnvironment;
+use pplx_space_env_vars::volume::volume_manager_settings;
 use pplx_space_host_layout::paths::{
     VOLUME_MANAGER_DB, VOLUME_MANAGER_SOCKET, VOLUME_MANAGER_STAGING_DIR,
 };
@@ -210,6 +212,8 @@ fn main() -> anyhow::Result<()> {
                     .await
                     .context("credential probe timed out")?;
             }
+            // Refused at startup: volumes must never share the snapshots bucket.
+            volume_manager_settings(&ProcessEnvironment)?;
             let config = cli.try_into()?;
             let telemetry = pplx_space_service_host::init_service(SERVICE_NAME)?;
             let shutdown_token = pplx_space_service_lifecycle::shutdown::shutdown_token();

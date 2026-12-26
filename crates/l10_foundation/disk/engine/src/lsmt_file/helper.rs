@@ -261,6 +261,84 @@ pub(super) async fn write_header_block(
     Ok(())
 }
 
+/// Not in the ported source: the error of a `create` whose index file has bytes after it
+/// wrote `written` to the data file, and the one change that it may then make to the data
+/// file. A refused create never cuts or removes a file, so it may leave a header behind,
+/// and the caller throws the pair away.
+/// The first block of the index file says whose bytes they are:
+/// - `written` itself: the two files are one. Nothing is changed: another `create` may use
+///   that file as its data file.
+/// - The index header of another `create`: that call's header is written back to the data
+///   file, which this call wrote over. Nothing is cut.
+/// - Anything else, or a block that is not read whole: nothing is changed.
+pub(super) async fn refuse_taken_index(
+    data_file: &Arc<dyn VirtualFile>,
+    index_file: &Arc<dyn VirtualFile>,
+    written: &HeaderTrailer,
+) -> FileError {
+    let mut block = vec![0u8; HEADER_SIZE as usize];
+    let unread = "create: the index file is not empty, and its first block is not read";
+    match index_file.read_at_into(0, &mut block).await {
+        Ok(read) if read == block.len() => {}
+        Ok(read) => return FileError::msg(format!("{unread}: {read} bytes")),
+        Err(err) => return FileError::msg(format!("{unread}: {err}")),
+    }
+    if block == header_block(written) {
+        return FileError::msg(
+            "create: the data file and the index file are one file; a refused create may leave \
+             a header, and the caller throws the pair away",
+        );
+    }
+    let Some(other) = data_header_of_index_block(&block) else {
+        return FileError::msg(
+            "create: the index file is not empty, and its first block is not an index header",
+        );
+    };
+    let made = "create: another create made this pair first";
+    match write_header_block(data_file, &other).await {
+        Ok(()) => FileError::msg(format!("{made}; its data header is written back")),
+        Err(err) => FileError::msg(format!(
+            "{made}, and its data header is not written back: {err}"
+        )),
+    }
+}
+
+/// The first block of a file whose header is `header`.
+fn header_block(header: &HeaderTrailer) -> Vec<u8> {
+    let mut block = vec![0u8; HEADER_SIZE as usize];
+    copy_header_block(&mut block, header);
+    block
+}
+
+/// The header that `create` wrote to the data file of the pair whose index file starts with
+/// `block`: the two changes of `create` are turned back. `None` for a block that `create`
+/// does not write, which has no known way back.
+fn data_header_of_index_block(block: &[u8]) -> Option<HeaderTrailer> {
+    let (head, _) = block.split_at_checked(size_of::<HeaderTrailer>())?;
+    let mut data = HeaderTrailer::read_from_bytes(head).ok()?;
+    data.set_data_file();
+    data.index_offset = U64::new(0);
+    let layout = match (data.is_sparse_rw(), data.is_hybrid_rw()) {
+        (false, false) => RwLayout::LogStructured,
+        (true, false) => RwLayout::Sparse,
+        (false, true) => RwLayout::HybridLogStructured,
+        (true, true) => return None,
+    };
+    let virtual_size = data.virtual_size.get();
+    ensure_whole_sectors(virtual_size).ok()?;
+    parse_uuid_field(&data.uuid)?;
+    // The header is made again from the fields that a caller of `create` chooses, so that
+    // every other byte is one that `create` writes.
+    let mut made = rw_header(virtual_size, layout, Uuid::nil(), None, None).ok()?;
+    made.uuid = data.uuid;
+    made.parent_uuid = data.parent_uuid;
+    made.user_tag = data.user_tag;
+    let mut index = made;
+    index.set_index_file();
+    index.set_unsealed_index_offset();
+    (made.as_bytes() == data.as_bytes() && header_block(&index) == block).then_some(made)
+}
+
 /// Scan the `file` via seek_data and seek_hole, and creating the [SegmentMapping]s
 /// based on its filled ranges.
 ///
