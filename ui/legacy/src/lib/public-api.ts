@@ -252,7 +252,7 @@ export function publicSnapshotToConsoleSnapshot(snapshot: PublicSnapshot): Snaps
     timestamp: snapshot.created_at,
     label: snapshot.label,
     retention_tier: snapshot.retention_tier,
-    size_bytes: snapshot.size_bytes ?? 0,
+    size_bytes: snapshot.size_bytes ?? null,
   };
 }
 

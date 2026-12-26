@@ -9,8 +9,11 @@ use crate::SubvolumeInfo;
 #[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
 
+mod extents;
 #[cfg(target_os = "linux")]
 mod send_signals;
+
+pub use extents::{inode_generation, written_bytes};
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests;

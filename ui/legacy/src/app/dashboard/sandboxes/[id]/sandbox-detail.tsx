@@ -506,7 +506,8 @@ function NodeSnapshotsTable({
         return <Tooltip title={target.row.timestamp}>{at === null ? '—' : formatAge(new Date(at).toISOString(), nowMs)}</Tooltip>;
       },
     },
-    { title: 'Size', key: 'size', width: 100, render: (_, target) => formatBytes(target.row.size_bytes) },
+    // The node inventory stores an unmeasured size as 0; named btrfs snapshots are never sized.
+    { title: 'Size', key: 'size', width: 100, render: (_, target) => formatBytes(target.row.size_bytes || null) },
     {
       title: 'Action', key: 'action', width: 130,
       render: (_, target) => (
@@ -691,7 +692,10 @@ function SnapshotsCard({
 
   const storageById = snapshotStorageById(sectionData(debug?.snapshots)?.snapshots ?? []);
 
-  const totalBytes = snapshots.reduce((acc, s) => acc + (s.size_bytes || 0), 0);
+  // Unknown when any listed size is unknown, rather than a partial sum.
+  const totalBytes = snapshots.some((s) => s.size_bytes == null)
+    ? null
+    : snapshots.reduce((acc, s) => acc + (s.size_bytes ?? 0), 0);
 
   const columns: ColumnsType<SnapshotInfo> = [
     { title: 'Name', dataIndex: 'id', ellipsis: true },
@@ -704,7 +708,7 @@ function SnapshotsCard({
     },
     { title: 'State', dataIndex: 'state', width: 100, render: (v: string) => <Tag color={v === 'ready' ? 'green' : v === 'failed' ? 'red' : 'default'}>{v}</Tag> },
     { title: 'Timestamp', dataIndex: 'timestamp', width: 200, render: (v: string | null) => v ?? '—' },
-    { title: 'Size', dataIndex: 'size_bytes', width: 100, render: (v: number) => formatBytes(v) },
+    { title: 'Size', dataIndex: 'size_bytes', width: 100, render: (v: number | null) => formatBytes(v) },
     {
       title: 'Storage', width: 220,
       render: (_, record) => snapshotStorageLabel(storageById.get(snapshotKey(record.id))) ?? '',

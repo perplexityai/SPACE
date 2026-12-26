@@ -39,8 +39,8 @@ fn snapshot_identity_inventory_survives_failed_or_exhausted_measurements() {
                 Ok(None)
             } else {
                 Ok(Some(super::BtrfsDiskUsage {
-                    exclusive_bytes: 0,
-                    total_bytes: 12,
+                    written_bytes: Some(7),
+                    allocated_bytes: 12,
                 }))
             }
         });
@@ -51,12 +51,15 @@ fn snapshot_identity_inventory_survives_failed_or_exhausted_measurements() {
                 .collect::<Vec<_>>(),
             ["d-1m-001", "d-1m-002", "d-1m-003", "f-20260921T120000Z"]
         );
-        assert!(inventory[0].exclusive_bytes.is_none());
-        assert!(inventory[1].exclusive_bytes.is_none());
-        assert_eq!(
-            inventory[2].exclusive_bytes,
-            (!budget.is_zero()).then_some(0)
+        // A snapshot's written bytes are not its exclusive bytes.
+        assert!(
+            inventory
+                .iter()
+                .all(|snapshot| snapshot.exclusive_bytes.is_none())
         );
+        // A failed or vanished measurement has no size, never zero.
+        assert!(inventory[0].referenced_bytes.is_none());
+        assert!(inventory[1].referenced_bytes.is_none());
         assert_eq!(
             inventory[2].referenced_bytes,
             (!budget.is_zero()).then_some(12)

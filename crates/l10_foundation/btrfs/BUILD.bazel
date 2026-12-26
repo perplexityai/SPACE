@@ -9,6 +9,7 @@ space_rust_library(
     name = "lib",
     srcs = [
         "src/fd.rs",
+        "src/fd/extents.rs",
         "src/fd/send_signals.rs",
         "src/lib.rs",
         "src/send_stream.rs",
@@ -38,6 +39,8 @@ space_rust_test(
     timeout = "moderate",
     srcs = [
         "src/fd.rs",
+        "src/fd/extents.rs",
+        "src/fd/extents/tests.rs",
         "src/fd/send_signals.rs",
         "src/fd/send_signals/tests.rs",
         "src/fd/tests.rs",
