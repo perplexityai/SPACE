@@ -907,6 +907,39 @@ fn a_remove_whose_unlink_fails_is_an_io_error_and_the_record_stays() {
     assert_eq!(file(&temp), before);
 }
 
+#[test]
+fn a_name_that_a_later_build_writes_is_refused_by_every_call_and_never_reads_as_no_record() {
+    let start = record(1);
+    for name in [RECORD_DELETED_FILE, FLUSH_FAILED_FILE] {
+        for with_record in [false, true] {
+            // A dangling symlink counts too: any entry with the name does.
+            for dangling in [false, true] {
+                let (temp, dir) = if with_record { with(&start) } else { open() };
+                let entry = temp.path().join(name);
+                if dangling {
+                    symlink("absent", &entry).unwrap();
+                } else {
+                    std::fs::write(&entry, b"").unwrap();
+                }
+                let before = with_record.then(|| file(&temp));
+                for call in CALLS {
+                    let case = (name, with_record, dangling, call);
+                    let result = call.run(&dir, &start.identity());
+                    if name == RECORD_DELETED_FILE {
+                        assert_refused!(result, RecordError::Deleted, case);
+                    } else {
+                        assert_refused!(result, RecordError::FlushFailedMark, case);
+                    }
+                    assert!(entry.symlink_metadata().is_ok(), "{case:?}");
+                    let after = temp.path().join(RECORD_FILE).exists();
+                    assert_eq!(after, with_record, "{case:?}");
+                    assert_eq!(with_record.then(|| file(&temp)), before, "{case:?}");
+                }
+            }
+        }
+    }
+}
+
 /// One call of the crate, as a test makes it on a directory of `record(1)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Call {
@@ -1029,7 +1062,9 @@ fn expected(name: &str, with_record: bool, call: Call, refusal: &Outcome) -> Out
     }
 }
 
-/// time as [`expected`] says, and the thing and the record must stay.
+/// Makes every call with a thing of each kind at each of the three names,
+/// with and without a record. Each call must end within [`CAP`], in the way
+/// that [`expected`] says, and the thing and the record must stay.
 fn every_call_with_a_strange_thing(kinds: &[Kind]) {
     let start = record(1);
     for name in [RECORD_FILE, PENDING_FILE, LOCK_FILE] {

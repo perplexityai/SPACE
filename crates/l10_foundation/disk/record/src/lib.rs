@@ -50,6 +50,12 @@ pub const RECORD_FILE: &str = "server.json";
 pub const PENDING_FILE: &str = "server.json.pending";
 /// The name of the file that a change locks while it runs.
 pub const LOCK_FILE: &str = "server.lock";
+/// The name under which a later build keeps a record that is marked deleted.
+/// This build only refuses a directory that holds it.
+pub const RECORD_DELETED_FILE: &str = "server.json.deleted";
+/// The name under which a later build marks a failed flush of the volume.
+/// This build only refuses a directory that holds it.
+pub const FLUSH_FAILED_FILE: &str = "flush-failed";
 /// The largest record file, in bytes. Every record that passes the check
 /// makes a smaller file; the test
 /// `the_largest_record_that_passes_the_check_is_written_under_the_file_limit`
@@ -311,7 +317,14 @@ fn is_digest(text: &str) -> bool {
 // A name is one plain path component, so it stays in the volume's directory,
 // and it is not a name of this crate, so no layer file replaces the record.
 fn take_name<'a>(names: &mut BTreeSet<&'a str>, name: &'a str) -> Result<(), Check> {
-    let own = [RECORD_FILE, PENDING_FILE, LOCK_FILE].contains(&name);
+    let own = [
+        RECORD_FILE,
+        RECORD_DELETED_FILE,
+        PENDING_FILE,
+        LOCK_FILE,
+        FLUSH_FAILED_FILE,
+    ]
+    .contains(&name);
     if !is_text(name, MAX_NAME_BYTES) || name.contains('/') || name == "." || name == ".." || own {
         return Err(Check::Name);
     }
@@ -374,6 +387,14 @@ pub enum RecordError {
     /// The directory holds another record than the one to create.
     #[error("another record is there")]
     Exists,
+    /// The directory holds [`RECORD_DELETED_FILE`]: the record there is
+    /// marked deleted.
+    #[error("the record is marked deleted")]
+    Deleted,
+    /// The directory holds [`FLUSH_FAILED_FILE`]: a flush of the volume
+    /// failed, and writes may be lost.
+    #[error("the mark of a failed flush is there")]
+    FlushFailedMark,
     /// The directory holds no record to change.
     #[error("no record is there")]
     NoRecord,
