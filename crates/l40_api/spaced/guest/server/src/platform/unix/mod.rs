@@ -62,6 +62,7 @@ use pplx_space_spaced_guest_protocol::proto::bridge_guest::process_server::Proce
 use pplx_space_spaced_guest_protocol::proto::bridge_guest::ssh_server::{
     Ssh as BridgeGuestSsh, SshServer as BridgeGuestSshServer,
 };
+use pplx_space_spaced_guest_protocol::proto::bridge_guest::volumes_server::VolumesServer as BridgeGuestVolumesServer;
 use pplx_space_spaced_guest_protocol::proto::bridge_guest::{
     ClockSyncStatus, CloseStdinRequest, CloseStdinResponse, ConfigureGuestRequest,
     ConfigureGuestResponse, ConfigureProcessEnvRequest, ConfigureProcessEnvResponse,
@@ -73,8 +74,12 @@ use pplx_space_spaced_guest_protocol::proto::bridge_guest::{
     WaitReadyRequest as BridgeGuestWaitReadyRequest,
     WaitReadyResponse as BridgeGuestWaitReadyResponse,
 };
+use pplx_space_spaced_guest_protocol::proto::volumes::{
+    GetVolumeSlotRequest, GetVolumeSlotResponse,
+};
 use pplx_space_spaced_guest_protocol::{parse_env, validate_duration};
 use pplx_space_spaced_protocol::proto::bridge_host::meta_client::MetaClient as BridgeHostClient;
+use pplx_space_spaced_protocol::proto::bridge_host::volume_slots_client::VolumeSlotsClient as BridgeHostVolumeSlotsClient;
 use pplx_space_spaced_protocol::proto::bridge_host::{
     ActivityState as BridgeHostActivityState,
     RequestActiveForRequest as BridgeHostRequestActiveForRequest,
@@ -214,6 +219,8 @@ mod transport;
 #[path = "../../maintenance.rs"]
 mod update;
 mod update_backend;
+mod volumes;
+pub use volumes::GuestVolumes;
 
 /// Internal diagnostics support; not part of the stable guest service API.
 #[cfg(feature = "loopback-diagnostic")]
@@ -296,6 +303,23 @@ pub struct SpacedGuestServiceConfig {
     /// observe a slot being recycled without waiting out the deployed
     /// deadline; the deployed configuration never moves it.
     pub http2_preface_timeout: Duration,
+    /// The guest's volume mounts. `None` is a guest that cannot mount volumes:
+    /// it refuses each volume request. No guest claims the operation yet.
+    pub volumes: Option<GuestVolumes>,
+}
+
+/// Only a Linux guest can mount volumes.
+fn default_volumes() -> Option<GuestVolumes> {
+    #[cfg(target_os = "linux")]
+    {
+        Some(GuestVolumes::new(
+            pplx_space_spaced_guest_volume_mount::LinuxSystem::new(),
+        ))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
 }
 
 impl Default for SpacedGuestServiceConfig {
@@ -316,6 +340,7 @@ impl Default for SpacedGuestServiceConfig {
             filesystem_execution: execution.filesystem_execution,
             cancellation_grace: execution.cancellation_grace,
             http2_preface_timeout: DEFAULT_GUEST_HTTP2_PREFACE_TIMEOUT,
+            volumes: default_volumes(),
         }
     }
 }
@@ -338,7 +363,7 @@ struct SpacedGuestServiceInner {
     shutdown: CancellationToken,
     filesystem_flush_slots: Arc<Semaphore>,
     host_connector_type: HostConnectorType,
-    bridge_host_client: LazyClient<BridgeHostClient<tonic::transport::Channel>>,
+    bridge_host_channel: LazyClient<tonic::transport::Channel>,
     bridge_host_calls: Arc<Semaphore>,
     bridge_retry_policy: RetryPolicy,
     local_socket_path: Option<PathBuf>,
@@ -358,6 +383,7 @@ struct SpacedGuestServiceInner {
     execution: ExecutionService,
     guest_config: guest_config::GuestConfigController,
     ssh: Arc<ssh::SshRuntime>,
+    volumes: Option<GuestVolumes>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -441,7 +467,7 @@ impl SpacedGuestService {
                 shutdown,
                 filesystem_flush_slots: Arc::new(Semaphore::new(1)),
                 host_connector_type: config.host_connector_type,
-                bridge_host_client: LazyClient::new(),
+                bridge_host_channel: LazyClient::new(),
                 bridge_host_calls: Arc::new(Semaphore::new(MAX_CONCURRENT_BRIDGE_HOST_CALLS)),
                 bridge_retry_policy: DEFAULT_COMMAND_RETRY_POLICY,
                 local_socket_path: config.local_socket_path,
@@ -459,6 +485,7 @@ impl SpacedGuestService {
                     config.default_operation_user,
                 ),
                 ssh,
+                volumes: config.volumes,
             }),
         })
     }
@@ -639,7 +666,7 @@ impl SpacedGuestService {
 
     async fn connect_bridge_host(
         &self,
-    ) -> Result<BridgeHostClient<tonic::transport::Channel>, ConnectBridgeHostError> {
+    ) -> Result<tonic::transport::Channel, ConnectBridgeHostError> {
         match &self.inner.host_connector_type {
             HostConnectorType::Auto if native_vsock_available() => {
                 let channel = pplx_space_spaced_client::connect_vsock_channel(
@@ -648,20 +675,20 @@ impl SpacedGuestService {
                     HOST_CONNECTION_PORT,
                 )
                 .await?;
-                Ok(BridgeHostClient::new(channel))
+                Ok(channel)
             }
             HostConnectorType::Auto => {
                 let path = pplx_space_spaced_client::default_bridge_host_uds_path();
                 let channel =
                     pplx_space_spaced_client::connect_uds_channel("spaced bridge host", &path)
                         .await?;
-                Ok(BridgeHostClient::new(channel))
+                Ok(channel)
             }
             HostConnectorType::Uds(path) => {
                 let channel =
                     pplx_space_spaced_client::connect_uds_channel("spaced bridge host", path)
                         .await?;
-                Ok(BridgeHostClient::new(channel))
+                Ok(channel)
             }
             HostConnectorType::Vsock => {
                 let channel = pplx_space_spaced_client::connect_vsock_channel(
@@ -670,7 +697,7 @@ impl SpacedGuestService {
                     HOST_CONNECTION_PORT,
                 )
                 .await?;
-                Ok(BridgeHostClient::new(channel))
+                Ok(channel)
             }
         }
     }
@@ -682,6 +709,22 @@ impl SpacedGuestService {
     ) -> Result<Response<T>, Status>
     where
         F: Fn(BridgeHostClient<tonic::transport::Channel>) -> Fut + Clone,
+        Fut: std::future::Future<Output = Result<Response<T>, Status>>,
+    {
+        self.call_bridge_host_service(command, BridgeHostClient::new, call)
+            .await
+    }
+
+    /// Calls one service of the bridge host. Every service shares the one
+    /// connection; `client` makes the service's client over it.
+    async fn call_bridge_host_service<C, T, F, Fut>(
+        &self,
+        command: &'static str,
+        client: fn(tonic::transport::Channel) -> C,
+        call: F,
+    ) -> Result<Response<T>, Status>
+    where
+        F: Fn(C) -> Fut + Clone,
         Fut: std::future::Future<Output = Result<Response<T>, Status>>,
     {
         let _call_permit = self
@@ -707,20 +750,20 @@ impl SpacedGuestService {
                 async move {
                     let lease = self
                         .inner
-                        .bridge_host_client
+                        .bridge_host_channel
                         .get_or_connect_with_generation(|| self.connect_bridge_host())
                         .await
                         .map_err(|error| Status::unavailable(error.to_string()))?;
                     failed_generation.set(lease.generation());
-                    let response = call(lease.into_client()).await?;
+                    let response = call(client(lease.into_client())).await?;
                     failed_generation.clear();
-                    self.inner.bridge_host_client.set_connected();
+                    self.inner.bridge_host_channel.set_connected();
                     Ok(response)
                 }
             },
             || async {
                 failed_generation
-                    .invalidate(&self.inner.bridge_host_client)
+                    .invalidate(&self.inner.bridge_host_channel)
                     .await;
             },
         )
@@ -735,6 +778,17 @@ impl SpacedGuestService {
         self.call_bridge_host_response(command, call)
             .await
             .map(Response::into_inner)
+    }
+
+    /// Asks the host what it holds in a disk slot of this sandbox.
+    async fn host_volume_slot(&self, slot: u32) -> Result<GetVolumeSlotResponse, Status> {
+        self.call_bridge_host_service(
+            "bridge_host_get_volume_slot",
+            BridgeHostVolumeSlotsClient::new,
+            |mut client| async move { client.get(GetVolumeSlotRequest { slot }).await },
+        )
+        .await
+        .map(Response::into_inner)
     }
 
     fn emit_ready_event(&self) {
@@ -817,6 +871,7 @@ impl SpacedGuestService {
                             .add_service(self.inner.execution.process_grpc_service(self.clone()))
                             .add_service(BridgeGuestNetworkingServer::new(self.clone()))
                             .add_service(BridgeGuestSshServer::new(self.clone()))
+                            .add_service(BridgeGuestVolumesServer::new(self.clone()))
                             .serve_with_incoming_shutdown(incoming, async move {
                                 self.inner.shutdown.cancelled().await
                             })
@@ -855,6 +910,7 @@ impl SpacedGuestService {
                             .add_service(self.inner.execution.process_grpc_service(self.clone()))
                             .add_service(BridgeGuestNetworkingServer::new(self.clone()))
                             .add_service(BridgeGuestSshServer::new(self.clone()))
+                            .add_service(BridgeGuestVolumesServer::new(self.clone()))
                             .serve_with_incoming_shutdown(incoming, async move {
                                 self.inner.shutdown.cancelled().await
                             })

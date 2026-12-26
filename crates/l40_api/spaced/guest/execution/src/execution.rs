@@ -82,6 +82,17 @@ pub enum CreateExecutionServiceError {
     InspectPrivileges(#[source] std::io::Error),
 }
 
+/// Why the uid and gid of the default operation user are not known.
+#[derive(Debug, thiserror::Error)]
+pub enum DefaultOperationOwnerError {
+    /// The guest has no account of that name.
+    #[error("the default operation user {0} has no account")]
+    NotFound(GuestUserName),
+    /// The lookup itself failed, or this platform has no numeric owner.
+    #[error("the default operation user could not be looked up: {0}")]
+    Lookup(String),
+}
+
 #[derive(Clone)]
 pub struct ExecutionService {
     pub(super) inner: Arc<ExecutionServiceInner>,
@@ -291,6 +302,35 @@ impl ExecutionService {
         let _operation = self.inner.lifecycle.admit()?;
         *self.inner.process_env.write().await = env;
         Ok(())
+    }
+
+    /// The uid and gid of the default operation user: the account a process
+    /// runs as when its start names no user. It is looked up on each call,
+    /// as a process start looks it up, so it follows the guest's accounts.
+    /// The lookup blocks; call it off the async runtime.
+    ///
+    /// # Errors
+    ///
+    /// [`DefaultOperationOwnerError::NotFound`] when the guest has no such
+    /// account, [`DefaultOperationOwnerError::Lookup`] for any other failure.
+    ///
+    /// `Lookup` has two sources, and no test reaches either. The first is an
+    /// account lookup that fails for another cause than a missing account:
+    /// the system's account database gives an error for the name or for its
+    /// groups, which a test here has no way to cause. The second is an
+    /// account with no numeric owner; an account on Unix always has one.
+    pub fn default_operation_owner(&self) -> Result<(u32, u32), DefaultOperationOwnerError> {
+        let name = self.inner.default_operation_user.clone();
+        let account = crate::identity::GuestAccount::resolve(name.clone()).map_err(|error| {
+            if error.is_not_found() {
+                DefaultOperationOwnerError::NotFound(name)
+            } else {
+                DefaultOperationOwnerError::Lookup(error.to_string())
+            }
+        })?;
+        account
+            .ownership()
+            .map_err(|status| DefaultOperationOwnerError::Lookup(status.message().to_owned()))
     }
 
     /// Owned, nameable filesystem handle for both native and generated-trait calls.

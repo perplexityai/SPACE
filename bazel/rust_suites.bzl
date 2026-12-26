@@ -94,6 +94,7 @@ PRIVILEGED_RBE_RUST_TESTS = [
     "//crates/l40_api/spaced/guest/server:integration_worker_telemetry",
     "//crates/l40_api/spaced/guest/server:unit_test",
     "//crates/l40_api/spaced/guest/update:unit_test",
+    "//crates/l40_api/spaced/guest/volume/mount:privileged_unit_test",
     "//crates/l50_app/spaced/guest/worker:integration_embedding",
 ]
 

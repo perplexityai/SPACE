@@ -304,3 +304,41 @@ async fn drain_retains_cancelled_direct_io_and_temporary_file_cleanup() {
     assert_eq!(names, ["blocked", "started"]);
     assert_eq!(tokio::fs::read(&marker).await.unwrap(), b"first effect");
 }
+
+fn service_with_default_user(name: &str) -> ExecutionService {
+    ExecutionService::with_config(
+        CancellationToken::new(),
+        ExecutionServiceConfig {
+            filesystem_execution: FilesystemExecutionMode::Direct,
+            identity_policy: IdentityPolicy::Guest,
+            default_operation_user: GuestUserName::parse(name).unwrap(),
+            ..Default::default()
+        },
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn the_default_operation_owner_is_the_uid_and_gid_of_the_default_user() {
+    let user = nix::unistd::User::from_uid(nix::unistd::Uid::current())
+        .unwrap()
+        .unwrap();
+    let service = service_with_default_user(&user.name);
+
+    assert_eq!(
+        service.default_operation_owner().unwrap(),
+        (user.uid.as_raw(), user.gid.as_raw())
+    );
+}
+
+#[tokio::test]
+async fn a_default_user_with_no_account_has_no_owner() {
+    let service = service_with_default_user("__space_missing_user__");
+
+    let error = service.default_operation_owner().unwrap_err();
+
+    assert!(
+        matches!(&error, DefaultOperationOwnerError::NotFound(name) if name.as_str() == "__space_missing_user__"),
+        "{error:?}"
+    );
+}

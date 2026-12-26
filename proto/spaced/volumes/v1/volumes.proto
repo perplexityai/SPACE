@@ -1,8 +1,9 @@
 syntax = "proto3";
 package space.spaced.volumes.v1;
 
-// Payloads for mounting the block device of a disk slot at a guest path, and
-// for unmounting it. Hops forward them unchanged to the guest service.
+// Payloads for mounting the block device of a disk slot at a guest path, for
+// unmounting it, and for checking a mount path before a disk is there. Hops
+// forward them unchanged to the guest service.
 //
 // A refusal or failure is a gRPC status whose `space-error-reason` metadata
 // holds one of the stable `volume-*` reasons. The status message is for
@@ -10,32 +11,145 @@ package space.spaced.volumes.v1;
 
 enum VolumeAccess {
   VOLUME_ACCESS_UNSPECIFIED = 0;
-  // The file system is mounted read-only.
+  // A read-only place. The guest refuses a request that has one: it mounts a
+  // volume only for writing.
   VOLUME_ACCESS_READ = 1;
   VOLUME_ACCESS_WRITE = 2;
 }
 
-message MountVolumeRequest {
-  // Zero-based index of the disk slot whose block device is mounted.
-  uint32 slot = 1;
+// One place a volume is mounted at: a directory of the volume, a guest path
+// and an access.
+message VolumeMountEntry {
   // Absolute guest path to mount at. The guest creates it when it is missing;
   // when it exists it must be an empty directory that is not a mount point.
-  string path = 2;
-  VolumeAccess access = 3;
+  string path = 1;
   // Directory inside the volume to mount instead of its root. Absent mounts
-  // the root.
-  optional string subpath = 4;
-  // UUID of the file system the caller expects on the slot's device. The
-  // guest mounts only a device that carries exactly this file system, and
-  // never creates one.
+  // the root. The guest creates it when it is missing, with the owner of the
+  // volume's root.
+  optional string subpath = 2;
+  VolumeAccess access = 3;
+}
+
+message MountVolumeRequest {
+  // Fields of an older form of this message. The guest does not read them: a
+  // caller that still sets one has it dropped without an error, also beside
+  // `entries`.
+  reserved 2, 3, 4;
+  reserved "path", "access", "subpath";
+
+  // Zero-based index of the disk slot whose block device is mounted.
+  uint32 slot = 1;
+  // UUID of the file system the caller expects on the slot's device, in the
+  // hyphenated lower-case form only. The guest mounts only a device that
+  // carries exactly this file system, and never creates one.
   string filesystem_uuid = 5;
+  // Id of the volume the caller put in the slot: 1 to 128 visible ASCII
+  // characters. The guest compares it and reads nothing else from it.
+  string volume_id = 6;
+  // The counter value of the volume that this call carries. Never zero.
+  uint64 counter = 7;
+  // The places the volume is mounted at, 1 to 16. No path may equal another
+  // or be inside another. Two entries may name the same subpath, and the
+  // root may stand beside a subpath. A call that succeeds has mounted all of
+  // them. A call that fails after the device was mounted takes every mount
+  // of the slot's device off again, also the mount of the device that an
+  // earlier call left. A mount that is in use stays, and the failure then
+  // says `space-volume-undo-complete: false`. A directory the guest made for
+  // a path stays.
+  //
+  // One call makes the paths of a volume. When a path of the guest shows the
+  // volume already, a request whose paths all show it is a repeat: it
+  // succeeds and changes nothing, also when it names fewer paths than are
+  // mounted. A request with a path that does not show the volume is then
+  // refused with `volume-paths-mismatch`, and nothing is mounted or taken
+  // off.
+  repeated VolumeMountEntry entries = 8;
 }
 message MountVolumeResponse {}
 
+// Asks whether the guest could mount a volume at the paths of `entries`. The
+// guest answers for each path what a mount would answer before it looks at a
+// disk, so the call needs no disk in the guest. It changes nothing in the
+// guest. The answer also names the owner a new volume for this guest gets.
+message CheckVolumeMountRequest {
+  // Fields of an older form of this message, dropped as in a mount request.
+  reserved 1, 2;
+  reserved "path", "subpath";
+
+  // The places a mount would name, under the rules of a mount request. Each
+  // path passes when nothing is there, or an empty directory that is not a
+  // mount point.
+  repeated VolumeMountEntry entries = 3;
+}
+message CheckVolumeMountResponse {
+  // The guest's default user: the user a process runs as when its start names
+  // none. A guest that answers always sets it, so an answer without it comes
+  // from a guest that cannot say and is not an answer for root.
+  VolumeOwner owner = 1;
+}
+
+// The numeric user and group the root directory of a volume belongs to.
+message VolumeOwner {
+  uint32 uid = 1;
+  uint32 gid = 2;
+}
+
+// Takes the volume of a slot out of the guest: every mount of the slot's
+// device, each path and then the guest's own mount of the device. The call
+// succeeds only when no mount of the device is left and an exclusive open of
+// the device passes, which says that the guest's kernel has no mount and no
+// exclusive holder of it. A process that holds the device by a plain open is
+// not seen. A repeat succeeds and changes nothing. A mount that is in use
+// stays, and the call fails.
 message UnmountVolumeRequest {
-  // The slot whose device is mounted at `path`. Any other mount at `path` is
-  // left alone.
+  reserved 2;
+  reserved "path";
+
+  // The slot whose device is unmounted. A mount of another device is left
+  // alone.
   uint32 slot = 1;
-  string path = 2;
+  // Id of the volume the caller put in the slot, as in a mount.
+  string volume_id = 3;
+  // The counter value of the volume that this call carries. Never zero.
+  uint64 counter = 4;
 }
 message UnmountVolumeResponse {}
+
+// Asks the host what it holds in a disk slot of this sandbox. The guest asks
+// before each mount and each unmount and keeps no answer. The call changes
+// nothing on the host.
+message GetVolumeSlotRequest {
+  // Zero-based index of the disk slot, as in a mount request.
+  uint32 slot = 1;
+}
+message GetVolumeSlotResponse {
+  // What the slot holds. Absent is a slot that holds no volume.
+  VolumeSlotContent content = 1;
+}
+
+// Whether the volume in a slot may be mounted.
+enum VolumeSlotState {
+  // The answer does not say. The guest reads it as no answer: nothing
+  // changes, and the call fails with `volume-slot-unconfirmed`.
+  VOLUME_SLOT_STATE_UNSPECIFIED = 0;
+  VOLUME_SLOT_STATE_MOUNTABLE = 1;
+  // The volume is on its way out of the slot.
+  VOLUME_SLOT_STATE_LEAVING = 2;
+}
+
+// The volume in a slot, the counter value it was put there with, and whether
+// it may be mounted.
+message VolumeSlotContent {
+  string volume_id = 1;
+  uint64 counter = 2;
+  // The guest takes a mount of the volume only on MOUNTABLE and refuses it on
+  // LEAVING with `volume-slot-leaving`. It takes an unmount on both, so the
+  // repeat of an unmount is still taken.
+  //
+  // The guest keeps no list of the calls it answered. A mount that waited,
+  // or that comes late, mounts nothing after an unmount of the same volume
+  // and counter only when the host made the state LEAVING before it sent
+  // that unmount and does not make it MOUNTABLE again for that counter. That
+  // is the host's rule; the guest cannot check it.
+  VolumeSlotState state = 3;
+}

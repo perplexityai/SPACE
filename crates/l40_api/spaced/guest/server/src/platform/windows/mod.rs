@@ -16,11 +16,12 @@ use pplx_space_windows_vsock as transport;
 #[path = "../../maintenance.rs"]
 mod update;
 mod update_backend;
+mod volumes;
 
 pub use identity::IdentityError;
 use pplx_space_spaced_guest_protocol::proto::bridge_guest::{
     filesystem_server::FilesystemServer, guest_update_server::GuestUpdateServer,
-    process_server::ProcessServer,
+    process_server::ProcessServer, volumes_server::VolumesServer,
 };
 pub use service::EventLogWriter;
 use std::{sync::Arc, time::Duration};
@@ -157,6 +158,7 @@ fn serve(
                 )
                 .add_optional_service(filesystem.map(FilesystemServer::new))
                 .add_optional_service(processes.map(ProcessServer::new))
+                .add_service(VolumesServer::new(volumes::UnsupportedVolumes))
                 .serve_with_incoming_shutdown(incoming.stream(), shutdown.cancelled());
             server.await.map_err(RunError::from)
         }
