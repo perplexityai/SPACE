@@ -8,6 +8,7 @@
 // (https://github.com/kvcache-ai/AgentENV). Copyright (c) 2026 AgentENV. MIT License:
 // see LICENSE-AgentENV.txt in this crate. Modified for SPACE by Perplexity AI.
 use super::types::*;
+use crate::lsmt_file::error::UnknownVersionError;
 use crate::lsmt_file::error::{Context, FileError, Result, bail, ensure};
 use futures_util::stream::{self, StreamExt};
 use std::fs::File;
@@ -59,6 +60,7 @@ pub fn validate_rw_header_pair_paths(
             "invalid RW header magic: {}",
             path.display()
         );
+        check_version(&header, "header")?;
         ensure!(
             header.is_header() && !header.is_sealed(),
             "expected unsealed RW header: {}",
@@ -375,6 +377,26 @@ pub(super) fn ensure_whole_sectors(virtual_size: u64) -> Result<()> {
     Ok(())
 }
 
+/// The version and sub-version that every header and trailer of this crate is written with,
+/// and the only pair that it reads.
+const LAYER_VERSION: (u8, u8) = (1, 1);
+
+/// Not in the ported source, which writes the two fields and never reads them: refuses a
+/// header or a trailer whose pair is not [`LAYER_VERSION`].
+pub(super) fn check_version(ht: &HeaderTrailer, block: &'static str) -> Result<()> {
+    let (version, sub_version) = (ht.version, ht.sub_version);
+    if (version, sub_version) == LAYER_VERSION {
+        return Ok(());
+    }
+    let error = UnknownVersionError {
+        block,
+        version,
+        sub_version,
+    };
+    let message = error.to_string();
+    Err(error).context(message)
+}
+
 /// Not a function of the ported source, where this is the header branch of [`verify_ht`]:
 /// it is apart because `write_sparse_upper` holds its file by reference, not in an `Arc`.
 pub(super) async fn verify_header(file: &dyn VirtualFile) -> Result<HeaderTrailer> {
@@ -390,6 +412,7 @@ pub(super) async fn verify_header(file: &dyn VirtualFile) -> Result<HeaderTraile
         ht.verify_magic() && ht.is_header(),
         "header magic/type don't match"
     );
+    check_version(&ht, "header")?;
     Ok(ht)
 }
 
@@ -402,6 +425,7 @@ pub(super) fn parse_trailer(bytes: &[u8]) -> Result<HeaderTrailer> {
         ht.verify_magic() && ht.is_trailer() && ht.is_data_file() && ht.is_sealed(),
         "trailer magic, trailer type, file type or sealedness doesn't match"
     );
+    check_version(&ht, "trailer")?;
     Ok(ht)
 }
 

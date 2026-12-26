@@ -14,7 +14,9 @@
 // see LICENSE-AgentENV.txt in this crate. Modified for SPACE by Perplexity AI.
 use super::helper::*;
 use super::types::*;
+use crate::lsmt_file::error::FileErrorKind;
 use crate::lsmt_file::error::{Context, FileError, Result, bail, ensure};
+use crate::lsmt_file::helper::check_version;
 use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
 use std::cmp::min;
@@ -476,11 +478,13 @@ pub struct UndoSyncError {
 /// block that is no header are told apart.
 async fn undo_header(file: &Arc<dyn VirtualFile>, name: &str) -> Result<HeaderTrailer> {
     let block = file.read_at(0, HEADER_SIZE as usize).await?;
-    block
+    let header = block
         .get(..size_of::<HeaderTrailer>())
         .and_then(|bytes| HeaderTrailer::read_from_bytes(bytes).ok())
         .filter(|header| header.verify_magic() && header.is_header())
-        .ok_or_else(|| undo_refusal(format_args!("the header of the {name} file is not valid")))
+        .ok_or_else(|| undo_refusal(format_args!("the header of the {name} file is not valid")))?;
+    check_version(&header, "header")?;
+    Ok(header)
 }
 
 /// Takes an unfinished seal, or a finished one, off the files of a write file, so that
@@ -612,6 +616,13 @@ async fn undo_counted(
          recorded length {data_len}"
     );
 
+    // A trailer of another format version is neither cut off nor blanked: it is looked for
+    // where the file ends now and where it will end, before the first change.
+    trailer_at_end(&data_file, size, data_end).await?;
+    if data_len < size {
+        trailer_at_end(&data_file, data_len, data_end).await?;
+    }
+
     let mut changed = false;
     if size != data_len {
         if size < data_len {
@@ -675,7 +686,11 @@ async fn trailer_at_end(
         block.len() >= size_of::<HeaderTrailer>(),
         "undo_unfinished_seal: the last block of the data file was not read"
     );
-    Ok(parse_trailer(&block).ok())
+    match parse_trailer(&block) {
+        Ok(trailer) => Ok(Some(trailer)),
+        Err(error) if error.kind() == FileErrorKind::UnknownVersion => Err(error),
+        Err(_) => Ok(None),
+    }
 }
 
 /// Where a file ends whose last block is `trailer`, as `write_layer_tail` lays it out.
@@ -890,9 +905,19 @@ impl LSMTFile {
         // for a sparse upper it lies inside the virtual size, and for the others a
         // mapping of the index file names it.
         let sparse_end = header.virtual_size.get().saturating_add(HEADER_SIZE);
-        let ends_in_trailer = data_file_size >= HEADER_SIZE + 4096
+        let last_block = if data_file_size >= HEADER_SIZE + 4096
             && (rw_layout != RwLayout::Sparse || data_file_size > sparse_end)
-            && verify_ht(&rw_data_file, true, data_file_size).await.is_ok();
+        {
+            Some(verify_ht(&rw_data_file, true, data_file_size).await)
+        } else {
+            None
+        };
+        let ends_in_trailer = matches!(last_block, Some(Ok(_)));
+        // A trailer of another format version is that of a sealed file too. It is refused
+        // below, unless the block is one of the guest.
+        let other_version = last_block
+            .and_then(Result::err)
+            .filter(|error| error.kind() == FileErrorKind::UnknownVersion);
         let trailer_sector = data_file_size.saturating_sub(HEADER_SIZE) / ALIGNMENT;
         let mut trailer_is_mapped = false;
 
@@ -989,6 +1014,9 @@ impl LSMTFile {
 
         if ends_in_trailer && !trailer_is_mapped {
             bail!("Cannot open a Sealed LSMT file in RW mode.");
+        }
+        if let Some(error) = other_version.filter(|_| !trailer_is_mapped) {
+            return Err(error);
         }
 
         let combo_index = ComboIndex::new(mutable_index, lower_index, rw_tag)?;
@@ -2125,6 +2153,8 @@ impl LSMTFile {
             .get(..size_of::<HeaderTrailer>())
             .and_then(|bytes| HeaderTrailer::read_from_bytes(bytes).ok())
             .context("invalid rw data header")?;
+        // The trailer is a copy of this header.
+        check_version(&header, "header")?;
 
         // close_seal flips `sealed` before reaching this point, so this lock
         // only protects digest state while the final seal bytes are appended.

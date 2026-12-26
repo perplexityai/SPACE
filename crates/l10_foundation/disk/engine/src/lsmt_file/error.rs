@@ -14,6 +14,24 @@ type Cause = Box<dyn StdError + Send + Sync + 'static>;
 /// The result of a call of the file layer.
 pub type Result<T, E = FileError> = std::result::Result<T, E>;
 
+/// Not in the ported source: the header or the trailer of a layer file names a layer format
+/// version that this code does not know. Such a file is not read: a later format read as
+/// this one can give wrong data and no error.
+///
+/// It is the cause of the [`FileError`] of the refused call, whose kind is
+/// [`FileErrorKind::UnknownVersion`], so a caller finds it through `source()`.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "the {block} of the layer file has format version {version}.{sub_version}, and only 1.1 is \
+     read"
+)]
+pub struct UnknownVersionError {
+    /// `"header"` or `"trailer"`.
+    pub block: &'static str,
+    pub version: u8,
+    pub sub_version: u8,
+}
+
 /// What a [`FileError`] is, for a caller that must turn it into a reply code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileErrorKind {
@@ -22,6 +40,9 @@ pub enum FileErrorKind {
     Os(i32),
     /// An `io::Error` without an OS error number.
     Io(std::io::ErrorKind),
+    /// A layer file of a format version that this code does not know: see
+    /// [`UnknownVersionError`]. It is no failure of the disk.
+    UnknownVersion,
     /// An error that carries no OS error number and is not an `io::Error`.
     Other,
     /// Not a fault of a file: a read of a write file that `stack_files` has replaced. The
@@ -126,6 +147,9 @@ impl FileError {
         }
         if cause.is::<SealedNotReopenedError>() {
             return FileErrorKind::SealedNotReopened;
+        }
+        if cause.is::<UnknownVersionError>() {
+            return FileErrorKind::UnknownVersion;
         }
         if let Some(io) = cause.downcast_ref::<std::io::Error>() {
             return io
