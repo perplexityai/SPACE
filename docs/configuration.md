@@ -607,11 +607,12 @@ the VM and refuses the launch when it cannot.
 
 Raise `empty_disk_slots` above 0 only when the whole cluster runs a release
 that has this setting: the control plane (API, internal API and cluster
-controller), every node manager and every sandbox manager. Upgrade them in that
-order, then set it. Test a boot, a snapshot and a restore with slots on in a
-separate deployment before production. An older release does not know the count.
-For example, an internal API on the older release registers a snapshot without
-it, and a node manager on the older release creates no slot files.
+controller), every node manager and every sandbox manager. Upgrade them in
+that order, then set it. Test a boot, a snapshot and a restore with slots on,
+with the jailer and the product guest, in a separate deployment before
+production. An older release does not know the count. For example, an internal
+API on the older release registers a snapshot without it, and a node manager
+on the older release creates no slot files.
 
 A downgrade to a release without this setting is not supported once a sandbox or
 a snapshot with slots exists, stopped sandboxes included. Setting the count back
@@ -681,6 +682,9 @@ or restore, its `metadata.json` is missing or cannot be read, and there is no
 jail, or, for a suspend, a donor clone or a base snapshot, the look at it fails.
 The capture is then not refused and takes no count. What a restore of it does is
 not proven: no test restores one.
+
+Never lower `empty_disk_slots` to 0 on a node that still runs VMs with slots:
+drain the node first, with the setting unchanged, and see that none is left.
 
 
 ## Object storage and snapshots

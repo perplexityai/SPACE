@@ -1382,18 +1382,24 @@ async fn load_with_slots(
     .expect("the load ends within 60 s")
     .map_err(|status| status.message().to_owned());
     server.abort();
+    // A failed load kills the VM, which can take a moment to show. A good
+    // load has nothing to wait for.
+    let looks = if result.is_err() { 50 } else { 1 };
     let mut ended = None;
-    for _ in 0..50 {
+    for look in 0..looks {
+        if look > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
         if let Some(status) = vm.try_wait().unwrap() {
             ended = Some(status.signal());
             break;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
     if ended.is_none() {
-        // Our own child: closing its input ends it.
+        // Our own child: closing its input ends it. A signal here is a kill
+        // that had not landed at the look above.
         drop(vm.stdin.take());
-        let _ = vm.wait();
+        ended = vm.wait().unwrap().signal().map(Some);
     }
     let requests: Vec<String> = std::iter::from_fn(|| received.try_recv().ok()).collect();
     (result, requests, ended)
