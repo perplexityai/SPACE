@@ -126,6 +126,8 @@ fn an_authority_with_volumes_off_or_in_their_own_bucket_reaches_the_next_check()
         ],
         &[
             ("SPACE_VOLUME_BUCKET", "volumes"),
+            ("SPACE_VOLUME_KEY_PREFIX", "prefix"),
+            ("SPACE_CREDMGR_VOLUME_ROLE_ARN", "role"),
             ("SPACE_SNAPSHOT_BUCKET", "snapshots"),
         ],
     ] {
@@ -134,6 +136,29 @@ fn an_authority_with_volumes_off_or_in_their_own_bucket_reaches_the_next_check()
         assert!(
             output.contains("SPACE_UDS_PEER_PROCESS_CHECK"),
             "{environment:?}: {output}"
+        );
+    }
+}
+
+#[test]
+fn an_authority_with_volumes_missing_a_setting_stops_the_start() {
+    for missing in [
+        "SPACE_VOLUME_BUCKET",
+        "SPACE_VOLUME_KEY_PREFIX",
+        "SPACE_CREDMGR_VOLUME_ROLE_ARN",
+    ] {
+        let mut environment = vec![
+            ("SPACE_VOLUME_BUCKET", "volumes"),
+            ("SPACE_VOLUME_KEY_PREFIX", "prefix"),
+            ("SPACE_CREDMGR_VOLUME_ROLE_ARN", "role"),
+            ("SPACE_SNAPSHOT_BUCKET", "snapshots"),
+        ];
+        environment.retain(|(name, _)| *name != missing);
+        let (success, stderr) = run_role("authority", &environment);
+        assert!(!success, "{stderr}");
+        assert!(
+            stderr.contains(&format!("volumes are on, so {missing} must be set")),
+            "{missing}: {stderr}"
         );
     }
 }

@@ -127,6 +127,8 @@ fn volumes_off_or_in_their_own_bucket_reach_the_next_check() {
         ],
         &[
             ("SPACE_VOLUME_BUCKET", "volumes"),
+            ("SPACE_VOLUME_KEY_PREFIX", "prefix"),
+            ("SPACE_VOLUME_REGION", "region"),
             ("SPACE_SNAPSHOT_BUCKET", "snapshots"),
         ],
     ] {
@@ -160,4 +162,28 @@ fn the_credential_probe_does_not_read_the_volume_settings() {
         !stderr.contains("SPACE_VOLUME_BUCKET"),
         "unexpected stderr: {stderr}"
     );
+}
+
+#[test]
+fn volumes_missing_a_setting_stop_the_start() {
+    for missing in [
+        "SPACE_VOLUME_BUCKET",
+        "SPACE_VOLUME_KEY_PREFIX",
+        "SPACE_VOLUME_REGION",
+    ] {
+        let mut environment = vec![
+            ("SPACE_VOLUME_BUCKET", "volumes"),
+            ("SPACE_VOLUME_KEY_PREFIX", "prefix"),
+            ("SPACE_VOLUME_REGION", "region"),
+            ("SPACE_SNAPSHOT_BUCKET", "snapshots"),
+        ];
+        environment.retain(|(name, _)| *name != missing);
+        let output = volume_start(&environment).output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success());
+        assert!(
+            stderr.contains(&format!("volumes are on, so {missing} must be set")),
+            "{missing}: {stderr}"
+        );
+    }
 }

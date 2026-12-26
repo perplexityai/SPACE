@@ -6,7 +6,7 @@ use anyhow::Context as _;
 use clap::Parser;
 use pplx_space_credmgr::{CredmgrRole, CredmgrRunConfig, SERVICE_NAME};
 use pplx_space_env_vars::ProcessEnvironment;
-use pplx_space_env_vars::volume::volume_settings;
+use pplx_space_env_vars::volume::volume_authority_settings;
 use pplx_space_host_layout::paths::CREDENTIAL_MANAGER_SOCKET;
 use pplx_space_service_lifecycle::DEFAULT_SERVICE_MUTEX_TIMEOUT;
 
@@ -118,7 +118,7 @@ fn main() -> anyhow::Result<()> {
     // Only the authority issues credentials for a volume bucket. Refused at
     // startup: volumes must never share the snapshots bucket.
     if cli.role == Role::Authority {
-        volume_settings(&ProcessEnvironment)?;
+        volume_authority_settings(&ProcessEnvironment)?;
     }
     pplx_space_tokio_runtime::build_multi_thread_runtime()
         .context("failed to configure credential-manager Tokio runtime")?

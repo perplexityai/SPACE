@@ -28,6 +28,9 @@ pub enum VolumeSettingsError {
     NotUnicode(&'static str),
     NoSnapshotBucket,
     SharedBucket(String),
+    /// Volumes are on and this setting, which the service cannot do
+    /// without, is unset or blank.
+    Missing(&'static str),
 }
 
 impl fmt::Display for VolumeSettingsError {
@@ -44,6 +47,7 @@ impl fmt::Display for VolumeSettingsError {
                 "{BUCKET} and {SNAPSHOT_BUCKET} both name {bucket}: volumes need \
                  a bucket of their own"
             ),
+            Self::Missing(name) => write!(formatter, "volumes are on, so {name} must be set"),
         }
     }
 }
@@ -86,4 +90,64 @@ pub fn volume_settings(
         return Err(VolumeSettingsError::SharedBucket(snapshots));
     }
     Ok(Some(settings))
+}
+
+/// The settings the volume manager needs, none of them missing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VolumeManagerSettings {
+    pub bucket: String,
+    pub key_prefix: String,
+    pub region: String,
+}
+
+/// The settings the credential authority needs, none of them missing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VolumeAuthoritySettings {
+    pub bucket: String,
+    pub key_prefix: String,
+    pub role_arn: String,
+}
+
+/// [`volume_settings`] for the volume manager. No value stands in for a
+/// missing one.
+///
+/// # Errors
+///
+/// As [`volume_settings`], and when volumes are on without a bucket, a key
+/// prefix or a region.
+pub fn volume_manager_settings(
+    environment: &impl Environment,
+) -> Result<Option<VolumeManagerSettings>, VolumeSettingsError> {
+    let Some(settings) = volume_settings(environment)? else {
+        return Ok(None);
+    };
+    Ok(Some(VolumeManagerSettings {
+        bucket: required(settings.bucket, BUCKET)?,
+        key_prefix: required(settings.key_prefix, KEY_PREFIX)?,
+        region: required(settings.region, REGION)?,
+    }))
+}
+
+/// [`volume_settings`] for the credential authority. No value stands in for a
+/// missing one.
+///
+/// # Errors
+///
+/// As [`volume_settings`], and when volumes are on without a bucket, a key
+/// prefix or a role.
+pub fn volume_authority_settings(
+    environment: &impl Environment,
+) -> Result<Option<VolumeAuthoritySettings>, VolumeSettingsError> {
+    let Some(settings) = volume_settings(environment)? else {
+        return Ok(None);
+    };
+    Ok(Some(VolumeAuthoritySettings {
+        bucket: required(settings.bucket, BUCKET)?,
+        key_prefix: required(settings.key_prefix, KEY_PREFIX)?,
+        role_arn: required(settings.role_arn, ROLE_ARN)?,
+    }))
+}
+
+fn required(value: Option<String>, name: &'static str) -> Result<String, VolumeSettingsError> {
+    value.ok_or(VolumeSettingsError::Missing(name))
 }

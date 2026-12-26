@@ -3,7 +3,9 @@ use std::ffi::OsString;
 use std::os::unix::ffi::OsStringExt;
 
 use super::volume::{
-    BUCKET, KEY_PREFIX, REGION, ROLE_ARN, VolumeSettings, VolumeSettingsError, volume_settings,
+    BUCKET, KEY_PREFIX, REGION, ROLE_ARN, VolumeAuthoritySettings, VolumeManagerSettings,
+    VolumeSettings, VolumeSettingsError, volume_authority_settings, volume_manager_settings,
+    volume_settings,
 };
 use super::{Environment, env_destructive_gate, env_flag, valid_positive_f64};
 
@@ -105,6 +107,64 @@ fn the_snapshots_bucket_is_not_read_while_volumes_are_off() {
         .0
         .insert(SNAPSHOTS, OsString::from_vec(vec![0xff]));
     assert_eq!(volume_settings(&environment), Ok(None));
+}
+
+const COMPLETE: [(&str, &str); 5] = [
+    (BUCKET, "volumes"),
+    (KEY_PREFIX, "prefix"),
+    (REGION, "region"),
+    (ROLE_ARN, "role"),
+    (SNAPSHOTS, "snapshots"),
+];
+
+/// [`COMPLETE`] with `name` blank.
+fn without(name: &str) -> Map {
+    let mut environment = map(&COMPLETE);
+    environment.0.insert(
+        COMPLETE.iter().find(|pair| pair.0 == name).unwrap().0,
+        " ".into(),
+    );
+    environment
+}
+
+#[test]
+fn the_volume_manager_needs_a_bucket_a_prefix_and_a_region() {
+    for name in [BUCKET, KEY_PREFIX, REGION] {
+        assert_eq!(
+            volume_manager_settings(&without(name)),
+            Err(VolumeSettingsError::Missing(name))
+        );
+    }
+    let settings = VolumeManagerSettings {
+        bucket: "volumes".to_owned(),
+        key_prefix: "prefix".to_owned(),
+        region: "region".to_owned(),
+    };
+    assert_eq!(
+        volume_manager_settings(&without(ROLE_ARN)),
+        Ok(Some(settings))
+    );
+    assert_eq!(volume_manager_settings(&map(&[])), Ok(None));
+}
+
+#[test]
+fn the_credential_authority_needs_a_bucket_a_prefix_and_a_role() {
+    for name in [BUCKET, KEY_PREFIX, ROLE_ARN] {
+        assert_eq!(
+            volume_authority_settings(&without(name)),
+            Err(VolumeSettingsError::Missing(name))
+        );
+    }
+    let settings = VolumeAuthoritySettings {
+        bucket: "volumes".to_owned(),
+        key_prefix: "prefix".to_owned(),
+        role_arn: "role".to_owned(),
+    };
+    assert_eq!(
+        volume_authority_settings(&without(REGION)),
+        Ok(Some(settings))
+    );
+    assert_eq!(volume_authority_settings(&map(&[])), Ok(None));
 }
 
 #[test]
