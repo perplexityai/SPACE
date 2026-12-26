@@ -113,29 +113,47 @@ const SLOW_START_PHASE: Duration = Duration::from_secs(1);
 // start requests, but a start can stall far longer in its account lookup or
 // `spawn` under memory pressure, and a same-key retry waits for it holding
 // admission of its own. Held past this, a start trades its payload slots for
-// a detached-start slot and carries on, so stalled starts cannot refuse every
-// later one.
+// its start slot and carries on, so stalled starts cannot refuse every later
+// one, nor the other process RPCs that share the payload budget.
 const START_ADMISSION_HOLD_LIMIT: Duration = Duration::from_secs(10);
-// How many starts may carry on past the hold limit without payload admission.
-// Each still holds its decoded request and, in its lookup or spawn, a thread,
-// so this caps what stalled starts can pile up. With every detached slot
-// taken, a start keeps its payload slots until one frees.
-const DETACHED_START_LIMIT: usize = 8;
+// How many starts may be in flight at once, admitted or carried on past the
+// hold limit. Each holds its decoded request and, in its lookup or spawn, a
+// thread, so this caps what stalled starts can pile up. A start takes its slot
+// when it is admitted, before it can stall, so the hold limit always has one
+// to trade for: past this, starts are refused up front instead of keeping
+// payload slots that input, signals and reads also need.
+const START_LIMIT: usize = 10;
+const STARTS_EXHAUSTED_MESSAGE: &str = "process starts exhausted: earlier starts have not returned from spawn; the guest may be stalled in exec";
 
 /// How long a start may hold its payload admission, and the budget of starts
-/// that may carry on without it.
+/// in flight.
 #[derive(Clone, Debug)]
 pub(super) struct StartAdmissionBound {
     pub(super) hold_limit: Duration,
-    pub(super) detached_starts: Arc<Semaphore>,
+    pub(super) starts: Arc<Semaphore>,
 }
 
 impl Default for StartAdmissionBound {
     fn default() -> Self {
         Self {
             hold_limit: START_ADMISSION_HOLD_LIMIT,
-            detached_starts: Arc::new(Semaphore::new(DETACHED_START_LIMIT)),
+            starts: Arc::new(Semaphore::new(START_LIMIT)),
         }
+    }
+}
+
+/// A start's payload admission and its start slot. The slot is held here
+/// until the hold limit moves it into the admission in place of the payload
+/// slots; either way it is released when the start ends.
+#[derive(Debug)]
+pub(super) struct StartAdmission {
+    payload: pplx_space_common_grpc::RequestPermit,
+    _start: Arc<std::sync::Mutex<Option<tokio::sync::OwnedSemaphorePermit>>>,
+}
+
+impl StartAdmission {
+    fn request_lifetime(&self) -> pplx_space_common_grpc::RequestLifetime {
+        self.payload.request_lifetime()
     }
 }
 
@@ -284,9 +302,9 @@ struct ProcessLaunch {
     spawn_thread: SpawnThread,
     claim: ProcessIdClaim,
     process_reservation: ProcessRecordReservation,
-    /// Held until the child is published, or traded for a detached-start
-    /// slot at [`START_ADMISSION_HOLD_LIMIT`] while the start carries on.
-    start_admission: pplx_space_common_grpc::RequestPermit,
+    /// Payload slots held until the child is published, or traded for the
+    /// start slot at [`START_ADMISSION_HOLD_LIMIT`] while the start carries on.
+    start_admission: StartAdmission,
     account_lookup: Duration,
     inner: Arc<crate::execution::ExecutionServiceInner>,
 }
@@ -583,14 +601,26 @@ async fn resolve_process_account(
     bound: StartAdmissionBound,
     ingress: Option<pplx_space_common_grpc::RequestPermit>,
     resolve: impl FnOnce() -> Result<GuestAccount, Status> + Send + 'static,
-) -> Result<(GuestAccount, pplx_space_common_grpc::RequestPermit), Status> {
-    let admission = crate::payload::acquire(
+) -> Result<(GuestAccount, StartAdmission), Status> {
+    let payload = crate::payload::acquire(
         &slots,
         pplx_space_spaced_guest_protocol::process_limits::START_PAYLOAD_SLOTS,
         pplx_space_grpc_metrics::payload::Budget::GuestProcess,
         ingress,
     )?;
-    bound_start_admission_hold(&admission, bound);
+    // Refusing here returns the payload slots with `payload`, so starts stuck
+    // in the kernel never keep them.
+    let start = bound.starts.clone().try_acquire_owned().map_err(|_| {
+        pplx_space_grpc_metrics::payload::refused_at_carry_on_limit(
+            pplx_space_grpc_metrics::payload::Budget::GuestProcess,
+        );
+        crate::refused(Status::resource_exhausted(STARTS_EXHAUSTED_MESSAGE))
+    })?;
+    let admission = StartAdmission {
+        payload,
+        _start: Arc::new(std::sync::Mutex::new(Some(start))),
+    };
+    bound_start_admission_hold(&admission, bound.hold_limit);
     // NSS may block on external account providers. Keep the existing Start
     // admission with the physical lookup even if its requesting future drops.
     admission
@@ -601,44 +631,35 @@ async fn resolve_process_account(
 }
 
 /// Once `admission` has held its payload slots for the hold limit, trade them
-/// for a detached-start slot, retrying each hold limit while every detached
-/// slot is taken. Holds only a weak reference, so a start that finishes in time
-/// releases its slots as before and the timer then has nothing to do.
-fn bound_start_admission_hold(
-    admission: &pplx_space_common_grpc::RequestPermit,
-    bound: StartAdmissionBound,
-) {
+/// for its start slot. Holds only weak references, so a start that finishes in
+/// time releases both as before and the timer then has nothing to do.
+fn bound_start_admission_hold(admission: &StartAdmission, hold_limit: Duration) {
     use pplx_space_grpc_metrics::payload;
-    let admission = admission.downgrade();
+    let payload_permit = admission.payload.downgrade();
+    let start = Arc::downgrade(&admission._start);
     let slots = pplx_space_spaced_guest_protocol::process_limits::START_PAYLOAD_SLOTS as usize;
     tokio::spawn(async move {
-        let mut retained = false;
-        loop {
-            tokio::time::sleep(bound.hold_limit).await;
-            let Some(held) = admission.held_for() else {
-                return;
-            };
-            let Ok(detached) = bound.detached_starts.clone().try_acquire_owned() else {
-                if !retained {
-                    retained = true;
-                    payload::retained_at_hold_limit(payload::Budget::GuestProcess, slots);
-                    tracing::warn!(
-                        held_ms = held.as_millis(),
-                        slots,
-                        "guest process start held its payload admission past the hold limit; every detached-start slot is taken, so it keeps them"
-                    );
-                }
-                continue;
-            };
-            if admission.exchange(detached).is_ok() {
-                payload::released_at_hold_limit(payload::Budget::GuestProcess, slots);
-                tracing::warn!(
-                    held_ms = held.as_millis(),
-                    slots,
-                    "guest process start held its payload admission past the hold limit; released it while the start continues"
-                );
-            }
+        tokio::time::sleep(hold_limit).await;
+        let Some(held) = payload_permit.held_for() else {
             return;
+        };
+        let Some(start) = start.upgrade() else {
+            return;
+        };
+        let Some(permit) = start
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        else {
+            return;
+        };
+        if payload_permit.exchange(permit).is_ok() {
+            payload::released_at_hold_limit(payload::Budget::GuestProcess, slots);
+            tracing::warn!(
+                held_ms = held.as_millis(),
+                slots,
+                "guest process start held its payload admission past the hold limit; released it while the start continues"
+            );
         }
     });
 }
