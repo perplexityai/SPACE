@@ -57,6 +57,9 @@ pub(crate) struct VolumeFiles {
     pub(crate) unlisted: bool,
     /// The volumes this listing counted. None when it did not reach the end.
     pub(crate) counted: BTreeSet<OsString>,
+    /// A listing cut short saw a volume, itself or before. It names none, so
+    /// nothing is released for it.
+    pub(crate) saw_volume: bool,
 }
 
 impl VolumeFiles {
@@ -179,6 +182,9 @@ fn list_root(
             .max(listed.unreadable_entries.saturating_add(1)),
         unlisted: true,
         counted: BTreeSet::new(),
+        saw_volume: previous.saw_volume
+            || !previous.counted.is_empty()
+            || !listed.counted.is_empty(),
     };
     let entries = match fs::read_dir(root) {
         Ok(entries) => entries,
@@ -227,7 +233,7 @@ fn list_root(
 }
 
 #[cfg(all(test, target_os = "linux"))]
-mod tests {
+pub(crate) mod tests {
     use std::os::fd::AsRawFd as _;
 
     use super::*;
@@ -247,6 +253,17 @@ mod tests {
             }
         }
         Ok(7)
+    }
+
+    /// Lists `root`, which holds one entry, taken as a volume with nothing left
+    /// to write, then fails.
+    pub(crate) fn list_cut_after_a_written_volume(
+        root: &Path,
+        previous: &VolumeFiles,
+    ) -> VolumeFiles {
+        list_root(root, previous, 1, |volume| {
+            break_the_listing(volume).map(|_| 0)
+        })
     }
 
     #[test]

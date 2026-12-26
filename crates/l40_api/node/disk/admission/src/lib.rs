@@ -478,6 +478,8 @@ impl CacheDiskAdmissionMonitor {
                 || layered.unwritten_bytes > 0
                 || !plain.counted.is_empty()
                 || !layered.counted.is_empty()
+                || plain.saw_volume
+                || layered.saw_volume
                 || (unlisted && current.is_some_and(|current| current.holds_volume));
             *current = Some(ListedVolumes {
                 listed_at,
