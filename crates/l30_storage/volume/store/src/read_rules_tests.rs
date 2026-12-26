@@ -1,6 +1,8 @@
 //! What the reads take from the attachment and mount tables: which volume is
 //! in use, which is tied to a sandbox, and which is gone.
 
+use std::collections::BTreeSet;
+
 use pplx_space_accounts::{OrgId, UserId};
 use pplx_space_db_test_fixtures::{SEED_ORG_ID, SEED_USER_ID, pg_test_db};
 use pplx_space_postgres_pool::{Db, Executor};
@@ -206,23 +208,101 @@ async fn the_reads_ignore_the_bind_columns() -> TestResult {
     Ok(())
 }
 
+/// Put one row that refers to volume `id` into `table`, and nothing that
+/// refers to it into another table.
+async fn history_row(pool: &PgPool, table: &str, id: Uuid) -> TestResult {
+    let sandbox = new_sandbox(pool).await?;
+    let insert = match table {
+        "sandbox_mounts" => return mount(pool, id, sandbox, false, true).await,
+        "volume_attachments" => return attachment(pool, id, sandbox, true).await,
+        "volume_layers" => sql!(
+            "INSERT INTO volume_layers
+                 (id, volume_id, storage_type, storage_location, size_bytes, content_sha256,
+                  source_node_id)
+             VALUES ($3, $1, 's3', '{\"bucket\": \"b\", \"object_key\": \"k\"}', 1, '\\x00', $2)"
+        ),
+        // A layer of this volume would be history of its own.
+        "volume_snapshots" => {
+            sqlx::query(sql!(
+                "ALTER TABLE volume_snapshots DROP CONSTRAINT volume_snapshots_layer_id_fkey"
+            ))
+            .execute(pool)
+            .await?;
+            sql!(
+                "INSERT INTO volume_snapshots (id, volume_id, layer_id, artifact_origin)
+                 VALUES ($3, $1, $2, 'snapshot')"
+            )
+        }
+        "volume_mounts" => sql!(
+            "INSERT INTO volume_mounts (volume_id, org_id, sandbox_id, path, access, operation_id)
+             SELECT id, org_id, $2, '/data', 'write', $3 FROM volumes WHERE id = $1"
+        ),
+        "volume_device_slots" => sql!(
+            "INSERT INTO volume_device_slots (volume_id, sandbox_id, slot, created_at)
+             VALUES ($1, $2, 0, now())"
+        ),
+        other => return Err(format!("no history row for {other}").into()),
+    };
+    // The two old tables take a row only for the sandbox a volume is bound to.
+    if matches!(table, "volume_mounts" | "volume_device_slots") {
+        sqlx::query(sql!(
+            "UPDATE volumes SET bind_state = 'attached', bound_sandbox_id = $2 WHERE id = $1"
+        ))
+        .bind(id)
+        .bind(sandbox)
+        .execute(pool)
+        .await?;
+    }
+    let insert = sqlx::query(insert).bind(id).bind(sandbox);
+    insert.bind(Uuid::now_v7()).execute(pool).await?;
+    Ok(())
+}
+
 /// An owner whose only volume cannot be removed by expiry is not told that
 /// expiry will remove it.
 #[tokio::test]
 async fn an_expired_volume_with_history_or_a_started_delete_counts_as_live() -> TestResult {
-    let db = pg_test_db().await?;
-    let id = volume(&db.pool, OLD).await?;
     let expired_only = (VolumeRows::ExpiredOnly, VolumeRows::ExpiredOnly);
     let live = (VolumeRows::Live, VolumeRows::Live);
-    assert_eq!(rows(&db.pool).await?, expired_only);
+    let tables = [
+        "sandbox_mounts",
+        "volume_attachments",
+        "volume_layers",
+        "volume_snapshots",
+        "volume_mounts",
+        "volume_device_slots",
+    ];
+    for table in tables {
+        let db = pg_test_db().await?;
+        let id = volume(&db.pool, OLD).await?;
+        assert_eq!(rows(&db.pool).await?, expired_only, "{table}");
+        history_row(&db.pool, table, id).await?;
+        assert_eq!(seen(&db.pool, id).await?, None, "{table}");
+        assert_eq!(rows(&db.pool).await?, live, "{table}");
+    }
+    // A table added to the question needs its own case above.
+    let asked = crate::HISTORY_SQL.split("FROM ").skip(1);
+    let asked: BTreeSet<_> = asked.filter_map(|rest| rest.split(' ').next()).collect();
+    assert_eq!(asked, BTreeSet::from(tables));
 
-    attachment(&db.pool, id, Uuid::now_v7(), true).await?;
-    assert_eq!(seen(&db.pool, id).await?, None);
-    assert_eq!(rows(&db.pool).await?, live);
-
-    sqlx::query(sql!("DELETE FROM volume_attachments"))
-        .execute(&db.pool)
-        .await?;
+    let db = pg_test_db().await?;
+    // So does a table that can refer to a volume, unless it is excepted here
+    // by name, with the reason.
+    let excepted: &[(&str, &str)] = &[];
+    let referring: Vec<String> = sqlx::query_scalar(sql!(
+        "SELECT DISTINCT conrelid::regclass::text FROM pg_constraint
+          WHERE contype = 'f' AND confrelid = 'volumes'::regclass"
+    ))
+    .fetch_all(&db.pool)
+    .await?;
+    let unasked: Vec<_> = referring
+        .iter()
+        .map(String::as_str)
+        .filter(|table| !tables.contains(table))
+        .filter(|table| excepted.iter().all(|(name, _)| name != table))
+        .collect();
+    assert_eq!(unasked, Vec::<&str>::new(), "tables that refer to volumes");
+    let id = volume(&db.pool, OLD).await?;
     sqlx::query(sql!(
         "UPDATE volumes SET delete_requested_at = now(), deleted_at = now() WHERE id = $1"
     ))

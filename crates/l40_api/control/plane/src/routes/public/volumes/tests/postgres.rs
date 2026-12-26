@@ -1340,13 +1340,28 @@ async fn a_sandbox_with_its_row(pool: &PgPool, user: UserId, org_id: OrgId) -> T
     Ok(sandbox.as_uuid())
 }
 
+/// Attach the volume of the row `id` to `sandbox`, and leave it attached.
+async fn attach_row(
+    executor: impl sqlx::PgExecutor<'_>,
+    id: PublicVolumeId,
+    sandbox: Uuid,
+) -> Result<(), sqlx::Error> {
+    let insert = sqlx::query(sql!(
+        "INSERT INTO volume_attachments (id, volume_id, sandbox_id, access, slot)
+         VALUES ($1, $2, $3, 'write', 0)"
+    ));
+    let insert = insert.bind(Uuid::now_v7()).bind(id.as_uuid());
+    insert.bind(sandbox).execute(executor).await.map(|_| ())
+}
+
 /// A row that is not available is the 409 of a volume in use for a delete,
 /// with the reason `volume_in_use`, and the row stays as it was. To the
 /// database a row is `available` or it is not, so each of the three states
 /// of the API and a word that the API does not have answer the same. The
 /// store reads the user first: for another user than the row's, it answers
-/// `NotFound` for the same row, not `InUse`. Available again, the row is
-/// deleted.
+/// `NotFound` for the same row, not `InUse`. An open attachment is what
+/// makes the volume in use. Available again and without the attachment row,
+/// the row is deleted.
 #[tokio::test]
 async fn an_http_delete_of_a_row_that_is_not_available_is_409_and_leaves_the_row()
 -> TestDbResult<()> {
@@ -1355,7 +1370,9 @@ async fn an_http_delete_of_a_row_that_is_not_available_is_409_and_leaves_the_row
     let (http, app, _, id) = app_with_a_volume(&db, key, "bound-1").await?;
     let org_id = OrgId::from_uuid(SEED_ORG_ID);
     let user = user_of_row(&db.pool, id).await?;
-    let sandbox = Some(a_sandbox_with_its_row(&db.pool, user, org_id).await?);
+    let sandbox_id = a_sandbox_with_its_row(&db.pool, user, org_id).await?;
+    attach_row(&db.pool, id, sandbox_id).await?;
+    let sandbox = Some(sandbox_id);
 
     for (state, reason) in [
         ("attaching", None),
@@ -1397,6 +1414,11 @@ async fn an_http_delete_of_a_row_that_is_not_available_is_409_and_leaves_the_row
 
     let set = set_bind_of_row(&db.pool, id, "available", None, None).await?;
     assert_eq!(set, 1);
+    // A closed attachment would still refer to the row and stop its delete.
+    sqlx::query(sql!("DELETE FROM volume_attachments WHERE volume_id = $1"))
+        .bind(id.as_uuid())
+        .execute(&db.pool)
+        .await?;
     assert_eq!(
         item(&app, Method::DELETE, key, id).await,
         (StatusCode::NO_CONTENT, Value::Null)
@@ -1406,7 +1428,7 @@ async fn an_http_delete_of_a_row_that_is_not_available_is_409_and_leaves_the_row
 }
 
 /// A delete that passes the read and then waits for the row, while another
-/// session binds the row to a sandbox and commits. The delete reads the
+/// session binds the row to a sandbox, attaches the volume and commits. The delete reads the
 /// state of the row again under its lock on the row: the volume is in use
 /// now, so the delete deletes nothing and answers 409. A check of the state
 /// before the lock, or none, would delete a volume that a sandbox has. No
@@ -1431,13 +1453,15 @@ async fn an_http_delete_that_waits_while_the_row_is_bound_is_409_and_leaves_the_
     let hand_over = async {
         let seen = lock_waiters(&side, 1).await;
         let bound = set_bind_of_row(&mut *holder, id, "attaching", Some(sandbox), None).await;
-        (seen, bound, holder.commit().await)
+        let attached = attach_row(&mut *holder, id, sandbox).await;
+        (seen, bound, attached, holder.commit().await)
     };
-    let (late, (seen, bound, committed)) =
+    let (late, (seen, bound, attached, committed)) =
         tokio::join!(item(&app, Method::DELETE, key, id), hand_over);
     committed?;
     assert_eq!(seen, Ok(()));
     assert_eq!(bound?, 1);
+    attached?;
     assert_eq!(late.0, StatusCode::CONFLICT);
     assert_eq!(
         late.1["details"],
