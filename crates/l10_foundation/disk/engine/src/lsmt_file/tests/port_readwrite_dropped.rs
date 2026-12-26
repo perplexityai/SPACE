@@ -49,7 +49,7 @@ impl Held {
         self.hold.store(true, Ordering::SeqCst);
     }
 
-    fn fail_next_write(&self, after: usize) {
+    pub(super) fn fail_next_write(&self, after: usize) {
         *self.fail_after.lock().unwrap() = Some(after);
     }
 }

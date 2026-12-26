@@ -53,6 +53,11 @@ pub trait VirtualFile: Send + Sync {
 
     async fn size(&self) -> Result<u64>;
 
+    /// Returns when no call of this file that changes it still runs on the blocking pool,
+    /// also one whose future was dropped. The default returns at once: it is for a file
+    /// that leaves no such work behind.
+    async fn wait_for_pool_writes(&self) {}
+
     async fn truncate(&self, _size: u64) -> Result<()> {
         bail!("truncate is not supported")
     }
