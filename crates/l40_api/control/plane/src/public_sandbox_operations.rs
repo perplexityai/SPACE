@@ -1238,6 +1238,8 @@ async fn post_rollback_state(
         let updated = fetch_sandbox(db, sandbox_id).await?;
         let state = updated
             .as_ref()
+            // A tombstone is a deleted sandbox whose row is still kept.
+            .filter(|sandbox| !pplx_space_sandbox_model::is_tombstone(&sandbox.lifecycle))
             .map(|sandbox| public_lifecycle_state(&sandbox.lifecycle))
             .transpose()?;
         Ok::<_, SandboxLifecycleExecutionError>(state.unwrap_or(SandboxLifecycleState::Deleted))

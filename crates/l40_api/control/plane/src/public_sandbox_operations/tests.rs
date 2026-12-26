@@ -2832,6 +2832,8 @@ enum AfterTheAck {
     RowStarted,
     /// The row is gone.
     RowGone,
+    /// The row is kept and marks the sandbox deleted.
+    RowTombstoned,
 }
 
 impl AfterTheAck {
@@ -2843,6 +2845,7 @@ impl AfterTheAck {
             Self::RowStopped => vec![sql!("UPDATE sandboxes SET lifecycle = 'stopped'")],
             Self::RowStarted => vec![sql!("UPDATE sandboxes SET lifecycle = 'started'")],
             Self::RowGone => vec![sql!("DELETE FROM sandboxes")],
+            Self::RowTombstoned => vec![sql!("UPDATE sandboxes SET lifecycle = 'deleted'")],
             Self::Route => vec![
                 sql!(
                     "CREATE FUNCTION refuse_route() RETURNS trigger LANGUAGE plpgsql
@@ -2862,7 +2865,7 @@ impl AfterTheAck {
 /// back, a failed operation would have it rolled back a second time. A route that
 /// cannot be written is different: nothing else repairs it, so the rollback is
 /// not done and is asked for again. A row that can be read says the state, even
-/// when it is not the one asked for; a row that is gone says deleted. Only when
+/// when it is not the one asked for; a row that is gone or a tombstone says deleted. Only when
 /// the read fails is the state the one asked for.
 #[rstest::rstest]
 #[case::left_stopped(false, AfterTheAck::SandboxReads, Some("stopped"))]
@@ -2872,6 +2875,7 @@ impl AfterTheAck {
 #[case::row_started_meanwhile(false, AfterTheAck::RowStarted, Some("running"))]
 #[case::row_gone_meanwhile(false, AfterTheAck::RowGone, Some("deleted"))]
 #[case::row_gone_while_restarting(true, AfterTheAck::RowGone, None)]
+#[case::row_tombstoned_meanwhile(false, AfterTheAck::RowTombstoned, Some("deleted"))]
 #[tokio::test]
 async fn an_acknowledged_rollback_succeeds_with_the_rows_state_or_else_the_asked_one(
     #[case] auto_restart: bool,
