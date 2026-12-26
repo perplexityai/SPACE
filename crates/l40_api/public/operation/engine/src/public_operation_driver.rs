@@ -476,6 +476,234 @@ where
     report
 }
 
+/// When the claim of a running execution is renewed.
+trait RenewalClock {
+    /// Waits until the next renewal is due. A wait that is dropped loses no
+    /// renewal.
+    async fn due(&mut self);
+}
+
+impl RenewalClock for tokio::time::Interval {
+    async fn due(&mut self) {
+        self.tick().await;
+    }
+}
+
+/// Run `execution` to its end and renew the claim each time `renewals` has
+/// one due. A renewal that fails is asked again until the
+/// time of the claim is gone, and then ends the attempt with its error. `None` means that there is no
+/// result to record: the store refused a renewal, so another claimant owns the operation, or no renewal
+/// proved the claim of work that was too late to start on the claim alone.
+async fn run_under_renewed_claim<F>(
+    store: &PublicOperationStore,
+    claim_token: &str,
+    operation: &ClaimedPublicOperation,
+    claim_stale_after: Duration,
+    mut renewals: impl RenewalClock,
+    execution: F,
+) -> Result<Option<F::Output>, PublicOperationStoreError>
+where
+    F: Future,
+{
+    let mut execution = std::pin::pin!(execution);
+    // The work stands still from this long after the send of the last renewal
+    // that succeeded, a sixth before another claimant may take the operation,
+    // until the store answers: a renewal that gets no answer must not leave
+    // the work running beside that claimant. It is kept, not dropped, as it
+    // may have done things that must not be done twice. Nothing here limits
+    // the wait for that answer: one that never comes leaves the work stopped.
+    let holds_for = claim_stale_after - claim_stale_after / 6;
+    // When the claim or its last successful renewal was sent. Before the first
+    // renewal that is the claim. Nobody else can have the operation until
+    // `claim_stale_after` from then.
+    let mut good_send = operation.claim_sent;
+    let mut run_out = std::pin::pin!(tokio::time::sleep_until(good_send + holds_for));
+    // Set while the latest answer is too old to say that the claim is still
+    // held: the next renewal is sent at once and the work stays stopped. Work
+    // whose time is gone before it starts waits for such an answer too.
+    let mut stopped = tokio::time::Instant::now() >= run_out.deadline();
+    let mut never_polled = stopped;
+    loop {
+        if !stopped {
+            never_polled = false;
+            // The work is asked first, here and below: what has just finished
+            // is recorded, though its time ran out in the same moment. So a
+            // process that stood still polls its work once more before the
+            // stop.
+            tokio::select! {
+                biased;
+                executed = &mut execution => return Ok(Some(executed)),
+                () = &mut run_out => {}
+                () = renewals.due() => {}
+            }
+        }
+        let started = Instant::now();
+        // A renewal that fails says nothing about the claim. Before the bound
+        // it is asked again, so the work loses nothing to a short trouble. It
+        // ends the attempt after the bound: the stopped work may itself hold
+        // the connection the next one would wait for.
+        // Work that never started loses nothing by waiting as long as the
+        // claim can still be nobody else's.
+        let bound = if never_polled {
+            good_send + claim_stale_after
+        } else {
+            run_out.deadline()
+        };
+        let mut renewal = std::pin::pin!(async {
+            loop {
+                let sent = tokio::time::Instant::now();
+                match store.renew_claimed_operation(claim_token, operation).await {
+                    Ok(renewed) => break Ok((sent, renewed)),
+                    Err(error) => {
+                        tracing::warn!(
+                            operation_id = %operation.id,
+                            claim_generation = operation.claim_generation,
+                            phase = "claim_renewal",
+                            result = "failed",
+                            error = %error,
+                            "public operation lease renewal failed"
+                        );
+                        if tokio::time::Instant::now() >= bound {
+                            break Err(error);
+                        }
+                        tokio::time::sleep(RENEWAL_RETRY).await;
+                    }
+                }
+            }
+        });
+        // The execution runs on while the store answers the renewal. A
+        // renewal waits for the row of the operation, and an execution may
+        // hold that row: one that stood still meanwhile would never let go
+        // of it, and the two would wait for each other.
+        let answered = if stopped {
+            None
+        } else {
+            tokio::select! {
+                biased;
+                executed = &mut execution => return Ok(Some(executed)),
+                () = &mut run_out => None,
+                answered = &mut renewal => Some(answered),
+            }
+        };
+        let answered = match answered {
+            Some(answered) => answered,
+            None => {
+                tracing::warn!(
+                    operation_id = %operation.id,
+                    claim_generation = operation.claim_generation,
+                    phase = "claim_renewal",
+                    result = "run_out",
+                    "public operation stopped until a renewal of its claim is answered in time"
+                );
+                let mut pause = LOCKED_ROW_RECHECK;
+                loop {
+                    // Run out, but the row is held, and the holder may be this
+                    // work. A look that fails says nothing: the next follows.
+                    let seen = tokio::select! {
+                        biased;
+                        answered = &mut renewal => break answered,
+                        seen = store.claimed_row_is_locked(claim_token, operation) => seen.ok(),
+                    };
+                    // Another claimant may hold the row and not yet have
+                    // committed its claim: this work then runs beside it for
+                    // one `LOCKED_ROW_SLICE`.
+                    let locked = match seen {
+                        Some(Some(locked)) => locked,
+                        Some(None) => break Ok((tokio::time::Instant::now(), false)),
+                        None => false,
+                    };
+                    let held_until = good_send + claim_stale_after;
+                    let now = tokio::time::Instant::now();
+                    // Once another claimant may have the operation, a held row
+                    // may be its claim in the making: no more slices.
+                    if locked && !never_polled && now < held_until {
+                        tokio::select! {
+                            biased;
+                            answered = &mut renewal => break answered,
+                            executed = &mut execution => return Ok(Some(executed)),
+                            () = tokio::time::sleep_until(held_until.min(now + LOCKED_ROW_SLICE)) => {}
+                        }
+                    } else {
+                        tokio::select! {
+                            biased;
+                            answered = &mut renewal => break answered,
+                            () = tokio::time::sleep(pause) => {}
+                        }
+                        // The looks use the pool of the renewal, which must
+                        // get its share.
+                        pause = (pause * 2).min(LOOK_PAUSE_MAX);
+                    }
+                }
+            }
+        };
+        let (sent, renewed) = match answered {
+            Ok(answered) => answered,
+            // What the work has finished is still recorded.
+            Err(error) => {
+                if never_polled {
+                    return Ok(None);
+                }
+                // Once another claimant may have the operation, only a look
+                // that finds the claim still there and its row free lets the
+                // work be polled. The stopped work may hold the connection the
+                // look needs.
+                if tokio::time::Instant::now() >= good_send + claim_stale_after {
+                    let seen = tokio::time::timeout(
+                        RENEWAL_RETRY,
+                        store.claimed_row_is_locked(claim_token, operation),
+                    )
+                    .await;
+                    if !matches!(seen, Ok(Ok(Some(false)))) {
+                        return Err(error);
+                    }
+                }
+                return match std::future::poll_fn(|context| {
+                    std::task::Poll::Ready(execution.as_mut().poll(context))
+                })
+                .await
+                {
+                    std::task::Poll::Ready(executed) => Ok(Some(executed)),
+                    std::task::Poll::Pending => Err(error),
+                };
+            }
+        };
+        tracing::info!(
+            operation_id = %operation.id,
+            claim_generation = operation.claim_generation,
+            phase = "claim_renewal",
+            result = if renewed { "renewed" } else { "lost" },
+            elapsed_ms = started.elapsed().as_millis(),
+            "public operation lease renewal completed"
+        );
+        if !renewed {
+            return Ok(None);
+        }
+        good_send = sent;
+        // An answer that took longer than the time it gives says only that the
+        // claim was held when the store stamped it.
+        stopped = sent + holds_for <= tokio::time::Instant::now();
+        if !stopped {
+            run_out.as_mut().reset(sent + holds_for);
+        }
+    }
+}
+
+/// How long stopped work runs on a held row after each look at it.
+const LOCKED_ROW_SLICE: Duration = Duration::from_millis(50);
+
+/// How long stopped work waits before a free row is first looked at again.
+const LOCKED_ROW_RECHECK: Duration = Duration::from_millis(250);
+
+/// The longest time between two looks at a row of stopped work that is not
+/// held.
+const LOOK_PAUSE_MAX: Duration = Duration::from_secs(1);
+
+/// How long after a failed renewal the next one is sent.
+const RENEWAL_RETRY: Duration = Duration::from_secs(1);
+
+/// The longest time an operation handed back unrun waits for its next claim.
+const HAND_BACK_DELAY_MAX: Duration = Duration::from_secs(30);
+
 /// The execution half of [`drive_claimed_operation`]: run `execution` under
 /// the renewed claim, then record its result. Every exit returns how the
 /// execution ended beside the report of what it recorded.
@@ -495,33 +723,33 @@ where
     let api_product_label = api_product.as_str();
     let kind = operation.kind;
     let attempts = operation.attempts;
-    let renew_every = claim_renewal_interval(config.claim_stale_after);
-    let mut renewal = tokio::time::interval(renew_every);
-    renewal.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    renewal.tick().await;
-    let mut execution = Box::pin(execution);
-    let result = loop {
-        tokio::select! {
-            result = &mut execution => break result,
-            _ = renewal.tick() => {
-                let started = Instant::now();
-                let renewed = store
-                    .renew_claimed_operation(&claim_token, &operation)
-                    .await?;
-                tracing::info!(
-                    operation_id = %operation_id,
-                    claim_generation = operation.claim_generation,
-                    phase = "claim_renewal",
-                    result = if renewed { "renewed" } else { "lost" },
-                    elapsed_ms = started.elapsed().as_millis(),
-                    "public operation lease renewal completed"
-                );
-                // Another claimant owns the operation: nothing to record.
-                if !renewed {
-                    return Ok((TickReport::default(), ExecutionOutcome::Lost));
-                }
-            }
-        }
+    let period = claim_renewal_interval(config.claim_stale_after);
+    let mut renewals = tokio::time::interval_at(operation.claim_sent + period, period);
+    renewals.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut ran = false;
+    let Some(result) = run_under_renewed_claim(
+        &store,
+        &claim_token,
+        &operation,
+        config.claim_stale_after,
+        renewals,
+        Box::pin(async {
+            ran = true;
+            execution.await
+        }),
+    )
+    .await?
+    else {
+        // Another claimant owns the operation, or nothing proved the claim of
+        // late work: there is no result to record. A first start whose work never ran is undone, so
+        // the operation can still expire unrun past its deadline.
+        let mut report = TickReport::default();
+        let outcome = if !ran && operation.is_first_start() {
+            hand_back_unrun(&store, claim_token, &operation, &mut report).await?
+        } else {
+            ExecutionOutcome::Lost
+        };
+        return Ok((report, outcome));
     };
     let mut report = TickReport::default();
     // The outcome this claim recorded, or `None` if the claim was lost first.
@@ -904,6 +1132,51 @@ pub(crate) fn with_carried_error(
     evidence
 }
 
+/// Return a first claim whose work never ran to the queue as never started.
+/// Nothing changes if another claimant has it by now.
+async fn hand_back_unrun(
+    store: &PublicOperationStore,
+    claim_token: String,
+    operation: &ClaimedPublicOperation,
+    report: &mut TickReport,
+) -> Result<ExecutionOutcome, PublicOperationStoreError> {
+    // Every claim counts in the generation, so the wait grows while the same
+    // operation keeps coming back unrun.
+    let doublings = operation.claim_generation.clamp(1, 5) - 1;
+    let retry_after = (DEFAULT_RETRY_AFTER * (1 << doublings)).min(HAND_BACK_DELAY_MAX);
+    let (released, duration_ms) = store
+        .release_claimed_operation_with_duration(ReleaseClaimedPublicOperation {
+            claim_token,
+            operation_id: operation.id,
+            progress_message: "waiting to start".to_owned(),
+            retry_after,
+            count_attempt: false,
+            undo_first_start: true,
+            cancel_if_superseded: true,
+            carried_error: None,
+        })
+        .await?;
+    let api_product = operation.api_product.as_str();
+    let kind = operation.kind.as_str();
+    let outcome = match released {
+        ReleasedClaim::Requeued => {
+            crate::metrics::operations::handed_back(api_product, kind);
+            ExecutionOutcome::Requeued
+        }
+        ReleasedClaim::Superseded { .. } => ExecutionOutcome::Canceled,
+        ReleasedClaim::Lost => ExecutionOutcome::Lost,
+    };
+    if outcome == ExecutionOutcome::Canceled {
+        let state = OperationState::Canceled.as_str();
+        report.canceled += 1;
+        crate::metrics::operations::completed(api_product, kind, state);
+        if let Some(duration_ms) = duration_ms {
+            crate::metrics::operations::duration(api_product, kind, state, duration_ms);
+        }
+    }
+    Ok(outcome)
+}
+
 fn record_lost_claim(
     report: &mut TickReport,
     api_product_label: &str,
@@ -1010,5 +1283,7 @@ fn is_native_terminalized_kind(api_product: ApiProduct, kind: OperationKind) -> 
         || (api_product == ApiProduct::Native && kind == OperationKind::DeleteSandbox)
 }
 
+#[cfg(test)]
+mod claim_time_tests;
 #[cfg(test)]
 mod tests;

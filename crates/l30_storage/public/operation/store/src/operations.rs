@@ -129,7 +129,11 @@ impl From<PublicOperationDecodeRow> for PublicOperationRow {
             progress_message: record.progress_message,
             terminal_error_code: record.terminal_error_code,
             terminal_error_json: record.terminal_error_json.map(|json| json.0),
-            result_json: record.result_json.map(|json| json.0),
+            // JSON null is no result, also in a row that already holds it.
+            result_json: record
+                .result_json
+                .map(|json| json.0)
+                .filter(|result| !result.is_null()),
             attempts: record.attempts,
             requested_at: record.requested_at,
             next_attempt_at: record.next_attempt_at,
@@ -1124,6 +1128,29 @@ pub async fn renew_claim(
     Ok(updated == 1)
 }
 
+/// `None` if the claim on `operation_id`, which must exist, is no longer
+/// `claim_token` at `claim_generation`. Else whether another transaction holds
+/// the row against an update of it. Takes no lock that outlives the statement.
+pub async fn claimed_row_is_locked(
+    executor: impl Executor<'_>,
+    operation_id: OperationId,
+    claim_token: &str,
+    claim_generation: i64,
+) -> Result<Option<bool>, DbError> {
+    let (held, locked) = sqlx::query_as::<_, (bool, bool)>(sql!(
+        "SELECT COALESCE(claim_token = $2 AND claim_generation = $3, FALSE),
+                (SELECT 1 FROM public_operations WHERE operation_id = $1
+                 FOR NO KEY UPDATE SKIP LOCKED) IS NULL
+         FROM public_operations WHERE operation_id = $1"
+    ))
+    .bind(operation_id.as_uuid())
+    .bind(claim_token)
+    .bind(claim_generation)
+    .fetch_one(executor.into_sqlx())
+    .await?;
+    Ok(held.then_some(locked))
+}
+
 /// Give the queued native sandbox create `operation_id` of `org_id`, which
 /// `actor_user_id` requested, the federated create `context`, a JSON object,
 /// when it names the same issuer, org and subject, its grant has not
@@ -1317,7 +1344,8 @@ where
 
 /// Record `operation_id`, running under `claim_token`, succeeded with
 /// `progress_message` and `result_json`, releasing the claim and dropping a
-/// sandbox create's federated service grant. `false` means the claim was
+/// sandbox create's federated service grant. A `result_json` of JSON null is
+/// a success with no result: the row keeps none. `false` means the claim was
 /// lost, and nothing changed.
 pub async fn complete_claimed(
     executor: impl Executor<'_>,
@@ -1353,7 +1381,7 @@ pub async fn complete_claimed_with_duration(
              claim_token = '',
              completed_at = NOW(),
              progress_message = $4,
-             result_json = $5,
+             result_json = NULLIF($5, 'null'::jsonb),
              payload_json = CASE WHEN kind = 'create_sandbox'
                  THEN payload_json #- '{federated_create,service_grant_base64}'::text[]
                  ELSE payload_json END,

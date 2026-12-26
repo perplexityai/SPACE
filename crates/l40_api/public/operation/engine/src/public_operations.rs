@@ -803,7 +803,7 @@ impl PublicOperationStore {
         crate::metrics::operations::claimed(api_product.as_str(), kind.as_str());
         Ok(CreateClaimedPublicOperationResult::Claimed {
             claim_token,
-            operation,
+            operation: Box::new(operation),
         })
     }
 
@@ -846,6 +846,20 @@ impl PublicOperationStore {
         operation: &ClaimedPublicOperation,
     ) -> Result<bool, PublicOperationStoreError> {
         Ok(operation_store::operations::renew_claim(
+            &self.db,
+            operation.id,
+            claim_token,
+            operation.claim_generation,
+        )
+        .await?)
+    }
+
+    pub(crate) async fn claimed_row_is_locked(
+        &self,
+        claim_token: &str,
+        operation: &ClaimedPublicOperation,
+    ) -> Result<Option<bool>, PublicOperationStoreError> {
+        Ok(operation_store::operations::claimed_row_is_locked(
             &self.db,
             operation.id,
             claim_token,
@@ -1126,9 +1140,10 @@ async fn claim_created_operation_tx(
     operation_id: OperationId,
 ) -> Result<(String, ClaimedPublicOperation), PublicOperationStoreError> {
     let claim_token = new_admission_claim_token();
+    let claim_sent = tokio::time::Instant::now();
     let row =
         operation_store::operations::claim_created(&mut *tx, operation_id, &claim_token).await?;
-    let operation = ClaimedPublicOperation::try_from(row)?;
+    let operation = ClaimedPublicOperation::try_from((row, claim_sent))?;
     operation_store::events::append(
         &mut *tx,
         operation.id,
@@ -1776,7 +1791,7 @@ pub enum CreateClaimedPublicOperationResult {
     /// its outcome (complete/fail/release) under `claim_token`.
     Claimed {
         claim_token: String,
-        operation: ClaimedPublicOperation,
+        operation: Box<ClaimedPublicOperation>,
     },
     /// An idempotent replay matched an existing operation; nothing was
     /// claimed.
@@ -1891,6 +1906,10 @@ pub struct ClaimedPublicOperation {
     /// clock, when this claim, its first start, took it. `None` once the
     /// operation has started before, including a reclaimed stale claim.
     pub age_at_first_claim_secs: Option<u32>,
+    /// When the statement that claimed the operation was about to be sent, so
+    /// no later than the row's `claimed_at`. It bounds how long the work may
+    /// run before a renewal succeeds.
+    pub claim_sent: tokio::time::Instant,
 }
 
 impl ClaimedPublicOperation {
@@ -1975,6 +1994,8 @@ pub struct CompleteClaimedPublicOperation {
     pub claim_token: String,
     pub operation_id: OperationId,
     pub progress_message: String,
+    /// The result of the operation, or JSON null for a success that has
+    /// none: the operation is then stored, and read, with no result.
     pub result_json: serde_json::Value,
 }
 
@@ -2549,6 +2570,8 @@ async fn claim_operations(
     }
 
     let claim_token = new_claim_token();
+    // `claimed_at` is the time this transaction starts at.
+    let claim_sent = tokio::time::Instant::now();
     let mut tx = db.begin().await?;
     let keyed = mode == ClaimMode::Keyed;
     if keyed {
@@ -2609,7 +2632,7 @@ async fn claim_operations(
     let mut queue_waits = Vec::with_capacity(claimed.operations.len());
     for row in claimed.operations {
         let row = row?;
-        let operation = ClaimedPublicOperation::try_from(row.operation)?;
+        let operation = ClaimedPublicOperation::try_from((row.operation, claim_sent))?;
         // A stale reclaim was already running, so its wait is not queue time.
         queue_waits.push((!row.reclaimed).then_some(row.queue_wait_ms));
         operation_store::events::append(
@@ -2844,6 +2867,22 @@ async fn release_claimed_operation(
         && kind == OperationKind::CreateSandbox.as_str()
         && let Some(delete_id) = superseding_delete_tx(&mut tx, input.operation_id).await?
     {
+        // Work that never ran keeps neither its attempt nor its start mark,
+        // canceled here as when it is queued again.
+        if input.undo_first_start {
+            operation_store::operations::requeue_claimed(
+                &mut tx,
+                input.operation_id,
+                &input.claim_token,
+                operation_store::operations::Requeue {
+                    progress_message: &input.progress_message,
+                    retry_after_secs: input.retry_after.as_secs_f64(),
+                    count_attempt: input.count_attempt,
+                    undo_first_start: true,
+                },
+            )
+            .await?;
+        }
         let duration_ms = cancel_superseded_create_tx(
             &mut tx,
             input.operation_id,
@@ -3286,10 +3325,12 @@ impl TryFrom<operation_store::idempotency::OperationKeyRow> for PublicIdempotenc
     }
 }
 
-impl TryFrom<ClaimedPublicOperationRow> for ClaimedPublicOperation {
+impl TryFrom<(ClaimedPublicOperationRow, tokio::time::Instant)> for ClaimedPublicOperation {
     type Error = PublicOperationStoreError;
 
-    fn try_from(row: ClaimedPublicOperationRow) -> Result<Self, Self::Error> {
+    fn try_from(
+        (row, claim_sent): (ClaimedPublicOperationRow, tokio::time::Instant),
+    ) -> Result<Self, Self::Error> {
         Ok(Self {
             id: OperationId::from_uuid(row.operation_id),
             org_id: row.org_id,
@@ -3311,6 +3352,7 @@ impl TryFrom<ClaimedPublicOperationRow> for ClaimedPublicOperation {
             age_at_first_claim_secs: row
                 .age_at_first_claim_secs
                 .map(|secs| u32::try_from(secs.max(0)).unwrap_or(u32::MAX)),
+            claim_sent,
         })
     }
 }

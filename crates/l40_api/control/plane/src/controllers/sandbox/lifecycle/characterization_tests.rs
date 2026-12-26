@@ -1252,6 +1252,7 @@ async fn native_start_overwrites_a_stopped_written_mid_flight_without_a_retry() 
         claim_generation: 1,
         traceparent: None,
         age_at_first_claim_secs: None,
+        claim_sent: tokio::time::Instant::now(),
     };
     let executor = SandboxLifecycleOperationExecutor::new(pool.clone(), direct_controller(pool));
 
@@ -1649,6 +1650,7 @@ async fn a_system_wake_operation_runs_only_while_the_policy_allows_its_activity(
         claim_generation: 1,
         traceparent: None,
         age_at_first_claim_secs: None,
+        claim_sent: tokio::time::Instant::now(),
     };
 
     let result = executor.execute(&operation).await;

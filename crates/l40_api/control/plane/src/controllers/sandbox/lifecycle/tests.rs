@@ -625,7 +625,7 @@ async fn observe_guarded_delete(
     else {
         panic!("expected a fresh delete claim");
     };
-    Ok((id, operation))
+    Ok((id, *operation))
 }
 
 #[tokio::test]

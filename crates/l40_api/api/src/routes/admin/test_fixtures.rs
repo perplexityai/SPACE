@@ -427,6 +427,7 @@ pub(crate) mod template_delete_fixtures {
             claim_generation: 1,
             traceparent: None,
             age_at_first_claim_secs: None,
+            claim_sent: tokio::time::Instant::now(),
         }
     }
 

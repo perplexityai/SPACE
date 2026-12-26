@@ -915,6 +915,7 @@ async fn native_start_overwrites_a_stopped_written_mid_flight_without_a_retry() 
         claim_generation: 1,
         traceparent: None,
         age_at_first_claim_secs: None,
+        claim_sent: tokio::time::Instant::now(),
     };
     let executor = SandboxLifecycleOperationExecutor::new(pool.clone(), controller);
 

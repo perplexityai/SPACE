@@ -109,6 +109,16 @@ pub fn deadline_exceeded(api_product: &str, kind: &str, last_requeue_reason: &st
     );
 }
 
+/// A claim went back to the queue with its work never run: its time was gone,
+/// or it was lost, before the work could start.
+pub fn handed_back(api_product: &str, kind: &str) {
+    counter(
+        "operations.claim_handed_back",
+        1,
+        &[tag("api_product", api_product), tag("kind", kind)],
+    );
+}
+
 /// An executor found its claim taken when it went to record a result: the
 /// claim had gone stale and another claimant took the operation.
 pub fn stale_claim(api_product: &str, kind: &str, executor: OperationExecutor) {
