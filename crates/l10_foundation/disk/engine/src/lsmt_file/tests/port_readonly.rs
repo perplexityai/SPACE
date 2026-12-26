@@ -163,16 +163,6 @@ pub(super) fn write_layer(
     layer(dir, name, virtual_size, &writes, uuid, parent)
 }
 
-/// The helper of the upstream tests of the same name, with the layer written by hand.
-pub(super) async fn create_sealed_layer(
-    dir: &TempDir,
-    name: &str,
-    virtual_size: u64,
-    writes: &[(u64, u8)],
-) -> Arc<LocalFile> {
-    write_layer(dir, name, virtual_size, writes, Uuid::now_v7(), None)
-}
-
 /// A layer of `blocks` blocks that are each their own read: the data stands in the file in
 /// the reverse of the order of the image. Block `n` holds the byte `n + 1`.
 fn fragmented(dir: &TempDir, blocks: usize) -> Arc<LocalFile> {
@@ -403,19 +393,19 @@ async fn a_layer_that_is_not_sealed_is_not_opened_read_only() {
     let data: Arc<dyn VirtualFile> = upper.data.clone();
     assert!(open_file_ro(data.clone()).await.map(drop).is_err());
     assert!(open_file_index(data.clone()).await.map(drop).is_err());
-    assert_eq!(is_lsmt(data).await, 0);
+    assert_eq!(is_lsmt(data).await.unwrap(), 0);
 
     let dir = TempDir::new().unwrap();
     let other: Arc<dyn VirtualFile> = file_of(&dir, "other", &[7; 8192]);
     assert!(open_file_ro(other.clone()).await.map(drop).is_err());
-    assert_eq!(is_lsmt(other).await, 0);
+    assert_eq!(is_lsmt(other).await.unwrap(), 0);
 }
 
 #[tokio::test]
 async fn is_lsmt_and_open_file_index_take_a_sealed_layer() {
     let dir = TempDir::new().unwrap();
     let file = write_layer(&dir, "one", 16384, &[(4096, 7)], Uuid::now_v7(), None);
-    assert_eq!(is_lsmt(file.clone()).await, 1);
+    assert_eq!(is_lsmt(file.clone()).await.unwrap(), 1);
     let index = open_file_index(file).await.unwrap();
     assert_eq!(index.mappings(), [SegmentMapping::new(8, 8, 8, false, 0)]);
 }
@@ -1261,7 +1251,7 @@ async fn open_file_ro_refuses_a_bad_header_before_a_good_trailer() {
 #[tokio::test]
 async fn is_lsmt_gives_0_for_a_bad_header_before_a_good_trailer() {
     let dir = TempDir::new().unwrap();
-    assert_eq!(is_lsmt(broken_header(&dir)).await, 0);
+    assert_eq!(is_lsmt(broken_header(&dir)).await.unwrap(), 0);
 }
 
 #[tokio::test]
@@ -1407,8 +1397,8 @@ impl VirtualFile for NoSize {
 async fn is_lsmt_gives_0_when_the_size_cannot_be_read() {
     let dir = TempDir::new().unwrap();
     let file = write_layer(&dir, "one", 8192, &[(0, 7)], Uuid::now_v7(), None);
-    assert_eq!(is_lsmt(file.clone()).await, 1);
-    assert_eq!(is_lsmt(Arc::new(NoSize(file))).await, 0);
+    assert_eq!(is_lsmt(file.clone()).await.unwrap(), 1);
+    assert_eq!(is_lsmt(Arc::new(NoSize(file))).await.unwrap(), 0);
 }
 
 #[tokio::test]

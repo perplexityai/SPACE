@@ -1,6 +1,7 @@
 // Ported from AgentENV storage/overlaybd/src/lsmt/file/tests.rs L32-39 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // Ported from AgentENV storage/overlaybd/src/lsmt/file/tests.rs L231-244 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // Ported from AgentENV storage/overlaybd/src/lsmt/file/tests.rs L584-595 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
+// Ported from AgentENV storage/overlaybd/src/lsmt/file/tests.rs L638-662 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // Ported from AgentENV storage/overlaybd/src/lsmt/file/tests.rs L682-697 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // Ported from AgentENV storage/overlaybd/src/lsmt/file/tests.rs L699-733 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // Ported from AgentENV storage/overlaybd/src/lsmt/file/tests.rs L1261-1334 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
@@ -14,19 +15,18 @@
 // Ported from AgentENV storage/overlaybd/src/lsmt/file/tests.rs L4963-5046 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // (https://github.com/kvcache-ai/AgentENV). Copyright (c) 2026 AgentENV. MIT License:
 // see LICENSE-AgentENV.txt in this crate. Modified for SPACE by Perplexity AI.
-//! Upstream tests of the read-only layer file that stand on a layer that the test writes by
-//! hand (`write_layer_of` in `port_readonly.rs`) or on a file of the test's own, with the
-//! helpers of the source that they call. `create_lsmt_env` and `create_sparse_lsmt_env` are copies: `carried_readwrite.rs`
-//! has the same two helpers of the source.
+//! Upstream tests of the read-only layer file, with the helpers of the source that they
+//! call. `create_lsmt_env`, `create_sparse_lsmt_env` and `create_sealed_layer` are copies:
+//! `carried_readwrite.rs` has the same three helpers of the source.
 
-use super::port_readonly::{chain, create_sealed_layer, write_layer, write_layer_of};
+use super::port_readonly::chain;
 use crate::lsmt_file::backend::local::LocalFile;
 use crate::lsmt_file::error::{FileError, Result, bail};
 use crate::lsmt_file::helper::*;
 use crate::lsmt_file::io::virtual_file::VirtualFile;
 use crate::lsmt_file::readonly::LSMTReadOnlyFile;
 use crate::lsmt_file::readwrite::LSMTFile;
-use crate::lsmt_file::stack::{open_file_ro, open_files_ro, stack_files};
+use crate::lsmt_file::stack::{create_file_rw, open_file_ro, open_files_ro, stack_files};
 use crate::lsmt_file::types::*;
 use crate::lsmt_index::format::{DiskSegmentMapping, NO_PHYSICAL_OFFSET};
 use crate::lsmt_index::index::{ReadOnlyIndex, SegmentMapping};
@@ -77,6 +77,32 @@ async fn create_sparse_lsmt_env(
         .expect("create sparse LSMTFile failed");
 
     (data_file, index_file, lsmt)
+}
+
+async fn create_sealed_layer(
+    dir: &TempDir,
+    name: &str,
+    vsize: u64,
+    writes: &[(u64, u8)],
+) -> Arc<LocalFile> {
+    let data = Arc::new(
+        LocalFile::new(dir.path().join(format!("{name}.data"))).expect("create layer data"),
+    );
+    let index = Arc::new(
+        LocalFile::new(dir.path().join(format!("{name}.index"))).expect("create layer index"),
+    );
+    let layer = LSMTFile::create(data.clone(), Some(index), vsize, false)
+        .await
+        .expect("create layer");
+    for (offset, byte) in writes {
+        layer
+            .write_at(*offset, &[*byte; 4096])
+            .await
+            .expect("write layer data");
+    }
+    layer.close_seal().await.expect("seal layer");
+    drop(layer);
+    data
 }
 
 async fn load_base_index(data_file: Arc<LocalFile>) -> ReadOnlyIndex {
@@ -219,7 +245,11 @@ async fn test_stack_files_with_sparse_upper_and_sparse_lower() {
     let temp_dir = TempDir::new().unwrap();
     let vsize = 10 * 1024 * 1024;
 
-    let base_data = create_sealed_layer(&temp_dir, "base", vsize, &[(4096, 0xBB)]).await;
+    let (base_data, _, base_lsmt) = create_sparse_lsmt_env(&temp_dir, vsize).await;
+    let base_content = vec![0xBB; 4096];
+    base_lsmt.write_at(4096, &base_content).await.unwrap();
+    base_lsmt.close_seal().await.unwrap();
+    drop(base_lsmt);
 
     let base_ro = LSMTReadOnlyFile::open(base_data).await.unwrap();
 
@@ -256,10 +286,17 @@ async fn test_stack_files_with_sparse_upper_and_multiple_sparse_lowers() {
     let mid_dir = TempDir::new().unwrap();
     let vsize = 10 * 1024 * 1024;
 
-    let base_data =
-        create_sealed_layer(&base_dir, "base", vsize, &[(0, 0xAA), (12288, 0xAB)]).await;
+    let (base_data, _, base_lsmt) = create_sparse_lsmt_env(&base_dir, vsize).await;
+    base_lsmt.write_at(0, &vec![0xAA; 4096]).await.unwrap();
+    base_lsmt.write_at(12288, &vec![0xAB; 4096]).await.unwrap();
+    base_lsmt.close_seal().await.unwrap();
+    drop(base_lsmt);
 
-    let mid_data = create_sealed_layer(&mid_dir, "mid", vsize, &[(0, 0xBB), (4096, 0xBC)]).await;
+    let (mid_data, _, mid_lsmt) = create_sparse_lsmt_env(&mid_dir, vsize).await;
+    mid_lsmt.write_at(0, &vec![0xBB; 4096]).await.unwrap();
+    mid_lsmt.write_at(4096, &vec![0xBC; 4096]).await.unwrap();
+    mid_lsmt.close_seal().await.unwrap();
+    drop(mid_lsmt);
 
     let lower_files: Vec<Arc<dyn VirtualFile>> = vec![
         base_data.clone() as Arc<dyn VirtualFile>,
@@ -284,9 +321,29 @@ async fn test_stack_files_with_sparse_upper_and_multiple_sparse_lowers() {
 #[tokio::test]
 async fn test_open_files_ro_uses_topmost_nonzero_vsize() {
     let temp_dir = TempDir::new().unwrap();
-    let base_data = create_sealed_layer(&temp_dir, "base", 2 * 1024 * 1024, &[]).await;
-    let mid_data = create_sealed_layer(&temp_dir, "mid", 4 * 1024 * 1024, &[]).await;
-    let top_data = create_sealed_layer(&temp_dir, "top", 0, &[]).await;
+    let base_data = Arc::new(LocalFile::new(temp_dir.path().join("base.data")).unwrap());
+    let base_index = Arc::new(LocalFile::new(temp_dir.path().join("base.index")).unwrap());
+    let base = LSMTFile::create(base_data.clone(), Some(base_index), 2 * 1024 * 1024, false)
+        .await
+        .unwrap();
+    base.close_seal().await.unwrap();
+    drop(base);
+
+    let mid_data = Arc::new(LocalFile::new(temp_dir.path().join("mid.data")).unwrap());
+    let mid_index = Arc::new(LocalFile::new(temp_dir.path().join("mid.index")).unwrap());
+    let mid = LSMTFile::create(mid_data.clone(), Some(mid_index), 4 * 1024 * 1024, false)
+        .await
+        .unwrap();
+    mid.close_seal().await.unwrap();
+    drop(mid);
+
+    let top_data = Arc::new(LocalFile::new(temp_dir.path().join("top.data")).unwrap());
+    let top_index = Arc::new(LocalFile::new(temp_dir.path().join("top.index")).unwrap());
+    let top = LSMTFile::create(top_data.clone(), Some(top_index), 0, false)
+        .await
+        .unwrap();
+    top.close_seal().await.unwrap();
+    drop(top);
 
     let lower = open_files_ro(&[base_data, mid_data, top_data])
         .await
@@ -303,24 +360,34 @@ async fn test_stack_files_check_order_detects_uuid_chain_mismatch() {
     let mid_uuid = Uuid::now_v7();
     let top_uuid = Uuid::now_v7();
     let wrong_parent = Uuid::now_v7();
-    let writes = [(4096, 0xA5)];
-    let base_data = write_layer(&temp_dir, "chain.base", vsize, &writes, base_uuid, None);
-    let mid_data = write_layer(
-        &temp_dir,
-        "chain.mid",
-        vsize,
-        &writes,
-        mid_uuid,
-        Some(wrong_parent),
-    );
-    let top_data = write_layer(
-        &temp_dir,
-        "chain.top",
-        vsize,
-        &writes,
-        top_uuid,
-        Some(mid_uuid),
-    );
+    let base_data = Arc::new(LocalFile::new(temp_dir.path().join("chain.base.data")).unwrap());
+    let base_index = Arc::new(LocalFile::new(temp_dir.path().join("chain.base.index")).unwrap());
+    let mut base_args = LayerInfo::new(base_data.clone(), Some(base_index), vsize);
+    base_args.uuid = base_uuid;
+    let base = create_file_rw(base_args).await.unwrap();
+    base.write_at(4096, &[0xA5; 4096]).await.unwrap();
+    base.close_seal().await.unwrap();
+    drop(base);
+
+    let mid_data = Arc::new(LocalFile::new(temp_dir.path().join("chain.mid.data")).unwrap());
+    let mid_index = Arc::new(LocalFile::new(temp_dir.path().join("chain.mid.index")).unwrap());
+    let mut mid_args = LayerInfo::new(mid_data.clone(), Some(mid_index), vsize);
+    mid_args.uuid = mid_uuid;
+    mid_args.parent_uuid = Some(wrong_parent);
+    let mid = create_file_rw(mid_args).await.unwrap();
+    mid.write_at(4096, &[0xA5; 4096]).await.unwrap();
+    mid.close_seal().await.unwrap();
+    drop(mid);
+
+    let top_data = Arc::new(LocalFile::new(temp_dir.path().join("chain.top.data")).unwrap());
+    let top_index = Arc::new(LocalFile::new(temp_dir.path().join("chain.top.index")).unwrap());
+    let mut top_args = LayerInfo::new(top_data.clone(), Some(top_index), vsize);
+    top_args.uuid = top_uuid;
+    top_args.parent_uuid = Some(mid_uuid);
+    let top = create_file_rw(top_args).await.unwrap();
+    top.write_at(4096, &[0xA5; 4096]).await.unwrap();
+    top.close_seal().await.unwrap();
+    drop(top);
 
     let base = base_data;
     let mid = mid_data;
@@ -362,9 +429,14 @@ async fn test_lsmt_readonly_read_at_into() {
     // Create and seal a base layer with some data
     let base_dir = TempDir::new().unwrap();
     let vsize = 64 * 1024u64;
+    let (f_data, _f_index, lsmt) = create_lsmt_env(&base_dir, vsize).await;
+
     let data_a = vec![0xAA; 4096];
     let data_b = vec![0xBB; 512];
-    let f_data = write_layer_of(&base_dir, "base", vsize, &[(0, &data_a), (8192, &data_b)]);
+    lsmt.write_at(0, &data_a).await.unwrap();
+    lsmt.write_at(8192, &data_b).await.unwrap();
+    lsmt.close_seal().await.unwrap();
+    drop(lsmt);
 
     let base_ro_index = load_base_index(f_data.clone()).await;
 
@@ -402,7 +474,12 @@ async fn open_mapped_read_stacks(
 ) -> (LSMTReadOnlyFile, LSMTFile) {
     let base_dir = TempDir::new().unwrap();
     let vsize = 64 * 1024u64;
-    let f_data = create_sealed_layer(&base_dir, "base", vsize, &[(0, 0xEE)]).await;
+    let (f_data, _f_index, lsmt) = create_lsmt_env(&base_dir, vsize).await;
+
+    let data = vec![0xEE; 4096];
+    lsmt.write_at(0, &data).await.unwrap();
+    lsmt.close_seal().await.unwrap();
+    drop(lsmt);
 
     let base_ro_index = Arc::new(load_base_index(f_data.clone()).await);
     let opened_readonly = open_files_ro(&[f_data.clone() as Arc<dyn VirtualFile>])

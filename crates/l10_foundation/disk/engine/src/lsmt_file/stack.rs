@@ -7,8 +7,7 @@ use super::helper::*;
 use super::readonly::LSMTReadOnlyFile;
 use super::readwrite::LSMTFile;
 use super::types::*;
-use crate::lsmt_file::error::Result;
-use crate::lsmt_file::error::{Context, FileError, ensure};
+use crate::lsmt_file::error::{Context, FileError, FileErrorKind, Result, ensure};
 use crate::lsmt_file::types::ALIGNMENT;
 use futures_util::stream::{self, StreamExt};
 use std::sync::Arc;
@@ -219,8 +218,7 @@ pub async fn stack_files(
 /// same files.
 ///
 /// Once the call has succeeded, `read_at`, `read_at_into`, `data_stat` and `seek_data` of
-/// `upper_layer` are refused too, with an error of the kind `FileErrorKind::Moved` that has
-/// `MovedError` in its cause chain: make the call again on the returned file. That holds
+/// `upper_layer` are refused too, with the message "moved: use the returned object". That holds
 /// for every range, also an empty one or one past the end, and for a read that was waiting.
 /// A read of a log-structured upper that began before the switch may still end with the old
 /// bytes. `index`, `mapping_count`, `size` and `took_write` still answer from the old
@@ -277,7 +275,11 @@ pub(super) async fn stack_files_from(
     let mut uuids = lower_layers.uuids.clone();
     uuids.push(upper_layer.uuids.first().copied().unwrap_or_else(Uuid::nil));
     stacked.set_uuids(uuids)?;
-    // A write that left nothing in the files is not seen by the open above.
+    // A write that left nothing in the files is not seen by the open above, nor is it by
+    // `stop_writes_if_unwritten`.
+    if upper_layer.wrote.load(Ordering::SeqCst) {
+        stacked.wrote.store(true, Ordering::SeqCst);
+    }
     if upper_layer.took_write() {
         stacked.took_write.store(true, Ordering::SeqCst);
     }
@@ -296,16 +298,19 @@ pub async fn open_file_index(file: Arc<dyn VirtualFile>) -> Result<ReadOnlyIndex
     Ok(ReadOnlyIndex::new(mappings)?.with_size(trailer.virtual_size.get() / ALIGNMENT))
 }
 
-pub async fn is_lsmt(file: Arc<dyn VirtualFile>) -> i32 {
+pub async fn is_lsmt(file: Arc<dyn VirtualFile>) -> Result<i32> {
     let file_size = match file.size().await {
         Ok(s) => s,
-        Err(_) => return 0,
+        Err(_) => return Ok(0),
     };
-    if verify_ht(&file, false, file_size).await.is_err() {
-        return 0;
+    // The header and then the trailer. Not in the source: a block of another format version
+    // is an error, so that no caller takes such a layer for a file that is none.
+    for is_trailer in [false, true] {
+        match verify_ht(&file, is_trailer, file_size).await {
+            Ok(_) => {}
+            Err(error) if error.kind() == FileErrorKind::UnknownVersion => return Err(error),
+            Err(_) => return Ok(0),
+        }
     }
-    if verify_ht(&file, true, file_size).await.is_ok() {
-        return 1;
-    }
-    0
+    Ok(1)
 }

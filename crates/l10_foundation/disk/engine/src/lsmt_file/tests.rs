@@ -13,8 +13,12 @@ mod carried_readonly;
 mod carried_readwrite;
 mod port_digest;
 mod port_file;
+#[cfg(target_os = "linux")]
+mod port_freeze;
 mod port_header;
 mod port_io;
+#[cfg(target_os = "linux")]
+mod port_layer_digest;
 #[cfg(target_os = "linux")]
 mod port_local;
 #[cfg(target_os = "linux")]
@@ -47,6 +51,8 @@ mod port_readwrite_short;
 #[cfg(target_os = "linux")]
 mod port_readwrite_took;
 #[cfg(target_os = "linux")]
+mod port_readwrite_trailer_read;
+#[cfg(target_os = "linux")]
 mod port_readwrite_write;
 #[cfg(target_os = "linux")]
 mod port_release_space;
@@ -55,9 +61,13 @@ mod port_reserve_space;
 #[cfg(target_os = "linux")]
 mod port_seal;
 #[cfg(target_os = "linux")]
+mod port_seal_freeze;
+#[cfg(target_os = "linux")]
 mod port_seal_guards;
 #[cfg(target_os = "linux")]
 mod port_seal_mends;
+#[cfg(target_os = "linux")]
+mod port_seal_onto;
 mod port_sealed_index;
 #[cfg(target_os = "linux")]
 mod port_stack;
@@ -69,4 +79,8 @@ mod port_sys;
 mod port_undo;
 #[cfg(target_os = "linux")]
 mod port_undo_dropped;
+#[cfg(target_os = "linux")]
+mod port_undo_guards;
+#[cfg(target_os = "linux")]
+mod port_version;
 pub(crate) mod probe;

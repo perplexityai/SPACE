@@ -16,7 +16,7 @@
 // Ported from AgentENV storage/overlaybd/src/lsmt/file/tests.rs L1608-1641 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // Ported from AgentENV storage/overlaybd/src/lsmt/file/tests.rs L1676-1702 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // Ported from AgentENV storage/overlaybd/src/lsmt/file/tests.rs L1739-1767 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
-// Ported from AgentENV storage/overlaybd/src/lsmt/file/tests.rs L2391-2408 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
+// Ported from AgentENV storage/overlaybd/src/lsmt/file/tests.rs L2325-2456 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // Ported from AgentENV storage/overlaybd/src/lsmt/file/tests.rs L2537-2627 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // Ported from AgentENV storage/overlaybd/src/lsmt/file/tests.rs L2673-2685 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // Ported from AgentENV storage/overlaybd/src/lsmt/file/tests.rs L2702-2789 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
@@ -40,8 +40,9 @@ use crate::lsmt_file::backend::local::LocalFile;
 use crate::lsmt_file::error::{FileError, Result};
 use crate::lsmt_file::helper::*;
 use crate::lsmt_file::io::virtual_file::VirtualFile;
+use crate::lsmt_file::readonly::LSMTReadOnlyFile;
 use crate::lsmt_file::readwrite::LSMTFile;
-use crate::lsmt_file::stack::{create_file_rw, open_file_rw};
+use crate::lsmt_file::stack::{create_file_rw, open_file_rw, open_files_ro, stack_files};
 #[cfg(target_os = "linux")]
 use crate::lsmt_file::tests::port_sync::buffer_records;
 use crate::lsmt_file::tests::probe::direct_io_is_refused;
@@ -1315,6 +1316,88 @@ async fn load_base_index(data_file: Arc<LocalFile>) -> ReadOnlyIndex {
     ReadOnlyIndex::new(mappings).unwrap()
 }
 
+/// [`create_sparse_lsmt_env`] with an index file: a sparse upper without one takes no
+/// lower layer.
+#[cfg(target_os = "linux")]
+async fn create_indexed_sparse_lsmt_env(dir: &TempDir, vsize: u64) -> (Arc<LocalFile>, LSMTFile) {
+    let data_path = dir.path().join("sparse-data.lsmt");
+    let data_file = Arc::new(LocalFile::new(&data_path).expect("create sparse data file"));
+    let index_path = dir.path().join("sparse-index.lsmt");
+    let index_file = Arc::new(LocalFile::new(&index_path).expect("create sparse index file"));
+
+    let lsmt = LSMTFile::create(data_file.clone(), Some(index_file), vsize, true)
+        .await
+        .expect("create sparse LSMTFile failed");
+
+    (data_file, lsmt)
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn test_sparse_restack_twice_preserves_lower_chain() {
+    let temp_dir = TempDir::new().unwrap();
+    let vsize = 64 * 1024u64;
+
+    let (base_data, base_lsmt) = create_sparse_lsmt_env(&temp_dir, vsize).await;
+    let base_payload = vec![0xA1; 4096];
+    base_lsmt.write_at(0, &base_payload).await.unwrap();
+    base_lsmt.close_seal().await.unwrap();
+    drop(base_lsmt);
+
+    let lower0_files: Vec<Arc<dyn VirtualFile>> = vec![base_data.clone() as Arc<dyn VirtualFile>];
+    let lower0 = open_files_ro(&lower0_files).await.unwrap();
+
+    let upper1_dir = TempDir::new().unwrap();
+    let (upper1_data, upper1_lsmt) = create_indexed_sparse_lsmt_env(&upper1_dir, vsize).await;
+    let stacked1 = stack_files(upper1_lsmt, &lower0, false).await.unwrap();
+    let payload1 = vec![0xB2; 4096];
+    stacked1.write_at(4096, &payload1).await.unwrap();
+    let (sealed1, _) = stacked1.close_seal_and_reopen().await.unwrap();
+    let layer1 = sealed1
+        .get_lower_files()
+        .into_iter()
+        .next()
+        .expect("sealed sparse upper should expose file");
+    drop(upper1_data);
+
+    let lower1_files: Vec<Arc<dyn VirtualFile>> =
+        vec![base_data.clone() as Arc<dyn VirtualFile>, layer1.clone()];
+    let lower1 = open_files_ro(&lower1_files).await.unwrap();
+
+    let upper2_dir = TempDir::new().unwrap();
+    let (_upper2_data, upper2_lsmt) = create_indexed_sparse_lsmt_env(&upper2_dir, vsize).await;
+    let stacked2 = stack_files(upper2_lsmt, &lower1, false).await.unwrap();
+    let payload2 = vec![0xC3; 4096];
+    stacked2.write_at(8192, &payload2).await.unwrap();
+    let (sealed2, _) = stacked2.close_seal_and_reopen().await.unwrap();
+    let layer2 = sealed2
+        .get_lower_files()
+        .into_iter()
+        .next()
+        .expect("second sealed sparse upper should expose file");
+
+    let lower2_files: Vec<Arc<dyn VirtualFile>> =
+        vec![base_data as Arc<dyn VirtualFile>, layer1, layer2];
+    let lower2 = open_files_ro(&lower2_files).await.unwrap();
+
+    let upper3_dir = TempDir::new().unwrap();
+    let (_upper3_data, upper3_lsmt) = create_indexed_sparse_lsmt_env(&upper3_dir, vsize).await;
+    let stacked3 = stack_files(upper3_lsmt, &lower2, false).await.unwrap();
+    assert_eq!(stacked3.file_type(), LSMTFileType::SparseReadWrite);
+
+    let got0 = stacked3.read_at(0, 4096).await.unwrap();
+    assert_eq!(got0.as_ref(), base_payload.as_slice());
+    let got4k = stacked3.read_at(4096, 4096).await.unwrap();
+    assert_eq!(got4k.as_ref(), payload1.as_slice());
+    let got8k = stacked3.read_at(8192, 4096).await.unwrap();
+    assert_eq!(got8k.as_ref(), payload2.as_slice());
+
+    let payload3 = vec![0xD4; 4096];
+    stacked3.write_at(12288, &payload3).await.unwrap();
+    let got12k = stacked3.read_at(12288, 4096).await.unwrap();
+    assert_eq!(got12k.as_ref(), payload3.as_slice());
+}
+
 #[tokio::test]
 async fn test_close_seal() {
     let temp_dir = TempDir::new().unwrap();
@@ -1332,6 +1415,53 @@ async fn test_close_seal() {
         result.is_err(),
         "Should forbid opening sealed file in RW mode"
     );
+}
+
+#[tokio::test]
+async fn test_close_seal_and_reopen_returns_readable_lower() {
+    let temp_dir = TempDir::new().unwrap();
+    let (f_data, _f_index, lsmt) = create_lsmt_env(&temp_dir, 1024 * 1024).await;
+
+    let payload = vec![0x4d; 4096];
+    lsmt.write_at(0, &payload).await.unwrap();
+
+    let (reopened, _) = lsmt.close_seal_and_reopen().await.unwrap();
+
+    let got = reopened.read_at(0, payload.len()).await.unwrap();
+    assert_eq!(got.as_ref(), payload.as_slice());
+
+    let sealed = LSMTReadOnlyFile::open(f_data).await.unwrap();
+    let got_from_disk = sealed.read_at(0, payload.len()).await.unwrap();
+    assert_eq!(got_from_disk.as_ref(), payload.as_slice());
+}
+
+#[tokio::test]
+async fn test_close_seal_onto_lowers_keeps_metadata_whole_or_empty() {
+    let vsize = 64 * 1024u64;
+    let lower_dir = TempDir::new().unwrap();
+    let lower: Arc<dyn VirtualFile> =
+        create_sealed_layer(&lower_dir, "lower", vsize, &[(0, 0x11)]).await;
+    let lower_stack = open_files_ro(std::slice::from_ref(&lower)).await.unwrap();
+
+    // Through stack_files the lowers carry their metadata, and so does every
+    // restacked stack: one entry per layer.
+    let stacked_dir = TempDir::new().unwrap();
+    let (_, _, upper) = create_lsmt_env(&stacked_dir, vsize).await;
+    let stacked = stack_files(upper, &lower_stack, false).await.unwrap();
+    let (restacked, _) = stacked.close_seal_onto_lowers().await.unwrap();
+    assert_eq!(restacked.layers.len(), 2);
+
+    // Lowers passed to open directly have none. The restacked stack must not
+    // carry the sealed layer's entry alone, or every later restack of it would
+    // keep a partial list.
+    let direct_dir = TempDir::new().unwrap();
+    let (data, index, upper) = create_lsmt_env(&direct_dir, vsize).await;
+    drop(upper);
+    let direct = LSMTFile::open(data, Some(index), lower_stack.index_view(), vec![lower])
+        .await
+        .unwrap();
+    let (restacked, _) = direct.close_seal_onto_lowers().await.unwrap();
+    assert_eq!(restacked.layers.len(), 2);
 }
 
 #[tokio::test]

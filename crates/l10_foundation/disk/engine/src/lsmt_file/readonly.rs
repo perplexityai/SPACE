@@ -58,9 +58,11 @@ impl LSMTReadOnlyFile {
             load_sealed_layer_index(&file, trailer.index_offset.get(), trailer.index_size.get())
                 .await?;
 
-        let index = Arc::new(
-            ReadOnlyIndex::new(mappings)?.with_size(trailer.virtual_size.get() / ALIGNMENT),
-        );
+        // Not in the ported source, which builds it on the runtime thread.
+        let index = tokio::task::spawn_blocking(move || ReadOnlyIndex::new(mappings))
+            .await
+            .context("build the index")??;
+        let index = Arc::new(index.with_size(trailer.virtual_size.get() / ALIGNMENT));
         let uuid = parse_uuid_field(&trailer.uuid).unwrap_or_else(Uuid::nil);
 
         Ok(Self {
