@@ -59,6 +59,7 @@ space_rust_test(
         "src/cached_credentials.rs",
         "src/cleanup.rs",
         "src/cleanup/error_text_tests.rs",
+        "src/cleanup/tests.rs",
         "src/content_md5.rs",
         "src/content_md5/tests.rs",
         "src/copy.rs",

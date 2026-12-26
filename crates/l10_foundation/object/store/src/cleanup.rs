@@ -379,3 +379,5 @@ impl ObjectCleanup for S3ObjectStore {
 
 #[cfg(test)]
 mod error_text_tests;
+#[cfg(test)]
+mod tests;
