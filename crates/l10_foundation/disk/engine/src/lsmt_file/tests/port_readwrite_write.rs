@@ -25,33 +25,33 @@ use std::time::Duration;
 use tokio::sync::Notify;
 use zerocopy::FromBytes;
 
-const LAYOUTS: [RwLayout; 3] = [
+pub(super) const LAYOUTS: [RwLayout; 3] = [
     RwLayout::LogStructured,
     RwLayout::HybridLogStructured,
     RwLayout::Sparse,
 ];
 
 /// `len` bytes that differ from sector to sector and from `seed` to `seed`.
-fn pattern(len: usize, seed: usize) -> Vec<u8> {
+pub(super) fn pattern(len: usize, seed: usize) -> Vec<u8> {
     (0..len)
         .map(|i| u8::try_from((i / 512 * 31 + i + seed) % 251).unwrap())
         .collect()
 }
 
 /// A data mapping of the upper layer of a file without lower layers.
-fn data_mapping(offset: u64, length: u32, moffset: u64) -> SegmentMapping {
+pub(super) fn data_mapping(offset: u64, length: u32, moffset: u64) -> SegmentMapping {
     SegmentMapping::new(offset, length, moffset, false, 0)
 }
 
 /// The mappings that the upper index of `file` holds, in the order of their offsets.
-async fn upper_mappings(file: &LSMTFile) -> Vec<SegmentMapping> {
+pub(super) async fn upper_mappings(file: &LSMTFile) -> Vec<SegmentMapping> {
     let index = file.index();
     let index = index.read().await;
     index.upper.dump()
 }
 
 /// The records of the index file of `upper`, as mappings.
-fn records_of(upper: &Upper) -> Vec<SegmentMapping> {
+pub(super) fn records_of(upper: &Upper) -> Vec<SegmentMapping> {
     let bytes = fs::read(upper.index_path()).unwrap();
     let (_, records) = bytes.split_at(BLOCK as usize);
     assert_eq!(records.len() as u64 % RECORD, 0);
@@ -91,18 +91,18 @@ async fn state_of(upper: &Upper, file: &LSMTFile) -> State {
 }
 
 /// The bytes of the data file of `upper` from `offset`, `len` of them.
-fn data_at(upper: &Upper, offset: u64, len: usize) -> Vec<u8> {
+pub(super) fn data_at(upper: &Upper, offset: u64, len: usize) -> Vec<u8> {
     let mut bytes = vec![0u8; len];
     let file = fs::File::open(upper.data_path()).unwrap();
     file.read_exact_at(&mut bytes, offset).unwrap();
     bytes
 }
 
-fn data_len(upper: &Upper) -> u64 {
+pub(super) fn data_len(upper: &Upper) -> u64 {
     fs::metadata(upper.data_path()).unwrap().len()
 }
 
-fn index_len(upper: &Upper) -> u64 {
+pub(super) fn index_len(upper: &Upper) -> u64 {
     fs::metadata(upper.index_path()).unwrap().len()
 }
 
@@ -346,6 +346,25 @@ async fn a_hybrid_write_takes_the_place_of_a_zeroed_mapping_that_has_one() {
 }
 
 #[tokio::test]
+async fn a_hybrid_write_over_a_zeroed_mapping_that_is_not_the_first_keeps_its_offset() {
+    let upper = Upper::created(RwLayout::HybridLogStructured, MIB).await;
+    let data_file = fs::OpenOptions::new()
+        .write(true)
+        .open(upper.data_path())
+        .unwrap();
+    data_file.write_all_at(&[0xee; 4096], BLOCK).unwrap();
+    upper.write_records(&[SegmentMapping::new(8, 8, 8, true, 0)]);
+    let file = upper.open(vec![]).await.unwrap();
+
+    let data = pattern(4096, 13);
+    assert_eq!(file.write_at(4096, &data).await.unwrap(), 4096);
+    assert_eq!(upper_mappings(&file).await, [data_mapping(8, 8, 8)]);
+    assert_eq!(records_of(&upper).get(1), Some(&data_mapping(8, 8, 8)));
+    assert_eq!(file.read_at(0, 4096).await.unwrap(), &[0u8; 4096][..]);
+    assert_eq!(file.read_at(4096, 4096).await.unwrap(), &data[..]);
+}
+
+#[tokio::test]
 async fn a_write_gives_its_mapping_the_tag_of_the_upper_layer_and_its_record_tag_0() {
     for layout in LAYOUTS {
         let upper = Upper::created(layout, MIB).await;
@@ -551,39 +570,21 @@ async fn truncate_sync_and_discard_of_the_file_are_not_supported_yet() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn the_group_commit_buffer_goes_to_the_index_file_only_when_it_is_full() {
+async fn a_group_commit_size_above_0_is_refused() {
     for layout in LAYOUTS {
         let upper = Upper::created(layout, MIB).await;
         let file = upper.open(vec![]).await.unwrap();
-        // Room for three records.
-        file.set_index_group_commit(3 * RECORD as usize).unwrap();
-
-        let data = pattern(3 * 4096, 17);
-        let (first, rest) = data.split_at(4096);
-        let (second, third) = rest.split_at(4096);
-        file.write_at(0, first).await.unwrap();
-        file.write_at(8192, second).await.unwrap();
-        // The index in memory has both writes; the index file has none of them.
-        assert_eq!(upper_mappings(&file).await.len(), 2);
-        assert_eq!(index_len(&upper), BLOCK, "{layout:?}");
-        assert_eq!(file.read_at(8192, 4096).await.unwrap(), second);
-
-        file.write_at(16384, third).await.unwrap();
-        assert_eq!(index_len(&upper), BLOCK + 3 * RECORD, "{layout:?}");
-        let offsets: Vec<u64> = records_of(&upper)
-            .iter()
-            .map(SegmentMapping::offset)
-            .collect();
-        assert_eq!(offsets, [0, 16, 32]);
-
-        // The buffer is empty again: the next record waits for two more.
-        file.write_at(24576, first).await.unwrap();
-        assert_eq!(index_len(&upper), BLOCK + 3 * RECORD, "{layout:?}");
-        drop(file);
-
-        // Nothing writes a buffer that is not full: the record of the last write is lost.
-        let file = upper.open(vec![]).await.unwrap();
-        assert_eq!(upper_mappings(&file).await.len(), 3);
+        for size in [1, RECORD as usize, 3 * RECORD as usize, usize::MAX] {
+            let text = format!(
+                "index group commit size {size} is not 0: with a size above 0 a write \
+                 returns before its record is in the index file"
+            );
+            assert_message(&refused(file.set_index_group_commit(size)), &text);
+            assert_eq!(file.get_index_group_commit_size(), 0, "{layout:?}");
+        }
+        file.set_index_group_commit(0).unwrap();
+        file.write_at(0, &pattern(4096, 17)).await.unwrap();
+        assert_eq!(index_len(&upper), BLOCK + RECORD, "{layout:?}");
     }
 }
 
@@ -1047,12 +1048,6 @@ async fn a_read_ends_at_the_virtual_size() {
         assert!(file.read_at(0, 0).await.unwrap().is_empty());
         assert!(file.read_at(1, 0).await.unwrap().is_empty());
     }
-
-    // The same at a virtual size that is no multiple of 512.
-    let upper = Upper::created(RwLayout::LogStructured, 4196).await;
-    let file = upper.open(vec![]).await.unwrap();
-    assert!(file.read_at(4196, 512).await.unwrap().is_empty());
-    assert!(file.read_at(4197, 512).await.unwrap().is_empty());
 }
 
 #[tokio::test]

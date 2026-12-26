@@ -1,0 +1,363 @@
+//! Tests of a write whose future is dropped or whose pool call fails, and of the two
+//! refusals of an open that go with them. They are not in the ported source.
+
+use super::port_readwrite_open::{BLOCK, MIB, Upper, assert_message, refused};
+use super::port_readwrite_write::{LAYOUTS, data_mapping, pattern, records_of, upper_mappings};
+use crate::lsmt_file::backend::local::LocalFile;
+use crate::lsmt_file::error::{Result, bail};
+use crate::lsmt_file::io::virtual_file::VirtualFile;
+use crate::lsmt_file::{LSMTFile, RwLayout};
+use async_trait::async_trait;
+use bytes::Bytes;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::Notify;
+
+/// A file of an upper whose next write can be held or made to fail. A held write goes on
+/// after its future is dropped, as a task of the blocking pool does.
+pub(super) struct Held {
+    inner: Arc<LocalFile>,
+    hold: AtomicBool,
+    pub(super) reached: Notify,
+    pub(super) release: Arc<Notify>,
+    pub(super) landed: Arc<Notify>,
+    /// The next write puts this many of its bytes into the file and returns an error.
+    fail_after: Mutex<Option<usize>>,
+}
+
+impl Held {
+    pub(super) fn new(inner: Arc<LocalFile>) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            hold: AtomicBool::new(false),
+            reached: Notify::new(),
+            release: Arc::new(Notify::new()),
+            landed: Arc::new(Notify::new()),
+            fail_after: Mutex::new(None),
+        })
+    }
+
+    pub(super) fn hold_next_write(&self) {
+        self.hold.store(true, Ordering::SeqCst);
+    }
+
+    fn fail_next_write(&self, after: usize) {
+        *self.fail_after.lock().unwrap() = Some(after);
+    }
+}
+
+#[async_trait]
+impl VirtualFile for Held {
+    async fn read_at(&self, offset: u64, len: usize) -> Result<Bytes> {
+        self.inner.read_at(offset, len).await
+    }
+
+    async fn write_at(&self, offset: u64, data: &[u8]) -> Result<usize> {
+        let failure = self.fail_after.lock().unwrap().take();
+        if let Some(after) = failure {
+            let part = data.get(..after.min(data.len())).unwrap_or_default();
+            self.inner.write_at(offset, part).await?;
+            bail!("the write failed");
+        }
+        if !self.hold.swap(false, Ordering::SeqCst) {
+            return self.inner.write_at(offset, data).await;
+        }
+        let (inner, data) = (self.inner.clone(), data.to_vec());
+        let (release, landed) = (self.release.clone(), self.landed.clone());
+        let pool = tokio::spawn(async move {
+            release.notified().await;
+            let written = inner.write_at(offset, &data).await;
+            landed.notify_one();
+            written
+        });
+        self.reached.notify_one();
+        pool.await.unwrap()
+    }
+
+    async fn size(&self) -> Result<u64> {
+        self.inner.size().await
+    }
+
+    async fn truncate(&self, size: u64) -> Result<()> {
+        self.inner.truncate(size).await
+    }
+}
+
+/// An upper that is open through two held files.
+struct Set {
+    upper: Upper,
+    data: Arc<Held>,
+    index: Arc<Held>,
+    file: Arc<LSMTFile>,
+}
+
+async fn set(layout: RwLayout) -> Set {
+    let upper = Upper::created(layout, MIB).await;
+    let data = Held::new(upper.data.clone());
+    let index = Held::new(upper.index.clone());
+    let file = LSMTFile::open(data.clone(), Some(index.clone()), None, vec![])
+        .await
+        .unwrap();
+    Set {
+        upper,
+        data,
+        index,
+        file: Arc::new(file),
+    }
+}
+
+/// Starts a write, waits until `held` holds one of its pool calls and drops its future.
+async fn dropped_write(set: &Set, held: &Held, offset: u64, data: Vec<u8>) {
+    held.hold_next_write();
+    let file = set.file.clone();
+    let write = tokio::spawn(async move { file.write_at(offset, &data).await });
+    held.reached.notified().await;
+    write.abort();
+    assert!(write.await.unwrap_err().is_cancelled());
+}
+
+/// Makes a second write while the dropped one is held, then lets the held call run. The
+/// second write is acknowledged when this returns.
+async fn write_beside(set: &Set, held: &Held, offset: u64, data: Vec<u8>) {
+    let file = set.file.clone();
+    let mut second = tokio::spawn(async move { file.write_at(offset, &data).await });
+    // A write that does not wait for the held one is done in this time.
+    let early = tokio::time::timeout(Duration::from_millis(500), &mut second).await;
+    held.release.notify_one();
+    held.landed.notified().await;
+    match early {
+        Ok(done) => done.unwrap().unwrap(),
+        Err(_) => second.await.unwrap().unwrap(),
+    };
+}
+
+/// The bytes of the first `len` of `file`, which an open of the two files gives too.
+async fn read_and_reopened(set: &Set, len: usize) -> Bytes {
+    let read = set.file.read_at(0, len).await.unwrap();
+    let reopened = set.upper.open(vec![]).await.unwrap();
+    assert!(
+        reopened.read_at(0, len).await.unwrap() == read,
+        "an open of the two files does not give the bytes that a read gives"
+    );
+    read
+}
+
+fn block(bytes: &[u8], number: usize) -> &[u8] {
+    bytes.chunks(4096).nth(number).unwrap()
+}
+
+#[tokio::test]
+async fn a_write_after_a_dropped_write_is_not_written_over_by_it() {
+    for layout in LAYOUTS {
+        // The same block, and another one, which a log upper puts at the same place.
+        for second_block in [0, 8] {
+            let set = set(layout).await;
+            set.file.write_at(0, &pattern(4096, 1)).await.unwrap();
+            let (first, second) = (pattern(4096, 2), pattern(4096, 3));
+
+            dropped_write(&set, &set.data, 0, first.clone()).await;
+            write_beside(&set, &set.data, second_block * 4096, second.clone()).await;
+
+            let bytes = read_and_reopened(&set, 65536).await;
+            let number = usize::try_from(second_block).unwrap();
+            assert!(block(&bytes, number) == second, "{layout:?} {second_block}");
+            if second_block != 0 {
+                assert!(block(&bytes, 0) == first, "{layout:?} {second_block}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_dropped_write_of_two_pieces_runs_to_its_end_before_a_later_write() {
+    for layout in LAYOUTS {
+        let set = set(layout).await;
+        set.file.set_max_io_size(4096).unwrap();
+        let (first, second) = (pattern(8192, 2), pattern(4096, 3));
+
+        dropped_write(&set, &set.data, 0, first.clone()).await;
+        write_beside(&set, &set.data, 4096, second.clone()).await;
+
+        let bytes = read_and_reopened(&set, 8192).await;
+        assert!(block(&bytes, 0) == block(&first, 0), "{layout:?}");
+        assert!(block(&bytes, 1) == second, "{layout:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_write_that_is_dropped_at_its_record_loses_no_later_write() {
+    for layout in LAYOUTS {
+        let set = set(layout).await;
+        let (first, second) = (pattern(4096, 2), pattern(4096, 3));
+
+        dropped_write(&set, &set.index, 0, first.clone()).await;
+        write_beside(&set, &set.index, 8 * 4096, second.clone()).await;
+
+        let bytes = read_and_reopened(&set, 65536).await;
+        assert!(block(&bytes, 0) == first, "{layout:?}");
+        assert!(block(&bytes, 8) == second, "{layout:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_write_whose_record_failed_is_in_no_index() {
+    for layout in LAYOUTS {
+        let set = set(layout).await;
+        set.index.fail_next_write(0);
+        let err = refused(set.file.write_at(0, &pattern(4096, 2)).await);
+        assert_message(&err, "the write failed");
+
+        let bytes = read_and_reopened(&set, 4096).await;
+        assert!(bytes.iter().all(|byte| *byte == 0), "{layout:?}");
+    }
+}
+
+/// What a write gives after an append to the index file failed.
+const NO_WRITE: &str = "an earlier append to the index file failed: no write is taken until \
+                        the file is opened again";
+
+#[tokio::test]
+async fn after_a_failed_append_no_write_is_taken_until_the_file_is_opened_again() {
+    // How many bytes of the two records of the failed write reach the index file.
+    for landed in [0, 5, 16, 31, 32] {
+        let set = set(RwLayout::HybridLogStructured).await;
+        set.file.write_at(8192, &pattern(4096, 1)).await.unwrap();
+
+        // One record for each side of the block that the upper holds.
+        set.index.fail_next_write(landed);
+        let failed = pattern(20480, 2);
+        let err = refused(set.file.write_at(0, &failed).await);
+        assert_message(&err, "the write failed");
+
+        // A new block, and the block that would be written in place.
+        let before = set.upper.data.size().await.unwrap();
+        let bytes = set.file.read_at(0, 20480).await.unwrap();
+        for offset in [32768, 8192] {
+            let err = refused(set.file.write_at(offset, &pattern(4096, 3)).await);
+            assert_message(&err, NO_WRITE);
+        }
+        assert_eq!(set.upper.data.size().await.unwrap(), before, "{landed}");
+        assert!(
+            set.file.read_at(0, 20480).await.unwrap() == bytes,
+            "{landed}"
+        );
+
+        // The open takes the whole records, which name bytes of the failed write, and
+        // cuts the part of one.
+        let file = set.upper.open(vec![]).await.unwrap();
+        let read = file.read_at(0, 20480).await.unwrap();
+        let zeros = [0; 4096];
+        for (number, record) in [(0, 0), (1, 0), (3, 1), (4, 1)] {
+            let expected = match landed >= (record + 1) * 16 {
+                true => block(&failed, number),
+                false => &zeros[..],
+            };
+            assert!(block(&read, number) == expected, "{landed} {number}");
+        }
+        assert!(block(&read, 2) == block(&failed, 2), "{landed}");
+        assert_eq!(records_of(&set.upper).len(), 1 + landed / 16, "{landed}");
+
+        // What this open takes stays over the records of the failed write.
+        let later = pattern(20480, 4);
+        file.write_at(0, &later).await.unwrap();
+        drop(file);
+        let file = set.upper.open(vec![]).await.unwrap();
+        assert!(file.read_at(0, 20480).await.unwrap() == later, "{landed}");
+    }
+}
+
+#[tokio::test]
+async fn a_write_that_waits_for_a_failed_write_is_refused() {
+    let set = set(RwLayout::HybridLogStructured).await;
+    set.file.write_at(8192, &pattern(4096, 1)).await.unwrap();
+
+    // The first write is held at its data and then fails its append. The second one is of
+    // the block that the upper holds: it would be written in place and add no record.
+    set.data.hold_next_write();
+    set.index.fail_next_write(0);
+    let (file, failed) = (set.file.clone(), pattern(12288, 2));
+    let first = tokio::spawn(async move { file.write_at(0, &failed).await });
+    set.data.reached.notified().await;
+    let file = set.file.clone();
+    let mut second = tokio::spawn(async move { file.write_at(8192, &pattern(4096, 3)).await });
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), &mut second)
+            .await
+            .is_err(),
+        "the second write did not wait"
+    );
+    set.data.release.notify_one();
+
+    assert_message(&refused(first.await.unwrap()), "the write failed");
+    assert_message(&refused(second.await.unwrap()), NO_WRITE);
+    let read = set.file.read_at(8192, 4096).await.unwrap();
+    assert!(read == pattern(12288, 2)[8192..]);
+}
+
+#[tokio::test]
+async fn a_write_beside_a_failed_append_adds_no_record() {
+    let set = set(RwLayout::HybridLogStructured).await;
+
+    set.data.hold_next_write();
+    let file = set.file.clone();
+    let beside = tokio::spawn(async move { file.write_at(32768, &pattern(4096, 3)).await });
+    set.data.reached.notified().await;
+    set.index.fail_next_write(16);
+    let err = refused(set.file.write_at(0, &pattern(4096, 2)).await);
+    assert_message(&err, "the write failed");
+    set.data.release.notify_one();
+
+    assert_message(&refused(beside.await.unwrap()), NO_WRITE);
+    assert_eq!(records_of(&set.upper).len(), 1);
+}
+
+#[tokio::test]
+async fn a_log_write_that_failed_keeps_its_place() {
+    let set = set(RwLayout::LogStructured).await;
+    set.data.fail_next_write(512);
+    let err = refused(set.file.write_at(0, &pattern(4096, 2)).await);
+    assert_message(&err, "the write failed");
+
+    let data = pattern(4096, 3);
+    set.file.write_at(4096, &data).await.unwrap();
+    // The failed write had sectors 8 to 15 of the data file.
+    assert_eq!(upper_mappings(&set.file).await, [data_mapping(8, 8, 16)]);
+    let bytes = read_and_reopened(&set, 8192).await;
+    assert!(block(&bytes, 1) == data);
+}
+
+#[tokio::test]
+async fn an_open_refuses_a_mapping_that_ends_past_the_data_file() {
+    // Sectors 8 to 15 of a data file of one header block, and, for a sparse upper, the
+    // sectors past its virtual size.
+    for (layout, sector) in [
+        (RwLayout::LogStructured, 8),
+        (RwLayout::HybridLogStructured, 8),
+        (RwLayout::Sparse, (MIB + BLOCK) / 512),
+    ] {
+        let upper = Upper::created(layout, MIB).await;
+        upper.write_records(&[data_mapping(0, 8, sector)]);
+        let size = upper.data.size().await.unwrap();
+
+        let err = refused(upper.open(vec![]).await);
+        assert_message(
+            &err,
+            &format!(
+                "the index file has a mapping that ends past the data file: 8 sectors at \
+                 sector {sector} of a file of {size} bytes"
+            ),
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_open_refuses_a_virtual_size_that_is_no_multiple_of_512() {
+    const TEXT: &str = "the virtual size 4196 is not a multiple of 512 bytes";
+    for layout in LAYOUTS {
+        let upper = Upper::created(layout, MIB).await;
+        upper.set_virtual_size(4196);
+        let err = refused(upper.open(vec![]).await);
+        assert_message(&err, TEXT);
+    }
+}

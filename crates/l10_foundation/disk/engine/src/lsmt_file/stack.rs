@@ -21,6 +21,8 @@ pub async fn create_file_rw(args: LayerInfo) -> Result<LSMTFile> {
     .await
 }
 
+/// Do not write an older file object of the same two files after this call, and have no write of
+/// it waiting: a write that this file has acknowledged could be lost.
 pub async fn open_file_rw(
     fdata: Arc<dyn VirtualFile>,
     findex: Option<Arc<dyn VirtualFile>>,

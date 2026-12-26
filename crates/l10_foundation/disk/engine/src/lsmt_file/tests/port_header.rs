@@ -638,8 +638,9 @@ fn assert_index_error(err: &FileError, expected: IndexError) {
 }
 
 /// The records are read from the offset with one read, and they come out in the order of
-/// the file, each with the tag 0. A record of length 0 is left out: the padding record of the
-/// source has the offset `(1 << 50) - 1`, the length 0 and the physical offset 0.
+/// the file, each with the tag 0. The padding record of the source, of the offset
+/// `(1 << 50) - 1`, the length 0 and the physical offset 0, is left out. Another record of
+/// length 0 is refused.
 #[tokio::test]
 async fn load_index_gives_the_records_in_the_order_of_the_file_with_the_tag_0() {
     let records = [
@@ -647,12 +648,11 @@ async fn load_index_gives_the_records_in_the_order_of_the_file_with_the_tag_0() 
         raw_record((1 << 50) - 1, 0, 0, false, 0),
         raw_record(0, 16, 1000, false, 255),
         raw_record(300, 4, NO_PHYSICAL_OFFSET, true, 3),
-        raw_record(200, 0, 5000, true, 1),
         raw_record(400, 16383, 9000, true, 0),
     ];
     let mem = Arc::new(MemFile::with(index_bytes(4096, &records)));
     let file: Arc<dyn VirtualFile> = mem.clone();
-    let mappings = load_index_and_reset_tags(&file, 4096, 6).await.unwrap();
+    let mappings = load_index_and_reset_tags(&file, 4096, 5).await.unwrap();
     assert_eq!(
         mappings,
         [
@@ -662,7 +662,7 @@ async fn load_index_gives_the_records_in_the_order_of_the_file_with_the_tag_0() 
             SegmentMapping::new(400, 16383, 9000, true, 0),
         ]
     );
-    assert_eq!(*mem.reads.lock().unwrap(), [(4096, 96)]);
+    assert_eq!(*mem.reads.lock().unwrap(), [(4096, 80)]);
 
     // A count below that of the file reads the first records only, and the offset can be any.
     let mappings = load_index_and_reset_tags(&file, 4096 + 32, 2)

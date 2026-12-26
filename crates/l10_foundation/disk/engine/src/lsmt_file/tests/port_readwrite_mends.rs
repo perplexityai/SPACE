@@ -1,0 +1,443 @@
+//! Tests of the refusals and limits that the ported source does not have: what an open
+//! takes from the files, what a create takes, and what a write of the index or
+//! of a sparse upper may leave behind. `Rigged` is a file in memory whose writes a test can
+//! make fail.
+
+use super::port_readwrite_open::{BLOCK, MIB, RECORD, Upper, assert_message, refused};
+use crate::lsmt_file::error::{Result, bail};
+use crate::lsmt_file::io::virtual_file::VirtualFile;
+use crate::lsmt_file::{
+    LSMTFile, LayerInfo, RwLayout, create_file_rw, open_file_rw, write_sparse_upper,
+};
+use crate::lsmt_index::format::{DiskSegmentMapping, HeaderTrailer};
+use crate::lsmt_index::index::SegmentMapping;
+use async_trait::async_trait;
+use bytes::Bytes;
+use std::fs;
+use std::os::unix::fs::FileExt;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use uuid::Uuid;
+use zerocopy::{FromBytes, IntoBytes};
+
+const LOG: RwLayout = RwLayout::LogStructured;
+const HYBRID: RwLayout = RwLayout::HybridLogStructured;
+const SPARSE: RwLayout = RwLayout::Sparse;
+
+/// A file in memory. A write after its header block writes at most `fails_after` bytes and
+/// returns an error; `usize::MAX` writes all and returns no error.
+struct Rigged {
+    bytes: parking_lot::Mutex<Vec<u8>>,
+    fails_after: AtomicUsize,
+}
+
+impl Rigged {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            bytes: parking_lot::Mutex::new(Vec::new()),
+            fails_after: AtomicUsize::new(usize::MAX),
+        })
+    }
+}
+
+#[async_trait]
+impl VirtualFile for Rigged {
+    async fn read_at(&self, offset: u64, len: usize) -> Result<Bytes> {
+        let bytes = self.bytes.lock();
+        let start = usize::try_from(offset).unwrap().min(bytes.len());
+        let end = start.saturating_add(len).min(bytes.len());
+        Ok(Bytes::copy_from_slice(&bytes[start..end]))
+    }
+
+    async fn write_at(&self, offset: u64, data: &[u8]) -> Result<usize> {
+        let fails_after = match offset < BLOCK {
+            true => usize::MAX,
+            false => self.fails_after.load(Ordering::SeqCst),
+        };
+        let count = data.len().min(fails_after);
+        let start = usize::try_from(offset).unwrap();
+        let mut bytes = self.bytes.lock();
+        if bytes.len() < start + count {
+            bytes.resize(start + count, 0);
+        }
+        bytes[start..start + count].copy_from_slice(&data[..count]);
+        if fails_after != usize::MAX {
+            bail!("the rigged file fails this write");
+        }
+        Ok(count)
+    }
+
+    async fn size(&self) -> Result<u64> {
+        Ok(self.bytes.lock().len() as u64)
+    }
+
+    async fn truncate(&self, size: u64) -> Result<()> {
+        let size = usize::try_from(size).unwrap();
+        self.bytes.lock().resize(size, 0);
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_failed_index_batch_stops_later_writes_and_loses_none() {
+    let data = Rigged::new();
+    let index = Rigged::new();
+    let mut info = LayerInfo::new(data.clone(), Some(index.clone()), MIB);
+    info.rw_layout = HYBRID;
+    let file = create_file_rw(info).await.unwrap();
+    file.write_at(4096, &block(1)).await.unwrap();
+
+    // Blocks 0 and 2 are new: two records in one write, which lands and then fails. Block 1
+    // is written in place.
+    let both = usize::try_from(2 * RECORD).unwrap();
+    index.fails_after.store(both, Ordering::SeqCst);
+    refused(file.write_at(0, &[2; 12288]).await);
+    index.fails_after.store(usize::MAX, Ordering::SeqCst);
+
+    // One record, which would cover the first of the two that the failed write left.
+    let err = refused(file.write_at(8192, &block(3)).await);
+    assert_message(
+        &err,
+        "an earlier append to the index file failed: no write is taken until the file is \
+         opened again",
+    );
+
+    drop(file);
+    let file = open_file_rw(data.clone(), Some(index.clone()))
+        .await
+        .unwrap();
+    file.write_at(8192, &block(3)).await.unwrap();
+    drop(file);
+    let file = open_file_rw(data, Some(index)).await.unwrap();
+    for (offset, byte) in [(0, 2), (4096, 2), (8192, 3)] {
+        assert_eq!(byte_at(&file, offset).await, byte);
+    }
+}
+
+#[tokio::test]
+async fn open_refuses_a_record_past_the_end_before_an_append_fills_it() {
+    for layout in [LOG, HYBRID] {
+        let upper = Upper::created(layout, MIB).await;
+        // The record is on disk and the bytes that it names are not.
+        upper.write_records(&[SegmentMapping::new(0, 8, 8, false, 0)]);
+        let err = refused(upper.open(vec![]).await);
+        assert_message(
+            &err,
+            "the index file has a mapping that ends past the data file: 8 sectors at sector 8 \
+             of a file of 4096 bytes",
+        );
+    }
+}
+
+#[tokio::test]
+async fn open_refuses_a_record_of_the_header_block() {
+    for layout in [LOG, HYBRID] {
+        let upper = Upper::created(layout, MIB).await;
+        upper.write_records(&[SegmentMapping::new(0, 8, 0, false, 0)]);
+        let err = refused(upper.open(vec![]).await);
+        assert_message(
+            &err,
+            "the index file has a mapping inside the header block of the data file: 8 sectors \
+             at sector 0",
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_guest_block_that_looks_like_a_trailer_does_not_stop_an_open() {
+    for layout in [LOG, HYBRID, SPARSE] {
+        let upper = Upper::created(layout, MIB).await;
+        let bytes = trailer_block(&upper.data_path());
+        let file = upper.open(vec![]).await.unwrap();
+        // The last block of the disk is the last append too.
+        file.write_at(MIB - 4096, &bytes).await.unwrap();
+        drop(file);
+        let file = upper.open(vec![]).await;
+        assert!(file.is_ok(), "{layout:?}: the upper does not open again");
+    }
+}
+
+#[tokio::test]
+async fn a_guest_block_like_a_trailer_does_not_stop_a_sparse_upper_with_no_index_file() {
+    let upper = Upper::new();
+    let mut info = upper.info(SPARSE, MIB);
+    info.findex = None;
+    create_file_rw(info).await.unwrap();
+    let bytes = trailer_block(&upper.data_path());
+    let file = open_file_rw(upper.data.clone(), None).await.unwrap();
+    file.write_at(MIB - 4096, &bytes).await.unwrap();
+    drop(file);
+    let file = open_file_rw(upper.data.clone(), None).await;
+    assert!(file.is_ok(), "the upper does not open again");
+}
+
+#[tokio::test]
+async fn a_trailer_after_the_last_mapped_block_is_that_of_a_sealed_file() {
+    for layout in [LOG, HYBRID] {
+        let upper = Upper::created(layout, MIB).await;
+        let trailer = trailer_block(&upper.data_path());
+        let file = upper.open(vec![]).await.unwrap();
+        file.write_at(0, &block(1)).await.unwrap();
+        drop(file);
+        let data = fs::OpenOptions::new()
+            .write(true)
+            .open(upper.data_path())
+            .unwrap();
+        let end = data.metadata().unwrap().len();
+        data.write_all_at(&trailer, end).unwrap();
+
+        let err = refused(upper.open(vec![]).await);
+        assert_message(&err, "Cannot open a Sealed LSMT file in RW mode.");
+    }
+}
+
+#[tokio::test]
+async fn open_refuses_the_index_of_another_upper() {
+    let one = upper_with(0, 1).await;
+    let other = upper_with(8192, 2).await;
+    fs::copy(other.index_path(), one.index_path()).unwrap();
+    // The two uppers of `Upper` have one uuid: give the index another one.
+    let mut bytes = fs::read(one.index_path()).unwrap();
+    let (head, _) = bytes.split_at_mut(size_of::<HeaderTrailer>());
+    let mut header = HeaderTrailer::read_from_bytes(head).unwrap();
+    header.set_uuid(&Uuid::now_v7());
+    head.copy_from_slice(header.as_bytes());
+    fs::write(one.index_path(), bytes).unwrap();
+
+    let err = refused(one.open(vec![]).await);
+    assert_message(&err, "the index file has another uuid than the data file");
+}
+
+#[tokio::test]
+async fn open_refuses_an_index_without_a_header() {
+    let upper = upper_with(0, 1).await;
+    fs::write(upper.index_path(), block(0)).unwrap();
+    let err = refused(upper.open(vec![]).await);
+    assert_message(&err, "the header of the index file");
+}
+
+#[tokio::test]
+async fn open_refuses_a_data_header_in_the_index_file() {
+    let upper = upper_with(0, 1).await;
+    let mut bytes = fs::read(upper.data_path()).unwrap();
+    bytes.truncate(usize::try_from(BLOCK).unwrap());
+    fs::write(upper.index_path(), bytes).unwrap();
+    let err = refused(upper.open(vec![]).await);
+    assert_message(&err, "the index file has the header of a data file");
+}
+
+#[tokio::test]
+async fn create_refuses_files_that_are_not_empty() {
+    for layout in [LOG, HYBRID, SPARSE] {
+        let upper = Upper::created(layout, MIB).await;
+        let file = upper.open(vec![]).await.unwrap();
+        file.write_at(0, &block(1)).await.unwrap();
+        drop(file);
+        let before = files_of(&upper);
+
+        // The header block and the one block written; a sparse data file holds the whole
+        // disk after its header block. The index file is its header block and one record.
+        let data_size = match layout {
+            SPARSE => BLOCK + MIB,
+            _ => BLOCK + BLOCK,
+        };
+        let index_size = BLOCK + RECORD;
+        assert_eq!(fs::metadata(upper.data_path()).unwrap().len(), data_size);
+        assert_eq!(fs::metadata(upper.index_path()).unwrap().len(), index_size);
+
+        let err = refused(create_file_rw(upper.info(layout, MIB)).await);
+        assert_message(
+            &err,
+            &format!("create: the data file is not empty: {data_size} bytes"),
+        );
+        assert!(files_of(&upper) == before, "{layout:?}: a file changed");
+
+        fs::write(upper.data_path(), []).unwrap();
+        let err = refused(create_file_rw(upper.info(layout, MIB)).await);
+        assert_message(
+            &err,
+            &format!("create: the index file is not empty: {index_size} bytes"),
+        );
+        assert!(fs::read(upper.data_path()).unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn an_upper_record_of_length_0_is_refused() {
+    let upper = upper_with(0, 1).await;
+    let index = fs::OpenOptions::new()
+        .write(true)
+        .open(upper.index_path())
+        .unwrap();
+    index.write_all_at(&[0; 16], BLOCK).unwrap();
+    let err = refused(upper.open(vec![]).await);
+    assert_message(&err, "the index has a record of length 0");
+}
+
+#[tokio::test]
+async fn an_upper_zeroed_record_of_length_0_is_refused() {
+    let upper = upper_with(0, 1).await;
+    upper.write_records(&[SegmentMapping::new(0, 0, 0, true, 0)]);
+    let err = refused(upper.open(vec![]).await);
+    assert_message(&err, "the index has a record of length 0");
+}
+
+#[tokio::test]
+async fn create_refuses_a_virtual_size_that_is_no_multiple_of_512() {
+    const TEXT: &str = "the virtual size 4196 is not a multiple of 512 bytes";
+    for layout in [LOG, HYBRID, SPARSE] {
+        let upper = Upper::new();
+        let err = refused(create_file_rw(upper.info(layout, 4196)).await);
+        assert_message(&err, TEXT);
+        assert!(
+            fs::read(upper.data_path()).unwrap().is_empty(),
+            "{layout:?}"
+        );
+        assert!(
+            fs::read(upper.index_path()).unwrap().is_empty(),
+            "{layout:?}"
+        );
+    }
+    for sparse in [false, true] {
+        let upper = Upper::new();
+        let index: Arc<dyn VirtualFile> = upper.index.clone();
+        let made = LSMTFile::create(upper.data.clone(), Some(index), 4196, sparse).await;
+        assert_message(&refused(made), TEXT);
+        assert!(fs::read(upper.data_path()).unwrap().is_empty(), "{sparse}");
+        assert!(fs::read(upper.index_path()).unwrap().is_empty(), "{sparse}");
+    }
+}
+
+#[tokio::test]
+async fn a_record_of_an_unused_place_is_skipped() {
+    let upper = upper_with(0, 1).await;
+    let unused = SegmentMapping::new((1 << 50) - 1, 0, 0, false, 0);
+    let record = DiskSegmentMapping::from_memory(&unused).unwrap();
+    let index = fs::OpenOptions::new()
+        .write(true)
+        .open(upper.index_path())
+        .unwrap();
+    index
+        .write_all_at(record.as_bytes(), BLOCK + RECORD)
+        .unwrap();
+    let file = upper.open(vec![]).await.unwrap();
+    assert_eq!(byte_at(&file, 0).await, 1);
+}
+
+#[tokio::test]
+async fn an_open_of_an_odd_size_changes_no_file() {
+    let upper = Upper::created(LOG, MIB).await;
+    upper.set_virtual_size(4196);
+    // A part of a record at the end, which an open cuts off.
+    let index = fs::OpenOptions::new()
+        .write(true)
+        .open(upper.index_path())
+        .unwrap();
+    index.write_all_at(&[1; 3], BLOCK).unwrap();
+    let before = files_of(&upper);
+    refused(upper.open(vec![]).await);
+    assert!(files_of(&upper) == before, "a file changed");
+}
+
+#[tokio::test]
+async fn a_refused_open_keeps_a_torn_index_tail() {
+    let upper = Upper::created(LOG, MIB).await;
+    upper.write_records(&[SegmentMapping::new(0, 8, 8, false, 0)]);
+    let index = fs::OpenOptions::new()
+        .write(true)
+        .open(upper.index_path())
+        .unwrap();
+    index.write_all_at(&[1; 3], BLOCK + RECORD).unwrap();
+    let before = files_of(&upper);
+    refused(upper.open(vec![]).await);
+    assert!(files_of(&upper) == before, "a file changed");
+}
+
+#[tokio::test]
+async fn write_sparse_upper_refuses_an_offset_that_wraps_to_the_header() {
+    let upper = Upper::created(SPARSE, MIB).await;
+    let header = fs::read(upper.data_path()).unwrap();
+    // In a task: with overflow checks the sum panics, and the test shows that as a fail.
+    let data = upper.data.clone();
+    let wrap = u64::MAX - 4095;
+    let written =
+        tokio::spawn(async move { write_sparse_upper(&data, wrap, &[6; 4096]).await.is_err() })
+            .await;
+    assert!(
+        fs::read(upper.data_path()).unwrap() == header,
+        "the write went over the header"
+    );
+    assert!(
+        written.is_ok_and(|refused| refused),
+        "no error was returned"
+    );
+}
+
+#[tokio::test]
+async fn write_sparse_upper_refuses_a_write_past_the_virtual_size() {
+    let upper = Upper::created(SPARSE, MIB).await;
+    let written = write_sparse_upper(&upper.data, MIB, &block(6)).await;
+    let len = fs::metadata(upper.data_path()).unwrap().len();
+    assert_eq!(len, BLOCK + MIB, "the data file grew past the disk");
+    assert!(written.is_err(), "no error was returned");
+}
+
+#[tokio::test]
+async fn write_sparse_upper_refuses_a_part_of_a_sector() {
+    let upper = Upper::created(SPARSE, MIB).await;
+    refused(write_sparse_upper(&upper.data, 1, &block(6)).await);
+    refused(write_sparse_upper(&upper.data, 0, &[6; 100]).await);
+}
+
+#[tokio::test]
+async fn the_largest_chunk_size_does_not_panic() {
+    let data = Rigged::new();
+    let index = Rigged::new();
+    let mut info = LayerInfo::new(data, Some(index), MIB);
+    info.rw_layout = HYBRID;
+    let file = create_file_rw(info).await.unwrap();
+    file.set_prealloc_chunk_size(u64::MAX);
+    file.write_at(0, &block(1)).await.unwrap();
+    assert_eq!(byte_at(&file, 0).await, 1);
+}
+
+fn block(byte: u8) -> Vec<u8> {
+    vec![byte; 4096]
+}
+
+/// The first byte of the block of the image at `offset`, and that the block holds no other.
+async fn byte_at(file: &LSMTFile, offset: u64) -> u8 {
+    let bytes = file.read_at(offset, 4096).await.unwrap();
+    assert_eq!(bytes.len(), 4096);
+    assert!(bytes.iter().all(|byte| *byte == bytes[0]));
+    bytes[0]
+}
+
+/// The bytes of the data file and of the index file.
+fn files_of(upper: &Upper) -> (Vec<u8>, Vec<u8>) {
+    (
+        fs::read(upper.data_path()).unwrap(),
+        fs::read(upper.index_path()).unwrap(),
+    )
+}
+
+/// A log upper with one acknowledged block of `byte` at `offset`.
+async fn upper_with(offset: u64, byte: u8) -> Upper {
+    let upper = Upper::created(LOG, MIB).await;
+    let file = upper.open(vec![]).await.unwrap();
+    file.write_at(offset, &block(byte)).await.unwrap();
+    upper
+}
+
+/// A sealed trailer made from the header of `path`, in a block of 4096 bytes.
+fn trailer_block(path: &std::path::Path) -> Vec<u8> {
+    let mut bytes = fs::read(path).unwrap();
+    bytes.truncate(usize::try_from(BLOCK).unwrap());
+    let (head, rest) = bytes.split_at_mut(size_of::<HeaderTrailer>());
+    let mut trailer = HeaderTrailer::read_from_bytes(head).unwrap();
+    trailer.set_trailer();
+    trailer.set_sealed();
+    head.copy_from_slice(trailer.as_bytes());
+    rest.fill(0);
+    bytes
+}

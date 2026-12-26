@@ -254,6 +254,26 @@ async fn read_at_into_fills_the_buffer_up_to_the_virtual_size_and_leaves_the_res
     }
 }
 
+/// The three blocks before the data have no mapping, and the read does not start at sector 0.
+#[tokio::test]
+async fn read_at_into_writes_zeros_over_the_buffer_for_a_hole_before_the_data() {
+    for layout in [
+        RwLayout::LogStructured,
+        RwLayout::HybridLogStructured,
+        RwLayout::Sparse,
+    ] {
+        let upper = Upper::created(layout, MIB).await;
+        let file = upper.open(vec![]).await.unwrap();
+        file.write_at(16384, &[7; 4096]).await.unwrap();
+
+        let mut buffer = vec![0xEE; 20480];
+        assert_eq!(file.read_at_into(4096, &mut buffer).await.unwrap(), 20480);
+        assert_eq!(buffer[..12288], [0; 12288], "{layout:?}");
+        assert_eq!(buffer[12288..16384], [7; 4096], "{layout:?}");
+        assert_eq!(buffer[16384..], [0; 4096], "{layout:?}");
+    }
+}
+
 #[tokio::test]
 async fn read_at_into_takes_an_empty_buffer_at_any_offset_and_refuses_a_read_off_a_sector() {
     let upper = Upper::created(RwLayout::LogStructured, MIB).await;

@@ -91,6 +91,26 @@ impl Upper {
         LSMTFile::open(self.data.clone(), Some(self.index.clone()), None, lowers).await
     }
 
+    /// Writes `virtual_size` into the headers of the two files: a size that no create
+    /// takes.
+    pub(super) fn set_virtual_size(&self, virtual_size: u64) {
+        for path in [self.data_path(), self.index_path()] {
+            let (mut header, _) = block_at(&path, 0);
+            header.virtual_size = virtual_size.into();
+            let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+            file.write_all_at(header.as_bytes(), 0).unwrap();
+        }
+    }
+
+    /// Makes the data file `len` bytes long, for records that name bytes of it.
+    pub(super) fn set_data_len(&self, len: u64) {
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .open(self.data_path())
+            .unwrap();
+        file.set_len(len).unwrap();
+    }
+
     /// Writes `records` to the index file, after its header.
     pub(super) fn write_records(&self, records: &[SegmentMapping]) {
         let file = fs::OpenOptions::new()
@@ -343,15 +363,15 @@ async fn known_limit_create_leaves_the_header_block_when_it_refuses_a_missing_in
 #[tokio::test]
 async fn create_refuses_a_sparse_size_past_u64_max_before_it_writes() {
     // The data file of a sparse upper is the header block and the virtual size.
-    let largest = u64::MAX - BLOCK;
+    let largest = u64::MAX - BLOCK - 511;
     let data = Arc::new(CountingFile::default());
     let mut info = LayerInfo::new(data.clone(), None, largest);
     info.rw_layout = RwLayout::Sparse;
     create_file_rw(info).await.unwrap();
     assert_eq!(*data.writes.lock().unwrap(), [(0, BLOCK as usize)]);
-    assert_eq!(*data.truncated_to.lock().unwrap(), Some(u64::MAX));
+    assert_eq!(*data.truncated_to.lock().unwrap(), Some(u64::MAX - 511));
 
-    for virtual_size in [largest + 1, u64::MAX] {
+    for virtual_size in [u64::MAX - BLOCK + 1, u64::MAX] {
         let data = Arc::new(CountingFile::default());
         let index = Arc::new(CountingFile::default());
         let mut info = LayerInfo::new(data.clone(), Some(index.clone()), virtual_size);
@@ -366,10 +386,22 @@ async fn create_refuses_a_sparse_size_past_u64_max_before_it_writes() {
     // The sum is that of a sparse upper only: the other layouts take the size.
     let data = Arc::new(CountingFile::default());
     let index = Arc::new(CountingFile::default());
-    let info = LayerInfo::new(data.clone(), Some(index.clone()), u64::MAX);
+    let info = LayerInfo::new(data.clone(), Some(index.clone()), u64::MAX - 511);
     create_file_rw(info).await.unwrap();
     assert_eq!(*data.truncated_to.lock().unwrap(), None);
     assert_eq!(*index.writes.lock().unwrap(), [(0, BLOCK as usize)]);
+
+    // `u64::MAX` is no multiple of 512: refused with no byte written to either file.
+    let data = Arc::new(CountingFile::default());
+    let index = Arc::new(CountingFile::default());
+    let info = LayerInfo::new(data.clone(), Some(index.clone()), u64::MAX);
+    assert_message(
+        &refused(create_file_rw(info).await),
+        "the virtual size 18446744073709551615 is not a multiple of 512 bytes",
+    );
+    assert!(data.writes.lock().unwrap().is_empty());
+    assert!(index.writes.lock().unwrap().is_empty());
+    assert_eq!(*data.truncated_to.lock().unwrap(), None);
 }
 
 // ---------------------------------------------------------------------------
@@ -411,6 +443,14 @@ async fn open_gives_a_nil_uuid_for_a_header_without_one() {
         .open(upper.data_path())
         .unwrap();
     file.write_all_at(header.as_bytes(), 0).unwrap();
+    // The index file of the upper has the same field.
+    let (mut header, _) = block_at(&upper.index_path(), 0);
+    header.uuid = [0u8; 37];
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .open(upper.index_path())
+        .unwrap();
+    file.write_all_at(header.as_bytes(), 0).unwrap();
 
     let file = upper.open(vec![]).await.unwrap();
     assert_eq!(file.get_uuid(0).unwrap(), Uuid::nil());
@@ -427,6 +467,7 @@ async fn open_loads_the_records_of_the_index_file_with_the_tag_of_the_upper_laye
             SegmentMapping::new(64, 16, 16, false, 0),
             SegmentMapping::new(128, 4, NO_PHYSICAL_OFFSET, true, 3),
         ]);
+        upper.set_data_len(32 * 512);
 
         let file = upper.open(vec![]).await.unwrap();
         assert_eq!(
@@ -488,6 +529,7 @@ async fn open_loads_the_records_of_the_index_file_with_the_tag_of_the_upper_laye
 async fn open_cuts_a_torn_record_from_the_end_of_the_index_file() {
     let upper = Upper::created(RwLayout::LogStructured, MIB).await;
     upper.write_records(&[SegmentMapping::new(8, 8, 8, false, 0)]);
+    upper.set_data_len(16 * 512);
     let file = fs::OpenOptions::new()
         .write(true)
         .open(upper.index_path())
@@ -613,6 +655,7 @@ async fn open_refuses_a_record_that_the_index_refuses() {
 async fn open_takes_255_lower_layers_and_refuses_256() {
     let upper = Upper::created(RwLayout::LogStructured, MIB).await;
     upper.write_records(&[SegmentMapping::new(8, 8, 8, false, 0)]);
+    upper.set_data_len(16 * 512);
     let lower: Arc<dyn VirtualFile> = Arc::new(CountingFile::default());
 
     assert_eq!(MAX_STACK_LAYERS, 255);
@@ -764,11 +807,9 @@ async fn the_group_commit_size_and_the_chunk_size_are_what_was_set() {
         .await
         .unwrap();
 
-    file.set_index_group_commit(64).unwrap();
-    assert_eq!(file.get_index_group_commit_size(), 64);
-    assert_eq!(file.get_prealloc_chunk_size(), 0);
     file.set_index_group_commit(0).unwrap();
     assert_eq!(file.get_index_group_commit_size(), 0);
+    assert_eq!(file.get_prealloc_chunk_size(), 0);
 
     file.set_prealloc_chunk_size(16 * MIB);
     assert_eq!(file.get_prealloc_chunk_size(), 16 * MIB);

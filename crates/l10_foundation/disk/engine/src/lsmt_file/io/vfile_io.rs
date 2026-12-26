@@ -55,6 +55,14 @@ pub trait FileWriter {
         offset: u64,
         data: &'a [u8],
     ) -> impl Future<Output = Result<usize>> + 'a;
+
+    /// Not in the ported source. Mirrors [`VirtualFile::write_bytes_at`].
+    fn write_bytes<'a>(
+        &'a self,
+        file: &'a dyn VirtualFile,
+        offset: u64,
+        data: Bytes,
+    ) -> impl Future<Output = Result<usize>> + Send + 'a;
 }
 
 /// Direct read strategy — dispatches to [`VirtualFile::read_at_into`].
@@ -92,6 +100,15 @@ impl FileWriter for DirectWrite {
         data: &'a [u8],
     ) -> impl Future<Output = Result<usize>> + 'a {
         file.write_at(offset, data)
+    }
+
+    fn write_bytes<'a>(
+        &'a self,
+        file: &'a dyn VirtualFile,
+        offset: u64,
+        data: Bytes,
+    ) -> impl Future<Output = Result<usize>> + Send + 'a {
+        file.write_bytes_at(offset, data)
     }
 }
 
