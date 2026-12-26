@@ -196,7 +196,7 @@ pub(crate) fn check_direct_io_alignment(path: &Path, reported: Option<(u32, u32)
 
 /// Whether [`LocalFileBuilder::open`] cuts the file to length 0 after the checks and the
 /// setup of direct I/O, and not in the open call.
-pub(crate) fn truncate_after_direct_io_setup(truncate: bool, direct_io: bool) -> bool {
+fn truncate_after_direct_io_setup(truncate: bool, direct_io: bool) -> bool {
     truncate && direct_io
 }
 
