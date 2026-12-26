@@ -1840,3 +1840,42 @@ fn a_read_of_any_boot_gives_the_record_of_another_boot_and_writes_nothing() {
     let cut = dir.read_of_any_boot();
     assert!(cut.is_err(), "{cut:?}");
 }
+
+/// Every change of a record that has the tag beside it, each after a new
+/// open: the change works and the file reads.
+#[test]
+fn every_change_keeps_the_replaced_owners_tag() {
+    let (temp, dir, old) = rested(1);
+    let new = dir
+        .replace(&old.identity(), Replace::Attach(attached(&old)))
+        .unwrap();
+    drop(dir);
+    let open = || RecordDir::open(temp.path()).unwrap();
+    let who = new.identity();
+    open().set_phase(&who, Phase::Serving).unwrap();
+    open().set_list_version(&who, new.list_version + 1).unwrap();
+    assert_eq!(open().note_recovery(&who, 5).unwrap(), [5]);
+    open()
+        .seal(&who, new.write.id, sealed(2000), next(2001))
+        .unwrap();
+    open().rest(&who, id(2001)).unwrap();
+    let rested = open().read(BOOT).unwrap().unwrap();
+    assert!(rested.at_rest);
+    let tags = |temp: &TempDir| {
+        let text = String::from_utf8(file(temp).0).unwrap();
+        text.matches("replaced_owner_tag").count()
+    };
+    assert_eq!(tags(&temp), 1);
+    let mut third = attached(&rested);
+    let write = next(3000);
+    (third.write.id, third.write.data, third.write.index) = (write.id, write.data, write.index);
+    let third = open()
+        .replace(&rested.identity(), Replace::Attach(third))
+        .unwrap();
+    let text = String::from_utf8(file(&temp).0).unwrap();
+    assert!(text.contains(&format!("\"replaced_owner_tag\":{},", rested.owner_tag)));
+    // A create with the same record is not told that the record is its own.
+    assert_refused!(open().create(&third), RecordError::Exists);
+    open().remove(&third.identity()).unwrap();
+    assert_eq!(open().read(BOOT).unwrap(), None);
+}

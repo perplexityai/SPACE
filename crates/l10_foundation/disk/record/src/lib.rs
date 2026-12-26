@@ -570,7 +570,8 @@ fn decode_after(bytes: &[u8]) -> Result<(Record, Option<u64>), RecordError> {
     let record: Record = serde_json::from_slice(bytes).map_err(malformed)?;
     record.check().map_err(RecordError::Invalid)?;
     // Serde takes more than one text for a record. Only the one that this
-    // crate writes is a record file, so equal records have equal files.
+    // crate writes is a record file, so equal records with the same kept tag
+    // have equal files.
     if file_bytes(&record, replaced_owner_tag)? != bytes {
         return Err(RecordError::Malformed(Malformed::OtherBytes));
     }
