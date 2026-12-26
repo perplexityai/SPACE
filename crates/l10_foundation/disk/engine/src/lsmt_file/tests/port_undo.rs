@@ -1606,3 +1606,46 @@ fn two_undos_that_ask_at_the_same_time_are_never_both_at_work() {
         }
     }
 }
+
+/// The longest data file that the two written blocks of a hybrid upper of one MiB can have
+/// had: the seal puts its index at byte 12288.
+const LONGEST: u64 = 12288 + 2 * MIB + (1 << 30) + 4096;
+
+fn too_long(data_len: u64) -> String {
+    format!(
+        "undo_unfinished_seal refused: the recorded length {data_len} is more than the data file \
+         can have had before its seal, at most {LONGEST} bytes"
+    )
+}
+
+#[tokio::test]
+async fn a_length_that_the_file_cannot_have_had_is_refused_and_leaves_no_mark() {
+    let w = written(PREALLOCATED).await;
+    w.file.close_seal().await.unwrap();
+    drop(w.file);
+    for data_len in [LONGEST + 512, 1 << 40, u64::MAX] {
+        refused_with_no_change(&w.upper, data_len, w.index_len, &too_long(data_len)).await;
+    }
+    assert!(undo(&w.upper, w.data_len, w.index_len).await.unwrap());
+    assert_eq!(w.upper.data.size().await.unwrap(), w.data_len);
+    opens_and_writes(&w.upper, w.image, "after the refused lengths").await;
+}
+
+#[tokio::test]
+async fn the_longest_length_that_a_file_can_have_had_is_taken() {
+    let w = written(PREALLOCATED).await;
+    w.file.close_seal().await.unwrap();
+    drop(w.file);
+    assert!(undo(&w.upper, LONGEST, w.index_len).await.unwrap());
+    assert_eq!(w.upper.data.size().await.unwrap(), LONGEST);
+}
+
+#[tokio::test]
+async fn a_file_that_preallocated_the_largest_chunk_is_undone() {
+    let w = written(Shape::Preallocated(1 << 30)).await;
+    w.file.close_seal().await.unwrap();
+    drop(w.file);
+    assert!(undo(&w.upper, w.data_len, w.index_len).await.unwrap());
+    assert_eq!(w.upper.data.size().await.unwrap(), 1 << 30);
+    opens_and_writes(&w.upper, w.image, "after the largest chunk").await;
+}

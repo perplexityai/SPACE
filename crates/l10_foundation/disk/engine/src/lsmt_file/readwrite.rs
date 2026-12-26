@@ -627,19 +627,28 @@ async fn undo_counted(
     if size != data_len {
         if size < data_len {
             // The last step of a seal of a hybrid upper cuts preallocated space off.
-            let cut_by_its_seal = layout == RwLayout::HybridLogStructured
-                && trailer_at_end(&data_file, size, data_end)
-                    .await?
-                    .is_some_and(|trailer| {
-                        trailer.uuid == header.uuid
-                            && trailer.virtual_size.get() == header.virtual_size.get()
-                            && (data_end..=data_len).contains(&trailer.index_offset.get())
-                            && layer_end(&trailer) == Some(size)
-                    });
+            let seal = if layout == RwLayout::HybridLogStructured {
+                trailer_at_end(&data_file, size, data_end).await?
+            } else {
+                None
+            };
+            let Some(seal) = seal.filter(|trailer| {
+                trailer.uuid == header.uuid
+                    && trailer.virtual_size.get() == header.virtual_size.get()
+                    && (data_end..=data_len).contains(&trailer.index_offset.get())
+                    && layer_end(trailer) == Some(size)
+            }) else {
+                bail!(
+                    "undo_unfinished_seal refused: the data file has {size} bytes, less than the \
+                     recorded length {data_len}, and no seal of this upper cut it; it is not made \
+                     longer"
+                );
+            };
+            let longest = longest_before_seal(seal.index_offset.get(), header.virtual_size.get());
             ensure!(
-                cut_by_its_seal,
-                "undo_unfinished_seal refused: the data file has {size} bytes, less than the recorded \
-                 length {data_len}, and no seal of this upper cut it; it is not made longer"
+                data_len <= longest,
+                "undo_unfinished_seal refused: the recorded length {data_len} is more than the \
+                 data file can have had before its seal, at most {longest} bytes"
             );
         }
         UNFINISHED_UNDOS.lock().insert(uuid);
@@ -691,6 +700,19 @@ async fn trailer_at_end(
         Err(error) if error.kind() == FileErrorKind::UnknownVersion => Err(error),
         Err(_) => Ok(None),
     }
+}
+
+/// The longest that the data file of a hybrid upper can have been before a seal that wrote
+/// its index at `index_offset`, the append end at that time. Past the append end lie at most:
+///
+/// - one preallocation: [`MAX_PREALLOC_CHUNK`], rounded up to 4096 bytes;
+/// - data with no record from before the last open, which takes the append end back to the
+///   last mapped one. A sector is appended once while the file is open, and the padding
+///   before a piece is shorter than the piece: twice the virtual size.
+fn longest_before_seal(index_offset: u64, virtual_size: u64) -> u64 {
+    index_offset
+        .saturating_add(virtual_size.saturating_mul(2))
+        .saturating_add(MAX_PREALLOC_CHUNK + ALIGNMENT_4K as u64)
 }
 
 /// Where a file ends whose last block is `trailer`, as `write_layer_tail` lays it out.
