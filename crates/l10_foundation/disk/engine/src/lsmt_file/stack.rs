@@ -453,6 +453,39 @@ pub(super) async fn stack_files_from(
     Ok(stacked)
 }
 
+/// [`stack_files`] for a write file that the caller gives up: its loaded index goes
+/// into the stacked file, so the index file is read once and no file is opened.
+///
+/// It waits for no work of `upper_layer`, nor for an open or an undo of its files that
+/// another call runs, and marks no file. It is refused while a task
+/// of a write, a seal or a sync still holds the object, or while the caller of
+/// [`LSMTFile::index`] holds its index. A write file that is refused is dropped.
+pub async fn stack_files_owned(
+    mut upper_layer: LSMTFile,
+    lower_layers: &LSMTReadOnlyFile,
+    check_order: bool,
+) -> Result<LSMTFile> {
+    if check_order {
+        verify_layer_order(&lower_layers.layers, &lower_layers.uuids, 0).await?;
+    }
+    ensure!(
+        upper_layer.virtual_size.load(Ordering::Acquire) != 0,
+        "stack_files: the virtual size of the write file is 0; create the write file \
+         with the virtual size of the volume"
+    );
+    ensure!(
+        upper_layer.lower_count() == 0,
+        "stack_files: the write file has lower layers already"
+    );
+    upper_layer.ensure_can_be_stacked()?;
+    let lower_index = lower_layers
+        .index_view
+        .clone()
+        .ok_or_else(|| FileError::msg("missing lower readonly index"))?;
+    upper_layer.put_on(lower_index, &lower_layers.layers, &lower_layers.uuids)?;
+    Ok(upper_layer)
+}
+
 pub async fn open_file_index(file: Arc<dyn VirtualFile>) -> Result<ReadOnlyIndex> {
     let file_size = file.size().await?;
     let trailer = verify_ht(&file, true, file_size).await?;

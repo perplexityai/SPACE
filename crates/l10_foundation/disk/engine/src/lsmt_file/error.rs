@@ -106,6 +106,20 @@ impl FileError {
         })
     }
 
+    /// Whether the error is the refusal of a read of a write file that `stack_files`
+    /// has replaced, also where a message stands in front of it. The read is to be made
+    /// again on the object that `stack_files` returned.
+    pub fn is_moved(&self) -> bool {
+        let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(self);
+        while let Some(error) = cause {
+            if error.is::<MovedError>() {
+                return true;
+            }
+            cause = error.source();
+        }
+        false
+    }
+
     /// The error of a call that sealed a write file and then failed with `cause`.
     pub(crate) fn sealed_not_reopened(descriptor: Option<LayerDescriptor>, cause: Self) -> Self {
         Self(Repr::Context {

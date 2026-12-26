@@ -895,6 +895,41 @@ impl LSMTFile {
         }
     }
 
+    /// Puts a write file without layers on `lower`, with what [`Self::open`] does to the
+    /// lower index that it is given. Refused where anything else holds the object or its
+    /// index; a refusal changes nothing.
+    pub(super) fn put_on(
+        &mut self,
+        lower: Arc<ReadOnlyIndex>,
+        layers: &[Arc<dyn VirtualFile>],
+        uuids: &[Uuid],
+    ) -> Result<()> {
+        let state = Arc::get_mut(&mut self.state).context("the file is already shared")?;
+        let own = state.uuids.first().copied().unwrap_or_else(Uuid::nil);
+        check_undo_mark(own)?;
+        ensure!(
+            state.file_type != LSMTFileType::SparseReadWrite
+                || state.rw_index_file.is_some()
+                || layers.is_empty(),
+            "{SPARSE_WITHOUT_INDEX}"
+        );
+        let index = Arc::get_mut(&mut state.index)
+            .context("the index is already shared")?
+            .get_mut();
+        let size = state.virtual_size.load(Ordering::Acquire) / ALIGNMENT;
+        // A write file without layers has no lower index, and its tags are 0. So the
+        // check of the lower tags is all that can refuse, and it comes before the take.
+        ComboIndex::new(MutableIndex::new(), Some(Arc::clone(&lower)), layers.len())?;
+        let upper = std::mem::replace(&mut index.upper, MutableIndex::new());
+        *index = ComboIndex::new(upper, Some(lower.shared_with_size(size)), layers.len())?;
+        state.rw_tag = layers.len();
+        state.layers = layers.to_vec();
+        state.layers.push(state.rw_data_file.clone());
+        state.uuids = uuids.to_vec();
+        state.uuids.push(own);
+        Ok(())
+    }
+
     /// The uuids of a file that no write task holds yet.
     pub(super) fn set_uuids(&mut self, uuids: Vec<Uuid>) -> Result<()> {
         let state = Arc::get_mut(&mut self.state).context("the file is already shared")?;
