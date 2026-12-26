@@ -429,8 +429,8 @@ pub(crate) async fn slot_of(
 
 /// A volume that the attachment or mount tables show in use takes no
 /// reservation, although its state word says `available` and it is past its
-/// lifetime. A volume within its lifetime takes none either when the row is
-/// committed while the reservation waits for the volume.
+/// lifetime. The same holds when the row is committed while the reservation
+/// waits for the volume.
 #[tokio::test]
 async fn reserve_volume_refuses_a_volume_with_an_open_attachment_or_mount() -> TestResult {
     let attachment = sql!(
@@ -451,11 +451,7 @@ async fn reserve_volume_refuses_a_volume_with_an_open_attachment_or_mount() -> T
     ] {
         let db = test_db().await?;
         insert(&db.pool, id(1)).await?;
-        // A lock that waits judges expiry without the row it waited for, so
-        // an expired volume would read as not found there.
-        if !waits {
-            backdate(&db.pool, id(1), HOUR).await?;
-        }
+        backdate(&db.pool, id(1), HOUR).await?;
         let mut holder = db.pool.begin().await?;
         sqlx::query(open)
             .bind(Uuid::now_v7())
