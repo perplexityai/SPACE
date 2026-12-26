@@ -6,8 +6,9 @@ use super::port_readwrite_write::pattern;
 use crate::lsmt_file::error::{FileError, FileErrorKind};
 use crate::lsmt_file::io::virtual_file::VirtualFile;
 use crate::lsmt_file::{
-    RwLayout, UnknownVersionError, create_file_rw, is_lsmt, open_file_index, open_file_ro,
-    open_files_ro, read_rw_parent_uuid, undo_unfinished_seal, validate_rw_header_pair_paths,
+    RwLayout, UnknownVersionError, create_file_rw, is_lsmt, meta_sha256, open_file_index,
+    open_file_ro, open_files_ro, read_rw_parent_uuid, undo_unfinished_seal,
+    validate_rw_header_pair_paths,
 };
 use std::error::Error;
 use std::fs;
@@ -77,6 +78,7 @@ async fn a_layer_of_another_format_version_is_not_read() {
             assert_refused(&refused(open_file_ro(file.clone()).await), block, pair);
             let stacked = open_files_ro(std::slice::from_ref(&file)).await;
             assert_refused(&refused(stacked), block, pair);
+            assert_refused(&refused(meta_sha256(&file).await), block, pair);
             // This call reads the trailer alone.
             if in_trailer != KNOWN {
                 assert_refused(&refused(open_file_index(file).await), "trailer", in_trailer);

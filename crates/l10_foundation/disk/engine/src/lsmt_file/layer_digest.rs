@@ -5,7 +5,7 @@ use std::sync::Arc;
 use sha2::{Digest, Sha256};
 use zerocopy::FromBytes;
 
-use super::helper::verify_ht;
+use super::helper::{check_version, verify_ht};
 use super::types::HEADER_SIZE;
 use crate::lsmt_file::error::{FileError, Result, ensure};
 use crate::lsmt_file::io::virtual_file::VirtualFile;
@@ -43,6 +43,7 @@ pub async fn meta_sha256(file: &Arc<dyn VirtualFile>) -> Result<String> {
         fields.verify_magic() && fields.is_header(),
         "meta_sha256: the first block is not a header"
     );
+    check_version(&fields, "header")?;
     hasher.update(header);
 
     let trailer = verify_ht(file, true, size).await?;
