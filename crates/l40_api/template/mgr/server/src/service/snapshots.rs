@@ -29,6 +29,9 @@ fn base_snapshot_start_request(
     ready_timeout: u32,
 ) -> pplx_space_sbx_mgr_client::proto::StartRequest {
     pplx_space_sbx_mgr_client::proto::StartRequest {
+        expected_volumes: Vec::new(),
+        has_volumes: None,
+        minimum_disk_slots: None,
         activation_auto_lifecycle: None,
         operation_activation_attempt_id: None,
         restore_artifact_as_new: None,
@@ -73,6 +76,8 @@ pub(super) fn base_snapshot_create_request(
         ),
     };
     pplx_space_sbx_mgr_client::proto::CreateRequest {
+        has_volumes: None,
+        minimum_disk_slots: None,
         expected_policy_ref: String::new(),
         environment,
         template,
@@ -362,6 +367,8 @@ impl TemplateManagerService {
                     }
                     let _ = pool_sbx_client
                         .stop(pplx_space_sbx_mgr_client::proto::StopRequest {
+                            activation_attempt_id: None,
+                            forced: false,
                             sandbox_id: sandbox_id.clone(),
                             template_filter: None,
                             blocking: true,
@@ -681,6 +688,8 @@ impl TemplateManagerService {
         // may have been admitted, even if its reply was lost.
         if let Err(error) = retry_capture_cleanup("Stop", || {
             stop(sbx_proto::StopRequest {
+                activation_attempt_id: None,
+                forced: false,
                 sandbox_id: sandbox_id.clone(),
                 template_filter: None,
                 blocking: true,

@@ -331,6 +331,17 @@ impl NodeManagerService {
         self.attempt_disk_gate
             .require_open(req.launch_disk_source.is_some())?;
         let launch_disk = super::launch_source::launch_disk(req)?;
+        // Not read yet: a launch that went on would not do what these ask.
+        if req.empty_disk_slots != 0 {
+            return Err(Status::unimplemented(
+                "LaunchSandbox.empty_disk_slots is not supported yet",
+            ));
+        }
+        if !req.vm_run_id.is_empty() {
+            return Err(Status::unimplemented(
+                "LaunchSandbox.vm_run_id is not supported yet",
+            ));
+        }
         let (runtime, requested_runtime) =
             parse_runtime_request(&req.runtime, req.requested_execution.as_ref())?;
         let selection_mode = parse_execution_selection_mode(req.execution_selection_mode)?;
@@ -501,6 +512,7 @@ impl NodeManagerService {
                     .await?;
             }
             return Ok(Response::new(LaunchSandboxResponse {
+                vm_run_id: String::new(),
                 pid: pid.get().get(),
                 api_socket_path: control_socket.display().to_string(),
                 resolved_execution: Some((&resolved_execution.execution).into()),
@@ -881,6 +893,7 @@ impl NodeManagerService {
         }
 
         Ok(Response::new(LaunchSandboxResponse {
+            vm_run_id: String::new(),
             pid: fc_pid,
             api_socket_path,
             resolved_execution: Some((&resolved_execution.execution).into()),

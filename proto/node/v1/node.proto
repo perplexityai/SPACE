@@ -73,6 +73,10 @@ service NodeManager {
   // The selected adapter owns isolation, boot preparation and process launch.
   // Caller must have already called Allocate (for network) and PrepareSandbox (for filesystem).
   rpc LaunchSandbox(LaunchSandboxRequest) returns (LaunchSandboxResponse);
+  // Launch a sandbox that must have volumes before it is reported running. It
+  // has a name of its own so that a node that cannot do it answers
+  // UNIMPLEMENTED and does not start the sandbox without them.
+  rpc LaunchSandboxWithVolumes(LaunchSandboxWithVolumesRequest) returns (LaunchSandboxResponse);
 
   // Prepare sandbox filesystem: create dirs, CoW clone rootfs, write config, chown to sandbox UID.
   // Called by sbx-manager before LaunchSandbox. All filesystem ops run as root.
@@ -125,11 +129,98 @@ service NodeManager {
   rpc PauseSandbox(PauseSandboxRequest) returns (PauseSandboxResponse);
   // Resume the VM (thaw vCPUs).
   rpc ResumeSandbox(ResumeSandboxRequest) returns (ResumeSandboxResponse);
+  // Read one disk slot of a running sandbox: what the slot's path shows
+  // inside the jail, and what the node manager holds in memory of the volume
+  // in the slot. Changes nothing. A slot is a drive the VM started with; its
+  // file in the jail is a placeholder until a volume's file is shown over it.
+  // A refusal names its cause in the "x-space-volume-slot-cause" metadata
+  // value.
+  rpc GetVolumeSlot(GetVolumeSlotRequest) returns (GetVolumeSlotResponse);
+  // What became of attachments of a sandbox, for one VM run. Not built yet,
+  // refused with UNIMPLEMENTED.
+  rpc SettleVolumeAttachments(SettleVolumeAttachmentsRequest) returns (SettleVolumeAttachmentsResponse);
+  // The volumes, attachments and layers that the node has files for, over the
+  // whole node. Not built yet, refused with UNIMPLEMENTED.
+  rpc ListHeldVolumeFiles(ListHeldVolumeFilesRequest) returns (ListHeldVolumeFilesResponse);
+  // Put one volume of a start into its slot and mount it. A repeat is safe. A
+  // repeat with the same attachment_id and vm_run_id but other mounts, slot or
+  // layers, or a higher token, is refused as REASON_ATTACHMENT_CONFLICT and
+  // changes nothing; a lower token is REASON_STALE_TOKEN. A repeat with an
+  // attachment_id that has ended answers OUTCOME_FAILED with the reason stored
+  // for it (such as REASON_MOUNT_FAILED) and taken_out = true. An ended
+  // attachment_id with no stored failure, ended by the end of the VM, by a
+  // release or by a newer attachment, answers OUTCOME_FAILED,
+  // REASON_ATTACHMENT_CONFLICT and taken_out = true.
+  //
+  // The node checks each mount path before the disk goes in. A path that fails
+  // the check, also one that is still a mount point in the guest, empty or not,
+  // is a named failure, and nothing is changed.
+  //
+  // Into a running sandbox, one that booted with empty slots,
+  // activation_attempt_id is that of the launch that started this VM. The caller
+  // picks the slot; SLOT_TAKEN and SLOT_OUT_OF_RANGE change nothing. On a
+  // failure before any mount of the call was in place, the node takes this one
+  // disk off inside the call and the VM stays; if it cannot show the disk off,
+  // or a mount was in place, it answers ATTACH_OUTCOME_UNKNOWN. There is
+  // no confirm and no start timer: the node finishes the call also when the
+  // caller leaves, and an attached volume stays until it is taken off or the VM
+  // ends. A retry after a failure uses a new attachment_id.
+  //
+  // While a start is not confirmed, a volume that is not in its expected_volumes
+  // is refused.
+  rpc AttachSandboxVolume(AttachSandboxVolumeRequest) returns (AttachSandboxVolumeResponse);
+  // How a delete of a used volume reaches the node that still serves it. Safe to
+  // repeat: a node that released the volume answers OUTCOME_RELEASED again on
+  // every later call, also after a restart.
+  rpc ReleaseVolume(ReleaseVolumeRequest) returns (ReleaseVolumeResponse);
+  // Report a start with volumes running, once every volume the launch expects
+  // is on for this VM run. A repeat answers the same and never takes the
+  // volumes off a second time. It needs no execution fence: vm_run_id and
+  // activation_attempt_id are enough, and a late call for another run gets
+  // OUTCOME_WRONG_START and changes nothing.
+  //
+  // The caller of a start also calls it after any failed attach of that start,
+  // whatever taken_out says.
+  // It takes everything off, or says that is not complete: call again, or the
+  // VM is ended. The failed report is sent only once everything is shown off,
+  // never while a disk may be in.
+  rpc ConfirmStartVolumes(ConfirmStartVolumesRequest) returns (ConfirmStartVolumesResponse);
+
+  // The next seven calls save the volumes of a sandbox. Each but
+  // GetSandboxHeldState needs execution_fence, as AttachSandboxVolume does.
+  // A node that does not serve
+  // one answers UNIMPLEMENTED. No answer means the result is not known, never
+  // that nothing happened. A repeat is safe.
+  //
+  // Ask what a save would find, volume by volume. It saves nothing. The caller
+  // gives it 35 seconds.
+  rpc TestSandboxSave(TestSandboxSaveRequest) returns (TestSandboxSaveResponse);
+  // Seal what each volume has written into a new layer. The caller gives it 25
+  // seconds.
+  rpc SealSandboxVolumes(SealSandboxVolumesRequest) returns (SealSandboxVolumesResponse);
+  // Flush the devices of the sandbox's volumes. The caller gives it 10
+  // seconds.
+  rpc SyncSandboxDevices(SyncSandboxDevicesRequest) returns (SyncSandboxDevicesResponse);
+  // Ask whether the rows of the volumes, or their stored content, are complete.
+  // The caller gives it 35 seconds.
+  rpc GetSandboxSaveRows(GetSandboxSaveRowsRequest) returns (GetSandboxSaveRowsResponse);
+  // Tell the node that the server recorded one volume of a save.
+  rpc RecordVolumeSaved(RecordVolumeSavedRequest) returns (RecordVolumeSavedResponse);
+  // Tell the node that the server refused one volume of a save.
+  rpc RecordVolumeSaveRefused(RecordVolumeSaveRefusedRequest)
+      returns (RecordVolumeSaveRefusedResponse);
+  // Read what the node holds of the sandbox's volumes.
+  rpc GetSandboxHeldState(GetSandboxHeldStateRequest) returns (VolumesHeld);
   // Read VM state through the node's runtime adapter without granting the
   // caller access to the runtime's control socket.
   rpc GetVmState(GetVmStateRequest) returns (GetVmStateResponse);
   rpc CaptureVmState(CaptureVmStateRequest) returns (CaptureVmStateResponse);
   rpc RestoreVmState(RestoreVmStateRequest) returns (RestoreVmStateResponse);
+  // Restore a sandbox and put its volumes back. It has a name of its own so that
+  // a node that cannot do it answers UNIMPLEMENTED and does not load the image
+  // over empty slots.
+  rpc RestoreVmStateWithVolumes(RestoreVmStateWithVolumesRequest)
+      returns (RestoreVmStateWithVolumesResponse);
 
   // Create a read-only btrfs snapshot of a sandbox's instance subvolume.
   rpc CreateBtrfsSnapshot(CreateBtrfsSnapshotRequest) returns (CreateBtrfsSnapshotResponse);
@@ -911,6 +1002,9 @@ message CloneCapabilitiesResponse {
   // caller read true, and a node node-ctl can't reach keeps its last value
   // until a disable is applied or node-manager restarts.
   bool attempt_disk_launch_enabled = 4;
+  // LaunchSandbox with expected_volumes boots them, and ConfirmStartVolumes
+  // answers for them. An older node-manager leaves this false.
+  bool checks_expected_volumes = 5;
 }
 
 message NetworkPoolStatusResponse {
@@ -1034,6 +1128,308 @@ message StopProcessResponse {
   bool success = 1;
 }
 
+// A volume that a start must have in and mounted.
+message ExpectedVolume {
+  // The bare UUID of the volume.
+  string volume_id = 1;
+  // The attachment that puts it in: 1 to 128 visible ASCII characters.
+  string attachment_id = 2;
+}
+
+message ConfirmStartVolumesRequest {
+  string sandbox_id = 1;
+  // As on LaunchSandboxRequest. Not the node execution ID.
+  string activation_attempt_id = 2;
+  string vm_run_id = 3;
+}
+
+message ConfirmStartVolumesResponse {
+  enum Outcome {
+    OUTCOME_UNSPECIFIED = 0;
+    // Every expected volume is on; the node reports the VM running.
+    OUTCOME_ALL_ON = 1;
+    // volume_ids are missing. All volumes are taken off again and the start
+    // has failed, naming them.
+    OUTCOME_MISSING = 2;
+    // The start has failed, and the takeoff is not complete or something is
+    // still in use. Call again. Never a report that all are taken off.
+    OUTCOME_TAKEOFF_INCOMPLETE = 3;
+    // vm_run_id or activation_attempt_id is not the running one.
+    OUTCOME_WRONG_START = 4;
+    // This is the running start and it was recorded with no expected volume;
+    // nothing is confirmed.
+    OUTCOME_NONE_EXPECTED = 5;
+  }
+
+  Outcome outcome = 1;
+  // The missing volumes, with OUTCOME_MISSING and OUTCOME_TAKEOFF_INCOMPLETE.
+  repeated string volume_ids = 2;
+}
+
+enum SandboxVolumeAccess {
+  SANDBOX_VOLUME_ACCESS_UNSPECIFIED = 0;
+  SANDBOX_VOLUME_ACCESS_READ = 1;
+  SANDBOX_VOLUME_ACCESS_WRITE = 2;
+}
+
+message SandboxVolumeMount {
+  // Names this mount within its attachment: a UUID in lower case with hyphens.
+  string mount_id = 1;
+  // Absolute guest path of the mount, in canonical form.
+  string path = 2;
+  // A mount flag and no write guard.
+  SandboxVolumeAccess access = 3;
+  // Canonical relative path inside the volume. Absent: the whole volume.
+  optional string subpath = 4;
+}
+
+// How the write file of an attachment begins. Not read yet: an attach that
+// names a way, or go_on_from_attachment_id, is refused with UNIMPLEMENTED.
+// The rules below are for the node that reads it, and for the store that
+// names the way. The store decides it per volume, over all its attachments,
+// ended or open: NEW only if none of them may ever have had a VM run on it;
+// GO_ON whenever one may have written since the last save; BACK_TO_SAVE only
+// after the loss of those writes is settled by name.
+enum VolumeWriteStart {
+  // No word. A node that serves the attach refuses it by name.
+  VOLUME_WRITE_START_UNSPECIFIED = 0;
+  // A new write file. Refused when layers are named. Where a write file of
+  // the volume is there already, the node goes on only for the same
+  // attachment_id, and else refuses.
+  VOLUME_WRITE_START_NEW = 1;
+  // Go on with the write file of the attachment that
+  // go_on_from_attachment_id names. Refused without that ID, and when the
+  // node's own record holds another one: a refusal never turns into
+  // VOLUME_WRITE_START_BACK_TO_SAVE. Layers must be named whenever the volume
+  // has any saved layer, the whole current list, and are empty only for a
+  // volume that was never saved; the node refuses a list that differs from its
+  // record. A node also refuses another number that
+  // it does not know here, and never reads it as VOLUME_WRITE_START_NEW. The
+  // node's own write file must be there and belong to this volume: else it
+  // answers REASON_LOST_HERE, makes no file and serves no save.
+  VOLUME_WRITE_START_GO_ON = 2;
+  // Both a settled loss of the writes after the last save and a clean start
+  // from that save, not only the loss.
+  // The named layers, which end at the save's layer, and a new write file.
+  // Refused without layers. The old write file is set aside, never deleted
+  // here: it stays until the volume's usual clean-up. The node may also refuse
+  // with REASON_UNSAVED_WRITES.
+  VOLUME_WRITE_START_BACK_TO_SAVE = 3;
+}
+
+// One volume of one start. Holds no credential.
+message AttachSandboxVolumeRequest {
+  string sandbox_id = 1;
+  // As on LaunchSandboxRequest. Not the node execution ID.
+  string activation_attempt_id = 2;
+  string vm_run_id = 3;
+  string volume_id = 4;
+  string attachment_id = 5;
+  uint64 fencing_token = 6;
+  uint32 slot = 7;
+  // Oldest first.
+  repeated VolumeLayer layers = 8;
+  uint64 size_limit_mib = 9;
+  // The volume was never saved.
+  bool first_file = 10;
+  repeated SandboxVolumeMount mounts = 11;
+  // owner_uid and owner_gid: both or neither.
+  optional uint32 owner_uid = 12;
+  optional uint32 owner_gid = 13;
+  // Guards the node against a late command. Its execution_id is the sandbox's
+  // node execution ID, never filled from activation_attempt_id. Required:
+  // without it the call is refused with INVALID_ARGUMENT, as with an empty
+  // activation_attempt_id.
+  ExecutionFence execution_fence = 14;
+  // A node that does not know this field and the next ignores them silently,
+  // so no node may serve this call without reading them.
+  VolumeWriteStart write_start = 15;
+  // With VOLUME_WRITE_START_GO_ON.
+  string go_on_from_attachment_id = 16;
+  // This is the first send ever for this attachment_id and this vm_run_id.
+  // Set true only by a caller whose client never sends the call again by
+  // itself, at any layer. It says nothing of the data: write_start alone says
+  // how the write file begins.
+  // Absent or false: not the first. Only when it is true and the node's first answer is
+  // INVALID_ARGUMENT or UNIMPLEMENTED may the caller take it that the request
+  // was refused before the node did anything. The node does not read it yet.
+  bool first_send_of_attachment = 17;
+}
+
+message AttachSandboxVolumeResponse {
+  enum Outcome {
+    OUTCOME_UNSPECIFIED = 0;
+    // Also on a repeat.
+    OUTCOME_ATTACHED = 1;
+    // A call for this attachment is really running: call again. Never the
+    // answer for a disk that could not be taken out.
+    OUTCOME_STILL_WORKING = 2;
+    // reason and taken_out say more.
+    OUTCOME_FAILED = 3;
+  }
+
+  // What the caller puts into its one failed report (ReportVolumeMounts):
+  // DEVICE_ATTACH_FAILED for a failure to prepare the device or a file
+  // (REASON_DEVICE_ATTACH_FAILED, SLOT_OUT_OF_RANGE, SLOT_TAKEN,
+  // VOLUME_ALREADY_ATTACHED, LAYER_UNAVAILABLE, FILESYSTEM_UUID_TAKEN,
+  // UNSAVED_WRITES);
+  // MOUNT_FAILED for a failed guest mount or access (REASON_MOUNT_FAILED,
+  // READ_ONLY, PATH_NOT_EMPTY, PATH_IS_MOUNT_POINT, PATH_NOT_DIRECTORY,
+  // READ_ACCESS_UNSUPPORTED, PATH_CHECK_FAILED, NO_DEFAULT_USER, OWNER_DIFFERS); and
+  // ATTACH_OUTCOME_UNKNOWN for no answer or an outcome that is not known
+  // (REASON_ATTACH_OUTCOME_UNKNOWN, and also REASON_UNSPECIFIED and a number the
+  // caller does not know). With two failed volumes it names the first
+  // in the start's volume order; the report ends all of the start's attachments.
+  //
+  // Taking the disk out after a failed mount is part of the same mount, inside
+  // the node. In every case where the disk may still be in, the answer is
+  // REASON_ATTACH_OUTCOME_UNKNOWN with taken_out = false, never another reason.
+  // A failure is answered with taken_out = true only when none of the call's
+  // mounts was ever in place. Once one was, the node undoes the mounts, leaves
+  // the disk in and answers REASON_ATTACH_OUTCOME_UNKNOWN with
+  // taken_out = false.
+  // That is not final: the caller keeps the attachment open, does not repeat for
+  // ever, and settles it by what the node says it holds (VolumesHeld) or by the
+  // end of the VM. At a start ConfirmStartVolumes takes the volumes off, and the
+  // failed report follows only once that is shown.
+  //
+  // taken_out = false with another reason is only for the five where the call
+  // did nothing: SANDBOX_NOT_RUNNING, WRONG_START, STALE_TOKEN,
+  // ATTACHMENT_CONFLICT and VOLUME_ALREADY_ATTACHED.
+  //
+  // After ATTACHMENT_CONFLICT or STALE_TOKEN the caller calls
+  // ConfirmStartVolumes, and sends the failed report (DEVICE_ATTACH_FAILED for a
+  // conflict, ATTACH_OUTCOME_UNKNOWN for a stale token) only if that shows all
+  // volumes taken off. If it answers ALL_ON the caller sends nothing: another
+  // call of this start is live.
+  //
+  // WRONG_START and SANDBOX_NOT_RUNNING send no failed report: the first means
+  // the caller is late, and for the second the end of the VM run closes the
+  // attachments. The server's OUTCOME_STALE is the backstop.
+  enum Reason {
+    REASON_UNSPECIFIED = 0;
+    REASON_DEVICE_ATTACH_FAILED = 1;
+    REASON_MOUNT_FAILED = 2;
+    // The disk may be in. Not final: see above.
+    REASON_ATTACH_OUTCOME_UNKNOWN = 3;
+    REASON_SANDBOX_NOT_RUNNING = 4;
+    REASON_SLOT_OUT_OF_RANGE = 5;
+    REASON_SLOT_TAKEN = 6;
+    // The volume is on under another attachment.
+    REASON_VOLUME_ALREADY_ATTACHED = 7;
+    REASON_READ_ONLY = 8;
+    REASON_PATH_NOT_EMPTY = 9;
+    REASON_READ_ACCESS_UNSUPPORTED = 10;
+    // vm_run_id or activation_attempt_id is not the running one.
+    REASON_WRONG_START = 11;
+    REASON_STALE_TOKEN = 12;
+    // A listed layer's file is not on this node, or is there with another
+    // identity. Final: no file is ever created for it. Reading such a layer
+    // from S3 (only when in_s3) is later work, and never means creating an
+    // empty file.
+    REASON_LAYER_UNAVAILABLE = 13;
+    // A repeat of this attachment that does not match it. Nothing changed.
+    REASON_ATTACHMENT_CONFLICT = 14;
+    // The mount path could not be checked. Nothing changed.
+    REASON_PATH_CHECK_FAILED = 15;
+    // No owner is given and the sandbox has no default user. Nothing changed.
+    REASON_NO_DEFAULT_USER = 16;
+    // The path is a mount point in the guest, empty or not. Nothing changed.
+    REASON_PATH_IS_MOUNT_POINT = 17;
+    // The path is there and is not a directory. Nothing changed.
+    REASON_PATH_NOT_DIRECTORY = 18;
+    // Another disk of the VM carries the same file system UUID. Answered with
+    // taken_out = true: no disk of this volume went into the VM. Final for
+    // this attachment.
+    REASON_FILESYSTEM_UUID_TAKEN = 19;
+    // VOLUME_WRITE_START_BACK_TO_SAVE only: the old write file on this node
+    // has writes after its last seal, or the node cannot tell. Answered with
+    // taken_out = true: no disk of this volume went into the VM. Final: the
+    // same request is not tried again. Nothing changed.
+    REASON_UNSAVED_WRITES = 20;
+    // VOLUME_WRITE_START_GO_ON only: the write file to go on with is not on
+    // this node, or is not this volume's. No file is made and no save is
+    // served. No node answers it yet.
+    REASON_LOST_HERE = 21;
+    // The owner given is not the guest's. No node answers it yet.
+    REASON_OWNER_DIFFERS = 22;
+  }
+
+  // What is wrong with a layer, with REASON_LAYER_UNAVAILABLE.
+  enum LayerFault {
+    LAYER_FAULT_UNSPECIFIED = 0;
+    // The node holds the layer under another list of layers.
+    LAYER_FAULT_OTHER_LIST = 1;
+    LAYER_FAULT_MISSING = 2;
+    LAYER_FAULT_SIZE = 3;
+    LAYER_FAULT_DIGEST = 4;
+  }
+
+  Outcome outcome = 1;
+  // With OUTCOME_FAILED.
+  Reason reason = 2;
+  // With OUTCOME_FAILED. True: nothing of this volume is left in the VM. False:
+  // the call did nothing (the five reasons above), or the disk may be in.
+  // A disk that may still be in is REASON_ATTACH_OUTCOME_UNKNOWN with false,
+  // never another reason: see the rule at Reason.
+  bool taken_out = 3;
+  // With REASON_LAYER_UNAVAILABLE.
+  LayerFault layer_fault = 4;
+  // The user and the group that own the folder of a new file, as the node used
+  // them, so that the caller can give the same ones on a later attach. Both or
+  // neither. Absent: not said. No node sends them yet.
+  optional uint32 owner_uid = 5;
+  optional uint32 owner_gid = 6;
+}
+
+message ReleaseVolumeRequest {
+  string volume_id = 1;
+  // 0: not given, and the call is refused. A token lower than one the node has
+  // seen is OUTCOME_STALE_TOKEN. After OUTCOME_RELEASED or OUTCOME_NEVER_HERE
+  // the node keeps the token, also over a restart, and refuses a later attach
+  // with an older one.
+  uint64 delete_token = 2;
+  // The boot of the machine the caller means to ask: status.nodeInfo.bootID of
+  // the Node whose UID is recorded for the asked node's row. A node releases only
+  // if this is its own kernel's boot ID. Empty or different: OUTCOME_FAILED,
+  // nothing touched, and the caller asks again.
+  string boot_id = 3;
+}
+
+message ReleaseVolumeResponse {
+  enum Outcome {
+    OUTCOME_UNSPECIFIED = 0;
+    OUTCOME_RELEASED = 1;
+    // The node never had the volume: no VM with its disk, no device and no layer
+    // file, in a folder that was actually read. Not proof of a release.
+    OUTCOME_NEVER_HERE = 2;
+    OUTCOME_REFUSED_VM_HAS_DISK = 3;
+    // Also when a record is lost or cannot be read, or the node has just
+    // started and has not looked yet. It means that nothing was done, and is
+    // never sent while the release still runs.
+    OUTCOME_FAILED = 4;
+    // The delete token is older than one the node has seen. Never try again with
+    // this token.
+    OUTCOME_STALE_TOKEN = 5;
+    // The release still runs. The volume stays held and attached for the
+    // caller. The same request again waits for that run and never starts a
+    // second one. After a restart of the node with no answer the result is not
+    // known, which is not OUTCOME_FAILED. A caller that does not know this
+    // value treats the result as not known and asks again. No node sends it
+    // yet.
+    OUTCOME_STILL_WORKING = 6;
+  }
+
+  Outcome outcome = 1;
+  // Set with OUTCOME_FAILED.
+  string reason = 2;
+  // The answering node's own registered node ID. OUTCOME_RELEASED counts only
+  // when it equals the node ID of the caller's row. An empty or another ID does
+  // not count: the caller keeps the token, and raises an alarm after the usual
+  // repeats. So does an answer of another outcome with another ID.
+  string node_id = 3;
+}
+
 message LaunchSandboxRequest {
   string sandbox_id = 1;
   uint32 uid = 2;
@@ -1057,6 +1453,29 @@ message LaunchSandboxRequest {
   // Boot from this attempt's disk clone instead of instance/. Refused with
   // rootfs_block_device_path, and for an encrypted disk.
   optional LaunchDiskSource launch_disk_source = 13;
+  // The control plane's ID of this activation attempt. One per start: the same
+  // on LaunchSandbox, each AttachSandboxVolume, ConfirmStartVolumes and
+  // ReportVolumeMounts, also on a repeat of that start; a new start gets a new
+  // one. Empty on a start with volumes is refused. It is not the node execution
+  // ID of execution_fence, and neither is ever filled from the other. It is also
+  // sent, with vm_run_id, on every launch that boots empty volume slots.
+  string activation_attempt_id = 15;
+  reserved 16;
+  reserved "expected_volumes";
+  // The random UUID, lower case with hyphens, of the VM run this start makes.
+  // The sandbox manager makes it once per start attempt and sends it with
+  // activation_attempt_id. Empty: the node makes one. With volumes, a launch
+  // that finds the VM already running adopts it only if this equals the running
+  // one, and else refuses by name.
+  string vm_run_id = 17;
+  // Empty Firecracker drives whose placeholder files this launch creates in
+  // the jail: the count the cold boot's VM config renders, or the count the
+  // restored snapshot was taken with. 0, the default and all an older sender
+  // ever sends, creates nothing. A count over the slot limit, or over 0 for
+  // another runtime, is refused.
+  uint32 empty_disk_slots = 14;
+  // First send of this vm_run_id. Absent: false.
+  bool first_send_of_vm_run_id = 18;
 }
 
 // A writable btrfs snapshot of the sandbox's own instance/, named
@@ -1073,10 +1492,30 @@ message LaunchDiskSource {
   string attempt_id = 1;
 }
 
+// A wake has one list of volumes, the one of RestoreVmStateWithVolumes: its
+// launch boots empty slots with LaunchSandbox, and the node records the expected
+// volumes of that start from the restore.
+message LaunchSandboxWithVolumesRequest {
+  // The launch itself.
+  LaunchSandboxRequest launch = 1;
+  // The volumes of this start. With any, the launch starts the VM and does not
+  // report it running. The volumes are then attached and mounted, and
+  // ConfirmStartVolumes follows. Programs that the template starts run from
+  // boot, so they can run before that. With
+  // no confirm inside the start budget the node ends the VM itself, and the
+  // disks go through the normal close. The start is named by
+  // activation_attempt_id. Empty: no volumes, and the launch is as without this
+  // field.
+  repeated ExpectedVolume expected_volumes = 2;
+}
+
 message LaunchSandboxResponse {
   uint32 pid = 1;              // Sandbox PID (observed from host)
   string api_socket_path = 2; // Adapter-owned control endpoint; callers must use node-manager for control.
   space.execution.v1.ExecutionMetadata resolved_execution = 3;
+  // The random value of this VM run. Empty while the node
+  // has none to report.
+  string vm_run_id = 4;
 }
 
 message PrepareSandboxRequest {
@@ -1181,6 +1620,90 @@ message InspectSandboxRequest {
   bool cgroup_only = 7;
 }
 
+// Facts that the node holds, never a verdict. The server decides, and it does so
+// in the same transaction that closes the attachment. Every absent or
+// unspecified value is not known, and then the attachment does not end. Not
+// known is never proof that nothing was lost.
+//
+// Attachments end one volume at a time. One may end (nothing is lost with the VM
+// off) only when all of this holds:
+// - run is RUN_KNOWN, vm_off is set and node_id is the node the caller means;
+// - the volume is listed, exactly once (missing or listed twice is not known);
+// - written_since_last_save is NO, and unanswered_save and refused_save are
+//   false;
+// - layers is present, every layer in it is sealed and synced, and the server
+//   knows every one of those layer IDs;
+// - every layer in the server's own chain of the volume is in layers as sealed
+//   and synced, or the server has it recorded as stored;
+// - no layer is named twice.
+// Else the attachment stays open and raises an alarm. A short or empty list from
+// a node that lost a file therefore ends nothing. No upload is needed for this:
+// the volume stays on its node.
+//
+// The node's files may go, and the volume may move, only when every layer is
+// stored.
+//
+// The answer is about the run in the node's record. The caller compares
+// vm_run_id with its own and treats a different or empty one as an unknown run.
+// A run the node has no record of is RUN_UNKNOWN: never answered as VM off
+// with nothing unsaved.
+message VolumesHeld {
+  enum Run {
+    RUN_UNSPECIFIED = 0;
+    RUN_KNOWN = 1;
+    // The node does not know this run.
+    RUN_UNKNOWN = 2;
+  }
+
+  // Whether the write file has anything newer than the last save.
+  enum WrittenSinceLastSave {
+    // Not known.
+    WRITTEN_SINCE_LAST_SAVE_UNSPECIFIED = 0;
+    WRITTEN_SINCE_LAST_SAVE_YES = 1;
+    WRITTEN_SINCE_LAST_SAVE_NO = 2;
+  }
+
+  message HeldLayer {
+    string layer_id = 1;
+    // Absent in the next three is not known. An unsealed layer is never synced.
+    optional bool sealed = 2;
+    optional bool synced = 3;
+    // Uploaded and checked. Only the uploader sets it.
+    optional bool stored = 4;
+  }
+
+  // The layers of a volume that are on the node, read completely.
+  message LayerList {
+    repeated HeldLayer layers = 1;
+  }
+
+  message Volume {
+    string volume_id = 1;
+    WrittenSinceLastSave written_since_last_save = 2;
+    // Absent: not read, or not read completely. Present and empty: read, and
+    // there is no layer.
+    LayerList layers = 3;
+    // A save the server has not answered exists. In a save report, that
+    // report's own save is left out. Absent is not known.
+    optional bool unanswered_save = 4;
+    // A save the server refused for good. Absent is not known.
+    optional bool refused_save = 5;
+    // Whether a flush of the write file has failed. Absent is not known.
+    // Information only: it guards nothing. No node sets it yet.
+    optional bool flush_failed = 6;
+  }
+
+  string vm_run_id = 1;
+  bool vm_off = 2;
+  // Every volume of the run. One the node cannot read is listed with its facts
+  // absent, and is never left out.
+  repeated Volume volumes = 3;
+  Run run = 4;
+  // The answering node's own registered node ID. A different one, or an empty
+  // one, is refused.
+  string node_id = 5;
+}
+
 message InspectSandboxResponse {
   string sandbox_id = 1;
   optional uint32 slot = 2;
@@ -1238,6 +1761,23 @@ message InspectSandboxResponse {
   bool slot_allocated = 50;
   optional string template = 51;
   ExecutionFence execution_fence = 60;
+
+  // What this node holds of the sandbox's volumes. Absent (an older node, a
+  // record that cannot be read, a sandbox the node does not know) is unknown.
+  // Filled only for the control plane's identity.
+  optional VolumesHeld volumes_held = 61;
+
+  // The run ID of the sandbox's VM. Absent is not known; an empty string is
+  // never sent to mean something.
+  optional string vm_run_id = 62;
+  // The number of volume slots the VM booted with. Absent is not known, and is
+  // never the same as 0.
+  optional uint32 volume_slot_count = 63;
+  // The start ID of the running VM: the activation_attempt_id of the launch that
+  // started it, as the node's slot record holds it. Absent: the running VM has
+  // no activation_attempt_id, or the node does not know, and the caller does not
+  // add a volume then.
+  optional string activation_attempt_id = 64;
 }
 
 message CaptureSandboxEndpointProofRequest {
@@ -1335,6 +1875,14 @@ message PauseSandboxRequest {
   // Balloon failures and timeouts are logged and never fail the pause.
   // Unset: pause only, with no balloon calls.
   optional uint32 balloon_hint_timeout_ms = 3;
+  // The volumes that the caller will restore when it wakes the sandbox from
+  // the memory that is kept after this pause. Empty: a sandbox that holds a
+  // volume is refused. Otherwise it is refused unless these are exactly the
+  // IDs of the volumes that it holds, each named once, and no volume call of
+  // the sandbox runs or has an unknown answer. Not built yet: a non-empty list
+  // is refused with UNIMPLEMENTED. A node manager from before this field
+  // ignores it, so a caller first reads that the node checks it.
+  repeated string volume_ids_to_restore = 4;
 }
 message PauseSandboxResponse {}
 
@@ -1343,6 +1891,71 @@ message ResumeSandboxRequest {
   ExecutionFence execution_fence = 2;
 }
 message ResumeSandboxResponse {}
+
+// st_dev, st_ino and st_size of the file that a slot's path shows inside the
+// jail.
+message VolumeSlotFile {
+  uint64 device = 1;
+  uint64 inode = 2;
+  uint64 size_bytes = 3;
+}
+
+// The attachments that a closed VM had on.
+message VolumesClosed {
+  string activation_attempt_id = 1;
+  repeated string attachment_ids = 2;
+}
+
+// An attachment whose volume a checkpoint or suspend saved, and its slot.
+message SavedVolume {
+  string attachment_id = 1;
+  uint32 slot_index = 2;
+}
+
+message GetVolumeSlotRequest {
+  string sandbox_id = 1;
+  ExecutionFence execution_fence = 2;
+  uint32 slot_index = 3;
+}
+
+// What the node manager holds in memory of the volume in a slot. It does not
+// outlive the node manager's process.
+enum VolumeSlotHeld {
+  // The node manager cannot say: the jail was not looked at or shows a file
+  // and no volume is held, or a volume is held and the guest has not been
+  // asked anything about it. Never read as mountable or as empty.
+  VOLUME_SLOT_HELD_NOT_KNOWN = 0;
+  // The slot is empty: the jail was looked at and the slot shows its
+  // placeholder, and the node manager holds no volume for it. After a restart
+  // of the node manager its memory is gone, and this rests on the look.
+  VOLUME_SLOT_HELD_NONE = 1;
+  // The last call to the guest for this volume, sent or about to be sent, is
+  // a mount.
+  VOLUME_SLOT_HELD_MOUNTABLE = 2;
+  // The last call to the guest for this volume, sent or about to be sent, is
+  // an unmount.
+  VOLUME_SLOT_HELD_LEAVING = 3;
+}
+
+message GetVolumeSlotResponse {
+  // Set only when file_read: the file the slot's path shows. Unset with
+  // file_read: the slot shows its placeholder.
+  VolumeSlotFile bound = 1;
+  // False: the jail was not looked at and "bound" says nothing. Every place
+  // the node has for a look was taken, as when looks hang, or the process
+  // held under the hypervisor's number was not the registered one.
+  bool file_read = 2;
+  VolumeSlotHeld held = 3;
+  // Set with MOUNTABLE and LEAVING.
+  string volume_id = 4;
+  // The attachment of the volume in the slot. Empty while the node has none
+  // to report.
+  string attachment_id = 5;
+  // The sandbox and the execution that the answer speaks for. The execution
+  // was the sandbox's current one after both parts were read.
+  string sandbox_id = 6;
+  string execution_id = 7;
+}
 
 // Runtime-neutral disk I/O token buckets; adapters reject unsupported limits.
 message DriveRateLimit {
@@ -1756,6 +2369,30 @@ message PrepareSnapshotRootfsResponse {
   string mapper_path = 1;
 }
 
+// One saved layer of a volume. The UUIDs are in lower case with hyphens.
+message VolumeLayer {
+  string layer_id = 1;
+  // The volume whose save made the layer. It can differ from the volume that
+  // is attached.
+  string origin_volume_id = 2;
+  // The layer this one was saved on top of. Empty for the first layer.
+  string parent_layer_id = 3;
+  uint64 size_bytes = 4;
+  // SHA-256 of the layer's content: 64 lower-case hexadecimal digits.
+  string content_sha256 = 5;
+  // The node that saved the layer (UUID).
+  string source_node_id = 6;
+  // True: this layer and all the layers below it are in S3.
+  // No layer is in S3 above one that is not.
+  bool in_s3 = 7;
+  // Where the layer lives in S3. Both are set, also before the upload, so
+  // their presence never means that the layer is stored. One exception: in
+  // VolumesSavedReport.new_layers a node leaves both empty, and a filled one is
+  // refused.
+  string s3_bucket = 8;
+  string s3_key = 9;
+}
+
 message PrepareEncryptedVolumeRequest {
   string sandbox_id = 1;
   // Logical volume name, unique per sandbox (e.g. "snapshot"). Names the
@@ -1969,6 +2606,9 @@ message CaptureVmStateRequest {
   repeated VmStateArtifact artifacts = 3;
   VmStateStorage storage = 4;
   ExecutionFence execution_fence = 5;
+  // As PauseSandboxRequest.volume_ids_to_restore, checked again here: this
+  // is the call that keeps the memory.
+  repeated string volume_ids_to_restore = 6;
 }
 message CaptureVmStateResponse {}
 message RestoreVmStateRequest {
@@ -1977,8 +2617,103 @@ message RestoreVmStateRequest {
   VmStateStorage storage = 3;
   ExecutionFence execution_fence = 4;
   DriveRateLimit rootfs_rate_limit = 5;
+  reserved 6 to 12;
 }
-message RestoreVmStateResponse {}
+message RestoreVmStateResponse {
+  reserved 1 to 3;
+}
+
+// A wake with volumes: the VM and its empty slots exist and the image is not
+// loaded. The node puts all disks in, loads the image once and then confirms.
+// Any refusal means no load.
+message RestoreVmStateWithVolumesRequest {
+  // The restore itself. Its execution_fence names the new execution.
+  RestoreVmStateRequest restore = 1;
+  // A repeat with the same operation_id gets the same answer. It is also
+  // recorded as the attach operation of each new attachment.
+  string operation_id = 2;
+  // Of the new start.
+  string activation_attempt_id = 3;
+  // Of the new VM.
+  string vm_run_id = 4;
+  // The node takes what it held from this execution only.
+  string saved_execution_id = 5;
+  string saved_vm_run_id = 6;
+  // Must match the image that is loaded.
+  string snapshot_id = 7;
+  // Every volume of the wake. At least one.
+  repeated WakeVolume volumes = 8;
+}
+
+// One volume to put back on a wake.
+message WakeVolume {
+  string volume_id = 1;
+  // The new attachment: a wake makes new attachment IDs before the load. The
+  // node matches its record by volume_id and slot and writes this ID over it.
+  string attachment_id = 2;
+  uint32 slot = 3;
+  SandboxVolumeAccess access = 4;
+  string filesystem_uuid = 5;
+  // Matched to the record by path. The mount_id here counts, whether new or the
+  // old one, and is written over the record.
+  repeated SandboxVolumeMount mounts = 6;
+  uint64 disk_size_bytes = 7;
+  optional string built_on_layer_id = 8;
+  // Oldest first.
+  repeated VolumeLayer layers = 9;
+  uint64 size_limit_mib = 10;
+  // The current token.
+  uint64 fencing_token = 11;
+}
+
+message RestoreVmStateWithVolumesResponse {
+  enum Outcome {
+    // Not known.
+    OUTCOME_UNSPECIFIED = 0;
+    OUTCOME_LOADED = 1;
+    // Nothing is left on the host, the sandbox stays asleep and nothing is
+    // closed.
+    OUTCOME_REFUSED = 2;
+    // Call again. The host is never to be read as clean.
+    OUTCOME_TAKEOFF_INCOMPLETE = 3;
+  }
+
+  // Why, when no one volume is at fault.
+  enum Reason {
+    REASON_UNSPECIFIED = 0;
+    REASON_SNAPSHOT_MISMATCH = 1;
+    // The disks were taken back out.
+    REASON_LOAD_FAILED = 2;
+    REASON_WRONG_VM = 3;
+  }
+
+  message Volume {
+    enum Outcome {
+      // Not known.
+      OUTCOME_UNSPECIFIED = 0;
+      OUTCOME_RESTORED = 1;
+      OUTCOME_NOT_ON_THIS_HOST = 2;
+      OUTCOME_STALE_TOKEN = 3;
+      OUTCOME_ATTACHMENT_ENDED = 4;
+      OUTCOME_HELD_BY_ANOTHER = 5;
+      OUTCOME_DISK_CHANGED = 6;
+      OUTCOME_SLOT_INVALID = 7;
+      OUTCOME_DEVICE_ATTACH_FAILED = 8;
+      OUTCOME_HOST_NOT_CLEAN = 9;
+      OUTCOME_OLD_OR_UNREADABLE_RECORD = 10;
+      OUTCOME_NOT_TRIED = 11;
+      OUTCOME_UNKNOWN = 12;
+    }
+
+    string volume_id = 1;
+    string attachment_id = 2;
+    Outcome outcome = 3;
+  }
+
+  Outcome outcome = 1;
+  Reason reason = 2;
+  repeated Volume volumes = 3;
+}
 
 
 // All guest channels derive endpoints from the execution-owned lease.
@@ -2009,3 +2744,463 @@ message OpenGuestChannelRequest {
   }
 }
 message OpenGuestChannelResponse { bytes data = 1; }
+
+// Whether the node took a test, seal or rows call.
+enum SandboxSaveAdmission {
+  // Not known.
+  SANDBOX_SAVE_ADMISSION_UNSPECIFIED = 0;
+  SANDBOX_SAVE_ADMISSION_ACCEPTED = 1;
+  // Another call holds the sandbox. Nothing changed.
+  SANDBOX_SAVE_ADMISSION_BUSY = 2;
+}
+
+// What a test, seal or rows call found for one volume.
+enum SandboxSaveCode {
+  // Not known. Also the answer where the node has no code of its own: another
+  // save is still owed, the same save_id came with other values, or the
+  // attachment is barred after a final refusal.
+  SANDBOX_SAVE_CODE_UNSPECIFIED = 0;
+  SANDBOX_SAVE_CODE_OK = 1;
+  SANDBOX_SAVE_CODE_LAYER_LIMIT = 2;
+  SANDBOX_SAVE_CODE_SEAL_TIMEOUT = 3;
+  SANDBOX_SAVE_CODE_UBLK_MGR_FAILED = 4;
+  SANDBOX_SAVE_CODE_HOLDING_WRITES = 5;
+  SANDBOX_SAVE_CODE_FLUSH_FAILED = 6;
+  SANDBOX_SAVE_CODE_NOT_HELD = 7;
+  SANDBOX_SAVE_CODE_VOLUME_LOST = 8;
+  SANDBOX_SAVE_CODE_NOT_FLUSHED_IN_TIME = 9;
+  SANDBOX_SAVE_CODE_NO_SUCH_CUT = 10;
+}
+
+message TestSandboxSaveRequest {
+  string sandbox_id = 1;
+  ExecutionFence execution_fence = 2;
+  bool flush = 3;
+}
+
+message SandboxVolumeMountList {
+  repeated SandboxVolumeMount mounts = 1;
+}
+
+message SandboxVolumeLayerChain {
+  // Oldest first. A layer's origin_volume_id and source_node_id are empty when
+  // the node does not have them.
+  repeated VolumeLayer layers = 1;
+}
+
+// What the node holds of one volume. The caller keeps these to restore the
+// volume when the sandbox wakes. An absent field is one the node does not hold,
+// and is never to be read as zero or empty.
+message TestedSandboxVolume {
+  string volume_id = 1;
+  string attachment_id = 2;
+  optional uint64 fencing_token = 3;
+  optional string current_layer_id = 4;
+  SandboxSaveCode code = 5;
+  string detail = 6;
+  optional uint32 slot = 7;
+  optional SandboxVolumeAccess access = 8;
+  optional string filesystem_uuid = 9;
+  optional uint64 disk_size_bytes = 10;
+  SandboxVolumeMountList mounts = 11;
+  // The whole chain of the volume.
+  SandboxVolumeLayerChain layer_chain = 12;
+  optional uint64 size_limit_mib = 13;
+}
+
+message TestSandboxSaveResponse {
+  SandboxSaveAdmission admission = 1;
+  // Absent: the node does not hold it.
+  optional string vm_run_id = 2;
+  // The number of disk slots of the VM. Absent: the node does not hold it.
+  optional uint32 slot_count = 3;
+  // Every attachment whose disk is or may be in the VM, also one whose mount
+  // failed or whose outcome is not known, each with a code other than
+  // NOT_HELD. The caller compares the list with its open attachments and
+  // refuses any difference by name.
+  repeated TestedSandboxVolume volumes = 4;
+}
+
+// Why a save is made.
+enum SandboxSaveOrigin {
+  // Not known.
+  SANDBOX_SAVE_ORIGIN_UNSPECIFIED = 0;
+  SANDBOX_SAVE_ORIGIN_CHECKPOINT = 1;
+  SANDBOX_SAVE_ORIGIN_SUSPEND = 2;
+  SANDBOX_SAVE_ORIGIN_STOP = 3;
+  SANDBOX_SAVE_ORIGIN_TIMED = 4;
+  SANDBOX_SAVE_ORIGIN_START = 5;
+}
+
+message SandboxSealAttachment {
+  string attachment_id = 1;
+  uint64 fencing_token = 2;
+  optional string built_on_layer_id = 3;
+}
+
+message SealSandboxVolumesRequest {
+  string sandbox_id = 1;
+  ExecutionFence execution_fence = 2;
+  // The caller's ID of this save, a UUID; anything else is refused by name. A
+  // repeat carries the same one.
+  string save_id = 3;
+  SandboxSaveOrigin origin = 4;
+  optional string activation_attempt_id = 5;
+  repeated SandboxSealAttachment attachments = 6;
+  // The cut the save is taken at. Neither set: none.
+  oneof point {
+    string checkpoint_id = 7;
+    string local_artifact_id = 8;
+  }
+  // True: ask what the save with this save_id did, without cutting a layer. It
+  // closes the save_id for good and may finish an unfinished cut, so it does
+  // not only read.
+  bool settle_only = 9;
+}
+
+message SandboxSealedLayer {
+  string layer_id = 1;
+  string storage_location = 2;
+  uint64 size_bytes = 3;
+  // 32 bytes.
+  bytes content_sha256 = 4;
+  string source_node_id = 5;
+}
+
+// A run of layers that was merged into one.
+message SandboxMergedRun {
+  string run_top_layer_id = 1;
+  optional string parent_layer_id = 2;
+  SandboxSealedLayer layer = 3;
+}
+
+message SealedSandboxVolume {
+  string volume_id = 1;
+  string attachment_id = 2;
+  SandboxSaveCode code = 3;
+  string detail = 4;
+  optional string built_on_layer_id = 5;
+  // Absent with OK: nothing was written. Absent otherwise: there is no new
+  // layer that the node can name.
+  SandboxSealedLayer new_layer = 6;
+  SandboxMergedRun merged = 7;
+}
+
+message SealSandboxVolumesResponse {
+  SandboxSaveAdmission admission = 1;
+  // A UUID of the node's current boot.
+  string node_boot = 2;
+  repeated SealedSandboxVolume volumes = 3;
+}
+
+message SyncSandboxDevicesRequest {
+  string sandbox_id = 1;
+  ExecutionFence execution_fence = 2;
+}
+
+message SyncSandboxDevicesResponse {
+  // Neither set: not known.
+  oneof result {
+    SandboxDevicesSynced synced = 1;
+    // What failed.
+    string failed = 2;
+  }
+}
+
+message SandboxDevicesSynced {}
+
+enum SandboxSaveRowsLevel {
+  // Refused.
+  SANDBOX_SAVE_ROWS_LEVEL_UNSPECIFIED = 0;
+  SANDBOX_SAVE_ROWS_LEVEL_ROWS = 1;
+  SANDBOX_SAVE_ROWS_LEVEL_STORED = 2;
+}
+
+message GetSandboxSaveRowsRequest {
+  string sandbox_id = 1;
+  ExecutionFence execution_fence = 2;
+  // Empty: every volume of the sandbox.
+  repeated string volume_ids = 3;
+  SandboxSaveRowsLevel level = 4;
+  // Wait, within the call's deadline, until the volumes are done.
+  bool wait = 5;
+}
+
+message SandboxSaveRows {
+  string volume_id = 1;
+  SandboxSaveCode code = 2;
+  string detail = 3;
+  // The level asked for is reached.
+  bool done = 4;
+}
+
+message GetSandboxSaveRowsResponse {
+  SandboxSaveAdmission admission = 1;
+  // A UUID of the node's current boot.
+  string node_boot = 2;
+  repeated SandboxSaveRows volumes = 3;
+}
+
+message RecordVolumeSavedRequest {
+  string sandbox_id = 1;
+  ExecutionFence execution_fence = 2;
+  string volume_id = 3;
+  // The save_id of the seal, a UUID; anything else is refused by name.
+  string save_id = 4;
+}
+
+message RecordVolumeSavedResponse {}
+
+// Why the server refused a volume of a save. A final reason means that this
+// save_id can never be recorded. After a reason that is not final, the same
+// save may still be recorded.
+enum VolumeSaveRefusedReason {
+  // Not known, also a reason that has no value here. Not final.
+  VOLUME_SAVE_REFUSED_REASON_UNSPECIFIED = 0;
+  // Final.
+  VOLUME_SAVE_REFUSED_REASON_STALE_TOKEN = 1;
+  // Final.
+  VOLUME_SAVE_REFUSED_REASON_ATTACHMENT_ENDED = 2;
+  // Final, once one resend with the same save_id was refused so too.
+  VOLUME_SAVE_REFUSED_REASON_VOLUME_SET_MISMATCH = 3;
+  // Final.
+  VOLUME_SAVE_REFUSED_REASON_SAVED_STATE_ENDED = 4;
+  // Final.
+  VOLUME_SAVE_REFUSED_REASON_SANDBOX_STOPPING = 5;
+  // Final.
+  VOLUME_SAVE_REFUSED_REASON_WRONG_BUILT_ON_LAYER = 6;
+  // Final.
+  VOLUME_SAVE_REFUSED_REASON_OTHER_CONTENT = 7;
+  // Final.
+  VOLUME_SAVE_REFUSED_REASON_OTHER_VOLUME = 8;
+  // Final.
+  VOLUME_SAVE_REFUSED_REASON_MARKED_FOR_DELETE = 9;
+  // Final.
+  VOLUME_SAVE_REFUSED_REASON_MERGED_FAULT = 10;
+  // Final.
+  VOLUME_SAVE_REFUSED_REASON_STACK_FULL = 11;
+  // Not final.
+  VOLUME_SAVE_REFUSED_REASON_PARENT_NOT_RECORDED = 12;
+  // Not final.
+  VOLUME_SAVE_REFUSED_REASON_MERGED_RUN_NOT_STORED = 13;
+  // Not final.
+  VOLUME_SAVE_REFUSED_REASON_MOUNT_RUNNING = 14;
+  // Final. The report named another VM run, or none. The layer file stays.
+  VOLUME_SAVE_REFUSED_REASON_WRONG_VM_RUN = 15;
+}
+
+message RecordVolumeSaveRefusedRequest {
+  string sandbox_id = 1;
+  ExecutionFence execution_fence = 2;
+  string volume_id = 3;
+  // The save_id of the seal that made the save, also when the refused request
+  // was a later one. A UUID; anything else is refused by name.
+  string save_id = 4;
+  VolumeSaveRefusedReason reason = 5;
+  // The node bars the attachment after every final refusal, so the caller
+  // always sends true. False is taken as true today.
+  bool bar_attachment = 6;
+}
+
+message RecordVolumeSaveRefusedResponse {}
+
+message GetSandboxHeldStateRequest {
+  string sandbox_id = 1;
+  // Optional for this call, which only reads. Present: it is checked. Absent:
+  // the node answers about the run in its record, and the caller compares
+  // vm_run_id.
+  ExecutionFence execution_fence = 2;
+  // A save whose caller wants it left out of unanswered_save. Not read yet.
+  optional string save_id = 3;
+}
+
+message AskedVolumeAttachment {
+  string attachment_id = 1;
+  // The volume it attaches. The attachment id is made from a hash and does not
+  // give it back, and what the node holds is filed by volume.
+  string volume_id = 2;
+}
+
+message SettleVolumeAttachmentsRequest {
+  string sandbox_id = 1;
+  // The open attachments that are asked about.
+  repeated AskedVolumeAttachment attachments = 2;
+  // The VM run that the question is about. An answer says nothing of another
+  // run.
+  string vm_run_id = 3;
+}
+
+// A list of layer IDs in a wrapper, so that "not known" differs from "none".
+message AttachmentLayers {
+  repeated string layer_ids = 1;
+}
+
+message SettleVolumeAttachmentsResponse {
+  enum State {
+    // No word. It ends nothing.
+    STATE_UNSPECIFIED = 0;
+    reserved 1;
+    reserved "STATE_NEVER_ATTACHED";
+    // Tried and undone, and shown to be out. Final.
+    STATE_FAILED_NOTHING_DONE = 2;
+    // The disk is in the VM.
+    STATE_IN_VM = 3;
+    // The VM is off and the disk may have been used.
+    STATE_VM_OFF_AFTER_USE = 4;
+    // The node holds nothing of the attachment. Said only from the node's own
+    // record of this very attachment, which says how it ended.
+    STATE_HOLDS_NOTHING = 5;
+    // The node does not know: the record is lost, cannot be read or was set
+    // aside, the node does not serve volumes, or files of the volume are
+    // there. Nothing is written and nothing is to be ended.
+    STATE_NOT_ON_RECORD = 6;
+    // The node has no record of this attachment, and wrote a refusal of its ID
+    // durably before it answered, so it cannot come in later. Said only by a
+    // node that can trust its own record: it serves volumes, nothing of the
+    // sandbox was ever set aside, and no file of the volume is on the machine.
+    // A caller ends a write attachment on it only if no mount of it was ever
+    // reported and records_since_unix_ms is at least 10 minutes before the
+    // attachment was made. Otherwise the caller takes it as
+    // STATE_NOT_ON_RECORD.
+    STATE_NEVER_HERE = 7;
+  }
+
+  // How an attachment of which the node holds nothing ended.
+  enum Ending {
+    ENDING_UNSPECIFIED = 0;
+    ENDING_NOTHING_LEFT = 1;
+    ENDING_SAVED = 2;
+    ENDING_NEVER_MADE = 3;
+  }
+
+  // What the node knows of the volume's own record.
+  enum VolumeRecord {
+    VOLUME_RECORD_UNSPECIFIED = 0;
+    VOLUME_RECORD_CLOSED = 1;
+    VOLUME_RECORD_UNSAVED_WRITES = 2;
+    VOLUME_RECORD_UNREADABLE = 3;
+  }
+
+  // The next three say more about an attachment. Not read yet. Absent is not
+  // known, and a caller then holds the attachment.
+  message Attachment {
+    string attachment_id = 1;
+    State state = 2;
+    // With STATE_HOLDS_NOTHING only.
+    optional Ending ending = 6;
+    // With STATE_NEVER_HERE only: when the node's record folder was first
+    // made, in milliseconds since the Unix epoch. It is written once, durably,
+    // and never changed. Absent: not known. A folder that has records and no
+    // such time gives STATE_NOT_ON_RECORD.
+    optional int64 records_since_unix_ms = 7;
+    // A set-aside record of the sandbox is behind STATE_UNSPECIFIED.
+    optional bool set_aside_record = 3;
+    // The VM of the run is proven to be gone.
+    optional bool vm_proven_gone = 4;
+    optional VolumeRecord volume_record = 5;
+    // The whole chain of the attachment's layers, base first: only layers that
+    // are sealed and synced on the node. Absent: not known, and the attachment
+    // stays open. Present and empty: the node says it has none, which matches
+    // no real chain. A chain of more than 255 layers is left absent, never cut
+    // short. No node fills it yet.
+    optional AttachmentLayers layers = 8;
+  }
+
+  repeated Attachment attachments = 1;
+  // The answering node's own registered node ID.
+  string node_id = 2;
+}
+
+message ListHeldVolumeFilesRequest {}
+
+// The volumes of which some list may be short.
+message FactsAbsent {
+  repeated string volume_ids = 1;
+}
+
+message ListHeldVolumeFilesResponse {
+  // The answering node's own registered node ID.
+  string node_id = 1;
+  // False whenever anything could be missing from volume_ids: an empty list
+  // says that nothing is held only with true.
+  bool complete = 2;
+  repeated string volume_ids = 3;
+  // An ID that is not listed is not by itself a word that the node holds
+  // nothing of that attachment. SettleVolumeAttachments gives that word.
+  repeated string attachment_ids = 4;
+  repeated string layer_ids = 5;
+  // Absent: not known, and no layer and no attachment may be taken to be
+  // absent. Present and empty: attachment_ids and layer_ids are full.
+  // Otherwise they may be short for the named volumes; a volume that is not
+  // named may be called absent.
+  FactsAbsent facts_absent = 6;
+}
+
+// No rpc carries the four messages below and SandboxVolumeCleanupEvidence.
+message AttachSandboxDiskRequest {
+  string operation_id = 1;
+  string sandbox_id = 2;
+  // The bare UUID of the volume.
+  string volume_id = 3;
+  uint32 slot = 4;
+  // Absolute guest path of the mount, in canonical form.
+  string path = 5;
+  SandboxVolumeAccess access = 6;
+  // Canonical relative path inside the volume. Absent: the whole volume.
+  optional string subpath = 7;
+  // UUID of the file system the volume holds, in lower case with hyphens.
+  string filesystem_uuid = 8;
+  // The execution of the sandbox whose VM gets the disk.
+  ExecutionFence execution_fence = 9;
+}
+
+message AttachSandboxDiskResponse {
+  enum Outcome {
+    OUTCOME_UNSPECIFIED = 0;
+    OUTCOME_ATTACHED = 1;
+    OUTCOME_DEVICE_ATTACH_FAILED = 2;
+    OUTCOME_MOUNT_FAILED = 3;
+    OUTCOME_ATTACH_OUTCOME_UNKNOWN = 4;
+    OUTCOME_LIVE_ATTACH_UNSUPPORTED = 5;
+    OUTCOME_SANDBOX_NOT_RUNNING = 6;
+    OUTCOME_SLOT_OUT_OF_RANGE = 7;
+    OUTCOME_SLOT_TAKEN = 8;
+    OUTCOME_VOLUME_ALREADY_ATTACHED = 9;
+    OUTCOME_READ_ONLY = 10;
+    OUTCOME_PATH_NOT_EMPTY = 11;
+    // READ was asked for and a slot cannot keep the guest from writing.
+    OUTCOME_READ_ACCESS_UNSUPPORTED = 12;
+  }
+  Outcome outcome = 1;
+  SandboxVolumeCleanupEvidence cleanup = 2;
+}
+
+message DetachSandboxVolumeRequest {
+  string operation_id = 1;
+  string sandbox_id = 2;
+  string volume_id = 3;
+  // The operation_id of the attach that put the volume into its slot.
+  string attach_operation_id = 4;
+}
+
+message DetachSandboxVolumeResponse {
+  enum Outcome {
+    OUTCOME_UNSPECIFIED = 0;
+    OUTCOME_DETACHED = 1;
+    OUTCOME_UNMOUNT_FAILED = 2;
+    OUTCOME_DEVICE_DETACH_FAILED = 3;
+    OUTCOME_DETACH_OUTCOME_UNKNOWN = 4;
+    OUTCOME_LIVE_ATTACH_UNSUPPORTED = 5;
+    OUTCOME_SANDBOX_NOT_RUNNING = 6;
+    OUTCOME_ATTACHMENT_NOT_FOUND = 7;
+  }
+  Outcome outcome = 1;
+  SandboxVolumeCleanupEvidence cleanup = 2;
+}
+
+// What the node can prove about the disk of the request's volume. A field
+// that is false, and a message that is absent, prove nothing.
+message SandboxVolumeCleanupEvidence {
+  bool disconnected = 1;
+  bool never_exposed_to_workload = 2;
+}

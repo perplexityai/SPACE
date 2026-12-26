@@ -103,6 +103,7 @@ const FILESYSTEM_UUID: &str = "6f0a1c52-9d3e-4b7a-8c15-2e4d9b7f0a31";
 
 fn mount_request() -> MountVolumeRequest {
     MountVolumeRequest {
+        vm_run_id: String::new(),
         slot: 2,
         path: "/data".to_string(),
         access: volumes::VolumeAccess::Write as i32,
@@ -287,6 +288,7 @@ fn mount_refusals_do_not_repeat_guest_paths() {
 #[test]
 fn unmount_request_becomes_a_checked_unmount() {
     let unmount = validate_unmount_volume(UnmountVolumeRequest {
+        vm_run_id: String::new(),
         slot: 3,
         path: "/data/cache/".to_string(),
     })
@@ -304,6 +306,7 @@ fn unmount_request_refuses_a_path_no_volume_can_be_mounted_at() {
         ("/proc", VolumeFailure::PathReserved),
     ] {
         let status = validate_unmount_volume(UnmountVolumeRequest {
+            vm_run_id: String::new(),
             slot: 3,
             path: path.to_string(),
         })

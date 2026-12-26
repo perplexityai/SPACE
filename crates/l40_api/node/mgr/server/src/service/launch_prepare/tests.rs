@@ -446,6 +446,24 @@ async fn launch_sandbox_refuses_invalid_requests_before_touching_the_jail() {
             unsupported_runtime.as_str(),
         ),
         (
+            "empty disk slots, which no launch serves yet",
+            crate::proto::LaunchSandboxRequest {
+                empty_disk_slots: 1,
+                ..valid.clone()
+            },
+            Code::Unimplemented,
+            "LaunchSandbox.empty_disk_slots is not supported yet",
+        ),
+        (
+            "a named VM run, which no launch records yet",
+            crate::proto::LaunchSandboxRequest {
+                vm_run_id: "run".into(),
+                ..valid.clone()
+            },
+            Code::Unimplemented,
+            "LaunchSandbox.vm_run_id is not supported yet",
+        ),
+        (
             "unspecified selection mode",
             crate::proto::LaunchSandboxRequest {
                 execution_selection_mode: Mode::Unspecified.into(),
@@ -1302,4 +1320,338 @@ async fn settling_a_trial_is_served_while_the_gate_is_closed() {
     })
     .await;
     assert_eq!(commit.code(), tonic::Code::Cancelled, "{commit:?}");
+}
+
+#[tokio::test]
+async fn a_launch_that_expects_volumes_is_refused_by_name() {
+    let service = crate::service::tests::service_tests::service_for_unit_tests().await;
+
+    let status = crate::proto::node_manager_server::NodeManager::launch_sandbox_with_volumes(
+        &service,
+        crate::service::tests::service_tests::root_request(
+            crate::proto::LaunchSandboxWithVolumesRequest {
+                launch: Some(crate::proto::LaunchSandboxRequest {
+                    sandbox_id: pplx_space_sandbox_model::SandboxId::new().to_string(),
+                    ..Default::default()
+                }),
+                expected_volumes: vec![crate::proto::ExpectedVolume::default()],
+            },
+        ),
+    )
+    .await
+    .unwrap_err();
+
+    assert_eq!(status.code(), tonic::Code::Unimplemented);
+    assert!(status.message().contains("expected_volumes"), "{status}");
+}
+
+#[tokio::test]
+async fn a_confirm_of_start_volumes_is_refused_until_it_is_built() {
+    use crate::proto::node_manager_server::NodeManager;
+    let service = crate::service::tests::service_tests::service_for_unit_tests().await;
+
+    let status =
+        NodeManager::confirm_start_volumes(&service, tonic::Request::new(Default::default()))
+            .await
+            .unwrap_err();
+
+    assert_eq!(status.code(), tonic::Code::Unimplemented);
+}
+
+#[tokio::test]
+async fn an_attach_of_a_sandbox_volume_is_refused_until_it_is_built() {
+    use crate::proto::node_manager_server::NodeManager;
+    let service = crate::service::tests::service_tests::service_for_unit_tests().await;
+
+    let status =
+        NodeManager::attach_sandbox_volume(&service, tonic::Request::new(Default::default()))
+            .await
+            .unwrap_err();
+
+    assert_eq!(status.code(), tonic::Code::Unimplemented);
+}
+
+#[tokio::test]
+async fn a_release_of_a_volume_is_refused_until_it_is_built() {
+    use crate::proto::node_manager_server::NodeManager;
+    let service = crate::service::tests::service_tests::service_for_unit_tests().await;
+
+    let status = NodeManager::release_volume(
+        &service,
+        crate::service::tests::service_tests::root_request(Default::default()),
+    )
+    .await
+    .unwrap_err();
+
+    assert_eq!(status.code(), tonic::Code::Unimplemented);
+}
+
+#[tokio::test]
+async fn save_calls_are_refused_as_unimplemented() {
+    use crate::proto::node_manager_server::NodeManager as _;
+
+    let service = crate::service::tests::service_tests::service_for_unit_tests().await;
+
+    let refusals = [
+        service
+            .test_sandbox_save(crate::service::tests::service_tests::root_request(
+                Default::default(),
+            ))
+            .await
+            .err(),
+        service
+            .seal_sandbox_volumes(crate::service::tests::service_tests::root_request(
+                Default::default(),
+            ))
+            .await
+            .err(),
+        service
+            .sync_sandbox_devices(crate::service::tests::service_tests::root_request(
+                Default::default(),
+            ))
+            .await
+            .err(),
+        service
+            .get_sandbox_save_rows(crate::service::tests::service_tests::root_request(
+                Default::default(),
+            ))
+            .await
+            .err(),
+        service
+            .record_volume_saved(crate::service::tests::service_tests::root_request(
+                Default::default(),
+            ))
+            .await
+            .err(),
+        service
+            .record_volume_save_refused(crate::service::tests::service_tests::root_request(
+                Default::default(),
+            ))
+            .await
+            .err(),
+        service
+            .get_sandbox_held_state(crate::service::tests::service_tests::root_request(
+                Default::default(),
+            ))
+            .await
+            .err(),
+    ];
+
+    for status in refusals {
+        assert_eq!(status.unwrap().code(), tonic::Code::Unimplemented);
+    }
+}
+
+#[tokio::test]
+async fn a_restore_with_volumes_is_refused_by_name() {
+    let service = crate::service::tests::service_tests::service_for_unit_tests().await;
+
+    let status = crate::proto::node_manager_server::NodeManager::restore_vm_state_with_volumes(
+        &service,
+        crate::service::tests::service_tests::root_request(
+            crate::proto::RestoreVmStateWithVolumesRequest {
+                volumes: vec![crate::proto::WakeVolume::default()],
+                ..Default::default()
+            },
+        ),
+    )
+    .await
+    .unwrap_err();
+
+    assert_eq!(status.code(), tonic::Code::Unimplemented);
+    assert!(status.message().contains("volumes"), "{status}");
+}
+
+#[tokio::test]
+async fn an_attach_that_names_how_its_write_file_begins_is_refused_by_name() {
+    use crate::proto::node_manager_server::NodeManager;
+    let service = crate::service::tests::service_tests::service_for_unit_tests().await;
+
+    for (write_start, go_on_from) in [(1, ""), (0, "earlier-attachment")] {
+        let status = service
+            .attach_sandbox_volume(crate::service::tests::service_tests::root_request(
+                crate::proto::AttachSandboxVolumeRequest {
+                    write_start,
+                    go_on_from_attachment_id: go_on_from.into(),
+                    ..Default::default()
+                },
+            ))
+            .await
+            .unwrap_err();
+
+        assert_eq!(status.code(), tonic::Code::Unimplemented);
+        assert!(status.message().contains("write_start"), "{status}");
+    }
+}
+
+#[tokio::test]
+async fn a_pause_that_names_volumes_to_restore_is_refused_by_name() {
+    use crate::proto::node_manager_server::NodeManager;
+    let service = crate::service::tests::service_tests::service_for_unit_tests().await;
+
+    let status = NodeManager::pause_sandbox(
+        &service,
+        crate::service::tests::service_tests::root_request(crate::proto::PauseSandboxRequest {
+            sandbox_id: "sbx".into(),
+            volume_ids_to_restore: vec!["volume".into()],
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap_err();
+
+    assert_eq!(status.code(), tonic::Code::Unimplemented);
+    assert!(
+        status.message().contains("volume_ids_to_restore"),
+        "{status}"
+    );
+}
+
+#[tokio::test]
+async fn a_capture_that_names_volumes_to_restore_is_refused_by_name() {
+    use crate::proto::node_manager_server::NodeManager;
+    let service = crate::service::tests::service_tests::service_for_unit_tests().await;
+
+    let status = NodeManager::capture_vm_state(
+        &service,
+        crate::service::tests::service_tests::root_request(crate::proto::CaptureVmStateRequest {
+            sandbox_id: "sbx".into(),
+            volume_ids_to_restore: vec!["volume".into()],
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap_err();
+
+    assert_eq!(status.code(), tonic::Code::Unimplemented);
+    assert!(
+        status.message().contains("volume_ids_to_restore"),
+        "{status}"
+    );
+}
+
+#[tokio::test]
+async fn the_new_volume_questions_check_the_peer_and_are_refused_until_built() {
+    use crate::proto::node_manager_server::NodeManager;
+    let service = crate::service::tests::service_tests::service_for_unit_tests().await;
+
+    let settle =
+        NodeManager::settle_volume_attachments(&service, tonic::Request::new(Default::default()))
+            .await
+            .unwrap_err();
+    let list =
+        NodeManager::list_held_volume_files(&service, tonic::Request::new(Default::default()))
+            .await
+            .unwrap_err();
+    assert_ne!(settle.code(), tonic::Code::Unimplemented, "{settle}");
+    assert_ne!(list.code(), tonic::Code::Unimplemented, "{list}");
+
+    let settle = NodeManager::settle_volume_attachments(
+        &service,
+        crate::service::tests::service_tests::root_request(Default::default()),
+    )
+    .await
+    .unwrap_err();
+    let list = NodeManager::list_held_volume_files(
+        &service,
+        crate::service::tests::service_tests::root_request(Default::default()),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(settle.code(), tonic::Code::Unimplemented, "{settle}");
+    assert_eq!(list.code(), tonic::Code::Unimplemented, "{list}");
+}
+
+/// node-api passes these calls on from the control plane, so node-manager sees
+/// node-api's account.
+#[tokio::test]
+async fn every_volume_call_passed_on_by_node_api_admits_it() {
+    use crate::proto::node_manager_server::NodeManager;
+    use pplx_space_host_layout::identities::users;
+    let service = crate::service::tests::service_tests::service_for_unit_tests().await;
+
+    for (user, expected) in [
+        (users::SPACE_NODEAPI, tonic::Code::Unimplemented),
+        (users::SPACE_SBXMGR, tonic::Code::Unimplemented),
+        (users::SPACE_VOLMGR, tonic::Code::PermissionDenied),
+    ] {
+        macro_rules! refused {
+            ($method:ident) => {{
+                let mut request = tonic::Request::new(Default::default());
+                request
+                    .extensions_mut()
+                    .insert(pplx_space_uds_peer_auth::PeerIdentity::new(
+                        user.uid,
+                        user.primary_group.gid,
+                        None,
+                    ));
+                let refused = NodeManager::$method(&service, request).await.err();
+                (stringify!($method), refused.map(|status| status.code()))
+            }};
+        }
+        for (call, code) in [
+            refused!(settle_volume_attachments),
+            refused!(list_held_volume_files),
+            refused!(release_volume),
+            refused!(test_sandbox_save),
+            refused!(seal_sandbox_volumes),
+            refused!(sync_sandbox_devices),
+            refused!(get_sandbox_save_rows),
+            refused!(record_volume_saved),
+            refused!(record_volume_save_refused),
+        ] {
+            assert_eq!(code, Some(expected), "{call} by {}", user.name);
+        }
+    }
+}
+
+/// Every write_start but none is refused by name, also one this build does not
+/// know. The bytes of an old caller, which hold none of the new fields, are read
+/// with their defaults and get the answer they got before the fields came.
+#[tokio::test]
+async fn an_attach_is_refused_by_name_or_as_before() {
+    use crate::proto::node_manager_server::NodeManager;
+    let service = crate::service::tests::service_tests::service_for_unit_tests().await;
+
+    for (write_start, go_on_from) in [
+        (1, ""),
+        (2, ""),
+        (2, "earlier"),
+        (3, ""),
+        (99, ""),
+        (-1, ""),
+        (0, " "),
+    ] {
+        let status = service
+            .attach_sandbox_volume(crate::service::tests::service_tests::root_request(
+                crate::proto::AttachSandboxVolumeRequest {
+                    write_start,
+                    go_on_from_attachment_id: go_on_from.into(),
+                    ..Default::default()
+                },
+            ))
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), tonic::Code::Unimplemented);
+        assert!(
+            status.message().contains("write_start"),
+            "{write_start} {go_on_from:?}: {status}"
+        );
+    }
+
+    // What the bytes of a caller without the new fields are read as; the decode
+    // itself is shown in node-api's tests.
+    let old = crate::proto::AttachSandboxVolumeRequest {
+        sandbox_id: "sbx".into(),
+        ..Default::default()
+    };
+    let status = service
+        .attach_sandbox_volume(crate::service::tests::service_tests::root_request(old))
+        .await
+        .unwrap_err();
+    assert_eq!(status.code(), tonic::Code::Unimplemented);
+    assert_eq!(
+        status.message(),
+        "attach of a sandbox volume is not served yet"
+    );
 }

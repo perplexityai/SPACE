@@ -822,6 +822,8 @@ impl SandboxManagerService {
                 match sandbox.state.unowned() {
                     Some(SandboxState::Started | SandboxState::Paused) => {
                         self.stop(auto_lifecycle_request(StopRequest {
+                            activation_attempt_id: None,
+                            forced: false,
                             sandbox_id: sandbox.id.clone(),
                             template_filter: None,
                             blocking: true,

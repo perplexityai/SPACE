@@ -226,6 +226,22 @@ impl SandboxManagerService {
         request: Request<CreateRequest>,
     ) -> Result<Response<CreateResponse>, Status> {
         let peer = self.authorize_peer(&request, "Create", ALLOW_SANDBOX_OPERATOR_OR_TMPLMGR)?;
+        // Not acted on yet, so the sandbox would be created without its volumes.
+        // Absent says nothing either way and is not refused.
+        if request.get_ref().has_volumes == Some(true) {
+            return Err(Status::unimplemented(
+                "Create.has_volumes is not supported yet",
+            ));
+        }
+        if request
+            .get_ref()
+            .minimum_disk_slots
+            .is_some_and(|slots| slots > 0)
+        {
+            return Err(Status::unimplemented(
+                "Create.minimum_disk_slots is not supported yet",
+            ));
+        }
         let mut request = request;
         let environment = super::validation::normalize_environment_input(request.get_mut())?;
         let required_environment =
@@ -747,6 +763,8 @@ impl SandboxManagerService {
                 ALLOW_SANDBOX_START_CONTEXT,
             )?;
         }
+        // Before any lookup, so that a sandbox with no row here hears it too.
+        super::start::refuse_unbuilt_start_fields(&req)?;
         // Nothing here can run a cold-boot restore yet, so a well-formed one
         // is refused before any lookup, staging or launch.
         if let Some(intent) = cold_boot_restore_intent::decode_cold_boot_restore_intent(&req)? {
@@ -830,6 +848,12 @@ impl SandboxManagerService {
         let peer = self
             .authorize_peer(&request, "Stop", ALLOW_SANDBOX_OPERATOR_OR_TMPLMGR)
             .map_err(not_admitted)?;
+        // A start the caller names is not compared yet, so nothing is stopped.
+        if request.get_ref().activation_attempt_id.is_some() {
+            return Err(not_admitted(Status::unimplemented(
+                "StopRequest.activation_attempt_id is not checked yet; nothing was stopped",
+            )));
+        }
         let _request_permit = self.cleanup_request_permit().await.map_err(not_admitted)?;
         let publish_node_state = !should_skip_node_publish(&request);
         let req = request.get_ref();
@@ -951,7 +975,11 @@ impl SandboxManagerService {
         if publish_node_state {
             mark_sandboxes_dirty(&self.db, stopped_ids.clone());
         }
-        Ok(Response::new(StopResponse { stopped_ids }))
+        Ok(Response::new(StopResponse {
+            volumes_closed: None,
+            lost_volume_ids: Vec::new(),
+            stopped_ids,
+        }))
     }
 
     pub(super) async fn delete(

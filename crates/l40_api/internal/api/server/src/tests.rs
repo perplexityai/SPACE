@@ -5824,6 +5824,7 @@ async fn begin_artifact_backup_from_node(
     service
         .begin_artifact_backup(request_from_node(
             BeginArtifactBackupRequest {
+                empty_disk_slots: None,
                 sandbox_id: sandbox_id.to_string(),
                 local_artifact_id: local_artifact_id.to_string(),
                 artifact_kind: artifact_kind as i32,
@@ -5860,6 +5861,7 @@ async fn begin_artifact_backup_with_storage_uri(
     service
         .begin_artifact_backup(request_from_node(
             BeginArtifactBackupRequest {
+                empty_disk_slots: None,
                 sandbox_id: input.sandbox_id.to_string(),
                 local_artifact_id: input.local_artifact_id.to_string(),
                 artifact_kind: input.artifact_kind as i32,
@@ -6813,6 +6815,7 @@ async fn begin_artifact_backup_rejects_missing_execution_metadata() -> TestResul
     let err = fixture
         .service
         .begin_artifact_backup(Request::new(BeginArtifactBackupRequest {
+            empty_disk_slots: None,
             sandbox_id: sandbox_id.to_string(),
             local_artifact_id: local_artifact_id.to_string(),
             artifact_kind: pplx_space_sbx_mgr_client::proto::ArtifactKind::Disk as i32,
@@ -6851,6 +6854,7 @@ async fn begin_artifact_backup_persists_capture_host_cpu() -> TestResult {
                       capture_host_cpu: Option<&str>| {
         fixture.service.begin_artifact_backup(request_from_node(
             BeginArtifactBackupRequest {
+                empty_disk_slots: None,
                 sandbox_id: sandbox_id.to_string(),
                 local_artifact_id: LocalArtifactId::new().to_string(),
                 artifact_kind: artifact_kind as i32,
@@ -9413,5 +9417,64 @@ async fn node_template_and_policy_reads_follow_placement() -> TestResult {
         "retiring sandbox host: desired templates"
     );
     assert_eq!(active.sandboxes, vec![sandbox_id.to_string()]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_save_report_that_names_where_a_new_layer_lives_is_refused_by_name() -> TestResult {
+    let Some(fixture) = cluster_fixture().await? else {
+        return Ok(());
+    };
+    for (bucket, key, code) in [
+        ("", "", tonic::Code::Unimplemented),
+        ("bucket", "", tonic::Code::InvalidArgument),
+        ("", "key", tonic::Code::InvalidArgument),
+    ] {
+        let mut report = pplx_space_node_api_client::proto::VolumesSavedReport::default();
+        report.volumes.push(Default::default());
+        report.volumes[0].new_layers.push(Default::default());
+        report.volumes[0].new_layers[0].s3_bucket = bucket.into();
+        report.volumes[0].new_layers[0].s3_key = key.into();
+
+        let status = fixture
+            .service
+            .report_volumes_saved(Request::new(report))
+            .await
+            .unwrap_err();
+
+        assert_eq!(status.code(), code, "{bucket:?} {key:?}: {status}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_backup_that_names_empty_disk_slots_is_refused_by_name() -> TestResult {
+    let Some(fixture) = cluster_fixture().await? else {
+        return Ok(());
+    };
+    let sandbox_id = seed_sandbox(&fixture.db.pool).await?;
+    let backup_attempt_id = SnapshotId::from_uuid(Uuid::now_v7());
+
+    let status = fixture
+        .service
+        .begin_artifact_backup(request_from_node(
+            BeginArtifactBackupRequest {
+                sandbox_id: sandbox_id.to_string(),
+                local_artifact_id: LocalArtifactId::new().to_string(),
+                artifact_kind: pplx_space_sbx_mgr_client::proto::ArtifactKind::Full as i32,
+                backup_attempt_id: backup_attempt_id.to_string(),
+                storage_uri: test_storage_uri(sandbox_id, backup_attempt_id),
+                artifact_origin: pplx_space_sbx_mgr_client::proto::ArtifactOrigin::Suspend as i32,
+                execution: Some(test_snapshot_execution()),
+                empty_disk_slots: Some(1),
+                ..Default::default()
+            },
+            TEST_WORKER_IP,
+        ))
+        .await
+        .unwrap_err();
+
+    assert_eq!(status.code(), tonic::Code::Unimplemented, "{status}");
+    assert!(status.message().contains("empty_disk_slots"), "{status}");
     Ok(())
 }

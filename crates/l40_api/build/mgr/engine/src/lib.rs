@@ -422,6 +422,8 @@ async fn stop_sandbox_best_effort(
 ) {
     match sbx
         .stop(StopRequest {
+            activation_attempt_id: None,
+            forced: false,
             sandbox_id: sandbox_id.to_string(),
             template_filter: None,
             blocking: true,
@@ -515,6 +517,8 @@ fn build_vm_create_request(
     network_policy: &NetworkPolicyV1,
 ) -> CreateRequest {
     let mut request = CreateRequest {
+        has_volumes: None,
+        minimum_disk_slots: None,
         expected_policy_ref: String::new(),
         environment: None,
         template: base_template_name,
@@ -562,6 +566,9 @@ fn build_vm_rootfs_size_mb(runtime_disk_size_mb: Option<u32>) -> u32 {
 
 fn build_vm_start_request(sandbox_id: String, vcpu: u32, memory_mib: u32) -> StartRequest {
     StartRequest {
+        expected_volumes: Vec::new(),
+        has_volumes: None,
+        minimum_disk_slots: None,
         activation_auto_lifecycle: None,
         operation_activation_attempt_id: None,
         restore_artifact_as_new: None,
@@ -1106,6 +1113,8 @@ impl TemplateBuilder {
         // Stop sandbox (kill VM, release network, keep filesystem for rootfs copy)
         if let Err(error) = build_phase(template_id, BuildPhase::StopSandbox, async {
             sbx.stop(StopRequest {
+                activation_attempt_id: None,
+                forced: false,
                 sandbox_id: sandbox_id.clone(),
                 template_filter: None,
                 blocking: true,

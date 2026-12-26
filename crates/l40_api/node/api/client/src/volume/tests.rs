@@ -10,6 +10,7 @@ use http_body_util::BodyExt;
 use pplx_space_bearer_token::{
     SPACE_INTERNAL_TOKEN_ENV, SPACE_NODE_API_TOKEN_PATH_ENV, SpaceBearerToken, space_bearer_token,
 };
+use pplx_space_node_mgr_client::proto::VolumeLayer;
 use prost::Message;
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::body::Body;
@@ -25,11 +26,49 @@ fn attach_request() -> AttachVolumeRequest {
         sandbox_id: "sbx-1".into(),
         volume_id: "00000000-0000-4000-8000-000000000001".into(),
         slot: 0,
-        path: "/data".into(),
-        access: VolumeAccess::Write.into(),
-        subpath: None,
-        filesystem_uuid: "11111111-2222-4333-8444-555555555555".into(),
+        filesystem_uuid: String::new(),
+        attachment_id: "55555555-0000-4000-8000-000000000001".into(),
+        fencing_token: 7,
+        activation_attempt_id: "66666666-0000-4000-8000-000000000001".into(),
+        layers: Vec::new(),
+        size_limit_mib: 1024,
+        owner_uid: None,
+        owner_gid: None,
+        first_file: true,
+        vm_run_id: "88888888-0000-4000-8000-000000000001".into(),
+        mounts: vec![AttachMount {
+            mount_id: "77777777-0000-4000-8000-000000000001".into(),
+            path: "/data".into(),
+            access: VolumeAccess::Write.into(),
+            subpath: None,
+        }],
     }
+}
+
+fn layer(number: usize) -> VolumeLayer {
+    VolumeLayer {
+        layer_id: format!("22222222-0000-4000-8000-{number:012x}"),
+        origin_volume_id: "00000000-0000-4000-8000-000000000001".into(),
+        parent_layer_id: number
+            .checked_sub(1)
+            .map(|below| layer(below).layer_id)
+            .unwrap_or_default(),
+        size_bytes: 4096,
+        content_sha256: "ab".repeat(32),
+        source_node_id: "33333333-0000-4000-8000-000000000001".into(),
+        in_s3: true,
+        s3_bucket: "bucket".into(),
+        s3_key: "key".into(),
+    }
+}
+
+fn check_with(layers: Vec<VolumeLayer>) -> Result<(), VolumeRequestError> {
+    AttachVolumeRequest {
+        first_file: layers.is_empty(),
+        layers,
+        ..attach_request()
+    }
+    .validate()
 }
 
 fn detach_request() -> DetachVolumeRequest {
@@ -38,6 +77,11 @@ fn detach_request() -> DetachVolumeRequest {
         sandbox_id: "sbx-1".into(),
         volume_id: "00000000-0000-4000-8000-000000000001".into(),
         attach_operation_id: "op-attach".into(),
+        attachment_id: "55555555-0000-4000-8000-000000000001".into(),
+        mount_ids: Vec::new(),
+        all_mounts: true,
+        activation_attempt_id: "66666666-0000-4000-8000-000000000001".into(),
+        vm_run_id: "88888888-0000-4000-8000-000000000001".into(),
     }
 }
 
@@ -48,6 +92,13 @@ fn proof(disconnected: bool, never_exposed_to_workload: bool) -> Option<VolumeCl
     })
 }
 
+// The fixture with its one mount changed.
+fn with_mount(change: impl FnOnce(&mut AttachMount)) -> AttachVolumeRequest {
+    let mut request = attach_request();
+    change(&mut request.mounts[0]);
+    request
+}
+
 #[test]
 fn an_attach_request_is_checked_field_by_field() {
     use VolumeRequestError::{InvalidPath, InvalidSubpath, Missing, NotAUuid, UnsupportedAccess};
@@ -55,14 +106,8 @@ fn an_attach_request_is_checked_field_by_field() {
     let base = attach_request();
     assert_eq!(base.validate(), Ok(()));
     let accepted = [
-        AttachVolumeRequest {
-            access: VolumeAccess::Read.into(),
-            ..base.clone()
-        },
-        AttachVolumeRequest {
-            subpath: Some("nested/dir".into()),
-            ..base.clone()
-        },
+        with_mount(|m| m.access = VolumeAccess::Read.into()),
+        with_mount(|m| m.subpath = Some("nested/dir".into())),
         // The worker, not this check, knows how many slots a sandbox has.
         AttachVolumeRequest {
             slot: u32::MAX,
@@ -84,10 +129,7 @@ fn an_attach_request_is_checked_field_by_field() {
     );
     assert_eq!(with(|r| r.sandbox_id.clear()), Err(Missing("sandbox_id")));
     assert_eq!(with(|r| r.volume_id.clear()), Err(Missing("volume_id")));
-    assert_eq!(
-        with(|r| r.filesystem_uuid.clear()),
-        Err(Missing("filesystem_uuid"))
-    );
+    assert_eq!(with(|r| r.filesystem_uuid.clear()), Ok(()));
     // One spelling only: upper case, braces, a missing hyphen, a public ID
     // and a short value are all refused.
     for not_a_uuid in [
@@ -117,21 +159,374 @@ fn an_attach_request_is_checked_field_by_field() {
             "{not_a_uuid}"
         );
     }
-    assert_eq!(with(|r| r.access = 0), Err(UnsupportedAccess(0)));
-    assert_eq!(with(|r| r.access = 99), Err(UnsupportedAccess(99)));
+    assert_eq!(with(|r| r.mounts[0].access = 0), Err(UnsupportedAccess(0)));
+    assert_eq!(
+        with(|r| r.mounts[0].access = 99),
+        Err(UnsupportedAccess(99))
+    );
     for path in ["", "data", "/", "/data/", "/data/../etc", "//data", "/a\0b"] {
-        let request = AttachVolumeRequest {
-            path: path.into(),
-            ..base.clone()
-        };
+        let request = with_mount(|m| m.path = path.into());
         assert_eq!(request.validate(), Err(InvalidPath), "{path:?}");
     }
     for subpath in ["", ".", "/abs", "a/../b", "./a", "a/"] {
-        let request = AttachVolumeRequest {
-            subpath: Some(subpath.into()),
-            ..base.clone()
-        };
+        let request = with_mount(|m| m.subpath = Some(subpath.into()));
         assert_eq!(request.validate(), Err(InvalidSubpath), "{subpath:?}");
+    }
+}
+
+#[test]
+fn an_attach_names_its_attachment_and_start_by_uuid() {
+    use VolumeRequestError::{Missing, NotAUuid};
+
+    type Id = fn(&mut AttachVolumeRequest) -> &mut String;
+    let ids: [(&'static str, Id); 3] = [
+        ("vm_run_id", |r| &mut r.vm_run_id),
+        ("attachment_id", |r| &mut r.attachment_id),
+        ("activation_attempt_id", |r| &mut r.activation_attempt_id),
+    ];
+    for (field, id) in ids {
+        for (value, refusal) in [
+            ("", Missing(field)),
+            ("55555555-0000-4000-8000-00000000000A", NotAUuid(field)),
+        ] {
+            let mut request = attach_request();
+            *id(&mut request) = value.into();
+            assert_eq!(request.validate(), Err(refusal), "{field} {value:?}");
+        }
+    }
+}
+
+#[test]
+fn an_attach_needs_a_fencing_token_that_fits_a_signed_64_bit_value() {
+    let largest = i64::MAX.unsigned_abs();
+    let refusal = Err(VolumeRequestError::InvalidFencingToken);
+    for (fencing_token, answer) in [
+        (0, refusal),
+        (1, Ok(())),
+        (largest, Ok(())),
+        (largest + 1, refusal),
+    ] {
+        let request = AttachVolumeRequest {
+            fencing_token,
+            ..attach_request()
+        };
+        assert_eq!(request.validate(), answer, "{fencing_token}");
+    }
+}
+
+#[test]
+fn an_attach_names_at_most_255_layers() {
+    assert_eq!(check_with((0..255).map(layer).collect()), Ok(()));
+    assert_eq!(
+        check_with((0..256).map(layer).collect()),
+        Err(VolumeRequestError::Layers("more than 255 layers"))
+    );
+}
+
+#[test]
+fn each_layer_of_an_attach_is_checked() {
+    use VolumeRequestError::{Layers, NotAUuid};
+
+    let with = |change: fn(&mut VolumeLayer)| {
+        let mut layers = vec![layer(0), layer(1)];
+        change(&mut layers[1]);
+        check_with(layers)
+    };
+    // An empty layer and a layer that is not in S3 are accepted.
+    assert_eq!(with(|l| l.size_bytes = 0), Ok(()));
+    assert_eq!(with(|l| l.in_s3 = false), Ok(()));
+
+    assert_eq!(
+        with(|l| l.layer_id = "layer".into()),
+        Err(NotAUuid("layer_id"))
+    );
+    assert_eq!(
+        with(|l| l.origin_volume_id = "vol_1".into()),
+        Err(NotAUuid("origin_volume_id"))
+    );
+    let chain = Err(Layers(
+        "a layer's parent is not the layer before it, or the first has one",
+    ));
+    assert_eq!(with(|l| l.parent_layer_id.clear()), chain);
+    assert_eq!(with(|l| l.parent_layer_id = layer(2).layer_id), chain);
+    let mut first_has_a_parent = vec![layer(0)];
+    first_has_a_parent[0].parent_layer_id = layer(1).layer_id;
+    assert_eq!(check_with(first_has_a_parent), chain);
+    assert_eq!(
+        with(|l| l.source_node_id = "node-1".into()),
+        Err(NotAUuid("source_node_id"))
+    );
+    let digest = Err(Layers("content_sha256 is not 64 lower-case hex digits"));
+    assert_eq!(with(|l| l.content_sha256 = "a".repeat(63)), digest);
+    assert_eq!(with(|l| l.content_sha256 = "A".repeat(64)), digest);
+    let place = Err(Layers("a layer has no bucket or key"));
+    assert_eq!(with(|l| l.s3_bucket.clear()), place);
+    assert_eq!(with(|l| l.s3_key.clear()), place);
+    // A layer that is not uploaded yet names its place too.
+    let not_uploaded = with(|l| {
+        l.in_s3 = false;
+        l.s3_key.clear();
+    });
+    assert_eq!(not_uploaded, place);
+    assert_eq!(
+        with(|l| l.layer_id = layer(0).layer_id),
+        Err(Layers("a layer is named twice"))
+    );
+}
+
+// A round trip cannot see a field that moves to another number. These bytes
+// are written by hand from the numbers of the wire.
+#[test]
+fn the_new_attach_fields_keep_their_numbers_on_the_wire() {
+    let before = AttachVolumeRequest {
+        attachment_id: String::new(),
+        fencing_token: 0,
+        activation_attempt_id: String::new(),
+        size_limit_mib: 0,
+        first_file: false,
+        mounts: Vec::new(),
+        vm_run_id: String::new(),
+        ..attach_request()
+    };
+    // Above 32 bits, so that a narrower field would cut it.
+    let above_32_bits = (1 << 32) + 7;
+    let varint = [0x87, 0x80, 0x80, 0x80, 0x10];
+    let mut layer = layer(0);
+    layer.parent_layer_id = "77777777-0000-4000-8000-000000000001".into();
+    layer.size_bytes = above_32_bits;
+    let request = AttachVolumeRequest {
+        fencing_token: above_32_bits,
+        layers: vec![layer.clone()],
+        size_limit_mib: MAX_SIZE_LIMIT_MIB,
+        owner_uid: Some(1000),
+        owner_gid: Some(0),
+        first_file: false,
+        ..attach_request()
+    };
+
+    // A field's first byte is its number times 8, plus 2 for text or a
+    // message and 0 for a varint.
+    let text = |bytes: &mut Vec<u8>, number: u8, value: &str| {
+        bytes.extend([number << 3 | 2, u8::try_from(value.len()).unwrap()]);
+        bytes.extend(value.as_bytes());
+    };
+    let mut saved = Vec::new();
+    text(&mut saved, 1, &layer.layer_id);
+    text(&mut saved, 2, &layer.origin_volume_id);
+    text(&mut saved, 3, &layer.parent_layer_id);
+    saved.push(4 << 3);
+    saved.extend(varint);
+    text(&mut saved, 5, &layer.content_sha256);
+    text(&mut saved, 6, &layer.source_node_id);
+    saved.extend([7 << 3, 1]);
+    text(&mut saved, 8, "bucket");
+    text(&mut saved, 9, "key");
+
+    let mut want = before.encode_to_vec();
+    text(&mut want, 9, &request.attachment_id);
+    want.push(10 << 3);
+    want.extend(varint);
+    text(&mut want, 11, &request.activation_attempt_id);
+    // The layer's length takes two bytes: its low 7 bits with the "more" bit,
+    // then the rest.
+    let length = saved.len();
+    assert!((128..16384).contains(&length));
+    want.extend([
+        12 << 3 | 2,
+        u8::try_from(length % 128 + 128).unwrap(),
+        u8::try_from(length / 128).unwrap(),
+    ]);
+    want.extend(saved);
+    // 524288, then 1000. A group of 0 that is given is still sent.
+    want.extend([13 << 3, 0x80, 0x80, 0x20]);
+    want.extend([14 << 3, 0xe8, 0x07]);
+    want.extend([15 << 3, 0]);
+    // Field 17, two bytes of tag, then the length of the one mount.
+    let mut mount = Vec::new();
+    text(&mut mount, 1, &request.mounts[0].mount_id);
+    text(&mut mount, 2, "/data");
+    mount.extend([3 << 3, 2]);
+    want.extend([0x8a, 0x01, u8::try_from(mount.len()).unwrap()]);
+    want.extend(mount);
+    // Field 18, two bytes of tag.
+    want.extend([0x92, 0x01, 36]);
+    want.extend(request.vm_run_id.as_bytes());
+    assert_eq!(request.encode_to_vec(), want);
+
+    // Field 16 takes two bytes: 16 times 8 does not fit in one.
+    let first_file = AttachVolumeRequest {
+        first_file: true,
+        ..Default::default()
+    };
+    assert_eq!(first_file.encode_to_vec(), [0x80, 0x01, 1]);
+
+    let mut want = DetachVolumeRequest {
+        attachment_id: String::new(),
+        all_mounts: false,
+        vm_run_id: String::new(),
+        activation_attempt_id: String::new(),
+        ..detach_request()
+    }
+    .encode_to_vec();
+    text(&mut want, 5, &detach_request().attachment_id);
+    want.extend([7 << 3, 1]);
+    text(&mut want, 8, &detach_request().vm_run_id);
+    text(&mut want, 9, &detach_request().activation_attempt_id);
+    assert_eq!(detach_request().encode_to_vec(), want);
+    let mut want = Vec::new();
+    text(&mut want, 6, "m");
+    let named = DetachVolumeRequest {
+        mount_ids: vec!["m".into()],
+        ..Default::default()
+    };
+    assert_eq!(named.encode_to_vec(), want);
+}
+
+// A volume that was never saved is said, not guessed from an empty layer list.
+#[test]
+fn an_attach_names_layers_or_says_it_is_the_first_file() {
+    use VolumeRequestError::{
+        FilesystemUuidWithFirstFile, LayersWithFirstFile, NoLayerWithoutFirstFile,
+    };
+
+    let filesystem = "11111111-2222-4333-8444-555555555555";
+    for (first_file, layers, filesystem_uuid, answer) in [
+        (true, 0, "", Ok(())),
+        (false, 0, "", Err(NoLayerWithoutFirstFile)),
+        (false, 0, filesystem, Err(NoLayerWithoutFirstFile)),
+        (true, 1, "", Err(LayersWithFirstFile)),
+        (true, 0, filesystem, Err(FilesystemUuidWithFirstFile)),
+        (false, 1, "", Ok(())),
+        (false, 1, filesystem, Ok(())),
+    ] {
+        let request = AttachVolumeRequest {
+            first_file,
+            layers: (0..layers).map(layer).collect(),
+            filesystem_uuid: filesystem_uuid.into(),
+            ..attach_request()
+        };
+        assert_eq!(request.validate(), answer, "{request:?}");
+    }
+}
+
+#[test]
+fn an_attach_names_each_of_its_mounts_once() {
+    use VolumeRequestError::{Duplicate, Missing, NoMounts};
+
+    let check = |mounts| {
+        AttachVolumeRequest {
+            mounts,
+            ..attach_request()
+        }
+        .validate()
+    };
+    let first = attach_request().mounts.remove(0);
+    let second = AttachMount {
+        mount_id: "77777777-0000-4000-8000-000000000002".into(),
+        path: "/logs".into(),
+        access: VolumeAccess::Read.into(),
+        subpath: None,
+    };
+    assert_eq!(check(vec![first.clone(), second.clone()]), Ok(()));
+    assert_eq!(check(Vec::new()), Err(NoMounts));
+    let same_id = AttachMount {
+        mount_id: first.mount_id.clone(),
+        ..second.clone()
+    };
+    assert_eq!(
+        check(vec![first.clone(), same_id]),
+        Err(Duplicate("mount_id"))
+    );
+    let same_path = AttachMount {
+        path: first.path.clone(),
+        ..second.clone()
+    };
+    assert_eq!(
+        check(vec![first.clone(), same_path]),
+        Err(Duplicate("path"))
+    );
+    let unnamed = AttachMount {
+        mount_id: String::new(),
+        ..second
+    };
+    assert_eq!(check(vec![first, unnamed]), Err(Missing("mount_id")));
+}
+
+// An empty request must never read as "take the disk out".
+#[test]
+fn a_detach_names_its_mounts_or_all_of_them() {
+    use VolumeRequestError::{Duplicate, MountSelection, NotAUuid};
+
+    let id = attach_request().mounts.remove(0).mount_id;
+    for (mount_ids, all_mounts, answer) in [
+        (vec![], true, Ok(())),
+        (vec![id.clone()], false, Ok(())),
+        (vec![], false, Err(MountSelection)),
+        (vec![id.clone()], true, Err(MountSelection)),
+        (vec![id.clone(), id], false, Err(Duplicate("mount_id"))),
+        (vec!["m".into()], false, Err(NotAUuid("mount_id"))),
+    ] {
+        let request = DetachVolumeRequest {
+            mount_ids,
+            all_mounts,
+            ..detach_request()
+        };
+        assert_eq!(request.validate(), answer, "{request:?}");
+    }
+}
+
+#[test]
+fn an_attach_gives_the_size_of_a_new_file() {
+    let refusal = Err(VolumeRequestError::InvalidSizeLimit);
+    for (size_limit_mib, answer) in [
+        (0, refusal),
+        (1, Ok(())),
+        (524_288, Ok(())),
+        (524_289, refusal),
+    ] {
+        let request = AttachVolumeRequest {
+            size_limit_mib,
+            ..attach_request()
+        };
+        assert_eq!(request.validate(), answer, "{size_limit_mib}");
+    }
+}
+
+// Full proof does not free a volume on these refusals: an ended or newer
+// attachment may have reached the disk.
+#[test]
+fn the_new_refusals_never_read_as_proof_that_the_volume_is_unused() {
+    for outcome in [
+        AttachOutcome::AttachmentEnded,
+        AttachOutcome::WrongStart,
+        AttachOutcome::StaleToken,
+        AttachOutcome::LayerMissingOrMismatch,
+        AttachOutcome::OldRecord,
+        AttachOutcome::FirstFileMismatch,
+        AttachOutcome::MountUndoFailed,
+        AttachOutcome::MountConflict,
+        AttachOutcome::AllMountsReadOnly,
+        AttachOutcome::WrongVm,
+    ] {
+        let reply = AttachVolumeResponse {
+            outcome: outcome.into(),
+            cleanup: proof(true, true),
+        };
+        assert!(!reply.safe_to_reuse(), "{outcome:?}");
+        let reason =
+            (outcome == AttachOutcome::MountUndoFailed).then_some(AttachFailureReason::MountFailed);
+        assert_eq!(reply.failure_reason(), reason, "{outcome:?}");
+    }
+    for outcome in [
+        DetachOutcome::OldRecord,
+        DetachOutcome::MountsRemoved,
+        DetachOutcome::WrongVm,
+    ] {
+        let reply = DetachVolumeResponse {
+            outcome: outcome.into(),
+            cleanup: proof(true, true),
+        };
+        assert!(!reply.disconnected(), "{outcome:?}");
     }
 }
 
@@ -159,6 +554,14 @@ fn a_detach_request_needs_its_four_ids() {
     assert_eq!(
         with(|r| r.attach_operation_id.clear()),
         Err(Missing("attach_operation_id"))
+    );
+    assert_eq!(
+        with(|r| r.attachment_id.clear()),
+        Err(Missing("attachment_id"))
+    );
+    assert_eq!(
+        with(|r| r.attachment_id = "55555555-0000-4000-8000-00000000000A".into()),
+        Err(VolumeRequestError::NotAUuid("attachment_id"))
     );
 }
 
@@ -455,10 +858,8 @@ async fn each_volume_call_is_sent_once_and_an_invalid_one_is_not_sent() {
     assert_eq!(received.lock().unwrap().len(), 2);
 
     // A request that fails its check never reaches the worker.
-    let invalid = AttachVolumeRequest {
-        path: "data".into(),
-        ..attach_request()
-    };
+    let mut invalid = attach_request();
+    invalid.mounts[0].path = "data".into();
     assert_eq!(
         client.attach_volume_once(invalid, AMPLE_TIME).await,
         Err(VolumeRequestError::InvalidPath)
@@ -674,10 +1075,8 @@ async fn a_volume_call_with_a_zero_time_limit_is_not_sent() {
 
     // A request that fails its check gives that error first, with any time.
     for time_left in [AMPLE_TIME, Duration::ZERO] {
-        let invalid = AttachVolumeRequest {
-            path: "data".into(),
-            ..attach_request()
-        };
+        let mut invalid = attach_request();
+        invalid.mounts[0].path = "data".into();
         assert_eq!(
             client.attach_volume_once(invalid, time_left).await,
             Err(VolumeRequestError::InvalidPath)
@@ -1184,4 +1583,80 @@ fn stalled_token_reads_hold_no_more_than_their_cap_of_threads() {
         assert_eq!(received.lock().unwrap().len(), 1);
     });
     runtime.shutdown_timeout(SLACK);
+}
+
+#[test]
+fn a_detach_names_its_vm_by_uuid() {
+    let mut request = detach_request();
+    request.vm_run_id.clear();
+    assert_eq!(
+        request.validate(),
+        Err(VolumeRequestError::Missing("vm_run_id"))
+    );
+}
+
+#[test]
+fn the_nil_uuid_names_nothing() {
+    let mut request = attach_request();
+    request.vm_run_id = "00000000-0000-0000-0000-000000000000".into();
+    assert_eq!(
+        request.validate(),
+        Err(VolumeRequestError::NotAUuid("vm_run_id"))
+    );
+}
+
+#[test]
+fn a_volume_call_names_at_most_32_mounts() {
+    let id = |number: usize| format!("77777777-0000-4000-8000-{number:012x}");
+    for (count, accepted) in [(32, true), (33, false)] {
+        let mut attach = attach_request();
+        attach.mounts = (0..count)
+            .map(|number| AttachMount {
+                mount_id: id(number),
+                path: format!("/data/{number}"),
+                ..attach_request().mounts.remove(0)
+            })
+            .collect();
+        let detach = DetachVolumeRequest {
+            all_mounts: false,
+            mount_ids: (0..count).map(id).collect(),
+            ..detach_request()
+        };
+        assert_eq!(attach.validate().is_ok(), accepted, "attach {count}");
+        assert_eq!(detach.validate().is_ok(), accepted, "detach {count}");
+    }
+}
+
+#[test]
+fn an_attach_has_no_layer_in_s3_above_one_that_is_not() {
+    let mut layers = vec![layer(0), layer(1)];
+    layers[0].in_s3 = false;
+    assert_eq!(
+        check_with(layers),
+        Err(VolumeRequestError::Layers(
+            "a layer is in S3 above one that is not"
+        ))
+    );
+}
+
+#[test]
+fn a_detach_names_its_start_by_uuid() {
+    let mut request = detach_request();
+    request.activation_attempt_id.clear();
+    assert_eq!(
+        request.validate(),
+        Err(VolumeRequestError::Missing("activation_attempt_id"))
+    );
+}
+
+#[test]
+fn a_sandbox_state_written_before_the_volume_fields_reads_as_none_and_empty() {
+    // Field 1, sandbox_id = "a", and nothing else.
+    let old: &[u8] = &[0x0a, 0x01, b'a'];
+
+    let state = <crate::proto::PublishedSandboxState as prost::Message>::decode(old).unwrap();
+
+    assert_eq!(state.sandbox_id, "a");
+    assert_eq!(state.volumes_closed, None);
+    assert!(state.lost_volume_ids.is_empty());
 }

@@ -1,5 +1,16 @@
 use super::*;
-use crate::proto::{CloneCapabilitiesRequest, CloneCapabilitiesResponse};
+use crate::proto::{
+    AttachSandboxVolumeRequest, AttachSandboxVolumeResponse, CloneCapabilitiesRequest,
+    CloneCapabilitiesResponse, ConfirmStartVolumesRequest, ConfirmStartVolumesResponse,
+    GetSandboxHeldStateRequest, GetSandboxSaveRowsRequest, GetSandboxSaveRowsResponse,
+    GetVolumeSlotRequest, GetVolumeSlotResponse, LaunchSandboxWithVolumesRequest,
+    ListHeldVolumeFilesRequest, ListHeldVolumeFilesResponse, RecordVolumeSaveRefusedRequest,
+    RecordVolumeSaveRefusedResponse, RecordVolumeSavedRequest, RecordVolumeSavedResponse,
+    ReleaseVolumeRequest, ReleaseVolumeResponse, RestoreVmStateWithVolumesRequest,
+    RestoreVmStateWithVolumesResponse, SealSandboxVolumesRequest, SealSandboxVolumesResponse,
+    SettleVolumeAttachmentsRequest, SettleVolumeAttachmentsResponse, SyncSandboxDevicesRequest,
+    SyncSandboxDevicesResponse, TestSandboxSaveRequest, TestSandboxSaveResponse, VolumesHeld,
+};
 use pplx_space_node_runtime_core::launch_admission::runtime_operation_status;
 use tracing::Instrument as _;
 
@@ -82,6 +93,7 @@ impl NodeManager for NodeManagerService {
             staged_checkpoint_disk: true,
             attempt_disk_launch: true,
             attempt_disk_launch_enabled: self.upgrade_on_restore_enabled(),
+            checks_expected_volumes: false,
         }))
     }
 
@@ -194,6 +206,16 @@ impl NodeManager for NodeManagerService {
         NodeManagerService::stop_process(self, request).await
     }
 
+    async fn launch_sandbox_with_volumes(
+        &self,
+        request: Request<LaunchSandboxWithVolumesRequest>,
+    ) -> Result<Response<LaunchSandboxResponse>, Status> {
+        self.authorize_peer(&request, "LaunchSandbox", ALLOW_NODE_ADMIN_OR_SBXMGR)?;
+        Err(Status::unimplemented(
+            "LaunchSandboxWithVolumes.expected_volumes is not supported yet",
+        ))
+    }
+
     async fn launch_sandbox(
         &self,
         request: Request<LaunchSandboxRequest>,
@@ -303,6 +325,176 @@ impl NodeManager for NodeManagerService {
         NodeManagerService::resume_sandbox(self, request).await
     }
 
+    async fn attach_sandbox_volume(
+        &self,
+        request: Request<AttachSandboxVolumeRequest>,
+    ) -> Result<Response<AttachSandboxVolumeResponse>, Status> {
+        // Nothing reads them: serving the attach without them would begin
+        // the write file in a way that the caller did not ask for.
+        let request = request.get_ref();
+        if request.write_start != 0 || !request.go_on_from_attachment_id.is_empty() {
+            return Err(Status::unimplemented(
+                "AttachSandboxVolume.write_start is not read yet",
+            ));
+        }
+        Err(Status::unimplemented(
+            "attach of a sandbox volume is not served yet",
+        ))
+    }
+
+    async fn settle_volume_attachments(
+        &self,
+        request: Request<SettleVolumeAttachmentsRequest>,
+    ) -> Result<Response<SettleVolumeAttachmentsResponse>, Status> {
+        self.authorize_peer(
+            &request,
+            "SettleVolumeAttachments",
+            ALLOW_NODE_ADMIN_OR_SBXMGR_OR_NODEAPI,
+        )?;
+        Err(Status::unimplemented(
+            "settling of volume attachments is not served yet",
+        ))
+    }
+
+    async fn list_held_volume_files(
+        &self,
+        request: Request<ListHeldVolumeFilesRequest>,
+    ) -> Result<Response<ListHeldVolumeFilesResponse>, Status> {
+        self.authorize_peer(
+            &request,
+            "ListHeldVolumeFiles",
+            ALLOW_NODE_ADMIN_OR_SBXMGR_OR_NODEAPI,
+        )?;
+        Err(Status::unimplemented(
+            "the list of held volume files is not served yet",
+        ))
+    }
+
+    async fn release_volume(
+        &self,
+        request: Request<ReleaseVolumeRequest>,
+    ) -> Result<Response<ReleaseVolumeResponse>, Status> {
+        self.authorize_peer(
+            &request,
+            "ReleaseVolume",
+            ALLOW_NODE_ADMIN_OR_SBXMGR_OR_NODEAPI,
+        )?;
+        Err(Status::unimplemented(
+            "release of a volume is not served yet",
+        ))
+    }
+
+    async fn confirm_start_volumes(
+        &self,
+        _request: Request<ConfirmStartVolumesRequest>,
+    ) -> Result<Response<ConfirmStartVolumesResponse>, Status> {
+        Err(Status::unimplemented(
+            "confirm of start volumes is not served yet",
+        ))
+    }
+
+    async fn test_sandbox_save(
+        &self,
+        request: Request<TestSandboxSaveRequest>,
+    ) -> Result<Response<TestSandboxSaveResponse>, Status> {
+        self.authorize_peer(
+            &request,
+            "TestSandboxSave",
+            ALLOW_NODE_ADMIN_OR_SBXMGR_OR_NODEAPI,
+        )?;
+        Err(Status::unimplemented(
+            "test of a sandbox save is not served yet",
+        ))
+    }
+
+    async fn seal_sandbox_volumes(
+        &self,
+        request: Request<SealSandboxVolumesRequest>,
+    ) -> Result<Response<SealSandboxVolumesResponse>, Status> {
+        self.authorize_peer(
+            &request,
+            "SealSandboxVolumes",
+            ALLOW_NODE_ADMIN_OR_SBXMGR_OR_NODEAPI,
+        )?;
+        Err(Status::unimplemented(
+            "seal of sandbox volumes is not served yet",
+        ))
+    }
+
+    async fn sync_sandbox_devices(
+        &self,
+        request: Request<SyncSandboxDevicesRequest>,
+    ) -> Result<Response<SyncSandboxDevicesResponse>, Status> {
+        self.authorize_peer(
+            &request,
+            "SyncSandboxDevices",
+            ALLOW_NODE_ADMIN_OR_SBXMGR_OR_NODEAPI,
+        )?;
+        Err(Status::unimplemented(
+            "sync of sandbox devices is not served yet",
+        ))
+    }
+
+    async fn get_sandbox_save_rows(
+        &self,
+        request: Request<GetSandboxSaveRowsRequest>,
+    ) -> Result<Response<GetSandboxSaveRowsResponse>, Status> {
+        self.authorize_peer(
+            &request,
+            "GetSandboxSaveRows",
+            ALLOW_NODE_ADMIN_OR_SBXMGR_OR_NODEAPI,
+        )?;
+        Err(Status::unimplemented(
+            "read of sandbox save rows is not served yet",
+        ))
+    }
+
+    async fn record_volume_saved(
+        &self,
+        request: Request<RecordVolumeSavedRequest>,
+    ) -> Result<Response<RecordVolumeSavedResponse>, Status> {
+        self.authorize_peer(
+            &request,
+            "RecordVolumeSaved",
+            ALLOW_NODE_ADMIN_OR_SBXMGR_OR_NODEAPI,
+        )?;
+        Err(Status::unimplemented(
+            "record of a saved volume is not served yet",
+        ))
+    }
+
+    async fn record_volume_save_refused(
+        &self,
+        request: Request<RecordVolumeSaveRefusedRequest>,
+    ) -> Result<Response<RecordVolumeSaveRefusedResponse>, Status> {
+        self.authorize_peer(
+            &request,
+            "RecordVolumeSaveRefused",
+            ALLOW_NODE_ADMIN_OR_SBXMGR_OR_NODEAPI,
+        )?;
+        Err(Status::unimplemented(
+            "record of a refused volume save is not served yet",
+        ))
+    }
+
+    async fn get_sandbox_held_state(
+        &self,
+        _request: Request<GetSandboxHeldStateRequest>,
+    ) -> Result<Response<VolumesHeld>, Status> {
+        Err(Status::unimplemented(
+            "read of sandbox held state is not served yet",
+        ))
+    }
+
+    async fn get_volume_slot(
+        &self,
+        _request: Request<GetVolumeSlotRequest>,
+    ) -> Result<Response<GetVolumeSlotResponse>, Status> {
+        Err(Status::unimplemented(
+            "read of a volume slot is not served yet",
+        ))
+    }
+
     async fn get_vm_state(
         &self,
         request: Request<crate::proto::GetVmStateRequest>,
@@ -319,6 +511,13 @@ impl NodeManager for NodeManagerService {
         let sandbox_id = request.get_ref().sandbox_id.clone();
         observe_rpc("CaptureVmState", sandbox_id, async {
             self.authorize_peer(&request, "CaptureVmState", ALLOW_NODE_ADMIN_OR_SBXMGR)?;
+            // Not built yet, refused: a caller must not take a capture with
+            // this list as checked.
+            if !request.get_ref().volume_ids_to_restore.is_empty() {
+                return Err(Status::unimplemented(
+                    "CaptureVmState.volume_ids_to_restore is not checked yet",
+                ));
+            }
             let (metadata, extensions, input) = request.into_parts();
             let input = crate::snapshot_request::StateCapture::try_from(input)?;
             NodeManagerService::capture_runtime_state(
@@ -330,6 +529,16 @@ impl NodeManager for NodeManagerService {
             Ok(Response::new(crate::proto::CaptureVmStateResponse {}))
         })
         .await
+    }
+
+    async fn restore_vm_state_with_volumes(
+        &self,
+        request: Request<RestoreVmStateWithVolumesRequest>,
+    ) -> Result<Response<RestoreVmStateWithVolumesResponse>, Status> {
+        self.authorize_peer(&request, "RestoreVmState", ALLOW_NODE_ADMIN_OR_SBXMGR)?;
+        Err(Status::unimplemented(
+            "restore of a sandbox's volumes is not served yet",
+        ))
     }
 
     async fn restore_vm_state(

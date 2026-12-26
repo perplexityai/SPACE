@@ -33,6 +33,7 @@ impl SandboxManager for SandboxManagerService {
         Ok(Response::new(
             crate::proto::GetExecutionCapabilitiesResponse {
                 environment_selection: true,
+                starts_with_volumes: false,
             },
         ))
     }
@@ -71,6 +72,16 @@ impl SandboxManager for SandboxManagerService {
     ) -> Result<Response<StartResponse>, Status> {
         record_entry_sandbox_id(&request.get_ref().sandbox_id);
         SandboxManagerService::start(self, request).await
+    }
+
+    async fn attach_sandbox_volume(
+        &self,
+        request: Request<crate::proto::AttachSandboxVolumeRequest>,
+    ) -> Result<Response<crate::proto::AttachSandboxVolumeResponse>, Status> {
+        self.authorize_peer(&request, "AttachSandboxVolume", ALLOW_SANDBOX_OPERATOR)?;
+        Err(Status::unimplemented(
+            "attach of a volume to a running sandbox is not served yet",
+        ))
     }
 
     async fn stop(&self, request: Request<StopRequest>) -> Result<Response<StopResponse>, Status> {

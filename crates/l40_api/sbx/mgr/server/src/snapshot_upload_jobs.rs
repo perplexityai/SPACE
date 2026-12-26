@@ -1574,6 +1574,7 @@ fn begin_artifact_backup_request(
     request: &BeginArtifactBackup<'_>,
 ) -> pplx_space_node_api_client::proto::BeginArtifactBackupRequest {
     pplx_space_node_api_client::proto::BeginArtifactBackupRequest {
+        empty_disk_slots: None,
         sandbox_id: request.sandbox_id.to_string(),
         local_artifact_id: request.local_artifact_id.to_string(),
         artifact_kind: match request.artifact_kind {

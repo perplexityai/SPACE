@@ -1276,7 +1276,7 @@ impl SandboxManagerService {
             let mut netgtw_client = node_client.clone();
             let launch_jailer = async {
                 let result = jailer_client
-                    .launch_sandbox(LaunchSandboxRequest {
+                    .launch_sandbox(LaunchSandboxRequest { first_send_of_vm_run_id: false, activation_attempt_id: String::new(), empty_disk_slots: 0, vm_run_id: String::new(),
                         execution_fence: Some(execution_fence.into()),
                         sandbox_id: id.clone(),
                         uid: sbx_uid,

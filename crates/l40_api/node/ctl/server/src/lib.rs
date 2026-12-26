@@ -2041,6 +2041,7 @@ impl NodeCtlWorker {
             Err(error) => {
                 tracing::warn!(%error, "failed to read reconciliation status for node state publish");
                 return NodeCtlStatus {
+                    checks_expected_volumes: None,
                     reachable: false,
                     error: Some(format!("read reconciliation status failed: {error}")),
                     reconciliations: Vec::new(),
@@ -2054,6 +2055,7 @@ impl NodeCtlWorker {
             Err(error) => {
                 tracing::warn!(%error, "failed to read sync overrides for node state publish");
                 return NodeCtlStatus {
+                    checks_expected_volumes: None,
                     reachable: false,
                     error: Some(format!("read sync overrides failed: {error}")),
                     reconciliations: Vec::new(),
@@ -2063,6 +2065,7 @@ impl NodeCtlWorker {
             }
         };
         NodeCtlStatus {
+            checks_expected_volumes: None,
             reachable: true,
             error: None,
             reconciliations,

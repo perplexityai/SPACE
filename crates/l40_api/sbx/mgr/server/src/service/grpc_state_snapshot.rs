@@ -1993,6 +1993,7 @@ impl SandboxManagerService {
             node_client
                 .capture_vm_state(crate::service::snapshot_capture::bind(
                     CaptureVmStateRequest {
+                        volume_ids_to_restore: Vec::new(),
                         execution_fence: sandbox.node_execution_fence(),
                         sandbox_id: sandbox.id.clone(),
                         artifacts: crate::service::snapshot_capture::artifacts(),
