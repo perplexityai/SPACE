@@ -1123,6 +1123,7 @@ impl SandboxManagerService {
         crate::snapshot_scheduler::empty_disk_slots_of_sandbox(
             crate::snapshot_scheduler::recorded_empty_disk_slots(&path),
             launched,
+            &self.config,
             sandbox,
             self.cache_root(),
             crate::snapshot_scheduler::SlotCountUse::OtherCapture,

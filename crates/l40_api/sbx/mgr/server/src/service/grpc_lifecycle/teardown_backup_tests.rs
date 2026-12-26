@@ -3900,11 +3900,12 @@ async fn a_suspend_with_a_lost_record_looks_at_the_jail(
 /// slots it was launched with, on a node that gives none now too: a suspend
 /// records that count. A VM without slots is suspended as before.
 #[rstest::rstest]
-#[case::a_vm_with_two_slots(2)]
-#[case::a_vm_without_slots(0)]
+#[case::a_vm_with_two_slots(Some(2))]
+#[case::a_vm_without_slots(Some(0))]
+#[case::a_vm_with_no_recorded_count(None)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_suspend_with_a_lost_record_and_an_unseen_jail_records_the_launched_count(
-    #[case] launched: u8,
+    #[case] recorded: Option<u8>,
 ) {
     use super::retired_teardown_tests::{drain, with_cluster_api};
     use pplx_space_execution_spec::EmptyDiskSlots;
@@ -3925,9 +3926,14 @@ async fn a_suspend_with_a_lost_record_and_an_unseen_jail_records_the_launched_co
             due_capture_service_on(fake, scratch.path(), &volume, SandboxState::Paused);
         assert!(service.config.empty_disk_slots.is_zero());
         let id = sandbox.to_string();
-        let launched = EmptyDiskSlots::new(launched).unwrap();
-        crate::db::set_launched_empty_disk_slots(&service.db_conn().unwrap(), &id, launched)
-            .unwrap();
+        let launched = EmptyDiskSlots::new(recorded.unwrap_or(0)).unwrap();
+        match recorded {
+            Some(_) => {
+                crate::db::set_launched_empty_disk_slots(&service.db_conn().unwrap(), &id, launched)
+            }
+            None => crate::db::forget_launched_empty_disk_slots(&service.db_conn().unwrap(), &id),
+        }
+        .unwrap();
         let sandbox_dir = service.cache_root().join(&id);
         std::fs::create_dir_all(&sandbox_dir).unwrap();
         // A file where the jails' directory belongs fails every look.

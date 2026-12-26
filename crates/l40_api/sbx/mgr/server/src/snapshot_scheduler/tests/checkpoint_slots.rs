@@ -349,8 +349,9 @@ async fn a_lost_record_does_not_stop_a_checkpoint_of_a_jail_without_slots(#[case
 }
 
 /// A jail that is there and fails the look may hold slot files, so a lost
-/// record with no launched count refuses the checkpoint. A file where
-/// the jails' directory belongs fails the look for every user, root too.
+/// record with no launched count refuses the checkpoint where the node's
+/// setting is above 0. A file where the jails' directory belongs fails the look
+/// for every user, root too.
 #[tokio::test]
 async fn a_lost_record_and_a_failed_look_at_the_jail_refuse_the_checkpoint() {
     for state in [SandboxState::Paused, SandboxState::Started] {
@@ -358,6 +359,7 @@ async fn a_lost_record_and_a_failed_look_at_the_jail_refuse_the_checkpoint() {
             let outcome = checkpoint(Case {
                 state,
                 launched: None,
+                setting: 2,
                 jails_unreadable: true,
                 ..Case::paused(record)
             })
@@ -518,24 +520,35 @@ async fn a_vm_launched_without_slots_checkpoints_whatever_is_lost() {
     }
 }
 
-/// With no record, no launched count and no jail, a node whose setting is 0
-/// does not make the count zero.
+/// With no record, no launched count and no jail to list, the count is zero
+/// where the node's setting is 0 and not known where it is above. A rebuilt row
+/// of a restored VM with slots is such a sandbox.
 #[tokio::test]
-async fn a_count_nothing_gives_is_not_taken_from_the_nodes_setting() {
-    for state in [SandboxState::Paused, SandboxState::Started] {
-        let outcome = checkpoint(Case {
-            state,
-            launched: None,
-            scheduled: true,
-            ..Case::paused(Record::Absent)
-        })
-        .await;
+async fn a_count_nothing_gives_is_zero_only_where_the_nodes_setting_is_zero() {
+    for jails_unreadable in [false, true] {
+        for setting in [0, 2] {
+            let outcome = checkpoint(Case {
+                setting,
+                jails_unreadable,
+                launched: None,
+                scheduled: true,
+                ..Case::paused(Record::Absent)
+            })
+            .await;
 
-        let error = outcome.result.unwrap_err();
-        assert!(error.contains("no launch recorded the count"), "{error}");
-        assert_eq!(outcome.calls, Vec::<String>::new(), "{state:?}");
-        assert_eq!(outcome.state, SandboxStatus::Unowned(state));
-        assert_eq!(outcome.artifacts, 0, "{state:?}");
+            if setting == 0 {
+                assert_eq!(
+                    outcome.result,
+                    Ok(CheckpointCompletion::Complete),
+                    "unreadable {jails_unreadable}"
+                );
+            } else {
+                let error = outcome.result.unwrap_err();
+                assert!(error.contains("no launch recorded the count"), "{error}");
+                assert_eq!(outcome.calls, Vec::<String>::new());
+                assert_eq!(outcome.artifacts, 0);
+            }
+        }
     }
 }
 

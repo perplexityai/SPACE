@@ -636,11 +636,14 @@ database before each launch. Where that count is 0 or not recorded, they look
 for slot files in the VM's jail. Where the jail holds one, they are refused and
 no snapshot is saved. Where it holds none, they go on with a count of 0. Where
 there is no jail, or the look at it fails, they go on with 0 if the launch
-recorded 0, and are refused if no count is recorded. The node's setting plays no
-part. No count is recorded for a sandbox whose database row was rebuilt from
-what was found on the node, until its next launch. A checkpoint refused after a
-failed look is counted as `sandbox.checkpoint.refused_jail_unread`. A Cloud
-Hypervisor or gVisor sandbox has no slot.
+recorded 0. With no count recorded, they are refused if the node's setting is
+above 0 and go on with 0 if it is 0. No count is recorded for a sandbox whose
+database row was rebuilt from what was found on the node, until its next launch.
+So at 0, such a sandbox that was restored with slots, with no readable record and
+no jail to look in, is captured with a count of 0, without its drives.
+A checkpoint refused after a failed look is counted as
+`sandbox.checkpoint.refused_jail_unread`. A Cloud Hypervisor or gVisor sandbox
+has no slot.
 
 A `metadata.json` that is there and does not parse is not the same as a missing
 one. A donor clone and a base snapshot read it again after their capture for the

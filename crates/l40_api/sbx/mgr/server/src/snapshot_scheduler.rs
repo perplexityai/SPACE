@@ -267,12 +267,13 @@ fn empty_disk_slot_files(jail_root: &Path) -> Result<Vec<String>, UnseenJail> {
 /// The empty disk slots the sandbox has, from `recorded`, the read of its
 /// record. A record that cannot be read is not a count of zero: the count is
 /// then the one its VM was `launched` with, or what the jail of the VM shows.
-/// This node's setting is what a later boot would take and says nothing about
-/// this VM. Slot files of a VM with no count are returned, by name, for the
-/// caller to refuse with, and so is a jail that gave no list of them.
+/// Slot files of a VM with no count are returned, by name, for the caller to
+/// refuse with. A jail that gave no list of them refuses only where this node's
+/// setting is above 0 and no launch recorded a count: at 0 the count is zero.
 pub(crate) fn empty_disk_slots_of_sandbox(
     recorded: Result<EmptyDiskSlots, String>,
     launched: Option<EmptyDiskSlots>,
+    config: &crate::config::SandboxConfig,
     sandbox: &crate::db::SandboxRow,
     cache_root: &Path,
     use_of_count: SlotCountUse,
@@ -298,6 +299,15 @@ pub(crate) fn empty_disk_slots_of_sandbox(
             )),
             Err(unseen) => match launched {
                 Some(none) => Ok(none),
+                None if config.empty_disk_slots.is_zero() => {
+                    tracing::warn!(
+                        sandbox_id = %sandbox.id,
+                        %error,
+                        %unseen,
+                        "the disk slot count is not recorded and the jail was not looked at: taken as none"
+                    );
+                    Ok(EmptyDiskSlots::default())
+                }
                 None => {
                     if use_of_count == SlotCountUse::Checkpoint
                         && matches!(unseen, UnseenJail::LookFailed(_))
@@ -445,8 +455,8 @@ pub struct CheckpointContext {
     /// The artifact locks each capture takes, admitting it as a node-local
     /// artifact producer.
     pub(crate) write_gate: crate::service::write_gate::NodeWriteGate,
-    /// This node's sandbox settings: a refused checkpoint logs the empty disk
-    /// slots a later boot would take here.
+    /// This node's sandbox settings: a checkpoint needs the empty disk slots
+    /// the node gives a sandbox.
     pub(crate) config: crate::config::SandboxConfig,
     /// The sandbox cache root: [`CACHE_DIR`], or a test's own root.
     pub(crate) cache_root: PathBuf,
@@ -1186,18 +1196,12 @@ pub async fn do_checkpoint(
         let slots_before_the_pause = empty_disk_slots_of_sandbox(
             recorded_slots,
             launched,
+            &ctx.config,
             &sandbox,
             &ctx.cache_root,
             SlotCountUse::Checkpoint,
         )
         .map_err(|error| {
-            // A stop and a start, the way out, would take this setting.
-            tracing::warn!(
-                sandbox_id = %sandbox_id,
-                node_empty_disk_slots = ctx.config.empty_disk_slots.count(),
-                %error,
-                "checkpoint refused: the empty disk slot count is not known"
-            );
             let way_out = way_out_of_refused_capture(&error, &sandbox);
             format!(
                 "checkpoint refused: cannot read the recorded empty disk slots of sandbox {sandbox_id}: {error}; no snapshot was saved; {way_out}"

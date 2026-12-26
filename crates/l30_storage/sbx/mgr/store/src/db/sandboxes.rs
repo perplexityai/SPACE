@@ -539,6 +539,8 @@ pub fn inherit_orphan_node_execution(
 
 /// A cleanup reply may acknowledge the predecessor when allocation never
 /// reached the node. Never overwrite an activation that superseded this request.
+/// A predecessor handed back reads a launch count of 0: no VM of it runs, as
+/// activation is admitted only from created, stopped or suspended.
 pub fn acknowledge_node_cleanup(
     conn: &Connection,
     sandbox_id: &str,
