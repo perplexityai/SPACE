@@ -155,10 +155,6 @@ impl<'a> StepEnvironment<'a> {
         self.0.iter().map(|(key, value)| (*key, *value))
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
     pub(crate) fn get(&self, name: &str) -> Option<&'a EnvValue> {
         self.iter()
             .find(|(key, _)| key.as_str() == name)

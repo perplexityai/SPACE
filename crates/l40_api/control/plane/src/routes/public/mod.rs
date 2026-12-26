@@ -15,6 +15,7 @@ mod credential_references;
 pub(in crate::routes) mod cursors;
 pub mod error;
 mod files;
+mod fork;
 pub(crate) mod hidden_operations;
 pub(crate) use files::access::{
     FileAccessAuthorization, FileAccessCall, FileAccessDecision, FileAccessGrant, FileAccessStep,
@@ -92,6 +93,7 @@ fn mounted_operations() -> Vec<(NativeOperation, MethodRouter<AppState>)> {
         mount(native::CREATE_SANDBOX, sandboxes::create_sandbox),
         mount(native::CREATE_VOLUME, volumes::create_volume),
         mount(native::GET_VOLUME, volumes::get_volume),
+        mount(native::DELETE_VOLUME, volumes::delete_volume),
         mount(native::LIST_SANDBOXES, sandboxes::list_sandboxes),
         mount(native::GET_SANDBOX, sandboxes::get_sandbox),
         mount(native::UPDATE_SANDBOX, sandboxes::update_sandbox),
@@ -118,6 +120,7 @@ fn mounted_operations() -> Vec<(NativeOperation, MethodRouter<AppState>)> {
             sandboxes::apply_custom_sandbox_action,
         ),
         mount(native::WAKE_SANDBOX, sandboxes::apply_custom_sandbox_action),
+        mount(native::FORK_SANDBOX, sandboxes::apply_custom_sandbox_action),
         mount(
             native::SET_SANDBOX_TIMEOUT,
             sandboxes::apply_custom_sandbox_action,
@@ -285,7 +288,10 @@ pub fn v1_router(state: AppState) -> Router<AppState> {
     let mut operations = mounted_operations();
     if state.volume_store.is_none() {
         operations.retain(|(operation, _)| {
-            !matches!(*operation, native::CREATE_VOLUME | native::GET_VOLUME)
+            !matches!(
+                *operation,
+                native::CREATE_VOLUME | native::GET_VOLUME | native::DELETE_VOLUME
+            )
         });
     }
     native_router(state, operations)

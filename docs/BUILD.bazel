@@ -44,6 +44,7 @@ filegroup(
         "native-api-hardening.md",
         "native-template-runtime.md",
         "observability.md",
+        "operator-ssh.md",
         "running-space.md",
         "runtime-manager-catalog.md",
         "rust/README.md",

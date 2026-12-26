@@ -68,6 +68,62 @@ pub(super) fn validate_delete_after(
     Ok(())
 }
 
+/// Parses an optional replacement network policy for an ECW fork request.
+pub(super) fn parse_fork_network_policy(
+    req: &crate::e2b::schema::SandboxForkRequestE2b,
+) -> Result<Option<NetworkPolicyV1>, E2bApiError> {
+    parse_e2b_network_policy(
+        req.network_policy.as_ref(),
+        req.network.as_ref(),
+        req.allow_internet_access,
+        req.tls_interception.as_deref(),
+    )
+}
+
+fn parse_e2b_network_policy(
+    raw_network_policy: Option<&Value>,
+    network: Option<&Value>,
+    allow_internet_access: Option<bool>,
+    tls_interception: Option<&str>,
+) -> Result<Option<NetworkPolicyV1>, E2bApiError> {
+    let raw_network_policy = raw_network_policy.filter(|value| !value.is_null());
+    if let Some(raw) = raw_network_policy {
+        if network.is_some() || allow_internet_access.is_some() || tls_interception.is_some() {
+            return Err(E2bApiError::bad_request(
+                "network.policy cannot be combined with network, allow_internet_access, or network.tls_interception",
+            ));
+        }
+        // Full policies have native replacement semantics, including explicit DNS permissions.
+        let policy = match raw {
+            Value::String(raw) => serde_json::from_str::<NetworkPolicyV1>(raw),
+            Value::Object(_) => serde_json::from_value::<NetworkPolicyV1>(raw.clone()),
+            _ => {
+                return Err(E2bApiError::bad_request(
+                    "invalid network.policy: expected a JSON object or JSON string",
+                ));
+            }
+        }
+        .map_err(|error| E2bApiError::bad_request(format!("invalid network.policy: {error}")))?;
+        // Refused here, before create or fork resolves the template or its owner.
+        crate::controllers::ensure_no_egress_forward_rules(&policy, E2bApiError::bad_request)?;
+        return Ok(Some(policy));
+    }
+
+    let parsed_network = parse_e2b_network_config(network)?;
+    let tls_interception = parse_e2b_tls_interception_str(tls_interception)?;
+    let mut policy = resolve_e2b_network_policy(allow_internet_access, parsed_network)?;
+    match policy.as_mut() {
+        Some(policy) => policy.tls_interception = tls_interception,
+        None if tls_interception == TlsInterception::On => {
+            return Err(E2bApiError::bad_request(
+                "network.tls_interception=on requires a concrete network policy",
+            ));
+        }
+        None => {}
+    }
+    Ok(policy)
+}
+
 pub(super) fn translate_create_request(
     mut req: CreateSandboxRequestE2b,
     resource_limits: pplx_space_public_api::limits::ResourceLimits,
@@ -97,37 +153,18 @@ pub(super) fn translate_create_request(
     .map_err(|error| E2bApiError::bad_request(format!("space.{error}")))?;
     let delete_after_secs = parse_delete_after(req.metadata.remove(DELETE_AFTER_METADATA_KEY))?;
     let mut unsupported = Vec::new();
-    let network_policy = if let Some(raw) = req.metadata.remove(NETWORK_POLICY_METADATA_KEY) {
-        if req.network.is_some()
-            || req.allow_internet_access.is_some()
-            || req.metadata.contains_key(TLS_INTERCEPTION_METADATA_KEY)
-        {
-            return Err(E2bApiError::bad_request(
-                "network.policy cannot be combined with network, allow_internet_access, or network.tls_interception",
-            ));
-        }
-        // Full policies have native replacement semantics, including explicit DNS permissions.
-        let policy = serde_json::from_str::<NetworkPolicyV1>(&raw).map_err(|error| {
-            E2bApiError::bad_request(format!("invalid network.policy: {error}"))
-        })?;
-        // Refused here, before the create resolves the template or its owner.
-        crate::controllers::ensure_no_egress_forward_rules(&policy, E2bApiError::bad_request)?;
-        Some(policy)
-    } else {
-        let parsed_network = parse_e2b_network_config(req.network.as_ref())?;
-        let tls_interception = parse_e2b_tls_interception(&req.metadata)?;
-        let mut policy = resolve_e2b_network_policy(req.allow_internet_access, parsed_network)?;
-        match policy.as_mut() {
-            Some(policy) => policy.tls_interception = tls_interception,
-            None if tls_interception == TlsInterception::On => {
-                return Err(E2bApiError::bad_request(
-                    "network.tls_interception=on requires a concrete network policy",
-                ));
-            }
-            None => {}
-        }
-        policy
-    };
+    let raw_network_policy = req
+        .metadata
+        .remove(NETWORK_POLICY_METADATA_KEY)
+        .map(Value::String);
+    let network_policy = parse_e2b_network_policy(
+        raw_network_policy.as_ref(),
+        req.network.as_ref(),
+        req.allow_internet_access,
+        req.metadata
+            .get(TLS_INTERCEPTION_METADATA_KEY)
+            .map(String::as_str),
+    )?;
     if req.mcp.is_some() {
         unsupported.push("mcp");
     }
@@ -229,11 +266,8 @@ fn reject_nul(field: &str, entries: &StringMap) -> Result<(), E2bApiError> {
     Ok(())
 }
 
-fn parse_e2b_tls_interception(metadata: &StringMap) -> Result<TlsInterception, E2bApiError> {
-    match metadata
-        .get(TLS_INTERCEPTION_METADATA_KEY)
-        .map(String::as_str)
-    {
+fn parse_e2b_tls_interception_str(raw: Option<&str>) -> Result<TlsInterception, E2bApiError> {
+    match raw {
         None | Some("off") => Ok(TlsInterception::Off),
         Some("on") => Ok(TlsInterception::On),
         Some(_) => Err(E2bApiError::bad_request(

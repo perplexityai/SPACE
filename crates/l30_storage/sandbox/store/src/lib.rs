@@ -113,7 +113,7 @@
 //!   termination-blocking gate count against it.
 //! * **So are single-question reads.** A read of the `sandboxes` row that
 //!   callers made inline moves here whole, as a module named for the question
-//!   it answers, such as [`restore_pod_owners`],
+//!   it answers, such as [`restore_pod_owners`], [`retired_pod_backup`],
 //!   [`stale_suspended_executions`], [`stopped_replacements`],
 //!   [`placement_gate`] or [`template_usage`]
 //!   (node drain's are [`evacuation_candidates`], [`evacuation_restores`],
@@ -294,6 +294,7 @@ pub mod restore_lease;
 pub mod restore_pin;
 pub mod restore_pod_owners;
 pub mod restore_source;
+pub mod retired_pod_backup;
 pub mod row_locks;
 pub mod row_reads;
 pub mod runtime_access;

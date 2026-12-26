@@ -214,31 +214,39 @@ fn kinds_and_retries(failures: &[FailedAttempt]) -> Vec<(u32, S3AttemptFailureKi
 }
 
 /// Reads the whole request, then never answers: the shape the SDK's
-/// stalled-stream protection cannot see, because the body is complete.
-fn never_answering(requests: Arc<AtomicUsize>) -> Router {
+/// stalled-stream protection cannot see, because the body is complete. It
+/// first keeps a paused Tokio clock still for `hold` of real time.
+fn never_answering(requests: Arc<AtomicUsize>, hold: Duration) -> Router {
     Router::new().fallback(move |_body: BodyBytes| {
         let requests = requests.clone();
         async move {
             requests.fetch_add(1, Ordering::SeqCst);
+            // A blocking task stops a paused clock from advancing.
+            tokio::task::spawn_blocking(move || std::thread::sleep(hold))
+                .await
+                .expect("hold the request");
             std::future::pending::<Response>().await
         }
     })
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+// Paused: the operation timeout cannot pass while the request is still on its
+// way to the stand-in. The stand-in then holds the clock for the same length of
+// real time, because the reporter measures the operation on the real clock.
+#[tokio::test(start_paused = true)]
 async fn operation_timeout_bounds_an_attempt_that_never_answers() {
     let requests = Arc::new(AtomicUsize::new(0));
-    let endpoint = serve(never_answering(requests.clone())).await;
     let recorder = Arc::new(Recorder::default());
     let attempt_timeout = Duration::from_secs(30);
     let operation_timeout = Duration::from_millis(500);
+    let endpoint = serve(never_answering(requests.clone(), operation_timeout)).await;
     let store = store(
         every_class(attempt_timeout, operation_timeout),
         Duration::from_secs(5),
         &recorder,
     );
 
-    let started_at = Instant::now();
+    let started_at = tokio::time::Instant::now();
     let result = store
         .put_bytes(
             &credentials(),

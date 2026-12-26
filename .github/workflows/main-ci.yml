@@ -29,6 +29,9 @@ jobs:
     permissions:
       contents: read
       packages: write
+    env:
+      # This job is outside the ci environment, so it never uploads local results.
+      BB_READ_ONLY: "1"
     steps:
       - name: Check out SPACE
         timeout-minutes: 5
@@ -46,6 +49,8 @@ jobs:
       - name: Prepare the infrastructure image publisher
         id: launcher
         timeout-minutes: 10
+        env:
+          BB_RBE_KEY: ${{ secrets.BB_RBE_KEY }}
         run: >-
           bazel run --output_groups=-clippy_checks,-rustfmt_checks
           --script_path="$RUNNER_TEMP/infra-images" //ci/scripts:infra_images
@@ -61,6 +66,8 @@ jobs:
         id: node
         if: ${{ !cancelled() && steps.launcher.outcome == 'success' }}
         timeout-minutes: 15
+        env:
+          BB_RBE_KEY: ${{ secrets.BB_RBE_KEY }}
         run: >-
           bazel run --output_groups=-clippy_checks,-rustfmt_checks
           --script_path="$RUNNER_TEMP/kind-node-push" //bazel/kind_node:push
@@ -77,6 +84,8 @@ jobs:
     uses: ./.github/workflows/bazel-rust-static-ci.yml
     permissions:
       contents: read
+    secrets:
+      BB_RBE_KEY: ${{ secrets.BB_RBE_KEY }}
 
   # Bazel build and test of //..., lint, migration guards checked per landed
   # commit, the main-only tests, the Windows guest tests, and the bazel-diff
@@ -89,6 +98,7 @@ jobs:
       actions: read
       contents: read
     secrets:
+      BB_RBE_KEY: ${{ secrets.BB_RBE_KEY }}
       BB_RW_KEY: ${{ secrets.BB_RW_KEY }}
 
   bazel_host_tests:
@@ -96,18 +106,24 @@ jobs:
     uses: ./.github/workflows/bazel-host-tests-ci.yml
     permissions:
       contents: read
+    secrets:
+      BB_RBE_KEY: ${{ secrets.BB_RBE_KEY }}
 
   bazel_dependency_vetting:
     if: github.repository == 'perplexityai/SPACE'
     uses: ./.github/workflows/bazel-dependency-vetting-ci.yml
     permissions:
       contents: read
+    secrets:
+      BB_RBE_KEY: ${{ secrets.BB_RBE_KEY }}
 
   bazel_gateway_traffic:
     if: github.repository == 'perplexityai/SPACE'
     uses: ./.github/workflows/bazel-gateway-traffic-ci.yml
     permissions:
       contents: read
+    secrets:
+      BB_RBE_KEY: ${{ secrets.BB_RBE_KEY }}
 
   main-artifacts:
     if: github.repository == 'perplexityai/SPACE'
@@ -115,6 +131,7 @@ jobs:
     permissions:
       contents: read
     secrets:
+      BB_RBE_KEY: ${{ secrets.BB_RBE_KEY }}
       BB_RW_KEY: ${{ secrets.BB_RW_KEY }}
 
   # Publishes the images main-artifacts verified to the private ECR
@@ -134,7 +151,7 @@ jobs:
       contents: read
       id-token: write
     env:
-      BB_RO_KEY: ${{ vars.BB_RO_KEY }}
+      BB_RBE_KEY: ${{ secrets.BB_RBE_KEY }}
       BAZEL_RELEASE_CONFIGS: ${{ needs.main-artifacts.outputs.release_configs }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -202,6 +219,7 @@ jobs:
     permissions:
       contents: read
     secrets:
+      BB_RBE_KEY: ${{ secrets.BB_RBE_KEY }}
       BB_RW_KEY: ${{ secrets.BB_RW_KEY }}
 
   bazel_kind_matrix:
@@ -213,6 +231,7 @@ jobs:
       contents: read
       packages: read
     secrets:
+      BB_RBE_KEY: ${{ secrets.BB_RBE_KEY }}
       BB_RW_KEY: ${{ secrets.BB_RW_KEY }}
 
   bazel_kind_direct:
@@ -222,6 +241,7 @@ jobs:
       contents: read
       packages: read
     secrets:
+      BB_RBE_KEY: ${{ secrets.BB_RBE_KEY }}
       BB_RW_KEY: ${{ secrets.BB_RW_KEY }}
 
   space-ci:

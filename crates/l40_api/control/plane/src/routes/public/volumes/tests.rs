@@ -38,7 +38,12 @@ struct InMemoryVolumeStore {
     entries: Mutex<HashMap<ReplayKey, (RequestFingerprint, VolumeRecord)>>,
     volumes: Mutex<HashMap<(OrgId, PublicVolumeId), StoredVolume>>,
     get_calls: AtomicUsize,
+    delete_calls: AtomicUsize,
     fail_next: AtomicUsize,
+    fail_delete: AtomicUsize,
+    /// The next read returns the volume and removes it, as when another
+    /// delete commits between the read and the delete of one request.
+    vanish_after_read: AtomicUsize,
 }
 
 impl VolumeStore for InMemoryVolumeStore {
@@ -92,17 +97,60 @@ impl VolumeStore for InMemoryVolumeStore {
             if self.fail_next.swap(0, Ordering::SeqCst) != 0 {
                 return Err(VolumeUnavailable);
             }
-            Ok(self
-                .volumes
-                .lock()
-                .expect("lock")
-                .get(&(org_id, volume_id))
-                .cloned())
+            let mut volumes = self.volumes.lock().expect("lock");
+            let key = (org_id, volume_id);
+            if self.vanish_after_read.swap(0, Ordering::SeqCst) != 0 {
+                return Ok(volumes.remove(&key));
+            }
+            Ok(volumes.get(&key).cloned())
+        })
+    }
+
+    /// The check of the user, the check of the state and the removal are
+    /// one step under the lock. The replay entry of the create stays.
+    fn delete_available_volume(
+        &self,
+        org_id: OrgId,
+        volume_id: PublicVolumeId,
+        owner_user_id: UserId,
+    ) -> VolumeStoreFuture<'_, (), DeleteVolumeError> {
+        self.delete_calls.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move {
+            if self.fail_delete.swap(0, Ordering::SeqCst) != 0 {
+                return Err(VolumeUnavailable.into());
+            }
+            let mut volumes = self.volumes.lock().expect("lock");
+            let key = (org_id, volume_id);
+            let available = match volumes.get(&key) {
+                None => return Err(DeleteVolumeError::NotFound),
+                Some(volume) if volume.owner_user_id != owner_user_id => {
+                    return Err(DeleteVolumeError::NotFound);
+                }
+                Some(volume) => matches!(volume.state, VolumeState::Available { .. }),
+            };
+            if !available {
+                return Err(DeleteVolumeError::InUse);
+            }
+            volumes.remove(&key);
+            Ok(())
         })
     }
 }
 
-/// The store a test runs against. Every create test runs against both.
+/// A state with a Native key of the seed organization and an empty volume
+/// store, for a test outside this module that mounts the volume routes.
+pub(in crate::routes::public) async fn volume_test_state(
+    db: &TestDb,
+    key: &str,
+) -> TestDbResult<AppState> {
+    seed_key(db, OrgId::from_uuid(SEED_ORG_ID), key, false).await?;
+    let mut state = AppState::from_pool(db.pool.clone()).await?;
+    state.volume_store = Some(Arc::new(InMemoryVolumeStore::default()));
+    Ok(state)
+}
+
+/// The store a test runs against. Each test of `on_both_stores!` runs
+/// against both.
 #[derive(Clone, Copy, Debug)]
 enum StoreKind {
     InMemory,
@@ -129,6 +177,7 @@ struct TestStore {
     pool: sqlx::PgPool,
     create_calls: AtomicUsize,
     get_calls: AtomicUsize,
+    delete_calls: AtomicUsize,
     fail_next: AtomicUsize,
     inputs: Mutex<Vec<CreateVolumeStoreInput>>,
 }
@@ -145,6 +194,7 @@ impl TestStore {
             pool: db.pool.clone(),
             create_calls: AtomicUsize::new(0),
             get_calls: AtomicUsize::new(0),
+            delete_calls: AtomicUsize::new(0),
             fail_next: AtomicUsize::new(0),
             inputs: Mutex::default(),
         })
@@ -207,10 +257,27 @@ impl VolumeStore for TestStore {
             Backend::Postgres(store) => store.get_volume(org_id, volume_id),
         }
     }
+
+    fn delete_available_volume(
+        &self,
+        org_id: OrgId,
+        volume_id: PublicVolumeId,
+        owner_user_id: UserId,
+    ) -> VolumeStoreFuture<'_, (), DeleteVolumeError> {
+        self.delete_calls.fetch_add(1, Ordering::SeqCst);
+        match &self.backend {
+            Backend::InMemory(store) => {
+                store.delete_available_volume(org_id, volume_id, owner_user_id)
+            }
+            Backend::Postgres(store) => {
+                store.delete_available_volume(org_id, volume_id, owner_user_id)
+            }
+        }
+    }
 }
 
-/// Declares each create test twice: against the in-memory store and against
-/// the Postgres store.
+/// Declares each test twice: against the in-memory store and against the
+/// Postgres store.
 macro_rules! on_both_stores {
     ($($test:ident),* $(,)?) => {
         mod in_memory_store {
@@ -245,6 +312,10 @@ on_both_stores!(
     create_volume_refuses_a_number_as_the_lifetime,
     create_volume_refuses_an_object_as_the_lifetime,
     create_volume_refuses_the_lifetime_sent_twice,
+    delete_volume_removes_the_volume_and_keeps_the_create_replay,
+    delete_volume_hides_a_volume_from_every_caller_but_its_owner,
+    delete_volume_lets_any_key_of_the_organization_delete_a_volume_with_no_owner,
+    delete_volume_leaves_a_volume_that_has_another_user_than_the_one_passed,
 );
 
 async fn seed_key(
@@ -363,6 +434,9 @@ async fn send_raw(
     let status = resp.status();
     let headers = resp.headers().clone();
     let bytes = resp.into_body().collect().await.expect("body").to_bytes();
+    if status == StatusCode::NO_CONTENT {
+        assert!(bytes.is_empty());
+    }
     (status, headers, bytes)
 }
 
@@ -786,6 +860,7 @@ async fn volume_routes_reject_a_native_service_key_without_an_actor() -> TestDbR
             ),
             (Method::GET, &resource, None, None),
             (Method::HEAD, &resource, None, None),
+            (Method::DELETE, &resource, None, None),
         ] {
             let (status, _, bytes) =
                 send_raw(&app, method.clone(), path, Some(key), idem, &[], body).await;
@@ -805,6 +880,11 @@ async fn volume_routes_reject_a_native_service_key_without_an_actor() -> TestDbR
                 "{method} {path}"
             );
             assert_eq!(store.get_calls.load(Ordering::SeqCst), 0, "{method} {path}");
+            assert_eq!(
+                store.delete_calls.load(Ordering::SeqCst),
+                0,
+                "{method} {path}"
+            );
         }
     }
     Ok(())
@@ -1668,7 +1748,7 @@ async fn get_volume_hides_foreign_and_missing_resources_and_unmounted_routes() -
     .await?;
     let absent = build_app(&db, EnabledOrgs::All, None, false).await?;
     let before = store.get_calls.load(Ordering::SeqCst);
-    for method in [Method::GET, Method::HEAD, Method::PUT] {
+    for method in [Method::GET, Method::HEAD, Method::DELETE, Method::PUT] {
         let (_, _, unknown) = send(
             &app,
             method.clone(),
@@ -1803,5 +1883,525 @@ async fn a_read_with_an_asserted_owner_hides_a_row_of_another_user_that_the_stor
     let (read, store_calls) = read_each_way(&app, &store, "asserting", &caller, id).await;
     assert_eq!(read, missing);
     assert_eq!(store_calls, [1; 4]);
+    Ok(())
+}
+
+/// A delete removes the volume and nothing else. The volume is then the 404
+/// of an unknown id for a read and for a second delete, which ends at the
+/// owner check and does not reach the store's delete. The record of the
+/// create stays: a retry with the same key replays the first 201 and makes
+/// no volume, so the id it returns still reads 404.
+async fn delete_volume_removes_the_volume_and_keeps_the_create_replay(
+    kind: StoreKind,
+) -> TestDbResult<()> {
+    let db = pg_test_db().await?;
+    let key = "vol-delete";
+    seed_key(&db, OrgId::from_uuid(SEED_ORG_ID), key, false).await?;
+    let store = TestStore::new(kind, &db);
+    let app = build_app(&db, EnabledOrgs::All, Some(store.clone()), false).await?;
+    let (status, _, created) = post(&app, Some(key), "create-1", &[]).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, _, kept) = post(&app, Some(key), "create-2", &[]).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let path = format!("/v1/volumes/{}", created["id"].as_str().unwrap());
+    let kept_path = format!("/v1/volumes/{}", kept["id"].as_str().unwrap());
+    let unknown_path = format!("/v1/volumes/{}", PublicVolumeId::new());
+    let rid = [("x-request-id", "req-volume-delete")];
+    let call = async |method: Method, path: &str| {
+        let (status, _, body) = send(&app, method, path, Some(key), None, &rid, None).await;
+        (status, body)
+    };
+    let missing = call(Method::GET, &unknown_path).await;
+    assert_eq!(missing.0, StatusCode::NOT_FOUND);
+    assert_eq!(missing.1["message"], "Resource not found.");
+    assert_eq!(call(Method::DELETE, &unknown_path).await, missing);
+    assert_eq!(store.delete_calls.load(Ordering::SeqCst), 0);
+
+    assert_eq!(
+        call(Method::DELETE, &path).await,
+        (StatusCode::NO_CONTENT, Value::Null)
+    );
+    assert_eq!(store.delete_calls.load(Ordering::SeqCst), 1);
+    for method in [Method::GET, Method::DELETE] {
+        assert_eq!(call(method.clone(), &path).await, missing, "{method}");
+    }
+    assert_eq!(store.delete_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        call(Method::GET, &kept_path).await,
+        (StatusCode::OK, kept.clone())
+    );
+
+    let (status, _, replay) = post(&app, Some(key), "create-1", &[]).await;
+    assert_eq!((status, &replay), (StatusCode::CREATED, &created));
+    assert_eq!(call(Method::GET, &path).await, missing);
+    assert_eq!(
+        call(Method::GET, &kept_path).await,
+        (StatusCode::OK, kept.clone())
+    );
+    Ok(())
+}
+
+/// A delete has the owner rule of a read. Another subject of the same
+/// upstream organization, a local user of the organization that holds the
+/// volume, a key of another organization, and the same key with no asserted
+/// owner each get the 404 of an unknown id, and so does the owner for a
+/// volume of someone else. None of them reaches the store's delete. The
+/// owner then deletes the volume, and the volumes of the others stay.
+async fn delete_volume_hides_a_volume_from_every_caller_but_its_owner(
+    kind: StoreKind,
+) -> TestDbResult<()> {
+    let db = pg_test_db().await?;
+    seed_key(&db, OrgId::from_uuid(SEED_ORG_ID), "ka", true).await?;
+    seed_key(&db, OrgId::from_uuid(Uuid::from_u128(2)), "kb", false).await?;
+    let store = TestStore::new(kind, &db);
+    let app = build_app(&db, EnabledOrgs::All, Some(store.clone()), true).await?;
+    let upstream_org = "8a3f64c2-1f2b-4c4e-9a90-1f0d4f6f5a01";
+    let fed_u1 = [
+        (FEDERATED_ORG_ID_HEADER, upstream_org),
+        (FEDERATED_USER_ID_HEADER, "123"),
+    ];
+    let fed_u2 = [
+        (FEDERATED_ORG_ID_HEADER, upstream_org),
+        (FEDERATED_USER_ID_HEADER, "456"),
+    ];
+    let local: [(&str, &str); 0] = [];
+    let (status, _, of_u1) = post(&app, Some("ka"), "fed-k", &fed_u1).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, _, of_u2) = post(&app, Some("ka"), "fed-k", &fed_u2).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, _, of_local) = post(&app, Some("ka"), "local-k", &local).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let effective =
+        organizations::federated_organization_user(&db.pool, "test-issuer", upstream_org, "123")
+            .await?
+            .expect("federated subject was materialized");
+    seed_key(&db, effective.org.id, "local-in-fed", false).await?;
+
+    let request = async |method: Method, key: &str, headers: &[(&str, &str)], id: &str| {
+        let path = format!("/v1/volumes/{id}");
+        let mut headers = headers.to_vec();
+        headers.push(("x-request-id", "req-volume-owner"));
+        let (status, _, bytes) =
+            send_raw(&app, method, &path, Some(key), None, &headers, None).await;
+        (status, bytes)
+    };
+    let id = of_u1["id"].as_str().unwrap();
+    let unknown = PublicVolumeId::new().to_string();
+    let missing = request(Method::DELETE, "ka", &fed_u1, &unknown).await;
+    assert_eq!(missing.0, StatusCode::NOT_FOUND);
+    for (key, headers, id) in [
+        ("ka", &fed_u2[..], id),
+        ("local-in-fed", &local[..], id),
+        ("kb", &local[..], id),
+        ("ka", &local[..], id),
+        ("ka", &fed_u1[..], of_u2["id"].as_str().unwrap()),
+        ("ka", &fed_u1[..], of_local["id"].as_str().unwrap()),
+    ] {
+        assert_eq!(
+            request(Method::DELETE, key, headers, id).await,
+            missing,
+            "{key} {headers:?} {id}"
+        );
+    }
+    assert_eq!(store.delete_calls.load(Ordering::SeqCst), 0);
+
+    let (status, body) = request(Method::GET, "ka", &fed_u1, id).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(serde_json::from_slice::<Value>(&body)?, of_u1);
+    let (status, _) = request(Method::DELETE, "ka", &fed_u1, id).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(store.delete_calls.load(Ordering::SeqCst), 1);
+    for method in [Method::GET, Method::DELETE] {
+        assert_eq!(request(method, "ka", &fed_u1, id).await, missing);
+    }
+    assert_eq!(store.delete_calls.load(Ordering::SeqCst), 1);
+    for (headers, volume) in [(&fed_u2[..], &of_u2), (&local[..], &of_local)] {
+        let (status, body) =
+            request(Method::GET, "ka", headers, volume["id"].as_str().unwrap()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(&serde_json::from_slice::<Value>(&body)?, volume);
+    }
+    Ok(())
+}
+
+/// A volume that was made with no asserted owner has no owner, and the
+/// owner rule holds only for a volume with an owner. Any key of the
+/// organization that asserts no owner may delete a volume with no owner:
+/// here a second key of the organization does. A key of another
+/// organization, and the key that made the volume when it asserts an
+/// owner, each get the 404 of an unknown id and do not reach the store's
+/// delete, and the volume stays.
+///
+/// A request that asserts an owner acts in the organization of that owner,
+/// so the second of these is refused as a request of another organization.
+/// The owner check itself refuses a caller that asserts an owner for a
+/// volume with no owner in the caller's own organization. The create route
+/// makes no such volume: it refuses a caller of that organization that
+/// asserts no owner. So the store makes one here, for a local user of the
+/// organization.
+async fn delete_volume_lets_any_key_of_the_organization_delete_a_volume_with_no_owner(
+    kind: StoreKind,
+) -> TestDbResult<()> {
+    let db = pg_test_db().await?;
+    seed_key(&db, OrgId::from_uuid(SEED_ORG_ID), "ka", true).await?;
+    seed_key(&db, OrgId::from_uuid(SEED_ORG_ID), "ka2", false).await?;
+    seed_key(&db, OrgId::from_uuid(Uuid::from_u128(2)), "kb", false).await?;
+    let store = TestStore::new(kind, &db);
+    let app = build_app(&db, EnabledOrgs::All, Some(store.clone()), true).await?;
+    let fed_u1 = [
+        (FEDERATED_ORG_ID_HEADER, UPSTREAM_ORG_A),
+        (FEDERATED_USER_ID_HEADER, "123"),
+    ];
+    let local: [(&str, &str); 0] = [];
+    let (status, _, created) = post(&app, Some("ka"), "local-k", &local).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let id = created["id"].as_str().unwrap();
+    // A volume with no owner in the organization of the asserted owner: the
+    // input of a create with that owner, under another key, for a local
+    // user of that organization and with no owner.
+    let (status, _, _) = post(&app, Some("ka"), "fed-k", &fed_u1).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let mut input = store
+        .inputs
+        .lock()
+        .expect("lock")
+        .last()
+        .expect("the create with the owner")
+        .clone();
+    assert_ne!(input.org_id, OrgId::from_uuid(SEED_ORG_ID));
+    assert_ne!(input.owner, VolumeOwner::Local);
+    input.owner_user_id = seed_key(&db, input.org_id, "local-in-fed", false).await?;
+    input.owner = VolumeOwner::Local;
+    input.created_by = None;
+    input.idempotency_key = IdempotencyKey::parse("no-owner-k").expect("key");
+    let in_fed = store.create_volume(input).await.expect("created");
+    assert_eq!(in_fed.owner, VolumeOwner::Local);
+    let in_fed = in_fed.id.to_string();
+
+    let request = async |method: Method, key: &str, headers: &[(&str, &str)], id: &str| {
+        let path = format!("/v1/volumes/{id}");
+        let mut headers = headers.to_vec();
+        headers.push(("x-request-id", "req-volume-no-owner"));
+        let (status, _, bytes) =
+            send_raw(&app, method, &path, Some(key), None, &headers, None).await;
+        (status, bytes)
+    };
+    let unknown = PublicVolumeId::new().to_string();
+    let missing = request(Method::DELETE, "ka2", &local, &unknown).await;
+    assert_eq!(missing.0, StatusCode::NOT_FOUND);
+    let error: Value = serde_json::from_slice(&missing.1)?;
+    assert_eq!(error["message"], "Resource not found.");
+    for (key, headers, id) in [
+        ("kb", &local[..], id),
+        ("ka", &fed_u1[..], id),
+        ("ka", &fed_u1[..], in_fed.as_str()),
+    ] {
+        assert_eq!(
+            request(Method::DELETE, key, headers, id).await,
+            missing,
+            "{key} {headers:?} {id}"
+        );
+    }
+    assert_eq!(store.delete_calls.load(Ordering::SeqCst), 0);
+    let (status, body) = request(Method::GET, "ka", &local, id).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(serde_json::from_slice::<Value>(&body)?, created);
+    let (status, body) = request(Method::GET, "local-in-fed", &local, &in_fed).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(serde_json::from_slice::<Value>(&body)?["id"], in_fed);
+
+    let (status, _) = request(Method::DELETE, "ka2", &local, id).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(store.delete_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(request(Method::GET, "ka", &local, id).await, missing);
+    assert_eq!(store.delete_calls.load(Ordering::SeqCst), 1);
+    Ok(())
+}
+
+/// A store deletes a volume only for the user that the volume has. The
+/// handler passes the user of the volume that it read. With another user, as
+/// when the volume got one after that read, the store answers `NotFound` and
+/// the volume stays as it was. With the user of the volume, the store
+/// deletes it. The handler never passes another user than the one it read,
+/// so the test calls the store. A row that gets another user between the
+/// read and the delete of one request needs Postgres:
+/// `postgres::an_http_delete_that_waits_while_the_row_gets_another_user_is_404_and_leaves_the_row`.
+async fn delete_volume_leaves_a_volume_that_has_another_user_than_the_one_passed(
+    kind: StoreKind,
+) -> TestDbResult<()> {
+    let db = pg_test_db().await?;
+    let org_id = OrgId::from_uuid(SEED_ORG_ID);
+    let user = seed_key(&db, org_id, "vol-user", false).await?;
+    let other = seed_key(&db, org_id, "vol-other", false).await?;
+    assert_ne!(user, other);
+    let store = TestStore::new(kind, &db);
+    let app = build_app(&db, EnabledOrgs::All, Some(store.clone()), false).await?;
+    let (status, _, created) = post(&app, Some("vol-user"), "create-for-user", &[]).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let id: PublicVolumeId = created["id"].as_str().unwrap().parse().unwrap();
+    let before = store.get_volume(org_id, id).await?;
+    assert_eq!(
+        before.as_ref().map(|volume| volume.owner_user_id),
+        Some(user)
+    );
+
+    let refused = store.delete_available_volume(org_id, id, other).await;
+    assert!(
+        matches!(refused, Err(DeleteVolumeError::NotFound)),
+        "{refused:?}"
+    );
+    assert_eq!(store.get_volume(org_id, id).await?, before);
+
+    let deleted = store.delete_available_volume(org_id, id, user).await;
+    assert!(matches!(deleted, Ok(())), "{deleted:?}");
+    assert_eq!(store.get_volume(org_id, id).await?, None);
+    Ok(())
+}
+
+/// A volume that is attaching, attached or failed while bound answers 409
+/// with the reason `volume_in_use` and stays as it was. For another user
+/// than the volume's, the store answers `NotFound` for it, not `InUse`.
+/// Available again, it is deleted. Here the in-memory store holds the three
+/// states of the API. On the Postgres store, where a row is available or
+/// not: `postgres::an_http_delete_of_a_row_that_is_not_available_is_409_and_leaves_the_row`.
+#[tokio::test]
+async fn delete_volume_refuses_a_bound_volume_and_deletes_it_once_available() -> TestDbResult<()> {
+    let db = pg_test_db().await?;
+    let org_id = OrgId::from_uuid(SEED_ORG_ID);
+    let key = "vol-bound";
+    seed_key(&db, org_id, key, false).await?;
+    let store = Arc::new(InMemoryVolumeStore::default());
+    let app = build_app(&db, EnabledOrgs::All, Some(store.clone()), false).await?;
+    let (status, _, created) = post(&app, Some(key), "create-for-bind", &[]).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let id: PublicVolumeId = created["id"].as_str().unwrap().parse().unwrap();
+    let path = format!("/v1/volumes/{id}");
+    let delete = || send(&app, Method::DELETE, &path, Some(key), None, &[], None);
+    let operation = OperationId::new();
+    let attachments = vec![VolumeAttachment {
+        sandbox_id: PublicSandboxId::new(),
+        path: "/data".to_owned(),
+        subpath: None,
+        access: VolumeAccess::Write,
+        operation_id: OperationId::new(),
+    }];
+    for state in [
+        VolumeState::Attaching {
+            latest_operation_id: operation,
+            attachments: attachments.clone(),
+        },
+        VolumeState::Attached {
+            latest_operation_id: operation,
+            attachments: attachments.clone(),
+        },
+        VolumeState::FailedBound {
+            latest_operation_id: operation,
+            attachments: attachments.clone(),
+            failure_reason: VolumeFailureReason::MountFailed,
+        },
+    ] {
+        let bound = {
+            let mut volumes = store.volumes.lock().unwrap();
+            let volume = volumes.get_mut(&(org_id, id)).unwrap();
+            volume.state = state;
+            volume.clone()
+        };
+        let other = store
+            .delete_available_volume(org_id, id, UserId::new())
+            .await;
+        assert!(
+            matches!(other, Err(DeleteVolumeError::NotFound)),
+            "{other:?}"
+        );
+        let calls = store.delete_calls.load(Ordering::SeqCst);
+        let (status, _, error) = delete().await;
+        assert_eq!(status, StatusCode::CONFLICT, "{:?}", bound.state);
+        assert_eq!(error["code"], "conflict");
+        assert_eq!(error["message"], "Volume is already reserved or attached.");
+        assert_eq!(error["retryable"], false);
+        assert_eq!(
+            error["details"],
+            json!([{"key": "reason", "value": "volume_in_use"}])
+        );
+        assert_eq!(store.delete_calls.load(Ordering::SeqCst), calls + 1);
+        assert_eq!(
+            store.volumes.lock().unwrap().get(&(org_id, id)),
+            Some(&bound)
+        );
+    }
+
+    {
+        let mut volumes = store.volumes.lock().unwrap();
+        volumes.get_mut(&(org_id, id)).unwrap().state = VolumeState::Available {
+            latest_operation_id: Some(operation),
+        };
+    }
+    let (status, _, body) = delete().await;
+    assert_eq!((status, body), (StatusCode::NO_CONTENT, Value::Null));
+    assert!(store.volumes.lock().unwrap().is_empty());
+    Ok(())
+}
+
+/// What the handler answers when the store's delete does not delete, after
+/// the owner check passed. The in-memory store shows the three cases on
+/// request. The loser of two deletes: the volume went away between the read
+/// and the delete, and the answer is the 404 of an unknown id. A storage
+/// failure of the delete, and one of the read before it, are 503 and keep the
+/// volume. The same race between two real requests needs Postgres:
+/// `postgres::two_http_deletes_racing_on_one_volume_delete_it_once`.
+#[tokio::test]
+async fn delete_volume_answers_404_to_the_loser_of_a_race_and_503_to_a_storage_failure()
+-> TestDbResult<()> {
+    let db = pg_test_db().await?;
+    let org_id = OrgId::from_uuid(SEED_ORG_ID);
+    let key = "vol-outcome";
+    seed_key(&db, org_id, key, false).await?;
+    let store = Arc::new(InMemoryVolumeStore::default());
+    let app = build_app(&db, EnabledOrgs::All, Some(store.clone()), false).await?;
+    let (status, _, created) = post(&app, Some(key), "create-for-outcome", &[]).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let id: PublicVolumeId = created["id"].as_str().unwrap().parse().unwrap();
+    let path = format!("/v1/volumes/{id}");
+    let rid = [("x-request-id", "req-volume-outcome")];
+    let call = async |method: Method, path: &str| {
+        let (status, _, body) = send(&app, method, path, Some(key), None, &rid, None).await;
+        (status, body)
+    };
+    let missing = call(
+        Method::GET,
+        &format!("/v1/volumes/{}", PublicVolumeId::new()),
+    )
+    .await;
+    assert_eq!(missing.0, StatusCode::NOT_FOUND);
+
+    for (failing, case) in [
+        (&store.fail_delete, "the delete"),
+        (&store.fail_next, "the read before it"),
+    ] {
+        failing.store(1, Ordering::SeqCst);
+        let (status, error) = call(Method::DELETE, &path).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{case}");
+        assert_eq!(error["code"], "service_unavailable", "{case}");
+        assert_eq!(error["message"], "Storage temporarily unavailable.");
+        assert_eq!(error["retryable"], true, "{case}");
+        // A failed read ends the request before the store's delete.
+        assert_eq!(store.delete_calls.load(Ordering::SeqCst), 1, "{case}");
+        assert_eq!(
+            call(Method::GET, &path).await,
+            (StatusCode::OK, created.clone())
+        );
+    }
+
+    store.vanish_after_read.store(1, Ordering::SeqCst);
+    assert_eq!(call(Method::DELETE, &path).await, missing);
+    assert_eq!(store.delete_calls.load(Ordering::SeqCst), 2);
+    assert!(store.volumes.lock().unwrap().is_empty());
+    Ok(())
+}
+
+/// A key that may not assert an owner is refused with 403 before the store
+/// is read, as for a read, and the volume stays. The OpenAPI contract of the
+/// delete names that 403 and every other status the route answers.
+#[tokio::test]
+async fn delete_volume_rejects_an_untrusted_owner_assertion_before_the_store() -> TestDbResult<()> {
+    let db = pg_test_db().await?;
+    let key = "vol-untrusted-delete";
+    seed_key(&db, OrgId::from_uuid(SEED_ORG_ID), key, false).await?;
+    let store = Arc::new(InMemoryVolumeStore::default());
+    let app = build_app(&db, EnabledOrgs::All, Some(store.clone()), true).await?;
+    let (status, _, created) = post(&app, Some(key), "create-for-refusal", &[]).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let path = format!("/v1/volumes/{}", created["id"].as_str().unwrap());
+    let asserted = [
+        (
+            FEDERATED_ORG_ID_HEADER,
+            "8a3f64c2-1f2b-4c4e-9a90-1f0d4f6f5a01",
+        ),
+        (FEDERATED_USER_ID_HEADER, "123"),
+    ];
+    let before = store.get_calls.load(Ordering::SeqCst);
+    let (status, _, error) = send(
+        &app,
+        Method::DELETE,
+        &path,
+        Some(key),
+        None,
+        &asserted,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(error["code"], "forbidden");
+    assert_eq!(error["message"], "this credential may not assert an owner");
+    assert_eq!(store.get_calls.load(Ordering::SeqCst), before);
+    assert_eq!(store.delete_calls.load(Ordering::SeqCst), 0);
+
+    let spec = pplx_space_public_api_http::public_docs::public_openapi_value();
+    let responses = &spec["paths"]["/volumes/{volume_id}"]["delete"]["responses"];
+    for (status, description) in [
+        ("204", "Volume deleted"),
+        ("400", "Invalid volume id"),
+        ("401", "Unauthorized"),
+        ("403", "Owner assertion rejected"),
+        ("404", "Resource not found"),
+        (
+            "409",
+            "Volume is already reserved or attached (volume_in_use)",
+        ),
+        ("503", "Storage temporarily unavailable"),
+    ] {
+        assert_eq!(responses[status]["description"], description, "{status}");
+    }
+
+    // The refusal was for the assertion: with none, the same key deletes.
+    let (status, _, body) = send(&app, Method::DELETE, &path, Some(key), None, &[], None).await;
+    assert_eq!((status, body), (StatusCode::NO_CONTENT, Value::Null));
+    assert_eq!(store.delete_calls.load(Ordering::SeqCst), 1);
+    Ok(())
+}
+
+/// A delete with no credential is 401 and a malformed id is 400, both before
+/// the store is read. With the delete mounted, a method the item does not
+/// serve is 405 and names GET, HEAD and DELETE, also before the store is read.
+#[tokio::test]
+async fn delete_volume_rejects_a_missing_credential_a_malformed_id_and_other_methods_before_the_store()
+-> TestDbResult<()> {
+    let db = pg_test_db().await?;
+    let key = "vol-refused";
+    seed_key(&db, OrgId::from_uuid(SEED_ORG_ID), key, false).await?;
+    let store = Arc::new(InMemoryVolumeStore::default());
+    let app = build_app(&db, EnabledOrgs::All, Some(store.clone()), false).await?;
+    let (status, _, created) = post(&app, Some(key), "create-for-refusal", &[]).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let path = format!("/v1/volumes/{}", created["id"].as_str().unwrap());
+
+    let (status, _, error) = send(&app, Method::DELETE, &path, None, None, &[], None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(error["code"], "unauthorized");
+    for invalid in [
+        "invalid".to_owned(),
+        OperationId::new().to_string(),
+        PublicSandboxId::new().to_string(),
+        "vol_xyz".to_owned(),
+    ] {
+        let path = format!("/v1/volumes/{invalid}");
+        let (status, _, error) =
+            send(&app, Method::DELETE, &path, Some(key), None, &[], None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{invalid}");
+        assert_eq!(error["code"], "invalid_request");
+        assert_eq!(error["message"], "invalid volume id");
+    }
+    for method in [Method::PUT, Method::PATCH, Method::POST] {
+        // A storage failure would replace the method error if the store were read.
+        store.fail_next.store(1, Ordering::SeqCst);
+        let (status, headers, _) =
+            send_raw(&app, method.clone(), &path, Some(key), None, &[], None).await;
+        assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED, "{method}");
+        assert_eq!(headers[header::ALLOW], "GET,HEAD,DELETE", "{method}");
+        store.fail_next.store(0, Ordering::SeqCst);
+    }
+    assert_eq!(store.get_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(store.delete_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(store.volumes.lock().unwrap().len(), 1);
     Ok(())
 }

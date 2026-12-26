@@ -61,9 +61,8 @@ first. For separate auth and admin endpoints, pass `--auth-url URL` to
 `space-admin-cli login`; see the [login examples](../../../crates/l50_app/admin/cli/README.md#logging-in).
 
 The builder must already have the guest binaries, containerd, configured
-artifact storage and cluster credentials, the pinned guest kernel, and the
-cluster's sandbox SSH key. API and builder versions must be compatible. Local
-recipe edits take effect only after deploying the updated API; local guest
+artifact storage and cluster credentials, and the pinned guest kernel. API and
+builder versions must be compatible. Local recipe edits take effect only after deploying the updated API; local guest
 binary edits require updating the builder.
 
 To publish the system-template chain and intentionally move each `latest` tag:
@@ -111,7 +110,7 @@ The generic recipe-build API remains available for custom templates.
 Builders upload artifacts and register releases through the normal publication
 path. Workers resolve releases and pull through template-manager; publication
 does not eagerly populate every worker cache. Verify sandbox creation on the
-target deployment, including kernel availability and SSH trust, before relying
+target deployment, including kernel availability, before relying
 on a new lineage. Keep the previous digest for rollback through the existing
 admin release-tag API.
 
@@ -196,25 +195,16 @@ command = 'test -n "$PACKAGE_TOKEN"'
 ```
 
 Only designate values that every authorized recipe author may read or persist
-in the resulting template. Exported values travel over SSH stdin, outside host
-process arguments, and are not added to the persisted recipe. Guest commands
+in the resulting template. Exported values travel to the guest over vsock,
+outside host process arguments, and are not added to the persisted recipe. Guest commands
 can still print them or pass them to guest processes; avoid shell tracing and
-secret-bearing command output. The builder disables ambient OpenSSH configuration
-(`-F none`), so host `SendEnv` policies cannot bypass export authorization.
-Seed guests retain `AcceptEnv *` for the interactive SSH CLI's explicit
-`SetEnv` workflow. Builders need no seed rebuild for this isolation.
+secret-bearing command output.
 
-Steps without environment values use the selected account's login shell as
-before. Populated environments start `env NAME=... bash -c ...` through SSH
-stdin, preserving Bash startup variables, aliases and shell options; the step
-command receives empty stdin. Literal recipe `env` values remain recipe data,
-including any client-side TOML interpolation; use `env_refs` for daemon exports.
-
-On a disposable Linux host with OpenSSH server installed, run
-`sudo scripts/tests/smoke-build-environment-ssh.sh /path/to/pplx_space_build_mgr-<hash>`
-after `cargo test -p pplx-space-build-mgr --all-features --no-run`. The runner
-uses private mount, PID and network namespaces, synthetic keys and values, and
-checks real SSH transport, host argv, ambient `SendEnv`, and explicit `SetEnv`.
+Each step runs as `/bin/bash -c ...` with empty stdin and umask `0022`, and
+does not read `~/.bashrc`. It sees the variables in
+`/etc/environment` and `/etc/default/locale`, then the step's own values.
+Literal recipe `env` values remain recipe data, including any client-side TOML
+interpolation; use `env_refs` for daemon exports.
 
 The maintained `seed`, `code-runtime`, and `oci-python-smoke` recipes need no
 exports. Custom recipes that previously relied on bare daemon variables must
@@ -362,13 +352,13 @@ cd templates/firecracker/seed
 
 ## Guest authentication
 
-The guest `user` account has a locked password. SSH access uses keys, and SSH
-password authentication is disabled. Sandbox commands and passwordless `sudo`
-continue to work. The seed builder does not accept a password or password hash.
-
-The seed must trust the SSH key used by its target builders. Pass the matching
-public key to `build.sh --pubkey /path/to/sandbox_ed25519.pub`; a seed with a
-stale key can boot successfully while SSH-based recipe builds fail.
+The guest `user` account has a locked password. The image trusts no
+shared SSH key and nothing listens for SSH on its network. A builder with an
+operator CA adds the [operators' login](../../../docs/operator-ssh.md), which
+accepts that CA's certificates for root over vsock. This describes seeds
+built from this source: a prebuilt image keeps the SSH setup it was supplied
+with, and an immutable one gets no operators' login, so build a template from it. Sandbox commands and
+passwordless `sudo` continue to work. The seed builder does not accept a password or password hash.
 
 Existing images and sandboxes retain their previous password state. Rebuild the
 seed and its derived templates to remove the old built-in password.
@@ -376,7 +366,7 @@ seed and its derived templates to remove the old built-in password.
 ## Direct builder development
 
 Recipes are TOML files in `recipes/` that define steps to run inside a booted VM.
-`space-buildmgr` submits the recipe to build-manager, which boots the base template in Firecracker, SSHs in, and executes each step.
+`space-buildmgr` submits the recipe to build-manager, which boots the base template in Firecracker and executes each step through `spaced`.
 
 ```bash
 # Code-runtime template (Python, Node.js, dev tools) — builds on seed

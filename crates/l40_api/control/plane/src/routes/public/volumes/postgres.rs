@@ -14,14 +14,37 @@
 //! read `volumes`: it returns the record of the first request, and it is
 //! the same when the volume row no longer exists.
 //!
+//! A delete is one transaction and keeps the record. It locks the volume
+//! row and reads, under that lock, the user of the row and whether the
+//! volume is free: the row says `available`, it names no sandbox, and no
+//! mount row names the volume. It deletes the row only when that user is
+//! the user of the volume that the request was authorized against and the
+//! volume is free. When the row went away, is expired or got another user
+//! after the read of the request, the delete changes nothing and answers
+//! that there is no such volume. When the row has that user and the volume
+//! is not free, the delete changes nothing and answers that the volume is
+//! in use. When the row has that user and is free, and the store's delete
+//! then removes no row, the answer is that there is no such volume: that
+//! delete leaves a row only by a condition for which a read finds no
+//! volume. Until the record expires, a retry of the create replays the
+//! first 201, for a volume that a read no longer finds. The key makes a new
+//! volume only after that.
+//!
+//! The delete judges expiry by the database's `now()`. That is the start
+//! time of its transaction, and it stays the same while the delete waits
+//! for the row lock. So the row is expired for the delete when it was old
+//! enough at that start, or when a concurrent change of `created_at`,
+//! committed during the wait, made it old enough.
+//!
 //! A read is one statement: the volume row of the id in the caller's
 //! organization, with the identity of its owner from the `users` row and the
 //! `organizations` row. A row that is expired by the database clock is
-//! absent. No attachment is stored yet, so every volume reads as available.
+//! absent. The read does not look at the bind state yet, and no release
+//! writes one, so every volume reads as available.
 //!
 //! Nothing outside tests constructs this store yet.
 
-use pplx_space_accounts::{OrgId, SandboxOwnerSource};
+use pplx_space_accounts::{OrgId, SandboxOwnerSource, UserId};
 use pplx_space_postgres_pool::{Db, DbError};
 use pplx_space_public_api::PublicVolumeId;
 use pplx_space_public_operation_store::idempotency::{self, IdempotencyKeyRef};
@@ -31,8 +54,8 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::{
-    CreateVolumeStoreInput, StoredVolume, VolumeOwner, VolumeRecord, VolumeState, VolumeStore,
-    VolumeStoreError, VolumeStoreFuture, VolumeUnavailable,
+    CreateVolumeStoreInput, DeleteVolumeError, StoredVolume, VolumeOwner, VolumeRecord,
+    VolumeState, VolumeStore, VolumeStoreError, VolumeStoreFuture, VolumeUnavailable,
 };
 use crate::federated_identity::FederatedOwner;
 
@@ -115,6 +138,17 @@ impl Replay {
             created_at: replay.created_at,
         })
     }
+}
+
+/// What a delete did, by the row as it was under the lock.
+enum Deleted {
+    Yes,
+    /// No live row of the organization has the id, or the row has another
+    /// user than the one of the request, or the row has that user and is
+    /// free and the store's delete removed no row.
+    NotFound,
+    /// The row has that user and the volume is not free.
+    InUse,
 }
 
 enum CreateError {
@@ -242,6 +276,44 @@ impl PostgresVolumeStore {
         tx.commit().await?;
         Ok(record)
     }
+
+    /// Delete the volume `id` of `org_id` if its user is `owner_user_id` and
+    /// it is free. The user is checked first: a row of another user is
+    /// `NotFound` also when it is in use. A free row of that user that the
+    /// store's delete leaves is `NotFound` too.
+    async fn delete(
+        &self,
+        org_id: OrgId,
+        id: Uuid,
+        owner_user_id: UserId,
+    ) -> Result<Deleted, DbError> {
+        // An early return drops the transaction, which rolls it back.
+        let mut tx = self.db.begin().await?;
+        // The row is locked from this read to the end of the transaction,
+        // so the user and the state read here are those of the row that is
+        // deleted. The store's delete does not test either of them.
+        let locked = pplx_space_volume_store::lock_volume_owner(&mut tx, org_id, id).await?;
+        let Some(row) = locked.filter(|row| row.user_id == owner_user_id) else {
+            return Ok(Deleted::NotFound);
+        };
+        // The row is there, it is the caller's and it is locked. Only this
+        // read says that a volume is in use, so that answer is given before
+        // any delete.
+        if !row.free {
+            return Ok(Deleted::InUse);
+        }
+        // The store's delete removes no row in three cases: no row has the
+        // id, the row is of another organization, the row is expired. A
+        // read finds no volume in each of them, so each is `NotFound`, the
+        // answer of the read. None of them is `InUse`.
+        let removed = pplx_space_volume_store::delete_volume(&mut tx, org_id, id).await?;
+        tx.commit().await?;
+        Ok(if removed {
+            Deleted::Yes
+        } else {
+            Deleted::NotFound
+        })
+    }
 }
 
 impl VolumeStore for PostgresVolumeStore {
@@ -290,6 +362,28 @@ impl VolumeStore for PostgresVolumeStore {
                     latest_operation_id: None,
                 },
             }))
+        })
+    }
+
+    fn delete_available_volume(
+        &self,
+        org_id: OrgId,
+        volume_id: PublicVolumeId,
+        owner_user_id: UserId,
+    ) -> VolumeStoreFuture<'_, (), DeleteVolumeError> {
+        Box::pin(async move {
+            let deleted = self
+                .delete(org_id, volume_id.as_uuid(), owner_user_id)
+                .await
+                .map_err(|error| {
+                    tracing::warn!(error = %error, "volume delete failed in the database");
+                    VolumeUnavailable
+                })?;
+            match deleted {
+                Deleted::Yes => Ok(()),
+                Deleted::NotFound => Err(DeleteVolumeError::NotFound),
+                Deleted::InUse => Err(DeleteVolumeError::InUse),
+            }
         })
     }
 }

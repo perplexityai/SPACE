@@ -2102,6 +2102,18 @@ impl SandboxManagerService {
             shutdown_token,
         ));
     }
+
+    pub fn start_usage_reports(
+        &self,
+        shutdown_token: tokio_util::sync::CancellationToken,
+        task_tracker: &tokio_util::task::TaskTracker,
+    ) {
+        task_tracker.spawn(crate::usage_reports::run(
+            self.db.clone(),
+            self.node_manager.clone(),
+            shutdown_token,
+        ));
+    }
 }
 
 /// What a paused sandbox can still do, told before the ways out that lose its
@@ -2196,7 +2208,7 @@ mod activation_support;
 pub(crate) use activation_support::NodeIdentitySource;
 pub(crate) use activation_support::notify_resume_clock_sync_best_effort;
 mod adapter;
-mod auth_lookup;
+pub(crate) mod auth_lookup;
 #[cfg(test)]
 mod auth_lookup_tests;
 pub(crate) mod cache_cleanup;

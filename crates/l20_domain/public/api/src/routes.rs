@@ -200,6 +200,7 @@ native_operations! {
     CREATE_SANDBOX = NativeOperation::new("/v1/sandboxes", Post, "createSandbox", Stable);
     CREATE_VOLUME = NativeOperation::new("/v1/volumes", Post, "createVolume", IncubatingHidden);
     GET_VOLUME = NativeOperation::new("/v1/volumes/{volume_id}", Get, "getVolume", IncubatingHidden);
+    DELETE_VOLUME = NativeOperation::new("/v1/volumes/{volume_id}", Delete, "deleteVolume", IncubatingHidden);
     DELETE_SANDBOX = NativeOperation::new("/v1/sandboxes/{sandbox_id}", Delete, "deleteSandbox", Stable);
     GET_SANDBOX = NativeOperation::new("/v1/sandboxes/{sandbox_id}", Get, "getSandbox", Stable);
     UPDATE_SANDBOX = NativeOperation::new("/v1/sandboxes/{sandbox_id}", Patch, "updateSandbox", Incubating);
@@ -244,6 +245,7 @@ native_operations! {
     CHECKPOINT_SANDBOX = NativeOperation::with_runtime_path("/v1/sandboxes/{sandbox_id}:checkpoint", SANDBOX_ACTION_RUNTIME_PATH, Post, "checkpointSandbox", IncubatingHidden);
     DISABLE_SANDBOX_SNAPSHOTS = NativeOperation::with_runtime_path("/v1/sandboxes/{sandbox_id}:disable_snapshots", SANDBOX_ACTION_RUNTIME_PATH, Post, "disableSandboxSnapshots", Incubating);
     ENABLE_SANDBOX_SNAPSHOTS = NativeOperation::with_runtime_path("/v1/sandboxes/{sandbox_id}:enable_snapshots", SANDBOX_ACTION_RUNTIME_PATH, Post, "enableSandboxSnapshots", IncubatingHidden);
+    FORK_SANDBOX = NativeOperation::with_runtime_path("/v1/sandboxes/{sandbox_id}:fork", SANDBOX_ACTION_RUNTIME_PATH, Post, "forkSandbox", Incubating);
     KILL_SANDBOX = NativeOperation::with_runtime_path("/v1/sandboxes/{sandbox_id}:kill", SANDBOX_ACTION_RUNTIME_PATH, Post, "killSandbox", Incubating);
     PAUSE_SANDBOX = NativeOperation::with_runtime_path("/v1/sandboxes/{sandbox_id}:pause", SANDBOX_ACTION_RUNTIME_PATH, Post, "pauseSandbox", Stable);
     RESTORE_SANDBOX = NativeOperation::with_runtime_path("/v1/sandboxes/{sandbox_id}:restore", SANDBOX_ACTION_RUNTIME_PATH, Post, "restoreSandbox", Incubating);

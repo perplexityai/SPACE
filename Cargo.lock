@@ -5463,6 +5463,7 @@ dependencies = [
 name = "pplx-space-artifact-model"
 version = "0.8.3"
 dependencies = [
+ "pplx-space-accounts",
  "pplx-space-byte-size",
  "pplx-space-content-digest",
  "pplx-space-cpu-arch",
@@ -5636,6 +5637,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.0",
  "sqlx",
+ "ssh-key",
  "tar",
  "tempfile",
  "thiserror 2.0.20",
@@ -6809,12 +6811,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "pplx-space-disk-engine"
+version = "0.8.3"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "libc",
+ "nix 0.31.3",
+ "tempfile",
+ "thiserror 2.0.20",
+ "tokio",
+ "uuid",
+ "zerocopy",
+]
+
+[[package]]
 name = "pplx-space-disk-headroom"
 version = "0.8.3"
 dependencies = [
  "pplx-space-host-linux",
  "rstest",
  "thiserror 2.0.20",
+]
+
+[[package]]
+name = "pplx-space-disk-merge"
+version = "0.8.3"
+dependencies = [
+ "thiserror 2.0.20",
+ "uuid",
 ]
 
 [[package]]
@@ -6829,7 +6854,12 @@ dependencies = [
 name = "pplx-space-drive-backend"
 version = "0.8.3"
 dependencies = [
+ "nix 0.31.3",
+ "pplx-space-atomic-file",
  "pplx-space-byte-size",
+ "pplx-space-nofollow-fs",
+ "pplx-space-test-env",
+ "tempfile",
  "thiserror 2.0.20",
 ]
 
@@ -7800,6 +7830,7 @@ dependencies = [
  "pplx-space-common-proto-build",
  "pplx-space-execution-common",
  "pplx-space-grpc-lb",
+ "pplx-space-guest-process",
  "pplx-space-host-layout",
  "pplx-space-net-common",
  "pplx-space-net-gateway-client",
@@ -8390,11 +8421,13 @@ dependencies = [
  "nix 0.31.3",
  "pplx-space-artifact-model",
  "pplx-space-atomic-file",
+ "pplx-space-byte-size",
  "pplx-space-cgroup-v2",
  "pplx-space-common-grpc",
  "pplx-space-common-proto-build",
  "pplx-space-content-digest",
  "pplx-space-cpu-arch",
+ "pplx-space-drive-backend",
  "pplx-space-execution-catalog",
  "pplx-space-execution-common",
  "pplx-space-execution-spec",
@@ -8558,10 +8591,12 @@ name = "pplx-space-node-runtime-supervisor"
 version = "0.8.3"
 dependencies = [
  "dashmap",
+ "jiff",
  "libc",
  "nix 0.31.3",
  "pplx-space-artifact-model",
  "pplx-space-atomic-file",
+ "pplx-space-cgroup-v2",
  "pplx-space-common-grpc",
  "pplx-space-content-digest",
  "pplx-space-cpu-arch",
@@ -8589,6 +8624,7 @@ dependencies = [
  "tokio-util",
  "tonic",
  "tracing",
+ "uuid",
 ]
 
 [[package]]
@@ -9770,10 +9806,12 @@ dependencies = [
  "pplx-space-net-common",
  "pplx-space-net-gateway-client",
  "pplx-space-node-api-client",
+ "pplx-space-node-runtime-core",
  "pplx-space-policy-authority",
  "pplx-space-rpc-contracts",
  "pplx-space-sandbox-model",
  "pplx-space-sbx-mgr-client",
+ "pplx-space-spaced-client",
  "pplx-space-spaced-guest-protocol",
  "pplx-space-spaced-update",
  "pplx-space-template-mgr-client",
@@ -11226,6 +11264,14 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.20",
  "toml",
+]
+
+[[package]]
+name = "pplx-space-template-runtime-render"
+version = "0.8.3"
+dependencies = [
+ "pplx-space-template-runtime",
+ "tar",
 ]
 
 [[package]]

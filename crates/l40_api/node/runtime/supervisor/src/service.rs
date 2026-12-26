@@ -1,5 +1,6 @@
 mod gateway_handover;
 mod standalone;
+mod usage_transition;
 
 use std::collections::HashSet;
 use std::os::fd::{AsRawFd, OwnedFd};
@@ -14,7 +15,8 @@ use pplx_space_node_runtime_core::launch;
 use pplx_space_node_runtime_core::launch_admission::runtime_operation_status;
 use pplx_space_node_runtime_core::proto::runtime_supervisor_server::RuntimeSupervisor;
 use pplx_space_node_runtime_core::proto::{
-    LaunchRuntimeResponse, LaunchSidecarRequest, LaunchSidecarResponse, StopProcessRequest,
+    LaunchRuntimeResponse, LaunchSidecarRequest, LaunchSidecarResponse,
+    RecordUsageTransitionRequest, RecordUsageTransitionResponse, StopProcessRequest,
     StopProcessResponse, StopSandboxRuntimeRequest, StopSandboxRuntimeResponse,
     UpdateCgroupRequest, UpdateCgroupResponse,
 };
@@ -153,6 +155,7 @@ pub struct RuntimeSupervisorService {
     peer_authorizer: UdsPeerAuthorizer,
     shutdown: CancellationToken,
     jailer_start_timeout: Duration,
+    usage: crate::usage::UsageMeters,
 }
 
 impl Default for RuntimeSupervisorService {
@@ -180,12 +183,22 @@ impl RuntimeSupervisorService {
             ),
             shutdown,
             jailer_start_timeout: launch::DEFAULT_JAILER_START_TIMEOUT,
+            usage: crate::usage::UsageMeters::default(),
         }
     }
 
     pub fn with_jailer_start_timeout(mut self, timeout: Duration) -> Self {
         self.jailer_start_timeout = timeout;
         self
+    }
+
+    /// Report each metered VM's usage once per `interval` until shutdown.
+    pub fn spawn_usage_observations(&self, interval: Duration) {
+        self.operations.spawn(crate::usage::periodic::run(
+            self.usage.clone(),
+            interval,
+            self.shutdown.clone(),
+        ));
     }
 
     pub async fn drain(&self) {
@@ -196,6 +209,10 @@ impl RuntimeSupervisorService {
         self.reaper_shutdown.cancel();
         self.reaper_tasks.close();
         self.reaper_tasks.wait().await;
+        let usage = self.usage.clone();
+        if let Err(error) = tokio::task::spawn_blocking(move || usage.ended_all()).await {
+            tracing::warn!(%error, "final sandbox usage was not reported");
+        }
     }
 
     async fn run_owned_operation<T: Send + 'static>(
@@ -580,6 +597,22 @@ impl RuntimeSupervisor for RuntimeSupervisorService {
         self.run_owned_operation(async move { service.update_cgroup_owned(request, caller).await })
             .await
     }
+
+    async fn record_usage_transition(
+        &self,
+        request: Request<RecordUsageTransitionRequest>,
+    ) -> Result<Response<RecordUsageTransitionResponse>, Status> {
+        self.authorize_peer(&request, "RecordUsageTransition")?;
+        let caller = execution::pin_caller(&request)?;
+        let request = request.into_inner();
+        let service = self.clone();
+        self.run_owned_operation(async move {
+            service
+                .record_usage_transition_owned(request, Some(caller))
+                .await
+        })
+        .await
+    }
 }
 
 impl RuntimeSupervisorService {
@@ -705,6 +738,8 @@ impl RuntimeSupervisorService {
                 .transpose()
                 .map_err(pplx_space_node_runtime_core::launch_admission::admission_refusal)?;
             let launch_sandbox_id = sandbox_id;
+            // The execution's earlier VM is gone, and its counters with it.
+            self.usage.ended(sandbox_id);
             let cgroup_limits = req
                 .cgroup_limits
                 .as_ref()
@@ -1143,6 +1178,9 @@ impl RuntimeSupervisorService {
             tracing::warn!(%sandbox_id, %error, "continuing runtime cleanup after authority retirement failure");
         }
         let result = cleanup(sandbox_id, req.immediate_kill).await;
+        if result.is_ok() {
+            self.usage.ended(sandbox_id);
+        }
         drop(runtime_guard);
         // Cleanup failure takes precedence, but a failed retirement remains
         // unacknowledged so the lifecycle owner retries after repair.
@@ -1246,18 +1284,20 @@ impl RuntimeSupervisorService {
             .await?;
         }
         let blocking_slot = self.acquire_blocking_slot().await?;
+        let usage = self.usage.clone();
         let result = tokio::task::spawn_blocking(move || {
             let _blocking_slot = blocking_slot;
+            usage.resizing(sandbox_id, execution, |record| {
+                cgroup::update_firecracker_cgroup(
+                    &sandbox_id.to_string(),
+                    cgroup_limits.vcpu_count,
+                    cgroup_limits.memory_mib,
+                    cgroup_limits.pids_max,
+                    headroom_scale,
+                    record,
+                )
+            })?;
             let sandbox_id = sandbox_id.to_string();
-            cgroup::update_firecracker_cgroup(
-                &sandbox_id,
-                cgroup_limits.vcpu_count,
-                cgroup_limits.memory_mib,
-                cgroup_limits.pids_max,
-                headroom_scale,
-                // No collector is attached. The write path does not queue observations.
-                |_, _| {},
-            )?;
             cgroup::update_firecracker_cgroup_cpu_weight(&sandbox_id, cgroup_limits.cpu_weight)
         })
         .await

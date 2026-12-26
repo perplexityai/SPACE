@@ -527,6 +527,8 @@ impl SandboxManagerService {
                     "roll back checkpoint pause preparation",
                 ) {
                     tracing::warn!(sandbox_id = %sandbox.id, %error, "failed to roll back checkpoint pause state");
+                } else {
+                    crate::usage_reports::sandbox_started(&sandbox.id);
                 }
                 crate::metrics::snapshot::create_failed(
                     create_kind,

@@ -646,7 +646,7 @@ async fn create_unclaimed_operation(
 /// which then holds the quota locks until it commits; a replay or key
 /// conflict passes. Record the create through `admission` next; an error
 /// drops it, rolling the transaction back.
-async fn admit_within_sandbox_quota(
+pub(super) async fn admit_within_sandbox_quota(
     admission: &mut PublicOperationAdmission,
     quota: SandboxQuota,
 ) -> Result<(), PublicApiError> {
@@ -999,10 +999,17 @@ pub async fn update_sandbox(
     Ok((StatusCode::ACCEPTED, Json(response)))
 }
 
+type SandboxActionAuth = (
+    Extension<AuthOrg>,
+    Extension<AuthUser>,
+    Option<Extension<crate::middleware::auth::AuthFederatedOwner>>,
+    Option<Extension<super::owner_scope::AuthorizedSandbox>>,
+    Extension<Tenant>,
+);
+
 pub async fn apply_custom_sandbox_action(
     State(state): State<AppState>,
-    Extension(AuthOrg(org)): Extension<AuthOrg>,
-    Extension(AuthUser(actor)): Extension<AuthUser>,
+    (Extension(AuthOrg(org)), Extension(AuthUser(actor)), federated, authorized, Extension(tenant)): SandboxActionAuth,
     headers: HeaderMap,
     Path(sandbox_id_and_action): Path<String>,
     body: Bytes,
@@ -1011,6 +1018,21 @@ pub async fn apply_custom_sandbox_action(
         return super::timeout::set_timeout(&state, org.id, sandbox_id, &headers, &body)
             .await
             .map(IntoResponse::into_response);
+    }
+    if let Some(sandbox_id) = sandbox_id_and_action.strip_suffix(":fork") {
+        return super::fork::fork_sandbox(
+            &state,
+            org.id,
+            actor.id,
+            federated.as_ref().map(|Extension(owner)| owner),
+            authorized,
+            tenant,
+            sandbox_id,
+            &headers,
+            &body,
+        )
+        .await
+        .map(IntoResponse::into_response);
     }
     let (sandbox_id, action) = parse_action_segment(&sandbox_id_and_action, |operation| {
         crate::routes::hidden_operations::visible(&state, org.id, operation)

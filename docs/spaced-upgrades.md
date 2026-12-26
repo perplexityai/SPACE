@@ -491,6 +491,10 @@ namespace. `space-ssh` does not wake the sandbox. Its current Linux path disable
 SSH host-key checking, so verify the exact sandbox/worker/namespace association
 through trusted operator access; do not describe it as host-key verification.
 
+Images built from seeds that trust no SSH key have no listener for `space-ssh`.
+For those, use the [operators' login](operator-ssh.md) in the `guest` function
+below and for rollback. Its session also runs outside `spaced`.
+
 ### 2. Wake through the normal lifecycle
 
 Use the sandbox's owning API surface. This example uses the Native API and a

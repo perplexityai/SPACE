@@ -308,6 +308,42 @@ fn restore_as_new_uses_target_disk_io_assignment() {
 }
 
 #[test]
+fn cross_node_restore_seeds_network_policy_for_fork_insert_and_orphan_adoption() {
+    let policy = pplx_space_net_common::NetworkPolicyV1::deny_all();
+    let seed = crate::service::recovery_cross_node::RestoreNetworkPolicySeed {
+        policy: policy.clone(),
+        generation: 1,
+        authority: crate::db::PolicyAuthority::Cluster,
+    };
+
+    for adopt_orphan in [false, true] {
+        let conn = crate::db::test_conn();
+        let sandbox_id = "019d84bd-280d-7331-99c6-b63377f3a3a2";
+        if adopt_orphan {
+            insert_quarantined_orphan(&conn, sandbox_id);
+        }
+        let meta = restore_meta_with_process_env(std::collections::BTreeMap::new());
+        crate::service::recovery_cross_node::insert_restoring_sandbox_row_from_snapshot_with_policy(
+            &conn,
+            sandbox_id,
+            &meta,
+            &restore_source(sandbox_id),
+            None,
+            Some(&seed),
+        )
+        .unwrap();
+
+        let row = crate::db::get_sandbox(&conn, sandbox_id).unwrap().unwrap();
+        assert_eq!(row.network_policy_override.as_ref(), Some(&policy));
+        assert_eq!(row.network_policy_generation, 1);
+        assert_eq!(
+            row.network_policy_authority,
+            crate::db::PolicyAuthority::Cluster
+        );
+    }
+}
+
+#[test]
 fn cross_node_restore_rejects_existing_non_orphan_row_without_overwrite() {
     let conn = crate::db::test_conn();
     let sandbox_id = "019d84bd-280d-7331-99c6-b63377f3a3a2";

@@ -21,7 +21,7 @@ detached in its own session, and returns once the stack is ready, printing its
 endpoints; [docs/installation.md](../../../docs/installation.md) walks through
 it on a fresh host. Have Bazelisk installed as `bazel` on PATH (the checkout
 pins Bazel in `.bazelversion`) and `debugfs` and `e2fsck` from e2fsprogs on
-PATH for local seed key injection. Docker still hosts the Kind nodes.
+PATH to add the operators' login to the seed. Docker still hosts the Kind nodes.
 
 ```bash
 bash infra/space/kind/scripts/install-prereqs.sh    # kind, kubectl, helm, grpcurl, tilt, go
@@ -71,7 +71,7 @@ By default, Tilt builds each SPACE image, including the UI, with Bazel and
 streams the `oci_load` tarball directly into containerd on the selected nodes.
 `--config=kind-test-hooks` is the default; `SPACE_KIND_RUST_BUILD=release`
 selects `--config=kind` without hooks. Tilt stages the Bazel seed rootfs
-with the local SSH key on the infra node; the publisher reads that mount.
+on the infra node; the publisher reads that mount.
 Set `SPACE_KIND_SKIP_UI=1` to omit the UI. The systemtest's prebuilt images
 take precedence and never start another Bazel build.
 
@@ -272,9 +272,10 @@ Each node service runs under its own DaemonSet's ServiceAccount and projects its
 own ClusterApi token, and only build-manager's builder account
 (`space-builder-build-manager`) carries operator and tenant publisher authority
 (`clusterApiAuth` in the internal-api chart). The build path before publication
-is reviewed the same way: the builder node-api admits `BuildTemplate` only from
-the api's account, which holds both system and tenant build authority, and
-build-manager admits only the builder node-api's account. Neither listener
+is reviewed the same way: the builder node-api admits `BuildTemplate`,
+`GetBuildTemplateStatus` and `UploadBuildBlob` only from the api's account,
+which holds both system and tenant build authority, and build-manager admits
+only the builder node-api's account. Neither listener
 accepts the shared static token, so a worker cannot submit a build through
 either (see [Service identities](#service-identities)).
 
@@ -1750,9 +1751,9 @@ the vsock-listening `spaced-svc` and boots under real Firecracker:
 - `infra/space/kind/scripts/build-seed.sh` runs the builder (privileged
   docker run; downloads the Ubuntu minimal cloud squashfs on first run),
   injects the `spaced`/`spaced-svc` binaries from the worker Rust build
-  image, bakes the per-host sandbox SSH public key, and authors the
+  image, adds the operators' login, and authors the
   `manifest.json` next to the artifacts. Idempotent — it skips the build
-  when the inputs (guest binaries, builder script, recipe, pubkey) are
+  when the inputs (guest binaries, builder script, recipe, operator CA) are
   unchanged. Tilt's `seed-artifacts` resource runs it as soon as the Rust
   artifact image is ready. The `space-seed-publish` image build runs it
   again, waiting on the script's lock in `SPACE_SEED_OUTPUT_DIR` while
@@ -2052,7 +2053,7 @@ reflector use) and `app.kubernetes.io/part-of=space-node`.
 | sandbox-manager | space-sbxmgr + SPACE_SANDBOX_MANAGER_GROUPS | non-root, no capabilities, read-only rootfs, hostPID, hostNetwork; `/space/cache` HostToContainer, `/space/etc` and `/space/bin` read-only, the node's `/sys/fs/cgroup/space` read-only at `/space/cgroup` | runs the node's gateway binary with `--print-capabilities` to learn what it enforces (`gateway_capabilities.rs`); gateway callers are authorized by their host pid, and Firecracker pids go to the node's shim (`service/gateway_identity.rs`, `network_runtime.rs`); host network for its node-bound ClusterApi RPCs; a health transition's evidence samples the VM's jailer cgroup, which its private cgroup namespace hides from its own `/sys/fs/cgroup` (`watchdog/diagnostics.rs`) |
 | node-ctl | space-nodectl + SPACE_NODECTL_GROUPS | non-root, no capabilities, read-only rootfs, hostNetwork; its own ServiceAccount with Node RBAC, fenced by `node-fence.yaml` | the Kubernetes node-local controller; host network for its node-bound ClusterApi RPCs |
 | node-api | space-nodeapi + worker/builder groups | non-root, no capabilities, read-only rootfs, hostNetwork, port `grpc` 9800; its ServiceAccount's API credentials (TokenReview only) and projected node-api and, on builders, build-manager tokens | reviews callers' tokens; the API dials `host_ip:9800` and reads the `grpc` port; on builders it reaches build-manager through the node-local `space-builder-build-manager` Service and sleeps 5 s in preStop (below) |
-| build-manager | root | privileged, hostPID, pod network behind the node-local `space-builder-build-manager` Service (`internalTrafficPolicy: Local`); `/var/run/netns` and `/space/cache` HostToContainer, the node's containerd; its ServiceAccount's API credentials (TokenReview only) | reviews the builder node-api's token; loop and bind mounts for OCI assembly, `nsenter --net` into build VMs through netns handles node-manager mounts after it starts, `ctr` against the node's containerd (`crates/l40_api/build/mgr/engine/src`); host PID to watch the build VM's host Firecracker pid exit (`vm.rs`); no host network: SSH into build VMs runs inside `nsenter --net` |
+| build-manager | root | privileged, hostPID, pod network behind the node-local `space-builder-build-manager` Service (`internalTrafficPolicy: Local`); `/space/cache` HostToContainer, the node's containerd; its ServiceAccount's API credentials (TokenReview only) | reviews the builder node-api's token; loop and bind mounts for OCI assembly, `ctr` against the node's containerd (`crates/l40_api/build/mgr/engine/src`); host PID to watch the build VM's host Firecracker pid exit (`vm.rs`); no host network: it reaches build VMs through their vsock sockets |
 | space-node-debug (Kind only) | root | privileged; `/space/run`, `/space/cache` HostToContainer, `/space/bin`, `/space/vendor`, `/run/containerd`, `/var/run/netns` HostToContainer read-only | the operator shell; see below |
 
 internal-api binds every node-bound ClusterApi RPC — `PublishNodeState`, the
@@ -2293,7 +2294,7 @@ and the target node-api's export request to the source:
 | worker WorkerApiInternal | `space-api`, `space-cluster-controller` |
 | worker lifecycle-probe `SpacedWaitReady`, caller-supplied policy, template deletion | `space-api`, `space-cluster-controller` |
 | builder BuilderApi, NodeInfo | `space-api`, `space-cluster-controller`, both node-api accounts |
-| builder `BuildTemplate` (system and tenant), template deletion | `space-api` |
+| builder `BuildTemplate`, `GetBuildTemplateStatus`, `UploadBuildBlob` (system and tenant), template deletion | `space-api` |
 | peer template transfers (`PullTemplate`, `NodeExportTemplate`), both roles | `space-api` (starts a pull), both node-api accounts (the target asks the source for the export) |
 | build-manager (system and tenant builds) | `space-builder-node-api` |
 

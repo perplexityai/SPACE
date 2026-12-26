@@ -1375,6 +1375,75 @@ pub struct RollbackSandboxRequest {
     pub auto_restart: bool,
 }
 
+/// Request body for `POST /v1/sandboxes/{sandbox_id}:fork`.
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ForkSandboxRequest {
+    /// Positive compact idle duration for the forked sandbox, such as `300s` or
+    /// `5m`, resolving to positive whole seconds at most `4294967295` seconds.
+    /// Omit to use the default 300s timeout.
+    #[cfg_attr(
+        feature = "serde",
+        serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "sandbox::deserialize_idle_timeout"
+        )
+    )]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(schema_with = "schema::optional_incubating_string")
+    )]
+    pub idle_timeout: Option<SimpleDuration>,
+    /// Optional positive compact duration after which a suspended fork is
+    /// deleted if idle, such as `1h` or `24h`. Requires a suspending source
+    /// sandbox and must be strictly greater than `idle_timeout`. Omit to keep
+    /// the source's delete-after setting.
+    #[cfg_attr(
+        feature = "serde",
+        serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "sandbox::deserialize_idle_timeout"
+        )
+    )]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(schema_with = "schema::optional_incubating_string")
+    )]
+    pub delete_after: Option<SimpleDuration>,
+    /// Optional replacement network policy for the forked sandbox. Omit to
+    /// inherit the source sandbox's network policy.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(schema_with = "schema::optional_network_policy")
+    )]
+    pub network_policy: Option<NetworkPolicyV1>,
+}
+
+impl ForkSandboxRequest {
+    pub fn idle_timeout_secs(&self) -> Result<Option<u32>, PublicApiParseError> {
+        let Some(timeout) = self.idle_timeout else {
+            return Ok(None);
+        };
+        let seconds = sandbox::idle_timeout_secs(timeout)?;
+        u32::try_from(seconds)
+            .map(Some)
+            .map_err(|_| PublicApiParseError("idle_timeout exceeds 4294967295 seconds"))
+    }
+
+    pub fn delete_after_secs(&self) -> Result<Option<u64>, PublicApiParseError> {
+        self.delete_after
+            .map(sandbox::idle_timeout_secs)
+            .transpose()
+    }
+}
+
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[derive(Clone, Debug, PartialEq)]
 pub struct UpdateSandboxRequest {

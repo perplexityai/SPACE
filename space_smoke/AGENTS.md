@@ -72,6 +72,10 @@ Postgres rows:
 - `snapshots.state` moved from `ready` to `deleting`
   (`mark_snapshot_deleting`): the claim a pruner leaves when it dies before
   the reap. No API stops a prune between its two writes.
+- A sandbox whose suspend left its VM paused, finalized in `sandboxes`,
+  `sandbox_k8s_executions` and `kubernetes_pool_slots` with the current
+  artifact unset (`retire_paused_suspend`): the row of a suspended sandbox
+  whose warm pod outlived it. No API retires an execution and leaves its pod.
 - A suspended sandbox's `sandboxes.current_local_artifact_id`, `_kind` and
   `_origin` pointed at its oldest ready snapshot (`pin_current_artifact`):
   the marker follows what the node last published, and no API points it at

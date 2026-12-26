@@ -40,7 +40,12 @@ impl BuildSurface {
     fn handles(self, path: &str) -> bool {
         match self {
             Self::Manager => path.starts_with("/build.manager.v1.BuildManager/"),
-            Self::NodeApi => path == "/space.node.api.v1.BuilderApi/BuildTemplate",
+            Self::NodeApi => matches!(
+                path,
+                "/space.node.api.v1.BuilderApi/BuildTemplate"
+                    | "/space.node.api.v1.BuilderApi/GetBuildTemplateStatus"
+                    | "/space.node.api.v1.BuilderApi/UploadBuildBlob"
+            ),
             Self::Publication => matches!(
                 path,
                 "/space.node.api.v1.ClusterApi/RegisterTemplate"
@@ -303,17 +308,21 @@ impl BuildAuthenticatedCaller {
     }
 }
 
+fn authenticated_build_caller<T>(
+    request: &Request<T>,
+) -> Result<&BuildAuthenticatedCaller, Status> {
+    request
+        .extensions()
+        .get::<BuildAuthenticatedCaller>()
+        .ok_or_else(|| Status::permission_denied("template build requires authenticated authority"))
+}
+
 /// The gateway resolves tenant identity; omitting the owner requests a system build.
 pub fn authorize_template_build<T>(
     request: &Request<T>,
     org_id: Option<&str>,
 ) -> Result<(), Status> {
-    let caller = request
-        .extensions()
-        .get::<BuildAuthenticatedCaller>()
-        .ok_or_else(|| {
-            Status::permission_denied("template build requires authenticated authority")
-        })?;
+    let caller = authenticated_build_caller(request)?;
     match org_id {
         Some(_) if caller.tenant == TenantTemplateAuthority::Denied => Err(
             Status::permission_denied("tenant build requires organization assertion authority"),
@@ -322,6 +331,20 @@ pub fn authorize_template_build<T>(
             "system build requires system publisher authority",
         )),
         _ => Ok(()),
+    }
+}
+
+/// Require build authority for build RPCs that name no organization.
+pub fn require_template_build_authority<T>(request: &Request<T>) -> Result<(), Status> {
+    let caller = authenticated_build_caller(request)?;
+    if caller.tenant != TenantTemplateAuthority::Denied
+        || caller.system != SystemTemplateAuthority::Denied
+    {
+        Ok(())
+    } else {
+        Err(Status::permission_denied(
+            "template build requires tenant or system build authority",
+        ))
     }
 }
 

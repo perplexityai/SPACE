@@ -317,6 +317,7 @@ fn restore_artifact_as_new_context(
         artifact_kind,
         target_disk_io_limits: None,
         volume_encryption: false,
+        target_network_policy: None,
     }
 }
 
@@ -1434,7 +1435,7 @@ fn a_superseded_recovery_claim_leaves_no_adopted_row() {
         &conn,
         orphan_id,
         &orphan_id.to_string(),
-        super::RestoringRowInput::new(&meta, &restore_source, None),
+        super::RestoringRowInput::new(&meta, &restore_source, None, None),
         Some(&recovery),
         false,
     );
@@ -1479,7 +1480,7 @@ fn an_adoption_inside_the_claim_transaction_commits_the_row() {
         &conn,
         orphan_id,
         &orphan_id.to_string(),
-        super::RestoringRowInput::new(&meta, &restore_source, None),
+        super::RestoringRowInput::new(&meta, &restore_source, None, None),
         None,
         false,
     )
@@ -1525,7 +1526,7 @@ fn an_ordinary_cross_node_retry_takes_no_write_lock() {
         &conn,
         sandbox_id,
         &sandbox_id.to_string(),
-        super::RestoringRowInput::new(&meta, &restore_source, None),
+        super::RestoringRowInput::new(&meta, &restore_source, None, None),
         None,
         true,
     )
@@ -1611,7 +1612,7 @@ fn a_sandbox_that_left_an_activatable_state_is_refused_before_adoption() {
             &conn,
             sandbox_id,
             &sandbox_id.to_string(),
-            super::RestoringRowInput::new(&meta, &restore_source, None),
+            super::RestoringRowInput::new(&meta, &restore_source, None, None),
             Some(&recovery),
             false,
         );
@@ -1712,7 +1713,7 @@ fn adopt_orphan_under_fresh_claim(
         conn,
         sandbox_id,
         &id,
-        super::RestoringRowInput::new(&meta, &restore_source, None),
+        super::RestoringRowInput::new(&meta, &restore_source, None, None),
         Some(&super::QuarantineRecoveryContext {
             plan: &plan,
             claim: &claimed,

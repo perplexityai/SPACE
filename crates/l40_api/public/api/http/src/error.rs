@@ -141,6 +141,10 @@ impl PublicApiError {
         )
     }
 
+    pub fn unsupported_media_type(message: impl Into<String>) -> Self {
+        Self::bad_request(message).with_status(StatusCode::UNSUPPORTED_MEDIA_TYPE)
+    }
+
     pub fn not_found(message: impl Into<String>) -> Self {
         Self::from_contract(
             PublicErrorCode::NotFound,

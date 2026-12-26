@@ -188,6 +188,11 @@ service NodeManager {
   // Update cgroup resource limits for a running sandbox.
   rpc UpdateCgroup(UpdateCgroupRequest) returns (UpdateCgroupResponse);
 
+  // Usage accounting: the sandbox is in its user's hands and should be
+  // running. Node-manager probes the VM itself before anything is metered.
+  // Repeating it is safe and keeps the metering current.
+  rpc ReportSandboxRunning(ReportSandboxRunningRequest) returns (ReportSandboxRunningResponse);
+
   // Clone only into a destination already prepared by sandbox-manager.
   // Cleanup removes that destination under the same node operation gate, so
   // a delayed request cannot recreate it.
@@ -1483,6 +1488,16 @@ message UpdateCgroupRequest {
   ExecutionFence execution_fence = 5;
 }
 message UpdateCgroupResponse {}
+
+message ReportSandboxRunningRequest {
+  // Empty only asks whether this node meters usage.
+  string sandbox_id = 1;
+  ExecutionFence execution_fence = 2;
+}
+message ReportSandboxRunningResponse {
+  // False while this node does not meter usage; the report did nothing.
+  bool accounting_enabled = 1;
+}
 
 message CloneSandboxRequest {
   string donor_sandbox_id = 1;  // source sandbox to clone from

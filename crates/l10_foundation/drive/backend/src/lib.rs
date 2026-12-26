@@ -21,6 +21,8 @@ use std::path::{Path, PathBuf};
 
 use pplx_space_byte_size::DiskSize;
 
+pub mod file;
+
 /// The sector size a virtio block device counts in.
 pub const SECTOR_BYTES: u64 = 512;
 
@@ -52,11 +54,18 @@ pub trait DriveBackend: Send {
     /// Checks the endpoint and holds it open. It never creates, resizes or
     /// writes the endpoint. With nothing pinned, a call that fails leaves
     /// nothing pinned. With an endpoint pinned, it does not open the path
-    /// again and does not fail: it returns the attachment that the pinning
-    /// call returned and leaves the pin as it is, even when the path is
-    /// empty or leads to another endpoint. That attachment's size and other
-    /// fields are those found at the pinning call; a caller that needs new
-    /// ones calls `release` and then `prepare`.
+    /// again and does not fail for what is at the path: it returns the
+    /// attachment that the pinning call returned and leaves the pin as it
+    /// is, even when the path is empty or leads to another endpoint. That
+    /// attachment's size and other fields are those found at the pinning
+    /// call; a caller that needs new ones calls `release` and then
+    /// `prepare`.
+    ///
+    /// One case fails with an endpoint pinned: a backend that keeps a
+    /// record that a drive is gone for good looks for it on each call, and
+    /// fails when it finds it or cannot tell. It says so, and it leaves
+    /// the pin as it is. [`file::FileDrive`] does this for a retired
+    /// drive.
     fn prepare(&mut self) -> Result<Attachment, DriveError>;
 
     /// The descriptor `prepare` checked. Binding this descriptor, not a
@@ -73,6 +82,17 @@ pub trait DriveBackend: Send {
     /// Returns once every write the guest completed is durable on this
     /// host. The caller pauses the guest first. Does nothing on a read-only
     /// drive.
+    ///
+    /// A flush that fails is final. The writes since the last flush that
+    /// succeeded are then not known to be durable, and the caller must not
+    /// report the drive as saved. Every later `flush` fails with
+    /// [`DriveError::FlushFailed`] and syncs nothing, until `release`: an
+    /// OS can report a failed write-back once and then take the data as
+    /// written, so a second sync of the same endpoint can succeed for
+    /// writes that are lost. A `prepare` with the endpoint pinned changes
+    /// none of this. A `release` and a new `prepare` make no lost write
+    /// durable either: a `flush` after them can succeed, and it covers
+    /// only what the endpoint holds then.
     fn flush(&mut self) -> Result<(), DriveError>;
 
     /// Gives up the endpoint without flushing it. It never deletes,
@@ -157,6 +177,15 @@ pub enum DriveError {
     Unavailable,
     #[error("drive endpoint I/O failed")]
     Io(#[source] std::io::Error),
+    /// A flush of the pinned endpoint failed before, and the endpoint was
+    /// not released since. The drive is not saved; see
+    /// [`DriveBackend::flush`].
+    #[error("an earlier flush of the drive endpoint failed")]
+    FlushFailed,
+    /// A lock was taken a fixed number of times, and each time the file
+    /// that was locked was no longer at the path of the lock.
+    #[error("the drive's lock was not at its path when it was held")]
+    LockMoved,
 }
 
 #[cfg(test)]

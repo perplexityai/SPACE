@@ -3,7 +3,7 @@ mod proxy;
 
 use pplx_space_sbx_mgr_client::proto::{GetEnvRequest, StateRequest};
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Command, exit};
 
 use clap::Parser;
@@ -12,7 +12,6 @@ use pplx_space_guest_process::DEFAULT_GUEST_USER;
 use pplx_space_sandbox_model::ids::sandbox_label_or_id as sandbox_label;
 use pplx_space_sandbox_model::{OneOrMany, SandboxId, SandboxSelector};
 
-const SSH_KEY: &str = "/root/.ssh/sandbox_ed25519";
 const GUEST_IP: std::net::Ipv4Addr = pplx_space_net_common::guest_link::GUEST;
 
 #[derive(Parser)]
@@ -41,7 +40,7 @@ struct Cli {
     #[arg(long)]
     user: Option<String>,
 
-    /// SSH identity file (non-Linux guests otherwise use your SSH configuration)
+    /// SSH identity file (required for direct Linux network SSH)
     #[arg(short = 'i', long)]
     identity_file: Option<PathBuf>,
 
@@ -227,18 +226,32 @@ async fn main() {
     }
     let sandbox_env: BTreeMap<String, String> = sandbox_env.into();
 
-    exit_with_command(&mut linux_ssh_command(&cli, ns, &sandbox_env));
+    let mut command = linux_ssh_command(&cli, ns, &sandbox_env).unwrap_or_else(|| {
+        pplx_space_common_cli::exit_message(
+            "Direct Linux SSH requires --identity-file. For operator access over vsock, see docs/operator-ssh.md.",
+        )
+    });
+    exit_with_command(&mut command);
 }
 
-fn linux_ssh_command(cli: &Cli, ns: &str, sandbox_env: &BTreeMap<String, String>) -> Command {
+fn linux_ssh_command(
+    cli: &Cli,
+    ns: &str,
+    sandbox_env: &BTreeMap<String, String>,
+) -> Option<Command> {
+    let identity = cli.identity_file.as_ref()?;
     let user = cli.user.as_deref().unwrap_or(DEFAULT_GUEST_USER);
     let mut command = Command::new("sudo");
     command
         .arg("nsenter")
         .arg(format!("--net=/var/run/netns/{ns}"))
         .args(["ssh", "-i"])
-        .arg(cli.identity_file.as_deref().unwrap_or(Path::new(SSH_KEY)))
+        .arg(identity)
         .args([
+            "-o",
+            "IdentitiesOnly=yes",
+            "-o",
+            "IdentityFile=none",
             "-o",
             "StrictHostKeyChecking=no",
             "-o",
@@ -256,7 +269,7 @@ fn linux_ssh_command(cli: &Cli, ns: &str, sandbox_env: &BTreeMap<String, String>
         command.arg("-o").arg(format!("SetEnv={key}={value}"));
     }
     command.arg(GUEST_IP.to_string()).args(&cli.command);
-    command
+    Some(command)
 }
 
 fn native_ssh_command(cli: &Cli, sandbox_id: SandboxId, guest_os: GuestOperatingSystem) -> Command {

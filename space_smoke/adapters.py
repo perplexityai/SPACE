@@ -1154,6 +1154,34 @@ OBJECT_STORE_STATIC_KEYS = (
 # tool, an identity or a privilege for the harness's sake.
 KIND_NODE_SHELL_SELECTOR = "app.kubernetes.io/name=space-node-debug"
 KIND_NODE_SHELL_CONTAINER = "shell"
+OPERATOR_SSH_CA_SECRET = "space-operator-ssh-ca"
+# $1: the CA's private key, base64. $2: the sandbox. Each login is a new
+# connection, so the second one starts with spaced already stopped.
+_OPERATOR_LOGIN_SCRIPT = r"""
+set -eu
+umask 077
+dir=$(mktemp -d)
+trap 'rm -rf "$dir"' EXIT
+printf %s "$1" | base64 -d > "$dir/ca"
+ssh-keygen -q -t ed25519 -N '' -f "$dir/key"
+for name in uncertified wrong-principal; do cp "$dir/key" "$dir/$name"; done
+cp "$dir/key.pub" "$dir/wrong-principal.pub"
+ssh-keygen -q -s "$dir/ca" -I space-smoke -n space-operator -V -1m:+5m "$dir/key.pub"
+ssh-keygen -q -s "$dir/ca" -I space-smoke -n root -V -1m:+5m "$dir/wrong-principal.pub"
+proxy="space-sbxmgr guest-vsock $2"
+login() {
+  timeout 30 ssh -F none -i "$dir/$1" -o BatchMode=yes -o LogLevel=ERROR \
+    -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+    -o ProxyCommand="$proxy" root@sandbox "$2"
+}
+# Known to the guest, a bare key is refused only if sshd ignores authorized_keys.
+login key 'umask 077; mkdir -p .ssh; cat > .ssh/authorized_keys' < "$dir/key.pub"
+for name in uncertified wrong-principal; do
+  ! login "$name" true 2>/dev/null || echo "accepted $name"
+done
+login key 'rm .ssh/authorized_keys; id -un; systemctl stop spaced.service'
+login key 'systemctl is-active spaced.service; systemctl start spaced.service; systemctl is-active spaced.service'
+"""
 # Two builder node-apis sit behind one Service on kind.
 KIND_BUILDER_SERVICE = "space-builder-node-api"
 BUILDER_ROUTING_LABEL = "space.pplx.net/routing-smoke"
@@ -1455,6 +1483,52 @@ SELECT generation, state, active, pod_name
   FROM sandbox_k8s_executions
  WHERE sandbox_id = '{sandbox_id}'
  ORDER BY generation ASC;
+"""
+# The main writes of a suspend's finalization, for an execution whose VM stayed
+# paused with a ready suspend backup. The current artifact ends up unset.
+RETIRE_PAUSED_SUSPEND_SQL = """\
+WITH ready AS MATERIALIZED (
+    SELECT s.id
+      FROM sandboxes s
+      JOIN sandbox_k8s_executions e ON e.sandbox_id = s.id
+     WHERE s.id = '{sandbox_id}'
+       AND s.lifecycle IN ('started', 'suspending', 'paused')
+       AND e.generation = {generation}
+       AND e.pod_uid = '{pod_uid}'
+       AND e.active
+       AND EXISTS (
+           SELECT 1
+             FROM snapshots sn
+             JOIN snapshot_storage_locations l ON l.snapshot_id = sn.id
+            WHERE sn.sandbox_id = s.id
+              AND sn.type = 'full'
+              AND sn.state = 'ready'
+              AND sn.artifact_origin = 'suspend'
+              AND l.orphaned_at IS NULL)
+       FOR UPDATE OF s, e
+), execution AS (
+    UPDATE sandbox_k8s_executions e
+       SET active = FALSE, state = 'suspended', pod_ip = NULL,
+           terminated_at = NOW(), updated_at = NOW()
+      FROM ready
+     WHERE e.sandbox_id = ready.id AND e.active
+), slot AS (
+    DELETE FROM kubernetes_pool_slots p
+     USING ready
+     WHERE p.reserved_sandbox_id = ready.id AND p.state IN ('bound', 'claimed')
+)
+UPDATE sandboxes s
+   SET lifecycle = 'suspended',
+       placement = 'unplaced',
+       target_node_id = COALESCE(s.target_node_id, s.active_node_id),
+       active_node_id = NULL,
+       command_ready_pending = FALSE,
+       current_local_artifact_id = NULL,
+       current_local_artifact_kind = NULL,
+       current_local_artifact_origin = NULL
+  FROM ready
+ WHERE s.id = ready.id
+RETURNING 'target=' || COALESCE(s.target_node_id::text, '');
 """
 EXECUTION_GENERATION_ANNOTATION = "space.pplx.net/execution-generation"
 # template-manager's on-node cache layout and unix identities, as the node
@@ -6782,6 +6856,21 @@ class KindHarness:
         _require_ok(result, f"inspect containerd build residue on {node_name}")
         return [line for line in result.stdout.splitlines() if line.strip()]
 
+    def operator_login_without_spaced(self, sandbox_id: str) -> str:
+        node = self.sandbox_node_name(sandbox_id)
+        if node is None:
+            raise RuntimeError(f"sandbox {sandbox_id} is on no node")
+        secret = _require_ok(
+            self.kubectl("get", "secret", OPERATOR_SSH_CA_SECRET, "-o", "jsonpath={.data.ca}"),
+            "read the local operator SSH CA",
+        )
+        return _require_ok(
+            self._node_shell_exec(
+                node, _OPERATOR_LOGIN_SCRIPT, secret.strip(), _sql_uuid(sandbox_id)
+            ),
+            f"log in to sandbox {sandbox_id} as an operator",
+        )
+
     def delete_template_as_admin(self, alias: str) -> str | None:
         self._require_isolated_kind("admin template delete")
         request = Request(
@@ -10454,6 +10543,20 @@ console.log(JSON.stringify({
             ),
             f"remove planted orphan pods {token}",
         )
+
+    def retire_paused_suspend(self, sandbox_id: str, *, generation: int, pod_uid: str) -> str | None:
+        self._require_isolated_kind("retiring a paused execution as suspended")
+        target = self._returned_value(
+            self._psql(
+                RETIRE_PAUSED_SUSPEND_SQL.format(
+                    sandbox_id=_sql_uuid(sandbox_id),
+                    generation=int(generation),
+                    pod_uid=_sql_uuid(pod_uid),
+                ),
+                action="retire a paused execution as suspended",
+            )
+        )
+        return target.removeprefix("target=") if target else None
 
     # --- node-ctl's unanswered-template wait ---------------------------------
     #

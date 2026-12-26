@@ -142,6 +142,7 @@ py_library(
         "scenarios/local_node_group_boundary_schedules.py",
         "scenarios/local_node_selector_extras_render_and_enforce.py",
         "scenarios/local_orphaned_restore_pod_gc_reaps_only_superseded.py",
+        "scenarios/local_orphaned_restore_pod_gc_removes_suspended_warm_pod.py",
         "scenarios/local_pending_backup_census_reports_blocked_upload.py",
         "scenarios/local_private_template_build_isolation.py",
         "scenarios/local_rate_limiters_enforce_and_fail_open.py",

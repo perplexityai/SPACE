@@ -61,6 +61,46 @@ async fn listener_authenticates_build_rpcs_without_blocking_health() {
 }
 
 #[tokio::test]
+async fn node_api_static_token_attaches_caller_only_for_build_rpcs() {
+    for (path, expects_caller) in [
+        ("/space.node.api.v1.BuilderApi/BuildTemplate", true),
+        ("/space.node.api.v1.BuilderApi/GetBuildTemplateStatus", true),
+        ("/space.node.api.v1.BuilderApi/UploadBuildBlob", true),
+        ("/space.node.api.v1.BuilderApi/ListNodeTemplates", false),
+    ] {
+        let layer = BuildAuthLayer {
+            authenticator: Arc::new(BuildAuthenticator {
+                surface: BuildSurface::NodeApi,
+                static_token: "secret".to_string(),
+                static_fallback_enabled: true,
+                direct_publication_token: None,
+                #[cfg(feature = "k8s")]
+                reviewer: None,
+            }),
+        };
+        let inner = tower::service_fn(move |request: HttpRequest<()>| async move {
+            let caller = request
+                .extensions()
+                .get::<BuildAuthenticatedCaller>()
+                .cloned();
+            assert_eq!(caller.is_some(), expects_caller, "{path}");
+            if let Some(caller) = caller {
+                let mut tonic_req = Request::new(());
+                tonic_req.extensions_mut().insert(caller);
+                require_template_build_authority(&tonic_req).unwrap();
+            }
+            Ok::<_, BoxError>(Response::new(tonic::body::Body::empty()))
+        });
+        let request = HttpRequest::builder()
+            .uri(path)
+            .header("authorization", "Bearer secret")
+            .body(())
+            .unwrap();
+        layer.layer(inner).oneshot(request).await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn publication_never_accepts_the_shared_static_credential() {
     use std::ffi::OsStr;
 

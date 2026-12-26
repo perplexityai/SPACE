@@ -530,6 +530,7 @@ filegroup(
         "//ci:kind-direct-known-failures.txt",
         "//ci:mirrored-images.txt",
         "//ci/scripts:kind_host_inputs",
+        "//crates/l40_api/build/mgr/engine:src/operator_ssh/install.sh",
         "//infra/space/identity:node-identities.sh",
         "//infra/space/observability/charts",
         "//scripts:kind_host_inputs",

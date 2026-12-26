@@ -34,6 +34,15 @@ struct Cli {
     )]
     jailer_start_timeout_ms: u64,
 
+    /// Seconds between two usage reports of one metered VM.
+    #[arg(
+        long,
+        env = "SPACE_RUNTIME_SUPERVISOR_USAGE_INTERVAL_SECS",
+        default_value_t = 300,
+        value_parser = clap::value_parser!(u64).range(30..=3600)
+    )]
+    usage_interval_secs: u64,
+
     /// Run the internal single-threaded sidecar launcher protocol.
     #[arg(long = SIDECAR_LAUNCHER_FD_ARG_NAME, hide = true)]
     sidecar_launcher_fd: Option<RawFd>,
@@ -45,6 +54,7 @@ impl From<Cli> for RuntimeSupervisorRunConfig {
             socket_path: cli.socket,
             sidecar_launcher_fd: cli.sidecar_launcher_fd,
             jailer_start_timeout: Duration::from_millis(cli.jailer_start_timeout_ms),
+            usage_observation_interval: Duration::from_secs(cli.usage_interval_secs),
         }
     }
 }

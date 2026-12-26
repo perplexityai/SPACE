@@ -54,6 +54,9 @@ pub const FORK_OPERATION_PAYLOAD_SCRUB_RULES: &[PublicOperationPayloadScrubRule]
 const FORK_PATH_TEMPLATE: OperationPathTemplate =
     OperationPathTemplate::new("/sandboxes/{sandboxID}/fork");
 
+pub const NATIVE_FORK_PATH_TEMPLATE: OperationPathTemplate =
+    OperationPathTemplate::new(pplx_space_public_api::routes::FORK_SANDBOX.path());
+
 /// The switch for recording a new fork's source sandbox in `target_id` as
 /// `sbx_<uuid>`, the form every other sandbox operation records: `1`, `true`,
 /// `yes`, `on` or `enabled`, in any case, turns it on; unset or anything else
@@ -226,11 +229,12 @@ impl From<ForkSandboxLifetimeSeconds> for u32 {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ForkRequest {
     timeout: ForkSandboxLifetimeSeconds,
     count: ForkCount,
     delete_after_seconds: Option<u64>,
+    network_policy: Option<NetworkPolicyV1>,
 }
 
 impl ForkRequest {
@@ -239,26 +243,37 @@ impl ForkRequest {
             timeout: timeout.unwrap_or(DEFAULT_FORK_TIMEOUT_SECONDS).try_into()?,
             count: count.unwrap_or(DEFAULT_FORK_COUNT).try_into()?,
             delete_after_seconds: None,
+            network_policy: None,
         })
     }
 
     /// Gives the target an access-idle Delete stage this long after the
     /// suspend; `None` keeps the source's.
-    pub const fn with_delete_after_seconds(mut self, seconds: Option<u64>) -> Self {
+    pub fn with_delete_after_seconds(mut self, seconds: Option<u64>) -> Self {
         self.delete_after_seconds = seconds;
         self
     }
 
-    pub const fn timeout(self) -> ForkSandboxLifetimeSeconds {
+    /// Replaces the target sandbox's network policy; `None` keeps the source's.
+    pub fn with_network_policy(mut self, network_policy: Option<NetworkPolicyV1>) -> Self {
+        self.network_policy = network_policy;
+        self
+    }
+
+    pub const fn timeout(&self) -> ForkSandboxLifetimeSeconds {
         self.timeout
     }
 
-    pub const fn count(self) -> ForkCount {
+    pub const fn count(&self) -> ForkCount {
         self.count
     }
 
-    pub const fn delete_after_seconds(self) -> Option<u64> {
+    pub const fn delete_after_seconds(&self) -> Option<u64> {
         self.delete_after_seconds
+    }
+
+    pub fn network_policy(&self) -> Option<&NetworkPolicyV1> {
+        self.network_policy.as_ref()
     }
 }
 
@@ -277,6 +292,8 @@ pub struct ForkSandboxPayloadV1 {
     requested_count: ForkCount,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     requested_delete_after_seconds: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    requested_network_policy: Option<NetworkPolicyV1>,
     hard_deadline_seconds: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ecw_host_domain: Option<String>,
@@ -290,6 +307,10 @@ pub struct ForkSandboxPayloadV1 {
     /// activation to it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     client_id: Option<ClientId>,
+    /// Optional caller-asserted tenant (`x-tenant-id`) carried from Native fork
+    /// admission to the child sandbox row. Omitted when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tenant_id: Option<uuid::Uuid>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -627,18 +648,34 @@ impl ForkSandboxPayloadV1 {
         ecw_host_domain: String,
         hard_deadline: std::time::Duration,
     ) -> Self {
+        Self::new_with_optional_host_and_deadline(
+            source_sandbox_id,
+            request,
+            Some(ecw_host_domain),
+            hard_deadline,
+        )
+    }
+
+    pub fn new_with_optional_host_and_deadline(
+        source_sandbox_id: SandboxId,
+        request: ForkRequest,
+        ecw_host_domain: Option<String>,
+        hard_deadline: std::time::Duration,
+    ) -> Self {
         Self {
             source_sandbox_id,
             requested_timeout_seconds: request.timeout(),
             requested_count: request.count(),
             requested_delete_after_seconds: request.delete_after_seconds(),
+            requested_network_policy: request.network_policy().cloned(),
             hard_deadline_seconds: hard_deadline.as_secs(),
-            ecw_host_domain: Some(ecw_host_domain),
+            ecw_host_domain,
             federated_create: None,
             source_refreeze_count: 0,
             target_sandbox_id: SandboxId::new(),
             workflow: ForkWorkflowState::AwaitingSource,
             client_id: None,
+            tenant_id: None,
         }
     }
 
@@ -658,6 +695,10 @@ impl ForkSandboxPayloadV1 {
         self.requested_delete_after_seconds
     }
 
+    pub fn requested_network_policy(&self) -> Option<&NetworkPolicyV1> {
+        self.requested_network_policy.as_ref()
+    }
+
     pub const fn hard_deadline(&self) -> Duration {
         Duration::from_secs(self.hard_deadline_seconds)
     }
@@ -670,14 +711,18 @@ impl ForkSandboxPayloadV1 {
         self.federated_create.as_ref()
     }
 
-    /// Whose activation the fork target is: the forking client, or, for a
-    /// payload written before forks carried their client, an inheriting
-    /// activation, which a new sandbox resolves to no client at all.
+    /// Whose activation the fork target is: the forking ECW client, `Native`
+    /// for a Native `:fork` payload (`ecw_host_domain: None`), or, for a legacy
+    /// ECW payload written before forks carried their client, an inheriting
+    /// activation.
     pub fn activating_client(&self) -> pplx_space_substrate::ActivationClient {
-        self.client_id.clone().map_or(
-            pplx_space_substrate::ActivationClient::Inherit,
-            pplx_space_substrate::ActivationClient::Client,
-        )
+        match (&self.client_id, &self.ecw_host_domain) {
+            (Some(client_id), _) => {
+                pplx_space_substrate::ActivationClient::Client(client_id.clone())
+            }
+            (None, None) => pplx_space_substrate::ActivationClient::Native,
+            (None, Some(_)) => pplx_space_substrate::ActivationClient::Inherit,
+        }
     }
 
     fn set_federated_create(
@@ -714,6 +759,10 @@ impl ForkSandboxPayloadV1 {
 
     pub const fn target_sandbox_id(&self) -> SandboxId {
         self.target_sandbox_id
+    }
+
+    pub const fn tenant_id(&self) -> Option<uuid::Uuid> {
+        self.tenant_id
     }
 
     fn frozen_source(&self) -> Option<&ForkFrozenSource> {
@@ -1042,6 +1091,22 @@ pub struct AdmitForkOperation<'a> {
     pub egress_profile_additions: &'a crate::egress_profiles::EgressProfileSelection,
 }
 
+pub struct AdmitNativeForkOperation<'a> {
+    pub org_id: OrgId,
+    pub actor_user_id: Option<UserId>,
+    pub source_sandbox_id: SandboxId,
+    pub request: ForkRequest,
+    pub hard_deadline: std::time::Duration,
+    pub federated_owner: Option<&'a pplx_space_federated_identity_resolver::FederatedOwner>,
+    pub federated_service_grant:
+        Option<&'a pplx_space_federated_identity_resolver::FederatedServiceGrant>,
+    pub idempotency_key: &'a IdempotencyKey,
+    /// Federated forks only: profiles added to the source's selection.
+    pub egress_profile_additions: &'a crate::egress_profiles::EgressProfileSelection,
+    /// Optional caller-asserted tenant (`x-tenant-id`).
+    pub tenant_id: Option<uuid::Uuid>,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum AdmitForkOperationError {
     #[error("failed to serialize fork operation state: {0}")]
@@ -1071,80 +1136,195 @@ async fn admit_fork_operation(
 }
 
 pub async fn admit_locked_fork_operation(
-    mut admission: PublicOperationAdmission,
+    admission: PublicOperationAdmission,
     input: AdmitForkOperation<'_>,
 ) -> Result<CreatePublicOperationResult, AdmitForkOperationError> {
-    let prepared = prepare_fork_operation(&input)?;
+    let prepared = prepare_fork_operation_inner(
+        input.source_sandbox_id,
+        &input.request,
+        Some(input.ecw_host_domain),
+        input.hard_deadline,
+        Some(input.client_id),
+        input.federated_owner,
+        input.federated_service_grant,
+        input.egress_profile_additions,
+        None,
+    )?;
+    admit_locked_prepared_fork_operation(
+        admission,
+        input.org_id,
+        input.actor_user_id,
+        input.source_sandbox_id,
+        FORK_PATH_TEMPLATE,
+        input.idempotency_key,
+        &prepared,
+    )
+    .await
+}
+
+pub async fn admit_locked_native_fork_operation(
+    admission: PublicOperationAdmission,
+    input: AdmitNativeForkOperation<'_>,
+) -> Result<(CreatePublicOperationResult, SandboxId), AdmitForkOperationError> {
+    let prepared = prepare_fork_operation_inner(
+        input.source_sandbox_id,
+        &input.request,
+        None,
+        input.hard_deadline,
+        None,
+        input.federated_owner,
+        input.federated_service_grant,
+        input.egress_profile_additions,
+        input.tenant_id,
+    )?;
+    let target_sandbox_id = prepared.target_sandbox_id;
+    let result = admit_locked_prepared_fork_operation(
+        admission,
+        input.org_id,
+        input.actor_user_id,
+        input.source_sandbox_id,
+        NATIVE_FORK_PATH_TEMPLATE,
+        input.idempotency_key,
+        &prepared,
+    )
+    .await?;
+    Ok((result, target_sandbox_id))
+}
+
+async fn admit_locked_prepared_fork_operation(
+    mut admission: PublicOperationAdmission,
+    org_id: OrgId,
+    actor_user_id: Option<UserId>,
+    source_sandbox_id: SandboxId,
+    path_template: OperationPathTemplate,
+    idempotency_key: &IdempotencyKey,
+    prepared: &PreparedForkOperation,
+) -> Result<CreatePublicOperationResult, AdmitForkOperationError> {
     if matches!(
         admission.observation(),
         crate::public_operations::ObservePublicOperationIdempotency::Missing
     ) {
-        if !admission
-            .lock_target_lifecycle(input.source_sandbox_id)
-            .await?
-        {
+        if !admission.lock_target_lifecycle(source_sandbox_id).await? {
             return Ok(CreatePublicOperationResult::AdmissionDenied);
         }
         if admission
-            .target_memory_drop_sealed(input.source_sandbox_id)
+            .target_memory_drop_sealed(source_sandbox_id)
             .await?
         {
             return Err(AdmitForkOperationError::SourceMemoryDropInProgress);
         }
     }
     admission
-        .create(fork_operation_input(&input, &prepared))
+        .create(fork_operation_input_with_path(
+            org_id,
+            actor_user_id,
+            path_template,
+            idempotency_key,
+            prepared,
+        ))
         .await
         .map_err(Into::into)
 }
+
 struct PreparedForkOperation {
+    target_sandbox_id: SandboxId,
     source_id: String,
     payload_json: serde_json::Value,
     fingerprint: RequestFingerprint,
 }
 
+#[cfg(test)]
 fn prepare_fork_operation(
     input: &AdmitForkOperation<'_>,
 ) -> Result<PreparedForkOperation, AdmitForkOperationError> {
-    let mut payload = ForkSandboxPayloadV1::new_with_deadline(
+    prepare_fork_operation_inner(
         input.source_sandbox_id,
-        input.request,
-        input.ecw_host_domain.to_string(),
+        &input.request,
+        Some(input.ecw_host_domain),
         input.hard_deadline,
+        Some(input.client_id),
+        input.federated_owner,
+        input.federated_service_grant,
+        input.egress_profile_additions,
+        None,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared fork payload builder across ECW and Native admission inputs"
+)]
+fn prepare_fork_operation_inner(
+    source_sandbox_id: SandboxId,
+    request: &ForkRequest,
+    ecw_host_domain: Option<&str>,
+    hard_deadline: std::time::Duration,
+    client_id: Option<&ClientId>,
+    federated_owner: Option<&pplx_space_federated_identity_resolver::FederatedOwner>,
+    federated_service_grant: Option<&pplx_space_federated_identity_resolver::FederatedServiceGrant>,
+    egress_profile_additions: &crate::egress_profiles::EgressProfileSelection,
+    tenant_id: Option<uuid::Uuid>,
+) -> Result<PreparedForkOperation, AdmitForkOperationError> {
+    let mut payload = ForkSandboxPayloadV1::new_with_optional_host_and_deadline(
+        source_sandbox_id,
+        request.clone(),
+        ecw_host_domain.map(str::to_string),
+        hard_deadline,
     );
-    payload.client_id = Some(input.client_id.clone());
-    match (input.federated_owner, input.federated_service_grant) {
+    let target_sandbox_id = payload.target_sandbox_id;
+    payload.client_id = client_id.cloned();
+    payload.tenant_id = tenant_id;
+    match (federated_owner, federated_service_grant) {
         (Some(owner), Some(service_grant)) => {
-            payload.set_federated_create(owner, service_grant, input.egress_profile_additions);
+            payload.set_federated_create(owner, service_grant, egress_profile_additions);
         }
-        (None, None) if input.egress_profile_additions.is_empty() => {}
+        (None, None) if egress_profile_additions.is_empty() => {}
         _ => return Err(AdmitForkOperationError::IncompleteFederatedContext),
     }
     let fingerprint = fork_request_fingerprint(
-        input.source_sandbox_id,
-        input.request,
-        input.federated_owner.map(|owner| &owner.subject_id),
-        input.egress_profile_additions,
+        source_sandbox_id,
+        request,
+        federated_owner.map(|owner| &owner.subject_id),
+        egress_profile_additions,
+        tenant_id,
     )?;
     let source_id = fork_operation_target_id(
-        input.source_sandbox_id,
+        source_sandbox_id,
         pplx_space_env_vars::env_flag_var(FORK_PUBLIC_TARGET_ID_ENV, false),
     );
     let payload_json = serde_json::to_value(ForkSandboxPayload::v1(payload))?;
     Ok(PreparedForkOperation {
+        target_sandbox_id,
         source_id,
         payload_json,
         fingerprint,
     })
 }
 
+#[cfg(test)]
 fn fork_operation_input<'a>(
     input: &'a AdmitForkOperation<'a>,
     prepared: &'a PreparedForkOperation,
 ) -> CreatePublicOperation<'a> {
+    fork_operation_input_with_path(
+        input.org_id,
+        input.actor_user_id,
+        FORK_PATH_TEMPLATE,
+        input.idempotency_key,
+        prepared,
+    )
+}
+
+fn fork_operation_input_with_path<'a>(
+    org_id: OrgId,
+    actor_user_id: Option<UserId>,
+    path_template: OperationPathTemplate,
+    idempotency_key: &'a IdempotencyKey,
+    prepared: &'a PreparedForkOperation,
+) -> CreatePublicOperation<'a> {
     CreatePublicOperation {
-        org_id: input.org_id,
-        actor_user_id: input.actor_user_id,
+        org_id,
+        actor_user_id,
         api_product: ApiProduct::Native,
         kind: OperationKind::ForkSandbox,
         target_type: Some(OperationTargetType::Sandbox),
@@ -1152,8 +1332,8 @@ fn fork_operation_input<'a>(
         payload_json: prepared.payload_json.clone(),
         idempotency: Some(CreatePublicOperationIdempotency {
             method: HttpOperationMethod::Post,
-            path_template: FORK_PATH_TEMPLATE,
-            key: input.idempotency_key,
+            path_template,
+            key: idempotency_key,
             request_fingerprint: &prepared.fingerprint,
         }),
         traceparent: crate::public_operations::request_traceparent(),
@@ -1164,16 +1344,74 @@ pub async fn begin_fork_operation_admission(
     store: &PublicOperationStore,
     org_id: OrgId,
     source_sandbox_id: SandboxId,
-    request: ForkRequest,
+    request: &ForkRequest,
     federated_subject_id: Option<&UpstreamSubjectId>,
     idempotency_key: &IdempotencyKey,
     egress_profile_additions: &crate::egress_profiles::EgressProfileSelection,
+) -> Result<PublicOperationAdmission, AdmitForkOperationError> {
+    begin_fork_operation_admission_for_path(
+        store,
+        org_id,
+        source_sandbox_id,
+        request,
+        federated_subject_id,
+        FORK_PATH_TEMPLATE,
+        idempotency_key,
+        egress_profile_additions,
+        None,
+    )
+    .await
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "native fork admission inputs forwarded from the route handler"
+)]
+pub async fn begin_native_fork_operation_admission(
+    store: &PublicOperationStore,
+    org_id: OrgId,
+    source_sandbox_id: SandboxId,
+    request: &ForkRequest,
+    federated_subject_id: Option<&UpstreamSubjectId>,
+    idempotency_key: &IdempotencyKey,
+    egress_profile_additions: &crate::egress_profiles::EgressProfileSelection,
+    tenant_id: Option<uuid::Uuid>,
+) -> Result<PublicOperationAdmission, AdmitForkOperationError> {
+    begin_fork_operation_admission_for_path(
+        store,
+        org_id,
+        source_sandbox_id,
+        request,
+        federated_subject_id,
+        NATIVE_FORK_PATH_TEMPLATE,
+        idempotency_key,
+        egress_profile_additions,
+        tenant_id,
+    )
+    .await
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared fork admission helper parameterized by route path template"
+)]
+async fn begin_fork_operation_admission_for_path(
+    store: &PublicOperationStore,
+    org_id: OrgId,
+    source_sandbox_id: SandboxId,
+    request: &ForkRequest,
+    federated_subject_id: Option<&UpstreamSubjectId>,
+    path_template: OperationPathTemplate,
+    idempotency_key: &IdempotencyKey,
+    egress_profile_additions: &crate::egress_profiles::EgressProfileSelection,
+    tenant_id: Option<uuid::Uuid>,
 ) -> Result<PublicOperationAdmission, AdmitForkOperationError> {
     let fingerprint = fork_request_fingerprint(
         source_sandbox_id,
         request,
         federated_subject_id,
         egress_profile_additions,
+        tenant_id,
     )?;
     store
         .begin_operation_admission(
@@ -1181,7 +1419,7 @@ pub async fn begin_fork_operation_admission(
             ApiProduct::Native,
             &CreatePublicOperationIdempotency {
                 method: HttpOperationMethod::Post,
-                path_template: FORK_PATH_TEMPLATE,
+                path_template,
                 key: idempotency_key,
                 request_fingerprint: &fingerprint,
             },
@@ -1194,7 +1432,7 @@ pub async fn observe_fork_operation_idempotency(
     store: &PublicOperationStore,
     org_id: OrgId,
     source_sandbox_id: SandboxId,
-    request: ForkRequest,
+    request: &ForkRequest,
     federated_subject_id: Option<&UpstreamSubjectId>,
     idempotency_key: &IdempotencyKey,
     egress_profile_additions: &crate::egress_profiles::EgressProfileSelection,
@@ -1204,6 +1442,7 @@ pub async fn observe_fork_operation_idempotency(
         request,
         federated_subject_id,
         egress_profile_additions,
+        None,
     )?;
     store
         .observe_operation_idempotency(
@@ -1221,32 +1460,40 @@ pub async fn observe_fork_operation_idempotency(
 }
 
 #[derive(Serialize)]
-struct ForkRequestFingerprint {
+struct ForkRequestFingerprint<'a> {
     source_sandbox_id: SandboxId,
     requested_timeout_seconds: ForkSandboxLifetimeSeconds,
     requested_count: ForkCount,
     #[serde(skip_serializing_if = "Option::is_none")]
     requested_delete_after_seconds: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    requested_network_policy: Option<&'a NetworkPolicyV1>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     federated_subject_id: Option<UpstreamSubjectId>,
     // Omitted when empty so forks without additions keep their fingerprints.
     #[serde(skip_serializing_if = "crate::egress_profiles::EgressProfileSelection::is_empty")]
     egress_profile_additions: crate::egress_profiles::EgressProfileSelection,
+    // Omitted when unset so untagged forks keep their fingerprints.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tenant_id: Option<uuid::Uuid>,
 }
 
 fn fork_request_fingerprint(
     source_sandbox_id: SandboxId,
-    request: ForkRequest,
+    request: &ForkRequest,
     federated_subject_id: Option<&UpstreamSubjectId>,
     egress_profile_additions: &crate::egress_profiles::EgressProfileSelection,
+    tenant_id: Option<uuid::Uuid>,
 ) -> Result<RequestFingerprint, AdmitForkOperationError> {
     let bytes = serde_json::to_vec(&ForkRequestFingerprint {
         source_sandbox_id,
         requested_timeout_seconds: request.timeout(),
         requested_count: request.count(),
         requested_delete_after_seconds: request.delete_after_seconds(),
+        requested_network_policy: request.network_policy(),
         federated_subject_id: federated_subject_id.cloned(),
         egress_profile_additions: egress_profile_additions.clone(),
+        tenant_id,
     })?;
     RequestFingerprint::parse(hex::encode(Sha256::digest(bytes))).map_err(Into::into)
 }

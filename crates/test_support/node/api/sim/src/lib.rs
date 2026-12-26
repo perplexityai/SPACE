@@ -16,6 +16,7 @@ pub mod sequenced_wake;
 pub mod state;
 pub mod templates;
 pub mod test_process;
+pub mod volumes;
 pub mod worker;
 
 pub use harness::{
@@ -37,4 +38,5 @@ pub use test_process::{
     enter_sim_worker_process_with_owned_token_files,
     enter_sim_worker_process_with_owned_token_files_and,
 };
+pub use volumes::{SimVolumeFault, SimVolumeSlot, SimVolumeSteps};
 pub use worker::{SimWorkerApiInternalService, SimWorkerApiService};

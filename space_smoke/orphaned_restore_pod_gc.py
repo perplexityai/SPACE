@@ -55,6 +55,7 @@ GC_INTERVAL_ENV = "SPACE_ORPHANED_RESTORE_POD_GC_INTERVAL_SECS"
 GC_THRESHOLD_ENV = "SPACE_ORPHANED_RESTORE_POD_GC_THRESHOLD_SECS"
 GC_TICK_BUDGET_ENV = "SPACE_ORPHANED_RESTORE_POD_GC_TICK_BUDGET_SECS"
 GC_TERMINAL_PODS_ENV = "SPACE_ORPHANED_RESTORE_POD_GC_TERMINAL_PODS"
+GC_SUSPENDED_WARM_PODS_ENV = "SPACE_ORPHANED_RESTORE_POD_GC_SUSPENDED_WARM_PODS"
 
 # The only controller env this scenario may touch (`ReconcilerConfig::from_env`
 # reads exactly these), and the closed vocabulary its overrides come from.
@@ -68,8 +69,11 @@ GC_ENV_KEYS: tuple[str, ...] = (
     "SPACE_ORPHANED_RESTORE_POD_GC_BATCH_SIZE",
     "SPACE_ORPHANED_RESTORE_POD_GC_TEARDOWN_STUCK_AFTER_SECS",
     GC_TERMINAL_PODS_ENV,
+    GC_SUSPENDED_WARM_PODS_ENV,
 )
-_BOOLEAN_KEYS = frozenset({GC_ENABLED_ENV, GC_DRY_RUN_ENV, GC_TERMINAL_PODS_ENV})
+_BOOLEAN_KEYS = frozenset(
+    {GC_ENABLED_ENV, GC_DRY_RUN_ENV, GC_TERMINAL_PODS_ENV, GC_SUSPENDED_WARM_PODS_ENV}
+)
 _BOOLEAN_VALUES = frozenset({"true", "false"})
 _COUNT_VALUE = re.compile(r"[1-9][0-9]{0,5}")
 
@@ -82,6 +86,7 @@ GC_LOG_NEEDLE = "orphaned_restore_pod"
 SANDBOX_ID_KEY = "space.pplx.net/sandbox-id"
 EXECUTION_GENERATION_KEY = "space.pplx.net/execution-generation"
 MANAGED_BY_KEY = "space.pplx.net/managed-by"
+POOL_ROLE_KEY = "space.pplx.net/pool-role"
 # `RESTORE_ANNOTATIONS` in the reaper's classify.rs: any one makes a pod a candidate.
 RESTORE_ANNOTATION_KEYS: tuple[str, ...] = (
     "space.pplx.net/checkpoint",
@@ -119,6 +124,9 @@ def smoke_gc_env(*, threshold_seconds: int, interval_seconds: int) -> dict[str, 
     return {
         GC_ENABLED_ENV: "true",
         GC_DRY_RUN_ENV: "false",
+        # Off whatever the stack's standing value: only `enable_suspended_warm_pods`
+        # turns it on.
+        GC_SUSPENDED_WARM_PODS_ENV: "false",
         GC_INTERVAL_ENV: str(interval_seconds),
         GC_THRESHOLD_ENV: str(threshold_seconds),
         # Below the interval where it can be (the config doc's rule), but never
@@ -307,13 +315,18 @@ class OrphanedRestorePodGcAssertions:
             raise
         self.restore_standing()
 
-    def go_live(self, *, threshold_seconds: int, interval_seconds: int) -> GcSettings:
+    def go_live(
+        self, *, threshold_seconds: int, interval_seconds: int, lease_held: bool = False
+    ) -> GcSettings:
+        """Roll the GC live. `lease_held`: a warm-pool fixture holds the Lease for the whole run."""
+
         if not (5 <= threshold_seconds <= 120 and 1 <= interval_seconds <= threshold_seconds):
             raise ValueError("refusing a GC threshold outside 5..120 s or an interval above it")
-        release = self._control.acquire_controller_mutation()
-        self._release_lease = self._scope.defer(
-            "release the controller mutation lease", release, critical=True
-        )
+        if not lease_held:
+            release = self._control.acquire_controller_mutation()
+            self._release_lease = self._scope.defer(
+                "release the controller mutation lease", release, critical=True
+            )
         standing = self._control.orphaned_restore_pod_gc_env()
         self._standing = standing
         self._fixture.record("gc_env_before", dict(standing))
@@ -340,6 +353,21 @@ class OrphanedRestorePodGcAssertions:
         settings = GcSettings(threshold_seconds=threshold_seconds, interval_seconds=interval_seconds)
         self._settings = settings
         return settings
+
+    def enable_suspended_warm_pods(self) -> None:
+        """Turn on the live GC's suspended-warm-pod scope; `restore_standing` puts it back."""
+
+        self._require_settings()
+        overrides = {GC_SUSPENDED_WARM_PODS_ENV: "true"}
+        expected = {**self._control.orphaned_restore_pod_gc_env(), **overrides}
+        self._control.set_orphaned_restore_pod_gc_env(overrides)
+        live = self._control.orphaned_restore_pod_gc_env()
+        self._fixture.verify(
+            live == expected,
+            "the rolled cluster-controller does not carry the suspended-warm-pod switch",
+            expected=expected,
+            live=live,
+        )
 
     def restore_standing(self) -> None:
         """Put the captured env back now and check it took; then release the Lease.
@@ -442,6 +470,105 @@ class OrphanedRestorePodGcAssertions:
             {"pod": name, "sandbox_id": target},
         )
         return orphan
+
+    # --- the leftover warm pod ----------------------------------------------------
+
+    def suspend_leaving_warm_pod(self, *, timeout: float = 240) -> LivePod:
+        """Suspend the claimed warm pod's sandbox, leaving the pod Running and its VM paused.
+
+        No API leaves this state. The suspend loses the acknowledgement of the
+        backup it already submitted, so the worker keeps the VM, paused, and no
+        pod delete is asked for. Once that backup is ready the row is finalized
+        as a completed suspend's. The pod, its VM and the backup are the ones
+        the product made.
+        """
+
+        node = self._fixture.suspend_handoff
+        sandbox_id = self._fixture.sandbox.sandbox_id
+        pod = node.sandbox_pod_placement(sandbox_id)
+        self._fixture.verify(pod is not None, "the claimed sandbox does not have exactly one bound pod")
+        assert pod is not None
+        document = self._control.restore_pod_document(pod.pod_name) or {}
+        labels = (document.get("metadata") or {}).get("labels") or {}
+        self._fixture.verify(
+            labels.get(POOL_ROLE_KEY) == "warm",
+            "the sandbox's pod is not a claimed warm-pool pod",
+            pod=pod.pod_name,
+        )
+        warm = LivePod(name=pod.pod_name, uid=pod.pod_uid, generation=int(pod.execution_generation))
+
+        deadline = time.monotonic() + timeout
+        with self._fixture.fail_idle_handoff(pod, "after"):
+            self._fixture.sandbox.set_timeout(5)
+            while node.sandbox_manager_lifecycle(pod.node_name, sandbox_id) != "paused":
+                self._fixture.verify(time.monotonic() < deadline, "the worker did not keep the VM paused")
+                self._fixture.wait(1)
+            # Still faulted, so the worker can't retry and finish the suspend first.
+            while True:
+                target_node = self._control.retire_paused_suspend(
+                    sandbox_id, generation=warm.generation, pod_uid=warm.uid
+                )
+                if target_node is not None:
+                    break
+                self._fixture.verify(
+                    time.monotonic() < deadline,
+                    "the paused sandbox's suspend backup did not become ready",
+                    lifecycle=self._control.sandbox_residency(sandbox_id).lifecycle,
+                    executions=_rows(self._control.sandbox_executions(sandbox_id)),
+                    snapshots=node.snapshot_states(sandbox_id),
+                )
+                self._fixture.wait(2)
+        self._fixture.verify(
+            bool(target_node), "the suspended row does not name the node a wake prefers", pod=warm.name
+        )
+        self._fixture.record("leftover_warm_pod", {"name": warm.name, "generation": warm.generation})
+        return warm
+
+    def expect_leftover_kept(self, warm: LivePod) -> None:
+        """Through the survival window the live GC leaves the pod Running and its VM paused."""
+
+        node = self._fixture.suspend_handoff
+        sandbox_id = self._fixture.sandbox.sandbox_id
+
+        def running_and_paused() -> tuple[bool, dict[str, object]]:
+            pods = self._control.sandbox_pods(sandbox_id)
+            phases = [p.phase for p in pods]
+            vm = node.sandbox_manager_lifecycle(pods[0].node_name, sandbox_id) if pods else ""
+            return phases == ["Running"] and vm == "paused", {"phases": phases, "vm": vm}
+
+        self._hold_through_window(
+            warm.name,
+            warm.uid,
+            "with that switch off, a suspended sandbox's warm pod did not stay Running with its VM paused",
+            record_key="leftover_kept_seconds",
+            also=running_and_paused,
+        )
+
+    def expect_leftover_removed(self, warm: LivePod) -> None:
+        """The GC deletes the pod within its budget, and the row stays suspended."""
+
+        settings = self._require_settings()
+        started = time.monotonic()
+        deadline = started + settings.reap_budget_seconds
+        while self._control.restore_pod_document(warm.name) is not None:
+            self._fixture.verify(
+                time.monotonic() < deadline,
+                "the suspended sandbox's leftover warm pod was not removed within the budget",
+                pod=warm.name,
+                reap_budget_seconds=settings.reap_budget_seconds,
+                failure_evidence=lambda: self._gc_evidence(warm.name),
+            )
+            self._fixture.wait(settings.poll_seconds)
+        self._fixture.record("leftover_removed_after_seconds", round(time.monotonic() - started, 1))
+        sandbox_id = self._fixture.sandbox.sandbox_id
+        lifecycle = self._control.sandbox_residency(sandbox_id).lifecycle
+        rows = self._control.sandbox_executions(sandbox_id)
+        self._fixture.verify(
+            lifecycle == "suspended" and _rows(rows) == [(warm.generation, "suspended", False)],
+            "removing the leftover pod changed its sandbox's rows",
+            lifecycle=lifecycle,
+            executions=_rows(rows),
+        )
 
     # --- verdicts ---------------------------------------------------------------
 

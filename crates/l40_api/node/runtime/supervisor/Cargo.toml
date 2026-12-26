@@ -22,6 +22,7 @@ dashmap = { workspace = true }
 libc = { workspace = true }
 nix = { workspace = true, features = ["process", "signal", "fs", "user", "sched", "mount", "resource"] }
 pplx-space-artifact-model = { workspace = true }
+jiff = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
@@ -31,10 +32,12 @@ tokio-stream = { workspace = true, features = ["net"] }
 tokio-util = { workspace = true }
 tonic = { workspace = true }
 tracing = { workspace = true }
+uuid = { workspace = true, features = ["v7"] }
 
 # internal
 pplx-space-sandbox-model = { workspace = true }
 pplx-space-atomic-file = { workspace = true }
+pplx-space-cgroup-v2 = { workspace = true }
 pplx-space-execution-common = { workspace = true }
 pplx-space-execution-spec = { workspace = true }
 pplx-space-grpc-server = { workspace = true }

@@ -1538,7 +1538,7 @@ fn is_unavailable_without_transport_failure(status: &Status) -> bool {
         && !pplx_space_common_grpc::is_client_transport_failure(status)
 }
 
-pub(super) fn finish_resident_resume_after_guest_setup(
+pub(crate) fn finish_resident_resume_after_guest_setup(
     db: &crate::db::SharedConnection,
     sandbox_id: &str,
     setup_result: Result<(), Status>,
@@ -1593,6 +1593,7 @@ pub(super) fn finish_resident_resume_after_guest_setup(
             "resident resume completion was superseded by a newer lifecycle state",
         ));
     }
+    crate::usage_reports::sandbox_started(sandbox_id);
     Ok(())
 }
 

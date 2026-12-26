@@ -1078,17 +1078,22 @@ pub(super) async fn stop_sandbox_runtime_with_supervisor(
     let fence = bound
         .or(unbound_cleanup)
         .ok_or_else(|| Status::failed_precondition("runtime stop requires execution identity"))?;
+    let execution_id = fence.current().to_string();
+    service
+        .report_halt_requested(sandbox_id, &execution_id)
+        .await;
     let response = service
         .runtime_supervisor
         .stop_sandbox_runtime(
             pplx_space_node_runtime_core::proto::StopSandboxRuntimeRequest {
                 previous_execution_id: fence.previous().map(|id| id.to_string()),
-                execution_id: fence.current().to_string(),
+                execution_id,
                 sandbox_id: sandbox_id.to_string(),
                 immediate_kill,
             },
         )
         .await?;
+    service.usage_reports.stopped(sandbox_id);
     Ok(response.into_inner().actions)
 }
 

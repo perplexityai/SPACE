@@ -848,7 +848,10 @@ fn restore_checkpoint_state_best_effort(
         crate::db::restore_checkpoint_state(&db, sandbox_id, restore_state)
             .map_err(|error| error.to_string())
     }) {
-        Ok(true) => mark_sandbox_dirty(&ctx.db, sandbox_id),
+        Ok(true) => {
+            mark_sandbox_dirty(&ctx.db, sandbox_id);
+            crate::usage_reports::sandbox_started(sandbox_id);
+        }
         Ok(false) => tracing::warn!(
             sandbox_id,
             %restore_state,
@@ -1072,6 +1075,9 @@ fn finish_checkpoint_success(
         crate::db::restore_checkpoint_state(&db, sandbox_id, previous_state)
             .map_err(|error| error.to_string())?
     };
+    if restored && previous_state == SandboxState::Started {
+        crate::usage_reports::sandbox_started(sandbox_id);
+    }
     if !restored {
         tracing::warn!(
             sandbox_id,

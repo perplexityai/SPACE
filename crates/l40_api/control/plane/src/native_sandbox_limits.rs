@@ -111,6 +111,15 @@ impl NativeSandboxLimits {
             .copied()
             .or(self.default_limit.map(NonZeroU32::get))
     }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(default_limit: Option<u32>, subject_limit: Option<u32>) -> Self {
+        Self {
+            default_limit: default_limit.and_then(NonZeroU32::new),
+            overrides: Arc::new(BTreeMap::new()),
+            subject_limit: subject_limit.and_then(NonZeroU32::new),
+        }
+    }
 }
 
 /// `SPACE_NATIVE_ORG_SANDBOX_LIMIT_OVERRIDES`: a map deserialized by hand so

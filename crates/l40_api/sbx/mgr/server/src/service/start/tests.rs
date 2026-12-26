@@ -77,6 +77,7 @@ fn restore_artifact_as_new_request() -> StartRequest {
             disk_io_max_operations_per_sec: None,
             disk_io_max_bandwidth_mib_per_sec: None,
             volume_encryption: false,
+            ..Default::default()
         }),
         ..Default::default()
     }
@@ -98,6 +99,30 @@ fn restore_artifact_as_new_parses_target_disk_io_assignment() {
             .target_disk_io_limits,
         Some(pplx_space_execution_spec::DiskIoLimits::try_new(5_000, 200).unwrap())
     );
+}
+
+#[test]
+fn restore_artifact_as_new_parses_target_network_policy_seed() {
+    let mut request = restore_artifact_as_new_request();
+    let policy = pplx_space_net_common::NetworkPolicyV1::deny_all();
+    let restore = request.restore_artifact_as_new.as_mut().unwrap();
+    restore.network_policy = Some(crate::service::network_policy::network_policy_to_proto(
+        &policy,
+    ));
+    restore.network_policy_generation = 1;
+    restore.network_policy_authority =
+        pplx_space_net_common::proto::PolicyAuthority::Cluster as i32;
+
+    let context = StartSandboxContext::from_request(&request).unwrap();
+    let seed = context
+        .restore_artifact_as_new
+        .unwrap()
+        .target_network_policy
+        .expect("network policy seed must be parsed");
+
+    assert_eq!(seed.policy, policy);
+    assert_eq!(seed.generation, 1);
+    assert_eq!(seed.authority, crate::db::PolicyAuthority::Cluster);
 }
 
 #[test]
@@ -1479,6 +1504,7 @@ fn a_stopped_target_and_a_fork_cannot_be_requested_together() {
         disk_io_max_operations_per_sec: None,
         disk_io_max_bandwidth_mib_per_sec: None,
         volume_encryption: false,
+        ..Default::default()
     };
     let fork_storage_uri = format!(
         "s3://snapshots/suspend/{source_sandbox_id}/{artifact_snapshot_id}?region=us-east-1"
