@@ -21,5 +21,6 @@ tokio = { workspace = true, features = ["sync"] }
 uuid = { workspace = true, features = ["serde"] }
 
 [dev-dependencies]
+pplx-space-test-env = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt"] }

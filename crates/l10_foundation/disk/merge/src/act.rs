@@ -82,8 +82,10 @@ fn directory_key(directory: &Path) -> PathBuf {
 }
 
 pub(crate) fn is_building(directory: &Path) -> bool {
+    // Before the lock, as the file system can be slow.
+    let key = directory_key(directory);
     builds()
-        .get(&directory_key(directory))
+        .get(&key)
         .is_some_and(|alive| alive.strong_count() > 0)
 }
 

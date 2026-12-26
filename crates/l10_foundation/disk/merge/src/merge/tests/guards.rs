@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 
 use super::support::{FENCE, Fault, Volume, id, six};
+use crate::act::claim_build;
 use crate::{
     ActKind, BuildOutcome, BuildRequest, Committed, Decision, Discarded, Error, Helper, HelperGate,
     JOB_FILE, Stage, VolumeMerge, discard, merged_file_name, merged_temporary_name,
@@ -81,6 +82,19 @@ async fn a_later_layer_under_a_name_of_the_job_stops_the_next_write() {
     let got = v.restart();
     assert!(got.is_err(), "{got:?}");
     assert_eq!(fs::read(&path).unwrap(), SOURCE);
+}
+
+/// Two objects of one directory can both pass the look of `decide` before
+/// either has its claim.
+#[test]
+fn a_directory_gives_one_build_claim_at_a_time() {
+    let v = Volume::new(six());
+    let directory = v.directory.path();
+    let first = claim_build(directory);
+    assert!(first.is_some());
+    assert!(claim_build(directory).is_none());
+    drop(first);
+    assert!(claim_build(directory).is_some());
 }
 
 #[tokio::test]

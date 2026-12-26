@@ -166,6 +166,7 @@ Not here: the three steps on layer files (plan, build and compare) and the code 
 - A clear is final. The control plane keeps the merged layer's id as cleared, also when it had no row for it, and refuses a register of that id that arrives later.
 - The build replaces what an earlier try left, and it does not go on after the process that started it has stopped.
 - Every act is run or dropped. A build, a register or an upload that is dropped counts as a try.
+- No two layers of a list have one file or one key. The helper refuses a run with two such layers.
 - A prepared row can outlive its job: the directory is lost with a boot before the clear was sent, or a discarded job file could not be read. The control plane must be able to remove such a row without this crate.
 
 ## Not done yet
