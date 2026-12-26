@@ -30,8 +30,8 @@ impl SpacedHostClient {
     }
 
     /// Mount the volume of a disk slot at the paths of `request`. Success
-    /// says that every path is mounted. While the slot holds that volume at
-    /// that counter, it is not leaving and no unmount of it was sent, the
+    /// says that every path is mounted. While the slot holds that volume of
+    /// that attachment, it is not leaving and no unmount of it was sent, the
     /// same request again succeeds and changes nothing. A refusal of a
     /// repeat, such as [`VolumeFailure::SlotLeaving`], does not say that the
     /// first call mounted nothing. After a failure, do not take the volume
@@ -42,7 +42,7 @@ impl SpacedHostClient {
     /// An error that carries no [`VolumeFailure`], such as the end of that
     /// wait or a lost connection, does not say what the guest did: it may
     /// still finish the call. Do not free the volume or give it away until
-    /// an unmount with the same volume and counter has succeeded.
+    /// an unmount with the same volume and attachment has succeeded.
     pub async fn mount_volume(
         &self,
         request: MountVolumeRequest,

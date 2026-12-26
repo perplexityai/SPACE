@@ -6,7 +6,7 @@
 //! refused before dispatch.
 //!
 //! No call is sent again after the guest took it. The caller holds the
-//! counter of the volume and decides whether to ask again.
+//! attachment of the volume and decides whether to ask again.
 
 use pplx_space_spaced_guest_protocol::proto::volumes::{
     CheckVolumeMountRequest, CheckVolumeMountResponse, MountVolumeRequest, MountVolumeResponse,

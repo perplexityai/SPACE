@@ -11,16 +11,17 @@
 //! volume, or one directory inside it, by a bind of that directory.
 //!
 //! The guest keeps no record of what a slot holds. Each mount and each
-//! unmount names a volume and a counter value, and the guest asks the host
-//! through [`SlotHost`] what the slot holds before it changes anything. The
-//! call is taken only when the answer is that volume and that counter. The
+//! unmount names a volume, the attachment that put it in the slot and the run
+//! of the VM, and the guest asks the host through [`SlotHost`] what runs and
+//! what the slot holds before it changes anything. The call is taken only
+//! when the answer is that run, that volume and that attachment. The
 //! answer also says whether the volume may be mounted or is leaving: a mount
 //! is taken only of a volume that may be mounted, an unmount of both.
 //!
 //! The one thing the guest notes is the last unmount of each slot that it
-//! answered "done": its volume and its counter value. A mount
+//! answered "done": the volume and the attachment it named. A mount
 //! that names them is refused, whatever the host says, so a mount that comes
-//! after the unmount of its own counter value mounts nothing. The note is in
+//! after the unmount of its own attachment mounts nothing. The note is in
 //! memory: it is gone when the agent starts again, and from then on only the
 //! answer of the host keeps such a mount out.
 //!
@@ -363,12 +364,21 @@ pub enum SlotState {
     Leaving,
 }
 
-/// What the host holds in a slot: a volume, the counter value it was put
-/// there with, and whether the volume may be mounted.
+/// What the host says when it is asked about a slot.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SlotAnswer {
+    /// The VM that runs in the sandbox now. Never empty.
+    pub vm_run_id: String,
+    /// `None` is a slot that holds no volume.
+    pub content: Option<SlotContent>,
+}
+
+/// What the host holds in a slot: a volume, the attachment that put it there,
+/// and whether the volume may be mounted.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SlotContent {
     pub volume_id: String,
-    pub counter: u64,
+    pub attachment_id: String,
     pub state: SlotState,
 }
 
@@ -378,10 +388,10 @@ pub struct NoAnswer;
 
 /// The host of the guest, asked what a slot holds.
 pub trait SlotHost: Send + Sync {
-    /// What the slot holds now. `Ok(None)` is a slot that holds no volume.
+    /// What runs, and what the slot holds now.
     /// `left` is what is left of the time of the call: the host is not
     /// waited for longer than that. `None` is a call with no time.
-    fn slot(&self, slot: u32, left: Option<Duration>) -> Result<Option<SlotContent>, NoAnswer>;
+    fn slot(&self, slot: u32, left: Option<Duration>) -> Result<SlotAnswer, NoAnswer>;
 }
 
 /// The clock that the time of a call is counted on.
@@ -500,28 +510,38 @@ impl Drop for Lock<'_> {
     }
 }
 
-/// Asks the host what the slot holds. The call is taken only when that is the
-/// volume and the counter value the call names. The answer is the state of
-/// that volume; an unmount is taken in each state, a mount is not.
+/// Asks the host what the slot holds. The call is taken only when the host
+/// names the VM run, the volume and the attachment the call names. The answer
+/// is the state of that volume; an unmount is taken in each state, a mount is
+/// not.
 fn taken(
     slot: u32,
     claim: &VolumeClaim,
     host: &dyn SlotHost,
     left: Option<Duration>,
 ) -> Result<SlotState, VolumeError> {
-    match host.slot(slot, left) {
-        Ok(Some(content))
-            if content.volume_id == claim.volume_id() && content.counter == claim.counter() =>
+    let answer = host.slot(slot, left).map_err(|NoAnswer| {
+        VolumeError::new(
+            VolumeFailure::SlotUnconfirmed,
+            "the host did not say what the slot holds; send the call again",
+        )
+    })?;
+    if answer.vm_run_id != claim.vm_run_id() {
+        return Err(VolumeError::new(
+            VolumeFailure::WrongVm,
+            "the call names another VM than the one that runs",
+        ));
+    }
+    match answer.content {
+        Some(content)
+            if content.volume_id == claim.volume_id()
+                && content.attachment_id == claim.attachment_id() =>
         {
             Ok(content.state)
         }
-        Ok(_) => Err(VolumeError::new(
+        _ => Err(VolumeError::new(
             VolumeFailure::SlotMismatch,
-            "the slot does not hold the volume and counter of the call",
-        )),
-        Err(NoAnswer) => Err(VolumeError::new(
-            VolumeFailure::SlotUnconfirmed,
-            "the host did not say what the slot holds; send the call again",
+            "the slot does not hold the volume and attachment of the call",
         )),
     }
 }
@@ -694,14 +714,14 @@ impl<S: VolumeSystem> Volumes<S> {
     ///
     /// Before all of that the call asks `host` what the slot holds, under the
     /// lock of the slot. A call the host does not confirm, a call that names
-    /// another volume or counter than the slot holds, and a call for a volume
+    /// another VM run, volume or attachment than the host does, and a call for a volume
     /// that is leaving the slot read nothing and change nothing in the guest.
     /// So a mount that waited for the lock, or that comes late, mounts
     /// nothing once the host has made the slot "leaving". A call that names
-    /// the volume and counter of the last unmount of the slot that this
+    /// the volume and attachment of the last unmount of the slot that this
     /// guest answered "done" is refused the same way, also when the host
     /// says that the volume may be mounted: a mount after that unmount needs
-    /// a new counter value.
+    /// a new attachment id.
     ///
     /// A request can say how long the call may wait for its turn. The time
     /// runs from the start of the call, through the wait for the call in
@@ -749,7 +769,7 @@ impl<S: VolumeSystem> Volumes<S> {
         if self.unmounted().get(&slot) == Some(request.claim()) {
             return Err(unknown(VolumeError::new(
                 VolumeFailure::SlotLeaving,
-                UNMOUNTED_AT_THIS_COUNTER,
+                UNMOUNTED_ALREADY,
             )));
         }
         // From here the call has its turn and its time limit ends: a mount
@@ -1267,7 +1287,7 @@ impl<S: VolumeSystem> Volumes<S> {
     /// unmount is taken also of a volume that is leaving the slot, so its
     /// repeat is taken too.
     ///
-    /// A call that ends "all off" notes its volume and counter for the slot.
+    /// A call that ends "all off" notes its volume and attachment for the slot.
     /// From then on a mount that names them is refused.
     ///
     /// A request can say how long the call may wait for its turn, as a
@@ -1434,8 +1454,8 @@ const OF_ANOTHER_SLOT: &str = "the device of the slot is mounted for another slo
 
 /// The refusal of a mount that names the claim of the last unmount of its
 /// slot that was answered "done".
-const UNMOUNTED_AT_THIS_COUNTER: &str =
-    "the guest unmounted the volume at this counter; a mount needs a new counter";
+const UNMOUNTED_ALREADY: &str =
+    "the guest unmounted the volume of this attachment; a mount needs a new attachment id";
 
 /// The refusal of a call whose device is not at the base of its slot, in a
 /// guest where the bases do not name every mounted disk of a slot.

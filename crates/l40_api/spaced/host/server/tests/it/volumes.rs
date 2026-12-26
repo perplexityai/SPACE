@@ -75,7 +75,8 @@ fn mount_request() -> MountVolumeRequest {
         slot: 3,
         filesystem_uuid: "0f3c9a52-6d1e-4b7a-9c58-2e4d7f1a8b60".to_owned(),
         volume_id: "vol-host-hop".to_owned(),
-        counter: 7,
+        vm_run_id: "88888888-0000-4000-8000-000000000001".to_owned(),
+        attachment_id: "55555555-0000-4000-8000-000000000001".to_owned(),
         entries: entries(),
         time_left: time_left(20),
     }
@@ -85,7 +86,8 @@ fn unmount_request() -> UnmountVolumeRequest {
     UnmountVolumeRequest {
         slot: 3,
         volume_id: "vol-host-hop".to_owned(),
-        counter: 7,
+        vm_run_id: "88888888-0000-4000-8000-000000000001".to_owned(),
+        attachment_id: "55555555-0000-4000-8000-000000000001".to_owned(),
         time_left: time_left(15),
     }
 }
@@ -249,9 +251,40 @@ async fn a_guest_that_does_not_name_volume_mount_is_refused_before_dispatch() {
     }
 }
 
+/// A guest from before volumes and a host that knows them: the volume calls
+/// are refused, and a call without a volume works before and after them.
+#[tokio::test]
+async fn a_guest_without_volume_mount_still_takes_the_calls_that_need_no_volume() {
+    for (case, platform) in [
+        ("no descriptor", None),
+        ("a guest that does not name it", Some(linux_platform(false))),
+    ] {
+        let hop = Hop::start(platform, None).await;
+
+        for turn in ["before", "after"] {
+            let stat = hop.client.stat("/tmp/test-file".into()).await;
+            let info = stat.expect(case).info.expect("stat info");
+            assert_eq!(info.size_bytes, 321, "{case}: {turn} the volume calls");
+            if turn == "before" {
+                hop.client
+                    .mount_volume(mount_request())
+                    .await
+                    .expect_err("mount refused");
+                hop.client
+                    .unmount_volume(unmount_request())
+                    .await
+                    .expect_err("unmount refused");
+            }
+        }
+
+        assert_eq!(hop.calls(), Vec::new(), "{case}: the guest took a call");
+        hop.stop().await;
+    }
+}
+
 #[tokio::test]
 async fn a_refusal_of_the_guest_keeps_its_reason_and_is_not_sent_again() {
-    // "Ask again", "the slot holds another volume or counter" and "in use".
+    // "Ask again", "the slot holds another volume or attachment" and "in use".
     for failure in [
         VolumeFailure::SlotUnconfirmed,
         VolumeFailure::SlotMismatch,

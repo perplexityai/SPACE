@@ -12,8 +12,8 @@ service Meta {
 }
 
 // What the host holds in the disk slots of this sandbox. A guest takes a
-// mount or an unmount only when the answer is the volume and counter the call
-// names. No answer takes nothing.
+// mount or an unmount only when the answer is the VM run, the volume and the
+// attachment the call names. No answer takes nothing.
 service VolumeSlots {
   rpc Get(space.spaced.volumes.v1.GetVolumeSlotRequest) returns (space.spaced.volumes.v1.GetVolumeSlotResponse);
 }

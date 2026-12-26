@@ -98,6 +98,13 @@ pub(crate) const NEVER_ANSWERED_HOLD: prost_types::Duration = prost_types::Durat
 pub(crate) type HostVolumeSlots =
     std::sync::Arc<std::sync::Mutex<std::collections::HashMap<u32, VolumeSlotContent>>>;
 
+/// The VM a mock bridge host says it runs.
+pub(crate) const VM_RUN_ID: &str = "88888888-0000-4000-8000-000000000001";
+
+/// A slot that holds this volume is asked about with an answer that names no
+/// VM, as that of a host from before the field.
+pub(crate) const NO_VM_NAMED: &str = "volume-no-vm-named";
+
 /// A slot that holds this volume is asked about and never answered.
 pub(crate) const NEVER_ANSWERED: &str = "volume-never-answered";
 
@@ -139,7 +146,17 @@ impl VolumeSlots for MockVolumeSlots {
         {
             std::future::pending::<()>().await;
         }
-        Ok(Response::new(GetVolumeSlotResponse { content }))
+        let named = !content
+            .as_ref()
+            .is_some_and(|content| content.volume_id == NO_VM_NAMED);
+        Ok(Response::new(GetVolumeSlotResponse {
+            content,
+            vm_run_id: if named {
+                VM_RUN_ID.into()
+            } else {
+                String::new()
+            },
+        }))
     }
 }
 

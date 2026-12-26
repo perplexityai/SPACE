@@ -22,9 +22,15 @@ const BASE: &str = "/run/space-volumes/0";
 const FIRST: &str = "0191d8c2-7b5a-7c11-9d3e-5a4b3c2d1e0f";
 const SECOND: &str = "0191d8c2-7b5a-7c11-9d3e-5a4b3c2d1e10";
 const VOLUME_ID: &str = "volume-a";
+const VM_RUN_ID: &str = "88888888-0000-4000-8000-000000000001";
 const NO_CHANGE: [Change; 0] = [];
 const NO_MOUNT: [MountEntry; 0] = [];
 const OTHER_DEVICE: DeviceNumber = DeviceNumber { major: 7, minor: 0 };
+
+/// The id of an attachment of these tests, by its number.
+fn attachment(number: u64) -> String {
+    format!("55555555-0000-4000-8000-{number:012x}")
+}
 
 /// A call that changes the guest.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -137,9 +143,11 @@ struct State {
     table_reads: usize,
     changes: Vec<Change>,
     /// What the host says a slot holds, for each slot a test names. Of every
-    /// other slot it says [`VOLUME_ID`] at counter 1, which is what the
+    /// other slot it says [`VOLUME_ID`] of attachment 1, which is what the
     /// requests of these tests name.
     host_says: HashMap<u32, HostSays>,
+    /// The VM the host says it runs; [`VM_RUN_ID`] unless a test names one.
+    host_runs: Option<String>,
     /// The slots the host was asked about, in order.
     asks: Vec<u32>,
     /// The time the host was given with each question.
@@ -397,32 +405,34 @@ impl Fake {
 }
 
 impl SlotHost for Fake {
-    fn slot(&self, slot: u32, left: Option<Duration>) -> HostSays {
+    fn slot(&self, slot: u32, left: Option<Duration>) -> Result<SlotAnswer, NoAnswer> {
         let mut state = self.state();
         state.asks.push(slot);
         state.asked_for.push(left);
+        let vm_run_id = state.host_runs.as_deref().unwrap_or(VM_RUN_ID).to_owned();
         state
             .host_says
             .get(&slot)
             .cloned()
             .unwrap_or_else(|| Ok(Some(holds(VOLUME_ID, 1))))
+            .map(|content| SlotAnswer { vm_run_id, content })
     }
 }
 
 /// The slot holds that volume, and it may be mounted.
-fn holds(volume_id: &str, counter: u64) -> SlotContent {
+fn holds(volume_id: &str, number: u64) -> SlotContent {
     SlotContent {
         volume_id: volume_id.to_owned(),
-        counter,
+        attachment_id: attachment(number),
         state: SlotState::Mountable,
     }
 }
 
 /// The slot holds that volume, and the host is taking it out.
-fn leaving(volume_id: &str, counter: u64) -> SlotContent {
+fn leaving(volume_id: &str, number: u64) -> SlotContent {
     SlotContent {
         state: SlotState::Leaving,
-        ..holds(volume_id, counter)
+        ..holds(volume_id, number)
     }
 }
 
@@ -778,11 +788,11 @@ fn directory_at(path: &str, subpath: &str) -> VolumeMountEntry {
 }
 
 fn mount_of(slot: u32, uuid: &str, entries: Vec<VolumeMountEntry>) -> VolumeMount {
-    mount_at_counter(1, slot, uuid, entries)
+    mount_of_attachment(1, slot, uuid, entries)
 }
 
-fn mount_at_counter(
-    counter: u64,
+fn mount_of_attachment(
+    number: u64,
     slot: u32,
     uuid: &str,
     entries: Vec<VolumeMountEntry>,
@@ -791,7 +801,8 @@ fn mount_at_counter(
         slot,
         filesystem_uuid: uuid.to_owned(),
         volume_id: VOLUME_ID.to_owned(),
-        counter,
+        vm_run_id: VM_RUN_ID.to_owned(),
+        attachment_id: attachment(number),
         entries,
         time_left: None,
     })
@@ -805,7 +816,8 @@ fn mount_within(time: Duration, slot: u32, uuid: &str, path: &str) -> VolumeMoun
         slot,
         filesystem_uuid: uuid.to_owned(),
         volume_id: VOLUME_ID.to_owned(),
-        counter: 1,
+        vm_run_id: VM_RUN_ID.to_owned(),
+        attachment_id: attachment(1),
         entries: vec![root_at(path)],
         time_left: Some(time.try_into().unwrap()),
     })
@@ -849,7 +861,8 @@ fn unmount_request(slot: u32) -> VolumeUnmount {
     validate_unmount_volume(UnmountVolumeRequest {
         slot,
         volume_id: VOLUME_ID.to_owned(),
-        counter: 1,
+        vm_run_id: VM_RUN_ID.to_owned(),
+        attachment_id: attachment(1),
         time_left: None,
     })
     .unwrap()
@@ -861,7 +874,8 @@ fn unmount_within(time: Duration, slot: u32) -> VolumeUnmount {
     validate_unmount_volume(UnmountVolumeRequest {
         slot,
         volume_id: VOLUME_ID.to_owned(),
-        counter: 1,
+        vm_run_id: VM_RUN_ID.to_owned(),
+        attachment_id: attachment(1),
         time_left: Some(time.try_into().unwrap()),
     })
     .unwrap()
@@ -1750,8 +1764,8 @@ fn an_unmount_of_another_slot_waits_for_a_mount_in_progress() {
 }
 
 /// What the host can say of slot 0 that takes no call for [`VOLUME_ID`] at
-/// counter 1, and the reason of each. A host at counter 2 is the case of an
-/// older call that comes after a newer one.
+/// attachment 1, and the reason of each. A host at attachment 2 is the case
+/// of an older call that comes after a newer one.
 fn answers_that_take_no_call() -> [(&'static str, HostSays, VolumeFailure); 7] {
     [
         (
@@ -1760,7 +1774,7 @@ fn answers_that_take_no_call() -> [(&'static str, HostSays, VolumeFailure); 7] {
             VolumeFailure::SlotMismatch,
         ),
         (
-            "a newer counter of the volume, leaving",
+            "a newer attachment of the volume, leaving",
             Ok(Some(leaving(VOLUME_ID, 2))),
             VolumeFailure::SlotMismatch,
         ),
@@ -1772,12 +1786,12 @@ fn answers_that_take_no_call() -> [(&'static str, HostSays, VolumeFailure); 7] {
             VolumeFailure::SlotMismatch,
         ),
         (
-            "a newer counter",
+            "a newer attachment",
             Ok(Some(holds(VOLUME_ID, 2))),
             VolumeFailure::SlotMismatch,
         ),
         (
-            "a counter the call is ahead of",
+            "an attachment the call is ahead of",
             Ok(Some(holds(VOLUME_ID, 0))),
             VolumeFailure::SlotMismatch,
         ),
@@ -1815,6 +1829,68 @@ fn a_mount_the_host_does_not_take_reads_nothing_and_changes_nothing() {
         assert_eq!(fake.changes(), NO_CHANGE, "{row}");
         assert_eq!(fake.folders(), Vec::<PathBuf>::new(), "{row}");
     }
+}
+
+/// The host holds the volume and the attachment of the call and runs another
+/// VM than the call means. So does a call that names no VM. The guest does
+/// nothing for it, and says so also when the slot is empty or its volume is
+/// leaving.
+#[test]
+fn a_call_for_another_vm_run_is_refused_by_its_name_and_changes_nothing() {
+    let another = "88888888-0000-4000-8000-000000000002";
+    let mount_for = |run: &str| {
+        validate_mount_volume(MountVolumeRequest {
+            slot: 0,
+            filesystem_uuid: FIRST.to_owned(),
+            volume_id: VOLUME_ID.to_owned(),
+            vm_run_id: run.to_owned(),
+            attachment_id: attachment(1),
+            entries: vec![root_at(PATH)],
+            time_left: None,
+        })
+        .unwrap()
+    };
+    let unmount_for = |run: &str| {
+        validate_unmount_volume(UnmountVolumeRequest {
+            slot: 0,
+            volume_id: VOLUME_ID.to_owned(),
+            vm_run_id: run.to_owned(),
+            attachment_id: attachment(1),
+            time_left: None,
+        })
+        .unwrap()
+    };
+    let rows = [
+        ("the volume of the call", Some(holds(VOLUME_ID, 1))),
+        ("the volume, leaving", Some(leaving(VOLUME_ID, 1))),
+        ("an empty slot", None),
+    ];
+    for run in [another, ""] {
+        for (row, content) in rows.clone() {
+            let (volumes, fake) = guest();
+            assert_eq!(volumes.mount(&write_first()), Ok(()), "{row}");
+            let (mounted, changes, reads) = (fake.mount_table(), fake.changes(), fake.reads());
+            fake.state().host_says.insert(0, Ok(content));
+
+            let mount = volumes.mount(&mount_for(run)).unwrap_err();
+            let unmount = volumes.unmount(&unmount_for(run)).unwrap_err();
+
+            assert_eq!(mount.failure(), VolumeFailure::WrongVm, "{run:?} {row}");
+            assert_eq!(mount.aftermath(), NOT_KNOWN, "{run:?} {row}");
+            assert_eq!(unmount.failure(), VolumeFailure::WrongVm, "{run:?} {row}");
+            assert_eq!(fake.mount_table(), mounted, "{run:?} {row}");
+            assert_eq!(fake.changes(), changes, "{run:?} {row}");
+            assert_eq!(fake.reads(), reads, "{run:?} {row}");
+        }
+    }
+
+    // The VM started again: the calls of the run before are refused.
+    let (volumes, fake) = guest();
+    fake.state().host_runs = Some(another.to_owned());
+    let late = volumes.mount(&write_first()).unwrap_err();
+    assert_eq!(late.failure(), VolumeFailure::WrongVm);
+    assert_eq!(fake.changes(), NO_CHANGE);
+    assert_eq!(volumes.mount(&mount_for(another)), Ok(()));
 }
 
 #[test]
@@ -2053,18 +2129,18 @@ fn a_mount_asks_the_host_only_after_the_unmount_in_progress_of_its_slot() {
     assert_eq!(fake.mount_table(), NO_MOUNT);
 }
 
-/// The refusal of a mount that names the volume and counter of the last
+/// The refusal of a mount that names the volume and attachment of the last
 /// unmount of its slot that was answered "done".
 const UNMOUNTED: &str =
-    "the guest unmounted the volume at this counter; a mount needs a new counter";
+    "the guest unmounted the volume of this attachment; a mount needs a new attachment id";
 
-/// The host can say "mountable" for a counter also after the unmount of that
-/// counter: the unmount came with no "leaving" before it, or the host took
+/// The host can say "mountable" for an attachment also after its own
+/// unmount: the unmount came with no "leaving" before it, or the host took
 /// the "leaving" back. The guest notes the unmount that it answered "done",
-/// so the mount of that counter that comes late is refused: it reads nothing
-/// and mounts nothing. A mount at a new counter is taken.
+/// so the mount of that attachment that comes late is refused: it reads
+/// nothing and mounts nothing. A mount of a new attachment is taken.
 #[test]
-fn a_mount_of_the_counter_of_a_done_unmount_is_refused_while_the_host_says_mountable() {
+fn a_mount_of_the_attachment_of_a_done_unmount_is_refused_while_the_host_says_mountable() {
     let (volumes, fake) = guest();
     assert_eq!(volumes.mount(&three_places()), Ok(()));
     assert_eq!(volumes.unmount(&unmount_request(0)), Ok(()));
@@ -2086,14 +2162,14 @@ fn a_mount_of_the_counter_of_a_done_unmount_is_refused_while_the_host_says_mount
     fake.state()
         .host_says
         .insert(0, Ok(Some(holds(VOLUME_ID, 2))));
-    let newer = mount_at_counter(2, 0, FIRST, vec![root_at(PATH)]);
-    assert_eq!(volumes.mount(&newer), Ok(()), "a new counter");
+    let newer = mount_of_attachment(2, 0, FIRST, vec![root_at(PATH)]);
+    assert_eq!(volumes.mount(&newer), Ok(()), "a new attachment");
     assert_eq!(fake.mount_table(), [entry(BASE, "/"), entry(PATH, "/")]);
 }
 
 /// The note is of one slot, and of an unmount that was answered "done",
 /// also one that found nothing mounted. An unmount of slot 0 keeps no mount
-/// of slot 1 out, also when both calls name one volume and one counter, and
+/// of slot 1 out, also when both calls name one volume and one attachment, and
 /// the unmount of slot 1 then keeps the mount of slot 1 out. An unmount that
 /// failed leaves no note, so the same mount is taken again.
 #[test]
@@ -2198,7 +2274,7 @@ impl<'a> SlowHost<'a> {
 }
 
 impl SlotHost for SlowHost<'_> {
-    fn slot(&self, slot: u32, left: Option<Duration>) -> Result<Option<SlotContent>, NoAnswer> {
+    fn slot(&self, slot: u32, left: Option<Duration>) -> Result<SlotAnswer, NoAnswer> {
         if slot == self.slow_slot {
             self.asked.store(true, Ordering::SeqCst);
             let mut let_go = self.let_go.lock().unwrap_or_else(PoisonError::into_inner);
@@ -2762,7 +2838,7 @@ fn a_slot_with_no_call_in_progress_holds_no_lock() {
     assert_eq!(held(), BTreeSet::new(), "after calls that were refused");
 
     assert_eq!(volumes.unmount(&unmount_request(0)), Ok(()));
-    // A mount of slot 0 at the counter of that unmount is refused, so the
+    // A mount of slot 0 of the attachment of that unmount is refused, so the
     // call that dies and the call after it are of slot 1.
     fake.state().host_says.remove(&1);
     let second = mount_of(1, SECOND, vec![root_at("/mnt/two")]);
@@ -4004,7 +4080,7 @@ struct HostBeforeTheBusChanges<'a> {
 }
 
 impl SlotHost for HostBeforeTheBusChanges<'_> {
-    fn slot(&self, slot: u32, left: Option<Duration>) -> HostSays {
+    fn slot(&self, slot: u32, left: Option<Duration>) -> Result<SlotAnswer, NoAnswer> {
         let answer = self.fake.slot(slot, left);
         match self.bus {
             Bus::Stays => {}
@@ -4841,7 +4917,8 @@ fn a_new_claim_after_a_done_unmount_is_not_done_with_no_base() {
     let newer = validate_unmount_volume(UnmountVolumeRequest {
         slot: 0,
         volume_id: VOLUME_ID.to_owned(),
-        counter: 2,
+        vm_run_id: VM_RUN_ID.to_owned(),
+        attachment_id: attachment(2),
         time_left: None,
     })
     .unwrap();
@@ -4920,7 +4997,8 @@ fn what_a_failed_unmount_saw_at_the_base_does_not_count_for_another_claim() {
     let of_b = validate_unmount_volume(UnmountVolumeRequest {
         slot: 0,
         volume_id: "volume-b".to_owned(),
-        counter: 1,
+        vm_run_id: VM_RUN_ID.to_owned(),
+        attachment_id: attachment(1),
         time_left: None,
     })
     .unwrap();

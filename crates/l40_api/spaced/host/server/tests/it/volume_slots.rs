@@ -2,7 +2,7 @@
 //! guest-facing socket and answered by host control.
 
 use crate::bridge_host::{
-    BridgeHostFixture, SlotAnswer, connect_bridge_host, connect_bridge_host_volume_slots,
+    BridgeHostFixture, SlotAnswer, VM_RUN_ID, connect_bridge_host, connect_bridge_host_volume_slots,
 };
 use pplx_space_spaced_guest_protocol::proto::volumes::{
     GetVolumeSlotRequest, GetVolumeSlotResponse, VolumeSlotContent, VolumeSlotState,
@@ -23,19 +23,19 @@ async fn a_slot_question_gets_the_answer_of_host_control_unchanged() {
         None,
         Some(VolumeSlotContent {
             volume_id: "volume-a".to_string(),
-            counter: 7,
+            attachment_id: "55555555-0000-4000-8000-000000000001".to_string(),
             state: VolumeSlotState::Mountable.into(),
         }),
         Some(VolumeSlotContent {
             volume_id: "volume-b".to_string(),
-            counter: u64::MAX,
+            attachment_id: "~".repeat(128),
             state: VolumeSlotState::Leaving.into(),
         }),
         // What an answer means is the guest's to decide, also for a state
         // this host does not know.
         Some(VolumeSlotContent {
             volume_id: String::new(),
-            counter: 0,
+            attachment_id: String::new(),
             state: 99,
         }),
     ];
@@ -49,7 +49,11 @@ async fn a_slot_question_gets_the_answer_of_host_control_unchanged() {
             .await
             .expect("host control answered")
             .into_inner();
-        assert_eq!(answer, GetVolumeSlotResponse { content }, "slot {slot}");
+        let expected = GetVolumeSlotResponse {
+            content,
+            vm_run_id: VM_RUN_ID.to_string(),
+        };
+        assert_eq!(answer, expected, "slot {slot}");
     }
     assert_eq!(fixture.slots.asked(), [3, 4, 5, 6]);
 

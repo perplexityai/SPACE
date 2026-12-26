@@ -141,21 +141,24 @@ pub enum VolumeFailure {
     FilesystemUuidInvalid,
     /// The volume id is missing, too long, or not visible ASCII.
     VolumeIdInvalid,
-    /// The counter is missing or zero.
-    CounterInvalid,
+    /// The attachment id is missing.
+    AttachmentIdInvalid,
     /// The time a call may wait for its turn is zero, negative or no
     /// duration.
     TimeLeftInvalid,
     /// The host did not say what is in the slot. Nothing changed in the
     /// guest; the same call may be sent again.
     SlotUnconfirmed,
-    /// The host holds another volume or another counter in the slot than the
-    /// call names, or nothing. Nothing changed in the guest.
+    /// The call names another VM than the one the host runs, or none. Nothing
+    /// changed in the guest.
+    WrongVm,
+    /// The host holds another volume or another attachment in the slot than
+    /// the call names, or nothing. Nothing changed in the guest.
     SlotMismatch,
-    /// The host holds the volume and the counter of the call in the slot and
-    /// says that the volume is leaving, so the guest does not mount it. Or
-    /// the guest itself answered "done" to an unmount of that volume and
-    /// counter, and a mount after it needs a new counter value. Nothing
+    /// The host holds the volume and the attachment of the call in the slot
+    /// and says that the volume is leaving, so the guest does not mount it.
+    /// Or the guest itself answered "done" to an unmount of that volume and
+    /// attachment, and a mount after it needs a new attachment id. Nothing
     /// changed in the guest.
     SlotLeaving,
     /// The mount path, or a part of it, exists and is not a directory.
@@ -198,7 +201,7 @@ pub enum VolumeFailure {
 }
 
 impl VolumeFailure {
-    pub const ALL: [Self; 27] = [
+    pub const ALL: [Self; 28] = [
         Self::EntriesInvalid,
         Self::EntriesUnsupported,
         Self::AccessInvalid,
@@ -208,9 +211,10 @@ impl VolumeFailure {
         Self::SubpathInvalid,
         Self::FilesystemUuidInvalid,
         Self::VolumeIdInvalid,
-        Self::CounterInvalid,
+        Self::AttachmentIdInvalid,
         Self::TimeLeftInvalid,
         Self::SlotUnconfirmed,
+        Self::WrongVm,
         Self::SlotMismatch,
         Self::SlotLeaving,
         Self::PathNotDirectory,
@@ -240,9 +244,10 @@ impl VolumeFailure {
             Self::SubpathInvalid => "volume-subpath-invalid",
             Self::FilesystemUuidInvalid => "volume-filesystem-uuid-invalid",
             Self::VolumeIdInvalid => "volume-id-invalid",
-            Self::CounterInvalid => "volume-counter-invalid",
+            Self::AttachmentIdInvalid => "volume-attachment-id-invalid",
             Self::TimeLeftInvalid => "volume-time-left-invalid",
             Self::SlotUnconfirmed => "volume-slot-unconfirmed",
+            Self::WrongVm => "volume-wrong-vm",
             Self::SlotMismatch => "volume-slot-mismatch",
             Self::SlotLeaving => "volume-slot-leaving",
             Self::PathNotDirectory => "volume-path-not-directory",
@@ -278,10 +283,11 @@ impl VolumeFailure {
             | Self::SubpathInvalid
             | Self::FilesystemUuidInvalid
             | Self::VolumeIdInvalid
-            | Self::CounterInvalid
+            | Self::AttachmentIdInvalid
             | Self::TimeLeftInvalid => Code::InvalidArgument,
             Self::SlotUnconfirmed => Code::Aborted,
-            Self::SlotMismatch
+            Self::WrongVm
+            | Self::SlotMismatch
             | Self::SlotLeaving
             | Self::PathNotDirectory
             | Self::PathNotEmpty

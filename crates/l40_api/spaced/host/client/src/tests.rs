@@ -350,7 +350,8 @@ fn mount_volume_request() -> volumes::MountVolumeRequest {
         slot: 3,
         filesystem_uuid: "0f3c9a52-6d1e-4b7a-9c58-2e4d7f1a8b60".to_owned(),
         volume_id: "vol-client".to_owned(),
-        counter: 7,
+        vm_run_id: "88888888-0000-4000-8000-000000000001".to_owned(),
+        attachment_id: "55555555-0000-4000-8000-000000000001".to_owned(),
         entries: volume_mount_entries(),
         time_left: time_left(20),
     }
@@ -360,7 +361,8 @@ fn unmount_volume_request() -> volumes::UnmountVolumeRequest {
     volumes::UnmountVolumeRequest {
         slot: 3,
         volume_id: "vol-client".to_owned(),
-        counter: 7,
+        vm_run_id: "88888888-0000-4000-8000-000000000001".to_owned(),
+        attachment_id: "55555555-0000-4000-8000-000000000001".to_owned(),
         time_left: time_left(15),
     }
 }

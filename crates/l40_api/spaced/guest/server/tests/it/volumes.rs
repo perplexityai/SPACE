@@ -30,9 +30,9 @@ use uuid::Uuid;
 
 use crate::guest_meta::duration_from_millis;
 use crate::guest_service::{
-    AWAY_TWICE, BridgeHostCall, HostVolumeSlots, NEVER_ANSWERED, NEVER_ANSWERED_HOLD, connect_uds,
-    create_guest_service_with, create_ready_guest_service_with, start_mock_bridge_host,
-    start_mock_bridge_host_with_slots,
+    AWAY_TWICE, BridgeHostCall, HostVolumeSlots, NEVER_ANSWERED, NEVER_ANSWERED_HOLD, NO_VM_NAMED,
+    VM_RUN_ID, connect_uds, create_guest_service_with, create_ready_guest_service_with,
+    start_mock_bridge_host, start_mock_bridge_host_with_slots,
 };
 
 const FILESYSTEM: &str = "6f1f3c52-7d0b-4a8e-9a55-0d6f5a0c1b2e";
@@ -327,7 +327,7 @@ impl VolumeSystem for FakeSystem {
 }
 
 /// A ready guest on a bridge socket, with the given volume mounts. Its host
-/// holds [`VOLUME_ID`] at counter 1 in slot 0, which is what the requests of
+/// holds [`VOLUME_ID`] of attachment 1 in slot 0, which is what the requests of
 /// these tests name, until a test changes `host_slots`.
 struct Guest {
     channel: tonic::transport::Channel,
@@ -493,7 +493,8 @@ fn mount_request(path: &str, access: VolumeAccess) -> MountVolumeRequest {
         slot: 0,
         filesystem_uuid: FILESYSTEM.into(),
         volume_id: VOLUME_ID.into(),
-        counter: 1,
+        vm_run_id: VM_RUN_ID.into(),
+        attachment_id: attachment(1),
         entries: vec![VolumeMountEntry {
             path: path.into(),
             subpath: None,
@@ -507,25 +508,31 @@ fn unmount_request() -> UnmountVolumeRequest {
     UnmountVolumeRequest {
         slot: 0,
         volume_id: VOLUME_ID.into(),
-        counter: 1,
+        vm_run_id: VM_RUN_ID.into(),
+        attachment_id: attachment(1),
         time_left: None,
     }
 }
 
+/// The id of an attachment of these tests, by its number.
+fn attachment(number: u64) -> String {
+    format!("55555555-0000-4000-8000-{number:012x}")
+}
+
 /// The slot holds that volume, and it may be mounted.
-fn slot_content(volume_id: &str, counter: u64) -> VolumeSlotContent {
+fn slot_content(volume_id: &str, number: u64) -> VolumeSlotContent {
     VolumeSlotContent {
         volume_id: volume_id.into(),
-        counter,
+        attachment_id: attachment(number),
         state: VolumeSlotState::Mountable as i32,
     }
 }
 
 /// The slot holds that volume, and the host is taking it out.
-fn leaving_content(volume_id: &str, counter: u64) -> VolumeSlotContent {
+fn leaving_content(volume_id: &str, number: u64) -> VolumeSlotContent {
     VolumeSlotContent {
         state: VolumeSlotState::Leaving as i32,
-        ..slot_content(volume_id, counter)
+        ..slot_content(volume_id, number)
     }
 }
 
@@ -644,18 +651,19 @@ async fn each_mount_and_unmount_asks_the_host_for_the_slot_of_the_call() {
     guest.stop().await;
 }
 
-/// The calls name [`VOLUME_ID`] at counter 1. A host that holds anything else
+/// The calls name [`VOLUME_ID`] of attachment 1. A host that holds anything else
 /// in the slot takes neither a mount nor an unmount, and the guest calls no
-/// system for them. A host at counter 2 is the case of an older call that
+/// system for them. A host at attachment 2 is the case of an older call that
 /// comes after a newer one.
 #[tokio::test]
-async fn a_call_for_another_volume_or_counter_than_the_host_holds_is_refused_and_calls_no_system() {
+async fn a_call_for_another_volume_or_attachment_than_the_host_holds_is_refused_and_calls_no_system()
+ {
     let rows = [
         ("an empty slot", None),
         ("another volume", Some(slot_content("volume-b", 1))),
-        ("a newer counter", Some(slot_content(VOLUME_ID, 2))),
+        ("a newer attachment", Some(slot_content(VOLUME_ID, 2))),
         (
-            "a counter the call is ahead of",
+            "an attachment the call is ahead of",
             Some(slot_content(VOLUME_ID, 0)),
         ),
     ];
@@ -1296,7 +1304,7 @@ async fn a_mount_that_waits_for_the_unmount_of_its_claim_is_refused_and_mounts_n
     assert_eq!(status.code(), Code::FailedPrecondition);
     assert_eq!(
         status.message(),
-        "the guest unmounted the volume at this counter; a mount needs a new counter"
+        "the guest unmounted the volume of this attachment; a mount needs a new attachment id"
     );
     assert_eq!(VolumeMountAftermath::from_status(&status), NOT_KNOWN);
     assert_eq!(guest.asked_slots(), [0, 0, 0]);
@@ -1344,7 +1352,7 @@ async fn a_volume_that_is_leaving_its_slot_is_unmounted_also_twice_and_is_not_mo
     guest.stop().await;
 }
 
-/// A host that names the volume and the counter and does not say whether
+/// A host that names the volume and the attachment and does not say whether
 /// the volume may be mounted, or says it with a word this guest does not
 /// know, gave no answer: the guest takes neither call and calls no system.
 #[tokio::test]
@@ -1387,6 +1395,44 @@ async fn a_host_that_does_not_say_whether_the_volume_may_be_mounted_gave_no_answ
         assert_eq!(system.all_calls(), 0, "{row}");
         guest.stop().await;
     }
+}
+
+/// A host that does not name the VM it runs, as one from before that field,
+/// gave no answer, whatever it says of the slot.
+#[tokio::test]
+async fn a_host_that_names_no_vm_run_gave_no_answer() {
+    let system = FakeSystem::default();
+    let guest = Guest::start(Some(GuestVolumes::new(system.clone()))).await;
+    guest.host_holds(0, Some(slot_content(NO_VM_NAMED, 1)));
+
+    let mount = guest
+        .volumes()
+        .mount(MountVolumeRequest {
+            volume_id: NO_VM_NAMED.into(),
+            vm_run_id: String::new(),
+            ..mount_request("/data", VolumeAccess::Write)
+        })
+        .await
+        .expect_err("a mount");
+    let unmount = guest
+        .volumes()
+        .unmount(UnmountVolumeRequest {
+            volume_id: NO_VM_NAMED.into(),
+            vm_run_id: String::new(),
+            ..unmount_request()
+        })
+        .await
+        .expect_err("an unmount");
+
+    for status in [mount, unmount] {
+        assert_eq!(
+            VolumeFailure::from_status(&status),
+            Some(VolumeFailure::SlotUnconfirmed)
+        );
+        assert_eq!(status.code(), Code::Aborted);
+    }
+    assert_eq!(system.all_calls(), 0);
+    guest.stop().await;
 }
 
 #[tokio::test]
@@ -1438,23 +1484,23 @@ async fn a_protected_path_is_refused_before_any_system_call() {
     guest.stop().await;
 }
 
-/// Each row is a call that does not say which volume it is for, or at which
-/// counter value.
+/// Each row is a call that does not say which volume it is for, or which
+/// attachment.
 #[tokio::test]
-async fn a_call_that_names_no_volume_or_no_counter_is_refused_before_any_system_call() {
+async fn a_call_that_names_no_volume_or_no_attachment_is_refused_before_any_system_call() {
     let system = FakeSystem::default();
     let guest = Guest::start(Some(GuestVolumes::new(system.clone()))).await;
     let rows = [
-        ("", 1, VolumeFailure::VolumeIdInvalid),
-        (VOLUME_ID, 0, VolumeFailure::CounterInvalid),
+        ("", attachment(1), VolumeFailure::VolumeIdInvalid),
+        (VOLUME_ID, String::new(), VolumeFailure::AttachmentIdInvalid),
     ];
 
-    for (volume_id, counter, expected) in rows {
+    for (volume_id, attachment_id, expected) in rows {
         let mount = guest
             .volumes()
             .mount(MountVolumeRequest {
                 volume_id: volume_id.into(),
-                counter,
+                attachment_id: attachment_id.clone(),
                 ..mount_request("/data", VolumeAccess::Write)
             })
             .await
@@ -1463,7 +1509,7 @@ async fn a_call_that_names_no_volume_or_no_counter_is_refused_before_any_system_
             .volumes()
             .unmount(UnmountVolumeRequest {
                 volume_id: volume_id.into(),
-                counter,
+                attachment_id: attachment_id.clone(),
                 ..unmount_request()
             })
             .await

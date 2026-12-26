@@ -178,8 +178,8 @@ fn volume_failures_keep_their_wire_reason_and_code() {
         ),
         (VolumeIdInvalid, "volume-id-invalid", Code::InvalidArgument),
         (
-            CounterInvalid,
-            "volume-counter-invalid",
+            AttachmentIdInvalid,
+            "volume-attachment-id-invalid",
             Code::InvalidArgument,
         ),
         (
@@ -188,6 +188,7 @@ fn volume_failures_keep_their_wire_reason_and_code() {
             Code::InvalidArgument,
         ),
         (SlotUnconfirmed, "volume-slot-unconfirmed", Code::Aborted),
+        (WrongVm, "volume-wrong-vm", Code::FailedPrecondition),
         (
             SlotMismatch,
             "volume-slot-mismatch",
@@ -295,10 +296,11 @@ fn volume_calls_keep_their_wire_form() {
     // A guest in a dormant snapshot decodes what a newer host sends, so the
     // field numbers and the service name cannot move.
     let mount = MountVolumeRequest {
+        vm_run_id: "r".to_string(),
         slot: 1,
         filesystem_uuid: "u".to_string(),
         volume_id: "v".to_string(),
-        counter: 3,
+        attachment_id: "a".to_string(),
         entries: vec![
             VolumeMountEntry {
                 path: "/d".to_string(),
@@ -319,17 +321,19 @@ fn volume_calls_keep_their_wire_form() {
     assert_eq!(
         mount.encode_to_vec(),
         [
-            0x08, 1, 0x2a, 1, b'u', 0x32, 1, b'v', 0x38, 3, // slot, uuid, id, counter
+            0x08, 1, 0x2a, 1, b'u', 0x32, 1, b'v', // slot, uuid, id
             0x42, 9, 0x0a, 2, b'/', b'd', 0x12, 1, b's', 0x18,
             2, // entry: path, subpath, access
             0x42, 6, 0x0a, 2, b'/', b'e', 0x18, 1, // entry: path, access
             0x4a, 4, 0x08, 30, 0x10, 5, // time left: seconds, nanoseconds
+            0x52, 1, b'r', 0x5a, 1, b'a', // VM run, attachment
         ]
     );
     let unmount = UnmountVolumeRequest {
+        vm_run_id: "r".to_string(),
         slot: 1,
         volume_id: "v".to_string(),
-        counter: 3,
+        attachment_id: "a".to_string(),
         time_left: Some(prost_types::Duration {
             seconds: 30,
             nanos: 5,
@@ -337,12 +341,16 @@ fn volume_calls_keep_their_wire_form() {
     };
     assert_eq!(
         unmount.encode_to_vec(),
-        [0x08, 1, 0x1a, 1, b'v', 0x20, 3, 0x2a, 4, 0x08, 30, 0x10, 5]
+        [
+            0x08, 1, 0x1a, 1, b'v', 0x2a, 4, 0x08, 30, 0x10, 5, // slot, id, time left
+            0x32, 1, b'r', 0x3a, 1, b'a', // VM run, attachment
+        ]
     );
-    // A caller of the older form still sends a path. The guest does not read
-    // it and does not refuse the call.
+    // A caller of the older form still sends a path and a counter. The guest
+    // does not read them and does not refuse the call for them.
     let with_a_path = [
-        0x08, 1, 0x12, 2, b'/', b'd', 0x1a, 1, b'v', 0x20, 3, 0x2a, 4, 0x08, 30, 0x10, 5,
+        0x08, 1, 0x12, 2, b'/', b'd', 0x1a, 1, b'v', 0x20, 3, 0x2a, 4, 0x08, 30, 0x10, 5, 0x32, 1,
+        b'r', 0x3a, 1, b'a',
     ];
     assert_eq!(UnmountVolumeRequest::decode(&with_a_path[..]), Ok(unmount));
     assert_eq!(VolumeAccess::Read as i32, 1);
@@ -366,14 +374,17 @@ fn the_question_of_a_slot_keeps_its_wire_form() {
     let holds = GetVolumeSlotResponse {
         content: Some(VolumeSlotContent {
             volume_id: "v".to_string(),
-            counter: 3,
+            attachment_id: "a".to_string(),
             state: VolumeSlotState::Leaving as i32,
         }),
+        vm_run_id: "r".to_string(),
     };
-    // content: volume id, counter, state
+    // content: volume id, state, attachment; then the VM run
     assert_eq!(
         holds.encode_to_vec(),
-        [0x0a, 7, 0x0a, 1, b'v', 0x10, 3, 0x18, 2]
+        [
+            0x0a, 8, 0x0a, 1, b'v', 0x18, 2, 0x22, 1, b'a', 0x12, 1, b'r'
+        ]
     );
     assert_eq!(VolumeSlotState::Mountable as i32, 1);
     // An answer from before the state has none, and reads as "not said".
@@ -388,8 +399,153 @@ fn the_question_of_a_slot_keeps_its_wire_form() {
     // A slot that holds nothing is the answer with no content.
     assert_eq!(
         GetVolumeSlotResponse::decode(&[][..]),
-        Ok(GetVolumeSlotResponse { content: None })
+        Ok(GetVolumeSlotResponse {
+            content: None,
+            vm_run_id: String::new(),
+        })
     );
+}
+
+/// The messages of the older form, which named a counter where this form names
+/// the VM run and the attachment.
+mod older_form {
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct Mount {
+        #[prost(uint32, tag = "1")]
+        pub slot: u32,
+        #[prost(string, tag = "5")]
+        pub filesystem_uuid: String,
+        #[prost(string, tag = "6")]
+        pub volume_id: String,
+        #[prost(uint64, tag = "7")]
+        pub counter: u64,
+        #[prost(message, repeated, tag = "8")]
+        pub entries: Vec<crate::proto::volumes::VolumeMountEntry>,
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct Unmount {
+        #[prost(uint32, tag = "1")]
+        pub slot: u32,
+        #[prost(string, tag = "3")]
+        pub volume_id: String,
+        #[prost(uint64, tag = "4")]
+        pub counter: u64,
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct SlotContent {
+        #[prost(string, tag = "1")]
+        pub volume_id: String,
+        #[prost(uint64, tag = "2")]
+        pub counter: u64,
+        #[prost(int32, tag = "3")]
+        pub state: i32,
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct SlotAnswer {
+        #[prost(message, optional, tag = "1")]
+        pub content: Option<SlotContent>,
+    }
+}
+
+/// A caller and a guest of the two forms take no volume call from each other.
+/// A call of the older form is refused here by the attachment it does not
+/// name. A call of this form reads in the older form as one with the counter
+/// zero, which that form refuses, and so does the answer of a host.
+#[test]
+fn a_volume_call_between_the_older_form_and_this_one_is_refused_by_name() {
+    use prost::Message;
+
+    use crate::proto::volumes::{
+        GetVolumeSlotResponse, MountVolumeRequest, UnmountVolumeRequest, VolumeAccess,
+        VolumeMountEntry, VolumeSlotContent, VolumeSlotState,
+    };
+    use crate::{validate_mount_volume, validate_unmount_volume};
+
+    let entries = vec![VolumeMountEntry {
+        path: "/data".to_string(),
+        subpath: None,
+        access: VolumeAccess::Write as i32,
+    }];
+    let uuid = "0f3c9a52-6d1e-4b7a-9c58-2e4d7f1a8b60".to_string();
+    let old_mount = older_form::Mount {
+        slot: 1,
+        filesystem_uuid: uuid.clone(),
+        volume_id: "volume-a".to_string(),
+        counter: 3,
+        entries: entries.clone(),
+    };
+    let old_unmount = older_form::Unmount {
+        slot: 1,
+        volume_id: "volume-a".to_string(),
+        counter: 3,
+    };
+    let mount = MountVolumeRequest::decode(&old_mount.encode_to_vec()[..]).unwrap();
+    let unmount = UnmountVolumeRequest::decode(&old_unmount.encode_to_vec()[..]).unwrap();
+    for status in [
+        validate_mount_volume(mount).expect_err("a mount of the older form"),
+        validate_unmount_volume(unmount).expect_err("an unmount of the older form"),
+    ] {
+        assert_eq!(status.code(), Code::InvalidArgument);
+        assert_eq!(
+            VolumeFailure::from_status(&status),
+            Some(VolumeFailure::AttachmentIdInvalid)
+        );
+        assert!(status.message().contains("attachment id"));
+    }
+
+    let mount = MountVolumeRequest {
+        slot: 1,
+        filesystem_uuid: uuid.clone(),
+        volume_id: "volume-a".to_string(),
+        entries: entries.clone(),
+        time_left: None,
+        vm_run_id: "run-a".to_string(),
+        attachment_id: "attachment-a".to_string(),
+    };
+    assert_eq!(
+        older_form::Mount::decode(&mount.encode_to_vec()[..]),
+        Ok(older_form::Mount {
+            counter: 0,
+            ..old_mount
+        })
+    );
+    let unmount = UnmountVolumeRequest {
+        slot: 1,
+        volume_id: "volume-a".to_string(),
+        time_left: None,
+        vm_run_id: "run-a".to_string(),
+        attachment_id: "attachment-a".to_string(),
+    };
+    assert_eq!(
+        older_form::Unmount::decode(&unmount.encode_to_vec()[..]),
+        Ok(older_form::Unmount {
+            counter: 0,
+            ..old_unmount
+        })
+    );
+
+    let old_answer = older_form::SlotAnswer {
+        content: Some(older_form::SlotContent {
+            volume_id: "volume-a".to_string(),
+            counter: 3,
+            state: VolumeSlotState::Mountable as i32,
+        }),
+    };
+    let read = GetVolumeSlotResponse::decode(&old_answer.encode_to_vec()[..]).unwrap();
+    assert_eq!(read.vm_run_id, "", "the older answer names no VM run");
+    let answer = GetVolumeSlotResponse {
+        content: Some(VolumeSlotContent {
+            volume_id: "volume-a".to_string(),
+            state: VolumeSlotState::Mountable as i32,
+            attachment_id: "attachment-a".to_string(),
+        }),
+        vm_run_id: "run-a".to_string(),
+    };
+    let read = older_form::SlotAnswer::decode(&answer.encode_to_vec()[..]).unwrap();
+    assert_eq!(read.content.map(|content| content.counter), Some(0));
 }
 
 #[test]
@@ -419,8 +575,8 @@ fn the_mount_check_keeps_its_wire_form() {
 
 /// The single path, access and subpath of the first form of the two requests
 /// are gone, and their numbers carry nothing: a request in that form reads as
-/// one with no entry, and the slot, the file system, the volume and the
-/// counter read as before.
+/// one with no entry, and the slot, the file system, the volume, the VM run
+/// and the attachment read as before.
 #[test]
 fn a_request_in_the_single_path_form_reads_as_one_with_no_entry() {
     use prost::Message;
@@ -430,7 +586,7 @@ fn a_request_in_the_single_path_form_reads_as_one_with_no_entry() {
     let mount = MountVolumeRequest::decode(
         [
             0x08, 1, 0x12, 2, b'/', b'd', 0x18, 2, 0x22, 1, b's', 0x2a, 1, b'u', 0x32, 1, b'v',
-            0x38, 3,
+            0x52, 1, b'r', 0x5a, 1, b'a',
         ]
         .as_slice(),
     )
@@ -441,7 +597,8 @@ fn a_request_in_the_single_path_form_reads_as_one_with_no_entry() {
             slot: 1,
             filesystem_uuid: "u".to_string(),
             volume_id: "v".to_string(),
-            counter: 3,
+            vm_run_id: "r".to_string(),
+            attachment_id: "a".to_string(),
             entries: Vec::new(),
             time_left: None,
         }

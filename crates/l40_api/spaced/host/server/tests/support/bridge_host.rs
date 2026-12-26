@@ -136,6 +136,9 @@ impl HostControl for MockHostControl {
     }
 }
 
+/// The VM the host-control side of the fixture says it runs.
+pub(crate) const VM_RUN_ID: &str = "88888888-0000-4000-8000-000000000001";
+
 /// What the host-control side of the fixture answers a slot question with.
 #[derive(Clone)]
 pub(crate) enum SlotAnswer {
@@ -202,7 +205,10 @@ impl HostControlVolumeSlots for MockVolumeSlots {
         let held = matches!(answer, SlotAnswer::Never).then(|| HeldQuestion(self.0.clone()));
         self.0.asked.lock().unwrap().push(request.into_inner().slot);
         match answer {
-            SlotAnswer::Content(content) => Ok(Response::new(GetVolumeSlotResponse { content })),
+            SlotAnswer::Content(content) => Ok(Response::new(GetVolumeSlotResponse {
+                content,
+                vm_run_id: VM_RUN_ID.to_string(),
+            })),
             SlotAnswer::Fails(status) => Err(status),
             SlotAnswer::Never => {
                 let _held = held;

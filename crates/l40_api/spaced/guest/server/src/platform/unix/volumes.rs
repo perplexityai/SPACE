@@ -15,7 +15,8 @@ use pplx_space_spaced_guest_protocol::{
     validate_check_volume_mount, validate_mount_volume, validate_unmount_volume,
 };
 use pplx_space_spaced_guest_volume_mount::{
-    MountError, NoAnswer, SlotContent, SlotHost, SlotState, VolumeError, VolumeSystem, Volumes,
+    MountError, NoAnswer, SlotAnswer, SlotContent, SlotHost, SlotState, VolumeError, VolumeSystem,
+    Volumes,
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tonic::{Request, Response, Status};
@@ -120,11 +121,7 @@ struct BridgeSlotHost {
 impl SlotHost for BridgeSlotHost {
     /// Every failure of the call is "no answer": a host that is away, one
     /// that does not know the question, and one that is too slow.
-    fn slot(
-        &self,
-        slot: u32,
-        left: Option<std::time::Duration>,
-    ) -> Result<Option<SlotContent>, NoAnswer> {
+    fn slot(&self, slot: u32, left: Option<std::time::Duration>) -> Result<SlotAnswer, NoAnswer> {
         // The call runs on the runtime, and this thread only waits for it.
         let service = self.service.clone();
         // Set here, so that a question that starts late has no more time.
@@ -141,10 +138,18 @@ impl SlotHost for BridgeSlotHost {
             // The call was cut off, as when the agent stops.
             .unwrap_or_else(|cut| Err(Status::cancelled(cut.to_string())));
         match answer {
+            Ok(answer) if answer.vm_run_id.is_empty() => {
+                tracing::warn!(slot, "the host did not say which VM runs");
+                Err(NoAnswer)
+            }
             Ok(answer) => answer
                 .content
                 .map(slot_content)
                 .transpose()
+                .map(|content| SlotAnswer {
+                    vm_run_id: answer.vm_run_id,
+                    content,
+                })
                 .inspect_err(|NoAnswer| {
                     tracing::warn!(
                         slot,
@@ -174,7 +179,7 @@ fn slot_content(content: VolumeSlotContent) -> Result<SlotContent, NoAnswer> {
     };
     Ok(SlotContent {
         volume_id: content.volume_id,
-        counter: content.counter,
+        attachment_id: content.attachment_id,
         state,
     })
 }

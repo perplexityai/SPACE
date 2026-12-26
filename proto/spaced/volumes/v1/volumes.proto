@@ -36,8 +36,8 @@ message MountVolumeRequest {
   // Fields of an older form of this message. The guest does not read them: a
   // caller that still sets one has it dropped without an error, also beside
   // `entries`.
-  reserved 2, 3, 4;
-  reserved "path", "access", "subpath";
+  reserved 2, 3, 4, 7;
+  reserved "path", "access", "subpath", "counter";
 
   // Zero-based index of the disk slot whose block device is mounted. The
   // guest finds the device by its place on the bus: slot 0 is the first
@@ -54,8 +54,6 @@ message MountVolumeRequest {
   // Id of the volume the caller put in the slot: 1 to 128 visible ASCII
   // characters. The guest compares it and reads nothing else from it.
   string volume_id = 6;
-  // The counter value of the volume that this call carries. Never zero.
-  uint64 counter = 7;
   // The places the volume is mounted at, 1 to 16. No path may equal another
   // or be inside another. Two entries may name the same subpath, and the
   // root may stand beside a subpath. A call that succeeds has mounted all of
@@ -83,6 +81,16 @@ message MountVolumeRequest {
   // waits have no limit. A time that is zero or negative is refused with
   // `volume-time-left-invalid`.
   optional google.protobuf.Duration time_left = 9;
+  // The VM the caller means: the random UUID, lower case with hyphens, made by
+  // the sandbox manager at each VM start. Required. The guest compares it with
+  // the one the host names in its answer about the slot. It answers another or
+  // an empty one with FAILED_PRECONDITION and the reason volume-wrong-vm, and
+  // does nothing.
+  string vm_run_id = 10;
+  // Id of the attachment that put the volume in the slot: 1 to 128 visible
+  // ASCII characters. The guest compares it and reads nothing else from it. An
+  // id is never used for a second attachment.
+  string attachment_id = 11;
 }
 message MountVolumeResponse {}
 
@@ -127,22 +135,26 @@ message VolumeOwner {
 // not seen. A repeat succeeds and changes nothing. A mount that is in use
 // stays, and the call fails.
 message UnmountVolumeRequest {
-  reserved 2;
-  reserved "path";
+  reserved 2, 4;
+  reserved "path", "counter";
 
   // The slot whose device is unmounted. A mount of another device is left
   // alone.
   uint32 slot = 1;
   // Id of the volume the caller put in the slot, as in a mount.
   string volume_id = 3;
-  // The counter value of the volume that this call carries. Never zero.
-  uint64 counter = 4;
   // How long the call may wait for its turn, as `time_left` of a mount
   // request. An unmount waits as a mount does. An unmount whose time ends
   // before it has its turn fails with `volume-deadline-exceeded`: it took
   // nothing off and changed nothing. An unmount that has its turn runs to
   // its end, also past this time, and answers what it did.
   optional google.protobuf.Duration time_left = 5;
+  // The VM the caller means: the random UUID, lower case with hyphens, made by
+  // the sandbox manager at each VM start. Required. Checked as in a
+  // mount.
+  string vm_run_id = 6;
+  // Id of the attachment that put the volume in the slot, as in a mount.
+  string attachment_id = 7;
 }
 message UnmountVolumeResponse {}
 
@@ -156,6 +168,11 @@ message GetVolumeSlotRequest {
 message GetVolumeSlotResponse {
   // What the slot holds. Absent is a slot that holds no volume.
   VolumeSlotContent content = 1;
+  // The VM that runs in this sandbox now, as `vm_run_id` of a mount request.
+  // The guest cannot name its own run, so it takes the host's word for it. An
+  // answer without it is no answer: the call fails with
+  // `volume-slot-unconfirmed`.
+  string vm_run_id = 2;
 }
 
 // Whether the volume in a slot may be mounted.
@@ -168,24 +185,28 @@ enum VolumeSlotState {
   VOLUME_SLOT_STATE_LEAVING = 2;
 }
 
-// The volume in a slot, the counter value it was put there with, and whether
-// it may be mounted.
+// The volume in a slot, the attachment that put it there, and whether it may
+// be mounted.
 message VolumeSlotContent {
+  reserved 2;
+  reserved "counter";
+
   string volume_id = 1;
-  uint64 counter = 2;
   // The guest takes a mount of the volume only on MOUNTABLE and refuses it on
   // LEAVING with `volume-slot-leaving`. It takes an unmount on both, so the
   // repeat of an unmount is still taken.
   //
-  // The guest notes one thing of the calls it answered: for each slot, the
-  // volume and counter of the last unmount it answered "done". It refuses a
-  // mount of that volume and counter with `volume-slot-leaving`, also on
-  // MOUNTABLE, so a mount after that unmount needs a new counter value. The
-  // note is in the memory of the guest agent and is gone when the agent
-  // starts again. From then on a mount that waited, or that comes late,
-  // mounts nothing after an unmount of the same volume and counter only when
-  // the host made the state LEAVING before it sent that unmount and does not
-  // make it MOUNTABLE again for that counter. That is the host's rule; the
-  // guest cannot check it.
+  // The guest notes, for each slot, the volume and attachment of the last
+  // unmount it answered "done". It refuses a mount of that volume and
+  // attachment with `volume-slot-leaving`, also on MOUNTABLE, so a mount after
+  // that unmount needs a new attachment id. The note is in the memory of the
+  // guest agent and is gone when the agent starts again. From then on a mount
+  // that waited, or that comes late, mounts nothing after an unmount of the
+  // same volume and attachment only when the host made the state LEAVING
+  // before it sent that unmount and does not make it MOUNTABLE again for that
+  // attachment. That is the host's rule; the guest cannot check it.
   VolumeSlotState state = 3;
+  // The attachment that put the volume in the slot, as `attachment_id` of a
+  // mount request.
+  string attachment_id = 4;
 }
