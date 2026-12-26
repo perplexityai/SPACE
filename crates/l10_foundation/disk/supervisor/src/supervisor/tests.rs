@@ -57,6 +57,7 @@ fn written(spec: &VolumeSpec, device_id: u32, owner_tag: u64, phase: Phase) -> O
         at_rest: false,
         flushed_at_stop: false,
         file_system_made: true,
+        writes_in_doubt: false,
         recoveries: Vec::new(),
         deleted: false,
     })

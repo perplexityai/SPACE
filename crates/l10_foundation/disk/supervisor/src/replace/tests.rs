@@ -658,6 +658,7 @@ async fn a_volume_that_may_have_been_written_gets_no_mark() {
             at_rest: false,
             flushed_at_stop: false,
             file_system_made: true,
+            writes_in_doubt: false,
             recoveries,
             deleted: false,
         };

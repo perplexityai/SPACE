@@ -2526,3 +2526,22 @@ fn a_remove_of_stored_layers_leaves_a_record_with_a_layer_that_has_no_key() {
     assert!(!dir.remove_stored(&new.identity()).unwrap());
     assert_eq!(file(&temp).0, before);
 }
+
+#[test]
+fn a_record_whose_writes_are_in_doubt_takes_no_step_that_calls_them_good() {
+    let start = record(1);
+    let (temp, dir) = with(&start);
+    let identity = start.identity();
+    dir.set_phase(&identity, Phase::Stopping).unwrap();
+    dir.set_writes_in_doubt(&identity).unwrap();
+    let before = file(&temp);
+    let seal = dir.seal(&identity, id(1000), sealed(1000), next(1001));
+    assert_refused!(seal, RecordError::VolumeFailed(FailReason::FlushFailed));
+    let mark = dir.set_flushed_at_stop(&identity);
+    assert_refused!(mark, RecordError::VolumeFailed(FailReason::FlushFailed));
+    let rest = dir.rest(&identity, id(1000));
+    assert_refused!(rest, RecordError::VolumeFailed(FailReason::FlushFailed));
+    let again = dir.start_again_as(&identity, start.owner_tag + 1, 5);
+    assert_refused!(again, RecordError::VolumeFailed(FailReason::FlushFailed));
+    assert_eq!(file(&temp), before);
+}

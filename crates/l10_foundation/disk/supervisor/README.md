@@ -254,7 +254,8 @@ own process as a library.
 
 A flush, and the last close, of a block device whose program stopped can wait
 without limit. So each sync runs on a thread of its own, the device is closed
-on one, and no verb, lock or `close` waits for either. A sync that is stuck
+on one, and no verb or lock waits for either. `close` waits for a sync only as
+the limits below say. A sync that is stuck
 keeps the device open until it returns, also after a stop. `close` does not
 give up the open devices: they are closed when the supervisor is dropped.
 
@@ -299,7 +300,11 @@ limit means no limit.
   directories with no record.
 - A failed sync that finds no record, after a `forget`, is only logged and
   counted. The write file can still be there.
-- `close` does not wait for a sync that runs.
+- `close` waits for a sync that runs no longer than the control limit, and at
+  most half of its own limit. A sync that still runs can then fail with nobody
+  to hear it: the record says `writes_in_doubt`, the volume reads as a failed
+  flush from then on, and no save of it is called good. Such a volume is not
+  brought back to good, also when the sync later ends well.
 - What a guest sees when its volume fails, and while a flush waits, is not
   shown.
 - A sync error that comes between the end of one supervisor and the open of

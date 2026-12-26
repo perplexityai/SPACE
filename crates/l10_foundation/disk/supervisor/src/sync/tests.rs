@@ -2363,3 +2363,51 @@ fn a_sync_answers_at_its_limit_while_the_read_of_its_record_hangs() {
         assert_eq!(synced.unwrap(), Synced::NotInTime);
     });
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_close_that_leaves_a_sync_running_says_the_writes_are_in_doubt() {
+    let rig = Rig::new();
+    let (supervisor, spec) = served(&rig).await;
+    rig.sync.syncs.held.store(true, SeqCst);
+    let call = syncing(&rig, &supervisor, spec.id, 1).await;
+    let closed = timeout(60 * SECOND, supervisor.close()).await;
+    closed.expect("the close waits a short time only").unwrap();
+    assert!(rig.record(spec.id).unwrap().writes_in_doubt);
+    call.abort();
+    let (next, report) = rig.opened().await;
+    assert_eq!(report.volumes, [(spec.id, Found::FlushFailed)]);
+    let state = Some(VolumeState::Failed(FailReason::FlushFailed));
+    assert_eq!(next.state(spec.id), state);
+    assert_eq!(next.sync_device(spec.id, SECOND).await.unwrap(), FAILED);
+    let stopped = next.stop(spec.id, StopMode::Clean).await.unwrap();
+    assert_eq!(stopped.flush, LastFlush::Failed);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_sync_that_ends_while_the_close_waits_for_it_leaves_no_doubt() {
+    let rig = Rig::new();
+    let (supervisor, spec) = served(&rig).await;
+    rig.sync.syncs.held.store(true, SeqCst);
+    let call = syncing(&rig, &supervisor, spec.id, 1).await;
+    let other = supervisor.clone();
+    let closing = tokio::spawn(async move { other.close().await });
+    while supervisor.inner.usable().is_ok() {
+        tokio::task::yield_now().await;
+    }
+    rig.sync.syncs.release.notify_one();
+    closing.await.unwrap().unwrap();
+    assert!(!rig.record(spec.id).unwrap().writes_in_doubt);
+    drop(call);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_close_that_cannot_write_the_doubt_names_the_volume() {
+    let rig = Rig::new();
+    let (supervisor, spec) = served(&rig).await;
+    rig.sync.syncs.held.store(true, SeqCst);
+    let call = syncing(&rig, &supervisor, spec.id, 1).await;
+    lock(&supervisor.inner.unwritable).insert(spec.id);
+    let closed = supervisor.close().await;
+    assert_eq!(closed, unrecorded(&[spec.id]));
+    call.abort();
+}

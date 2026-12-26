@@ -149,6 +149,11 @@ fn drop_on_own_thread<T: Send + 'static>(value: T) {
     drop(thread.spawn(move || drop(ManuallyDrop::into_inner(value))));
 }
 
+/// A job that has answered, or ended with no answer, is over.
+pub(crate) fn runs_sync(job: &Job) -> bool {
+    job.borrow().is_none() && job.has_changed().is_ok()
+}
+
 /// The supervisor's hold of one device. Whoever drops the last handle to it
 /// waits for no close.
 pub(crate) struct Hold {
@@ -635,6 +640,10 @@ impl Inner {
     fn join(inner: &Arc<Self>, volume: Uuid, hold: Arc<Hold>, serve: ServeId) -> Option<Job> {
         let mut entries = inner.entries();
         let entry = entries.get_mut(&volume)?;
+        // Under the lock: a close sees every sync that began before it.
+        if inner.closing() {
+            return None;
+        }
         if !entry
             .held
             .as_ref()
@@ -642,13 +651,15 @@ impl Inner {
         {
             return None;
         }
-        // A job that has answered, or ended with no answer, is over.
-        let runs = |job: &&Job| job.borrow().is_none() && job.has_changed().is_ok();
-        if let Some(job) = entry.job.as_ref().filter(runs) {
+        if let Some(job) = entry.job.as_ref().filter(|job| runs_sync(job)) {
             return Some(job.clone());
         }
         let (answer, job) = watch::channel(None);
         entry.job = Some(job.clone());
+        let mut syncing = inner.syncing();
+        syncing.retain(|(_, _, job)| runs_sync(job));
+        syncing.push((volume, serve, job.clone()));
+        drop(syncing);
         let inner = Arc::clone(inner);
         tokio::spawn(async move {
             let turn = hold.turn.lock().await;

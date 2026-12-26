@@ -130,6 +130,12 @@ pub struct Record {
     /// that has it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub flushed_at_stop: bool,
+    /// A close left while a sync of the device still ran: whether that flush
+    /// failed will not be heard. The volume counts as one whose flush failed.
+    /// The file leaves the field out when it is false, and a reader that does
+    /// not know the field refuses a record that has it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub writes_in_doubt: bool,
     /// The caller has said that the making of the volume's file system
     /// ended. It is written before the first program that is told so starts,
     /// and it does not go back for the same write file. `false` says that it
