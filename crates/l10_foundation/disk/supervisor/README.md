@@ -28,7 +28,8 @@ own process as a library.
   other numbers after the open, or whose program no longer says our ID and tag;
   `ThreadSync` also refuses what is not a block device with the endpoint's
   numbers. A volume whose record is failed is refused with its reason. A
-  serve repeated after its program is gone ends the old device first.
+  serve repeated while the record still starts, after its program is gone,
+  ends the old device first.
 - `rest` puts a volume at rest, so that it can be served again in this boot.
   The caller has sealed the write file and unbound the device. The device is
   synced, the program is asked to come to rest, and only when both ended well
@@ -107,6 +108,10 @@ program, for both sides. A program takes three requests:
 - `stop`: end the serving.
 - `rest`: take no further write, unless the write file holds writes since
   the last seal. `rest` sends it.
+
+A caller that writes a layer's file never gives a file name of the volume
+to other bytes: the record refuses only names of the record that it
+replaces.
 
 `fail_flush` notes the failure in memory before it reads or waits, so no sync
 is done after it, also when the call is an error.

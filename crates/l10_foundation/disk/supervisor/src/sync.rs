@@ -287,7 +287,9 @@ impl Supervisor {
     /// Fails a volume whose program says that a flush failed. When the call
     /// returns `Ok`, the record says failed; a record that had failed before
     /// keeps its reason. The failure is noted in memory before anything that
-    /// can fail or wait, so an error of this call does not forget it.
+    /// can fail or wait, so an error of this call does not forget it. It is
+    /// of the serve at the time of the call: one that replaced it gets
+    /// nothing, and with none then, a later one is [`Error::NoRecord`].
     pub async fn fail_flush(&self, volume: Uuid) -> Result<(), Error> {
         Self::own(self.clone().fail_flush_now(volume)).await
     }
@@ -308,7 +310,15 @@ impl Supervisor {
         let _held = gate.lock().await;
         let record = inner.read(volume).await?;
         let record = record.ok_or(Error::NoRecord { volume })?;
-        inner.fail(volume, serve_of(&record)).await.map(drop)
+        let serve = match serve {
+            Some(serve) => serve,
+            // A serve that came after this call is not the reported one.
+            None if inner.entries().contains_key(&volume) => {
+                return Err(Error::NoRecord { volume });
+            }
+            None => serve_of(&record),
+        };
+        inner.fail(volume, serve).await.map(drop)
     }
 }
 
@@ -420,9 +430,15 @@ impl Inner {
     /// Notes a failed flush in memory. `true` when a close has looked for
     /// such failures already, so that it did not see this one.
     fn note_flush_failed(&self, volume: Uuid, serve: ServeId) -> bool {
-        let mut entries = self.entries();
-        if let Some(entry) = entries.get_mut(&volume) {
-            entry.flush_failed |= (entry.device_id, entry.owner_tag) == serve;
+        let mut news = false;
+        if let Some(entry) = self.entries().get_mut(&volume)
+            && (entry.device_id, entry.owner_tag) == serve
+        {
+            news = !std::mem::replace(&mut entry.flush_failed, true);
+        }
+        // Its state reads as failed from here on.
+        if news {
+            self.changed();
         }
         self.close_looked.load(SeqCst)
     }
