@@ -1082,6 +1082,200 @@ async fn project_ready_backup(pool: &PgPool, snapshot_id: SnapshotId) -> TestRes
     Ok(projected)
 }
 
+async fn mark_deleting(
+    pool: &PgPool,
+    sandbox_id: SandboxId,
+) -> TestResult<Option<pplx_space_sandbox_store::delete::DeletingMark>> {
+    let mut tx = pool.begin().await?;
+    let mark =
+        pplx_space_sandbox_store::delete::mark_deleting_with_undo(&mut *tx, sandbox_id).await?;
+    tx.commit().await?;
+    Ok(mark)
+}
+
+/// A user delete that fails while the node is suspending the sandbox leaves
+/// the suspend able to finish. The capture registers, the delete marks the
+/// row `deleting` (so the node's report moves nothing), and the delete puts
+/// the lifecycle back. The node's next `suspended` report, or its backup
+/// turning ready, then still unplaces the row and retires its execution, as
+/// it would have without the delete.
+#[tokio::test(flavor = "current_thread")]
+async fn a_failed_delete_does_not_strand_the_suspend_it_raced() -> TestResult {
+    #[derive(Debug, Clone, Copy)]
+    enum Completion {
+        Report,
+        ReadyBackup,
+    }
+    let db = pg_test_db().await?;
+    let pool = &db.pool;
+    let node_id = ready_node(pool).await?;
+
+    let mut mismatches = Vec::new();
+    for (stored, lifecycle) in [
+        ("started", SandboxLifecycle::Started),
+        ("paused", SandboxLifecycle::Paused),
+        ("suspending", SandboxLifecycle::Suspending),
+    ] {
+        for completion in [Completion::Report, Completion::ReadyBackup] {
+            let (sandbox_id, before) = insert_running(pool, node_id, stored).await?;
+            let snapshot_id = insert_ready_suspend_snapshot(pool, sandbox_id, node_id).await?;
+            let mut report = published_sandbox_state(sandbox_id, "suspended");
+            if lifecycle == SandboxLifecycle::Suspending {
+                let artifact_id = pin_snapshot_artifact(pool, sandbox_id, snapshot_id).await?;
+                report.current_local_artifact_id = Some(artifact_id.to_string());
+                report.current_local_artifact_kind =
+                    Some(pplx_space_sbx_mgr_client::proto::ArtifactKind::Full as i32);
+                report.current_local_artifact_origin =
+                    Some(pplx_space_sbx_mgr_client::proto::ArtifactOrigin::Suspend as i32);
+                compare_and_set_active_state(pool, sandbox_id, 7, "suspended", "running")
+                    .await?
+                    .ok_or("no running execution to suspend")?;
+            }
+
+            let mark = mark_deleting(pool, sandbox_id).await?;
+            publish(pool, node_id, report.clone()).await?;
+            assert_eq!(row(pool, sandbox_id).await?.lifecycle, "deleting");
+            assert!(
+                pplx_space_sandbox_store::delete::restore_after_failed_delete(
+                    &Db::from(pool.clone()),
+                    sandbox_id,
+                    lifecycle,
+                    mark,
+                )
+                .await?
+            );
+
+            match completion {
+                Completion::Report => publish(pool, node_id, report).await?,
+                Completion::ReadyBackup => {
+                    project_ready_backup(pool, snapshot_id).await?;
+                }
+            }
+
+            let expected = Row {
+                lifecycle: "suspended".to_owned(),
+                placement: "unplaced".to_owned(),
+                active_node_id: None,
+                target_node_id: Some(node_id),
+                execution_active: Some(false),
+                execution_state: Some("suspended".to_owned()),
+                ..before
+            };
+            let actual = row(pool, sandbox_id).await?;
+            if actual != expected {
+                mismatches.push(format!("{stored}, {completion:?}: {actual:?}"));
+            }
+        }
+    }
+    assert!(mismatches.is_empty(), "{mismatches:#?}");
+    Ok(())
+}
+
+/// A failed delete doesn't make an older capture count: one registered before
+/// the row's last lifecycle change still can't suspend it.
+#[tokio::test(flavor = "current_thread")]
+async fn a_failed_delete_does_not_admit_a_capture_from_before_the_last_wake() -> TestResult {
+    let db = pg_test_db().await?;
+    let pool = &db.pool;
+    let node_id = ready_node(pool).await?;
+    let (sandbox_id, _) = insert_running(pool, node_id, "paused").await?;
+    let snapshot_id = insert_ready_suspend_snapshot(pool, sandbox_id, node_id).await?;
+    assert!(stamp_action_lifecycle(pool, sandbox_id, ActionStamp::Resume).await?);
+    let before = row(pool, sandbox_id).await?;
+    assert_eq!(before.lifecycle, "started");
+
+    let mark = mark_deleting(pool, sandbox_id).await?;
+    assert!(
+        pplx_space_sandbox_store::delete::restore_after_failed_delete(
+            &Db::from(pool.clone()),
+            sandbox_id,
+            SandboxLifecycle::Started,
+            mark,
+        )
+        .await?
+    );
+    publish(
+        pool,
+        node_id,
+        published_sandbox_state(sandbox_id, "suspended"),
+    )
+    .await?;
+    project_ready_backup(pool, snapshot_id).await?;
+
+    assert_eq!(row(pool, sandbox_id).await?, before);
+    Ok(())
+}
+
+/// A failed delete of a `suspended` sandbox doesn't make its backup look
+/// stale. A wake still has its restore source, and once the node is gone the
+/// drain still adopts the remote copy. Only a row that names no artifact has
+/// its backup compared with `lifecycle_changed_at`; one that names it is
+/// matched by the artifact.
+#[rstest::rstest]
+#[case::the_row_names_its_artifact(true)]
+#[case::the_row_names_no_artifact(false)]
+#[tokio::test(flavor = "current_thread")]
+async fn a_failed_delete_of_a_suspended_sandbox_keeps_its_backup_current(
+    #[case] names_artifact: bool,
+) -> TestResult {
+    let db = pg_test_db().await?;
+    let pool = &db.pool;
+    let node_id = ready_node(pool).await?;
+    let sandbox_id = SandboxId::new();
+    insert_active_sandbox_with_managed_by(pool, sandbox_id, node_id, "suspended", "k8s").await?;
+    // Suspended an hour ago, its backup registered since.
+    sqlx::query(sql!(
+        "UPDATE sandboxes
+            SET placement = 'unplaced', target_node_id = $2, active_node_id = NULL,
+                lifecycle_changed_at = NOW() - INTERVAL '1 hour'
+          WHERE id = $1"
+    ))
+    .bind(sandbox_id)
+    .bind(node_id)
+    .execute(pool)
+    .await?;
+    let snapshot_id = insert_ready_suspend_snapshot(pool, sandbox_id, node_id).await?;
+    if names_artifact {
+        pin_snapshot_artifact(pool, sandbox_id, snapshot_id).await?;
+    }
+    let restorable = pplx_space_sandbox_store::durably_restorable(pool, sandbox_id).await?;
+    assert!(restorable);
+
+    let mark = mark_deleting(pool, sandbox_id).await?;
+    assert!(
+        pplx_space_sandbox_store::delete::restore_after_failed_delete(
+            &Db::from(pool.clone()),
+            sandbox_id,
+            SandboxLifecycle::Suspended,
+            mark,
+        )
+        .await?
+    );
+
+    let restorable = pplx_space_sandbox_store::durably_restorable(pool, sandbox_id).await?;
+    assert!(restorable);
+    force_drain(pool, node_id).await?;
+    let node_uid: Option<String> =
+        sqlx::query_scalar(sql!("SELECT k8s_node_uid FROM node_k8s WHERE node_id = $1"))
+            .bind(node_id)
+            .fetch_one(pool)
+            .await?;
+    // The settle binds whole seconds, so this one is 0 and only the backup's
+    // own age can refuse the adoption.
+    let settle = pplx_space_durations::PositiveDuration::new(std::time::Duration::from_millis(1))
+        .ok_or("a zero settle")?;
+    let adopted = pplx_space_sandbox_store::drain::adopt_remote_snapshot_on_gone_node(
+        pool,
+        sandbox_id,
+        node_id,
+        settle,
+        node_uid.as_deref(),
+    )
+    .await?;
+    assert_eq!(adopted, 1);
+    Ok(())
+}
+
 /// A finalized ready backup projects `suspended` out of `started`, `paused`
 /// and `restoring` only: it unplaces the row, clears `active_node_id`,
 /// backfills an empty `target_node_id` from it, and retires the execution as
