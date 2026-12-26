@@ -370,6 +370,10 @@ pub struct TickReport {
     /// Candidates skipped because the URI targets a container the backend
     /// isn't scoped to.
     pub bucket_out_of_scope: usize,
+    /// Candidates skipped because the URI's key prefix is not the
+    /// directory of one suspend-snapshot attempt, or a directory below
+    /// one. Nothing is deleted for them.
+    pub outside_snapshot_tree: usize,
     /// Backend list/delete failures. Transient; retried next tick.
     pub backend_errors: usize,
     /// Claim transaction failures before byte deletion.
@@ -414,6 +418,7 @@ impl TickReport {
             unsupported_scheme,
             parse_errors,
             bucket_out_of_scope,
+            outside_snapshot_tree,
             backend_errors,
             claim_errors,
             db_errors,
@@ -435,6 +440,7 @@ impl TickReport {
         self.unsupported_scheme += unsupported_scheme;
         self.parse_errors += parse_errors;
         self.bucket_out_of_scope += bucket_out_of_scope;
+        self.outside_snapshot_tree += outside_snapshot_tree;
         self.backend_errors += backend_errors;
         self.claim_errors += claim_errors;
         self.db_errors += db_errors;
@@ -946,6 +952,10 @@ fn record_fresh_route_error(
     let failure = RouteFailure::from(error);
     tracing::warn!(
         snapshot_id = %candidate.snapshot_id,
+        storage_location_id = candidate
+            .storage_location
+            .as_ref()
+            .map(|location| tracing::field::display(location.id)),
         reason = failure.metric_reason(),
         "snapshot storage route is not eligible; leaving unclaimed"
     );
@@ -963,6 +973,7 @@ fn record_claimed_delete_error(
         DeletePrefixError::UnsupportedScheme(_) => RouteFailure::UnsupportedScheme,
         DeletePrefixError::InvalidUri => RouteFailure::InvalidUri,
         DeletePrefixError::OutOfScope { .. } => RouteFailure::OutOfScope,
+        DeletePrefixError::OutsideSnapshotTree { .. } => RouteFailure::OutsideSnapshotTree,
         DeletePrefixError::Backend(_) => RouteFailure::Backend,
     };
     match error {
@@ -983,6 +994,12 @@ fn record_claimed_delete_error(
             backend,
             container_len = container.len(),
             "claimed snapshot route is outside backend scope; the claim remains parked"
+        ),
+        DeletePrefixError::OutsideSnapshotTree { key_prefix } => tracing::error!(
+            snapshot_id = %candidate.snapshot_id,
+            storage_location_id = %location.id,
+            key_prefix_len = key_prefix.len(),
+            "claimed snapshot key prefix is outside the snapshot tree; nothing deleted, the claim remains parked"
         ),
         DeletePrefixError::Backend(error) => tracing::warn!(
             snapshot_id = %candidate.snapshot_id,
@@ -1007,6 +1024,7 @@ enum RouteFailure {
     UnsupportedScheme,
     InvalidUri,
     OutOfScope,
+    OutsideSnapshotTree,
     Backend,
 }
 
@@ -1016,6 +1034,7 @@ impl From<DeletePrefixError> for RouteFailure {
             DeletePrefixError::UnsupportedScheme(_) => Self::UnsupportedScheme,
             DeletePrefixError::InvalidUri => Self::InvalidUri,
             DeletePrefixError::OutOfScope { .. } => Self::OutOfScope,
+            DeletePrefixError::OutsideSnapshotTree { .. } => Self::OutsideSnapshotTree,
             DeletePrefixError::Backend(_) => Self::Backend,
         }
     }
@@ -1027,6 +1046,7 @@ impl RouteFailure {
             Self::UnsupportedScheme => "unsupported_scheme",
             Self::InvalidUri => "parse_uri",
             Self::OutOfScope => "bucket_out_of_scope",
+            Self::OutsideSnapshotTree => "outside_snapshot_tree",
             Self::Backend => "backend_delete",
         }
     }
@@ -1036,6 +1056,7 @@ impl RouteFailure {
             Self::UnsupportedScheme => report.unsupported_scheme += 1,
             Self::InvalidUri => report.parse_errors += 1,
             Self::OutOfScope => report.bucket_out_of_scope += 1,
+            Self::OutsideSnapshotTree => report.outside_snapshot_tree += 1,
             Self::Backend => report.backend_errors += 1,
         }
     }

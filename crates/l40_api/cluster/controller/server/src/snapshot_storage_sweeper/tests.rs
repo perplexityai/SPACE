@@ -31,6 +31,8 @@
 //! - `t14_rate_limited_rows_visited_on_next_tick_not_after_wrap`
 //! - `t15_concurrency_bounds_parallel_deletes`
 //! - `t16_short_rate_limited_page_advances_cursor`
+//! - `t17_row_outside_the_snapshot_tree_is_left_in_place`
+//! - `t18_backend_refusal_outside_the_snapshot_tree_is_not_an_s3_error`
 //!
 //! ## D — `SnapshotStorageDbStore`
 //! - `d1_db_store_expires_abandoned_staged_locations_only_in_scoped_bucket_on_wrap`
@@ -39,7 +41,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use pplx_space_artifact_model::StorageUri;
+use pplx_space_artifact_model::{StorageUri, snapshot_attempt_key_prefix};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -223,12 +225,14 @@ fn candidate(id: Uuid, uri: &str, has_encrypted_fields: bool) -> SweepCandidate 
     }
 }
 
+/// The URI of one snapshot attempt, in the shard of its sandbox.
 fn fixture_uri(snap: &str) -> String {
-    format!(
-        "s3://example-snapshots\
-         /clusters/test-cluster/suspend_snapshots/aa/sandbox-{snap}/snap-{snap}\
-         ?region=us-east-1"
-    )
+    let attempt = snapshot_attempt_key_prefix(
+        "clusters/test-cluster",
+        &format!("sandbox-{snap}"),
+        &format!("snap-{snap}"),
+    );
+    format!("s3://example-snapshots/{attempt}?region=us-east-1")
 }
 
 fn config(max_per_tick: u32) -> ReconcilerConfig {
@@ -796,6 +800,91 @@ async fn t16_short_rate_limited_page_advances_cursor() {
         "short pages with rate-limited rows must resume after the selected prefix"
     );
     assert_eq!(sink.delete_calls(), vec![orphan]);
+}
+
+/// The delete removes every object under the prefix of a row. A row
+/// in the scoped bucket whose prefix is not the directory of one
+/// snapshot attempt, or below it, must NOT reach the backend and must
+/// NOT lose its DB row: the objects under it are not the bytes of one
+/// snapshot. 0x3e is the shard of `sandbox-a`.
+#[tokio::test(flavor = "current_thread")]
+async fn t17_row_outside_the_snapshot_tree_is_left_in_place() {
+    let outside = [
+        "clusters/test-cluster",
+        "clusters/test-cluster/suspend_snapshots",
+        "clusters/test-cluster/suspend_snapshots/3e",
+        // Every attempt of one sandbox.
+        "clusters/test-cluster/suspend_snapshots/3e/sandbox-a",
+        "clusters/test-cluster/suspend_snapshots/sandbox-a",
+        // A shard that is not the shard of the sandbox.
+        "clusters/test-cluster/suspend_snapshots/3f/sandbox-a/snap-a",
+        "clusters/test-cluster/suspend_snapshots_old/3e/sandbox-a/snap-a",
+        "clusters/test-cluster/volumes",
+        "clusters/test-cluster/volumes/org-1/31/volume-1/layers",
+        "clusters/test-cluster/templates/seed",
+    ];
+    let inside_id = Uuid::now_v7();
+    let inside_uri = fixture_uri("a");
+    let inside = StorageUri::parse(&inside_uri).unwrap();
+    let mut rows: Vec<SweepCandidate> = outside
+        .iter()
+        .map(|key_prefix| {
+            let uri = format!("s3://example-snapshots/{key_prefix}?region=us-east-1");
+            candidate(Uuid::now_v7(), &uri, false)
+        })
+        .collect();
+    rows.push(candidate(inside_id, &inside_uri, false));
+    let sink = FakeSink::new();
+    sink.set_candidates(rows);
+    let backend = FakeBackend::shared();
+    let mut reconciler = Reconciler::new(config(20), sink.clone(), backend.clone());
+
+    let report = reconciler.tick().await;
+
+    assert_eq!(report.scanned, outside.len() + 1);
+    assert_eq!(report.outside_snapshot_tree, outside.len());
+    assert_eq!(report.deleted, 1);
+    assert_eq!(report.s3_errors, 0);
+    assert_eq!(
+        sink.delete_calls(),
+        vec![inside_id],
+        "only the row inside the snapshot tree may lose its DB row"
+    );
+    assert_eq!(
+        backend.calls(),
+        vec![(inside.bucket, inside.key_prefix)],
+        "the backend must NOT be called for a prefix outside the snapshot tree"
+    );
+}
+
+/// A backend that refuses a prefix under the same guard deleted
+/// nothing. That is not a transient S3 error, and the DB row stays.
+#[tokio::test(flavor = "current_thread")]
+async fn t18_backend_refusal_outside_the_snapshot_tree_is_not_an_s3_error() {
+    #[derive(Clone)]
+    struct RefusingBackend;
+
+    impl StorageBackend for RefusingBackend {
+        async fn delete_prefix(
+            &self,
+            uri: &StorageUri,
+        ) -> Result<DeletePrefixOutcome, DeletePrefixError> {
+            Err(DeletePrefixError::OutsideSnapshotTree {
+                key_prefix: uri.key_prefix.clone(),
+            })
+        }
+    }
+
+    let sink = FakeSink::new();
+    sink.set_candidates(vec![candidate(Uuid::now_v7(), &fixture_uri("a"), false)]);
+    let mut reconciler = Reconciler::new(config(10), sink.clone(), RefusingBackend);
+
+    let report = reconciler.tick().await;
+
+    assert_eq!(report.outside_snapshot_tree, 1);
+    assert_eq!(report.s3_errors, 0);
+    assert_eq!(report.deleted, 0);
+    assert!(sink.delete_calls().is_empty());
 }
 
 #[tokio::test]
