@@ -1,13 +1,16 @@
 // Ported from AgentENV storage/overlaybd/src/lsmt/file/tests.rs L32-39 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
+// Ported from AgentENV storage/overlaybd/src/lsmt/file/tests.rs L423-445 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // Ported from AgentENV storage/overlaybd/src/lsmt/file/tests.rs L863-1123 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // Ported from AgentENV storage/overlaybd/src/lsmt/file/tests.rs L5145-5161 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // (https://github.com/kvcache-ai/AgentENV). Copyright (c) 2026 AgentENV. MIT License:
 // see LICENSE-AgentENV.txt in this crate. Modified for SPACE by Perplexity AI.
 //! Upstream tests of the file layer that call only what is in this crate: the helper
-//! `assert_err_contains`, the 11 tests of `create_mappings_from_sparse` with their file type
-//! `SparseMemoryFile`, and the test of `start_writeback` on a `LocalFile`. Three things
-//! differ: the helper takes a `FileError`, and the last test takes its directory from
-//! `disk_tempdir` and calls the probe `direct_io_is_refused` before its open with direct I/O.
+//! `assert_err_contains`, the test of `RwLayout::ensure_supported`, the 11 tests of
+//! `create_mappings_from_sparse` with their file type `SparseMemoryFile`, and the test of
+//! `start_writeback` on a `LocalFile`. Four things differ: the helper takes a `FileError`, the
+//! test of `ensure_supported` names the platform module by its path in this crate, and the
+//! last test takes its directory from `disk_tempdir` and calls the probe
+//! `direct_io_is_refused` before its open with direct I/O.
 
 #[cfg(target_os = "linux")]
 use crate::lsmt_file::backend::local::LocalFile;
@@ -29,6 +32,29 @@ fn assert_err_contains(err: &FileError, needle: &str) {
     assert!(
         message.contains(needle),
         "expected error containing `{needle}`, got `{message}`"
+    );
+}
+
+/// The layout guard tracks the extent capability exactly: both log-structured
+/// layouts are always available, and sparse is available precisely when extent
+/// maps can be trusted.
+///
+/// This runs on every target. The sparse tests further down are compiled only on
+/// Linux because they need a filesystem that really reports holes, which would
+/// otherwise leave the *rejecting* half of this behaviour — the entire point of
+/// the guard — untested exactly where it takes effect.
+#[test]
+fn ensure_supported_tracks_the_extent_capability() {
+    RwLayout::LogStructured
+        .ensure_supported()
+        .expect("a log-structured upper is portable");
+    RwLayout::HybridLogStructured
+        .ensure_supported()
+        .expect("a hybrid upper is portable");
+    assert_eq!(
+        RwLayout::Sparse.ensure_supported().is_ok(),
+        crate::lsmt_file::sys::sparse_extents_are_reliable(),
+        "sparse must be accepted exactly where extent maps are trustworthy"
     );
 }
 

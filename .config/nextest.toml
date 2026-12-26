@@ -145,6 +145,9 @@ test-group = "state-render"
 # sandbox's spaced-host socket and the root-owned update authority there. They
 # skip when not root, and fail when CI sets SPACE_CI_REQUIRE_TEST_PRIVILEGE.
 #
+# Root to mount: the node-mgr disk slot test that cleans up a jail while a
+# view of it is held.
+#
 # Root only for an incidental step, until the test loses it: the net-gateway
 # exemption test's relay sets SO_MARK (CAP_NET_RAW).
 #
@@ -213,6 +216,7 @@ or (package(pplx-space-node-mgr) and test(=service::commit_exchange::tests::nest
 or (package(pplx-space-node-mgr) and test(/::startup_containment::tests::linux::linux_containment_benchmark$/))
 or (package(pplx-space-node-mgr) and test(=firewall::tests::linux::reinstall_over_a_leftover_sandbox_table_fails_whole))
 or (package(pplx-space-node-mgr) and test(=firewall::tests::linux::scrub_removes_every_owned_table_including_firewall_rules))
+or (package(pplx-space-node-mgr) and test(=service::volume_slots::tests::a_view_held_by_a_look_does_not_stop_the_cleanup_of_the_jail))
 or (package(pplx-space-node-mgr) and test(=firewall::rules::install::tests::install_creates_and_replaces_only_the_owned_table))
 or (package(pplx-space-node-mgr) and test(=firewall::rules::install::tests::create_builds_only_an_absent_table))
 or (package(pplx-space-node-mgr) and test(=firewall::rules::install::tests::late_kernel_refusal_leaves_the_previous_table))

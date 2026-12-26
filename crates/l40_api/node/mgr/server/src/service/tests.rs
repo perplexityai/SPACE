@@ -1286,6 +1286,10 @@ pub(super) mod service_tests {
             cleanup_operations: CleanupOperationRegistry::default(),
             orphan_inventory: orphan_inventory::OrphanInventory::default(),
             snapshot_inventory: snapshot_inventory::SnapshotInventory::default(),
+            volume_slot_readers: Default::default(),
+            volume_slot_looks: std::sync::Arc::new(tokio::sync::Semaphore::new(
+                super::super::volume_slots::MAX_LOOKS,
+            )),
             encrypted_capture_io: None,
             #[cfg(target_os = "linux")]
             firewall_sync: None,
