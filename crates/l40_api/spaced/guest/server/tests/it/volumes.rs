@@ -16,15 +16,17 @@ use pplx_space_spaced_guest_protocol::proto::bridge_guest::volumes_client::Volum
 use pplx_space_spaced_guest_protocol::proto::bridge_guest::volumes_server::Volumes as _;
 use pplx_space_spaced_guest_protocol::proto::platform::GuestOperation;
 use pplx_space_spaced_guest_protocol::proto::volumes::{
-    CheckVolumeMountRequest, MountVolumeRequest, UnmountVolumeRequest, VolumeAccess,
-    VolumeMountEntry, VolumeOwner, VolumeSlotContent, VolumeSlotState,
+    CheckVolumeMountRequest, MountVolumeRequest, UnmountVolumeRequest, UnmountVolumeResponse,
+    VolumeAccess, VolumeMountEntry, VolumeOwner, VolumeSlotContent, VolumeSlotState,
 };
 use pplx_space_spaced_guest_protocol::{VolumeFailure, VolumeMountAftermath};
 use pplx_space_spaced_guest_server::{GuestVolumes, SpacedGuestService, SpacedGuestServiceConfig};
 use pplx_space_spaced_guest_volume_mount::{
     DeviceNumber, Found, MountEntry, UnmountError, VirtioDisk, VolumeSystem,
 };
+use prost::Message as _;
 use tokio_util::sync::CancellationToken;
+use tonic::codec::{Codec, DecodeBuf, Decoder, EncodeBuf, Encoder};
 use tonic::{Code, Status};
 use uuid::Uuid;
 
@@ -732,6 +734,156 @@ async fn an_unmount_the_host_does_not_take_leaves_every_mount() {
     assert_eq!(system.mounts(), mounted);
     assert_eq!(mounted.len(), 2);
     assert_eq!(system.all_calls(), calls);
+    guest.stop().await;
+}
+
+/// An unmount in the forms before this one. They name a path, and the later
+/// of them a volume and a counter, where this form names the attachment.
+#[derive(Clone, PartialEq, prost::Message)]
+struct OlderUnmount {
+    #[prost(uint32, tag = "1")]
+    slot: u32,
+    #[prost(string, tag = "2")]
+    path: String,
+    #[prost(string, tag = "3")]
+    volume_id: String,
+    #[prost(uint64, tag = "4")]
+    counter: u64,
+    #[prost(string, tag = "6")]
+    vm_run_id: String,
+}
+
+/// Puts an [`OlderUnmount`] on the connection as an older caller does, so the
+/// guest gets the fields that this form no longer has.
+#[derive(Clone, Copy, Default)]
+struct OlderCaller;
+
+impl Codec for OlderCaller {
+    type Encode = OlderUnmount;
+    type Decode = UnmountVolumeResponse;
+    type Encoder = Self;
+    type Decoder = Self;
+
+    fn encoder(&mut self) -> Self {
+        *self
+    }
+
+    fn decoder(&mut self) -> Self {
+        *self
+    }
+}
+
+impl Encoder for OlderCaller {
+    type Item = OlderUnmount;
+    type Error = Status;
+
+    fn encode(&mut self, unmount: OlderUnmount, to: &mut EncodeBuf<'_>) -> Result<(), Status> {
+        unmount
+            .encode(to)
+            .map_err(|error| Status::internal(error.to_string()))
+    }
+}
+
+impl Decoder for OlderCaller {
+    type Item = UnmountVolumeResponse;
+    type Error = Status;
+
+    fn decode(&mut self, from: &mut DecodeBuf<'_>) -> Result<Option<Self::Item>, Status> {
+        UnmountVolumeResponse::decode(from)
+            .map(Some)
+            .map_err(|error| Status::internal(error.to_string()))
+    }
+}
+
+/// An unmount of an older form says by a path or a counter what it means, and
+/// the guest reads neither. It must not take such a call as an unmount of
+/// what the slot holds now: it refuses the call by what it does not name, and
+/// asks no host, calls no system and leaves every mount. The mounts are the
+/// ones an unmount can take off: the same slot is unmounted after that by a
+/// call of this form.
+#[tokio::test]
+async fn an_unmount_of_an_older_form_with_a_path_is_refused_by_name_and_leaves_every_mount() {
+    let system = FakeSystem::default();
+    let guest = Guest::start(Some(GuestVolumes::new(system.clone()))).await;
+    guest
+        .volumes()
+        .mount(mount_request("/data", VolumeAccess::Write))
+        .await
+        .expect("mount answer");
+    system
+        .state()
+        .add_mount(Path::new("/other"), ROOT, Path::new("/"));
+    let mounted = system.mounts();
+    assert_eq!(mounted.len(), 3);
+    let calls = system.all_calls();
+    let older = |path: &str, volume_id: &str, counter: u64, vm_run_id: &str| OlderUnmount {
+        slot: 0,
+        path: path.to_owned(),
+        volume_id: volume_id.to_owned(),
+        counter,
+        vm_run_id: vm_run_id.to_owned(),
+    };
+    let rows = [
+        (
+            "the path of the volume",
+            older("/data", VOLUME_ID, 1, ""),
+            VolumeFailure::AttachmentIdInvalid,
+        ),
+        (
+            "the path of another mount",
+            older("/other", VOLUME_ID, 1, ""),
+            VolumeFailure::AttachmentIdInvalid,
+        ),
+        (
+            "a volume that was in the slot before",
+            older("/data", "volume-b", 1, ""),
+            VolumeFailure::AttachmentIdInvalid,
+        ),
+        (
+            "the VM that runs, and a counter",
+            older("/data", VOLUME_ID, 1, VM_RUN_ID),
+            VolumeFailure::AttachmentIdInvalid,
+        ),
+        (
+            "the VM that runs, and no volume",
+            older("/data", "", 0, VM_RUN_ID),
+            VolumeFailure::VolumeIdInvalid,
+        ),
+    ];
+
+    for (row, unmount, expected) in rows {
+        let mut caller = tonic::client::Grpc::new(guest.channel.clone());
+        caller.ready().await.expect("connection to the guest");
+        let answer = caller
+            .unary(
+                tonic::Request::new(unmount),
+                "/space.spaced.bridge.guest.v1.Volumes/Unmount"
+                    .parse()
+                    .expect("path of the call"),
+                OlderCaller,
+            )
+            .await;
+
+        assert_eq!(system.mounts(), mounted, "{row}");
+        assert_eq!(system.all_calls(), calls, "{row}");
+        let status = answer.expect_err(row);
+        assert_eq!(VolumeFailure::from_status(&status), Some(expected), "{row}");
+        assert_eq!(status.code(), Code::InvalidArgument, "{row}");
+    }
+    assert_eq!(guest.asked_slots(), [0], "only the mount asked");
+
+    guest
+        .volumes()
+        .unmount(unmount_request())
+        .await
+        .expect("an unmount of this form");
+    assert_eq!(
+        system.mounts(),
+        [MountEntry {
+            device: ROOT,
+            ..mount_entry("/other", "/")
+        }]
+    );
     guest.stop().await;
 }
 
