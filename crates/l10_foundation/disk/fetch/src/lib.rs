@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use pplx_space_disk_record::Layer;
+use pplx_space_disk_record::{Layer, WriteFile};
 use tokio::sync::{Notify, watch};
 use uuid::Uuid;
 
@@ -121,7 +121,7 @@ pub enum FetchError {
          bytes promised to running fetches, {free} are free"
     )]
     NoRoom { need: u64, promised: u64, free: u64 },
-    #[error("a fetch of this volume with another folder or other layers is running")]
+    #[error("a fetch of this volume with another folder, layers or write file is running")]
     OtherList,
     #[error("the folder cannot be used: {0}")]
     Folder(io::ErrorKind),
@@ -176,6 +176,7 @@ type Answer = Result<Vec<Fetched>, FetchError>;
 struct Asked {
     folder: PathBuf,
     layers: Vec<Layer>,
+    write: WriteFile,
 }
 
 /// Tells the thread of a fetch to end.
@@ -274,7 +275,9 @@ impl Drop for Caller {
 /// stays as it is when the source fails. Each call removes the
 /// side files that ended fetches left in the folder; a locked one is in use
 /// and stays. A layer with no local entry gets the name `layer-<layer id>` and
-/// the digest of its object facts. The files fetched before a failure
+/// the digest of its object facts. `write` is the record's write file: no
+/// layer may take one of its names, and no call removes or replaces the files
+/// under them. A new file has the mode 0600. The files fetched before a failure
 /// stay, and a later call goes on.
 ///
 /// The work runs on a thread with a runtime of its own. A second call for the
@@ -292,12 +295,14 @@ pub async fn fetch_layers(
     volume: &str,
     folder: &Path,
     layers: &[Layer],
+    write: &WriteFile,
     source: Arc<dyn LayerSource>,
     limits: Limits,
 ) -> Result<Vec<Fetched>, FetchError> {
     let asked = Arc::new(Asked {
         folder: folder.to_path_buf(),
         layers: layers.to_vec(),
+        write: write.clone(),
     });
     loop {
         // The guard of the map ends with this block, before any wait.

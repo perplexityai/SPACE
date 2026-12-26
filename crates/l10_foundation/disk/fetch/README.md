@@ -9,6 +9,7 @@ pub async fn fetch_layers(
     volume: &str,
     folder: &Path,
     layers: &[Layer],
+    write: &WriteFile,
     source: Arc<dyn LayerSource>,
     limits: Limits,
 ) -> Result<Vec<Fetched>, FetchError>;
@@ -37,21 +38,31 @@ pub async fn fetch_layers(
   call is refused and that file stays; files done before it keep their marks.
   The new file takes the layer's full size, also where the old one had holes. It
   has the mode of the old file, synced with its bytes. Where the old mode gives
-  the owner no write bit, the new file has that bit until it is marked, and it
-  may stay after a crash or a failed sync of the folder in between. Its owner
+  the owner no write bit, the new file has that bit until it is marked, together
+  with the sticky bit, which Linux ignores on a file. Both may stay after a
+  crash or a failure in between; the next call then writes the file anew, also
+  with a mark that holds, and gives it the old mode. Its owner
   and group are those of the process, and no other attribute or access list of
   the old file is kept.
 - A file that is there and is written anew is no missing byte: it does not count
   for the limit of missing bytes. A volume with more such bytes than the limit
   is not refused for them.
+- A side file has the mode 0600 before its first byte. A file fetched from the
+  source keeps that mode, also where it replaces a file of another mode.
 - A file of the wrong size, or with other bytes, is replaced once the new bytes
-  are checked. The old file stays as `.wrong` or `.wrong-N`: it is never removed
+  are checked. The old file stays as `.wrong` or `.wrong-N`, with a long name
+  cut to keep within 255 bytes: it is never removed
   by this crate and takes room on the disk.
 - A file that changes while it is hashed is checked once more, since another
   process that hashes it replaces or marks it. One that changes again refuses
   the fetch and gets no mark.
 - A layer with no digest is taken only when it is the host's own and not stored.
   Only its size is checked.
+- `write` is the record's write file. No layer may take the name of its data or
+  index file, and nothing under those names is removed or replaced. A record
+  gives no file a name that starts with `.fetch-`, and the name
+  `layer-<layer id>` only to the file of that layer (`may_name_file` of
+  `pplx-space-disk-record`).
 - Side files that ended fetches left are removed.
 - `Fetched::checked` says for each layer whether its bytes were hashed in this
   call, are covered by a mark, or only measured.

@@ -18,8 +18,9 @@ crash before the directory is synced, the old record may come back; read the
 record before you act on it.
 
 A record without `stored` and `object` reads as false and none. This build also
-refuses a record that gives a file the name `server-open` or `device.lock`, or a
-name that starts with `write-mark-`. Nothing in this repository sets `stored` or
+refuses a record that gives a file the name `server-open` or `device.lock`, a
+name that starts with `write-mark-` or `.fetch-`, or the name `layer-<layer id>`
+of another layer than the one whose file it is. Nothing in this repository sets `stored` or
 `object` yet.
 
 No build that serves volumes shipped before this record form. The build that

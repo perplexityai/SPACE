@@ -13,8 +13,7 @@ use std::time::{Duration, SystemTime};
 use nix::libc;
 use nix::sys::statvfs::statvfs;
 use pplx_space_disk_record::{
-    DEVICE_LOCK_FILE, FLUSH_FAILED_FILE, LOCK_FILE, Layer, PENDING_FILE, RECORD_DELETED_FILE,
-    RECORD_FILE, SERVER_OPEN_FILE, WRITE_MARK_PREFIX,
+    Layer, MAX_NAME_BYTES, SIDE_FILE_PREFIX as SIDE, WriteFile, layer_file_name, may_name_file,
 };
 use sha2::{Digest, Sha256};
 use tokio::time::Instant;
@@ -26,14 +25,15 @@ use crate::{
     Stop,
 };
 
-/// Starts the name of a file that a fetch is writing: then the layer's ID.
-const SIDE: &str = ".fetch-";
 /// Ends the name under which a file that is not taken is kept.
 const WRONG: &str = ".wrong";
 /// How often a side name is tried while another holds it for a moment.
 const CLAIM_TRIES: u32 = 8;
 /// The mode bit that lets the owner write.
 const OWNER_WRITE: u32 = 0o200;
+/// The sticky bit, which Linux ignores on a regular file. It says that the
+/// owner's write bit is there only until the file is marked.
+const WRITE_FOR_NOW: u32 = 0o1000;
 /// The most bytes that are written between two looks at the stop flag.
 const PIECE: usize = 1 << 20;
 /// The most bytes that wait for a sync, so that no one sync is long.
@@ -166,9 +166,22 @@ pub(crate) fn run(
     answer
 }
 
-/// All names are checked before any file is read or written.
-fn wanted(layers: &[Layer]) -> Result<Vec<Wanted<'_>>, FetchError> {
+/// All names are checked before any file is read or written. Returns also
+/// every name that the list and the write file hold.
+fn wanted<'a>(
+    layers: &'a [Layer],
+    write: &WriteFile,
+) -> Result<(Vec<Wanted<'a>>, HashSet<String>), FetchError> {
     let (mut names, mut ids) = (HashSet::new(), HashSet::new());
+    for name in [&write.data, &write.index] {
+        if !may_name_file(name, None) || !names.insert(name.clone()) {
+            return Err(FetchError::Layer {
+                layer: write.id,
+                file: name.clone(),
+                reason: Reason::BadName,
+            });
+        }
+    }
     let mut wanted = Vec::new();
     for layer in layers {
         let local = layer.local.as_ref();
@@ -178,10 +191,10 @@ fn wanted(layers: &[Layer]) -> Result<Vec<Wanted<'_>>, FetchError> {
         ];
         let one = Wanted {
             layer,
-            file: local.map_or_else(|| format!("layer-{}", layer.id), |l| l.file.clone()),
+            file: local.map_or_else(|| layer_file_name(layer.id), |l| l.file.clone()),
             digests: digests.into_iter().flatten().collect(),
         };
-        if !allowed(&one.file) {
+        if !may_name_file(&one.file, Some(layer.id)) {
             return Err(one.error(Reason::BadName));
         }
         if !names.insert(one.file.clone()) || !ids.insert(layer.id) {
@@ -189,25 +202,7 @@ fn wanted(layers: &[Layer]) -> Result<Vec<Wanted<'_>>, FetchError> {
         }
         wanted.push(one);
     }
-    Ok(wanted)
-}
-
-/// One path component that is no name of the record's own files.
-fn allowed(name: &str) -> bool {
-    let own = [
-        RECORD_FILE,
-        RECORD_DELETED_FILE,
-        PENDING_FILE,
-        LOCK_FILE,
-        FLUSH_FAILED_FILE,
-        SERVER_OPEN_FILE,
-        DEVICE_LOCK_FILE,
-    ];
-    !matches!(name, "" | "." | "..")
-        && !name.contains(['/', '\0'])
-        && !own.contains(&name)
-        && !name.starts_with(WRITE_MARK_PREFIX)
-        && !name.starts_with(SIDE)
+    Ok((wanted, names))
 }
 
 async fn fetch_all(
@@ -218,9 +213,9 @@ async fn fetch_all(
     stop: &Stop,
 ) -> Answer {
     let end = Instant::now() + limits.total.min(LONGEST);
-    let wanted = wanted(&asked.layers)?;
+    let (wanted, names) = wanted(&asked.layers, &asked.write)?;
     let folder = asked.folder.as_path();
-    sweep(folder);
+    sweep(folder, &names);
 
     let mut missing = Vec::new();
     let mut present = Vec::new();
@@ -277,7 +272,6 @@ async fn fetch_all(
         if let Some(one) = missing.iter().find(there) {
             try_link(folder, one).map_err(|reason| one.error(reason))?;
         }
-        let names: HashSet<&str> = wanted.iter().map(|one| one.file.as_str()).collect();
         for one in missing {
             fetch_one(
                 volume,
@@ -372,7 +366,11 @@ fn check(
     if before.size != one.layer.size {
         return Err(Reason::Changed);
     }
-    if mark::holds(&file, &before, &one.digests) {
+    let mode = file.metadata().map_err(local)?.permissions().mode();
+    // A file that still has the write bit of an earlier call is written anew,
+    // also with a mark that holds: it then gets the mode that it had.
+    let for_now = mode & WRITE_FOR_NOW != 0;
+    if !for_now && mark::holds(&file, &before, &one.digests) {
         return Ok(Held::Marked);
     }
     let folder = path.parent().ok_or(Reason::BadName)?;
@@ -432,16 +430,26 @@ fn check(
     }
     // The mode goes to the disk with the bytes. A mode without the owner's
     // write bit takes no attribute, so that bit goes only after the mark.
-    let mode = file.metadata().map_err(local)?.permissions();
-    let writable = Permissions::from_mode(mode.mode() | OWNER_WRITE);
-    side.file.set_permissions(writable.clone()).map_err(local)?;
+    let wanted = if for_now {
+        mode & !(OWNER_WRITE | WRITE_FOR_NOW)
+    } else {
+        mode
+    };
+    let writable = if wanted & OWNER_WRITE == 0 {
+        wanted | OWNER_WRITE | WRITE_FOR_NOW
+    } else {
+        wanted
+    };
+    side.file
+        .set_permissions(Permissions::from_mode(writable))
+        .map_err(local)?;
     let identity = Identity::of(&side.file).map_err(local)?;
     side.file.sync_all().map_err(local)?;
     if stop.stopped() {
         return Err(Reason::TimedOut);
     }
     give_name(&side.path, &side.file, path, folder)?;
-    let last = (writable != mode).then_some(mode);
+    let last = (writable != wanted).then(|| Permissions::from_mode(wanted));
     mark(path, &side.file, &identity, &digest, last)?;
     Ok(Held::Hashed)
 }
@@ -609,7 +617,14 @@ fn claim_with(
             }
             Err(reason) => return Err(reason),
         }
-        let file = match OpenOptions::new().write(true).create_new(true).open(&path) {
+        // Closed to others before the first byte: the bytes may be those of
+        // a file that only its owner reads.
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path);
+        let file = match file {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(local(error)),
@@ -634,8 +649,9 @@ fn claim_with(
 
 /// Removes the side files that ended fetches left in the folder, also those of
 /// layers that the list no longer has. Only a regular file whose name is
-/// [`SIDE`] and a layer ID is one. A failure is logged and stops no fetch.
-fn sweep(folder: &Path) {
+/// [`SIDE`] and a layer ID is one, and no name in `held` is. A failure is
+/// logged and stops no fetch.
+fn sweep(folder: &Path, held: &HashSet<String>) {
     let entries = match fs::read_dir(folder) {
         Ok(entries) => entries,
         Err(error) => {
@@ -647,6 +663,7 @@ fn sweep(folder: &Path) {
         let name = entry.file_name();
         let ours = name
             .to_str()
+            .filter(|name| !held.contains(*name))
             .and_then(|name| name.strip_prefix(SIDE))
             .is_some_and(|id| Uuid::parse_str(id).is_ok_and(|uuid| uuid.to_string() == id));
         if !ours || !entry.file_type().is_ok_and(|kind| kind.is_file()) {
@@ -668,7 +685,7 @@ fn place(
     side: &Path,
     written: &File,
     folder: &Path,
-    names: &HashSet<&str>,
+    names: &HashSet<String>,
     one: &Wanted<'_>,
 ) -> Result<(), Reason> {
     let name = folder.join(&one.file);
@@ -691,19 +708,16 @@ fn is_marked(path: &Path, one: &Wanted<'_>) -> bool {
 }
 
 /// Links the file under the first free `.wrong` name.
-fn keep(folder: &Path, names: &HashSet<&str>, file: &str) -> Result<(), Reason> {
+fn keep(folder: &Path, names: &HashSet<String>, file: &str) -> Result<(), Reason> {
     let name = folder.join(file);
     let there = File::open(&name).map_err(local)?;
     let mut next = 0u32;
     let kept = loop {
-        let other = match next {
-            0 => format!("{file}{WRONG}"),
-            n => format!("{file}{WRONG}-{n}"),
-        };
+        let other = kept_name(file, next);
         next = next
             .checked_add(1)
             .ok_or(Reason::Io(io::ErrorKind::AlreadyExists))?;
-        if names.contains(other.as_str()) {
+        if names.contains(&other) {
             continue;
         }
         let kept = folder.join(&other);
@@ -726,6 +740,20 @@ fn keep(folder: &Path, names: &HashSet<&str>, file: &str) -> Result<(), Reason> 
         "a layer file that is not taken is kept under another name"
     );
     Ok(())
+}
+
+/// The `next`th name to keep `file` under. A long name is cut so that the
+/// whole stays within [`MAX_NAME_BYTES`].
+fn kept_name(file: &str, next: u32) -> String {
+    let end = match next {
+        0 => WRONG.to_owned(),
+        n => format!("{WRONG}-{n}"),
+    };
+    let mut cut = file.len().min(MAX_NAME_BYTES.saturating_sub(end.len()));
+    while !file.is_char_boundary(cut) {
+        cut = cut.saturating_sub(1);
+    }
+    format!("{}{end}", file.get(..cut).unwrap_or_default())
 }
 
 fn sync_folder(folder: &Path) -> io::Result<()> {
@@ -817,7 +845,7 @@ impl Clock {
 async fn fetch_one(
     volume: &str,
     folder: &Path,
-    names: &HashSet<&str>,
+    names: &HashSet<String>,
     one: &Wanted<'_>,
     source: &dyn LayerSource,
     limits: Limits,
