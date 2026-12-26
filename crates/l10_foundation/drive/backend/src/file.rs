@@ -17,6 +17,20 @@
 //! The file is on this host only. When the host is lost, the drive's data
 //! is lost with it, and only this host can attach the drive again.
 //!
+//! A drive can have points: clones of its file, each kept beside it under
+//! a name of the caller. [`FileDrive::take_point`] takes one,
+//! [`FileDrive::put_point_back`] makes the drive's file a clone of one,
+//! [`FileDrive::drop_point`] removes one and [`FileDrive::points`] lists
+//! them. A clone is made at [`POINT_TEMPORARY_NAME`] first. The file
+//! system of the root must be one that can clone a file: on another, a
+//! take and a put back fail, and no bytes are copied in their place. A put
+//! back is marked in extended attributes of the file, so it needs a file
+//! system that keeps user attributes. While a put back is pending, the
+//! drive is not served, and its counter is neither raised nor checked: see
+//! [`FileDrive::pending_put_back`]. A pending put back has no abort, and
+//! whoever can write the drive's file can set its marks: see the limits of
+//! [`FileDrive::put_point_back`].
+//!
 //! The caller's duties, besides those of [`DriveBackend`]:
 //!
 //! - Make the root, and keep it out of the reach of a guest.
@@ -24,16 +38,21 @@
 //!   [`SAVE_COUNTER_FILE_NAME`] or at [`SAVE_COUNTER_TEMPORARY_NAME`] in
 //!   the drive's directory: the three names are the backend's. Each write
 //!   of the counter removes a file that is at the last one.
+//! - Keep nothing of its own at [`POINT_TEMPORARY_NAME`] or at a name of
+//!   the form `point-<name>~<identity>.img` there either: those are the
+//!   backend's too. Each take and each put back of a point removes a file
+//!   that is at the first one.
 //! - Compare [`Attachment::size`] with the size it expects. The size of a
 //!   drive is the length of its file, as the size of a block device is the
 //!   device's.
 //! - Give the hypervisor's user access to the file: `create` makes it for
 //!   its own user only.
 //! - Hold the drive's lock for each `create`, raise of the counter,
-//!   `retire` and `discard`. They take none of their own.
+//!   `retire` and `discard`, and for each call on a point. They take none
+//!   of their own.
 //! - Leave the root and the drive's kept directory in their places while
-//!   a lock is held: put neither aside and replace neither. Each of the
-//!   four calls refuses a lock whose directory is not at its path when the
+//!   a lock is held: put neither aside and replace neither. Each of those
+//!   calls refuses a lock whose directory is not at its path when the
 //!   call starts. A swap after that look is the host's own act, and is not
 //!   seen.
 //! - Use no directory inside a root as a root of its own: the names of
@@ -44,6 +63,13 @@
 //!   made again after a `discard` starts its counter at zero.
 //! - Let no guest run on the file while it retires the drive, and attach
 //!   the file to one guest at a time. Nothing here knows of a guest.
+//! - For the points: take one while no guest writes to the file. Let no
+//!   guest run on the file while it puts one back, and attach the file
+//!   again from its path after that. Record the save counter before a
+//!   put back and give it that number, also on a repeat. Write the number
+//!   that the put back returns into its record of the save, durably, before it loads the
+//!   save. Give the hypervisor's user access to the file again then. Drop
+//!   the points of a drive before it retires the drive.
 //! - Use a directory name for one drive that a guest ran on, ever. A
 //!   retired name is refused. A name is free again after a `discard`,
 //!   which is for a drive that no guest ran on. A name whose directory was
@@ -72,6 +98,7 @@ use crate::{Attachment, DriveBackend, DriveError, SECTOR_BYTES};
 mod counter;
 mod discard;
 mod lock;
+mod point;
 mod retired;
 
 use counter::write_counter;
@@ -79,6 +106,8 @@ pub use counter::{SAVE_COUNTER_FILE_NAME, SAVE_COUNTER_TEMPORARY_NAME};
 pub use discard::{ATTACHED_ONCE_FILE_NAME, DISCARDED_DIRECTORY_NAME};
 use discard::{hold_the_name, refuse_discarded, remove_discarded};
 pub use lock::{DriveLock, KEPT_DIRECTORY_NAME, LOCK_FILE_NAME};
+use point::refuse_pending;
+pub use point::{POINT_NAME_MAX_BYTES, POINT_TEMPORARY_NAME, Point, PutBack};
 pub use retired::RETIRED_DIRECTORY_NAME;
 
 /// The name of a drive's file in the drive's directory.
@@ -106,6 +135,21 @@ struct Pin {
     attachment: Attachment,
     /// A flush of `file` failed. Nothing sets it back: the pin is dropped.
     flush_failed: bool,
+}
+
+impl Pin {
+    /// Refuses the pinned file when it has a pending mark. A file that has
+    /// lost its name keeps the mark of the put back that replaced it.
+    fn refuse_pending(&self) -> Result<(), DriveError> {
+        match refuse_pending(&self.file) {
+            Err(DriveError::PutBackPending)
+                if self.file.metadata().map_err(DriveError::Io)?.nlink() == 0 =>
+            {
+                Err(DriveError::Replaced)
+            }
+            answer => answer,
+        }
+    }
 }
 
 impl FileDrive {
@@ -317,11 +361,15 @@ impl FileDrive {
     ///
     /// Fails with [`DriveError::Missing`] when the root is absent, with
     /// [`DriveError::Unsafe`] when a symbolic link is on the way to the
-    /// directory or to the record, when the directory is not one, or when
-    /// one of the `others` is not one name, and with [`DriveError::Io`]
-    /// when `lock` is not this drive's or the directory holds a name that
-    /// is not the drive's and not one of the `others`. Nothing is written
-    /// or removed then.
+    /// directory or to the record, when the directory is not one, when a
+    /// directory is at one of the drive's names or of the `others` in it,
+    /// or when one of the `others` is not one name, and with
+    /// [`DriveError::Io`] when `lock` is not this drive's or the directory
+    /// holds a name that is not the drive's and not one of the `others`.
+    /// Nothing is written or removed then. A point is such a name: the
+    /// caller drops the points of a drive before it retires the drive. The
+    /// name [`POINT_TEMPORARY_NAME`] is the drive's, and goes with its
+    /// file.
     ///
     /// Fails with [`DriveError::Unsafe`] when what is at
     /// [`DISCARDED_DIRECTORY_NAME`] in the kept directory is not a
@@ -331,12 +379,11 @@ impl FileDrive {
     /// it was; of what the `discard` left, the drive's names and the
     /// `others` are gone.
     ///
-    /// After the record it can stop part of the way: on an I/O error, on a
-    /// directory at one of the drive's names or at one of the `others`,
-    /// which stays, or on a name put into the directory while it runs. The
-    /// drive is then retired and is whole, or has no counter, or is its
-    /// directory with no file. The counter is gone, and durably so, before
-    /// the file is touched.
+    /// After the record it can stop part of the way: on an I/O error, or
+    /// on a directory or another name that was put into the drive's
+    /// directory while it runs, which stays. The drive is then retired and
+    /// is whole, or has no counter, or is its directory with no file. The
+    /// counter is gone, and durably so, before the file is touched.
     pub fn retire(self, lock: &mut DriveLock, others: &[&str]) -> Result<(), DriveError> {
         if !others.iter().copied().all(is_one_name) {
             return Err(DriveError::Unsafe);
@@ -349,6 +396,7 @@ impl FileDrive {
         };
         if directory.is_some() {
             self.refuse_unknown_names(others)?;
+            self.refuse_a_directory_in_it()?;
         }
         // What a `discard` moved and did not remove holds the drive's
         // bytes. Before the record, so that a failure here leaves a drive
@@ -357,6 +405,15 @@ impl FileDrive {
         // of what was moved is removed before it.
         self.sync_root()?;
         remove_discarded(lock, others)?;
+        #[cfg(test)]
+        if let Some(change) = BEFORE_RETIRE_RECORDS.take() {
+            change();
+        }
+        // A drop whose sync failed can have left the removal of a point
+        // that is not durable. After the record no drop syncs for it.
+        if let Some(directory) = &directory {
+            sync_directory(directory).map_err(DriveError::Io)?;
+        }
         self.record_retired()?;
         let Some(directory) = directory else {
             return Ok(());
@@ -365,6 +422,7 @@ impl FileDrive {
         remove_name(&directory, SAVE_COUNTER_TEMPORARY_NAME)?;
         sync_directory(&directory).map_err(DriveError::Io)?;
         remove_name(&directory, DISK_FILE_NAME)?;
+        remove_name(&directory, POINT_TEMPORARY_NAME)?;
         for other in others {
             remove_name(&directory, other)?;
         }
@@ -402,9 +460,27 @@ impl FileDrive {
                 SAVE_COUNTER_FILE_NAME,
                 SAVE_COUNTER_TEMPORARY_NAME,
                 DISK_FILE_NAME,
+                POINT_TEMPORARY_NAME,
             ];
             if !own.iter().chain(others).any(|known| name == *known) {
                 return Err(DriveError::Io(io::ErrorKind::DirectoryNotEmpty.into()));
+            }
+        }
+        Ok(())
+    }
+
+    /// Refuses a directory at a name in the drive's directory. `retire`
+    /// and `discard` run it after [`FileDrive::refuse_unknown_names`], so
+    /// each name is one that they remove. A directory is not removed as a
+    /// name is: it would stop the removal part of the way, with the drive
+    /// gone.
+    fn refuse_a_directory_in_it(&self) -> Result<(), DriveError> {
+        for entry in fs::read_dir(&self.directory).map_err(DriveError::Io)? {
+            let kind = entry
+                .and_then(|entry| entry.file_type())
+                .map_err(DriveError::Io)?;
+            if kind.is_dir() {
+                return Err(DriveError::Unsafe);
             }
         }
         Ok(())
@@ -506,15 +582,22 @@ impl DriveBackend for FileDrive {
     /// on, as a new handle does, and not the attachment it got before.
     /// With the file pinned it fails as [`FileDrive::is_retired`] does
     /// too, and the pin stays as it is until `release`.
+    ///
+    /// While a put back is pending it fails with
+    /// [`DriveError::PutBackPending`], and for a bad pending mark with
+    /// [`DriveError::BadPutBackMark`]. A pin of a file that a put back
+    /// then replaced fails with [`DriveError::Replaced`].
     fn prepare(&mut self) -> Result<Attachment, DriveError> {
         // Before the answer from the pin: the record can be younger than
         // the pin.
         self.refuse_retired()?;
         if let Some(pin) = &self.pin {
+            pin.refuse_pending()?;
             return Ok(pin.attachment.clone());
         }
         let file = self.open_beneath_root(&self.path)?;
         let metadata = self.checked_metadata(&file)?;
+        refuse_pending(&file)?;
         let length = metadata.len();
         let size = DiskSize::b(length).map_err(|_| DriveError::InvalidSize(length))?;
         let growth_bytes = if self.read_only { 0 } else { length };
@@ -535,9 +618,11 @@ impl DriveBackend for FileDrive {
     /// It reads the pin only, and not the drive's record: a handle that
     /// pinned the file before the drive was retired gets the same
     /// descriptor here until `release`. `prepare` and `check` tell that
-    /// the drive is retired.
+    /// the drive is retired. It does read the pinned file's pending mark,
+    /// and fails as `prepare` does for it.
     fn pinned(&self) -> Result<BorrowedFd<'_>, DriveError> {
         let pin = self.pin.as_ref().ok_or(DriveError::NotPrepared)?;
+        pin.refuse_pending()?;
         Ok(pin.file.as_fd())
     }
 
@@ -546,7 +631,8 @@ impl DriveBackend for FileDrive {
     /// [`DriveError::Unsafe`] when a symbolic link is on the way, a socket
     /// is at the file's name or the file has got a second name, and with
     /// [`DriveError::Unavailable`] when its length is no longer the size
-    /// `prepare` found.
+    /// `prepare` found. With [`DriveError::PutBackPending`] while a put
+    /// back is pending.
     fn check(&self) -> Result<(), DriveError> {
         let pin = self.pin.as_ref().ok_or(DriveError::NotPrepared)?;
         self.refuse_retired()?;
@@ -564,7 +650,7 @@ impl DriveBackend for FileDrive {
         if found.len() != pin.attachment.size().as_bytes() {
             return Err(DriveError::Unavailable);
         }
-        Ok(())
+        pin.refuse_pending()
     }
 
     /// Syncs the pinned file, data and metadata, whatever the path leads to
@@ -681,6 +767,16 @@ fn remove_name(directory: &File, name: &str) -> Result<(), DriveError> {
         Ok(()) | Err(Errno::ENOENT) => Ok(()),
         Err(errno) => Err(DriveError::Io(errno.into())),
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Set by a test: what the next `retire` on this thread runs, once,
+    /// after its checks and before it writes the record. A test puts a
+    /// directory into the drive's directory there, at the point where no
+    /// check can see it.
+    static BEFORE_RETIRE_RECORDS: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
 }
 
 #[cfg(test)]

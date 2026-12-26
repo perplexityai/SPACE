@@ -27,6 +27,7 @@ use nix::sys::stat::{Mode, mkdirat};
 use nix::unistd::{UnlinkatFlags, unlinkat};
 
 use super::counter::{SAVE_COUNTER_FILE_NAME, SAVE_COUNTER_TEMPORARY_NAME};
+use super::point::POINT_TEMPORARY_NAME;
 use super::{
     DISK_FILE_NAME, DriveLock, FileDrive, is_one_name, open_error, remove_name, sync_directory,
 };
@@ -87,7 +88,7 @@ impl FileDrive {
     ///   at a name in it, or when one of the `others` is not one name;
     /// - with [`DriveError::Io`] when `lock` is not this drive's or the
     ///   directory holds a name that is not the drive's and not one of the
-    ///   `others`.
+    ///   `others`. A point is such a name.
     pub fn discard(self, lock: &mut DriveLock, others: &[&str]) -> Result<(), DriveError> {
         if !others.iter().copied().all(is_one_name) {
             return Err(DriveError::Unsafe);
@@ -134,21 +135,6 @@ impl FileDrive {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(DriveError::Io(error)),
         }
-    }
-
-    /// Refuses a directory at a name in the drive's directory. It would
-    /// stop the removal after the move, for this `discard` and each later
-    /// one.
-    fn refuse_a_directory_in_it(&self) -> Result<(), DriveError> {
-        for entry in fs::read_dir(&self.directory).map_err(DriveError::Io)? {
-            let kind = entry
-                .and_then(|entry| entry.file_type())
-                .map_err(DriveError::Io)?;
-            if kind.is_dir() {
-                return Err(DriveError::Unsafe);
-            }
-        }
-        Ok(())
     }
 }
 
@@ -208,6 +194,7 @@ pub(super) fn remove_discarded(lock: &DriveLock, others: &[&str]) -> Result<(), 
         SAVE_COUNTER_FILE_NAME,
         SAVE_COUNTER_TEMPORARY_NAME,
         DISK_FILE_NAME,
+        POINT_TEMPORARY_NAME,
     ];
     for name in own.iter().chain(others) {
         remove_name(&discarded, name)?;
