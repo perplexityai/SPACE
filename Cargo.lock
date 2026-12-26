@@ -6827,6 +6827,7 @@ version = "0.8.3"
 dependencies = [
  "async-trait",
  "bytes",
+ "futures-util",
  "io-uring",
  "libc",
  "nix 0.31.3",
