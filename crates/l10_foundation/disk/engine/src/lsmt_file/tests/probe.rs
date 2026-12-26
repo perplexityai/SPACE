@@ -471,7 +471,9 @@ fn a_probe_that_finds_a_lack_skips_where_the_disk_directory_is_not_set() {
 
 /// What the probe does with a reported alignment, with made answers, so every arm runs on every
 /// disk. 512 or less, or no answer, is no refusal and opens nothing. Above 512, for memory or for
-/// offsets, the open must be refused by name; here the answer is given to `open_asking`.
+/// offsets, the open must be refused by name; here the answer is given to `open_asking`. Those
+/// opens have the flag of direct I/O, so where the filesystem refuses the flag, the test ends
+/// before them as the direct I/O probe does.
 #[test]
 fn a_reported_alignment_above_512_is_checked_as_a_refusal_by_name() {
     let dir = tempfile::tempdir().unwrap();
@@ -483,12 +485,26 @@ fn a_reported_alignment_above_512_is_checked_as_a_refusal_by_name() {
             |_| panic!("nothing is opened"),
         ));
     }
-    // A platform without the flag sets direct I/O after the open, and a tmpfs before Linux 6.6
-    // refuses the open itself.
-    if sys::direct_io_open_flag().is_none() {
+    // A platform without the flag sets direct I/O after the open, so the open refuses nothing.
+    let Some(flag) = sys::direct_io_open_flag() else {
+        return;
+    };
+    let disk = pplx_space_test_env::disk_tempdir().unwrap();
+    // Not `direct_io_is_refused`, which is also true on a disk that needs more than 512 bytes:
+    // the cases below run there too.
+    let path = disk.path().join("probe-of-direct-io");
+    let opened = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .custom_flags(flag)
+        .open(&path);
+    if lack_is_reported(
+        "a_reported_alignment_above_512_is_checked_as_a_refusal_by_name",
+        disk.path(),
+        direct_io_lack(opened.as_ref().err(), &path),
+    ) {
         return;
     }
-    let disk = pplx_space_test_env::disk_tempdir().unwrap();
     for reported in [(4096, 4096), (4, 4096), (4096, 512)] {
         assert!(refusal_by_name_is_checked(
             "a_test",

@@ -171,7 +171,8 @@ fn start_writeback_reports_unsupported_for_enosys_and_eopnotsupp() {
 }
 
 /// `direct_io_alignment` of an open file gives what `statx` gives for its path: both numbers
-/// where the kernel reports them, else nothing.
+/// where the kernel reports them, else nothing. Also nothing where there is no `statx` to ask: the
+/// call is not known (`ENOSYS`) or is blocked (`EPERM`).
 #[test]
 fn the_alignment_of_an_open_file_is_the_one_that_statx_reports_for_its_path() {
     use std::os::unix::ffi::OsStrExt;
@@ -195,7 +196,15 @@ fn the_alignment_of_an_open_file_is_the_one_that_statx_reports_for_its_path() {
             words.as_mut_ptr(),
         )
     };
-    assert_eq!(result, 0, "{}", std::io::Error::last_os_error());
+    if result != 0 {
+        let error = std::io::Error::last_os_error();
+        assert!(
+            matches!(error.raw_os_error(), Some(libc::ENOSYS | libc::EPERM)),
+            "{error}"
+        );
+        assert_eq!(direct_io_alignment(file.as_file()), None);
+        return;
+    }
     let expected = (words[0] & asked != 0).then(|| (words[38], words[39]));
     assert_eq!(direct_io_alignment(file.as_file()), expected);
 }
