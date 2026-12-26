@@ -686,9 +686,10 @@ impl State {
         if self.unnamed_runs.get(&sandbox_id) > Some(&opened) {
             return None;
         }
-        let since = runs.iter().rposition(|&(seq, _)| seq < opened).unwrap_or(0);
-        let mut nodes = runs.iter().skip(since).map(|&(_, node)| node);
-        let first = nodes.next().unwrap_or(row.node_id);
+        let since = runs.iter().rposition(|&(seq, _)| seq < opened);
+        let mut nodes = runs.iter().skip(since.unwrap_or(0)).map(|&(_, node)| node);
+        // With no run row from before the attach, only the attachment names its node.
+        let first = since.and_then(|_| nodes.next()).unwrap_or(row.node_id);
         nodes.all(|node| node == first).then_some(first)
     }
 
@@ -766,7 +767,7 @@ impl State {
         if vm_run_id.is_empty() {
             return Err(Refusal::EmptyVmRunId);
         }
-        self.placed_on(sandbox_id, node_id)?;
+        self.open_run_on(sandbox_id, node_id)?;
         let volumes = self.mounted_volumes(sandbox_id);
         let named: BTreeSet<_> = new.iter().copied().collect();
         if named.len() != new.len() || !named.iter().eq(volumes.keys()) {
@@ -1045,6 +1046,10 @@ impl State {
         let since = runs.iter().rposition(|&(seq, _)| seq < opened).unwrap_or(0);
         if runs.iter().skip(since).any(|&(_, node)| node != node_id) {
             return Err(Refusal::PinnedToAnotherNode { volume_id });
+        }
+        // A run that names no node may have run elsewhere.
+        if self.unnamed_runs.get(&sandbox_id) > Some(&opened) {
+            return Ok(None);
         }
         Ok(Some(from.id))
     }
@@ -1361,7 +1366,7 @@ impl State {
         if self.failed_sandboxes.contains(&sandbox_id) {
             return Err(Refusal::SandboxFailed { sandbox_id });
         }
-        self.placed_on(sandbox_id, node_id)?;
+        self.open_run_on(sandbox_id, node_id)?;
         if self.rows.attachments.iter().any(|row| {
             row.sandbox_id == sandbox_id
                 && row.ended
@@ -1614,6 +1619,21 @@ impl State {
                 node_id,
             }),
         }
+    }
+
+    /// [`Self::placed_on`] for a new claim: a removed sandbox, or one with no
+    /// open run, keeps its placement and still gets none.
+    fn open_run_on(&self, sandbox_id: SandboxId, node_id: NodeId) -> Result<(), Refusal> {
+        if self.gone_sandboxes.contains(&sandbox_id) {
+            return Err(Refusal::SandboxGone { sandbox_id });
+        }
+        if self.idle_sandboxes.contains(&sandbox_id) {
+            return Err(Refusal::NotOnSandboxNode {
+                sandbox_id,
+                node_id,
+            });
+        }
+        self.placed_on(sandbox_id, node_id)
     }
 
     fn run_node(&self, sandbox_id: SandboxId) -> Option<NodeId> {

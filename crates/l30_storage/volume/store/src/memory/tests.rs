@@ -2119,8 +2119,13 @@ async fn a_new_run_is_neither_idle_nor_going_down() {
         } else {
             w.db.set_no_active_run(w.sandbox).await;
         }
-        w.db.set_sandbox_node(w.sandbox, w.node).await;
         let more = [path("/more")];
+        let held = w.reserve_all(&w.request(w.volume, &more)).await;
+        assert!(
+            matches!(refusal(held), Refusal::UnsavedAttachmentOpen { .. }),
+            "going down: {going_down}"
+        );
+        w.db.set_sandbox_node(w.sandbox, w.node).await;
         let again = w.reserve_all(&w.request(w.volume, &more)).await;
         assert!(again.is_ok(), "going down: {going_down}, {again:?}");
     }
@@ -2234,6 +2239,59 @@ async fn a_stopped_attachments_node_needs_every_run_to_agree() {
             assert_eq!(refusal(pin), Refusal::NodeUnknown { attachment_id });
         }
     }
+    // The attach is older than every run row, and the first one is elsewhere.
+    let w = World::new().await;
+    let attachment_id = w.mounted().await.attachment_id;
+    w.db.add_run_row(w.sandbox, NodeId::new()).await;
+    w.db.end_sandbox_run(w.sandbox).await;
+    let mut tx = w.db.begin().await;
+    let pin = tx.node_pin(PinBy::Sandbox(w.sandbox)).await;
+    assert_eq!(refusal(pin), Refusal::NodeUnknown { attachment_id });
+}
+
+/// A new claim is refused, with the placement kept and nothing written.
+async fn no_new_claim(w: &World, refused: Refusal) {
+    assert_eq!(refusal(w.attach(&w.volumes(), &[]).await), refused);
+    let mut tx = w.db.begin().await;
+    let started = tx.attach_for_start(w.start("a")).await;
+    assert_eq!(refusal(started), refused);
+    drop(tx);
+    assert!(w.db.rows().await.attachments.is_empty());
+}
+
+#[tokio::test]
+async fn a_sandbox_with_no_open_run_gets_no_claim() {
+    let w = World::new().await;
+    let data = [path("/data")];
+    w.reserve_all(&w.request(w.volume, &data)).await.unwrap();
+    w.db.set_no_active_run(w.sandbox).await;
+    let refused = Refusal::NotOnSandboxNode {
+        sandbox_id: w.sandbox,
+        node_id: w.node,
+    };
+    no_new_claim(&w, refused).await;
+}
+
+#[tokio::test]
+async fn a_removed_sandbox_gets_no_claim() {
+    let w = World::new().await;
+    let data = [path("/data")];
+    w.reserve_all(&w.request(w.volume, &data)).await.unwrap();
+    w.db.remove_sandbox(w.sandbox).await;
+    let sandbox_id = w.sandbox;
+    no_new_claim(&w, Refusal::SandboxGone { sandbox_id }).await;
+}
+
+#[tokio::test]
+async fn a_run_that_names_no_node_sends_the_writer_back_to_the_save() {
+    let w = World::new().await;
+    w.db.add_run_row(w.sandbox, w.node).await;
+    let open = w.mounted().await;
+    w.db.set_sandbox_unplaced(w.sandbox).await;
+    w.db.add_run_row(w.sandbox, w.node).await;
+    w.end(open.attachment_id).await.unwrap();
+    let next = started(&w, "b").await.unwrap();
+    assert_eq!(next.write_start, WriteStart::BackToSave);
 }
 
 #[tokio::test]
@@ -2243,6 +2301,8 @@ async fn only_a_deleted_sandbox_with_no_open_run_ends_all_its_attachments() {
     let open = w.mounted().await;
     let sandbox_id = w.sandbox;
     let refused = Refusal::SandboxNotDeleted { sandbox_id };
+    // A delete may still come, so the caller asks again.
+    assert!(!refused.is_final());
     // Live; no open run but not deleted; deleted with an open run.
     for case in 0..3 {
         match case {
