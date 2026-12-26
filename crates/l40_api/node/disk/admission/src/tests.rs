@@ -1541,3 +1541,55 @@ fn a_volume_that_is_gone_from_a_whole_listing_is_no_longer_held() {
     let gone = monitor.evaluate_cached(config(), 0);
     assert_eq!(gone.listed_available_bytes, None);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_volume_seen_by_a_listing_cut_short_keeps_the_reading_beside_it() {
+    for case in [
+        "first listing",
+        "layered, kept",
+        "whole listing not published",
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let seen = tempfile::tempdir().unwrap();
+        // Not a directory, so it cannot be listed and keeps what was seen.
+        let file = seen.path().join("file");
+        std::fs::write(&file, "").unwrap();
+        std::fs::create_dir(root.path().join("a")).unwrap();
+        let cut = || {
+            volumes::tests::list_cut_after_a_written_volume(
+                root.path(),
+                &volumes::VolumeFiles::default(),
+            )
+        };
+        let mut monitor = monitor_over(root.path());
+        match case {
+            "layered, kept" => {
+                monitor = monitor.with_layered_volume_root(file);
+                *monitor.layered_volumes.lock().unwrap() = cut();
+            }
+            "whole listing not published" => {
+                monitor = monitor_over(&file);
+                monitor.volumes.lock().unwrap().counted.insert("a".into());
+            }
+            _ => {}
+        }
+        probe_reads(&monitor, without_usage(116));
+        monitor.refresh_volume_files_with(
+            |root, previous| match case {
+                "first listing" => volumes::tests::list_cut_after_a_written_volume(root, previous),
+                _ => volumes::list_volume_files(root, previous),
+            },
+            || {
+                Err(CacheDiskProbeError::Btrfs {
+                    status: large_disk(114).status,
+                    detail: "timed out".to_string(),
+                })
+            },
+            |counted| assert!(!counted.contains(&VolumeEntry::Plain("a".into()))),
+        );
+        let decision = monitor.evaluate_cached(config(), 64 * GIB);
+        assert_eq!(decision.volume_unwritten_bytes, 0, "{case}");
+        assert_eq!(admitted(&decision), [false, true, false], "{case}");
+    }
+}
