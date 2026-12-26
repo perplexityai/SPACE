@@ -33,8 +33,13 @@ fn record_of(rig: &Rig, spec: &VolumeSpec, boot: &str, phase: Phase) {
         write: spec.write.clone(),
         device_id: 7,
         owner_tag: 55,
-        phase,
-        at_rest: false,
+        // A record of the earlier boot was put to rest before that boot ended.
+        phase: if boot == EARLIER {
+            Phase::Stopping
+        } else {
+            phase
+        },
+        at_rest: boot == EARLIER,
         recoveries: Vec::new(),
     };
     let dir = RecordDir::open(&rig.config.directory_of(spec.id)).unwrap();
@@ -501,6 +506,21 @@ async fn a_tree_whose_record_is_gone_at_the_second_look_is_kept() {
     );
     assert_eq!(done, report(&[], &[(spec.id, "the record is gone")], 0));
     assert_eq!(under(directory), before);
+}
+
+// The host booted while the volume was being written.
+#[tokio::test]
+async fn a_tree_of_another_boot_whose_record_is_not_at_rest_is_left() {
+    let rig = Rig::new();
+    let spec = rig.spec(1);
+    record_of(&rig, &spec, "boot-y", Phase::Serving);
+    let directory = rig.config.directory_of(spec.id);
+    let before = under(directory.clone());
+    let (supervisor, _) = rig.opened().await;
+    let done = supervisor.start().await.unwrap();
+    assert_eq!(under(directory), before);
+    let why = "the record is not at rest";
+    assert_eq!(done, report(&[], &[(spec.id, why)], 0));
 }
 
 // A record that was restored into the wrong volume's directory.

@@ -9,7 +9,7 @@ own process as a library.
 - `Supervisor::open` reads every record under the volumes root and reports
   what is there. It only reads: it starts, stops and kills no program.
 - `start` removes the directory of each volume whose record is of another
-  boot, when the host says that no program of the volume runs. The record
+  boot and at rest, when the host says that no program of the volume runs. The record
   goes after every other file, and no symlink is followed. A directory of
   this boot, one with a record that cannot be read and one with no record
   stay. Only after that do `serve` and `local_layers` answer; before, they
@@ -148,9 +148,9 @@ limit means no limit.
   here; the caller's unbind before `rest` is what does that.
 - The start keeps a tree of another boot whose record names another volume,
   lists it and logs an error.
-- The start keeps a tree of another boot, and lists it, when its record names
-  a layer with no key or when it holds a regular file that its record does
-  not name: either can be the only copy of a layer. Nothing gives that disk
+- The start keeps a tree of another boot, and lists it, when its record is
+  not at rest or names a layer with no key, or when it holds a regular file that its record does
+  not name: each can be the only copy of data. Nothing gives that disk
   space back yet. A file of a replaced record that could not be removed, or
   any file that a program left, keeps its tree in this way.
 - `Host`, `Devices` and `OwnerTags` have only test fills here. So no real

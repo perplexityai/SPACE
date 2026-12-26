@@ -4,8 +4,8 @@
 //! when the host has booted since the record was written: the device that
 //! the record names is gone with that boot.
 //!
-//! A tree that may hold the only copy of a layer stays: its record names a
-//! layer with no key, or it holds a regular file that its record does not
+//! A tree that may hold the only copy of data stays: its record is not at
+//! rest or names a layer with no key, or it holds a regular file that its record does not
 //! name. A tree whose record names another volume stays too, and is logged
 //! as an error.
 
@@ -179,6 +179,10 @@ fn keeps(volume: Uuid, path: &Path, top: &File) -> io::Result<Option<&'static st
     // A record of another boot is read without its volume being asked for.
     if record.volume_id != volume.to_string() {
         return Ok(Some(OTHER_VOLUME));
+    }
+    // An earlier boot is no proof that the write file is in a layer.
+    if !record.at_rest {
+        return Ok(Some("the record is not at rest"));
     }
     if record.layers.iter().any(|layer| layer.key.is_none()) {
         return Ok(Some("a layer in the record has no key"));
