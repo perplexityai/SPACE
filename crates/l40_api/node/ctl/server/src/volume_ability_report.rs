@@ -7,6 +7,7 @@
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use pplx_space_common_grpc::ExpectedGrpcStatus;
 use pplx_space_node_mgr_client::NodeManagerGrpcClient;
 use pplx_space_node_mgr_client::proto::{
     GetVolumeCapabilitiesRequest as NodeQuestion, GetVolumeCapabilitiesResponse as NodeAnswer,
@@ -15,8 +16,9 @@ use pplx_space_sbx_mgr_client::SandboxManagerGrpcClient;
 use pplx_space_sbx_mgr_client::proto::{
     GetVolumeCapabilitiesRequest as SandboxQuestion, GetVolumeCapabilitiesResponse as SandboxAnswer,
 };
+use tokio::task::JoinHandle;
 use tokio::time::Instant;
-use tonic::{Response, Status};
+use tonic::{Request, Response, Status};
 
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -58,16 +60,24 @@ impl VolumeCalls for LocalVolumeCalls {
     async fn sandbox_manager(&self) -> Result<Response<SandboxAnswer>, Status> {
         self.sandbox_manager
             .clone()
-            .get_volume_capabilities(SandboxQuestion {})
+            .get_volume_capabilities(question(SandboxQuestion {}))
             .await
     }
 
     async fn node_manager(&self) -> Result<Response<NodeAnswer>, Status> {
         self.node_manager
             .clone()
-            .get_volume_capabilities(NodeQuestion {})
+            .get_volume_capabilities(question(NodeQuestion {}))
             .await
     }
+}
+
+/// A process built before the call existed answers UNIMPLEMENTED until it is
+/// rolled forward, which [`answered`] reads as not known: no error to log.
+fn question<T>(message: T) -> Request<T> {
+    let mut request = Request::new(message);
+    ExpectedGrpcStatus::new(tonic::Code::Unimplemented).mark(&mut request);
+    request
 }
 
 /// node-api's last report. node-api dials node-ctl, so node-ctl holds what it
@@ -87,6 +97,46 @@ impl NodeApiReport {
         report
             .filter(|(at, _)| at.elapsed() < NODE_API_REPORT_LIFETIME)
             .map(|(_, serves_s3_volumes)| serves_s3_volumes)
+    }
+}
+
+/// The last answer about the node, and the read of [`VolumeParts`] still under
+/// way, so that a pass never waits for a process that hangs.
+#[derive(Default)]
+pub(crate) struct VolumeAnswer {
+    reading: Option<JoinHandle<(Instant, bool)>>,
+    last: Option<(Instant, bool)>,
+}
+
+impl VolumeAnswer {
+    /// Start a read, unless one is still under way.
+    pub(crate) async fn start(&mut self, sources: &Arc<dyn VolumePartSources>) {
+        self.take_finished().await;
+        if self.reading.is_none() {
+            let sources = Arc::clone(sources);
+            self.reading = Some(tokio::spawn(async move {
+                let serves = serves_s3_volumes(sources.read().await);
+                (Instant::now(), serves)
+            }));
+        }
+    }
+
+    /// The newest answer there is now; `None` before the first. An answer older
+    /// than one wait for a process plus one `pass_interval` reads as `false`.
+    pub(crate) async fn current(&mut self, pass_interval: Duration) -> Option<bool> {
+        // Lets a read whose processes have already answered finish.
+        tokio::task::yield_now().await;
+        self.take_finished().await;
+        self.last
+            .map(|(at, serves)| serves && at.elapsed() < ANSWER_TIMEOUT + pass_interval)
+    }
+
+    async fn take_finished(&mut self) {
+        if let Some(read) = self.reading.take_if(|read| read.is_finished())
+            && let Ok(answer) = read.await
+        {
+            self.last = Some(answer);
+        }
     }
 }
 

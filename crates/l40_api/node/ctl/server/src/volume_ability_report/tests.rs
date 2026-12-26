@@ -131,6 +131,118 @@ async fn the_device_check_is_read_apart_from_node_managers_part() {
     }
 }
 
+/// Counts the events logged at ERROR.
+#[derive(Clone, Default)]
+struct ErrorEvents(Arc<std::sync::atomic::AtomicUsize>);
+
+impl tracing::Subscriber for ErrorEvents {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        if *event.metadata().level() == tracing::Level::ERROR {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// A process built before the call existed answers UNIMPLEMENTED until it is
+/// rolled forward. That is read as not known, without an error line per pass.
+#[tokio::test]
+async fn an_older_process_without_the_call_logs_no_error() {
+    // Two live dispatchers keep a sibling test thread from caching these
+    // callsites as never enabled.
+    let _inert = [(); 2].map(|()| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new()));
+    let dir = tempfile::tempdir().expect("tempdir");
+    let socket = dir.path().join("older.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).expect("bind the older process");
+    let (_reporter, health) = tonic_health::server::health_reporter();
+    let server = tokio::spawn(
+        tonic::transport::Server::builder()
+            .add_service(health)
+            .serve_with_incoming(tokio_stream::wrappers::UnixListenerStream::new(listener)),
+    );
+    let channel = pplx_space_common_grpc::connect_uds_channel_lazy(
+        &socket,
+        tonic::transport::Endpoint::from_static("http://[::]:50051"),
+    );
+    let calls = LocalVolumeCalls {
+        sandbox_manager:
+            pplx_space_sbx_mgr_client::proto::sandbox_manager_client::SandboxManagerClient::new(
+                pplx_space_common_grpc::trace_grpc_client_transport(channel),
+            ),
+        node_manager: pplx_space_node_mgr_client::lazy_at(&socket),
+    };
+    let errors = ErrorEvents::default();
+    let _guard = tracing::subscriber::set_default(errors.clone());
+
+    for code in [
+        calls.sandbox_manager().await.map(drop),
+        calls.node_manager().await.map(drop),
+    ] {
+        assert_eq!(
+            code.map_err(|status| status.code()),
+            Err(tonic::Code::Unimplemented)
+        );
+    }
+    assert_eq!(errors.0.load(std::sync::atomic::Ordering::SeqCst), 0);
+    server.abort();
+}
+
+/// Every part says yes at the first read; no later read ever ends.
+#[derive(Default)]
+struct AnswersOnce(std::sync::atomic::AtomicUsize);
+
+#[tonic::async_trait]
+impl VolumePartSources for AnswersOnce {
+    async fn read(&self) -> VolumeParts {
+        if self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst) > 0 {
+            std::future::pending::<()>().await;
+        }
+        VolumeParts {
+            sandbox_manager: Some(true),
+            node_manager: Some(true),
+            node_api: Some(true),
+            device_check: Some(true),
+        }
+    }
+}
+
+/// The last answer stands in while a read is under way, but only for one wait
+/// for a process plus one pass, so a node that hangs stops being offered.
+#[tokio::test(start_paused = true)]
+async fn a_hung_read_leaves_the_last_answer_only_for_a_while() {
+    let interval = Duration::from_secs(60);
+    let once = Arc::new(AnswersOnce::default());
+    let reads = || once.0.load(std::sync::atomic::Ordering::SeqCst);
+    let sources: Arc<dyn VolumePartSources> = once.clone();
+    let mut answer = VolumeAnswer::default();
+    assert_eq!(answer.current(interval).await, None);
+
+    // The next pass takes a read that has ended and starts another.
+    answer.start(&sources).await;
+    tokio::task::yield_now().await;
+    answer.start(&sources).await;
+    assert_eq!(answer.current(interval).await, Some(true));
+    assert_eq!(reads(), 2);
+
+    // At most one read is under way, however many passes go by.
+    answer.start(&sources).await;
+    tokio::task::yield_now().await;
+    assert_eq!(reads(), 2);
+    tokio::time::advance(ANSWER_TIMEOUT + interval - Duration::from_millis(1)).await;
+    assert_eq!(answer.current(interval).await, Some(true));
+    tokio::time::advance(Duration::from_millis(1)).await;
+    assert_eq!(answer.current(interval).await, Some(false));
+}
+
 #[tokio::test(start_paused = true)]
 async fn node_apis_report_counts_only_while_it_is_recent() {
     let report = Arc::new(NodeApiReport::default());

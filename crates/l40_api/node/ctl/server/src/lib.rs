@@ -526,6 +526,7 @@ struct NodeCtlWorker {
     orphan_inventory: Box<dyn OrphanInventoryObserver>,
     /// What each published status says about S3-backed volumes comes from.
     volume_parts: Arc<dyn volume_ability_report::VolumePartSources>,
+    volume_answer: volume_ability_report::VolumeAnswer,
     runtime_provisioning: Arc<facets::Provisioning>,
     /// The Kubernetes node-local controller when this node runs one.
     node_objects: Option<Box<dyn NodeObjectReconciles>>,
@@ -584,7 +585,11 @@ impl OutboundPublisher for ClusterApiPublisher {
 #[tonic::async_trait]
 trait NodeObjectReconciles: Send + Sync {
     /// Run each reconcile once; a failure is logged and the rest still run.
-    async fn reconcile_node_objects(&mut self, serves_s3_volumes: bool);
+    async fn reconcile_node_objects(&mut self);
+
+    /// The S3 volume label, apart from the rest: it follows them, which gives
+    /// the pass's read of the volume parts that long to finish.
+    async fn reconcile_s3_volume_ability(&mut self, serves_s3_volumes: bool);
 }
 
 /// Each tick's read-only orphan-inventory page from node-manager. A trait so
@@ -604,7 +609,7 @@ impl OrphanInventoryObserver for orphan_inventory::Observer {
 #[cfg(feature = "kubernetes")]
 #[tonic::async_trait]
 impl NodeObjectReconciles for kubernetes_controller::Controller {
-    async fn reconcile_node_objects(&mut self, serves_s3_volumes: bool) {
+    async fn reconcile_node_objects(&mut self) {
         if let Err(error) = self.reconcile_template_inventory().await {
             tracing::warn!(%error, "local Kubernetes template-inventory facet failed");
         }
@@ -617,11 +622,14 @@ impl NodeObjectReconciles for kubernetes_controller::Controller {
         if let Err(error) = self.reconcile_host_cpu().await {
             tracing::warn!(%error, "local Kubernetes host-cpu reconcile failed");
         }
-        if let Err(error) = self.reconcile_s3_volumes_label(serves_s3_volumes).await {
-            tracing::warn!(%error, "local Kubernetes S3 volume label reconcile failed");
-        }
         if let Err(error) = self.reconcile_environment_labels().await {
             tracing::warn!(%error, "local Kubernetes environment-label reconcile failed");
+        }
+    }
+
+    async fn reconcile_s3_volume_ability(&mut self, serves_s3_volumes: bool) {
+        if let Err(error) = self.reconcile_s3_volumes_label(serves_s3_volumes).await {
+            tracing::warn!(%error, "local Kubernetes S3 volume label reconcile failed");
         }
     }
 }
@@ -815,6 +823,7 @@ pub async fn run(
             },
             node_api: Arc::clone(&node_api_volume_report),
         }),
+        volume_answer: Default::default(),
         runtime_provisioning: Arc::default(),
         #[cfg(feature = "kubernetes")]
         node_objects: kubernetes_controller
@@ -1661,11 +1670,20 @@ impl NodeCtlWorker {
             OutboundPass::Scheduled => carries_template_inventory(&batch),
             OutboundPass::Retry => dirty_template_inventory,
         };
-        if reconcile_node_objects && self.node_objects.is_some() {
-            let serves_s3_volumes = self.serves_s3_volumes().await;
-            if let Some(node_objects) = &mut self.node_objects {
-                node_objects.reconcile_node_objects(serves_s3_volumes).await;
+        // The Node label and the published status must agree within a pass, so
+        // the status reuses what the label was given.
+        let mut label_given = None;
+        if reconcile_node_objects && let Some(node_objects) = &mut self.node_objects {
+            self.volume_answer.start(&self.volume_parts).await;
+            node_objects.reconcile_node_objects().await;
+            let answer = self.volume_answer.current(self.poll_interval).await;
+            // Before the first answer the label stays as it is.
+            if let Some(serves_s3_volumes) = answer {
+                node_objects
+                    .reconcile_s3_volume_ability(serves_s3_volumes)
+                    .await;
             }
+            label_given = Some(answer.unwrap_or(false));
         }
 
         if !self.publisher.cluster_configured() {
@@ -1758,7 +1776,7 @@ impl NodeCtlWorker {
             let node_status = if let Some(node_status) = &node_status_for_batch {
                 node_status.clone()
             } else {
-                let node_status = self.node_status_for_publish().await;
+                let node_status = self.node_status_for_publish(label_given).await;
                 node_status_for_batch = Some(node_status.clone());
                 node_status
             };
@@ -1891,8 +1909,19 @@ impl NodeCtlWorker {
         tx.commit()
     }
 
-    async fn node_status_for_publish(&self) -> Option<PublishedNodeStatus> {
+    async fn node_status_for_publish(
+        &mut self,
+        label_given: Option<bool>,
+    ) -> Option<PublishedNodeStatus> {
+        if label_given.is_none() {
+            self.volume_answer.start(&self.volume_parts).await;
+        }
         let scheduling = self.scheduling_status_for_publish().await;
+        let reads_twin_metadata = twin_metadata_report::read(self.template_manager.clone()).await;
+        let serves_s3_volumes = match label_given {
+            Some(label_given) => label_given,
+            None => self.volume_answer.current(self.poll_interval).await == Some(true),
+        };
         Some(PublishedNodeStatus {
             scheduling_status: scheduling.status as i32,
             scheduling_reason: scheduling.reason,
@@ -1903,15 +1932,10 @@ impl NodeCtlWorker {
             network_slots_total: scheduling.total,
             network_slots_leased: scheduling.leased,
             network_pool_max_slots: scheduling.max_slots,
-            node_ctl: Some(self.node_ctl_status_for_publish(
-                twin_metadata_report::read(self.template_manager.clone()).await,
-                self.serves_s3_volumes().await,
-            )),
+            node_ctl: Some(
+                self.node_ctl_status_for_publish(reads_twin_metadata, serves_s3_volumes),
+            ),
         })
-    }
-
-    async fn serves_s3_volumes(&self) -> bool {
-        volume_ability_report::serves_s3_volumes(self.volume_parts.read().await)
     }
 
     async fn scheduling_status_for_publish(&self) -> SchedulingSnapshot {

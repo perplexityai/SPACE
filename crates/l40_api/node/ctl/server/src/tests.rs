@@ -495,7 +495,7 @@ fn warning_cache_disk_marks_published_node_full_for_direct_scheduling() {
 
 /// When each Kubernetes node-object reconcile pass ran, and the S3 volume
 /// ability it was given.
-type NodeObjectPasses = Arc<Mutex<Vec<(tokio::time::Instant, bool)>>>;
+type NodeObjectPasses = Arc<Mutex<Vec<(tokio::time::Instant, Option<bool>)>>>;
 
 /// Stands in for the Kubernetes node-local controller: records the reconcile
 /// passes `run_outbound_sync` gives it.
@@ -503,11 +503,16 @@ struct RecordingNodeObjects(NodeObjectPasses);
 
 #[tonic::async_trait]
 impl NodeObjectReconciles for RecordingNodeObjects {
-    async fn reconcile_node_objects(&mut self, serves_s3_volumes: bool) {
+    async fn reconcile_node_objects(&mut self) {
         self.0
             .lock()
             .expect("node-object passes lock")
-            .push((tokio::time::Instant::now(), serves_s3_volumes));
+            .push((tokio::time::Instant::now(), None));
+    }
+
+    async fn reconcile_s3_volume_ability(&mut self, serves_s3_volumes: bool) {
+        let mut passes = self.0.lock().expect("node-object passes lock");
+        passes.last_mut().expect("a pass").1 = Some(serves_s3_volumes);
     }
 }
 
@@ -582,6 +587,7 @@ async fn worker_publishing_to(
         template_manager: template_manager_at(&dir.join("template-manager.sock")),
         orphan_inventory,
         volume_parts: Arc::new(FixedVolumeParts(Default::default())),
+        volume_answer: Default::default(),
         runtime_provisioning: Arc::default(),
         node_objects: Some(Box::new(RecordingNodeObjects(passes.clone()))),
         publisher,
@@ -648,7 +654,7 @@ async fn the_published_status_carries_the_s3_volume_ability() {
     for (parts, serves) in [(every_part, true), (one_part_unknown, false)] {
         worker.volume_parts = Arc::new(FixedVolumeParts(parts));
         let published = worker
-            .node_status_for_publish()
+            .node_status_for_publish(None)
             .await
             .and_then(|status| status.node_ctl)
             .expect("a node-ctl status");
@@ -700,7 +706,7 @@ async fn node_object_reconciles_are_given_the_s3_volume_ability() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     let given = passes.lock().expect("node-object passes lock")[0].1;
-    assert!(given);
+    assert_eq!(given, Some(true));
 
     shutdown.cancel();
     task.await.expect("worker task");
@@ -802,6 +808,267 @@ async fn an_outbound_sync_with_nothing_dirty_publishes_and_reconciles_nothing() 
     task.await.expect("worker task");
 }
 
+/// Node-local volume calls that count how often each process is asked.
+#[derive(Clone, Default)]
+struct CountedVolumeCalls(Arc<[std::sync::atomic::AtomicUsize; 2]>);
+
+#[tonic::async_trait]
+impl volume_ability_report::VolumeCalls for CountedVolumeCalls {
+    async fn sandbox_manager(
+        &self,
+    ) -> Result<
+        Response<pplx_space_sbx_mgr_client::proto::GetVolumeCapabilitiesResponse>,
+        tonic::Status,
+    > {
+        self.0[0].fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Err(tonic::Status::unavailable("not there"))
+    }
+
+    async fn node_manager(
+        &self,
+    ) -> Result<
+        Response<pplx_space_node_mgr_client::proto::GetVolumeCapabilitiesResponse>,
+        tonic::Status,
+    > {
+        self.0[1].fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Err(tonic::Status::unavailable("not there"))
+    }
+}
+
+/// A pass that labels the Node and publishes a status asks each process only
+/// once.
+#[tokio::test]
+async fn one_pass_asks_each_volume_process_once() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cluster = ScriptedCluster::new(Duration::ZERO, |_, _, _| None);
+    let (mut worker, _tx, _db, passes) =
+        worker_publishing_to(dir.path(), cluster.clone(), Box::new(NoOrphanInventory)).await;
+    cluster
+        .origin
+        .set(tokio::time::Instant::now())
+        .expect("set once");
+    let calls = CountedVolumeCalls::default();
+    worker.volume_parts = Arc::new(volume_ability_report::NodeProcessVolumeParts {
+        calls: calls.clone(),
+        node_api: Arc::default(),
+    });
+
+    worker
+        .run_outbound_sync(
+            facets::periodic_outbound_refs(),
+            OutboundPass::Scheduled,
+            CancellationToken::new(),
+        )
+        .await;
+
+    assert_eq!(pass_count(&passes), 1, "the Node was not labelled");
+    assert!(
+        !cluster.starts_of(facets::FacetKind::NodeStatus).is_empty(),
+        "the pass published no node status"
+    );
+    let asked = calls
+        .0
+        .each_ref()
+        .map(|count| count.load(std::sync::atomic::Ordering::SeqCst));
+    assert_eq!(asked, [1, 1], "sandbox-manager, node-manager");
+}
+
+/// A pass publishes the S3 volume ability that it gave the Node label, also
+/// while one process is too old to say.
+#[tokio::test]
+async fn one_pass_labels_and_publishes_the_same_s3_volume_ability() {
+    let every_part = volume_ability_report::VolumeParts {
+        sandbox_manager: Some(true),
+        node_manager: Some(true),
+        node_api: Some(true),
+        device_check: Some(true),
+    };
+    let older_sandbox_manager = volume_ability_report::VolumeParts {
+        sandbox_manager: None,
+        ..every_part
+    };
+    for (parts, serves) in [(every_part, true), (older_sandbox_manager, false)] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cluster = ScriptedCluster::new(Duration::ZERO, |_, _, _| None);
+        let (mut worker, _tx, _db, passes) =
+            worker_publishing_to(dir.path(), cluster.clone(), Box::new(NoOrphanInventory)).await;
+        cluster
+            .origin
+            .set(tokio::time::Instant::now())
+            .expect("set once");
+        worker.volume_parts = Arc::new(FixedVolumeParts(parts));
+
+        worker
+            .run_outbound_sync(
+                facets::periodic_outbound_refs(),
+                OutboundPass::Scheduled,
+                CancellationToken::new(),
+            )
+            .await;
+
+        let labelled = passes
+            .lock()
+            .expect("node-object passes lock")
+            .iter()
+            .map(|(_, given)| *given)
+            .collect::<Vec<_>>();
+        assert_eq!(labelled, [Some(serves)]);
+        let published = cluster.abilities.lock().expect("abilities lock").clone();
+        assert_eq!(published, [Some(serves)]);
+    }
+}
+
+/// sandbox-manager never answers; every other part says yes.
+struct HungSandboxManagerCalls;
+
+#[tonic::async_trait]
+impl volume_ability_report::VolumeCalls for HungSandboxManagerCalls {
+    async fn sandbox_manager(
+        &self,
+    ) -> Result<
+        Response<pplx_space_sbx_mgr_client::proto::GetVolumeCapabilitiesResponse>,
+        tonic::Status,
+    > {
+        std::future::pending().await
+    }
+
+    async fn node_manager(
+        &self,
+    ) -> Result<
+        Response<pplx_space_node_mgr_client::proto::GetVolumeCapabilitiesResponse>,
+        tonic::Status,
+    > {
+        Ok(Response::new(
+            pplx_space_node_mgr_client::proto::GetVolumeCapabilitiesResponse {
+                serves_s3_volumes: true,
+                device_check: Some(true),
+            },
+        ))
+    }
+}
+
+/// The volume parts are read before the node status is published, so a process
+/// that hangs must cost a pass well under its report's other reads' budget.
+#[tokio::test]
+async fn a_hung_volume_process_does_not_hold_the_node_report() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cluster = ScriptedCluster::new(Duration::ZERO, |_, _, _| None);
+    let (mut worker, _tx, _db, passes) =
+        worker_publishing_to(dir.path(), cluster.clone(), Box::new(NoOrphanInventory)).await;
+    cluster
+        .origin
+        .set(tokio::time::Instant::now())
+        .expect("set once");
+    let node_api = Arc::<volume_ability_report::NodeApiReport>::default();
+    node_api.record(true);
+    worker.volume_parts = Arc::new(volume_ability_report::NodeProcessVolumeParts {
+        calls: HungSandboxManagerCalls,
+        node_api,
+    });
+
+    let started = std::time::Instant::now();
+    worker
+        .run_outbound_sync(
+            facets::periodic_outbound_refs(),
+            OutboundPass::Scheduled,
+            CancellationToken::new(),
+        )
+        .await;
+
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "the pass took {:?}",
+        started.elapsed()
+    );
+    let published = cluster.abilities.lock().expect("abilities lock").clone();
+    assert_eq!(published, [Some(false)]);
+    let labelled = passes.lock().expect("node-object passes lock")[0].1;
+    assert_eq!(labelled, None, "the label was changed before any answer");
+}
+
+/// A pass with no label step (a retry, or a node with no Kubernetes controller)
+/// that has no answer yet publishes `false`, without waiting for one.
+#[tokio::test]
+async fn a_status_with_no_answer_yet_offers_no_s3_volumes() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cluster = ScriptedCluster::new(Duration::ZERO, |_, _, _| None);
+    let (mut worker, _tx, _db, _passes) =
+        worker_publishing_to(dir.path(), cluster, Box::new(NoOrphanInventory)).await;
+    let node_api = Arc::<volume_ability_report::NodeApiReport>::default();
+    node_api.record(true);
+    worker.volume_parts = Arc::new(volume_ability_report::NodeProcessVolumeParts {
+        calls: HungSandboxManagerCalls,
+        node_api,
+    });
+
+    let status = tokio::time::timeout(Duration::from_secs(2), worker.node_status_for_publish(None))
+        .await
+        .expect("the status waited for a hung process")
+        .expect("a node status");
+
+    let node_ctl = status.node_ctl.expect("node-ctl status");
+    assert_eq!(node_ctl.serves_s3_volumes, Some(false));
+}
+
+/// Every part says yes, after a short while.
+struct SlowVolumeParts;
+
+#[tonic::async_trait]
+impl volume_ability_report::VolumePartSources for SlowVolumeParts {
+    async fn read(&self) -> volume_ability_report::VolumeParts {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        volume_ability_report::VolumeParts {
+            sandbox_manager: Some(true),
+            node_manager: Some(true),
+            node_api: Some(true),
+            device_check: Some(true),
+        }
+    }
+}
+
+/// Node reconciles that take longer than the read of the volume parts.
+struct SlowNodeObjects(Arc<std::sync::Mutex<Vec<bool>>>);
+
+#[tonic::async_trait]
+impl NodeObjectReconciles for SlowNodeObjects {
+    async fn reconcile_node_objects(&mut self) {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+
+    async fn reconcile_s3_volume_ability(&mut self, serves_s3_volumes: bool) {
+        self.0.lock().expect("labels lock").push(serves_s3_volumes);
+    }
+}
+
+/// The first pass after a start reports no false ability when the processes
+/// answer while the pass does its other work.
+#[tokio::test]
+async fn a_first_pass_takes_an_answer_that_arrives_during_its_other_work() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cluster = ScriptedCluster::new(Duration::ZERO, |_, _, _| None);
+    let (mut worker, _tx, _db, _passes) =
+        worker_publishing_to(dir.path(), cluster.clone(), Box::new(NoOrphanInventory)).await;
+    cluster
+        .origin
+        .set(tokio::time::Instant::now())
+        .expect("set once");
+    worker.volume_parts = Arc::new(SlowVolumeParts);
+    let labels = Arc::new(std::sync::Mutex::new(Vec::new()));
+    worker.node_objects = Some(Box::new(SlowNodeObjects(labels.clone())));
+
+    worker
+        .run_outbound_sync(
+            facets::periodic_outbound_refs(),
+            OutboundPass::Scheduled,
+            CancellationToken::new(),
+        )
+        .await;
+
+    assert_eq!(*labels.lock().expect("labels lock"), [true]);
+    let published = cluster.abilities.lock().expect("abilities lock").clone();
+    assert_eq!(published, [Some(true)]);
+}
+
 /// One publish the scripted cluster saw, in seconds after the worker started.
 #[derive(Clone, Copy, Debug)]
 struct PublishAttempt {
@@ -831,6 +1098,8 @@ struct ScriptedCluster {
     latency: Duration,
     fails: FailureScript,
     attempts: Mutex<Vec<PublishAttempt>>,
+    /// The S3 volume ability in each node status published.
+    abilities: Mutex<Vec<Option<bool>>>,
     in_flight: Mutex<BTreeMap<facets::FacetKind, usize>>,
     max_in_flight: std::sync::atomic::AtomicUsize,
 }
@@ -849,6 +1118,7 @@ impl ScriptedCluster {
             latency,
             fails,
             attempts: Mutex::default(),
+            abilities: Mutex::default(),
             in_flight: Mutex::default(),
             max_in_flight: std::sync::atomic::AtomicUsize::new(0),
         })
@@ -899,8 +1169,15 @@ impl OutboundPublisher for ScriptedCluster {
         _node_id: &str,
         _node_role: Option<NodeRole>,
         _scope: facets::FacetScope,
-        _node_status: Option<PublishedNodeStatus>,
+        node_status: Option<PublishedNodeStatus>,
     ) -> Result<ReconcileStats, facets::OutboundError> {
+        if facet == facets::FacetKind::NodeStatus {
+            self.abilities.lock().expect("abilities lock").push(
+                node_status
+                    .and_then(|status| status.node_ctl)
+                    .and_then(|status| status.serves_s3_volumes),
+            );
+        }
         let started = self.elapsed();
         let earlier = self.starts_of(facet);
         {
