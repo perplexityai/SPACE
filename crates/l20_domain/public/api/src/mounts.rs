@@ -16,7 +16,7 @@ use pplx_space_guest_process::{
 use crate::PublicVolumeId;
 use crate::limits::{
     MAX_MOUNT_BUCKET_BYTES, MAX_MOUNT_CREDENTIAL_REFERENCE_ID_BYTES, MAX_MOUNT_HOST_PATH_BYTES,
-    MAX_MOUNT_PREFIX_BYTES,
+    MAX_MOUNT_PREFIX_BYTES, MAX_VOLUME_MOUNT_PATH_BYTES,
 };
 
 /// The `reason` detail of a refused mount. [`MountRejectReason::as_str`] gives
@@ -570,6 +570,12 @@ pub fn admit_volume_mounts(
                 },
             }
         })?;
+    if let Some(index) = paths
+        .iter()
+        .position(|path| path.expose().len() > MAX_VOLUME_MOUNT_PATH_BYTES)
+    {
+        return Err(Error::PathInvalid { index });
+    }
 
     let entries = requested
         .iter()
