@@ -788,7 +788,32 @@ fn quarantine_recovery_candidate_scan_isolates_malformed_rows() {
     )
     .unwrap();
 
+    // Each row gets an entry time of its own, so that an age of zero is not a
+    // right answer and a malformed row that is counted shows in the age.
+    let now = now_epoch_i64().unwrap();
+    for (sandbox_id, seconds_back) in [
+        (valid_sandbox_id, 100),
+        (malformed_sandbox_id, 1000),
+        (bad_utf8_sandbox_id, 1000),
+    ] {
+        conn.execute(
+            "UPDATE sandbox_quarantine_state SET entered_at = ?1 WHERE sandbox_id = ?2",
+            params![(now - seconds_back).to_string(), sandbox_id.to_string()],
+        )
+        .unwrap();
+    }
+    let entered_at: String = conn
+        .query_row(
+            "SELECT entered_at FROM sandbox_quarantine_state WHERE sandbox_id = ?1",
+            params![valid_sandbox_id.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let entered_at: i64 = entered_at.parse().unwrap();
+
+    let before = now_epoch_i64().unwrap();
     let scan = scan_quarantine_recovery_candidates(&conn).unwrap();
+    let after = now_epoch_i64().unwrap();
     assert_eq!(
         scan.candidates
             .iter()
@@ -797,9 +822,16 @@ fn quarantine_recovery_candidate_scan_isolates_malformed_rows() {
         [valid_sandbox_id]
     );
     // One scan reports the work list and the health of the same rows, so a
-    // malformed row cannot be counted as a healthy pending one.
+    // malformed row cannot be counted as a healthy pending one. The age is
+    // counted in whole seconds from the entry of the one pending row. The scan
+    // reads the clock itself, so the age is bounded by the reads around it.
     assert_eq!(scan.pending_count, 1);
-    assert_eq!(scan.pending_oldest_age, std::time::Duration::ZERO);
+    let age = i64::try_from(scan.pending_oldest_age.as_secs()).unwrap();
+    let (lowest, highest) = (before - entered_at, after - entered_at);
+    assert!(
+        (lowest..=highest).contains(&age),
+        "oldest pending age is {age}s, not within {lowest}s..={highest}s"
+    );
     assert_eq!(scan.malformed_count, 2);
 }
 

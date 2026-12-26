@@ -1,5 +1,6 @@
 //! Node filesystem layout, object-store keys and storage URIs for template
-//! and snapshot artifacts, and the sandbox artifact metadata document.
+//! and snapshot artifacts, the object-store keys of the stored layers of a
+//! volume, and the sandbox artifact metadata document.
 
 mod node_fs;
 mod object_store;

@@ -282,6 +282,7 @@ export function historyMayBeTruncated(loaded: number, limit: number): boolean {
 // `pplx_space_sandbox_store::node_holds`).
 
 export type HoldReason =
+  | 'volume_bound'
   | 'census_absent'
   | 'evacuating'
   | 'upload_in_flight'
@@ -295,7 +296,7 @@ export interface NodeHold {
   sandbox_id: string;
   lifecycle: string;
   lifecycle_changed_at: string;
-  placement: 'active' | 'target' | 'both' | 'upload_source';
+  placement: 'active' | 'target' | 'both' | 'volume' | 'upload_source';
   reason: HoldReason;
   // From the row's terms alone: the API does not know the cluster-controller's
   // termination-blocking gate setting, so the drain is given both ways. With
@@ -303,6 +304,7 @@ export interface NodeHold {
   counted_by: { terminate: boolean; drain: boolean; drain_with_termination_blocking_gate: boolean };
   terms: { resident: boolean; drain_blocker: boolean; active_resident: boolean };
   facts: {
+    volume_on_node: boolean;
     census_absent: boolean;
     durable_snapshot: boolean;
     upload_in_flight: boolean;
@@ -361,6 +363,8 @@ const countedByNone = ({ counted_by: c }: Pick<NodeHold, 'counted_by'>) =>
 export function holdGroup(hold: Pick<NodeHold, 'reason' | 'lifecycle' | 'counted_by'>, stage: DrainStage): HoldGroupKey {
   if (countedByNone(hold)) return 'not_counted';
   switch (hold.reason) {
+    // No drain moves a sandbox away from its volume.
+    case 'volume_bound':
     case 'census_absent':
       return 'needs_you';
     case 'evacuating':
@@ -430,6 +434,17 @@ function heldSentence(hold: NodeHold, nowMs: number, stuckAfterSecs: number, sta
   const since = elapsed(hold.lifecycle_changed_at, nowMs);
   const changed = since ? ` for ${since}` : '';
   switch (hold.reason) {
+    case 'volume_bound': {
+      const here = 'A volume bound to this sandbox has its data on this node, so no drain moves the sandbox.';
+      const sentences: Record<DrainStage, string> = {
+        none: `${here} A drain of this node would not finish until the sandbox is deleted.`,
+        gentle: `${here} The drain does not finish until the sandbox is deleted; Undrain returns the node to service.`,
+        forced: `${here} The drain does not finish until the sandbox is deleted; Undrain returns the node to service.`,
+        // The API refuses Undrain on a terminating node.
+        parked: `${here} The node cannot be terminated until the sandbox is deleted${phase === 'drained' ? '; Undrain returns the node to service' : ''}.`,
+      };
+      return sentences[stage];
+    }
     case 'census_absent':
       return `The database says this sandbox is ${hold.lifecycle} here, but the node's latest sandbox report does not list it: a row with nothing behind it on the node.`;
     case 'evacuating': {

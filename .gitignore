@@ -32,3 +32,6 @@ infra/space/kind/private.env
 /.cache/
 /bazel-*
 /.bazelrc.user
+# Diagnostic logs from tools/buildbuddy.bazelrc, written where Bazel is run.
+bazel-remote-grpc.log
+execution_log.binpb.zst
