@@ -212,6 +212,8 @@ pub(crate) enum Step {
     SyncServeTaken,
     SyncAsked,
     SyncFailed,
+    /// The record says that a rest is asked for; the program was not asked.
+    RestIntended,
     RestAsked,
     RestRecorded,
     ReplaceChecked,
@@ -1547,6 +1549,7 @@ impl Inner {
             flushed_at_stop: false,
             file_system_made: spec.file_system_made,
             writes_in_doubt: false,
+            rest_asked: false,
             recoveries: Vec::new(),
             deleted: false,
         };
@@ -1862,6 +1865,7 @@ impl Supervisor {
         let first = || async {
             // Before a tree is removed and before anything is let in.
             inner.write_failures().await;
+            self.finish_rests().await;
             sweep(inner).await
         };
         let report = inner.started.get_or_try_init(first).await?;

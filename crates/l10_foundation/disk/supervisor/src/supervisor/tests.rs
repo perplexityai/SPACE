@@ -58,6 +58,7 @@ fn written(spec: &VolumeSpec, device_id: u32, owner_tag: u64, phase: Phase) -> O
         flushed_at_stop: false,
         file_system_made: true,
         writes_in_doubt: false,
+        rest_asked: false,
         recoveries: Vec::new(),
         deleted: false,
     })
@@ -2265,8 +2266,17 @@ async fn a_rest_whose_mark_fails_after_the_write_leaves_no_endpoint() {
     // After the rest the program is asked whether a flush had failed.
     let word = says(MgrPhase::Serving, 7, 100);
     *lock(&rig.control.script) = Some(VecDeque::from([answer, word]));
+    // Armed once the intent is written, so that the mark is what fails.
+    let reached = Arc::new(Notify::new());
+    *lock(&supervisor.inner.stop_at) =
+        Some((crate::supervisor::Step::RestAsked, Arc::clone(&reached)));
+    let (one, id) = (supervisor.clone(), spec.id);
+    let rest = tokio::spawn(async move { one.rest(id, SECOND).await });
+    reached.notified().await;
     fail_next_change(&supervisor);
-    let rested = supervisor.rest(spec.id, SECOND).await;
+    *lock(&supervisor.inner.stop_at) = None;
+    supervisor.inner.go.notify_one();
+    let rested = rest.await.unwrap();
     assert!(matches!(rested, Err(Error::Record { .. })), "{rested:?}");
     assert_eq!(supervisor.endpoint(spec.id), None);
     let again = supervisor.rest(spec.id, SECOND).await.unwrap();
