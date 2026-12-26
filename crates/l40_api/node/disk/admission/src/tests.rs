@@ -1501,3 +1501,43 @@ fn a_new_sandbox_is_judged_on_the_lower_reading_with_nothing_left_to_write() {
         assert_eq!(admitted(&decision), expected, "{volume} {beside_listing}");
     }
 }
+
+#[test]
+fn a_first_listing_cut_short_holds_the_volume_it_saw() {
+    for kind in ["plain", "layered"] {
+        let seen = volumes::VolumeFiles {
+            unwritten_bytes: GIB,
+            ..volumes::VolumeFiles::unknown()
+        };
+        let root = tempfile::tempdir().unwrap();
+        // Not a directory, so it cannot be listed and keeps what was seen.
+        let layered_root = root.path().join("layered");
+        let mut monitor = monitor_over(root.path());
+        let mut plain = volumes::VolumeFiles::default();
+        if kind == "plain" {
+            plain = seen;
+        } else {
+            std::fs::write(&layered_root, "").unwrap();
+            monitor = monitor.with_layered_volume_root(layered_root);
+            *monitor.layered_volumes.lock().unwrap() = seen;
+        }
+        monitor.refresh_volume_files_with(|_, _| plain, || Ok(large_disk(400)), |_| {});
+        let decision = monitor.evaluate_cached(config(), 0);
+        assert_eq!(decision.volume_unwritten_bytes, GIB, "{kind}");
+        assert_eq!(decision.listed_available_bytes, Some(400 * GIB), "{kind}");
+    }
+}
+
+#[test]
+fn a_volume_that_is_gone_from_a_whole_listing_is_no_longer_held() {
+    let root = tempfile::tempdir().unwrap();
+    let monitor = monitor_over(root.path());
+    sparse_volume(root.path(), "a", 0);
+    list_with_free(&monitor, large_disk(500));
+    let held = monitor.evaluate_cached(config(), 0);
+    assert_eq!(held.listed_available_bytes, Some(500 * GIB));
+    std::fs::remove_dir_all(root.path().join("a")).unwrap();
+    list_with_free(&monitor, large_disk(400));
+    let gone = monitor.evaluate_cached(config(), 0);
+    assert_eq!(gone.listed_available_bytes, None);
+}
