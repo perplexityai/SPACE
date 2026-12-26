@@ -195,13 +195,14 @@ fn keeps(volume: Uuid, path: &Path, top: &File) -> io::Result<Option<&'static st
     named.extend([&*record.write.data, &*record.write.index]);
     // The record crate's own files.
     named.extend([RECORD_FILE, PENDING_FILE, LOCK_FILE]);
-    let other = holds_other_file(top, &named)?;
-    Ok(other.then_some("the tree holds a file that the record does not name"))
+    look_below(top, &named)
 }
 
-/// Whether the tree under `top` holds a regular file that is not one of
-/// `named` in `top` itself. No symlink is followed.
-fn holds_other_file(top: &File, named: &[&str]) -> io::Result<bool> {
+/// Why the tree under `top` stays for what is in it: something that is
+/// mounted there, or a regular file that is not one of `named` in `top`
+/// itself. No symlink is followed.
+fn look_below(top: &File, named: &[&str]) -> io::Result<Option<&'static str>> {
+    let mount = mount_of(top)?;
     let mut open = vec![(top.try_clone()?, named)];
     while let Some((at, named)) = open.pop() {
         let mut directory = Dir::openat(&at, ".", DIRECTORY, Mode::empty())?;
@@ -211,6 +212,12 @@ fn holds_other_file(top: &File, named: &[&str]) -> io::Result<bool> {
             if matches!(name.to_bytes(), b"." | b"..") {
                 continue;
             }
+            // A removal must not go into what is mounted here, also when
+            // that holds no regular file.
+            let here = OFlag::O_PATH | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+            if mount_of(&File::from(openat(&at, name, here, Mode::empty())?))? != mount {
+                return Ok(Some("something is mounted in the volume's tree"));
+            }
             let kind = fstatat(&at, name, AtFlags::AT_SYMLINK_NOFOLLOW)?.st_mode;
             match SFlag::from_bits_truncate(kind) & SFlag::S_IFMT {
                 SFlag::S_IFDIR => {
@@ -218,13 +225,13 @@ fn holds_other_file(top: &File, named: &[&str]) -> io::Result<bool> {
                     open.push((File::from(below), &[]));
                 }
                 SFlag::S_IFREG if !named.iter().any(|n| n.as_bytes() == name.to_bytes()) => {
-                    return Ok(true);
+                    return Ok(Some("the tree holds a file that the record does not name"));
                 }
                 _ => {}
             }
         }
     }
-    Ok(false)
+    Ok(None)
 }
 
 /// Runs one removal as one step that writes: a close waits for it, and

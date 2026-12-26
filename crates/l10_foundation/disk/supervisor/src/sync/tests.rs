@@ -953,8 +953,11 @@ async fn a_sync_answers_at_its_limit_while_the_write_of_its_failure_hangs() {
     let serve = (record.device_id, record.owner_tag);
     supervisor.inner.note_flush_failed(spec.id, serve);
     let limit = Duration::from_millis(200);
+    let begin = std::time::Instant::now();
     let synced = timeout(2 * SECOND, supervisor.sync_device(spec.id, limit)).await;
     let synced = synced.expect("the sync passed its limit");
+    // A second of room for a slow machine.
+    assert!(begin.elapsed() < limit + SECOND, "{:?}", begin.elapsed());
     assert_eq!(synced.unwrap(), Synced::NotInTime);
     release.send(()).unwrap();
     until_failed(&rig, spec.id).await;
@@ -997,10 +1000,41 @@ fn a_sync_answers_at_its_limit_while_the_read_of_its_record_hangs() {
         });
         has_begun.recv_timeout(10 * SECOND).unwrap();
         let limit = Duration::from_millis(200);
+        let begin = std::time::Instant::now();
         let synced = timeout(2 * SECOND, supervisor.sync_device(spec.id, limit)).await;
+        // A second of room for a slow machine.
+        assert!(begin.elapsed() < limit + SECOND, "{:?}", begin.elapsed());
         release.send(()).unwrap();
         blocker.await.unwrap();
         let synced = synced.expect("the sync passed its limit");
         assert_eq!(synced.unwrap(), Synced::NotInTime);
     });
+}
+
+#[tokio::test]
+async fn a_sync_that_waits_behind_another_starts_no_flush_after_a_close() {
+    let rig = Rig::new();
+    let (supervisor, spec) = served(&rig).await;
+    rig.sync.syncs.held.store(true, SeqCst);
+    let running = syncing(&rig, &supervisor, spec.id, 1).await;
+    let other = supervisor.clone();
+    let waiting = tokio::spawn(async move { other.sync_device(spec.id, Duration::MAX).await });
+    let queued = || {
+        let entries = supervisor.inner.entries();
+        entries
+            .get(&spec.id)
+            .is_some_and(|entry| entry.job.is_some())
+    };
+    while !queued() {
+        tokio::task::yield_now().await;
+    }
+    supervisor.close().await.unwrap();
+    rig.sync.syncs.release.notify_one();
+    assert_eq!(running.await.unwrap().unwrap(), Synced::Done);
+    // A flush that began now would take this and answer.
+    rig.sync.syncs.release.notify_one();
+    let waited = timeout(10 * SECOND, waiting).await;
+    let waited = waited.expect("the second call did not end").unwrap();
+    assert!(matches!(waited, Err(Error::Closed)), "{waited:?}");
+    assert_eq!(rig.sync.syncs.asked.load(SeqCst), 1);
 }

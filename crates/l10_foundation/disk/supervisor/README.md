@@ -10,12 +10,15 @@ own process as a library.
   what is there. It only reads: it starts, stops and kills no program.
 - `start` removes the directory of a volume whose record is of another boot,
   when the host says that no program of the volume runs. A record that is
-  not at rest or names a layer with no key keeps it, and so does a file that
-  the record does not name. The record goes after every other file, and no
-  symlink is followed. A directory of this boot, one with a record that
-  cannot be read and one with no record stay. Only after that do `serve` and `local_layers` answer; before, they
-  are `NotStarted`. It is also the one place that starts works in the
-  background. There is none yet.
+  not at rest or names a layer with no key keeps it, and so does a regular
+  file that the record does not name, other than `server.json`,
+  `server.json.pending` and `server.lock` at the top of the directory. So does
+  anything that is mounted in the tree. A symlink keeps nothing: it is removed
+  as itself and not followed. The record goes after every other file. A
+  directory of this boot, one with a record that cannot be read and one with
+  no record stay. Only after that do `serve` and `local_layers` answer;
+  before, they are `NotStarted`. It is also the one place that starts works in
+  the background. There is none yet.
 - `local_layers` answers the sealed layers of a volume that have a file on
   this host, from a record of this boot only. It is the one source from which
   a caller may start an upload or a commit of a layer.
@@ -29,15 +32,16 @@ own process as a library.
 - `rest` puts a volume at rest, so that it can be served again in this boot.
   The caller has sealed the write file and unbound the device. The device is
   synced, the program is asked to come to rest, and only when both ended well
-  and no flush failed up to then the record gets the mark. A write file that holds writes changes nothing.
+  and no flush failed up to then the record gets the mark. A write file that
+  holds writes changes nothing.
   `stop` never writes the mark. The caller writes a seal's change to the
   record before it calls `rest`.
 - A serve of a record at rest takes its place, after the host said that the
   program is gone and the old device was ended. The device ID stays, the tag
   is new, and the old write file and the layer files that the new record does
   not name are removed. The record refuses a list that lacks a layer with no
-  key, or that turns two of its layers round: the record and its files stay. A record that stops and is not at rest refuses every
-  other serve.
+  key, or that turns two of its layers round: the record and its files stay.
+  A record that stops and is not at rest refuses every other serve.
 - A start that fails before its endpoint was answered ends the device and
   puts the record at rest, when the program was killed and the device is gone.
   The `StartFailed` then says `at_rest`: the same spec is refused as
@@ -54,13 +58,15 @@ own process as a library.
 - `stop` moves the record to the stopping phase, gives up the open device,
   ends the program and then ends the device. It waits for no sync.
 - `stop` and `forget` first write into the record the failure of a flush that
-  it does not say yet. When that fails they are an error and do nothing more. A `forget` that
-  finds such a flush removes nothing and is an error, also when the device is
-  already ended; the next `forget` removes the record. A caller reads
-  `Error::Refused` with `Why::JustFailed` as "ask again": the same call,
-  repeated, goes on.
+  it does not say yet. When that fails they are an error and do nothing more.
+  A `forget` that finds such a flush removes nothing and is an error, also
+  when the device is already ended; the next `forget` removes the record. A
+  caller reads `Error::Refused` with `Why::JustFailed` as "ask again": the
+  same call, repeated, goes on.
 - `forget` takes only `ForgetMode::VolumeDeleted`. Nothing forgets a volume
-  that lives on yet: its record can be the only pointer to its writes.
+  that lives on yet: its record can be the only pointer to its writes. The
+  mode is the caller's word that the volume was deleted: the supervisor cannot
+  check it.
 - `forget` takes a stopped volume whose program is gone: it gives up the open
   device, ends the device, and then removes the record and no other file.
 - The end of a device compares the owner tag first. A verb waits up to
@@ -82,7 +88,8 @@ own process as a library.
   count of `disk.supervisor.flush_failure.unrecorded`. It waits at most
   `close_limit` in all, which has no default. When a write does not end in
   that time the error says that writes can still happen, and no other process
-  may take over. A repeat looks again.
+  may take over. A repeat looks again. A sync that waits behind another one
+  starts no flush once the close has begun; its call is `Closed`.
 
 A flush, and the last close, of a block device whose program stopped can wait
 without limit. So each sync runs on a thread of its own, the device is closed
@@ -151,20 +158,19 @@ limit means no limit.
   lists it and logs an error.
 - The start keeps a tree of another boot, and lists it, when its record is
   not at rest or names a layer with no key, or when it holds a regular file
-  that its record does not name: each can be the only copy of data. Nothing gives that disk
-  space back yet. A file of a replaced record that could not be removed, or
+  that its record does not name, other than the three record files at its top:
+  each can be the only copy of data. Symlinks are removed. Nothing gives that
+  disk space back yet. A file of a replaced record that could not be removed, or
   any file that a program left, keeps its tree in this way.
 - `Host`, `Devices` and `OwnerTags` have only test fills here. So no real
   host is asked whether a program runs before a directory is removed.
 - The disk space of a directory with no record is not given back: the start
   counts it and leaves it. A forgotten volume leaves such a directory, with
   every file but the record.
-- With one entry of a tree a bind mount, of a file or of a directory with a
-  file in it, a run of the start left the tree and its record and named
-  "Device or resource busy", and what the mount held stayed whole. A
-  volume's directory that is a mount point is left and listed. Nothing looks
-  for a mount deeper in a tree, or for one made after that look.
-- CI does not run the test of that mount point: it needs a mount namespace.
+- A volume's directory that is a mount point, and a tree with something
+  mounted in it, is left and listed. Nothing looks for a mount that is made
+  after that look.
+- CI does not run the tests of those mounts: they need a mount namespace.
 - No test cuts the power or checks the syncs of a removal.
 - A change of a record has no time limit of its own. A write that hangs keeps
   its thread and the gate; a runtime that shuts down can wait for it.

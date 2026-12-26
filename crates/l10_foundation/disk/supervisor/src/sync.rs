@@ -217,7 +217,8 @@ impl Supervisor {
     /// sync runs on a device and one more waits, and `limit` covers the whole
     /// wait. When the running one fails, the calls that wait are failed and
     /// the device is not asked again. A sync that waits also runs when no
-    /// caller is left.
+    /// caller is left. None begins after a [`Supervisor::close`], and a call
+    /// that waits for one then is [`Error::Closed`].
     ///
     /// A sync that fails moves the record to failed, with the reason of a
     /// failed flush, before any caller has its answer. Every later call then
@@ -262,7 +263,11 @@ impl Supervisor {
         let ran = match within(deadline, job.wait_for(Option::is_some)).await {
             None => return Ok(Synced::NotInTime),
             Some(Ok(ran)) => *ran,
-            Some(Err(_)) => return Err(Error::Task("the sync ended with no answer".to_owned())),
+            Some(Err(_)) => {
+                // A close lets no flush begin.
+                inner.usable()?;
+                return Err(Error::Task("the sync ended with no answer".to_owned()));
+            }
         };
         match ran {
             None => Ok(Synced::NotInTime),
@@ -378,6 +383,11 @@ impl Inner {
     /// later call gets a new one.
     fn begin_sync(&self, volume: Uuid, hold: &Arc<Hold>) -> bool {
         let mut entries = self.entries();
+        // A closed supervisor starts no flush. A close shuts its gate before
+        // it takes this lock for its last look, so none starts after that.
+        if self.usable().is_err() {
+            return false;
+        }
         let entry = entries.get_mut(&volume).filter(|entry| {
             let held = entry.held.as_ref();
             held.is_some_and(|held| Arc::ptr_eq(held, hold))
