@@ -306,6 +306,35 @@ impl RecordDir {
         self.restart(identity, Some(owner_tag), at_ms)
     }
 
+    /// Gives a record that is starting the tag of a device that is made again
+    /// for it, so that a late end of the old one ends nothing. The tag that
+    /// the record has is [`RecordError::SameOwnerTag`], a failed or marked
+    /// volume [`RecordError::VolumeFailed`], and a record in another phase
+    /// [`RecordError::PhaseMove`].
+    pub fn set_owner_tag(
+        &self,
+        identity: &Identity<'_>,
+        owner_tag: u64,
+    ) -> Result<(), RecordError> {
+        self.change(identity, |record| {
+            let from = record.phase;
+            if let Phase::Failed(reason) = from {
+                return Err(RecordError::VolumeFailed(reason));
+            }
+            self.refuse_marked()?;
+            if from != Phase::Starting {
+                let to = Phase::Starting;
+                return Err(RecordError::PhaseMove { from, to });
+            }
+            if owner_tag == record.owner_tag {
+                return Err(RecordError::SameOwnerTag);
+            }
+            record.owner_tag = owner_tag;
+            Ok(())
+        })
+        .map(drop)
+    }
+
     /// The move of [`RecordDir::start_again_as`] with the tag kept, for this
     /// crate's tests of the move. A record that is starting with a recovery is
     /// a repeat.

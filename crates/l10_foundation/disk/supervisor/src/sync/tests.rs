@@ -799,9 +799,16 @@ async fn a_supervisor_that_goes_away_at_any_step_is_finished_by_the_next_one() {
         let whole = run(verb, step, false).await;
         let finished = run(verb, step, true).await;
         // The tag of a new attach is taken before the old device is ended,
-        // so a supervisor that goes away there has used up exactly one.
-        let expected = if matches!((verb, step), (Verb::Replace, Step::ReplaceChecked)) {
-            let (first, next) = ("(Serving, 7, 101)", "(Serving, 7, 102)");
+        // so a supervisor that goes away there has used up exactly one. A
+        // device that the next one makes again has a tag of its own.
+        let changed = match (verb, step) {
+            (Verb::Replace, Step::ReplaceChecked | Step::ReplaceRecorded) => {
+                Some(("(Serving, 7, 101)", "(Serving, 7, 102)"))
+            }
+            (Verb::Serve, Step::ServeRecorded) => Some(("(Serving, 7, 100)", "(Serving, 7, 101)")),
+            _ => None,
+        };
+        let expected = if let Some((first, next)) = changed {
             assert!(whole.contains(first), "{whole}");
             whole.replace(first, next)
         } else {

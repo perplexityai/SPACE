@@ -1512,6 +1512,23 @@ impl Inner {
         Ok(word.unwrap_or(false))
     }
 
+    /// Writes a new owner tag into the starting `record`. The caller holds
+    /// the volume's lock and has seen the old device ended.
+    async fn retag(&self, volume: Uuid, record: &mut Record) -> Result<(), Error> {
+        let writing = self.writing().await?;
+        let next = self.tags.next();
+        let owner_tag = next.map_err(|source| Error::Tag { volume, source })?;
+        let old = (record.device_id, record.owner_tag);
+        // A write that fails can have left the new tag in the record.
+        self.may_be_again(volume, old, owner_tag);
+        let identity = record.clone();
+        let write = move |dir: &RecordDir| dir.set_owner_tag(&identity.identity(), owner_tag);
+        self.change(&writing, volume, false, write).await?;
+        record.owner_tag = owner_tag;
+        self.note_again(volume, old, (record.device_id, owner_tag));
+        Ok(())
+    }
+
     /// Takes a free device ID, makes the volume's directory and writes the
     /// first record of the volume, in phase starting.
     async fn create(&self, spec: VolumeSpec) -> Result<Record, Error> {
@@ -2082,7 +2099,7 @@ impl Supervisor {
         let mut tag = None;
         // The lock is given up while an old device is ended, and the record
         // is then read again.
-        let (held, record) = loop {
+        let (held, mut record, remade) = loop {
             let held = gate.lock().await;
             let found = inner.read(volume).await?;
             // A forget can have come in the wait: no volume is made again.
@@ -2096,7 +2113,7 @@ impl Supervisor {
             let Some(mut record) = found else {
                 let record = inner.create(spec.clone()).await?;
                 inner.at(Step::ServeRecorded).await;
-                break (held, record);
+                break (held, record, false);
             };
             // A failed flush that is not in the record yet goes there
             // first.
@@ -2142,7 +2159,7 @@ impl Supervisor {
                 // device are gone.
                 if ended.is_some() && !inner.ending(volume) {
                     let record = inner.attach_again(volume, new, record).await?;
-                    break (held, record);
+                    break (held, record, false);
                 }
                 inner.gone(volume).await?;
                 let end = inner.end_device(held, volume, serve, phase);
@@ -2187,10 +2204,10 @@ impl Supervisor {
             // Nothing is started while an end of the device has no answer,
             // and a program that is gone can have left its device.
             if ended.is_some() && !inner.ending(volume) {
-                break (held, record);
+                break (held, record, true);
             }
             match inner.state(volume).await {
-                Ok(HostState::Running) => break (held, record),
+                Ok(HostState::Running) => break (held, record, false),
                 Ok(HostState::Gone) => {}
                 Err(source) => return Err(Error::Host { volume, source }),
             }
@@ -2204,6 +2221,11 @@ impl Supervisor {
             ended = Some(serve);
             inner.at(Step::ServeDeviceEnded).await;
         };
+        // A device that is made again has a new tag: an end of the old one
+        // that had no answer can still come.
+        if remade {
+            inner.retag(volume, &mut record).await?;
+        }
         let serve = (record.device_id, record.owner_tag);
         inner.note(volume, serve, VolumeState::Starting);
         inner.bring_up(held, volume, record).await
