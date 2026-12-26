@@ -7,6 +7,7 @@ use crate::lsmt_file::helper::{load_index_and_reset_tags, verify_ht};
 use crate::lsmt_file::io::virtual_file::VirtualFile;
 use crate::lsmt_file::tests::port_local_offload::{hold_the_pool, runtime_with_one_pool_thread};
 use crate::lsmt_file::tests::port_readwrite_open::{BLOCK, MIB, Upper, assert_message, refused};
+use crate::lsmt_file::tests::port_undo::{Call, Gate as HeldFile};
 use crate::lsmt_file::{
     LSMTFile, LayerDescriptor, RwLayout, create_file_rw, read_rw_parent_uuid,
     read_sealed_parent_uuid,
@@ -23,6 +24,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
+use std::time::Duration;
 use tokio::sync::Notify;
 use uuid::Uuid;
 use zerocopy::{FromBytes, IntoBytes};
@@ -941,7 +943,7 @@ async fn a_file_with_data_that_no_mapping_names_is_not_stopped() {
 #[test]
 fn a_stop_waits_for_a_dropped_write_that_still_runs_on_the_pool() {
     let runtime = runtime_with_one_pool_thread();
-    let (_upper, file) = runtime.block_on(async {
+    let (upper, file) = runtime.block_on(async {
         let upper = Upper::created(RwLayout::LogStructured, SIZE).await;
         let file = upper.open(vec![]).await.unwrap();
         (upper, file)
@@ -952,11 +954,67 @@ fn a_stop_waits_for_a_dropped_write_that_still_runs_on_the_pool() {
     let data = vec![7u8; BLOCK as usize];
     let mut write = Box::pin(file.write_at(0, &data));
     assert!(poll_once(write.as_mut()).is_pending());
+    // The task of the write runs until it waits for the pool.
+    runtime.block_on(tokio::task::yield_now());
+    let mut on_the_pool = upper.data.wait_for_pool_writes();
+    assert!(
+        poll_once(on_the_pool.as_mut()).is_pending(),
+        "the write has not reached the pool"
+    );
     drop(write);
     let mut stop = Box::pin(file.stop_writes_if_unwritten());
     assert!(poll_once(stop.as_mut()).is_pending());
     release.send(()).unwrap();
     assert!(!runtime.block_on(stop).unwrap());
+    let written = fs::read(upper.data_path()).unwrap();
+    assert!(written[BLOCK as usize..] == data);
+}
+
+#[tokio::test]
+async fn a_write_dropped_while_it_waits_to_be_counted_leaves_nothing() {
+    let upper = Upper::created(RwLayout::LogStructured, SIZE).await;
+    let file = upper.open(vec![]).await.unwrap();
+    let held = HeldFile::new(upper.data.clone());
+    // The first `size` of an open comes before it is counted alone, the second one after.
+    held.hold(Call::Size);
+    let open = tokio::spawn(LSMTFile::open(
+        held.clone(),
+        Some(upper.index.clone()),
+        None,
+        vec![],
+    ));
+    held.reached().await;
+    held.hold(Call::Size);
+    held.release();
+    held.reached().await;
+    let files = || {
+        (
+            fs::read(upper.data_path()).unwrap(),
+            fs::read(upper.index_path()).unwrap(),
+        )
+    };
+    let before = files();
+
+    {
+        let data = vec![7u8; BLOCK as usize];
+        let mut write = Box::pin(file.write_at(0, &data));
+        assert!(poll_once(write.as_mut()).is_pending());
+    }
+    held.release();
+    open.await.unwrap().unwrap();
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    upper.data.wait_for_pool_writes().await;
+    assert!(files() == before);
+
+    // A range that the dropped write still held would keep this one waiting.
+    let next = vec![9u8; BLOCK as usize];
+    tokio::time::timeout(Duration::from_secs(30), file.write_at(0, &next))
+        .await
+        .expect("the next write waits")
+        .unwrap();
+    assert!(files().0[BLOCK as usize..] == next);
 }
 
 #[tokio::test]

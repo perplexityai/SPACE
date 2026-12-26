@@ -1774,3 +1774,209 @@ async fn a_file_that_preallocated_the_largest_chunk_is_undone() {
     assert_eq!(w.upper.data.size().await.unwrap(), 1 << 30);
     opens_and_writes(&w.upper, w.image, "after the largest chunk").await;
 }
+
+/// Appends that fail keep their places while the file is open. `failures` writes of everything
+/// past the two written blocks fail with nothing on the disk.
+async fn fail_appends(file: &LSMTFile, data: &Gate, failures: u64) {
+    let block = pattern(MIB as usize - 16384, 3);
+    for _ in 0..failures {
+        data.torn.store(0, Ordering::SeqCst);
+        file.write_at(16384, &block).await.unwrap_err();
+    }
+}
+
+/// The file is opened again, its two lengths are recorded, it is sealed, and the seal is
+/// undone with those lengths.
+async fn reopen_seal_and_undo(upper: &Upper, data: &Arc<Gate>, image: Vec<u8>) {
+    let file = open_gated(upper, data).await;
+    let (data_len, index_len) = file.sync_for_undo(LIMIT).await.unwrap();
+    println!("recorded length {data_len}, the bound of the offset of this index {LONGEST}");
+    assert!(data_len <= LONGEST, "recorded length {data_len}");
+    file.close_seal().await.unwrap();
+    drop(file);
+    println!("sealed length {}", upper.data.size().await.unwrap());
+    assert!(undo(upper, data_len, index_len).await.unwrap());
+    assert_eq!(upper.data.size().await.unwrap(), data_len);
+    opens_and_writes(upper, image, "after failed appends").await;
+}
+
+/// The count of failed writes of this size after which the append end is past the largest
+/// preallocation chunk.
+const FAILURES: u64 = (1 << 30) / (MIB - 16384) + 2;
+
+/// Preallocation grows the data file in front of each append, also of one that then fails.
+#[tokio::test]
+async fn a_seal_is_undone_after_failed_appends_that_preallocated() {
+    let w = written(Shape::Preallocated(1 << 30)).await;
+    fail_appends(&w.file, &w.data, FAILURES).await;
+    let (upper, data, image) = (w.upper, w.data, w.image);
+    drop(w.file);
+    reopen_seal_and_undo(&upper, &data, image).await;
+}
+
+/// Without preallocation one failed write that left a sector is enough to make the file as
+/// long as the places that the failed writes before it have taken.
+#[tokio::test]
+async fn a_seal_is_undone_after_failed_appends_and_one_that_left_a_sector() {
+    let w = written(Shape::Plain(RwLayout::HybridLogStructured)).await;
+    fail_appends(&w.file, &w.data, FAILURES + 3).await;
+    w.data.torn.store(512, Ordering::SeqCst);
+    w.file.write_at(16384, &pattern(4096, 4)).await.unwrap_err();
+    let (upper, data, image) = (w.upper, w.data, w.image);
+    drop(w.file);
+    reopen_seal_and_undo(&upper, &data, image).await;
+}
+
+/// Far past the bound of the small uppers here, so that `sync_for_undo` cuts. The file is
+/// grown sparse.
+const GROWN: u64 = 1 << 31;
+
+/// Where the data of an upper with three appended blocks ends.
+const THREE_BLOCKS_END: u64 = 16384;
+
+async fn first_bytes(file: &LocalFile, len: u64) -> Bytes {
+    let len = usize::try_from(len).unwrap();
+    let bytes = file.read_at(0, len).await.unwrap();
+    assert_eq!(bytes.len(), len);
+    bytes
+}
+
+async fn reads(file: &LSMTFile, image: &[u8], about: &str) {
+    assert!(file.read_at(0, SIZE).await.unwrap() == image, "{about}");
+}
+
+/// `sync_for_undo` cuts the grown file to `end` and no byte below `end` or of the image
+/// changes, also after a seal, its undo and a new open.
+async fn cut_then_seal_and_undo(
+    upper: &Upper,
+    data: &Arc<Gate>,
+    file: LSMTFile,
+    image: Vec<u8>,
+    end: u64,
+) {
+    assert_eq!(data.size().await.unwrap(), GROWN);
+    let before = first_bytes(&upper.data, end).await;
+    let (data_len, index_len) = file.sync_for_undo(LIMIT).await.unwrap();
+    assert_eq!(data_len, end, "the cut");
+    assert!(
+        first_bytes(&upper.data, end).await == before,
+        "after the cut"
+    );
+    reads(&file, &image, "after the cut").await;
+    file.close_seal().await.unwrap();
+    drop(file);
+    assert!(undo(upper, data_len, index_len).await.unwrap());
+    assert!(
+        first_bytes(&upper.data, end).await == before,
+        "after the undo"
+    );
+    let file = open_gated(upper, data).await;
+    reads(&file, &image, "after the undo").await;
+}
+
+#[tokio::test]
+async fn the_cut_keeps_the_place_of_a_zeroed_record_past_every_other_mapping() {
+    let mut w = written(Shape::Plain(RwLayout::HybridLogStructured)).await;
+    put(&w.file, &mut w.image, 4096, 3).await;
+    put(&w.file, &mut w.image, 0, 4).await;
+    let (upper, data, mut image) = (w.upper, w.data, w.image);
+    drop(w.file);
+    // A zeroed record keeps its place for a later write. Here no other record names that
+    // place, and it lies past every other mapping: the block after the three.
+    let zeroed = DiskSegmentMapping::from_memory(&SegmentMapping::new(8, 8, 32, true, 0)).unwrap();
+    let end = THREE_BLOCKS_END + 4096;
+    let at = upper.index.size().await.unwrap();
+    upper.index.write_at(at, zeroed.as_bytes()).await.unwrap();
+    image[4096..8192].fill(0);
+    data.truncate(GROWN).await.unwrap();
+    let file = open_gated(&upper, &data).await;
+    reads(&file, &image, "after the open").await;
+    let kept = first_bytes(&upper.data, end).await;
+    file.sync_for_undo(LIMIT).await.unwrap();
+    assert_eq!(data.size().await.unwrap(), end);
+    assert!(first_bytes(&upper.data, end).await == kept);
+    // The write takes the place of the zeroed record again.
+    put(&file, &mut image, 4096, 5).await;
+    reads(&file, &image, "after the write of the zeroed block").await;
+    assert_eq!(data.size().await.unwrap(), end);
+    data.truncate(GROWN).await.unwrap();
+    cut_then_seal_and_undo(&upper, &data, file, image, end).await;
+}
+
+#[tokio::test]
+async fn the_cut_keeps_what_was_written_in_place_and_appended_inside_the_long_tail() {
+    let w = written(Shape::Plain(RwLayout::HybridLogStructured)).await;
+    let (upper, data, mut image) = (w.upper, w.data, w.image);
+    drop(w.file);
+    data.truncate(GROWN).await.unwrap();
+    let file = open_gated(&upper, &data).await;
+    file.set_prealloc_chunk_size(65536);
+    put(&file, &mut image, 0, 3).await;
+    put(&file, &mut image, 16384, 4).await;
+    put(&file, &mut image, 16384, 5).await;
+    put(&file, &mut image, 8192, 6).await;
+    cut_then_seal_and_undo(&upper, &data, file, image, THREE_BLOCKS_END).await;
+}
+
+#[tokio::test]
+async fn the_cut_waits_for_an_accepted_write_whose_caller_dropped_it() {
+    let w = written(Shape::Plain(RwLayout::HybridLogStructured)).await;
+    let (upper, data, mut image) = (w.upper, w.data, w.image);
+    drop(w.file);
+    data.truncate(GROWN).await.unwrap();
+    let file = open_gated(&upper, &data).await;
+    let block = pattern(4096, 7);
+    data.hold(Call::Write);
+    {
+        let write = pin!(file.write_at(16384, &block));
+        tokio::select! {
+            result = write => panic!("the held write answered: {result:?}"),
+            () = data.reached() => {}
+        }
+    }
+    image[16384..20480].copy_from_slice(&block);
+    {
+        let mut sync = pin!(file.sync_for_undo(LIMIT));
+        assert!(
+            timeout(SHORT, &mut sync).await.is_err(),
+            "sync_for_undo answered beside an accepted write"
+        );
+        assert_eq!(data.size().await.unwrap(), GROWN, "cut beside a write");
+        data.release();
+        let (data_len, _) = sync.await.unwrap();
+        assert_eq!(data_len, THREE_BLOCKS_END);
+    }
+    assert!(first_bytes(&upper.data, THREE_BLOCKS_END).await[12288..] == block[..]);
+    data.truncate(GROWN).await.unwrap();
+    cut_then_seal_and_undo(&upper, &data, file, image, THREE_BLOCKS_END).await;
+}
+
+#[tokio::test]
+async fn a_refused_sync_for_undo_cuts_nothing() {
+    for (fail_sync, message) in [
+        (true, "An earlier sync of this file failed."),
+        (
+            false,
+            "an earlier append to the index file failed: no write is taken until the file is \
+             opened again",
+        ),
+    ] {
+        let w = written(Shape::Plain(RwLayout::HybridLogStructured)).await;
+        let (upper, data) = (w.upper, w.data);
+        drop(w.file);
+        data.truncate(GROWN).await.unwrap();
+        let index = Gate::new(upper.index.clone());
+        let file = LSMTFile::open(data.clone(), Some(index.clone()), None, vec![])
+            .await
+            .unwrap();
+        if fail_sync {
+            data.fail_syncs();
+            file.sync().await.unwrap_err();
+        } else {
+            index.torn.store(0, Ordering::SeqCst);
+            file.write_at(16384, &pattern(4096, 3)).await.unwrap_err();
+        }
+        assert_message(&refused(file.sync_for_undo(LIMIT).await), message);
+        assert_eq!(data.size().await.unwrap(), GROWN, "{message}");
+    }
+}

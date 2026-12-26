@@ -2,13 +2,13 @@
 //! ported source.
 
 use super::port_readonly::write_layer;
-use super::port_readwrite_open::{BLOCK, MIB, Upper, assert_message, refused};
+use super::port_readwrite_open::{BLOCK, MIB, UPPER_UUID, Upper, assert_message, refused};
 use super::port_readwrite_write::LAYOUTS;
 use super::port_seal_guards::{ends, poll_once, run_a_while};
 use crate::lsmt_file::backend::local::LocalFile;
 use crate::lsmt_file::error::{Result, bail};
 use crate::lsmt_file::io::virtual_file::VirtualFile;
-use crate::lsmt_file::{LSMTFile, RwLayout, open_file_ro, open_files_ro};
+use crate::lsmt_file::{LSMTFile, RwLayout, create_file_rw, open_file_ro, open_files_ro};
 use crate::lsmt_index::index::SegmentMapping;
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -388,7 +388,10 @@ async fn a_dropped_seal_that_has_started_runs_to_its_end() {
 /// that of the file that a seal with one walk and one merge of the whole list makes.
 #[tokio::test]
 async fn a_seal_of_many_records_writes_the_same_file() {
-    let upper = Upper::created(RwLayout::LogStructured, 1024 * MIB).await;
+    let upper = Upper::new();
+    create_file_rw(upper.info(RwLayout::LogStructured, 1024 * MIB))
+        .await
+        .unwrap();
     let mut records = Vec::new();
     // Joined: each follows the one before it, in the image and in the file.
     for n in 0..10_000 {
@@ -412,7 +415,17 @@ async fn a_seal_of_many_records_writes_the_same_file() {
     file.close_seal().await.unwrap();
 
     let size = usize::try_from(upper.data.size().await.unwrap()).unwrap();
-    let bytes = upper.data.read_at(0, size).await.unwrap();
+    let mut bytes = upper.data.read_at(0, size).await.unwrap().to_vec();
+    // The digest is pinned with `UPPER_UUID`: the header and the trailer get it here.
+    let (own, pinned) = (upper.uuid.to_string(), UPPER_UUID.to_string());
+    let mut places = 0;
+    for at in 0..=size - own.len() {
+        if bytes[at..].starts_with(own.as_bytes()) {
+            bytes[at..at + own.len()].copy_from_slice(pinned.as_bytes());
+            places += 1;
+        }
+    }
+    assert_eq!(places, 2, "the uuid in the header and the trailer");
     let digest: String = Sha256::digest(&bytes)
         .iter()
         .map(|byte| format!("{byte:02x}"))

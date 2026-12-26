@@ -1,0 +1,156 @@
+//! What the merge needs from its caller. Every call here may be made again
+//! after a stop of the process, so each must be safe to repeat.
+
+use std::future::Future;
+use std::path::PathBuf;
+
+use uuid::Uuid;
+
+/// A layer of the run, as the helper needs it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceLayer {
+    pub id: Uuid,
+    /// Bytes of the layer's file.
+    pub size: u64,
+    /// Mappings in the layer's index, as the caller read them.
+    pub mappings: u64,
+    /// SHA-256 of the whole layer file as the store's row has it, 64
+    /// lower-case hex characters, if the row has one.
+    pub digest: Option<String>,
+    /// Plain name of the file in the volume's directory, if there is one.
+    pub file: Option<String>,
+    /// Key of the layer in the store, if there is one.
+    pub key: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuildRequest {
+    pub directory: PathBuf,
+    /// The run, oldest first.
+    pub run: Vec<SourceLayer>,
+    pub merged: Uuid,
+    /// Plain name that the merged file must have in `directory`.
+    pub file: String,
+    /// The layer just under the run, if there is one.
+    pub under: Option<Uuid>,
+    /// Set when the run is merged for its mappings. The helper then writes no
+    /// file unless [`crate::gains_enough`] says so of the plan.
+    pub least_gain: Option<LeastGain>,
+}
+
+/// What a merged layer must gain to be built.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LeastGain {
+    /// Sum of the mappings of the run.
+    pub run_mappings: u64,
+    /// How many per cent fewer the merged layer must have.
+    pub per_cent: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BuildOutcome {
+    /// The file is in place under its name and equals the run.
+    Built {
+        size: u64,
+        /// SHA-256 of the whole merged file as 64 lower-case hex characters,
+        /// as the helper gave it. Another form counts as a failed try. This
+        /// crate does not check the value.
+        digest: String,
+    },
+    /// The built file differs from the run. The job is dropped for good.
+    Mismatch,
+    /// The plan of the merged layer has this many mappings, which gains less
+    /// than was asked. No file was written.
+    LowGain { mappings: u64 },
+    /// Any other failure. The step is tried again.
+    Failed { reason: String },
+}
+
+pub trait Helper: Send + Sync {
+    /// Builds the merged file from the run, compares it and renames it into
+    /// place. A file that an earlier try left under the name is replaced.
+    ///
+    /// The work must end when the future is dropped. A build that goes on
+    /// after its act is gone could remove or rewrite a merged file that was
+    /// offered meanwhile.
+    fn build(&self, request: &BuildRequest) -> impl Future<Output = BuildOutcome> + Send;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RegistryRequest<'a> {
+    pub volume: Uuid,
+    /// The caller's fence number, passed through unchanged.
+    pub fence: u64,
+    pub run: &'a [Uuid],
+    pub merged: Uuid,
+    /// Bytes of the merged file.
+    pub size: u64,
+}
+
+/// What names the prepared row of a dropped job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClearRequest<'a> {
+    pub volume: Uuid,
+    /// The caller's fence number, passed through unchanged.
+    pub fence: u64,
+    pub run: &'a [Uuid],
+    pub merged: Uuid,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RegistryOutcome {
+    Done,
+    Refused { reason: String },
+    Unreachable { reason: String },
+}
+
+pub trait Registry: Send + Sync {
+    /// Makes the row of the merged layer, as prepared. Done if the row is
+    /// there already. Refused means that there is no row.
+    fn register(
+        &self,
+        request: RegistryRequest<'_>,
+    ) -> impl Future<Output = RegistryOutcome> + Send;
+
+    /// Removes the prepared row. Done if there is none.
+    fn clear(&self, request: ClearRequest<'_>) -> impl Future<Output = RegistryOutcome> + Send;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UploadRequest {
+    pub volume: Uuid,
+    pub merged: Uuid,
+    /// The merged file.
+    pub path: PathBuf,
+    /// Bytes of the merged file.
+    pub size: u64,
+    /// SHA-256 of the whole merged file as 64 lower-case hex characters, as
+    /// the helper gave it. This crate checks its form, not its value.
+    pub digest: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UploadOutcome {
+    Stored {
+        key: String,
+    },
+    /// The file differs from its size or digest. The job is dropped for good.
+    Differs {
+        reason: String,
+    },
+    /// The store could not be reached. The step is tried again.
+    Unreachable {
+        reason: String,
+    },
+}
+
+pub trait Uploader: Send + Sync {
+    /// Stores the merged file under the volume and answers its key.
+    fn upload(&self, request: &UploadRequest) -> impl Future<Output = UploadOutcome> + Send;
+}
+
+/// Where the ids of new layers come from. An id must never be given twice: a
+/// merged file is named by it, and a kept one could be overwritten.
+pub trait LayerIds: Send + Sync {
+    fn new_layer_id(&self) -> Uuid;
+}
