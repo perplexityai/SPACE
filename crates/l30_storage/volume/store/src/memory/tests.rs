@@ -2386,6 +2386,10 @@ async fn an_open_attachment_of_an_ended_run_is_listed_as_left_over() {
             w.db.add_run_row(w.sandbox, w.node).await;
         }
         let open = w.mounted().await;
+        let mut tx = w.db.begin().await;
+        let running = tx.sandboxes_with_leftover_volumes(None, 10).await.unwrap();
+        assert!(running.is_empty());
+        drop(tx);
         w.db.end_sandbox_run(w.sandbox).await;
         let mut tx = w.db.begin().await;
         let listed = tx.sandboxes_with_leftover_volumes(None, 10).await.unwrap();
