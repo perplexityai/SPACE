@@ -489,6 +489,21 @@ impl RenewalClock for tokio::time::Interval {
     }
 }
 
+/// `execution`, polled only before `claim_ends`. From then on another claimant
+/// may have the operation, and one poll can send a new action beside it.
+fn while_claimed<F: Future>(
+    mut execution: std::pin::Pin<&mut F>,
+    claim_ends: tokio::time::Instant,
+) -> impl Future<Output = F::Output> {
+    std::future::poll_fn(move |context| {
+        if tokio::time::Instant::now() >= claim_ends {
+            std::task::Poll::Pending
+        } else {
+            execution.as_mut().poll(context)
+        }
+    })
+}
+
 /// Run `execution` to its end and renew the claim each time `renewals` has
 /// one due. A renewal that fails is asked again until the
 /// time of the claim is gone, and then ends the attempt with its error. `None` means that there is no
@@ -524,15 +539,18 @@ where
     let mut stopped = tokio::time::Instant::now() >= run_out.deadline();
     let mut never_polled = stopped;
     loop {
+        // A process that stood still past the end of its claim stops at once.
+        stopped |= tokio::time::Instant::now() >= good_send + claim_stale_after;
         if !stopped {
             never_polled = false;
             // The work is asked first, here and below: what has just finished
-            // is recorded, though its time ran out in the same moment. So a
-            // process that stood still polls its work once more before the
-            // stop.
+            // is recorded, though its time ran out in the same moment, as
+            // long as the claim has not ended.
             tokio::select! {
                 biased;
-                executed = &mut execution => return Ok(Some(executed)),
+                executed = while_claimed(execution.as_mut(), good_send + claim_stale_after) => {
+                    return Ok(Some(executed));
+                }
                 () = &mut run_out => {}
                 () = renewals.due() => {}
             }
@@ -580,7 +598,9 @@ where
         } else {
             tokio::select! {
                 biased;
-                executed = &mut execution => return Ok(Some(executed)),
+                executed = while_claimed(execution.as_mut(), good_send + claim_stale_after) => {
+                    return Ok(Some(executed));
+                }
                 () = &mut run_out => None,
                 answered = &mut renewal => Some(answered),
             }
@@ -620,7 +640,9 @@ where
                         tokio::select! {
                             biased;
                             answered = &mut renewal => break answered,
-                            executed = &mut execution => return Ok(Some(executed)),
+                            executed = while_claimed(execution.as_mut(), held_until) => {
+                                return Ok(Some(executed));
+                            }
                             () = tokio::time::sleep_until(held_until.min(now + LOCKED_ROW_SLICE)) => {}
                         }
                     } else {
@@ -643,22 +665,10 @@ where
                 if never_polled {
                     return Ok(None);
                 }
-                // Once another claimant may have the operation, only a look
-                // that finds the claim still there and its row free lets the
-                // work be polled. The stopped work may hold the connection the
-                // look needs.
-                if tokio::time::Instant::now() >= good_send + claim_stale_after {
-                    let seen = tokio::time::timeout(
-                        RENEWAL_RETRY,
-                        store.claimed_row_is_locked(claim_token, operation),
-                    )
-                    .await;
-                    if !matches!(seen, Ok(Ok(Some(false)))) {
-                        return Err(error);
-                    }
-                }
+                let claim_ends = good_send + claim_stale_after;
+                let mut last = while_claimed(execution.as_mut(), claim_ends);
                 return match std::future::poll_fn(|context| {
-                    std::task::Poll::Ready(execution.as_mut().poll(context))
+                    std::task::Poll::Ready(std::pin::Pin::new(&mut last).poll(context))
                 })
                 .await
                 {

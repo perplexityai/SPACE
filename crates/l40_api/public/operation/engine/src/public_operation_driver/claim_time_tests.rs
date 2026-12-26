@@ -722,44 +722,45 @@ async fn a_slow_renewal_that_succeeds_in_time_keeps_the_work_alive() -> TestDbRe
 
 /// The renewal gets no connection until after the bound, or until after the
 /// time it would give: the work stands still, is kept, and ends once.
+#[rstest::rstest]
+#[case::rollback(OperationKind::RollbackSandbox, Duration::from_millis(5500))]
+#[case::create(OperationKind::CreateSandbox, Duration::from_secs(9))]
 #[tokio::test]
-async fn work_kept_through_a_slow_renewal_answer_runs_once() -> TestDbResult<()> {
+async fn work_kept_through_a_slow_renewal_answer_runs_once(
+    #[case] kind: OperationKind,
+    #[case] answered_after: Duration,
+) -> TestDbResult<()> {
     let db = pg_test_db_with_max_connections(8).await?;
     let second = PublicOperationStore::new(db.pool.clone());
-    for (kind, answered_after) in [
-        (OperationKind::RollbackSandbox, Duration::from_millis(5500)),
-        (OperationKind::CreateSandbox, Duration::from_secs(9)),
-    ] {
-        let pool = replica(&db, 1).await?;
-        let claim = claimed(&second, kind, "sbx_kept", SIX).await?;
-        let operation = claim.1.clone();
-        let (hand, execution) = work();
-        let store = PublicOperationStore::new(pool.clone());
-        let mut driven = Driven::new(store, claim, SIX, execution);
-        driven.poll_once().await;
-        let taken = pool.acquire().await?;
-        let answer_at = operation.claim_sent + answered_after;
-        driven
-            .while_driving(tokio::time::sleep_until(
-                operation.claim_sent + Duration::from_millis(5200),
-            ))
-            .await;
-        assert!(!driven.work_runs(&hand).await, "{kind:?} stands still");
-        assert!(!hand.dropped(), "{kind:?} is kept");
-        driven
-            .while_driving(tokio::time::sleep_until(answer_at))
-            .await;
-        drop(taken);
-        driven
-            .while_driving(tokio::time::sleep(Duration::from_millis(500)))
-            .await;
-        assert!(driven.work_runs(&hand).await, "{kind:?} goes on");
-        hand.finish(result(OperationState::Succeeded, None));
-        let (report, outcome) = driven.end().await??;
-        assert_eq!(outcome, ExecutionOutcome::Succeeded);
-        assert_eq!(report.succeeded, 1);
-        assert_eq!(completed_events(&db.pool, &operation).await?, 1);
-    }
+    let pool = replica(&db, 1).await?;
+    let claim = claimed(&second, kind, "sbx_kept", SIX).await?;
+    let operation = claim.1.clone();
+    let (hand, execution) = work();
+    let store = PublicOperationStore::new(pool.clone());
+    let mut driven = Driven::new(store, claim, SIX, execution);
+    driven.poll_once().await;
+    let taken = pool.acquire().await?;
+    let answer_at = operation.claim_sent + answered_after;
+    driven
+        .while_driving(tokio::time::sleep_until(
+            operation.claim_sent + Duration::from_millis(5200),
+        ))
+        .await;
+    assert!(!driven.work_runs(&hand).await, "{kind:?} stands still");
+    assert!(!hand.dropped(), "{kind:?} is kept");
+    driven
+        .while_driving(tokio::time::sleep_until(answer_at))
+        .await;
+    drop(taken);
+    driven
+        .while_driving(tokio::time::sleep(Duration::from_millis(500)))
+        .await;
+    assert!(driven.work_runs(&hand).await, "{kind:?} goes on");
+    hand.finish(result(OperationState::Succeeded, None));
+    let (report, outcome) = driven.end().await??;
+    assert_eq!(outcome, ExecutionOutcome::Succeeded);
+    assert_eq!(report.succeeded, 1);
+    assert_eq!(completed_events(&db.pool, &operation).await?, 1);
     Ok(())
 }
 
@@ -846,7 +847,31 @@ async fn a_renewal_that_fails_is_asked_again_and_the_work_runs_once() -> TestDbR
         .while_driving(tokio::time::sleep(Duration::from_millis(3_000)))
         .await;
     assert!(driven.ended.is_none() && !hand.dropped());
+    let stamp = sql!("SELECT claimed_at::text FROM public_operations WHERE operation_id = $1");
+    let before: String = sqlx::query_scalar(stamp)
+        .bind(operation.id.as_uuid())
+        .fetch_one(&db.pool)
+        .await?;
     drop(held);
+    // Only a retry moves the stamp, and it has to come before the work stops.
+    let retried = async {
+        loop {
+            let now: String = sqlx::query_scalar(stamp)
+                .bind(operation.id.as_uuid())
+                .fetch_one(&db.pool)
+                .await?;
+            if now != before {
+                return TestDbResult::Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    driven
+        .while_driving(tokio::time::timeout_at(
+            operation.claim_sent + Duration::from_millis(4_900),
+            retried,
+        ))
+        .await??;
     hand.finish(result(OperationState::Succeeded, None));
     let (report, outcome) = driven.end().await??;
     assert_eq!(outcome, ExecutionOutcome::Succeeded);
@@ -887,14 +912,18 @@ async fn stopped_work_that_holds_the_only_connection_ends_the_attempt() -> TestD
 async fn work_finished_before_a_late_renewal_error_is_recorded() -> TestDbResult<()> {
     let db = pg_test_db().await?;
     let store = PublicOperationStore::new(db.pool.clone());
-    let claim = claimed(&store, OperationKind::WakeSandbox, "sbx_late_error", SIX).await?;
+    let stale = Duration::from_secs(12);
+    let mut claim = claimed(&store, OperationKind::WakeSandbox, "sbx_late_error", stale).await?;
+    // The work stops after four seconds, the renewal fails after five, and the
+    // claim ends after six.
+    claim.1.claim_sent -= Duration::from_secs(6);
     let operation = claim.1.clone();
     // Only the renewal writes `claimed_at` from here on. A statement trigger
     // fails it before it locks the row, so only the last poll can run the work.
     for statement in [
         sql!(
             "CREATE FUNCTION fail_renewal() RETURNS trigger LANGUAGE plpgsql AS
-             $$ BEGIN PERFORM pg_sleep(4); RAISE EXCEPTION 'failed'; END $$"
+             $$ BEGIN PERFORM pg_sleep(5); RAISE EXCEPTION 'failed'; END $$"
         ),
         sql!(
             "CREATE TRIGGER fail_renewal BEFORE UPDATE OF claimed_at ON public_operations
@@ -904,9 +933,9 @@ async fn work_finished_before_a_late_renewal_error_is_recorded() -> TestDbResult
         sqlx::query(statement).execute(&db.pool).await?;
     }
     let (hand, execution) = work();
-    let mut driven = Driven::new(store, claim, SIX, execution);
+    let mut driven = Driven::new(store, claim, stale, execution);
     driven
-        .while_driving(tokio::time::sleep(Duration::from_millis(5_500)))
+        .while_driving(tokio::time::sleep(Duration::from_millis(4_500)))
         .await;
     assert!(driven.ended.is_none() && !hand.dropped());
     hand.finish(result(OperationState::Succeeded, None));
@@ -987,14 +1016,14 @@ async fn the_looks_at_a_free_row_back_off() -> TestDbResult<()> {
     .execute((&mut tx).into_sqlx())
     .await?;
     driven
-        .while_driving(tokio::time::sleep(Duration::from_secs(8)))
+        .while_driving(tokio::time::sleep(Duration::from_secs(7)))
         .await;
     let before = released.load(Ordering::SeqCst);
     driven
-        .while_driving(tokio::time::sleep(Duration::from_secs(4)))
+        .while_driving(tokio::time::sleep(Duration::from_secs(3)))
         .await;
     let looks = released.load(Ordering::SeqCst) - before;
-    assert!((1..=6).contains(&looks), "{looks} looks in 4 s");
+    assert!((1..=5).contains(&looks), "{looks} looks in 3 s");
     Ok(())
 }
 
@@ -1220,7 +1249,7 @@ async fn a_renewal_answered_stale_does_not_let_the_work_go_on() -> TestDbResult<
     .await?;
     driven
         .while_driving(tokio::time::sleep_until(
-            operation.claim_sent + Duration::from_secs(13),
+            operation.claim_sent + Duration::from_millis(8_500),
         ))
         .await;
     tx.commit().await?;
@@ -1787,120 +1816,80 @@ async fn the_wait_of_a_hand_back_is_capped() -> TestDbResult<()> {
     Ok(())
 }
 
-/// Makes each renewal of a held replica fail after seven seconds.
-async fn renewals_fail_late(pool: &PgPool) -> TestDbResult<()> {
-    on_renewal(
-        pool,
-        sql!(
-            "CREATE FUNCTION hold_renewal() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
-             IF current_setting('test.hold_renewal', true) = '1' THEN
-             PERFORM pg_sleep(7); RAISE EXCEPTION 'failed'; END IF; RETURN NULL; END $$"
-        ),
-    )
-    .await
-}
-
-/// The renewal fails past the time the claim is surely its own, while another
-/// claimant holds the row and has not committed.
+/// The renewal fails after the claim has ended: the work is not asked again,
+/// even beside a free row, so a result it had ready is left to the successor.
 #[tokio::test]
-async fn a_late_renewal_error_beside_a_claim_in_the_making_does_not_poll_the_work()
--> TestDbResult<()> {
+async fn a_renewal_error_after_the_claim_ended_leaves_a_ready_result_unrecorded() -> TestDbResult<()>
+{
     let db = pg_test_db_with_max_connections(8).await?;
     let second = PublicOperationStore::new(db.pool.clone());
-    let claim = claimed(&second, OperationKind::WakeSandbox, "sbx_error_held", SIX).await?;
+    let mut claim = claimed(&second, OperationKind::WakeSandbox, "sbx_error_free", SIX).await?;
+    // The work stops after two seconds and the claim ends after three.
+    claim.1.claim_sent -= Duration::from_secs(3);
     let operation = claim.1.clone();
-    renewals_fail_late(&db.pool).await?;
+    // Only the renewal writes `claimed_at`, so the result can still be written.
+    for statement in [
+        sql!(
+            "CREATE FUNCTION fail_renewal() RETURNS trigger LANGUAGE plpgsql AS
+             $$ BEGIN PERFORM pg_sleep(4); RAISE EXCEPTION 'failed'; END $$"
+        ),
+        sql!(
+            "CREATE TRIGGER fail_renewal BEFORE UPDATE OF claimed_at ON public_operations
+             FOR EACH STATEMENT EXECUTE FUNCTION fail_renewal()"
+        ),
+    ] {
+        sqlx::query(statement).execute(&db.pool).await?;
+    }
     let (hand, execution) = work();
-    let first = PublicOperationStore::new(held_replica(&db, 2).await?);
+    let first = PublicOperationStore::new(replica(&db, 4).await?);
     let mut driven = Driven::new(first, claim, SIX, execution);
-    driven.poll_once().await;
-    assert!(hand.started());
     driven
-        .while_driving(tokio::time::sleep_until(
-            operation.claim_sent + Duration::from_millis(6_100),
-        ))
+        .while_driving(tokio::time::sleep(Duration::from_millis(3_300)))
         .await;
-    let mut claiming = db.pool.begin().await?;
-    sqlx::query(sql!(
-        "SELECT 1 FROM public_operations WHERE operation_id = $1 FOR UPDATE"
-    ))
-    .bind(operation.id.as_uuid())
-    .execute(&mut *claiming)
-    .await?;
-    assert!(
-        driven.ended.is_none(),
-        "the case needs the renewal still out"
-    );
-    let (reply, mut answered) = oneshot::channel();
-    hand.commands
-        .send(Command::Probe(reply))
-        .map_err(|_| "the work is gone")?;
+    assert!(hand.started() && driven.ended.is_none());
+    hand.finish(result(OperationState::Succeeded, None));
     let Err(_) = driven.end().await? else {
         return Err("the attempt did not end on the failed renewal".into());
     };
-    assert!(
-        answered.try_recv().is_err(),
-        "the work ran beside the claim"
-    );
-    claiming.rollback().await?;
+    assert_eq!(completed_events(&db.pool, &operation).await?, 0);
     Ok(())
 }
 
-/// The renewal fails past the time the claim is surely its own, and the look at
-/// the row gets no connection.
+/// A process that stood still past the end of its claim does not ask its work
+/// before a renewal succeeds in time, whether or not one was already sent.
+#[rstest::rstest]
+#[case::between_renewals(false)]
+#[case::with_a_renewal_out(true)]
 #[tokio::test]
-async fn a_late_renewal_error_with_no_look_at_the_row_does_not_poll_the_work() -> TestDbResult<()> {
+async fn work_is_not_polled_after_a_stall_past_the_claim(
+    #[case] renewal_out: bool,
+) -> TestDbResult<()> {
     let db = pg_test_db_with_max_connections(8).await?;
     let second = PublicOperationStore::new(db.pool.clone());
-    let claim = claimed(&second, OperationKind::WakeSandbox, "sbx_error_blind", SIX).await?;
-    let operation = claim.1.clone();
-    renewals_fail_late(&db.pool).await?;
-    // The waits for a connection must outlast the renewal.
-    let pool = PgPoolOptions::new()
-        .max_connections(2)
-        .acquire_timeout(Duration::from_secs(60))
-        .after_connect(|connection, _| {
-            Box::pin(async move {
-                sqlx::query(sql!("SET test.hold_renewal = '1'"))
-                    .execute(connection)
-                    .await?;
-                Ok(())
-            })
-        })
-        .connect(&db.database_url)
-        .await?;
+    let mut claim = claimed(&second, OperationKind::WakeSandbox, "sbx_stood_still", SIX).await?;
+    claim.1.claim_sent -= Duration::from_secs(3);
+    let claim_ends = claim.1.claim_sent + SIX;
+    let (first, held) = if renewal_out {
+        let held = unanswered_renewals(&db.pool).await?;
+        let pool = held_replica(&db, 4).await?;
+        (PublicOperationStore::new(pool), Some(held))
+    } else {
+        (second.clone(), None)
+    };
     let (hand, execution) = work();
-    let mut driven = Driven::new(
-        PublicOperationStore::new(pool.clone()),
-        claim,
-        SIX,
-        execution,
-    );
+    let mut driven = Driven::new(first, claim, SIX, execution);
     driven.poll_once().await;
     assert!(hand.started());
-    driven
-        .while_driving(tokio::time::sleep_until(
-            operation.claim_sent + Duration::from_millis(6_100),
-        ))
-        .await;
-    let looks = driven.while_driving(pool.acquire()).await?;
-    assert!(
-        driven.ended.is_none(),
-        "the case needs the renewal still out"
-    );
-    let (reply, mut answered) = oneshot::channel();
-    hand.commands
-        .send(Command::Probe(reply))
-        .map_err(|_| "the work is gone")?;
-    // The second connection comes from the failed renewal, before the look.
-    let renewals = driven.while_driving(pool.acquire()).await?;
-    let Err(_) = driven.end().await? else {
-        return Err("the attempt did not end on the failed renewal".into());
-    };
-    assert!(
-        answered.try_recv().is_err(),
-        "the work ran with no look at its row"
-    );
-    drop((looks, renewals));
+    if renewal_out {
+        driven
+            .while_driving(tokio::time::sleep(Duration::from_millis(200)))
+            .await;
+    }
+    tokio::time::sleep_until(claim_ends + Duration::from_millis(100)).await;
+    assert!(!driven.work_runs(&hand).await, "the claim has ended");
+    drop(held);
+    hand.finish(result(OperationState::Succeeded, None));
+    let (_, outcome) = driven.end().await??;
+    assert_eq!(outcome, ExecutionOutcome::Succeeded);
     Ok(())
 }
