@@ -1616,32 +1616,67 @@ async fn create_refuses_requested_mounts_and_nothing_else() -> TestDbResult<()> 
             .nest("/v1", crate::routes::public::v1_router(state.clone()))
             .with_state(state);
 
-        for (index, (field, value, expected)) in [
+        let deep = format!("{}{}", "[".repeat(200), "]".repeat(200));
+        let cases = [
             (
-                "mounts",
-                serde_json::json!([{"path": "/data"}]),
+                r#""mounts":[{"path":"/data"}]"#.to_string(),
                 StatusCode::BAD_REQUEST,
             ),
-            ("mounts", serde_json::json!({}), StatusCode::BAD_REQUEST),
-            ("mounts", serde_json::json!([]), StatusCode::ACCEPTED),
-            ("mounts", serde_json::Value::Null, StatusCode::ACCEPTED),
+            (r#""mounts":{}"#.to_string(), StatusCode::BAD_REQUEST),
+            (format!(r#""mounts":{deep}"#), StatusCode::BAD_REQUEST),
             (
-                "volumes",
-                serde_json::json!([{"path": "/data"}]),
+                r#""zzz":1e999,"mounts":[{}]"#.to_string(),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                r#""zzz":"\ud800","mounts":[{}]"#.to_string(),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                r#""mounts":[{}],"mounts":[]"#.to_string(),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                r#""mounts":[{}],"mounts":null"#.to_string(),
+                StatusCode::BAD_REQUEST,
+            ),
+            (r#""moun\u0074s":[{}]"#.to_string(), StatusCode::BAD_REQUEST),
+            (r#""mounts":"""#.to_string(), StatusCode::BAD_REQUEST),
+            (r#""mounts":0"#.to_string(), StatusCode::BAD_REQUEST),
+            (r#""mounts":false"#.to_string(), StatusCode::BAD_REQUEST),
+            (r#""mounts":[null]"#.to_string(), StatusCode::BAD_REQUEST),
+            (r#""mounts":[[]]"#.to_string(), StatusCode::BAD_REQUEST),
+            (r#""mounts":[]"#.to_string(), StatusCode::ACCEPTED),
+            (r#""mounts":null"#.to_string(), StatusCode::ACCEPTED),
+            (
+                r#""volumes":[{"path":"/data"}]"#.to_string(),
                 StatusCode::ACCEPTED,
             ),
-            ("zzz", serde_json::json!(1), StatusCode::ACCEPTED),
+            (r#""zzz":1e999"#.to_string(), StatusCode::ACCEPTED),
         ]
+        .map(|(fields, expected)| {
+            (
+                format!(r#"{{"template":"seed:latest",{fields}}}"#),
+                expected,
+            )
+        })
         .into_iter()
-        .enumerate()
-        {
-            let mut body = serde_json::json!({ "template": "seed:latest" });
-            body[field] = value;
+        // A body that is an array names no field, and is taken as before.
+        .chain([(r#"["seed:latest"]"#.to_string(), StatusCode::ACCEPTED)])
+        .map(|(body, expected)| (body.into_bytes(), expected))
+        // Bytes that are no UTF-8, in a value the create skips.
+        .chain([(
+            b"{\"template\":\"seed:latest\",\"zzz\":\"\xff\",\"mounts\":[{}]}".to_vec(),
+            StatusCode::BAD_REQUEST,
+        )]);
+
+        for (index, (body, expected)) in cases.enumerate() {
             let request = axum::http::Request::post("/v1/sandboxes")
                 .header("authorization", format!("Bearer {KEY}"))
                 .header(IDEMPOTENCY_KEY_HEADER, format!("mounts-{index}"))
                 .header("content-type", "application/json")
-                .body(axum::body::Body::from(body.to_string()))?;
+                .body(axum::body::Body::from(body.clone()))?;
+            let body = String::from_utf8_lossy(&body);
             let response = tower::ServiceExt::oneshot(app.clone(), request).await?;
             let status = response.status();
             let answer = axum::body::to_bytes(response.into_body(), 1024 * 1024).await?;

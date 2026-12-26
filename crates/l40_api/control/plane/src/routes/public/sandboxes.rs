@@ -3,7 +3,7 @@ use pplx_space_accounts::{OrgId, UserId};
 use pplx_space_public_api_http::PublicJson;
 use pplx_space_sandbox_model::SandboxId;
 
-use std::{collections::HashMap, convert::Infallible, str::FromStr, time::Duration};
+use std::{convert::Infallible, str::FromStr, time::Duration};
 
 use crate::metrics::operations::InlineAdmissionPath;
 use crate::metrics::sandbox::api::{ClientIdTag, request_client_id};
@@ -37,7 +37,7 @@ use pplx_space_sandbox_store::{
     SandboxMetadata as ControllerSandboxMetadata, SandboxMetadataValue,
 };
 use pplx_space_tenant::Tenant;
-use serde::Deserialize;
+use serde::{Deserialize, de::IgnoredAny};
 use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 
@@ -115,14 +115,25 @@ impl<S: Send + Sync> FromRequest<S> for CreateBody {
     }
 }
 
+/// Only `mounts` is read, and every other value is skipped unread, as the
+/// request itself skips it: a check that parsed more of the body could fail on a
+/// body the request accepts.
+#[derive(Deserialize)]
+struct AskedMounts {
+    #[serde(default)]
+    mounts: Option<Vec<IgnoredAny>>,
+}
+
+/// Takes a body the request has parsed already, so on an object only `mounts`
+/// itself can fail here: it is no array, or it is given twice. A body that is a
+/// JSON array names no field.
 fn asks_for_mounts(body: &[u8]) -> bool {
-    let Ok(mut fields) = serde_json::from_slice::<HashMap<String, serde_json::Value>>(body) else {
+    if !body.trim_ascii_start().starts_with(b"{") {
         return false;
-    };
-    match fields.remove("mounts") {
-        None | Some(serde_json::Value::Null) => false,
-        Some(serde_json::Value::Array(mounts)) => !mounts.is_empty(),
-        Some(_) => true,
+    }
+    match serde_json::from_slice::<AskedMounts>(body) {
+        Ok(asked) => asked.mounts.is_some_and(|mounts| !mounts.is_empty()),
+        Err(_) => true,
     }
 }
 
