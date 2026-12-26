@@ -3,7 +3,7 @@ use pplx_space_accounts::{OrgId, UserId};
 use pplx_space_public_api_http::PublicJson;
 use pplx_space_sandbox_model::SandboxId;
 
-use std::{convert::Infallible, str::FromStr, time::Duration};
+use std::{collections::HashMap, convert::Infallible, str::FromStr, time::Duration};
 
 use crate::metrics::operations::InlineAdmissionPath;
 use crate::metrics::sandbox::api::{ClientIdTag, request_client_id};
@@ -11,8 +11,8 @@ use crate::metrics::warm_pool::AdmissionClaimOutcome;
 use crate::sandbox_resource_limits::{OverCeilingOutcome, check_ceiling_or_resolve_existing};
 use axum::{
     Extension, Json,
-    body::Bytes,
-    extract::{Path, Query, State},
+    body::{Body, Bytes},
+    extract::{FromRequest, Path, Query, Request, State, rejection::JsonRejection},
     http::{HeaderMap, StatusCode},
     response::{
         IntoResponse, Response,
@@ -87,6 +87,45 @@ const DEFAULT_NATIVE_IDLE_TIMEOUT_SECS: u64 = 6 * 60 * 60;
 const NATIVE_CREATE_POOL_CLAIM_ENV: &str = "SPACE_NATIVE_CREATE_POOL_CLAIM_ENABLED";
 const DEFAULT_NATIVE_CREATE_POOL_CLAIM_ENABLED: bool = false;
 
+/// The body of a native create, refused when it asks for `mounts`: no volume
+/// can be mounted yet, and a create that drops the field would answer yes to a
+/// sandbox without its data. A null or empty `mounts` asks for nothing, and
+/// other unknown keys are accepted.
+pub struct CreateBody(CreateSandboxRequest);
+
+impl<S: Send + Sync> FromRequest<S> for CreateBody {
+    type Rejection = PublicApiError;
+
+    async fn from_request(request: Request, state: &S) -> Result<Self, Self::Rejection> {
+        let (parts, body) = request.into_parts();
+        let bytes = Bytes::from_request(Request::from_parts(parts.clone(), body), state)
+            .await
+            .map_err(|rejection| PublicApiError::from(JsonRejection::from(rejection)))?;
+        let request = Request::from_parts(parts, Body::from(bytes.clone()));
+        let PublicJson(create) =
+            PublicJson::<CreateSandboxRequest>::from_request(request, state).await?;
+        if asks_for_mounts(&bytes) {
+            return Err(PublicApiError::bad_request_with_reason(
+                "mounts is not supported",
+                None,
+                Some("mounts".to_string()),
+            ));
+        }
+        Ok(Self(create))
+    }
+}
+
+fn asks_for_mounts(body: &[u8]) -> bool {
+    let Ok(mut fields) = serde_json::from_slice::<HashMap<String, serde_json::Value>>(body) else {
+        return false;
+    };
+    match fields.remove("mounts") {
+        None | Some(serde_json::Value::Null) => false,
+        Some(serde_json::Value::Array(mounts)) => !mounts.is_empty(),
+        Some(_) => true,
+    }
+}
+
 pub async fn create_sandbox(
     State(state): State<AppState>,
     Extension(AuthOrg(org)): Extension<AuthOrg>,
@@ -94,7 +133,7 @@ pub async fn create_sandbox(
     federated: Option<Extension<AuthFederatedOwner>>,
     Extension(tenant): Extension<Tenant>,
     headers: HeaderMap,
-    PublicJson(request): PublicJson<CreateSandboxRequest>,
+    CreateBody(request): CreateBody,
 ) -> Result<impl IntoResponse, PublicApiError> {
     let idempotency_key = idempotency_key(&headers)?;
     let template_name = request.template.name().as_str().to_owned();

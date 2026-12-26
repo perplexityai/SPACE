@@ -1603,6 +1603,61 @@ async fn native_reads_never_show_the_owners_email() -> TestDbResult<()> {
     .await
 }
 
+/// A create that asks for `mounts` must never be accepted and dropped, and
+/// refusing it must not refuse the empty or extra keys other clients send.
+#[tokio::test]
+async fn create_refuses_requested_mounts_and_nothing_else() -> TestDbResult<()> {
+    Box::pin(async {
+        const KEY: &str = "mounts-refusal-test-key";
+        let db = pg_test_db().await?;
+        insert_creatorless_api_key(&db.pool, "mounts-refusal-test", KEY).await?;
+        let state = AppState::from_pool(db.pool.clone()).await?;
+        let app = axum::Router::new()
+            .nest("/v1", crate::routes::public::v1_router(state.clone()))
+            .with_state(state);
+
+        for (index, (field, value, expected)) in [
+            (
+                "mounts",
+                serde_json::json!([{"path": "/data"}]),
+                StatusCode::BAD_REQUEST,
+            ),
+            ("mounts", serde_json::json!({}), StatusCode::BAD_REQUEST),
+            ("mounts", serde_json::json!([]), StatusCode::ACCEPTED),
+            ("mounts", serde_json::Value::Null, StatusCode::ACCEPTED),
+            (
+                "volumes",
+                serde_json::json!([{"path": "/data"}]),
+                StatusCode::ACCEPTED,
+            ),
+            ("zzz", serde_json::json!(1), StatusCode::ACCEPTED),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut body = serde_json::json!({ "template": "seed:latest" });
+            body[field] = value;
+            let request = axum::http::Request::post("/v1/sandboxes")
+                .header("authorization", format!("Bearer {KEY}"))
+                .header(IDEMPOTENCY_KEY_HEADER, format!("mounts-{index}"))
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(body.to_string()))?;
+            let response = tower::ServiceExt::oneshot(app.clone(), request).await?;
+            let status = response.status();
+            let answer = axum::body::to_bytes(response.into_body(), 1024 * 1024).await?;
+            let answer = String::from_utf8(answer.to_vec())?;
+            assert_eq!(status, expected, "{body}: {answer}");
+            assert_eq!(
+                answer.contains("mounts is not supported"),
+                expected == StatusCode::BAD_REQUEST,
+                "{body}: {answer}"
+            );
+        }
+        Ok(())
+    })
+    .await
+}
+
 /// A `deleted` tombstone is gone to the public API: `GET /v1/sandboxes/{id}`
 /// answers 404 and `GET /v1/sandboxes` leaves it out.
 #[tokio::test]
