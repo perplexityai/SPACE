@@ -51,6 +51,9 @@ service NodeManager {
   // identity-fenced disposal; callers must not allocate before checking it.
   rpc GetCloneCapabilities(CloneCapabilitiesRequest) returns (CloneCapabilitiesResponse);
 
+  // What node-manager knows about serving an S3-backed volume on this node.
+  rpc GetVolumeCapabilities(GetVolumeCapabilitiesRequest) returns (GetVolumeCapabilitiesResponse);
+
   // List DB-backed network leases without probing host or namespace resources.
   rpc ListNetworkLeases(ListNetworkLeasesRequest) returns (ListNetworkLeasesResponse);
 
@@ -881,6 +884,14 @@ message NetworkPoolStatusRequest {
   // Also report the sandbox_*_capacity fields, which reads node memory. Off
   // by default so the frequent status reads stay cheap.
   bool include_sandbox_resource_capacity = 1;
+}
+
+message GetVolumeCapabilitiesRequest {}
+message GetVolumeCapabilitiesResponse {
+  // Whether this process holds its part of serving such a volume.
+  bool serves_s3_volumes = 1;
+  // The result of the node's block device check. Absent when not known.
+  optional bool device_check = 2;
 }
 
 message CloneCapabilitiesRequest {}

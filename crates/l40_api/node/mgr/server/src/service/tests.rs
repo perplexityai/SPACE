@@ -1253,6 +1253,9 @@ pub(super) mod service_tests {
                 },
             },
             guest_console_logs: false,
+            volume_device_probe: std::sync::Arc::new(
+                super::volume_capabilities::UnknownVolumeDevice,
+            ),
             usage_reports: super::usage::UsageReports::new(false),
             execution_policy: std::sync::Arc::new(
                 super::execution_policy::ExecutionPolicyState::load(

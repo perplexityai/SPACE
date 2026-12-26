@@ -211,6 +211,15 @@ pub const SANDBOX_MEMORY_MIB_RESOURCE: &str = "space.pplx.net/sandbox-memory-mib
 /// identified carries no label.
 pub const HOST_CPU_LABEL: &str = "space.pplx.net/host-cpu";
 
+/// Node label saying the node serves S3-backed volumes, published by the
+/// node-local controller with the value [`S3_VOLUMES_LABEL_VALUE`].
+///
+/// A node that doesn't carries no label.
+pub const S3_VOLUMES_LABEL: &str = "space.pplx.net/s3-volumes";
+
+/// The only value [`S3_VOLUMES_LABEL`] is published with.
+pub const S3_VOLUMES_LABEL_VALUE: &str = "true";
+
 /// Node label carrying the bucketed SSD-headroom signal for sandbox placement.
 ///
 /// Coarse `/space/cache` headroom tier `0..=3`, keyed off disk *usage* (see

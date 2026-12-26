@@ -18,6 +18,7 @@ space_rust_library(
         "src/template_lookup.rs",
         "src/transfer.rs",
         "src/uds_per_sandbox_limiter.rs",
+        "src/volume_ability.rs",
         "src/worker.rs",
     ],
     aliases = {
@@ -141,6 +142,8 @@ space_rust_test(
         "src/transfer/tests.rs",
         "src/uds_per_sandbox_limiter.rs",
         "src/uds_per_sandbox_limiter/tests.rs",
+        "src/volume_ability.rs",
+        "src/volume_ability/tests.rs",
         "src/worker.rs",
         "src/worker/tests.rs",
     ],

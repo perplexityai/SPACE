@@ -748,6 +748,10 @@ pub async fn run(
                     PathBuf::from(pplx_space_sbx_mgr_client::SOCKET_PATH),
                     shutdown_token.clone(),
                 );
+                let volume_ability_task = tokio::spawn(crate::volume_ability::report_to_node_ctl(
+                    pplx_space_node_api_client::node_ctl_lazy(),
+                    shutdown_token.clone(),
+                ));
                 let resource_status_reader = crate::NodeResourceStatusReader::new();
                 let open_stream_drain_token =
                     open_stream_drain_token(&shutdown_token, config.open_stream_drain_grace);
@@ -796,6 +800,9 @@ pub async fn run(
                 shutdown_token.cancel();
                 let _ = operation_receipt_capability_task.await;
                 let _ = forward_rules_capability_task.await;
+                if let Err(error) = volume_ability_task.await {
+                    tracing::warn!(%error, "volume capability report task failed");
+                }
                 if let Err(error) = activation_policy_capability_task.await {
                     tracing::warn!(%error, "activation policy capability bridge failed");
                 }

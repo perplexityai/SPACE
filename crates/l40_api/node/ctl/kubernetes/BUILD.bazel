@@ -13,6 +13,7 @@ space_rust_library(
         "src/template_manager.rs",
         "src/template_presence.rs",
         "src/template_pull_requests.rs",
+        "src/volume_ability.rs",
     ],
     aliases = {
         "//crates/l10_foundation/common/grpc/transport:lib": "pplx_space_common_grpc",
@@ -76,6 +77,8 @@ space_rust_test(
         "src/template_presence/tests.rs",
         "src/template_pull_requests.rs",
         "src/template_pull_requests/tests.rs",
+        "src/volume_ability.rs",
+        "src/volume_ability/tests.rs",
     ],
     aliases = {
         "//crates/l10_foundation/common/grpc/transport:lib": "pplx_space_common_grpc",
@@ -113,6 +116,8 @@ space_rust_test(
         "//crates/l40_api/sandbox/pod:lib",
         "//crates/l40_api/template/mgr/client:lib",
         "@crates//:futures-util-0.3.34",
+        "@crates//:http-1.5.0",
+        "@crates//:http-body-util-0.1.5",
         "@crates//:k8s-openapi-0.28.0",
         "@crates//:kube-4.2.1",
         "@crates//:serde_json-1.0.157",
@@ -120,6 +125,7 @@ space_rust_test(
         "@crates//:tokio-1.53.3",
         "@crates//:tokio-util-0.7.19",
         "@crates//:tonic-0.14.6",
+        "@crates//:tower-0.5.3",
         "@crates//:tracing-0.1.44",
     ],
 )

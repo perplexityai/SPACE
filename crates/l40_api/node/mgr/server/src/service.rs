@@ -266,6 +266,7 @@ pub struct NodeManagerService {
     runtime_inventory: std::sync::Arc<ArcSwapOption<RuntimeInventory>>,
     runtime_inventory_refresh_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
     runtime_paths: crate::config::RuntimePaths,
+    volume_device_probe: std::sync::Arc<dyn volume_capabilities::VolumeDeviceProbe>,
     execution_policy: std::sync::Arc<execution_policy::ExecutionPolicyState>,
     guest_console_logs: bool,
     usage_reports: usage::UsageReports,
@@ -524,6 +525,7 @@ impl NodeManagerService {
             runtime_inventory: std::sync::Arc::default(),
             runtime_inventory_refresh_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
             runtime_paths: settings.runtime_paths,
+            volume_device_probe: std::sync::Arc::new(volume_capabilities::UnknownVolumeDevice),
             execution_policy: std::sync::Arc::new(execution_policy),
             guest_console_logs: settings.guest_console_logs,
             usage_reports: usage::UsageReports::new(settings.usage_accounting),
@@ -938,6 +940,7 @@ mod tests;
 pub(crate) mod trusted_paths;
 mod usage;
 pub(crate) mod validation;
+mod volume_capabilities;
 
 pub(crate) use cleanup_helpers::RetainedCacheCleanupError;
 pub(crate) use cleanup_helpers::neutralize_retained_cache_owned_by_uid;

@@ -25,6 +25,7 @@ const (
 	SandboxManager_ApplyGuestUpdate_FullMethodName                       = "/space.sandbox.manager.v1.SandboxManager/ApplyGuestUpdate"
 	SandboxManager_RestartGuest_FullMethodName                           = "/space.sandbox.manager.v1.SandboxManager/RestartGuest"
 	SandboxManager_GetExecutionCapabilities_FullMethodName               = "/space.sandbox.manager.v1.SandboxManager/GetExecutionCapabilities"
+	SandboxManager_GetVolumeCapabilities_FullMethodName                  = "/space.sandbox.manager.v1.SandboxManager/GetVolumeCapabilities"
 	SandboxManager_Create_FullMethodName                                 = "/space.sandbox.manager.v1.SandboxManager/Create"
 	SandboxManager_SetGuestConfig_FullMethodName                         = "/space.sandbox.manager.v1.SandboxManager/SetGuestConfig"
 	SandboxManager_Start_FullMethodName                                  = "/space.sandbox.manager.v1.SandboxManager/Start"
@@ -121,6 +122,8 @@ type SandboxManagerClient interface {
 	RestartGuest(ctx context.Context, in *RestartGuestRequest, opts ...grpc.CallOption) (*GuestUpdateOperation, error)
 	// Advisory readiness only. The environment input also fails closed on old readers.
 	GetExecutionCapabilities(ctx context.Context, in *GetExecutionCapabilitiesRequest, opts ...grpc.CallOption) (*GetExecutionCapabilitiesResponse, error)
+	// Whether this process holds its part of serving an S3-backed volume.
+	GetVolumeCapabilities(ctx context.Context, in *GetVolumeCapabilitiesRequest, opts ...grpc.CallOption) (*GetVolumeCapabilitiesResponse, error)
 	// Create a new sandbox (allocate resources, prepare filesystem) without starting the VM.
 	Create(ctx context.Context, in *CreateRequest, opts ...grpc.CallOption) (*CreateResponse, error)
 	// Persist and (when running) dynamically apply declarative guest configuration
@@ -428,6 +431,16 @@ func (c *sandboxManagerClient) GetExecutionCapabilities(ctx context.Context, in 
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(GetExecutionCapabilitiesResponse)
 	err := c.cc.Invoke(ctx, SandboxManager_GetExecutionCapabilities_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *sandboxManagerClient) GetVolumeCapabilities(ctx context.Context, in *GetVolumeCapabilitiesRequest, opts ...grpc.CallOption) (*GetVolumeCapabilitiesResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(GetVolumeCapabilitiesResponse)
+	err := c.cc.Invoke(ctx, SandboxManager_GetVolumeCapabilities_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -1281,6 +1294,8 @@ type SandboxManagerServer interface {
 	RestartGuest(context.Context, *RestartGuestRequest) (*GuestUpdateOperation, error)
 	// Advisory readiness only. The environment input also fails closed on old readers.
 	GetExecutionCapabilities(context.Context, *GetExecutionCapabilitiesRequest) (*GetExecutionCapabilitiesResponse, error)
+	// Whether this process holds its part of serving an S3-backed volume.
+	GetVolumeCapabilities(context.Context, *GetVolumeCapabilitiesRequest) (*GetVolumeCapabilitiesResponse, error)
 	// Create a new sandbox (allocate resources, prepare filesystem) without starting the VM.
 	Create(context.Context, *CreateRequest) (*CreateResponse, error)
 	// Persist and (when running) dynamically apply declarative guest configuration
@@ -1565,6 +1580,9 @@ func (UnimplementedSandboxManagerServer) RestartGuest(context.Context, *RestartG
 }
 func (UnimplementedSandboxManagerServer) GetExecutionCapabilities(context.Context, *GetExecutionCapabilitiesRequest) (*GetExecutionCapabilitiesResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method GetExecutionCapabilities not implemented")
+}
+func (UnimplementedSandboxManagerServer) GetVolumeCapabilities(context.Context, *GetVolumeCapabilitiesRequest) (*GetVolumeCapabilitiesResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method GetVolumeCapabilities not implemented")
 }
 func (UnimplementedSandboxManagerServer) Create(context.Context, *CreateRequest) (*CreateResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method Create not implemented")
@@ -1886,6 +1904,24 @@ func _SandboxManager_GetExecutionCapabilities_Handler(srv interface{}, ctx conte
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(SandboxManagerServer).GetExecutionCapabilities(ctx, req.(*GetExecutionCapabilitiesRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _SandboxManager_GetVolumeCapabilities_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GetVolumeCapabilitiesRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(SandboxManagerServer).GetVolumeCapabilities(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: SandboxManager_GetVolumeCapabilities_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(SandboxManagerServer).GetVolumeCapabilities(ctx, req.(*GetVolumeCapabilitiesRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -3234,6 +3270,10 @@ var SandboxManager_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "GetExecutionCapabilities",
 			Handler:    _SandboxManager_GetExecutionCapabilities_Handler,
+		},
+		{
+			MethodName: "GetVolumeCapabilities",
+			Handler:    _SandboxManager_GetVolumeCapabilities_Handler,
 		},
 		{
 			MethodName: "Create",

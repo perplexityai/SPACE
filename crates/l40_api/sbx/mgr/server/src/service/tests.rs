@@ -2367,6 +2367,67 @@ pub(crate) mod service_tests {
     }
 
     #[tokio::test]
+    async fn sandbox_manager_does_not_yet_serve_s3_volumes() {
+        let service = service_for_teardown_test(crate::db::test_conn());
+
+        let answer = SandboxManager::get_volume_capabilities(
+            &service,
+            internal_request(crate::proto::GetVolumeCapabilitiesRequest {}),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+
+        assert!(!answer.serves_s3_volumes);
+    }
+
+    /// Asked through the handler by every service user the repository defines:
+    /// only root and node-ctl get an answer.
+    #[tokio::test]
+    async fn only_node_ctl_and_root_get_volume_capabilities() {
+        let mut service = service_for_teardown_test(crate::db::test_conn());
+        let ask = |service: &SandboxManagerService, uid: u32, gid: u32| {
+            let mut request = Request::new(crate::proto::GetVolumeCapabilitiesRequest {});
+            request
+                .extensions_mut()
+                .insert(PeerIdentity::new(uid, gid, None));
+            let service = service.clone();
+            async move { SandboxManager::get_volume_capabilities(&service, request).await }
+        };
+
+        ask(&service, 0, 0).await.expect("root gets an answer");
+        for user in pplx_space_host_layout::identities::ALL_USERS {
+            let answer = ask(&service, user.uid, user.primary_group.gid).await;
+            if user.name == user_names::SPACE_NODECTL {
+                answer.expect("node-ctl gets an answer");
+            } else {
+                assert_eq!(
+                    answer.map(|_| ()).map_err(|status| status.code()),
+                    Err(tonic::Code::PermissionDenied),
+                    "{}",
+                    user.name
+                );
+            }
+        }
+
+        // The operator role's account is looked up on the host, so give it a
+        // uid of its own here.
+        let operator = 4_000_000;
+        service.peer_authorizer = pplx_space_uds_peer_auth::UdsPeerAuthorizer::new(
+            "space-sandbox-manager",
+            [
+                pplx_space_uds_peer_auth::UdsPeerAccount::role_with_fallback_uid(
+                    "volume-test-operator",
+                    pplx_space_uds_peer_auth::LocalRole::Operator,
+                    operator,
+                ),
+            ],
+        );
+        let refused = ask(&service, operator, operator).await.unwrap_err();
+        assert_eq!(refused.code(), tonic::Code::PermissionDenied);
+    }
+
+    #[tokio::test]
     async fn template_manager_start_is_an_explicit_local_producer() {
         let conn = crate::db::test_conn();
         let sandbox_id = SandboxId::new();

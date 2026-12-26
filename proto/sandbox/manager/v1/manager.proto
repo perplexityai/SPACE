@@ -22,6 +22,8 @@ service SandboxManager {
   rpc RestartGuest(RestartGuestRequest) returns (GuestUpdateOperation);
   // Advisory readiness only. The environment input also fails closed on old readers.
   rpc GetExecutionCapabilities(GetExecutionCapabilitiesRequest) returns (GetExecutionCapabilitiesResponse);
+  // Whether this process holds its part of serving an S3-backed volume.
+  rpc GetVolumeCapabilities(GetVolumeCapabilitiesRequest) returns (GetVolumeCapabilitiesResponse);
 
   // Create a new sandbox (allocate resources, prepare filesystem) without starting the VM.
   rpc Create(CreateRequest) returns (CreateResponse);
@@ -2458,6 +2460,11 @@ message GetExecutionCapabilitiesRequest {}
 message GetExecutionCapabilitiesResponse {
   // Protocol support only; each exact environment still requires admission.
   bool environment_selection = 1;
+}
+
+message GetVolumeCapabilitiesRequest {}
+message GetVolumeCapabilitiesResponse {
+  bool serves_s3_volumes = 1;
 }
 
 message EnvironmentCreateInput {
