@@ -256,3 +256,31 @@ def test_pipeline_metrics_write_nothing_when_prometheus_does_not_answer(tmp_path
     monkeypatch.setattr(collector, "get_json", lambda *_: None)
     collector.pipeline_metrics()
     assert collector.index["files"] == []
+
+
+def loki_body(*entries):
+    values = [[str(index), json.dumps(entry)] for index, entry in enumerate(entries)]
+    return json.dumps({"data": {"result": [{"stream": {}, "values": values}]}}).encode()
+
+
+def test_failed_peers_name_a_fork_child_the_scenario_never_saw():
+    # The fork's create lost its row, so the API answered with an error and
+    # no child id; only the source's lines name the child.
+    child = "00000000-0000-7000-8000-00000000d001"
+    body = loki_body(
+        {"level": "INFO", "message": "space sandbox event", "sandbox_id": BUILD_VM},
+        {"level": "WARN", "message": "sandbox create lost the lifecycle CAS", "sandbox_id": child},
+        {"level": "INFO", "event_type": "create_failed", "sandbox_id": child},
+        {"level": "WARN", "event_type": "fork_failed", "sandbox_id": WORKER},
+    )
+    assert telemetry.failed_peers(body, [WORKER]) == [child]
+
+
+def test_failed_peers_read_failed_events_and_skip_unparsable_lines():
+    child = "00000000-0000-7000-8000-00000000d002"
+    body = json.dumps({"data": {"result": [{"values": [
+        ["0", "not json"],
+        ["1", json.dumps({"level": "INFO", "event_type": "create_failed", "sandbox_id": f"sbx_{child}"})],
+    ]}]}}).encode()
+    assert telemetry.failed_peers(body, []) == [child]
+    assert telemetry.failed_peers(b"garbage", []) == []

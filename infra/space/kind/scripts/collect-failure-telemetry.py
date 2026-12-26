@@ -11,6 +11,8 @@ output directory:
 - each sandbox's Tempo searches (`{span.sandbox_id="<uuid>"}`, its failed
   traces first) and the traces they name, fetched by ID;
 - each sandbox's Loki lines that mention it;
+- the same for each other sandbox those lines report failing, such as a fork
+  child whose create the API rolled back before any id reached the scenario;
 - a Prometheus snapshot of the `space_*` series over the run, summed by
   service;
 - the metrics pipeline's own account of the run: the Collector's and
@@ -302,8 +304,9 @@ class Collector:
                 self.write(f"{label}/trace-{trace_id}.json", trace)
         return trace_ids
 
-    def logs(self, label: str, sandbox_id: str) -> int:
-        """Save the Loki lines that mention one sandbox, containers and node journals alike."""
+    def logs(self, label: str, sandbox_id: str) -> tuple[int, bytes | None]:
+        """Save the Loki lines that mention one sandbox, containers and node
+        journals alike; return their count and the response body."""
         body = self.get(
             "loki",
             "/loki/api/v1/query_range",
@@ -316,13 +319,13 @@ class Collector:
             },
         )
         if body is None:
-            return 0
+            return 0, None
         self.write(f"{label}/loki-lines.json", body)
         try:
             streams = json.loads(body)["data"]["result"]
         except (json.JSONDecodeError, KeyError, TypeError):
-            return 0
-        return sum(len(stream.get("values") or ()) for stream in streams)
+            return 0, body
+        return sum(len(stream.get("values") or ()) for stream in streams), body
 
     def metrics(self) -> None:
         """Save the run's `space_*` series, summed by service, one query per metric.
@@ -473,6 +476,38 @@ def _kind_cluster_created() -> int | None:
         return None
 
 
+def failed_peers(body: bytes, known: Iterable[str]) -> list[str]:
+    """Other sandboxes a sandbox's Loki lines report failing, in line order.
+
+    A line counts when it is a WARN or ERROR entry, or a `*_failed` sandbox
+    event, and names a `sandbox_id`: a fork child whose create lost its row
+    fails this way, and its id never reaches the scenario's evidence.
+    """
+    seen = set(known)
+    peers: list[str] = []
+    try:
+        streams = json.loads(body)["data"]["result"]
+    except (json.JSONDecodeError, KeyError, TypeError):
+        return peers
+    for stream in streams if isinstance(streams, list) else ():
+        for value in (stream.get("values") or ()) if isinstance(stream, dict) else ():
+            try:
+                entry = json.loads(value[1])
+            except (json.JSONDecodeError, IndexError, TypeError):
+                continue
+            if not isinstance(entry, dict):
+                continue
+            event = entry.get("event_type")
+            failing = entry.get("level") in ("WARN", "ERROR") or (
+                isinstance(event, str) and event.endswith("_failed")
+            )
+            sandbox_id = canonical_sandbox_id(entry.get("sandbox_id"))
+            if failing and sandbox_id is not None and sandbox_id not in seen:
+                seen.add(sandbox_id)
+                peers.append(sandbox_id)
+    return peers
+
+
 def export_order(scenarios: dict[str, list[str]]) -> list[str]:
     """Every sandbox once: each scenario's first, then the rest in log order.
 
@@ -502,7 +537,10 @@ def collect(collector: Collector, args: argparse.Namespace) -> None:
         if len(sandboxes) > MAX_SANDBOXES:
             collector.error("sandboxes", f"{len(sandboxes)} found; kept the first {MAX_SANDBOXES}")
         summary = {}
-        for sandbox_id in sandboxes[:MAX_SANDBOXES]:
+        peers: dict[str, list[str]] = {}
+        queue = deque(sandboxes[:MAX_SANDBOXES])
+        while queue:
+            sandbox_id = queue.popleft()
             label = f"sandbox-{sandbox_id}"
             # A busy sandbox has more traces than the bound, so take first
             # those with a span in error status. That is a span its
@@ -515,11 +553,20 @@ def collect(collector: Collector, args: argparse.Namespace) -> None:
                 [("errors", f"{{{selector} && status=error}}"), ("all", f"{{{selector}}}")],
                 MAX_TRACES_PER_SANDBOX,
             )
-            summary[sandbox_id] = {
-                "trace_ids": trace_ids,
-                "loki_lines": collector.logs(label, sandbox_id),
-            }
+            line_count, body = collector.logs(label, sandbox_id)
+            summary[sandbox_id] = {"trace_ids": trace_ids, "loki_lines": line_count}
+            if body is None:
+                continue
+            # A failed peer joins only while the cap has room, after the
+            # scenarios' own sandboxes, so it never displaces one of them.
+            room = MAX_SANDBOXES - len(summary) - len(queue)
+            found = failed_peers(body, [*summary, *queue, *sandboxes])[: max(room, 0)]
+            if found:
+                peers[sandbox_id] = found
+                queue.extend(found)
         collector.index["sandboxes"] = summary
+        if peers:
+            collector.index["failed_peers"] = peers
         if not sandboxes:
             collector.index["error_trace_ids"] = collector.traces(
                 "errors",
