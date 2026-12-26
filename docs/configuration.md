@@ -587,6 +587,7 @@ calls.
 | `SPACE_SNAPSHOT_BUCKET`, `SPACE_SNAPSHOT_REGION`, `SPACE_SNAPSHOT_ENDPOINT` | unset | Unset disables snapshot upload. Give the bucket an abort-incomplete-multipart lifecycle rule; uploads interrupted by process death otherwise keep their parts. |
 | `SPACE_SNAPSHOT_STREAM_BTRFS_SEND` | on | Sandbox-manager retains a read-only source for each btrfs-send suspend and lets volume-manager stream the upload from it instead of writing `rootfs.btrfs-send`; `false` writes the send file. Defers only while volume-manager streams uploads under its own identity. See [snapshot upload streaming](snapshot-upload-streaming.md). |
 | `SPACE_VOLUME_STREAM_PUSH_BUFFER_BUDGET_BYTES` | 1 GiB | Volume-manager streams eligible snapshot uploads with this shared part budget; `0` uploads through temporary files. Whole MiB, at least 64 MiB. See [snapshot upload streaming](snapshot-upload-streaming.md). |
+| `SPACE_VOLUME_BUCKET`, `SPACE_VOLUME_KEY_PREFIX`, `SPACE_VOLUME_REGION`, `SPACE_CREDMGR_VOLUME_ROLE_ARN` | unset = volumes off | Read by the volume manager and the credential manager's authority role. Setting any one of them turns volumes on. One of them set without `SPACE_SNAPSHOT_BUCKET` stops the start on purpose, and so does a `SPACE_VOLUME_BUCKET` equal to it: volumes need a bucket of their own. With volumes on, the volume manager needs the bucket, key prefix and region, and the authority needs the bucket, key prefix and role ARN. |
 
 ## Authentication, TLS and credentials
 
