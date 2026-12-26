@@ -1245,9 +1245,12 @@ message AttachSandboxVolumeRequest {
   // A node that does not know this field and the next ignores them silently,
   // so no node may serve this call without reading them.
   VolumeWriteStart write_start = 15;
-  // With VOLUME_WRITE_START_GO_ON: every attachment that may have written the
-  // file since the last one shown to work, newest first, at most 32 and never
-  // empty. The node manager passes the list on unchanged.
+  // With VOLUME_WRITE_START_GO_ON: every attachment ever sent to a node for
+  // this write file, newest first. Only one that was never sent is left out: a
+  // final failure or a disk that was never mounted does not drop one. Never
+  // empty, and at most 32: a longer list is refused with INVALID_ARGUMENT and
+  // nothing is done, so a caller never cuts it short unnoticed. The node
+  // manager passes the list on unchanged.
   repeated string go_on_from_attachment_id = 16;
   // This is the first send ever for this attachment_id and this vm_run_id.
   // Set true only by a caller whose client never sends the call again by
