@@ -634,7 +634,12 @@ struct Endless(Arc<LocalFile>);
 #[async_trait]
 impl VirtualFile for Endless {
     async fn read_at(&self, offset: u64, len: usize) -> Result<Bytes> {
-        self.0.read_at(offset, len).await
+        // Past the header the file is a hole: the open reads its last block.
+        if offset == 0 {
+            self.0.read_at(offset, len).await
+        } else {
+            Ok(Bytes::from(vec![0u8; len]))
+        }
     }
 
     async fn write_at(&self, offset: u64, data: &[u8]) -> Result<usize> {

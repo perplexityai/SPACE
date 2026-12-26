@@ -695,10 +695,10 @@ async fn break_12_a_short_read_of_a_header_a_trailer_or_an_index_is_an_error_at_
     let err = refused(open_files_ro(&[short(256)]).await.map(drop));
     assert_message(&err, "failed to read readonly layer 0 metadata");
     assert!(chain(&err).contains("failed to read file header."));
-    assert_eq!(is_lsmt(short(256)).await, 0);
+    assert_eq!(is_lsmt(short(256)).await.unwrap(), 0);
 
     // 512 bytes are a header and a trailer, and not the index.
-    assert_eq!(is_lsmt(short(512)).await, 1);
+    assert_eq!(is_lsmt(short(512)).await.unwrap(), 1);
     let err = refused(open_file_ro(short(512)).await.map(drop));
     assert_message(&err, "Index file too short");
     let err = refused(open_files_ro(&[short(512)]).await.map(drop));
@@ -750,7 +750,7 @@ async fn break_13_open_file_index_reads_the_trailer_only_and_takes_a_bad_header(
 async fn break_19_a_layer_with_a_good_trailer_and_a_bad_header_is_not_opened_read_only() {
     let dir = TempDir::new().unwrap();
     let (good, bad) = layers_with_a_bad_header();
-    assert_eq!(is_lsmt(file_of(&dir, "good", &good)).await, 1);
+    assert_eq!(is_lsmt(file_of(&dir, "good", &good)).await.unwrap(), 1);
     for (name, bytes) in bad {
         let layer: Arc<dyn VirtualFile> = file_of(&dir, name, &bytes);
         let layers = [layer.clone()];
@@ -759,7 +759,7 @@ async fn break_19_a_layer_with_a_good_trailer_and_a_bad_header_is_not_opened_rea
         let err = refused(open_files_ro(&layers).await.map(drop));
         assert_message(&err, "failed to read readonly layer 0 metadata");
         assert!(chain(&err).contains("header magic/type don't match"));
-        assert_eq!(is_lsmt(layer).await, 0, "{name}");
+        assert_eq!(is_lsmt(layer).await.unwrap(), 0, "{name}");
     }
 }
 
@@ -767,9 +767,9 @@ async fn break_19_a_layer_with_a_good_trailer_and_a_bad_header_is_not_opened_rea
 async fn break_14_is_lsmt_is_0_for_a_file_that_cannot_tell_its_size() {
     let dir = TempDir::new().unwrap();
     let inner = write_layer(&dir, "one", 8192, &[(0, 1)], Uuid::now_v7(), None);
-    assert_eq!(is_lsmt(inner.clone()).await, 1);
+    assert_eq!(is_lsmt(inner.clone()).await.unwrap(), 1);
     let file: Arc<dyn VirtualFile> = Arc::new(NoSizeFile { inner });
-    assert_eq!(is_lsmt(file.clone()).await, 0);
+    assert_eq!(is_lsmt(file.clone()).await.unwrap(), 0);
     let err = refused(open_file_ro(file.clone()).await.map(drop));
     assert_message(&err, "the file has no size");
     let err = refused(open_file_index(file).await.map(drop));
