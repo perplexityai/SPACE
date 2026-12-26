@@ -775,13 +775,12 @@ impl LSMTFile {
         );
         write_header_block(&rw_data_file, &header).await?;
         // Not in the ported source: two handles of one file both look empty above, and the
-        // header of the index file would replace that of the data file. An index file that
-        // is no longer empty is the data file, which is made empty again.
+        // header of the index file would replace that of the data file. So would another
+        // call that makes the same pair. An index file that is no longer empty is refused.
         if let Some(ref idx_file) = rw_index_file
             && idx_file.size().await? != 0
         {
-            rw_data_file.truncate(0).await?;
-            bail!("create: the data file and the index file are one file");
+            return Err(refuse_taken_index(&rw_data_file, idx_file, &header).await);
         }
 
         if let Some(size) = sparse_data_size {
