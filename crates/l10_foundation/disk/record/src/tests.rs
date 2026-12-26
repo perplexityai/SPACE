@@ -49,6 +49,7 @@ pub(crate) fn record(layers: u128) -> Record {
         device_id: 9,
         owner_tag: 11,
         phase: Phase::Starting,
+        at_rest: false,
         recoveries: vec![4],
     }
 }
@@ -182,6 +183,109 @@ fn a_record_is_written_as_one_fixed_text_and_read_back_equal() {
 }
 
 #[test]
+fn a_record_with_a_failed_flush_is_read_back_byte_for_byte() {
+    let failed = r#"{"failed":"flush_failed"}"#;
+    let text = TEXT.replace(r#""starting""#, failed);
+    let read = decode(text.as_bytes()).unwrap();
+    assert_eq!(read.phase, Phase::Failed(FailReason::FlushFailed));
+    assert_eq!(str::from_utf8(&encode(&read).unwrap()), Ok(text.as_str()));
+}
+
+/// The phase texts that were written before a flush could be a reason.
+#[test]
+fn every_record_text_of_the_older_reader_still_reads() {
+    let phases = [
+        (r#""starting""#, Phase::Starting),
+        (r#""serving""#, Phase::Serving),
+        (r#""stopping""#, Phase::Stopping),
+        (
+            r#"{"failed":"tries_used_up"}"#,
+            Phase::Failed(FailReason::TriesUsedUp),
+        ),
+        (
+            r#"{"failed":"not_ours"}"#,
+            Phase::Failed(FailReason::NotOurs),
+        ),
+    ];
+    for (written, phase) in phases {
+        let text = TEXT.replace(r#""starting""#, written);
+        let read = decode(text.as_bytes()).unwrap();
+        assert_eq!(read.phase, phase);
+        assert_eq!(str::from_utf8(&encode(&read).unwrap()), Ok(text.as_str()));
+    }
+}
+
+#[test]
+fn the_write_file_of_a_failed_volume_never_becomes_a_layer() {
+    let reasons = [
+        FailReason::TriesUsedUp,
+        FailReason::NotOurs,
+        FailReason::FlushFailed,
+    ];
+    for reason in reasons {
+        assert!(!Phase::Failed(reason).can_seal_write_file(), "{reason:?}");
+    }
+    for phase in [Phase::Starting, Phase::Serving, Phase::Stopping] {
+        assert!(phase.can_seal_write_file(), "{phase:?}");
+    }
+}
+
+#[test]
+fn a_record_at_rest_is_read_back_and_one_that_is_not_keeps_the_old_bytes() {
+    let starting = r#""phase":"starting""#;
+    let at_rest = TEXT.replace(starting, r#""phase":"stopping","at_rest":true"#);
+    let mut rested = record(1);
+    rested.phase = Phase::Stopping;
+    rested.at_rest = true;
+    assert_eq!(str::from_utf8(&encode(&rested).unwrap()), Ok(&*at_rest));
+    assert_eq!(decode(at_rest.as_bytes()).unwrap(), rested);
+
+    let not_at_rest = TEXT.replace(starting, r#""phase":"stopping""#);
+    rested.at_rest = false;
+    for (record, text) in [(record(1), TEXT), (rested, &not_at_rest)] {
+        assert_eq!(str::from_utf8(&encode(&record).unwrap()), Ok(text));
+        assert_eq!(decode(text.as_bytes()).unwrap(), record);
+    }
+    let said = |value| at_rest.replace(r#""at_rest":true"#, value);
+    let written = said(r#""at_rest":false"#);
+    assert_eq!(how(decode(written.as_bytes())), Malformed::OtherBytes);
+    let null = said(r#""at_rest":null"#);
+    assert_eq!(how(decode(null.as_bytes())), Malformed::Parse);
+}
+
+#[test]
+fn the_mark_is_refused_in_every_phase_but_stopping() {
+    let failed = [
+        FailReason::TriesUsedUp,
+        FailReason::NotOurs,
+        FailReason::FlushFailed,
+    ]
+    .map(Phase::Failed);
+    let mut marked = record(1);
+    marked.at_rest = true;
+    for phase in [Phase::Starting, Phase::Serving].into_iter().chain(failed) {
+        marked.phase = phase;
+        assert_eq!(broken(&marked), Check::RestPhase, "{phase:?}");
+    }
+    marked.phase = Phase::Stopping;
+    assert_eq!(marked.check(), Ok(()));
+}
+
+#[test]
+fn what_is_kept_of_a_replaced_record_is_both_fields_or_neither() {
+    for field in ["replaced_owner_tag", "replaced_bind_counter"] {
+        let one = format!("{{\"version\":1,\"{field}\":1,");
+        let text = TEXT.replacen("{\"version\":1,", &one, 1);
+        assert_ne!(text, TEXT);
+        assert_eq!(
+            how(decode(text.as_bytes())),
+            Malformed::OtherBytes,
+            "{field}"
+        );
+    }
+}
+
+#[test]
 fn another_version_is_refused_with_its_number_before_the_rest_is_read() {
     for found in [0, 2, u64::from(u32::MAX), u64::from(u32::MAX) + 1, u64::MAX] {
         let in_record = TEXT.replace("\"version\":1", &format!("\"version\":{found}"));
@@ -191,6 +295,9 @@ fn another_version_is_refused_with_its_number_before_the_rest_is_read() {
             assert_refused!(refused, RecordError::UnsupportedVersion { found: it } if it == found);
         }
     }
+    // A field of this version beside the record is not read before that.
+    let other = decode(br#"{"version":2,"replaced_owner_tag":"later"}"#);
+    assert_refused!(other, RecordError::UnsupportedVersion { found: 2 });
     for version in "-1 1.0 1.5 1e0 \"1\" null [1] 18446744073709551616".split(' ') {
         let refused = with_field("version", "1", |_| format!("\"version\":{version},"));
         assert_eq!(how(refused), Malformed::Parse, "{version}");
