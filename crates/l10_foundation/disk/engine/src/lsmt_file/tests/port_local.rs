@@ -16,7 +16,7 @@
 //! names the call.
 
 use crate::lsmt_file::backend::local::{
-    LocalFile, LocalFileBuilder, truncate_after_direct_io_setup,
+    LocalFile, LocalFileBuilder, read_in_units, truncate_after_direct_io_setup,
 };
 use crate::lsmt_file::error::{FileError, FileErrorKind};
 use crate::lsmt_file::io::virtual_file::{BlockingRead, VirtualFile};
@@ -1041,7 +1041,7 @@ async fn evict_range_and_evict_all_report_the_errno_of_a_failed_call() {
     assert_eq!(err.to_string(), Errno::ESPIPE.to_string());
 }
 
-/// Each call that the source runs on the blocking pool gets, on a runtime that is shut down,
+/// Each call that the source runs on the blocking pool, and `seek_data` and `seek_hole`, gets, on a runtime that is shut down,
 /// an error that names that call, not a panic. An empty read and an empty write return before
 /// the pool. `read_at_into` and `write_at` have this test in `port_local_offload.rs`.
 #[test]
@@ -1116,4 +1116,25 @@ async fn the_four_xattr_calls_give_the_error_of_the_default_of_the_trait() {
         assert_eq!(err.kind(), FileErrorKind::Other, "{text}");
         assert!(err.source().is_none(), "{text}");
     }
+}
+
+/// When a file gets a new length during a read, `pread` can give a count that ends inside a
+/// sector. A direct read stops there; a buffered read asks for the rest.
+#[test]
+fn a_read_in_sectors_stops_after_a_count_that_ends_inside_a_sector() {
+    // Gives 512 bytes, then 100, then `third`. The result has the offsets that were asked.
+    let read = |unit: usize, third: std::result::Result<usize, Errno>| {
+        let mut offsets = Vec::new();
+        let got = read_in_units(4096, &mut [0; 2048], unit, |_, at| {
+            offsets.push(at);
+            match offsets.len() {
+                1 => Ok(512),
+                2 => Ok(100),
+                _ => third.map_err(std::io::Error::from),
+            }
+        });
+        (got.map_err(|err| err.to_string()), offsets)
+    };
+    assert_eq!(read(512, Err(Errno::EINVAL)), (Ok(612), vec![4096, 4608]));
+    assert_eq!(read(1, Ok(0)), (Ok(612), vec![4096, 4608, 4708]));
 }

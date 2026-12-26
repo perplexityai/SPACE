@@ -178,6 +178,39 @@ pub(crate) fn truncate_after_direct_io_setup(
     truncate && direct_io && !has_direct_io_open_flag
 }
 
+/// Read into `buf` with `pread`, from `offset` on, and return the count of bytes read. The
+/// read ends when `buf` is full, when `pread` gives 0, and after a count that is not a
+/// multiple of `unit`. A direct read gives the sector as `unit`: the next `pread` would
+/// start inside a sector, which direct I/O can refuse with `EINVAL`. A buffered read gives 1.
+pub(crate) fn read_in_units(
+    offset: u64,
+    buf: &mut [u8],
+    unit: usize,
+    mut pread: impl FnMut(&mut [u8], u64) -> std::io::Result<usize>,
+) -> Result<usize> {
+    let mut read = 0;
+    while read < buf.len() {
+        let read_offset = offset
+            .checked_add(read as u64)
+            .context("read_up_to_at offset overflow")?;
+        let (_, rest) = buf.split_at_mut(read);
+        match pread(rest, read_offset) {
+            Ok(0) => break,
+            Ok(n) => {
+                read += n;
+                if !n.is_multiple_of(unit) {
+                    break;
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {
+                continue;
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(read)
+}
+
 /// Shared state of a [`LocalFile`], held behind an `Arc`.
 ///
 /// Split out from `LocalFile` so that the `'static` closures handed to
@@ -282,22 +315,7 @@ impl LocalFileInner {
     ///
     /// Return the number of read bytes.
     fn read_into_at(file: &File, offset: u64, buf: &mut [u8]) -> Result<usize> {
-        let mut read = 0;
-        while read < buf.len() {
-            let read_offset = offset
-                .checked_add(read as u64)
-                .context("read_up_to_at offset overflow")?;
-            let (_, rest) = buf.split_at_mut(read);
-            match file.read_at(rest, read_offset) {
-                Ok(0) => break,
-                Ok(n) => read += n,
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {
-                    continue;
-                }
-                Err(error) => return Err(error.into()),
-            }
-        }
-        Ok(read)
+        read_in_units(offset, buf, 1, |rest, at| file.read_at(rest, at))
     }
 
     fn align_down(value: u64, alignment: u64) -> u64 {
@@ -335,7 +353,12 @@ impl LocalFileInner {
         let aligned_len = usize::try_from(aligned_end.saturating_sub(aligned_offset))
             .context("aligned read length overflow")?;
         let mut buffer = AlignedBuffer::new(aligned_len, DIRECT_IO_ALIGNMENT)?;
-        let got = Self::read_into_at(&self.file, aligned_offset, buffer.as_mut())?;
+        let got = read_in_units(
+            aligned_offset,
+            buffer.as_mut(),
+            DIRECT_IO_ALIGNMENT,
+            |rest, at| self.file.read_at(rest, at),
+        )?;
         if got <= head {
             return Ok(Bytes::new());
         }

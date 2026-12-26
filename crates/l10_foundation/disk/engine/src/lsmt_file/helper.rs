@@ -118,6 +118,10 @@ pub fn validate_rw_header_pair_paths(
             "RW data/index hybrid flag mismatch"
         );
         ensure!(
+            index_header.is_sparse_rw() == data_header.is_sparse_rw(),
+            "RW data/index sparse flag mismatch"
+        );
+        ensure!(
             data_size.is_multiple_of(ALIGNMENT),
             "RW data file size is not {ALIGNMENT}-byte aligned: {data_size}"
         );
@@ -192,7 +196,12 @@ pub async fn create_mappings_from_sparse(
         }
         let end = match file.seek_hole(begin).await? {
             Some(v) => v.min(file_size),
-            None => file_size,
+            // A file has a hole at its end, so `lseek` finds none at or after `begin` only
+            // when the file now ends at or before `begin`.
+            None => bail!(
+                "no hole at or after the data at {begin}: the file was cut short during the \
+                 scan, which started at a size of {file_size} bytes"
+            ),
         };
         if end <= begin {
             break;
