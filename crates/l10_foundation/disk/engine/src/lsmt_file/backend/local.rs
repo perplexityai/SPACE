@@ -158,6 +158,7 @@ impl LocalFileBuilder {
                 path,
                 file,
                 direct_io: self.direct_io,
+                writable: self.write,
                 #[cfg(test)]
                 write_calls: std::sync::atomic::AtomicU64::new(0),
             }),
@@ -178,6 +179,39 @@ pub(crate) fn truncate_after_direct_io_setup(
     truncate && direct_io && !has_direct_io_open_flag
 }
 
+/// Read into `buf` with `pread`, from `offset` on, and return the count of bytes read. The
+/// read ends when `buf` is full, when `pread` gives 0, and after a count that is not a
+/// multiple of `unit`. A direct read gives the sector as `unit`: the next `pread` would
+/// start inside a sector, which direct I/O can refuse with `EINVAL`. A buffered read gives 1.
+pub(crate) fn read_in_units(
+    offset: u64,
+    buf: &mut [u8],
+    unit: usize,
+    mut pread: impl FnMut(&mut [u8], u64) -> std::io::Result<usize>,
+) -> Result<usize> {
+    let mut read = 0;
+    while read < buf.len() {
+        let read_offset = offset
+            .checked_add(read as u64)
+            .context("read_up_to_at offset overflow")?;
+        let (_, rest) = buf.split_at_mut(read);
+        match pread(rest, read_offset) {
+            Ok(0) => break,
+            Ok(n) => {
+                read += n;
+                if !n.is_multiple_of(unit) {
+                    break;
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {
+                continue;
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(read)
+}
+
 /// Shared state of a [`LocalFile`], held behind an `Arc`.
 ///
 /// Split out from `LocalFile` so that the `'static` closures handed to
@@ -188,12 +222,17 @@ struct LocalFileInner {
     path: PathBuf,
     file: File,
     direct_io: bool,
+    /// Whether the file was opened with `write`. The descriptor is not asked: on macOS an
+    /// open of `/dev/fd/N` duplicates the descriptor `N` with the access that it has.
+    writable: bool,
     /// Test-only probe counting synchronous positional-write submissions (the
     /// buffered small-write fast path plus explicit sync-pwrite calls).
     #[cfg(test)]
     write_calls: std::sync::atomic::AtomicU64,
 }
 
+/// A started write, discard or preallocation runs to its end even if the caller stops waiting
+/// for it, so a caller that repairs the same range must wait for it.
 pub struct LocalFile {
     inner: Arc<LocalFileInner>,
 }
@@ -274,6 +313,19 @@ impl LocalFileInner {
         self.write_calls.load(std::sync::atomic::Ordering::SeqCst)
     }
 
+    /// Refuses a change of a file that was not opened for writing, by the name of the call.
+    fn require_write(&self, op: &str) -> Result<()> {
+        if self.writable {
+            return Ok(());
+        }
+        Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)).with_context(|| {
+            format!(
+                "LocalFile {op} refused: {} was not opened for writing",
+                self.path.display()
+            )
+        })
+    }
+
     fn to_off_t(offset: u64) -> Result<libc::off_t> {
         libc::off_t::try_from(offset).context(format!("offset {offset} does not fit in off_t"))
     }
@@ -282,22 +334,7 @@ impl LocalFileInner {
     ///
     /// Return the number of read bytes.
     fn read_into_at(file: &File, offset: u64, buf: &mut [u8]) -> Result<usize> {
-        let mut read = 0;
-        while read < buf.len() {
-            let read_offset = offset
-                .checked_add(read as u64)
-                .context("read_up_to_at offset overflow")?;
-            let (_, rest) = buf.split_at_mut(read);
-            match file.read_at(rest, read_offset) {
-                Ok(0) => break,
-                Ok(n) => read += n,
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {
-                    continue;
-                }
-                Err(error) => return Err(error.into()),
-            }
-        }
-        Ok(read)
+        read_in_units(offset, buf, 1, |rest, at| file.read_at(rest, at))
     }
 
     fn align_down(value: u64, alignment: u64) -> u64 {
@@ -335,7 +372,12 @@ impl LocalFileInner {
         let aligned_len = usize::try_from(aligned_end.saturating_sub(aligned_offset))
             .context("aligned read length overflow")?;
         let mut buffer = AlignedBuffer::new(aligned_len, DIRECT_IO_ALIGNMENT)?;
-        let got = Self::read_into_at(&self.file, aligned_offset, buffer.as_mut())?;
+        let got = read_in_units(
+            aligned_offset,
+            buffer.as_mut(),
+            DIRECT_IO_ALIGNMENT,
+            |rest, at| self.file.read_at(rest, at),
+        )?;
         if got <= head {
             return Ok(Bytes::new());
         }
@@ -368,20 +410,27 @@ impl LocalFileInner {
         Self::read_into_at(&self.file, offset, dst)
     }
 
+    /// The two rules of a direct write: the offset and the length are multiples of the
+    /// sector. `write_at_sync` calls this before its write, and `write_at` calls it on the
+    /// calling thread before it copies the bytes.
+    fn check_direct_write(offset: u64, len: usize) -> Result<()> {
+        ensure!(
+            offset.is_multiple_of(DIRECT_IO_ALIGNMENT as u64),
+            "write_at_sync: offset {offset} is not aligned to {DIRECT_IO_ALIGNMENT}"
+        );
+        ensure!(
+            len.is_multiple_of(DIRECT_IO_ALIGNMENT),
+            "write_at_sync: buf len {len} is not aligned to {DIRECT_IO_ALIGNMENT}"
+        );
+        Ok(())
+    }
+
     fn write_at_sync(&self, offset: u64, buf: &[u8]) -> Result<usize> {
         if buf.is_empty() {
             return Ok(0);
         }
         if self.direct_io {
-            ensure!(
-                offset.is_multiple_of(DIRECT_IO_ALIGNMENT as u64),
-                "write_at_sync: offset {offset} is not aligned to {DIRECT_IO_ALIGNMENT}"
-            );
-            ensure!(
-                buf.len().is_multiple_of(DIRECT_IO_ALIGNMENT),
-                "write_at_sync: buf len {} is not aligned to {DIRECT_IO_ALIGNMENT}",
-                buf.len()
-            );
+            Self::check_direct_write(offset, buf.len())?;
         }
         #[cfg(test)]
         self.write_calls
@@ -423,28 +472,75 @@ impl VirtualFile for LocalFile {
         Some(self)
     }
 
-    /// TODO: this blocks the calling thread for the duration of the `pread`.
-    /// It cannot be offloaded with [`tokio::task::spawn_blocking`] because the
-    /// closure would have to capture `dst: &mut [u8]`, which does not satisfy
-    /// `spawn_blocking`'s `'static` bound; and because a `spawn_blocking` task
-    /// cannot be cancelled,
-    /// a raw-pointer workaround would let the blocking write outlive a dropped
-    /// future and scribble over freed memory. Making this properly async needs
-    /// either an ownership-passing variant of the trait method (hand the buffer
-    /// in and get it back, like `tokio-uring` does) or `block_in_place` gated
-    /// on the runtime flavor.
+    /// Offloaded: the `pread` runs on the blocking pool, into memory that the
+    /// pool task owns, and the bytes are then copied to `dst` on the calling
+    /// thread. That is one copy, for a buffered file and for direct I/O alike:
+    /// a direct read fills an aligned buffer in any case. The borrowed `dst`
+    /// cannot go to the pool itself: the closure of
+    /// [`tokio::task::spawn_blocking`] must be `'static`, and a pool task
+    /// cannot be cancelled, so it could write to `dst` after the future was
+    /// dropped. When the future is dropped, the read runs to its end on the
+    /// pool and `dst` is not written. Where no runtime is entered the call
+    /// panics in [`tokio::task::spawn_blocking`]; on a runtime that is shut
+    /// down it returns an error that names the call.
     async fn read_at_into(&self, offset: u64, dst: &mut [u8]) -> Result<usize> {
-        self.inner.read_at_into_sync(offset, dst)
+        if dst.is_empty() {
+            return Ok(0);
+        }
+        let len = dst.len();
+        let data = self
+            .offload("read_at_into", move |inner| inner.read_at_sync(offset, len))
+            .await?;
+        let n = data.len();
+        let (dst, _) = dst.split_at_mut(n);
+        dst.copy_from_slice(&data);
+        Ok(n)
     }
 
-    /// TODO: blocks the calling thread — see [`Self::read_at_into`] for why the
-    /// borrowed `buf` keeps this off `spawn_blocking`. Callers that already own
-    /// their payload should prefer [`Self::write_bytes_at`], which does offload.
+    /// Offloaded: the `pwrite` runs on the blocking pool. The bytes of `buf`
+    /// are first copied, on the calling thread, to memory that the pool task
+    /// owns, because the borrowed `buf` cannot go to the pool (see
+    /// [`Self::read_at_into`]). That is the one copy of the call. With direct
+    /// I/O the copy is made into an aligned buffer, so the write on the pool
+    /// makes no second copy, and the offset and the length are checked before
+    /// the copy: a refused write copies nothing and starts no pool task.
+    ///
+    /// Dropping the future of a `write_at` that was polled and is `Pending`
+    /// is not a cancel: while the runtime lives, the pool task writes its own
+    /// copy. A future that was never polled starts no pool task and writes
+    /// nothing. When the runtime shuts down while the write waits for the
+    /// pool, the write may or may not be made: a caller that awaits gets the
+    /// result of the write or the join error, and a caller that dropped the
+    /// future gets nothing. So a caller that drops the future (a timeout,
+    /// `select!`) does not know whether or when the bytes land, and where the
+    /// pool has more than one thread the dropped write can overwrite a later
+    /// write of the same range; that last case is by reasoning, and no test
+    /// shows it. [`Self::write_bytes_at`] has the same property, in the
+    /// source too.
+    ///
+    /// The panic where no runtime is entered and the error on a runtime that
+    /// is shut down are those of [`Self::read_at_into`]. A caller that owns
+    /// its payload should prefer [`Self::write_bytes_at`], which copies it
+    /// only for direct I/O from a buffer that is not aligned.
     async fn write_at(&self, offset: u64, buf: &[u8]) -> Result<usize> {
-        self.inner.write_at_sync(offset, buf)
+        self.inner.require_write("write_at")?;
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let data = if self.inner.direct_io {
+            LocalFileInner::check_direct_write(offset, buf.len())?;
+            let mut aligned = AlignedBuffer::new(buf.len(), DIRECT_IO_ALIGNMENT)?;
+            aligned.as_mut().copy_from_slice(buf);
+            Bytes::from_owner(aligned)
+        } else {
+            Bytes::copy_from_slice(buf)
+        };
+        self.offload("write_at", move |inner| inner.write_at_sync(offset, &data))
+            .await
     }
 
     async fn write_bytes_at(&self, offset: u64, data: Bytes) -> Result<usize> {
+        self.inner.require_write("write_bytes_at")?;
         if data.is_empty() {
             return Ok(0);
         }
@@ -471,6 +567,7 @@ impl VirtualFile for LocalFile {
     /// Dropping the future after it was polled does not cancel the pool task, which may
     /// still cut or extend the file later.
     async fn truncate(&self, size: u64) -> Result<()> {
+        self.inner.require_write("truncate")?;
         self.offload("truncate", move |inner| {
             inner.file.set_len(size)?;
             Ok(())
@@ -546,6 +643,7 @@ impl VirtualFile for LocalFile {
     /// macOS's `F_PUNCHHOLE` does not — but a read racing an in-flight discard
     /// has no defined result either way.
     async fn discard(&self, offset: u64, len: u64) -> Result<()> {
+        self.inner.require_write("discard")?;
         if len == 0 {
             return Ok(());
         }
@@ -561,6 +659,7 @@ impl VirtualFile for LocalFile {
     }
 
     async fn preallocate(&self, offset: u64, len: u64) -> Result<bool> {
+        self.inner.require_write("preallocate")?;
         if len == 0 {
             return Ok(true);
         }
@@ -633,5 +732,7 @@ impl VirtualFile for LocalFile {
     }
 }
 
+#[cfg(test)]
+mod port_tests;
 #[cfg(test)]
 mod tests;

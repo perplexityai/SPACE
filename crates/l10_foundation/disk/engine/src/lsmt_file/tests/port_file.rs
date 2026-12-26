@@ -360,6 +360,24 @@ fn validate_refuses_a_data_file_with_the_wrong_type_or_layout() {
     );
 }
 
+/// The index header of a new upper is a copy of the data header but for the file type and
+/// the index offset, so the two have the sparse flag or neither has it.
+#[test]
+fn validate_refuses_an_index_header_whose_sparse_flag_is_not_that_of_the_data() {
+    for (data_layout, index_layout) in [
+        (RwLayout::Sparse, RwLayout::LogStructured),
+        (RwLayout::LogStructured, RwLayout::Sparse),
+    ] {
+        let upper = Upper::new(data_layout, 8192);
+        let other = data_header(8192, index_layout, &UPPER_UUID);
+        write_layer(&upper.index, &index_header(&other), BLOCK);
+        assert_eq!(
+            upper.refusal(data_layout),
+            "RW data/index sparse flag mismatch"
+        );
+    }
+}
+
 /// A sparse data file is the header block and the whole virtual size, no more and no less,
 /// also by one byte, with an index file and without one.
 #[test]
@@ -638,15 +656,24 @@ async fn create_mappings_refuses_an_extent_that_is_not_whole_sectors() {
     );
 }
 
-/// The end of the data is the end of the file when the seek for a hole finds none, and
-/// when it gives an offset past the end of the file.
+/// `lseek` finds a hole at the end of every file, so no hole after data means that the file
+/// was cut short after the seek for the data.
 #[tokio::test]
-async fn create_mappings_ends_the_data_at_the_end_of_the_file() {
+async fn create_mappings_refuses_data_with_no_hole_after_it() {
     let (data, _) = one_extent(4096, 16384);
     let file = SeekFile::shared(8192, data, Box::new(|_| Ok(None)));
-    let mappings = create_mappings_from_sparse(&file, 4096).await.unwrap();
-    assert_eq!(mappings, [data_mapping(0, 8, 8)]);
+    let err = create_mappings_from_sparse(&file, 4096).await.unwrap_err();
+    assert_message(
+        &err,
+        "no hole at or after the data at 4096: the file was cut short during the scan, \
+         which started at a size of 8192 bytes",
+    );
+}
 
+/// The end of the data is the end of the file when the seek for a hole gives an offset
+/// past the end of the file.
+#[tokio::test]
+async fn create_mappings_ends_the_data_at_the_end_of_the_file() {
     let (data, hole) = one_extent(4096, 16384);
     let file = SeekFile::shared(8192, data, hole);
     let mappings = create_mappings_from_sparse(&file, 4096).await.unwrap();
