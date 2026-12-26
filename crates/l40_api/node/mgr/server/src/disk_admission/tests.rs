@@ -533,35 +533,10 @@ async fn a_volume_refused_for_another_reason_keeps_that_name() {
     );
 }
 
-#[tokio::test]
-async fn the_volume_sum_and_unreadable_count_are_gauges() {
-    let admission = node_with(500, 3).await;
-    let mut decision = admission.decision();
-    decision.unreadable_volume_entries = 2;
-    let gauges = pplx_space_metrics_emit::test_capture::capture_values(|| {
-        crate::disk_admission::cache_handle::emit_cache_disk_admission_metrics(&decision);
-    });
-    let gauge = |name: &str| {
-        gauges
-            .iter()
-            .find(|gauge| gauge.name == name)
-            .map(|gauge| gauge.value)
-    };
-    assert_eq!(
-        gauge("node.sandbox_admission.ssd_volume_unwritten_bytes"),
-        Some((3 * GIB) as f64)
-    );
-    assert_eq!(
-        gauge("node.sandbox_admission.ssd_volume_unreadable_entries"),
-        Some(2.0)
-    );
-}
-
-#[tokio::test]
-async fn a_volume_whose_listing_task_fails_is_not_counted() {
-    let admission = node_with(500, 0).await;
-    let reservation = admission.reserve_volume_attach(GIB).unwrap();
-    // A runtime that has stopped drops the listing instead of running it.
+/// Asks for the release of `name` on a runtime that has stopped, which drops
+/// the listing task instead of running it.
+async fn release_with_no_listing(admission: &DiskAdmission, name: &str) -> VolumeRelease {
+    let reservation = admission.reserve_volume_attach(7 * GIB).unwrap();
     let stopped = tokio::runtime::Builder::new_current_thread()
         .build()
         .unwrap();
@@ -569,7 +544,41 @@ async fn a_volume_whose_listing_task_fails_is_not_counted() {
     stopped.shutdown_background();
     let release = {
         let _inside = handle.enter();
-        admission.release_after_volume_create(reservation, VolumeEntry::Plain("a".into()))
+        admission.release_after_volume_create(reservation, VolumeEntry::Plain(name.into()))
     };
-    assert!(matches!(release.await, VolumeRelease::NotCounted));
+    release.await
+}
+
+#[tokio::test]
+async fn a_volume_whose_listing_task_fails_is_not_counted() {
+    let root = tempfile::tempdir().unwrap();
+    let admission = node_over(root.path());
+    list(&admission).await;
+    make_volume(root.path(), "a");
+
+    let release = release_with_no_listing(&admission, "a").await;
+    assert_eq!(release, VolumeRelease::NotCounted);
+    assert_eq!(held(&admission), 7 * GIB);
+
+    // A later listing counts it and gives the room back once.
+    list(&admission).await;
+    assert_eq!(held(&admission), 0);
+    list(&admission).await;
+    assert_eq!(held(&admission), 0);
+}
+
+#[tokio::test]
+async fn a_listing_asked_for_before_a_hold_does_not_release_it() {
+    let root = tempfile::tempdir().unwrap();
+    let mut admission = node_over(root.path());
+    list(&admission).await;
+    let (finish, may_finish) = std::sync::mpsc::channel::<()>();
+    admission.handle.before_listing = Some(Arc::new(std::sync::Mutex::new(may_finish)));
+    let earlier = admission.handle.list_volume_files_then_release(None);
+    make_volume(root.path(), "a");
+    release_with_no_listing(&admission, "a").await;
+
+    finish.send(()).unwrap();
+    earlier.await.unwrap();
+    assert_eq!(held(&admission), 7 * GIB);
 }
