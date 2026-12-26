@@ -296,6 +296,10 @@ fn a_directory_that_cannot_be_synced_fails_after_the_rename() {
     if !pplx_space_test_env::unprivileged_or_skip("be refused the open of a directory") {
         return;
     }
+    assert_a_failed_directory_sync_fails();
+}
+
+fn assert_a_failed_directory_sync_fails() {
     let case = Case::new();
     let set_mode = |mode| {
         let permissions = fs::Permissions::from_mode(mode);
@@ -312,6 +316,30 @@ fn a_directory_that_cannot_be_synced_fails_after_the_rename() {
     assert_eq!(case.leftovers(), (Some(JOINED.to_vec()), false));
     // The next try replaces the file.
     case.assert_built();
+}
+
+/// Runs `test` on a thread without the capabilities that let root pass a file
+/// mode, so that the mode refuses root too.
+#[cfg(target_os = "linux")]
+fn with_file_modes_enforced(test: fn()) {
+    use rustix::thread::{CapabilitySet, capabilities, set_capabilities};
+    let run = std::thread::spawn(move || {
+        let mut sets = capabilities(None).unwrap();
+        sets.effective
+            .remove(CapabilitySet::DAC_OVERRIDE | CapabilitySet::DAC_READ_SEARCH);
+        set_capabilities(None, sets).unwrap();
+        test();
+    });
+    if let Err(panic) = run.join() {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+/// The same rule for a run as root, where the test of it above is skipped.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_directory_that_cannot_be_synced_fails_after_the_rename_also_for_root() {
+    with_file_modes_enforced(assert_a_failed_directory_sync_fails);
 }
 
 #[test]
