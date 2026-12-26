@@ -433,7 +433,7 @@ pub enum RecordError {
     #[error("another holder with the same bind counter")]
     OtherHolder,
     /// The new write file has the ID or a file name that the old record
-    /// uses, or a layer is given a file name that the old record uses for
+    /// uses, a layer has the ID of the old write file, or a layer is given a file name that the old record uses for
     /// something else.
     #[error("an ID or a file name of the old record is used again")]
     UsedAgain,

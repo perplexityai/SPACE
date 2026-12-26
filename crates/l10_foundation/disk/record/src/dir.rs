@@ -236,7 +236,8 @@ impl RecordDir {
     /// starting, with no recovery times. It names the same volume and
     /// another owner tag. Its counters and list version do not go down, and
     /// its holder changes only with a higher bind counter. Its write file
-    /// has an ID and two names that the old record does not use. A local file
+    /// has an ID and two names that the old record does not use, and no layer
+    /// has the ID of the old write file. A local file
     /// that it gives a layer is the one that the old record has for that
     /// layer, or has a name that the old record does not use. With the
     /// old list version it has the same layer IDs in the same order; with a
@@ -567,6 +568,10 @@ fn attach(old: &Record, mut new: Record) -> Result<Record, RecordError> {
     }
     let mut ids = old.layers.iter().map(|layer| layer.id);
     if new.write.id == old.write.id || ids.any(|id| id == new.write.id) {
+        return Err(RecordError::UsedAgain);
+    }
+    // The old write file was never sealed, so no layer has its ID.
+    if new.layers.iter().any(|layer| layer.id == old.write.id) {
         return Err(RecordError::UsedAgain);
     }
     let local = old.layers.iter().filter_map(|layer| layer.local.as_ref());
