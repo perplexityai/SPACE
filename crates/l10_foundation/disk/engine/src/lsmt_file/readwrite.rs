@@ -2447,8 +2447,8 @@ impl LSMTFile {
     ///
     /// Refused with nothing changed, so that this file goes on as before: more lower
     /// layers than leave room for one more in [`MAX_STACK_LAYERS`]; lower layers without
-    /// their merged index; a lower layer that [`Self::open`] was given whose id cannot be
-    /// read from its trailer; and each refusal of [`Self::close_seal`].
+    /// their merged index; a lower layer without a uuid, or one that [`Self::open`] was
+    /// given whose trailer cannot be read; and each refusal of [`Self::close_seal`].
     ///
     /// Once the seal has begun this file takes no write, also when the call fails or is
     /// dropped. The data file can then hold no seal, a part of one or all of it.
@@ -2497,6 +2497,14 @@ impl LSMTFile {
                 let trailer = verify_ht(layer, true, size).await?;
                 *uuid = parse_uuid_field(&trailer.uuid).unwrap_or_else(Uuid::nil);
             }
+        }
+        // Nor does the source look at them. A lower layer without a uuid cannot be named
+        // as a parent, so that order check would refuse the returned stack.
+        if let Some(layer) = lower_uuids.iter().position(Uuid::is_nil) {
+            bail!(
+                "close_seal_onto_lowers: lower layer {layer}, counted from the top, has no \
+                 uuid: its uuid field is empty, no uuid or the nil uuid"
+            );
         }
         let (sealed, descriptor) = self.close_seal_and_reopen().await?;
         let lowers = self.layers.iter().take(self.rw_tag);

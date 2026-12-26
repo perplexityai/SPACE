@@ -26,7 +26,7 @@ use std::time::Duration;
 use tempfile::TempDir;
 use tokio::time::timeout;
 use uuid::Uuid;
-use zerocopy::FromBytes;
+use zerocopy::{FromBytes, IntoBytes};
 
 const BLOCK_LEN: usize = 4096;
 /// The blocks that the tests compare.
@@ -306,6 +306,115 @@ async fn an_unread_id_of_a_lower_layer_refuses_before_the_seal() {
     // Nothing is sealed, and the call can be made again.
     file.write_at(0, &block(6)).await.unwrap();
     file.close_seal_onto_lowers().await.unwrap();
+}
+
+/// The uuid fields that name no layer: empty, the nil uuid and other text.
+const NO_UUID: [&[u8]; 3] = [b"", b"00000000-0000-0000-0000-000000000000", b"not a uuid"];
+
+/// Two layers, newest first, where the uuid field in the trailer of layer `bad` is `field`.
+async fn with_no_uuid(dir: &TempDir, bad: usize, field: &[u8]) -> LSMTReadOnlyFile {
+    let one = Uuid::from_u128(1);
+    let bottom = write_layer(dir, "bottom", MIB, &[(0, 1)], one, None);
+    let two = Uuid::from_u128(2);
+    let top = write_layer(dir, "top", MIB, &[(4096, 2)], two, Some(one));
+    let path = dir.path().join(["top.data", "bottom.data"][bad]);
+    let mut bytes = std::fs::read(&path).unwrap();
+    let at = bytes.len() - BLOCK_LEN;
+    let trailer = &mut bytes[at..at + size_of::<HeaderTrailer>()];
+    let mut changed = HeaderTrailer::read_from_bytes(trailer).unwrap();
+    changed.uuid = [0; 37];
+    changed.uuid[..field.len()].copy_from_slice(field);
+    trailer.copy_from_slice(changed.as_bytes());
+    std::fs::write(&path, bytes).unwrap();
+    let layers: [Arc<dyn VirtualFile>; 2] = [bottom, top];
+    open_files_ro(&layers).await.unwrap()
+}
+
+/// The call is refused, both files of the write file stay as they were and it takes
+/// writes, for the top and for the bottom layer, given by `stack_files` and by `open`.
+async fn refused_for_a_lower_layer_with_the_uuid_field(field: &[u8]) {
+    for bad in [0, 1] {
+        for given_to_open in [false, true] {
+            let about = format!("layer {bad}, given to open: {given_to_open}");
+            let dir = tempfile::tempdir().unwrap();
+            let lower = with_no_uuid(&dir, bad, field).await;
+            let upper = Upper::new();
+            let mut info = upper.info(RwLayout::LogStructured, MIB);
+            info.uuid = Uuid::now_v7();
+            info.parent_uuid = Some(Uuid::from_u128(2));
+            let plain = create_file_rw(info).await.unwrap();
+            let file = if given_to_open {
+                drop(plain);
+                LSMTFile::open(
+                    upper.data.clone(),
+                    Some(upper.index.clone()),
+                    lower.index_view(),
+                    lower.layers.clone(),
+                )
+                .await
+                .unwrap()
+            } else {
+                stack_files(plain, &lower, false).await.unwrap()
+            };
+            file.write_at(8192, &block(6)).await.unwrap();
+            let files = || {
+                let data = std::fs::read(upper.data_path()).unwrap();
+                (data, std::fs::read(upper.index_path()).unwrap())
+            };
+            let before = files();
+
+            assert_message(
+                &refused(file.close_seal_onto_lowers().await),
+                &format!(
+                    "close_seal_onto_lowers: lower layer {bad}, counted from the top, has no \
+                     uuid: its uuid field is empty, no uuid or the nil uuid"
+                ),
+            );
+
+            assert!(files() == before, "{about}");
+            file.write_at(12288, &block(7)).await.unwrap();
+            let got = image(&file).await;
+            assert!(got[8192..12288] == block(6)[..], "{about}");
+            assert!(got[12288..16384] == block(7)[..], "{about}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn close_seal_onto_lowers_is_refused_for_an_empty_uuid_of_a_lower_layer() {
+    refused_for_a_lower_layer_with_the_uuid_field(NO_UUID[0]).await;
+}
+
+#[tokio::test]
+async fn close_seal_onto_lowers_is_refused_for_the_nil_uuid_of_a_lower_layer() {
+    refused_for_a_lower_layer_with_the_uuid_field(NO_UUID[1]).await;
+}
+
+#[tokio::test]
+async fn close_seal_onto_lowers_is_refused_for_a_malformed_uuid_of_a_lower_layer() {
+    refused_for_a_lower_layer_with_the_uuid_field(NO_UUID[2]).await;
+}
+
+#[tokio::test]
+async fn close_seal_onto_is_refused_for_a_lower_layer_without_a_uuid() {
+    for field in NO_UUID {
+        for (bad, message) in [
+            (
+                0,
+                "close_seal_onto: the top of the lower layers has no uuid",
+            ),
+            (
+                1,
+                "parent uuid mismatch at layer 1: got 00000000-0000-0000-0000-000000000000, \
+                 expected 00000000-0000-0000-0000-000000000001",
+            ),
+        ] {
+            let stacked = Stacked::new(RwLayout::LogStructured).await;
+            let dir = tempfile::tempdir().unwrap();
+            let lowers = with_no_uuid(&dir, bad, field).await;
+            assert_goes_on(&stacked, &lowers, Uuid::from_u128(2), message).await;
+        }
+    }
 }
 
 #[tokio::test]
