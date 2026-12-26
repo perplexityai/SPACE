@@ -86,10 +86,18 @@ impl FileDrive {
     /// left it: `Ok` when the drive's save counter is `saved`.
     ///
     /// Fails with [`DriveError::Replaced`] when the counter is another
-    /// number, and as [`FileDrive::save_counter`] does. On any failure the
-    /// snapshot must not be loaded.
+    /// number, and as [`FileDrive::save_counter`] does. Fails with
+    /// [`DriveError::PutBackPending`] while a put back is pending, with
+    /// [`DriveError::BadPutBackMark`] for a bad pending mark, and as
+    /// `prepare` does for a drive's file that is there and is not safe. On
+    /// any failure the snapshot must not be loaded.
     pub fn check_save_counter(&self, saved: u64) -> Result<(), DriveError> {
-        if self.save_counter()? == saved {
+        self.refuse_retired()?;
+        let directory = self.open_directory()?;
+        if self.pending_in(&directory)?.is_some() {
+            return Err(DriveError::PutBackPending);
+        }
+        if self.read_counter(&directory)? == saved {
             Ok(())
         } else {
             Err(DriveError::Replaced)

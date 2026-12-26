@@ -12,8 +12,8 @@ use crate::file::counter::SAVE_COUNTER_TEMPORARY_NAME;
 #[cfg(target_os = "linux")]
 use crate::file::point::flags_for_the_clone;
 use crate::file::point::{
-    CLONE_IN_A_TEST, CloneInATest, DONE_ATTRIBUTE, FAIL_NEXT_IDENTITY, NO_ATTRIBUTE, NO_ATTRIBUTES,
-    PENDING_ATTRIBUTE, REFUSED_ATTRIBUTE,
+    CLONE_IN_A_TEST, CloneInATest, DONE_ATTRIBUTE, FAIL_NEXT_IDENTITY, FAILED_READ, NO_ATTRIBUTE,
+    NO_ATTRIBUTES, PENDING_ATTRIBUTE, REFUSED_ATTRIBUTE,
 };
 use crate::file::{
     BEFORE_RETIRE_RECORDS, FAIL_NEXT_DIRECTORY_SYNC, POINT_NAME_MAX_BYTES, POINT_TEMPORARY_NAME,
@@ -1782,6 +1782,8 @@ fn a_pending_put_back_refuses_the_drive_to_every_other_call_until_it_is_finished
         let before = host.listing();
         is_pending("take", take(&host, "save-2"));
         is_pending("raise", host.raise());
+        is_pending("number before", host.drive().check_save_counter(1));
+        is_pending("number after", host.drive().check_save_counter(2));
         is_pending("prepare", host.drive().prepare());
         is_pending("another number", put_back_of(&host, POINT, 2));
         is_pending("drop", drop_point(&host, POINT));
@@ -1886,21 +1888,52 @@ fn a_handle_that_pinned_the_file_before_a_pending_put_back_is_refused() {
 }
 
 #[test]
-fn a_file_system_without_attributes_fails_the_calls_before_anything_changes() {
+fn a_file_system_without_attributes_holds_no_mark_and_the_other_calls_run() {
+    let (host, _) = with_point_and_later_bytes();
+    NO_ATTRIBUTES.set(true);
+    let mut drive = host.drive();
+    drive.prepare().unwrap();
+    drive.check().unwrap();
+    drive.check_save_counter(1).unwrap();
+    assert_eq!(host.raise().unwrap(), 2);
+    assert_eq!(take(&host, "save-2").unwrap(), 2);
+    drop_point(&host, "save-2").unwrap();
+    NO_ATTRIBUTES.set(false);
+}
+
+#[test]
+fn a_put_back_whose_mark_the_file_system_cannot_keep_changes_nothing() {
     let (host, _) = with_point_and_later_bytes();
     let before = host.listing();
     NO_ATTRIBUTES.set(true);
+    let answer = put_back_of(&host, POINT, 1);
+    NO_ATTRIBUTES.set(false);
+    assert!(
+        matches!(&answer, Err(error) if is_the_refusal(error)),
+        "{answer:?}"
+    );
+    assert_eq!(host.listing(), before, "the host changed");
+}
+
+#[test]
+fn another_failure_to_read_a_mark_is_an_error() {
+    let (host, _) = with_point_and_later_bytes();
+    let before = host.listing();
+    FAILED_READ.set(Some(Errno::EIO));
+    let mut drive = host.drive();
     let answers = [
         take(&host, "save-2").map(drop),
         put_back_of(&host, POINT, 1).map(drop),
         host.raise().map(drop),
+        drive.check_save_counter(1),
         drop_point(&host, POINT),
-        host.drive().prepare().map(drop),
+        drive.prepare().map(drop),
     ];
-    NO_ATTRIBUTES.set(false);
+    FAILED_READ.set(None);
     for answer in answers {
         assert!(
-            matches!(&answer, Err(error) if is_the_refusal(error)),
+            matches!(&answer, Err(DriveError::Io(error))
+                if error.raw_os_error() == Some(Errno::EIO as i32)),
             "{answer:?}"
         );
     }
@@ -2044,7 +2077,7 @@ fn an_absent_btrfs_directory_is_a_failure_where_a_lane_requires_it() {
 }
 
 /// Each test of a real clone asks the guard of the module `cloning`. In a
-/// process that requires privilege and names no directory, all five fail
+/// process that requires privilege and names no directory, all six fail
 /// there.
 #[cfg(target_os = "linux")]
 #[test]

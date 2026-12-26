@@ -23,10 +23,12 @@
 //! them. A clone is made at [`POINT_TEMPORARY_NAME`] first. The file
 //! system of the root must be one that can clone a file: on another, a
 //! take and a put back fail, and no bytes are copied in their place. A put
-//! back is marked in extended attributes of the file, so the file system
-//! must keep user attributes: `prepare` and the raise fail on one that does
-//! not. While a put back is pending, the drive is not served and its
-//! counter is not raised: see [`FileDrive::pending_put_back`].
+//! back is marked in extended attributes of the file, so it needs a file
+//! system that keeps user attributes. While a put back is pending, the
+//! drive is not served, and its counter is neither raised nor checked: see
+//! [`FileDrive::pending_put_back`]. A pending put back has no abort, and
+//! whoever can write the drive's file can set its marks: see the limits of
+//! [`FileDrive::put_point_back`].
 //!
 //! The caller's duties, besides those of [`DriveBackend`]:
 //!

@@ -49,7 +49,8 @@
 //!   and synced, before the raise. While it is there the put back is not
 //!   finished, and [`DriveBackend::prepare`](crate::DriveBackend::prepare),
 //!   `pinned`, `check`, [`FileDrive::take_point`],
-//!   [`FileDrive::raise_save_counter`], a put back of another request and
+//!   [`FileDrive::raise_save_counter`],
+//!   [`FileDrive::check_save_counter`], a put back of another request and
 //!   a drop of its point refuse with [`DriveError::PutBackPending`].
 //!   Only the same request finishes it.
 //!   [`FileDrive::pending_put_back`] tells which it is.
@@ -59,9 +60,10 @@
 //!
 //! A mark is `<saved> <identity> <name>`. Whoever can write the file can
 //! set these attributes, so a mark of another form or length is refused
-//! with [`DriveError::BadPutBackMark`] and never read as done. The file
-//! system of the root must keep user attributes: on another, the calls
-//! that read a mark fail before they change anything.
+//! with [`DriveError::BadPutBackMark`] and never read as done. A file
+//! system that keeps no user attributes holds no mark: there a put back
+//! fails at its pending mark, with nothing changed, and every other call
+//! is as it is on a drive that has no mark.
 //!
 //! A build from before the marks does not read them: it serves the file
 //! and raises the counter while a put back is pending, and replaces the
@@ -317,6 +319,22 @@ impl FileDrive {
     ///
     /// `lock` is the drive's lock, held by the caller: see
     /// [`FileDrive::lock`].
+    ///
+    /// Limits, which no call here lifts:
+    ///
+    /// - A pending put back ends only when it is finished: there is no
+    ///   abort. When it cannot be, as with a full file system or a point
+    ///   that another hand removed, the drive is not served. While its
+    ///   point is there, the point cannot be dropped, so the drive cannot
+    ///   be retired. When the point is gone, the drive can be retired.
+    /// - Whoever can write the drive's file can set its marks. A pending
+    ///   mark with a wrong number or for a point that is not there is
+    ///   never finished. A bad done mark blocks every later put back, and a
+    ///   bad pending mark blocks `prepare`, the takes, the raises and the
+    ///   put backs.
+    /// - This process must keep the right to write the drive's file after
+    ///   it gives the hypervisor's user access to it. Without that right
+    ///   the pending mark is refused, and nothing is changed.
     ///
     /// Fails, with nothing changed and the pin kept:
     ///
@@ -656,8 +674,10 @@ fn parse_mark(text: &[u8]) -> Option<PutBack> {
     well_formed.then_some(put_back)
 }
 
-/// The mark in the attribute `attribute` of `file`. `None` only when the
-/// file has no such attribute: every failure to read it is an error.
+/// The mark in the attribute `attribute` of `file`. `None` when the file
+/// has no such attribute, and when its file system keeps no attributes,
+/// since nothing can have set one there. Every other failure to read it is
+/// an error.
 pub(super) fn read_mark(file: &File, attribute: &str) -> Result<Option<PutBack>, DriveError> {
     let mut text = [0; MARK_MAX_BYTES];
     match get_attribute(file, attribute, &mut text) {
@@ -671,8 +691,16 @@ pub(super) fn read_mark(file: &File, attribute: &str) -> Result<Option<PutBack>,
         Err(error) if error.raw_os_error() == Some(Errno::ERANGE as i32) => {
             Err(DriveError::BadPutBackMark)
         }
+        Err(error) if keeps_no_attributes(&error) => Ok(None),
         Err(error) => Err(DriveError::Io(error)),
     }
+}
+
+/// Whether `error` says that the file system keeps no such attributes. The
+/// two numbers are one on Linux and two on macOS.
+fn keeps_no_attributes(error: &io::Error) -> bool {
+    let code = error.raw_os_error();
+    code == Some(Errno::EOPNOTSUPP as i32) || code == Some(Errno::ENOTSUP as i32)
 }
 
 /// Fails with [`DriveError::PutBackPending`] when `file`, a drive's file,
@@ -703,6 +731,9 @@ fn get_attribute(file: &File, attribute: &str, value: &mut [u8]) -> io::Result<O
     {
         if NO_ATTRIBUTES.get() {
             return Err(io::Error::from_raw_os_error(Errno::EOPNOTSUPP as i32));
+        }
+        if let Some(errno) = FAILED_READ.get() {
+            return Err(io::Error::from_raw_os_error(errno as i32));
         }
     }
     os_get_attribute(file, attribute, value)
@@ -884,6 +915,10 @@ thread_local! {
     /// fails, as on a file system that keeps none.
     pub(super) static NO_ATTRIBUTES: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
+    /// Set by a test: what each read of an attribute on this thread fails
+    /// with.
+    pub(super) static FAILED_READ: std::cell::Cell<Option<Errno>> =
+        const { std::cell::Cell::new(None) };
     /// Set by a test: the attribute that cannot be set on this thread.
     pub(super) static REFUSED_ATTRIBUTE: std::cell::Cell<Option<&'static str>> =
         const { std::cell::Cell::new(None) };
