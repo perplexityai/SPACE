@@ -1475,3 +1475,79 @@ async fn a_delete_ends_from_every_state_of_a_record() {
         }
     }
 }
+
+/// Volumes 1 and 2 are of an earlier boot, so the start lists both, and it
+/// removes 1 first. A step of that removal puts `put` in the place of the
+/// record of 2, which the start has not looked at yet: `Some(None)` is bytes
+/// that cannot be read, `None` is no record. The tree of 2 stays as it was.
+async fn record_changes_before_its_removal_looks(put: Option<Option<(Phase, bool)>>) {
+    let rig = Rig::new();
+    let first = stale(&rig, 1);
+    let mut spec = rig.spec(2);
+    stored(&rig, &mut spec);
+    let directory = rig.config.directory_of(spec.id);
+    let file = directory.join(RECORD_FILE);
+    let bytes = put.map(|record| match record {
+        Some((phase, at_rest)) => {
+            record_of(&rig, &spec, BOOT, phase);
+            edit(&rig, &spec, |record| record.at_rest = at_rest);
+            let bytes = std::fs::read(&file).unwrap();
+            std::fs::remove_file(&file).unwrap();
+            bytes
+        }
+        None => b"not a record".to_vec(),
+    });
+    record_of(&rig, &spec, EARLIER, Phase::Serving);
+    let files = || {
+        let mut files = under(directory.clone());
+        files.retain(|(path, _)| !path.ends_with(RECORD_FILE));
+        files
+    };
+    let before = files();
+    let (supervisor, _) = rig.opened().await;
+    let changed = Arc::new(AtomicUsize::new(0));
+    let (count, at, put) = (Arc::clone(&changed), file.clone(), bytes.clone());
+    before_removal(&supervisor, move || {
+        if count.fetch_add(1, SeqCst) == 0 {
+            match &put {
+                Some(bytes) => std::fs::write(&at, bytes)?,
+                None => std::fs::remove_file(&at)?,
+            }
+        }
+        Ok(())
+    });
+
+    let done = started(&supervisor).await;
+
+    assert!(changed.load(SeqCst) > 0, "the record was not changed");
+    assert!(directory.exists(), "the start removed the tree of volume 2");
+    assert_eq!(files(), before);
+    assert_eq!(std::fs::read(&file).ok(), bytes);
+    let kept = [(spec.id, KeptReason::RecordChanged)];
+    assert_eq!(done, report(&[first.id], &kept, 0));
+}
+
+#[tokio::test]
+async fn a_tree_whose_record_serves_on_this_boot_when_its_removal_looks_is_kept() {
+    record_changes_before_its_removal_looks(Some(Some((Phase::Serving, false)))).await;
+}
+
+#[tokio::test]
+async fn a_tree_whose_record_starts_on_this_boot_when_its_removal_looks_is_kept() {
+    record_changes_before_its_removal_looks(Some(Some((Phase::Starting, false)))).await;
+}
+
+#[tokio::test]
+async fn a_tree_whose_record_is_at_rest_on_this_boot_when_its_removal_looks_is_kept() {
+    record_changes_before_its_removal_looks(Some(Some((Phase::Stopping, true)))).await;
+}
+
+#[tokio::test]
+async fn a_tree_whose_record_cannot_be_read_when_its_removal_looks_is_kept() {
+    record_changes_before_its_removal_looks(Some(None)).await;
+}
+
+#[tokio::test]
+async fn a_tree_with_no_record_when_its_removal_looks_is_kept() {
+    record_changes_before_its_removal_looks(None).await;
+}
