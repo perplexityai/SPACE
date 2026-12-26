@@ -578,8 +578,8 @@ async fn the_down_and_the_up_change_only_what_the_migrations_add() -> TestResult
     for part in 0..3 {
         assert_eq!(added(&without[part], &with[part]), Vec::<String>::new());
     }
-    // 4 tables, 4 primary keys, 14 indexes on them and 2 on volumes.
-    assert_eq!(added(&with[0], &without[0]).len(), 24);
+    // 4 tables, 4 primary keys, 15 indexes on them and 2 on volumes.
+    assert_eq!(added(&with[0], &without[0]).len(), 25);
     // 7 columns of volumes and 13, 7, 12 and 9 of the new tables.
     assert_eq!(added(&with[1], &without[1]).len(), 48);
     assert_eq!(volume_count(&db.pool).await?, 1);
