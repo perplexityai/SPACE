@@ -19,6 +19,7 @@ use std::fs;
 use std::mem::size_of;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tempfile::TempDir;
 use uuid::Uuid;
@@ -672,6 +673,184 @@ async fn open_refuses_a_data_file_that_ends_in_the_trailer_of_a_sealed_file() {
     file.write_all_at(trailer.as_bytes(), 512).unwrap();
     file.set_len(BLOCK + 512).unwrap();
     upper.open(vec![]).await.unwrap();
+}
+
+/// A data file that fails its read number `fail_at`, counted from 0.
+struct FailsOneRead {
+    inner: Arc<LocalFile>,
+    reads: AtomicUsize,
+    fail_at: usize,
+}
+
+#[async_trait]
+impl VirtualFile for FailsOneRead {
+    async fn read_at(&self, offset: u64, len: usize) -> Result<Bytes> {
+        if self.reads.fetch_add(1, Ordering::SeqCst) == self.fail_at {
+            bail!("the read failed");
+        }
+        self.inner.read_at(offset, len).await
+    }
+
+    async fn write_at(&self, offset: u64, data: &[u8]) -> Result<usize> {
+        self.inner.write_at(offset, data).await
+    }
+
+    async fn size(&self) -> Result<u64> {
+        self.inner.size().await
+    }
+}
+
+#[tokio::test]
+async fn an_open_that_fails_to_read_the_data_file_leaves_a_torn_index_file_as_it_is() {
+    for fail_at in 0.. {
+        let upper = Upper::created(RwLayout::LogStructured, MIB).await;
+        let index = fs::OpenOptions::new()
+            .write(true)
+            .open(upper.index_path())
+            .unwrap();
+        index.write_all_at(&[0xa5; 9], BLOCK).unwrap();
+        let before = fs::read(upper.index_path()).unwrap();
+        let data = Arc::new(FailsOneRead {
+            inner: upper.data.clone(),
+            reads: AtomicUsize::new(0),
+            fail_at,
+        });
+        let opened = LSMTFile::open(data, Some(upper.index.clone()), None, vec![]).await;
+        if opened.is_ok() {
+            // The header, and the header again for the digest of an empty upper.
+            assert_eq!(fail_at, 2);
+            break;
+        }
+        assert!(
+            fs::read(upper.index_path()).unwrap() == before,
+            "read {fail_at}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn open_refuses_a_data_file_that_is_smaller_than_its_header() {
+    let upper = Upper::created(RwLayout::LogStructured, MIB).await;
+    for len in [512, BLOCK - 1] {
+        upper.set_data_len(len);
+        assert_message(
+            &refused(upper.open(vec![]).await),
+            &format!("data file is smaller than its header: {len} bytes"),
+        );
+    }
+    upper.set_data_len(BLOCK);
+    upper.open(vec![]).await.unwrap();
+}
+
+/// The block of a sealed trailer with the header of `upper`, and so with its uuid.
+fn own_trailer(upper: &Upper) -> HeaderTrailer {
+    let (mut trailer, _) = block_at(&upper.data_path(), 0);
+    trailer.set_trailer();
+    trailer.set_sealed();
+    trailer
+}
+
+#[tokio::test]
+async fn open_takes_a_last_block_with_a_record_after_its_first_sector_for_data() {
+    let upper = Upper::created(RwLayout::LogStructured, MIB).await;
+    // Seven sectors of the last block have a record. The first, which reads as the
+    // trailer of this file, has none.
+    upper.write_records(&[SegmentMapping::new(0, 7, 9, false, 0)]);
+    upper.set_data_len(2 * BLOCK);
+    let data = fs::OpenOptions::new()
+        .write(true)
+        .open(upper.data_path())
+        .unwrap();
+    data.write_all_at(own_trailer(&upper).as_bytes(), BLOCK)
+        .unwrap();
+    data.write_all_at(&[0x5a; 7 * 512], BLOCK + 512).unwrap();
+
+    let file = upper.open(vec![]).await.unwrap();
+    assert_eq!(
+        file.read_at(0, 7 * 512).await.unwrap(),
+        &[0x5a; 7 * 512][..]
+    );
+}
+
+#[tokio::test]
+async fn open_takes_a_trailer_with_another_uuid_for_data() {
+    let upper = Upper::created(RwLayout::LogStructured, MIB).await;
+    let file = upper.open(vec![]).await.unwrap();
+    file.write_at(0, &[0x5a; 4096]).await.unwrap();
+    drop(file);
+    let data = fs::OpenOptions::new()
+        .write(true)
+        .open(upper.data_path())
+        .unwrap();
+    let end = data.metadata().unwrap().len();
+    data.set_len(end + BLOCK).unwrap();
+
+    // No record names the block, as after a write whose record was lost.
+    let mut trailer = own_trailer(&upper);
+    trailer.uuid.copy_from_slice(&uuid_field(PARENT_UUID));
+    data.write_all_at(trailer.as_bytes(), end).unwrap();
+    let file = upper.open(vec![]).await.unwrap();
+    assert_eq!(file.read_at(0, 4096).await.unwrap(), &[0x5a; 4096][..]);
+    drop(file);
+
+    data.write_all_at(own_trailer(&upper).as_bytes(), end)
+        .unwrap();
+    assert_message(
+        &refused(upper.open(vec![]).await),
+        "Cannot open a Sealed LSMT file in RW mode.",
+    );
+}
+
+/// A data file of two blocks whose read of the second fails, or gives `short` bytes.
+struct BadLastBlock {
+    inner: Arc<LocalFile>,
+    short: Option<usize>,
+}
+
+#[async_trait]
+impl VirtualFile for BadLastBlock {
+    async fn read_at(&self, offset: u64, len: usize) -> Result<Bytes> {
+        match self.short {
+            _ if offset != BLOCK => self.inner.read_at(offset, len).await,
+            Some(short) => self.inner.read_at(offset, short).await,
+            None => bail!("the read failed"),
+        }
+    }
+
+    async fn write_at(&self, offset: u64, data: &[u8]) -> Result<usize> {
+        self.inner.write_at(offset, data).await
+    }
+
+    async fn size(&self) -> Result<u64> {
+        self.inner.size().await
+    }
+}
+
+#[tokio::test]
+async fn open_refuses_a_data_file_whose_last_block_is_not_read_whole() {
+    let upper = Upper::created(RwLayout::LogStructured, MIB).await;
+    upper.set_data_len(2 * BLOCK);
+    fs::OpenOptions::new()
+        .write(true)
+        .open(upper.data_path())
+        .unwrap()
+        .write_all_at(own_trailer(&upper).as_bytes(), BLOCK)
+        .unwrap();
+
+    for (short, message) in [
+        (None, "the read failed"),
+        (
+            Some(100),
+            "failed to read the last block of the data file: 100 of 4096 bytes",
+        ),
+    ] {
+        let data = Arc::new(BadLastBlock {
+            inner: upper.data.clone(),
+            short,
+        });
+        let opened = LSMTFile::open(data, Some(upper.index.clone()), None, vec![]).await;
+        assert_message(&refused(opened), message);
+    }
 }
 
 #[tokio::test]
