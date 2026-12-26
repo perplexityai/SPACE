@@ -2,7 +2,6 @@
 //! service that acts on them.
 
 use std::env::VarError;
-use std::fmt;
 
 use crate::Environment;
 
@@ -23,36 +22,25 @@ pub struct VolumeSettings {
 }
 
 /// Why a process must not start with the volume settings it was given.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum VolumeSettingsError {
+    #[error("{0} is not valid Unicode")]
     NotUnicode(&'static str),
+    #[error(
+        "volumes are on, so {SNAPSHOT_BUCKET} must be set: without it \
+         {BUCKET} cannot be told apart from the snapshots bucket"
+    )]
     NoSnapshotBucket,
+    #[error(
+        "{BUCKET} and {SNAPSHOT_BUCKET} both name {0}: volumes need \
+         a bucket of their own"
+    )]
     SharedBucket(String),
     /// Volumes are on and this setting, which the service cannot do
     /// without, is unset or blank.
+    #[error("volumes are on, so {0} must be set")]
     Missing(&'static str),
 }
-
-impl fmt::Display for VolumeSettingsError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::NotUnicode(name) => write!(formatter, "{name} is not valid Unicode"),
-            Self::NoSnapshotBucket => write!(
-                formatter,
-                "volumes are on, so {SNAPSHOT_BUCKET} must be set: without it \
-                 {BUCKET} cannot be told apart from the snapshots bucket"
-            ),
-            Self::SharedBucket(bucket) => write!(
-                formatter,
-                "{BUCKET} and {SNAPSHOT_BUCKET} both name {bucket}: volumes need \
-                 a bucket of their own"
-            ),
-            Self::Missing(name) => write!(formatter, "volumes are on, so {name} must be set"),
-        }
-    }
-}
-
-impl std::error::Error for VolumeSettingsError {}
 
 /// `None` when volumes are off, which is when none of the four settings is set.
 ///

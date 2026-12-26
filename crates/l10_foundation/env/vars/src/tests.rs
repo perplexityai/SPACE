@@ -215,3 +215,29 @@ fn unset_empty_and_garbage_fall_back_to_the_default() {
         assert!(env_flag(raw, true), "{raw:?} must keep default true");
     }
 }
+
+#[test]
+fn the_volume_settings_errors_read_as_they_did() {
+    use crate::volume::VolumeSettingsError::{Missing, NoSnapshotBucket, NotUnicode, SharedBucket};
+
+    for (error, text) in [
+        (
+            NotUnicode("SPACE_VOLUME_BUCKET"),
+            "SPACE_VOLUME_BUCKET is not valid Unicode",
+        ),
+        (
+            NoSnapshotBucket,
+            "volumes are on, so SPACE_SNAPSHOT_BUCKET must be set: without it SPACE_VOLUME_BUCKET cannot be told apart from the snapshots bucket",
+        ),
+        (
+            SharedBucket("shared".to_owned()),
+            "SPACE_VOLUME_BUCKET and SPACE_SNAPSHOT_BUCKET both name shared: volumes need a bucket of their own",
+        ),
+        (
+            Missing("SPACE_VOLUME_REGION"),
+            "volumes are on, so SPACE_VOLUME_REGION must be set",
+        ),
+    ] {
+        assert_eq!(error.to_string(), text);
+    }
+}

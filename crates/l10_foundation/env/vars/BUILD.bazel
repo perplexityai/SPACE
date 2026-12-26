@@ -11,6 +11,7 @@ space_rust_library(
     crate_root = "src/lib.rs",
     edition = "2024",
     visibility = ["//visibility:public"],
+    deps = ["@crates//:thiserror-2.0.20"],
 )
 
 space_rust_test(
@@ -25,4 +26,5 @@ space_rust_test(
     crate_root = "src/lib.rs",
     edition = "2024",
     visibility = ["//visibility:public"],
+    deps = ["@crates//:thiserror-2.0.20"],
 )

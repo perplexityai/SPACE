@@ -6899,6 +6899,9 @@ dependencies = [
 [[package]]
 name = "pplx-space-env-vars"
 version = "0.8.3"
+dependencies = [
+ "thiserror 2.0.20",
+]
 
 [[package]]
 name = "pplx-space-events"
