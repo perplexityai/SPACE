@@ -1,8 +1,6 @@
 //! Tests of the sync of a volume's device and of its state, against the
 //! stand-in and the test fills. Every value is made up.
 
-use std::fs::Permissions;
-use std::os::unix::fs::PermissionsExt as _;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::SeqCst;
 use std::time::Duration;
@@ -130,9 +128,7 @@ async fn after_a_failed_sync_every_later_call_is_failed_with_no_sync_also_after_
 async fn a_failed_flush_that_cannot_be_written_is_an_error_until_it_is_written() {
     let rig = Rig::new();
     let (supervisor, spec) = served(&rig).await;
-    let directory = rig.config.directory_of(spec.id);
-    let mode = |mode| std::fs::set_permissions(&directory, Permissions::from_mode(mode));
-    mode(0o500).unwrap();
+    lock(&supervisor.inner.unwritable).insert(spec.id);
     rig.sync.syncs.fail.store(true, SeqCst);
     let synced = supervisor.sync_device(spec.id, SECOND).await;
     assert!(matches!(synced, Err(Error::Record { .. })), "{synced:?}");
@@ -143,7 +139,7 @@ async fn a_failed_flush_that_cannot_be_written_is_an_error_until_it_is_written()
     assert!(matches!(again, Err(Error::Record { .. })), "{again:?}");
     let served = supervisor.serve(spec.clone()).await;
     assert!(matches!(served, Err(Error::Record { .. })), "{served:?}");
-    mode(0o700).unwrap();
+    lock(&supervisor.inner.unwritable).remove(&spec.id);
     rig.calls();
     let again = supervisor.sync_device(spec.id, SECOND).await;
     assert_eq!(again.unwrap(), FAILED);
@@ -283,16 +279,15 @@ async fn no_done_is_answered_after_a_failed_flush_was_taken() {
 /// Answers what makes the record writable again.
 async fn unwritten_failure(rig: &Rig) -> (Supervisor, VolumeSpec, impl Fn()) {
     let (supervisor, spec) = served(rig).await;
-    let directory = rig.config.directory_of(spec.id);
-    let mode = move |mode| {
-        std::fs::set_permissions(&directory, Permissions::from_mode(mode)).unwrap();
-    };
-    mode(0o500);
+    let (same, volume) = (supervisor.clone(), spec.id);
+    lock(&supervisor.inner.unwritable).insert(volume);
     rig.sync.syncs.fail.store(true, SeqCst);
     supervisor.sync_device(spec.id, SECOND).await.unwrap_err();
     assert_eq!(phase_of(rig, spec.id), Some(Phase::Serving));
     rig.calls();
-    (supervisor, spec, move || mode(0o700))
+    (supervisor, spec, move || {
+        lock(&same.inner.unwritable).remove(&volume);
+    })
 }
 
 #[tokio::test]
@@ -800,21 +795,16 @@ async fn a_close_names_each_volume_whose_failure_it_could_not_record_and_so_does
     let (supervisor, one) = served(&rig).await;
     let two = rig.spec(2);
     supervisor.serve(two.clone()).await.unwrap();
-    let mode = |volume, mode| {
-        let directory = rig.config.directory_of(volume);
-        std::fs::set_permissions(directory, Permissions::from_mode(mode)).unwrap();
-    };
     rig.sync.syncs.fail.store(true, SeqCst);
     for volume in [one.id, two.id] {
-        mode(volume, 0o500);
+        lock(&supervisor.inner.unwritable).insert(volume);
         supervisor.sync_device(volume, SECOND).await.unwrap_err();
     }
     let capture = capture_counters_guard();
     let closed = timeout(10 * SECOND, supervisor.close()).await.unwrap();
     assert_eq!(closed, unrecorded(&[one.id, two.id]));
     assert_eq!(counted(capture), 2);
-    mode(one.id, 0o700);
-    mode(two.id, 0o700);
+    lock(&supervisor.inner.unwritable).clear();
     let again = supervisor.close().await;
     assert_eq!(again, unrecorded(&[one.id, two.id]));
     assert_eq!(phase_of(&rig, one.id), Some(Phase::Serving));

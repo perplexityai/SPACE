@@ -264,6 +264,10 @@ pub(crate) struct Inner {
     /// one whose directory sync failed.
     #[cfg(test)]
     fail_next_change: AtomicBool,
+    /// Set by a test: each change of the record of a volume in here fails
+    /// before its work.
+    #[cfg(test)]
+    pub(crate) unwritable: Mutex<HashSet<Uuid>>,
     /// Set by a test: the read of a record that brings this count to zero
     /// fails. Zero fails no read.
     #[cfg(test)]
@@ -651,6 +655,12 @@ impl Inner {
             let hook = self.at_change.lock();
             hook.unwrap_or_else(PoisonError::into_inner).clone()
         };
+        #[cfg(test)]
+        let unwritable = {
+            let volumes = self.unwritable.lock();
+            let volumes = volumes.unwrap_or_else(PoisonError::into_inner);
+            volumes.contains(&volume)
+        };
         let done = blocking(move || {
             #[cfg(test)]
             if let Some(hook) = at_change {
@@ -678,6 +688,11 @@ impl Inner {
                     Ok(())
                 });
                 synced.map_err(|source| Error::Directory { volume, source })?;
+            }
+            #[cfg(test)]
+            if unwritable {
+                let source = RecordError::Io(io::Error::other("a test failed this write"));
+                return Err(record_error(volume, source));
             }
             let changed = RecordDir::open(&directory).and_then(|dir| work(&dir));
             changed.map_err(|source| record_error(volume, source))
@@ -1013,6 +1028,8 @@ impl Supervisor {
             at_change: Mutex::default(),
             #[cfg(test)]
             fail_next_change: AtomicBool::default(),
+            #[cfg(test)]
+            unwritable: Mutex::default(),
             #[cfg(test)]
             reads_to_a_failure: AtomicUsize::default(),
             started: OnceCell::new(),

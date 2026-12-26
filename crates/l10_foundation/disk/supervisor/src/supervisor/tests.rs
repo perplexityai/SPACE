@@ -2,7 +2,6 @@
 //! value is made up.
 
 use std::collections::VecDeque;
-use std::fs::Permissions;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -1591,11 +1590,9 @@ async fn a_forget_that_writes_a_failed_flush_keeps_the_record_until_the_next_one
     let rig = Rig::new();
     let (supervisor, spec) = serving(&rig).await;
     supervisor.stop(spec.id, StopMode::Forced).await.unwrap();
-    let directory = rig.config.directory_of(spec.id);
-    let mode = |mode| std::fs::set_permissions(&directory, Permissions::from_mode(mode));
-    mode(0o500).unwrap();
+    lock(&supervisor.inner.unwritable).insert(spec.id);
     supervisor.fail_flush(spec.id).await.unwrap_err();
-    mode(0o700).unwrap();
+    lock(&supervisor.inner.unwritable).remove(&spec.id);
     rig.calls();
     let forgotten = supervisor.forget(spec.id, VolumeKept).await;
     assert!(found_a_flush(&forgotten), "{forgotten:?}");
