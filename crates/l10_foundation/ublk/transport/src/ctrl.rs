@@ -324,11 +324,12 @@ impl<P: CtrlPort> UVMUblkCtrl<P> {
     /// keeps the device info that it had and nothing that the kernel wrote.
     /// It keeps the device id too if an earlier `add_dev` of the handle
     /// succeeded and no `del_dev` since then may have deleted that device;
-    /// else it is left with no device id. A command that is not sent leaves
-    /// the handle unchanged. So does a call that is dropped while the command
-    /// is in flight, or whose completion does not come back: when the kernel
-    /// chose the device id, the kernel then has a device that this handle does
-    /// not know.
+    /// else it is left with no device id. A command that is not sent, or gives
+    /// no result because the call is dropped or the completion does not come
+    /// back, leaves no device id either, unless the handle added or started
+    /// the device of that id and no `del_dev` since then may have deleted it.
+    /// A device that the kernel made then is one that this handle does not
+    /// know.
     pub async fn add_dev(&mut self) -> Result<(), CtrlError> {
         // The ADD_DEV command needs: dev_info.dev_id == ublksrv_ctrl_cmd.dev_id.
         // The builder defaults to u32::MAX, which asks the kernel to assign an ID.
@@ -338,14 +339,16 @@ impl<P: CtrlPort> UVMUblkCtrl<P> {
             queue_id: u16::MAX,
             ..Default::default()
         };
-        let (res, dev_info) = Self::send(
-            &self.port,
-            ublk_sys::UBLK_U_CMD_ADD_DEV,
-            cmd,
-            Box::new(self.dev_info),
-        )
-        .await
-        .map_err(|error| CtrlOp::AddDev.failed(error))?;
+        let payload = Box::new(self.dev_info);
+        // An id that only the caller gave can be another owner's device. It
+        // goes before the send, so that no way out of this call keeps it.
+        if !(self.added || self.started) || *lock(&self.deleting) {
+            self.dev_info.dev_id = u32::MAX;
+            self.started = false;
+        }
+        let (res, dev_info) = Self::send(&self.port, ublk_sys::UBLK_U_CMD_ADD_DEV, cmd, payload)
+            .await
+            .map_err(|error| CtrlOp::AddDev.failed(error))?;
         if res != 0 {
             // The kernel can write the device info and then fail the command.
             // This call made no device. The id of a device that the handle
@@ -368,9 +371,9 @@ impl<P: CtrlPort> UVMUblkCtrl<P> {
     /// After a delete that succeeded the handle holds no device id: the number
     /// can be another device's from then on. The rest of `dev_info` stays.
     ///
-    /// After a delete that failed with [`CtrlError::Lost`], do not call
-    /// `stop_dev` or `del_dev` again on this handle: the number may by then
-    /// belong to another device. The handle does not refuse the call.
+    /// After a delete that failed with [`CtrlError::Lost`] or was dropped, do
+    /// not call `stop_dev` or `del_dev` again on this handle: the number may
+    /// by then belong to another device. The handle does not refuse the call.
     #[tracing::instrument(skip_all, fields(dev_id=self.dev_info.dev_id), err(Debug))]
     pub async fn del_dev(&mut self) -> Result<(), CtrlError> {
         let cmd = ublk_sys::ublksrv_ctrl_cmd {
