@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use pplx_space_disk_merge::{
     BuildOutcome, BuildRequest, ClearRequest, Config, Helper, HelperGate, JOB_FILE, LayerIds,
-    ListLayer, RegisterOutcome, Registry, RegistryOutcome, RegistryRequest, UploadOutcome,
+    ListLayer, Offer, RegisterOutcome, Registry, RegistryOutcome, RegistryRequest, UploadOutcome,
     UploadRequest, Uploader, merged_file_name,
 };
 use tempfile::TempDir;
@@ -398,6 +398,25 @@ impl World {
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
         panic!("{call:?} was not called {count} times");
+    }
+
+    /// A seal that was given back lands after all, and no one tells the driver.
+    pub(crate) fn land(&self, volume: Uuid, offer: &Offer) {
+        let mut lists = self.lists();
+        let list = &mut lists.get_mut(&volume).unwrap().list;
+        let first = list.iter().position(|l| l.id == offer.run[0]).unwrap();
+        let merged = ListLayer {
+            id: offer.merged,
+            size: offer.size,
+            holds_point: false,
+            mappings: 0,
+            digest: Some(offer.digest.clone()),
+            file: Some(offer.file.clone()),
+            key: Some(offer.key.clone()),
+        };
+        list.splice(first..first + offer.run.len(), [merged]);
+        drop(lists);
+        self.changed();
     }
 
     /// A seal that takes the offer, if there is one: the record first, then

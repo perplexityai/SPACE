@@ -631,6 +631,11 @@ where
             Ok(Decision::HeldBack) => (Blocked::HeldBack, None),
             Ok(Decision::Ready) => (Blocked::Offer, None),
             Ok(Decision::Moved) => (Blocked::No, None),
+            // An offer given back had landed, as a take-up can find.
+            Ok(Decision::Adopted(_)) => {
+                volume.alarm.merged();
+                (Blocked::No, Some(Duration::ZERO))
+            }
             Ok(Decision::GateFull) => (Blocked::Gate, Some(FIRST_WAIT)),
             // An act that was stopped has not let go yet.
             Ok(Decision::InFlight) => (Blocked::No, Some(FIRST_WAIT)),

@@ -404,6 +404,28 @@ async fn an_adopted_merge_ends_the_alarm() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn an_offer_given_back_that_lands_is_followed_by_the_next_merge() {
+    let world = World::new();
+    let one = volume(1);
+    world.serve(one, 70);
+    let process = world.start();
+    world.until(one, Call::Upload, 1).await;
+    pass(MINUTE).await;
+    let offer = process.driver.ready_merge(one, 0).unwrap().unwrap();
+    process.not_taken(one, 0, offer.merged).unwrap();
+    // Enough layers for a next merge once this one has landed.
+    world.seal(one, 100);
+    pass(MINUTE).await;
+    let built = world.times(one, Call::Build).len();
+    world.land(one, &offer);
+    pass(MINUTE).await;
+    assert!(world.times(one, Call::Build).len() > built);
+    let merged = pplx_space_disk_merge::merged_file_name(offer.merged);
+    assert!(world.files(one).contains_key(&merged));
+    process.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_drop_that_the_caller_asked_for_is_not_counted() {
     let world = World::new();
     let one = volume(1);
