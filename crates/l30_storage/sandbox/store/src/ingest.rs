@@ -780,9 +780,11 @@ pub async fn record_published_idle_deadlines(
 /// a concurrent writer holds is re-checked against its latest committed
 /// version once that writer ends. It has no substrate predicate. Unlike
 /// [`converge_published_restoring_to_started`], which exempts every row marked
-/// for the node-drain redrive (`evacuation_restore_target`), it exempts only a
-/// `restoring` row marked for a stopped re-placement, the drain's restore in
-/// flight; the statement's comment says why.
+/// for the node-drain redrive (`evacuation_restore_target`), it exempts only
+/// two kinds of `restoring` row, each a disk restore in flight: one marked for
+/// a stopped re-placement, and a fork's create
+/// (`preserve_local_artifact_on_restore_failure`) whose restore lease is live.
+/// The statement's comment says why.
 pub async fn converge_published_stopped(
     executor: impl GuardedWriteHandle,
     node_id: NodeId,
@@ -803,7 +805,13 @@ pub async fn converge_published_stopped(
             )
             AND NOT (
                 LOWER(TRIM(s.lifecycle)) = 'restoring'
-                AND s.evacuation_restore_target IS NOT DISTINCT FROM 'stopped'
+                AND (
+                    s.evacuation_restore_target IS NOT DISTINCT FROM 'stopped'
+                    OR (
+                        s.preserve_local_artifact_on_restore_failure
+                        AND COALESCE(s.restore_lease_expires_at > NOW(), FALSE)
+                    )
+                )
             )
           ORDER BY s.id
             FOR NO KEY UPDATE OF s"
@@ -848,9 +856,21 @@ pub async fn converge_published_stopped(
            -- materialization pod. A row marked `started` or `paused` still
            -- converges: a node reporting `stopped` for it means the restore
            -- ended in a stopped VM, which the drain's re-drive can't recover.
+           --
+           -- A fork's create restores a disk the same way: its node reports
+           -- `stopped` between staging the disk and booting the guest. While
+           -- the create's restore lease is live, its finalize owns the row.
+           -- Once the lease ends, a node that still reports `stopped`
+           -- converges the row.
            AND NOT (
                LOWER(TRIM(s.lifecycle)) = 'restoring'
-               AND s.evacuation_restore_target IS NOT DISTINCT FROM 'stopped'
+               AND (
+                   s.evacuation_restore_target IS NOT DISTINCT FROM 'stopped'
+                   OR (
+                       s.preserve_local_artifact_on_restore_failure
+                       AND COALESCE(s.restore_lease_expires_at > NOW(), FALSE)
+                   )
+               )
            )
            AND (
                SELECT 1
