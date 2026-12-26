@@ -78,7 +78,7 @@ request id and a message. This crate repeats the status, a listed error code
 and the request id, and not the message:
 
 ```text
-S3 get_object failed: status 403, code AccessDenied, request id 0A1B2C3D4E5F6071
+object-store access denied: status 403, code AccessDenied, request id 0A1B2C3D4E5F6071
 ```
 
 - The HTTP status, the error code and the `x-amz-request-id` of the answer are

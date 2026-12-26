@@ -139,7 +139,7 @@ pub(crate) fn error_texts(error: &(dyn Error + 'static)) -> Vec<String> {
 
 /// The log lines of this crate, each as its level and its fields.
 #[derive(Clone, Default)]
-struct Log(Arc<Mutex<Vec<String>>>);
+pub(crate) struct Log(Arc<Mutex<Vec<String>>>);
 
 /// One line: the fields as they are, without escapes.
 struct Line(String);
@@ -159,7 +159,7 @@ impl Log {
         self.0.lock().unwrap().push(line.0);
     }
 
-    fn lines(&self) -> Vec<String> {
+    pub(crate) fn lines(&self) -> Vec<String> {
         self.0.lock().unwrap().clone()
     }
 }
@@ -213,8 +213,12 @@ fn keep_log_lines_on() {
 /// Runs `call` on this thread and returns what it gave with the log lines of
 /// the crate from it.
 pub(crate) async fn logged<T>(call: impl Future<Output = T>) -> (T, Vec<String>) {
+    logged_to(Log::default(), call).await
+}
+
+/// [`logged`] into a log that `call` can also read.
+pub(crate) async fn logged_to<T>(log: Log, call: impl Future<Output = T>) -> (T, Vec<String>) {
     keep_log_lines_on();
-    let log = Log::default();
     let guard = tracing::subscriber::set_default(log.clone());
     let result = call.await;
     drop(guard);

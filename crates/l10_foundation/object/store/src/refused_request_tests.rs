@@ -21,8 +21,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::attempts::AttemptObserver;
 use crate::refused_read_tests::{
-    Answer, KEY_ID, MESSAGE_MARK, Outcome, REQUEST_ID, Refusal, TOKEN, creds, error_document,
-    logged, refusals, repeated, xml_named,
+    Answer, KEY_ID, Log, MESSAGE_MARK, Outcome, REQUEST_ID, Refusal, TOKEN, creds, error_document,
+    logged, logged_to, refusals, repeated, xml_named,
 };
 use crate::test_support::{every_class, serve, target};
 use crate::timeouts::S3Timeouts;
@@ -830,14 +830,15 @@ async fn a_refused_abort_is_logged_and_repeats_no_text_of_the_answer(
     let at = target(&endpoint);
 
     let capture = capture_counters_guard();
-    let (result, lines) = logged(async {
+    let log = Log::default();
+    let (result, lines) = logged_to(log.clone(), async {
         let result = match call {
             Call::PutFileOfParts => store.put_file(&creds, at, &files.large).await.map(|_| ()),
             Call::PutStreamOfParts => put_stream(&store, at, STREAM_PART + 19).await,
             _ => copy(&store, &endpoint, MULTIPART_PART_SIZE_MIN as u64 + 1).await,
         };
         // Not every call waits for its abort. Keep the log open until the
-        // abort has reached the stand-in and its answer has been read.
+        // abort has reached the stand-in and its refusal has been logged.
         tokio::time::timeout(Duration::from_secs(10), async {
             while !stand_in
                 .asked()
@@ -849,7 +850,17 @@ async fn a_refused_abort_is_logged_and_repeats_no_text_of_the_answer(
         })
         .await
         .expect("the upload is aborted");
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !log
+                .lines()
+                .iter()
+                .any(|line| line.contains("failed to abort multipart upload"))
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the refused abort is logged");
         result
     })
     .await;
