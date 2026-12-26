@@ -320,6 +320,12 @@ async fn a_seal_cut_off_at_any_of_its_writes_is_undone() {
             w.data.fail_from_here(failures);
             let sealed = w.file.close_seal().await;
             drop(w.file);
+            // A seal that fails on its own would fail again at every turn of this loop.
+            assert!(
+                sealed.is_ok() || w.data.has_failed(),
+                "{about}: the seal failed and no call did: {:?}",
+                sealed.err()
+            );
 
             undo(&w.upper, w.data_len, w.index_len).await.unwrap();
             assert_eq!(w.upper.data.size().await.unwrap(), w.data_len, "{about}");
