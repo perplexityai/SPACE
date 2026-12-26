@@ -2398,7 +2398,9 @@ async fn a_sync_that_waits_behind_another_starts_no_flush_after_a_close() {
     }
     supervisor.close().await.unwrap();
     rig.sync.syncs.release.notify_one();
-    assert_eq!(running.await.unwrap().unwrap(), Synced::Done);
+    // The close wrote that writes are in doubt, so this one is not done.
+    let ran = running.await.unwrap();
+    assert!(matches!(ran, Err(Error::Closed)), "{ran:?}");
     // A flush that began now would take this and answer.
     rig.sync.syncs.release.notify_one();
     let waited = timeout(10 * SECOND, waiting).await;
