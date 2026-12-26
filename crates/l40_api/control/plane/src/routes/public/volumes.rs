@@ -432,8 +432,9 @@ pub(super) async fn delete_volume(
         Ok(()) => Ok(StatusCode::NO_CONTENT),
         // The volume went away after the read: another delete won, it got
         // another user, or the store found it expired: it was old enough
-        // when the store's delete began, or a concurrent change of
-        // `created_at` made it old enough.
+        // when the store's delete began, a concurrent change of
+        // `created_at` made it old enough, or a release that committed
+        // while the delete waited freed a volume past its lifetime.
         Err(DeleteVolumeError::NotFound) => Err(volume_not_found()),
         Err(DeleteVolumeError::InUse) => Err(PublicApiError::conflict_with_reason(
             "Volume is already reserved or attached.",
@@ -506,5 +507,7 @@ pub(super) async fn create_volume(
     }
 }
 
+#[cfg(test)]
+mod delete_after_release_tests;
 #[cfg(test)]
 pub(super) mod tests;

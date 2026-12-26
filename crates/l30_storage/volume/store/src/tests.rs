@@ -1375,6 +1375,100 @@ async fn lock_volume_owner_reads_a_mount_row_that_a_writer_committed_while_it_wa
     Ok(())
 }
 
+/// The lock judges the expiry after it has the row, not as the volume was
+/// when it asked. Volumes 1 and 2 are `attached` and each has a mount row.
+/// Volume 1 is an hour past its lifetime: in use, it is not expired. A
+/// writer removes both mount rows, makes both volumes `available` and
+/// commits while the lock of volume 1 waits. Volume 1 is then free and past
+/// its lifetime, so it is expired: the lock returns `None`, as
+/// [`volume_by_id`] reads it, and the row stays for the next pass. Volume 2
+/// differs only in its age: the lock returns it, as free. One statement that
+/// locks the row and judges the expiry would read the mount row of volume 1
+/// as it was before the wait, and return the volume as free.
+#[tokio::test]
+async fn lock_volume_owner_judges_the_expiry_of_a_volume_that_a_writer_freed_while_it_waited()
+-> TestResult {
+    let db = pg_test_db().await?;
+    insert_the_bound_sandbox(&db.pool).await?;
+    let org = OrgId::from_uuid(SEED_ORG_ID);
+    for (volume, path) in [(vol(1), "/data"), (vol(2), "/other")] {
+        insert(&db.pool, volume).await?;
+        set_bind_state(&db.pool, volume, "attached").await?;
+        insert_mount(&db.pool, volume, path).await?;
+    }
+    backdate(&db.pool, &[vol(1)], HOUR).await?;
+    let in_use = lock_volume_owner_in_a_transaction_of_its_own(&db.pool, vol(1)).await?;
+    assert_eq!(in_use.map(|row| row.free), Some(false));
+
+    // The writer has one of the pool's two connections and the lock the
+    // other, so the polls run on the writer's.
+    let mut writer = db.pool.begin().await?;
+    sqlx::query(sql!("DELETE FROM volume_mounts WHERE volume_id = ANY($1)"))
+        .bind([vol(1), vol(2)])
+        .execute(&mut *writer)
+        .await?;
+    for volume in [vol(1), vol(2)] {
+        set_bind_state(&mut *writer, volume, "available").await?;
+    }
+    let db_of_the_lock = Db::from(db.pool.clone());
+    let lock = tokio::spawn(async move {
+        let mut tx = db_of_the_lock.begin().await?;
+        let aged = lock_volume_owner(&mut tx, org, vol(1)).await?;
+        let young = lock_volume_owner(&mut tx, org, vol(2)).await?;
+        tx.rollback().await?;
+        Ok::<_, DbError>((aged, young))
+    });
+    let seen = seen_waiting(&mut *writer, &lock, "the lock").await;
+    // The writer ends before any assert, so a failure leaves no blocked lock.
+    writer.commit().await?;
+    let (aged, young) = lock.await.expect("lock task")?;
+    assert_eq!(seen, Ok(()));
+    assert_eq!(aged, None);
+    let free = LockedVolume {
+        user_id: UserId::from_uuid(SEED_USER_ID),
+        free: true,
+    };
+    assert_eq!(young, Some(free));
+    assert_eq!(volume_by_id(&db.pool, org, vol(1)).await?, None);
+    assert_eq!(volume_ids(&db.pool).await?, [vol(1), vol(2)]);
+    Ok(())
+}
+
+/// [`lock_volume_owner`] for a volume of the seed org, in a transaction that
+/// is rolled back.
+async fn lock_volume_owner_in_a_transaction_of_its_own(
+    pool: &sqlx::PgPool,
+    volume: Uuid,
+) -> TestResult<Option<LockedVolume>> {
+    let mut tx = Db::from(pool.clone()).begin().await?;
+    let locked = lock_volume_owner(&mut tx, OrgId::from_uuid(SEED_ORG_ID), volume).await?;
+    tx.rollback().await?;
+    Ok(locked)
+}
+
+/// The lock holds the row of an expired volume, though it returns `None`
+/// for it: it judges the expiry after it has the row. While the transaction
+/// of the lock is open, a pass goes over the volume and deletes nothing.
+/// When the transaction has ended, the next pass deletes the volume.
+#[tokio::test]
+async fn lock_volume_owner_holds_the_row_of_an_expired_volume_to_the_end_of_its_transaction()
+-> TestResult {
+    let db = pg_test_db().await?;
+    insert(&db.pool, id(1)).await?;
+    backdate(&db.pool, &[id(1)], HOUR).await?;
+
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
+    let locked = lock_volume_owner(&mut tx, OrgId::from_uuid(SEED_ORG_ID), id(1)).await?;
+    assert_eq!(locked, None);
+    assert_eq!(prune_expired_volumes(&db.pool, 10).await?, 0);
+    assert_eq!(volume_ids(&db.pool).await?, [id(1)]);
+    tx.rollback().await?;
+
+    assert_eq!(prune_expired_volumes(&db.pool, 10).await?, 1);
+    assert!(volume_ids(&db.pool).await?.is_empty());
+    Ok(())
+}
+
 /// The words of `source` in lowercase, with one space between them. A line
 /// that starts with `//` is left out.
 fn code_words(source: &str) -> String {
@@ -1407,20 +1501,31 @@ fn updates_of_volumes(code: &str) -> usize {
         .count()
 }
 
-/// No statement of this crate, which owns the table, changes a row after
-/// its insert, so a row keeps the owner that a caller read with
-/// [`volume_by_id`], which takes no lock. This test guards that: it fails
-/// when the production file gains an `UPDATE` of `volumes`, or an upsert.
-/// A delete does not rest on it. A caller that lets only the owner delete
-/// reads the owner again under the row lock of [`lock_volume_owner`], in
-/// the transaction of the delete.
+/// No statement of `lib.rs`, the file of the verbs that insert, read, lock,
+/// delete and expire a volume, changes a row after its insert. This test
+/// guards that, for that one file: it fails when `lib.rs` gains an `UPDATE`
+/// of `volumes`, or an upsert.
+///
+/// The test does not read `bind.rs`, the file of the verbs that reserve,
+/// mount and free a volume. Those verbs do change a row after its insert.
+/// They write the columns of the bind: the state and the sandbox, the
+/// operation and the command counter, the failure reason, the node and the
+/// time it was asked, and the file system with the time it was made and
+/// the uid and the gid that own it. No statement there writes `org_id` or
+/// `user_id`, the owner of the volume; this test does not check that.
+///
+/// So a row keeps the owner that a caller read with [`volume_by_id`],
+/// which takes no lock. A delete does not rest on it. A caller that lets
+/// only the owner delete reads the owner again under the row lock of
+/// [`lock_volume_owner`], in the transaction of the delete.
 ///
 /// The test reads one file as text: it is a guard, not a proof. What it
 /// does, and what it does not see:
 /// - It reads `lib.rs` of this crate, as the file is at the build. It does
 ///   not see a statement in another crate, in a migration or in a second
-///   production file of this crate. It does not see a verb or a table name
-///   that is not in the text of the file, as one that a variable holds.
+///   production file of this crate, as `bind.rs`. It does not see a verb
+///   or a table name that is not in the text of the file, as one that a
+///   variable holds.
 /// - It reads the text of the file and not the value of a string. An escape
 ///   in a string, such as `\n`, is a `\` and a letter for the test, and it
 ///   is not white space. A name that the file writes in parts or with an
@@ -1428,11 +1533,11 @@ fn updates_of_volumes(code: &str) -> usize {
 /// - [`code_words`] leaves out a line that starts with `//`. A comment
 ///   after code on the same line stays, and so does a `/* */` comment: an
 ///   `UPDATE` of the table that is only named there fails the test.
-/// - The count of `delete from volumes` must be 2, the table's two deletes.
-///   That shows that the scan sees the statements. A third one fails the
-///   test until the count changes. A delete in another spelling, as with a
-///   schema, is not counted. A delete from a table whose name starts with
-///   `volumes` is counted.
+/// - The count of `delete from volumes` must be 2, the two deletes of
+///   `lib.rs`. The count shows that the scan sees the statements. A third
+///   one in `lib.rs` fails the test until the count changes. A delete in
+///   another spelling, as with a schema, is not counted. A delete from a
+///   table whose name starts with `volumes` is counted.
 /// - [`updates_of_volumes`] finds `update` and white space, then `only` and
 ///   white space or not, and takes the next word, up to the next white
 ///   space. It counts the word when `volumes` is a whole name in it. A name

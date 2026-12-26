@@ -15,14 +15,15 @@ use uuid::Uuid;
 
 use super::{
     AskNode, BindFailureReason, BindState, FilesystemOwner, MountPath, MountReservation, NodeFacts,
-    Refusal, Reserve, Transition, cancel_volume_attach, confirm_volume_attached,
-    confirm_volume_formatted, fail_volume_attach, mark_node_asked, reserve_volume, write_attached,
-    write_cancelled, write_failed, write_formatted, write_node_asked, write_reserved,
+    NodeFile, Refusal, Reserve, Transition, cancel_volume_attach, confirm_volume_attached,
+    confirm_volume_formatted, fail_volume_attach, mark_node_asked, release_volume, reserve_volume,
+    write_attached, write_cancelled, write_failed, write_formatted, write_node_asked,
+    write_reserved,
 };
 use crate::in_use_tests::wait_until_blocked;
 use crate::{
-    NewVolume, count_expired_volumes, delete_volume, insert_volume, prune_expired_volumes,
-    volume_by_id,
+    NewVolume, count_expired_volumes, delete_volume, insert_volume, lock_volume_owner,
+    prune_expired_volumes, volume_by_id,
 };
 
 const HOUR: i64 = 60 * 60;
@@ -1288,6 +1289,114 @@ async fn a_second_reservation_waits_for_the_first_and_is_then_refused() -> TestR
     );
     assert_eq!(mounts_of(&db.pool, id(1)).await?, [data_mount(1)]);
     assert_eq!(facts_of(&db.pool, id(1)).await?, no_node(1));
+    Ok(())
+}
+
+/// A reservation judges the expiry of the volume after it has the row.
+/// Volume 1 is `attaching` in sandbox 1 and an hour past its lifetime: in
+/// use, it is not expired. A cancel of that attach is not committed when a
+/// reservation for sandbox 2 asks, so the reservation waits for the row.
+/// The cancel commits: the volume is available and past its lifetime, so it
+/// is expired. The reservation finds no volume, as the read finds none, and
+/// writes nothing: the rows are as the cancel left them.
+#[tokio::test]
+async fn a_reservation_that_waited_for_a_cancel_finds_no_volume_that_is_expired_after_it()
+-> TestResult {
+    let db = test_db().await?;
+    volume_in(
+        &db.pool,
+        id(1),
+        BindState::Attaching,
+        sandbox(1),
+        operation(1),
+    )
+    .await?;
+    backdate(&db.pool, id(1), HOUR).await?;
+    assert!(volume_by_id(&db.pool, seed_org(), id(1)).await?.is_some());
+
+    // The holder has one of the pool's two connections and the reservation
+    // the other, so the polls run on the holder's.
+    let mut holder = begin(&db.pool).await?;
+    all_done(&mut holder, &[Ask::Cancel], id(1), operation(1)).await?;
+    let after_the_cancel = everything(&mut holder).await?;
+    let pool = db.pool.clone();
+    let second = tokio::spawn(async move {
+        let mut tx = begin(&pool).await.map_err(|error| error.to_string())?;
+        let second = reservation(id(1), sandbox(2), operation(2), &[DATA]);
+        let answer = reserve_volume(&mut tx, &second)
+            .await
+            .map_err(|error| error.to_string())?;
+        tx.commit().await.map_err(|error| error.to_string())?;
+        Ok::<_, String>(answer)
+    });
+    let seen = wait_until_blocked(&mut holder, || second.is_finished()).await;
+    // The holder ends before any assert, so a failure leaves no blocked task.
+    holder.commit().await?;
+    let answer = second.await.expect("second reservation task");
+    assert_eq!(seen, Ok(()));
+    assert_eq!(answer, Ok(Reserve::NotFound));
+    assert_eq!(volume_by_id(&db.pool, seed_org(), id(1)).await?, None);
+    assert_eq!(everything(&db.pool).await?, after_the_cancel);
+    assert_eq!(slot_of(&db.pool, id(1)).await?, None);
+    Ok(())
+}
+
+/// The lock of the owner judges the expiry of the volume after it has the
+/// row. Volume 1 is `failed_bound` in sandbox 1 and an hour past its
+/// lifetime: in use, it is not expired, and the lock of the owner answers
+/// it. A release of that volume is not committed when the lock is asked
+/// again, so the lock waits for the row. The release commits: the volume
+/// is available and past its lifetime, so it is expired. The lock answers
+/// no volume, as the read finds none, and the rows are as the release left
+/// them.
+#[tokio::test]
+async fn a_lock_of_the_owner_that_waited_for_a_release_finds_no_volume_that_is_expired_after_it()
+-> TestResult {
+    let db = test_db().await?;
+    volume_in(
+        &db.pool,
+        id(1),
+        BindState::FailedBound,
+        sandbox(1),
+        operation(1),
+    )
+    .await?;
+    backdate(&db.pool, id(1), HOUR).await?;
+    let mut first = begin(&db.pool).await?;
+    let before = lock_volume_owner(&mut first, seed_org(), id(1)).await?;
+    first.rollback().await?;
+    assert_eq!(before.map(|locked| locked.free), Some(false));
+
+    // The holder has one of the pool's two connections and the lock the
+    // other, so the polls run on the holder's.
+    let mut holder = begin(&db.pool).await?;
+    let released = release_volume(
+        &mut holder,
+        seed_org(),
+        id(1),
+        operation(1),
+        NodeFile::NoneLeft,
+    )
+    .await?;
+    assert_eq!(released, Transition::Done);
+    let after_the_release = everything(&mut holder).await?;
+    let pool = db.pool.clone();
+    let lock = tokio::spawn(async move {
+        let mut tx = begin(&pool).await.map_err(|error| error.to_string())?;
+        let locked = lock_volume_owner(&mut tx, seed_org(), id(1))
+            .await
+            .map_err(|error| error.to_string())?;
+        tx.rollback().await.map_err(|error| error.to_string())?;
+        Ok::<_, String>(locked)
+    });
+    let seen = wait_until_blocked(&mut holder, || lock.is_finished()).await;
+    // The holder ends before any assert, so a failure leaves no blocked task.
+    holder.commit().await?;
+    let locked = lock.await.expect("lock task");
+    assert_eq!(seen, Ok(()));
+    assert_eq!(locked, Ok(None));
+    assert_eq!(volume_by_id(&db.pool, seed_org(), id(1)).await?, None);
+    assert_eq!(everything(&db.pool).await?, after_the_release);
     Ok(())
 }
 

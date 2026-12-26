@@ -33,8 +33,10 @@
 //! The delete judges expiry by the database's `now()`. That is the start
 //! time of its transaction, and it stays the same while the delete waits
 //! for the row lock. So the row is expired for the delete when it was old
-//! enough at that start, or when a concurrent change of `created_at`,
-//! committed during the wait, made it old enough.
+//! enough at that start, when a concurrent change of `created_at`,
+//! committed during the wait, made it old enough, or when a release,
+//! committed during the wait, freed a volume that is past its lifetime.
+//! A volume in use does not expire.
 //!
 //! A read is one statement: the volume row of the id in the caller's
 //! organization, with the identity of its owner from the `users` row and the
