@@ -1771,6 +1771,13 @@ impl State {
                     attachment_id: claim.attachment_id,
                 });
             }
+            // The node may drop its file on a yes, and this one may be the
+            // only copy of a layer that was given up.
+            if row.layer.delete_requested_at.is_some() && row.layer.backup_completed_at.is_none() {
+                return Err(Refusal::LayerBeingDeleted {
+                    layer_id: layer_id(new.id),
+                });
+            }
             if row.was_current {
                 return Ok(SaveLayer::AlreadyDone);
             }

@@ -1428,7 +1428,9 @@ pub trait VolumeSteps: Send {
     /// merged layer, is [`SaveLayer::AlreadyDone`]: this is judged first, and
     /// neither the claim nor the node is part of the comparison. The same id
     /// with another digest, size, parent or merged layer is refused with
-    /// [`Refusal::LayerConflict`].
+    /// [`Refusal::LayerConflict`]. A recorded layer that is marked for delete
+    /// and not backed up is refused with [`Refusal::LayerBeingDeleted`], never
+    /// [`SaveLayer::AlreadyDone`]: the node's file may be the only copy.
     ///
     /// Else the open attachment, the sandbox's node
     /// ([`Refusal::NotOnSandboxNode`]), the token, `built_on` and no running
