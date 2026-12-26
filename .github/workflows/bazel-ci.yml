@@ -17,9 +17,6 @@ concurrency:
   group: bazel-ci-${{ github.event_name }}-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
-env:
-  BB_RO_KEY: ${{ vars.BB_RO_KEY }}
-
 jobs:
   bazel:
     name: Bazel build and test
@@ -30,7 +27,7 @@ jobs:
       windows_guest_tests_artifact: windows-guest-tests-${{ github.run_id }}-${{ github.run_attempt }}
     environment: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE' && 'ci' || '' }}
     env:
-      BB_RW_KEY: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE' && secrets.BB_RW_KEY || '' }}
+      BB_RW_KEY: ${{ secrets.BB_RW_KEY }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -112,7 +109,7 @@ jobs:
     timeout-minutes: 30
     environment: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE' && 'ci' || '' }}
     env:
-      BB_RW_KEY: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE' && secrets.BB_RW_KEY || '' }}
+      BB_RW_KEY: ${{ secrets.BB_RW_KEY }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -251,6 +248,7 @@ jobs:
     # Weakened Safeguards Are Justified: cache publication is an optimization; PR gates fail open on cache miss.
     continue-on-error: true
     env:
+      BB_RW_KEY: ${{ secrets.BB_RW_KEY }}
       BB_READ_ONLY: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

@@ -62,6 +62,8 @@ jobs:
     uses: ./.github/workflows/bazel-rust-static-ci.yml
     permissions:
       contents: read
+    secrets:
+      BB_RW_KEY: ${{ secrets.BB_RW_KEY }}
 
   # Bazel build and test of //..., lint, migration guards against the merge
   # group's base, and the Windows guest tests.
@@ -72,6 +74,8 @@ jobs:
     permissions:
       actions: read
       contents: read
+    secrets:
+      BB_RW_KEY: ${{ secrets.BB_RW_KEY }}
 
   # Reusable: Pull CI gates the privileged btrfs tests on the same target diff
   # a passing record's trees would produce here.
@@ -81,6 +85,8 @@ jobs:
     uses: ./.github/workflows/bazel-host-tests-ci.yml
     permissions:
       contents: read
+    secrets:
+      BB_RW_KEY: ${{ secrets.BB_RW_KEY }}
 
   bazel_dependency_vetting:
     needs: reuse
@@ -88,6 +94,8 @@ jobs:
     uses: ./.github/workflows/bazel-dependency-vetting-ci.yml
     permissions:
       contents: read
+    secrets:
+      BB_RW_KEY: ${{ secrets.BB_RW_KEY }}
 
   # Always run bazel_guest_kernel directly on merge_group rather than skipping
   # on Pull CI reuse: Pull CI skips Guest Kernel Smoke on no-impact diffs, so
@@ -98,6 +106,8 @@ jobs:
     permissions:
       contents: read
       packages: read
+    secrets:
+      BB_RW_KEY: ${{ secrets.BB_RW_KEY }}
 
   # Reusable: Pull CI gates these suites on the same target diff a passing
   # record's trees would produce here.
@@ -107,6 +117,8 @@ jobs:
     uses: ./.github/workflows/bazel-gateway-traffic-ci.yml
     permissions:
       contents: read
+    secrets:
+      BB_RW_KEY: ${{ secrets.BB_RW_KEY }}
 
   space-pull-ci:
     if: always() && github.repository == 'perplexityai/SPACE'

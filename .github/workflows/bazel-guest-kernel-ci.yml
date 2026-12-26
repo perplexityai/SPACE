@@ -14,11 +14,6 @@ concurrency:
 permissions:
   contents: read
 
-env:
-  # Weakened Safeguards Are Justified: read-only BuildBuddy API key is intentionally
-  # ungated on PRs/forks so runs pull cached RBE artifacts without write access.
-  BB_RO_KEY: ${{ vars.BB_RO_KEY }}
-
 jobs:
   guest-kernel:
     name: Guest Kernel Smoke (Bazel)
@@ -30,7 +25,7 @@ jobs:
     # hermetic QEMU TCG boot smoke tests on RBE alongside the shell unit tests.
     environment: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE' && 'ci' || '' }}
     env:
-      BB_RW_KEY: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE' && secrets.BB_RW_KEY || '' }}
+      BB_RW_KEY: ${{ secrets.BB_RW_KEY }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

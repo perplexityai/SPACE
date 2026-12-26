@@ -20,6 +20,8 @@ jobs:
     uses: ./.github/workflows/quarantine-ci.yml
     permissions:
       contents: read
+    secrets:
+      BB_RW_KEY: ${{ secrets.BB_RW_KEY }}
 
   # Linux Rust format, Clippy, Windows guest Clippy, and archcheck run via Bazel.
   bazel_rust_static:
@@ -27,6 +29,8 @@ jobs:
     uses: ./.github/workflows/bazel-rust-static-ci.yml
     permissions:
       contents: read
+    secrets:
+      BB_RW_KEY: ${{ secrets.BB_RW_KEY }}
 
   # Bazel build and test of //..., lint and migration guards, and the
   # Windows guest tests on a native windows-2025 runner.
@@ -36,6 +40,8 @@ jobs:
     permissions:
       actions: read
       contents: read
+    secrets:
+      BB_RW_KEY: ${{ secrets.BB_RW_KEY }}
 
   # The privileged btrfs Rust tests, on a host runner.
   bazel_host_tests:
@@ -49,20 +55,24 @@ jobs:
       skip_fuzz: ${{ needs.diff-gate.result == 'success' && needs.diff-gate.outputs.run_fuzz == 'false' }}
     permissions:
       contents: read
+    secrets:
+      BB_RW_KEY: ${{ secrets.BB_RW_KEY }}
 
   bazel_dependency_vetting:
     if: github.repository == 'perplexityai/SPACE'
     uses: ./.github/workflows/bazel-dependency-vetting-ci.yml
     permissions:
       contents: read
+    secrets:
+      BB_RW_KEY: ${{ secrets.BB_RW_KEY }}
 
   # One graph walk on a standard runner. Only a successful gate can skip work.
   diff-gate:
     name: Bazel diff gate
     if: github.repository == 'perplexityai/SPACE'
     env:
-      # Weakened Safeguards Are Justified: PRs including forks only get read-only cache access.
-      BB_RO_KEY: ${{ vars.BB_RO_KEY }}
+      # Empty on fork pull requests, which run Bazel locally.
+      BB_RW_KEY: ${{ secrets.BB_RW_KEY }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     outputs:
@@ -135,6 +145,8 @@ jobs:
     uses: ./.github/workflows/bazel-guest-kernel-ci.yml
     permissions:
       contents: read
+    secrets:
+      BB_RW_KEY: ${{ secrets.BB_RW_KEY }}
 
   # Call even on a negative: the reusable job reports a skipped check rather
   # than leaving a required context pending. Still outside space-pull-ci.
@@ -147,6 +159,8 @@ jobs:
     with:
       skip_artifacts: ${{ needs.diff-gate.result == 'success' && needs.diff-gate.outputs.artifacts == 'false' }}
       skip_probe: ${{ needs.diff-gate.result == 'success' && needs.diff-gate.outputs.probe == 'false' }}
+    secrets:
+      BB_RW_KEY: ${{ secrets.BB_RW_KEY }}
 
   # The gateway's traffic suites run via Bazel, on a host runner.
   bazel_gateway_traffic:
@@ -157,6 +171,8 @@ jobs:
     uses: ./.github/workflows/bazel-gateway-traffic-ci.yml
     permissions:
       contents: read
+    secrets:
+      BB_RW_KEY: ${{ secrets.BB_RW_KEY }}
 
   # Apply draft and label policy even if the diff job failed. No checkout
   # or second graph walk: unknown impact selects the group.
@@ -211,6 +227,8 @@ jobs:
       packages: read
     with:
       run_kind_smoke: true
+    secrets:
+      BB_RW_KEY: ${{ secrets.BB_RW_KEY }}
 
   # Advisory, outside space-pull-ci. Weakened Safeguards Are Justified: the
   # firewall scenarios hold for the product's own rollout timings, so the
@@ -229,6 +247,8 @@ jobs:
     with:
       run_kind_smoke: false
       run_kind_firewall_rules: true
+    secrets:
+      BB_RW_KEY: ${{ secrets.BB_RW_KEY }}
 
   bazel_kind_direct:
     needs: kind_gate
@@ -239,6 +259,8 @@ jobs:
     permissions:
       contents: read
       packages: read
+    secrets:
+      BB_RW_KEY: ${{ secrets.BB_RW_KEY }}
 
   space-pull-ci:
     if: always() && github.repository == 'perplexityai/SPACE'

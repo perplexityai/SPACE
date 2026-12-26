@@ -104,11 +104,13 @@ and Bazel CI workflows in SPACE.
 - **Independent CI workflows**: Keep independent Bazel CI lanes in separate
   top-level `.github/workflows/bazel-*.yml` workflows rather than chaining
   unrelated jobs into one workflow.
-- **Fork-safe remote cache**: Keep PR and fork workflows ungated on top-level
-  `vars.BB_RO_KEY` (with `BB_READ_ONLY: "1"` on read-only lanes) so external
-  contributors get remote cache hits. Bind `environment: ci` and
-  `secrets.BB_RW_KEY` only on `push` to `refs/heads/main` in
-  `perplexityai/SPACE`.
+- **BuildBuddy key**: Give every Bazel job `secrets.BB_RW_KEY`. Reusable
+  workflows declare it with `required: false`, and every caller forwards it.
+  Without it, as on fork pull requests, `tools/ci/bazel.sh` warns and runs
+  Bazel locally without RBE or the remote cache; primary `main` push jobs fail
+  instead. Only those jobs upload local results: bind `environment: ci` only on
+  `push` to `refs/heads/main` in `perplexityai/SPACE`, and set
+  `BB_READ_ONLY: "1"` on every other lane that runs on `main`.
 - **Buildifier**: Keep all `MODULE.bazel`, `BUILD.bazel`, and `.bzl` files
   clean under `buildifier -mode=check -lint=warn`.
 - **Gazelle**: Let Gazelle (`//bazel/gazelle:gazelle`, configured for Go,

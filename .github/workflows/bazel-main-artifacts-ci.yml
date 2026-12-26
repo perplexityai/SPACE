@@ -29,7 +29,6 @@ concurrency:
 env:
   # Optimize main and manual builds. PRs and queue builds reuse fastbuild.
   BAZEL_RELEASE_CONFIGS: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && '--config=release --config=release-opt' || '--config=release' }}
-  BB_RO_KEY: ${{ vars.BB_RO_KEY }}
 
 jobs:
   main-artifacts:
@@ -39,6 +38,8 @@ jobs:
     runs-on: ubuntu-24.04-16core
     timeout-minutes: 45
     environment: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE' && 'ci' || '' }}
+    env:
+      BB_RW_KEY: ${{ secrets.BB_RW_KEY }}
     outputs:
       release_configs: ${{ steps.config.outputs.release_configs }}
     steps:
@@ -52,8 +53,6 @@ jobs:
           repo-cache: "false"
       - name: Build and verify stamped Main CI OCI images and shim artifact
         shell: bash
-        env:
-          BB_RW_KEY: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE' && secrets.BB_RW_KEY || '' }}
         run: |
           set -euo pipefail
           mkdir -p bazel-profiles

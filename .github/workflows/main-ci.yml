@@ -29,6 +29,9 @@ jobs:
     permissions:
       contents: read
       packages: write
+    env:
+      # This job is outside the ci environment, so it never uploads local results.
+      BB_READ_ONLY: "1"
     steps:
       - name: Check out SPACE
         timeout-minutes: 5
@@ -46,6 +49,8 @@ jobs:
       - name: Prepare the infrastructure image publisher
         id: launcher
         timeout-minutes: 10
+        env:
+          BB_RW_KEY: ${{ secrets.BB_RW_KEY }}
         run: >-
           bazel run --output_groups=-clippy_checks,-rustfmt_checks
           --script_path="$RUNNER_TEMP/infra-images" //ci/scripts:infra_images
@@ -61,6 +66,8 @@ jobs:
         id: node
         if: ${{ !cancelled() && steps.launcher.outcome == 'success' }}
         timeout-minutes: 15
+        env:
+          BB_RW_KEY: ${{ secrets.BB_RW_KEY }}
         run: >-
           bazel run --output_groups=-clippy_checks,-rustfmt_checks
           --script_path="$RUNNER_TEMP/kind-node-push" //bazel/kind_node:push
@@ -77,6 +84,8 @@ jobs:
     uses: ./.github/workflows/bazel-rust-static-ci.yml
     permissions:
       contents: read
+    secrets:
+      BB_RW_KEY: ${{ secrets.BB_RW_KEY }}
 
   # Bazel build and test of //..., lint, migration guards checked per landed
   # commit, the main-only tests, the Windows guest tests, and the bazel-diff
@@ -96,18 +105,24 @@ jobs:
     uses: ./.github/workflows/bazel-host-tests-ci.yml
     permissions:
       contents: read
+    secrets:
+      BB_RW_KEY: ${{ secrets.BB_RW_KEY }}
 
   bazel_dependency_vetting:
     if: github.repository == 'perplexityai/SPACE'
     uses: ./.github/workflows/bazel-dependency-vetting-ci.yml
     permissions:
       contents: read
+    secrets:
+      BB_RW_KEY: ${{ secrets.BB_RW_KEY }}
 
   bazel_gateway_traffic:
     if: github.repository == 'perplexityai/SPACE'
     uses: ./.github/workflows/bazel-gateway-traffic-ci.yml
     permissions:
       contents: read
+    secrets:
+      BB_RW_KEY: ${{ secrets.BB_RW_KEY }}
 
   main-artifacts:
     if: github.repository == 'perplexityai/SPACE'
@@ -134,7 +149,6 @@ jobs:
       contents: read
       id-token: write
     env:
-      BB_RO_KEY: ${{ vars.BB_RO_KEY }}
       BAZEL_RELEASE_CONFIGS: ${{ needs.main-artifacts.outputs.release_configs }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -148,8 +162,9 @@ jobs:
       - name: Build the push scripts
         shell: bash
         env:
-          # This job has no BuildBuddy writer key; main-artifacts already
-          # built and uploaded these outputs, so read them from the cache.
+          # main-artifacts already built and uploaded these outputs, so read
+          # them from the cache without uploading local results.
+          BB_RW_KEY: ${{ secrets.BB_RW_KEY }}
           BB_READ_ONLY: "1"
         run: |
           set -euo pipefail

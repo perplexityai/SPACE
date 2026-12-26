@@ -17,9 +17,6 @@ permissions:
   contents: read
   packages: read
 
-env:
-  BB_RO_KEY: ${{ vars.BB_RO_KEY }}
-
 jobs:
   kind-direct:
     permissions:
@@ -43,7 +40,7 @@ jobs:
       # on-demand no-hook release smoke on Kubernetes.
       KIND_BAZEL_CONFIG: kind-test-hooks
       BB_READ_ONLY: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && '0' || '1' }}
-      BB_RW_KEY: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE' && secrets.BB_RW_KEY || '' }}
+      BB_RW_KEY: ${{ secrets.BB_RW_KEY }}
       BAZEL_REMOTE_EXEC: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
