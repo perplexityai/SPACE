@@ -492,8 +492,9 @@ pub fn snapshot_attempt_key_prefix(
 /// parsed.
 ///
 /// A cleanup that deletes every object under a stored prefix asks this first.
-/// A stored prefix that is wrong then cannot reach the snapshots of another
-/// attempt, or an object of another kind that lives in the same bucket.
+/// A stored prefix that is wrong in shape then cannot reach the snapshots of
+/// several attempts, or an object outside the snapshot tree. A prefix that
+/// names the wrong attempt still passes.
 ///
 /// # Examples
 ///
