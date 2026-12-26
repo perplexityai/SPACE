@@ -540,7 +540,10 @@ impl NodeManagerService {
         }
 
         // 5. Remove per-run runtime artifacts even when the retained cache is kept.
-        actions.extend(cleanup_runtime_artifacts_blocking(sandbox_id, &_lifecycle_permit).await?);
+        let roots = &SandboxRoots::NODE;
+        actions.extend(
+            cleanup_runtime_artifacts_blocking(roots, sandbox_id, &_lifecycle_permit).await?,
+        );
         tracing::info!(
             sandbox_id,
             elapsed_ms = cleanup_started.elapsed().as_millis() as u64,
@@ -552,22 +555,9 @@ impl NodeManagerService {
         // 6. Remove filesystem
         if !req.keep_filesystem {
             let sandbox_id_owned = sandbox_id.to_string();
-            let (fs_errors, fs_actions) = spawn_lifecycle_blocking(
-                &_lifecycle_permit,
-                move || -> (Vec<String>, Vec<String>) {
-                    let mut errors = Vec::new();
-                    let mut actions = Vec::new();
-                    let cache_dir = format!("{CACHE_DIR}/{sandbox_id_owned}");
-                    cleanup_action(
-                        super::artifact_fs::remove(std::path::Path::new(&cache_dir))
-                            .map_err(|e| e.to_string()),
-                        || format!("Removed {cache_dir}"),
-                        &mut errors,
-                        &mut actions,
-                    );
-                    (errors, actions)
-                },
-            )
+            let (fs_errors, fs_actions) = spawn_lifecycle_blocking(&_lifecycle_permit, move || {
+                remove_sandbox_filesystem(roots, &sandbox_id_owned)
+            })
             .await
             .unwrap_or_else(|e| {
                 (
@@ -595,17 +585,17 @@ impl NodeManagerService {
             }
             cleanup_errors.extend(fs_errors);
             actions.extend(fs_actions);
-        } else if return_after_slot_release {
-            actions.push(
-                "Deferred retained cache ownership cleanup until after slot release".to_string(),
-            );
         } else {
-            cleanup_action(
-                neutralize_retained_cache_blocking(sandbox_id, &_lifecycle_permit).await,
-                || format!("Neutralized retained cache ownership for {sandbox_id}"),
+            keep_retained_cache(
+                roots,
+                sandbox_id,
+                return_after_slot_release,
+                &_lifecycle_permit,
+                SystemCleanupCommandRunner,
                 &mut cleanup_errors,
                 &mut actions,
-            );
+            )
+            .await;
         }
         tracing::info!(
             sandbox_id,
@@ -621,6 +611,7 @@ impl NodeManagerService {
             if !return_after_slot_release
                 && let Some(info) = info.as_ref()
                 && let Err(error) = verify_retained_cache_not_owned_by_uid_blocking(
+                    roots,
                     sandbox_id,
                     info.sandbox_uid,
                     &_lifecycle_permit,

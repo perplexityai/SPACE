@@ -355,7 +355,7 @@ fn rootfs_device_stack_is_detected_for_both_plaintext_and_encrypted_cows() {
     // Booted straight off the rootfs file: no COW, so nothing to release.
     std::fs::write(instance.join("rootfs.ext4"), b"").expect("write rootfs");
     assert!(
-        !super::device_teardown_needed(&instance).unwrap(),
+        !super::device_teardown_needed(Path::new(super::CACHE_DIR), &instance).unwrap(),
         "a sandbox with no COW has no device stack to tear down"
     );
 
@@ -363,7 +363,7 @@ fn rootfs_device_stack_is_detected_for_both_plaintext_and_encrypted_cows() {
     let plain = instance.join(crate::rootfs_dmcrypt::POOL_COW_FILE);
     std::fs::write(&plain, b"").expect("write plaintext cow");
     assert!(
-        super::device_teardown_needed(&instance).unwrap(),
+        super::device_teardown_needed(Path::new(super::CACHE_DIR), &instance).unwrap(),
         "a plaintext COW is a dm-snapshot composite and must be torn down"
     );
     std::fs::remove_file(&plain).expect("remove plaintext cow");
@@ -375,7 +375,7 @@ fn rootfs_device_stack_is_detected_for_both_plaintext_and_encrypted_cows() {
     )
     .expect("write encrypted cow");
     assert!(
-        super::device_teardown_needed(&instance).unwrap(),
+        super::device_teardown_needed(Path::new(super::CACHE_DIR), &instance).unwrap(),
         "an encrypted COW must be torn down"
     );
 }
@@ -462,9 +462,17 @@ fn failed_device_teardown_preserves_artifacts_for_retry() {
                 gateway.to_str().unwrap(),
                 run.to_str().unwrap(),
                 jail.to_str().unwrap(),
+                Path::new(super::CACHE_DIR),
                 &instance,
                 |_| Ok(false),
-                || super::teardown_encrypted_volumes_with(sandbox_id, &mut output, &mut mounts),
+                || {
+                    super::teardown_encrypted_volumes_with(
+                        Path::new(super::CACHE_DIR),
+                        sandbox_id,
+                        &mut output,
+                        &mut mounts,
+                    )
+                },
             )
             .unwrap_err();
             assert!(error.to_string().contains(failed_command));
@@ -485,9 +493,17 @@ fn failed_device_teardown_preserves_artifacts_for_retry() {
             gateway.to_str().unwrap(),
             run.to_str().unwrap(),
             jail.to_str().unwrap(),
+            Path::new(super::CACHE_DIR),
             &instance,
             |_| Ok(false),
-            || super::teardown_encrypted_volumes_with(sandbox_id, &mut output, &mut mounts),
+            || {
+                super::teardown_encrypted_volumes_with(
+                    Path::new(super::CACHE_DIR),
+                    sandbox_id,
+                    &mut output,
+                    &mut mounts,
+                )
+            },
         )
         .unwrap();
         assert!(!mapper_node.exists());
@@ -519,6 +535,7 @@ fn teardown_drains_snapshot_binds_before_device_release_or_recursive_removal() {
             gateway.to_str().unwrap(),
             run.to_str().unwrap(),
             jail.to_str().unwrap(),
+            Path::new(super::CACHE_DIR),
             &instance,
             |path| {
                 if !path.ends_with("encsnap") {
@@ -603,6 +620,7 @@ fn teardown_preserves_backing_files_below_stacked_directory_binds() {
                 gateway.to_str().unwrap(),
                 run.to_str().unwrap(),
                 jail.to_str().unwrap(),
+                Path::new(super::CACHE_DIR),
                 &instance,
                 |path| super::unmount_if_present(path),
                 || (Vec::new(), Vec::new()),
@@ -753,6 +771,7 @@ fn jail_cleanup_removes_planted_symlinks_without_following_them() {
                 temp.path().join("gateway").to_str().unwrap(),
                 temp.path().join("run").to_str().unwrap(),
                 jail.to_str().unwrap(),
+                Path::new(super::CACHE_DIR),
                 &instance,
                 |path| {
                     // No real mounts: exercise link inspection, including children
@@ -876,14 +895,46 @@ impl super::CleanupCommandRunner for OwnOwnerRunner {
     }
 }
 
+/// What the cleanup of a sandbox does with the sandbox's cache.
+#[derive(Clone, Copy)]
+enum Cache {
+    Removed,
+    Kept,
+    KeptForItsOwner,
+}
+
 #[rstest::rstest]
-#[case::filesystem_removed(false)]
-#[case::filesystem_kept(true)]
-fn sandbox_cleanup_leaves_the_volume_tree_whole(#[case] keep_filesystem: bool) {
-    use super::paths;
-    let id = "018f03b0-1832-7000-8000-000000000002";
+#[case::filesystem_removed(Cache::Removed)]
+#[case::filesystem_kept(Cache::Kept)]
+#[case::filesystem_kept_for_its_owner(Cache::KeptForItsOwner)]
+fn sandbox_cleanup_leaves_the_volume_tree_whole(#[case] cache_step: Cache) {
+    use super::{SandboxRoots, paths};
+    // New at each run: the cleanup scans the host's devices for this id, and
+    // no object of the host may ever bear it.
+    let id = uuid::Uuid::now_v7().to_string();
+    let id = id.as_str();
+    // The roots of a node are the host layout's, each by its name.
+    let real = &SandboxRoots::NODE;
+    let node_roots = [
+        real.run,
+        real.cache,
+        real.jail,
+        real.ssh_relay,
+        real.net_gateway,
+    ];
+    assert_eq!(
+        node_roots,
+        [
+            paths::SANDBOX_RUN_DIR,
+            paths::SANDBOX_CACHE_DIR,
+            paths::FIRECRACKER_JAIL_DIR,
+            paths::SSH_RELAY_RUN_DIR,
+            paths::NET_GATEWAY_RUN_DIR,
+        ]
+    );
     // Each path the cleanup of this sandbox removes, rewrites or checks,
-    // built as the cleanup builds it.
+    // built from the host layout's functions and constants, not from the
+    // roots.
     let cgroups = [
         format!("/sys/fs/cgroup/space/sbx-{id}"),
         format!("/sys/fs/cgroup/space/{id}"),
@@ -897,13 +948,27 @@ fn sandbox_cleanup_leaves_the_volume_tree_whole(#[case] keep_filesystem: bool) {
         format!("{}/{id}", super::CACHE_DIR),
     ];
 
-    // The same paths on a node whose root is a directory of this test. The
-    // ownership walk refuses a root it reaches through a link.
+    // The same paths, and the roots, on a node whose root is a directory of
+    // this test. The ownership walk refuses a root it reaches through a link.
     let temp = tempfile::tempdir().unwrap();
     let node = temp.path().canonicalize().unwrap();
     let on_node = |path: &str| format!("{}{path}", node.display());
     let [alternate_jail, ssh_relay, gateway, run, jail, cache] =
         fixed.clone().map(|path| on_node(&path));
+    let [
+        run_root,
+        cache_root,
+        jail_root,
+        ssh_relay_root,
+        net_gateway_root,
+    ] = node_roots.map(&on_node);
+    let roots = SandboxRoots {
+        run: &run_root,
+        cache: &cache_root,
+        jail: &jail_root,
+        ssh_relay: &ssh_relay_root,
+        net_gateway: &net_gateway_root,
+    };
     let instance = Path::new(&cache).join("instance");
     for directory in [
         format!("{alternate_jail}/root"),
@@ -920,74 +985,100 @@ fn sandbox_cleanup_leaves_the_volume_tree_whole(#[case] keep_filesystem: bool) {
     std::fs::write(format!("{cache}/metadata.json"), b"{}").unwrap();
     std::fs::write(format!("{run}/fc.pid"), b"identity").unwrap();
 
-    // A volume of each kind, and one of each kind that bears the sandbox's
-    // id: a removal that joins the id to the wrong root takes it.
+    // A volume of each kind with its lock file, and one of each kind that
+    // bears the sandbox's id: a removal that joins the id to the wrong root
+    // takes it.
     let volumes = PathBuf::from(on_node(paths::VOLUME_CACHE_DIR));
     let file_root = PathBuf::from(on_node(paths::VOLUME_FILE_DIR));
     let layer_root = PathBuf::from(on_node(paths::VOLUME_LAYER_DIR));
+    let lock_root = PathBuf::from(on_node(paths::VOLUME_LOCK_DIR));
     std::fs::create_dir_all(&file_root).unwrap();
+    std::fs::create_dir_all(&lock_root).unwrap();
     for volume in ["volume-1", id] {
         let layers = layer_root.join(volume);
         std::fs::create_dir_all(layers.join("layer-0")).unwrap();
         std::fs::write(layers.join("layer-0/data"), b"layer data").unwrap();
         symlink("layer-0", layers.join("top")).unwrap();
         std::fs::write(file_root.join(volume), b"volume data").unwrap();
+        std::fs::write(lock_root.join(format!("{volume}.lock")), b"lock data").unwrap();
     }
     // Links into the volume tree, which a sandbox can plant in its own trees.
     symlink(layer_root.join(id), format!("{cache}/planted")).unwrap();
     symlink(&file_root, format!("{jail}/root/planted")).unwrap();
     let before = tree_record(&volumes);
 
-    // The removals of `cleanup_runtime_artifacts`, then the filesystem step
-    // of `cleanup_sandbox_phases`, in their order.
-    super::cleanup_jail_root(
-        &format!("{alternate_jail}/root"),
-        |_| Ok(false),
-        || Ok(Vec::new()),
-    )
-    .unwrap();
-    assert!(super::remove_dir_all_if_exists(&alternate_jail).unwrap());
-    assert!(super::remove_dir_all_if_exists(&ssh_relay).unwrap());
-    super::cleanup_runtime_artifacts_at(
-        &gateway,
-        &run,
-        &jail,
-        &instance,
-        |_| Ok(false),
-        || panic!("no encrypted device exists in this fixture"),
-    )
-    .unwrap();
-    if keep_filesystem {
-        let owner = std::fs::metadata(&cache).unwrap();
-        let mut runner = OwnOwnerRunner {
-            uid: owner.uid(),
-            gid: owner.gid(),
-            handed: Vec::new(),
-        };
-        assert!(
-            super::neutralize_retained_cache_dir_with_runner(Path::new(&cache), &mut runner)
-                .unwrap()
-        );
-        // The walk ran, and on nothing but the sandbox's own cache.
-        assert_eq!(std::fs::metadata(&cache).unwrap().mode() & 0o777, 0o770);
-        assert!(runner.handed.contains(&PathBuf::from(&cache)));
-        for path in runner.handed {
-            assert!(path.starts_with(&cache), "{path:?}");
+    // This call chain can reach a command that rebuilds every device node of
+    // the host; the test must never get there. The teardown handed in below
+    // refuses and runs no command. This check says first that the chain has
+    // no reason to ask for it: the arguments are the ones that
+    // `cleanup_runtime_artifacts` hands down for this id and these roots.
+    let scanned = PathBuf::from(format!("{}/{id}/instance", roots.cache));
+    assert_eq!(scanned, instance);
+    assert!(!super::device_teardown_needed(Path::new(roots.cache), &scanned).unwrap());
+    // The functions that the cleanup of a sandbox calls, in its order.
+    let refused = || {
+        (
+            vec!["this test tears down no device".to_string()],
+            Vec::new(),
+        )
+    };
+    assert_eq!(
+        super::cleanup_runtime_artifacts_with(&roots, id, refused).unwrap(),
+        [
+            format!("Removed {alternate_jail}/root"),
+            format!("Removed {alternate_jail}"),
+            format!("Removed {ssh_relay}"),
+            format!("Removed {jail}/root"),
+            format!("Removed {gateway}"),
+            format!("Removed {run}"),
+            format!("Removed {jail}"),
+        ]
+    );
+    match cache_step {
+        Cache::Removed => {
+            assert_eq!(
+                super::remove_sandbox_filesystem(&roots, id),
+                (Vec::new(), vec![format!("Removed {cache}")])
+            );
+            assert!(!Path::new(&cache).exists());
         }
-        assert_eq!(
-            std::fs::read(instance.join("rootfs.ext4")).unwrap(),
-            b"sandbox rootfs"
-        );
-    } else {
-        assert!(super::super::artifact_fs::remove(Path::new(&cache)).unwrap());
-        assert!(!Path::new(&cache).exists());
+        Cache::Kept | Cache::KeptForItsOwner => {
+            let owner = std::fs::metadata(&cache).unwrap();
+            let mut runner = OwnOwnerRunner {
+                uid: owner.uid(),
+                gid: owner.gid(),
+                handed: Vec::new(),
+            };
+            assert!(if matches!(cache_step, Cache::Kept) {
+                super::neutralize_retained_cache(&roots, id, &mut runner).unwrap()
+            } else {
+                super::neutralize_retained_cache_owned_by_uid_in(
+                    &roots,
+                    id,
+                    owner.uid(),
+                    &mut runner,
+                )
+                .unwrap()
+            });
+            // The walk ran, and on nothing but the sandbox's own cache.
+            assert_eq!(std::fs::metadata(&cache).unwrap().mode() & 0o777, 0o770);
+            assert!(runner.handed.contains(&PathBuf::from(&cache)));
+            for path in runner.handed {
+                assert!(path.starts_with(&cache), "{path:?}");
+            }
+            assert_eq!(
+                std::fs::read(instance.join("rootfs.ext4")).unwrap(),
+                b"sandbox rootfs"
+            );
+        }
     }
 
     assert_eq!(tree_record(&volumes), before);
     for removed in [&alternate_jail, &ssh_relay, &gateway, &run, &jail] {
         assert!(!Path::new(removed).exists(), "{removed}");
     }
-    for path in fixed.iter().chain(&cgroups) {
+    let named = fixed.iter().chain(&cgroups).map(String::as_str);
+    for path in named.chain(node_roots) {
         assert!(
             !Path::new(path).starts_with(paths::VOLUME_CACHE_DIR),
             "{path} lies in the volume tree"
@@ -997,4 +1088,239 @@ fn sandbox_cleanup_leaves_the_volume_tree_whole(#[case] keep_filesystem: bool) {
             "{path} holds the volume tree"
         );
     }
+}
+
+#[test]
+fn retained_cache_for_a_lease_rewrites_only_that_uid() {
+    /// Records the uid each ownership rewrite is limited to, and changes nothing.
+    struct Uids(Vec<Option<u32>>);
+    impl super::CleanupCommandRunner for Uids {
+        fn run(&mut self, program: &str, _: &[&str]) -> Result<String, super::CleanupCommandError> {
+            panic!("the fixture has no snapshot: {program}");
+        }
+        fn remove_tree(&mut self, _: &Path) -> Result<(), super::CleanupCommandError> {
+            Ok(())
+        }
+        fn set_readonly(&mut self, path: &Path, _: bool) -> Result<(), super::CleanupCommandError> {
+            panic!("the fixture has no snapshot: {path:?}");
+        }
+        fn rewrite_ownership(
+            &mut self,
+            _: &str,
+            _: bool,
+            uid: Option<u32>,
+        ) -> Result<(), super::CleanupCommandError> {
+            self.0.push(uid);
+            Ok(())
+        }
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().to_str().unwrap();
+    std::fs::create_dir(root.path().join("sandbox")).unwrap();
+    let roots = super::SandboxRoots {
+        run: dir,
+        cache: dir,
+        jail: dir,
+        ssh_relay: dir,
+        net_gateway: dir,
+    };
+    let mut runner = Uids(Vec::new());
+    assert!(
+        super::neutralize_retained_cache_owned_by_uid_in(&roots, "sandbox", 4242, &mut runner)
+            .unwrap()
+    );
+    assert_eq!(
+        runner.0,
+        [Some(4242)],
+        "the ownership rewrite must be limited to the uid of the lease"
+    );
+}
+
+#[test]
+fn teardown_detaches_the_loop_devices_backed_under_the_cache_root_it_is_given() {
+    use crate::host_command::Command;
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::{ExitStatus, Output};
+
+    let root = tempfile::tempdir().unwrap();
+    let cache = root.path().canonicalize().unwrap();
+    let id = "018f03b0-1832-7000-8000-000000000001";
+    let listing = format!(
+        "/dev/loop7: [0802]:12 ({}/{id}/instance/rootfs.ext4)\n",
+        cache.display()
+    );
+    // Answers every command from the fixture: none reaches the host.
+    let mut ran = Vec::new();
+    let output = |command: &mut Command, _: Duration, _: &[u8]| {
+        let mut line = vec![command.get_program().to_str().unwrap().to_string()];
+        line.extend(
+            command
+                .get_args()
+                .map(|arg| arg.to_str().unwrap().to_string()),
+        );
+        let line = line.join(" ");
+        let stdout = if line == "losetup -a" {
+            listing.clone().into_bytes()
+        } else {
+            Vec::new()
+        };
+        ran.push(line);
+        Ok(Output {
+            status: ExitStatus::from_raw(0),
+            stdout,
+            stderr: Vec::new(),
+        })
+    };
+    let (errors, _) =
+        super::teardown_encrypted_volumes_with(&cache, id, output, |_| Ok(Vec::new()));
+    assert_eq!(errors, Vec::<String>::new());
+    assert_eq!(
+        ran,
+        [
+            "dmsetup ls",
+            "dmsetup mknodes",
+            "losetup -a",
+            "losetup -d /dev/loop7"
+        ]
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_device_scan_resolves_the_cache_root_it_is_given() {
+    let root = tempfile::tempdir().unwrap();
+    let instance = root.path().join("instance");
+    std::fs::create_dir(&instance).unwrap();
+    // A link to itself cannot be resolved, so the scan has to say so.
+    let cache = root.path().join("cache");
+    symlink("cache", &cache).unwrap();
+
+    let error = super::device_teardown_needed(&cache, &instance).unwrap_err();
+
+    assert!(
+        error
+            .to_string()
+            .starts_with(&format!("resolve {}: ", cache.display())),
+        "{error}"
+    );
+}
+
+#[rstest::rstest]
+#[case::rewritten_now(false)]
+#[case::left_to_the_slot_reset(true)]
+#[tokio::test]
+async fn a_cleanup_that_keeps_the_files_rewrites_the_cache_ownership(
+    #[case] after_slot_release: bool,
+) {
+    use crate::lifecycle_limiter::{LifecycleLimiter, LifecycleMethod};
+    use std::sync::{Arc, Mutex};
+
+    type Recorded = Arc<Mutex<Vec<(String, Option<u32>)>>>;
+    /// Records each ownership rewrite, and changes nothing.
+    struct Rewrites(Recorded);
+    impl super::CleanupCommandRunner for Rewrites {
+        fn run(&mut self, program: &str, _: &[&str]) -> Result<String, super::CleanupCommandError> {
+            panic!("the fixture has no snapshot: {program}");
+        }
+        fn remove_tree(&mut self, _: &Path) -> Result<(), super::CleanupCommandError> {
+            Ok(())
+        }
+        fn set_readonly(&mut self, path: &Path, _: bool) -> Result<(), super::CleanupCommandError> {
+            panic!("the fixture has no snapshot: {path:?}");
+        }
+        fn rewrite_ownership(
+            &mut self,
+            root: &str,
+            _: bool,
+            uid: Option<u32>,
+        ) -> Result<(), super::CleanupCommandError> {
+            self.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push((root.to_string(), uid));
+            Ok(())
+        }
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir(root.path().join("sandbox")).unwrap();
+    // The step runs on a blocking thread and takes roots that are 'static.
+    let dir: &'static str = root.path().to_str().unwrap().to_string().leak();
+    let roots: &'static super::SandboxRoots<'static> = Box::leak(Box::new(super::SandboxRoots {
+        run: dir,
+        cache: dir,
+        jail: dir,
+        ssh_relay: dir,
+        net_gateway: dir,
+    }));
+    let permit = LifecycleLimiter::from_env()
+        .acquire(LifecycleMethod::CleanupSandbox)
+        .await
+        .unwrap();
+    let rewrites = Arc::default();
+    let (mut errors, mut actions) = (Vec::new(), Vec::new());
+
+    super::keep_retained_cache(
+        roots,
+        "sandbox",
+        after_slot_release,
+        &permit,
+        Rewrites(Arc::clone(&rewrites)),
+        &mut errors,
+        &mut actions,
+    )
+    .await;
+
+    let (rewritten, action) = if after_slot_release {
+        (
+            Vec::new(),
+            "Deferred retained cache ownership cleanup until after slot release",
+        )
+    } else {
+        (
+            vec![(format!("{dir}/sandbox"), None)],
+            "Neutralized retained cache ownership for sandbox",
+        )
+    };
+    assert_eq!(*rewrites.lock().unwrap(), rewritten);
+    assert_eq!(actions, [action]);
+    assert_eq!(errors, Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn the_kept_cache_check_reads_the_cache_root_it_is_given() {
+    use crate::lifecycle_limiter::{LifecycleLimiter, LifecycleMethod};
+    use std::os::unix::fs::MetadataExt;
+
+    let root = tempfile::tempdir().unwrap();
+    let kept = root.path().join("sandbox");
+    std::fs::create_dir(&kept).unwrap();
+    // The tree belongs to the user that runs the test.
+    let uid = std::fs::metadata(&kept).unwrap().uid();
+    // The check runs on a blocking thread and takes roots that are 'static.
+    let dir: &'static str = root.path().to_str().unwrap().to_string().leak();
+    let roots: &'static super::SandboxRoots<'static> = Box::leak(Box::new(super::SandboxRoots {
+        run: dir,
+        cache: dir,
+        jail: dir,
+        ssh_relay: dir,
+        net_gateway: dir,
+    }));
+    let permit = LifecycleLimiter::from_env()
+        .acquire(LifecycleMethod::CleanupSandbox)
+        .await
+        .unwrap();
+
+    let checked =
+        super::verify_retained_cache_not_owned_by_uid_blocking(roots, "sandbox", uid, &permit)
+            .await;
+
+    assert_eq!(
+        checked,
+        Err(format!(
+            "retained cache artifact is still owned by sandbox uid {uid}: {}",
+            kept.display()
+        ))
+    );
 }
