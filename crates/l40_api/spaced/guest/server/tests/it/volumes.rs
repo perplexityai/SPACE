@@ -1708,6 +1708,37 @@ async fn a_guest_that_is_not_ready_refuses_and_calls_no_system() {
     assert_eq!(system.all_calls(), 0);
 }
 
+/// A Linux guest that is given no other volumes serves the calls. The host
+/// says that the slot is empty, so the calls are refused on that answer and
+/// touch no mount of the machine that runs the test.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_linux_guest_serves_the_volume_calls_by_default() {
+    let guest = Guest::start_with(|_| {}).await;
+    guest.host_holds(0, None);
+
+    let mount = guest
+        .volumes()
+        .mount(mount_request("/data", VolumeAccess::Write))
+        .await
+        .expect_err("the slot is empty");
+    let unmount = guest
+        .volumes()
+        .unmount(unmount_request())
+        .await
+        .expect_err("the slot is empty");
+
+    for status in [mount, unmount] {
+        assert_eq!(
+            VolumeFailure::from_status(&status),
+            Some(VolumeFailure::SlotMismatch),
+            "{status:?}"
+        );
+    }
+    assert_eq!(guest.asked_slots(), [0, 0]);
+    guest.stop().await;
+}
+
 #[tokio::test]
 async fn a_guest_without_volumes_names_the_capability_and_does_not_claim_it() {
     let guest = Guest::start(None).await;
