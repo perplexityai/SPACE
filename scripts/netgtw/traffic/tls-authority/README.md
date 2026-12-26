@@ -79,8 +79,10 @@ generates its own keys and leaf certificates. Origin peers serve the public
 and the matching `MODULE.bazel` `http_file` entries pin the source revision and
 SHA-256 of the chain, key and license. The pinned
 certificate expires **2027-02-03** (UTC); renewal requires updating the reviewed pins.
-An expired or unverifiable identity fails the suite. Downloads and private keys
-stay in temporary directories and are removed after the run.
+An expired or unverifiable identity fails the suite. Standalone `run.py` keeps
+its downloads, including the private key, in a temporary directory that it
+removes after the run. The Bazel suite removes only its temporary copy; the
+fetched files stay in Bazel's caches and output base.
 
 The gateway verifies these peers with its existing public trust roots. The peer
 certificate arguments only configure fixture servers and never reach the gateway.
