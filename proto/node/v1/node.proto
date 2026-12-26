@@ -1393,10 +1393,11 @@ message GetVolumeSlotResponse {
   // held under the hypervisor's number was not the registered one.
   bool file_read = 2;
   VolumeSlotHeld held = 3;
-  // Set with MOUNTABLE and LEAVING: the volume, and the counter of the
-  // command that the last call to the guest is part of.
+  // Set with MOUNTABLE and LEAVING.
   string volume_id = 4;
-  uint64 counter = 5;
+  // The attachment of the volume in the slot. Empty while the node has none
+  // to report.
+  string attachment_id = 5;
   // The sandbox and the execution that the answer speaks for. The execution
   // was the sandbox's current one after both parts were read.
   string sandbox_id = 6;

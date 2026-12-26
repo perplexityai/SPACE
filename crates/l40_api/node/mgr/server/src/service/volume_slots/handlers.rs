@@ -114,20 +114,20 @@ fn slot_answer(
         Look::Made(shown) => (true, shown),
     };
     let empty = file_read && shown.is_none();
-    let (held, volume_id, counter) = match memory {
+    let (held, volume_id) = match memory {
         Some(SlotAnswer::Held(holder)) => {
             let held = if holder.leaving {
                 VolumeSlotHeld::Leaving
             } else {
                 VolumeSlotHeld::Mountable
             };
-            (held, holder.volume_id, holder.counter)
+            (held, holder.volume_id)
         }
-        Some(SlotAnswer::Empty) | None if empty => (VolumeSlotHeld::None, String::new(), 0),
+        Some(SlotAnswer::Empty) | None if empty => (VolumeSlotHeld::None, String::new()),
         // A slot kept for a volume with no call to the guest yet, or no
         // proof that the slot is empty.
         Some(SlotAnswer::Empty | SlotAnswer::NotKnown) | None => {
-            (VolumeSlotHeld::NotKnown, String::new(), 0)
+            (VolumeSlotHeld::NotKnown, String::new())
         }
     };
     GetVolumeSlotResponse {
@@ -135,7 +135,8 @@ fn slot_answer(
         file_read,
         held: held.into(),
         volume_id,
-        counter,
+        // The holder names no attachment yet.
+        attachment_id: String::new(),
         sandbox_id,
         execution_id,
     }

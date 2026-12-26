@@ -614,7 +614,7 @@ fn without_the_file(sandbox_id: &str, fence: &ExecutionFence) -> GetVolumeSlotRe
         file_read: false,
         held: VolumeSlotHeld::NotKnown.into(),
         volume_id: String::new(),
-        counter: 0,
+        attachment_id: String::new(),
         sandbox_id: sandbox_id.to_owned(),
         execution_id: fence.execution_id.clone(),
     }
@@ -1027,7 +1027,10 @@ async fn what_changes_in_the_middle_of_a_look_is_not_known(
         let answer = read_while_memory_changes(before.clone(), after.clone(), shown).await;
 
         assert_eq!(answer.held(), VolumeSlotHeld::NotKnown, "{shown:?}");
-        assert_eq!((answer.volume_id.as_str(), answer.counter), ("", 0));
+        assert_eq!(
+            (answer.volume_id.as_str(), answer.attachment_id.as_str()),
+            ("", "")
+        );
         assert!(answer.file_read);
     }
 }
@@ -1040,7 +1043,7 @@ async fn what_stays_over_a_look_is_answered() {
 
     let answer = read_while_memory_changes(holds(3, false), holds(3, false), None).await;
     assert_eq!(answer.held(), VolumeSlotHeld::Mountable);
-    assert_eq!(answer.counter, 3);
+    assert_eq!(answer.volume_id, "data");
 }
 
 #[rstest::rstest]

@@ -212,15 +212,15 @@ fn holder(leaving: bool) -> Option<SlotAnswer> {
     }))
 }
 
-fn held(look: Look, memory: Option<SlotAnswer>) -> (VolumeSlotHeld, String, u64) {
+fn held(look: Look, memory: Option<SlotAnswer>) -> (VolumeSlotHeld, String, String) {
     let answer = answer(look, memory);
-    (answer.held(), answer.volume_id, answer.counter)
+    (answer.held(), answer.volume_id, answer.attachment_id)
 }
 
 #[test]
 fn a_slot_is_empty_only_when_the_look_shows_the_placeholder_and_no_volume_is_held() {
-    let empty = (VolumeSlotHeld::None, String::new(), 0);
-    let not_known = (VolumeSlotHeld::NotKnown, String::new(), 0);
+    let empty = (VolumeSlotHeld::None, String::new(), String::new());
+    let not_known = (VolumeSlotHeld::NotKnown, String::new(), String::new());
     // No memory is the node manager after its restart.
     for memory in [None, Some(SlotAnswer::Empty)] {
         assert_eq!(held(Look::Made(None), memory.clone()), empty, "{memory:?}");
@@ -243,11 +243,11 @@ fn a_held_volume_is_mountable_or_leaving_by_the_last_call_to_the_guest() {
     for look in [Look::NotMade, Look::Made(None), Look::Made(Some(NUMBERS))] {
         assert_eq!(
             held(look, holder(false)),
-            (VolumeSlotHeld::Mountable, volume(), 7)
+            (VolumeSlotHeld::Mountable, volume(), String::new())
         );
         assert_eq!(
             held(look, holder(true)),
-            (VolumeSlotHeld::Leaving, volume(), 7)
+            (VolumeSlotHeld::Leaving, volume(), String::new())
         );
     }
 }
