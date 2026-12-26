@@ -494,3 +494,82 @@ async fn every_volume_refusal_says_what_to_do() {
         assert!(message.contains(action), "{message}");
     }
 }
+
+#[tokio::test]
+async fn an_allocation_made_elsewhere_is_followed_by_a_new_measurement() {
+    let root = tempfile::tempdir().unwrap();
+    let admission = node_over(root.path());
+    list(&admission).await;
+    let before = admission.decision().measurement;
+    assert!(before.is_some());
+
+    admission.refresh_after_external_allocation().await;
+
+    // This host's own reading, or none: never the one from before.
+    assert_ne!(admission.decision().measurement, before);
+}
+
+#[test]
+fn every_operation_has_its_own_name() {
+    use DiskAllocationOperation::*;
+    for (operation, name) in [
+        (PrepareSandbox, "prepare_sandbox"),
+        (PrepareRetainedSandbox, "prepare_retained_sandbox"),
+        (PrepareExternalRootfs, "prepare_external_rootfs"),
+        (BtrfsReceiveInstance, "btrfs_receive_instance"),
+        (VolumeAttach, "attach_volume"),
+    ] {
+        assert_eq!(operation.as_str(), name);
+    }
+}
+
+#[tokio::test]
+async fn a_volume_refused_for_another_reason_keeps_that_name() {
+    let admission = node_with(500, 0).await;
+    let _unknown = admission.hold_unknown_reservation();
+    assert_eq!(
+        outcome(admission.reserve_volume_attach(GIB)),
+        CacheDiskAdmissionReason::DiskUnknownStale.as_str()
+    );
+}
+
+#[tokio::test]
+async fn the_volume_sum_and_unreadable_count_are_gauges() {
+    let admission = node_with(500, 3).await;
+    let mut decision = admission.decision();
+    decision.unreadable_volume_entries = 2;
+    let gauges = pplx_space_metrics_emit::test_capture::capture_values(|| {
+        crate::disk_admission::cache_handle::emit_cache_disk_admission_metrics(&decision);
+    });
+    let gauge = |name: &str| {
+        gauges
+            .iter()
+            .find(|gauge| gauge.name == name)
+            .map(|gauge| gauge.value)
+    };
+    assert_eq!(
+        gauge("node.sandbox_admission.ssd_volume_unwritten_bytes"),
+        Some((3 * GIB) as f64)
+    );
+    assert_eq!(
+        gauge("node.sandbox_admission.ssd_volume_unreadable_entries"),
+        Some(2.0)
+    );
+}
+
+#[tokio::test]
+async fn a_volume_whose_listing_task_fails_is_not_counted() {
+    let admission = node_with(500, 0).await;
+    let reservation = admission.reserve_volume_attach(GIB).unwrap();
+    // A runtime that has stopped drops the listing instead of running it.
+    let stopped = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let handle = stopped.handle().clone();
+    stopped.shutdown_background();
+    let release = {
+        let _inside = handle.enter();
+        admission.release_after_volume_create(reservation, VolumeEntry::Plain("a".into()))
+    };
+    assert!(matches!(release.await, VolumeRelease::NotCounted));
+}

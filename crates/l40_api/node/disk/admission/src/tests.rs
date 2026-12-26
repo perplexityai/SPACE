@@ -1329,3 +1329,78 @@ fn a_listing_counts_a_volume_only_once_it_is_published_with_free_space() {
     assert!(!counted(Ok(large_disk(500)), "b"));
     assert!(!counted(Err(CacheDiskProbeError::Statvfs), "a"));
 }
+
+#[test]
+fn a_write_file_that_cannot_be_looked_at_is_not_taken_for_one_not_made() {
+    let none = tempfile::tempdir().unwrap();
+    let files = none.path().join("files");
+    let root = tempfile::tempdir().unwrap();
+    let volume = layered_volume(root.path(), "a", 4096);
+    // Longer than a file name may be, so the look fails with another error.
+    let name = "d".repeat(300);
+    write_record(
+        &volume,
+        &format!(r#"{{"size_bytes":4096,"write":{{"data":"{name}","index":"i"}}}}"#),
+    );
+    assert_eq!(
+        counted_layered(&files, root.path()),
+        (544 * GIB + 20 * 1024, 1)
+    );
+}
+
+#[test]
+fn a_record_of_the_largest_readable_size_is_read() {
+    let none = tempfile::tempdir().unwrap();
+    let files = none.path().join("files");
+    let root = tempfile::tempdir().unwrap();
+    let volume = layered_volume(root.path(), "a", 4096);
+    let record = std::fs::read_to_string(volume.join("server.json")).unwrap();
+    write_record(
+        &volume,
+        &format!("{record}{}", " ".repeat((1 << 20) - record.len())),
+    );
+    assert_eq!(counted_layered(&files, root.path()).1, 0);
+}
+
+#[test]
+fn a_listing_as_old_as_the_limit_is_still_known() {
+    let root = tempfile::tempdir().unwrap();
+    let monitor = monitor_over(root.path());
+    list_with_free(&monitor, large_disk(500));
+    let at_limit = monitor.listed.lock().unwrap().unwrap().listed_at + DEFAULT_MEASUREMENT_TTL;
+    probe_reads(&monitor, large_disk(500));
+    let unknown_at = |now| monitor.evaluate_cached_at(now, config(), 0).volumes_unknown;
+    assert!(!unknown_at(at_limit));
+    assert!(unknown_at(at_limit + std::time::Duration::from_nanos(1)));
+}
+
+#[test]
+fn refreshing_the_volume_files_lists_them_again() {
+    let root = tempfile::tempdir().unwrap();
+    let monitor = monitor_over(root.path());
+    sparse_volume(root.path(), "a", GIB);
+    monitor.refresh_volume_files();
+    // What was listed, whether or not this host has free space to read.
+    assert_eq!(monitor.volumes.lock().unwrap().unwritten_bytes, GIB);
+}
+
+#[test]
+fn a_listed_layered_volume_is_counted_under_its_own_kind_only() {
+    let none = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    layered_volume(root.path(), "a", 4096);
+    let monitor = monitor_over(&none.path().join("files"))
+        .with_layered_volume_root(root.path().to_path_buf());
+    let mut found = None;
+    monitor.refresh_volume_files_then(
+        || Ok(large_disk(500)),
+        |counted| {
+            found = Some([
+                counted.contains(&VolumeEntry::Layered("a".into())),
+                counted.contains(&VolumeEntry::Plain("a".into())),
+                counted.contains(&VolumeEntry::Layered("b".into())),
+            ]);
+        },
+    );
+    assert_eq!(found, Some([true, false, false]));
+}
