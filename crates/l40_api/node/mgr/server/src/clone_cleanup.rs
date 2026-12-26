@@ -9,6 +9,11 @@
 //! mount number of each name is checked first. Nothing is unmounted. What was
 //! removed before the mount was met stays removed.
 //! A subvolume is deleted whole, after the check of its own number only.
+//! A check that cannot be made, because a number cannot be read or a
+//! directory or name to compare cannot be opened, is logged once for the
+//! removal, which goes on as it would without that check. Only two numbers
+//! that were read and differ refuse.
+use std::cell::Cell;
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io;
@@ -68,28 +73,74 @@ fn mount_number(_file: &File) -> io::Result<u64> {
     Ok(0)
 }
 
-/// Refuses `file`, which is `name`, if it is not on the mount numbered `mount`.
-fn require_mount(file: &File, mount: u64, name: &OsStr) -> Result<(), CloneDisposalError> {
-    if mount_number(file)? != mount {
-        return Err(CloneDisposalError::Mounted { path: name.into() });
-    }
-    Ok(())
+/// The mount checks of one removal.
+#[derive(Default)]
+struct Mounts {
+    /// Whether a check that could not be made was logged.
+    unchecked: Cell<bool>,
 }
 
-/// [`require_mount`] for a name of any type, without opening what it names.
+impl Mounts {
+    fn unchecked(&self, error: &io::Error) {
+        if !self.unchecked.replace(true) {
+            tracing::warn!(%error, "a mount check could not be made; the removal goes on");
+        }
+    }
+
+    /// The mount number of `file`, if it can be read.
+    fn number(&self, file: &File) -> Option<u64> {
+        #[cfg(all(test, target_os = "linux"))]
+        let read = tests::mount_stand_in(file).unwrap_or_else(|| mount_number(file));
+        #[cfg(not(all(test, target_os = "linux")))]
+        let read = mount_number(file);
+        read.map_err(|error| self.unchecked(&error)).ok()
+    }
+
+    /// Refuses `file`, which is `name`, if its number was read and is not
+    /// `mount`, the number read for what holds it.
+    fn require(
+        &self,
+        file: &File,
+        mount: Option<u64>,
+        name: &OsStr,
+    ) -> Result<(), CloneDisposalError> {
+        let Some(mount) = mount else {
+            return Ok(());
+        };
+        if self.number(file).is_some_and(|number| number != mount) {
+            return Err(CloneDisposalError::Mounted { path: name.into() });
+        }
+        Ok(())
+    }
+}
+
+/// [`Mounts::require`] for a name of any type, without opening what it names.
 /// False if there is no such name.
 #[cfg(target_os = "linux")]
-fn check_name(directory: &File, name: &OsStr, mount: u64) -> Result<bool, CloneDisposalError> {
+fn check_name(
+    directory: &File,
+    name: &OsStr,
+    mount: Option<u64>,
+    mounts: &Mounts,
+) -> Result<bool, CloneDisposalError> {
     let pinned = OFlag::O_PATH | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
     match openat(directory, name, pinned, Mode::empty()) {
-        Ok(fd) => require_mount(&File::from(fd), mount, name).map(|()| true),
+        Ok(fd) => mounts.require(&File::from(fd), mount, name).map(|()| true),
         Err(nix::errno::Errno::ENOENT) => Ok(false),
-        Err(error) => Err(error.into()),
+        Err(error) => {
+            mounts.unchecked(&error.into());
+            Ok(true)
+        }
     }
 }
 
 #[cfg(not(target_os = "linux"))]
-fn check_name(_directory: &File, _name: &OsStr, _mount: u64) -> Result<bool, CloneDisposalError> {
+fn check_name(
+    _directory: &File,
+    _name: &OsStr,
+    _mount: Option<u64>,
+    _mounts: &Mounts,
+) -> Result<bool, CloneDisposalError> {
     Ok(true)
 }
 
@@ -155,9 +206,11 @@ pub(crate) fn dispose_with_hook(
     let mut budget = Budget {
         remaining: 100_000,
         deadline: Instant::now() + Duration::from_secs(60),
+        mounts: Mounts::default(),
     };
     let name = OsStr::new(id);
-    require_mount(&root, mount_number(&cache)?, name)?;
+    let mount = budget.mounts.number(&cache);
+    budget.mounts.require(&root, mount, name)?;
     remove_contents(&root, &mut budget, 0).map_err(|error| error.under(name))?;
     // Every content mutation used the pinned root. The final directory unlink
     // cannot traverse a replacement, and must not report success for one.
@@ -200,6 +253,7 @@ fn remove_run_directory(run: &Path, id: &str) -> Result<(), CloneDisposalError> 
 struct Budget {
     remaining: usize,
     deadline: Instant,
+    mounts: Mounts,
 }
 
 /// Bounded descriptor-relative disposal shared by published cache cleanup.
@@ -221,11 +275,22 @@ pub(crate) fn destroy_pinned_subvolume(directory: &File) -> Result<bool, CloneDi
 #[cfg(target_os = "linux")]
 fn require_no_mount_on(directory: &File) -> Result<(), CloneDisposalError> {
     use std::os::fd::AsRawFd;
+    let mounts = Mounts::default();
     let pinned = OFlag::O_PATH | OFlag::O_CLOEXEC;
-    let above = File::from(openat(directory, "..", pinned, Mode::empty())?);
-    if mount_number(directory)? != mount_number(&above)? {
+    let above = match openat(directory, "..", pinned, Mode::empty()) {
+        Ok(fd) => File::from(fd),
+        Err(error) => {
+            mounts.unchecked(&error.into());
+            return Ok(());
+        }
+    };
+    let (Some(inside), Some(outside)) = (mounts.number(directory), mounts.number(&above)) else {
+        return Ok(());
+    };
+    if inside != outside {
         // Only for the message.
-        let path = std::fs::read_link(format!("/proc/self/fd/{}", directory.as_raw_fd()))?;
+        let path = std::fs::read_link(format!("/proc/self/fd/{}", directory.as_raw_fd()))
+            .unwrap_or_else(|_| PathBuf::from("the pinned directory"));
         return Err(CloneDisposalError::Mounted { path });
     }
     Ok(())
@@ -267,12 +332,17 @@ pub(crate) fn remove_identified_at(
     name: &OsStr,
     expected: Option<(u64, u64)>,
 ) -> Result<bool, CloneDisposalError> {
-    let mount = mount_number(parent)?;
+    let mut budget = Budget {
+        remaining: 100_000,
+        deadline: Instant::now() + Duration::from_secs(60),
+        mounts: Mounts::default(),
+    };
+    let mount = budget.mounts.number(parent);
     let directory = match openat(parent, name, DIRECTORY, Mode::empty()) {
         Ok(fd) => File::from(fd),
         Err(nix::errno::Errno::ENOENT) => return Ok(false),
         Err(nix::errno::Errno::ENOTDIR | nix::errno::Errno::ELOOP) if expected.is_none() => {
-            check_name(parent, name, mount)?;
+            check_name(parent, name, mount, &budget.mounts)?;
             unlink(parent, name, UnlinkatFlags::NoRemoveDir)?;
             return Ok(true);
         }
@@ -284,11 +354,7 @@ pub(crate) fn remove_identified_at(
             return Err(CloneDisposalError::RootIdentity);
         }
     }
-    require_mount(&directory, mount, name)?;
-    let mut budget = Budget {
-        remaining: 100_000,
-        deadline: Instant::now() + Duration::from_secs(60),
-    };
+    budget.mounts.require(&directory, mount, name)?;
     if !delete_subvolume_tree(&directory, &mut budget, 0).map_err(|error| error.under(name))? {
         let original = directory.metadata()?;
         remove_contents(&directory, &mut budget, 0).map_err(|error| error.under(name))?;
@@ -335,7 +401,7 @@ fn walk_contents(
     if depth > 64 || Instant::now() >= budget.deadline {
         return Err(CloneDisposalError::BudgetExhausted);
     }
-    let mount = mount_number(root)?;
+    let mount = budget.mounts.number(root);
     // Open an independent directory stream: dup shares the directory offset.
     let mut entries = nix::dir::Dir::openat(root, ".", DIRECTORY, Mode::empty())?;
     for entry in entries.iter() {
@@ -355,7 +421,7 @@ fn walk_contents(
         match openat(root, name, DIRECTORY, Mode::empty()) {
             Ok(fd) => {
                 let child = File::from(fd);
-                require_mount(&child, mount, file_name)?;
+                budget.mounts.require(&child, mount, file_name)?;
                 if !delete_subvolume_tree(&child, budget, depth + 1)
                     .map_err(|error| error.under(file_name))?
                 {
@@ -368,7 +434,7 @@ fn walk_contents(
             }
             Err(nix::errno::Errno::ENOTDIR | nix::errno::Errno::ELOOP) => {
                 // unlinkat does not follow a symlink or mutate a hardlink's target.
-                if !subvolumes_only && check_name(root, file_name, mount)? {
+                if !subvolumes_only && check_name(root, file_name, mount, &budget.mounts)? {
                     unlink(root, file_name, UnlinkatFlags::NoRemoveDir)?;
                 }
             }

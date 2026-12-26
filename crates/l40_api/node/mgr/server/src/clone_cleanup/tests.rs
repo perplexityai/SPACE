@@ -29,6 +29,7 @@ fn disposal_budget_bounds_work_and_a_retry_finishes_partial_cleanup() {
     let mut budget = Budget {
         remaining: 1,
         deadline: Instant::now() + Duration::from_secs(60),
+        mounts: Mounts::default(),
     };
     assert!(matches!(
         remove_contents(&root, &mut budget, 0),
@@ -38,6 +39,7 @@ fn disposal_budget_bounds_work_and_a_retry_finishes_partial_cleanup() {
     let mut retry_budget = Budget {
         remaining: 3,
         deadline: Instant::now() + Duration::from_secs(60),
+        mounts: Mounts::default(),
     };
     remove_contents(&root, &mut retry_budget, 0).unwrap();
     assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
@@ -154,6 +156,7 @@ fn every_try_that_the_time_budget_cuts_leaves_less() {
         let mut budget = Budget {
             remaining: usize::MAX,
             deadline: Instant::now() + Duration::from_millis(5),
+            mounts: Mounts::default(),
         };
         let result = remove_contents(&root, &mut budget, 0);
         let now = std::fs::read_dir(temp.path()).unwrap().count();
@@ -332,4 +335,140 @@ fn an_identity_of_a_folder_removes_neither_a_file_nor_a_link() {
             && link_kept,
         "file: {file_result} kept={file_kept}; link: {link_result} kept={link_kept}"
     );
+}
+
+type MountNumbers = Box<dyn FnMut(&File) -> Option<io::Result<u64>>>;
+
+thread_local! {
+    static MOUNT_NUMBERS: std::cell::RefCell<Option<MountNumbers>> = const {
+        std::cell::RefCell::new(None)
+    };
+}
+
+/// Lets a test stand in for the read of a mount number on its own thread.
+#[cfg(target_os = "linux")]
+pub(super) fn mount_stand_in(file: &File) -> Option<io::Result<u64>> {
+    MOUNT_NUMBERS.with_borrow_mut(|read| read.as_mut().and_then(|read| read(file)))
+}
+
+#[cfg(target_os = "linux")]
+fn no_mount_number_can_be_read() {
+    MOUNT_NUMBERS.set(Some(Box::new(|_| {
+        Some(Err(io::Error::other("no mount number")))
+    })));
+}
+
+/// A directory with a directory, a file in it and a link.
+#[cfg(target_os = "linux")]
+fn fill(top: &Path) {
+    std::fs::create_dir_all(top.join("sub/deeper")).unwrap();
+    std::fs::write(top.join("sub/deeper/file"), b"held").unwrap();
+    std::os::unix::fs::symlink("nowhere", top.join("sub/link")).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn disposal_goes_on_when_no_mount_number_can_be_read() {
+    let prepared = Prepared::new();
+    fill(&prepared.root.join("cache/target"));
+    no_mount_number_can_be_read();
+    dispose(
+        &prepared.root.join("cache"),
+        &prepared.root.join("run"),
+        "target",
+        Some(&prepared.identity),
+    )
+    .unwrap();
+    assert!(!there(&prepared.root.join("cache/target")));
+    assert!(!there(&prepared.root.join("run/target")));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_removal_by_name_goes_on_when_no_mount_number_can_be_read() {
+    let temp = tempfile::tempdir().unwrap();
+    fill(&temp.path().join("top"));
+    std::fs::write(temp.path().join("file"), b"held").unwrap();
+    no_mount_number_can_be_read();
+    let parent = File::open(temp.path()).unwrap();
+    for name in ["top", "file"] {
+        assert!(remove_at(&parent, name.as_ref()).unwrap());
+        assert!(!there(&temp.path().join(name)));
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_pinned_subvolume_is_deleted_when_no_mount_number_can_be_read() {
+    let temp = tempfile::tempdir().unwrap();
+    SUBVOLUMES.set(Some(Box::new(|_| Ok(true))));
+    no_mount_number_can_be_read();
+    let pinned = File::open(temp.path()).unwrap();
+    assert!(destroy_pinned_subvolume(&pinned).unwrap());
+}
+
+/// `..` cannot be opened from a directory without search permission.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_pinned_subvolume_is_deleted_when_the_directory_above_cannot_be_opened() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("pinned");
+    std::fs::create_dir(&path).unwrap();
+    let pinned = File::open(&path).unwrap();
+    let mode = |mode| std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode));
+    mode(0o600).unwrap();
+    SUBVOLUMES.set(Some(Box::new(|_| Ok(true))));
+    let deleted = destroy_pinned_subvolume(&pinned);
+    mode(0o700).unwrap();
+    assert!(deleted.unwrap());
+}
+
+/// Also while the number of another directory cannot be read.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_mount_number_that_differs_still_refuses() {
+    fn refused<T: std::fmt::Debug>(result: Result<T, CloneDisposalError>, end: &str) {
+        assert!(
+            matches!(&result, Err(CloneDisposalError::Mounted { path }) if path.ends_with(end)),
+            "{result:?}"
+        );
+    }
+    MOUNT_NUMBERS.set(Some(Box::new(|file| {
+        let name = name_of(file);
+        Some(if name.ends_with("unread") {
+            Err(io::Error::other("no mount number"))
+        } else {
+            Ok(u64::from(name.ends_with("other")))
+        })
+    })));
+    SUBVOLUMES.set(Some(Box::new(|directory| {
+        assert!(!name_of(directory).ends_with("other"), "offered a mount");
+        Ok(false)
+    })));
+    for other in ["other", "sub/other"] {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(temp.path().join("top/sub")).unwrap();
+        std::fs::create_dir(temp.path().join("top/unread")).unwrap();
+        std::fs::write(temp.path().join("top").join(other), b"held").unwrap();
+        let parent = File::open(temp.path()).unwrap();
+        refused(remove_at(&parent, "top".as_ref()), other);
+        assert!(temp.path().join("top").join(other).is_file());
+    }
+    let prepared = Prepared::new();
+    std::fs::create_dir(prepared.root.join("cache/target/other")).unwrap();
+    refused(
+        dispose(
+            &prepared.root.join("cache"),
+            &prepared.root.join("run"),
+            "target",
+            Some(&prepared.identity),
+        ),
+        "target/other",
+    );
+    assert!(there(&prepared.root.join("cache/target/other")));
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::create_dir(temp.path().join("other")).unwrap();
+    let pinned = File::open(temp.path().join("other")).unwrap();
+    refused(destroy_pinned_subvolume(&pinned), "other");
 }

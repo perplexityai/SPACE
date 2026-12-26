@@ -180,6 +180,7 @@ fn a_walk_for_subvolumes_does_not_enter_a_mount() {
         let mut budget = Budget {
             remaining: 100,
             deadline: Instant::now() + Duration::from_secs(60),
+            mounts: Mounts::default(),
         };
         let root = File::open(&top).unwrap();
         assert_mounted(walk_contents(&root, &mut budget, 0, true), "volume");
