@@ -492,5 +492,16 @@ async fn a_success_that_ends_with_json_null_is_stored_and_read_with_no_result() 
             .ok_or("the operation exists")?;
         assert_eq!(admin.result, None, "admin, {stored}");
     }
+    for kept in [serde_json::json!({}), serde_json::json!(false)] {
+        sqlx::query(sql!(
+            "UPDATE public_operations SET result_json = $2 WHERE operation_id = $1"
+        ))
+        .bind(operation.id.as_uuid())
+        .bind(&kept)
+        .execute(&db.pool)
+        .await?;
+        let admin = store.fetch_operation_admin(operation.id).await?;
+        assert_eq!(admin.and_then(|admin| admin.result), Some(kept));
+    }
     Ok(())
 }

@@ -803,7 +803,7 @@ impl PublicOperationStore {
         crate::metrics::operations::claimed(api_product.as_str(), kind.as_str());
         Ok(CreateClaimedPublicOperationResult::Claimed {
             claim_token,
-            operation,
+            operation: Box::new(operation),
         })
     }
 
@@ -1777,7 +1777,7 @@ pub enum CreateClaimedPublicOperationResult {
     /// its outcome (complete/fail/release) under `claim_token`.
     Claimed {
         claim_token: String,
-        operation: ClaimedPublicOperation,
+        operation: Box<ClaimedPublicOperation>,
     },
     /// An idempotent replay matched an existing operation; nothing was
     /// claimed.

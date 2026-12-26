@@ -191,7 +191,7 @@ impl Drop for DropFlag {
 
 enum Command {
     Probe(oneshot::Sender<()>),
-    Finish(OperationExecutionResult),
+    Finish(Box<OperationExecutionResult>),
 }
 
 fn work() -> (Hand, impl Future<Output = OperationExecutionResult>) {
@@ -212,7 +212,7 @@ fn work() -> (Hand, impl Future<Output = OperationExecutionResult>) {
                 Some(Command::Probe(reply)) => {
                     let _ = reply.send(());
                 }
-                Some(Command::Finish(result)) => return result,
+                Some(Command::Finish(result)) => return *result,
                 None => std::future::pending::<()>().await,
             }
         }
@@ -230,7 +230,7 @@ impl Hand {
     }
 
     fn finish(&self, result: OperationExecutionResult) {
-        let _ = self.commands.send(Command::Finish(result));
+        let _ = self.commands.send(Command::Finish(Box::new(result)));
     }
 }
 
@@ -601,7 +601,7 @@ async fn an_inline_claim_after_a_long_insert_is_fresh() -> TestDbResult<()> {
             claim_stale_after: SIX,
             ..OperationExecutionConfig::default()
         },
-        operation,
+        *operation,
         OperationExecutor::Dispatcher,
         async {
             OperationExecutionResult {
