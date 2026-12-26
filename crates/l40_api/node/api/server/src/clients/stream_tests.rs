@@ -29,6 +29,7 @@ async fn volume_calls_answer_unsupported_and_prove_nothing() {
         access: crate::proto::VolumeAccess::Write.into(),
         subpath: None,
         filesystem_uuid: "11111111-2222-4333-8444-555555555555".into(),
+        serve_counter: 0,
     };
     let trailing_slash = crate::proto::AttachVolumeRequest {
         path: "/data/".into(),
