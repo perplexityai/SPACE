@@ -218,8 +218,7 @@ pub async fn stack_files(
 /// same files.
 ///
 /// Once the call has succeeded, `read_at`, `read_at_into`, `data_stat` and `seek_data` of
-/// `upper_layer` are refused too, with an error of the kind `FileErrorKind::Moved` that has
-/// `MovedError` in its cause chain: make the call again on the returned file. That holds
+/// `upper_layer` are refused too, with the message "moved: use the returned object". That holds
 /// for every range, also an empty one or one past the end, and for a read that was waiting.
 /// A read of a log-structured upper that began before the switch may still end with the old
 /// bytes. `index`, `mapping_count`, `size` and `took_write` still answer from the old
@@ -276,7 +275,11 @@ pub(super) async fn stack_files_from(
     let mut uuids = lower_layers.uuids.clone();
     uuids.push(upper_layer.uuids.first().copied().unwrap_or_else(Uuid::nil));
     stacked.set_uuids(uuids)?;
-    // A write that left nothing in the files is not seen by the open above.
+    // A write that left nothing in the files is not seen by the open above, nor is it by
+    // `stop_writes_if_unwritten`.
+    if upper_layer.wrote.load(Ordering::SeqCst) {
+        stacked.wrote.store(true, Ordering::SeqCst);
+    }
     if upper_layer.took_write() {
         stacked.took_write.store(true, Ordering::SeqCst);
     }
