@@ -707,6 +707,11 @@ impl LSMTFile {
         }))
     }
 
+    /// The caller gives two fresh files that nobody else holds, and gets this by creating each
+    /// of them exclusively (as `std::fs::File::create_new` does). This function cannot check it:
+    /// `VirtualFile` does not say which file is behind it, and `LocalFile::open_rw` also opens a
+    /// file that is there. A call that shares a file with another can write over its header. A
+    /// refused call may leave a header; the caller throws the pair away.
     pub async fn create(
         rw_data_file: Arc<dyn VirtualFile>,
         rw_index_file: Option<Arc<dyn VirtualFile>>,

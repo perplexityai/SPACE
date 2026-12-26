@@ -240,9 +240,12 @@ pub(super) async fn write_header_block(
 }
 
 /// Not in the ported source: the error of a `create` whose index file has bytes after it
-/// wrote `written` to the data file, and the one change that it then makes to the data file.
+/// wrote `written` to the data file, and the one change that it may then make to the data
+/// file. A refused create never cuts or removes a file, so it may leave a header behind,
+/// and the caller throws the pair away.
 /// The first block of the index file says whose bytes they are:
-/// - `written` itself: the two files are one. It is cut to 0 bytes.
+/// - `written` itself: the two files are one. Nothing is changed: another `create` may use
+///   that file as its data file.
 /// - The index header of another `create`: that call's header is written back to the data
 ///   file, which this call wrote over. Nothing is cut.
 /// - Anything else, or a block that is not read whole: nothing is changed.
@@ -259,10 +262,10 @@ pub(super) async fn refuse_taken_index(
         Err(err) => return FileError::msg(format!("{unread}: {err}")),
     }
     if block == header_block(written) {
-        return match data_file.truncate(0).await {
-            Ok(()) => FileError::msg("create: the data file and the index file are one file"),
-            Err(err) => err,
-        };
+        return FileError::msg(
+            "create: the data file and the index file are one file; a refused create may leave \
+             a header, and the caller throws the pair away",
+        );
     }
     let Some(other) = data_header_of_index_block(&block) else {
         return FileError::msg(

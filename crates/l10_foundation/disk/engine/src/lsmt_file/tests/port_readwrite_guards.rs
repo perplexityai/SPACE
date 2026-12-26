@@ -115,7 +115,7 @@ async fn open_takes_an_index_header_that_is_built_from_the_data_header() {
 }
 
 #[tokio::test]
-async fn create_refuses_one_empty_file_as_both_files_and_leaves_it_empty() {
+async fn create_refuses_one_empty_file_as_both_files_and_cuts_nothing() {
     for layout in LAYOUTS {
         for two_handles in [false, true] {
             let upper = Upper::new();
@@ -129,9 +129,14 @@ async fn create_refuses_one_empty_file_as_both_files_and_leaves_it_empty() {
             let err = refused(create_file_rw(info).await);
             assert_message(
                 &err,
-                "create: the data file and the index file are one file",
+                "create: the data file and the index file are one file; a refused create may \
+                 leave a header, and the caller throws the pair away",
             );
-            assert_eq!(fs::metadata(upper.data_path()).unwrap().len(), 0);
+            assert_eq!(fs::metadata(upper.data_path()).unwrap().len(), 4096);
+            let mut again = LayerInfo::new(upper.data.clone(), Some(upper.index.clone()), MIB);
+            again.rw_layout = layout;
+            let err = refused(create_file_rw(again).await);
+            assert_message(&err, "create: the data file is not empty: 4096 bytes");
         }
     }
 }
