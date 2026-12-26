@@ -72,7 +72,8 @@ own process as a library.
   other numbers after the open, or whose program no longer says our ID and tag;
   `ThreadSync` also refuses what is not a block device with the endpoint's
   numbers. A volume whose record is failed is refused with its reason. A
-  serve repeated after its program is gone ends the old device first, and
+  serve repeated while the record still starts, after its program is gone,
+  ends the old device first, and
   the device that is made then has a new owner tag: an end of the old one that
   had no answer can still come, and it ends nothing of the new one.
 - A record that another holds locked for too long is busy, and nothing was
@@ -270,7 +271,8 @@ own process as a library.
   count of `disk.supervisor.flush_failure.unrecorded`. It waits at most
   `close_limit` in all, which has no default. When a write does not end in
   that time the error says that writes can still happen, and no other process
-  may take over. A repeat looks again.
+  may take over. A repeat looks again. A sync that waits behind another one
+  starts no flush once the close has begun; its call is `Closed`.
 
 A flush, and the last close, of a block device whose program stopped can wait
 without limit. So each sync runs on a thread of its own, the device is closed
@@ -291,6 +293,10 @@ program, for both sides. A program takes three requests:
   them.
 - `rest`: take no further write, unless the write file holds writes since
   the last seal. `rest` sends it.
+
+A caller that writes a layer's file never gives a file name of the volume
+to other bytes: the record refuses only names of the record that it
+replaces.
 
 `fail_flush` notes the failure in memory before it reads or waits, so no sync
 is done after it, also when the call is an error.
@@ -409,6 +415,11 @@ undo serves no volume again by itself.
   stays removed. This holds for the removal of a deleted volume too.
 - A tree with more than 512 directories one inside the other is left. The
   start keeps a tree of another boot already at more than 64.
+- A `rest` that answers `NotInTime` can leave its intent in the record, and
+  the next start of a supervisor finishes that rest, so a guest that went on
+  writing then gets errors. Before `rest` has its first caller, one way back
+  must be named: a call that takes the intent away when the program says that
+  it serves, or the rule that such a `rest` ends the serve.
 - No test cuts the power or checks the syncs of a removal.
 - A change of a record has no time limit of its own. A write that hangs keeps
   its thread and the gate; a runtime that shuts down can wait for it.

@@ -454,6 +454,7 @@ fn layer(number: u128, key: Option<&str>) -> Layer {
         size: 1,
         key: key.map(str::to_owned),
         stored: false,
+        object: None,
         local: key.is_none().then_some(LocalFile { file, digest }),
     }
 }
@@ -2432,7 +2433,7 @@ async fn a_stop_that_cannot_write_a_failed_flush_is_an_error_and_ends_nothing() 
     assert_eq!(phase_of(&rig, spec.id), Some(Phase::Serving));
     assert!(ends(&rig).is_empty());
     lock(&supervisor.inner.unwritable).remove(&spec.id);
-    supervisor.stop(spec.id, StopMode::Forced).await.unwrap();
+    let _ = supervisor.stop(spec.id, StopMode::Forced).await.unwrap();
     let failed = Phase::Failed(FailReason::FlushFailed);
     assert_eq!(phase_of(&rig, spec.id), Some(failed));
 }

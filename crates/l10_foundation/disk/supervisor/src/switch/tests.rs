@@ -542,6 +542,7 @@ fn fill(rig: &Rig, spec: &VolumeSpec) {
             size: 1,
             key: None,
             stored: false,
+            object: None,
             local: Some(local),
         });
     }

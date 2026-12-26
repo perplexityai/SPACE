@@ -2,7 +2,6 @@
 //! stand-in and the test fills. Every value is made up.
 
 use std::sync::Arc;
-use std::sync::LazyLock;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering::SeqCst;
 use std::time::Duration;
@@ -15,8 +14,6 @@ use pplx_space_metrics_emit::test_capture::{CounterCaptureGuard, capture_counter
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
-use tracing::Dispatch;
-use tracing::subscriber::NoSubscriber;
 use uuid::Uuid;
 
 use super::{DeviceSync as _, Synced, ThreadSync, is_the_device};
@@ -640,6 +637,7 @@ async fn a_replace_after_a_failed_flush_takes_no_layer_from_that_write_file() {
         size: 1,
         key: None,
         stored: false,
+        object: None,
         local: Some(LocalFile {
             file: "layer-77".to_owned(),
             digest: None,
@@ -730,6 +728,7 @@ async fn run(verb: Verb, step: Step, stopped: bool) -> String {
             size: 5,
             key: Some("key-1".to_owned()),
             stored: false,
+            object: None,
             local: None,
         }];
     }
@@ -1836,10 +1835,6 @@ impl tracing::field::Visit for ErrorLines {
     }
 }
 
-/// A second subscriber for the whole test process. With only one, `tracing`
-/// can keep, for every thread, what a thread with none says of a line.
-static BYSTANDER: LazyLock<Dispatch> = LazyLock::new(|| Dispatch::new(NoSubscriber::new()));
-
 impl tracing::Subscriber for ErrorLines {
     fn register_callsite(
         &self,
@@ -2260,7 +2255,7 @@ async fn a_late_sync_error_of_the_earlier_serve_fails_the_volume_after_a_seal() 
         tokio::task::yield_now().await;
     }
     rig.sync.syncs.held.store(false, SeqCst);
-    supervisor.stop(spec.id, StopMode::Forced).await.unwrap();
+    let _ = supervisor.stop(spec.id, StopMode::Forced).await.unwrap();
     supervisor.serve_again(spec.clone()).await.unwrap();
     let record = rig.record(spec.id).unwrap();
     for step in seal_steps(&rig, spec.id, &record, next_write(2001)) {
@@ -2277,7 +2272,7 @@ async fn a_good_sync_of_the_earlier_serve_does_not_seal_after_a_serve_again() {
     let rig = Rig::new();
     let (supervisor, spec) = served(&rig).await;
     let earlier = rig.record(spec.id).unwrap();
-    supervisor.stop(spec.id, StopMode::Forced).await.unwrap();
+    let _ = supervisor.stop(spec.id, StopMode::Forced).await.unwrap();
     supervisor.serve_again(spec.clone()).await.unwrap();
     let before = rig.record(spec.id);
     for refused in seal_steps(&rig, spec.id, &earlier, next_write(2001)) {
@@ -2304,8 +2299,11 @@ async fn a_sync_answers_at_its_limit_while_the_write_of_its_failure_hangs() {
     let serve = (record.device_id, record.owner_tag);
     supervisor.inner.note_flush_failed(spec.id, serve);
     let limit = Duration::from_millis(200);
+    let begin = std::time::Instant::now();
     let synced = timeout(2 * SECOND, supervisor.sync_device(spec.id, limit)).await;
     let synced = synced.expect("the sync passed its limit");
+    // A second of room for a slow machine.
+    assert!(begin.elapsed() < limit + SECOND, "{:?}", begin.elapsed());
     assert_eq!(synced.unwrap(), Synced::NotInTime);
     release.send(()).unwrap();
     until_failed(&rig, spec.id).await;
@@ -2348,7 +2346,10 @@ fn a_sync_answers_at_its_limit_while_the_read_of_its_record_hangs() {
         });
         has_begun.recv_timeout(10 * SECOND).unwrap();
         let limit = Duration::from_millis(200);
+        let begin = std::time::Instant::now();
         let synced = timeout(2 * SECOND, supervisor.sync_device(spec.id, limit)).await;
+        // A second of room for a slow machine.
+        assert!(begin.elapsed() < limit + SECOND, "{:?}", begin.elapsed());
         release.send(()).unwrap();
         blocker.await.unwrap();
         let synced = synced.expect("the sync passed its limit");
@@ -2560,4 +2561,34 @@ async fn a_later_serve_takes_no_good_flush_from_the_serve_before_it() {
     assert!(!marked(&rig, spec.id));
     let stopped = supervisor.stop(spec.id, StopMode::Forced).await.unwrap();
     assert!(matches!(stopped, StopOutcome::NotKnown(_)), "{stopped:?}");
+}
+
+#[tokio::test]
+async fn a_sync_that_waits_behind_another_starts_no_flush_after_a_close() {
+    let rig = Rig::new();
+    let (supervisor, spec) = served(&rig).await;
+    rig.sync.syncs.held.store(true, SeqCst);
+    let running = syncing(&rig, &supervisor, spec.id, 1).await;
+    let other = supervisor.clone();
+    let waiting = tokio::spawn(async move { other.sync_device(spec.id, Duration::MAX).await });
+    let queued = || {
+        let entries = supervisor.inner.entries();
+        entries
+            .get(&spec.id)
+            .is_some_and(|entry| entry.job.is_some())
+    };
+    while !queued() {
+        tokio::task::yield_now().await;
+    }
+    supervisor.close().await.unwrap();
+    rig.sync.syncs.release.notify_one();
+    // The close wrote that writes are in doubt, so this one is not done.
+    let ran = running.await.unwrap();
+    assert!(matches!(ran, Err(Error::Closed)), "{ran:?}");
+    // A flush that began now would take this and answer.
+    rig.sync.syncs.release.notify_one();
+    let waited = timeout(10 * SECOND, waiting).await;
+    let waited = waited.expect("the second call did not end").unwrap();
+    assert!(matches!(waited, Err(Error::Closed)), "{waited:?}");
+    assert_eq!(rig.sync.syncs.asked.load(SeqCst), 1);
 }

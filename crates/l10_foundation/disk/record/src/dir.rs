@@ -449,7 +449,8 @@ impl RecordDir {
     /// its holder changes only with a higher bind counter. Its write file
     /// has an ID and two names that the old record does not use, but for one
     /// case: when neither record lists a layer and both say
-    /// [`Record::file_system_made`], it may be the old write file. A local file
+    /// [`Record::file_system_made`], it may be the old write file. No layer
+    /// has the ID of the old write file. A local file
     /// that it gives a layer is the one that the old record has for that
     /// layer, or has a name that the old record does not use. With the
     /// old list version it has the same layer IDs in the same order; with a
@@ -1014,6 +1015,10 @@ fn attach(old: &Record, mut new: Record) -> Result<Record, RecordError> {
     if !same && (new.write.id == old.write.id || ids.any(|id| id == new.write.id)) {
         return Err(RecordError::UsedAgain);
     }
+    // The old write file was never sealed, so no layer has its ID.
+    if new.layers.iter().any(|layer| layer.id == old.write.id) {
+        return Err(RecordError::UsedAgain);
+    }
     let local = old.layers.iter().filter_map(|layer| layer.local.as_ref());
     let used: Vec<&String> = local
         .map(|local| &local.file)
@@ -1122,6 +1127,11 @@ fn take_over(listed: &mut Layer, here: &Layer) -> Result<(), RecordError> {
     }
     keep(&mut listed.key, here.key.as_ref())?;
     listed.stored |= here.stored;
+    match (&listed.object, &here.object) {
+        (Some(given), Some(had)) if given != had => return Err(RecordError::LayerDiffers),
+        (None, had) => listed.object.clone_from(had),
+        (Some(_), _) => {}
+    }
     match (&mut listed.local, &here.local) {
         (Some(given), Some(had)) => {
             if given.file != had.file {

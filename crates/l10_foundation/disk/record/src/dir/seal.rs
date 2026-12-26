@@ -154,6 +154,7 @@ impl RecordDir {
             size: sealed.size,
             key: sealed.key,
             stored: false,
+            object: None,
             local: Some(sealed.local),
         };
         let shown = layer.clone();
@@ -161,6 +162,7 @@ impl RecordDir {
             let mut asked = shown.clone();
             asked.key = asked.key.or_else(|| last.key.clone());
             asked.stored = last.stored;
+            asked.object = last.object.clone();
             *last == asked
         };
         self.change(identity, |record| {

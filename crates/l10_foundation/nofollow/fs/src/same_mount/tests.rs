@@ -424,6 +424,34 @@ fn a_directory_that_cannot_be_listed_keeps_the_whole_tree() {
     if !pplx_space_test_env::unprivileged_or_skip("be refused an unreadable directory") {
         return;
     }
+    assert_a_locked_directory_keeps_the_tree();
+}
+
+/// Runs `test` on a thread without the capabilities that let root pass a file
+/// mode, so that the mode refuses root too.
+#[cfg(target_os = "linux")]
+fn with_file_modes_enforced(test: fn()) {
+    use rustix::thread::{CapabilitySet, capabilities, set_capabilities};
+    let run = std::thread::spawn(move || {
+        let mut sets = capabilities(None).unwrap();
+        sets.effective
+            .remove(CapabilitySet::DAC_OVERRIDE | CapabilitySet::DAC_READ_SEARCH);
+        set_capabilities(None, sets).unwrap();
+        test();
+    });
+    if let Err(panic) = run.join() {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+/// The same rule for a run as root, where the test above is skipped.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_directory_that_cannot_be_listed_keeps_the_whole_tree_also_for_root() {
+    with_file_modes_enforced(assert_a_locked_directory_keeps_the_tree);
+}
+
+fn assert_a_locked_directory_keeps_the_tree() {
     let tree = Tree::new();
     let locked = tree.path("top/m");
     fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();

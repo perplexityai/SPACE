@@ -157,6 +157,7 @@ fn after_seal(start: &Record, new: u128) -> Record {
         size,
         key,
         stored: false,
+        object: None,
         local: Some(local),
     });
     after.write = WriteFile {
@@ -1366,6 +1367,7 @@ fn stored(number: u128) -> Layer {
         size: 1,
         key: Some(format!("key-{number}")),
         stored: false,
+        object: None,
         local: None,
     }
 }
@@ -1743,7 +1745,7 @@ fn an_attach_with_a_lower_counter_or_list_version_is_refused() {
 #[test]
 fn an_attach_that_uses_an_old_write_file_or_layer_again_is_refused() {
     let (temp, dir, old) = rested(2);
-    let again: [fn(&mut Record); 7] = [
+    let again: [fn(&mut Record); 8] = [
         |new| new.write.id = id(1000),
         // A layer that left the list: its ID is used all the same.
         |new| new.write.id = id(1),
@@ -1752,6 +1754,11 @@ fn an_attach_that_uses_an_old_write_file_or_layer_again_is_refused() {
         |new| new.write.index = "write.data".into(),
         |new| new.write.data = "layer-1".into(),
         |new| new.write.index = "layer-2".into(),
+        // The old write file was never sealed, so no layer has its ID.
+        |new| {
+            new.layers.push(stored(1000));
+            listed(new);
+        },
     ];
     for (case, spoil) in again.into_iter().enumerate() {
         let mut new = attached(&old);
@@ -2584,11 +2591,6 @@ fn only_the_record_marks_a_layer_as_stored() {
     let mut listed = record(1);
     listed.layers[0].stored = true;
     assert_refused!(dir.create(&listed), RecordError::NotANewStart);
-    listed.layers[0].key = None;
-    assert_refused!(
-        dir.create(&listed),
-        RecordError::Invalid(Check::StoredNoKey)
-    );
 
     let (temp, dir, old) = rested(1);
     dir.set_layer_stored(&old.identity(), id(1), "key-1")

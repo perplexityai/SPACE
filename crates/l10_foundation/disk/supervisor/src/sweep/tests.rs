@@ -116,6 +116,7 @@ fn sealed(rig: &Rig, spec: &mut VolumeSpec) {
         size: 5,
         key: None,
         stored: false,
+        object: None,
         local: Some(local),
     }];
 }
@@ -1847,4 +1848,89 @@ async fn a_forget_of_a_marked_record_ends_the_device_before_the_tree_goes() {
     forgotten.unwrap();
     assert_eq!(ends(&rig), 1);
     assert!(!directory.exists());
+}
+
+#[tokio::test]
+#[ignore = "needs a mount namespace: run under unshare -rm"]
+async fn a_tree_with_something_mounted_below_its_directory_is_left() {
+    // A directory that holds only a symlink, and a file over a file that the
+    // record names.
+    for on_a_directory in [true, false] {
+        let rig = Rig::new();
+        let spec = stale(&rig, 1);
+        let directory = rig.config.directory_of(spec.id);
+        let elsewhere = tempfile::tempdir().unwrap();
+        let (from, at) = if on_a_directory {
+            std::os::unix::fs::symlink("nowhere", elsewhere.path().join("link")).unwrap();
+            let at = directory.join("below");
+            std::fs::create_dir(&at).unwrap();
+            (elsewhere.path().to_path_buf(), at)
+        } else {
+            let from = elsewhere.path().join("other");
+            std::fs::write(&from, b"other").unwrap();
+            let at = directory.join("write.data");
+            std::fs::write(&at, b"written").unwrap();
+            (from, at)
+        };
+        let mount = |program: &str, args: &[&std::ffi::OsStr]| {
+            let done = std::process::Command::new(program).args(args).status();
+            assert!(done.unwrap().success(), "{program} failed");
+        };
+        mount(
+            "mount",
+            &["--bind".as_ref(), from.as_os_str(), at.as_os_str()],
+        );
+        let before = under(elsewhere.path().to_path_buf());
+        let tree = under(directory.clone());
+        let (supervisor, _) = rig.opened().await;
+        let done = supervisor.start().await.unwrap();
+        let after = under(elsewhere.path().to_path_buf());
+        let left = under(directory.clone());
+        mount("umount", &[at.as_os_str()]);
+        assert_eq!(after, before);
+        assert_eq!(left, tree);
+        assert!(done.removed.is_empty(), "{done:?}");
+        let kept: Vec<_> = done.kept.iter().map(|k| (k.volume, &k.reason)).collect();
+        assert!(
+            matches!(kept[..], [(volume, KeptReason::NotLooked { .. })] if volume == spec.id),
+            "{done:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_marked_record_of_an_earlier_boot_goes_with_no_end_of_a_device() {
+    let rig = Rig::new();
+    let spec = stale(&rig, 1);
+    let directory = rig.config.directory_of(spec.id);
+    let dir = RecordDir::open(&directory).unwrap();
+    let record = dir.read_of_any_boot().unwrap().unwrap();
+    dir.mark_deleted(&record.identity()).unwrap();
+    let (supervisor, _) = rig.opened().await;
+    rig.calls();
+    let done = started(&supervisor).await;
+    assert_eq!(done.removed, [spec.id]);
+    // A device of an earlier boot is gone, and its ID may be another's now.
+    assert_eq!(ends(&rig), 0);
+    assert!(!directory.exists());
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_end_that_never_answers_leaves_the_files_of_a_marked_record() {
+    let rig = Rig::new();
+    let spec = marked_and_not_ended(&rig).await;
+    rig.devices.fail_end.store(false, SeqCst);
+    rig.devices.hang_end.store(true, SeqCst);
+    let directory = rig.config.directory_of(spec.id);
+    let before = under(directory.clone());
+    let (supervisor, _) = rig.opened().await;
+    let done = started(&supervisor).await;
+    let [kept] = done.kept.as_slice() else {
+        panic!("{done:?}");
+    };
+    assert!(
+        matches!(kept.reason, KeptReason::DeviceNotEnded { .. }),
+        "{done:?}"
+    );
+    assert_eq!(under(directory), before);
 }

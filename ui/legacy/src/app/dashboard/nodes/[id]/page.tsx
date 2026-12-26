@@ -825,7 +825,7 @@ export default function NodeDetailPage() {
               <Space align="center" style={{ marginBottom: 4 }} wrap>
                 <Title level={5} style={{ margin: 0 }}>{group.title}</Title>
                 <Tag>{group.rows.length}</Tag>
-                {uploadAction && group.rows.some((h) => h.reason === 'local_only_snapshot') ? (
+                {uploadAction && group.offersUpload ? (
                   <Button size="small" danger loading={busy === uploadAction.label} disabled={!!busy} onClick={() => runAction(uploadAction)}>
                     {uploadAction.label}
                   </Button>

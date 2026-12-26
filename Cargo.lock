@@ -6831,10 +6831,16 @@ dependencies = [
  "io-uring",
  "libc",
  "nix 0.31.3",
+ "parking_lot",
+ "pplx-space-test-env",
  "rand 0.10.2",
+ "serde",
+ "serde_json",
+ "sha2 0.11.0",
  "tempfile",
  "thiserror 2.0.20",
  "tokio",
+ "tracing",
  "uuid",
  "zerocopy",
 ]
@@ -6852,12 +6858,28 @@ dependencies = [
 name = "pplx-space-disk-merge"
 version = "0.8.3"
 dependencies = [
+ "hex",
  "pplx-space-atomic-file",
+ "pplx-space-test-env",
+ "rustix",
  "serde",
  "serde_json",
+ "sha2 0.11.0",
  "tempfile",
  "thiserror 2.0.20",
  "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "pplx-space-disk-mkfs"
+version = "0.8.3"
+dependencies = [
+ "libc",
+ "nix 0.31.3",
+ "tempfile",
+ "thiserror 2.0.20",
+ "tracing",
  "uuid",
 ]
 
@@ -6914,6 +6936,14 @@ dependencies = [
  "pplx-space-test-env",
  "tempfile",
  "thiserror 2.0.20",
+]
+
+[[package]]
+name = "pplx-space-drive-test-fixtures"
+version = "0.8.3"
+dependencies = [
+ "pplx-space-byte-size",
+ "pplx-space-drive-backend",
 ]
 
 [[package]]

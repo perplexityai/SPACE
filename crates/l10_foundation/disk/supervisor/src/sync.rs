@@ -233,7 +233,8 @@ impl Supervisor {
     /// sync runs on a device and one more waits, and `limit` covers the whole
     /// wait. When the running one fails, the calls that wait are failed and
     /// the device is not asked again. A sync that waits also runs when no
-    /// caller is left.
+    /// caller is left. None begins after a [`Supervisor::close`], and a call
+    /// that waits for one then is [`Error::Closed`].
     ///
     /// A sync that fails moves the record to failed, with the reason of a
     /// failed flush, before any caller has its answer. Every later call then
@@ -373,7 +374,11 @@ impl Supervisor {
         let ran = match within(deadline, job.wait_for(Option::is_some)).await {
             None => return Ok(Synced::NotInTime),
             Some(Ok(ran)) => *ran,
-            Some(Err(_)) => return Err(Error::Task("the sync ended with no answer".to_owned())),
+            Some(Err(_)) => {
+                // A close lets no flush begin.
+                inner.usable()?;
+                return Err(Error::Task("the sync ended with no answer".to_owned()));
+            }
         };
         match ran {
             None => Ok(Synced::NotInTime),
@@ -393,7 +398,9 @@ impl Supervisor {
     /// Fails a volume whose program says that a flush failed. When the call
     /// returns `Ok`, the record says failed; a record that had failed before
     /// keeps its reason. The failure is noted in memory before anything that
-    /// can fail or wait, so an error of this call does not forget it.
+    /// can fail or wait, so an error of this call does not forget it. It is
+    /// of the serve at the time of the call: one that replaced it gets
+    /// nothing, and with none then, a later one is [`Error::NoRecord`].
     pub async fn fail_flush(&self, volume: Uuid) -> Result<(), Error> {
         Self::own(self.clone().fail_flush_now(volume)).await
     }
@@ -414,10 +421,16 @@ impl Supervisor {
         let _held = gate.lock().await;
         let record = inner.read(volume).await?;
         let record = record.ok_or(Error::NoRecord { volume })?;
-        // The serve that was there when the failure was told. A new attach
-        // can have come while this call waited: it takes the failure only
-        // with the same write file, which `fail` knows.
-        let serve = serve.unwrap_or_else(|| serve_of(&record));
+        // A new attach can have come while this call waited: it takes the
+        // failure only with the same write file, which `fail` knows.
+        let serve = match serve {
+            Some(serve) => serve,
+            // A serve that came after this call is not the reported one.
+            None if inner.entries().contains_key(&volume) => {
+                return Err(Error::NoRecord { volume });
+            }
+            None => serve_of(&record),
+        };
         inner.fail(volume, serve).await.map(drop)
     }
 }
@@ -502,6 +515,11 @@ impl Inner {
     /// later call gets a new one.
     fn begin_sync(&self, volume: Uuid, hold: &Arc<Hold>) -> bool {
         let mut entries = self.entries();
+        // A closed supervisor starts no flush. A close shuts its gate before
+        // it takes this lock for its last look, so none starts after that.
+        if self.usable().is_err() {
+            return false;
+        }
         let entry = entries.get_mut(&volume).filter(|entry| {
             let held = entry.held.as_ref();
             held.is_some_and(|held| Arc::ptr_eq(held, hold))
@@ -534,9 +552,15 @@ impl Inner {
     /// Notes a failed flush in memory. `true` when a close has looked for
     /// such failures already, so that it did not see this one.
     pub(crate) fn note_flush_failed(&self, volume: Uuid, serve: ServeId) -> bool {
-        let mut entries = self.entries();
-        if let Some(entry) = entries.get_mut(&volume) {
-            entry.flush_failed |= entry.takes_failure_of(serve);
+        let mut news = false;
+        if let Some(entry) = self.entries().get_mut(&volume)
+            && entry.takes_failure_of(serve)
+        {
+            news = !std::mem::replace(&mut entry.flush_failed, true);
+        }
+        // Its state reads as failed from here on.
+        if news {
+            self.changed();
         }
         self.close_looked.load(SeqCst)
     }

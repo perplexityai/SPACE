@@ -737,7 +737,7 @@ impl Inner {
         }
     }
 
-    fn changed(&self) {
+    pub(crate) fn changed(&self) {
         self.changes.send_modify(|count| *count += 1);
     }
 
@@ -2586,7 +2586,14 @@ impl Supervisor {
     pub fn state(&self, volume: Uuid) -> Option<VolumeState> {
         self.inner.usable().ok()?;
         let entries = self.inner.entries();
-        entries.get(&volume).map(|entry| entry.state.clone())
+        entries.get(&volume).map(|entry| match entry.state {
+            // A noted failure ends the endpoint, also while the record
+            // cannot be read or written.
+            VolumeState::Serving(_) if entry.flush_failed => {
+                VolumeState::Failed(FailReason::FlushFailed)
+            }
+            _ => entry.state.clone(),
+        })
     }
 
     /// A count that grows with each change of a volume's state. A reader

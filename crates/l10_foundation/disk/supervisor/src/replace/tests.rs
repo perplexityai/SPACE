@@ -132,6 +132,7 @@ fn next_unmarked(rig: &Rig, spec: &VolumeSpec, write: u128) -> VolumeSpec {
         .iter()
         .map(|layer| Layer {
             stored: false,
+            object: None,
             local: None,
             ..layer.clone()
         })
@@ -373,7 +374,7 @@ async fn a_late_sync_error_before_a_serve_again_fails_the_volume() {
     let spec = rig.spec(1);
     supervisor.serve(spec.clone()).await.unwrap();
     let old = held_sync(&rig, &supervisor, spec.id).await;
-    supervisor.stop(spec.id, StopMode::Forced).await.unwrap();
+    let _ = supervisor.stop(spec.id, StopMode::Forced).await.unwrap();
     supervisor.serve_again(spec.clone()).await.unwrap();
     fail_the_held_sync(&rig, old).await;
     let phase = rig.record(spec.id).unwrap().phase;
@@ -388,7 +389,7 @@ async fn a_late_sync_error_fails_a_new_attach_that_keeps_the_write_file() {
     let spec = rig.spec(1);
     supervisor.serve(spec.clone()).await.unwrap();
     let old = held_sync(&rig, &supervisor, spec.id).await;
-    supervisor.stop(spec.id, StopMode::Forced).await.unwrap();
+    let _ = supervisor.stop(spec.id, StopMode::Forced).await.unwrap();
     // No rest ends while a sync hangs, so the test writes the mark.
     let record = rig.record(spec.id).unwrap();
     let dir = RecordDir::open(&rig.config.directory_of(spec.id)).unwrap();
@@ -453,7 +454,7 @@ async fn a_late_sync_error_is_kept_when_the_new_tag_of_a_serve_again_is_not_read
     let spec = rig.spec(1);
     supervisor.serve(spec.clone()).await.unwrap();
     let old = held_sync(&rig, &supervisor, spec.id).await;
-    supervisor.stop(spec.id, StopMode::Forced).await.unwrap();
+    let _ = supervisor.stop(spec.id, StopMode::Forced).await.unwrap();
     // The change writes the new tag, says it failed, and the read after it
     // fails too.
     let inner = Arc::downgrade(&supervisor.inner);
@@ -1408,6 +1409,7 @@ async fn an_attach_that_names_a_file_of_the_old_record_again_removes_nothing() {
                         digest: None,
                     }),
                     stored: false,
+                    object: None,
                 });
                 again.write.parent = Some(Uuid::from_u128(5000));
             }
@@ -1980,6 +1982,7 @@ async fn the_writes_of_a_clean_stop_with_no_seal_stay_over_a_new_boot() {
                 size,
                 key,
                 stored: false,
+                object: None,
                 local: None,
             }];
             spec.write.parent = Some(id);
@@ -2282,6 +2285,7 @@ async fn every_refusal_of_the_record_comes_before_the_old_device_is_ended() {
                 size: 5,
                 key: Some("made-up-key".to_owned()),
                 stored: false,
+                object: None,
                 local: None,
             }];
         }),
@@ -2422,7 +2426,7 @@ async fn hung(rig: &Rig) -> (Supervisor, VolumeSpec, JoinHandle<Synced>) {
     let spec = rig.spec(1);
     supervisor.serve(spec.clone()).await.unwrap();
     let old = held_sync(rig, &supervisor, spec.id).await;
-    supervisor.stop(spec.id, StopMode::Forced).await.unwrap();
+    let _ = supervisor.stop(spec.id, StopMode::Forced).await.unwrap();
     (supervisor, spec, old)
 }
 
@@ -2549,7 +2553,7 @@ async fn a_lost_read_puts_its_tag_on_no_entry_of_another_serve() {
     let mut sealed = next_unmarked(&rig, &spec, 2001);
     sealed.write = rig.record(spec.id).unwrap().write;
     let old = held_sync(&rig, &supervisor, spec.id).await;
-    supervisor.stop(spec.id, StopMode::Forced).await.unwrap();
+    let _ = supervisor.stop(spec.id, StopMode::Forced).await.unwrap();
     rest_mark(&rig, spec.id);
     let mut other = next(&rig, &sealed, 3001);
     other.bind_counter += 1;
@@ -2586,7 +2590,7 @@ async fn a_failure_of_the_first_serve_fails_the_third_after_its_seal() {
     let rig = Rig::new();
     let (supervisor, spec, old) = hung(&rig).await;
     supervisor.serve_again(spec.clone()).await.unwrap();
-    supervisor.stop(spec.id, StopMode::Forced).await.unwrap();
+    let _ = supervisor.stop(spec.id, StopMode::Forced).await.unwrap();
     supervisor.serve_again(spec.clone()).await.unwrap();
     seal_now(&rig, &supervisor, spec.id).await;
     fail_the_held_sync(&rig, old).await;
@@ -2646,7 +2650,7 @@ async fn the_intent_of_a_rest_alone_is_never_read_as_rest() {
     assert_eq!(asks(&rig), 1);
     let record = rig.record(spec.id).unwrap();
     assert!(record.rest_asked && !record.at_rest, "{record:?}");
-    next.stop(spec.id, StopMode::Forced).await.unwrap();
+    let _ = next.stop(spec.id, StopMode::Forced).await.unwrap();
     assert!(!rig.record(spec.id).unwrap().at_rest);
     let served = next.serve(self::next(&rig, &spec, 3001)).await;
     assert!(why(served).is_some());
@@ -2679,7 +2683,7 @@ async fn a_start_again_takes_the_intent_of_a_rest_away() {
     *lock(&rig.control.script) = Some(VecDeque::from([word(), word(), Step::Fails]));
     let (next, _) = rig.start().await;
     *lock(&rig.control.script) = None;
-    next.stop(spec.id, StopMode::Forced).await.unwrap();
+    let _ = next.stop(spec.id, StopMode::Forced).await.unwrap();
     next.serve_again(spec.clone()).await.unwrap();
     assert!(!rig.record(spec.id).unwrap().rest_asked);
     next.close().await.unwrap();
@@ -3369,6 +3373,7 @@ async fn a_change_while_the_device_ends_keeps_the_write_file() {
                             digest: None,
                         }),
                         stored: false,
+                        object: None,
                     });
                     record.write.parent = Some(id);
                 });

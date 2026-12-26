@@ -27,6 +27,7 @@ fn layer(number: u128) -> Layer {
         size: 1,
         key: Some(format!("key-{number}")),
         stored: false,
+        object: None,
         local: Some(local),
     }
 }
@@ -283,8 +284,8 @@ fn the_mark_is_refused_in_every_phase_but_stopping() {
 #[test]
 fn what_is_kept_of_a_replaced_record_is_both_fields_or_neither() {
     for field in ["replaced_owner_tag", "replaced_bind_counter"] {
-        let one = format!("{{\"version\":1,\"{field}\":1,");
-        let text = TEXT.replacen("{\"version\":1,", &one, 1);
+        let one = format!("{{\"version\":2,\"{field}\":1,");
+        let text = TEXT.replacen("{\"version\":2,", &one, 1);
         assert_ne!(text, TEXT);
         assert_eq!(
             how(decode(text.as_bytes())),
@@ -312,8 +313,8 @@ fn another_version_is_refused_with_its_number_before_the_rest_is_read() {
         }
     }
     // A field of this version beside the record is not read before that.
-    let other = decode(br#"{"version":2,"replaced_owner_tag":"later"}"#);
-    assert_refused!(other, RecordError::UnsupportedVersion { found: 2 });
+    let other = decode(br#"{"version":3,"replaced_owner_tag":"later"}"#);
+    assert_refused!(other, RecordError::UnsupportedVersion { found: 3 });
     for version in "-1 1.0 1.5 1e0 \"1\" null [1] 18446744073709551616".split(' ') {
         let refused = with_field("version", "2", |_| format!("\"version\":{version},"));
         assert_eq!(how(refused), Malformed::Parse, "{version}");
@@ -604,6 +605,18 @@ fn the_largest_record_is_705_390_bytes_and_one_more_of_anything_breaks_a_rule() 
     assert_eq!(bytes.len(), 705_390);
     assert!(bytes.len() < MAX_RECORD_BYTES);
     assert_eq!(decode(&bytes).unwrap(), quotes);
+    // The record of a replace keeps two numbers of the old one beside it.
+    let replaced = Some(Replaced {
+        owner_tag: u64::MAX,
+        bind_counter: u64::MAX,
+    });
+    let after = encode_after(&quotes, replaced).unwrap();
+    assert_eq!(after.len(), 705_477);
+    assert!(after.len() < MAX_RECORD_BYTES);
+    let (record, kept) = decode_after(&after).unwrap();
+    assert_eq!(record, quotes);
+    let kept = kept.map(|kept| (kept.owner_tag, kept.bind_counter));
+    assert_eq!(kept, Some((u64::MAX, u64::MAX)));
     // No character takes more than two bytes for one of its own: the
     // other one that is written as two is the same size, and the rest are
     // smaller.

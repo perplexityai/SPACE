@@ -583,6 +583,13 @@ impl Devices for TestDevices {
             lock(&self.late_ends).push((owner_tag, answer));
             return Ok(answer);
         }
+        if self.hold_end.swap(false, Ordering::SeqCst) {
+            self.release_end.notified().await;
+            let other = lock(&self.tag).is_some_and(|tag| tag != owner_tag);
+            let answer = if other { Ended::NotOurs } else { Ended::Ended };
+            lock(&self.late_ends).push((owner_tag, answer));
+            return Ok(answer);
+        }
         if self.fail_end.load(Ordering::SeqCst) {
             return Err("a made-up failure of the end".into());
         }
