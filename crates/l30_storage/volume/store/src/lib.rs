@@ -28,6 +28,10 @@
 //! [`end_abandoned_attach`] for a mount whose operation ended without an
 //! end of the mount. Each takes the caller's open transaction and locks the
 //! row first.
+//!
+//! [`contract`] holds the attach, mount and save steps of the next volume
+//! tables, [`layer`] the layer rows, and [`memory`] an in-memory stand-in.
+//! The steps have no Postgres body yet: each answers that it is not built.
 
 use std::sync::LazyLock;
 use std::time::Duration;
@@ -41,6 +45,9 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 mod bind;
+pub mod contract;
+pub mod layer;
+pub mod memory;
 
 pub use bind::{
     AbandonedAttach, AskNode, Begin, BindFailureReason, BindState, BoundMount, BoundMounts,

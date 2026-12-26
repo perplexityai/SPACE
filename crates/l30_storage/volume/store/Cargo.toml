@@ -22,15 +22,21 @@ postgres = [
 workspace = true
 
 [dependencies]
+sha2 = { workspace = true }
 sqlx = { workspace = true, features = ["postgres", "time", "uuid"] }
 thiserror = { workspace = true }
 time = { workspace = true }
+tokio = { workspace = true, features = ["sync"] }
 uuid = { workspace = true }
 
 # internal
 pplx-space-accounts = { workspace = true, features = ["sqlx"] }
+pplx-space-artifact-model = { workspace = true }
+pplx-space-node-model = { workspace = true }
 pplx-space-postgres-pool = { workspace = true }
 pplx-space-public-api = { workspace = true }
+pplx-space-sandbox-model = { workspace = true }
+pplx-space-snapshot-model = { workspace = true }
 pplx-space-sql-locator = { workspace = true }
 
 [dev-dependencies]
