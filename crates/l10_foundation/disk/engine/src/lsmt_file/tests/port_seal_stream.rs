@@ -200,10 +200,14 @@ impl VirtualFile for Writes {
 #[tokio::test]
 async fn a_seal_with_a_hole_in_its_records_is_undone() {
     for layout in [RwLayout::LogStructured, RwLayout::HybridLogStructured] {
-        let upper = upper_of(layout, &apart(PIECE_RECORDS as u64 * 2 + 100)).await;
+        // A sector of the data file for each record: a hybrid upper refuses a shared one.
+        let records: Vec<_> = (0..PIECE_RECORDS as u64 * 2 + 100)
+            .map(|n| SegmentMapping::new(n * 16, 1, 8 + n, false, 0))
+            .collect();
+        let upper = upper_of(layout, &records).await;
         // The data ends with the last byte that a record names, as that of a file with no
         // preallocation does.
-        upper.set_data_len(BLOCK + 8 * 512);
+        upper.set_data_len(BLOCK + records.len() as u64 * 512);
         let data = Writes::new(upper.data.clone());
         let index = Some(upper.index.clone() as Arc<dyn VirtualFile>);
         let file = crate::lsmt_file::LSMTFile::open(data.clone(), index.clone(), None, vec![])
