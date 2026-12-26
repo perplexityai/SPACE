@@ -1778,30 +1778,32 @@ async fn cut_then_seal_and_undo(
 }
 
 #[tokio::test]
-async fn the_cut_keeps_the_highest_mapping_also_one_that_a_later_record_zeroes() {
+async fn the_cut_keeps_the_place_of_a_zeroed_record_past_every_other_mapping() {
     let mut w = written(Shape::Plain(RwLayout::HybridLogStructured)).await;
     put(&w.file, &mut w.image, 4096, 3).await;
     put(&w.file, &mut w.image, 0, 4).await;
     let (upper, data, mut image) = (w.upper, w.data, w.image);
     drop(w.file);
-    // The block at 4096 is the last in the data file. A zeroed record keeps its place.
-    let zeroed = DiskSegmentMapping::from_memory(&SegmentMapping::new(8, 8, 24, true, 0)).unwrap();
+    // A zeroed record keeps its place for a later write. Here no other record names that
+    // place, and it lies past every other mapping: the block after the three.
+    let zeroed = DiskSegmentMapping::from_memory(&SegmentMapping::new(8, 8, 32, true, 0)).unwrap();
+    let end = THREE_BLOCKS_END + 4096;
     let at = upper.index.size().await.unwrap();
     upper.index.write_at(at, zeroed.as_bytes()).await.unwrap();
     image[4096..8192].fill(0);
     data.truncate(GROWN).await.unwrap();
     let file = open_gated(&upper, &data).await;
     reads(&file, &image, "after the open").await;
-    let kept = first_bytes(&upper.data, THREE_BLOCKS_END).await;
+    let kept = first_bytes(&upper.data, end).await;
     file.sync_for_undo(LIMIT).await.unwrap();
-    assert_eq!(data.size().await.unwrap(), THREE_BLOCKS_END);
-    assert!(first_bytes(&upper.data, THREE_BLOCKS_END).await == kept);
+    assert_eq!(data.size().await.unwrap(), end);
+    assert!(first_bytes(&upper.data, end).await == kept);
     // The write takes the place of the zeroed record again.
     put(&file, &mut image, 4096, 5).await;
     reads(&file, &image, "after the write of the zeroed block").await;
-    assert_eq!(data.size().await.unwrap(), THREE_BLOCKS_END);
+    assert_eq!(data.size().await.unwrap(), end);
     data.truncate(GROWN).await.unwrap();
-    cut_then_seal_and_undo(&upper, &data, file, image, THREE_BLOCKS_END).await;
+    cut_then_seal_and_undo(&upper, &data, file, image, end).await;
 }
 
 #[tokio::test]
