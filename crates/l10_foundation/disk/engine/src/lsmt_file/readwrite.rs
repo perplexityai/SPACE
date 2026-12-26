@@ -383,7 +383,7 @@ pub struct LsmtState {
     sealed: AtomicBool,
     /// A write call passed its checks on this object.
     wrote: AtomicBool,
-    /// [`Self::stop_writes_if_unwritten`] found the write file empty; `sealed` is set too.
+    /// [`LSMTFile::stop_writes_if_unwritten`] found the write file empty; `sealed` is set too.
     stopped_unwritten: AtomicBool,
     /// Set when a sync of this file fails or is dropped; never cleared. `sync` says why.
     sync_failed: AtomicBool,
