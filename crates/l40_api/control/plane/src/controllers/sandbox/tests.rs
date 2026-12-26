@@ -1744,6 +1744,7 @@ mod response_tests {
         template_generation: Option<i64>,
     ) -> Sandbox {
         Sandbox {
+            tenant_id: None,
             id: SandboxId::from_uuid(Uuid::nil()),
             name: None,
             user_id: UserId::from_uuid(Uuid::nil()),

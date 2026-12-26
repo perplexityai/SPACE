@@ -62,6 +62,7 @@ impl Fact {
 pub(crate) struct OutOfDate;
 
 struct Metered {
+    usage_owner_json: Option<String>,
     execution: SandboxActivationAttemptId,
     /// When the latest applied fact held.
     last_fact: Instant,
@@ -105,15 +106,26 @@ impl UsageMeters {
     }
 
     /// Apply one fact. Reads the kernel.
+    #[cfg(test)]
     pub(crate) fn record(
         &self,
         sandbox: SandboxId,
         execution: SandboxActivationAttemptId,
         fact: Fact,
     ) -> Result<(), OutOfDate> {
+        self.record_with_owner(sandbox, execution, fact, None)
+    }
+
+    pub(crate) fn record_with_owner(
+        &self,
+        sandbox: SandboxId,
+        execution: SandboxActivationAttemptId,
+        fact: Fact,
+        owner: Option<String>,
+    ) -> Result<(), OutOfDate> {
         fact.still_awaited()?;
         if let Transition::VerifiedRunning { memory } = fact.transition {
-            return self.verified_running(sandbox, execution, fact, memory);
+            return self.verified_running(sandbox, execution, fact, memory, owner);
         }
         let Some(metered) = self.current(sandbox, execution) else {
             return Ok(());
@@ -160,6 +172,7 @@ impl UsageMeters {
         execution: SandboxActivationAttemptId,
         fact: Fact,
         memory: Option<MemoryAllocation>,
+        owner: Option<String>,
     ) -> Result<(), OutOfDate> {
         if let Some(metered) = self.vm(sandbox) {
             let mut metered = lock(&metered);
@@ -181,6 +194,9 @@ impl UsageMeters {
                 };
                 metered.updated_since(before, wall_time(fact.at));
                 if continued {
+                    if owner.is_some() {
+                        metered.usage_owner_json = owner;
+                    }
                     return Ok(());
                 }
             }
@@ -204,6 +220,7 @@ impl UsageMeters {
         self.vms.insert(
             sandbox,
             Arc::new(Mutex::new(Metered {
+                usage_owner_json: owner,
                 execution,
                 last_fact: fact.at,
                 updated_at: wall_time(fact.at),
@@ -348,6 +365,7 @@ impl Metered {
         let counters = self.meter.counters();
         self.observed = Some(counters);
         sink.observe(Observation {
+            usage_owner_json: self.usage_owner_json.clone(),
             event_id: Uuid::now_v7(),
             observed_at: self.updated_at,
             is_final,

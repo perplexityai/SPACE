@@ -1598,6 +1598,7 @@ impl SandboxManagerService {
                 // Re-read the sandbox to get updated state
                 let sandbox = self.lookup_sandbox(&id)?;
                 self.start_from_checkpoint(StartFromCheckpointLaunch {
+                    usage_owner_json: None,
                     vcpu: None,
                     activation_auto_lifecycle: None,
                     operation_activation_attempt_id: None,

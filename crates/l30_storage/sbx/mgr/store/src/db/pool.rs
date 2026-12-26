@@ -54,6 +54,10 @@ db_private_outside_tests! {
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one claim writes every field together"
+)]
 pub fn claim_pool_sandbox(
     conn: &Connection,
     sandbox_id: &str,
@@ -62,6 +66,7 @@ pub fn claim_pool_sandbox(
     required_user: Option<&SandboxOwner>,
     user: &SandboxOwner,
     process_env: &BTreeMap<String, String>,
+    usage_owner_json: Option<&str>,
 ) -> Result<Option<SandboxRow>> {
     let process_env_json = serde_json::to_string(process_env)
         .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
@@ -98,6 +103,7 @@ pub fn claim_pool_sandbox(
     let changed = tx.execute(
         "UPDATE sandboxes
          SET pool_template = NULL,
+             usage_owner_json = ?8,
              user = ?1,
              process_env_json = ?2,
              updated_at = ?3
@@ -113,7 +119,8 @@ pub fn claim_pool_sandbox(
             donor.id,
             template,
             content_hash,
-            required_user.map(SandboxOwner::as_str)
+            required_user.map(SandboxOwner::as_str),
+            usage_owner_json
         ],
     )?;
     if changed != 1 {
@@ -140,6 +147,10 @@ fn restore_pool_donor(
 ) -> Result<Option<auto_lifecycle_delete_receipts::PendingReceiptSupersession>> {
     let id = sandbox_id.to_string();
     set_pool_template(conn, &id, donor.pool_template.as_deref())?;
+    conn.execute(
+        "UPDATE sandboxes SET usage_owner_json = NULL WHERE id = ?1",
+        [&id],
+    )?;
     update_user(conn, &id, &donor.user)?;
     update_process_env(conn, &id, &donor.process_env)?;
     update_auto_lifecycle(

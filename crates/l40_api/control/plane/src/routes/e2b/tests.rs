@@ -891,6 +891,7 @@ fn native_sandbox_response(id: SandboxId) -> SandboxResponse {
 
 fn test_sandbox() -> Sandbox {
     Sandbox {
+        tenant_id: None,
         id: SandboxId::new(),
         name: Some("session-123".to_string()),
         user_id: UserId::new(),

@@ -153,6 +153,7 @@ pub(super) enum RestoreContext<'a> {
 /// the builder over clippy's argument ceiling.
 pub(super) struct SandboxPodRequestInputs<'a> {
     pub(super) sandbox_owner: &'a SandboxOwner,
+    pub(super) usage_owner_json: Option<&'a str>,
     pub(super) auto_lifecycle_json: &'a str,
     pub(super) network_policy_json: &'a str,
     /// `None` renders no node-group constraints: the gate is off, or the

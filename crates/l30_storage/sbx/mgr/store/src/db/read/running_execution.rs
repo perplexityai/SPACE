@@ -13,7 +13,7 @@ use crate::state::SandboxState;
 pub fn running_execution(conn: &Connection, sandbox_id: &str) -> Result<Option<RunningExecution>> {
     conn.query_row(
         sql!(
-            "SELECT id, node_execution_id FROM sandboxes
+            "SELECT id, node_execution_id, usage_owner_json FROM sandboxes
              WHERE id = ?1 AND unowned_state = ?2 AND pool_template IS NULL
                AND node_execution_id IS NOT NULL"
         ),

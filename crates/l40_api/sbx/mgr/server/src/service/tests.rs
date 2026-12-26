@@ -2514,7 +2514,9 @@ pub(crate) mod service_tests {
             false,
             true,
             &normalized,
+            Some("owner".into()),
         );
+        assert_eq!(request.usage_owner_json.as_deref(), Some("owner"));
         let forwarded = space_api_route_identity_from_start_request(&request).unwrap();
 
         assert_eq!(forwarded, normalized);
@@ -6186,6 +6188,7 @@ pub(crate) mod service_tests {
                 &sandbox_id,
                 Err(Status::new(failure, "guest setup failed")),
                 Some(VmState::Paused),
+                Some("owner"),
             )
             .expect_err("failed guest setup must reach the caller");
 
@@ -6211,6 +6214,7 @@ pub(crate) mod service_tests {
                 &sandbox_id,
                 Err(Status::internal("spaced-host unavailable")),
                 rollback_vm_state,
+                None,
             )
             .expect_err("unconfirmed environment rollback must reach the caller");
 
@@ -10242,6 +10246,7 @@ pub(crate) mod service_tests {
             restore_artifact_as_new: None,
             expected_local_artifact_id: None,
             cold_boot_target_environment: None,
+            usage_owner_json: None,
             memory_declared: false,
         }
     }
@@ -18803,6 +18808,7 @@ pub(crate) mod service_tests {
                     target_state,
                     vcpu: populated.then_some(0),
                     memory_mib: populated.then_some(512),
+                    usage_owner_json: None,
                     memory_declared: populated,
                     suspend_restore_storage_uri: populated.then(|| "s3://bucket/checkpoint".into()),
                     suspend_restore_source_node: populated.then(|| "source-node".into()),
@@ -23625,6 +23631,7 @@ pub(crate) mod service_tests {
             suspend_restore_storage_uri: None,
             suspend_restore_source_node: None,
             route_identity: None,
+            usage_owner_json: None,
             memory_declared: false,
         };
         assert_eq!(

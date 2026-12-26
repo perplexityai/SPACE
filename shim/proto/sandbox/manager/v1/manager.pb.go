@@ -2651,6 +2651,8 @@ func (x *AutoLifecycleStatus) GetLastCommandAt() *timestamppb.Timestamp {
 
 type CreateRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
+	// Snapshot of tenant_id and sandbox metadata. Absent means unknown, not unowned.
+	UsageOwnerJson *string `protobuf:"bytes,35,opt,name=usage_owner_json,json=usageOwnerJson,proto3,oneof" json:"usage_owner_json,omitempty"`
 	// Mutually exclusive with template and runtime. Old readers see no required
 	// runtime and reject before any template lookup or sandbox mutation.
 	Environment      *EnvironmentCreateInput `protobuf:"bytes,30,opt,name=environment,proto3" json:"environment,omitempty"`
@@ -2757,6 +2759,13 @@ func (x *CreateRequest) ProtoReflect() protoreflect.Message {
 // Deprecated: Use CreateRequest.ProtoReflect.Descriptor instead.
 func (*CreateRequest) Descriptor() ([]byte, []int) {
 	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{10}
+}
+
+func (x *CreateRequest) GetUsageOwnerJson() string {
+	if x != nil && x.UsageOwnerJson != nil {
+		return *x.UsageOwnerJson
+	}
+	return ""
 }
 
 func (x *CreateRequest) GetEnvironment() *EnvironmentCreateInput {
@@ -3293,12 +3302,14 @@ func (x *CreateResponse) GetAcceptedPolicyRef() string {
 }
 
 type StartRequest struct {
-	state      protoimpl.MessageState `protogen:"open.v1"`
-	SandboxId  string                 `protobuf:"bytes,1,opt,name=sandbox_id,json=sandboxId,proto3" json:"sandbox_id,omitempty"`
-	Vcpu       *uint32                `protobuf:"varint,2,opt,name=vcpu,proto3,oneof" json:"vcpu,omitempty"`
-	MemoryMib  *uint32                `protobuf:"varint,3,opt,name=memory_mib,json=memoryMib,proto3,oneof" json:"memory_mib,omitempty"` // Guest RAM in MiB
-	Checkpoint *string                `protobuf:"bytes,4,opt,name=checkpoint,proto3,oneof" json:"checkpoint,omitempty"`                 // Restore from checkpoint or "suspend" state instead of fresh boot
-	FromWarm   bool                   `protobuf:"varint,5,opt,name=from_warm,json=fromWarm,proto3" json:"from_warm,omitempty"`          // Start from warm template snapshot instead of cold boot
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Snapshot of tenant_id and sandbox metadata. Absent means unknown, not unowned.
+	UsageOwnerJson *string `protobuf:"bytes,23,opt,name=usage_owner_json,json=usageOwnerJson,proto3,oneof" json:"usage_owner_json,omitempty"`
+	SandboxId      string  `protobuf:"bytes,1,opt,name=sandbox_id,json=sandboxId,proto3" json:"sandbox_id,omitempty"`
+	Vcpu           *uint32 `protobuf:"varint,2,opt,name=vcpu,proto3,oneof" json:"vcpu,omitempty"`
+	MemoryMib      *uint32 `protobuf:"varint,3,opt,name=memory_mib,json=memoryMib,proto3,oneof" json:"memory_mib,omitempty"` // Guest RAM in MiB
+	Checkpoint     *string `protobuf:"bytes,4,opt,name=checkpoint,proto3,oneof" json:"checkpoint,omitempty"`                 // Restore from checkpoint or "suspend" state instead of fresh boot
+	FromWarm       bool    `protobuf:"varint,5,opt,name=from_warm,json=fromWarm,proto3" json:"from_warm,omitempty"`          // Start from warm template snapshot instead of cold boot
 	// Fresh starts wait until guest ready; checkpoint/base-snapshot restores
 	// return after VM resume and snapshot readiness acceptance.
 	Blocking bool `protobuf:"varint,6,opt,name=blocking,proto3" json:"blocking,omitempty"`
@@ -3396,6 +3407,13 @@ func (x *StartRequest) ProtoReflect() protoreflect.Message {
 // Deprecated: Use StartRequest.ProtoReflect.Descriptor instead.
 func (*StartRequest) Descriptor() ([]byte, []int) {
 	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{15}
+}
+
+func (x *StartRequest) GetUsageOwnerJson() string {
+	if x != nil && x.UsageOwnerJson != nil {
+		return *x.UsageOwnerJson
+	}
+	return ""
 }
 
 func (x *StartRequest) GetSandboxId() string {
@@ -6072,7 +6090,9 @@ func (x *WakeRuntimeUpgrade) GetCheckpointLocalArtifactId() string {
 }
 
 type WakeStartContext struct {
-	state                    protoimpl.MessageState     `protogen:"open.v1"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Snapshot of tenant_id and sandbox metadata. Absent means unknown, not unowned.
+	UsageOwnerJson           *string                    `protobuf:"bytes,16,opt,name=usage_owner_json,json=usageOwnerJson,proto3,oneof" json:"usage_owner_json,omitempty"`
 	Vcpu                     *uint32                    `protobuf:"varint,1,opt,name=vcpu,proto3,oneof" json:"vcpu,omitempty"`
 	MemoryMib                *uint32                    `protobuf:"varint,2,opt,name=memory_mib,json=memoryMib,proto3,oneof" json:"memory_mib,omitempty"` // Guest RAM in MiB
 	NetnsPath                *string                    `protobuf:"bytes,3,opt,name=netns_path,json=netnsPath,proto3,oneof" json:"netns_path,omitempty"`
@@ -6124,6 +6144,13 @@ func (x *WakeStartContext) ProtoReflect() protoreflect.Message {
 // Deprecated: Use WakeStartContext.ProtoReflect.Descriptor instead.
 func (*WakeStartContext) Descriptor() ([]byte, []int) {
 	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{51}
+}
+
+func (x *WakeStartContext) GetUsageOwnerJson() string {
+	if x != nil && x.UsageOwnerJson != nil {
+		return *x.UsageOwnerJson
+	}
+	return ""
 }
 
 func (x *WakeStartContext) GetVcpu() uint32 {
@@ -11710,19 +11737,21 @@ func (x *CycleNetGatewayResponse) GetInheritedSockets() uint32 {
 }
 
 type AdoptPoolSandboxRequest struct {
-	state                           protoimpl.MessageState `protogen:"open.v1"`
-	Template                        string                 `protobuf:"bytes,1,opt,name=template,proto3" json:"template,omitempty"`
-	Owner                           string                 `protobuf:"bytes,2,opt,name=owner,proto3" json:"owner,omitempty"`
-	Env                             map[string]string      `protobuf:"bytes,3,rep,name=env,proto3" json:"env,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
-	AutoLifecycle                   *AutoLifecyclePolicy   `protobuf:"bytes,4,opt,name=auto_lifecycle,json=autoLifecycle,proto3,oneof" json:"auto_lifecycle,omitempty"`
-	NetworkPolicy                   *v11.NetworkPolicyV1   `protobuf:"bytes,5,opt,name=network_policy,json=networkPolicy,proto3,oneof" json:"network_policy,omitempty"`
-	NetworkPolicyGeneration         uint64                 `protobuf:"varint,6,opt,name=network_policy_generation,json=networkPolicyGeneration,proto3" json:"network_policy_generation,omitempty"`
-	NetworkPolicyAuthority          v11.PolicyAuthority    `protobuf:"varint,7,opt,name=network_policy_authority,json=networkPolicyAuthority,proto3,enum=space.net.policy.v1.PolicyAuthority" json:"network_policy_authority,omitempty"`
-	ContentHash                     *string                `protobuf:"bytes,8,opt,name=content_hash,json=contentHash,proto3,oneof" json:"content_hash,omitempty"`
-	TemplateNetworkPolicy           *v11.NetworkPolicyV1   `protobuf:"bytes,9,opt,name=template_network_policy,json=templateNetworkPolicy,proto3,oneof" json:"template_network_policy,omitempty"`
-	TemplateNetworkPolicyGeneration uint64                 `protobuf:"varint,10,opt,name=template_network_policy_generation,json=templateNetworkPolicyGeneration,proto3" json:"template_network_policy_generation,omitempty"`
-	TemplateNetworkPolicyAuthority  v11.PolicyAuthority    `protobuf:"varint,11,opt,name=template_network_policy_authority,json=templateNetworkPolicyAuthority,proto3,enum=space.net.policy.v1.PolicyAuthority" json:"template_network_policy_authority,omitempty"`
-	AutoLifecycleAuthority          v11.PolicyAuthority    `protobuf:"varint,12,opt,name=auto_lifecycle_authority,json=autoLifecycleAuthority,proto3,enum=space.net.policy.v1.PolicyAuthority" json:"auto_lifecycle_authority,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Snapshot of tenant_id and sandbox metadata. Absent means unknown, not unowned.
+	UsageOwnerJson                  *string              `protobuf:"bytes,16,opt,name=usage_owner_json,json=usageOwnerJson,proto3,oneof" json:"usage_owner_json,omitempty"`
+	Template                        string               `protobuf:"bytes,1,opt,name=template,proto3" json:"template,omitempty"`
+	Owner                           string               `protobuf:"bytes,2,opt,name=owner,proto3" json:"owner,omitempty"`
+	Env                             map[string]string    `protobuf:"bytes,3,rep,name=env,proto3" json:"env,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	AutoLifecycle                   *AutoLifecyclePolicy `protobuf:"bytes,4,opt,name=auto_lifecycle,json=autoLifecycle,proto3,oneof" json:"auto_lifecycle,omitempty"`
+	NetworkPolicy                   *v11.NetworkPolicyV1 `protobuf:"bytes,5,opt,name=network_policy,json=networkPolicy,proto3,oneof" json:"network_policy,omitempty"`
+	NetworkPolicyGeneration         uint64               `protobuf:"varint,6,opt,name=network_policy_generation,json=networkPolicyGeneration,proto3" json:"network_policy_generation,omitempty"`
+	NetworkPolicyAuthority          v11.PolicyAuthority  `protobuf:"varint,7,opt,name=network_policy_authority,json=networkPolicyAuthority,proto3,enum=space.net.policy.v1.PolicyAuthority" json:"network_policy_authority,omitempty"`
+	ContentHash                     *string              `protobuf:"bytes,8,opt,name=content_hash,json=contentHash,proto3,oneof" json:"content_hash,omitempty"`
+	TemplateNetworkPolicy           *v11.NetworkPolicyV1 `protobuf:"bytes,9,opt,name=template_network_policy,json=templateNetworkPolicy,proto3,oneof" json:"template_network_policy,omitempty"`
+	TemplateNetworkPolicyGeneration uint64               `protobuf:"varint,10,opt,name=template_network_policy_generation,json=templateNetworkPolicyGeneration,proto3" json:"template_network_policy_generation,omitempty"`
+	TemplateNetworkPolicyAuthority  v11.PolicyAuthority  `protobuf:"varint,11,opt,name=template_network_policy_authority,json=templateNetworkPolicyAuthority,proto3,enum=space.net.policy.v1.PolicyAuthority" json:"template_network_policy_authority,omitempty"`
+	AutoLifecycleAuthority          v11.PolicyAuthority  `protobuf:"varint,12,opt,name=auto_lifecycle_authority,json=autoLifecycleAuthority,proto3,enum=space.net.policy.v1.PolicyAuthority" json:"auto_lifecycle_authority,omitempty"`
 	// Identity assigned to the claimed sandbox; idle pool donors have none.
 	RouteIdentity *v12.SpaceApiRouteIdentity `protobuf:"bytes,14,opt,name=route_identity,json=routeIdentity,proto3,oneof" json:"route_identity,omitempty"`
 	// Digest of the policy the adoption carries, compared in this order:
@@ -11769,6 +11798,13 @@ func (x *AdoptPoolSandboxRequest) ProtoReflect() protoreflect.Message {
 // Deprecated: Use AdoptPoolSandboxRequest.ProtoReflect.Descriptor instead.
 func (*AdoptPoolSandboxRequest) Descriptor() ([]byte, []int) {
 	return file_sandbox_manager_v1_manager_proto_rawDescGZIP(), []int{139}
+}
+
+func (x *AdoptPoolSandboxRequest) GetUsageOwnerJson() string {
+	if x != nil && x.UsageOwnerJson != nil {
+		return *x.UsageOwnerJson
+	}
+	return ""
 }
 
 func (x *AdoptPoolSandboxRequest) GetTemplate() string {
@@ -14479,43 +14515,45 @@ const file_sandbox_manager_v1_manager_proto_rawDesc = "" +
 	"\x18_last_auto_transition_atB\x12\n" +
 	"\x10_last_auto_errorB\x11\n" +
 	"\x0f_last_access_atB\x12\n" +
-	"\x10_last_command_at\"\xbc\x10\n" +
-	"\rCreateRequest\x12R\n" +
+	"\x10_last_command_at\"\x80\x11\n" +
+	"\rCreateRequest\x12-\n" +
+	"\x10usage_owner_json\x18# \x01(\tH\x00R\x0eusageOwnerJson\x88\x01\x01\x12R\n" +
 	"\venvironment\x18\x1e \x01(\v20.space.sandbox.manager.v1.EnvironmentCreateInputR\venvironment\x12\x1a\n" +
 	"\btemplate\x18\x01 \x01(\tR\btemplate\x12\x14\n" +
 	"\x05owner\x18\x02 \x01(\tR\x05owner\x12\x18\n" +
 	"\aruntime\x18\x03 \x01(\tR\aruntime\x12+\n" +
 	"\x11snapshots_enabled\x18\x04 \x01(\bR\x10snapshotsEnabled\x12\x1c\n" +
 	"\tautostart\x18\x05 \x01(\bR\tautostart\x12(\n" +
-	"\rpool_template\x18\x06 \x01(\tH\x00R\fpoolTemplate\x88\x01\x01\x12?\n" +
+	"\rpool_template\x18\x06 \x01(\tH\x01R\fpoolTemplate\x88\x01\x01\x12?\n" +
 	"\tboot_mode\x18\a \x01(\x0e2\".space.sandbox.manager.v1.BootModeR\bbootMode\x12\x1a\n" +
 	"\bblocking\x18\b \x01(\bR\bblocking\x12\"\n" +
 	"\n" +
-	"sandbox_id\x18\t \x01(\tH\x01R\tsandboxId\x88\x01\x01\x12&\n" +
+	"sandbox_id\x18\t \x01(\tH\x02R\tsandboxId\x88\x01\x01\x12&\n" +
 	"\fcontent_hash\x18\n" +
-	" \x01(\tH\x02R\vcontentHash\x88\x01\x01\x12B\n" +
+	" \x01(\tH\x03R\vcontentHash\x88\x01\x01\x12B\n" +
 	"\x03env\x18\v \x03(\v20.space.sandbox.manager.v1.CreateRequest.EnvEntryR\x03env\x12Y\n" +
-	"\x0eauto_lifecycle\x18\f \x01(\v2-.space.sandbox.manager.v1.AutoLifecyclePolicyH\x03R\rautoLifecycle\x88\x01\x01\x12)\n" +
-	"\x0erootfs_size_mb\x18\r \x01(\rH\x04R\frootfsSizeMb\x88\x01\x01\x12P\n" +
-	"\x0enetwork_policy\x18\x0e \x01(\v2$.space.net.policy.v1.NetworkPolicyV1H\x05R\rnetworkPolicy\x88\x01\x01\x12:\n" +
+	"\x0eauto_lifecycle\x18\f \x01(\v2-.space.sandbox.manager.v1.AutoLifecyclePolicyH\x04R\rautoLifecycle\x88\x01\x01\x12)\n" +
+	"\x0erootfs_size_mb\x18\r \x01(\rH\x05R\frootfsSizeMb\x88\x01\x01\x12P\n" +
+	"\x0enetwork_policy\x18\x0e \x01(\v2$.space.net.policy.v1.NetworkPolicyV1H\x06R\rnetworkPolicy\x88\x01\x01\x12:\n" +
 	"\x19network_policy_generation\x18\x0f \x01(\x04R\x17networkPolicyGeneration\x12^\n" +
 	"\x18network_policy_authority\x18\x10 \x01(\x0e2$.space.net.policy.v1.PolicyAuthorityR\x16networkPolicyAuthority\x12^\n" +
 	"\x18auto_lifecycle_authority\x18\x11 \x01(\x0e2$.space.net.policy.v1.PolicyAuthorityR\x16autoLifecycleAuthority\x12a\n" +
-	"\x17template_network_policy\x18\x12 \x01(\v2$.space.net.policy.v1.NetworkPolicyV1H\x06R\x15templateNetworkPolicy\x88\x01\x01\x12K\n" +
+	"\x17template_network_policy\x18\x12 \x01(\v2$.space.net.policy.v1.NetworkPolicyV1H\aR\x15templateNetworkPolicy\x88\x01\x01\x12K\n" +
 	"\"template_network_policy_generation\x18\x13 \x01(\x04R\x1ftemplateNetworkPolicyGeneration\x12o\n" +
 	"!template_network_policy_authority\x18\x14 \x01(\x0e2$.space.net.policy.v1.PolicyAuthorityR\x1etemplateNetworkPolicyAuthority\x12+\n" +
 	"\x11volume_encryption\x18\x16 \x01(\bR\x10volumeEncryption\x12W\n" +
-	"\x0eroute_identity\x18\x1a \x01(\v2+.space.net.gateway.v1.SpaceApiRouteIdentityH\aR\rrouteIdentity\x88\x01\x01\x12F\n" +
-	"\x1edisk_io_max_operations_per_sec\x18\x1c \x01(\x04H\bR\x19diskIoMaxOperationsPerSec\x88\x01\x01\x12K\n" +
-	"!disk_io_max_bandwidth_mib_per_sec\x18\x1d \x01(\x04H\tR\x1bdiskIoMaxBandwidthMibPerSec\x88\x01\x01\x126\n" +
-	"\x14required_environment\x18\x1f \x01(\tH\n" +
-	"R\x13requiredEnvironment\x88\x01\x01\x12/\n" +
-	"\x11guest_config_json\x18  \x01(\tH\vR\x0fguestConfigJson\x88\x01\x01\x126\n" +
+	"\x0eroute_identity\x18\x1a \x01(\v2+.space.net.gateway.v1.SpaceApiRouteIdentityH\bR\rrouteIdentity\x88\x01\x01\x12F\n" +
+	"\x1edisk_io_max_operations_per_sec\x18\x1c \x01(\x04H\tR\x19diskIoMaxOperationsPerSec\x88\x01\x01\x12K\n" +
+	"!disk_io_max_bandwidth_mib_per_sec\x18\x1d \x01(\x04H\n" +
+	"R\x1bdiskIoMaxBandwidthMibPerSec\x88\x01\x01\x126\n" +
+	"\x14required_environment\x18\x1f \x01(\tH\vR\x13requiredEnvironment\x88\x01\x01\x12/\n" +
+	"\x11guest_config_json\x18  \x01(\tH\fR\x0fguestConfigJson\x88\x01\x01\x126\n" +
 	"\x17guest_config_generation\x18! \x01(\x04R\x15guestConfigGeneration\x12.\n" +
 	"\x13expected_policy_ref\x18\" \x01(\tR\x11expectedPolicyRef\x1a6\n" +
 	"\bEnvEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01B\x10\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01B\x13\n" +
+	"\x11_usage_owner_jsonB\x10\n" +
 	"\x0e_pool_templateB\r\n" +
 	"\v_sandbox_idB\x0f\n" +
 	"\r_content_hashB\x11\n" +
@@ -14573,34 +14611,35 @@ const file_sandbox_manager_v1_manager_proto_rawDesc = "" +
 	"\t_log_pathB\x11\n" +
 	"\x0f_vsock_uds_pathB\x11\n" +
 	"\x0f_route_identityB\x12\n" +
-	"\x10_effective_shape\"\xec\n" +
-	"\n" +
-	"\fStartRequest\x12\x1d\n" +
+	"\x10_effective_shape\"\xb0\v\n" +
+	"\fStartRequest\x12-\n" +
+	"\x10usage_owner_json\x18\x17 \x01(\tH\x00R\x0eusageOwnerJson\x88\x01\x01\x12\x1d\n" +
 	"\n" +
 	"sandbox_id\x18\x01 \x01(\tR\tsandboxId\x12\x17\n" +
-	"\x04vcpu\x18\x02 \x01(\rH\x00R\x04vcpu\x88\x01\x01\x12\"\n" +
+	"\x04vcpu\x18\x02 \x01(\rH\x01R\x04vcpu\x88\x01\x01\x12\"\n" +
 	"\n" +
-	"memory_mib\x18\x03 \x01(\rH\x01R\tmemoryMib\x88\x01\x01\x12#\n" +
+	"memory_mib\x18\x03 \x01(\rH\x02R\tmemoryMib\x88\x01\x01\x12#\n" +
 	"\n" +
-	"checkpoint\x18\x04 \x01(\tH\x02R\n" +
+	"checkpoint\x18\x04 \x01(\tH\x03R\n" +
 	"checkpoint\x88\x01\x01\x12\x1b\n" +
 	"\tfrom_warm\x18\x05 \x01(\bR\bfromWarm\x12\x1a\n" +
 	"\bblocking\x18\x06 \x01(\bR\bblocking\x12\"\n" +
 	"\n" +
-	"netns_path\x18\a \x01(\tH\x03R\tnetnsPath\x88\x01\x01\x121\n" +
-	"\x12ready_timeout_secs\x18\b \x01(\rH\x04R\x10readyTimeoutSecs\x88\x01\x01\x12L\n" +
+	"netns_path\x18\a \x01(\tH\x04R\tnetnsPath\x88\x01\x01\x121\n" +
+	"\x12ready_timeout_secs\x18\b \x01(\rH\x05R\x10readyTimeoutSecs\x88\x01\x01\x12L\n" +
 	"\ftarget_state\x18\t \x01(\x0e2).space.sandbox.manager.v1.WakeTargetStateR\vtargetState\x12B\n" +
 	"\x1bsuspend_restore_storage_uri\x18\n" +
-	" \x01(\tH\x05R\x18suspendRestoreStorageUri\x88\x01\x01\x12B\n" +
-	"\x1bsuspend_restore_source_node\x18\v \x01(\tH\x06R\x18suspendRestoreSourceNode\x88\x01\x01\x12W\n" +
-	"\x0eroute_identity\x18\x10 \x01(\v2+.space.net.gateway.v1.SpaceApiRouteIdentityH\aR\rrouteIdentity\x88\x01\x01\x12q\n" +
-	"\x17restore_artifact_as_new\x18\x11 \x01(\v25.space.sandbox.manager.v1.RestoreArtifactAsNewContextH\bR\x14restoreArtifactAsNew\x88\x01\x01\x12J\n" +
-	"\x1foperation_activation_attempt_id\x18\x12 \x01(\tH\tR\x1coperationActivationAttemptId\x88\x01\x01\x12n\n" +
-	"\x19activation_auto_lifecycle\x18\x13 \x01(\v2-.space.sandbox.manager.v1.AutoLifecyclePolicyH\n" +
-	"R\x17activationAutoLifecycle\x88\x01\x01\x12@\n" +
-	"\x1aexpected_local_artifact_id\x18\x14 \x01(\tH\vR\x17expectedLocalArtifactId\x88\x01\x01\x12D\n" +
-	"\x1ccold_boot_target_environment\x18\x15 \x01(\tH\fR\x19coldBootTargetEnvironment\x88\x01\x01\x12'\n" +
-	"\x0fmemory_declared\x18\x16 \x01(\bR\x0ememoryDeclaredB\a\n" +
+	" \x01(\tH\x06R\x18suspendRestoreStorageUri\x88\x01\x01\x12B\n" +
+	"\x1bsuspend_restore_source_node\x18\v \x01(\tH\aR\x18suspendRestoreSourceNode\x88\x01\x01\x12W\n" +
+	"\x0eroute_identity\x18\x10 \x01(\v2+.space.net.gateway.v1.SpaceApiRouteIdentityH\bR\rrouteIdentity\x88\x01\x01\x12q\n" +
+	"\x17restore_artifact_as_new\x18\x11 \x01(\v25.space.sandbox.manager.v1.RestoreArtifactAsNewContextH\tR\x14restoreArtifactAsNew\x88\x01\x01\x12J\n" +
+	"\x1foperation_activation_attempt_id\x18\x12 \x01(\tH\n" +
+	"R\x1coperationActivationAttemptId\x88\x01\x01\x12n\n" +
+	"\x19activation_auto_lifecycle\x18\x13 \x01(\v2-.space.sandbox.manager.v1.AutoLifecyclePolicyH\vR\x17activationAutoLifecycle\x88\x01\x01\x12@\n" +
+	"\x1aexpected_local_artifact_id\x18\x14 \x01(\tH\fR\x17expectedLocalArtifactId\x88\x01\x01\x12D\n" +
+	"\x1ccold_boot_target_environment\x18\x15 \x01(\tH\rR\x19coldBootTargetEnvironment\x88\x01\x01\x12'\n" +
+	"\x0fmemory_declared\x18\x16 \x01(\bR\x0ememoryDeclaredB\x13\n" +
+	"\x11_usage_owner_jsonB\a\n" +
 	"\x05_vcpuB\r\n" +
 	"\v_memory_mibB\r\n" +
 	"\v_checkpointB\r\n" +
@@ -14904,22 +14943,25 @@ const file_sandbox_manager_v1_manager_proto_rawDesc = "" +
 	"\x12target_environment\x18\x02 \x01(\tR\x11targetEnvironment\x12[\n" +
 	"\rauthorization\x18\x03 \x01(\v25.space.sandbox.manager.v1.RuntimeUpgradeAuthorizationR\rauthorization\x12D\n" +
 	"\x1ccheckpoint_local_artifact_id\x18\x04 \x01(\tH\x00R\x19checkpointLocalArtifactId\x88\x01\x01B\x1f\n" +
-	"\x1d_checkpoint_local_artifact_id\"\xc1\a\n" +
-	"\x10WakeStartContext\x12\x17\n" +
-	"\x04vcpu\x18\x01 \x01(\rH\x00R\x04vcpu\x88\x01\x01\x12\"\n" +
+	"\x1d_checkpoint_local_artifact_id\"\x85\b\n" +
+	"\x10WakeStartContext\x12-\n" +
+	"\x10usage_owner_json\x18\x10 \x01(\tH\x00R\x0eusageOwnerJson\x88\x01\x01\x12\x17\n" +
+	"\x04vcpu\x18\x01 \x01(\rH\x01R\x04vcpu\x88\x01\x01\x12\"\n" +
 	"\n" +
-	"memory_mib\x18\x02 \x01(\rH\x01R\tmemoryMib\x88\x01\x01\x12\"\n" +
+	"memory_mib\x18\x02 \x01(\rH\x02R\tmemoryMib\x88\x01\x01\x12\"\n" +
 	"\n" +
-	"netns_path\x18\x03 \x01(\tH\x02R\tnetnsPath\x88\x01\x01\x12B\n" +
-	"\x1bsuspend_restore_storage_uri\x18\x04 \x01(\tH\x03R\x18suspendRestoreStorageUri\x88\x01\x01\x12B\n" +
-	"\x1bsuspend_restore_source_node\x18\x05 \x01(\tH\x04R\x18suspendRestoreSourceNode\x88\x01\x01\x12W\n" +
+	"netns_path\x18\x03 \x01(\tH\x03R\tnetnsPath\x88\x01\x01\x12B\n" +
+	"\x1bsuspend_restore_storage_uri\x18\x04 \x01(\tH\x04R\x18suspendRestoreStorageUri\x88\x01\x01\x12B\n" +
+	"\x1bsuspend_restore_source_node\x18\x05 \x01(\tH\x05R\x18suspendRestoreSourceNode\x88\x01\x01\x12W\n" +
 	"\x0eroute_identity\x18\n" +
-	" \x01(\v2+.space.net.gateway.v1.SpaceApiRouteIdentityH\x05R\rrouteIdentity\x88\x01\x01\x12J\n" +
-	"\x1foperation_activation_attempt_id\x18\v \x01(\tH\x06R\x1coperationActivationAttemptId\x88\x01\x01\x12n\n" +
-	"\x19activation_auto_lifecycle\x18\f \x01(\v2-.space.sandbox.manager.v1.AutoLifecyclePolicyH\aR\x17activationAutoLifecycle\x88\x01\x01\x12G\n" +
-	"\x1dexpected_execution_generation\x18\r \x01(\x03H\bR\x1bexpectedExecutionGeneration\x88\x01\x01\x12@\n" +
-	"\x1aexpected_local_artifact_id\x18\x0e \x01(\tH\tR\x17expectedLocalArtifactId\x88\x01\x01\x12'\n" +
-	"\x0fmemory_declared\x18\x0f \x01(\bR\x0ememoryDeclaredB\a\n" +
+	" \x01(\v2+.space.net.gateway.v1.SpaceApiRouteIdentityH\x06R\rrouteIdentity\x88\x01\x01\x12J\n" +
+	"\x1foperation_activation_attempt_id\x18\v \x01(\tH\aR\x1coperationActivationAttemptId\x88\x01\x01\x12n\n" +
+	"\x19activation_auto_lifecycle\x18\f \x01(\v2-.space.sandbox.manager.v1.AutoLifecyclePolicyH\bR\x17activationAutoLifecycle\x88\x01\x01\x12G\n" +
+	"\x1dexpected_execution_generation\x18\r \x01(\x03H\tR\x1bexpectedExecutionGeneration\x88\x01\x01\x12@\n" +
+	"\x1aexpected_local_artifact_id\x18\x0e \x01(\tH\n" +
+	"R\x17expectedLocalArtifactId\x88\x01\x01\x12'\n" +
+	"\x0fmemory_declared\x18\x0f \x01(\bR\x0ememoryDeclaredB\x13\n" +
+	"\x11_usage_owner_jsonB\a\n" +
 	"\x05_vcpuB\r\n" +
 	"\v_memory_mibB\r\n" +
 	"\v_netns_pathB\x1e\n" +
@@ -15404,26 +15446,28 @@ const file_sandbox_manager_v1_manager_proto_rawDesc = "" +
 	"\aold_pid\x18\x01 \x01(\rR\x06oldPid\x12\x17\n" +
 	"\anew_pid\x18\x02 \x01(\rR\x06newPid\x12)\n" +
 	"\x11old_build_git_sha\x18\x03 \x01(\tR\x0eoldBuildGitSha\x12+\n" +
-	"\x11inherited_sockets\x18\x04 \x01(\rR\x10inheritedSockets\"\xb8\t\n" +
-	"\x17AdoptPoolSandboxRequest\x12\x1a\n" +
+	"\x11inherited_sockets\x18\x04 \x01(\rR\x10inheritedSockets\"\xfc\t\n" +
+	"\x17AdoptPoolSandboxRequest\x12-\n" +
+	"\x10usage_owner_json\x18\x10 \x01(\tH\x00R\x0eusageOwnerJson\x88\x01\x01\x12\x1a\n" +
 	"\btemplate\x18\x01 \x01(\tR\btemplate\x12\x14\n" +
 	"\x05owner\x18\x02 \x01(\tR\x05owner\x12L\n" +
 	"\x03env\x18\x03 \x03(\v2:.space.sandbox.manager.v1.AdoptPoolSandboxRequest.EnvEntryR\x03env\x12Y\n" +
-	"\x0eauto_lifecycle\x18\x04 \x01(\v2-.space.sandbox.manager.v1.AutoLifecyclePolicyH\x00R\rautoLifecycle\x88\x01\x01\x12P\n" +
-	"\x0enetwork_policy\x18\x05 \x01(\v2$.space.net.policy.v1.NetworkPolicyV1H\x01R\rnetworkPolicy\x88\x01\x01\x12:\n" +
+	"\x0eauto_lifecycle\x18\x04 \x01(\v2-.space.sandbox.manager.v1.AutoLifecyclePolicyH\x01R\rautoLifecycle\x88\x01\x01\x12P\n" +
+	"\x0enetwork_policy\x18\x05 \x01(\v2$.space.net.policy.v1.NetworkPolicyV1H\x02R\rnetworkPolicy\x88\x01\x01\x12:\n" +
 	"\x19network_policy_generation\x18\x06 \x01(\x04R\x17networkPolicyGeneration\x12^\n" +
 	"\x18network_policy_authority\x18\a \x01(\x0e2$.space.net.policy.v1.PolicyAuthorityR\x16networkPolicyAuthority\x12&\n" +
-	"\fcontent_hash\x18\b \x01(\tH\x02R\vcontentHash\x88\x01\x01\x12a\n" +
-	"\x17template_network_policy\x18\t \x01(\v2$.space.net.policy.v1.NetworkPolicyV1H\x03R\x15templateNetworkPolicy\x88\x01\x01\x12K\n" +
+	"\fcontent_hash\x18\b \x01(\tH\x03R\vcontentHash\x88\x01\x01\x12a\n" +
+	"\x17template_network_policy\x18\t \x01(\v2$.space.net.policy.v1.NetworkPolicyV1H\x04R\x15templateNetworkPolicy\x88\x01\x01\x12K\n" +
 	"\"template_network_policy_generation\x18\n" +
 	" \x01(\x04R\x1ftemplateNetworkPolicyGeneration\x12o\n" +
 	"!template_network_policy_authority\x18\v \x01(\x0e2$.space.net.policy.v1.PolicyAuthorityR\x1etemplateNetworkPolicyAuthority\x12^\n" +
 	"\x18auto_lifecycle_authority\x18\f \x01(\x0e2$.space.net.policy.v1.PolicyAuthorityR\x16autoLifecycleAuthority\x12W\n" +
-	"\x0eroute_identity\x18\x0e \x01(\v2+.space.net.gateway.v1.SpaceApiRouteIdentityH\x04R\rrouteIdentity\x88\x01\x01\x124\n" +
+	"\x0eroute_identity\x18\x0e \x01(\v2+.space.net.gateway.v1.SpaceApiRouteIdentityH\x05R\rrouteIdentity\x88\x01\x01\x124\n" +
 	"\x16expected_policy_sha256\x18\x0f \x01(\tR\x14expectedPolicySha256\x1a6\n" +
 	"\bEnvEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01B\x11\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01B\x13\n" +
+	"\x11_usage_owner_jsonB\x11\n" +
 	"\x0f_auto_lifecycleB\x11\n" +
 	"\x0f_network_policyB\x0f\n" +
 	"\r_content_hashB\x1a\n" +

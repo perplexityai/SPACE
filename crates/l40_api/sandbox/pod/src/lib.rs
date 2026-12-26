@@ -401,6 +401,7 @@ impl std::fmt::Display for SsdHeadroomTier {
 }
 
 pub struct SandboxPodConfig<'a> {
+    pub usage_owner_annotation: bool,
     pub namespace: &'a str,
     pub sandbox_image: &'a str,
     pub runtime_class_name: &'a str,
@@ -431,6 +432,7 @@ pub struct SandboxPodConfig<'a> {
 
 #[derive(Debug, Clone)]
 pub struct SandboxPodConfigValues {
+    pub usage_owner_annotation: bool,
     /// Gate on resolving a node-group candidate set at all — the fourth of this
     /// bundle's default-off placement switches. Unlike the other three it does
     /// not reach [`SandboxPodConfig`], because it gates the *resolution* (a
@@ -517,6 +519,10 @@ pub fn parse_node_selector_labels(
 impl SandboxPodConfigValues {
     pub fn from_env() -> Result<Self, NodeSelectorLabelsParseError> {
         Ok(Self {
+            usage_owner_annotation: pplx_space_env_vars::env_flag_var(
+                "SPACE_USAGE_OWNER_POD_ANNOTATION",
+                false,
+            ),
             node_group_placement: pplx_space_env_vars::env_flag_var(
                 SANDBOX_NODE_GROUP_PLACEMENT_ENV,
                 DEFAULT_SANDBOX_NODE_GROUP_PLACEMENT,
@@ -577,6 +583,7 @@ impl SandboxPodConfigValues {
             ssd_headroom_tier_affinity: self.ssd_headroom_tier_affinity,
             restore_source_node_hard_pin: self.restore_source_node_hard_pin,
             node_services_ready_affinity: self.node_services_ready_affinity,
+            usage_owner_annotation: self.usage_owner_annotation,
             sandbox_resource_requests: self.sandbox_resource_requests,
             sandbox_memory_headroom_guest_mib_per_mib: self
                 .sandbox_memory_headroom_guest_mib_per_mib,
@@ -587,6 +594,7 @@ impl SandboxPodConfigValues {
 impl Default for SandboxPodConfigValues {
     fn default() -> Self {
         Self {
+            usage_owner_annotation: false,
             node_group_placement: DEFAULT_SANDBOX_NODE_GROUP_PLACEMENT,
             sandbox_image: DEFAULT_SANDBOX_POD_IMAGE.to_string(),
             runtime_class_name: DEFAULT_SANDBOX_RUNTIME_CLASS.to_string(),
@@ -784,6 +792,7 @@ impl SandboxGpuPodSpec {
 
 #[derive(Debug, Clone, Copy)]
 pub struct SandboxRuntimePodMetadata<'a> {
+    pub usage_owner_json: Option<&'a str>,
     pub sandbox_owner: &'a SandboxOwner,
     pub user_id: pplx_space_accounts::UserId,
     pub org_id: pplx_space_accounts::OrgId,
@@ -1609,6 +1618,19 @@ pub fn build_sandbox_pod(config: &SandboxPodConfig<'_>, request: SandboxPodReque
     // is still retrying would admit the pod, collapsing the
     // taint-excludes/affinity-attracts pair to a single control in exactly the
     // case we would be calling safe.
+    // Leave headroom for admission annotations. Missing attribution falls
+    // back to the sandbox row and must not prevent pod creation.
+    if config.usage_owner_annotation
+        && let Some(owner) = runtime.and_then(|r| r.usage_owner_json)
+        && owner.len()
+            + annotations
+                .iter()
+                .map(|(k, v)| k.len() + v.len())
+                .sum::<usize>()
+            < 224 * 1024
+    {
+        annotations.insert("space.pplx.net/usage-owner".into(), owner.to_owned());
+    }
     let pod_org = runtime.map(|runtime| runtime.org_id);
     let placement_org = node_group_placement.map(NodeGroupPlacement::caller_org);
     // The candidate set is derived from an (org, template) pair, so both halves

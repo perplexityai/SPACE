@@ -30,7 +30,7 @@ impl RuntimeSupervisorService {
         let usage = self.usage.clone();
         tokio::task::spawn_blocking(move || {
             let _slot = slot;
-            usage.record(sandbox_id, execution, fact)
+            usage.record_with_owner(sandbox_id, execution, fact, req.usage_owner_json)
         })
         .await
         .map_err(|error| Status::internal(format!("usage transition task failed: {error}")))?

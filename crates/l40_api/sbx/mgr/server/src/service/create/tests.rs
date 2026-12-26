@@ -272,6 +272,7 @@ async fn restore_selects_its_consumer_from_the_checkpoint(
         let error = tokio::time::timeout(
             Duration::from_secs(20),
             service.start_from_checkpoint(StartFromCheckpointLaunch {
+                usage_owner_json: None,
                 vcpu: None,
                 activation_auto_lifecycle: None,
                 operation_activation_attempt_id: None,
@@ -442,6 +443,7 @@ async fn a_runtime_upgrade_fence_refuses_a_concurrent_restore_before_allocation(
     let error = tokio::time::timeout(
         Duration::from_secs(20),
         service.start_from_checkpoint(StartFromCheckpointLaunch {
+            usage_owner_json: None,
             vcpu: None,
             activation_auto_lifecycle: None,
             operation_activation_attempt_id: None,

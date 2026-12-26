@@ -25,6 +25,7 @@ use pplx_space_sandbox_metrics::admission::AdmissionPermitOutcome;
 const MIB_BYTES: u64 = 1024 * 1024;
 
 pub(super) struct StartFromCheckpointLaunch<'a> {
+    pub(super) usage_owner_json: Option<&'a str>,
     pub(super) vcpu: Option<u32>,
     pub(super) activation_auto_lifecycle: Option<&'a AutoLifecyclePolicy>,
     pub(super) operation_activation_attempt_id:
@@ -489,6 +490,9 @@ impl SandboxManagerService {
                 execution,
             )
             .map_err(|e| Status::internal(format!("db insert failed: {e}")))?;
+            if let Some(owner) = &req.usage_owner_json {
+                crate::usage_reports::save_owner(&db, &id, owner);
+            }
         }
         let create_cleanup = self.activation_cleanup_guard(
             &id,
@@ -657,7 +661,13 @@ impl SandboxManagerService {
             let from_warm = effective_mode == BootMode::BaseSnapshot;
             let start_resp = match self
                 .start_sandbox_with_authority(
-                    autostart_request(id.clone(), from_warm, req.blocking, &create_route_identity),
+                    autostart_request(
+                        id.clone(),
+                        from_warm,
+                        req.blocking,
+                        &create_route_identity,
+                        req.usage_owner_json.clone(),
+                    ),
                     false,
                     IdentityFreeDirectActivationAuthority::Denied,
                 )
@@ -708,6 +718,7 @@ impl SandboxManagerService {
         launch: StartFromCheckpointLaunch<'_>,
     ) -> Result<Response<StartResponse>, Status> {
         let StartFromCheckpointLaunch {
+            usage_owner_json,
             vcpu,
             activation_auto_lifecycle,
             operation_activation_attempt_id,
@@ -952,6 +963,7 @@ impl SandboxManagerService {
         };
         let cleanup_id = cleanup_episode.id;
         let completion = super::activation_support::RestoreCompletion {
+            usage_owner_json: usage_owner_json.map(str::to_owned),
             cleanup_id: Some(cleanup_id),
             prepared_claim: prepared.map(|p| p.claim.clone()),
         };
@@ -1660,6 +1672,7 @@ pub(super) fn autostart_request(
     from_warm: bool,
     blocking: bool,
     create_route_identity: &pplx_space_sandbox_model::SpaceApiRouteIdentity,
+    usage_owner_json: Option<String>,
 ) -> StartRequest {
     StartRequest {
         sandbox_id,
@@ -1669,6 +1682,8 @@ pub(super) fn autostart_request(
         // episode already recorded it, and re-normalizing the raw wire identity
         // here would derive a second attempt that does not own that episode.
         route_identity: space_api_route_identity_to_wire(create_route_identity),
+        // A warm start completes as a restore, which writes the owner it is given.
+        usage_owner_json,
         ..Default::default()
     }
 }

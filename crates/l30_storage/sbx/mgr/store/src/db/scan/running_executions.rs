@@ -9,6 +9,7 @@ use crate::state::SandboxState;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RunningExecution {
     pub sandbox_id: String,
+    pub usage_owner_json: Option<String>,
     pub execution: SandboxActivationAttemptId,
 }
 
@@ -18,7 +19,7 @@ pub struct RunningExecution {
 /// A row whose id or execution does not decode is left out.
 pub fn running_executions(conn: &Connection) -> Result<Vec<RunningExecution>> {
     let mut statement = conn.prepare(sql!(
-        "SELECT id, node_execution_id FROM sandboxes
+        "SELECT id, node_execution_id, usage_owner_json FROM sandboxes
          WHERE unowned_state = ?1 AND pool_template IS NULL AND node_execution_id IS NOT NULL"
     ))?;
     let rows = statement
@@ -35,6 +36,7 @@ pub(in crate::db) fn decode_running_execution(row: &rusqlite::Row<'_>) -> Option
     let decoded = row.get::<_, String>(0).ok().and_then(|sandbox_id| {
         let execution = row.get::<_, String>(1).ok()?.parse().ok()?;
         Some(RunningExecution {
+            usage_owner_json: row.get(2).ok(),
             sandbox_id,
             execution,
         })

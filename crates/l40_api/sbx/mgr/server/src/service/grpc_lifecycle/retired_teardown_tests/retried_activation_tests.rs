@@ -1519,6 +1519,7 @@ async fn a_retry_waiting_on_a_rollback_cleanup_sees_its_receipt() {
         let holders = Arc::strong_count(&lock);
         let retry =
             service.start_from_checkpoint(crate::service::create::StartFromCheckpointLaunch {
+                usage_owner_json: None,
                 vcpu: None,
                 activation_auto_lifecycle: None,
                 operation_activation_attempt_id: None,
