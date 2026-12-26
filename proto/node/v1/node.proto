@@ -1248,9 +1248,10 @@ message AttachSandboxVolumeRequest {
   // With VOLUME_WRITE_START_GO_ON: every attachment ever sent to a node for
   // this write file, newest first. Only one that was never sent is left out: a
   // final failure or a disk that was never mounted does not drop one. Never
-  // empty, and at most 32: a longer list is refused with INVALID_ARGUMENT and
-  // nothing is done, so a caller never cuts it short unnoticed. The node
-  // manager passes the list on unchanged.
+  // empty, and at most 32. For a node that reads it: a longer list is refused
+  // with INVALID_ARGUMENT and nothing is done, so a caller never cuts it short
+  // unnoticed, and the node manager passes the list on unchanged. No node reads
+  // it yet: an attach that names any ID is refused with UNIMPLEMENTED.
   repeated string go_on_from_attachment_id = 16;
   // This is the first send ever for this attachment_id and this vm_run_id.
   // Set true only by a caller whose client never sends the call again by
