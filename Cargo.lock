@@ -11636,11 +11636,16 @@ name = "pplx-space-volume-store"
 version = "0.8.3"
 dependencies = [
  "pplx-space-accounts",
+ "pplx-space-artifact-model",
  "pplx-space-db-test-fixtures",
+ "pplx-space-node-model",
  "pplx-space-postgres-pool",
  "pplx-space-public-api",
+ "pplx-space-sandbox-model",
+ "pplx-space-snapshot-model",
  "pplx-space-sql-locator",
  "pplx-space-test-env",
+ "sha2 0.11.0",
  "sqlx",
  "thiserror 2.0.20",
  "time",
