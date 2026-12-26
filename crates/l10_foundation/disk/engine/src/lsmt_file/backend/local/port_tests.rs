@@ -1,5 +1,5 @@
-//! The mode that a `LocalFile` keeps. The test builds the value itself, so it is in this
-//! module.
+//! The mode that a `LocalFile` keeps, and its buffered read loop. The tests build the value or
+//! call a private function, so they are in this module.
 
 use super::*;
 use crate::lsmt_file::error::FileErrorKind;
@@ -68,4 +68,39 @@ fn a_read_only_file_refuses_each_change_also_over_a_descriptor_that_can_write() 
         assert_eq!(local.write_calls(), 0);
         assert_eq!(std::fs::read(&path).unwrap(), [7; 4096]);
     }
+}
+
+/// A source whose reads give at most 4000 bytes, a count that ends inside a sector.
+struct ShortReads(Vec<u8>);
+
+impl FileExt for ShortReads {
+    fn read_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
+        let at = usize::try_from(offset)
+            .map_err(std::io::Error::other)?
+            .min(self.0.len());
+        let count = buf.len().min(self.0.len() - at).min(4000);
+        buf[..count].copy_from_slice(&self.0[at..at + count]);
+        Ok(count)
+    }
+
+    fn write_at(&self, _buf: &[u8], _offset: u64) -> std::io::Result<usize> {
+        unreachable!("the test only reads")
+    }
+}
+
+/// A buffered read goes on after a short count that ends inside a sector.
+#[test]
+fn a_buffered_read_goes_on_after_a_count_that_ends_inside_a_sector() {
+    let source = ShortReads((0..=250_u8).cycle().take(64 * 1024).collect());
+    let mut first = vec![0; 64 * 1024];
+    let short = source.read_at(&mut first, 0).unwrap();
+    assert!(
+        short < first.len() && !short.is_multiple_of(DIRECT_IO_ALIGNMENT),
+        "the first count, {short}, is not a short one that ends inside a sector"
+    );
+    let mut got = vec![0; first.len()];
+    let count = LocalFileInner::read_into_at(&source, 0, &mut got).unwrap();
+    assert_eq!(count, first.len());
+    assert_eq!(got[..short], first[..short]);
+    assert_eq!(got, source.0);
 }
