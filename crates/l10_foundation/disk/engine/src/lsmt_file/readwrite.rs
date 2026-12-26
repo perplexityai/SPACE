@@ -233,7 +233,8 @@ impl Drop for InflightExclusiveGuard {
 }
 
 /// The count of the write tasks of one write file that have not ended, under its uuid, so
-/// that an open of the same files can wait for them. It holds in this process only.
+/// that an open of the same files can wait for them. An open counts itself too, and its cut
+/// of a torn index tail. It holds in this process only.
 static WRITE_TASKS: parking_lot::Mutex<BTreeMap<Uuid, Weak<watch::Sender<usize>>>> =
     parking_lot::Mutex::new(BTreeMap::new());
 
@@ -255,6 +256,28 @@ impl WriteTask {
     fn count(tasks: &Arc<watch::Sender<usize>>) -> Self {
         tasks.send_modify(|count| *count += 1);
         Self(Arc::clone(tasks))
+    }
+
+    /// Counts one task once the count is zero. The check and the count are one step, so
+    /// two callers never both find it zero.
+    async fn count_alone(tasks: &Arc<watch::Sender<usize>>) -> Result<Self> {
+        let mut changes = tasks.subscribe();
+        loop {
+            changes
+                .wait_for(|count| *count == 0)
+                .await
+                .context("wait for the write tasks")?;
+            let taken = tasks.send_if_modified(|count| {
+                let free = *count == 0;
+                if free {
+                    *count = 1;
+                }
+                free
+            });
+            if taken {
+                return Ok(Self(Arc::clone(tasks)));
+            }
+        }
     }
 }
 
@@ -435,6 +458,12 @@ impl LSMTFile {
         self.state.inflight.waits.load(Ordering::Acquire)
     }
 
+    /// The opens that wait for the count of `uuid`.
+    #[cfg(test)]
+    pub(crate) fn waiting_opens(uuid: Uuid) -> usize {
+        write_tasks(uuid).receiver_count()
+    }
+
     fn holding(state: LsmtState) -> Self {
         Self {
             state: Arc::new(state),
@@ -494,13 +523,10 @@ impl LSMTFile {
 
         let header = verify_ht(&rw_data_file, false, size_before).await?;
         // Not in the ported source: a write task of this write file, of a file object that
-        // is dropped or still lives, ends before its files are read.
+        // is dropped or still lives, ends before its files are read. So does another open
+        // of it and the cut of that open: this one is counted until it ends.
         let write_tasks = write_tasks(parse_uuid_field(&header.uuid).unwrap_or_else(Uuid::nil));
-        write_tasks
-            .subscribe()
-            .wait_for(|count| *count == 0)
-            .await
-            .context("wait for the write tasks")?;
+        let counted = WriteTask::count_alone(&write_tasks).await?;
         let data_file_size = rw_data_file.size().await?;
         // Not in the ported source: a shorter file has lost a part of its header block,
         // and a write at its end would land inside that block.
@@ -666,7 +692,15 @@ impl LSMTFile {
             })?;
         // After every refusal, so that an open that is refused changes no file.
         if let Some(ref idx_file) = rw_index_file {
-            Self::truncate_torn_index_tail(idx_file).await?;
+            // The cut can go on in the blocking pool after the caller has given up. It runs
+            // in a task of its own that keeps the count until it has ended, so that a later
+            // open cannot take records that the old length would cut off.
+            let idx_file = Arc::clone(idx_file);
+            let cut = tokio::spawn(async move {
+                let _counted = counted;
+                Self::truncate_torn_index_tail(&idx_file).await
+            });
+            cut.await.context("the cut of the torn index tail")??;
         }
 
         Ok(Self::holding(LsmtState {

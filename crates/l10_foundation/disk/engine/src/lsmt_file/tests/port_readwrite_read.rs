@@ -2,7 +2,7 @@
 //! upstream tests of `carried_readwrite.rs`. The files of 4 TiB hold a few blocks of data:
 //! their size is a number in the header.
 
-use super::port_readwrite_open::{BLOCK, MIB, Upper, assert_message, refused};
+use super::port_readwrite_open::{BLOCK, MIB, Upper, assert_message, refused, until_waits};
 use crate::lsmt_file::backend::local::LocalFile;
 use crate::lsmt_file::error::Result;
 use crate::lsmt_file::io::virtual_file::VirtualFile;
@@ -75,23 +75,29 @@ async fn data_stat_counts_no_write_that_its_size_does_not_hold() {
     let file = LSMTFile::open(data.clone(), Some(upper.index.clone()), None, vec![])
         .await
         .unwrap();
+    let file = Arc::new(file);
     file.write_at(0, &[1; 4096]).await.unwrap();
+    // The limit of each step is for a failed test.
+    let limit = Duration::from_secs(10);
 
     data.armed.store(true, Ordering::SeqCst);
     let mut held = pin!(file.data_stat());
     tokio::select! {
         _ = &mut held => panic!("data_stat did not ask for the size"),
         () = data.reached.notified() => {}
+        () = tokio::time::sleep(limit) => panic!("data_stat neither ended nor asked for the size"),
     }
-    // The write ends here only if it does not wait for `data_stat`.
-    let mut write = pin!(file.write_at(4096, &[2; 4096]));
-    let early = timeout(Duration::from_millis(500), &mut write).await;
+    // The write ends before the size is given only if it does not wait for `data_stat`.
+    let waits = file.waits();
+    let writer = file.clone();
+    let write = tokio::spawn(async move { writer.write_at(4096, &[2; 4096]).await });
+    until_waits(&file, waits, || write.is_finished()).await;
     data.release.notify_one();
 
-    assert_eq!(held.await.unwrap(), stat(4096, 4096));
-    if early.is_err() {
-        write.await.unwrap();
-    }
+    let held = timeout(limit, held).await.expect("data_stat did not end");
+    assert_eq!(held.unwrap(), stat(4096, 4096));
+    let written = timeout(limit, write).await.expect("the write did not end");
+    written.unwrap().unwrap();
     assert_eq!(file.data_stat().await.unwrap(), stat(8192, 8192));
 }
 
