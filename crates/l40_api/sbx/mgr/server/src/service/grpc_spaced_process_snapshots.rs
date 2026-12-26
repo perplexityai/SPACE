@@ -114,6 +114,14 @@ fn disk_snapshot_rollback_start_request(
     }
 }
 
+fn unlink_existing_snapshot_file(path: &std::path::Path, label: &str) -> Result<(), Status> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(Status::internal(format!("remove stale {label}: {error}"))),
+    }
+}
+
 fn replace_optional_snapshot_sidecar(
     source_dir: &str,
     target_dir: &str,
@@ -121,17 +129,10 @@ fn replace_optional_snapshot_sidecar(
 ) -> Result<(), Status> {
     let source = std::path::PathBuf::from(source_dir).join(filename);
     let target = std::path::PathBuf::from(target_dir).join(filename);
+    unlink_existing_snapshot_file(&target, &format!("snapshot sidecar {filename}"))?;
     match std::fs::copy(&source, &target) {
         Ok(_) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            match std::fs::remove_file(&target) {
-                Ok(()) => Ok(()),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                Err(error) => Err(Status::internal(format!(
-                    "remove stale snapshot sidecar {filename}: {error}"
-                ))),
-            }
-        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(Status::internal(format!(
             "copy snapshot sidecar {filename}: {error}"
         ))),
@@ -1302,8 +1303,12 @@ impl SandboxManagerService {
                  been restored",
             ));
         }
-        let transferred_path =
-            pplx_space_host_layout::paths::sandbox_snapshot_dir(&sandbox.id, snapshot_name);
+        let cache_root_str = self.cache_root().to_string_lossy();
+        let transferred_path = pplx_space_host_layout::paths::sandbox_snapshot_dir_in(
+            &cache_root_str,
+            &sandbox.id,
+            snapshot_name,
+        );
         // GC owns a catalog lease, not the per-sandbox artifact lock. Checkout
         // before any destructive RPC, and retain it through the last file read.
         let snapshot_lease = self.checkout_rollback_snapshot(&sandbox.id, snapshot_name)?;
@@ -1382,12 +1387,36 @@ impl SandboxManagerService {
             .map_err(|e| Status::internal(format!("cannot connect to node-manager: {e}")))?;
 
         // Validate snapshot exists — check btrfs subvolumes for d-*, directories for f-*
+        let mut rollback_admission = None;
         if is_full {
-            let snap_path = format!("{CACHE_DIR}/{id}/snapshots/{snapshot_name}");
+            let snap_path = pplx_space_host_layout::paths::sandbox_snapshot_dir_in(
+                &self.cache_root().to_string_lossy(),
+                &id,
+                snapshot_name,
+            );
             if !std::path::Path::new(&snap_path).is_dir() {
                 return Err(Status::not_found(format!(
                     "snapshot not found: {snapshot_name}"
                 )));
+            }
+            // Pre-stop check: verify rollback destination `snapshot/` layout and
+            // plaintext full-snapshot restart admission (sidecars/memory,
+            // runtime/guest, node-approved restore consumer, supersession).
+            if auto_restart {
+                use super::runtime_upgrade::node_effects as ne;
+                let root = self.cache_root();
+                ne::check_rollback_destination_snapshot_dir_for_sandbox(root, &id).await?;
+                if !sandbox.volume_encryption {
+                    let segs = [id.as_str(), "snapshots", snapshot_name.as_str()];
+                    rollback_admission = Some(
+                        ne::check_rollback_full_snapshot_restore_with_client(
+                            &mut node_client,
+                            &sandbox,
+                            (root, &segs),
+                        )
+                        .await?,
+                    );
+                }
             }
         } else {
             let sandbox_id = id
@@ -1549,8 +1578,13 @@ impl SandboxManagerService {
             applied_route_identity = space_api_route_identity_to_wire(&route_identity);
             if is_full {
                 // Full snapshot: restore VM state from snapshot files instead of fresh boot
-                let snap_dir = format!("{CACHE_DIR}/{id}/snapshots/{snapshot_name}");
-                let snapshot_dir = format!("{CACHE_DIR}/{id}/snapshot");
+                let cache_root = self.cache_root().to_string_lossy();
+                let snap_dir = pplx_space_host_layout::paths::sandbox_snapshot_dir_in(
+                    &cache_root,
+                    &id,
+                    snapshot_name,
+                );
+                let snapshot_dir = format!("{cache_root}/{id}/snapshot");
                 let copy_id = id.clone();
                 let writer = self.state_writer_lease("Rollback")?;
                 let _artifact_guard = self
@@ -1560,23 +1594,38 @@ impl SandboxManagerService {
                         // to the future waiting for the blocking thread.
                         let _writer = writer;
                         let _snapshot_lease = snapshot_lease;
+                        match std::fs::symlink_metadata(&snapshot_dir) {
+                            Ok(m) if !m.file_type().is_dir() => {
+                                return Err(Status::failed_precondition(format!(
+                                    "rollback destination {snapshot_dir} is not a real directory"
+                                )));
+                            }
+                            Ok(_) => {}
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                            Err(e) => {
+                                return Err(Status::internal(format!("inspect snapshot dir: {e}")));
+                            }
+                        }
                         std::fs::create_dir_all(&snapshot_dir)
                             .map_err(|e| Status::internal(format!("create snapshot dir: {e}")))?;
+                        let snap_dst = std::path::Path::new(&snapshot_dir);
 
                         // Reflink vmstate
-                        let vmstate_src = format!("{snap_dir}/vmstate");
+                        let vmstate_dst = snap_dst.join("vmstate");
+                        unlink_existing_snapshot_file(&vmstate_dst, "snapshot vmstate")?;
                         pplx_space_node_runtime_core::reflink_copy(
-                            std::path::Path::new(&vmstate_src),
-                            std::path::Path::new(&format!("{snapshot_dir}/vmstate")),
+                            std::path::Path::new(&format!("{snap_dir}/vmstate")),
+                            &vmstate_dst,
                         )
                         .map_err(|e| Status::internal(format!("reflink vmstate: {e}")))?;
 
                         // Reflink full memory. Memory diffs are not a supported
                         // checkpoint format.
-                        let memory_src = format!("{snap_dir}/memory");
+                        let memory_dst = snap_dst.join("memory");
+                        unlink_existing_snapshot_file(&memory_dst, "snapshot memory")?;
                         pplx_space_node_runtime_core::reflink_copy(
-                            std::path::Path::new(&memory_src),
-                            std::path::Path::new(&format!("{snapshot_dir}/memory")),
+                            std::path::Path::new(&format!("{snap_dir}/memory")),
+                            &memory_dst,
                         )
                         .map_err(|e| Status::internal(format!("reflink memory: {e}")))?;
                         replace_optional_snapshot_sidecar(
@@ -1610,7 +1659,10 @@ impl SandboxManagerService {
                     route_identity_provenance:
                         crate::auto_lifecycle_delete_receipts::RouteIdentityProvenance::Unfenced,
                     open_activation_claim_eligible: false,
-                    restored_snapshot: RestoredSnapshotProvenance::default(),
+                    restored_snapshot: RestoredSnapshotProvenance {
+                        supersession_admission: rollback_admission,
+                        ..Default::default()
+                    },
                     expected_node_execution: None,
                 })
                 .await

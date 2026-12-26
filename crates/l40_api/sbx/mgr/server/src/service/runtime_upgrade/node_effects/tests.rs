@@ -364,8 +364,8 @@ pub(in crate::service::runtime_upgrade) fn checkpoint_sidecar(
     artifact: Option<LocalArtifactId>,
 ) -> crate::snapshot_upload::SnapshotMeta {
     crate::snapshot_upload::SnapshotMeta {
-        version: 1,
-        execution: None,
+        version: crate::snapshot_upload::SNAPSHOT_METADATA_VERSION,
+        execution: Some(SnapshotExecutionMetadata::new(f.source.clone()).unwrap()),
         sandbox_id: f.sandbox_id.clone(),
         size_bytes: 900,
         rootfs_size_bytes: None,

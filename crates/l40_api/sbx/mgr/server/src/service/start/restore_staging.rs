@@ -44,7 +44,7 @@ pub(in crate::service) fn local_suspend_snapshot_materialized(
     plaintext_snapshot || same_node_encrypted_snapshot || cross_node_encrypted_snapshot
 }
 
-pub(super) async fn prepare_suspend_restore_dir(
+pub(in crate::service) async fn prepare_suspend_restore_dir(
     service: &SandboxManagerService,
     sandbox: &crate::db::SandboxRow,
     sandbox_id: String,
@@ -206,15 +206,19 @@ pub(in crate::service) async fn finish_in_place_restore(
         // A full, ordinary restage (including after disabling reuse) must
         // replace the old pin too. As for local adoption, legacy captures
         // without a producer id get a fresh local identity, not the old one.
-        let db = service.db_conn().map_err(RestoreError::AdmissionRejected)?;
-        let scope = crate::db::read::sandbox_view(&db, sandbox_id)
-            .restore_scope()
-            .scope()
-            .map_err(|source| RestoreError::AdvanceRestorePhase { source })?
-            .filter(|scope| scope.transfer_scope_id == transfer_scope_id)
-            .ok_or_else(|| {
-                RestoreError::AdmissionRejected(Status::aborted("in-place restore scope changed"))
-            })?;
+        let scope = {
+            let db = service.db_conn().map_err(RestoreError::AdmissionRejected)?;
+            crate::db::read::sandbox_view(&db, sandbox_id)
+                .restore_scope()
+                .scope()
+                .map_err(|source| RestoreError::AdvanceRestorePhase { source })?
+                .filter(|scope| scope.transfer_scope_id == transfer_scope_id)
+                .ok_or_else(|| {
+                    RestoreError::AdmissionRejected(Status::aborted(
+                        "in-place restore scope changed",
+                    ))
+                })?
+        };
         if prepared.local_artifact_id.is_some()
             && prepared.artifact_kind != Some(pplx_space_snapshot_model::ArtifactKind::Full)
         {
@@ -222,6 +226,7 @@ pub(in crate::service) async fn finish_in_place_restore(
                 "checkpoint restore requires a full artifact".into(),
             ));
         }
+        let db = service.db_conn().map_err(RestoreError::AdmissionRejected)?;
         if !crate::db::repin_received_checkpoint(
             &db,
             sandbox,
@@ -241,6 +246,7 @@ pub(in crate::service) async fn finish_in_place_restore(
         preparation,
         storage_uri: Some(prepared.storage_uri),
         local_artifact_id: prepared.local_artifact_id.map(|id| id.to_string()),
+        ..Default::default()
     })
 }
 

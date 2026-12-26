@@ -342,8 +342,8 @@ async fn an_unencrypted_checkpoint_staged_here_gets_its_disk_execution_recorded(
 }
 
 /// The producer's metadata decides the disk's record, so one that reads but
-/// doesn't parse is final for the attempt: every retry would read the same
-/// bytes. One that can't be read at all may be readable on a retry. Neither
+/// doesn't parse—or is not a regular file (such as a directory)—is final for
+/// the attempt: every retry would observe the same invalid sidecar. Neither
 /// asks node-manager for anything or records an execution.
 #[tokio::test]
 async fn a_checkpoints_unparsable_runtime_metadata_is_final() {
@@ -365,7 +365,7 @@ async fn a_checkpoints_unparsable_runtime_metadata_is_final() {
         .complete_staged_upgrade_disk(&f.row())
         .await
         .unwrap_err();
-    let expected = matches!(refusal, super::super::Refusal::Retry(_));
+    let expected = matches!(refusal, super::super::Refusal::Final(_));
     assert!(expected, "{}", refusal.into_status());
     assert!(
         !calls(&f)

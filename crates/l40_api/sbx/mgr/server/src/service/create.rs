@@ -146,7 +146,7 @@ fn snapshot_memory_file_mib(snapshot_dir: &str) -> Result<Option<u64>, Status> {
     memory_file_mib(&std::path::Path::new(snapshot_dir).join("memory"))
 }
 
-fn restored_guest_memory_mib(
+pub(super) fn restored_guest_memory_mib(
     captured: Option<pplx_space_byte_size::MemorySize>,
     file_mib: Option<u64>,
 ) -> Result<Option<u64>, Status> {
@@ -790,36 +790,87 @@ impl SandboxManagerService {
             Self::node_sandbox_memory_policy(&mut node_client),
         )
         .await?;
+        use super::runtime_upgrade::node_effects as ne;
         let snapshot_dir = cache_root
             .join(id)
             .join("snapshot")
             .to_string_lossy()
             .into_owned();
-        let snapshot_execution = checkpoint_execution_metadata(&snapshot_dir)
-            .map_err(|error| Status::failed_precondition(error.to_string()))?;
-        let captured_vcpu = snapshot_execution.cpu_budget();
+        let remote_staged = restored_snapshot.remote_snapshot_staged;
+        let se = if sandbox.volume_encryption {
+            checkpoint_execution_metadata(&snapshot_dir)
+                .map_err(|e| Status::failed_precondition(e.to_string()))?
+        } else {
+            let mut opts =
+                ne::CheckpointSidecarOptions::for_suspend_sandbox(sandbox, remote_staged);
+            if let Some(prep) = &restored_snapshot.preparation {
+                opts.expected_pin = Some(prep.artifact);
+            }
+            ne::read_checkpoint_snapshot_execution(id, cache_root, &[id, "snapshot"], opts, false)
+                .await?
+                .0
+        };
+        let (captured_vcpu, captured_memory) = (se.cpu_budget(), se.guest_memory());
         let cpu_budget = restore_cpu_budget(vcpu, captured_vcpu)?;
-        let captured_memory = snapshot_execution.guest_memory();
-        let producer_execution = snapshot_execution.into_execution();
-        if sandbox.execution_metadata.as_ref().is_some_and(|saved| {
-            saved.runtime().kind != producer_execution.runtime().kind
-                || saved.guest() != producer_execution.guest()
-        }) {
-            return Err(Status::failed_precondition(
-                "checkpoint runtime or guest differs from the sandbox binding",
-            ));
+        let prod = se.into_execution();
+        if sandbox.volume_encryption {
+            if let Some(saved) = sandbox.execution_metadata.as_ref()
+                && (saved.runtime().kind != prod.runtime().kind || saved.guest() != prod.guest())
+            {
+                return Err(Status::failed_precondition(
+                    "checkpoint runtime or guest differs",
+                ));
+            }
+        } else {
+            ne::check_sandbox_runtime_and_guest(sandbox, &prod)?;
         }
-        let requested_execution = start_stage_timeout(
-            "restore.select_consumer",
-            START_NODE_METADATA_TIMEOUT,
-            id,
-            super::environment_selection::select_with_client(
-                &mut node_client,
-                &producer_execution,
-                pplx_space_node_mgr_client::proto::ExecutionEnvironmentSelection::Restore,
-            ),
-        )
-        .await?;
+        let t = START_NODE_METADATA_TIMEOUT;
+        let admitted = (!sandbox.volume_encryption && !remote_staged)
+            .then(|| {
+                restored_snapshot
+                    .supersession_admission
+                    .as_ref()
+                    .and_then(|a| a.admitted_execution(sandbox, &prod))
+            })
+            .flatten();
+        let mut requested_execution = match admitted {
+            Some(exec) => exec,
+            None => {
+                let sel = if prod.environment().is_some() {
+                    let f = super::environment_selection::select_restore_with_client(
+                        &mut node_client,
+                        &prod,
+                    );
+                    Some(start_stage_timeout("restore.select_consumer", t, id, f).await?)
+                } else {
+                    None
+                };
+                if !sandbox.volume_encryption
+                    && sandbox.execution_metadata.is_some()
+                    && !remote_staged
+                {
+                    let f = ne::refuse_superseded_execution_with_client(
+                        &mut node_client,
+                        sandbox,
+                        &prod,
+                        sel.as_ref().map(Option::as_ref),
+                    );
+                    start_stage_timeout("restore.check_checkpoint_supersession", t, id, f).await?;
+                }
+                sel.flatten().map_or_else(|| prod.clone(), |s| s.execution)
+            }
+        };
+        if !sandbox.volume_encryption
+            && !remote_staged
+            && prod.environment().is_none()
+            && requested_execution.environment().is_none()
+            && let Some(saved) = sandbox
+                .execution_metadata
+                .as_ref()
+                .filter(|s| s.environment().is_some())
+        {
+            requested_execution = saved.clone();
+        }
         let snapshot_memory_mib = ensure_snapshot_memory_allowed(
             restored_guest_memory_mib(captured_memory, snapshot_memory_file_mib(&snapshot_dir)?)?,
             node_memory_policy.guest_memory_max_mib,

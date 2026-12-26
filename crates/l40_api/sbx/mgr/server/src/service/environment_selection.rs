@@ -180,6 +180,27 @@ pub(super) async fn select_with_client(
     }
 }
 
+pub(super) async fn select_restore_with_client(
+    node: &mut NodeManagerGrpcClient,
+    source: &ExecutionMetadata,
+) -> Result<Option<SelectedEnvironment>, Status> {
+    let req = Compatible::RestoreSource(source.into());
+    let rpc = ResolveExecutionEnvironmentRequest {
+        definition_schema_version: DEFINITION_SCHEMA,
+        reference: None,
+        compatible: Some(req.clone()),
+        boot_component: None,
+    };
+    match decode(
+        &req,
+        node.resolve_execution_environment(rpc).await?.into_inner(),
+    ) {
+        Ok(selected) => Ok(Some(selected)),
+        Err(SelectionResponseError::Unsupported) => Ok(None),
+        Err(error) => Err(Status::failed_precondition(error.to_string())),
+    }
+}
+
 /// Resolve a bound source's exact environment and require the source's
 /// evidence to match the definition the node acknowledged.
 async fn resolve_exact_source(
