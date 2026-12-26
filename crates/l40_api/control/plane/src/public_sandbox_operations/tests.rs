@@ -2819,3 +2819,128 @@ async fn external_lifecycle_executor_stamps_stop_and_activation_while_internal_c
         .await?;
     Ok(())
 }
+
+/// A rollback the node has acknowledged is done. If the sandbox cannot be read
+/// back, a failed operation would have it rolled back a second time.
+#[rstest::rstest]
+#[case::left_stopped(false, "stopped")]
+#[case::restarted(true, "running")]
+#[tokio::test]
+async fn an_acknowledged_rollback_succeeds_when_the_sandbox_cannot_be_read_back(
+    #[case] auto_restart: bool,
+    #[case] state: &str,
+) -> TestResult {
+    use pplx_space_node_api_sim::scripted_worker::{
+        ScriptedReply, ScriptedWorkerConfig, start_scripted_worker,
+    };
+    use pplx_space_sbx_mgr_client::proto::RollbackResponse;
+
+    if !pplx_space_test_env::enter_test_process(&[
+        (
+            "SPACE_INTERNAL_RPC_INSECURE_DEV",
+            Some(std::ffi::OsStr::new("true")),
+        ),
+        (
+            "SPACE_INTERNAL_TOKEN",
+            Some(std::ffi::OsStr::new("synthetic-rollback-token")),
+        ),
+    ]) {
+        return Ok(());
+    }
+    let db = pg_test_db().await?;
+    let org_id = seed_org(&db.pool).await?;
+    let user_id = seed_user(&db.pool, org_id).await?;
+    let sandbox_id = SandboxId::new();
+
+    let mut config = ScriptedWorkerConfig::new([(
+        "WorkerApi/RollbackSandbox",
+        ScriptedReply::message(&RollbackResponse {
+            sandbox_id: sandbox_id.to_string(),
+            rolled_back_to: "before".to_owned(),
+            route_identity: None,
+        }),
+    )]);
+    let pool = db.pool.clone();
+    config.observers.insert(
+        "WorkerApi/RollbackSandbox",
+        std::sync::Arc::new(move || {
+            let pool = pool.clone();
+            Box::pin(async move {
+                // Every read of the row fails from here on.
+                sqlx::query(sql!("ALTER TABLE sandboxes RENAME TO sandboxes_unreadable"))
+                    .execute(&pool)
+                    .await
+                    .expect("the table renames");
+            })
+        }),
+    );
+    let worker = start_scripted_worker(config)
+        .await
+        .map_err(|error| error.to_string())?;
+
+    let node = NodeId::new();
+    pplx_space_node_registration_store::direct::registry::register_node(
+        &db.pool,
+        node,
+        &pplx_space_node_registration_store::direct::registry::RegistryNodeWrite {
+            address: Some("127.0.0.1"),
+            role: pplx_space_node_model::NodeRole::Worker,
+            managed_by: pplx_space_node_model::NodeManagedBy::Space,
+            state: Some("registered"),
+            stamp_heartbeat: false,
+        },
+    )
+    .await?;
+    pplx_space_direct_store::nodes::register(
+        &db.pool,
+        node,
+        &pplx_space_direct_store::nodes::NodeDirectWrite {
+            name: None,
+            node_api_endpoint: &format!("http://127.0.0.1:{}", worker.port),
+            metadata: &serde_json::json!({}),
+        },
+    )
+    .await?;
+    crate::test_support::seed_sandbox(
+        &db.pool,
+        crate::test_support::SandboxSeed {
+            managed_by: pplx_space_node_model::SubstrateKind::Space,
+            placement: crate::test_support::SeedPlacement::OnNode(Some(node)),
+            ..crate::test_support::SandboxSeed::new(
+                sandbox_id,
+                user_id,
+                org_id,
+                SandboxLifecycle::Started,
+            )
+        },
+    )
+    .await?;
+    let executor = SandboxLifecycleOperationExecutor::new(
+        db.pool.clone(),
+        direct_sandbox_controller(&db.pool),
+    );
+    let operation = ClaimedPublicOperation {
+        kind: OperationKind::RollbackSandbox,
+        payload: serde_json::to_value(SandboxLifecycleOperationPayload {
+            sandbox_id: PublicSandboxId::from(sandbox_id),
+            action: SandboxLifecycleAction::Rollback,
+            rollback: Some(RollbackSandboxRequest {
+                snapshot_name: "before".to_owned(),
+                auto_restart,
+            }),
+            wake_activity: None,
+            delete_if_idle: None,
+        })?,
+        ..claimed_delete_operation(sandbox_id, org_id, Some(user_id), ApiProduct::Native)
+    };
+
+    let result = executor.execute(&operation).await;
+
+    assert_eq!(worker.received("WorkerApi/RollbackSandbox").len(), 1);
+    assert_eq!(result.state, OperationState::Succeeded, "{result:?}");
+    let body = result
+        .result_json
+        .ok_or("a succeeded operation records its result")?;
+    assert_eq!(body["state"], state, "{body}");
+    Ok(())
+}

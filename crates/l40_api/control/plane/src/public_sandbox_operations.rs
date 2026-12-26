@@ -910,12 +910,7 @@ impl SandboxLifecycleOperationExecutor {
                 // transient timestamp write failure.
                 record_post_rollback_stop_timestamp(&self.pool, sandbox_uuid.into()).await;
             }
-            let updated = fetch_sandbox(&self.pool, sandbox_uuid.into()).await?;
-            let state = updated
-                .as_ref()
-                .map(|sandbox| public_lifecycle_state(&sandbox.lifecycle))
-                .transpose()?
-                .unwrap_or(SandboxLifecycleState::Deleted);
+            let state = post_rollback_state(&self.pool, sandbox_uuid.into(), auto_restart).await;
             return Ok(lifecycle_success_result(
                 payload.sandbox_id,
                 payload.action,
@@ -1229,6 +1224,36 @@ async fn record_post_rollback_stop_timestamp(db: &Db, sandbox_id: SandboxId) {
             "failed to record external sandbox stop timestamp after rollback; continuing without requeuing rollback"
         );
     }
+}
+
+/// The node has answered by now and rollback has no already-completed
+/// short-circuit, so failing on this read would get the sandbox rolled back a
+/// second time. Without it, report the state the request asked for.
+async fn post_rollback_state(
+    db: &Db,
+    sandbox_id: SandboxId,
+    auto_restart: bool,
+) -> SandboxLifecycleState {
+    let read = async {
+        let updated = fetch_sandbox(db, sandbox_id).await?;
+        let state = updated
+            .as_ref()
+            .map(|sandbox| public_lifecycle_state(&sandbox.lifecycle))
+            .transpose()?;
+        Ok::<_, SandboxLifecycleExecutionError>(state.unwrap_or(SandboxLifecycleState::Deleted))
+    };
+    read.await.unwrap_or_else(|error| {
+        tracing::warn!(
+            sandbox_id = %sandbox_id,
+            error = %error,
+            "failed to read the sandbox after rollback; reporting the requested state"
+        );
+        if auto_restart {
+            SandboxLifecycleState::Running
+        } else {
+            SandboxLifecycleState::Stopped
+        }
+    })
 }
 
 fn completed_lifecycle_target_state(
