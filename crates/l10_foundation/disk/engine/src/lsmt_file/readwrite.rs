@@ -2220,7 +2220,8 @@ impl LSMTFile {
     ///
     /// Gives `Ok` only after the sealed data file has opened as a layer: its header, its
     /// trailer and its index are read back. A call that fails there leaves the file as
-    /// every failed seal does, and it is no layer to use.
+    /// every failed seal does, and it is no layer to use. The same holds where a `sync`
+    /// that ran beside the seal has failed; the call waits for such a sync to end.
     ///
     /// Gives the digest and the size of the sealed data file where the upper has kept a
     /// digest of all of it (a log-structured upper that held no data when it was made or
@@ -2459,8 +2460,18 @@ impl LSMTFile {
         check_sealed_layer(&self.rw_data_file)
             .await
             .context("the sealed file does not open as a layer")?;
+        let descriptor = tracker.as_ref().map(AppendDigestTracker::descriptor);
+        drop(tracker);
 
-        Ok(tracker.as_ref().map(AppendDigestTracker::descriptor))
+        // Not in the ported source: a `sync` can run beside the seal, and one that fails
+        // may have lost data that the trailer and the digest name, which a later sync of
+        // the data file does not report. The lock first: a sync that still runs ends.
+        let _no_sync = self.sync_lock.lock().await;
+        ensure!(
+            !self.sync_failed.load(Ordering::Acquire),
+            "A sync of this file failed while it was sealed; the sealed file is no layer to use."
+        );
+        Ok(descriptor)
     }
 
     /// Not in the ported source. Whether this write file has taken a write, also before it
