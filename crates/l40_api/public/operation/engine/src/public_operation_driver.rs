@@ -490,8 +490,9 @@ impl RenewalClock for tokio::time::Interval {
 }
 
 /// Run `execution` to its end and renew the claim each time `renewals` has
-/// one due. `None` means that the claim is lost: another claimant owns the
-/// operation, or may soon, because no renewal succeeded in time.
+/// one due. `None` means that there is no result to record: the store refused
+/// a renewal, so another claimant owns the operation, or the time of the claim
+/// was gone before the work could start.
 async fn run_under_renewed_claim<F>(
     store: &PublicOperationStore,
     claim_token: &str,
@@ -504,31 +505,72 @@ where
     F: Future,
 {
     let mut execution = std::pin::pin!(execution);
-    // The work stops this long after the send of the last renewal that
-    // succeeded, a sixth before another claimant may take the operation: a
-    // renewal that gets no answer must not leave the work running beside it.
+    // The work stands still from this long after the send of the last renewal
+    // that succeeded, a sixth before another claimant may take the operation,
+    // until the store answers: a renewal that gets no answer must not leave
+    // the work running beside that claimant. It is kept, not dropped, as it
+    // may have done things that must not be done twice. Nothing here limits
+    // the wait for that answer: one that never comes leaves the work stopped.
     let holds_for = claim_stale_after - claim_stale_after / 6;
     // Before the first renewal it counts from the send of the claim. Work
     // whose time is already gone never runs.
     let mut run_out = std::pin::pin!(tokio::time::sleep_until(operation.claim_sent + holds_for));
-    while tokio::time::Instant::now() < run_out.deadline() {
+    if tokio::time::Instant::now() >= run_out.deadline() {
+        return Ok(None);
+    }
+    loop {
+        // The work is asked first, here and below: what has just finished is
+        // recorded, though its time ran out in the same moment.
         tokio::select! {
             biased;
-            () = &mut run_out => break,
             executed = &mut execution => return Ok(Some(executed)),
+            () = &mut run_out => {}
             () = renewals.due() => {}
         }
         let started = Instant::now();
         let sent = tokio::time::Instant::now();
+        let mut renewal = std::pin::pin!(store.renew_claimed_operation(claim_token, operation));
         // The execution runs on while the store answers the renewal. A
         // renewal waits for the row of the operation, and an execution may
         // hold that row: one that stood still meanwhile would never let go
         // of it, and the two would wait for each other.
-        let renewed = tokio::select! {
+        let answered = tokio::select! {
             biased;
-            () = &mut run_out => break,
             executed = &mut execution => return Ok(Some(executed)),
-            renewed = store.renew_claimed_operation(claim_token, operation) => renewed?,
+            () = &mut run_out => None,
+            answered = &mut renewal => Some(answered),
+        };
+        let renewed = match answered {
+            Some(answered) => answered?,
+            None => {
+                tracing::warn!(
+                    operation_id = %operation.id,
+                    claim_generation = operation.claim_generation,
+                    phase = "claim_renewal",
+                    result = "run_out",
+                    "public operation stopped until a renewal of its claim is answered"
+                );
+                loop {
+                    // Run out, but the row is held: no claimant can take the
+                    // operation meanwhile, and the holder may be this work.
+                    let locked = tokio::select! {
+                        biased;
+                        answered = &mut renewal => break answered?,
+                        // A look that fails says nothing: only the renewal ends
+                        // the attempt, and the next look follows.
+                        locked = store.operation_row_is_locked(operation.id) => {
+                            locked.is_ok_and(|locked| locked)
+                        }
+                    };
+                    let slice = tokio::time::sleep(LOCKED_ROW_RECHECK);
+                    tokio::select! {
+                        biased;
+                        answered = &mut renewal => break answered?,
+                        executed = &mut execution, if locked => return Ok(Some(executed)),
+                        () = slice => {}
+                    }
+                }
+            }
         };
         tracing::info!(
             operation_id = %operation.id,
@@ -541,17 +583,16 @@ where
         if !renewed {
             return Ok(None);
         }
-        run_out.as_mut().reset(sent + holds_for);
+        // An answer that took longer than the time it gives still says that
+        // the claim is held: the work goes on from the answer.
+        let now = tokio::time::Instant::now();
+        let from = if sent + holds_for > now { sent } else { now };
+        run_out.as_mut().reset(from + holds_for);
     }
-    tracing::warn!(
-        operation_id = %operation.id,
-        claim_generation = operation.claim_generation,
-        phase = "claim_renewal",
-        result = "run_out",
-        "public operation stopped: no renewal of its claim succeeded in time"
-    );
-    Ok(None)
 }
+
+/// How long stopped work runs on a held row before the row is looked at again.
+const LOCKED_ROW_RECHECK: Duration = Duration::from_millis(50);
 
 /// The execution half of [`drive_claimed_operation`]: run `execution` under
 /// the renewed claim, then record its result. Every exit returns how the
@@ -589,8 +630,8 @@ where
     )
     .await?
     else {
-        // Another claimant owns the operation, or may soon: there is no
-        // result to record. A first start whose work never ran is undone, so
+        // Another claimant owns the operation, or the time of the claim was
+        // gone: there is no result to record. A first start whose work never ran is undone, so
         // the operation can still expire unrun past its deadline.
         let mut report = TickReport::default();
         if !ran && operation.is_first_start() {

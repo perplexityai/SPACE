@@ -1128,6 +1128,21 @@ pub async fn renew_claim(
     Ok(updated == 1)
 }
 
+/// Whether another transaction holds the row of `operation_id`, which must
+/// exist. Takes no lock that outlives the statement.
+pub async fn row_is_locked(
+    executor: impl Executor<'_>,
+    operation_id: OperationId,
+) -> Result<bool, DbError> {
+    let free = sqlx::query(sql!(
+        "SELECT 1 FROM public_operations WHERE operation_id = $1 FOR UPDATE SKIP LOCKED"
+    ))
+    .bind(operation_id.as_uuid())
+    .fetch_optional(executor.into_sqlx())
+    .await?;
+    Ok(free.is_none())
+}
+
 /// Give the queued native sandbox create `operation_id` of `org_id`, which
 /// `actor_user_id` requested, the federated create `context`, a JSON object,
 /// when it names the same issuer, org and subject, its grant has not
