@@ -1101,19 +1101,15 @@ async fn a_record_that_cannot_take_the_failed_flush_stops_no_other_volume() {
     supervisor.serve(other.clone()).await.unwrap();
     program_says(&rig, spec.id, Some(true));
     supervisor.close().await.unwrap();
-    let directory = rig.config.directory_of(spec.id);
-    let mode = |mode| {
-        std::fs::set_permissions(&directory, Permissions::from_mode(mode)).unwrap();
-    };
-    mode(0o500);
     let (next, _) = rig.opened().await;
+    lock(&next.inner.unwritable).insert(spec.id);
     let started = next.start().await;
     assert!(started.is_ok(), "{started:?}");
     assert_eq!(phase_of(&rig, spec.id), Some(Phase::Serving));
     let state = Some(VolumeState::Failed(FailReason::FlushFailed));
     assert_eq!(next.state(spec.id), state);
     assert!(next.endpoint(other.id).is_some());
-    mode(0o700);
+    lock(&next.inner.unwritable).remove(&spec.id);
     next.stop(spec.id, StopMode::Forced).await.unwrap();
     assert_eq!(phase_of(&rig, spec.id), Some(FLUSH));
 }
@@ -1278,14 +1274,10 @@ async fn a_stop_that_cannot_write_the_mark_ends_and_does_not_say_none_failed() {
     let (one, id) = (supervisor.clone(), spec.id);
     let stop = tokio::spawn(async move { one.stop(id, StopMode::Clean).await });
     told.notified().await;
-    let directory = rig.config.directory_of(spec.id);
-    let mode = |mode| {
-        std::fs::set_permissions(&directory, Permissions::from_mode(mode)).unwrap();
-    };
-    mode(0o500);
+    lock(&supervisor.inner.unwritable).insert(spec.id);
     supervisor.inner.go.notify_one();
     let stopped = stop.await.unwrap().unwrap();
-    mode(0o700);
+    lock(&supervisor.inner.unwritable).remove(&spec.id);
     assert_eq!(
         (stopped.clean_answered, stopped.killed, stopped.flush),
         (true, false, LastFlush::NotKnown)
@@ -1964,18 +1956,14 @@ async fn a_failure_that_cannot_be_written_stops_the_write_of_no_other_volume() {
     let (supervisor, one) = served(&rig).await;
     let two = rig.spec(2);
     supervisor.serve(two.clone()).await.unwrap();
-    let mode = |volume, mode| {
-        let directory = rig.config.directory_of(volume);
-        std::fs::set_permissions(directory, Permissions::from_mode(mode)).unwrap();
-    };
     rig.sync.syncs.fail.store(true, SeqCst);
     for volume in [one.id, two.id] {
-        mode(volume, 0o500);
+        lock(&supervisor.inner.unwritable).insert(volume);
         supervisor.sync_device(volume, SECOND).await.unwrap_err();
     }
-    mode(two.id, 0o700);
+    lock(&supervisor.inner.unwritable).remove(&two.id);
     let closed = supervisor.close().await;
-    mode(one.id, 0o700);
+    lock(&supervisor.inner.unwritable).remove(&one.id);
     assert_eq!(closed, unrecorded(&[one.id]));
     assert_eq!(phase_of(&rig, two.id), Some(FLUSH));
 }

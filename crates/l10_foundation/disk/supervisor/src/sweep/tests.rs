@@ -1346,17 +1346,14 @@ async fn a_tree_whose_record_is_gone_at_the_second_look_is_kept() {
 
 #[tokio::test]
 async fn a_tree_that_cannot_be_looked_into_says_that_nothing_was_removed() {
-    use std::os::unix::fs::PermissionsExt as _;
     let rig = Rig::new();
     let spec = stale(&rig, 1);
-    let closed = rig.config.directory_of(spec.id).join("closed");
-    std::fs::create_dir(&closed).unwrap();
-    let mode =
-        |mode| std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(mode)).unwrap();
-    mode(0);
+    // Deeper than a walk goes, which stops root too.
+    let mut closed = rig.config.directory_of(spec.id);
+    closed.extend(std::iter::repeat_n("d", super::MAX_DEPTH + 2));
+    std::fs::create_dir_all(&closed).unwrap();
     let (supervisor, _) = rig.opened().await;
     let report = supervisor.start().await.unwrap();
-    mode(0o700);
     let kept = &report.kept[0];
     assert!(
         matches!(kept.reason, KeptReason::NotLooked { .. }),
