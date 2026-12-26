@@ -1,0 +1,286 @@
+//! What the reads take from the attachment and mount tables: which volume is
+//! in use, which is tied to a sandbox, and which is gone.
+
+use pplx_space_accounts::{OrgId, UserId};
+use pplx_space_db_test_fixtures::{SEED_ORG_ID, SEED_USER_ID, pg_test_db};
+use pplx_space_postgres_pool::{Db, Executor};
+use pplx_space_sql_locator::sql;
+use pplx_space_test_env::TestResult;
+use sqlx::PgPool;
+use uuid::Uuid;
+
+use crate::in_use_tests::{new_sandbox, wait_until_blocked};
+use crate::{
+    NewVolume, VolumeRows, count_expired_volumes, delete_volume, insert_volume, lock_volume_owner,
+    org_volume_rows, prune_expired_volumes, user_volume_rows, volume_by_id,
+};
+
+/// A new volume of the seed user, `hours` old.
+async fn volume(pool: &PgPool, hours: i32) -> TestResult<Uuid> {
+    let id = Uuid::now_v7();
+    let new = NewVolume {
+        id,
+        org_id: OrgId::from_uuid(SEED_ORG_ID),
+        user_id: UserId::from_uuid(SEED_USER_ID),
+        tenant_id: None,
+        created_by: None,
+        limit_mib: 1,
+    };
+    insert_volume(pool, &new).await?;
+    sqlx::query(sql!(
+        "UPDATE volumes SET created_at = now() - make_interval(hours => $2) WHERE id = $1"
+    ))
+    .bind(id)
+    .bind(hours)
+    .execute(pool)
+    .await?;
+    Ok(id)
+}
+
+const OLD: i32 = 721;
+
+async fn attachment(
+    executor: impl Executor<'_>,
+    volume_id: Uuid,
+    sandbox_id: Uuid,
+    detached: bool,
+) -> TestResult {
+    sqlx::query(sql!(
+        "INSERT INTO volume_attachments
+             (id, volume_id, sandbox_id, access, slot, detached_at)
+         VALUES ($1, $2, $3, 'write', 0, CASE WHEN $4 THEN now() END)"
+    ))
+    .bind(Uuid::now_v7())
+    .bind(volume_id)
+    .bind(sandbox_id)
+    .bind(detached)
+    .execute(executor.into_sqlx())
+    .await?;
+    Ok(())
+}
+
+async fn mount(
+    executor: impl Executor<'_>,
+    volume_id: Uuid,
+    sandbox_id: Uuid,
+    mounted: bool,
+    unmounted: bool,
+) -> TestResult {
+    sqlx::query(sql!(
+        "INSERT INTO sandbox_mounts
+             (id, sandbox_id, path, source_type, volume_id, access, operation_id,
+              mounted_at, unmounted_at)
+         VALUES ($1, $2, '/data', 'volume', $3, 'write', $4,
+                 CASE WHEN $5 THEN now() END, CASE WHEN $6 THEN now() END)"
+    ))
+    .bind(Uuid::now_v7())
+    .bind(sandbox_id)
+    .bind(volume_id)
+    .bind(Uuid::now_v7())
+    .bind(mounted)
+    .bind(unmounted)
+    .execute(executor.into_sqlx())
+    .await?;
+    Ok(())
+}
+
+/// Whether the read finds the volume, and what the lock says: `None` when it
+/// finds no volume, else whether the volume is free. Both must agree on
+/// whether the volume is there.
+async fn seen(pool: &PgPool, id: Uuid) -> TestResult<Option<bool>> {
+    let org = OrgId::from_uuid(SEED_ORG_ID);
+    let read = volume_by_id(pool, org, id).await?;
+    let mut tx = Db::from(pool.clone()).begin().await?;
+    let locked = lock_volume_owner(&mut tx, org, id).await?;
+    tx.rollback().await?;
+    assert_eq!(read.is_some(), locked.is_some(), "read and lock disagree");
+    Ok(locked.map(|row| row.free))
+}
+
+async fn rows(pool: &PgPool) -> TestResult<(VolumeRows, VolumeRows)> {
+    Ok((
+        user_volume_rows(pool, UserId::from_uuid(SEED_USER_ID)).await?,
+        org_volume_rows(pool, OrgId::from_uuid(SEED_ORG_ID)).await?,
+    ))
+}
+
+#[tokio::test]
+async fn an_open_attachment_keeps_a_volume_in_use() -> TestResult {
+    let db = pg_test_db().await?;
+    let sandbox = new_sandbox(&db.pool).await?;
+    let open = volume(&db.pool, OLD).await?;
+    attachment(&db.pool, open, sandbox, false).await?;
+    let detached = volume(&db.pool, OLD).await?;
+    attachment(&db.pool, detached, sandbox, true).await?;
+
+    assert_eq!(seen(&db.pool, open).await?, Some(false));
+    assert_eq!(seen(&db.pool, detached).await?, None);
+    Ok(())
+}
+
+/// A mount that is not unmounted holds the volume, whether or not it has
+/// succeeded yet, and also when its sandbox has no row.
+#[tokio::test]
+async fn a_live_mount_keeps_a_volume_in_use() -> TestResult {
+    let db = pg_test_db().await?;
+    for mounted in [false, true] {
+        let id = volume(&db.pool, OLD).await?;
+        mount(&db.pool, id, Uuid::now_v7(), mounted, false).await?;
+        assert_eq!(seen(&db.pool, id).await?, Some(false), "mounted: {mounted}");
+    }
+    Ok(())
+}
+
+/// After a mount has ended, the volume stays for as long as the sandbox it
+/// succeeded in has its row. A mount that never succeeded ties nothing.
+#[tokio::test]
+async fn only_a_successful_mount_ties_a_volume_and_only_while_its_sandbox_exists() -> TestResult {
+    let db = pg_test_db().await?;
+    let sandbox = new_sandbox(&db.pool).await?;
+    let tied = volume(&db.pool, OLD).await?;
+    mount(&db.pool, tied, sandbox, true, true).await?;
+    let other = new_sandbox(&db.pool).await?;
+    let failed = volume(&db.pool, OLD).await?;
+    mount(&db.pool, failed, other, false, true).await?;
+
+    assert_eq!(seen(&db.pool, tied).await?, Some(true));
+    assert_eq!(seen(&db.pool, failed).await?, None);
+
+    sqlx::query(sql!("DELETE FROM sandboxes WHERE id = $1"))
+        .bind(sandbox)
+        .execute(&db.pool)
+        .await?;
+    assert_eq!(seen(&db.pool, tied).await?, None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_volume_that_a_delete_has_started_on_is_not_read() -> TestResult {
+    let db = pg_test_db().await?;
+    let requested = volume(&db.pool, 0).await?;
+    let deleted = volume(&db.pool, 0).await?;
+    let kept = volume(&db.pool, 0).await?;
+    sqlx::query(sql!(
+        "UPDATE volumes SET delete_requested_at = now() WHERE id = $1"
+    ))
+    .bind(requested)
+    .execute(&db.pool)
+    .await?;
+    sqlx::query(sql!(
+        "UPDATE volumes SET delete_requested_at = now(), deleted_at = now() WHERE id = $1"
+    ))
+    .bind(deleted)
+    .execute(&db.pool)
+    .await?;
+
+    assert_eq!(seen(&db.pool, requested).await?, None);
+    assert_eq!(seen(&db.pool, deleted).await?, None);
+    assert_eq!(seen(&db.pool, kept).await?, Some(true));
+    Ok(())
+}
+
+/// New rows carry `bind_state = 'kept'` and the nil sandbox so that the expiry
+/// pass of an older release leaves them. The reads must not take that for use.
+#[tokio::test]
+async fn the_reads_ignore_the_bind_columns() -> TestResult {
+    let db = pg_test_db().await?;
+    let young = volume(&db.pool, 0).await?;
+    let old = volume(&db.pool, OLD).await?;
+    sqlx::query(sql!(
+        "UPDATE volumes SET bind_state = 'kept', bound_sandbox_id = $1"
+    ))
+    .bind(Uuid::nil())
+    .execute(&db.pool)
+    .await?;
+
+    assert_eq!(seen(&db.pool, young).await?, Some(true));
+    assert_eq!(seen(&db.pool, old).await?, None);
+    sqlx::query(sql!("DELETE FROM volumes WHERE id = $1"))
+        .bind(young)
+        .execute(&db.pool)
+        .await?;
+    assert_eq!(
+        rows(&db.pool).await?,
+        (VolumeRows::ExpiredOnly, VolumeRows::ExpiredOnly)
+    );
+    Ok(())
+}
+
+/// An owner whose only volume cannot be removed by expiry is not told that
+/// expiry will remove it.
+#[tokio::test]
+async fn an_expired_volume_with_history_or_a_started_delete_counts_as_live() -> TestResult {
+    let db = pg_test_db().await?;
+    let id = volume(&db.pool, OLD).await?;
+    let expired_only = (VolumeRows::ExpiredOnly, VolumeRows::ExpiredOnly);
+    let live = (VolumeRows::Live, VolumeRows::Live);
+    assert_eq!(rows(&db.pool).await?, expired_only);
+
+    attachment(&db.pool, id, Uuid::now_v7(), true).await?;
+    assert_eq!(seen(&db.pool, id).await?, None);
+    assert_eq!(rows(&db.pool).await?, live);
+
+    sqlx::query(sql!("DELETE FROM volume_attachments"))
+        .execute(&db.pool)
+        .await?;
+    sqlx::query(sql!(
+        "UPDATE volumes SET delete_requested_at = now(), deleted_at = now() WHERE id = $1"
+    ))
+    .bind(id)
+    .execute(&db.pool)
+    .await?;
+    assert_eq!(rows(&db.pool).await?, live);
+    Ok(())
+}
+
+/// The lock judges after it has the row. An expired volume that another
+/// transaction is mounting is in use once that transaction commits.
+#[tokio::test]
+async fn the_lock_judges_a_volume_after_it_has_waited_for_it() -> TestResult {
+    let db = pg_test_db().await?;
+    let id = volume(&db.pool, OLD).await?;
+    let sandbox = new_sandbox(&db.pool).await?;
+    let mut holder = db.pool.begin().await?;
+    mount(&mut *holder, id, sandbox, false, false).await?;
+    let pool = db.pool.clone();
+    let lock = tokio::spawn(async move {
+        let mut tx = Db::from(pool).begin().await?;
+        let locked = lock_volume_owner(&mut tx, OrgId::from_uuid(SEED_ORG_ID), id).await?;
+        tx.rollback().await?;
+        Ok::<_, pplx_space_postgres_pool::DbError>(locked)
+    });
+    let waited = wait_until_blocked(&mut *holder, || lock.is_finished()).await;
+    holder.commit().await?;
+    let locked = lock.await.expect("lock task")?;
+    assert_eq!(waited, Ok(()));
+    assert_eq!(locked.map(|row| row.free), Some(false));
+    Ok(())
+}
+
+/// The delete and the expiry pass judge by the old columns, which say that
+/// these volumes are available. They still leave one that the new tables hold.
+#[tokio::test]
+async fn the_delete_and_the_expiry_pass_leave_a_volume_in_use() -> TestResult {
+    let db = pg_test_db().await?;
+    let org = OrgId::from_uuid(SEED_ORG_ID);
+    let sandbox = new_sandbox(&db.pool).await?;
+    let attached = volume(&db.pool, 0).await?;
+    attachment(&db.pool, attached, sandbox, false).await?;
+    let mounted = volume(&db.pool, 0).await?;
+    mount(&db.pool, mounted, sandbox, false, false).await?;
+
+    assert!(!delete_volume(&db.pool, org, attached).await?);
+    assert!(!delete_volume(&db.pool, org, mounted).await?);
+
+    sqlx::query(sql!(
+        "UPDATE volumes SET created_at = now() - make_interval(hours => $1)"
+    ))
+    .bind(OLD)
+    .execute(&db.pool)
+    .await?;
+    assert_eq!(count_expired_volumes(&db.pool).await?, 0);
+    assert_eq!(prune_expired_volumes(&db.pool, 10).await?, 0);
+    assert_eq!(seen(&db.pool, attached).await?, Some(false));
+    assert_eq!(seen(&db.pool, mounted).await?, Some(false));
+    Ok(())
+}
