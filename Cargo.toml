@@ -221,6 +221,7 @@ members = [
     "crates/l30_storage/federated/grant/store",
     "crates/l30_storage/firewall/rules/store",
     "crates/l30_storage/public/operation/store",
+    "crates/l30_storage/rollout/campaign/store",
     "crates/l30_storage/node/runtime/manager/store",
     "crates/l30_storage/build/mgr/store",
     "crates/l30_storage/volmgr/store",
