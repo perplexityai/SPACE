@@ -643,7 +643,7 @@ impl Inner {
     }
 
     /// Gives up the volume's open device. Nothing waits for its close.
-    fn let_go(&self, volume: Uuid) {
+    pub(crate) fn let_go(&self, volume: Uuid) {
         if let Some(entry) = self.entries().get_mut(&volume) {
             entry.held = None;
             entry.job = None;
@@ -1007,7 +1007,7 @@ impl Inner {
         self.unmarked.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn foreign(&self) -> MutexGuard<'_, HashSet<u32>> {
+    pub(crate) fn foreign(&self) -> MutexGuard<'_, HashSet<u32>> {
         self.foreign.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -1305,6 +1305,18 @@ impl Inner {
             self.unmarked().remove(&volume);
         }
         marked
+    }
+
+    /// Ends the device of a volume whose record is marked deleted. A device
+    /// with another tag under its ID is not this volume's, and stops nothing.
+    pub(crate) async fn end_marked(
+        &self,
+        held: impl Sized,
+        volume: Uuid,
+        serve: ServeId,
+    ) -> Result<DeviceEnd, Error> {
+        let phase = Phase::Failed(FailReason::NotOurs);
+        self.end_device(held, volume, serve, phase).await
     }
 
     /// Removes the tree of a volume whose record is marked deleted.
@@ -2403,10 +2415,10 @@ impl Supervisor {
     /// asked before the device is ended and again before the record goes, so
     /// the second refusal can find the device ended already. With [`ForgetMode::VolumeDeleted`] it is the whole
     /// directory of the volume, and no mount is entered. First the record is
-    /// marked deleted and synced, then every other file goes, and the record
-    /// goes last. A marked record is never served, and a later forget or start
-    /// finishes its removal; a forget of either mode does, and answers
-    /// [`DeviceEnd::NotThere`]. A deleted volume with a record of another boot
+    /// marked deleted and synced, before the device is ended; then every other
+    /// file goes, and the record goes last. A marked record is never served,
+    /// and a later forget or start ends its device and finishes its removal; a
+    /// forget of either mode does. A deleted volume with a record of another boot
     /// has no device left and is removed the same way. A marked record is not
     /// listed. With no record, a directory that holds nothing but the lock
     /// file goes; with anything else in it the call is [`Error::NoRecord`].
@@ -2468,10 +2480,32 @@ impl Supervisor {
         let gate = inner.locks.gate(&volume);
         let held = gate.lock().await;
         let found = record_of_any_boot(inner, volume).await;
-        if matches!(&found, Ok(Some(record)) if record.deleted) {
-            // Its device was ended before the record was marked.
-            inner.finish_deletion(volume).await?;
-            return Ok(DeviceEnd::NotThere);
+        if let Ok(Some(record)) = &found
+            && record.deleted
+        {
+            // The device of a record of another boot is gone with its boot.
+            if record.boot_id != inner.config.boot_id {
+                inner.finish_deletion(volume).await?;
+                return Ok(DeviceEnd::NotThere);
+            }
+            // The call that marked it may not have ended the device.
+            let serve = (record.device_id, record.owner_tag);
+            inner.gone(volume).await?;
+            inner.let_go(volume);
+            let device = inner.end_marked(held, volume, serve).await?;
+            if device == DeviceEnd::NotInTime {
+                return Ok(device);
+            }
+            let _held = gate.lock().await;
+            // Another forget can have removed the tree while the lock was free.
+            let now = record_of_any_boot(inner, volume).await?;
+            if now.is_some_and(|now| now.deleted && (now.device_id, now.owner_tag) == serve) {
+                if device == DeviceEnd::NotOurs {
+                    inner.foreign().insert(serve.0);
+                }
+                inner.finish_deletion(volume).await?;
+            }
+            return Ok(device);
         }
         // A delete asks nothing about a failed flush of an earlier boot: a
         // read of such a record says failed, and nothing else removes it.
@@ -2516,6 +2550,11 @@ impl Supervisor {
         }
         inner.gone(volume).await?;
         inner.at(Step::ForgetChecked).await;
+        // The mark is on disk before anything of a deleted volume goes, its
+        // device too: after a crash or a boot it still says delete.
+        if mode == ForgetMode::VolumeDeleted {
+            inner.mark_deleted(volume, record.clone()).await?;
+        }
         inner.let_go(volume);
         let serve = (record.device_id, record.owner_tag);
         let state = match record.phase {
@@ -2547,7 +2586,10 @@ impl Supervisor {
             }
             Some(_) => {}
         }
-        // Another forget can have marked the record and then stopped.
+        if device == DeviceEnd::NotOurs {
+            inner.foreign().insert(record.device_id);
+        }
+        // Marked by this call or by another forget.
         let found = record_of_any_boot(inner, volume).await?;
         if found.is_some_and(|record| record.deleted) {
             inner.finish_deletion(volume).await?;
@@ -2559,9 +2601,6 @@ impl Supervisor {
         } else if inner.settle(volume, &mut record).await? {
             let (phase, why) = (record.phase, Why::JustFailed);
             return Err(Error::Refused { volume, phase, why });
-        }
-        if device == DeviceEnd::NotOurs {
-            inner.foreign().insert(record.device_id);
         }
         // Read again, under the lock that the removal holds: a seal can have
         // added a layer with no key while the device was ended.

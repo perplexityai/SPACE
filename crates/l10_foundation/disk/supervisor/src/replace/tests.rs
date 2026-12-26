@@ -471,7 +471,7 @@ async fn a_failed_start_does_not_put_a_volume_that_was_served_again_at_rest() {
 }
 
 #[tokio::test]
-async fn a_delete_that_waited_while_the_volume_was_served_again_is_refused() {
+async fn a_volume_is_not_served_again_while_its_delete_waits_for_the_device() {
     let rig = Rig::new();
     let (supervisor, _) = rig.start().await;
     let spec = forced(&rig, &supervisor).await;
@@ -480,13 +480,11 @@ async fn a_delete_that_waited_while_the_volume_was_served_again_is_refused() {
     let forget = tokio::spawn(async move { one.forget(volume, VolumeDeleted).await });
     reached.notified().await;
     *lock(&supervisor.inner.stop_at) = None;
-    supervisor.serve_again(spec.clone()).await.unwrap();
+    let served = supervisor.serve_again(spec.clone()).await;
+    assert_eq!(why(served), Some(Why::Deleted));
     supervisor.inner.go.notify_one();
-    assert_eq!(why(forget.await.unwrap()), Some(Why::Ended));
-    let record = rig.record(spec.id).unwrap();
-    assert_eq!((record.phase, record.deleted), (Phase::Serving, false));
-    supervisor.stop(spec.id, StopMode::Forced).await.unwrap();
-    assert_eq!(rig.record(spec.id).unwrap().phase, Phase::Stopping);
+    forget.await.unwrap().unwrap();
+    assert!(!rig.config.directory_of(spec.id).exists());
 }
 
 #[tokio::test]

@@ -1697,3 +1697,67 @@ async fn a_tree_with_something_mounted_below_its_directory_is_left() {
         );
     }
 }
+
+/// A delete of a volume whose device does not end: the record says deleted
+/// and every file is there.
+async fn marked_and_not_ended(rig: &Rig) -> VolumeSpec {
+    let spec = full(rig, BOOT);
+    let (supervisor, _) = rig.start().await;
+    rig.devices.fail_end.store(true, SeqCst);
+    let failed = supervisor.forget(spec.id, ForgetMode::VolumeDeleted).await;
+    assert!(matches!(failed, Err(Error::Device { .. })), "{failed:?}");
+    assert!(rig.record(spec.id).unwrap().deleted);
+    assert!(rig.config.directory_of(spec.id).join("layer.old").exists());
+    supervisor.close().await.unwrap();
+    rig.calls();
+    spec
+}
+
+fn ends(rig: &Rig) -> usize {
+    let calls = rig.calls();
+    calls.iter().filter(|call| call.starts_with("end ")).count()
+}
+
+#[tokio::test]
+async fn a_delete_is_marked_before_the_device_ends_and_the_start_finishes_it() {
+    let rig = Rig::new();
+    let spec = marked_and_not_ended(&rig).await;
+    let directory = rig.config.directory_of(spec.id);
+    let before = under(directory.clone());
+    // No file goes while the device does not end.
+    let (first, _) = rig.opened().await;
+    let done = started(&first).await;
+    let [kept] = done.kept.as_slice() else {
+        panic!("{done:?}");
+    };
+    assert!(
+        matches!(kept.reason, KeptReason::DeviceNotEnded { .. }),
+        "{done:?}"
+    );
+    assert_eq!(under(directory.clone()), before);
+    first.close().await.unwrap();
+    rig.devices.fail_end.store(false, SeqCst);
+    rig.calls();
+    let (next, _) = rig.opened().await;
+    let done = started(&next).await;
+    assert_eq!(done.removed, [spec.id]);
+    assert_eq!(ends(&rig), 1);
+    assert!(!directory.exists());
+}
+
+#[tokio::test]
+async fn a_forget_of_a_marked_record_ends_the_device_before_the_tree_goes() {
+    let rig = Rig::new();
+    let spec = marked_and_not_ended(&rig).await;
+    let directory = rig.config.directory_of(spec.id);
+    let (supervisor, _) = rig.opened().await;
+    let still = supervisor.forget(spec.id, ForgetMode::VolumeDeleted).await;
+    assert!(matches!(still, Err(Error::Device { .. })), "{still:?}");
+    assert!(directory.join("layer.old").exists());
+    rig.devices.fail_end.store(false, SeqCst);
+    rig.calls();
+    let forgotten = supervisor.forget(spec.id, ForgetMode::VolumeDeleted).await;
+    forgotten.unwrap();
+    assert_eq!(ends(&rig), 1);
+    assert!(!directory.exists());
+}
