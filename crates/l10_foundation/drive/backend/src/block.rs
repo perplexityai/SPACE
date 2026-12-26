@@ -128,6 +128,10 @@ impl DriveBackend for BlockDrive {
     /// when the size is no longer the one `prepare` found, also when the
     /// device has grown, as [`FileDrive`](crate::file::FileDrive) does for its
     /// file. The attachment has the old size until `release` and `prepare`.
+    /// Nothing is read from the device, since a read of a device whose server
+    /// has stopped answering can hang. So a device that keeps its node and
+    /// size while its I/O fails, as a `dm-flakey` device does in its down
+    /// interval, passes.
     fn check(&self) -> Result<(), DriveError> {
         let pin = self.pin.as_ref().ok_or(DriveError::NotPrepared)?;
         let (_, node, size) = match self.open() {

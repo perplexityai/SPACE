@@ -74,7 +74,11 @@ pub trait DriveBackend: Send {
     fn pinned(&self) -> Result<BorrowedFd<'_>, DriveError>;
 
     /// Whether the path still leads to the endpoint `prepare` pinned, and
-    /// that endpoint can still serve I/O. Fails with
+    /// that endpoint is still there with the size `prepare` found. It reads
+    /// and writes nothing through the endpoint, so success does not show
+    /// that I/O works: an endpoint that keeps its node and size while every
+    /// read and write fails passes. A caller that needs to know that the
+    /// endpoint serves asks whoever serves it. Fails with
     /// [`DriveError::Missing`] when the path is empty and with
     /// [`DriveError::Replaced`] when it leads to another endpoint. The pin
     /// stays on the endpoint that was checked until `release`.
