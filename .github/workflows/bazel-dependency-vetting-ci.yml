@@ -2,6 +2,9 @@ name: Bazel Dependency Vetting CI
 
 on:
   workflow_call:
+    secrets:
+      BB_RBE_KEY:
+        required: false
   workflow_dispatch:
 
 permissions:
@@ -12,7 +15,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  BB_RO_KEY: ${{ vars.BB_RO_KEY }}
+  BB_RBE_KEY: ${{ secrets.BB_RBE_KEY }}
   BB_READ_ONLY: "1"
 
 jobs:
