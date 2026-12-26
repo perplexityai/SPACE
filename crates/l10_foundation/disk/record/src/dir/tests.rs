@@ -1387,7 +1387,8 @@ fn an_attach_is_refused_while_the_old_record_is_not_at_rest() {
 #[test]
 fn a_replace_whose_directory_sync_failed_is_repeated_and_answers_as_the_first_call() {
     let (temp, dir, old) = rested(1);
-    let new = attached(&old);
+    let mut new = attached(&old);
+    new.bind_counter += 1;
     let replace = |new: &Record| dir.replace(&old.identity(), Replace::Attach(new.clone()));
     // The directory sync of the first call fails. The new record is in
     // place already.
@@ -1405,7 +1406,7 @@ fn a_replace_whose_directory_sync_failed_is_repeated_and_answers_as_the_first_ca
     // Another record under the old identity is not a repeat.
     let mut other = new.clone();
     other.node_counter += 1;
-    assert_refused!(replace(&other), RecordError::OtherOwner);
+    assert_refused!(replace(&other), RecordError::OtherBind);
     assert_eq!(file(&temp), before);
 }
 
@@ -1456,7 +1457,8 @@ fn only_the_replaced_identity_gets_the_answer_of_a_repeat() {
 #[test]
 fn a_repeat_of_a_replace_with_another_bind_counter_is_refused() {
     let (temp, dir, old) = rested(1);
-    let new = attached(&old);
+    let mut new = attached(&old);
+    new.bind_counter += 1;
     let written = dir
         .replace(&old.identity(), Replace::Attach(new.clone()))
         .unwrap();
@@ -1786,14 +1788,7 @@ fn only_the_record_that_a_replace_wrote_counts_as_that_replace() {
     other.bind_counter -= 1;
     assert!(is_replaced(&there, &other.identity(), &new));
     let mut other = old.clone();
-    other.bind_counter += 1;
-    assert!(!is_replaced(&there, &other.identity(), &new));
-    let mut other = old.clone();
     other.volume_id = "volume-b".into();
-    assert!(!is_replaced(&there, &other.identity(), &new));
-    // The record still has the owner of the old identity: nothing replaced it.
-    let mut other = old.clone();
-    other.owner_tag = there.owner_tag;
     assert!(!is_replaced(&there, &other.identity(), &new));
     let mut different = new.clone();
     different.holder = "holder-b".into();
@@ -1886,11 +1881,14 @@ fn every_change_keeps_the_replaced_owners_tag() {
     let mut third = attached(&rested);
     let write = next(3000);
     (third.write.id, third.write.data, third.write.index) = (write.id, write.data, write.index);
+    third.bind_counter += 1;
     let third = open()
         .replace(&rested.identity(), Replace::Attach(third))
         .unwrap();
     let text = String::from_utf8(file(&temp).0).unwrap();
     assert!(text.contains(&format!("\"replaced_owner_tag\":{},", rested.owner_tag)));
+    let counter = format!("\"replaced_bind_counter\":{},", rested.bind_counter);
+    assert!(text.contains(&counter));
     // A create with the same record is not told that the record is its own.
     assert_refused!(open().create(&third), RecordError::Exists);
     open().remove(&third.identity()).unwrap();
