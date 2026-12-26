@@ -136,8 +136,37 @@ fn volume_roots_lie_directly_under_the_volume_tree_in_the_cache() {
     assert_eq!(tree.parent(), Some(Path::new(paths::SPACE_CACHE_DIR)));
     assert_eq!(Path::new(paths::VOLUME_FILE_DIR).parent(), Some(tree));
     assert_eq!(Path::new(paths::VOLUME_LAYER_DIR).parent(), Some(tree));
+    assert_eq!(Path::new(paths::VOLUME_LOCK_DIR).parent(), Some(tree));
     // A file volume and a layered volume of one name never share an entry.
     assert_ne!(paths::VOLUME_FILE_DIR, paths::VOLUME_LAYER_DIR);
+    // Nor does a volume's lock file share one with a volume.
+    assert_ne!(paths::VOLUME_LOCK_DIR, paths::VOLUME_FILE_DIR);
+    assert_ne!(paths::VOLUME_LOCK_DIR, paths::VOLUME_LAYER_DIR);
+}
+
+#[test]
+fn a_sandbox_directory_keeps_its_shape_under_a_handed_in_root() {
+    // A sandbox's cleanup joins the id to a root it is handed. The result
+    // holds the id in its canonical form, as the fixed function's path does,
+    // and the fixed function names its own root.
+    let compact = "019e31ec56337111b27c1b6ac5cb170a";
+    let canonical = "019e31ec-5633-7111-b27c-1b6ac5cb170a";
+    assert_eq!(
+        paths::ssh_relay_run_dir_in("/a", compact),
+        format!("/a/{canonical}")
+    );
+    assert_eq!(
+        paths::isolated_net_gateway_run_dir_in("/b", compact),
+        format!("/b/{canonical}")
+    );
+    assert_eq!(
+        paths::ssh_relay_run_dir(compact),
+        format!("{}/{canonical}", paths::SSH_RELAY_RUN_DIR)
+    );
+    assert_eq!(
+        paths::isolated_net_gateway_run_dir(compact),
+        format!("{}/{canonical}", paths::NET_GATEWAY_RUN_DIR)
+    );
 }
 
 #[test]
@@ -222,4 +251,40 @@ fn no_sandbox_path_lies_in_the_volume_tree() {
             );
         }
     }
+}
+
+/// The tests above name the constants and the functions by hand. This one
+/// reads the text of `lib.rs`, so it also sees a cache constant that is on
+/// no list. Each `pub const` whose value is one plain string literal under
+/// the cache root is the volume tree, one of its three roots, or a path that
+/// neither lies in the tree nor holds it. The count fails when a cache
+/// constant comes or goes, so that whoever changes one looks here. A
+/// constant that is not one plain string literal, such as a macro call, is
+/// not seen.
+#[test]
+fn every_cache_constant_of_the_source_is_outside_the_volume_tree() {
+    let source = include_str!("lib.rs");
+    let mut seen = Vec::new();
+    for item in source.split("pub const ").skip(1) {
+        let item = item.split(';').next().unwrap();
+        let name = item.split(':').next().unwrap();
+        let Some(value) = item.split('"').nth(1) else {
+            continue;
+        };
+        if !value.starts_with("/space/cache") || name == "SPACE_CACHE_DIR" {
+            continue;
+        }
+        if name == "VOLUME_CACHE_DIR"
+            || name == "VOLUME_FILE_DIR"
+            || name == "VOLUME_LAYER_DIR"
+            || name == "VOLUME_LOCK_DIR"
+        {
+            assert!(lies_in(value, paths::VOLUME_CACHE_DIR), "{name}");
+            continue;
+        }
+        assert!(!lies_in(value, paths::VOLUME_CACHE_DIR), "{name}={value}");
+        assert!(!lies_in(paths::VOLUME_CACHE_DIR, value), "{name}={value}");
+        seen.push(name);
+    }
+    assert_eq!(seen.len(), 10, "{seen:?}");
 }

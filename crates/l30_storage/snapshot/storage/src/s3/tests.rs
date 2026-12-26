@@ -107,7 +107,7 @@ impl S3Client for FakeS3Client {
 fn fixture_uri() -> StorageUri {
     StorageUri::parse(
         "s3://example-snapshots\
-         /clusters/test-cluster/suspend_snapshots/aa/sandbox-1/snap-1\
+         /clusters/test-cluster/suspend_snapshots/2e/sandbox-1/snap-1\
          ?region=us-east-1",
     )
     .expect("fixture URI parses")
@@ -307,13 +307,133 @@ async fn refuses_to_sweep_bucket_root() {
     assert!(client.delete_calls().is_empty());
 }
 
+/// Prefixes that are not the directory of one snapshot attempt or below it.
+/// The objects under each of them are not the bytes of one snapshot. 0x0a
+/// is the shard of `sbx-1`.
+const OUTSIDE_THE_SNAPSHOT_TREE: [&str; 13] = [
+    "clusters/c",
+    "clusters/c/suspend_snapshots",
+    "clusters/c/suspend_snapshots/0a",
+    // Every attempt of one sandbox.
+    "clusters/c/suspend_snapshots/0a/sbx-1",
+    "clusters/c/suspend_snapshots/sbx-1",
+    // A shard that is not the shard of the sandbox.
+    "clusters/c/suspend_snapshots/0b/sbx-1/snap-1",
+    "clusters/c/suspend_snapshots/0b/sbx-1",
+    "clusters/c/suspend_snapshots_old/0a/sbx-1/snap-1",
+    "clusters/c/snap-1",
+    "clusters/c/volumes",
+    "clusters/c/volumes/org-1/31/volume-1",
+    "clusters/c/volumes/org-1/31/volume-1/layers",
+    "clusters/c/templates/seed",
+];
+
+#[tokio::test]
+async fn a_prefix_outside_the_snapshot_tree_reaches_no_object() {
+    for key_prefix in OUTSIDE_THE_SNAPSHOT_TREE {
+        let uri = StorageUri::parse(&format!("s3://my-bucket/{key_prefix}?region=us-east-1"))
+            .expect("the URI parses");
+        let client = FakeS3Client::new();
+        // What a list call would answer, and so what a delete call would remove.
+        client.enqueue_list_page(ListObjectsResponse {
+            keys: make_keys(
+                &format!("{key_prefix}/"),
+                &["other/object-1", "other/object-2"],
+            ),
+            next_continuation_token: None,
+        });
+        let backend = S3StorageBackend::new(client.clone());
+
+        let result = backend.delete_prefix(&uri).await;
+
+        assert!(result.is_err(), "{key_prefix}: {result:?}");
+        assert!(client.list_calls().is_empty(), "{key_prefix}: a list call");
+        assert!(
+            client.delete_calls().is_empty(),
+            "{key_prefix}: a delete call"
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_refusal_outside_the_snapshot_tree_names_the_prefix() {
+    for key_prefix in OUTSIDE_THE_SNAPSHOT_TREE {
+        let uri = StorageUri::parse(&format!("s3://my-bucket/{key_prefix}?region=us-east-1"))
+            .expect("the URI parses");
+        let backend = S3StorageBackend::new(FakeS3Client::new());
+
+        let err = backend.delete_prefix(&uri).await.unwrap_err();
+
+        assert!(
+            matches!(
+                err,
+                DeletePrefixError::OutsideSnapshotTree { key_prefix: ref refused }
+                    if refused == key_prefix
+            ),
+            "{key_prefix}: {err:?}"
+        );
+        assert_eq!(
+            err.to_string(),
+            format!("refusing to delete outside the snapshot tree: key prefix {key_prefix:?}")
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_fork_copy_below_a_snapshot_attempt_is_deleted() {
+    let key_prefix = "clusters/c/suspend_snapshots/0a/sbx-1/snap-1/fork/sbx-2/snap-2";
+    let uri = StorageUri::parse(&format!("s3://my-bucket/{key_prefix}?region=us-east-1"))
+        .expect("the URI parses");
+    let keys = make_keys(&format!("{key_prefix}/"), &["memory", "rootfs", "vmstate"]);
+    let client = FakeS3Client::new();
+    client.enqueue_list_page(ListObjectsResponse {
+        keys: keys.clone(),
+        next_continuation_token: None,
+    });
+    let backend = S3StorageBackend::new(client.clone());
+
+    let outcome = backend.delete_prefix(&uri).await.expect("the delete");
+
+    assert_eq!(outcome, DeletePrefixOutcome::Deleted { count: 3 });
+    let listed = client.list_calls();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].key_prefix, format!("{key_prefix}/"));
+    let deleted = client.delete_calls();
+    assert_eq!(deleted.len(), 1);
+    assert_eq!(deleted[0].keys, keys);
+}
+
+#[tokio::test]
+async fn an_attempt_of_the_layout_without_a_shard_is_deleted() {
+    let key_prefix = "clusters/c/suspend_snapshots/sbx-1/snap-1";
+    let uri = StorageUri::parse(&format!("s3://my-bucket/{key_prefix}?region=us-east-1"))
+        .expect("the URI parses");
+    let keys = make_keys(&format!("{key_prefix}/"), &["memory", "rootfs", "vmstate"]);
+    let client = FakeS3Client::new();
+    client.enqueue_list_page(ListObjectsResponse {
+        keys: keys.clone(),
+        next_continuation_token: None,
+    });
+    let backend = S3StorageBackend::new(client.clone());
+
+    let outcome = backend.delete_prefix(&uri).await.expect("the delete");
+
+    assert_eq!(outcome, DeletePrefixOutcome::Deleted { count: 3 });
+    let listed = client.list_calls();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].key_prefix, format!("{key_prefix}/"));
+    let deleted = client.delete_calls();
+    assert_eq!(deleted.len(), 1);
+    assert_eq!(deleted[0].keys, keys);
+}
+
 #[tokio::test]
 async fn list_uses_trailing_slash_so_prefix_is_unambiguous() {
     // Without the trailing slash, S3 would happily return objects
     // belonging to sibling snapshots whose key starts with our
     // prefix (e.g. `snap-1` and `snap-10`). Regression guard.
     let uri = StorageUri::parse(
-        "s3://my-bucket/clusters/c/suspend_snapshots/aa/sbx-1/snap-1?region=us-east-1",
+        "s3://my-bucket/clusters/c/suspend_snapshots/0a/sbx-1/snap-1?region=us-east-1",
     )
     .unwrap();
     let client = FakeS3Client::new();
@@ -329,6 +449,6 @@ async fn list_uses_trailing_slash_so_prefix_is_unambiguous() {
     );
     assert_eq!(
         calls[0].key_prefix,
-        "clusters/c/suspend_snapshots/aa/sbx-1/snap-1/"
+        "clusters/c/suspend_snapshots/0a/sbx-1/snap-1/"
     );
 }
