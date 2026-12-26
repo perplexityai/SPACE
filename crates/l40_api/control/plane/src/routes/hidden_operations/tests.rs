@@ -122,9 +122,9 @@ fn the_flag_master_closes_every_org_the_flag_opened_and_none_the_list_did() {
     }
 }
 
-/// A provider that is ready and has the flag of the hidden operations on for
-/// one operation id, for every org, and off for every other.
-struct OnlyOperation(&'static str);
+/// A provider that is ready and has one flag on for one operation id, for
+/// every org, and everything else off.
+struct OnlyOperation(&'static str, &'static str);
 
 impl FeatureFlagProvider for OnlyOperation {
     fn state(&self) -> ProviderState {
@@ -132,9 +132,8 @@ impl FeatureFlagProvider for OnlyOperation {
     }
 
     fn bool_value(&self, key: &str, _: &str, attributes: &Attributes) -> Result<bool, Unresolved> {
-        let named = AttributeValue::String(self.0.to_owned());
-        Ok(key == SPACE_NATIVE_HIDDEN_OPERATIONS_FLAG.key()
-            && attributes.get("operation_id") == Some(&named))
+        let named = AttributeValue::String(self.1.to_owned());
+        Ok(key == self.0 && attributes.get("operation_id") == Some(&named))
     }
 
     fn integer_value(&self, _: &str, _: &str, _: &Attributes) -> Result<i64, Unresolved> {
@@ -180,30 +179,25 @@ fn the_volume_operations_are_the_hidden_ones_that_name_a_volume() {
     }
 }
 
-/// Where a flag provider is installed, the env list opens no volume
-/// operation: not for an org it names, not when it names every org, and not
-/// for an org that the flag opens for another hidden operation. A provider
-/// that is installed and cannot answer closes them too. The same list still
-/// opens the other hidden operations.
+/// Nothing but their own flag opens a volume operation: not the env list, not
+/// the flag of the hidden operations, and not a missing or failing provider.
+/// The same settings still open the other hidden operations.
 #[test]
-fn with_a_flag_provider_the_env_list_opens_no_volume_operation() {
+fn only_the_volume_flag_opens_a_volume_operation() {
     let org = OrgId::from_uuid(SEED_ORG_ID);
-    let off = FeatureFlagClient::fixed_bools([(SPACE_NATIVE_HIDDEN_OPERATIONS_FLAG.key(), false)]);
-    let other = OnlyOperation(native::LIST_SNAPSHOTS.operation_id());
-    let providers = [
-        ("the flag off", off),
+    let settings = [
+        ("no provider", FeatureFlagClient::disabled()),
         (
-            "the flag on for another operation",
-            FeatureFlagClient::from_provider(other),
+            "the hidden operations' flag on",
+            FeatureFlagClient::fixed_bools([(SPACE_NATIVE_HIDDEN_OPERATIONS_FLAG.key(), true)]),
         ),
         (
             "a provider that cannot answer",
             FeatureFlagClient::from_provider(UnavailableProvider),
         ),
     ];
-    let lists = [EnabledOrgs::All, EnabledOrgs::Listed(BTreeSet::from([org]))];
-    for (case, flags) in &providers {
-        for orgs in &lists {
+    for (case, flags) in &settings {
+        for orgs in [EnabledOrgs::All, EnabledOrgs::Listed(BTreeSet::from([org]))] {
             let gate = HiddenOperationsGate::listing(orgs.clone());
             for operation in volume_operations() {
                 assert!(
@@ -219,31 +213,20 @@ fn with_a_flag_provider_the_env_list_opens_no_volume_operation() {
     }
 }
 
-/// A deployment with no flag provider has no flag that could open a volume
-/// operation. There the env list opens it, as it opens the other hidden
-/// operations: for an org it names and for no other.
+/// The volume flag opens each operation apart, by the operation id that the
+/// gate sends, with no env list and with the hidden operations' master off.
 #[test]
-fn with_no_flag_provider_the_env_list_opens_a_volume_operation() {
-    let listed = OrgId::from_uuid(SEED_ORG_ID);
-    let unlisted = OrgId::from_uuid(Uuid::from_u128(2));
-    let flags = FeatureFlagClient::disabled();
-    let gate = HiddenOperationsGate::listing(EnabledOrgs::Listed(BTreeSet::from([listed])));
-    for operation in volume_operations() {
-        assert!(gate.allows(&flags, listed, operation), "{operation:?}");
-        assert!(!gate.allows(&flags, unlisted, operation), "{operation:?}");
-    }
-}
-
-/// The flag opens each volume operation apart, by the operation id that the
-/// gate sends as an attribute: on for one, it opens that one and no other,
-/// also for an org on the env list. So a flag that is turned off for the
-/// create of a volume takes away neither the read nor the delete of one.
-#[test]
-fn the_flag_opens_each_volume_operation_apart() {
+fn the_volume_flag_opens_each_volume_operation_apart() {
     let org = OrgId::from_uuid(SEED_ORG_ID);
-    let gate = HiddenOperationsGate::listing(EnabledOrgs::All);
+    let gate = HiddenOperationsGate {
+        orgs: EnabledOrgs::None,
+        flag_enabled: false,
+    };
     for open in volume_operations() {
-        let flags = FeatureFlagClient::from_provider(OnlyOperation(open.operation_id()));
+        let flags = FeatureFlagClient::from_provider(OnlyOperation(
+            SPACE_NATIVE_VOLUME_OPERATIONS_FLAG.key(),
+            open.operation_id(),
+        ));
         for operation in volume_operations() {
             assert_eq!(
                 gate.allows(&flags, org, operation),

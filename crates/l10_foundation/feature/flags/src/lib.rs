@@ -270,12 +270,19 @@ pub const SPACE_CLUSTER_API_CLIENT_SIDE_BALANCING_FLAG: BoolFlag =
 /// `SPACE_NATIVE_HIDDEN_OPERATIONS_FLAG_ENABLED` env master (on by default) by
 /// [`policy`]: turning the master off closes every org the flag opened. An org
 /// listed in `SPACE_NATIVE_HIDDEN_OPERATIONS_ORGS`, the provider-free override,
-/// is enabled whatever the flag or its master says, but for the operations of
-/// the volumes API: where a provider is installed, the list opens none of
-/// them and only this flag does. Falls back off: a provider that cannot
-/// answer means hidden.
+/// is enabled whatever the flag or its master says. Falls back off: a provider
+/// that cannot answer means hidden. It does not open the operations of the
+/// volumes API, which [`SPACE_NATIVE_VOLUME_OPERATIONS_FLAG`] alone does.
 pub const SPACE_NATIVE_HIDDEN_OPERATIONS_FLAG: BoolFlag =
     BoolFlag::new("space-native-hidden-operations", false);
+
+/// Boolean gate opening the native operations of the volumes API to one org.
+/// Evaluated by space-api with SPACE's org id as the subject and the operation
+/// id as the `operation_id` attribute. Nothing else opens these operations: no
+/// env list and no other flag. Falls back off: with no provider, or one that
+/// cannot answer, they stay hidden.
+pub const SPACE_NATIVE_VOLUME_OPERATIONS_FLAG: BoolFlag =
+    BoolFlag::new("space-native-volume-operations", false);
 
 /// Per-organization gate for executing native lifecycle operations inline,
 /// in the space-api process that admitted them, instead of leaving them

@@ -9,7 +9,7 @@ use pplx_space_accounts::OrgId;
 use pplx_space_db_test_fixtures::{SEED_ORG_ID, TestDb, TestDbResult, pg_test_db};
 use pplx_space_feature_flags::{
     AttributeValue, Attributes, FeatureFlagClient, FeatureFlagProvider, ProviderState,
-    SPACE_NATIVE_HIDDEN_OPERATIONS_FLAG, Unresolved,
+    SPACE_NATIVE_HIDDEN_OPERATIONS_FLAG, SPACE_NATIVE_VOLUME_OPERATIONS_FLAG, Unresolved,
 };
 use pplx_space_public_api::{PublicSandboxId, routes::NATIVE_V1_OPERATIONS};
 use pplx_space_sql_locator::sql;
@@ -137,6 +137,7 @@ fn the_router_refuses_a_hidden_operation_no_check_covers() {
 /// A flag backend that opens hidden operations only for `subject`, and only
 /// the operation `operation_id` names.
 struct Targeted {
+    flag: &'static str,
     subject: String,
     operation_id: &'static str,
 }
@@ -152,7 +153,7 @@ impl FeatureFlagProvider for Targeted {
         subject_key: &str,
         attributes: &Attributes,
     ) -> Result<bool, Unresolved> {
-        assert_eq!(flag_key, SPACE_NATIVE_HIDDEN_OPERATIONS_FLAG.key());
+        assert_eq!(flag_key, self.flag);
         Ok(subject_key == self.subject
             && attributes.get("operation_id")
                 == Some(&AttributeValue::String(self.operation_id.to_owned())))
@@ -186,6 +187,7 @@ async fn shared_hidden_path_only_dispatches_and_advertises_enabled_methods() -> 
     state.native_hidden_operations = HiddenOperationsGate::listing(EnabledOrgs::None);
     let only = |operation: NativeOperation| {
         FeatureFlagClient::from_provider(Targeted {
+            flag: SPACE_NATIVE_HIDDEN_OPERATIONS_FLAG.key(),
             subject: org_id.to_string(),
             operation_id: operation.operation_id(),
         })
@@ -295,6 +297,7 @@ async fn volume_methods_match_mounting_only_the_enabled_operations() -> TestDbRe
     let id = PublicVolumeId::new();
     let only = |op: NativeOperation| {
         FeatureFlagClient::from_provider(Targeted {
+            flag: SPACE_NATIVE_VOLUME_OPERATIONS_FLAG.key(),
             subject: OrgId::from_uuid(SEED_ORG_ID).to_string(),
             operation_id: op.operation_id(),
         })
@@ -307,7 +310,7 @@ async fn volume_methods_match_mounting_only_the_enabled_operations() -> TestDbRe
         ("DELETE", only(native::DELETE_VOLUME), vec![delete.clone()]),
         (
             "both",
-            FeatureFlagClient::fixed_bools([(SPACE_NATIVE_HIDDEN_OPERATIONS_FLAG.key(), true)]),
+            FeatureFlagClient::fixed_bools([(SPACE_NATIVE_VOLUME_OPERATIONS_FLAG.key(), true)]),
             vec![get, delete],
         ),
     ] {
@@ -315,7 +318,8 @@ async fn volume_methods_match_mounting_only_the_enabled_operations() -> TestDbRe
         state.feature_flags = flags;
         let actual = app(state.clone());
         // An empty reference mount takes the ordinary unknown-path fallback.
-        state.native_hidden_operations = HiddenOperationsGate::all_orgs();
+        state.feature_flags =
+            FeatureFlagClient::fixed_bools([(SPACE_NATIVE_VOLUME_OPERATIONS_FLAG.key(), true)]);
         let reference = native_router(state.clone(), enabled);
         let expected = ROOTS
             .into_iter()
@@ -612,6 +616,7 @@ type Enabled = fn(Caller, NativeOperation) -> bool;
     Box::new(|_| HiddenOperationsGate::default()),
     Box::new(|federated: OrgId| {
         FeatureFlagClient::from_provider(Targeted {
+            flag: SPACE_NATIVE_HIDDEN_OPERATIONS_FLAG.key(),
             subject: federated.to_string(),
             operation_id: native::LIST_SNAPSHOTS.operation_id(),
         })

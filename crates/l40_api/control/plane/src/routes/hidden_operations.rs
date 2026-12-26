@@ -11,11 +11,10 @@
 //! integration key asserting a federated owner, the org SPACE materialized for
 //! that owner, not the key's org and not the upstream org id.
 //!
+//! The operations of the volumes API are not opened by either. Each has a flag
+//! of its own, `space-native-volume-operations`, and nothing else opens one.
+//! See [`HiddenOperationsGate::allows`].
 //!
-//! The operations of the volumes API are stricter about the env list. In a
-//! deployment that has a flag provider only the flag opens one, for the org
-//! and the operation it targets; the list opens one only where no provider is
-//! installed. See [`HiddenOperationsGate::allows`].
 //! This module only answers the question, through [`visible`]. The native
 //! router's own checks that apply the answer are in
 //! [`public::hidden_operations`](super::public::hidden_operations).
@@ -27,6 +26,7 @@ use pplx_space_accounts::OrgId;
 use pplx_space_env_vars::env_flag;
 use pplx_space_feature_flags::{
     Attributes, FeatureFlagClient, SPACE_NATIVE_HIDDEN_OPERATIONS_FLAG,
+    SPACE_NATIVE_VOLUME_OPERATIONS_FLAG,
 };
 use pplx_space_public_api::routes::NativeOperation;
 
@@ -124,35 +124,39 @@ impl HiddenOperationsGate {
     /// the flag opens others only while its env master is on, and falls back
     /// closed.
     ///
-    /// A volume operation ([`is_volume_operation`]) is the exception. Where a
-    /// flag provider is installed the env list does not open it, so a list
-    /// that opens the other hidden operations to an org, or to every org,
-    /// opens no volume operation: the flag alone does. An installed provider
-    /// that cannot answer leaves the flag at its fallback, closed, and does
-    /// not bring the list back, because
-    /// [`FeatureFlagClient::is_configured`] says whether a provider is
-    /// installed and not whether it is ready. Only a deployment with no
-    /// provider, which has no flag to open anything, opens a volume operation
-    /// by the list.
+    /// A volume operation ([`is_volume_operation`]) is the exception: only
+    /// the `space-native-volume-operations` flag opens it, for the org and the
+    /// operation id it targets. The env list, the hidden operations' flag and
+    /// its env master have no part in it. The flag falls back closed, so a
+    /// deployment with no flag provider, or with one that cannot answer, has
+    /// no volume operations.
     fn allows(&self, flags: &FeatureFlagClient, org_id: OrgId, operation: NativeOperation) -> bool {
         if !operation.status().is_hidden_by_default() {
             return true;
+        }
+        let subject = org_id.to_string();
+        let attributes = Attributes::from([(
+            "operation_id".to_owned(),
+            operation.operation_id().to_owned().into(),
+        )]);
+        if is_volume_operation(operation) {
+            return flags.bool_value_with_attributes(
+                SPACE_NATIVE_VOLUME_OPERATIONS_FLAG,
+                &subject,
+                attributes,
+            );
         }
         let listed = match &self.orgs {
             EnabledOrgs::None => false,
             EnabledOrgs::All => true,
             EnabledOrgs::Listed(orgs) => orgs.contains(&org_id),
         };
-        let by_list = listed && !(is_volume_operation(operation) && flags.is_configured());
-        by_list
+        listed
             || flags.gate_enabled_with_attributes(
                 self.flag_enabled,
                 SPACE_NATIVE_HIDDEN_OPERATIONS_FLAG,
-                &org_id.to_string(),
-                Attributes::from([(
-                    "operation_id".to_owned(),
-                    operation.operation_id().to_owned().into(),
-                )]),
+                &subject,
+                attributes,
             )
     }
 }

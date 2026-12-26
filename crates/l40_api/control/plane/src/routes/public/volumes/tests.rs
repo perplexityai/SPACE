@@ -17,6 +17,10 @@ use pplx_space_accounts_store::{
     ApiSurface, CreateApiKey, NewUser, UserRole, api_keys, organizations, users,
 };
 use pplx_space_db_test_fixtures::{SEED_ORG_ID, TestDb, TestDbResult, pg_test_db};
+use pplx_space_feature_flags::{
+    Attributes, FeatureFlagClient, FeatureFlagProvider, ProviderState,
+    SPACE_NATIVE_HIDDEN_OPERATIONS_FLAG, SPACE_NATIVE_VOLUME_OPERATIONS_FLAG, Unresolved,
+};
 use pplx_space_postgres_pool::Db;
 use pplx_space_sql_locator::sql;
 use serde_json::{Value, json};
@@ -361,6 +365,100 @@ async fn seed_key(
     Ok(creator)
 }
 
+/// The volume flag on for the orgs of `enabled`, and every other flag off.
+struct VolumeFlag(EnabledOrgs);
+
+impl FeatureFlagProvider for VolumeFlag {
+    fn state(&self) -> ProviderState {
+        ProviderState::Ready
+    }
+
+    fn bool_value(&self, key: &str, subject: &str, _: &Attributes) -> Result<bool, Unresolved> {
+        let targeted = match &self.0 {
+            EnabledOrgs::None => false,
+            EnabledOrgs::All => true,
+            EnabledOrgs::Listed(orgs) => orgs.iter().any(|org| org.to_string() == subject),
+        };
+        Ok(key == SPACE_NATIVE_VOLUME_OPERATIONS_FLAG.key() && targeted)
+    }
+
+    fn integer_value(&self, _: &str, _: &str, _: &Attributes) -> Result<i64, Unresolved> {
+        Err(Unresolved::NoAssignment)
+    }
+
+    fn float_value(&self, _: &str, _: &str, _: &Attributes) -> Result<f64, Unresolved> {
+        Err(Unresolved::NoAssignment)
+    }
+
+    fn string_value(&self, _: &str, _: &str, _: &Attributes) -> Result<String, Unresolved> {
+        Err(Unresolved::NoAssignment)
+    }
+
+    fn json_value(&self, _: &str, _: &str, _: &Attributes) -> Result<Value, Unresolved> {
+        Err(Unresolved::NoAssignment)
+    }
+}
+
+fn volume_flag_for(enabled: EnabledOrgs) -> FeatureFlagClient {
+    FeatureFlagClient::from_provider(VolumeFlag(enabled))
+}
+
+/// With their flag off, every volume route answers as an unmounted one and
+/// reaches no store, also for an org that has the hidden operations on by the
+/// env list and by their flag. With the flag on the same requests are served.
+#[tokio::test]
+async fn volume_routes_are_refused_with_the_volume_flag_off() -> TestDbResult<()> {
+    let db = pg_test_db().await?;
+    let org = OrgId::from_uuid(SEED_ORG_ID);
+    seed_key(&db, org, "owner", false).await?;
+    let store = TestStore::new(StoreKind::InMemory, &db);
+    let mut state = AppState::from_pool(db.pool.clone()).await?;
+    state.native_hidden_operations = HiddenOperationsGate::all_orgs();
+    state.volume_store = Some(store.clone());
+    let id = PublicVolumeId::new();
+    let app = |flags: FeatureFlagClient| {
+        let mut state = state.clone();
+        state.feature_flags = flags;
+        crate::routes::public_api_router(state.clone()).with_state(state)
+    };
+    let off = app(FeatureFlagClient::fixed_bools([(
+        SPACE_NATIVE_HIDDEN_OPERATIONS_FLAG.key(),
+        true,
+    )]));
+    let on = app(volume_flag_for(EnabledOrgs::All));
+    for prefix in ["/v1", "/api/v1"] {
+        let collection = format!("{prefix}/volumes");
+        let item = format!("{collection}/{id}");
+        for (method, path, idem, body, served_status) in [
+            (
+                Method::POST,
+                &collection,
+                Some(prefix),
+                Some(r#"{"limit_mib":1}"#),
+                StatusCode::CREATED,
+            ),
+            (Method::GET, &item, None, None, StatusCode::NOT_FOUND),
+            (
+                Method::DELETE,
+                &item,
+                Some(prefix),
+                None,
+                StatusCode::NOT_FOUND,
+            ),
+        ] {
+            let (status, _, refused) =
+                send(&off, method.clone(), path, Some("owner"), idem, &[], body).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{method} {path}");
+            assert_eq!(refused["message"], "route not found", "{method} {path}");
+            let (status, _, served) =
+                send(&on, method.clone(), path, Some("owner"), idem, &[], body).await;
+            assert_eq!(status, served_status, "{method} {path}: {served}");
+            assert_ne!(served["message"], "route not found", "{method} {path}");
+        }
+    }
+    Ok(())
+}
+
 async fn build_app(
     db: &TestDb,
     enabled: EnabledOrgs,
@@ -368,7 +466,7 @@ async fn build_app(
     federated: bool,
 ) -> TestDbResult<Router> {
     let mut state = AppState::from_pool(db.pool.clone()).await?;
-    state.native_hidden_operations = HiddenOperationsGate::listing(enabled);
+    state.feature_flags = volume_flag_for(enabled);
     state.volume_store = store;
     if federated {
         state.federated_identity = FederatedIdentityConfig {
@@ -466,7 +564,7 @@ async fn app_under_both_prefixes(
 ) -> TestDbResult<(Arc<TestStore>, Router)> {
     let store = TestStore::new(kind, db);
     let mut state = AppState::from_pool(db.pool.clone()).await?;
-    state.native_hidden_operations = HiddenOperationsGate::listing(EnabledOrgs::All);
+    state.feature_flags = volume_flag_for(EnabledOrgs::All);
     state.volume_store = Some(store.clone());
     state.federated_identity = FederatedIdentityConfig {
         enabled: true,
@@ -844,7 +942,7 @@ async fn volume_routes_reject_a_native_service_key_without_an_actor() -> TestDbR
 
     let store = TestStore::new(StoreKind::InMemory, &db);
     let mut state = AppState::from_pool(db.pool.clone()).await?;
-    state.native_hidden_operations = HiddenOperationsGate::listing(EnabledOrgs::All);
+    state.feature_flags = volume_flag_for(EnabledOrgs::All);
     state.volume_store = Some(store.clone());
     let app = crate::routes::public_api_router(state.clone()).with_state(state);
     let id = PublicVolumeId::new();
@@ -1638,7 +1736,7 @@ async fn unsupported_volume_methods_reject_before_owner_lookup() -> TestDbResult
     let store = Arc::new(InMemoryVolumeStore::default());
     // Keep the item GET-only even when another method shares its path.
     let mut state = AppState::from_pool(db.pool.clone()).await?;
-    state.native_hidden_operations = HiddenOperationsGate::all_orgs();
+    state.feature_flags = volume_flag_for(EnabledOrgs::All);
     state.volume_store = Some(store.clone());
     let mut mounts = crate::routes::public::mounted_operations();
     mounts
