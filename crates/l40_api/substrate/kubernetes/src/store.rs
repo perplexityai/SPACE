@@ -66,7 +66,7 @@ mod runtime_attribution;
 pub(super) use runtime_attribution::attribution_update;
 mod restore_dispatch_fence;
 pub(crate) use restore_dispatch_fence::RestoreDispatch;
-mod runtime_upgrade;
+pub(crate) mod runtime_upgrade;
 mod started_recovery;
 mod stopped_evacuation;
 mod suspend;

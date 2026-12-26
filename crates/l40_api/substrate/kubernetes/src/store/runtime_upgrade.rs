@@ -194,19 +194,11 @@ impl K8sStore {
             .begin()
             .await
             .db_context("failed to begin serialized runtime environment policy read")?;
-        let record = pplx_space_runtime_environment_policy_store::get_key_share_locked(&mut tx)
-            .await
-            .map_err(map_policy_err)?;
-        pplx_space_runtime_environment_catalog_store::hold_certified_edges_shared(&mut tx)
-            .await
-            .db_context("failed to lock certified runtime environment edges")?;
-        let rows = pplx_space_runtime_environment_catalog_store::unretired_environments(&mut tx)
-            .await
-            .db_context("failed to read the runtime environment catalog")?;
+        let (record, catalog) = read_policy_and_catalog_serialized_in_tx(&mut tx).await?;
         tx.commit()
             .await
             .db_context("failed to commit serialized runtime environment policy read")?;
-        Ok((record, parse_catalog_rows(rows)?))
+        Ok((record, catalog))
     }
 
     /// The cluster's runtime environment policy.
@@ -217,6 +209,46 @@ impl K8sStore {
     {
         Ok(self.runtime_environment_policy_record().await?.policy)
     }
+}
+
+/// Shared transaction body for `K8sStore::runtime_environment_policy_and_catalog_serialized`
+/// and restore-upgrade admission: acquires `FOR KEY SHARE` on
+/// `runtime_environment_policy`, holds the shared catalog edge lock, and reads
+/// unretired catalog environments in one transaction.
+pub(crate) async fn read_policy_and_catalog_serialized_in_tx(
+    tx: &mut pplx_space_postgres_pool::Tx<'_>,
+) -> Result<
+    (
+        pplx_space_runtime_environment_policy_store::RuntimeEnvironmentPolicyRecord,
+        Vec<CatalogEnvironment>,
+    ),
+    SubstrateError,
+> {
+    let record = pplx_space_runtime_environment_policy_store::get_key_share_locked(tx)
+        .await
+        .map_err(map_policy_err)?;
+    pplx_space_runtime_environment_catalog_store::hold_certified_edges_shared(tx)
+        .await
+        .db_context("failed to lock certified runtime environment edges")?;
+    let rows = pplx_space_runtime_environment_catalog_store::unretired_environments(tx)
+        .await
+        .db_context("failed to read the runtime environment catalog")?;
+    Ok((record, parse_catalog_rows(rows)?))
+}
+
+/// Read the policy row's typed `config` inside an already-open serialized
+/// policy transaction.
+#[allow(
+    dead_code,
+    reason = "used by restore_upgrade_admission once dispatch wiring lands"
+)]
+pub(crate) async fn get_policy_config_in_tx(
+    tx: &mut pplx_space_postgres_pool::Tx<'_>,
+) -> Result<
+    pplx_space_runtime_environment_policy_store::ClusterRuntimeEnvironmentConfig,
+    pplx_space_runtime_environment_policy_store::GetRuntimeEnvironmentConfigError,
+> {
+    pplx_space_runtime_environment_policy_store::get_config(tx).await
 }
 
 fn parse_catalog_rows(
