@@ -625,9 +625,12 @@ the count. When the sandbox's `metadata.json` is missing or cannot be read, a
 checkpoint, a suspend, a clone of a pool donor and a template's base snapshot
 first look for the slot files in the VM's jail, whatever the node's setting.
 Where the jail holds one, they are refused and no snapshot is saved. Where it
-holds none, they go on with a count of 0. Where the jail cannot be looked at,
-also when there is none, they are refused if the node's setting gives the
-sandbox a count above 0, and go on with 0 if not.
+holds none, they go on with a count of 0. Where there is no jail, they are
+refused if the node's setting gives the sandbox a count above 0, and go on with
+0 if not. Where the look at the jail fails with an error, a checkpoint is
+refused whatever the setting is, and counted as
+`sandbox.checkpoint.refused_jail_unread`; a suspend, a donor clone and a base
+snapshot then follow the setting, as with no jail.
 
 Where one is refused, a suspend of a running sandbox has by then finished
 or cancelled a guest update that was waiting; a paused sandbox with one waiting
@@ -662,9 +665,10 @@ captured files, with no new `runtime.json`. A refused base snapshot removes its
 staged files.
 
 One case is not covered: the setting is 0, the VM has slots from an earlier boot
-or restore, its `metadata.json` is missing or cannot be read, and its jail
-cannot be looked at. The capture is then not refused and takes no count. What a
-restore of it does is not proven: no test restores one.
+or restore, its `metadata.json` is missing or cannot be read, and there is no
+jail, or, for a suspend, a donor clone or a base snapshot, the look at it fails.
+The capture is then not refused and takes no count. What a restore of it does is
+not proven: no test restores one.
 
 
 ## Object storage and snapshots

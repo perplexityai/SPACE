@@ -2,8 +2,9 @@
 //! `runtime.json` holds their count: the saved VM state names the slot
 //! drives, and a restore boots the count that file records. A checkpoint
 //! whose count is known and not recorded is deleted. One whose record is lost
-//! is refused before the VM is touched when the VM's jail holds slot files, or
-//! cannot be looked at on a node that gives the sandbox slots. A VM without
+//! is refused before the VM is touched when the VM's jail holds slot files,
+//! when a look at it fails, or when there is no jail on a node that gives the
+//! sandbox slots. A VM without
 //! slots checkpoints as it did before the count existed.
 
 use std::sync::{Arc, Mutex};
@@ -43,6 +44,9 @@ struct Case {
     scheduled: bool,
     /// The files in the jail of the sandbox's VM; `None` is no jail.
     jail: Option<&'static [&'static str]>,
+    /// A file takes the place of the jails' directory, so a look into any
+    /// jail fails.
+    jails_unreadable: bool,
 }
 
 impl Case {
@@ -57,6 +61,7 @@ impl Case {
             builder: false,
             scheduled: false,
             jail: None,
+            jails_unreadable: false,
         }
     }
 }
@@ -115,6 +120,9 @@ async fn checkpoint(case: Case) -> Outcome {
         for file in files {
             std::fs::write(jail.join(file), b"").unwrap();
         }
+    }
+    if case.jails_unreadable {
+        std::fs::write(cache_root.path().join("jails"), b"").unwrap();
     }
     let snapshot_dir = sandbox_dir.join("snapshots").join(NAME);
     let deleted = Arc::new(Mutex::new(Vec::new()));
@@ -325,6 +333,47 @@ async fn a_lost_record_does_not_stop_a_checkpoint_of_a_jail_without_slots(#[case
         assert_eq!(names, ["snapshot.json"]);
         assert!(outcome.deleted.is_empty(), "{:?}", outcome.deleted);
     }
+}
+
+/// A jail that is there and fails the look may hold slot files, so a lost
+/// record refuses the checkpoint even where the node gives no slot, and the
+/// refusal is counted. A file where the jails' directory belongs fails the
+/// look for every user, root too.
+#[tokio::test]
+async fn a_lost_record_and_a_failed_look_at_the_jail_refuse_the_checkpoint() {
+    let counters = pplx_space_metrics_emit::test_capture::capture_counters_guard();
+    let mut refusals = 0;
+    for state in [SandboxState::Paused, SandboxState::Started] {
+        for record in [Record::Unreadable, Record::Absent] {
+            let outcome = checkpoint(Case {
+                state,
+                jails_unreadable: true,
+                ..Case::paused(record)
+            })
+            .await;
+            refusals += 1;
+
+            let error = outcome.result.unwrap_err();
+            assert!(error.contains("; look at "), "{state:?}: {error}");
+            assert_eq!(outcome.calls, Vec::<String>::new(), "{state:?}");
+            assert_eq!(outcome.state, SandboxStatus::Unowned(state));
+            assert_eq!(outcome.artifacts, 0, "{state:?}");
+        }
+    }
+
+    // A record that gives the count needs no look.
+    let outcome = checkpoint(Case {
+        jails_unreadable: true,
+        ..Case::paused(Record::Slots(0))
+    })
+    .await;
+    assert_eq!(outcome.result, Ok(CheckpointCompletion::Complete));
+    let counted = counters
+        .finish()
+        .iter()
+        .filter(|counter| counter.name == "sandbox.checkpoint.refused_jail_unread")
+        .count();
+    assert_eq!(counted, refusals);
 }
 
 /// The refusal comes before the row is written and before node-manager is

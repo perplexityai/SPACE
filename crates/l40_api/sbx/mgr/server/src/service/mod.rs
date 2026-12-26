@@ -1110,6 +1110,7 @@ impl SandboxManagerService {
             &self.config,
             sandbox,
             self.cache_root(),
+            crate::snapshot_scheduler::SlotCountUse::OtherCapture,
         )
         .map_err(|error| {
             let way_out = way_out(&error, sandbox);

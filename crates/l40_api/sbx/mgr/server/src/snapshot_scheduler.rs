@@ -219,17 +219,38 @@ fn sandbox_jail_root_in(cache_root: &Path, sandbox_id: &str) -> PathBuf {
     pplx_space_host_layout::paths::jail_root(sandbox_id)
 }
 
+/// Why the jail of a VM gave no list of its slot files.
+#[derive(Debug, thiserror::Error)]
+enum UnseenJail {
+    #[error("no jail at {}", .0.display())]
+    Absent(PathBuf),
+    #[error("{0}")]
+    LookFailed(String),
+}
+
+/// The capture that asks for the count: what a failed look at the jail costs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SlotCountUse {
+    /// A failed look refuses, whatever the node's setting is.
+    Checkpoint,
+    /// A failed look refuses only where the node gives the sandbox slots.
+    OtherCapture,
+}
+
 /// The names of the empty disk slot files in the jail at `jail_root`. A jail
 /// that is not there was not looked at: a VM that is gone is no VM without
 /// slots.
-fn empty_disk_slot_files(jail_root: &Path) -> Result<Vec<String>, String> {
+fn empty_disk_slot_files(jail_root: &Path) -> Result<Vec<String>, UnseenJail> {
     let present = |path: &Path| match std::fs::symlink_metadata(path) {
         Ok(found) => Ok(Some(found)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(format!("look at {}: {error}", path.display())),
+        Err(error) => Err(UnseenJail::LookFailed(format!(
+            "look at {}: {error}",
+            path.display()
+        ))),
     };
     if !present(jail_root)?.is_some_and(|found| found.is_dir()) {
-        return Err(format!("no jail at {}", jail_root.display()));
+        return Err(UnseenJail::Absent(jail_root.to_path_buf()));
     }
     let mut files = Vec::new();
     for slot in EmptyDiskSlots::new(EmptyDiskSlots::MAX)
@@ -248,13 +269,15 @@ fn empty_disk_slot_files(jail_root: &Path) -> Result<Vec<String>, String> {
 /// record. A record that cannot be read is not a count of zero, so the jail of
 /// the VM is looked at, whatever this node's setting is. Slot files there are
 /// returned, by name, for the caller to refuse with, and with none the count
-/// is zero. A jail that cannot be looked at, or is not there, refuses only
-/// where this node gives the sandbox slots.
+/// is zero. A jail that is not there refuses only where this node gives the
+/// sandbox slots. So does one that cannot be looked at, except to a
+/// checkpoint, which it always refuses.
 pub(crate) fn empty_disk_slots_of_sandbox(
     recorded: Result<EmptyDiskSlots, String>,
     config: &crate::config::SandboxConfig,
     sandbox: &crate::db::SandboxRow,
     cache_root: &Path,
+    use_of_count: SlotCountUse,
 ) -> Result<EmptyDiskSlots, String> {
     recorded.or_else(|error| {
         // An unknown runtime is taken as the one that boots slots.
@@ -280,7 +303,12 @@ pub(crate) fn empty_disk_slots_of_sandbox(
                     &sandbox.user.kind(),
                     EmptyDiskSlots::default(),
                 );
-                if setting.count() > 0 {
+                let refused_unlooked = use_of_count == SlotCountUse::Checkpoint
+                    && matches!(unseen, UnseenJail::LookFailed(_));
+                if refused_unlooked {
+                    crate::metrics::sandbox::worker::sandbox_checkpoint_refused_jail_unread();
+                }
+                if refused_unlooked || setting.count() > 0 {
                     Err(format!("{error}; {unseen}"))
                 } else {
                     tracing::warn!(
@@ -1169,6 +1197,7 @@ pub async fn do_checkpoint(
             &ctx.config,
             &sandbox,
             &ctx.cache_root,
+            SlotCountUse::Checkpoint,
         )
         .map_err(|error| {
             let way_out = way_out_of_refused_capture(&error, &sandbox);
