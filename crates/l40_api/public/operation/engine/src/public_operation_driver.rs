@@ -575,18 +575,28 @@ where
     let period = claim_renewal_interval(config.claim_stale_after);
     let mut renewals = tokio::time::interval_at(operation.claim_sent + period, period);
     renewals.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut ran = false;
     let Some(result) = run_under_renewed_claim(
         &store,
         &claim_token,
         &operation,
         config.claim_stale_after,
         renewals,
-        Box::pin(execution),
+        Box::pin(async {
+            ran = true;
+            execution.await
+        }),
     )
     .await?
     else {
-        // Another claimant owns the operation: nothing to record.
-        return Ok((TickReport::default(), ExecutionOutcome::Lost));
+        // Another claimant owns the operation, or may soon: there is no
+        // result to record. A first start whose work never ran is undone, so
+        // the operation can still expire unrun past its deadline.
+        let mut report = TickReport::default();
+        if !ran && operation.is_first_start() {
+            hand_back_unrun(&store, claim_token, &operation, &mut report).await?;
+        }
+        return Ok((report, ExecutionOutcome::Lost));
     };
     let mut report = TickReport::default();
     // The outcome this claim recorded, or `None` if the claim was lost first.
@@ -967,6 +977,39 @@ pub(crate) fn with_carried_error(
         }
     }
     evidence
+}
+
+/// Return a first claim whose work never ran to the queue as never started.
+/// Nothing changes if another claimant has it by now.
+async fn hand_back_unrun(
+    store: &PublicOperationStore,
+    claim_token: String,
+    operation: &ClaimedPublicOperation,
+    report: &mut TickReport,
+) -> Result<(), PublicOperationStoreError> {
+    let (released, duration_ms) = store
+        .release_claimed_operation_with_duration(ReleaseClaimedPublicOperation {
+            claim_token,
+            operation_id: operation.id,
+            progress_message: "waiting to start".to_owned(),
+            retry_after: DEFAULT_RETRY_AFTER,
+            count_attempt: false,
+            undo_first_start: true,
+            cancel_if_superseded: true,
+            carried_error: None,
+        })
+        .await?;
+    if matches!(released, ReleasedClaim::Superseded { .. }) {
+        let api_product = operation.api_product.as_str();
+        let kind = operation.kind.as_str();
+        let state = OperationState::Canceled.as_str();
+        report.canceled += 1;
+        crate::metrics::operations::completed(api_product, kind, state);
+        if let Some(duration_ms) = duration_ms {
+            crate::metrics::operations::duration(api_product, kind, state, duration_ms);
+        }
+    }
+    Ok(())
 }
 
 fn record_lost_claim(

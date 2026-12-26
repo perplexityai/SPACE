@@ -393,7 +393,8 @@ async fn the_time_of_the_claim_counts_from_the_send_of_a_renewal() -> TestDbResu
     Ok(())
 }
 
-/// Five sixths of the limit pass between the claim and the attempt.
+/// Five sixths of the limit pass between the claim and the attempt. The claim
+/// was the first start, so the operation reads as never started again.
 #[tokio::test]
 async fn work_whose_time_is_gone_before_the_attempt_never_runs() -> TestDbResult<()> {
     let db = pg_test_db().await?;
@@ -409,7 +410,148 @@ async fn work_whose_time_is_gone_before_the_attempt_never_runs() -> TestDbResult
     assert_eq!(outcome, ExecutionOutcome::Lost);
     assert_eq!(report, TickReport::default(), "nothing is recorded");
     let (state, _, stored, _) = row(&db.pool, &operation).await?;
-    assert_eq!((state.as_str(), stored), ("running", None));
+    assert_eq!((state.as_str(), stored), ("queued", None));
+    let handed_back = sqlx::query_as::<_, (bool, i32)>(sql!(
+        "SELECT started_at IS NULL, attempts FROM public_operations WHERE operation_id = $1"
+    ))
+    .bind(operation.id.as_uuid())
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(handed_back, (true, 0));
+    Ok(())
+}
+
+/// A claim of `kind` whose time is already gone.
+async fn late_claim(
+    store: &PublicOperationStore,
+    kind: OperationKind,
+    sandbox: &str,
+) -> TestDbResult<Claim> {
+    let mut claim = claimed(store, kind, sandbox, SIX).await?;
+    claim.1.claim_sent -= Duration::from_millis(5_500);
+    Ok(claim)
+}
+
+async fn drive_late(store: PublicOperationStore, claim: Claim) -> TestDbResult<Ended> {
+    let (hand, execution) = work();
+    hand.finish(result(OperationState::Succeeded, None));
+    let ended = Driven::new(store, claim, SIX, execution).end().await?;
+    assert!(!hand.started(), "the work must never run");
+    Ok(ended)
+}
+
+/// State, claim token and whether it reads as started.
+async fn start_mark(
+    pool: &PgPool,
+    operation: &ClaimedPublicOperation,
+) -> TestDbResult<(String, String, bool)> {
+    Ok(sqlx::query_as::<_, (String, String, bool)>(sql!(
+        "SELECT state, claim_token, started_at IS NOT NULL FROM public_operations WHERE operation_id = $1"
+    ))
+    .bind(operation.id.as_uuid())
+    .fetch_one(pool)
+    .await?)
+}
+
+#[tokio::test]
+async fn a_first_start_that_never_ran_still_expires_past_its_deadline() -> TestDbResult<()> {
+    let db = pg_test_db().await?;
+    let store = PublicOperationStore::new(db.pool.clone());
+    for (kind, sandbox) in [
+        (OperationKind::CreateSandbox, "sbx_late_create"),
+        (OperationKind::PauseSandbox, "sbx_late_pause"),
+        (OperationKind::SuspendSandbox, "sbx_late_suspend"),
+        (OperationKind::WakeSandbox, "sbx_late_wake"),
+    ] {
+        let claim = late_claim(&store, kind, sandbox).await?;
+        let operation = claim.1.clone();
+        drive_late(store.clone(), claim).await??;
+        sqlx::query(sql!(
+            "UPDATE public_operations
+             SET created_at = NOW() - INTERVAL '31 minutes', next_attempt_at = NOW()
+             WHERE operation_id = $1"
+        ))
+        .bind(operation.id.as_uuid())
+        .execute(&db.pool)
+        .await?;
+
+        let (token, again) = claim_now(&store, kind, SIX, true)
+            .await?
+            .ok_or("the handed back operation is claimable")?;
+        assert_eq!(again.id, operation.id);
+        let (hand, execution) = work();
+        hand.finish(result(OperationState::Succeeded, None));
+        let report = drive_claimed_operation(
+            store.clone(),
+            token,
+            OperationExecutionConfig::default(),
+            again,
+            OperationExecutor::Dispatcher,
+            execution,
+        )
+        .await?;
+        assert_eq!(report.expired, 1, "{kind:?}");
+        assert!(!hand.started(), "{kind:?} must not start past its deadline");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_late_second_claim_keeps_the_start_mark() -> TestDbResult<()> {
+    let db = pg_test_db().await?;
+    let store = PublicOperationStore::new(db.pool.clone());
+    let first = claimed(&store, OperationKind::WakeSandbox, "sbx_late_second", SIX).await?;
+    let mut second = take_over(&db.pool, &store, &first.1, SIX, true).await?;
+    second.1.claim_sent -= Duration::from_millis(5_500);
+    let (token, operation) = second.clone();
+    drive_late(store, second).await??;
+    assert_eq!(
+        start_mark(&db.pool, &operation).await?,
+        ("running".to_owned(), token, true)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_late_first_claim_undoes_nothing_after_a_takeover() -> TestDbResult<()> {
+    let db = pg_test_db().await?;
+    let store = PublicOperationStore::new(db.pool.clone());
+    let first = late_claim(&store, OperationKind::WakeSandbox, "sbx_late_taken").await?;
+    let operation = first.1.clone();
+    let second = take_over(&db.pool, &store, &operation, SIX, true).await?;
+    drive_late(store, first).await??;
+    assert_eq!(
+        start_mark(&db.pool, &operation).await?,
+        ("running".to_owned(), second.0, true)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_hand_back_that_fails_undoes_nothing() -> TestDbResult<()> {
+    let db = pg_test_db().await?;
+    let store = PublicOperationStore::new(db.pool.clone());
+    let claim = late_claim(&store, OperationKind::WakeSandbox, "sbx_late_fails").await?;
+    let (token, operation) = claim.clone();
+    for statement in [
+        sql!(
+            "CREATE FUNCTION refuse_requeue() RETURNS trigger LANGUAGE plpgsql AS
+             $$ BEGIN RAISE EXCEPTION 'refused'; END $$"
+        ),
+        sql!(
+            "CREATE TRIGGER refuse_requeue BEFORE UPDATE ON public_operations
+             FOR EACH ROW WHEN (NEW.state = 'queued') EXECUTE FUNCTION refuse_requeue()"
+        ),
+    ] {
+        sqlx::query(statement).execute(&db.pool).await?;
+    }
+    drive_late(store, claim)
+        .await?
+        .expect_err("the database refused the hand-back");
+    assert_eq!(
+        start_mark(&db.pool, &operation).await?,
+        ("running".to_owned(), token, true)
+    );
     Ok(())
 }
 
