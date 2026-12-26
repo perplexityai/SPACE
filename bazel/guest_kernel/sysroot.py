@@ -1,4 +1,4 @@
-"""Extract and relocate a apt rootfs tarball into a hermetic sysroot."""
+"""Extract and relocate an apt rootfs tarball into a hermetic sysroot."""
 
 from __future__ import annotations
 
