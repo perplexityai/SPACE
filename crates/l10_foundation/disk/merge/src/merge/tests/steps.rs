@@ -461,8 +461,8 @@ async fn a_bad_job_file_is_an_error_until_discarded() {
     let cases = [
         ("not json", false),
         ("{}", false),
-        (r#"{"version":2}"#, false),
-        (r#"{"version":3,"new":true}"#, true),
+        (r#"{"version":3}"#, false),
+        (r#"{"version":4,"new":true}"#, true),
     ];
     for (content, unknown) in cases {
         let mut v = Volume::new(six());
@@ -470,7 +470,7 @@ async fn a_bad_job_file_is_an_error_until_discarded() {
         v.stop();
         fs::write(&path, content).unwrap();
         match v.restart() {
-            Err(Error::UnknownVersion { version: 3 }) => assert!(unknown, "{content}"),
+            Err(Error::UnknownVersion { version: 4 }) => assert!(unknown, "{content}"),
             Err(Error::BrokenJob { .. }) => assert!(!unknown, "{content}"),
             other => panic!("{content}: {other:?}"),
         }
@@ -500,16 +500,18 @@ fn contents(volume: &Volume) -> BTreeMap<String, Vec<u8>> {
 }
 
 /// A stopped volume with a stored job, the temporary files that a killed
-/// process can leave, and no record of an offer in the job file, which says
-/// `version`.
-async fn stored_without_the_offer_record(version: u64) -> Volume {
+/// process can leave, and a job file that says `version` and has no `absent`
+/// fields.
+async fn stored_as(version: u64, absent: &[&str]) -> Volume {
     let mut v = Volume::new(six());
     v.to(Stage::Stored).await;
     let merged = v.merge().job().unwrap().1;
     v.stop();
     let mut job = v.job_file().unwrap();
     job["version"] = version.into();
-    job.as_object_mut().unwrap().remove("offered");
+    for field in absent {
+        assert!(job.as_object_mut().unwrap().remove(*field).is_some());
+    }
     let directory = v.directory.path();
     fs::write(directory.join(JOB_FILE), serde_json::to_vec(&job).unwrap()).unwrap();
     for name in [JOB_FILE.to_owned(), merged_file_name(merged)] {
@@ -521,7 +523,7 @@ async fn stored_without_the_offer_record(version: u64) -> Volume {
 
 #[tokio::test]
 async fn a_version_1_job_file_is_refused_and_nothing_is_deleted() {
-    let mut v = stored_without_the_offer_record(1).await;
+    let mut v = stored_as(1, &["offered", "list_version"]).await;
     let before = contents(&v);
 
     let refused = v.restart();
@@ -535,7 +537,7 @@ async fn a_version_1_job_file_is_refused_and_nothing_is_deleted() {
 
 #[tokio::test]
 async fn a_discard_of_a_version_1_job_file_removes_that_file_only() {
-    let v = stored_without_the_offer_record(1).await;
+    let v = stored_as(1, &["offered", "list_version"]).await;
     let mut kept = contents(&v);
 
     let discarded = discard(v.directory.path(), false).unwrap();
@@ -546,8 +548,34 @@ async fn a_discard_of_a_version_1_job_file_removes_that_file_only() {
 }
 
 #[tokio::test]
-async fn a_version_2_job_file_without_the_offer_record_is_broken() {
-    let mut v = stored_without_the_offer_record(2).await;
+async fn a_version_2_job_file_is_refused_and_nothing_is_deleted() {
+    let mut v = stored_as(2, &["list_version"]).await;
+    let before = contents(&v);
+
+    let refused = v.restart();
+
+    assert!(
+        matches!(refused, Err(Error::UnknownVersion { version: 2 })),
+        "{refused:?}"
+    );
+    assert_eq!(contents(&v), before);
+}
+
+#[tokio::test]
+async fn a_discard_of_a_version_2_job_file_removes_that_file_only() {
+    let v = stored_as(2, &["list_version"]).await;
+    let mut kept = contents(&v);
+
+    let discarded = discard(v.directory.path(), false).unwrap();
+
+    assert_eq!(discarded, Discarded::Removed);
+    kept.remove(JOB_FILE);
+    assert_eq!(contents(&v), kept);
+}
+
+#[tokio::test]
+async fn a_version_3_job_file_without_the_offer_record_is_broken() {
+    let mut v = stored_as(3, &["offered"]).await;
     let before = contents(&v);
 
     let refused = v.restart();

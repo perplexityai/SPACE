@@ -822,6 +822,34 @@ async fn the_wait_of_the_client_itself_is_under_twice_the_limit() {
     assert!(took >= limit && took < late, "detach took {took:?}");
 }
 
+#[tokio::test]
+async fn the_wait_of_the_client_itself_ends_at_the_limit() {
+    if !enter_client_process() {
+        return;
+    }
+    // The paused clock measures the wait alone, so a loaded machine needs no
+    // room here. No worker is told a deadline, and a timer ticks in 1 ms.
+    tokio::time::pause();
+    let mut client = client_never_connected();
+    let most = SHORT_TIME + Duration::from_millis(1);
+
+    let before = tokio::time::Instant::now();
+    let attach = client
+        .attach_volume_once(attach_request(), SHORT_TIME)
+        .await;
+    let waited = before.elapsed();
+    assert_eq!(attach, Ok(ATTACH_UNKNOWN));
+    assert!(waited <= most, "attach waited {waited:?}");
+
+    let before = tokio::time::Instant::now();
+    let detach = client
+        .detach_volume_once(detach_request(), SHORT_TIME)
+        .await;
+    let waited = before.elapsed();
+    assert_eq!(detach, Ok(DETACH_UNKNOWN));
+    assert!(waited <= most, "detach waited {waited:?}");
+}
+
 /// Runs the test in a child whose token path is a named pipe, where a read
 /// stalls until a writer opens the pipe. In the child, gives the path.
 fn enter_client_process_with_token_pipe() -> Option<std::path::PathBuf> {

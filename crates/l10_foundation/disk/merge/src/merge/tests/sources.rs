@@ -10,8 +10,8 @@ use super::support::{Call, FENCE, Fault, Volume, config, digest_of, id, layer, s
 use crate::act::Outcome;
 use crate::{
     Act, ActKind, BuildOutcome, BuildRequest, Committed, Config, Decision, Error, JOB_FILE,
-    LeastGain, ListLayer, MappingsStart, PickError, RegistryOutcome, Stage, Status, TakeUp,
-    UploadOutcome, discard,
+    LeastGain, ListLayer, MappingsStart, PickError, RegisterOutcome, RegistryOutcome, Stage,
+    Status, TakeUp, UploadOutcome, discard,
 };
 
 /// Three layers with 60 mappings each and no point: the pick takes 1 and 2.
@@ -61,14 +61,31 @@ fn low_gain() -> Outcome {
 }
 
 #[tokio::test]
+async fn mappings_that_sum_to_the_most_a_u64_holds_are_merged() {
+    let mut v = Volume::new(six());
+    v.config.pick.start_above = 6;
+    v.config.pick.mappings = Some(MappingsStart {
+        start_above: 1,
+        least_gain_per_cent: 30,
+    });
+    v.restart().unwrap();
+    // The run holds all the mappings of the list.
+    v.list[1].mappings = u64::MAX - 1;
+    v.list[2].mappings = 1;
+    let act = v.decide().expect("a build");
+    let ActKind::Build(request) = act.kind() else {
+        panic!("not a build");
+    };
+    assert_eq!(request.least_gain.unwrap().run_mappings, u64::MAX);
+}
+
+#[tokio::test]
 async fn the_mappings_and_the_digest_reach_the_build_request() {
     let mut list = six();
     for (mappings, layer) in (100..).zip(&mut list) {
         layer.mappings = mappings;
     }
-    list[2].digest = Some(digest_of(id(3)));
     list[3].file = None;
-    list[3].digest = Some(digest_of(id(4)));
     let mut v = Volume::new(list);
     let run = request(&v.decide().unwrap()).run;
     let got: Vec<(u64, Option<String>)> = run
@@ -78,10 +95,10 @@ async fn the_mappings_and_the_digest_reach_the_build_request() {
     assert_eq!(
         got,
         [
-            (101, None),
+            (101, Some(digest_of(id(2)))),
             (102, Some(digest_of(id(3)))),
             (103, Some(digest_of(id(4)))),
-            (104, None),
+            (104, Some(digest_of(id(5)))),
         ]
     );
 }
@@ -166,12 +183,13 @@ fn mappings_past_u64_are_refused_at_a_build_request_too() {
     assert_eq!(fs::read(v.directory.path().join(JOB_FILE)).unwrap(), before);
 }
 
-/// Takes the file of these layers away. Each keeps a key and has no digest.
+/// Takes the file and the digest of these layers away. Each keeps a key.
 fn unprove(list: &mut [ListLayer], ids: &[u128]) {
     for layer in list {
         if ids.iter().any(|&n| layer.id == id(n)) {
             layer.file = None;
             layer.key = Some("key".to_owned());
+            layer.digest = None;
         }
     }
 }
@@ -202,6 +220,21 @@ fn an_unproven_layer_is_left_out_of_the_run() {
     assert_eq!(run.iter().map(|l| l.id).collect::<Vec<_>>(), [id(4), id(5)]);
 }
 
+#[tokio::test]
+async fn a_node_file_with_no_digest_is_never_merged() {
+    let mut v = Volume::new(six());
+    v.list[2].digest = None;
+    let run = request(&v.decide().unwrap()).run;
+    assert_eq!(run.iter().map(|l| l.id).collect::<Vec<_>>(), [id(4), id(5)]);
+
+    // A planned job whose run lost a digest is dropped, the file or not.
+    let mut v = Volume::new(six());
+    drop(v.decide().unwrap());
+    v.list[3].digest = None;
+    assert!(matches!(v.decision(), Decision::Dropped));
+    assert!(v.files().is_empty());
+}
+
 #[test]
 fn a_list_with_nothing_to_merge_is_no_run() {
     // Too short to start, and a run that no proof would give.
@@ -210,6 +243,17 @@ fn a_list_with_nothing_to_merge_is_no_run() {
         unprove(&mut v.list, &[1, 2]);
         assert!(matches!(v.decision(), Decision::NoRun));
     }
+}
+
+#[tokio::test]
+async fn a_planned_job_whose_run_gained_a_point_is_dropped() {
+    let mut v = Volume::new(six());
+    drop(v.decide().unwrap());
+    // A checkpoint taken while the job waited names a layer of the run.
+    v.list[3].holds_point = true;
+    assert!(matches!(v.decision(), Decision::Dropped));
+    assert!(v.files().is_empty());
+    assert!(v.world.seen().calls.is_empty());
 }
 
 #[tokio::test]
@@ -459,7 +503,7 @@ async fn the_result_of_an_act_in_flight_is_thrown_away_after_a_move() {
             digest: digest_of(merged),
         })
     };
-    let refused = RegistryOutcome::Refused {
+    let refused = RegisterOutcome::Refused {
         reason: "a point".to_owned(),
     };
     let differs = UploadOutcome::Differs {
@@ -474,7 +518,12 @@ async fn the_result_of_an_act_in_flight_is_thrown_away_after_a_move() {
         // The last try.
         (InFlight::Build, failed()),
         (InFlight::DroppedBuild, built(id(1_000_001))),
-        (InFlight::Register, Outcome::Register(RegistryOutcome::Done)),
+        (
+            InFlight::Register,
+            Outcome::Register(RegisterOutcome::Done {
+                list_version: Some(1),
+            }),
+        ),
         (InFlight::Register, Outcome::Register(refused)),
         (InFlight::Upload, Outcome::Upload(stored)),
         (InFlight::Upload, Outcome::Upload(differs)),

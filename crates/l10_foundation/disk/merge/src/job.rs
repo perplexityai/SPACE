@@ -16,7 +16,7 @@ pub const JOB_FILE: &str = "merge-job.json";
 pub(crate) const JOB_TEMPORARY_FILE: &str = "merge-job.json.tmp";
 /// The version of the job file's format. Every change of the format raises it,
 /// so that another build says that it does not know the version.
-const VERSION: u64 = 2;
+pub(crate) const VERSION: u64 = 3;
 
 /// The name of a merged layer's file in the volume's directory.
 pub fn merged_file_name(merged: Uuid) -> String {
@@ -72,6 +72,10 @@ pub(crate) struct Job {
     pub(crate) register_asked: bool,
     /// Tries of the step the job is at, written before each act starts.
     pub(crate) tries: u32,
+    /// The list version of the register's answer. A job past its register has
+    /// one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) list_version: Option<u64>,
     /// Set once the layer was offered to a seal, and never unset. A seal can
     /// have taken it, so the merged file is not removed with the job.
     pub(crate) offered: bool,
@@ -87,6 +91,7 @@ impl Job {
             state: State::Planned,
             register_asked: false,
             tries: 0,
+            list_version: None,
             offered: false,
         }
     }
@@ -160,6 +165,15 @@ pub(crate) fn read(directory: &Path) -> Result<Option<Job>, Error> {
     {
         return Err(Error::BrokenJob {
             reason: "the digest has another form".to_owned(),
+        });
+    }
+    if matches!(
+        job.state,
+        State::Registered { .. } | State::Stored { .. } | State::Offered { .. }
+    ) && job.list_version.is_none()
+    {
+        return Err(Error::BrokenJob {
+            reason: "no list version after the register".to_owned(),
         });
     }
     Ok(Some(job))

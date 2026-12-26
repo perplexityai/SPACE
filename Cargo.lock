@@ -6868,6 +6868,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "pplx-space-disk-mergejob"
+version = "0.8.3"
+dependencies = [
+ "pplx-space-disk-merge",
+ "pplx-space-metrics-emit",
+ "tempfile",
+ "thiserror 2.0.20",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "pplx-space-disk-record"
 version = "0.8.3"
 dependencies = [

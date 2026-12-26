@@ -11,8 +11,8 @@ use uuid::Uuid;
 
 use crate::{
     Act, BuildOutcome, BuildRequest, ClearRequest, Committed, Config, Decision, Error, Helper,
-    HelperGate, JOB_FILE, LayerIds, ListLayer, Registry, RegistryOutcome, RegistryRequest,
-    Settings, Stage, TakeUp, UploadOutcome, UploadRequest, Uploader, VolumeMerge,
+    HelperGate, JOB_FILE, LayerIds, ListLayer, RegisterOutcome, Registry, RegistryOutcome,
+    RegistryRequest, Settings, Stage, TakeUp, UploadOutcome, UploadRequest, Uploader, VolumeMerge,
 };
 
 pub(super) const FENCE: u64 = 7;
@@ -20,6 +20,12 @@ pub(super) const FENCE: u64 = 7;
 /// What the stand-in helper gives as the digest of a merged layer.
 pub(super) fn digest_of(merged: Uuid) -> String {
     format!("{:064x}", merged.as_u128())
+}
+
+/// The list version that the stand-in control plane answers for a merged
+/// layer. A repeat of the register gets the same.
+pub(super) fn version_of(merged: Uuid) -> u64 {
+    u64::try_from(merged.as_u128()).unwrap() * 3
 }
 
 pub(super) fn id(n: u128) -> Uuid {
@@ -32,7 +38,7 @@ pub(super) fn layer(n: u128, size: u64, holds_point: bool) -> ListLayer {
         size,
         holds_point,
         mappings: 0,
-        digest: None,
+        digest: Some(digest_of(id(n))),
         file: Some(format!("{n}.layer")),
         key: n.is_multiple_of(2).then(|| format!("key-{n}")),
     }
@@ -67,6 +73,8 @@ pub(super) enum Fault {
     Mismatch,
     /// The upload finds that the file differs from its size or digest.
     Differs,
+    /// The register takes effect, and its answer has no list version.
+    NoVersion,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -133,7 +141,10 @@ impl World {
         let mut seen = self.seen();
         seen.calls.push(call);
         let fault = seen.faults.pop_front().flatten();
-        if matches!(fault, None | Some(Fault::Lose | Fault::Mismatch)) {
+        if matches!(
+            fault,
+            None | Some(Fault::Lose | Fault::Mismatch | Fault::NoVersion)
+        ) {
             effect(&mut seen);
             if seen.twice {
                 effect(&mut seen);
@@ -167,7 +178,7 @@ impl Helper for World {
 }
 
 impl Registry for World {
-    async fn register(&self, request: RegistryRequest<'_>) -> RegistryOutcome {
+    async fn register(&self, request: RegistryRequest<'_>) -> RegisterOutcome {
         let merged = request.merged;
         let call = Call::Register {
             volume: request.volume,
@@ -185,11 +196,14 @@ impl Registry for World {
         let refused = seen.refused_last;
         drop(seen);
         match fault {
-            _ if refused => RegistryOutcome::Refused {
+            _ if refused => RegisterOutcome::Refused {
                 reason: "a point".to_owned(),
             },
-            None | Some(Fault::Mismatch) => RegistryOutcome::Done,
-            Some(_) => RegistryOutcome::Unreachable {
+            None | Some(Fault::Mismatch) => RegisterOutcome::Done {
+                list_version: Some(version_of(merged)),
+            },
+            Some(Fault::NoVersion) => RegisterOutcome::Done { list_version: None },
+            Some(_) => RegisterOutcome::Unreachable {
                 reason: "no answer".to_owned(),
             },
         }

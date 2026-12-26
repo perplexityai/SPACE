@@ -7,7 +7,7 @@ use crate::act::Outcome;
 use crate::job::WRITES_LEFT;
 use crate::{
     ActKind, Committed, Decision, Discarded, Done, Error, HelperGate, JOB_FILE, Offer,
-    RegistryOutcome, Stage, Status, TakeUp, UploadOutcome, discard, merged_file_name,
+    RegisterOutcome, Stage, Status, TakeUp, UploadOutcome, discard, merged_file_name,
 };
 
 #[tokio::test]
@@ -400,7 +400,9 @@ async fn a_result_that_does_not_fit_the_stage_is_thrown_away() {
     let mut v = Volume::new(six());
     let act = v.decide().unwrap();
     let mut done = v.run(act).await;
-    done.outcome = Outcome::Register(RegistryOutcome::Done);
+    done.outcome = Outcome::Register(RegisterOutcome::Done {
+        list_version: Some(1),
+    });
     let before = v.job_file();
     assert_eq!(
         v.merge().commit(done).unwrap(),
@@ -544,6 +546,23 @@ async fn a_stop_during_an_act_costs_one_try_and_a_full_gate_none() {
         matches!(committed, Some(Committed::Retry { tries: 2, .. })),
         "{committed:?}"
     );
+}
+
+#[tokio::test]
+async fn the_clear_of_a_given_up_job_counts_its_tries_from_zero() {
+    let mut v = Volume::new(six());
+    v.to(Stage::Registered).await;
+    for _ in 0..2 {
+        v.world.fail_next(Fault::Fail);
+        assert!(matches!(v.step().await, Some(Committed::Retry { .. })));
+    }
+    v.world.fail_next(Fault::Fail);
+    assert!(matches!(v.step().await, Some(Committed::Dropped { .. })));
+    v.world.fail_next(Fault::Fail);
+    assert!(matches!(
+        v.step().await,
+        Some(Committed::Retry { tries: 1, .. })
+    ));
 }
 
 /// A stored job whose layer the caller has as an offer.

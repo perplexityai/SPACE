@@ -11,8 +11,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use uuid::Uuid;
 
 use crate::ports::{
-    BuildOutcome, BuildRequest, ClearRequest, Helper, Registry, RegistryOutcome, RegistryRequest,
-    UploadOutcome, UploadRequest, Uploader,
+    BuildOutcome, BuildRequest, ClearRequest, Helper, RegisterOutcome, Registry, RegistryOutcome,
+    RegistryRequest, UploadOutcome, UploadRequest, Uploader,
 };
 
 /// Bounds how many helpers run at a time. Make one and hand it to the merge
@@ -206,7 +206,7 @@ impl Act {
 #[derive(Debug)]
 pub(crate) enum Outcome {
     Build(BuildOutcome),
-    Register(RegistryOutcome),
+    Register(RegisterOutcome),
     Upload(UploadOutcome),
     Clear(RegistryOutcome),
 }

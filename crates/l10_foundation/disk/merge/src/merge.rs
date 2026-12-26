@@ -20,8 +20,8 @@ use crate::job::{
 };
 use crate::pick::{Layer, PickError, Settings, pick_run};
 use crate::ports::{
-    BuildOutcome, BuildRequest, LayerIds, LeastGain, RegistryOutcome, SourceLayer, UploadOutcome,
-    UploadRequest,
+    BuildOutcome, BuildRequest, LayerIds, LeastGain, RegisterOutcome, RegistryOutcome, SourceLayer,
+    UploadOutcome, UploadRequest,
 };
 
 /// One layer of the caller's list, which is oldest first. The last one is the
@@ -36,7 +36,8 @@ pub struct ListLayer {
     /// Mappings in the layer's index, as the caller read them.
     pub mappings: u64,
     /// SHA-256 of the whole layer file as the store's row has it, 64
-    /// lower-case hex characters, if the row has one.
+    /// lower-case hex characters. `None` when it is not known, never an empty
+    /// string; such a layer is never merged, even with a file on the node.
     pub digest: Option<String>,
     /// Plain name of the file in the volume's directory, if there is one.
     pub file: Option<String>,
@@ -51,7 +52,7 @@ impl From<&ListLayer> for Layer {
             size: layer.size,
             holds_point: layer.holds_point,
             mappings: layer.mappings,
-            unproven: layer.file.is_none() && layer.digest.is_none(),
+            unproven: layer.digest.is_none(),
         }
     }
 }
@@ -88,6 +89,9 @@ pub struct Offer {
     /// the helper gave it. This crate checks its form, not its value.
     pub digest: String,
     pub key: String,
+    /// The new version of the volume's list of layers, from the answer to the
+    /// register. The caller's record needs it to adopt the layer.
+    pub list_version: u64,
 }
 
 /// What a caller that waits for a merged layer needs to know.
@@ -116,8 +120,7 @@ pub enum Decision {
     /// There is no job, and the list has no run to merge.
     NoRun,
     /// There is no job and no run to merge, and the run that the pick would
-    /// take holds these layers, which have no file on the node and no digest
-    /// in the store.
+    /// take holds these layers, whose digest is not known.
     Unproven { layers: Vec<Uuid> },
     /// The run of this list gained too little, so it is not planned again.
     HeldBack,
@@ -163,6 +166,12 @@ pub enum Committed {
     /// was offered: then the file stays. A merged file of an older object's job
     /// is not removed by it.
     Discarded,
+    /// A register answered another list version than the job holds. The
+    /// answer is refused: the saved number stays, and so does the job. The try
+    /// counts, so a register that goes on like this drops the job. With no
+    /// number saved there is nothing to compare: that a repeat gets the same
+    /// number is the control plane's contract.
+    OtherListVersion { saved: u64, answered: u64 },
     /// The clear of a dropped job is over. `refused` holds the reason if the
     /// control plane said no.
     Cleared { refused: Option<String> },
@@ -248,7 +257,7 @@ pub enum Error {
 /// job up to end it.
 ///
 /// A job file that cannot be read is removed, and no merged file is. For a
-/// file of version 1 the job file is the only file removed.
+/// file of an older version the job file is the only file removed.
 ///
 /// With `moved`, which says that the caller's record marks the volume as moved,
 /// it is refused with [`Error::DropAfterMove`] and no file changes.
@@ -267,7 +276,7 @@ pub fn discard(directory: &Path, moved: bool) -> Result<Discarded, Error> {
             job::write(directory, &found)?;
             Ok(Discarded::Dropping)
         }
-        Err(Error::UnknownVersion { version: 1 }) => {
+        Err(Error::UnknownVersion { version }) if version < job::VERSION => {
             job::remove_job_file_only(directory)?;
             Ok(Discarded::Removed)
         }
@@ -337,7 +346,7 @@ fn can_merge(list: &[ListLayer], run: &[Uuid]) -> bool {
         list.iter()
             .skip(first)
             .take(run.len())
-            .all(|layer| !Layer::from(layer).unproven)
+            .all(|layer| !layer.holds_point && !Layer::from(layer).unproven)
     })
 }
 
@@ -446,8 +455,9 @@ impl VolumeMerge {
                     return Err(Error::OfferLost { merged });
                 }
                 job.state = State::Stored { built, key };
+                let stage = job.stage();
                 self.store(job)?;
-                Ok(TakeUp::Goes(Stage::Stored))
+                Ok(TakeUp::Goes(stage))
             }
             State::Dropping => {
                 self.settle()?;
@@ -565,7 +575,7 @@ impl VolumeMerge {
                 return Err(Error::MergedNotOffered { merged: job.merged });
             }
             // A planned job has no merged file yet, so its sources must still
-            // be proven.
+            // be proven and no checkpoint may have come to name one.
             let gone = if job.state == State::Planned {
                 check_sources(list)?;
                 !can_merge(list, &job.run)
@@ -681,12 +691,20 @@ impl VolumeMerge {
             return self.commit_clear(job, answer);
         }
         if job.state == State::Dropping {
-            if matches!(outcome, Outcome::Register(RegistryOutcome::Refused { .. })) {
+            if matches!(outcome, Outcome::Register(RegisterOutcome::Refused { .. })) {
                 job.register_asked = false;
                 self.store(job)?;
             }
             self.settle()?;
             return Ok(Committed::Discarded);
+        }
+        if let Outcome::Register(RegisterOutcome::Done {
+            list_version: Some(answered),
+        }) = outcome
+            && let Some(saved) = job.list_version
+            && saved != answered
+        {
+            return Ok(Committed::OtherListVersion { saved, answered });
         }
         let next = match (job.state.clone(), outcome) {
             (State::Planned, Outcome::Build(BuildOutcome::Built { size, digest }))
@@ -716,14 +734,19 @@ impl VolumeMerge {
                 return Ok(Committed::HeldBack { mappings });
             }
             (State::Planned, Outcome::Build(BuildOutcome::Failed { reason }))
-            | (State::Built { .. }, Outcome::Register(RegistryOutcome::Unreachable { reason }))
+            | (State::Built { .. }, Outcome::Register(RegisterOutcome::Unreachable { reason }))
             | (State::Registered { .. }, Outcome::Upload(UploadOutcome::Unreachable { reason })) => {
                 return self.failed_try(job, reason);
             }
-            (State::Built { built }, Outcome::Register(RegistryOutcome::Done)) => {
+            (State::Built { built }, Outcome::Register(RegisterOutcome::Done { list_version })) => {
+                let Some(version) = list_version else {
+                    let reason = "the answer has no list version".to_owned();
+                    return self.failed_try(job, reason);
+                };
+                job.list_version = Some(version);
                 State::Registered { built }
             }
-            (State::Built { .. }, Outcome::Register(RegistryOutcome::Refused { reason })) => {
+            (State::Built { .. }, Outcome::Register(RegisterOutcome::Refused { reason })) => {
                 // There is no row, so the job goes with no clear.
                 job.register_asked = false;
                 self.give_up(job)?;
@@ -764,6 +787,10 @@ impl VolumeMerge {
         else {
             return Ok(None);
         };
+        // A stored job without one is not read from its file.
+        let Some(list_version) = job.list_version else {
+            return Ok(None);
+        };
         let offer = Offer {
             run: job.run.clone(),
             merged: job.merged,
@@ -771,6 +798,7 @@ impl VolumeMerge {
             file: merged_file_name(job.merged),
             digest: built.digest.clone(),
             key: key.clone(),
+            list_version,
         };
         // Written before the caller hears of it: after a stop, only the list
         // can say whether the adopt happened.
