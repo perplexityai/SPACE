@@ -601,7 +601,9 @@ made again.
 
 A sandbox keeps the slots it had. Its cold boot takes the larger of the setting
 and the count the sandbox recorded on the node at its last boot or restore, so
-a lower setting takes no slot away, and neither does 0.
+a lower setting takes no slot away, and neither does 0. A disk artifact
+restored as a new sandbox, a disk-only fork, is not the same sandbox: its cold
+boot takes the setting of the node it starts on, not its parent's count.
 
 Slot `i` is the drive `slot_<i>`, a sparse 1 MiB file `slot_<i>.img` in the root
 of the VM's Firecracker jail
@@ -632,23 +634,30 @@ an older reader takes the file and drops the count. This is why the rule above
 is for the whole cluster.
 
 A checkpoint of a VM with slots is complete only when its `runtime.json` holds
-the count. Where the node's setting is 0 and no slot is recorded for the
-sandbox, a checkpoint, a suspend, a clone of a pool donor and a template's base
-snapshot ask nothing about slots: they read no record for the count and do not
-look in the VM's jail. Otherwise, when the sandbox's `metadata.json` is missing
-or cannot be read, they take the count the VM was launched with, which the
-sandbox manager writes to its database before a launch with slots, and before
-every launch while the setting is above 0. Where the setting is above 0 and that
-count is 0 or not recorded, they look for slot files in the VM's jail. Where the
-jail holds one, they are refused and no snapshot is saved. Where it holds none,
-they go on with a count of 0. Where there is no jail, or the look at it fails,
-they go on with 0 if the launch recorded 0, and are refused if no count is
-recorded. No count is recorded for a sandbox whose database row was rebuilt from
-what was found on the node, until a launch with slots or above setting 0. So
-at 0, such a sandbox that was restored with slots, with no readable record, is
-captured with a count of 0, without its drives. A checkpoint refused after a
+the count. For such a VM the file is written after the disk snapshot and before
+the memory capture; when that write fails, the checkpoint is refused there, the
+VM is resumed and node-manager is asked to delete the directory.
+
+Where the node's setting is 0 and the sandbox records a count of 0, a
+checkpoint, a suspend, a clone of a pool donor and a template's base snapshot
+ask nothing about slots: they read no record for the count and do not look in
+the VM's jail. Otherwise, when the sandbox's `metadata.json` is missing or
+cannot be read, they take the count the VM was launched with, which the sandbox
+manager writes to its database before a launch with slots, and before every
+launch while the setting is above 0. Where that count is 0 or not recorded, they
+look for slot files in the VM's jail. Where the jail holds one, they are refused
+and no snapshot is saved. Where it holds none, they go on with a count of 0.
+Where there is no jail, or the look at it fails, they go on with 0 if the launch
+recorded 0. With no count recorded they are then refused where the setting is
+above 0, and go on with 0 and a warning in the log where it is 0. No count is
+recorded for a sandbox whose database row was rebuilt from what was found on the
+node, until a launch with slots or above setting 0. A checkpoint refused after a
 failed look is counted as `sandbox.checkpoint.refused_jail_unread`. A Cloud
 Hypervisor or gVisor sandbox has no slot.
+
+A stored launch count that is out of range or not an integer reads as not
+recorded, and a capture over it is refused by name with the VM left as it is. A
+plain stop still works, and the next start writes the count of its VM over it.
 
 A `metadata.json` that is there and does not parse is not the same as a missing
 one. A donor clone and a base snapshot read it again after their capture for the
