@@ -1282,10 +1282,12 @@ async fn cloud_hypervisor_pre_capture_refusal_never_stops_the_runtime() {
 }
 
 /// Run the tail of a load against a fake Firecracker API. Slot files for
-/// `slots` slots; `refuse` names the drive whose PATCH is answered 400. A shell
+/// `slots` slots, the first a link to itself, which no look can follow, when
+/// `loops`; `refuse` names the drive whose PATCH is answered 400. A shell
 /// of our own stands in for the VM: its command line holds the sandbox id.
 async fn load_with_slots(
     slots: u8,
+    loops: bool,
     limited: bool,
     refuse: Option<&'static str>,
 ) -> (Result<(), String>, Vec<String>, Option<Option<i32>>) {
@@ -1304,6 +1306,11 @@ async fn load_with_slots(
         {
             std::fs::write(jail.path().join(slot), b"").unwrap();
         }
+    }
+    if loops {
+        let first = jail.path().join("slot_0.img");
+        std::fs::remove_file(&first).unwrap();
+        std::os::unix::fs::symlink("slot_0.img", first).unwrap();
     }
     let listener = tokio::net::UnixListener::bind(jail.path().join("firecracker.sock")).unwrap();
     let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
@@ -1401,7 +1408,7 @@ fn patched_drives(requests: &[String]) -> Vec<&str> {
 
 #[tokio::test]
 async fn a_load_without_slot_files_patches_rootfs_alone() {
-    let (result, requests, vm) = load_with_slots(0, true, None).await;
+    let (result, requests, vm) = load_with_slots(0, false, true, None).await;
     assert_eq!(result, Ok(()));
     assert_eq!(patched_drives(&requests), ["rootfs"]);
     assert_eq!(vm, None, "the VM of a good load lives");
@@ -1409,7 +1416,7 @@ async fn a_load_without_slot_files_patches_rootfs_alone() {
 
 #[tokio::test]
 async fn a_load_without_a_limiter_patches_nothing() {
-    let (result, requests, vm) = load_with_slots(2, false, None).await;
+    let (result, requests, vm) = load_with_slots(2, false, false, None).await;
     assert_eq!(result, Ok(()));
     assert_eq!(patched_drives(&requests), Vec::<&str>::new());
     assert_eq!(vm, None);
@@ -1417,10 +1424,23 @@ async fn a_load_without_a_limiter_patches_nothing() {
 
 #[tokio::test]
 async fn a_refused_slot_patch_fails_the_load_and_ends_the_vm() {
-    let (result, requests, vm) = load_with_slots(2, true, Some("slot_1")).await;
+    let (result, requests, vm) = load_with_slots(2, false, true, Some("slot_1")).await;
     let error = result.expect_err("a refused slot PATCH fails the load");
     assert!(error.contains("apply slot_1 rate limit"), "{error}");
     assert_eq!(patched_drives(&requests), ["rootfs", "slot_0", "slot_1"]);
+    assert!(
+        !requests.iter().any(|line| line.starts_with("PATCH /vm")),
+        "nothing resumes: {requests:?}"
+    );
+    assert_eq!(vm, Some(Some(9)), "the loaded VM is killed");
+}
+
+#[tokio::test]
+async fn a_failed_look_for_a_slot_file_ends_the_loaded_vm() {
+    let (result, requests, vm) = load_with_slots(2, true, true, None).await;
+    let error = result.expect_err("a failed look fails the load");
+    assert!(error.contains("look for slot_0.img"), "{error}");
+    assert_eq!(patched_drives(&requests), Vec::<&str>::new());
     assert!(
         !requests.iter().any(|line| line.starts_with("PATCH /vm")),
         "nothing resumes: {requests:?}"
