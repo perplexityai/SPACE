@@ -105,10 +105,19 @@ fn present(value: &str, field: &'static str) -> Result<(), VolumeRequestError> {
 // The one text form a UUID has on this wire, so that two spellings of one
 // volume or file system never compare unequal.
 fn lower_hyphenated_uuid(value: &str, field: &'static str) -> Result<(), VolumeRequestError> {
-    present(value, field)?;
+    uuid_shape(value, field)?;
     // The nil UUID names nothing.
+    if value == "00000000-0000-0000-0000-000000000000" {
+        return Err(VolumeRequestError::NotAUuid(field));
+    }
+    Ok(())
+}
+
+// The text form alone, which a caller older than `attachment_id` is held to:
+// the nil UUID was always taken from it.
+fn uuid_shape(value: &str, field: &'static str) -> Result<(), VolumeRequestError> {
+    present(value, field)?;
     let well_formed = value.len() == 36
-        && value != "00000000-0000-0000-0000-000000000000"
         && value.bytes().enumerate().all(|(index, byte)| match index {
             8 | 13 | 18 | 23 => byte == b'-',
             _ => matches!(byte, b'0'..=b'9' | b'a'..=b'f'),
@@ -232,8 +241,8 @@ impl AttachVolumeRequest {
         *self == old_fields
             && present(&self.operation_id, "operation_id").is_ok()
             && present(&self.sandbox_id, "sandbox_id").is_ok()
-            && lower_hyphenated_uuid(&self.volume_id, "volume_id").is_ok()
-            && lower_hyphenated_uuid(&self.filesystem_uuid, "filesystem_uuid").is_ok()
+            && uuid_shape(&self.volume_id, "volume_id").is_ok()
+            && uuid_shape(&self.filesystem_uuid, "filesystem_uuid").is_ok()
     }
 
     /// Checks what the worker would refuse as malformed: the IDs are present,
@@ -288,7 +297,7 @@ impl DetachVolumeRequest {
         *self == old_fields
             && present(&self.operation_id, "operation_id").is_ok()
             && present(&self.sandbox_id, "sandbox_id").is_ok()
-            && lower_hyphenated_uuid(&self.volume_id, "volume_id").is_ok()
+            && uuid_shape(&self.volume_id, "volume_id").is_ok()
             && present(&self.attach_operation_id, "attach_operation_id").is_ok()
     }
 

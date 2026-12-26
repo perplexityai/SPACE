@@ -136,6 +136,23 @@ async fn a_caller_older_than_attachment_id_is_still_answered_unsupported() {
     assert_eq!(reply.outcome(), Detach::LiveAttachUnsupported);
     assert_eq!(reply.cleanup, None);
 
+    // Such a caller was never refused for the nil UUID.
+    let nil = "00000000-0000-0000-0000-000000000000";
+    let nil_attaches: [fn(&mut AttachVolumeRequest, String); 2] =
+        [|r, id| r.volume_id = id, |r, id| r.filesystem_uuid = id];
+    for (row, change) in nil_attaches.into_iter().enumerate() {
+        let mut request = attach.clone();
+        change(&mut request, nil.into());
+        let reply = worker.attach_volume(Request::new(request)).await;
+        let reply = reply.unwrap().into_inner();
+        assert_eq!(reply.outcome(), Attach::LiveAttachUnsupported, "{row}");
+    }
+    let mut request = detach.clone();
+    request.volume_id = nil.into();
+    let reply = worker.detach_volume(Request::new(request)).await;
+    let reply = reply.unwrap().into_inner();
+    assert_eq!(reply.outcome(), Detach::LiveAttachUnsupported);
+
     // An old request with a bad field of its own, and one with a newer field
     // but not all of them, are malformed.
     let attaches: [fn(&mut AttachVolumeRequest); 6] = [
