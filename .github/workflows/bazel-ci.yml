@@ -3,6 +3,8 @@ name: Bazel CI
 on:
   workflow_call:
     secrets:
+      BB_RBE_KEY:
+        required: false
       BB_RW_KEY:
         required: false
   workflow_dispatch:
@@ -18,7 +20,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  BB_RO_KEY: ${{ vars.BB_RO_KEY }}
+  BB_RBE_KEY: ${{ secrets.BB_RBE_KEY }}
 
 jobs:
   bazel:
@@ -51,7 +53,15 @@ jobs:
           )
           bep_json="$(mktemp "${RUNNER_TEMP:-/tmp}/windows-bep.XXXXXX.json")"
           trap 'rm -f "${bep_json}"' EXIT
-          bazel test "${PROFILE_FLAGS[@]}" --config=ci --build_tests_only=false \
+          # privileged-rbe tests need root. BuildBuddy gives them a microVM;
+          # without a key (fork pull requests) they run in the next step.
+          CI_CONFIG=(--config=ci)
+          if [[ -z "${BB_RBE_KEY}" && -z "${BB_RW_KEY}" ]]; then
+            CI_CONFIG+=(--config=ci-no-rbe)
+            # The non-root companions expect a root-owned installation root.
+            sudo mkdir -p /space
+          fi
+          bazel test "${PROFILE_FLAGS[@]}" "${CI_CONFIG[@]}" --build_tests_only=false \
             --build_tag_filters=-kind-direct,-kind-smoke,-kind-firewall-rules,-guest-kernel \
             --profile=bazel-profiles/test.profile.gz \
             --experimental_remote_download_regex='^bazel-out/[^/]+/bin/bazel/windows-guest-tests/.*\.exe$' \
@@ -75,6 +85,16 @@ jobs:
           for exe in "${WINDOWS_GUEST_TESTS[@]}"; do
             cp "$exe" "windows-guest-tests/$(basename "$exe")"
           done
+      # Only the test binaries are elevated, through sudo; Bazel stays non-root.
+      - name: Run privileged tests on the runner without BuildBuddy
+        if: ${{ env.BB_RBE_KEY == '' && env.BB_RW_KEY == '' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          bazel test --config=ci --config=ci-no-rbe-privileged \
+            --output_groups=-clippy_checks,-rustfmt_checks \
+            --profile=bazel-profiles/privileged.profile.gz \
+            --test_output=errors //...
       - name: Run main-only tests
         if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
         shell: bash
