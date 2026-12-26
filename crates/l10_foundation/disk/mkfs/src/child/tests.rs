@@ -1,5 +1,5 @@
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     env, fs,
     os::unix::process::ExitStatusExt as _,
     path::{Path, PathBuf},
@@ -71,6 +71,20 @@ type AtTheLook = Box<dyn FnOnce(u32)>;
 
 thread_local! {
     static AT_THE_LOOK: RefCell<Option<AtTheLook>> = const { RefCell::new(None) };
+}
+
+thread_local! {
+    static AHEAD: Cell<Duration> = const { Cell::new(Duration::ZERO) };
+}
+
+/// How far this thread's deadline clock was moved on.
+pub(super) fn ahead() -> Duration {
+    AHEAD.get()
+}
+
+/// Moves this thread's deadline clock on to `at`, unless it is there already.
+pub(crate) fn move_clock_to(at: Instant) {
+    AHEAD.set(AHEAD.get() + at.saturating_duration_since(now()));
 }
 
 /// Runs what a test set for the next look of its own thread at a tool.
