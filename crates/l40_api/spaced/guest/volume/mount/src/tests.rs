@@ -5032,6 +5032,97 @@ fn a_new_claim_after_a_done_unmount_is_not_done_with_no_base() {
     assert_eq!(fake.mount_table(), left);
 }
 
+/// A guest that goes on from a snapshot of its memory keeps its notes, and the
+/// host names another run of the VM. An attachment id is of one attachment, so
+/// the notes hold in the new run: an attachment that ended stays ended, and
+/// the repeat of an unmount that was done, or that saw its base and then
+/// failed, is done also beside a mount that a disk off the bus left. A new
+/// attachment is taken.
+#[test]
+fn what_a_guest_noted_of_an_attachment_holds_in_a_new_run_of_its_vm() {
+    const NEW_RUN: &str = "88888888-0000-4000-8000-000000000002";
+    let mount = |number: u64| {
+        validate_mount_volume(MountVolumeRequest {
+            slot: 0,
+            filesystem_uuid: FIRST.to_owned(),
+            volume_id: VOLUME_ID.to_owned(),
+            vm_run_id: NEW_RUN.to_owned(),
+            attachment_id: attachment(number),
+            entries: vec![root_at(PATH)],
+            time_left: None,
+        })
+        .unwrap()
+    };
+    let unmount = validate_unmount_volume(UnmountVolumeRequest {
+        slot: 0,
+        volume_id: VOLUME_ID.to_owned(),
+        vm_run_id: NEW_RUN.to_owned(),
+        attachment_id: attachment(1),
+        time_left: None,
+    })
+    .unwrap();
+    let resumed = |fake: &Fake| {
+        fake.state().faults.clear();
+        fake.state().host_runs = Some(NEW_RUN.to_owned());
+        fake.changes()
+    };
+    let refusal = |mounted: Result<(), MountError>| mounted.map_err(|error| error.failure());
+
+    let (undone, fake) = guest();
+    fake.fault(Fault::Bind(PathBuf::from(PATH)));
+    undone.mount(&write_first()).unwrap_err();
+    let changes = resumed(&fake);
+    let mount_of_undone = refusal(undone.mount(&mount(1)));
+    assert_eq!(fake.changes(), changes);
+
+    let (done, fake) = guest();
+    assert_eq!(done.mount(&write_first()), Ok(()));
+    let left = lose_the_disk_of_slot_1(&done, &fake);
+    assert_eq!(told(&done, &unmount_request(0)), Ok(()));
+    let changes = resumed(&fake);
+    let repeat_of_done = told(&done, &unmount);
+    let mount_of_done = refusal(done.mount(&mount(1)));
+
+    let (failed, busy) = guest();
+    assert_eq!(failed.mount(&write_first()), Ok(()));
+    lose_the_disk_of_slot_1(&failed, &busy);
+    busy.fault(Fault::DeviceHeld);
+    let held = failed.unmount(&unmount_request(0)).unwrap_err();
+    assert_eq!(held.failure(), VolumeFailure::UnmountBusy);
+    resumed(&busy);
+    let repeat_of_failed = told(&failed, &unmount);
+
+    assert_eq!(
+        (
+            ("a mount after an undone one", mount_of_undone),
+            ("the repeat of a done unmount", repeat_of_done),
+            ("a mount after a done unmount", mount_of_done),
+            ("the repeat of a failed unmount", repeat_of_failed),
+        ),
+        (
+            (
+                "a mount after an undone one",
+                Err(VolumeFailure::AttachmentEnded)
+            ),
+            ("the repeat of a done unmount", Ok(())),
+            (
+                "a mount after a done unmount",
+                Err(VolumeFailure::SlotLeaving)
+            ),
+            ("the repeat of a failed unmount", Ok(())),
+        )
+    );
+    assert_eq!(fake.changes(), changes);
+    assert_eq!(fake.mount_table(), left);
+
+    undone
+        .host
+        .state()
+        .host_says
+        .insert(0, Ok(Some(holds(VOLUME_ID, 2))));
+    assert_eq!(undone.mount(&mount(2)), Ok(()), "a new attachment");
+}
+
 /// Only the guest agent starts again, so it keeps no note of the unmount it
 /// did. A lost mount does not say whose volume it shows, so the repeat is
 /// told that this is not known.

@@ -580,26 +580,44 @@ enum Target<Folder> {
     Held(Folder),
 }
 
+/// What the guest notes an attachment by. The run of the VM is not part of it:
+/// a guest that goes on from a snapshot of its memory keeps its notes under a
+/// new run, and an attachment id is never used for a second attachment.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct Attachment {
+    volume_id: String,
+    attachment_id: String,
+}
+
+impl Attachment {
+    fn of(claim: &VolumeClaim) -> Self {
+        Self {
+            volume_id: claim.volume_id().to_owned(),
+            attachment_id: claim.attachment_id().to_owned(),
+        }
+    }
+}
+
 /// The volume mounts of one guest. One mount or unmount changes the guest at
 /// a time, and one call of a slot asks the host at a time.
 pub struct Volumes<S> {
     system: S,
     slots: Locks,
     serial: Locks,
-    /// The claim of the last unmount of each slot that was answered "done".
+    /// The attachment of the last unmount of each slot that was answered "done".
     /// It is read and written under the lock of the slot. An unmount is done
     /// only for a slot that has a disk, so the notes are no more than the
     /// disks.
-    unmounted: Mutex<BTreeMap<u32, VolumeClaim>>,
-    /// The slot and the id of each attachment whose mount this guest had to
-    /// undo. An id is kept until the agent ends, one for each such mount.
-    ended: Mutex<BTreeSet<(u32, String)>>,
+    unmounted: Mutex<BTreeMap<u32, Attachment>>,
+    /// The slot and the attachment of each mount this guest had to undo. A note
+    /// is kept until the agent ends, one for each such mount.
+    ended: Mutex<BTreeSet<(u32, Attachment)>>,
     clock: Arc<dyn Clock>,
-    /// For each slot, the claim of an unmount that found the slot's device,
+    /// For each slot, the attachment of an unmount that found the slot's device,
     /// and no other, at the base, and that device. It is kept for the repeat
     /// of a call that failed later, when its base may be gone. A mount drops
     /// it before its first act on the mounts.
-    at_base: Mutex<BTreeMap<u32, (VolumeClaim, DeviceNumber)>>,
+    at_base: Mutex<BTreeMap<u32, (Attachment, DeviceNumber)>>,
 }
 
 impl<S: VolumeSystem> Volumes<S> {
@@ -775,14 +793,14 @@ impl<S: VolumeSystem> Volumes<S> {
                 "the volume is leaving the slot",
             )));
         }
-        let attachment = (slot, request.claim().attachment_id().to_owned());
-        if self.ended().contains(&attachment) {
+        let attachment = Attachment::of(request.claim());
+        if self.ended().contains(&(slot, attachment.clone())) {
             return Err(unknown(VolumeError::new(
                 VolumeFailure::AttachmentEnded,
                 "the guest undid a mount of this attachment; a mount needs a new attachment id",
             )));
         }
-        if self.unmounted().get(&slot) == Some(request.claim()) {
+        if self.unmounted().get(&slot) == Some(&attachment) {
             return Err(unknown(VolumeError::new(
                 VolumeFailure::SlotLeaving,
                 UNMOUNTED_ALREADY,
@@ -904,7 +922,7 @@ impl<S: VolumeSystem> Volumes<S> {
             return Ok(());
         };
         // Before the undo, so that no end of it lets the attachment back in.
-        self.ended().insert(attachment);
+        self.ended().insert((slot, attachment));
         let undone = self.release(&disk, slot, None, &mut false);
         if let Err(left) = &undone {
             tracing::warn!(
@@ -1295,7 +1313,7 @@ impl<S: VolumeSystem> Volumes<S> {
     /// of the slot's device as above, then notes nothing and answers
     /// [`VolumeFailure::UnmountUnknown`]. Nothing in this crate takes the
     /// other mount off. The repeat of a call that
-    /// ended "all off" still succeeds: the guest noted its claim. So does
+    /// ended "all off" still succeeds: the guest noted its attachment. So does
     /// the repeat of a call that found the slot's device alone at the base
     /// and then failed, while the bus gives the slot that device: the guest
     /// keeps both until a mount of the slot changes the guest, or restarts.
@@ -1339,8 +1357,9 @@ impl<S: VolumeSystem> Volumes<S> {
             .hold_within(GUEST, limit)
             .ok_or_else(out_of_time)?;
         let (disk, of_slots, on_bus) = self.disk(slot, VolumeFailure::UnmountFailed)?;
-        let done_before = self.unmounted().get(&slot) == Some(request.claim());
-        let of_this_call = (request.claim().clone(), disk.number);
+        let attachment = Attachment::of(request.claim());
+        let done_before = self.unmounted().get(&slot) == Some(&attachment);
+        let of_this_call = (attachment.clone(), disk.number);
         let seen_before = self.at_base().get(&slot) == Some(&of_this_call);
         let mut alone_at_base = false;
         let released = self.release(&disk, slot, Some(&of_slots), &mut alone_at_base);
@@ -1351,7 +1370,7 @@ impl<S: VolumeSystem> Volumes<S> {
         if !alone_at_base && !seen_before && !done_before {
             self.refuse_beside_a_left_mount(disk.number, &on_bus, slot)?;
         }
-        self.unmounted().insert(slot, request.claim().clone());
+        self.unmounted().insert(slot, attachment);
         Ok(())
     }
 
@@ -1374,19 +1393,19 @@ impl<S: VolumeSystem> Volumes<S> {
         Ok(())
     }
 
-    fn unmounted(&self) -> MutexGuard<'_, BTreeMap<u32, VolumeClaim>> {
+    fn unmounted(&self) -> MutexGuard<'_, BTreeMap<u32, Attachment>> {
         // A panic of another call cannot leave a note half written.
         self.unmounted
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn ended(&self) -> MutexGuard<'_, BTreeSet<(u32, String)>> {
+    fn ended(&self) -> MutexGuard<'_, BTreeSet<(u32, Attachment)>> {
         // A panic of another call cannot leave a note half written.
         self.ended.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn at_base(&self) -> MutexGuard<'_, BTreeMap<u32, (VolumeClaim, DeviceNumber)>> {
+    fn at_base(&self) -> MutexGuard<'_, BTreeMap<u32, (Attachment, DeviceNumber)>> {
         // A panic of another call cannot leave a note half written.
         self.at_base.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -1475,7 +1494,7 @@ impl<S: VolumeSystem> Volumes<S> {
 /// The refusal of a call whose device is the disk of another slot's volume.
 const OF_ANOTHER_SLOT: &str = "the device of the slot is mounted for another slot";
 
-/// The refusal of a mount that names the claim of the last unmount of its
+/// The refusal of a mount that names the attachment of the last unmount of its
 /// slot that was answered "done".
 const UNMOUNTED_ALREADY: &str =
     "the guest unmounted the volume of this attachment; a mount needs a new attachment id";
