@@ -176,7 +176,9 @@ async fn verify_layer_order(
 
         if i + 1 < layers.len() {
             let size = layer.size().await?;
-            let ht = verify_ht(layer, false, size).await?;
+            // The trailer, not the header: a seal can write another parent into the
+            // trailer only.
+            let ht = verify_ht(layer, true, size).await?;
             parent_uuid = parse_uuid_field(&ht.parent_uuid).filter(|u| !u.is_nil());
             ensure!(
                 parent_uuid.is_some(),
