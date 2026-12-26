@@ -23,6 +23,10 @@ const BRIDGE_GUEST_NETWORKING_OPEN_RESPONSE_SLACK: std::time::Duration =
     std::time::Duration::from_secs(2);
 const BRIDGE_GUEST_NETWORKING_OPEN_MAX_TIMEOUT: std::time::Duration =
     std::time::Duration::from_secs(30);
+const BRIDGE_GUEST_VOLUME_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+// A mount may replay the journal of the file system, and an unmount writes
+// out what the guest still holds for the disk.
+const BRIDGE_GUEST_VOLUME_CHANGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 // Host RPCs include long-lived file and process streams. These are physical
 // transport caps, not request caps: capacity is charged before accept and held
 // until the HTTP/2 connection closes. Keep the guest-facing partition small so
@@ -93,6 +97,8 @@ pub(super) fn host_request_limiter() -> pplx_space_grpc_rate_limiter::GrpcRateLi
             "Networking",
             &["OpenLoopbackBridge", "CloseLoopbackBridge"][..],
         ),
+        // A sandbox whose streams fill their bucket must still give up its disk.
+        ("Volumes", &["CheckMount", "Mount", "Unmount"][..]),
     ] {
         for method in methods {
             config = config.with_method_bucket(
@@ -159,6 +165,8 @@ pub(crate) enum BridgeGuestOperationBudget {
     NetworkingOpen {
         wait_timeout: Option<std::time::Duration>,
     },
+    VolumeCheck,
+    VolumeChange,
 }
 
 impl BridgeGuestOperationBudget {
@@ -179,6 +187,8 @@ impl BridgeGuestOperationBudget {
                 .saturating_add(BRIDGE_GUEST_NETWORKING_OPEN_RESPONSE_SLACK)
                 .min(BRIDGE_GUEST_NETWORKING_OPEN_MAX_TIMEOUT),
             Self::NetworkingOpen { wait_timeout: None } => BRIDGE_GUEST_NETWORKING_CONTROL_TIMEOUT,
+            Self::VolumeCheck => BRIDGE_GUEST_VOLUME_CHECK_TIMEOUT,
+            Self::VolumeChange => BRIDGE_GUEST_VOLUME_CHANGE_TIMEOUT,
         }
     }
 }
@@ -364,6 +374,25 @@ macro_rules! define_bridge_call {
         define_bridge_call!($fn, $pool, $get_lease, $client, $label, true);
     };
     ($fn:ident, $pool:ident, $get_lease:ident, $client:ty, $label:literal, $replay:literal) => {
+        define_bridge_call!(
+            $fn,
+            $pool,
+            $get_lease,
+            $client,
+            $label,
+            $replay,
+            names_no_answer
+        );
+    };
+    (
+        $fn:ident,
+        $pool:ident,
+        $get_lease:ident,
+        $client:ty,
+        $label:literal,
+        $replay:literal,
+        $answer:path
+    ) => {
         pub(super) async fn $fn<T, F, Fut>(
             &self,
             command: &'static str,
@@ -417,8 +446,9 @@ macro_rules! define_bridge_call {
             .and_then(std::convert::identity);
             if !$replay
                 && result.as_ref().is_err_and(|status| {
-                    pplx_space_spaced_client::status_is_retryable(status)
-                        || status.code() == tonic::Code::Cancelled
+                    !$answer(status)
+                        && (pplx_space_spaced_client::status_is_retryable(status)
+                            || status.code() == tonic::Code::Cancelled)
                 })
             {
                 failed_generation.invalidate(&self.inner.$pool).await;
@@ -434,6 +464,19 @@ macro_rules! define_bridge_call {
             result.map_err(|status| host_relay_status(status, command, $label))
         }
     };
+}
+
+/// For a relay whose guest puts no failure of its own into a status: a code
+/// that a lost connection gives is read as a lost connection.
+fn names_no_answer(_status: &Status) -> bool {
+    false
+}
+
+/// A status with a volume reason is the guest's answer to the call, also when
+/// its code is one that a lost connection gives. The host keeps its
+/// connection to that guest and what it knows of it.
+fn names_a_volume_answer(status: &Status) -> bool {
+    pplx_space_spaced_guest_protocol::VolumeFailure::from_status(status).is_some()
 }
 
 /// Ends a relay's own guest connection with the relay, even if the guest does
@@ -920,6 +963,7 @@ impl SpacedHostService {
                 bridge_guest_filesystem_client: LazyClient::new(),
                 bridge_guest_process_client: LazyClient::new(),
                 bridge_guest_networking_client: LazyClient::new(),
+                bridge_guest_volumes_client: LazyClient::new(),
                 host_control_client: LazyClient::new(),
                 bridge_retry_policy: DEFAULT_COMMAND_RETRY_POLICY,
                 process_admission: crate::payload_admission(
@@ -930,6 +974,7 @@ impl SpacedHostService {
                 ),
                 guest_readiness: GuestReadinessCoordinator::new(),
                 guest_signal_rate: std::sync::Mutex::new(GuestSignalRateState::default()),
+                slot_questions: Default::default(),
                 #[cfg(any(test, feature = "test-support"))]
                 host_peer_authorization: config.host_peer_authorization,
                 host_peer_authorizer: UdsPeerAuthorizer::new(
@@ -1108,6 +1153,7 @@ impl SpacedHostService {
                     .add_service(self.filesystem_grpc_service())
                     .add_service(self.process_grpc_service())
                     .add_service(NetworkingServer::new(self.clone()))
+                    .add_service(VolumesServer::new(self.clone()))
                     .serve_with_incoming_shutdown(incoming, async move {
                         self.inner.shutdown.cancelled().await
                     })
@@ -1143,6 +1189,11 @@ impl SpacedHostService {
                     .layer(pplx_space_grpc_server::grpc_trace_layer())
                     .add_service(
                         BridgeHostMetaServer::new(self.clone())
+                            .max_decoding_message_size(GUEST_BRIDGE_MAX_MESSAGE_SIZE)
+                            .max_encoding_message_size(GUEST_BRIDGE_MAX_MESSAGE_SIZE),
+                    )
+                    .add_service(
+                        BridgeHostVolumeSlotsServer::new(self.clone())
                             .max_decoding_message_size(GUEST_BRIDGE_MAX_MESSAGE_SIZE)
                             .max_encoding_message_size(GUEST_BRIDGE_MAX_MESSAGE_SIZE),
                     )
@@ -1243,6 +1294,23 @@ impl SpacedHostService {
         Ok((
             OperationClient::new(
                 BridgeGuestNetworkingClient::new(channel.clone()),
+                channel,
+                self.inner.guest_agent,
+            ),
+            connection,
+        ))
+    }
+
+    pub(super) async fn connect_bridge_guest_volumes(
+        &self,
+    ) -> Result<
+        WithPinnedConnection<OperationClient<BridgeGuestVolumesClient<tonic::transport::Channel>>>,
+        ConnectBridgeGuestError,
+    > {
+        let (channel, connection) = self.connect_bridge_guest_channel().await?;
+        Ok((
+            OperationClient::new(
+                BridgeGuestVolumesClient::new(channel.clone()),
                 channel,
                 self.inner.guest_agent,
             ),
@@ -1606,11 +1674,22 @@ impl SpacedHostService {
         false
     );
 
+    define_bridge_call!(
+        call_bridge_guest_volumes_once,
+        bridge_guest_volumes_client,
+        bridge_guest_volumes_client,
+        BridgeGuestVolumesClient<tonic::transport::Channel>,
+        "bridge_guest_volumes",
+        false,
+        names_a_volume_answer
+    );
+
     pub(super) async fn clear_all_bridge_guest_clients(&self) {
         self.inner.bridge_guest_meta_client.clear().await;
         self.inner.bridge_guest_filesystem_client.clear().await;
         self.inner.bridge_guest_process_client.clear().await;
         self.inner.bridge_guest_networking_client.clear().await;
+        self.inner.bridge_guest_volumes_client.clear().await;
     }
 
     pub(super) async fn bridge_guest_client(
@@ -1670,6 +1749,24 @@ impl SpacedHostService {
             .bridge_guest_networking_client
             .get_or_connect_pinned_with_generation(|| async {
                 self.connect_bridge_guest_networking()
+                    .await
+                    .map_err(|error| Status::unavailable(error.to_string()))
+            })
+            .await
+    }
+
+    pub(super) async fn bridge_guest_volumes_client(
+        &self,
+    ) -> Result<
+        pplx_space_spaced_client::LazyClientLease<
+            OperationClient<BridgeGuestVolumesClient<tonic::transport::Channel>>,
+        >,
+        Status,
+    > {
+        self.inner
+            .bridge_guest_volumes_client
+            .get_or_connect_pinned_with_generation(|| async {
+                self.connect_bridge_guest_volumes()
                     .await
                     .map_err(|error| Status::unavailable(error.to_string()))
             })

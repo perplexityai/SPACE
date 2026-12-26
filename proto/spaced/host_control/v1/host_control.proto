@@ -4,6 +4,7 @@ package space.spaced.host.control.v1;
 import "net/policy/v1/policy.proto";
 import "credential/manager/v1/network_credential.proto";
 import "spaced/activity/v1/activity.proto";
+import "spaced/volumes/v1/volumes.proto";
 import "google/protobuf/empty.proto";
 
 // Host-control API exposed by sbx-manager for sandbox-scoped host-side requests
@@ -18,6 +19,13 @@ service HostControl {
   // Startup/renewal only, not per-host leaf signing. Authenticates the
   // registered gateway and rechecks its assigned execution after issuance.
   rpc IssueGatewayIntermediateCertificate(IssueGatewayIntermediateCertificateRequest) returns (IssueGatewayIntermediateCertificateResponse);
+}
+
+// What sbx-manager holds in the disk slots of the sandbox this socket belongs
+// to. spaced-host-svc asks it for the guest of that sandbox and passes the
+// answer on unchanged. The call changes nothing.
+service VolumeSlots {
+  rpc Get(space.spaced.volumes.v1.GetVolumeSlotRequest) returns (space.spaced.volumes.v1.GetVolumeSlotResponse);
 }
 
 message IssueGatewayIntermediateCertificateRequest {

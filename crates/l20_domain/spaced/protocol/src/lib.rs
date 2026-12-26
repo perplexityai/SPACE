@@ -91,6 +91,9 @@ pub fn allowed_guest_operations(
             LoopbackForward,
             InteractiveProcessControl,
             GuestConfig,
+            // The image only allows it. The host sends a volume call to a
+            // guest that also names the operation itself.
+            VolumeMount,
         ],
         QualifiedGuestAgent::WindowsV1 => {
             &[Process, Files, Flush, Resume, InteractiveProcessControl]

@@ -342,3 +342,45 @@ async fn a_default_user_with_no_account_has_no_owner() {
         "{error:?}"
     );
 }
+
+/// The account database is a file. A process that may open no more files
+/// cannot read it, and that does not say that the account is missing.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_account_database_that_cannot_be_read_is_a_failed_lookup_and_not_a_missing_account() {
+    const CHILD: &str = "SPACE_SPACED_FAILED_LOOKUP_TEST_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        // The child takes every file it may open, so it is a process of its
+        // own, with a low limit.
+        let ended = std::process::Command::new("/bin/sh")
+            .args(["-c", "ulimit -n 256 && exec \"$0\" \"$@\""])
+            .arg(std::env::current_exe().expect("test executable"))
+            .args([
+                "--exact",
+                "execution::tests::an_account_database_that_cannot_be_read_is_a_failed_lookup_and_not_a_missing_account",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .expect("the child");
+        let said = String::from_utf8_lossy(&ended.stdout);
+        assert!(
+            ended.status.success() && said.contains("1 passed"),
+            "{said}{}",
+            String::from_utf8_lossy(&ended.stderr)
+        );
+        return;
+    }
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _entered = runtime.enter();
+    let service = service_with_default_user("root");
+    let taken: Vec<_> = std::iter::from_fn(|| std::fs::File::open("/dev/null").ok()).collect();
+
+    let owner = service.default_operation_owner();
+
+    drop(taken);
+    assert!(
+        matches!(owner, Err(DefaultOperationOwnerError::Lookup(_))),
+        "{owner:?}"
+    );
+}

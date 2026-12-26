@@ -63,10 +63,15 @@ impl Meta for MockBridgeHost {
         &self,
         request: Request<RequestActiveForRequest>,
     ) -> Result<Response<RequestActiveForResponse>, Status> {
+        let request = request.into_inner();
+        let never_answered = request.hold_for == Some(NEVER_ANSWERED_HOLD);
         self.0
             .lock()
             .unwrap()
-            .push(BridgeHostCall::ActiveFor(request.into_inner()));
+            .push(BridgeHostCall::ActiveFor(request));
+        if never_answered {
+            std::future::pending::<()>().await;
+        }
         Ok(Response::new(RequestActiveForResponse { outcome: None }))
     }
 
@@ -82,13 +87,30 @@ impl Meta for MockBridgeHost {
     }
 }
 
+/// A request to stay active for this time is taken and never answered.
+pub(crate) const NEVER_ANSWERED_HOLD: prost_types::Duration = prost_types::Duration {
+    seconds: 987,
+    nanos: 0,
+};
+
 /// What a mock bridge host holds in its volume slots. A slot that is not
 /// named holds nothing.
 pub(crate) type HostVolumeSlots =
     std::sync::Arc<std::sync::Mutex<std::collections::HashMap<u32, VolumeSlotContent>>>;
 
+/// The VM a mock bridge host says it runs.
+pub(crate) const VM_RUN_ID: &str = "88888888-0000-4000-8000-000000000001";
+
+/// A slot that holds this volume is asked about with an answer that names no
+/// VM, as that of a host from before the field.
+pub(crate) const NO_VM_NAMED: &str = "volume-no-vm-named";
+
 /// A slot that holds this volume is asked about and never answered.
 pub(crate) const NEVER_ANSWERED: &str = "volume-never-answered";
+
+/// A slot that holds this volume cannot be asked about the first two times,
+/// as while the server behind the host restarts.
+pub(crate) const AWAY_TWICE: &str = "volume-host-away-twice";
 
 struct MockVolumeSlots {
     slots: HostVolumeSlots,
@@ -103,17 +125,38 @@ impl VolumeSlots for MockVolumeSlots {
     ) -> Result<Response<GetVolumeSlotResponse>, Status> {
         let request = request.into_inner();
         let content = self.slots.lock().unwrap().get(&request.slot).cloned();
-        self.calls
-            .lock()
-            .unwrap()
-            .push(BridgeHostCall::VolumeSlot(request));
+        let asked = {
+            let mut calls = self.calls.lock().unwrap();
+            calls.push(BridgeHostCall::VolumeSlot(request));
+            calls
+                .iter()
+                .filter(|call| matches!(call, BridgeHostCall::VolumeSlot(_)))
+                .count()
+        };
+        if asked <= 2
+            && content
+                .as_ref()
+                .is_some_and(|content| content.volume_id == AWAY_TWICE)
+        {
+            return Err(Status::unavailable("the server is restarting"));
+        }
         if content
             .as_ref()
             .is_some_and(|content| content.volume_id == NEVER_ANSWERED)
         {
             std::future::pending::<()>().await;
         }
-        Ok(Response::new(GetVolumeSlotResponse { content }))
+        let named = !content
+            .as_ref()
+            .is_some_and(|content| content.volume_id == NO_VM_NAMED);
+        Ok(Response::new(GetVolumeSlotResponse {
+            content,
+            vm_run_id: if named {
+                VM_RUN_ID.into()
+            } else {
+                String::new()
+            },
+        }))
     }
 }
 
