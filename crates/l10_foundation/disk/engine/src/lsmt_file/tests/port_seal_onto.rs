@@ -687,7 +687,7 @@ async fn close_seal_onto_names_the_merged_layer_where_the_header_names_the_old_t
         info.uuid = Uuid::now_v7();
         info.parent_uuid = Some(old_top);
         let plain = create_file_rw(info).await.unwrap();
-        let file = stack_files(&plain, &stacked.lower, true).await.unwrap();
+        let file = stack_files(plain, &stacked.lower, true).await.unwrap();
         file.write_at(0, &block(6)).await.unwrap();
         let before = image(&file).await;
         let dir = tempfile::tempdir().unwrap();
@@ -928,7 +928,7 @@ async fn a_failed_close_seal_onto_can_be_undone_and_made_again() {
             .unwrap();
         // Back on the old layers, and then the same seal again.
         let plain = stacked.upper.open(vec![]).await.unwrap();
-        let again = stack_files(&plain, &stacked.lower, true).await.unwrap();
+        let again = stack_files(plain, &stacked.lower, true).await.unwrap();
         assert!(image(&again).await == before, "{layout:?}");
         let (stack, _) = again.close_seal_onto(&lowers, MERGED).await.unwrap();
         assert!(image(&stack).await == before, "{layout:?}");
@@ -975,7 +975,7 @@ async fn a_stack_of_close_seal_onto_checks_in_order_after_a_reopen_from_its_file
         info.uuid = Uuid::now_v7();
         info.parent_uuid = Some(two);
         let plain = create_file_rw(info).await.unwrap();
-        let file = stack_files(&plain, &lower, true).await.unwrap();
+        let file = stack_files(plain, &lower, true).await.unwrap();
         file.write_at(16384, &block(7)).await.unwrap();
         let before = image(&file).await;
         let layers: [Arc<dyn VirtualFile>; 2] = [base.clone(), new.clone()];
@@ -989,7 +989,7 @@ async fn a_stack_of_close_seal_onto_checks_in_order_after_a_reopen_from_its_file
         let (_next, again) = {
             let next = Upper::created(layout, MIB).await;
             let plain = next.open(vec![]).await.unwrap();
-            let again = stack_files(&plain, &opened, true).await.unwrap();
+            let again = stack_files(plain, &opened, true).await.unwrap();
             (next, again)
         };
         assert!(image(&again).await == before, "{layout:?}");
@@ -999,7 +999,7 @@ async fn a_stack_of_close_seal_onto_checks_in_order_after_a_reopen_from_its_file
         let next = Upper::created(layout, MIB).await;
         let plain = next.open(vec![]).await.unwrap();
         assert_message(
-            &refused(stack_files(&plain, &opened, true).await),
+            &refused(stack_files(plain, &opened, true).await),
             &format!("parent uuid mismatch at layer 1: got {two}, expected {MERGED}"),
         );
     }
