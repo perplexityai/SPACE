@@ -89,6 +89,9 @@ struct Script {
     /// When the future of a call that hangs was dropped.
     dropped: Vec<(Uuid, Call, Instant)>,
     uploads: Vec<UploadRequest>,
+    /// A call during which the record names a move.
+    moves: Option<(Uuid, Call)>,
+    files_at_move: BTreeMap<String, Vec<u8>>,
 }
 
 /// Lives as long as the future of a call that hangs.
@@ -374,6 +377,16 @@ impl World {
         self.changed();
     }
 
+    /// While `call` runs, the record names the move and no change is sent.
+    pub(crate) fn move_during(&self, volume: Uuid, call: Call) {
+        self.script().moves = Some((volume, call));
+    }
+
+    /// The files of the volume when the record named the move.
+    pub(crate) fn files_at_move(&self) -> BTreeMap<String, Vec<u8>> {
+        self.script().files_at_move.clone()
+    }
+
     /// Call it while the driver waits: its next pass takes this long more
     /// from the look at `volume` on.
     pub(crate) fn jump_in_the_next_pass(&self, volume: Uuid, by: Duration) {
@@ -617,6 +630,14 @@ impl World {
                 .copied()
                 .unwrap_or(Mode::Answer)
         };
+        let due = self.script().moves == Some((volume, call));
+        if due {
+            self.lists().get_mut(&volume).unwrap().moved = true;
+            let files = self.files(volume);
+            let mut script = self.script();
+            script.moves = None;
+            script.files_at_move = files;
+        }
         assert!(mode != Mode::Panic, "the stand-in panics");
         if mode == Mode::EndsTheStay {
             self.script().modes.remove(&(volume, call));

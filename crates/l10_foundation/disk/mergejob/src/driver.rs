@@ -477,8 +477,8 @@ where
     /// Drops the job ahead of a detach and plans no new one for this serving.
     /// True when no job is left to drive, so no clear is owed and the serving
     /// may end. Until then the caller keeps serving the volume and asks again.
-    /// A volume that moved has nothing to wait for. An offer must be answered
-    /// first.
+    /// A volume that moved has nothing to wait for. An act of it that still
+    /// runs can still write the merged file. An offer must be answered first.
     pub fn detach(&self, volume: Uuid, epoch: u64) -> Result<bool, Error> {
         let mut done = false;
         self.answer(volume, epoch, |_, detaching, merge| {
@@ -838,6 +838,10 @@ where
                 && let Some(ended) = ended.take()
             {
                 volume.flight = None;
+                // The record can name a move before any pass has seen it.
+                if served.moved && !volume.moved {
+                    volume.mark_moved();
+                }
                 Self::commit(ended, volume);
             }
         });

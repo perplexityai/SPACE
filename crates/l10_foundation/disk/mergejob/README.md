@@ -26,7 +26,7 @@ A volume that comes back with a new directory leaves the job file, the merged fi
 
 Seals stay with the caller: `ready_merge` gives the offer, and the caller answers `adopted`, `refused` or `not_taken`. `list_cut`, `drop_job` and `moved` pass the merge's calls through.
 
-When the store answers that a volume moved, the caller calls `Driver::moved`, before any `refused`. After a move, `refused`, `drop_job` and a `list_cut` that takes a layer of the run are refused with the merge's `DropAfterMove`, and a detach takes that error as done. `not_taken` is refused with `NotTakenAfterMove`, and `adopted` of the offered layer answers and writes nothing. `adopted`, `refused`, `not_taken`, `list_cut` and `drop_job` about a volume that the driver has not taken up yet answer `NotTakenUp`, moved or not.
+When the store answers that a volume moved, the caller calls `Driver::moved`, before any `refused`. Call `Driver::moved` before any other call for that volume. After a move, `refused`, `drop_job` and a `list_cut` that takes a layer of the run are refused with the merge's `DropAfterMove`, and a detach takes that error as done. `not_taken` is refused with `NotTakenAfterMove`, and `adopted` of the offered layer answers and writes nothing. `adopted`, `refused`, `not_taken`, `list_cut` and `drop_job` about a volume that the driver has not taken up yet answer `NotTakenUp`, moved or not.
 
 | Case | Asked again |
 |---|---|

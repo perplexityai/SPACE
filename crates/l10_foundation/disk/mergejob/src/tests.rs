@@ -1307,6 +1307,53 @@ async fn a_move_in_the_record_ends_the_retries() {
     }
 }
 
+/// The record names the move while `call` runs and no change is sent, so the
+/// answer of the act is the first that the driver hears.
+async fn answer_after_a_move_in_the_record(call: Call, mode: Mode) {
+    let world = World::new();
+    let one = volume(1);
+    world.serve(one, 220);
+    world.set(one, call, mode);
+    world.move_during(one, call);
+    let process = world.start();
+    world.until(one, call, 1).await;
+    sleep(TWO_HOURS).await;
+    let before = world.files_at_move();
+    assert!(before.contains_key(JOB_FILE));
+    let mut files = world.files(one);
+    // The build itself still writes its merged file.
+    files.retain(|name, _| before.contains_key(name));
+    assert_eq!(files, before);
+    assert_eq!(world.times(one, call).len(), 1);
+    assert_eq!(process.offer(one, 0), None);
+    process.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_build_that_ends_after_a_move_is_not_kept() {
+    answer_after_a_move_in_the_record(Call::Build, Mode::Answer).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_build_that_differs_after_a_move_drops_nothing() {
+    answer_after_a_move_in_the_record(Call::Build, Mode::Differ).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_upload_that_ends_after_a_move_is_not_kept() {
+    answer_after_a_move_in_the_record(Call::Upload, Mode::Answer).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_register_taken_after_a_move_is_not_kept() {
+    answer_after_a_move_in_the_record(Call::Register, Mode::Answer).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_register_refused_after_a_move_removes_nothing() {
+    answer_after_a_move_in_the_record(Call::Register, Mode::Refuse).await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_move_in_the_record_takes_the_offer_back() {
     let world = World::new();
