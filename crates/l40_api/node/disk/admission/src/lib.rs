@@ -10,7 +10,7 @@ use pplx_space_host_linux::disk::{DiskStatus, statvfs_status};
 mod volumes;
 
 use volumes::VolumeFiles;
-pub use volumes::layered_volume_bound;
+pub use volumes::{VolumeEntry, layered_volume_bound};
 
 const GIB: u64 = 1024 * 1024 * 1024;
 
@@ -144,8 +144,17 @@ pub struct CacheDiskAdmissionDecision {
     /// and a volume attach are judged with it taken off; state, reason and
     /// `effective_available_bytes` are those of real free space.
     pub volume_unwritten_bytes: u64,
-    /// Volume entries counted at the largest amount because they cannot be read.
+    /// Volume entries counted at the largest amount because they cannot be
+    /// read, and at least one while the volumes are unknown.
     pub unreadable_volume_entries: u64,
+    /// No listing of the volumes that is recent and complete: the sum above is
+    /// the last known one. A volume attach is refused; a new sandbox is not
+    /// refused for this.
+    pub volumes_unknown: bool,
+    /// Free space read right after the listing that the sum comes from. A later
+    /// reading can only make the volume check stricter. `None` when the listing
+    /// counted nothing.
+    pub listed_available_bytes: Option<u64>,
     pub hard_floor_bytes: u64,
     pub stale_measurement: bool,
 }
@@ -184,14 +193,18 @@ impl CacheDiskAdmissionDecision {
             }
             CacheDiskAllocationClass::Standard => real_space_admits,
             CacheDiskAllocationClass::VolumeAttach => {
-                real_space_admits && self.fits_beside_volumes()
+                real_space_admits && !self.volumes_unknown && self.fits_beside_volumes()
             }
         }
     }
 
     /// Whether the floor still holds once the volume files are fully written.
     fn fits_beside_volumes(&self) -> bool {
+        let at_listing = self.listed_available_bytes.map_or(u64::MAX, |available| {
+            available.saturating_sub(self.pending_reservation_bytes)
+        });
         self.effective_available_bytes
+            .min(at_listing)
             .saturating_sub(self.volume_unwritten_bytes)
             >= self.hard_floor_bytes
     }
@@ -242,6 +255,46 @@ struct CachedMeasurement {
     measurement: CacheDiskMeasurement,
 }
 
+/// A listing of the volumes with the free space read right after it. A sum is
+/// only ever compared with free space this old or newer, never older: a volume
+/// written between the two is then counted twice rather than not at all.
+#[derive(Clone, Copy, Debug)]
+struct ListedVolumes {
+    /// When the listing began.
+    listed_at: Instant,
+    available_bytes: u64,
+    unwritten_bytes: u64,
+    unreadable_entries: u64,
+    unlisted: bool,
+}
+
+/// Lists a root again, from what it last held, and keeps the answer.
+fn relist(
+    held: &Mutex<VolumeFiles>,
+    list: impl FnOnce(&VolumeFiles) -> VolumeFiles,
+) -> VolumeFiles {
+    let previous = held.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let listed = list(&previous);
+    *held.lock().unwrap_or_else(|e| e.into_inner()) = listed.clone();
+    listed
+}
+
+/// What one listing counted, once it was published with its free space.
+#[derive(Debug, Default)]
+pub struct CountedVolumes {
+    plain: std::collections::BTreeSet<std::ffi::OsString>,
+    layered: std::collections::BTreeSet<std::ffi::OsString>,
+}
+
+impl CountedVolumes {
+    pub fn contains(&self, volume: &VolumeEntry) -> bool {
+        match volume {
+            VolumeEntry::Plain(name) => self.plain.contains(name),
+            VolumeEntry::Layered(name) => self.layered.contains(name),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct CacheDiskAdmissionMonitor {
     last_good: Mutex<Option<CachedMeasurement>>,
@@ -254,6 +307,8 @@ pub struct CacheDiskAdmissionMonitor {
     /// `None` until the caller names it: no layered volume is counted.
     layered_volume_root: Option<PathBuf>,
     layered_volumes: Mutex<VolumeFiles>,
+    /// What decisions use. `None` until a listing and its free space are in.
+    listed: Mutex<Option<ListedVolumes>>,
 }
 
 impl CacheDiskAdmissionMonitor {
@@ -263,11 +318,12 @@ impl CacheDiskAdmissionMonitor {
         Self {
             last_good: Mutex::default(),
             refresh_lock: Mutex::default(),
-            volumes: Mutex::new(VolumeFiles::UNKNOWN),
+            volumes: Mutex::new(VolumeFiles::unknown()),
             listing_lock: Mutex::default(),
             volume_root,
             layered_volume_root: None,
             layered_volumes: Mutex::default(),
+            listed: Mutex::default(),
         }
     }
 
@@ -276,8 +332,13 @@ impl CacheDiskAdmissionMonitor {
     #[must_use]
     pub fn with_layered_volume_root(mut self, root: PathBuf) -> Self {
         self.layered_volume_root = Some(root);
-        self.layered_volumes = Mutex::new(VolumeFiles::UNKNOWN_LAYERED);
+        self.layered_volumes = Mutex::new(VolumeFiles::unknown());
         self
+    }
+
+    /// Whether layered volumes are counted, so that room can be held for one.
+    pub fn counts_layered_volumes(&self) -> bool {
+        self.layered_volume_root.is_some()
     }
 
     pub fn evaluate_cached(
@@ -316,24 +377,27 @@ impl CacheDiskAdmissionMonitor {
 
         let mut decision =
             evaluate_cache_disk_measurement(config, cached.measurement, pending_reservation_bytes);
-        let volumes = *self.volumes.lock().unwrap_or_else(|e| e.into_inner());
-        let layered = *self
-            .layered_volumes
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        decision.volume_unwritten_bytes = volumes
-            .unwritten_bytes
-            .saturating_add(layered.unwritten_bytes);
-        decision.unreadable_volume_entries = volumes
-            .unreadable_entries
-            .saturating_add(layered.unreadable_entries);
+        let listed = *self.listed.lock().unwrap_or_else(|e| e.into_inner());
+        decision.volumes_unknown = listed.is_none_or(|listed| {
+            listed.unlisted
+                || now.saturating_duration_since(listed.listed_at) > DEFAULT_MEASUREMENT_TTL
+        });
+        if let Some(listed) = listed {
+            decision.volume_unwritten_bytes = listed.unwritten_bytes;
+            decision.unreadable_volume_entries = listed.unreadable_entries;
+            decision.listed_available_bytes =
+                (listed.unwritten_bytes > 0).then_some(listed.available_bytes);
+        }
+        if decision.volumes_unknown {
+            decision.unreadable_volume_entries = decision.unreadable_volume_entries.max(1);
+        }
         decision
     }
 
     /// The first refresh after start. The volume files are listed ahead of the
     /// probe, so a node with none is judged on real space from its first answer.
     /// A listing still running after `wait` carries on by itself, and the
-    /// volumes count as unreadable until it ends.
+    /// volumes are unknown until it ends.
     pub fn refresh_first(
         self: &Arc<Self>,
         wait: Duration,
@@ -348,13 +412,14 @@ impl CacheDiskAdmissionMonitor {
     fn refresh_first_with(
         self: &Arc<Self>,
         wait: Duration,
-        list: impl FnOnce(&Path, VolumeFiles) -> VolumeFiles + Send + 'static,
-        probe: impl FnOnce() -> Result<CacheDiskMeasurement, CacheDiskProbeError>,
+        list: impl FnOnce(&Path, &VolumeFiles) -> VolumeFiles + Send + 'static,
+        probe: impl Fn() -> Result<CacheDiskMeasurement, CacheDiskProbeError> + Clone + Send + 'static,
     ) -> Result<CacheDiskMeasurement, CacheDiskProbeError> {
         let (listed, has_listed) = std::sync::mpsc::channel();
         let monitor = Arc::clone(self);
+        let after_listing = probe.clone();
         std::thread::spawn(move || {
-            monitor.refresh_volume_files_with(list);
+            monitor.refresh_volume_files_with(list, after_listing, |_| {});
             // Nobody is left to tell when the listing outlasted the wait.
             let _ = listed.send(());
         });
@@ -362,24 +427,70 @@ impl CacheDiskAdmissionMonitor {
         self.refresh_with(CacheDiskRefreshKind::Periodic, Instant::now, probe)
     }
 
-    /// Lists the volumes again. Blocks for as long as the file system
-    /// takes, and holds nothing the disk probe or a decision needs meanwhile.
-    /// Until the first listing ends the volumes count as unreadable.
+    /// Lists the volumes again, reads free space and publishes the two
+    /// together. Blocks for as long as the file system takes; a listing holds
+    /// nothing the disk probe or a decision needs meanwhile.
     pub fn refresh_volume_files(&self) {
-        self.refresh_volume_files_with(volumes::list_volume_files);
+        self.refresh_volume_files_then(read_cache_disk_measurement, |_| {});
     }
 
-    fn refresh_volume_files_with(&self, list: impl FnOnce(&Path, VolumeFiles) -> VolumeFiles) {
+    /// [`Self::refresh_volume_files`] with the probe to use. `published` gets
+    /// what was counted, nothing if no free space could be read, before any
+    /// later listing can begin.
+    pub fn refresh_volume_files_then(
+        &self,
+        probe: impl FnOnce() -> Result<CacheDiskMeasurement, CacheDiskProbeError>,
+        published: impl FnOnce(&CountedVolumes),
+    ) {
+        self.refresh_volume_files_with(volumes::list_volume_files, probe, published);
+    }
+
+    fn refresh_volume_files_with(
+        &self,
+        list: impl FnOnce(&Path, &VolumeFiles) -> VolumeFiles,
+        probe: impl FnOnce() -> Result<CacheDiskMeasurement, CacheDiskProbeError>,
+        published: impl FnOnce(&CountedVolumes),
+    ) {
         let _listing = self.listing_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let previous = *self.volumes.lock().unwrap_or_else(|e| e.into_inner());
-        let listed = list(&self.volume_root, previous);
-        *self.volumes.lock().unwrap_or_else(|e| e.into_inner()) = listed;
-        if let Some(root) = &self.layered_volume_root {
-            let layered = &self.layered_volumes;
-            let previous = *layered.lock().unwrap_or_else(|e| e.into_inner());
-            let listed = volumes::list_layered_volumes(root, previous);
-            *layered.lock().unwrap_or_else(|e| e.into_inner()) = listed;
+        let listed_at = Instant::now();
+        let plain = relist(&self.volumes, |previous| list(&self.volume_root, previous));
+        let layered = self
+            .layered_volume_root
+            .as_ref()
+            .map_or_else(VolumeFiles::default, |root| {
+                relist(&self.layered_volumes, |previous| {
+                    volumes::list_layered_volumes(root, previous)
+                })
+            });
+        let available_bytes =
+            match self.refresh_with(CacheDiskRefreshKind::Periodic, Instant::now, probe) {
+                Ok(measurement) => Some(measurement.status.available_bytes),
+                Err(CacheDiskProbeError::Btrfs { status, .. }) => Some(status.available_bytes),
+                Err(CacheDiskProbeError::Statvfs) => None,
+            };
+        let unlisted = plain.unlisted || layered.unlisted;
+        let mut current = self.listed.lock().unwrap_or_else(|e| e.into_inner());
+        let mut counted = CountedVolumes::default();
+        if let Some(available_bytes) = available_bytes {
+            *current = Some(ListedVolumes {
+                listed_at,
+                available_bytes,
+                unwritten_bytes: plain
+                    .unwritten_bytes
+                    .saturating_add(layered.unwritten_bytes),
+                unreadable_entries: plain
+                    .unreadable_entries
+                    .saturating_add(layered.unreadable_entries),
+                unlisted,
+            });
+            counted.plain = plain.counted;
+            counted.layered = layered.counted;
+        } else if unlisted && let Some(current) = current.as_mut() {
+            // With no free space to pair it with, only the stricter part holds.
+            current.unlisted = true;
         }
+        drop(current);
+        published(&counted);
     }
 
     pub fn refresh(
@@ -509,6 +620,8 @@ pub fn evaluate_cache_disk_measurement(
             pending_reservation_bytes,
             volume_unwritten_bytes: 0,
             unreadable_volume_entries: 0,
+            volumes_unknown: false,
+            listed_available_bytes: None,
             hard_floor_bytes,
             stale_measurement: false,
         };
@@ -526,6 +639,8 @@ pub fn evaluate_cache_disk_measurement(
             pending_reservation_bytes,
             volume_unwritten_bytes: 0,
             unreadable_volume_entries: 0,
+            volumes_unknown: false,
+            listed_available_bytes: None,
             hard_floor_bytes,
             stale_measurement: false,
         };
@@ -541,6 +656,8 @@ pub fn evaluate_cache_disk_measurement(
             pending_reservation_bytes,
             volume_unwritten_bytes: 0,
             unreadable_volume_entries: 0,
+            volumes_unknown: false,
+            listed_available_bytes: None,
             hard_floor_bytes,
             stale_measurement: false,
         };
@@ -555,6 +672,8 @@ pub fn evaluate_cache_disk_measurement(
         pending_reservation_bytes,
         volume_unwritten_bytes: 0,
         unreadable_volume_entries: 0,
+        volumes_unknown: false,
+        listed_available_bytes: None,
         hard_floor_bytes,
         stale_measurement: false,
     }
@@ -581,6 +700,8 @@ fn disabled_decision(pending_reservation_bytes: u64) -> CacheDiskAdmissionDecisi
         pending_reservation_bytes,
         volume_unwritten_bytes: 0,
         unreadable_volume_entries: 0,
+        volumes_unknown: false,
+        listed_available_bytes: None,
         hard_floor_bytes: 0,
         stale_measurement: false,
     }
@@ -600,6 +721,8 @@ fn unavailable_decision(
         pending_reservation_bytes,
         volume_unwritten_bytes: 0,
         unreadable_volume_entries: 0,
+        volumes_unknown: false,
+        listed_available_bytes: None,
         hard_floor_bytes: config.min_available_bytes,
         stale_measurement: true,
     }

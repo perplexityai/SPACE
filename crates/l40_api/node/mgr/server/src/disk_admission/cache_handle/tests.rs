@@ -44,10 +44,12 @@ fn a_new_handle_lists_the_node_volume_folder() {
 
 #[tokio::test]
 async fn a_node_with_no_volume_folder_has_listed_nothing_at_its_first_answer() {
-    assert!(!Path::new(pplx_space_host_layout::paths::VOLUME_FILE_DIR).exists());
+    let parent = tempfile::tempdir().unwrap();
+    let mut handle = CacheDiskAdmissionHandle::new(enabled());
+    handle.set_monitor(CacheDiskAdmissionMonitor::new(parent.path().join("absent")));
 
     // The result is the disk probe's, which fails on a host with no cache disk.
-    let (handle, _) = CacheDiskAdmissionHandle::with_initial_refresh(enabled()).await;
+    let _ = handle.first_refresh().await;
 
     assert_eq!(listed(&handle), (0, 0));
 }
@@ -60,12 +62,8 @@ async fn the_first_answer_waits_for_a_long_first_listing() {
     for number in 0..VOLUMES {
         sparse_volume(root.path(), &number.to_string());
     }
-    let handle = CacheDiskAdmissionHandle {
-        config: enabled(),
-        monitor: Arc::new(CacheDiskAdmissionMonitor::new(root.path().to_path_buf())),
-        scripted: None,
-        before_listing: None,
-    };
+    let mut handle = CacheDiskAdmissionHandle::new(enabled());
+    handle.set_monitor(CacheDiskAdmissionMonitor::new(root.path().to_path_buf()));
 
     // The result is the disk probe's, which fails on a host with no cache disk.
     let _ = handle.first_refresh().await;
@@ -97,12 +95,9 @@ async fn the_timer_counts_a_new_volume_and_probes_while_a_listing_hangs() {
     let root = tempfile::tempdir().unwrap();
     // Each listing waits for one message.
     let (allow_listing, listing_allowed) = mpsc::channel::<()>();
-    let handle = CacheDiskAdmissionHandle {
-        config: enabled(),
-        monitor: Arc::new(CacheDiskAdmissionMonitor::new(root.path().to_path_buf())),
-        scripted: None,
-        before_listing: Some(Arc::new(Mutex::new(listing_allowed))),
-    };
+    let mut handle = CacheDiskAdmissionHandle::new(enabled());
+    handle.set_monitor(CacheDiskAdmissionMonitor::new(root.path().to_path_buf()));
+    handle.before_listing = Some(Arc::new(Mutex::new(listing_allowed)));
     let probes = Arc::new(AtomicUsize::new(0));
     let counted = Arc::clone(&probes);
     let probed = move || probes.load(Ordering::SeqCst);

@@ -4,7 +4,8 @@
 //! from the start. A layered volume has a data and an index file that grow as
 //! it is written. In both cases `statvfs` sees only the blocks already written.
 
-use std::ffi::OsStr;
+use std::collections::BTreeSet;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, ErrorKind, Read as _};
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
@@ -35,39 +36,50 @@ pub const fn layered_volume_bound(size_bytes: u64) -> u64 {
         .saturating_add(20 * 1024)
 }
 
+/// One volume, by the name of its directory in the root of its kind.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VolumeEntry {
+    /// A plain volume file.
+    Plain(OsString),
+    /// A layered volume.
+    Layered(OsString),
+}
+
 /// What the volumes of one root may still write.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct VolumeFiles {
     /// Bytes not yet written, summed over the volumes of the root.
     pub(crate) unwritten_bytes: u64,
-    /// Entries that could not be read and count the largest amount.
+    /// Entries that could not be read and count the largest amount, and one
+    /// for a root that could not be listed.
     pub(crate) unreadable_entries: u64,
+    /// The root has not been listed to its end: the sum is only the last known.
+    pub(crate) unlisted: bool,
+    /// The volumes this listing counted. None when it did not reach the end.
+    pub(crate) counted: BTreeSet<OsString>,
 }
 
 impl VolumeFiles {
-    /// Nothing is known yet: counted as one volume that cannot be read.
-    pub(crate) const UNKNOWN: Self = Self {
-        unwritten_bytes: UNREADABLE_VOLUME_BYTES,
-        unreadable_entries: 1,
-    };
-
-    /// [`Self::UNKNOWN`] for the layered volumes.
-    pub(crate) const UNKNOWN_LAYERED: Self = Self {
-        unwritten_bytes: UNREADABLE_LAYERED_VOLUME_BYTES,
-        unreadable_entries: 1,
-    };
+    /// Nothing is known yet.
+    pub(crate) fn unknown() -> Self {
+        Self {
+            unreadable_entries: 1,
+            unlisted: true,
+            ..Self::default()
+        }
+    }
 }
 
 /// Lists the volume files, `root/<volume>/disk.img`: each counts its length
 /// minus its allocated bytes. See [`list_root`].
-pub(crate) fn list_volume_files(root: &Path, previous: VolumeFiles) -> VolumeFiles {
+pub(crate) fn list_volume_files(root: &Path, previous: &VolumeFiles) -> VolumeFiles {
     list_root(root, previous, UNREADABLE_VOLUME_BYTES, plain_unwritten)
 }
 
 /// Lists the layered volumes, `root/<volume>/server.json`: each counts
 /// [`layered_volume_bound`] of its size minus the allocated bytes of its
 /// current write data and index files, never below zero. See [`list_root`].
-pub(crate) fn list_layered_volumes(root: &Path, previous: VolumeFiles) -> VolumeFiles {
+pub(crate) fn list_layered_volumes(root: &Path, previous: &VolumeFiles) -> VolumeFiles {
     list_root(
         root,
         previous,
@@ -130,7 +142,8 @@ fn read_record(path: &Path) -> io::Result<serde_json::Value> {
     Ok(serde_json::from_slice(&bytes)?)
 }
 
-/// A linked entry is not followed: others may make entries in a root.
+/// An entry that is a link when it is checked is not followed: others may make
+/// entries in a root. A directory swapped for a link after that check is.
 fn entry_unwritten(
     entry: &fs::DirEntry,
     unwritten_of: fn(&Path) -> io::Result<u64>,
@@ -150,23 +163,22 @@ fn invalid(what: &'static str) -> io::Error {
 }
 
 /// A missing `root`, file or record is zero. A volume that cannot be read
-/// counts `unreadable_bytes`. When `root` itself cannot be listed the volumes
-/// are unknown: the answer is then `previous`, and at least one unreadable
-/// volume. The root is only read.
+/// counts `unreadable_bytes`. When `root` itself cannot be listed to its end
+/// the volumes are unknown: the answer says so and keeps the larger of
+/// `previous` and what was seen. The root is only read.
 fn list_root(
     root: &Path,
-    previous: VolumeFiles,
+    previous: &VolumeFiles,
     unreadable_bytes: u64,
     unwritten_of: fn(&Path) -> io::Result<u64>,
 ) -> VolumeFiles {
     let unlisted = |listed: VolumeFiles| VolumeFiles {
-        unwritten_bytes: previous
-            .unwritten_bytes
-            .max(listed.unwritten_bytes)
-            .max(unreadable_bytes),
+        unwritten_bytes: previous.unwritten_bytes.max(listed.unwritten_bytes),
         unreadable_entries: previous
             .unreadable_entries
             .max(listed.unreadable_entries.saturating_add(1)),
+        unlisted: true,
+        counted: BTreeSet::new(),
     };
     let entries = match fs::read_dir(root) {
         Ok(entries) => entries,
@@ -186,7 +198,10 @@ fn list_root(
             }
         };
         let unwritten = match entry_unwritten(&entry, unwritten_of) {
-            Ok(bytes) => Some(bytes),
+            Ok(bytes) => {
+                listed.counted.insert(entry.file_name());
+                Some(bytes)
+            }
             // Nothing to count yet, or an entry of the root that is no directory.
             Err(error)
                 if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) =>
@@ -200,6 +215,8 @@ fn list_root(
             }
         };
         if unwritten.is_none() {
+            // Charged the largest amount, so it is counted.
+            listed.counted.insert(entry.file_name());
             listed.unreadable_entries = listed.unreadable_entries.saturating_add(1);
         }
         listed.unwritten_bytes = listed
