@@ -39,8 +39,9 @@
 //!   of the counter removes a file that is at the last one.
 //! - Keep nothing of its own at [`POINT_TEMPORARY_NAME`] or at a name of
 //!   the form `point-<name>~<identity>.img` there either: those are the
-//!   backend's too. Each take and each put back of a point removes a file
-//!   that is at the first one.
+//!   backend's too. Each take of a point
+//!   removes a file that is at the first one, and each put back removes it
+//!   or uses the clone that it kept there.
 //! - Compare [`Attachment::size`] with the size it expects. The size of a
 //!   drive is the length of its file, as the size of a block device is the
 //!   device's.
@@ -865,6 +866,9 @@ thread_local! {
     /// Set by a test: the next [`sync_file`] on this thread fails, once,
     /// and syncs nothing.
     static FAIL_NEXT_FILE_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Set by a test: the next [`sync_file`] of the file with this inode on
+    /// this thread fails, once.
+    static FAIL_SYNC_OF: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
 /// Syncs a drive's file, data and metadata. Every sync of a drive's file
@@ -875,6 +879,11 @@ thread_local! {
 fn sync_file(file: &File) -> io::Result<()> {
     #[cfg(test)]
     if FAIL_NEXT_FILE_SYNC.take() {
+        return Err(io::Error::other("a test failed this sync"));
+    }
+    #[cfg(test)]
+    if FAIL_SYNC_OF.get() == Some(file.metadata()?.ino()) {
+        FAIL_SYNC_OF.set(None);
         return Err(io::Error::other("a test failed this sync"));
     }
     file.sync_all()?;

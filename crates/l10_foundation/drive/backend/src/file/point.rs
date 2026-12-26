@@ -32,7 +32,8 @@
 //! takes its name, and the directory is synced. So the name of a point, and
 //! the name of the drive's file after a put back, lead to a whole clone
 //! that is durable. The temporary name is one for all: the caller holds
-//! the drive's lock.
+//! the drive's lock. A put back whose pending mark is set keeps its clone
+//! there until the rename.
 //!
 //! A take and a put back each raise the drive's save counter by one. The
 //! take returns the number from before its raise: the point holds the file
@@ -57,6 +58,12 @@
 //! - The done mark, `user.space.put_back`: put on the clone, and synced
 //!   with it, before the clone takes the file's name. So one rename takes
 //!   the pending mark away and brings this one.
+//!
+//! The marks are trusted. Setting a user attribute takes write permission
+//! on the file, checked on the file itself and not on how a descriptor was
+//! opened. By the file's permissions alone, whoever can forge a mark can
+//! also change the drive's data. A confinement that stops writes of data
+//! and not of attributes, as Landlock does, does not stop a forged mark.
 //!
 //! A mark is `<saved> <identity> <name>`. Whoever can write the file can
 //! set these attributes, so a mark of another form or length is refused
@@ -120,8 +127,9 @@ use crate::DriveError;
 /// The name a clone has until it takes the name of a point or of the
 /// drive's file. No point has it: the file name of a point starts with
 /// `point-`. It is the backend's, as those names are. Each take and each
-/// put back first removes a file that an earlier call left at it, and a
-/// `retire` and a `discard` remove it with the drive.
+/// put back first removes a file that an earlier call left at it, but for
+/// the clone that a pending put back keeps for its repeat. A `retire` and a
+/// `discard` remove it with the drive.
 pub const POINT_TEMPORARY_NAME: &str = "point.new";
 
 /// What the file name of a point starts with.
@@ -268,7 +276,12 @@ impl FileDrive {
         }
         let identity = new_identity().map_err(DriveError::Io)?;
         let point = point_file_name(name, &identity);
-        put_clone(&self.directory, &directory, &file, &point, None)?;
+        prepare_clone(&self.directory, &directory, &file, None)?;
+        let placed = place_clone(&directory, &point);
+        if placed.is_err() {
+            remove_temporary(&self.directory, &directory);
+        }
+        placed?;
         write_counter(&directory, next)?;
         Ok((saved, identity))
     }
@@ -294,15 +307,20 @@ impl FileDrive {
     ///    of another file than the drive's is let go.
     /// 3. No pending mark and the counter at `saved`: a new put back.
     ///
-    /// The steps of 1 and 3, in this order, each durable before the next:
+    /// The steps of 1 and 3, in this order:
     ///
-    /// 1. The pending mark is put on the drive's file, and the file synced.
-    /// 2. The save counter is written as `saved + 1`.
-    /// 3. A clone of the point is made at [`POINT_TEMPORARY_NAME`], where
-    ///    a file that an earlier call left is removed first. It gets the
-    ///    done mark and is synced. It takes the name of the drive's file,
-    ///    and the directory is synced.
-    /// 4. The caller writes the number that the call returns into its
+    /// 1. A clone of the point is made at [`POINT_TEMPORARY_NAME`], where a
+    ///    file that an earlier call left is removed first. It gets the done
+    ///    mark and is synced, and the directory is synced. A full file
+    ///    system or one that cannot clone stops the call here, with the
+    ///    drive as it was. Under the pending mark of this request, a file
+    ///    there with the done mark of the same name, identity and `saved`
+    ///    is used as it is, and no clone is made.
+    /// 2. The pending mark is put on the drive's file, and the file synced.
+    /// 3. The save counter is written as `saved + 1`, durably.
+    /// 4. The clone takes the name of the drive's file, and the directory
+    ///    is synced.
+    /// 5. The caller writes the number that the call returns into its
     ///    record of the save. The call itself does not.
     ///
     /// The handle lets go of the file that `prepare` pinned before the
@@ -359,14 +377,20 @@ impl FileDrive {
     ///   drive is retired.
     ///
     /// Fails with [`DriveError::Io`] when a step fails, and the handle
-    /// then has no pin. A pending mark that the file system does not take
-    /// leaves all as it was. After it, the put back is pending until the
-    /// rename, with the old file and the counter at `saved` or
-    /// `saved + 1`; a repeat finishes it. The temporary name is removed,
-    /// and a removal that fails is logged: a file that stays there goes
-    /// with the next take or put back. A directory at that name stops the
-    /// call and stays. When the last sync fails, the file is the new one
-    /// and is not known to be durable; a repeat syncs it.
+    /// then has no pin. A clone that cannot be made, marked or synced, and
+    /// a pending mark that the file system does not take, leave the drive
+    /// as it was. After the pending mark, the put back is pending until
+    /// the rename, with the old file and the counter at `saved` or
+    /// `saved + 1`; a repeat finishes it. Once the pending mark is set, the
+    /// clone stays at the temporary name through every failed step, and the
+    /// repeat uses it. The repeat still writes the save counter, so it
+    /// needs room on the file system for a small new file. A repeat that
+    /// finds no such clone makes one, and if it cannot, the mark stays.
+    /// Before the pending mark, a failed step removes the temporary name; a
+    /// removal that fails is logged, and a file that stays there goes with
+    /// the next take or put back. A directory at that name stops the call
+    /// and stays. When the last sync fails, the file is the new one and is
+    /// not known to be durable; a repeat syncs it.
     pub fn put_point_back(
         &mut self,
         lock: &mut DriveLock,
@@ -411,13 +435,45 @@ impl FileDrive {
         // rename. Before the first step, so that a call that stops part
         // of the way leaves no pin either.
         self.pin = None;
-        // Again when the mark is there: its sync can have failed.
-        set_mark(&file, PENDING_ATTRIBUTE, &asked).map_err(DriveError::Io)?;
+        // The clone before the mark: a clone that fails blocks nothing.
+        // Under a pending mark, the clone that an earlier call of this
+        // request made is used: it takes no room for a second one.
+        if pending.is_none() || !self.keeps_clone_of(&directory, &asked)? {
+            prepare_clone(&self.directory, &directory, &point, Some(&asked))?;
+        }
+        // The clone's name is durable before the mark that needs it. A
+        // mark that is not set leaves the clone with no use.
+        let marked = sync_directory(&directory)
+            // Again when the mark is there: its sync can have failed.
+            .and_then(|()| set_mark(&file, PENDING_ATTRIBUTE, &asked))
+            .map_err(DriveError::Io);
+        if marked.is_err() && pending.is_none() {
+            remove_temporary(&self.directory, &directory);
+        }
+        marked?;
+        // From here on no failed step removes the clone, also not a failed
+        // sync of the mark: the mark is set.
         sync_file(&file).map_err(DriveError::Io)?;
         write_counter(&directory, raised)?;
-        let drive = &self.directory;
-        put_clone(drive, &directory, &point, DISK_FILE_NAME, Some(&asked))?;
+        place_clone(&directory, DISK_FILE_NAME)?;
         Ok(raised)
+    }
+
+    /// Whether the file at [`POINT_TEMPORARY_NAME`] is a whole clone for
+    /// `asked`: it has the done mark of `asked`, which is set after the
+    /// clone is made. It is synced again here.
+    fn keeps_clone_of(&self, directory: &File, asked: &PutBack) -> Result<bool, DriveError> {
+        let clone = match self.open_in(directory, POINT_TEMPORARY_NAME) {
+            Err(DriveError::Missing | DriveError::Unsafe) => return Ok(false),
+            clone => clone?,
+        };
+        match read_mark(&clone, DONE_ATTRIBUTE) {
+            Ok(Some(mark)) if mark == *asked => {}
+            Ok(_) | Err(DriveError::BadPutBackMark) => return Ok(false),
+            Err(error) => return Err(error),
+        }
+        sync_file(&clone).map_err(DriveError::Io)?;
+        Ok(true)
     }
 
     /// The put back that is pending on the drive, so that a caller that
@@ -833,22 +889,15 @@ fn last_number() -> DriveError {
     DriveError::Io(io::Error::other("the save counter is at its last number"))
 }
 
-/// Puts a clone of `source` at `name` in `directory`, in the place of
-/// what is there, and returns once it is durable.
-///
-/// The clone is made at [`POINT_TEMPORARY_NAME`] (0600), after a file that
-/// an earlier call left there is removed. It gets the done mark of `mark`,
-/// when there is one. It is synced before it takes
-/// `name`, and `directory` is synced after. When a step before that last
-/// sync fails, `name` is as it was and the temporary name is removed; a
-/// removal that fails is logged with `drive`, the path of the drive's
-/// directory. The caller holds the drive's lock: the temporary name is one
-/// for all.
-fn put_clone(
+/// Makes a clone of `source` at [`POINT_TEMPORARY_NAME`] (0600) in
+/// `directory`, after a file that an earlier call left there is removed. It
+/// gets the done mark of `mark`, when there is one, and is synced. On a
+/// failure the temporary name is removed, as [`remove_temporary`] does. The
+/// caller holds the drive's lock: the temporary name is one for all.
+fn prepare_clone(
     drive: &Path,
     directory: &File,
     source: &File,
-    name: &str,
     mark: Option<&PutBack>,
 ) -> Result<(), DriveError> {
     remove_name(directory, POINT_TEMPORARY_NAME)?;
@@ -858,45 +907,58 @@ fn put_clone(
     let clone = openat(directory, POINT_TEMPORARY_NAME, flags, mode)
         .map(File::from)
         .map_err(|errno| DriveError::Io(errno.into()))?;
-    let placed = fill_and_name(directory, source, &clone, name, mark);
-    if placed.is_err() {
-        // The failure of the step is the answer, and not that of this
-        // removal, which is logged: a file that stays goes with the next
-        // take or put back.
-        if let Err(error) = remove_name(directory, POINT_TEMPORARY_NAME) {
-            tracing::warn!(
-                drive = %drive.display(),
-                error = ?error,
-                "failed to remove the temporary file of a clone"
-            );
-        }
+    let filled = fill_clone(source, &clone, mark);
+    if filled.is_err() {
+        remove_temporary(drive, directory);
     }
-    placed?;
-    sync_directory(directory).map_err(DriveError::Io)
+    filled
 }
 
-/// Makes `clone`, the empty file at [`POINT_TEMPORARY_NAME`] in
-/// `directory`, a clone of `source`, marks it, syncs it and gives it `name`. The
-/// file before the name: a name that is there leads to a whole clone.
-fn fill_and_name(
-    directory: &File,
-    source: &File,
-    clone: &File,
-    name: &str,
-    mark: Option<&PutBack>,
-) -> Result<(), DriveError> {
+/// Makes `clone`, an empty file, a clone of `source`, marks it and syncs it.
+fn fill_clone(source: &File, clone: &File, mark: Option<&PutBack>) -> Result<(), DriveError> {
     clone_file(source, clone).map_err(DriveError::Io)?;
     if let Some(mark) = mark {
         set_mark(clone, DONE_ATTRIBUTE, mark).map_err(DriveError::Io)?;
     }
-    sync_file(clone).map_err(DriveError::Io)?;
+    sync_file(clone).map_err(DriveError::Io)
+}
+
+/// Gives the clone that [`prepare_clone`] made the name `name`, in the
+/// place of what is there, and returns once that is durable. The file is
+/// synced before it has the name: a name that is there leads to a whole
+/// clone. When the rename fails, `name` is as it was, and the caller says
+/// what becomes of the temporary name.
+fn place_clone(directory: &File, name: &str) -> Result<(), DriveError> {
+    #[cfg(test)]
+    if let Some(hook) = BEFORE_RENAME.take() {
+        hook().map_err(DriveError::Io)?;
+    }
     renameat(directory, POINT_TEMPORARY_NAME, directory, name)
-        .map_err(|errno| DriveError::Io(errno.into()))
+        .map_err(|errno| DriveError::Io(errno.into()))?;
+    sync_directory(directory).map_err(DriveError::Io)
+}
+
+/// Removes the temporary name after a step failed. The failure of the step
+/// is the answer, and not that of this removal, which is logged with
+/// `drive`, the path of the drive's directory: a file that stays goes with
+/// the next take or put back.
+fn remove_temporary(drive: &Path, directory: &File) {
+    if let Err(error) = remove_name(directory, POINT_TEMPORARY_NAME) {
+        tracing::warn!(
+            drive = %drive.display(),
+            error = ?error,
+            "failed to remove the temporary file of a clone"
+        );
+    }
 }
 
 /// What stands in for the clone in a test.
 #[cfg(test)]
 pub(super) type CloneInATest = fn(&File, &File) -> io::Result<()>;
+
+/// What a test runs before the rename of a clone.
+#[cfg(test)]
+pub(super) type BeforeRename = fn() -> io::Result<()>;
 
 #[cfg(test)]
 thread_local! {
@@ -915,6 +977,10 @@ thread_local! {
     /// fails, as on a file system that keeps none.
     pub(super) static NO_ATTRIBUTES: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
+    /// Set by a test: what runs once on this thread before the next rename
+    /// of a clone. An error stands for a rename that failed.
+    pub(super) static BEFORE_RENAME: std::cell::Cell<Option<BeforeRename>> =
+        const { std::cell::Cell::new(None) };
     /// Set by a test: what each read of an attribute on this thread fails
     /// with.
     pub(super) static FAILED_READ: std::cell::Cell<Option<Errno>> =
