@@ -1,6 +1,6 @@
 # Sandbox Template Builder
 
-> **Hermetic Bazel seed rootfs**: For the unprivileged, reproducible Bazel seed rootfs build (`//bazel/seed:rootfs`), its two-stage build/finalization architecture, `rules_distroless` apt lockfile pinning, and determinism invariants, see [`bazel/seed/README.md`](../../../bazel/seed/README.md).
+> **Hermetic Bazel seed rootfs**: For the unprivileged, reproducible Bazel seed rootfs build (`//bazel/seed:rootfs`), its two-stage build/finalization architecture, `perplexity_rules_distroless` apt lockfile pinning, and determinism invariants, see [`bazel/seed/README.md`](../../../bazel/seed/README.md).
 
 `seed` and `code-runtime` are SPACE system templates. Build and publish them
 through the Admin API using the `space-admin-cli` operator CLI. The deployed API embeds

@@ -1,14 +1,13 @@
 """Write the dpkg database for packages unpacked without dpkg.
 
-rules_distroless unpacks .deb payloads directly, so the seed gets every
-resolved package's files but not the records dpkg would keep. Its
+perplexity_rules_distroless unpacks .deb payloads directly, so the seed gets
+every resolved package's files but not the records dpkg would keep. Its
 `dpkg_status` has a `status` record per package but no `info/` files, which
 dpkg needs to upgrade or remove a package cleanly. This tool
-writes `/var/lib/dpkg` from the same control and data archives the seed
-unpacks: one `status` record per package, plus the `info/` file lists,
-checksums, conffiles, and maintainer scripts dpkg reads when the package is
-later upgraded or removed, and the file trigger interests. It does not run
-maintainer scripts.
+writes `/var/lib/dpkg` from the same .deb files the seed unpacks: one `status`
+record per package, plus the `info/` file lists, checksums, conffiles, and
+maintainer scripts dpkg reads when the package is later upgraded or removed,
+and the file trigger interests. It does not run maintainer scripts.
 """
 
 from __future__ import annotations
@@ -32,6 +31,8 @@ TRIGGERS_ROOT = f"{DPKG_ROOT}/triggers"
 # same packages. Without this marker dpkg treats info/ as the legacy layout.
 INFO_FORMAT = b"1\n"
 
+_AR_MAGIC = b"!<arch>\n"
+_AR_HEADER_SIZE = 60
 _ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
 _PACKAGE_NAME = re.compile(r"[a-z0-9][a-z0-9+.-]*\Z")
 _ARCHITECTURE = re.compile(r"[a-z0-9][a-z0-9-]*\Z")
@@ -87,26 +88,47 @@ def _absolute_path(raw_path: str) -> str:
     return path
 
 
+def _read_deb(path: Path) -> tuple[bytes, bytes]:
+    """Return the control and data archives of a .deb, an ar archive of both."""
+    content = path.read_bytes()
+    if not content.startswith(_AR_MAGIC):
+        raise ValueError(f"not a Debian package: {path}")
+    archives: dict[str, bytes] = {}
+    offset = len(_AR_MAGIC)
+    while offset < len(content):
+        header = content[offset : offset + _AR_HEADER_SIZE]
+        if len(header) != _AR_HEADER_SIZE or not header.endswith(b"`\n"):
+            raise ValueError(f"invalid ar header: {path}")
+        name = header[:16].decode("ascii").rstrip().removesuffix("/")
+        size = int(header[48:58])
+        offset += _AR_HEADER_SIZE
+        if offset + size > len(content):
+            raise ValueError(f"truncated ar member {name}: {path}")
+        kind = name.partition(".tar")[0]
+        if kind in ("control", "data"):
+            if kind in archives:
+                raise ValueError(f"duplicate {kind} archive: {path}")
+            archives[kind] = content[offset : offset + size]
+        # ar pads members to an even size.
+        offset += size + size % 2
+    if len(archives) != 2:
+        raise ValueError(f"expected a control and a data archive: {path}")
+    return archives["control"], archives["data"]
+
+
 @contextlib.contextmanager
-def _open_archive(path: Path, zstd: Path | None) -> Iterator[tarfile.TarFile]:
-    with path.open("rb") as raw:
-        if raw.read(len(_ZSTD_MAGIC)) != _ZSTD_MAGIC:
-            raw.seek(0)
-            with tarfile.open(fileobj=raw, mode="r:*") as archive:
-                yield archive
-            return
-    if zstd is None:
-        raise ValueError(f"{path} is zstd-compressed; pass --zstd")
-    # Python 3.11 has no zstd module, so decompress with the hermetic CLI. Feed
-    # stdin because zstd ignores symlinked inputs, which sandboxed inputs are.
-    with path.open("rb") as raw:
+def _open_archive(content: bytes, zstd: Path | None) -> Iterator[tarfile.TarFile]:
+    if content.startswith(_ZSTD_MAGIC):
+        if zstd is None:
+            raise ValueError("package is zstd-compressed; pass --zstd")
+        # Python 3.11 has no zstd module, so decompress with the hermetic CLI.
         content = subprocess.run(
             [str(zstd), "--decompress", "--stdout"],
             check=True,
-            stdin=raw,
+            input=content,
             stdout=subprocess.PIPE,
         ).stdout
-    with tarfile.open(fileobj=io.BytesIO(content), mode="r:") as archive:
+    with tarfile.open(fileobj=io.BytesIO(content), mode="r:*") as archive:
         yield archive
 
 
@@ -140,9 +162,9 @@ def _field(fields: Sequence[tuple[str, list[str]]], name: str, *, required: bool
     return values[0] if values else ""
 
 
-def _read_control(path: Path, zstd: Path | None) -> tuple[str, dict[str, tuple[bytes, int]]]:
+def _read_control(content: bytes, zstd: Path | None) -> tuple[str, dict[str, tuple[bytes, int]]]:
     members: dict[str, tuple[bytes, int]] = {}
-    with _open_archive(path, zstd) as archive:
+    with _open_archive(content, zstd) as archive:
         for member in archive:
             name = _member_path(member.name)
             if not name:
@@ -153,18 +175,18 @@ def _read_control(path: Path, zstd: Path | None) -> tuple[str, dict[str, tuple[b
                 raise ValueError(f"duplicate control member: {name}")
             members[name] = (_read_regular(archive, member), member.mode & 0o7777)
     if "control" not in members:
-        raise ValueError(f"package has no control file: {path}")
+        raise ValueError("package has no control file")
     paragraph = members["control"][0].decode("utf-8").strip("\n")
     if not paragraph or "\n\n" in paragraph:
-        raise ValueError(f"expected one control paragraph: {path}")
+        raise ValueError("expected one control paragraph")
     return paragraph, members
 
 
-def _read_payload(path: Path, zstd: Path | None) -> tuple[tuple[str, ...], dict[str, str]]:
+def _read_payload(data: bytes, zstd: Path | None) -> tuple[tuple[str, ...], dict[str, str]]:
     paths = {"/."}
     checksums: dict[str, str] = {}
     hardlinks: dict[str, str] = {}
-    with _open_archive(path, zstd) as archive:
+    with _open_archive(data, zstd) as archive:
         for member in archive:
             name = _member_path(member.name)
             if not name:
@@ -188,8 +210,12 @@ def _read_payload(path: Path, zstd: Path | None) -> tuple[tuple[str, ...], dict[
     return tuple(sorted(paths)), checksums
 
 
-def read_package(control: Path, data: Path, *, zstd: Path | None = None) -> Package:
-    record, members = _read_control(control, zstd)
+def read_package(deb: Path, *, zstd: Path | None = None) -> Package:
+    control, data = _read_deb(deb)
+    try:
+        record, members = _read_control(control, zstd)
+    except ValueError as error:
+        raise ValueError(f"{deb}: {error}") from error
     fields = _fields(record)
     name = _field(fields, "Package")
     architecture = _field(fields, "Architecture")
@@ -351,20 +377,16 @@ def write_tar(output: Path, files: dict[str, tuple[bytes, int]]) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "--package",
-        nargs=2,
-        action="append",
-        default=[],
-        metavar=("CONTROL", "DATA"),
+        "packages",
+        nargs="+",
+        metavar="DEB",
         type=Path,
-        help="A package's control and data archives; repeat for every unpacked package.",
+        help="The .deb file of every unpacked package.",
     )
     parser.add_argument("--zstd", type=Path, default=None)
     parser.add_argument("--output", required=True, type=Path)
     args = parser.parse_args()
-    if not args.package:
-        parser.error("at least one --package is required")
-    packages = [read_package(control, data, zstd=args.zstd) for control, data in args.package]
+    packages = [read_package(deb, zstd=args.zstd) for deb in args.packages]
     write_tar(args.output, build_dpkg_database(packages))
 
 

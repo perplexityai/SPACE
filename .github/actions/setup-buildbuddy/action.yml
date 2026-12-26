@@ -50,7 +50,7 @@ runs:
       uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
       with:
         path: ${{ runner.temp }}/bazel-repository-cache
-        key: ${{ inputs.download-cache-prefix || 'bazel-repo-download-cache-v1' }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.bazelversion', 'MODULE.bazel.lock') }}
+        key: ${{ inputs.download-cache-prefix || 'bazel-repo-download-cache-v1' }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.bazelversion', 'MODULE.bazel.lock', 'bazel/**/*_apt.lock.json', 'ui/tests/*_apt.lock.json') }}
     - id: download-cache-restore
       if: ${{ !(inputs.save-download-cache == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE') }}
       # Weakened Safeguards Are Justified: a scoped cache is optional; Bazel fetches missing inputs.
@@ -58,7 +58,7 @@ runs:
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ runner.temp }}/bazel-repository-cache
-        key: ${{ inputs.download-cache-prefix || 'bazel-repo-download-cache-v1' }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.bazelversion', 'MODULE.bazel.lock') }}
+        key: ${{ inputs.download-cache-prefix || 'bazel-repo-download-cache-v1' }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.bazelversion', 'MODULE.bazel.lock', 'bazel/**/*_apt.lock.json', 'ui/tests/*_apt.lock.json') }}
         restore-keys: |
           ${{ inputs.download-cache-prefix || 'bazel-repo-download-cache-v1' }}-${{ runner.os }}-${{ runner.arch }}-
     # A failed extraction can leave truncated files even when the cache
@@ -101,12 +101,12 @@ runs:
       uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
       with:
         path: ${{ runner.temp }}/bazel-repo-contents-cache
-        key: ${{ inputs.repo-cache-prefix }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.bazelversion', 'MODULE.bazel.lock') }}
+        key: ${{ inputs.repo-cache-prefix }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.bazelversion', 'MODULE.bazel.lock', 'bazel/**/*_apt.lock.json', 'ui/tests/*_apt.lock.json') }}
     - if: ${{ inputs.repo-cache == 'true' && !(inputs.save-repo-cache == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'perplexityai/SPACE') }}
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ runner.temp }}/bazel-repo-contents-cache
-        key: ${{ inputs.repo-cache-prefix }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.bazelversion', 'MODULE.bazel.lock') }}
+        key: ${{ inputs.repo-cache-prefix }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.bazelversion', 'MODULE.bazel.lock', 'bazel/**/*_apt.lock.json', 'ui/tests/*_apt.lock.json') }}
         restore-keys: |
           ${{ inputs.repo-cache-prefix }}-${{ runner.os }}-${{ runner.arch }}-
     - shell: bash

@@ -10,9 +10,9 @@ bazel_dep(name = "bazel_skylib", version = "1.9.2")
 bazel_dep(name = "e2fsprogs", version = "1.47.4.bcr.1")
 bazel_dep(name = "gazelle", version = "0.53.0")
 bazel_dep(name = "jemalloc", version = "5.3.0-bcr.4")
+bazel_dep(name = "perplexity_rules_distroless", version = "2.0.0")
 bazel_dep(name = "platforms", version = "1.1.0")
 bazel_dep(name = "rules_cc", version = "0.2.26")
-bazel_dep(name = "rules_distroless", version = "0.11.2")
 bazel_dep(name = "rules_go", version = "0.63.0")
 bazel_dep(name = "rules_python", version = "2.5.2")
 bazel_dep(name = "rules_rs", version = "0.1.0")
@@ -65,29 +65,13 @@ single_version_override(
     patches = ["//bazel/patches:aws-lc-windows-clang-cl.patch"],
 )
 
-# Pin rules_distroless to the perplexityai fork: v0.11.2 plus later upstream
-# fixes and commits not yet upstream. SPACE relies on these:
-# - bazel-contrib/rules_distroless#300 marks `deb_filemap` repos reproducible,
-#   so all `rules_distroless++apt+*` repos enter Bazel 9's
-#   `--repo_contents_cache` instead of re-downloading `.deb` packages on every
-#   CI run.
-# - bazel-contrib/rules_distroless#306 exports each dependency set's transitive
-#   package archives (`resolved_packages.bzl`), so //bazel/seed:dpkg_database
-#   can write the dpkg `info/` files for every unpacked package, which
-#   `dpkg_status` does not include.
-# - A dependency on a name resolves to the package with that name before any
-#   package that only provides it, as in APT, and a required package resolves
-#   to its newest build across suites, including `-security`. The lockfile pins
-#   the package indices, not the resolved sets, so these rules decide which
-#   packages the images contain.
-# - Its dependencies support Bazel 9, so downstream modules need no
-#   aspect_bazel_lib version floor to build //bazel/seed.
-# Return to the upstream module once a BCR release includes all of these.
+# perplexity_rules_distroless is not in the Bazel Central Registry yet. Remove
+# this override once a BCR release exists.
 archive_override(
-    module_name = "rules_distroless",
-    integrity = "sha256-FZxJNHfNUlxBOl+s/oco9HFzZbhM+hrAzwjp5hxqLQU=",
-    strip_prefix = "rules_distroless-feeba15bde6892772a4581fecdab826c6c42b6ca",
-    urls = ["https://github.com/perplexityai/rules_distroless/archive/feeba15bde6892772a4581fecdab826c6c42b6ca.tar.gz"],
+    module_name = "perplexity_rules_distroless",
+    integrity = "sha256-tzkQCtVO3xHaKDMSgPR/qwwqL0pjX+DeQ3CZfyfoXCg=",
+    strip_prefix = "rules_distroless-16821e094918084e6e7a4c52c98c5428462e839b",
+    urls = ["https://github.com/perplexityai/rules_distroless/archive/16821e094918084e6e7a4c52c98c5428462e839b.tar.gz"],
 )
 
 single_version_override(
@@ -916,128 +900,28 @@ http_archive(
 )
 
 # Worker runtime image dependencies (matches docker/Dockerfile.worker):
-# pinned Ubuntu 24.04 apt packages via rules_distroless, e2fsprogs v1.47.4 from
-# BCR, native rules_cc source archives for btrfs-progs v7.3 and util-linux
-# (libblkid/libuuid), and the pinned AWS CLI v2.27.41 binary bundle.
-apt = use_extension("@rules_distroless//apt:extensions.bzl", "apt", dev_dependency = True)
-apt.sources_list(
-    # rules_distroless >= 0.10 requires either gpg_keys or explicit allow_unsigned;
-    # MODULE.bazel.lock pins the snapshot.ubuntu.com indices by SHA-256, and those
-    # indices pin every .deb.
-    allow_unsigned = True,
-    architectures = ["amd64"],
-    components = [
-        "main",
-        "universe",
-    ],
-    suites = [
-        "noble",
-        "noble-updates",
-        "noble-security",
-    ],
-    types = ["deb"],
-    uris = ["https://snapshot.ubuntu.com/ubuntu/20261201T000000Z"],
-)
-apt.install(
-    dependency_set = "worker_noble_apt",
-    packages = [
-        "btrfs-progs",
-        "ca-certificates",
-        "containerd",
-        "cryptsetup-bin",
-        "dmsetup",
-        "e2fsprogs",
-        "iproute2",
-        "kmod",
-        "nftables",
-        "openssh-client",
-        "procps",
-        # Require the concrete package, not sudo-ldap's unversioned Provides.
-        "sudo (= 1.9.15p5-3ubuntu5.24.04.4)",
-        "util-linux",
-    ],
-    suites = [
-        "noble",
-        "noble-updates",
-        "noble-security",
-    ],
+# pinned Ubuntu 24.04 apt packages via perplexity_rules_distroless, e2fsprogs
+# v1.47.4 from BCR, native rules_cc source archives for btrfs-progs v7.3 and
+# util-linux (libblkid/libuuid), and the pinned AWS CLI v2.27.41 binary bundle.
+apt = use_extension("@perplexity_rules_distroless//apt:extensions.bzl", "apt", dev_dependency = True)
+apt.from_lock(
+    name = "worker_noble_apt",
+    lock = "//bazel/worker:worker_noble_apt.lock.json",
+    manifest = "//bazel/worker:worker_noble_apt.yaml",
 )
 use_repo(apt, "worker_noble_apt")
 
 # Hermetic Firecracker seed rootfs packages (Ubuntu 26.04 resolute) via
-# rules_distroless. Matches templates/firecracker/recipes/seed.toml: the
-# snapshot timestamp tracks the recipe's minimal cloud image date
-# (release-20260908), so both seed paths resolve the same archive state.
+# perplexity_rules_distroless. Matches templates/firecracker/recipes/seed.toml:
+# the snapshot timestamp in the manifest tracks the recipe's minimal cloud image
+# date (release-20260908), so both seed paths resolve the same archive state.
 # Non-dev so downstream modules can build @space//bazel/seed:rootfs; the other
 # apt dependency sets stay on the dev-only proxy above.
-seed_apt = use_extension("@rules_distroless//apt:extensions.bzl", "apt")
-seed_apt.sources_list(
-    allow_unsigned = True,
-    architectures = [
-        "amd64",
-        "arm64",
-    ],
-    components = [
-        "main",
-        "universe",
-    ],
-    suites = [
-        "resolute",
-        "resolute-updates",
-        "resolute-security",
-    ],
-    types = ["deb"],
-    uris = ["https://snapshot.ubuntu.com/ubuntu/20260908T000000Z"],
-)
-seed_apt.install(
-    dependency_set = "seed_resolute_apt",
-    packages = [
-        "apt",
-        "base-files",
-        "base-passwd",
-        "bash",
-        "ca-certificates",
-        "coreutils",
-        "curl",
-        "dash",
-        "diffutils",
-        "dpkg",
-        "findutils",
-        "gnu-coreutils",
-        "grep",
-        "gzip",
-        "hostname",
-        "iproute2",
-        "iputils-ping",
-        "kmod",
-        "libc-bin",
-        "libpam-modules",
-        "libpam-modules-bin",
-        "libpam-runtime",
-        "login",
-        "mawk",
-        "mount",
-        "ncurses-base",
-        "netbase",
-        "openssh-client",
-        "openssh-server",
-        "passwd",
-        "procps",
-        "python3",
-        "sed",
-        "sudo",
-        "sudo-rs",
-        "systemd",
-        "systemd-sysv",
-        "tar",
-        "tzdata",
-        "util-linux",
-    ],
-    suites = [
-        "resolute",
-        "resolute-updates",
-        "resolute-security",
-    ],
+seed_apt = use_extension("@perplexity_rules_distroless//apt:extensions.bzl", "apt")
+seed_apt.from_lock(
+    name = "seed_resolute_apt",
+    lock = "//bazel/seed:seed_resolute_apt.lock.json",
+    manifest = "//bazel/seed:seed_resolute_apt.yaml",
 )
 use_repo(seed_apt, "seed_resolute_apt")
 
@@ -1150,93 +1034,22 @@ http_file(
 # Hermetic Firecracker guest kernel build toolchain and QEMU boot-smoke runtime
 # (Ubuntu 22.04 jammy, glibc 2.35, matching the RBE executor image so extracted
 # binaries execute natively on RBE and newer Linux hosts without Docker).
-apt.sources_list(
-    allow_unsigned = True,
-    architectures = ["amd64"],
-    components = [
-        "main",
-        "universe",
-    ],
-    suites = [
-        "jammy",
-        "jammy-updates",
-        "jammy-security",
-    ],
-    types = ["deb"],
-    uris = ["https://snapshot.ubuntu.com/ubuntu/20260401T000000Z"],
+apt.from_lock(
+    name = "guest_kernel_toolchain_apt",
+    lock = "//bazel/guest_kernel:guest_kernel_toolchain_apt.lock.json",
+    manifest = "//bazel/guest_kernel:guest_kernel_toolchain_apt.yaml",
 )
-apt.install(
-    dependency_set = "guest_kernel_toolchain_apt",
-    packages = [
-        "bash",
-        "bc",
-        "binutils",
-        "binutils-aarch64-linux-gnu",
-        "bison",
-        "coreutils",
-        "diffutils",
-        "dwarves",
-        "findutils",
-        "flex",
-        "gcc",
-        "gcc-aarch64-linux-gnu",
-        "grep",
-        "gzip",
-        "libc6-dev",
-        "libelf-dev",
-        "libssl-dev",
-        "m4",
-        "make",
-        "mawk",
-        "openssl",
-        "perl",
-        "pkg-config",
-        "python3",
-        "sed",
-        "tar",
-        "xz-utils",
-    ],
-    suites = [
-        "jammy",
-        "jammy-updates",
-        "jammy-security",
-    ],
-)
-apt.install(
-    dependency_set = "guest_kernel_qemu_apt",
-    packages = [
-        "qemu-system-arm",
-        "qemu-system-x86",
-    ],
-    suites = [
-        "jammy",
-        "jammy-updates",
-        "jammy-security",
-    ],
+apt.from_lock(
+    name = "guest_kernel_qemu_apt",
+    lock = "//bazel/guest_kernel:guest_kernel_qemu_apt.lock.json",
+    manifest = "//bazel/guest_kernel:guest_kernel_qemu_apt.yaml",
 )
 use_repo(apt, "guest_kernel_qemu_apt", "guest_kernel_toolchain_apt")
 
 # Standalone UI test runtime using the Jammy amd64 snapshot above.
-apt.install(
-    dependency_set = "ui_chromium_apt",
-    packages = [
-        "fonts-liberation",
-        # Pin ALSA itself, not liboss4-salsa-asound2's virtual Provides.
-        "libasound2 (= 1.2.6.1-1ubuntu1.1)",
-        "libatk-bridge2.0-0",
-        "libgbm1",
-        "libnss3",
-        "libudev1",
-        "libxcomposite1",
-        "libxdamage1",
-        "libxfixes3",
-        "libxkbcommon0",
-        "libxrandr2",
-    ],
-    suites = [
-        "jammy",
-        "jammy-updates",
-        "jammy-security",
-    ],
+apt.from_lock(
+    name = "ui_chromium_apt",
+    lock = "//ui/tests:ui_chromium_apt.lock.json",
+    manifest = "//ui/tests:ui_chromium_apt.yaml",
 )
 use_repo(apt, "ui_chromium_apt")

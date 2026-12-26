@@ -1,4 +1,4 @@
-"""Extract and relocate a rules_distroless apt flat tarball into a hermetic sysroot."""
+"""Extract and relocate a apt rootfs tarball into a hermetic sysroot."""
 
 from __future__ import annotations
 
@@ -44,7 +44,7 @@ def _unlink_if_exists(path: Path) -> None:
 
 
 def extract_deb_flat_tar(tar_path: Path, sysroot: Path) -> None:
-    """Extract a rules_distroless :flat tarball into sysroot with relative symlinks."""
+    """Extract a :rootfs tarball into sysroot with relative symlinks."""
     sysroot = sysroot.resolve()
     sysroot.mkdir(parents=True, exist_ok=True)
 

@@ -1,0 +1,1631 @@
+{
+  "version": 2,
+  "kind": "distroless-lock",
+  "manifest_sha256": "cd532b93f133f838b181778a1ba7cd1c2bcaec45b885457757b82744d48e6639",
+  "mergedusr": false,
+  "sources": [
+    {
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20261201T000000Z"
+      ],
+      "suite": "noble",
+      "components": [
+        "main",
+        "universe"
+      ],
+      "architectures": [
+        "amd64"
+      ],
+      "indices": [
+        {
+          "path": "dists/noble/main/binary-amd64/Packages.xz",
+          "sha256": "2a6a199e1031a5c279cb346646d594993f35b1c03dd4a82aaa0323980dd92451",
+          "size": 1401160
+        },
+        {
+          "path": "dists/noble/universe/binary-amd64/Packages.xz",
+          "sha256": "ba9057fa1b91438cc8a1d26808d00c85389fe101d0c1496254df97236405599a",
+          "size": 15037908
+        }
+      ]
+    },
+    {
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20261201T000000Z"
+      ],
+      "suite": "noble-updates",
+      "components": [
+        "main",
+        "universe"
+      ],
+      "architectures": [
+        "amd64"
+      ],
+      "indices": [
+        {
+          "path": "dists/noble-updates/main/binary-amd64/Packages.xz",
+          "sha256": "806efb4b9531d7c19e1a7b097c1c8322ca41dc05bdb4eecccf39ee96322920be",
+          "size": 1506356
+        },
+        {
+          "path": "dists/noble-updates/universe/binary-amd64/Packages.xz",
+          "sha256": "49f9310da25cda3c3dbff9d429b0b5c5569b651eb1133418bbbb00eb41bb00d5",
+          "size": 1724904
+        }
+      ]
+    },
+    {
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20261201T000000Z"
+      ],
+      "suite": "noble-security",
+      "components": [
+        "main",
+        "universe"
+      ],
+      "architectures": [
+        "amd64"
+      ],
+      "indices": [
+        {
+          "path": "dists/noble-security/main/binary-amd64/Packages.xz",
+          "sha256": "8c919bcfceee106e13fcc4f94fd82bbb74319362720a9d983002ee2caa2f894a",
+          "size": 1244520
+        },
+        {
+          "path": "dists/noble-security/universe/binary-amd64/Packages.xz",
+          "sha256": "c4ac83c6bd26bfd658e26e03619440558a07c5447198bae9c1f4eac17884a3b5",
+          "size": 1241796
+        }
+      ]
+    }
+  ],
+  "requested": {
+    "amd64": [
+      "noble-updates/ca-certificates:amd64=20261130ubuntu0.24.04.1",
+      "noble-updates/containerd:amd64=2.2.1-0ubuntu1~24.04.4",
+      "noble-updates/cryptsetup-bin:amd64=2:2.7.0-1ubuntu4.2",
+      "noble-updates/dmsetup:amd64=2:1.02.185-3ubuntu3.2",
+      "noble-updates/e2fsprogs:amd64=1.47.0-2.4~exp1ubuntu4.1",
+      "noble-updates/iproute2:amd64=6.1.0-1ubuntu6.4",
+      "noble-updates/kmod:amd64=31+20240202-2ubuntu7.2",
+      "noble-updates/nftables:amd64=1.0.9-1ubuntu0.1",
+      "noble-updates/openssh-client:amd64=1:9.6p1-3ubuntu13.20",
+      "noble-updates/procps:amd64=2:4.0.4-4ubuntu3.3",
+      "noble-updates/sudo:amd64=1.9.15p5-3ubuntu5.24.04.4",
+      "noble-updates/util-linux:amd64=2.39.3-9ubuntu6.6",
+      "noble/btrfs-progs:amd64=6.6.3-1.1build2"
+    ]
+  },
+  "packages": {
+    "noble-updates/ca-certificates:amd64=20261130ubuntu0.24.04.1": {
+      "name": "ca-certificates",
+      "version": "20261130ubuntu0.24.04.1",
+      "suite": "noble-updates",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20261201T000000Z/pool/main/c/ca-certificates/ca-certificates_20261130ubuntu0.24.04.1_all.deb"
+      ],
+      "sha256": "6feae1120bdccd6ed2c8895b965f83868e6d9bbe02ea95a37c1546ac86608364",
+      "size": 131432,
+      "control": "Package: ca-certificates\nPriority: important\nSection: misc\nInstalled-Size: 314\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nArchitecture: all\nVersion: 20261130ubuntu0.24.04.1\nDepends: openssl (>= 1.1.1), debconf (>= 0.5) | debconf-2.0\nEnhances: openssl\nBreaks: ca-certificates-java (<< 20210218)\nDescription: Common CA certificates\nMulti-Arch: foreign\nOriginal-Maintainer: Julien Cristau <jcristau@debian.org>\nOrigin: Ubuntu\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nTask: cloud-minimal, minimal, server-minimal\n",
+      "depends_on": [
+        "noble-updates/openssl:amd64=3.0.13-0ubuntu3.16",
+        "noble/debconf:amd64=1.5.86ubuntu1"
+      ]
+    },
+    "noble-updates/containerd:amd64=2.2.1-0ubuntu1~24.04.4": {
+      "name": "containerd",
+      "version": "2.2.1-0ubuntu1~24.04.4",
+      "suite": "noble-updates",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20261201T000000Z/pool/main/c/containerd-app/containerd_2.2.1-0ubuntu1~24.04.4_amd64.deb"
+      ],
+      "sha256": "213089e5957d1ea6554b312f8e69869229017fc962ef4f6950228d7160fef2e9",
+      "size": 28151546,
+      "control": "Package: containerd\nSource: containerd-app\nPriority: optional\nSection: admin\nInstalled-Size: 100821\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nArchitecture: amd64\nVersion: 2.2.1-0ubuntu1~24.04.4\nDepends: runc, libc6 (>= 2.34)\nBreaks: docker.io (<< 19.03.13-0ubuntu4)\nHomepage: https://containerd.io\nDescription: daemon to control runC\nBuilt-Using: golang-1.24 (= 1.24.13-2~24.04.1)\nOrigin: Ubuntu\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\n",
+      "depends_on": [
+        "noble-updates/libc6:amd64=2.39-0ubuntu8.12",
+        "noble-updates/runc:amd64=1.3.4-0ubuntu1~24.04.1"
+      ]
+    },
+    "noble-updates/cryptsetup-bin:amd64=2:2.7.0-1ubuntu4.2": {
+      "name": "cryptsetup-bin",
+      "version": "2:2.7.0-1ubuntu4.2",
+      "suite": "noble-updates",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20261201T000000Z/pool/main/c/cryptsetup/cryptsetup-bin_2.7.0-1ubuntu4.2_amd64.deb"
+      ],
+      "sha256": "63fc1b21893ddcbc85968cf06d6c321d77ad062fa6210c029b0554aaade04eab",
+      "size": 210524,
+      "control": "Package: cryptsetup-bin\nSource: cryptsetup\nPriority: optional\nSection: admin\nInstalled-Size: 604\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nArchitecture: amd64\nVersion: 2:2.7.0-1ubuntu4.2\nDepends: libblkid1 (>= 2.24.2), libc6 (>= 2.38), libcryptsetup12 (>= 2:2.7), libpopt0 (>= 1.14), libuuid1 (>= 2.16)\nHomepage: https://gitlab.com/cryptsetup/cryptsetup\nDescription: disk encryption support - command line tools\nMulti-Arch: foreign\nOriginal-Maintainer: Debian Cryptsetup Team <pkg-cryptsetup-devel@alioth-lists.debian.net>\nOrigin: Ubuntu\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nTask: ubuntu-live, cloud-image, cloud-image, server-minimal, server, ubuntu-server-raspi, kubuntu-desktop, kubuntu-full, xubuntu-live, lubuntu-live, ubuntustudio-desktop, ubuntukylin-live, ubuntu-mate-live, ubuntu-budgie-live, ubuntu-unity-live, edubuntu-live, ubuntucinnamon-live\n",
+      "depends_on": [
+        "noble-updates/libblkid1:amd64=2.39.3-9ubuntu6.6",
+        "noble-updates/libc6:amd64=2.39-0ubuntu8.12",
+        "noble-updates/libcryptsetup12:amd64=2:2.7.0-1ubuntu4.2",
+        "noble-updates/libuuid1:amd64=2.39.3-9ubuntu6.6",
+        "noble/libpopt0:amd64=1.19+dfsg-1build1"
+      ]
+    },
+    "noble-updates/dmsetup:amd64=2:1.02.185-3ubuntu3.2": {
+      "name": "dmsetup",
+      "version": "2:1.02.185-3ubuntu3.2",
+      "suite": "noble-updates",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20261201T000000Z/pool/main/l/lvm2/dmsetup_1.02.185-3ubuntu3.2_amd64.deb"
+      ],
+      "sha256": "25619bad426e6ea795bf441c929f3c444ddf15c08740841ccc214951ce7ab6f8",
+      "size": 79182,
+      "control": "Package: dmsetup\nSource: lvm2 (2.03.16-3ubuntu3.2)\nPriority: important\nSection: admin\nInstalled-Size: 253\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nArchitecture: amd64\nVersion: 2:1.02.185-3ubuntu3.2\nDepends: libc6 (>= 2.38), libdevmapper1.02.1 (>= 2:1.02.181)\nHomepage: https://sourceware.org/lvm2/\nDescription: Linux Kernel Device Mapper userspace library\nMulti-Arch: foreign\nOriginal-Maintainer: Debian LVM Team <team+lvm@tracker.debian.org>\nOrigin: Ubuntu\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nTask: cloud-minimal, minimal, server-minimal\n",
+      "depends_on": [
+        "noble-updates/libc6:amd64=2.39-0ubuntu8.12",
+        "noble-updates/libdevmapper1.02.1:amd64=2:1.02.185-3ubuntu3.2"
+      ]
+    },
+    "noble-updates/e2fsprogs:amd64=1.47.0-2.4~exp1ubuntu4.1": {
+      "name": "e2fsprogs",
+      "version": "1.47.0-2.4~exp1ubuntu4.1",
+      "suite": "noble-updates",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20261201T000000Z/pool/main/e/e2fsprogs/e2fsprogs_1.47.0-2.4~exp1ubuntu4.1_amd64.deb"
+      ],
+      "sha256": "1d0fb19dcf14316d04602260871dba3c1441c0ecf3c3bde54eacba35dcc5a40b",
+      "size": 600736,
+      "control": "Package: e2fsprogs\nPriority: required\nSection: admin\nInstalled-Size: 1504\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nArchitecture: amd64\nVersion: 1.47.0-2.4~exp1ubuntu4.1\nRecommends: e2fsprogs-l10n\nSuggests: gpart, parted, fuse2fs, e2fsck-static\nDepends: logsave\nPre-Depends: libblkid1 (>= 2.36), libc6 (>= 2.38), libcom-err2 (>= 1.43.9), libext2fs2t64 (= 1.47.0-2.4~exp1ubuntu4.1), libss2 (>= 1.38), libuuid1 (>= 2.16)\nHomepage: http://e2fsprogs.sourceforge.net\nDescription: ext2/ext3/ext4 file system utilities\nMulti-Arch: foreign\nImportant: yes\nOriginal-Maintainer: Theodore Y. Ts'o <tytso@mit.edu>\nOrigin: Ubuntu\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nTask: cloud-minimal, minimal, server-minimal\n",
+      "depends_on": [
+        "noble-updates/libblkid1:amd64=2.39.3-9ubuntu6.6",
+        "noble-updates/libc6:amd64=2.39-0ubuntu8.12",
+        "noble-updates/libcom-err2:amd64=1.47.0-2.4~exp1ubuntu4.1",
+        "noble-updates/libext2fs2t64:amd64=1.47.0-2.4~exp1ubuntu4.1",
+        "noble-updates/libss2:amd64=1.47.0-2.4~exp1ubuntu4.1",
+        "noble-updates/libuuid1:amd64=2.39.3-9ubuntu6.6",
+        "noble-updates/logsave:amd64=1.47.0-2.4~exp1ubuntu4.1"
+      ]
+    },
+    "noble-updates/gcc-14-base:amd64=14.2.0-4ubuntu2~24.04.1": {
+      "name": "gcc-14-base",
+      "version": "14.2.0-4ubuntu2~24.04.1",
+      "suite": "noble-updates",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20261201T000000Z/pool/main/g/gcc-14/gcc-14-base_14.2.0-4ubuntu2~24.04.1_amd64.deb"
+      ],
+      "sha256": "b95c172411a7fdae70307cf33a9f5320ba5e056b556454543dd5b679d5ce1c4f",
+      "size": 51014,
+      "control": "Package: gcc-14-base\nSource: gcc-14\nPriority: required\nSection: libs\nInstalled-Size: 113\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nArchitecture: amd64\nVersion: 14.2.0-4ubuntu2~24.04.1\nBreaks: gnat (<< 7)\nHomepage: http://gcc.gnu.org/\nDescription: GCC, the GNU Compiler Collection (base package)\nMulti-Arch: same\nOriginal-Maintainer: Debian GCC Maintainers <debian-gcc@lists.debian.org>\nOrigin: Ubuntu\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nTask: cloud-minimal, minimal, server-minimal\n",
+      "depends_on": []
+    },
+    "noble-updates/iproute2:amd64=6.1.0-1ubuntu6.4": {
+      "name": "iproute2",
+      "version": "6.1.0-1ubuntu6.4",
+      "suite": "noble-updates",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20261201T000000Z/pool/main/i/iproute2/iproute2_6.1.0-1ubuntu6.4_amd64.deb"
+      ],
+      "sha256": "f6c91ec6dba02f8965c88f901205c7db72bc8bf38ef1fdfaaee51030dfa145ea",
+      "size": 1119922,
+      "control": "Package: iproute2\nPriority: important\nSection: net\nInstalled-Size: 3033\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nArchitecture: amd64\nVersion: 6.1.0-1ubuntu6.4\nRecommends: libatm1t64 (>= 2.4.1-17~)\nReplaces: iproute\nSuggests: iproute2-doc, python3:any\nProvides: arpd\nDepends: debconf (>= 0.5) | debconf-2.0, libbpf1 (>= 1:0.6.0), libc6 (>= 2.38), libcap2 (>= 1:2.10), libdb5.3t64, libelf1t64 (>= 0.131), libmnl0 (>= 1.0.3-4~), libselinux1 (>= 3.1~), libxtables12 (>= 1.6.0+snapshot20161117), libcap2-bin\nConflicts: arpd, iproute (<< 20130000-1)\nHomepage: https://wiki.linuxfoundation.org/networking/iproute2\nDescription: networking and traffic control tools\nMulti-Arch: foreign\nOriginal-Maintainer: Debian Kernel Team <debian-kernel@lists.debian.org>\nOrigin: Ubuntu\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nTask: cloud-minimal, minimal, server-minimal\n",
+      "depends_on": [
+        "noble-updates/libc6:amd64=2.39-0ubuntu8.12",
+        "noble-updates/libcap2-bin:amd64=1:2.66-5ubuntu2.4",
+        "noble-updates/libcap2:amd64=1:2.66-5ubuntu2.4",
+        "noble-updates/libelf1t64:amd64=0.190-1.1ubuntu0.2",
+        "noble-updates/libselinux1:amd64=3.5-2ubuntu2.1",
+        "noble/debconf:amd64=1.5.86ubuntu1",
+        "noble/libbpf1:amd64=1:1.3.0-2build2",
+        "noble/libdb5.3t64:amd64=5.3.28+dfsg2-7",
+        "noble/libmnl0:amd64=1.0.5-2build1",
+        "noble/libxtables12:amd64=1.8.10-3ubuntu2"
+      ]
+    },
+    "noble-updates/kmod:amd64=31+20240202-2ubuntu7.2": {
+      "name": "kmod",
+      "version": "31+20240202-2ubuntu7.2",
+      "suite": "noble-updates",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20261201T000000Z/pool/main/k/kmod/kmod_31+20240202-2ubuntu7.2_amd64.deb"
+      ],
+      "sha256": "687693dfad23c96570d96a1c7cc1b8709d31a93f82ac765a11b2bd9130f1dfae",
+      "size": 101742,
+      "control": "Package: kmod\nPriority: important\nSection: admin\nInstalled-Size: 253\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nArchitecture: amd64\nVersion: 31+20240202-2ubuntu7.2\nDepends: libc6 (>= 2.38), liblzma5 (>= 5.4.5-0.2), libssl3t64 (>= 3.0.0), libzstd1 (>= 1.5.5), libkmod2 (= 31+20240202-2ubuntu7.2)\nDescription: tools for managing Linux kernel modules\nMulti-Arch: foreign\nOriginal-Maintainer: Marco d'Itri <md@linux.it>\nOrigin: Ubuntu\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nTask: cloud-minimal, minimal, server-minimal\n",
+      "depends_on": [
+        "noble-updates/libc6:amd64=2.39-0ubuntu8.12",
+        "noble-updates/libkmod2:amd64=31+20240202-2ubuntu7.2",
+        "noble-updates/liblzma5:amd64=5.6.1+really5.4.5-1ubuntu0.4",
+        "noble-updates/libssl3t64:amd64=3.0.13-0ubuntu3.16",
+        "noble-updates/libzstd1:amd64=1.5.5+dfsg2-2build1.1"
+      ]
+    },
+    "noble-updates/libapparmor1:amd64=4.0.1really4.0.1-0ubuntu0.24.04.9": {
+      "name": "libapparmor1",
+      "version": "4.0.1really4.0.1-0ubuntu0.24.04.9",
+      "suite": "noble-updates",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20261201T000000Z/pool/main/a/apparmor/libapparmor1_4.0.1really4.0.1-0ubuntu0.24.04.9_amd64.deb"
+      ],
+      "sha256": "75b570d7517e24c3693c4503b4691ac1fd82934d93faa91460309f22104c5617",
+      "size": 51476,
+      "control": "Package: libapparmor1\nSource: apparmor\nPriority: important\nSection: libs\nInstalled-Size: 120\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nArchitecture: amd64\nVersion: 4.0.1really4.0.1-0ubuntu0.24.04.9\nReplaces: libapparmor-perl (<< 3.0.3-3)\nDepends: libc6 (>= 2.38)\nBreaks: libapparmor-perl (<< 3.0.3-3)\nHomepage: https://apparmor.net/\nDescription: changehat AppArmor library\nMulti-Arch: same\nOriginal-Maintainer: Debian AppArmor Team <pkg-apparmor-team@lists.alioth.debian.org>\nOrigin: Ubuntu\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nTask: cloud-minimal, minimal, server-minimal\n",
+      "depends_on": [
+        "noble-updates/libc6:amd64=2.39-0ubuntu8.12"
+      ]
+    },
+    "noble-updates/libaudit-common:amd64=1:3.1.2-2.1ubuntu0.1": {
+      "name": "libaudit-common",
+      "version": "1:3.1.2-2.1ubuntu0.1",
+      "suite": "noble-updates",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20261201T000000Z/pool/main/a/audit/libaudit-common_3.1.2-2.1ubuntu0.1_all.deb"
+      ],
+      "sha256": "b1b6fca3f7ed86db971c073352a6741f1f60f4a94eeb2c1eb0aca8a7e4b11660",
+      "size": 5948,
+      "control": "Package: libaudit-common\nSource: audit\nPriority: required\nSection: libs\nInstalled-Size: 18\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nArchitecture: all\nVersion: 1:3.1.2-2.1ubuntu0.1\nHomepage: https://people.redhat.com/sgrubb/audit/\nDescription: Dynamic library for security auditing - common files\nMulti-Arch: foreign\nOriginal-Maintainer: Laurent Bigonville <bigon@debian.org>\nOrigin: Ubuntu\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nTask: cloud-minimal, minimal, server-minimal\n",
+      "depends_on": []
+    },
+    "noble-updates/libaudit1:amd64=1:3.1.2-2.1ubuntu0.1": {
+      "name": "libaudit1",
+      "version": "1:3.1.2-2.1ubuntu0.1",
+      "suite": "noble-updates",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20261201T000000Z/pool/main/a/audit/libaudit1_3.1.2-2.1ubuntu0.1_amd64.deb"
+      ],
+      "sha256": "326a55fce45a620f12b98baf581fb037eb0fcea1ab3969c54cf177f51be8abfe",
+      "size": 47082,
+      "control": "Package: libaudit1\nSource: audit\nPriority: required\nSection: libs\nInstalled-Size: 152\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nArchitecture: amd64\nVersion: 1:3.1.2-2.1ubuntu0.1\nDepends: libaudit-common (>= 1:3.1.2-2.1ubuntu0.1), libc6 (>= 2.38), libcap-ng0 (>= 0.7.9)\nHomepage: https://people.redhat.com/sgrubb/audit/\nDescription: Dynamic library for security auditing\nMulti-Arch: same\nOriginal-Maintainer: Laurent Bigonville <bigon@debian.org>\nOrigin: Ubuntu\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nTask: cloud-minimal, minimal, server-minimal\n",
+      "depends_on": [
+        "noble-updates/libaudit-common:amd64=1:3.1.2-2.1ubuntu0.1",
+        "noble-updates/libc6:amd64=2.39-0ubuntu8.12",
+        "noble/libcap-ng0:amd64=0.8.4-2build2"
+      ]
+    },
+    "noble-updates/libblkid1:amd64=2.39.3-9ubuntu6.6": {
+      "name": "libblkid1",
+      "version": "2.39.3-9ubuntu6.6",
+      "suite": "noble-updates",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20261201T000000Z/pool/main/u/util-linux/libblkid1_2.39.3-9ubuntu6.6_amd64.deb"
+      ],
+      "sha256": "3bcf169cd65e2539059b2287924090fc629f9bf90f595fc25465a7efe950ee82",
+      "size": 124124,
+      "control": "Package: libblkid1\nSource: util-linux\nPriority: required\nSection: libs\nInstalled-Size: 290\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nArchitecture: amd64\nVersion: 2.39.3-9ubuntu6.6\nDepends: libc6 (>= 2.38)\nHomepage: https://www.kernel.org/pub/linux/utils/util-linux/\nDescription: block device ID library\nMulti-Arch: same\nOriginal-Maintainer: util-linux packagers <util-linux@packages.debian.org>\nOrigin: Ubuntu\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nTask: cloud-minimal, minimal, server-minimal\n",
+      "depends_on": [
+        "noble-updates/libc6:amd64=2.39-0ubuntu8.12"
+      ]
+    },
+    "noble-updates/libbsd0:amd64=0.12.1-1build1.1": {
+      "name": "libbsd0",
+      "version": "0.12.1-1build1.1",
+      "suite": "noble-updates",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20261201T000000Z/pool/main/libb/libbsd/libbsd0_0.12.1-1build1.1_amd64.deb"
+      ],
+      "sha256": "f3857b0863ac5cfd4263e9bf6cfb1d4be88d5321e4070d5bc2b62b0949e6c86f",
+      "size": 41238,
+      "control": "Package: libbsd0\nSource: libbsd\nPriority: important\nSection: libs\nInstalled-Size: 127\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nArchitecture: amd64\nVersion: 0.12.1-1build1.1\nDepends: libc6 (>= 2.38), libmd0 (>= 1.0.3-2)\nHomepage: https://libbsd.freedesktop.org/\nDescription: utility functions from BSD systems - shared library\nMulti-Arch: same\nOriginal-Maintainer: Guillem Jover <guillem@debian.org>\nOrigin: Ubuntu\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nTask: cloud-minimal, minimal, server-minimal\n",
+      "depends_on": [
+        "noble-updates/libc6:amd64=2.39-0ubuntu8.12",
+        "noble-updates/libmd0:amd64=1.1.0-2build1.1"
+      ]
+    },
+    "noble-updates/libbz2-1.0:amd64=1.0.8-5.1ubuntu0.1": {
+      "name": "libbz2-1.0",
+      "version": "1.0.8-5.1ubuntu0.1",
+      "suite": "noble-updates",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20261201T000000Z/pool/main/b/bzip2/libbz2-1.0_1.0.8-5.1ubuntu0.1_amd64.deb"
+      ],
+      "sha256": "36ee08b00b1ee5018b2fce02881b7d2d73c9b4e32990bde3388400d86c48126a",
+      "size": 34562,
+      "control": "Package: libbz2-1.0\nSource: bzip2\nPriority: required\nSection: libs\nInstalled-Size: 95\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nArchitecture: amd64\nVersion: 1.0.8-5.1ubuntu0.1\nDepends: libc6 (>= 2.4)\nHomepage: https://sourceware.org/bzip2/\nDescription: high-quality block-sorting file compressor library - runtime\nMulti-Arch: same\nOriginal-Maintainer: Anibal Monsalve Salazar <anibal@debian.org>\nOrigin: Ubuntu\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nTask: cloud-minimal, minimal, server-minimal\n",
+      "depends_on": [
+        "noble-updates/libc6:amd64=2.39-0ubuntu8.12"
+      ]
+    },
+    "noble-updates/libc6:amd64=2.39-0ubuntu8.12": {
+      "name": "libc6",
+      "version": "2.39-0ubuntu8.12",
+      "suite": "noble-updates",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20261201T000000Z/pool/main/g/glibc/libc6_2.39-0ubuntu8.12_amd64.deb"
+      ],
+      "sha256": "d821b41fc59cb4978ecd53bc83e5c964ac15d305c8d2ac4c8a35aebe55010fb9",
+      "size": 3264258,
+      "control": "Package: libc6\nSource: glibc\nPriority: required\nSection: libs\nInstalled-Size: 13433\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nArchitecture: amd64\nVersion: 2.39-0ubuntu8.12\nRecommends: libidn2-0 (>= 2.0.5~)\nReplaces: libc6-amd64\nSuggests: glibc-doc, debconf | debconf-2.0, locales, libnss-nis, libnss-nisplus\nDepends: libgcc-s1\nBreaks: chrony (<< 4.2-3~), cyrus-imapd (<< 3.6.1-2ubuntu1), fakechroot (<< 2.19-3.5), firefox (<< 91~), firefox-esr (<< 91~), gnumach-image-1.8-486 (<< 2:1.8+git20210923~), gnumach-image-1.8-486-dbg (<< 2:1.8+git20210923~), gnumach-image-1.8-xen-486 (<< 2:1.8+git20210923~), gnumach-image-1.8-xen-486-dbg (<< 2:1.8+git20210923~), hurd (<< 1:0.9.git20220301-2), locales (<< 2.39), locales-all (<< 2.39), nscd (<< 2.39), python3-iptables (<< 1.0.0-2), scipy (<< 1.10.1-10build1), tinydns (<< 1:1.05-14), valgrind (<< 1:3.19.0-1~)\nHomepage: https://www.gnu.org/software/libc/libc.html\nDescription: GNU C Library: Shared libraries\nMulti-Arch: same\nOriginal-Maintainer: GNU Libc Maintainers <debian-glibc@lists.debian.org>\nOriginal-Vcs-Browser: https://salsa.debian.org/glibc-team/glibc\nOriginal-Vcs-Git: https://salsa.debian.org/glibc-team/glibc.git\nOrigin: Ubuntu\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nTask: cloud-minimal, minimal, server-minimal\n",
+      "depends_on": [
+        "noble-updates/libgcc-s1:amd64=14.2.0-4ubuntu2~24.04.1"
+      ]
+    },
+    "noble-updates/libcap2-bin:amd64=1:2.66-5ubuntu2.4": {
+      "name": "libcap2-bin",
+      "version": "1:2.66-5ubuntu2.4",
+      "suite": "noble-updates",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20261201T000000Z/pool/main/libc/libcap2/libcap2-bin_2.66-5ubuntu2.4_amd64.deb"
+      ],
+      "sha256": "a8c875e1711a7a101e995814e6500c826cb658551660ef967ec15fbda79a3997",
+      "size": 34134,
+      "control": "Package: libcap2-bin\nSource: libcap2\nPriority: important\nSection: utils\nInstalled-Size: 136\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nArchitecture: amd64\nVersion: 1:2.66-5ubuntu2.4\nRecommends: libpam-cap\nReplaces: libcap-bin\nDepends: libc6 (>= 2.38), libcap2 (>= 1:2.63)\nBreaks: libcap-bin\nHomepage: https://sites.google.com/site/fullycapable/\nDescription: POSIX 1003.1e capabilities (utilities)\nMulti-Arch: foreign\nOriginal-Maintainer: Christian Kastner <ckk@debian.org>\nOrigin: Ubuntu\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nTask: cloud-minimal, minimal, server-minimal\n",
+      "depends_on": [
+        "noble-updates/libc6:amd64=2.39-0ubuntu8.12",
+        "noble-updates/libcap2:amd64=1:2.66-5ubuntu2.4"
+      ]
+    },
+    "noble-updates/libcap2:amd64=1:2.66-5ubuntu2.4": {
+      "name": "libcap2",
+      "version": "1:2.66-5ubuntu2.4",
+      "suite": "noble-updates",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20261201T000000Z/pool/main/libc/libcap2/libcap2_2.66-5ubuntu2.4_amd64.deb"
+      ],
+      "sha256": "23c627c77c66552a658e62852f244f4946dc543898e0ec5428d5dc6bffde2d6a",
+      "size": 30500,
+      "control": "Package: libcap2\nPriority: required\nSection: libs\nInstalled-Size: 98\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nArchitecture: amd64\nVersion: 1:2.66-5ubuntu2.4\nDepends: libc6 (>= 2.38)\nHomepage: https://sites.google.com/site/fullycapable/\nDescription: POSIX 1003.1e capabilities (library)\nMulti-Arch: same\nOriginal-Maintainer: Christian Kastner <ckk@debian.org>\nOrigin: Ubuntu\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nTask: cloud-minimal, minimal, server-minimal\n",
+      "depends_on": [
+        "noble-updates/libc6:amd64=2.39-0ubuntu8.12"
+      ]
+    },
+    "noble-updates/libcom-err2:amd64=1.47.0-2.4~exp1ubuntu4.1": {
+      "name": "libcom-err2",
+      "version": "1.47.0-2.4~exp1ubuntu4.1",
+      "suite": "noble-updates",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20261201T000000Z/pool/main/e/e2fsprogs/libcom-err2_1.47.0-2.4~exp1ubuntu4.1_amd64.deb"
+      ],
+      "sha256": "7ab24d3057dabf86db8f771ad6e43f073ed86b6b950d6e8ba22cb9fe6707bbc9",
+      "size": 22982,
+      "control": "Package: libcom-err2\nSource: e2fsprogs\nPriority: required\nSection: libs\nInstalled-Size: 57\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nArchitecture: amd64\nVersion: 1.47.0-2.4~exp1ubuntu4.1\nReplaces: libcom-err2t64, libcomerr2 (<< 1.43.9-1~)\nProvides: libcom-err2t64 (= 1.47.0-2.4~exp1ubuntu4.1), libcomerr2 (= 1.47.0-2.4~exp1ubuntu4.1)\nDepends: libc6 (>= 2.38)\nBreaks: libcom-err2t64 (<< 1.47.0-2.4~exp1), libcomerr2 (<< 1.43.9-1~)\nHomepage: http://e2fsprogs.sourceforge.net\nDescription: common error description library\nMulti-Arch: same\nOriginal-Maintainer: Theodore Y. Ts'o <tytso@mit.edu>\nOrigin: Ubuntu\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nTask: cloud-minimal, minimal, server-minimal\n",
+      "depends_on": [
+        "noble-updates/libc6:amd64=2.39-0ubuntu8.12"
+      ]
+    },
+    "noble-updates/libcryptsetup12:amd64=2:2.7.0-1ubuntu4.2": {
+      "name": "libcryptsetup12",
+      "version": "2:2.7.0-1ubuntu4.2",
+      "suite": "noble-updates",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20261201T000000Z/pool/main/c/cryptsetup/libcryptsetup12_2.7.0-1ubuntu4.2_amd64.deb"
+      ],
+      "sha256": "f6f6a7f35104da711997b52c92ab91ce1f47dd039d276d5beb797d713447c9f2",
+      "size": 266122,
+      "control": "Package: libcryptsetup12\nSource: cryptsetup\nPriority: important\nSection: libs\nInstalled-Size: 623\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nArchitecture: amd64\nVersion: 2:2.7.0-1ubuntu4.2\nDepends: libargon2-1 (>= 0~20171227), libblkid1 (>= 2.17.2), libc6 (>= 2.38), libdevmapper1.02.1 (>= 2:1.02.98), libjson-c5 (>= 0.15), libssl3t64 (>= 3.0.0), libuuid1 (>= 2.16)\nHomepage: https://gitlab.com/cryptsetup/cryptsetup\nDescription: disk encryption support - shared library\nMulti-Arch: same\nOriginal-Maintainer: Debian Cryptsetup Team <pkg-cryptsetup-devel@alioth-lists.debian.net>\nOrigin: Ubuntu\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nTask: cloud-minimal, minimal, server-minimal\n",
+      "depends_on": [
+        "noble-updates/libblkid1:amd64=2.39.3-9ubuntu6.6",
+        "noble-updates/libc6:amd64=2.39-0ubuntu8.12",
+        "noble-updates/libdevmapper1.02.1:amd64=2:1.02.185-3ubuntu3.2",
+        "noble-updates/libssl3t64:amd64=3.0.13-0ubuntu3.16",
+        "noble-updates/libuuid1:amd64=2.39.3-9ubuntu6.6",
+        "noble/libargon2-1:amd64=0~20190702+dfsg-4build1",
+        "noble/libjson-c5:amd64=0.17-1build1"
+      ]
+    },
+    "noble-updates/libdevmapper1.02.1:amd64=2:1.02.185-3ubuntu3.2": {
+      "name": "libdevmapper1.02.1",
+      "version": "2:1.02.185-3ubuntu3.2",
+      "suite": "noble-updates",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20261201T000000Z/pool/main/l/lvm2/libdevmapper1.02.1_1.02.185-3ubuntu3.2_amd64.deb"
+      ],
+      "sha256": "0d43a02b9030a50edbc49c9580f88f01eef2b043baad1c6200672c39643c0efe",
+      "size": 139194,
+      "control": "Package: libdevmapper1.02.1\nSource: lvm2 (2.03.16-3ubuntu3.2)\nPriority: important\nSection: libs\nInstalled-Size: 472\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nArchitecture: amd64\nVersion: 2:1.02.185-3ubuntu3.2\nRecommends: dmsetup (>= 2:1.02.185-3ubuntu3.2~)\nDepends: libc6 (>= 2.38), libselinux1 (>= 3.1~), libudev1 (>= 183)\nHomepage: https://sourceware.org/lvm2/\nDescription: Linux Kernel Device Mapper userspace library\nMulti-Arch: same\nOriginal-Maintainer: Debian LVM Team <team+lvm@tracker.debian.org>\nOrigin: Ubuntu\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nTask: cloud-minimal, minimal, server-minimal\n",
+      "depends_on": [
+        "noble-updates/libc6:amd64=2.39-0ubuntu8.12",
+        "noble-updates/libselinux1:amd64=3.5-2ubuntu2.1",
+        "noble-updates/libudev1:amd64=255.4-1ubuntu8.19"
+      ]
+    },
+    "noble-updates/libelf1t64:amd64=0.190-1.1ubuntu0.2": {
+      "name": "libelf1t64",
+      "version": "0.190-1.1ubuntu0.2",
+      "suite": "noble-updates",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20261201T000000Z/pool/main/e/elfutils/libelf1t64_0.190-1.1ubuntu0.2_amd64.deb"
+      ],
+      "sha256": "5c801e4dcaa377b8d122f55551d9a1b846c75f126608ab053636c1472b44a008",
+      "size": 58042,
+      "control": "Package: libelf1t64\nSource: elfutils\nPriority: important\nSection: libs\nInstalled-Size: 204\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nArchitecture: amd64\nVersion: 0.190-1.1ubuntu0.2\nReplaces: libelf1\nProvides: libelf1 (= 0.190-1.1ubuntu0.2)\nDepends: libc6 (>= 2.38), libzstd1 (>= 1.5.5), zlib1g (>= 1:1.1.4)\nBreaks: libelf1 (<< 0.190-1.1ubuntu0.2)\nHomepage: https://sourceware.org/elfutils/\nDescription: library to read and write ELF files\nMulti-Arch: same\nOriginal-Maintainer: Debian Elfutils Maintainers <debian-gcc@lists.debian.org>\nOrigin: Ubuntu\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nTask: cloud-minimal, minimal, server-minimal\n",
+      "depends_on": [
+        "noble-updates/libc6:amd64=2.39-0ubuntu8.12",
+        "noble-updates/libzstd1:amd64=1.5.5+dfsg2-2build1.1",
+        "noble-updates/zlib1g:amd64=1:1.3.dfsg-3.1ubuntu2.3"
+      ]
+    },
+    "noble-updates/libext2fs2t64:amd64=1.47.0-2.4~exp1ubuntu4.1": {
+      "name": "libext2fs2t64",
+      "version": "1.47.0-2.4~exp1ubuntu4.1",
+      "suite": "noble-updates",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20261201T000000Z/pool/main/e/e2fsprogs/libext2fs2t64_1.47.0-2.4~exp1ubuntu4.1_amd64.deb"
+      ],
+      "sha256": "276686704314749497f1530ff9e62fd0280328be786a28db0cfe2aa31c88119e",
+      "size": 221728,
+      "control": "Package: libext2fs2t64\nSource: e2fsprogs\nPriority: required\nSection: libs\nInstalled-Size: 538\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nArchitecture: amd64\nVersion: 1.47.0-2.4~exp1ubuntu4.1\nReplaces: e2fslibs (<< 1.43.9-1~), libext2fs2\nProvides: e2fslibs (= 1.47.0-2.4~exp1ubuntu4.1), libext2fs2 (= 1.47.0-2.4~exp1ubuntu4.1)\nDepends: libc6 (>= 2.38)\nBreaks: e2fslibs (<< 1.43.9-1~), libext2fs2 (<< 1.47.0-2.4~exp1ubuntu4.1)\nHomepage: http://e2fsprogs.sourceforge.net\nDescription: ext2/ext3/ext4 file system libraries\nMulti-Arch: same\nOriginal-Maintainer: Theodore Y. Ts'o <tytso@mit.edu>\nOrigin: Ubuntu\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nTask: cloud-minimal, minimal, server-minimal\n",
+      "depends_on": [
+        "noble-updates/libc6:amd64=2.39-0ubuntu8.12"
+      ]
+    },
+    "noble-updates/libgcc-s1:amd64=14.2.0-4ubuntu2~24.04.1": {
+      "name": "libgcc-s1",
+      "version": "14.2.0-4ubuntu2~24.04.1",
+      "suite": "noble-updates",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20261201T000000Z/pool/main/g/gcc-14/libgcc-s1_14.2.0-4ubuntu2~24.04.1_amd64.deb"
+      ],
+      "sha256": "aa7fadbe33b78bcf99885318040601c550c208929565b179891d9a3cc2aa68cd",
+      "size": 78392,
+      "control": "Package: libgcc-s1\nSource: gcc-14\nPriority: required\nSection: libs\nInstalled-Size: 197\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nArchitecture: amd64\nVersion: 14.2.0-4ubuntu2~24.04.1\nReplaces: libgcc1 (<< 1:10)\nProvides: libgcc1 (= 1:14.2.0-4ubuntu2~24.04.1)\nDepends: gcc-14-base (= 14.2.0-4ubuntu2~24.04.1), libc6 (>= 2.35)\nHomepage: http://gcc.gnu.org/\nDescription: GCC support library\nProtected: yes\nMulti-Arch: same\nImportant: yes\nOriginal-Maintainer: Debian GCC Maintainers <debian-gcc@lists.debian.org>\nOrigin: Ubuntu\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nTask: cloud-minimal, minimal, server-minimal\n",
+      "depends_on": [
+        "noble-updates/gcc-14-base:amd64=14.2.0-4ubuntu2~24.04.1",
+        "noble-updates/libc6:amd64=2.39-0ubuntu8.12"
+      ]
+    },
+    "noble-updates/libgcrypt20:amd64=1.10.3-2ubuntu0.2": {
+      "name": "libgcrypt20",
+      "version": "1.10.3-2ubuntu0.2",
+      "suite": "noble-updates",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20261201T000000Z/pool/main/libg/libgcrypt20/libgcrypt20_1.10.3-2ubuntu0.2_amd64.deb"
+      ],
+      "sha256": "957b9eeaa83cf6f2d5d5d76dbb8aa31d3297e6781d8a02fa08dcc897ae650a0b",
+      "size": 536494,
+      "control": "Package: libgcrypt20\nPriority: required\nSection: libs\nInstalled-Size: 1400\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nArchitecture: amd64\nVersion: 1.10.3-2ubuntu0.2\nSuggests: rng-tools\nDepends: libc6 (>= 2.38), libgpg-error0 (>= 1.27)\nHomepage: https://gnupg.org/software/libgcrypt/\nDescription: LGPL Crypto library - runtime library\nMulti-Arch: same\nOriginal-Maintainer: Debian GnuTLS Maintainers <pkg-gnutls-maint@lists.alioth.debian.org>\nOrigin: Ubuntu\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nTask: cloud-minimal, minimal, server-minimal\n",
+      "depends_on": [
+        "noble-updates/libc6:amd64=2.39-0ubuntu8.12",
+        "noble-updates/libgpg-error0:amd64=1.47-3build2.1"
+      ]
+    },
+    "noble-updates/libgmp10:amd64=2:6.3.0+dfsg-2ubuntu6.1": {
+      "name": "libgmp10",
+      "version": "2:6.3.0+dfsg-2ubuntu6.1",
+      "suite": "noble-updates",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20261201T000000Z/pool/main/g/gmp/libgmp10_6.3.0+dfsg-2ubuntu6.1_amd64.deb"
+      ],
+      "sha256": "285f8a505dfa8e1b33f357a9d8d3477ad35bf18c0b34771a6df4c25923f3ae0d",
+      "size": 253460,
+      "control": "Package: libgmp10\nSource: gmp\nPriority: required\nSection: libs\nInstalled-Size: 543\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nArchitecture: amd64\nVersion: 2:6.3.0+dfsg-2ubuntu6.1\nDepends: libc6 (>= 2.38)\nBreaks: postgresql-pgmp (<< 1.0.3-1)\nHomepage: https://gmplib.org/\nDescription: Multiprecision arithmetic library\nMulti-Arch: same\nOriginal-Maintainer: Debian Science Maintainers <debian-science-maintainers@lists.alioth.debian.org>\nOrigin: Ubuntu\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nTask: cloud-minimal, minimal, server-minimal\n",
+      "depends_on": [
+        "noble-updates/libc6:amd64=2.39-0ubuntu8.12"
+      ]
+    },
+    "noble-updates/libgpg-error0:amd64=1.47-3build2.1": {
+      "name": "libgpg-error0",
+      "version": "1.47-3build2.1",
+      "suite": "noble-updates",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20261201T000000Z/pool/main/libg/libgpg-error/libgpg-error0_1.47-3build2.1_amd64.deb"
+      ],
+      "sha256": "93654ee8180a73a0363f25c51dc673d67cbabcbecd164187b8a2deb54d007aef",
+      "size": 70092,
+      "control": "Package: libgpg-error0\nSource: libgpg-error\nPriority: required\nSection: libs\nInstalled-Size: 185\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nArchitecture: amd64\nVersion: 1.47-3build2.1\nRecommends: libgpg-error-l10n\nDepends: libc6 (>= 2.38)\nHomepage: https://www.gnupg.org/related_software/libgpg-error/\nDescription: GnuPG development runtime library\nMulti-Arch: same\nOriginal-Maintainer: Debian GnuPG Maintainers <pkg-gnupg-maint@lists.alioth.debian.org>\nOrigin: Ubuntu\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nTask: cloud-minimal, minimal, server-minimal\n",
+      "depends_on": [
+        "noble-updates/libc6:amd64=2.39-0ubuntu8.12"
+      ]
+    },
+    "noble-updates/libgssapi-krb5-2:amd64=1.20.1-6ubuntu2.12": {
+      "name": "libgssapi-krb5-2",
+      "version": "1.20.1-6ubuntu2.12",
+      "suite": "noble-updates",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20261201T000000Z/pool/main/k/krb5/libgssapi-krb5-2_1.20.1-6ubuntu2.12_amd64.deb"
+      ],
+      "sha256": "c55fd903e1906f38fc9ccf7ecc4f1f38c72a9a417ae2a4642cdcbfd53b3b7677",
+      "size": 142820,
+      "control": "Package: libgssapi-krb5-2\nSource: krb5\nPriority: important\nSection: libs\nInstalled-Size: 427\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nArchitecture: amd64\nVersion: 1.20.1-6ubuntu2.12\nSuggests: krb5-doc, krb5-user\nDepends: libkrb5-3 (= 1.20.1-6ubuntu2.12), libc6 (>= 2.38), libcom-err2 (>= 1.43.9), libk5crypto3 (>= 1.20), libkrb5support0 (= 1.20.1-6ubuntu2.12)\nBreaks: moonshot-gss-eap (<= 1.0)\nHomepage: https://web.mit.edu/kerberos/\nDescription: MIT Kerberos runtime libraries - krb5 GSS-API Mechanism\nMulti-Arch: same\nOriginal-Maintainer: Sam Hartman <hartmans@debian.org>\nOrigin: Ubuntu\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nTask: cloud-minimal, minimal, server-minimal\n",
+      "depends_on": [
+        "noble-updates/libc6:amd64=2.39-0ubuntu8.12",
+        "noble-updates/libcom-err2:amd64=1.47.0-2.4~exp1ubuntu4.1",
+        "noble-updates/libk5crypto3:amd64=1.20.1-6ubuntu2.12",
+        "noble-updates/libkrb5-3:amd64=1.20.1-6ubuntu2.12",
+        "noble-updates/libkrb5support0:amd64=1.20.1-6ubuntu2.12"
+      ]
+    },
+    "noble-updates/libk5crypto3:amd64=1.20.1-6ubuntu2.12": {
+      "name": "libk5crypto3",
+      "version": "1.20.1-6ubuntu2.12",
+      "suite": "noble-updates",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20261201T000000Z/pool/main/k/krb5/libk5crypto3_1.20.1-6ubuntu2.12_amd64.deb"
+      ],
+      "sha256": "418e89e180a4869997c1e67c3a60c0288e47ff2c86da64a48acc6a2ae87a1622",
+      "size": 81932,
+      "control": "Package: libk5crypto3\nSource: krb5\nPriority: important\nSection: libs\nInstalled-Size: 259\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nArchitecture: amd64\nVersion: 1.20.1-6ubuntu2.12\nSuggests: krb5-doc, krb5-user\nDepends: libc6 (>= 2.38), libkrb5support0 (= 1.20.1-6ubuntu2.12)\nBreaks: libgssapi-krb5-2 (<= 1.18~), libkrb5-3 (<= 1.18~)\nHomepage: https://web.mit.edu/kerberos/\nDescription: MIT Kerberos runtime libraries - Crypto Library\nMulti-Arch: same\nOriginal-Maintainer: Sam Hartman <hartmans@debian.org>\nOrigin: Ubuntu\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nTask: cloud-minimal, minimal, server-minimal\n",
+      "depends_on": [
+        "noble-updates/libc6:amd64=2.39-0ubuntu8.12",
+        "noble-updates/libkrb5support0:amd64=1.20.1-6ubuntu2.12"
+      ]
+    },
+    "noble-updates/libkmod2:amd64=31+20240202-2ubuntu7.2": {
+      "name": "libkmod2",
+      "version": "31+20240202-2ubuntu7.2",
+      "suite": "noble-updates",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20261201T000000Z/pool/main/k/kmod/libkmod2_31+20240202-2ubuntu7.2_amd64.deb"
+      ],
+      "sha256": "a9cbdc424bc0a5c8af3d6445488a48de76df5ff4d76b7dab8aaf88f712358bbc",
+      "size": 51830,
+      "control": "Package: libkmod2\nSource: kmod\nPriority: important\nSection: libs\nInstalled-Size: 144\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nArchitecture: amd64\nVersion: 31+20240202-2ubuntu7.2\nDepends: libc6 (>= 2.38), liblzma5 (>= 5.4.5-0.2), libssl3t64 (>= 3.0.0), libzstd1 (>= 1.5.5)\nDescription: libkmod shared library\nMulti-Arch: same\nOriginal-Maintainer: Marco d'Itri <md@linux.it>\nOrigin: Ubuntu\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nTask: cloud-minimal, minimal, server-minimal\n",
+      "depends_on": [
+        "noble-updates/libc6:amd64=2.39-0ubuntu8.12",
+        "noble-updates/liblzma5:amd64=5.6.1+really5.4.5-1ubuntu0.4",
+        "noble-updates/libssl3t64:amd64=3.0.13-0ubuntu3.16",
+        "noble-updates/libzstd1:amd64=1.5.5+dfsg2-2build1.1"
+      ]
+    },
+    "noble-updates/libkrb5-3:amd64=1.20.1-6ubuntu2.12": {
+      "name": "libkrb5-3",
+      "version": "1.20.1-6ubuntu2.12",
+      "suite": "noble-updates",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20261201T000000Z/pool/main/k/krb5/libkrb5-3_1.20.1-6ubuntu2.12_amd64.deb"
+      ],
+      "sha256": "54b88e9bb6a98d6f4792948d6d87a1fdcfbcfef2b98498b59d71208c3cdf2c66",
+      "size": 347734,
+      "control": "Package: libkrb5-3\nSource: krb5\nPriority: important\nSection: libs\nInstalled-Size: 1016\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nArchitecture: amd64\nVersion: 1.20.1-6ubuntu2.12\nRecommends: krb5-locales\nSuggests: krb5-doc, krb5-user\nDepends: libkrb5support0 (= 1.20.1-6ubuntu2.12), libc6 (>= 2.38), libcom-err2 (>= 1.43.9), libk5crypto3 (>= 1.20), libkeyutils1 (>= 1.5.9), libssl3t64 (>= 3.0.0)\nBreaks: libapache2-mod-auth-kerb (<= 5.4-2.4), libsmbclient (<= 2:3.6.1-2), sssd (<= 1.2.1-4.3)\nHomepage: https://web.mit.edu/kerberos/\nDescription: MIT Kerberos runtime libraries\nMulti-Arch: same\nOriginal-Maintainer: Sam Hartman <hartmans@debian.org>\nOrigin: Ubuntu\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nTask: cloud-minimal, minimal, server-minimal\n",
+      "depends_on": [
+        "noble-updates/libc6:amd64=2.39-0ubuntu8.12",
+        "noble-updates/libcom-err2:amd64=1.47.0-2.4~exp1ubuntu4.1",
+        "noble-updates/libk5crypto3:amd64=1.20.1-6ubuntu2.12",
+        "noble-updates/libkrb5support0:amd64=1.20.1-6ubuntu2.12",
+        "noble-updates/libssl3t64:amd64=3.0.13-0ubuntu3.16",
+        "noble/libkeyutils1:amd64=1.6.3-3build1"
+      ]
+    },
+    "noble-updates/libkrb5support0:amd64=1.20.1-6ubuntu2.12": {
+      "name": "libkrb5support0",
+      "version": "1.20.1-6ubuntu2.12",
+      "suite": "noble-updates",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20261201T000000Z/pool/main/k/krb5/libkrb5support0_1.20.1-6ubuntu2.12_amd64.deb"
+      ],
+      "sha256": "f13093e6ef78a4af392ae67106a329783b2703fa51b5b32d25f7ec335fc15f76",
+      "size": 35984,
+      "control": "Package: libkrb5support0\nSource: krb5\nPriority: important\nSection: libs\nInstalled-Size: 134\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nArchitecture: amd64\nVersion: 1.20.1-6ubuntu2.12\nDepends: libc6 (>= 2.38)\nBreaks: krb5-admin-server (<< 1.20.1-4~), krb5-kdc (<< 1.20.1-4~), krb5-pkinit (<< 1.20.1-4~), krb5-user (<< 1.20.1-4~), libgssapi-krb5-2 (<< 1.20), libk5crypto3 (<< 1.20.1-4~), libkadm5clnt-mit9 (<< 1.13~alpha1-1), libkadm5srv-mit12 (<< 1.20.1-4~), libkadm5srv-mit9 (<< 1.13~alpha1-1), libkdb5-10t64 (<< 1.20.1-4~), libkdb5-8 (<< 1.16), libkrb5-3 (<< 1.20.1-4~)\nHomepage: https://web.mit.edu/kerberos/\nDescription: MIT Kerberos runtime libraries - Support library\nMulti-Arch: same\nOriginal-Maintainer: Sam Hartman <hartmans@debian.org>\nOrigin: Ubuntu\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nTask: cloud-minimal, minimal, server-minimal\n",
+      "depends_on": [
+        "noble-updates/libc6:amd64=2.39-0ubuntu8.12"
+      ]
+    },
+    "noble-updates/liblz4-1:amd64=1.9.4-1build1.1": {
+      "name": "liblz4-1",
+      "version": "1.9.4-1build1.1",
+      "suite": "noble-updates",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20261201T000000Z/pool/main/l/lz4/liblz4-1_1.9.4-1build1.1_amd64.deb"
+      ],
+      "sha256": "319331270d5cc52d5ebffe51c941d7b01b432bc402c2924b557209a64d4ecbad",
+      "size": 63062,
+      "control": "Package: liblz4-1\nSource: lz4\nPriority: required\nSection: libs\nInstalled-Size: 155\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nArchitecture: amd64\nVersion: 1.9.4-1build1.1\nReplaces: liblz4-1a\nDepends: libc6 (>= 2.14)\nBreaks: liblz4-1a\nHomepage: https://github.com/lz4/lz4\nDescription: Fast LZ compression algorithm library - runtime\nMulti-Arch: same\nOriginal-Maintainer: Nobuhiro Iwamatsu <iwamatsu@debian.org>\nOrigin: Ubuntu\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nTask: cloud-minimal, minimal, server-minimal\n",
+      "depends_on": [
+        "noble-updates/libc6:amd64=2.39-0ubuntu8.12"
+      ]
+    },
+    "noble-updates/liblzma5:amd64=5.6.1+really5.4.5-1ubuntu0.4": {
+      "name": "liblzma5",
+      "version": "5.6.1+really5.4.5-1ubuntu0.4",
+      "suite": "noble-updates",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20261201T000000Z/pool/main/x/xz-utils/liblzma5_5.6.1+really5.4.5-1ubuntu0.4_amd64.deb"
+      ],
+      "sha256": "5bcf5da2339331e21d3f42a831e82c61c54c6b2f29804010e8d59abd0ae52167",
+      "size": 127704,
+      "control": "Package: liblzma5\nSource: xz-utils\nPriority: required\nSection: libs\nInstalled-Size: 379\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nArchitecture: amd64\nVersion: 5.6.1+really5.4.5-1ubuntu0.4\nDepends: libc6 (>= 2.34)\nBreaks: liblzma2 (<< 5.1.1alpha+20110809-3~)\nHomepage: https://tukaani.org/xz/\nDescription: XZ-format compression library\nMulti-Arch: same\nOriginal-Maintainer: Jonathan Nieder <jrnieder@gmail.com>\nOrigin: Ubuntu\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nTask: cloud-minimal, minimal, server-minimal\n",
+      "depends_on": [
+        "noble-updates/libc6:amd64=2.39-0ubuntu8.12"
+      ]
+    },
+    "noble-updates/libmd0:amd64=1.1.0-2build1.1": {
+      "name": "libmd0",
+      "version": "1.1.0-2build1.1",
+      "suite": "noble-updates",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20261201T000000Z/pool/main/libm/libmd/libmd0_1.1.0-2build1.1_amd64.deb"
+      ],
+      "sha256": "e5ba01d3c41f256aaf57ec59aa0554857162e3e7f97cdfbff1ed2c0e8d720ee7",
+      "size": 26976,
+      "control": "Package: libmd0\nSource: libmd\nPriority: required\nSection: libs\nInstalled-Size: 79\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nArchitecture: amd64\nVersion: 1.1.0-2build1.1\nDepends: libc6 (>= 2.33)\nHomepage: https://www.hadrons.org/software/libmd/\nDescription: message digest functions from BSD systems - shared library\nMulti-Arch: same\nOriginal-Maintainer: Guillem Jover <guillem@debian.org>\nOrigin: Ubuntu\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nTask: cloud-minimal, minimal, server-minimal\n",
+      "depends_on": [
+        "noble-updates/libc6:amd64=2.39-0ubuntu8.12"
+      ]
+    },
+    "noble-updates/libmount1:amd64=2.39.3-9ubuntu6.6": {
+      "name": "libmount1",
+      "version": "2.39.3-9ubuntu6.6",
+      "suite": "noble-updates",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20261201T000000Z/pool/main/u/util-linux/libmount1_2.39.3-9ubuntu6.6_amd64.deb"
+      ],
+      "sha256": "8f2c25589f187dacfdc5bb6be2af0aee6c2ba7b4d2edd1ca4b26753469f07aae",
+      "size": 134082,
+      "control": "Package: libmount1\nSource: util-linux\nPriority: required\nSection: libs\nInstalled-Size: 368\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nArchitecture: amd64\nVersion: 2.39.3-9ubuntu6.6\nSuggests: cryptsetup-bin\nDepends: libblkid1 (>= 2.17.2), libc6 (>= 2.38), libselinux1 (>= 3.1~)\nHomepage: https://www.kernel.org/pub/linux/utils/util-linux/\nDescription: device mounting library\nMulti-Arch: same\nOriginal-Maintainer: util-linux packagers <util-linux@packages.debian.org>\nOrigin: Ubuntu\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nTask: cloud-minimal, minimal, server-minimal\n",
+      "depends_on": [
+        "noble-updates/libblkid1:amd64=2.39.3-9ubuntu6.6",
+        "noble-updates/libc6:amd64=2.39-0ubuntu8.12",
+        "noble-updates/libselinux1:amd64=3.5-2ubuntu2.1"
+      ]
+    },
+    "noble-updates/libncursesw6:amd64=6.4+20240113-1ubuntu2.2": {
+      "name": "libncursesw6",
+      "version": "6.4+20240113-1ubuntu2.2",
+      "suite": "noble-updates",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20261201T000000Z/pool/main/n/ncurses/libncursesw6_6.4+20240113-1ubuntu2.2_amd64.deb"
+      ],
+      "sha256": "579c9488755d1ddd70f66480cafd2f68776f68314d15d9cf4b5449d0de0fc968",
+      "size": 147816,
+      "control": "Package: libncursesw6\nSource: ncurses\nPriority: required\nSection: libs\nInstalled-Size: 422\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nArchitecture: amd64\nVersion: 6.4+20240113-1ubuntu2.2\nRecommends: libgpm2\nDepends: libtinfo6 (= 6.4+20240113-1ubuntu2.2), libc6 (>= 2.34)\nHomepage: https://invisible-island.net/ncurses/\nDescription: shared libraries for terminal handling (wide character support)\nMulti-Arch: same\nOriginal-Maintainer: Ncurses Maintainers <ncurses@packages.debian.org>\nOrigin: Ubuntu\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nTask: cloud-minimal, minimal, server-minimal\n",
+      "depends_on": [
+        "noble-updates/libc6:amd64=2.39-0ubuntu8.12",
+        "noble-updates/libtinfo6:amd64=6.4+20240113-1ubuntu2.2"
+      ]
+    },
+    "noble-updates/libnftables1:amd64=1.0.9-1ubuntu0.1": {
+      "name": "libnftables1",
+      "version": "1.0.9-1ubuntu0.1",
+      "suite": "noble-updates",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20261201T000000Z/pool/main/n/nftables/libnftables1_1.0.9-1ubuntu0.1_amd64.deb"
+      ],
+      "sha256": "fcaee001747a6adaa0cd9337fef437b3aa7a7a6d5246b62fbd4784d3d6a5009e",
+      "size": 358574,
+      "control": "Package: libnftables1\nSource: nftables\nPriority: standard\nSection: libs\nInstalled-Size: 1015\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nArchitecture: amd64\nVersion: 1.0.9-1ubuntu0.1\nDepends: libc6 (>= 2.38), libgmp10 (>= 2:6.3.0+dfsg), libjansson4 (>= 2.14), libmnl0 (>= 1.0.3-4~), libnftnl11 (>= 1.2.6), libxtables12 (>= 1.6.0+snapshot20161117)\nHomepage: https://www.netfilter.org/\nDescription: Netfilter nftables high level userspace API library\nMulti-Arch: same\nOriginal-Maintainer: Debian Netfilter Packaging Team <pkg-netfilter-team@lists.alioth.debian.org>\nOrigin: Ubuntu\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nTask: standard\n",
+      "depends_on": [
+        "noble-updates/libc6:amd64=2.39-0ubuntu8.12",
+        "noble-updates/libgmp10:amd64=2:6.3.0+dfsg-2ubuntu6.1",
+        "noble/libjansson4:amd64=2.14-2build2",
+        "noble/libmnl0:amd64=1.0.5-2build1",
+        "noble/libnftnl11:amd64=1.2.6-2build1",
+        "noble/libxtables12:amd64=1.8.10-3ubuntu2"
+      ]
+    },
+    "noble-updates/libpam-modules-bin:amd64=1.5.3-5ubuntu5.7": {
+      "name": "libpam-modules-bin",
+      "version": "1.5.3-5ubuntu5.7",
+      "suite": "noble-updates",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20261201T000000Z/pool/main/p/pam/libpam-modules-bin_1.5.3-5ubuntu5.7_amd64.deb"
+      ],
+      "sha256": "e6753b038042cd007843cbc79a81e732d82d0d2415bcf78ff2120c50b5e54f82",
+      "size": 51866,
+      "control": "Package: libpam-modules-bin\nSource: pam\nPriority: required\nSection: admin\nInstalled-Size: 270\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nArchitecture: amd64\nVersion: 1.5.3-5ubuntu5.7\nReplaces: libpam-modules (<< 1.5.2-5~)\nDepends: libaudit1 (>= 1:2.2.1), libc6 (>= 2.38), libcrypt1 (>= 1:4.3.0), libpam0g (>= 0.99.7.1), libselinux1 (>= 3.1~), libsystemd0 (>= 254)\nHomepage: http://www.linux-pam.org/\nDescription: Pluggable Authentication Modules for PAM - helper binaries\nMulti-Arch: foreign\nOriginal-Maintainer: Sam Hartman <hartmans@debian.org>\nOrigin: Ubuntu\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nTask: cloud-minimal, minimal, server-minimal\n",
+      "depends_on": [
+        "noble-updates/libaudit1:amd64=1:3.1.2-2.1ubuntu0.1",
+        "noble-updates/libc6:amd64=2.39-0ubuntu8.12",
+        "noble-updates/libpam0g:amd64=1.5.3-5ubuntu5.7",
+        "noble-updates/libselinux1:amd64=3.5-2ubuntu2.1",
+        "noble-updates/libsystemd0:amd64=255.4-1ubuntu8.19",
+        "noble/libcrypt1:amd64=1:4.4.36-4build1"
+      ]
+    },
+    "noble-updates/libpam-modules:amd64=1.5.3-5ubuntu5.7": {
+      "name": "libpam-modules",
+      "version": "1.5.3-5ubuntu5.7",
+      "suite": "noble-updates",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20261201T000000Z/pool/main/p/pam/libpam-modules_1.5.3-5ubuntu5.7_amd64.deb"
+      ],
+      "sha256": "c8e86ef52e3a743dc67d90f4c6654f7f529deafa6a523fe9076e809785aeea18",
+      "size": 286418,
+      "control": "Package: libpam-modules\nSource: pam\nPriority: required\nSection: admin\nInstalled-Size: 1155\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nArchitecture: amd64\nVersion: 1.5.3-5ubuntu5.7\nReplaces: libpam-umask, libpam0g-util\nProvides: libpam-mkhomedir, libpam-motd, libpam-umask\nConflicts: libpam-mkhomedir, libpam-motd, libpam-umask\nPre-Depends: libaudit1 (>= 1:2.2.1), libc6 (>= 2.38), libcrypt1 (>= 1:4.3.0), libdb5.3t64, libpam0g (>= 1.4.1), libselinux1 (>= 3.1~), libsystemd0, debconf (>= 0.5) | debconf-2.0, libpam-modules-bin (= 1.5.3-5ubuntu5.7)\nHomepage: http://www.linux-pam.org/\nDescription: Pluggable Authentication Modules for PAM\nMulti-Arch: same\nOriginal-Maintainer: Sam Hartman <hartmans@debian.org>\nOrigin: Ubuntu\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nTask: cloud-minimal, minimal, server-minimal\n",
+      "depends_on": [
+        "noble-updates/libaudit1:amd64=1:3.1.2-2.1ubuntu0.1",
+        "noble-updates/libc6:amd64=2.39-0ubuntu8.12",
+        "noble-updates/libpam-modules-bin:amd64=1.5.3-5ubuntu5.7",
+        "noble-updates/libpam0g:amd64=1.5.3-5ubuntu5.7",
+        "noble-updates/libselinux1:amd64=3.5-2ubuntu2.1",
+        "noble-updates/libsystemd0:amd64=255.4-1ubuntu8.19",
+        "noble/debconf:amd64=1.5.86ubuntu1",
+        "noble/libcrypt1:amd64=1:4.4.36-4build1",
+        "noble/libdb5.3t64:amd64=5.3.28+dfsg2-7"
+      ]
+    },
+    "noble-updates/libpam0g:amd64=1.5.3-5ubuntu5.7": {
+      "name": "libpam0g",
+      "version": "1.5.3-5ubuntu5.7",
+      "suite": "noble-updates",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20261201T000000Z/pool/main/p/pam/libpam0g_1.5.3-5ubuntu5.7_amd64.deb"
+      ],
+      "sha256": "1d7f54e77f0455ab5e607cd5e78b576801d8efdc66115e02cf3c6e708d093667",
+      "size": 68124,
+      "control": "Package: libpam0g\nSource: pam\nPriority: required\nSection: libs\nInstalled-Size: 209\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nArchitecture: amd64\nVersion: 1.5.3-5ubuntu5.7\nReplaces: libpam0g-util, libpam0t64 (<< 1.5.3-5)\nSuggests: libpam-doc\nDepends: libaudit1 (>= 1:2.2.1), libc6 (>= 2.34), debconf (>= 0.5) | debconf-2.0\nBreaks: libpam0t64 (<< 1.5.3-5)\nHomepage: http://www.linux-pam.org/\nDescription: Pluggable Authentication Modules library\nMulti-Arch: same\nOriginal-Maintainer: Sam Hartman <hartmans@debian.org>\nOrigin: Ubuntu\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nTask: cloud-minimal, minimal, server-minimal\n",
+      "depends_on": [
+        "noble-updates/libaudit1:amd64=1:3.1.2-2.1ubuntu0.1",
+        "noble-updates/libc6:amd64=2.39-0ubuntu8.12",
+        "noble/debconf:amd64=1.5.86ubuntu1"
+      ]
+    },
+    "noble-updates/libpcre2-8-0:amd64=10.42-4ubuntu2.2": {
+      "name": "libpcre2-8-0",
+      "version": "10.42-4ubuntu2.2",
+      "suite": "noble-updates",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20261201T000000Z/pool/main/p/pcre2/libpcre2-8-0_10.42-4ubuntu2.2_amd64.deb"
+      ],
+      "sha256": "f41da7cb7e979d6b037ea92650c72ec8ec532ec3c93aa8d5b997207de56695ea",
+      "size": 228546,
+      "control": "Package: libpcre2-8-0\nSource: pcre2\nPriority: required\nSection: libs\nInstalled-Size: 636\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nArchitecture: amd64\nVersion: 10.42-4ubuntu2.2\nDepends: libc6 (>= 2.34)\nHomepage: https://pcre.org/\nDescription: New Perl Compatible Regular Expression Library- 8 bit runtime files\nMulti-Arch: same\nOriginal-Maintainer: Matthew Vernon <matthew@debian.org>\nOrigin: Ubuntu\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nTask: cloud-minimal, minimal, server-minimal\n",
+      "depends_on": [
+        "noble-updates/libc6:amd64=2.39-0ubuntu8.12"
+      ]
+    },
+    "noble-updates/libproc2-0:amd64=2:4.0.4-4ubuntu3.3": {
+      "name": "libproc2-0",
+      "version": "2:4.0.4-4ubuntu3.3",
+      "suite": "noble-updates",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20261201T000000Z/pool/main/p/procps/libproc2-0_4.0.4-4ubuntu3.3_amd64.deb"
+      ],
+      "sha256": "8a73e2656ddcdb078e06e20abb5a92b182145e12376a9a9282db8374da34d228",
+      "size": 58876,
+      "control": "Package: libproc2-0\nSource: procps\nPriority: required\nSection: libs\nInstalled-Size: 235\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nArchitecture: amd64\nVersion: 2:4.0.4-4ubuntu3.3\nReplaces: procps (<< 1:3.3.2-1)\nDepends: libc6 (>= 2.38), libsystemd0 (>= 209)\nHomepage: https://gitlab.com/procps-ng/procps\nDescription: library for accessing process information from /proc\nMulti-Arch: same\nOriginal-Maintainer: Craig Small <csmall@debian.org>\nOrigin: Ubuntu\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nTask: cloud-minimal, minimal, server-minimal\n",
+      "depends_on": [
+        "noble-updates/libc6:amd64=2.39-0ubuntu8.12",
+        "noble-updates/libsystemd0:amd64=255.4-1ubuntu8.19"
+      ]
+    },
+    "noble-updates/libseccomp2:amd64=2.5.5-1ubuntu3.1": {
+      "name": "libseccomp2",
+      "version": "2.5.5-1ubuntu3.1",
+      "suite": "noble-updates",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20261201T000000Z/pool/main/libs/libseccomp/libseccomp2_2.5.5-1ubuntu3.1_amd64.deb"
+      ],
+      "sha256": "33fc96f1e008d27c042a3db9bcd16f7f4d49e866f7a3141b758a799328dbdc3f",
+      "size": 50424,
+      "control": "Package: libseccomp2\nSource: libseccomp\nPriority: important\nSection: libs\nInstalled-Size: 143\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nArchitecture: amd64\nVersion: 2.5.5-1ubuntu3.1\nDepends: libc6 (>= 2.4)\nHomepage: https://github.com/seccomp/libseccomp\nDescription: high level interface to Linux seccomp filter\nMulti-Arch: same\nOriginal-Maintainer: Kees Cook <kees@debian.org>\nOrigin: Ubuntu\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nTask: cloud-minimal, minimal, server-minimal\nBuild-Essential: yes\n",
+      "depends_on": [
+        "noble-updates/libc6:amd64=2.39-0ubuntu8.12"
+      ]
+    },
+    "noble-updates/libselinux1:amd64=3.5-2ubuntu2.1": {
+      "name": "libselinux1",
+      "version": "3.5-2ubuntu2.1",
+      "suite": "noble-updates",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20261201T000000Z/pool/main/libs/libselinux/libselinux1_3.5-2ubuntu2.1_amd64.deb"
+      ],
+      "sha256": "6abaa6c26f46ef17764c4a753e0e84de1cdadde5634fd2987621fdc617988d19",
+      "size": 79660,
+      "control": "Package: libselinux1\nSource: libselinux\nPriority: required\nSection: libs\nInstalled-Size: 200\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nArchitecture: amd64\nVersion: 3.5-2ubuntu2.1\nDepends: libc6 (>= 2.38), libpcre2-8-0 (>= 10.22)\nHomepage: https://selinuxproject.org\nDescription: SELinux runtime shared libraries\nMulti-Arch: same\nOriginal-Maintainer: Debian SELinux maintainers <selinux-devel@lists.alioth.debian.org>\nOrigin: Ubuntu\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nTask: cloud-minimal, minimal, server-minimal\n",
+      "depends_on": [
+        "noble-updates/libc6:amd64=2.39-0ubuntu8.12",
+        "noble-updates/libpcre2-8-0:amd64=10.42-4ubuntu2.2"
+      ]
+    },
+    "noble-updates/libsmartcols1:amd64=2.39.3-9ubuntu6.6": {
+      "name": "libsmartcols1",
+      "version": "2.39.3-9ubuntu6.6",
+      "suite": "noble-updates",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20261201T000000Z/pool/main/u/util-linux/libsmartcols1_2.39.3-9ubuntu6.6_amd64.deb"
+      ],
+      "sha256": "84f33a780d27cce20a2cd925e7ce8498daba2dbc614d433548a19fbb2c5dac18",
+      "size": 66282,
+      "control": "Package: libsmartcols1\nSource: util-linux\nPriority: required\nSection: libs\nInstalled-Size: 172\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nArchitecture: amd64\nVersion: 2.39.3-9ubuntu6.6\nDepends: libc6 (>= 2.38)\nHomepage: https://www.kernel.org/pub/linux/utils/util-linux/\nDescription: smart column output alignment library\nMulti-Arch: same\nOriginal-Maintainer: util-linux packagers <util-linux@packages.debian.org>\nOrigin: Ubuntu\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nTask: cloud-minimal, minimal, server-minimal\n",
+      "depends_on": [
+        "noble-updates/libc6:amd64=2.39-0ubuntu8.12"
+      ]
+    },
+    "noble-updates/libss2:amd64=1.47.0-2.4~exp1ubuntu4.1": {
+      "name": "libss2",
+      "version": "1.47.0-2.4~exp1ubuntu4.1",
+      "suite": "noble-updates",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20261201T000000Z/pool/main/e/e2fsprogs/libss2_1.47.0-2.4~exp1ubuntu4.1_amd64.deb"
+      ],
+      "sha256": "e3b6140b815970461c4312f1dc3d6b1f0d62d99f4ebe2ad087bffa630010035a",
+      "size": 16976,
+      "control": "Package: libss2\nSource: e2fsprogs\nPriority: required\nSection: libs\nInstalled-Size: 69\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nArchitecture: amd64\nVersion: 1.47.0-2.4~exp1ubuntu4.1\nReplaces: e2fsprogs (<< 1.34-1), libss2t64\nProvides: libss2t64 (= 1.47.0-2.4~exp1ubuntu4.1)\nDepends: libcom-err2, libc6 (>= 2.34)\nBreaks: libss2t64 (<< 1.47.0-2.4~exp1)\nHomepage: http://e2fsprogs.sourceforge.net\nDescription: command-line interface parsing library\nMulti-Arch: same\nOriginal-Maintainer: Theodore Y. Ts'o <tytso@mit.edu>\nOrigin: Ubuntu\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nTask: cloud-minimal, minimal, server-minimal\n",
+      "depends_on": [
+        "noble-updates/libc6:amd64=2.39-0ubuntu8.12",
+        "noble-updates/libcom-err2:amd64=1.47.0-2.4~exp1ubuntu4.1"
+      ]
+    },
+    "noble-updates/libssl3t64:amd64=3.0.13-0ubuntu3.16": {
+      "name": "libssl3t64",
+      "version": "3.0.13-0ubuntu3.16",
+      "suite": "noble-updates",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20261201T000000Z/pool/main/o/openssl/libssl3t64_3.0.13-0ubuntu3.16_amd64.deb"
+      ],
+      "sha256": "219f43b1cd836a4da550938db5fda93160d269d39a4edcf1f1ce698a470db797",
+      "size": 1945300,
+      "control": "Package: libssl3t64\nSource: openssl\nPriority: required\nSection: libs\nInstalled-Size: 6615\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nArchitecture: amd64\nVersion: 3.0.13-0ubuntu3.16\nReplaces: libssl3\nProvides: libssl3 (= 3.0.13-0ubuntu3.16)\nDepends: libc6 (>= 2.38)\nBreaks: libssl3 (<< 3.0.13-0ubuntu3.16)\nHomepage: https://www.openssl.org/\nDescription: Secure Sockets Layer toolkit - shared libraries\nMulti-Arch: same\nOriginal-Maintainer: Debian OpenSSL Team <pkg-openssl-devel@alioth-lists.debian.net>\nOrigin: Ubuntu\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nTask: cloud-minimal, minimal, server-minimal\n",
+      "depends_on": [
+        "noble-updates/libc6:amd64=2.39-0ubuntu8.12"
+      ]
+    },
+    "noble-updates/libsystemd0:amd64=255.4-1ubuntu8.19": {
+      "name": "libsystemd0",
+      "version": "255.4-1ubuntu8.19",
+      "suite": "noble-updates",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20261201T000000Z/pool/main/s/systemd/libsystemd0_255.4-1ubuntu8.19_amd64.deb"
+      ],
+      "sha256": "341983d7034366a9c2f34c2288805404802f2011032ffcdbcadb3194edbf161e",
+      "size": 436534,
+      "control": "Package: libsystemd0\nSource: systemd\nPriority: required\nSection: libs\nInstalled-Size: 1028\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nArchitecture: amd64\nVersion: 255.4-1ubuntu8.19\nDepends: libc6 (>= 2.38), libcap2 (>= 1:2.10), libgcrypt20 (>= 1.10.0), liblz4-1 (>= 0.0~r122), liblzma5 (>= 5.1.1alpha+20120614), libzstd1 (>= 1.5.5)\nHomepage: https://www.freedesktop.org/wiki/Software/systemd\nDescription: systemd utility library\nMulti-Arch: same\nOriginal-Maintainer: Debian systemd Maintainers <pkg-systemd-maintainers@lists.alioth.debian.org>\nOrigin: Ubuntu\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nTask: cloud-minimal, minimal, server-minimal\n",
+      "depends_on": [
+        "noble-updates/libc6:amd64=2.39-0ubuntu8.12",
+        "noble-updates/libcap2:amd64=1:2.66-5ubuntu2.4",
+        "noble-updates/libgcrypt20:amd64=1.10.3-2ubuntu0.2",
+        "noble-updates/liblz4-1:amd64=1.9.4-1build1.1",
+        "noble-updates/liblzma5:amd64=5.6.1+really5.4.5-1ubuntu0.4",
+        "noble-updates/libzstd1:amd64=1.5.5+dfsg2-2build1.1"
+      ]
+    },
+    "noble-updates/libtinfo6:amd64=6.4+20240113-1ubuntu2.2": {
+      "name": "libtinfo6",
+      "version": "6.4+20240113-1ubuntu2.2",
+      "suite": "noble-updates",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20261201T000000Z/pool/main/n/ncurses/libtinfo6_6.4+20240113-1ubuntu2.2_amd64.deb"
+      ],
+      "sha256": "b67a6df2bdab61d273eabebd208bb6a3fb12618a390a067e1ee305a409ff03d9",
+      "size": 108086,
+      "control": "Package: libtinfo6\nSource: ncurses\nPriority: required\nSection: libs\nInstalled-Size: 556\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nArchitecture: amd64\nVersion: 6.4+20240113-1ubuntu2.2\nDepends: libc6 (>= 2.34)\nBreaks: tmux (<< 3.3a-4)\nHomepage: https://invisible-island.net/ncurses/\nDescription: shared low-level terminfo library for terminal handling\nMulti-Arch: same\nOriginal-Maintainer: Ncurses Maintainers <ncurses@packages.debian.org>\nOrigin: Ubuntu\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nTask: cloud-minimal, minimal, server-minimal\n",
+      "depends_on": [
+        "noble-updates/libc6:amd64=2.39-0ubuntu8.12"
+      ]
+    },
+    "noble-updates/libudev1:amd64=255.4-1ubuntu8.19": {
+      "name": "libudev1",
+      "version": "255.4-1ubuntu8.19",
+      "suite": "noble-updates",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20261201T000000Z/pool/main/s/systemd/libudev1_255.4-1ubuntu8.19_amd64.deb"
+      ],
+      "sha256": "bab9dc308d71f6a5d7b91a50503ff3de70d49bcdad5e3aacfcbf951c88bb9260",
+      "size": 178270,
+      "control": "Package: libudev1\nSource: systemd\nPriority: required\nSection: libs\nInstalled-Size: 317\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nArchitecture: amd64\nVersion: 255.4-1ubuntu8.19\nDepends: libc6 (>= 2.38), libcap2 (>= 1:2.10)\nHomepage: https://www.freedesktop.org/wiki/Software/systemd\nDescription: libudev shared library\nMulti-Arch: same\nOriginal-Maintainer: Debian systemd Maintainers <pkg-systemd-maintainers@lists.alioth.debian.org>\nOrigin: Ubuntu\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nTask: cloud-minimal, minimal, server-minimal\n",
+      "depends_on": [
+        "noble-updates/libc6:amd64=2.39-0ubuntu8.12",
+        "noble-updates/libcap2:amd64=1:2.66-5ubuntu2.4"
+      ]
+    },
+    "noble-updates/libuuid1:amd64=2.39.3-9ubuntu6.6": {
+      "name": "libuuid1",
+      "version": "2.39.3-9ubuntu6.6",
+      "suite": "noble-updates",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20261201T000000Z/pool/main/u/util-linux/libuuid1_2.39.3-9ubuntu6.6_amd64.deb"
+      ],
+      "sha256": "7e2992d3a79fc05514dc5966558ee9c66a7214a47edf2a36017b9e2777528665",
+      "size": 36596,
+      "control": "Package: libuuid1\nSource: util-linux\nPriority: required\nSection: libs\nInstalled-Size: 85\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nArchitecture: amd64\nVersion: 2.39.3-9ubuntu6.6\nRecommends: uuid-runtime\nReplaces: libuuid1t64\nProvides: libuuid1t64 (= 2.39.3-9ubuntu6.6)\nDepends: libc6 (>= 2.38)\nBreaks: libuuid1t64 (<< 2.39.3-9ubuntu6.6)\nHomepage: https://www.kernel.org/pub/linux/utils/util-linux/\nDescription: Universally Unique ID library\nMulti-Arch: same\nOriginal-Maintainer: util-linux packagers <util-linux@packages.debian.org>\nOrigin: Ubuntu\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nTask: cloud-minimal, minimal, server-minimal\n",
+      "depends_on": [
+        "noble-updates/libc6:amd64=2.39-0ubuntu8.12"
+      ]
+    },
+    "noble-updates/libzstd1:amd64=1.5.5+dfsg2-2build1.1": {
+      "name": "libzstd1",
+      "version": "1.5.5+dfsg2-2build1.1",
+      "suite": "noble-updates",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20261201T000000Z/pool/main/libz/libzstd/libzstd1_1.5.5+dfsg2-2build1.1_amd64.deb"
+      ],
+      "sha256": "dfcf25061e07aad7efd3f4f880ba5ad4d4d09ebe7fc8cc77ab6b8a161d6d4727",
+      "size": 299472,
+      "control": "Package: libzstd1\nSource: libzstd\nPriority: required\nSection: libs\nInstalled-Size: 761\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nArchitecture: amd64\nVersion: 1.5.5+dfsg2-2build1.1\nDepends: libc6 (>= 2.34)\nHomepage: https://github.com/facebook/zstd\nDescription: fast lossless compression algorithm\nMulti-Arch: same\nOriginal-Maintainer: RPM packaging team <team+pkg-rpm@tracker.debian.org>\nOrigin: Ubuntu\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nTask: cloud-minimal, minimal, server-minimal\n",
+      "depends_on": [
+        "noble-updates/libc6:amd64=2.39-0ubuntu8.12"
+      ]
+    },
+    "noble-updates/logsave:amd64=1.47.0-2.4~exp1ubuntu4.1": {
+      "name": "logsave",
+      "version": "1.47.0-2.4~exp1ubuntu4.1",
+      "suite": "noble-updates",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20261201T000000Z/pool/main/e/e2fsprogs/logsave_1.47.0-2.4~exp1ubuntu4.1_amd64.deb"
+      ],
+      "sha256": "dba74a557ae28b51b5a5190aefeef611cbf989211b1814282d58a1c536f43b5b",
+      "size": 22700,
+      "control": "Package: logsave\nSource: e2fsprogs\nPriority: required\nSection: admin\nInstalled-Size: 51\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nArchitecture: amd64\nVersion: 1.47.0-2.4~exp1ubuntu4.1\nReplaces: e2fsprogs (<< 1.45.3-1)\nDepends: libc6 (>= 2.34)\nBreaks: e2fsprogs (<< 1.45.3-1)\nHomepage: http://e2fsprogs.sourceforge.net\nDescription: save the output of a command in a log file\nMulti-Arch: foreign\nOriginal-Maintainer: Theodore Y. Ts'o <tytso@mit.edu>\nOrigin: Ubuntu\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nTask: cloud-minimal, minimal, server-minimal\n",
+      "depends_on": [
+        "noble-updates/libc6:amd64=2.39-0ubuntu8.12"
+      ]
+    },
+    "noble-updates/nftables:amd64=1.0.9-1ubuntu0.1": {
+      "name": "nftables",
+      "version": "1.0.9-1ubuntu0.1",
+      "suite": "noble-updates",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20261201T000000Z/pool/main/n/nftables/nftables_1.0.9-1ubuntu0.1_amd64.deb"
+      ],
+      "sha256": "d648859fccde3c17b8b9b89993427564f91f394a39306db1f67bd5ea3ac42c6e",
+      "size": 69842,
+      "control": "Package: nftables\nPriority: standard\nSection: net\nInstalled-Size: 181\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nArchitecture: amd64\nVersion: 1.0.9-1ubuntu0.1\nRecommends: netbase\nSuggests: firewalld\nDepends: libnftables1 (= 1.0.9-1ubuntu0.1), libc6 (>= 2.34), libedit2 (>= 3.1-20130611-0)\nHomepage: https://www.netfilter.org/\nDescription: Program to control packet filtering rules by Netfilter project\nOriginal-Maintainer: Debian Netfilter Packaging Team <pkg-netfilter-team@lists.alioth.debian.org>\nOrigin: Ubuntu\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nTask: standard\n",
+      "depends_on": [
+        "noble-updates/libc6:amd64=2.39-0ubuntu8.12",
+        "noble-updates/libnftables1:amd64=1.0.9-1ubuntu0.1",
+        "noble/libedit2:amd64=3.1-20230828-1build1"
+      ]
+    },
+    "noble-updates/openssh-client:amd64=1:9.6p1-3ubuntu13.20": {
+      "name": "openssh-client",
+      "version": "1:9.6p1-3ubuntu13.20",
+      "suite": "noble-updates",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20261201T000000Z/pool/main/o/openssh/openssh-client_9.6p1-3ubuntu13.20_amd64.deb"
+      ],
+      "sha256": "5fb4429e9eff60a5b4ddb68ccf0c46ee67066b445794ede5fe181e64c4a8b795",
+      "size": 908792,
+      "control": "Package: openssh-client\nSource: openssh\nPriority: standard\nSection: net\nInstalled-Size: 3539\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nArchitecture: amd64\nVersion: 1:9.6p1-3ubuntu13.20\nRecommends: xauth\nReplaces: openssh-sk-helper, ssh, ssh-krb5\nSuggests: keychain, libpam-ssh, monkeysphere, ssh-askpass\nProvides: ssh-client\nDepends: adduser, passwd, libc6 (>= 2.38), libedit2 (>= 2.11-20080614-0), libfido2-1 (>= 1.8.0), libgssapi-krb5-2 (>= 1.17), libselinux1 (>= 3.1~), libssl3t64 (>= 3.0.13), zlib1g (>= 1:1.1.4)\nConflicts: sftp\nBreaks: openssh-sk-helper\nHomepage: https://www.openssh.com/\nDescription: secure shell (SSH) client, for secure access to remote machines\nMulti-Arch: foreign\nOriginal-Maintainer: Debian OpenSSH Maintainers <debian-ssh@lists.debian.org>\nOrigin: Ubuntu\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nTask: cloud-minimal, standard, server-minimal, ubuntu-wsl\n",
+      "depends_on": [
+        "noble-updates/libc6:amd64=2.39-0ubuntu8.12",
+        "noble-updates/libgssapi-krb5-2:amd64=1.20.1-6ubuntu2.12",
+        "noble-updates/libselinux1:amd64=3.5-2ubuntu2.1",
+        "noble-updates/libssl3t64:amd64=3.0.13-0ubuntu3.16",
+        "noble-updates/passwd:amd64=1:4.13+dfsg1-4ubuntu3.2",
+        "noble-updates/zlib1g:amd64=1:1.3.dfsg-3.1ubuntu2.3",
+        "noble/adduser:amd64=3.137ubuntu1",
+        "noble/libedit2:amd64=3.1-20230828-1build1",
+        "noble/libfido2-1:amd64=1.14.0-1build3"
+      ]
+    },
+    "noble-updates/openssl:amd64=3.0.13-0ubuntu3.16": {
+      "name": "openssl",
+      "version": "3.0.13-0ubuntu3.16",
+      "suite": "noble-updates",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20261201T000000Z/pool/main/o/openssl/openssl_3.0.13-0ubuntu3.16_amd64.deb"
+      ],
+      "sha256": "675b84971ffd4467707008c25ef7520f90ea7c23ef27b7a76b0dccf1d7c4dc3f",
+      "size": 1003702,
+      "control": "Package: openssl\nPriority: important\nSection: utils\nInstalled-Size: 1885\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nArchitecture: amd64\nVersion: 3.0.13-0ubuntu3.16\nSuggests: ca-certificates\nDepends: libc6 (>= 2.34), libssl3t64 (>= 3.0.9)\nHomepage: https://www.openssl.org/\nDescription: Secure Sockets Layer toolkit - cryptographic utility\nMulti-Arch: foreign\nOriginal-Maintainer: Debian OpenSSL Team <pkg-openssl-devel@alioth-lists.debian.net>\nOrigin: Ubuntu\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nTask: cloud-minimal, minimal, server-minimal\n",
+      "depends_on": [
+        "noble-updates/libc6:amd64=2.39-0ubuntu8.12",
+        "noble-updates/libssl3t64:amd64=3.0.13-0ubuntu3.16"
+      ]
+    },
+    "noble-updates/passwd:amd64=1:4.13+dfsg1-4ubuntu3.2": {
+      "name": "passwd",
+      "version": "1:4.13+dfsg1-4ubuntu3.2",
+      "suite": "noble-updates",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20261201T000000Z/pool/main/s/shadow/passwd_4.13+dfsg1-4ubuntu3.2_amd64.deb"
+      ],
+      "sha256": "139b51228c8065eefa3051f649d8480eb986f1cf629448e49d2eaf9813318412",
+      "size": 844580,
+      "control": "Package: passwd\nSource: shadow\nPriority: required\nSection: admin\nInstalled-Size: 2419\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nArchitecture: amd64\nVersion: 1:4.13+dfsg1-4ubuntu3.2\nRecommends: sensible-utils\nDepends: libaudit1 (>= 1:2.2.1), libc6 (>= 2.38), libcrypt1 (>= 1:4.1.0), libpam0g (>= 0.99.7.1), libselinux1 (>= 3.1~), libsemanage2 (>= 2.0.32), libpam-modules\nHomepage: https://github.com/shadow-maint/shadow\nDescription: change and administer password and group data\nMulti-Arch: foreign\nOriginal-Maintainer: Shadow package maintainers <pkg-shadow-devel@lists.alioth.debian.org>\nOrigin: Ubuntu\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nTask: cloud-minimal, minimal, server-minimal\n",
+      "depends_on": [
+        "noble-updates/libaudit1:amd64=1:3.1.2-2.1ubuntu0.1",
+        "noble-updates/libc6:amd64=2.39-0ubuntu8.12",
+        "noble-updates/libpam-modules:amd64=1.5.3-5ubuntu5.7",
+        "noble-updates/libpam0g:amd64=1.5.3-5ubuntu5.7",
+        "noble-updates/libselinux1:amd64=3.5-2ubuntu2.1",
+        "noble/libcrypt1:amd64=1:4.4.36-4build1",
+        "noble/libsemanage2:amd64=3.5-1build5"
+      ]
+    },
+    "noble-updates/procps:amd64=2:4.0.4-4ubuntu3.3": {
+      "name": "procps",
+      "version": "2:4.0.4-4ubuntu3.3",
+      "suite": "noble-updates",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20261201T000000Z/pool/main/p/procps/procps_4.0.4-4ubuntu3.3_amd64.deb"
+      ],
+      "sha256": "08d7baeff0285804178a8ed99b49514f210d38881bd118157cd9e222646c17a5",
+      "size": 707170,
+      "control": "Package: procps\nPriority: required\nSection: admin\nInstalled-Size: 1800\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nArchitecture: amd64\nVersion: 2:4.0.4-4ubuntu3.3\nRecommends: psmisc\nReplaces: manpages-de (<< 4.9.1-2), manpages-fr (<< 4.9.1-2), manpages-fr-extra (<< 20151231+nmu1), manpages-pl (<< 1:4.9.1-2)\nProvides: watch\nDepends: libc6 (>= 2.38), libncursesw6 (>= 6), libproc2-0 (>= 2:4.0.4), libsystemd0 (>= 254), libtinfo6 (>= 6), init-system-helpers (>= 1.29~)\nBreaks: guymager (<= 0.5.9-1), manpages-de (<< 4.9.1-2), manpages-fr (<< 4.9.1-2), manpages-fr-extra (<< 20151231+nmu1), manpages-pl (<< 1:4.9.1-2), open-vm-tools (<= 2011.12.20-562307-1)\nHomepage: https://gitlab.com/procps-ng/procps\nDescription: /proc file system utilities\nMulti-Arch: foreign\nOriginal-Maintainer: Craig Small <csmall@debian.org>\nOrigin: Ubuntu\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nTask: cloud-minimal, minimal, server-minimal\n",
+      "depends_on": [
+        "noble-updates/libc6:amd64=2.39-0ubuntu8.12",
+        "noble-updates/libncursesw6:amd64=6.4+20240113-1ubuntu2.2",
+        "noble-updates/libproc2-0:amd64=2:4.0.4-4ubuntu3.3",
+        "noble-updates/libsystemd0:amd64=255.4-1ubuntu8.19",
+        "noble-updates/libtinfo6:amd64=6.4+20240113-1ubuntu2.2",
+        "noble/init-system-helpers:amd64=1.66ubuntu1"
+      ]
+    },
+    "noble-updates/runc:amd64=1.3.4-0ubuntu1~24.04.1": {
+      "name": "runc",
+      "version": "1.3.4-0ubuntu1~24.04.1",
+      "suite": "noble-updates",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20261201T000000Z/pool/main/r/runc-app/runc_1.3.4-0ubuntu1~24.04.1_amd64.deb"
+      ],
+      "sha256": "6ddd64ed7ef1693dd95620a2b1148a4187ef4fe0819c3c3049fad9385ecfd5dc",
+      "size": 9573850,
+      "control": "Package: runc\nSource: runc-app\nPriority: extra\nSection: devel\nInstalled-Size: 36080\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nArchitecture: amd64\nVersion: 1.3.4-0ubuntu1~24.04.1\nDepends: libc6 (>= 2.38), libseccomp2 (>= 2.5.0)\nHomepage: https://github.com/opencontainers/runc\nDescription: Open Container Project - runtime\nBuilt-Using: golang-1.24 (= 1.24.4-1ubuntu1~24.04.1)\nOrigin: Ubuntu\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\n",
+      "depends_on": [
+        "noble-updates/libc6:amd64=2.39-0ubuntu8.12",
+        "noble-updates/libseccomp2:amd64=2.5.5-1ubuntu3.1"
+      ]
+    },
+    "noble-updates/sudo:amd64=1.9.15p5-3ubuntu5.24.04.4": {
+      "name": "sudo",
+      "version": "1.9.15p5-3ubuntu5.24.04.4",
+      "suite": "noble-updates",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20261201T000000Z/pool/main/s/sudo/sudo_1.9.15p5-3ubuntu5.24.04.4_amd64.deb"
+      ],
+      "sha256": "deaf622cdfa623d3efca7b797e38ceae461769b2ec427e8ecd8e6c0fcb745f3c",
+      "size": 948984,
+      "control": "Package: sudo\nPriority: important\nSection: admin\nInstalled-Size: 3472\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nArchitecture: amd64\nVersion: 1.9.15p5-3ubuntu5.24.04.4\nReplaces: sudo-ldap\nDepends: libapparmor1 (>= 2.7.0~beta1+bzr1772), libaudit1 (>= 1:2.2.1), libc6 (>= 2.38), libpam0g (>= 0.99.7.1), libselinux1 (>= 3.1~), libssl3t64 (>= 3.0.0), zlib1g (>= 1:1.2.0.2), libpam-modules\nConflicts: sudo-ldap\nHomepage: https://www.sudo.ws/\nDescription: Provide limited super user privileges to specific users\nMulti-Arch: foreign\nOriginal-Maintainer: Sudo Maintainers <sudo@packages.debian.org>\nOrigin: Ubuntu\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nTask: cloud-minimal, minimal, server-minimal\n",
+      "depends_on": [
+        "noble-updates/libapparmor1:amd64=4.0.1really4.0.1-0ubuntu0.24.04.9",
+        "noble-updates/libaudit1:amd64=1:3.1.2-2.1ubuntu0.1",
+        "noble-updates/libc6:amd64=2.39-0ubuntu8.12",
+        "noble-updates/libpam-modules:amd64=1.5.3-5ubuntu5.7",
+        "noble-updates/libpam0g:amd64=1.5.3-5ubuntu5.7",
+        "noble-updates/libselinux1:amd64=3.5-2ubuntu2.1",
+        "noble-updates/libssl3t64:amd64=3.0.13-0ubuntu3.16",
+        "noble-updates/zlib1g:amd64=1:1.3.dfsg-3.1ubuntu2.3"
+      ]
+    },
+    "noble-updates/util-linux:amd64=2.39.3-9ubuntu6.6": {
+      "name": "util-linux",
+      "version": "2.39.3-9ubuntu6.6",
+      "suite": "noble-updates",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20261201T000000Z/pool/main/u/util-linux/util-linux_2.39.3-9ubuntu6.6_amd64.deb"
+      ],
+      "sha256": "08eb17ba3b83378ed1e73d8335d0ce03b429c0bbeb07e374f536234edab02465",
+      "size": 1128326,
+      "control": "Package: util-linux\nPriority: required\nSection: utils\nInstalled-Size: 3439\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nArchitecture: amd64\nVersion: 2.39.3-9ubuntu6.6\nRecommends: sensible-utils\nReplaces: hardlink\nSuggests: dosfstools, kbd, util-linux-extra, util-linux-locales\nProvides: hardlink\nConflicts: hardlink\nPre-Depends: libblkid1 (>= 2.37.2), libc6 (>= 2.38), libcap-ng0 (>= 0.7.9), libcrypt1 (>= 1:4.1.0), libmount1 (>= 2.39.1), libpam0g (>= 0.99.7.1), libselinux1 (>= 3.1~), libsmartcols1 (>= 2.38), libsystemd0, libtinfo6 (>= 6), libudev1 (>= 183), libuuid1 (>= 2.16), zlib1g (>= 1:1.1.4)\nEssential: yes\nHomepage: https://www.kernel.org/pub/linux/utils/util-linux/\nDescription: miscellaneous system utilities\nMulti-Arch: foreign\nOriginal-Maintainer: util-linux packagers <util-linux@packages.debian.org>\nOrigin: Ubuntu\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nTask: cloud-minimal, minimal\n",
+      "depends_on": [
+        "noble-updates/libblkid1:amd64=2.39.3-9ubuntu6.6",
+        "noble-updates/libc6:amd64=2.39-0ubuntu8.12",
+        "noble-updates/libmount1:amd64=2.39.3-9ubuntu6.6",
+        "noble-updates/libpam0g:amd64=1.5.3-5ubuntu5.7",
+        "noble-updates/libselinux1:amd64=3.5-2ubuntu2.1",
+        "noble-updates/libsmartcols1:amd64=2.39.3-9ubuntu6.6",
+        "noble-updates/libsystemd0:amd64=255.4-1ubuntu8.19",
+        "noble-updates/libtinfo6:amd64=6.4+20240113-1ubuntu2.2",
+        "noble-updates/libudev1:amd64=255.4-1ubuntu8.19",
+        "noble-updates/libuuid1:amd64=2.39.3-9ubuntu6.6",
+        "noble-updates/zlib1g:amd64=1:1.3.dfsg-3.1ubuntu2.3",
+        "noble/libcap-ng0:amd64=0.8.4-2build2",
+        "noble/libcrypt1:amd64=1:4.4.36-4build1"
+      ]
+    },
+    "noble-updates/zlib1g:amd64=1:1.3.dfsg-3.1ubuntu2.3": {
+      "name": "zlib1g",
+      "version": "1:1.3.dfsg-3.1ubuntu2.3",
+      "suite": "noble-updates",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20261201T000000Z/pool/main/z/zlib/zlib1g_1.3.dfsg-3.1ubuntu2.3_amd64.deb"
+      ],
+      "sha256": "376249c8de139568221dbb242318cc8cb8f02299e3a62b7432948e1754fbddf9",
+      "size": 63158,
+      "control": "Package: zlib1g\nSource: zlib\nPriority: required\nSection: libs\nInstalled-Size: 163\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nArchitecture: amd64\nVersion: 1:1.3.dfsg-3.1ubuntu2.3\nProvides: libz1\nDepends: libc6 (>= 2.14)\nConflicts: zlib1 (<= 1:1.0.4-7)\nBreaks: libxml2 (<< 2.7.6.dfsg-2), texlive-binaries (<< 2023.20230311.66589-8)\nHomepage: http://zlib.net/\nDescription: compression library - runtime\nMulti-Arch: same\nOriginal-Maintainer: Mark Brown <broonie@debian.org>\nOrigin: Ubuntu\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nTask: cloud-minimal, minimal, server-minimal\n",
+      "depends_on": [
+        "noble-updates/libc6:amd64=2.39-0ubuntu8.12"
+      ]
+    },
+    "noble/adduser:amd64=3.137ubuntu1": {
+      "name": "adduser",
+      "version": "3.137ubuntu1",
+      "suite": "noble",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20261201T000000Z/pool/main/a/adduser/adduser_3.137ubuntu1_all.deb"
+      ],
+      "sha256": "542aff2395eb912a56833e11a78076342779689d8fede7adcf08d1d6b0d0cd8b",
+      "size": 100872,
+      "control": "Package: adduser\nArchitecture: all\nVersion: 3.137ubuntu1\nMulti-Arch: foreign\nPriority: important\nSection: admin\nOrigin: Ubuntu\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nOriginal-Maintainer: Debian Adduser Developers <adduser@packages.debian.org>\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nInstalled-Size: 452\nDepends: passwd\nSuggests: liblocale-gettext-perl, perl, cron, quota, ecryptfs-utils (>= 67-1)\nDescription: add and remove users and groups\nTask: cloud-minimal, minimal, server-minimal\n",
+      "depends_on": [
+        "noble-updates/passwd:amd64=1:4.13+dfsg1-4ubuntu3.2"
+      ]
+    },
+    "noble/btrfs-progs:amd64=6.6.3-1.1build2": {
+      "name": "btrfs-progs",
+      "version": "6.6.3-1.1build2",
+      "suite": "noble",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20261201T000000Z/pool/main/b/btrfs-progs/btrfs-progs_6.6.3-1.1build2_amd64.deb"
+      ],
+      "sha256": "b4aeb482adcce07b276827d8f4b0c502427a2a43574fa8349081f23dcd8c96aa",
+      "size": 983726,
+      "control": "Package: btrfs-progs\nArchitecture: amd64\nVersion: 6.6.3-1.1build2\nMulti-Arch: foreign\nPriority: optional\nSection: admin\nOrigin: Ubuntu\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nOriginal-Maintainer: Adam Borowski <kilobyte@angband.pl>\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nInstalled-Size: 4953\nDepends: libblkid1 (>= 2.17.2), libc6 (>= 2.38), libcom-err2 (>= 1.43.9), libext2fs2t64 (>= 1.42), liblzo2-2 (>= 2.02), libreiserfscore0t64 (>= 1:3.6.27), libudev1 (>= 183), libuuid1 (>= 2.16), libzstd1 (>= 1.5.5), zlib1g (>= 1:1.2.0)\nSuggests: duperemove\nHomepage: http://btrfs.wiki.kernel.org/\nDescription: Checksumming Copy on Write Filesystem utilities\nTask: ubuntu-live, cloud-image, cloud-image, server-minimal, server, ubuntu-server-raspi, kubuntu-live, xubuntu-live, lubuntu-live, ubuntustudio-dvd-live, ubuntukylin-live, ubuntu-mate-live, ubuntu-budgie-live, ubuntu-unity-live, edubuntu-dvd-live, edubuntu-live, ubuntucinnamon-live\n",
+      "depends_on": [
+        "noble-updates/libblkid1:amd64=2.39.3-9ubuntu6.6",
+        "noble-updates/libc6:amd64=2.39-0ubuntu8.12",
+        "noble-updates/libcom-err2:amd64=1.47.0-2.4~exp1ubuntu4.1",
+        "noble-updates/libext2fs2t64:amd64=1.47.0-2.4~exp1ubuntu4.1",
+        "noble-updates/libudev1:amd64=255.4-1ubuntu8.19",
+        "noble-updates/libuuid1:amd64=2.39.3-9ubuntu6.6",
+        "noble-updates/libzstd1:amd64=1.5.5+dfsg2-2build1.1",
+        "noble-updates/zlib1g:amd64=1:1.3.dfsg-3.1ubuntu2.3",
+        "noble/liblzo2-2:amd64=2.10-2build4",
+        "noble/libreiserfscore0t64:amd64=1:3.6.27-7.1build1"
+      ]
+    },
+    "noble/debconf:amd64=1.5.86ubuntu1": {
+      "name": "debconf",
+      "version": "1.5.86ubuntu1",
+      "suite": "noble",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20261201T000000Z/pool/main/d/debconf/debconf_1.5.86ubuntu1_all.deb"
+      ],
+      "sha256": "bb390da466a7461bfc87aa3e6b7cd145dae84af3e26bf437f2c0c218ba226294",
+      "size": 124096,
+      "control": "Package: debconf\nArchitecture: all\nVersion: 1.5.86ubuntu1\nMulti-Arch: foreign\nPriority: required\nSection: admin\nOrigin: Ubuntu\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nOriginal-Maintainer: Debconf Developers <debconf-devel@lists.alioth.debian.org>\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nInstalled-Size: 493\nProvides: debconf-2.0\nRecommends: apt-utils, debconf-i18n\nSuggests: debconf-doc, debconf-kde-helper, debconf-utils, libgtk3-perl, libnet-ldap-perl, libterm-readline-gnu-perl, perl, whiptail | dialog\nConflicts: debconf-tiny, whiptail-utf8 (<= 0.50.17-13)\nReplaces: debconf-tiny\nDescription: Debian configuration management system\nTask: cloud-minimal, minimal, server-minimal\n",
+      "depends_on": []
+    },
+    "noble/init-system-helpers:amd64=1.66ubuntu1": {
+      "name": "init-system-helpers",
+      "version": "1.66ubuntu1",
+      "suite": "noble",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20261201T000000Z/pool/main/i/init-system-helpers/init-system-helpers_1.66ubuntu1_all.deb"
+      ],
+      "sha256": "8eb801f9ce084dab9bf4cbc3ec0ee5ac75516a4cc1f25e3f92298c632e75b700",
+      "size": 39402,
+      "control": "Package: init-system-helpers\nArchitecture: all\nVersion: 1.66ubuntu1\nMulti-Arch: foreign\nPriority: required\nEssential: yes\nSection: admin\nOrigin: Ubuntu\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nOriginal-Maintainer: Debian systemd Maintainers <pkg-systemd-maintainers@lists.alioth.debian.org>\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nInstalled-Size: 130\nDescription: helper tools for all init systems\nTask: cloud-minimal, minimal, server-minimal\n",
+      "depends_on": []
+    },
+    "noble/libargon2-1:amd64=0~20190702+dfsg-4build1": {
+      "name": "libargon2-1",
+      "version": "0~20190702+dfsg-4build1",
+      "suite": "noble",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20261201T000000Z/pool/main/a/argon2/libargon2-1_0~20190702+dfsg-4build1_amd64.deb"
+      ],
+      "sha256": "e2c50cb5c50ca598585397f4d4ce43e6f0b5e3ddc212c23b30bdb34ca4a61f66",
+      "size": 20824,
+      "control": "Package: libargon2-1\nArchitecture: amd64\nVersion: 0~20190702+dfsg-4build1\nMulti-Arch: same\nPriority: important\nSection: libs\nSource: argon2\nOrigin: Ubuntu\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nOriginal-Maintainer: Debian Security Tools <team+pkg-security@tracker.debian.org>\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nInstalled-Size: 56\nDepends: libc6 (>= 2.34)\nBreaks: cryptsetup-initramfs (<< 2:2.6.1-2)\nHomepage: https://github.com/P-H-C/phc-winner-argon2\nDescription: memory-hard hashing function - runtime library\nTask: cloud-minimal, minimal, server-minimal\n",
+      "depends_on": [
+        "noble-updates/libc6:amd64=2.39-0ubuntu8.12"
+      ]
+    },
+    "noble/libbpf1:amd64=1:1.3.0-2build2": {
+      "name": "libbpf1",
+      "version": "1:1.3.0-2build2",
+      "suite": "noble",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20261201T000000Z/pool/main/libb/libbpf/libbpf1_1.3.0-2build2_amd64.deb"
+      ],
+      "sha256": "5654cbb145c2b299472cd208dd06c7dc09bf06cad4c4663fc42a865a51a0d96f",
+      "size": 165734,
+      "control": "Package: libbpf1\nArchitecture: amd64\nVersion: 1:1.3.0-2build2\nMulti-Arch: same\nPriority: important\nSection: libs\nSource: libbpf (1.3.0-2build2)\nOrigin: Ubuntu\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nOriginal-Maintainer: Sudip Mukherjee <sudipm.mukherjee@gmail.com>\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nInstalled-Size: 416\nDepends: libc6 (>= 2.38), libelf1t64 (>= 0.144), zlib1g (>= 1:1.2.3.3)\nDescription: eBPF helper library (shared library)\nTask: cloud-minimal, minimal, server-minimal\n",
+      "depends_on": [
+        "noble-updates/libc6:amd64=2.39-0ubuntu8.12",
+        "noble-updates/libelf1t64:amd64=0.190-1.1ubuntu0.2",
+        "noble-updates/zlib1g:amd64=1:1.3.dfsg-3.1ubuntu2.3"
+      ]
+    },
+    "noble/libcap-ng0:amd64=0.8.4-2build2": {
+      "name": "libcap-ng0",
+      "version": "0.8.4-2build2",
+      "suite": "noble",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20261201T000000Z/pool/main/libc/libcap-ng/libcap-ng0_0.8.4-2build2_amd64.deb"
+      ],
+      "sha256": "cf1e9437ac7ddf6539dbe87b68858cbdef84d78c6aac243ab3b6e564a52ed930",
+      "size": 15180,
+      "control": "Package: libcap-ng0\nArchitecture: amd64\nVersion: 0.8.4-2build2\nMulti-Arch: same\nPriority: required\nSection: libs\nSource: libcap-ng\nOrigin: Ubuntu\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nOriginal-Maintainer: Håvard F. Aasen <havard.f.aasen@pfft.no>\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nInstalled-Size: 60\nDepends: libc6 (>= 2.38)\nHomepage: https://people.redhat.com/sgrubb/libcap-ng\nDescription: alternate POSIX capabilities library\nTask: cloud-minimal, minimal, server-minimal\n",
+      "depends_on": [
+        "noble-updates/libc6:amd64=2.39-0ubuntu8.12"
+      ]
+    },
+    "noble/libcbor0.10:amd64=0.10.2-1.2ubuntu2": {
+      "name": "libcbor0.10",
+      "version": "0.10.2-1.2ubuntu2",
+      "suite": "noble",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20261201T000000Z/pool/main/libc/libcbor/libcbor0.10_0.10.2-1.2ubuntu2_amd64.deb"
+      ],
+      "sha256": "6ae45862612eb5d9918a005b882a67b722428cfde06d56bb651d3c04a47f4d2d",
+      "size": 25844,
+      "control": "Package: libcbor0.10\nArchitecture: amd64\nVersion: 0.10.2-1.2ubuntu2\nMulti-Arch: same\nPriority: standard\nSection: libs\nSource: libcbor\nOrigin: Ubuntu\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nOriginal-Maintainer: Vincent Bernat <bernat@debian.org>\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nInstalled-Size: 86\nDepends: libc6 (>= 2.14)\nHomepage: https://github.com/PJK/libcbor\nDescription: library for parsing and generating CBOR (RFC 7049)\nTask: cloud-minimal, standard, server-minimal, ubuntu-wsl\n",
+      "depends_on": [
+        "noble-updates/libc6:amd64=2.39-0ubuntu8.12"
+      ]
+    },
+    "noble/libcrypt1:amd64=1:4.4.36-4build1": {
+      "name": "libcrypt1",
+      "version": "1:4.4.36-4build1",
+      "suite": "noble",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20261201T000000Z/pool/main/libx/libxcrypt/libcrypt1_4.4.36-4build1_amd64.deb"
+      ],
+      "sha256": "9474785cd6f398512bf8c305c3901dbb111569dccb6f5832002373c0a8ac5832",
+      "size": 82302,
+      "control": "Package: libcrypt1\nArchitecture: amd64\nVersion: 1:4.4.36-4build1\nMulti-Arch: same\nPriority: required\nSection: libs\nSource: libxcrypt\nOrigin: Ubuntu\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nOriginal-Maintainer: Marco d'Itri <md@linux.it>\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nInstalled-Size: 226\nDepends: libc6 (>= 2.38)\nConflicts: libpam0g (<< 1.4.0-10)\nReplaces: libc6 (<< 2.29-4)\nDescription: libcrypt shared library\nTask: cloud-minimal, minimal, server-minimal\n",
+      "depends_on": [
+        "noble-updates/libc6:amd64=2.39-0ubuntu8.12"
+      ]
+    },
+    "noble/libdb5.3t64:amd64=5.3.28+dfsg2-7": {
+      "name": "libdb5.3t64",
+      "version": "5.3.28+dfsg2-7",
+      "suite": "noble",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20261201T000000Z/pool/main/d/db5.3/libdb5.3t64_5.3.28+dfsg2-7_amd64.deb"
+      ],
+      "sha256": "a78a25c8fad8fdd0b7bc6b297da5d5685579be1e57732aa47870830e4a13161e",
+      "size": 734100,
+      "control": "Package: libdb5.3t64\nArchitecture: amd64\nVersion: 5.3.28+dfsg2-7\nMulti-Arch: same\nPriority: important\nBuild-Essential: yes\nSection: libs\nSource: db5.3\nOrigin: Ubuntu\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nOriginal-Maintainer: Debian QA Group <packages@qa.debian.org>\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nInstalled-Size: 1761\nProvides: libdb5.3 (= 5.3.28+dfsg2-7)\nDepends: libc6 (>= 2.38)\nBreaks: libdb5.3 (<< 5.3.28+dfsg2-7)\nReplaces: libdb5.3\nHomepage: http://www.oracle.com/technetwork/database/database-technologies/berkeleydb/overview/index.html\nDescription: Berkeley v5.3 Database Libraries [runtime]\nTask: cloud-minimal, minimal, server-minimal\n",
+      "depends_on": [
+        "noble-updates/libc6:amd64=2.39-0ubuntu8.12"
+      ]
+    },
+    "noble/libedit2:amd64=3.1-20230828-1build1": {
+      "name": "libedit2",
+      "version": "3.1-20230828-1build1",
+      "suite": "noble",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20261201T000000Z/pool/main/libe/libedit/libedit2_3.1-20230828-1build1_amd64.deb"
+      ],
+      "sha256": "3afbc8ddf835049dd4d88275b9d13680e4c4cdd59e191cbd63424152cc08e00e",
+      "size": 97586,
+      "control": "Package: libedit2\nArchitecture: amd64\nVersion: 3.1-20230828-1build1\nMulti-Arch: same\nPriority: standard\nSection: libs\nSource: libedit\nOrigin: Ubuntu\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nOriginal-Maintainer: LLVM Packaging Team <pkg-llvm-team@lists.alioth.debian.org>\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nInstalled-Size: 258\nDepends: libbsd0 (>= 0.1.3), libc6 (>= 2.38), libtinfo6 (>= 6)\nReplaces: libedit-dev (<< 3.1-20180525-2~)\nHomepage: https://www.thrysoee.dk/editline/\nDescription: BSD editline and history libraries\nTask: cloud-minimal, standard, server-minimal, ubuntu-wsl\n",
+      "depends_on": [
+        "noble-updates/libbsd0:amd64=0.12.1-1build1.1",
+        "noble-updates/libc6:amd64=2.39-0ubuntu8.12",
+        "noble-updates/libtinfo6:amd64=6.4+20240113-1ubuntu2.2"
+      ]
+    },
+    "noble/libfido2-1:amd64=1.14.0-1build3": {
+      "name": "libfido2-1",
+      "version": "1.14.0-1build3",
+      "suite": "noble",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20261201T000000Z/pool/main/libf/libfido2/libfido2-1_1.14.0-1build3_amd64.deb"
+      ],
+      "sha256": "1dfed970b870e3c949b983f2bcc28e33e1a1207c6cf5a60ee2cb226bb02b1da7",
+      "size": 83526,
+      "control": "Package: libfido2-1\nArchitecture: amd64\nVersion: 1.14.0-1build3\nMulti-Arch: same\nPriority: standard\nSection: libs\nSource: libfido2\nOrigin: Ubuntu\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nOriginal-Maintainer: Debian Authentication Maintainers <pkg-auth-maintainers@lists.alioth.debian.org>\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nInstalled-Size: 242\nDepends: libc6 (>= 2.38), libcbor0.10 (>= 0.10.2), libssl3t64 (>= 3.0.0), libudev1 (>= 183), zlib1g (>= 1:1.1.4)\nHomepage: https://developers.yubico.com/libfido2/\nDescription: library for generating and verifying FIDO 2.0 objects\nTask: cloud-minimal, standard, server-minimal, ubuntu-wsl\n",
+      "depends_on": [
+        "noble-updates/libc6:amd64=2.39-0ubuntu8.12",
+        "noble-updates/libssl3t64:amd64=3.0.13-0ubuntu3.16",
+        "noble-updates/libudev1:amd64=255.4-1ubuntu8.19",
+        "noble-updates/zlib1g:amd64=1:1.3.dfsg-3.1ubuntu2.3",
+        "noble/libcbor0.10:amd64=0.10.2-1.2ubuntu2"
+      ]
+    },
+    "noble/libjansson4:amd64=2.14-2build2": {
+      "name": "libjansson4",
+      "version": "2.14-2build2",
+      "suite": "noble",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20261201T000000Z/pool/main/j/jansson/libjansson4_2.14-2build2_amd64.deb"
+      ],
+      "sha256": "0cf79113f5d193ce9af2be2ff4b2c3b30dd4e55a0b6c47f7d28f6c849ff3aa60",
+      "size": 32830,
+      "control": "Package: libjansson4\nArchitecture: amd64\nVersion: 2.14-2build2\nMulti-Arch: same\nPriority: standard\nBuild-Essential: yes\nSection: libs\nSource: jansson\nOrigin: Ubuntu\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nOriginal-Maintainer: Alessandro Ghedini <ghedo@debian.org>\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nInstalled-Size: 95\nDepends: libc6 (>= 2.38)\nHomepage: http://www.digip.org/jansson/\nDescription: C library for encoding, decoding and manipulating JSON data\nTask: standard, ubuntu-wsl\n",
+      "depends_on": [
+        "noble-updates/libc6:amd64=2.39-0ubuntu8.12"
+      ]
+    },
+    "noble/libjson-c5:amd64=0.17-1build1": {
+      "name": "libjson-c5",
+      "version": "0.17-1build1",
+      "suite": "noble",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20261201T000000Z/pool/main/j/json-c/libjson-c5_0.17-1build1_amd64.deb"
+      ],
+      "sha256": "3ac608d78e9e981e14ba7ceb141a46e3dd3ae8d6dbb3a7ecafd2698fe9930584",
+      "size": 35340,
+      "control": "Package: libjson-c5\nArchitecture: amd64\nVersion: 0.17-1build1\nMulti-Arch: same\nPriority: important\nSection: libs\nSource: json-c\nOrigin: Ubuntu\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nOriginal-Maintainer: Nicolas Mora <babelouest@debian.org>\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nInstalled-Size: 101\nDepends: libc6 (>= 2.38)\nHomepage: https://github.com/json-c/json-c/wiki\nDescription: JSON manipulation library - shared library\nTask: cloud-minimal, minimal, server-minimal\n",
+      "depends_on": [
+        "noble-updates/libc6:amd64=2.39-0ubuntu8.12"
+      ]
+    },
+    "noble/libkeyutils1:amd64=1.6.3-3build1": {
+      "name": "libkeyutils1",
+      "version": "1.6.3-3build1",
+      "suite": "noble",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20261201T000000Z/pool/main/k/keyutils/libkeyutils1_1.6.3-3build1_amd64.deb"
+      ],
+      "sha256": "0679f198b0128179e46cdf956fb2022c23c758664c00bc8efa0382d509683a8a",
+      "size": 9490,
+      "control": "Package: libkeyutils1\nArchitecture: amd64\nVersion: 1.6.3-3build1\nMulti-Arch: same\nPriority: important\nSection: misc\nSource: keyutils\nOrigin: Ubuntu\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nOriginal-Maintainer: Christian Kastner <ckk@debian.org>\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nInstalled-Size: 41\nDepends: libc6 (>= 2.7)\nHomepage: https://git.kernel.org/pub/scm/linux/kernel/git/dhowells/keyutils.git\nDescription: Linux Key Management Utilities (library)\nTask: cloud-minimal, minimal, server-minimal\n",
+      "depends_on": [
+        "noble-updates/libc6:amd64=2.39-0ubuntu8.12"
+      ]
+    },
+    "noble/liblzo2-2:amd64=2.10-2build4": {
+      "name": "liblzo2-2",
+      "version": "2.10-2build4",
+      "suite": "noble",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20261201T000000Z/pool/main/l/lzo2/liblzo2-2_2.10-2build4_amd64.deb"
+      ],
+      "sha256": "e0d13be155013138b8db4cfe68212b866080af661c78302c2eab0d2f9d0d454e",
+      "size": 54148,
+      "control": "Package: liblzo2-2\nArchitecture: amd64\nVersion: 2.10-2build4\nMulti-Arch: same\nPriority: optional\nSection: libs\nSource: lzo2\nOrigin: Ubuntu\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nOriginal-Maintainer: Stephen Kitt <skitt@debian.org>\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nInstalled-Size: 157\nDepends: libc6 (>= 2.14)\nHomepage: https://www.oberhumer.com/opensource/lzo/\nDescription: data compression library\nTask: cloud-minimal, ubuntu-desktop-minimal, ubuntu-desktop, ubuntu-live, cloud-image, cloud-image, server-minimal, ubuntu-wsl, server, ubuntu-server-raspi, ubuntu-desktop-raspi, kubuntu-desktop, kubuntu-live, xubuntu-minimal, xubuntu-desktop, xubuntu-live, lubuntu-desktop, lubuntu-live, ubuntustudio-desktop-core, ubuntustudio-desktop, ubuntustudio-dvd-live, ubuntukylin-desktop, ubuntukylin-live, ubuntukylin-desktop-minimal, ubuntu-mate-core, ubuntu-mate-desktop, ubuntu-mate-live, ubuntu-budgie-desktop-minimal, ubuntu-budgie-desktop, ubuntu-budgie-live, ubuntu-budgie-desktop-raspi, ubuntu-unity-desktop, ubuntu-unity-live, edubuntu-desktop-gnome-minimal, edubuntu-dvd-live, edubuntu-desktop-gnome-raspi, edubuntu-live, ubuntucinnamon-desktop-minimal, ubuntucinnamon-live, ubuntucinnamon-desktop-raspi\n",
+      "depends_on": [
+        "noble-updates/libc6:amd64=2.39-0ubuntu8.12"
+      ]
+    },
+    "noble/libmnl0:amd64=1.0.5-2build1": {
+      "name": "libmnl0",
+      "version": "1.0.5-2build1",
+      "suite": "noble",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20261201T000000Z/pool/main/libm/libmnl/libmnl0_1.0.5-2build1_amd64.deb"
+      ],
+      "sha256": "5170658bf0eaf54a8c7d53061ca6b47a6cf33a83543a75fa521de7046cb7197a",
+      "size": 12272,
+      "control": "Package: libmnl0\nArchitecture: amd64\nVersion: 1.0.5-2build1\nMulti-Arch: same\nPriority: important\nSection: libs\nSource: libmnl\nOrigin: Ubuntu\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nOriginal-Maintainer: Debian Netfilter Packaging Team <pkg-netfilter-team@lists.alioth.debian.org>\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nInstalled-Size: 46\nDepends: libc6 (>= 2.14)\nHomepage: https://netfilter.org/projects/libmnl/\nDescription: minimalistic Netlink communication library\nTask: cloud-minimal, minimal, server-minimal\n",
+      "depends_on": [
+        "noble-updates/libc6:amd64=2.39-0ubuntu8.12"
+      ]
+    },
+    "noble/libnftnl11:amd64=1.2.6-2build1": {
+      "name": "libnftnl11",
+      "version": "1.2.6-2build1",
+      "suite": "noble",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20261201T000000Z/pool/main/libn/libnftnl/libnftnl11_1.2.6-2build1_amd64.deb"
+      ],
+      "sha256": "e5bde5c9cbb95082700011f0b7ef2c0a41900b0a9fd7434f6e90448e2a7b4e50",
+      "size": 65986,
+      "control": "Package: libnftnl11\nArchitecture: amd64\nVersion: 1.2.6-2build1\nMulti-Arch: same\nPriority: standard\nSection: libs\nSource: libnftnl\nOrigin: Ubuntu\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nOriginal-Maintainer: Debian Netfilter Packaging Team <team+pkg-netfilter-team@tracker.debian.org>\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nInstalled-Size: 230\nDepends: libc6 (>= 2.34), libmnl0 (>= 1.0.3-4~)\nHomepage: https://git.netfilter.org/libnftnl\nDescription: Netfilter nftables userspace API library\nTask: standard\n",
+      "depends_on": [
+        "noble-updates/libc6:amd64=2.39-0ubuntu8.12",
+        "noble/libmnl0:amd64=1.0.5-2build1"
+      ]
+    },
+    "noble/libpopt0:amd64=1.19+dfsg-1build1": {
+      "name": "libpopt0",
+      "version": "1.19+dfsg-1build1",
+      "suite": "noble",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20261201T000000Z/pool/main/p/popt/libpopt0_1.19+dfsg-1build1_amd64.deb"
+      ],
+      "sha256": "b3e7ea5192e57c847b77c527d51f5b8d4bce47988d2ba326a5c3193f6d173ded",
+      "size": 28562,
+      "control": "Package: libpopt0\nArchitecture: amd64\nVersion: 1.19+dfsg-1build1\nMulti-Arch: same\nPriority: important\nSection: libs\nSource: popt\nOrigin: Ubuntu\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nOriginal-Maintainer: Håvard F. Aasen <havard.f.aasen@pfft.no>\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nInstalled-Size: 120\nDepends: libc6 (>= 2.38)\nHomepage: https://github.com/rpm-software-management/popt\nDescription: lib for parsing cmdline parameters\nTask: minimal, server-minimal\n",
+      "depends_on": [
+        "noble-updates/libc6:amd64=2.39-0ubuntu8.12"
+      ]
+    },
+    "noble/libreiserfscore0t64:amd64=1:3.6.27-7.1build1": {
+      "name": "libreiserfscore0t64",
+      "version": "1:3.6.27-7.1build1",
+      "suite": "noble",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20261201T000000Z/pool/main/r/reiserfsprogs/libreiserfscore0t64_3.6.27-7.1build1_amd64.deb"
+      ],
+      "sha256": "6c2dfd68a96f4ea7ab26b548cd1dab1965c7fff491b45064665f7ffccda13108",
+      "size": 76220,
+      "control": "Package: libreiserfscore0t64\nArchitecture: amd64\nVersion: 1:3.6.27-7.1build1\nPriority: optional\nSection: libs\nSource: reiserfsprogs\nOrigin: Ubuntu\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nOriginal-Maintainer: Felix Zielcke <fzielcke@z-51.de>\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nInstalled-Size: 184\nProvides: libreiserfscore0 (= 1:3.6.27-7.1build1)\nDepends: libc6 (>= 2.38), libcom-err2 (>= 1.43.9), libuuid1 (>= 2.16)\nBreaks: libreiserfscore0 (<< 1:3.6.27-7.1build1)\nReplaces: libreiserfscore0\nDescription: ReiserFS core library\nTask: ubuntu-live, cloud-image, cloud-image, server-minimal, server, ubuntu-server-raspi, kubuntu-live, xubuntu-live, lubuntu-live, ubuntustudio-dvd-live, ubuntukylin-live, ubuntu-mate-live, ubuntu-budgie-live, ubuntu-unity-live, edubuntu-dvd-live, edubuntu-live, ubuntucinnamon-live\n",
+      "depends_on": [
+        "noble-updates/libc6:amd64=2.39-0ubuntu8.12",
+        "noble-updates/libcom-err2:amd64=1.47.0-2.4~exp1ubuntu4.1",
+        "noble-updates/libuuid1:amd64=2.39.3-9ubuntu6.6"
+      ]
+    },
+    "noble/libsemanage-common:amd64=3.5-1build5": {
+      "name": "libsemanage-common",
+      "version": "3.5-1build5",
+      "suite": "noble",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20261201T000000Z/pool/main/libs/libsemanage/libsemanage-common_3.5-1build5_all.deb"
+      ],
+      "sha256": "e10cd93f0b6941566de04b860b723df57ca3fe4a9255a73b2be0d1dc7df2850e",
+      "size": 10144,
+      "control": "Package: libsemanage-common\nArchitecture: all\nVersion: 3.5-1build5\nMulti-Arch: foreign\nPriority: required\nSection: libs\nSource: libsemanage\nOrigin: Ubuntu\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nOriginal-Maintainer: Debian SELinux maintainers <selinux-devel@lists.alioth.debian.org>\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nInstalled-Size: 26\nHomepage: https://selinuxproject.org\nDescription: Common files for SELinux policy management libraries\nTask: cloud-minimal, minimal, server-minimal\n",
+      "depends_on": []
+    },
+    "noble/libsemanage2:amd64=3.5-1build5": {
+      "name": "libsemanage2",
+      "version": "3.5-1build5",
+      "suite": "noble",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20261201T000000Z/pool/main/libs/libsemanage/libsemanage2_3.5-1build5_amd64.deb"
+      ],
+      "sha256": "56102dcbd410416d03c5ffb80958f54ac63936f4d9eb3f6a98964e680a82ce37",
+      "size": 93178,
+      "control": "Package: libsemanage2\nArchitecture: amd64\nVersion: 3.5-1build5\nMulti-Arch: same\nPriority: required\nSection: libs\nSource: libsemanage\nOrigin: Ubuntu\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nOriginal-Maintainer: Debian SELinux maintainers <selinux-devel@lists.alioth.debian.org>\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nInstalled-Size: 288\nDepends: libsemanage-common (>= 3.5-1build5), libaudit1 (>= 1:2.2.1), libbz2-1.0, libc6 (>= 2.38), libselinux1 (>= 3.5), libsepol2 (>= 3.5)\nHomepage: https://selinuxproject.org\nDescription: SELinux policy management library\nTask: cloud-minimal, minimal, server-minimal\n",
+      "depends_on": [
+        "noble-updates/libaudit1:amd64=1:3.1.2-2.1ubuntu0.1",
+        "noble-updates/libbz2-1.0:amd64=1.0.8-5.1ubuntu0.1",
+        "noble-updates/libc6:amd64=2.39-0ubuntu8.12",
+        "noble-updates/libselinux1:amd64=3.5-2ubuntu2.1",
+        "noble/libsemanage-common:amd64=3.5-1build5",
+        "noble/libsepol2:amd64=3.5-2build1"
+      ]
+    },
+    "noble/libsepol2:amd64=3.5-2build1": {
+      "name": "libsepol2",
+      "version": "3.5-2build1",
+      "suite": "noble",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20261201T000000Z/pool/main/libs/libsepol/libsepol2_3.5-2build1_amd64.deb"
+      ],
+      "sha256": "47272bab0c2fcc350431f9a8ae63afc49ce6d7e71e63c914639fbda6b1ca9f6a",
+      "size": 302950,
+      "control": "Package: libsepol2\nArchitecture: amd64\nVersion: 3.5-2build1\nMulti-Arch: same\nPriority: required\nSection: libs\nSource: libsepol\nOrigin: Ubuntu\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nOriginal-Maintainer: Debian SELinux maintainers <selinux-devel@lists.alioth.debian.org>\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nInstalled-Size: 751\nDepends: libc6 (>= 2.38)\nHomepage: https://selinuxproject.org\nDescription: SELinux library for manipulating binary security policies\nTask: cloud-minimal, minimal, server-minimal\n",
+      "depends_on": [
+        "noble-updates/libc6:amd64=2.39-0ubuntu8.12"
+      ]
+    },
+    "noble/libxtables12:amd64=1.8.10-3ubuntu2": {
+      "name": "libxtables12",
+      "version": "1.8.10-3ubuntu2",
+      "suite": "noble",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20261201T000000Z/pool/main/i/iptables/libxtables12_1.8.10-3ubuntu2_amd64.deb"
+      ],
+      "sha256": "c94063499d1b0b336f39607107efb7de95d52a5d4e7e6a9368a5f7308f05b714",
+      "size": 35704,
+      "control": "Package: libxtables12\nArchitecture: amd64\nVersion: 1.8.10-3ubuntu2\nMulti-Arch: same\nPriority: important\nSection: libs\nSource: iptables\nOrigin: Ubuntu\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nOriginal-Maintainer: Debian Netfilter Packaging Team <pkg-netfilter-team@lists.alioth.debian.org>\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nInstalled-Size: 103\nDepends: libc6 (>= 2.34)\nHomepage: https://www.netfilter.org/\nDescription: netfilter xtables library\nTask: cloud-minimal, minimal, server-minimal\n",
+      "depends_on": [
+        "noble-updates/libc6:amd64=2.39-0ubuntu8.12"
+      ]
+    }
+  },
+  "layers": [
+    {
+      "name": "default",
+      "packages": {
+        "amd64": [
+          "noble-updates/ca-certificates:amd64=20261130ubuntu0.24.04.1",
+          "noble-updates/containerd:amd64=2.2.1-0ubuntu1~24.04.4",
+          "noble-updates/cryptsetup-bin:amd64=2:2.7.0-1ubuntu4.2",
+          "noble-updates/dmsetup:amd64=2:1.02.185-3ubuntu3.2",
+          "noble-updates/e2fsprogs:amd64=1.47.0-2.4~exp1ubuntu4.1",
+          "noble-updates/gcc-14-base:amd64=14.2.0-4ubuntu2~24.04.1",
+          "noble-updates/iproute2:amd64=6.1.0-1ubuntu6.4",
+          "noble-updates/kmod:amd64=31+20240202-2ubuntu7.2",
+          "noble-updates/libapparmor1:amd64=4.0.1really4.0.1-0ubuntu0.24.04.9",
+          "noble-updates/libaudit-common:amd64=1:3.1.2-2.1ubuntu0.1",
+          "noble-updates/libaudit1:amd64=1:3.1.2-2.1ubuntu0.1",
+          "noble-updates/libblkid1:amd64=2.39.3-9ubuntu6.6",
+          "noble-updates/libbsd0:amd64=0.12.1-1build1.1",
+          "noble-updates/libbz2-1.0:amd64=1.0.8-5.1ubuntu0.1",
+          "noble-updates/libc6:amd64=2.39-0ubuntu8.12",
+          "noble-updates/libcap2-bin:amd64=1:2.66-5ubuntu2.4",
+          "noble-updates/libcap2:amd64=1:2.66-5ubuntu2.4",
+          "noble-updates/libcom-err2:amd64=1.47.0-2.4~exp1ubuntu4.1",
+          "noble-updates/libcryptsetup12:amd64=2:2.7.0-1ubuntu4.2",
+          "noble-updates/libdevmapper1.02.1:amd64=2:1.02.185-3ubuntu3.2",
+          "noble-updates/libelf1t64:amd64=0.190-1.1ubuntu0.2",
+          "noble-updates/libext2fs2t64:amd64=1.47.0-2.4~exp1ubuntu4.1",
+          "noble-updates/libgcc-s1:amd64=14.2.0-4ubuntu2~24.04.1",
+          "noble-updates/libgcrypt20:amd64=1.10.3-2ubuntu0.2",
+          "noble-updates/libgmp10:amd64=2:6.3.0+dfsg-2ubuntu6.1",
+          "noble-updates/libgpg-error0:amd64=1.47-3build2.1",
+          "noble-updates/libgssapi-krb5-2:amd64=1.20.1-6ubuntu2.12",
+          "noble-updates/libk5crypto3:amd64=1.20.1-6ubuntu2.12",
+          "noble-updates/libkmod2:amd64=31+20240202-2ubuntu7.2",
+          "noble-updates/libkrb5-3:amd64=1.20.1-6ubuntu2.12",
+          "noble-updates/libkrb5support0:amd64=1.20.1-6ubuntu2.12",
+          "noble-updates/liblz4-1:amd64=1.9.4-1build1.1",
+          "noble-updates/liblzma5:amd64=5.6.1+really5.4.5-1ubuntu0.4",
+          "noble-updates/libmd0:amd64=1.1.0-2build1.1",
+          "noble-updates/libmount1:amd64=2.39.3-9ubuntu6.6",
+          "noble-updates/libncursesw6:amd64=6.4+20240113-1ubuntu2.2",
+          "noble-updates/libnftables1:amd64=1.0.9-1ubuntu0.1",
+          "noble-updates/libpam-modules-bin:amd64=1.5.3-5ubuntu5.7",
+          "noble-updates/libpam-modules:amd64=1.5.3-5ubuntu5.7",
+          "noble-updates/libpam0g:amd64=1.5.3-5ubuntu5.7",
+          "noble-updates/libpcre2-8-0:amd64=10.42-4ubuntu2.2",
+          "noble-updates/libproc2-0:amd64=2:4.0.4-4ubuntu3.3",
+          "noble-updates/libseccomp2:amd64=2.5.5-1ubuntu3.1",
+          "noble-updates/libselinux1:amd64=3.5-2ubuntu2.1",
+          "noble-updates/libsmartcols1:amd64=2.39.3-9ubuntu6.6",
+          "noble-updates/libss2:amd64=1.47.0-2.4~exp1ubuntu4.1",
+          "noble-updates/libssl3t64:amd64=3.0.13-0ubuntu3.16",
+          "noble-updates/libsystemd0:amd64=255.4-1ubuntu8.19",
+          "noble-updates/libtinfo6:amd64=6.4+20240113-1ubuntu2.2",
+          "noble-updates/libudev1:amd64=255.4-1ubuntu8.19",
+          "noble-updates/libuuid1:amd64=2.39.3-9ubuntu6.6",
+          "noble-updates/libzstd1:amd64=1.5.5+dfsg2-2build1.1",
+          "noble-updates/logsave:amd64=1.47.0-2.4~exp1ubuntu4.1",
+          "noble-updates/nftables:amd64=1.0.9-1ubuntu0.1",
+          "noble-updates/openssh-client:amd64=1:9.6p1-3ubuntu13.20",
+          "noble-updates/openssl:amd64=3.0.13-0ubuntu3.16",
+          "noble-updates/passwd:amd64=1:4.13+dfsg1-4ubuntu3.2",
+          "noble-updates/procps:amd64=2:4.0.4-4ubuntu3.3",
+          "noble-updates/runc:amd64=1.3.4-0ubuntu1~24.04.1",
+          "noble-updates/sudo:amd64=1.9.15p5-3ubuntu5.24.04.4",
+          "noble-updates/util-linux:amd64=2.39.3-9ubuntu6.6",
+          "noble-updates/zlib1g:amd64=1:1.3.dfsg-3.1ubuntu2.3",
+          "noble/adduser:amd64=3.137ubuntu1",
+          "noble/btrfs-progs:amd64=6.6.3-1.1build2",
+          "noble/debconf:amd64=1.5.86ubuntu1",
+          "noble/init-system-helpers:amd64=1.66ubuntu1",
+          "noble/libargon2-1:amd64=0~20190702+dfsg-4build1",
+          "noble/libbpf1:amd64=1:1.3.0-2build2",
+          "noble/libcap-ng0:amd64=0.8.4-2build2",
+          "noble/libcbor0.10:amd64=0.10.2-1.2ubuntu2",
+          "noble/libcrypt1:amd64=1:4.4.36-4build1",
+          "noble/libdb5.3t64:amd64=5.3.28+dfsg2-7",
+          "noble/libedit2:amd64=3.1-20230828-1build1",
+          "noble/libfido2-1:amd64=1.14.0-1build3",
+          "noble/libjansson4:amd64=2.14-2build2",
+          "noble/libjson-c5:amd64=0.17-1build1",
+          "noble/libkeyutils1:amd64=1.6.3-3build1",
+          "noble/liblzo2-2:amd64=2.10-2build4",
+          "noble/libmnl0:amd64=1.0.5-2build1",
+          "noble/libnftnl11:amd64=1.2.6-2build1",
+          "noble/libpopt0:amd64=1.19+dfsg-1build1",
+          "noble/libreiserfscore0t64:amd64=1:3.6.27-7.1build1",
+          "noble/libsemanage-common:amd64=3.5-1build5",
+          "noble/libsemanage2:amd64=3.5-1build5",
+          "noble/libsepol2:amd64=3.5-2build1",
+          "noble/libxtables12:amd64=1.8.10-3ubuntu2"
+        ]
+      }
+    }
+  ]
+}

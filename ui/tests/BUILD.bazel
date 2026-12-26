@@ -17,11 +17,11 @@ run_binary(
     name = "chromium",
     srcs = [
         "@chromium_headless_shell_1248_linux_x86_64//file",
-        "@ui_chromium_apt//:flat",
+        "@ui_chromium_apt//:rootfs",
     ],
     args = [
         "$(execpath @chromium_headless_shell_1248_linux_x86_64//file)",
-        "$(execpath @ui_chromium_apt//:flat)",
+        "$(execpath @ui_chromium_apt//:rootfs)",
         "$(RULEDIR)/browser_runtime",
         "$(execpath @patchelf//:patchelf)",
     ],
