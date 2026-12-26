@@ -1147,6 +1147,49 @@ async fn a_lease_replaced_in_the_middle_of_a_look_gets_no_answer() {
     assert_eq!(cause(&call.await.unwrap_err()), "not-running");
 }
 
+#[tokio::test]
+async fn a_slot_taken_again_after_its_cleanup_during_a_look_gets_no_answer() {
+    // One slot, so the new lease can only be in the slot the look is at.
+    let mut service = service_for_unit_tests().await;
+    service.pool = crate::slot_pool::NetworkPool::open_in_memory_for_test(
+        crate::slot_pool::NetworkPoolConfig::new(1),
+    );
+    let sandbox_id = SandboxId::new().to_string();
+    let first = allocate_test_lease(&service, &sandbox_id);
+    let fence = bind_test_execution(&service, &sandbox_id);
+    let (changed, name, slot) = (service.clone(), sandbox_id.clone(), first.slot);
+    let runtime = tokio::runtime::Handle::current();
+    let (taken_again, second) = mpsc::channel();
+
+    let call = service.read_volume_slot(
+        sandbox_id,
+        Some(fence),
+        move |_user| {
+            changed.pool.release(&name).unwrap();
+            runtime.block_on(changed.pool.reset_released_slot_for_test(slot));
+            let taken = changed.pool.claim_allocation(
+                &name,
+                None,
+                Some(crate::slot_pool::NewLeaseMemoryReservation {
+                    memory_reservation_mib: 8320,
+                }),
+            );
+            let Ok(crate::slot_pool::ClaimedSlotAllocation::Complete(lease)) = taken else {
+                panic!("the cleaned slot was not leased again");
+            };
+            taken_again.send((lease.slot, lease.generation)).unwrap();
+            Ok(Look::Made(None))
+        },
+        || Some(SlotAnswer::Empty),
+    );
+    let answer = call.await;
+
+    let (slot, generation) = second.try_recv().unwrap();
+    assert_eq!(slot, first.slot);
+    assert_ne!(generation, first.generation);
+    assert_eq!(cause(&answer.unwrap_err()), "not-running");
+}
+
 // What a look holds while it hangs: the hypervisor process, its root, and its
 // view of the jail, which has the mounts of the jail in a namespace of its own.
 #[cfg(target_os = "linux")]

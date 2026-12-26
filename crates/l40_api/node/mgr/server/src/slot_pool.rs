@@ -925,6 +925,19 @@ impl NetworkPool {
         }
     }
 
+    /// Runs the pool's own reset on a released slot, which leaves it ready to
+    /// lease again. The host side counts as built, so no host work runs; each
+    /// stand-in for it refuses, and the slot then does not become ready.
+    #[cfg(test)]
+    pub(crate) async fn reset_released_slot_for_test(self: &std::sync::Arc<Self>, slot_id: u32) {
+        let (teardown, _) = reset::refusing_teardown!();
+        let (reset_in_place, _) = reset::refusing_reset!();
+        let (cleanup, _) = reset::refusing_cleanup!();
+        self.test_host_networking_built
+            .store(true, Ordering::SeqCst);
+        reset_slot_with_in_place(self.clone(), slot_id, teardown, reset_in_place, cleanup).await;
+    }
+
     pub fn config(&self) -> NetworkPoolConfig {
         self.config
             .lock()
