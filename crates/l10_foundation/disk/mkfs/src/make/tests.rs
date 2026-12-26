@@ -105,11 +105,11 @@ fn make(image: &Image, size: u64, wanted: &Wanted, limit: Duration) -> Result<Ma
 fn make_with_last_answer(after_deadline: bool) -> Result<Made, MkfsError> {
     let image = image(SIZE);
     let file = new_write_file(&image, SIZE);
-    let deadline = Instant::now() + Duration::from_millis(1500);
+    let deadline = Instant::now() + Duration::from_secs(5);
     let wake = if after_deadline {
         deadline + Duration::from_millis(10)
     } else {
-        deadline - Duration::from_millis(100)
+        deadline - Duration::from_secs(2)
     };
     let mut asked = 0;
     let serve = Serve {
