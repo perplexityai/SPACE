@@ -1,5 +1,6 @@
 //! Tests of the removal that the start runs. Every value is made up.
 
+use crate::sync::tests::error_lines;
 use std::io;
 use std::os::unix::fs::MetadataExt as _;
 use std::os::unix::net::UnixListener;
@@ -1547,4 +1548,59 @@ async fn a_tree_whose_record_cannot_be_read_when_its_removal_looks_is_kept() {
 #[tokio::test]
 async fn a_tree_with_no_record_when_its_removal_looks_is_kept() {
     record_changes_before_its_removal_looks(None).await;
+}
+
+// A record of another boot that was restored into the wrong volume's
+// directory.
+#[tokio::test]
+async fn a_tree_whose_record_names_another_volume_is_left() {
+    let rig = Rig::new();
+    let (spec, other) = (stale(&rig, 1), stale(&rig, 2));
+    let directory = rig.config.directory_of(spec.id);
+    let from = rig.config.directory_of(other.id).join(RECORD_FILE);
+    std::fs::copy(from, directory.join(RECORD_FILE)).unwrap();
+    let before = under(directory.clone());
+    let (supervisor, _) = rig.opened().await;
+    let (lines, _guard) = error_lines();
+    let done = started(&supervisor).await;
+    assert_eq!(under(directory), before);
+    let said = |line: &&String| line.contains("names another volume");
+    let lines = lock(&lines.0).clone();
+    assert_eq!(lines.iter().filter(said).count(), 1, "{lines:?}");
+    let kept = [(spec.id, KeptReason::OtherVolume)];
+    assert_eq!(done, report(&[other.id], &kept, 0));
+}
+
+/// A mount needs a mount namespace of its own, which CI does not give:
+/// `unshare -rm cargo test -p pplx-space-disk-supervisor mounted -- --ignored`
+#[tokio::test]
+#[ignore = "needs a mount namespace: run under unshare -rm"]
+async fn a_tree_that_is_mounted_at_its_volume_directory_is_left() {
+    let rig = Rig::new();
+    let spec = stale(&rig, 1);
+    let directory = rig.config.directory_of(spec.id);
+    let elsewhere = tempfile::tempdir().unwrap();
+    for entry in std::fs::read_dir(&directory).unwrap() {
+        let entry = entry.unwrap();
+        std::fs::copy(entry.path(), elsewhere.path().join(entry.file_name())).unwrap();
+    }
+    let mount = |program: &str, args: &[&std::ffi::OsStr]| {
+        let done = std::process::Command::new(program).args(args).status();
+        assert!(done.unwrap().success(), "{program} failed");
+    };
+    let from = elsewhere.path().as_os_str();
+    mount("mount", &["--bind".as_ref(), from, directory.as_os_str()]);
+    let before = under(elsewhere.path().to_path_buf());
+    let (supervisor, _) = rig.opened().await;
+    let mut done = supervisor.start().await.unwrap();
+    let after = under(elsewhere.path().to_path_buf());
+    mount("umount", &[directory.as_os_str()]);
+    // The size hangs on what the mount covers.
+    for kept in &mut done.kept {
+        kept.bytes = None;
+    }
+    let detail = format!("{} is a mount point", spec.id);
+    let kept = [(spec.id, KeptReason::NotLooked { detail })];
+    assert_eq!(after, before);
+    assert_eq!(done, report(&[], &kept, 0));
 }

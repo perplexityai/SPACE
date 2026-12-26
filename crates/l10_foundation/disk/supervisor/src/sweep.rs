@@ -24,6 +24,7 @@ use std::fmt;
 use std::fs::File;
 use std::io;
 use std::ops::ControlFlow;
+use std::os::fd::AsRawFd as _;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -39,6 +40,7 @@ use pplx_space_disk_record::{
     RECORD_FILE, Record, RecordDir, RecordError,
 };
 use pplx_space_nofollow_fs::same_mount::{Limits, Visit, look, open_dir_same_mount, remove_tree};
+use pplx_space_procfs::fdinfo::parse_fdinfo_mount_id;
 use uuid::Uuid;
 
 use crate::Error;
@@ -108,6 +110,9 @@ pub enum KeptReason {
     },
     /// The tree had no record when the removal looked.
     RecordGone,
+    /// The record names another volume than the directory does, so what it
+    /// says is not about these files.
+    OtherVolume,
     /// The mark of a failed flush could not be looked up.
     MarkNotLooked,
     /// A flush failed in the volume.
@@ -147,6 +152,7 @@ impl fmt::Display for KeptReason {
                 return write!(out, "the volume's program may still run: {detail}");
             }
             Self::RecordGone => "the record is gone",
+            Self::OtherVolume => "the record names another volume",
             Self::MarkNotLooked => "the mark of a failed flush could not be looked up",
             Self::FlushFailed => "a flush failed in this volume",
             Self::LayerNoKey => "a layer in the record has no key",
@@ -245,6 +251,9 @@ pub(crate) async fn sweep(inner: &Inner) -> Result<StartReport, Error> {
                 report.removed.push(volume);
             }
             Err(Halt::Kept(reason)) => {
+                if reason == KeptReason::OtherVolume {
+                    tracing::error!(%volume, "{reason}");
+                }
                 let path = inner.config.directory_of(volume);
                 let count = move || bytes_of(&path, Instant::now() + SIZE_LIMIT);
                 let bytes = blocking(count).await?.ok();
@@ -430,6 +439,16 @@ async fn remove_volume_tree(inner: &Inner, volume: Uuid) -> Result<(), Halt> {
     let volumes = volumes.map_err(|errno| not_looked(&errno.into()))?;
     let volumes = Arc::new(File::from(volumes));
     let name = volume.to_string();
+    // A filesystem mounted at the directory is not the volume's tree.
+    let (above, at) = (Arc::clone(&volumes), path.clone());
+    let mounted = blocking(move || {
+        let at = open(&at, DIRECTORY, Mode::empty())?;
+        Ok::<_, io::Error>(mount_of(&above)? != mount_of(&File::from(at))?)
+    });
+    if mounted.await?.map_err(|error| not_looked(&error))? {
+        let detail = format!("{name} is a mount point");
+        return Err(Halt::Kept(KeptReason::NotLooked { detail }));
+    }
     let (above, below) = (Arc::clone(&volumes), name.clone());
     let looked = move || look(&above, below.as_ref(), &Limits::default());
     let looked = blocking(looked).await?.map_err(io::Error::other);
@@ -446,7 +465,7 @@ async fn remove_volume_tree(inner: &Inner, volume: Uuid) -> Result<(), Halt> {
     let top = Arc::new(top);
     if !deleted {
         let (at, record_at) = (Arc::clone(&top), path.clone());
-        let why = blocking(move || keeps(&record_at, &at)).await?;
+        let why = blocking(move || keeps(volume, &record_at, &at)).await?;
         if let Some(why) = why.map_err(|error| not_looked(&error))? {
             return Err(Halt::Kept(why));
         }
@@ -480,13 +499,24 @@ fn not_looked(error: &io::Error) -> Halt {
     Halt::Kept(KeptReason::NotLooked { detail })
 }
 
+/// The mount that the open directory is on.
+fn mount_of(directory: &File) -> io::Result<u64> {
+    let path = format!("/proc/self/fdinfo/{}", directory.as_raw_fd());
+    let found = parse_fdinfo_mount_id(&std::fs::read_to_string(path)?);
+    found.ok_or_else(|| io::Error::other("the mount of a directory cannot be read"))
+}
+
 /// Why the tree under `top` stays, when it may hold the only copy of a
 /// layer.
-fn keeps(path: &Path, top: &File) -> io::Result<Option<KeptReason>> {
+fn keeps(volume: Uuid, path: &Path, top: &File) -> io::Result<Option<KeptReason>> {
     let dir = RecordDir::open(path).map_err(io::Error::other)?;
     let Some(record) = dir.read_of_any_boot().map_err(io::Error::other)? else {
         return Ok(Some(KeptReason::RecordGone));
     };
+    // A record of another boot is read without its volume being asked for.
+    if record.volume_id != volume.to_string() {
+        return Ok(Some(KeptReason::OtherVolume));
+    }
     let Ok(marked) = mark_found(path) else {
         return Ok(Some(KeptReason::MarkNotLooked));
     };

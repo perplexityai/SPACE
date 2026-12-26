@@ -334,6 +334,8 @@ limit means no limit.
 - The disk space of a directory with no record is not given back: the start
   counts it and leaves it. A volume that was forgotten as kept leaves such a
   directory, with its lock file.
+- The start keeps a tree of another boot whose record names another volume,
+  lists it and logs an error.
 - A record that a kept forget left does not keep its tree over a reboot when
   the record is at rest with its flush known, it names at least one layer,
   every one marked as stored, no flush failed and it names every file: the

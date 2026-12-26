@@ -1836,7 +1836,7 @@ async fn a_folder_under_the_name_of_the_mark_keeps_the_record_until_the_volume_i
 
 /// Keeps the messages of the ERROR lines.
 #[derive(Clone, Default)]
-struct ErrorLines(Arc<std::sync::Mutex<Vec<String>>>);
+pub(crate) struct ErrorLines(pub(crate) Arc<std::sync::Mutex<Vec<String>>>);
 
 impl tracing::field::Visit for ErrorLines {
     fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
@@ -1876,7 +1876,7 @@ impl tracing::Subscriber for ErrorLines {
 }
 
 /// Keeps this thread's ERROR lines while the guard lives.
-fn error_lines() -> (ErrorLines, tracing::subscriber::DefaultGuard) {
+pub(crate) fn error_lines() -> (ErrorLines, tracing::subscriber::DefaultGuard) {
     // With one subscriber alive, tracing asks only the thread that first
     // reaches a log place, and keeps the "no" of a test without one. A second,
     // which lives as long as the process, makes it ask them all.
@@ -2290,7 +2290,7 @@ async fn a_sync_answers_at_its_limit_while_the_write_of_its_failure_hangs() {
     let serve = (record.device_id, record.owner_tag);
     supervisor.inner.note_flush_failed(spec.id, serve);
     let limit = Duration::from_millis(200);
-    let synced = timeout(10 * SECOND, supervisor.sync_device(spec.id, limit)).await;
+    let synced = timeout(2 * SECOND, supervisor.sync_device(spec.id, limit)).await;
     let synced = synced.expect("the sync passed its limit");
     assert_eq!(synced.unwrap(), Synced::NotInTime);
     release.send(()).unwrap();
@@ -2356,7 +2356,7 @@ fn a_sync_answers_at_its_limit_while_the_read_of_its_record_hangs() {
         });
         has_begun.recv_timeout(10 * SECOND).unwrap();
         let limit = Duration::from_millis(200);
-        let synced = timeout(10 * SECOND, supervisor.sync_device(spec.id, limit)).await;
+        let synced = timeout(2 * SECOND, supervisor.sync_device(spec.id, limit)).await;
         release.send(()).unwrap();
         blocker.await.unwrap();
         let synced = synced.expect("the sync passed its limit");
