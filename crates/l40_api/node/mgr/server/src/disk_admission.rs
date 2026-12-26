@@ -216,8 +216,9 @@ impl DiskAdmission {
     ) -> Result<DiskAdmissionReservation, Status> {
         if !self.handle.counts_layered_volumes() {
             return Err(Status::resource_exhausted(format!(
-                "node disk admission rejected {}: layered_volumes_not_counted",
-                DiskAllocationOperation::VolumeAttach.as_str()
+                "node disk admission rejected {}: {}",
+                DiskAllocationOperation::VolumeAttach.as_str(),
+                with_action("layered_volumes_not_counted")
             )));
         }
         self.reserve_volume_attach(layered_volume_bound(size_bytes))
@@ -266,7 +267,7 @@ impl DiskAdmission {
         Err(Status::resource_exhausted(format!(
             "node disk admission rejected {}: {}",
             operation.as_str(),
-            refusal_name(operation, &decision)
+            with_action(refusal_name(operation, &decision))
         )))
     }
 
@@ -326,7 +327,7 @@ impl DiskAdmission {
         Err(Status::resource_exhausted(format!(
             "node disk admission rejected {} growth: {}",
             operation.as_str(),
-            refusal_name(operation, &decision)
+            with_action(refusal_name(operation, &decision))
         )))
     }
 
@@ -430,6 +431,29 @@ fn refusal_name(
         }
         _ => decision.reason.as_str(),
     }
+}
+
+/// `name`, followed for a volume refusal by what an operator can do about it.
+fn with_action(name: &str) -> String {
+    let action = match name {
+        "disk_committed_to_volumes" => {
+            "volume files on this node may still fill its free space, so use another node, \
+             or remove unneeded volumes or add cache disk space"
+        }
+        "volume_listing_unknown" => {
+            "no recent listing of the volume folders is complete, so check that they are \
+             readable and see the node-manager log for listing warnings"
+        }
+        "volume_does_not_fit" => {
+            "use a smaller volume or another node, or free or add cache disk space"
+        }
+        "layered_volumes_not_counted" => {
+            "this node-manager sets no layered volume root and no node setting does, so run \
+             a version that sets one before attaching layered volumes"
+        }
+        _ => return name.to_string(),
+    };
+    format!("{name}; {action}")
 }
 
 fn cache_disk_status_from_decision(decision: &CacheDiskAdmissionDecision) -> CacheDiskStatus {

@@ -183,8 +183,14 @@ async fn node_with(free: u64, volumes: u64) -> DiskAdmission {
 fn outcome(result: Result<DiskAdmissionReservation, Status>) -> String {
     match result {
         Ok(_) => "admitted".to_string(),
-        Err(status) => status.message().rsplit(": ").next().unwrap().to_string(),
+        Err(status) => refused_as(&status),
     }
+}
+
+/// The name of a refusal, without what it tells the operator to do.
+fn refused_as(status: &Status) -> String {
+    let said = status.message().rsplit(": ").next().unwrap();
+    said.split("; ").next().unwrap().to_string()
 }
 
 /// Every operation on a node that is full only on paper, then on nodes with no
@@ -292,12 +298,7 @@ async fn a_volume_reservation_grows_on_its_own_counter() {
     // A growth that does not fit leaves what was held.
     let mut volume = admission.reserve_volume_attach(7 * GIB).unwrap();
     let refused = admission.grow_reservation(&mut volume, attach, 500 * GIB);
-    assert!(
-        refused
-            .unwrap_err()
-            .message()
-            .ends_with("volume_does_not_fit")
-    );
+    assert_eq!(refused_as(&refused.unwrap_err()), "volume_does_not_fit");
     assert_eq!(
         admission.pending_volume_bytes.load(Ordering::Acquire),
         7 * GIB
@@ -314,12 +315,7 @@ async fn a_volume_reservation_grown_as_another_operation_is_judged_as_a_volume()
         DiskAllocationOperation::BtrfsReceiveInstance,
         500 * GIB,
     );
-    assert!(
-        refused
-            .unwrap_err()
-            .message()
-            .ends_with("volume_does_not_fit")
-    );
+    assert_eq!(refused_as(&refused.unwrap_err()), "volume_does_not_fit");
     assert_eq!(
         admission.pending_volume_bytes.load(Ordering::Acquire),
         7 * GIB
@@ -458,5 +454,43 @@ async fn a_dropped_volume_create_release_holds_until_the_listing_ends() {
         })
         .await
         .expect("released after the listing");
+    }
+}
+
+#[tokio::test]
+async fn every_volume_refusal_says_what_to_do() {
+    let said = |result: Result<DiskAdmissionReservation, Status>| match result {
+        Ok(_) => "admitted".to_string(),
+        Err(status) => status.message().to_string(),
+    };
+    let full = node_with(500, 512).await;
+    let unlisted = tempfile::NamedTempFile::new().unwrap();
+    let unknown = node_over(unlisted.path());
+    list(&unknown).await;
+
+    for (message, name, action) in [
+        (
+            said(full.reserve(DiskAllocationOperation::PrepareSandbox, None)),
+            "disk_committed_to_volumes",
+            "use another node",
+        ),
+        (
+            said(full.reserve_volume_attach(GIB)),
+            "volume_does_not_fit",
+            "use a smaller volume or another node",
+        ),
+        (
+            said(unknown.reserve_volume_attach(GIB)),
+            "volume_listing_unknown",
+            "see the node-manager log",
+        ),
+        (
+            said(full.reserve_layered_volume_attach(GIB)),
+            "layered_volumes_not_counted",
+            "run a version that sets one",
+        ),
+    ] {
+        assert!(message.contains(&format!(": {name}; ")), "{message}");
+        assert!(message.contains(action), "{message}");
     }
 }
