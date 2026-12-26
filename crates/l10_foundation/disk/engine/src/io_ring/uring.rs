@@ -1,16 +1,245 @@
-// Ported from AgentENV storage/util/src/io_ring/uring.rs L1-14, L83-250, L339-431, L440-454,
-// L502-509 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
+// Ported from AgentENV storage/util/src/io_ring/uring.rs L1-14, L25-454, L502-509 at
+// 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // (https://github.com/kvcache-ai/AgentENV). Copyright (c) 2026 AgentENV. MIT License:
 // see LICENSE-AgentENV.txt in this crate. Modified for SPACE by Perplexity AI.
 
-use io_uring::{IoUring, squeue::EntryMarker as SQEMarker};
+use io_uring::{IoUring, cqueue, opcode, squeue::EntryMarker as SQEMarker};
 use std::cell::{Ref, RefCell};
+use std::io;
 use std::marker::PhantomData;
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
+use std::pin::Pin;
 use std::rc::Rc;
+use std::task::{Context, Poll};
+use tokio::io::unix::AsyncFd;
 
 use crate::io_ring::error::Error;
+use crate::io_ring::future_store::{FIRST_TRACKED_USER_DATA, FutureStore};
 use crate::io_ring::sparse_table::{BUFFERS, FILES, SparseTable};
+
+/// The completion of one entry that [send](AsyncIoRing::send) queued. Its
+/// value is the result field of the completion, as the kernel gave it: a
+/// negative value is a negated errno.
+///
+/// A drop before the completion does not take the entry back: the kernel
+/// still works on it, and nothing tells the caller when it is over. See the
+/// `# Safety` section of [send](AsyncIoRing::send).
+pub struct RingFuture {
+    /// The `user_data` of the entry: the index of its slot in the table and
+    /// the generation of that slot.
+    user_data: u64,
+    store: Rc<RefCell<FutureStore>>,
+}
+
+impl RingFuture {
+    /// The `user_data` that [send](AsyncIoRing::send) gave to the entry.
+    pub fn as_user_data(&self) -> u64 {
+        self.user_data
+    }
+}
+
+impl Future for RingFuture {
+    type Output = i32;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        // The waker is cloned before the table is borrowed, and the waker
+        // that the table does not keep is dropped after the borrow has
+        // ended: the code of a waker never runs under the borrow.
+        let waker = cx.waker().clone();
+        let (poll, unused) = self.store.borrow_mut().poll(self.user_data, waker);
+        drop(unused);
+        poll
+    }
+}
+
+impl Drop for RingFuture {
+    fn drop(&mut self) {
+        let waker = self.store.borrow_mut().drop_future(self.user_data);
+        drop(waker);
+    }
+}
+
+/// The error of a call that found the ring borrowed by a caller. Nothing was
+/// queued and nothing was submitted.
+fn ring_is_borrowed() -> io::Error {
+    io::Error::new(io::ErrorKind::ResourceBusy, "the ring is borrowed")
+}
+
+const SKIP_SUCCESS_REFUSED: &str =
+    "IOSQE_CQE_SKIP_SUCCESS is refused: a success of the entry would post no completion";
+
+/// The 4 bytes at offset `4 * N` of the `io_uring_sqe` of `entry`. The
+/// `io-uring` package has no getter for them.
+fn sqe_word<const N: usize, S: AsyncIoRingSQE>(entry: &S) -> [u8; 4] {
+    const { assert!(N < 16, "an io_uring_sqe has 64 bytes") };
+    // `S` can only be `squeue::Entry` or `squeue::Entry128`: `AsyncIoRingSQE`
+    // needs `EntryMarker` of the `io-uring` package, which is sealed there.
+    // Both are `repr(C)`. `Entry` holds only the `io_uring_sqe` of the kernel,
+    // and `Entry128` starts with an `Entry`.
+    let start = std::ptr::from_ref(entry).cast::<[u8; 4]>();
+    // SAFETY: an entry has at least 64 bytes and `N` is below 16, so the
+    // word is inside `entry`.
+    let word = unsafe { start.add(N) };
+    // SAFETY: `word` points at 4 initialized bytes of `entry`, which is
+    // borrowed for this call, and an array of bytes needs no alignment.
+    unsafe { word.read() }
+}
+
+/// Whether `entry` asks the kernel to post no completion when it succeeds.
+/// The request of such an entry would never end.
+fn posts_no_success_completion<S: AsyncIoRingSQE>(entry: &S) -> bool {
+    // `io_uring_sqe` begins with `opcode` and `flags`, one byte each.
+    let [_opcode, flags, ..] = sqe_word::<0, S>(entry);
+    flags & io_uring::squeue::Flags::SKIP_SUCCESS.bits() != 0
+}
+
+const LINK_REFUSED: &str =
+    "IOSQE_IO_LINK and IOSQE_IO_HARDLINK are refused: a submit can split a chain of entries";
+
+const BUFFER_SELECT_REFUSED: &str =
+    "IOSQE_BUFFER_SELECT is refused: the number of the buffer that the kernel picks would be lost";
+
+const OPCODE_REFUSED: &str = "the opcode of the entry is refused: send does not take it";
+
+/// The opcodes that [send](AsyncIoRing::send) takes. The result of each is a
+/// plain number: none returns a new descriptor that a dropped future would leak.
+const ALLOWED_OPCODES: [u8; 11] = [
+    opcode::Nop::CODE,
+    opcode::Read::CODE,
+    opcode::Write::CODE,
+    opcode::ReadFixed::CODE,
+    opcode::WriteFixed::CODE,
+    opcode::Fsync::CODE,
+    opcode::PollAdd::CODE,
+    opcode::AsyncCancel::CODE,
+    opcode::Splice::CODE,
+    opcode::Tee::CODE,
+    opcode::MsgRingData::CODE,
+];
+
+/// Why [send](AsyncIoRing::send) does not take `entry` for its flags or its
+/// opcode. `None`: it takes both.
+fn unsupported<S: AsyncIoRingSQE>(entry: &S) -> Option<&'static str> {
+    use io_uring::squeue::Flags;
+
+    let [code, flags, ..] = sqe_word::<0, S>(entry);
+    if flags & (Flags::IO_LINK | Flags::IO_HARDLINK).bits() != 0 {
+        Some(LINK_REFUSED)
+    } else if flags & Flags::BUFFER_SELECT.bits() != 0 {
+        Some(BUFFER_SELECT_REFUSED)
+    } else if !ALLOWED_OPCODES.contains(&code) {
+        Some(OPCODE_REFUSED)
+    } else {
+        None
+    }
+}
+
+const TRACKED_MESSAGE_REFUSED: &str = "a message with a user_data of 1 << 32 or more is refused: it would end a request of its target";
+
+/// Whether `entry` is a message to a ring that posts there a completion in the
+/// form of a `user_data` of [send](AsyncIoRing::send). The target would take
+/// it as the end of one of its own requests.
+fn posts_a_tracked_message<S: AsyncIoRingSQE>(entry: &S) -> bool {
+    let [code, ..] = sqe_word::<0, S>(entry);
+    // Words 2 and 3 are `off`: the `user_data` that a message posts.
+    let [a, b, c, d] = sqe_word::<2, S>(entry);
+    let [e, f, g, h] = sqe_word::<3, S>(entry);
+    let posted = u64::from_ne_bytes([a, b, c, d, e, f, g, h]);
+    code == opcode::MsgRingData::CODE && posted >= FIRST_TRACKED_USER_DATA
+}
+
+/// `SPLICE_F_FD_IN_FIXED`: the input of a splice or tee is a slot.
+const SPLICE_FD_IN_FIXED: u32 = 1 << 31;
+
+/// `IORING_ASYNC_CANCEL_FD_FIXED`: a cancel names its file by a slot.
+const CANCEL_FD_FIXED: u32 = 1 << 3;
+
+/// The slots of the ring's file table whose files `entry` uses: the one in
+/// `fd` (`IOSQE_FIXED_FILE`, or a cancel by slot), and the input of a splice
+/// or tee.
+fn named_files<S: AsyncIoRingSQE>(entry: &S) -> [Option<u32>; 2] {
+    // The words of `io_uring_sqe`: 1 is `fd`, 7 the flags of the operation,
+    // 11 `splice_fd_in`.
+    let [code, flags, ..] = sqe_word::<0, S>(entry);
+    let op_flags = u32::from_ne_bytes(sqe_word::<7, S>(entry));
+    let fixed = flags & io_uring::squeue::Flags::FIXED_FILE.bits() != 0;
+    let cancel = code == opcode::AsyncCancel::CODE && op_flags & CANCEL_FD_FIXED != 0;
+    let splice = code == opcode::Splice::CODE || code == opcode::Tee::CODE;
+    let fd = (fixed || cancel).then(|| u32::from_ne_bytes(sqe_word::<1, S>(entry)));
+    let input = (splice && op_flags & SPLICE_FD_IN_FIXED != 0)
+        .then(|| u32::from_ne_bytes(sqe_word::<11, S>(entry)));
+    [fd, input]
+}
+
+const FILE_IN_USE: &str = "a request in flight names the file with id";
+
+/// `IORING_ENTER_GETEVENTS`.
+const ENTER_GETEVENTS: u32 = 1;
+
+/// Enters the kernel to take no entry and to wait for nothing. The kernel
+/// then moves the completions that did not fit into the completion queue, as
+/// far as there is room.
+fn flush_overflow<S: AsyncIoRingSQE>(ring: &IoUring<S>) -> io::Result<usize> {
+    let submitter = ring.submitter();
+    // SAFETY: the call submits nothing and passes no argument, so the kernel
+    // reads and writes no memory of this process but the ring's mappings.
+    unsafe { submitter.enter::<libc::sigset_t>(0, 0, ENTER_GETEVENTS, None) }
+}
+
+/// Calls `call` until its error is not EINTR.
+fn retry_on_eintr<T>(mut call: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    loop {
+        match call() {
+            // if EINTR, just retry
+            Err(err) if err.raw_os_error() == Some(libc::EINTR) => {}
+            other => return other,
+        }
+    }
+}
+
+/// Queues one entry. `push` tries to put it in the queue and says if it is
+/// there. When the queue is full, `submit` gives the queue to the kernel and
+/// the push is tried again. The two calls are closures, so the rule has
+/// tests with no ring.
+///
+/// `Err`: the entry is not in the queue. A submit that takes nothing from a
+/// full queue is such an error, because a new try would loop for ever.
+fn push_or_submit<R>(
+    ring: &mut R,
+    mut push: impl FnMut(&mut R) -> bool,
+    mut submit: impl FnMut(&mut R) -> io::Result<usize>,
+) -> io::Result<()> {
+    loop {
+        if push(ring) {
+            return Ok(());
+        }
+        if retry_on_eintr(|| submit(ring))? == 0 {
+            let text = "the kernel took no entry from a full submission queue";
+            return Err(io::Error::other(text));
+        }
+    }
+}
+
+/// A second descriptor of the ring, registered with the reactor of the
+/// tokio runtime of this thread.
+///
+/// # Safety
+///
+/// `ring_fd` must be an open descriptor for the whole of this call.
+unsafe fn watch_ring_fd(ring_fd: RawFd) -> Result<AsyncFd<OwnedFd>, Error> {
+    // SAFETY: the contract of this function: `ring_fd` is open for the whole
+    // of this call, and the borrowed descriptor does not leave it.
+    let borrowed = unsafe { BorrowedFd::borrow_raw(ring_fd) };
+    let copied = borrowed.try_clone_to_owned();
+    let owned = copied.map_err(Error::kernel("dup ring fd"))?;
+    // SAFETY: `owned` is an open descriptor that only the `AsyncFd` has, so
+    // it stays open, and it names the same open file description, until the
+    // `AsyncFd` is dropped. The drop takes it out of the reactor first.
+    let registered = unsafe { AsyncFd::register(owned) };
+    registered
+        .map_err(io::Error::from)
+        .map_err(Error::kernel("create tokio asyncfd for data ring"))
+}
 
 pub trait AsyncIoRingSQE: SQEMarker + Send + Sync + Sized + 'static {
     fn user_data(self, user_data: u64) -> Self;
@@ -159,6 +388,7 @@ impl<'a, S: AsyncIoRingSQE> AsyncIoRingBuilder<'a, S> {
         }
         Ok(AsyncIoRing {
             ring: Rc::new(RefCell::new(ring)),
+            future_data_store: Rc::new(RefCell::new(FutureStore::new())),
             inner: Rc::new(AsyncIoRingInner {
                 buffers: SparseTable::new(buffers, &BUFFERS),
                 files: SparseTable::new(files, &FILES),
@@ -213,7 +443,13 @@ impl<'a, S: AsyncIoRingSQE> AsyncIoRingBuilder<'a, S> {
 /// ```
 #[derive(Clone)]
 pub struct AsyncIoRing<S: AsyncIoRingSQE = io_uring::squeue::Entry> {
-    ring: Rc<RefCell<IoUring<S>>>,
+    /// Not public: see the type. The tests of the worker hold a mutable
+    /// borrow of it.
+    pub(in crate::io_ring) ring: Rc<RefCell<IoUring<S>>>,
+    /// The requests in flight. No borrow of it in this file is held over a
+    /// call that leaves the file, and the table calls no code of a caller,
+    /// so no borrow of it can meet another one.
+    future_data_store: Rc<RefCell<FutureStore>>,
     inner: Rc<AsyncIoRingInner>,
 }
 
@@ -230,8 +466,177 @@ impl<S: AsyncIoRingSQE> AsyncIoRing<S> {
     ///
     /// Panics if the ring is mutably borrowed, which no code outside this
     /// crate can do.
+    ///
+    /// An entry that a caller pushes through `submission_shared` of this
+    /// borrow, and a message that any ring sends to this ring's descriptor,
+    /// must post a `user_data` below `1 << 32`. A higher one can end a request
+    /// of [send](Self::send) while the kernel still uses its memory.
     pub fn borrow(&self) -> Ref<'_, IoUring<S>> {
         self.ring.borrow()
+    }
+
+    /// Takes each completion from the queue and gives it to its request.
+    /// Returns `false` when the ring is borrowed: then nothing was taken.
+    ///
+    /// One completion is taken for each borrow of the ring, and its waker is
+    /// called after the borrows of the ring and of the table have ended.
+    pub(crate) fn reap_cqe(&self) -> bool {
+        loop {
+            let cqe = {
+                let Ok(mut ring) = self.ring.try_borrow_mut() else {
+                    return false;
+                };
+                let mut next = ring.completion().next();
+                // What did not fit into the completion queue stays in the
+                // kernel until the ring is entered. A caller that only waits
+                // enters it no more, so it is done here.
+                if next.is_none() && ring.submission().cq_overflow() {
+                    match retry_on_eintr(|| flush_overflow(&ring)) {
+                        Ok(_) => next = ring.completion().next(),
+                        Err(err) => tracing::error!(?err, "the overflow flush failed"),
+                    }
+                }
+                next
+            };
+            let Some(cqe) = cqe else {
+                return true;
+            };
+            let (user_data, result) = (cqe.user_data(), cqe.result());
+            let more = cqueue::more(cqe.flags());
+            let mut store = self.future_data_store.borrow_mut();
+            let waker = store.complete(user_data, result, more);
+            drop(store);
+            if let Some(waker) = waker {
+                waker.wake();
+            }
+        }
+    }
+
+    /// Calls [reap_cqe](Self::reap_cqe) until the ring is free for it.
+    async fn reap_cqe_when_free(&self) {
+        while !self.reap_cqe() {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// Reads the completion queue for ever, and returns only with an error.
+    /// After an error no future of this ring completes any more.
+    ///
+    /// This typically should be spawned as a background task. Its future is
+    /// not `Send`: it runs on the thread of the ring, in a tokio runtime with
+    /// the I/O driver on. It does not submit: see
+    /// [submit_queued](Self::submit_queued). While a caller holds a
+    /// [borrow](Self::borrow) of the ring, this task yields and tries again.
+    ///
+    /// It takes every completion of the ring, also that of an entry that a
+    /// caller pushed itself through a borrow: such a completion is counted in
+    /// [stray_completions](Self::stray_completions) and its result is lost.
+    /// Work past [send](Self::send) needs a ring of its own. Do not read the
+    /// completion queue through a borrow while this runs: a completion that is
+    /// taken there never reaches its request.
+    ///
+    /// # Panics
+    ///
+    /// tokio panics when the runtime of this thread has no I/O driver.
+    pub async fn handle_completion(&self) -> Result<(), Error> {
+        if tokio::runtime::Handle::try_current().is_err() {
+            return Err(Error::NoRuntime("handle_completion needs a tokio runtime"));
+        }
+        let ring_fd = loop {
+            if let Ok(ring) = self.ring.try_borrow() {
+                // SAFETY: `ring` is a borrow of the ring, and the ring owns
+                // its descriptor: it is open until this borrow ends, which
+                // is after the call.
+                let watched = unsafe { watch_ring_fd(ring.as_raw_fd()) };
+                break watched?;
+            }
+            tokio::task::yield_now().await;
+        };
+        // there might be entries in cqe before we are epoll on uring, so try reap first
+        self.reap_cqe_when_free().await;
+        loop {
+            let readable = ring_fd.readable().await;
+            let readable = readable.map_err(Error::kernel("wait for ring to be readable"));
+            let mut res = readable?;
+            // reap the completion queue
+            self.reap_cqe_when_free().await;
+            res.clear_ready();
+        }
+    }
+
+    /// Takes a slot of the table for a new request. `None`: the table is full.
+    fn prepare_fut(&self) -> Option<RingFuture> {
+        let user_data = self.future_data_store.borrow_mut().insert()?;
+        Some(RingFuture {
+            user_data,
+            store: self.future_data_store.clone(),
+        })
+    }
+
+    /// # Safety
+    ///
+    /// As [send](Self::send).
+    unsafe fn send_entry_(&self, entry: &S) -> io::Result<()> {
+        let Ok(mut ring) = self.ring.try_borrow_mut() else {
+            return Err(ring_is_borrowed());
+        };
+        push_or_submit(
+            &mut *ring,
+            |ring| {
+                // each submission() call will try to sync the sqe head
+                let mut submission = ring.submission();
+                // SAFETY: the push copies `entry` into the submission queue,
+                // which is a mapping that the ring owns. The contract of
+                // this function puts on the caller that every address in
+                // `entry` stays valid until the completion of the entry.
+                let pushed = unsafe { submission.push(entry) };
+                pushed.is_ok()
+            },
+            |ring| ring.submit_and_wait(0),
+        )
+    }
+
+    /// The number of requests that [send](Self::send) queued and whose
+    /// completion has not been taken from the ring. It counts a request
+    /// whose future was dropped.
+    pub fn inflight_req(&self) -> usize {
+        self.future_data_store.borrow().in_flight()
+    }
+
+    /// The number of completions whose `user_data` named no request in
+    /// flight. Each of them was dropped.
+    pub fn stray_completions(&self) -> u64 {
+        self.future_data_store.borrow().strays()
+    }
+
+    /// Gives the queued entries to the kernel, and tries again on EINTR.
+    /// Returns the number that the kernel took.
+    ///
+    /// [send](Self::send) only queues. A thread that sends must call this
+    /// before it sleeps: without a submit no future completes.
+    pub fn submit_queued(&self) -> io::Result<usize> {
+        self.submit_queued_by(IoUring::submit)
+    }
+
+    /// [submit_queued](Self::submit_queued) with the call that enters the
+    /// kernel given, so that a test can interrupt it.
+    fn submit_queued_by(
+        &self,
+        mut submit: impl FnMut(&IoUring<S>) -> io::Result<usize>,
+    ) -> io::Result<usize> {
+        let Ok(ring) = self.ring.try_borrow() else {
+            return Err(ring_is_borrowed());
+        };
+        retry_on_eintr(|| submit(&ring))
+    }
+
+    /// Says if the submission queue holds an entry that the kernel has not
+    /// taken. `true` also while the ring is borrowed: then nothing is known.
+    pub(crate) fn has_queued(&self) -> bool {
+        let Ok(mut ring) = self.ring.try_borrow_mut() else {
+            return true;
+        };
+        !ring.submission().is_empty()
     }
 
     /// Register a buffer into the ring at runtime, returned the corresponding index.
@@ -318,6 +723,109 @@ impl<S: AsyncIoRingSQE> AsyncIoRing<S> {
         })
     }
 
+    /// Puts `entry` in the submission queue, and returns the future of its
+    /// completion. It does not enter the kernel, but to make room when the
+    /// queue is full: see [submit_queued](Self::submit_queued).
+    ///
+    /// Caller should not pass any user data in the entry. It will be overwritten
+    /// by this function.
+    ///
+    /// A slot of the file table that the entry uses (`IOSQE_FIXED_FILE`, the
+    /// fixed input of a splice or tee, a cancel by slot) stays bound until
+    /// the request ends:
+    /// [register_fd](Self::register_fd) and
+    /// [unregister_fd_sync](Self::unregister_fd_sync) refuse its index, also
+    /// after the future was dropped. Not held: the slot that a message to
+    /// another ring fills there, the slot whose file it sends, and what
+    /// is changed through the submitter of a [borrow](Self::borrow). A
+    /// registered buffer needs no such hold: fixed I/O checks its address
+    /// against the buffer that is then in the slot, so it reaches the same
+    /// memory or fails.
+    ///
+    /// `Err`: the entry was not queued, and no completion will come for it.
+    /// The kind is `ResourceBusy` while a caller holds a
+    /// [borrow](Self::borrow) of the ring. It is `InvalidInput` for an entry
+    /// with the flag `IOSQE_CQE_SKIP_SUCCESS`, which posts no completion when
+    /// it succeeds. It is also `InvalidInput` for a message to a ring
+    /// (`IORING_OP_MSG_RING`) whose `user_data` is `1 << 32` or more: its
+    /// target would take it as the end of one of its own requests.
+    ///
+    /// The kind is `InvalidInput` too, and the error names the reason, for
+    /// what this function does not support:
+    ///
+    /// - `IOSQE_IO_LINK` and `IOSQE_IO_HARDLINK`: a chain cannot cross a
+    ///   submit, and a submit can come between two entries of this function.
+    /// - `IOSQE_BUFFER_SELECT`: the future does not give the number of the
+    ///   buffer that the kernel picks.
+    /// - An opcode that is not one of: no-op, read, write, fixed read and
+    ///   write, fsync, poll add, async cancel, splice, tee and message to a
+    ///   ring.
+    ///
+    /// An entry that the kernel answers more than once completes at its last
+    /// completion; the results before it are dropped. An entry that a caller
+    /// pushes itself, through `submission_shared` of a borrow, must have a
+    /// `user_data` below `1 << 32`: such a value names no request of this function.
+    /// Its result is lost on a ring where
+    /// [handle_completion](Self::handle_completion) runs: see there.
+    ///
+    /// Each opcode above answers with a plain number: no request of this
+    /// function returns a new descriptor.
+    ///
+    /// # Safety
+    ///
+    /// Nothing but the entries of this function may post a completion on this
+    /// ring with a `user_data` of `1 << 32` or more, also not a raw push or a
+    /// message from a ring that does not use this function.
+    ///
+    /// Every address in `entry` must stay valid, and its memory must not be
+    /// moved or freed, until the completion of this entry is seen: the
+    /// returned future gives a value. A dropped future, a dropped ring and a
+    /// stopped [handle_completion](Self::handle_completion) do not end this
+    /// duty. The same holds for each file that `entry` names by descriptor:
+    /// it stays open, and the same file, for that time. A call that returns an
+    /// error asks nothing of the caller.
+    pub unsafe fn send(&self, entry: S) -> io::Result<RingFuture> {
+        if posts_no_success_completion(&entry) {
+            let refused = io::Error::new(io::ErrorKind::InvalidInput, SKIP_SUCCESS_REFUSED);
+            return Err(refused);
+        }
+        if let Some(reason) = unsupported(&entry) {
+            let refused = io::Error::new(io::ErrorKind::InvalidInput, reason);
+            return Err(refused);
+        }
+        if posts_a_tracked_message(&entry) {
+            let refused = io::Error::new(io::ErrorKind::InvalidInput, TRACKED_MESSAGE_REFUSED);
+            return Err(refused);
+        }
+        let files = named_files(&entry);
+        let Some(fut) = self.prepare_fut() else {
+            return Err(io::Error::other("no user data is left for a new entry"));
+        };
+        let mut store = self.future_data_store.borrow_mut();
+        store.name_files(fut.as_user_data(), files);
+        drop(store);
+        let entry = entry.user_data(fut.as_user_data());
+        // SAFETY: the contract of this function is the one of `send_entry_`.
+        let sent = unsafe { self.send_entry_(&entry) };
+        if let Err(err) = sent {
+            // No completion will come for the entry: free the slot now.
+            let mut store = self.future_data_store.borrow_mut();
+            let waker = store.give_back(fut.as_user_data());
+            drop(store);
+            drop(waker);
+            return Err(err);
+        }
+        Ok(fut)
+    }
+
+    /// Refuses the index of a slot that a request in flight names.
+    fn file_is_free(&self, idx: u32) -> Result<(), Error> {
+        if self.future_data_store.borrow().names_file(idx) {
+            return Err(Error::IndexInUse(FILE_IN_USE, idx));
+        }
+        Ok(())
+    }
+
     /// Register a fd into the ring at runtime, returned the correspdoning index.
     ///
     /// You should set [nr_sparse_file](AsyncIoRingBuilder::nr_sparse_file) when build io uring.
@@ -327,6 +835,10 @@ impl<S: AsyncIoRingSQE> AsyncIoRing<S> {
     /// both, so a raw number could give an index with no file behind it. The
     /// ring keeps a reference of its own to the file: the caller may close the
     /// fd after the call.
+    ///
+    /// [Error::IndexInUse]: a request that [send](Self::send) queued names
+    /// the slot that this call would fill. It can succeed after that request
+    /// has ended.
     ///
     /// # Panics
     ///
@@ -341,16 +853,23 @@ impl<S: AsyncIoRingSQE> AsyncIoRing<S> {
         R: AsFd,
     {
         let raw = fd.as_fd().as_raw_fd();
-        self.inner.files.register(|idx| {
-            let ring = self.ring.borrow();
-            let updated = ring.submitter().register_files_update(idx, &[raw]);
-            updated.map(drop)
-        })
+        self.inner.files.register_if(
+            |idx| self.file_is_free(idx),
+            |idx| {
+                let ring = self.ring.borrow();
+                let updated = ring.submitter().register_files_update(idx, &[raw]);
+                updated.map(drop)
+            },
+        )
     }
 
     /// Unregister a single fd registered by [register_fd][Self::register_fd].
     ///
     /// The arguments is the index returned by [register_fd][Self::register_fd].
+    ///
+    /// [Error::IndexInUse]: a request that [send](Self::send) queued still
+    /// names the slot. The index stays in use: call again after that request
+    /// has ended.
     ///
     /// # Panics
     ///
@@ -358,6 +877,7 @@ impl<S: AsyncIoRingSQE> AsyncIoRing<S> {
     /// call. The index stays in use. A call that the index table refuses does
     /// not get there, and does not panic.
     pub fn unregister_fd_sync(&self, idx: u32) -> Result<(), Error> {
+        self.file_is_free(idx)?;
         self.inner.files.unregister(idx, || {
             let ring = self.ring.borrow();
             ring.submitter().register_files_update(idx, &[-1]).map(drop)

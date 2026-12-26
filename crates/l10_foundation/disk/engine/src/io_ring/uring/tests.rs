@@ -3,6 +3,8 @@
 //! The tests that make one are in `real_ring`.
 
 mod real_ring;
+mod ring_future;
+mod send_entry;
 
 use std::fs::File;
 use std::os::fd::AsFd;
