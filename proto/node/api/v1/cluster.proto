@@ -1781,7 +1781,8 @@ message ReportVolumeMountsRequest {
       // space.node.v1.AttachSandboxVolumeResponse.REASON_LOST_HERE. Not
       // recorded yet: such a report is refused with UNIMPLEMENTED.
       REASON_LOST_HERE = 4;
-      // space.node.v1.AttachSandboxVolumeResponse.REASON_FILE_MARKED_USED.
+      // space.node.v1.AttachSandboxVolumeResponse.REASON_FILE_MARKED_USED. Not
+      // recorded yet: such a report is refused with UNIMPLEMENTED.
       REASON_FILE_MARKED_USED = 5;
     }
 

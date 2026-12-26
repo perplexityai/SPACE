@@ -2603,7 +2603,7 @@ message AttachSandboxVolumeRequest {
   // The server gives the node its own execution fence.
   reserved 14;
   reserved "execution_fence";
-  // Fields 15 to 17 are the node's, passed on as they came; the server never
+  // Fields 15 to 18 are the node's, passed on as they came; the server never
   // fills them in.
   VolumeWriteStart write_start = 15;
   // With VOLUME_WRITE_START_GO_ON. As in space.node.v1.

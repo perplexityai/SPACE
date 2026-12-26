@@ -1683,3 +1683,43 @@ async fn an_attach_is_refused_by_name_or_as_before() {
         "attach of a sandbox volume is not served yet"
     );
 }
+
+/// The unbuilt calls of a start admit their caller first: only an admitted one
+/// is told by name that the call is not served.
+#[tokio::test]
+async fn unbuilt_volume_calls_of_a_start_are_refused_by_name_behind_a_peer_check() {
+    use crate::proto::node_manager_server::NodeManager as _;
+    use crate::service::tests::service_tests::{root_request, service_for_unit_tests};
+
+    let service = service_for_unit_tests().await;
+
+    macro_rules! refused {
+        ($($method:ident $message:literal)*) => {$({
+            let mut stranger = tonic::Request::new(Default::default());
+            stranger
+                .extensions_mut()
+                .insert(pplx_space_rpc_auth::PeerIdentity::new(65533, 65533, None));
+            for (request, code) in [
+                (tonic::Request::new(Default::default()), tonic::Code::Unauthenticated),
+                (stranger, tonic::Code::PermissionDenied),
+                (root_request(Default::default()), tonic::Code::Unimplemented),
+            ] {
+                let status = service
+                    .$method(request)
+                    .await
+                    .map(|_| ())
+                    .expect_err(stringify!($method));
+                assert_eq!(status.code(), code, "{}: {status}", stringify!($method));
+                if code == tonic::Code::Unimplemented {
+                    assert_eq!(status.message(), $message);
+                }
+            }
+        })*};
+    }
+    refused!(
+        attach_sandbox_volume "attach of a sandbox volume is not served yet"
+        confirm_start_volumes "confirm of start volumes is not served yet"
+        get_sandbox_held_state "read of sandbox held state is not served yet"
+        get_volume_slot "read of a volume slot is not served yet"
+    );
+}

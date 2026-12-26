@@ -329,6 +329,7 @@ impl NodeManager for NodeManagerService {
         &self,
         request: Request<AttachSandboxVolumeRequest>,
     ) -> Result<Response<AttachSandboxVolumeResponse>, Status> {
+        self.authorize_peer(&request, "AttachSandboxVolume", ALLOW_NODE_ADMIN_OR_SBXMGR)?;
         // Nothing reads them: serving the attach without them would begin
         // the write file in a way that the caller did not ask for.
         let request = request.get_ref();
@@ -391,8 +392,9 @@ impl NodeManager for NodeManagerService {
 
     async fn confirm_start_volumes(
         &self,
-        _request: Request<ConfirmStartVolumesRequest>,
+        request: Request<ConfirmStartVolumesRequest>,
     ) -> Result<Response<ConfirmStartVolumesResponse>, Status> {
+        self.authorize_peer(&request, "ConfirmStartVolumes", ALLOW_NODE_ADMIN_OR_SBXMGR)?;
         Err(Status::unimplemented(
             "confirm of start volumes is not served yet",
         ))
@@ -484,8 +486,13 @@ impl NodeManager for NodeManagerService {
 
     async fn get_sandbox_held_state(
         &self,
-        _request: Request<GetSandboxHeldStateRequest>,
+        request: Request<GetSandboxHeldStateRequest>,
     ) -> Result<Response<VolumesHeld>, Status> {
+        self.authorize_peer(
+            &request,
+            "GetSandboxHeldState",
+            ALLOW_NODE_ADMIN_OR_SBXMGR_OR_NODEAPI,
+        )?;
         Err(Status::unimplemented(
             "read of sandbox held state is not served yet",
         ))
@@ -493,8 +500,9 @@ impl NodeManager for NodeManagerService {
 
     async fn get_volume_slot(
         &self,
-        _request: Request<GetVolumeSlotRequest>,
+        request: Request<GetVolumeSlotRequest>,
     ) -> Result<Response<GetVolumeSlotResponse>, Status> {
+        self.authorize_peer(&request, "GetVolumeSlot", ALLOW_NODE_ADMIN_OR_SBXMGR)?;
         Err(Status::unimplemented(
             "read of a volume slot is not served yet",
         ))

@@ -23938,6 +23938,36 @@ pub(crate) mod service_tests {
         assert_eq!(metrics.in_flight(), 0);
         assert_eq!(metrics.waiting(), 0);
     }
+
+    #[tokio::test]
+    async fn attach_of_a_volume_to_a_running_sandbox_is_refused_by_name_to_an_operator() {
+        let service = SandboxManagerService::for_test(crate::db::test_conn());
+        let mut stranger = Request::new(Default::default());
+        stranger
+            .extensions_mut()
+            .insert(PeerIdentity::new(65533, 65533, None));
+
+        for (request, code) in [
+            (
+                Request::new(Default::default()),
+                tonic::Code::Unauthenticated,
+            ),
+            (stranger, tonic::Code::PermissionDenied),
+            (
+                internal_request(Default::default()),
+                tonic::Code::Unimplemented,
+            ),
+        ] {
+            let status = service.attach_sandbox_volume(request).await.unwrap_err();
+            assert_eq!(status.code(), code, "{status}");
+            if code == tonic::Code::Unimplemented {
+                assert_eq!(
+                    status.message(),
+                    "attach of a volume to a running sandbox is not served yet"
+                );
+            }
+        }
+    }
 }
 
 #[tokio::test]

@@ -1847,3 +1847,137 @@ fn an_old_callers_attach_is_read_with_the_new_fields_at_their_defaults() {
     assert!(old.go_on_from_attachment_id.is_empty());
     assert!(!old.first_send_of_attachment);
 }
+
+/// node-manager is given five minutes for a volume call, so that it answers
+/// first, and a caller that allows less still ends the call to it sooner.
+#[tokio::test]
+async fn a_volume_call_gives_the_node_five_minutes_unless_the_caller_gives_less() {
+    struct Ended(tokio::sync::mpsc::UnboundedSender<()>);
+    impl Drop for Ended {
+        fn drop(&mut self) {
+            let _ = self.0.send(());
+        }
+    }
+    fn timeout_of(value: &str) -> Duration {
+        let (digits, unit) = value.split_at(value.len() - 1);
+        let digits: u64 = digits.parse().unwrap();
+        match unit {
+            "H" => Duration::from_secs(digits * 3600),
+            "M" => Duration::from_secs(digits * 60),
+            "S" => Duration::from_secs(digits),
+            "m" => Duration::from_millis(digits),
+            "u" => Duration::from_micros(digits),
+            "n" => Duration::from_nanos(digits),
+            unit => panic!("grpc-timeout unit {unit}"),
+        }
+    }
+
+    let tokens = tempfile::tempdir().unwrap();
+    let token = tokens.path().join("node-api.token");
+    std::fs::write(&token, "volume-forward-test-token").unwrap();
+    if !pplx_space_test_env::enter_test_process(&[
+        (
+            "SPACE_INTERNAL_RPC_INSECURE_DEV",
+            Some(std::ffi::OsStr::new("true")),
+        ),
+        ("SPACE_NODE_API_TOKEN_PATH", Some(token.as_os_str())),
+    ]) {
+        return;
+    }
+
+    // A node-manager that never answers, and says what it was given and when
+    // the call to it was dropped.
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("node-manager.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let clients = node_manager_clients(&socket).await;
+    let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let (ended, mut ends) = tokio::sync::mpsc::unbounded_channel();
+    let backend = axum::Router::new().fallback(move |headers: http::HeaderMap| {
+        let given = headers
+            .get("grpc-timeout")
+            .map(|value| value.to_str().unwrap().to_owned());
+        sent.send(given).unwrap();
+        let ended = Ended(ended.clone());
+        async move {
+            let _ended = ended;
+            std::future::pending::<()>().await
+        }
+    });
+    let node_manager = tokio::spawn(async move { axum::serve(listener, backend).await.unwrap() });
+    let _node_manager = FakeNodeManager {
+        _dir: dir,
+        server: node_manager,
+    };
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(
+        tonic::transport::Server::builder()
+            .add_service(crate::proto::worker_api_server::WorkerApiServer::new(
+                service_with_clients(clients),
+            ))
+            .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
+    );
+    let channel = tonic::transport::Endpoint::from_shared(format!("http://{address}"))
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut client =
+        pplx_space_node_api_client::connected::RuntimeClient::new(channel, address.to_string());
+
+    macro_rules! limited {
+        ($once:ident, $request:ty) => {{
+            // A caller with far longer than the limit: node-manager gets the limit.
+            let patient = client.$once(<$request>::default(), Duration::from_secs(3600));
+            let given = tokio::select! {
+                answered = patient => panic!("{} was answered: {answered:?}", stringify!($once)),
+                given = tokio::time::timeout(Duration::from_secs(60), received.recv()) => {
+                    given.expect("no call reached node-manager").unwrap()
+                }
+            };
+            let given = given.expect("node-manager was given no grpc-timeout");
+            assert_eq!(
+                timeout_of(&given),
+                Duration::from_secs(300),
+                "{}: {given}",
+                stringify!($once)
+            );
+            tokio::time::timeout(Duration::from_secs(30), ends.recv())
+                .await
+                .expect("the abandoned call to node-manager did not end");
+
+            // A caller with less: the call to node-manager ends with the caller's.
+            let status = client
+                .$once(<$request>::default(), Duration::from_secs(2))
+                .await
+                .unwrap()
+                .unwrap_err();
+            tokio::time::timeout(Duration::from_secs(60), received.recv())
+                .await
+                .expect("no call reached node-manager")
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(30), ends.recv())
+                .await
+                .expect("the call to node-manager outlived the caller's limit");
+            assert!(
+                matches!(
+                    status.code(),
+                    tonic::Code::Cancelled | tonic::Code::DeadlineExceeded
+                ),
+                "{}: {status}",
+                stringify!($once)
+            );
+        }};
+    }
+    limited!(
+        release_volume_once,
+        pplx_space_node_mgr_client::proto::ReleaseVolumeRequest
+    );
+    limited!(
+        attach_running_sandbox_volume_once,
+        pplx_space_sbx_mgr_client::proto::AttachSandboxVolumeRequest
+    );
+    server.abort();
+}

@@ -14996,7 +14996,7 @@ type AttachSandboxVolumeRequest struct {
 	Mounts       []*VolumeMount `protobuf:"bytes,11,rep,name=mounts,proto3" json:"mounts,omitempty"`
 	OwnerUid     *uint32        `protobuf:"varint,12,opt,name=owner_uid,json=ownerUid,proto3,oneof" json:"owner_uid,omitempty"`
 	OwnerGid     *uint32        `protobuf:"varint,13,opt,name=owner_gid,json=ownerGid,proto3,oneof" json:"owner_gid,omitempty"`
-	// Fields 15 to 17 are the node's, passed on as they came; the server never
+	// Fields 15 to 18 are the node's, passed on as they came; the server never
 	// fills them in.
 	WriteStart VolumeWriteStart `protobuf:"varint,15,opt,name=write_start,json=writeStart,proto3,enum=space.sandbox.manager.v1.VolumeWriteStart" json:"write_start,omitempty"`
 	// With VOLUME_WRITE_START_GO_ON. As in space.node.v1.
