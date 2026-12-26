@@ -1454,6 +1454,23 @@ fn only_the_replaced_identity_gets_the_answer_of_a_repeat() {
 }
 
 #[test]
+fn a_repeat_of_a_replace_with_another_bind_counter_is_refused() {
+    let (temp, dir, old) = rested(1);
+    let new = attached(&old);
+    let written = dir
+        .replace(&old.identity(), Replace::Attach(new.clone()))
+        .unwrap();
+    let before = file(&temp);
+    let mut stale = old.clone();
+    stale.bind_counter -= 1;
+    let refused = dir.replace(&stale.identity(), Replace::Attach(new.clone()));
+    assert_refused!(refused, RecordError::OtherBind);
+    let repeat = dir.replace(&old.identity(), Replace::Attach(new));
+    assert_eq!(repeat.unwrap(), written);
+    assert_eq!(file(&temp), before);
+}
+
+#[test]
 fn an_attach_keeps_a_local_layer_only_when_its_id_is_in_the_list() {
     let mut old = record(3);
     old.layers[2].key = None;

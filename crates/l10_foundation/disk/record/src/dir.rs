@@ -15,8 +15,8 @@ use uuid::Uuid;
 
 use crate::{
     FLUSH_FAILED_FILE, LOCK_FILE, Layer, LocalFile, MAX_LAYERS, MAX_RECORD_BYTES, MAX_RECOVERIES,
-    PENDING_FILE, Phase, RECORD_DELETED_FILE, RECORD_FILE, Record, RecordError, WriteFile, decode,
-    decode_after, encode, encode_after,
+    PENDING_FILE, Phase, RECORD_DELETED_FILE, RECORD_FILE, Record, RecordError, Replaced,
+    WriteFile, decode, decode_after, encode, encode_after,
 };
 
 #[cfg(test)]
@@ -255,9 +255,13 @@ impl RecordDir {
     /// again. Every other call with the old identity is refused, because the
     /// record has the new one.
     ///
-    /// The file keeps the old owner tag beside the new record, so only the
-    /// identity that this call replaced gets the answer of a repeat. An
-    /// earlier owner gets [`RecordError::OtherOwner`].
+    /// The file keeps the old owner tag and bind counter beside the new
+    /// record, so only the identity that this call replaced gets the answer
+    /// of a repeat. An earlier owner gets [`RecordError::OtherOwner`].
+    ///
+    /// The `Ok` of a repeat says only that the record reads like `with` now,
+    /// not that the first call wrote it so: what a later change gave the
+    /// record, such as a higher list version, counts too.
     ///
     /// The caller gives each attach an owner tag that no attach of the volume
     /// had before. This crate compares a new tag only with the one in the
@@ -267,13 +271,21 @@ impl RecordDir {
         let Replace::Attach(new) = with;
         let _lock = self.lock()?;
         let (there, replaced) = self.load_after()?.ok_or(RecordError::NoRecord)?;
-        if replaced == Some(old.owner_tag) && is_replaced(&there, old, &new) {
+        let asked = Replaced {
+            owner_tag: old.owner_tag,
+            bind_counter: old.bind_counter,
+        };
+        if replaced == Some(asked) && is_replaced(&there, old, &new) {
             sync_directory(&self.dir)?;
             return Ok(there);
         }
         old.check(&there)?;
         let written = attach(&there, new)?;
-        self.store(&encode_after(&written, Some(there.owner_tag))?)?;
+        let replaced = Replaced {
+            owner_tag: there.owner_tag,
+            bind_counter: there.bind_counter,
+        };
+        self.store(&encode_after(&written, Some(replaced))?)?;
         Ok(written)
     }
 
@@ -462,7 +474,7 @@ impl RecordDir {
         self.load_bytes()?.map(|bytes| decode(&bytes)).transpose()
     }
 
-    fn load_after(&self) -> Result<Option<(Record, Option<u64>)>, RecordError> {
+    fn load_after(&self) -> Result<Option<(Record, Option<Replaced>)>, RecordError> {
         self.load_bytes()?
             .map(|bytes| decode_after(&bytes))
             .transpose()
@@ -635,14 +647,10 @@ fn is_new_start(record: &Record) -> bool {
 }
 
 /// Whether `there` is what a replace of the record of `old` with `new` wrote.
-/// The old owner tag is not in `there`: the caller compares the one that the
-/// file keeps beside it.
+/// Who had the old record is not in `there`: the caller compares what the file
+/// keeps beside it.
 fn is_replaced(there: &Record, old: &Identity<'_>, new: &Record) -> bool {
-    if !is_new_start(new)
-        || old.volume_id != there.volume_id
-        || old.bind_counter > there.bind_counter
-        || old.owner_tag == there.owner_tag
-    {
+    if !is_new_start(new) || old.volume_id != there.volume_id {
         return false;
     }
     let mut new = new.clone();
