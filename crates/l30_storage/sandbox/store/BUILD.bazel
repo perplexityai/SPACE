@@ -1,4 +1,4 @@
-load("//bazel:rust.bzl", "space_rust_library", "space_rust_test")
+load("//bazel:rust.bzl", "space_rust_binary", "space_rust_library", "space_rust_test")
 
 space_rust_library(
     name = "lib",
@@ -457,4 +457,54 @@ exports_files(
         "src/k8s_executions/claim.rs",
     ],
     visibility = ["//:__pkg__"],
+)
+
+space_rust_binary(
+    name = "example_drain_pin_tool",
+    srcs = ["examples/drain_pin_tool.rs"],
+    crate_name = "drain_pin_tool",
+    crate_root = "examples/drain_pin_tool.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        ":lib",
+        "//crates/l10_foundation/sql/locator:lib",
+        "//crates/l20_domain/accounts:lib",
+        "//crates/l20_domain/sandbox/model:lib",
+        "//crates/l20_domain/snapshot/model:lib",
+        "//crates/l30_storage/postgres/pool:lib",
+        "//crates/l30_storage/sandbox/portability:lib",
+        "@crates//:serde_json-1.0.157",
+        "@crates//:sqlx-0.9.0",
+        "@crates//:time-0.3.55",
+        "@crates//:tokio-1.53.3",
+        "@crates//:uuid-1.26.1",
+    ],
+)
+
+space_rust_test(
+    name = "example_drain_pin_tool_test",
+    srcs = ["examples/drain_pin_tool.rs"],
+    crate_name = "drain_pin_tool",
+    crate_root = "examples/drain_pin_tool.rs",
+    edition = "2024",
+    tags = ["service-postgres"],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":lib",
+        "//crates/l10_foundation/sql/locator:lib",
+        "//crates/l20_domain/accounts:lib",
+        "//crates/l20_domain/node/model:lib",
+        "//crates/l20_domain/sandbox/model:lib",
+        "//crates/l20_domain/snapshot/model:lib",
+        "//crates/l30_storage/postgres/pool:lib",
+        "//crates/l30_storage/sandbox/portability:lib",
+        "//crates/test_support/db/test/fixtures:lib",
+        "//crates/test_support/test/env:lib",
+        "@crates//:serde_json-1.0.157",
+        "@crates//:sqlx-0.9.0",
+        "@crates//:time-0.3.55",
+        "@crates//:tokio-1.53.3",
+        "@crates//:uuid-1.26.1",
+    ],
 )
