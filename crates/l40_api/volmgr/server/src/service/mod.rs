@@ -27,7 +27,7 @@ use crate::executor::{
     ArtifactPayload, ShadowComparisonController, StreamPullContext, TransferExecutor,
     TransferExecutorConfig, TransferPayload,
 };
-use crate::staging::{StagingDir, StagingError};
+use crate::staging::{OrphanPlan, StagingDir, StagingError};
 
 pub use admission::TransferAdmission;
 pub(crate) use admission::TransferAdmissionLease;
@@ -209,25 +209,25 @@ impl VolumeManagerService {
             .map_err(|error| Status::internal(format!("count active transfers: {error}")))
     }
 
-    /// Sweep the staging dir, removing any file whose owning push job is
-    /// no longer in `pending`/`running`. Call once at startup, **before**
-    /// [`JobWorker::recover_and_log`], so that:
-    ///   * files left by jobs that completed or permanently failed before
-    ///     a prior process exit are reclaimed; and
-    ///   * files still owned by jobs that the worker is about to re-spawn
-    ///     are preserved.
-    pub fn cleanup_staging_orphans(&self) -> Result<usize, Status> {
+    /// Freeze the list of staging files whose owning push job is no longer
+    /// in `pending`/`running`. Call once at startup, **before**
+    /// [`JobWorker::recover_and_log`], so the plan sees the same active-jobs
+    /// snapshot the recover step revives. Deletes nothing; hand the plan to
+    /// [`crate::staging::reap_orphans`] after the socket is bound.
+    pub fn plan_staging_orphans(&self) -> Result<OrphanPlan, Status> {
         let keep = self.collect_active_staged_paths()?;
-        Ok(crate::staging::cleanup_orphans(self.staging.root(), &keep))
+        Ok(crate::staging::plan_orphans(self.staging.root(), &keep))
     }
 
     /// Collect every `staged_path` referenced by a push or artifact push job
     /// currently in `pending` or `running`. Goes through the worker's SQLite
     /// connection directly (rather than `worker.list_jobs`, which is bounded
     /// by a caller-supplied limit) because the keep-set **must be complete**:
-    /// if a single staged_path were missing, `cleanup_orphans` would
+    /// if a single staged_path were missing, the orphan reaper would
     /// delete a file the worker is about to re-execute, reproducing the
-    /// exact "entity not found" failure this module exists to prevent.
+    /// exact "entity not found" failure this module exists to prevent. For
+    /// the same reason a payload that does not parse fails the whole set
+    /// instead of being skipped.
     fn collect_active_staged_paths(&self) -> Result<HashSet<PathBuf>, Status> {
         let conn = self.lock_db()?;
         let rows = pending_or_running_job_payloads(&conn, [PUSH_KIND, PUSH_ARTIFACT_KIND])
@@ -244,19 +244,20 @@ impl VolumeManagerService {
         let mut out = HashSet::new();
         for JobPayloadRow { kind, payload } in rows {
             if kind == PUSH_ARTIFACT_KIND {
-                if let Ok(artifact) = serde_json::from_str::<ArtifactPayload>(&payload) {
-                    out.extend(
-                        artifact
-                            .entries
-                            .into_iter()
-                            .filter_map(|entry| entry.staged_path)
-                            .map(PathBuf::from),
-                    );
-                }
-            } else if let Ok(p) = serde_json::from_str::<TransferPayload>(&payload)
-                && let Some(staged) = p.staged_path
-            {
-                out.insert(PathBuf::from(staged));
+                let artifact = serde_json::from_str::<ArtifactPayload>(&payload).map_err(|e| {
+                    Status::internal(format!("parse active artifact push payload: {e}"))
+                })?;
+                out.extend(
+                    artifact
+                        .entries
+                        .into_iter()
+                        .filter_map(|entry| entry.staged_path)
+                        .map(PathBuf::from),
+                );
+            } else {
+                let transfer = serde_json::from_str::<TransferPayload>(&payload)
+                    .map_err(|e| Status::internal(format!("parse active push payload: {e}")))?;
+                out.extend(transfer.staged_path.map(PathBuf::from));
             }
         }
         Ok(out)

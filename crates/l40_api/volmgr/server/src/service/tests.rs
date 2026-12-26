@@ -502,13 +502,39 @@ async fn staging_orphan_sweep_keeps_inputs_of_artifact_pushes_left_to_the_succes
         )
         .unwrap();
 
-    assert_eq!(service.cleanup_staging_orphans().unwrap(), 1);
+    let plan = service.plan_staging_orphans().unwrap();
+    assert_eq!(plan.paths(), std::slice::from_ref(&orphan));
+    let summary = crate::staging::reap_orphans(
+        plan,
+        Duration::ZERO,
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .await;
+    assert_eq!(summary.removed, 1);
 
     assert!(
         staged.exists(),
         "a pending artifact push keeps its staged input"
     );
     assert!(!orphan.exists());
+}
+
+#[tokio::test]
+async fn staging_orphan_plan_fails_closed_on_an_unreadable_active_payload() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let service = test_service(&temp).await;
+    service.worker().stop_starting_jobs();
+    let staged = temp.path().join("staging").join("unknown-owner");
+    std::fs::write(&staged, b"entry").unwrap();
+    service
+        .worker()
+        .submit(PUSH_KIND, "{\"not\": \"a push payload\"}", None, None)
+        .unwrap();
+
+    service
+        .plan_staging_orphans()
+        .expect_err("an active push whose staged path is unknown blocks cleanup");
+    assert!(staged.exists());
 }
 
 #[tokio::test]
