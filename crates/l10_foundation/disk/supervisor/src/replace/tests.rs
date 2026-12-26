@@ -371,6 +371,49 @@ async fn a_late_sync_error_fails_a_new_attach_that_keeps_the_write_file() {
 }
 
 #[tokio::test]
+async fn a_flush_failure_told_before_a_new_attach_does_not_fail_its_new_write_file() {
+    let rig = Rig::new();
+    let (supervisor, _) = rig.start().await;
+    let spec = suspended(&rig, &supervisor, 1).await;
+    let record = rig.record(spec.id).unwrap();
+    let again = next(&rig, &spec, 3001);
+    // The attach waits at its write of the record, and the call that says
+    // the failure comes then, when the earlier serve is the one known.
+    let (reached, at_write) = std::sync::mpsc::channel();
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    let wait = std::sync::Mutex::new(wait);
+    *lock(&supervisor.inner.at_change) = Some(Arc::new(move || {
+        let _ = reached.send(());
+        // An error means that the sender is gone: every later write goes on.
+        let _ = lock(&wait).recv();
+        Ok(())
+    }));
+    let (one, two, volume) = (supervisor.clone(), supervisor.clone(), spec.id);
+    let attach = tokio::spawn(async move { one.serve(again).await });
+    while at_write.try_recv().is_err() {
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    let told = tokio::spawn(async move { two.fail_flush(volume).await });
+    settle().await;
+    drop(go);
+    drop(at_write);
+    let attached = attach.await.unwrap();
+    told.await.unwrap().unwrap();
+    attached.unwrap();
+    let now = rig.record(spec.id).unwrap();
+    assert_ne!(now.write.id, record.write.id);
+    assert_eq!(now.phase, Phase::Serving);
+    assert!(supervisor.endpoint(spec.id).is_some());
+}
+
+/// Lets each task that can go on do so, on this runtime's one thread.
+async fn settle() {
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+}
+
+#[tokio::test]
 async fn a_late_sync_error_is_kept_when_the_new_tag_of_a_serve_again_is_not_read_back() {
     let rig = Rig::new();
     let (supervisor, _) = rig.start().await;

@@ -563,7 +563,11 @@ impl Supervisor {
         let _held = gate.lock().await;
         let record = inner.read(volume).await?;
         let record = record.ok_or(Error::NoRecord { volume })?;
-        inner.fail(volume, serve_of(&record)).await.map(drop)
+        // The serve that was there when the failure was told. A new attach
+        // can have come while this call waited: it takes the failure only
+        // with the same write file, which `fail` knows.
+        let serve = serve.unwrap_or_else(|| serve_of(&record));
+        inner.fail(volume, serve).await.map(drop)
     }
 }
 
