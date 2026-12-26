@@ -4,14 +4,13 @@
 //! Open-time flags, and post-open setup, that differ by platform.
 
 use std::fs::File;
-use std::path::Path;
 
 use super::SysResult;
 
-/// The alignment that direct I/O on the file at `path` needs, for memory and for offsets, or
+/// The alignment that direct I/O on the open `file` needs, for memory and for offsets, or
 /// `None` where the kernel or the file system does not report it (`STATX_DIOALIGN`).
-pub fn direct_io_alignment(path: &Path) -> Option<(u32, u32)> {
-    imp::direct_io_alignment(path)
+pub fn direct_io_alignment(file: &File) -> Option<(u32, u32)> {
+    imp::direct_io_alignment(file)
 }
 
 /// The open flag requesting cache-bypassing I/O, or `None` on platforms that
@@ -56,10 +55,8 @@ pub fn enable_direct_io(file: &File) -> SysResult<()> {
 
 #[cfg(target_os = "linux")]
 mod imp {
-    use std::ffi::CString;
     use std::fs::File;
-    use std::os::unix::ffi::OsStrExt;
-    use std::path::Path;
+    use std::os::fd::AsRawFd;
 
     use super::super::SysResult;
 
@@ -72,17 +69,16 @@ mod imp {
     const MEMORY_ALIGN_WORD: usize = 152 / 4;
     const OFFSET_ALIGN_WORD: usize = 156 / 4;
 
-    pub(super) fn direct_io_alignment(path: &Path) -> Option<(u32, u32)> {
-        let path = CString::new(path.as_os_str().as_bytes()).ok()?;
+    pub(super) fn direct_io_alignment(file: &File) -> Option<(u32, u32)> {
         let mut words = [0u32; 256 / 4];
-        // SAFETY: `path` is NUL-terminated and `words` has the 256 bytes of `struct statx`,
-        // which the kernel writes. Both live through the call.
+        // SAFETY: `file` owns a live descriptor, the path is an empty C string and `words`
+        // has the 256 bytes of `struct statx`, which the kernel writes.
         let ret = unsafe {
             libc::syscall(
                 libc::SYS_statx,
-                libc::AT_FDCWD,
-                path.as_ptr(),
-                0,
+                file.as_raw_fd(),
+                c"".as_ptr(),
+                libc::AT_EMPTY_PATH,
                 STATX_DIOALIGN,
                 words.as_mut_ptr(),
             )
@@ -108,7 +104,7 @@ mod imp {
     pub(super) const DIRECT_IO_OPEN_FLAG: Option<i32> = None;
 
     /// Darwin has no alignment rule for this to report.
-    pub(super) fn direct_io_alignment(_path: &std::path::Path) -> Option<(u32, u32)> {
+    pub(super) fn direct_io_alignment(_file: &File) -> Option<(u32, u32)> {
         None
     }
 
@@ -131,7 +127,7 @@ mod imp {
 
     pub(super) const DIRECT_IO_OPEN_FLAG: Option<i32> = None;
 
-    pub(super) fn direct_io_alignment(_path: &std::path::Path) -> Option<(u32, u32)> {
+    pub(super) fn direct_io_alignment(_file: &File) -> Option<(u32, u32)> {
         None
     }
 
