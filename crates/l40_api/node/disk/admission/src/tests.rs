@@ -1900,4 +1900,22 @@ mod bad_entry_and_start {
         assert!(result.is_ok(), "{result:?}");
         assert_eq!(looks.load(Ordering::SeqCst), 1);
     }
+
+    #[test]
+    fn a_look_that_dies_after_a_listing_in_time_is_taken_again() {
+        let root = tempfile::tempdir().unwrap();
+        let monitor = Arc::new(monitor_over(root.path()));
+        let looks = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&looks);
+        let result = monitor.refresh_first_with(
+            Duration::from_secs(10),
+            volumes::list_volume_files,
+            move || {
+                assert!(counted.fetch_add(1, Ordering::SeqCst) > 0, "the look dies");
+                Ok(small_disk())
+            },
+        );
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(looks.load(Ordering::SeqCst), 2);
+    }
 }
