@@ -338,12 +338,22 @@ impl Supervisor {
                 none_failed = false;
             }
         }
+        inner.at(Step::SyncLooked).await;
         // In this order: a forget sets the second before the first goes.
         let noted = inner.flush_failed(volume, serve);
         if forgotten_failed.load(SeqCst) {
             return Ok(Synced::Failed(FailReason::FlushFailed));
         }
         if !noted {
+            // A serve can have taken the place of this one during the look.
+            let entries = inner.entries();
+            let replaced = entries
+                .get(&volume)
+                .is_some_and(|entry| (entry.device_id, entry.owner_tag) != serve);
+            drop(entries);
+            if replaced {
+                return Ok(Synced::NotKnown);
+            }
             let done = if none_failed {
                 synced
             } else {

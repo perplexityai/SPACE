@@ -273,6 +273,28 @@ async fn a_rest_writes_no_mark_without_the_word_that_no_flush_failed() {
 }
 
 #[tokio::test]
+async fn a_program_that_came_to_rest_has_no_endpoint_also_without_its_word() {
+    let rig = Rig::new();
+    let (supervisor, _) = rig.start().await;
+    let spec = rig.spec(1);
+    supervisor.serve(spec.clone()).await.unwrap();
+    let Step::Says(mut health) = says(MgrPhase::Serving, 7, 100) else {
+        unreachable!()
+    };
+    health.flush_failed = None;
+    let write = spec.write.id;
+    let answers = [
+        Step::Rests(RestAnswer::Resting { write }),
+        Step::Says(health),
+    ];
+    *lock(&rig.control.script) = Some(VecDeque::from(answers));
+    let rested = supervisor.rest(spec.id, SECOND).await.unwrap();
+    assert_eq!(rested, Rested::NotKnown);
+    assert_eq!(supervisor.endpoint(spec.id), None);
+    assert!(!rig.record(spec.id).unwrap().at_rest);
+}
+
+#[tokio::test]
 async fn a_sync_that_failed_or_came_late_leaves_no_mark() {
     let rig = Rig::new();
     let (supervisor, _) = rig.start().await;
@@ -2483,6 +2505,31 @@ async fn a_start_again_takes_the_intent_of_a_rest_away() {
     let (third, _) = rig.start().await;
     assert_eq!(asks(&rig), 0);
     assert!(third.endpoint(spec.id).is_some());
+}
+
+/// A seal can call the intent off after the start found it and before the
+/// program is asked: the next supervisor then asks nothing.
+#[tokio::test]
+async fn an_intent_that_goes_while_the_replay_syncs_is_not_asked_again() {
+    let rig = Rig::new();
+    let (_first, spec) = gone_at(&rig, Cut::RestIntended).await;
+    let syncs = rig.sync.syncs.asked.load(SeqCst);
+    rig.sync.syncs.held.store(true, SeqCst);
+    let (next, _) = rig.opened().await;
+    let other = next.clone();
+    let start = tokio::spawn(async move { other.start().await });
+    while rig.sync.syncs.asked.load(SeqCst) == syncs {
+        tokio::task::yield_now().await;
+    }
+    // What a seal does to the intent.
+    let dir = RecordDir::open(&rig.config.directory_of(spec.id)).unwrap();
+    let record = rig.record(spec.id).unwrap();
+    dir.set_rest_asked(&record.identity(), false).unwrap();
+    rig.sync.syncs.release.notify_one();
+    start.await.unwrap().unwrap();
+    assert_eq!(asks(&rig), 0);
+    let record = rig.record(spec.id).unwrap();
+    assert!(!record.rest_asked && !record.at_rest, "{record:?}");
 }
 
 /// A seal after a rest that was not in time: the intent was one of the old

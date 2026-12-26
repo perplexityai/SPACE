@@ -1,6 +1,6 @@
 //! The supervisor and its verbs.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::future::pending;
 use std::io;
 use std::os::unix::fs::DirBuilderExt as _;
@@ -214,6 +214,9 @@ pub(crate) enum Step {
     SyncFailed,
     /// The record says that a rest is asked for; the program was not asked.
     RestIntended,
+    SyncLooked,
+    /// A start again wrote the record; the entry is still of the old serve.
+    ServeRetagged,
     RestAsked,
     RestRecorded,
     ReplaceChecked,
@@ -851,7 +854,7 @@ impl Inner {
     /// of its volume says that the writes are in doubt. `said` gets each
     /// volume whose record needs no more word; the close may cut this call
     /// anywhere, so what is not in it is not known to be said.
-    async fn doubt_running_syncs(&self, said: &mut BTreeSet<Uuid>) {
+    async fn doubt_running_syncs(self: &Arc<Self>, said: &mut BTreeSet<Uuid>) {
         let jobs: Vec<Job> = self
             .syncing()
             .iter()
@@ -864,35 +867,73 @@ impl Inner {
             }
         })
         .await;
+        let mut running = BTreeMap::<Uuid, Vec<ServeId>>::new();
         for (volume, serve) in self.syncs_running() {
-            match self.doubt(volume, serve).await {
-                Ok(()) => {
-                    said.insert(volume);
+            running.entry(volume).or_default().push(serve);
+        }
+        // Each volume's write is a task of its own: one that the close's limit
+        // leaves runs on and keeps the gate, so the close does not say that
+        // the writes ended.
+        let write = |(volume, serves): (Uuid, Vec<ServeId>)| {
+            self.doubt_unwritten().insert(volume);
+            let inner = Arc::clone(self);
+            let task = tokio::spawn(async move {
+                let mut all = true;
+                for serve in serves {
+                    let error = match inner.doubt(volume, serve).await {
+                        Ok(true) => continue,
+                        Ok(false) => None,
+                        Err(error) => Some(error.to_string()),
+                    };
+                    tracing::error!(%volume, ?error, "a sync still runs and the record does not say it");
+                    all = false;
                 }
-                Err(error) => {
-                    tracing::error!(%volume, %error, "a sync still runs and the record does not say it");
-                    self.doubt_unwritten().insert(volume);
+                if all {
+                    inner.doubt_unwritten().remove(&volume);
                 }
+                all
+            });
+            (volume, task)
+        };
+        let writes: Vec<_> = running.into_iter().map(write).collect();
+        for (volume, task) in writes {
+            if matches!(task.await, Ok(true)) {
+                said.insert(volume);
             }
         }
     }
 
-    async fn doubt(&self, volume: Uuid, serve: ServeId) -> Result<(), Error> {
-        let serve = self
+    /// Says in the volume's record that a sync of `serve` still runs. `false`
+    /// when the record is not known to be of a serve of the same write file
+    /// as that one, so nothing was said.
+    async fn doubt(&self, volume: Uuid, serve: ServeId) -> Result<bool, Error> {
+        let record = self.read(volume).await?;
+        // A deleted volume needs no word.
+        let Some(record) = record.filter(|record| !record.deleted) else {
+            return Ok(true);
+        };
+        // Looked at only after the read: a new serve of the write file is in
+        // the record before its entry moves.
+        let of = (record.device_id, record.owner_tag);
+        let covered = match self
             .entries()
             .get(&volume)
             .filter(|entry| entry.takes_failure_of(serve))
-            .map_or(serve, |entry| (entry.device_id, entry.owner_tag));
-        let record = self.read(volume).await?;
-        // A record of another serve, or a deleted one, needs no word.
-        let Some(record) = record
-            .filter(|record| (record.device_id, record.owner_tag) == serve && !record.deleted)
-        else {
-            return Ok(());
+        {
+            Some(entry) => {
+                entry.takes_failure_of(of) || (of.0 == entry.device_id && entry.next == Some(of.1))
+            }
+            None if of == serve => true,
+            // No serve has the write file of that sync after it.
+            None => return Ok(true),
         };
+        if !covered || record.writes_in_doubt {
+            return Ok(covered);
+        }
         let writing = self.writing_failure().await?;
         let doubt = move |dir: &RecordDir| dir.set_writes_in_doubt(&record.identity());
-        self.change(&writing, volume, false, doubt).await
+        self.change(&writing, volume, false, doubt).await?;
+        Ok(true)
     }
 
     /// Begins, for each volume with a failed flush that its record may not
@@ -2024,7 +2065,10 @@ impl Supervisor {
         let deadline = after(inner.config.close_limit);
         let turn = Arc::clone(&inner.close_turn).try_lock_owned().ok();
         let writes = turn.as_ref().map(|_| inner.record_failures(deadline));
-        inner.closing.store(true, SeqCst);
+        // Every state reads as none from here on, so a reader is told now.
+        if !inner.closing.swap(true, SeqCst) {
+            inner.changed();
+        }
         let writes = writes.unwrap_or_default();
         let close = tokio::spawn(inner.finish_close(deadline, turn, writes));
         // The task ends with no answer only when the runtime ends.

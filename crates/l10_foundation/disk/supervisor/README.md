@@ -172,8 +172,8 @@ own process as a library.
 - A replace looks before it writes. A marked volume keeps its record and every
   file.
 - A folder under the name `flush-failed` marks the volume like the file. A
-  `forget` of it is an error that names it and removes nothing; an operator
-  looks at the folder and removes it, and the next `forget` goes on.
+  `forget` that keeps the volume is refused and removes nothing. A `forget`
+  of a deleted volume removes the tree, the folder with it.
 - `flush-failed` in a directory with no record means that a record was lost,
   maybe with writes. No new record is written beside it: `serve` of that volume
   is an error that says so, and the mark stays. The one step that ends this is

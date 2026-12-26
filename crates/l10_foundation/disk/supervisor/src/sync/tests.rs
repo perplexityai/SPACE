@@ -1812,6 +1812,22 @@ async fn a_sync_never_answers_for_a_serve_that_took_the_place_of_its_own() {
     }
 }
 
+#[tokio::test]
+async fn a_sync_is_not_done_for_a_serve_that_was_replaced_after_its_word() {
+    let rig = Rig::new();
+    let (supervisor, spec) = served(&rig).await;
+    let told = Arc::new(Notify::new());
+    *lock(&supervisor.inner.stop_at) = Some((Step::SyncLooked, Arc::clone(&told)));
+    let (one, id) = (supervisor.clone(), spec.id);
+    let call = tokio::spawn(async move { one.sync_device(id, Duration::MAX).await });
+    told.notified().await;
+    *lock(&supervisor.inner.stop_at) = None;
+    supervisor.stop(id, StopMode::Forced).await.unwrap();
+    supervisor.serve_again(spec).await.unwrap();
+    supervisor.inner.go.notify_one();
+    assert_eq!(call.await.unwrap().unwrap(), Synced::NotKnown);
+}
+
 /// Such a folder marks the volume failed. A failed record goes only with a
 /// deleted volume, and the removal of its whole tree takes the folder too.
 #[tokio::test]
@@ -2454,6 +2470,66 @@ async fn a_close_that_cannot_write_the_doubt_names_the_volume() {
     lock(&supervisor.inner.unwritable).insert(spec.id);
     let closed = supervisor.close().await;
     assert_eq!(closed, unrecorded(&[spec.id]));
+    call.abort();
+}
+
+/// A close that its limit leaves in the write of the doubt does not say that
+/// the writes ended.
+#[tokio::test]
+async fn a_close_cut_in_the_write_of_the_doubt_does_not_say_the_writes_ended() {
+    let mut rig = Rig::new();
+    rig.config.close_limit = Duration::from_millis(200);
+    let (supervisor, spec) = served(&rig).await;
+    rig.sync.syncs.held.store(true, SeqCst);
+    let call = syncing(&rig, &supervisor, spec.id, 1).await;
+    let (release, hung) = std::sync::mpsc::channel::<()>();
+    let hung = std::sync::Mutex::new(hung);
+    *lock(&supervisor.inner.at_change) = Some(Arc::new(move || {
+        let _ = lock(&hung).recv_timeout(20 * SECOND);
+        Ok(())
+    }));
+    let closed = timeout(5 * SECOND, supervisor.close()).await.unwrap();
+    let left = CloseError {
+        unrecorded: vec![spec.id],
+        writes_ended: false,
+    };
+    assert_eq!(closed, Err(left));
+    release.send(()).unwrap();
+    while !rig.record(spec.id).unwrap().writes_in_doubt {
+        tokio::task::yield_now().await;
+    }
+    call.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_repeat_of_a_close_that_said_the_doubt_is_good_too() {
+    let rig = Rig::new();
+    let (supervisor, spec) = served(&rig).await;
+    rig.sync.syncs.held.store(true, SeqCst);
+    let call = syncing(&rig, &supervisor, spec.id, 1).await;
+    supervisor.close().await.unwrap();
+    supervisor.close().await.unwrap();
+    call.abort();
+}
+
+/// A start again has the record ahead of the entry for a moment.
+#[tokio::test(start_paused = true)]
+async fn a_close_during_a_start_again_says_the_doubt_in_the_new_record() {
+    let rig = Rig::new();
+    let (supervisor, spec) = served(&rig).await;
+    rig.sync.syncs.held.store(true, SeqCst);
+    let call = syncing(&rig, &supervisor, spec.id, 1).await;
+    supervisor.stop(spec.id, StopMode::Forced).await.unwrap();
+    let old = rig.record(spec.id).unwrap().owner_tag;
+    let reached = Arc::new(Notify::new());
+    *lock(&supervisor.inner.stop_at) = Some((Step::ServeRetagged, Arc::clone(&reached)));
+    let (other, again) = (supervisor.clone(), spec.clone());
+    let start = tokio::spawn(async move { other.serve_again(again).await });
+    reached.notified().await;
+    assert_ne!(rig.record(spec.id).unwrap().owner_tag, old);
+    supervisor.close().await.unwrap();
+    assert!(rig.record(spec.id).unwrap().writes_in_doubt);
+    start.abort();
     call.abort();
 }
 

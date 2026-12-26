@@ -26,13 +26,13 @@ use std::io;
 use std::ops::ControlFlow;
 use std::os::fd::AsRawFd as _;
 use std::os::unix::ffi::OsStrExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use nix::dir::Dir;
 use nix::errno::Errno;
-use nix::fcntl::{AtFlags, OFlag, open};
+use nix::fcntl::{AtFlags, OFlag, open, openat};
 use nix::sys::stat::{FileStat, Mode, SFlag, fstat, fstatat};
 use nix::unistd::{UnlinkatFlags, unlinkat};
 use pplx_space_disk_record::{
@@ -322,33 +322,41 @@ pub(crate) async fn files_stand(inner: &Inner, volume: Uuid) -> Result<bool, Err
 /// another holds it, the call is [`RecordError::Busy`] and removes nothing.
 pub(crate) async fn remove_empty(inner: &Inner, volume: Uuid) -> Result<(), Error> {
     let path = inner.config.directory_of(volume);
-    let looked = path.clone();
+    let (volumes, name) = (inner.config.volumes_root.clone(), volume.to_string());
     let read = blocking(move || {
+        // Every look and every removal below goes through this handle, so
+        // none of them reaches a filesystem that is mounted at the name.
+        let Some(top) = open_unmounted(&volumes, &name)? else {
+            return Ok(None);
+        };
         // The type of the entry itself: no link is followed.
-        let lock = looked.join(LOCK_FILE);
-        let lock = match lock.symlink_metadata() {
-            Ok(found) if found.is_file() => {
-                let lock = File::options().read(true).write(true).open(lock)?;
+        let lock = match fstatat(&top, LOCK_FILE, AtFlags::AT_SYMLINK_NOFOLLOW) {
+            Ok(found) if kind(&found) == SFlag::S_IFREG => {
+                let flags = OFlag::O_RDWR | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+                let lock = File::from(openat(&top, LOCK_FILE, flags, Mode::empty())?);
                 lock.try_lock()?;
                 Some(lock)
             }
-            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+            Err(errno) if errno != Errno::ENOENT => return Err(errno.into()),
             _ => None,
         };
-        let entries = match std::fs::read_dir(looked) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error),
-        };
         let (mut other, mut mark) = (false, false);
-        for entry in entries {
+        let mut entries = Dir::openat(&top, ".", DIRECTORY, Mode::empty())?;
+        for entry in entries.iter() {
             let entry = entry?;
             let name = entry.file_name();
-            mark |= name == OsStr::new(FLUSH_FAILED_FILE);
-            let own = name == OsStr::new(PENDING_FILE) || name == OsStr::new(LOCK_FILE);
-            other |= !(own && entry.file_type()?.is_file());
+            if matches!(name.to_bytes(), b"." | b"..") {
+                continue;
+            }
+            mark |= name.to_bytes() == FLUSH_FAILED_FILE.as_bytes();
+            let own = [PENDING_FILE, LOCK_FILE]
+                .iter()
+                .any(|own| own.as_bytes() == name.to_bytes());
+            let stat = fstatat(&top, name, AtFlags::AT_SYMLINK_NOFOLLOW)?;
+            other |= !(own && kind(&stat) == SFlag::S_IFREG);
         }
-        Ok(Some((other, mark, lock)))
+        drop(entries);
+        Ok(Some((other, mark, lock, Arc::new(top))))
     });
     let failed = |source: io::Error| match source.kind() {
         io::ErrorKind::WouldBlock => {
@@ -357,30 +365,22 @@ pub(crate) async fn remove_empty(inner: &Inner, volume: Uuid) -> Result<(), Erro
         }
         _ => Error::Removal { volume, source },
     };
-    let _locked = match read.await?.map_err(failed)? {
+    let (_locked, top) = match read.await?.map_err(failed)? {
         None => return Ok(()),
         // A record was lost, maybe with writes. Only an operator ends that.
-        Some((_, true, _)) => {
+        Some((_, true, ..)) => {
             let source = RecordError::MarkWithoutRecord;
             return Err(Error::Record { volume, source });
         }
-        Some((true, false, _)) => return Err(Error::NoRecord { volume }),
-        Some((false, false, lock)) => lock,
+        Some((true, false, ..)) => return Err(Error::NoRecord { volume }),
+        Some((false, false, lock, top)) => (lock, top),
     };
-    let unlink = |file: PathBuf| {
-        move || match std::fs::remove_file(file) {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
-            _ => Ok(()),
-        }
-    };
-    let (pending, lock) = (path.join(PENDING_FILE), path.join(LOCK_FILE));
-    let synced = path.clone();
     let removed = async {
-        removal(inner, unlink(pending)).await?;
+        let at = Arc::clone(&top);
+        removal(inner, move || remove_file(&at, PENDING_FILE)).await?;
         // The pending record must be gone on disk before the lock file goes.
-        let top = blocking(move || File::open(synced)).await??;
-        sync_tree(inner, &Arc::new(top)).await?;
-        removal(inner, unlink(lock)).await?;
+        sync_tree(inner, &top).await?;
+        removal(inner, move || remove_file(&top, LOCK_FILE)).await?;
         removal(inner, move || std::fs::remove_dir(path)).await
     };
     ended(volume, removed.await)
@@ -497,6 +497,28 @@ async fn remove_volume_tree(inner: &Inner, volume: Uuid) -> Result<(), Halt> {
 fn not_looked(error: &io::Error) -> Halt {
     let detail = error.to_string();
     Halt::Kept(KeptReason::NotLooked { detail })
+}
+
+/// The directory of the volume `name`, opened, when no filesystem is mounted
+/// on it. `None` when it is not there.
+fn open_unmounted(volumes: &Path, name: &str) -> io::Result<Option<File>> {
+    // The path to the volumes may hold a link. No name below it is followed.
+    let flags = DIRECTORY.difference(OFlag::O_NOFOLLOW);
+    let volumes = match open(volumes, flags, Mode::empty()) {
+        Ok(volumes) => File::from(volumes),
+        Err(Errno::ENOENT) => return Ok(None),
+        Err(errno) => return Err(errno.into()),
+    };
+    let at = match openat(&volumes, name, DIRECTORY, Mode::empty()) {
+        Ok(at) => File::from(at),
+        Err(Errno::ENOENT) => return Ok(None),
+        Err(errno) => return Err(errno.into()),
+    };
+    if mount_of(&volumes)? != mount_of(&at)? {
+        return Err(io::Error::other(format!("{name} is a mount point")));
+    }
+    let top = open_dir_same_mount(&volumes, name.as_ref()).map_err(io::Error::other)?;
+    Ok(Some(top))
 }
 
 /// The mount that the open directory is on.

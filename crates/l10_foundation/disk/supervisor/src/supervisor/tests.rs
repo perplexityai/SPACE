@@ -2036,7 +2036,7 @@ async fn a_busy_record_at_the_move_to_serving_does_not_end_a_good_start() {
     assert_eq!(phase_of(&rig, spec.id), Some(Phase::Serving));
     let calls = rig.calls();
     assert!(
-        !calls.iter().any(|call| call.starts_with("kill")),
+        !calls.iter().any(|call| call.starts_with("stop kill=true ")),
         "{calls:?}"
     );
 }
@@ -2053,7 +2053,7 @@ async fn a_record_busy_past_the_start_limit_is_told_and_the_same_serve_goes_on()
     assert_eq!(phase_of(&rig, spec.id), Some(Phase::Starting));
     let calls = rig.calls();
     assert!(
-        !calls.iter().any(|call| call.starts_with("kill")),
+        !calls.iter().any(|call| call.starts_with("stop kill=true ")),
         "{calls:?}"
     );
     assert_eq!(supervisor.serve(spec.clone()).await.unwrap(), device(7));
@@ -2078,7 +2078,7 @@ async fn a_serve_again_that_stays_busy_at_the_move_to_serving_goes_on_with_a_ser
     assert!(matches!(running, HostState::Running), "{running:?}");
     let calls = rig.calls();
     assert!(
-        !calls.iter().any(|call| call.starts_with("kill")),
+        !calls.iter().any(|call| call.starts_with("stop kill=true ")),
         "{calls:?}"
     );
     let again = supervisor.serve_again(spec.clone()).await;

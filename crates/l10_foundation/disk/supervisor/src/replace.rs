@@ -3,7 +3,9 @@
 
 use std::time::Duration;
 
-use pplx_space_disk_record::{FailReason, Phase, Record, RecordDir, RecordError, Replace};
+use pplx_space_disk_record::{
+    FailReason, Phase, Record, RecordDir, RecordError, Replace, WriteFile,
+};
 use tokio::time::Instant;
 use uuid::Uuid;
 
@@ -64,7 +66,7 @@ impl Supervisor {
     /// all the same, and the next [`Supervisor::start`] puts it there,
     /// unless a seal came first.
     pub async fn rest(&self, volume: Uuid, limit: Duration) -> Result<Rested, Error> {
-        Self::own(self.clone().rest_now(volume, limit)).await
+        Self::own(self.clone().rest_now(volume, limit, None)).await
     }
 
     /// Starts a stopped volume on the same write file, when its last flush
@@ -129,16 +131,17 @@ impl Supervisor {
             dir.set_file_system_made(&record.identity())?;
             dir.start_again_as(&record.identity(), owner_tag, at_ms)
         };
+        // The record can have the new tag before the entry does.
+        inner.may_be_again(volume, serve, owner_tag);
         let changed = inner.change(&writing, volume, false, again).await;
         drop(writing);
+        inner.at(Step::ServeRetagged).await;
         let record = inner.read(volume).await;
         // Also after a failed change: a record can have the new tag then.
-        match &record {
-            Ok(Some(now)) if now.owner_tag == owner_tag => {
-                inner.note_again(volume, serve, (now.device_id, owner_tag));
-            }
-            Err(_) => inner.may_be_again(volume, serve, owner_tag),
-            _ => {}
+        if let Ok(Some(now)) = &record
+            && now.owner_tag == owner_tag
+        {
+            inner.note_again(volume, serve, (now.device_id, owner_tag));
         }
         changed?;
         let record = record?.ok_or(Error::NoRecord { volume })?;
@@ -146,7 +149,13 @@ impl Supervisor {
         inner.bring_up(held, volume, record).await
     }
 
-    async fn rest_now(self, volume: Uuid, limit: Duration) -> Result<Rested, Error> {
+    /// `replay` is the write file of an intent that a start found.
+    async fn rest_now(
+        self,
+        volume: Uuid,
+        limit: Duration,
+        replay: Option<WriteFile>,
+    ) -> Result<Rested, Error> {
         let inner = &self.inner;
         inner.usable()?;
         let deadline = after(limit);
@@ -182,6 +191,11 @@ impl Supervisor {
             }
             (record, None) => record,
         };
+        // A seal can have called the intent off since the start found it.
+        // Looked for under the lock that holds until the program answers.
+        if replay.is_some_and(|write| !record.rest_asked || record.write != write) {
+            return Ok(Rested::NotInTime);
+        }
         // One step that writes, from the request on: a close waits for the
         // mark of a program that came to rest.
         let writing = inner.writing().await?;
@@ -217,6 +231,9 @@ impl Supervisor {
             }
             Some(Ok(RestAnswer::Resting { write })) => write,
         };
+        // The program takes no later write, whatever comes of the looks
+        // below, so its endpoint goes now.
+        inner.note(volume, serve, VolumeState::Stopping);
         inner.at(Step::RestAsked).await;
         // The mark lets a later serve remove the write file, so it needs
         // the program's word that no flush had failed.
@@ -240,9 +257,6 @@ impl Supervisor {
         }
         // The record refuses a write file that is not its own.
         let mark = move |dir: &RecordDir| dir.rest(&record.identity(), write);
-        // The program rests, so the endpoint goes before the record moves: a
-        // write that fails can have left the mark in place.
-        inner.note(volume, serve, VolumeState::Stopping);
         inner.change(&writing, volume, false, mark).await?;
         inner.at(Step::RestRecorded).await;
         Ok(Rested::AtRest)
@@ -264,7 +278,10 @@ impl Supervisor {
                 continue;
             }
             let limit = self.inner.config.control_limit;
-            let rested = self.clone().rest_now(volume, limit).await;
+            let rested = self
+                .clone()
+                .rest_now(volume, limit, Some(record.write))
+                .await;
             if !matches!(rested, Ok(Rested::AtRest | Rested::HoldsWrites)) {
                 tracing::warn!(%volume, ?rested, "a rest that was asked for did not end");
             }

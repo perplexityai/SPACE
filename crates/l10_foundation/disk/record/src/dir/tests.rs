@@ -1826,6 +1826,18 @@ fn an_attach_whose_list_turns_two_layers_round_is_refused() {
 }
 
 #[test]
+fn a_link_to_nothing_at_the_name_of_a_deleted_record_does_not_read_as_no_record() {
+    let (temp, dir) = open();
+    let entry = temp.path().join(RECORD_DELETED_FILE);
+    std::os::unix::fs::symlink("nowhere", &entry).unwrap();
+    let refused = dir.read(BOOT);
+    assert_refused!(refused, RecordError::NotAFile(RECORD_DELETED_FILE));
+    let refused = dir.create(&record(1));
+    assert_refused!(refused, RecordError::NotAFile(RECORD_DELETED_FILE));
+    entry.symlink_metadata().unwrap();
+}
+
+#[test]
 fn a_marked_directory_takes_no_seal_no_rest_and_no_good_last_flush() {
     let start = record(1);
     let (temp, dir) = with(&start);
@@ -1903,6 +1915,23 @@ fn a_remove_takes_the_mark_only_of_a_record_that_says_failed() {
     assert_eq!(SYNCED.take().len(), 3);
     assert!(!mark.exists());
     assert!(dir.read_of_any_boot().unwrap().is_none());
+}
+
+#[test]
+fn a_repeated_remove_of_a_failed_record_syncs_before_the_record_goes() {
+    let start = record(1);
+    let (temp, dir) = with(&start);
+    let identity = start.identity();
+    dir.set_phase(&identity, Phase::Failed(FailReason::FlushFailed))
+        .unwrap();
+    std::fs::write(temp.path().join(FLUSH_FAILED_FILE), b"").unwrap();
+    let kept = file(&temp);
+    // The mark goes, and the sync after it fails.
+    FAIL_DIRECTORY_SYNC_AT.set(2);
+    assert_refused!(dir.remove(&identity), RecordError::Io(_));
+    FAIL_NEXT_DIRECTORY_SYNC.set(true);
+    assert_refused!(dir.remove(&identity), RecordError::Io(_));
+    assert_eq!(file(&temp), kept);
 }
 
 #[test]
