@@ -381,7 +381,13 @@ impl LSMTReadOnlyFile {
 #[async_trait]
 impl VirtualFile for LSMTReadOnlyFile {
     async fn read_at(&self, offset: u64, len: usize) -> Result<Bytes> {
-        if len == 0 || offset >= self.virtual_size {
+        if len == 0 {
+            return Ok(Bytes::new());
+        }
+        // The length asked for, as `read_at_into` checks it: the cut below can leave
+        // whole sectors of a length that has a part of one.
+        check_alignment(offset, len)?;
+        if offset >= self.virtual_size {
             return Ok(Bytes::new());
         }
         let read_len = std::cmp::min(len as u64, self.virtual_size - offset) as usize;

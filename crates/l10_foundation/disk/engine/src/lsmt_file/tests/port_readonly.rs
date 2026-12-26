@@ -377,6 +377,27 @@ async fn a_read_of_a_part_of_a_sector_is_refused() {
 }
 
 #[tokio::test]
+async fn a_read_only_layer_checks_the_length_asked_for_before_the_cut_to_the_size() {
+    let dir = TempDir::new().unwrap();
+    let file = write_layer_of(&dir, "one", SECTOR, &[(0, &[7; 512])]);
+    let ro = open_file_ro(file).await.unwrap();
+    for (offset, len) in [(0, 513), (513, 512)] {
+        let text = format!("IO must be aligned to 512 bytes (offset: {offset}, len: {len})");
+        assert_message(&refused(ro.read_at(offset, len).await), &text);
+        let mut dst = vec![0; len];
+        assert_message(&refused(ro.read_at_into(offset, &mut dst).await), &text);
+    }
+    assert_eq!(ro.read_at(0, 1024).await.unwrap(), &[7; 512][..]);
+    let mut dst = [0; 1024];
+    assert_eq!(ro.read_at_into(0, &mut dst).await.unwrap(), 512);
+    assert_eq!(dst[..512], [7; 512]);
+    for offset in [0, 1] {
+        assert!(ro.read_at(offset, 0).await.unwrap().is_empty());
+        assert_eq!(ro.read_at_into(offset, &mut []).await.unwrap(), 0);
+    }
+}
+
+#[tokio::test]
 async fn a_layer_that_is_not_sealed_is_not_opened_read_only() {
     let upper = Upper::created(RwLayout::LogStructured, MIB).await;
     let data: Arc<dyn VirtualFile> = upper.data.clone();
