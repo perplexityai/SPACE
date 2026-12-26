@@ -9,8 +9,8 @@ use super::port_readwrite_open::{
 use crate::lsmt_file::backend::local::LocalFile;
 use crate::lsmt_file::error::{Result, bail};
 use crate::lsmt_file::io::virtual_file::VirtualFile;
+use crate::lsmt_file::open_file_rw;
 use crate::lsmt_file::{LSMTFile, LSMTFileType, LayerInfo, RwLayout, create_file_rw};
-use crate::lsmt_file::{open_file_rw, write_sparse_upper};
 use crate::lsmt_index::format::{DiskSegmentMapping, NO_PHYSICAL_OFFSET};
 use crate::lsmt_index::index::{LogIndex, ReadOnlyIndex, Segment, SegmentMapping};
 use async_trait::async_trait;
@@ -228,17 +228,19 @@ async fn a_sparse_write_puts_its_bytes_at_their_offset_after_the_header() {
 }
 
 #[tokio::test]
-async fn write_sparse_upper_writes_after_the_header_of_a_sparse_upper() {
+async fn an_open_of_a_sparse_upper_without_an_index_file_finds_bytes_by_its_extents() {
     let upper = Upper::new();
     let mut info = LayerInfo::new(upper.data.clone(), None, MIB);
     info.rw_layout = RwLayout::Sparse;
     drop(create_file_rw(info).await.unwrap());
 
     let data = pattern(4096, 6);
-    assert_eq!(
-        write_sparse_upper(&upper.data, 8192, &data).await.unwrap(),
-        4096
-    );
+    fs::OpenOptions::new()
+        .write(true)
+        .open(upper.data_path())
+        .unwrap()
+        .write_all_at(&data, BLOCK + 8192)
+        .unwrap();
     assert_eq!(data_at(&upper, BLOCK + 8192, 4096), data);
     assert_eq!(data_len(&upper), BLOCK + MIB);
 

@@ -11,7 +11,7 @@ mod sys;
 mod types;
 
 pub use helper::{create_mappings_from_sparse, validate_rw_header_pair_paths};
-pub use readwrite::{LSMTFile, write_sparse_upper};
+pub use readwrite::LSMTFile;
 pub use stack::{create_file_rw, open_file_rw};
 pub use types::{DataStat, LSMTFileType, LayerInfo, MAX_STACK_LAYERS, RwLayout};
 

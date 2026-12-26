@@ -1,14 +1,12 @@
 //! Tests of the refusals and limits that the ported source does not have: what an open
-//! takes from the files, what a create takes, and what a write of the index or
-//! of a sparse upper may leave behind. `Rigged` is a file in memory whose writes a test can
+//! takes from the files, what a create takes, and what a write of the index may
+//! leave behind. `Rigged` is a file in memory whose writes a test can
 //! make fail.
 
 use super::port_readwrite_open::{BLOCK, MIB, RECORD, Upper, assert_message, refused};
 use crate::lsmt_file::error::{Result, bail};
 use crate::lsmt_file::io::virtual_file::VirtualFile;
-use crate::lsmt_file::{
-    LSMTFile, LayerInfo, RwLayout, create_file_rw, open_file_rw, write_sparse_upper,
-};
+use crate::lsmt_file::{LSMTFile, LayerInfo, RwLayout, create_file_rw, open_file_rw};
 use crate::lsmt_index::format::{DiskSegmentMapping, HeaderTrailer};
 use crate::lsmt_index::index::SegmentMapping;
 use async_trait::async_trait;
@@ -354,42 +352,6 @@ async fn a_refused_open_keeps_a_torn_index_tail() {
 }
 
 #[tokio::test]
-async fn write_sparse_upper_refuses_an_offset_that_wraps_to_the_header() {
-    let upper = Upper::created(SPARSE, MIB).await;
-    let header = fs::read(upper.data_path()).unwrap();
-    // In a task: with overflow checks the sum panics, and the test shows that as a fail.
-    let data = upper.data.clone();
-    let wrap = u64::MAX - 4095;
-    let written =
-        tokio::spawn(async move { write_sparse_upper(&data, wrap, &[6; 4096]).await.is_err() })
-            .await;
-    assert!(
-        fs::read(upper.data_path()).unwrap() == header,
-        "the write went over the header"
-    );
-    assert!(
-        written.is_ok_and(|refused| refused),
-        "no error was returned"
-    );
-}
-
-#[tokio::test]
-async fn write_sparse_upper_refuses_a_write_past_the_virtual_size() {
-    let upper = Upper::created(SPARSE, MIB).await;
-    let written = write_sparse_upper(&upper.data, MIB, &block(6)).await;
-    let len = fs::metadata(upper.data_path()).unwrap().len();
-    assert_eq!(len, BLOCK + MIB, "the data file grew past the disk");
-    assert!(written.is_err(), "no error was returned");
-}
-
-#[tokio::test]
-async fn write_sparse_upper_refuses_a_part_of_a_sector() {
-    let upper = Upper::created(SPARSE, MIB).await;
-    refused(write_sparse_upper(&upper.data, 1, &block(6)).await);
-    refused(write_sparse_upper(&upper.data, 0, &[6; 100]).await);
-}
-
-#[tokio::test]
 async fn the_largest_chunk_size_does_not_panic() {
     let data = Rigged::new();
     let index = Rigged::new();
@@ -449,11 +411,12 @@ mod under {
     use super::super::port_readwrite_open::{BLOCK, MIB, Upper, assert_message, refused};
     use crate::lsmt_file::error::Result;
     use crate::lsmt_file::io::virtual_file::VirtualFile;
-    use crate::lsmt_file::{LSMTFile, LayerInfo, RwLayout, create_file_rw, write_sparse_upper};
+    use crate::lsmt_file::{LSMTFile, LayerInfo, RwLayout, create_file_rw};
     use crate::lsmt_index::index::{ReadOnlyIndex, SegmentMapping};
     use async_trait::async_trait;
     use bytes::Bytes;
     use std::fs;
+    use std::os::unix::fs::FileExt;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
@@ -669,8 +632,11 @@ mod under {
     #[tokio::test]
     async fn a_sparse_upper_without_an_index_file_takes_neither_half_of_a_lower_layer() {
         let upper = sparse_without_index().await;
-        write_sparse_upper(&upper.data, BLOCK, &[0xEE; SECTOR])
-            .await
+        fs::OpenOptions::new()
+            .write(true)
+            .open(upper.data_path())
+            .unwrap()
+            .write_all_at(&[0xEE; SECTOR], BLOCK + BLOCK)
             .unwrap();
         let before = fs::read(upper.data_path()).unwrap();
         let (index, lower_file, _) = lower();

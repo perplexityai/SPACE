@@ -348,31 +348,26 @@ pub(super) fn ensure_whole_sectors(virtual_size: u64) -> Result<()> {
     Ok(())
 }
 
-/// Not a function of the ported source, where this is the header branch of [`verify_ht`]:
-/// it is apart because `write_sparse_upper` holds its file by reference, not in an `Arc`.
-pub(super) async fn verify_header(file: &dyn VirtualFile) -> Result<HeaderTrailer> {
-    let mut bytes = vec![0u8; HEADER_SIZE as usize];
-    let read = file.read_at_into(0, &mut bytes).await?;
-    ensure!(
-        read >= size_of::<HeaderTrailer>(),
-        "failed to read file header."
-    );
-    let (head, _) = bytes.split_at(size_of::<HeaderTrailer>());
-    let ht = HeaderTrailer::read_from_bytes(head).map_err(|_| FileError::msg("Invalid header"))?;
-    ensure!(
-        ht.verify_magic() && ht.is_header(),
-        "header magic/type don't match"
-    );
-    Ok(ht)
-}
-
 pub(super) async fn verify_ht(
     file: &Arc<dyn VirtualFile>,
     is_trailer: bool,
     file_size: u64,
 ) -> Result<HeaderTrailer> {
     if !is_trailer {
-        verify_header(file.as_ref()).await
+        let mut bytes = vec![0u8; HEADER_SIZE as usize];
+        let read = file.read_at_into(0, &mut bytes).await?;
+        ensure!(
+            read >= size_of::<HeaderTrailer>(),
+            "failed to read file header."
+        );
+        let (head, _) = bytes.split_at(size_of::<HeaderTrailer>());
+        let ht =
+            HeaderTrailer::read_from_bytes(head).map_err(|_| FileError::msg("Invalid header"))?;
+        ensure!(
+            ht.verify_magic() && ht.is_header(),
+            "header magic/type don't match"
+        );
+        Ok(ht)
     } else {
         ensure!(file_size >= HEADER_SIZE, "File too small for trailer");
         let trailer_offset = file_size - HEADER_SIZE;
