@@ -50,3 +50,66 @@ fn duplicate_pull_priority_bands_return_a_configuration_error() {
         "unexpected panic: {stderr}"
     );
 }
+
+/// A start that ends at the configuration error above unless the volume
+/// settings are refused first.
+fn volume_start(environment: &[(&str, &str)]) -> Command {
+    let directory = std::env::temp_dir().join(format!(
+        "space-volmgr-volume-settings-{}-{}",
+        std::process::id(),
+        environment.len()
+    ));
+    let mut command = Command::new(space_volmgr_svc_path());
+    if cfg!(target_os = "macos") {
+        command.env("SSL_CERT_FILE", "/etc/ssl/cert.pem");
+    }
+    for name in [
+        "SPACE_VOLUME_BUCKET",
+        "SPACE_VOLUME_KEY_PREFIX",
+        "SPACE_VOLUME_REGION",
+        "SPACE_CREDMGR_VOLUME_ROLE_ARN",
+        "SPACE_SNAPSHOT_BUCKET",
+    ] {
+        command.env_remove(name);
+    }
+    command
+        .envs(environment.iter().copied())
+        .arg("--socket")
+        .arg(directory.join("volmgr.sock"))
+        .arg("--db")
+        .arg(directory.join("volmgr.db"))
+        .arg("--staging-dir")
+        .arg(directory.join("staging"))
+        .args(["--pull-priority-band", "100:4:8"])
+        .args(["--pull-priority-band", "100:2:4"]);
+    command
+}
+
+#[test]
+fn a_volume_bucket_that_is_the_snapshots_bucket_stops_the_start() {
+    let output = volume_start(&[
+        ("SPACE_VOLUME_BUCKET", "shared"),
+        ("SPACE_SNAPSHOT_BUCKET", "shared"),
+    ])
+    .output()
+    .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(
+        stderr.contains("SPACE_VOLUME_BUCKET and SPACE_SNAPSHOT_BUCKET both name shared"),
+        "unexpected stderr: {stderr}"
+    );
+}
+
+#[test]
+fn volumes_without_a_snapshots_bucket_stop_the_start() {
+    let output = volume_start(&[("SPACE_VOLUME_BUCKET", "volumes")])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(
+        stderr.contains("SPACE_SNAPSHOT_BUCKET must be set"),
+        "unexpected stderr: {stderr}"
+    );
+}

@@ -17,6 +17,11 @@
 //!
 //! It is its own crate so that crates that know nothing about SPACE can parse
 //! their settings without depending on a SPACE model crate.
+//!
+//! [`volume`] reads the volume storage settings, which more than one service
+//! must read in the same way.
+
+pub mod volume;
 
 /// Interpret an env var's raw value as an on/off flag, falling back to
 /// `default` when the value is absent or not in the shared vocabulary.

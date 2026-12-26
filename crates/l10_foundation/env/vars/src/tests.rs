@@ -1,4 +1,102 @@
-use super::{env_destructive_gate, env_flag, valid_positive_f64};
+use std::collections::HashMap;
+use std::ffi::OsString;
+use std::os::unix::ffi::OsStringExt;
+
+use super::volume::{
+    BUCKET, KEY_PREFIX, REGION, ROLE_ARN, VolumeSettings, VolumeSettingsError, volume_settings,
+};
+use super::{Environment, env_destructive_gate, env_flag, valid_positive_f64};
+
+struct Map(HashMap<&'static str, OsString>);
+
+impl Environment for Map {
+    fn var_os(&self, name: &str) -> Option<OsString> {
+        self.0.get(name).cloned()
+    }
+}
+
+fn map(pairs: &[(&'static str, &str)]) -> Map {
+    Map(pairs
+        .iter()
+        .map(|&(name, value)| (name, value.into()))
+        .collect())
+}
+
+const SNAPSHOTS: &str = "SPACE_SNAPSHOT_BUCKET";
+
+#[test]
+fn volumes_are_off_when_none_of_their_settings_is_set() {
+    for pairs in [
+        &[][..],
+        &[(SNAPSHOTS, "snapshots")],
+        &[
+            (BUCKET, ""),
+            (KEY_PREFIX, "  "),
+            (REGION, ""),
+            (ROLE_ARN, ""),
+        ],
+    ] {
+        assert_eq!(volume_settings(&map(pairs)), Ok(None), "{pairs:?}");
+    }
+}
+
+#[test]
+fn any_volume_setting_needs_the_snapshots_bucket() {
+    for name in [BUCKET, KEY_PREFIX, REGION, ROLE_ARN] {
+        for snapshots in ["", "  "] {
+            let environment = map(&[(name, "x"), (SNAPSHOTS, snapshots)]);
+            assert_eq!(
+                volume_settings(&environment),
+                Err(VolumeSettingsError::NoSnapshotBucket),
+                "{name}"
+            );
+        }
+        assert_eq!(
+            volume_settings(&map(&[(name, "x")])),
+            Err(VolumeSettingsError::NoSnapshotBucket),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn the_volume_bucket_is_not_the_snapshots_bucket() {
+    let environment = map(&[(BUCKET, " shared "), (SNAPSHOTS, "shared\n")]);
+    assert_eq!(
+        volume_settings(&environment),
+        Err(VolumeSettingsError::SharedBucket("shared".to_owned()))
+    );
+}
+
+#[test]
+fn volume_settings_are_read_trimmed() {
+    let environment = map(&[
+        (BUCKET, " volumes "),
+        (KEY_PREFIX, "prefix"),
+        (REGION, "region\n"),
+        (ROLE_ARN, " "),
+        (SNAPSHOTS, "snapshots"),
+    ]);
+    assert_eq!(
+        volume_settings(&environment),
+        Ok(Some(VolumeSettings {
+            bucket: Some("volumes".to_owned()),
+            key_prefix: Some("prefix".to_owned()),
+            region: Some("region".to_owned()),
+            role_arn: None,
+        }))
+    );
+}
+
+#[test]
+fn a_setting_that_is_not_unicode_is_refused_by_name() {
+    let mut environment = map(&[(SNAPSHOTS, "snapshots")]);
+    environment.0.insert(BUCKET, OsString::from_vec(vec![0xff]));
+    assert_eq!(
+        volume_settings(&environment),
+        Err(VolumeSettingsError::NotUnicode(BUCKET))
+    );
+}
 
 #[test]
 fn valid_positive_f64_accepts_only_finite_positive() {

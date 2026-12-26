@@ -36,6 +36,7 @@ tonic = { workspace = true }
 
 # internal
 pplx-space-credmgr-client = { workspace = true }
+pplx-space-env-vars = { workspace = true }
 pplx-space-host-layout = { workspace = true }
 pplx-space-service-host = { workspace = true }
 pplx-space-service-lifecycle = { workspace = true }
