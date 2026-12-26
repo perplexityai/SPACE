@@ -200,6 +200,9 @@ impl Supervisor {
             Some(Ok(RestAnswer::HoldsWrites)) => return Ok(Rested::HoldsWrites),
             Some(Ok(RestAnswer::Resting { write })) => write,
         };
+        // The program takes no later write, whatever comes of the looks
+        // below, so its endpoint goes now.
+        inner.note(volume, serve, VolumeState::Stopping);
         inner.at(Step::RestAsked).await;
         // The mark lets a later serve remove the write file, so it needs
         // the program's word that no flush had failed.
@@ -223,9 +226,6 @@ impl Supervisor {
         }
         // The record refuses a write file that is not its own.
         let mark = move |dir: &RecordDir| dir.rest(&record.identity(), write);
-        // The program rests, so the endpoint goes before the record moves: a
-        // write that fails can have left the mark in place.
-        inner.note(volume, serve, VolumeState::Stopping);
         inner.change(&writing, volume, false, mark).await?;
         inner.at(Step::RestRecorded).await;
         Ok(Rested::AtRest)

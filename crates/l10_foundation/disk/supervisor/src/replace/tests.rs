@@ -264,6 +264,28 @@ async fn a_rest_writes_no_mark_without_the_word_that_no_flush_failed() {
 }
 
 #[tokio::test]
+async fn a_program_that_came_to_rest_has_no_endpoint_also_without_its_word() {
+    let rig = Rig::new();
+    let (supervisor, _) = rig.start().await;
+    let spec = rig.spec(1);
+    supervisor.serve(spec.clone()).await.unwrap();
+    let Step::Says(mut health) = says(MgrPhase::Serving, 7, 100) else {
+        unreachable!()
+    };
+    health.flush_failed = None;
+    let write = spec.write.id;
+    let answers = [
+        Step::Rests(RestAnswer::Resting { write }),
+        Step::Says(health),
+    ];
+    *lock(&rig.control.script) = Some(VecDeque::from(answers));
+    let rested = supervisor.rest(spec.id, SECOND).await.unwrap();
+    assert_eq!(rested, Rested::NotKnown);
+    assert_eq!(supervisor.endpoint(spec.id), None);
+    assert!(!rig.record(spec.id).unwrap().at_rest);
+}
+
+#[tokio::test]
 async fn a_sync_that_failed_or_came_late_leaves_no_mark() {
     let rig = Rig::new();
     let (supervisor, _) = rig.start().await;

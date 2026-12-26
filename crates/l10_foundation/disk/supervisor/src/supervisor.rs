@@ -206,6 +206,7 @@ pub(crate) enum Step {
     SyncServeTaken,
     SyncAsked,
     SyncFailed,
+    SyncLooked,
     RestAsked,
     RestRecorded,
     ReplaceChecked,
@@ -1903,7 +1904,10 @@ impl Supervisor {
         let deadline = after(inner.config.close_limit);
         let turn = Arc::clone(&inner.close_turn).try_lock_owned().ok();
         let writes = turn.as_ref().map(|_| inner.record_failures(deadline));
-        inner.closing.store(true, SeqCst);
+        // Every state reads as none from here on, so a reader is told now.
+        if !inner.closing.swap(true, SeqCst) {
+            inner.changed();
+        }
         let writes = writes.unwrap_or_default();
         let close = tokio::spawn(inner.finish_close(deadline, turn, writes));
         // The task ends with no answer only when the runtime ends.

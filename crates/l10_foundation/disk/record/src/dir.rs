@@ -743,6 +743,11 @@ impl RecordDir {
             // goes, so a power cut leaves no mark with no record.
             sync_directory(&self.dir)?;
             self.unlink(FLUSH_FAILED_FILE)?;
+        }
+        // Only the record of a failed volume has had a mark. The mark is gone
+        // on disk before a record file goes, also when an earlier call removed
+        // it and its sync failed.
+        if record.is_some_and(|record| matches!(record.phase, Phase::Failed(_))) {
             sync_directory(&self.dir)?;
         }
         for name in [PENDING_FILE, RECORD_FILE, RECORD_DELETED_FILE] {

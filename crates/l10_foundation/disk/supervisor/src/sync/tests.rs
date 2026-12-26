@@ -1805,6 +1805,22 @@ async fn a_sync_never_answers_for_a_serve_that_took_the_place_of_its_own() {
     }
 }
 
+#[tokio::test]
+async fn a_sync_is_not_done_for_a_serve_that_was_replaced_after_its_word() {
+    let rig = Rig::new();
+    let (supervisor, spec) = served(&rig).await;
+    let told = Arc::new(Notify::new());
+    *lock(&supervisor.inner.stop_at) = Some((Step::SyncLooked, Arc::clone(&told)));
+    let (one, id) = (supervisor.clone(), spec.id);
+    let call = tokio::spawn(async move { one.sync_device(id, Duration::MAX).await });
+    told.notified().await;
+    *lock(&supervisor.inner.stop_at) = None;
+    supervisor.stop(id, StopMode::Forced).await.unwrap();
+    supervisor.serve_again(spec).await.unwrap();
+    supervisor.inner.go.notify_one();
+    assert_eq!(call.await.unwrap().unwrap(), Synced::NotKnown);
+}
+
 /// Such a folder marks the volume failed. A failed record goes only with a
 /// deleted volume, and the removal of its whole tree takes the folder too.
 #[tokio::test]

@@ -1631,6 +1631,34 @@ async fn a_tree_that_is_mounted_at_its_volume_directory_is_left() {
 }
 
 #[tokio::test]
+#[ignore = "needs a mount namespace: run under unshare -rm"]
+async fn a_forget_with_no_record_removes_nothing_from_a_mounted_directory() {
+    let rig = Rig::new();
+    let (supervisor, _) = rig.opened().await;
+    let volume = rig.spec(1).id;
+    let directory = rig.config.directory_of(volume);
+    std::fs::create_dir_all(&directory).unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    std::fs::write(elsewhere.path().join(PENDING_FILE), b"half").unwrap();
+    std::fs::write(elsewhere.path().join(LOCK_FILE), b"").unwrap();
+    let mount = |program: &str, args: &[&std::ffi::OsStr]| {
+        let done = std::process::Command::new(program).args(args).status();
+        assert!(done.unwrap().success(), "{program} failed");
+    };
+    let from = elsewhere.path().as_os_str();
+    mount("mount", &["--bind".as_ref(), from, directory.as_os_str()]);
+    let before = under(elsewhere.path().to_path_buf());
+    let forgotten = supervisor.forget(volume, ForgetMode::VolumeDeleted).await;
+    let after = under(elsewhere.path().to_path_buf());
+    mount("umount", &[directory.as_os_str()]);
+    assert_eq!(after, before);
+    assert!(
+        matches!(forgotten, Err(Error::Removal { .. })),
+        "{forgotten:?}"
+    );
+}
+
+#[tokio::test]
 async fn a_deleted_record_of_another_volume_takes_no_tree() {
     let rig = Rig::new();
     let (spec, other) = (stale(&rig, 1), stale(&rig, 2));
