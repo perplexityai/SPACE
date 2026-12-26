@@ -11041,6 +11041,30 @@ fn a_launched_slot_count_never_outlives_its_execution() {
     assert_eq!(read(), None);
 }
 
+/// A release with a higher limit, rolled back, leaves such a count behind.
+#[test]
+fn a_launched_slot_count_above_the_limit_reads_as_not_recorded() {
+    let conn = test_conn();
+    let id = "019d84bd-280d-7331-99c6-b63377f3a3a2";
+    insert_test_sandbox(
+        &conn,
+        TestSandboxInsert::new(id, "slots", SandboxState::Started),
+    );
+    conn.execute(
+        "UPDATE sandboxes SET launched_empty_disk_slots = ?2 WHERE id = ?1",
+        rusqlite::params![
+            id,
+            u32::from(pplx_space_execution_spec::EmptyDiskSlots::MAX) + 1
+        ],
+    )
+    .unwrap();
+
+    let row = get_sandbox(&conn, id).unwrap().unwrap();
+    assert_eq!(row.launched_empty_disk_slots, None);
+    assert_eq!(list_sandboxes(&conn).unwrap().len(), 1);
+    assert_eq!(launched_empty_disk_slots(&conn, id).unwrap(), None);
+}
+
 #[test]
 fn a_predecessor_handed_back_by_cleanup_does_not_keep_the_failed_launch_count() {
     use pplx_space_execution_spec::EmptyDiskSlots;

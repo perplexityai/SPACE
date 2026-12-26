@@ -202,23 +202,33 @@ fn user_column(row: &rusqlite::Row<'_>) -> rusqlite::Result<SandboxOwner> {
 fn launched_slots_of_row(
     row: &rusqlite::Row,
 ) -> rusqlite::Result<Option<pplx_space_execution_spec::EmptyDiskSlots>> {
-    let Some(count) = row.get::<_, Option<u32>>("launched_empty_disk_slots")? else {
+    let Some(count) = row.get::<_, Option<i64>>("launched_empty_disk_slots")? else {
         return Ok(None);
     };
     let written_for = row.get::<_, Option<String>>("launched_empty_disk_slots_execution")?;
     if written_for.is_some() && written_for != row.get::<_, Option<String>>("node_execution_id")? {
         return Ok(Some(Default::default()));
     }
-    pplx_space_execution_spec::EmptyDiskSlots::try_from(count)
-        .map(Some)
-        .map_err(|error| {
-            column_error(
-                row,
-                "launched_empty_disk_slots",
-                Type::Integer,
-                Box::new(error),
-            )
-        })
+    Ok(recorded_slots(count, &row.get::<_, String>("id")?))
+}
+
+/// A stored count no launch of this release can have written reads as not
+/// recorded: it must not fail its row, or a list the row is in.
+pub(super) fn recorded_slots(
+    count: i64,
+    id: &str,
+) -> Option<pplx_space_execution_spec::EmptyDiskSlots> {
+    let slots = u32::try_from(count)
+        .ok()
+        .and_then(|count| pplx_space_execution_spec::EmptyDiskSlots::try_from(count).ok());
+    if slots.is_none() {
+        tracing::warn!(
+            sandbox_id = id,
+            count,
+            "recorded empty disk slot count is out of range; reading it as not recorded"
+        );
+    }
+    slots
 }
 
 pub(super) fn row_to_sandbox(row: &rusqlite::Row) -> rusqlite::Result<SandboxRow> {
