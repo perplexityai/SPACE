@@ -1607,7 +1607,7 @@ fn an_attach_with_a_lower_counter_or_list_version_is_refused() {
 #[test]
 fn an_attach_that_uses_an_old_write_file_or_layer_again_is_refused() {
     let (temp, dir, old) = rested(2);
-    let again: [fn(&mut Record); 7] = [
+    let again: [fn(&mut Record); 8] = [
         |new| new.write.id = id(1000),
         // A layer that left the list: its ID is used all the same.
         |new| new.write.id = id(1),
@@ -1616,6 +1616,11 @@ fn an_attach_that_uses_an_old_write_file_or_layer_again_is_refused() {
         |new| new.write.index = "write.data".into(),
         |new| new.write.data = "layer-1".into(),
         |new| new.write.index = "layer-2".into(),
+        // The old write file was never sealed, so no layer has its ID.
+        |new| {
+            new.layers.push(stored(1000));
+            listed(new);
+        },
     ];
     for (case, spoil) in again.into_iter().enumerate() {
         let mut new = attached(&old);
