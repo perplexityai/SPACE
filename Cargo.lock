@@ -6560,6 +6560,7 @@ dependencies = [
  "anyhow",
  "clap",
  "pplx-space-credmgr",
+ "pplx-space-env-vars",
  "pplx-space-host-layout",
  "pplx-space-service-host",
  "pplx-space-service-lifecycle",
@@ -6917,6 +6918,9 @@ dependencies = [
 [[package]]
 name = "pplx-space-env-vars"
 version = "0.8.3"
+dependencies = [
+ "thiserror 2.0.20",
+]
 
 [[package]]
 name = "pplx-space-events"
@@ -11600,6 +11604,7 @@ dependencies = [
  "anyhow",
  "clap",
  "pplx-space-credmgr-client",
+ "pplx-space-env-vars",
  "pplx-space-host-layout",
  "pplx-space-service-host",
  "pplx-space-service-lifecycle",
