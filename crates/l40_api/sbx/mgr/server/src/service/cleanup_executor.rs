@@ -173,6 +173,13 @@ impl Drop for AwaitingSubmitter {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PersistCleanupRequestOutcome {
+    Persisted,
+    DeferredToRecovery,
+    NotCurrent,
+}
+
 impl SandboxManagerService {
     /// The root one cleanup attempt runs under.
     ///
@@ -241,7 +248,7 @@ impl SandboxManagerService {
         &self,
         request: AsyncCleanupRequest,
         admission: Option<CleanupAdmission>,
-    ) -> Result<Option<JobId>, Status> {
+    ) -> Result<PersistCleanupRequestOutcome, Status> {
         let id = request.sandbox_id.to_string();
         tracing::debug!(sandbox_id = %id, context = request.context, "scheduling durable cleanup");
         let acquired;
@@ -250,7 +257,7 @@ impl SandboxManagerService {
             None => {
                 acquired = self.try_cleanup_fence(&id);
                 if matches!(acquired, CleanupLockTryResult::Busy) {
-                    return Ok(None);
+                    return Ok(PersistCleanupRequestOutcome::DeferredToRecovery);
                 }
                 None
             }
@@ -264,13 +271,13 @@ impl SandboxManagerService {
             && !crate::db::set_cleanup_intent(&tx, &id, request.keep_filesystem, request.completion)
                 .map_err(storage_status)?
         {
-            return Ok(None);
+            return Ok(PersistCleanupRequestOutcome::NotCurrent);
         }
         let generation = crate::db::read::sandbox_view(&tx, &id)
             .runtime_execution_generation()
             .map_err(storage_status)?;
         if expected_generation.is_some_and(|expected| expected != generation) {
-            return Ok(None);
+            return Ok(PersistCleanupRequestOutcome::NotCurrent);
         }
         let work = CleanupWork {
             version: 1,
@@ -285,12 +292,12 @@ impl SandboxManagerService {
             published_artifact: None,
         };
         if !cleanup_jobs::current(&tx, &work).map_err(storage_status)? {
-            return Ok(None);
+            return Ok(PersistCleanupRequestOutcome::NotCurrent);
         }
-        let job = cleanup_jobs::persist(&tx, work)
+        let _job = cleanup_jobs::persist(&tx, work)
             .map_err(|error| Status::internal(error.to_string()))?;
         tx.commit().map_err(storage_status)?;
-        Ok(Some(job))
+        Ok(PersistCleanupRequestOutcome::Persisted)
     }
 
     pub(super) async fn run_cleanup_to_completion_using_admission(

@@ -2084,7 +2084,7 @@ impl SandboxManagerService {
             }
         }
         crate::db::read::sandbox_view(&db, sandbox_id)
-            .cleanup_intent_current(completion)
+            .cleanup_intent_dispatchable(completion)
             .map_err(|error| error.to_string())
     }
 
@@ -3038,16 +3038,34 @@ impl SandboxManagerService {
                 .map_err(|_| {
                     Status::unavailable("cleanup ownership cannot be decoded; retain resources")
                 })?;
-            request.completion == CleanupCompletion::DeleteRow
-                && crate::db::read::sandbox_view(&db, sandbox_id)
-                    .current_status()
+            if !request.keep_filesystem || request.completion.deletes_row() {
+                let row = crate::db::read::sandbox_view(&db, sandbox_id)
+                    .status_and_failure_reason()
                     .map_err(|error| {
                         Status::unavailable(format!(
-                            "inspect sandbox after unpersisted delete: {error}"
+                            "inspect sandbox before unpersisted destructive cleanup: {error}"
                         ))
-                    })?
-                    .is_none()
+                    })?;
+                if let Some((_, reason)) = row {
+                    if pplx_space_sbx_mgr_client::suspend_evidence_requires_retention(
+                        reason.as_deref(),
+                    ) {
+                        return Err(Status::failed_precondition(format!(
+                            "sandbox {sandbox_id} carries retained filesystem evidence; refuse unpersisted destructive cleanup"
+                        )));
+                    }
+                    false
+                } else {
+                    request.completion == CleanupCompletion::DeleteRow
+                }
+            } else {
+                false
+            }
         };
+        if request.completion == CleanupCompletion::DeleteRow {
+            self.watchdog.remove_sandbox(sandbox_id).await;
+            self.snapshot_scheduler.remove_sandbox(sandbox_id).await;
+        }
         self.cancel_route_streams_for_generation(
             parsed_sandbox_id,
             admission.expected_execution_generation(parsed_sandbox_id)?,
@@ -3141,15 +3159,35 @@ impl SandboxManagerService {
         }
     }
 
+    pub(super) fn schedule_async_cleanup_with_outcome(
+        &self,
+        request: AsyncCleanupRequest,
+    ) -> super::cleanup_executor::PersistCleanupRequestOutcome {
+        self.schedule_async_cleanup_using_admission(request, None)
+    }
+
     fn schedule_async_cleanup_using_admission(
         &self,
         request: AsyncCleanupRequest,
         admission: Option<CleanupAdmission>,
-    ) {
-        if let Err(error) = self.persist_cleanup_request(request, admission) {
-            tracing::warn!(%error, "cleanup dispatch deferred to durable recovery");
+    ) -> super::cleanup_executor::PersistCleanupRequestOutcome {
+        match self.persist_cleanup_request(request, admission) {
+            Ok(outcome @ super::cleanup_executor::PersistCleanupRequestOutcome::NotCurrent) => {
+                outcome
+            }
+            Ok(
+                outcome @ (super::cleanup_executor::PersistCleanupRequestOutcome::Persisted
+                | super::cleanup_executor::PersistCleanupRequestOutcome::DeferredToRecovery),
+            ) => {
+                self.ensure_cleanup_executor();
+                outcome
+            }
+            Err(error) => {
+                tracing::warn!(%error, "cleanup dispatch deferred to durable recovery");
+                self.ensure_cleanup_executor();
+                super::cleanup_executor::PersistCleanupRequestOutcome::DeferredToRecovery
+            }
         }
-        self.ensure_cleanup_executor();
     }
 
     pub(super) fn schedule_activation_cleanup(

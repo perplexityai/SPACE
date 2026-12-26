@@ -257,12 +257,16 @@ pub fn rearm_prepared_clone_disposal(
 ) -> Result<bool> {
     let tx = immediate_transaction(conn)?;
     let changed = tx.execute(
-        "UPDATE sandboxes SET state = 'deleting', cleanup_state = 'required',
-            cleanup_completion = 'delete_pool_clone', cleanup_keep_filesystem = 0,
-            state_changed_at = ?1, updated_at = ?1
-         WHERE id = ?2 AND state = 'quarantined' AND EXISTS (
-            SELECT 1 FROM sandbox_cleanup_episodes WHERE sandbox_id = ?2
-             AND cleanup_id = ?3 AND completion = 'delete_pool_clone')",
+        concat!(
+            "UPDATE sandboxes SET state = 'deleting', cleanup_state = 'required',
+                cleanup_completion = 'delete_pool_clone', cleanup_keep_filesystem = 0,
+                state_changed_at = ?1, updated_at = ?1
+             WHERE id = ?2 AND state = 'quarantined' AND ",
+            without_retention_marker_sql!("failure_reason"),
+            " AND EXISTS (
+                SELECT 1 FROM sandbox_cleanup_episodes WHERE sandbox_id = ?2
+                 AND cleanup_id = ?3 AND completion = 'delete_pool_clone')"
+        ),
         params![now()?, id, cleanup_id.to_string()],
     )? == 1;
     if changed {
@@ -832,22 +836,43 @@ db_private_outside_tests! {
         sandbox_id: &str,
         cleanup_id: SandboxCleanupEpisodeId,
     ) -> Result<bool> {
-        conn.query_row(
-            "SELECT EXISTS(
-             SELECT 1
-               FROM sandbox_cleanup_episodes episode
-               JOIN sandboxes sandbox ON sandbox.id = episode.sandbox_id
-              WHERE episode.sandbox_id = ?1
-                AND episode.cleanup_id = ?2
-                AND episode.phase = 'requested'
-                AND sandbox.cleanup_state IS NOT NULL
-                AND sandbox.cleanup_completion = episode.completion
-                AND sandbox.cleanup_keep_filesystem = episode.keep_filesystem
-         )",
-            params![sandbox_id, cleanup_id.to_string()],
-            |row| row.get(0),
-        )
+        cleanup_episode_current_for_work(conn, sandbox_id, cleanup_id, true)
     }
+}
+
+pub(crate) fn cleanup_episode_current_for_work(
+    conn: &Connection,
+    sandbox_id: &str,
+    cleanup_id: SandboxCleanupEpisodeId,
+    keep_filesystem: bool,
+) -> Result<bool> {
+    conn.query_row(
+        concat!(
+            "SELECT EXISTS(
+                 SELECT 1
+                   FROM sandbox_cleanup_episodes episode
+                   JOIN sandboxes sandbox ON sandbox.id = episode.sandbox_id
+                  WHERE episode.sandbox_id = ?1
+                    AND episode.cleanup_id = ?2
+                    AND episode.phase = 'requested'
+                    AND sandbox.cleanup_state IS NOT NULL
+                    AND sandbox.cleanup_completion = episode.completion
+                    AND sandbox.cleanup_keep_filesystem = episode.keep_filesystem
+                    AND ((?3 = 1
+                          AND episode.keep_filesystem = 1
+                          AND episode.completion NOT IN ('delete_row', 'delete_pool_clone'))
+                         OR ",
+            without_retention_marker_sql!("sandbox.failure_reason"),
+            ")
+             )"
+        ),
+        params![
+            sandbox_id,
+            cleanup_id.to_string(),
+            i64::from(keep_filesystem)
+        ],
+        |row| row.get(0),
+    )
 }
 
 #[derive(Clone, Debug)]
@@ -1236,8 +1261,18 @@ pub fn complete_cleanup_episode_for_job(
             .or(runtime_execution_generation(&tx, sandbox_id)?);
         record_cleanup_execution_delete_receipt(&tx, sandbox_id, execution_generation)?;
         delete_sandbox_child_rows(&tx, sandbox_id)?;
-        tx.execute("DELETE FROM sandboxes WHERE id = ?1", params![sandbox_id])
+        let deleted = tx
+            .execute(
+                concat!(
+                    "DELETE FROM sandboxes WHERE id = ?1 AND ",
+                    without_retention_marker_sql!("failure_reason")
+                ),
+                params![sandbox_id],
+            )
             .map_err(auto_lifecycle_delete_receipts::map_pending_receipt_delete_error)?;
+        if deleted != 1 {
+            return Err(CompleteCleanupEpisodeError::Db(Error::no_rows()));
+        }
     } else {
         if !complete_state_cleanup(&tx, sandbox_id, cleanup_id, &episode, recovery.as_ref())? {
             tx.commit()?;
@@ -1517,6 +1552,10 @@ pub fn complete_row_intent_cleanup_for_job(
         });
     }
     if let Some(parsed_sandbox_id) = parsed_delete_sandbox_id {
+        if suspend_evidence_requires_retention(row.failure_reason.as_deref()) {
+            tx.commit()?;
+            return Ok(CompleteRowIntentCleanupDisposition::Superseded);
+        }
         if let Some(receipt) = pending_delete_receipt {
             // A caller-supplied expected receipt was matched by the hoisted
             // ownership check. Startup and operator recovery instead derive
@@ -1533,8 +1572,18 @@ pub fn complete_row_intent_cleanup_for_job(
             row.space_api_route_identity.execution_generation,
         )?;
         delete_sandbox_child_rows(&tx, sandbox_id)?;
-        tx.execute("DELETE FROM sandboxes WHERE id = ?1", params![sandbox_id])
+        let deleted = tx
+            .execute(
+                concat!(
+                    "DELETE FROM sandboxes WHERE id = ?1 AND ",
+                    without_retention_marker_sql!("failure_reason")
+                ),
+                params![sandbox_id],
+            )
             .map_err(auto_lifecycle_delete_receipts::map_pending_receipt_delete_error)?;
+        if deleted != 1 {
+            return Err(CompleteRowIntentCleanupError::Database(Error::no_rows()));
+        }
         cleanup_jobs::finish_in_transaction(&tx, job_id, &cleanup_jobs::CleanupOutcome::Applied)?;
         tx.commit()?;
         return Ok(CompleteRowIntentCleanupDisposition::Applied);
@@ -2182,28 +2231,116 @@ db_private_outside_tests! {
     }
 }
 
+db_private_outside_tests! {
+    /// Whether `completion` owns the row's cleanup intent and is allowed to
+    /// dispatch: destructive completions fail closed while a retention marker
+    /// or non-text `failure_reason` is present, while `cleanup_intent_current`
+    /// keeps ownership checks unchanged for conflicting state writers.
+    fn cleanup_intent_dispatchable(
+        conn: &Connection,
+        id: &str,
+        completion: CleanupCompletion,
+    ) -> Result<bool> {
+        cleanup_intent_dispatchable_for_work(conn, id, completion, true)
+    }
+}
+
+pub(crate) fn cleanup_intent_dispatchable_for_work(
+    conn: &Connection,
+    id: &str,
+    completion: CleanupCompletion,
+    keep_filesystem: bool,
+) -> Result<bool> {
+    let intent = conn
+        .query_row(
+            sql!(
+                "SELECT state, cleanup_completion, cleanup_state, cleanup_keep_filesystem, failure_reason
+                   FROM sandboxes WHERE id = ?1"
+            ),
+            [id],
+            |row| {
+                let retention_marker_absent = match row.get_ref(4)? {
+                    rusqlite::types::ValueRef::Null => true,
+                    rusqlite::types::ValueRef::Text(bytes) => std::str::from_utf8(bytes)
+                        .is_ok_and(|text| !suspend_evidence_requires_retention(Some(text))),
+                    _ => false,
+                };
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, Option<i64>>(3)?,
+                    retention_marker_absent,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((state, intent, cleanup, row_keep_filesystem, retention_marker_absent)) = intent
+    else {
+        return Ok(false);
+    };
+    if (completion.deletes_row()
+        || !keep_filesystem
+        || row_keep_filesystem.is_some_and(|keep| keep != 1))
+        && !retention_marker_absent
+    {
+        return Ok(false);
+    }
+    let Some(state) = SandboxStatus::from_columns(&state, cleanup.as_deref()) else {
+        return Ok(false);
+    };
+    let intent = intent
+        .map(|value| {
+            value.parse::<CleanupCompletion>().map_err(|error| {
+                rusqlite::Error::FromSqlConversionFailure(1, Type::Text, Box::new(error))
+            })
+        })
+        .transpose()?;
+    Ok(completion.owns_intent(state, intent))
+}
+
 /// Sandboxes with durable cleanup evidence that a live reconciliation pass may
 /// safely re-drive after acquiring the per-sandbox cleanup fence.
 #[cfg(any(test, feature = "test-support"))]
 pub fn list_requested_cleanup_recovery_candidate_ids(conn: &Connection) -> Result<Vec<SandboxId>> {
-    let mut statement = conn.prepare(
+    let mut statement = conn.prepare(concat!(
         "SELECT sandbox.id
            FROM sandboxes sandbox
            LEFT JOIN sandbox_cleanup_episodes episode
              ON episode.sandbox_id = sandbox.id
-          WHERE (episode.phase = 'requested' AND NOT (episode.completion = 'delete_pool_clone' AND sandbox.state = 'quarantined'))
+          WHERE (
+                  episode.phase = 'requested'
+                  AND NOT (episode.completion = 'delete_pool_clone' AND sandbox.state = 'quarantined')
+                  AND (
+                       (episode.keep_filesystem = 1
+                        AND episode.completion NOT IN ('delete_row', 'delete_pool_clone'))
+                       OR ",
+        without_retention_marker_sql!("sandbox.failure_reason"),
+        "         )
+                )
              OR (
                   episode.sandbox_id IS NULL
                   AND (
                        (
                          sandbox.cleanup_completion IS NOT NULL
                          AND sandbox.cleanup_keep_filesystem IS NOT NULL
+                         AND (
+                              (sandbox.cleanup_keep_filesystem = 1
+                               AND sandbox.cleanup_completion NOT IN ('delete_row', 'delete_pool_clone'))
+                              OR ",
+        without_retention_marker_sql!("sandbox.failure_reason"),
+        "                )
                        )
                        OR (
                          sandbox.cleanup_completion IS NULL
                          AND sandbox.cleanup_keep_filesystem IS NULL
                          AND (
-                              sandbox.unowned_state IN ('stopping', 'deleting')
+                              sandbox.unowned_state = 'stopping'
+                              OR (
+                                   sandbox.unowned_state = 'deleting'
+                                   AND ",
+        without_retention_marker_sql!("sandbox.failure_reason"),
+        "                     )
                               OR sandbox.cleanup_state = 'required'
                               OR (
                                    sandbox.cleanup_state = 'failed'
@@ -2222,8 +2359,8 @@ pub fn list_requested_cleanup_recovery_candidate_ids(conn: &Connection) -> Resul
                        )
                   )
              )
-          ORDER BY sandbox.created_at",
-    )?;
+          ORDER BY sandbox.created_at"
+    ))?;
     let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
     let mut sandbox_ids = Vec::new();
     for sandbox_id in rows {
@@ -2276,24 +2413,36 @@ db_private_outside_tests! {
                 next_cursor: None,
             });
         };
-        let mut statement = tx.prepare(
-            sql!("SELECT sandbox.id
+        let mut statement = tx.prepare(&sql!(concat!(
+            "SELECT sandbox.id
            FROM sandboxes sandbox
            LEFT JOIN sandbox_cleanup_episodes episode
              ON episode.sandbox_id = sandbox.id
-          WHERE sandbox.rowid >= ?1 AND sandbox.rowid <= ?2 AND NOT EXISTS (SELECT 1 FROM jobs WHERE jobs.kind = 'sandbox_cleanup' AND jobs.subject_id = sandbox.id AND jobs.status IN ('pending', 'running')) AND ((episode.phase = 'requested' AND NOT (episode.completion = 'delete_pool_clone' AND sandbox.state = 'quarantined'))
+          WHERE sandbox.rowid >= ?1 AND sandbox.rowid <= ?2 AND NOT EXISTS (SELECT 1 FROM jobs WHERE jobs.kind = 'sandbox_cleanup' AND jobs.subject_id = sandbox.id AND jobs.status IN ('pending', 'running')) AND ((episode.phase = 'requested' AND NOT (episode.completion = 'delete_pool_clone' AND sandbox.state = 'quarantined') AND ((episode.keep_filesystem = 1 AND episode.completion NOT IN ('delete_row', 'delete_pool_clone')) OR ",
+            without_retention_marker_sql!("sandbox.failure_reason"),
+            "))
              OR (
                   episode.sandbox_id IS NULL
                   AND (
                        (
                          sandbox.cleanup_completion IS NOT NULL
                          AND sandbox.cleanup_keep_filesystem IS NOT NULL
+                         AND (
+                              (sandbox.cleanup_keep_filesystem = 1 AND sandbox.cleanup_completion NOT IN ('delete_row', 'delete_pool_clone'))
+                              OR ",
+            without_retention_marker_sql!("sandbox.failure_reason"),
+            "            )
                        )
                        OR (
                          sandbox.cleanup_completion IS NULL
                          AND sandbox.cleanup_keep_filesystem IS NULL
                          AND (
-                              sandbox.unowned_state IN ('stopping', 'deleting')
+                              sandbox.unowned_state = 'stopping'
+                              OR (
+                                   sandbox.unowned_state = 'deleting'
+                                   AND ",
+            without_retention_marker_sql!("sandbox.failure_reason"),
+            "                 )
                               OR sandbox.cleanup_state = 'required'
                               OR (
                                    sandbox.cleanup_state = 'failed'
@@ -2312,8 +2461,8 @@ db_private_outside_tests! {
                        )
                   )
              )
-          ) ORDER BY sandbox.rowid"),
-        )?;
+          ) ORDER BY sandbox.rowid"
+        )))?;
         let ids = statement
             .query_map(params![first, last], |row| row.get::<_, String>(0))?
             .collect::<rusqlite::Result<_>>()?;

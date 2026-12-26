@@ -417,13 +417,16 @@ pub fn mark_teardown_suspend_backup_permanently_failed(
 ) -> Result<bool> {
     let reason = pplx_space_sbx_mgr_protocol::TEARDOWN_SUSPEND_BACKUP_PERMANENTLY_FAILED_REASON;
     let changed = conn.execute(
-        "UPDATE sandboxes
+        &format!(
+            "UPDATE sandboxes
          SET failure_reason = ?1,
              updated_at = ?2
          WHERE id = ?3
            AND unowned_state = 'suspending'
            AND current_local_artifact_id = ?4
-           AND (failure_reason IS NULL OR failure_reason != ?1)",
+           AND {WITHOUT_RETENTION_MARKER_SQL}
+           AND (failure_reason IS NULL OR failure_reason != ?1)"
+        ),
         params![reason, now()?, id, staged_artifact.to_string()],
     )?;
     Ok(changed == 1)

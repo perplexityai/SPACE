@@ -1,5 +1,6 @@
 //! Eviction claims over settled sandboxes.
 
+use super::WITHOUT_RETENTION_MARKER_SQL;
 use super::runtime_upgrades::UNRETIRED_UPGRADE_PHASES_SQL;
 use super::*;
 
@@ -86,6 +87,7 @@ fn claim_suspended(
              state_changed_at = CASE WHEN state != 'deleting' THEN ?1 ELSE state_changed_at END,
              updated_at = ?1
          WHERE id = ?2 AND state = 'suspended'
+           AND {WITHOUT_RETENTION_MARKER_SQL}
            AND current_local_artifact_id IS ?3
            AND (?4 IS NULL OR updated_at = ?4)
            AND NOT EXISTS (
@@ -196,6 +198,7 @@ pub fn claim_stale_upgrade_copy_for_eviction(
              state_changed_at = CASE WHEN state != 'deleting' THEN ?1 ELSE state_changed_at END,
              updated_at = ?1
          WHERE id = ?2 AND state = 'suspended'
+           AND {WITHOUT_RETENTION_MARKER_SQL}
            AND current_local_artifact_id = ?3
            AND space_api_route_generation IS ?4
            AND space_api_route_execution_generation IS ?5
@@ -279,7 +282,8 @@ pub fn claim_failed_restoring_sandbox_for_eviction(
     // clause already forbids a row that is not leaving `restoring`.
     let tx = immediate_transaction(conn)?;
     let changed = tx.execute(
-        "UPDATE sandboxes
+        &format!(
+            "UPDATE sandboxes
          SET state = 'deleting',
              restore_origin = NULL,
              restore_phase = NULL,
@@ -287,9 +291,11 @@ pub fn claim_failed_restoring_sandbox_for_eviction(
              state_changed_at = ?1,
              updated_at = ?1
          WHERE id = ?2 AND state = 'restoring'
+           AND {WITHOUT_RETENTION_MARKER_SQL}
            AND trim(failure_reason, char(9) || char(10) || char(13) || ' ') != ''
            AND current_local_artifact_id IS NULL
-           AND updated_at = ?3",
+           AND updated_at = ?3"
+        ),
         params![now()?, id, expected_updated_at],
     )?;
     if changed == 1 {
@@ -339,9 +345,12 @@ pub fn claim_quarantined_sandbox_for_eviction(
         return Ok(QuarantinedEvictionClaim::RetainedFilesystemOnlyCopy);
     }
     let changed = tx.execute(
-        "UPDATE sandboxes
+        &format!(
+            "UPDATE sandboxes
          SET state = 'deleting', state_changed_at = ?1, updated_at = ?1
-         WHERE id = ?2 AND state = 'quarantined' AND updated_at = ?3",
+         WHERE id = ?2 AND state = 'quarantined' AND updated_at = ?3
+           AND {WITHOUT_RETENTION_MARKER_SQL}"
+        ),
         params![now()?, id, expected_updated_at],
     )?;
     if changed == 1 {
@@ -365,9 +374,10 @@ pub fn claim_stopped_sandbox_for_eviction(
 ) -> Result<bool> {
     let tx = immediate_transaction(conn)?;
     let changed = tx.execute(
-        sql!(
+        &format!(
             "UPDATE sandboxes SET state = 'deleting', state_changed_at = ?1, updated_at = ?1
-              WHERE id = ?2 AND state = 'stopped' AND updated_at = ?3"
+              WHERE id = ?2 AND state = 'stopped' AND updated_at = ?3
+                AND {WITHOUT_RETENTION_MARKER_SQL}"
         ),
         params![now()?, id, expected_updated_at],
     )?;
@@ -412,14 +422,17 @@ pub fn claim_teardown_suspend_failed_sandbox_for_eviction(
 ) -> Result<bool> {
     let tx = immediate_transaction(conn)?;
     let changed = tx.execute(
-        "UPDATE sandboxes
+        &format!(
+            "UPDATE sandboxes
          SET state = 'deleting',
              state_changed_at = ?1,
              updated_at = ?1
          WHERE id = ?2 AND unowned_state = 'suspending'
+           AND {WITHOUT_RETENTION_MARKER_SQL}
            AND failure_reason = ?3
            AND current_local_artifact_id = ?4
-           AND state_changed_at = ?5",
+           AND state_changed_at = ?5"
+        ),
         params![
             now()?,
             id,
@@ -470,18 +483,21 @@ pub fn claim_retired_teardown_execution_for_release(
         return Ok(false);
     }
     let changed = tx.execute(
-        "UPDATE sandboxes
+        &format!(
+            "UPDATE sandboxes
          SET state = 'deleting',
              state_changed_at = ?1,
              updated_at = ?1
          WHERE id = ?2 AND unowned_state = 'suspending'
+           AND {WITHOUT_RETENTION_MARKER_SQL}
            AND current_local_artifact_id = ?3
            AND NOT EXISTS (
                SELECT 1 FROM local_artifacts a
                 WHERE a.sandbox_id = ?2
                   AND a.local_artifact_id <> ?3
                   AND a.backup_completed_at IS NULL
-           )",
+           )"
+        ),
         params![now()?, id, staged_artifact.to_string()],
     )?;
     if changed == 1 {

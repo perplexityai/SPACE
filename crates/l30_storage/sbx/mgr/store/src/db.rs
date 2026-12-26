@@ -73,6 +73,36 @@ use pplx_space_sandbox_model::{RouteGeneration, SpaceApiRouteIdentity};
 
 const DB_PATH: &str = pplx_space_host_layout::paths::SANDBOX_MANAGER_DB;
 
+const _: () = assert!(RESTORE_UPGRADE_RETAINED_BACKUP.len() == 31);
+
+/// Fail-closed SQLite predicate matching rows whose `failure_reason` does NOT
+/// carry a retention marker (neither the two legacy suspend sentinels nor the
+/// `restore_upgrade_retained_backup` sentinel/prefix). Non-text storage classes
+/// fail closed.
+macro_rules! without_retention_marker_sql {
+    ($col:literal) => {
+        concat!(
+            "(",
+            $col,
+            " IS NULL OR (typeof(",
+            $col,
+            ") = 'text' AND ",
+            $col,
+            " NOT IN ('suspend_publish_failed_no_artifact_runtime_gone', \
+'suspend_capture_unresolved', 'restore_upgrade_retained_backup') \
+AND substr(",
+            $col,
+            ", 1, 32) NOT IN ('restore_upgrade_retained_backup:', \
+'restore_upgrade_retained_backup;', 'restore_upgrade_retained_backup ')))"
+        )
+    };
+}
+
+pub(crate) const WITHOUT_RETENTION_MARKER_SQL: &str =
+    without_retention_marker_sql!("failure_reason");
+pub(crate) const WITHOUT_S_RETENTION_MARKER_SQL: &str =
+    without_retention_marker_sql!("s.failure_reason");
+
 mod quarantine_scan;
 mod sandbox_row;
 mod teardown_jobs;

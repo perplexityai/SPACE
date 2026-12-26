@@ -1360,6 +1360,7 @@ pub fn publish_orphan_quarantine_recovered_artifact(
             AND state = 'restoring'
             AND current_local_artifact_id IS NULL
             AND space_api_route_execution_generation = :generation
+            AND {WITHOUT_RETENTION_MARKER_SQL}
             AND EXISTS (
                 SELECT 1 FROM sandbox_quarantine_state qs
                  WHERE {}
@@ -1520,6 +1521,7 @@ pub fn adopt_quarantine_cleanup_episode(
             AND current_local_artifact_origin = 'suspend'
             AND (space_api_route_execution_generation IS NULL
                  OR space_api_route_execution_generation = :generation)
+            AND {WITHOUT_RETENTION_MARKER_SQL}
             AND EXISTS (
                 SELECT 1 FROM sandbox_quarantine_state qs
                  WHERE {}

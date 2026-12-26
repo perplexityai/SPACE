@@ -10868,6 +10868,7 @@ mod local_network_policy_clear;
 mod network_policy_live_gateway;
 mod pinned_artifact_capture;
 mod pool_donors;
+mod seeded_retention_guard_proof;
 mod state_write_table;
 mod stopped_artifact_pin;
 mod test_fixture_reads;
