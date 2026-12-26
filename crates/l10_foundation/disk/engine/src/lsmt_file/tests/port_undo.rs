@@ -1683,3 +1683,54 @@ async fn a_file_that_preallocated_the_largest_chunk_is_undone() {
     assert_eq!(w.upper.data.size().await.unwrap(), 1 << 30);
     opens_and_writes(&w.upper, w.image, "after the largest chunk").await;
 }
+
+/// Appends that fail keep their places while the file is open. `failures` writes of everything
+/// past the two written blocks fail with nothing on the disk.
+async fn fail_appends(file: &LSMTFile, data: &Gate, failures: u64) {
+    let block = pattern(MIB as usize - 16384, 3);
+    for _ in 0..failures {
+        data.torn.store(0, Ordering::SeqCst);
+        file.write_at(16384, &block).await.unwrap_err();
+    }
+}
+
+/// The file is opened again, its two lengths are recorded, it is sealed, and the seal is
+/// undone with those lengths.
+async fn reopen_seal_and_undo(upper: &Upper, data: &Arc<Gate>, image: Vec<u8>) {
+    let file = open_gated(upper, data).await;
+    let (data_len, index_len) = file.sync_for_undo(LIMIT).await.unwrap();
+    println!("recorded length {data_len}, the bound of the offset of this index {LONGEST}");
+    file.close_seal().await.unwrap();
+    drop(file);
+    println!("sealed length {}", upper.data.size().await.unwrap());
+    assert!(undo(upper, data_len, index_len).await.unwrap());
+    assert_eq!(upper.data.size().await.unwrap(), data_len);
+    opens_and_writes(upper, image, "after failed appends").await;
+}
+
+/// The count of failed writes of this size after which the append end is past the largest
+/// preallocation chunk.
+const FAILURES: u64 = (1 << 30) / (MIB - 16384) + 2;
+
+/// Preallocation grows the data file in front of each append, also of one that then fails.
+#[tokio::test]
+async fn a_seal_is_undone_after_failed_appends_that_preallocated() {
+    let w = written(Shape::Preallocated(1 << 30)).await;
+    fail_appends(&w.file, &w.data, FAILURES).await;
+    let (upper, data, image) = (w.upper, w.data, w.image);
+    drop(w.file);
+    reopen_seal_and_undo(&upper, &data, image).await;
+}
+
+/// Without preallocation one failed write that left a sector is enough to make the file as
+/// long as the places that the failed writes before it have taken.
+#[tokio::test]
+async fn a_seal_is_undone_after_failed_appends_and_one_that_left_a_sector() {
+    let w = written(Shape::Plain(RwLayout::HybridLogStructured)).await;
+    fail_appends(&w.file, &w.data, FAILURES + 3).await;
+    w.data.torn.store(512, Ordering::SeqCst);
+    w.file.write_at(16384, &pattern(4096, 4)).await.unwrap_err();
+    let (upper, data, image) = (w.upper, w.data, w.image);
+    drop(w.file);
+    reopen_seal_and_undo(&upper, &data, image).await;
+}
