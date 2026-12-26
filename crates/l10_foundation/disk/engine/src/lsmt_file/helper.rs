@@ -123,15 +123,7 @@ pub fn validate_rw_header_pair_paths(
         let data_uuid = data_header.uuid;
         let index_uuid = index_header.uuid;
         ensure!(index_uuid == data_uuid, "RW data/index UUID mismatch");
-        ensure!(
-            index_header.index_offset.get() == HEADER_SIZE,
-            "RW index header has invalid unsealed index offset: {}",
-            index_header.index_offset.get()
-        );
-        ensure!(
-            index_header.is_hybrid_rw() == data_header.is_hybrid_rw(),
-            "RW data/index hybrid flag mismatch"
-        );
+        check_rw_index_header(&data_header, &index_header)?;
         ensure!(
             data_size.is_multiple_of(ALIGNMENT),
             "RW data file size is not {ALIGNMENT}-byte aligned: {data_size}"
@@ -143,6 +135,31 @@ pub fn validate_rw_header_pair_paths(
             "RW index mapping area is misaligned: {index_size}"
         );
     }
+    Ok(())
+}
+
+/// Not in the ported source as a function of its own: what the header of the index file of
+/// an unsealed upper takes over from the header of its data file, and the place where its
+/// records start. `validate_rw_header_pair_paths` and `LSMTFile::open` call it.
+pub(super) fn check_rw_index_header(data: &HeaderTrailer, index: &HeaderTrailer) -> Result<()> {
+    ensure!(
+        index.index_offset.get() == HEADER_SIZE,
+        "RW index header has invalid unsealed index offset: {}",
+        index.index_offset.get()
+    );
+    ensure!(
+        index.is_hybrid_rw() == data.is_hybrid_rw(),
+        "RW data/index hybrid flag mismatch"
+    );
+    ensure!(
+        index.is_sparse_rw() == data.is_sparse_rw(),
+        "RW data/index sparse flag mismatch"
+    );
+    let (data_size, index_size) = (data.virtual_size.get(), index.virtual_size.get());
+    ensure!(
+        index_size == data_size,
+        "RW data/index virtual size mismatch: {data_size} and {index_size}"
+    );
     Ok(())
 }
 
@@ -305,7 +322,12 @@ pub async fn create_mappings_from_sparse(
         }
         let end = match file.seek_hole(begin).await? {
             Some(v) => v.min(file_size),
-            None => file_size,
+            // A file has a hole at its end, so `lseek` finds none at or after `begin` only
+            // when the file now ends at or before `begin`.
+            None => bail!(
+                "no hole at or after the data at {begin}: the file was cut short during the \
+                 scan, which started at a size of {file_size} bytes"
+            ),
         };
         if end <= begin {
             break;

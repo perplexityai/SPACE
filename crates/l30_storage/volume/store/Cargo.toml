@@ -8,7 +8,15 @@ license.workspace = true
 publish.workspace = true
 
 [package.metadata.space.state]
-postgres = ["volume_device_slots", "volume_mounts", "volumes"]
+postgres = [
+    "sandbox_mounts",
+    "volume_attachments",
+    "volume_device_slots",
+    "volume_layers",
+    "volume_mounts",
+    "volume_snapshots",
+    "volumes",
+]
 
 [lints]
 workspace = true
