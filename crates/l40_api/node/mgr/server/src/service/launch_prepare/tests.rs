@@ -1698,7 +1698,7 @@ async fn unbuilt_volume_calls_of_a_start_are_refused_by_name_behind_a_peer_check
             let mut stranger = tonic::Request::new(Default::default());
             stranger
                 .extensions_mut()
-                .insert(pplx_space_rpc_auth::PeerIdentity::new(65533, 65533, None));
+                .insert(pplx_space_uds_peer_auth::PeerIdentity::new(65533, 65533, None));
             for (request, code) in [
                 (tonic::Request::new(Default::default()), tonic::Code::Unauthenticated),
                 (stranger, tonic::Code::PermissionDenied),
