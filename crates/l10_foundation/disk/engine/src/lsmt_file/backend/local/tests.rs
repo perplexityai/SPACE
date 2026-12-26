@@ -117,7 +117,9 @@ async fn test_write_direct_at_aligned_ptr_fast_path() {
 }
 
 /// An unaligned buffer pointer triggers the bounce-buffer copy path inside
-/// `write_direct_at`.  We synthesise a guaranteed-unaligned pointer by
+/// `write_at_sync`.  `write_at` copies the bytes into an aligned buffer first,
+/// so the buffer goes in through `write_bytes_at`, which hands it on as it
+/// is.  We synthesise a guaranteed-unaligned pointer by
 /// allocating a 513-byte `AlignedBuffer` (512-aligned base) and using
 /// `into_sub_range(1..513)` — the resulting slice starts at base+1, which
 /// is never a multiple of 512.
@@ -141,7 +143,7 @@ async fn test_write_direct_at_unaligned_ptr_bounce() {
         "pointer must be unaligned for this test to be meaningful"
     );
 
-    file.write_at(0, unaligned.as_ref())
+    file.write_bytes_at(0, Bytes::from_owner(unaligned))
         .await
         .expect("unaligned-ptr write via bounce buffer");
 

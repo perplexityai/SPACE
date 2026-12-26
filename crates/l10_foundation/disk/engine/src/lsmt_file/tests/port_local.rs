@@ -1183,6 +1183,24 @@ fn a_read_in_sectors_stops_after_a_count_that_ends_inside_a_sector() {
     assert_eq!(read(1, Ok(0)), (Ok(612), vec![4096, 4608, 4708]));
 }
 
+/// A buffered read goes on after a short count that ends inside a sector. `/proc/kallsyms`
+/// gives such counts: it gives whole lines, at most about a page a call.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_buffered_read_goes_on_after_a_count_that_ends_inside_a_sector() {
+    let mut first = vec![0; CHUNK as usize];
+    let source = fs::File::open("/proc/kallsyms").unwrap();
+    let short = std::os::unix::fs::FileExt::read_at(&source, &mut first, 0).unwrap();
+    assert!(
+        short < first.len() && !short.is_multiple_of(SECTOR),
+        "the first count, {short}, is not a short one that ends inside a sector"
+    );
+    let file = LocalFile::open_ro("/proc/kallsyms").unwrap();
+    let got = file.read_at(0, first.len()).await.unwrap();
+    assert_eq!(got.len(), first.len());
+    assert_eq!(got[..short], first[..short]);
+}
+
 /// A file that was opened for reading refuses each change by name, before the blocking pool:
 /// there is no runtime here. The path is that of a descriptor that can write.
 #[test]
