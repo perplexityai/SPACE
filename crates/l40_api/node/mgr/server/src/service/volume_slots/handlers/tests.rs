@@ -220,7 +220,7 @@ fn held(look: Look, memory: Option<SlotAnswer>) -> (VolumeSlotHeld, String, Stri
 #[test]
 fn a_slot_is_empty_only_when_the_look_shows_the_placeholder_and_no_volume_is_held() {
     let empty = (VolumeSlotHeld::None, String::new(), String::new());
-    let not_known = (VolumeSlotHeld::NotKnown, String::new(), String::new());
+    let not_known = (VolumeSlotHeld::Unspecified, String::new(), String::new());
     // No memory is the node manager after its restart.
     for memory in [None, Some(SlotAnswer::Empty)] {
         assert_eq!(held(Look::Made(None), memory.clone()), empty, "{memory:?}");

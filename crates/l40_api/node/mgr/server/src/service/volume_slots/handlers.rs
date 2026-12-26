@@ -127,7 +127,7 @@ fn slot_answer(
         // A slot kept for a volume with no call to the guest yet, or no
         // proof that the slot is empty.
         Some(SlotAnswer::Empty | SlotAnswer::NotKnown) | None => {
-            (VolumeSlotHeld::NotKnown, String::new())
+            (VolumeSlotHeld::Unspecified, String::new())
         }
     };
     GetVolumeSlotResponse {
@@ -255,14 +255,20 @@ impl NodeManagerService {
     ) -> Result<GetVolumeSlotResponse, Status> {
         validate_sandbox_id(&sandbox_id)?;
         self.check_slot_fence(&sandbox_id, fence.as_ref())?;
-        let (user, _) = user_and_group(&self.slot_lease(&sandbox_id)?);
+        let lease = self.slot_lease(&sandbox_id)?;
+        let (user, _) = user_and_group(&lease);
         let before = held();
         let looked = self.bounded_look(move || look(user)).await;
         let held = held_throughout(before, held());
         // The sandbox can have a new execution by now, or no lease. A caller
         // of an execution that ended gets no answer and no other refusal.
         let execution_id = self.check_slot_fence(&sandbox_id, fence.as_ref())?;
-        self.slot_lease(&sandbox_id)?;
+        // A lease that was released and taken again under the same fence is
+        // another one: what the look saw belongs to the first.
+        let now = self.slot_lease(&sandbox_id)?;
+        if (now.slot, now.generation) != (lease.slot, lease.generation) {
+            return Err(Refusal::NotRunning.status());
+        }
         Ok(slot_answer(sandbox_id, execution_id, looked?, held))
     }
 

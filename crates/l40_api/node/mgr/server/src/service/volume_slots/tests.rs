@@ -641,7 +641,7 @@ fn without_the_file(sandbox_id: &str, fence: &ExecutionFence) -> GetVolumeSlotRe
     GetVolumeSlotResponse {
         bound: None,
         file_read: false,
-        held: VolumeSlotHeld::NotKnown.into(),
+        held: VolumeSlotHeld::Unspecified.into(),
         volume_id: String::new(),
         attachment_id: String::new(),
         sandbox_id: sandbox_id.to_owned(),
@@ -651,10 +651,10 @@ fn without_the_file(sandbox_id: &str, fence: &ExecutionFence) -> GetVolumeSlotRe
 
 #[test]
 fn an_answer_that_says_nothing_of_the_holder_says_not_known() {
-    assert_eq!(VolumeSlotHeld::default(), VolumeSlotHeld::NotKnown);
+    assert_eq!(VolumeSlotHeld::default(), VolumeSlotHeld::Unspecified);
     assert_eq!(
         GetVolumeSlotResponse::default().held(),
-        VolumeSlotHeld::NotKnown
+        VolumeSlotHeld::Unspecified
     );
 }
 
@@ -1055,7 +1055,7 @@ async fn what_changes_in_the_middle_of_a_look_is_not_known(
     for shown in [None, Some(ANOTHER_FILE)] {
         let answer = read_while_memory_changes(before.clone(), after.clone(), shown).await;
 
-        assert_eq!(answer.held(), VolumeSlotHeld::NotKnown, "{shown:?}");
+        assert_eq!(answer.held(), VolumeSlotHeld::Unspecified, "{shown:?}");
         assert_eq!(
             (answer.volume_id.as_str(), answer.attachment_id.as_str()),
             ("", "")
@@ -1109,6 +1109,42 @@ async fn a_sandbox_that_ends_in_the_middle_of_a_look_gets_no_answer(
     } else {
         assert_eq!(cause(&status), word);
     }
+}
+
+#[tokio::test]
+async fn a_lease_replaced_in_the_middle_of_a_look_gets_no_answer() {
+    // Two slots, so the new lease has a ready one while the old one is dirty.
+    let mut service = service_for_unit_tests().await;
+    service.pool = crate::slot_pool::NetworkPool::open_in_memory_for_test(
+        crate::slot_pool::NetworkPoolConfig::new(2),
+    );
+    let sandbox_id = SandboxId::new().to_string();
+    allocate_test_lease(&service, &sandbox_id);
+    let fence = bind_test_execution(&service, &sandbox_id);
+    let (changed, name) = (service.clone(), sandbox_id.clone());
+
+    let call = service.read_volume_slot(
+        sandbox_id,
+        Some(fence),
+        move |_user| {
+            changed.pool.release(&name).unwrap();
+            let taken = changed.pool.claim_allocation(
+                &name,
+                None,
+                Some(crate::slot_pool::NewLeaseMemoryReservation {
+                    memory_reservation_mib: 8320,
+                }),
+            );
+            assert!(matches!(
+                taken,
+                Ok(crate::slot_pool::ClaimedSlotAllocation::Complete(_))
+            ));
+            Ok(Look::Made(None))
+        },
+        || Some(SlotAnswer::Empty),
+    );
+
+    assert_eq!(cause(&call.await.unwrap_err()), "not-running");
 }
 
 // What a look holds while it hangs: the hypervisor process, its root, and its

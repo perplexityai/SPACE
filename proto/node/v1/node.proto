@@ -1371,7 +1371,7 @@ enum VolumeSlotHeld {
   // The node manager cannot say: the jail was not looked at or shows a file
   // and no volume is held, or a volume is held and the guest has not been
   // asked anything about it. Never read as mountable or as empty.
-  VOLUME_SLOT_HELD_NOT_KNOWN = 0;
+  VOLUME_SLOT_HELD_UNSPECIFIED = 0;
   // The slot is empty: the jail was looked at and the slot shows its
   // placeholder, and the node manager holds no volume for it. After a restart
   // of the node manager its memory is gone, and this rests on the look.
