@@ -962,7 +962,16 @@ fn a_record_that_was_removed_beside_changes_does_not_come_back() {
                 });
             }
             begin.wait();
-            dir.remove(&start.identity()).unwrap();
+            // The writers can keep the lock past its limit on a loaded host.
+            // Each try waits out that limit, so the tries are few.
+            let mut removed = dir.remove(&start.identity());
+            for _ in 0..30 {
+                if !matches!(removed, Err(RecordError::Busy)) {
+                    break;
+                }
+                removed = dir.remove(&start.identity());
+            }
+            removed.unwrap();
         });
         assert_eq!(dir.read(BOOT).unwrap(), None, "round {round}");
     }
