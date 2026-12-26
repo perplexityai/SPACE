@@ -290,6 +290,28 @@ async fn a_volume_reservation_grows_on_its_own_counter() {
     );
 }
 
+/// A caller may name another operation when it grows a volume reservation.
+#[tokio::test]
+async fn a_volume_reservation_grown_as_another_operation_is_judged_as_a_volume() {
+    let admission = node_with(500, 0).await;
+    let mut volume = admission.reserve_volume_attach(7 * GIB).unwrap();
+    let refused = admission.grow_reservation(
+        &mut volume,
+        DiskAllocationOperation::BtrfsReceiveInstance,
+        500 * GIB,
+    );
+    assert!(
+        refused
+            .unwrap_err()
+            .message()
+            .ends_with("volume_does_not_fit")
+    );
+    assert_eq!(
+        admission.pending_volume_bytes.load(Ordering::Acquire),
+        7 * GIB
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_dropped_volume_create_release_holds_until_the_listing_ends() {
     let mut admission = node_with(500, 0).await;
