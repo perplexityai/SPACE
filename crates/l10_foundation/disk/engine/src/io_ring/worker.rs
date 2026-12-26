@@ -525,6 +525,9 @@ impl<S: AsyncIoRingSQE> IoRingHandle<S> {
     /// So a write that was given up is still made, and can land over a newer
     /// write: do not give up a write and send it again.
     ///
+    /// An entry that [send](AsyncIoRing::send) refuses is not queued: the
+    /// result is [SendIoError::NotQueued] with the error of `send`.
+    ///
     /// # Safety
     ///
     /// Every address in `entry` must stay valid, and its memory must not be
@@ -576,6 +579,10 @@ impl<S: AsyncIoRingSQE> IoRingHandle<S> {
     /// [Completion::NotQueued].
     ///
     /// `Err`: nothing was sent, and every part comes back.
+    ///
+    /// An entry that [send](AsyncIoRing::send) refuses is sent to the worker
+    /// but not queued in the ring: the closure gets [Completion::NotQueued]
+    /// with the error of `send`.
     ///
     /// `on_completion` must return fast and must not block: every other
     /// completion of the worker waits behind it. It can send the next entry.

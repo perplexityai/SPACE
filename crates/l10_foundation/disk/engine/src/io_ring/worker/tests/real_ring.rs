@@ -5,12 +5,12 @@
 //! Each wait of a test has the bound `LIMIT`: a completion that is lost, and
 //! a worker that does not end, fail the test.
 
-use io_uring::opcode::{Nop, Read, Write as WriteEntry};
+use io_uring::opcode::{Fsync, Nop, Read, ReadFixed, Socket, Write as WriteEntry, WriteFixed};
 use io_uring::squeue::{Entry, Entry128, Flags};
 use io_uring::types::Fd;
 use std::fmt::Debug;
 use std::fs::File;
-use std::io::{Read as _, Write, pipe};
+use std::io::{ErrorKind, Read as _, Write, pipe};
 use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd, RawFd};
 use std::pin::{Pin, pin};
 use std::process::Command;
@@ -862,6 +862,110 @@ fn an_entry_that_posts_no_completion_on_success_is_refused() {
     assert!(matches!(sent, Err(SendIoError::NotQueued(_))), "{sent:?}");
     drop(handle);
     ended_ok(thread);
+}
+
+/// `send` refuses `entry` with `refusal`, in both entry sizes: no slot is
+/// taken and nothing is queued. The worker answers "not queued" through both
+/// of its send calls.
+fn refused_on_every_path(entry: impl Fn() -> Entry, refusal: &str) {
+    refused_by_send::<Entry>(entry(), refusal);
+    refused_by_send::<Entry128>(entry().into(), refusal);
+
+    let (handle, thread) = worker::<Entry>();
+    let (report, rx) = reporter();
+    // SAFETY: no entry of these tests has an address in it.
+    let sent = unsafe { handle.send_io_with(entry(), 1u8, report) };
+    assert!(sent.is_ok(), "{sent:?}");
+    let refused = Got::NotQueued(refusal.to_owned(), 1u8);
+    assert_eq!(rx.recv_timeout(LIMIT), Ok(refused));
+    drop(handle);
+    ended_ok(thread);
+
+    let (handle, thread) = worker::<Entry128>();
+    // SAFETY: as above.
+    let sent = block_on(unsafe { handle.send_io(entry().into()) });
+    assert!(
+        matches!(&sent, Err(SendIoError::NotQueued(err)) if err.to_string() == refusal),
+        "{sent:?}"
+    );
+    drop(handle);
+    ended_ok(thread);
+}
+
+fn refused_by_send<S: AsyncIoRingSQE + From<Entry>>(entry: S, refusal: &str) {
+    let ring = AsyncIoRingBuilder::<S>::new().build().expect(REFUSED);
+    // SAFETY: no entry of these tests has an address in it.
+    let sent = unsafe { ring.send(entry) };
+    let refused = sent
+        .map(|_| ())
+        .map_err(|err| (err.kind(), err.to_string()));
+    assert_eq!(refused, Err((ErrorKind::InvalidInput, refusal.to_owned())));
+    assert_eq!(ring.inflight_req(), 0);
+    assert_eq!(ring.submit_queued().expect("submit"), 0);
+    // The next entry gets slot 0 in its first generation.
+    // SAFETY: a no-op has no address in it.
+    let sent = unsafe { ring.send(Nop::new().build().into()) };
+    assert_eq!(sent.expect("queue a no-op").as_user_data(), 1 << 32);
+}
+
+const LINK_REFUSAL: &str =
+    "IOSQE_IO_LINK and IOSQE_IO_HARDLINK are refused: a submit can split a chain of entries";
+
+#[test]
+fn a_linked_entry_is_refused() {
+    let entry = || Nop::new().build().flags(Flags::IO_LINK);
+    refused_on_every_path(entry, LINK_REFUSAL);
+}
+
+#[test]
+fn a_hard_linked_entry_is_refused() {
+    let entry = || Nop::new().build().flags(Flags::IO_HARDLINK);
+    refused_on_every_path(entry, LINK_REFUSAL);
+}
+
+#[test]
+fn an_entry_that_lets_the_kernel_pick_its_buffer_is_refused() {
+    let entry = || {
+        let read = Read::new(Fd(0), std::ptr::null_mut(), 0).buf_group(0);
+        read.build().flags(Flags::BUFFER_SELECT)
+    };
+    refused_on_every_path(
+        entry,
+        "IOSQE_BUFFER_SELECT is refused: the number of the buffer that the kernel picks would be lost",
+    );
+}
+
+#[test]
+fn an_entry_that_makes_a_descriptor_is_refused() {
+    let entry = || Socket::new(libc::AF_UNIX, libc::SOCK_STREAM, 0).build();
+    refused_on_every_path(
+        entry,
+        "the opcode of the entry is refused: send does not take it",
+    );
+}
+
+/// The allowed opcodes that no other test sends.
+#[test]
+fn a_sync_and_fixed_io_are_taken() {
+    let file = tempfile::tempfile().expect("make a file");
+    let builder = AsyncIoRingBuilder::<Entry>::new().nr_sparse_buffer(1);
+    let ring = builder.build().expect(REFUSED);
+    let buf = Box::leak(Box::new([7u8; 4]));
+    // SAFETY: the buffer is leaked, so it is valid for ever.
+    let slot = unsafe { ring.register_buffer(buf) }.expect("register a buffer");
+    let slot = u16::try_from(slot).expect("a small index");
+    let fd = Fd(file.as_raw_fd());
+    let entries = [
+        WriteFixed::new(fd, buf.as_ptr(), 4, slot).build(),
+        Fsync::new(fd).build(),
+        ReadFixed::new(fd, buf.as_mut_ptr(), 4, slot).build(),
+    ];
+    for entry in entries {
+        // SAFETY: the buffer is leaked and the file outlives the ring.
+        let sent = unsafe { ring.send(entry) };
+        assert!(sent.is_ok(), "{:?}", sent.err());
+    }
+    assert_eq!(ring.inflight_req(), 3);
 }
 
 /// The caller drops its file while the write is queued, and opens another

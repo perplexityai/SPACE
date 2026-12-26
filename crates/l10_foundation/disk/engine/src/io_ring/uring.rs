@@ -93,6 +93,47 @@ fn posts_no_success_completion<S: AsyncIoRingSQE>(entry: &S) -> bool {
     flags & io_uring::squeue::Flags::SKIP_SUCCESS.bits() != 0
 }
 
+const LINK_REFUSED: &str =
+    "IOSQE_IO_LINK and IOSQE_IO_HARDLINK are refused: a submit can split a chain of entries";
+
+const BUFFER_SELECT_REFUSED: &str =
+    "IOSQE_BUFFER_SELECT is refused: the number of the buffer that the kernel picks would be lost";
+
+const OPCODE_REFUSED: &str = "the opcode of the entry is refused: send does not take it";
+
+/// The opcodes that [send](AsyncIoRing::send) takes. The result of each is a
+/// plain number: none returns a new descriptor that a dropped future would leak.
+const ALLOWED_OPCODES: [u8; 11] = [
+    opcode::Nop::CODE,
+    opcode::Read::CODE,
+    opcode::Write::CODE,
+    opcode::ReadFixed::CODE,
+    opcode::WriteFixed::CODE,
+    opcode::Fsync::CODE,
+    opcode::PollAdd::CODE,
+    opcode::AsyncCancel::CODE,
+    opcode::Splice::CODE,
+    opcode::Tee::CODE,
+    opcode::MsgRingData::CODE,
+];
+
+/// Why [send](AsyncIoRing::send) does not take `entry` for its flags or its
+/// opcode. `None`: it takes both.
+fn unsupported<S: AsyncIoRingSQE>(entry: &S) -> Option<&'static str> {
+    use io_uring::squeue::Flags;
+
+    let [code, flags, ..] = sqe_word::<0, S>(entry);
+    if flags & (Flags::IO_LINK | Flags::IO_HARDLINK).bits() != 0 {
+        Some(LINK_REFUSED)
+    } else if flags & Flags::BUFFER_SELECT.bits() != 0 {
+        Some(BUFFER_SELECT_REFUSED)
+    } else if !ALLOWED_OPCODES.contains(&code) {
+        Some(OPCODE_REFUSED)
+    } else {
+        None
+    }
+}
+
 const TRACKED_MESSAGE_REFUSED: &str = "a message with a user_data of 1 << 32 or more is refused: it would end a request of its target";
 
 /// Whether `entry` is a message to a ring that posts there a completion in the
@@ -694,9 +735,8 @@ impl<S: AsyncIoRingSQE> AsyncIoRing<S> {
     /// the request ends:
     /// [register_fd](Self::register_fd) and
     /// [unregister_fd_sync](Self::unregister_fd_sync) refuse its index, also
-    /// after the future was dropped. Not held: a slot that an entry itself
-    /// changes (a files update, an open, accept, socket or close into a
-    /// slot), the slot whose file a message to another ring sends, and what
+    /// after the future was dropped. Not held: the slot that a message to
+    /// another ring fills there, the slot whose file it sends, and what
     /// is changed through the submitter of a [borrow](Self::borrow). A
     /// registered buffer needs no such hold: fixed I/O checks its address
     /// against the buffer that is then in the slot, so it reaches the same
@@ -710,6 +750,17 @@ impl<S: AsyncIoRingSQE> AsyncIoRing<S> {
     /// (`IORING_OP_MSG_RING`) whose `user_data` is `1 << 32` or more: its
     /// target would take it as the end of one of its own requests.
     ///
+    /// The kind is `InvalidInput` too, and the error names the reason, for
+    /// what this function does not support:
+    ///
+    /// - `IOSQE_IO_LINK` and `IOSQE_IO_HARDLINK`: a chain cannot cross a
+    ///   submit, and a submit can come between two entries of this function.
+    /// - `IOSQE_BUFFER_SELECT`: the future does not give the number of the
+    ///   buffer that the kernel picks.
+    /// - An opcode that is not one of: no-op, read, write, fixed read and
+    ///   write, fsync, poll add, async cancel, splice, tee and message to a
+    ///   ring.
+    ///
     /// An entry that the kernel answers more than once completes at its last
     /// completion; the results before it are dropped. An entry that a caller
     /// pushes itself, through `submission_shared` of a borrow, must have a
@@ -717,10 +768,8 @@ impl<S: AsyncIoRingSQE> AsyncIoRing<S> {
     /// Its result is lost on a ring where
     /// [handle_completion](Self::handle_completion) runs: see there.
     ///
-    /// Send only an entry whose result is a plain number, such as a read, a
-    /// write or a sync. A result that names something, such as a new
-    /// descriptor, is lost when the future is dropped, and so are the earlier
-    /// results of an entry that the kernel answers more than once.
+    /// Each opcode above answers with a plain number: no request of this
+    /// function returns a new descriptor.
     ///
     /// # Safety
     ///
@@ -738,6 +787,10 @@ impl<S: AsyncIoRingSQE> AsyncIoRing<S> {
     pub unsafe fn send(&self, entry: S) -> io::Result<RingFuture> {
         if posts_no_success_completion(&entry) {
             let refused = io::Error::new(io::ErrorKind::InvalidInput, SKIP_SUCCESS_REFUSED);
+            return Err(refused);
+        }
+        if let Some(reason) = unsupported(&entry) {
+            let refused = io::Error::new(io::ErrorKind::InvalidInput, reason);
             return Err(refused);
         }
         if posts_a_tracked_message(&entry) {
