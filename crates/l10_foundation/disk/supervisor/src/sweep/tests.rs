@@ -471,3 +471,34 @@ async fn a_start_whose_caller_went_away_runs_to_its_end() {
     let again = supervisor.start().await.unwrap();
     assert_eq!(again, report(&[spec.id], &[], 0));
 }
+
+// No call of this supervisor takes a record of another boot away while the
+// start runs: serve answers NotStarted, and the other calls refuse the record.
+// The test removes the record file itself, as a hand from outside would, while
+// the start waits for the host between its two looks at the record.
+#[tokio::test]
+async fn a_tree_whose_record_is_gone_at_the_second_look_is_kept() {
+    let rig = Rig::new();
+    let mut spec = rig.spec(1);
+    sealed(&rig, &mut spec);
+    record_of(&rig, &spec, EARLIER, Phase::Serving);
+    let directory = rig.config.directory_of(spec.id);
+    let (supervisor, _) = rig.opened().await;
+    rig.host.hold_state.store(true, SeqCst);
+    let starting = {
+        let supervisor = supervisor.clone();
+        tokio::spawn(async move { supervisor.start().await })
+    };
+    until(|| lock(&rig.log).iter().any(|call| call == "state")).await;
+    std::fs::remove_file(directory.join(RECORD_FILE)).unwrap();
+    let before = under(directory.clone());
+    rig.host.hold_state.store(false, SeqCst);
+    rig.host.release.notify_one();
+    let done = starting.await.unwrap().unwrap();
+    assert!(
+        directory.join("layer.sealed").exists(),
+        "the start removed a layer with no key whose record is gone"
+    );
+    assert_eq!(done, report(&[], &[(spec.id, "the record is gone")], 0));
+    assert_eq!(under(directory), before);
+}

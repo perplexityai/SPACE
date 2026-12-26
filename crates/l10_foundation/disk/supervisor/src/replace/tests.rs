@@ -633,3 +633,108 @@ async fn forget_of_a_deleted_volume_removes_the_record_that_names_a_layer_with_n
     forgotten.unwrap();
     assert_eq!(rig.record(volume), None);
 }
+
+// A rest whose sync ended well marks no later attach. Every attach in one boot
+// keeps the device number, so only the owner tag tells them apart. No rest ends
+// while a sync hangs, so the test writes the mark itself.
+#[tokio::test]
+async fn a_rest_whose_sync_was_of_an_older_attach_asks_the_new_program_nothing() {
+    let rig = Rig::new();
+    let (supervisor, _) = rig.start().await;
+    let spec = rig.spec(1);
+    supervisor.serve(spec.clone()).await.unwrap();
+    let old = rig.record(spec.id).unwrap();
+    assert_eq!((old.device_id, old.owner_tag), (7, 100));
+    rig.sync.syncs.held.store(true, SeqCst);
+    let (one, volume) = (supervisor.clone(), spec.id);
+    let rest = tokio::spawn(async move { one.rest(volume, Duration::MAX).await });
+    while rig.sync.syncs.asked.load(SeqCst) < 1 {
+        tokio::task::yield_now().await;
+    }
+    rig.calls();
+    supervisor.stop(spec.id, StopMode::Forced).await.unwrap();
+    let ended = rig.calls();
+    assert!(ended.iter().any(|call| call == "end 7 100"), "{ended:?}");
+    let record = rig.record(spec.id).unwrap();
+    let dir = RecordDir::open(&rig.config.directory_of(spec.id)).unwrap();
+    dir.rest(&record.identity(), record.write.id).unwrap();
+    supervisor.serve(next(&rig, &spec, 3001)).await.unwrap();
+    let new = rig.record(spec.id).unwrap();
+    assert_eq!((new.device_id, new.owner_tag), (7, 101));
+    assert!(!new.at_rest);
+    let file = rig.config.directory_of(spec.id).join("server.json");
+    let before = std::fs::read(&file).unwrap();
+    rig.calls();
+    rig.sync.syncs.held.store(false, SeqCst);
+    rig.sync.syncs.release.notify_one();
+    let rested = rest.await.unwrap();
+    let calls = rig.calls();
+    assert!(
+        !calls.iter().any(|call| call == "rest"),
+        "the new program was asked to rest: {calls:?}, the rest answered {rested:?}"
+    );
+    assert_eq!(
+        std::fs::read(&file).unwrap(),
+        before,
+        "the new record changed"
+    );
+    assert!(matches!(rested, Ok(Rested::NotInTime)), "{rested:?}");
+}
+
+/// The old record's files are removed only after the new record is written.
+/// So an attach that gives one of them a new use is refused with every file
+/// still there.
+#[tokio::test]
+async fn an_attach_that_names_a_file_of_the_old_record_again_removes_nothing() {
+    for case in 0..6 {
+        let rig = Rig::new();
+        let (supervisor, _) = rig.start().await;
+        let spec = suspended(&rig, &supervisor, 1).await;
+        let directory = rig.config.directory_of(spec.id);
+        let tree = || {
+            let mut files: Vec<_> = std::fs::read_dir(&directory)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .map(|path| (path.clone(), std::fs::read(path).unwrap_or_default()))
+                .collect();
+            files.sort();
+            files
+        };
+        let old = rig.record(spec.id).unwrap().write;
+        std::fs::write(directory.join(&old.index), b"index").unwrap();
+        let mut again = next(&rig, &spec, 3001);
+        let used = if case % 2 == 0 {
+            old.data.clone()
+        } else {
+            old.index.clone()
+        };
+        match case / 2 {
+            0 => again.write.data = used,
+            1 => again.write.index = used,
+            _ => {
+                again.list_version += 1;
+                again.layers.push(Layer {
+                    id: Uuid::from_u128(5000),
+                    size: 10,
+                    key: Some("key-new".to_owned()),
+                    local: Some(LocalFile {
+                        file: used,
+                        digest: None,
+                    }),
+                });
+                again.write.parent = Some(Uuid::from_u128(5000));
+            }
+        }
+        let (record, files) = (rig.record(spec.id), tree());
+        rig.calls();
+        let served = supervisor.serve(again).await;
+        assert!(served.is_err(), "case {case}: {served:?}");
+        assert_eq!(rig.record(spec.id), record, "case {case}");
+        assert_eq!(tree(), files, "case {case}");
+        let calls = rig.calls();
+        assert!(
+            !calls.iter().any(|call| call.starts_with("start")),
+            "case {case}: {calls:?}"
+        );
+    }
+}

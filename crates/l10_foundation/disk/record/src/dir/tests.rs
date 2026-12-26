@@ -1672,3 +1672,89 @@ fn an_attach_whose_list_turns_two_layers_round_is_refused() {
     let refused = attach_to(&temp, &dir, &old, new);
     assert_refused!(refused, RecordError::ListTurnsLayers);
 }
+
+#[test]
+fn only_the_record_that_a_replace_wrote_counts_as_that_replace() {
+    let old = record(2);
+    let new = attached(&old);
+    // What the replace wrote: the new record with the layer files of the old.
+    let mut there = new.clone();
+    for (layer, had) in there.layers.iter_mut().zip(&old.layers) {
+        layer.local.clone_from(&had.local);
+    }
+    assert!(is_replaced(&there, &old.identity(), &new));
+    let mut other = old.clone();
+    other.bind_counter -= 1;
+    assert!(is_replaced(&there, &other.identity(), &new));
+    let mut other = old.clone();
+    other.bind_counter += 1;
+    assert!(!is_replaced(&there, &other.identity(), &new));
+    let mut other = old.clone();
+    other.volume_id = "volume-b".into();
+    assert!(!is_replaced(&there, &other.identity(), &new));
+    // The record still has the owner of the old identity: nothing replaced it.
+    let mut other = old.clone();
+    other.owner_tag = there.owner_tag;
+    assert!(!is_replaced(&there, &other.identity(), &new));
+    let mut different = new.clone();
+    different.holder = "holder-b".into();
+    assert!(!is_replaced(&there, &old.identity(), &different));
+    let mut different = new.clone();
+    different.layers[0].size += 1;
+    assert!(!is_replaced(&there, &old.identity(), &different));
+}
+
+#[test]
+fn a_listed_layer_may_leave_out_what_the_record_has_and_may_say_nothing_else() {
+    let here = record(1).layers.remove(0);
+    let bare = Layer {
+        key: None,
+        local: None,
+        ..here.clone()
+    };
+    let mut no_digest = here.clone();
+    no_digest.local.as_mut().unwrap().digest = None;
+    for listed in [&here, &bare, &no_digest] {
+        assert!(here.is_listed_as(listed), "{listed:?}");
+    }
+    let mut size = here.clone();
+    size.size += 1;
+    let mut key = here.clone();
+    key.key = Some("key-other".to_owned());
+    let mut file = here.clone();
+    file.local.as_mut().unwrap().file = "layer-other".to_owned();
+    let mut digest = here.clone();
+    digest.local.as_mut().unwrap().digest = Some("2".repeat(64));
+    for listed in [&size, &key, &file, &digest] {
+        assert!(!here.is_listed_as(listed), "{listed:?}");
+    }
+    // What the record does not have, a list cannot bring in.
+    let with_key = Layer {
+        local: None,
+        ..here.clone()
+    };
+    let with_file = Layer {
+        key: None,
+        ..here.clone()
+    };
+    for listed in [&with_key, &with_file] {
+        assert!(!bare.is_listed_as(listed), "{listed:?}");
+    }
+}
+
+#[test]
+fn a_read_of_any_boot_gives_the_record_of_another_boot_and_writes_nothing() {
+    let (temp, dir) = open();
+    assert_eq!(dir.read_of_any_boot().unwrap(), None);
+    let mut start = record(1);
+    start.boot_id = "boot-z".into();
+    dir.create(&start).unwrap();
+    let before = file(&temp);
+    assert_refused!(dir.read(BOOT), RecordError::OtherBoot);
+    assert_eq!(dir.read_of_any_boot().unwrap(), Some(start));
+    assert_eq!(file(&temp), before);
+    // A record that cannot be read is an error, never no record.
+    std::fs::write(temp.path().join(RECORD_FILE), b"{").unwrap();
+    let cut = dir.read_of_any_boot();
+    assert!(cut.is_err(), "{cut:?}");
+}
