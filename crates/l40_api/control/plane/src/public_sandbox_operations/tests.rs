@@ -2820,15 +2820,50 @@ async fn external_lifecycle_executor_stamps_stop_and_activation_while_internal_c
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+enum Unwritable {
+    /// Every read of a whole sandbox fails: it reads the owner too.
+    SandboxReads,
+    /// Every write of the sandbox's route fails.
+    Route,
+}
+
+impl Unwritable {
+    fn statements(self) -> Vec<&'static str> {
+        match self {
+            Self::SandboxReads => {
+                vec![sql!("ALTER TABLE users RENAME TO users_unreadable")]
+            }
+            Self::Route => vec![
+                sql!(
+                    "CREATE FUNCTION refuse_route() RETURNS trigger LANGUAGE plpgsql
+                     AS $$ BEGIN RAISE EXCEPTION 'route write refused'; END $$"
+                ),
+                sql!(
+                    "CREATE TRIGGER refuse_route BEFORE INSERT OR UPDATE
+                     ON sandbox_direct_route_identities
+                     FOR EACH ROW EXECUTE FUNCTION refuse_route()"
+                ),
+            ],
+        }
+    }
+}
+
 /// A rollback the node has acknowledged is done. If the sandbox cannot be read
-/// back, a failed operation would have it rolled back a second time.
+/// back, a failed operation would have it rolled back a second time. A route that
+/// cannot be written is different: nothing else repairs it, so the rollback is
+/// not done and is asked for again. The state told is the one asked for: a
+/// later read of the sandbox answers from its row, so a delete in between shows
+/// there.
 #[rstest::rstest]
-#[case::left_stopped(false, "stopped")]
-#[case::restarted(true, "running")]
+#[case::left_stopped(false, Unwritable::SandboxReads, Some("stopped"))]
+#[case::restarted(true, Unwritable::SandboxReads, Some("running"))]
+#[case::route_not_written(true, Unwritable::Route, None)]
 #[tokio::test]
 async fn an_acknowledged_rollback_succeeds_when_the_sandbox_cannot_be_read_back(
     #[case] auto_restart: bool,
-    #[case] state: &str,
+    #[case] broken: Unwritable,
+    #[case] state: Option<&str>,
 ) -> TestResult {
     use pplx_space_node_api_sim::scripted_worker::{
         ScriptedReply, ScriptedWorkerConfig, start_scripted_worker,
@@ -2851,26 +2886,42 @@ async fn an_acknowledged_rollback_succeeds_when_the_sandbox_cannot_be_read_back(
     let org_id = seed_org(&db.pool).await?;
     let user_id = seed_user(&db.pool, org_id).await?;
     let sandbox_id = SandboxId::new();
+    let node = NodeId::new();
+    let route = |generation: u64| pplx_space_sbx_mgr_client::proto::SpaceApiRouteIdentity {
+        sandbox_id: None,
+        route_generation: Some(generation),
+        current_node_id: Some(node.to_string()),
+        substrate_kind: pplx_space_sbx_mgr_client::proto::SandboxSubstrateKind::Direct as i32,
+        execution_generation: Some(generation as i64),
+        activation_attempt_id: Some(uuid::Uuid::now_v7().to_string()),
+        pod_uid: None,
+    };
 
     let mut config = ScriptedWorkerConfig::new([(
         "WorkerApi/RollbackSandbox",
         ScriptedReply::message(&RollbackResponse {
             sandbox_id: sandbox_id.to_string(),
             rolled_back_to: "before".to_owned(),
-            route_identity: None,
+            route_identity: matches!(broken, Unwritable::Route).then(|| route(10)),
         }),
     )]);
     let pool = db.pool.clone();
+    let broke = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     config.observers.insert(
         "WorkerApi/RollbackSandbox",
         std::sync::Arc::new(move || {
             let pool = pool.clone();
+            let broke = broke.clone();
             Box::pin(async move {
-                // Every read of the row fails from here on.
-                sqlx::query(sql!("ALTER TABLE sandboxes RENAME TO sandboxes_unreadable"))
-                    .execute(&pool)
-                    .await
-                    .expect("the table renames");
+                if broke.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    return;
+                }
+                for statement in broken.statements() {
+                    sqlx::query(statement)
+                        .execute(&pool)
+                        .await
+                        .expect("the database breaks");
+                }
             })
         }),
     );
@@ -2878,7 +2929,6 @@ async fn an_acknowledged_rollback_succeeds_when_the_sandbox_cannot_be_read_back(
         .await
         .map_err(|error| error.to_string())?;
 
-    let node = NodeId::new();
     pplx_space_node_registration_store::direct::registry::register_node(
         &db.pool,
         node,
@@ -2915,6 +2965,21 @@ async fn an_acknowledged_rollback_succeeds_when_the_sandbox_cannot_be_read_back(
         },
     )
     .await?;
+    if matches!(broken, Unwritable::Route) {
+        // A restart reserves its route from the one the sandbox has now.
+        sqlx::query(sql!(
+            "INSERT INTO sandbox_direct_route_identities (
+                 sandbox_id, route_generation, current_node_id, substrate_kind,
+                 execution_generation, activation_attempt_id, updated_at
+             )
+             VALUES ($1, 1, $2, 'space', 1, $3, NOW())"
+        ))
+        .bind(sandbox_id.as_uuid())
+        .bind(node.as_uuid())
+        .bind(uuid::Uuid::now_v7())
+        .execute(&db.pool)
+        .await?;
+    }
     let executor = SandboxLifecycleOperationExecutor::new(
         db.pool.clone(),
         direct_sandbox_controller(&db.pool),
@@ -2937,6 +3002,19 @@ async fn an_acknowledged_rollback_succeeds_when_the_sandbox_cannot_be_read_back(
     let result = executor.execute(&operation).await;
 
     assert_eq!(worker.received("WorkerApi/RollbackSandbox").len(), 1);
+    let Some(state) = state else {
+        assert_eq!(result.state, OperationState::Queued, "{result:?}");
+        // Once the route can be written again, asking again ends it.
+        sqlx::query(sql!(
+            "DROP TRIGGER refuse_route ON sandbox_direct_route_identities"
+        ))
+        .execute(&db.pool)
+        .await?;
+        let again = executor.execute(&operation).await;
+        assert_eq!(again.state, OperationState::Succeeded, "{again:?}");
+        assert_eq!(worker.received("WorkerApi/RollbackSandbox").len(), 2);
+        return Ok(());
+    };
     assert_eq!(result.state, OperationState::Succeeded, "{result:?}");
     let body = result
         .result_json
