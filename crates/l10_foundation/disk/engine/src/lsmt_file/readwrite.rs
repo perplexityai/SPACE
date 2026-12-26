@@ -743,6 +743,10 @@ async fn trailer_at_end(
 /// - data with no record from before the last open, which takes the append end back to the
 ///   last mapped one. A sector is appended once while the file is open, and the padding
 ///   before a piece is shorter than the piece: twice the virtual size.
+///
+/// Appends that failed keep their places too, and any number of them can lie behind several
+/// opens. [`LSMTFile::sync_for_undo`] cuts a file that is longer than this for them, so it
+/// gives no length that an undo refuses.
 fn longest_before_seal(index_offset: u64, virtual_size: u64) -> u64 {
     index_offset
         .saturating_add(virtual_size.saturating_mul(2))
@@ -1021,7 +1025,12 @@ impl LSMTFile {
                  the extent map cannot tell us which blocks the upper owns, and \
                  over-reported blocks would mask the lower layers with zeros"
             );
-            let mappings = create_mappings_from_sparse(&rw_data_file, HEADER_SIZE).await?;
+            // Not in the ported source, which scans to the end of the file. No write of
+            // the guest ends past the virtual size. What lies there is left of a seal,
+            // and a part of one can end off a sector. A whole trailer there still ends
+            // the open below, since no record maps it.
+            let mappings =
+                create_mappings_from_sparse_below(&rw_data_file, HEADER_SIZE, sparse_end).await?;
             for m in mappings {
                 mutable_index.insert(m)?;
             }
@@ -2113,6 +2122,7 @@ impl LSMTFile {
             joined(tokio::spawn(async move {
                 let _counted = counted;
                 let _exclusive = exclusive;
+                file.cut_tail_too_long_for_undo().await?;
                 file.sync().await?;
                 let data_len = file.rw_data_file.size().await?;
                 let index_len = match file.rw_index_file {
@@ -2130,6 +2140,24 @@ impl LSMTFile {
                     "sync_for_undo: the lengths are not known: the time limit of {limit:?} ended"
                 )))
             })
+    }
+
+    /// Cuts the data file of a hybrid upper back to its append end when it is longer than
+    /// [`undo_unfinished_seal`] takes. No mapping points past the append end. The caller
+    /// holds every range.
+    async fn cut_tail_too_long_for_undo(&self) -> Result<()> {
+        if self.file_type != LSMTFileType::HybridReadWrite {
+            return Ok(());
+        }
+        // A replaced object has an old append end, and the files are no longer its own.
+        self.ensure_not_replaced()?;
+        let end = self.rw_data_append_offset.load(Ordering::Acquire);
+        let longest = longest_before_seal(end, self.virtual_size.load(Ordering::Acquire));
+        if self.rw_data_file.size().await? > longest {
+            self.rw_data_file.truncate(end).await?;
+            self.rw_data_preallocated_end.store(end, Ordering::Release);
+        }
+        Ok(())
     }
 
     /// [`Self::close_seal`] for an index of at most `limit` records.
@@ -2419,7 +2447,8 @@ impl LSMTFile {
     ///
     /// Refused with nothing changed, so that this file goes on as before: more lower
     /// layers than leave room for one more in [`MAX_STACK_LAYERS`]; lower layers without
-    /// their merged index; and each refusal of [`Self::close_seal`].
+    /// their merged index; a lower layer that [`Self::open`] was given whose id cannot be
+    /// read from its trailer; and each refusal of [`Self::close_seal`].
     ///
     /// Once the seal has begun this file takes no write, also when the call fails or is
     /// dropped. The data file can then hold no seal, a part of one or all of it.
@@ -2458,10 +2487,20 @@ impl LSMTFile {
             self.rw_tag == 0 || lower_index.is_some(),
             "close_seal_onto_lowers: the lower layers have no merged index"
         );
+        // Not in the ported source: `open` has no ids of the lower layers that it is
+        // given. They are read before the seal, or the order check of the next
+        // `stack_files` would refuse the returned stack.
+        let mut lower_uuids: Vec<Uuid> = self.uuids.iter().take(self.rw_tag).copied().collect();
+        for (layer, uuid) in self.layers.iter().zip(&mut lower_uuids) {
+            if uuid.is_nil() {
+                let size = layer.size().await?;
+                let trailer = verify_ht(layer, true, size).await?;
+                *uuid = parse_uuid_field(&trailer.uuid).unwrap_or_else(Uuid::nil);
+            }
+        }
         let (sealed, descriptor) = self.close_seal_and_reopen().await?;
         let lowers = self.layers.iter().take(self.rw_tag);
-        let lower_uuids = self.uuids.iter().take(self.rw_tag);
-        match self.put_on_lowers(sealed, lower_index, lowers, lower_uuids) {
+        match self.put_on_lowers(sealed, lower_index, lowers, lower_uuids.iter()) {
             Ok(stack) => Ok((stack, descriptor)),
             Err(cause) => Err(FileError::sealed_not_reopened(descriptor, cause)),
         }

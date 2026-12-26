@@ -463,7 +463,7 @@ fn spawn_open(upper: &Upper, index: &Arc<CutGate>) -> JoinHandle<Result<LSMTFile
 }
 
 /// Gives the other tasks their turns until `done`. The limit is for a failed test.
-async fn until(what: &str, done: impl Fn() -> bool) {
+pub(super) async fn until(what: &str, done: impl Fn() -> bool) {
     tokio::time::timeout(Duration::from_secs(10), async {
         while !done() {
             tokio::task::yield_now().await;

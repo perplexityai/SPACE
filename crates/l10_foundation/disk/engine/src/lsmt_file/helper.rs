@@ -302,11 +302,21 @@ pub async fn create_mappings_from_sparse(
     file: &Arc<dyn VirtualFile>,
     start_offset: u64,
 ) -> Result<Vec<SegmentMapping>> {
+    create_mappings_from_sparse_below(file, start_offset, u64::MAX).await
+}
+
+/// [`create_mappings_from_sparse`] of the bytes of the file that lie below `end_offset`.
+/// Not in the ported source.
+pub(super) async fn create_mappings_from_sparse_below(
+    file: &Arc<dyn VirtualFile>,
+    start_offset: u64,
+    end_offset: u64,
+) -> Result<Vec<SegmentMapping>> {
     ensure!(
         start_offset.is_multiple_of(ALIGNMENT),
         "start_offset {start_offset} of create_mappings_from_sparse must be aligned to {ALIGNMENT} bytes"
     );
-    let file_size = file.size().await?;
+    let file_size = file.size().await?.min(end_offset);
     if file_size <= start_offset {
         return Ok(Vec::new());
     }
