@@ -9,13 +9,14 @@ use crate::lsmt_file::backend::local::LocalFile;
 use crate::lsmt_file::error::{FileErrorKind, Result, bail};
 use crate::lsmt_file::helper::{load_index_and_reset_tags, try_vec_with_capacity};
 use crate::lsmt_file::io::virtual_file::VirtualFile;
+use crate::lsmt_file::readonly::read_step;
 use crate::lsmt_file::types::MAX_SEALED_INDEX_MAPPINGS;
 use crate::lsmt_file::{
     DataStat, LSMTFile, LSMTFileType, LSMTReadOnlyFile, MAX_STACK_LAYERS, RwLayout, is_lsmt,
-    open_file_index, open_file_ro, open_files_ro, stack_files,
+    open_file_index, open_file_ro, open_files_ro, stack_files, write_sparse_upper,
 };
 use crate::lsmt_index::format::{DiskSegmentMapping, HeaderTrailer};
-use crate::lsmt_index::index::{Segment, SegmentMapping};
+use crate::lsmt_index::index::{ReadOnlyIndex, Segment, SegmentMapping};
 use async_trait::async_trait;
 use bytes::Bytes;
 use std::error::Error;
@@ -625,7 +626,7 @@ async fn stack_files_refuses_a_write_file_of_virtual_size_0() {
     let upper = Upper::created(RwLayout::LogStructured, 0).await;
     let file = upper.open(vec![]).await.unwrap();
     assert_message(
-        &refused(stack_files(&file, &lower, false).await.map(drop)),
+        &refused(stack_files(file, &lower, false).await.map(drop)),
         "stack_files: the virtual size of the write file is 0; create the write file with \
          the virtual size of the volume",
     );
@@ -643,8 +644,9 @@ async fn stack_files_reads_the_lower_layers_and_writes_the_write_file() {
     file.set_max_io_size(8192).unwrap();
     file.set_prealloc_chunk_size(MIB);
     let group_commit_size = file.get_index_group_commit_size();
+    let uuid = file.get_uuid(0).unwrap();
 
-    let stacked = stack_files(&file, &lower, true).await.unwrap();
+    let stacked = stack_files(file, &lower, true).await.unwrap();
     assert_eq!(stacked.size().await.unwrap(), 2 * MIB);
     assert_eq!(stacked.get_max_io_size(), 8192);
     assert_eq!(stacked.get_index_group_commit_size(), group_commit_size);
@@ -652,7 +654,7 @@ async fn stack_files_reads_the_lower_layers_and_writes_the_write_file() {
     // The lower layers newest first, then the write file.
     assert_eq!(stacked.get_uuid(0).unwrap(), ids[1]);
     assert_eq!(stacked.get_uuid(1).unwrap(), ids[0]);
-    assert_eq!(stacked.get_uuid(2).unwrap(), file.get_uuid(0).unwrap());
+    assert_eq!(stacked.get_uuid(2).unwrap(), uuid);
 
     assert_eq!(stacked.read_at(0, 4096).await.unwrap()[..], [1; BLOCK]);
     assert_eq!(stacked.read_at(4096, 4096).await.unwrap()[..], [2; BLOCK]);
@@ -668,7 +670,7 @@ async fn stack_files_with_check_order_takes_one_lower_layer() {
     let lower = open_files_ro(&[base]).await.unwrap();
     let upper = Upper::created(RwLayout::LogStructured, MIB).await;
     let file = upper.open(vec![]).await.unwrap();
-    let stacked = stack_files(&file, &lower, true).await.unwrap();
+    let stacked = stack_files(file, &lower, true).await.unwrap();
     assert_eq!(stacked.read_at(0, 4096).await.unwrap()[..], [1; BLOCK]);
 }
 
@@ -682,7 +684,7 @@ async fn stack_files_with_check_order_takes_a_right_chain_of_three_layers() {
     let lower = open_files_ro(&[base, mid, top]).await.unwrap();
     let upper = Upper::created(RwLayout::LogStructured, MIB).await;
     let file = upper.open(vec![]).await.unwrap();
-    let stacked = stack_files(&file, &lower, true).await.unwrap();
+    let stacked = stack_files(file, &lower, true).await.unwrap();
     for (offset, byte) in [(0, 1), (4096, 2), (8192, 3)] {
         assert_eq!(
             stacked.read_at(offset, 4096).await.unwrap()[..],
@@ -734,7 +736,7 @@ async fn stack_checked(layers: &[Arc<dyn VirtualFile>]) -> Result<()> {
     let lower = open_files_ro(layers).await.unwrap();
     let upper = Upper::created(RwLayout::LogStructured, MIB).await;
     let file = upper.open(vec![]).await.unwrap();
-    stack_files(&file, &lower, true).await.map(drop)
+    stack_files(file, &lower, true).await.map(drop)
 }
 
 #[tokio::test]
@@ -838,7 +840,7 @@ async fn stack_files_without_check_order_takes_the_nil_uuid_as_a_parent() {
     let lower = open_files_ro(&nil_parent_over_no_uuid(&dir)).await.unwrap();
     let upper = Upper::created(RwLayout::LogStructured, MIB).await;
     let file = upper.open(vec![]).await.unwrap();
-    let stacked = stack_files(&file, &lower, false).await.unwrap();
+    let stacked = stack_files(file, &lower, false).await.unwrap();
     for (offset, byte) in [(0, 1), (4096, 2)] {
         assert_eq!(
             stacked.read_at(offset, 4096).await.unwrap()[..],
@@ -1404,7 +1406,7 @@ async fn seek_data_returns_the_length_of_the_list_it_is_given() {
 fn the_futures_of_the_opens_the_stack_and_the_reads_are_send() {
     fn require_send<T: Send>(_: T) {}
     fn require_spawnable<T: Send + 'static>(_: T) {}
-    fn of_a_stack(upper: &LSMTFile, lower: &LSMTReadOnlyFile) {
+    fn of_a_stack(upper: LSMTFile, lower: &LSMTReadOnlyFile) {
         require_send(stack_files(upper, lower, true));
         require_send(lower.read_at(0, 0));
         require_send(lower.read_at_into(0, &mut []));
@@ -1418,4 +1420,279 @@ fn the_futures_of_the_opens_the_stack_and_the_reads_are_send() {
     require_send(open_file_ro(file.clone()));
     require_send(open_file_index(file.clone()));
     require_send(is_lsmt(file));
+}
+
+/// The sectors of one step of a read are counted in 32 bits. A step of 2^41 bytes is 2^32
+/// sectors, which is 0 in 32 bits: the step would read as zeros.
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn a_step_of_a_read_counts_all_of_its_sectors() {
+    for size in [1usize << 41, (1 << 41) + 4096, usize::MAX - 4095] {
+        let (step, sectors) = read_step(size, size);
+        assert!(step > 0 && step.is_multiple_of(4096), "{size}: {step}");
+        assert_eq!(u64::from(sectors) * SECTOR, step as u64, "{size}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// layers of different sizes
+// ---------------------------------------------------------------------------
+
+/// Every sector that `seek_data` reports for the whole of a range far past every layer.
+fn sectors_of(segments: &[Segment]) -> Vec<u64> {
+    segments
+        .iter()
+        .flat_map(|segment| segment.offset..segment.end())
+        .collect()
+}
+
+/// A base of 4 MiB with data at 3 MiB, and a layer of 2 MiB over it.
+fn shrunk(dir: &TempDir) -> [Arc<dyn VirtualFile>; 2] {
+    let data = [7u8; BLOCK];
+    let base = layer(
+        dir,
+        "base",
+        4 * MIB,
+        &[(3 * MIB, &data)],
+        Uuid::now_v7(),
+        None,
+    );
+    let small = layer(dir, "small", 2 * MIB, &[], Uuid::now_v7(), None);
+    [base, small]
+}
+
+#[tokio::test]
+async fn what_a_smaller_layer_cut_off_reads_as_zeros_through_a_larger_write_file() {
+    for kind in [
+        RwLayout::LogStructured,
+        RwLayout::HybridLogStructured,
+        RwLayout::Sparse,
+    ] {
+        let dir = TempDir::new().unwrap();
+        let lower = open_files_ro(&shrunk(&dir)).await.unwrap();
+        let upper = Upper::created(kind, 8 * MIB).await;
+        let file = upper.open(vec![]).await.unwrap();
+        let file = stack_files(file, &lower, false).await.unwrap();
+
+        let read = file.read_at(3 * MIB, BLOCK).await.unwrap();
+        assert!(read == vec![0u8; BLOCK], "{kind:?}");
+        let mut found = Vec::new();
+        file.seek_data(0, 8 * MIB, &mut found).await.unwrap();
+        assert_eq!(sectors_of(&found), Vec::<u64>::new(), "{kind:?}");
+        assert_eq!(
+            file.data_stat().await.unwrap().valid_data_size,
+            0,
+            "{kind:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_layer_over_a_smaller_one_does_not_bring_back_what_that_one_cut_off() {
+    let dir = TempDir::new().unwrap();
+    let [base, small] = shrunk(&dir);
+    let large = layer(&dir, "large", 8 * MIB, &[], Uuid::now_v7(), None);
+    let stack = open_files_ro(&[base, small, large]).await.unwrap();
+    assert!(stack.read_at(3 * MIB, BLOCK).await.unwrap() == vec![0u8; BLOCK]);
+    let mut found = Vec::new();
+    stack.seek_data(0, 8 * MIB, &mut found).unwrap();
+    assert_eq!(sectors_of(&found), Vec::<u64>::new());
+}
+
+#[tokio::test]
+async fn a_layer_shows_nothing_past_its_own_size() {
+    let dir = TempDir::new().unwrap();
+    let data = [7u8; BLOCK];
+    // The one write starts in the last half of the size of the layer and ends past it.
+    let at = MIB - BLOCK as u64 / 2;
+    let file = layer(&dir, "over", MIB, &[(at, &data)], Uuid::now_v7(), None);
+    let kept: Vec<u64> = (at / SECTOR..MIB / SECTOR).collect();
+
+    let index = open_file_index(file.clone()).await.unwrap();
+    assert_eq!(index.mappings().last().unwrap().end(), MIB / SECTOR);
+    let layer = open_file_ro(file).await.unwrap();
+    let mut found = Vec::new();
+    layer.seek_data(0, 8 * MIB, &mut found).unwrap();
+    assert_eq!(sectors_of(&found), kept);
+}
+
+/// The indexes of the layers, one at a time, are what `merge` and `stack_onto` are given
+/// by a caller that keeps a merged index and puts a layer on it.
+#[tokio::test]
+async fn a_merged_index_that_is_stacked_on_keeps_what_was_cut_off_hidden() {
+    let dir = TempDir::new().unwrap();
+    let [base, small] = shrunk(&dir);
+    let large = layer(&dir, "large", 8 * MIB, &[], Uuid::now_v7(), None);
+    let base = open_file_index(base).await.unwrap();
+    let small = open_file_index(small).await.unwrap();
+    let large = open_file_index(large).await.unwrap();
+
+    let merged = ReadOnlyIndex::merge(&[&small, &base]).unwrap();
+    assert_eq!(merged.mappings(), []);
+    assert_eq!(large.stack_onto(&merged).unwrap().mappings(), []);
+    let stacked = small.stack_onto(&base).unwrap();
+    assert_eq!(large.stack_onto(&stacked).unwrap().mappings(), []);
+    // And a merged index is still cut by the layers that went into it when it is merged
+    // again.
+    assert_eq!(
+        ReadOnlyIndex::merge(&[&large, &merged]).unwrap().mappings(),
+        []
+    );
+}
+
+#[tokio::test]
+async fn a_sparse_upper_without_an_index_takes_no_stack_after_a_write_into_it() {
+    let dir = TempDir::new().unwrap();
+    let data = [7u8; BLOCK];
+    let base = layer(&dir, "base", MIB, &[(0, &data)], Uuid::now_v7(), None);
+    let lower = open_file_ro(base).await.unwrap();
+    let path = dir.path().join("sparse.data");
+    let file = Arc::new(LocalFile::new(&path).unwrap());
+    let upper = LSMTFile::create(file.clone(), None, MIB, true)
+        .await
+        .unwrap();
+    write_sparse_upper(&file, 0, &[9u8; 512]).await.unwrap();
+    let before = std::fs::read(&path).unwrap();
+    let err = refused(stack_files(upper, &lower, false).await.map(drop));
+    assert!(
+        chain(&err).contains("a sparse upper without an index file takes no lower layer"),
+        "{err}"
+    );
+    assert!(std::fs::read(&path).unwrap() == before);
+}
+
+const MODEL_SECTORS: u64 = 64;
+
+/// A number below `below` from a fixed list of numbers.
+fn roll(state: &mut u64, below: u64) -> u64 {
+    *state = state
+        .wrapping_mul(6_364_136_223_846_793_005)
+        .wrapping_add(1_442_695_040_888_963_407);
+    (*state >> 33) % below
+}
+
+/// Writes of one layer of a random stack, in order and apart: (sector, count, byte).
+fn random_writes(state: &mut u64) -> Vec<(u64, u64, u8)> {
+    let mut writes = Vec::new();
+    let mut at = roll(state, 24);
+    while at < MODEL_SECTORS {
+        let count = (1 + roll(state, 12)).min(MODEL_SECTORS - at);
+        writes.push((at, count, 1 + roll(state, 250) as u8));
+        at += count + roll(state, 24);
+    }
+    writes
+}
+
+/// The plain model of a stack: a layer with a size hides what lies past it in all that is
+/// under it, and shows nothing there itself. A size of 0 cuts nothing.
+fn put(model: &mut [Option<u8>], size: u64, writes: &[(u64, u64, u8)]) {
+    let end = if size == 0 { MODEL_SECTORS } else { size };
+    for sector in end..MODEL_SECTORS {
+        model[sector as usize] = None;
+    }
+    for &(at, count, byte) in writes {
+        for sector in at..(at + count).min(end) {
+            model[sector as usize] = Some(byte);
+        }
+    }
+}
+
+fn model_bytes(model: &[Option<u8>], size: u64) -> Vec<u8> {
+    model[..size as usize]
+        .iter()
+        .flat_map(|sector| [sector.unwrap_or(0); SECTOR as usize])
+        .collect()
+}
+
+fn model_data(model: &[Option<u8>]) -> Vec<u64> {
+    (0..MODEL_SECTORS)
+        .filter(|sector| model[*sector as usize].is_some())
+        .collect()
+}
+
+#[tokio::test]
+async fn random_stacks_of_layers_of_different_sizes_agree_with_a_plain_model() {
+    let mut state = 0x5eed_u64;
+    for round in 0..200 {
+        let dir = TempDir::new().unwrap();
+        let mut model = [None; MODEL_SECTORS as usize];
+        let mut files: Vec<Arc<dyn VirtualFile>> = Vec::new();
+        let mut size_of_stack = 0;
+        let mut stacked: Option<ReadOnlyIndex> = None;
+        for number in 0..1 + roll(&mut state, 4) {
+            // One size in five is 0; the first layer has a size.
+            let size = match roll(&mut state, 5) {
+                0 if number > 0 => 0,
+                _ => 8 * (1 + roll(&mut state, MODEL_SECTORS / 8)),
+            };
+            let writes = random_writes(&mut state);
+            let bytes: Vec<Vec<u8>> = writes
+                .iter()
+                .map(|&(_, count, byte)| vec![byte; (count * SECTOR) as usize])
+                .collect();
+            let at: Vec<(u64, &[u8])> = writes
+                .iter()
+                .zip(&bytes)
+                .map(|(write, bytes)| (write.0 * SECTOR, &bytes[..]))
+                .collect();
+            let name = format!("layer{number}");
+            let file = layer(&dir, &name, size * SECTOR, &at, Uuid::now_v7(), None);
+            put(&mut model, size, &writes);
+            if size > 0 {
+                size_of_stack = size;
+            }
+            let index = open_file_index(file.clone()).await.unwrap();
+            stacked = Some(match stacked {
+                None => index,
+                Some(lower) => index.stack_onto(&lower).unwrap(),
+            });
+            files.push(file);
+        }
+
+        let lower = open_files_ro(&files).await.unwrap();
+        let read = lower
+            .read_at(0, (size_of_stack * SECTOR) as usize)
+            .await
+            .unwrap();
+        assert!(read == model_bytes(&model, size_of_stack), "read {round}");
+        let mut found = Vec::new();
+        lower
+            .seek_data(0, MODEL_SECTORS * SECTOR, &mut found)
+            .unwrap();
+        assert_eq!(sectors_of(&found), model_data(&model), "seek {round}");
+        // One layer at a time gives the index of all of them at once.
+        assert_eq!(
+            stacked.unwrap().mappings(),
+            lower.index_view().unwrap().mappings(),
+            "stack_onto {round}"
+        );
+
+        let kind = match roll(&mut state, 3) {
+            0 => RwLayout::LogStructured,
+            1 => RwLayout::HybridLogStructured,
+            _ => RwLayout::Sparse,
+        };
+        let size = 8 * (1 + roll(&mut state, MODEL_SECTORS / 8));
+        let upper = Upper::created(kind, size * SECTOR).await;
+        let file = upper.open(vec![]).await.unwrap();
+        let file = stack_files(file, &lower, false).await.unwrap();
+        let mut writes = random_writes(&mut state);
+        writes.retain(|write| write.0 + write.1 <= size);
+        for &(at, count, byte) in &writes {
+            let bytes = vec![byte; (count * SECTOR) as usize];
+            file.write_at(at * SECTOR, &bytes).await.unwrap();
+        }
+        put(&mut model, size, &writes);
+        let read = file.read_at(0, (size * SECTOR) as usize).await.unwrap();
+        assert!(read == model_bytes(&model, size), "{kind:?} read {round}");
+        let mut found = Vec::new();
+        file.seek_data(0, MODEL_SECTORS * SECTOR, &mut found)
+            .await
+            .unwrap();
+        assert_eq!(
+            sectors_of(&found),
+            model_data(&model),
+            "{kind:?} seek {round}"
+        );
+    }
 }

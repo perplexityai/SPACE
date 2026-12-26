@@ -21,6 +21,17 @@ use crate::lsmt_index::index::{LogIndex, ReadOnlyIndex, Segment, SegmentMapping}
 
 const MAX_CONCURRENT_SEGMENT_READS: usize = 8;
 
+/// The most bytes of one step of a read: the most whole 4 KiB blocks whose sectors a
+/// `u32` counts.
+const MAX_READ_STEP: u64 = (u32::MAX as u64 * ALIGNMENT) / 4096 * 4096;
+
+/// The bytes that one step of a read takes, and the count of its sectors.
+pub(super) fn read_step(remaining: usize, max_io_size: usize) -> (usize, u32) {
+    let step = min(remaining, max_io_size);
+    let step = usize::try_from(MAX_READ_STEP).map_or(step, |most| step.min(most));
+    (step, (step as u64).div_ceil(ALIGNMENT) as u32)
+}
+
 pub struct LSMTReadOnlyFile {
     pub(super) index: Arc<dyn LogIndex>,
     pub(super) index_view: Option<Arc<ReadOnlyIndex>>,
@@ -47,7 +58,9 @@ impl LSMTReadOnlyFile {
             load_sealed_layer_index(&file, trailer.index_offset.get(), trailer.index_size.get())
                 .await?;
 
-        let index = Arc::new(ReadOnlyIndex::new(mappings)?);
+        let index = Arc::new(
+            ReadOnlyIndex::new(mappings)?.with_size(trailer.virtual_size.get() / ALIGNMENT),
+        );
         let uuid = parse_uuid_field(&trailer.uuid).unwrap_or_else(Uuid::nil);
 
         Ok(Self {
@@ -212,14 +225,14 @@ impl LSMTReadOnlyFile {
         }
 
         while remaining > 0 {
-            let step = min(remaining, max_io_size);
+            let (step, sectors) = read_step(remaining, max_io_size);
             let step_buf = buf
                 .get_mut(buf_pos..buf_pos + step)
                 .context("read step is past the buffer")?;
 
             let begin_blk = curr_offset / ALIGNMENT;
-            let count_blk = (step as u64).div_ceil(ALIGNMENT);
-            let query_segment = Segment::new(begin_blk, count_blk as u32);
+            let count_blk = u64::from(sectors);
+            let query_segment = Segment::new(begin_blk, sectors);
 
             let mut mappings: Vec<SegmentMapping> = Vec::new();
             self.index.lookup(query_segment, &mut mappings);

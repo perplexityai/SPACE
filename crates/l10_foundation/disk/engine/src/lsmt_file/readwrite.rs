@@ -564,6 +564,10 @@ impl LSMTFile {
             bail!("Cannot open a Sealed LSMT file in RW mode.");
         }
 
+        // Not in the ported source: what lies past the size of this layer stays hidden,
+        // also from a layer of a larger size that is put on the merge of these.
+        let size = header.virtual_size.get() / ALIGNMENT;
+        let lower_index = lower_index.map(|lower| lower.shared_with_size(size));
         let combo_index = ComboIndex::new(mutable_index, lower_index, rw_tag)?;
         let file_type = rw_layout.file_type();
         // After every refusal, so that an open that is refused changes no file.

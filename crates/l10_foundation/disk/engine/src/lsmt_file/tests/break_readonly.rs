@@ -878,7 +878,7 @@ async fn break_09_seek_data_returns_the_length_of_the_list_and_not_the_number_it
 }
 
 #[tokio::test]
-async fn break_10_seek_data_takes_offsets_inside_a_sector_and_is_not_cut_at_the_size() {
+async fn break_10_seek_data_takes_offsets_inside_a_sector_and_is_cut_at_the_size() {
     let dir = TempDir::new().unwrap();
     let ro = layer_with_a_record_past_the_size(&dir).await;
 
@@ -899,11 +899,11 @@ async fn break_10_seek_data_takes_offsets_inside_a_sector_and_is_not_cut_at_the_
         assert_eq!(segments, [segment], "{begin} to {end}");
     }
 
-    // `data_stat` looks up to the size; `seek_data` looks up to the end that it is given.
+    // A layer shows nothing past its size, also when the range that is asked for does.
     assert_eq!(ro.data_stat().valid_data_size, BLOCK_U64);
     let mut segments = Vec::new();
-    assert_eq!(ro.seek_data(0, MIB, &mut segments).unwrap(), 2);
-    assert_eq!(segments, [Segment::new(8, 8), Segment::new(64, 16)]);
+    assert_eq!(ro.seek_data(0, MIB, &mut segments).unwrap(), 1);
+    assert_eq!(segments, [Segment::new(8, 8)]);
     assert!(ro.read_at(32768, BLOCK).await.unwrap().is_empty());
 }
 
@@ -925,7 +925,7 @@ async fn break_04_check_order_refuses_two_lower_layers_in_the_wrong_order() {
     let file = upper.open(vec![]).await.unwrap();
 
     assert_message(
-        &refused(stack_files(&file, &lower, true).await.map(drop)),
+        &refused(stack_files(file, &lower, true).await.map(drop)),
         "layer 0 names no parent: its parent uuid field is empty, no uuid or the nil uuid, \
          and a layer lies under it",
     );
@@ -943,12 +943,13 @@ async fn break_05_check_order_refuses_a_wrong_middle_parent_and_a_wrong_order() 
     let mid = write_layer(&dir, "mid", MIB, &[(0, 2)], mid_id, Some(wrong_id));
     let top = write_layer(&dir, "top", MIB, &[(4096, 3)], top_id, Some(mid_id));
     let lower = open_files_ro(&[base, mid, top]).await.unwrap();
-    let err = refused(stack_files(&file, &lower, true).await.map(drop));
+    let err = refused(stack_files(file, &lower, true).await.map(drop));
     assert_message(
         &err,
         &format!("parent uuid mismatch at layer 2: got {base_id}, expected {wrong_id}"),
     );
-    let stacked = stack_files(&file, &lower, false).await.unwrap();
+    let file = upper.open(vec![]).await.unwrap();
+    let stacked = stack_files(file, &lower, false).await.unwrap();
     assert_eq!(stacked.read_at(0, BLOCK).await.unwrap()[..], [2; BLOCK]);
 
     // The middle layer names no parent, and it is given as the oldest: the wrong order.
@@ -960,7 +961,7 @@ async fn break_05_check_order_refuses_a_wrong_middle_parent_and_a_wrong_order() 
     let upper = Upper::created(RwLayout::LogStructured, MIB).await;
     let file = upper.open(vec![]).await.unwrap();
     assert_message(
-        &refused(stack_files(&file, &lower, true).await.map(drop)),
+        &refused(stack_files(file, &lower, true).await.map(drop)),
         &format!("parent uuid mismatch at layer 1: got {base_id}, expected {mid_id}"),
     );
 }
@@ -984,7 +985,7 @@ async fn break_11_stack_files_takes_a_write_file_smaller_or_larger_than_the_lowe
     // Smaller: the block of the lower layer at 1 MiB is past the size of the stack.
     let upper = Upper::created(RwLayout::LogStructured, MIB).await;
     let file = upper.open(vec![]).await.unwrap();
-    let stacked = stack_files(&file, &lower, false).await.unwrap();
+    let stacked = stack_files(file, &lower, false).await.unwrap();
     assert_eq!(stacked.size().await.unwrap(), MIB);
     assert_eq!(stacked.read_at(0, BLOCK).await.unwrap()[..], [1; BLOCK]);
     assert!(stacked.read_at(MIB, BLOCK).await.unwrap().is_empty());
@@ -992,7 +993,7 @@ async fn break_11_stack_files_takes_a_write_file_smaller_or_larger_than_the_lowe
     // Larger: the stack reads zeros past the size of the lower layer.
     let upper = Upper::created(RwLayout::LogStructured, 4 * MIB).await;
     let file = upper.open(vec![]).await.unwrap();
-    let stacked = stack_files(&file, &lower, false).await.unwrap();
+    let stacked = stack_files(file, &lower, false).await.unwrap();
     assert_eq!(stacked.size().await.unwrap(), 4 * MIB);
     assert_eq!(stacked.read_at(MIB, BLOCK).await.unwrap()[..], [1; BLOCK]);
     assert_eq!(

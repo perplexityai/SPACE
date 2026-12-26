@@ -270,7 +270,7 @@ async fn test_stack_files_with_sparse_upper_and_multiple_sparse_lowers() {
     let upper_dir = TempDir::new().unwrap();
     let (_, _, upper_lsmt) = create_sparse_lsmt_env(&upper_dir, vsize).await;
 
-    let stacked = stack_files(&upper_lsmt, &lower, false).await.unwrap();
+    let stacked = stack_files(upper_lsmt, &lower, false).await.unwrap();
     assert_eq!(stacked.file_type(), LSMTFileType::SparseReadWrite);
 
     let got0 = stacked.read_at(0, 4096).await.unwrap();
@@ -333,7 +333,7 @@ async fn test_stack_files_check_order_detects_uuid_chain_mismatch() {
         .await
         .unwrap();
 
-    let stacked = stack_files(&upper, &lower, true).await;
+    let stacked = stack_files(upper, &lower, true).await;
     assert!(stacked.is_err(), "check_order should reject UUID mismatch");
 }
 
@@ -634,6 +634,7 @@ async fn test_readonly_read_executes_disjoint_segments_concurrently_with_holes_a
 async fn test_readonly_read_waits_for_all_inflight_segments_before_returning_error() {
     struct ErrorAndDelayedFile {
         fail: bool,
+        failed: Arc<tokio::sync::Notify>,
         completed: Arc<std::sync::atomic::AtomicBool>,
     }
 
@@ -648,9 +649,12 @@ async fn test_readonly_read_waits_for_all_inflight_segments_before_returning_err
 
         async fn read_at_into(&self, _offset: u64, dst: &mut [u8]) -> Result<usize> {
             if self.fail {
+                self.failed.notify_one();
                 bail!("injected segment read error");
             }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            // Ends after the other read has failed, and not in the same poll.
+            self.failed.notified().await;
+            tokio::task::yield_now().await;
             dst.fill(0x5A);
             self.completed
                 .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -667,12 +671,15 @@ async fn test_readonly_read_waits_for_all_inflight_segments_before_returning_err
     }
 
     let sibling_completed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let failed = Arc::new(tokio::sync::Notify::new());
     let failing_layer: Arc<dyn VirtualFile> = Arc::new(ErrorAndDelayedFile {
         fail: true,
+        failed: failed.clone(),
         completed: sibling_completed.clone(),
     });
     let delayed_layer: Arc<dyn VirtualFile> = Arc::new(ErrorAndDelayedFile {
         fail: false,
+        failed,
         completed: sibling_completed.clone(),
     });
 
@@ -724,7 +731,8 @@ async fn test_readonly_read_caps_in_flight_segment_concurrency() {
                 + 1;
             self.peak
                 .fetch_max(active, std::sync::atomic::Ordering::SeqCst);
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            // The reads that are started together are all counted before one ends.
+            tokio::task::yield_now().await;
             dst.fill(((offset / 4096) & 0xff) as u8);
             self.current
                 .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);

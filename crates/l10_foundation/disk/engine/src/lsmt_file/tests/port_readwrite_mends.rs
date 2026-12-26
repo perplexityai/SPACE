@@ -406,19 +406,13 @@ async fn a_refused_open_keeps_a_torn_index_tail() {
 async fn a_stacked_write_file_keeps_its_uuid() {
     let dir = TempDir::new().unwrap();
     let first = write_layer(&dir, "first", MIB, &[(0, 1)], Uuid::now_v7(), None);
-    let second = write_layer(&dir, "second", MIB, &[(0, 2)], Uuid::now_v7(), None);
     let first = open_file_ro(first).await.unwrap();
-    let second = open_file_ro(second).await.unwrap();
     let upper = Upper::created(LOG, MIB).await;
     let old = upper.open(vec![]).await.unwrap();
     let uuid = old.get_uuid(0).unwrap();
 
-    let stacked = stack_files(&old, &first, false).await.unwrap();
+    let stacked = stack_files(old, &first, false).await.unwrap();
     assert_eq!(stacked.get_uuid(1).unwrap(), uuid);
-    // A refusal of a write file that has lower layers is right too.
-    if let Ok(again) = stack_files(&stacked, &second, false).await {
-        assert_eq!(again.get_uuid(1).unwrap(), uuid);
-    }
 }
 
 #[tokio::test]
@@ -430,10 +424,10 @@ async fn a_second_stack_does_not_lose_the_first_layer() {
     let second = open_file_ro(second).await.unwrap();
     let upper = Upper::created(LOG, MIB).await;
     let old = upper.open(vec![]).await.unwrap();
-    let stacked = stack_files(&old, &first, false).await.unwrap();
+    let stacked = stack_files(old, &first, false).await.unwrap();
     assert_eq!(byte_at(&stacked, 0).await, 1, "the first stack");
 
-    let err = refused(stack_files(&stacked, &second, false).await);
+    let err = refused(stack_files(stacked, &second, false).await);
     assert_message(&err, "stack_files: the write file has lower layers already");
 }
 

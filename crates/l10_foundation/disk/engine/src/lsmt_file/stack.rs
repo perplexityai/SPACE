@@ -9,6 +9,7 @@ use super::readwrite::LSMTFile;
 use super::types::*;
 use crate::lsmt_file::error::Result;
 use crate::lsmt_file::error::{Context, FileError, ensure};
+use crate::lsmt_file::types::ALIGNMENT;
 use futures_util::stream::{self, StreamExt};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -79,7 +80,9 @@ async fn merge_readonly_indexes(
     .map(|(layer_index, (file, metadata))| async move {
         let result = load_sealed_layer_index(&file, metadata.index_offset, metadata.index_size)
             .await
-            .and_then(|mappings| Ok(ReadOnlyIndex::new(mappings)?));
+            .and_then(|mappings| {
+                Ok(ReadOnlyIndex::new(mappings)?.with_size(metadata.virtual_size / ALIGNMENT))
+            });
         (layer_index, result)
     })
     .buffer_unordered(files.len().min(PARALLEL_LOAD_INDEX))
@@ -191,10 +194,10 @@ async fn verify_layer_order(
 // [top layer, top - 1 layer, ... , bottom layer].
 // Top means the newest (the direct parent of upper) and the bottom means the oldest (base layer).
 /// The returned file opens the files of `upper_layer` again, after its write tasks have
-/// ended. Do not write `upper_layer` after this call: the two would give out the same
-/// places of the files.
+/// ended. It takes `upper_layer`, also when it refuses: two objects over the same files
+/// would give out the same places of them.
 pub async fn stack_files(
-    upper_layer: &LSMTFile,
+    upper_layer: LSMTFile,
     lower_layers: &LSMTReadOnlyFile,
     check_order: bool,
 ) -> Result<LSMTFile> {
@@ -249,7 +252,7 @@ pub async fn open_file_index(file: Arc<dyn VirtualFile>) -> Result<ReadOnlyIndex
     let mappings =
         load_sealed_layer_index(&file, trailer.index_offset.get(), trailer.index_size.get())
             .await?;
-    Ok(ReadOnlyIndex::new(mappings)?)
+    Ok(ReadOnlyIndex::new(mappings)?.with_size(trailer.virtual_size.get() / ALIGNMENT))
 }
 
 pub async fn is_lsmt(file: Arc<dyn VirtualFile>) -> i32 {
