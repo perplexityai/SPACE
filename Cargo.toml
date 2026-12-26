@@ -317,6 +317,7 @@ members = [
     "crates/tools/metrics/workload",
     "crates/l10_foundation/ublk/uapi",
     "crates/l10_foundation/disk/engine",
+    "crates/l10_foundation/disk/merge",
 ]
 
 [workspace.package]
