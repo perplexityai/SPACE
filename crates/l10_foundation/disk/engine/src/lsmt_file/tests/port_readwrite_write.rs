@@ -611,7 +611,12 @@ struct Endless(Arc<LocalFile>);
 #[async_trait]
 impl VirtualFile for Endless {
     async fn read_at(&self, offset: u64, len: usize) -> Result<Bytes> {
-        self.0.read_at(offset, len).await
+        // Past the header the file is a hole: the open reads its last block.
+        if offset == 0 {
+            self.0.read_at(offset, len).await
+        } else {
+            Ok(Bytes::from(vec![0u8; len]))
+        }
     }
 
     async fn write_at(&self, offset: u64, data: &[u8]) -> Result<usize> {
@@ -627,11 +632,14 @@ impl VirtualFile for Endless {
 async fn open_refuses_a_data_file_size_that_has_no_next_sector() {
     let upper = Upper::created(RwLayout::LogStructured, MIB).await;
     let data = Arc::new(Endless(upper.data.clone()));
+    // A part of a record, which an open that succeeds cuts off.
+    upper.index.write_at(4096, &[0xa5; 9]).await.unwrap();
     let opened = LSMTFile::open(data, Some(upper.index.clone()), None, vec![]).await;
     assert_message(
         &refused(opened),
         "the data file size does not round up to a sector",
     );
+    assert_eq!(upper.index.size().await.unwrap(), 4096 + 9);
 }
 
 #[tokio::test]
