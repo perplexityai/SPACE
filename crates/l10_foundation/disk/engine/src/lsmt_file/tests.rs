@@ -18,6 +18,8 @@ mod port_freeze;
 mod port_header;
 mod port_io;
 #[cfg(target_os = "linux")]
+mod port_layer_digest;
+#[cfg(target_os = "linux")]
 mod port_local;
 #[cfg(target_os = "linux")]
 mod port_local_offload;
