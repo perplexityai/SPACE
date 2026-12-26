@@ -2327,6 +2327,57 @@ async fn an_attach_older_than_every_run_row_keeps_the_writer_on_its_node() {
     }
 }
 
+/// A writer on the home node worked, then one on another node, whose mount
+/// was reported or not. The start back home is not told to go on.
+async fn a_later_writer_elsewhere(rows_first: bool, worked: bool) {
+    let mut w = World::new().await;
+    let home = w.node;
+    if rows_first {
+        w.db.add_run_row(w.sandbox, home).await;
+    }
+    let first = w.mounted().await;
+    w.end(first.attachment_id).await.unwrap();
+    w.db.set_sandbox_node(w.sandbox, NodeId::new()).await;
+    let mut tx = w.db.begin().await;
+    let later = tx
+        .ensure_attachment(w.org, w.sandbox, w.volume, "b", SLOTS)
+        .await
+        .unwrap();
+    if worked {
+        let more = [path("/more")];
+        let request = w.request(w.volume, &more);
+        tx.request_mounts(&request).await.unwrap();
+        let answer = tx.confirm_mounted(more[0].mount_id, later.attachment_id);
+        assert_eq!(answer.await.unwrap(), MountAnswer::Done);
+    }
+    tx.commit().unwrap();
+    w.end(later.attachment_id).await.unwrap();
+    w.db.add_run_row(w.sandbox, home).await;
+    let volume_id = w.volume;
+    let elsewhere = Refusal::PinnedToAnotherNode { volume_id };
+    assert_eq!(refusal(started(&w, "c").await), elsewhere);
+}
+
+#[tokio::test]
+async fn a_later_unreported_writer_elsewhere_is_seen_with_rows_first() {
+    a_later_writer_elsewhere(true, false).await;
+}
+
+#[tokio::test]
+async fn a_later_worked_writer_elsewhere_is_seen_with_rows_first() {
+    a_later_writer_elsewhere(true, true).await;
+}
+
+#[tokio::test]
+async fn a_later_unreported_writer_elsewhere_is_seen_with_rows_later() {
+    a_later_writer_elsewhere(false, false).await;
+}
+
+#[tokio::test]
+async fn a_later_worked_writer_elsewhere_is_seen_with_rows_later() {
+    a_later_writer_elsewhere(false, true).await;
+}
+
 #[tokio::test]
 async fn an_open_attachment_of_an_ended_run_is_listed_as_left_over() {
     for has_rows in [true, false] {
