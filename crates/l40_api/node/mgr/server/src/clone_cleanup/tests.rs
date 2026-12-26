@@ -407,20 +407,16 @@ fn a_pinned_subvolume_is_deleted_when_no_mount_number_can_be_read() {
     assert!(destroy_pinned_subvolume(&pinned).unwrap());
 }
 
-/// `..` cannot be opened from a directory without search permission.
+/// `..` cannot be opened from what is not a directory, which stops root too.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_pinned_subvolume_is_deleted_when_the_directory_above_cannot_be_opened() {
-    use std::os::unix::fs::PermissionsExt;
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("pinned");
-    std::fs::create_dir(&path).unwrap();
+    std::fs::write(&path, b"").unwrap();
     let pinned = File::open(&path).unwrap();
-    let mode = |mode| std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode));
-    mode(0o600).unwrap();
     SUBVOLUMES.set(Some(Box::new(|_| Ok(true))));
     let deleted = destroy_pinned_subvolume(&pinned);
-    mode(0o700).unwrap();
     assert!(deleted.unwrap());
 }
 
