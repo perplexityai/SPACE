@@ -1,0 +1,21 @@
+-- no-transaction
+-- squawk-disable-assume-in-transaction
+-- Non-partial B-tree index on `data_plane_sessions.actor_user_id` backing the
+-- `data_plane_sessions_actor_user_id_fkey` (`ON DELETE SET NULL`) foreign key.
+-- Without this index, deleting a row from `users` forces a full sequential scan
+-- of `data_plane_sessions` in the RI trigger. `actor_user_id` is immutable
+-- after INSERT, so existing HOT updates on `data_plane_sessions` are unaffected.
+--
+-- Non-partial by design: the migration guard forbids partial indexes (see
+-- db/README.md). B-tree deduplication stores NULL entries compactly as posting
+-- lists.
+--
+-- CONCURRENTLY avoids blocking concurrent session writes during the index
+-- build; IF NOT EXISTS is omitted so an aborted build leaving an INVALID index
+-- is not silently recorded as applied. If a concurrent build fails, quiesce
+-- space-db-migrator, confirm no session is still building on
+-- public.data_plane_sessions, run this migration's down statement by hand, and
+-- rerun `space-db-migrator control-plane up`.
+-- squawk-ignore require-lock-timeout, require-statement-timeout, prefer-robust-stmts
+CREATE INDEX CONCURRENTLY idx_data_plane_sessions_actor_user_id
+    ON public.data_plane_sessions USING btree (actor_user_id);
