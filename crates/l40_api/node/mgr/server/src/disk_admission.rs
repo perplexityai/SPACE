@@ -114,7 +114,8 @@ impl DiskAdmission {
         // Observe the hold before sampling bytes: recovery publishes the known
         // charge before releasing its hold. The reverse order can miss both.
         let unknown = self.unknown_reservations.load(Ordering::Acquire);
-        // Likewise before the listed volumes: a release follows its listing.
+        // Read first, because a volume's room is released only after a listing
+        // counts it: read after the evaluation, it could be in neither.
         let pending_volumes = self.pending_volume_bytes.load(Ordering::Acquire);
         let mut decision = self.handle.evaluate(self.pending_reservation_bytes());
         decision.volume_unwritten_bytes = decision

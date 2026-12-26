@@ -225,3 +225,38 @@ fn list_root(
     }
     listed
 }
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use std::os::fd::AsRawFd as _;
+
+    use super::*;
+
+    /// Puts `/dev/null` in place of the open handle of the root, so that the
+    /// read of its next entry fails.
+    fn break_the_listing(volume: &Path) -> io::Result<u64> {
+        let root = volume.parent().ok_or_else(|| invalid("no root"))?;
+        let root = root.canonicalize()?;
+        let null = fs::File::open("/dev/null")?;
+        for handle in fs::read_dir("/proc/self/fd")?.flatten() {
+            if fs::read_link(handle.path()).is_ok_and(|to| to == root) {
+                let fd = handle.file_name().to_str().and_then(|fd| fd.parse().ok());
+                let fd = fd.ok_or_else(|| invalid("a handle with no number"))?;
+                // SAFETY: both numbers name open files, and the handle stays open.
+                assert_eq!(unsafe { libc::dup2(null.as_raw_fd(), fd) }, fd);
+            }
+        }
+        Ok(7)
+    }
+
+    #[test]
+    fn a_root_with_an_entry_that_cannot_be_read_is_unlisted() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join("a")).unwrap();
+        let listed = list_root(root.path(), &VolumeFiles::default(), 1, break_the_listing);
+        assert!(listed.unlisted);
+        assert_eq!(listed.unwritten_bytes, 7);
+        assert_eq!(listed.unreadable_entries, 1);
+        assert!(listed.counted.is_empty());
+    }
+}
