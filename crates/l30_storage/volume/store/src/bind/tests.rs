@@ -430,7 +430,7 @@ pub(crate) async fn slot_of(
 /// A volume that the attachment or mount tables show in use takes no
 /// reservation, although its state word says `available` and it is past its
 /// lifetime. The same holds when the row is committed while the reservation
-/// waits for the volume.
+/// waits for the volume, and then also for a volume within its lifetime.
 #[tokio::test]
 async fn reserve_volume_refuses_a_volume_with_an_open_attachment_or_mount() -> TestResult {
     let attachment = sql!(
@@ -443,15 +443,19 @@ async fn reserve_volume_refuses_a_volume_with_an_open_attachment_or_mount() -> T
          VALUES ($1, $3, '/data', 'volume', $2, 'write', $1)"
     );
     let mut answers = Vec::new();
-    for (case, open, waits) in [
-        ("attachment", attachment, false),
-        ("mount", mount, false),
-        ("attachment while waiting", attachment, true),
-        ("mount while waiting", mount, true),
+    for (case, open, waits, aged) in [
+        ("attachment", attachment, false, true),
+        ("mount", mount, false, true),
+        ("attachment while waiting", attachment, true, true),
+        ("mount while waiting", mount, true, true),
+        ("fresh, attachment while waiting", attachment, true, false),
+        ("fresh, mount while waiting", mount, true, false),
     ] {
         let db = test_db().await?;
         insert(&db.pool, id(1)).await?;
-        backdate(&db.pool, id(1), HOUR).await?;
+        if aged {
+            backdate(&db.pool, id(1), HOUR).await?;
+        }
         let mut holder = db.pool.begin().await?;
         sqlx::query(open)
             .bind(Uuid::now_v7())
@@ -491,6 +495,74 @@ async fn reserve_volume_refuses_a_volume_with_an_open_attachment_or_mount() -> T
             ("mount", refused, true),
             ("attachment while waiting", refused, true),
             ("mount while waiting", refused, true),
+            ("fresh, attachment while waiting", refused, true),
+            ("fresh, mount while waiting", refused, true),
+        ]
+    );
+    Ok(())
+}
+
+/// A volume past its lifetime whose last hold ends while the reservation waits
+/// for the volume is expired: the reservation does not find it, and writes no
+/// mount and no slot.
+#[tokio::test]
+async fn reserve_volume_finds_no_old_volume_whose_hold_ends_during_the_wait() -> TestResult {
+    let attachment = (
+        sql!(
+            "INSERT INTO volume_attachments (id, volume_id, sandbox_id, access, slot)
+             VALUES ($1, $2, $3, 'write', 0)"
+        ),
+        sql!("UPDATE volume_attachments SET detached_at = now()"),
+    );
+    let mount = (
+        sql!(
+            "INSERT INTO sandbox_mounts
+                 (id, sandbox_id, path, source_type, volume_id, access, operation_id)
+             VALUES ($1, $3, '/data', 'volume', $2, 'write', $1)"
+        ),
+        sql!("UPDATE sandbox_mounts SET unmounted_at = now()"),
+    );
+    let mut answers = Vec::new();
+    for (case, (open, close)) in [("attachment", attachment), ("mount", mount)] {
+        let db = test_db().await?;
+        insert(&db.pool, id(1)).await?;
+        backdate(&db.pool, id(1), HOUR).await?;
+        sqlx::query(open)
+            .bind(Uuid::now_v7())
+            .bind(id(1))
+            .bind(sandbox(1))
+            .execute(&db.pool)
+            .await?;
+        let mounts = mounts_of(&db.pool, id(1)).await?;
+        let mut holder = db.pool.begin().await?;
+        sqlx::query(sql!(
+            "SELECT 1 FROM volumes WHERE id = $1 FOR NO KEY UPDATE"
+        ))
+        .bind(id(1))
+        .execute(&mut *holder)
+        .await?;
+        sqlx::query(close).execute(&mut *holder).await?;
+        let pool = db.pool.clone();
+        let reserve = tokio::spawn(async move {
+            let mut tx = begin(&pool).await?;
+            let reserved = reservation(id(1), sandbox(2), operation(2), &[DATA]);
+            let answer = reserve_volume(&mut tx, &reserved).await?;
+            tx.commit().await?;
+            Ok::<_, DbError>(answer)
+        });
+        let waited = wait_until_blocked(&mut *holder, || reserve.is_finished()).await;
+        holder.commit().await?;
+        assert_eq!(waited, Ok(()), "{case}");
+        let answer = reserve.await??;
+        let untouched = mounts_of(&db.pool, id(1)).await? == mounts
+            && slot_of(&db.pool, id(1)).await?.is_none();
+        answers.push((case, answer, untouched));
+    }
+    assert_eq!(
+        answers,
+        [
+            ("attachment", Reserve::NotFound, true),
+            ("mount", Reserve::NotFound, true),
         ]
     );
     Ok(())
