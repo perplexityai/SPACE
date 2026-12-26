@@ -147,6 +147,34 @@ http_file(
     urls = ["https://curl.se/ca/cacert-2025-12-02.pem"],
 )
 
+# Public development TLS identity for //bazel/gateway:tls_authority_test.
+# Fetching it here, not in the test, gives it Bazel's download retries and
+# repository cache. Keep the revision and digests equal to ASSETS in
+# scripts/netgtw/traffic/tls-authority/run.py; the test checks the digests.
+http_file(
+    name = "tls_authority_identity_cert",
+    dev_dependency = True,
+    downloaded_file_path = "cert.pem",
+    sha256 = "0294b5beca73f9509197621194cf68926fcf96f90f7c1b0bbd8de2372accd1fe",
+    urls = ["https://raw.githubusercontent.com/appcove/127-0-0-1.dev/ed2033f452f389d6701d564123e440ed118543b8/cert.pem"],
+)
+
+http_file(
+    name = "tls_authority_identity_key",
+    dev_dependency = True,
+    downloaded_file_path = "key.pem",
+    sha256 = "38d486a39fc236573de43d463fcd74ed94c74a041f743c2d0a4f05d6a6357ef2",
+    urls = ["https://raw.githubusercontent.com/appcove/127-0-0-1.dev/ed2033f452f389d6701d564123e440ed118543b8/key.pem"],
+)
+
+http_file(
+    name = "tls_authority_identity_license",
+    dev_dependency = True,
+    downloaded_file_path = "LICENSE",
+    sha256 = "0a95cdc913f29607f99ef2c520d413e49c839d9ec15117e3ef9724bb1dbf8a72",
+    urls = ["https://raw.githubusercontent.com/appcove/127-0-0-1.dev/ed2033f452f389d6701d564123e440ed118543b8/LICENSE"],
+)
+
 http_file(
     name = "grpc_health_probe_linux_amd64",
     dev_dependency = True,
