@@ -272,6 +272,20 @@ fn the_mark_is_refused_in_every_phase_but_stopping() {
 }
 
 #[test]
+fn what_is_kept_of_a_replaced_record_is_both_fields_or_neither() {
+    for field in ["replaced_owner_tag", "replaced_bind_counter"] {
+        let one = format!("{{\"version\":1,\"{field}\":1,");
+        let text = TEXT.replacen("{\"version\":1,", &one, 1);
+        assert_ne!(text, TEXT);
+        assert_eq!(
+            how(decode(text.as_bytes())),
+            Malformed::OtherBytes,
+            "{field}"
+        );
+    }
+}
+
+#[test]
 fn another_version_is_refused_with_its_number_before_the_rest_is_read() {
     for found in [0, 2, u64::from(u32::MAX), u64::from(u32::MAX) + 1, u64::MAX] {
         let in_record = TEXT.replace("\"version\":1", &format!("\"version\":{found}"));
@@ -281,6 +295,9 @@ fn another_version_is_refused_with_its_number_before_the_rest_is_read() {
             assert_refused!(refused, RecordError::UnsupportedVersion { found: it } if it == found);
         }
     }
+    // A field of this version beside the record is not read before that.
+    let other = decode(br#"{"version":2,"replaced_owner_tag":"later"}"#);
+    assert_refused!(other, RecordError::UnsupportedVersion { found: 2 });
     for version in "-1 1.0 1.5 1e0 \"1\" null [1] 18446744073709551616".split(' ') {
         let refused = with_field("version", "1", |_| format!("\"version\":{version},"));
         assert_eq!(how(refused), Malformed::Parse, "{version}");
