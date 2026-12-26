@@ -342,12 +342,13 @@ fn a_digest_is_64_lower_case_hex_characters_for_the_check_and_for_a_read() {
 #[test]
 fn a_change_under_another_identity_is_refused_and_writes_nothing() {
     type Verb = fn(&RecordDir, &Identity<'_>) -> Result<(), RecordError>;
-    let verbs: [Verb; 5] = [
+    let verbs: [Verb; 6] = [
         |dir, identity| dir.set_phase(identity, Phase::Serving),
         |dir, identity| dir.set_list_version(identity, 9),
         |dir, identity| dir.note_recovery(identity, 5).map(drop),
         |dir, identity| dir.seal(identity, id(1000), sealed(1000), next(1001)),
         |dir, identity| dir.remove(identity),
+        |dir, identity| dir.remove_stored(identity).map(drop),
     ];
     let start = record(1);
     let (temp, dir) = with(&start);
