@@ -1116,12 +1116,14 @@ pub trait VolumeSteps: Send {
     /// its token stays; the sandbox's other open attachments are ended, and
     /// [`Attached::ended`] names them. When every one is reused and none is
     /// ended the answer is [`Attach::AlreadyDone`], so the same call twice
-    /// gives the same ids. A volume marked for delete is
+    /// gives the same ids. Such a repeat does not look at `saved`: it answers
+    /// so also after a saved state has ended. A volume marked for delete is
     /// [`Refusal::VolumeUnavailable`], on a repeat too.
     ///
     /// Volumes in `saved` (a resume) must be on that layer and get that slot;
-    /// the rest get the lowest free slot. A `saved` entry whose saved state
-    /// has ended is refused with [`Refusal::SavedStateEnded`].
+    /// the rest get the lowest free slot. A call that is not such a repeat
+    /// refuses a `saved` entry whose saved state has ended with
+    /// [`Refusal::SavedStateEnded`].
     ///
     /// The caller checks the claim token of its operation in the same
     /// transaction; a finished operation returns its stored answer and does
@@ -1373,8 +1375,10 @@ pub trait VolumeSteps: Send {
     ) -> step!('a, SandboxVolumesDeleted);
 
     /// For the periodic check, in attachment id order: the open attachments of
-    /// sandboxes that are gone or have no active run. Never those of a sandbox
-    /// with no run rows at all, or one with `managed_by = 'space'`. Listing
+    /// sandboxes that are gone or have no active run. Those of a gone sandbox
+    /// are listed also when it has no run rows. Never those of a sandbox that
+    /// still has its row and has no run rows at all, or one that has its row
+    /// and `managed_by = 'space'`. Listing
     /// ends nothing, and the caller must not end what it lists while the
     /// machine is alive.
     fn sandboxes_with_leftover_volumes<'a>(

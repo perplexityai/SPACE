@@ -488,6 +488,15 @@ async fn a_volume_with_data_is_not_added_while_running() {
     );
 }
 
+/// Polls `call` once: true when it has to wait.
+async fn waits(call: &mut (impl Future + Unpin)) -> bool {
+    tokio::select! {
+        biased;
+        _ = call => false,
+        () = std::future::ready(()) => true,
+    }
+}
+
 #[tokio::test]
 async fn two_calls_at_once_make_one_row_and_a_lost_claim_makes_none() {
     let w = World::new().await;
@@ -512,8 +521,13 @@ async fn two_calls_at_once_make_one_row_and_a_lost_claim_makes_none() {
         tx.commit().unwrap();
         row
     };
-    let (one, two) = tokio::join!(attach(), attach());
-    assert_eq!(two, one);
+    let mut first = w.db.begin().await;
+    let one = first.ensure_attachment(w.org, w.sandbox, w.volume, &w.vm, SLOTS);
+    let one = one.await.unwrap();
+    let mut second = std::pin::pin!(attach());
+    assert!(waits(&mut second).await);
+    first.commit().unwrap();
+    assert_eq!(second.await, one);
     assert_eq!(w.db.rows().await.attachments.len(), 1);
 
     // The operation failed and closed its rows: a late copy attaches nothing.
@@ -552,8 +566,12 @@ async fn a_start_keeps_its_rows_until_the_old_vm_is_ended() {
     };
 
     // Two starts at once: one wins, and the other is told what is open.
-    let (first, second) = tokio::join!(attach("a"), attach("b"));
-    let first = first.unwrap();
+    let mut tx = w.db.begin().await;
+    let first = tx.attach_for_start(w.start("a")).await.unwrap();
+    let mut second = std::pin::pin!(attach("b"));
+    assert!(waits(&mut second).await);
+    tx.commit().unwrap();
+    let second = second.await;
     let open = first[0].attachment_id;
     let held = Refusal::UnsavedAttachmentOpen {
         volume_id: w.volume,
