@@ -539,13 +539,18 @@ async fn mutex_timeout_closes_passive_readiness_and_keeps_waiting() {
         )
         .await
     });
-    tokio::time::sleep(Duration::from_millis(50)).await;
-
-    assert!(!waiter.is_finished());
-    assert_eq!(
-        health_status(&health_path, "readiness").await,
-        ServingStatus::NotServing,
-        "an exhausted passive budget must fail closed without restarting"
+    // The budget starts when the waiter first runs, which a loaded machine can
+    // delay, so wait for the change instead of sleeping past the budget.
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while health_status(&health_path, "readiness").await != ServingStatus::NotServing {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("an exhausted passive budget must fail closed");
+    assert!(
+        !waiter.is_finished(),
+        "failing closed must not restart the waiter"
     );
 
     drop(predecessor_mutex);
