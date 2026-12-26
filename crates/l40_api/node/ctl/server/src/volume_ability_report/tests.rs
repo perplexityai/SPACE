@@ -12,7 +12,6 @@ fn only_every_input_being_true_serves_s3_volumes() {
                         node_manager,
                         node_api,
                         device_check,
-                        node_api_expires: None,
                     };
                     let every_input_true = parts
                         == VolumeParts {
@@ -20,7 +19,6 @@ fn only_every_input_being_true_serves_s3_volumes() {
                             node_manager: Some(true),
                             node_api: Some(true),
                             device_check: Some(true),
-                            node_api_expires: None,
                         };
                     assert_eq!(serves_s3_volumes(parts), every_input_true, "{parts:?}");
                 }
@@ -35,6 +33,8 @@ enum Reply {
     Says(bool),
     Fails(tonic::Code),
     Hangs,
+    /// Says yes after a second.
+    Slow,
 }
 
 impl Reply {
@@ -43,6 +43,10 @@ impl Reply {
             Self::Says(bit) => Ok(Response::new(answer(bit))),
             Self::Fails(code) => Err(Status::new(code, "no answer")),
             Self::Hangs => std::future::pending().await,
+            Self::Slow => {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                Ok(Response::new(answer(true)))
+            }
         }
     }
 }
@@ -184,13 +188,16 @@ impl VolumePartSources for AnswersOnce {
             node_manager: Some(true),
             node_api: Some(true),
             device_check: Some(true),
-            node_api_expires: None,
         }
+    }
+
+    fn node_api_serves(&self) -> bool {
+        true
     }
 }
 
-fn holds(answer: Option<VolumeAbility>) -> Option<bool> {
-    answer.map(VolumeAbility::holds)
+fn holds(answer: Option<VolumeAbility>, sources: &dyn VolumePartSources) -> Option<bool> {
+    answer.map(|ability| ability.holds(sources))
 }
 
 /// The last answer stands in while a read is under way, but only for one wait
@@ -202,13 +209,19 @@ async fn a_hung_read_leaves_the_last_answer_only_for_a_while() {
     let reads = || once.0.load(std::sync::atomic::Ordering::SeqCst);
     let sources: Arc<dyn VolumePartSources> = once.clone();
     let mut answer = VolumeAnswer::default();
-    assert_eq!(holds(answer.current(interval).await), None);
+    assert_eq!(
+        holds(answer.current(&*sources, interval).await, &*sources),
+        None
+    );
 
     // The next pass takes a read that has ended and starts another.
     answer.start(&sources).await;
     tokio::task::yield_now().await;
     answer.start(&sources).await;
-    assert_eq!(holds(answer.current(interval).await), Some(true));
+    assert_eq!(
+        holds(answer.current(&*sources, interval).await, &*sources),
+        Some(true)
+    );
     assert_eq!(reads(), 2);
 
     // At most one read is under way, however many passes go by.
@@ -216,9 +229,15 @@ async fn a_hung_read_leaves_the_last_answer_only_for_a_while() {
     tokio::task::yield_now().await;
     assert_eq!(reads(), 2);
     tokio::time::advance(ANSWER_TIMEOUT + interval - Duration::from_millis(1)).await;
-    assert_eq!(holds(answer.current(interval).await), Some(true));
+    assert_eq!(
+        holds(answer.current(&*sources, interval).await, &*sources),
+        Some(true)
+    );
     tokio::time::advance(Duration::from_millis(1)).await;
-    assert_eq!(holds(answer.current(interval).await), Some(false));
+    assert_eq!(
+        holds(answer.current(&*sources, interval).await, &*sources),
+        Some(false)
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -243,30 +262,51 @@ async fn node_apis_report_counts_only_while_it_is_recent() {
     }
 }
 
-/// A true answer rests on node-api's report, so it ends when the report does,
-/// however recent the read that used it. That holds for one already given out.
+/// A read slower than the rest of its pass leaves the pass the answer of the
+/// one before. That answer stays true while node-api keeps reporting, and ends,
+/// also where it was already given out, when node-api stops or says no.
 #[tokio::test(start_paused = true)]
-async fn an_answer_ends_when_node_apis_report_does() {
+async fn a_slow_reads_answer_lasts_while_node_api_reports() {
     let interval = Duration::from_secs(60);
     let node_api = Arc::new(NodeApiReport::default());
     node_api.record(true);
-    tokio::time::advance(NODE_API_REPORT_LIFETIME - Duration::from_secs(1)).await;
     let sources: Arc<dyn VolumePartSources> = Arc::new(NodeProcessVolumeParts {
         calls: FakeCalls {
-            sandbox_manager: Reply::Says(true),
+            sandbox_manager: Reply::Slow,
             node_manager: Reply::Says(true),
             device_check: Some(true),
         },
-        node_api,
+        node_api: Arc::clone(&node_api),
     });
     let mut answer = VolumeAnswer::default();
     answer.start(&sources).await;
+    assert_eq!(
+        holds(answer.current(&*sources, interval).await, &*sources),
+        None
+    );
 
-    let given = answer.current(interval).await;
-    assert_eq!(holds(given), Some(true));
-    tokio::time::advance(Duration::from_millis(999)).await;
-    assert_eq!(holds(given), Some(true));
+    for _pass in 0..3 {
+        tokio::time::sleep(interval).await;
+        node_api.record(true);
+        answer.start(&sources).await;
+        let kept = answer.current(&*sources, interval).await;
+        assert_eq!(holds(kept, &*sources), Some(true));
+    }
+
+    // The last report was made just now; the read under way ends after it.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let given = answer.current(&*sources, interval).await;
+    let left = NODE_API_REPORT_LIFETIME - Duration::from_secs(2);
+    tokio::time::advance(left - Duration::from_millis(1)).await;
+    assert_eq!(holds(given, &*sources), Some(true));
     tokio::time::advance(Duration::from_millis(1)).await;
-    assert_eq!(holds(given), Some(false));
-    assert_eq!(holds(answer.current(interval).await), Some(false));
+    assert_eq!(holds(given, &*sources), Some(false));
+    // Not even as something that held a moment ago: no label is written for it.
+    let lapsed = answer.current(&*sources, interval).await;
+    assert_eq!(lapsed.map(VolumeAbility::was_true), Some(false));
+
+    node_api.record(true);
+    assert_eq!(holds(given, &*sources), Some(true));
+    node_api.record(false);
+    assert_eq!(holds(given, &*sources), Some(false));
 }

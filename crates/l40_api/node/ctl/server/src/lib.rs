@@ -1676,11 +1676,14 @@ impl NodeCtlWorker {
         if reconcile_node_objects && let Some(node_objects) = &mut self.node_objects {
             self.volume_answer.start(&self.volume_parts).await;
             node_objects.reconcile_node_objects().await;
-            let answer = self.volume_answer.current(self.poll_interval).await;
+            let answer = self
+                .volume_answer
+                .current(&*self.volume_parts, self.poll_interval)
+                .await;
             // Before the first answer the label stays as it is.
             if let Some(ability) = answer {
                 node_objects
-                    .reconcile_s3_volume_ability(ability.holds())
+                    .reconcile_s3_volume_ability(ability.was_true())
                     .await;
             }
             label_given = Some(answer.unwrap_or_default());
@@ -1920,7 +1923,7 @@ impl NodeCtlWorker {
         let reads_twin_metadata = twin_metadata_report::read(self.template_manager.clone()).await;
         let serves_s3_volumes = match label_given {
             Some(given) => {
-                let holds = given.holds();
+                let holds = given.holds(&*self.volume_parts);
                 // It can run out while the label is written or the status is
                 // read. The label then goes too.
                 if given.was_true()
@@ -1933,9 +1936,9 @@ impl NodeCtlWorker {
             }
             None => self
                 .volume_answer
-                .current(self.poll_interval)
+                .current(&*self.volume_parts, self.poll_interval)
                 .await
-                .is_some_and(volume_ability_report::VolumeAbility::holds),
+                .is_some_and(volume_ability_report::VolumeAbility::was_true),
         };
         Some(PublishedNodeStatus {
             scheduling_status: scheduling.status as i32,

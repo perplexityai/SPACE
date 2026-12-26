@@ -633,6 +633,10 @@ impl volume_ability_report::VolumePartSources for FixedVolumeParts {
     async fn read(&self) -> volume_ability_report::VolumeParts {
         self.0
     }
+
+    fn node_api_serves(&self) -> bool {
+        self.0.node_api == Some(true)
+    }
 }
 
 /// The published node-ctl status says the node serves S3-backed volumes only
@@ -646,7 +650,6 @@ async fn the_published_status_carries_the_s3_volume_ability() {
         node_manager: Some(true),
         node_api: Some(true),
         device_check: Some(true),
-        node_api_expires: None,
     };
     let one_part_unknown = volume_ability_report::VolumeParts {
         device_check: None,
@@ -689,7 +692,6 @@ async fn node_object_reconciles_are_given_the_s3_volume_ability() {
         node_manager: Some(true),
         node_api: Some(true),
         device_check: Some(true),
-        node_api_expires: None,
     }));
     let shutdown = CancellationToken::new();
     let task = tokio::spawn(worker.run(shutdown.child_token()));
@@ -891,7 +893,6 @@ async fn one_pass_labels_and_publishes_the_same_s3_volume_ability() {
         node_manager: Some(true),
         node_api: Some(true),
         device_check: Some(true),
-        node_api_expires: None,
     };
     let older_sandbox_manager = volume_ability_report::VolumeParts {
         sandbox_manager: None,
@@ -1036,8 +1037,11 @@ impl volume_ability_report::VolumePartSources for AnswersDuringReconciles {
             node_manager: Some(true),
             node_api: Some(true),
             device_check: Some(true),
-            node_api_expires: None,
         }
+    }
+
+    fn node_api_serves(&self) -> bool {
+        true
     }
 }
 
@@ -1120,6 +1124,25 @@ impl NodeObjectReconciles for SlowLabel {
     }
 }
 
+/// Every part says yes; node-api's report stops counting at the given time.
+struct NodeApiEnds(tokio::time::Instant);
+
+#[tonic::async_trait]
+impl volume_ability_report::VolumePartSources for NodeApiEnds {
+    async fn read(&self) -> volume_ability_report::VolumeParts {
+        volume_ability_report::VolumeParts {
+            sandbox_manager: Some(true),
+            node_manager: Some(true),
+            node_api: Some(true),
+            device_check: Some(true),
+        }
+    }
+
+    fn node_api_serves(&self) -> bool {
+        tokio::time::Instant::now() < self.0
+    }
+}
+
 /// An answer that expires while the Node is labelled is not published, and the
 /// label it gave is taken back in the same pass.
 #[tokio::test]
@@ -1134,13 +1157,10 @@ async fn an_ability_that_expires_while_the_node_is_labelled_is_taken_back() {
         .origin
         .set(tokio::time::Instant::now())
         .expect("set once");
-    worker.volume_parts = Arc::new(FixedVolumeParts(volume_ability_report::VolumeParts {
-        sandbox_manager: Some(true),
-        node_manager: Some(true),
-        node_api: Some(true),
-        device_check: Some(true),
-        node_api_expires: Some(tokio::time::Instant::now() + Duration::from_secs(1)),
-    }));
+    // One second of the report is left, and writing the label takes two.
+    worker.volume_parts = Arc::new(NodeApiEnds(
+        tokio::time::Instant::now() + Duration::from_secs(1),
+    ));
     let labels = Arc::new(std::sync::Mutex::new(Vec::new()));
     worker.node_objects = Some(Box::new(SlowLabel(labels.clone())));
 
