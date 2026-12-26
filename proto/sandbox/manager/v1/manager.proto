@@ -680,6 +680,25 @@ message StartRequest {
   // or default shape. Only a declared size can be refused for exceeding the
   // node's guest memory policy; anything else is clamped as before.
   bool memory_declared = 22;
+  // The cluster's reference for the policy the sandbox holds, as in
+  // SetNetworkPolicyRequest.expected_policy_ref. Start carries no policy, so
+  // the reference is compared with the sandbox's persisted effective policy
+  // (its override, else its template's default), read after a restore
+  // materializes the sandbox and before anything launches. The persisted
+  // reference must equal it, or be a cluster reference with the same scope
+  // and owner at a newer generation: a later write, which the gateway takes
+  // from its own policy pull. A cluster override at generation 0 matches a
+  // template-scope reference to the sandbox's template by digest, as on
+  // Create. A mismatch is FAILED_PRECONDITION with the
+  // policy-reference-mismatch marker. It says nothing about whether the
+  // sandbox is running or its disk is in place: a caller re-reads the current
+  // reference and retries, and a Start can then reattach or confirm the disk.
+  // A pool member, which holds no policy until adoption, is INVALID_ARGUMENT.
+  // Empty means unguarded: such a Start is refused when the sandbox's
+  // persisted cluster policy has forward rules, unless Template Manager sends
+  // it. An upgrade's Start (UpgradeRuntimeRequest.start) takes none: a
+  // non-empty one is INVALID_ARGUMENT.
+  string expected_policy_ref = 23;
 }
 
 message StartResponse {
@@ -694,6 +713,14 @@ message StartResponse {
   // when the activation installed no route identity.
   optional space.net.gateway.v1.SpaceApiRouteIdentity route_identity = 8;
   optional SandboxEffectiveShape effective_shape = 9;
+  // On a Start with expected_policy_ref, the reference of the persisted
+  // policy the Start checked, which can be newer than the expected one. A
+  // SetNetworkPolicy that lands while the Start runs may already have
+  // replaced that policy, and the gateway enforces the newer one once it is
+  // delivered, so this names what the Start checked, not what is enforced.
+  // Empty otherwise, and from a Sandbox Manager that predates the field,
+  // which a guarded caller treats as not guarded.
+  string accepted_policy_ref = 10;
 }
 
 message StopRequest {
@@ -1394,8 +1421,8 @@ message UpgradeRuntimeRequest {
   RuntimeUpgradeAuthorization authorization = 4;
   // The cold start the upgrade runs, with the route identity and start
   // context a Start would carry. It must name `sandbox_id`, block until guest
-  // readiness, and leave checkpoint, warm-start, restore-as-new and
-  // stopped-target fields unset.
+  // readiness, and leave checkpoint, warm-start, restore-as-new,
+  // stopped-target and expected_policy_ref fields unset.
   StartRequest start = 5;
   // Lifecycle after a verified boot: STARTED (or unspecified) leaves the new
   // execution running; STOPPED stops it again, unless the sandbox stopped,

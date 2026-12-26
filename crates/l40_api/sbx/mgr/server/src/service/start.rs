@@ -82,6 +82,7 @@ use tracing::Instrument;
 
 use crate::metrics::sandbox::memory_clamp::{MemoryClampCap, MemoryClampOperation};
 
+mod guarded_policy;
 pub(super) mod restore_staging;
 mod restore_upgrade_failure;
 
@@ -133,6 +134,12 @@ struct StartSandboxContext {
     /// Set only by the runtime upgrade operation, never from the wire; see
     /// [`StartAdmission::expected_node_execution`].
     expected_node_execution: Option<Option<pplx_space_sandbox_model::SandboxActivationAttemptId>>,
+    /// The reference the caller expects the sandbox's network policy to
+    /// have; checked before anything launches.
+    expected_policy_ref: Option<pplx_space_net_common::EffectiveNetworkPolicyRef>,
+    /// Set only from [`StartAdmission::refuses_unguarded_forward_rules`],
+    /// never from the wire, and cleared for Template Manager's Starts.
+    refuses_unguarded_forward_rules: bool,
 }
 
 /// What a `Start` from inside sandbox-manager may claim beyond the wire
@@ -145,6 +152,10 @@ pub(super) struct StartAdmission {
     /// claim refuses a sandbox another activation moved off it since.
     pub(super) expected_node_execution:
         Option<Option<pplx_space_sandbox_model::SandboxActivationAttemptId>>,
+    /// This is the Start RPC's own call, which is refused without an
+    /// expected policy reference when the sandbox's persisted cluster policy
+    /// has forward rules. Wakes, autostarts and upgrades leave it unset.
+    pub(super) refuses_unguarded_forward_rules: bool,
 }
 
 struct StartSandboxLookup {
@@ -467,6 +478,10 @@ impl StartSandboxContext {
             identity_free_direct_authority: IdentityFreeDirectActivationAuthority::Denied,
             runtime_upgrade: None,
             expected_node_execution: None,
+            expected_policy_ref: super::network_policy::expected_policy_ref(
+                &req.expected_policy_ref,
+            )?,
+            refuses_unguarded_forward_rules: false,
         })
     }
 }
@@ -1920,13 +1935,63 @@ impl SandboxManagerService {
         identity_free_direct_authority: IdentityFreeDirectActivationAuthority,
         admission: StartAdmission,
     ) -> Result<Response<StartResponse>, Status> {
+        let mut accepted_policy_ref = None;
+        let mut response = self
+            .boxed_start_checking_policy_ref(
+                req,
+                restrict_to_template_manager_owned,
+                identity_free_direct_authority,
+                admission,
+                &mut accepted_policy_ref,
+            )
+            .await?;
+        if let Some(accepted) = accepted_policy_ref {
+            response.get_mut().accepted_policy_ref = accepted;
+        }
+        Ok(response)
+    }
+
+    /// Boxes [`Self::start_sandbox_checking_policy_ref`] in a frame of its
+    /// own. The start future is large; an unoptimized build constructs it on
+    /// the stack before moving it into the box, and building it here keeps
+    /// that copy out of the frame that polls it.
+    fn boxed_start_checking_policy_ref<'a>(
+        &'a self,
+        req: StartRequest,
+        restrict_to_template_manager_owned: bool,
+        identity_free_direct_authority: IdentityFreeDirectActivationAuthority,
+        admission: StartAdmission,
+        accepted_policy_ref: &'a mut Option<String>,
+    ) -> futures_util::future::BoxFuture<'a, Result<Response<StartResponse>, Status>> {
+        Box::pin(self.start_sandbox_checking_policy_ref(
+            req,
+            restrict_to_template_manager_owned,
+            identity_free_direct_authority,
+            admission,
+            accepted_policy_ref,
+        ))
+    }
+
+    /// [`Self::start_sandbox_with_upgrade_authority`], leaving in
+    /// `accepted_policy_ref` the reference a guarded Start's check accepted.
+    async fn start_sandbox_checking_policy_ref(
+        &self,
+        req: StartRequest,
+        restrict_to_template_manager_owned: bool,
+        identity_free_direct_authority: IdentityFreeDirectActivationAuthority,
+        admission: StartAdmission,
+        accepted_policy_ref: &mut Option<String>,
+    ) -> Result<Response<StartResponse>, Status> {
         let StartAdmission {
             runtime_upgrade,
             expected_node_execution,
+            refuses_unguarded_forward_rules,
         } = admission;
         let sandbox_id = &req.sandbox_id;
         let mut start_ctx = StartSandboxContext::from_request(&req)?;
         start_ctx.identity_free_direct_authority = identity_free_direct_authority;
+        start_ctx.refuses_unguarded_forward_rules =
+            refuses_unguarded_forward_rules && !restrict_to_template_manager_owned;
         if runtime_upgrade.is_some()
             && (!start_ctx.checkpoint.is_empty()
                 || start_ctx.from_warm
@@ -2040,6 +2105,14 @@ impl SandboxManagerService {
                 "space-tmplmgr may only call Start for template-owned sandboxes",
             ));
         }
+        // Every path below may launch, so the expected policy reference is
+        // checked against the persisted policy first. The answer names the
+        // policy read here; a network policy update that lands before the
+        // launch replaces it, and the gateway enforces the newer one once it
+        // is delivered.
+        *accepted_policy_ref = self
+            .boxed_check_start_policy_ref(&sandbox, &start_ctx)
+            .await?;
         // The hypervisor boundary for an evacuated stopped sandbox. The local
         // row now carries the materialized disk artifact and its pin, which is
         // the whole of what `stopped` means on a node: a rootfs and a row, no
@@ -3091,6 +3164,7 @@ impl SandboxManagerService {
             )?;
         }
         Ok(Response::new(StartResponse {
+            accepted_policy_ref: String::new(),
             sandbox_id: id.clone(),
             pid,
             guest_ip: alloc.guest_ip,

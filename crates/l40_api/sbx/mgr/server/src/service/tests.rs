@@ -545,7 +545,7 @@ pub(crate) mod service_tests {
         request
     }
 
-    fn tmplmgr_request<T>(message: T) -> Request<T> {
+    pub(crate) fn tmplmgr_request<T>(message: T) -> Request<T> {
         let mut request = Request::new(message);
         request.extensions_mut().insert(PeerIdentity::new(
             users::SPACE_TMPLMGR.uid,
@@ -7761,7 +7761,7 @@ pub(crate) mod service_tests {
 
     /// A `restoring` row owned by `user` as the cross-node restore inserts
     /// it, staging its metadata, then moved on to staging its artifact.
-    fn insert_remote_restoring_sandbox(
+    pub(crate) fn insert_remote_restoring_sandbox(
         conn: &crate::db::Connection,
         id: &str,
         user: &SandboxOwner,
@@ -10194,7 +10194,9 @@ pub(crate) mod service_tests {
         .unwrap()
     }
 
-    fn direct_route_identity_proto(generation: i64) -> crate::proto::SpaceApiRouteIdentity {
+    pub(crate) fn direct_route_identity_proto(
+        generation: i64,
+    ) -> crate::proto::SpaceApiRouteIdentity {
         crate::proto::SpaceApiRouteIdentity {
             route_generation: u64::try_from(generation).ok(),
             current_node_id: Some("019f8000-0000-7000-8000-0000000000fe".to_string()),
@@ -10219,12 +10221,13 @@ pub(crate) mod service_tests {
 
     /// `StartRequest` for the checkpoint/base-snapshot restore path, with
     /// every other field at its wire default.
-    fn checkpoint_start_request(
+    pub(crate) fn checkpoint_start_request(
         sandbox_id: impl Into<String>,
         checkpoint: &str,
         route_identity: Option<crate::proto::SpaceApiRouteIdentity>,
     ) -> StartRequest {
         StartRequest {
+            expected_policy_ref: String::new(),
             activation_auto_lifecycle: None,
             operation_activation_attempt_id: None,
             sandbox_id: sandbox_id.into(),
@@ -23608,6 +23611,7 @@ pub(crate) mod service_tests {
     #[test]
     fn start_path_classifies_request_shape() {
         let mut req = StartRequest {
+            expected_policy_ref: String::new(),
             activation_auto_lifecycle: None,
             operation_activation_attempt_id: None,
             restore_artifact_as_new: None,

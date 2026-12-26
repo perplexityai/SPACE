@@ -562,6 +562,7 @@ fn build_vm_rootfs_size_mb(runtime_disk_size_mb: Option<u32>) -> u32 {
 
 fn build_vm_start_request(sandbox_id: String, vcpu: u32, memory_mib: u32) -> StartRequest {
     StartRequest {
+        expected_policy_ref: String::new(),
         activation_auto_lifecycle: None,
         operation_activation_attempt_id: None,
         restore_artifact_as_new: None,

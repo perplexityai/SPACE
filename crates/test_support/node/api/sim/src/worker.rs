@@ -593,6 +593,7 @@ impl WorkerApi for SimWorkerApiService {
             .await
             .map_err(map_state_error)?;
         Ok(Response::new(sbx::StartResponse {
+            accepted_policy_ref: String::new(),
             sandbox_id: rec.sandbox_id,
             pid: 1,
             guest_ip: "127.0.0.1".into(),

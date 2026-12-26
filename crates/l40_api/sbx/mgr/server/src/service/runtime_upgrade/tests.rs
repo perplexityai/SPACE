@@ -2174,6 +2174,19 @@ fn requests_are_parsed_strictly() {
             Box::new(|r| r.start.as_mut().unwrap().target_state = WakeTargetState::Stopped as i32),
         ),
         (
+            "expected policy reference",
+            Box::new(|r| {
+                let reference = pplx_space_net_common::EffectiveNetworkPolicyRef::cluster(
+                    pplx_space_net_common::EffectiveNetworkPolicyRefScope::Sandbox,
+                    r.sandbox_id.clone(),
+                    1,
+                    "ab".repeat(32),
+                )
+                .unwrap();
+                r.start.as_mut().unwrap().expected_policy_ref = reference.to_string();
+            }),
+        ),
+        (
             "empty attempt id",
             Box::new(|r| r.attempt_id = Some(String::new())),
         ),
