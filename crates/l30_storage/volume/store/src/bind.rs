@@ -477,8 +477,9 @@ async fn insert_mounts(
 /// path, the lowest free slot of the sandbox, and the command counter one
 /// higher.
 ///
-/// A volume with an open attachment or mount is refused as
-/// [`BindState::Attached`], whatever its state word says.
+/// A volume whose state word says `available` while an open attachment or
+/// mount holds it is refused as [`BindState::Attached`], which here does not
+/// confirm a finished attach. Any other state word is answered as it is.
 ///
 /// A volume in use is refused with its state, see [`Reserve::InUse`]. A
 /// sandbox can hold several volumes, each at paths and at a slot of its
@@ -508,7 +509,8 @@ pub async fn reserve_volume(
     let Some(locked) = lock_volume(tx, org_id, volume_id).await? else {
         return Ok(Reserve::NotFound);
     };
-    // The word can say available while the tables hold the volume.
+    // Only `available` is answered as attached when the tables hold the
+    // volume. That means held, not a finished attach.
     let state = match locked.state {
         BindState::Available if in_use_by_the_tables(tx, volume_id).await? => BindState::Attached,
         state => state,

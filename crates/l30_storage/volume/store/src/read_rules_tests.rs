@@ -319,46 +319,80 @@ async fn an_expired_volume_with_history_or_a_started_delete_counts_as_live() -> 
     Ok(())
 }
 
-/// What the expiry statements cost, with no volume and with a backlog of
-/// expired ones: no more than a few rows handled for each volume.
+/// What the expiry statements cost beside as many held volumes, each with an
+/// open attachment and a live mount: no more than a few rows handled for each
+/// volume, at two sizes of backlog, so neither table is read once per volume.
 #[tokio::test]
 async fn the_expiry_statements_cost_in_proportion_to_the_backlog() -> TestResult {
-    const BACKLOG: i32 = 3_000;
+    const BACKLOGS: [i32; 2] = [300, 3_000];
     let statements = [
         ("count", crate::COUNT_QUERY.as_str(), "", ""),
         ("prune", crate::PRUNE_QUERY.as_str(), "(bigint)", "(1000)"),
     ];
-    for backlog in [0, BACKLOG] {
-        for (name, statement, parameters, arguments) in statements {
-            for plan_cache_mode in PLAN_CACHE_MODES {
+    for (name, statement, parameters, arguments) in statements {
+        for plan_cache_mode in PLAN_CACHE_MODES {
+            let mut handled = Vec::new();
+            for backlog in BACKLOGS {
                 let db = pg_test_db().await?;
-                sqlx::query(sql!(
-                    "INSERT INTO volumes (id, org_id, user_id, limit_mib, created_at)
-                     SELECT gen_random_uuid(), $1, $2, 1, now() - INTERVAL '721 hours'
-                       FROM generate_series(1, $3)"
-                ))
-                .bind(SEED_ORG_ID)
-                .bind(SEED_USER_ID)
-                .bind(backlog)
-                .execute(&db.pool)
-                .await?;
-                sqlx::query(sql!(
-                    "ANALYZE volumes, volume_mounts, volume_attachments, sandbox_mounts"
-                ))
-                .execute(&db.pool)
-                .await?;
+                backlog_beside_held(&db.pool, backlog).await?;
                 let prepare = format!("PREPARE plan_under_test{parameters} AS {statement}");
                 let execute = format!("EXECUTE plan_under_test{arguments}");
                 let plan = explain_prepared(&db.pool, &prepare, &execute, plan_cache_mode).await?;
-                let bound = 10.0 * f64::from(backlog) + 10.0;
+                let bound = 20.0 * f64::from(backlog);
                 assert!(
                     plan.rows_handled() <= bound,
                     "{name}, {backlog} expired ({plan_cache_mode}):{}",
                     plan.outline()
                 );
+                handled.push(plan.rows_handled());
             }
+            // Ten times the volumes: about ten times the rows, not a hundred.
+            assert!(
+                handled[1] <= 20.0 * handled[0],
+                "{name} ({plan_cache_mode}): {handled:?}"
+            );
         }
     }
+    Ok(())
+}
+
+/// `count` expired volumes, and as many as old that an open attachment and a
+/// live mount hold.
+async fn backlog_beside_held(pool: &PgPool, count: i32) -> TestResult {
+    let expired = sql!(
+        "INSERT INTO volumes (id, org_id, user_id, limit_mib, created_at)
+         SELECT gen_random_uuid(), $1, $2, 1, now() - INTERVAL '721 hours'
+           FROM generate_series(1, $3)"
+    );
+    let held = sql!(
+        "WITH held AS (
+             INSERT INTO volumes (id, org_id, user_id, limit_mib, created_at)
+             SELECT gen_random_uuid(), $1, $2, 1, now() - INTERVAL '721 hours'
+               FROM generate_series(1, $3)
+             RETURNING id
+         ), attached AS (
+             INSERT INTO volume_attachments (id, volume_id, sandbox_id, access, slot)
+             SELECT gen_random_uuid(), id, gen_random_uuid(), 'write', 0 FROM held
+         )
+         INSERT INTO sandbox_mounts
+             (id, sandbox_id, path, source_type, volume_id, access, operation_id)
+         SELECT gen_random_uuid(), gen_random_uuid(), '/data', 'volume', id, 'write',
+                gen_random_uuid()
+           FROM held"
+    );
+    for insert in [expired, held] {
+        sqlx::query(insert)
+            .bind(SEED_ORG_ID)
+            .bind(SEED_USER_ID)
+            .bind(count)
+            .execute(pool)
+            .await?;
+    }
+    sqlx::query(sql!(
+        "ANALYZE volumes, volume_mounts, volume_attachments, sandbox_mounts"
+    ))
+    .execute(pool)
+    .await?;
     Ok(())
 }
 
