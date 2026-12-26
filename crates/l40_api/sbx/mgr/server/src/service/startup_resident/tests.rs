@@ -12,11 +12,20 @@ enum ClockOutcome {
 
 struct Peer {
     calls: Arc<Mutex<Vec<&'static str>>>,
+    ready_fails: bool,
     env_fails: bool,
     clock: ClockOutcome,
 }
 
 impl ResidentRecoveryPeer for Peer {
+    async fn require_ready(&mut self, _timeout: Duration) -> Result<(), Status> {
+        self.calls.lock().unwrap().push("ready");
+        if self.ready_fails {
+            Err(Status::failed_precondition("incompatible guest"))
+        } else {
+            Ok(())
+        }
+    }
     async fn configure(&mut self, env: &BTreeMap<String, String>) -> Result<(), Status> {
         assert_eq!(env.get("SECRET").map(String::as_str), Some("test-only"));
         self.calls.lock().unwrap().push("env");
@@ -38,19 +47,21 @@ impl ResidentRecoveryPeer for Peer {
 
 #[tokio::test(start_paused = true)]
 async fn recovered_peer_setup_authenticates_before_secrets_and_replays_every_thaw() {
-    for (source, target, authenticated, env_fails, clock, expected, succeeds) in [
+    for (source, target, authenticated, ready_fails, env_fails, clock, expected, succeeds) in [
         (
             SandboxState::Resuming,
             SandboxState::Started,
             true,
             false,
+            false,
             ClockOutcome::Synced,
-            vec!["env", "clock"],
+            vec!["ready", "env", "clock"],
             true,
         ),
         (
             SandboxState::Resuming,
             SandboxState::Started,
+            false,
             false,
             false,
             ClockOutcome::Synced,
@@ -61,9 +72,10 @@ async fn recovered_peer_setup_authenticates_before_secrets_and_replays_every_tha
             SandboxState::Resuming,
             SandboxState::Started,
             true,
+            false,
             true,
             ClockOutcome::Synced,
-            vec!["env"],
+            vec!["ready", "env"],
             false,
         ),
         (
@@ -71,14 +83,16 @@ async fn recovered_peer_setup_authenticates_before_secrets_and_replays_every_tha
             SandboxState::Started,
             true,
             false,
+            false,
             ClockOutcome::Timeout,
-            vec!["env", "clock"],
+            vec!["ready", "env", "clock"],
             true,
         ),
         (
             SandboxState::Resuming,
             SandboxState::Paused,
             true,
+            false,
             false,
             ClockOutcome::Synced,
             vec![],
@@ -88,6 +102,7 @@ async fn recovered_peer_setup_authenticates_before_secrets_and_replays_every_tha
             SandboxState::Checkpointing,
             SandboxState::Started,
             true,
+            false,
             false,
             ClockOutcome::Synced,
             vec!["clock"],
@@ -98,6 +113,7 @@ async fn recovered_peer_setup_authenticates_before_secrets_and_replays_every_tha
             SandboxState::Paused,
             false,
             false,
+            false,
             ClockOutcome::Synced,
             vec![],
             false,
@@ -107,9 +123,20 @@ async fn recovered_peer_setup_authenticates_before_secrets_and_replays_every_tha
             SandboxState::Started,
             true,
             false,
+            false,
             ClockOutcome::Rejected,
-            vec!["env", "clock"],
+            vec!["ready", "env", "clock"],
             true,
+        ),
+        (
+            SandboxState::Resuming,
+            SandboxState::Started,
+            true,
+            true,
+            false,
+            ClockOutcome::Synced,
+            vec!["ready"],
+            false,
         ),
     ] {
         let raw_log = LogFieldCapture::new("result");
@@ -126,6 +153,7 @@ async fn recovered_peer_setup_authenticates_before_secrets_and_replays_every_tha
             }
             Ok(Peer {
                 calls: calls.clone(),
+                ready_fails,
                 env_fails,
                 clock,
             })

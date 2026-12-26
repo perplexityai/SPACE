@@ -16226,31 +16226,45 @@ pub(crate) mod service_tests {
     #[tokio::test(start_paused = true)]
     async fn startup_resident_recovery_preserves_runtime_and_requires_resume_setup() {
         use crate::runtime_reconciliation::VmStateObservation as Observation;
+        use tonic::Code;
+        // `defers` marks evidence that cannot settle a resume entered less
+        // than its settle bound ago, since the resume may still thaw the VM.
+        // Past the bound the row settles as `expected`.
         for state in [SandboxState::Resuming, SandboxState::Checkpointing] {
-            for (observations, runtime, setup_ok, expected) in [
+            for (observations, runtime, setup_error, expected, defers) in [
                 (
                     vec![Some(VmState::Running); 3],
                     true,
-                    true,
+                    None,
                     SandboxState::Started,
+                    false,
                 ),
                 (
                     vec![Some(VmState::Paused); 3],
                     true,
-                    true,
+                    None,
                     if state == SandboxState::Checkpointing {
                         SandboxState::Quarantined
                     } else {
                         SandboxState::Paused
                     },
+                    true,
                 ),
                 (
                     vec![Some(VmState::NotStarted); 3],
                     true,
-                    true,
+                    None,
                     SandboxState::Quarantined,
+                    false,
                 ),
-                (vec![None; 3], true, true, SandboxState::Quarantined),
+                (
+                    vec![Some(VmState::Shutdown); 3],
+                    true,
+                    None,
+                    SandboxState::Quarantined,
+                    false,
+                ),
+                (vec![None; 3], true, None, SandboxState::Quarantined, true),
                 (
                     vec![
                         Some(VmState::Running),
@@ -16258,99 +16272,147 @@ pub(crate) mod service_tests {
                         Some(VmState::Running),
                     ],
                     true,
-                    true,
+                    None,
                     SandboxState::Quarantined,
+                    true,
                 ),
-                (vec![], false, true, SandboxState::Quarantined),
+                (vec![], false, None, SandboxState::Quarantined, false),
                 (
                     vec![Some(VmState::Running); 3],
                     true,
-                    false,
+                    Some(Code::Unavailable),
                     SandboxState::Quarantined,
+                    true,
+                ),
+                (
+                    vec![Some(VmState::Running); 3],
+                    true,
+                    Some(Code::DeadlineExceeded),
+                    SandboxState::Quarantined,
+                    true,
+                ),
+                // A failed endpoint attestation is a refusal, not slowness.
+                (
+                    vec![Some(VmState::Running); 3],
+                    true,
+                    Some(Code::PermissionDenied),
+                    SandboxState::Quarantined,
+                    false,
                 ),
             ] {
-                let conn = crate::db::test_conn();
-                let id = SandboxId::new().to_string();
-                if runtime {
-                    insert_test_sandbox_with_runtime(&conn, &id, state);
-                } else {
-                    insert_test_sandbox(&conn, &id, state);
-                }
-                use tracing_subscriber::prelude::*;
-                let capture = SandboxEventCapture::default();
-                let _subscriber = tracing::subscriber::set_default(
-                    tracing_subscriber::registry().with(capture.clone()),
-                );
-                let service = SandboxManagerService::for_test(conn);
-                let before = service.lookup_sandbox(&id).unwrap();
-                let pid = before.pid;
-                let mut observations = observations.into_iter();
-                let prepared = Arc::new(AtomicUsize::new(0));
-                let count = Arc::clone(&prepared);
-                let record = service
-                    .recover_resident_with_probe(
-                        before,
-                        Path::new(RUN_DIR),
-                        |_| {
-                            let observation = match observations.next().expect("bounded probes") {
-                                Some(state) => Observation::Observed(state),
-                                None => Observation::Unobservable("state RPC unavailable".into()),
-                            };
-                            async { observation }
-                        },
-                        |_| async move {
-                            count.fetch_add(1, Ordering::Relaxed);
-                            if setup_ok {
-                                Ok(())
-                            } else {
-                                Err(Status::unavailable("environment unavailable"))
-                            }
-                        },
-                    )
-                    .await
-                    .unwrap();
-                assert_eq!(
-                    record.outcome,
-                    crate::db::StartupRecoveryOutcome::State(expected)
-                );
-                let row = service.lookup_sandbox(&id).unwrap();
-                assert_eq!(row.state, SandboxStatus::from(expected));
-                assert_eq!(row.pid, pid);
-                let events = capture.events.lock().unwrap();
-                let event = events
-                    .iter()
-                    .find(|event| {
-                        event.get("event_type").is_some_and(|kind| {
-                            kind == "lifecycle_converged" || kind == "sandbox_quarantined"
-                        })
-                    })
-                    .expect("settlement must emit an outcome event");
-                if expected != SandboxState::Quarantined {
+                // `None` enters the state now. A long-past entry, as after a
+                // manager restart, and one ahead of the clock, as after a
+                // backward clock step, settle as before.
+                for entered in [None, Some("1"), Some("99999999999")] {
+                    let deferred = defers && entered.is_none() && state == SandboxState::Resuming;
+                    let case =
+                        format!("{state} {observations:?} {setup_error:?} entered={entered:?}");
+                    let conn = crate::db::test_conn();
+                    let id = SandboxId::new().to_string();
+                    if runtime {
+                        insert_test_sandbox_with_runtime(&conn, &id, state);
+                    } else {
+                        insert_test_sandbox(&conn, &id, state);
+                    }
+                    if let Some(entered) = entered {
+                        crate::db::test_fixtures::aged::sandbox_state_changed_at(
+                            &conn, &id, entered,
+                        );
+                    }
+                    use tracing_subscriber::prelude::*;
+                    let capture = SandboxEventCapture::default();
+                    let _subscriber = tracing::subscriber::set_default(
+                        tracing_subscriber::registry().with(capture.clone()),
+                    );
+                    let service = SandboxManagerService::for_test(conn);
+                    let before = service.lookup_sandbox(&id).unwrap();
+                    let pid = before.pid;
+                    let mut observations = observations.clone().into_iter();
+                    let prepared = Arc::new(AtomicUsize::new(0));
+                    let count = Arc::clone(&prepared);
+                    let record = service
+                        .recover_resident_with_probe(
+                            before,
+                            Path::new(RUN_DIR),
+                            |_| {
+                                let observation = match observations.next().expect("bounded probes")
+                                {
+                                    Some(state) => Observation::Observed(state),
+                                    None => {
+                                        Observation::Unobservable("state RPC unavailable".into())
+                                    }
+                                };
+                                async { observation }
+                            },
+                            |_| async move {
+                                count.fetch_add(1, Ordering::Relaxed);
+                                match setup_error {
+                                    None => Ok(()),
+                                    Some(code) => {
+                                        Err(Status::new(code, "environment setup failed"))
+                                    }
+                                }
+                            },
+                        )
+                        .await
+                        .unwrap();
+                    let row = service.lookup_sandbox(&id).unwrap();
+                    assert_eq!(row.pid, pid, "{case}");
+                    assert!(row.cleanup_completion.is_none(), "{case}");
                     assert_eq!(
-                        event.get("reason").map(String::as_str),
-                        Some("startup_recovery_runtime_state_observed")
+                        prepared.load(Ordering::Relaxed),
+                        usize::from(
+                            matches!(expected, SandboxState::Started | SandboxState::Paused)
+                                && !deferred
+                                || setup_error.is_some()
+                        ),
+                        "{case}"
                     );
-                    assert!(
-                        !event.contains_key("error"),
-                        "healthy convergence is not an error: {event:?}"
+                    if deferred {
+                        assert_eq!(
+                            record.outcome,
+                            crate::db::StartupRecoveryOutcome::Deferred,
+                            "{case}"
+                        );
+                        assert_eq!(row.state, SandboxStatus::from(state), "{case}");
+                        assert!(row.failure_reason.is_none(), "{case}");
+                        continue;
+                    }
+                    assert_eq!(
+                        record.outcome,
+                        crate::db::StartupRecoveryOutcome::State(expected),
+                        "{case}"
+                    );
+                    assert_eq!(row.state, SandboxStatus::from(expected), "{case}");
+                    let events = capture.events.lock().unwrap();
+                    let event = events
+                        .iter()
+                        .find(|event| {
+                            event.get("event_type").is_some_and(|kind| {
+                                kind == "lifecycle_converged" || kind == "sandbox_quarantined"
+                            })
+                        })
+                        .expect("settlement must emit an outcome event");
+                    if expected != SandboxState::Quarantined {
+                        assert_eq!(
+                            event.get("reason").map(String::as_str),
+                            Some("startup_recovery_runtime_state_observed")
+                        );
+                        assert!(
+                            !event.contains_key("error"),
+                            "healthy convergence is not an error: {event:?}"
+                        );
+                    }
+                    let conn = service.db.lock().unwrap();
+                    assert!(crate::db::cleanup_intent_for_startup_recovery(&row).is_none());
+                    assert_eq!(
+                        crate::db::current_quarantine_reason_wire_value(&conn, &id)
+                            .unwrap()
+                            .is_some(),
+                        expected == SandboxState::Quarantined,
+                        "{case}"
                     );
                 }
-                assert!(row.cleanup_completion.is_none());
-                assert_eq!(
-                    prepared.load(Ordering::Relaxed),
-                    usize::from(
-                        matches!(expected, SandboxState::Started | SandboxState::Paused)
-                            || !setup_ok
-                    )
-                );
-                let conn = service.db.lock().unwrap();
-                assert!(crate::db::cleanup_intent_for_startup_recovery(&row).is_none());
-                assert_eq!(
-                    crate::db::current_quarantine_reason_wire_value(&conn, &id)
-                        .unwrap()
-                        .is_some(),
-                    expected == SandboxState::Quarantined
-                );
             }
         }
     }
@@ -16364,6 +16426,8 @@ pub(crate) mod service_tests {
             let conn = crate::db::test_conn();
             let id = SandboxId::new().to_string();
             insert_test_sandbox_with_runtime(&conn, &id, SandboxState::Resuming);
+            // Past the resume settle bound, so an unreadable VM quarantines.
+            crate::db::test_fixtures::aged::sandbox_state_changed_at(&conn, &id, "1");
             let service = SandboxManagerService::for_test(conn);
             let capture = SandboxEventCapture::default();
             let _subscriber = tracing::subscriber::set_default(
@@ -16410,10 +16474,14 @@ pub(crate) mod service_tests {
     #[tokio::test(start_paused = true)]
     async fn startup_resident_recovery_rejects_changed_identity_and_cleanup_ownership() {
         use crate::runtime_reconciliation::VmStateObservation as Observation;
-        for replace_pid in [false, true] {
+        for (state, replace_pid) in [
+            (SandboxState::Checkpointing, false),
+            (SandboxState::Checkpointing, true),
+            (SandboxState::Resuming, false),
+        ] {
             let conn = crate::db::test_conn();
             let id = SandboxId::new().to_string();
-            insert_test_sandbox_with_runtime(&conn, &id, SandboxState::Checkpointing);
+            insert_test_sandbox_with_runtime(&conn, &id, state);
             let service = SandboxManagerService::for_test(conn);
             let before = service.lookup_sandbox(&id).unwrap();
             let record = service
@@ -16446,7 +16514,7 @@ pub(crate) mod service_tests {
                         }
                         async { Observation::Observed(VmState::Running) }
                     },
-                    |_| async { panic!("checkpoint recovery must not configure resume") },
+                    |_| async { panic!("superseded recovery must not configure the guest") },
                 )
                 .await
                 .unwrap();
@@ -16455,7 +16523,7 @@ pub(crate) mod service_tests {
             assert_eq!(
                 row.state,
                 if replace_pid {
-                    SandboxStatus::from(SandboxState::Checkpointing)
+                    SandboxStatus::from(state)
                 } else {
                     SandboxStatus::owned(crate::state::Teardown::Deleting, CleanupState::Required)
                 }

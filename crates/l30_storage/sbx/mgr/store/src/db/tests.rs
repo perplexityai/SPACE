@@ -7418,6 +7418,27 @@ fn start_arms_access_idle_only_after_guest_readiness() {
         "resident resume must not reset an already-active inactivity clock"
     );
 
+    // Recovery that settles an unconfirmed resume `started` arms it as a
+    // completed resume does.
+    let mut recovered =
+        TestSandboxInsert::new("recovered-resume", "recvrsme", SandboxState::Paused);
+    recovered.auto_lifecycle = access_idle_policy();
+    insert_test_sandbox(&conn, recovered);
+    state_write_fixtures::apply_edge(&conn, "recovered-resume", &edges::RESUME_BEGIN);
+    let observed = get_sandbox(&conn, "recovered-resume").unwrap().unwrap();
+    assert!(
+        !observed.auto_lifecycle_state.conditions[&AutoLifecycleConditionSetId::AccessIdle].armed
+    );
+    assert!(settle_startup_resident(&conn, &observed, StartupResidentSettlement::Started).unwrap());
+    let recovered = get_sandbox(&conn, "recovered-resume").unwrap().unwrap();
+    let condition =
+        &recovered.auto_lifecycle_state.conditions[&AutoLifecycleConditionSetId::AccessIdle];
+    assert!(condition.armed);
+    assert_eq!(
+        recovered.next_auto_event_at,
+        Some(condition.epoch_at.unwrap() + 300)
+    );
+
     let mut running_restore =
         TestSandboxInsert::new("running-restore", "runrestr", SandboxState::Restoring);
     running_restore.auto_lifecycle = access_idle_policy();
