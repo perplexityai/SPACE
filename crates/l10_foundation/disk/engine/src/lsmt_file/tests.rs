@@ -16,6 +16,8 @@ mod port_local;
 #[cfg(target_os = "linux")]
 mod port_local_offload;
 #[cfg(target_os = "linux")]
+mod port_local_seek;
+#[cfg(target_os = "linux")]
 mod port_readwrite_dropped;
 #[cfg(target_os = "linux")]
 mod port_readwrite_held;
