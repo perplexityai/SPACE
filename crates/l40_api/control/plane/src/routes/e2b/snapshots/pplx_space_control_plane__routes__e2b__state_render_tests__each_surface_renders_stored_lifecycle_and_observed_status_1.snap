@@ -1,5 +1,6 @@
 ---
-source: crates/l40_api/api/src/routes/e2b/state_render_tests.rs
+source: crates/l40_api/control/plane/src/routes/e2b/state_render_tests.rs
+assertion_line: 309
 expression: table
 ---
 stored=created          observed=null                 admin="created"/"created"                      ecw list=running get=running gate=pass connect wake=false pod=true  not_started=Wake unreachable=Retry spent=Wake native=creating ready=false
@@ -19,7 +20,7 @@ stored=stopped          observed="starting"           admin="starting"/"starting
 stored=deleting         observed=null                 admin="deleting"/"deleting"                    ecw list=running get=running gate=pass connect wake=false pod=true  not_started=Timeout unreachable=Retry spent=Timeout native=deleting ready=false
 stored=deleting         observed=other "started"      admin="started"/"started"                      ecw list=running get=running gate=pass connect wake=false pod=true  not_started=Timeout unreachable=Retry spent=Timeout native=deleting ready=false
 stored=checkpointing    observed="SUSPENDED"          admin="SUSPENDED"/"SUSPENDED"                  ecw list=running get=paused  gate=pass connect wake=true  pod=false not_started=Wake unreachable=Wake spent=Wake native=suspending ready=false
-stored=quarantined      observed="cleanup_required"   admin="cleanup_required"/"cleanup_required"    ecw list=hidden  get=failed  gate=500  connect wake=false pod=false not_started=Timeout unreachable=Timeout spent=Timeout native=failed ready=false
+stored=quarantined      observed="cleanup_required"   admin="cleanup_required"/"cleanup_required"    ecw list=hidden  get=failed  gate=409  connect wake=false pod=false not_started=Timeout unreachable=Timeout spent=Timeout native=failed ready=false
 stored=failed           observed="checkpointing"      admin="checkpointing"/"checkpointing"          ecw list=hidden  get=failed  gate=500  connect wake=false pod=false not_started=Timeout unreachable=Timeout spent=Timeout native=failed ready=false
 stored=deleted          observed="deleting"           admin="deleting"/"deleting"                    ecw list=hidden  get=404     gate=404  connect wake=false pod=false not_started=Timeout unreachable=Timeout spent=Timeout native=404
 stored=bogus            observed="starting"           admin="starting"/"starting"                    ecw list=running get=running gate=pass connect wake=false pod=true  not_started=Wake unreachable=Retry spent=Wake native=500

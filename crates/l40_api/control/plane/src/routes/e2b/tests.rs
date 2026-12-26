@@ -33,6 +33,7 @@ use pplx_space_auto_lifecycle::{
     AutoLifecycleIdleAction, AutoLifecyclePolicy, AutoLifecycleRuntimeState,
 };
 use pplx_space_ecw_credential::EcwCredentialKeyring;
+use pplx_space_public_api_http::metrics::{ResponseKind, ResponseOrigin};
 use pplx_space_sandbox_model::SandboxLifecycle;
 #[cfg(feature = "kubernetes")]
 use pplx_space_sandbox_pod::{
@@ -4050,17 +4051,53 @@ fn connect_touch_recovery_does_not_wake_teardown_state() {
 /// gone there too, while a teardown still in flight is not ready yet.
 #[test]
 fn connect_teardown_check_answers_tombstones_not_found() {
-    for (lifecycle, expected) in [
-        ("deleted", StatusCode::NOT_FOUND),
-        ("stopping", StatusCode::CONFLICT),
-        ("deleting", StatusCode::CONFLICT),
+    for (lifecycle, expected_status, expected_message, expected_kind) in [
+        (
+            "deleted",
+            StatusCode::NOT_FOUND,
+            "Sandbox not found",
+            ResponseKind::Validation,
+        ),
+        (
+            "stopped",
+            StatusCode::NOT_FOUND,
+            "Sandbox not found",
+            ResponseKind::Validation,
+        ),
+        (
+            "stopping",
+            StatusCode::CONFLICT,
+            "Sandbox is not running",
+            ResponseKind::RouteNotReady,
+        ),
+        (
+            "deleting",
+            StatusCode::CONFLICT,
+            "Sandbox is not running",
+            ResponseKind::RouteNotReady,
+        ),
+        (
+            "failed",
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Failed to place sandbox",
+            ResponseKind::Admission,
+        ),
+        (
+            "quarantined",
+            StatusCode::CONFLICT,
+            "Sandbox is unavailable",
+            ResponseKind::RouteUnavailable,
+        ),
     ] {
         let mut sandbox = test_sandbox();
         sandbox.lifecycle = lifecycle.to_string();
 
         let error = teardown_lifecycle_connect_error(&sandbox)
             .unwrap_or_else(|| panic!("{lifecycle} must refuse connect"));
-        assert_eq!(error.status, expected, "{lifecycle}");
+        assert_eq!(error.status, expected_status, "{lifecycle}");
+        assert_eq!(error.message, expected_message, "{lifecycle}");
+        assert_eq!(error.kind, expected_kind, "{lifecycle}");
+        assert_eq!(error.retry_after(), None, "{lifecycle}");
     }
 }
 
@@ -4300,14 +4337,36 @@ async fn failed_terminal_state_detail_serializes_failed_and_recover_mapper_fails
     .await;
 
     let mut quarantined = native_sandbox_response(detail_sandbox.id);
-    quarantined.set_state(SandboxStateInput::stored("quarantined"));
-    let response = terminal_sandbox_error(&quarantined).into_response();
+    quarantined.set_state(SandboxStateInput::new(
+        Some("quarantined".to_string()),
+        Some("started".to_string()),
+    ));
+    let detail = build_detail_sandbox(
+        &test_ecw_credential_keyring(),
+        &detail_sandbox,
+        &quarantined,
+        Some(TEST_ECW_HOST.to_string()),
+    )
+    .expect("quarantined detail sandbox should serialize");
+    assert_eq!(detail.state, SandboxStateE2b::Failed);
+
+    let err = terminal_sandbox_error(&quarantined);
+    assert_eq!(
+        err.classification_for_test(),
+        (ResponseOrigin::Cluster, ResponseKind::RouteUnavailable)
+    );
+    assert_eq!(err.retry_after(), None);
+    let response = err.into_response();
+    assert!(
+        response.headers().get(header::RETRY_AFTER).is_none(),
+        "quarantined terminal read must not send Retry-After"
+    );
     assert_e2b_error_response(
         response,
-        StatusCode::INTERNAL_SERVER_ERROR,
-        500,
-        "Failed to place sandbox",
-        "quarantined terminal read",
+        StatusCode::CONFLICT,
+        409,
+        "Sandbox is unavailable",
+        "quarantined terminal read with resident observed started status",
     )
     .await;
 }
@@ -6861,6 +6920,139 @@ async fn failed_terminal_state_control_plane_routes_return_failed_to_place() -> 
     Ok(())
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn quarantined_terminal_state_control_plane_routes_return_sandbox_quarantined() -> TestResult
+{
+    let db = pg_test_db().await?;
+    let get_sandbox_id = SandboxId::new();
+    let connect_sandbox_id = SandboxId::new();
+    let connect_v2_sandbox_id = SandboxId::new();
+    let resume_sandbox_id = SandboxId::new();
+    let resume_policy_sandbox_id = SandboxId::new();
+    let timeout_sandbox_id = SandboxId::new();
+    let refresh_sandbox_id = SandboxId::new();
+    let worker_node = NodeId::new();
+    register_worker(&db.pool, worker_node).await?;
+    for id in [
+        get_sandbox_id,
+        connect_sandbox_id,
+        connect_v2_sandbox_id,
+        resume_sandbox_id,
+        resume_policy_sandbox_id,
+        timeout_sandbox_id,
+        refresh_sandbox_id,
+    ] {
+        insert_connect_route_sandbox(&db.pool, id, "quarantined", "on_node", Some(worker_node))
+            .await?;
+        insert_connect_route_observed_state(&db.pool, id, worker_node, "started").await?;
+    }
+    set_sandbox_lifecycle(&db.pool, resume_policy_sandbox_id, " Quarantined ").await?;
+    let resume_policy_before =
+        pplx_space_sandbox_store::auto_lifecycle_policy(&db.pool, resume_policy_sandbox_id)
+            .await?
+            .ok_or("seeded sandbox has an auto_lifecycle policy")?;
+    let org = seed_organization(&db.pool).await?;
+    let state = AppState::from_pool(db.pool.clone()).await?;
+    let app = e2b_api_routes()
+        .layer(Extension(AuthOrg(org)))
+        .layer(Extension(test_ecw_host_config()))
+        .with_state(state);
+
+    let get_response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/sandboxes/{get_sandbox_id}"))
+                .header(header::HOST, TEST_ECW_API_HOST)
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(get_response.status(), StatusCode::OK);
+    let body = to_bytes(get_response.into_body(), usize::MAX).await?;
+    let value: serde_json::Value = serde_json::from_slice(&body)?;
+    assert_eq!(
+        value.get("sandboxID"),
+        Some(&json!(get_sandbox_id.to_string()))
+    );
+    assert_eq!(value.get("state"), Some(&json!("failed")));
+
+    for (label, request) in [
+        (
+            "quarantined connect sandbox",
+            Request::builder()
+                .method("POST")
+                .uri(format!("/sandboxes/{connect_sandbox_id}/connect"))
+                .header(header::HOST, TEST_ECW_API_HOST)
+                .body(Body::empty())?,
+        ),
+        (
+            "quarantined connect v2 sandbox",
+            Request::builder()
+                .method("POST")
+                .uri(format!("/v2/sandboxes/{connect_v2_sandbox_id}/connect"))
+                .header(header::HOST, TEST_ECW_API_HOST)
+                .body(Body::empty())?,
+        ),
+        (
+            "quarantined resume sandbox",
+            Request::builder()
+                .method("POST")
+                .uri(format!("/sandboxes/{resume_sandbox_id}/resume"))
+                .header(header::HOST, TEST_ECW_API_HOST)
+                .body(Body::empty())?,
+        ),
+        (
+            "quarantined resume sandbox with timeout policy update",
+            Request::builder()
+                .method("POST")
+                .uri(format!("/sandboxes/{resume_policy_sandbox_id}/resume"))
+                .header(header::HOST, TEST_ECW_API_HOST)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"timeout":120}"#))?,
+        ),
+        (
+            "quarantined timeout sandbox",
+            Request::builder()
+                .method("POST")
+                .uri(format!("/sandboxes/{timeout_sandbox_id}/timeout"))
+                .header(header::HOST, TEST_ECW_API_HOST)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"timeout":120}"#))?,
+        ),
+        (
+            "quarantined refresh sandbox",
+            Request::builder()
+                .method("POST")
+                .uri(format!("/sandboxes/{refresh_sandbox_id}/refreshes"))
+                .header(header::HOST, TEST_ECW_API_HOST)
+                .body(Body::empty())?,
+        ),
+    ] {
+        let response = app.clone().oneshot(request).await?;
+        assert!(
+            response.headers().get(header::RETRY_AFTER).is_none(),
+            "{label}: quarantined response must not carry Retry-After"
+        );
+        assert_e2b_error_response(
+            response,
+            StatusCode::CONFLICT,
+            409,
+            "Sandbox is unavailable",
+            label,
+        )
+        .await;
+    }
+    let resume_policy_after =
+        pplx_space_sandbox_store::auto_lifecycle_policy(&db.pool, resume_policy_sandbox_id)
+            .await?
+            .ok_or("seeded sandbox still has an auto_lifecycle policy")?;
+    assert_eq!(
+        resume_policy_after, resume_policy_before,
+        "rejected resume on a quarantined sandbox must not persist a timeout policy update"
+    );
+    Ok(())
+}
+
 /// The ECW sandbox detail carries no owner email, which only the admin
 /// surface shows (`SandboxResponse::user_email`), although the row and the
 /// native response it translates both hold one.
@@ -7415,9 +7607,8 @@ fn grant_offer_outcome(stored: StoredSandboxLifecycle, route: &str) -> GrantOffe
         }
     };
     match lifecycle {
-        SandboxLifecycle::Failed | SandboxLifecycle::Quarantined => {
-            GrantOfferOutcome::Refused(StatusCode::INTERNAL_SERVER_ERROR)
-        }
+        SandboxLifecycle::Failed => GrantOfferOutcome::Refused(StatusCode::INTERNAL_SERVER_ERROR),
+        SandboxLifecycle::Quarantined => GrantOfferOutcome::Refused(StatusCode::CONFLICT),
         SandboxLifecycle::Stopped => GrantOfferOutcome::Refused(StatusCode::NOT_FOUND),
         // Connect's teardown check refuses these; refresh has none.
         SandboxLifecycle::Stopping | SandboxLifecycle::Deleting => {
