@@ -1,22 +1,29 @@
 //! Tests of the removal that the start runs. Every value is made up.
 
 use std::io;
+use std::os::unix::fs::MetadataExt as _;
 use std::os::unix::net::UnixListener;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering::SeqCst;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::Duration;
 
 use pplx_space_disk_record::{
-    FailReason, LOCK_FILE, Layer, LocalFile, PENDING_FILE, Phase, RECORD_FILE, Record, RecordDir,
-    RecordError,
+    FLUSH_FAILED_FILE, FailReason, LOCK_FILE, Layer, LocalFile, PENDING_FILE, Phase,
+    RECORD_DELETED_FILE, RECORD_FILE, Record, RecordDir, RecordError,
 };
+use tokio::sync::Notify;
 use uuid::Uuid;
 
-use super::{Left, StartReport};
+use super::{Kept, KeptReason, Left, StartReport};
 use crate::stand_in::{BOOT, How, Rig, device, lock};
-use crate::{Error, Host as _, MgrSpec, Supervisor, VolumeSpec};
+use crate::supervisor::{Step, UNLOOKABLE};
+use crate::{
+    DeviceEnd, Error, ForgetMode, Host as _, MgrSpec, StopMode, Supervisor, VolumeSpec, Why,
+};
+
+mod mounts;
 
 const EARLIER: &str = "boot-z";
 
@@ -34,17 +41,58 @@ fn record_of(rig: &Rig, spec: &VolumeSpec, boot: &str, phase: Phase) {
         device_id: 7,
         owner_tag: 55,
         phase,
-        at_rest: false,
+        at_rest: phase == Phase::Stopping,
+        flushed_at_stop: false,
+        file_system_made: true,
         recoveries: Vec::new(),
+        deleted: false,
     };
     let dir = RecordDir::open(&rig.config.directory_of(spec.id)).unwrap();
     dir.create(&record).unwrap();
+    // A layer that the list names by its key alone came from the store, so
+    // these records mark it.
+    let by_key = |layer: &&Layer| layer.local.is_none() && layer.key.is_some();
+    for layer in spec.layers.iter().filter(by_key) {
+        mark_stored(rig, spec, layer.id);
+    }
+}
+
+/// Marks a layer of the record of `spec` as stored.
+fn mark_stored(rig: &Rig, spec: &VolumeSpec, layer: Uuid) {
+    let dir = RecordDir::open(&rig.config.directory_of(spec.id)).unwrap();
+    let record = dir.read_of_any_boot().unwrap().unwrap();
+    let identity = record.identity();
+    dir.set_layer_stored(&identity, layer, "key-1").unwrap();
+}
+
+/// Changes the record of `spec` on disk.
+fn edit(rig: &Rig, spec: &VolumeSpec, change: impl FnOnce(&mut Record)) {
+    let path = rig.config.directory_of(spec.id).join(RECORD_FILE);
+    let dir = RecordDir::open(&rig.config.directory_of(spec.id)).unwrap();
+    let mut record = dir.read_of_any_boot().unwrap().unwrap();
+    change(&mut record);
+    std::fs::remove_file(path).unwrap();
+    // A create takes no mark, so each one is written again after it.
+    let marked: Vec<Uuid> = record
+        .layers
+        .iter()
+        .filter(|layer| layer.stored)
+        .map(|layer| layer.id)
+        .collect();
+    for layer in &mut record.layers {
+        layer.stored = false;
+    }
+    dir.create(&record).unwrap();
+    for layer in marked {
+        mark_stored(rig, spec, layer);
+    }
 }
 
 /// A volume with its write file and a record of an earlier boot.
 fn stale(rig: &Rig, number: u128) -> VolumeSpec {
-    let spec = rig.spec(number);
-    record_of(rig, &spec, EARLIER, Phase::Serving);
+    let mut spec = rig.spec(number);
+    stored(rig, &mut spec);
+    record_of(rig, &spec, EARLIER, Phase::Stopping);
     spec
 }
 
@@ -61,8 +109,17 @@ fn sealed(rig: &Rig, spec: &mut VolumeSpec) {
         id,
         size: 5,
         key: None,
+        stored: false,
         local: Some(local),
     }];
+}
+
+/// Gives `spec` a layer that the list names by its key alone.
+fn stored(rig: &Rig, spec: &mut VolumeSpec) {
+    sealed(rig, spec);
+    let local = spec.layers[0].local.take().unwrap();
+    std::fs::remove_file(rig.config.directory_of(spec.id).join(local.file)).unwrap();
+    spec.layers[0].key = Some("key-1".to_owned());
 }
 
 /// Every path under `top` with the bytes of each file, sorted. No symlink is
@@ -108,16 +165,28 @@ async fn until(done: impl Fn() -> bool) {
     tokio::time::timeout(limit, waited).await.unwrap();
 }
 
-fn report(removed: &[Uuid], left: &[(Uuid, &str)], no_record: usize) -> StartReport {
-    let entry = |(volume, why): &(Uuid, &str)| Left {
-        name: volume.to_string(),
-        why: (*why).to_owned(),
+fn report(removed: &[Uuid], kept: &[(Uuid, KeptReason)], no_record: usize) -> StartReport {
+    let entry = |(volume, reason): &(Uuid, KeptReason)| Kept {
+        volume: *volume,
+        reason: reason.clone(),
+        bytes: None,
     };
     StartReport {
         removed: removed.to_vec(),
-        left: left.iter().map(entry).collect(),
+        kept: kept.iter().map(entry).collect(),
+        left: Vec::new(),
         no_record,
     }
+}
+
+/// The report of a start without the sizes, which hang on the file system.
+/// Each kept tree has one.
+async fn started(supervisor: &Supervisor) -> StartReport {
+    let mut report = supervisor.start().await.unwrap();
+    for kept in &mut report.kept {
+        assert!(kept.bytes.take().is_some(), "{kept:?}");
+    }
+    report
 }
 
 #[tokio::test]
@@ -150,9 +219,8 @@ async fn the_start_removes_the_tree_of_another_boot_before_it_serves_anything() 
 async fn a_layer_sealed_in_an_earlier_boot_is_neither_uploaded_nor_committed() {
     let rig = Rig::new();
     let mut removed = rig.spec(1);
-    sealed(&rig, &mut removed);
-    removed.layers[0].key = Some("key-1".to_owned());
-    record_of(&rig, &removed, EARLIER, Phase::Serving);
+    stored(&rig, &mut removed);
+    record_of(&rig, &removed, EARLIER, Phase::Stopping);
     // The second tree stays, because its program still runs.
     let mut stays = rig.spec(2);
     phantom(&rig, stays.id).await;
@@ -188,9 +256,8 @@ async fn a_removal_that_stops_after_any_entry_leaves_a_tree_that_is_stale_again(
     for allowed in 0.. {
         let rig = Rig::new();
         let mut spec = rig.spec(1);
-        sealed(&rig, &mut spec);
-        spec.layers[0].key = Some("key-1".to_owned());
-        record_of(&rig, &spec, EARLIER, Phase::Serving);
+        stored(&rig, &mut spec);
+        record_of(&rig, &spec, EARLIER, Phase::Stopping);
         let directory = rig.config.directory_of(spec.id);
         std::fs::create_dir(directory.join("more")).unwrap();
         std::os::unix::fs::symlink("part", directory.join("more/part")).unwrap();
@@ -205,12 +272,12 @@ async fn a_removal_that_stops_after_any_entry_leaves_a_tree_that_is_stale_again(
         });
         let first = supervisor.start().await.unwrap();
         if first.removed == [spec.id] {
-            // Four entries, the look that finds no more, the record, the
-            // lock file and the directory.
-            assert_eq!(allowed, 8);
+            // Two entries of the directory, the record, the lock file and
+            // the directory.
+            assert_eq!(allowed, 5);
             break;
         }
-        assert_eq!(first.left.len(), 1, "after {allowed}");
+        assert_eq!(first.kept.len(), 1, "after {allowed}");
         let has_record = directory.join(RECORD_FILE).exists();
         if has_record {
             let read = RecordDir::open(&directory).unwrap().read(BOOT);
@@ -221,7 +288,7 @@ async fn a_removal_that_stops_after_any_entry_leaves_a_tree_that_is_stale_again(
             assert!(only_lock, "after {allowed}: {names:?}");
         }
         let (next, _) = rig.opened().await;
-        let second = next.start().await.unwrap();
+        let second = started(&next).await;
         let finished = if has_record {
             report(&[spec.id], &[], 0)
         } else {
@@ -301,9 +368,10 @@ async fn a_tree_whose_program_still_runs_or_whose_host_is_silent_is_left() {
         rig.host.mute.store(mute, SeqCst);
         let before = under(rig.config.volumes_root.clone());
         let (supervisor, _) = rig.opened().await;
-        let why = why.replace("{}", &spec.id.to_string());
-        let expected = report(&[], &[(spec.id, &why)], 0);
-        assert_eq!(supervisor.start().await.unwrap(), expected);
+        let detail = why.replace("{}", &spec.id.to_string());
+        let kept = KeptReason::ProgramNotGone { detail };
+        let expected = report(&[], &[(spec.id, kept)], 0);
+        assert_eq!(started(&supervisor).await, expected);
         assert_eq!(under(rig.config.volumes_root.clone()), before);
     }
 }
@@ -359,10 +427,168 @@ async fn a_tree_whose_record_names_a_layer_with_no_key_is_kept_and_listed() {
     record_of(&rig, &spec, EARLIER, Phase::Serving);
     let before = under(rig.config.volumes_root.clone());
     let (supervisor, _) = rig.opened().await;
-    let why = "a layer in the record has no key";
-    let expected = report(&[], &[(spec.id, why)], 0);
-    assert_eq!(supervisor.start().await.unwrap(), expected);
+    let expected = report(&[], &[(spec.id, KeptReason::LayerNoKey)], 0);
+    assert_eq!(started(&supervisor).await, expected);
     assert_eq!(under(rig.config.volumes_root.clone()), before);
+}
+
+#[tokio::test]
+async fn a_tree_of_another_boot_is_removed_only_when_no_part_of_it_can_be_the_only_copy() {
+    let rig = Rig::new();
+    let (mut removed, mut kept) = (Vec::new(), Vec::new());
+    let at_rest = rig.spec(1);
+    record_of(&rig, &at_rest, EARLIER, Phase::Stopping);
+    edit(&rig, &at_rest, |record| {
+        (record.at_rest, record.flushed_at_stop) = (true, false);
+    });
+    let mut by_key = rig.spec(3);
+    stored(&rig, &mut by_key);
+    record_of(&rig, &by_key, EARLIER, Phase::Stopping);
+    removed.push(by_key.id);
+    // With no layer the write file is the only copy.
+    kept.push((at_rest.id, KeptReason::NoLayer));
+    // A key without the mark says nothing of the store.
+    let mut unmarked = rig.spec(15);
+    stored(&rig, &mut unmarked);
+    record_of(&rig, &unmarked, EARLIER, Phase::Stopping);
+    edit(&rig, &unmarked, |record| record.layers[0].stored = false);
+    kept.push((unmarked.id, KeptReason::LayerNotProvenStored));
+    // A file of a layer that is marked as stored is a copy, and goes.
+    let mut copy = rig.spec(13);
+    sealed(&rig, &mut copy);
+    record_of(&rig, &copy, EARLIER, Phase::Stopping);
+    mark_stored(&rig, &copy, copy.layers[0].id);
+    removed.push(copy.id);
+    // One layer that is not marked keeps the tree of all of them.
+    let mut half = rig.spec(14);
+    sealed(&rig, &mut half);
+    let second = Layer {
+        id: Uuid::from_u128(78),
+        key: Some("key-2".to_owned()),
+        local: Some(LocalFile {
+            file: "layer.second".to_owned(),
+            digest: None,
+        }),
+        ..half.layers[0].clone()
+    };
+    let file = rig.config.directory_of(half.id).join("layer.second");
+    std::fs::write(file, b"layer").unwrap();
+    half.write.parent = Some(second.id);
+    half.layers.push(second);
+    record_of(&rig, &half, EARLIER, Phase::Stopping);
+    mark_stored(&rig, &half, half.layers[0].id);
+    kept.push((half.id, KeptReason::LayerNotProvenStored));
+    // A good last flush and no rest: the write file may hold the only copy,
+    // also when every layer is named by its key alone.
+    let flushed = rig.spec(2);
+    let mut flushed_keyed = rig.spec(12);
+    stored(&rig, &mut flushed_keyed);
+    for spec in [&flushed, &flushed_keyed] {
+        record_of(&rig, spec, EARLIER, Phase::Stopping);
+        edit(&rig, spec, |record| {
+            (record.at_rest, record.flushed_at_stop) = (false, true);
+        });
+        kept.push((spec.id, KeptReason::WriteFileNotSealed));
+    }
+    // A key that a seal took says nothing of the store.
+    let mut sealed_here = rig.spec(4);
+    sealed(&rig, &mut sealed_here);
+    sealed_here.layers[0].key = Some("key-1".to_owned());
+    record_of(&rig, &sealed_here, EARLIER, Phase::Stopping);
+    kept.push((sealed_here.id, KeptReason::LayerNotProvenStored));
+    let unknown = [
+        Phase::Starting,
+        Phase::Serving,
+        Phase::Stopping,
+        Phase::Failed(FailReason::TriesUsedUp),
+    ];
+    for (number, phase) in (5..).zip(unknown) {
+        let spec = rig.spec(number);
+        record_of(&rig, &spec, EARLIER, phase);
+        edit(&rig, &spec, |record| {
+            (record.at_rest, record.flushed_at_stop) = (false, false);
+        });
+        kept.push((spec.id, KeptReason::FlushNotKnown));
+    }
+    let failed = rig.spec(9);
+    record_of(
+        &rig,
+        &failed,
+        EARLIER,
+        Phase::Failed(FailReason::FlushFailed),
+    );
+    kept.push((failed.id, KeptReason::FlushFailed));
+    let marked = stale(&rig, 10);
+    let mark = rig.config.directory_of(marked.id).join(FLUSH_FAILED_FILE);
+    std::fs::write(mark, b"").unwrap();
+    kept.push((marked.id, KeptReason::FlushFailed));
+    let unlooked = stale(&rig, 11);
+    lock(&UNLOOKABLE).push(rig.config.directory_of(unlooked.id));
+    kept.push((unlooked.id, KeptReason::MarkNotLooked));
+    let trees = |rig: &Rig| -> Vec<_> {
+        let kept = kept.iter();
+        kept.map(|(volume, _)| under(rig.config.directory_of(*volume)))
+            .collect()
+    };
+    let before = trees(&rig);
+    let (supervisor, _) = rig.opened().await;
+    let mut listed = kept.clone();
+    listed.sort_by_key(|(volume, _)| *volume);
+    assert_eq!(started(&supervisor).await, report(&removed, &listed, 0));
+    assert_eq!(trees(&rig), before);
+    // A kept tree whose flush failed says so, not only that it is old.
+    let said_failed = |error: &Error| {
+        let failed = RecordError::VolumeFailed(FailReason::FlushFailed).to_string();
+        matches!(error, Error::Record { source, .. } if source.to_string() == failed)
+    };
+    for volume in [failed.id, marked.id] {
+        let layers = supervisor.local_layers(volume).await.unwrap_err();
+        assert!(said_failed(&layers), "{layers:?}");
+    }
+    let served = supervisor.serve(marked.clone()).await.unwrap_err();
+    assert!(said_failed(&served), "{served:?}");
+    let old = supervisor.local_layers(sealed_here.id).await;
+    assert!(matches!(old, Err(Error::OtherBoot { .. })), "{old:?}");
+}
+
+#[tokio::test]
+async fn the_size_of_a_kept_tree_is_the_space_of_its_own_entries() {
+    let rig = Rig::new();
+    let outside = rig.temp.path().join("outside");
+    std::fs::write(&outside, vec![1; 1 << 20]).unwrap();
+    let mut expected = Vec::new();
+    for number in [1, 2] {
+        let spec = rig.spec(number);
+        record_of(&rig, &spec, EARLIER, Phase::Serving);
+        let directory = rig.config.directory_of(spec.id);
+        std::fs::create_dir(directory.join("more")).unwrap();
+        std::fs::write(directory.join("more/part"), vec![1; 1 << 16]).unwrap();
+        std::fs::hard_link(directory.join("more/part"), directory.join("again")).unwrap();
+        std::os::unix::fs::symlink(&outside, directory.join("link")).unwrap();
+        expected.push((spec.id, directory));
+    }
+    let (supervisor, _) = rig.opened().await;
+    let report = supervisor.start().await.unwrap();
+    let mut total = 0;
+    for ((volume, directory), kept) in expected.into_iter().zip(&report.kept) {
+        let entries = under(directory.clone()).into_iter().map(|(path, _)| path);
+        let mut paths: Vec<_> = entries.collect();
+        paths.push(directory);
+        let mut seen = std::collections::BTreeMap::new();
+        for path in paths {
+            let entry = std::fs::symlink_metadata(path).unwrap();
+            seen.insert(entry.ino(), entry.blocks() * 512);
+        }
+        let space: u64 = seen.values().sum();
+        assert!((1 << 16..1 << 20).contains(&space), "{space}");
+        assert_eq!((kept.volume, kept.bytes), (volume, Some(space)));
+        total += space;
+    }
+    assert_eq!(report.kept_bytes(), Some(total));
+    // One tree that was not counted leaves no total.
+    let mut uncounted = report;
+    uncounted.kept[0].bytes = None;
+    assert_eq!(uncounted.kept_bytes(), None);
 }
 
 #[tokio::test]
@@ -376,9 +602,8 @@ async fn a_tree_with_a_file_that_the_record_does_not_name_is_kept_and_listed() {
         std::fs::write(file, b"bytes").unwrap();
         let before = under(rig.config.volumes_root.clone());
         let (supervisor, _) = rig.opened().await;
-        let why = "the tree holds a file that the record does not name";
-        let expected = report(&[], &[(spec.id, why)], 0);
-        assert_eq!(supervisor.start().await.unwrap(), expected, "{name}");
+        let expected = report(&[], &[(spec.id, KeptReason::UnnamedFile)], 0);
+        assert_eq!(started(&supervisor).await, expected, "{name}");
         assert_eq!(under(rig.config.volumes_root.clone()), before, "{name}");
     }
 }
@@ -396,9 +621,10 @@ async fn one_tree_that_cannot_be_removed_stops_no_other_volume() {
             Ok(())
         }
     });
-    let why = "the tree could not be removed: a made-up failure";
-    let expected = report(&[second.id], &[(first.id, why)], 0);
-    assert_eq!(supervisor.start().await.unwrap(), expected);
+    let detail = "a made-up failure".to_owned();
+    let kept = KeptReason::RemovalFailed { detail };
+    let expected = report(&[second.id], &[(first.id, kept)], 0);
+    assert_eq!(started(&supervisor).await, expected);
     assert!(rig.config.directory_of(first.id).exists());
     assert!(!rig.config.directory_of(second.id).exists());
     // The door is open, and the tree that stays is still no volume.
@@ -472,6 +698,618 @@ async fn a_start_whose_caller_went_away_runs_to_its_end() {
     assert_eq!(again, report(&[spec.id], &[], 0));
 }
 
+#[tokio::test]
+async fn a_mark_with_no_record_is_listed_by_name_and_fails_no_new_volume() {
+    for unlookable in [false, true] {
+        let rig = Rig::new();
+        let spec = rig.spec(1);
+        let directory = rig.config.directory_of(spec.id);
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(directory.join(&spec.write.data), b"").unwrap();
+        let mark = directory.join(FLUSH_FAILED_FILE);
+        if unlookable {
+            lock(&UNLOOKABLE).push(directory.clone());
+        } else {
+            std::fs::write(&mark, b"").unwrap();
+        }
+        let (supervisor, _) = rig.opened().await;
+        let why = if unlookable {
+            "no record, and the mark of a failed flush could not be looked up"
+        } else {
+            "a mark of a failed flush and no record: \
+             look at the directory, then remove flush-failed in it"
+        };
+        let left = vec![Left {
+            name: spec.id.to_string(),
+            why: why.to_owned(),
+        }];
+        let expected = StartReport {
+            left,
+            ..report(&[], &[], 1)
+        };
+        assert_eq!(started(&supervisor).await, expected, "{unlookable}");
+        if unlookable {
+            continue;
+        }
+        rig.calls();
+        let served = supervisor.serve(spec.clone()).await;
+        let refused = matches!(
+            &served,
+            Err(Error::Record {
+                source: RecordError::MarkWithoutRecord,
+                ..
+            })
+        );
+        assert!(refused, "{served:?}");
+        assert!(mark.exists());
+        assert_eq!(rig.record(spec.id), None);
+        assert!(!rig.calls().iter().any(|call| call.starts_with("start")));
+        // The operator's step, and the same call goes on.
+        std::fs::remove_file(&mark).unwrap();
+        supervisor.serve(spec.clone()).await.unwrap();
+        assert_eq!(rig.record(spec.id).unwrap().phase, Phase::Serving);
+    }
+}
+
+/// Marks the record of `volume`, as a forget of a deleted volume leaves it
+/// when it stops right after the mark.
+fn mark(rig: &Rig, volume: Uuid) {
+    let dir = RecordDir::open(&rig.config.directory_of(volume)).unwrap();
+    let record = dir.read_of_any_boot().unwrap().unwrap();
+    dir.mark_deleted(&record.identity()).unwrap();
+}
+
+/// A stopped volume of `boot` with a layer that has no key, a file that its
+/// record does not name and a directory with a file.
+fn full(rig: &Rig, boot: &str) -> VolumeSpec {
+    let mut spec = rig.spec(1);
+    sealed(rig, &mut spec);
+    let directory = rig.config.directory_of(spec.id);
+    std::fs::create_dir(directory.join("more")).unwrap();
+    std::fs::write(directory.join("more/part"), b"part").unwrap();
+    std::fs::write(directory.join("layer.old"), b"old").unwrap();
+    record_of(rig, &spec, boot, Phase::Stopping);
+    spec
+}
+
+/// Fails the first removal and no other.
+fn stops_once(supervisor: &Supervisor) {
+    let done = AtomicUsize::new(0);
+    before_removal(supervisor, move || {
+        if done.fetch_add(1, Ordering::SeqCst) == 0 {
+            Err(io::Error::other("a made-up failure"))
+        } else {
+            Ok(())
+        }
+    });
+}
+
+#[tokio::test]
+async fn a_forget_of_a_deleted_volume_removes_its_tree_and_the_record_last() {
+    let rig = Rig::new();
+    let spec = full(&rig, BOOT);
+    let directory = rig.config.directory_of(spec.id);
+    let (supervisor, _) = rig.start().await;
+    // What the directory holds before each removal, and whether its record
+    // says deleted.
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let (at, into) = (directory.clone(), Arc::clone(&seen));
+    before_removal(&supervisor, move || {
+        let names = std::fs::read_dir(&at)?.map(|entry| Ok(entry?.file_name()));
+        let names = names.collect::<io::Result<Vec<_>>>()?;
+        let record = RecordDir::open(&at).and_then(|dir| dir.read_of_any_boot());
+        let marked = record
+            .map_err(io::Error::other)?
+            .map(|record| record.deleted);
+        lock(&into).push((names, marked));
+        Ok(())
+    });
+    let forgotten = supervisor.forget(spec.id, ForgetMode::VolumeDeleted);
+    forgotten.await.unwrap();
+    assert!(!directory.exists());
+    let seen = lock(&seen);
+    assert!(seen.len() > 3, "{seen:?}");
+    for (names, marked) in seen.iter() {
+        let data = names.iter().any(|n| n != RECORD_FILE && n != LOCK_FILE);
+        assert!(!data || *marked == Some(true), "{seen:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_deletion_that_stopped_after_its_mark_is_finished_by_the_start_of_either_boot() {
+    for boot in [BOOT, EARLIER] {
+        let rig = Rig::new();
+        let spec = full(&rig, boot);
+        mark(&rig, spec.id);
+        let (supervisor, _) = rig.opened().await;
+        let expected = report(&[spec.id], &[], 0);
+        assert_eq!(supervisor.start().await.unwrap(), expected, "{boot}");
+        assert!(!rig.config.directory_of(spec.id).exists(), "{boot}");
+        // Its device ID is free again.
+        let served = supervisor.serve(rig.spec(2)).await.unwrap();
+        assert_eq!(served, device(7), "{boot}");
+    }
+}
+
+#[tokio::test]
+async fn a_forget_that_stops_leaves_a_marked_record_and_the_next_call_finishes() {
+    for mode in [ForgetMode::VolumeDeleted, ForgetMode::VolumeKept] {
+        let rig = Rig::new();
+        let spec = full(&rig, BOOT);
+        let directory = rig.config.directory_of(spec.id);
+        let (supervisor, _) = rig.start().await;
+        stops_once(&supervisor);
+        let stopped = supervisor.forget(spec.id, ForgetMode::VolumeDeleted).await;
+        assert!(matches!(stopped, Err(Error::Removal { .. })), "{stopped:?}");
+        assert!(rig.record(spec.id).unwrap().deleted);
+        assert!(directory.join("layer.old").exists());
+        supervisor.forget(spec.id, mode).await.unwrap();
+        assert!(!directory.exists(), "{mode:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_volume_with_a_marked_record_is_not_served_and_gives_no_layer() {
+    let rig = Rig::new();
+    let spec = full(&rig, BOOT);
+    let (supervisor, _) = rig.start().await;
+    mark(&rig, spec.id);
+    let before = under(rig.config.directory_of(spec.id));
+    let mut later = spec.clone();
+    later.bind_counter += 1;
+    for asked in [spec.clone(), later] {
+        let served = supervisor.serve(asked).await;
+        let refused = matches!(
+            served,
+            Err(Error::Refused {
+                why: Why::Deleted,
+                ..
+            })
+        );
+        assert!(refused, "{served:?}");
+    }
+    assert_eq!(supervisor.local_layers(spec.id).await.unwrap(), []);
+    assert_eq!(under(rig.config.directory_of(spec.id)), before);
+}
+
+#[tokio::test]
+async fn a_forget_removes_the_deleted_volume_of_another_boot() {
+    for marked in [false, true] {
+        let rig = Rig::new();
+        let spec = full(&rig, EARLIER);
+        if marked {
+            mark(&rig, spec.id);
+        }
+        // Before the start, which would finish a marked one itself.
+        let (supervisor, _) = rig.opened().await;
+        let forgotten = supervisor.forget(spec.id, ForgetMode::VolumeDeleted);
+        forgotten.await.unwrap();
+        assert!(!rig.config.directory_of(spec.id).exists(), "{marked}");
+    }
+}
+
+#[tokio::test]
+async fn a_forget_of_a_kept_volume_keeps_the_record_while_a_file_stands() {
+    let data = Rig::bare(1).write.data;
+    for name in [data.as_str(), "layer.old", "more/part", "more"] {
+        let rig = Rig::new();
+        let spec = rig.spec(1);
+        let directory = rig.config.directory_of(spec.id);
+        std::fs::remove_file(directory.join(&data)).unwrap();
+        let path = directory.join(name);
+        if name == "more" {
+            std::fs::create_dir(&path).unwrap();
+        } else {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, b"bytes").unwrap();
+        }
+        record_of(&rig, &spec, BOOT, Phase::Stopping);
+        let (supervisor, _) = rig.start().await;
+        let before = under(directory.clone());
+        rig.calls();
+        let kept = supervisor.forget(spec.id, ForgetMode::VolumeKept).await;
+        assert!(files_stand(&kept), "{name}: {kept:?}");
+        // Refused before anything: the host and the device are not asked.
+        assert!(rig.calls().is_empty(), "{name}");
+        assert_eq!(under(directory.clone()), before, "{name}");
+        // With only the record and its lock file left, the record goes.
+        let top = directory.join(name.split('/').next().unwrap());
+        if top.is_dir() {
+            std::fs::remove_dir_all(top).unwrap();
+        } else {
+            std::fs::remove_file(top).unwrap();
+        }
+        supervisor
+            .forget(spec.id, ForgetMode::VolumeKept)
+            .await
+            .unwrap();
+        assert_eq!(rig.record(spec.id), None, "{name}");
+    }
+}
+
+#[tokio::test]
+async fn a_file_that_comes_while_the_device_ends_keeps_the_record() {
+    let rig = Rig::new();
+    let spec = rig.spec(1);
+    let data = rig.config.directory_of(spec.id).join(&spec.write.data);
+    std::fs::remove_file(&data).unwrap();
+    record_of(&rig, &spec, BOOT, Phase::Stopping);
+    let (supervisor, _) = rig.start().await;
+    let told = Arc::new(Notify::new());
+    *lock(&supervisor.inner.stop_at) = Some((Step::ForgetDeviceEnded, Arc::clone(&told)));
+    let (one, volume) = (supervisor.clone(), spec.id);
+    let call = tokio::spawn(async move { one.forget(volume, ForgetMode::VolumeKept).await });
+    told.notified().await;
+    std::fs::write(&data, b"bytes").unwrap();
+    *lock(&supervisor.inner.stop_at) = None;
+    supervisor.inner.go.notify_one();
+    let kept = call.await.unwrap();
+    assert!(files_stand(&kept), "{kept:?}");
+    assert!(rig.record(volume).is_some());
+}
+
+fn files_stand(result: &Result<DeviceEnd, Error>) -> bool {
+    matches!(
+        result,
+        Err(Error::Refused {
+            why: Why::FilesStand,
+            ..
+        })
+    )
+}
+
+#[tokio::test]
+async fn a_forget_removes_no_file_of_a_deleted_volume_before_its_mark_is_synced() {
+    let rig = Rig::new();
+    let spec = full(&rig, BOOT);
+    let (supervisor, _) = rig.start().await;
+    mark(&rig, spec.id);
+    let before = under(rig.config.directory_of(spec.id));
+    supervisor
+        .inner
+        .fail_tree_sync
+        .store(true, Ordering::SeqCst);
+    let forgotten = supervisor.forget(spec.id, ForgetMode::VolumeDeleted).await;
+    assert!(
+        matches!(forgotten, Err(Error::Removal { .. })),
+        "{forgotten:?}"
+    );
+    assert_eq!(under(rig.config.directory_of(spec.id)), before);
+}
+
+#[tokio::test]
+async fn the_start_removes_no_file_of_a_deleted_volume_before_its_mark_is_synced() {
+    let rig = Rig::new();
+    let spec = full(&rig, BOOT);
+    mark(&rig, spec.id);
+    let (supervisor, _) = rig.opened().await;
+    supervisor
+        .inner
+        .fail_tree_sync
+        .store(true, Ordering::SeqCst);
+    let before = under(rig.config.directory_of(spec.id));
+    let report = supervisor.start().await.unwrap();
+    assert!(report.removed.is_empty(), "{report:?}");
+    assert_eq!(report.kept.len(), 1, "{report:?}");
+    assert_eq!(under(rig.config.directory_of(spec.id)), before);
+}
+
+#[tokio::test]
+async fn a_deletion_writes_no_failed_flush_and_goes_on_at_the_first_call() {
+    let rig = Rig::new();
+    let (supervisor, _) = rig.start().await;
+    let spec = rig.spec(1);
+    supervisor.serve(spec.clone()).await.unwrap();
+    supervisor.stop(spec.id, StopMode::Clean).await.unwrap();
+    mark_of_flush(&rig, spec.id);
+    let forgotten = supervisor.forget(spec.id, ForgetMode::VolumeDeleted);
+    forgotten.await.unwrap();
+    assert!(!rig.config.directory_of(spec.id).exists());
+}
+
+fn mark_of_flush(rig: &Rig, volume: Uuid) {
+    let mark = rig.config.directory_of(volume).join(FLUSH_FAILED_FILE);
+    std::fs::write(mark, b"").unwrap();
+}
+
+#[tokio::test]
+async fn a_deleted_volume_that_is_not_yet_removed_is_not_listed() {
+    let rig = Rig::new();
+    let spec = full(&rig, BOOT);
+    let (supervisor, _) = rig.start().await;
+    mark(&rig, spec.id);
+    assert_eq!(supervisor.volumes().await.unwrap().volumes, []);
+}
+
+/// A stopped volume with a failed flush that was deleted, and whose removal
+/// stopped.
+async fn deleted_and_left(rig: &Rig) -> Supervisor {
+    let (supervisor, _) = rig.start().await;
+    let spec = rig.spec(1);
+    supervisor.serve(spec.clone()).await.unwrap();
+    supervisor.stop(spec.id, StopMode::Clean).await.unwrap();
+    mark_of_flush(rig, spec.id);
+    stops_once(&supervisor);
+    let stopped = supervisor.forget(spec.id, ForgetMode::VolumeDeleted).await;
+    assert!(matches!(stopped, Err(Error::Removal { .. })), "{stopped:?}");
+    supervisor
+}
+
+#[tokio::test]
+async fn a_close_does_not_name_a_deleted_volume_with_a_failed_flush() {
+    let rig = Rig::new();
+    let supervisor = deleted_and_left(&rig).await;
+    let closed = supervisor.close().await;
+    assert!(closed.is_ok(), "{closed:?}");
+}
+
+#[tokio::test]
+async fn a_forget_of_a_deleted_volume_with_no_record_takes_only_an_empty_directory() {
+    let rig = Rig::new();
+    let (supervisor, _) = rig.start().await;
+    // A forget of the kept volume leaves the lock file and the directory.
+    let spec = rig.spec(1);
+    supervisor.serve(spec.clone()).await.unwrap();
+    supervisor.stop(spec.id, StopMode::Clean).await.unwrap();
+    let kept = rig.kept(spec.id);
+    supervisor.forget(spec.id, kept).await.unwrap();
+    let directory = rig.config.directory_of(spec.id);
+    assert!(directory.exists());
+    let other = directory.join("layer.old");
+    std::fs::write(&other, b"bytes").unwrap();
+    // A pending record is removed only when it is a plain file.
+    let pending = directory.join(PENDING_FILE);
+    for made in ["layer.old", "a folder", "a link"] {
+        match made {
+            "a folder" => std::fs::create_dir(&pending).unwrap(),
+            "a link" => std::os::unix::fs::symlink("nowhere", &pending).unwrap(),
+            _ => {}
+        }
+        let before = std::fs::read_dir(&directory).unwrap().count();
+        let forgotten = supervisor.forget(spec.id, ForgetMode::VolumeDeleted).await;
+        assert!(
+            matches!(forgotten, Err(Error::NoRecord { .. })),
+            "{made}: {forgotten:?}"
+        );
+        assert_eq!(std::fs::read_dir(&directory).unwrap().count(), before);
+        match made {
+            "a folder" => std::fs::remove_dir(&pending).unwrap(),
+            "a link" => std::fs::remove_file(&pending).unwrap(),
+            _ => std::fs::remove_file(&other).unwrap(),
+        }
+    }
+    // The mark of a failed flush with no record stays, and the call names it.
+    std::fs::write(directory.join(FLUSH_FAILED_FILE), b"").unwrap();
+    std::fs::write(&pending, b"{").unwrap();
+    let before = under(directory.clone());
+    let forgotten = supervisor.forget(spec.id, ForgetMode::VolumeDeleted).await;
+    assert!(
+        matches!(
+            forgotten,
+            Err(Error::Record {
+                source: RecordError::MarkWithoutRecord,
+                ..
+            })
+        ),
+        "{forgotten:?}"
+    );
+    assert_eq!(under(directory.clone()), before);
+    std::fs::remove_file(directory.join(FLUSH_FAILED_FILE)).unwrap();
+    std::fs::remove_file(&pending).unwrap();
+    // The second call finds no directory.
+    for _ in 0..2 {
+        let forgotten = supervisor.forget(spec.id, ForgetMode::VolumeDeleted);
+        forgotten.await.unwrap();
+        assert!(!directory.exists());
+    }
+}
+
+#[tokio::test]
+async fn a_forget_of_a_deleted_volume_ends_after_a_kill_in_its_first_record_write() {
+    let rig = Rig::new();
+    let spec = rig.spec(1);
+    // What a kill between the write of the pending record and its rename
+    // leaves.
+    let directory = rig.config.directory_of(spec.id);
+    std::fs::remove_file(directory.join(&spec.write.data)).unwrap();
+    std::fs::write(directory.join(LOCK_FILE), b"").unwrap();
+    std::fs::write(directory.join(PENDING_FILE), b"{\"format\"").unwrap();
+    // The start counts it, and a kept forget removes nothing.
+    let (other, _) = rig.opened().await;
+    assert_eq!(other.start().await.unwrap(), report(&[], &[], 1));
+    let before = under(directory.clone());
+    let kept = other.forget(spec.id, ForgetMode::VolumeKept).await;
+    assert!(matches!(kept, Ok(DeviceEnd::NotThere)), "{kept:?}");
+    assert_eq!(under(directory.clone()), before);
+    // No removal leaves a pending record with no lock file, and one that
+    // stops after the pending record is gone is ended by the next call.
+    let at = directory.clone();
+    let removals = AtomicUsize::new(0);
+    before_removal(&other, move || {
+        let pending = at.join(PENDING_FILE).exists();
+        assert!(!pending || at.join(LOCK_FILE).exists());
+        match removals.fetch_add(1, SeqCst) {
+            1 => Err(io::Error::other("a test cut the removal")),
+            _ => Ok(()),
+        }
+    });
+    let cut = other.forget(spec.id, ForgetMode::VolumeDeleted).await;
+    assert!(matches!(cut, Err(Error::Removal { .. })), "{cut:?}");
+    assert!(!directory.join(PENDING_FILE).exists());
+    for _ in 0..2 {
+        let forgotten = other.forget(spec.id, ForgetMode::VolumeDeleted).await;
+        assert!(
+            matches!(forgotten, Ok(DeviceEnd::NotThere)),
+            "{forgotten:?}"
+        );
+        assert!(!directory.exists());
+    }
+}
+
+#[tokio::test]
+async fn a_delete_cut_after_a_renamed_mark_is_finished_by_a_forget_and_by_a_start() {
+    for by_start in [false, true] {
+        let rig = Rig::new();
+        let spec = full(&rig, BOOT);
+        let directory = rig.config.directory_of(spec.id);
+        std::fs::rename(
+            directory.join(RECORD_FILE),
+            directory.join(RECORD_DELETED_FILE),
+        )
+        .unwrap();
+        let (supervisor, _) = rig.opened().await;
+        // Cut at the last removal of a file, the record's.
+        let at = directory.clone();
+        before_removal(&supervisor, move || {
+            let names = std::fs::read_dir(&at)?.count();
+            match names {
+                2 if at.join(RECORD_DELETED_FILE).exists() => {
+                    Err(io::Error::other("a test cut the removal"))
+                }
+                _ => Ok(()),
+            }
+        });
+        let cut = supervisor.forget(spec.id, ForgetMode::VolumeKept).await;
+        assert!(matches!(cut, Err(Error::Removal { .. })), "{cut:?}");
+        assert!(directory.join(RECORD_DELETED_FILE).exists());
+        if by_start {
+            let (other, _) = rig.opened().await;
+            let started = other.start().await.unwrap();
+            assert_eq!(started, report(&[spec.id], &[], 0));
+        } else {
+            before_removal(&supervisor, || Ok(()));
+            let forgotten = supervisor.forget(spec.id, ForgetMode::VolumeKept).await;
+            forgotten.unwrap();
+        }
+        assert!(!directory.exists(), "by start: {by_start}");
+    }
+}
+
+#[tokio::test]
+async fn a_record_that_a_full_disk_marked_is_removed_last() {
+    let rig = Rig::new();
+    let spec = full(&rig, BOOT);
+    let directory = rig.config.directory_of(spec.id);
+    mark(&rig, spec.id);
+    std::fs::rename(
+        directory.join(RECORD_FILE),
+        directory.join(RECORD_DELETED_FILE),
+    )
+    .unwrap();
+    let (supervisor, _) = rig.opened().await;
+    let at = directory.clone();
+    // The record says deleted before each removal that leaves a file.
+    before_removal(&supervisor, move || {
+        let names = std::fs::read_dir(&at)?.map(|entry| Ok(entry?.file_name()));
+        let names = names.collect::<io::Result<Vec<_>>>()?;
+        let data = names
+            .iter()
+            .any(|n| n != RECORD_DELETED_FILE && n != LOCK_FILE);
+        let record = RecordDir::open(&at).and_then(|dir| dir.read_of_any_boot());
+        let marked = record.map_err(io::Error::other)?.is_some_and(|r| r.deleted);
+        match data && !marked {
+            true => Err(io::Error::other("a file stands and no record says deleted")),
+            false => Ok(()),
+        }
+    });
+    let expected = report(&[spec.id], &[], 0);
+    assert_eq!(supervisor.start().await.unwrap(), expected);
+    assert!(!directory.exists());
+}
+
+#[tokio::test]
+async fn a_kept_volume_whose_write_file_stands_after_its_stop_keeps_its_record() {
+    let rig = Rig::new();
+    let (supervisor, _) = rig.start().await;
+    let spec = rig.spec(1);
+    supervisor.serve(spec.clone()).await.unwrap();
+    supervisor.stop(spec.id, StopMode::Clean).await.unwrap();
+    let mode = rig.kept(spec.id);
+    let data = rig.config.directory_of(spec.id).join(&spec.write.data);
+    std::fs::write(&data, b"made-up guest bytes").unwrap();
+    let kept = supervisor.forget(spec.id, mode).await;
+    assert!(files_stand(&kept), "{kept:?}");
+    assert!(rig.record(spec.id).is_some());
+    assert_eq!(std::fs::read(&data).unwrap(), b"made-up guest bytes");
+}
+
+/// Takes the lock of a volume's directory, as another holder has it: a lock
+/// belongs to the one open of the file, so it keeps out every other, in this
+/// process as in another. No process is started for it, because a new one
+/// holds, for a moment, a copy of every open file of the other tests.
+fn held_lock(directory: &Path) -> std::fs::File {
+    let file = std::fs::File::open(directory.join(LOCK_FILE)).unwrap();
+    // Waited for: a process another test starts may hold the last lock's copy.
+    file.lock().unwrap();
+    file
+}
+
+/// Lays down what a kill inside the first write of a record leaves.
+fn cut_in_first_write(rig: &Rig) -> (VolumeSpec, PathBuf) {
+    let spec = rig.spec(1);
+    let directory = rig.config.directory_of(spec.id);
+    std::fs::remove_file(directory.join(&spec.write.data)).unwrap();
+    std::fs::write(directory.join(LOCK_FILE), b"").unwrap();
+    std::fs::write(directory.join(PENDING_FILE), b"{").unwrap();
+    (spec, directory)
+}
+
+#[tokio::test]
+async fn a_forget_answers_while_another_holder_keeps_the_lock_and_removes_nothing() {
+    for with_record in [false, true] {
+        let rig = Rig::new();
+        let (supervisor, _) = rig.start().await;
+        let (spec, directory) = if with_record {
+            let spec = rig.spec(1);
+            supervisor.serve(spec.clone()).await.unwrap();
+            supervisor.stop(spec.id, StopMode::Clean).await.unwrap();
+            let directory = rig.config.directory_of(spec.id);
+            (spec, directory)
+        } else {
+            cut_in_first_write(&rig)
+        };
+        let before = under(directory.clone());
+        let holder = held_lock(&directory);
+        let forget = supervisor.forget(spec.id, ForgetMode::VolumeDeleted);
+        // A forget that waits with no limit fails here, and does not hang.
+        let answer = tokio::time::timeout(Duration::from_secs(20), forget).await;
+        let refused = answer.unwrap();
+        assert!(
+            matches!(
+                refused,
+                Err(Error::Record {
+                    source: RecordError::Busy,
+                    ..
+                })
+            ),
+            "{with_record}: {refused:?}"
+        );
+        assert_eq!(under(directory.clone()), before, "{with_record}");
+        drop(holder);
+        let forgotten = supervisor.forget(spec.id, ForgetMode::VolumeDeleted).await;
+        forgotten.unwrap();
+        assert!(!directory.exists(), "{with_record}");
+    }
+}
+
+#[tokio::test]
+async fn a_forget_keeps_the_lock_file_until_the_pending_record_is_gone_on_disk() {
+    let rig = Rig::new();
+    let (supervisor, _) = rig.start().await;
+    let (spec, directory) = cut_in_first_write(&rig);
+    supervisor.inner.fail_tree_sync.store(true, SeqCst);
+    let forgotten = supervisor.forget(spec.id, ForgetMode::VolumeDeleted).await;
+    assert!(
+        matches!(forgotten, Err(Error::Removal { .. })),
+        "{forgotten:?}"
+    );
+    assert!(directory.join(LOCK_FILE).exists());
+    supervisor.inner.fail_tree_sync.store(false, SeqCst);
+    let forgotten = supervisor.forget(spec.id, ForgetMode::VolumeDeleted).await;
+    forgotten.unwrap();
+    assert!(!directory.exists());
+}
+
 // No call of this supervisor takes a record of another boot away while the
 // start runs: serve answers NotStarted, and the other calls refuse the record.
 // The test removes the record file itself, as a hand from outside would, while
@@ -494,11 +1332,146 @@ async fn a_tree_whose_record_is_gone_at_the_second_look_is_kept() {
     let before = under(directory.clone());
     rig.host.hold_state.store(false, SeqCst);
     rig.host.release.notify_one();
-    let done = starting.await.unwrap().unwrap();
+    let mut done = starting.await.unwrap().unwrap();
+    for kept in &mut done.kept {
+        assert!(kept.bytes.take().is_some(), "{kept:?}");
+    }
     assert!(
         directory.join("layer.sealed").exists(),
         "the start removed a layer with no key whose record is gone"
     );
-    assert_eq!(done, report(&[], &[(spec.id, "the record is gone")], 0));
+    assert_eq!(done, report(&[], &[(spec.id, KeptReason::RecordGone)], 0));
     assert_eq!(under(directory), before);
+}
+
+#[tokio::test]
+async fn a_tree_that_cannot_be_looked_into_says_that_nothing_was_removed() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let rig = Rig::new();
+    let spec = stale(&rig, 1);
+    let closed = rig.config.directory_of(spec.id).join("closed");
+    std::fs::create_dir(&closed).unwrap();
+    let mode =
+        |mode| std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(mode)).unwrap();
+    mode(0);
+    let (supervisor, _) = rig.opened().await;
+    let report = supervisor.start().await.unwrap();
+    mode(0o700);
+    let kept = &report.kept[0];
+    assert!(
+        matches!(kept.reason, KeptReason::NotLooked { .. }),
+        "{kept:?}"
+    );
+    let said = kept.reason.to_string();
+    assert!(said.starts_with("nothing was removed"), "{said}");
+    assert_eq!(kept.bytes, None);
+    assert!(
+        rig.config
+            .directory_of(spec.id)
+            .join(&spec.write.data)
+            .exists()
+    );
+}
+
+#[test]
+fn a_count_of_space_that_is_over_its_time_has_no_size() {
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::write(temp.path().join("one"), b"one").unwrap();
+    let late = super::bytes_of(temp.path(), std::time::Instant::now());
+    assert_eq!(late.unwrap_err().kind(), io::ErrorKind::TimedOut);
+    let later = std::time::Instant::now() + Duration::from_secs(10);
+    super::bytes_of(temp.path(), later).unwrap();
+}
+
+/// A walk holds one handle for each level, so it goes only so far down.
+#[tokio::test]
+async fn a_tree_that_is_too_deep_to_walk_is_kept_with_no_size() {
+    for (deep, is_kept) in [(super::MAX_DEPTH, false), (super::MAX_DEPTH + 1, true)] {
+        let rig = Rig::new();
+        let spec = stale(&rig, 1);
+        let mut path = rig.config.directory_of(spec.id);
+        path.extend(std::iter::repeat_n("d", deep));
+        std::fs::create_dir_all(path).unwrap();
+        let (supervisor, _) = rig.opened().await;
+        let report = supervisor.start().await.unwrap();
+        if is_kept {
+            let kept = &report.kept[0];
+            assert!(
+                matches!(kept.reason, KeptReason::NotLooked { .. }),
+                "{kept:?}"
+            );
+            assert_eq!(kept.bytes, None);
+        } else {
+            assert_eq!(report.removed, [spec.id]);
+        }
+    }
+}
+
+/// A delete ends from every state a record can be in, before and after a
+/// reboot. A failed flush, said by the record or by its mark alone, changes
+/// that for no other verb.
+#[tokio::test]
+async fn a_delete_ends_from_every_state_of_a_record() {
+    use FailReason::{FlushFailed, NotOurs, TriesUsedUp};
+    // The phase, whether it is at rest, and whether the mark is there.
+    let rows = [
+        (Phase::Starting, false, false),
+        (Phase::Serving, false, false),
+        (Phase::Stopping, false, false),
+        (Phase::Stopping, true, false),
+        (Phase::Failed(TriesUsedUp), false, false),
+        (Phase::Failed(NotOurs), false, false),
+        (Phase::Failed(FlushFailed), false, false),
+        (Phase::Failed(FlushFailed), false, true),
+        (Phase::Starting, false, true),
+        (Phase::Serving, false, true),
+        (Phase::Stopping, false, true),
+    ];
+    // The boot of the record, and whether the start ran before the delete.
+    for (boot, started) in [(BOOT, true), (EARLIER, false), (EARLIER, true)] {
+        for (phase, at_rest, marked) in rows {
+            let row = format!("{boot} {started} {phase:?} {at_rest} {marked}");
+            let rig = Rig::new();
+            let spec = stale(&rig, 1);
+            let directory = rig.config.directory_of(spec.id);
+            edit(&rig, &spec, |record| {
+                record.boot_id = boot.to_owned();
+                record.phase = phase;
+                record.at_rest = at_rest;
+            });
+            if marked {
+                std::fs::write(directory.join(FLUSH_FAILED_FILE), b"").unwrap();
+            }
+            let supervisor = if started {
+                rig.start().await.0
+            } else {
+                rig.opened().await.0
+            };
+            let failed = marked || phase == Phase::Failed(FlushFailed);
+            if boot == EARLIER && failed {
+                let kept = supervisor.forget(spec.id, rig.kept(spec.id)).await;
+                let kept = kept.map_err(|error| error.to_string());
+                assert!(kept.is_err(), "{row}: {kept:?}");
+                assert!(supervisor.serve(spec.clone()).await.is_err(), "{row}");
+                assert!(directory.join(RECORD_FILE).exists(), "{row}");
+            }
+            let mut deleted = supervisor.forget(spec.id, ForgetMode::VolumeDeleted).await;
+            // On its own boot, a record that starts or serves is stopped first.
+            let unstopped = matches!(phase, Phase::Starting | Phase::Serving);
+            if let Err(Error::Refused {
+                why: Why::NotStopped,
+                ..
+            }) = &deleted
+            {
+                assert!(boot == BOOT && unstopped, "{row}: {deleted:?}");
+                let stopped = supervisor.stop(spec.id, StopMode::Forced).await;
+                assert!(stopped.is_ok(), "{row}: {stopped:?}");
+                deleted = supervisor.forget(spec.id, ForgetMode::VolumeDeleted).await;
+            }
+            assert!(deleted.is_ok(), "{row}: {deleted:?}");
+            assert!(!directory.exists(), "{row}");
+            let again = supervisor.forget(spec.id, ForgetMode::VolumeDeleted).await;
+            assert!(matches!(again, Ok(DeviceEnd::NotThere)), "{row}: {again:?}");
+        }
+    }
 }

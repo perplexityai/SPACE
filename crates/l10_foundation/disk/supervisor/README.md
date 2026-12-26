@@ -7,17 +7,60 @@ own process as a library.
 ## What it does
 
 - `Supervisor::open` reads every record under the volumes root and reports
-  what is there. It only reads: it starts, stops and kills no program.
-- `start` removes the directory of each volume whose record is of another
-  boot, when the host says that no program of the volume runs. The record
-  goes after every other file, and no symlink is followed. A directory of
-  this boot, one with a record that cannot be read and one with no record
-  stay. Only after that do `serve` and `local_layers` answer; before, they
-  are `NotStarted`. It is also the one place that starts works in the
+  what is there. It only reads: it starts, stops and kills no program. It
+  asks each running program of a volume that has not failed for its health,
+  and gives no endpoint for one that says that a flush failed.
+- `start` first writes such a failure into its record; one that cannot be
+  written does not fail the start, and the next call for the volume tries
+  again. Then it removes the directory of each volume whose record is marked
+  deleted, and of each volume whose record is of another boot when no part of
+  the tree can be the only copy of anything, when the host says that no program
+  of the volume runs. The record goes after every other file, no symlink is
+  followed and no mount is entered. With a mount on the volume's directory or
+  inside its tree when the start looks through it, nothing of that tree is
+  removed, its record stays and the report names the mount point. A directory
+  of this boot that is not marked, one with a record that cannot be read and one
+  with no record stay. One with no record that holds `flush-failed` is listed by
+  name in the `StartReport`. Only after that do `serve` and `local_layers`
+  answer; before, they are `NotStarted`. It is also the one place that starts works in the
   background. There is none yet.
+- `set_layer_key` writes the key of a sealed layer into the record. The caller calls it only after the store confirmed
+  that it holds the whole layer. The key alone lets no file of the layer go. It names the layer by
+  its ID and gives the volume's holder and bind counter; another holder, bind, boot or ID is refused. A layer keeps its
+  first key. After an error the caller calls again until the answer is `Ok`. It changes nothing else, so a stopped
+  volume takes no new serve because of it. `Ok` says nothing about the volume's health: a failed flush known only in
+  memory is neither written nor told by this call.
+- A directory of another boot is removed only when its record is at rest, it
+  has no `flush-failed`, names at least one layer, every one marked as stored,
+  and it holds no other file. With no layer the write file is the only copy:
+  such a directory stays until the volume is deleted, and no start removes it.
+  A good last flush
+  (`flushed_at_stop`) is not enough: the write file may hold writes that are in
+  no layer. Each one that stays is in `StartReport::kept`, with the volume's ID,
+  a `KeptReason` and the disk space that it takes. `StartReport::kept_bytes` is
+  the total, and is `None` when one tree could not be counted: a count has 10
+  seconds, and a walk goes down 64 directories at most. A tree that cannot be
+  looked into stays, and nothing of it is removed. A key alone does not prove
+  that a layer is stored, because a seal takes the key that its caller gives. The
+  record marks a layer as stored only by `RecordDir::set_layer_stored`, after
+  the stored object was read back with equal length and digest; nothing
+  calls it yet. So until a caller does, no write file is removed by
+  `remove_write_file`, no new attach takes the place of a volume with layers,
+  and no directory of another boot with layers goes at a start. A
+  kept tree whose flush failed reads as failed to `serve` and `local_layers`.
+- Only the forget of a deleted volume ends a kept directory of another boot in
+  this crate. For a volume that lives on, an operator's step does: see that no program of the volume runs, look at
+  `<volumes root>/<volume ID>`, save what is needed, and remove the directory.
+  The `StartReport` of the running supervisor keeps listing it until the next
+  one starts.
 - `local_layers` answers the sealed layers of a volume that have a file on
   this host, from a record of this boot only. It is the one source from which
   a caller may start an upload or a commit of a layer.
+- `serve` needs the caller's word that the making of the file system has
+  ended. Without it the call is refused and nothing is changed: the record is
+  read only to name the refusal, `Why::FileSystemMade` when it says made and
+  `FileSystemNotMade` otherwise. The record keeps the word, and every serve
+  still says it, also after a rest and after a restart of the supervisor.
 - `serve` writes the volume's record, asks the host to start the program,
   waits until the program says that it serves, opens the device, and answers
   it. A device that cannot be opened fails the start. So does one whose ID has
@@ -25,43 +68,163 @@ own process as a library.
   `ThreadSync` also refuses what is not a block device with the endpoint's
   numbers. A volume whose record is failed is refused with its reason. A
   serve repeated after its program is gone ends the old device first.
+- A record that another holds locked for too long is busy, and nothing was
+  changed. A serve makes the move to serving again while the start has time
+  left, and after that answers busy with the program left running. A clean
+  stop that finds the record busy answers that it is not done, that the device
+  was not ended, and that it must be called again. It keeps the word of a good
+  last flush in memory for that repeated stop. A supervisor that ends first loses
+  the word: the flush is then not known and the write file is not sealed.
+- `serve_again` is the way back for a stopped volume of this boot whose last
+  flush is not known to be good: the record is neither at rest nor has
+  `flushed_at_stop`, and is not failed. It takes the same spec, ends the old
+  device and starts the program on the same write file. A good flush and a
+  clean stop then make the flush known. A marked or failed volume and another
+  spec are refused. A start that fails leaves the record stopping and not at
+  rest, so the call can be repeated. A record that stays busy at the move to
+  serving is different: the program is left running and the record starting.
+  `serve_again` then refuses as `NotStopped`. On `NotStopped` the node's
+  caller always goes to the plain `serve` with the same spec, which goes
+  on, and never repeats `serve_again`. A volume
+  of another boot has no way back.
 - `rest` puts a volume at rest, so that it can be served again in this boot.
   The caller has sealed the write file and unbound the device. The device is
-  synced, the program is asked to come to rest, and only when both ended well
-  and no flush failed up to then the record gets the mark. A write file that holds writes changes nothing.
+  synced, the program is asked to come to rest and then for its health, and only
+  when all of it ended well, the program said that no flush had failed and none
+  was noted, the record gets the mark. A write file that holds writes changes nothing.
   `stop` never writes the mark. The caller writes a seal's change to the
   record before it calls `rest`.
 - A serve of a record at rest takes its place, after the host said that the
   program is gone and the old device was ended. The device ID stays, the tag
   is new, and the old write file and the layer files that the new record does
-  not name are removed. The record refuses a list that lacks a layer with no
-  key, or that turns two of its layers round: the record and its files stay. A record that stops and is not at rest refuses every
+  not name are removed. An attach is refused whole, and nothing is ended,
+  written or removed, when its list lacks a layer that is not marked as stored,
+  or when it names another write file and the old one may not go: there is no
+  layer, or one is not marked (`Why::NoLayer`, `Why::LayerNotStored`). The
+  record refuses a list that turns two of its layers round, and every refusal
+  of its own comes before anything is ended or written too. A record that stops and is not at rest refuses every
   other serve.
 - A start that fails before its endpoint was answered ends the device and
   puts the record at rest, when the program was killed and the device is gone.
   The `StartFailed` then says `at_rest`: the same spec is refused as
-  `Why::Ended`, and the next attach gives a new write file. A serve of another
+  `Why::Ended`. The next attach of a volume with no layer takes the same write
+  file, and it is served as it is; with layers that are all marked it gives a
+  new one. The record keeps the caller's word that the file system is made. A
+  serve without the word is refused, as `Why::FileSystemMade` when the record
+  says made: no caller makes a file system a second time. A record that does
+  not say it, as one written by an earlier version, takes no new attach
+  (`Why::FileSystemNotRecorded`), and its write file stays. A half made file
+  system is not made again in place. A later call, not built yet, will set the
+  write file aside under its own name, keep that name in the record and let an
+  attach give an empty file. It has to be there before a caller serves volumes. The
+  record has the same format version as before: an older reader refuses a
+  record that has the word or a stored mark as `Malformed(OtherBytes)`. It is
+  refused, not damaged. A serve of another
   spec before the mark is refused as `Why::RestPending`: ask again.
 - `sync_device` syncs the device of a served volume and waits for it up to the
-  caller's limit: done, not in time, or failed. A failed sync moves the record
-  to failed, with the reason of a failed flush, before any caller has its
-  answer; later calls answer failed and ask no device, also after a new
+  caller's limit: done, not in time, failed, or not known. A call whose serve
+  was replaced while it waited is never done. A failed sync moves
+  the record to failed, with the reason of a failed flush, before any caller
+  has its answer; later calls answer failed and ask no device, also after a new
   `open`. `fail_flush` does the same when the program says that a flush
-  failed. A call is done only after a sync that began after it: calls
+  failed, and so do `open`, `serve` and `stop` when its health says it. A
+  health without the field is "not known": it fails no volume, and it is no
+  sign of a good flush. A call is done only after a sync that began after it: calls
   during a sync wait for one more, which they share.
+- A program that cannot say a failed flush leaves the mark `flush-failed` in
+  the volume's directory; `FLUSH_FAILED_FILE` of the record crate says what a
+  program has to do, and no real program is in this tree yet. A verb that finds
+  the mark fails the volume, also with the program gone. A `stop` looks again
+  after the program ended and then writes no mark of a good flush.
+- After a good sync, `sync_device` asks the program for its health, for at most
+  one second: a program that could not write the mark says it only there. A
+  sync is done only when that health says that no flush had failed. With no
+  answer, a health of another serve or one without the field, it is not
+  known: nothing is written, and a later call may be done. `sync_for_seal`
+  gives no `GoodSync` then, and `rest` marks no record. A failure that only the
+  health told is kept in memory when the record cannot be written, and a later
+  call writes it. It is lost if the supervisor restarts while the program is gone: a serving
+  record is then reported lost, and a stopping one has no mark of a good flush.
+- A look for the mark that itself fails says neither: the volume is not known
+  to be good, and nothing is written to say that it failed. `open` reports it
+  lost, a serve starts no program into service and marks no rest, a sync is not
+  known or an error, and `seal`, `rest`, `stop` and `forget` are errors. A
+  `stop` whose look fails only after the program ended goes on, writes no mark
+  of a good flush and answers that it is not known. A later call whose look succeeds goes by what it
+  finds.
+- A replace looks before it writes. A marked volume keeps its record and every
+  file.
+- A folder under the name `flush-failed` marks the volume like the file. A
+  `forget` of it is an error that names it and removes nothing; an operator
+  looks at the folder and removes it, and the next `forget` goes on.
+- `flush-failed` in a directory with no record means that a record was lost,
+  maybe with writes. No new record is written beside it: `serve` of that volume
+  is an error that says so, and the mark stays. The one step that ends this is
+  an operator's: look at what the directory holds, then remove the file
+  `flush-failed` in it (`<volumes root>/<volume ID>/flush-failed`). The next
+  `serve` then makes a new record. A `forget` removes the mark only of a record
+  that says failed, syncs that, and removes the record after it.
 - `state` says how far a volume is, and `changes` counts the changes.
 - `stop` moves the record to the stopping phase, gives up the open device,
-  ends the program and then ends the device. It waits for no sync.
+  ends the program and then ends the device. It waits for no sync. Before
+  the record moves it asks the program once, for at most one second, whether
+  a flush failed, also in a forced stop.
+- A failed record takes no new seal, whatever the reason: a failed volume can
+  have lost a write. A repeat of a seal that was done stays `Ok`.
+- A record in the stopping phase takes a seal only with `flushed_at_stop`.
+  A serving record needs no field: `seal` seals it and takes a `GoodSync`,
+  which only `sync_for_seal` gives, after a good sync of that device and a
+  health of that serve that says that no flush had failed. The limits:
+  `RecordDir::seal` asks for no such value; a write after the sync is not
+  seen, so the caller stops the writes first; and the program is not asked
+  again at the seal. `stop` writes that
+  field after a clean stop whose program said that no flush had failed,
+  answered the request and ended without a kill, with no sync still running.
+  A forced stop, a kill, a silent program and a program that does not send
+  the field leave a write file that is never sealed as good: a seal does not
+  save what was written since the last one. A seal takes the field away, and
+  so does a failure. A reader that does not know the field refuses a record
+  that has it.
 - `stop` and `forget` first write into the record the failure of a flush that
-  it does not say yet. When that fails they are an error and do nothing more. A `forget` that
+  it does not say yet. A `forget` with `ForgetMode::VolumeDeleted` does not:
+  nothing is kept of a deleted volume, and a full disk must not stop it. When
+  that write fails they are an error and do nothing more. A `forget` that
   finds such a flush removes nothing and is an error, also when the device is
   already ended; the next `forget` removes the record. A caller reads
   `Error::Refused` with `Why::JustFailed` as "ask again": the same call,
   repeated, goes on.
 - `forget` of a record that names a layer with no key is refused as
   `Why::LayerNotStored`, unless the caller passes `ForgetMode::VolumeDeleted`.
+- `forget` with `ForgetMode::VolumeKept` removes only a record at rest, so
+  also no failed one: the write file of any other may hold writes that are in no
+  layer. A record that has not failed and whose flush is not known to be good is
+  refused as `Why::FlushNotKnown`: `serve_again` can mend that. Every other one
+  is refused as `Why::WriteFileNotSealed`. `ForgetMode::VolumeDeleted` is not
+  held by either. A record that stopped with a good flush and was never put at
+  rest has no way to rest in this crate: its write file stays until the volume
+  is deleted or an operator saves it.
 - `forget` takes a stopped volume whose program is gone: it gives up the open
-  device, ends the device, and then removes the record and no other file.
+  device and ends the device. With `ForgetMode::VolumeKept` it then removes
+  the record, the mark of a failed flush and no other file, and only when
+  nothing else is in the directory. While any other file or directory is there,
+  the record stays and the call is refused as `Why::FilesStand`: a file with no
+  record can hold writes that nothing would name.
+- `remove_write_file` removes the data and the index of the write file of a
+  volume that stopped at rest, whose program is gone and whose layers, at least
+  one, are all marked as stored. The record and the layer files stay, and a repeat is `Ok`. It checks
+  the holder and the bind counter. A volume whose program ended without coming
+  to rest is refused as `Why::NotAtRest`.
+- With `ForgetMode::VolumeDeleted` it removes the whole directory of the
+  volume, also when its record is of another boot. First the record says
+  deleted, synced; then every other file goes; the record goes last. A marked
+  record is not served, not listed and gives no layer. When the removal stops
+  on the way, the next `forget` or `start` finishes it. On a disk with no room
+  to write the mark, the record is renamed to `server.json.deleted`, which
+  says the same. With no record, the directory goes only when it holds at most
+  a pending record and the lock file, both plain files.
+- A change of a record waits at most two seconds for the lock file, and a
+  `forget` of a volume with no record does not wait for it. Then the call is
+  an error that says another holds the lock, and a later repeat goes on.
 - The end of a device compares the owner tag first. A verb waits up to
   `device_limit` for it, with no lock of the volume held. With no answer a
   stop says so and a forget keeps the record and the ID. Another tag is an
@@ -114,11 +277,20 @@ limit means no limit.
   device was synced: the test fills stand for it, and `ThreadSync` was run on
   a plain file and on `/dev/null` only. It was never given a block device: the
   compare of its numbers was run on made-up values.
+- A look for the mark fails only where a test makes it fail.
 - A failed flush that is not written into the record before the supervisor
-  ends is lost: the next `open` takes the volume as serving, and a sync on its
-  new descriptor may answer done. The `close` names such a volume and mends
-  nothing. Only the program's own word at the next `open` could show it, and
-  nothing asks for that yet.
+  ends is heard again only from a program that still runs and says it. When
+  the program is gone too, it is lost. The `close` names such a volume and
+  mends nothing.
+- The mark of a good last flush rests on the program: it must answer the
+  request to end as done only after its last flush was good. No real program
+  was checked for that.
+- A tree of another boot that was stopped and not put at rest is kept at
+  every start, also one whose program wrote nothing.
+- A record that a crash left in the starting or serving phase is kept at the
+  next boot, also one whose program never served: its flush is not known.
+- The byte total does not cover the entries of `StartReport::left` or the
+  directories with no record.
 - A failed sync that finds no record, after a `forget`, is only logged and
   counted. The write file can still be there.
 - `close` does not wait for a sync that runs.
@@ -143,21 +315,28 @@ limit means no limit.
 - No real program came to rest: the stand-in does. A write that a holder of
   the device makes between the sync and the program's answer is not kept out
   here; the caller's unbind before `rest` is what does that.
-- The start keeps a tree of another boot, and lists it, when its record names
-  a layer with no key or when it holds a regular file that its record does
-  not name: either can be the only copy of a layer. Nothing gives that disk
-  space back yet. A file of a replaced record that could not be removed, or
-  any file that a program left, keeps its tree in this way.
+- The disk space of a kept tree of another boot comes back only by the
+  operator's step or the forget of a deleted volume. A file of a replaced record
+  that could not be removed, or any file that a program left, keeps its tree. So
+  does every layer with a local file that is not marked as stored, and nothing
+  marks one yet.
 - `Host`, `Devices` and `OwnerTags` have only test fills here. So no real
   host is asked whether a program runs before a directory is removed.
 - The disk space of a directory with no record is not given back: the start
-  counts it and leaves it. A forgotten volume leaves such a directory, with
-  every file but the record.
-- With one entry of a tree a bind mount, of a file or of a directory with a
-  file in it, a run of the start left the tree and its record and named
-  "Device or resource busy", and what the mount held stayed whole; nothing
-  looks for a mount, and the code still goes into one on the volume's
-  directory itself.
+  counts it and leaves it. A volume that was forgotten as kept leaves such a
+  directory, with its lock file.
+- A record that a kept forget left does not keep its tree over a reboot when
+  the record is at rest with its flush known, it names at least one layer,
+  every one marked as stored, no flush failed and it names every file: the
+  next start removes such a tree.
+- The mount cases were run with bind mounts of directories in a mount
+  namespace of the test's own. A mounted file and other kinds of mount have no
+  test here. A mount of another mount namespace is not seen.
+- A mount made on a directory after the start looked through the tree is not
+  entered and the record stays, but what was removed before it was reached
+  stays removed. This holds for the removal of a deleted volume too.
+- A tree with more than 512 directories one inside the other is left. The
+  start keeps a tree of another boot already at more than 64.
 - No test cuts the power or checks the syncs of a removal.
 - A change of a record has no time limit of its own. A write that hangs keeps
   its thread and the gate; a runtime that shuts down can wait for it.

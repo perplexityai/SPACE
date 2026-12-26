@@ -36,6 +36,7 @@ fn health(phase: MgrPhase) -> Health {
         oldest_request_age_ms: None,
         block: None,
         mappings: None,
+        flush_failed: None,
     }
 }
 
@@ -146,8 +147,11 @@ async fn a_health_goes_round_in_every_phase_with_and_without_the_fields_that_may
             minor: 7,
         });
         says.mappings = Some(3);
-        let served = serve(says.clone());
-        assert_eq!(ask(&served.socket).await, says);
+        for flush_failed in [None, Some(false), Some(true)] {
+            says.flush_failed = flush_failed;
+            let served = serve(says.clone());
+            assert_eq!(ask(&served.socket).await, says);
+        }
     }
 }
 
@@ -176,6 +180,15 @@ fn the_lines_are_the_documented_bytes() {
         answer(Answer::Health(serving())),
         "{\"version\":1,\"answer\":\"health\",\"phase\":\"serving\",\"device_id\":7,\"owner_tag\":9}\n"
     );
+    // "No flush failed" is said; a program that says nothing sends the
+    // line above.
+    let mut good = serving();
+    good.flush_failed = Some(false);
+    assert_eq!(
+        answer(Answer::Health(good)),
+        "{\"version\":1,\"answer\":\"health\",\"phase\":\"serving\",\"device_id\":7,\"owner_tag\":9,\
+         \"flush_failed\":false}\n"
+    );
     let mut all = failed("a made-up reason");
     all.oldest_request_age_ms = Some(1500);
     all.block = Some(BlockNumber {
@@ -183,11 +196,12 @@ fn the_lines_are_the_documented_bytes() {
         minor: 7,
     });
     all.mappings = Some(3);
+    all.flush_failed = Some(true);
     assert_eq!(
         answer(Answer::Health(all)),
         "{\"version\":1,\"answer\":\"health\",\"phase\":\"failed\",\"reason\":\"a made-up reason\",\
          \"device_id\":7,\"owner_tag\":9,\"oldest_request_age_ms\":1500,\
-         \"block\":{\"major\":250,\"minor\":7},\"mappings\":3}\n"
+         \"block\":{\"major\":250,\"minor\":7},\"mappings\":3,\"flush_failed\":true}\n"
     );
     let text = answer(Answer::Health(health(MgrPhase::Starting)));
     assert_eq!(text.matches("starting").count(), 1);

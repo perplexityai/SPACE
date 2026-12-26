@@ -48,13 +48,24 @@ pub const FORMAT_VERSION: u32 = 1;
 pub const RECORD_FILE: &str = "server.json";
 /// The name of the file that a change fills and then renames over the record.
 pub const PENDING_FILE: &str = "server.json.pending";
+/// The name that the record gets when it is marked deleted on a disk with no
+/// room to write it again. Under this name the record counts as deleted.
+pub const RECORD_DELETED_FILE: &str = "server.json.deleted";
 /// The name of the file that a change locks while it runs.
 pub const LOCK_FILE: &str = "server.lock";
-/// The name under which a later build keeps a record that is marked deleted.
-/// This build only refuses a directory that holds it.
-pub const RECORD_DELETED_FILE: &str = "server.json.deleted";
-/// The name under which a later build marks a failed flush of the volume.
-/// This build only refuses a directory that holds it.
+/// The name of the mark of a failed flush in the volume's directory. Any
+/// entry with the name is the mark. The volume's program writes it; no real
+/// program is in this tree yet, so this is what one has to do:
+///
+/// - When a flush of the write file fails, or the write file itself does not
+///   open, it makes the file and syncs the file and the directory before it
+///   answers any caller, and it says `flush_failed` in its health.
+/// - When it cannot write the mark, it answers every later write and flush
+///   with an error and goes on saying `flush_failed`.
+///
+/// A record takes no seal, no rest, no replace and no mark of a good last
+/// flush while the file is there. It goes with a record that says failed, and before it. With
+/// no record it stays, and no new record is written beside it.
 pub const FLUSH_FAILED_FILE: &str = "flush-failed";
 /// The largest record file, in bytes. Every record that passes the check
 /// makes a smaller file; the test
@@ -111,9 +122,29 @@ pub struct Record {
     /// file is no proof. The file leaves the field out when it is false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub at_rest: bool,
+    /// Whether a stop saw the write file's last flush good: the program
+    /// said that no flush had failed, then answered the request to end and
+    /// ended without a kill. Without it the write file of a stopping record
+    /// is not known to be good and takes no seal. The file leaves the field out when it is
+    /// false, and a reader that does not know the field refuses a record
+    /// that has it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub flushed_at_stop: bool,
+    /// The caller has said that the making of the volume's file system
+    /// ended. It is written before the first program that is told so starts,
+    /// and it does not go back for the same write file. `false` says that it
+    /// is not known. The file leaves the field out when it is false, and a
+    /// reader that does not know the field refuses a record that has it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub file_system_made: bool,
     /// The times of the last recoveries in milliseconds since boot, oldest
     /// first, given by the caller.
     pub recoveries: Vec<u64>,
+    /// Whether the volume was deleted. Its files are being removed and the
+    /// record goes after them, so no call changes such a record any more.
+    /// The file leaves the field out when it is false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub deleted: bool,
 }
 
 /// One sealed layer of the volume. It has a key, a local file, or both.
@@ -121,11 +152,21 @@ pub struct Record {
 pub struct Layer {
     /// The layer's ID.
     pub id: Uuid,
-    /// The layer's size, given by the caller.
+    /// The layer's size, given by the caller: the length in bytes of its
+    /// sealed file, which is the length of its stored object. It is never the
+    /// size of the disk or a count of data bytes. The record, the answer of a
+    /// seal and the store all say this one number.
     pub size: u64,
     /// The key under which the layer is stored away from the host.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
+    /// The store holds the whole layer under [`Layer::key`]: it was read
+    /// back with an equal length and digest. Only then is a local file of
+    /// the layer a copy that can go. A key alone does not say so. It is set
+    /// by [`RecordDir::set_layer_stored`] alone, and the file leaves the
+    /// field out when it is false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stored: bool,
     /// The layer's file in the volume's directory.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub local: Option<LocalFile>,
@@ -183,7 +224,8 @@ impl Phase {
     /// Whether the write file of a record in this phase may still become a
     /// layer. The write file of a volume that failed never becomes a layer;
     /// its files stay on the disk. A record at rest takes no seal either,
-    /// which its phase does not say.
+    /// and neither does a stopping one without
+    /// [`Record::flushed_at_stop`]; the phase says neither.
     pub fn can_seal_write_file(self) -> bool {
         !matches!(self, Self::Failed(_))
     }
@@ -228,6 +270,8 @@ pub enum Check {
     RecoveryCount,
     /// A layer has neither a key nor a local file.
     LayerSource,
+    /// A layer is marked as stored and has no key.
+    StoredNoKey,
     /// A key is empty, longer than [`MAX_TEXT_BYTES`], or has a control
     /// character.
     Key,
@@ -246,9 +290,19 @@ pub enum Check {
     NameRepeated,
     /// The record is at rest in another phase than [`Phase::Stopping`].
     RestPhase,
+    /// The record says flushed at the stop in another phase than
+    /// [`Phase::Stopping`].
+    FlushPhase,
 }
 
 impl Record {
+    /// Whether the write file's last flush is known to be good: the record
+    /// is at rest, or a stop saw it good. A write file that has neither is
+    /// kept with its record.
+    pub fn flush_known(&self) -> bool {
+        self.at_rest || self.flushed_at_stop
+    }
+
     /// Checks every rule of a record. The crate runs it on each record that
     /// it reads and on each one before it writes it.
     pub fn check(&self) -> Result<(), Check> {
@@ -270,11 +324,17 @@ impl Record {
         if self.at_rest && self.phase != Phase::Stopping {
             return Err(Check::RestPhase);
         }
+        if self.flushed_at_stop && self.phase != Phase::Stopping {
+            return Err(Check::FlushPhase);
+        }
         let mut ids = BTreeSet::new();
         let mut names = BTreeSet::new();
         for layer in &self.layers {
             if layer.key.is_none() && layer.local.is_none() {
                 return Err(Check::LayerSource);
+            }
+            if layer.stored && layer.key.is_none() {
+                return Err(Check::StoredNoKey);
             }
             if !layer.key.as_deref().is_none_or(is_long_text) {
                 return Err(Check::Key);
@@ -387,14 +447,26 @@ pub enum RecordError {
     /// The directory holds another record than the one to create.
     #[error("another record is there")]
     Exists,
-    /// The directory holds [`RECORD_DELETED_FILE`]: the record there is
-    /// marked deleted.
-    #[error("the record is marked deleted")]
-    Deleted,
-    /// The directory holds [`FLUSH_FAILED_FILE`]: a flush of the volume
-    /// failed, and writes may be lost.
-    #[error("the mark of a failed flush is there")]
-    FlushFailedMark,
+    /// The directory holds the mark of a failed flush and no record: the
+    /// record was lost, maybe with writes. The mark stays until an operator
+    /// removes it.
+    #[error(
+        "the mark of a failed flush is there and no record: a record was lost, maybe with \
+         writes; an operator looks at the directory and then removes flush-failed"
+    )]
+    MarkWithoutRecord,
+    /// A folder lies under the name of the mark of a failed flush, so it
+    /// cannot be removed as the mark is. It stays until an operator removes
+    /// it.
+    #[error(
+        "a folder lies where the mark of a failed flush goes: an operator looks at flush-failed \
+         and removes it"
+    )]
+    MarkIsFolder,
+    /// Another holder has the directory's lock. Nothing was changed; a
+    /// repeat is safe.
+    #[error("another holder has the lock of the directory")]
+    Busy,
     /// The directory holds no record to change.
     #[error("no record is there")]
     NoRecord,
@@ -424,9 +496,15 @@ pub enum RecordError {
         /// The phase in the record.
         phase: Phase,
     },
+    /// The volume of the record was deleted, so the record takes no change.
+    #[error("the volume was deleted")]
+    Deleted,
     /// A record at rest takes no seal.
     #[error("the record is at rest")]
     AtRest,
+    /// The record stops, and no stop saw the write file's last flush good.
+    #[error("the write file's last flush is not known to be good")]
+    NotFlushed,
     /// The record of a new attach is not in phase starting, is at rest, or
     /// has recovery times.
     #[error("the new record is not a new start")]
@@ -472,8 +550,12 @@ pub enum RecordError {
     /// The new list does not hold the last layer of the old record.
     #[error("the list lacks the last layer of the record")]
     ListLacksLayer,
+    /// The record lists no sealed layer with that ID.
+    #[error("the record lists no layer with that ID")]
+    NoLayer,
     /// A listed layer says another size, key, file or digest than the old
-    /// record says for that layer.
+    /// record says for that layer, or a layer that has a key is given
+    /// another one.
     #[error("a listed layer differs from the one in the record")]
     LayerDiffers,
     /// The list version does not go down.
@@ -567,6 +649,7 @@ fn file_bytes(record: &Record, replaced: Option<Replaced>) -> Result<Vec<u8>, Re
 }
 
 /// The record that the bytes of a record file hold.
+#[cfg(test)]
 fn decode(bytes: &[u8]) -> Result<Record, RecordError> {
     decode_after(bytes).map(|(record, _)| record)
 }

@@ -2,7 +2,8 @@
 //! service holds in its own process.
 //!
 //! One ublk-mgr program serves one volume as a block device. At its start
-//! the [`Supervisor`] removes the volume directories of another boot. To
+//! the [`Supervisor`] removes the volume directories of another boot that
+//! cannot hold the only copy of anything, and reports the others. To
 //! serve a volume it writes the volume's record, asks the [`Host`] to start
 //! the program, waits until the program says that it serves, and answers
 //! the device's [`Endpoint`]. It stops a program on request, and after a
@@ -24,7 +25,7 @@
 //! in [`control`].
 //!
 //! Every path and every limit comes from the [`Config`]. The crate reads
-//! no clock but tokio's.
+//! no clock but tokio's, and `/proc/uptime` for the time of a recovery.
 //!
 //! The crate does not check a volume's health in the background and
 //! restarts no program. It holds the state of each volume in one entry so
@@ -51,11 +52,11 @@ mod sync;
 pub use replace::Rested;
 pub use scan::{Unreadable, VolumeInfo, VolumeList};
 pub use supervisor::{
-    DeviceEnd, ForgetMode, Found, OpenReport, Parts, StopMode, Stopped, Supervisor, VolumeSpec,
-    VolumeState,
+    DeviceEnd, ForgetMode, Found, LastFlush, OpenReport, Parts, StopMode, Stopped, Supervisor,
+    VolumeSpec, VolumeState,
 };
-pub use sweep::{Left, StartReport};
-pub use sync::{DeviceSync, HeldDevice, Synced, ThreadSync};
+pub use sweep::{Kept, KeptReason, Left, StartReport};
+pub use sync::{DeviceSync, GoodSync, HeldDevice, SealSync, Synced, ThreadSync};
 
 /// The default of [`Config::start_limit`].
 pub const DEFAULT_START_LIMIT: Duration = Duration::from_secs(30);
@@ -225,7 +226,9 @@ pub trait Host: Send + Sync {
     /// Ends the program, with a kill when `kill` is set. `Ok` means that
     /// the program is gone; a program that was not there is `Ok`.
     async fn stop(&self, volume: Uuid, kill: bool) -> Result<(), FillError>;
-    /// Whether the program runs.
+    /// Whether the program runs. It is told by the program's process and
+    /// never by the state of its device, which can read live when no
+    /// process serves it.
     async fn state(&self, volume: Uuid) -> Result<HostState, FillError>;
 }
 
@@ -247,6 +250,10 @@ pub trait Devices: Send + Sync {
     async fn number(&self, device_id: u32) -> Result<Endpoint, FillError>;
     /// Ends the device `device_id` if it has the tag `owner_tag`. The fill
     /// compares the tag before it ends anything.
+    ///
+    /// [`Ended::Ended`] says that the device is gone: the fill has seen it
+    /// gone. A device that reads dead still stands and holds its ID, and is
+    /// ended like any other.
     ///
     /// A plain delete of a device waits for the last close of its disk, and
     /// another process can keep it open without limit. A real fill must use
@@ -331,6 +338,9 @@ pub enum StartFailure {
         /// The major and minor number that [`Devices`] gave.
         devices: (u32, u32),
     },
+    /// The program says that a flush of the volume failed.
+    #[error("the program says that a flush failed")]
+    FlushFailed,
     /// The record did not move to the serving phase.
     #[error("the record did not move: {0}")]
     Record(String),
@@ -341,6 +351,8 @@ pub enum StartFailure {
 pub enum Why {
     /// The record is of another bind counter.
     OtherBind,
+    /// The record is of another holder.
+    OtherHolder,
     /// The record is of the same bind counter and differs otherwise.
     OtherSpec,
     /// The record says serving, and its program is gone or answers
@@ -357,13 +369,37 @@ pub enum Why {
     NotAtRest,
     /// A start failed and its record does not have the mark yet: ask again.
     RestPending,
-    /// The record names a layer with no key, and the caller of a forget did
-    /// not say that the volume was deleted.
+    /// A layer that the call would leave with no copy is not stored: for a
+    /// forget, one with no key; for a removal of the write file and for a new
+    /// attach, one that is not marked as stored.
     LayerNotStored,
+    /// The record names no layer, so the write file is all that the volume
+    /// has. It is not removed. A volume that holds nothing is cleaned by a
+    /// delete.
+    NoLayer,
+    /// The serve does not say that the file system is made, and the record
+    /// says that it is. Do not make it again: the file holds the volume.
+    FileSystemMade,
+    /// The record does not say that the file system is made, so no new attach
+    /// takes its place, with this write file or another. The file stays.
+    FileSystemNotRecorded,
+    /// The write file's last flush is not known to be good, and the caller
+    /// of a forget did not say that the volume was deleted.
+    FlushNotKnown,
+    /// The record is not at rest, so the write file may hold writes that are
+    /// in no layer, and the caller of a forget did not say that the volume
+    /// was deleted.
+    WriteFileNotSealed,
     /// A flush had failed and the record did not say so yet. The record says
     /// it now, and the call removed nothing: ask again, and the same call
     /// goes on.
     JustFailed,
+    /// The volume was deleted. Its files are being removed, or they wait
+    /// for the next forget when the record could not be marked.
+    Deleted,
+    /// The volume's directory holds more than its record, and the caller of a
+    /// forget did not say that the volume was deleted.
+    FilesStand,
 }
 
 /// Why [`Supervisor::close`] cannot say that every failed flush is in its
@@ -417,6 +453,16 @@ pub enum Error {
         #[source]
         source: FillError,
     },
+    /// The tree of a deleted volume could not be removed. Its record stays,
+    /// marked deleted, and the next forget or start goes on with it.
+    #[error("volume {volume}: its directory could not be removed")]
+    Removal {
+        /// The volume.
+        volume: Uuid,
+        /// What stopped the removal.
+        #[source]
+        source: std::io::Error,
+    },
     /// A call on the volume's record failed.
     #[error("volume {volume}: the record")]
     Record {
@@ -430,6 +476,23 @@ pub enum Error {
     /// the call read nothing more of it and changed nothing.
     #[error("volume {volume}: the record is of another boot")]
     OtherBoot {
+        /// The volume.
+        volume: Uuid,
+    },
+    /// A serve came without the caller's word that the making of the file
+    /// system has ended. Nothing was changed.
+    #[error("volume {volume}: no word that the making of the file system has ended")]
+    FileSystemNotMade {
+        /// The volume.
+        volume: Uuid,
+    },
+    /// The record is busy, so a stop is not done. It did not end the
+    /// device, which may still run. The stop must be called again.
+    #[error(
+        "volume {volume}: the record is busy, so the stop is not done; the \
+         device was not ended and may still run; call stop again"
+    )]
+    StopNotDone {
         /// The volume.
         volume: Uuid,
     },

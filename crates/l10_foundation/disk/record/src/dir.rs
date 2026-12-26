@@ -2,25 +2,32 @@
 //! record in it.
 
 use std::ffi::OsStr;
-use std::fs::File;
+use std::fs::{File, TryLockError};
 use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use nix::errno::Errno;
-use nix::fcntl::{AtFlags, OFlag, open, openat};
-use nix::sys::stat::{Mode, fstatat};
+use nix::fcntl::{AtFlags, OFlag, open, openat, renameat};
+use nix::sys::stat::{Mode, SFlag, fstatat};
 use nix::unistd::{UnlinkatFlags, unlinkat};
 use pplx_space_atomic_file::{Durability, WriteOptions, write_at_with};
 use uuid::Uuid;
 
 use crate::{
-    FLUSH_FAILED_FILE, LOCK_FILE, Layer, LocalFile, MAX_LAYERS, MAX_RECORD_BYTES, MAX_RECOVERIES,
-    PENDING_FILE, Phase, RECORD_DELETED_FILE, RECORD_FILE, Record, RecordError, Replaced,
-    WriteFile, decode, decode_after, encode, encode_after,
+    FLUSH_FAILED_FILE, FailReason, LOCK_FILE, Layer, LocalFile, MAX_LAYERS, MAX_RECORD_BYTES,
+    MAX_RECOVERIES, PENDING_FILE, Phase, RECORD_DELETED_FILE, RECORD_FILE, Record, RecordError,
+    Replaced, WriteFile, decode_after, encode, encode_after,
 };
 
 #[cfg(test)]
 mod tests;
+
+/// How long a change waits for the lock of its directory. Another change of
+/// this process holds it for one write, so a change waits for that one.
+const LOCK_LIMIT: Duration = Duration::from_secs(2);
+/// The time between two tries for that lock.
+const LOCK_PAUSE: Duration = Duration::from_millis(5);
 
 /// Whose record a change expects. A change of a record that differs in one
 /// of the three is refused and writes nothing.
@@ -106,12 +113,14 @@ pub enum Replace {
 /// directory that was opened, also when its path is renamed or replaced.
 ///
 /// A change locks [`LOCK_FILE`] for its whole run, so two changes never mix,
-/// in one process or in two, while the lock file stays. The lock is on the
-/// file and not on its name: when a hand unlinks it under a change that
-/// holds it, the next change makes a new file and locks that one, and the two
-/// run at once. A change writes the new record to [`PENDING_FILE`], syncs it,
-/// renames it over [`RECORD_FILE`] and syncs the directory. A reader takes no
-/// lock: it sees the old record or the new one, whole.
+/// in one process or in two, while the lock file stays. A change that cannot
+/// get the lock within two seconds is [`RecordError::Busy`] and changes
+/// nothing. The lock is on the file and not on its name: when a hand unlinks it
+/// under a change that holds it, the next change makes a new file and locks
+/// that one, and the two run at once. A change writes the new record to
+/// [`PENDING_FILE`], syncs it, renames it over [`RECORD_FILE`] and syncs the
+/// directory. A reader takes no lock: it sees the old record or the new one,
+/// whole.
 #[derive(Debug)]
 pub struct RecordDir {
     dir: File,
@@ -138,11 +147,6 @@ impl RecordDir {
     /// Reads the record. `None` means that no file has the record's name,
     /// and nothing else: every other state of the file is an error.
     ///
-    /// A directory that holds [`RECORD_DELETED_FILE`] is
-    /// [`RecordError::Deleted`], and one that holds [`FLUSH_FAILED_FILE`] is
-    /// [`RecordError::FlushFailedMark`], with a record or without. Each call
-    /// that reads the record refuses the same.
-    ///
     /// A record that was written under another boot than `boot_id` is
     /// [`RecordError::OtherBoot`].
     ///
@@ -156,6 +160,28 @@ impl RecordDir {
             return Err(RecordError::OtherBoot);
         }
         Ok(Some(record))
+    }
+
+    /// Whether [`FLUSH_FAILED_FILE`] is there. No symlink is followed. An
+    /// error says neither.
+    pub fn flush_marked(&self) -> Result<bool, RecordError> {
+        #[cfg(test)]
+        if FAIL_MARK_LOOK.get() {
+            let error = io::Error::other("a test failed this look-up");
+            return Err(RecordError::Io(error));
+        }
+        match fstatat(&self.dir, FLUSH_FAILED_FILE, AtFlags::AT_SYMLINK_NOFOLLOW) {
+            Ok(_) => Ok(true),
+            Err(Errno::ENOENT) => Ok(false),
+            Err(errno) => Err(RecordError::Io(errno.into())),
+        }
+    }
+
+    fn refuse_marked(&self) -> Result<(), RecordError> {
+        if self.flush_marked()? {
+            return Err(RecordError::VolumeFailed(FailReason::FlushFailed));
+        }
+        Ok(())
     }
 
     /// Reads the record of whatever boot, for a caller that asks which files
@@ -174,12 +200,23 @@ impl RecordDir {
     /// the same error: a thing that is not a regular file, a file larger
     /// than the limit, and a file that cannot be read.
     ///
+    /// With no record and [`FLUSH_FAILED_FILE`] there, the call is
+    /// [`RecordError::MarkWithoutRecord`] and writes no record.
+    ///
     /// A volume has one owner. The call is safe to repeat only while no
     /// other change came between: after a remove it writes the record again.
     pub fn create(&self, record: &Record) -> Result<(), RecordError> {
         let bytes = encode(record)?;
+        refuse_stored(record)?;
         let _lock = self.lock()?;
-        match self.load_bytes()? {
+        match self.load_bytes(RECORD_FILE)? {
+            None if self
+                .open_own(RECORD_DELETED_FILE, OFlag::O_RDONLY)?
+                .is_some() =>
+            {
+                Err(RecordError::Deleted)
+            }
+            None if self.flush_marked()? => Err(RecordError::MarkWithoutRecord),
             None => self.store(&bytes),
             Some(there) if there == bytes => Ok(sync_directory(&self.dir)?),
             Some(_) => Err(RecordError::Exists),
@@ -201,7 +238,53 @@ impl RecordDir {
             record.phase = phase;
             if matches!(phase, Phase::Failed(_)) {
                 record.at_rest = false;
+                record.flushed_at_stop = false;
             }
+            Ok(())
+        })
+        .map(drop)
+    }
+
+    /// Writes [`Record::flushed_at_stop`]. See the field for what the caller
+    /// must have seen before this call. A record in another phase than
+    /// stopping is [`RecordError::Invalid`]. A record that says it already
+    /// is a repeat: nothing is written and the call is `Ok`.
+    pub fn set_flushed_at_stop(&self, identity: &Identity<'_>) -> Result<(), RecordError> {
+        self.change(identity, |record| {
+            self.refuse_marked()?;
+            record.flushed_at_stop = true;
+            Ok(())
+        })
+        .map(drop)
+    }
+
+    /// Moves a stopping record whose flush is not known to be good back to
+    /// starting, on the same write file, and notes `at_ms` as a recovery.
+    /// With that time a failed start of it is never taken for the start of
+    /// a new write file, which is put at rest.
+    ///
+    /// A failed record, and a directory that holds [`FLUSH_FAILED_FILE`],
+    /// are [`RecordError::VolumeFailed`]. A record in another phase, or with
+    /// a flush that is known to be good, is [`RecordError::PhaseMove`]. A
+    /// record that is starting with a recovery is a repeat.
+    pub fn start_again(&self, identity: &Identity<'_>, at_ms: u64) -> Result<(), RecordError> {
+        self.change(identity, |record| {
+            let from = record.phase;
+            if let Phase::Failed(reason) = from {
+                return Err(RecordError::VolumeFailed(reason));
+            }
+            self.refuse_marked()?;
+            if from == Phase::Starting && !record.recoveries.is_empty() {
+                return Ok(());
+            }
+            if from != Phase::Stopping || record.flush_known() {
+                let to = Phase::Starting;
+                return Err(RecordError::PhaseMove { from, to });
+            }
+            record.phase = Phase::Starting;
+            record.recoveries.push(at_ms);
+            let extra = record.recoveries.len().saturating_sub(MAX_RECOVERIES);
+            record.recoveries.drain(..extra);
             Ok(())
         })
         .map(drop)
@@ -223,6 +306,7 @@ impl RecordDir {
             if record.write.id != expected_write {
                 return Err(RecordError::NotTheWriteFile);
             }
+            self.refuse_marked()?;
             record.phase = Phase::Stopping;
             record.at_rest = true;
             Ok(())
@@ -241,12 +325,18 @@ impl RecordDir {
     /// starting, with no recovery times. It names the same volume and
     /// another owner tag. Its counters and list version do not go down, and
     /// its holder changes only with a higher bind counter. Its write file
-    /// has an ID and two names that the old record does not use. A local file
+    /// has an ID and two names that the old record does not use, but for one
+    /// case: when neither record lists a layer and both say
+    /// [`Record::file_system_made`], it may be the old write file. A local file
     /// that it gives a layer is the one that the old record has for that
     /// layer, or has a name that the old record does not use. With the
     /// old list version it has the same layer IDs in the same order; with a
     /// higher one it holds the old record's last layer. Where a listed layer
     /// is in the old record, the two agree on every value that both give.
+    ///
+    /// A directory that holds [`FLUSH_FAILED_FILE`] is
+    /// [`RecordError::VolumeFailed`], and one in which that cannot be looked
+    /// up is [`RecordError::Io`].
     ///
     /// A record that is refused writes nothing. The same call again, while
     /// the record is still as that call wrote it, writes nothing, syncs the
@@ -270,14 +360,44 @@ impl RecordDir {
     pub fn replace(&self, old: &Identity<'_>, with: Replace) -> Result<Record, RecordError> {
         let Replace::Attach(new) = with;
         let _lock = self.lock()?;
+        let (record, bytes) = self.replacement(old, new)?;
+        match bytes {
+            Some(bytes) => self.store(&bytes)?,
+            None => sync_directory(&self.dir)?,
+        }
+        Ok(record)
+    }
+
+    /// Every check of [`RecordDir::replace`], with nothing written: the error
+    /// that the replace would answer now, or `Ok`. It is for a caller that
+    /// ends a program or a device before it replaces the record.
+    pub fn check_replace(&self, old: &Identity<'_>, with: Replace) -> Result<(), RecordError> {
+        let Replace::Attach(new) = with;
+        let _lock = self.lock()?;
+        self.replacement(old, new).map(drop)
+    }
+
+    /// The record that a replace leaves, and the bytes that it has to write,
+    /// which are `None` when the record is written already. The caller holds
+    /// the lock.
+    fn replacement(
+        &self,
+        old: &Identity<'_>,
+        new: Record,
+    ) -> Result<(Record, Option<Vec<u8>>), RecordError> {
+        // Before anything is written: the caller removes the old record's
+        // files after this call, also after a repeat.
+        self.refuse_marked()?;
         let (there, replaced) = self.load_after()?.ok_or(RecordError::NoRecord)?;
+        if there.deleted {
+            return Err(RecordError::Deleted);
+        }
         let asked = Replaced {
             owner_tag: old.owner_tag,
             bind_counter: old.bind_counter,
         };
         if replaced == Some(asked) && is_replaced(&there, old, &new) {
-            sync_directory(&self.dir)?;
-            return Ok(there);
+            return Ok((there, None));
         }
         old.check(&there)?;
         let written = attach(&there, new)?;
@@ -285,8 +405,8 @@ impl RecordDir {
             owner_tag: there.owner_tag,
             bind_counter: there.bind_counter,
         };
-        self.store(&encode_after(&written, Some(replaced))?)?;
-        Ok(written)
+        let bytes = encode_after(&written, Some(replaced))?;
+        Ok((written, Some(bytes)))
     }
 
     /// Raises the record's list version: the version of the volume's list
@@ -308,6 +428,64 @@ impl RecordDir {
                 return Err(RecordError::ListVersionLower { stored, asked });
             }
             record.list_version = new_version;
+            Ok(())
+        })
+        .map(drop)
+    }
+
+    /// Writes that the caller has said that the file system is made: see
+    /// [`Record::file_system_made`]. A repeat writes nothing.
+    pub fn set_file_system_made(&self, identity: &Identity<'_>) -> Result<(), RecordError> {
+        self.change(identity, |record| {
+            record.file_system_made = true;
+            Ok(())
+        })
+        .map(drop)
+    }
+
+    /// Gives the sealed layer `layer` the key under which it is stored away
+    /// from the host. The key alone does not let the layer's file go: see
+    /// [`RecordDir::set_layer_stored`].
+    ///
+    /// A layer keeps the first key that it got. The same key again is a
+    /// repeat: nothing is written, the directory is synced and the call is
+    /// `Ok`, so a caller whose call failed calls again. Another key is
+    /// [`RecordError::LayerDiffers`]. An ID that names no sealed layer of
+    /// the record, also the ID of the write file, is
+    /// [`RecordError::NoLayer`]. A record in any phase takes the call, and
+    /// nothing but the key changes.
+    pub fn set_layer_key(
+        &self,
+        identity: &Identity<'_>,
+        layer: Uuid,
+        key: &str,
+    ) -> Result<(), RecordError> {
+        self.change(identity, |record| {
+            let found = record.layers.iter_mut().find(|here| here.id == layer);
+            let found = found.ok_or(RecordError::NoLayer)?;
+            keep_first(&mut found.key, key)
+        })
+        .map(drop)
+    }
+
+    /// Gives the sealed layer `layer` its key and marks it as stored, in
+    /// one write. The caller calls this only after it read the stored object
+    /// back and found its length and digest equal to those of the layer: from
+    /// then on a local file of the layer is a copy that can go.
+    ///
+    /// The key follows the rules of [`RecordDir::set_layer_key`], and so do
+    /// a repeat and the refusals.
+    pub fn set_layer_stored(
+        &self,
+        identity: &Identity<'_>,
+        layer: Uuid,
+        key: &str,
+    ) -> Result<(), RecordError> {
+        self.change(identity, |record| {
+            let found = record.layers.iter_mut().find(|here| here.id == layer);
+            let found = found.ok_or(RecordError::NoLayer)?;
+            keep_first(&mut found.key, key)?;
+            found.stored = true;
             Ok(())
         })
         .map(drop)
@@ -348,11 +526,21 @@ impl RecordDir {
     /// `expected_write` is the ID of the write file that the caller sealed;
     /// `sealed` must have the same ID. A record with another write file is
     /// [`RecordError::NotTheWriteFile`]. A record that already shows exactly
-    /// the result of this seal is a repeat: nothing is written and the call
-    /// is `Ok`, also on a failed record. A failed record takes no new seal:
+    /// the result of this seal, or that result with a key that the layer got
+    /// since, is a repeat: nothing is written and the call is `Ok`, also on a
+    /// failed record. A failed record takes no new seal:
     /// [`RecordError::VolumeFailed`]. A record with [`MAX_LAYERS`] layers is
     /// [`RecordError::LayersFull`]. A record at rest is
-    /// [`RecordError::AtRest`], also for a repeat.
+    /// [`RecordError::AtRest`], also for a repeat. A record in phase
+    /// stopping without [`Record::flushed_at_stop`] is
+    /// [`RecordError::NotFlushed`]; the seal takes the mark away with the
+    /// write file that it was about.
+    ///
+    /// This check does not cover a record that does not stop: its program
+    /// can be dead, or nobody may have asked about its last flush. So the
+    /// caller seals such a record only after a sync that ended well and a
+    /// health answer from the program of this device ID and owner tag that
+    /// says that no flush had failed. This crate can check neither.
     pub fn seal(
         &self,
         identity: &Identity<'_>,
@@ -367,6 +555,7 @@ impl RecordDir {
             id: sealed.id,
             size: sealed.size,
             key: sealed.key,
+            stored: false,
             local: Some(sealed.local),
         };
         let write = WriteFile {
@@ -379,7 +568,13 @@ impl RecordDir {
             if record.at_rest {
                 return Err(RecordError::AtRest);
             }
-            if record.layers.last() == Some(&layer) && record.write == write {
+            let sealed_before = |last: &Layer| {
+                let mut asked = layer.clone();
+                asked.key = asked.key.or_else(|| last.key.clone());
+                asked.stored = last.stored;
+                *last == asked
+            };
+            if record.layers.last().is_some_and(sealed_before) && record.write == write {
                 return Ok(());
             }
             if record.write.id != expected_write {
@@ -390,14 +585,54 @@ impl RecordDir {
             if let Phase::Failed(reason) = record.phase {
                 return Err(RecordError::VolumeFailed(reason));
             }
+            self.refuse_marked()?;
+            if record.phase == Phase::Stopping && !record.flushed_at_stop {
+                return Err(RecordError::NotFlushed);
+            }
             if record.layers.len() >= MAX_LAYERS {
                 return Err(RecordError::LayersFull);
             }
             record.layers.push(layer);
             record.write = write;
+            // What a stop saw says nothing of the new write file.
+            record.flushed_at_stop = false;
             Ok(())
         })
         .map(drop)
+    }
+
+    /// Marks the record: its volume was deleted. From then on the record
+    /// takes no change and no new serve, and only [`RecordDir::remove`] is
+    /// left to do with it. A repeat writes nothing.
+    ///
+    /// On a disk with no room for the changed record, the record is renamed
+    /// to [`RECORD_DELETED_FILE`] instead, so that a full disk does not stop
+    /// a deletion.
+    pub fn mark_deleted(&self, identity: &Identity<'_>) -> Result<(), RecordError> {
+        let _lock = self.lock()?;
+        let (mut record, replaced) = self.load_after()?.ok_or(RecordError::NoRecord)?;
+        identity.check(&record)?;
+        if record.deleted {
+            return Ok(sync_directory(&self.dir)?);
+        }
+        record.deleted = true;
+        match self.store(&encode_after(&record, replaced)?) {
+            Err(error) if no_space(&error) => {
+                self.rename_to_deleted()
+                    .map_err(|errno| RecordError::Io(errno.into()))?;
+                Ok(sync_directory(&self.dir)?)
+            }
+            stored => stored,
+        }
+    }
+
+    fn rename_to_deleted(&self) -> Result<(), Errno> {
+        // A test fails the rename here, as a disk with no room at all does.
+        #[cfg(test)]
+        if FAIL_NEXT_RENAME_NO_SPACE.take() {
+            return Err(Errno::ENOSPC);
+        }
+        renameat(&self.dir, RECORD_FILE, &self.dir, RECORD_DELETED_FILE)
     }
 
     /// Removes the record, and a pending file that an interrupted change
@@ -411,23 +646,93 @@ impl RecordDir {
     /// [`RecordError::Io`] and the two files are gone already; a repeat
     /// syncs again.
     ///
+    /// [`FLUSH_FAILED_FILE`] goes too, and first, but only when the record
+    /// says failed: under a record in another phase the call is
+    /// [`RecordError::VolumeFailed`], and with no record it is
+    /// [`RecordError::MarkWithoutRecord`]. A folder under that name is
+    /// [`RecordError::MarkIsFolder`]. Each removes nothing.
+    ///
     /// A volume has one owner. The call is safe to repeat only while no
     /// other change came between.
     pub fn remove(&self, identity: &Identity<'_>) -> Result<(), RecordError> {
         let _lock = self.lock()?;
-        if let Some(record) = self.load()? {
-            identity.check(&record)?;
+        let record = self.load()?;
+        if let Some(record) = &record {
+            identity.check(record)?;
         }
         // Refuses what is not a file at the pending name before anything
         // is removed.
         self.open_own(PENDING_FILE, OFlag::O_RDONLY)?;
-        for name in [RECORD_FILE, PENDING_FILE] {
-            match unlinkat(&self.dir, name, UnlinkatFlags::NoRemoveDir) {
-                Ok(()) | Err(Errno::ENOENT) => {}
+        if self.flush_marked()? {
+            match record.map(|record| record.phase) {
+                None => return Err(RecordError::MarkWithoutRecord),
+                Some(Phase::Failed(_)) => {}
+                Some(_) => return Err(RecordError::VolumeFailed(FailReason::FlushFailed)),
+            }
+            let flags = AtFlags::AT_SYMLINK_NOFOLLOW;
+            let found = fstatat(&self.dir, FLUSH_FAILED_FILE, flags)
+                .map_err(|errno| RecordError::Io(errno.into()))?;
+            if SFlag::from_bits_truncate(found.st_mode) & SFlag::S_IFMT == SFlag::S_IFDIR {
+                return Err(RecordError::MarkIsFolder);
+            }
+            // The mark goes first. The record says the failure on disk
+            // before that, and the mark is gone on disk before the record
+            // goes, so a power cut leaves no mark with no record.
+            sync_directory(&self.dir)?;
+            self.unlink(FLUSH_FAILED_FILE)?;
+            sync_directory(&self.dir)?;
+        }
+        for name in [PENDING_FILE, RECORD_FILE, RECORD_DELETED_FILE] {
+            self.unlink(name)?;
+        }
+        Ok(sync_directory(&self.dir)?)
+    }
+
+    /// Removes the write file of a record at rest: its data and its index.
+    /// The record stays as it is. A name that is absent is `Ok`, so a call
+    /// that stopped early can be asked again.
+    ///
+    /// A record that is not at rest is [`RecordError::NotAtRest`], and one
+    /// beside [`FLUSH_FAILED_FILE`] is [`RecordError::VolumeFailed`]: the
+    /// write file may then hold writes. What is under one of the two names
+    /// and is not a regular file is [`RecordError::NotAFile`]. Each removes
+    /// nothing. The directory is synced first, so that the record is at
+    /// rest on disk before a file goes.
+    pub fn remove_write_file(&self, identity: &Identity<'_>) -> Result<(), RecordError> {
+        let _lock = self.lock()?;
+        let record = self.load()?.ok_or(RecordError::NoRecord)?;
+        identity.check(&record)?;
+        if record.deleted {
+            return Err(RecordError::Deleted);
+        }
+        if !record.at_rest {
+            let phase = record.phase;
+            return Err(RecordError::NotAtRest { phase });
+        }
+        self.refuse_marked()?;
+        let names = [&record.write.data, &record.write.index];
+        // Both are looked at before the first goes.
+        for name in names {
+            match fstatat(&self.dir, name.as_str(), AtFlags::AT_SYMLINK_NOFOLLOW) {
+                Ok(found) if is_regular(found.st_mode) => {}
+                Ok(_) => return Err(RecordError::NotAFile("a name of the write file")),
+                Err(Errno::ENOENT) => {}
                 Err(errno) => return Err(RecordError::Io(errno.into())),
             }
         }
+        sync_directory(&self.dir)?;
+        for name in names {
+            self.unlink(name)?;
+        }
         Ok(sync_directory(&self.dir)?)
+    }
+
+    /// Removes a file of this crate. One that is not there is `Ok`.
+    fn unlink(&self, name: &str) -> Result<(), RecordError> {
+        match unlinkat(&self.dir, name, UnlinkatFlags::NoRemoveDir) {
+            Ok(()) | Err(Errno::ENOENT) => Ok(()),
+            Err(errno) => Err(RecordError::Io(errno.into())),
+        }
     }
 
     /// Runs one change under the lock: reads the record, checks whose it
@@ -444,6 +749,9 @@ impl RecordDir {
         let _lock = self.lock()?;
         let (before, replaced) = self.load_after()?.ok_or(RecordError::NoRecord)?;
         identity.check(&before)?;
+        if before.deleted {
+            return Err(RecordError::Deleted);
+        }
         let mut after = before.clone();
         step(&mut after)?;
         if after == before {
@@ -466,26 +774,41 @@ impl RecordDir {
         let lock = self
             .open_own(LOCK_FILE, OFlag::O_RDWR | OFlag::O_CREAT)?
             .ok_or(RecordError::NoDirectory)?;
-        lock.lock()?;
-        Ok(lock)
+        // Tried again and again, and not waited for: a holder that never
+        // gives the lock back must not hold the caller for ever.
+        let asked = Instant::now();
+        loop {
+            match lock.try_lock() {
+                Ok(()) => return Ok(lock),
+                Err(TryLockError::Error(error)) => return Err(error.into()),
+                Err(TryLockError::WouldBlock) if asked.elapsed() >= LOCK_LIMIT => {
+                    return Err(RecordError::Busy);
+                }
+                Err(TryLockError::WouldBlock) => std::thread::sleep(LOCK_PAUSE),
+            }
+        }
     }
 
     fn load(&self) -> Result<Option<Record>, RecordError> {
-        self.load_bytes()?.map(|bytes| decode(&bytes)).transpose()
+        Ok(self.load_after()?.map(|(record, _)| record))
     }
 
+    /// [`RecordDir::load`], with the owner tag that the file keeps beside the
+    /// record.
     fn load_after(&self) -> Result<Option<(Record, Option<Replaced>)>, RecordError> {
-        self.load_bytes()?
-            .map(|bytes| decode_after(&bytes))
-            .transpose()
+        if let Some(bytes) = self.load_bytes(RECORD_FILE)? {
+            return decode_after(&bytes).map(Some);
+        }
+        let Some(bytes) = self.load_bytes(RECORD_DELETED_FILE)? else {
+            return Ok(None);
+        };
+        let (mut record, replaced) = decode_after(&bytes)?;
+        record.deleted = true;
+        Ok(Some((record, replaced)))
     }
 
-    fn load_bytes(&self) -> Result<Option<Vec<u8>>, RecordError> {
-        let file = self.open_own(RECORD_FILE, OFlag::O_RDONLY)?;
-        // Looked at after the open: a later build renames the record to the
-        // deleted name, and a look before the open could miss both names.
-        self.refuse_later_names()?;
-        let Some(file) = file else {
+    fn load_bytes(&self, name: &'static str) -> Result<Option<Vec<u8>>, RecordError> {
+        let Some(file) = self.open_own(name, OFlag::O_RDONLY)? else {
             return Ok(None);
         };
         let mut bytes = Vec::new();
@@ -497,26 +820,16 @@ impl RecordDir {
         Ok(Some(bytes))
     }
 
-    /// Refuses a directory that holds a name that only a later build writes.
-    /// Any entry with the name counts, and no symlink is followed.
-    fn refuse_later_names(&self) -> Result<(), RecordError> {
-        for (name, refusal) in [
-            (RECORD_DELETED_FILE, RecordError::Deleted),
-            (FLUSH_FAILED_FILE, RecordError::FlushFailedMark),
-        ] {
-            match fstatat(&self.dir, name, AtFlags::AT_SYMLINK_NOFOLLOW) {
-                Ok(_) => return Err(refusal),
-                Err(Errno::ENOENT) => {}
-                Err(errno) => return Err(RecordError::Io(errno.into())),
-            }
-        }
-        Ok(())
-    }
-
     fn store(&self, bytes: &[u8]) -> Result<(), RecordError> {
         // The write unlinks what is at the pending name. Only the file of
         // an interrupted change may be there.
         self.open_own(PENDING_FILE, OFlag::O_RDONLY)?;
+        // A test fails a write here, as a full disk does.
+        #[cfg(test)]
+        if FAIL_NEXT_STORE_NO_SPACE.take() {
+            let full = io::Error::from(Errno::ENOSPC);
+            return Err(pplx_space_atomic_file::AtomicWriteError::Write(full).into());
+        }
         write_at_with(
             &self.dir,
             OsStr::new(RECORD_FILE),
@@ -569,6 +882,7 @@ fn attach(old: &Record, mut new: Record) -> Result<Record, RecordError> {
     if !is_new_start(&new) {
         return Err(RecordError::NotANewStart);
     }
+    refuse_stored(&new)?;
     if new.volume_id != old.volume_id {
         return Err(RecordError::OtherVolume);
     }
@@ -590,8 +904,15 @@ fn attach(old: &Record, mut new: Record) -> Result<Record, RecordError> {
     if new.bind_counter == old.bind_counter && new.holder != old.holder {
         return Err(RecordError::OtherHolder);
     }
+    // With no layer the write file is all that the volume has, so a new
+    // attach may take that same file again, once its file system is made.
+    let same = old.file_system_made
+        && new.file_system_made
+        && old.layers.is_empty()
+        && new.layers.is_empty()
+        && new.write == old.write;
     let mut ids = old.layers.iter().map(|layer| layer.id);
-    if new.write.id == old.write.id || ids.any(|id| id == new.write.id) {
+    if !same && (new.write.id == old.write.id || ids.any(|id| id == new.write.id)) {
         return Err(RecordError::UsedAgain);
     }
     let local = old.layers.iter().filter_map(|layer| layer.local.as_ref());
@@ -599,7 +920,7 @@ fn attach(old: &Record, mut new: Record) -> Result<Record, RecordError> {
         .map(|local| &local.file)
         .chain([&old.write.data, &old.write.index])
         .collect();
-    if used.contains(&&new.write.data) || used.contains(&&new.write.index) {
+    if !same && (used.contains(&&new.write.data) || used.contains(&&new.write.index)) {
         return Err(RecordError::UsedAgain);
     }
     for layer in &new.layers {
@@ -641,6 +962,15 @@ fn attach(old: &Record, mut new: Record) -> Result<Record, RecordError> {
     Ok(new)
 }
 
+/// A list of layers that a caller gives marks no layer as stored: only
+/// [`RecordDir::set_layer_stored`] does.
+fn refuse_stored(new: &Record) -> Result<(), RecordError> {
+    if new.layers.iter().any(|layer| layer.stored) {
+        return Err(RecordError::NotANewStart);
+    }
+    Ok(())
+}
+
 /// Whether `record` can be the record of an attach that has just begun.
 fn is_new_start(record: &Record) -> bool {
     record.phase == Phase::Starting && !record.at_rest && record.recoveries.is_empty()
@@ -672,12 +1002,21 @@ impl Layer {
     }
 }
 
+/// Gives an absent key its value; a key that is there does not change.
+fn keep_first(had: &mut Option<String>, key: &str) -> Result<(), RecordError> {
+    if had.get_or_insert_with(|| key.to_owned()) != key {
+        return Err(RecordError::LayerDiffers);
+    }
+    Ok(())
+}
+
 /// Gives a listed layer what the record has of it and the list does not say.
 fn take_over(listed: &mut Layer, here: &Layer) -> Result<(), RecordError> {
     if listed.size != here.size {
         return Err(RecordError::LayerDiffers);
     }
     keep(&mut listed.key, here.key.as_ref())?;
+    listed.stored |= here.stored;
     match (&mut listed.local, &here.local) {
         (Some(given), Some(had)) => {
             if given.file != had.file {
@@ -714,6 +1053,41 @@ thread_local! {
     /// once, and syncs nothing. When a write of a record comes first, that
     /// write fails in its place, after its rename.
     static FAIL_NEXT_DIRECTORY_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Set by a test to `n`: the `n`th sync from here on on this thread fails.
+    static FAIL_DIRECTORY_SYNC_AT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Set by a test: the next write of a record on this thread fails for
+    /// lack of room, and changes nothing.
+    static FAIL_NEXT_STORE_NO_SPACE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FAIL_NEXT_RENAME_NO_SPACE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Set by a test: every look for the mark on this thread fails.
+    static FAIL_MARK_LOOK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether a write of a record failed because the disk or the quota is full.
+/// Such a failure leaves the record as it was.
+fn no_space(error: &RecordError) -> bool {
+    use pplx_space_atomic_file::AtomicWriteError::{CreateTemporary, Rename, SyncFile, Write};
+    let RecordError::Store(error) = error else {
+        return false;
+    };
+    let errno = match error {
+        CreateTemporary(errno) | Rename(errno) => Some(*errno),
+        Write(source) | SyncFile(source) => source.raw_os_error().map(Errno::from_raw),
+        _ => None,
+    };
+    matches!(errno, Some(Errno::ENOSPC | Errno::EDQUOT))
+}
+
+fn is_regular(mode: nix::libc::mode_t) -> bool {
+    SFlag::from_bits_truncate(mode) & SFlag::S_IFMT == SFlag::S_IFREG
 }
 
 /// Syncs the directory. Every sync that this crate makes itself goes through
@@ -726,6 +1100,14 @@ fn sync_directory(directory: &File) -> io::Result<()> {
     #[cfg(test)]
     if FAIL_NEXT_DIRECTORY_SYNC.take() {
         return Err(io::Error::other("a test failed this sync"));
+    }
+    #[cfg(test)]
+    {
+        let left = FAIL_DIRECTORY_SYNC_AT.get();
+        FAIL_DIRECTORY_SYNC_AT.set(left.saturating_sub(1));
+        if left == 1 {
+            return Err(io::Error::other("a test failed this sync"));
+        }
     }
     directory.sync_all()?;
     #[cfg(test)]

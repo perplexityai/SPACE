@@ -1,30 +1,50 @@
-//! The removal of the trees of another boot, which the start runs.
+//! The removal of the tree of a volume, which is its directory. The start
+//! runs it, and so does the call that forgets a deleted volume.
 //!
-//! A tree is the directory of one volume. Its record is of another boot
-//! when the host has booted since the record was written: the device that
-//! the record names is gone with that boot.
+//! A record that is marked deleted says that no byte of its tree is wanted.
+//! The tree goes, whatever it holds and whichever boot wrote the record.
 //!
-//! A tree that may hold the only copy of a layer stays: its record names a
-//! layer with no key, or it holds a regular file that its record does not
-//! name.
+//! A record of another boot was written before the host booted: the device
+//! that it names is gone with that boot. The start removes such a tree,
+//! unless it may hold the only copy of something: its record names no layer or
+//! one that is not marked as stored, or it holds a regular file that its
+//! record does not name. A key alone does not prove that the layer is stored,
+//! because a seal takes the key that its caller gives. A tree also stays when a flush
+//! failed in it, and when its record is not at rest: the write file may then
+//! hold writes that are in no layer. A good last flush says only that those
+//! writes are safe in this file.
+//!
+//! The removal crosses no mount. It looks through the whole tree first, so a
+//! mount that it finds there leaves the tree as it was, and then it opens each
+//! directory only if nothing is mounted on it.
 
-use std::ffi::CStr;
+use std::collections::HashSet;
+use std::ffi::{CStr, OsStr, OsString};
+use std::fmt;
 use std::fs::File;
 use std::io;
-use std::path::Path;
+use std::ops::ControlFlow;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use nix::dir::Dir;
 use nix::errno::Errno;
-use nix::fcntl::{AtFlags, OFlag, open, openat};
-use nix::sys::stat::{Mode, SFlag, fstatat};
+use nix::fcntl::{AtFlags, OFlag, open};
+use nix::sys::stat::{FileStat, Mode, SFlag, fstat, fstatat};
 use nix::unistd::{UnlinkatFlags, unlinkat};
-use pplx_space_disk_record::{LOCK_FILE, PENDING_FILE, RECORD_FILE, RecordDir, RecordError};
+use pplx_space_disk_record::{
+    FLUSH_FAILED_FILE, FailReason, LOCK_FILE, PENDING_FILE, Phase, RECORD_DELETED_FILE,
+    RECORD_FILE, Record, RecordDir, RecordError,
+};
+use pplx_space_nofollow_fs::same_mount::{Limits, Visit, look, open_dir_same_mount, remove_tree};
 use uuid::Uuid;
 
 use crate::Error;
+use crate::Why;
 use crate::scan::{Unreadable, read_record};
-use crate::supervisor::{Inner, blocking};
+use crate::supervisor::{Inner, Named, blocking, mark_found, stays};
 
 /// The flags that open a directory and never a symlink to one.
 const DIRECTORY: OFlag = OFlag::O_RDONLY
@@ -32,16 +52,119 @@ const DIRECTORY: OFlag = OFlag::O_RDONLY
     .union(OFlag::O_NOFOLLOW)
     .union(OFlag::O_CLOEXEC);
 
+/// The time that the count of one kept tree's space may take.
+const SIZE_LIMIT: Duration = Duration::from_secs(10);
+
 /// What the start did with the volumes root.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StartReport {
-    /// The volumes whose trees of another boot were removed.
+    /// The volumes whose trees were removed: the deleted ones, and those of
+    /// another boot.
     pub removed: Vec<Uuid>,
-    /// The entries that stay although they are not a volume of this boot,
-    /// or could not be told to be one, in the order of their names.
+    /// The volumes whose trees stay: those of another boot, and the deleted
+    /// ones that could not be removed, in the order of their IDs.
+    pub kept: Vec<Kept>,
+    /// The entries that could not be read as a volume, in the order of
+    /// their names.
     pub left: Vec<Left>,
     /// How many volume directories have no record. They stay.
     pub no_record: usize,
+}
+
+impl StartReport {
+    /// The disk space of the kept trees, in bytes: space of the host that is
+    /// used and that no volume of this boot accounts for. `None` when one of
+    /// the trees could not be counted. It does not cover [`Self::left`] or
+    /// the directories with no record.
+    pub fn kept_bytes(&self) -> Option<u64> {
+        let mut sizes = self.kept.iter().map(|kept| kept.bytes);
+        sizes.try_fold(0, |total: u64, bytes| Some(total.saturating_add(bytes?)))
+    }
+}
+
+/// The tree of a volume of another boot, or of a deleted one, that the start
+/// kept.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Kept {
+    /// The volume's ID, which is the name of its directory.
+    pub volume: Uuid,
+    /// Why the tree stays. The first reason that was found is given.
+    pub reason: KeptReason,
+    /// The disk space that the tree takes: the blocks of each of its
+    /// entries, a symlink as itself. `None` when it could not be counted,
+    /// also because that took too long.
+    pub bytes: Option<u64>,
+}
+
+/// Why the tree of a volume stays.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeptReason {
+    /// The record was no longer of another boot when the removal looked.
+    RecordChanged,
+    /// The host did not say that the volume's program is gone.
+    ProgramNotGone {
+        /// What the host said.
+        detail: String,
+    },
+    /// The tree had no record when the removal looked.
+    RecordGone,
+    /// The mark of a failed flush could not be looked up.
+    MarkNotLooked,
+    /// A flush failed in the volume.
+    FlushFailed,
+    /// The record names a layer that has no key.
+    LayerNoKey,
+    /// The tree holds a regular file that the record does not name.
+    UnnamedFile,
+    /// The write file's last flush is not known to be good.
+    FlushNotKnown,
+    /// The write file's last flush was good, and the record is not at rest:
+    /// the file may hold writes that are in no layer.
+    WriteFileNotSealed,
+    /// The record names a layer and does not mark it as stored. It has a
+    /// key, which alone proves nothing.
+    LayerNotProvenStored,
+    /// The record names no layer, so the write file is all that the volume
+    /// has. It goes only with a delete of the volume.
+    NoLayer,
+    /// The tree could not be looked into. Nothing was removed.
+    NotLooked {
+        /// What failed.
+        detail: String,
+    },
+    /// The removal did not end. A part of the tree may be gone.
+    RemovalFailed {
+        /// What failed.
+        detail: String,
+    },
+}
+
+impl fmt::Display for KeptReason {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let words = match self {
+            Self::RecordChanged => "the record is no longer of another boot",
+            Self::ProgramNotGone { detail } => {
+                return write!(out, "the volume's program may still run: {detail}");
+            }
+            Self::RecordGone => "the record is gone",
+            Self::MarkNotLooked => "the mark of a failed flush could not be looked up",
+            Self::FlushFailed => "a flush failed in this volume",
+            Self::LayerNoKey => "a layer in the record has no key",
+            Self::UnnamedFile => "the tree holds a file that the record does not name",
+            Self::FlushNotKnown => "the flush of the write file is not known to be good",
+            Self::WriteFileNotSealed => "the write file may hold writes that are in no layer",
+            Self::LayerNotProvenStored => "a layer is not proven to be stored",
+            Self::NoLayer => "the record names no layer, so only the write file holds the volume",
+            Self::NotLooked { detail } => {
+                let kept = "nothing was removed: the tree could not be looked into";
+                return write!(out, "{kept}: {detail}");
+            }
+            Self::RemovalFailed { detail } => {
+                return write!(out, "the tree could not be removed: {detail}");
+            }
+        };
+        out.write_str(words)
+    }
 }
 
 /// An entry of the volumes root that the start left.
@@ -60,7 +183,7 @@ pub(crate) type Hook = Arc<dyn Fn() -> io::Result<()> + Send + Sync>;
 /// Why the removal of one tree ended early.
 enum Halt {
     /// The tree stays, for this reason. The start goes on.
-    Left(String),
+    Kept(KeptReason),
     /// The start ends with this error.
     Ended(Error),
 }
@@ -73,12 +196,13 @@ impl From<Error> for Halt {
 
 impl From<io::Error> for Halt {
     fn from(error: io::Error) -> Self {
-        Self::Left(format!("the tree could not be removed: {error}"))
+        let detail = error.to_string();
+        Self::Kept(KeptReason::RemovalFailed { detail })
     }
 }
 
-/// Removes every tree of another boot whose program is gone, one after the
-/// other.
+/// Removes, one after the other, every tree of a deleted volume and every
+/// tree of another boot, whose program is gone.
 pub(crate) async fn sweep(inner: &Inner) -> Result<StartReport, Error> {
     let scan = Inner::scan(&inner.config).await?;
     let left = |entry: Unreadable| Left {
@@ -87,73 +211,290 @@ pub(crate) async fn sweep(inner: &Inner) -> Result<StartReport, Error> {
     };
     let mut report = StartReport {
         removed: Vec::new(),
+        kept: Vec::new(),
         left: scan.unreadable.into_iter().map(left).collect(),
         no_record: scan.no_record,
     };
-    for name in scan.stale {
-        // The walk lists a record of another boot only under a volume's ID.
+    // A record was lost here, maybe with writes. Only an operator ends that.
+    report
+        .left
+        .extend(scan.lone_marks.into_iter().map(|(name, why)| Left {
+            name,
+            why: why.to_owned(),
+        }));
+    // A marked record of this boot is listed with the volumes of this boot.
+    let marked = scan.records.iter().filter(|(_, record)| record.deleted);
+    let marked = marked.map(|(volume, _)| volume.to_string());
+    let mut names = scan.stale;
+    names.extend(marked);
+    names.sort();
+    for name in names {
+        // The walk lists a record only under a volume's ID.
         let volume = Uuid::try_parse(&name).map_err(|error| Error::Task(error.to_string()))?;
-        match remove_tree(inner, volume).await {
-            Ok(()) => report.removed.push(volume),
-            Err(Halt::Left(why)) => report.left.push(Left { name, why }),
+        let gate = inner.locks.gate(&volume);
+        let _held = gate.lock().await;
+        // A forget can have removed the tree while the lock was taken.
+        let path = inner.config.directory_of(volume);
+        let there = blocking(move || path.symlink_metadata()).await?;
+        if there.is_err_and(|error| error.kind() == io::ErrorKind::NotFound) {
+            continue;
+        }
+        match remove_volume_tree(inner, volume).await {
+            Ok(()) => {
+                inner.remove_entry(volume);
+                report.removed.push(volume);
+            }
+            Err(Halt::Kept(reason)) => {
+                let path = inner.config.directory_of(volume);
+                let count = move || bytes_of(&path, Instant::now() + SIZE_LIMIT);
+                let bytes = blocking(count).await?.ok();
+                report.kept.push(Kept {
+                    volume,
+                    reason,
+                    bytes,
+                });
+            }
             Err(Halt::Ended(error)) => return Err(error),
         }
     }
+    report.kept.sort_by_key(|kept| kept.volume);
     report.left.sort_by(|one, other| one.name.cmp(&other.name));
     Ok(report)
 }
 
+/// The volume's record, of whichever boot wrote it.
+pub(crate) async fn record_of_any_boot(
+    inner: &Inner,
+    volume: Uuid,
+) -> Result<Option<Record>, Error> {
+    let path = inner.config.directory_of(volume);
+    let read = blocking(move || match RecordDir::open(&path) {
+        Ok(dir) => dir.read_of_any_boot(),
+        Err(RecordError::NoDirectory) => Ok(None),
+        Err(error) => Err(error),
+    });
+    let source = match read.await? {
+        Ok(Some(record)) if record.volume_id != volume.to_string() => RecordError::OtherVolume,
+        Ok(record) => return Ok(record),
+        Err(source) => source,
+    };
+    Err(Error::Record { volume, source })
+}
+
+/// Whether the volume's directory holds anything besides the files of its
+/// record: the record, a change of it that is pending, and the lock file.
+pub(crate) async fn files_stand(inner: &Inner, volume: Uuid) -> Result<bool, Error> {
+    let path = inner.config.directory_of(volume);
+    let read = blocking(move || {
+        for entry in std::fs::read_dir(path)? {
+            let name = entry?.file_name();
+            // The removal of the record takes the mark of a failed flush, or
+            // refuses it by name.
+            let own = [RECORD_FILE, PENDING_FILE, LOCK_FILE, FLUSH_FAILED_FILE];
+            if !own.iter().any(|own| name == OsStr::new(own)) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    });
+    let failed = |source: io::Error| Error::Record {
+        volume,
+        source: RecordError::Io(source),
+    };
+    read.await?.map_err(failed)
+}
+
+/// Removes what stays of a volume that has no record when its first write or
+/// its removal ended early: the pending record, the lock file and the
+/// directory. A directory with anything else in it stays, and the call says
+/// that there is no record, or names the mark of a failed flush. The caller
+/// holds the volume's lock, and the lock file is locked here too, so no
+/// change of the record runs meanwhile. That lock is only tried: while
+/// another holds it, the call is [`RecordError::Busy`] and removes nothing.
+pub(crate) async fn remove_empty(inner: &Inner, volume: Uuid) -> Result<(), Error> {
+    let path = inner.config.directory_of(volume);
+    let looked = path.clone();
+    let read = blocking(move || {
+        // The type of the entry itself: no link is followed.
+        let lock = looked.join(LOCK_FILE);
+        let lock = match lock.symlink_metadata() {
+            Ok(found) if found.is_file() => {
+                let lock = File::options().read(true).write(true).open(lock)?;
+                lock.try_lock()?;
+                Some(lock)
+            }
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+            _ => None,
+        };
+        let entries = match std::fs::read_dir(looked) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let (mut other, mut mark) = (false, false);
+        for entry in entries {
+            let entry = entry?;
+            let name = entry.file_name();
+            mark |= name == OsStr::new(FLUSH_FAILED_FILE);
+            let own = name == OsStr::new(PENDING_FILE) || name == OsStr::new(LOCK_FILE);
+            other |= !(own && entry.file_type()?.is_file());
+        }
+        Ok(Some((other, mark, lock)))
+    });
+    let failed = |source: io::Error| match source.kind() {
+        io::ErrorKind::WouldBlock => {
+            let source = RecordError::Busy;
+            Error::Record { volume, source }
+        }
+        _ => Error::Removal { volume, source },
+    };
+    let _locked = match read.await?.map_err(failed)? {
+        None => return Ok(()),
+        // A record was lost, maybe with writes. Only an operator ends that.
+        Some((_, true, _)) => {
+            let source = RecordError::MarkWithoutRecord;
+            return Err(Error::Record { volume, source });
+        }
+        Some((true, false, _)) => return Err(Error::NoRecord { volume }),
+        Some((false, false, lock)) => lock,
+    };
+    let unlink = |file: PathBuf| {
+        move || match std::fs::remove_file(file) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+            _ => Ok(()),
+        }
+    };
+    let (pending, lock) = (path.join(PENDING_FILE), path.join(LOCK_FILE));
+    let synced = path.clone();
+    let removed = async {
+        removal(inner, unlink(pending)).await?;
+        // The pending record must be gone on disk before the lock file goes.
+        let top = blocking(move || File::open(synced)).await??;
+        sync_tree(inner, &Arc::new(top)).await?;
+        removal(inner, unlink(lock)).await?;
+        removal(inner, move || std::fs::remove_dir(path)).await
+    };
+    ended(volume, removed.await)
+}
+
+/// Removes the tree of a volume whose record is marked deleted, for the call
+/// that forgets it. When the call fails, the marked record stays.
+pub(crate) async fn remove_deleted(inner: &Inner, volume: Uuid) -> Result<(), Error> {
+    ended(volume, remove_volume_tree(inner, volume).await)
+}
+
+/// What a removal that a call asked for answers.
+fn ended(volume: Uuid, removed: Result<(), Halt>) -> Result<(), Error> {
+    match removed {
+        Ok(()) => Ok(()),
+        Err(Halt::Kept(reason)) => {
+            let source = io::Error::other(reason.to_string());
+            Err(Error::Removal { volume, source })
+        }
+        Err(Halt::Ended(error)) => Err(error),
+    }
+}
+
 /// Removes one tree. The record goes after every other file of the volume,
-/// so a removal that stops early leaves a tree of another boot again, or a
-/// directory with no file of the volume.
-async fn remove_tree(inner: &Inner, volume: Uuid) -> Result<(), Halt> {
-    let (root, boot_id) = (
-        inner.config.volumes_root.clone(),
-        inner.config.boot_id.clone(),
-    );
-    let read = blocking(move || read_record(&root, volume, &boot_id)).await?;
-    if !matches!(read, Err(RecordError::OtherBoot)) {
-        let why = "the record is no longer of another boot";
-        return Err(Halt::Left(why.to_owned()));
+/// so a removal that stops early leaves a marked record or a record of another
+/// boot again, or a directory with no file of the volume.
+async fn remove_volume_tree(inner: &Inner, volume: Uuid) -> Result<(), Halt> {
+    // A record that cannot be read is not marked. The next read names why.
+    let marked = record_of_any_boot(inner, volume).await;
+    let deleted = matches!(marked, Ok(Some(record)) if record.deleted);
+    if !deleted {
+        let (volumes, boot_id) = (
+            inner.config.volumes_root.clone(),
+            inner.config.boot_id.clone(),
+        );
+        let read = blocking(move || read_record(&volumes, volume, &boot_id)).await?;
+        if !matches!(read, Err(RecordError::OtherBoot)) {
+            return Err(Halt::Kept(KeptReason::RecordChanged));
+        }
     }
     match inner.gone(volume).await {
         Ok(()) => {}
-        Err(Error::Host { source, .. }) => {
-            return Err(Halt::Left(format!("the host could not say: {source}")));
+        Err(error) => {
+            let detail = match error {
+                Error::Host { source, .. } => format!("the host could not say: {source}"),
+                error => error.to_string(),
+            };
+            return Err(Halt::Kept(KeptReason::ProgramNotGone { detail }));
         }
-        Err(error) => return Err(Halt::Left(error.to_string())),
     }
     let path = inner.config.directory_of(volume);
-    let top = path.clone();
-    let top = blocking(move || open(&top, DIRECTORY, Mode::empty())).await?;
-    let top = Arc::new(File::from(top.map_err(io::Error::from)?));
-    let (at, record_at) = (Arc::clone(&top), path.clone());
-    if let Some(why) = blocking(move || keeps(&record_at, &at)).await?? {
-        return Err(Halt::Left(why.to_owned()));
+    // The path to the volumes may hold a link. No name below it is followed.
+    let volumes = inner.config.volumes_root.clone();
+    let flags = DIRECTORY.difference(OFlag::O_NOFOLLOW);
+    let volumes = blocking(move || open(&volumes, flags, Mode::empty())).await?;
+    let volumes = volumes.map_err(|errno| not_looked(&errno.into()))?;
+    let volumes = Arc::new(File::from(volumes));
+    let name = volume.to_string();
+    let (above, below) = (Arc::clone(&volumes), name.clone());
+    let looked = move || look(&above, below.as_ref(), &Limits::default());
+    let looked = blocking(looked).await?.map_err(io::Error::other);
+    looked.map_err(|error| not_looked(&error))?;
+    #[cfg(test)]
+    if let Some(hook) = inner.after_look() {
+        let done = blocking(move || hook()).await?;
+        done.map_err(|error| not_looked(&error))?;
     }
-    loop {
-        let top = Arc::clone(&top);
-        if !removal(inner, move || remove_one(&top)).await? {
-            break;
+    let top = blocking(move || open_dir_same_mount(&volumes, name.as_ref())).await?;
+    let top = top
+        .map_err(io::Error::other)
+        .map_err(|error| not_looked(&error))?;
+    let top = Arc::new(top);
+    if !deleted {
+        let (at, record_at) = (Arc::clone(&top), path.clone());
+        let why = blocking(move || keeps(&record_at, &at)).await?;
+        if let Some(why) = why.map_err(|error| not_looked(&error))? {
+            return Err(Halt::Kept(why));
         }
+    }
+    // The mark must be on disk before the first file goes. A change that
+    // marked the record can have ended before its own sync.
+    if deleted {
+        sync_tree(inner, &top).await?;
+    }
+    let at = Arc::clone(&top);
+    let names = blocking(move || data_entries(&at)).await?;
+    for name in names.map_err(|error| not_looked(&error))? {
+        let top = Arc::clone(&top);
+        removal(inner, move || remove_entry(&top, &name)).await?;
     }
     sync(&top).await?;
     let record = Arc::clone(&top);
-    removal(inner, move || remove_file(&record, RECORD_FILE)).await?;
+    removal(inner, move || {
+        remove_file(&record, RECORD_FILE)?;
+        remove_file(&record, RECORD_DELETED_FILE)
+    })
+    .await?;
     sync(&top).await?;
     removal(inner, move || remove_file(&top, LOCK_FILE)).await?;
     removal(inner, move || std::fs::remove_dir(path)).await
 }
 
+/// An error before the first removal.
+fn not_looked(error: &io::Error) -> Halt {
+    let detail = error.to_string();
+    Halt::Kept(KeptReason::NotLooked { detail })
+}
+
 /// Why the tree under `top` stays, when it may hold the only copy of a
 /// layer.
-fn keeps(path: &Path, top: &File) -> io::Result<Option<&'static str>> {
-    let read = RecordDir::open(path).and_then(|dir| dir.read_of_any_boot());
-    let Some(record) = read.map_err(io::Error::other)? else {
-        return Ok(Some("the record is gone"));
+fn keeps(path: &Path, top: &File) -> io::Result<Option<KeptReason>> {
+    let dir = RecordDir::open(path).map_err(io::Error::other)?;
+    let Some(record) = dir.read_of_any_boot().map_err(io::Error::other)? else {
+        return Ok(Some(KeptReason::RecordGone));
     };
+    let Ok(marked) = mark_found(path) else {
+        return Ok(Some(KeptReason::MarkNotLooked));
+    };
+    if marked || record.phase == Phase::Failed(FailReason::FlushFailed) {
+        return Ok(Some(KeptReason::FlushFailed));
+    }
     if record.layers.iter().any(|layer| layer.key.is_none()) {
-        return Ok(Some("a layer in the record has no key"));
+        return Ok(Some(KeptReason::LayerNoKey));
     }
     let local = record
         .layers
@@ -162,37 +503,109 @@ fn keeps(path: &Path, top: &File) -> io::Result<Option<&'static str>> {
     let mut named: Vec<&str> = local.map(|local| local.file.as_str()).collect();
     named.extend([&*record.write.data, &*record.write.index]);
     // The record crate's own files.
-    named.extend([RECORD_FILE, PENDING_FILE, LOCK_FILE]);
-    let other = holds_other_file(top, &named)?;
-    Ok(other.then_some("the tree holds a file that the record does not name"))
+    named.extend([RECORD_FILE, PENDING_FILE, LOCK_FILE, FLUSH_FAILED_FILE]);
+    if holds_other_file(top, &named)? {
+        return Ok(Some(KeptReason::UnnamedFile));
+    }
+    if !record.flush_known() {
+        return Ok(Some(KeptReason::FlushNotKnown));
+    }
+    if !record.at_rest {
+        return Ok(Some(KeptReason::WriteFileNotSealed));
+    }
+    // The tree holds the write file and every layer file, so it goes only
+    // when the write file may.
+    Ok(stays(&record, Named::WriteFile).map(|why| match why {
+        Why::NoLayer => KeptReason::NoLayer,
+        _ => KeptReason::LayerNotProvenStored,
+    }))
+}
+
+/// The most directories below the top of a tree that a walk goes down.
+const MAX_DEPTH: usize = 64;
+
+/// What [`walk`] shows of each entry: how many directories below the top it
+/// is in, its name and its status.
+type Seen<'a> = dyn FnMut(usize, &CStr, &FileStat) -> io::Result<ControlFlow<()>> + 'a;
+
+/// Shows every entry under `at` to `seen`, until it breaks. No symlink is
+/// followed and no mount is entered. One handle is held for each level on the way down, and none for
+/// a directory that waits, so a walk never holds more than [`MAX_DEPTH`]
+/// of them and a few more. A tree that is deeper than that is an error.
+fn walk(at: &File, depth: usize, seen: &mut Seen<'_>) -> io::Result<ControlFlow<()>> {
+    let mut below = Vec::new();
+    let mut directory = Dir::openat(at, ".", DIRECTORY, Mode::empty())?;
+    for entry in directory.iter() {
+        let entry = entry?;
+        let name: &CStr = entry.file_name();
+        if matches!(name.to_bytes(), b"." | b"..") {
+            continue;
+        }
+        let stat = fstatat(at, name, AtFlags::AT_SYMLINK_NOFOLLOW)?;
+        if seen(depth, name, &stat)?.is_break() {
+            return Ok(ControlFlow::Break(()));
+        }
+        if kind(&stat) == SFlag::S_IFDIR {
+            below.push(name.to_owned());
+        }
+    }
+    drop(directory);
+    for name in below {
+        if depth >= MAX_DEPTH {
+            let deep = format!("the tree is more than {MAX_DEPTH} directories deep");
+            return Err(io::Error::other(deep));
+        }
+        let next = open_dir_same_mount(at, OsStr::from_bytes(name.to_bytes()));
+        let next = next.map_err(io::Error::other)?;
+        if walk(&next, depth + 1, seen)?.is_break() {
+            return Ok(ControlFlow::Break(()));
+        }
+    }
+    Ok(ControlFlow::Continue(()))
+}
+
+fn kind(stat: &FileStat) -> SFlag {
+    SFlag::from_bits_truncate(stat.st_mode) & SFlag::S_IFMT
+}
+
+/// The disk space of the tree at `path`, in bytes. No symlink is followed,
+/// and an entry with several names counts once. A count that has not ended
+/// at `until` is an error.
+fn bytes_of(path: &Path, until: Instant) -> io::Result<u64> {
+    let top = File::from(open(path, DIRECTORY, Mode::empty())?);
+    let mut counted = HashSet::new();
+    let mut total = 0_u64;
+    let mut count = |stat: &FileStat| {
+        if counted.insert((stat.st_dev, stat.st_ino)) {
+            let blocks = u64::try_from(stat.st_blocks).unwrap_or(0);
+            total = total.saturating_add(blocks.saturating_mul(512));
+        }
+    };
+    count(&fstat(&top)?);
+    // It never breaks.
+    let _ = walk(&top, 0, &mut |_, _, stat| {
+        count(stat);
+        if Instant::now() >= until {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        Ok(ControlFlow::Continue(()))
+    })?;
+    Ok(total)
 }
 
 /// Whether the tree under `top` holds a regular file that is not one of
-/// `named` in `top` itself. No symlink is followed.
+/// `named` in `top` itself. No symlink is followed and no mount is entered:
+/// a directory with a mount on it is an error.
 fn holds_other_file(top: &File, named: &[&str]) -> io::Result<bool> {
-    let mut open = vec![(top.try_clone()?, named)];
-    while let Some((at, named)) = open.pop() {
-        let mut directory = Dir::openat(&at, ".", DIRECTORY, Mode::empty())?;
-        for entry in directory.iter() {
-            let entry = entry?;
-            let name: &CStr = entry.file_name();
-            if matches!(name.to_bytes(), b"." | b"..") {
-                continue;
-            }
-            let kind = fstatat(&at, name, AtFlags::AT_SYMLINK_NOFOLLOW)?.st_mode;
-            match SFlag::from_bits_truncate(kind) & SFlag::S_IFMT {
-                SFlag::S_IFDIR => {
-                    let below = openat(&at, name, DIRECTORY, Mode::empty())?;
-                    open.push((File::from(below), &[]));
-                }
-                SFlag::S_IFREG if !named.iter().any(|n| n.as_bytes() == name.to_bytes()) => {
-                    return Ok(true);
-                }
-                _ => {}
-            }
-        }
-    }
-    Ok(false)
+    let found = walk(top, 0, &mut |depth, name, stat| {
+        let listed = depth == 0 && named.iter().any(|n| n.as_bytes() == name.to_bytes());
+        Ok(if kind(stat) == SFlag::S_IFREG && !listed {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        })
+    })?;
+    Ok(found.is_break())
 }
 
 /// Runs one removal as one step that writes: a close waits for it, and
@@ -214,6 +627,20 @@ async fn removal<T: Send + 'static>(
     Ok(done.await??)
 }
 
+/// The sync of a volume's directory that must hold before the next removal.
+async fn sync_tree(inner: &Inner, top: &Arc<File>) -> Result<(), Halt> {
+    #[cfg(test)]
+    if inner
+        .fail_tree_sync
+        .load(std::sync::atomic::Ordering::SeqCst)
+    {
+        return Err(io::Error::other("a test failed this sync").into());
+    }
+    #[cfg(not(test))]
+    let _ = inner;
+    sync(top).await
+}
+
 async fn sync(directory: &Arc<File>) -> Result<(), Halt> {
     let directory = Arc::clone(directory);
     Ok(blocking(move || directory.sync_all()).await??)
@@ -227,42 +654,34 @@ fn remove_file(top: &File, name: &str) -> io::Result<()> {
     }
 }
 
-/// Removes one entry of the tree under `top`: a file, a symlink as itself,
-/// or an empty directory. In a directory that is not empty it goes down and
-/// removes one entry there. `false` means that `top` holds nothing but the
-/// record and the lock file.
-fn remove_one(top: &File) -> io::Result<bool> {
-    let mut at = top.try_clone()?;
-    let mut keep: &[&str] = &[RECORD_FILE, LOCK_FILE];
-    loop {
-        let mut directory = Dir::openat(&at, ".", DIRECTORY, Mode::empty())?;
-        let mut found = None;
-        for entry in directory.iter() {
-            let entry = entry?;
-            let name: &CStr = entry.file_name();
-            let kept = |kept: &&str| kept.as_bytes() == name.to_bytes();
-            if !matches!(name.to_bytes(), b"." | b"..") && !keep.iter().any(kept) {
-                found = Some(name.to_owned());
-                break;
-            }
+/// The names in `top` but for the record, under either of its names, and the
+/// lock file.
+fn data_entries(top: &File) -> io::Result<Vec<OsString>> {
+    let mut directory = Dir::openat(top, ".", DIRECTORY, Mode::empty())?;
+    let mut names = Vec::new();
+    for entry in directory.iter() {
+        let entry = entry?;
+        let name = entry.file_name().to_bytes();
+        let kept = [RECORD_FILE, RECORD_DELETED_FILE, LOCK_FILE]
+            .iter()
+            .any(|k| k.as_bytes() == name);
+        if !matches!(name, b"." | b"..") && !kept {
+            names.push(OsStr::from_bytes(name).to_owned());
         }
-        let Some(name) = found else {
-            return Ok(false);
-        };
-        let name = name.as_c_str();
-        match unlinkat(&at, name, UnlinkatFlags::NoRemoveDir) {
-            Ok(()) => return Ok(true),
-            Err(Errno::EISDIR) => {}
-            Err(errno) => return Err(errno.into()),
-        }
-        match unlinkat(&at, name, UnlinkatFlags::RemoveDir) {
-            Ok(()) => return Ok(true),
-            Err(Errno::ENOTEMPTY) => {}
-            Err(errno) => return Err(errno.into()),
-        }
-        at = File::from(openat(&at, name, DIRECTORY, Mode::empty())?);
-        keep = &[];
     }
+    Ok(names)
+}
+
+/// Removes one entry of `top`: a file or a symlink as itself, and a directory
+/// with all below it.
+fn remove_entry(top: &File, name: &OsStr) -> io::Result<()> {
+    match unlinkat(top, name, UnlinkatFlags::NoRemoveDir) {
+        Ok(()) | Err(Errno::ENOENT) => return Ok(()),
+        Err(Errno::EISDIR) => {}
+        Err(errno) => return Err(errno.into()),
+    }
+    let walked = remove_tree(top, name, &Limits::default(), &mut |_| Ok(Visit::Walk));
+    walked.map(drop).map_err(io::Error::other)
 }
 
 #[cfg(test)]

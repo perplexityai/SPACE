@@ -11,18 +11,20 @@ use std::io;
 use std::mem::ManuallyDrop;
 use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
 use std::sync::Arc;
-use std::sync::atomic::Ordering::SeqCst;
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::thread;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use nix::sys::stat::{major, minor};
-use pplx_space_disk_record::{FailReason, Phase, Record, RecordDir};
+use pplx_space_disk_record::{FailReason, NewWrite, Phase, Record, RecordDir, SealedLayer};
 use tokio::sync::{Mutex, oneshot, watch};
+use tokio::time::Instant;
 use uuid::Uuid;
 
-use crate::supervisor::{Inner, Step, Supervisor, VolumeState};
-use crate::{Endpoint, Error, FillError, HostState, after, metrics, within};
+use crate::control::ControlError;
+use crate::supervisor::{Inner, Step, Supervisor, VolumeState, WORD_LIMIT};
+use crate::{Endpoint, Error, FillError, HostState, Why, after, metrics, within};
 
 /// Opens the block device of a served volume, to sync it later.
 #[async_trait]
@@ -178,10 +180,43 @@ pub enum Synced {
     /// The device wrote what it had taken.
     Done,
     /// No answer within the limit, or no program to answer. Nothing was
-    /// written; the volume serves on and a later call may be `Done`. A sync
-    /// that waits for its flush to begin when its serve ends is not this but
-    /// `Error::Task`.
+    /// written; the volume serves on and a later call may be `Done`. A call
+    /// whose sync still waits to begin when its serve ends, by a stop or a
+    /// forget, is not this but `Error::Task`, "the sync ended with no
+    /// answer". It is [`Synced::Failed`] when a flush of that serve failed,
+    /// also after the forget.
     NotInTime,
+    /// The volume failed for this reason, and its record says so.
+    Failed(FailReason),
+    /// The device synced, and the program did not say that no flush had
+    /// failed: it gave no health, a health of another serve, or one without
+    /// that word. The writes are not known to be good, and a later call may
+    /// be `Done`.
+    NotKnown,
+}
+
+/// What [`Supervisor::sync_for_seal`] gives for a good sync and
+/// [`Supervisor::seal`] takes: the serve and the write file that were synced.
+/// Only this module makes one, and a seal uses it up.
+#[derive(Debug)]
+pub struct GoodSync {
+    volume: Uuid,
+    serve: ServeId,
+    write: Uuid,
+}
+
+/// How [`Supervisor::sync_for_seal`] went.
+#[derive(Debug)]
+pub enum SealSync {
+    /// The sync ended well, and then the program said that no flush had
+    /// failed.
+    Good(GoodSync),
+    /// No value: the limit passed, no program answered, or the serve or its
+    /// write file changed meanwhile. A later call may give one.
+    NotInTime,
+    /// No value: the program answered, and did not say for this serve that no
+    /// flush had failed.
+    NotKnown,
     /// The volume failed for this reason, and its record says so.
     Failed(FailReason),
 }
@@ -204,14 +239,17 @@ pub(crate) type ServeId = (u32, u64);
 /// What a sync call finds before it asks the device.
 enum Ask {
     Answer(Synced),
-    Device(Arc<Hold>, ServeId),
+    /// The device to ask, and the entry's `forgotten_failed`.
+    Device(Arc<Hold>, ServeId, Arc<AtomicBool>),
 }
 
 impl Supervisor {
     /// Syncs the block device of a served volume, and waits for it at most
     /// `limit`.
     ///
-    /// A call is [`Synced::Done`] only for a sync that began after it. A call
+    /// A call is [`Synced::Done`] only for a sync that began after it, and only
+    /// when the program then said that no flush had failed; with no such word
+    /// it is [`Synced::NotKnown`]. A call
     /// that comes while a sync of the volume runs waits for that one to end,
     /// and then for one more, which all calls that wait share. So at most one
     /// sync runs on a device and one more waits, and `limit` covers the whole
@@ -225,15 +263,92 @@ impl Supervisor {
     /// [`Supervisor::open`]. When the record cannot be written, the call is
     /// an error and a later call writes it.
     ///
+    /// A call that still waits when a volume that was told of a failed flush
+    /// is forgotten answers [`Synced::Failed`], though no record is left.
+    ///
     /// The sync runs on when the limit passes or the caller goes away, and
     /// an error that it gives later still fails the volume. After a
     /// [`Supervisor::close`] that error is not written: one ERROR line and
     /// one count say it.
     pub async fn sync_device(&self, volume: Uuid, limit: Duration) -> Result<Synced, Error> {
-        Self::own(self.clone().sync_now(volume, limit)).await
+        Self::own(self.clone().sync_and_ask(volume, limit)).await
     }
 
-    async fn sync_now(self, volume: Uuid, limit: Duration) -> Result<Synced, Error> {
+    /// A sync, and after a good one the program's word: a program that could
+    /// not mark a failed flush says it only there, so with no word the sync
+    /// is not known to be good.
+    async fn sync_and_ask(self, volume: Uuid, limit: Duration) -> Result<Synced, Error> {
+        let inner = &self.inner;
+        let deadline = after(limit);
+        // Taken before the sync: a forget can take the entry while this waits.
+        let entry = inner.entries().get(&volume).map(|entry| {
+            let serve = (entry.device_id, entry.owner_tag);
+            (serve, Arc::clone(&entry.forgotten_failed))
+        });
+        inner.at(Step::SyncServeTaken).await;
+        let synced = self.clone().sync_now(volume, limit).await?;
+        // The answer is about the serve that the call came for, never about
+        // one that took its place while the call waited.
+        if let Some((serve, forgotten_failed)) = &entry {
+            let entries = inner.entries();
+            let now = entries
+                .get(&volume)
+                .map(|entry| (entry.device_id, entry.owner_tag));
+            drop(entries);
+            if now.is_some_and(|now| now != *serve) {
+                return Ok(match forgotten_failed.load(SeqCst) {
+                    true => Synced::Failed(FailReason::FlushFailed),
+                    false => Synced::NotKnown,
+                });
+            }
+        }
+        if synced != Synced::Done {
+            return Ok(synced);
+        }
+        // With no serve to ask there is no word.
+        let Some((serve, forgotten_failed)) = entry else {
+            return Ok(Synced::NotKnown);
+        };
+        let left = deadline.map_or(limit, |deadline| {
+            deadline.saturating_duration_since(Instant::now())
+        });
+        let left = left.min(WORD_LIMIT).min(inner.config.control_limit);
+        if left.is_zero() {
+            return Ok(Synced::NotInTime);
+        }
+        // Only the word that none had failed makes the sync done.
+        let word = inner.flush_word(volume, serve, left).await;
+        let mut none_failed = word.unwrap_or(false);
+        // The program can have marked one and gone while the device synced.
+        match inner.marked(volume).await {
+            Ok(true) => drop(inner.note_flush_failed(volume, serve)),
+            Ok(false) => {}
+            Err(error) => {
+                tracing::error!(%volume, %error, "the sync is not known to be good");
+                none_failed = false;
+            }
+        }
+        // In this order: a forget sets the second before the first goes.
+        let noted = inner.flush_failed(volume, serve);
+        if forgotten_failed.load(SeqCst) {
+            return Ok(Synced::Failed(FailReason::FlushFailed));
+        }
+        if !noted {
+            let done = if none_failed {
+                synced
+            } else {
+                Synced::NotKnown
+            };
+            return Ok(done);
+        }
+        let gate = inner.locks.gate(&volume);
+        let Some(_held) = within(deadline, gate.lock()).await else {
+            return Ok(Synced::NotInTime);
+        };
+        inner.fail(volume, serve).await.map(Synced::Failed)
+    }
+
+    pub(crate) async fn sync_now(self, volume: Uuid, limit: Duration) -> Result<Synced, Error> {
         let inner = &self.inner;
         inner.usable()?;
         let deadline = after(limit);
@@ -243,10 +358,28 @@ impl Supervisor {
         };
         let asked = inner.ask(volume).await?;
         drop(held);
-        let (hold, serve) = match asked {
+        let (hold, serve, forgotten_failed) = match asked {
             Ask::Answer(synced) => return Ok(synced),
-            Ask::Device(hold, serve) => (hold, serve),
+            Ask::Device(hold, serve, forgotten_failed) => (hold, serve, forgotten_failed),
         };
+        let synced = self.sync_held(volume, deadline, hold, serve).await;
+        // Whatever the wait found: the volume failed before it was forgotten.
+        if forgotten_failed.load(SeqCst) {
+            return Ok(Synced::Failed(FailReason::FlushFailed));
+        }
+        synced
+    }
+
+    /// The wait of a sync call for the device that it holds.
+    async fn sync_held(
+        &self,
+        volume: Uuid,
+        deadline: Option<Instant>,
+        hold: Arc<Hold>,
+        serve: ServeId,
+    ) -> Result<Synced, Error> {
+        let inner = &self.inner;
+        let gate = inner.locks.gate(&volume);
         // A program that is gone answers no flush.
         let state = within(deadline, inner.state(volume)).await;
         if !matches!(state, Some(Ok(HostState::Running))) {
@@ -273,6 +406,137 @@ impl Supervisor {
                 inner.fail(volume, serve).await.map(Synced::Failed)
             }
         }
+    }
+
+    /// Syncs the device of a serving volume, as [`Supervisor::sync_device`]
+    /// does, and then asks its program whether a flush failed. Only both
+    /// ending well give the value that [`Supervisor::seal`] takes. A record
+    /// that starts or stops is refused; a stopped one is sealed by the mark
+    /// that its stop wrote.
+    ///
+    /// The value says nothing of a write after the sync: the caller must
+    /// have stopped the writes to the device before this call, which nothing
+    /// here checks.
+    pub async fn sync_for_seal(&self, volume: Uuid, limit: Duration) -> Result<SealSync, Error> {
+        Self::own(self.clone().sync_for_seal_now(volume, limit)).await
+    }
+
+    async fn sync_for_seal_now(self, volume: Uuid, limit: Duration) -> Result<SealSync, Error> {
+        let inner = &self.inner;
+        inner.usable()?;
+        let deadline = after(limit);
+        let remaining = || {
+            deadline.map_or(limit, |deadline| {
+                deadline.saturating_duration_since(Instant::now())
+            })
+        };
+        let gate = inner.locks.gate(&volume);
+        let Some(held) = within(deadline, gate.lock()).await else {
+            return Ok(SealSync::NotInTime);
+        };
+        // The write file is named before the sync: a seal meanwhile makes
+        // the value of another file.
+        let (serve, write) = match inner.to_seal(volume).await? {
+            Ok(found) => found,
+            Err(reason) => return Ok(SealSync::Failed(reason)),
+        };
+        drop(held);
+        // With no lock held: a sync that hangs must not hold up a stop.
+        match self.clone().sync_now(volume, remaining()).await? {
+            Synced::Done => {}
+            Synced::NotInTime => return Ok(SealSync::NotInTime),
+            // `sync_now` never answers this. The arm is here because the
+            // type has it.
+            Synced::NotKnown => return Ok(SealSync::NotKnown),
+            Synced::Failed(reason) => return Ok(SealSync::Failed(reason)),
+        }
+        let Some(_held) = within(deadline, gate.lock()).await else {
+            return Ok(SealSync::NotInTime);
+        };
+        match inner.to_seal(volume).await? {
+            Ok(found) if found != (serve, write) => return Ok(SealSync::NotInTime),
+            Ok(_) => {}
+            Err(reason) => return Ok(SealSync::Failed(reason)),
+        }
+        let left = remaining().min(inner.config.control_limit);
+        if left.is_zero() {
+            return Ok(SealSync::NotInTime);
+        }
+        let word = inner.flush_word(volume, serve, left).await;
+        // The mark may have come while the program was asked.
+        if inner.marked(volume).await? {
+            inner.hear(volume, serve);
+        }
+        if inner.flush_failed(volume, serve) {
+            return inner.fail(volume, serve).await.map(SealSync::Failed);
+        }
+        match word {
+            Ok(true) => Ok(SealSync::Good(GoodSync {
+                volume,
+                serve,
+                write,
+            })),
+            Ok(false) => Ok(SealSync::NotKnown),
+            Err(ControlError::TimedOut) => Ok(SealSync::NotInTime),
+            Err(source) => Err(Error::Control { volume, source }),
+        }
+    }
+
+    /// Seals the write file that `synced` is of: it becomes the last layer
+    /// and `next` the write file, as [`RecordDir::seal`] does it. The record
+    /// must still serve with the same device ID and owner tag and name that
+    /// write file, and no failed flush may be noted. The value is used up
+    /// also when the call fails.
+    ///
+    /// The program is not asked again: a failure that it would tell only
+    /// after [`Supervisor::sync_for_seal`] is not seen here. And
+    /// [`RecordDir::seal`] is open to any caller that holds the directory:
+    /// only this verb asks for the value.
+    ///
+    /// A stop that was turned away at its first write of the record, with
+    /// [`Error::StopNotDone`] and the record still serving, left the record
+    /// and the program unchanged: a value from before it stays good. The
+    /// supervisor's memory says stopping, so [`Supervisor::endpoint`]
+    /// answers `None` until a serve gives the endpoint again. A stop again
+    /// ends the volume. Once a stop has moved the record, every seal is
+    /// refused.
+    pub async fn seal(
+        &self,
+        synced: GoodSync,
+        sealed: SealedLayer,
+        next: NewWrite,
+    ) -> Result<(), Error> {
+        Self::own(self.clone().seal_now(synced, sealed, next)).await
+    }
+
+    async fn seal_now(
+        self,
+        synced: GoodSync,
+        sealed: SealedLayer,
+        next: NewWrite,
+    ) -> Result<(), Error> {
+        let inner = &self.inner;
+        inner.usable()?;
+        let GoodSync {
+            volume,
+            serve,
+            write,
+        } = synced;
+        let gate = inner.locks.gate(&volume);
+        let _held = gate.lock().await;
+        let record = inner.read(volume).await?;
+        let mut record = record.ok_or(Error::NoRecord { volume })?;
+        // A failed flush that is not in the record yet goes there first.
+        inner.settle(volume, &mut record).await?;
+        let phase = record.phase;
+        if phase != Phase::Serving || serve_of(&record) != serve {
+            let why = Why::Ended;
+            return Err(Error::Refused { volume, phase, why });
+        }
+        let writing = inner.writing().await?;
+        // The record refuses a write file that is not its own.
+        let change = move |dir: &RecordDir| dir.seal(&record.identity(), write, sealed, next);
+        inner.change(&writing, volume, false, change).await
     }
 
     /// Fails a volume whose program says that a flush failed. When the call
@@ -304,7 +568,7 @@ impl Supervisor {
 }
 
 /// The line for a failed flush that shows when a close has looked already.
-const AFTER_CLOSE: &str = "a flush failed after the close had looked for failures \
+pub(crate) const AFTER_CLOSE: &str = "a flush failed after the close had looked for failures \
                            to write; the volume's record may not say it";
 
 fn serve_of(record: &Record) -> ServeId {
@@ -312,6 +576,22 @@ fn serve_of(record: &Record) -> ServeId {
 }
 
 impl Inner {
+    /// The serve and the write file of a serving record, or the reason of a
+    /// failed one. The caller holds the volume's lock.
+    async fn to_seal(&self, volume: Uuid) -> Result<Result<(ServeId, Uuid), FailReason>, Error> {
+        let record = self.read(volume).await?;
+        let mut record = record.ok_or(Error::NoRecord { volume })?;
+        self.settle(volume, &mut record).await?;
+        let why = match record.phase {
+            Phase::Failed(reason) => return Ok(Err(reason)),
+            Phase::Serving => return Ok(Ok((serve_of(&record), record.write.id))),
+            Phase::Starting => Why::NotLive,
+            Phase::Stopping => Why::Ended,
+        };
+        let phase = record.phase;
+        Err(Error::Refused { volume, phase, why })
+    }
+
     /// What a sync call has to do, from the record and the entry. The caller
     /// holds the volume's lock.
     async fn ask(&self, volume: Uuid) -> Result<Ask, Error> {
@@ -321,16 +601,19 @@ impl Inner {
             return Ok(Ask::Answer(Synced::Failed(reason)));
         }
         let serve = serve_of(&record);
+        if self.marked(volume).await? {
+            self.note_flush_failed(volume, serve);
+        }
         if self.flush_failed(volume, serve) {
             let reason = self.fail(volume, serve).await?;
             return Ok(Ask::Answer(Synced::Failed(reason)));
         }
-        let hold = self
-            .entries()
-            .get(&volume)
-            .and_then(|entry| entry.held.clone());
-        Ok(match hold {
-            Some(hold) => Ask::Device(hold, serve),
+        let held = self.entries().get(&volume).and_then(|entry| {
+            let forgotten_failed = Arc::clone(&entry.forgotten_failed);
+            Some((entry.held.clone()?, forgotten_failed))
+        });
+        Ok(match held {
+            Some((hold, forgotten_failed)) => Ask::Device(hold, serve, forgotten_failed),
             None => Ask::Answer(Synced::NotInTime),
         })
     }
@@ -405,7 +688,7 @@ impl Inner {
 
     /// Notes a failed flush in memory. `true` when a close has looked for
     /// such failures already, so that it did not see this one.
-    fn note_flush_failed(&self, volume: Uuid, serve: ServeId) -> bool {
+    pub(crate) fn note_flush_failed(&self, volume: Uuid, serve: ServeId) -> bool {
         let mut entries = self.entries();
         if let Some(entry) = entries.get_mut(&volume) {
             entry.flush_failed |= (entry.device_id, entry.owner_tag) == serve;
@@ -441,12 +724,17 @@ impl Inner {
             );
             return Ok(failed);
         };
+        // The record of a deleted volume takes no change, and needs none.
+        if record.deleted {
+            self.note_recorded(volume, serve);
+            return Ok(failed);
+        }
         if let Phase::Failed(reason) = record.phase {
             self.note_recorded(volume, serve);
             self.note(volume, serve, VolumeState::Failed(reason));
             return Ok(reason);
         }
-        let writing = self.writing().await?;
+        let writing = self.writing_failure().await?;
         let fail = move |dir: &RecordDir| dir.set_phase(&record.identity(), Phase::Failed(failed));
         let written = self.change(&writing, volume, false, fail).await;
         // The volume has failed, whether or not that could be written.

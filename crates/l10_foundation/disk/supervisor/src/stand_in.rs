@@ -8,8 +8,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use crate::ForgetMode;
 use async_trait::async_trait;
-use pplx_space_disk_record::{Phase, Record, RecordDir, WriteFile};
+use pplx_space_disk_record::{
+    FLUSH_FAILED_FILE, LOCK_FILE, PENDING_FILE, Phase, RECORD_FILE, Record, RecordDir, RecordError,
+    WriteFile,
+};
 use tempfile::TempDir;
 use tokio::net::UnixStream;
 use tokio::sync::Notify;
@@ -255,6 +259,7 @@ impl Host for TestHost {
                 oldest_request_age_ms: None,
                 block: *lock(&self.block),
                 mappings: None,
+                flush_failed: Some(false),
             }),
             serving_at: Instant::now() + wait * 2,
             hang: how == How::Hang,
@@ -486,7 +491,7 @@ impl Drop for TestDevice {
 
 /// The test fill of [`OwnerTags`]: 100, 101 and so on.
 pub(crate) struct Tags {
-    given: AtomicU64,
+    pub(crate) given: AtomicU64,
     /// Set by a test: the next call gives no tag.
     pub(crate) fail_once: AtomicBool,
 }
@@ -514,6 +519,8 @@ pub(crate) struct TestControl {
     log: Log,
     started: Instant,
     pub(crate) script: Mutex<Option<VecDeque<Step>>>,
+    /// What runs while the program is asked for its health.
+    pub(crate) at_health: Mutex<Option<Probe>>,
     /// When each call came, from the rig's start, and the limit it got.
     pub(crate) calls: Mutex<Vec<(Duration, Duration)>>,
 }
@@ -530,7 +537,12 @@ impl TestControl {
 #[async_trait]
 impl Control for TestControl {
     async fn health(&self, socket: &Path, limit: Duration) -> Result<Health, ControlError> {
-        match self.note("health", limit) {
+        let step = self.note("health", limit);
+        let probe = lock(&self.at_health).clone();
+        if let Some(probe) = probe {
+            probe();
+        }
+        match step {
             None => SocketControl.health(socket, limit).await,
             Some(Step::Says(health)) => Ok(health),
             Some(Step::Rests(_) | Step::Fails) => Err(ControlError::Closed),
@@ -566,6 +578,7 @@ pub(crate) fn says(phase: MgrPhase, device_id: u32, owner_tag: u64) -> Step {
         oldest_request_age_ms: None,
         block: None,
         mappings: None,
+        flush_failed: Some(false),
     })
 }
 
@@ -624,6 +637,7 @@ impl Rig {
             log: Arc::clone(&log),
             started: Instant::now(),
             script: Mutex::default(),
+            at_health: Mutex::default(),
             calls: Mutex::default(),
         };
         let devices = TestDevices {
@@ -698,6 +712,7 @@ impl Rig {
                 data: "write.data".to_owned(),
                 index: "write.index".to_owned(),
             },
+            file_system_made: true,
         }
     }
 
@@ -711,10 +726,37 @@ impl Rig {
         spec
     }
 
-    /// The record of a volume as its file has it.
+    /// The record of a volume as its file has it. A volume whose directory
+    /// is gone has none.
     pub(crate) fn record(&self, volume: Uuid) -> Option<Record> {
-        let dir = RecordDir::open(&self.config.directory_of(volume)).unwrap();
+        let dir = match RecordDir::open(&self.config.directory_of(volume)) {
+            Err(RecordError::NoDirectory) => return None,
+            dir => dir.unwrap(),
+        };
         dir.read(BOOT).unwrap()
+    }
+
+    /// Puts a stopped record at rest, when it takes that, and removes every
+    /// file of the volume but the files of its record, as a caller does
+    /// before it forgets a volume that lives on.
+    pub(crate) fn kept(&self, volume: Uuid) -> ForgetMode {
+        if let Ok(dir) = RecordDir::open(&self.config.directory_of(volume))
+            && let Ok(Some(record)) = dir.read(BOOT)
+            && record.phase == Phase::Stopping
+            && !record.at_rest
+        {
+            // A marked volume takes no rest: its forget is refused.
+            let _ = dir.rest(&record.identity(), record.write.id);
+        }
+        let entries = std::fs::read_dir(self.config.directory_of(volume));
+        for entry in entries.into_iter().flatten() {
+            let path = entry.unwrap().path();
+            let own = [RECORD_FILE, PENDING_FILE, LOCK_FILE, FLUSH_FAILED_FILE];
+            if !own.iter().any(|name| path.ends_with(name)) {
+                std::fs::remove_file(path).unwrap();
+            }
+        }
+        ForgetMode::VolumeKept
     }
 
     /// Takes the calls that the fills saw since the last take.

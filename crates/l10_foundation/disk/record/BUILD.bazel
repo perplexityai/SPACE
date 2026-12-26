@@ -51,3 +51,18 @@ space_rust_test(
         "@crates//:uuid-1.26.1",
     ],
 )
+
+space_rust_test(
+    name = "integration_lock",
+    srcs = ["tests/lock.rs"],
+    crate_features = ["default"],
+    crate_name = "lock",
+    crate_root = "tests/lock.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        ":lib",
+        "@crates//:tempfile-3.27.0",
+        "@crates//:uuid-1.26.1",
+    ],
+)

@@ -26,6 +26,7 @@ fn layer(number: u128) -> Layer {
         id: id(number),
         size: 1,
         key: Some(format!("key-{number}")),
+        stored: false,
         local: Some(local),
     }
 }
@@ -50,7 +51,10 @@ pub(crate) fn record(layers: u128) -> Record {
         owner_tag: 11,
         phase: Phase::Starting,
         at_rest: false,
+        flushed_at_stop: false,
+        file_system_made: false,
         recoveries: vec![4],
+        deleted: false,
     }
 }
 
@@ -414,14 +418,7 @@ fn a_file_name_is_one_plain_component_of_at_most_255_bytes() {
     let bad = [
         "", ".", "..", "a/b", "/", "a\0b", "a\nb", "a\u{7f}", "a\u{85}",
     ];
-    let own = [
-        RECORD_FILE,
-        RECORD_DELETED_FILE,
-        PENDING_FILE,
-        LOCK_FILE,
-        FLUSH_FAILED_FILE,
-        &too_long,
-    ];
+    let own = [RECORD_FILE, PENDING_FILE, LOCK_FILE, &too_long];
     for place in places {
         let mut named = record(1);
         *place(&mut named) = longest.clone();

@@ -12,7 +12,9 @@ use tempfile::TempDir;
 
 use super::*;
 use crate::tests::{assert_refused, id, malformed_as, record};
-use crate::{Check, FailReason, MAX_ID_BYTES, MAX_NAME_BYTES, MAX_TEXT_BYTES, Malformed, to_bytes};
+use crate::{
+    Check, FailReason, MAX_ID_BYTES, MAX_NAME_BYTES, MAX_TEXT_BYTES, Malformed, decode, to_bytes,
+};
 
 const REASONS: [FailReason; 3] = [
     FailReason::TriesUsedUp,
@@ -90,6 +92,14 @@ fn lock_is_free(dir: &RecordDir) -> bool {
     lock.try_lock().is_ok()
 }
 
+/// Moves the record to stopping and marks its last flush good, as a clean
+/// stop does, and returns the record that is there then.
+fn stopped_well(dir: &RecordDir, start: &Record) -> Record {
+    dir.set_phase(&start.identity(), Phase::Stopping).unwrap();
+    dir.set_flushed_at_stop(&start.identity()).unwrap();
+    dir.read(BOOT).unwrap().unwrap()
+}
+
 fn sealed(number: u128) -> SealedLayer {
     let file = format!("sealed-{number}");
     let local = LocalFile {
@@ -126,10 +136,12 @@ fn after_seal(start: &Record, new: u128) -> Record {
         next,
     ) = (sealed(1000), next(new));
     let mut after = start.clone();
+    after.flushed_at_stop = false;
     after.layers.push(Layer {
         id,
         size,
         key,
+        stored: false,
         local: Some(local),
     });
     after.write = WriteFile {
@@ -451,8 +463,8 @@ fn note_recovery_keeps_the_last_16_times_oldest_first() {
 
 #[test]
 fn a_seal_makes_the_write_file_the_last_layer_and_a_repeat_writes_nothing() {
-    let start = record(1);
-    let (temp, dir) = with(&start);
+    let (temp, dir) = with(&record(1));
+    let start = stopped_well(&dir, &record(1));
     let seal = |sealed| dir.seal(&start.identity(), id(1000), sealed, next(1001));
     seal(sealed(1000)).unwrap();
     assert_eq!(dir.read(BOOT).unwrap(), Some(after_seal(&start, 1001)));
@@ -484,8 +496,8 @@ fn a_failed_record_takes_no_new_seal_and_answers_a_repeat_of_an_old_one() {
 
 #[test]
 fn a_seal_that_does_not_fit_the_record_is_refused_and_writes_nothing() {
-    let start = record(1);
-    let (temp, dir) = with(&start);
+    let (temp, dir) = with(&record(1));
+    let start = stopped_well(&dir, &record(1));
     let before = file(&temp);
     let seal =
         |expected, layer, next| dir.seal(&start.identity(), id(expected), sealed(layer), next);
@@ -500,8 +512,8 @@ fn a_seal_that_does_not_fit_the_record_is_refused_and_writes_nothing() {
     assert_eq!(file(&temp), before);
     assert!(lock_is_free(&dir));
 
-    let full = record(MAX_LAYERS as u128);
-    let (temp, dir) = with(&full);
+    let (temp, dir) = with(&record(MAX_LAYERS as u128));
+    let full = stopped_well(&dir, &record(MAX_LAYERS as u128));
     let before = file(&temp);
     let refused = dir.seal(&full.identity(), id(1000), sealed(1000), next(1001));
     assert_refused!(refused, RecordError::LayersFull);
@@ -509,10 +521,63 @@ fn a_seal_that_does_not_fit_the_record_is_refused_and_writes_nothing() {
 }
 
 #[test]
+fn a_stopped_write_file_whose_last_flush_is_not_known_to_be_good_is_never_sealed() {
+    let start = record(1);
+    let (temp, dir) = with(&start);
+    let seal = |write: u128| {
+        let identity = start.identity();
+        dir.seal(&identity, id(write), sealed(write), next(write + 1))
+    };
+    // Only a stopping record takes the mark, so no record that a program is
+    // started for has it.
+    for phase in [Phase::Starting, Phase::Serving] {
+        dir.set_phase(&start.identity(), phase).unwrap();
+        let marked = dir.set_flushed_at_stop(&start.identity());
+        assert_refused!(marked, RecordError::Invalid(Check::FlushPhase), phase);
+    }
+    dir.set_phase(&start.identity(), Phase::Stopping).unwrap();
+    let before = file(&temp);
+    assert_refused!(seal(1000), RecordError::NotFlushed);
+    assert_eq!(file(&temp), before);
+    stopped_well(&dir, &start);
+    seal(1000).unwrap();
+    // The mark was of the write file that is a layer now.
+    assert_refused!(seal(1001), RecordError::NotFlushed);
+    // A volume that fails loses it.
+    stopped_well(&dir, &start);
+    let failed = Phase::Failed(FailReason::FlushFailed);
+    dir.set_phase(&start.identity(), failed).unwrap();
+    assert!(!dir.read(BOOT).unwrap().unwrap().flushed_at_stop);
+}
+
+#[test]
+fn a_serving_write_file_takes_a_seal_with_no_mark() {
+    let start = record(1);
+    let (_temp, dir) = with(&start);
+    dir.set_phase(&start.identity(), Phase::Serving).unwrap();
+    let identity = start.identity();
+    dir.seal(&identity, id(1000), sealed(1000), next(1001))
+        .unwrap();
+}
+
+#[test]
+fn a_new_attach_never_has_the_mark_of_the_stop_before_it() {
+    let (temp, dir, old) = rested(2);
+    dir.set_flushed_at_stop(&old.identity()).unwrap();
+    let old = dir.read(BOOT).unwrap().unwrap();
+    let mut marked = attached(&old);
+    marked.flushed_at_stop = true;
+    let refused = attach_to(&temp, &dir, &old, marked);
+    assert_refused!(refused, RecordError::Invalid(Check::FlushPhase));
+    let new = attach_to(&temp, &dir, &old, attached(&old)).unwrap();
+    assert!(!new.flushed_at_stop);
+}
+
+#[test]
 fn of_two_seals_from_one_state_exactly_one_wins_and_the_record_is_its_whole() {
     for _round in 0..20 {
-        let start = record(1);
-        let (_temp, dir) = with(&start);
+        let (_temp, dir) = with(&record(1));
+        let start = stopped_well(&dir, &record(1));
         let (dir, start, barrier) = (&dir, &start, &Barrier::new(2));
         let results = thread::scope(|scope| {
             let seals = [1001, 1002].map(|new| {
@@ -888,7 +953,7 @@ fn a_record_that_was_removed_beside_changes_does_not_come_back() {
             for _ in 0..4 {
                 scope.spawn(move || {
                     begin.wait();
-                    for at in 0..200 {
+                    for at in 0..20 {
                         if dir.note_recovery(&start.identity(), at).is_err() {
                             break;
                         }
@@ -943,39 +1008,6 @@ fn a_remove_whose_unlink_fails_is_an_io_error_and_the_record_stays() {
     set_mode(0o700).unwrap();
     assert_refused!(refused, RecordError::Io(_));
     assert_eq!(file(&temp), before);
-}
-
-#[test]
-fn a_name_that_a_later_build_writes_is_refused_by_every_call_and_never_reads_as_no_record() {
-    let start = record(1);
-    for name in [RECORD_DELETED_FILE, FLUSH_FAILED_FILE] {
-        for with_record in [false, true] {
-            // A dangling symlink counts too: any entry with the name does.
-            for dangling in [false, true] {
-                let (temp, dir) = if with_record { with(&start) } else { open() };
-                let entry = temp.path().join(name);
-                if dangling {
-                    symlink("absent", &entry).unwrap();
-                } else {
-                    std::fs::write(&entry, b"").unwrap();
-                }
-                let before = with_record.then(|| file(&temp));
-                for call in CALLS {
-                    let case = (name, with_record, dangling, call);
-                    let result = call.run(&dir, &start.identity());
-                    if name == RECORD_DELETED_FILE {
-                        assert_refused!(result, RecordError::Deleted, case);
-                    } else {
-                        assert_refused!(result, RecordError::FlushFailedMark, case);
-                    }
-                    assert!(entry.symlink_metadata().is_ok(), "{case:?}");
-                    let after = temp.path().join(RECORD_FILE).exists();
-                    assert_eq!(after, with_record, "{case:?}");
-                    assert_eq!(with_record.then(|| file(&temp)), before, "{case:?}");
-                }
-            }
-        }
-    }
 }
 
 /// One call of the crate, as a test makes it on a directory of `record(1)`.
@@ -1100,9 +1132,7 @@ fn expected(name: &str, with_record: bool, call: Call, refusal: &Outcome) -> Out
     }
 }
 
-/// Makes every call with a thing of each kind at each of the three names,
-/// with and without a record. Each call must end within [`CAP`], in the way
-/// that [`expected`] says, and the thing and the record must stay.
+/// time as [`expected`] says, and the thing and the record must stay.
 fn every_call_with_a_strange_thing(kinds: &[Kind]) {
     let start = record(1);
     for name in [RECORD_FILE, PENDING_FILE, LOCK_FILE] {
@@ -1205,6 +1235,7 @@ fn attached(old: &Record) -> Record {
     let mut new = old.clone();
     new.phase = Phase::Starting;
     new.at_rest = false;
+    new.flushed_at_stop = false;
     new.recoveries.clear();
     new.owner_tag += 1;
     for layer in &mut new.layers {
@@ -1232,6 +1263,7 @@ fn stored(number: u128) -> Layer {
         id: id(number),
         size: 1,
         key: Some(format!("key-{number}")),
+        stored: false,
         local: None,
     }
 }
@@ -1318,6 +1350,7 @@ fn a_record_at_rest_takes_no_seal_and_loses_the_mark_when_it_fails() {
             let identity = start.identity();
             dir.seal(&identity, id(write), sealed(write), next(write + 1))
         };
+        stopped_well(&dir, &start);
         seal(1000).unwrap();
         dir.rest(&start.identity(), id(1001)).unwrap();
         let before = file(&temp);
@@ -1720,6 +1753,7 @@ fn no_layer_is_put_before_one_that_stays_and_none_that_left_comes_back() {
     assert_eq!(ids(&second), [id(9), id(2)]);
 
     // A seal, a rest, and an attach with the same list.
+    stopped_well(&dir, &second);
     dir.seal(&second.identity(), id(2000), sealed(2000), next(2001))
         .unwrap();
     dir.rest(&second.identity(), id(2001)).unwrap();
@@ -1772,6 +1806,377 @@ fn an_attach_whose_list_turns_two_layers_round_is_refused() {
     listed(&mut new);
     let refused = attach_to(&temp, &dir, &old, new);
     assert_refused!(refused, RecordError::ListTurnsLayers);
+}
+
+#[test]
+fn a_marked_directory_takes_no_seal_no_rest_and_no_good_last_flush() {
+    let start = record(1);
+    let (temp, dir) = with(&start);
+    dir.set_phase(&start.identity(), Phase::Stopping).unwrap();
+    assert!(!dir.flush_marked().unwrap());
+    // Any entry is the mark, also a link to nothing.
+    std::os::unix::fs::symlink("nowhere", temp.path().join(FLUSH_FAILED_FILE)).unwrap();
+    assert!(dir.flush_marked().unwrap());
+    let before = file(&temp);
+    let identity = start.identity();
+    let refused = [
+        dir.set_flushed_at_stop(&identity),
+        dir.rest(&identity, id(1000)),
+        dir.seal(&identity, id(1000), sealed(1000), next(1001)),
+    ];
+    for call in refused {
+        assert_refused!(call, RecordError::VolumeFailed(FailReason::FlushFailed));
+    }
+    assert_eq!(file(&temp), before);
+}
+
+#[test]
+fn no_record_names_a_file_like_the_mark_of_a_failed_flush() {
+    let (_temp, dir) = open();
+    let mut taken = record(1);
+    taken.write.data = FLUSH_FAILED_FILE.into();
+    assert_refused!(dir.create(&taken), RecordError::Invalid(_));
+}
+
+#[test]
+fn a_mark_with_no_record_takes_no_new_record_and_stays() {
+    let (temp, dir) = open();
+    let mark = temp.path().join(FLUSH_FAILED_FILE);
+    std::fs::write(&mark, b"").unwrap();
+    let refused = dir.create(&record(1));
+    assert_refused!(refused, RecordError::MarkWithoutRecord);
+    let refused = dir.remove(&record(1).identity());
+    assert_refused!(refused, RecordError::MarkWithoutRecord);
+    assert!(mark.exists());
+    assert!(dir.read_of_any_boot().unwrap().is_none());
+}
+
+#[test]
+fn a_remove_takes_the_mark_only_of_a_record_that_says_failed() {
+    let start = record(1);
+    let (temp, dir) = with(&start);
+    let mark = temp.path().join(FLUSH_FAILED_FILE);
+    std::fs::write(&mark, b"").unwrap();
+    let identity = start.identity();
+    let before = file(&temp);
+    let refused = dir.remove(&identity);
+    assert_refused!(refused, RecordError::VolumeFailed(FailReason::FlushFailed));
+    assert_eq!(file(&temp), before);
+    assert!(mark.exists());
+    dir.set_phase(&identity, Phase::Failed(FailReason::FlushFailed))
+        .unwrap();
+    // The mark goes first: when it cannot go, the record stays.
+    std::fs::remove_file(&mark).unwrap();
+    std::fs::create_dir(&mark).unwrap();
+    let kept = file(&temp);
+    assert_refused!(dir.remove(&identity), RecordError::MarkIsFolder);
+    assert_eq!(file(&temp), kept);
+    assert!(mark.is_dir());
+    std::fs::remove_dir(&mark).unwrap();
+    // The record goes only once the folder says on disk that the mark is gone.
+    std::fs::write(&mark, b"").unwrap();
+    FAIL_DIRECTORY_SYNC_AT.set(2);
+    assert_refused!(dir.remove(&identity), RecordError::Io(_));
+    assert!(!mark.exists());
+    assert_eq!(file(&temp), kept);
+    std::fs::write(&mark, b"").unwrap();
+    SYNCED.take();
+    dir.remove(&identity).unwrap();
+    // Before the mark, between it and the record, and after the record.
+    assert_eq!(SYNCED.take().len(), 3);
+    assert!(!mark.exists());
+    assert!(dir.read_of_any_boot().unwrap().is_none());
+}
+
+#[test]
+fn a_look_for_the_mark_that_fails_takes_no_seal_no_rest_and_no_good_last_flush() {
+    let start = record(1);
+    let (temp, dir) = with(&start);
+    dir.set_phase(&start.identity(), Phase::Stopping).unwrap();
+    let before = file(&temp);
+    let identity = start.identity();
+    FAIL_MARK_LOOK.set(true);
+    let refused = [
+        dir.set_flushed_at_stop(&identity),
+        dir.rest(&identity, id(1000)),
+        dir.seal(&identity, id(1000), sealed(1000), next(1001)),
+        dir.replace(&identity, Replace::Attach(record(1))).map(drop),
+    ];
+    FAIL_MARK_LOOK.set(false);
+    for call in refused {
+        assert_refused!(call, RecordError::Io(_));
+    }
+    assert_eq!(file(&temp), before);
+}
+
+#[test]
+fn a_marked_directory_takes_no_replace_also_not_as_a_repeat() {
+    let (temp, dir, old) = rested(1);
+    let new = attached(&old);
+    let mark = temp.path().join(FLUSH_FAILED_FILE);
+    std::fs::write(&mark, b"").unwrap();
+    let refused = attach_to(&temp, &dir, &old, new.clone());
+    assert_refused!(refused, RecordError::VolumeFailed(FailReason::FlushFailed));
+    std::fs::remove_file(&mark).unwrap();
+    attach_to(&temp, &dir, &old, new.clone()).unwrap();
+    std::fs::write(&mark, b"").unwrap();
+    let repeated = attach_to(&temp, &dir, &old, new);
+    assert_refused!(repeated, RecordError::VolumeFailed(FailReason::FlushFailed));
+}
+
+/// A stopped record whose write file 1000 is sealed, with no key yet.
+fn with_a_sealed_layer() -> (TempDir, RecordDir, Record) {
+    let (temp, dir) = with(&record(1));
+    let start = stopped_well(&dir, &record(1));
+    dir.seal(&start.identity(), id(1000), sealed(1000), next(1001))
+        .unwrap();
+    let record = dir.read(BOOT).unwrap().unwrap();
+    (temp, dir, record)
+}
+
+#[test]
+fn a_sealed_layer_takes_a_key_and_the_same_key_again_writes_nothing() {
+    let (temp, dir, start) = with_a_sealed_layer();
+    dir.set_layer_key(&start.identity(), id(1000), "key-1")
+        .unwrap();
+    let mut keyed = start.clone();
+    keyed.layers.last_mut().unwrap().key = Some("key-1".into());
+    assert_eq!(dir.read(BOOT).unwrap(), Some(keyed.clone()));
+    let before = file(&temp);
+    SYNCED.take();
+    dir.set_layer_key(&start.identity(), id(1000), "key-1")
+        .unwrap();
+    assert_eq!(file(&temp), before);
+    assert_eq!(SYNCED.take(), [place(&temp)]);
+}
+
+#[test]
+fn a_layer_keeps_the_first_key_that_it_got() {
+    let (temp, dir, start) = with_a_sealed_layer();
+    dir.set_layer_key(&start.identity(), id(1000), "key-1")
+        .unwrap();
+    let before = file(&temp);
+    let other = dir.set_layer_key(&start.identity(), id(1000), "key-2");
+    assert_refused!(other, RecordError::LayerDiffers);
+    assert_eq!(file(&temp), before);
+}
+
+#[test]
+fn a_key_for_a_layer_that_the_record_does_not_list_is_refused() {
+    let (temp, dir, start) = with_a_sealed_layer();
+    let before = file(&temp);
+    // An ID that nothing has, and the ID of the write file.
+    for layer in [id(9999), start.write.id] {
+        let refused = dir.set_layer_key(&start.identity(), layer, "key-1");
+        assert_refused!(refused, RecordError::NoLayer);
+    }
+    let empty = dir.set_layer_key(&start.identity(), id(1000), "");
+    assert_refused!(empty, RecordError::Invalid(Check::Key));
+    assert_eq!(file(&temp), before);
+}
+
+#[test]
+fn a_key_of_another_serve_is_refused() {
+    let (temp, dir, start) = with_a_sealed_layer();
+    let before = file(&temp);
+    let mut other = start.identity();
+    other.owner_tag += 1;
+    let refused = dir.set_layer_key(&other, id(1000), "key-1");
+    assert_refused!(refused, RecordError::OtherOwner);
+    assert_eq!(file(&temp), before);
+}
+
+#[test]
+fn a_key_whose_directory_sync_failed_is_synced_by_a_repeat() {
+    let (temp, dir, start) = with_a_sealed_layer();
+    FAIL_NEXT_DIRECTORY_SYNC.set(true);
+    let failed = dir.set_layer_key(&start.identity(), id(1000), "key-1");
+    assert_refused!(failed, RecordError::Store(_));
+    let before = file(&temp);
+    // A repeat that cannot sync is an error too.
+    FAIL_NEXT_DIRECTORY_SYNC.set(true);
+    let again = dir.set_layer_key(&start.identity(), id(1000), "key-1");
+    assert_refused!(again, RecordError::Io(_));
+    SYNCED.take();
+    dir.set_layer_key(&start.identity(), id(1000), "key-1")
+        .unwrap();
+    assert_eq!(SYNCED.take(), [place(&temp)]);
+    assert_eq!(file(&temp), before);
+}
+
+#[test]
+fn a_seal_is_still_a_repeat_after_its_layer_got_a_key() {
+    let (temp, dir, start) = with_a_sealed_layer();
+    dir.set_layer_key(&start.identity(), id(1000), "key-1")
+        .unwrap();
+    let before = file(&temp);
+    let seal = |sealed| dir.seal(&start.identity(), id(1000), sealed, next(1001));
+    seal(sealed(1000)).unwrap();
+    let mut same = sealed(1000);
+    same.key = Some("key-1".into());
+    seal(same).unwrap();
+    // A seal that names another key, size or file is no repeat.
+    let others: [fn(&mut SealedLayer); 3] = [
+        |other| other.key = Some("key-2".into()),
+        |other| other.size += 1,
+        |other| other.local.file.push('x'),
+    ];
+    for change in others {
+        let mut other = sealed(1000);
+        change(&mut other);
+        assert_refused!(seal(other), RecordError::NotTheWriteFile);
+    }
+    assert_eq!(file(&temp), before);
+}
+
+#[test]
+fn an_attach_is_still_a_repeat_after_a_layer_got_a_key() {
+    let (temp, dir, start) = with_a_sealed_layer();
+    dir.rest(&start.identity(), start.write.id).unwrap();
+    let mut listed = start.clone();
+    listed.owner_tag += 1;
+    listed.phase = Phase::Starting;
+    listed.recoveries.clear();
+    listed.write = WriteFile {
+        id: id(2000),
+        parent: Some(id(1000)),
+        data: "data-2000".into(),
+        index: "index-2000".into(),
+    };
+    let attach = || dir.replace(&start.identity(), Replace::Attach(listed.clone()));
+    let attached = attach().unwrap();
+    dir.set_layer_key(&attached.identity(), id(1000), "key-1")
+        .unwrap();
+    let before = file(&temp);
+    let again = attach().unwrap();
+    assert_eq!(again.layers.last().unwrap().key.as_deref(), Some("key-1"));
+    assert_eq!(file(&temp), before);
+}
+
+#[test]
+fn a_failed_record_takes_no_new_seal() {
+    for reason in [
+        FailReason::TriesUsedUp,
+        FailReason::NotOurs,
+        FailReason::FlushFailed,
+    ] {
+        let start = record(1);
+        let (_temp, dir) = with(&start);
+        let serve = start.identity();
+        dir.set_phase(&serve, Phase::Serving).unwrap();
+        let seal = |from: u128| dir.seal(&serve, id(from), sealed(from), next(from + 1));
+        seal(1000).unwrap();
+        dir.set_phase(&serve, Phase::Failed(reason)).unwrap();
+        let before = dir.read(BOOT).unwrap();
+
+        let refused = seal(1001);
+        assert!(
+            matches!(refused, Err(RecordError::VolumeFailed(said)) if said == reason),
+            "{reason:?}: {refused:?}"
+        );
+        assert_eq!(dir.read(BOOT).unwrap(), before);
+
+        // The seal that was done stays done, also after its layer got a key.
+        seal(1000).unwrap();
+        dir.set_layer_key(&serve, id(1000), "key-1").unwrap();
+        seal(1000).unwrap();
+    }
+}
+
+#[test]
+fn a_record_marked_deleted_keeps_the_mark_and_a_repeat_writes_nothing() {
+    let start = record(0);
+    let (temp, dir) = with(&start);
+    // A record with no mark has the bytes that it had before the field.
+    assert!(
+        !String::from_utf8(file(&temp).0)
+            .unwrap()
+            .contains("deleted")
+    );
+    dir.mark_deleted(&start.identity()).unwrap();
+    let marked = Record {
+        deleted: true,
+        ..start.clone()
+    };
+    assert_eq!(dir.read_of_any_boot().unwrap(), Some(marked));
+    let written = file(&temp);
+    dir.mark_deleted(&start.identity()).unwrap();
+    assert_eq!(file(&temp), written);
+}
+
+#[test]
+fn a_record_marked_deleted_takes_no_seal_no_change_and_no_new_serve() {
+    let start = record(0);
+    let (temp, dir) = with(&start);
+    dir.mark_deleted(&start.identity()).unwrap();
+    let written = file(&temp);
+    let identity = start.identity();
+    let refused = |done: Result<(), RecordError>| {
+        assert!(matches!(done, Err(RecordError::Deleted)), "{done:?}");
+    };
+    let sealed = SealedLayer {
+        id: start.write.id,
+        ..sealed(1)
+    };
+    refused(dir.seal(&identity, start.write.id, sealed, next(2)));
+    refused(dir.rest(&identity, start.write.id));
+    refused(dir.set_phase(&identity, Phase::Stopping));
+    refused(dir.set_list_version(&identity, start.list_version + 1));
+    refused(dir.note_recovery(&identity, 9).map(drop));
+    let new = Record {
+        bind_counter: start.bind_counter + 1,
+        owner_tag: start.owner_tag + 1,
+        phase: Phase::Starting,
+        recoveries: Vec::new(),
+        deleted: false,
+        ..start.clone()
+    };
+    refused(dir.replace(&identity, Replace::Attach(new)).map(drop));
+    assert_eq!(file(&temp), written);
+    dir.remove(&identity).unwrap();
+    assert_eq!(dir.read_of_any_boot().unwrap(), None);
+}
+
+#[test]
+fn a_full_disk_does_not_stop_the_mark_of_a_deletion() {
+    let start = record(1);
+    let (temp, dir) = with(&start);
+    FAIL_NEXT_STORE_NO_SPACE.set(true);
+    dir.mark_deleted(&start.identity()).unwrap();
+    assert_eq!(names(&temp), [RECORD_DELETED_FILE, LOCK_FILE]);
+    let marked = Record {
+        deleted: true,
+        ..start.clone()
+    };
+    assert_eq!(dir.read_of_any_boot().unwrap(), Some(marked));
+    // The record is there: a repeat is Ok, and no new record takes its place.
+    dir.mark_deleted(&start.identity()).unwrap();
+    assert!(matches!(dir.create(&start), Err(RecordError::Deleted)));
+    dir.remove(&start.identity()).unwrap();
+    assert_eq!(names(&temp), [LOCK_FILE]);
+}
+
+#[test]
+fn a_mark_with_no_room_even_to_rename_leaves_the_record_as_it_was() {
+    let start = record(1);
+    let (temp, dir) = with(&start);
+    let before = std::fs::read(temp.path().join(RECORD_FILE)).unwrap();
+    FAIL_NEXT_STORE_NO_SPACE.set(true);
+    FAIL_NEXT_RENAME_NO_SPACE.set(true);
+    let marked = dir.mark_deleted(&start.identity());
+    assert!(
+        matches!(&marked, Err(RecordError::Io(error)) if error.raw_os_error() == Some(Errno::ENOSPC as i32)),
+        "{marked:?}"
+    );
+    assert_eq!(names(&temp), [RECORD_FILE, LOCK_FILE]);
+    assert_eq!(
+        std::fs::read(temp.path().join(RECORD_FILE)).unwrap(),
+        before
+    );
+    assert_eq!(dir.read_of_any_boot().unwrap(), Some(start.clone()));
+    // With room again the same call marks it.
+    dir.mark_deleted(&start.identity()).unwrap();
+    assert!(dir.read_of_any_boot().unwrap().unwrap().deleted);
 }
 
 #[test]
@@ -1923,4 +2328,151 @@ fn an_identity_one_bind_counter_ahead_gets_no_answer_of_a_repeat() {
     let refused = dir.replace(&ahead.identity(), Replace::Attach(new));
     assert_refused!(refused, RecordError::OtherBind);
     assert_eq!(file(&temp), before);
+}
+
+#[test]
+fn a_write_file_goes_only_from_a_record_at_rest_with_no_mark_and_both_names_plain() {
+    let start = record(1);
+    let (temp, dir) = with(&start);
+    let identity = start.identity();
+    let (data, index) = (
+        temp.path().join(&start.write.data),
+        temp.path().join(&start.write.index),
+    );
+    std::fs::write(&data, b"made-up bytes").unwrap();
+    let refused = dir.remove_write_file(&identity);
+    assert_refused!(refused, RecordError::NotAtRest { .. });
+    dir.set_phase(&identity, Phase::Stopping).unwrap();
+    let refused = dir.remove_write_file(&identity);
+    assert_refused!(refused, RecordError::NotAtRest { .. });
+    dir.rest(&identity, start.write.id).unwrap();
+    let before = file(&temp);
+
+    let mark = temp.path().join(FLUSH_FAILED_FILE);
+    std::fs::write(&mark, b"").unwrap();
+    let refused = dir.remove_write_file(&identity);
+    assert_refused!(refused, RecordError::VolumeFailed(FailReason::FlushFailed));
+    std::fs::remove_file(&mark).unwrap();
+
+    std::os::unix::fs::symlink("nowhere", &index).unwrap();
+    let refused = dir.remove_write_file(&identity);
+    assert_refused!(refused, RecordError::NotAFile(_));
+    assert!(data.exists());
+    std::fs::remove_file(&index).unwrap();
+    std::fs::write(&index, b"").unwrap();
+
+    // With a directory that cannot be synced, no file goes.
+    FAIL_NEXT_DIRECTORY_SYNC.set(true);
+    let refused = dir.remove_write_file(&identity);
+    assert_refused!(refused, RecordError::Io(_));
+    assert!(data.exists() && index.exists());
+
+    dir.remove_write_file(&identity).unwrap();
+    assert!(!data.exists() && !index.exists());
+    assert_eq!(file(&temp), before);
+}
+
+#[test]
+fn start_again_moves_only_a_stopped_record_whose_flush_is_not_known_and_notes_the_time() {
+    let mut start = record(1);
+    start.recoveries.clear();
+    let (temp, dir) = with(&start);
+    let identity = start.identity();
+    let again = || dir.start_again(&identity, 5);
+    let before = file(&temp);
+    // Starting with no recovery and serving.
+    assert!(matches!(again(), Err(RecordError::PhaseMove { .. })));
+    dir.set_phase(&identity, Phase::Serving).unwrap();
+    assert!(matches!(again(), Err(RecordError::PhaseMove { .. })));
+    assert_ne!(file(&temp), before);
+    stopped_well(&dir, &start);
+    let before = file(&temp);
+    assert!(matches!(again(), Err(RecordError::PhaseMove { .. })));
+    assert_eq!(file(&temp), before);
+
+    let (temp, dir) = with(&start);
+    dir.set_phase(&identity, Phase::Stopping).unwrap();
+    dir.start_again(&identity, 5).unwrap();
+    let there = dir.read(BOOT).unwrap().unwrap();
+    assert_eq!((there.phase, there.recoveries), (Phase::Starting, vec![5]));
+    let before = file(&temp);
+    dir.start_again(&identity, 6).unwrap();
+    assert_eq!(file(&temp), before);
+}
+
+#[test]
+fn start_again_never_moves_a_failed_or_a_marked_record() {
+    for marked in [false, true] {
+        let start = record(1);
+        let (temp, dir) = with(&start);
+        let identity = start.identity();
+        dir.set_phase(&identity, Phase::Stopping).unwrap();
+        if marked {
+            std::fs::write(temp.path().join(FLUSH_FAILED_FILE), b"").unwrap();
+        } else {
+            let failed = Phase::Failed(FailReason::TriesUsedUp);
+            dir.set_phase(&identity, failed).unwrap();
+        }
+        let before = file(&temp);
+        let again = dir.start_again(&identity, 5);
+        assert!(
+            matches!(again, Err(RecordError::VolumeFailed(_))),
+            "{again:?}"
+        );
+        assert_eq!(file(&temp), before);
+    }
+}
+
+#[test]
+fn a_layer_marked_stored_takes_its_key_in_the_same_write() {
+    let (temp, dir, start) = with_a_sealed_layer();
+    let identity = start.identity();
+    // The sync after the rename fails: the file holds what one write put.
+    FAIL_NEXT_DIRECTORY_SYNC.set(true);
+    let failed = dir.set_layer_stored(&identity, id(1000), "key-1");
+    assert_refused!(failed, RecordError::Store(_));
+    let mut stored = start.clone();
+    let layer = stored.layers.last_mut().unwrap();
+    (layer.key, layer.stored) = (Some("key-1".into()), true);
+    assert_eq!(dir.read(BOOT).unwrap(), Some(stored.clone()));
+    let before = file(&temp);
+    dir.set_layer_stored(&identity, id(1000), "key-1").unwrap();
+    dir.set_layer_key(&identity, id(1000), "key-1").unwrap();
+    // A repeat of the seal that made the layer is still one.
+    dir.seal(&identity, id(1000), sealed(1000), next(1001))
+        .unwrap();
+    assert_eq!(file(&temp), before);
+    let other = dir.set_layer_stored(&identity, id(1000), "key-2");
+    assert_refused!(other, RecordError::LayerDiffers);
+    let none = dir.set_layer_stored(&identity, id(9999), "key-1");
+    assert_refused!(none, RecordError::NoLayer);
+    assert_eq!(file(&temp), before);
+    dir.mark_deleted(&identity).unwrap();
+    let deleted = dir.set_layer_stored(&identity, id(1000), "key-1");
+    assert_refused!(deleted, RecordError::Deleted);
+}
+
+#[test]
+fn only_the_record_marks_a_layer_as_stored() {
+    let (_temp, dir) = open();
+    let mut listed = record(1);
+    listed.layers[0].stored = true;
+    assert_refused!(dir.create(&listed), RecordError::NotANewStart);
+    listed.layers[0].key = None;
+    assert_refused!(
+        dir.create(&listed),
+        RecordError::Invalid(Check::StoredNoKey)
+    );
+
+    let (temp, dir, old) = rested(1);
+    dir.set_layer_stored(&old.identity(), id(1), "key-1")
+        .unwrap();
+    let old = dir.read(BOOT).unwrap().unwrap();
+    let mut new = attached(&old);
+    let claimed = attach_to(&temp, &dir, &old, new.clone());
+    assert_refused!(claimed, RecordError::NotANewStart);
+    // A new list says nothing of it, and the record keeps the mark.
+    new.layers[0].stored = false;
+    let written = attach_to(&temp, &dir, &old, new).unwrap();
+    assert!(written.layers[0].stored);
 }

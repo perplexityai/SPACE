@@ -6,17 +6,18 @@ use std::sync::atomic::Ordering::SeqCst;
 use std::time::Duration;
 
 use pplx_space_disk_record::{
-    FailReason, Layer, LocalFile, NewWrite, Phase, Record, RecordDir, RecordError, SealedLayer,
-    WriteFile,
+    FLUSH_FAILED_FILE, FailReason, Layer, LocalFile, NewWrite, Phase, Record, RecordDir,
+    RecordError, SealedLayer, WriteFile,
 };
 use tokio::sync::Notify;
 use uuid::Uuid;
 
 use super::Rested;
 use crate::ForgetMode::{VolumeDeleted, VolumeKept};
-use crate::control::RestAnswer;
-use crate::stand_in::{BOOT, How, Rig, Step, device, lock};
-use crate::supervisor::Step as Cut;
+use crate::control::{MgrPhase, RestAnswer};
+use crate::stand_in::{BOOT, How, Rig, Step, device, lock, says};
+use crate::supervisor::{Step as Cut, UNLOOKABLE};
+use crate::sweep::KeptReason;
 use crate::{Error, StopMode, Supervisor, Synced, VolumeSpec, Why};
 
 const SECOND: Duration = Duration::from_secs(1);
@@ -49,6 +50,19 @@ fn seal(rig: &Rig, volume: Uuid, next: u128) {
 
 /// A [`seal`] whose layer gets this key and this digest.
 fn seal_as(rig: &Rig, volume: Uuid, next: u128, key: Option<&str>, digest: Option<String>) {
+    let write = seal_record(rig, volume, next, key, digest);
+    rig.host.stand_in(volume).sealed(write);
+}
+
+/// The change of the record that [`seal_as`] makes, with no program to tell.
+/// It answers the ID of the new write file.
+fn seal_record(
+    rig: &Rig,
+    volume: Uuid,
+    next: u128,
+    key: Option<&str>,
+    digest: Option<String>,
+) -> Uuid {
     let record = rig.record(volume).unwrap();
     let dir = RecordDir::open(&rig.config.directory_of(volume)).unwrap();
     let sealed = SealedLayer {
@@ -69,17 +83,39 @@ fn seal_as(rig: &Rig, volume: Uuid, next: u128, key: Option<&str>, digest: Optio
     };
     dir.seal(&record.identity(), record.write.id, sealed, new)
         .unwrap();
-    rig.host.stand_in(volume).sealed(file.id);
+    file.id
+}
+
+/// Marks every layer of the volume's record as stored, under the key that
+/// it has or a made-up one.
+fn mark_all_stored(rig: &Rig, volume: Uuid) {
+    let dir = RecordDir::open(&rig.config.directory_of(volume)).unwrap();
+    let record = rig.record(volume).unwrap();
+    for layer in &record.layers {
+        let key = layer
+            .key
+            .clone()
+            .unwrap_or_else(|| format!("key-{}", layer.id));
+        dir.set_layer_stored(&record.identity(), layer.id, &key)
+            .unwrap();
+    }
 }
 
 /// The next attach of `spec`: the record's layers as a list gives them, with
 /// no local file, and a new write file.
 fn next(rig: &Rig, spec: &VolumeSpec, write: u128) -> VolumeSpec {
+    mark_all_stored(rig, spec.id);
+    next_unmarked(rig, spec, write)
+}
+
+/// A [`next`] that leaves the record's layers as they are.
+fn next_unmarked(rig: &Rig, spec: &VolumeSpec, write: u128) -> VolumeSpec {
     let record = rig.record(spec.id).unwrap();
     let layers: Vec<Layer> = record
         .layers
         .iter()
         .map(|layer| Layer {
+            stored: false,
             local: None,
             ..layer.clone()
         })
@@ -135,8 +171,7 @@ async fn a_volume_that_was_suspended_is_served_again_in_the_same_boot() {
 #[tokio::test]
 async fn the_mark_is_written_only_after_a_sync_that_ended_well_and_an_answer_that_the_program_rests()
  {
-    let mut rig = Rig::new();
-    rig.config.control_limit = Duration::from_millis(100);
+    let rig = Rig::new();
     let (supervisor, _) = rig.start().await;
     let spec = rig.spec(1);
     supervisor.serve(spec.clone()).await.unwrap();
@@ -147,9 +182,11 @@ async fn the_mark_is_written_only_after_a_sync_that_ended_well_and_an_answer_tha
         Step::Rests(RestAnswer::Resting {
             write: Uuid::from_u128(9),
         }),
+        says(MgrPhase::Serving, 7, 100),
         Step::Rests(RestAnswer::Resting {
             write: spec.write.id,
         }),
+        says(MgrPhase::Serving, 7, 100),
     ];
     *lock(&rig.control.script) = Some(VecDeque::from(answers));
     let before = rig.record(spec.id);
@@ -173,9 +210,48 @@ async fn the_mark_is_written_only_after_a_sync_that_ended_well_and_an_answer_tha
     let rested = supervisor.rest(spec.id, SECOND).await.unwrap();
     assert_eq!(rested, Rested::AtRest);
     // The device is synced before the program is asked.
-    assert_eq!(rig.calls(), ["state", "sync", "rest"]);
+    assert_eq!(rig.calls(), ["state", "sync", "rest", "health"]);
     assert!(rig.record(spec.id).unwrap().at_rest);
     assert_eq!(supervisor.endpoint(spec.id), None);
+}
+
+#[tokio::test]
+async fn a_rest_writes_no_mark_without_the_word_that_no_flush_failed() {
+    let rig = Rig::new();
+    let (supervisor, _) = rig.start().await;
+    let spec = rig.spec(1);
+    supervisor.serve(spec.clone()).await.unwrap();
+    let word = |device_id, flush_failed| {
+        let Step::Says(mut health) = says(MgrPhase::Serving, device_id, 100) else {
+            unreachable!()
+        };
+        health.flush_failed = flush_failed;
+        Step::Says(health)
+    };
+    let write = spec.write.id;
+    let resting = || Step::Rests(RestAnswer::Resting { write });
+    let answers = [
+        resting(),
+        word(7, None),
+        resting(),
+        word(8, Some(false)),
+        resting(),
+        Step::Hangs,
+        resting(),
+        word(7, Some(true)),
+    ];
+    *lock(&rig.control.script) = Some(VecDeque::from(answers));
+    let before = rig.record(spec.id);
+    for expected in [Rested::NotKnown, Rested::NotKnown, Rested::NotInTime] {
+        let rested = supervisor.rest(spec.id, SECOND).await.unwrap();
+        assert_eq!(rested, expected);
+        assert_eq!(rig.record(spec.id), before);
+    }
+    let failed = supervisor.rest(spec.id, SECOND).await.unwrap();
+    assert_eq!(failed, Rested::Failed(FailReason::FlushFailed));
+    let record = rig.record(spec.id).unwrap();
+    assert_eq!(record.phase, Phase::Failed(FailReason::FlushFailed));
+    assert!(!record.at_rest);
 }
 
 #[tokio::test]
@@ -207,6 +283,7 @@ async fn a_late_sync_error_of_the_old_attachment_does_not_fail_the_new_one() {
     let (supervisor, _) = rig.start().await;
     let spec = rig.spec(1);
     supervisor.serve(spec.clone()).await.unwrap();
+    seal(&rig, spec.id, 2001);
     rig.sync.syncs.held.store(true, SeqCst);
     let (one, volume) = (supervisor.clone(), spec.id);
     let old = tokio::spawn(async move { one.sync_device(volume, Duration::MAX).await });
@@ -250,6 +327,7 @@ async fn the_record_is_replaced_only_after_the_program_and_the_device_are_gone()
     let (supervisor, _) = rig.start().await;
     let spec = rig.spec(1);
     supervisor.serve(spec.clone()).await.unwrap();
+    seal(&rig, spec.id, 2001);
     supervisor.rest(spec.id, SECOND).await.unwrap();
     let again = next(&rig, &spec, 3001);
     let before = rig.record(spec.id);
@@ -257,6 +335,8 @@ async fn the_record_is_replaced_only_after_the_program_and_the_device_are_gone()
     assert!(matches!(early, Err(Error::StillRunning { .. })));
     assert_eq!(rig.record(spec.id), before);
     supervisor.stop(spec.id, StopMode::Clean).await.unwrap();
+    // The stop marked the flush good.
+    let before = rig.record(spec.id);
     // The end of the device fails, and then the device is another's.
     for (fails, tag) in [(true, None), (false, Some(999))] {
         rig.devices.fail_end.store(fails, SeqCst);
@@ -339,9 +419,16 @@ async fn a_start_that_failed_before_its_endpoint_was_answered_can_be_tried_again
         assert_eq!(rig.record(spec.id).unwrap().at_rest, marked);
         *lock(&rig.host.how) = How::Good;
         rig.devices.fail_end.store(false, SeqCst);
-        let again = supervisor.serve(next(&rig, &spec, 3001)).await;
+        // With no layer the next attach takes the same write file.
+        let next = VolumeSpec {
+            bind_counter: 2,
+            ..spec.clone()
+        };
+        let again = supervisor.serve(next).await;
         if marked {
             assert_eq!(again.unwrap(), device(7));
+            let data = rig.config.directory_of(spec.id).join(&spec.write.data);
+            assert_eq!(std::fs::read(data).unwrap(), b"made-up bytes");
         } else {
             assert_eq!(why(again), Some(Why::NotAtRest));
         }
@@ -381,7 +468,10 @@ async fn a_volume_that_may_have_been_written_gets_no_mark() {
             owner_tag: 55,
             phase: Phase::Starting,
             at_rest: false,
+            flushed_at_stop: false,
+            file_system_made: true,
             recoveries,
+            deleted: false,
         };
         let dir = RecordDir::open(&rig.config.directory_of(spec.id)).unwrap();
         dir.create(&record).unwrap();
@@ -603,7 +693,7 @@ async fn forget_of_a_volume_that_lives_on_is_refused_while_a_layer_has_no_key() 
         let volume = stopped_with_a_layer(&rig, &supervisor, key).await;
         let before = rig.record(volume);
         rig.calls();
-        let forgotten = supervisor.forget(volume, VolumeKept).await;
+        let forgotten = supervisor.forget(volume, rig.kept(volume)).await;
         if is_refused {
             assert!(
                 matches!(
@@ -625,6 +715,65 @@ async fn forget_of_a_volume_that_lives_on_is_refused_while_a_layer_has_no_key() 
 }
 
 #[tokio::test]
+async fn forget_kept_asks_again_after_the_wait_for_the_device() {
+    let rig = Rig::new();
+    let (supervisor, _) = rig.start().await;
+    let spec = suspended(&rig, &supervisor, 1).await;
+    supervisor
+        .set_layer_key(
+            spec.id,
+            &spec.holder,
+            spec.bind_counter,
+            spec.write.id,
+            "key-1",
+        )
+        .await
+        .unwrap();
+    let told = Arc::new(Notify::new());
+    *lock(&supervisor.inner.stop_at) = Some((Cut::ForgetDeviceEnded, Arc::clone(&told)));
+    let (one, id) = (supervisor.clone(), spec.id);
+    let mode = rig.kept(spec.id);
+    let forget = tokio::spawn(async move { one.forget(id, mode).await });
+    told.notified().await;
+    // The record was at rest when the forget looked first. No verb takes
+    // that back while it waits, so the test writes it.
+    let mut record = rig.record(spec.id).unwrap();
+    record.at_rest = false;
+    record.flushed_at_stop = true;
+    let directory = rig.config.directory_of(spec.id);
+    std::fs::remove_file(directory.join(pplx_space_disk_record::RECORD_FILE)).unwrap();
+    RecordDir::open(&directory)
+        .unwrap()
+        .create(&record)
+        .unwrap();
+    std::fs::write(directory.join(&record.write.data), b"made-up bytes").unwrap();
+    supervisor.inner.go.notify_one();
+    let forgotten = forget.await.unwrap();
+    assert_eq!(why(forgotten), Some(Why::WriteFileNotSealed));
+    assert_eq!(rig.record(spec.id), Some(record.clone()));
+    assert!(exists(&rig, spec.id, &record.write.data));
+}
+
+#[tokio::test]
+async fn forget_kept_refuses_a_record_that_is_not_at_rest_at_first_look() {
+    let rig = Rig::new();
+    let (supervisor, _) = rig.start().await;
+    let spec = rig.spec(1);
+    supervisor.serve(spec.clone()).await.unwrap();
+    assert!(rig.host.stand_in(spec.id).guest_write());
+    supervisor.stop(spec.id, StopMode::Clean).await.unwrap();
+    let before = rig.record(spec.id);
+    assert!(before.as_ref().unwrap().flush_known());
+    rig.calls();
+    let forgotten = supervisor.forget(spec.id, VolumeKept).await;
+    assert_eq!(why(forgotten), Some(Why::WriteFileNotSealed));
+    assert_eq!(rig.record(spec.id), before);
+    assert!(rig.calls().is_empty());
+    assert!(exists(&rig, spec.id, &spec.write.data));
+    supervisor.forget(spec.id, VolumeDeleted).await.unwrap();
+}
+
+#[tokio::test]
 async fn forget_of_a_deleted_volume_removes_the_record_that_names_a_layer_with_no_key() {
     let rig = Rig::new();
     let (supervisor, _) = rig.start().await;
@@ -632,6 +781,260 @@ async fn forget_of_a_deleted_volume_removes_the_record_that_names_a_layer_with_n
     let forgotten = supervisor.forget(volume, VolumeDeleted).await;
     forgotten.unwrap();
     assert_eq!(rig.record(volume), None);
+}
+
+#[tokio::test]
+async fn a_replace_of_a_volume_that_is_marked_removes_nothing() {
+    for (step, unlookable) in [
+        (Cut::ReplaceChecked, false),
+        (Cut::ReplaceRecorded, false),
+        (Cut::ReplaceRecorded, true),
+    ] {
+        let rig = Rig::new();
+        let (supervisor, _) = rig.start().await;
+        let spec = suspended(&rig, &supervisor, 1).await;
+        let directory = rig.config.directory_of(spec.id);
+        let asked = next(&rig, &spec, 3001);
+        let before = rig.record(spec.id).unwrap();
+        let old = directory.join(&before.write.data);
+        std::fs::write(&old, b"made-up bytes").unwrap();
+        let told = Arc::new(Notify::new());
+        *lock(&supervisor.inner.stop_at) = Some((step, Arc::clone(&told)));
+        let one = supervisor.clone();
+        let serve = tokio::spawn(async move { one.serve(asked).await });
+        told.notified().await;
+        if unlookable {
+            lock(&UNLOOKABLE).push(directory.clone());
+        } else {
+            std::fs::write(directory.join(FLUSH_FAILED_FILE), b"").unwrap();
+        }
+        supervisor.inner.go.notify_one();
+        assert!(serve.await.unwrap().is_err(), "{unlookable}");
+        assert!(old.exists(), "{unlookable}");
+        if matches!(step, Cut::ReplaceChecked) {
+            assert_eq!(rig.record(spec.id).unwrap(), before);
+        }
+    }
+}
+
+async fn key(
+    supervisor: &Supervisor,
+    spec: &VolumeSpec,
+    layer: Uuid,
+    key: &str,
+) -> Result<(), Error> {
+    let (holder, bind) = (&spec.holder, spec.bind_counter);
+    let set = supervisor.set_layer_key(spec.id, holder, bind, layer, key);
+    tokio::time::timeout(SECOND * 5, set).await.unwrap()
+}
+
+fn first_key(rig: &Rig, volume: Uuid) -> Option<String> {
+    let record = rig.record(volume);
+    record.and_then(|record| record.layers[0].key.clone())
+}
+
+/// A served volume with one sealed layer that has no key.
+async fn served_with_a_layer(rig: &Rig, supervisor: &Supervisor) -> (VolumeSpec, Uuid) {
+    let spec = rig.spec(1);
+    supervisor.serve(spec.clone()).await.unwrap();
+    seal(rig, spec.id, 2001);
+    let layer = spec.write.id;
+    (spec, layer)
+}
+
+#[tokio::test]
+async fn a_key_of_another_holder_bind_or_layer_is_refused() {
+    let rig = Rig::new();
+    let (supervisor, _) = rig.start().await;
+    let (spec, layer) = served_with_a_layer(&rig, &supervisor).await;
+    let before = rig.record(spec.id);
+    let mut other = spec.clone();
+    other.holder.push('x');
+    let refused = key(&supervisor, &other, layer, "key-1").await;
+    assert_eq!(why(refused), Some(Why::OtherHolder));
+    let mut other = spec.clone();
+    other.bind_counter += 1;
+    let refused = key(&supervisor, &other, layer, "key-1").await;
+    assert_eq!(why(refused), Some(Why::OtherBind));
+    let unknown = key(&supervisor, &spec, Uuid::from_u128(9999), "key-1").await;
+    assert!(
+        matches!(
+            unknown,
+            Err(Error::Record {
+                source: RecordError::NoLayer,
+                ..
+            })
+        ),
+        "{unknown:?}"
+    );
+    assert_eq!(rig.record(spec.id), before);
+}
+
+#[tokio::test]
+async fn a_key_for_a_record_of_another_boot_is_refused() {
+    let mut rig = Rig::new();
+    let (supervisor, _) = rig.start().await;
+    let (spec, layer) = served_with_a_layer(&rig, &supervisor).await;
+    drop(supervisor);
+    rig.config.boot_id = "another-boot".to_owned();
+    let (supervisor, _) = rig.start().await;
+    let refused = key(&supervisor, &spec, layer, "key-1").await;
+    assert!(
+        matches!(refused, Err(Error::OtherBoot { .. })),
+        "{refused:?}"
+    );
+    assert_eq!(first_key(&rig, spec.id), None);
+}
+
+#[tokio::test]
+async fn of_two_keys_for_one_layer_at_once_one_is_taken() {
+    let rig = Rig::new();
+    let (supervisor, _) = rig.start().await;
+    let (spec, layer) = served_with_a_layer(&rig, &supervisor).await;
+    let (one, two) = tokio::join!(
+        key(&supervisor, &spec, layer, "key-1"),
+        key(&supervisor, &spec, layer, "key-2"),
+    );
+    let (winner, lost) = match (one, two) {
+        (Ok(()), Err(lost)) => ("key-1", lost),
+        (Err(lost), Ok(())) => ("key-2", lost),
+        both => panic!("{both:?}"),
+    };
+    assert!(
+        matches!(
+            lost,
+            Error::Record {
+                source: RecordError::LayerDiffers,
+                ..
+            }
+        ),
+        "{lost:?}"
+    );
+    assert_eq!(first_key(&rig, spec.id).as_deref(), Some(winner));
+}
+
+#[tokio::test]
+async fn a_key_that_comes_while_a_forget_waits_for_the_device_is_seen_by_it() {
+    let rig = Rig::new();
+    let (supervisor, _) = rig.start().await;
+    let spec = rig.spec(1);
+    supervisor.serve(spec.clone()).await.unwrap();
+    seal_as(&rig, spec.id, 2001, Some("key-1"), None);
+    supervisor.rest(spec.id, SECOND).await.unwrap();
+    supervisor.stop(spec.id, StopMode::Clean).await.unwrap();
+    let told = Arc::new(Notify::new());
+    *lock(&supervisor.inner.stop_at) = Some((Cut::ForgetDeviceEnded, Arc::clone(&told)));
+    let (one, id) = (supervisor.clone(), spec.id);
+    let mode = rig.kept(spec.id);
+    let forget = tokio::spawn(async move { one.forget(id, mode).await });
+    told.notified().await;
+    key(&supervisor, &spec, spec.write.id, "key-1")
+        .await
+        .unwrap();
+    // The write file that follows the seal is on disk.
+    let write = rig.record(spec.id).unwrap().write;
+    let data = rig.config.directory_of(spec.id).join(write.data);
+    std::fs::write(data, b"made-up guest bytes").unwrap();
+    supervisor.inner.go.notify_one();
+    let forgotten = forget.await.unwrap();
+    let why = why(forgotten);
+    assert_eq!(why, Some(Why::FilesStand));
+    assert!(rig.record(spec.id).is_some());
+}
+
+#[tokio::test]
+async fn a_key_whose_write_was_not_synced_is_asked_again() {
+    let rig = Rig::new();
+    let (supervisor, _) = rig.start().await;
+    let (spec, layer) = served_with_a_layer(&rig, &supervisor).await;
+    supervisor.inner.fail_next_change.store(true, SeqCst);
+    let failed = key(&supervisor, &spec, layer, "key-1").await;
+    assert!(matches!(failed, Err(Error::Record { .. })), "{failed:?}");
+    key(&supervisor, &spec, layer, "key-1").await.unwrap();
+    assert_eq!(first_key(&rig, spec.id).as_deref(), Some("key-1"));
+}
+
+#[tokio::test]
+async fn a_program_that_ends_after_a_key_leaves_the_write_file_to_the_next_attach() {
+    let rig = Rig::new();
+    let (supervisor, _) = rig.start().await;
+    let (spec, layer) = served_with_a_layer(&rig, &supervisor).await;
+    let written = rig.record(spec.id).unwrap().write;
+    let data = rig.config.directory_of(spec.id).join(&written.data);
+    std::fs::write(&data, b"made-up guest bytes").unwrap();
+    key(&supervisor, &spec, layer, "key-1").await.unwrap();
+    rig.host.die(spec.id);
+    supervisor.stop(spec.id, StopMode::Clean).await.unwrap();
+    let other = next(&rig, &spec, 3001);
+    let served = supervisor.serve(other).await;
+    assert_eq!(why(served), Some(Why::NotAtRest));
+    assert_eq!(rig.record(spec.id).unwrap().write, written);
+    assert_eq!(std::fs::read(&data).unwrap(), b"made-up guest bytes");
+    assert_eq!(first_key(&rig, spec.id).as_deref(), Some("key-1"));
+}
+
+#[tokio::test]
+async fn a_serve_that_lists_the_layer_with_no_key_is_still_the_same_serve() {
+    let rig = Rig::new();
+    let (supervisor, _) = rig.start().await;
+    let (spec, layer) = served_with_a_layer(&rig, &supervisor).await;
+    let record = rig.record(spec.id).unwrap();
+    let listed = VolumeSpec {
+        layers: record.layers.clone(),
+        write: record.write.clone(),
+        ..spec.clone()
+    };
+    key(&supervisor, &spec, layer, "key-1").await.unwrap();
+    supervisor.serve(listed).await.unwrap();
+    assert_eq!(first_key(&rig, spec.id).as_deref(), Some("key-1"));
+}
+
+#[tokio::test]
+async fn a_key_does_not_put_a_stopped_volume_at_rest() {
+    let rig = Rig::new();
+    let (supervisor, _) = rig.start().await;
+    let (spec, layer) = served_with_a_layer(&rig, &supervisor).await;
+    supervisor.stop(spec.id, StopMode::Clean).await.unwrap();
+    let before = rig.record(spec.id).unwrap();
+    key(&supervisor, &spec, layer, "key-1").await.unwrap();
+    let mut keyed = before;
+    keyed.layers[0].key = Some("key-1".into());
+    assert_eq!(rig.record(spec.id), Some(keyed.clone()));
+    let rested = supervisor.rest(spec.id, SECOND).await;
+    // No program answers, so there is no rest.
+    assert!(matches!(rested, Ok(Rested::NotInTime)), "{rested:?}");
+    let other = next(&rig, &spec, 3001);
+    let served = supervisor.serve(other).await;
+    assert_eq!(why(served), Some(Why::NotAtRest));
+    // The mark that the setup of the next attach wrote.
+    keyed.layers[0].stored = true;
+    assert_eq!(rig.record(spec.id), Some(keyed));
+}
+
+#[tokio::test]
+async fn a_volume_whose_deletion_could_not_be_marked_is_not_served_again() {
+    let rig = Rig::new();
+    let (supervisor, _) = rig.start().await;
+    let spec = suspended(&rig, &supervisor, 1).await;
+    supervisor.stop(spec.id, StopMode::Clean).await.unwrap();
+    let again = next(&rig, &spec, 3001);
+    let before = rig.record(spec.id);
+    let full = std::io::ErrorKind::StorageFull;
+    let fail = Arc::new(move || Err(std::io::Error::from(full)));
+    *lock(&supervisor.inner.at_change) = Some(fail);
+    let forgotten = supervisor.forget(spec.id, VolumeDeleted).await;
+    assert!(forgotten.is_err(), "{forgotten:?}");
+    *lock(&supervisor.inner.at_change) = None;
+    assert_eq!(rig.record(spec.id), before);
+    rig.calls();
+    let served = supervisor.serve(again).await;
+    assert_eq!(why(served), Some(Why::Deleted));
+    assert!(rig.calls().is_empty());
+    assert_eq!(rig.record(spec.id), before);
+    // The next forget goes on.
+    let forgotten = supervisor.forget(spec.id, VolumeDeleted).await;
+    forgotten.unwrap();
+    assert!(!rig.config.directory_of(spec.id).exists());
 }
 
 // A rest whose sync ended well marks no later attach. Every attach in one boot
@@ -643,6 +1046,7 @@ async fn a_rest_whose_sync_was_of_an_older_attach_asks_the_new_program_nothing()
     let (supervisor, _) = rig.start().await;
     let spec = rig.spec(1);
     supervisor.serve(spec.clone()).await.unwrap();
+    seal(&rig, spec.id, 2001);
     let old = rig.record(spec.id).unwrap();
     assert_eq!((old.device_id, old.owner_tag), (7, 100));
     rig.sync.syncs.held.store(true, SeqCst);
@@ -721,6 +1125,7 @@ async fn an_attach_that_names_a_file_of_the_old_record_again_removes_nothing() {
                         file: used,
                         digest: None,
                     }),
+                    stored: false,
                 });
                 again.write.parent = Some(Uuid::from_u128(5000));
             }
@@ -736,5 +1141,800 @@ async fn an_attach_that_names_a_file_of_the_old_record_again_removes_nothing() {
             !calls.iter().any(|call| call.starts_with("start")),
             "case {case}: {calls:?}"
         );
+    }
+}
+
+/// What a call to remove the write file of `spec` answers.
+async fn remove_write(supervisor: &Supervisor, spec: &VolumeSpec) -> Result<(), Error> {
+    let (holder, bind) = (&spec.holder, spec.bind_counter);
+    supervisor.remove_write_file(spec.id, holder, bind).await
+}
+
+/// The names in the volume's directory, in order.
+fn listed(rig: &Rig, volume: Uuid) -> Vec<String> {
+    let entries = std::fs::read_dir(rig.config.directory_of(volume)).unwrap();
+    let mut names: Vec<String> = entries
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+/// A [`suspended`] volume whose layer has a key, with both write files there.
+async fn kept_at_rest(rig: &Rig, supervisor: &Supervisor) -> (VolumeSpec, WriteFile) {
+    let spec = suspended(rig, supervisor, 1).await;
+    let record = rig.record(spec.id).unwrap();
+    let layer = record.layers[0].id;
+    let (holder, bind) = (&spec.holder, spec.bind_counter);
+    supervisor
+        .set_layer_key(spec.id, holder, bind, layer, "made-up-key")
+        .await
+        .unwrap();
+    mark_all_stored(rig, spec.id);
+    let write = record.write;
+    std::fs::write(rig.config.directory_of(spec.id).join(&write.index), b"").unwrap();
+    (spec, write)
+}
+
+#[tokio::test]
+async fn the_write_file_of_a_kept_volume_is_removed_and_the_record_and_layers_stay() {
+    let rig = Rig::new();
+    let (supervisor, _) = rig.start().await;
+    let (spec, write) = kept_at_rest(&rig, &supervisor).await;
+    let record = rig.record(spec.id);
+    let mut left = listed(&rig, spec.id);
+    left.retain(|name| *name != write.data && *name != write.index);
+    for _ in 0..2 {
+        remove_write(&supervisor, &spec).await.unwrap();
+        assert_eq!(listed(&rig, spec.id), left);
+        assert_eq!(rig.record(spec.id), record);
+    }
+    // A new attach serves the volume as before.
+    supervisor.serve(next(&rig, &spec, 3001)).await.unwrap();
+}
+
+#[tokio::test]
+async fn the_write_file_of_a_volume_with_no_layer_stays() {
+    let rig = Rig::new();
+    let (supervisor, _) = rig.start().await;
+    let spec = rig.spec(1);
+    let index = rig.config.directory_of(spec.id).join(&spec.write.index);
+    std::fs::write(index, b"").unwrap();
+    *lock(&rig.host.how) = How::FailStart;
+    let failed = supervisor.serve(spec.clone()).await;
+    assert!(
+        matches!(failed, Err(Error::StartFailed { at_rest: true, .. })),
+        "{failed:?}"
+    );
+    assert!(rig.record(spec.id).unwrap().layers.is_empty());
+    let refused = remove_write(&supervisor, &spec).await;
+    assert_eq!(why(refused), Some(Why::NoLayer));
+    assert!(exists(&rig, spec.id, &spec.write.data));
+    assert!(exists(&rig, spec.id, &spec.write.index));
+}
+
+#[tokio::test]
+async fn the_write_file_with_a_write_after_the_last_seal_stays() {
+    let rig = Rig::new();
+    let (supervisor, _) = rig.start().await;
+    let spec = rig.spec(1);
+    supervisor.serve(spec.clone()).await.unwrap();
+    seal_as(&rig, spec.id, 2001, Some("made-up-key"), None);
+    assert!(rig.host.stand_in(spec.id).guest_write());
+    let rested = supervisor.rest(spec.id, SECOND).await.unwrap();
+    assert_eq!(rested, Rested::HoldsWrites);
+    supervisor.stop(spec.id, StopMode::Clean).await.unwrap();
+    let write = rig.record(spec.id).unwrap().write;
+    std::fs::write(rig.config.directory_of(spec.id).join(&write.index), b"").unwrap();
+    let refused = remove_write(&supervisor, &spec).await;
+    assert_eq!(why(refused), Some(Why::NotAtRest));
+    assert!(exists(&rig, spec.id, &write.data));
+    assert!(exists(&rig, spec.id, &write.index));
+}
+
+#[tokio::test]
+async fn the_write_file_stays_unless_the_volume_is_stopped_at_rest_with_every_layer_stored() {
+    let rig = Rig::new();
+    let (supervisor, _) = rig.start().await;
+    let spec = suspended(&rig, &supervisor, 1).await;
+    let refused = remove_write(&supervisor, &spec).await;
+    assert_eq!(why(refused), Some(Why::LayerNotStored));
+    let other = VolumeSpec {
+        bind_counter: 2,
+        ..spec.clone()
+    };
+    let refused = remove_write(&supervisor, &other).await;
+    assert_eq!(why(refused), Some(Why::OtherBind));
+    let other = VolumeSpec {
+        holder: "holder-b".to_owned(),
+        ..spec.clone()
+    };
+    let refused = remove_write(&supervisor, &other).await;
+    assert_eq!(why(refused), Some(Why::OtherHolder));
+
+    let serving = rig.spec(2);
+    supervisor.serve(serving.clone()).await.unwrap();
+    let refused = remove_write(&supervisor, &serving).await;
+    assert_eq!(why(refused), Some(Why::NotStopped));
+    supervisor.stop(serving.id, StopMode::Clean).await.unwrap();
+    let refused = remove_write(&supervisor, &serving).await;
+    assert_eq!(why(refused), Some(Why::NotAtRest));
+    assert!(exists(&rig, serving.id, &serving.write.data));
+
+    supervisor.fail_flush(serving.id).await.unwrap();
+    let refused = remove_write(&supervisor, &serving).await;
+    assert_eq!(why(refused), Some(Why::Ended));
+    assert!(exists(&rig, serving.id, &serving.write.data));
+
+    let none = Rig::bare(9);
+    let refused = remove_write(&supervisor, &none).await;
+    assert!(
+        matches!(refused, Err(Error::NoRecord { .. })),
+        "{refused:?}"
+    );
+}
+
+#[tokio::test]
+async fn the_write_file_stays_while_a_program_of_the_volume_runs() {
+    let rig = Rig::new();
+    let (supervisor, _) = rig.start().await;
+    // At rest and not yet stopped: the program still runs.
+    let spec = rig.spec(1);
+    supervisor.serve(spec.clone()).await.unwrap();
+    seal(&rig, spec.id, 2001);
+    let rested = supervisor.rest(spec.id, SECOND).await.unwrap();
+    assert_eq!(rested, Rested::AtRest);
+    let layer = rig.record(spec.id).unwrap().layers[0].id;
+    let (holder, bind) = (&spec.holder, spec.bind_counter);
+    supervisor
+        .set_layer_key(spec.id, holder, bind, layer, "made-up-key")
+        .await
+        .unwrap();
+    mark_all_stored(&rig, spec.id);
+    let before = listed(&rig, spec.id);
+    let refused = remove_write(&supervisor, &spec).await;
+    assert!(
+        matches!(refused, Err(Error::StillRunning { .. })),
+        "{refused:?}"
+    );
+    assert_eq!(listed(&rig, spec.id), before);
+}
+
+#[tokio::test]
+async fn the_write_file_stays_after_a_marked_failed_flush_and_after_a_deletion_mark() {
+    let rig = Rig::new();
+    let (supervisor, _) = rig.start().await;
+    let (spec, write) = kept_at_rest(&rig, &supervisor).await;
+    let directory = rig.config.directory_of(spec.id);
+    let record = rig.record(spec.id).unwrap();
+    RecordDir::open(&directory)
+        .unwrap()
+        .mark_deleted(&record.identity())
+        .unwrap();
+    let refused = remove_write(&supervisor, &spec).await;
+    assert_eq!(why(refused), Some(Why::Deleted));
+    assert!(exists(&rig, spec.id, &write.data));
+
+    let rig = Rig::new();
+    let (supervisor, _) = rig.start().await;
+    let (spec, write) = kept_at_rest(&rig, &supervisor).await;
+    let directory = rig.config.directory_of(spec.id);
+    std::fs::write(directory.join(FLUSH_FAILED_FILE), b"").unwrap();
+    let refused = remove_write(&supervisor, &spec).await;
+    assert_eq!(why(refused), Some(Why::Ended));
+    assert!(exists(&rig, spec.id, &write.data));
+}
+
+/// Serves `spec` without the word on the file system, and says whether the
+/// refusal left the directory as it was and asked nothing of any fill.
+async fn refused_with_no_word(rig: &Rig, supervisor: &Supervisor, spec: &VolumeSpec) {
+    let spec = VolumeSpec {
+        file_system_made: false,
+        ..spec.clone()
+    };
+    let tree = || {
+        let entries = std::fs::read_dir(rig.config.directory_of(spec.id)).ok()?;
+        let mut files: Vec<_> = entries
+            .map(|entry| entry.unwrap().path())
+            .map(|path| (path.clone(), std::fs::read(path).unwrap_or_default()))
+            .collect();
+        files.sort();
+        Some(files)
+    };
+    let before = tree();
+    rig.calls();
+    let refused = supervisor.serve(spec.clone()).await;
+    // A record that says made has a name of its own for the refusal.
+    let named = match rig.record(spec.id) {
+        Some(_) => matches!(
+            refused,
+            Err(Error::Refused {
+                why: Why::FileSystemMade,
+                ..
+            })
+        ),
+        None => matches!(refused, Err(Error::FileSystemNotMade { volume }) if volume == spec.id),
+    };
+    assert!(named, "{refused:?}");
+    assert_eq!(rig.calls(), Vec::<String>::new());
+    assert_eq!(tree(), before);
+}
+
+#[tokio::test]
+async fn a_new_volume_is_not_served_without_word_that_its_file_system_was_made() {
+    let rig = Rig::new();
+    let (supervisor, _) = rig.start().await;
+    let spec = rig.spec(1);
+    refused_with_no_word(&rig, &supervisor, &spec).await;
+    assert_eq!(supervisor.serve(spec).await.unwrap(), device(7));
+    // A repeat of a serve that stands says it too.
+    let spec = rig.spec(2);
+    supervisor.serve(spec.clone()).await.unwrap();
+    refused_with_no_word(&rig, &supervisor, &spec).await;
+}
+
+#[tokio::test]
+async fn a_serve_after_a_rest_needs_the_word_on_the_file_system_again() {
+    let rig = Rig::new();
+    let (supervisor, _) = rig.start().await;
+    let spec = suspended(&rig, &supervisor, 1).await;
+    let again = next(&rig, &spec, 3001);
+    refused_with_no_word(&rig, &supervisor, &again).await;
+    supervisor.serve(again).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_serve_after_a_restart_needs_the_word_on_the_file_system_again() {
+    let rig = Rig::new();
+    let (supervisor, _) = rig.start().await;
+    let spec = rig.spec(1);
+    supervisor.serve(spec.clone()).await.unwrap();
+    supervisor.close().await.unwrap();
+    let (supervisor, _) = rig.start().await;
+    refused_with_no_word(&rig, &supervisor, &spec).await;
+    supervisor.serve(spec).await.unwrap();
+}
+
+/// Serves, takes a write and stops by force: no flush is known to be good.
+async fn forced(rig: &Rig, supervisor: &Supervisor) -> VolumeSpec {
+    let spec = rig.spec(1);
+    supervisor.serve(spec.clone()).await.unwrap();
+    assert!(rig.host.stand_in(spec.id).guest_write());
+    supervisor.stop(spec.id, StopMode::Forced).await.unwrap();
+    spec
+}
+
+fn not_known<T>(result: Result<T, Error>) {
+    assert_eq!(why(result), Some(Why::FlushNotKnown));
+}
+
+#[tokio::test]
+async fn a_write_file_whose_flush_is_not_known_is_kept_until_a_serve_again_and_a_clean_stop() {
+    let rig = Rig::new();
+    let (supervisor, _) = rig.start().await;
+    let spec = forced(&rig, &supervisor).await;
+    let data = rig.config.directory_of(spec.id).join(&spec.write.data);
+    let written = std::fs::read(&data).unwrap();
+    let before = rig.record(spec.id);
+    rig.calls();
+    not_known(supervisor.forget(spec.id, VolumeKept).await);
+    assert_eq!(rig.record(spec.id), before);
+    assert!(rig.calls().is_empty());
+
+    let served = supervisor.serve_again(spec.clone()).await.unwrap();
+    assert_eq!(served, device(7));
+    let record = rig.record(spec.id).unwrap();
+    assert_eq!((record.phase, record.recoveries.len()), (Phase::Serving, 1));
+    assert_eq!(record.write, spec.write);
+    assert_eq!(std::fs::read(&data).unwrap(), written);
+    // Sealed and at rest after the good flush: now the forget goes on.
+    seal_as(&rig, spec.id, 2001, Some("key-1"), None);
+    let rested = supervisor.rest(spec.id, SECOND).await.unwrap();
+    assert_eq!(rested, Rested::AtRest);
+    supervisor.stop(spec.id, StopMode::Clean).await.unwrap();
+    supervisor.forget(spec.id, rig.kept(spec.id)).await.unwrap();
+    assert_eq!(rig.record(spec.id), None);
+}
+
+#[tokio::test]
+async fn serve_again_refuses_a_volume_that_is_marked_deleted() {
+    let rig = Rig::new();
+    let (supervisor, _) = rig.start().await;
+    let spec = forced(&rig, &supervisor).await;
+    let dir = RecordDir::open(&rig.config.directory_of(spec.id)).unwrap();
+    let there = rig.record(spec.id).unwrap();
+    dir.mark_deleted(&there.identity()).unwrap();
+    let before = rig.record(spec.id);
+    rig.calls();
+    let again = supervisor.serve_again(spec.clone()).await;
+    assert_eq!(why(again), Some(Why::Deleted));
+    assert_eq!(rig.record(spec.id), before);
+    assert!(rig.calls().is_empty());
+}
+
+#[tokio::test]
+async fn serve_again_refuses_a_volume_whose_deletion_could_not_be_marked() {
+    let rig = Rig::new();
+    let (supervisor, _) = rig.start().await;
+    let spec = forced(&rig, &supervisor).await;
+    let before = rig.record(spec.id);
+    let full = std::io::ErrorKind::StorageFull;
+    let fail = Arc::new(move || Err(std::io::Error::from(full)));
+    *lock(&supervisor.inner.at_change) = Some(fail);
+    let forgotten = supervisor.forget(spec.id, VolumeDeleted).await;
+    assert!(forgotten.is_err(), "{forgotten:?}");
+    *lock(&supervisor.inner.at_change) = None;
+    rig.calls();
+    let again = supervisor.serve_again(spec.clone()).await;
+    assert_eq!(why(again), Some(Why::Deleted));
+    assert!(rig.calls().is_empty());
+    assert_eq!(rig.record(spec.id), before);
+}
+
+#[tokio::test]
+async fn serve_again_takes_only_a_stopped_write_file_whose_flush_is_not_known() {
+    let rig = Rig::new();
+    let (supervisor, _) = rig.start().await;
+    let spec = rig.spec(1);
+    let none = supervisor.serve_again(spec.clone()).await;
+    assert!(matches!(none, Err(Error::NoRecord { .. })), "{none:?}");
+    supervisor.serve(spec.clone()).await.unwrap();
+    let serving = supervisor.serve_again(spec.clone()).await;
+    assert_eq!(why(serving), Some(Why::NotStopped));
+    supervisor.stop(spec.id, StopMode::Forced).await.unwrap();
+    let mut other = spec.clone();
+    other.write.id = Uuid::from_u128(3001);
+    let mut bound = spec.clone();
+    bound.bind_counter += 1;
+    let before = rig.record(spec.id);
+    rig.calls();
+    for (asked, refused) in [(other, Why::OtherSpec), (bound, Why::OtherBind)] {
+        assert_eq!(why(supervisor.serve_again(asked).await), Some(refused));
+    }
+    assert_eq!(rig.record(spec.id), before);
+    assert!(rig.calls().is_empty());
+    // The plain serve of a record that stopped is still refused.
+    assert_eq!(why(supervisor.serve(spec.clone()).await), Some(Why::Ended));
+    supervisor.serve_again(spec.clone()).await.unwrap();
+    let twice = supervisor.serve_again(spec.clone()).await;
+    assert_eq!(why(twice), Some(Why::NotStopped));
+    supervisor.stop(spec.id, StopMode::Clean).await.unwrap();
+    let before = rig.record(spec.id);
+    rig.calls();
+    assert_eq!(why(supervisor.serve_again(spec).await), Some(Why::Ended));
+    assert_eq!(rig.record(Uuid::from_u128(1)), before);
+    assert!(rig.calls().is_empty());
+}
+
+#[tokio::test]
+async fn serve_again_refuses_a_volume_that_failed_or_is_marked() {
+    for marked in [false, true] {
+        let rig = Rig::new();
+        let (supervisor, _) = rig.start().await;
+        let spec = forced(&rig, &supervisor).await;
+        if marked {
+            let directory = rig.config.directory_of(spec.id);
+            std::fs::write(directory.join(FLUSH_FAILED_FILE), b"").unwrap();
+        } else {
+            supervisor.fail_flush(spec.id).await.unwrap();
+        }
+        rig.calls();
+        let again = supervisor.serve_again(spec.clone()).await;
+        assert_eq!(why(again), Some(Why::Ended), "{marked}");
+        let phase = rig.record(spec.id).unwrap().phase;
+        assert_eq!(phase, Phase::Failed(FailReason::FlushFailed), "{marked}");
+        assert!(!rig.calls().iter().any(|call| call.starts_with("start")));
+        let kept = supervisor.forget(spec.id, VolumeKept).await;
+        assert_eq!(why(kept), Some(Why::WriteFileNotSealed), "{marked}");
+        supervisor.forget(spec.id, VolumeDeleted).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_serve_again_whose_start_fails_leaves_the_flush_not_known() {
+    let rig = Rig::new();
+    let (supervisor, _) = rig.start().await;
+    let spec = forced(&rig, &supervisor).await;
+    *lock(&rig.host.how) = How::WrongTag;
+    let again = supervisor.serve_again(spec.clone()).await;
+    assert!(again.is_err(), "{again:?}");
+    let record = rig.record(spec.id).unwrap();
+    assert_eq!(record.phase, Phase::Stopping);
+    assert!(!record.flush_known());
+    not_known(supervisor.forget(spec.id, VolumeKept).await);
+    *lock(&rig.host.how) = How::Good;
+    supervisor.serve_again(spec).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_deleted_volume_is_forgotten_also_when_its_flush_is_not_known() {
+    let rig = Rig::new();
+    let (supervisor, _) = rig.start().await;
+    let spec = forced(&rig, &supervisor).await;
+    supervisor.forget(spec.id, VolumeDeleted).await.unwrap();
+    assert_eq!(rig.record(spec.id), None);
+}
+
+#[tokio::test]
+async fn the_write_file_of_another_boot_has_no_way_back() {
+    let rig = Rig::new();
+    let spec = rig.spec(1);
+    let (first, _) = rig.start().await;
+    first.serve(spec.clone()).await.unwrap();
+    first.stop(spec.id, StopMode::Forced).await.unwrap();
+    let mut record = rig.record(spec.id).unwrap();
+    first.close().await.unwrap();
+    "boot-z".clone_into(&mut record.boot_id);
+    let directory = rig.config.directory_of(spec.id);
+    std::fs::remove_file(directory.join(pplx_space_disk_record::RECORD_FILE)).unwrap();
+    RecordDir::open(&directory)
+        .unwrap()
+        .create(&record)
+        .unwrap();
+    let (supervisor, _) = rig.start().await;
+    for _ in 0..2 {
+        let again = supervisor.serve_again(spec.clone()).await;
+        assert!(matches!(again, Err(Error::OtherBoot { .. })), "{again:?}");
+    }
+}
+
+/// Writes `record` as the disk held it, boots the host and starts again. It
+/// answers the reason for which the one tree stayed.
+async fn after_a_crash(rig: &mut Rig, record: &Record) -> KeptReason {
+    let volume = Uuid::try_parse(&record.volume_id).unwrap();
+    let directory = rig.config.directory_of(volume);
+    std::fs::remove_file(directory.join(pplx_space_disk_record::RECORD_FILE)).unwrap();
+    // A create takes no mark, so each one is written again after it.
+    let mut unmarked = record.clone();
+    for layer in &mut unmarked.layers {
+        layer.stored = false;
+    }
+    RecordDir::open(&directory)
+        .unwrap()
+        .create(&unmarked)
+        .unwrap();
+    if record.layers.iter().any(|layer| layer.stored) {
+        mark_all_stored(rig, volume);
+    }
+    rig.config.boot_id = "another-boot".to_owned();
+    let (supervisor, _) = rig.opened().await;
+    let report = supervisor.start().await.unwrap();
+    assert_eq!(report.removed, Vec::<Uuid>::new());
+    report.kept[0].reason.clone()
+}
+
+/// The mark is not written yet when the program has said that it rests.
+#[tokio::test]
+async fn a_crash_before_the_mark_is_written_keeps_the_write_file() {
+    let mut rig = Rig::new();
+    let (supervisor, _) = rig.start().await;
+    let spec = rig.spec(1);
+    supervisor.serve(spec.clone()).await.unwrap();
+    let told = Arc::new(Notify::new());
+    *lock(&supervisor.inner.stop_at) = Some((Cut::RestAsked, Arc::clone(&told)));
+    let (one, id) = (supervisor.clone(), spec.id);
+    let rest = tokio::spawn(async move { one.rest(id, SECOND).await });
+    told.notified().await;
+    let disk = rig.record(spec.id).unwrap();
+    assert!(!disk.at_rest);
+    supervisor.inner.go.notify_one();
+    assert_eq!(rest.await.unwrap().unwrap(), Rested::AtRest);
+    supervisor.close().await.unwrap();
+    rig.host.die(spec.id);
+    let reason = after_a_crash(&mut rig, &disk).await;
+    assert_eq!(reason, KeptReason::FlushNotKnown);
+    assert!(exists(&rig, spec.id, &spec.write.data));
+}
+
+/// The mark is off the disk before any program of the next attach runs.
+#[tokio::test]
+async fn the_mark_is_cleared_before_the_next_attach_starts_its_program() {
+    let mut rig = Rig::new();
+    let (supervisor, _) = rig.start().await;
+    let spec = suspended(&rig, &supervisor, 1).await;
+    assert!(rig.record(spec.id).unwrap().at_rest);
+    let again = next(&rig, &spec, 3001);
+    let told = Arc::new(Notify::new());
+    *lock(&supervisor.inner.stop_at) = Some((Cut::ReplaceRecorded, Arc::clone(&told)));
+    rig.calls();
+    let one = supervisor.clone();
+    let asked = again.clone();
+    let mut serve = tokio::spawn(async move { one.serve(asked).await });
+    tokio::select! {
+        () = told.notified() => {}
+        done = &mut serve => panic!("the serve ended first: {done:?}"),
+    }
+    let disk = rig.record(spec.id).unwrap();
+    assert!(!disk.at_rest);
+    assert!(!rig.calls().iter().any(|call| call.starts_with("start")));
+    supervisor.inner.go.notify_one();
+    serve.await.unwrap().unwrap();
+    supervisor.stop(spec.id, StopMode::Forced).await.unwrap();
+    supervisor.close().await.unwrap();
+    after_a_crash(&mut rig, &disk).await;
+    assert!(exists(&rig, spec.id, &again.write.data));
+}
+
+/// Writes, a clean stop and a new boot: the write file is the only copy.
+#[tokio::test]
+async fn the_writes_of_a_clean_stop_with_no_seal_stay_over_a_new_boot() {
+    for keyed in [false, true] {
+        let mut rig = Rig::new();
+        let (supervisor, _) = rig.start().await;
+        let mut spec = rig.spec(1);
+        if keyed {
+            let id = Uuid::from_u128(77);
+            let (size, key) = (5, Some("key-1".to_owned()));
+            spec.layers = vec![Layer {
+                id,
+                size,
+                key,
+                stored: false,
+                local: None,
+            }];
+            spec.write.parent = Some(id);
+        }
+        supervisor.serve(spec.clone()).await.unwrap();
+        assert!(rig.host.stand_in(spec.id).guest_write());
+        let data = rig.config.directory_of(spec.id).join(&spec.write.data);
+        let written = std::fs::read(&data).unwrap();
+        supervisor.stop(spec.id, StopMode::Clean).await.unwrap();
+        supervisor.close().await.unwrap();
+        rig.config.boot_id = "another-boot".to_owned();
+        let (supervisor, _) = rig.opened().await;
+        let report = supervisor.start().await.unwrap();
+        assert_eq!(report.removed, Vec::<Uuid>::new(), "{keyed}");
+        assert_eq!(report.kept[0].reason, KeptReason::WriteFileNotSealed);
+        assert_eq!(std::fs::read(&data).unwrap(), written);
+    }
+}
+
+/// Writes the record of `volume` again without the word on its file system,
+/// as an earlier version wrote it.
+fn forget_the_word(rig: &Rig, volume: Uuid) {
+    let mut record = rig.record(volume).unwrap();
+    record.file_system_made = false;
+    let directory = rig.config.directory_of(volume);
+    std::fs::remove_file(directory.join(pplx_space_disk_record::RECORD_FILE)).unwrap();
+    RecordDir::open(&directory)
+        .unwrap()
+        .create(&record)
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_volume_with_no_layer_is_attached_again_only_on_its_own_write_file() {
+    let mut rig = Rig::new();
+    let (supervisor, _) = rig.start().await;
+    let spec = rig.spec(1);
+    *lock(&rig.host.how) = How::FailStart;
+    supervisor.serve(spec.clone()).await.unwrap_err();
+    *lock(&rig.host.how) = How::Good;
+    let data = rig.config.directory_of(spec.id).join(&spec.write.data);
+    let failed = rig.record(spec.id);
+    let refused = supervisor.serve(next(&rig, &spec, 3001)).await;
+    assert_eq!(why(refused), Some(Why::NoLayer));
+    assert_eq!(rig.record(spec.id), failed);
+    assert_eq!(std::fs::read(&data).unwrap(), b"made-up bytes");
+
+    let same = VolumeSpec {
+        bind_counter: 2,
+        ..spec.clone()
+    };
+    supervisor.serve(same).await.unwrap();
+    assert_eq!(std::fs::read(&data).unwrap(), b"made-up bytes");
+    let record = rig.record(spec.id).unwrap();
+    assert_eq!(record.write, spec.write);
+    assert!(record.file_system_made);
+
+    // Over a new boot too: no start removes the only copy.
+    supervisor.stop(spec.id, StopMode::Clean).await.unwrap();
+    let disk = rig.record(spec.id).unwrap();
+    supervisor.close().await.unwrap();
+    drop(supervisor);
+    after_a_crash(&mut rig, &disk).await;
+    assert_eq!(std::fs::read(&data).unwrap(), b"made-up bytes");
+}
+
+#[tokio::test]
+async fn the_write_file_of_a_failed_first_serve_stays_over_a_new_boot() {
+    let mut rig = Rig::new();
+    let (supervisor, _) = rig.start().await;
+    let spec = rig.spec(1);
+    *lock(&rig.host.how) = How::FailStart;
+    supervisor.serve(spec.clone()).await.unwrap_err();
+    *lock(&rig.host.how) = How::Good;
+    let disk = rig.record(spec.id).unwrap();
+    supervisor.close().await.unwrap();
+    drop(supervisor);
+    let reason = after_a_crash(&mut rig, &disk).await;
+    let data = rig.config.directory_of(spec.id).join(&spec.write.data);
+    assert_eq!(std::fs::read(data).unwrap(), b"made-up bytes");
+    assert_eq!(reason, KeptReason::NoLayer);
+}
+
+#[tokio::test]
+async fn a_record_without_the_word_takes_no_new_attach_until_it_has_it() {
+    let rig = Rig::new();
+    let (supervisor, _) = rig.start().await;
+    let spec = rig.spec(1);
+    *lock(&rig.host.how) = How::FailStart;
+    supervisor.serve(spec.clone()).await.unwrap_err();
+    *lock(&rig.host.how) = How::Good;
+    forget_the_word(&rig, spec.id);
+    let before = rig.record(spec.id);
+    let same = VolumeSpec {
+        bind_counter: 2,
+        ..spec.clone()
+    };
+    for asked in [same, next(&rig, &spec, 3001)] {
+        let refused = supervisor.serve(asked).await;
+        assert_eq!(why(refused), Some(Why::FileSystemNotRecorded));
+        assert_eq!(rig.record(spec.id), before);
+        assert!(exists(&rig, spec.id, &spec.write.data));
+    }
+    // A serve that goes on with its own record writes the word.
+    let served = rig.spec(2);
+    supervisor.serve(served.clone()).await.unwrap();
+    forget_the_word(&rig, served.id);
+    supervisor.serve(served.clone()).await.unwrap();
+    assert!(rig.record(served.id).unwrap().file_system_made);
+}
+
+#[tokio::test]
+async fn a_key_without_the_mark_lets_no_write_file_or_layer_go() {
+    let rig = Rig::new();
+    let (supervisor, _) = rig.start().await;
+    let spec = suspended(&rig, &supervisor, 1).await;
+    let record = rig.record(spec.id).unwrap();
+    let layer = record.layers[0].id;
+    let (holder, bind) = (&spec.holder, spec.bind_counter);
+    supervisor
+        .set_layer_key(spec.id, holder, bind, layer, "made-up-key")
+        .await
+        .unwrap();
+    let before = (rig.record(spec.id), listed(&rig, spec.id));
+    let refused = remove_write(&supervisor, &spec).await;
+    assert_eq!(why(refused), Some(Why::LayerNotStored));
+    // A new list that drops the layer, and one that holds it.
+    let holds = next_unmarked(&rig, &spec, 3001);
+    let mut drops = holds.clone();
+    drops.list_version += 1;
+    drops.layers.clear();
+    drops.write.parent = None;
+    let listed_before = listed(&rig, spec.id);
+    for asked in [holds, drops] {
+        let refused = supervisor.serve(asked).await;
+        assert_eq!(why(refused), Some(Why::LayerNotStored));
+        assert_eq!(rig.record(spec.id), before.0);
+        assert_eq!(listed(&rig, spec.id), listed_before);
+    }
+}
+
+#[tokio::test]
+async fn serve_again_without_the_word_on_the_file_system_starts_nothing() {
+    let rig = Rig::new();
+    let (supervisor, _) = rig.start().await;
+    let spec = rig.spec(1);
+    supervisor.serve(spec.clone()).await.unwrap();
+    supervisor.stop(spec.id, StopMode::Forced).await.unwrap();
+    let before = rig.record(spec.id);
+    let unsaid = VolumeSpec {
+        file_system_made: false,
+        ..spec.clone()
+    };
+    rig.calls();
+    let refused = supervisor.serve_again(unsaid).await;
+    assert_eq!(why(refused), Some(Why::FileSystemMade));
+    assert_eq!(rig.calls(), Vec::<String>::new());
+    assert_eq!(rig.record(spec.id), before);
+}
+
+/// Every file of the volume's directory, with its bytes.
+fn contents(rig: &Rig, volume: Uuid) -> Vec<(String, Vec<u8>)> {
+    let directory = rig.config.directory_of(volume);
+    listed(rig, volume)
+        .into_iter()
+        .map(|name| {
+            let bytes = std::fs::read(directory.join(&name)).unwrap();
+            (name, bytes)
+        })
+        .collect()
+}
+
+/// A new attach that the record refuses, as one change of a good list, and
+/// the name of the refusal.
+type BadAttach = (&'static str, fn(&Record, &mut VolumeSpec));
+
+#[tokio::test]
+async fn every_refusal_of_the_record_comes_before_the_old_device_is_ended() {
+    let bad: [BadAttach; 14] = [
+        ("BindCounterLower", |_, spec| spec.bind_counter = 1),
+        ("NodeCounterLower", |_, spec| spec.node_counter = 1),
+        ("ListVersionLower", |_, spec| spec.list_version = 1),
+        ("OtherHolder", |_, spec| spec.holder = "holder-b".to_owned()),
+        ("SameOwnerTag", |_, _| {}),
+        ("UsedAgain", |old, spec| spec.write.id = old.layers[0].id),
+        ("UsedAgain", |old, spec| {
+            spec.write.data = old.write.data.clone()
+        }),
+        ("OtherList", |_, spec| {
+            spec.layers.remove(0);
+        }),
+        ("ListLacksLayer", |_, spec| {
+            spec.list_version = 3;
+            spec.layers.pop();
+        }),
+        ("ListTurnsLayers", |_, spec| {
+            spec.list_version = 3;
+            spec.layers.reverse();
+        }),
+        ("LayerDiffers", |_, spec| spec.layers[0].size += 1),
+        ("NotANewStart", |_, spec| spec.layers[0].stored = true),
+        ("Invalid", |_, spec| spec.write.parent = None),
+        // The volume has no layer, and the list names one beside its file.
+        ("UsedAgain", |old, spec| {
+            spec.write = old.write.clone();
+            spec.layers = vec![Layer {
+                id: Uuid::from_u128(77),
+                size: 5,
+                key: Some("made-up-key".to_owned()),
+                stored: false,
+                local: None,
+            }];
+        }),
+    ];
+    for (number, (name, change)) in bad.into_iter().enumerate() {
+        for program_ended in [false, true] {
+            let case = format!("case {number} {name}, program ended: {program_ended}");
+            let rig = Rig::new();
+            let (supervisor, _) = rig.start().await;
+            let mut spec = rig.spec(1);
+            (spec.bind_counter, spec.list_version, spec.node_counter) = (2, 2, 2);
+            supervisor.serve(spec.clone()).await.unwrap();
+            // The last case is of a volume with no layer.
+            if number != 13 {
+                seal(&rig, spec.id, 2001);
+                seal(&rig, spec.id, 2002);
+            }
+            supervisor.rest(spec.id, SECOND).await.unwrap();
+            let good = if number == 13 {
+                VolumeSpec {
+                    bind_counter: 3,
+                    ..spec.clone()
+                }
+            } else {
+                next(&rig, &spec, 3001)
+            };
+            if program_ended {
+                rig.host.die(spec.id);
+            }
+            let old = rig.record(spec.id).unwrap();
+            let mut asked = good.clone();
+            change(&old, &mut asked);
+            let given = rig.tags.given.load(SeqCst);
+            if name == "SameOwnerTag" {
+                rig.tags.given.store(old.owner_tag, SeqCst);
+            }
+            let before = contents(&rig, spec.id);
+            rig.calls();
+            let refused = supervisor.serve(asked).await;
+            let Err(Error::Record { source, .. }) = &refused else {
+                panic!("{case}: {refused:?}");
+            };
+            assert!(
+                format!("{source:?}").starts_with(name),
+                "{case}: {source:?}"
+            );
+            // No program was asked anything and no device was ended.
+            assert_eq!(rig.calls(), Vec::<String>::new(), "{case}");
+            assert_eq!(contents(&rig, spec.id), before, "{case}");
+            // The list without the change is taken.
+            rig.tags.given.store(given + 1, SeqCst);
+            if !program_ended {
+                supervisor.stop(spec.id, StopMode::Clean).await.unwrap();
+            }
+            assert_eq!(supervisor.serve(good).await.unwrap(), device(7), "{case}");
+        }
     }
 }

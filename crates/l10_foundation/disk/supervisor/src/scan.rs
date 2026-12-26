@@ -6,6 +6,8 @@ use std::path::Path;
 use pplx_space_disk_record::{Phase, Record, RecordDir, RecordError};
 use uuid::Uuid;
 
+use crate::supervisor::mark_found;
+
 /// An entry of the volumes root that could not be read as a volume. It is
 /// listed and never changed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,6 +54,9 @@ pub(crate) struct Scan {
     pub unreadable: Vec<Unreadable>,
     /// How many directories with a volume's name have no record.
     pub no_record: usize,
+    /// The names of those that hold the mark of a failed flush, or in which
+    /// that could not be looked up, each with what an operator is told.
+    pub lone_marks: Vec<(String, &'static str)>,
 }
 
 impl Scan {
@@ -64,7 +69,12 @@ impl Scan {
             phase: record.phase,
         };
         VolumeList {
-            volumes: self.records.into_iter().map(info).collect(),
+            // A deleted volume is no volume. Only its files may be left.
+            volumes: {
+                let records = self.records.into_iter();
+                let live = records.filter(|(_, record)| !record.deleted);
+                live.map(info).collect()
+            },
             stale: self.stale.len(),
             unreadable: self.unreadable.len(),
         }
@@ -104,6 +114,7 @@ pub(crate) fn scan(root: &Path, boot_id: &str) -> io::Result<Scan> {
         stale: Vec::new(),
         unreadable: Vec::new(),
         no_record: 0,
+        lone_marks: Vec::new(),
     };
     for name in names {
         // Only the form that the supervisor writes is a volume's name.
@@ -118,6 +129,15 @@ pub(crate) fn scan(root: &Path, boot_id: &str) -> io::Result<Scan> {
             }
             Some((_, Ok(None))) => {
                 scan.no_record += 1;
+                let why = match mark_found(&root.join(&name)) {
+                    Ok(false) | Err(RecordError::NoDirectory) => continue,
+                    Ok(true) => {
+                        "a mark of a failed flush and no record: \
+                         look at the directory, then remove flush-failed in it"
+                    }
+                    Err(_) => "no record, and the mark of a failed flush could not be looked up",
+                };
+                scan.lone_marks.push((name, why));
                 continue;
             }
             Some((_, Err(RecordError::OtherBoot))) => {

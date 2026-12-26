@@ -138,6 +138,13 @@ pub struct Health {
     /// The count of mappings of the volume's index; a later change reports
     /// it as a metric. `None` while the program starts.
     pub mappings: Option<u64>,
+    /// Whether a flush of the volume failed in this program. `Some(false)`
+    /// says that none had failed when it answered; `None` says nothing, so
+    /// it is not known. A program sets it before it answers the failed
+    /// flush to anyone, keeps it until it ends and says it in every phase.
+    /// [`pplx_space_disk_record::FLUSH_FAILED_FILE`] is the same word on
+    /// disk, for after the program.
+    pub flush_failed: Option<bool>,
 }
 
 /// The numbers of a block device.
@@ -242,6 +249,8 @@ struct AnswerLine {
     #[serde(skip_serializing_if = "Option::is_none")]
     mappings: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    flush_failed: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     write: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     refusal: Option<String>,
@@ -309,6 +318,7 @@ pub(crate) fn encode_answer(answer: &Answer) -> io::Result<Vec<u8>> {
             out.oldest_request_age_ms = health.oldest_request_age_ms;
             out.block = health.block;
             out.mappings = health.mappings;
+            out.flush_failed = health.flush_failed;
         }
         Answer::Stopped => out.answer = "stopped".into(),
         Answer::Resting { write } => {
@@ -376,5 +386,6 @@ fn decode_health(line: AnswerLine) -> Result<Health, ControlError> {
         oldest_request_age_ms: line.oldest_request_age_ms,
         block: line.block,
         mappings: line.mappings,
+        flush_failed: line.flush_failed,
     })
 }
