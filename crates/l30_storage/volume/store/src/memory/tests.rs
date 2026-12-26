@@ -2330,7 +2330,7 @@ async fn an_attach_older_than_every_run_row_keeps_the_writer_on_its_node() {
 /// A writer on the home node worked, then one on another node, whose mount
 /// was reported or not. The start back home is not told to go on.
 async fn a_later_writer_elsewhere(rows_first: bool, worked: bool) {
-    let mut w = World::new().await;
+    let w = World::new().await;
     let home = w.node;
     if rows_first {
         w.db.add_run_row(w.sandbox, home).await;
