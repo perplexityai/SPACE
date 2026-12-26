@@ -134,6 +134,15 @@ fn the_router_refuses_a_hidden_operation_no_check_covers() {
     }
 }
 
+#[test]
+fn a_volume_operation_that_is_no_longer_hidden_keeps_its_route_gate() {
+    let mounts: &[&[NativeOperation]] = &[&[native::GET_VOLUME]];
+    assert_eq!(
+        route_gates_marking(mounts, &[native::GET_VOLUME], |_| false),
+        [Some(native::GET_VOLUME)]
+    );
+}
+
 /// A flag backend that opens hidden operations only for `subject`, and only
 /// the operation `operation_id` names.
 struct Targeted {

@@ -196,6 +196,20 @@ fn the_path_alone_or_the_id_alone_makes_a_volume_operation() {
     }
 }
 
+#[test]
+fn a_volume_operation_that_is_no_longer_hidden_still_needs_its_flag() {
+    let org = OrgId::from_uuid(SEED_ORG_ID);
+    let gate = HiddenOperationsGate::listing(EnabledOrgs::All);
+    let flags = FeatureFlagClient::disabled();
+    for operation in volume_operations() {
+        assert!(
+            !gate.allows_marked(&flags, org, operation, false),
+            "{operation:?}"
+        );
+    }
+    assert!(gate.allows_marked(&flags, org, native::LIST_SNAPSHOTS, false));
+}
+
 /// Nothing but their own flag opens a volume operation: not the env list, not
 /// the flag of the hidden operations, and not a missing or failing provider.
 /// The same settings still open the other hidden operations.

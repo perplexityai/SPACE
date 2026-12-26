@@ -119,8 +119,8 @@ impl HiddenOperationsGate {
         })
     }
 
-    /// Whether `org_id` may use `operation`. Every operation not marked hidden
-    /// is always visible. The env list opens an org whatever the flag says;
+    /// Whether `org_id` may use `operation`. An operation not marked hidden
+    /// is always visible, unless it is a volume operation. The env list opens an org whatever the flag says;
     /// the flag opens others only while its env master is on, and falls back
     /// closed.
     ///
@@ -131,9 +131,18 @@ impl HiddenOperationsGate {
     /// deployment with no flag provider, or with one that cannot answer, has
     /// no volume operations.
     fn allows(&self, flags: &FeatureFlagClient, org_id: OrgId, operation: NativeOperation) -> bool {
-        if !operation.status().is_hidden_by_default() {
-            return true;
-        }
+        let hidden = operation.status().is_hidden_by_default();
+        self.allows_marked(flags, org_id, operation, hidden)
+    }
+
+    /// [`Self::allows`] with the hidden mark given, so tests can take it away.
+    fn allows_marked(
+        &self,
+        flags: &FeatureFlagClient,
+        org_id: OrgId,
+        operation: NativeOperation,
+        hidden: bool,
+    ) -> bool {
         let subject = org_id.to_string();
         let attributes = Attributes::from([(
             "operation_id".to_owned(),
@@ -145,6 +154,9 @@ impl HiddenOperationsGate {
                 &subject,
                 attributes,
             );
+        }
+        if !hidden {
+            return true;
         }
         let listed = match &self.orgs {
             EnabledOrgs::None => false,
@@ -166,7 +178,7 @@ impl HiddenOperationsGate {
 /// operation that mounts one in a sandbox does. The names decide and no list
 /// does, so an operation that the manifest gains for volumes is a volume
 /// operation here from the commit that adds it.
-fn is_volume_operation(operation: NativeOperation) -> bool {
+pub(crate) fn is_volume_operation(operation: NativeOperation) -> bool {
     names_volume(operation.path(), operation.operation_id())
 }
 
