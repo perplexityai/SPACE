@@ -4,16 +4,24 @@
 //! sandbox's real directories beneath it without changing the root inode.
 //! The cache and run roots open as `CloneTree::open` opens them; a refused
 //! root is an `Io` error.
+//!
+//! No removal here enters, unlinks or deletes anything that is mounted: the
+//! mount number of each name is checked first. Nothing is unmounted. What was
+//! removed before the mount was met stays removed.
+//! A subvolume is deleted whole, after the check of its own number only.
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use nix::fcntl::{OFlag, openat};
 use nix::sys::stat::Mode;
 use nix::unistd::{UnlinkatFlags, unlinkat};
+#[cfg(target_os = "linux")]
+use pplx_space_nofollow_fs::same_mount::mount_number;
 
 use crate::proto::CloneDirectoryIdentity;
 use crate::service::trusted_paths;
@@ -34,10 +42,64 @@ pub(crate) enum CloneDisposalError {
     #[cfg(target_os = "linux")]
     #[error("refusing to delete the filesystem root")]
     FilesystemRoot,
+    #[error("{} is a mount point", path.display())]
+    Mounted { path: PathBuf },
     #[error("prepared clone disposal traversal budget exhausted")]
     BudgetExhausted,
     #[error("prepared clone disposal filesystem operation failed: {0}")]
     Io(#[from] io::Error),
+}
+
+impl CloneDisposalError {
+    /// Puts the directory `parent` in front of the path of a mount below it.
+    fn under(self, parent: &OsStr) -> Self {
+        match self {
+            Self::Mounted { path } => Self::Mounted {
+                path: Path::new(parent).join(path),
+            },
+            error => error,
+        }
+    }
+}
+
+/// There are no mount numbers to compare on other systems.
+#[cfg(not(target_os = "linux"))]
+fn mount_number(_file: &File) -> io::Result<u64> {
+    Ok(0)
+}
+
+/// Refuses `file`, which is `name`, if it is not on the mount numbered `mount`.
+fn require_mount(file: &File, mount: u64, name: &OsStr) -> Result<(), CloneDisposalError> {
+    if mount_number(file)? != mount {
+        return Err(CloneDisposalError::Mounted { path: name.into() });
+    }
+    Ok(())
+}
+
+/// [`require_mount`] for a name of any type, without opening what it names.
+/// False if there is no such name.
+#[cfg(target_os = "linux")]
+fn check_name(directory: &File, name: &OsStr, mount: u64) -> Result<bool, CloneDisposalError> {
+    let pinned = OFlag::O_PATH | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+    match openat(directory, name, pinned, Mode::empty()) {
+        Ok(fd) => require_mount(&File::from(fd), mount, name).map(|()| true),
+        Err(nix::errno::Errno::ENOENT) => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn check_name(_directory: &File, _name: &OsStr, _mount: u64) -> Result<bool, CloneDisposalError> {
+    Ok(true)
+}
+
+/// The kernel refuses to remove a mount point of this mount namespace, which
+/// covers one that was made after the check.
+fn unlink(directory: &File, name: &OsStr, flags: UnlinkatFlags) -> Result<(), CloneDisposalError> {
+    unlinkat(directory, name, flags).map_err(|errno| match errno {
+        nix::errno::Errno::EBUSY => CloneDisposalError::Mounted { path: name.into() },
+        errno => errno.into(),
+    })
 }
 
 impl From<nix::errno::Errno> for CloneDisposalError {
@@ -94,14 +156,16 @@ pub(crate) fn dispose_with_hook(
         remaining: 100_000,
         deadline: Instant::now() + Duration::from_secs(60),
     };
-    remove_contents(&root, &mut budget, 0)?;
+    let name = OsStr::new(id);
+    require_mount(&root, mount_number(&cache)?, name)?;
+    remove_contents(&root, &mut budget, 0).map_err(|error| error.under(name))?;
     // Every content mutation used the pinned root. The final directory unlink
     // cannot traverse a replacement, and must not report success for one.
     let current = File::from(openat(&cache, id, DIRECTORY, Mode::empty())?).metadata()?;
     if (current.dev(), current.ino()) != (actual.dev(), actual.ino()) {
         return Err(CloneDisposalError::RootIdentity);
     }
-    unlinkat(&cache, id, UnlinkatFlags::RemoveDir)?;
+    unlink(&cache, name, UnlinkatFlags::RemoveDir)?;
     remove_run_directory(run, id)
 }
 
@@ -148,7 +212,28 @@ pub(crate) fn remove_at(parent: &File, name: &OsStr) -> Result<bool, CloneDispos
 /// holding a nested subvolume fails with ENOTEMPTY rather than taking it too.
 /// Returns false when `directory` isn't a subvolume root.
 pub(crate) fn destroy_pinned_subvolume(directory: &File) -> Result<bool, CloneDisposalError> {
+    require_no_mount_on(directory)?;
     delete_subvolume(directory)
+}
+
+/// Refuses the directory a caller pinned if it is the top of a mount: its
+/// `..` is then on another mount.
+#[cfg(target_os = "linux")]
+fn require_no_mount_on(directory: &File) -> Result<(), CloneDisposalError> {
+    use std::os::fd::AsRawFd;
+    let pinned = OFlag::O_PATH | OFlag::O_CLOEXEC;
+    let above = File::from(openat(directory, "..", pinned, Mode::empty())?);
+    if mount_number(directory)? != mount_number(&above)? {
+        // Only for the message.
+        let path = std::fs::read_link(format!("/proc/self/fd/{}", directory.as_raw_fd()))?;
+        return Err(CloneDisposalError::Mounted { path });
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn require_no_mount_on(_directory: &File) -> Result<(), CloneDisposalError> {
+    Ok(())
 }
 
 /// Wait until btrfs has committed every change made so far on `directory`'s
@@ -182,11 +267,13 @@ pub(crate) fn remove_identified_at(
     name: &OsStr,
     expected: Option<(u64, u64)>,
 ) -> Result<bool, CloneDisposalError> {
+    let mount = mount_number(parent)?;
     let directory = match openat(parent, name, DIRECTORY, Mode::empty()) {
         Ok(fd) => File::from(fd),
         Err(nix::errno::Errno::ENOENT) => return Ok(false),
         Err(nix::errno::Errno::ENOTDIR | nix::errno::Errno::ELOOP) if expected.is_none() => {
-            unlinkat(parent, name, UnlinkatFlags::NoRemoveDir)?;
+            check_name(parent, name, mount)?;
+            unlink(parent, name, UnlinkatFlags::NoRemoveDir)?;
             return Ok(true);
         }
         Err(error) => return Err(error.into()),
@@ -197,18 +284,19 @@ pub(crate) fn remove_identified_at(
             return Err(CloneDisposalError::RootIdentity);
         }
     }
+    require_mount(&directory, mount, name)?;
     let mut budget = Budget {
         remaining: 100_000,
         deadline: Instant::now() + Duration::from_secs(60),
     };
-    if !delete_subvolume_tree(&directory, &mut budget, 0)? {
+    if !delete_subvolume_tree(&directory, &mut budget, 0).map_err(|error| error.under(name))? {
         let original = directory.metadata()?;
-        remove_contents(&directory, &mut budget, 0)?;
+        remove_contents(&directory, &mut budget, 0).map_err(|error| error.under(name))?;
         let current = File::from(openat(parent, name, DIRECTORY, Mode::empty())?).metadata()?;
         if (current.dev(), current.ino()) != (original.dev(), original.ino()) {
             return Err(CloneDisposalError::RootIdentity);
         }
-        unlinkat(parent, name, UnlinkatFlags::RemoveDir)?;
+        unlink(parent, name, UnlinkatFlags::RemoveDir)?;
     }
     Ok(true)
 }
@@ -247,6 +335,7 @@ fn walk_contents(
     if depth > 64 || Instant::now() >= budget.deadline {
         return Err(CloneDisposalError::BudgetExhausted);
     }
+    let mount = mount_number(root)?;
     // Open an independent directory stream: dup shares the directory offset.
     let mut entries = nix::dir::Dir::openat(root, ".", DIRECTORY, Mode::empty())?;
     for entry in entries.iter() {
@@ -262,20 +351,25 @@ fn walk_contents(
         if Instant::now() >= budget.deadline {
             return Err(CloneDisposalError::BudgetExhausted);
         }
+        let file_name = OsStr::from_bytes(name.to_bytes());
         match openat(root, name, DIRECTORY, Mode::empty()) {
             Ok(fd) => {
                 let child = File::from(fd);
-                if !delete_subvolume_tree(&child, budget, depth + 1)? {
-                    walk_contents(&child, budget, depth + 1, subvolumes_only)?;
+                require_mount(&child, mount, file_name)?;
+                if !delete_subvolume_tree(&child, budget, depth + 1)
+                    .map_err(|error| error.under(file_name))?
+                {
+                    walk_contents(&child, budget, depth + 1, subvolumes_only)
+                        .map_err(|error| error.under(file_name))?;
                     if !subvolumes_only {
-                        unlinkat(root, name, UnlinkatFlags::RemoveDir)?;
+                        unlink(root, file_name, UnlinkatFlags::RemoveDir)?;
                     }
                 }
             }
             Err(nix::errno::Errno::ENOTDIR | nix::errno::Errno::ELOOP) => {
                 // unlinkat does not follow a symlink or mutate a hardlink's target.
-                if !subvolumes_only {
-                    unlinkat(root, name, UnlinkatFlags::NoRemoveDir)?;
+                if !subvolumes_only && check_name(root, file_name, mount)? {
+                    unlink(root, file_name, UnlinkatFlags::NoRemoveDir)?;
                 }
             }
             Err(nix::errno::Errno::ENOENT) => {}
@@ -293,6 +387,10 @@ fn delete_subvolume(_directory: &File) -> Result<bool, CloneDisposalError> {
 #[cfg(target_os = "linux")]
 fn delete_subvolume(directory: &File) -> Result<bool, CloneDisposalError> {
     use std::os::fd::AsRawFd;
+    #[cfg(test)]
+    if let Some(deleted) = tests::stand_in(directory) {
+        return Ok(deleted?);
+    }
     // Only btrfs subvolume roots have inode 256. Ordinary directories continue
     // through descriptor-relative unlink; no btrfs error falls back to rm -rf.
     if directory.metadata()?.ino() != 256 {

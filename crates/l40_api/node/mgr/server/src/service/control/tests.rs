@@ -225,3 +225,162 @@ async fn update_cgroup_refuses_a_memory_raise_past_the_configured_bound() {
     );
     assert!(forwarded.lock().unwrap().is_empty());
 }
+
+#[cfg(target_os = "linux")]
+mod self_bind {
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    const CHILD: &str = "SELF_BIND_TEST_CHILD";
+
+    /// Runs `body` alone in a child with its own user and mount namespace.
+    fn in_private_mounts(name: &str, module: &str, body: fn()) {
+        let test = format!("{}::{name}", module.split_once("::").unwrap().1);
+        if std::env::var_os(CHILD).is_some() {
+            body();
+            println!("body finished: {test}");
+            return;
+        }
+        let probe = Command::new("unshare")
+            .args(["-Urm", "--", "true"])
+            .output();
+        if !probe.as_ref().is_ok_and(|p| p.status.success()) {
+            println!("NOT RUN {test}: no user and mount namespace: {probe:?}");
+            panic!("NOT RUN {test}");
+        }
+        let out = Command::new("unshare")
+            .args(["-Urm", "--"])
+            .arg(std::env::current_exe().unwrap())
+            .args(["--exact", &test, "--nocapture", "--test-threads=1"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        print!("{stdout}");
+        eprint!("{}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success() && stdout.contains(&format!("body finished: {test}")),
+            "{test}: {}",
+            out.status
+        );
+        println!("{test}: ran with real mounts");
+    }
+
+    fn run(command: &str, args: &[&Path]) -> bool {
+        Command::new(command).args(args).status().unwrap().success()
+    }
+    fn bind(source: &Path, target: &Path) {
+        assert!(
+            run("mount", &[Path::new("--bind"), source, target]),
+            "mount --bind {target:?}"
+        );
+    }
+    fn umount(target: &Path) {
+        assert!(run("umount", &[target]), "umount {target:?}");
+    }
+    fn mounted(target: &Path) -> bool {
+        let info = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
+        info.lines()
+            .any(|line| line.split(' ').nth(4) == target.to_str())
+    }
+    fn dir(path: PathBuf) -> PathBuf {
+        std::fs::create_dir_all(&path).unwrap();
+        path
+    }
+    fn file(path: PathBuf, held: &str) -> PathBuf {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, held).unwrap();
+        path
+    }
+    /// The names below `top`, sorted, mounts entered.
+    fn names(top: &Path) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut todo = vec![top.to_path_buf()];
+        while let Some(at) = todo.pop() {
+            let Ok(entries) = std::fs::read_dir(&at) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                out.push(
+                    entry
+                        .path()
+                        .strip_prefix(top)
+                        .unwrap()
+                        .display()
+                        .to_string(),
+                );
+                if entry.file_type().unwrap().is_dir() {
+                    todo.push(entry.path());
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+    /// A volume outside the tree, with bytes that must not change.
+    fn volume(root: &Path) -> PathBuf {
+        let volume = dir(root.join("outside/volume"));
+        file(volume.join("below/data"), "bytes of the volume");
+        file(volume.join("top"), "more bytes");
+        volume
+    }
+    fn say<T: std::fmt::Debug, E: std::fmt::Display>(what: &str, result: &Result<T, E>) {
+        match result {
+            Ok(v) => println!("result of {what}: Ok({v:?})"),
+            Err(e) => println!("result of {what}: Err({e})"),
+        }
+    }
+    fn temp() -> (tempfile::TempDir, PathBuf) {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        (t, root)
+    }
+
+    #[test]
+    fn dispose_a_self_bind_on_the_top_is_kept_whole() {
+        in_private_mounts(
+            "dispose_a_self_bind_on_the_top_is_kept_whole",
+            module_path!(),
+            || {
+                use std::os::unix::fs::{MetadataExt, PermissionsExt};
+                let (_t, root) = temp();
+                let id = "018f03b0-1832-7000-8000-000000000001";
+                let _volume = volume(&root);
+                let (cache, rundir) = (dir(root.join("cache")), dir(root.join("run")));
+                let tree = dir(cache.join(id));
+                std::fs::set_permissions(&tree, std::fs::Permissions::from_mode(0o700)).unwrap();
+                dir(rundir.join(id));
+                for i in 0..20 {
+                    file(tree.join(format!("f{i}")), "x");
+                }
+                file(tree.join("sub/g"), "y");
+                let m = std::fs::metadata(&tree).unwrap();
+                let req = crate::proto::CleanupPreparedCloneRequest {
+                    sandbox_id: id.to_string(),
+                    prepared_destination: Some(crate::proto::CloneDirectoryIdentity {
+                        device: m.dev(),
+                        inode: m.ino(),
+                    }),
+                };
+                let call = || super::super::dispose_prepared_clone_resources(&cache, &rundir, &req);
+
+                bind(&tree, &tree);
+                let before = names(&tree);
+                let result = call();
+                say("self bind on the top", &result);
+                println!("names left: {} of {}", names(&tree).len(), before.len());
+                assert!(mounted(&tree), "still mounted");
+                assert_eq!(names(&tree), before, "kept whole");
+                assert_eq!(
+                    result.expect_err("refused").code(),
+                    tonic::Code::FailedPrecondition
+                );
+                umount(&tree);
+                let result = call();
+                say("after umount", &result);
+                result.unwrap();
+                assert!(!tree.exists() && !rundir.join(id).exists());
+            },
+        );
+    }
+}

@@ -26,7 +26,8 @@ pub(super) fn clone_disposal_status(error: crate::clone_cleanup::CloneDisposalEr
     match error {
         CloneDisposalError::RootIdentity
         | CloneDisposalError::SharedRoot
-        | CloneDisposalError::UnexpectedRuntime => Status::failed_precondition(error.to_string()),
+        | CloneDisposalError::UnexpectedRuntime
+        | CloneDisposalError::Mounted { .. } => Status::failed_precondition(error.to_string()),
         #[cfg(target_os = "linux")]
         CloneDisposalError::FilesystemRoot => Status::failed_precondition(error.to_string()),
         CloneDisposalError::BudgetExhausted => Status::unavailable(error.to_string()),

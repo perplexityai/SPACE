@@ -1,4 +1,23 @@
+use std::path::PathBuf;
+
 use super::*;
+
+#[cfg(target_os = "linux")]
+mod mounts;
+
+type Subvolumes = Box<dyn FnMut(&File) -> io::Result<bool>>;
+
+thread_local! {
+    static SUBVOLUMES: std::cell::RefCell<Option<Subvolumes>> = const {
+        std::cell::RefCell::new(None)
+    };
+}
+
+/// Lets a test stand in for the btrfs delete by ID on its own thread.
+#[cfg(target_os = "linux")]
+pub(super) fn stand_in(directory: &File) -> Option<io::Result<bool>> {
+    SUBVOLUMES.with_borrow_mut(|delete| delete.as_mut().map(|delete| delete(directory)))
+}
 
 #[test]
 fn disposal_budget_bounds_work_and_a_retry_finishes_partial_cleanup() {
@@ -99,4 +118,218 @@ fn disposal_refuses_cache_and_run_roots_reached_through_a_symlink() {
             "{linked}: {result:?}"
         );
     }
+}
+
+fn there(path: &Path) -> bool {
+    path.symlink_metadata().is_ok()
+}
+
+#[test]
+fn a_tree_over_the_name_budget_goes_in_two_tries() {
+    let temp = tempfile::tempdir().unwrap();
+    let top = temp.path().join("top");
+    std::fs::create_dir(&top).unwrap();
+    for name in 0..100_001 {
+        File::create(top.join(name.to_string())).unwrap();
+    }
+    let parent = File::open(temp.path()).unwrap();
+    assert!(matches!(
+        remove_at(&parent, "top".as_ref()),
+        Err(CloneDisposalError::BudgetExhausted)
+    ));
+    assert_eq!(std::fs::read_dir(&top).unwrap().count(), 1);
+    assert!(remove_at(&parent, "top".as_ref()).unwrap());
+    assert!(!there(&top));
+}
+
+#[test]
+fn every_try_that_the_time_budget_cuts_leaves_less() {
+    let temp = tempfile::tempdir().unwrap();
+    for name in 0..20_000 {
+        File::create(temp.path().join(name.to_string())).unwrap();
+    }
+    let root = File::open(temp.path()).unwrap();
+    let mut left = 20_000;
+    loop {
+        let mut budget = Budget {
+            remaining: usize::MAX,
+            deadline: Instant::now() + Duration::from_millis(5),
+        };
+        let result = remove_contents(&root, &mut budget, 0);
+        let now = std::fs::read_dir(temp.path()).unwrap().count();
+        match result {
+            Ok(()) => {
+                assert_eq!(now, 0);
+                break;
+            }
+            Err(CloneDisposalError::BudgetExhausted) => assert!(now < left, "{now} of {left}"),
+            Err(error) => panic!("{error}"),
+        }
+        left = now;
+    }
+}
+
+#[test]
+fn a_file_or_a_link_at_the_top_is_removed() {
+    let temp = tempfile::tempdir().unwrap();
+    let kept = temp.path().join("kept");
+    std::fs::write(&kept, b"kept").unwrap();
+    std::fs::write(temp.path().join("file"), b"file").unwrap();
+    std::os::unix::fs::symlink(&kept, temp.path().join("link")).unwrap();
+    let parent = File::open(temp.path()).unwrap();
+    for name in ["file", "link"] {
+        assert!(remove_at(&parent, name.as_ref()).unwrap());
+        assert!(!there(&temp.path().join(name)));
+    }
+    assert_eq!(std::fs::read(kept).unwrap(), b"kept");
+}
+
+#[test]
+fn a_tree_is_removed_down_to_64_directories_below_its_top() {
+    for below in [64, 65] {
+        let temp = tempfile::tempdir().unwrap();
+        let deepest: PathBuf = std::iter::repeat_n("d", below).collect();
+        std::fs::create_dir_all(temp.path().join("top").join(deepest)).unwrap();
+        let parent = File::open(temp.path()).unwrap();
+        let result = remove_at(&parent, "top".as_ref());
+        if below == 64 {
+            assert!(result.unwrap());
+        } else {
+            assert!(matches!(result, Err(CloneDisposalError::BudgetExhausted)));
+        }
+    }
+}
+
+/// The name behind a descriptor, to remove it as the delete by ID would.
+#[cfg(target_os = "linux")]
+fn name_of(directory: &File) -> PathBuf {
+    use std::os::fd::AsRawFd;
+    std::fs::read_link(format!("/proc/self/fd/{}", directory.as_raw_fd())).unwrap()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_subvolume_goes_in_one_call_and_nothing_in_it_is_offered() {
+    use std::{cell::RefCell, rc::Rc};
+    for subvolume in ["top", "top/sub"] {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(temp.path().join("top/sub/inner")).unwrap();
+        std::fs::write(temp.path().join("top/sub/inner/file"), b"held").unwrap();
+        let inode = |name: &str| temp.path().join(name).metadata().unwrap().ino();
+        let (chosen, inside) = (inode(subvolume), inode("top/sub/inner"));
+        let offered = Rc::new(RefCell::new(Vec::new()));
+        let seen = Rc::clone(&offered);
+        SUBVOLUMES.set(Some(Box::new(move |directory| {
+            let offer = directory.metadata()?.ino();
+            seen.borrow_mut().push(offer);
+            if offer != chosen {
+                return Ok(false);
+            }
+            std::fs::remove_dir_all(name_of(directory))?;
+            Ok(true)
+        })));
+        let parent = File::open(temp.path()).unwrap();
+        assert!(remove_at(&parent, "top".as_ref()).unwrap());
+        SUBVOLUMES.set(None);
+        let offered = offered.borrow();
+        assert_eq!(offered.iter().filter(|offer| **offer == chosen).count(), 1);
+        assert!(!offered.contains(&inside), "{subvolume}: looked inside");
+        assert!(!there(&temp.path().join("top")));
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_name_that_goes_during_a_removal_is_passed_over() {
+    let temp = tempfile::tempdir().unwrap();
+    let top = temp.path().join("top");
+    for name in ["one", "two"] {
+        std::fs::create_dir_all(top.join(name)).unwrap();
+    }
+    // Whichever of the two is met first takes the other one away.
+    let directory = top.clone();
+    SUBVOLUMES.set(Some(Box::new(move |offered| {
+        let name = name_of(offered);
+        for (met, other) in [("one", "two"), ("two", "one")] {
+            if name.ends_with(met) && directory.join(other).exists() {
+                std::fs::remove_dir(directory.join(other))?;
+            }
+        }
+        Ok(false)
+    })));
+    let parent = File::open(temp.path()).unwrap();
+    assert!(remove_at(&parent, "top".as_ref()).unwrap());
+    SUBVOLUMES.set(None);
+    assert!(!there(&top));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_plain_folder_passes_the_mount_check() {
+    let temp = tempfile::tempdir().unwrap();
+    let plain = temp.path().join("plain");
+    std::fs::create_dir(&plain).unwrap();
+    std::fs::write(plain.join("file"), b"x").unwrap();
+    let directory = File::open(&plain).unwrap();
+    let checked = require_no_mount_on(&directory);
+    assert!(
+        checked.is_ok(),
+        "require_no_mount_on on a plain folder: {checked:?}"
+    );
+    let destroyed = destroy_pinned_subvolume(&directory);
+    eprintln!(
+        "destroy result: {destroyed:?}; file still there: {}",
+        plain.join("file").exists()
+    );
+    assert!(
+        !matches!(destroyed, Err(CloneDisposalError::Mounted { .. })),
+        "destroy_pinned_subvolume on a plain folder: {destroyed:?}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_identity_of_a_folder_removes_neither_a_file_nor_a_link() {
+    use std::os::unix::fs::MetadataExt;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let parent = File::open(&root).unwrap();
+    let identity_of = |name: &str| {
+        let path = root.join(name);
+        std::fs::create_dir(&path).unwrap();
+        let metadata = std::fs::metadata(&path).unwrap();
+        // The folder stays alive elsewhere, so its inode is not used again.
+        std::fs::rename(&path, root.join(format!("{name}-moved"))).unwrap();
+        (metadata.dev(), metadata.ino())
+    };
+    let remove = |name: &str, identity| {
+        format!(
+            "{:?}",
+            remove_identified_at(&parent, name.as_ref(), Some(identity))
+                .map_err(|error| error.to_string())
+        )
+    };
+
+    let identity = identity_of("now-a-file");
+    std::fs::write(root.join("now-a-file"), b"file bytes").unwrap();
+    let file_result = remove("now-a-file", identity);
+    let file_kept = std::fs::read(root.join("now-a-file")).ok() == Some(b"file bytes".to_vec());
+
+    let identity = identity_of("now-a-link");
+    std::fs::write(root.join("target"), b"target bytes").unwrap();
+    std::os::unix::fs::symlink(root.join("target"), root.join("now-a-link")).unwrap();
+    let link_result = remove("now-a-link", identity);
+    let link_kept = std::fs::read_link(root.join("now-a-link")).ok() == Some(root.join("target"))
+        && std::fs::read(root.join("target")).ok() == Some(b"target bytes".to_vec());
+
+    eprintln!(
+        "identity check, file: {file_result} kept={file_kept}; link: {link_result} kept={link_kept}"
+    );
+    assert!(
+        file_result.starts_with("Err(")
+            && file_kept
+            && link_result.starts_with("Err(")
+            && link_kept,
+        "file: {file_result} kept={file_kept}; link: {link_result} kept={link_kept}"
+    );
 }
