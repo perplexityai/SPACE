@@ -1,0 +1,542 @@
+use std::{
+    fs::{self, File},
+    os::unix::fs::FileExt,
+    path::{Path, PathBuf},
+    process::{Child, Command},
+    thread,
+    time::Duration,
+};
+
+use tempfile::TempDir;
+
+use super::*;
+use crate::{
+    Asked, NewWriteFile, ReadBack, Served, Tool, bounded,
+    child::tests::{sleeper, stand_in, state, tool, wait_for},
+    superblock,
+};
+
+const SIZE: u64 = 128 << 20;
+const UUID: Uuid = Uuid::from_u128(0x0192_f0c0_1111_7222_8333_4444_5555_6666);
+
+struct Image {
+    dir: TempDir,
+    path: PathBuf,
+    file: File,
+}
+
+fn image(size: u64) -> Image {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("image");
+    let file = File::options()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .unwrap();
+    file.set_len(size).unwrap();
+    Image { dir, path, file }
+}
+
+fn wanted() -> Wanted {
+    Wanted {
+        uuid: UUID,
+        root_uid: 1234,
+        root_gid: 5678,
+        mke2fs: tool("mkfs.ext4"),
+        e2fsck: tool("e2fsck"),
+        time_limit: Duration::from_secs(60),
+    }
+}
+
+const OWNER_TAG: u64 = 0x1122_3344_5566_7788;
+
+fn new_write_file(image: &Image, size: u64) -> NewWriteFile {
+    NewWriteFile::of_a_new_make_serve(&image.path, 259, 7, 7, size, OWNER_TAG)
+}
+
+const SERVED: Served = Served {
+    major: 259,
+    minor: 7,
+    device_id: 7,
+    owner_tag: OWNER_TAG,
+};
+
+/// Stands in for the device number of the path: an image has none.
+fn number_asked_for(_: &Path) -> Option<u64> {
+    Some(libc::makedev(259, 7))
+}
+
+/// Makes with a serve and a path that answer as given.
+fn make_while(
+    image: &Image,
+    wanted: &Wanted,
+    mut ask: impl FnMut() -> Option<Served>,
+    mut number_at: impl FnMut(&Path) -> Option<u64>,
+) -> Result<Made, MkfsError> {
+    let file = new_write_file(image, SIZE);
+    let serve = Serve {
+        file: &file,
+        ask: &mut ask,
+        number_at: &mut number_at,
+    };
+    let deadline = Instant::now() + Duration::from_secs(60);
+    make_and_read_back(&image.file, serve, wanted, deadline, Child::kill)
+}
+
+fn make(image: &Image, size: u64, wanted: &Wanted, limit: Duration) -> Result<Made, MkfsError> {
+    let file = new_write_file(image, size);
+    let serve = Serve {
+        file: &file,
+        ask: &mut || Some(SERVED),
+        number_at: &mut number_asked_for,
+    };
+    make_and_read_back(
+        &image.file,
+        serve,
+        wanted,
+        Instant::now() + limit,
+        Child::kill,
+    )
+}
+
+/// Makes with a serve whose last answer comes `after` the deadline, or that
+/// before it.
+fn make_with_last_answer(after_deadline: bool) -> Result<Made, MkfsError> {
+    let image = image(SIZE);
+    let file = new_write_file(&image, SIZE);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let wake = if after_deadline {
+        deadline + Duration::from_millis(10)
+    } else {
+        deadline - Duration::from_secs(2)
+    };
+    let mut asked = 0;
+    let serve = Serve {
+        file: &file,
+        ask: &mut || {
+            asked += 1;
+            if asked == 2 {
+                thread::sleep(wake.saturating_duration_since(Instant::now()));
+            }
+            Some(SERVED)
+        },
+        number_at: &mut number_asked_for,
+    };
+    make_and_read_back(&image.file, serve, &wanted(), deadline, Child::kill)
+}
+
+#[test]
+fn a_last_answer_after_the_limit_is_not_made() {
+    let result = make_with_last_answer(true);
+
+    assert!(
+        matches!(result, Err(MkfsError::TimedOut(Tool::E2fsck))),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn a_last_answer_just_inside_the_limit_is_made() {
+    let result = make_with_last_answer(false);
+
+    assert!(result.is_ok(), "{result:?}");
+}
+
+fn changed_answers() -> [Option<Served>; 5] {
+    [
+        None,
+        Some(Served {
+            owner_tag: OWNER_TAG + 1,
+            ..SERVED
+        }),
+        Some(Served {
+            major: 260,
+            ..SERVED
+        }),
+        Some(Served { minor: 8, ..SERVED }),
+        Some(Served {
+            device_id: 8,
+            ..SERVED
+        }),
+    ]
+}
+
+fn superblock_of(image: &Image) -> Vec<u8> {
+    let mut start = vec![0; 2048];
+    image.file.read_exact_at(&mut start, 0).unwrap();
+    start
+}
+
+#[test]
+fn makes_the_file_system_asked_for_on_a_regular_file() {
+    let image = image(SIZE);
+
+    let made = make(&image, SIZE, &wanted(), Duration::from_secs(60)).unwrap();
+
+    assert_eq!(
+        made,
+        Made {
+            blocks: SIZE / 4096
+        }
+    );
+    let start = superblock_of(&image);
+    let word = |at: usize| u32::from_le_bytes(start[1024 + at..][..4].try_into().unwrap());
+    // has_journal ext_attr resize_inode dir_index
+    assert_eq!(word(0x5C), 0x3C);
+    // filetype extent 64bit flex_bg
+    assert_eq!(word(0x60), 0x2C2);
+    // sparse_super large_file huge_file dir_nlink extra_isize metadata_csum
+    assert_eq!(word(0x64), 0x46B);
+    let root = Command::new(tool("debugfs"))
+        .args(["-R", "stat <2>"])
+        .arg(&image.path)
+        .output()
+        .unwrap();
+    let root = String::from_utf8(root.stdout).unwrap();
+    let owner: Vec<&str> = root
+        .lines()
+        .find(|line| line.starts_with("User:"))
+        .unwrap()
+        .split_whitespace()
+        .take(4)
+        .collect();
+    assert_eq!(owner, ["User:", "1234", "Group:", "5678"]);
+}
+
+#[test]
+fn a_start_that_is_not_zero_is_refused_and_nothing_is_written() {
+    let image = image(SIZE);
+    image.file.write_all_at(&[1], (1 << 20) - 1).unwrap();
+    let before = fs::read(&image.path).unwrap();
+
+    let refused = make(&image, SIZE, &wanted(), Duration::from_secs(60));
+
+    assert!(
+        matches!(refused, Err(MkfsError::NotZero { offset: 0xF_FFFF })),
+        "{refused:?}"
+    );
+    assert!(fs::read(&image.path).unwrap() == before);
+}
+
+/// The limit of the checks, kept here so that it is not forgotten: only the
+/// type the caller passes stands between old bytes and a made file system.
+#[test]
+fn old_bytes_behind_the_first_mib_are_not_seen_by_any_check() {
+    let image = image(SIZE);
+    let junk = vec![0xA5; 1 << 20];
+    for at in (1..SIZE >> 20).map(|mib| mib << 20) {
+        image.file.write_all_at(&junk, at).unwrap();
+    }
+
+    make(&image, SIZE, &wanted(), Duration::from_secs(60)).unwrap();
+}
+
+#[test]
+fn a_tool_that_exits_with_0_and_makes_nothing_is_not_made() {
+    let image = image(SIZE);
+    let mut wanted = wanted();
+    wanted.mke2fs = PathBuf::from("/bin/true");
+
+    let result = make(&image, SIZE, &wanted, Duration::from_secs(60));
+
+    assert!(
+        matches!(result, Err(MkfsError::NotReadBack(ReadBack::Magic))),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn a_read_back_with_another_uuid_or_block_count_is_refused() {
+    let made = image(SIZE);
+    make(&made, SIZE, &wanted(), Duration::from_secs(60)).unwrap();
+    let start = superblock_of(&made);
+
+    assert_eq!(
+        superblock::judge(&start, Uuid::from_u128(1), SIZE),
+        Err(ReadBack::Uuid)
+    );
+    let mut high = start.clone();
+    high[1024 + 0x150] = 1;
+    assert_eq!(
+        superblock::judge(&high, UUID, SIZE),
+        Err(ReadBack::BlockCount {
+            found: (1 << 32) + SIZE / 4096,
+            wanted: SIZE / 4096
+        })
+    );
+    let mut unclean = start;
+    unclean[1024 + 0x3A] = 0;
+    assert_eq!(
+        superblock::judge(&unclean, UUID, SIZE),
+        Err(ReadBack::State)
+    );
+
+    // mke2fs leaves off a last block group of one block.
+    let odd = image(SIZE + 4096);
+    let result = make(&odd, SIZE + 4096, &wanted(), Duration::from_secs(60));
+    assert!(
+        matches!(
+            result,
+            Err(MkfsError::NotReadBack(ReadBack::BlockCount { .. }))
+        ),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn a_failed_tool_is_its_own_error() {
+    let image = image(SIZE);
+    let mut bad_make = wanted();
+    bad_make.mke2fs = stand_in(image.dir.path(), "mke2fs", "echo no room >&2\nexit 1");
+    let mut bad_check = wanted();
+    bad_check.e2fsck = stand_in(image.dir.path(), "e2fsck", "echo bad inode\nexit 4");
+
+    let result = make(&image, SIZE, &bad_make, Duration::from_secs(60));
+    assert!(
+        matches!(&result, Err(MkfsError::MakeFailed { output, .. }) if output == "no room"),
+        "{result:?}"
+    );
+    let result = make(&image, SIZE, &bad_check, Duration::from_secs(60));
+    assert!(
+        matches!(&result, Err(MkfsError::CheckFailed { output, .. }) if output == "bad inode"),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn each_tool_is_killed_at_the_time_limit() {
+    // Side by side, so that the test waits for one limit only.
+    thread::scope(|scope| {
+        for tool in [Tool::Mke2fs, Tool::E2fsck] {
+            scope.spawn(move || {
+                let image = image(SIZE);
+                let (program, pid) = sleeper(image.dir.path(), 30);
+                let mut wanted = wanted();
+                match tool {
+                    Tool::Mke2fs => wanted.mke2fs = program,
+                    Tool::E2fsck => wanted.e2fsck = program,
+                }
+
+                let result = make(&image, SIZE, &wanted, Duration::from_millis(1500));
+
+                assert!(
+                    matches!(result, Err(MkfsError::TimedOut(ran)) if ran == tool),
+                    "{result:?}"
+                );
+                assert_eq!(state(&pid), None);
+            });
+        }
+    });
+}
+
+/// Runs the work as the public call does, with a kill that does nothing: the
+/// tool is then like one the kernel cannot stop yet. It runs until the test
+/// releases it, or for about a minute if the test fails first.
+fn unkillable(dir: &Path) -> (MkfsError, PathBuf, PathBuf) {
+    let image = image(SIZE);
+    let pid = dir.join("pid");
+    let release = dir.join("release");
+    let program = stand_in(
+        dir,
+        "held",
+        &format!(
+            "PATH=/usr/bin:/bin\necho $$ > '{0}.new' && mv '{0}.new' '{0}'\nn=0\n\
+             while [ ! -e '{1}' ] && [ $n -lt 6000 ]; do sleep 0.01; n=$((n+1)); done",
+            pid.display(),
+            release.display()
+        ),
+    );
+    let mut wanted = wanted();
+    wanted.mke2fs = program;
+    let error = bounded(Duration::from_millis(1200), move || {
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let file = new_write_file(&image, SIZE);
+        let serve = Serve {
+            file: &file,
+            ask: &mut || Some(SERVED),
+            number_at: &mut number_asked_for,
+        };
+        make_and_read_back(&image.file, serve, &wanted, deadline, |_| Ok(()))
+    })
+    .expect_err("the tool is still held");
+    (error, pid, release)
+}
+
+#[test]
+fn a_tool_that_does_not_go_is_handed_back_and_reaped_later() {
+    let dir = TempDir::new().unwrap();
+
+    let (error, pid, release) = unkillable(dir.path());
+
+    let MkfsError::NotKnownStillRunning(mut running) = error else {
+        panic!("{error:?}");
+    };
+    assert!(!running.child_ended());
+    assert!(state(&pid).is_some());
+    fs::write(release, "").unwrap();
+    wait_for("the tool to end", || running.child_ended());
+    assert_eq!(state(&pid), None);
+}
+
+#[test]
+fn a_tool_is_reaped_when_the_handle_is_dropped() {
+    let dir = TempDir::new().unwrap();
+
+    let (error, pid, release) = unkillable(dir.path());
+    assert!(state(&pid).is_some());
+    drop(error);
+    assert!(state(&pid).is_some());
+    fs::write(release, "").unwrap();
+
+    wait_for("the tool to be reaped", || state(&pid).is_none());
+}
+
+#[test]
+fn a_serve_that_changed_before_mke2fs_is_refused_and_nothing_is_written() {
+    let image = image(SIZE);
+
+    for answer in changed_answers() {
+        let result = make_while(&image, &wanted(), || answer, number_asked_for);
+
+        assert!(
+            matches!(result, Err(MkfsError::NotStillServed { at: Asked::BeforeMake, served }) if served == answer),
+            "{result:?}"
+        );
+    }
+    for number in [None, Some(libc::makedev(259, 8))] {
+        let result = make_while(&image, &wanted(), || Some(SERVED), |_| number);
+
+        assert!(
+            matches!(
+                result,
+                Err(MkfsError::PathChanged {
+                    at: Asked::BeforeMake
+                })
+            ),
+            "{result:?}"
+        );
+    }
+    assert!(fs::read(&image.path).unwrap().iter().all(|byte| *byte == 0));
+}
+
+#[test]
+fn a_serve_that_changed_during_the_make_is_not_made() {
+    for answer in changed_answers() {
+        let image = image(SIZE);
+        let checked = image.dir.path().join("checked");
+        let mut wanted = wanted();
+        let body = format!(
+            "[ \"$1\" = -V ] || : > '{}'\nexec '{}' \"$@\"",
+            checked.display(),
+            wanted.e2fsck.display()
+        );
+        wanted.e2fsck = stand_in(image.dir.path(), "e2fsck", &body);
+        let mut asked = Vec::new();
+
+        let result = make_while(
+            &image,
+            &wanted,
+            || {
+                asked.push(checked.exists());
+                if asked.len() == 1 {
+                    Some(SERVED)
+                } else {
+                    answer
+                }
+            },
+            number_asked_for,
+        );
+
+        assert!(
+            matches!(result, Err(MkfsError::NotStillServed { at: Asked::BeforeMade, served }) if served == answer),
+            "{result:?}"
+        );
+        // The second question comes after e2fsck has run.
+        assert_eq!(asked, [false, true]);
+    }
+}
+
+#[test]
+fn a_path_that_changed_during_the_make_is_not_made() {
+    for number in [None, Some(libc::makedev(259, 8))] {
+        let image = image(SIZE);
+        let mut asked = 0;
+
+        let result = make_while(
+            &image,
+            &wanted(),
+            || Some(SERVED),
+            |path| {
+                asked += 1;
+                if asked == 1 {
+                    number_asked_for(path)
+                } else {
+                    number
+                }
+            },
+        );
+
+        assert!(
+            matches!(
+                result,
+                Err(MkfsError::PathChanged {
+                    at: Asked::BeforeMade
+                })
+            ),
+            "{result:?}"
+        );
+    }
+}
+
+fn try_tools(args: &[String]) -> Result<(), MkfsError> {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    check_tools(&wanted(), SIZE, args, deadline, Child::kill)
+}
+
+#[test]
+fn mke2fs_must_know_every_feature_and_extended_option() {
+    let real = mke2fs_args(&wanted());
+    try_tools(&real).unwrap();
+
+    for (known, unknown) in [
+        ("metadata_csum", "metadata_csum,no_such_feature"),
+        ("nodiscard", "nodiscard,no_such_word"),
+    ] {
+        let args = real.clone().map(|arg| arg.replace(known, unknown));
+        let name = unknown.split(',').nth(1).unwrap();
+
+        let result = try_tools(&args);
+
+        assert!(
+            matches!(&result, Err(MkfsError::ToolRefused { tool: Tool::Mke2fs, output, .. }) if output.contains(name)),
+            "{result:?}"
+        );
+    }
+}
+
+#[test]
+fn a_read_back_with_other_features_is_refused() {
+    let made = image(SIZE);
+    make(&made, SIZE, &wanted(), Duration::from_secs(60)).unwrap();
+    let start = superblock_of(&made);
+    superblock::judge(&start, UUID, SIZE).unwrap();
+
+    // The compat, incompat and read-only compat feature words.
+    for word in [0x5C, 0x60, 0x64] {
+        let at = 1024 + word;
+        let mut one_more = start.clone();
+        one_more[at + 3] ^= 0x80;
+        let mut one_fewer = start.clone();
+        one_fewer[at] &= one_fewer[at] - 1;
+
+        for superblock in [one_more, one_fewer] {
+            let result = superblock::judge(&superblock, UUID, SIZE);
+
+            assert!(
+                matches!(&result, Err(error) if error.to_string().starts_with("other features")),
+                "{word:#x}: {result:?}"
+            );
+        }
+    }
+}
