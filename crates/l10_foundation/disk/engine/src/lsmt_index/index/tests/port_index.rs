@@ -715,3 +715,16 @@ fn a_later_larger_size_does_not_raise_the_size_of_an_index() {
     assert_eq!(stacked.mappings(), [sm(0, 2, 0)]);
     assert_eq!(stacked.size, Some(10));
 }
+
+/// A shared index keeps the size it is given also where it has no mapping past it,
+/// so a deeper index does not show through there.
+#[test]
+fn a_shared_index_that_ends_inside_its_size_hides_what_lies_past_the_size() {
+    let lower = Arc::new(ReadOnlyIndex::new(vec![sm(0, 8, 0)]).unwrap()).shared_with_size(16);
+    let deeper = ReadOnlyIndex::new(vec![sm(8, 16, 100)]).unwrap();
+    let merged = ReadOnlyIndex::merge(&[&lower, &deeper]).unwrap();
+    assert_eq!(merged.mappings(), [sm(0, 8, 0), sm_tag(8, 8, 100, 1)]);
+
+    // The size is recorded and no mapping lies past 32 sectors: the same index.
+    assert!(Arc::ptr_eq(&lower, &lower.clone().shared_with_size(32)));
+}
