@@ -1855,3 +1855,21 @@ async fn a_row_whose_layer_the_record_took_is_not_told() {
         process.stop().await;
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_register_that_is_about_to_go_out_is_not_missed_by_a_detach() {
+    let acts = ActsRuntime::new();
+    let world = World::new();
+    let one = volume(1);
+    world.serve(one, 70);
+    let process = world.start_with_acts_on(Some(acts.handle()));
+    pass(SECOND).await;
+    while !world.job_text(one).contains(r#""register_asked":true"#) {
+        acts.turn();
+        pass(SECOND).await;
+    }
+    assert!(world.times(one, Call::Register).is_empty());
+    process.moved(one, 0).unwrap();
+    assert_eq!(process.detach(one, 0), Ok(Detach::DoneClearUnknown));
+    process.stop().await;
+}
