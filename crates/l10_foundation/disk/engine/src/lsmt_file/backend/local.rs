@@ -13,6 +13,7 @@ use crate::lsmt_file::error::{Context, FileError, Result, ensure};
 use async_trait::async_trait;
 use bytes::Bytes;
 use nix::errno::Errno;
+use nix::fcntl::{FcntlArg, fcntl};
 use std::cmp::min;
 use std::fmt;
 use std::fs::{File, OpenOptions};
@@ -148,16 +149,7 @@ impl LocalFileBuilder {
                 .with_context(|| format!("truncate {} after direct io setup", path.display()))?;
         }
 
-        Ok(LocalFile {
-            inner: Arc::new(LocalFileInner {
-                path,
-                file,
-                direct_io: self.direct_io,
-                pool_writes: PoolWrites::default(),
-                #[cfg(test)]
-                write_calls: std::sync::atomic::AtomicU64::new(0),
-            }),
-        })
+        Ok(LocalFile::holding(path, file, self.direct_io))
     }
 }
 
@@ -232,6 +224,44 @@ impl LocalFile {
     /// had.
     pub fn builder() -> LocalFileBuilder {
         LocalFileBuilder::new()
+    }
+
+    /// A [`LocalFile`] over a file that is already open. The call opens, makes and cuts
+    /// nothing. `path` is only what errors and [`Self::path`] give. Direct I/O, with its
+    /// alignment rules, is on where the descriptor has the `O_DIRECT` flag; on a platform
+    /// without that open flag the file is buffered. A descriptor with `O_APPEND` is
+    /// refused.
+    ///
+    /// The flags are read once, in this call: no other holder of the descriptor, or of a
+    /// copy of it, may change them after the file is handed over. `O_APPEND` set later
+    /// makes a positioned write go to the end of the file without an error. Give regular
+    /// files only: the call does not look at the kind of the file, so a folder, a pipe or
+    /// a device is taken. A read-only or write-only descriptor is taken too; a write to
+    /// the first and a read of the second fail at use with `EBADF`.
+    pub fn from_file(file: File, path: PathBuf) -> Result<Self> {
+        let flags = fcntl(&file, FcntlArg::F_GETFL)
+            .with_context(|| format!("read the flags of {}", path.display()))?;
+        // Linux writes at the end of such a file, whatever offset the write names.
+        ensure!(
+            flags & libc::O_APPEND == 0,
+            "{} is open for append: a write would not go to its offset",
+            path.display()
+        );
+        let direct_io = sys::direct_io_open_flag().is_some_and(|flag| flags & flag != 0);
+        Ok(Self::holding(path, file, direct_io))
+    }
+
+    fn holding(path: PathBuf, file: File, direct_io: bool) -> Self {
+        Self {
+            inner: Arc::new(LocalFileInner {
+                path,
+                file,
+                direct_io,
+                pool_writes: PoolWrites::default(),
+                #[cfg(test)]
+                write_calls: std::sync::atomic::AtomicU64::new(0),
+            }),
+        }
     }
 
     /// Convenience: create-and-truncate (equivalent to the old `LocalFile::new`).

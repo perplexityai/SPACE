@@ -9,7 +9,7 @@ use super::port_readwrite_open::{
 use crate::lsmt_file::backend::local::LocalFile;
 use crate::lsmt_file::error::{Result, bail};
 use crate::lsmt_file::io::virtual_file::VirtualFile;
-use crate::lsmt_file::open_file_rw;
+use crate::lsmt_file::{open_file_ro, open_file_rw};
 use crate::lsmt_file::{LSMTFile, LSMTFileType, LayerInfo, RwLayout, create_file_rw};
 use crate::lsmt_index::format::{DiskSegmentMapping, NO_PHYSICAL_OFFSET};
 use crate::lsmt_index::index::{LogIndex, ReadOnlyIndex, Segment, SegmentMapping};
@@ -585,6 +585,29 @@ async fn a_whole_sector_with_no_record_is_never_read_and_the_next_write_goes_aft
     image[..4096].copy_from_slice(&pattern(4096, 39));
     image[4096..8192].copy_from_slice(&pattern(4096, 40));
     assert!(file.read_at(0, image.len()).await.unwrap() == image);
+}
+
+#[tokio::test]
+async fn a_torn_log_upper_is_sealed_with_every_block_and_no_digest() {
+    for tail in [1, 511, 513, 4095] {
+        for write in [false, true] {
+            let upper = torn(tail).await;
+            let file = upper.open(vec![]).await.unwrap();
+            let mut image = pattern(4096, 39);
+            image.resize(8192, 0);
+            if write {
+                file.write_at(4096, &pattern(4096, 40)).await.unwrap();
+                image[4096..].copy_from_slice(&pattern(4096, 40));
+            }
+            assert!(file.close_seal().await.unwrap().is_none(), "{tail} {write}");
+            drop(file);
+            let sealed = open_file_ro(upper.data.clone()).await.unwrap();
+            assert!(
+                sealed.read_at(0, 8192).await.unwrap() == image,
+                "{tail} {write}"
+            );
+        }
+    }
 }
 
 #[tokio::test]
