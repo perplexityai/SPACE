@@ -1550,6 +1550,30 @@ async fn a_tree_with_no_record_when_its_removal_looks_is_kept() {
     record_changes_before_its_removal_looks(None).await;
 }
 
+// The host booted while the volume was being written.
+#[tokio::test]
+async fn a_tree_of_another_boot_whose_record_is_not_at_rest_is_left() {
+    let rig = Rig::new();
+    let spec = rig.spec(1);
+    record_of(&rig, &spec, "boot-y", Phase::Serving);
+    let directory = rig.config.directory_of(spec.id);
+    let before = under(directory.clone());
+    let (supervisor, _) = rig.opened().await;
+    let done = supervisor.start().await.unwrap();
+    assert_eq!(under(directory), before);
+    let [kept] = done.kept.as_slice() else {
+        panic!("{done:?}");
+    };
+    assert_eq!(
+        (kept.volume, &kept.reason),
+        (spec.id, &KeptReason::FlushNotKnown)
+    );
+    assert_eq!(
+        (done.removed.len(), done.left.len(), done.no_record),
+        (0, 0, 0)
+    );
+}
+
 // A record of another boot that was restored into the wrong volume's
 // directory.
 #[tokio::test]
