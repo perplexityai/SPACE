@@ -35,7 +35,7 @@ use crate::lsmt_file::readonly::LSMTReadOnlyFile;
 use crate::lsmt_file::types::MAX_SEALED_INDEX_MAPPINGS;
 use crate::lsmt_index::format::{DiskSegmentMapping, HeaderTrailer, NO_PHYSICAL_OFFSET};
 use crate::lsmt_index::index::{
-    ComboIndex, LogIndex, MutableIndex, ReadOnlyIndex, Segment, SegmentMapping, compress_raw_index,
+    ComboIndex, LogIndex, MutableIndex, ReadOnlyIndex, Segment, SegmentMapping, push_merged,
 };
 
 /// Not in the ported source: the largest `max_io_size`, in bytes. One piece of a write is
@@ -67,12 +67,14 @@ struct InflightState {
     entries: Vec<InflightEntry>,
     exclusive_waiters: usize,
     exclusive_active: bool,
+    frozen: bool,
 }
 
 impl InflightState {
     fn has_conflict(&self, start: u64, end: u64, kind: InflightKind) -> bool {
         self.exclusive_active
-            || self.exclusive_waiters > 0
+            || (self.exclusive_waiters > 0 && !self.frozen)
+            || (self.frozen && kind == InflightKind::Write)
             || self.entries.iter().any(|e| {
                 (kind == InflightKind::Write || e.kind == InflightKind::Write)
                     && e.start < end
@@ -99,6 +101,11 @@ impl InflightState {
 /// Per-range concurrency controller for `HybridReadWrite` and `SparseReadWrite`
 /// uppers so disjoint writes run I/O concurrently without holding `LSMTFile::index`.
 /// Lock order: awaiting `InflightRanges` -> `LSMTFile::index` -> `InflightRanges::state`.
+///
+/// Not in the ported source: a seal freezes the writes instead of taking every range. The
+/// whole order with `LSMTFile::sync_lock` is: the freeze or every range of
+/// `InflightRanges` -> `sync_lock` -> `index`. No holder of `sync_lock` waits for a range,
+/// for every range or for the freeze.
 struct InflightRanges {
     state: parking_lot::Mutex<InflightState>,
     notify: Notify,
@@ -173,7 +180,7 @@ impl InflightRanges {
             notified.as_mut().enable();
             {
                 let mut state = self.state.lock();
-                if !state.exclusive_active && state.entries.is_empty() {
+                if !state.exclusive_active && !state.frozen && state.entries.is_empty() {
                     state.exclusive_waiters -= 1;
                     state.exclusive_active = true;
                     guard.active = true;
@@ -182,6 +189,57 @@ impl InflightRanges {
             }
             notified.await;
         }
+    }
+}
+
+impl InflightRanges {
+    /// Not in the ported source: refuses new writes a range, and gives every exclusive
+    /// caller a wait, until the answer is dropped; then waits until no write holds a
+    /// range. Reads do not wait for it and it does not wait for reads.
+    async fn freeze_writes(self: &Arc<Self>) -> InflightFreezeGuard {
+        let guard = loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let mut state = self.state.lock();
+                if !state.exclusive_active && !state.frozen {
+                    state.frozen = true;
+                    break InflightFreezeGuard {
+                        ranges: Arc::clone(self),
+                    };
+                }
+            }
+            notified.await;
+        };
+        // A read that waited behind an exclusive caller goes on now.
+        self.notify.notify_waiters();
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let written = !self
+                .state
+                .lock()
+                .entries
+                .iter()
+                .any(|e| e.kind == InflightKind::Write);
+            if written {
+                return guard;
+            }
+            notified.await;
+        }
+    }
+}
+
+struct InflightFreezeGuard {
+    ranges: Arc<InflightRanges>,
+}
+
+impl Drop for InflightFreezeGuard {
+    fn drop(&mut self) {
+        self.ranges.state.lock().frozen = false;
+        self.ranges.notify.notify_waiters();
     }
 }
 
@@ -303,6 +361,12 @@ async fn joined<T>(task: tokio::task::JoinHandle<Result<T>>) -> Result<T> {
         },
     }
 }
+
+/// The count of mappings that the seal takes from the index under one lock.
+const SEAL_WINDOW: usize = 4096;
+
+/// The count of records that the seal encodes and writes in one piece: 1 MiB of them.
+const SEAL_PIECE_RECORDS: usize = (1 << 20) / size_of::<DiskSegmentMapping>();
 
 /// The largest chunk of one preallocation, in bytes.
 const MAX_PREALLOC_CHUNK: u64 = 1 << 30;
@@ -1854,11 +1918,28 @@ impl LSMTFile {
     }
 
     /// Makes the data file of this upper a sealed layer file: the index of the upper and
-    /// a trailer block go after the data. The call first waits for a `sync` that runs, and
-    /// is refused, with nothing written, when a sync of this file has failed. From there
-    /// on the file takes no write, also when the call fails or is dropped; a second call
-    /// is refused. The call waits for every write in flight. It does not sync: until the
-    /// caller has synced the data file, a crash can lose the seal.
+    /// a trailer block go after the data. It does not sync: until the caller has synced the
+    /// data file, a crash can lose the seal. Reads go on while it runs.
+    ///
+    /// The caller calls it after [`Self::sync_for_undo`] with a time limit has succeeded,
+    /// and lets no write in from that call until the seal has ended. This call has no time
+    /// limit of its own: it waits without limit for a write in flight and for a call on a
+    /// file that hangs.
+    ///
+    /// The call first waits for the writes in flight and for a `sync` that runs; a write
+    /// that comes then waits too. A drop of the call in these waits changes nothing: the
+    /// waiting writes go on, and the call can be made again. After them the call is refused
+    /// where a sync of this file has failed or the file is sealed already, with nothing
+    /// written. Otherwise the file is sealed from there on: it takes no write, also when
+    /// the call fails, and the seal runs in a task of its own, which a drop of the call
+    /// does not stop. A caller that has dropped the call learns which of the two it was
+    /// from [`Self::sync_for_undo`] on this object: it waits for the task and then answers
+    /// that the file is sealed, or it succeeds and nothing was changed. After a seal that
+    /// ran, [`open_file_ro`](super::stack::open_file_ro) on the data file opens a layer only
+    /// where the whole end of the file is there; the digest of a dropped call is lost.
+    /// Where the process dies during the seal, the data file can hold nothing of it, a part
+    /// or all of it: [`undo_unfinished_seal`] with the lengths of `sync_for_undo` takes it
+    /// off.
     ///
     /// Gives `Ok` only after the sealed data file has opened as a layer: its header, its
     /// trailer and its index are read back. A call that fails there leaves the file as
@@ -1875,10 +1956,10 @@ impl LSMTFile {
         self.seal_at_most(MAX_SEALED_INDEX_MAPPINGS).await
     }
 
-    /// For tests: a caller waits for every range.
+    /// For tests: a seal has frozen the writes.
     #[cfg(all(test, target_os = "linux"))]
-    pub(super) fn waits_for_every_range(&self) -> bool {
-        self.inflight.state.lock().exclusive_waiters > 0
+    pub(super) fn writes_are_frozen(&self) -> bool {
+        self.inflight.state.lock().frozen
     }
 
     /// Syncs the file and gives the length of its data file and of its index file, for
@@ -1936,7 +2017,11 @@ impl LSMTFile {
 
     /// [`Self::close_seal`] for an index of at most `limit` records.
     pub(super) async fn seal_at_most(&self, limit: u64) -> Result<Option<LayerDescriptor>> {
-        // The lock is taken first, so that no await is between the checks and the flag.
+        // Not in the ported source, which sets the flag first and then takes every range:
+        // here the writes are frozen first, so that a drop in a wait changes nothing, and
+        // reads go on. Then the lock of `sync`, with no await from there to the task of
+        // the seal.
+        let frozen = self.inflight.freeze_writes().await;
         {
             let _no_sync = self.sync_lock.lock().await;
             self.ensure_not_replaced()?;
@@ -1954,12 +2039,11 @@ impl LSMTFile {
             );
         }
         self.writeback.disable();
-        let exclusive = self.inflight.acquire_exclusive().await;
         // Not in the ported source: after a failed append to the index file the file is
         // to be opened again, as for a write.
         self.check_index_appends()?;
         // Not in the ported source, where the caller's future writes: the seal writes in a
-        // task that is counted like that of a write and holds the whole range to its end,
+        // task that is counted like that of a write and keeps the writes frozen to its end,
         // so an open of the same files waits for a seal that was dropped.
         let file = Self {
             state: Arc::clone(&self.state),
@@ -1967,7 +2051,7 @@ impl LSMTFile {
         let counted = WriteTask::count(&self.write_tasks);
         joined(tokio::spawn(async move {
             let _counted = counted;
-            let _exclusive = exclusive;
+            let _frozen = frozen;
             file.write_seal(limit).await
         }))
         .await
@@ -1984,26 +2068,36 @@ impl LSMTFile {
 
         let virtual_size = self.virtual_size.load(Ordering::Acquire);
         let end_blk = virtual_size.div_ceil(ALIGNMENT);
+        // Not in the ported source, which lists every mapping under one lock of the index
+        // and merges after: the list is walked in windows, so that neither the lock nor the
+        // thread is held for the whole walk, and merged while it grows. No write runs, so
+        // the mappings stay as they are. A window ends where a mapping starts, or at a
+        // multiple of 4,294,967,295 sectors, the largest query.
         let mut compact_index = Vec::new();
-        {
-            let idx = self.index.read().await;
-            // Not in the ported source: one query for each 4,294,967,295 sectors.
-            let mut blk = 0;
-            while blk < end_blk {
-                let count = u32::try_from(end_blk - blk).unwrap_or(u32::MAX);
-                idx.upper
-                    .lookup(Segment::new(blk, count), &mut compact_index);
-                blk += u64::from(count);
+        let mut window = Vec::new();
+        let mut blk = 0;
+        while blk < end_blk {
+            let query_max = u64::from(u32::MAX);
+            let mut end = end_blk.min((blk / query_max + 1) * query_max);
+            {
+                let idx = self.index.read().await;
+                if let Some(next) = idx.upper.offset_after(blk, SEAL_WINDOW) {
+                    end = end.min(next);
+                }
+                let count = u32::try_from(end - blk).unwrap_or(u32::MAX);
+                idx.upper.lookup(Segment::new(blk, count), &mut window);
             }
-        }
-        for m in &mut compact_index {
-            m.tag = 0;
-            if m.zeroed {
-                m.moffset = NO_PHYSICAL_OFFSET;
+            for mut m in window.drain(..) {
+                m.tag = 0;
+                if m.zeroed {
+                    m.moffset = NO_PHYSICAL_OFFSET;
+                }
+                // Not in the ported source: mappings that are adjacent become one record.
+                push_merged(&mut compact_index, m);
             }
+            blk = end;
+            tokio::task::yield_now().await;
         }
-        // Not in the ported source: mappings that are adjacent become one record.
-        compress_raw_index(&mut compact_index);
         ensure_index_fits(compact_index.len(), limit)?;
 
         // Append the sealed index right after committed data. For hybrid uppers
@@ -2047,6 +2141,9 @@ impl LSMTFile {
         {
             self.rw_data_file.truncate(final_size).await?;
         }
+
+        // The read-back makes its own list of the records.
+        drop(compact_index);
 
         // Not in the ported source, which reads nothing back: the answer is `Ok` only
         // for a file that opens as a layer.
@@ -2360,22 +2457,29 @@ pub(super) async fn write_layer_tail(
     mappings: &[SegmentMapping],
     tracker: &mut Option<AppendDigestTracker>,
 ) -> Result<u64> {
-    let mut index_bytes = Vec::with_capacity(mappings.len() * size_of::<DiskSegmentMapping>());
-    for m in mappings {
-        let dm = DiskSegmentMapping::from_memory(m)?;
-        index_bytes.extend_from_slice(dm.as_bytes());
+    // Not in the ported source, which encodes all records and writes them in one call:
+    // the records go out in pieces, so that no encode or write is as long as the index.
+    let mut index_bytes = Vec::new();
+    let mut records_len = 0u64;
+    for piece in mappings.chunks(SEAL_PIECE_RECORDS) {
+        index_bytes.clear();
+        for m in piece {
+            let dm = DiskSegmentMapping::from_memory(m)?;
+            index_bytes.extend_from_slice(dm.as_bytes());
+        }
+
+        let remainder = index_bytes.len() % ALIGNMENT_USIZE;
+        if remainder != 0 {
+            let pad = ALIGNMENT_USIZE - remainder;
+            index_bytes.extend(vec![0xff; pad]);
+        }
+
+        write_whole(file, index_offset + records_len, &index_bytes).await?;
+        LSMTFile::absorb_seal_bytes(tracker, index_offset + records_len, &index_bytes);
+        records_len += index_bytes.len() as u64;
     }
 
-    let remainder = index_bytes.len() % ALIGNMENT_USIZE;
-    if remainder != 0 {
-        let pad = ALIGNMENT_USIZE - remainder;
-        index_bytes.extend(vec![0xff; pad]);
-    }
-
-    write_whole(file, index_offset, &index_bytes).await?;
-    LSMTFile::absorb_seal_bytes(tracker, index_offset, &index_bytes);
-
-    let mut trailer_offset = index_offset + index_bytes.len() as u64;
+    let mut trailer_offset = index_offset + records_len;
     if !trailer_offset.is_multiple_of(4096) {
         let pad_len = 4096 - (trailer_offset % 4096);
         let pad = vec![0u8; pad_len as usize];

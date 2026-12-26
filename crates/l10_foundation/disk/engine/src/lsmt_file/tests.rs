@@ -13,6 +13,8 @@ mod carried_readonly;
 mod carried_readwrite;
 mod port_digest;
 mod port_file;
+#[cfg(target_os = "linux")]
+mod port_freeze;
 mod port_header;
 mod port_io;
 #[cfg(target_os = "linux")]

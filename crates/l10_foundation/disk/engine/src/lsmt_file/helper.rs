@@ -573,7 +573,11 @@ async fn load_index(
     let read = file.read_at_into(offset, &mut raw_bytes).await?;
     ensure!(read >= size_bytes, "Index file too short");
 
-    mappings_of(&raw_bytes, count, reset_tag)
+    // Not in the ported source, which parses on the runtime thread: an index of millions of
+    // records would hold the thread for as long.
+    tokio::task::spawn_blocking(move || mappings_of(&raw_bytes, count, reset_tag))
+        .await
+        .context("parse the index")?
 }
 
 /// The mappings that the `count` records in `raw_bytes` hold.

@@ -88,7 +88,7 @@ async fn a_seal_waits_for_the_range_of_a_dropped_write_in_place() {
     let poll = seal.as_mut().poll(&mut Context::from_waker(Waker::noop()));
     assert!(poll.is_pending());
     assert!(
-        file.waits_for_every_range(),
+        file.writes_are_frozen(),
         "the seal does not wait for the range of the write"
     );
     data.release.notify_one();
