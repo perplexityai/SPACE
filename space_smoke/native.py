@@ -253,7 +253,7 @@ class NativeSandboxFactory:
     def set_network_policy(
         self, sandbox_id: str, policy: Mapping[str, object]
     ) -> None:
-        """Replace a sandbox policy through PATCH and await reconciliation."""
+        """Wait for the PATCH operation, not for gateway enforcement."""
 
         response = self._json_request(
             "PATCH",
