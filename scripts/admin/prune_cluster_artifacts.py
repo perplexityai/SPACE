@@ -746,6 +746,64 @@ def load_sandbox_manager_pods(args: argparse.Namespace) -> dict[str, ManagerPod]
     return managers
 
 
+def table_present(args: argparse.Namespace, table: str) -> bool:
+    rows = psql_csv_query(
+        args,
+        f"SELECT (to_regclass({sql_literal(table)}) IS NOT NULL)::text AS present",
+    )
+    return any(row["present"] == "true" for row in rows)
+
+
+def volume_held_sandboxes(args: argparse.Namespace) -> set[str]:
+    """Sandboxes with an open volume attachment or mount.
+
+    Deleting one here would drop the sandbox while a volume, and maybe the only
+    copy of its unsaved writes, still depends on it. It is deleted through the
+    API instead.
+    """
+    held: set[str] = set()
+    for table, still_open in (
+        ("volume_attachments", "detached_at IS NULL"),
+        ("sandbox_mounts", "unmounted_at IS NULL AND volume_id IS NOT NULL"),
+    ):
+        if table_present(args, table):
+            rows = psql_csv_query(
+                args,
+                f"SELECT DISTINCT sandbox_id::text AS sandbox_id FROM {table} WHERE {still_open}",
+            )
+            held.update(row["sandbox_id"] for row in rows)
+    return held
+
+
+def volume_writer_guard(args: argparse.Namespace) -> str:
+    """SQL that keeps the runs a sandbox needs while a write to a volume is unsaved.
+
+    A write attachment that is still open is not saved: the volume store ends
+    one only after its save, or when it is given up. Its runs are the newest
+    one at or before the attach and every later one; with none before, all of
+    them. Empty where the volume tables do not exist.
+    """
+    if not table_present(args, "volume_attachments"):
+        return ""
+    return """
+      AND NOT EXISTS (
+          SELECT 1
+          FROM volume_attachments a
+          WHERE a.sandbox_id = e.sandbox_id
+            AND a.access = 'write'
+            AND a.detached_at IS NULL
+            AND e.generation >= COALESCE(
+                (
+                    SELECT MAX(s.generation)
+                    FROM sandbox_k8s_executions s
+                    WHERE s.sandbox_id = a.sandbox_id
+                      AND s.created_at <= a.created_at
+                ),
+                e.generation
+            )
+      )"""
+
+
 def old_generation_rows(args: argparse.Namespace) -> list[dict[str, str]]:
     query = f"""
 WITH latest AS (
@@ -763,7 +821,7 @@ SELECT e.sandbox_id::text AS sandbox_id,
 FROM sandbox_k8s_executions e
 JOIN latest l USING (sandbox_id)
 WHERE e.generation < l.latest_generation
-  AND e.active = false
+  AND e.active = false{volume_writer_guard(args)}
 ORDER BY e.created_at, e.sandbox_id, e.generation
 {oldest_limit_clause(args)}
 """
@@ -852,7 +910,7 @@ WITH deleted AS (
           SELECT MAX(generation)
           FROM sandbox_k8s_executions
           WHERE sandbox_id = e.sandbox_id
-      )
+      ){volume_writer_guard(args)}
     RETURNING e.sandbox_id::text, e.generation, e.pod_name
 )
 INSERT INTO deleted_old_generations
@@ -1576,7 +1634,12 @@ WHERE s.updated_at < TIMESTAMPTZ {sql_literal(cutoff)}
 ORDER BY s.updated_at, s.id
 {oldest_limit_clause(args)}
 """
-    return psql_csv_query(args, query)
+    rows = psql_csv_query(args, query)
+    held = volume_held_sandboxes(args) if rows else set()
+    for row in rows:
+        if row["sandbox_id"] in held:
+            row["volume_hold"] = "open_volume_attachment_or_mount"
+    return rows
 
 
 def snapshot_storage_rows(
@@ -1631,6 +1694,9 @@ def classify_sandbox_candidates(
         elif sandbox_id in live_sandbox_ids:
             decision = "skip"
             reason = "live_kubernetes_pod_by_sandbox_id"
+        elif row.get("volume_hold"):
+            decision = "skip"
+            reason = row["volume_hold"]
         elif sandbox_id in storage_blocking_reasons:
             decision = "skip"
             reason = f"snapshot_storage_not_sweepable:{storage_blocking_reasons[sandbox_id]}"
@@ -1879,6 +1945,24 @@ WHERE s.updated_at < TIMESTAMPTZ {sql_literal(cutoff)}
             WHERE sweepable.id = ssl.id
         )
   );
+DO $$
+BEGIN
+    IF to_regclass('volume_attachments') IS NOT NULL THEN
+        DELETE FROM deletable_sandboxes
+        WHERE id IN (
+            SELECT sandbox_id FROM volume_attachments WHERE detached_at IS NULL
+        );
+    END IF;
+    IF to_regclass('sandbox_mounts') IS NOT NULL THEN
+        DELETE FROM deletable_sandboxes
+        WHERE id IN (
+            SELECT sandbox_id
+            FROM sandbox_mounts
+            WHERE unmounted_at IS NULL AND volume_id IS NOT NULL
+        );
+    END IF;
+END
+$$;
 UPDATE sandboxes
 SET placement = 'unplaced',
     active_node_id = NULL,
@@ -1987,6 +2071,9 @@ def run_old_sandboxes(args: argparse.Namespace, *, node_cache_only: bool = False
     eprint(f"audit directory: {out}")
 
     if node_cache_only:
+        # Asked again: an attach may have followed the listing.
+        held = volume_held_sandboxes(args) if selected else set()
+        selected = [c for c in selected if c.sandbox_id not in held]
         node_results = run_node_cleanup(args, selected)
         write_csv(
             out / "old_sandboxes_node_cleanup.csv",
