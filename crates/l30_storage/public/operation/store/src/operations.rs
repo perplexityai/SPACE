@@ -1317,7 +1317,8 @@ where
 
 /// Record `operation_id`, running under `claim_token`, succeeded with
 /// `progress_message` and `result_json`, releasing the claim and dropping a
-/// sandbox create's federated service grant. `false` means the claim was
+/// sandbox create's federated service grant. A `result_json` of JSON null is
+/// a success with no result: the row keeps none. `false` means the claim was
 /// lost, and nothing changed.
 pub async fn complete_claimed(
     executor: impl Executor<'_>,
@@ -1353,7 +1354,7 @@ pub async fn complete_claimed_with_duration(
              claim_token = '',
              completed_at = NOW(),
              progress_message = $4,
-             result_json = $5,
+             result_json = NULLIF($5, 'null'::jsonb),
              payload_json = CASE WHEN kind = 'create_sandbox'
                  THEN payload_json #- '{federated_create,service_grant_base64}'::text[]
                  ELSE payload_json END,

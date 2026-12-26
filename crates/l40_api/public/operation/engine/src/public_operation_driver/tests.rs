@@ -1,6 +1,8 @@
 use pplx_space_accounts::OrgId;
 use pplx_space_db_test_fixtures::{SEED_ORG_ID, TestDbResult, pg_test_db};
+use pplx_space_postgres_pool::Executor as _;
 use pplx_space_public_api::OperationTargetType;
+use pplx_space_sql_locator::sql;
 
 use super::*;
 use crate::public_operations::{
@@ -254,6 +256,122 @@ async fn each_exit_of_an_execution_returns_how_it_ended() -> TestDbResult<()> {
             assert_eq!(ended, outcome, "{exit}");
             assert_eq!(report, expected, "{exit}");
         }
+    }
+    Ok(())
+}
+
+/// Renewals that fall due when the test says so.
+struct RenewalsByHand(tokio::sync::mpsc::UnboundedReceiver<()>);
+
+impl RenewalClock for RenewalsByHand {
+    async fn due(&mut self) {
+        if self.0.recv().await.is_none() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+/// An execution may hold the row of its operation, and a renewal that falls
+/// due meanwhile waits for that row. The execution runs on and lets go of it.
+/// A driver that stands still on the renewal never lets it: the two wait for
+/// each other.
+#[tokio::test]
+async fn a_renewal_that_waits_for_the_row_of_the_execution_does_not_stop_the_execution()
+-> TestDbResult<()> {
+    let db = pg_test_db().await?;
+    let store = PublicOperationStore::new(db.pool.clone());
+    let (claim_token, operation) = claimed(
+        &store,
+        OperationKind::WakeSandbox,
+        "sbx_renewed_while_it_holds_the_row",
+    )
+    .await?;
+    let (fall_due, due) = tokio::sync::mpsc::unbounded_channel();
+    let execution = async {
+        let mut tx = store.db().begin().await.expect("a transaction begins");
+        sqlx::query(sql!(
+            "SELECT 1 FROM public_operations WHERE operation_id = $1 FOR UPDATE"
+        ))
+        .bind(operation.id.as_uuid())
+        .execute((&mut tx).into_sqlx())
+        .await
+        .expect("the row is locked");
+        // The commit comes only once the renewal waits for the row.
+        fall_due.send(()).expect("the driver holds the renewals");
+        crate::test_support::wait_until_blocked_by(&mut tx)
+            .await
+            .expect("a renewal waits for the row");
+        tx.commit().await.expect("the transaction commits");
+        "the answer"
+    };
+
+    let executed = tokio::time::timeout(
+        Duration::from_secs(30),
+        run_under_renewed_claim(
+            &store,
+            &claim_token,
+            &operation,
+            RenewalsByHand(due),
+            execution,
+        ),
+    )
+    .await
+    .map_err(|_| "the execution and the renewal wait for each other")??;
+
+    assert_eq!(executed, Some("the answer"));
+    Ok(())
+}
+
+/// A success that ends with JSON null has no result: the row holds none and
+/// the operation reads as succeeded with no result. A row that already holds
+/// JSON null reads the same way.
+#[tokio::test]
+async fn a_success_that_ends_with_json_null_is_stored_and_read_with_no_result() -> TestDbResult<()>
+{
+    let db = pg_test_db().await?;
+    let store = PublicOperationStore::new(db.pool.clone());
+    let (claim_token, operation) = claimed(
+        &store,
+        OperationKind::WakeSandbox,
+        "sbx_succeeds_with_no_result",
+    )
+    .await?;
+    let result = OperationExecutionResult {
+        result_json: Some(serde_json::Value::Null),
+        ..executed(OperationState::Succeeded).await
+    };
+    drive_claimed_operation(
+        store.clone(),
+        claim_token,
+        OperationExecutionConfig::default(),
+        operation.clone(),
+        OperationExecutor::Dispatcher,
+        std::future::ready(result),
+    )
+    .await?;
+    let stores_none = sqlx::query_scalar::<_, bool>(sql!(
+        "SELECT result_json IS NULL FROM public_operations WHERE operation_id = $1"
+    ))
+    .bind(operation.id.as_uuid())
+    .fetch_one(&db.pool)
+    .await?;
+    assert!(stores_none);
+
+    for stored in ["NULL", "JSON null"] {
+        if stored == "JSON null" {
+            sqlx::query(sql!(
+                "UPDATE public_operations SET result_json = 'null'::jsonb WHERE operation_id = $1"
+            ))
+            .bind(operation.id.as_uuid())
+            .execute(&db.pool)
+            .await?;
+        }
+        let record = store
+            .fetch_operation(operation.org_id, operation.id)
+            .await?
+            .ok_or("the operation exists")?;
+        assert_eq!(record.state, OperationState::Succeeded);
+        assert_eq!(record.result, None, "{stored}");
     }
     Ok(())
 }

@@ -1975,6 +1975,8 @@ pub struct CompleteClaimedPublicOperation {
     pub claim_token: String,
     pub operation_id: OperationId,
     pub progress_message: String,
+    /// The result of the operation, or JSON null for a success that has
+    /// none: the operation is then stored, and read, with no result.
     pub result_json: serde_json::Value,
 }
 
@@ -3201,6 +3203,8 @@ fn public_operation_record(
         terminal_error: row.terminal_error_json,
         result: row
             .result_json
+            // JSON null is no result, also in a row that already holds it.
+            .filter(|result| !result.is_null())
             .map(serde_json::from_value::<PublicOperationResult>)
             .transpose()
             .map_err(PublicOperationStoreError::InvalidStoredResult)?,

@@ -476,6 +476,62 @@ where
     report
 }
 
+/// When the claim of a running execution is renewed.
+trait RenewalClock {
+    /// Waits until the next renewal is due. A wait that is dropped loses no
+    /// renewal.
+    async fn due(&mut self);
+}
+
+impl RenewalClock for tokio::time::Interval {
+    async fn due(&mut self) {
+        self.tick().await;
+    }
+}
+
+/// Run `execution` to its end and renew the claim each time `renewals` has
+/// one due. `None` means that the claim is lost: another claimant owns the
+/// operation.
+async fn run_under_renewed_claim<F>(
+    store: &PublicOperationStore,
+    claim_token: &str,
+    operation: &ClaimedPublicOperation,
+    mut renewals: impl RenewalClock,
+    execution: F,
+) -> Result<Option<F::Output>, PublicOperationStoreError>
+where
+    F: Future,
+{
+    let mut execution = std::pin::pin!(execution);
+    loop {
+        tokio::select! {
+            executed = &mut execution => return Ok(Some(executed)),
+            () = renewals.due() => {}
+        }
+        let started = Instant::now();
+        // The execution runs on while the store answers the renewal. A
+        // renewal waits for the row of the operation, and an execution may
+        // hold that row: one that stood still meanwhile would never let go
+        // of it, and the two would wait for each other.
+        let renewed = tokio::select! {
+            biased;
+            executed = &mut execution => return Ok(Some(executed)),
+            renewed = store.renew_claimed_operation(claim_token, operation) => renewed?,
+        };
+        tracing::info!(
+            operation_id = %operation.id,
+            claim_generation = operation.claim_generation,
+            phase = "claim_renewal",
+            result = if renewed { "renewed" } else { "lost" },
+            elapsed_ms = started.elapsed().as_millis(),
+            "public operation lease renewal completed"
+        );
+        if !renewed {
+            return Ok(None);
+        }
+    }
+}
+
 /// The execution half of [`drive_claimed_operation`]: run `execution` under
 /// the renewed claim, then record its result. Every exit returns how the
 /// execution ended beside the report of what it recorded.
@@ -495,33 +551,20 @@ where
     let api_product_label = api_product.as_str();
     let kind = operation.kind;
     let attempts = operation.attempts;
-    let renew_every = claim_renewal_interval(config.claim_stale_after);
-    let mut renewal = tokio::time::interval(renew_every);
-    renewal.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    renewal.tick().await;
-    let mut execution = Box::pin(execution);
-    let result = loop {
-        tokio::select! {
-            result = &mut execution => break result,
-            _ = renewal.tick() => {
-                let started = Instant::now();
-                let renewed = store
-                    .renew_claimed_operation(&claim_token, &operation)
-                    .await?;
-                tracing::info!(
-                    operation_id = %operation_id,
-                    claim_generation = operation.claim_generation,
-                    phase = "claim_renewal",
-                    result = if renewed { "renewed" } else { "lost" },
-                    elapsed_ms = started.elapsed().as_millis(),
-                    "public operation lease renewal completed"
-                );
-                // Another claimant owns the operation: nothing to record.
-                if !renewed {
-                    return Ok((TickReport::default(), ExecutionOutcome::Lost));
-                }
-            }
-        }
+    let mut renewals = tokio::time::interval(claim_renewal_interval(config.claim_stale_after));
+    renewals.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    renewals.tick().await;
+    let Some(result) = run_under_renewed_claim(
+        &store,
+        &claim_token,
+        &operation,
+        renewals,
+        Box::pin(execution),
+    )
+    .await?
+    else {
+        // Another claimant owns the operation: nothing to record.
+        return Ok((TickReport::default(), ExecutionOutcome::Lost));
     };
     let mut report = TickReport::default();
     // The outcome this claim recorded, or `None` if the claim was lost first.
