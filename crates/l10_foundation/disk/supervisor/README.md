@@ -67,7 +67,9 @@ own process as a library.
   other numbers after the open, or whose program no longer says our ID and tag;
   `ThreadSync` also refuses what is not a block device with the endpoint's
   numbers. A volume whose record is failed is refused with its reason. A
-  serve repeated after its program is gone ends the old device first.
+  serve repeated after its program is gone ends the old device first, and
+  the device that is made then has a new owner tag: an end of the old one that
+  had no answer can still come, and it ends nothing of the new one.
 - A record that another holds locked for too long is busy, and nothing was
   changed. A serve makes the move to serving again while the start has time
   left, and after that answers busy with the program left running. A clean
