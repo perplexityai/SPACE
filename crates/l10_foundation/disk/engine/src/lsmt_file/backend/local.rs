@@ -106,7 +106,24 @@ impl LocalFileBuilder {
 
     /// Open the file at the given path with the configured options.
     pub fn open(self, path: impl AsRef<Path>) -> Result<LocalFile> {
-        let path = path.as_ref().to_path_buf();
+        self.open_asking(path.as_ref(), sys::direct_io_alignment)
+    }
+
+    /// [`Self::open`], where `ask` gives the alignment that direct I/O on the opened file
+    /// needs, if the system reports it.
+    pub(crate) fn open_asking(
+        self,
+        path: &Path,
+        ask: impl FnOnce(&File) -> Option<(u32, u32)>,
+    ) -> Result<LocalFile> {
+        let path = path.to_path_buf();
+        if self.truncate && !self.write {
+            let refused = std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "truncate needs write access",
+            );
+            return Err(refused).with_context(|| format!("open {}", path.display()));
+        }
         let mut options = OpenOptions::new();
         options
             .read(self.read)
@@ -121,20 +138,17 @@ impl LocalFileBuilder {
             options.custom_flags(flag);
         }
 
-        // Where direct I/O is set up after the open, the setup can fail. A file must not
-        // be emptied by an open that then returns an error, so there the open call does
-        // not truncate and the cut to length 0 comes after the setup.
-        let truncate_after_setup = truncate_after_direct_io_setup(
-            self.truncate,
-            self.direct_io,
-            sys::direct_io_open_flag().is_some(),
-        );
+        // With direct I/O the open can still be refused once the file is open, and a file must
+        // not be emptied by an open that returns an error. So there the open call does not
+        // truncate, and the cut to length 0 comes after the checks.
+        let truncate_after_setup = truncate_after_direct_io_setup(self.truncate, self.direct_io);
         if truncate_after_setup {
             options.truncate(false);
         }
 
         let file = options.open(&path)?;
         if self.direct_io {
+            check_direct_io_alignment(&path, ask(&file))?;
             // Platforms with no open-time flag finish the job here (macOS
             // `fcntl(F_NOCACHE)`). Propagating the failure rather than quietly
             // handing back a cached file keeps `direct_io(true)` meaning one
@@ -143,7 +157,13 @@ impl LocalFileBuilder {
             sys::enable_direct_io(&file)
                 .with_context(|| format!("enable direct io on {}", path.display()))?;
         }
-        if truncate_after_setup {
+        // Only a regular file is cut, as with `O_TRUNC`.
+        if truncate_after_setup
+            && file
+                .metadata()
+                .with_context(|| format!("stat {}", path.display()))?
+                .is_file()
+        {
             file.set_len(0)
                 .with_context(|| format!("truncate {} after direct io setup", path.display()))?;
         }
@@ -153,6 +173,7 @@ impl LocalFileBuilder {
                 path,
                 file,
                 direct_io: self.direct_io,
+                writable: self.write,
                 pool_writes: PoolWrites::default(),
                 #[cfg(test)]
                 write_calls: std::sync::atomic::AtomicU64::new(0),
@@ -161,17 +182,58 @@ impl LocalFileBuilder {
     }
 }
 
-/// Whether [`LocalFileBuilder::open`] cuts the file to length 0 after the setup of direct
-/// I/O, and not in the open call.
-///
-/// It does so only where the caller asks for `truncate` and for `direct_io` and the
-/// platform has no open flag for direct I/O. In every other case the open call truncates.
-pub(crate) fn truncate_after_direct_io_setup(
-    truncate: bool,
-    direct_io: bool,
-    has_direct_io_open_flag: bool,
-) -> bool {
-    truncate && direct_io && !has_direct_io_open_flag
+/// Refuses direct I/O on a file that needs more than [`DIRECT_IO_ALIGNMENT`]. `reported` is
+/// the alignment of memory and of offsets that the system reports for the file, if it does.
+pub(crate) fn check_direct_io_alignment(path: &Path, reported: Option<(u32, u32)>) -> Result<()> {
+    let Some((memory, offset)) = reported else {
+        return Ok(());
+    };
+    ensure!(
+        memory.max(offset) as usize <= DIRECT_IO_ALIGNMENT,
+        "direct I/O on {} needs an alignment of {memory} bytes for memory and {offset} for \
+         offsets; only {DIRECT_IO_ALIGNMENT} is supported",
+        path.display()
+    );
+    Ok(())
+}
+
+/// Whether [`LocalFileBuilder::open`] cuts the file to length 0 after the checks and the
+/// setup of direct I/O, and not in the open call.
+fn truncate_after_direct_io_setup(truncate: bool, direct_io: bool) -> bool {
+    truncate && direct_io
+}
+
+/// Read into `buf` with `pread`, from `offset` on, and return the count of bytes read. The
+/// read ends when `buf` is full, when `pread` gives 0, and after a count that is not a
+/// multiple of `unit`. A direct read gives the sector as `unit`: the next `pread` would
+/// start inside a sector, which direct I/O can refuse with `EINVAL`. A buffered read gives 1.
+pub(crate) fn read_in_units(
+    offset: u64,
+    buf: &mut [u8],
+    unit: usize,
+    mut pread: impl FnMut(&mut [u8], u64) -> std::io::Result<usize>,
+) -> Result<usize> {
+    let mut read = 0;
+    while read < buf.len() {
+        let read_offset = offset
+            .checked_add(read as u64)
+            .context("read_up_to_at offset overflow")?;
+        let (_, rest) = buf.split_at_mut(read);
+        match pread(rest, read_offset) {
+            Ok(0) => break,
+            Ok(n) => {
+                read += n;
+                if !n.is_multiple_of(unit) {
+                    break;
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {
+                continue;
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(read)
 }
 
 /// The pool tasks of one [`LocalFile`] that change the file and have not ended.
@@ -205,6 +267,9 @@ struct LocalFileInner {
     path: PathBuf,
     file: File,
     direct_io: bool,
+    /// Whether the file was opened with `write`. The descriptor is not asked: on macOS an
+    /// open of `/dev/fd/N` duplicates the descriptor `N` with the access that it has.
+    writable: bool,
     pool_writes: PoolWrites,
     /// Test-only probe counting synchronous positional-write submissions (the
     /// buffered small-write fast path plus explicit sync-pwrite calls).
@@ -212,6 +277,8 @@ struct LocalFileInner {
     write_calls: std::sync::atomic::AtomicU64,
 }
 
+/// A started write, discard or preallocation runs to its end even if the caller stops waiting
+/// for it, so a caller that repairs the same range must wait for it.
 pub struct LocalFile {
     inner: Arc<LocalFileInner>,
 }
@@ -311,6 +378,19 @@ impl LocalFileInner {
         self.write_calls.load(std::sync::atomic::Ordering::SeqCst)
     }
 
+    /// Refuses a change of a file that was not opened for writing, by the name of the call.
+    fn require_write(&self, op: &str) -> Result<()> {
+        if self.writable {
+            return Ok(());
+        }
+        Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)).with_context(|| {
+            format!(
+                "LocalFile {op} refused: {} was not opened for writing",
+                self.path.display()
+            )
+        })
+    }
+
     fn to_off_t(offset: u64) -> Result<libc::off_t> {
         libc::off_t::try_from(offset).context(format!("offset {offset} does not fit in off_t"))
     }
@@ -318,23 +398,8 @@ impl LocalFileInner {
     /// Read as most `buf.len()` bytes into `buf`.
     ///
     /// Return the number of read bytes.
-    fn read_into_at(file: &File, offset: u64, buf: &mut [u8]) -> Result<usize> {
-        let mut read = 0;
-        while read < buf.len() {
-            let read_offset = offset
-                .checked_add(read as u64)
-                .context("read_up_to_at offset overflow")?;
-            let (_, rest) = buf.split_at_mut(read);
-            match file.read_at(rest, read_offset) {
-                Ok(0) => break,
-                Ok(n) => read += n,
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {
-                    continue;
-                }
-                Err(error) => return Err(error.into()),
-            }
-        }
-        Ok(read)
+    fn read_into_at(file: &impl FileExt, offset: u64, buf: &mut [u8]) -> Result<usize> {
+        read_in_units(offset, buf, 1, |rest, at| file.read_at(rest, at))
     }
 
     fn align_down(value: u64, alignment: u64) -> u64 {
@@ -372,7 +437,12 @@ impl LocalFileInner {
         let aligned_len = usize::try_from(aligned_end.saturating_sub(aligned_offset))
             .context("aligned read length overflow")?;
         let mut buffer = AlignedBuffer::new(aligned_len, DIRECT_IO_ALIGNMENT)?;
-        let got = Self::read_into_at(&self.file, aligned_offset, buffer.as_mut())?;
+        let got = read_in_units(
+            aligned_offset,
+            buffer.as_mut(),
+            DIRECT_IO_ALIGNMENT,
+            |rest, at| self.file.read_at(rest, at),
+        )?;
         if got <= head {
             return Ok(Bytes::new());
         }
@@ -530,6 +600,7 @@ impl VirtualFile for LocalFile {
     /// its payload should prefer [`Self::write_bytes_at`], which copies it
     /// only for direct I/O from a buffer that is not aligned.
     async fn write_at(&self, offset: u64, buf: &[u8]) -> Result<usize> {
+        self.inner.require_write("write_at")?;
         if buf.is_empty() {
             return Ok(0);
         }
@@ -546,6 +617,7 @@ impl VirtualFile for LocalFile {
     }
 
     async fn write_bytes_at(&self, offset: u64, data: Bytes) -> Result<usize> {
+        self.inner.require_write("write_bytes_at")?;
         if data.is_empty() {
             return Ok(0);
         }
@@ -568,7 +640,11 @@ impl VirtualFile for LocalFile {
     /// lock exclusively, so it can queue behind in-flight writeback or a
     /// journal commit. It is never on the per-I/O path here (only LSMT
     /// create/resize), so the offload is free.
+    ///
+    /// Dropping the future after it was polled does not cancel the pool task, which may
+    /// still cut or extend the file later.
     async fn truncate(&self, size: u64) -> Result<()> {
+        self.inner.require_write("truncate")?;
         self.offload_write("truncate", move |inner| {
             inner.file.set_len(size)?;
             Ok(())
@@ -586,40 +662,49 @@ impl VirtualFile for LocalFile {
         .await
     }
 
+    /// Offloaded: `lseek` searches the extents of the file. It needs a Tokio runtime, as
+    /// every call on the blocking pool does.
     async fn seek_data(&self, offset: u64) -> Result<Option<u64>> {
-        let fd = self.inner.file.as_raw_fd();
         let off = LocalFileInner::to_off_t(offset)?;
-        // SAFETY: `fd` is the descriptor of the file that `self.inner` keeps open, and
-        // `lseek` only reads its scalar arguments.
-        let result = unsafe { libc::lseek(fd, off, libc::SEEK_DATA) };
-        if result < 0 {
-            let err = Errno::last();
-            if err == Errno::ENXIO {
-                return Ok(None);
+        self.offload("seek_data", move |inner| {
+            let fd = inner.file.as_raw_fd();
+            // SAFETY: `fd` is the descriptor of the file that `inner` keeps open, and
+            // `lseek` only reads its scalar arguments.
+            let result = unsafe { libc::lseek(fd, off, libc::SEEK_DATA) };
+            if result < 0 {
+                let err = Errno::last();
+                if err == Errno::ENXIO {
+                    return Ok(None);
+                }
+                return Err(err.into());
             }
-            return Err(err.into());
-        }
-        let val = u64::try_from(result)
-            .context(format!("seek_data returned negative offset {result}"))?;
-        Ok(Some(val))
+            let val = u64::try_from(result)
+                .context(format!("seek_data returned negative offset {result}"))?;
+            Ok(Some(val))
+        })
+        .await
     }
 
+    /// Offloaded, and needs a Tokio runtime, as [`Self::seek_data`].
     async fn seek_hole(&self, offset: u64) -> Result<Option<u64>> {
-        let fd = self.inner.file.as_raw_fd();
         let off = LocalFileInner::to_off_t(offset)?;
-        // SAFETY: `fd` is the descriptor of the file that `self.inner` keeps open, and
-        // `lseek` only reads its scalar arguments.
-        let result = unsafe { libc::lseek(fd, off, libc::SEEK_HOLE) };
-        if result < 0 {
-            let err = Errno::last();
-            if err == Errno::ENXIO {
-                return Ok(None);
+        self.offload("seek_hole", move |inner| {
+            let fd = inner.file.as_raw_fd();
+            // SAFETY: `fd` is the descriptor of the file that `inner` keeps open, and
+            // `lseek` only reads its scalar arguments.
+            let result = unsafe { libc::lseek(fd, off, libc::SEEK_HOLE) };
+            if result < 0 {
+                let err = Errno::last();
+                if err == Errno::ENXIO {
+                    return Ok(None);
+                }
+                return Err(err.into());
             }
-            return Err(err.into());
-        }
-        let val = u64::try_from(result)
-            .context(format!("seek_hole returned negative offset {result}"))?;
-        Ok(Some(val))
+            let val = u64::try_from(result)
+                .context(format!("seek_hole returned negative offset {result}"))?;
+            Ok(Some(val))
+        })
+        .await
     }
 
     /// Offloaded: releasing space is real filesystem work — on Linux, freeing
@@ -635,6 +720,7 @@ impl VirtualFile for LocalFile {
     /// macOS's `F_PUNCHHOLE` does not — but a read racing an in-flight discard
     /// has no defined result either way.
     async fn discard(&self, offset: u64, len: u64) -> Result<()> {
+        self.inner.require_write("discard")?;
         if len == 0 {
             return Ok(());
         }
@@ -650,6 +736,7 @@ impl VirtualFile for LocalFile {
     }
 
     async fn preallocate(&self, offset: u64, len: u64) -> Result<bool> {
+        self.inner.require_write("preallocate")?;
         if len == 0 {
             return Ok(true);
         }
@@ -722,5 +809,7 @@ impl VirtualFile for LocalFile {
     }
 }
 
+#[cfg(test)]
+mod port_tests;
 #[cfg(test)]
 mod tests;

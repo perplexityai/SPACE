@@ -13,6 +13,7 @@
 //! `fallocate` has no probe: a tmpfs, ext4, xfs and btrfs have both, and on a filesystem that
 //! refuses one the test fails with a message that names the call.
 
+use crate::lsmt_file::backend::local::LocalFile;
 use crate::lsmt_file::sys;
 use pplx_space_test_env::DISK_TMPDIR;
 use std::ffi::OsStr;
@@ -133,11 +134,47 @@ fn direct_io_lack(error: Option<&std::io::Error>, path: &Path) -> Option<&'stati
     }
 }
 
+/// Whether direct I/O is refused by name for a file in `dir` that needs `reported`, the
+/// alignment of memory and of offsets. False, with nothing done, where it needs no more than 512
+/// bytes or nothing is reported. Else the open that `open` makes, with `truncate`, must be
+/// refused with the error that names both numbers and must keep the bytes of the file; one line
+/// that starts with `REFUSED BY NAME: ` is printed and the answer is true. It is no skip: the test
+/// has checked what a caller gets on such a disk, also where `SPACE_TEST_DISK_TMPDIR` is set.
+fn refusal_by_name_is_checked(
+    test: &str,
+    dir: &Path,
+    reported: Option<(u32, u32)>,
+    open: impl FnOnce(&Path) -> crate::lsmt_file::error::Result<LocalFile>,
+) -> bool {
+    let Some((memory, offset)) = reported.filter(|(memory, offset)| (*memory).max(*offset) > 512)
+    else {
+        return false;
+    };
+    let path = dir.join("probe-of-the-refusal");
+    std::fs::write(&path, b"kept").unwrap();
+    let refused = open(&path).expect_err("a file that needs more than 512 bytes is refused");
+    assert_eq!(
+        refused.to_string(),
+        format!(
+            "direct I/O on {} needs an alignment of {memory} bytes for memory and {offset} for \
+             offsets; only 512 is supported",
+            path.display()
+        )
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), b"kept");
+    std::fs::remove_file(&path).unwrap();
+    eprintln!("REFUSED BY NAME: {test}: direct I/O needs {memory} and {offset} bytes");
+    true
+}
+
 /// Whether the filesystem of `dir` refuses the open of a file with the flag of direct I/O
 /// (`direct_io_lack`). Then one `SKIPPED: ` line is printed for `test`, which must return; where
 /// `SPACE_TEST_DISK_TMPDIR` is set and not empty, the test fails instead. Any other error of the
 /// open fails the test. The probe asks only whether the open is refused, not whether the filesystem
 /// enforces the alignment of direct I/O.
+///
+/// Also true where the system reports that a file there needs an alignment above 512 bytes, after
+/// the refusal by name is checked (`refusal_by_name_is_checked`).
 #[must_use = "return from the test when this returns true"]
 pub(crate) fn direct_io_is_refused(test: &str, dir: &Path) -> bool {
     // A platform without the flag sets direct I/O after the open, so the open refuses nothing.
@@ -150,7 +187,16 @@ pub(crate) fn direct_io_is_refused(test: &str, dir: &Path) -> bool {
         .create_new(true)
         .custom_flags(flag)
         .open(&path);
-    lack_is_reported(test, dir, direct_io_lack(opened.as_ref().err(), &path))
+    if lack_is_reported(test, dir, direct_io_lack(opened.as_ref().err(), &path)) {
+        return true;
+    }
+    let reported = sys::direct_io_alignment(&opened.unwrap());
+    refusal_by_name_is_checked(test, dir, reported, |path| {
+        LocalFile::builder()
+            .direct_io(true)
+            .truncate(true)
+            .open(path)
+    })
 }
 
 /// How many pages of `[offset, offset + len)` of the file are in the page cache. The mapping
@@ -421,4 +467,55 @@ fn a_probe_that_finds_a_lack_skips_where_the_disk_directory_is_not_set() {
     let dir = Path::new("/");
     assert!(lack_is_reported("a_test", dir, Some("no direct I/O")));
     assert!(!lack_is_reported("a_test", dir, None));
+}
+
+/// What the probe does with a reported alignment, with made answers, so every arm runs on every
+/// disk. 512 or less, or no answer, is no refusal and opens nothing. Above 512, for memory or for
+/// offsets, the open must be refused by name; here the answer is given to `open_asking`. Those
+/// opens have the flag of direct I/O, so where the filesystem refuses the flag, the test ends
+/// before them as the direct I/O probe does.
+#[test]
+fn a_reported_alignment_above_512_is_checked_as_a_refusal_by_name() {
+    let dir = tempfile::tempdir().unwrap();
+    for reported in [None, Some((4, 512)), Some((512, 512))] {
+        assert!(!refusal_by_name_is_checked(
+            "a_test",
+            dir.path(),
+            reported,
+            |_| panic!("nothing is opened"),
+        ));
+    }
+    // A platform without the flag sets direct I/O after the open, so the open refuses nothing.
+    let Some(flag) = sys::direct_io_open_flag() else {
+        return;
+    };
+    let disk = pplx_space_test_env::disk_tempdir().unwrap();
+    // Not `direct_io_is_refused`, which is also true on a disk that needs more than 512 bytes:
+    // the cases below run there too.
+    let path = disk.path().join("probe-of-direct-io");
+    let opened = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .custom_flags(flag)
+        .open(&path);
+    if lack_is_reported(
+        "a_reported_alignment_above_512_is_checked_as_a_refusal_by_name",
+        disk.path(),
+        direct_io_lack(opened.as_ref().err(), &path),
+    ) {
+        return;
+    }
+    for reported in [(4096, 4096), (4, 4096), (4096, 512)] {
+        assert!(refusal_by_name_is_checked(
+            "a_test",
+            disk.path(),
+            Some(reported),
+            |path| {
+                LocalFile::builder()
+                    .direct_io(true)
+                    .truncate(true)
+                    .open_asking(path, |_| Some(reported))
+            },
+        ));
+    }
 }
