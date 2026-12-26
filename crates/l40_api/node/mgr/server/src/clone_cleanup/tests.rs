@@ -472,3 +472,27 @@ fn a_mount_number_that_differs_still_refuses() {
     let pinned = File::open(temp.path().join("other")).unwrap();
     refused(destroy_pinned_subvolume(&pinned), "other");
 }
+
+/// The top's own number cannot be read; what is below it is still compared.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_unread_parent_still_refuses_a_differing_child_deeper() {
+    let temp = tempfile::tempdir().unwrap();
+    let deep = temp.path().join("top/a/other");
+    std::fs::create_dir_all(&deep).unwrap();
+    MOUNT_NUMBERS.set(Some(Box::new(|file| {
+        let name = name_of(file);
+        Some(if name.ends_with("top") {
+            Err(io::Error::other("no mount number"))
+        } else {
+            Ok(u64::from(name.ends_with("other")))
+        })
+    })));
+    let parent = File::open(temp.path()).unwrap();
+    let removed = remove_at(&parent, "top".as_ref());
+    assert!(
+        matches!(&removed, Err(CloneDisposalError::Mounted { path }) if path.ends_with("top/a/other")),
+        "{removed:?}"
+    );
+    assert!(there(&deep));
+}
