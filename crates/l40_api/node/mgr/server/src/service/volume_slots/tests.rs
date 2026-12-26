@@ -146,9 +146,23 @@ fn a_thing_at_the_slot_name_that_is_no_regular_file_is_refused() {
     }
 }
 
+// Before Linux 4.11 there is no statx, so the host lacks what the look needs as
+// much as one whose statx says nothing of mounts.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_kernel_with_no_statx_is_named_and_another_stat_error_is_not() {
+    let status = stat_failed(rustix::io::Errno::NOSYS);
+    assert_eq!(cause(&status), "host-mount-unsupported");
+
+    let status = stat_failed(rustix::io::Errno::IO);
+    assert_eq!(status.code(), Code::Internal);
+    assert_eq!(cause(&status), "");
+}
+
 /// A regular file of this host that is a mount point, by a fact that
 /// [`slot_file`] does not read: the mount ID of the file is not the one of
 /// its directory.
+#[cfg(target_os = "linux")]
 fn mounted_file() -> Option<PathBuf> {
     use rustix::fs::{AtFlags, StatxFlags, statx};
 
@@ -175,6 +189,7 @@ fn mounted_file() -> Option<PathBuf> {
         })
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn a_file_mounted_at_a_name_is_read_with_the_numbers_of_the_mounted_file() {
     let Some(file) = mounted_file() else {
@@ -1370,6 +1385,40 @@ async fn a_read_through_the_server_is_answered_by_the_read_call() {
     let answer = <NodeManagerService as NodeManager>::get_volume_slot(&service, request).await;
 
     assert_eq!(refused(answer), "no-such-slot");
+}
+
+// The count of drives is a u8 and every index is below it, so no sandbox has 255.
+#[tokio::test]
+async fn the_highest_index_of_a_u8_is_no_slot() {
+    let service = service_for_unit_tests().await;
+    let request = root_request(GetVolumeSlotRequest {
+        slot_index: 255,
+        ..Default::default()
+    });
+
+    let answer = <NodeManagerService as NodeManager>::get_volume_slot(&service, request).await;
+
+    assert_eq!(refused(answer), "no-such-slot");
+}
+
+#[tokio::test]
+async fn an_index_past_the_drives_the_node_knows_of_is_no_slot() {
+    let (service, sandbox_id, fence) = leased_node().await;
+    remember(&service, &sandbox_id);
+
+    // No hypervisor is registered here, so a look at a drive the sandbox has
+    // ends in "not-running".
+    for (slot_index, expected) in [(1, "not-running"), (2, "no-such-slot")] {
+        let request = root_request(GetVolumeSlotRequest {
+            sandbox_id: sandbox_id.clone(),
+            execution_fence: Some(fence.clone()),
+            slot_index,
+        });
+
+        let answer = service.get_volume_slot(request).await;
+
+        assert_eq!(refused(answer), expected, "slot {slot_index}");
+    }
 }
 
 #[tokio::test]

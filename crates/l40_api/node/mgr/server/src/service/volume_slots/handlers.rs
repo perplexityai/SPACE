@@ -3,7 +3,7 @@
 use std::path::Path;
 use std::sync::PoisonError;
 
-use pplx_space_node_runtime_core::volume_slot::volumes::SlotAnswer;
+use pplx_space_node_runtime_core::volume_slot::volumes::{SlotAnswer, SlotReader};
 use tonic::{Code, Request, Response, Status};
 
 use super::super::runtime::registered_firecracker_pid;
@@ -75,7 +75,11 @@ impl JailedProcess for HypervisorProcess<'_> {
 
 /// A slot index of a request. An index that no sandbox can have is no slot.
 fn slot_index(index: u32) -> Result<u8, Status> {
-    u8::try_from(index).map_err(|_| Refusal::NoSuchSlot.status())
+    // A sandbox's count of slots is a u8 too, and every index is below it.
+    u8::try_from(index)
+        .ok()
+        .filter(|index| *index < u8::MAX)
+        .ok_or_else(|| Refusal::NoSuchSlot.status())
 }
 
 /// What a slot shows, as an answer says it.
@@ -283,6 +287,16 @@ impl NodeManagerService {
             .map(|reader| reader.answer(index))
     }
 
+    /// How many slots the sandbox has, when the node manager has it in
+    /// memory.
+    fn known_slot_count(&self, sandbox_id: &str) -> Option<u8> {
+        self.volume_slot_readers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(sandbox_id)
+            .map(SlotReader::count)
+    }
+
     pub(in super::super) async fn get_volume_slot(
         &self,
         request: Request<GetVolumeSlotRequest>,
@@ -292,10 +306,16 @@ impl NodeManagerService {
         let index = slot_index(req.slot_index)?;
         let looked_at = req.sandbox_id.clone();
         let asked_of = req.sandbox_id.clone();
+        let count = self.known_slot_count(&req.sandbox_id);
         self.read_volume_slot(
             req.sandbox_id,
             req.execution_fence,
-            move |user| kernel_look(&looked_at, user, index),
+            // Refused here, so a caller of an execution that ended still gets
+            // the refusal of its fence.
+            move |user| match count {
+                Some(count) if index >= count => Err(Refusal::NoSuchSlot.status()),
+                _ => kernel_look(&looked_at, user, index),
+            },
             || self.held_in_slot(&asked_of, index),
         )
         .await
