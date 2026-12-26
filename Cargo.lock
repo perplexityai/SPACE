@@ -6827,6 +6827,7 @@ version = "0.8.3"
 dependencies = [
  "async-trait",
  "bytes",
+ "futures-util",
  "io-uring",
  "libc",
  "nix 0.31.3",
@@ -6854,12 +6855,29 @@ dependencies = [
 name = "pplx-space-disk-merge"
 version = "0.8.3"
 dependencies = [
+ "hex",
  "pplx-space-atomic-file",
+ "pplx-space-test-env",
+ "serde",
+ "serde_json",
+ "sha2 0.11.0",
+ "tempfile",
+ "thiserror 2.0.20",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "pplx-space-disk-record"
+version = "0.8.3"
+dependencies = [
+ "nix 0.31.3",
+ "pplx-space-atomic-file",
+ "pplx-space-test-env",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror 2.0.20",
- "tokio",
  "uuid",
 ]
 
@@ -8715,7 +8733,9 @@ version = "0.8.3"
 dependencies = [
  "libc",
  "nix 0.31.3",
+ "pplx-space-procfs",
  "pplx-space-reflink",
+ "pplx-space-test-env",
  "rustix",
  "tempfile",
  "thiserror 2.0.20",

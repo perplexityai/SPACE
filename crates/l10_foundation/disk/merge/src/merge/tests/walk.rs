@@ -35,6 +35,7 @@ impl Random {
 
 #[derive(Default)]
 struct Model {
+    offered: BTreeSet<Uuid>,
     /// Merged ids of jobs whose register act was handed out.
     register_given: BTreeSet<Uuid>,
     register_refused: BTreeSet<Uuid>,
@@ -63,6 +64,9 @@ struct Walk {
 impl Walk {
     fn new(seed: u64) -> Self {
         let mut v = Volume::new(Vec::new());
+        // An act that the walk loses is a try, so a step gets one more.
+        v.config.max_tries = 4.try_into().unwrap();
+        v.restart().unwrap();
         let watched = v.merge().watch_status();
         let mut walk = Self {
             v,
@@ -111,6 +115,7 @@ impl Walk {
                 self.model.dropped.insert(before.unwrap().0);
             }
             TakeUp::NoJob | TakeUp::Goes(_) => {}
+            TakeUp::Moved => panic!("the walk never marks a volume as moved"),
         }
     }
 
@@ -246,6 +251,7 @@ impl Walk {
         let Some(offer) = offer else {
             return;
         };
+        self.model.offered.insert(offer.merged);
         assert!(self.model.uploaded.contains(&offer.merged), "not stored");
         assert!(self.v.world.seen().stored.contains(&offer.merged));
         if may_refuse && self.random.one_in(6) {
@@ -298,12 +304,18 @@ impl Walk {
         };
         assert_eq!(self.v.merge().pinned_layers(), pinned);
         assert!(self.model.adopted.is_subset(&self.model.uploaded));
-        // A merged file is a layer or belongs to the job.
+        // A list may name a merged file that was offered, so it stays.
+        for merged in &self.model.offered {
+            let name = merged_file_name(*merged);
+            assert!(self.v.files().contains(&name), "{name} was removed");
+        }
+        // Another merged file is a layer or belongs to the job.
         let allowed: BTreeSet<String> = self
             .model
             .adopted
             .iter()
             .copied()
+            .chain(self.model.offered.iter().copied())
             .chain(job.map(|j| j.0))
             .map(merged_file_name)
             .collect();
@@ -375,7 +387,7 @@ impl Walk {
         let layers: BTreeSet<String> = self
             .model
             .adopted
-            .iter()
+            .union(&self.model.offered)
             .copied()
             .map(merged_file_name)
             .collect();

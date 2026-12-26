@@ -13,12 +13,20 @@ use crate::merge::Error;
 
 /// Name of the job's file in the volume's directory.
 pub const JOB_FILE: &str = "merge-job.json";
-const TEMPORARY_FILE: &str = "merge-job.json.tmp";
-const VERSION: u64 = 1;
+pub(crate) const JOB_TEMPORARY_FILE: &str = "merge-job.json.tmp";
+/// The version of the job file's format. Every change of the format raises it,
+/// so that another build says that it does not know the version.
+const VERSION: u64 = 2;
 
 /// The name of a merged layer's file in the volume's directory.
 pub fn merged_file_name(merged: Uuid) -> String {
     format!("merge-{merged}.layer")
+}
+
+/// The name under which the helper builds a merged file before it renames it
+/// to `file`.
+pub fn merged_temporary_name(file: &str) -> String {
+    format!("{file}.tmp")
 }
 
 /// Where a job stands.
@@ -62,8 +70,11 @@ pub(crate) struct Job {
     /// Set before the register call goes out, so a row that may exist is
     /// cleared when the job is dropped.
     pub(crate) register_asked: bool,
-    /// Failed tries of the step the job is at.
+    /// Tries of the step the job is at, written before each act starts.
     pub(crate) tries: u32,
+    /// Set once the layer was offered to a seal, and never unset. A seal can
+    /// have taken it, so the merged file is not removed with the job.
+    pub(crate) offered: bool,
 }
 
 impl Job {
@@ -76,6 +87,7 @@ impl Job {
             state: State::Planned,
             register_asked: false,
             tries: 0,
+            offered: false,
         }
     }
 
@@ -135,6 +147,11 @@ pub(crate) fn read(directory: &Path) -> Result<Option<Job>, Error> {
             reason: "the run is not one".to_owned(),
         });
     }
+    if matches!(job.state, State::Offered { .. }) && !job.offered {
+        return Err(Error::BrokenJob {
+            reason: "an offered job has no record of the offer".to_owned(),
+        });
+    }
     if let State::Built { built }
     | State::Registered { built }
     | State::Stored { built, .. }
@@ -175,7 +192,7 @@ pub(crate) fn write(directory: &Path, job: &Job) -> Result<(), Error> {
     write_at_with(
         &parent,
         OsStr::new(JOB_FILE),
-        WriteOptions::fixed(OsStr::new(TEMPORARY_FILE)),
+        WriteOptions::fixed(OsStr::new(JOB_TEMPORARY_FILE)),
         Durability::Ephemeral,
         |mut file| file.write_all(&bytes),
     )
@@ -186,7 +203,7 @@ pub(crate) fn write(directory: &Path, job: &Job) -> Result<(), Error> {
     })
 }
 
-fn remove_if_there(path: &Path) -> io::Result<()> {
+pub(crate) fn remove_if_there(path: &Path) -> io::Result<()> {
     match fs::remove_file(path) {
         Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
         _ => Ok(()),
@@ -194,12 +211,27 @@ fn remove_if_there(path: &Path) -> io::Result<()> {
 }
 
 pub(crate) fn remove(directory: &Path) -> Result<(), Error> {
-    remove_if_there(&directory.join(TEMPORARY_FILE))
+    remove_if_there(&directory.join(JOB_TEMPORARY_FILE))
         .and_then(|()| remove_if_there(&directory.join(JOB_FILE)))
         .map_err(io_error("remove the job file"))
 }
 
-pub(crate) fn remove_merged(directory: &Path, merged: Uuid) -> Result<(), Error> {
-    remove_if_there(&directory.join(merged_file_name(merged)))
+/// Removes the job file and no other file.
+pub(crate) fn remove_job_file_only(directory: &Path) -> Result<(), Error> {
+    remove_if_there(&directory.join(JOB_FILE)).map_err(io_error("remove the job file"))
+}
+
+/// Removes what a dropped job left of its merged layer. No list names the
+/// temporary file. With `keep`, the file under the final name stays.
+pub(crate) fn remove_merged(directory: &Path, merged: Uuid, keep: bool) -> Result<(), Error> {
+    let file = merged_file_name(merged);
+    remove_if_there(&directory.join(merged_temporary_name(&file)))
+        .and_then(|()| {
+            if keep {
+                Ok(())
+            } else {
+                remove_if_there(&directory.join(file))
+            }
+        })
         .map_err(io_error("remove the merged file"))
 }

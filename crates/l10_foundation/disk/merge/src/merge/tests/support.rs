@@ -31,6 +31,8 @@ pub(super) fn layer(n: u128, size: u64, holds_point: bool) -> ListLayer {
         id: id(n),
         size,
         holds_point,
+        mappings: 0,
+        digest: None,
         file: Some(format!("{n}.layer")),
         key: n.is_multiple_of(2).then(|| format!("key-{n}")),
     }
@@ -47,6 +49,7 @@ pub(super) fn config() -> Config {
             start_above: 3,
             size_factor: 4,
             size_rule_off_from: 8,
+            mappings: None,
         },
         max_tries: 3.try_into().unwrap(),
     }
@@ -70,17 +73,20 @@ pub(super) enum Fault {
 pub(super) enum Call {
     Build(BuildRequest),
     Register {
+        volume: Uuid,
         fence: u64,
         run: Vec<Uuid>,
         merged: Uuid,
         size: u64,
     },
     Upload {
+        volume: Uuid,
         merged: Uuid,
         size: u64,
         digest: String,
     },
     Clear {
+        volume: Uuid,
         fence: u64,
         merged: Uuid,
     },
@@ -164,6 +170,7 @@ impl Registry for World {
     async fn register(&self, request: RegistryRequest<'_>) -> RegistryOutcome {
         let merged = request.merged;
         let call = Call::Register {
+            volume: request.volume,
             fence: request.fence,
             run: request.run.to_vec(),
             merged,
@@ -191,6 +198,7 @@ impl Registry for World {
     async fn clear(&self, request: ClearRequest<'_>) -> RegistryOutcome {
         let merged = request.merged;
         let call = Call::Clear {
+            volume: request.volume,
             fence: request.fence,
             merged,
         };
@@ -213,6 +221,7 @@ impl Uploader for World {
         let merged = request.merged;
         assert!(request.path.exists(), "nothing to upload");
         let call = Call::Upload {
+            volume: request.volume,
             merged,
             size: request.size,
             digest: request.digest.clone(),
@@ -244,6 +253,8 @@ impl LayerIds for World {
 /// One volume: its directory, its list as the record has it, and its merge.
 pub(super) struct Volume {
     pub(super) volume: Uuid,
+    /// What the next take-up gets.
+    pub(super) config: Config,
     pub(super) directory: TempDir,
     pub(super) list: Vec<ListLayer>,
     pub(super) gate: Arc<HelperGate>,
@@ -269,6 +280,7 @@ impl Volume {
     ) -> Self {
         let mut new = Self {
             volume: id(volume),
+            config: config(),
             directory: tempfile::tempdir().unwrap(),
             list,
             gate,
@@ -281,14 +293,24 @@ impl Volume {
 
     /// Stops the process, then takes the volume up with a new object.
     pub(super) fn restart(&mut self) -> Result<TakeUp, Error> {
+        self.take_up(false)
+    }
+
+    /// The same for a volume that the caller's record marks as moved.
+    pub(super) fn restart_moved(&mut self) -> Result<TakeUp, Error> {
+        self.take_up(true)
+    }
+
+    fn take_up(&mut self, moved: bool) -> Result<TakeUp, Error> {
         self.merge = None;
         let (merge, found, status) = VolumeMerge::take_up(
             self.volume,
             self.directory.path().to_owned(),
-            config(),
+            self.config,
             Arc::clone(&self.gate),
             self.world.clone(),
             &self.list,
+            moved,
         )?;
         assert_eq!(status, merge.status());
         self.merge = Some(merge);
@@ -339,8 +361,11 @@ impl Volume {
     /// Steps until the job is at `stage`.
     pub(super) async fn to(&mut self, stage: Stage) {
         if self.merge().job().is_none() {
-            // Plans the job; dropping the act leaves it planned.
+            // Plans the job with no place at the gate, so that no try is
+            // used up.
+            let held = self.gate.try_enter();
             drop(self.decide());
+            drop(held);
         }
         while self.merge().job().unwrap().0 != stage {
             assert!(self.step().await.is_some(), "{stage:?} is not reached");
@@ -358,6 +383,8 @@ impl Volume {
             id: merged,
             size,
             holds_point: false,
+            mappings: 0,
+            digest: Some(digest_of(merged)),
             file: Some(crate::merged_file_name(merged)),
             key: Some(format!("stored/{merged}")),
         };

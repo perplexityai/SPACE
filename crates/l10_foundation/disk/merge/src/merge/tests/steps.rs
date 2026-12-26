@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -75,12 +75,14 @@ async fn the_straight_path_writes_each_step() {
         calls[1..],
         [
             Call::Register {
+                volume: v.volume,
                 fence: FENCE,
                 run,
                 merged,
                 size: 40
             },
             Call::Upload {
+                volume: v.volume,
                 merged,
                 size: 40,
                 digest: digest_of(merged)
@@ -236,6 +238,11 @@ async fn an_upload_that_differs_drops_the_job_at_once() {
     assert_eq!(v.world.clears(), [merged]);
     assert!(v.files().is_empty());
     let seen = v.world.seen();
+    assert!(seen.calls.contains(&Call::Clear {
+        volume: v.volume,
+        fence: FENCE,
+        merged
+    }));
     assert!(seen.rows.is_empty());
     let uploads = seen
         .calls
@@ -350,6 +357,25 @@ async fn the_clear_is_tried_until_it_gets_through() {
 }
 
 #[tokio::test]
+async fn the_clear_of_a_job_that_was_given_up_counts_its_tries_from_zero() {
+    let mut v = Volume::new(six());
+    v.to(Stage::Built).await;
+    for _ in 1..3 {
+        v.world.fail_next(Fault::Fail);
+        v.step().await;
+    }
+    v.world.fail_next(Fault::Fail);
+    assert!(matches!(v.step().await, Some(Committed::Dropped { .. })));
+
+    v.world.fail_next(Fault::Fail);
+    let cleared = v.step().await;
+    assert!(
+        matches!(cleared, Some(Committed::Retry { tries: 1, .. })),
+        "{cleared:?}"
+    );
+}
+
+#[tokio::test]
 async fn a_refused_clear_ends_the_job() {
     let mut v = Volume::new(six());
     v.to(Stage::Registered).await;
@@ -410,6 +436,7 @@ async fn a_second_job_for_a_volume_is_refused() {
         v.gate.clone(),
         v.world.clone(),
         &v.list,
+        false,
     )
     .unwrap();
     drop(v.decide());
@@ -434,8 +461,8 @@ async fn a_bad_job_file_is_an_error_until_discarded() {
     let cases = [
         ("not json", false),
         ("{}", false),
-        (r#"{"version":1}"#, false),
-        (r#"{"version":2,"new":true}"#, true),
+        (r#"{"version":2}"#, false),
+        (r#"{"version":3,"new":true}"#, true),
     ];
     for (content, unknown) in cases {
         let mut v = Volume::new(six());
@@ -443,15 +470,93 @@ async fn a_bad_job_file_is_an_error_until_discarded() {
         v.stop();
         fs::write(&path, content).unwrap();
         match v.restart() {
-            Err(Error::UnknownVersion { version: 2 }) => assert!(unknown, "{content}"),
+            Err(Error::UnknownVersion { version: 3 }) => assert!(unknown, "{content}"),
             Err(Error::BrokenJob { .. }) => assert!(!unknown, "{content}"),
             other => panic!("{content}: {other:?}"),
         }
         assert!(path.exists());
-        assert_eq!(discard(v.directory.path()).unwrap(), Discarded::Removed);
+        assert_eq!(
+            discard(v.directory.path(), false).unwrap(),
+            Discarded::Removed
+        );
         assert_eq!(v.restart().unwrap(), TakeUp::NoJob);
-        assert_eq!(discard(v.directory.path()).unwrap(), Discarded::NoJob);
+        assert_eq!(
+            discard(v.directory.path(), false).unwrap(),
+            Discarded::NoJob
+        );
     }
+}
+
+/// Every file of the volume's directory, with its bytes.
+fn contents(volume: &Volume) -> BTreeMap<String, Vec<u8>> {
+    fs::read_dir(volume.directory.path())
+        .unwrap()
+        .map(|entry| {
+            let entry = entry.unwrap();
+            let name = entry.file_name().into_string().unwrap();
+            (name, fs::read(entry.path()).unwrap())
+        })
+        .collect()
+}
+
+/// A stopped volume with a stored job, the temporary files that a killed
+/// process can leave, and no record of an offer in the job file, which says
+/// `version`.
+async fn stored_without_the_offer_record(version: u64) -> Volume {
+    let mut v = Volume::new(six());
+    v.to(Stage::Stored).await;
+    let merged = v.merge().job().unwrap().1;
+    v.stop();
+    let mut job = v.job_file().unwrap();
+    job["version"] = version.into();
+    job.as_object_mut().unwrap().remove("offered");
+    let directory = v.directory.path();
+    fs::write(directory.join(JOB_FILE), serde_json::to_vec(&job).unwrap()).unwrap();
+    for name in [JOB_FILE.to_owned(), merged_file_name(merged)] {
+        fs::write(directory.join(format!("{name}.tmp")), b"part").unwrap();
+    }
+    assert!(directory.join(merged_file_name(merged)).exists());
+    v
+}
+
+#[tokio::test]
+async fn a_version_1_job_file_is_refused_and_nothing_is_deleted() {
+    let mut v = stored_without_the_offer_record(1).await;
+    let before = contents(&v);
+
+    let refused = v.restart();
+
+    assert!(
+        matches!(refused, Err(Error::UnknownVersion { version: 1 })),
+        "{refused:?}"
+    );
+    assert_eq!(contents(&v), before);
+}
+
+#[tokio::test]
+async fn a_discard_of_a_version_1_job_file_removes_that_file_only() {
+    let v = stored_without_the_offer_record(1).await;
+    let mut kept = contents(&v);
+
+    let discarded = discard(v.directory.path(), false).unwrap();
+
+    assert_eq!(discarded, Discarded::Removed);
+    kept.remove(JOB_FILE);
+    assert_eq!(contents(&v), kept);
+}
+
+#[tokio::test]
+async fn a_version_2_job_file_without_the_offer_record_is_broken() {
+    let mut v = stored_without_the_offer_record(2).await;
+    let before = contents(&v);
+
+    let refused = v.restart();
+
+    assert!(
+        matches!(refused, Err(Error::BrokenJob { .. })),
+        "{refused:?}"
+    );
+    assert_eq!(contents(&v), before);
 }
 
 #[tokio::test]

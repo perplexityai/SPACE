@@ -1,6 +1,8 @@
 use uuid::Uuid;
 
-use super::{Layer, MAX_LAYERS, PickError, Run, Settings, pick_run};
+use super::{Layer, MAX_LAYERS, PickError, Run, Settings, Start, pick_run};
+
+mod mappings;
 
 const MIB: u64 = 1 << 20;
 const GIB: u64 = 1 << 30;
@@ -9,7 +11,9 @@ fn layer(position: usize, size: u64) -> Layer {
     Layer {
         id: Uuid::from_u128(position as u128 + 1),
         size,
+        mappings: 0,
         holds_point: false,
+        unproven: false,
     }
 }
 
@@ -49,6 +53,7 @@ fn short_lists() -> Settings {
         start_above: 2,
         size_factor: 4,
         size_rule_off_from: 200,
+        mappings: None,
     }
 }
 
@@ -60,6 +65,7 @@ fn defaults_are_valid() {
             start_above: 64,
             size_factor: 4,
             size_rule_off_from: 200,
+            mappings: None,
         }
     );
     assert_eq!(Settings::default().check(), Ok(()));
@@ -73,6 +79,8 @@ fn a_run_holds_the_ids_oldest_first() {
         Ok(Some(Run {
             first: 0,
             ids: layers[..3].iter().map(|layer| layer.id).collect(),
+            mappings: 0,
+            by: Start::Layers,
         }))
     );
 }
@@ -335,6 +343,7 @@ fn random_lists_agree_with_the_rules_and_the_slow_search() {
                 start_above,
                 size_factor: 1 + random.below(8),
                 size_rule_off_from: start_above + 1 + random.below(220) as usize,
+                mappings: None,
             }
         } else {
             Settings::default()
