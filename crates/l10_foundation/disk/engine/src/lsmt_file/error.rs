@@ -4,6 +4,7 @@
 //! struct with a small kind, for a caller that must decide by it.
 
 use crate::lsmt_file::sys::SysError;
+use crate::lsmt_file::types::LayerDescriptor;
 use crate::lsmt_index::index::IndexError;
 use std::error::Error as StdError;
 use std::fmt::Display;
@@ -27,12 +28,30 @@ pub enum FileErrorKind {
     /// error has [`MovedError`] in its cause chain. Make the call again on the file that
     /// `stack_files` returned.
     Moved,
+    /// The seal of `close_seal_and_reopen` or `close_seal_onto_lowers` ended well, so the
+    /// data file is a whole layer, and what came after it failed. The error has
+    /// [`SealedNotReopenedError`] in its cause chain. The write file takes no write and no
+    /// second seal: open the sealed data file instead.
+    SealedNotReopened,
 }
 
 /// The cause of a refused read of a write file that `stack_files` has replaced.
 #[derive(Debug, thiserror::Error)]
 #[error("the file was stacked: the object that stack_files returned has its files")]
 pub struct MovedError;
+
+/// The cause of an error of the kind [`FileErrorKind::SealedNotReopened`]. `source()`
+/// gives the error of what failed after the seal.
+#[derive(Debug, thiserror::Error)]
+#[error("the seal ended well and the sealed file was not reopened")]
+pub struct SealedNotReopenedError {
+    /// What the seal answered, as [`close_seal`] gives it: no later call gives it.
+    ///
+    /// [`close_seal`]: crate::lsmt_file::LSMTFile::close_seal
+    pub descriptor: Option<LayerDescriptor>,
+    #[source]
+    cause: Cause,
+}
 
 /// The error of the file layer.
 ///
@@ -70,6 +89,17 @@ impl FileError {
         })
     }
 
+    /// The error of a call that sealed a write file and then failed with `cause`.
+    pub(crate) fn sealed_not_reopened(descriptor: Option<LayerDescriptor>, cause: Self) -> Self {
+        Self(Repr::Context {
+            message: "sealed, not reopened".into(),
+            source: Box::new(SealedNotReopenedError {
+                descriptor,
+                cause: Box::new(cause),
+            }),
+        })
+    }
+
     /// The error that this one holds, without a message in front of it; an error that is
     /// only a message is held as it is.
     pub(crate) fn into_cause(self) -> Cause {
@@ -93,6 +123,9 @@ impl FileError {
         };
         if cause.is::<MovedError>() {
             return FileErrorKind::Moved;
+        }
+        if cause.is::<SealedNotReopenedError>() {
+            return FileErrorKind::SealedNotReopened;
         }
         if let Some(io) = cause.downcast_ref::<std::io::Error>() {
             return io

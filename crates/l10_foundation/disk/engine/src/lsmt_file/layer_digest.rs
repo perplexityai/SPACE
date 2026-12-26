@@ -20,9 +20,13 @@ const CHUNK: u64 = 1 << 20;
 ///
 /// Refused: a file whose first block is not a header or whose last block is not the trailer
 /// of a sealed data file, an index offset inside the header or inside the trailer block,
-/// and a read that gives fewer bytes than were asked for. As when a layer is opened to be
-/// read, a file that is still being written passes if its last block holds the bytes of
-/// such a trailer: call this for a file that is known to be sealed.
+/// and a read that gives fewer bytes than were asked for.
+///
+/// Call it only for a file known to be sealed: after this process got a good answer from
+/// its seal (`Ok`, or an error that says it was sealed and not reopened), or when a record
+/// says that it is sealed. As when a layer is opened to be read, a file that is still
+/// being written passes if its last block holds the bytes of a sealed trailer, and those
+/// can be the bytes of a guest.
 pub async fn meta_sha256(file: &Arc<dyn VirtualFile>) -> Result<String> {
     let size = file.size().await?;
     ensure!(

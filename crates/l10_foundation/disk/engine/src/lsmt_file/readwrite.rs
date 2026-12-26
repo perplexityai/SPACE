@@ -2264,13 +2264,25 @@ impl LSMTFile {
     /// [`Self::close_seal`], then the sealed data file opened as a layer of its own,
     /// without the lower layers, with the `max_io_size` of this file. A failure after the
     /// seal has begun leaves this file as `close_seal` says.
+    ///
+    /// An error of the kind [`SealedNotReopened`](crate::lsmt_file::error::FileErrorKind::SealedNotReopened) says that the seal ended
+    /// well and only the open after it failed. After a dropped call, see
+    /// [`Self::close_seal_onto_lowers`].
     pub async fn close_seal_and_reopen(
         &self,
     ) -> Result<(LSMTReadOnlyFile, Option<LayerDescriptor>)> {
         let descriptor = self.close_seal().await?;
+        match self.reopen_sealed().await {
+            Ok(reopened) => Ok((reopened, descriptor)),
+            Err(cause) => Err(FileError::sealed_not_reopened(descriptor, cause)),
+        }
+    }
+
+    /// The sealed data file of this file, opened as a layer of its own.
+    async fn reopen_sealed(&self) -> Result<LSMTReadOnlyFile> {
         let reopened = LSMTReadOnlyFile::open(self.rw_data_file.clone()).await?;
         reopened.set_max_io_size(self.get_max_io_size())?;
-        Ok((reopened, descriptor))
+        Ok(reopened)
     }
 
     pub fn lower_count(&self) -> usize {
@@ -2293,6 +2305,16 @@ impl LSMTFile {
     /// this call, takes the seal off, and [`Self::open`] takes the files with their lower
     /// layers again.
     ///
+    /// An error of the kind [`SealedNotReopened`](crate::lsmt_file::error::FileErrorKind::SealedNotReopened) says that the seal ended
+    /// well: the data file is a whole layer, and only what came after the seal failed.
+    ///
+    /// A dropped call gives no answer. A drop while it waits, for the merged index, the
+    /// writes in flight or a `sync`, changes nothing, and the call can be made again.
+    /// After those waits the seal runs in its own task, which a drop does not stop.
+    /// [`Self::sync_for_undo`] on this object tells which of the two it was, as for
+    /// [`Self::close_seal`]. With no record that says that the file is sealed, do not use
+    /// it as a layer: take the seal off as above.
+    ///
     /// As `close_seal`, the call does not sync: until the caller has synced the data file,
     /// a crash can lose the seal. This object still answers reads after the call.
     pub async fn close_seal_onto_lowers(
@@ -2309,6 +2331,19 @@ impl LSMTFile {
             "close_seal_onto_lowers: the lower layers have no merged index"
         );
         let (sealed, descriptor) = self.close_seal_and_reopen().await?;
+        match self.put_on_lowers(sealed, lower_index) {
+            Ok(stack) => Ok((stack, descriptor)),
+            Err(cause) => Err(FileError::sealed_not_reopened(descriptor, cause)),
+        }
+    }
+
+    /// The layer `sealed` on the lower layers of this file, whose merged index is
+    /// `lower_index`.
+    fn put_on_lowers(
+        &self,
+        sealed: LSMTReadOnlyFile,
+        lower_index: Option<Arc<ReadOnlyIndex>>,
+    ) -> Result<LSMTReadOnlyFile> {
         let sealed_index = sealed
             .index_view
             .clone()
@@ -2329,7 +2364,7 @@ impl LSMTFile {
             LSMTFileType::ReadOnly,
         );
         stack.set_max_io_size(self.get_max_io_size())?;
-        Ok((stack, descriptor))
+        Ok(stack)
     }
 
     pub fn get_index_group_commit_size(&self) -> usize {

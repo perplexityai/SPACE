@@ -4,14 +4,20 @@ use super::port_readonly::write_layer;
 use super::port_readwrite_open::{MIB, Upper, assert_message, refused};
 use super::port_readwrite_write::{LAYOUTS, pattern};
 use super::port_undo::{Call, Gate};
+use crate::lsmt_file::backend::local::LocalFile;
+use crate::lsmt_file::error::{FileError, FileErrorKind, Result, SealedNotReopenedError, bail};
 use crate::lsmt_file::io::virtual_file::VirtualFile;
 use crate::lsmt_file::{
     LSMTFile, LSMTFileType, LSMTReadOnlyFile, MAX_STACK_LAYERS, RwLayout, create_file_rw,
     open_file_ro, open_files_ro, stack_files, undo_unfinished_seal,
 };
 use crate::lsmt_index::index::ReadOnlyIndex;
+use async_trait::async_trait;
+use bytes::Bytes;
+use std::error::Error;
 use std::pin::pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use tempfile::TempDir;
 use tokio::time::timeout;
@@ -317,5 +323,194 @@ async fn a_failed_close_seal_onto_lowers_can_be_undone_and_the_write_file_goes_o
         let again = stack_files(&plain, &stacked.lower, false).await.unwrap();
         assert!(image(&again).await == before, "{layout:?}");
         again.write_at(0, &block(8)).await.unwrap();
+    }
+}
+
+/// A data file that counts the reads of its header block and can fail one of them.
+struct HeaderReads {
+    inner: Arc<LocalFile>,
+    count: AtomicUsize,
+    fail_at: AtomicUsize,
+}
+
+#[async_trait]
+impl VirtualFile for HeaderReads {
+    async fn read_at(&self, offset: u64, len: usize) -> Result<Bytes> {
+        if offset == 0
+            && self.count.fetch_add(1, Ordering::SeqCst) == self.fail_at.load(Ordering::SeqCst)
+        {
+            bail!("the read of the header failed");
+        }
+        self.inner.read_at(offset, len).await
+    }
+
+    async fn write_at(&self, offset: u64, data: &[u8]) -> Result<usize> {
+        self.inner.write_at(offset, data).await
+    }
+
+    async fn size(&self) -> Result<u64> {
+        self.inner.size().await
+    }
+
+    async fn truncate(&self, size: u64) -> Result<()> {
+        self.inner.truncate(size).await
+    }
+
+    async fn sync(&self) -> Result<()> {
+        self.inner.sync().await
+    }
+
+    async fn preallocate(&self, offset: u64, len: u64) -> Result<bool> {
+        self.inner.preallocate(offset, len).await
+    }
+
+    async fn wait_for_pool_writes(&self) {
+        self.inner.wait_for_pool_writes().await;
+    }
+}
+
+/// A write file with one written block, whose reads of the header are counted from here.
+async fn counted(layout: RwLayout) -> (Upper, Arc<HeaderReads>, LSMTFile) {
+    let upper = Upper::new();
+    let mut info = upper.info(layout, MIB);
+    info.uuid = Uuid::now_v7();
+    create_file_rw(info).await.unwrap();
+    let data = Arc::new(HeaderReads {
+        inner: upper.data.clone(),
+        count: AtomicUsize::new(0),
+        fail_at: AtomicUsize::new(usize::MAX),
+    });
+    let file = LSMTFile::open(data.clone(), Some(upper.index.clone()), None, vec![])
+        .await
+        .unwrap();
+    file.write_at(0, &block(1)).await.unwrap();
+    data.count.store(0, Ordering::SeqCst);
+    (upper, data, file)
+}
+
+/// The walk of the cause chain that a caller makes.
+fn not_reopened(error: &FileError) -> Option<&SealedNotReopenedError> {
+    let top: &(dyn Error + 'static) = error;
+    std::iter::successors(Some(top), |&cause| cause.source())
+        .find_map(|cause| cause.downcast_ref::<SealedNotReopenedError>())
+}
+
+#[tokio::test]
+async fn a_reopen_that_fails_after_a_good_seal_is_told_apart_from_a_failed_seal() {
+    for layout in LAYOUTS {
+        // The reads of the header that the seal itself makes: the next one is the first
+        // of the reopen.
+        let (_upper, data, file) = counted(layout).await;
+        file.close_seal().await.unwrap();
+        let of_the_seal = data.count.load(Ordering::SeqCst);
+
+        for onto in [false, true] {
+            let about = format!("{layout:?} onto {onto}");
+            let (upper, data, file) = counted(layout).await;
+            let before = image(&file).await;
+            data.fail_at.store(of_the_seal, Ordering::SeqCst);
+
+            let error = if onto {
+                refused(file.close_seal_onto_lowers().await)
+            } else {
+                refused(file.close_seal_and_reopen().await)
+            };
+
+            assert_eq!(error.kind(), FileErrorKind::SealedNotReopened, "{about}");
+            let cause = not_reopened(&error).unwrap();
+            assert_eq!(
+                cause.descriptor.is_some(),
+                layout == RwLayout::LogStructured,
+                "{about}"
+            );
+            assert_eq!(
+                cause.source().unwrap().to_string(),
+                "the read of the header failed"
+            );
+            assert_message(
+                &refused(file.write_at(0, &block(8)).await),
+                "File is sealed.",
+            );
+            assert_eq!(
+                refused(file.close_seal_onto_lowers().await).kind(),
+                FileErrorKind::Other
+            );
+            let sealed = open_file_ro(upper.data.clone()).await.unwrap();
+            assert!(image(&sealed).await == before, "{about}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_failed_seal_is_not_told_as_sealed() {
+    for layout in LAYOUTS {
+        for onto in [false, true] {
+            let stacked = Stacked::new(layout).await;
+            stacked.data.fail_from_here(0);
+
+            let error = if onto {
+                refused(stacked.file.close_seal_onto_lowers().await)
+            } else {
+                refused(stacked.file.close_seal_and_reopen().await)
+            };
+
+            assert_eq!(error.kind(), FileErrorKind::Other, "{layout:?} {onto}");
+            assert!(not_reopened(&error).is_none(), "{layout:?} {onto}");
+        }
+    }
+}
+
+/// The seal writes in a task of its own, so it ends also when its caller is gone.
+#[tokio::test]
+async fn a_close_seal_onto_lowers_dropped_in_the_seal_leaves_a_whole_sealed_file() {
+    for layout in LAYOUTS {
+        let stacked = Stacked::new(layout).await;
+        let before = image(&stacked.file).await;
+        stacked.data.hold(Call::Write);
+        {
+            let mut sealing = pin!(stacked.file.close_seal_onto_lowers());
+            assert!(timeout(SHORT, &mut sealing).await.is_err());
+            stacked.data.reached().await;
+        }
+        stacked.data.release();
+
+        // The open waits for the seal, and then finds the file sealed.
+        refused(timeout(LIMIT, stacked.upper.open(vec![])).await.unwrap());
+
+        let mut layers: Vec<_> = stacked.lower.get_lower_files();
+        layers.reverse();
+        layers.push(stacked.upper.data.clone());
+        let sealed = open_files_ro(&layers).await.unwrap();
+        assert!(image(&sealed).await == before, "{layout:?}");
+        refused(stacked.file.write_at(0, &block(8)).await);
+    }
+}
+
+#[tokio::test]
+async fn a_close_seal_onto_lowers_dropped_before_the_seal_changes_nothing() {
+    for layout in LAYOUTS {
+        let stacked = Stacked::new(layout).await;
+        let file = &stacked.file;
+        stacked.data.hold(Call::Write);
+        let last = block(8);
+        let mut write = pin!(file.write_at(20480, &last));
+        timeout(SHORT, &mut write).await.unwrap_err();
+        stacked.data.reached().await;
+        {
+            let mut sealing = pin!(file.close_seal_onto_lowers());
+            assert!(timeout(SHORT, &mut sealing).await.is_err());
+        }
+        stacked.data.release();
+        timeout(LIMIT, write).await.unwrap().unwrap();
+
+        // The drop was in a wait: for the merged index in a log-structured upper, for
+        // the write in the other layouts. The file is not sealed and takes writes, and a
+        // second call seals it.
+        refused(open_file_ro(stacked.upper.data.clone()).await);
+        file.write_at(0, &block(9)).await.unwrap();
+        let (stack, _) = file.close_seal_onto_lowers().await.unwrap();
+        let sealed = image(&stack).await;
+        assert!(sealed[..BLOCK_LEN] == block(9)[..], "{layout:?}");
+        assert!(sealed[20480..24576] == last[..], "{layout:?}");
     }
 }
