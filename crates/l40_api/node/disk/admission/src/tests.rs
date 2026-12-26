@@ -1744,19 +1744,37 @@ mod bad_entry_and_start {
         assert_eq!(admitted(&tight), [false, true, false]);
     }
 
+    /// The free space rises after the listing, and nothing is listed again.
     #[test]
     fn a_bad_entry_holds_a_new_sandbox_to_no_older_free_space_reading() {
-        let root = tempfile::tempdir().unwrap();
-        std::os::unix::fs::symlink("/nowhere/at/all", root.path().join("gone")).unwrap();
-        let monitor = monitor_over(root.path());
-        list_with_free(&monitor, measurement(10 * GIB, 1024 * GIB));
+        for case in ["bad entry", "bad entry, cut short", "unlistable root"] {
+            let folder = tempfile::tempdir().unwrap();
+            let root = folder.path().join("root");
+            if case == "unlistable root" {
+                std::fs::write(&root, "").unwrap();
+            } else {
+                std::fs::create_dir(&root).unwrap();
+                std::os::unix::fs::symlink("/nowhere/at/all", root.join("gone")).unwrap();
+            }
+            let monitor = monitor_over(&root);
+            monitor.refresh_volume_files_with(
+                |root, previous| {
+                    let listed = volumes::list_volume_files(root, previous);
+                    volumes::VolumeFiles {
+                        unlisted: listed.unlisted || case == "bad entry, cut short",
+                        ..listed
+                    }
+                },
+                || Ok(large_disk(10)),
+                |_| {},
+            );
+            let low = monitor.evaluate_cached(config(), 0);
+            assert!(!low.admits(CacheDiskAllocationClass::NewSandbox), "{case}");
 
-        let freed = refresh(
-            &monitor,
-            CacheDiskRefreshKind::Periodic,
-            measurement(500 * GIB, 1024 * GIB),
-        );
-        assert!(freed.admits(CacheDiskAllocationClass::NewSandbox));
+            probe_reads(&monitor, large_disk(500));
+            let freed = monitor.evaluate_cached(config(), 0);
+            assert!(freed.admits(CacheDiskAllocationClass::NewSandbox), "{case}");
+        }
     }
 
     #[test]
