@@ -37,7 +37,7 @@ use tokio::time::{Instant, sleep};
 use uuid::Uuid;
 
 use crate::control::{ControlError, SealGoOn, SealHeld, SealHold, SealRefusal, SealSwitch};
-use crate::supervisor::{Inner, Step, VolumeState};
+use crate::supervisor::{Inner, Step, VolumeState, blocking};
 use crate::sync::ServeId;
 use crate::{Error, HostState, Sealed, Supervisor, Why, after, within};
 
@@ -325,6 +325,23 @@ impl Switch<'_> {
             Err(refusal) => return Err(self.refusal(&record, refusal)),
         };
         inner.at(Step::SealSwitched).await;
+        // The record names these files from here on, so each must stand.
+        let directory = inner.config.directory_of(volume);
+        let names = [
+            record.write.data.clone(),
+            coming.data.clone(),
+            coming.index.clone(),
+        ];
+        let stands = move || {
+            let is_file = |name: &String| {
+                let found = directory.join(name).symlink_metadata();
+                found.is_ok_and(|found| found.is_file())
+            };
+            names.iter().all(is_file)
+        };
+        if !blocking(stands).await? {
+            return Err(self.other_answer());
+        }
         let sealed = SealedLayer {
             id: write,
             size: switched.length,
