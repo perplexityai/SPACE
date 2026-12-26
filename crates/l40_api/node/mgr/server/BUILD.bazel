@@ -271,6 +271,7 @@ space_rust_test(
         "src/cache_ownership.rs",
         "src/clone_cleanup.rs",
         "src/clone_cleanup/tests.rs",
+        "src/clone_cleanup/tests/mounts.rs",
         "src/clone_tree.rs",
         "src/clone_tree/tests.rs",
         "src/config.rs",

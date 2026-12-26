@@ -219,3 +219,143 @@ fn btrfs_pinned_operations_survive_path_replacement_and_nested_cleanup() {
         b"restored memory"
     );
 }
+
+#[cfg(target_os = "linux")]
+mod unlink_mount {
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    const CHILD: &str = "UNLINK_MOUNT_TEST_CHILD";
+
+    /// Runs `body` alone in a child with its own user and mount namespace.
+    fn in_private_mounts(name: &str, module: &str, body: fn()) {
+        let test = format!("{}::{name}", module.split_once("::").unwrap().1);
+        if std::env::var_os(CHILD).is_some() {
+            body();
+            println!("body finished: {test}");
+            return;
+        }
+        let probe = Command::new("unshare")
+            .args(["-Urm", "--", "true"])
+            .output();
+        if !probe.as_ref().is_ok_and(|p| p.status.success()) {
+            println!("NOT RUN {test}: no user and mount namespace: {probe:?}");
+            panic!("NOT RUN {test}");
+        }
+        let out = Command::new("unshare")
+            .args(["-Urm", "--"])
+            .arg(std::env::current_exe().unwrap())
+            .args(["--exact", &test, "--nocapture", "--test-threads=1"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        print!("{stdout}");
+        eprint!("{}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success() && stdout.contains(&format!("body finished: {test}")),
+            "{test}: {}",
+            out.status
+        );
+        println!("{test}: ran with real mounts");
+    }
+
+    fn run(command: &str, args: &[&Path]) -> bool {
+        Command::new(command).args(args).status().unwrap().success()
+    }
+    fn bind(source: &Path, target: &Path) {
+        assert!(
+            run("mount", &[Path::new("--bind"), source, target]),
+            "mount --bind {target:?}"
+        );
+    }
+    fn umount(target: &Path) {
+        assert!(run("umount", &[target]), "umount {target:?}");
+    }
+    fn mounted(target: &Path) -> bool {
+        let info = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
+        info.lines()
+            .any(|line| line.split(' ').nth(4) == target.to_str())
+    }
+    fn dir(path: PathBuf) -> PathBuf {
+        std::fs::create_dir_all(&path).unwrap();
+        path
+    }
+    fn file(path: PathBuf, held: &str) -> PathBuf {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, held).unwrap();
+        path
+    }
+    /// A volume outside the tree, with bytes that must not change.
+    fn volume(root: &Path) -> PathBuf {
+        let volume = dir(root.join("outside/volume"));
+        file(volume.join("below/data"), "bytes of the volume");
+        file(volume.join("top"), "more bytes");
+        volume
+    }
+    fn assert_volume(volume: &Path) {
+        for (name, held) in [("below/data", "bytes of the volume"), ("top", "more bytes")] {
+            let read = std::fs::read_to_string(volume.join(name));
+            println!("bytes of {name}: {read:?}");
+            assert_eq!(
+                read.ok().as_deref(),
+                Some(held),
+                "a file under the mount changed: {name}"
+            );
+        }
+    }
+    fn say<T: std::fmt::Debug, E: std::fmt::Display>(what: &str, result: &Result<T, E>) {
+        match result {
+            Ok(v) => println!("result of {what}: Ok({v:?})"),
+            Err(e) => println!("result of {what}: Err({e})"),
+        }
+    }
+    fn temp() -> (tempfile::TempDir, PathBuf) {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        (t, root)
+    }
+
+    #[test]
+    fn remove_a_mount_seen_only_at_unlink_is_told_as_a_mount() {
+        in_private_mounts(
+            "remove_a_mount_seen_only_at_unlink_is_told_as_a_mount",
+            module_path!(),
+            || {
+                let (_t, root) = temp();
+                let volume = volume(&root);
+                for leaf in ["folder", "file"] {
+                    let tree = dir(root.join(format!("tree-{leaf}")));
+                    let alias = dir(root.join(format!("alias-{leaf}")));
+                    if leaf == "folder" {
+                        dir(tree.join("m"));
+                    } else {
+                        file(tree.join("m"), "under");
+                    }
+                    bind(&tree, &alias);
+                    let target = alias.join("m");
+                    if leaf == "folder" {
+                        bind(&volume, &target);
+                    } else {
+                        bind(&volume.join("top"), &target);
+                    }
+                    let result = super::super::remove(&tree);
+                    say(&format!("{leaf} mounted by another path"), &result);
+                    assert_volume(&volume);
+                    assert!(mounted(&target), "still mounted");
+                    let error = result.expect_err("refused");
+                    assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+                    assert!(
+                        error
+                            .message()
+                            .ends_with(&format!("tree-{leaf}/m is a mount point")),
+                        "{}",
+                        error.message()
+                    );
+                    umount(&target);
+                    assert!(super::super::remove(&tree).unwrap() && !tree.exists());
+                }
+            },
+        );
+    }
+}

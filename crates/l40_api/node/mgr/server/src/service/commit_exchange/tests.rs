@@ -1297,3 +1297,173 @@ fn nested_deletes_in_booted_plain_snapshot_refuse_while_other_snapshot_deletes()
     rm(&snap_b);
     fx.remove_subvolumes();
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_snapshot_with_a_mount_below_is_not_removed() {
+    use crate::clone_cleanup::listed_mounts::TABLE;
+    let temp = tempfile::tempdir().unwrap();
+    let snapshot = temp.path().canonicalize().unwrap().join("snapshot");
+    std::fs::create_dir_all(snapshot.join("below")).unwrap();
+    std::fs::write(snapshot.join("below/data"), "data").unwrap();
+    let checked = refuse_if_booted_from(Some((1, 2)), &snapshot)
+        .unwrap()
+        .unwrap();
+    let point = snapshot.join("below");
+    TABLE.set(Some(Ok(format!(
+        "2 1 0:1 / {} rw - tmpfs none rw\n",
+        point.display()
+    )
+    .into_bytes())));
+    let refused = remove_checked(&checked, &snapshot);
+    TABLE.set(None);
+    assert_eq!(code(refused), tonic::Code::FailedPrecondition);
+    assert!(point.join("data").is_file());
+}
+
+/// Binds a directory on a directory of a snapshot and removes `entry` of the
+/// snapshot while the mount table cannot be read.
+#[cfg(target_os = "linux")]
+fn remove_beside_a_mount_without_a_table(entry: &str) {
+    use crate::clone_cleanup::listed_mounts::TABLE;
+    use crate::clone_cleanup::tests::mounts::bind;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let volume = root.join("volume");
+    std::fs::create_dir_all(volume.join("inner")).unwrap();
+    std::fs::write(volume.join("inner/data"), "data").unwrap();
+    let snapshot = root.join("snapshot");
+    std::fs::create_dir_all(snapshot.join("below")).unwrap();
+    bind(&volume, &snapshot.join("below"));
+    let checked = refuse_if_booted_from(Some((1, 2)), &snapshot)
+        .unwrap()
+        .unwrap();
+    TABLE.set(Some(Err(())));
+    let refused = remove_checked(&checked, &snapshot.join(entry));
+    TABLE.set(None);
+    assert!(volume.join("inner/data").is_file(), "{refused:?}");
+    assert_eq!(code(refused), tonic::Code::FailedPrecondition);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_snapshot_removal_does_not_enter_a_mount_without_a_table() {
+    crate::clone_cleanup::tests::mounts::run_in_private_mounts(
+        "service::commit_exchange::tests::a_snapshot_removal_does_not_enter_a_mount_without_a_table",
+        || remove_beside_a_mount_without_a_table(""),
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_removal_inside_a_mount_in_a_snapshot_is_refused_without_a_table() {
+    crate::clone_cleanup::tests::mounts::run_in_private_mounts(
+        "service::commit_exchange::tests::a_removal_inside_a_mount_in_a_snapshot_is_refused_without_a_table",
+        || remove_beside_a_mount_without_a_table("below/inner"),
+    );
+}
+
+#[cfg(target_os = "linux")]
+thread_local! {
+    /// The inode whose mount number cannot be read, and the one on another mount.
+    static UNREAD_AND_MOUNTED: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// Both ways round, so that one of them meets the unread directory first
+/// whatever order the directory is read in.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_unread_mount_number_does_not_stop_the_next_directory_being_compared() {
+    use crate::clone_cleanup::tests::stand_in_for_mount_numbers;
+    use std::os::unix::fs::MetadataExt;
+    for (unread, mounted) in [("a", "b"), ("b", "a")] {
+        let temp = tempfile::tempdir().unwrap();
+        let snapshot = temp.path().canonicalize().unwrap().join("snapshot");
+        for name in [unread, mounted] {
+            std::fs::create_dir_all(snapshot.join(name)).unwrap();
+            std::fs::write(snapshot.join(name).join("data"), "data").unwrap();
+        }
+        let inode = |name| std::fs::metadata(snapshot.join(name)).unwrap().ino();
+        UNREAD_AND_MOUNTED.set((inode(unread), inode(mounted)));
+        let checked = refuse_if_booted_from(Some((1, 2)), &snapshot)
+            .unwrap()
+            .unwrap();
+        stand_in_for_mount_numbers(Some(|file| {
+            let (unread, mounted) = UNREAD_AND_MOUNTED.get();
+            match file.metadata().unwrap().ino() {
+                inode if inode == unread => Some(Err(std::io::Error::other("no mount number"))),
+                inode if inode == mounted => Some(Ok(u64::MAX)),
+                _ => None,
+            }
+        }));
+        let refused = remove_checked(&checked, &snapshot);
+        stand_in_for_mount_numbers(None);
+        assert!(snapshot.join(mounted).join("data").is_file(), "{refused:?}");
+        assert_eq!(code(refused), tonic::Code::FailedPrecondition);
+    }
+}
+
+/// Binds a directory at `mounted` and removes `entry`, both below one scratch
+/// directory that holds `snapshot`. Returns the result and whether the snapshot
+/// is still there, after checking that what was mounted is kept.
+#[cfg(target_os = "linux")]
+fn remove_with_a_mount(mounted: &str, entry: &str, table: bool) -> (Result<bool, Status>, bool) {
+    use crate::clone_cleanup::listed_mounts::TABLE;
+    use crate::clone_cleanup::tests::mounts::bind;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let volume = root.join("volume");
+    std::fs::create_dir_all(volume.join("inner")).unwrap();
+    std::fs::write(volume.join("inner/data"), "data").unwrap();
+    let snapshot = root.join("snapshot");
+    std::fs::create_dir_all(&snapshot).unwrap();
+    std::fs::write(snapshot.join("file"), "x").unwrap();
+    std::fs::create_dir_all(root.join(mounted)).unwrap();
+    bind(&volume, &root.join(mounted));
+    let checked = refuse_if_booted_from(Some((1, 2)), &snapshot)
+        .unwrap()
+        .unwrap();
+    if !table {
+        TABLE.set(Some(Err(())));
+    }
+    let result = remove_checked(&checked, &root.join(entry));
+    TABLE.set(None);
+    assert!(volume.join("inner/data").is_file(), "{result:?}");
+    (result, snapshot.exists())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_mount_beside_a_snapshot_with_a_longer_name_does_not_stop_its_removal() {
+    crate::clone_cleanup::tests::mounts::run_in_private_mounts(
+        "service::commit_exchange::tests::a_mount_beside_a_snapshot_with_a_longer_name_does_not_stop_its_removal",
+        || {
+            let (result, kept) = remove_with_a_mount("snapshot2/below", "snapshot", true);
+            assert!(matches!(result, Ok(true)) && !kept, "{result:?}");
+        },
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_snapshot_removal_does_not_enter_a_deeper_mount_without_a_table() {
+    crate::clone_cleanup::tests::mounts::run_in_private_mounts(
+        "service::commit_exchange::tests::a_snapshot_removal_does_not_enter_a_deeper_mount_without_a_table",
+        || {
+            let (result, _) = remove_with_a_mount("snapshot/a/b", "snapshot", false);
+            assert_eq!(code(result), tonic::Code::FailedPrecondition);
+        },
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_named_mount_point_in_a_snapshot_is_not_removed_without_a_table() {
+    crate::clone_cleanup::tests::mounts::run_in_private_mounts(
+        "service::commit_exchange::tests::a_named_mount_point_in_a_snapshot_is_not_removed_without_a_table",
+        || {
+            let (result, _) = remove_with_a_mount("snapshot/below", "snapshot/below", false);
+            assert_eq!(code(result), tonic::Code::FailedPrecondition);
+        },
+    );
+}
