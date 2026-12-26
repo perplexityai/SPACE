@@ -946,24 +946,31 @@ impl LSMTFile {
         let last_block = if data_file_size >= HEADER_SIZE + 4096
             && (rw_layout != RwLayout::Sparse || data_file_size > sparse_end)
         {
-            Some(verify_ht(&rw_data_file, true, data_file_size).await)
+            // Not in the ported source, which takes a failed or short read for no trailer
+            // and opens a sealed file for writes: only a block that was read whole is judged.
+            let at = data_file_size - HEADER_SIZE;
+            let block = rw_data_file.read_at(at, HEADER_SIZE as usize).await?;
+            ensure!(
+                block.len() >= HEADER_SIZE as usize,
+                "failed to read the last block of the data file: {} of {HEADER_SIZE} bytes",
+                block.len()
+            );
+            Some(block)
         } else {
             None
         };
         // Not in the ported source: the uuid first, the version second. A block without the
         // uuid of the header is data of the guest, which no record may name yet.
-        let last_block = match last_block {
-            Some(Ok(trailer)) if trailer.uuid != header.uuid => None,
-            Some(Err(error)) if error.kind() == FileErrorKind::UnknownVersion => {
-                let at = data_file_size.saturating_sub(HEADER_SIZE);
-                let block = rw_data_file.read_at(at, HEADER_SIZE as usize).await?;
+        let last_block = last_block.and_then(|block| match parse_trailer(&block) {
+            Ok(trailer) if trailer.uuid != header.uuid => None,
+            Err(error) if error.kind() == FileErrorKind::UnknownVersion => {
                 match HeaderTrailer::read_from_prefix(block.as_ref()) {
                     Ok((other, _)) if other.uuid != header.uuid => None,
                     _ => Some(Err(error)),
                 }
             }
-            last_block => last_block,
-        };
+            parsed => Some(parsed),
+        });
         let ends_in_trailer = matches!(last_block, Some(Ok(_)));
         // A trailer of another format version is that of a sealed file too. It is refused
         // below, unless the block is one of the guest.

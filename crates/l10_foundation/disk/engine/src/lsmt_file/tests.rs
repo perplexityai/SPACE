@@ -51,6 +51,8 @@ mod port_readwrite_short;
 #[cfg(target_os = "linux")]
 mod port_readwrite_took;
 #[cfg(target_os = "linux")]
+mod port_readwrite_trailer_read;
+#[cfg(target_os = "linux")]
 mod port_readwrite_write;
 #[cfg(target_os = "linux")]
 mod port_release_space;
