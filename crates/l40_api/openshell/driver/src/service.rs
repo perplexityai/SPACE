@@ -259,31 +259,29 @@ impl SpaceComputeDriver {
                 return Err(InvalidCreate::UnsupportedTemplate);
             }
         }
-        let image = template
+        let pinned = self
+            .config
+            .default_image
+            .parse::<TemplateReference>()
+            .map_err(|_| InvalidCreate::InvalidImage)?;
+        let requested = template
             .as_ref()
             .map(|template| template.image.trim())
             .filter(|image| !image.is_empty())
-            .unwrap_or(&self.config.default_image);
-        let template = image
-            .parse::<TemplateReference>()
-            .map_err(|_| InvalidCreate::InvalidImage)?;
-        // The shared SPACE credential may see more templates than the gateway
-        // operator intends to offer. Only the configured template is admitted.
-        if template
-            != self
-                .config
-                .default_image
-                .parse::<TemplateReference>()
-                .map_err(|_| InvalidCreate::InvalidImage)?
+            .map(str::parse::<TemplateReference>)
+            .transpose()
+            .map_err(|_| InvalidCreate::InvalidImage)?
+            .filter(|image| image != &pinned);
+        // The operator pins the only image SPACE may run. Opting in tolerates
+        // a client's different revision, never a different template name.
+        if let Some(image) = &requested
+            && (!self.config.admit_default_image_revisions || image.name() != pinned.name())
         {
             return Err(InvalidCreate::TemplateNotAllowed);
         }
-        Ok(Binding::new(
-            sandbox_id,
-            &sandbox.name,
-            &sandbox.workspace,
-            template,
-        )?)
+        let mut binding = Binding::new(sandbox_id, &sandbox.name, &sandbox.workspace, pinned)?;
+        binding.requested_template = requested;
+        Ok(binding)
     }
 }
 

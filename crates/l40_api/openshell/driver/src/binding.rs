@@ -19,8 +19,10 @@ pub const SANDBOX_ID_KEY: &str = "openshell.sandbox_id";
 pub const SANDBOX_NAME_KEY: &str = "openshell.sandbox_name";
 /// Metadata key holding the OpenShell workspace.
 pub const WORKSPACE_KEY: &str = "openshell.workspace";
-/// Metadata key holding the SPACE template the sandbox was requested from.
+/// Metadata key holding the SPACE template the sandbox actually runs.
 pub const TEMPLATE_KEY: &str = "openshell.template";
+/// Present only when the operator's pin replaced the requested revision.
+pub const REQUESTED_TEMPLATE_KEY: &str = "openshell.requested_template";
 
 /// Longest accepted OpenShell sandbox ID. Keeps the ID inside one SPACE
 /// metadata value and inside an idempotency key.
@@ -41,8 +43,8 @@ pub enum BindingError {
     InvalidText { field: &'static str },
     #[error("SPACE sandbox metadata has no string value for {key}")]
     MissingMetadata { key: &'static str },
-    #[error("SPACE sandbox metadata {TEMPLATE_KEY} is not a SPACE template reference")]
-    InvalidTemplateMetadata,
+    #[error("SPACE sandbox metadata {key} is not a SPACE template reference")]
+    InvalidTemplateMetadata { key: &'static str },
 }
 
 /// The ID the OpenShell Gateway assigned to a sandbox.
@@ -93,6 +95,8 @@ pub struct Binding {
     pub workspace: String,
     /// The SPACE template the sandbox is created from.
     pub template: TemplateReference,
+    /// Preserve a substituted request for audit and idempotent retries.
+    pub requested_template: Option<TemplateReference>,
 }
 
 impl Binding {
@@ -108,6 +112,7 @@ impl Binding {
             workspace: bounded_text(workspace)
                 .ok_or(BindingError::InvalidText { field: "workspace" })?,
             template,
+            requested_template: None,
         })
     }
 
@@ -121,6 +126,11 @@ impl Binding {
             (TEMPLATE_KEY, self.template.to_string()),
         ]
         .into_iter()
+        .chain(
+            self.requested_template
+                .as_ref()
+                .map(|image| (REQUESTED_TEMPLATE_KEY, image.to_string())),
+        )
         .map(|(key, value)| (key.to_owned(), PublicSandboxMetadataValue::String(value)))
         .collect()
     }
@@ -135,15 +145,21 @@ impl Binding {
             Some(PublicSandboxMetadataValue::String(value)) => Ok(value.as_str()),
             _ => Err(BindingError::MissingMetadata { key }),
         };
-        Self::new(
+        let reference = |key| {
+            text(key)?
+                .parse()
+                .map_err(|_| BindingError::InvalidTemplateMetadata { key })
+        };
+        let mut binding = Self::new(
             OpenShellSandboxId::parse(text(SANDBOX_ID_KEY)?)?,
             text(SANDBOX_NAME_KEY)?,
             text(WORKSPACE_KEY)?,
-            text(TEMPLATE_KEY)?
-                .parse()
-                .map_err(|_| BindingError::InvalidTemplateMetadata)?,
-        )
-        .map(Some)
+            reference(TEMPLATE_KEY)?,
+        )?;
+        if metadata.contains_key(REQUESTED_TEMPLATE_KEY) {
+            binding.requested_template = Some(reference(REQUESTED_TEMPLATE_KEY)?);
+        }
+        Ok(Some(binding))
     }
 }
 

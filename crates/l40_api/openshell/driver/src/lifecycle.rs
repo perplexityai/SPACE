@@ -528,6 +528,15 @@ impl SandboxLifecycle {
         match self.await_created(&binding, accepted, wait).await {
             Ok(sandbox) => {
                 self.pairings().mark_readable(&binding.sandbox_id, space_id);
+                if let Some(requested) = &binding.requested_template {
+                    tracing::warn!(
+                        sandbox_name = %binding.name,
+                        space_sandbox_id = %space_id,
+                        requested_image = %requested,
+                        image_run = %binding.template,
+                        "substituted operator-pinned template revision"
+                    );
+                }
                 tracing::info!(
                     openshell_sandbox_id = %binding.sandbox_id,
                     space_sandbox_id = %space_id,

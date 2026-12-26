@@ -50,6 +50,15 @@ struct Cli {
     )]
     default_image: String,
 
+    /// Opt in to running the operator's pinned image when a client requests
+    /// another revision of the same template. The gateway retains the request.
+    #[arg(
+        long,
+        env = "OPENSHELL_DRIVER_ADMIT_DEFAULT_IMAGE_REVISIONS",
+        default_value_t = false
+    )]
+    admit_default_image_revisions: bool,
+
     /// Whether the OpenShell Gateway manages sandbox stop/start across
     /// restarts. Takes an explicit value: `--gateway-manages-lifecycle=true`.
     ///
@@ -157,6 +166,7 @@ fn driver_config(cli: Cli) -> anyhow::Result<DriverConfig> {
         socket_path: cli.socket_path,
         space_api_endpoint,
         default_image: cli.default_image,
+        admit_default_image_revisions: cli.admit_default_image_revisions,
         gateway_manages_lifecycle: cli.gateway_manages_lifecycle,
         network_policy,
         baseline_allow_domains,
