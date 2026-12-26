@@ -6,10 +6,11 @@
 //! where a thread of a caller would call it before it sleeps.
 
 use io_uring::opcode::{
-    AsyncCancel, AsyncCancel2, Nop, PollAdd, Read, Splice, Tee, Write as WriteEntry,
+    AsyncCancel, AsyncCancel2, MsgRingData, MsgRingSendFd, Nop, PollAdd, Read, Splice, Tee,
+    Write as WriteEntry,
 };
 use io_uring::squeue::{Entry, Entry128};
-use io_uring::types::{CancelBuilder, Fd, Fixed};
+use io_uring::types::{CancelBuilder, DestinationSlot, Fd, Fixed};
 use std::cell::RefCell;
 use std::io::{ErrorKind, Read as _, Write, pipe};
 use std::os::fd::{AsRawFd, RawFd};
@@ -594,5 +595,42 @@ fn a_caller_that_only_waits_gets_what_did_not_fit_in_the_queue() {
         for fut in sent {
             assert_eq!(fut.await, 0);
         }
+    });
+}
+
+/// A message to a ring posts a completion there with a `user_data` that the
+/// sender chooses. One that names a request of the target is refused; one
+/// below `1 << 32` arrives and is counted as a stray.
+#[test]
+fn a_message_that_names_a_request_of_its_target_is_refused() {
+    on_ring(sized::<Entry>(8, 16), |target| async move {
+        let sender: AsyncIoRing = sized(8, 16).build().expect(REFUSED);
+        let (reader, mut writer) = pipe().expect("a pipe");
+        let (pending, buf) = read(&target, reader.as_raw_fd(), 4);
+        submit(&target);
+        let to_target = target.borrow().as_raw_fd();
+        let named = pending.as_user_data();
+        let slot = DestinationSlot::try_from_slot_target(0).expect("slot 0");
+        let forged = [
+            MsgRingData::new(Fd(to_target), 7, named, None).build(),
+            MsgRingSendFd::new(Fd(to_target), Fixed(0), slot, named).build(),
+        ];
+        for entry in forged {
+            // SAFETY: a message to a ring has no address of this process.
+            let sent = unsafe { sender.send(entry) };
+            let kind = sent.map(|_| ()).map_err(|err| err.kind());
+            assert_eq!(kind, Err(ErrorKind::InvalidInput));
+        }
+        let stray = MsgRingData::new(Fd(to_target), 7, u64::from(u32::MAX), None).build();
+        // SAFETY: a message to a ring has no address of this process.
+        let sent = unsafe { sender.send(stray) };
+        let _message = sent.expect("send a stray message");
+        submit(&sender);
+        while target.stray_completions() == 0 {
+            tokio::task::yield_now().await;
+        }
+        writer.write_all(b"data").expect("write to the pipe");
+        assert_eq!(pending.await, 4);
+        assert_eq!(&buf[..], b"data");
     });
 }

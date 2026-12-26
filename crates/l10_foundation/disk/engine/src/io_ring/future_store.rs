@@ -10,6 +10,10 @@ use std::task::{Poll, Waker};
 const INDEX_BITS: u32 = 32;
 const INDEX_MASK: u64 = (1 << INDEX_BITS) - 1;
 
+/// The lowest `user_data` that can name a request: the first generation
+/// above index 0.
+pub(crate) const FIRST_TRACKED_USER_DATA: u64 = 1 << INDEX_BITS;
+
 /// The generation of a slot that was never freed. It is above zero, so a
 /// `user_data` below `1 << 32` names no request. An entry that did not go
 /// through `send` has such a value unless its owner chose another one.

@@ -14,7 +14,7 @@ use std::task::{Context, Poll};
 use tokio::io::unix::AsyncFd;
 
 use crate::io_ring::error::Error;
-use crate::io_ring::future_store::FutureStore;
+use crate::io_ring::future_store::{FIRST_TRACKED_USER_DATA, FutureStore};
 use crate::io_ring::sparse_table::{BUFFERS, FILES, SparseTable};
 
 /// The completion of one entry that [send](AsyncIoRing::send) queued. Its
@@ -91,6 +91,21 @@ fn posts_no_success_completion<S: AsyncIoRingSQE>(entry: &S) -> bool {
     // `io_uring_sqe` begins with `opcode` and `flags`, one byte each.
     let [_opcode, flags, ..] = sqe_word::<0, S>(entry);
     flags & io_uring::squeue::Flags::SKIP_SUCCESS.bits() != 0
+}
+
+const TRACKED_MESSAGE_REFUSED: &str =
+    "a message with a user_data of 1 << 32 or more is refused: it would end a request of its target";
+
+/// Whether `entry` is a message to a ring that posts there a completion in the
+/// form of a `user_data` of [send](AsyncIoRing::send). The target would take
+/// it as the end of one of its own requests.
+fn posts_a_tracked_message<S: AsyncIoRingSQE>(entry: &S) -> bool {
+    let [code, ..] = sqe_word::<0, S>(entry);
+    // Words 2 and 3 are `off`: the `user_data` that a message posts.
+    let [a, b, c, d] = sqe_word::<2, S>(entry);
+    let [e, f, g, h] = sqe_word::<3, S>(entry);
+    let posted = u64::from_ne_bytes([a, b, c, d, e, f, g, h]);
+    code == opcode::MsgRingData::CODE && posted >= FIRST_TRACKED_USER_DATA
 }
 
 /// `SPLICE_F_FD_IN_FIXED`: the input of a splice or tee is a slot.
@@ -411,6 +426,11 @@ impl<S: AsyncIoRingSQE> AsyncIoRing<S> {
     ///
     /// Panics if the ring is mutably borrowed, which no code outside this
     /// crate can do.
+    ///
+    /// An entry that a caller pushes through `submission_shared` of this
+    /// borrow, and a message that any ring sends to this ring's descriptor,
+    /// must post a `user_data` below `1 << 32`. A higher one can end a request
+    /// of [send](Self::send) while the kernel still uses its memory.
     pub fn borrow(&self) -> Ref<'_, IoUring<S>> {
         self.ring.borrow()
     }
@@ -687,7 +707,9 @@ impl<S: AsyncIoRingSQE> AsyncIoRing<S> {
     /// The kind is `ResourceBusy` while a caller holds a
     /// [borrow](Self::borrow) of the ring. It is `InvalidInput` for an entry
     /// with the flag `IOSQE_CQE_SKIP_SUCCESS`, which posts no completion when
-    /// it succeeds.
+    /// it succeeds. It is also `InvalidInput` for a message to a ring
+    /// (`IORING_OP_MSG_RING`) whose `user_data` is `1 << 32` or more: its
+    /// target would take it as the end of one of its own requests.
     ///
     /// An entry that the kernel answers more than once completes at its last
     /// completion; the results before it are dropped. An entry that a caller
@@ -696,7 +718,16 @@ impl<S: AsyncIoRingSQE> AsyncIoRing<S> {
     /// Its result is lost on a ring where
     /// [handle_completion](Self::handle_completion) runs: see there.
     ///
+    /// Send only an entry whose result is a plain number, such as a read, a
+    /// write or a sync. A result that names something, such as a new
+    /// descriptor, is lost when the future is dropped, and so are the earlier
+    /// results of an entry that the kernel answers more than once.
+    ///
     /// # Safety
+    ///
+    /// Nothing but the entries of this function may post a completion on this
+    /// ring with a `user_data` of `1 << 32` or more, also not a raw push or a
+    /// message from a ring that does not use this function.
     ///
     /// Every address in `entry` must stay valid, and its memory must not be
     /// moved or freed, until the completion of this entry is seen: the
@@ -708,6 +739,10 @@ impl<S: AsyncIoRingSQE> AsyncIoRing<S> {
     pub unsafe fn send(&self, entry: S) -> io::Result<RingFuture> {
         if posts_no_success_completion(&entry) {
             let refused = io::Error::new(io::ErrorKind::InvalidInput, SKIP_SUCCESS_REFUSED);
+            return Err(refused);
+        }
+        if posts_a_tracked_message(&entry) {
+            let refused = io::Error::new(io::ErrorKind::InvalidInput, TRACKED_MESSAGE_REFUSED);
             return Err(refused);
         }
         let files = named_files(&entry);
