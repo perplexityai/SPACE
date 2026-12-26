@@ -96,6 +96,104 @@ async fn phase(pool: &PgPool, node_id: NodeId) -> TestDbResult<Option<String>> {
     )
 }
 
+/// A `suspended` sandbox that names no node, with a volume bound to it whose
+/// bytes `node_id` holds, by the rows a reserved mount leaves. Returns the
+/// sandbox's id.
+async fn sandbox_with_volume_on(pool: &PgPool, node_id: NodeId) -> TestDbResult<String> {
+    let id: String = sqlx::query_scalar(sql!(
+        "INSERT INTO sandboxes (
+             id, user_id, org_id, lifecycle, placement, managed_by,
+             placement_changed_at, network_policy_generation
+         )
+         VALUES (space_uuid_v7(), $1, $2, 'suspended', 'unplaced', 'k8s',
+                 NOW() - INTERVAL '1 hour', 1)
+         RETURNING id::TEXT"
+    ))
+    .bind(SEED_USER_ID)
+    .bind(SEED_ORG_ID)
+    .fetch_one(pool)
+    .await?;
+    sqlx::query(sql!(
+        "WITH volume AS (
+             INSERT INTO volumes (
+                 id, org_id, user_id, limit_mib, bind_state, bound_sandbox_id, node_id
+             ) VALUES (gen_random_uuid(), $1, $2, 1, 'attached', $3::UUID, $4)
+             RETURNING id, bound_sandbox_id
+         )
+         INSERT INTO volume_device_slots (sandbox_id, slot, volume_id)
+         SELECT bound_sandbox_id, 0, id FROM volume"
+    ))
+    .bind(SEED_ORG_ID)
+    .bind(SEED_USER_ID)
+    .bind(&id)
+    .bind(node_id)
+    .execute(pool)
+    .await?;
+    Ok(id)
+}
+
+/// Releases every volume bound to the sandbox `id`.
+async fn release_volumes(pool: &PgPool, id: &str) -> TestDbResult<()> {
+    sqlx::query(sql!(
+        "DELETE FROM volume_device_slots WHERE sandbox_id = $1::UUID"
+    ))
+    .bind(id)
+    .execute(pool)
+    .await?;
+    sqlx::query(sql!(
+        "UPDATE volumes SET bind_state = 'available', bound_sandbox_id = NULL
+          WHERE bound_sandbox_id = $1::UUID"
+    ))
+    .bind(id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Both writes refuse a node that holds the bytes of a bound volume, though
+/// the suspended sandbox names it through no placement column and counts for
+/// neither the resident guard nor the older terms of the snapshot guard. Each
+/// write goes through once the volume is released, with the sandbox row as it
+/// was.
+#[tokio::test]
+async fn a_bound_volume_on_the_node_refuses_both_writes_until_it_is_released() -> TestDbResult<()> {
+    let db = pg_test_db().await?;
+    let pool = &db.pool;
+    for residency in [
+        ResidencyEvidence::LifecycleOnly,
+        ResidencyEvidence::NodeCensusAware,
+    ] {
+        let flipped = drained_node(pool).await?;
+        let id = sandbox_with_volume_on(pool, flipped).await?;
+        assert!(
+            !mark_terminating(pool, flipped, residency).await?,
+            "{residency:?}"
+        );
+        assert_eq!(phase(pool, flipped).await?.as_deref(), Some("drained"));
+        release_volumes(pool, &id).await?;
+        assert!(
+            mark_terminating(pool, flipped, residency).await?,
+            "{residency:?}"
+        );
+
+        let reaped = drained_node(pool).await?;
+        let expected = uid(reaped);
+        let id = sandbox_with_volume_on(pool, reaped).await?;
+        assert!(
+            !delete_if_orphan(pool, reaped, Some(&expected), residency).await?,
+            "{residency:?}"
+        );
+        assert_eq!(phase(pool, reaped).await?.as_deref(), Some("drained"));
+        release_volumes(pool, &id).await?;
+        assert!(
+            delete_if_orphan(pool, reaped, Some(&expected), residency).await?,
+            "{residency:?}"
+        );
+        assert_eq!(phase(pool, reaped).await?, None, "{residency:?}");
+    }
+    Ok(())
+}
+
 /// The flip refuses while the snapshot guard or the resident guard holds
 /// the node, and on a v2 drain's row, each leaving the row `drained`; once
 /// nothing holds it, the row becomes `terminating`.

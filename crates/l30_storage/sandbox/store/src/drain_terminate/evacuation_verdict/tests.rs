@@ -167,6 +167,7 @@ fn facts(node: NodeId, other: NodeId, cell: &Cell) -> EvacuationFacts {
         home_k8s_name: None,
         node_k8s_name: Some(NODE_NAME.to_owned()),
         has_active_execution: false,
+        volume_on_node: false,
     }
 }
 
@@ -260,6 +261,36 @@ fn every_cell_is_the_base_verdict_tightened() {
              with a live storage location yet"
         ))
     );
+}
+
+/// With a bound volume on the node, every cell holds for the volume, a cell
+/// the verdict releases without it among them; only the terminal cells, and
+/// the cell whose lifecycle is unknown, answer as they do without it.
+#[test]
+fn a_bound_volume_on_the_node_holds_every_cell_that_is_not_terminal() {
+    let node = NodeId::new();
+    let other = NodeId::new();
+    let held = EvacuationVerdict::Holds(format!(
+        "{VOLUME_BOUND_HELD} (reported artifact {REPORTED})"
+    ));
+    let mut released_without = 0;
+    for cell in cells() {
+        let without = facts(node, other, &cell);
+        let with = EvacuationFacts {
+            volume_on_node: true,
+            ..without.clone()
+        };
+        let before = decide(node, REPORTED, Some(&without));
+        let after = decide(node, REPORTED, Some(&with));
+        assert_ne!(before, held, "{cell:?}");
+        if matches!(cell.lifecycle, "failed" | "deleted") || cell.lifecycle == UNKNOWN_LIFECYCLE {
+            assert_eq!(after, before, "{cell:?}");
+        } else {
+            assert_eq!(after, held, "{cell:?}");
+            released_without += usize::from(matches!(before, EvacuationVerdict::Released(_)));
+        }
+    }
+    assert!(released_without > 0);
 }
 
 /// A suspended row a wake would select the reported artifact for, but whose
@@ -1344,6 +1375,69 @@ async fn only_an_execution_on_a_named_other_node_moves_a_running_row_on() -> Tes
             );
         }
     }
+    Ok(())
+}
+
+/// Binds a new volume to `sandbox`, as a reserved mount leaves it: the
+/// volume row names the sandbox and `node`, the node that holds its bytes,
+/// and the slot row names both.
+async fn bind_volume(pool: &PgPool, sandbox: SandboxId, node: NodeId) -> TestResult {
+    sqlx::query(sql!(
+        "WITH volume AS (
+             INSERT INTO volumes (
+                 id, org_id, user_id, limit_mib, bind_state, bound_sandbox_id, node_id
+             ) VALUES (gen_random_uuid(), $1::UUID, $2::UUID, 1, 'attached', $3, $4)
+             RETURNING id, bound_sandbox_id
+         )
+         INSERT INTO volume_device_slots (sandbox_id, slot, volume_id)
+         SELECT bound_sandbox_id, 0, id FROM volume"
+    ))
+    .bind(SEED_ORG_ID)
+    .bind(SEED_USER_ID)
+    .bind(sandbox)
+    .bind(node)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// A running row whose execution is bound to a named other node is released,
+/// also when a volume on that other node is bound to it. With a bound volume
+/// whose bytes the draining node holds it holds the node, and says why. A
+/// `failed` row with such a volume is released as terminal.
+#[tokio::test(flavor = "current_thread")]
+async fn a_bound_volume_on_the_draining_node_holds_a_row_that_runs_elsewhere() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let node = insert_node(pool, NODE_NAME).await?;
+    let other = insert_node(pool, "worker-elsewhere.synthetic.internal").await?;
+    let artifact = Uuid::now_v7();
+    let released = EvacuationVerdict::Released(ReleaseReason::RunsElsewhere);
+
+    let control = insert_sandbox(pool, "started", Some(other)).await?;
+    insert_execution(pool, control, Some("worker-elsewhere.synthetic.internal")).await?;
+    bind_volume(pool, control, other).await?;
+    assert_eq!(verdict(pool, node, control, artifact).await?, released);
+
+    let bound = insert_sandbox(pool, "started", Some(other)).await?;
+    insert_execution(pool, bound, Some("worker-elsewhere.synthetic.internal")).await?;
+    assert_eq!(verdict(pool, node, bound, artifact).await?, released);
+    bind_volume(pool, bound, node).await?;
+    assert_eq!(
+        verdict(pool, node, bound, artifact).await?,
+        EvacuationVerdict::Holds(format!(
+            "{VOLUME_BOUND_HELD} (reported artifact {artifact})"
+        ))
+    );
+
+    let failed = insert_sandbox(pool, "failed", Some(node)).await?;
+    bind_volume(pool, failed, node).await?;
+    assert_eq!(
+        verdict(pool, node, failed, artifact).await?,
+        EvacuationVerdict::Released(ReleaseReason::Terminal)
+    );
     Ok(())
 }
 

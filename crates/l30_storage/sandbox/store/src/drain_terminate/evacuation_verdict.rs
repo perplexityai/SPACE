@@ -23,6 +23,10 @@
 //! when it is gone or terminal, or when an active execution of it is bound
 //! to another node by name; a placement elsewhere alone doesn't prove the
 //! sandbox has left the node.
+//!
+//! A row with a bound volume whose bytes the node holds is released only
+//! when it is gone or terminal, before any of the above is asked: a drain
+//! doesn't move it.
 
 use std::sync::LazyLock;
 
@@ -31,7 +35,8 @@ use pplx_space_artifact_model::StorageUri;
 use pplx_space_postgres_pool::{DbError, Executor};
 use pplx_space_sandbox_model::{SandboxId, SandboxLifecycle, SandboxLifecycleParseError};
 use pplx_space_sandbox_portability::{
-    capture_registered_at, fresh_restore_claim_blocked_by_clock, pinned_capture_is_restore_source,
+    bound_volume_on_node_exists, capture_registered_at, fresh_restore_claim_blocked_by_clock,
+    pinned_capture_is_restore_source,
 };
 use pplx_space_sql_locator::sql;
 use uuid::Uuid;
@@ -140,6 +145,8 @@ struct EvacuationFacts {
     node_k8s_name: Option<String>,
     /// The row has an active execution, on any node or on none.
     has_active_execution: bool,
+    /// The draining node holds the bytes of a volume bound to the row.
+    volume_on_node: bool,
 }
 
 impl EvacuationFacts {
@@ -154,6 +161,9 @@ impl EvacuationFacts {
 
 /// Why a `stopped` row holds the node.
 pub const STOPPED_HELD: &str = "a stopped sandbox: drain v2 doesn't move stopped sandboxes";
+
+/// Why a row with a bound volume on the node holds it.
+pub const VOLUME_BOUND_HELD: &str = "a sandbox with a bound volume: a drain doesn't move it";
 
 /// Whether the sandbox whose facts are `facts` (`None`: the row is gone)
 /// still needs `node_id`, for the evacuation of the full artifact
@@ -170,6 +180,10 @@ pub const STOPPED_HELD: &str = "a stopped sandbox: drain v2 doesn't move stopped
 /// - in any other lifecycle this build knows, homed on another node, not
 ///   active on this one, with an active execution bound to a named other
 ///   node.
+///
+/// A row that is neither `failed` nor the `deleted` tombstone, with a bound
+/// volume whose bytes the node holds, is released for none of these reasons:
+/// it holds the node for [`VOLUME_BOUND_HELD`].
 ///
 /// Every other row holds the node, with a reason that names `reported`.
 fn decide(node_id: NodeId, reported: Uuid, facts: Option<&EvacuationFacts>) -> EvacuationVerdict {
@@ -188,6 +202,11 @@ fn decide(node_id: NodeId, reported: Uuid, facts: Option<&EvacuationFacts>) -> E
             ));
         }
     };
+    if lifecycle != SandboxLifecycle::Failed && facts.volume_on_node {
+        return Holds(format!(
+            "{VOLUME_BOUND_HELD} (reported artifact {reported})"
+        ));
+    }
     let active_here = facts.active_node_id == Some(node_id);
     let home = facts.target_node_id.or(facts.active_node_id);
     let homed_elsewhere = home.is_some_and(|home| home != node_id);
@@ -437,6 +456,7 @@ struct FactsRow {
     home_k8s_name: Option<String>,
     node_k8s_name: Option<String>,
     has_active_execution: bool,
+    volume_on_node: bool,
 }
 
 /// One selector's pick from its four columns: none when it picks nothing.
@@ -478,6 +498,7 @@ async fn read_facts(
             "claimed",
             SuspendRestoreSnapshot::RestoreRetrySource,
         );
+        let volume_on_node = bound_volume_on_node_exists("s", "$3");
         sql!(format!(
             "SELECT s.lifecycle, s.active_node_id, s.target_node_id,
                     COALESCE(EXISTS (
@@ -511,7 +532,8 @@ async fn read_facts(
                     COALESCE(EXISTS (
                       SELECT 1 FROM sandbox_k8s_executions e
                        WHERE e.sandbox_id = s.id AND e.active
-                    ), FALSE) AS has_active_execution
+                    ), FALSE) AS has_active_execution,
+                    {volume_on_node} AS volume_on_node
                FROM UNNEST($1::UUID[], $2::UUID[]) WITH ORDINALITY
                     AS r(sandbox_id, artifact_id, n)
                LEFT JOIN sandboxes s ON s.id = r.sandbox_id
@@ -581,6 +603,7 @@ async fn read_facts(
                 home_k8s_name: row.home_k8s_name,
                 node_k8s_name: row.node_k8s_name,
                 has_active_execution: row.has_active_execution,
+                volume_on_node: row.volume_on_node,
             })
         })
         .collect())

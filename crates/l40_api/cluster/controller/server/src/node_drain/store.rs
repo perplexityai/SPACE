@@ -5773,6 +5773,12 @@ mod termination_gate_tests;
 #[cfg(test)]
 mod node_holds_agreement_tests;
 
+/// Postgres-backed coverage for a sandbox with a bound volume on a forced
+/// drain: the evacuation list leaves it out, both claims refuse it, and the
+/// drain gate counts it on the node that holds the volume.
+#[cfg(test)]
+mod bound_volume_tests;
+
 /// Postgres-backed coverage for evacuating a `stopped` resident: the claim the
 /// marker-clearing trigger must not eat, the durability gate that authorizes
 /// destroying the user's rootfs, and the re-placement sweep's second arm.

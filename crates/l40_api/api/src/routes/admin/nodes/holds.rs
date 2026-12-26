@@ -68,6 +68,7 @@ struct CountedBy {
 
 #[derive(Debug, Serialize)]
 struct NodeHoldFactsEntry {
+    volume_on_node: bool,
     census_absent: bool,
     durable_snapshot: bool,
     upload_in_flight: bool,
@@ -92,6 +93,7 @@ fn hold_entry(hold: NodeHold) -> NodeHoldEntry {
         },
         terms: hold.terms,
         facts: NodeHoldFactsEntry {
+            volume_on_node: hold.facts.volume_on_node,
             census_absent: hold.facts.census_absent,
             durable_snapshot: hold.facts.durable_snapshot,
             upload_in_flight: hold.facts.upload_in_flight,

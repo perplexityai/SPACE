@@ -16,11 +16,12 @@
 //! The snapshot guard is the predicate node-drain's `draining → drained` gate
 //! counts, and the terminator's pre-check counts it too
 //! (`pplx_space_sandbox_store::drain_gate_blockers::count_on_node`): a
-//! sandbox mid-flight on the node, one suspended without a portable copy, or
-//! one whose durable upload is still in flight from the node, blocks. It is
+//! sandbox mid-flight on the node, one suspended without a portable copy,
+//! one whose durable upload is still in flight from the node, or one with a
+//! bound volume whose bytes the node holds, blocks. It is
 //! interpolated as a complete `SELECT` of the blocking ids rather than as a
-//! bare predicate over `sandboxes`: the predicate's two disjuncts attribute
-//! to different columns, and an `OR` over both gives the planner no indexable
+//! bare predicate over `sandboxes`: the predicate's disjuncts attribute
+//! to different columns, and an `OR` over them gives the planner no indexable
 //! driver. The resident guard is node-drain's resident predicate too. With
 //! node drain's termination-blocking gate on, its `draining → drained` write
 //! counts the same rows, so a node this guard would refuse stays in
