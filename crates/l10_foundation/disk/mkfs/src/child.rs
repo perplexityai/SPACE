@@ -6,12 +6,14 @@ use std::{
     os::unix::process::CommandExt,
     path::Path,
     process::{Child, Command, ExitStatus, Stdio},
-    sync::mpsc,
     thread,
     time::{Duration, Instant},
 };
 
-use nix::sys::{prctl, signal::Signal};
+use nix::{
+    fcntl::{FcntlArg, OFlag, fcntl},
+    sys::{prctl, signal::Signal},
+};
 
 /// The open device, as the tool sees it.
 pub(crate) const DEVICE_AS_STDIN: &str = "/proc/self/fd/0";
@@ -19,8 +21,11 @@ pub(crate) const DEVICE_AS_STDIN: &str = "/proc/self/fd/0";
 /// the node.
 const NO_CONFIG: &str = "/nonexistent/space-disk-mkfs.conf";
 const EXIT_POLL: Duration = Duration::from_millis(5);
-const OUTPUT_DRAIN: Duration = Duration::from_millis(200);
 const OUTPUT_LIMIT: usize = 4096;
+/// The most taken from the pipe at one look, so that a writer that never pauses
+/// cannot hold up the look at the tool and at the clock. A pipe does not hold
+/// more, unless someone raised `/proc/sys/fs/pipe-max-size`.
+const READ_AT_ONCE: usize = 1 << 20;
 
 /// How a tool is told to stop. A test passes one that does nothing.
 pub(crate) type Kill = fn(&mut Child) -> io::Result<()>;
@@ -66,7 +71,7 @@ pub(crate) fn run(
         return Ok(Ended::TimedOut);
     }
     let (output, input) = io::pipe()?;
-    let output = collect(output)?;
+    let mut output = Output::new(output)?;
     let mut child = Reaped({
         let mut command = Command::new(program);
         command
@@ -83,10 +88,13 @@ pub(crate) fn run(
     });
     loop {
         let waited = child.0.try_wait();
+        // After the look at the tool: all that a tool that has ended wrote is in
+        // the pipe by now.
+        output.read();
         if let Ok(Some(status)) = waited {
             return Ok(Ended::Exited {
                 status,
-                output: collected(&output),
+                output: output.text(),
             });
         }
         // A tool that cannot be asked about is stopped like a late one.
@@ -118,34 +126,56 @@ fn die_with_parent(command: &mut Command, parent: u32) {
     }
 }
 
-/// Reads on a thread that is never joined: a process the tool left behind can
-/// hold the pipe open for good. Keeps the start and throws the rest away, so
-/// the tool never blocks on a full pipe.
-fn collect(mut pipe: io::PipeReader) -> io::Result<mpsc::Receiver<Vec<u8>>> {
-    let (send, receive) = mpsc::channel();
-    thread::Builder::new()
-        .name("mkfs-output".to_owned())
-        .spawn(move || {
-            let mut chunk = [0; 512];
-            let mut left = OUTPUT_LIMIT;
-            while let Ok(read @ 1..) = pipe.read(&mut chunk) {
-                let kept = chunk.get(..read.min(left)).unwrap_or_default();
-                left -= kept.len();
-                if !kept.is_empty() && send.send(kept.to_vec()).is_err() {
-                    break;
-                }
-            }
-        })?;
-    Ok(receive)
+/// What the tool has written so far: the start of it, as text.
+///
+/// The thread that watches the tool reads the pipe itself, and never waits for
+/// it: a process the tool left behind can hold the pipe open for good, and a
+/// reader of its own could be starved and lose what the pipe already holds.
+struct Output {
+    /// `None` once there is no more to read.
+    pipe: Option<io::PipeReader>,
+    kept: Vec<u8>,
 }
 
-fn collected(output: &mpsc::Receiver<Vec<u8>>) -> String {
-    let deadline = Instant::now() + OUTPUT_DRAIN;
-    let mut bytes = Vec::new();
-    while let Ok(chunk) = output.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-        bytes.extend_from_slice(&chunk);
+impl Output {
+    fn new(pipe: io::PipeReader) -> io::Result<Self> {
+        fcntl(&pipe, FcntlArg::F_SETFL(OFlag::O_NONBLOCK))?;
+        Ok(Self {
+            pipe: Some(pipe),
+            kept: Vec::new(),
+        })
     }
-    String::from_utf8_lossy(&bytes).trim().to_owned()
+
+    /// Takes what is in the pipe now. Keeps the start and throws the rest away,
+    /// so that the tool does not stay blocked on a full pipe.
+    fn read(&mut self) {
+        let mut chunk = [0; 4096];
+        let mut taken = 0;
+        while taken < READ_AT_ONCE {
+            let Some(pipe) = &mut self.pipe else {
+                return;
+            };
+            match pipe.read(&mut chunk) {
+                Ok(0) => self.pipe = None,
+                Ok(read) => {
+                    let room = OUTPUT_LIMIT - self.kept.len();
+                    self.kept
+                        .extend_from_slice(chunk.get(..read.min(room)).unwrap_or_default());
+                    taken += read;
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return,
+                Err(error) => {
+                    tracing::warn!(%error, "could not read what a file system tool wrote");
+                    self.pipe = None;
+                }
+            }
+        }
+    }
+
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.kept).trim().to_owned()
+    }
 }
 
 #[cfg(test)]

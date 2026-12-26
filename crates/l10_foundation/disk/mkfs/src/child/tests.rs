@@ -1,11 +1,13 @@
 use std::{
     env, fs,
+    os::unix::process::ExitStatusExt as _,
     path::{Path, PathBuf},
     process::Command,
     thread,
     time::{Duration, Instant},
 };
 
+use nix::{sys::signal::kill, unistd::Pid};
 use tempfile::TempDir;
 
 use super::*;
@@ -113,6 +115,68 @@ fn the_output_of_a_failed_tool_is_kept_up_to_a_limit() {
     assert_eq!(status.code(), Some(3));
     assert!(output.starts_with("from-stdout\nfrom-stderr\n"));
     assert!(output.len() <= OUTPUT_LIMIT);
+}
+
+#[test]
+fn a_tool_that_writes_more_than_the_pipe_holds_does_not_block() {
+    let dir = TempDir::new().unwrap();
+    let program = stand_in(
+        dir.path(),
+        "very-loud",
+        "PATH=/usr/bin:/bin head -c 4000000 /dev/zero\necho done",
+    );
+
+    let ended = run(
+        &program,
+        &[],
+        &device(),
+        Instant::now() + Duration::from_secs(60),
+        Child::kill,
+    )
+    .unwrap();
+
+    let Ended::Exited { status, .. } = ended else {
+        panic!("{ended:?}");
+    };
+    assert_eq!((status.code(), status.signal()), (Some(0), None));
+}
+
+#[test]
+fn a_process_left_behind_with_the_pipe_does_not_delay_the_answer() {
+    // One that is silent, and one that never stops writing.
+    for left_behind in ["sleep 60", "yes"] {
+        let dir = TempDir::new().unwrap();
+        let pid = dir.path().join("pid");
+        let program = stand_in(
+            dir.path(),
+            "leaves",
+            &format!(
+                "echo said\nPATH=/usr/bin:/bin {left_behind} &\necho $! > '{}'\nexit 3",
+                pid.display()
+            ),
+        );
+        let started = Instant::now();
+
+        let ended = run(
+            &program,
+            &[],
+            &device(),
+            started + Duration::from_secs(60),
+            Child::kill,
+        )
+        .unwrap();
+
+        let answered = started.elapsed();
+        let left: i32 = fs::read_to_string(&pid).unwrap().trim().parse().unwrap();
+        // The one that writes is gone by itself once the pipe is closed.
+        let _ = kill(Pid::from_raw(left), Signal::SIGKILL);
+        assert!(answered < Duration::from_secs(20), "{answered:?}");
+        let Ended::Exited { status, output } = ended else {
+            panic!("{ended:?}");
+        };
+        assert_eq!(status.code(), Some(3));
+        assert!(output.starts_with("said"), "{output:?}");
+    }
 }
 
 #[test]
