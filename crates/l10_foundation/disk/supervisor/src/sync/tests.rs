@@ -973,3 +973,31 @@ async fn a_close_whose_caller_goes_away_still_closes() {
     let served = supervisor.serve(rig.spec(2)).await;
     assert!(matches!(served, Err(Error::Closed)), "{served:?}");
 }
+
+/// The runtime has one blocking thread and the test holds it, so the read of
+/// the record does not come back until the test lets it go.
+#[test]
+fn a_sync_answers_at_its_limit_while_the_read_of_its_record_hangs() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let rig = Rig::new();
+        let (supervisor, spec) = served(&rig).await;
+        let (begun, has_begun) = std::sync::mpsc::channel::<()>();
+        let (release, hung) = std::sync::mpsc::channel::<()>();
+        let blocker = tokio::task::spawn_blocking(move || {
+            begun.send(()).unwrap();
+            let _ = hung.recv_timeout(20 * SECOND);
+        });
+        has_begun.recv_timeout(10 * SECOND).unwrap();
+        let limit = Duration::from_millis(200);
+        let synced = timeout(10 * SECOND, supervisor.sync_device(spec.id, limit)).await;
+        release.send(()).unwrap();
+        blocker.await.unwrap();
+        let synced = synced.expect("the sync passed its limit");
+        assert_eq!(synced.unwrap(), Synced::NotInTime);
+    });
+}
