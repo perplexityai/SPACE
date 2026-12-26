@@ -23,9 +23,9 @@ mod port_layer_digest;
 mod port_local;
 #[cfg(target_os = "linux")]
 mod port_local_offload;
-mod port_pool_writes;
 #[cfg(target_os = "linux")]
 mod port_local_seek;
+mod port_pool_writes;
 #[cfg(target_os = "linux")]
 mod port_readonly;
 #[cfg(target_os = "linux")]

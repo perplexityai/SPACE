@@ -51,6 +51,7 @@ fn a_read_only_file_refuses_each_change_also_over_a_descriptor_that_can_write() 
                 file,
                 direct_io,
                 writable: false,
+                pool_writes: PoolWrites::default(),
                 write_calls: std::sync::atomic::AtomicU64::new(0),
             }),
         };
