@@ -328,13 +328,16 @@ fn a_drop_with_no_names_takes_in_the_layers() {
 fn removals_outlive_a_lost_layer_and_a_cut_of_the_list() {
     let (_temporary, dir) = job_dir();
     let both = [layer(1), layer(2)];
-    // Queued before layer 1 is listed, so only the cut takes this name out.
-    note(&dir, &input(&[]), Some(point("early", Some(id(1)))), NOW).unwrap();
+    // Layer 40 is never listed, so only the cut takes this name out.
+    note(&dir, &input(&[]), Some(point("early", Some(id(40)))), NOW).unwrap();
     drop_points(&dir, &input(&both), &[removal(1, "n")], NOW).unwrap();
     let one = [layer(2)];
     note(&dir, &input(&one), None, NOW).unwrap();
-    assert_eq!(unsent(&dir, &input(&one), NOW).unwrap().drops.len(), 1);
-    list_cut(&dir, &input(&one), &[id(1)], NOW).unwrap();
+    let waiting = unsent(&dir, &input(&one), NOW).unwrap();
+    assert_eq!(waiting.points.len(), 1);
+    assert_eq!(waiting.drops.len(), 1);
+    let report = list_cut(&dir, &input(&one), &[id(1), id(40)], NOW).unwrap();
+    assert_eq!(report.dropped_points.len(), 1);
     let answer = unsent(&dir, &input(&one), NOW).unwrap();
     assert!(answer.points.is_empty());
     assert_eq!(answer.drops, [owed(1, "n")]);
