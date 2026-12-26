@@ -151,6 +151,8 @@ struct Volume {
     ended: Arc<AtomicBool>,
     merge: Option<VolumeMerge>,
     moved: bool,
+    /// The caller is detaching the serving: no new job is planned.
+    detaching: bool,
     /// When to ask next. Nothing: at the next change or call.
     due: Option<Instant>,
     blocked: Blocked,
@@ -166,6 +168,7 @@ impl Volume {
             ended: Arc::clone(served.ended),
             merge: None,
             moved: false,
+            detaching: false,
             due: Some(now),
             blocked: Blocked::No,
             flight: None,
@@ -443,28 +446,51 @@ where
     /// `ready_merge` does, and are refused for another one than the driver
     /// holds and for one that has ended.
     pub fn adopted(&self, volume: Uuid, epoch: u64, merged: Uuid) -> Result<(), Error> {
-        self.answer(volume, epoch, |found, merge| {
+        self.answer(volume, epoch, |alarm, _, merge| {
             merge.adopted(merged)?;
-            found.merged();
+            alarm.merged();
             Ok(())
         })
     }
 
     pub fn refused(&self, volume: Uuid, epoch: u64, merged: Uuid) -> Result<(), Error> {
-        self.answer(volume, epoch, |_, merge| merge.refused(merged).map(drop))
+        self.answer(volume, epoch, |_, _, merge| merge.refused(merged).map(drop))
     }
 
     pub fn not_taken(&self, volume: Uuid, epoch: u64, merged: Uuid) -> Result<(), Error> {
-        self.answer(volume, epoch, |_, merge| merge.not_taken(merged).map(drop))
+        self.answer(volume, epoch, |_, _, merge| {
+            merge.not_taken(merged).map(drop)
+        })
     }
 
     /// The layers `removed` left the list of `volume`.
     pub fn list_cut(&self, volume: Uuid, epoch: u64, removed: &[Uuid]) -> Result<(), Error> {
-        self.answer(volume, epoch, |_, merge| merge.list_cut(removed).map(drop))
+        self.answer(volume, epoch, |_, _, merge| {
+            merge.list_cut(removed).map(drop)
+        })
     }
 
     pub fn drop_job(&self, volume: Uuid, epoch: u64) -> Result<(), Error> {
-        self.answer(volume, epoch, |_, merge| merge.drop_job().map(drop))
+        self.answer(volume, epoch, |_, _, merge| merge.drop_job().map(drop))
+    }
+
+    /// Drops the job ahead of a detach and plans no new one for this serving.
+    /// True when no job is left to drive, so no clear is owed and the serving
+    /// may end. Until then the caller keeps serving the volume and asks again.
+    /// A volume that moved has nothing to wait for. An offer must be answered
+    /// first.
+    pub fn detach(&self, volume: Uuid, epoch: u64) -> Result<bool, Error> {
+        let mut done = false;
+        self.answer(volume, epoch, |_, detaching, merge| {
+            match merge.drop_job() {
+                Ok(_) => done = merge.job().is_none(),
+                Err(pplx_space_disk_merge::Error::DropAfterMove) => done = true,
+                Err(error) => return Err(error),
+            }
+            *detaching = true;
+            Ok(())
+        })?;
+        Ok(done)
     }
 
     /// The store answered that `volume` moved. That is final for the serving
@@ -501,7 +527,11 @@ where
         &self,
         volume: Uuid,
         epoch: u64,
-        call: impl FnOnce(&mut Alarm, &mut VolumeMerge) -> Result<(), pplx_space_disk_merge::Error>,
+        call: impl FnOnce(
+            &mut Alarm,
+            &mut bool,
+            &mut VolumeMerge,
+        ) -> Result<(), pplx_space_disk_merge::Error>,
     ) -> Result<(), Error> {
         let mut state = self.state();
         let Some(found) = state.get_mut(&volume) else {
@@ -524,12 +554,13 @@ where
             merge: Some(merge),
             alarm,
             due,
+            detaching,
             ..
         } = found
         else {
             return Err(Error::NotTakenUp { volume });
         };
-        call(alarm, merge)?;
+        call(alarm, detaching, merge)?;
         *due = Some(Instant::now());
         self.called.notify_one();
         Ok(())
@@ -667,6 +698,11 @@ where
         let Some(merge) = &mut volume.merge else {
             return;
         };
+        if volume.detaching && before.is_none() {
+            volume.blocked = Blocked::No;
+            volume.due = None;
+            return;
+        }
         let pinned = merge.pinned_layers();
         let decision = merge.decide(served.list, served.fence);
         if volume.dropped_since(before)

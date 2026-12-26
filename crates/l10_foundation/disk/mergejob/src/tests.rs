@@ -572,6 +572,36 @@ async fn a_drop_that_the_caller_asked_for_is_not_counted() {
     process.stop().await;
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_detach_is_done_once_the_row_is_cleared_and_plans_no_new_job() {
+    let world = World::new();
+    let one = volume(1);
+    world.serve(one, 70);
+    world.set(one, Call::Clear, Mode::Fail);
+    let process = world.start();
+    world.until(one, Call::Upload, 1).await;
+    pass(MINUTE).await;
+    // The register has landed, so a row is owed its clear.
+    assert!(!process.detach(one, 0).unwrap());
+    pass(5 * MINUTE).await;
+    assert!(!process.detach(one, 0).unwrap());
+
+    world.set(one, Call::Clear, Mode::Answer);
+    pass(20 * MINUTE).await;
+    assert!(process.detach(one, 0).unwrap());
+    // The list still has a run, and no job is planned for it.
+    world.seal(one, 1);
+    pass(20 * MINUTE).await;
+    assert_eq!(world.times(one, Call::Register).len(), 1);
+    assert_eq!(world.times(one, Call::Build).len(), 1);
+    assert!(
+        !world
+            .files(one)
+            .contains_key(pplx_space_disk_merge::JOB_FILE)
+    );
+    process.stop().await;
+}
+
 /// Longer than a build has.
 const ACT_PAST: Duration = Duration::from_secs(61 * 60);
 

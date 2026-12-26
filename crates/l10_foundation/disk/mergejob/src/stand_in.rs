@@ -175,6 +175,12 @@ impl Process {
             .map_err(|error| format!("{error:?}"))
     }
 
+    pub(crate) fn detach(&self, volume: Uuid, epoch: u64) -> Result<bool, String> {
+        self.driver
+            .detach(volume, epoch)
+            .map_err(|error| format!("{error:?}"))
+    }
+
     pub(crate) fn list_cut(
         &self,
         volume: Uuid,
