@@ -1400,6 +1400,25 @@ fn a_record_that_no_attach_writes_is_not_a_repeat_of_a_replace() {
 }
 
 #[test]
+fn only_the_replaced_identity_gets_the_answer_of_a_repeat() {
+    let (temp, dir, first) = rested(1);
+    let second = dir
+        .replace(&first.identity(), Replace::Attach(attached(&first)))
+        .unwrap();
+    dir.rest(&second.identity(), second.write.id).unwrap();
+    let second = dir.read(BOOT).unwrap().unwrap();
+    let mut new = attached(&second);
+    let write = next(3000);
+    (new.write.id, new.write.data, new.write.index) = (write.id, write.data, write.index);
+    let replace = |old: &Record| dir.replace(&old.identity(), Replace::Attach(new.clone()));
+    let third = replace(&second).unwrap();
+    let before = file(&temp);
+    assert_refused!(replace(&first), RecordError::OtherOwner);
+    assert_eq!(replace(&second).unwrap(), third);
+    assert_eq!(file(&temp), before);
+}
+
+#[test]
 fn an_attach_keeps_a_local_layer_only_when_its_id_is_in_the_list() {
     let mut old = record(3);
     old.layers[2].key = None;
