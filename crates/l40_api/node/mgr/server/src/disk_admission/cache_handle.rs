@@ -2,6 +2,7 @@
 
 use std::any::Any;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -22,6 +23,8 @@ pub struct CacheDiskAdmissionHandle {
     monitor: Arc<CacheDiskAdmissionMonitor>,
     /// Room held for volumes that no listing has counted yet.
     held: HeldVolumes,
+    /// Numbers holds and listings in the order they are asked for.
+    sequence: Arc<AtomicU64>,
     /// A test's measurement and volume byte count, used instead of the disk's.
     #[cfg(test)]
     pub(super) scripted: Option<(pplx_space_node_disk_admission::CacheDiskMeasurement, u64)>,
@@ -34,7 +37,7 @@ pub struct CacheDiskAdmissionHandle {
     pub(super) listing_probe: Option<pplx_space_node_disk_admission::CacheDiskMeasurement>,
 }
 
-type HeldVolumes = Arc<Mutex<Vec<(VolumeEntry, Box<dyn Any + Send>)>>>;
+type HeldVolumes = Arc<Mutex<Vec<(u64, VolumeEntry, Box<dyn Any + Send>)>>>;
 
 impl CacheDiskAdmissionHandle {
     pub(super) fn counts_layered_volumes(&self) -> bool {
@@ -48,6 +51,7 @@ impl CacheDiskAdmissionHandle {
                 pplx_space_host_layout::paths::VOLUME_FILE_DIR,
             ))),
             held: HeldVolumes::default(),
+            sequence: Arc::default(),
             #[cfg(test)]
             scripted: None,
             #[cfg(test)]
@@ -85,15 +89,24 @@ impl CacheDiskAdmissionHandle {
     }
 
     /// Lists the volume files on a blocking thread and drops the room held for
-    /// each volume that the listing counted. `hold` joins the rest first, so it
-    /// stays held when this listing does not count its volume, also when the
-    /// caller stops waiting. Answers whether nothing is still held for it.
+    /// each volume that the listing counted. `hold` joins the rest before the
+    /// task starts, so it stays held until a listing asked for after it counts
+    /// its volume, also when this task fails or the caller stops waiting.
+    /// Answers whether nothing is still held for it.
     pub(super) fn list_volume_files_then_release(
         &self,
         hold: Option<(VolumeEntry, Box<dyn Any + Send>)>,
     ) -> tokio::task::JoinHandle<bool> {
         let monitor = Arc::clone(&self.monitor);
         let held = Arc::clone(&self.held);
+        let holding = hold.map(|(volume, hold)| {
+            let since = self.sequence.fetch_add(1, Ordering::SeqCst);
+            let mut held = held.lock().unwrap_or_else(|e| e.into_inner());
+            held.push((since, volume, hold));
+            since
+        });
+        // A listing asked for before a hold may have missed part of its volume.
+        let listing = self.sequence.fetch_add(1, Ordering::SeqCst);
         #[cfg(test)]
         let before_listing = self.before_listing.clone();
         #[cfg(test)]
@@ -109,13 +122,8 @@ impl CacheDiskAdmissionHandle {
             let mut done = true;
             monitor.refresh_volume_files_then(probe, |counted| {
                 let mut held = held.lock().unwrap_or_else(|e| e.into_inner());
-                held.retain(|(volume, _)| !counted.contains(volume));
-                if let Some((volume, hold)) = hold
-                    && !counted.contains(&volume)
-                {
-                    held.push((volume, hold));
-                    done = false;
-                }
+                held.retain(|(since, volume, _)| *since > listing || !counted.contains(volume));
+                done = !held.iter().any(|(since, ..)| Some(*since) == holding);
             });
             done
         })

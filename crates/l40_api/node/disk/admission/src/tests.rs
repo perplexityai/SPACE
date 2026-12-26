@@ -1404,3 +1404,100 @@ fn a_listed_layered_volume_is_counted_under_its_own_kind_only() {
     );
     assert_eq!(found, Some([true, false, false]));
 }
+
+/// A reading with no btrfs usage. A listing's probe that then fails on usage
+/// leaves it cached, older and higher than the reading beside the listing.
+fn without_usage(free: u64) -> CacheDiskMeasurement {
+    CacheDiskMeasurement {
+        btrfs: None,
+        ..large_disk(free)
+    }
+}
+
+#[test]
+fn a_volume_with_nothing_left_to_write_keeps_the_reading_beside_its_listing() {
+    let held = [false, true, false];
+    for (volume, expected) in [
+        ("plain", held),
+        ("layered", held),
+        ("none", [true, true, true]),
+    ] {
+        let none = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let mut monitor = monitor_over(root.path());
+        if volume == "plain" {
+            sparse_volume(root.path(), "a", 0);
+        }
+        if volume == "layered" {
+            // Written past all it may take.
+            let made = layered_volume(root.path(), "a", 4096);
+            std::fs::write(made.join("d"), vec![1; 64 * 1024]).unwrap();
+            monitor = monitor_over(&none.path().join("files"))
+                .with_layered_volume_root(root.path().to_path_buf());
+        }
+        probe_reads(&monitor, without_usage(116));
+        // The listing's own reading is lower and does not replace the cached one.
+        monitor.refresh_volume_files_then(
+            || {
+                Err(CacheDiskProbeError::Btrfs {
+                    status: large_disk(114).status,
+                    detail: "timed out".to_string(),
+                })
+            },
+            |_| {},
+        );
+        let decision = monitor.evaluate_cached(config(), 64 * GIB);
+        assert_eq!(decision.volume_unwritten_bytes, 0);
+        assert_eq!(admitted(&decision), expected, "volume: {volume}");
+    }
+}
+
+#[test]
+fn a_listing_cut_short_still_holds_the_volume_seen_before() {
+    let root = tempfile::tempdir().unwrap();
+    let monitor = monitor_over(root.path());
+    sparse_volume(root.path(), "a", 0);
+    list_with_free(&monitor, large_disk(500));
+    monitor.refresh_volume_files_with(
+        |_, _| volumes::VolumeFiles {
+            unlisted: true,
+            ..volumes::VolumeFiles::default()
+        },
+        || Ok(large_disk(400)),
+        |_| {},
+    );
+    let decision = monitor.evaluate_cached(config(), 0);
+    assert_eq!(decision.listed_available_bytes, Some(400 * GIB));
+}
+
+#[test]
+fn a_new_sandbox_is_judged_on_the_lower_reading_with_nothing_left_to_write() {
+    for (volume, beside_listing, cached_later, expected) in [
+        // The cached reading is older and higher.
+        (true, 100, None, [false, true, false]),
+        (false, 100, None, [true, true, true]),
+        // The cached reading is newer and lower.
+        (true, 500, Some(100), [false, false, false]),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        if volume {
+            sparse_volume(root.path(), "a", 0);
+        }
+        let monitor = monitor_over(root.path());
+        probe_reads(&monitor, without_usage(500));
+        monitor.refresh_volume_files_then(
+            || {
+                Err(CacheDiskProbeError::Btrfs {
+                    status: large_disk(beside_listing).status,
+                    detail: "timed out".to_string(),
+                })
+            },
+            |_| {},
+        );
+        if let Some(later) = cached_later {
+            probe_reads(&monitor, without_usage(later));
+        }
+        let decision = monitor.evaluate_cached(config(), 60 * GIB);
+        assert_eq!(admitted(&decision), expected, "{volume} {beside_listing}");
+    }
+}

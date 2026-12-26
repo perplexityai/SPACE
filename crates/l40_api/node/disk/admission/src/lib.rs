@@ -153,7 +153,7 @@ pub struct CacheDiskAdmissionDecision {
     pub volumes_unknown: bool,
     /// Free space read right after the listing that the sum comes from. A later
     /// reading can only make the volume check stricter. `None` when the listing
-    /// counted nothing.
+    /// holds no volume.
     pub listed_available_bytes: Option<u64>,
     pub hard_floor_bytes: u64,
     pub stale_measurement: bool,
@@ -266,6 +266,8 @@ struct ListedVolumes {
     unwritten_bytes: u64,
     unreadable_entries: u64,
     unlisted: bool,
+    /// Also true with nothing left to write.
+    holds_volume: bool,
 }
 
 /// Lists a root again, from what it last held, and keeps the answer.
@@ -385,8 +387,7 @@ impl CacheDiskAdmissionMonitor {
         if let Some(listed) = listed {
             decision.volume_unwritten_bytes = listed.unwritten_bytes;
             decision.unreadable_volume_entries = listed.unreadable_entries;
-            decision.listed_available_bytes =
-                (listed.unwritten_bytes > 0).then_some(listed.available_bytes);
+            decision.listed_available_bytes = listed.holds_volume.then_some(listed.available_bytes);
         }
         if decision.volumes_unknown {
             decision.unreadable_volume_entries = decision.unreadable_volume_entries.max(1);
@@ -472,6 +473,12 @@ impl CacheDiskAdmissionMonitor {
         let mut current = self.listed.lock().unwrap_or_else(|e| e.into_inner());
         let mut counted = CountedVolumes::default();
         if let Some(available_bytes) = available_bytes {
+            // A listing cut short names no volume, so it keeps what was known.
+            let holds_volume = plain.unwritten_bytes > 0
+                || layered.unwritten_bytes > 0
+                || !plain.counted.is_empty()
+                || !layered.counted.is_empty()
+                || (unlisted && current.is_some_and(|current| current.holds_volume));
             *current = Some(ListedVolumes {
                 listed_at,
                 available_bytes,
@@ -482,6 +489,7 @@ impl CacheDiskAdmissionMonitor {
                     .unreadable_entries
                     .saturating_add(layered.unreadable_entries),
                 unlisted,
+                holds_volume,
             });
             counted.plain = plain.counted;
             counted.layered = layered.counted;

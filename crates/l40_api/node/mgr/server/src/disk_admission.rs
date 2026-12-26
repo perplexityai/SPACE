@@ -116,6 +116,7 @@ impl DiskAdmission {
         let unknown = self.unknown_reservations.load(Ordering::Acquire);
         // Read first, because a volume's room is released only after a listing
         // counts it: read after the evaluation, it could be in neither.
+        // A listing published in between may count it twice; a retry does not.
         let pending_volumes = self.pending_volume_bytes.load(Ordering::Acquire);
         let mut decision = self.handle.evaluate(self.pending_reservation_bytes());
         decision.volume_unwritten_bytes = decision
