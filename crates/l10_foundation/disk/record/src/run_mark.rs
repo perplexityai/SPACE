@@ -288,37 +288,48 @@ enum Unstored {
 /// Failed stays, and a word with other bytes becomes failed: what it said is
 /// lost. A read that gives an error says nothing of the word, so only failed,
 /// which needs no read, is written then.
-fn change(file: &File, word: &[u8; 6]) -> Result<(), Unstored> {
+///
+/// `Ok(true)`: the file says failed now.
+fn change(file: &File, word: &[u8; 6]) -> Result<bool, Unstored> {
     file.lock().map_err(Unstored::Write)?;
     let changed = match read_again(|| read_file(file)) {
         Ok(Written {
             word: RunWord::Failed,
             ..
-        }) => Ok(()),
-        Ok(_) => file.write_all_at(word, 0).map_err(Unstored::Write),
+        }) => Ok(true),
+        Ok(_) => file
+            .write_all_at(word, 0)
+            .map(|()| word == FAILED)
+            .map_err(Unstored::Write),
         // The caller of another word counts the file as one it cannot write.
         Err(error) if error.kind() == io::ErrorKind::InvalidData => {
             match file.write_all_at(FAILED, 0) {
                 Err(error) => Err(Unstored::Write(error)),
-                Ok(()) if word == FAILED => Ok(()),
+                Ok(()) if word == FAILED => Ok(true),
                 Ok(()) => Err(Unstored::Damaged(error)),
             }
         }
         Err(error) => match word {
-            FAILED => file.write_all_at(FAILED, 0).map_err(Unstored::Write),
+            FAILED => file
+                .write_all_at(FAILED, 0)
+                .map(|()| true)
+                .map_err(Unstored::Write),
             _ => Err(Unstored::Unread(error)),
         },
     };
     let unlocked = file.unlock().map_err(Unstored::Write);
-    changed.and(unlocked)
+    changed.and_then(|failed| unlocked.map(|()| failed))
 }
 
 /// Puts failed into the file of a volume. It is for a caller that heard of an
 /// error and must store it before it answers. With no file it is an error.
 pub fn set_run_mark_failed(path: &Path) -> io::Result<()> {
-    change(&open(path)?, FAILED).map_err(|unstored| match unstored {
-        Unstored::Unread(error) | Unstored::Damaged(error) | Unstored::Write(error) => error,
-    })
+    match change(&open(path)?, FAILED) {
+        Ok(_) => Ok(()),
+        Err(Unstored::Unread(error) | Unstored::Damaged(error) | Unstored::Write(error)) => {
+            Err(error)
+        }
+    }
 }
 
 /// Removes the word at `path` unless it reads failed, for a caller that knows
@@ -426,8 +437,27 @@ pub struct RunMark {
 }
 
 impl RunMark {
-    /// Makes the file with the word good, for the first start of a device.
+    /// Makes the file with the word good, for the first start of a device. A
+    /// word that is there and is not good stays, and the call is an error: a
+    /// failed word, a flush or a check that has not ended and a file that does
+    /// not read all say that a write may be lost.
     pub fn create(path: &Path, owner_tag: u64, boot_id: &str) -> io::Result<Self> {
+        // Locked until the rename, so that no holder that has not yet read the
+        // word stores a failure in between.
+        let old = match open(path) {
+            Ok(old) => {
+                old.lock()?;
+                let written = read_again(|| read_file(&old))?;
+                if !matches!(written.word, RunWord::Good | RunWord::Passed)
+                    || run_mark_unbegun(path, written.owner_tag)
+                {
+                    return Err(io::Error::other("the word of the writes is not good"));
+                }
+                Some(old)
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        };
         let mut name = OsString::from(path);
         name.push(".new");
         let made = PathBuf::from(name);
@@ -443,6 +473,7 @@ impl RunMark {
             .open(&made)?;
         file.write_all_at(&encode(GOOD, owner_tag, boot_id)?, 0)?;
         fs::rename(&made, path)?;
+        drop(old);
         Ok(Self::held(file, path, false))
     }
 
@@ -505,12 +536,13 @@ impl RunMark {
         }
     }
 
-    /// `false`: the word did not take it.
+    /// `false`: the word did not take it, or it says failed.
     fn write(&self, state: &mut State, word: &[u8; 6]) -> bool {
         match change(&self.file, word) {
-            Ok(()) => {
+            Ok(failed) => {
                 state.unread = false;
-                true
+                state.failed |= failed;
+                !failed
             }
             Err(Unstored::Unread(error)) => {
                 if !std::mem::replace(&mut state.unread, true) {
@@ -543,29 +575,34 @@ impl RunMark {
         self.passed
     }
 
-    /// Before a flush of the write file begins. `false`: nothing is stored, so
-    /// the flush must not run, and no end of it follows.
+    /// Before a flush of the write file begins. `false`: the volume has failed
+    /// or the word did not take it, so the flush must not run, and no end of
+    /// it follows.
     pub fn begin_flush(&self) -> bool {
         let mut state = self.state();
-        state.flushes += 1;
-        if state.failed || self.write(&mut state, FLUSHING) {
-            return true;
+        if state.failed || !self.write(&mut state, FLUSHING) {
+            return false;
         }
-        state.flushes -= 1;
-        false
+        state.flushes += 1;
+        true
     }
 
     /// After a flush has ended. The word is good again only when no other
-    /// flush runs and nothing has failed. `false`: the word did not take what
-    /// this end says, so the flush must not be answered as good.
+    /// flush runs and nothing has failed. `false`: the flush must not be
+    /// answered as good, since it failed, the volume has failed, or the word
+    /// did not take this end.
     pub fn end_flush(&self, good: bool) -> bool {
         let mut state = self.state();
         state.flushes = state.flushes.saturating_sub(1);
         if !good {
             state.failed = true;
-            return self.write(&mut state, FAILED);
+            self.write(&mut state, FAILED);
+            return false;
         }
-        state.flushes > 0 || state.failed || self.write(&mut state, GOOD)
+        // Written also while another flush runs: another holder of the file
+        // may have put failed there.
+        let word = if state.flushes > 0 { FLUSHING } else { GOOD };
+        !state.failed && self.write(&mut state, word)
     }
 
     /// A flush was begun and did not run. Nothing is written: the file stays
