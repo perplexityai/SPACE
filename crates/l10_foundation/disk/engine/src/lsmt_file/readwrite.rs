@@ -791,7 +791,7 @@ pub struct LsmtState {
     wrote: AtomicBool,
     /// [`LSMTFile::took_write`]: unlike `wrote` it counts what the files held at the open.
     pub(super) took_write: AtomicBool,
-    /// [`Self::stop_writes_if_unwritten`] found the write file empty; `sealed` is set too.
+    /// [`LSMTFile::stop_writes_if_unwritten`] found the write file empty; `sealed` is set too.
     stopped_unwritten: AtomicBool,
     /// Set when a sync of this file fails or is dropped; never cleared. `sync` says why.
     sync_failed: AtomicBool,
