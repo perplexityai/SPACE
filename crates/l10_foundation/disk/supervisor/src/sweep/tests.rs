@@ -1761,3 +1761,40 @@ async fn a_forget_of_a_marked_record_ends_the_device_before_the_tree_goes() {
     assert_eq!(ends(&rig), 1);
     assert!(!directory.exists());
 }
+
+#[tokio::test]
+async fn a_marked_record_of_an_earlier_boot_goes_with_no_end_of_a_device() {
+    let rig = Rig::new();
+    let spec = stale(&rig, 1);
+    let directory = rig.config.directory_of(spec.id);
+    let dir = RecordDir::open(&directory).unwrap();
+    let record = dir.read_of_any_boot().unwrap().unwrap();
+    dir.mark_deleted(&record.identity()).unwrap();
+    let (supervisor, _) = rig.opened().await;
+    rig.calls();
+    let done = started(&supervisor).await;
+    assert_eq!(done.removed, [spec.id]);
+    // A device of an earlier boot is gone, and its ID may be another's now.
+    assert_eq!(ends(&rig), 0);
+    assert!(!directory.exists());
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_end_that_never_answers_leaves_the_files_of_a_marked_record() {
+    let rig = Rig::new();
+    let spec = marked_and_not_ended(&rig).await;
+    rig.devices.fail_end.store(false, SeqCst);
+    rig.devices.hang_end.store(true, SeqCst);
+    let directory = rig.config.directory_of(spec.id);
+    let before = under(directory.clone());
+    let (supervisor, _) = rig.opened().await;
+    let done = started(&supervisor).await;
+    let [kept] = done.kept.as_slice() else {
+        panic!("{done:?}");
+    };
+    assert!(
+        matches!(kept.reason, KeptReason::DeviceNotEnded { .. }),
+        "{done:?}"
+    );
+    assert_eq!(under(directory), before);
+}
