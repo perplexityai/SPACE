@@ -24,4 +24,11 @@ build:rbe --remote_cache_compression
 # Transfer large blobs in content-defined chunks. Bazel fails the build when
 # the remote cache does not support this, so keep it in the BuildBuddy config.
 build:rbe --experimental_remote_cache_chunking
+# Record remote cache calls and executed actions for diagnosis. Paths are
+# relative to the directory Bazel runs in, and each command replaces the last
+# one's logs. Bazel also uploads the execution log to the invocation, which CI
+# makes public; it holds action command lines and environments, so never pass a
+# secret to an action or test.
+build:rbe --remote_grpc_log=bazel-remote-grpc.log
+build:rbe --execution_log_compact_file=execution_log.binpb.zst
 build:rbe --jobs=200
