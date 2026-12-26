@@ -39,6 +39,36 @@
 //! of that number. The put back returns the number after its raise: the
 //! file that it made has that number.
 //!
+//! A put back is the request of a name, an identity and `saved`, the
+//! number of the save counter that the caller read before it. It replaces
+//! the drive's file once, however often it is asked. Two extended
+//! attributes of the drive's file say how far it is. A clone takes none
+//! of them from its source.
+//!
+//! - The pending mark, `user.space.put_back_pending`: put on the file,
+//!   and synced, before the raise. While it is there the put back is not
+//!   finished, and [`DriveBackend::prepare`](crate::DriveBackend::prepare),
+//!   `pinned`, `check`, [`FileDrive::take_point`],
+//!   [`FileDrive::raise_save_counter`], a put back of another request and
+//!   a drop of its point refuse with [`DriveError::PutBackPending`].
+//!   Only the same request finishes it.
+//!   [`FileDrive::pending_put_back`] tells which it is.
+//! - The done mark, `user.space.put_back`: put on the clone, and synced
+//!   with it, before the clone takes the file's name. So one rename takes
+//!   the pending mark away and brings this one.
+//!
+//! A mark is `<saved> <identity> <name>`. Whoever can write the file can
+//! set these attributes, so a mark of another form or length is refused
+//! with [`DriveError::BadPutBackMark`] and never read as done. The file
+//! system of the root must keep user attributes: on another, the calls
+//! that read a mark fail before they change anything.
+//!
+//! A build from before the marks does not read them: it serves the file
+//! and raises the counter while a put back is pending, and replaces the
+//! file again on a repeat. So the first caller of these calls needs a
+//! gate beside its rule for a rollback: no such build runs on the drives
+//! of a host again, or no put back is pending on them when one does.
+//!
 //! The caller's duties:
 //!
 //! - Hold the drive's lock for each call here, as for `create`. Each call
@@ -48,8 +78,16 @@
 //!   the file again from its path after that: the file is a new one.
 //! - Keep the number and the identity that [`FileDrive::take_point`]
 //!   returns with the save that the point belongs to.
+//! - Read the save counter and record it durably, with the name and the
+//!   identity, before it calls [`FileDrive::put_point_back`] with them.
+//!   Repeat a put back that gave no answer with the same three. A new
+//!   number asks for another put back.
 //! - Write the number that [`FileDrive::put_point_back`] returns into its
 //!   record of the save, durably, before it loads the save.
+//! - Keep for this process the right to read and write the drive's file
+//!   when it gives the hypervisor's user access to it.
+//! - Flush the drive, with success, before it takes a point with another
+//!   handle than the one that the guest was attached with.
 //! - Give the hypervisor's user access to the file again after a put back.
 //!   The new file is made for the user of this process only.
 //! - Drop the points of a drive before it retires the drive.
@@ -57,6 +95,7 @@
 
 use std::fs::File;
 use std::io::{self, Read as _};
+use std::os::unix::fs::MetadataExt as _;
 use std::path::Path;
 
 use nix::errno::Errno;
@@ -65,14 +104,14 @@ use nix::sys::stat::Mode;
 #[cfg(target_os = "linux")]
 use nix::sys::statfs::{BTRFS_SUPER_MAGIC, fstatfs};
 use pplx_space_nofollow_fs::contained_copy::require_single_link_regular_file;
-use rustix::fs::Dir;
+use rustix::fs::{AtFlags, Dir, FileType, statat};
 #[cfg(target_os = "linux")]
 use rustix::fs::{IFlags, ioctl_getflags, ioctl_setflags};
 
 use super::counter::write_counter;
 use super::{
-    DISK_FILE_NAME, DriveLock, FileDrive, NAME_MAX_BYTES, open_error, remove_name, sync_directory,
-    sync_file, walk_error,
+    DISK_FILE_NAME, DriveLock, FileDrive, NAME_MAX_BYTES, Pin, open_error, remove_name,
+    sync_directory, sync_file, walk_error,
 };
 use crate::DriveError;
 
@@ -103,6 +142,25 @@ pub const POINT_NAME_MAX_BYTES: usize = NAME_MAX_BYTES
     - IDENTITY_SEPARATOR.len_utf8()
     - IDENTITY_DIGITS
     - POINT_FILE_SUFFIX.len();
+
+/// The attribute of a drive's file that says which put back made it.
+pub(super) const DONE_ATTRIBUTE: &str = "user.space.put_back";
+
+/// The attribute of a drive's file that says which put back is replacing
+/// it.
+pub(super) const PENDING_ATTRIBUTE: &str = "user.space.put_back_pending";
+
+/// The longest mark: twenty digits, an identity, a name and two spaces.
+const MARK_MAX_BYTES: usize = 20 + 1 + IDENTITY_DIGITS + 1 + POINT_NAME_MAX_BYTES;
+
+/// A put back as it was asked for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PutBack {
+    pub name: String,
+    pub identity: String,
+    /// The save counter from before the put back.
+    pub saved: u64,
+}
 
 /// A point as [`FileDrive::points`] lists it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -148,8 +206,17 @@ impl FileDrive {
     /// its other operations on the sandbox out, from before the list until
     /// after the drop.
     ///
+    /// A flush that failed is final, and a point must not hold what may be
+    /// lost: with the pin of this handle marked so, the take fails. A
+    /// caller that takes with another handle flushes the drive with
+    /// success first.
+    ///
     /// Fails, with nothing changed and nothing raised:
     ///
+    /// - with [`DriveError::FlushFailed`] after a failed flush of this
+    ///   handle's pin, until `release`;
+    /// - with [`DriveError::PutBackPending`] while a put back is pending,
+    ///   and with [`DriveError::BadPutBackMark`] for a bad pending mark;
     /// - with [`DriveError::PointNameTooLong`] when `name` is too long;
     /// - with [`DriveError::Unsafe`] when `name` is not the name of a
     ///   point, when a symbolic link is on the way, or when the drive's
@@ -183,8 +250,12 @@ impl FileDrive {
         name: &str,
     ) -> Result<(u64, String), DriveError> {
         require_point_name(name)?;
+        if self.pin.as_ref().is_some_and(|pin| pin.flush_failed) {
+            return Err(DriveError::FlushFailed);
+        }
         let directory = self.directory_under(lock)?;
         let file = self.open_in(&directory, DISK_FILE_NAME)?;
+        refuse_pending(&file)?;
         let saved = self.read_counter(&directory)?;
         let next = saved.checked_add(1).ok_or_else(last_number)?;
         if !identities_of(&directory, name)?.is_empty() {
@@ -195,37 +266,49 @@ impl FileDrive {
         }
         let identity = new_identity().map_err(DriveError::Io)?;
         let point = point_file_name(name, &identity);
-        put_clone(&self.directory, &directory, &file, &point)?;
+        put_clone(&self.directory, &directory, &file, &point, None)?;
         write_counter(&directory, next)?;
         Ok((saved, identity))
     }
 
     /// Puts the point `name` of `identity` back: the drive's file is then
-    /// a new clone of the point. It raises the drive's save counter by one and returns
-    /// the new number once the file is durable. The point stays, and can
-    /// be put back again.
+    /// a new clone of the point, and the drive's save counter is
+    /// `saved + 1`, which the call returns once both are durable. The
+    /// point stays, and can be put back again, with a new `saved`.
     ///
-    /// The steps, in this order, each durable before the next:
+    /// `saved` is the save counter that the caller read and recorded
+    /// durably before the call. The same `name`, `identity` and `saved`
+    /// are the same request: it replaces the file once. A caller that got
+    /// no answer repeats it.
     ///
-    /// 1. The save counter is raised by one.
-    /// 2. A clone of the point is made at [`POINT_TEMPORARY_NAME`], where
-    ///    a file that an earlier call left is removed first, and synced.
-    ///    It takes the name of the drive's file, and the directory is
-    ///    synced.
-    /// 3. The caller writes the number that the call returns into its
+    /// What the call finds decides what it does:
+    ///
+    /// 1. The pending mark of this request: an earlier call was cut short.
+    ///    It is finished, with the counter at `saved` or `saved + 1`.
+    /// 2. The done mark of this request and the counter at `saved + 1`:
+    ///    it is done. The directory is synced, since the earlier call can
+    ///    have stopped before that, and `saved + 1` is returned. No byte,
+    ///    mark or number changes, and the point need not be there. A pin
+    ///    of another file than the drive's is let go.
+    /// 3. No pending mark and the counter at `saved`: a new put back.
+    ///
+    /// The steps of 1 and 3, in this order, each durable before the next:
+    ///
+    /// 1. The pending mark is put on the drive's file, and the file synced.
+    /// 2. The save counter is written as `saved + 1`.
+    /// 3. A clone of the point is made at [`POINT_TEMPORARY_NAME`], where
+    ///    a file that an earlier call left is removed first. It gets the
+    ///    done mark and is synced. It takes the name of the drive's file,
+    ///    and the directory is synced.
+    /// 4. The caller writes the number that the call returns into its
     ///    record of the save. The call itself does not.
     ///
-    /// The raise is first, so a call that stops after it leaves the old
-    /// file under a number that no save holds, and no save is loaded on
-    /// it. A call that fails or is cut short is repeated: the repeat does
-    /// every step again and returns a higher number.
-    ///
-    /// The file is a new one after this call. The handle lets go of the
-    /// file that `prepare` pinned before the first step, so no descriptor
-    /// from before the call is used after it: `pinned` answers
-    /// [`DriveError::NotPrepared`] until the next `prepare`, which pins
-    /// the new file. Another handle that pinned the old file gets
-    /// [`DriveError::Replaced`] from `check`.
+    /// The handle lets go of the file that `prepare` pinned before the
+    /// first step, so no descriptor from before the call is used after
+    /// it: `pinned` answers [`DriveError::NotPrepared`] until the next
+    /// `prepare`, which pins the new file. Another handle that pinned the
+    /// old file gets [`DriveError::PutBackPending`] while the put back is
+    /// pending, and [`DriveError::Replaced`] after it.
     ///
     /// The new file is made for the user of this process only, as `create`
     /// makes the drive's file. Access that the caller gave to the old file
@@ -241,49 +324,116 @@ impl FileDrive {
     ///   point, when `identity` is empty, when a symbolic link is on the
     ///   way, or when the drive's file or the point is not a regular file
     ///   with one name;
+    /// - with [`DriveError::PutBackPending`] when another request is
+    ///   pending;
+    /// - with [`DriveError::BadPutBackMark`] for a bad mark;
+    /// - with [`DriveError::Replaced`] when the counter is not one that
+    ///   the three cases above name: a take, a raise or another put back
+    ///   came after `saved` was read;
     /// - with [`DriveError::OtherPoint`] when the name has a point of
     ///   another identity, and with [`DriveError::PointNameTooLong`] when
     ///   `name` is too long;
     /// - with [`DriveError::Io`] before it touches the host when the drive
-    ///   was named read-only, and when `lock` is not this drive's;
+    ///   was named read-only, and when `lock` is not this drive's; when a
+    ///   mark cannot be read; and when `saved` is the last number;
     /// - with [`DriveError::Missing`] when the root, the drive's
     ///   directory, its file, its counter or the point is absent, or the
-    ///   drive is retired;
-    /// - as [`FileDrive::raise_save_counter`] does for a counter that
-    ///   cannot be read or is at the last number.
+    ///   drive is retired.
     ///
-    /// Fails with [`DriveError::Io`] when a step fails: the write of the
-    /// counter, the clone, on a file system that cannot clone, a sync or
-    /// the rename. The counter is then the old number or the new one, and
-    /// the file is the old one. The temporary name is removed, and a
-    /// removal that fails is logged: a file that stays there goes with
-    /// the next take or put back. A directory at that name stops the call
-    /// and stays. When the
-    /// last sync fails, the file is the new one and is not known to be
-    /// durable. In each case the handle has no pin.
+    /// Fails with [`DriveError::Io`] when a step fails, and the handle
+    /// then has no pin. A pending mark that the file system does not take
+    /// leaves all as it was. After it, the put back is pending until the
+    /// rename, with the old file and the counter at `saved` or
+    /// `saved + 1`; a repeat finishes it. The temporary name is removed,
+    /// and a removal that fails is logged: a file that stays there goes
+    /// with the next take or put back. A directory at that name stops the
+    /// call and stays. When the last sync fails, the file is the new one
+    /// and is not known to be durable; a repeat syncs it.
     pub fn put_point_back(
         &mut self,
         lock: &mut DriveLock,
         name: &str,
         identity: &str,
+        saved: u64,
     ) -> Result<u64, DriveError> {
         require_point(name, identity)?;
         self.refuse_read_only()?;
         let directory = self.directory_under(lock)?;
-        drop(self.open_in(&directory, DISK_FILE_NAME)?);
+        let file = self.open_in(&directory, DISK_FILE_NAME)?;
+        let raised = saved.checked_add(1).ok_or_else(last_number)?;
+        let asked = PutBack {
+            name: name.to_owned(),
+            identity: identity.to_owned(),
+            saved,
+        };
+        let pending = read_mark(&file, PENDING_ATTRIBUTE)?;
+        match &pending {
+            Some(pending) if *pending != asked => return Err(DriveError::PutBackPending),
+            Some(_) => {}
+            None if read_mark(&file, DONE_ATTRIBUTE)?.as_ref() == Some(&asked) => {
+                if self.read_counter(&directory)? != raised {
+                    return Err(DriveError::Replaced);
+                }
+                self.let_go_of_another_file(&file)?;
+                sync_directory(&directory).map_err(DriveError::Io)?;
+                return Ok(raised);
+            }
+            None => {}
+        }
+        let counter = self.read_counter(&directory)?;
+        let cut_short = pending.is_some() && counter == raised;
+        if counter != saved && !cut_short {
+            return Err(DriveError::Replaced);
+        }
         if !holds_point(&directory, name, identity)? {
             return Err(DriveError::Missing);
         }
         let point = self.open_in(&directory, &point_file_name(name, identity))?;
-        let before = self.read_counter(&directory)?;
-        let raised = before.checked_add(1).ok_or_else(last_number)?;
         // The file that it pinned is not the drive's file after the
         // rename. Before the first step, so that a call that stops part
         // of the way leaves no pin either.
         self.pin = None;
+        // Again when the mark is there: its sync can have failed.
+        set_mark(&file, PENDING_ATTRIBUTE, &asked).map_err(DriveError::Io)?;
+        sync_file(&file).map_err(DriveError::Io)?;
         write_counter(&directory, raised)?;
-        put_clone(&self.directory, &directory, &point, DISK_FILE_NAME)?;
+        let drive = &self.directory;
+        put_clone(drive, &directory, &point, DISK_FILE_NAME, Some(&asked))?;
         Ok(raised)
+    }
+
+    /// The put back that is pending on the drive, so that a caller that
+    /// lost its record can finish it: it calls
+    /// [`FileDrive::put_point_back`] with the three. `None` when none is,
+    /// also when the drive has no file.
+    ///
+    /// The mark is read from the drive's file, which whoever can write the
+    /// file can set. `lock` is the drive's lock, held by the caller: see
+    /// [`FileDrive::lock`].
+    ///
+    /// Fails as [`FileDrive::points`] does, with
+    /// [`DriveError::BadPutBackMark`] for a bad mark and with
+    /// [`DriveError::Io`] when the mark cannot be read.
+    pub fn pending_put_back(&self, lock: &mut DriveLock) -> Result<Option<PutBack>, DriveError> {
+        self.pending_in(&self.directory_under(lock)?)
+    }
+
+    /// The pending mark of the drive's file in `directory`.
+    pub(super) fn pending_in(&self, directory: &File) -> Result<Option<PutBack>, DriveError> {
+        match self.open_in(directory, DISK_FILE_NAME) {
+            Err(DriveError::Missing) => Ok(None),
+            file => read_mark(&file?, PENDING_ATTRIBUTE),
+        }
+    }
+
+    /// Lets go of the pin when it is not of `file`, the drive's file.
+    fn let_go_of_another_file(&mut self, file: &File) -> Result<(), DriveError> {
+        let found = file.metadata().map_err(DriveError::Io)?;
+        let of_it = |pin: &Pin| (pin.device, pin.inode) == (found.dev(), found.ino());
+        if !self.pin.as_ref().is_none_or(of_it) {
+            self.pin = None;
+        }
+        Ok(())
     }
 
     /// Removes the point `name` of `identity` and returns once that is
@@ -301,6 +451,11 @@ impl FileDrive {
     /// [`FileDrive::take_point`] tells for a take with no answer, or at the
     /// end of the sandbox: then it lists the points and drops each, under
     /// its own lock that keeps every other operation on the sandbox out.
+    ///
+    /// The point that a pending put back names is not removed, since the
+    /// put back needs it to finish: the drop fails with
+    /// [`DriveError::PutBackPending`]. The caller finishes the put back
+    /// first. A bad pending mark names no point.
     ///
     /// A point that is not there is no failure: the call passes, and syncs
     /// the directory then too, since a call before it can have removed the
@@ -334,6 +489,13 @@ impl FileDrive {
         };
         let held = holds_point(&directory, name, identity);
         if matches!(held, Ok(true)) {
+            match self.pending_in(&directory) {
+                Ok(Some(pending)) if pending.name == name && pending.identity == identity => {
+                    return Err(DriveError::PutBackPending);
+                }
+                Ok(_) | Err(DriveError::BadPutBackMark) => {}
+                Err(error) => return Err(error),
+            }
             remove_name(&directory, &point_file_name(name, identity))?;
         }
         if matches!(held, Ok(_) | Err(DriveError::OtherPoint)) {
@@ -343,7 +505,7 @@ impl FileDrive {
     }
 
     /// Lists the drive's points, each with its identity, in the order of
-    /// their names. A name has one point, but for a file that was put
+    /// their names. Only a regular file is listed. A name has one point, but for a file that was put
     /// there by another hand: then each is listed. A file
     /// `point-<name>.img` is listed with no identity, as not the drive's
     /// own: it is not put back or removed by a drop, and `retire` and
@@ -365,7 +527,20 @@ impl FileDrive {
     /// [`DriveError::Unsafe`] when a symbolic link is on the way, and with
     /// [`DriveError::Io`] when `lock` is not this drive's.
     pub fn points(&self, lock: &mut DriveLock) -> Result<Vec<Point>, DriveError> {
-        read_points(&self.directory_under(lock)?)
+        let directory = self.directory_under(lock)?;
+        let mut listed = Vec::new();
+        for point in read_points(&directory)? {
+            let file_name = match &point.identity {
+                Some(identity) => point_file_name(&point.name, identity),
+                None => format!("{POINT_FILE_PREFIX}{}{POINT_FILE_SUFFIX}", point.name),
+            };
+            let found = statat(&directory, file_name.as_str(), AtFlags::SYMLINK_NOFOLLOW)
+                .map_err(|errno| DriveError::Io(errno.into()))?;
+            if FileType::from_raw_mode(found.st_mode) == FileType::RegularFile {
+                listed.push(point);
+            }
+        }
+        Ok(listed)
     }
 
     /// The start of a call on points. Refuses a lock that is not this
@@ -449,6 +624,125 @@ fn point_file_name(name: &str, identity: &str) -> String {
     format!("{POINT_FILE_PREFIX}{name}{IDENTITY_SEPARATOR}{identity}{POINT_FILE_SUFFIX}")
 }
 
+/// Whether `identity` has the form of one that a take gives.
+fn is_identity(identity: &str) -> bool {
+    identity.len() == IDENTITY_DIGITS && identity.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// The text of the mark of `put_back`.
+fn mark_text(put_back: &PutBack) -> String {
+    let PutBack {
+        name,
+        identity,
+        saved,
+    } = put_back;
+    format!("{saved} {identity} {name}")
+}
+
+/// The put back in `text` when `text` is exactly what [`mark_text`] gives
+/// for one that can be asked for.
+fn parse_mark(text: &[u8]) -> Option<PutBack> {
+    let text = std::str::from_utf8(text).ok()?;
+    let mut parts = text.splitn(3, ' ');
+    let put_back = PutBack {
+        saved: parts.next()?.parse().ok()?,
+        identity: parts.next()?.to_owned(),
+        name: parts.next()?.to_owned(),
+    };
+    let well_formed = put_back.saved < u64::MAX
+        && is_identity(&put_back.identity)
+        && is_point_name(&put_back.name)
+        && mark_text(&put_back) == text;
+    well_formed.then_some(put_back)
+}
+
+/// The mark in the attribute `attribute` of `file`. `None` only when the
+/// file has no such attribute: every failure to read it is an error.
+pub(super) fn read_mark(file: &File, attribute: &str) -> Result<Option<PutBack>, DriveError> {
+    let mut text = [0; MARK_MAX_BYTES];
+    match get_attribute(file, attribute, &mut text) {
+        Ok(None) => Ok(None),
+        Ok(Some(length)) => text
+            .get(..length)
+            .and_then(parse_mark)
+            .map(Some)
+            .ok_or(DriveError::BadPutBackMark),
+        // Longer than any mark.
+        Err(error) if error.raw_os_error() == Some(Errno::ERANGE as i32) => {
+            Err(DriveError::BadPutBackMark)
+        }
+        Err(error) => Err(DriveError::Io(error)),
+    }
+}
+
+/// Fails with [`DriveError::PutBackPending`] when `file`, a drive's file,
+/// has a pending mark, and as [`read_mark`] does.
+pub(super) fn refuse_pending(file: &File) -> Result<(), DriveError> {
+    match read_mark(file, PENDING_ATTRIBUTE)? {
+        Some(_) => Err(DriveError::PutBackPending),
+        None => Ok(()),
+    }
+}
+
+/// Puts the mark of `put_back` in the attribute `attribute` of `file`.
+/// The caller syncs the file.
+fn set_mark(file: &File, attribute: &str, put_back: &PutBack) -> io::Result<()> {
+    #[cfg(test)]
+    {
+        if NO_ATTRIBUTES.get() || REFUSED_ATTRIBUTE.get() == Some(attribute) {
+            return Err(io::Error::from_raw_os_error(Errno::EOPNOTSUPP as i32));
+        }
+    }
+    set_attribute(file, attribute, mark_text(put_back).as_bytes())
+}
+
+/// The length of the attribute `attribute` of `file`, which is put into
+/// `value`, or `None` when the file has none.
+fn get_attribute(file: &File, attribute: &str, value: &mut [u8]) -> io::Result<Option<usize>> {
+    #[cfg(test)]
+    {
+        if NO_ATTRIBUTES.get() {
+            return Err(io::Error::from_raw_os_error(Errno::EOPNOTSUPP as i32));
+        }
+    }
+    os_get_attribute(file, attribute, value)
+}
+
+/// What the OS answers for a file that does not have an attribute.
+#[cfg(target_os = "linux")]
+pub(super) const NO_ATTRIBUTE: Errno = Errno::ENODATA;
+#[cfg(target_os = "macos")]
+pub(super) const NO_ATTRIBUTE: Errno = Errno::ENOATTR;
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn os_get_attribute(file: &File, attribute: &str, value: &mut [u8]) -> io::Result<Option<usize>> {
+    match rustix::fs::fgetxattr(file, attribute, value) {
+        Ok(length) => Ok(Some(length)),
+        Err(errno) if errno.raw_os_error() == NO_ATTRIBUTE as i32 => Ok(None),
+        Err(errno) => Err(errno.into()),
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn set_attribute(file: &File, attribute: &str, value: &[u8]) -> io::Result<()> {
+    rustix::fs::fsetxattr(file, attribute, value, rustix::fs::XattrFlags::empty())
+        .map_err(io::Error::from)
+}
+
+/// No attribute is set on another OS, so none is there.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn os_get_attribute(_: &File, _: &str, _: &mut [u8]) -> io::Result<Option<usize>> {
+    Ok(None)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn set_attribute(_: &File, _: &str, _: &[u8]) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "a mark of a put back needs Linux or macOS",
+    ))
+}
+
 /// The point, the drive's own or not, that has the file name `file_name`.
 /// `None` for every other name in a drive's directory.
 fn point_of(file_name: &str) -> Option<Point> {
@@ -459,9 +753,7 @@ fn point_of(file_name: &str) -> Option<Point> {
         Some((name, identity)) => (name, Some(identity)),
         None => (stem, None),
     };
-    let well_formed = identity.is_none_or(|identity| {
-        identity.len() == IDENTITY_DIGITS && identity.bytes().all(|byte| byte.is_ascii_hexdigit())
-    });
+    let well_formed = identity.is_none_or(is_identity);
     (is_point_name(name) && well_formed).then(|| Point {
         name: name.to_owned(),
         identity: identity.map(str::to_owned),
@@ -514,13 +806,20 @@ fn last_number() -> DriveError {
 /// what is there, and returns once it is durable.
 ///
 /// The clone is made at [`POINT_TEMPORARY_NAME`] (0600), after a file that
-/// an earlier call left there is removed. It is synced before it takes
+/// an earlier call left there is removed. It gets the done mark of `mark`,
+/// when there is one. It is synced before it takes
 /// `name`, and `directory` is synced after. When a step before that last
 /// sync fails, `name` is as it was and the temporary name is removed; a
 /// removal that fails is logged with `drive`, the path of the drive's
 /// directory. The caller holds the drive's lock: the temporary name is one
 /// for all.
-fn put_clone(drive: &Path, directory: &File, source: &File, name: &str) -> Result<(), DriveError> {
+fn put_clone(
+    drive: &Path,
+    directory: &File,
+    source: &File,
+    name: &str,
+    mark: Option<&PutBack>,
+) -> Result<(), DriveError> {
     remove_name(directory, POINT_TEMPORARY_NAME)?;
     let flags =
         OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
@@ -528,7 +827,7 @@ fn put_clone(drive: &Path, directory: &File, source: &File, name: &str) -> Resul
     let clone = openat(directory, POINT_TEMPORARY_NAME, flags, mode)
         .map(File::from)
         .map_err(|errno| DriveError::Io(errno.into()))?;
-    let placed = fill_and_name(directory, source, &clone, name);
+    let placed = fill_and_name(directory, source, &clone, name, mark);
     if placed.is_err() {
         // The failure of the step is the answer, and not that of this
         // removal, which is logged: a file that stays goes with the next
@@ -546,15 +845,19 @@ fn put_clone(drive: &Path, directory: &File, source: &File, name: &str) -> Resul
 }
 
 /// Makes `clone`, the empty file at [`POINT_TEMPORARY_NAME`] in
-/// `directory`, a clone of `source`, syncs it and gives it `name`. The
+/// `directory`, a clone of `source`, marks it, syncs it and gives it `name`. The
 /// file before the name: a name that is there leads to a whole clone.
 fn fill_and_name(
     directory: &File,
     source: &File,
     clone: &File,
     name: &str,
+    mark: Option<&PutBack>,
 ) -> Result<(), DriveError> {
     clone_file(source, clone).map_err(DriveError::Io)?;
+    if let Some(mark) = mark {
+        set_mark(clone, DONE_ATTRIBUTE, mark).map_err(DriveError::Io)?;
+    }
     sync_file(clone).map_err(DriveError::Io)?;
     renameat(directory, POINT_TEMPORARY_NAME, directory, name)
         .map_err(|errno| DriveError::Io(errno.into()))
@@ -576,6 +879,13 @@ thread_local! {
     /// or fills the file in its own way, so that the steps around the
     /// clone are tested on a file system that cannot clone.
     pub(super) static CLONE_IN_A_TEST: std::cell::Cell<Option<CloneInATest>> =
+        const { std::cell::Cell::new(None) };
+    /// Set by a test: each read and set of an attribute on this thread
+    /// fails, as on a file system that keeps none.
+    pub(super) static NO_ATTRIBUTES: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+    /// Set by a test: the attribute that cannot be set on this thread.
+    pub(super) static REFUSED_ATTRIBUTE: std::cell::Cell<Option<&'static str>> =
         const { std::cell::Cell::new(None) };
 }
 

@@ -22,7 +22,11 @@
 //! [`FileDrive::drop_point`] removes one and [`FileDrive::points`] lists
 //! them. A clone is made at [`POINT_TEMPORARY_NAME`] first. The file
 //! system of the root must be one that can clone a file: on another, a
-//! take and a put back fail, and no bytes are copied in their place.
+//! take and a put back fail, and no bytes are copied in their place. A put
+//! back is marked in extended attributes of the file, so the file system
+//! must keep user attributes: `prepare` and the raise fail on one that does
+//! not. While a put back is pending, the drive is not served and its
+//! counter is not raised: see [`FileDrive::pending_put_back`].
 //!
 //! The caller's duties, besides those of [`DriveBackend`]:
 //!
@@ -58,8 +62,9 @@
 //!   the file to one guest at a time. Nothing here knows of a guest.
 //! - For the points: take one while no guest writes to the file. Let no
 //!   guest run on the file while it puts one back, and attach the file
-//!   again from its path after that. Write the number that the put back
-//!   returns into its record of the save, durably, before it loads the
+//!   again from its path after that. Record the save counter before a
+//!   put back and give it that number, also on a repeat. Write the number
+//!   that the put back returns into its record of the save, durably, before it loads the
 //!   save. Give the hypervisor's user access to the file again then. Drop
 //!   the points of a drive before it retires the drive.
 //! - Use a directory name for one drive that a guest ran on, ever. A
@@ -98,7 +103,8 @@ pub use counter::{SAVE_COUNTER_FILE_NAME, SAVE_COUNTER_TEMPORARY_NAME};
 pub use discard::{ATTACHED_ONCE_FILE_NAME, DISCARDED_DIRECTORY_NAME};
 use discard::{hold_the_name, refuse_discarded, remove_discarded};
 pub use lock::{DriveLock, KEPT_DIRECTORY_NAME, LOCK_FILE_NAME};
-pub use point::{POINT_NAME_MAX_BYTES, POINT_TEMPORARY_NAME, Point};
+use point::refuse_pending;
+pub use point::{POINT_NAME_MAX_BYTES, POINT_TEMPORARY_NAME, Point, PutBack};
 pub use retired::RETIRED_DIRECTORY_NAME;
 
 /// The name of a drive's file in the drive's directory.
@@ -126,6 +132,21 @@ struct Pin {
     attachment: Attachment,
     /// A flush of `file` failed. Nothing sets it back: the pin is dropped.
     flush_failed: bool,
+}
+
+impl Pin {
+    /// Refuses the pinned file when it has a pending mark. A file that has
+    /// lost its name keeps the mark of the put back that replaced it.
+    fn refuse_pending(&self) -> Result<(), DriveError> {
+        match refuse_pending(&self.file) {
+            Err(DriveError::PutBackPending)
+                if self.file.metadata().map_err(DriveError::Io)?.nlink() == 0 =>
+            {
+                Err(DriveError::Replaced)
+            }
+            answer => answer,
+        }
+    }
 }
 
 impl FileDrive {
@@ -385,6 +406,11 @@ impl FileDrive {
         if let Some(change) = BEFORE_RETIRE_RECORDS.take() {
             change();
         }
+        // A drop whose sync failed can have left the removal of a point
+        // that is not durable. After the record no drop syncs for it.
+        if let Some(directory) = &directory {
+            sync_directory(directory).map_err(DriveError::Io)?;
+        }
         self.record_retired()?;
         let Some(directory) = directory else {
             return Ok(());
@@ -553,15 +579,22 @@ impl DriveBackend for FileDrive {
     /// on, as a new handle does, and not the attachment it got before.
     /// With the file pinned it fails as [`FileDrive::is_retired`] does
     /// too, and the pin stays as it is until `release`.
+    ///
+    /// While a put back is pending it fails with
+    /// [`DriveError::PutBackPending`], and for a bad pending mark with
+    /// [`DriveError::BadPutBackMark`]. A pin of a file that a put back
+    /// then replaced fails with [`DriveError::Replaced`].
     fn prepare(&mut self) -> Result<Attachment, DriveError> {
         // Before the answer from the pin: the record can be younger than
         // the pin.
         self.refuse_retired()?;
         if let Some(pin) = &self.pin {
+            pin.refuse_pending()?;
             return Ok(pin.attachment.clone());
         }
         let file = self.open_beneath_root(&self.path)?;
         let metadata = self.checked_metadata(&file)?;
+        refuse_pending(&file)?;
         let length = metadata.len();
         let size = DiskSize::b(length).map_err(|_| DriveError::InvalidSize(length))?;
         let growth_bytes = if self.read_only { 0 } else { length };
@@ -582,9 +615,11 @@ impl DriveBackend for FileDrive {
     /// It reads the pin only, and not the drive's record: a handle that
     /// pinned the file before the drive was retired gets the same
     /// descriptor here until `release`. `prepare` and `check` tell that
-    /// the drive is retired.
+    /// the drive is retired. It does read the pinned file's pending mark,
+    /// and fails as `prepare` does for it.
     fn pinned(&self) -> Result<BorrowedFd<'_>, DriveError> {
         let pin = self.pin.as_ref().ok_or(DriveError::NotPrepared)?;
+        pin.refuse_pending()?;
         Ok(pin.file.as_fd())
     }
 
@@ -593,7 +628,8 @@ impl DriveBackend for FileDrive {
     /// [`DriveError::Unsafe`] when a symbolic link is on the way, a socket
     /// is at the file's name or the file has got a second name, and with
     /// [`DriveError::Unavailable`] when its length is no longer the size
-    /// `prepare` found.
+    /// `prepare` found. With [`DriveError::PutBackPending`] while a put
+    /// back is pending.
     fn check(&self) -> Result<(), DriveError> {
         let pin = self.pin.as_ref().ok_or(DriveError::NotPrepared)?;
         self.refuse_retired()?;
@@ -611,7 +647,7 @@ impl DriveBackend for FileDrive {
         if found.len() != pin.attachment.size().as_bytes() {
             return Err(DriveError::Unavailable);
         }
-        Ok(())
+        pin.refuse_pending()
     }
 
     /// Syncs the pinned file, data and metadata, whatever the path leads to

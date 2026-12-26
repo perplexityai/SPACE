@@ -11,8 +11,14 @@ use super::*;
 use crate::file::counter::SAVE_COUNTER_TEMPORARY_NAME;
 #[cfg(target_os = "linux")]
 use crate::file::point::flags_for_the_clone;
-use crate::file::point::{CLONE_IN_A_TEST, CloneInATest, FAIL_NEXT_IDENTITY};
-use crate::file::{FAIL_NEXT_DIRECTORY_SYNC, POINT_NAME_MAX_BYTES, POINT_TEMPORARY_NAME, Point};
+use crate::file::point::{
+    CLONE_IN_A_TEST, CloneInATest, DONE_ATTRIBUTE, FAIL_NEXT_IDENTITY, NO_ATTRIBUTE, NO_ATTRIBUTES,
+    PENDING_ATTRIBUTE, REFUSED_ATTRIBUTE,
+};
+use crate::file::{
+    BEFORE_RETIRE_RECORDS, FAIL_NEXT_DIRECTORY_SYNC, POINT_NAME_MAX_BYTES, POINT_TEMPORARY_NAME,
+    Point, PutBack,
+};
 
 /// The name of the point that most tests take.
 const POINT: &str = "save-1";
@@ -39,6 +45,18 @@ fn refuse_the_clone(_source: &File, _clone: &File) -> io::Result<()> {
 fn clone_by_copy() {
     let stand_in: CloneInATest = copy_in_the_place_of_a_clone;
     CLONE_IN_A_TEST.set(Some(stand_in));
+}
+
+/// A copy, after which the next sync of a file, the clone's, fails.
+fn copy_and_fail_the_next_file_sync(source: &File, clone: &File) -> io::Result<()> {
+    FAIL_NEXT_FILE_SYNC.set(true);
+    copy_in_the_place_of_a_clone(source, clone)
+}
+
+/// A copy, after which the clone has no name to rename.
+fn copy_and_take_the_temporary_name_away(source: &File, clone: &File) -> io::Result<()> {
+    TEMPORARY_PATH.with_borrow(|path| fs::remove_file(path))?;
+    copy_in_the_place_of_a_clone(source, clone)
 }
 
 /// From here on the calls of this test are refused the clone.
@@ -136,7 +154,8 @@ fn take(host: &Host, name: &str) -> Result<u64, DriveError> {
 fn put_back(host: &Host, name: &str) -> Result<u64, DriveError> {
     let mut drive = host.drive();
     let mut lock = drive.lock()?;
-    drive.put_point_back(&mut lock, name, &identity_of(host, name))
+    let saved = drive.save_counter().unwrap_or(0);
+    drive.put_point_back(&mut lock, name, &identity_of(host, name), saved)
 }
 
 /// A drop of the point that is under `name` now.
@@ -273,9 +292,9 @@ fn every_call_on_a_point_refuses_the_lock_of_another_drive_and_changes_nothing()
             matches!(&answer, Err(error) if is_other_lock(error)),
             "{case}, take: {answer:?}"
         );
-        let answer = host
-            .drive()
-            .put_point_back(lock, POINT, &identity_of(&host, POINT));
+        let answer =
+            host.drive()
+                .put_point_back(lock, POINT, &identity_of(&host, POINT), counter_of(&host));
         assert!(
             matches!(&answer, Err(error) if is_other_lock(error)),
             "{case}, put back: {answer:?}"
@@ -313,9 +332,12 @@ fn every_call_on_a_point_refuses_the_lock_of_a_root_put_aside_and_changes_nothin
         matches!(&answer, Err(error) if is_other_lock(error)),
         "take: {answer:?}"
     );
-    let answer = host
-        .drive()
-        .put_point_back(&mut stale, POINT, &identity_of(&host, POINT));
+    let answer = host.drive().put_point_back(
+        &mut stale,
+        POINT,
+        &identity_of(&host, POINT),
+        counter_of(&host),
+    );
     assert!(
         matches!(&answer, Err(error) if is_other_lock(error)),
         "put back: {answer:?}"
@@ -770,10 +792,13 @@ fn a_put_back_whose_clone_is_not_synced_keeps_the_old_file() {
     write_later(&host);
     let old = id_of(&host.file());
     let mut lock = host.lock();
-    FAIL_NEXT_FILE_SYNC.set(true);
-    let answer = host
-        .drive()
-        .put_point_back(&mut lock, POINT, &identity_of(&host, POINT));
+    CLONE_IN_A_TEST.set(Some(copy_and_fail_the_next_file_sync));
+    let answer = host.drive().put_point_back(
+        &mut lock,
+        POINT,
+        &identity_of(&host, POINT),
+        counter_of(&host),
+    );
     let was_reached = !FAIL_NEXT_FILE_SYNC.take();
     assert!(matches!(&answer, Err(error) if is_io(error)), "{answer:?}");
     assert!(was_reached, "the put back synced no file");
@@ -782,16 +807,22 @@ fn a_put_back_whose_clone_is_not_synced_keeps_the_old_file() {
 }
 
 #[test]
-fn put_point_back_syncs_the_clone_then_the_directory() {
+fn put_point_back_syncs_the_pending_mark_the_clone_and_the_directory() {
     let host = with_point();
+    let old = id_of(&host.file());
     let mut lock = host.lock();
     let mut drive = host.drive();
     let synced = synced_by(|| {
         drive
-            .put_point_back(&mut lock, POINT, &identity_of(&host, POINT))
+            .put_point_back(
+                &mut lock,
+                POINT,
+                &identity_of(&host, POINT),
+                counter_of(&host),
+            )
             .unwrap();
     });
-    let order = [id_of(&host.file()), id_of(&host.directory())];
+    let order = [old, id_of(&host.file()), id_of(&host.directory())];
     assert_eq!(synced, order);
 }
 
@@ -806,7 +837,12 @@ fn put_point_back_lets_go_of_the_pin_and_the_next_prepare_pins_the_new_file() {
     let mut lock = host.lock();
 
     drive
-        .put_point_back(&mut lock, POINT, &identity_of(&host, POINT))
+        .put_point_back(
+            &mut lock,
+            POINT,
+            &identity_of(&host, POINT),
+            counter_of(&host),
+        )
         .unwrap();
     assert!(
         matches!(drive.pinned(), Err(DriveError::NotPrepared)),
@@ -831,7 +867,12 @@ fn a_put_back_whose_clone_fails_after_the_raise_leaves_no_pin() {
     let mut lock = host.lock();
     refuse_clones();
 
-    let answer = drive.put_point_back(&mut lock, POINT, &identity_of(&host, POINT));
+    let answer = drive.put_point_back(
+        &mut lock,
+        POINT,
+        &identity_of(&host, POINT),
+        counter_of(&host),
+    );
     assert!(
         matches!(&answer, Err(error) if is_the_refusal(error)),
         "{answer:?}"
@@ -857,7 +898,12 @@ fn a_put_back_whose_directory_is_not_synced_leaves_no_pin() {
     let mut lock = host.lock();
 
     FAIL_NEXT_DIRECTORY_SYNC.set(true);
-    let answer = drive.put_point_back(&mut lock, POINT, &identity_of(&host, POINT));
+    let answer = drive.put_point_back(
+        &mut lock,
+        POINT,
+        &identity_of(&host, POINT),
+        counter_of(&host),
+    );
     let was_reached = !FAIL_NEXT_DIRECTORY_SYNC.take();
     assert!(matches!(&answer, Err(error) if is_io(error)), "{answer:?}");
     assert!(was_reached, "the put back synced no directory");
@@ -893,7 +939,7 @@ fn put_point_back_of_a_name_with_no_point_is_missing_and_changes_nothing() {
     let mut lock = host.lock();
     let before = host.listing();
 
-    let answer = drive.put_point_back(&mut lock, "save-2", PLANTED);
+    let answer = drive.put_point_back(&mut lock, "save-2", PLANTED, 1);
     assert!(matches!(answer, Err(DriveError::Missing)), "{answer:?}");
     assert_eq!(host.listing(), before, "the host changed");
     assert_eq!(pinned_inode(&drive), pinned, "the pin moved");
@@ -943,7 +989,12 @@ fn assert_put_back_refused_with_the_pin_kept(
     let mut lock = host.lock();
     wrong(&host);
     let before = host.listing();
-    let answer = drive.put_point_back(&mut lock, POINT, &identity_of(&host, POINT));
+    let answer = drive.put_point_back(
+        &mut lock,
+        POINT,
+        &identity_of(&host, POINT),
+        counter_of(&host),
+    );
     assert!(
         matches!(&answer, Err(error) if want(error)),
         "{case}: {answer:?}"
@@ -991,7 +1042,7 @@ fn take_point_and_put_point_back_do_not_wait_on_a_pipe_at_the_drives_file() {
         let mut drive = FileDrive::new(&root, DIRECTORY, false).unwrap();
         let mut lock = drive.lock().unwrap();
         let taken = drive.take_point(&mut lock, "save-2");
-        let put = drive.put_point_back(&mut lock, POINT, &identity);
+        let put = drive.put_point_back(&mut lock, POINT, &identity, 1);
         // The test is gone when it did not wait this long.
         let _ = answered.send((taken, put));
     });
@@ -1023,7 +1074,12 @@ fn put_point_back_is_refused_for_a_drive_named_read_only_and_changes_nothing() {
     let mut lock = host.lock();
     let before = host.listing();
     let mut drive = FileDrive::new(&host.root, DIRECTORY, true).unwrap();
-    let answer = drive.put_point_back(&mut lock, POINT, &identity_of(&host, POINT));
+    let answer = drive.put_point_back(
+        &mut lock,
+        POINT,
+        &identity_of(&host, POINT),
+        counter_of(&host),
+    );
     assert!(
         matches!(&answer, Err(error) if is_read_only_refusal(error)),
         "{answer:?}"
@@ -1229,7 +1285,7 @@ fn a_repeated_drop_does_not_take_the_point_that_another_take_made_under_the_name
     let mut drive = host.drive();
     drive.prepare().unwrap();
     let mut lock = host.lock();
-    let answer = drive.put_point_back(&mut lock, POINT, &first);
+    let answer = drive.put_point_back(&mut lock, POINT, &first, counter_of(&host));
     assert!(
         matches!(answer, Err(DriveError::OtherPoint)),
         "put back: {answer:?}"
@@ -1303,7 +1359,7 @@ fn a_name_that_no_point_has_is_refused_before_the_lock_is_looked_at() {
             matches!(&answer, Err(error) if is_the_names(error)),
             "take {name:?}: {answer:?}"
         );
-        let answer = host.drive().put_point_back(&mut lock, name, PLANTED);
+        let answer = host.drive().put_point_back(&mut lock, name, PLANTED, 0);
         assert!(
             matches!(&answer, Err(error) if is_the_names(error)),
             "put back {name:?}: {answer:?}"
@@ -1345,7 +1401,7 @@ fn a_drop_and_a_put_back_with_an_empty_identity_are_refused_and_change_nothing()
     let answer = drop_point_of(&host, "no-point", "");
     assert!(matches!(answer, Err(DriveError::Unsafe)), "{answer:?}");
     let mut lock = host.lock();
-    let answer = host.drive().put_point_back(&mut lock, POINT, "");
+    let answer = host.drive().put_point_back(&mut lock, POINT, "", 0);
     assert!(matches!(answer, Err(DriveError::Unsafe)), "{answer:?}");
     assert_eq!(host.listing(), before, "the host changed");
 }
@@ -1406,7 +1462,9 @@ fn two_points_under_one_name_are_both_listed_and_a_call_acts_on_the_one_it_names
 
     let mut drive = host.drive();
     let mut lock = host.lock();
-    drive.put_point_back(&mut lock, POINT, PLANTED).unwrap();
+    drive
+        .put_point_back(&mut lock, POINT, PLANTED, counter_of(&host))
+        .unwrap();
     assert_eq!(fs::read(host.file()).unwrap(), b"planted");
     drop(lock);
     drop_point_of(&host, POINT, PLANTED).unwrap();
@@ -1525,7 +1583,12 @@ fn a_put_back_that_cannot_remove_the_temporary_name_answers_the_failure_of_its_s
     let stand_in: CloneInATest = take_the_temporary_name;
     CLONE_IN_A_TEST.set(Some(stand_in));
 
-    let answer = drive.put_point_back(&mut lock, POINT, &identity_of(&host, POINT));
+    let answer = drive.put_point_back(
+        &mut lock,
+        POINT,
+        &identity_of(&host, POINT),
+        counter_of(&host),
+    );
     assert!(
         matches!(&answer, Err(error) if is_the_refusal(error)),
         "{answer:?}"
@@ -1547,6 +1610,425 @@ fn a_put_back_that_cannot_remove_the_temporary_name_answers_the_failure_of_its_s
 fn the_directory_is_required(ci: bool, deps: bool, privilege: Option<&OsStr>) -> bool {
     let privilege = privilege.is_some_and(|value| !value.is_empty() && value != "0");
     ci || deps || privilege
+}
+
+// A put back that happens once. These tests, as every test that prepares,
+// raises, takes or puts back, need a file system of the test that keeps
+// user attributes.
+
+fn is_pending<T: std::fmt::Debug>(case: &str, answer: Result<T, DriveError>) {
+    assert!(
+        matches!(answer, Err(DriveError::PutBackPending)),
+        "{case}: {answer:?}"
+    );
+}
+
+fn is_replaced<T: std::fmt::Debug>(answer: Result<T, DriveError>) {
+    assert!(matches!(answer, Err(DriveError::Replaced)), "{answer:?}");
+}
+
+/// A put back of the point under `name` with `saved`, as a caller runs it
+/// and repeats it.
+fn put_back_of(host: &Host, name: &str, saved: u64) -> Result<u64, DriveError> {
+    let mut drive = host.drive();
+    let mut lock = drive.lock()?;
+    drive.put_point_back(&mut lock, name, &identity_of(host, name), saved)
+}
+
+fn pending_of(host: &Host) -> Result<Option<PutBack>, DriveError> {
+    let drive = host.drive();
+    let mut lock = drive.lock()?;
+    drive.pending_put_back(&mut lock)
+}
+
+fn mark_of(path: &Path, attribute: &str) -> Option<String> {
+    let mut text = [0; 512];
+    match rustix::fs::getxattr(path, attribute, &mut text[..]) {
+        Ok(length) => Some(String::from_utf8(text[..length].to_vec()).unwrap()),
+        Err(errno) if errno.raw_os_error() == NO_ATTRIBUTE as i32 => None,
+        Err(errno) => panic!("{attribute}: {errno}"),
+    }
+}
+
+fn set_mark_by_hand(path: &Path, attribute: &str, value: &[u8]) {
+    let flags = rustix::fs::XattrFlags::empty();
+    rustix::fs::setxattr(path, attribute, value, flags).unwrap();
+}
+
+/// A drive with a point of what it held, written to since. The counter is 1.
+fn with_point_and_later_bytes() -> (Host, Vec<u8>) {
+    let host = with_point();
+    let taken = fs::read(host.file()).unwrap();
+    write_later(&host);
+    (host, taken)
+}
+
+/// A way to cut a put back with `saved` 1 short.
+type Cut = fn(&Host);
+
+/// Cuts a put back with `saved` 1 short after its pending mark and before
+/// its raise.
+fn cut_before_the_raise(host: &Host) {
+    FAIL_NEXT_FILE_SYNC.set(true);
+    let answer = put_back_of(host, POINT, 1);
+    assert!(!FAIL_NEXT_FILE_SYNC.take(), "no file was synced");
+    assert!(matches!(&answer, Err(error) if is_io(error)), "{answer:?}");
+    assert_eq!(counter_of(host), 1, "the mark was not synced first");
+}
+
+/// Cuts it short after its raise and before its rename.
+fn cut_after_the_raise(host: &Host) {
+    refuse_clones();
+    put_back_of(host, POINT, 1).unwrap_err();
+    clone_by_copy();
+    assert_eq!(counter_of(host), 2);
+}
+
+/// A put back with `saved` 1 whose first sync of a directory fails. The
+/// lock is taken before, since that syncs directories too.
+fn put_back_whose_directory_is_not_synced(host: &Host) {
+    let identity = identity_of(host, POINT);
+    let mut drive = host.drive();
+    let mut lock = host.lock();
+    FAIL_NEXT_DIRECTORY_SYNC.set(true);
+    let answer = drive.put_point_back(&mut lock, POINT, &identity, 1);
+    assert!(!FAIL_NEXT_DIRECTORY_SYNC.take(), "no directory was synced");
+    assert!(matches!(&answer, Err(error) if is_io(error)), "{answer:?}");
+}
+
+/// The answer is lost and new bytes are written: the repeat keeps them.
+#[test]
+fn a_repeat_after_success_answers_the_same_number_and_keeps_later_writes() {
+    let (host, _) = with_point_and_later_bytes();
+    assert_eq!(put_back_of(&host, POINT, 1).unwrap(), 2);
+    write_later(&host);
+    let (file, bytes) = (id_of(&host.file()), fs::read(host.file()).unwrap());
+    let before = host.listing();
+    for _ in 0..2 {
+        assert_eq!(put_back_of(&host, POINT, 1).unwrap(), 2);
+    }
+    assert_eq!(host.listing(), before, "the host changed");
+    assert_eq!(id_of(&host.file()), file);
+    assert_eq!(fs::read(host.file()).unwrap(), bytes);
+    assert_eq!(counter_of(&host), 2);
+
+    // The point need not be there.
+    drop_point(&host, POINT).unwrap();
+    let mut drive = host.drive();
+    let mut lock = host.lock();
+    let identity = mark_of(&host.file(), DONE_ATTRIBUTE).unwrap();
+    let identity = identity.split(' ').nth(1).unwrap().to_owned();
+    let synced = synced_by(|| {
+        let answer = drive.put_point_back(&mut lock, POINT, &identity, 1);
+        assert_eq!(answer.unwrap(), 2);
+    });
+    assert_eq!(synced, [id_of(&host.directory())]);
+}
+
+#[test]
+fn a_repeat_after_a_cut_at_each_step_finishes_the_put_back_once() {
+    let cuts: [(&str, Cut); 6] = [
+        ("the sync of the pending mark", cut_before_the_raise),
+        ("the clone", cut_after_the_raise),
+        ("the done mark", |host| {
+            REFUSED_ATTRIBUTE.set(Some(DONE_ATTRIBUTE));
+            put_back_of(host, POINT, 1).unwrap_err();
+            REFUSED_ATTRIBUTE.set(None);
+        }),
+        ("the sync of the clone", |host| {
+            CLONE_IN_A_TEST.set(Some(copy_and_fail_the_next_file_sync));
+            put_back_of(host, POINT, 1).unwrap_err();
+            clone_by_copy();
+        }),
+        ("the rename", |host| {
+            TEMPORARY_PATH.set(temporary(host));
+            CLONE_IN_A_TEST.set(Some(copy_and_take_the_temporary_name_away));
+            put_back_of(host, POINT, 1).unwrap_err();
+            clone_by_copy();
+        }),
+        (
+            "the sync of the directory",
+            put_back_whose_directory_is_not_synced,
+        ),
+    ];
+    for (case, cut) in cuts {
+        let (host, taken) = with_point_and_later_bytes();
+        cut(&host);
+        assert_eq!(put_back_of(&host, POINT, 1).unwrap(), 2, "{case}");
+        assert_eq!(fs::read(host.file()).unwrap(), taken, "{case}");
+        assert_eq!(pending_of(&host).unwrap(), None, "{case}");
+        write_later(&host);
+        let file = id_of(&host.file());
+        assert_eq!(put_back_of(&host, POINT, 1).unwrap(), 2, "{case}");
+        assert_eq!(id_of(&host.file()), file, "{case}: replaced twice");
+        assert_eq!(counter_of(&host), 2, "{case}");
+    }
+}
+
+/// No take and no raise comes between a cut-short put back and its finish.
+#[test]
+fn a_pending_put_back_refuses_the_drive_to_every_other_call_until_it_is_finished() {
+    let cuts: [Cut; 2] = [cut_before_the_raise, cut_after_the_raise];
+    for cut in cuts {
+        let (host, taken) = with_point_and_later_bytes();
+        cut(&host);
+        let identity = identity_of(&host, POINT);
+        let want = PutBack {
+            name: POINT.to_owned(),
+            identity: identity.clone(),
+            saved: 1,
+        };
+        assert_eq!(pending_of(&host).unwrap(), Some(want));
+        let before = host.listing();
+        is_pending("take", take(&host, "save-2"));
+        is_pending("raise", host.raise());
+        is_pending("prepare", host.drive().prepare());
+        is_pending("another number", put_back_of(&host, POINT, 2));
+        is_pending("drop", drop_point(&host, POINT));
+        let mut lock = host.lock();
+        let other = host.drive().put_point_back(&mut lock, "save-2", PLANTED, 1);
+        is_pending("another point", other);
+        drop(lock);
+        assert_eq!(host.listing(), before, "the host changed");
+
+        assert_eq!(put_back_of(&host, POINT, 1).unwrap(), 2);
+        assert_eq!(fs::read(host.file()).unwrap(), taken);
+        host.drive().prepare().unwrap();
+        drop_point(&host, POINT).unwrap();
+        assert_eq!(host.raise().unwrap(), 3);
+    }
+}
+
+#[test]
+fn a_late_repeat_is_refused_after_a_take_or_another_put_back() {
+    let (host, _) = with_point_and_later_bytes();
+    put_back_of(&host, POINT, 1).unwrap();
+    take(&host, "save-2").unwrap();
+    let before = host.listing();
+    is_replaced(put_back_of(&host, POINT, 1));
+    assert_eq!(host.listing(), before, "the host changed");
+
+    // Another put back, and then the late repeat of the first.
+    assert_eq!(put_back_of(&host, "save-2", 3).unwrap(), 4);
+    write_later(&host);
+    let before = host.listing();
+    is_replaced(put_back_of(&host, POINT, 1));
+    assert_eq!(host.listing(), before, "the host changed");
+}
+
+/// The counter at `saved + 1` with no mark is not a put back cut short.
+#[test]
+fn a_number_one_behind_the_counter_with_no_mark_is_refused() {
+    let (host, _) = with_point_and_later_bytes();
+    let before = host.listing();
+    is_replaced(put_back_of(&host, POINT, 0));
+    assert_eq!(host.listing(), before, "the host changed");
+}
+
+#[test]
+fn a_second_put_back_with_a_new_number_replaces_the_file_again() {
+    let (host, taken) = with_point_and_later_bytes();
+    assert_eq!(put_back_of(&host, POINT, 1).unwrap(), 2);
+    write_later(&host);
+    assert_eq!(put_back_of(&host, POINT, 2).unwrap(), 3);
+    assert_eq!(fs::read(host.file()).unwrap(), taken);
+    assert_eq!(counter_of(&host), 3);
+}
+
+#[test]
+fn a_put_back_to_the_last_number_can_be_repeated() {
+    let (host, _) = with_point_and_later_bytes();
+    fs::write(host.counter(), format!("{}\n", u64::MAX - 1)).unwrap();
+    assert_eq!(put_back_of(&host, POINT, u64::MAX - 1).unwrap(), u64::MAX);
+    let before = host.listing();
+    assert_eq!(put_back_of(&host, POINT, u64::MAX - 1).unwrap(), u64::MAX);
+    assert_eq!(host.listing(), before, "the host changed");
+}
+
+#[test]
+fn a_repeat_that_finds_the_put_back_done_answers_only_after_it_synced_the_directory() {
+    let (host, _) = with_point_and_later_bytes();
+    put_back_of(&host, POINT, 1).unwrap();
+    put_back_whose_directory_is_not_synced(&host);
+    let identity = identity_of(&host, POINT);
+    let mut drive = host.drive();
+    let mut lock = host.lock();
+    let synced = synced_by(|| {
+        let answer = drive.put_point_back(&mut lock, POINT, &identity, 1);
+        assert_eq!(answer.unwrap(), 2);
+    });
+    assert_eq!(synced, [id_of(&host.directory())]);
+}
+
+#[test]
+fn a_handle_that_pinned_the_file_before_a_pending_put_back_is_refused() {
+    let (host, _) = with_point_and_later_bytes();
+    let mut other = host.drive();
+    other.prepare().unwrap();
+    cut_after_the_raise(&host);
+    is_pending("pinned", other.pinned().map(|_| ()));
+    is_pending("check", other.check());
+    is_pending("prepare", other.prepare());
+
+    put_back_of(&host, POINT, 1).unwrap();
+    is_replaced(other.pinned().map(|_| ()));
+    is_replaced(other.check());
+    is_replaced(other.prepare());
+    // A repeat on this handle lets go of the file that lost its name.
+    let mut lock = host.lock();
+    let identity = identity_of(&host, POINT);
+    other
+        .put_point_back(&mut lock, POINT, &identity, 1)
+        .unwrap();
+    assert!(matches!(other.pinned(), Err(DriveError::NotPrepared)));
+    other.prepare().unwrap();
+    other.check().unwrap();
+}
+
+#[test]
+fn a_file_system_without_attributes_fails_the_calls_before_anything_changes() {
+    let (host, _) = with_point_and_later_bytes();
+    let before = host.listing();
+    NO_ATTRIBUTES.set(true);
+    let answers = [
+        take(&host, "save-2").map(drop),
+        put_back_of(&host, POINT, 1).map(drop),
+        host.raise().map(drop),
+        drop_point(&host, POINT),
+        host.drive().prepare().map(drop),
+    ];
+    NO_ATTRIBUTES.set(false);
+    for answer in answers {
+        assert!(
+            matches!(&answer, Err(error) if is_the_refusal(error)),
+            "{answer:?}"
+        );
+    }
+    assert_eq!(host.listing(), before, "the host changed");
+}
+
+#[test]
+fn a_pending_mark_that_is_not_taken_leaves_the_old_file_and_number() {
+    let (host, _) = with_point_and_later_bytes();
+    let before = host.listing();
+    REFUSED_ATTRIBUTE.set(Some(PENDING_ATTRIBUTE));
+    let answer = put_back_of(&host, POINT, 1);
+    REFUSED_ATTRIBUTE.set(None);
+    assert!(
+        matches!(&answer, Err(error) if is_the_refusal(error)),
+        "{answer:?}"
+    );
+    assert_eq!(host.listing(), before, "the host changed");
+}
+
+#[test]
+fn a_bad_mark_is_an_error_and_never_read_as_done() {
+    let identity = "0123456789abcdef0123456789abcdef";
+    let bad = [
+        Vec::new(),
+        b"done".to_vec(),
+        format!("01 {identity} save-1").into_bytes(),
+        format!("1 {identity} save-1\n").into_bytes(),
+        b"1 short save-1".to_vec(),
+        format!("{} {identity} save-1", u64::MAX).into_bytes(),
+        vec![b'1'; 1000],
+    ];
+    for attribute in [PENDING_ATTRIBUTE, DONE_ATTRIBUTE] {
+        for value in &bad {
+            let (host, _) = with_point_and_later_bytes();
+            set_mark_by_hand(&host.file(), attribute, value);
+            let before = host.listing();
+            let answer = put_back_of(&host, POINT, 1);
+            assert!(
+                matches!(answer, Err(DriveError::BadPutBackMark)),
+                "{attribute} {value:?}: {answer:?}"
+            );
+            assert_eq!(host.listing(), before, "the host changed");
+        }
+    }
+    // A bad pending mark names no point, so it keeps none from a drop.
+    let (host, _) = with_point_and_later_bytes();
+    set_mark_by_hand(&host.file(), PENDING_ATTRIBUTE, b"bad");
+    let answer = host.drive().prepare();
+    assert!(
+        matches!(answer, Err(DriveError::BadPutBackMark)),
+        "{answer:?}"
+    );
+    drop_point(&host, POINT).unwrap();
+}
+
+/// A clone takes no attribute, so a point has no mark of the file that it
+/// is of, and a put back of it gives the file its own only.
+#[test]
+fn a_point_of_a_marked_file_has_no_mark_and_a_put_back_of_it_sets_its_own() {
+    let (host, _) = with_point_and_later_bytes();
+    put_back_of(&host, POINT, 1).unwrap();
+    take(&host, "save-2").unwrap();
+    let point = point_file(&host, "save-2");
+    assert_eq!(mark_of(&point, DONE_ATTRIBUTE), None);
+    assert_eq!(mark_of(&point, PENDING_ATTRIBUTE), None);
+    put_back_of(&host, "save-2", 3).unwrap();
+    let identity = identity_of(&host, "save-2");
+    let want = Some(format!("3 {identity} save-2"));
+    assert_eq!(mark_of(&host.file(), DONE_ATTRIBUTE), want);
+    assert_eq!(mark_of(&host.file(), PENDING_ATTRIBUTE), None);
+}
+
+#[test]
+fn a_take_on_a_handle_whose_flush_failed_is_refused_and_leaves_no_point() {
+    let host = Host::with_drive();
+    clone_by_copy();
+    let mut drive = host.drive();
+    drive.prepare().unwrap();
+    FAIL_NEXT_FILE_SYNC.set(true);
+    drive.flush().unwrap_err();
+    let before = host.listing();
+    let mut lock = host.lock();
+    let answer = drive.take_point(&mut lock, POINT);
+    assert!(matches!(answer, Err(DriveError::FlushFailed)), "{answer:?}");
+    assert_eq!(host.listing(), before, "the host changed");
+}
+
+/// The drop removed the point and did not sync. No drop after the record
+/// syncs for it, so `retire` does before the record.
+#[test]
+fn retire_syncs_the_drives_directory_before_its_record() {
+    let host = with_point();
+    let identity = identity_of(&host, POINT);
+    let mut lock = host.lock();
+    FAIL_NEXT_DIRECTORY_SYNC.set(true);
+    let answer = host.drive().drop_point(&mut lock, POINT, &identity);
+    answer.unwrap_err();
+    drop(lock);
+    assert!(
+        !point_file(&host, POINT).exists(),
+        "the point was not removed"
+    );
+    let directory = id_of(&host.directory());
+    // Stops `retire` after its record: its next step cannot remove this.
+    let in_the_way = host.directory().join(SAVE_COUNTER_TEMPORARY_NAME);
+    BEFORE_RETIRE_RECORDS.set(Some(Box::new(move || {
+        fs::create_dir(in_the_way).unwrap();
+    })));
+    let synced = synced_by(|| {
+        host.retire(&[]).unwrap_err();
+    });
+    assert!(host.drive().is_retired().unwrap());
+    let records = id_of(&host.root.join(RETIRED_DIRECTORY_NAME));
+    let at = |id| synced.iter().position(|synced| *synced == id);
+    assert!(at(directory).is_some(), "the directory was not synced");
+    assert!(at(directory) < at(records), "{synced:?}");
+    drop_point_of(&host, POINT, &identity).unwrap();
+}
+
+#[test]
+fn points_lists_regular_files_only() {
+    let host = with_point();
+    fs::create_dir(host.directory().join(format!("point-dir~{PLANTED}.img"))).unwrap();
+    fs::create_dir(host.directory().join("point-plain.img")).unwrap();
+    let link = host.directory().join(format!("point-link~{PLANTED}.img"));
+    symlink(host.outside("elsewhere"), link).unwrap();
+    assert_eq!(points(&host).unwrap(), [POINT]);
 }
 
 #[test]
@@ -1578,9 +2060,9 @@ fn each_test_of_a_real_clone_fails_where_privilege_is_required_with_no_directory
         .unwrap();
     let printed = String::from_utf8_lossy(&output.stdout);
     assert!(!output.status.success(), "{printed}");
-    assert!(printed.contains("0 passed; 5 failed"), "{printed}");
+    assert!(printed.contains("0 passed; 6 failed"), "{printed}");
     let refusal = "CI must provide the disposable NoCoW btrfs fixture";
-    assert_eq!(printed.matches(refusal).count(), 5, "{printed}");
+    assert_eq!(printed.matches(refusal).count(), 6, "{printed}");
 }
 
 /// The calls with the clone of the OS, on a file system that clones.
@@ -1654,6 +2136,23 @@ mod cloning {
     }
 
     #[test]
+    fn a_clone_of_the_os_takes_no_mark_of_its_source() {
+        let Some(host) = drive_that_clones() else {
+            return;
+        };
+        take(&host, POINT).unwrap();
+        put_back(&host, POINT).unwrap();
+        take(&host, "save-2").unwrap();
+        let point = point_file(&host, "save-2");
+        assert_eq!(mark_of(&point, DONE_ATTRIBUTE), None);
+        put_back(&host, "save-2").unwrap();
+        let identity = identity_of(&host, "save-2");
+        let want = Some(format!("3 {identity} save-2"));
+        assert_eq!(mark_of(&host.file(), DONE_ATTRIBUTE), want);
+        assert_eq!(mark_of(&host.file(), PENDING_ATTRIBUTE), None);
+    }
+
+    #[test]
     fn a_file_that_is_a_clone_of_its_point_shares_no_write_with_the_point() {
         let Some(host) = drive_that_clones() else {
             return;
@@ -1690,12 +2189,18 @@ mod cloning {
         assert_eq!(synced, order);
         assert_eq!(names_of(drive.points(&mut lock).unwrap()), [POINT]);
 
+        let old = id_of(&host.file());
         let synced = synced_by(|| {
             drive
-                .put_point_back(&mut lock, POINT, &identity_of(&host, POINT))
+                .put_point_back(
+                    &mut lock,
+                    POINT,
+                    &identity_of(&host, POINT),
+                    counter_of(&host),
+                )
                 .unwrap();
         });
-        let order = [id_of(&host.file()), id_of(&host.directory())];
+        let order = [old, id_of(&host.file()), id_of(&host.directory())];
         assert_eq!(synced, order);
         assert!(matches!(drive.pinned(), Err(DriveError::NotPrepared)));
         assert_eq!(drive.prepare().unwrap().size(), size());

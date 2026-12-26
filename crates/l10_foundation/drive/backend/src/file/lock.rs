@@ -33,8 +33,11 @@ pub(super) const LOCK_ATTEMPTS: usize = 3;
 /// It is a lock in the directory it was taken in. When the root or the
 /// kept directory is put aside or replaced after that, it is no lock of
 /// what is at the kept path then, and [`FileDrive::create`],
-/// [`FileDrive::raise_save_counter`], [`FileDrive::retire`] and
-/// [`FileDrive::discard`] fail before their first step on the host:
+/// [`FileDrive::raise_save_counter`], [`FileDrive::retire`],
+/// [`FileDrive::discard`], [`FileDrive::take_point`],
+/// [`FileDrive::put_point_back`], [`FileDrive::drop_point`],
+/// [`FileDrive::points`] and [`FileDrive::pending_put_back`] fail before
+/// their first step on the host:
 /// with [`DriveError::Missing`] when the root is absent, with
 /// [`DriveError::Unsafe`] when a symbolic link is on the way to the kept
 /// path or what is on the way is not a directory, and else as they do
@@ -71,8 +74,11 @@ impl FileDrive {
     /// the host.
     ///
     /// [`FileDrive::create`], [`FileDrive::raise_save_counter`],
-    /// [`FileDrive::retire`] and [`FileDrive::discard`] take the held lock
-    /// and take none of their own. They take it as `&mut`: while one of
+    /// [`FileDrive::retire`], [`FileDrive::discard`] and the calls on
+    /// points, [`FileDrive::take_point`], [`FileDrive::put_point_back`],
+    /// [`FileDrive::drop_point`], [`FileDrive::points`] and
+    /// [`FileDrive::pending_put_back`], take the held lock and take none of
+    /// their own. They take it as `&mut`: while one of
     /// them runs, nothing else has the lock, so two threads cannot run two
     /// of them under one lock at the same time.
     /// A caller that holds it over a look and a call (is the drive retired,

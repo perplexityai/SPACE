@@ -60,10 +60,18 @@ impl FileDrive {
     /// own, and no two can use one lock at the same time. Fails as
     /// [`FileDrive::save_counter`] does, and with [`DriveError::Io`] when
     /// the counter is at the last number or `lock` is not this drive's.
+    ///
+    /// Fails with [`DriveError::PutBackPending`] while a put back is
+    /// pending, with [`DriveError::BadPutBackMark`] for a bad pending mark,
+    /// and as `prepare` does for a drive's file that is there and is not
+    /// safe.
     pub fn raise_save_counter(&self, lock: &mut DriveLock) -> Result<u64, DriveError> {
         self.require_lock(lock)?;
         self.refuse_retired()?;
         let directory = self.open_directory()?;
+        if self.pending_in(&directory)?.is_some() {
+            return Err(DriveError::PutBackPending);
+        }
         let raised = self
             .read_counter(&directory)?
             .checked_add(1)

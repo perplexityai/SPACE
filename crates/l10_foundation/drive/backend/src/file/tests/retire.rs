@@ -265,16 +265,17 @@ pub(super) fn write_record(host: &Host) {
 /// The directories that a `retire` of a whole drive syncs, in order: the
 /// record is durable before the first name of the drive goes, so the
 /// directory of the records and the root that holds its name come before
-/// the drive's directory, which is synced when the counter is gone, and
+/// the drive's directory is synced for the counter that is gone, and
 /// the root at the end. The first two syncs are of the look for what a
-/// `discard` left: the root, then the kept directory.
+/// `discard` left: the root, then the kept directory. The drive's
+/// directory is synced before the record too, for a drop before this.
 fn assert_retire_syncs_the_record_first(case: &str, host: &Host) {
     let directory = id_of(&host.directory());
     let mut lock = host.lock();
     let synced = synced_by(|| host.drive().retire(&mut lock, &[]).unwrap());
     let records = id_of(&host.root.join(RETIRED_DIRECTORY_NAME));
     let (kept, root) = (id_of(&host.kept()), id_of(&host.root));
-    let want = [root, kept, records, root, directory, root];
+    let want = [root, kept, directory, records, root, directory, root];
     assert_eq!(synced, want, "{case}");
 }
 

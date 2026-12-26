@@ -61,7 +61,11 @@ pub trait DriveBackend: Send {
     /// call; a caller that needs new ones calls `release` and then
     /// `prepare`.
     ///
-    /// One case fails with an endpoint pinned: a backend that keeps a
+    /// A backend can fail with an endpoint pinned when it keeps a mark
+    /// that the endpoint must not be served: [`file::FileDrive`] does while
+    /// a put back of a point is pending.
+    ///
+    /// Another case fails with an endpoint pinned: a backend that keeps a
     /// record that a drive is gone for good looks for it on each call, and
     /// fails when it finds it or cannot tell. It says so, and it leaves
     /// the pin as it is. [`file::FileDrive`] does this for a retired
@@ -190,6 +194,15 @@ pub enum DriveError {
     /// was given: another take made it.
     #[error("the name has a point of another identity")]
     OtherPoint,
+    /// A put back of a point replaces the drive's file and is not
+    /// finished. Only the same request finishes it: see
+    /// [`file::FileDrive::pending_put_back`].
+    #[error("a put back of the drive is not finished")]
+    PutBackPending,
+    /// An attribute that marks a put back holds what this crate does not
+    /// write.
+    #[error("the drive's file has a bad mark of a put back")]
+    BadPutBackMark,
     /// The name is longer than the name of a point can be:
     /// [`file::POINT_NAME_MAX_BYTES`].
     #[error("point name of {0} bytes is longer than 212")]
