@@ -1727,3 +1727,42 @@ async fn unbuilt_volume_calls_of_a_start_are_refused_by_name_behind_a_peer_check
         get_volume_slot "read of a volume slot is not served yet"
     );
 }
+
+/// The accounts that the unbuilt calls of a start admit: the sandbox manager
+/// makes them all, and node-api passes on the read of the held state only.
+#[tokio::test]
+async fn unbuilt_volume_calls_of_a_start_admit_the_sandbox_manager() {
+    use crate::proto::node_manager_server::NodeManager;
+    use pplx_space_host_layout::identities::users;
+    use tonic::Code::{PermissionDenied, Unimplemented};
+    let service = crate::service::tests::service_tests::service_for_unit_tests().await;
+
+    for (user, for_start, for_held_state) in [
+        (users::SPACE_SBXMGR, Unimplemented, Unimplemented),
+        (users::SPACE_NODEAPI, PermissionDenied, Unimplemented),
+        (users::SPACE_VOLMGR, PermissionDenied, PermissionDenied),
+    ] {
+        macro_rules! refused {
+            ($method:ident) => {{
+                let mut request = tonic::Request::new(Default::default());
+                request
+                    .extensions_mut()
+                    .insert(pplx_space_uds_peer_auth::PeerIdentity::new(
+                        user.uid,
+                        user.primary_group.gid,
+                        None,
+                    ));
+                let refused = NodeManager::$method(&service, request).await.err();
+                (stringify!($method), refused.map(|status| status.code()))
+            }};
+        }
+        for ((call, code), expected) in [
+            (refused!(attach_sandbox_volume), for_start),
+            (refused!(confirm_start_volumes), for_start),
+            (refused!(get_volume_slot), for_start),
+            (refused!(get_sandbox_held_state), for_held_state),
+        ] {
+            assert_eq!(code, Some(expected), "{call} by {}", user.name);
+        }
+    }
+}
