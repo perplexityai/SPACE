@@ -1,17 +1,37 @@
+use std::cell::Cell;
 use std::fs::{self, File};
 use std::io;
-use std::os::unix::fs::symlink;
+use std::os::unix::fs::{FileExt as _, symlink};
 
 use tempfile::TempDir;
 
 use super::*;
+use crate::tests::{Endpoint, assert_drive_backend_contract};
 
 /// A regular file stands for the device: its length for the size, its inode
 /// for the device number.
 const STAND_IN: Kernel = Kernel {
+    open: |root, path| open_contained(root, path).map_err(walk_error),
     number: |found| found.is_file().then(|| found.ino()),
-    sync: File::sync_all,
+    read_only: |_| Ok(false),
+    sync: sync_or_fail,
 };
+
+const READ_ONLY_STAND_IN: Kernel = Kernel {
+    read_only: |_| Ok(true),
+    ..STAND_IN
+};
+
+thread_local! {
+    static FAIL_NEXT_SYNC: Cell<bool> = const { Cell::new(false) };
+}
+
+fn sync_or_fail(file: &File) -> io::Result<()> {
+    if FAIL_NEXT_SYNC.replace(false) {
+        return Err(io::Error::other("lost"));
+    }
+    file.sync_all()
+}
 
 fn device(bytes: u64) -> (TempDir, PathBuf) {
     let root = tempfile::tempdir().unwrap();
@@ -80,13 +100,11 @@ fn check_tells_a_device_that_is_stopped_gone_or_another() {
     let (root, path) = device(4096);
     let mut drive = drive(&root, &path, STAND_IN);
     drive.prepare().unwrap();
-    File::options()
-        .write(true)
-        .open(&path)
-        .unwrap()
-        .set_len(0)
-        .unwrap();
-    assert!(matches!(drive.check(), Err(DriveError::Unavailable)));
+    let node = File::options().write(true).open(&path).unwrap();
+    for length in [8192, 0] {
+        node.set_len(length).unwrap();
+        assert!(matches!(drive.check(), Err(DriveError::Unavailable)));
+    }
     fs::rename(&path, root.path().join("old")).unwrap();
     assert!(matches!(drive.check(), Err(DriveError::Missing)));
     File::create(&path).unwrap().set_len(4096).unwrap();
@@ -105,6 +123,106 @@ fn a_flush_that_failed_stays_failed() {
     assert!(matches!(drive.flush(), Err(DriveError::Io(_))));
     drive.kernel.sync = File::sync_all;
     assert!(matches!(drive.flush(), Err(DriveError::FlushFailed)));
+}
+
+#[test]
+fn a_read_only_device_grows_by_nothing_and_is_not_synced() {
+    let (root, path) = device(4096);
+    let kernel = Kernel {
+        sync: |_| Err(io::Error::other("synced")),
+        ..READ_ONLY_STAND_IN
+    };
+    let mut drive = drive(&root, &path, kernel);
+    let attachment = drive.prepare().unwrap();
+    assert!(attachment.read_only());
+    assert_eq!(attachment.growth_bytes(), 0);
+    drive.flush().unwrap();
+}
+
+#[test]
+fn a_device_that_does_not_say_whether_it_is_read_only_is_not_pinned() {
+    let (root, path) = device(4096);
+    // The real question, which a regular file does not answer.
+    let kernel = Kernel {
+        read_only: device_read_only,
+        ..STAND_IN
+    };
+    let mut drive = drive(&root, &path, kernel);
+    assert!(matches!(drive.prepare(), Err(DriveError::Io(_))));
+    assert!(matches!(drive.pinned(), Err(DriveError::NotPrepared)));
+}
+
+#[test]
+fn a_node_with_no_device_behind_it_is_unavailable_and_another_one_replaced() {
+    let (root, path) = device(4096);
+    let mut drive = drive(&root, &path, STAND_IN);
+    drive.prepare().unwrap();
+    // As the kernel answers an open of the node of a device that is gone.
+    drive.kernel.open = |_, _| {
+        Err(DriveError::Io(io::Error::from_raw_os_error(
+            nix::libc::ENXIO,
+        )))
+    };
+    assert!(matches!(drive.check(), Err(DriveError::Unavailable)));
+    fs::rename(&path, root.path().join("old")).unwrap();
+    assert!(matches!(drive.check(), Err(DriveError::Missing)));
+    File::create(&path).unwrap();
+    assert!(matches!(drive.check(), Err(DriveError::Replaced)));
+}
+
+/// A regular file at the path, and the first one kept open to read and write
+/// it past the backend.
+struct StandIn {
+    root: TempDir,
+    path: PathBuf,
+    first: File,
+    kernel: Kernel,
+}
+
+impl Endpoint for StandIn {
+    type Data = Vec<u8>;
+
+    fn open(&self) -> Box<dyn DriveBackend> {
+        Box::new(drive(&self.root, &self.path, self.kernel))
+    }
+
+    fn data(&self) -> Vec<u8> {
+        let mut bytes = vec![0; usize::try_from(self.first.metadata().unwrap().len()).unwrap()];
+        self.first.read_exact_at(&mut bytes, 0).unwrap();
+        bytes
+    }
+
+    fn swap(&self) {
+        let other = self.root.path().join("other");
+        File::create(&other).unwrap().set_len(4096).unwrap();
+        fs::rename(other, &self.path).unwrap();
+    }
+
+    fn remove(&self) {
+        fs::remove_file(&self.path).unwrap();
+    }
+
+    fn fail_next_flush(&self, armed: bool) {
+        FAIL_NEXT_SYNC.set(armed);
+    }
+
+    fn write(&self, value: u8) {
+        self.first.write_all_at(&[value], 0).unwrap();
+    }
+}
+
+#[test]
+fn the_contract_holds_for_a_writable_and_a_read_only_device() {
+    for kernel in [STAND_IN, READ_ONLY_STAND_IN] {
+        let (root, path) = device(4096);
+        let first = File::options().read(true).write(true).open(&path).unwrap();
+        assert_drive_backend_contract(&StandIn {
+            root,
+            path,
+            first,
+            kernel,
+        });
+    }
 }
 
 /// Run by hand in a guest VM that has the device; it only reads.

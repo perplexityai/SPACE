@@ -519,7 +519,6 @@ pplx-space-oci-guest-bundle = { path = "crates/l40_api/oci/guest/bundle" }
 pplx-space-byte-size = { path = "crates/l10_foundation/byte/size" }
 pplx-space-domain-name = { path = "crates/l10_foundation/domain/name" }
 pplx-space-drive-backend = { path = "crates/l10_foundation/drive/backend" }
-pplx-space-drive-test-fixtures = { path = "crates/l10_foundation/drive/test/fixtures" }
 pplx-space-ip-cidr = { path = "crates/l10_foundation/ip/cidr" }
 pplx-space-durations = { path = "crates/l10_foundation/durations" }
 pplx-space-stopwatch = { path = "crates/l10_foundation/stopwatch" }
