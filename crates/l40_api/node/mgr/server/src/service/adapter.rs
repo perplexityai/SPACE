@@ -1,5 +1,8 @@
 use super::*;
-use crate::proto::{CloneCapabilitiesRequest, CloneCapabilitiesResponse};
+use crate::proto::{
+    CloneCapabilitiesRequest, CloneCapabilitiesResponse, GetVolumeSlotRequest,
+    GetVolumeSlotResponse,
+};
 use pplx_space_node_runtime_core::launch_admission::runtime_operation_status;
 use tracing::Instrument as _;
 
@@ -301,6 +304,13 @@ impl NodeManager for NodeManagerService {
         request: Request<ResumeSandboxRequest>,
     ) -> Result<Response<ResumeSandboxResponse>, Status> {
         NodeManagerService::resume_sandbox(self, request).await
+    }
+
+    async fn get_volume_slot(
+        &self,
+        request: Request<GetVolumeSlotRequest>,
+    ) -> Result<Response<GetVolumeSlotResponse>, Status> {
+        NodeManagerService::get_volume_slot(self, request).await
     }
 
     async fn get_vm_state(
