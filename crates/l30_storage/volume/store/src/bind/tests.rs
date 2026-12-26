@@ -1149,7 +1149,7 @@ async fn cancel_volume_attach_returns_the_volume_with_its_first_expiry_time() ->
     assert!(matches!(answer, Reserve::Reserved { .. }), "{answer:?}");
     backdate(&mut tx, id(1), HOUR).await?;
     let rest = rest_of(&mut tx, id(1)).await?;
-    assert!(volume_by_id(&mut tx, seed_org(), id(1)).await?.is_some());
+    assert_eq!(volume_by_id(&mut tx, seed_org(), id(1)).await?, None);
     assert_eq!(count_expired_volumes(&mut tx).await?, 0);
     assert_eq!(prune_expired_volumes(&mut tx, 10).await?, 0);
 
