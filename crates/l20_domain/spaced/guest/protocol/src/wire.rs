@@ -141,7 +141,7 @@ pub enum VolumeFailure {
     FilesystemUuidInvalid,
     /// The volume id is missing, too long, or not visible ASCII.
     VolumeIdInvalid,
-    /// The attachment id is missing.
+    /// The attachment id is missing, too long, or not visible ASCII.
     AttachmentIdInvalid,
     /// The time a call may wait for its turn is zero, negative or no
     /// duration.

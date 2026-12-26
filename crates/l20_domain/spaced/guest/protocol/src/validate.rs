@@ -99,6 +99,9 @@ pub const PROTECTED_VOLUME_MOUNT_PATHS: &[&str] = &[
 /// Longest volume id a request may carry, in bytes.
 pub const MAX_VOLUME_ID_BYTES: usize = 128;
 
+/// Longest attachment id a volume request may carry, in bytes.
+pub const MAX_VOLUME_ATTACHMENT_ID_BYTES: usize = 128;
+
 /// Longest path a volume is mounted at, in bytes. The kernel takes a path
 /// of this length and no longer one, since it counts the end byte of the
 /// path too. A mount at a longer path could not be taken off by its name.
@@ -311,29 +314,32 @@ pub fn validate_unmount_volume(request: UnmountVolumeRequest) -> Result<VolumeUn
     })
 }
 
-/// The ids are opaque to the guest, so the check of the volume id only keeps it
-/// short and safe to log. The VM run is not checked here: one that is no run
-/// is refused as another VM, against the answer of the host.
+/// The ids are opaque to the guest, so the check of the volume id and of the
+/// attachment id only keeps them short and safe to log. The VM run is not
+/// checked here: one that is no run is refused as another VM, against the
+/// answer of the host.
 fn validate_volume_claim(
     volume_id: String,
     vm_run_id: String,
     attachment_id: String,
 ) -> Result<VolumeClaim, Status> {
-    let visible = volume_id.bytes().all(|byte| byte.is_ascii_graphic());
-    if volume_id.is_empty() || volume_id.len() > MAX_VOLUME_ID_BYTES || !visible {
+    if !is_bounded_visible_ascii(&volume_id, MAX_VOLUME_ID_BYTES) {
         return Err(VolumeFailure::VolumeIdInvalid
             .status("volume id must be 1 to 128 visible ASCII characters"));
     }
-    if attachment_id.is_empty() {
-        return Err(
-            VolumeFailure::AttachmentIdInvalid.status("volume attachment id must not be empty")
-        );
+    if !is_bounded_visible_ascii(&attachment_id, MAX_VOLUME_ATTACHMENT_ID_BYTES) {
+        return Err(VolumeFailure::AttachmentIdInvalid
+            .status("volume attachment id must be 1 to 128 visible ASCII characters"));
     }
     Ok(VolumeClaim {
         volume_id,
         vm_run_id,
         attachment_id,
     })
+}
+
+fn is_bounded_visible_ascii(id: &str, longest: usize) -> bool {
+    !id.is_empty() && id.len() <= longest && id.bytes().all(|byte| byte.is_ascii_graphic())
 }
 
 /// The places of one request, in its order. A check and a mount share it, so

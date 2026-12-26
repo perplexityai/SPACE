@@ -774,7 +774,7 @@ fn unmount_request_becomes_a_checked_unmount() {
 fn an_unmount_request_names_its_volume_and_attachment_as_a_mount_does() {
     use VolumeFailure::*;
     type Change = fn(&mut String, &mut String);
-    let rows: [(&str, Change, VolumeFailure); 4] = [
+    let rows: [(&str, Change, VolumeFailure); 8] = [
         ("missing volume id", |id, _| id.clear(), VolumeIdInvalid),
         (
             "volume id over the byte bound",
@@ -789,6 +789,26 @@ fn an_unmount_request_names_its_volume_and_attachment_as_a_mount_does() {
         (
             "missing attachment id",
             |_, id| id.clear(),
+            AttachmentIdInvalid,
+        ),
+        (
+            "attachment id over the byte bound",
+            |_, id| *id = "a".repeat(129),
+            AttachmentIdInvalid,
+        ),
+        (
+            "attachment id with a space",
+            |_, id| *id = "attachment a".into(),
+            AttachmentIdInvalid,
+        ),
+        (
+            "attachment id with a control character",
+            |_, id| *id = "attachment\n".into(),
+            AttachmentIdInvalid,
+        ),
+        (
+            "attachment id outside ASCII",
+            |_, id| *id = "attachm\u{e9}nt".into(),
             AttachmentIdInvalid,
         ),
     ];
