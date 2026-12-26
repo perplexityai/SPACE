@@ -14,7 +14,7 @@ use std::task::{Context, Poll};
 use tokio::io::unix::AsyncFd;
 
 use crate::io_ring::error::Error;
-use crate::io_ring::future_store::{FutureStore};
+use crate::io_ring::future_store::FutureStore;
 use crate::io_ring::sparse_table::{BUFFERS, FILES, SparseTable};
 
 /// The completion of one entry that [send](AsyncIoRing::send) queued. Its
