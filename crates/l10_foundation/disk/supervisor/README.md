@@ -232,9 +232,12 @@ own process as a library.
   to rest is refused as `Why::NotAtRest`.
 - With `ForgetMode::VolumeDeleted` it removes the whole directory of the
   volume, also when its record is of another boot. First the record says
-  deleted, synced; then every other file goes; the record goes last. A marked
-  record is not served, not listed and gives no layer. When the removal stops
-  on the way, the next `forget` or `start` finishes it. On a disk with no room
+  deleted, synced, before the device is ended; then every other file goes; the
+  record goes last. A marked record is not served, not listed and gives no
+  layer. When the device does not end or the removal stops on the way, the
+  next `forget` or `start` ends the device and finishes it; a start that cannot
+  end it keeps the tree. Each tree that a start keeps is counted in
+  `disk.supervisor.tree.kept`. On a disk with no room
   to write the mark, the record is renamed to `server.json.deleted`, which
   says the same. With no record, the directory goes only when it holds at most
   a pending record and the lock file, both plain files.

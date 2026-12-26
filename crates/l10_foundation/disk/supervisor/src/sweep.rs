@@ -45,8 +45,9 @@ use uuid::Uuid;
 
 use crate::Error;
 use crate::Why;
+use crate::metrics;
 use crate::scan::{Unreadable, read_record};
-use crate::supervisor::{Inner, Named, blocking, mark_found, stays};
+use crate::supervisor::{DeviceEnd, Inner, Named, blocking, mark_found, stays};
 
 /// The flags that open a directory and never a symlink to one.
 const DIRECTORY: OFlag = OFlag::O_RDONLY
@@ -108,6 +109,12 @@ pub enum KeptReason {
         /// What the host said.
         detail: String,
     },
+    /// The record is marked deleted and the volume's device did not end, so
+    /// no file was removed.
+    DeviceNotEnded {
+        /// What the end answered.
+        detail: String,
+    },
     /// The tree had no record when the removal looked.
     RecordGone,
     /// The record names another volume than the directory does, so what it
@@ -150,6 +157,9 @@ impl fmt::Display for KeptReason {
             Self::RecordChanged => "the record is no longer of another boot",
             Self::ProgramNotGone { detail } => {
                 return write!(out, "the volume's program may still run: {detail}");
+            }
+            Self::DeviceNotEnded { detail } => {
+                return write!(out, "the volume's device did not end: {detail}");
             }
             Self::RecordGone => "the record is gone",
             Self::OtherVolume => "the record names another volume",
@@ -245,7 +255,11 @@ pub(crate) async fn sweep(inner: &Inner) -> Result<StartReport, Error> {
         if there.is_err_and(|error| error.kind() == io::ErrorKind::NotFound) {
             continue;
         }
-        match remove_volume_tree(inner, volume).await {
+        let removed = match end_marked_device(inner, volume).await {
+            Ok(()) => remove_volume_tree(inner, volume).await,
+            Err(halt) => Err(halt),
+        };
+        match removed {
             Ok(()) => {
                 inner.remove_entry(volume);
                 report.removed.push(volume);
@@ -257,6 +271,7 @@ pub(crate) async fn sweep(inner: &Inner) -> Result<StartReport, Error> {
                 let path = inner.config.directory_of(volume);
                 let count = move || bytes_of(&path, Instant::now() + SIZE_LIMIT);
                 let bytes = blocking(count).await?.ok();
+                metrics::tree_kept();
                 report.kept.push(Kept {
                     volume,
                     reason,
@@ -269,6 +284,34 @@ pub(crate) async fn sweep(inner: &Inner) -> Result<StartReport, Error> {
     report.kept.sort_by_key(|kept| kept.volume);
     report.left.sort_by(|one, other| one.name.cmp(&other.name));
     Ok(report)
+}
+
+/// A deletion marks the record before it ends the device, so the start ends
+/// the device of a marked record of this boot before any file goes. A
+/// program that is not gone is left to the removal, which says so.
+async fn end_marked_device(inner: &Inner, volume: Uuid) -> Result<(), Halt> {
+    let Ok(Some(record)) = record_of_any_boot(inner, volume).await else {
+        return Ok(());
+    };
+    if !record.deleted
+        || record.boot_id != inner.config.boot_id
+        || inner.gone(volume).await.is_err()
+    {
+        return Ok(());
+    }
+    let serve = (record.device_id, record.owner_tag);
+    inner.let_go(volume);
+    let detail = match inner.end_marked((), volume, serve).await {
+        Ok(DeviceEnd::Ended | DeviceEnd::NotThere) => return Ok(()),
+        Ok(DeviceEnd::NotOurs) => {
+            inner.foreign().insert(record.device_id);
+            return Ok(());
+        }
+        Ok(DeviceEnd::NotInTime) => "no answer in time".to_owned(),
+        Err(Error::Device { source, .. }) => source.to_string(),
+        Err(error) => return Err(Halt::Ended(error)),
+    };
+    Err(Halt::Kept(KeptReason::DeviceNotEnded { detail }))
 }
 
 /// The volume's record, of whichever boot wrote it.
