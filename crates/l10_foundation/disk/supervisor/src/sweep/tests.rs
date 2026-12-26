@@ -113,6 +113,7 @@ fn sealed(rig: &Rig, spec: &mut VolumeSpec) {
         size: 5,
         key: None,
         stored: false,
+        object: None,
         local: Some(local),
     }];
 }

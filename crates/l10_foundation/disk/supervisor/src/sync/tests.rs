@@ -615,6 +615,7 @@ async fn a_replace_after_a_failed_flush_takes_no_layer_from_that_write_file() {
         size: 1,
         key: None,
         stored: false,
+        object: None,
         local: Some(LocalFile {
             file: "layer-77".to_owned(),
             digest: None,
@@ -701,6 +702,7 @@ async fn run(verb: Verb, step: Step, stopped: bool) -> String {
             size: 5,
             key: Some("key-1".to_owned()),
             stored: false,
+            object: None,
             local: None,
         }];
     }
@@ -2396,7 +2398,9 @@ async fn a_sync_that_waits_behind_another_starts_no_flush_after_a_close() {
     }
     supervisor.close().await.unwrap();
     rig.sync.syncs.release.notify_one();
-    assert_eq!(running.await.unwrap().unwrap(), Synced::Done);
+    // The close wrote that writes are in doubt, so this one is not done.
+    let ran = running.await.unwrap();
+    assert!(matches!(ran, Err(Error::Closed)), "{ran:?}");
     // A flush that began now would take this and answer.
     rig.sync.syncs.release.notify_one();
     let waited = timeout(10 * SECOND, waiting).await;
