@@ -2231,3 +2231,26 @@ async fn a_close_with_no_time_left_says_writes_can_happen_and_tells_when_they_en
     let again = timeout(10 * SECOND, supervisor.close()).await.unwrap();
     assert_eq!(again, Ok(()));
 }
+
+#[tokio::test]
+async fn a_good_sync_of_the_earlier_serve_does_not_seal_after_a_serve_again() {
+    let rig = Rig::new();
+    let (supervisor, spec) = served(&rig).await;
+    let synced = good_sync(&supervisor, spec.id).await;
+    supervisor.stop(spec.id, StopMode::Forced).await.unwrap();
+    supervisor.serve_again(spec.clone()).await.unwrap();
+    let before = rig.record(spec.id);
+    let sealed = supervisor.seal(synced, layer_of(spec.write.id), next_write(2001));
+    let refused = sealed.await;
+    assert!(
+        matches!(
+            refused,
+            Err(Error::Refused {
+                why: Why::Ended,
+                ..
+            })
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(rig.record(spec.id), before);
+}

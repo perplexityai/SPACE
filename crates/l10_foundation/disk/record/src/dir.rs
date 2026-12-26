@@ -200,6 +200,9 @@ impl RecordDir {
     /// the same error: a thing that is not a regular file, a file larger
     /// than the limit, and a file that cannot be read.
     ///
+    /// After a replace the file also keeps the old owner tag, so a create of
+    /// the record that the replace wrote is [`RecordError::Exists`].
+    ///
     /// With no record and [`FLUSH_FAILED_FILE`] there, the call is
     /// [`RecordError::MarkWithoutRecord`] and writes no record.
     ///
@@ -265,16 +268,47 @@ impl RecordDir {
     ///
     /// A failed record, and a directory that holds [`FLUSH_FAILED_FILE`],
     /// are [`RecordError::VolumeFailed`]. A record in another phase, or with
-    /// a flush that is known to be good, is [`RecordError::PhaseMove`]. A
-    /// record that is starting with a recovery is a repeat.
-    pub fn start_again(&self, identity: &Identity<'_>, at_ms: u64) -> Result<(), RecordError> {
+    /// a flush that is known to be good, is [`RecordError::PhaseMove`].
+    ///
+    /// The same change gives the record `owner_tag`, which the caller takes
+    /// as for an attach: one that no attach of the volume had before. The tag
+    /// that the record has is [`RecordError::SameOwnerTag`], and nothing is
+    /// written. The call is not safe to repeat: after a failure at the
+    /// directory sync the record can have the new tag, and `identity` is then
+    /// refused.
+    pub fn start_again_as(
+        &self,
+        identity: &Identity<'_>,
+        owner_tag: u64,
+        at_ms: u64,
+    ) -> Result<(), RecordError> {
+        self.restart(identity, Some(owner_tag), at_ms)
+    }
+
+    /// The move of [`RecordDir::start_again_as`] with the tag kept, for this
+    /// crate's tests of the move. A record that is starting with a recovery is
+    /// a repeat.
+    #[cfg(test)]
+    fn start_again(&self, identity: &Identity<'_>, at_ms: u64) -> Result<(), RecordError> {
+        self.restart(identity, None, at_ms)
+    }
+
+    fn restart(
+        &self,
+        identity: &Identity<'_>,
+        owner_tag: Option<u64>,
+        at_ms: u64,
+    ) -> Result<(), RecordError> {
         self.change(identity, |record| {
+            if owner_tag == Some(record.owner_tag) {
+                return Err(RecordError::SameOwnerTag);
+            }
             let from = record.phase;
             if let Phase::Failed(reason) = from {
                 return Err(RecordError::VolumeFailed(reason));
             }
             self.refuse_marked()?;
-            if from == Phase::Starting && !record.recoveries.is_empty() {
+            if owner_tag.is_none() && from == Phase::Starting && !record.recoveries.is_empty() {
                 return Ok(());
             }
             if from != Phase::Stopping || record.flush_known() {
@@ -282,6 +316,9 @@ impl RecordDir {
                 return Err(RecordError::PhaseMove { from, to });
             }
             record.phase = Phase::Starting;
+            if let Some(owner_tag) = owner_tag {
+                record.owner_tag = owner_tag;
+            }
             record.recoveries.push(at_ms);
             let extra = record.recoveries.len().saturating_sub(MAX_RECOVERIES);
             record.recoveries.drain(..extra);

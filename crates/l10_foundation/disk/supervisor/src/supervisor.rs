@@ -210,6 +210,7 @@ pub(crate) enum Step {
     RestRecorded,
     ReplaceChecked,
     ReplaceRecorded,
+    FailedStartEnded,
 }
 
 /// What [`Supervisor::open`] found for one record of this boot.
@@ -280,6 +281,9 @@ pub(crate) struct Entry {
     /// Set when the entry goes with a failed flush noted. A sync that still
     /// waits holds it, and no other note is left for it then.
     pub(crate) forgotten_failed: Arc<AtomicBool>,
+    /// The owner tags of the earlier serves of the same write file. A failed
+    /// flush of one of them is one of this serve.
+    earlier: Vec<u64>,
 }
 
 impl Entry {
@@ -295,7 +299,15 @@ impl Entry {
             failure_recorded: false,
             saw_good_flush: false,
             forgotten_failed: Arc::default(),
+            earlier: Vec::new(),
         }
+    }
+
+    /// Whether a failed flush of `serve` is one of this entry's: of its own
+    /// serve, or of an earlier serve of the same write file.
+    pub(crate) fn takes_failure_of(&self, (device_id, owner_tag): ServeId) -> bool {
+        device_id == self.device_id
+            && (owner_tag == self.owner_tag || self.earlier.contains(&owner_tag))
     }
 }
 
@@ -535,6 +547,32 @@ impl Inner {
         }
         drop(entries);
         self.changed();
+    }
+
+    /// Gives the volume the entry of `new`, a serve of the write file that
+    /// `old` had. A failed flush of `old`, noted already or told later, is
+    /// one of `new`; nothing else of the old entry stays.
+    pub(crate) fn note_again(&self, volume: Uuid, old: ServeId, new: ServeId) {
+        let mut entry = Entry::new(new, VolumeState::Starting);
+        let mut entries = self.entries();
+        let had = entries.remove(&volume);
+        if let Some(had) = had.filter(|had| (had.device_id, had.owner_tag) == old) {
+            entry.flush_failed = had.flush_failed;
+            entry.forgotten_failed = had.forgotten_failed;
+            entry.earlier = had.earlier;
+        }
+        entry.earlier.push(old.1);
+        entries.insert(volume, entry);
+        drop(entries);
+        self.changed();
+    }
+
+    /// The write file of the volume's serve has been sealed: what an earlier
+    /// serve wrote is no longer in the write file.
+    pub(crate) fn drop_earlier(&self, volume: Uuid) {
+        if let Some(entry) = self.entries().get_mut(&volume) {
+            entry.earlier.clear();
+        }
     }
 
     /// Adds the entry that the open found.
@@ -2248,7 +2286,9 @@ impl Supervisor {
     /// [`Why::LayerNotStored`], and nothing is done, unless `mode` is
     /// [`ForgetMode::VolumeDeleted`]. The record is asked again after the
     /// device is ended; a layer found only then is refused the same way,
-    /// with the device ended and the record still there. The layer's file can be the only copy,
+    /// with the device ended and the record still there. When another serve
+    /// took the volume's place while the device was ended, the call is
+    /// [`Why::Ended`] and removes and marks nothing. The layer's file can be the only copy,
     /// and the next boot's start removes no tree that has no record.
     ///
     /// The record is the only pointer to a write file that may hold bytes
@@ -2330,12 +2370,21 @@ impl Supervisor {
         let _held = gate.lock().await;
         // While the lock was free, another forget can have removed the record,
         // and a serve can have made a new one.
-        let same = inner
+        let now = inner
             .entries()
             .get(&volume)
-            .is_some_and(|entry| (entry.device_id, entry.owner_tag) == serve);
-        if !same {
-            return Ok(device);
+            .map(|entry| (entry.device_id, entry.owner_tag));
+        match now {
+            // Another forget has removed the record.
+            None => return Ok(device),
+            // Another serve: nothing was removed, so the call is not done.
+            Some(now) if now != serve => {
+                let found = record_of_any_boot(inner, volume).await?;
+                let phase = found.map_or(record.phase, |found| found.phase);
+                let why = Why::Ended;
+                return Err(Error::Refused { volume, phase, why });
+            }
+            Some(_) => {}
         }
         // Another forget can have marked the record and then stopped.
         let found = record_of_any_boot(inner, volume).await?;

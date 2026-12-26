@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use pplx_space_disk_record::{FailReason, Phase, Record, RecordDir, Replace};
+use pplx_space_disk_record::{FailReason, Phase, Record, RecordDir, RecordError, Replace};
 use tokio::time::Instant;
 use uuid::Uuid;
 
@@ -65,7 +65,10 @@ impl Supervisor {
 
     /// Starts a stopped volume on the same write file, when its last flush
     /// is not known to be good ([`Record::flush_known`]). A good flush and a
-    /// clean stop then make it known. `spec` is the one of the record.
+    /// clean stop then make it known. `spec` is the one of the record. The
+    /// start has a new owner tag; with none to be had the call is
+    /// [`Error::Tag`] and nothing is ended. A failed flush of the earlier
+    /// serve, also one told later, still fails the volume.
     ///
     /// A record of another spec, a failed one and one whose flush is known
     /// are [`Error::Refused`], and so is a record that is not stopping. A
@@ -95,6 +98,12 @@ impl Supervisor {
         let held = gate.lock().await;
         let record = inner.to_start_again(&spec).await?;
         let serve = (record.device_id, record.owner_tag);
+        // Before anything is ended: with no new tag the old serve stays.
+        let next = inner.tags.next();
+        let owner_tag = next.map_err(|source| Error::Tag { volume, source })?;
+        if owner_tag == serve.1 {
+            return Err(record_error(volume, RecordError::SameOwnerTag));
+        }
         inner.gone(volume).await?;
         let end = inner.end_device(held, volume, serve, record.phase);
         if end.await? == DeviceEnd::NotInTime {
@@ -114,13 +123,20 @@ impl Supervisor {
         let at_ms = since_boot_ms();
         let again = move |dir: &RecordDir| {
             dir.set_file_system_made(&record.identity())?;
-            dir.start_again(&record.identity(), at_ms)
+            dir.start_again_as(&record.identity(), owner_tag, at_ms)
         };
-        inner.change(&writing, volume, false, again).await?;
+        let changed = inner.change(&writing, volume, false, again).await;
         drop(writing);
-        let record = inner.read(volume).await?;
-        let record = record.ok_or(Error::NoRecord { volume })?;
-        inner.note(volume, serve, VolumeState::Starting);
+        let record = inner.read(volume).await;
+        // Also after a failed change: a record can have the new tag then.
+        if let Ok(Some(now)) = &record
+            && now.owner_tag == owner_tag
+        {
+            inner.note_again(volume, serve, (now.device_id, owner_tag));
+        }
+        changed?;
+        let record = record?.ok_or(Error::NoRecord { volume })?;
+        inner.refuse_lost_flush(volume, &record).await?;
         inner.bring_up(held, volume, record).await
     }
 
@@ -294,6 +310,7 @@ impl Inner {
         if !matches!(ended, Ok(DeviceEnd::Ended | DeviceEnd::NotThere)) {
             return false;
         }
+        self.at(Step::FailedStartEnded).await;
         let gate = self.locks.gate(&volume);
         let _held = gate.lock().await;
         let Ok(Some(mut now)) = self.read(volume).await else {
@@ -369,11 +386,22 @@ impl Inner {
         self.at(Step::ReplaceChecked).await;
         let writing = self.writing().await?;
         let before = old.clone();
+        let serve = (old.device_id, old.owner_tag);
+        // With no layer a new attach may take the old write file again.
+        let same_file = old.write.id == new.write.id;
         let replace = move |dir: &RecordDir| {
             let replaced = dir.replace(&before.identity(), Replace::Attach(new));
             replaced.map(drop)
         };
-        self.change(&writing, volume, false, replace).await?;
+        let changed = self.change(&writing, volume, false, replace).await;
+        // Also after a failed change: the new record can be there then.
+        if same_file
+            && let Ok(Some(now)) = self.read(volume).await
+            && now.owner_tag != serve.1
+        {
+            self.note_again(volume, serve, (now.device_id, now.owner_tag));
+        }
+        changed?;
         self.at(Step::ReplaceRecorded).await;
         // The record that was written has the values that it took over.
         let record = self.read(volume).await?;
@@ -387,7 +415,24 @@ impl Inner {
                 "the files of the old record stay: the volume is marked, or that is not known"
             ),
         }
+        drop(writing);
+        if same_file {
+            self.refuse_lost_flush(volume, &record).await?;
+        }
         Ok(record)
+    }
+
+    /// Writes a failed flush of an earlier serve of the record's write file,
+    /// when one is noted, and then refuses the start. The caller holds the
+    /// volume's lock and no gate of a step that writes.
+    async fn refuse_lost_flush(&self, volume: Uuid, record: &Record) -> Result<(), Error> {
+        let serve = (record.device_id, record.owner_tag);
+        if !self.flush_failed(volume, serve) {
+            return Ok(());
+        }
+        let phase = Phase::Failed(self.fail(volume, serve).await?);
+        let why = Why::Ended;
+        Err(Error::Refused { volume, phase, why })
     }
 
     /// Removes the old write file and the layer files that the new record

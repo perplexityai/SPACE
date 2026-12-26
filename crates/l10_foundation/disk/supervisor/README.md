@@ -77,8 +77,11 @@ own process as a library.
   the word: the flush is then not known and the write file is not sealed.
 - `serve_again` is the way back for a stopped volume of this boot whose last
   flush is not known to be good: the record is neither at rest nor has
-  `flushed_at_stop`, and is not failed. It takes the same spec, ends the old
-  device and starts the program on the same write file. A good flush and a
+  `flushed_at_stop`, and is not failed. It takes the same spec and a new owner
+  tag, ends the old device and starts the program on the same write file. A
+  failed flush of the earlier serve still fails the volume, also when it is
+  told later, and also after a new attach that keeps that write file. A good
+  flush and a
   clean stop then make the flush known. A marked or failed volume and another
   spec are refused. A start that fails leaves the record stopping and not at
   rest, so the call can be repeated. A record that stays busy at the move to
@@ -87,6 +90,9 @@ own process as a library.
   caller always goes to the plain `serve` with the same spec, which goes
   on, and never repeats `serve_again`. A volume
   of another boot has no way back.
+- A replace that an older build wrote does not name the owner before it, so a
+  repeat of it is refused with `OtherOwner`; read the record instead of
+  repeating the call.
 - `rest` puts a volume at rest, so that it can be served again in this boot.
   The caller has sealed the write file and unbound the device. The device is
   synced, the program is asked to come to rest and then for its health, and only

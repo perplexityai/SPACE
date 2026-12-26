@@ -2113,6 +2113,21 @@ async fn a_stop_that_finds_the_record_busy_keeps_its_good_flush_for_the_next_sto
 }
 
 #[tokio::test]
+async fn a_good_flush_of_the_earlier_serve_does_not_count_after_a_serve_again() {
+    let rig = Rig::new();
+    let (supervisor, spec) = serving(&rig).await;
+    // The first change moves the record to stopping, the second marks it.
+    lock_at_change(&supervisor, rig.config.directory_of(spec.id), 2);
+    let refused = supervisor.stop(spec.id, StopMode::Clean).await;
+    assert!(refused.is_err(), "{refused:?}");
+    *lock(&supervisor.inner.at_change) = None;
+    supervisor.serve_again(spec.clone()).await.unwrap();
+    let stopped = supervisor.stop(spec.id, StopMode::Forced).await.unwrap();
+    assert_eq!(stopped.flush, LastFlush::NotKnown);
+    assert!(!rig.record(spec.id).unwrap().flushed_at_stop);
+}
+
+#[tokio::test]
 async fn a_busy_record_at_a_verb_leaves_the_volume_as_it_was_and_a_repeat_succeeds() {
     let mut rig = Rig::new();
     rig.config.start_limit = SECOND;

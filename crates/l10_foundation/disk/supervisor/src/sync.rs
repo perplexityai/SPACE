@@ -536,7 +536,9 @@ impl Supervisor {
         let writing = inner.writing().await?;
         // The record refuses a write file that is not its own.
         let change = move |dir: &RecordDir| dir.seal(&record.identity(), write, sealed, next);
-        inner.change(&writing, volume, false, change).await
+        inner.change(&writing, volume, false, change).await?;
+        inner.drop_earlier(volume);
+        Ok(())
     }
 
     /// Fails a volume whose program says that a flush failed. When the call
@@ -691,7 +693,7 @@ impl Inner {
     pub(crate) fn note_flush_failed(&self, volume: Uuid, serve: ServeId) -> bool {
         let mut entries = self.entries();
         if let Some(entry) = entries.get_mut(&volume) {
-            entry.flush_failed |= (entry.device_id, entry.owner_tag) == serve;
+            entry.flush_failed |= entry.takes_failure_of(serve);
         }
         self.close_looked.load(SeqCst)
     }
@@ -707,13 +709,20 @@ impl Inner {
     pub(crate) fn flush_failed(&self, volume: Uuid, serve: ServeId) -> bool {
         self.entries()
             .get(&volume)
-            .is_some_and(|entry| entry.flush_failed && (entry.device_id, entry.owner_tag) == serve)
+            .is_some_and(|entry| entry.flush_failed && entry.takes_failure_of(serve))
     }
 
     /// Writes a failed flush into the record of this serve of the volume, and
     /// answers the reason that the record has then. A volume with no record
     /// of this serve gets nothing written. The caller holds the volume's lock.
     pub(crate) async fn fail(&self, volume: Uuid, serve: ServeId) -> Result<FailReason, Error> {
+        // A failure of an earlier serve of the write file is written as one
+        // of the serve that has it now.
+        let serve = self
+            .entries()
+            .get(&volume)
+            .filter(|entry| entry.takes_failure_of(serve))
+            .map_or(serve, |entry| (entry.device_id, entry.owner_tag));
         self.note_flush_failed(volume, serve);
         let failed = FailReason::FlushFailed;
         let record = self.read(volume).await?;

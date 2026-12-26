@@ -2373,6 +2373,27 @@ fn a_write_file_goes_only_from_a_record_at_rest_with_no_mark_and_both_names_plai
 }
 
 #[test]
+fn start_again_as_takes_a_new_owner_tag_and_refuses_the_old_one() {
+    let start = record(1);
+    let (temp, dir) = with(&start);
+    let identity = start.identity();
+    dir.set_phase(&identity, Phase::Stopping).unwrap();
+    let before = file(&temp);
+    let refused = dir.start_again_as(&identity, start.owner_tag, 5);
+    assert_refused!(refused, RecordError::SameOwnerTag);
+    assert_eq!(file(&temp), before);
+
+    let tag = start.owner_tag + 1;
+    dir.start_again_as(&identity, tag, 5).unwrap();
+    let now = dir.read(BOOT).unwrap().unwrap();
+    assert_eq!((now.phase, now.owner_tag), (Phase::Starting, tag));
+    let before = file(&temp);
+    let late = dir.start_again_as(&identity, tag + 1, 6);
+    assert_refused!(late, RecordError::OtherOwner);
+    assert_eq!(file(&temp), before);
+}
+
+#[test]
 fn start_again_moves_only_a_stopped_record_whose_flush_is_not_known_and_notes_the_time() {
     let mut start = record(1);
     start.recoveries.clear();
