@@ -490,7 +490,9 @@ async fn undo_header(file: &Arc<dyn VirtualFile>, name: &str) -> Result<HeaderTr
 /// Takes an unfinished seal, or a finished one, off the files of a write file, so that
 /// [`LSMTFile::open`] takes them again. `data_len` and `index_len` are the pair that
 /// [`LSMTFile::sync_for_undo`] gave before the seal began. The answer is whether the data
-/// file was changed.
+/// file was changed. A write file that had lower layers is put back on them with
+/// [`crate::lsmt_file::stack_files`], as the doc of [`LSMTFile::close_seal_onto_lowers`]
+/// says.
 ///
 /// The caller makes sure that no write of the file was let in after that call. The index
 /// file is only read, and no byte that a mapping of it names is changed. It may be `None`,
@@ -2354,8 +2356,14 @@ impl LSMTFile {
     /// Once the seal has begun this file takes no write, also when the call fails or is
     /// dropped. The data file can then hold no seal, a part of one or all of it.
     /// [`undo_unfinished_seal`], with the lengths that [`Self::sync_for_undo`] gave before
-    /// this call, takes the seal off, and [`Self::open`] takes the files with their lower
-    /// layers again.
+    /// this call, takes the seal off. The
+    /// files are then taken up again as after any drop of the objects:
+    /// [`crate::lsmt_file::open_file_rw`] opens the write file with no lower layers,
+    /// [`crate::lsmt_file::open_files_ro`] the lower files, bottom to top, and
+    /// [`crate::lsmt_file::stack_files`] with `check_order` true puts the one on the other.
+    /// That check compares the lower files with each other only, not the write file with the
+    /// top one. So the caller checks the ids of the lower files against its own record, and
+    /// creates each write file with `parent_uuid` set to the uuid of the top lower file.
     ///
     /// An error of the kind [`SealedNotReopened`](crate::lsmt_file::error::FileErrorKind::SealedNotReopened) says that the seal ended
     /// well: the data file is a whole layer, and only what came after the seal failed.

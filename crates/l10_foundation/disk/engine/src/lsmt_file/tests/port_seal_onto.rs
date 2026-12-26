@@ -9,7 +9,7 @@ use crate::lsmt_file::error::{FileError, FileErrorKind, Result, SealedNotReopene
 use crate::lsmt_file::io::virtual_file::VirtualFile;
 use crate::lsmt_file::{
     LSMTFile, LSMTFileType, LSMTReadOnlyFile, MAX_STACK_LAYERS, RwLayout, create_file_rw,
-    open_file_ro, open_files_ro, stack_files, undo_unfinished_seal,
+    open_file_ro, open_file_rw, open_files_ro, stack_files, undo_unfinished_seal,
 };
 use crate::lsmt_index::index::ReadOnlyIndex;
 use async_trait::async_trait;
@@ -513,4 +513,52 @@ async fn a_close_seal_onto_lowers_dropped_before_the_seal_changes_nothing() {
         assert!(sealed[..BLOCK_LEN] == block(9)[..], "{layout:?}");
         assert!(sealed[20480..24576] == last[..], "{layout:?}");
     }
+}
+
+#[tokio::test]
+async fn a_write_file_taken_up_again_is_sealed_onto_lowers_that_check_in_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let (one, two) = (Uuid::from_u128(1), Uuid::from_u128(2));
+    let layer = |name, seed, uuid, parent| -> Arc<dyn VirtualFile> {
+        write_layer(&dir, name, MIB, &[(0, seed)], uuid, parent)
+    };
+    let bottom = layer("bottom", 1, one, None);
+    let top = layer("top", 2, two, Some(one));
+    let of_another_volume = layer("other", 3, Uuid::from_u128(3), None);
+
+    let upper = Upper::new();
+    let mut info = upper.info(RwLayout::LogStructured, MIB);
+    info.uuid = Uuid::now_v7();
+    info.parent_uuid = Some(two);
+    let uuid = info.uuid;
+    let written = create_file_rw(info).await.unwrap();
+    written.write_at(16384, &block(7)).await.unwrap();
+    drop(written);
+
+    let plain = open_file_rw(upper.data.clone(), Some(upper.index.clone()))
+        .await
+        .unwrap();
+    let wrong = open_files_ro(&[of_another_volume, top.clone()])
+        .await
+        .unwrap();
+    let error = refused(stack_files(&plain, &wrong, true).await.map(drop));
+    assert_eq!(
+        error.to_string(),
+        "parent uuid mismatch at layer 1: got 00000000-0000-0000-0000-000000000003, expected \
+         00000000-0000-0000-0000-000000000001"
+    );
+
+    let lower = open_files_ro(&[bottom, top]).await.unwrap();
+    let file = stack_files(&plain, &lower, true).await.unwrap();
+    let bytes = image(&file).await;
+    assert!(bytes[16384..20480] == block(7)[..]);
+    let (sealed, _) = file.close_seal_onto_lowers().await.unwrap();
+
+    let next = Upper::new();
+    let mut info = next.info(RwLayout::LogStructured, MIB);
+    info.uuid = Uuid::now_v7();
+    info.parent_uuid = Some(uuid);
+    let plain = create_file_rw(info).await.unwrap();
+    let file = stack_files(&plain, &sealed, true).await.unwrap();
+    assert!(image(&file).await == bytes);
 }
