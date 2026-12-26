@@ -2452,3 +2452,52 @@ async fn a_close_that_cannot_write_the_doubt_names_the_volume() {
     assert_eq!(closed, unrecorded(&[spec.id]));
     call.abort();
 }
+
+/// Closes over held syncs of `volumes` volumes while no read of a record
+/// comes back: the runtime's one blocking thread is held.
+fn close_while_no_record_can_be_read(volumes: u128) {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let mut rig = Rig::new();
+        rig.config.close_limit = Duration::from_millis(200);
+        let (supervisor, _) = rig.start().await;
+        rig.sync.syncs.held.store(true, SeqCst);
+        let (mut ids, mut calls) = (Vec::new(), Vec::new());
+        for number in 1..=volumes {
+            let spec = rig.spec(number);
+            supervisor.serve(spec.clone()).await.unwrap();
+            let nth = u64::try_from(number).unwrap();
+            calls.push(syncing(&rig, &supervisor, spec.id, nth).await);
+            ids.push(spec.id);
+        }
+        let (begun, has_begun) = std::sync::mpsc::channel::<()>();
+        let (release, hung) = std::sync::mpsc::channel::<()>();
+        let blocker = tokio::task::spawn_blocking(move || {
+            begun.send(()).unwrap();
+            let _ = hung.recv_timeout(20 * SECOND);
+        });
+        has_begun.recv_timeout(10 * SECOND).unwrap();
+        let closed = timeout(5 * SECOND, supervisor.close()).await;
+        release.send(()).unwrap();
+        blocker.await.unwrap();
+        for call in calls {
+            call.abort();
+        }
+        let closed = closed.expect("the close passed its limit");
+        assert_eq!(closed, unrecorded(&ids));
+    });
+}
+
+#[test]
+fn a_close_cut_while_it_reads_for_the_doubt_names_the_volume() {
+    close_while_no_record_can_be_read(1);
+}
+
+#[test]
+fn a_close_cut_at_its_first_read_for_the_doubt_names_every_volume() {
+    close_while_no_record_can_be_read(2);
+}

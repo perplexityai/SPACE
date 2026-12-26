@@ -59,6 +59,10 @@ impl Supervisor {
     /// [`RecordError::NotTheWriteFile`], and nothing is written.
     ///
     /// [`RecordError::NotTheWriteFile`]: pplx_space_disk_record::RecordError::NotTheWriteFile
+    ///
+    /// After [`Rested::NotInTime`] or an error the program can be at rest
+    /// all the same, and the next [`Supervisor::start`] puts it there,
+    /// unless a seal came first.
     pub async fn rest(&self, volume: Uuid, limit: Duration) -> Result<Rested, Error> {
         Self::own(self.clone().rest_now(volume, limit)).await
     }

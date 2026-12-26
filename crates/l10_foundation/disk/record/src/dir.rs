@@ -682,6 +682,8 @@ impl RecordDir {
             if record.layers.len() >= MAX_LAYERS {
                 return Err(RecordError::LayersFull);
             }
+            // A rest that was asked for was one of the sealed file.
+            record.rest_asked = false;
             record.layers.push(layer);
             record.write = write;
             // What a stop saw says nothing of the new write file.
