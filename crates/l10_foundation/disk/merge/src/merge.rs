@@ -9,8 +9,15 @@ use std::sync::{Arc, Weak};
 use tokio::sync::watch;
 use uuid::Uuid;
 
-use crate::act::{Act, ActKind, ClearCall, Done, HelperGate, Outcome, RegistryCall, Ticket};
-use crate::job::{self, Built, Job, Stage, State, merged_file_name};
+use crate::act::{
+    Act, ActKind, ClearCall, Done, HelperGate, Outcome, RegistryCall, Ticket, claim_build,
+    is_building,
+};
+use crate::helper::is_plain_name;
+use crate::job::{
+    self, Built, JOB_FILE, JOB_TEMPORARY_FILE, Job, Stage, State, merged_file_name,
+    merged_temporary_name,
+};
 use crate::pick::{Layer, PickError, Settings, pick_run};
 use crate::ports::{
     BuildOutcome, BuildRequest, LayerIds, LeastGain, RegistryOutcome, SourceLayer, UploadOutcome,
@@ -118,12 +125,16 @@ pub enum Decision {
     Moved,
     /// The job waits for a helper of another volume to end.
     GateFull,
-    /// The job's act is still in flight.
+    /// The job's act is still in flight, or a build act of this directory,
+    /// which an earlier object handed out, is not over.
     InFlight,
     /// The merged layer is stored and waits for a seal.
     Ready,
     /// This call ended a dropped job. The next one may plan a new job.
     Dropped,
+    /// The list names the merged layer of a job that offered it: an offer
+    /// given back had landed. The job is over and its file stays.
+    Adopted(Uuid),
 }
 
 fn status_of(job: Option<&Job>) -> Status {
@@ -197,6 +208,8 @@ pub enum Error {
     JobExists,
     #[error("layer {id} has a digest that is not 64 lower-case hex characters")]
     SourceDigestForm { id: Uuid },
+    #[error("layer {id} has a file name that is not plain or that the merge job writes or removes")]
+    SourceNameTaken { id: Uuid },
     #[error("layer {id} has neither a file nor a key")]
     LayerNowhere { id: Uuid },
     #[error("the job file is broken: {reason}")]
@@ -246,6 +259,10 @@ pub fn discard(directory: &Path, moved: bool) -> Result<Discarded, Error> {
     match job::read(directory) {
         Ok(None) => Ok(Discarded::NoJob),
         Ok(Some(mut found)) => {
+            // The count is of the clears from here on.
+            if found.state != State::Dropping {
+                found.tries = 0;
+            }
             found.state = State::Dropping;
             job::write(directory, &found)?;
             Ok(Discarded::Dropping)
@@ -289,6 +306,31 @@ fn check_sources(list: &[ListLayer]) -> Result<(), Error> {
     Ok(())
 }
 
+/// Refuses a list with a source file whose name is not plain, so that it could
+/// spell another one, or is a name that the job writes or removes: the job file's, its temporary one's and, for a job with the merged
+/// layer `merged`, the two of that layer. It looks at every layer, as such a
+/// file is lost whether or not its layer is in the run.
+fn check_names(list: &[ListLayer], merged: Option<Uuid>) -> Result<(), Error> {
+    let mut taken = vec![JOB_FILE.to_owned(), JOB_TEMPORARY_FILE.to_owned()];
+    if let Some(merged) = merged {
+        let file = merged_file_name(merged);
+        taken.push(merged_temporary_name(&file));
+        taken.push(file);
+    }
+    let found = list.iter().find(|layer| {
+        // The merged layer itself, once adopted, has its own name.
+        Some(layer.id) != merged
+            && layer
+                .file
+                .as_ref()
+                .is_some_and(|f| !is_plain_name(f) || taken.contains(f))
+    });
+    match found {
+        Some(layer) => Err(Error::SourceNameTaken { id: layer.id }),
+        None => Ok(()),
+    }
+}
+
 /// Whether the layers of `run` are neighbors in `list` and each can be merged.
 fn can_merge(list: &[ListLayer], run: &[Uuid]) -> bool {
     position_of(list, run).is_some_and(|first| {
@@ -313,7 +355,10 @@ fn holds(list: &[ListLayer], id: Uuid) -> bool {
 ///
 /// Hold at most one per directory at a time. A second
 /// [`VolumeMerge::take_up`] in one process makes a new object, which discards
-/// the result of an act of the first.
+/// the result of an act of the first. While a build act of the first is
+/// neither over nor dropped, the new one hands out no act and removes no
+/// merged file. A register or an upload of the first does not hold the
+/// directory, so the new one can hand out the same call while it runs.
 pub struct VolumeMerge {
     volume: Uuid,
     directory: PathBuf,
@@ -375,6 +420,9 @@ impl VolumeMerge {
         let found = if moved {
             TakeUp::Moved
         } else {
+            if let Some(job) = &merge.job {
+                check_names(list, Some(job.merged))?;
+            }
             merge.reconcile(list)?
         };
         let status = merge.status();
@@ -484,6 +532,8 @@ impl VolumeMerge {
         if self.busy() {
             return Ok(Decision::InFlight);
         }
+        // Before any write of the job.
+        check_names(list, self.job.as_ref().map(|job| job.merged))?;
         // An offer given back can have landed: the file is a layer then, so
         // no drop of its job may remove it.
         if let Some(job) = &self.job
@@ -506,6 +556,12 @@ impl VolumeMerge {
             State::Planned | State::Built { .. } | State::Registered { .. } | State::Stored { .. }
         ) {
             if holds(list, job.merged) {
+                // Only a stored job can have offered it. The file is a layer
+                // now, as at a take-up.
+                if job.offered {
+                    self.forget()?;
+                    return Ok(Decision::Adopted(job.merged));
+                }
                 return Err(Error::MergedNotOffered { merged: job.merged });
             }
             // A planned job has no merged file yet, so its sources must still
@@ -537,6 +593,7 @@ impl VolumeMerge {
             job = dropped;
         }
         let mut permit = None;
+        let mut claim = None;
         let mut gain_list = None;
         let kind = match &job.state {
             State::Planned => {
@@ -547,6 +604,12 @@ impl VolumeMerge {
                 permit = self.gate.try_enter();
                 if permit.is_none() {
                     return Ok(Decision::GateFull);
+                }
+                // An object of this directory can have handed one out since
+                // the look above.
+                claim = claim_build(&self.directory);
+                if claim.is_none() {
+                    return Ok(Decision::InFlight);
                 }
                 let request = self.build_request(&job, list, first);
                 gain_list = request
@@ -584,7 +647,11 @@ impl VolumeMerge {
             gain_list,
         });
         self.in_flight = Arc::downgrade(&ticket);
-        Ok(Decision::Act(Act { kind, ticket }))
+        Ok(Decision::Act(Act {
+            kind,
+            ticket,
+            claim,
+        }))
     }
 
     /// Puts the result of an act into the job. A result for a job that was
@@ -808,7 +875,7 @@ impl VolumeMerge {
     }
 
     fn busy(&self) -> bool {
-        self.in_flight.strong_count() > 0
+        self.in_flight.strong_count() > 0 || is_building(&self.directory)
     }
 
     /// Writes a new job for the run of `list`, or says why there is none.
@@ -847,7 +914,9 @@ impl VolumeMerge {
         if job::exists(&self.directory)? {
             return Err(Error::JobExists);
         }
-        self.store(Job::planned(self.volume, run.ids, self.ids.new_layer_id()))?;
+        let merged = self.ids.new_layer_id();
+        check_names(list, Some(merged))?;
+        self.store(Job::planned(self.volume, run.ids, merged))?;
         Ok(None)
     }
 

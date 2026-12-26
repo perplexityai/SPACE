@@ -73,17 +73,20 @@ pub(super) enum Fault {
 pub(super) enum Call {
     Build(BuildRequest),
     Register {
+        volume: Uuid,
         fence: u64,
         run: Vec<Uuid>,
         merged: Uuid,
         size: u64,
     },
     Upload {
+        volume: Uuid,
         merged: Uuid,
         size: u64,
         digest: String,
     },
     Clear {
+        volume: Uuid,
         fence: u64,
         merged: Uuid,
     },
@@ -167,6 +170,7 @@ impl Registry for World {
     async fn register(&self, request: RegistryRequest<'_>) -> RegistryOutcome {
         let merged = request.merged;
         let call = Call::Register {
+            volume: request.volume,
             fence: request.fence,
             run: request.run.to_vec(),
             merged,
@@ -194,6 +198,7 @@ impl Registry for World {
     async fn clear(&self, request: ClearRequest<'_>) -> RegistryOutcome {
         let merged = request.merged;
         let call = Call::Clear {
+            volume: request.volume,
             fence: request.fence,
             merged,
         };
@@ -216,6 +221,7 @@ impl Uploader for World {
         let merged = request.merged;
         assert!(request.path.exists(), "nothing to upload");
         let call = Call::Upload {
+            volume: request.volume,
             merged,
             size: request.size,
             digest: request.digest.clone(),
