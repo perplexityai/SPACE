@@ -2039,3 +2039,49 @@ async fn only_a_failed_create_closes_its_mounts() {
     tx.commit().unwrap();
     assert!(w.db.rows().await.mounts.iter().all(|row| row.unmounted));
 }
+
+#[tokio::test]
+async fn a_clean_stop_with_nothing_saved_pins_the_sandbox_to_its_node() {
+    let w = World::new().await;
+    w.db.add_run_row(w.sandbox, w.node).await;
+    let open = w.mounted().await;
+    w.end(open.attachment_id).await.unwrap();
+    let other = NodeId::new();
+    w.db.add_run_row(w.sandbox, other).await;
+    let mut tx = w.db.begin().await;
+    let moved = tx.attach_for_start(StartAttach {
+        node_id: other,
+        ..w.start("b")
+    });
+    let volume_id = w.volume;
+    assert_eq!(
+        refusal(moved.await),
+        Refusal::PinnedToAnotherNode { volume_id }
+    );
+}
+
+#[tokio::test]
+async fn a_written_volume_with_no_run_rows_goes_back_to_its_save() {
+    let w = World::new().await;
+    let open = w.mounted().await;
+    w.end(open.attachment_id).await.unwrap();
+    let next = started(&w, "b").await.unwrap();
+    assert_eq!(next.write_start, WriteStart::BackToSave);
+}
+
+#[tokio::test]
+async fn an_attach_never_sent_keeps_a_mount_that_worked() {
+    let w = World::new().await;
+    let open = w.mounted().await;
+    let attachment_id = open.attachment_id;
+    let mut tx = w.db.begin().await;
+    let proof = EndProof::AttachNeverSent { attachment_id };
+    let answer = tx.end_attachments(&[attachment_id], proof).await.unwrap();
+    assert!(answer.ended.is_empty());
+    let kept = [KeptAttachment {
+        attachment_id,
+        volume_id: w.volume,
+        why: KeptWhy::EverMounted,
+    }];
+    assert_eq!(answer.kept, kept);
+}
