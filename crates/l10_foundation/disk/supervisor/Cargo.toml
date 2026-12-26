@@ -16,6 +16,7 @@ nix = { workspace = true, features = ["dir", "fs"] }
 pplx-space-disk-record = { workspace = true }
 pplx-space-keyed-lock = { workspace = true }
 pplx-space-metrics-emit = { workspace = true }
+pplx-space-procfs = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

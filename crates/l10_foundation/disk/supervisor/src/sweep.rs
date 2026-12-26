@@ -11,6 +11,7 @@
 use std::ffi::CStr;
 use std::fs::File;
 use std::io;
+use std::os::fd::AsRawFd as _;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -20,6 +21,7 @@ use nix::fcntl::{AtFlags, OFlag, open, openat};
 use nix::sys::stat::{Mode, SFlag, fstatat};
 use nix::unistd::{UnlinkatFlags, unlinkat};
 use pplx_space_disk_record::{LOCK_FILE, PENDING_FILE, RECORD_FILE, RecordDir, RecordError};
+use pplx_space_procfs::fdinfo::parse_fdinfo_mount_id;
 use uuid::Uuid;
 
 use crate::Error;
@@ -127,6 +129,14 @@ async fn remove_tree(inner: &Inner, volume: Uuid) -> Result<(), Halt> {
     let top = path.clone();
     let top = blocking(move || open(&top, DIRECTORY, Mode::empty())).await?;
     let top = Arc::new(File::from(top.map_err(io::Error::from)?));
+    // A filesystem mounted at the directory is not the volume's tree.
+    let (root, at) = (inner.config.volumes_root.clone(), Arc::clone(&top));
+    if blocking(move || Ok::<_, io::Error>(mount_of(&File::open(root)?)? != mount_of(&at)?))
+        .await??
+    {
+        let why = "the volume's directory is a mount point";
+        return Err(Halt::Left(why.to_owned()));
+    }
     let (at, record_at) = (Arc::clone(&top), path.clone());
     if let Some(why) = blocking(move || keeps(&record_at, &at)).await?? {
         return Err(Halt::Left(why.to_owned()));
@@ -143,6 +153,13 @@ async fn remove_tree(inner: &Inner, volume: Uuid) -> Result<(), Halt> {
     sync(&top).await?;
     removal(inner, move || remove_file(&top, LOCK_FILE)).await?;
     removal(inner, move || std::fs::remove_dir(path)).await
+}
+
+/// The mount that the open directory is on.
+fn mount_of(directory: &File) -> io::Result<u64> {
+    let path = format!("/proc/self/fdinfo/{}", directory.as_raw_fd());
+    let found = parse_fdinfo_mount_id(&std::fs::read_to_string(path)?);
+    found.ok_or_else(|| io::Error::other("the mount of a directory cannot be read"))
 }
 
 /// Why the tree under `top` stays, when it may hold the only copy of a

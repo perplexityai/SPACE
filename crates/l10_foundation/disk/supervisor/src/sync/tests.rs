@@ -950,7 +950,7 @@ async fn a_sync_answers_at_its_limit_while_the_write_of_its_failure_hangs() {
     let serve = (record.device_id, record.owner_tag);
     supervisor.inner.note_flush_failed(spec.id, serve);
     let limit = Duration::from_millis(200);
-    let synced = timeout(10 * SECOND, supervisor.sync_device(spec.id, limit)).await;
+    let synced = timeout(2 * SECOND, supervisor.sync_device(spec.id, limit)).await;
     let synced = synced.expect("the sync passed its limit");
     assert_eq!(synced.unwrap(), Synced::NotInTime);
     release.send(()).unwrap();
@@ -994,7 +994,7 @@ fn a_sync_answers_at_its_limit_while_the_read_of_its_record_hangs() {
         });
         has_begun.recv_timeout(10 * SECOND).unwrap();
         let limit = Duration::from_millis(200);
-        let synced = timeout(10 * SECOND, supervisor.sync_device(spec.id, limit)).await;
+        let synced = timeout(2 * SECOND, supervisor.sync_device(spec.id, limit)).await;
         release.send(()).unwrap();
         blocker.await.unwrap();
         let synced = synced.expect("the sync passed its limit");

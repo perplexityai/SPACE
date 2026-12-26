@@ -158,9 +158,10 @@ limit means no limit.
   every file but the record.
 - With one entry of a tree a bind mount, of a file or of a directory with a
   file in it, a run of the start left the tree and its record and named
-  "Device or resource busy", and what the mount held stayed whole; nothing
-  looks for a mount, and the code still goes into one on the volume's
-  directory itself.
+  "Device or resource busy", and what the mount held stayed whole. A
+  volume's directory that is a mount point is left and listed. Nothing looks
+  for a mount deeper in a tree, or for one made after that look.
+- CI does not run the test of that mount point: it needs a mount namespace.
 - No test cuts the power or checks the syncs of a removal.
 - A change of a record has no time limit of its own. A write that hangs keeps
   its thread and the gate; a runtime that shuts down can wait for it.

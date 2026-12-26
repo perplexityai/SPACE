@@ -502,3 +502,32 @@ async fn a_tree_whose_record_is_gone_at_the_second_look_is_kept() {
     assert_eq!(done, report(&[], &[(spec.id, "the record is gone")], 0));
     assert_eq!(under(directory), before);
 }
+
+/// A mount needs a mount namespace of its own, which CI does not give:
+/// `unshare -rm cargo test -p pplx-space-disk-supervisor mounted -- --ignored`
+#[tokio::test]
+#[ignore = "needs a mount namespace: run under unshare -rm"]
+async fn a_tree_that_is_mounted_at_its_volume_directory_is_left() {
+    let rig = Rig::new();
+    let spec = stale(&rig, 1);
+    let directory = rig.config.directory_of(spec.id);
+    let elsewhere = tempfile::tempdir().unwrap();
+    for entry in std::fs::read_dir(&directory).unwrap() {
+        let entry = entry.unwrap();
+        std::fs::copy(entry.path(), elsewhere.path().join(entry.file_name())).unwrap();
+    }
+    let mount = |program: &str, args: &[&std::ffi::OsStr]| {
+        let done = std::process::Command::new(program).args(args).status();
+        assert!(done.unwrap().success(), "{program} failed");
+    };
+    let from = elsewhere.path().as_os_str();
+    mount("mount", &["--bind".as_ref(), from, directory.as_os_str()]);
+    let before = under(elsewhere.path().to_path_buf());
+    let (supervisor, _) = rig.opened().await;
+    let report_of_start = supervisor.start().await.unwrap();
+    let after = under(elsewhere.path().to_path_buf());
+    mount("umount", &[directory.as_os_str()]);
+    let why = "the volume's directory is a mount point";
+    assert_eq!(after, before);
+    assert_eq!(report_of_start, report(&[], &[(spec.id, why)], 0));
+}

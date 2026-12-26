@@ -6884,6 +6884,7 @@ dependencies = [
  "pplx-space-disk-record",
  "pplx-space-keyed-lock",
  "pplx-space-metrics-emit",
+ "pplx-space-procfs",
  "serde",
  "serde_json",
  "tempfile",
