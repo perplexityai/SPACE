@@ -250,7 +250,8 @@ own process as a library.
   count of `disk.supervisor.flush_failure.unrecorded`. It waits at most
   `close_limit` in all, which has no default. When a write does not end in
   that time the error says that writes can still happen, and no other process
-  may take over. A repeat looks again.
+  may take over. A repeat looks again. A sync that waits behind another one
+  starts no flush once the close has begun; its call is `Closed`.
 
 A flush, and the last close, of a block device whose program stopped can wait
 without limit. So each sync runs on a thread of its own, the device is closed

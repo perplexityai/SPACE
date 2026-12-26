@@ -1647,3 +1647,51 @@ async fn a_deleted_record_of_another_volume_takes_no_tree() {
     assert_eq!(done.kept[0].reason, KeptReason::OtherVolume);
     assert_eq!(done.removed, [other.id]);
 }
+
+#[tokio::test]
+#[ignore = "needs a mount namespace: run under unshare -rm"]
+async fn a_tree_with_something_mounted_below_its_directory_is_left() {
+    // A directory that holds only a symlink, and a file over a file that the
+    // record names.
+    for on_a_directory in [true, false] {
+        let rig = Rig::new();
+        let spec = stale(&rig, 1);
+        let directory = rig.config.directory_of(spec.id);
+        let elsewhere = tempfile::tempdir().unwrap();
+        let (from, at) = if on_a_directory {
+            std::os::unix::fs::symlink("nowhere", elsewhere.path().join("link")).unwrap();
+            let at = directory.join("below");
+            std::fs::create_dir(&at).unwrap();
+            (elsewhere.path().to_path_buf(), at)
+        } else {
+            let from = elsewhere.path().join("other");
+            std::fs::write(&from, b"other").unwrap();
+            let at = directory.join("write.data");
+            std::fs::write(&at, b"written").unwrap();
+            (from, at)
+        };
+        let mount = |program: &str, args: &[&std::ffi::OsStr]| {
+            let done = std::process::Command::new(program).args(args).status();
+            assert!(done.unwrap().success(), "{program} failed");
+        };
+        mount(
+            "mount",
+            &["--bind".as_ref(), from.as_os_str(), at.as_os_str()],
+        );
+        let before = under(elsewhere.path().to_path_buf());
+        let tree = under(directory.clone());
+        let (supervisor, _) = rig.opened().await;
+        let done = supervisor.start().await.unwrap();
+        let after = under(elsewhere.path().to_path_buf());
+        let left = under(directory.clone());
+        mount("umount", &[at.as_os_str()]);
+        assert_eq!(after, before);
+        assert_eq!(left, tree);
+        assert!(done.removed.is_empty(), "{done:?}");
+        let kept: Vec<_> = done.kept.iter().map(|k| (k.volume, &k.reason)).collect();
+        assert!(
+            matches!(kept[..], [(volume, KeptReason::NotLooked { .. })] if volume == spec.id),
+            "{done:?}"
+        );
+    }
+}
