@@ -246,6 +246,17 @@ fn a_list_with_nothing_to_merge_is_no_run() {
 }
 
 #[tokio::test]
+async fn a_planned_job_whose_run_gained_a_point_is_dropped() {
+    let mut v = Volume::new(six());
+    drop(v.decide().unwrap());
+    // A checkpoint taken while the job waited names a layer of the run.
+    v.list[3].holds_point = true;
+    assert!(matches!(v.decision(), Decision::Dropped));
+    assert!(v.files().is_empty());
+    assert!(v.world.seen().calls.is_empty());
+}
+
+#[tokio::test]
 async fn a_planned_job_whose_run_lost_its_proof_is_dropped() {
     let mut v = Volume::new(six());
     drop(v.decide().unwrap());

@@ -177,7 +177,7 @@ Not here: the three steps on layer files (plan, build and compare) and the code 
 - The newest layer and a layer that holds a point are never in a run, so no merge lowers the mappings in those.
 - A source read from the node's own file is not hashed. The job takes such a layer only when its digest is known, but nothing compares the file with it.
 - The job hands the size and the digest of the merged file to the upload and checks neither value itself. It checks only that the digest is 64 lower-case hex characters.
-- It does not look at points again after the pick: the control plane refuses a register when it must.
+- A planned job whose run gained a point is dropped before a build is handed out. After that it does not look at points again: the control plane refuses a register when it must, and the caller takes no offer whose run holds one.
 - It does not decide when to run or how long to wait between tries; `pplx-space-disk-mergejob` does.
 - The merged file of an offered job that is dropped stays on the node. Nothing in this crate removes it. The file that a really refused offer leaves is for the planned node sweep, which removes it only with a proven second copy, or when no list names it and it is never offered again.
 - A discarded job file that could not be read may leave a merged file and a prepared row behind. So does a `discard` by a build older than the job file, which reads it as of another version.

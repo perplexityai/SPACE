@@ -346,7 +346,7 @@ fn can_merge(list: &[ListLayer], run: &[Uuid]) -> bool {
         list.iter()
             .skip(first)
             .take(run.len())
-            .all(|layer| !Layer::from(layer).unproven)
+            .all(|layer| !layer.holds_point && !Layer::from(layer).unproven)
     })
 }
 
@@ -575,7 +575,7 @@ impl VolumeMerge {
                 return Err(Error::MergedNotOffered { merged: job.merged });
             }
             // A planned job has no merged file yet, so its sources must still
-            // be proven.
+            // be proven and no checkpoint may have come to name one.
             let gone = if job.state == State::Planned {
                 check_sources(list)?;
                 !can_merge(list, &job.run)
