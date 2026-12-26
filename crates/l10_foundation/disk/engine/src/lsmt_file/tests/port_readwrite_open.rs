@@ -8,7 +8,8 @@ use crate::lsmt_file::error::{FileError, FileErrorKind, Result, bail};
 use crate::lsmt_file::helper::rw_header;
 use crate::lsmt_file::io::virtual_file::VirtualFile;
 use crate::lsmt_file::{
-    LSMTFile, LSMTFileType, LayerInfo, MAX_STACK_LAYERS, RwLayout, create_file_rw, open_file_rw,
+    LSMTFile, LSMTFileType, LayerInfo, MAX_STACK_LAYERS, RwLayout, create_file_rw,
+    create_mappings_from_sparse, open_file_rw, validate_rw_header_pair_paths,
 };
 use crate::lsmt_index::format::{DiskSegmentMapping, HeaderTrailer, NO_PHYSICAL_OFFSET};
 use crate::lsmt_index::index::{IndexError, LogIndex, ReadOnlyIndex, Segment, SegmentMapping};
@@ -417,6 +418,28 @@ async fn create_refuses_a_sparse_size_past_u64_max_before_it_writes() {
     assert!(data.writes.lock().unwrap().is_empty());
     assert!(index.writes.lock().unwrap().is_empty());
     assert_eq!(*data.truncated_to.lock().unwrap(), None);
+}
+
+/// The data file of a sparse upper is the header block and the virtual size, and both
+/// `validate_rw_header_pair_paths` and `create_mappings_from_sparse` take whole sectors
+/// only. A file that `create` makes passes both, and `create` makes none that would not.
+#[tokio::test]
+async fn a_sparse_upper_that_create_makes_passes_the_checks_of_whole_sectors() {
+    let upper = Upper::new();
+    let file = LSMTFile::create(upper.data.clone(), Some(upper.index.clone()), 1536, true)
+        .await
+        .unwrap();
+    file.write_at(0, &[0xAB; 512]).await.unwrap();
+    let (data_path, index_path) = (upper.data_path(), upper.index_path());
+    validate_rw_header_pair_paths(&data_path, Some(&index_path), 1536, RwLayout::Sparse).unwrap();
+    let data: Arc<dyn VirtualFile> = upper.data.clone();
+    let mappings = create_mappings_from_sparse(&data, BLOCK).await.unwrap();
+    assert_eq!(mappings, [SegmentMapping::new(0, 3, 8, false, 0)]);
+
+    let odd = Upper::new();
+    let err = refused(LSMTFile::create(odd.data.clone(), None, 100, true).await);
+    assert_message(&err, "the virtual size 100 is not a multiple of 512 bytes");
+    assert_eq!(fs::metadata(odd.data_path()).unwrap().len(), 0);
 }
 
 // ---------------------------------------------------------------------------
