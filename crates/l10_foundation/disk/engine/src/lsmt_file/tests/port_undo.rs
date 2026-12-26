@@ -1767,12 +1767,18 @@ async fn cut_then_seal_and_undo(
     let before = first_bytes(&upper.data, end).await;
     let (data_len, index_len) = file.sync_for_undo(LIMIT).await.unwrap();
     assert_eq!(data_len, end, "the cut");
-    assert!(first_bytes(&upper.data, end).await == before, "after the cut");
+    assert!(
+        first_bytes(&upper.data, end).await == before,
+        "after the cut"
+    );
     reads(&file, &image, "after the cut").await;
     file.close_seal().await.unwrap();
     drop(file);
     assert!(undo(upper, data_len, index_len).await.unwrap());
-    assert!(first_bytes(&upper.data, end).await == before, "after the undo");
+    assert!(
+        first_bytes(&upper.data, end).await == before,
+        "after the undo"
+    );
     let file = open_gated(upper, data).await;
     reads(&file, &image, "after the undo").await;
 }
@@ -1812,7 +1818,7 @@ async fn the_cut_keeps_what_was_written_in_place_and_appended_inside_the_long_ta
     let (upper, data, mut image) = (w.upper, w.data, w.image);
     drop(w.file);
     data.truncate(GROWN).await.unwrap();
-    let mut file = open_gated(&upper, &data).await;
+    let file = open_gated(&upper, &data).await;
     file.set_prealloc_chunk_size(65536);
     put(&file, &mut image, 0, 3).await;
     put(&file, &mut image, 16384, 4).await;
