@@ -258,9 +258,9 @@ fn record_space_api_route_token_authorization(
 
 #[cfg(test)]
 tokio::task_local! {
-    /// Answers yes for the two per-sandbox host sockets a resident resume
-    /// dials: the net-gateway's policy confirmation and the spaced-host's
-    /// guest readiness wait.
+    /// Stands in for the per-sandbox host sockets a resident resume dials:
+    /// answers yes for the net-gateway's policy confirmation and the
+    /// spaced-host's guest readiness wait, and sends no clock sync.
     pub(in crate::service) static RESUME_HOST_ANSWERS: ();
 }
 

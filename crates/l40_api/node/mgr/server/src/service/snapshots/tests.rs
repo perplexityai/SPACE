@@ -781,6 +781,101 @@ async fn load_snapshot_refuses_invalid_requests_before_staging_the_jail() {
     assert!(mismatches.is_empty(), "{mismatches:#?}");
 }
 
+/// A snapshot carries the drive limiters of the VM it was taken from. A load
+/// with the sandbox's own rate limit replaces the one of every empty disk slot
+/// too, so a disk that takes a slot later does not run under another VM's
+/// limits.
+#[tokio::test]
+async fn a_load_gives_every_drive_the_sandboxs_rate_limit() {
+    use crate::proto::{DriveRateLimit, TokenBucket};
+    use pplx_space_execution_spec::{EmptyDiskSlot, EmptyDiskSlots};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let fixture = SnapshotFixture::new().await;
+    let jail = tempfile::tempdir().unwrap();
+    for slot in EmptyDiskSlots::new(2)
+        .unwrap()
+        .slots()
+        .map(EmptyDiskSlot::file_name)
+    {
+        std::fs::write(jail.path().join(slot), b"").unwrap();
+    }
+    let listener = tokio::net::UnixListener::bind(jail.path().join("firecracker.sock")).unwrap();
+    let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let server = tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let request = loop {
+                let mut bytes = [0_u8; 4096];
+                let count = stream.read(&mut bytes).await.unwrap();
+                assert!(count > 0);
+                request.extend_from_slice(&bytes[..count]);
+                let text = String::from_utf8_lossy(&request);
+                let Some((header, body)) = text.split_once("\r\n\r\n") else {
+                    continue;
+                };
+                let length = header
+                    .to_ascii_lowercase()
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length:")?.trim().parse().ok())
+                    .unwrap_or(0);
+                if body.len() >= length {
+                    break text.into_owned();
+                }
+            };
+            sent.send(request).unwrap();
+            stream
+                .write_all(
+                    b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+        }
+    });
+    let limiter = super::drive_rate_limiter(&DriveRateLimit {
+        bandwidth: Some(TokenBucket {
+            size: 1024,
+            refill_time_ms: 1000,
+        }),
+        operations: Some(TokenBucket {
+            size: 100,
+            refill_time_ms: 1000,
+        }),
+    })
+    .unwrap();
+
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        fixture.service.finish_load_snapshot(
+            &fixture.lease,
+            &fixture.lease.sandbox_id,
+            Some(&limiter),
+            jail.path().to_str().unwrap(),
+            "/vmstate",
+            "/memory",
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    server.abort();
+
+    let limited: Vec<_> = std::iter::from_fn(|| received.try_recv().ok())
+        .filter_map(|request| {
+            let drive = request.strip_prefix("PATCH /drives/")?.split(' ').next()?;
+            let body: serde_json::Value =
+                serde_json::from_str(request.split_once("\r\n\r\n")?.1).ok()?;
+            Some((drive.to_owned(), body["rate_limiter"].clone()))
+        })
+        .collect();
+    let own = crate::fc_api::rate_limiter_json(&limiter);
+    assert_eq!(
+        limited,
+        ["rootfs", "slot_0", "slot_1"].map(|drive| (drive.to_owned(), own.clone()))
+    );
+}
+
 /// A rollback prunes every snapshot that sorts after its target. Restoring an
 /// internal copy must leave the sandbox's other snapshots, and the copy
 /// itself, where they are.

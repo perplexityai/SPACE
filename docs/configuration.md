@@ -605,13 +605,18 @@ of the VM's Firecracker jail
 the rate limiter of the root disk. The node creates the files when it launches
 the VM and refuses the launch when it cannot.
 
-`empty_disk_slots` is raised above 0 only when every sandbox manager and node
-manager of the cluster runs a release that has this setting, and it is set back
-to 0 and the VMs with slots are ended before any of them returns to an older
-release. An older release does not know the count. For example, a node on the
-older release takes a checkpoint of a VM with 2 slots and does not record them;
-the restore of that checkpoint boots with no slot drive while the saved VM state
-names 2.
+Raise `empty_disk_slots` above 0 only when the whole cluster runs a release
+that has this setting: the control plane (API, internal API and cluster
+controller), every node manager and every sandbox manager. Upgrade them in that
+order, then set it. An older release does not know the count. For example, an
+internal API on the older release registers a snapshot without it, and a node
+manager on the older release creates no slot files.
+
+A downgrade to a release without this setting is not supported once a sandbox or
+a snapshot with slots exists, stopped sandboxes included. Setting the count back
+to 0 gives no slot to a sandbox that has none; it takes none from a sandbox or a
+snapshot that has them, and ending the VMs does not either. No procedure for
+such a downgrade has been tested.
 
 Two files carry the count. The sandbox's `metadata.json` is written with schema
 version 5 when the count is above 0; a sandbox with a guest image keeps schema
@@ -631,6 +636,10 @@ refused if the node's setting gives the sandbox a count above 0, and go on with
 refused whatever the setting is, and counted as
 `sandbox.checkpoint.refused_jail_unread`; a suspend, a donor clone and a base
 snapshot then follow the setting, as with no jail.
+
+A `metadata.json` that is there and does not parse is not the same as a missing
+one. A donor clone and a base snapshot read it again after their capture for the
+rest of what they record, and fail then, also where the count was taken as 0.
 
 Where one is refused, a suspend of a running sandbox has by then finished
 or cancelled a guest update that was waiting; a paused sandbox with one waiting
@@ -655,7 +664,9 @@ have an operator repair the record.
 A pool donor is deleted.
 
 When the count is known and `runtime.json` cannot be written, the checkpoint
-fails and its directory is removed. With no slots, a checkpoint goes as before.
+fails and node-manager is asked to delete its directory. The delete can fail;
+the incomplete directory then stays, and the error names the checkpoint to
+delete. With no slots, a checkpoint goes as before.
 
 A suspend, a donor clone and a base snapshot read the record again for the
 count they record, so the same holds for one lost between the two reads: a
