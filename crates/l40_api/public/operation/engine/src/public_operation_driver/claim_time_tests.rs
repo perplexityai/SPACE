@@ -1856,7 +1856,8 @@ async fn a_renewal_error_after_the_claim_ended_leaves_a_ready_result_unrecorded(
 }
 
 /// A process that stood still past the end of its claim does not ask its work
-/// before a renewal succeeds in time, whether or not one was already sent.
+/// before a renewal succeeds in time, whether it stood still with no renewal
+/// out or with one unanswered. No renewal is answered until that is checked.
 #[rstest::rstest]
 #[case::between_renewals(false)]
 #[case::with_a_renewal_out(true)]
@@ -1867,15 +1868,13 @@ async fn work_is_not_polled_after_a_stall_past_the_claim(
     let db = pg_test_db_with_max_connections(8).await?;
     let second = PublicOperationStore::new(db.pool.clone());
     let mut claim = claimed(&second, OperationKind::WakeSandbox, "sbx_stood_still", SIX).await?;
-    claim.1.claim_sent -= Duration::from_secs(3);
+    // A claim this old has its first renewal due at the first poll.
+    if renewal_out {
+        claim.1.claim_sent -= Duration::from_secs(3);
+    }
     let claim_ends = claim.1.claim_sent + SIX;
-    let (first, held) = if renewal_out {
-        let held = unanswered_renewals(&db.pool).await?;
-        let pool = held_replica(&db, 4).await?;
-        (PublicOperationStore::new(pool), Some(held))
-    } else {
-        (second.clone(), None)
-    };
+    let held = unanswered_renewals(&db.pool).await?;
+    let first = PublicOperationStore::new(held_replica(&db, 4).await?);
     let (hand, execution) = work();
     let mut driven = Driven::new(first, claim, SIX, execution);
     driven.poll_once().await;
