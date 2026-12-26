@@ -671,3 +671,47 @@ fn combo_lookup_counts_only_the_mappings_it_adds() {
         assert_eq!(out, [sm_tag(18, 4, 18, top)]);
     }
 }
+
+#[test]
+fn a_stack_built_one_layer_at_a_time_keeps_the_smallest_size() {
+    let layer = |mappings, size| {
+        crate::lsmt_index::index::ReadOnlyIndex::new(mappings)
+            .unwrap()
+            .with_size(size)
+    };
+    let base = layer(vec![sm(0, 4, 0), sm(20, 4, 100)], 64);
+    let small = layer(vec![sm(6, 1, 200)], 8);
+    let large = layer(vec![sm(2, 1, 300)], 32);
+    let larger = layer(vec![sm(30, 1, 400)], 48);
+
+    let stacked = large.stack_onto(&small.stack_onto(&base).unwrap()).unwrap();
+    let stacked = larger.stack_onto(&stacked).unwrap();
+    let merged =
+        crate::lsmt_index::index::ReadOnlyIndex::merge(&[&larger, &large, &small, &base]).unwrap();
+    assert_eq!(stacked.mappings(), merged.mappings());
+    assert_eq!((stacked.size, merged.size), (Some(8), Some(8)));
+
+    // The stack as an upper: nothing under it shows past the smallest size.
+    let under = crate::lsmt_index::index::ReadOnlyIndex::new(vec![sm(0, 64, 1000)]).unwrap();
+    let over = stacked.stack_onto(&under).unwrap();
+    let ends: Vec<u64> = over
+        .mappings()
+        .iter()
+        .filter(|m| m.moffset >= 1000 || m.moffset == 100)
+        .map(|m| m.end())
+        .collect();
+    assert_eq!(ends.iter().max(), Some(&8), "{:?}", over.mappings());
+}
+
+#[test]
+fn a_later_larger_size_does_not_raise_the_size_of_an_index() {
+    use crate::lsmt_index::index::ReadOnlyIndex;
+    let upper = ReadOnlyIndex::new(vec![sm(0, 2, 0)])
+        .unwrap()
+        .with_size(10)
+        .with_size(20);
+    let base = ReadOnlyIndex::new(vec![sm(10, 10, 100)]).unwrap();
+    let stacked = upper.stack_onto(&base).unwrap();
+    assert_eq!(stacked.mappings(), [sm(0, 2, 0)]);
+    assert_eq!(stacked.size, Some(10));
+}
