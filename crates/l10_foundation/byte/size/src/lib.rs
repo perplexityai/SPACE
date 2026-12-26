@@ -53,7 +53,7 @@ pub enum SizeParseError {
     /// Size values for role wrappers must be non-zero.
     #[error("size must be greater than zero")]
     Zero,
-    /// Multiplying a unit constructor overflowed `u64`.
+    /// The size does not fit in `u64`, from a unit constructor or from text.
     #[error("size is too large")]
     Overflow,
     /// Text parsing failed in the underlying `bytesize` parser.
@@ -241,11 +241,7 @@ impl FromStr for MemorySize {
     type Err = SizeParseError;
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
-        value
-            .parse::<ByteSize>()
-            .map_err(SizeParseError::Invalid)
-            .and_then(role_size)
-            .map(Self)
+        role_size_text(value).map(Self)
     }
 }
 
@@ -427,11 +423,7 @@ impl FromStr for DiskSize {
     type Err = SizeParseError;
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
-        value
-            .parse::<ByteSize>()
-            .map_err(SizeParseError::Invalid)
-            .and_then(role_size)
-            .map(Self)
+        role_size_text(value).map(Self)
     }
 }
 
@@ -445,6 +437,19 @@ fn role_size_unit(value: u64, multiplier: u64) -> Result<ByteSize, SizeParseErro
         .map(ByteSize::b)
         .ok_or(SizeParseError::Overflow)
         .and_then(role_size)
+}
+
+/// Parses text with `bytesize`, rejecting values that overflowed `u64`.
+///
+/// `bytesize` saturates instead of failing, so `"16 EiB"` would otherwise
+/// parse as `u64::MAX` bytes. Only a bare integer can name `u64::MAX` exactly;
+/// any other text that reaches it overflowed, matching the unit constructors.
+fn role_size_text(value: &str) -> Result<ByteSize, SizeParseError> {
+    let size = value.parse::<ByteSize>().map_err(SizeParseError::Invalid)?;
+    if size.as_u64() == u64::MAX && value.parse::<u64>().is_err() {
+        return Err(SizeParseError::Overflow);
+    }
+    role_size(size)
 }
 
 fn role_size(value: ByteSize) -> Result<ByteSize, SizeParseError> {
