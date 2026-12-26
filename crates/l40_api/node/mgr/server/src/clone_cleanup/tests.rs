@@ -529,6 +529,30 @@ fn a_subvolume_with_a_mount_listed_below_is_not_deleted() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn a_mount_listed_while_a_subvolume_is_emptied_stops_the_second_delete() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    std::fs::create_dir(root.join("top")).unwrap();
+    let table = table_with(&root.join("top/late")).into_bytes();
+    let mut calls = 0;
+    listed_mounts::TABLE.set(Some(Ok(Vec::new())));
+    SUBVOLUMES.set(Some(Box::new(move |_| {
+        calls += 1;
+        assert_eq!(calls, 1, "offered to the delete again");
+        listed_mounts::TABLE.set(Some(Ok(table.clone())));
+        Err(io::Error::from_raw_os_error(libc::ENOTEMPTY))
+    })));
+    let result = remove_at(&File::open(&root).unwrap(), "top".as_ref());
+    listed_mounts::TABLE.set(None);
+    SUBVOLUMES.set(None);
+    assert!(
+        matches!(&result, Err(CloneDisposalError::Mounted { path }) if path.ends_with("top/late")),
+        "{result:?}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn a_mount_table_that_cannot_be_read_does_not_stop_a_delete() {
     let temp = tempfile::tempdir().unwrap();
     listed_mounts::TABLE.set(Some(Err(())));
