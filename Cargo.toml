@@ -314,6 +314,7 @@ members = [
     "crates/l50_app/volmgr/svc",
     "crates/l40_api/volmgr/client",
     "crates/l40_api/volmgr/server",
+    "crates/l40_api/volume/settings",
     "crates/tools/archcheck",
     "crates/tools/metrics/workload",
     "crates/l10_foundation/ublk/uapi",
@@ -595,6 +596,7 @@ pplx-space-credential-provider-proto = { path = "crates/l20_domain/credential/pr
 pplx-space-credential-references = { path = "crates/l40_api/credential/references" }
 pplx-space-volmgr = { path = "crates/l40_api/volmgr/server" }
 pplx-space-volmgr-client = { path = "crates/l40_api/volmgr/client" }
+pplx-space-volume-settings = { path = "crates/l40_api/volume/settings" }
 pplx-space-volmgr-store = { path = "crates/l30_storage/volmgr/store" }
 pplx-space-volume-store = { path = "crates/l30_storage/volume/store" }
 pplx-space-net-gateway = { path = "crates/l40_api/net/gateway/server" }
