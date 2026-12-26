@@ -166,6 +166,111 @@ fn snapshot_key_parser_round_trips_the_canonical_layout() {
 }
 
 #[test]
+fn a_snapshot_attempt_and_what_is_below_it_are_inside_the_snapshot_tree() {
+    let sandbox = "019e3e2d-7038-7c40-b8fa-b226d6a702c3";
+    let snapshot = "019e3e2e-1111-7222-8333-444455556666";
+    for start in ["", "clusters/c", "/clusters/c/"] {
+        let attempt = snapshot_attempt_key_prefix(start, sandbox, snapshot);
+        assert!(is_inside_snapshot_tree(&attempt), "{attempt}");
+        // A copy for a fork lives below the attempt it was copied from.
+        let fork = format!("{attempt}/fork/{sandbox}/019e3e2f-aaaa-7bbb-8ccc-ddddeeeeffff");
+        assert!(is_inside_snapshot_tree(&fork), "{fork}");
+        let file = snapshot_object_key(start, sandbox, snapshot, SnapshotArtifact::Memory);
+        assert!(is_inside_snapshot_tree(&file), "{file}");
+    }
+    for inside in [
+        // The literal form, so that a change of the segment name or of the
+        // shard fails here. 0x27 is the shard of this sandbox.
+        "clusters/c/suspend_snapshots/27/019e3e2d-7038-7c40-b8fa-b226d6a702c3/snap",
+        "suspend_snapshots/27/019e3e2d-7038-7c40-b8fa-b226d6a702c3/snap/",
+        "suspend_snapshots//27//019e3e2d-7038-7c40-b8fa-b226d6a702c3//snap",
+        // An attempt that was written before the shard, and a fork copy
+        // below it.
+        "clusters/c/suspend_snapshots/019e3e2d-7038-7c40-b8fa-b226d6a702c3/snap",
+        "suspend_snapshots/019e3e2d-7038-7c40-b8fa-b226d6a702c3/snap/fork/other/snap-2",
+        // A first segment that is not two hex digits is a sandbox.
+        "suspend_snapshots/2g/snap",
+        "suspend_snapshots/abc/snap",
+        "suspend_snapshots/a/snap",
+        // Only the last segment of the tree counts.
+        "suspend_snapshots/27/suspend_snapshots/27/019e3e2d-7038-7c40-b8fa-b226d6a702c3/snap",
+    ] {
+        assert!(is_inside_snapshot_tree(inside), "{inside:?}");
+    }
+}
+
+#[test]
+fn a_prefix_that_does_not_name_one_snapshot_attempt_is_outside() {
+    for outside in [
+        "",
+        "/",
+        "clusters/c",
+        // The tree itself and one shard of it.
+        "suspend_snapshots",
+        "clusters/c/suspend_snapshots",
+        "clusters/c/suspend_snapshots/",
+        "clusters/c/suspend_snapshots/27",
+        "clusters/c/suspend_snapshots/27/",
+        "clusters/c/suspend_snapshots//27",
+        // The directory of one sandbox: it holds every attempt of the
+        // sandbox. With its shard, and in the layout before the shard.
+        "clusters/c/suspend_snapshots/27/019e3e2d-7038-7c40-b8fa-b226d6a702c3",
+        "clusters/c/suspend_snapshots/27/019e3e2d-7038-7c40-b8fa-b226d6a702c3/",
+        "clusters/c/suspend_snapshots/019e3e2d-7038-7c40-b8fa-b226d6a702c3",
+        // Two hex digits are always a shard. One that is not the shard of
+        // the sandbox is refused, and is not read as a sandbox of the
+        // layout before the shard.
+        "clusters/c/suspend_snapshots/28/019e3e2d-7038-7c40-b8fa-b226d6a702c3/snap",
+        "clusters/c/suspend_snapshots/28/019e3e2d-7038-7c40-b8fa-b226d6a702c3",
+        "clusters/c/suspend_snapshots/aa/019e3e2d-7038-7c40-b8fa-b226d6a702c3/snap",
+        "clusters/c/suspend_snapshots/AA/019e3e2d-7038-7c40-b8fa-b226d6a702c3",
+        // The shard of the attempt (0x09) in place of the sandbox's.
+        "suspend_snapshots/09/019e3e2d-7038-7c40-b8fa-b226d6a702c3/019e3e2e-1111-7222-8333-444455556666",
+        // The last segment of the tree counts, not the first.
+        "suspend_snapshots/27/019e3e2d-7038-7c40-b8fa-b226d6a702c3/suspend_snapshots",
+        "suspend_snapshots/27/019e3e2d-7038-7c40-b8fa-b226d6a702c3/suspend_snapshots/27",
+        "suspend_snapshots/27/019e3e2d-7038-7c40-b8fa-b226d6a702c3/snap/suspend_snapshots/other",
+        // A sibling tree, with each of its parents.
+        "clusters/c/volumes",
+        "clusters/c/volumes/6f1c2b9e-3d4a-4c5b-8e7f-90a1b2c3d4e5",
+        "clusters/c/volumes/6f1c2b9e-3d4a-4c5b-8e7f-90a1b2c3d4e5/31",
+        "clusters/c/volumes/6f1c2b9e-3d4a-4c5b-8e7f-90a1b2c3d4e5/31/01234567-89ab-7def-8123-456789abcdef/layers",
+        "clusters/c/templates/seed/sha256:abab",
+        // The name of the tree inside a longer segment, or in other letters.
+        "clusters/c/suspend_snapshots_old/27/019e3e2d-7038-7c40-b8fa-b226d6a702c3/snap",
+        "clusters/c/my_suspend_snapshots/27/019e3e2d-7038-7c40-b8fa-b226d6a702c3/snap",
+        "clusters/c/Suspend_Snapshots/27/019e3e2d-7038-7c40-b8fa-b226d6a702c3/snap",
+        "clusters/c/suspend_snapshot/27/019e3e2d-7038-7c40-b8fa-b226d6a702c3/snap",
+    ] {
+        assert!(!is_inside_snapshot_tree(outside), "{outside:?}");
+    }
+}
+
+#[test]
+fn the_shard_of_a_snapshot_attempt_is_the_lower_case_shard_of_its_sandbox() {
+    // The second shard has a letter, so that its case can differ.
+    for (sandbox, own) in [
+        ("019e3e2d-7038-7c40-b8fa-b226d6a702c3", 0x27),
+        ("sandbox-1", 0x2e),
+    ] {
+        assert_eq!(snapshot_shard(sandbox), own, "{sandbox}");
+        for shard in 0..=u8::MAX {
+            let lower = format!("suspend_snapshots/{shard:02x}/{sandbox}/snap");
+            assert_eq!(is_inside_snapshot_tree(&lower), shard == own, "{lower}");
+            let upper = format!("suspend_snapshots/{shard:02X}/{sandbox}/snap");
+            assert_eq!(
+                is_inside_snapshot_tree(&upper),
+                shard == own && upper == lower,
+                "{upper}"
+            );
+            // Without an attempt no shard is enough.
+            let no_attempt = format!("suspend_snapshots/{shard:02x}/{sandbox}");
+            assert!(!is_inside_snapshot_tree(&no_attempt), "{no_attempt}");
+        }
+    }
+}
+
+#[test]
 fn snapshot_keys_for_distinct_attempts_never_collide() {
     // Two attempts on the same sandbox land under distinct nested
     // directories, so the second never overwrites the first at the byte
