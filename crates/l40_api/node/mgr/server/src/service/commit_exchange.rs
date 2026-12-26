@@ -307,7 +307,7 @@ impl BootedFiles {
                 .ok_or_else(booted_refusal);
         }
         let mut remaining = MAX_SNAPSHOT_WALK_ENTRIES;
-        walk_dir_resolved(snapshot, *self, 0, &mut remaining, false, false)
+        walk_dir_resolved(snapshot, *self, 0, &mut remaining, false, false, None)
     }
 }
 
@@ -710,7 +710,7 @@ pub(super) fn refuse_if_booted_artifact(
 /// is refused rather than deleted.
 pub(super) fn remove_checked(checked: &CheckedSnapshot, path: &Path) -> Result<bool, Status> {
     use crate::clone_cleanup::{
-        CloneDisposalError, destroy_pinned_subvolume, require_no_mount_in_tree,
+        CloneDisposalError, Mounts, destroy_pinned_subvolume, require_no_mount_in_tree,
     };
     use nix::unistd::UnlinkatFlags;
     let changed = || Status::aborted("the snapshot changed after its booted check; retry");
@@ -728,6 +728,7 @@ pub(super) fn remove_checked(checked: &CheckedSnapshot, path: &Path) -> Result<b
         return Err(changed());
     }
     require_no_mount_in_tree(&snapshot).map_err(artifact_fs::error)?;
+    let mounts = Mounts::default();
     let Some(booted) = resolved else {
         if !names.is_empty() {
             return Err(Status::failed_precondition(
@@ -746,18 +747,22 @@ pub(super) fn remove_checked(checked: &CheckedSnapshot, path: &Path) -> Result<b
         };
     };
     if names.is_empty() {
-        return remove_dir_resolved(&parent, name, &snapshot, identity, booted, changed);
+        return remove_dir_resolved(&parent, name, &snapshot, identity, booted, &mounts, changed);
     }
     let Some((dir, leaf, stat)) = walk_to_leaf(&snapshot, &names, Some(booted))? else {
         return Ok(false);
     };
+    // The way to the entry may have gone into a mount.
+    mounts
+        .require(&dir, mounts.number(&snapshot), leaf)
+        .map_err(artifact_fs::error)?;
     if stat.st_mode & libc::S_IFMT == libc::S_IFDIR {
         let Some(child) = open_child(&dir, leaf)? else {
             return Ok(false);
         };
         let meta = child.metadata().map_err(artifact_fs::error)?;
         let id = (meta.dev(), meta.ino());
-        return remove_dir_resolved(&dir, leaf, &child, id, booted, changed);
+        return remove_dir_resolved(&dir, leaf, &child, id, booted, &mounts, changed);
     }
     if booted.matches_file((stat.st_dev, stat.st_ino)) {
         return Err(booted_refusal());
@@ -771,15 +776,19 @@ fn remove_dir_resolved(
     dir: &File,
     identity: (u64, u64),
     booted: BootedFiles,
+    mounts: &crate::clone_cleanup::Mounts,
     changed: impl Fn() -> Status,
 ) -> Result<bool, Status> {
+    mounts
+        .require(dir, mounts.number(parent), name)
+        .map_err(artifact_fs::error)?;
     if is_btrfs_subvolume(dir)? {
         let mut remaining = MAX_SNAPSHOT_WALK_ENTRIES;
-        return destroy_subvolume_resolved(dir, booted, 0, &mut remaining);
+        return destroy_subvolume_resolved(dir, booted, 0, &mut remaining, mounts);
     }
     for unlink in [false, true] {
         let mut remaining = MAX_SNAPSHOT_WALK_ENTRIES;
-        walk_dir_resolved(dir, booted, 0, &mut remaining, false, unlink)?;
+        walk_dir_resolved(dir, booted, 0, &mut remaining, false, unlink, Some(mounts))?;
     }
     match open_child(parent, name)? {
         Some(reopened) if same_identity(&reopened, identity)? => {}
@@ -799,6 +808,7 @@ fn destroy_subvolume_resolved(
     booted: BootedFiles,
     depth: usize,
     remaining: &mut usize,
+    mounts: &crate::clone_cleanup::Mounts,
 ) -> Result<bool, Status> {
     use crate::clone_cleanup::{CloneDisposalError, destroy_pinned_subvolume};
     if depth > MAX_SNAPSHOT_WALK_DEPTH {
@@ -814,8 +824,16 @@ fn destroy_subvolume_resolved(
                 return Err(Status::failed_precondition(RO_NESTED_ERR));
             }
             let mut check = *remaining;
-            walk_dir_resolved(snapshot, booted, depth, &mut check, true, false)?;
-            walk_dir_resolved(snapshot, booted, depth, remaining, true, true)?;
+            walk_dir_resolved(
+                snapshot,
+                booted,
+                depth,
+                &mut check,
+                true,
+                false,
+                Some(mounts),
+            )?;
+            walk_dir_resolved(snapshot, booted, depth, remaining, true, true, Some(mounts))?;
             destroy_pinned_subvolume(snapshot).map_err(artifact_fs::error)
         }
         Err(error) => Err(artifact_fs::error(error)),
@@ -854,12 +872,15 @@ fn walk_dir_resolved(
     rem: &mut usize,
     subvols_only: bool,
     unlink: bool,
+    // The mount checks of a removal. A walk that only looks has none.
+    mounts: Option<&crate::clone_cleanup::Mounts>,
 ) -> Result<(), Status> {
     use nix::unistd::UnlinkatFlags;
     if depth > MAX_SNAPSHOT_WALK_DEPTH {
         return Err(Status::failed_precondition(DEPTH_ERR));
     }
     let changed = || Status::aborted("the snapshot changed during its booted check; retry");
+    let mount = mounts.and_then(|mounts| mounts.number(dir));
     for entry in read_bounded_entries(dir, rem)? {
         let Some(stat) = stat_entry(dir, &entry)? else {
             return if unlink { continue } else { Err(changed()) };
@@ -868,6 +889,11 @@ fn walk_dir_resolved(
             let Some(child) = open_child(dir, &entry)? else {
                 return if unlink { continue } else { Err(changed()) };
             };
+            if let Some(mounts) = mounts {
+                mounts
+                    .require(&child, mount, &entry)
+                    .map_err(artifact_fs::error)?;
+            }
             if is_btrfs_subvolume(&child)? {
                 if depth + 1 > MAX_SNAPSHOT_WALK_DEPTH {
                     return Err(Status::failed_precondition(DEPTH_ERR));
@@ -876,15 +902,21 @@ fn walk_dir_resolved(
                     return Err(booted_refusal());
                 }
                 if unlink {
-                    destroy_subvolume_resolved(&child, booted, depth + 1, rem)?;
+                    destroy_subvolume_resolved(
+                        &child,
+                        booted,
+                        depth + 1,
+                        rem,
+                        mounts.unwrap_or(&Default::default()),
+                    )?;
                 } else if subvolume_has_children(&child)? {
                     if artifact_fs::btrfs::is_readonly(&child).map_err(artifact_fs::error)? {
                         return Err(Status::failed_precondition(RO_NESTED_ERR));
                     }
-                    walk_dir_resolved(&child, booted, depth + 1, rem, true, false)?;
+                    walk_dir_resolved(&child, booted, depth + 1, rem, true, false, mounts)?;
                 }
             } else {
-                walk_dir_resolved(&child, booted, depth + 1, rem, subvols_only, unlink)?;
+                walk_dir_resolved(&child, booted, depth + 1, rem, subvols_only, unlink, mounts)?;
                 if unlink && !subvols_only {
                     unlink_entry(dir, &entry, UnlinkatFlags::RemoveDir)?;
                 }

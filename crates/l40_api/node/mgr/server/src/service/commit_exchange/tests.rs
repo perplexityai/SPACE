@@ -1313,9 +1313,92 @@ fn a_snapshot_with_a_mount_below_is_not_removed() {
     TABLE.set(Some(Ok(format!(
         "2 1 0:1 / {} rw - tmpfs none rw\n",
         point.display()
-    ))));
+    )
+    .into_bytes())));
     let refused = remove_checked(&checked, &snapshot);
     TABLE.set(None);
     assert_eq!(code(refused), tonic::Code::FailedPrecondition);
     assert!(point.join("data").is_file());
+}
+
+/// Binds a directory on a directory of a snapshot and removes `entry` of the
+/// snapshot while the mount table cannot be read.
+#[cfg(target_os = "linux")]
+fn remove_beside_a_mount_without_a_table(entry: &str) {
+    use crate::clone_cleanup::listed_mounts::TABLE;
+    use crate::clone_cleanup::tests::mounts::bind;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let volume = root.join("volume");
+    std::fs::create_dir_all(volume.join("inner")).unwrap();
+    std::fs::write(volume.join("inner/data"), "data").unwrap();
+    let snapshot = root.join("snapshot");
+    std::fs::create_dir_all(snapshot.join("below")).unwrap();
+    bind(&volume, &snapshot.join("below"));
+    let checked = refuse_if_booted_from(Some((1, 2)), &snapshot)
+        .unwrap()
+        .unwrap();
+    TABLE.set(Some(Err(())));
+    let refused = remove_checked(&checked, &snapshot.join(entry));
+    TABLE.set(None);
+    assert!(volume.join("inner/data").is_file(), "{refused:?}");
+    assert_eq!(code(refused), tonic::Code::FailedPrecondition);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_snapshot_removal_does_not_enter_a_mount_without_a_table() {
+    crate::clone_cleanup::tests::mounts::run_in_private_mounts(
+        "service::commit_exchange::tests::a_snapshot_removal_does_not_enter_a_mount_without_a_table",
+        || remove_beside_a_mount_without_a_table(""),
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_removal_inside_a_mount_in_a_snapshot_is_refused_without_a_table() {
+    crate::clone_cleanup::tests::mounts::run_in_private_mounts(
+        "service::commit_exchange::tests::a_removal_inside_a_mount_in_a_snapshot_is_refused_without_a_table",
+        || remove_beside_a_mount_without_a_table("below/inner"),
+    );
+}
+
+#[cfg(target_os = "linux")]
+thread_local! {
+    /// The inode whose mount number cannot be read, and the one on another mount.
+    static UNREAD_AND_MOUNTED: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// Both ways round, so that one of them meets the unread directory first
+/// whatever order the directory is read in.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_unread_mount_number_does_not_stop_the_next_directory_being_compared() {
+    use crate::clone_cleanup::tests::stand_in_for_mount_numbers;
+    use std::os::unix::fs::MetadataExt;
+    for (unread, mounted) in [("a", "b"), ("b", "a")] {
+        let temp = tempfile::tempdir().unwrap();
+        let snapshot = temp.path().canonicalize().unwrap().join("snapshot");
+        for name in [unread, mounted] {
+            std::fs::create_dir_all(snapshot.join(name)).unwrap();
+            std::fs::write(snapshot.join(name).join("data"), "data").unwrap();
+        }
+        let inode = |name| std::fs::metadata(snapshot.join(name)).unwrap().ino();
+        UNREAD_AND_MOUNTED.set((inode(unread), inode(mounted)));
+        let checked = refuse_if_booted_from(Some((1, 2)), &snapshot)
+            .unwrap()
+            .unwrap();
+        stand_in_for_mount_numbers(Some(|file| {
+            let (unread, mounted) = UNREAD_AND_MOUNTED.get();
+            match file.metadata().unwrap().ino() {
+                inode if inode == unread => Some(Err(std::io::Error::other("no mount number"))),
+                inode if inode == mounted => Some(Ok(u64::MAX)),
+                _ => None,
+            }
+        }));
+        let refused = remove_checked(&checked, &snapshot);
+        stand_in_for_mount_numbers(None);
+        assert!(snapshot.join(mounted).join("data").is_file(), "{refused:?}");
+        assert_eq!(code(refused), tonic::Code::FailedPrecondition);
+    }
 }

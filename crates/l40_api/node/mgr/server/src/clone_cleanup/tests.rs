@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use super::*;
 
 #[cfg(target_os = "linux")]
-mod mounts;
+pub(crate) mod mounts;
 
 type Subvolumes = Box<dyn FnMut(&File) -> io::Result<bool>>;
 
@@ -511,7 +511,7 @@ fn a_subvolume_with_a_mount_listed_below_is_not_deleted() {
     let root = temp.path().canonicalize().unwrap();
     std::fs::create_dir_all(root.join("top/below")).unwrap();
     std::fs::write(root.join("top/below/data"), "data").unwrap();
-    listed_mounts::TABLE.set(Some(Ok(table_with(&root.join("top/below")))));
+    listed_mounts::TABLE.set(Some(Ok(table_with(&root.join("top/below")).into_bytes())));
     SUBVOLUMES.set(Some(Box::new(|_| panic!("offered to the delete"))));
     for result in [
         destroy_pinned_subvolume(&File::open(root.join("top")).unwrap()),
@@ -537,4 +537,35 @@ fn a_mount_table_that_cannot_be_read_does_not_stop_a_delete() {
     listed_mounts::TABLE.set(None);
     SUBVOLUMES.set(None);
     assert!(matches!(destroyed, Ok(true)), "{destroyed:?}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_mount_listed_below_a_name_that_is_not_utf8_is_found() {
+    let temp = tempfile::tempdir().unwrap();
+    let top = temp
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join(OsStr::from_bytes(b"top\xff"));
+    std::fs::create_dir_all(top.join("below")).unwrap();
+    let mut table = b"2 1 0:1 / ".to_vec();
+    table.extend_from_slice(top.join("below").as_os_str().as_bytes());
+    table.extend_from_slice(b" rw - tmpfs none rw\n");
+    listed_mounts::TABLE.set(Some(Ok(table)));
+    let refused = require_no_mount_in_tree(&File::open(&top).unwrap());
+    listed_mounts::TABLE.set(None);
+    assert!(
+        matches!(refused, Err(CloneDisposalError::Mounted { .. })),
+        "{refused:?}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+type MountNumberRead = fn(&File) -> Option<io::Result<u64>>;
+
+/// Stands `read` in for the mount numbers on this thread, or ends that.
+#[cfg(target_os = "linux")]
+pub(crate) fn stand_in_for_mount_numbers(read: Option<MountNumberRead>) {
+    MOUNT_NUMBERS.set(read.map(|read| Box::new(read) as _));
 }

@@ -10,7 +10,10 @@
 //! removed before the mount was met stays removed.
 //! A subvolume is deleted whole, after the check of its own number and a look
 //! in the mount table for mounts at or below it. A snapshot is looked up the
-//! same way before anything in it is removed.
+//! same way before anything in it is removed, and the number of each directory
+//! entered in it is checked too. The look sees only the mount namespace of the
+//! node manager, and not a mount whose source lies in the subvolume. A mount
+//! made between the look and the delete of a subvolume is not seen.
 //! A check that cannot be made, because a number cannot be read or a
 //! directory or name to compare cannot be opened, is logged once for the
 //! removal, which goes on as it would without that check. Only two numbers
@@ -79,7 +82,7 @@ fn mount_number(_file: &File) -> io::Result<u64> {
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) mod listed_mounts {
     thread_local! {
-        pub(crate) static TABLE: std::cell::RefCell<Option<Result<String, ()>>> = const {
+        pub(crate) static TABLE: std::cell::RefCell<Option<Result<Vec<u8>, ()>>> = const {
             std::cell::RefCell::new(None)
         };
     }
@@ -87,7 +90,7 @@ pub(crate) mod listed_mounts {
 
 /// The mount checks of one removal.
 #[derive(Default)]
-struct Mounts {
+pub(crate) struct Mounts {
     /// Whether a check that could not be made was logged.
     unchecked: Cell<bool>,
 }
@@ -100,7 +103,7 @@ impl Mounts {
     }
 
     /// The mount number of `file`, if it can be read.
-    fn number(&self, file: &File) -> Option<u64> {
+    pub(crate) fn number(&self, file: &File) -> Option<u64> {
         #[cfg(all(test, target_os = "linux"))]
         let read = tests::mount_stand_in(file).unwrap_or_else(|| mount_number(file));
         #[cfg(not(all(test, target_os = "linux")))]
@@ -110,7 +113,7 @@ impl Mounts {
 
     /// Refuses `file`, which is `name`, if its number was read and is not
     /// `mount`, the number read for what holds it.
-    fn require(
+    pub(crate) fn require(
         &self,
         file: &File,
         mount: Option<u64>,
@@ -389,10 +392,10 @@ fn remove_contents(
 
 /// A mount point as the mount table writes it, with its octal escapes undone.
 #[cfg(target_os = "linux")]
-fn mount_point(written: &str) -> PathBuf {
+fn mount_point(written: &[u8]) -> PathBuf {
     use std::os::unix::ffi::OsStringExt;
     let mut bytes = Vec::with_capacity(written.len());
-    let mut rest = written.as_bytes();
+    let mut rest = written;
     while let Some((&byte, tail)) = rest.split_first() {
         let escaped = tail
             .get(..3)
@@ -406,18 +409,17 @@ fn mount_point(written: &str) -> PathBuf {
 }
 
 #[cfg(target_os = "linux")]
-fn mount_table() -> io::Result<String> {
+fn mount_table() -> io::Result<Vec<u8>> {
     #[cfg(test)]
     if let Some(table) = listed_mounts::TABLE.with_borrow(Clone::clone) {
         return table.map_err(|()| io::Error::other("no mount table"));
     }
-    std::fs::read("/proc/self/mountinfo").map(|table| String::from_utf8_lossy(&table).into_owned())
+    std::fs::read("/proc/self/mountinfo")
 }
 
 /// Refuses `directory` if the mount table lists a mount at or below it.
 #[cfg(target_os = "linux")]
 fn require_no_mount_in(directory: &File, mounts: &Mounts) -> Result<(), CloneDisposalError> {
-    use pplx_space_procfs::mountinfo::parse_mountinfo_line;
     use std::os::fd::AsRawFd;
     let path = std::fs::read_link(format!("/proc/self/fd/{}", directory.as_raw_fd()));
     let (path, table) = match path.and_then(|path| Ok((path, mount_table()?))) {
@@ -427,10 +429,11 @@ fn require_no_mount_in(directory: &File, mounts: &Mounts) -> Result<(), CloneDis
             return Ok(());
         }
     };
+    // The mount point is the fifth field. Names are bytes, not always UTF-8.
     let below = table
-        .lines()
-        .filter_map(parse_mountinfo_line)
-        .map(|line| mount_point(line.point))
+        .split(|&byte| byte == b'\n')
+        .filter_map(|line| line.split(|&byte| byte == b' ').nth(4))
+        .map(mount_point)
         .find(|point| point.starts_with(&path));
     match below {
         Some(path) => Err(CloneDisposalError::Mounted { path }),
@@ -612,4 +615,4 @@ fn delete_subvolume(directory: &File) -> Result<bool, CloneDisposalError> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

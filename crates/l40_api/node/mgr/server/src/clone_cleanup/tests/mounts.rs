@@ -10,7 +10,12 @@ const CHILD: &str = "SPACE_CLONE_CLEANUP_CHILD";
 const RAN: &str = "ran with real mounts";
 
 fn in_private_mounts(test: &str, body: fn()) {
-    let test = format!("clone_cleanup::tests::mounts::{test}");
+    run_in_private_mounts(&format!("clone_cleanup::tests::mounts::{test}"), body);
+}
+
+/// [`in_private_mounts`] for the test named `test` from the crate root.
+pub(crate) fn run_in_private_mounts(test: &str, body: fn()) {
+    let test = test.to_owned();
     if std::env::var_os(CHILD).is_some() {
         body();
         println!("{RAN}");
@@ -45,7 +50,7 @@ fn in_private_mounts(test: &str, body: fn()) {
     eprintln!("{test}: {RAN}");
 }
 
-fn bind(source: &Path, target: &Path) {
+pub(crate) fn bind(source: &Path, target: &Path) {
     let status = Command::new("mount")
         .arg("--bind")
         .arg(source)
