@@ -788,6 +788,47 @@ fn a_stalled_volume_listing_leaves_the_disk_measurement_alone() {
     prober.join().unwrap();
 }
 
+/// Two listings overlap and the older one ends last: the newer result stays.
+#[test]
+fn an_older_listing_that_ends_last_does_not_replace_a_newer_one() {
+    let listing = |unwritten_bytes| volumes::VolumeFiles {
+        unwritten_bytes,
+        unreadable_entries: 0,
+    };
+    let root = tempfile::tempdir().unwrap();
+    let monitor = std::sync::Arc::new(monitor_over(root.path()));
+    let (entered, has_entered) = std::sync::mpsc::channel();
+    let (finish, may_finish) = std::sync::mpsc::channel::<()>();
+    let older = std::thread::spawn({
+        let monitor = std::sync::Arc::clone(&monitor);
+        let listed = listing(GIB);
+        move || {
+            monitor.refresh_volume_files_with(|_, _| {
+                entered.send(()).unwrap();
+                may_finish.recv().unwrap();
+                listed
+            });
+        }
+    });
+    has_entered.recv().unwrap();
+    let (done, is_done) = std::sync::mpsc::channel();
+    let newer = std::thread::spawn({
+        let monitor = std::sync::Arc::clone(&monitor);
+        let listed = listing(2 * GIB);
+        move || {
+            monitor.refresh_volume_files_with(|_, _| listed);
+            let _ = done.send(());
+        }
+    });
+    // It must wait for the older one. Without the lock it publishes here, and
+    // the older one then writes over it.
+    let _ = is_done.recv_timeout(Duration::from_secs(1));
+    finish.send(()).unwrap();
+    older.join().unwrap();
+    newer.join().unwrap();
+    assert_eq!(*monitor.volumes.lock().unwrap(), listing(2 * GIB));
+}
+
 #[test]
 fn a_failed_disk_probe_keeps_what_the_volumes_last_listed() {
     let root = tempfile::tempdir().unwrap();
