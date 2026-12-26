@@ -64,8 +64,8 @@ jobs:
           bazel test "${PROFILE_FLAGS[@]}" "${CI_CONFIG[@]}" --build_tests_only=false \
             --build_tag_filters=-kind-direct,-kind-smoke,-kind-firewall-rules,-guest-kernel \
             --profile=bazel-profiles/test.profile.gz \
-            --experimental_remote_download_regex='^bazel-out/[^/]+/bin/bazel/windows-guest-tests/.*\.exe$' \
-            --experimental_remote_download_regex='^bazel-out/[^/]+/bin/docs/site\.tar$' \
+            --remote_download_regex='^bazel-out/[^/]+/bin/bazel/windows-guest-tests/.*\.exe$' \
+            --remote_download_regex='^bazel-out/[^/]+/bin/docs/site\.tar$' \
             --build_event_json_file="${bep_json}" \
             --test_output=errors //...
           mapfile -t WINDOWS_GUEST_TESTS < <(

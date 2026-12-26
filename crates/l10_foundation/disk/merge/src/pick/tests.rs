@@ -152,6 +152,25 @@ fn huge_sizes_and_factors_saturate() {
 }
 
 #[test]
+fn the_smaller_sum_wins_a_tie_above_the_top_of_u64() {
+    const H: u64 = 1 << 63;
+    // The sums are 2^64 and 2^64 + 2, and the older run has the smaller one.
+    let layers = with_points(list([H, H, 0, H + 1, H + 1, 0]), &[2]);
+    assert_eq!(span(&layers, &short_lists()), Some((0, 2)));
+}
+
+#[test]
+fn a_factor_times_a_sum_past_u128_does_not_wrap() {
+    const H: u64 = 1 << 63;
+    // The four layers of H sum to 2^65, and 2^63 times that is 2^128.
+    let settings = Settings {
+        size_factor: H,
+        ..short_lists()
+    };
+    assert_eq!(span(&list([1, H, H, H, H, 0]), &settings), Some((0, 5)));
+}
+
+#[test]
 fn the_newest_layer_and_short_lists() {
     let settings = Settings {
         start_above: 0,
@@ -197,6 +216,33 @@ fn errors() {
                 size_rule_off_from: 200,
             })
         );
+    }
+}
+
+#[test]
+fn each_error_says_what_was_wrong() {
+    let cases = [
+        (
+            PickError::TooManyLayers { count: 256 },
+            "256 layers, and a list holds at most 255",
+        ),
+        (
+            PickError::DuplicateId {
+                id: Uuid::from_u128(7),
+            },
+            "layer 00000000-0000-0000-0000-000000000007 is in the list twice",
+        ),
+        (PickError::SizeFactorZero, "size_factor must be at least 1"),
+        (
+            PickError::StartNotBelowSizeRuleOff {
+                start_above: 201,
+                size_rule_off_from: 200,
+            },
+            "start_above 201 must be below size_rule_off_from 200",
+        ),
+    ];
+    for (error, text) in cases {
+        assert_eq!(error.to_string(), text);
     }
 }
 
