@@ -10,9 +10,10 @@ from pathlib import Path
 import build_dpkg_database
 
 
-def _write_tar(path: Path, entries: dict[str, bytes | str | None]) -> None:
-    """Write a gzip tar; bytes are files, str are hard link targets, None are directories."""
-    with tarfile.open(path, "w:gz") as archive:
+def _tar(entries: dict[str, bytes | str | None]) -> bytes:
+    """Return a gzip tar; bytes are files, str are hard link targets, None are directories."""
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
         for name, content in entries.items():
             member = tarfile.TarInfo(name)
             if content is None:
@@ -27,6 +28,15 @@ def _write_tar(path: Path, entries: dict[str, bytes | str | None]) -> None:
                 member.size = len(content)
                 member.mode = 0o755 if name.endswith("postinst") else 0o644
                 archive.addfile(member, io.BytesIO(content))
+    return buffer.getvalue()
+
+
+def _ar(members: dict[str, bytes]) -> bytes:
+    archive = b"!<arch>\n"
+    for name, content in members.items():
+        archive += f"{name:<16}{0:<12}{0:<6}{0:<6}{100644:<8}{len(content):<10}`\n".encode()
+        archive += content + b"\n" * (len(content) % 2)
+    return archive
 
 
 def _md5(content: bytes) -> str:
@@ -60,11 +70,19 @@ class BuildDpkgDatabaseTest(unittest.TestCase):
         self._tmp.cleanup()
 
     def _package(self, name: str, control: dict[str, bytes], data: dict[str, bytes | str | None]):
-        control_tar = self.tmp / f"{name}.control.tar.gz"
-        data_tar = self.tmp / f"{name}.data.tar.gz"
-        _write_tar(control_tar, {f"./{member}": content for member, content in control.items()})
-        _write_tar(data_tar, data)
-        return build_dpkg_database.read_package(control_tar, data_tar)
+        deb = self.tmp / f"{name}.deb"
+        deb.write_bytes(
+            _ar(
+                {
+                    "debian-binary": b"2.0\n",
+                    "control.tar.gz": _tar(
+                        {f"./{member}": content for member, content in control.items()}
+                    ),
+                    "data.tar.gz": _tar(data),
+                }
+            )
+        )
+        return build_dpkg_database.read_package(deb)
 
     def test_database_registers_every_package(self) -> None:
         libc = self._package(
@@ -159,6 +177,23 @@ class BuildDpkgDatabaseTest(unittest.TestCase):
         for path in ("./usr/../etc/passwd", "./usr/bin/a\\b", "./var/lib/dpkg/status"):
             with self.subTest(path=path), self.assertRaises(ValueError):
                 self._package("systemd", {"control": SYSTEMD_CONTROL}, {path: b"x"})
+
+    def test_rejects_malformed_packages(self) -> None:
+        control, data = _tar({"./control": SYSTEMD_CONTROL}), _tar({"./a": b"x"})
+        valid = _ar({"control.tar.gz": control, "data.tar.gz": data})
+        version = _ar({"debian-binary": b"2.0\n"})
+        for content, message in (
+            (data, "not a Debian package"),
+            (_ar({"control.tar.gz": control}), "expected a control and a data archive"),
+            (_ar({"control.tar.gz": control, "control.tar.xz": control}), "duplicate control"),
+            (valid[: -len(data) // 2], "truncated ar member"),
+            # Without the check, this never ends: the next header is the same one again.
+            (version[:56] + b"-60".ljust(10) + version[66:], "invalid ar member size"),
+        ):
+            deb = self.tmp / "malformed.deb"
+            deb.write_bytes(content)
+            with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
+                build_dpkg_database.read_package(deb)
 
     def test_rejects_reserved_trigger_names(self) -> None:
         package = self._package(

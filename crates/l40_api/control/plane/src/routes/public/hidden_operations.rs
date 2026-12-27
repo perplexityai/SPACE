@@ -25,11 +25,14 @@ use pplx_space_public_api::{
 use super::error::PublicApiError;
 use crate::{
     middleware::auth::AuthOrg,
-    routes::{AppState, hidden_operations::visible},
+    routes::{
+        AppState,
+        hidden_operations::{is_volume_operation, visible},
+    },
 };
 
 /// The route-level gate for each of `v1_router`'s `(path, method)` mounts, in
-/// order: the mount's only operation, when it is hidden.
+/// order: the mount's only operation, when it is hidden or a volume operation.
 ///
 /// # Panics
 ///
@@ -55,6 +58,8 @@ fn route_gates_marking(
     manifest: &[NativeOperation],
     hidden: impl Fn(NativeOperation) -> bool,
 ) -> Vec<Option<NativeOperation>> {
+    // A volume operation asks its flag whatever its status, so it is gated too.
+    let hidden = |operation| hidden(operation) || is_volume_operation(operation);
     let unserved = manifest.iter().find(|operation| {
         hidden(**operation) && operation.surface() != NativeSurface::ControlPlane
     });

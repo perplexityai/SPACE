@@ -316,9 +316,11 @@ members = [
     "crates/l40_api/volmgr/server",
     "crates/tools/archcheck",
     "crates/tools/metrics/workload",
+    "crates/l10_foundation/ublk/transport",
     "crates/l10_foundation/ublk/uapi",
     "crates/l10_foundation/disk/engine",
     "crates/l10_foundation/disk/merge",
+    "crates/l10_foundation/disk/mergejob",
     "crates/l10_foundation/disk/mkfs",
     "crates/l10_foundation/disk/record",
     "crates/l10_foundation/disk/supervisor",
@@ -541,6 +543,7 @@ pplx-space-nofollow-fs = { path = "crates/l10_foundation/nofollow/fs" }
 pplx-space-env-map = { path = "crates/l10_foundation/env/map" }
 pplx-space-root-command = { path = "crates/l10_foundation/root/command" }
 pplx-space-disk-headroom = { path = "crates/l10_foundation/disk/headroom" }
+pplx-space-disk-merge = { path = "crates/l10_foundation/disk/merge" }
 pplx-space-disk-record = { path = "crates/l10_foundation/disk/record" }
 pplx-space-common-jobs = { path = "crates/l10_foundation/common/jobs" }
 pplx-space-lru-reaper = { path = "crates/l10_foundation/lru/reaper" }
@@ -780,6 +783,7 @@ pplx-space-uds-peer-auth = { path = "crates/l10_foundation/uds/peer/auth" }
 pplx-space-unix-socket-bind = { path = "crates/l10_foundation/unix/socket/bind" }
 pplx-space-grpc-rate-limiter = { path = "crates/l10_foundation/grpc/rate/limiter" }
 pplx-space-tokio-runtime = { path = "crates/l10_foundation/tokio/runtime" }
+pplx-space-ublk-uapi = { path = "crates/l10_foundation/ublk/uapi" }
 [profile.release]
 lto = "thin"
 strip = true
