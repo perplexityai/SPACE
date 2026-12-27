@@ -85,7 +85,9 @@ own process as a library.
   failed flush of the earlier serve still fails the volume, also when it is
   told later, and also after a new attach that keeps that write file. A good
   flush and a
-  clean stop then make the flush known. A marked or failed volume and another
+  clean stop then make the flush known, and the file is ordinary again. Each
+  call that goes on to start the program warns with the alarm
+  `serve_again_doubtful`. A marked or failed volume and another
   spec are refused. A start that fails leaves the record stopping and not at
   rest, so the call can be repeated. A record that stays busy at the move to
   serving is different: the program is left running and the record starting.

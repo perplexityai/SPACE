@@ -140,6 +140,11 @@ impl Supervisor {
         changed?;
         let record = record?.ok_or(Error::NoRecord { volume })?;
         inner.refuse_lost_flush(volume, &record).await?;
+        tracing::warn!(
+            alarm = "serve_again_doubtful",
+            %volume,
+            "a write file whose last flush is not known to be good is started again"
+        );
         inner.bring_up(held, volume, record).await
     }
 
