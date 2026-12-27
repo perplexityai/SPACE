@@ -279,8 +279,6 @@ struct Volume {
     closed: bool,
     /// The job being dropped ends because a save added a layer above its run.
     saved_over: bool,
-    /// When each such job of the last hour was dropped.
-    saves: VecDeque<Instant>,
     /// When to ask next. Nothing: at the next change or call.
     due: Option<Instant>,
     blocked: Blocked,
@@ -300,7 +298,6 @@ impl Volume {
             moved: false,
             closed: false,
             saved_over: false,
-            saves: VecDeque::new(),
             due: Some(now),
             blocked: Blocked::No,
             waits_since: None,
@@ -336,19 +333,6 @@ impl Volume {
 
     fn job(&self) -> Option<(Stage, Uuid)> {
         self.merge.as_ref().and_then(VolumeMerge::job)
-    }
-
-    /// Notes a job that a save ended. False past the most for one hour: it is
-    /// then counted as any drop.
-    fn free_save(&mut self, now: Instant) -> bool {
-        while self.saves.front().is_some_and(|at| now - *at >= HOUR) {
-            self.saves.pop_front();
-        }
-        let free = self.saves.len() < SAVED_OVER_PER_HOUR;
-        if free {
-            self.saves.push_back(now);
-        }
-        free
     }
 
     /// Whether the job that was `before` was dropped since.
@@ -496,6 +480,10 @@ pub struct Driver<L, H, R, U> {
     gate: Arc<HelperGate>,
     config: Config,
     volumes: Mutex<HashMap<Uuid, Volume>>,
+    /// When each job of the last hour that a save ended, and that was not
+    /// counted, was dropped. It is not part of `Volume`, so a new serving gets
+    /// no new allowance. Taken after `volumes`, never before it.
+    saves: Mutex<VecDeque<(Instant, Uuid)>>,
     /// Read and written under the lock of `volumes`.
     planning_off: AtomicBool,
     /// Taken after `volumes`, never before it.
@@ -538,6 +526,7 @@ where
             gate,
             config,
             volumes: Mutex::default(),
+            saves: Mutex::default(),
             planning_off: AtomicBool::new(false),
             rows: Arc::default(),
             moved_early: Mutex::default(),
@@ -781,6 +770,20 @@ where
         self.volumes.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Notes a job that a save ended. False past the most for one hour: it is
+    /// then counted as any drop.
+    fn free_save(&self, volume: Uuid, now: Instant) -> bool {
+        let mut saves = self.saves.lock().unwrap_or_else(PoisonError::into_inner);
+        while saves.front().is_some_and(|(at, _)| now - *at >= HOUR) {
+            saves.pop_front();
+        }
+        let free = saves.iter().filter(|(_, id)| *id == volume).count() < SAVED_OVER_PER_HOUR;
+        if free {
+            saves.push_back((now, volume));
+        }
+        free
+    }
+
     fn early(&self) -> MutexGuard<'_, HashMap<Uuid, u64>> {
         self.moved_early
             .lock()
@@ -966,7 +969,7 @@ where
                 .list
                 .last()
                 .is_some_and(|top| !pinned.contains(&top.id));
-        if saved_over && volume.free_save(Instant::now()) {
+        if saved_over && self.free_save(id, Instant::now()) {
             volume.saved_over = true;
         } else if let Some(reason) = reason {
             let reason = if saved_over { Reason::Saves } else { reason };

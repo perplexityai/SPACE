@@ -737,6 +737,31 @@ async fn a_volume_served_anew_between_two_looks_is_taken_up_again() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_new_serving_gets_no_new_allowance_of_saves() {
+    let second = Duration::from_secs(1);
+    let world = World::new();
+    let one = volume(1);
+    world.serve(one, 70);
+    let process = world.start();
+    pass(second).await;
+    for _ in 0..6 {
+        world.seal(one, 1);
+        pass(second).await;
+    }
+    assert_eq!(world.times(one, Call::Build).len(), 7);
+
+    world.serve_again_in_place(one);
+    pass(second).await;
+    world.seal(one, 1);
+    pass(second).await;
+    // The seventh is counted as a drop, so the next build waits.
+    assert_eq!(world.times(one, Call::Build).len(), 7);
+    pass(MINUTE).await;
+    assert_eq!(world.times(one, Call::Build).len(), 8);
+    process.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_volume_that_always_fails_holds_no_good_one_back() {
     let world = World::new();
     let bad = volume(1);
