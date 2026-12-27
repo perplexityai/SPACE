@@ -253,3 +253,39 @@ fn a_mount_that_lands_before_the_rest_mark_gets_no_mark() {
         },
     );
 }
+
+#[test]
+fn a_repeated_rest_looks_for_a_mount_before_it_confirms_the_mark() {
+    in_private_mounts(
+        "a_repeated_rest_looks_for_a_mount_before_it_confirms_the_mark",
+        async {
+            let rig = Rig::new();
+            let (supervisor, _) = rig.start().await;
+            let spec = rig.spec(1);
+            supervisor.serve(spec.clone()).await.unwrap();
+            let volume = spec.id;
+            let reached = Arc::new(Notify::new());
+            *lock(&supervisor.inner.stop_at) = Some((Step::RestUnconfirmed, Arc::clone(&reached)));
+            let one = supervisor.clone();
+            let rest = tokio::spawn(async move { one.rest(volume, Duration::from_secs(5)).await });
+            reached.notified().await;
+            // The confirm of the first call is not made.
+            *lock(&supervisor.inner.at_change) = Some(Arc::new(|| {
+                Err(std::io::Error::other("the record cannot be written"))
+            }));
+            *lock(&supervisor.inner.stop_at) = None;
+            supervisor.inner.go.notify_one();
+            rest.await.unwrap().unwrap_err();
+            *lock(&supervisor.inner.at_change) = None;
+            assert!(rig.record(volume).unwrap().rest_unconfirmed);
+            let directory = rig.config.directory_of(volume);
+            bind(&directory, &directory);
+            let refused = supervisor.rest(volume, Duration::from_secs(5)).await;
+            assert!(
+                matches!(refused, Err(Error::Directory { .. })),
+                "{refused:?}"
+            );
+            assert!(!rig.record(volume).unwrap().at_rest);
+        },
+    );
+}

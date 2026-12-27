@@ -166,6 +166,9 @@ impl Supervisor {
         };
         let serve = match inner.to_rest(volume).await? {
             (_, Some(answer)) => return Ok(answer),
+            (record, None) if record.rest_unconfirmed => {
+                return self.confirm_own_rest(volume, &record, deadline).await;
+            }
             (record, None) => (record.device_id, record.owner_tag),
         };
         drop(held);
@@ -189,6 +192,9 @@ impl Supervisor {
             // The sync was of an attachment that is not there any more.
             (record, None) if (record.device_id, record.owner_tag) != serve => {
                 return Ok(Rested::NotInTime);
+            }
+            (record, None) if record.rest_unconfirmed => {
+                return self.confirm_own_rest(volume, &record, deadline).await;
             }
             (record, None) => record,
         };
@@ -296,8 +302,7 @@ impl Supervisor {
             let source = RecordError::NotTheWriteFile;
             return Err(Error::Record { volume, source });
         }
-        let once = Some(Instant::now());
-        let failed = inner.mark_rest(&writing, volume, &record, once).await?;
+        let failed = inner.mark_rest(&writing, volume, &record, deadline).await?;
         if let Some(reason) = failed {
             return Ok(Rested::Failed(reason));
         }
@@ -307,6 +312,40 @@ impl Supervisor {
 }
 
 impl Supervisor {
+    /// Confirms a rest that this supervisor began and could not confirm,
+    /// after the same waits and looks as come before a first mark. The
+    /// program has given its word and is at rest. The caller holds the
+    /// volume's lock.
+    async fn confirm_own_rest(
+        &self,
+        volume: Uuid,
+        record: &Record,
+        deadline: Option<Instant>,
+    ) -> Result<Rested, Error> {
+        let inner = &self.inner;
+        let serve = (record.device_id, record.owner_tag);
+        let hold = inner
+            .entries()
+            .get(&volume)
+            .and_then(|entry| entry.held.clone());
+        let quiet = inner.quiet_syncs(volume, serve, hold.as_deref(), self.changes());
+        let turn = within(deadline, quiet).await;
+        // A noted failure ends the wait with no turn, and the mark below
+        // writes it.
+        if turn.is_none() && !inner.flush_failed(volume, serve) {
+            return Ok(Rested::NotInTime);
+        }
+        match refuse_mounted(inner, volume).await {
+            Err(Error::Removal { source, .. }) => {
+                return Err(Error::Directory { volume, source });
+            }
+            looked => looked?,
+        }
+        let writing = inner.writing().await?;
+        let failed = inner.mark_rest(&writing, volume, record, deadline).await?;
+        Ok(failed.map_or(Rested::AtRest, Rested::Failed))
+    }
+
     /// Finishes each rest that a supervisor before this one asked for and
     /// did not record, by the same steps as [`Supervisor::rest`]: a sync of
     /// the device, then the program. One that does not end leaves the intent
@@ -417,12 +456,8 @@ impl Inner {
             _ if record.rest_unconfirmed && !self.marking(volume, &record) => {
                 Some(Rested::NotKnown)
             }
-            _ if record.rest_unconfirmed => {
-                let writing = self.writing().await?;
-                let once = Some(Instant::now());
-                let failed = self.mark_rest(&writing, volume, &record, once).await?;
-                Some(failed.map_or(Rested::AtRest, Rested::Failed))
-            }
+            // This supervisor's own: the caller waits and looks again.
+            _ if record.rest_unconfirmed => None,
             // Its endpoint was never answered: there is nothing to suspend.
             phase @ Phase::Starting => {
                 let why = Why::NotLive;

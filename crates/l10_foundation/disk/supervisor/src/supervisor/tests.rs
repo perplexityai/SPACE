@@ -2394,6 +2394,26 @@ async fn a_rest_that_was_not_confirmed_is_held_by_the_next_supervisor() {
 }
 
 #[tokio::test]
+async fn a_busy_record_at_the_confirm_of_a_rest_is_asked_again() {
+    let rig = Rig::new();
+    let (supervisor, _) = rig.start().await;
+    let spec = rig.spec(1);
+    supervisor.serve(spec.clone()).await.unwrap();
+    let volume = spec.id;
+    let reached = Arc::new(Notify::new());
+    *lock(&supervisor.inner.stop_at) = Some((Cut::RestAsked, Arc::clone(&reached)));
+    let one = supervisor.clone();
+    let rest = tokio::spawn(async move { one.rest(volume, 10 * SECOND).await });
+    reached.notified().await;
+    // The second change from here on is the confirm.
+    lock_at_change(&supervisor, rig.config.directory_of(volume), 2);
+    *lock(&supervisor.inner.stop_at) = None;
+    supervisor.inner.go.notify_one();
+    assert_eq!(rest.await.unwrap().unwrap(), Rested::AtRest);
+    assert!(rig.record(volume).unwrap().at_rest);
+}
+
+#[tokio::test]
 async fn a_flush_that_fails_at_the_rest_mark_of_a_failed_start_takes_the_mark_back() {
     let rig = Rig::new();
     let (supervisor, _) = rig.start().await;
