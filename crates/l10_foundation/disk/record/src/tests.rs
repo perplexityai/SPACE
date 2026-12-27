@@ -629,3 +629,65 @@ fn the_largest_record_is_700_460_bytes_and_one_more_of_anything_breaks_a_rule() 
     digest.unwrap().push('0');
     assert_eq!(longer.check(), Err(Check::Digest));
 }
+
+/// A word that cannot be opened cannot be locked, and it may say failed.
+#[test]
+fn a_removal_keeps_a_word_that_it_cannot_open() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("word");
+    let opened = temp.path().join("opened");
+    drop(crate::RunMark::create(&path, 7, "made-up-boot", &opened).unwrap());
+    crate::set_run_mark_failed(&path).unwrap();
+    let mode = |bits| std::fs::set_permissions(&path, std::fs::Permissions::from_mode(bits));
+    mode(0o000).unwrap();
+    // Root opens a file of any mode: NOT RUN as root.
+    if std::fs::File::open(&path).is_ok() {
+        return;
+    }
+    let removed = crate::remove_run_mark_unless_failed(&path, None);
+    mode(0o600).unwrap();
+    removed.unwrap_err();
+    let left = crate::read_run_mark(&path).unwrap().unwrap().word;
+    assert_eq!(left, crate::RunWord::Failed);
+}
+
+#[test]
+fn a_held_word_replaced_at_its_path_is_not_good_while_another_name_keeps_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("word");
+    let other = temp.path().join("other");
+    let opened = temp.path().join("opened");
+    let mark = crate::RunMark::create(&path, 7, "made-up-boot", &opened).unwrap();
+    std::fs::hard_link(&path, temp.path().join("kept")).unwrap();
+    drop(crate::RunMark::create(&other, 8, "made-up-boot", &opened).unwrap());
+    std::fs::rename(&other, &path).unwrap();
+    assert!(!mark.reads_good());
+    assert!(mark.is_failed().unwrap());
+}
+
+#[test]
+fn a_removal_that_waited_reads_the_word_that_is_at_the_path_now() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("word");
+    let other = temp.path().join("other");
+    let opened = temp.path().join("opened");
+    drop(crate::RunMark::create(&path, 7, "made-up-boot", &opened).unwrap());
+    std::fs::hard_link(&path, temp.path().join("kept")).unwrap();
+    drop(crate::RunMark::create(&other, 8, "made-up-boot", &opened).unwrap());
+    crate::set_run_mark_failed(&other).unwrap();
+    let held = std::fs::File::open(&path).unwrap();
+    held.lock().unwrap();
+    let removed = std::thread::scope(|scope| {
+        let removal = scope.spawn(|| crate::remove_run_mark_unless_failed(&path, None));
+        // Time for the removal to open the word and wait for its lock.
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        std::fs::rename(&other, &path).unwrap();
+        held.unlock().unwrap();
+        removal.join().unwrap()
+    });
+    assert!(!removed.unwrap());
+    let left = crate::read_run_mark(&path).unwrap().unwrap().word;
+    assert_eq!(left, crate::RunWord::Failed);
+}

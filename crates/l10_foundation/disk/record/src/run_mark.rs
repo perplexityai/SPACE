@@ -402,8 +402,10 @@ pub fn set_run_mark_failed(path: &Path) -> io::Result<()> {
 
 /// Removes the word at `path` unless it reads failed, for a caller that knows
 /// of a lost write and could not store it. A word that does not read is
-/// removed. With `held`, only the file that the caller holds is removed: a
-/// word that another has since put at the path stays.
+/// removed, and so is a link in its place. A word that cannot be opened or
+/// locked stays, and the call is an error. With `held`, only the file that the
+/// caller holds is removed: a word that another has since put at the path
+/// stays.
 ///
 /// `Ok(true)`: it was removed. `Ok(false)`: it was left, or there was none.
 /// The folder is synced before `Ok(true)`, and before the `Ok(false)` of a
@@ -412,17 +414,24 @@ pub fn remove_run_mark_unless_failed(path: &Path, held: Option<&File>) -> io::Re
     let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
     let sync = || File::open(parent)?.sync_all();
     loop {
-        // Held to the removal, so that no holder stores failed in between. A
-        // word that cannot be opened or locked takes no store either way.
-        let opened = open_as(path, false);
-        let absent = matches!(&opened, Err(error) if error.kind() == io::ErrorKind::NotFound);
-        let locked = opened.ok().filter(|file| file.lock().is_ok());
-        if let Some(file) = &locked
-            && file.metadata()?.nlink() == 0
-        {
-            // Replaced while this waited: the word at the path is another.
-            continue;
-        }
+        // Locked to the removal, so that no holder stores failed in between.
+        // `None`: there is nothing that a holder could store in. A word that
+        // cannot be opened or locked for another reason stays.
+        let locked = match open_as(path, false) {
+            Ok(file) => {
+                file.lock()?;
+                Some(file)
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::InvalidData
+                ) =>
+            {
+                None
+            }
+            Err(error) => return Err(error),
+        };
         let there = match fs::symlink_metadata(path) {
             Ok(there) => there,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -430,9 +439,18 @@ pub fn remove_run_mark_unless_failed(path: &Path, held: Option<&File>) -> io::Re
             }
             Err(error) => return Err(error),
         };
-        if absent && held.is_none() {
+        match &locked {
+            Some(file) => {
+                let file = file.metadata()?;
+                if (file.dev(), file.ino()) != (there.dev(), there.ino()) {
+                    // Replaced while this waited: the word at the path is
+                    // another.
+                    continue;
+                }
+            }
             // Put there since the open: taken up again, so that it is locked.
-            continue;
+            None if there.is_file() => continue,
+            None => {}
         }
         if let Some(held) = held {
             let held = held.metadata()?;
@@ -440,11 +458,12 @@ pub fn remove_run_mark_unless_failed(path: &Path, held: Option<&File>) -> io::Re
                 return Ok(false);
             }
         }
-        let said = match &locked {
-            Some(file) => read_again(|| read_file(file)),
-            None => read_again(|| read_file(&open_as(path, false)?)),
-        };
-        if matches!(said, Ok(written) if written.word == RunWord::Failed) {
+        if let Some(file) = &locked
+            && matches!(
+                read_again(|| read_file(file)),
+                Ok(written) if written.word == RunWord::Failed
+            )
+        {
             return Ok(false);
         }
         match fs::remove_file(path) {
@@ -891,13 +910,15 @@ impl RunMark {
         self.state().failed
     }
 
-    /// The word in the file that this server holds. A file that no path names
-    /// any more holds none.
-    fn held_word(file: &File) -> io::Result<Written> {
+    /// The word in the file that this server holds. A file that `path` no
+    /// longer names holds none, whatever other names it has.
+    fn held_word(file: &File, path: &Path) -> io::Result<Written> {
         let written = read_again(|| read_file(file))?;
-        match file.metadata()?.nlink() {
-            0 => Err(io::Error::from(io::ErrorKind::InvalidData)),
-            _ => Ok(written),
+        let held = file.metadata()?;
+        match fs::symlink_metadata(path) {
+            Ok(there) if (there.dev(), there.ino()) == (held.dev(), held.ino()) => Ok(written),
+            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+            _ => Err(io::Error::from(io::ErrorKind::InvalidData)),
         }
     }
 
@@ -906,7 +927,7 @@ impl RunMark {
     pub fn is_failed(&self) -> io::Result<bool> {
         let mut state = self.state();
         if !state.failed {
-            match Self::held_word(&state.file) {
+            match Self::held_word(&state.file, &self.core.path) {
                 Ok(written) => state.failed = written.word == RunWord::Failed,
                 Err(error) if error.kind() == io::ErrorKind::InvalidData => return Ok(true),
                 Err(error) => return Err(error),
@@ -927,7 +948,7 @@ impl RunMark {
         if state.failed {
             return Ok(false);
         }
-        match Self::held_word(&state.file) {
+        match Self::held_word(&state.file, &self.core.path) {
             // A check that was asked for and has not begun: see
             // [`run_mark_unbegun_path`].
             Ok(written) => Ok(matches!(written.word, RunWord::Good | RunWord::Passed)

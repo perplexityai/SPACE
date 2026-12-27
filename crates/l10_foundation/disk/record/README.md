@@ -19,3 +19,16 @@ record before you act on it.
 
 No build that serves volumes shipped before this record form. The build that
 first turns volumes on is the oldest one to go back to.
+
+## Limits of the run mark and the end mark
+
+- A take-over does not revoke an older handle. The older handle can still
+  change the word and read it as good, so the caller must show that the old
+  program is gone before it takes the word over.
+- A `RunMark` keeps one entry for each good flush end that the word did not
+  take. The list is not pruned, so it grows while such errors go on.
+- A removal refuses a word that it cannot open or lock. A caller that could not
+  store a failure is then left with the word as it was, and must not treat the
+  volume as good.
+- `end` is a reserved record file name: a record refuses it for a layer or
+  write file. No volume record exists anywhere yet.
