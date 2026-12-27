@@ -242,8 +242,9 @@ fn build_readonly_stack_from_merged(
 
 /// Opens sealed layers, given oldest first. Each is checked against its own proof, as
 /// [`LSMTReadOnlyFile::open`] does, and each but the oldest must name the one before it as
-/// its parent: [`ParentError`] says which does not. The parent of the oldest is not read.
-/// [`open_files_ro_unchecked`] takes layers that do not name each other.
+/// its parent. The oldest must name none: one that does stands over layers that are not in
+/// the list, whose sectors would read as zeros. [`ParentError`] says which rule does not
+/// hold. [`open_files_ro_unchecked`] takes layers that do not name each other.
 pub async fn open_files_ro(layers: &[SealedLayer]) -> Result<LSMTReadOnlyFile> {
     validate_open_files_ro_inputs(layers)?;
     let metadata = load_readonly_layers_metadata(layers).await?;
@@ -274,6 +275,9 @@ fn verify_chain(metadata: &[ReadOnlyLayerMetadata]) -> Result<()> {
             }
             .into());
         }
+    }
+    if let Some(declared) = metadata.first().and_then(|oldest| oldest.parent_uuid) {
+        return Err(ParentError::BaseNamesParent { declared }.into());
     }
     Ok(())
 }
@@ -335,9 +339,9 @@ pub async fn open_files_ro_within(
 
 /// `lower` with the sealed layer `layer` on top: the file that [`open_files_ro`]
 /// gives for all of the layers. No index of `lower` is read again. While it is
-/// built, the two maps are both in memory. The new layer must name the newest layer of
-/// `lower` as its parent, as [`open_files_ro`] asks of each layer: [`ParentError`] says
-/// where it does not.
+/// built, the two maps are both in memory. The parents are checked as [`open_files_ro`]
+/// checks them: the oldest layer of `lower` names none, each layer above it names the one
+/// under it, and `layer` names the newest layer of `lower`.
 pub async fn stack_on_files_ro(
     lower: &LSMTReadOnlyFile,
     layer: SealedLayer,
@@ -347,6 +351,8 @@ pub async fn stack_on_files_ro(
         "stack_on_files_ro: no room for one more layer on {} lower layers",
         lower.layers.len()
     );
+    // `lower` can come from an open that compares no parent.
+    verify_layer_order(&lower.layers, &lower.uuids, 0).await?;
     let metadata = read_sealed_metadata(&layer).await?;
     let position = lower.layers.len();
     let declared = metadata
@@ -411,17 +417,20 @@ pub(super) async fn verify_layer_order(
             );
         }
 
+        let size = layer.size().await?;
+        // The trailer, not the header: a seal can write another parent into the
+        // trailer only.
+        let ht = verify_ht(layer, true, size).await?;
+        parent_uuid = parse_uuid_field(&ht.parent_uuid).filter(|u| !u.is_nil());
         if i + 1 < layers.len() {
-            let size = layer.size().await?;
-            // The trailer, not the header: a seal can write another parent into the
-            // trailer only.
-            let ht = verify_ht(layer, true, size).await?;
-            parent_uuid = parse_uuid_field(&ht.parent_uuid).filter(|u| !u.is_nil());
             ensure!(
                 parent_uuid.is_some(),
                 "layer {i} names no parent: its parent uuid field is empty, no uuid or the nil \
                  uuid, and a layer lies under it"
             );
+        } else if let Some(declared) = parent_uuid {
+            // Not in the ported source: the layers under the oldest one are missing.
+            return Err(ParentError::BaseNamesParent { declared }.into());
         }
     }
     Ok(())
@@ -453,8 +462,9 @@ async fn verify_upper_parent(upper: &LSMTFile, lower_layers: &LSMTReadOnlyFile) 
 /// ended. It takes `upper_layer`, also when it refuses: two objects over the same files
 /// would give out the same places of them.
 ///
-/// The parent that each layer names is checked, from the write file down to the oldest but
-/// one. [`stack_files_unchecked`] takes layers that do not name each other.
+/// The parent that each layer names is checked, from the write file down, and the oldest
+/// lower layer must name none. [`stack_files_unchecked`] takes layers that do not name each
+/// other.
 pub async fn stack_files(
     upper_layer: LSMTFile,
     lower_layers: &LSMTReadOnlyFile,

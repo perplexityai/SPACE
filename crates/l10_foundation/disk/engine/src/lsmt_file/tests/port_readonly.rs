@@ -835,10 +835,10 @@ async fn stack_files_with_check_order_refuses_two_lower_layers_in_the_wrong_orde
 }
 
 #[tokio::test]
-async fn stack_files_with_check_order_takes_a_right_pair_and_does_not_read_the_oldest_parent() {
+async fn stack_files_with_check_order_takes_a_right_pair() {
     let dir = TempDir::new().unwrap();
-    let [absent_id, base_id, top_id] = [(); 3].map(|()| Uuid::now_v7());
-    let base = write_layer(&dir, "base", MIB, &[(0, 1)], base_id, Some(absent_id));
+    let [base_id, top_id] = [(); 2].map(|()| Uuid::now_v7());
+    let base = write_layer(&dir, "base", MIB, &[(0, 1)], base_id, None);
     let top = write_layer(&dir, "top", MIB, &[(4096, 2)], top_id, Some(base_id));
     stack_checked(&[base, top]).await.unwrap();
 }
