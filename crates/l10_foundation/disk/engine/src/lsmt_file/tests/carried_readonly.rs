@@ -20,6 +20,7 @@
 //! has the same two helpers of the source.
 
 use super::port_readonly::{chain, create_sealed_layer, write_layer, write_layer_of};
+use super::port_readwrite_open::Upper;
 use super::sealed::{open_file_ro, open_files_ro};
 use crate::lsmt_file::backend::local::LocalFile;
 use crate::lsmt_file::error::{FileError, Result, bail};
@@ -328,14 +329,17 @@ async fn test_stack_files_check_order_detects_uuid_chain_mismatch() {
     let top = top_data;
     let lower = open_files_ro(&[base, mid, top]).await.unwrap();
 
-    let upper_data = Arc::new(LocalFile::new(temp_dir.path().join("upper.data")).unwrap());
-    let upper_index = Arc::new(LocalFile::new(temp_dir.path().join("upper.index")).unwrap());
-    let upper = LSMTFile::create(upper_data, Some(upper_index), vsize, false)
-        .await
-        .unwrap();
+    // The write file names the newest lower layer, so only the lower chain is wrong.
+    let upper = Upper::created_over(RwLayout::LogStructured, vsize, top_uuid).await;
+    let upper = upper.open(vec![]).await.unwrap();
 
-    let stacked = stack_files(upper, &lower).await;
-    assert!(stacked.is_err(), "check_order should reject UUID mismatch");
+    let Err(err) = stack_files(upper, &lower).await else {
+        panic!("check_order should reject UUID mismatch");
+    };
+    assert_eq!(
+        err.to_string(),
+        format!("parent uuid mismatch at layer 2: got {base_uuid}, expected {wrong_parent}")
+    );
 }
 
 /// Helper: assert read_at and read_at_into return the same data.
