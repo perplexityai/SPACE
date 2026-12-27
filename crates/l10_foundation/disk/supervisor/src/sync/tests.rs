@@ -2395,7 +2395,7 @@ fn a_sync_answers_at_its_limit_while_the_read_of_its_record_hangs() {
     });
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_sync_that_waits_behind_another_starts_no_flush_after_a_close() {
     let rig = Rig::new();
     let (supervisor, spec) = served(&rig).await;
