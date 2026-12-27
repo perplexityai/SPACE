@@ -158,8 +158,6 @@ pub struct NodeMgrRunConfig {
 /// variable, or value that was misread.
 #[derive(Debug, thiserror::Error)]
 pub enum RunNodeMgrError {
-    #[error(transparent)]
-    VolumeDevices(#[from] pplx_space_env_vars::InvalidVolumeDevices),
     #[error("execution selection configuration: {0}")]
     SelectionConfiguration(#[from] crate::config::SelectionConfigurationError),
     #[error(transparent)]
@@ -799,10 +797,10 @@ pub async fn run(
     cli: NodeMgrRunConfig,
     shutdown_token: CancellationToken,
 ) -> Result<(), RunNodeMgrError> {
-    // Before anything is changed on the node: a wrong value of the volume
-    // setting must not read as either one.
-    pplx_space_env_vars::volume_devices_from_env()
-        .inspect_err(|error| tracing::error!(%error, "node-manager does not start"))?;
+    // A wrong value of the volume setting stops nothing: see `volume_devices_on`.
+    if let Err(error) = pplx_space_env_vars::volume_devices_from_env() {
+        tracing::error!(%error, "volumes are off on this node");
+    }
     // The file is shared with other node services. Parse it once; only the
     // sections owned by this daemon reject unknown fields.
     let file = read_node_config(&cli.config_path)?;

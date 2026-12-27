@@ -166,6 +166,12 @@ async fn with_volumes_off_the_start_waits_for_a_slow_look() {
     .await;
     // Longer than a start with volumes on waits for its listing.
     tokio::time::advance(2 * FIRST_VOLUME_LISTING_WAIT).await;
+    // A wall-clock deadline does not move with the paused clock.
+    tokio::task::spawn_blocking(|| {
+        std::thread::sleep(FIRST_VOLUME_LISTING_WAIT + Duration::from_millis(500));
+    })
+    .await
+    .unwrap();
     tokio::task::yield_now().await;
     assert!(!start.is_finished());
 

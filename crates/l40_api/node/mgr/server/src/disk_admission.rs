@@ -64,11 +64,10 @@ pub enum VolumeRelease {
     NotCounted,
 }
 
-/// Whether volumes are on in this program. It does not start with a wrong value
-/// of the setting. One that is read all the same counts as on: it must not read
-/// as "no volumes here".
+/// Whether volumes are on in this program. A wrong value of the setting reads as
+/// off; the start of node-manager logs it.
 pub(crate) fn volume_devices_on() -> bool {
-    pplx_space_env_vars::volume_devices_from_env().unwrap_or(true)
+    pplx_space_env_vars::volume_devices_from_env().unwrap_or(false)
 }
 
 #[derive(Clone, Debug)]

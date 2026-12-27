@@ -648,18 +648,22 @@ fn guest_egress_exceptions_the_packaged_policy_cannot_take_fail_startup() {
 }
 
 #[tokio::test]
-async fn a_wrong_volume_setting_refuses_the_start_by_name() {
+async fn a_wrong_volume_setting_reads_as_off_and_stops_no_start() {
     if !pplx_space_test_env::enter_test_process(&[(
         pplx_space_env_vars::VOLUME_DEVICES_ENV,
         Some("True".as_ref()),
     )]) {
         return;
     }
-    let refused = run(memory_cli_config(None), CancellationToken::new())
-        .await
-        .unwrap_err();
-    assert_eq!(
-        refused.to_string(),
-        "SPACE_VOLUME_DEVICES must be true, false or unset"
+    assert!(!crate::disk_admission::volume_devices_on());
+    // The start gets as far as its config file, which is wrong on purpose.
+    let directory = tempfile::tempdir().unwrap();
+    let mut cli = memory_cli_config(None);
+    cli.config_path = directory.path().join("node.toml");
+    std::fs::write(&cli.config_path, "not toml").unwrap();
+    let stopped = run(cli, CancellationToken::new()).await.unwrap_err();
+    assert!(
+        matches!(stopped, RunNodeMgrError::ParseConfig { .. }),
+        "{stopped}"
     );
 }
