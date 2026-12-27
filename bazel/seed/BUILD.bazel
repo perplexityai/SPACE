@@ -4,9 +4,8 @@
 
 load("@bazel_lib//lib:run_binary.bzl", "run_binary")
 load("@bazel_skylib//rules:write_file.bzl", "write_file")
-load("@rules_distroless//distroless:defs.bzl", "cacerts")
+load("@perplexity_rules_distroless//distroless:defs.bzl", "cacerts")
 load("@rules_python//python:defs.bzl", "py_binary", "py_library")
-load("@seed_resolute_apt//:resolved_packages.bzl", "RESOLVED_PACKAGES")
 load("//bazel/core:version.bzl", "WORKSPACE_VERSION")
 load(":seed.bzl", "LINUX_SEED_COMPATIBLE", "SEED_ARCH_FLAG")
 
@@ -53,10 +52,7 @@ alias(
 
 cacerts(
     name = "seed_cacerts",
-    package = select({
-        "//bazel/core:linux_aarch64": "@seed_resolute_apt//ca-certificates/arm64:data",
-        "//bazel/core:linux_x86_64": "@seed_resolute_apt//ca-certificates/amd64:data",
-    }),
+    package = "@seed_resolute_apt//ca-certificates:deb",
     target_compatible_with = LINUX_SEED_COMPATIBLE,
 )
 
@@ -132,38 +128,19 @@ py_binary(
     deps = [":build_dpkg_database_lib"],
 )
 
-# Every package unpacked into the seed, including transitive dependencies.
-_SEED_PACKAGES = {
-    "//bazel/core:linux_aarch64": RESOLVED_PACKAGES["arm64"],
-    "//bazel/core:linux_x86_64": RESOLVED_PACKAGES["amd64"],
-}
-
-# /var/lib/dpkg for those packages, so APT and dpkg in the guest see what is
-# installed and can upgrade or remove it.
+# /var/lib/dpkg for every package unpacked into the seed, so APT and dpkg in the
+# guest see what is installed and can upgrade or remove it.
 run_binary(
     name = "dpkg_database",
-    srcs = select({
-        setting: [str(p.control) for p in packages] + [str(p.data) for p in packages]
-        for setting, packages in _SEED_PACKAGES.items()
-    }),
+    srcs = ["@seed_resolute_apt//:packages"],
     outs = ["dpkg_database.tar"],
     args = [
         "--zstd",
         "$(execpath @zstd//:zstd_cli)",
         "--output",
         "$(execpath dpkg_database.tar)",
-    ] + select({
-        setting: [
-            arg
-            for package in packages
-            for arg in (
-                "--package",
-                "$(execpath %s)" % package.control,
-                "$(execpath %s)" % package.data,
-            )
-        ]
-        for setting, packages in _SEED_PACKAGES.items()
-    }),
+        "$(execpaths @seed_resolute_apt//:packages)",
+    ],
     target_compatible_with = LINUX_SEED_COMPATIBLE,
     tool = ":build_dpkg_database_bin",
     tools = ["@zstd//:zstd_cli"],
@@ -181,7 +158,7 @@ run_binary(
         ":dpkg_database",
         ":rootfs_files",
         ":seed_cacerts",
-        "@seed_resolute_apt//:flat",
+        "@seed_resolute_apt//:rootfs",
     ],
     outs = ["base_rootfs.ext4"],
     args = [
@@ -189,7 +166,7 @@ run_binary(
         "--arch",
     ] + SEED_ARCH_FLAG + [
         "--apt-tar",
-        "$(execpath @seed_resolute_apt//:flat)",
+        "$(execpath @seed_resolute_apt//:rootfs)",
         "--cacerts-tar",
         "$(execpath :seed_cacerts)",
         "--dpkg-database",
@@ -284,7 +261,7 @@ run_binary(
         ":dpkg_database",
         ":rootfs_files",
         ":seed_cacerts",
-        "@seed_resolute_apt//:flat",
+        "@seed_resolute_apt//:rootfs",
     ],
     outs = ["base_rootfs.tar"],
     args = [
@@ -292,7 +269,7 @@ run_binary(
         "--arch",
     ] + SEED_ARCH_FLAG + [
         "--apt-tar",
-        "$(execpath @seed_resolute_apt//:flat)",
+        "$(execpath @seed_resolute_apt//:rootfs)",
         "--cacerts-tar",
         "$(execpath :seed_cacerts)",
         "--dpkg-database",

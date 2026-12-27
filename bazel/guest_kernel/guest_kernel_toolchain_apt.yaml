@@ -1,0 +1,36 @@
+sources:
+  - urls: [https://snapshot.ubuntu.com/ubuntu/20260401T000000Z]
+    suites: [jammy, jammy-updates, jammy-security]
+    components: [main, universe]
+    architectures: [amd64]
+    # The lockfile pins every package by SHA-256.
+    allow_unsigned: true
+
+packages:
+  - bash
+  - bc
+  - binutils
+  - binutils-aarch64-linux-gnu
+  - bison
+  - coreutils
+  - diffutils
+  - dwarves
+  - findutils
+  - flex
+  - gcc
+  - gcc-aarch64-linux-gnu
+  - grep
+  - gzip
+  - libc6-dev
+  - libelf-dev
+  - libssl-dev
+  - m4
+  - make
+  - mawk
+  - openssl
+  - perl
+  - pkg-config
+  - python3
+  - sed
+  - tar
+  - xz-utils

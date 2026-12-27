@@ -21,6 +21,7 @@ pub use pick::{
     Layer, MAX_LAYERS, MappingsStart, PickError, Run, Settings, Start, gains_enough, pick_run,
 };
 pub use ports::{
-    BuildOutcome, BuildRequest, ClearRequest, Helper, LayerIds, LeastGain, Registry,
-    RegistryOutcome, RegistryRequest, SourceLayer, UploadOutcome, UploadRequest, Uploader,
+    BuildOutcome, BuildRequest, ClearRequest, Helper, LayerIds, LeastGain, RegisterOutcome,
+    Registry, RegistryOutcome, RegistryRequest, SourceLayer, UploadOutcome, UploadRequest,
+    Uploader,
 };
