@@ -185,6 +185,7 @@ async fn lock_activation_rollback_candidates_locks_the_sandbox_and_its_fenced_ex
             prior_lifecycle: "starting".to_string(),
             failure_message: Some("boot failed".to_string()),
             stay_stopped_upgrade: false,
+            first_execution: true,
         }]
     );
     // `FOR UPDATE OF s, execution`: both rows, so that even a key-share lock
@@ -321,5 +322,131 @@ async fn retire_rolled_back_execution_fences_on_the_generation_and_attempt() -> 
     let retired = execution_version(pool, execution.id).await?;
     assert!(!retire_rolled_back_execution(pool, sandbox_id, 4, "suspended", attempt).await?);
     assert_eq!(execution_version(pool, execution.id).await?, retired);
+    Ok(())
+}
+
+/// Failing a rolled-back create moves only a row still on the reporting node
+/// and outside the hold and delete lifecycles, and ends the create: its own
+/// finalize, which matches a `creating` row with no node, can no longer
+/// publish the sandbox as `started`.
+#[tokio::test(flavor = "current_thread")]
+async fn fail_rolled_back_create_moves_only_a_row_on_its_node_and_ends_the_create() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let node_id = insert_node(pool).await?;
+    let other_node = insert_node(pool).await?;
+    let read = async |sandbox_id| -> TestResult<(String, Option<NodeId>, Option<NodeId>)> {
+        let row = crate::get(pool, sandbox_id).await?.ok_or("no row")?;
+        Ok((row.lifecycle, row.active_node_id, row.target_node_id))
+    };
+    for (lifecycle, reporting_node, fails) in [
+        ("creating", node_id, true),
+        ("created", node_id, true),
+        ("creating", other_node, false),
+        ("quarantined", node_id, false),
+        ("deleting", node_id, false),
+    ] {
+        let (sandbox_id, _, attempt) = seed(pool, node_id, lifecycle).await?;
+        assert!(retire_rolled_back_execution(pool, sandbox_id, 4, "replaced", attempt).await?);
+        let before = read(sandbox_id).await?;
+        let mut tx = pool.begin().await?;
+        let failed =
+            crate::quarantine::fail_rolled_back_create(&mut *tx, reporting_node, sandbox_id)
+                .await?;
+        tx.commit().await?;
+        assert_eq!(failed, fails, "{lifecycle}");
+        let expected = if fails {
+            ("failed".to_owned(), None, Some(node_id))
+        } else {
+            before
+        };
+        assert_eq!(read(sandbox_id).await?, expected, "{lifecycle}");
+        if fails {
+            assert!(
+                !crate::create::finalize_created(
+                    pool,
+                    sandbox_id,
+                    "started",
+                    "on_node",
+                    Some(node_id),
+                    false,
+                    None,
+                )
+                .await?,
+                "{lifecycle}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// An execution is the sandbox's first when it has no other, or only the
+/// generation reserved for a warm-pool slot it never ran.
+#[tokio::test(flavor = "current_thread")]
+async fn a_candidate_is_the_first_execution_past_a_reserved_generation_only() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let node_id = insert_node(pool).await?;
+    let (only, _, only_attempt) = seed(pool, node_id, "started").await?;
+    let (restarted, _, restarted_attempt) = seed(pool, node_id, "started").await?;
+    insert_execution(pool, restarted, 1, "replaced", false, None).await?;
+
+    let reserved = insert_sandbox(pool, "started").await?;
+    assert!(
+        crate::k8s_executions::claim::retire_pool_reserved_generation(
+            pool,
+            reserved,
+            "sbx-reserved-g1",
+            "space-sandboxes",
+        )
+        .await?
+    );
+    sqlx::query(sql!(
+        "UPDATE sandboxes SET active_node_id = $2 WHERE id = $1"
+    ))
+    .bind(reserved)
+    .bind(node_id)
+    .execute(pool)
+    .await?;
+    let execution = insert_execution(pool, reserved, 4, "running", true, None).await?;
+    let reserved_attempt = SandboxActivationAttemptId::new();
+    sqlx::query(sql!(
+        "UPDATE sandbox_k8s_executions SET activation_attempt_id = $2 WHERE id = $1"
+    ))
+    .bind(execution.id)
+    .bind(reserved_attempt)
+    .execute(pool)
+    .await?;
+
+    let rows = [
+        (only, only_attempt),
+        (restarted, restarted_attempt),
+        (reserved, reserved_attempt),
+    ]
+    .map(|(id, attempt)| receipt(id, SandboxCleanupEpisodeId::new(), 4, attempt));
+    let mut tx = pool.begin().await?;
+    let candidates = lock_activation_rollback_candidates(
+        &mut *tx,
+        node_id,
+        serde_json::Value::Array(rows.into()),
+        SandboxTransitionReceiptKind::ActivationRollback,
+        "stopped",
+    )
+    .await?;
+    tx.rollback().await?;
+    let first = |id| {
+        candidates
+            .iter()
+            .find(|candidate| candidate.sandbox_id == id)
+            .map(|candidate| candidate.first_execution)
+    };
+    assert_eq!(
+        [first(only), first(restarted), first(reserved)],
+        [Some(true), Some(false), Some(true)]
+    );
     Ok(())
 }

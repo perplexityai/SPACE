@@ -802,10 +802,12 @@ async fn port_exposures(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<Vec<
 }
 
 /// An activation-rollback receipt that matches the active execution's
-/// generation and attempt moves the row to the receipt's `created`,
-/// `stopped` or `suspended` target out of every lifecycle but `quarantined`,
-/// `deleting` and the stored non-variants. The move unplaces the row, clears
-/// `active_node_id`, backfills an empty `target_node_id` from it, retires the
+/// generation and attempt moves the row to the receipt's `stopped` or
+/// `suspended` target out of every lifecycle but `quarantined`, `deleting`
+/// and the stored non-variants. A `created` target on the sandbox's first
+/// execution is a failed create and moves the row to `failed`, except out of
+/// `restoring`, `stopped` and `suspended`, which move to `created`. The move
+/// unplaces the row, clears `active_node_id`, backfills an empty `target_node_id` from it, retires the
 /// execution (`replaced`, or `suspended` for a suspended target, since this
 /// publishes with abandoned-restore retirement disabled), and
 /// resets the observation of open port exposures only. The candidate query
@@ -855,7 +857,12 @@ async fn activation_rollback_receipt_converges_its_target_out_of_every_live_life
         let mut expected = before.clone();
         let mut expected_exposures = exposures_before.clone();
         if converges {
-            expected.lifecycle = target.to_owned();
+            expected.lifecycle = match (target, stored) {
+                ("created", "restoring" | "stopped" | "suspended") => target,
+                ("created", _) => "failed",
+                _ => target,
+            }
+            .to_owned();
             expected.placement = "unplaced".to_owned();
             expected.active_node_id = None;
             expected.target_node_id = Some(node_id);

@@ -63,6 +63,36 @@ pub(super) struct ActivationRollbackCandidate {
     /// The receipt's execution is a stay-stopped runtime upgrade's: it
     /// records an upgrade and its claim targets `stopped`.
     pub(super) stay_stopped_upgrade: bool,
+    pub(super) first_execution: bool,
+}
+
+impl ActivationRollbackCandidate {
+    /// Whether the node gave up the sandbox's first start, so its create
+    /// failed. The receipt's `created` target alone doesn't say so: a restart
+    /// or a restore onto a fresh runtime rolls back to it too, and that
+    /// sandbox may have data to go back to, so its row converges to the
+    /// target as before. A `started` row can still be a create, one whose
+    /// caller stopped waiting before the node gave up.
+    fn fails_create(&self) -> bool {
+        self.target_state == SandboxTransitionTargetState::Created
+            && match self.prior_lifecycle {
+                SandboxLifecycle::Creating => true,
+                SandboxLifecycle::Restoring
+                | SandboxLifecycle::Stopped
+                | SandboxLifecycle::Suspended => false,
+                _ => self.first_execution,
+            }
+    }
+
+    /// The lifecycle the rollback leaves the sandbox in: `failed` for a failed
+    /// create, otherwise the receipt's target.
+    pub(super) fn resting_lifecycle(&self) -> SandboxLifecycle {
+        if self.fails_create() {
+            SandboxLifecycle::Failed
+        } else {
+            self.target_state.lifecycle()
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -282,6 +312,7 @@ pub(super) async fn select_activation_rollback_candidates(
         prior_lifecycle,
         failure_message,
         stay_stopped_upgrade,
+        first_execution,
     } in rows
     {
         // The stored column has no CHECK, so it can hold text no lifecycle
@@ -313,6 +344,7 @@ pub(super) async fn select_activation_rollback_candidates(
             prior_lifecycle,
             failure_message,
             stay_stopped_upgrade,
+            first_execution,
         });
     }
     Ok(candidates)
@@ -374,6 +406,10 @@ fn skip_non_canonical_stored_lifecycle(
 /// capture from the local bytes the teardown left; one on another node that
 /// stages its selected storage URI doesn't, and a later restore may select the
 /// capture.
+///
+/// The row converges to [`ActivationRollbackCandidate::resting_lifecycle`].
+/// A failed create keeps its retired execution, which names the pod: the
+/// create still waiting for it, or a later delete, finds the pod through it.
 pub(super) async fn apply_activation_rollback_candidates(
     conn: &mut Tx<'_>,
     node_id: NodeId,
@@ -431,14 +467,23 @@ pub(super) async fn apply_activation_rollback_candidates(
             applied.push(candidate);
             continue;
         }
-        let converged = pplx_space_sandbox_store::quarantine::converge_activation_rollback(
-            &mut *conn,
-            node_id,
-            candidate.sandbox_id,
-            candidate.target_state,
-            retires_restore,
-        )
-        .await
+        let converged = if candidate.fails_create() {
+            pplx_space_sandbox_store::quarantine::fail_rolled_back_create(
+                &mut *conn,
+                node_id,
+                candidate.sandbox_id,
+            )
+            .await
+        } else {
+            pplx_space_sandbox_store::quarantine::converge_activation_rollback(
+                &mut *conn,
+                node_id,
+                candidate.sandbox_id,
+                candidate.target_state,
+                retires_restore,
+            )
+            .await
+        }
         .map_err(|error| Status::internal(format!("converge activation rollback: {error}")))?;
         if !converged {
             return Err(Status::aborted(format!(

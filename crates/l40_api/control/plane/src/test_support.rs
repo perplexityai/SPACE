@@ -394,7 +394,8 @@ pub(crate) async fn seed_sandbox(
 /// quarantine hold marks a row on that node `quarantined`, the Kubernetes
 /// orphan reconciler quarantines an unplaced row whose running execution's pod
 /// is gone (leaving it with no active or target node), a node's activation
-/// rollback returns it to `created`, and a node census that omits a Direct row
+/// rollback returned it to `created` before receipt ingest failed such a row
+/// instead (rows it left can remain), and a node census that omits a Direct row
 /// tombstones it `deleted`. The rollback and the census start from a node and
 /// leave the row unplaced. A row the create finishes on a node has no
 /// `target_node_id`, and a `created` row keeps the node it rolled back from as

@@ -37,6 +37,11 @@ pub struct ActivationRollbackCandidateRow {
     /// targets the `stay_stopped_target_state` the caller passed: a
     /// stay-stopped runtime upgrade's execution.
     pub stay_stopped_upgrade: bool,
+    /// The receipt's execution is the sandbox's first: it has no other, apart
+    /// from a generation reserved for a warm-pool slot it never ran
+    /// ([`super::claim::retire_pool_reserved_generation`]), the only row whose
+    /// insert also terminates it.
+    pub first_execution: bool,
 }
 
 /// [`lock_activation_rollback_candidates`]'s statement.
@@ -53,6 +58,13 @@ const LOCK_ACTIVATION_ROLLBACK_CANDIDATES: &str = sql!(
                 execution.runtime_upgrade_operation_id IS NOT NULL
                     AND execution.activation_attempt_target_state = $4,
                 FALSE
+            ),
+            NOT EXISTS (
+                SELECT 1
+                  FROM sandbox_k8s_executions other
+                 WHERE other.sandbox_id = s.id
+                   AND other.id <> execution.id
+                   AND other.terminated_at IS DISTINCT FROM other.created_at
             )
        FROM sandboxes s
        JOIN jsonb_to_recordset($2::jsonb) AS input(
@@ -127,6 +139,7 @@ where
         String,
         Option<String>,
         bool,
+        bool,
     );
     // Acquire `FOR UPDATE OF s, execution` in a separate statement before checking
     // unsettled dispatches so READ COMMITTED takes a fresh snapshot.
@@ -184,6 +197,7 @@ where
                 prior_lifecycle,
                 failure_message,
                 stay_stopped_upgrade,
+                first_execution,
             )| ActivationRollbackCandidateRow {
                 sandbox_id,
                 receipt_id,
@@ -194,6 +208,7 @@ where
                 prior_lifecycle,
                 failure_message,
                 stay_stopped_upgrade,
+                first_execution,
             },
         )
         .collect())

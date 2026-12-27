@@ -4241,7 +4241,14 @@ async fn activation_rollback_receipts_converge_stable_targets_with_attempt_fence
         .await?;
         tx.commit().await?;
         assert_eq!(outcome.post_commit_events.len(), 1);
-        assert_eq!(sandbox_lifecycle(&db.pool, sandbox_id).await?, target);
+        // `created` is no resting state: a runtime that never started leaves
+        // a failed sandbox.
+        let resting = if target == "created" {
+            "failed"
+        } else {
+            target
+        };
+        assert_eq!(sandbox_lifecycle(&db.pool, sandbox_id).await?, resting);
         let record = sandbox_record(&db.pool, sandbox_id).await?;
         assert_eq!(record.placement, "unplaced");
         assert!(record.active_node_id.is_none());
