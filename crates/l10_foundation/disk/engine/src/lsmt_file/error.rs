@@ -43,6 +43,32 @@ pub enum ParentError {
     Mismatch { declared: Uuid, newest: Uuid },
 }
 
+/// Why the open of a sparse upper refuses a record of its index file that has a place in
+/// the data file. A sparse write goes to the place of its sector, whatever the index says,
+/// so a record of another place reads what a write of another sector put there. All the
+/// numbers are sectors. [`FileError::downcast_ref`] gives it.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SparseMappingError {
+    /// The place in the data file is not that of the sector of the disk.
+    #[error(
+        "the index file maps sector {logical} of a sparse upper to sector {physical} of the data file, not to sector {expected}"
+    )]
+    Displaced {
+        logical: u64,
+        physical: u64,
+        expected: u64,
+    },
+    /// The mapping does not end inside the image.
+    #[error(
+        "the index file has a mapping past the image of a sparse upper: {sectors} sectors at sector {logical} of an image of {image} sectors"
+    )]
+    PastImage {
+        logical: u64,
+        sectors: u32,
+        image: u64,
+    },
+}
+
 /// The error of the file layer.
 ///
 /// It prints as the message or the error it holds, with `{}` and with `{:#}`. The causes of
@@ -128,6 +154,12 @@ impl From<SysError> for FileError {
 
 impl From<ParentError> for FileError {
     fn from(err: ParentError) -> Self {
+        Self(Repr::Wrapped(Box::new(err)))
+    }
+}
+
+impl From<SparseMappingError> for FileError {
+    fn from(err: SparseMappingError) -> Self {
         Self(Repr::Wrapped(Box::new(err)))
     }
 }

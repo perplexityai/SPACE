@@ -15,7 +15,7 @@
 // see LICENSE-AgentENV.txt in this crate. Modified for SPACE by Perplexity AI.
 use super::helper::*;
 use super::types::*;
-use crate::lsmt_file::error::{Context, FileError, Result, bail, ensure};
+use crate::lsmt_file::error::{Context, FileError, Result, SparseMappingError, bail, ensure};
 use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
 use std::cmp::min;
@@ -296,6 +296,33 @@ impl AsyncWriteback {
             state.inflight.store(false, Ordering::Release);
         });
     }
+}
+
+/// A backed record of a sparse upper names the place of its own sector, after the header
+/// block, and ends inside the image of `image` sectors. The extents that stand for the
+/// records of an upper without an index file give such places by their construction.
+fn check_sparse_mapping(m: &SegmentMapping, image: u64) -> Result<(), SparseMappingError> {
+    let logical = m.offset();
+    if logical
+        .checked_add(u64::from(m.length()))
+        .is_none_or(|end| end > image)
+    {
+        return Err(SparseMappingError::PastImage {
+            logical,
+            sectors: m.length(),
+            image,
+        });
+    }
+    // No overflow: `logical` is inside the image, whose sectors are bytes of a `u64`.
+    let expected = HEADER_SIZE / ALIGNMENT + logical;
+    if m.moffset != expected {
+        return Err(SparseMappingError::Displaced {
+            logical,
+            physical: m.moffset,
+            expected,
+        });
+    }
+    Ok(())
 }
 
 struct PlannedHybridOp {
@@ -624,6 +651,10 @@ impl LSMTFile {
                                 m.moffset
                             );
                         };
+                        // Not in the ported source.
+                        if rw_layout == RwLayout::Sparse {
+                            check_sparse_mapping(&m, header.virtual_size.get() / ALIGNMENT)?;
+                        }
                         max_mapped_data_end = max_mapped_data_end.max(phys_end);
                         trailer_is_mapped |= phys_end > last_block_start;
                     }

@@ -11,7 +11,7 @@ use crate::lsmt_file::{
     LSMTFile, LayerInfo, RwLayout, create_file_rw, open_file_ro, open_file_rw,
     stack_files_unchecked,
 };
-use crate::lsmt_index::format::{DiskSegmentMapping, HeaderTrailer};
+use crate::lsmt_index::format::{DiskSegmentMapping, HeaderTrailer, NO_PHYSICAL_OFFSET};
 use crate::lsmt_index::index::SegmentMapping;
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -146,6 +146,68 @@ async fn open_refuses_a_record_of_the_header_block() {
              at sector 0",
         );
     }
+}
+
+/// A sparse write goes to the place of its sector, so a record of logical sector 0 at
+/// physical sector 9 would read what a write of sector 1 puts there. The record is added
+/// after the open, so that the stack is what reads it.
+#[tokio::test]
+async fn a_stack_refuses_a_sparse_record_of_the_place_of_another_sector() {
+    let dir = TempDir::new().unwrap();
+    let base = write_layer(&dir, "base", MIB, &[(4096, 1)], Uuid::now_v7(), None);
+    let lower = open_file_ro(base).await.unwrap();
+    let upper = Upper::created(SPARSE, MIB).await;
+    let file = upper.open(vec![]).await.unwrap();
+    upper.write_records(&[SegmentMapping::new(0, 1, 9, false, 0)]);
+
+    assert_message(
+        &refused(stack_files_unchecked(file, &lower).await.map(drop)),
+        "the index file maps sector 0 of a sparse upper to sector 9 of the data file, not \
+         to sector 8",
+    );
+}
+
+#[tokio::test]
+async fn open_takes_only_the_places_of_its_own_sectors_for_a_sparse_upper() {
+    let image = MIB / 512;
+    for (record, message) in [
+        // A zeroed mapping that keeps a place is written in that place too.
+        (
+            SegmentMapping::new(0, 8, 16, true, 0),
+            "the index file maps sector 0 of a sparse upper to sector 16 of the data file, \
+             not to sector 8"
+                .to_owned(),
+        ),
+        (
+            SegmentMapping::new(image, 8, image + 8, false, 0),
+            format!(
+                "the index file has a mapping past the image of a sparse upper: 8 sectors at \
+                 sector {image} of an image of {image} sectors"
+            ),
+        ),
+        (
+            SegmentMapping::new(image - 1, 2, image + 7, false, 0),
+            format!(
+                "the index file has a mapping past the image of a sparse upper: 2 sectors at \
+                 sector {} of an image of {image} sectors",
+                image - 1
+            ),
+        ),
+    ] {
+        let upper = Upper::created(SPARSE, MIB).await;
+        // Room for the record that lies past the image.
+        upper.set_data_len(BLOCK + MIB + BLOCK);
+        upper.write_records(&[record]);
+        assert_message(&refused(upper.open(vec![]).await), &message);
+    }
+
+    // The last sector of the image, and a mapping that keeps no place.
+    let upper = Upper::created(SPARSE, MIB).await;
+    upper.write_records(&[
+        SegmentMapping::new(image - 1, 1, image + 7, false, 0),
+        SegmentMapping::new(0, 8, NO_PHYSICAL_OFFSET, true, 0),
+    ]);
+    upper.open(vec![]).await.unwrap();
 }
 
 #[tokio::test]
