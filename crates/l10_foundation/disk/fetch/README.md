@@ -3,6 +3,7 @@
 Makes the files of a volume's sealed layers be in the volume's folder before
 the volume is served. The bytes come from a `LayerSource` of the caller. This
 crate holds no key, opens no connection and takes no lock of a volume.
+A caller holds the volume's lock for as long as the call's future lives.
 
 ```rust,ignore
 pub async fn fetch_layers(
