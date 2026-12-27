@@ -223,7 +223,7 @@ async fn the_stand_in_records_a_merge_at_its_own_place_for_a_writer_only() {
     let stack = tx.layer_stack(merged.id).await.unwrap();
     assert_eq!(stack[0].storage, placed(w.org, w.volume, &merged));
     // Only registered, so in no volume's list.
-    let page = tx.layers_to_back_up(w.node.as_uuid(), None, 10).await;
+    let page = tx.layers_to_back_up(merged.source_node_id, None, 10).await;
     assert_eq!(page.unwrap().layers, []);
 }
 
@@ -285,6 +285,14 @@ async fn a_start_report_is_whole_before_it_is_a_repeat() {
     assert!(bad(w.report(&mut tx, &results[..1]).await));
     let again = w.report(&mut tx, &results).await.unwrap();
     assert_eq!(again, MountAnswer::AlreadyDone);
+    let vm = w.node.to_string();
+    let other = tx
+        .report_start_mounts(w.sandbox, NodeId::new(), &vm, StartOf::Create, &results)
+        .await;
+    assert!(matches!(
+        other,
+        Err(StepError::Refused(Refusal::NotOnSandboxNode { .. }))
+    ));
 }
 
 #[tokio::test]

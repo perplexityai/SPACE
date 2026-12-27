@@ -1373,6 +1373,7 @@ impl State {
                     })
             })
         };
+        self.placed_on(sandbox_id, node_id)?;
         if rows.iter().all(told)
             && (!failed || !rows.iter().any(ends))
             && !superseded
@@ -1380,7 +1381,6 @@ impl State {
         {
             return Ok(MountAnswer::AlreadyDone);
         }
-        self.placed_on(sandbox_id, node_id)?;
         if !rows.iter().all(open) {
             return Ok(MountAnswer::AttachmentEnded);
         }
