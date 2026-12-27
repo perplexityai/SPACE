@@ -1665,13 +1665,12 @@ async fn no_command_is_sent_again_after_a_lost_completion() {
 
 #[tokio::test]
 async fn a_lost_completion_confirms_nothing() {
-    // A delete keeps the number. The handle does not refuse a second delete,
-    // although a caller must not send one (see `del_dev`).
-    let mut ctrl = ctrl_of(7, [lost(), Reply::completes(0)]);
+    // A delete keeps the number, and the handle sends no second delete.
+    let mut ctrl = ctrl_of(7, [lost()]);
     ctrl.del_dev().await.unwrap_err();
     assert_eq!(dev_info_fields(&ctrl.dev_info), built(7));
-    ctrl.del_dev().await.unwrap();
-    assert_eq!(ctrl.port.sent(), vec![bare(DEL_DEV, 7, 0); 2]);
+    ctrl.del_dev().await.unwrap_err();
+    assert_eq!(ctrl.port.sent(), vec![bare(DEL_DEV, 7, 0)]);
 
     // Neither way to start a device counts.
     let mut ctrl = ctrl_of(7, [lost()]);
@@ -1746,12 +1745,12 @@ async fn a_delete_that_the_kernel_did_not_act_on_lets_an_earlier_update_size_sen
 #[tokio::test]
 async fn a_delete_that_may_have_happened_keeps_an_earlier_update_size_unsent() {
     // No answer, and a refusal after an EINTR: the driver may have marked
-    // the device. A later refused delete does not lift it.
+    // the device. A later delete does not lift it.
     let eintr = Reply::completes(-libc::EINTR);
     for (script, deletes) in [
         (vec![lost()], 1),
-        (vec![lost(), Reply::completes(-libc::EPERM)], 2),
-        (vec![eintr, Reply::completes(-libc::EPERM)], 1),
+        (vec![lost()], 2),
+        (vec![eintr, Reply::completes(-libc::EPERM)], 2),
     ] {
         let commands = script.len();
         let mut ctrl = started(script);
@@ -2038,4 +2037,64 @@ async fn end_user_recovery_is_lost_when_the_command_sent_again_after_eintr_is_no
     assert_lost(&error, CtrlOp::EndUserRecovery, text);
     assert_eq!(ctrl.port.sent().len(), 2);
     assert_not_started(&ctrl.update_size(8).await.unwrap_err());
+}
+
+#[tokio::test]
+async fn an_add_dev_after_a_delete_sends_the_settings_and_nothing_that_the_kernel_wrote() {
+    let mut ctrl = ctrl_of(
+        u32::MAX,
+        [
+            Reply::writes(&dev_info_bytes(KERNEL_WROTE)),
+            Reply::writes(&dev_info_bytes(KERNEL_WROTE)),
+            Reply::completes(0),
+            Reply::writes(&dev_info_bytes(KERNEL_WROTE)),
+        ],
+    );
+    ctrl.add_dev().await.unwrap();
+    ctrl.get_dev_info().await.unwrap();
+    ctrl.del_dev().await.unwrap();
+    ctrl.add_dev().await.unwrap();
+    let sent = ctrl.port.sent();
+    assert_eq!(sent[3].op, ADD_DEV);
+    assert_eq!(sent[3].payload, dev_info_bytes(built(u32::MAX)));
+}
+
+#[tokio::test]
+async fn a_delete_that_finds_no_device_gives_up_the_id_and_blocks_an_older_resize() {
+    let mut ctrl = ctrl_of(
+        u32::MAX,
+        [
+            Reply::writes(&dev_info_bytes(KERNEL_WROTE)),
+            Reply::completes(0),
+            Reply::completes(-libc::ENODEV),
+        ],
+    );
+    ctrl.add_dev().await.unwrap();
+    ctrl.start_dev().await.unwrap();
+    let resize = ctrl.update_size(8);
+    let error = ctrl.del_dev().await.unwrap_err();
+    assert_refused(&error, CtrlOp::DelDev, libc::ENODEV, "del_dev ctrl request");
+    let error = resize.await.unwrap_err();
+    assert_no_device(&error, CtrlOp::UpdateSize, "update_size needs a device id");
+    let error = ctrl.del_dev().await.unwrap_err();
+    assert_no_device(&error, CtrlOp::DelDev, "del_dev needs a device id");
+    assert_eq!(ctrl.port.sent().len(), 3);
+}
+
+#[tokio::test]
+async fn a_first_add_dev_with_no_answer_gives_up_the_id_of_the_builder() {
+    let lost = Reply::completes(0).and_is_lost();
+    for reply in [ebadf(), lost] {
+        let mut ctrl = ctrl_of(7, [reply]);
+        ctrl.add_dev().await.unwrap_err();
+        assert_eq!(dev_info_fields(&ctrl.dev_info), built(u32::MAX));
+    }
+
+    // Dropped while the command is in flight.
+    let mut ctrl = ctrl_of(7, [Reply::completes(0).later()]);
+    let mut call = Box::pin(ctrl.add_dev());
+    let poll = call.as_mut().poll(&mut Context::from_waker(Waker::noop()));
+    assert!(matches!(poll, Poll::Pending));
+    drop(call);
+    assert_eq!(dev_info_fields(&ctrl.dev_info), built(u32::MAX));
 }

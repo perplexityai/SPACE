@@ -98,7 +98,8 @@ Test names are module paths in this crate.
    its command complete (items 3 and 18).
    Test: `ctrl::added_tests::the_port_keeps_the_reply_buffer_of_a_dropped_call_until_the_completion`.
 3. It follows from item 2 that a dropped `add_dev` or `get_dev_info` leaves the
-   device info of the handle as it was. After a dropped `add_dev` the handle
+   device info of the handle as it was, except that a dropped `add_dev` can
+   take the device id from it (item 18). After a dropped `add_dev` the handle
    does not hold the id that the kernel chose. A handle of the default builder
    then has no device id, and its device commands are refused (item 19).
    Tests: `ctrl::added_tests::a_dropped_add_dev_leaves_the_handle_without_the_id_that_the_kernel_chose`
@@ -132,7 +133,7 @@ Test names are module paths in this crate.
    `Submit` and `Request` keep the cause and its errno. No command is sent again
    after a `Lost`. A `Lost` confirms nothing: `del_dev` keeps the device id, and
    `start_dev` and `end_user_recovery` do not count as succeeded. After an
-   `add_dev` with an id that the kernel chose, the handle does not know the
+   `add_dev` of a handle that held no device, the handle does not know the
    device (item 25). `WaitForDevError` tells an
    open that a later try does not change (`Open`) from a node that did not
    appear (`NotAccessible`).
@@ -200,20 +201,33 @@ Test names are module paths in this crate.
     deletes that new device. This crate cannot tell. No test covers that case.
     After a `del_dev` that fails with `CtrlError::Lost`, the caller must not
     call `stop_dev` or `del_dev` again on the handle, because the number may
-    by then belong to another device. The handle does not refuse the call.
+    by then belong to another device. After such a delete, one that was refused
+    after an `EINTR` answer or one that was dropped, the handle sends neither
+    command and fails them with `Lost`, until an `add_dev` of the handle
+    succeeds.
     Tests: `ctrl::added_tests::del_dev_takes_enodev_after_eintr_as_a_device_that_is_deleted`,
     `ctrl::added_tests::del_dev_after_eintr_fails_with_any_errno_but_enodev`
     and `ctrl::added_tests::del_dev_fails_with_the_errno_of_any_other_result`.
+    After an `ENODEV` answer to the first command the handle has no device id,
+    and an `update_size` future of that device sends nothing.
+    Test: `ctrl::added_tests::a_delete_that_finds_no_device_gives_up_the_id_and_blocks_an_older_resize`.
 18. An `add_dev` that the kernel refuses leaves the handle with the device
-    info that it had. Upstream's handle keeps what the kernel wrote. The device
-    id stays, and a started device stays started, if an earlier `add_dev` of
-    the handle succeeded and no `del_dev` since then may have deleted the
+    info that it had, except that it can lose the device id. Upstream's handle
+    keeps what the kernel wrote. The device id stays, and a started device
+    stays started, if an earlier `add_dev` of the handle succeeded and no `del_dev` since then may have deleted the
     device. Else the device id is `u32::MAX`, which is no id, and a later
     `add_dev` of the handle asks the kernel to choose the id, also when the
     builder had set one. That includes a handle that was built with the id of
-    a device and only started or recovered it. An `add_dev` that is not sent
-    leaves the handle unchanged, as does one that is dropped or ends in `Lost`.
-    Tests: `ctrl::added_tests::add_dev_that_the_kernel_refuses_leaves_the_handle_without_a_device_id`,
+    a device and only started or recovered it. An `add_dev` that is not sent,
+    is dropped or ends in `Lost` leaves no device id either, unless the handle
+    added or started the device of that id and no `del_dev` since then may have
+    deleted it.
+    Each `ADD_DEV` sends the settings and the owner tag of the builder. It
+    sends no state and nothing else that the kernel wrote into an earlier
+    answer, because the kernel copies all of what it is given.
+    Tests: `ctrl::added_tests::a_first_add_dev_with_no_answer_gives_up_the_id_of_the_builder`,
+    `ctrl::added_tests::an_add_dev_after_a_delete_sends_the_settings_and_nothing_that_the_kernel_wrote`,
+    `ctrl::added_tests::add_dev_that_the_kernel_refuses_leaves_the_handle_without_a_device_id`,
     `ctrl::added_tests::an_add_dev_after_a_refused_one_asks_the_kernel_to_choose_the_id`,
     `ctrl::added_tests::add_dev_that_is_not_sent_leaves_the_device_info`
     and `ctrl::added_tests::a_second_add_dev_that_fails_keeps_the_device_of_the_handle`.
@@ -281,8 +295,9 @@ Test names are module paths in this crate.
     still has its number.
     Each device of a handle has a flag, which `del_dev` sets before that
     command and which the future checks under the same lock that it holds
-    while the port takes its command. A delete that the kernel refused, or
-    that was not sent, restores the flag, unless an `EINTR` came first. A
+    while the port takes its command. A delete that was not sent, or that
+    the kernel refused with an errno other than `ENODEV`, restores the flag,
+    unless an `EINTR` came first. A
     delete that is dropped after its first poll, or that ends in `Lost`, leaves
     it set, and so does a later delete that is refused.
     Tests: `ctrl::added_tests::a_del_dev_that_succeeds_leaves_the_handle_without_a_device_id`,
@@ -295,8 +310,8 @@ Test names are module paths in this crate.
     `ctrl::added_tests::a_new_device_of_the_handle_can_be_resized_after_a_delete`,
     `ctrl::added_tests::a_delete_dropped_before_its_first_poll_changes_nothing`,
     and the two examples of `dev_info`.
-25. After a `Lost` the kernel may have acted. After an `add_dev` with an id that
-    the kernel chose, nothing in this crate finds that device again. The way to
+25. After a `Lost` the kernel may have acted. After an `add_dev` that left the
+    handle with no id, nothing in this crate finds that device again. The way to
     find it belongs to the unit of work that adds the port on a real ring.
     After a `start_user_recovery` that ends in `Lost` on or after an `EINTR`,
     the recovery may or may not have begun.
