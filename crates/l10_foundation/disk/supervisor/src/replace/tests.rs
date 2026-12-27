@@ -3070,6 +3070,46 @@ async fn a_flush_failure_told_between_a_new_attach_and_its_entry_is_on_disk() {
 }
 
 #[tokio::test]
+async fn an_old_failure_that_one_read_missed_starts_no_program_on_the_file() {
+    let rig = Rig::new();
+    let (supervisor, _) = rig.start().await;
+    let spec = rig.spec(1);
+    supervisor.serve(spec.clone()).await.unwrap();
+    supervisor.stop(spec.id, StopMode::Forced).await.unwrap();
+    let record = rig.record(spec.id).unwrap();
+    let directory = rig.config.directory_of(spec.id);
+    let dir = RecordDir::open(&directory).unwrap();
+    dir.rest(&record.identity(), record.write.id).unwrap();
+    let mut again = next(&rig, &spec, 3001);
+    again.write = spec.write.clone();
+    again.bind_counter += 1;
+    let reached = stop_at(&supervisor, Cut::AttachWritten);
+    let one = supervisor.clone();
+    let attach = tokio::spawn(async move { one.serve(again).await });
+    reached.notified().await;
+    // The read after the change finds no record; the next one does.
+    let (file, aside) = (directory.join(RECORD_FILE), directory.join("aside"));
+    std::fs::rename(&file, &aside).unwrap();
+    let serve = (record.device_id, record.owner_tag);
+    supervisor.inner.note_flush_failed(spec.id, serve);
+    let recorded = stop_at(&supervisor, Cut::ReplaceRecorded);
+    supervisor.inner.go.notify_one();
+    recorded.notified().await;
+    std::fs::rename(&aside, &file).unwrap();
+    *lock(&supervisor.inner.stop_at) = None;
+    rig.calls();
+    supervisor.inner.go.notify_one();
+    attach.await.unwrap().unwrap_err();
+    let calls = rig.calls();
+    assert!(
+        !calls.iter().any(|call| call.starts_with("start ")),
+        "{calls:?}"
+    );
+    let phase = rig.record(spec.id).unwrap().phase;
+    assert_eq!(phase, Phase::Failed(FailReason::FlushFailed));
+}
+
+#[tokio::test]
 async fn a_sync_that_a_close_keeps_from_its_device_says_closed() {
     let rig = Rig::new();
     let (supervisor, _) = rig.start().await;

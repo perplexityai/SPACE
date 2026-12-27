@@ -699,7 +699,11 @@ impl Inner {
     /// Writes a failed flush of an earlier serve of the record's write file,
     /// when one is noted, and then refuses the start. The caller holds the
     /// volume's lock and no gate of a step that writes.
-    async fn refuse_lost_flush(&self, volume: Uuid, record: &Record) -> Result<(), Error> {
+    pub(crate) async fn refuse_lost_flush(
+        &self,
+        volume: Uuid,
+        record: &Record,
+    ) -> Result<(), Error> {
         let serve = (record.device_id, record.owner_tag);
         if !self.flush_failed(volume, serve) {
             return Ok(());

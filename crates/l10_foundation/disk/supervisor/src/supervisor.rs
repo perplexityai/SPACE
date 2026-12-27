@@ -1768,6 +1768,8 @@ impl Inner {
             boot_id: self.config.boot_id.clone(),
         };
         let serve = (record.device_id, record.owner_tag);
+        // No program opens a write file that is known to have lost a flush.
+        self.refuse_lost_flush(volume, &record).await?;
         let deadline = after(self.config.start_limit);
         let mut started = match self.step(within(deadline, self.host.start(&spec))).await? {
             Some(Ok(())) => {
