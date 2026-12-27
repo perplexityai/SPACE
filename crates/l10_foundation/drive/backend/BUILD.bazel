@@ -65,6 +65,9 @@ space_rust_test(
         "//crates/l10_foundation/reflink:lib": "pplx_space_reflink",
         "//crates/test_support/test/env:lib": "pplx_space_test_env",
     },
+    # The host test job also runs ignored tests. This one is run by hand, on a
+    # block device that the job does not give.
+    args = ["--skip=block::tests::a_block_device_of_the_kernel_is_pinned_with_its_size"],
     crate_features = ["default"],
     crate_name = "pplx_space_drive_backend",
     crate_root = "src/lib.rs",
