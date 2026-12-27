@@ -2651,14 +2651,20 @@ async fn a_rest_waits_for_a_sync_in_flight_and_its_failure_wins() {
     while rig.sync.syncs.asked.load(SeqCst) < 1 {
         tokio::task::yield_now().await;
     }
-    let two = supervisor.clone();
-    let sync = tokio::spawn(async move { two.sync_device(volume, Duration::MAX).await });
+    // The second sync has to join before the first ends: a rest takes none
+    // after its own.
+    let sync = sync_before_it_joins(&supervisor, volume).await;
+    supervisor.inner.go.notify_one();
     settle().await;
     // The sync of the rest ends well; the one behind it hangs.
     rig.sync.syncs.release.notify_one();
-    while rig.sync.syncs.asked.load(SeqCst) < 2 {
-        tokio::task::yield_now().await;
-    }
+    let second_asked = async {
+        while rig.sync.syncs.asked.load(SeqCst) < 2 {
+            tokio::task::yield_now().await;
+        }
+    };
+    let asked = tokio::time::timeout(10 * SECOND, second_asked).await;
+    asked.expect("the second sync did not ask the device");
     idle().await;
     assert!(!rig.record(volume).unwrap().at_rest);
     assert!(!rest.is_finished());
