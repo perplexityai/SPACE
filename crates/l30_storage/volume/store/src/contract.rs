@@ -1334,13 +1334,18 @@ pub trait VolumeSteps: Send {
     /// volume first ([`Self::fail_mount`]), in the same transaction; a
     /// refusal is a [`KeptAttachment`] in the answer, not an error.
     ///
-    /// With [`EndProof::MachineLost`] a writable attachment stays open
-    /// ([`KeptAttachment`]). Where a mount into a running
-    /// sandbox failed with an unknown outcome, or after the disk was in, the
-    /// guest may have written: only the node's word that it holds nothing
-    /// unsaved ([`EndProof::NodeHoldsNothing`]) ends it. A writable
-    /// attachment under which a mount had an unknown outcome is kept by every
-    /// other proof too.
+    /// [`EndProof::NodeHoldsNothing`] ends any open attachment it is given.
+    /// With [`EndProof::MachineLost`] a writable attachment on a volume whose
+    /// delete is not asked for stays open ([`KeptAttachment`]), whatever its
+    /// mounts said. [`EndProof::AttachNeverSent`] and
+    /// [`EndProof::AttachFailedNeverMounted`] keep an attachment under which a
+    /// mount worked, and a writable one under which a mount had an unknown
+    /// outcome.
+    ///
+    /// The start report ([`Self::report_start_mounts`]) takes no proof and
+    /// does not ask about an unknown outcome: a failed one ends an attachment
+    /// of this VM on a volume never in use, also where an outcome is
+    /// [`MountFailure::AttachOutcomeUnknown`].
     ///
     /// The store does not check that a save happened and cannot prove that the
     /// VM did not run after one. The caller ends an attachment only after its
