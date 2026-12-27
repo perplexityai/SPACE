@@ -1751,7 +1751,10 @@ async fn random_stacks_of_layers_of_different_sizes_agree_with_a_plain_model() {
         lower
             .seek_data(0, MODEL_SECTORS * SECTOR, &mut found)
             .unwrap();
-        assert_eq!(sectors_of(&found), model_data(&model), "seek {round}");
+        // A layer of size 0 can have data past the size of the stack: a seek ends there.
+        let mut inside = model_data(&model);
+        inside.retain(|sector| *sector < size_of_stack);
+        assert_eq!(sectors_of(&found), inside, "seek {round}");
         // One layer at a time gives the index of all of them at once.
         assert_eq!(
             stacked.unwrap().mappings(),

@@ -151,6 +151,9 @@ impl LSMTReadOnlyFile {
     }
 
     pub fn seek_data(&self, begin: u64, end: u64, segs: &mut Vec<Segment>) -> Result<usize> {
+        // Not in the ported source, which looks up to `end`: past the virtual size there is
+        // nothing to read, and a large `end` takes many queries.
+        let end = end.min(self.virtual_size);
         if end <= begin {
             return Ok(0);
         }

@@ -905,6 +905,9 @@ async fn break_10_seek_data_takes_offsets_inside_a_sector_and_is_cut_at_the_size
     let mut segments = Vec::new();
     assert_eq!(ro.seek_data(0, MIB, &mut segments).unwrap(), 1);
     assert_eq!(segments, [Segment::new(8, 8)]);
+    let mut segments = Vec::new();
+    assert_eq!(ro.seek_data(0, u64::MAX, &mut segments).unwrap(), 1);
+    assert_eq!(segments, [Segment::new(8, 8)]);
     assert!(ro.read_at(32768, BLOCK).await.unwrap().is_empty());
 }
 
