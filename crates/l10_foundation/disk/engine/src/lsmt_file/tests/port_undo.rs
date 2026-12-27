@@ -1037,7 +1037,7 @@ async fn an_undo_that_stops_between_two_of_its_steps_is_made_again() {
 #[tokio::test]
 async fn an_undo_mends_a_torn_header_after_a_failed_write_left_a_part_of_a_sector() {
     for part in [1, 513] {
-        let mut w = written(LOG).await;
+        let w = written(LOG).await;
         w.data.torn.store(part, Ordering::SeqCst);
         refused(w.file.write_at(32768, &pattern(4096, 9)).await);
         let (data_len, index_len) = w.file.sync_for_undo(LIMIT).await.unwrap();
