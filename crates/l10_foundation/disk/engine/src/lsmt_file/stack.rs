@@ -418,8 +418,7 @@ pub(super) async fn verify_layer_order(
         }
 
         let size = layer.size().await?;
-        // The trailer, not the header: a seal can write another parent into the
-        // trailer only.
+        // The trailer. An open refuses a layer whose header names another parent.
         let ht = verify_ht(layer, true, size).await?;
         parent_uuid = parse_uuid_field(&ht.parent_uuid).filter(|u| !u.is_nil());
         if i + 1 < layers.len() {

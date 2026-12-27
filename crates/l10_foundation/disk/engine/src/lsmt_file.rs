@@ -21,7 +21,7 @@ pub use helper::{
 };
 pub use layer_digest::meta_sha256;
 pub use readonly::LSMTReadOnlyFile;
-pub use readwrite::{LSMTFile, UndoSyncError, undo_unfinished_seal};
+pub use readwrite::{LSMTFile, SealSyncError, UndoSyncError, undo_unfinished_seal};
 pub use stack::{
     BoundedOpenError, MappingsRefused, create_file_rw, open_file_rw, open_files_ro_within,
     stack_files_owned, stack_files_owned_unchecked, stack_on_files_ro,

@@ -76,6 +76,8 @@ mod port_seal_mends;
 #[cfg(target_os = "linux")]
 mod port_seal_onto;
 #[cfg(target_os = "linux")]
+mod port_seal_power;
+#[cfg(target_os = "linux")]
 mod port_seal_proof;
 #[cfg(target_os = "linux")]
 mod port_seal_stream;
@@ -95,6 +97,8 @@ mod port_undo_cut;
 mod port_undo_dropped;
 #[cfg(target_os = "linux")]
 mod port_undo_guards;
+#[cfg(target_os = "linux")]
+mod port_undo_power;
 #[cfg(target_os = "linux")]
 mod port_version;
 pub(crate) mod probe;

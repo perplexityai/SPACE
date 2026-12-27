@@ -87,6 +87,11 @@ impl Gate {
     fn let_go(&self, call: Call) {
         self.door(call).release.notify_one();
     }
+
+    /// Takes back a `hold_next` that no call has met.
+    fn hold_none(&self, call: Call) {
+        self.door(call).hold_next.store(0, Ordering::SeqCst);
+    }
 }
 
 #[async_trait]
@@ -266,6 +271,8 @@ async fn sync_for_undo_during_a_seal_waits_for_it_and_gives_no_length() {
             Some(ends(&mut late, "a call that passed the freeze").await)
         } else {
             assert!(run_a_while(&mut late).await.is_none(), "{layout:?}");
+            // The next sync is that of the seal.
+            data.hold_none(Call::Sync);
             None
         };
         data.let_go(Call::Write);

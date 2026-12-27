@@ -1,18 +1,21 @@
 //! Tests of `close_seal_and_reopen`, `close_seal_onto_lowers` and `close_seal_onto` beyond
 //! those of the source.
 
-use super::port_readonly::write_layer;
+use super::port_readonly::{chain, write_layer};
 use super::port_readwrite_open::{MIB, Upper, assert_message, refused};
 use super::port_readwrite_write::{LAYOUTS, pattern};
 use super::port_undo::{Call, Gate};
 use super::sealed::{open_file_ro, open_files_ro};
 use crate::lsmt_file::backend::local::LocalFile;
-use crate::lsmt_file::error::{FileError, FileErrorKind, Result, SealedNotReopenedError, bail};
+use crate::lsmt_file::error::{
+    FileError, FileErrorKind, Result, SealError, SealedNotReopenedError, bail,
+};
 use crate::lsmt_file::io::virtual_file::VirtualFile;
 use crate::lsmt_file::stack::stack_files_from;
 use crate::lsmt_file::{
-    LSMTFile, LSMTFileType, LSMTReadOnlyFile, LayerInfo, MAX_STACK_LAYERS, RwLayout,
-    create_file_rw, open_file_rw, stack_files, stack_files_unchecked, undo_unfinished_seal,
+    self, LSMTFile, LSMTFileType, LSMTReadOnlyFile, LayerInfo, MAX_STACK_LAYERS, RwLayout,
+    SealProof, SealedLayer, create_file_rw, open_file_rw, stack_files, stack_files_unchecked,
+    undo_unfinished_seal,
 };
 use crate::lsmt_index::format::HeaderTrailer;
 use crate::lsmt_index::index::ReadOnlyIndex;
@@ -20,6 +23,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use sha2::{Digest, Sha256};
 use std::error::Error;
+use std::mem::size_of;
 use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -312,15 +316,10 @@ async fn an_unread_id_of_a_lower_layer_refuses_before_the_seal() {
 /// The uuid fields that name no layer: empty, the nil uuid and other text.
 const NO_UUID: [&[u8]; 3] = [b"", b"00000000-0000-0000-0000-000000000000", b"not a uuid"];
 
-/// Two layers, newest first, where the uuid field of layer `bad` is `field`, in its header
-/// and in its trailer as a writer makes them.
-async fn with_no_uuid(dir: &TempDir, bad: usize, field: &[u8]) -> LSMTReadOnlyFile {
-    let one = Uuid::from_u128(1);
-    let bottom = write_layer(dir, "bottom", MIB, &[(0, 1)], one, None);
-    let two = Uuid::from_u128(2);
-    let top = write_layer(dir, "top", MIB, &[(4096, 2)], two, Some(one));
-    let path = dir.path().join(["top.data", "bottom.data"][bad]);
-    let mut bytes = std::fs::read(&path).unwrap();
+/// Sets the uuid field of the header and of the trailer in `path` to `field`, as a writer
+/// makes them.
+fn set_uuid_field(path: &std::path::Path, field: &[u8]) {
+    let mut bytes = std::fs::read(path).unwrap();
     for at in [0, bytes.len() - BLOCK_LEN] {
         let block = &mut bytes[at..at + size_of::<HeaderTrailer>()];
         let mut changed = HeaderTrailer::read_from_bytes(block).unwrap();
@@ -328,58 +327,30 @@ async fn with_no_uuid(dir: &TempDir, bad: usize, field: &[u8]) -> LSMTReadOnlyFi
         changed.uuid[..field.len()].copy_from_slice(field);
         block.copy_from_slice(changed.as_bytes());
     }
-    std::fs::write(&path, bytes).unwrap();
-    let layers: [Arc<dyn VirtualFile>; 2] = [bottom, top];
-    open_files_ro(&layers).await.unwrap()
+    std::fs::write(path, bytes).unwrap();
 }
 
-/// The call is refused, both files of the write file stay as they were and it takes
-/// writes, for the top and for the bottom layer, given by `stack_files` and by `open`.
+/// No proof has a nil uuid, so no open of the library takes a layer whose uuid field names
+/// none: `open` of it is refused, also with the uuid that the layer had.
+async fn assert_refused_at_open(file: Arc<dyn VirtualFile>, had: Uuid) {
+    let file_size = file.size().await.unwrap();
+    let proof = SealProof::new(had, file_size).unwrap();
+    let error = refused(lsmt_file::open_file_ro(SealedLayer { file, proof }).await);
+    let want = SealError::OtherLayer { sealed: had }.to_string();
+    assert!(chain(&error).contains(&want), "{}", chain(&error));
+}
+
+/// The top and the bottom one of two layers, where the uuid field is `field`, are refused.
 async fn refused_for_a_lower_layer_with_the_uuid_field(field: &[u8]) {
-    for bad in [0, 1] {
-        for given_to_open in [false, true] {
-            let about = format!("layer {bad}, given to open: {given_to_open}");
-            let dir = tempfile::tempdir().unwrap();
-            let lower = with_no_uuid(&dir, bad, field).await;
-            let upper = Upper::new();
-            let mut info = upper.info(RwLayout::LogStructured, MIB);
-            info.uuid = Uuid::now_v7();
-            info.parent_uuid = Some(Uuid::from_u128(2));
-            let plain = create_file_rw(info).await.unwrap();
-            let file = if given_to_open {
-                drop(plain);
-                LSMTFile::open(
-                    upper.data.clone(),
-                    Some(upper.index.clone()),
-                    lower.index_view(),
-                    lower.layers.clone(),
-                )
-                .await
-                .unwrap()
-            } else {
-                stack_files_unchecked(plain, &lower).await.unwrap()
-            };
-            file.write_at(8192, &block(6)).await.unwrap();
-            let files = || {
-                let data = std::fs::read(upper.data_path()).unwrap();
-                (data, std::fs::read(upper.index_path()).unwrap())
-            };
-            let before = files();
-
-            assert_message(
-                &refused(file.close_seal_onto_lowers().await),
-                &format!(
-                    "close_seal_onto_lowers: lower layer {bad}, counted from the top, has no \
-                     uuid: its uuid field is empty, no uuid or the nil uuid"
-                ),
-            );
-
-            assert!(files() == before, "{about}");
-            file.write_at(12288, &block(7)).await.unwrap();
-            let got = image(&file).await;
-            assert!(got[8192..12288] == block(6)[..], "{about}");
-            assert!(got[12288..16384] == block(7)[..], "{about}");
-        }
+    let one = Uuid::from_u128(1);
+    let two = Uuid::from_u128(2);
+    for (bad, had) in [("top", two), ("bottom", one)] {
+        let dir = tempfile::tempdir().unwrap();
+        let bottom = write_layer(&dir, "bottom", MIB, &[(0, 1)], one, None);
+        let top = write_layer(&dir, "top", MIB, &[(4096, 2)], two, Some(one));
+        set_uuid_field(&dir.path().join(format!("{bad}.data")), field);
+        let file = if bad == "top" { top } else { bottom };
+        assert_refused_at_open(file, had).await;
     }
 }
 
@@ -401,22 +372,7 @@ async fn close_seal_onto_lowers_is_refused_for_a_malformed_uuid_of_a_lower_layer
 #[tokio::test]
 async fn close_seal_onto_is_refused_for_a_lower_layer_without_a_uuid() {
     for field in NO_UUID {
-        for (bad, message) in [
-            (
-                0,
-                "close_seal_onto: the top of the lower layers has no uuid",
-            ),
-            (
-                1,
-                "parent uuid mismatch at layer 1: got 00000000-0000-0000-0000-000000000000, \
-                 expected 00000000-0000-0000-0000-000000000001",
-            ),
-        ] {
-            let stacked = Stacked::new(RwLayout::LogStructured).await;
-            let dir = tempfile::tempdir().unwrap();
-            let lowers = with_no_uuid(&dir, bad, field).await;
-            assert_goes_on(&stacked, &lowers, Uuid::from_u128(2), message).await;
-        }
+        refused_for_a_lower_layer_with_the_uuid_field(field).await;
     }
 }
 
@@ -834,12 +790,20 @@ async fn close_seal_onto_puts_the_sealed_file_on_the_merged_layers() {
                 "{about}"
             );
 
-            // The header is as it was made; the trailer names the merged layer.
+            // The header and the trailer name the merged layer; no other byte of the
+            // header has changed.
             let data = std::fs::read(&path).unwrap();
-            assert!(data[..BLOCK_LEN] == header[..], "{about}");
-            let [made_with, sealed_with] = parents(&data);
-            assert_eq!(made_with, "", "{about}");
-            assert_eq!(sealed_with, MERGED.to_string(), "{about}");
+            let (mut expected, _) = HeaderTrailer::read_from_prefix(&header).unwrap();
+            assert_eq!(
+                parents(&data),
+                [MERGED.to_string(), MERGED.to_string()],
+                "{about}"
+            );
+            expected.parent_uuid = [0; 37];
+            expected.parent_uuid[..36].copy_from_slice(MERGED.to_string().as_bytes());
+            let mut expected_block = header.clone();
+            expected_block[..size_of::<HeaderTrailer>()].copy_from_slice(expected.as_bytes());
+            assert!(data[..BLOCK_LEN] == expected_block[..], "{about}");
             // The digest is that of the file with this trailer.
             match descriptor {
                 Some(descriptor) => {
@@ -883,7 +847,7 @@ async fn close_seal_onto_names_the_merged_layer_where_the_header_names_the_old_t
         let data = std::fs::read(upper.data_path()).unwrap();
         assert_eq!(
             parents(&data),
-            [old_top.to_string(), MERGED.to_string()],
+            [MERGED.to_string(), MERGED.to_string()],
             "{layout:?}"
         );
     }
@@ -948,18 +912,9 @@ async fn close_seal_onto_is_refused_for_a_parent_that_is_not_the_top() {
 
 #[tokio::test]
 async fn close_seal_onto_is_refused_for_a_top_without_a_uuid() {
-    let stacked = Stacked::new(RwLayout::LogStructured).await;
     let dir = tempfile::tempdir().unwrap();
     let layer = write_layer(&dir, "nil", MIB, &[], Uuid::nil(), None);
-    let lowers = open_file_ro(layer).await.unwrap();
-
-    assert_goes_on(
-        &stacked,
-        &lowers,
-        Uuid::nil(),
-        "close_seal_onto: the top of the lower layers has no uuid",
-    )
-    .await;
+    assert_refused_at_open(layer, Uuid::from_u128(1)).await;
 }
 
 #[tokio::test]
@@ -1130,9 +1085,17 @@ async fn a_reopen_that_fails_after_a_good_close_seal_onto_is_sealed_not_reopened
     let dir = tempfile::tempdir().unwrap();
     let lowers = merged(&dir, false).await;
     for layout in LAYOUTS {
+        // The reads of the header that the reopen makes, and then those that the seal onto
+        // `lowers` makes itself: the next one is the first of the reopen.
         let (_upper, data, file) = counted(layout).await;
         file.close_seal().await.unwrap();
-        let of_the_seal = data.count.load(Ordering::SeqCst);
+        let of_a_seal = data.count.load(Ordering::SeqCst);
+        let (_upper, data, file) = counted(layout).await;
+        file.close_seal_and_reopen().await.unwrap();
+        let of_the_reopen = data.count.load(Ordering::SeqCst) - of_a_seal;
+        let (_upper, data, file) = counted(layout).await;
+        file.close_seal_onto(&lowers, MERGED).await.unwrap();
+        let of_the_seal = data.count.load(Ordering::SeqCst) - of_the_reopen;
 
         let (upper, data, file) = counted(layout).await;
         data.fail_at.store(of_the_seal, Ordering::SeqCst);
@@ -1145,8 +1108,18 @@ async fn a_reopen_that_fails_after_a_good_close_seal_onto_is_sealed_not_reopened
     }
 }
 
-/// The order check reads the parent of the sealed layer from its trailer: its header names the
-/// old top.
+/// A new write file whose header names the top of `stack`, not stacked yet.
+async fn naming_the_top_of(stack: &LSMTReadOnlyFile, layout: RwLayout) -> (Upper, LSMTFile) {
+    let upper = Upper::new();
+    let mut info = upper.info(layout, MIB);
+    info.uuid = Uuid::now_v7();
+    info.parent_uuid = Some(stack.get_uuid(0).unwrap());
+    let plain = create_file_rw(info).await.unwrap();
+    (upper, plain)
+}
+
+/// The order check takes the sealed layer on the merged layer, and not on the old top that
+/// the write file was made on.
 #[tokio::test]
 async fn a_stack_of_close_seal_onto_checks_in_order_after_a_reopen_from_its_files() {
     for layout in LAYOUTS {
@@ -1157,7 +1130,8 @@ async fn a_stack_of_close_seal_onto_checks_in_order_after_a_reopen_from_its_file
         let new = write_layer(&dir, "merged", MIB, &[(4096, 2)], MERGED, Some(one));
         let layers: [Arc<dyn VirtualFile>; 2] = [base.clone(), old.clone()];
         let lower = open_files_ro(&layers).await.unwrap();
-        // A write file made on the old layers, so that its header names the old top.
+        // A write file made on the old layers, so that its header names the old top until
+        // the seal.
         let upper = Upper::new();
         let mut info = upper.info(layout, MIB);
         info.uuid = Uuid::now_v7();
@@ -1175,8 +1149,7 @@ async fn a_stack_of_close_seal_onto_checks_in_order_after_a_reopen_from_its_file
         let layers = [base.clone(), new as Arc<dyn VirtualFile>, sealed.clone()];
         let opened = open_files_ro(&layers).await.unwrap();
         let (_next, again) = {
-            let next = Upper::created(layout, MIB).await;
-            let plain = next.open(vec![]).await.unwrap();
+            let (next, plain) = naming_the_top_of(&opened, layout).await;
             let again = stack_files(plain, &opened).await.unwrap();
             (next, again)
         };
@@ -1184,8 +1157,7 @@ async fn a_stack_of_close_seal_onto_checks_in_order_after_a_reopen_from_its_file
 
         let layers = [base as Arc<dyn VirtualFile>, old, sealed];
         let opened = open_files_ro(&layers).await.unwrap();
-        let next = Upper::created(layout, MIB).await;
-        let plain = next.open(vec![]).await.unwrap();
+        let (_next, plain) = naming_the_top_of(&opened, layout).await;
         assert_message(
             &refused(stack_files(plain, &opened).await),
             &format!("parent uuid mismatch at layer 1: got {two}, expected {MERGED}"),

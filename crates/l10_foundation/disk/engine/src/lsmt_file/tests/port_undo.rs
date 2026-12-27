@@ -53,6 +53,8 @@ pub(super) struct Gate {
     /// The next write puts this many of its bytes into the file and returns an error.
     torn: AtomicUsize,
     fail_sync: AtomicBool,
+    /// The syncs that pass before `fail_sync` counts.
+    passing_syncs: AtomicUsize,
     /// The calls of every kind, and the one that fails.
     io_calls: AtomicUsize,
     io_fail_at: AtomicUsize,
@@ -69,6 +71,7 @@ impl Gate {
             fail_at: AtomicUsize::new(usize::MAX),
             torn: AtomicUsize::new(usize::MAX),
             fail_sync: AtomicBool::new(false),
+            passing_syncs: AtomicUsize::new(0),
             io_calls: AtomicUsize::new(0),
             io_fail_at: AtomicUsize::new(usize::MAX),
         })
@@ -103,6 +106,12 @@ impl Gate {
 
     pub(super) fn fail_syncs(&self) {
         self.fail_sync.store(true, Ordering::SeqCst);
+    }
+
+    /// Every sync after the next `count` fails.
+    fn fail_syncs_after(&self, count: usize) {
+        self.passing_syncs.store(count, Ordering::SeqCst);
+        self.fail_syncs();
     }
 
     pub(super) fn fail_next_call(&self) {
@@ -176,7 +185,13 @@ impl VirtualFile for Gate {
     async fn sync(&self) -> Result<()> {
         self.pass(Call::Sync).await;
         self.io()?;
-        if self.fail_sync.load(Ordering::SeqCst) {
+        let passes = self
+            .passing_syncs
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                left.checked_sub(1)
+            })
+            .is_ok();
+        if !passes && self.fail_sync.load(Ordering::SeqCst) {
             bail!("the sync failed");
         }
         self.inner.sync().await
@@ -1193,20 +1208,22 @@ async fn only_the_failed_sync_of_an_undo_has_the_undo_sync_error() {
         let Err(error) = undone else { break };
         found.push(undo_sync_error(&error).is_some());
     }
-    // The sync is the last call on the data file.
+    // One sync follows the write of the header, and one is the last call on the data file.
     let last = found.pop();
     assert_eq!(last, Some(true));
-    assert!(found.len() >= 3 && !found.contains(&true), "{found:?}");
+    let others = found.iter().filter(|is_sync| **is_sync).count();
+    assert!(found.len() >= 3 && others == 1, "{found:?}");
 }
 
-/// A file whose first `sync` fails with an error of the OS.
-struct FirstSyncFails {
+/// A file whose second `sync`, the one at the end of an undo, fails with an error of the
+/// OS.
+struct SecondSyncFails {
     inner: Arc<LocalFile>,
-    failed: AtomicBool,
+    syncs: AtomicUsize,
 }
 
 #[async_trait]
-impl VirtualFile for FirstSyncFails {
+impl VirtualFile for SecondSyncFails {
     async fn read_at(&self, offset: u64, len: usize) -> Result<Bytes> {
         self.inner.read_at(offset, len).await
     }
@@ -1224,7 +1241,7 @@ impl VirtualFile for FirstSyncFails {
     }
 
     async fn sync(&self) -> Result<()> {
-        if !self.failed.swap(true, Ordering::SeqCst) {
+        if self.syncs.fetch_add(1, Ordering::SeqCst) == 1 {
             return Err(io::Error::from_raw_os_error(5).into());
         }
         self.inner.sync().await
@@ -1236,9 +1253,9 @@ async fn the_undo_sync_error_has_the_io_error_of_the_sync_as_its_source() {
     let w = written(LOG).await;
     w.file.close_seal().await.unwrap();
     drop(w.file);
-    let data = Arc::new(FirstSyncFails {
+    let data = Arc::new(SecondSyncFails {
         inner: w.upper.data.clone(),
-        failed: AtomicBool::new(false),
+        syncs: AtomicUsize::new(0),
     });
     let index = Some(w.upper.index.clone() as Arc<dyn VirtualFile>);
     let first = undo_unfinished_seal(data.clone(), index.clone(), w.data_len, w.index_len).await;
@@ -1319,7 +1336,8 @@ async fn marked(upper: &Upper, data_len: u64, index_len: Option<u64>) {
 async fn a_failed_sync_of_a_dropped_undo_is_seen_by_a_later_undo_and_open() {
     let w = sealed().await;
     let data = Gate::new(w.upper.data.clone());
-    data.fail_sync.store(true, Ordering::SeqCst);
+    // The sync of the header passes: the sync at the end is the one after the cut.
+    data.fail_syncs_after(1);
     drop_in_the_cut(&w, &data).await;
     data.release.notify_one();
     marked(&w.upper, w.data_len, w.index_len).await;
@@ -1408,6 +1426,10 @@ impl VirtualFile for CutPanics {
 
     async fn truncate(&self, _size: u64) -> Result<()> {
         panic!("the planned panic of the cut");
+    }
+
+    async fn sync(&self) -> Result<()> {
+        self.0.sync().await
     }
 }
 
@@ -1671,6 +1693,8 @@ struct Racer {
     /// For the data file, the turns that its undo waits after both have read the header.
     /// `None` for the index file.
     held_back: Option<u32>,
+    /// The syncs of this file.
+    syncs: AtomicUsize,
 }
 
 #[async_trait]
@@ -1698,8 +1722,13 @@ impl VirtualFile for Racer {
         Ok(block)
     }
 
-    async fn write_at(&self, _offset: u64, _data: &[u8]) -> Result<usize> {
-        bail!("an undo with nothing to undo wrote");
+    /// An undo with nothing to undo writes the header as it is.
+    async fn write_at(&self, offset: u64, data: &[u8]) -> Result<usize> {
+        let start = usize::try_from(offset).unwrap();
+        if offset == 0 && self.bytes.get(start..start + data.len()) == Some(data) {
+            return Ok(data.len());
+        }
+        bail!("an undo with nothing to undo changed the file");
     }
 
     async fn size(&self) -> Result<u64> {
@@ -1720,9 +1749,11 @@ impl VirtualFile for Racer {
         }
     }
 
-    /// The last call of an undo, on the data file alone.
+    /// The second `sync` is the last call of an undo, on the data file alone.
     async fn sync(&self) -> Result<()> {
-        self.pair.at_work.fetch_sub(1, Ordering::SeqCst);
+        if self.syncs.fetch_add(1, Ordering::SeqCst) == 1 {
+            self.pair.at_work.fetch_sub(1, Ordering::SeqCst);
+        }
         Ok(())
     }
 }
@@ -1760,6 +1791,7 @@ fn two_undos_that_ask_at_the_same_time_are_never_both_at_work() {
                     bytes: Arc::clone(bytes),
                     pair: Arc::clone(&pair),
                     held_back,
+                    syncs: AtomicUsize::new(0),
                 })
             };
             let data = file(&data, Some(turns));
