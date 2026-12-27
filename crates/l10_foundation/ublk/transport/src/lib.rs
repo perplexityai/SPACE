@@ -97,6 +97,7 @@ pub use queue::{
 #[cfg(target_os = "linux")]
 pub use queue_thread::QueueThreads;
 #[cfg(target_os = "linux")]
+pub use served::serves_device;
 pub use server_lock::{FlushHookEnd, ServerLock, ServerLockError};
 #[cfg(target_os = "linux")]
 pub use slot::{DeviceTarget, QueueEnd, SlotTaskError, run_slots};

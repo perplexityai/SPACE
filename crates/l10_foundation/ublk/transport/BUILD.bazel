@@ -89,6 +89,7 @@ space_rust_test(
         "src/dev/added_tests.rs",
         "src/devnode.rs",
         "src/end_device.rs",
+        "src/end_device/added_tests.rs",
         "src/end_device/answer.rs",
         "src/end_device/reading.rs",
         "src/errno.rs",
