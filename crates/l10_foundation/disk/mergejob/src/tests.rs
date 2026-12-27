@@ -1,8 +1,8 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::num::NonZeroUsize;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use pplx_space_disk_merge::{
@@ -1935,5 +1935,132 @@ async fn a_refused_upload_holds_the_job_also_after_a_restart() {
     pass(MINUTE).await;
     assert_eq!(world.times(one, Call::Clear).len(), 1);
     assert!(world.files(one).is_empty());
+    process.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_move_that_comes_while_the_old_note_is_cleared_away_is_kept() {
+    let world = World::new();
+    let one = volume(1);
+    let process = world.start();
+    pass(SECOND).await;
+    // A move of a serving that is gone again before the driver looked at it.
+    process.moved(one, 0).unwrap();
+    let (next, driver) = (Arc::clone(&world), Arc::clone(&process.driver));
+    // The next serving starts and moves after the pass took the volumes.
+    world.run_in_the_next_volumes(move || {
+        next.serve(one, 70);
+        next.serve_anew(one);
+        driver.moved(one, 1).unwrap();
+    });
+    pass(MINUTE).await;
+    assert!(world.times(one, Call::Build).is_empty());
+    process.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn two_builds_that_hang_do_not_starve_a_third_volume() {
+    let world = World::new();
+    let (one, two, three) = (volume(1), volume(2), volume(3));
+    world.serve(one, 220);
+    world.serve(two, 210);
+    world.serve(three, 100);
+    world.set(one, Call::Build, Mode::Hang);
+    world.set(two, Call::Build, Mode::Hang);
+    let process = world.start();
+    pass(4 * 60 * MINUTE).await;
+    assert!(!world.times(three, Call::Build).is_empty());
+    process.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn asking_to_detach_again_keeps_the_wait_of_a_clear() {
+    let world = World::new();
+    let one = volume(1);
+    world.serve(one, 70);
+    world.set(one, Call::Register, Mode::Fail);
+    world.set(one, Call::Clear, Mode::Fail);
+    let process = world.start();
+    world.until(one, Call::Register, 1).await;
+    pass(SECOND).await;
+    for _ in 0..10 {
+        assert_eq!(process.detach(one, 0), Ok(Detach::NotYet));
+        pass(SECOND).await;
+    }
+    assert_eq!(world.times(one, Call::Clear).len(), 1);
+    // The wait is over in its own time.
+    pass(MINUTE).await;
+    assert_eq!(world.times(one, Call::Clear).len(), 2);
+    process.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_offer_that_lands_after_its_job_was_dropped_ends_the_alarm_and_the_wait() {
+    let world = World::new();
+    let one = volume(1);
+    world.serve(one, 70);
+    world.set(one, Call::Build, Mode::Differ);
+    let process = world.start();
+    world.until(one, Call::Build, 3).await;
+    pass(SECOND).await;
+    assert_eq!(process.driver.stuck(one), Some(Reason::Mismatch));
+    world.set(one, Call::Build, Mode::Answer);
+    world.until(one, Call::Upload, 1).await;
+    pass(SECOND).await;
+    let offer = process.driver.ready_merge(one, 0).unwrap().unwrap();
+    process.not_taken(one, 0, offer.merged).unwrap();
+    world.set(one, Call::Clear, Mode::Fail);
+    process.drop_job(one, 0).unwrap();
+    world.until(one, Call::Clear, 1).await;
+    let builds = world.times(one, Call::Build).len();
+    // A list that has a next run once the offer is in it.
+    world.land(one, &offer);
+    world.seal(one, 70);
+    pass(SECOND).await;
+    assert_eq!(process.driver.stuck(one), None);
+    assert_eq!(world.times(one, Call::Build).len(), builds + 1);
+    process.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_checkpoint_in_a_planned_run_is_named_points() {
+    let world = World::new();
+    let one = volume(1);
+    world.serve(one, 210);
+    world.set(one, Call::Build, Mode::Fail);
+    let process = world.start();
+    world.until(one, Call::Build, 1).await;
+    let run = pick_run(&world.pick_layers(one), &Settings::default())
+        .unwrap()
+        .unwrap();
+    let named = run.ids[0];
+    world.edit(one, |layer| layer.holds_point |= layer.id == named);
+    pass(MINUTE).await;
+    assert_eq!(process.driver.stuck(one), Some(Reason::Points));
+    process.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refused_clear_of_a_landed_layer_is_done_at_once() {
+    let world = World::new();
+    let one = volume(1);
+    let process = stored(&world, one).await;
+    let offer = process.driver.ready_merge(one, 0).unwrap().unwrap();
+    process.not_taken(one, 0, offer.merged).unwrap();
+    world.set(one, Call::Clear, Mode::Held);
+    process.drop_job(one, 0).unwrap();
+    world.until(one, Call::Clear, 1).await;
+    world.land(one, &offer);
+    pass(SECOND).await;
+    let found = Arc::new(Mutex::new(None));
+    let (answer, driver) = (Arc::clone(&found), Arc::clone(&process.driver));
+    // Asked after the result is put back and before the next pass.
+    world.run_after_the_next_look(move || {
+        *answer.lock().unwrap() = Some(driver.detach(one, 0).unwrap());
+    });
+    world.set(one, Call::Clear, Mode::Refuse);
+    world.release();
+    pass(SECOND).await;
+    assert_eq!(*found.lock().unwrap(), Some(Detach::Done));
     process.stop().await;
 }

@@ -16,7 +16,7 @@ The caller keeps the epoch of each serving it started and passes it with every c
 
 Until the driver has looked at a new serving it still holds the one before. The `ended` flag closes that gap: once it is set, `ready_merge` gives nothing, the other calls refuse that serving with `ServingEnded`, and the answer of an act that is still in flight is not written. The caller sets the flag under the lock of `with_served`, before it starts the next serving, and makes its calls under that lock too, or a serving can end while a call runs. The driver only reads the flag and calls nothing back. A caller that does not set it can act on the job of the next serving until the driver looks at that one.
 
-Before an ordinary detach the caller calls `Driver::detach`, under the lock of `with_served`. It drops the job, and from then on the driver plans no new one for that serving. It answers `Detach::NotYet` while a job is left, and until then the caller keeps the serving in the list and asks again: a sent register still needs its clear, which the driver repeats until it is answered. An offer must be answered first.
+Before an ordinary detach the caller calls `Driver::detach`, under the lock of `with_served`. It drops the job, and from then on the driver plans no new one for that serving. It answers `Detach::NotYet` while a job is left, and until then the caller keeps the serving in the list and asks again: a sent register still needs its clear, which the driver repeats until it is answered. Asking again does not bring a retry forward. An offer must be answered first.
 
 With no job left the answer is one of three, and the serving may end on all of them:
 
@@ -36,7 +36,7 @@ A volume that comes back with a new directory leaves the job file, the merged fi
 
 ## What the driver does
 
-`Driver::run` takes up each volume, with the moved flag, and then repeats decide, act and commit. Volumes are asked fullest list first. Acts of different volumes run side by side. Run one `run` per `Driver`.
+`Driver::run` takes up each volume, with the moved flag, and then repeats decide, act and commit. Volumes are asked fullest list first, but one whose build has waited an hour for the helper gate goes ahead of the others, the longest wait first, so that builds which never end cannot keep the gate from it. Acts of different volumes run side by side. Run one `run` per `Driver`.
 
 Seals stay with the caller: `ready_merge` gives the offer, and the caller answers `adopted`, `refused` or `not_taken`. `list_cut`, `drop_job` and `moved` pass the merge's calls through.
 
@@ -73,7 +73,7 @@ One ERROR line and one count of the metric `space_volume_merge_stuck`, when
 - 3 jobs in a row were dropped and the list is above 64 layers. A refused list version counts as a drop, although the job is kept for its next try, or
 - an act that the driver dropped before its time limit has not ended when that limit, counted from its start, is over. An act that was not dropped before and blocks past its limit does not raise this.
 
-It is sent again every 15 minutes while it holds, and at once when its reason changes. A merge that the record adopted clears the count of drops. The metric is tagged with `reason` only. The line carries the volume, the layer count and the reason.
+It is sent again every 15 minutes while it holds, and at once when its reason changes. A merge that the record adopted, also one that lands after its job was dropped, clears the count of drops. The metric is tagged with `reason` only. The line carries the volume, the layer count and the reason.
 
 | Reason | Meaning |
 |---|---|
