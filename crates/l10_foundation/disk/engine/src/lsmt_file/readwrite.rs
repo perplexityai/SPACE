@@ -807,12 +807,9 @@ async fn undo_counted(
         } else {
             None
         };
-        let Some(seal) = seal.filter(|trailer| {
-            trailer.uuid == header.uuid
-                && trailer.virtual_size.get() == header.virtual_size.get()
-                && (data_end..=data_len).contains(&trailer.index_offset.get())
-                && layer_end(trailer) == Some(size)
-        }) else {
+        let Some(seal) =
+            seal.filter(|trailer| is_trailer_of(trailer, &header, size, data_end, data_len))
+        else {
             bail!(
                 "undo_unfinished_seal refused: the data file has {size} bytes, less than the \
                  recorded length {data_len}, and no seal of this upper cut it; it is not made \
