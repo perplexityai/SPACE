@@ -329,7 +329,14 @@ impl Supervisor {
             .get(&volume)
             .and_then(|entry| entry.held.clone());
         let quiet = inner.quiet_syncs(volume, serve, hold.as_deref(), self.changes());
-        let turn = within(deadline, quiet).await;
+        // No longer than the first mark waits.
+        let limit = inner.config.control_limit;
+        let left = deadline.map_or(limit, |deadline| {
+            deadline
+                .saturating_duration_since(Instant::now())
+                .min(limit)
+        });
+        let turn = within(after(left), quiet).await;
         // A noted failure ends the wait with no turn, and the mark below
         // writes it.
         if turn.is_none() && !inner.flush_failed(volume, serve) {
