@@ -4,10 +4,11 @@
 use super::port_readonly::write_layer;
 use super::port_readwrite_open::{BLOCK, MIB, Upper, refused};
 use super::port_readwrite_write::{LAYOUTS, data_len, pattern};
+use super::sealed::open_file_ro;
 use crate::lsmt_file::backend::local::LocalFile;
 use crate::lsmt_file::error::{Result, bail};
 use crate::lsmt_file::io::virtual_file::VirtualFile;
-use crate::lsmt_file::{LSMTFile, RwLayout, create_file_rw, open_file_ro, stack_files};
+use crate::lsmt_file::{LSMTFile, RwLayout, create_file_rw, stack_files_unchecked};
 use crate::lsmt_index::format::NO_PHYSICAL_OFFSET;
 use crate::lsmt_index::index::SegmentMapping;
 use async_trait::async_trait;
@@ -121,7 +122,7 @@ async fn a_write_that_fails_in_the_file_counts_also_on_the_stacked_file() {
     let dir = TempDir::new().unwrap();
     let layer = write_layer(&dir, "layer", MIB, &[(0, 1)], Uuid::now_v7(), None);
     let lower = open_file_ro(layer).await.unwrap();
-    let stacked = stack_files(file, &lower, false).await.unwrap();
+    let stacked = stack_files_unchecked(file, &lower).await.unwrap();
     assert!(stacked.took_write());
 }
 

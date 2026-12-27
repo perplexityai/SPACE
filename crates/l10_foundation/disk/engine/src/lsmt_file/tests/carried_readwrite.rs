@@ -36,13 +36,14 @@
 //! from `disk_tempdir` and call the probe `direct_io_is_refused` first.
 
 use super::port_readwrite_open::until_waits;
+use super::sealed::{layer_of, open_files_ro};
 use crate::lsmt_file::backend::local::LocalFile;
 use crate::lsmt_file::error::{FileError, Result};
 use crate::lsmt_file::helper::*;
 use crate::lsmt_file::io::virtual_file::VirtualFile;
 use crate::lsmt_file::readonly::LSMTReadOnlyFile;
 use crate::lsmt_file::readwrite::LSMTFile;
-use crate::lsmt_file::stack::{create_file_rw, open_file_rw, open_files_ro, stack_files};
+use crate::lsmt_file::stack::{create_file_rw, open_file_rw, stack_files_unchecked};
 #[cfg(target_os = "linux")]
 use crate::lsmt_file::tests::port_sync::buffer_records;
 use crate::lsmt_file::tests::probe::direct_io_is_refused;
@@ -1349,7 +1350,7 @@ async fn test_sparse_restack_twice_preserves_lower_chain() {
 
     let upper1_dir = TempDir::new().unwrap();
     let (upper1_data, upper1_lsmt) = create_indexed_sparse_lsmt_env(&upper1_dir, vsize).await;
-    let stacked1 = stack_files(upper1_lsmt, &lower0, false).await.unwrap();
+    let stacked1 = stack_files_unchecked(upper1_lsmt, &lower0).await.unwrap();
     let payload1 = vec![0xB2; 4096];
     stacked1.write_at(4096, &payload1).await.unwrap();
     let (sealed1, _) = stacked1.close_seal_and_reopen().await.unwrap();
@@ -1366,7 +1367,7 @@ async fn test_sparse_restack_twice_preserves_lower_chain() {
 
     let upper2_dir = TempDir::new().unwrap();
     let (_upper2_data, upper2_lsmt) = create_indexed_sparse_lsmt_env(&upper2_dir, vsize).await;
-    let stacked2 = stack_files(upper2_lsmt, &lower1, false).await.unwrap();
+    let stacked2 = stack_files_unchecked(upper2_lsmt, &lower1).await.unwrap();
     let payload2 = vec![0xC3; 4096];
     stacked2.write_at(8192, &payload2).await.unwrap();
     let (sealed2, _) = stacked2.close_seal_and_reopen().await.unwrap();
@@ -1382,7 +1383,7 @@ async fn test_sparse_restack_twice_preserves_lower_chain() {
 
     let upper3_dir = TempDir::new().unwrap();
     let (_upper3_data, upper3_lsmt) = create_indexed_sparse_lsmt_env(&upper3_dir, vsize).await;
-    let stacked3 = stack_files(upper3_lsmt, &lower2, false).await.unwrap();
+    let stacked3 = stack_files_unchecked(upper3_lsmt, &lower2).await.unwrap();
     assert_eq!(stacked3.file_type(), LSMTFileType::SparseReadWrite);
 
     let got0 = stacked3.read_at(0, 4096).await.unwrap();
@@ -1430,7 +1431,7 @@ async fn test_close_seal_and_reopen_returns_readable_lower() {
     let got = reopened.read_at(0, payload.len()).await.unwrap();
     assert_eq!(got.as_ref(), payload.as_slice());
 
-    let sealed = LSMTReadOnlyFile::open(f_data).await.unwrap();
+    let sealed = LSMTReadOnlyFile::open(layer_of(f_data).await).await.unwrap();
     let got_from_disk = sealed.read_at(0, payload.len()).await.unwrap();
     assert_eq!(got_from_disk.as_ref(), payload.as_slice());
 }
@@ -1447,7 +1448,7 @@ async fn test_close_seal_onto_lowers_keeps_metadata_whole_or_empty() {
     // restacked stack: one entry per layer.
     let stacked_dir = TempDir::new().unwrap();
     let (_, _, upper) = create_lsmt_env(&stacked_dir, vsize).await;
-    let stacked = stack_files(upper, &lower_stack, false).await.unwrap();
+    let stacked = stack_files_unchecked(upper, &lower_stack).await.unwrap();
     let (restacked, _) = stacked.close_seal_onto_lowers().await.unwrap();
     assert_eq!(restacked.layers.len(), 2);
 

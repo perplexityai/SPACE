@@ -5,14 +5,14 @@ use super::port_readonly::write_layer;
 use super::port_readwrite_open::{MIB, Upper, assert_message, refused};
 use super::port_readwrite_write::{LAYOUTS, pattern};
 use super::port_undo::{Call, Gate};
+use super::sealed::{open_file_ro, open_files_ro};
 use crate::lsmt_file::backend::local::LocalFile;
 use crate::lsmt_file::error::{FileError, FileErrorKind, Result, SealedNotReopenedError, bail};
 use crate::lsmt_file::io::virtual_file::VirtualFile;
 use crate::lsmt_file::stack::stack_files_from;
 use crate::lsmt_file::{
     LSMTFile, LSMTFileType, LSMTReadOnlyFile, LayerInfo, MAX_STACK_LAYERS, RwLayout,
-    create_file_rw, open_file_ro, open_file_rw, open_files_ro, stack_files, undo_unfinished_seal,
-};
+    create_file_rw, open_file_rw, stack_files, stack_files_unchecked, undo_unfinished_seal};
 use crate::lsmt_index::format::HeaderTrailer;
 use crate::lsmt_index::index::ReadOnlyIndex;
 use async_trait::async_trait;
@@ -78,7 +78,7 @@ impl Stacked {
         let plain = LSMTFile::open(data.clone(), Some(upper.index.clone()), None, vec![])
             .await
             .unwrap();
-        let file = stack_files(plain, &lower, false).await.unwrap();
+        let file = stack_files_unchecked(plain, &lower).await.unwrap();
         file.write_at(0, &block(6)).await.unwrap();
         file.write_at(16384, &block(7)).await.unwrap();
         Self {
@@ -108,7 +108,7 @@ async fn upper_on(stack: &LSMTReadOnlyFile, layout: RwLayout) -> (Upper, LSMTFil
     info.uuid = Uuid::now_v7();
     info.parent_uuid = Some(stack.get_uuid(0).unwrap());
     let plain = create_file_rw(info).await.unwrap();
-    let file = stack_files(plain, stack, false).await.unwrap();
+    let file = stack_files_unchecked(plain, stack).await.unwrap();
     (upper, file)
 }
 
@@ -288,7 +288,7 @@ async fn the_stack_of_lower_layers_given_to_open_passes_the_order_check() {
     info.uuid = Uuid::now_v7();
     info.parent_uuid = Some(stack.get_uuid(0).unwrap());
     let plain = create_file_rw(info).await.unwrap();
-    let next = stack_files(plain, &stack, true).await.unwrap();
+    let next = stack_files(plain, &stack).await.unwrap();
     assert!(image(&next).await[..BLOCK_LEN] == block(6)[..]);
 }
 
@@ -356,7 +356,7 @@ async fn refused_for_a_lower_layer_with_the_uuid_field(field: &[u8]) {
                 .await
                 .unwrap()
             } else {
-                stack_files(plain, &lower, false).await.unwrap()
+                stack_files_unchecked(plain, &lower).await.unwrap()
             };
             file.write_at(8192, &block(6)).await.unwrap();
             let files = || {
@@ -508,7 +508,7 @@ async fn a_failed_close_seal_onto_lowers_can_be_undone_and_the_write_file_goes_o
             .await
             .unwrap();
         let plain = stacked.upper.open(vec![]).await.unwrap();
-        let again = stack_files(plain, &stacked.lower, false).await.unwrap();
+        let again = stack_files_unchecked(plain, &stacked.lower).await.unwrap();
         assert!(image(&again).await == before, "{layout:?}");
         again.write_at(0, &block(8)).await.unwrap();
     }
@@ -737,7 +737,7 @@ async fn a_write_file_taken_up_again_is_sealed_onto_lowers_that_check_in_order()
     );
 
     let lower = open_files_ro(&[bottom, top]).await.unwrap();
-    let file = stack_files(plain, &lower, true).await.unwrap();
+    let file = stack_files(plain, &lower).await.unwrap();
     let bytes = image(&file).await;
     assert!(bytes[16384..20480] == block(7)[..]);
     let (sealed, _) = file.close_seal_onto_lowers().await.unwrap();
@@ -747,7 +747,7 @@ async fn a_write_file_taken_up_again_is_sealed_onto_lowers_that_check_in_order()
     info.uuid = Uuid::now_v7();
     info.parent_uuid = Some(uuid);
     let plain = create_file_rw(info).await.unwrap();
-    let file = stack_files(plain, &sealed, true).await.unwrap();
+    let file = stack_files(plain, &sealed).await.unwrap();
     assert!(image(&file).await == bytes);
 }
 
@@ -870,7 +870,7 @@ async fn close_seal_onto_names_the_merged_layer_where_the_header_names_the_old_t
         info.uuid = Uuid::now_v7();
         info.parent_uuid = Some(old_top);
         let plain = create_file_rw(info).await.unwrap();
-        let file = stack_files(plain, &stacked.lower, true).await.unwrap();
+        let file = stack_files(plain, &stacked.lower).await.unwrap();
         file.write_at(0, &block(6)).await.unwrap();
         let before = image(&file).await;
         let dir = tempfile::tempdir().unwrap();
@@ -1111,7 +1111,7 @@ async fn a_failed_close_seal_onto_can_be_undone_and_made_again() {
             .unwrap();
         // Back on the old layers, and then the same seal again.
         let plain = stacked.upper.open(vec![]).await.unwrap();
-        let again = stack_files(plain, &stacked.lower, true).await.unwrap();
+        let again = stack_files(plain, &stacked.lower).await.unwrap();
         assert!(image(&again).await == before, "{layout:?}");
         let (stack, _) = again.close_seal_onto(&lowers, MERGED).await.unwrap();
         assert!(image(&stack).await == before, "{layout:?}");
@@ -1158,7 +1158,7 @@ async fn a_stack_of_close_seal_onto_checks_in_order_after_a_reopen_from_its_file
         info.uuid = Uuid::now_v7();
         info.parent_uuid = Some(two);
         let plain = create_file_rw(info).await.unwrap();
-        let file = stack_files(plain, &lower, true).await.unwrap();
+        let file = stack_files(plain, &lower).await.unwrap();
         file.write_at(16384, &block(7)).await.unwrap();
         let before = image(&file).await;
         let layers: [Arc<dyn VirtualFile>; 2] = [base.clone(), new.clone()];
@@ -1172,7 +1172,7 @@ async fn a_stack_of_close_seal_onto_checks_in_order_after_a_reopen_from_its_file
         let (_next, again) = {
             let next = Upper::created(layout, MIB).await;
             let plain = next.open(vec![]).await.unwrap();
-            let again = stack_files(plain, &opened, true).await.unwrap();
+            let again = stack_files(plain, &opened).await.unwrap();
             (next, again)
         };
         assert!(image(&again).await == before, "{layout:?}");
@@ -1182,7 +1182,7 @@ async fn a_stack_of_close_seal_onto_checks_in_order_after_a_reopen_from_its_file
         let next = Upper::created(layout, MIB).await;
         let plain = next.open(vec![]).await.unwrap();
         assert_message(
-            &refused(stack_files(plain, &opened, true).await),
+            &refused(stack_files(plain, &opened).await),
             &format!("parent uuid mismatch at layer 1: got {two}, expected {MERGED}"),
         );
     }

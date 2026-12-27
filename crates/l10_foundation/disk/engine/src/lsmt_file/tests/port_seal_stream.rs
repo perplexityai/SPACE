@@ -4,14 +4,14 @@
 use super::port_readwrite_open::{BLOCK, MIB, Upper, refused};
 use super::port_readwrite_write::{LAYOUTS, pattern};
 use super::port_seal_guards::{ends, run_a_while};
+use super::sealed::{layer_of, open_file_ro};
 use crate::lsmt_file::backend::local::LocalFile;
 use crate::lsmt_file::error::{Result, bail};
 use crate::lsmt_file::io::virtual_file::VirtualFile;
 use crate::lsmt_file::read_back::{CHECKED_ON, ListCheck, PIECE_RECORDS, check_sealed_layer};
 use crate::lsmt_file::readwrite::no_refusal;
 use crate::lsmt_file::{
-    LSMTReadOnlyFile, LayerDescriptor, RwLayout, open_file_ro, undo_unfinished_seal,
-};
+    LSMTReadOnlyFile, LayerDescriptor, RwLayout, undo_unfinished_seal};
 use crate::lsmt_index::format::{DiskSegmentMapping, HeaderTrailer, NO_PHYSICAL_OFFSET};
 use crate::lsmt_index::index::{ReadOnlyIndex, SegmentMapping};
 use async_trait::async_trait;
@@ -486,14 +486,14 @@ async fn the_read_back_refuses_what_an_open_refuses() {
             change,
         });
         check_sealed_layer(&file).await.unwrap();
-        LSMTReadOnlyFile::open(file).await.unwrap();
+        LSMTReadOnlyFile::open(layer_of(file).await).await.unwrap();
     }
     for (name, change) in cases {
         let file: Arc<dyn VirtualFile> = Arc::new(Falsified {
             inner: upper.data.clone(),
             change,
         });
-        let open = LSMTReadOnlyFile::open(file.clone()).await;
+        let open = LSMTReadOnlyFile::open(layer_of(file.clone()).await).await;
         assert!(open.is_err(), "{name}: the open takes the file");
         let read_back = check_sealed_layer(&file).await;
         assert!(read_back.is_err(), "{name}: the read-back takes the file");
@@ -541,7 +541,7 @@ async fn the_read_back_refuses_a_bad_last_record_that_is_alone_in_its_piece() {
         assert!(read_back.is_err(), "{name}: the read-back takes the file");
         assert_eq!(
             format!("{:#}", read_back.unwrap_err()),
-            format!("{:#}", refused(LSMTReadOnlyFile::open(file).await)),
+            format!("{:#}", refused(LSMTReadOnlyFile::open(layer_of(file).await).await)),
             "{name}"
         );
     }

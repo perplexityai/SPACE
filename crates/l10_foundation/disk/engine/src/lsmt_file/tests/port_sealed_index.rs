@@ -2,10 +2,10 @@
 //! three opens that load it. The layers are made by hand, and the tests name no item of
 //! the loader.
 
+use super::sealed::{open_file_index, open_file_ro, open_files_ro};
 use crate::lsmt_file::backend::local::LocalFile;
 use crate::lsmt_file::error::{FileError, FileErrorKind, Result, bail};
 use crate::lsmt_file::io::virtual_file::VirtualFile;
-use crate::lsmt_file::{open_file_index, open_file_ro, open_files_ro};
 use crate::lsmt_index::format::{DiskSegmentMapping, HeaderTrailer};
 use crate::lsmt_index::index::SegmentMapping;
 use async_trait::async_trait;
@@ -13,6 +13,7 @@ use bytes::Bytes;
 use std::error::Error;
 use std::sync::Arc;
 use tempfile::TempDir;
+use uuid::Uuid;
 use zerocopy::IntoBytes;
 use zerocopy::little_endian::U64;
 
@@ -39,6 +40,7 @@ fn header_and_trailer(index_offset: u64, index_size: u64) -> (Vec<u8>, Vec<u8>) 
     header.set_header();
     header.set_data_file();
     header.virtual_size = U64::new(8192);
+    header.set_uuid(&Uuid::from_u128(0x5ea1ed));
 
     let mut trailer = header;
     trailer.set_trailer();

@@ -20,13 +20,14 @@
 //! `carried_readwrite.rs` has the same three helpers of the source.
 
 use super::port_readonly::chain;
+use super::sealed::{open_file_ro, open_files_ro};
 use crate::lsmt_file::backend::local::LocalFile;
 use crate::lsmt_file::error::{FileError, Result, bail};
 use crate::lsmt_file::helper::*;
 use crate::lsmt_file::io::virtual_file::VirtualFile;
 use crate::lsmt_file::readonly::LSMTReadOnlyFile;
 use crate::lsmt_file::readwrite::LSMTFile;
-use crate::lsmt_file::stack::{create_file_rw, open_file_ro, open_files_ro, stack_files};
+use crate::lsmt_file::stack::{create_file_rw, stack_files, stack_files_unchecked};
 use crate::lsmt_file::types::*;
 use crate::lsmt_index::format::{DiskSegmentMapping, NO_PHYSICAL_OFFSET};
 use crate::lsmt_index::index::{ReadOnlyIndex, SegmentMapping};
@@ -251,7 +252,7 @@ async fn test_stack_files_with_sparse_upper_and_sparse_lower() {
     base_lsmt.close_seal().await.unwrap();
     drop(base_lsmt);
 
-    let base_ro = LSMTReadOnlyFile::open(base_data).await.unwrap();
+    let base_ro = open_file_ro(base_data).await.unwrap();
 
     let upper_dir = TempDir::new().unwrap();
     let (upper_data, upper_index, upper_lsmt) = create_sparse_lsmt_env(&upper_dir, vsize).await;
@@ -307,7 +308,7 @@ async fn test_stack_files_with_sparse_upper_and_multiple_sparse_lowers() {
     let upper_dir = TempDir::new().unwrap();
     let (_, _, upper_lsmt) = create_sparse_lsmt_env(&upper_dir, vsize).await;
 
-    let stacked = stack_files(upper_lsmt, &lower, false).await.unwrap();
+    let stacked = stack_files_unchecked(upper_lsmt, &lower).await.unwrap();
     assert_eq!(stacked.file_type(), LSMTFileType::SparseReadWrite);
 
     let got0 = stacked.read_at(0, 4096).await.unwrap();
@@ -400,7 +401,7 @@ async fn test_stack_files_check_order_detects_uuid_chain_mismatch() {
         .await
         .unwrap();
 
-    let stacked = stack_files(upper, &lower, true).await;
+    let stacked = stack_files(upper, &lower).await;
     assert!(stacked.is_err(), "check_order should reject UUID mismatch");
 }
 

@@ -9,7 +9,9 @@
 // see LICENSE-AgentENV.txt in this crate. Modified for SPACE by Perplexity AI.
 use super::types::*;
 use crate::lsmt_file::error::UnknownVersionError;
-use crate::lsmt_file::error::{Context, FileError, Result, bail, ensure};
+use crate::lsmt_file::error::{
+    Context, FileError, ReadBufferError, Result, SealError, bail, ensure,
+};
 use futures_util::stream::{self, StreamExt};
 use std::fs::File;
 use std::mem::size_of;
@@ -479,6 +481,17 @@ pub(super) async fn create_mappings_from_sparse_below(
     Ok(mappings)
 }
 
+/// Not in the ported source, which panics on a length that no allocation can hold: the
+/// buffer of a `read_at`, or [`ReadBufferError`].
+pub(super) fn zeroed_buffer(len: usize) -> Result<Vec<u8>> {
+    let mut buffer = Vec::new();
+    buffer
+        .try_reserve_exact(len)
+        .map_err(|_| ReadBufferError { len })?;
+    buffer.resize(len, 0);
+    Ok(buffer)
+}
+
 pub(super) fn check_alignment(offset: u64, len: usize) -> Result<()> {
     ensure!(
         offset.is_multiple_of(ALIGNMENT) && len.is_multiple_of(ALIGNMENT_USIZE),
@@ -567,14 +580,27 @@ pub(super) async fn verify_ht(
     }
 }
 
-impl ReadOnlyLayerMetadata {
-    pub(super) fn new(trailer: &HeaderTrailer) -> Self {
-        Self {
-            uuid: parse_uuid_field(&trailer.uuid).unwrap_or_else(Uuid::nil),
-            virtual_size: trailer.virtual_size.get(),
-            index_offset: trailer.index_offset.get(),
-            index_size: trailer.index_size.get(),
-        }
+/// What the header and the trailer of a sealed layer must have the same, or the name of
+/// the first of these that differs. The header/trailer bit, the sealed bit, the place and
+/// the count of the index and the user tag are not compared.
+pub(super) fn differing_field(
+    header: &HeaderTrailer,
+    trailer: &HeaderTrailer,
+) -> Option<&'static str> {
+    if header.uuid != trailer.uuid {
+        Some("uuid")
+    } else if header.parent_uuid != trailer.parent_uuid {
+        Some("parent uuid")
+    } else if header.virtual_size.get() != trailer.virtual_size.get() {
+        Some("virtual size")
+    } else if header.is_data_file() != trailer.is_data_file() {
+        Some("file type")
+    } else if header.is_sparse_rw() != trailer.is_sparse_rw()
+        || header.is_hybrid_rw() != trailer.is_hybrid_rw()
+    {
+        Some("layout")
+    } else {
+        None
     }
 }
 
@@ -592,30 +618,55 @@ pub(super) fn ensure_trailer_of_header(
     Ok(())
 }
 
-async fn load_readonly_layer_metadata(file: Arc<dyn VirtualFile>) -> Result<ReadOnlyLayerMetadata> {
+/// Not in the ported source, which checks the header, drops it and trusts the last block:
+/// the trailer of a layer that `layer.proof` proves to be sealed. The bytes of the two
+/// blocks are not a proof, because the writer of a write file can put both into it.
+pub(super) async fn read_sealed_metadata(layer: &SealedLayer) -> Result<ReadOnlyLayerMetadata> {
+    let SealedLayer { file, proof } = layer;
     let file_size = file.size().await?;
-    let header = verify_ht(&file, false, file_size).await?;
-    let trailer = verify_ht(&file, true, file_size).await?;
-    ensure_trailer_of_header(&header, &trailer)?;
+    if file_size != proof.file_size() {
+        return Err(SealError::FileSize {
+            sealed: proof.file_size(),
+            found: file_size,
+        }
+        .into());
+    }
+    let header = verify_ht(file, false, file_size).await?;
+    let trailer = verify_ht(file, true, file_size).await?;
+    if let Some(field) = differing_field(&header, &trailer) {
+        return Err(SealError::BlocksDiffer { field }.into());
+    }
+    if parse_uuid_field(&trailer.uuid) != Some(proof.uuid()) {
+        return Err(SealError::OtherLayer {
+            sealed: proof.uuid(),
+        }
+        .into());
+    }
     ensure_whole_sectors(trailer.virtual_size.get())?;
-    Ok(ReadOnlyLayerMetadata::new(&trailer))
+    Ok(ReadOnlyLayerMetadata {
+        uuid: proof.uuid(),
+        parent_uuid: parse_uuid_field(&trailer.parent_uuid).filter(|u| !u.is_nil()),
+        virtual_size: trailer.virtual_size.get(),
+        index_offset: trailer.index_offset.get(),
+        index_size: trailer.index_size.get(),
+    })
 }
 
 pub(super) async fn load_readonly_layers_metadata(
-    files: &[Arc<dyn VirtualFile>],
+    layers: &[SealedLayer],
 ) -> Result<Vec<ReadOnlyLayerMetadata>> {
-    let s = stream::iter(files.iter().cloned().enumerate())
-        .map(|(layer_index, file)| async move {
-            (layer_index, load_readonly_layer_metadata(file).await)
-        })
-        .buffer_unordered(files.len().min(PARALLEL_LOAD_INDEX))
+    let s = stream::iter(layers.iter().cloned().enumerate())
+        .map(
+            |(layer_index, layer)| async move { (layer_index, read_sealed_metadata(&layer).await) },
+        )
+        .buffer_unordered(layers.len().min(PARALLEL_LOAD_INDEX))
         // Boxed: without it the compiler cannot prove that a caller's future is `Send`.
         .boxed()
         .collect::<Vec<_>>();
     let results = s.await;
 
     let mut ordered: Vec<Option<ReadOnlyLayerMetadata>> =
-        std::iter::repeat_with(|| None).take(files.len()).collect();
+        std::iter::repeat_with(|| None).take(layers.len()).collect();
     for (layer_index, result) in results {
         let slot = ordered
             .get_mut(layer_index)

@@ -691,9 +691,12 @@ fn a_stack_built_one_layer_at_a_time_keeps_the_smallest_size() {
     assert_eq!(stacked.mappings(), merged.mappings());
     assert_eq!((stacked.size, merged.size), (Some(8), Some(8)));
 
-    // The stack as an upper: nothing under it shows past the smallest size.
+    // The same layers over one more, each put on as a single layer: nothing of those
+    // under the smallest one shows past its size.
     let under = crate::lsmt_index::index::ReadOnlyIndex::new(vec![sm(0, 64, 1000)]).unwrap();
-    let over = stacked.stack_onto(&under).unwrap();
+    let over = [&base, &small, &large, &larger]
+        .into_iter()
+        .fold(under, |lower, upper| upper.stack_onto(&lower).unwrap());
     let ends: Vec<u64> = over
         .mappings()
         .iter()
@@ -701,6 +704,19 @@ fn a_stack_built_one_layer_at_a_time_keeps_the_smallest_size() {
         .map(|m| m.end())
         .collect();
     assert_eq!(ends.iter().max(), Some(&8), "{:?}", over.mappings());
+}
+
+#[test]
+fn a_shared_index_keeps_a_smaller_size_that_cuts_none_of_its_mappings() {
+    use crate::lsmt_index::index::ReadOnlyIndex;
+    let lower = ReadOnlyIndex::new(vec![sm(0, 8, 0)])
+        .unwrap()
+        .with_size(2048);
+    let cut = std::sync::Arc::new(lower).shared_with_size(8);
+    assert_eq!(cut.size, Some(8));
+    let older = ReadOnlyIndex::new(vec![sm(16, 8, 100)]).unwrap();
+    let stacked = cut.stack_onto(&older).unwrap();
+    assert_eq!(stacked.mappings(), [sm(0, 8, 0)]);
 }
 
 #[test]
