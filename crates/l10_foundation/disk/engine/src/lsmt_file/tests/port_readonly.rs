@@ -941,14 +941,15 @@ async fn open_files_ro_refuses_a_layer_whose_two_blocks_name_another_parent() {
         ("right_last", wrong_id, base_id),
         ("wrong_last", base_id, wrong_id),
     ] {
-        let layers = [base.clone(), top(name, first, last)];
+        let layers: [Arc<dyn VirtualFile>; 2] = [base.clone(), top(name, first, last)];
         let Err(err) = open_files_ro(&layers).await else {
             panic!("{name}: the open must refuse the layer");
         };
         let got = chain(&err);
         assert!(
             got.contains("failed to read readonly layer 1 metadata")
-                && got.contains("the header and the trailer of the layer differ in the parent uuid"),
+                && got
+                    .contains("the header and the trailer of the layer differ in the parent uuid"),
             "{name}: {got}"
         );
     }
