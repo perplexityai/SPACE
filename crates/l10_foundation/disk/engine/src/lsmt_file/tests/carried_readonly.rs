@@ -19,7 +19,7 @@
 //! call. `create_lsmt_env`, `create_sparse_lsmt_env` and `create_sealed_layer` are copies:
 //! `carried_readwrite.rs` has the same three helpers of the source.
 
-use super::port_readonly::{chain, create_sealed_layer, write_layer, write_layer_of};
+use super::port_readonly::chain;
 use super::port_readwrite_open::Upper;
 use super::sealed::{open_file_ro, open_files_ro};
 use crate::lsmt_file::backend::local::LocalFile;
