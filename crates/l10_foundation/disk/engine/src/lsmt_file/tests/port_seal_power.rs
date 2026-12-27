@@ -142,10 +142,9 @@ async fn a_failed_sync_of_a_seal_has_the_seal_sync_error_and_nothing_follows_it(
     }
 }
 
-/// A sync beside the seal fails after the last sync of the seal: the header names the new
-/// parent already, so the caller must learn that it is to make no undo.
-#[tokio::test]
-async fn a_sync_that_fails_beside_a_seal_has_the_seal_sync_error() {
+/// A log-structured upper on the parent `OLD` with one block, and a directory for the
+/// lower layers of its seal.
+async fn gated_log_upper() -> (Upper, Arc<Gate>, LSMTFile, tempfile::TempDir) {
     let upper = Upper::new();
     let mut info = upper.info(RwLayout::LogStructured, MIB);
     info.parent_uuid = Some(OLD);
@@ -155,9 +154,17 @@ async fn a_sync_that_fails_beside_a_seal_has_the_seal_sync_error() {
         .await
         .unwrap();
     file.write_at(0, &pattern(4096, 1)).await.unwrap();
-    let dir = tempfile::tempdir().unwrap();
-    let files: [Arc<dyn VirtualFile>; 1] = [lower(&dir, NEW)];
-    let lowers = open_files_ro(&layers_of(&files).await).await.unwrap();
+    (upper, data, file, tempfile::tempdir().unwrap())
+}
+
+/// A sync beside the seal fails after the last sync of the seal: the header names the new
+/// parent already, so the caller must learn that it is to make no undo.
+#[tokio::test]
+async fn a_sync_that_fails_beside_a_seal_has_the_seal_sync_error() {
+    let (upper, data, file, dir) = gated_log_upper().await;
+    let lowers = open_files_ro(&layers_of(&[lower(&dir, NEW) as Arc<dyn VirtualFile>]).await)
+        .await
+        .unwrap();
 
     data.hold(Call::Sync);
     let sealing = file.close_seal_onto(&lowers, NEW);
@@ -184,6 +191,35 @@ async fn a_sync_that_fails_beside_a_seal_has_the_seal_sync_error() {
         "An earlier sync of this file failed."
     );
     assert_eq!(parent_of(&upper).await, Some(NEW));
+}
+
+/// The same where the seal fails after that sync, here at the write of the header.
+#[tokio::test]
+async fn a_seal_that_fails_after_a_failed_sync_beside_it_has_the_seal_sync_error() {
+    let (upper, data, file, dir) = gated_log_upper().await;
+    let lowers = open_files_ro(&layers_of(&[lower(&dir, NEW) as Arc<dyn VirtualFile>]).await)
+        .await
+        .unwrap();
+
+    data.hold(Call::Sync);
+    let sealing = file.close_seal_onto(&lowers, NEW);
+    let beside = async {
+        data.reached().await;
+        data.hold(Call::Write);
+        data.release();
+        data.reached().await;
+        data.fail_syncs();
+        refused(file.sync().await);
+        data.fail_next_call();
+        data.release();
+    };
+    let (sealed, ()) = tokio::join!(sealing, beside);
+
+    let error = refused(sealed);
+    let found = seal_sync_error(&error).unwrap_or_else(|| panic!("{error:#}"));
+    assert_eq!(found.to_string(), BESIDE);
+    assert!(format!("{error:#}").contains("the call failed"), "{error:#}");
+    assert_eq!(parent_of(&upper).await, Some(OLD));
 }
 
 #[tokio::test]

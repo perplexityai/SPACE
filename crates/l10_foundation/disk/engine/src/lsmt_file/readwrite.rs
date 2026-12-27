@@ -568,6 +568,17 @@ pub struct SealSyncError {
     source: Box<dyn std::error::Error + Send + Sync + 'static>,
 }
 
+fn has_seal_sync_error(error: &FileError) -> bool {
+    let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(error) = cause {
+        if error.is::<SealSyncError>() {
+            return true;
+        }
+        cause = error.source();
+    }
+    false
+}
+
 /// The header block of a file of [`undo_unfinished_seal`], where a failed read and a
 /// block that is no header are told apart.
 async fn undo_header(file: &Arc<dyn VirtualFile>, name: &str) -> Result<HeaderTrailer> {
@@ -2597,8 +2608,31 @@ impl LSMTFile {
         Ok(digest)
     }
 
-    /// The writes of [`Self::close_seal`], which calls it from a task of its own.
+    /// The writes of [`Self::close_seal`], which calls it from a task of its own. Every
+    /// exit, `Ok` or not, waits for a `sync` that runs, and gives [`SealSyncError`] where
+    /// one of this file has failed.
     async fn write_seal(&self, limit: u64, parent: Option<Uuid>) -> Result<SealOutcome> {
+        let sealed = self.write_sealed_layer(limit, parent).await;
+        // Not in the ported source: a `sync` can run beside the seal, and one that fails
+        // may have lost data that the trailer and the digest name, which a later sync of
+        // the data file does not report. The lock first: a sync that still runs ends.
+        let _no_sync = self.sync_lock.lock().await;
+        if !self.sync_failed.load(Ordering::Acquire) {
+            return sealed;
+        }
+        const WHAT: &str = "A sync of this file failed while it was sealed; the sealed file is no layer to use.";
+        let message = match sealed {
+            Err(error) if has_seal_sync_error(&error) => return Err(error),
+            Err(error) => format!("{WHAT} The seal failed too: {error:#}"),
+            Ok(_) => WHAT.to_string(),
+        };
+        // No undo, as after a failed sync of the seal itself: the header can name the
+        // new parent already.
+        let source = FileError::msg("An earlier sync of this file failed.").into_cause();
+        Err(SealSyncError { what: WHAT, source }).context(message)
+    }
+
+    async fn write_sealed_layer(&self, limit: u64, parent: Option<Uuid>) -> Result<SealOutcome> {
         // Not in the ported source: a call on the data file whose future was
         // dropped can still run on the pool. A write of this file holds its range
         // until it ends, but a task that was cancelled leaves a call with no range.
@@ -2705,24 +2739,10 @@ impl LSMTFile {
             *tracker = Some(self.digest_of_data_file(final_size).await?);
         }
 
-        let descriptor = tracker.as_ref().map(AppendDigestTracker::descriptor);
-        drop(tracker);
-
-        // Not in the ported source: a `sync` can run beside the seal, and one that fails
-        // may have lost data that the trailer and the digest name, which a later sync of
-        // the data file does not report. The lock first: a sync that still runs ends.
-        let _no_sync = self.sync_lock.lock().await;
-        if self.sync_failed.load(Ordering::Acquire) {
-            // The header can name the new parent already: no undo, as after a failed
-            // sync of the seal itself.
-            const WHAT: &str = "A sync of this file failed while it was sealed; the sealed file is no layer to use.";
-            let source = FileError::msg("An earlier sync of this file failed.").into_cause();
-            return Err(SealSyncError { what: WHAT, source }).context(WHAT);
-        }
         Ok(SealOutcome {
             uuid: parse_uuid_field(&header.uuid),
             file_size: final_size,
-            descriptor,
+            descriptor: tracker.as_ref().map(AppendDigestTracker::descriptor),
         })
     }
 
