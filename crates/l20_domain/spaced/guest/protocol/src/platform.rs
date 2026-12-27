@@ -49,6 +49,7 @@ impl GuestPlatform {
                 GuestOperation::Resume,
                 GuestOperation::LoopbackForward,
                 GuestOperation::GuestConfig,
+                GuestOperation::VolumeFlush,
             ]
             .map(|op| op as i32)
             .to_vec(),

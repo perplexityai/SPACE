@@ -56,6 +56,8 @@ impl std::fmt::Debug for proto::operations::SendInputRequest {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod volume_wire_tests;
 
 pub mod admission_queue;
 

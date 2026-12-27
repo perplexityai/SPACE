@@ -33,6 +33,10 @@ fn main() -> anyhow::Result<()> {
             ".space.spaced.bridge.guest.v1",
             "::pplx_space_spaced_guest_protocol::proto::bridge_guest",
         )
+        .extern_path(
+            ".space.spaced.volumes.v1",
+            "::pplx_space_spaced_guest_protocol::proto::volumes",
+        )
         .extern_path(".space.net.policy.v1", "::pplx_space_net_common::proto")
         .extern_path(
             ".space.credential.manager.v1.ResolvedNetworkCredential",

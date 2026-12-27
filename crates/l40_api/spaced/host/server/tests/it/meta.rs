@@ -130,7 +130,9 @@ impl BridgeGuestMeta for ReadyWaitGuest {
                 .remaining()
                 .ok_or_else(|| Status::invalid_argument("missing flush deadline"))?;
             deadlines.lock().unwrap().push(remaining);
-            return Ok(Response::new(BridgeGuestFlushFilesystemsResponse {}));
+            return Ok(Response::new(BridgeGuestFlushFilesystemsResponse {
+                volumes: None,
+            }));
         }
         Err(Status::unimplemented("not used"))
     }
