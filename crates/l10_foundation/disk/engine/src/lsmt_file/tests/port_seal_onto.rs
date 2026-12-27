@@ -19,6 +19,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use sha2::{Digest, Sha256};
 use std::error::Error;
+use std::mem::size_of;
 use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -833,12 +834,16 @@ async fn close_seal_onto_puts_the_sealed_file_on_the_merged_layers() {
                 "{about}"
             );
 
-            // The header is as it was made; the trailer names the merged layer.
+            // The header and the trailer name the merged layer; no other byte of the
+            // header has changed.
             let data = std::fs::read(&path).unwrap();
-            assert!(data[..BLOCK_LEN] == header[..], "{about}");
-            let [made_with, sealed_with] = parents(&data);
-            assert_eq!(made_with, "", "{about}");
-            assert_eq!(sealed_with, MERGED.to_string(), "{about}");
+            let (mut expected, _) = HeaderTrailer::read_from_prefix(&header).unwrap();
+            assert_eq!(parents(&data), [MERGED.to_string(), MERGED.to_string()], "{about}");
+            expected.parent_uuid = [0; 37];
+            expected.parent_uuid[..36].copy_from_slice(MERGED.to_string().as_bytes());
+            let mut expected_block = header.clone();
+            expected_block[..size_of::<HeaderTrailer>()].copy_from_slice(expected.as_bytes());
+            assert!(data[..BLOCK_LEN] == expected_block[..], "{about}");
             // The digest is that of the file with this trailer.
             match descriptor {
                 Some(descriptor) => {
@@ -882,7 +887,7 @@ async fn close_seal_onto_names_the_merged_layer_where_the_header_names_the_old_t
         let data = std::fs::read(upper.data_path()).unwrap();
         assert_eq!(
             parents(&data),
-            [old_top.to_string(), MERGED.to_string()],
+            [MERGED.to_string(), MERGED.to_string()],
             "{layout:?}"
         );
     }
@@ -1140,8 +1145,8 @@ async fn a_reopen_that_fails_after_a_good_close_seal_onto_is_sealed_not_reopened
     }
 }
 
-/// The order check reads the parent of the sealed layer from its trailer: its header names the
-/// old top.
+/// The order check takes the sealed layer on the merged layer, and not on the old top that
+/// the write file was made on.
 #[tokio::test]
 async fn a_stack_of_close_seal_onto_checks_in_order_after_a_reopen_from_its_files() {
     for layout in LAYOUTS {
@@ -1152,7 +1157,8 @@ async fn a_stack_of_close_seal_onto_checks_in_order_after_a_reopen_from_its_file
         let new = write_layer(&dir, "merged", MIB, &[(4096, 2)], MERGED, Some(one));
         let layers: [Arc<dyn VirtualFile>; 2] = [base.clone(), old.clone()];
         let lower = open_files_ro(&layers).await.unwrap();
-        // A write file made on the old layers, so that its header names the old top.
+        // A write file made on the old layers, so that its header names the old top until
+        // the seal.
         let upper = Upper::new();
         let mut info = upper.info(layout, MIB);
         info.uuid = Uuid::now_v7();

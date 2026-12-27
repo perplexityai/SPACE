@@ -554,6 +554,20 @@ pub struct UndoSyncError {
     source: Box<dyn std::error::Error + Send + Sync + 'static>,
 }
 
+/// Not in the ported source: a `sync` of a seal failed, so the seal, and data that was
+/// written before it, may not be on the disk. The caller stops the use of the files: it
+/// makes no undo and records no layer. The object is marked as after a failed `sync`.
+///
+/// It is not the top error of the call but its cause, as [`UndoSyncError`] is, and is
+/// found in the same way. Where the `sync` itself failed, `source()` of this error is the
+/// error of the `sync`: an `io::Error` for a `LocalFile`.
+#[derive(Debug, thiserror::Error)]
+#[error("{what}")]
+pub struct SealSyncError {
+    what: &'static str,
+    source: Box<dyn std::error::Error + Send + Sync + 'static>,
+}
+
 /// The header block of a file of [`undo_unfinished_seal`], where a failed read and a
 /// block that is no header are told apart.
 async fn undo_header(file: &Arc<dyn VirtualFile>, name: &str) -> Result<HeaderTrailer> {
@@ -2302,8 +2316,13 @@ impl LSMTFile {
     }
 
     /// Makes the data file of this upper a sealed layer file: the index of the upper and
-    /// a trailer block go after the data. It does not sync: until the caller has synced the
-    /// data file, a crash can lose the seal. Reads go on while it runs.
+    /// a trailer block go after the data. `Ok` means that the data file is on the disk: the
+    /// seal syncs it. Reads go on while it runs.
+    ///
+    /// A failed `sync` of the seal gives an error with [`SealSyncError`] in its cause
+    /// chain; see there. After any other error the caller takes the seal off with
+    /// [`undo_unfinished_seal`]. The caller takes the layer as made only after it has
+    /// recorded it durably, after an `Ok`.
     ///
     /// The caller calls it after [`Self::sync_for_undo`] with a time limit has succeeded,
     /// and lets no write in from that call until the seal has ended. This call has no time
@@ -2334,9 +2353,9 @@ impl LSMTFile {
     /// digest of all of it (a log-structured upper that held no data when it was made or
     /// opened), and `None` elsewhere.
     ///
-    /// The trailer and the index can also reach the disk without all of the data: the
-    /// file then opens as a sealed layer with missing or wrong bytes. Use a sealed file
-    /// only after its data file was synced with Ok.
+    /// Where the power is cut during the seal, the trailer and the index can be on the disk
+    /// without all of the data: the file then opens as a sealed layer with missing or wrong
+    /// bytes. Use a sealed file only after its seal gave `Ok`.
     pub async fn close_seal(&self) -> Result<Option<LayerDescriptor>> {
         self.seal_at_most(MAX_SEALED_INDEX_MAPPINGS).await
     }
@@ -2481,6 +2500,43 @@ impl LSMTFile {
         .await
     }
 
+    /// A `sync` of the data file in a seal. A failure marks the file, as one of
+    /// [`VirtualFile::sync`] does, and has [`SealSyncError`] as its cause.
+    async fn seal_sync(&self, what: &'static str) -> Result<()> {
+        let _one_at_a_time = self.sync_lock.lock().await;
+        let mut mark = SyncMark {
+            failed: &self.sync_failed,
+            armed: true,
+        };
+        // A `sync` that failed beside this seal has taken the one report of the kernel.
+        let synced = if self.sync_failed.load(Ordering::Acquire) {
+            Err(FileError::msg("An earlier sync of this file failed."))
+        } else {
+            self.rw_data_file.sync().await
+        };
+        let Err(error) = synced else {
+            mark.armed = false;
+            return Ok(());
+        };
+        let message = error.to_string();
+        let source = error.into_cause();
+        Err(SealSyncError { what, source }).context(message)
+    }
+
+    /// The digest of the first `len` bytes of the data file, read back from it.
+    async fn digest_of_data_file(&self, len: u64) -> Result<AppendDigestTracker> {
+        let mut digest = AppendDigestTracker::from_header(&self.rw_data_file).await?;
+        let mut buffer = vec![0u8; 1 << 20];
+        while digest.offset < len {
+            let wanted = (len - digest.offset).min(buffer.len() as u64) as usize;
+            let (chunk, _) = buffer.split_at_mut(wanted);
+            let read = self.rw_data_file.read_at_into(digest.offset, chunk).await?;
+            ensure!(read == wanted, "the sealed file was not read back for its digest");
+            digest.absorb(digest.offset, chunk)?;
+        }
+        Ok(digest)
+    }
+
     /// The writes of [`Self::close_seal`], which calls it from a task of its own.
     async fn write_seal(
         &self,
@@ -2539,10 +2595,11 @@ impl LSMTFile {
             .context("invalid rw data header")?;
         // The trailer is a copy of this header.
         check_version(&header, "header")?;
-        // Only this copy, for the trailer: the header block of the file is not written.
+        let old_parent = header.parent_uuid;
         if parent.is_some() {
             fill_uuid_field(&mut header.parent_uuid, parent);
         }
+        let new_parent = header.parent_uuid != old_parent;
 
         // close_seal flips `sealed` before reaching this point, so this lock
         // only protects digest state while the final seal bytes are appended.
@@ -2556,10 +2613,26 @@ impl LSMTFile {
             &mut tracker,
         )
         .await?;
+        // Not in the ported source, which syncs nothing. The order is the point: the cut
+        // below and the header write after it go to a disk that holds the whole trailer,
+        // so a power cut leaves a file that [`undo_unfinished_seal`] takes.
+        self.seal_sync("the sync of the trailer in the seal failed: the seal may not be on the disk")
+            .await?;
         if self.file_type == LSMTFileType::HybridReadWrite
             && self.rw_data_file.size().await? > final_size
         {
             self.rw_data_file.truncate(final_size).await?;
+            self.seal_sync("the sync of the cut in the seal failed: the seal may not be on the disk")
+                .await?;
+        }
+        // The header last: it names the new parent only in a file that ends in the whole
+        // trailer. The index file keeps the old parent, for an undo.
+        if new_parent {
+            write_header_block(&self.rw_data_file, &header).await?;
+            self.seal_sync(
+                "the sync of the header in the seal failed: the seal may not be on the disk",
+            )
+            .await?;
         }
 
         // Not in the ported source, which reads nothing back: the answer is `Ok` only
@@ -2567,6 +2640,11 @@ impl LSMTFile {
         check_sealed_layer(&self.rw_data_file)
             .await
             .context("the sealed file does not open as a layer")?;
+
+        // The digest that was kept is of the file with the old header.
+        if new_parent && tracker.is_some() {
+            *tracker = Some(self.digest_of_data_file(final_size).await?);
+        }
 
         Ok(SealOutcome {
             uuid: parse_uuid_field(&header.uuid),
@@ -2759,8 +2837,8 @@ impl LSMTFile {
     /// [`Self::close_seal`]. With no record that says that the file is sealed, do not use
     /// it as a layer: take the seal off as above.
     ///
-    /// As `close_seal`, the call does not sync: until the caller has synced the data file,
-    /// a crash can lose the seal. This object still answers reads after the call.
+    /// The data file is on the disk when the call gives `Ok`, as for `close_seal`. This
+    /// object still answers reads after the call.
     pub async fn close_seal_onto_lowers(
         &self,
     ) -> Result<(LSMTReadOnlyFile, Option<LayerDescriptor>)> {
@@ -2804,8 +2882,10 @@ impl LSMTFile {
     /// Seals the write file and returns it on top of `lowers`, which take the place of its
     /// own lower layers: for example a stack in which one merged layer stands for several
     /// old ones. `parent` is the uuid of the top of `lowers`. The seal writes it as the
-    /// parent in the trailer of the sealed layer; the header of the write file is not
-    /// written and keeps the parent that the file was made with.
+    /// parent in the trailer of the sealed layer and then in the header of the data file,
+    /// with a `sync` before and after the header write. The header of the index file keeps
+    /// the parent that the file was made with, and [`undo_unfinished_seal`] puts that one
+    /// back. So the caller needs no record of the old parent.
     ///
     /// The caller makes sure that `lowers` read as the lower layers that this file has:
     /// the call does not compare them. A write file without lower layers can be sealed
@@ -2820,7 +2900,7 @@ impl LSMTFile {
     ///
     /// Once the seal has begun, a failure or a drop is as for
     /// [`Self::close_seal_onto_lowers`], and so is the road back with
-    /// [`undo_unfinished_seal`]. The call does not sync.
+    /// [`undo_unfinished_seal`]. The data file is on the disk when the call gives `Ok`.
     pub async fn close_seal_onto(
         &self,
         lowers: &LSMTReadOnlyFile,
