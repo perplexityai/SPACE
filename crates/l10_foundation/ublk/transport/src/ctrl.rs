@@ -154,8 +154,8 @@ pub struct UVMUblkCtrl<P> {
     /// device. Each device of the handle has its own flag, which the futures
     /// of `update_size` for that device share.
     deleting: Arc<Mutex<bool>>,
-    /// A `del_dev` was dropped or got no answer: the number may be another
-    /// device's now.
+    /// A `del_dev` was dropped, got no answer or was refused after an `EINTR`
+    /// answer: the number may be another device's now.
     delete_unknown: bool,
 }
 
