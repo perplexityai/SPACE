@@ -48,7 +48,8 @@ pub const VOLUME_DEVICES_ENV: &str = "SPACE_VOLUME_DEVICES";
 pub struct InvalidVolumeDevices;
 
 /// Whether [`VOLUME_DEVICES_ENV`] turns volumes on. Only `true`, `false` and
-/// unset, which is off, are values: a typo must not read as either one.
+/// unset, which is off, are values. Anything else is [`InvalidVolumeDevices`],
+/// which node-manager logs as an error and reads as off.
 pub fn volume_devices(raw: Option<&std::ffi::OsStr>) -> Result<bool, InvalidVolumeDevices> {
     match raw.map(std::ffi::OsStr::as_encoded_bytes) {
         None | Some(b"false") => Ok(false),

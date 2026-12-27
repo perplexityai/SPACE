@@ -42,6 +42,9 @@ pub struct CacheDiskAdmissionHandle {
     /// stall it.
     #[cfg(test)]
     pub(super) before_look: Option<Arc<Mutex<std::sync::mpsc::Receiver<()>>>>,
+    /// A test's start limit, used instead of [`FIRST_VOLUME_LISTING_WAIT`].
+    #[cfg(test)]
+    pub(super) first_listing_wait: Option<Duration>,
 }
 
 type HeldVolumes = Arc<Mutex<Vec<(u64, VolumeEntry, Box<dyn Any + Send>)>>>;
@@ -76,6 +79,8 @@ impl CacheDiskAdmissionHandle {
             looks: Arc::default(),
             #[cfg(test)]
             before_look: None,
+            #[cfg(test)]
+            first_listing_wait: None,
         }
     }
 
@@ -151,6 +156,9 @@ impl CacheDiskAdmissionHandle {
     }
 
     async fn first_refresh(&self) -> Result<(), String> {
+        let first_listing_wait = FIRST_VOLUME_LISTING_WAIT;
+        #[cfg(test)]
+        let first_listing_wait = self.first_listing_wait.unwrap_or(first_listing_wait);
         // With volumes off the start takes one look and waits for it, however
         // long it takes.
         if !self.counts_volumes() {
@@ -162,7 +170,7 @@ impl CacheDiskAdmissionHandle {
         let listing_probe = self.listing_probe;
         #[cfg(test)]
         let probe = move || listing_probe.map_or_else(probe, Ok);
-        tokio::task::spawn_blocking(move || monitor.refresh_first(FIRST_VOLUME_LISTING_WAIT, probe))
+        tokio::task::spawn_blocking(move || monitor.refresh_first(first_listing_wait, probe))
             .await
             .map_err(|error| format!("disk admission refresh task failed: {error}"))?
             .map(|_| ())
