@@ -186,3 +186,42 @@ fn a_forget_of_a_deleted_volume_crosses_no_mount() {
         assert!(directory.join(RECORD_FILE).exists());
     });
 }
+
+#[test]
+fn a_delete_that_a_mount_refuses_writes_no_mark_after_a_boot() {
+    in_private_mounts(
+        "a_delete_that_a_mount_refuses_writes_no_mark_after_a_boot",
+        async {
+            let rig = Rig::new();
+            let (volume, directory, source) = volume_and_source(&rig, "more/inside");
+            bind(&source, &directory.join("more/inside"));
+            let before = std::fs::read(directory.join(RECORD_FILE)).unwrap();
+            let (supervisor, _) = rig.opened().await;
+            let refused = supervisor.forget(volume, ForgetMode::VolumeDeleted).await;
+            assert!(matches!(refused, Err(Error::Removal { .. })), "{refused:?}");
+            let after = std::fs::read(directory.join(RECORD_FILE)).unwrap();
+            assert_eq!(after, before);
+        },
+    );
+}
+
+#[test]
+fn a_delete_of_a_stopped_volume_that_a_mount_refuses_writes_no_mark() {
+    in_private_mounts(
+        "a_delete_of_a_stopped_volume_that_a_mount_refuses_writes_no_mark",
+        async {
+            let rig = Rig::new();
+            let (supervisor, _) = rig.start().await;
+            let spec = rig.spec(1);
+            supervisor.serve(spec.clone()).await.unwrap();
+            supervisor.stop(spec.id, StopMode::Forced).await.unwrap();
+            let directory = rig.config.directory_of(spec.id);
+            bind(&directory, &directory);
+            let before = std::fs::read(directory.join(RECORD_FILE)).unwrap();
+            let refused = supervisor.forget(spec.id, ForgetMode::VolumeDeleted).await;
+            assert!(matches!(refused, Err(Error::Removal { .. })), "{refused:?}");
+            let after = std::fs::read(directory.join(RECORD_FILE)).unwrap();
+            assert_eq!(after, before);
+        },
+    );
+}
