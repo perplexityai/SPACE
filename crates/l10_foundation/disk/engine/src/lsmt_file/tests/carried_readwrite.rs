@@ -1431,7 +1431,9 @@ async fn test_close_seal_and_reopen_returns_readable_lower() {
     let got = reopened.read_at(0, payload.len()).await.unwrap();
     assert_eq!(got.as_ref(), payload.as_slice());
 
-    let sealed = LSMTReadOnlyFile::open(layer_of(f_data).await).await.unwrap();
+    let sealed = LSMTReadOnlyFile::open(layer_of(f_data).await)
+        .await
+        .unwrap();
     let got_from_disk = sealed.read_at(0, payload.len()).await.unwrap();
     assert_eq!(got_from_disk.as_ref(), payload.as_slice());
 }

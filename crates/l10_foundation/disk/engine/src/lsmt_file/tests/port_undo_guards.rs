@@ -5,7 +5,7 @@ use super::port_readonly::write_layer;
 use super::port_readwrite_open::{MIB, Upper, assert_message, refused};
 use super::port_readwrite_write::{LAYOUTS, pattern};
 use super::port_undo::{Call, Gate};
-use super::sealed::{open_file_ro};
+use super::sealed::open_file_ro;
 use crate::lsmt_file::error::Result;
 use crate::lsmt_file::io::virtual_file::VirtualFile;
 use crate::lsmt_file::stack::stack_files_from;
