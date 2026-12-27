@@ -1105,8 +1105,9 @@ pub async fn scrub_claimed_payload_path(
 /// `claim_generation`, stamping it at the database clock. `false` means the
 /// claim was lost, and nothing changed.
 ///
-/// Two renewals of one claim can be in flight, and the one that began first can
-/// write last: the stamp only moves forward.
+/// The row is locked before the clock is read, so of two renewals the one that
+/// writes last stamps last, and a stamp left in the future by a clock that was
+/// since set back does not outlive the next renewal.
 pub async fn renew_claim(
     executor: impl Executor<'_>,
     operation_id: OperationId,
@@ -1114,12 +1115,18 @@ pub async fn renew_claim(
     claim_generation: i64,
 ) -> Result<bool, DbError> {
     let updated = sqlx::query(sql!(
-        "UPDATE public_operations
-             SET claimed_at = GREATEST(claimed_at, NOW()), updated_at = NOW()
+        "WITH held AS (
+             SELECT operation_id FROM public_operations
              WHERE operation_id = $1
                AND claim_token = $2
                AND claim_generation = $3
-               AND state = $4"
+               AND state = $4
+             FOR NO KEY UPDATE
+         )
+         UPDATE public_operations AS operation
+             SET claimed_at = clock_timestamp(), updated_at = NOW()
+             FROM held
+             WHERE operation.operation_id = held.operation_id"
     ))
     .bind(operation_id.as_uuid())
     .bind(claim_token)

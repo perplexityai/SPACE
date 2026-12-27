@@ -390,7 +390,8 @@ where
 /// dispatcher reclaims and re-drives the same idempotent operation.
 ///
 /// A Native operation of [`NATIVE_EXPIRING_KINDS`] first claimed when
-/// already older than the deadline is recorded `expired` without running.
+/// already older than the deadline is recorded `expired` without running, and
+/// so is one that passes it while its work waits for a renewal to start.
 /// Every other claim records `operations.execution_ms`, from here to the
 /// recorded outcome, unless the caller stops polling first.
 pub async fn drive_claimed_operation<F>(
@@ -408,45 +409,13 @@ where
     let api_product = operation.api_product;
     let api_product_label = api_product.as_str();
     let kind = operation.kind;
-    let attempts = operation.attempts;
     if let Some(max_age) = config.native_max_age
         && expires_unrun(api_product, kind)
         && let Some(age_secs) = operation.age_at_first_claim_secs
         && Duration::from_secs(age_secs.into()) >= max_age
     {
         let mut report = TickReport::default();
-        // The expiry undoes this claim's attempt, as the operation never ran.
-        let attempts = (attempts - 1).max(0);
-        if let Some(duration_ms) = store
-            .expire_claimed_operation_with_duration(
-                native_expiry(operation_id, kind, attempts, max_age),
-                &claim_token,
-            )
-            .await?
-        {
-            report.expired += 1;
-            // Not an execution, so counted as the sweep counts an expiry:
-            // no claim by this executor, and a completion with no executor.
-            crate::metrics::operations::completed(
-                api_product_label,
-                kind.as_str(),
-                OperationState::Expired.as_str(),
-            );
-            crate::metrics::operations::duration(
-                api_product_label,
-                kind.as_str(),
-                OperationState::Expired.as_str(),
-                duration_ms,
-            );
-            tracing::warn!(
-                operation_id = %operation_id,
-                api_product = api_product_label,
-                kind = kind.as_str(),
-                age_secs,
-                max_age_seconds = max_age.as_secs(),
-                "public operation expired at claim: older than the Native terminalization deadline"
-            );
-        } else {
+        if !expire_unrun(&store, &claim_token, &operation, max_age, &mut report).await? {
             record_lost_claim(&mut report, api_product_label, kind, executor, operation_id);
         }
         return Ok(report);
@@ -508,13 +477,15 @@ fn while_claimed<F: Future>(
 /// one due. A renewal that fails is asked again until the
 /// time of the claim is gone, and then ends the attempt with its error. `None` means that there is no
 /// result to record: the store refused a renewal, so another claimant owns the operation, or no renewal
-/// proved the claim of work that was too late to start on the claim alone.
+/// proved the claim of work that was too late to start on the claim alone, or
+/// one did only at or after `start_by`.
 async fn run_under_renewed_claim<F>(
     store: &PublicOperationStore,
     claim_token: &str,
     operation: &ClaimedPublicOperation,
     claim_stale_after: Duration,
     mut renewals: impl RenewalClock,
+    start_by: Option<tokio::time::Instant>,
     execution: F,
 ) -> Result<Option<F::Output>, PublicOperationStoreError>
 where
@@ -535,13 +506,20 @@ where
     let mut run_out = std::pin::pin!(tokio::time::sleep_until(good_send + holds_for));
     // Set while the latest answer is too old to say that the claim is still
     // held: the next renewal is sent at once and the work stays stopped. Work
-    // whose time is gone before it starts waits for such an answer too.
-    let mut stopped = tokio::time::Instant::now() >= run_out.deadline();
+    // whose first renewal is overdue before it starts waits for such an answer
+    // too: started on the old claim, it could be dropped half done when the
+    // little time left runs out.
+    let mut stopped =
+        tokio::time::Instant::now() >= good_send + claim_renewal_interval(claim_stale_after);
     let mut never_polled = stopped;
     loop {
         // A process that stood still past the end of its claim stops at once.
         stopped |= tokio::time::Instant::now() >= good_send + claim_stale_after;
         if !stopped {
+            // The claim found it in time; the wait may have outlasted that.
+            if never_polled && start_by.is_some_and(|by| tokio::time::Instant::now() >= by) {
+                return Ok(None);
+            }
             never_polled = false;
             // The work is asked first, here and below: what has just finished
             // is recorded, though its time ran out in the same moment, as
@@ -736,6 +714,16 @@ where
     let period = claim_renewal_interval(config.claim_stale_after);
     let mut renewals = tokio::time::interval_at(operation.claim_sent + period, period);
     renewals.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    // The Native deadline of a first start, if its kind expires unrun, and the
+    // moment it passes.
+    let deadline = config
+        .native_max_age
+        .filter(|_| expires_unrun(api_product, kind))
+        .zip(operation.age_at_first_claim_secs)
+        .map(|(max_age, age_secs)| {
+            let left = max_age.saturating_sub(Duration::from_secs(age_secs.into()));
+            (max_age, operation.claim_sent + left)
+        });
     let mut ran = false;
     let Some(result) = run_under_renewed_claim(
         &store,
@@ -743,6 +731,7 @@ where
         &operation,
         config.claim_stale_after,
         renewals,
+        deadline.map(|(_, start_by)| start_by),
         Box::pin(async {
             ran = true;
             execution.await
@@ -750,11 +739,19 @@ where
     )
     .await?
     else {
-        // Another claimant owns the operation, or nothing proved the claim of
-        // late work: there is no result to record. A first start whose work never ran is undone, so
-        // the operation can still expire unrun past its deadline.
+        // Another claimant owns the operation, nothing proved the claim of
+        // late work, or its deadline passed first: there is no result to
+        // record. A first start whose work never ran expires if it is past its
+        // deadline, and else is undone, so that it still can.
         let mut report = TickReport::default();
-        let outcome = if !ran && operation.is_first_start() {
+        let overdue = deadline.filter(|(_, start_by)| tokio::time::Instant::now() >= *start_by);
+        let outcome = if !ran && let Some((max_age, _)) = overdue {
+            if expire_unrun(&store, &claim_token, &operation, max_age, &mut report).await? {
+                ExecutionOutcome::Expired
+            } else {
+                ExecutionOutcome::Lost
+            }
+        } else if !ran && operation.is_first_start() {
             hand_back_unrun(&store, claim_token, &operation, &mut report).await?
         } else {
             ExecutionOutcome::Lost
@@ -1140,6 +1137,54 @@ pub(crate) fn with_carried_error(
         }
     }
     evidence
+}
+
+/// Record a first claim whose work never ran, past the Native deadline, as
+/// `expired`. `false` if another claimant has it by now.
+async fn expire_unrun(
+    store: &PublicOperationStore,
+    claim_token: &str,
+    operation: &ClaimedPublicOperation,
+    max_age: Duration,
+    report: &mut TickReport,
+) -> Result<bool, PublicOperationStoreError> {
+    let operation_id = operation.id;
+    let api_product_label = operation.api_product.as_str();
+    let kind = operation.kind;
+    // The expiry undoes this claim's attempt, as the operation never ran.
+    let attempts = (operation.attempts - 1).max(0);
+    let Some(duration_ms) = store
+        .expire_claimed_operation_with_duration(
+            native_expiry(operation_id, kind, attempts, max_age),
+            claim_token,
+        )
+        .await?
+    else {
+        return Ok(false);
+    };
+    report.expired += 1;
+    // Not an execution, so counted as the sweep counts an expiry:
+    // no claim by this executor, and a completion with no executor.
+    crate::metrics::operations::completed(
+        api_product_label,
+        kind.as_str(),
+        OperationState::Expired.as_str(),
+    );
+    crate::metrics::operations::duration(
+        api_product_label,
+        kind.as_str(),
+        OperationState::Expired.as_str(),
+        duration_ms,
+    );
+    tracing::warn!(
+        operation_id = %operation_id,
+        api_product = api_product_label,
+        kind = kind.as_str(),
+        age_secs = operation.age_at_first_claim_secs,
+        max_age_seconds = max_age.as_secs(),
+        "public operation expired at claim: older than the Native terminalization deadline"
+    );
+    Ok(true)
 }
 
 /// Return a first claim whose work never ran to the queue as never started.

@@ -935,9 +935,9 @@ async fn work_finished_before_a_late_renewal_error_is_recorded() -> TestDbResult
     let store = PublicOperationStore::new(db.pool.clone());
     let stale = Duration::from_secs(12);
     let mut claim = claimed(&store, OperationKind::WakeSandbox, "sbx_late_error", stale).await?;
-    // The work stops after four seconds, the renewal fails once the test lets
-    // it, and the claim ends after six.
-    claim.1.claim_sent -= Duration::from_secs(6);
+    // The first renewal is due after one second. The work stops after seven,
+    // the renewal fails once the test lets it, and the claim ends after nine.
+    claim.1.claim_sent -= Duration::from_secs(3);
     let operation = claim.1.clone();
     // Only the renewal writes `claimed_at` from here on. A statement trigger
     // fails it before it locks the row, so only the last poll can run the work.
@@ -962,7 +962,9 @@ async fn work_finished_before_a_late_renewal_error_is_recorded() -> TestDbResult
     driven
         .while_driving(crate::test_support::wait_until_blocked_by(&mut failure))
         .await?;
-    driven.drive_for(Duration::from_millis(4_500)).await;
+    driven
+        .drive_to(operation.claim_sent + Duration::from_millis(10_500))
+        .await;
     assert!(driven.ended.is_none() && !hand.dropped());
     hand.finish(result(OperationState::Succeeded, None));
     failure.commit().await?;
@@ -1248,9 +1250,9 @@ async fn an_inline_claim_after_a_long_insert_is_fresh() -> TestDbResult<()> {
     Ok(())
 }
 
-/// The renewal waited for the row longer than a claim lives. It is stamped
-/// with the time it was sent, so it is stale when it is answered, and another
-/// claimant takes the operation at once.
+/// The answer of a renewal comes longer after its stamp than a claim lives. It
+/// is stale when it is answered, and another claimant takes the operation at
+/// once.
 #[tokio::test]
 async fn a_renewal_answered_stale_does_not_let_the_work_go_on() -> TestDbResult<()> {
     let db = pg_test_db_with_max_connections(8).await?;
@@ -1263,12 +1265,29 @@ async fn a_renewal_answered_stale_does_not_let_the_work_go_on() -> TestDbResult<
     let mut driven = Driven::new(first, claim, SIX, execution);
     driven.poll_once().await;
     assert!(hand.started());
+    // The renewal stamps the row and then waits, so its answer is late.
+    for statement in [
+        sql!(
+            "CREATE FUNCTION hold_answer() RETURNS trigger LANGUAGE plpgsql AS
+             $$ BEGIN PERFORM pg_advisory_xact_lock_shared(7705); RETURN NULL; END $$"
+        ),
+        sql!(
+            "CREATE TRIGGER hold_answer AFTER UPDATE ON public_operations
+             FOR EACH ROW WHEN (OLD.claim_token = NEW.claim_token)
+             EXECUTE FUNCTION hold_answer()"
+        ),
+    ] {
+        sqlx::query(statement).execute(&db.pool).await?;
+    }
     let mut tx = db.pool.begin().await?;
+    sqlx::query(sql!("SELECT pg_advisory_xact_lock(7705)"))
+        .execute(&mut *tx)
+        .await?;
     let before = sqlx::query_scalar::<_, String>(sql!(
-        "SELECT claimed_at::text FROM public_operations WHERE operation_id = $1 FOR UPDATE"
+        "SELECT claimed_at::text FROM public_operations WHERE operation_id = $1"
     ))
     .bind(operation.id.as_uuid())
-    .fetch_one(&mut *tx)
+    .fetch_one(&db.pool)
     .await?;
     driven
         .while_driving(tokio::time::sleep_until(
@@ -1486,7 +1505,7 @@ async fn a_renewal_that_began_earlier_does_not_move_the_claim_time_back() -> Tes
          WHERE operation_id = $1"
     );
     let mut held = unanswered_renewals(&db.pool).await?;
-    // Its statement, and so its NOW(), starts before the other renewal's.
+    // Its statement starts before the other renewal's and writes after it.
     let earlier = tokio::spawn({
         let store = PublicOperationStore::new(held_replica(&db, 1).await?);
         let (token, operation) = (token.clone(), operation.clone());
@@ -1886,8 +1905,9 @@ async fn a_renewal_error_after_the_claim_ended_leaves_a_ready_result_unrecorded(
     let db = pg_test_db_with_max_connections(8).await?;
     let second = PublicOperationStore::new(db.pool.clone());
     let mut claim = claimed(&second, OperationKind::WakeSandbox, "sbx_error_free", SIX).await?;
-    // The work stops after two seconds and the claim ends after three.
-    claim.1.claim_sent -= Duration::from_secs(3);
+    // The first renewal is due after one second. The work stops after four and
+    // the claim ends after five.
+    claim.1.claim_sent -= Duration::from_secs(1);
     let operation = claim.1.clone();
     // Only the renewal writes `claimed_at`, so the result can still be written.
     for statement in [
@@ -1912,7 +1932,9 @@ async fn a_renewal_error_after_the_claim_ended_leaves_a_ready_result_unrecorded(
     driven
         .while_driving(crate::test_support::wait_until_blocked_by(&mut failure))
         .await?;
-    driven.drive_for(Duration::from_millis(3_300)).await;
+    driven
+        .drive_to(operation.claim_sent + SIX + Duration::from_millis(300))
+        .await;
     assert!(hand.started() && driven.ended.is_none());
     hand.finish(result(OperationState::Succeeded, None));
     failure.commit().await?;
@@ -1936,9 +1958,9 @@ async fn work_is_not_polled_after_a_stall_past_the_claim(
     let db = pg_test_db_with_max_connections(8).await?;
     let second = PublicOperationStore::new(db.pool.clone());
     let mut claim = claimed(&second, OperationKind::WakeSandbox, "sbx_stood_still", SIX).await?;
-    // A claim this old has its first renewal due at the first poll.
+    // A claim this old has its first renewal due a second after the first poll.
     if renewal_out {
-        claim.1.claim_sent -= Duration::from_secs(3);
+        claim.1.claim_sent -= Duration::from_secs(1);
     }
     let claim_ends = claim.1.claim_sent + SIX;
     let held = unanswered_renewals(&db.pool).await?;
@@ -1949,7 +1971,7 @@ async fn work_is_not_polled_after_a_stall_past_the_claim(
     assert!(hand.started());
     if renewal_out {
         driven
-            .while_driving(tokio::time::sleep(Duration::from_millis(200)))
+            .while_driving(tokio::time::sleep(Duration::from_millis(1_300)))
             .await;
     }
     // Nothing polls the replica while its clock skips past the claim.
@@ -1961,5 +1983,135 @@ async fn work_is_not_polled_after_a_stall_past_the_claim(
     hand.finish(result(OperationState::Succeeded, None));
     let (_, outcome) = driven.end().await??;
     assert_eq!(outcome, ExecutionOutcome::Succeeded);
+    Ok(())
+}
+
+/// Claimed 40 s ago, with the default limit of 60 s. The rollback is applied 8 s
+/// after it starts and answers 7 s later, and every renewal fails until 52 s.
+/// Dropped between the two, the next claimant would apply it again.
+#[tokio::test]
+async fn a_late_start_applies_a_rollback_once() -> TestDbResult<()> {
+    const MINUTE: Duration = Duration::from_secs(60);
+    let db = pg_test_db_with_max_connections(8).await?;
+    let store = PublicOperationStore::new(db.pool.clone());
+    let mut claim = claimed(&store, OperationKind::RollbackSandbox, "sbx_once", MINUTE).await?;
+    let claimed_then = claim.1.claim_sent - Duration::from_secs(40);
+    claim.1.claim_sent = claimed_then;
+    let operation = claim.1.clone();
+    renewals_fail(&store).await?;
+    let applied = Arc::new(AtomicUsize::new(0));
+    let rollback = |applied: Arc<AtomicUsize>| async move {
+        tokio::time::sleep(Duration::from_secs(8)).await;
+        applied.fetch_add(1, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_secs(7)).await;
+        result(OperationState::Succeeded, None)
+    };
+    let mut first = Driven::new(store.clone(), claim, MINUTE, rollback(applied.clone()));
+    first.drive_to(claimed_then + Duration::from_secs(52)).await;
+    first
+        .while_driving(
+            sqlx::query(sql!("DROP TRIGGER fail_renewals ON public_operations")).execute(&db.pool),
+        )
+        .await?;
+    first.drive_to(claimed_then + Duration::from_secs(70)).await;
+    let ended = first.end().await?;
+    // Whatever the first left running is run again by the next claimant.
+    if row(&db.pool, &operation).await?.0 == "running" {
+        let next = take_over(&db.pool, &store, &operation, MINUTE, true).await?;
+        let mut second = Driven::new(store, next, MINUTE, rollback(applied.clone()));
+        second.drive_for(Duration::from_secs(16)).await;
+        second.end().await??;
+    }
+    assert_eq!(applied.load(Ordering::SeqCst), 1, "the rollback ran twice");
+    assert_eq!(ended?.1, ExecutionOutcome::Succeeded);
+    Ok(())
+}
+
+/// A claim time ahead of the database clock, as a clock set back leaves it,
+/// would keep others off the operation after a crash.
+#[tokio::test]
+async fn a_renewal_brings_a_claim_time_in_the_future_back_to_the_clock() -> TestDbResult<()> {
+    let db = pg_test_db().await?;
+    let store = PublicOperationStore::new(db.pool.clone());
+    let (token, operation) = claimed(
+        &store,
+        OperationKind::WakeSandbox,
+        "sbx_clock_set_back",
+        SIX,
+    )
+    .await?;
+    sqlx::query(sql!(
+        "UPDATE public_operations SET claimed_at = NOW() + INTERVAL '1 hour' WHERE operation_id = $1"
+    ))
+    .bind(operation.id.as_uuid())
+    .execute(&db.pool)
+    .await?;
+    assert!(store.renew_claimed_operation(&token, &operation).await?);
+    let ahead: bool = sqlx::query_scalar(sql!(
+        "SELECT claimed_at > clock_timestamp() FROM public_operations WHERE operation_id = $1"
+    ))
+    .bind(operation.id.as_uuid())
+    .fetch_one(&db.pool)
+    .await?;
+    assert!(!ahead, "the claim time stayed in the future");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_renewal_that_waited_for_the_row_stamps_the_time_it_got_it() -> TestDbResult<()> {
+    let db = pg_test_db_with_max_connections(8).await?;
+    let store = PublicOperationStore::new(db.pool.clone());
+    let (token, operation) =
+        claimed(&store, OperationKind::WakeSandbox, "sbx_row_wait", SIX).await?;
+    let mut tx = store.db().begin().await?;
+    sqlx::query(sql!(
+        "SELECT 1 FROM public_operations WHERE operation_id = $1 FOR UPDATE"
+    ))
+    .bind(operation.id.as_uuid())
+    .execute((&mut tx).into_sqlx())
+    .await?;
+    let renewal = tokio::spawn({
+        let (store, token, operation) = (
+            PublicOperationStore::new(db.pool.clone()),
+            token.clone(),
+            operation.clone(),
+        );
+        async move { store.renew_claimed_operation(&token, &operation).await }
+    });
+    crate::test_support::wait_until_blocked_by(&mut tx).await?;
+    let released: f64 =
+        sqlx::query_scalar(sql!("SELECT EXTRACT(EPOCH FROM clock_timestamp())::float8"))
+            .fetch_one((&mut tx).into_sqlx())
+            .await?;
+    tx.commit().await?;
+    assert!(renewal.await??);
+    let stored: f64 = sqlx::query_scalar(sql!(
+        "SELECT EXTRACT(EPOCH FROM claimed_at)::float8 FROM public_operations
+         WHERE operation_id = $1"
+    ))
+    .bind(operation.id.as_uuid())
+    .fetch_one(&db.pool)
+    .await?;
+    assert!(stored >= released, "stamped {}s early", released - stored);
+    Ok(())
+}
+
+/// Claimed in time, a second before its deadline, with its first renewal
+/// overdue: the deadline has passed once the renewal is answered.
+#[tokio::test]
+async fn a_start_that_waited_past_its_deadline_expires_unrun() -> TestDbResult<()> {
+    let db = pg_test_db().await?;
+    let store = PublicOperationStore::new(db.pool.clone());
+    let mut claim = claimed(&store, OperationKind::WakeSandbox, "sbx_too_late", SIX).await?;
+    claim.1.claim_sent -= Duration::from_secs(3);
+    let max_age = u32::try_from(DEFAULT_NATIVE_MAX_AGE.as_secs())?;
+    claim.1.age_at_first_claim_secs = Some(max_age - 1);
+    let operation = claim.1.clone();
+    let (hand, execution) = work();
+    hand.finish(result(OperationState::Succeeded, None));
+    let (report, _) = Driven::new(store, claim, SIX, execution).end().await??;
+    assert!(!hand.started(), "the work ran past its deadline");
+    assert_eq!(report.expired, 1);
+    assert_eq!(row(&db.pool, &operation).await?.0, "expired");
     Ok(())
 }

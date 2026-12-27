@@ -129,6 +129,7 @@ async fn each_exit_of_an_execution_returns_how_it_ended() -> TestDbResult<()> {
         ExecutionOutcome::Failed,
         ExecutionOutcome::Requeued,
         ExecutionOutcome::Canceled,
+        ExecutionOutcome::Expired,
         ExecutionOutcome::Lost,
         ExecutionOutcome::Error,
     ];
@@ -179,6 +180,22 @@ async fn each_exit_of_an_execution_returns_how_it_ended() -> TestDbResult<()> {
                     ended.await?,
                     TickReport {
                         retried: 1,
+                        ..TickReport::default()
+                    },
+                )]
+            }
+            ExecutionOutcome::Expired => {
+                let mut claim = claimed(&store, wake, "sbx_waits_past_its_deadline").await?;
+                // Claimed in time, its first renewal long overdue.
+                claim.1.claim_sent -= config.claim_stale_after / 2;
+                let max_age = u32::try_from(DEFAULT_NATIVE_MAX_AGE.as_secs())?;
+                claim.1.age_at_first_claim_secs = Some(max_age - 1);
+                let ended = run(&store, claim, config, executed(OperationState::Succeeded));
+                vec![(
+                    "deadline passed while waiting",
+                    ended.await?,
+                    TickReport {
+                        expired: 1,
                         ..TickReport::default()
                     },
                 )]
@@ -316,6 +333,7 @@ async fn a_renewal_that_waits_for_the_row_of_the_execution_does_not_stop_the_exe
             &operation,
             DEFAULT_CLAIM_STALE_AFTER,
             RenewalsByHand(due),
+            None,
             execution,
         ),
     )
@@ -374,6 +392,7 @@ async fn a_renewal_that_errors_stops_the_work_and_leaves_the_claim() -> TestDbRe
         // short claim keeps the test short.
         Duration::from_secs(6),
         RenewalsByHand(due),
+        None,
         work,
     )
     .await;
@@ -419,6 +438,7 @@ async fn a_renewal_that_panics_stops_the_work_and_leaves_the_claim() -> TestDbRe
                 &operation,
                 DEFAULT_CLAIM_STALE_AFTER,
                 PanickingRenewals,
+                None,
                 work,
             )
             .await

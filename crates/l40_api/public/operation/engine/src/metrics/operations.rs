@@ -144,6 +144,8 @@ metric_vocabulary!(
         /// A later delete superseded the create, which ended instead of
         /// retrying.
         Canceled => "canceled",
+        /// Past its deadline when its work could start; ended without running.
+        Expired => "expired",
         /// Another claimant took the operation, during the execution or
         /// before its result was recorded; nothing was recorded.
         Lost => "lost",
