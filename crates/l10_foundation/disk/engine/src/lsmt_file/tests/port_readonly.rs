@@ -13,7 +13,7 @@ use crate::lsmt_file::readonly::read_step;
 use crate::lsmt_file::types::MAX_SEALED_INDEX_MAPPINGS;
 use crate::lsmt_file::{
     DataStat, LSMTFile, LSMTFileType, LSMTReadOnlyFile, MAX_STACK_LAYERS, RwLayout, is_lsmt,
-    open_file_index, open_file_ro, open_files_ro, stack_files,
+    open_file_index, open_file_ro, open_files_ro, stack_files, stack_files_unchecked,
 };
 use crate::lsmt_index::format::{DiskSegmentMapping, HeaderTrailer};
 use crate::lsmt_index::index::{ReadOnlyIndex, Segment, SegmentMapping};
@@ -648,7 +648,7 @@ async fn stack_files_refuses_a_write_file_of_virtual_size_0() {
     let upper = Upper::created(RwLayout::LogStructured, 0).await;
     let file = upper.open(vec![]).await.unwrap();
     assert_message(
-        &refused(stack_files(file, &lower, false).await.map(drop)),
+        &refused(stack_files_unchecked(file, &lower).await.map(drop)),
         "stack_files: the virtual size of the write file is 0; create the write file with \
          the virtual size of the volume",
     );
@@ -661,14 +661,14 @@ async fn stack_files_reads_the_lower_layers_and_writes_the_write_file() {
     let base = write_layer(&dir, "base", MIB, &[(0, 1), (4096, 1)], ids[0], None);
     let top = write_layer(&dir, "top", MIB, &[(4096, 2)], ids[1], Some(ids[0]));
     let lower = open_files_ro(&[base, top]).await.unwrap();
-    let upper = Upper::created(RwLayout::LogStructured, 2 * MIB).await;
+    let upper = Upper::created_over(RwLayout::LogStructured, 2 * MIB, ids[1]).await;
     let file = upper.open(vec![]).await.unwrap();
     file.set_max_io_size(8192).unwrap();
     file.set_prealloc_chunk_size(MIB);
     let group_commit_size = file.get_index_group_commit_size();
     let uuid = file.get_uuid(0).unwrap();
 
-    let stacked = stack_files(file, &lower, true).await.unwrap();
+    let stacked = stack_files(file, &lower).await.unwrap();
     assert_eq!(stacked.size().await.unwrap(), 2 * MIB);
     assert_eq!(stacked.get_max_io_size(), 8192);
     assert_eq!(stacked.get_index_group_commit_size(), group_commit_size);
@@ -688,11 +688,12 @@ async fn stack_files_reads_the_lower_layers_and_writes_the_write_file() {
 #[tokio::test]
 async fn stack_files_with_check_order_takes_one_lower_layer() {
     let dir = TempDir::new().unwrap();
-    let base = write_layer(&dir, "base", MIB, &[(0, 1)], Uuid::now_v7(), None);
+    let id = Uuid::now_v7();
+    let base = write_layer(&dir, "base", MIB, &[(0, 1)], id, None);
     let lower = open_files_ro(&[base]).await.unwrap();
-    let upper = Upper::created(RwLayout::LogStructured, MIB).await;
+    let upper = Upper::created_over(RwLayout::LogStructured, MIB, id).await;
     let file = upper.open(vec![]).await.unwrap();
-    let stacked = stack_files(file, &lower, true).await.unwrap();
+    let stacked = stack_files(file, &lower).await.unwrap();
     assert_eq!(stacked.read_at(0, 4096).await.unwrap()[..], [1; BLOCK]);
 }
 
@@ -704,15 +705,77 @@ async fn stack_files_with_check_order_takes_a_right_chain_of_three_layers() {
     let mid = write_layer(&dir, "mid", MIB, &[(4096, 2)], ids[1], Some(ids[0]));
     let top = write_layer(&dir, "top", MIB, &[(8192, 3)], ids[2], Some(ids[1]));
     let lower = open_files_ro(&[base, mid, top]).await.unwrap();
-    let upper = Upper::created(RwLayout::LogStructured, MIB).await;
+    let upper = Upper::created_over(RwLayout::LogStructured, MIB, ids[2]).await;
     let file = upper.open(vec![]).await.unwrap();
-    let stacked = stack_files(file, &lower, true).await.unwrap();
+    let stacked = stack_files(file, &lower).await.unwrap();
     for (offset, byte) in [(0, 1), (4096, 2), (8192, 3)] {
         assert_eq!(
             stacked.read_at(offset, 4096).await.unwrap()[..],
             [byte; BLOCK]
         );
     }
+}
+
+/// One lower layer has no pair to compare, so only the write file can tell that it is not
+/// its parent.
+#[tokio::test]
+async fn stack_files_refuses_one_lower_layer_that_the_write_file_does_not_name() {
+    let dir = TempDir::new().unwrap();
+    let [parent, other] = [(); 2].map(|()| Uuid::now_v7());
+    let lower = write_layer(&dir, "other", MIB, &[(0, 1)], other, None);
+    let lower = open_files_ro(&[lower]).await.unwrap();
+    let upper = Upper::created_over(RwLayout::LogStructured, MIB, parent).await;
+    let file = upper.open(vec![]).await.unwrap();
+    assert_message(
+        &refused(stack_files(file, &lower).await.map(drop)),
+        &format!(
+            "parent uuid mismatch at the write file: it names {parent}, the newest lower layer \
+             is {other}"
+        ),
+    );
+}
+
+#[tokio::test]
+async fn stack_files_refuses_a_right_chain_that_the_write_file_does_not_name() {
+    let dir = TempDir::new().unwrap();
+    let [parent, base_id, top_id] = [(); 3].map(|()| Uuid::now_v7());
+    let base = write_layer(&dir, "base", MIB, &[(0, 1)], base_id, None);
+    let top = write_layer(&dir, "top", MIB, &[(4096, 2)], top_id, Some(base_id));
+    let lower = open_files_ro(&[base, top]).await.unwrap();
+    // The write file names a layer under the newest, or one that is not there.
+    for named in [base_id, parent] {
+        let upper = Upper::created_over(RwLayout::LogStructured, MIB, named).await;
+        let file = upper.open(vec![]).await.unwrap();
+        assert_message(
+            &refused(stack_files(file, &lower).await.map(drop)),
+            &format!(
+                "parent uuid mismatch at the write file: it names {named}, the newest lower \
+                 layer is {top_id}"
+            ),
+        );
+    }
+}
+
+#[tokio::test]
+async fn stack_files_refuses_a_missing_identity() {
+    let dir = TempDir::new().unwrap();
+    let base = write_layer(&dir, "base", MIB, &[(0, 1)], Uuid::now_v7(), None);
+    let lower = open_files_ro(&[base]).await.unwrap();
+    let upper = Upper::created(RwLayout::LogStructured, MIB).await;
+    let file = upper.open(vec![]).await.unwrap();
+    assert_message(
+        &refused(stack_files(file, &lower).await.map(drop)),
+        "the write file names no parent",
+    );
+
+    let [no_uuid, _] = nil_parent_over_no_uuid(&dir);
+    let lower = open_files_ro(&[no_uuid]).await.unwrap();
+    let upper = Upper::created_over(RwLayout::LogStructured, MIB, Uuid::now_v7()).await;
+    let file = upper.open(vec![]).await.unwrap();
+    assert_message(
+        &refused(stack_files(file, &lower).await.map(drop)),
+        "the newest lower layer has no uuid",
+    );
 }
 
 #[tokio::test]
@@ -753,12 +816,14 @@ fn layer_with_parent_field(dir: &TempDir, name: &str, parent_field: &[u8]) -> Ar
     file_of(dir, name, &bytes)
 }
 
-/// Stacks a new write file on `layers`, given oldest first, with `check_order`.
+/// Stacks a new write file that names the newest of `layers`, given oldest first, as its
+/// parent.
 async fn stack_checked(layers: &[Arc<dyn VirtualFile>]) -> Result<()> {
     let lower = open_files_ro(layers).await.unwrap();
-    let upper = Upper::created(RwLayout::LogStructured, MIB).await;
+    let newest = lower.get_uuid(0).unwrap();
+    let upper = Upper::created_over(RwLayout::LogStructured, MIB, newest).await;
     let file = upper.open(vec![]).await.unwrap();
-    stack_files(file, &lower, true).await.map(drop)
+    stack_files(file, &lower).await.map(drop)
 }
 
 #[tokio::test]
@@ -862,7 +927,7 @@ async fn stack_files_without_check_order_takes_the_nil_uuid_as_a_parent() {
     let lower = open_files_ro(&nil_parent_over_no_uuid(&dir)).await.unwrap();
     let upper = Upper::created(RwLayout::LogStructured, MIB).await;
     let file = upper.open(vec![]).await.unwrap();
-    let stacked = stack_files(file, &lower, false).await.unwrap();
+    let stacked = stack_files_unchecked(file, &lower).await.unwrap();
     for (offset, byte) in [(0, 1), (4096, 2)] {
         assert_eq!(
             stacked.read_at(offset, 4096).await.unwrap()[..],
@@ -1429,7 +1494,7 @@ fn the_futures_of_the_opens_the_stack_and_the_reads_are_send() {
     fn require_send<T: Send>(_: T) {}
     fn require_spawnable<T: Send + 'static>(_: T) {}
     fn of_a_stack(upper: LSMTFile, lower: &LSMTReadOnlyFile) {
-        require_send(stack_files(upper, lower, true));
+        require_send(stack_files(upper, lower));
         require_send(lower.read_at(0, 0));
         require_send(lower.read_at_into(0, &mut []));
     }
@@ -1494,7 +1559,7 @@ async fn what_a_smaller_layer_cut_off_reads_as_zeros_through_a_larger_write_file
         let lower = open_files_ro(&shrunk(&dir)).await.unwrap();
         let upper = Upper::created(kind, 8 * MIB).await;
         let file = upper.open(vec![]).await.unwrap();
-        let file = stack_files(file, &lower, false).await.unwrap();
+        let file = stack_files_unchecked(file, &lower).await.unwrap();
 
         let read = file.read_at(3 * MIB, BLOCK).await.unwrap();
         assert!(read == vec![0u8; BLOCK], "{kind:?}");
@@ -1580,7 +1645,7 @@ async fn a_sparse_upper_without_an_index_takes_no_stack_after_a_write_into_it() 
         .write_all_at(&[9u8; 512], BLOCK as u64)
         .unwrap();
     let before = std::fs::read(&path).unwrap();
-    let err = refused(stack_files(upper, &lower, false).await.map(drop));
+    let err = refused(stack_files_unchecked(upper, &lower).await.map(drop));
     assert!(
         chain(&err).contains("a sparse upper without an index file takes no lower layer"),
         "{err}"
@@ -1702,7 +1767,7 @@ async fn random_stacks_of_layers_of_different_sizes_agree_with_a_plain_model() {
         let size = 8 * (1 + roll(&mut state, MODEL_SECTORS / 8));
         let upper = Upper::created(kind, size * SECTOR).await;
         let file = upper.open(vec![]).await.unwrap();
-        let file = stack_files(file, &lower, false).await.unwrap();
+        let file = stack_files_unchecked(file, &lower).await.unwrap();
         let mut writes = random_writes(&mut state);
         writes.retain(|write| write.0 + write.1 <= size);
         for &(at, count, byte) in &writes {

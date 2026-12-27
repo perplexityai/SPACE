@@ -8,7 +8,7 @@ use super::readonly::LSMTReadOnlyFile;
 use super::readwrite::LSMTFile;
 use super::types::*;
 use crate::lsmt_file::error::Result;
-use crate::lsmt_file::error::{Context, FileError, ensure};
+use crate::lsmt_file::error::{Context, FileError, ParentError, ensure};
 use crate::lsmt_file::types::ALIGNMENT;
 use futures_util::stream::{self, StreamExt};
 use std::sync::Arc;
@@ -191,21 +191,52 @@ async fn verify_layer_order(
     Ok(())
 }
 
+/// The write file must name the newest lower layer as its parent. A side without an
+/// identity is refused: nothing then says that the two belong together.
+async fn verify_upper_parent(upper: &LSMTFile, lower_layers: &LSMTReadOnlyFile) -> Result<()> {
+    let data = &upper.rw_data_file;
+    let header = verify_ht(data, false, data.size().await?).await?;
+    let declared = parse_uuid_field(&header.parent_uuid)
+        .filter(|u| !u.is_nil())
+        .ok_or(ParentError::UpperNamesNoParent)?;
+    let newest = lower_layers
+        .uuids
+        .first()
+        .copied()
+        .filter(|u| !u.is_nil())
+        .ok_or(ParentError::LowerHasNoUuid)?;
+    if declared != newest {
+        return Err(ParentError::Mismatch { declared, newest }.into());
+    }
+    Ok(())
+}
+
 // NOTE: the lower_layers.layers order is as following:
 // [top layer, top - 1 layer, ... , bottom layer].
 // Top means the newest (the direct parent of upper) and the bottom means the oldest (base layer).
 /// The returned file opens the files of `upper_layer` again, after its write tasks have
 /// ended. It takes `upper_layer`, also when it refuses: two objects over the same files
 /// would give out the same places of them.
+///
+/// The parent that each layer names is checked, from the write file down to the oldest but
+/// one. [`stack_files_unchecked`] takes layers that do not name each other.
 pub async fn stack_files(
     upper_layer: LSMTFile,
     lower_layers: &LSMTReadOnlyFile,
-    check_order: bool,
 ) -> Result<LSMTFile> {
-    if check_order {
-        // From 0, so that every pair is compared. The source passes 1.
-        verify_layer_order(&lower_layers.layers, &lower_layers.uuids, 0).await?;
-    }
+    // From 0, so that every pair is compared. The source passes 1.
+    verify_layer_order(&lower_layers.layers, &lower_layers.uuids, 0).await?;
+    // Not in the ported source, which does not look at the parent of the write file.
+    verify_upper_parent(&upper_layer, lower_layers).await?;
+    stack_files_unchecked(upper_layer, lower_layers).await
+}
+
+/// [`stack_files`] without a check of any parent: the caller knows that the layers belong
+/// together. A wrong layer gives the reads of another image, and no error.
+pub async fn stack_files_unchecked(
+    upper_layer: LSMTFile,
+    lower_layers: &LSMTReadOnlyFile,
+) -> Result<LSMTFile> {
     // Not in the ported source, which gives such a write file the size of the lower
     // layers with `update_vsize`: that function is not ported.
     ensure!(

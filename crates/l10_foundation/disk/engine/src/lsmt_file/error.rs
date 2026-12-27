@@ -7,6 +7,7 @@ use crate::lsmt_file::sys::SysError;
 use crate::lsmt_index::index::IndexError;
 use std::error::Error as StdError;
 use std::fmt::Display;
+use uuid::Uuid;
 
 type Cause = Box<dyn StdError + Send + Sync + 'static>;
 
@@ -23,6 +24,23 @@ pub enum FileErrorKind {
     Io(std::io::ErrorKind),
     /// An error that carries no OS error number and is not an `io::Error`.
     Other,
+}
+
+/// Why [`stack_files`](crate::lsmt_file::stack_files) does not take the write file for the
+/// child of the newest lower layer. [`FileError::downcast_ref`] gives it.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ParentError {
+    /// The parent field of the write file is empty, no uuid or the nil uuid.
+    #[error("the write file names no parent")]
+    UpperNamesNoParent,
+    /// The uuid field of the newest lower layer is empty, no uuid or the nil uuid.
+    #[error("the newest lower layer has no uuid")]
+    LowerHasNoUuid,
+    /// The write file was made over another layer.
+    #[error(
+        "parent uuid mismatch at the write file: it names {declared}, the newest lower layer is {newest}"
+    )]
+    Mismatch { declared: Uuid, newest: Uuid },
 }
 
 /// The error of the file layer.
@@ -51,6 +69,14 @@ impl FileError {
     /// An error with a message and no cause.
     pub(crate) fn msg(message: impl Into<String>) -> Self {
         Self(Repr::Message(message.into()))
+    }
+
+    /// The error under this one, or under its message, where it is an `E`.
+    pub fn downcast_ref<E: StdError + 'static>(&self) -> Option<&E> {
+        match &self.0 {
+            Repr::Message(_) => None,
+            Repr::Wrapped(cause) | Repr::Context { source: cause, .. } => cause.downcast_ref(),
+        }
     }
 
     /// The kind of the error. Only the error itself is looked at, not its causes. A message
@@ -96,6 +122,12 @@ impl From<nix::errno::Errno> for FileError {
 
 impl From<SysError> for FileError {
     fn from(err: SysError) -> Self {
+        Self(Repr::Wrapped(Box::new(err)))
+    }
+}
+
+impl From<ParentError> for FileError {
+    fn from(err: ParentError) -> Self {
         Self(Repr::Wrapped(Box::new(err)))
     }
 }

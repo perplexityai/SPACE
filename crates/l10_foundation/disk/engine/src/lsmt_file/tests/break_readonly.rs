@@ -10,6 +10,7 @@ use crate::lsmt_file::error::{Result, bail};
 use crate::lsmt_file::io::virtual_file::VirtualFile;
 use crate::lsmt_file::{
     LSMTReadOnlyFile, RwLayout, is_lsmt, open_file_index, open_file_ro, open_files_ro, stack_files,
+    stack_files_unchecked,
 };
 use crate::lsmt_index::format::{DiskSegmentMapping, HeaderTrailer};
 use crate::lsmt_index::index::{Segment, SegmentMapping};
@@ -925,7 +926,7 @@ async fn break_04_check_order_refuses_two_lower_layers_in_the_wrong_order() {
     let file = upper.open(vec![]).await.unwrap();
 
     assert_message(
-        &refused(stack_files(file, &lower, true).await.map(drop)),
+        &refused(stack_files(file, &lower).await.map(drop)),
         "layer 0 names no parent: its parent uuid field is empty, no uuid or the nil uuid, \
          and a layer lies under it",
     );
@@ -943,13 +944,13 @@ async fn break_05_check_order_refuses_a_wrong_middle_parent_and_a_wrong_order() 
     let mid = write_layer(&dir, "mid", MIB, &[(0, 2)], mid_id, Some(wrong_id));
     let top = write_layer(&dir, "top", MIB, &[(4096, 3)], top_id, Some(mid_id));
     let lower = open_files_ro(&[base, mid, top]).await.unwrap();
-    let err = refused(stack_files(file, &lower, true).await.map(drop));
+    let err = refused(stack_files(file, &lower).await.map(drop));
     assert_message(
         &err,
         &format!("parent uuid mismatch at layer 2: got {base_id}, expected {wrong_id}"),
     );
     let file = upper.open(vec![]).await.unwrap();
-    let stacked = stack_files(file, &lower, false).await.unwrap();
+    let stacked = stack_files_unchecked(file, &lower).await.unwrap();
     assert_eq!(stacked.read_at(0, BLOCK).await.unwrap()[..], [2; BLOCK]);
 
     // The middle layer names no parent, and it is given as the oldest: the wrong order.
@@ -961,7 +962,7 @@ async fn break_05_check_order_refuses_a_wrong_middle_parent_and_a_wrong_order() 
     let upper = Upper::created(RwLayout::LogStructured, MIB).await;
     let file = upper.open(vec![]).await.unwrap();
     assert_message(
-        &refused(stack_files(file, &lower, true).await.map(drop)),
+        &refused(stack_files(file, &lower).await.map(drop)),
         &format!("parent uuid mismatch at layer 1: got {base_id}, expected {mid_id}"),
     );
 }
@@ -985,7 +986,7 @@ async fn break_11_stack_files_takes_a_write_file_smaller_or_larger_than_the_lowe
     // Smaller: the block of the lower layer at 1 MiB is past the size of the stack.
     let upper = Upper::created(RwLayout::LogStructured, MIB).await;
     let file = upper.open(vec![]).await.unwrap();
-    let stacked = stack_files(file, &lower, false).await.unwrap();
+    let stacked = stack_files_unchecked(file, &lower).await.unwrap();
     assert_eq!(stacked.size().await.unwrap(), MIB);
     assert_eq!(stacked.read_at(0, BLOCK).await.unwrap()[..], [1; BLOCK]);
     assert!(stacked.read_at(MIB, BLOCK).await.unwrap().is_empty());
@@ -993,7 +994,7 @@ async fn break_11_stack_files_takes_a_write_file_smaller_or_larger_than_the_lowe
     // Larger: the stack reads zeros past the size of the lower layer.
     let upper = Upper::created(RwLayout::LogStructured, 4 * MIB).await;
     let file = upper.open(vec![]).await.unwrap();
-    let stacked = stack_files(file, &lower, false).await.unwrap();
+    let stacked = stack_files_unchecked(file, &lower).await.unwrap();
     assert_eq!(stacked.size().await.unwrap(), 4 * MIB);
     assert_eq!(stacked.read_at(MIB, BLOCK).await.unwrap()[..], [1; BLOCK]);
     assert_eq!(

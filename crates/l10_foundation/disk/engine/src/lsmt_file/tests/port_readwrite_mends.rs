@@ -8,7 +8,8 @@ use super::port_readwrite_open::{BLOCK, MIB, RECORD, Upper, assert_message, refu
 use crate::lsmt_file::error::{Result, bail};
 use crate::lsmt_file::io::virtual_file::VirtualFile;
 use crate::lsmt_file::{
-    LSMTFile, LayerInfo, RwLayout, create_file_rw, open_file_ro, open_file_rw, stack_files,
+    LSMTFile, LayerInfo, RwLayout, create_file_rw, open_file_ro, open_file_rw,
+    stack_files_unchecked,
 };
 use crate::lsmt_index::format::{DiskSegmentMapping, HeaderTrailer};
 use crate::lsmt_index::index::SegmentMapping;
@@ -410,7 +411,7 @@ async fn a_stacked_write_file_keeps_its_uuid() {
     let old = upper.open(vec![]).await.unwrap();
     let uuid = old.get_uuid(0).unwrap();
 
-    let stacked = stack_files(old, &first, false).await.unwrap();
+    let stacked = stack_files_unchecked(old, &first).await.unwrap();
     assert_eq!(stacked.get_uuid(1).unwrap(), uuid);
 }
 
@@ -423,10 +424,10 @@ async fn a_second_stack_does_not_lose_the_first_layer() {
     let second = open_file_ro(second).await.unwrap();
     let upper = Upper::created(LOG, MIB).await;
     let old = upper.open(vec![]).await.unwrap();
-    let stacked = stack_files(old, &first, false).await.unwrap();
+    let stacked = stack_files_unchecked(old, &first).await.unwrap();
     assert_eq!(byte_at(&stacked, 0).await, 1, "the first stack");
 
-    let err = refused(stack_files(stacked, &second, false).await);
+    let err = refused(stack_files_unchecked(stacked, &second).await);
     assert_message(&err, "stack_files: the write file has lower layers already");
 }
 
