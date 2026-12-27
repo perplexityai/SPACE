@@ -1335,7 +1335,7 @@ async fn an_open_refuses_a_layer_whose_trailer_has_another_id_than_its_header() 
     bytes[end..].copy_from_slice(&other[end..]);
     let file: Arc<dyn VirtualFile> = file_of(&dir, "spliced", &bytes);
 
-    const REFUSAL: &str = "the trailer has another id than the header";
+    const REFUSAL: &str = "the header and the trailer of the layer differ in the uuid";
     assert_message(
         &refused(open_file_ro(file.clone()).await.map(drop)),
         REFUSAL,
