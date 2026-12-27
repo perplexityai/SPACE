@@ -286,13 +286,12 @@ pub(super) fn take_stream_writeback_file_ranges(
 ///
 /// This runs on its own thread, so a slow disk never delays the reaps other
 /// pulls wait on. The output is already complete, so its cache work is only
-/// a hint: an error here skips the rest of that work and never closes
-/// admission for other pulls.
+/// a hint: an error skips the rest of that range's work, and never closes
+/// admission for other pulls or disables advice for later ranges.
 pub(super) fn retire_finished_stream_ranges(
     ranges: Vec<StreamWritebackRange>,
     budget: &StreamWritebackBudget,
     page_cache_operations: &dyn StreamPageCacheOperations,
-    cache_advice_enabled: &mut bool,
 ) {
     for range in ranges {
         let result = (|| {
@@ -303,14 +302,7 @@ pub(super) fn retire_finished_stream_ranges(
             let result = page_cache_operations.wait(&range.file, range.offset, range.length);
             StreamPullTiming::add_elapsed(&range.timing.writeback_wait_us, wait_started_at);
             result?;
-            if *cache_advice_enabled
-                && let Err(error) =
-                    page_cache_operations.advise_dontneed(&range.file, range.offset, range.length)
-            {
-                *cache_advice_enabled = false;
-                return Err(error);
-            }
-            Ok::<(), std::io::Error>(())
+            page_cache_operations.advise_dontneed(&range.file, range.offset, range.length)
         })();
         if let Err(error) = result {
             tracing::debug!(
@@ -437,13 +429,11 @@ impl StreamWritebackCoordinator {
         std::thread::Builder::new()
             .name("volmgr-writeback-retire".to_string())
             .spawn(move || {
-                let mut cache_advice_enabled = true;
                 for ranges in retire_receiver {
                     retire_finished_stream_ranges(
                         ranges,
                         &retire_budget,
                         retire_operations.as_ref(),
-                        &mut cache_advice_enabled,
                     );
                 }
             })
