@@ -6,16 +6,17 @@
 // (https://github.com/kvcache-ai/AgentENV). Copyright (c) 2026 AgentENV. MIT License:
 // see LICENSE-AgentENV.txt in this crate. Modified for SPACE by Perplexity AI.
 use super::helper::*;
+use super::read_plan::read_mappings;
 use super::types::*;
 use crate::lsmt_file::error::{Context, Result, bail, ensure};
 use async_trait::async_trait;
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use std::cmp::min;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use uuid::Uuid;
 
-use crate::lsmt_file::io::vfile_io::{DirectRead, FileReader, read_exact};
+use crate::lsmt_file::io::vfile_io::{DirectRead, FileReader};
 use crate::lsmt_file::io::virtual_file::VirtualFile;
 use crate::lsmt_index::index::{LogIndex, ReadOnlyIndex, Segment, SegmentMapping};
 
@@ -46,34 +47,29 @@ pub struct LSMTReadOnlyFile {
 }
 
 impl LSMTReadOnlyFile {
-    pub async fn open(file: Arc<dyn VirtualFile>) -> Result<Self> {
-        let file_size = file.size().await?;
-
-        let header = verify_ht(&file, false, file_size).await?;
-
-        let trailer = verify_ht(&file, true, file_size).await?;
-        ensure_trailer_of_header(&header, &trailer)?;
-        ensure_whole_sectors(trailer.virtual_size.get())?;
+    /// Opens one sealed layer. Its header and its trailer must agree, and both must match
+    /// the proof: [`SealError`](crate::lsmt_file::error::SealError) says what does not.
+    pub async fn open(layer: SealedLayer) -> Result<Self> {
+        let metadata = read_sealed_metadata(&layer).await?;
+        let file = layer.file;
 
         let mappings =
-            load_sealed_layer_index(&file, trailer.index_offset.get(), trailer.index_size.get())
-                .await?;
+            load_sealed_layer_index(&file, metadata.index_offset, metadata.index_size).await?;
 
         // Not in the ported source, which builds it on the runtime thread.
         let index = tokio::task::spawn_blocking(move || ReadOnlyIndex::new(mappings))
             .await
             .context("build the index")??;
-        let index = Arc::new(index.with_size(trailer.virtual_size.get() / ALIGNMENT));
-        let uuid = parse_uuid_field(&trailer.uuid).unwrap_or_else(Uuid::nil);
+        let index = Arc::new(index.with_size(metadata.virtual_size / ALIGNMENT));
 
         Ok(Self {
             index: index.clone(),
             index_view: Some(index),
             layers: vec![file],
-            virtual_size: trailer.virtual_size.get(),
+            virtual_size: metadata.virtual_size,
             max_io_size: AtomicUsize::new(MAX_IO_SIZE),
             max_concurrent_segment_reads: AtomicUsize::new(MAX_CONCURRENT_SEGMENT_READS),
-            uuids: vec![uuid],
+            uuids: vec![metadata.uuid],
             file_type: LSMTFileType::ReadOnly,
         })
     }
@@ -154,13 +150,16 @@ impl LSMTReadOnlyFile {
     }
 
     pub fn seek_data(&self, begin: u64, end: u64, segs: &mut Vec<Segment>) -> Result<usize> {
+        // Not in the ported source, which looks up to `end`: past the virtual size there is
+        // nothing to read, and a large `end` takes many queries.
+        let end = end.min(self.virtual_size);
         if end <= begin {
-            return Ok(0);
+            return Ok(segs.len());
         }
         let begin_blk = begin / ALIGNMENT;
         let end_blk = end.div_ceil(ALIGNMENT);
         if end_blk <= begin_blk {
-            return Ok(0);
+            return Ok(segs.len());
         }
         let mappings = self.lookup_sectors(begin_blk, end_blk);
         for m in mappings {
@@ -220,13 +219,6 @@ impl LSMTReadOnlyFile {
         let max_io_size = self.max_io_size.load(Ordering::Acquire);
         let max_reads = self.max_concurrent_segment_reads.load(Ordering::Acquire);
 
-        struct ReadOp {
-            layer_idx: usize,
-            phys_offset: u64,
-            buf_offset: usize,
-            len: usize,
-        }
-
         while remaining > 0 {
             let (step, sectors) = read_step(remaining, max_io_size);
             let step_buf = buf
@@ -234,130 +226,18 @@ impl LSMTReadOnlyFile {
                 .context("read step is past the buffer")?;
 
             let begin_blk = curr_offset / ALIGNMENT;
-            let count_blk = u64::from(sectors);
-            let query_segment = Segment::new(begin_blk, sectors);
-
             let mut mappings: Vec<SegmentMapping> = Vec::new();
-            self.index.lookup(query_segment, &mut mappings);
-
-            let mut current_blk = begin_blk;
-            let end_blk = begin_blk + count_blk;
-            let mut ops: Vec<ReadOp> = Vec::new();
-
-            for m in mappings {
-                if m.offset() > current_blk {
-                    let hole_blks = m.offset() - current_blk;
-                    let hole_bytes = (hole_blks * ALIGNMENT) as usize;
-
-                    let local_rel = ((current_blk - begin_blk) * ALIGNMENT) as usize;
-                    let fill_len = min(hole_bytes, step.saturating_sub(local_rel));
-                    if fill_len > 0 {
-                        step_buf
-                            .get_mut(local_rel..local_rel + fill_len)
-                            .context("read range is past the buffer")?
-                            .fill(0);
-                    }
-                    current_blk = m.offset();
-                }
-
-                if current_blk >= end_blk {
-                    break;
-                }
-
-                let local_rel = ((current_blk - begin_blk) * ALIGNMENT) as usize;
-                if local_rel >= step {
-                    break;
-                }
-
-                let chunk_bytes = (m.length() as u64 * ALIGNMENT) as usize;
-                let actual_copy_len = min(chunk_bytes, step - local_rel);
-
-                if m.zeroed {
-                    step_buf
-                        .get_mut(local_rel..local_rel + actual_copy_len)
-                        .context("read range is past the buffer")?
-                        .fill(0);
-                } else {
-                    let phys_offset = m.moffset * ALIGNMENT;
-                    let layer_idx = m.tag as usize;
-                    if layer_idx >= self.layers.len() {
-                        bail!("Layer index {} out of range", layer_idx);
-                    }
-                    if let Some(prev) = ops.last_mut()
-                        && prev.layer_idx == layer_idx
-                        && prev.buf_offset + prev.len == local_rel
-                        && prev.phys_offset.checked_add(prev.len as u64) == Some(phys_offset)
-                    {
-                        prev.len += actual_copy_len;
-                        current_blk = m.end();
-                        continue;
-                    }
-                    ops.push(ReadOp {
-                        layer_idx,
-                        phys_offset,
-                        buf_offset: local_rel,
-                        len: actual_copy_len,
-                    });
-                }
-                current_blk = m.end();
-            }
-
-            if current_blk < end_blk {
-                let local_rel = ((current_blk - begin_blk) * ALIGNMENT) as usize;
-                if local_rel < step {
-                    step_buf
-                        .get_mut(local_rel..step)
-                        .context("read range is past the buffer")?
-                        .fill(0);
-                }
-            }
-
-            if let [op] = ops.as_slice() {
-                read_exact(
-                    reader,
-                    self.layer(op.layer_idx)?,
-                    op.phys_offset,
-                    step_buf
-                        .get_mut(op.buf_offset..op.buf_offset + op.len)
-                        .context("read range is past the buffer")?,
-                )
-                .await?;
-            } else if ops.len() >= 2 {
-                let mut cursor = 0usize;
-                let mut rest = step_buf;
-                // Bound concurrent in-flight reads per step so heavily fragmented
-                // requests cannot exhaust the fd or memory budget.
-                for chunk in ops.chunks(max_reads) {
-                    if let [op] = chunk {
-                        let (_, after_gap) = rest.split_at_mut(op.buf_offset - cursor);
-                        let (target, tail) = after_gap.split_at_mut(op.len);
-                        cursor = op.buf_offset + op.len;
-                        rest = tail;
-                        read_exact(reader, self.layer(op.layer_idx)?, op.phys_offset, target)
-                            .await?;
-                        continue;
-                    }
-                    let mut futs = Vec::with_capacity(chunk.len());
-                    for op in chunk {
-                        let (_, after_gap) = rest.split_at_mut(op.buf_offset - cursor);
-                        let (target, tail) = after_gap.split_at_mut(op.len);
-                        cursor = op.buf_offset + op.len;
-                        rest = tail;
-                        futs.push(read_exact(
-                            reader,
-                            self.layer(op.layer_idx)?,
-                            op.phys_offset,
-                            target,
-                        ));
-                    }
-                    // Wait for every in-flight read in this batch before returning an
-                    // error.
-                    let results = futures_util::future::join_all(futs).await;
-                    for result in results {
-                        result?;
-                    }
-                }
-            }
+            self.index
+                .lookup(Segment::new(begin_blk, sectors), &mut mappings);
+            read_mappings(
+                reader,
+                &self.layers,
+                mappings,
+                begin_blk,
+                max_reads,
+                step_buf,
+            )
+            .await?;
 
             remaining -= step;
             curr_offset += step as u64;
@@ -365,14 +245,6 @@ impl LSMTReadOnlyFile {
         }
 
         Ok(read_len)
-    }
-
-    /// Not in the ported source, which indexes `layers`.
-    fn layer(&self, layer_idx: usize) -> Result<&dyn VirtualFile> {
-        self.layers
-            .get(layer_idx)
-            .map(AsRef::as_ref)
-            .with_context(|| format!("Layer index {layer_idx} out of range"))
     }
 
     async fn read_internal_into(&self, offset: u64, dst: &mut [u8]) -> Result<usize> {
@@ -394,14 +266,14 @@ impl VirtualFile for LSMTReadOnlyFile {
             return Ok(Bytes::new());
         }
         let read_len = std::cmp::min(len as u64, self.virtual_size - offset) as usize;
-        // NOTE: zeroed() means hole regions will be zeroed twice (once here, once
-        // in read_internal_into). This is acceptable because read_at is not the
-        // hot path in ublk — that uses read_at_into which avoids this allocation
+        // NOTE: hole regions are zeroed twice (once here, once in
+        // read_internal_into). This is acceptable because read_at is not the hot
+        // path in ublk — that uses read_at_into which avoids this allocation
         // entirely.
-        let mut buffer = BytesMut::zeroed(read_len);
+        let mut buffer = zeroed_buffer(read_len)?;
         let n = self.read_internal_into(offset, &mut buffer).await?;
         buffer.truncate(n);
-        Ok(buffer.freeze())
+        Ok(Bytes::from(buffer))
     }
 
     async fn read_at_into(&self, offset: u64, dst: &mut [u8]) -> Result<usize> {

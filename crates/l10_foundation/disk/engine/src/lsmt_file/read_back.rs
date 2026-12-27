@@ -3,10 +3,11 @@
 //! is not in the ported source.
 
 use super::helper::{
-    ensure_trailer_of_header, ensure_whole_sectors, mappings_of, try_vec_with_capacity, verify_ht,
+    differing_field, ensure_whole_sectors, mappings_of, parse_uuid_field, try_vec_with_capacity,
+    verify_ht,
 };
 use super::types::{ALIGNMENT, HEADER_SIZE, MAX_SEALED_INDEX_MAPPINGS};
-use crate::lsmt_file::error::{Context, Result, ensure};
+use crate::lsmt_file::error::{Context, Result, SealError, ensure};
 use crate::lsmt_file::io::virtual_file::VirtualFile;
 use crate::lsmt_index::format::{DiskSegmentMapping, NO_PHYSICAL_OFFSET};
 use crate::lsmt_index::index::{IndexError, SegmentMapping};
@@ -48,14 +49,21 @@ impl ListCheck {
     }
 }
 
-/// Refuses a file that [`super::LSMTReadOnlyFile::open`] refuses.
+/// Refuses a file that [`super::LSMTReadOnlyFile::open`] refuses with the proof of the seal
+/// that wrote it.
 pub(super) async fn check_sealed_layer(file: &Arc<dyn VirtualFile>) -> Result<()> {
     let file_size = file.size().await?;
 
     let header = verify_ht(file, false, file_size).await?;
 
     let trailer = verify_ht(file, true, file_size).await?;
-    ensure_trailer_of_header(&header, &trailer)?;
+    if let Some(field) = differing_field(&header, &trailer) {
+        return Err(SealError::BlocksDiffer { field }.into());
+    }
+    // A proof cannot name a layer without a uuid.
+    if parse_uuid_field(&trailer.uuid).is_none_or(|uuid| uuid.is_nil()) {
+        return Err(SealError::NilUuid.into());
+    }
     ensure_whole_sectors(trailer.virtual_size.get())?;
     let (index_offset, index_size) = (trailer.index_offset.get(), trailer.index_size.get());
 

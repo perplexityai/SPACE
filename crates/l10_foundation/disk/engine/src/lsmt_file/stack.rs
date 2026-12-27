@@ -7,7 +7,7 @@ use super::helper::*;
 use super::readonly::LSMTReadOnlyFile;
 use super::readwrite::LSMTFile;
 use super::types::*;
-use crate::lsmt_file::error::{Context, FileError, FileErrorKind, Result, ensure};
+use crate::lsmt_file::error::{Context, FileError, FileErrorKind, ParentError, Result, ensure};
 use crate::lsmt_file::types::ALIGNMENT;
 use futures_util::stream::{self, StreamExt};
 use std::sync::Arc;
@@ -41,8 +41,9 @@ pub async fn open_file_rw(
     LSMTFile::open(fdata, findex, None, vec![]).await
 }
 
-pub async fn open_file_ro(file: Arc<dyn VirtualFile>) -> Result<LSMTReadOnlyFile> {
-    LSMTReadOnlyFile::open(file).await
+/// [`LSMTReadOnlyFile::open`].
+pub async fn open_file_ro(layer: SealedLayer) -> Result<LSMTReadOnlyFile> {
+    LSMTReadOnlyFile::open(layer).await
 }
 
 /// Open multiple sealed lower layers provided in bottom-to-top order.
@@ -51,12 +52,12 @@ pub async fn open_file_ro(file: Arc<dyn VirtualFile>) -> Result<LSMTReadOnlyFile
 /// lower (the direct parent of the writable upper). The returned
 /// [`LSMTReadOnlyFile`] normalizes this into its internal top-to-bottom layer
 /// order before merging indexes.
-fn validate_open_files_ro_inputs(files: &[Arc<dyn VirtualFile>]) -> Result<()> {
-    ensure!(!files.is_empty(), "empty file list");
+fn validate_open_files_ro_inputs(layers: &[SealedLayer]) -> Result<()> {
+    ensure!(!layers.is_empty(), "empty file list");
     ensure!(
-        files.len() <= MAX_STACK_LAYERS,
+        layers.len() <= MAX_STACK_LAYERS,
         "too many layers: {} > {}",
-        files.len(),
+        layers.len(),
         MAX_STACK_LAYERS
     );
     Ok(())
@@ -147,12 +148,53 @@ fn build_readonly_stack_from_merged(
     ))
 }
 
-pub async fn open_files_ro(files: &[Arc<dyn VirtualFile>]) -> Result<LSMTReadOnlyFile> {
-    validate_open_files_ro_inputs(files)?;
-    let metadata = load_readonly_layers_metadata(files).await?;
-    let merged = merge_readonly_indexes(files, &metadata).await?;
-    build_readonly_stack_from_merged(files, &metadata, merged)
+/// Opens sealed layers, given oldest first. Each is checked against its own proof, as
+/// [`LSMTReadOnlyFile::open`] does, and each but the oldest must name the one before it as
+/// its parent: [`ParentError`] says which does not. The parent of the oldest is not read.
+/// [`open_files_ro_unchecked`] takes layers that do not name each other.
+pub async fn open_files_ro(layers: &[SealedLayer]) -> Result<LSMTReadOnlyFile> {
+    validate_open_files_ro_inputs(layers)?;
+    let metadata = load_readonly_layers_metadata(layers).await?;
+    // Not in the ported source, which compares no parent here.
+    verify_chain(&metadata)?;
+    merge_readonly_layers(layers, &metadata).await
 }
+
+/// [`open_files_ro`] without a check of any parent: the caller knows that the layers
+/// belong together. A wrong layer gives the reads of another image, and no error.
+pub async fn open_files_ro_unchecked(layers: &[SealedLayer]) -> Result<LSMTReadOnlyFile> {
+    validate_open_files_ro_inputs(layers)?;
+    let metadata = load_readonly_layers_metadata(layers).await?;
+    merge_readonly_layers(layers, &metadata).await
+}
+
+fn verify_chain(metadata: &[ReadOnlyLayerMetadata]) -> Result<()> {
+    for (below, (under, over)) in metadata.iter().zip(metadata.iter().skip(1)).enumerate() {
+        let layer = below + 1;
+        let declared = over
+            .parent_uuid
+            .ok_or(ParentError::LayerNamesNoParent { layer })?;
+        if declared != under.uuid {
+            return Err(ParentError::LayerMismatch {
+                layer,
+                declared,
+                below: under.uuid,
+            }
+            .into());
+        }
+    }
+    Ok(())
+}
+
+async fn merge_readonly_layers(
+    layers: &[SealedLayer],
+    metadata: &[ReadOnlyLayerMetadata],
+) -> Result<LSMTReadOnlyFile> {
+    let files: Vec<Arc<dyn VirtualFile>> = layers.iter().map(|layer| layer.file.clone()).collect();
+    let merged = merge_readonly_indexes(&files, metadata).await?;
+    build_readonly_stack_from_merged(&files, metadata, merged)
+}
+
 pub(super) async fn verify_layer_order(
     layers: &[Arc<dyn VirtualFile>],
     uuids: &[Uuid],
@@ -193,18 +235,48 @@ pub(super) async fn verify_layer_order(
     Ok(())
 }
 
+/// The write file must name the newest lower layer as its parent. A write file that names
+/// none is refused: nothing then says that the two belong together.
+async fn verify_upper_parent(upper: &LSMTFile, lower_layers: &LSMTReadOnlyFile) -> Result<()> {
+    let data = &upper.rw_data_file;
+    let header = verify_ht(data, false, data.size().await?).await?;
+    let declared = parse_uuid_field(&header.parent_uuid)
+        .filter(|u| !u.is_nil())
+        .ok_or(ParentError::UpperNamesNoParent)?;
+    let newest = lower_layers
+        .uuids
+        .first()
+        .copied()
+        .context("missing the uuid of the newest lower layer")?;
+    if declared != newest {
+        return Err(ParentError::Mismatch { declared, newest }.into());
+    }
+    Ok(())
+}
+
 // NOTE: the lower_layers.layers order is as following:
 // [top layer, top - 1 layer, ... , bottom layer].
 // Top means the newest (the direct parent of upper) and the bottom means the oldest (base layer).
 /// The returned file opens the files of `upper_layer` again, after its write tasks have
 /// ended. It takes `upper_layer`, also when it refuses: two objects over the same files
 /// would give out the same places of them.
+///
+/// The parent that each layer names is checked, from the write file down to the oldest but
+/// one. [`stack_files_unchecked`] takes layers that do not name each other.
 pub async fn stack_files(
     upper_layer: LSMTFile,
     lower_layers: &LSMTReadOnlyFile,
-    check_order: bool,
 ) -> Result<LSMTFile> {
-    stack_files_from(&upper_layer, lower_layers, check_order).await
+    stack_files_from(&upper_layer, lower_layers, true).await
+}
+
+/// [`stack_files`] without a check of any parent: the caller knows that the layers belong
+/// together. A wrong layer gives the reads of another image, and no error.
+pub async fn stack_files_unchecked(
+    upper_layer: LSMTFile,
+    lower_layers: &LSMTReadOnlyFile,
+) -> Result<LSMTFile> {
+    stack_files_from(&upper_layer, lower_layers, false).await
 }
 
 /// [`stack_files`] on a write file that the caller keeps. Its tests read the state in
@@ -220,6 +292,9 @@ pub async fn stack_files(
 /// on as before. The mark is in that object only: it does not stop another open of the
 /// same files.
 ///
+/// With `check_parents` it checks the parents as [`stack_files`] does, without it it does
+/// what [`stack_files_unchecked`] does.
+///
 /// Once the call has succeeded, `read_at`, `read_at_into`, `data_stat` and `seek_data` of
 /// `upper_layer` are refused too, with the message "moved: use the returned object". That holds
 /// for every range, also an empty one or one past the end, and for a read that was waiting.
@@ -229,11 +304,13 @@ pub async fn stack_files(
 pub(super) async fn stack_files_from(
     upper_layer: &LSMTFile,
     lower_layers: &LSMTReadOnlyFile,
-    check_order: bool,
+    check_parents: bool,
 ) -> Result<LSMTFile> {
-    if check_order {
+    if check_parents {
         // From 0, so that every pair is compared. The source passes 1.
         verify_layer_order(&lower_layers.layers, &lower_layers.uuids, 0).await?;
+        // Not in the ported source, which does not look at the parent of the write file.
+        verify_upper_parent(upper_layer, lower_layers).await?;
     }
     // Not in the ported source, which gives such a write file the size of the lower
     // layers with `update_vsize`: that function is not ported.
@@ -291,16 +368,19 @@ pub(super) async fn stack_files_from(
     Ok(stacked)
 }
 
-pub async fn open_file_index(file: Arc<dyn VirtualFile>) -> Result<ReadOnlyIndex> {
-    let file_size = file.size().await?;
-    let trailer = verify_ht(&file, true, file_size).await?;
-    ensure_whole_sectors(trailer.virtual_size.get())?;
+/// The index of one sealed layer, checked against its proof as
+/// [`LSMTReadOnlyFile::open`] does.
+pub async fn open_file_index(layer: SealedLayer) -> Result<ReadOnlyIndex> {
+    let metadata = read_sealed_metadata(&layer).await?;
     let mappings =
-        load_sealed_layer_index(&file, trailer.index_offset.get(), trailer.index_size.get())
-            .await?;
-    Ok(ReadOnlyIndex::new(mappings)?.with_size(trailer.virtual_size.get() / ALIGNMENT))
+        load_sealed_layer_index(&layer.file, metadata.index_offset, metadata.index_size).await?;
+    Ok(ReadOnlyIndex::new(mappings)?.with_size(metadata.virtual_size / ALIGNMENT))
 }
 
+/// 1 where the first block of the file is a header, the last is a sealed trailer and the
+/// two agree, and 0 otherwise. 1 is only the shape of a sealed layer, which the writer of
+/// a write file can give it: never use it to allow a read-only open. A read-only open
+/// takes a [`SealProof`].
 pub async fn is_lsmt(file: Arc<dyn VirtualFile>) -> Result<i32> {
     let file_size = match file.size().await {
         Ok(s) => s,
@@ -308,12 +388,16 @@ pub async fn is_lsmt(file: Arc<dyn VirtualFile>) -> Result<i32> {
     };
     // The header and then the trailer. Not in the source: a block of another format version
     // is an error, so that no caller takes such a layer for a file that is none.
+    let mut blocks = Vec::with_capacity(2);
     for is_trailer in [false, true] {
         match verify_ht(&file, is_trailer, file_size).await {
-            Ok(_) => {}
+            Ok(block) => blocks.push(block),
             Err(error) if error.kind() == FileErrorKind::UnknownVersion => return Err(error),
             Err(_) => return Ok(0),
         }
     }
-    Ok(1)
+    match blocks.as_slice() {
+        [header, trailer] if differing_field(header, trailer).is_none() => Ok(1),
+        _ => Ok(0),
+    }
 }

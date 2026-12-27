@@ -4,13 +4,11 @@
 use super::port_readonly::{chain, write_layer};
 use super::port_readwrite_open::{BLOCK, MIB, Upper, assert_message, refused, until_waits};
 use super::port_readwrite_write::{LAYOUTS, data_mapping, pattern, records_of, upper_mappings};
+use super::sealed::{open_file_index, open_file_ro, open_files_ro};
 use crate::lsmt_file::backend::local::LocalFile;
 use crate::lsmt_file::error::{Result, bail};
 use crate::lsmt_file::io::virtual_file::VirtualFile;
-use crate::lsmt_file::{
-    LSMTFile, RwLayout, create_file_rw, open_file_index, open_file_ro, open_files_ro,
-    undo_unfinished_seal,
-};
+use crate::lsmt_file::{LSMTFile, RwLayout, create_file_rw, undo_unfinished_seal};
 use async_trait::async_trait;
 use bytes::Bytes;
 use std::fs;
