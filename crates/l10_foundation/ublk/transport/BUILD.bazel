@@ -72,6 +72,7 @@ space_rust_test(
         "src/ctrl/tests.rs",
         "src/ctrl/uring_ring.rs",
         "src/end_device.rs",
+        "src/end_device/added_tests.rs",
         "src/end_device/answer.rs",
         "src/end_device/reading.rs",
         "src/failure.rs",

@@ -750,12 +750,23 @@ pub(crate) fn is_dead(info: &ublk_sys::ublksrv_ctrl_dev_info) -> bool {
     info.state == ublk_sys::UBLK_S_DEV_DEAD as u16
 }
 
+/// The answer for [`Ended::HeldBack`].
+fn stop_held_back() -> EndDeviceError {
+    EndDeviceError::NotSent {
+        op: CtrlOp::StopDev,
+        errno: None,
+    }
+}
+
 /// How a command ended that changes the device.
 enum Ended {
     Well,
     NoDevice,
     /// The deadline was over, and nothing was sent.
     TooLate,
+    /// The deadline passed while the step before the stop ran, which ended
+    /// well. No stop was sent.
+    HeldBack,
     /// By the deadline there was no answer, or it was lost.
     NoAnswer,
 }
@@ -989,6 +1000,7 @@ impl<P: CtrlPort> Call<'_, P> {
                     match self.stop().await? {
                         Ended::Well | Ended::NoDevice => {}
                         Ended::TooLate => return kill(KillReason::ServerLives),
+                        Ended::HeldBack => return Err(stop_held_back()),
                         Ended::NoAnswer => {
                             let stuck = self.files().stuck(self.dev_id);
                             if stuck == stuck.after_kill()
@@ -1042,6 +1054,9 @@ impl<P: CtrlPort> Call<'_, P> {
             Ended::Well => {}
             Ended::NoDevice => return Ok(self.gone()),
             Ended::TooLate => return Ok(DeviceEnd::NotKnown),
+            // An earlier stop of this call went out.
+            Ended::HeldBack if self.stopped => return Ok(DeviceEnd::NotKnown),
+            Ended::HeldBack => return Err(stop_held_back()),
             Ended::NoAnswer => return Ok(self.files().stuck(self.dev_id)),
         }
         // Read again just before the delete. In any other state the stop
@@ -1069,7 +1084,9 @@ impl<P: CtrlPort> Call<'_, P> {
         match self.ended(deleted) {
             Ok(Ended::Well) => self.note(Sent::Accepted)?,
             Ok(Ended::NoDevice) => return Ok(self.gone()),
-            Ok(Ended::TooLate | Ended::NoAnswer) => return Ok(DeviceEnd::NotKnown),
+            Ok(Ended::TooLate | Ended::HeldBack | Ended::NoAnswer) => {
+                return Ok(DeviceEnd::NotKnown);
+            }
             Err(refused) => {
                 self.clear()?;
                 return Err(refused);
@@ -1154,7 +1171,9 @@ impl<P: CtrlPort> Call<'_, P> {
         // The hook can take longer than what was left.
         if may_go.is_err() || self.is_late() {
             self.stop_ended()?;
-            return may_go.map(|()| Ended::TooLate);
+            // The caller has noted a stop by now, so it has to be told that
+            // none went out.
+            return may_go.map(|()| Ended::HeldBack);
         }
         self.out = true;
         let stopped = timeout_at(self.deadline, self.ctrl.stop_dev()).await;
@@ -1219,3 +1238,6 @@ fn failed(error: &CtrlError, op: CtrlOp) -> EndDeviceError {
         },
     }
 }
+
+#[cfg(test)]
+mod added_tests;

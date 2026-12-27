@@ -63,6 +63,7 @@ pub use end_device::{
 #[cfg(target_os = "linux")]
 pub use failure::{ServeFailure, ServeFailureKind};
 #[cfg(target_os = "linux")]
+pub use served::serves_device;
 pub use server_lock::{FlushHookEnd, ServerLock, ServerLockError};
 #[cfg(target_os = "linux")]
 pub use wait::{WaitForDevError, wait_for_ublk_dev};

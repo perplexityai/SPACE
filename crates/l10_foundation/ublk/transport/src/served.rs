@@ -90,6 +90,12 @@ impl Numbers {
     }
 }
 
+/// Whether this process serves the device `dev_id`: it has a file of its char
+/// device open, or is about to.
+pub fn serves_device(dev_id: u32) -> bool {
+    numbers().is_served(dev_id)
+}
+
 /// A number that this process serves, until this is dropped.
 pub(crate) struct Served {
     numbers: Arc<Numbers>,
