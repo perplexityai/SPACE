@@ -59,6 +59,7 @@ space_rust_test(
         "src/lib.rs",
         "src/memory.rs",
         "src/memory/steps.rs",
+        "src/memory/tests.rs",
         "src/mount_facts_schema_tests.rs",
         "src/owner_schema_tests.rs",
         "src/read_rules_tests.rs",
