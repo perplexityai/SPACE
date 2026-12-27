@@ -64,8 +64,9 @@ pub enum VolumeRelease {
     NotCounted,
 }
 
-/// The node's volume setting. A value that does not read counts as on: a typo
-/// must not read as "no volumes here".
+/// Whether volumes are on in this program. It does not start with a wrong value
+/// of the setting. One that is read all the same counts as on: it must not read
+/// as "no volumes here".
 pub(crate) fn volume_devices_on() -> bool {
     pplx_space_env_vars::volume_devices_from_env().unwrap_or(true)
 }

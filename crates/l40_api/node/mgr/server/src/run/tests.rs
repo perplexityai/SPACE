@@ -646,3 +646,20 @@ fn guest_egress_exceptions_the_packaged_policy_cannot_take_fail_startup() {
     })
     .unwrap();
 }
+
+#[tokio::test]
+async fn a_wrong_volume_setting_refuses_the_start_by_name() {
+    if !pplx_space_test_env::enter_test_process(&[(
+        pplx_space_env_vars::VOLUME_DEVICES_ENV,
+        Some("True".as_ref()),
+    )]) {
+        return;
+    }
+    let refused = run(memory_cli_config(None), CancellationToken::new())
+        .await
+        .unwrap_err();
+    assert_eq!(
+        refused.to_string(),
+        "SPACE_VOLUME_DEVICES must be true, false or unset"
+    );
+}
