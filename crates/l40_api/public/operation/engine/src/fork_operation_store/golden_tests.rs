@@ -109,6 +109,7 @@ async fn capture_leader_lock_keeps_its_key() -> TestResult {
         traceparent: None,
         age_at_first_claim_secs: None,
         claim_sent: tokio::time::Instant::now(),
+        claim_answered: tokio::time::Instant::now(),
     };
 
     // Hold the lock an older release takes for this source and generation.

@@ -39,6 +39,7 @@ fn claimed_create_operation() -> ClaimedPublicOperation {
         traceparent: None,
         age_at_first_claim_secs: None,
         claim_sent: tokio::time::Instant::now(),
+        claim_answered: tokio::time::Instant::now(),
     }
 }
 
@@ -72,6 +73,7 @@ fn claimed_create_operation_for(
         traceparent: None,
         age_at_first_claim_secs: None,
         claim_sent: tokio::time::Instant::now(),
+        claim_answered: tokio::time::Instant::now(),
     }
 }
 
@@ -1084,6 +1086,7 @@ async fn seed_unpinned_create_operation(pool: &PgPool) -> ClaimedPublicOperation
         traceparent: None,
         age_at_first_claim_secs: None,
         claim_sent: tokio::time::Instant::now(),
+        claim_answered: tokio::time::Instant::now(),
     }
 }
 
@@ -1831,6 +1834,7 @@ fn claimed_delete_operation(
         traceparent: None,
         age_at_first_claim_secs: None,
         claim_sent: tokio::time::Instant::now(),
+        claim_answered: tokio::time::Instant::now(),
     }
 }
 

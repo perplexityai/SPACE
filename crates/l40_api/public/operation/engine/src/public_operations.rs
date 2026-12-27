@@ -1910,6 +1910,10 @@ pub struct ClaimedPublicOperation {
     /// no later than the row's `claimed_at`. It bounds how long the work may
     /// run before a renewal succeeds.
     pub claim_sent: tokio::time::Instant,
+    /// When the claim's answer was read, so no earlier than the database
+    /// measured `age_at_first_claim_secs`. A deadline counted from it never
+    /// comes early.
+    pub claim_answered: tokio::time::Instant,
 }
 
 impl ClaimedPublicOperation {
@@ -3353,6 +3357,7 @@ impl TryFrom<(ClaimedPublicOperationRow, tokio::time::Instant)> for ClaimedPubli
                 .age_at_first_claim_secs
                 .map(|secs| u32::try_from(secs.max(0)).unwrap_or(u32::MAX)),
             claim_sent,
+            claim_answered: tokio::time::Instant::now(),
         })
     }
 }

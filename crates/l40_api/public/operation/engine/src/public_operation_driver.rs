@@ -669,7 +669,13 @@ where
         good_send = sent;
         // An answer that took longer than the time it gives says only that the
         // claim was held when the store stamped it.
-        stopped = sent + holds_for <= tokio::time::Instant::now();
+        // Work not yet started needs a renewal sent within the last interval.
+        let fresh_for = if never_polled {
+            claim_renewal_interval(claim_stale_after)
+        } else {
+            holds_for
+        };
+        stopped = sent + fresh_for <= tokio::time::Instant::now();
         if !stopped {
             run_out.as_mut().reset(sent + holds_for);
         }
@@ -722,7 +728,7 @@ where
         .zip(operation.age_at_first_claim_secs)
         .map(|(max_age, age_secs)| {
             let left = max_age.saturating_sub(Duration::from_secs(age_secs.into()));
-            (max_age, operation.claim_sent + left)
+            (max_age, operation.claim_answered + left)
         });
     let mut ran = false;
     let Some(result) = run_under_renewed_claim(

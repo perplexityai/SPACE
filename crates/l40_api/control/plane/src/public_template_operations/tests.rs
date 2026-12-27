@@ -390,6 +390,7 @@ pub(crate) fn claimed_delete_operation(
         traceparent: None,
         age_at_first_claim_secs: None,
         claim_sent: tokio::time::Instant::now(),
+        claim_answered: tokio::time::Instant::now(),
     }
 }
 

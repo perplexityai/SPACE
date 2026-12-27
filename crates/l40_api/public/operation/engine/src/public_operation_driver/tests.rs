@@ -188,6 +188,7 @@ async fn each_exit_of_an_execution_returns_how_it_ended() -> TestDbResult<()> {
                 let mut claim = claimed(&store, wake, "sbx_waits_past_its_deadline").await?;
                 // Claimed in time, its first renewal long overdue.
                 claim.1.claim_sent -= config.claim_stale_after / 2;
+                claim.1.claim_answered -= config.claim_stale_after / 2;
                 let max_age = u32::try_from(DEFAULT_NATIVE_MAX_AGE.as_secs())?;
                 claim.1.age_at_first_claim_secs = Some(max_age - 1);
                 let ended = run(&store, claim, config, executed(OperationState::Succeeded));

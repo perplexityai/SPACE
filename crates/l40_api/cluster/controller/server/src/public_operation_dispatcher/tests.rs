@@ -898,6 +898,7 @@ async fn native_executor_requeues_create_when_cluster_admission_rejects() -> Tes
         traceparent: None,
         age_at_first_claim_secs: None,
         claim_sent: tokio::time::Instant::now(),
+        claim_answered: tokio::time::Instant::now(),
     };
     // Admission sees zero eligible nodes and rejects before any create.
     let executor = direct_native_executor(&db.pool, true, None, EgressProfiles::default());
@@ -1028,6 +1029,7 @@ async fn native_executor_persists_operator_policy_on_update_and_template_reset()
                 traceparent: None,
                 age_at_first_claim_secs: None,
                 claim_sent: tokio::time::Instant::now(),
+                claim_answered: tokio::time::Instant::now(),
             };
             let mut first_generation = None;
             for _ in 0..2 {

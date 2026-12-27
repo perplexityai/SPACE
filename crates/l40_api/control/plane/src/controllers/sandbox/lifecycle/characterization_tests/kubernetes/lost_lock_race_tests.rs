@@ -309,6 +309,7 @@ async fn a_native_start_requeues_an_exhausted_route_publication_race_and_converg
         traceparent: None,
         age_at_first_claim_secs: None,
         claim_sent: tokio::time::Instant::now(),
+        claim_answered: tokio::time::Instant::now(),
     };
 
     // Boxed for stack margin, as `native_start_overwrites_a_stopped_written_
