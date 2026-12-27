@@ -157,8 +157,6 @@ pub(crate) struct Note {
     /// Why this call can write no note, and so sends no stop.
     blocked: Option<NoteFault>,
     has_lock: bool,
-    /// Something is in the file, whether or not it counts for this device.
-    found: bool,
     /// The file says that a stop was sent to this device in this boot, or it is
     /// damaged and may have said so.
     from_before: bool,
@@ -201,7 +199,6 @@ impl Note {
                 .or(not_read)
                 .or(boot.is_none().then_some(NoteFault::BootNotKnown)),
             has_lock: no_lock.is_none(),
-            found: content != Content::Nothing || not_read.is_some(),
             from_before: matches!(content, Content::ThisDevice | Content::Damaged),
             damaged: content == Content::Damaged,
             placed: false,
@@ -292,14 +289,15 @@ impl Note {
         {
             self.stop_sent = self.earlier_sent;
         }
+        // A note of another tag or number stays: the call may have been given
+        // the wrong one. `GoneUnlocked` does not show that the device is over.
         let clear = match outcome {
             EndOutcome::Gone
-            | EndOutcome::GoneUnlocked
             | EndOutcome::StoppedNotFreed
             | EndOutcome::Failed(EndFailure::Io {
                 step: IoStep::StopRefused,
                 ..
-            }) => self.placed || self.found,
+            }) => self.placed || self.from_before,
             // Written for a stop that never went out.
             _ => self.placed && !self.stop_sent && !self.from_before,
         };
@@ -326,10 +324,23 @@ impl Note {
         }
     }
 
-    /// True if no note is there and none can still come.
-    fn is_empty(&self) -> bool {
-        self.late.is_none()
-            && read_note(&self.path).is_ok_and(|page| page.iter().all(|byte| *byte == 0))
+    /// True if no note is there and none can still come. A read that does not
+    /// end in time shows neither.
+    fn is_empty(&mut self) -> bool {
+        if self.late.is_some() {
+            return false;
+        }
+        let (done, result) = channel();
+        let path = self.path.clone();
+        let reader = thread::Builder::new().spawn(move || {
+            // Nobody listens once the wait is over.
+            drop(done.send(read_note(&path)));
+        });
+        reader.is_ok()
+            && matches!(
+                result.recv_timeout(self.settle_wait()),
+                Ok(Ok(page)) if page.iter().all(|byte| *byte == 0)
+            )
     }
 
     /// Changes the note in a thread and waits for it as long as `patience`, so

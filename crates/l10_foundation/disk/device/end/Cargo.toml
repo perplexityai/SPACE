@@ -17,6 +17,9 @@ tokio = { workspace = true, features = ["rt", "time"] }
 [target.'cfg(target_os = "linux")'.dependencies]
 pplx-space-ublk-transport = { workspace = true }
 
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+
 [[bin]]
 name = "ublk-device-end"
 path = "src/main.rs"

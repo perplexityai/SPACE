@@ -14,7 +14,14 @@ pub(crate) const LONGEST_LIMIT: Duration = Duration::from_secs(24 * 60 * 60);
 pub enum EndHow {
     /// Leaves a device that waits for recovery as it is.
     Clean,
-    /// Also ends a device that waits for recovery.
+    /// Also ends a device that waits for recovery. **Data is lost:** the driver
+    /// holds the writes that no server answered, and the stop fails them.
+    ///
+    /// Only for the removal of the volume, or a decided return to an earlier
+    /// saved state. If the device ever served, the caller has durably marked
+    /// the volume "not sealed" before the call, so that nobody takes the write
+    /// file for a whole one. The caller owns that mark: this crate neither
+    /// writes nor checks it.
     GiveUp,
 }
 

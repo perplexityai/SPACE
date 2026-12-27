@@ -203,6 +203,9 @@ fn a_note_with_a_bad_field_counts_for_this_device() {
     assert!(!open("boot 2 7").is_from_before(), "a note of another tag");
 }
 
+/// How late a loaded machine may run a thread whose wait has ended.
+const SCHEDULING: Duration = Duration::from_millis(300);
+
 /// The open of the lock and the read of the boot id can hang. The call must
 /// still answer by its limit, and a lock that it has stays taken.
 #[test]
@@ -218,20 +221,24 @@ fn a_set_up_that_hangs_is_answered_by_the_limit() {
         if hangs != "boot-id" {
             fs::write(&boot_id, "boot").unwrap();
         }
+        let limit = request.limit;
         let (done, answer) = std::sync::mpsc::channel();
+        let start = std::time::Instant::now();
         std::thread::spawn(move || done.send(settle(&request, &NoDevice, &boot_id)));
         let answer = answer.recv_timeout(Duration::from_secs(10));
-        if hangs == "boot-id" {
+        let waited = start.elapsed();
+        let locked = (hangs == "boot-id").then(|| {
             let lock = fs::File::open(folder.0.join("stop-lock")).unwrap();
             let operation = rustix::fs::FlockOperation::NonBlockingLockExclusive;
-            assert_eq!(
-                rustix::fs::flock(&lock, operation),
-                Err(rustix::io::Errno::WOULDBLOCK)
-            );
-        }
-        // Lets the thread that hangs go on.
+            rustix::fs::flock(&lock, operation)
+        });
+        // Lets the thread that hangs go on, before anything can fail the test.
         drop(fs::OpenOptions::new().read(true).write(true).open(&fifo));
+        if let Some(locked) = locked {
+            assert_eq!(locked, Err(rustix::io::Errno::WOULDBLOCK));
+        }
         let answer = answer.expect("an answer by the limit");
+        assert!(waited < limit + SCHEDULING, "{hangs}: {waited:?}");
         let failed = EndFailure::Io {
             step: IoStep::Start,
             errno: None,
@@ -298,10 +305,13 @@ fn calls_that_overrun_do_not_add_up_past_the_callers_wait() {
     let boot_id = folder.0.join("boot-id");
     fs::write(&boot_id, "boot").unwrap();
     let mut note = Note::open(&request, &boot_id, None);
+    // The clock is that of the runtime, so no real time passes.
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_time()
+        .start_paused(true)
         .build()
         .unwrap();
+    let _clock = runtime.enter();
     let start = Instant::now();
     let outcome = runtime.block_on(end(&request, &Late, &mut note, start + request.limit));
     let over = start.elapsed().saturating_sub(request.limit);
@@ -329,4 +339,59 @@ fn the_wait_for_a_note_to_clear_ends_with_the_call() {
     let _state = note.settle(EndOutcome::Gone);
     let waited = start.elapsed();
     assert!(waited < Duration::from_millis(200), "{waited:?}");
+}
+
+/// A clear can fail on a file system that then hangs on the read that asks
+/// what is left of the note.
+#[test]
+fn a_hung_read_after_a_failed_clear_is_answered_as_not_cleared() {
+    let folder = Folder::new("read-back");
+    let mut request = request(&folder.0);
+    request.limit = Duration::from_millis(200);
+    let boot_id = folder.0.join("boot-id");
+    fs::write(&boot_id, "boot").unwrap();
+    let path = folder.0.join("stop-sent");
+    fs::write(&path, "ublk-stop-sent-1 boot 1 7 end\n").unwrap();
+    let mut note = Note::open(&request, &boot_id, None);
+    // The clear fails: no next note can be written, and a FIFO takes no size.
+    fs::create_dir(folder.0.join("stop-sent.new")).unwrap();
+    fs::remove_file(&path).unwrap();
+    let mode = rustix::fs::Mode::from_raw_mode(0o600);
+    rustix::fs::mknodat(rustix::fs::CWD, &path, rustix::fs::FileType::Fifo, mode, 0).unwrap();
+    let (done, state) = std::sync::mpsc::channel();
+    let start = std::time::Instant::now();
+    std::thread::spawn(move || done.send(note.settle(EndOutcome::Gone)));
+    let state = state.recv_timeout(Duration::from_secs(10));
+    let waited = start.elapsed();
+    drop(fs::OpenOptions::new().read(true).write(true).open(&path));
+    let state = state.expect("an answer");
+    assert!(
+        matches!(state, NoteState::NotWritten(NoteFault::NotCleared { .. })),
+        "{state:?}"
+    );
+    assert!(
+        waited < Duration::from_millis(200) + SCHEDULING,
+        "{waited:?}"
+    );
+}
+
+/// `GoneUnlocked` does not show that the device is over, and a `Gone` for a
+/// wrong tag or number says nothing of the device that the note is of.
+#[test]
+fn a_note_stays_without_proof_that_its_device_is_over() {
+    let folder = Folder::new("stays");
+    let request = request(&folder.0);
+    let boot_id = folder.0.join("boot-id");
+    fs::write(&boot_id, "boot").unwrap();
+    let path = folder.0.join("stop-sent");
+    for (noted, outcome) in [
+        ("boot 1 7", EndOutcome::GoneUnlocked),
+        ("boot 2 7", EndOutcome::Gone),
+        ("boot 1 8", EndOutcome::Gone),
+    ] {
+        let written = format!("ublk-stop-sent-1 {noted} end\n");
+        fs::write(&path, &written).unwrap();
+        let _state = Note::open(&request, &boot_id, None).settle(outcome);
+        assert_eq!(fs::read_to_string(&path).unwrap(), written, "{outcome:?}");
+    }
 }

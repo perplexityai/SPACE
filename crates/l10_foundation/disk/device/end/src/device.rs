@@ -50,7 +50,9 @@ pub trait DeviceCalls {
         limit: Duration,
     ) -> DeviceCall<'a, EndOutcome>;
 
-    /// Ends a device that waits for recovery.
+    /// Ends a device that waits for recovery, and loses the writes that the
+    /// driver holds. [`EndHow::GiveUp`](crate::EndHow::GiveUp) says when a
+    /// caller may ask for it.
     fn give_up_device<'a>(
         &'a self,
         device: &'a DeviceTarget,
