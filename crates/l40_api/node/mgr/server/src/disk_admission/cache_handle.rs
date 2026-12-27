@@ -32,7 +32,7 @@ pub struct CacheDiskAdmissionHandle {
     /// stall it.
     #[cfg(test)]
     pub(super) before_listing: Option<Arc<Mutex<std::sync::mpsc::Receiver<()>>>>,
-    /// The free space a test gives the listing job to publish.
+    /// The free space a test gives the listing jobs to publish.
     #[cfg(test)]
     pub(super) listing_probe: Option<pplx_space_node_disk_admission::CacheDiskMeasurement>,
     /// Counts the jobs that look at the disk.
@@ -157,7 +157,12 @@ impl CacheDiskAdmissionHandle {
             return refresh_cache_disk_admission_once(self, CacheDiskRefreshKind::Periodic).await;
         }
         let monitor = Arc::clone(&self.monitor);
-        tokio::task::spawn_blocking(move || monitor.refresh_first(FIRST_VOLUME_LISTING_WAIT))
+        let probe = pplx_space_node_disk_admission::read_cache_disk_measurement;
+        #[cfg(test)]
+        let listing_probe = self.listing_probe;
+        #[cfg(test)]
+        let probe = move || listing_probe.map_or_else(probe, Ok);
+        tokio::task::spawn_blocking(move || monitor.refresh_first(FIRST_VOLUME_LISTING_WAIT, probe))
             .await
             .map_err(|error| format!("disk admission refresh task failed: {error}"))?
             .map(|_| ())

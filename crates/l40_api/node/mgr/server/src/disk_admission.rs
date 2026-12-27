@@ -58,9 +58,9 @@ impl DiskAllocationOperation {
 /// What became of the room held for a new volume.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VolumeRelease {
-    /// A listing counts the volume, so nothing is held for it any more.
+    /// A listing has read the volume, so nothing is held for it any more.
     Done,
-    /// No listing has counted the volume yet. The room stays held until one does.
+    /// No listing has read the volume yet. The room stays held until one does.
     NotCounted,
 }
 
@@ -202,6 +202,14 @@ impl DiskAdmission {
         operation: DiskAllocationOperation,
         requested_bytes: Option<u64>,
     ) -> Result<DiskAdmissionReservation, Status> {
+        // Only the attach methods check that volumes are counted here and hold
+        // what the volume's backend may write.
+        if operation == DiskAllocationOperation::VolumeAttach {
+            return Err(Status::internal(format!(
+                "node disk admission: {} is reserved by the volume attach methods only",
+                operation.as_str()
+            )));
+        }
         self.reserve_bytes(operation, self.reservation_bytes(requested_bytes))
     }
 
@@ -389,8 +397,8 @@ impl DiskAdmission {
     }
 
     /// Lists the volume files again, and lets the reservation go only once a
-    /// listing counts `volume`, so that the new file is counted from the moment
-    /// its reservation is not. The reservation is handed over before this
+    /// listing has read `volume`, so that the new file is counted from the
+    /// moment its reservation is not. The reservation is handed over before this
     /// returns: dropping the future, polled or not, does not release it. Call
     /// it from within a Tokio runtime.
     pub fn release_after_volume_create(

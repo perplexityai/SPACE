@@ -1972,13 +1972,22 @@ fn published_warns_of_volume_promises_and_leaves_every_other_state() {
             assert_eq!(told(&published), told(&decision), "{free} {unwritten}");
         }
     }
-    for free in [20, 80] {
-        let decision = decide(free, 448, 0);
-        assert_ne!(decision.state, CacheDiskAdmissionState::Ready);
+    let unavailable = CacheDiskAdmissionDecision {
+        state: CacheDiskAdmissionState::Unavailable,
+        reason: CacheDiskAdmissionReason::DiskUnknownStale,
+        detail: "probe failed".to_string(),
+        ..decide(500, 448, 0)
+    };
+    for (decision, state) in [
+        (decide(20, 448, 0), CacheDiskAdmissionState::Full),
+        (decide(80, 448, 0), CacheDiskAdmissionState::Warning),
+        (unavailable, CacheDiskAdmissionState::Unavailable),
+    ] {
+        assert_eq!(decision.state, state);
         assert_eq!(
             told(&decision.clone().published()),
             told(&decision),
-            "{free}"
+            "{state:?}"
         );
     }
 }

@@ -59,7 +59,7 @@ pub(crate) struct VolumeFiles {
     pub(crate) unreadable_entries: u64,
     /// The root has not been listed to its end: the sum is only the last known.
     pub(crate) unlisted: bool,
-    /// The volumes this listing counted. None when it did not reach the end.
+    /// The volumes this listing read. None when it did not reach the end.
     pub(crate) counted: BTreeSet<OsString>,
     /// This listing, or one cut short, saw a volume it could read. A cut one
     /// names none, so nothing is released for it.
@@ -192,14 +192,7 @@ fn list_root(
                 .max(listed.unreadable_entries.saturating_add(1)),
             unlisted: true,
             counted: BTreeSet::new(),
-            // Counted beyond the unreadable ones: a volume that could be read.
-            // One of those entries stands for an unlisted root, not a volume.
-            saw_volume: previous.saw_volume
-                || previous.counted.len() as u64
-                    > previous
-                        .unreadable_entries
-                        .saturating_sub(u64::from(previous.unlisted))
-                || listed.saw_volume,
+            saw_volume: previous.saw_volume || !previous.counted.is_empty() || listed.saw_volume,
         }
     };
     let entries = match fs::read_dir(root) {
@@ -238,8 +231,9 @@ fn list_root(
             }
         };
         if unwritten.is_none() {
-            // An attach is charged the largest amount, so it is counted.
-            listed.counted.insert(entry.file_name());
+            // An attach is charged the largest amount. The entry is not in
+            // `counted`, so room held for a new volume stays held: a new
+            // sandbox is not judged with that charge.
             listed.unreadable_entries = listed.unreadable_entries.saturating_add(1);
             listed.unreadable_bytes = listed.unreadable_bytes.saturating_add(unreadable_charge);
         }

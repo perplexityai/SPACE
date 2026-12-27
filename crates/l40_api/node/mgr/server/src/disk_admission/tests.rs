@@ -169,7 +169,10 @@ const GIB: u64 = 1024 * 1024 * 1024;
 /// A 1024 GiB cache disk with `free` GiB really free and `volumes` GiB that
 /// volume files may still write, judged by the shipped thresholds.
 async fn node_with(free: u64, volumes: u64) -> DiskAdmission {
-    let mut admission = DiskAdmission::new(CacheDiskAdmissionConfig::default(), true).await;
+    // Not started, so that the host's disk is never looked at.
+    let mut admission = unstarted(CacheDiskAdmissionHandle::new_for_test(
+        CacheDiskAdmissionConfig::default(),
+    ));
     let status = pplx_space_host_linux::disk::DiskStatus {
         total_bytes: 1024 * GIB,
         free_bytes: free * GIB,
@@ -340,6 +343,11 @@ fn node_over(root: &Path) -> DiskAdmission {
     let mut handle = CacheDiskAdmissionHandle::new_for_test(CacheDiskAdmissionConfig::default());
     handle.set_monitor(CacheDiskAdmissionMonitor::new(root.to_path_buf()));
     handle.listing_probe = Some(measurement);
+    unstarted(handle)
+}
+
+/// A node over `handle` with nothing held and no first refresh.
+fn unstarted(handle: CacheDiskAdmissionHandle) -> DiskAdmission {
     DiskAdmission {
         handle,
         pending_reservation_bytes: Arc::default(),
@@ -425,6 +433,42 @@ async fn room_for_a_new_volume_stays_held_until_a_listing_counts_it() {
         VolumeRelease::Done
     );
     assert_eq!(held(&admission), 0);
+}
+
+/// The room stays held while the entry cannot be read, so that it is not left
+/// to new sandboxes, which are not judged with an unreadable entry.
+#[tokio::test]
+async fn room_for_a_new_volume_stays_held_while_its_entry_cannot_be_read() {
+    let root = tempfile::tempdir().unwrap();
+    let admission = node_over(root.path());
+    list(&admission).await;
+    let reservation = admission.reserve_volume_attach(390 * GIB).unwrap();
+    // A directory where the file must be.
+    let file = root.path().join("new").join("disk.img");
+    std::fs::create_dir_all(&file).unwrap();
+
+    let release =
+        admission.release_after_volume_create(reservation, VolumeEntry::Plain("new".into()));
+    assert_eq!(release.await, VolumeRelease::NotCounted);
+    assert_eq!(held(&admission), 390 * GIB);
+    let sandbox = admission.reserve(DiskAllocationOperation::PrepareSandbox, Some(60 * GIB));
+    assert_eq!(outcome(sandbox), "disk_committed_to_volumes");
+
+    std::fs::remove_dir(&file).unwrap();
+    std::fs::File::create(&file).unwrap().set_len(GIB).unwrap();
+    list(&admission).await;
+    assert_eq!(held(&admission), 0);
+}
+
+/// An open node: only the attach methods may hold room for a volume.
+#[tokio::test]
+async fn the_general_reservation_takes_no_volume_attach() {
+    let admission = node_with(500, 0).await;
+    let answer = admission.reserve(DiskAllocationOperation::VolumeAttach, Some(GIB));
+    assert_eq!(
+        answer.err().map(|status| status.code()),
+        Some(tonic::Code::Internal)
+    );
 }
 
 /// Dropped after one poll and before any: the hold is already handed over.
@@ -847,7 +891,11 @@ async fn with_volumes_off_the_node_answers_from_free_space_only() {
 
 #[tokio::test]
 async fn the_volume_setting_reaches_the_monitor() {
-    let config = CacheDiskAdmissionConfig::default();
+    // Off, so that the start does not look at the host's disk.
+    let config = CacheDiskAdmissionConfig {
+        enabled: false,
+        ..CacheDiskAdmissionConfig::default()
+    };
     for on in [false, true] {
         let admission = DiskAdmission::new(config, on).await;
         assert_eq!(admission.handle.counts_volumes(), on);

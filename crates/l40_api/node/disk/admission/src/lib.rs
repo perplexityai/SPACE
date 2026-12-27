@@ -368,7 +368,7 @@ fn relist(
     listed
 }
 
-/// What one listing counted, once it was published with its free space.
+/// The volumes one listing read, once it was published with its free space.
 #[derive(Debug, Default)]
 pub struct CountedVolumes {
     plain: std::collections::BTreeSet<std::ffi::OsString>,
@@ -512,12 +512,9 @@ impl CacheDiskAdmissionMonitor {
     pub fn refresh_first(
         self: &Arc<Self>,
         wait: Duration,
+        probe: impl Fn() -> Result<CacheDiskMeasurement, CacheDiskProbeError> + Clone + Send + 'static,
     ) -> Result<CacheDiskMeasurement, CacheDiskProbeError> {
-        self.refresh_first_with(
-            wait,
-            volumes::list_volume_files,
-            read_cache_disk_measurement,
-        )
+        self.refresh_first_with(wait, volumes::list_volume_files, probe)
     }
 
     fn refresh_first_with(

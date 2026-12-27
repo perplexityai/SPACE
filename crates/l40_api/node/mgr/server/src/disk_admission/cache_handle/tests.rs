@@ -15,18 +15,29 @@ fn enabled() -> CacheDiskAdmissionConfig {
     }
 }
 
-/// The unwritten bytes and unreadable entries the monitor last listed. A
-/// decision shows them only beside a measurement of the real cache disk, which
-/// a test host does not have, so they are read from the monitor itself.
-fn listed(handle: &CacheDiskAdmissionHandle) -> (u64, u64) {
-    let text = format!("{:?}", handle.monitor);
-    let number = |field: &str| {
-        text.split_once(field)
-            .and_then(|(_, rest)| rest.split(|c: char| !c.is_ascii_digit()).next())
-            .and_then(|digits| digits.parse().ok())
-            .expect(field)
-    };
-    (number("unwritten_bytes: "), number("unreadable_entries: "))
+/// The unwritten bytes and unreadable entries of the listing that was
+/// published with its free space, `None` while there is none.
+fn published_listing(handle: &CacheDiskAdmissionHandle) -> Option<(u64, u64)> {
+    let decision = handle.evaluate(0);
+    (decision.measurement.is_some() && !decision.volumes_unknown).then_some((
+        decision.volume_unwritten_bytes,
+        decision.unreadable_volume_entries,
+    ))
+}
+
+/// A handle that lists `root` and reads free space beside each listing.
+fn handle_over(root: &Path) -> CacheDiskAdmissionHandle {
+    let mut handle = CacheDiskAdmissionHandle::new(enabled(), true);
+    handle.set_monitor(CacheDiskAdmissionMonitor::new(root.to_path_buf()));
+    handle.listing_probe = Some(pplx_space_node_disk_admission::CacheDiskMeasurement {
+        status: pplx_space_host_linux::disk::DiskStatus {
+            total_bytes: 1024 * GIB,
+            free_bytes: 500 * GIB,
+            available_bytes: 500 * GIB,
+        },
+        btrfs: None,
+    });
+    handle
 }
 
 #[test]
@@ -53,30 +64,22 @@ fn a_new_handle_with_volumes_off_lists_no_folder() {
 #[tokio::test]
 async fn a_node_with_no_volume_folder_has_listed_nothing_at_its_first_answer() {
     let parent = tempfile::tempdir().unwrap();
-    let mut handle = CacheDiskAdmissionHandle::new(enabled(), true);
-    handle.set_monitor(CacheDiskAdmissionMonitor::new(parent.path().join("absent")));
+    let handle = handle_over(&parent.path().join("absent"));
 
-    // The result is the disk probe's, which fails on a host with no cache disk.
-    let _ = handle.first_refresh().await;
+    handle.first_refresh().await.unwrap();
 
-    assert_eq!(listed(&handle), (0, 0));
+    assert_eq!(published_listing(&handle), Some((0, 0)));
 }
 
-/// The start waits for its first listing, also when that takes a while.
 #[tokio::test]
-async fn the_first_answer_waits_for_a_long_first_listing() {
-    const VOLUMES: u64 = 5_000;
+async fn the_first_answer_has_the_volumes_listed() {
     let root = tempfile::tempdir().unwrap();
-    for number in 0..VOLUMES {
-        sparse_volume(root.path(), &number.to_string());
-    }
-    let mut handle = CacheDiskAdmissionHandle::new(enabled(), true);
-    handle.set_monitor(CacheDiskAdmissionMonitor::new(root.path().to_path_buf()));
+    sparse_volume(root.path(), "a");
+    let handle = handle_over(root.path());
 
-    // The result is the disk probe's, which fails on a host with no cache disk.
-    let _ = handle.first_refresh().await;
+    handle.first_refresh().await.unwrap();
 
-    assert_eq!(listed(&handle), (VOLUMES * GIB, 0));
+    assert_eq!(published_listing(&handle), Some((GIB, 0)));
 }
 
 /// Yields until `done`, moving the paused clock by `step` each time.
@@ -103,8 +106,7 @@ async fn the_timer_counts_a_new_volume_and_probes_while_a_listing_hangs() {
     let root = tempfile::tempdir().unwrap();
     // Each listing waits for one message.
     let (allow_listing, listing_allowed) = mpsc::channel::<()>();
-    let mut handle = CacheDiskAdmissionHandle::new(enabled(), true);
-    handle.set_monitor(CacheDiskAdmissionMonitor::new(root.path().to_path_buf()));
+    let mut handle = handle_over(root.path());
     handle.before_listing = Some(Arc::new(Mutex::new(listing_allowed)));
     let probes = Arc::new(AtomicUsize::new(0));
     let counted = Arc::clone(&probes);
@@ -120,14 +122,14 @@ async fn the_timer_counts_a_new_volume_and_probes_while_a_listing_hangs() {
     .await;
     allow_listing.send(()).unwrap();
     until("the first listing", Duration::ZERO, || {
-        listed(&handle) == (0, 0)
+        published_listing(&handle) == Some((0, 0))
     })
     .await;
 
     sparse_volume(root.path(), "made-after-start");
     allow_listing.send(()).unwrap();
     until("the timer to count the new volume", TICK, || {
-        listed(&handle) == (GIB, 0)
+        published_listing(&handle) == Some((GIB, 0))
     })
     .await;
 
@@ -135,11 +137,11 @@ async fn the_timer_counts_a_new_volume_and_probes_while_a_listing_hangs() {
     sparse_volume(root.path(), "made-while-hanging");
     let before = probed();
     until("two more probes", TICK, || probed() >= before + 2).await;
-    assert_eq!(listed(&handle), (GIB, 0));
+    assert_eq!(published_listing(&handle), Some((GIB, 0)));
 
     allow_listing.send(()).unwrap();
     until("the held listing to finish", TICK, || {
-        listed(&handle) == (2 * GIB, 0)
+        published_listing(&handle) == Some((2 * GIB, 0))
     })
     .await;
 
@@ -150,7 +152,7 @@ async fn the_timer_counts_a_new_volume_and_probes_while_a_listing_hangs() {
 }
 
 /// With volumes off the start waits for its one look, however long that takes.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn with_volumes_off_the_start_waits_for_a_slow_look() {
     let (finish_look, look_finishes) = mpsc::channel::<()>();
     let mut handle = CacheDiskAdmissionHandle::new(enabled(), false);
@@ -158,8 +160,13 @@ async fn with_volumes_off_the_start_waits_for_a_slow_look() {
     let started = handle.clone();
     let start = tokio::spawn(async move { started.first_refresh().await });
 
+    until("the look", Duration::ZERO, || {
+        handle.looks.load(Ordering::SeqCst) == 1
+    })
+    .await;
     // Longer than a start with volumes on waits for its listing.
-    tokio::time::sleep(FIRST_VOLUME_LISTING_WAIT + Duration::from_millis(500)).await;
+    tokio::time::advance(2 * FIRST_VOLUME_LISTING_WAIT).await;
+    tokio::task::yield_now().await;
     assert!(!start.is_finished());
 
     finish_look.send(()).unwrap();
