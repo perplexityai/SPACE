@@ -11,6 +11,7 @@ use std::io;
 use std::os::unix::fs::MetadataExt;
 
 use rustix::fs::{XattrFlags, fgetxattr, fremovexattr, fsetxattr};
+use rustix::io::Errno;
 
 const NAME: &str = "user.pplx.space.layer";
 /// The mode that a file with a write bit for the time of its mark is to have.
@@ -73,12 +74,19 @@ pub(crate) fn record_mode(file: &File, mode: u32) -> io::Result<()> {
     fsetxattr(file, MODE, mode.as_bytes(), XattrFlags::empty()).map_err(io::Error::from)
 }
 
-/// The mode that [`record_mode`] recorded, if any.
-pub(crate) fn recorded_mode(file: &File) -> Option<u32> {
+/// The mode that [`record_mode`] recorded, if any. Only an attribute that is
+/// not there, or a file system that takes none, says that there is none: any
+/// other failure of the read is an error.
+pub(crate) fn recorded_mode(file: &File) -> io::Result<Option<u32>> {
     let mut value = [0u8; 16];
-    let length = fgetxattr(file, MODE, &mut value[..]).ok()?;
-    let value = std::str::from_utf8(value.get(..length)?).ok()?;
-    u32::from_str_radix(value, 8).ok()
+    let length = match fgetxattr(file, MODE, &mut value[..]) {
+        Ok(length) => length,
+        Err(Errno::NODATA | Errno::OPNOTSUPP) => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let value = value.get(..length);
+    let value = value.and_then(|value| std::str::from_utf8(value).ok());
+    Ok(value.and_then(|value| u32::from_str_radix(value, 8).ok()))
 }
 
 pub(crate) fn remove(file: &File) -> io::Result<()> {

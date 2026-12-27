@@ -609,18 +609,21 @@ fn attach(old: &Record, mut new: Record) -> Result<Record, RecordError> {
         return Err(RecordError::UsedAgain);
     }
     let local = old.layers.iter().filter_map(|layer| layer.local.as_ref());
-    let used: Vec<&String> = local
+    let used: Vec<String> = local
         .map(|local| &local.file)
         .chain([&old.write.data, &old.write.index])
+        .map(|name| name.to_ascii_lowercase())
         .collect();
-    if used.contains(&&new.write.data) || used.contains(&&new.write.index) {
+    // In any case of the letters, as in [`Record::check`].
+    let is_used = |name: &String| used.contains(&name.to_ascii_lowercase());
+    if is_used(&new.write.data) || is_used(&new.write.index) {
         return Err(RecordError::UsedAgain);
     }
     for layer in &new.layers {
         let Some(given) = &layer.local else { continue };
         let had = old.layers.iter().find(|here| here.id == layer.id);
         let had = had.and_then(|here| here.local.as_ref());
-        if had.is_none_or(|had| had.file != given.file) && used.contains(&&given.file) {
+        if had.is_none_or(|had| had.file != given.file) && is_used(&given.file) {
             return Err(RecordError::UsedAgain);
         }
     }
@@ -635,9 +638,12 @@ fn attach(old: &Record, mut new: Record) -> Result<Record, RecordError> {
     {
         return Err(RecordError::ListLacksLayer);
     }
-    let mut stored_here_only = old.layers.iter().filter(|layer| layer.key.is_none());
-    if stored_here_only.any(|layer| place(layer.id).is_none()) {
-        return Err(RecordError::ListDropsLayerWithNoKey);
+    let mut only_here = old
+        .layers
+        .iter()
+        .filter(|layer| layer.local.is_some() && !layer.stored);
+    if only_here.any(|layer| place(layer.id).is_none()) {
+        return Err(RecordError::ListDropsUnstoredLayer);
     }
     if !old
         .layers

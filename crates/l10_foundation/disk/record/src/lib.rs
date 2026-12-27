@@ -274,6 +274,8 @@ pub enum Check {
     Key,
     /// A layer has the facts of an object and no key.
     ObjectNoKey,
+    /// A layer is [`Layer::stored`] and has no key.
+    StoredNoKey,
     /// An ETag is empty, longer than [`MAX_ID_BYTES`], or has a control
     /// character.
     Etag,
@@ -323,6 +325,9 @@ impl Record {
         for layer in &self.layers {
             if layer.key.is_none() && layer.local.is_none() {
                 return Err(Check::LayerSource);
+            }
+            if layer.stored && layer.key.is_none() {
+                return Err(Check::StoredNoKey);
             }
             if !layer.key.as_deref().is_none_or(is_long_text) {
                 return Err(Check::Key);
@@ -558,10 +563,10 @@ pub enum RecordError {
     /// something else.
     #[error("an ID or a file name of the old record is used again")]
     UsedAgain,
-    /// The list lacks a layer of the old record that has no key: its file
-    /// can be the only copy.
-    #[error("the list lacks a layer that has no key")]
-    ListDropsLayerWithNoKey,
+    /// The list lacks a layer of the old record that has a local file and is
+    /// not [`Layer::stored`]: the file can be the only copy.
+    #[error("the list lacks a local layer that is not stored")]
+    ListDropsUnstoredLayer,
     /// The list has two layers of the old record in another order.
     #[error("the list has layers of the record in another order")]
     ListTurnsLayers,

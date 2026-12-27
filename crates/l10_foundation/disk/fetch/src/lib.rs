@@ -20,6 +20,8 @@ use pplx_space_disk_record::{Layer, WriteFile};
 use tokio::sync::{Notify, watch};
 use uuid::Uuid;
 
+#[cfg(test)]
+mod added_tests;
 mod mark;
 mod work;
 
@@ -58,8 +60,8 @@ pub enum SourceError {
 /// The limits of one fetch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
-    /// The most bytes that may be missing in all, with those of the files that
-    /// are there and are written anew.
+    /// The most bytes that may be missing in all. A file that is there and is
+    /// written anew is not missing.
     pub max_missing_bytes: u64,
     /// The room that stays free on the folder's disk after the fetch.
     pub reserve_bytes: u64,

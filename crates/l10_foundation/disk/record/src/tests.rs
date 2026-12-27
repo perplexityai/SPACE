@@ -545,9 +545,15 @@ fn largest(fill: char) -> Record {
     for (number, layer) in largest.layers.iter_mut().enumerate() {
         layer.size = u64::MAX;
         layer.key = Some(grown(MAX_TEXT_BYTES));
+        layer.stored = true;
         let local = layer.local.as_mut().unwrap();
         local.file = name(number);
-        assert!(local.digest.is_some());
+        let digest = local.digest.clone().unwrap();
+        layer.object = Some(ObjectFacts {
+            etag: grown(MAX_ID_BYTES),
+            sha256: digest.clone(),
+            meta_sha256: digest,
+        });
     }
     assert!(largest.write.parent.is_some());
     largest.write.data = name(MAX_LAYERS);
@@ -560,9 +566,10 @@ fn largest(fill: char) -> Record {
 }
 
 #[test]
-fn the_largest_record_is_700_460_bytes_and_one_more_of_anything_breaks_a_rule() {
+fn the_largest_record_is_814_700_bytes_and_one_more_of_anything_breaks_a_rule() {
     type Grow = fn(&mut Record);
-    // By hand: 13 for the version, 269 + 271 + 268 for the three IDs,
+    // The layers carry `stored` and `object`, 448 bytes more in each. The
+    // rest by hand: 13 for the version, 269 + 271 + 268 for the three IDs,
     // 3 * 36 for the three counters, 255 layers of 2,736 and their 254
     // commas and the key with its brackets (697,946), 1,143 for the write
     // file, 23 + 33 for the device and the owner, 35 for the phase, 350
@@ -570,7 +577,7 @@ fn the_largest_record_is_700_460_bytes_and_one_more_of_anything_breaks_a_rule() 
     let quotes = largest('"');
     assert_eq!(quotes.check(), Ok(()));
     let bytes = encode(&quotes).unwrap();
-    assert_eq!(bytes.len(), 700_460);
+    assert_eq!(bytes.len(), 814_700);
     assert!(bytes.len() < MAX_RECORD_BYTES);
     assert_eq!(decode(&bytes).unwrap(), quotes);
     // The record of a replace keeps two numbers of the old one beside it.
@@ -579,7 +586,7 @@ fn the_largest_record_is_700_460_bytes_and_one_more_of_anything_breaks_a_rule() 
         bind_counter: u64::MAX,
     });
     let after = encode_after(&quotes, replaced).unwrap();
-    assert_eq!(after.len(), 700_547);
+    assert_eq!(after.len(), 814_787);
     assert!(after.len() < MAX_RECORD_BYTES);
     let (record, kept) = decode_after(&after).unwrap();
     assert_eq!(record, quotes);
@@ -588,14 +595,21 @@ fn the_largest_record_is_700_460_bytes_and_one_more_of_anything_breaks_a_rule() 
     // No character takes more than two bytes for one of its own: the
     // other one that is written as two is the same size, and the rest are
     // smaller.
-    assert_eq!(encode(&largest('\\')).unwrap().len(), 700_460);
-    assert!(encode(&largest('a')).unwrap().len() < 700_460);
-    assert!(encode(&largest('é')).unwrap().len() < 700_460);
-    assert!(encode(&largest('\u{10348}')).unwrap().len() < 700_460);
+    assert_eq!(encode(&largest('\\')).unwrap().len(), 814_700);
+    assert!(encode(&largest('a')).unwrap().len() < 814_700);
+    assert!(encode(&largest('é')).unwrap().len() < 814_700);
+    assert!(encode(&largest('\u{10348}')).unwrap().len() < 814_700);
     // The shorter phases and the other reason make a smaller file.
     let mut other = quotes.clone();
     other.phase = Phase::Failed(FailReason::NotOurs);
-    assert!(encode(&other).unwrap().len() < 700_460);
+    assert!(encode(&other).unwrap().len() < 814_700);
+    // Without the two fields the file has the size that it had before them.
+    let mut before = quotes.clone();
+    for layer in &mut before.layers {
+        layer.stored = false;
+        layer.object = None;
+    }
+    assert_eq!(encode(&before).unwrap().len(), 700_460);
 
     let more: [(Grow, Check); 8] = [
         (|record| record.boot_id.push('"'), Check::BootId),
