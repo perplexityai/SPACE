@@ -23,7 +23,7 @@ name that starts with `write-mark-` or `.fetch-`, or the name `layer-<layer id>`
 of another layer than the one whose file it is. These rules, and the rule that
 no two files have one name, ignore the case of ASCII letters. A record whose
 layer has a local digest and an object with another `sha256` is refused too,
-and one whose layer is `stored` with no key. An attach whose list lacks a local
+and one whose layer is `stored` with no key or with no digest. An attach whose list lacks a local
 layer that is not `stored` is refused: its file can be the only copy.
 Nothing in this repository sets `stored` or `object` yet.
 

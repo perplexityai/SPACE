@@ -1814,11 +1814,15 @@ fn an_attach_whose_list_drops_a_local_layer_that_is_not_stored_is_refused() {
 }
 
 #[test]
-fn a_stored_layer_has_a_key() {
+fn a_stored_layer_has_a_key_and_a_digest() {
     let mut unkeyed = record(1);
     unkeyed.layers[0].key = None;
     unkeyed.layers[0].stored = true;
     assert_eq!(unkeyed.check(), Err(Check::StoredNoKey));
+    let mut undigested = record(1);
+    undigested.layers[0].stored = true;
+    undigested.layers[0].local.as_mut().unwrap().digest = None;
+    assert_eq!(undigested.check(), Err(Check::StoredNoDigest));
 }
 
 #[test]

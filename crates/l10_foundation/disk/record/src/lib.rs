@@ -276,6 +276,9 @@ pub enum Check {
     ObjectNoKey,
     /// A layer is [`Layer::stored`] and has no key.
     StoredNoKey,
+    /// A layer is [`Layer::stored`] and has no digest, of its local file or
+    /// of its object.
+    StoredNoDigest,
     /// An ETag is empty, longer than [`MAX_ID_BYTES`], or has a control
     /// character.
     Etag,
@@ -326,8 +329,14 @@ impl Record {
             if layer.key.is_none() && layer.local.is_none() {
                 return Err(Check::LayerSource);
             }
-            if layer.stored && layer.key.is_none() {
-                return Err(Check::StoredNoKey);
+            if layer.stored {
+                if layer.key.is_none() {
+                    return Err(Check::StoredNoKey);
+                }
+                let local = layer.local.as_ref();
+                if layer.object.is_none() && local.is_none_or(|local| local.digest.is_none()) {
+                    return Err(Check::StoredNoDigest);
+                }
             }
             if !layer.key.as_deref().is_none_or(is_long_text) {
                 return Err(Check::Key);
