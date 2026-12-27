@@ -148,3 +148,58 @@ async fn the_timer_counts_a_new_volume_and_probes_while_a_listing_hangs() {
     shutdown.cancel();
     refresh_loop.await.unwrap();
 }
+
+/// With volumes off the start waits for its one look, however long that takes.
+#[tokio::test]
+async fn with_volumes_off_the_start_waits_for_a_slow_look() {
+    let (finish_look, look_finishes) = mpsc::channel::<()>();
+    let mut handle = CacheDiskAdmissionHandle::new(enabled(), false);
+    handle.before_look = Some(Arc::new(Mutex::new(look_finishes)));
+    let started = handle.clone();
+    let start = tokio::spawn(async move { started.first_refresh().await });
+
+    // Longer than a start with volumes on waits for its listing.
+    tokio::time::sleep(FIRST_VOLUME_LISTING_WAIT + Duration::from_millis(500)).await;
+    assert!(!start.is_finished());
+
+    finish_look.send(()).unwrap();
+    // The result is the disk probe's, which fails on a host with no cache disk.
+    let _ = start.await.unwrap();
+    assert_eq!(handle.looks.load(Ordering::SeqCst), 1);
+}
+
+/// With volumes off each tick takes one look at the disk. With volumes on the
+/// listing is a second one.
+#[tokio::test(start_paused = true)]
+async fn the_volume_listing_is_a_second_look_only_with_volumes_on() {
+    for (volume_devices, looks_per_tick, ticks) in [(false, 1, 3), (true, 2, 1)] {
+        let root = tempfile::tempdir().unwrap();
+        let mut handle = CacheDiskAdmissionHandle::new(enabled(), volume_devices);
+        handle.set_monitor(
+            CacheDiskAdmissionMonitor::new(root.path().to_path_buf()).with_volumes(volume_devices),
+        );
+        let looks = Arc::clone(&handle.looks);
+        let probes = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&probes);
+        let shutdown = CancellationToken::new();
+        let refresh_loop = handle.start_refresh_loop("test", shutdown.clone(), move |_| {
+            counted.fetch_add(1, Ordering::SeqCst);
+        });
+
+        for tick in 1..=ticks {
+            until("the probe of a tick", Duration::ZERO, || {
+                probes.load(Ordering::SeqCst) == tick
+            })
+            .await;
+            assert_eq!(
+                looks.load(Ordering::SeqCst),
+                tick * looks_per_tick,
+                "volumes {volume_devices}, tick {tick}"
+            );
+            tokio::time::advance(CACHE_DISK_ADMISSION_REFRESH_INTERVAL).await;
+        }
+
+        shutdown.cancel();
+        refresh_loop.await.unwrap();
+    }
+}

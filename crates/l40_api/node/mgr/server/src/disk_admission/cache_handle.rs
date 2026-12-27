@@ -35,6 +35,13 @@ pub struct CacheDiskAdmissionHandle {
     /// The free space a test gives the listing job to publish.
     #[cfg(test)]
     pub(super) listing_probe: Option<pplx_space_node_disk_admission::CacheDiskMeasurement>,
+    /// Counts the jobs that look at the disk.
+    #[cfg(test)]
+    pub(super) looks: Arc<std::sync::atomic::AtomicUsize>,
+    /// A timer's look receives from this ahead of the probe, so a test can
+    /// stall it.
+    #[cfg(test)]
+    pub(super) before_look: Option<Arc<Mutex<std::sync::mpsc::Receiver<()>>>>,
 }
 
 type HeldVolumes = Arc<Mutex<Vec<(u64, VolumeEntry, Box<dyn Any + Send>)>>>;
@@ -65,6 +72,10 @@ impl CacheDiskAdmissionHandle {
             before_listing: None,
             #[cfg(test)]
             listing_probe: None,
+            #[cfg(test)]
+            looks: Arc::default(),
+            #[cfg(test)]
+            before_look: None,
         }
     }
 
@@ -119,6 +130,8 @@ impl CacheDiskAdmissionHandle {
         let before_listing = self.before_listing.clone();
         #[cfg(test)]
         let listing_probe = self.listing_probe;
+        #[cfg(test)]
+        self.looks.fetch_add(1, Ordering::SeqCst);
         tokio::task::spawn_blocking(move || {
             #[cfg(test)]
             if let Some(stall) = before_listing {
@@ -138,6 +151,11 @@ impl CacheDiskAdmissionHandle {
     }
 
     async fn first_refresh(&self) -> Result<(), String> {
+        // With volumes off the start takes one look and waits for it, however
+        // long it takes.
+        if !self.counts_volumes() {
+            return refresh_cache_disk_admission_once(self, CacheDiskRefreshKind::Periodic).await;
+        }
         let monitor = Arc::clone(&self.monitor);
         tokio::task::spawn_blocking(move || monitor.refresh_first(FIRST_VOLUME_LISTING_WAIT))
             .await
@@ -211,9 +229,19 @@ pub async fn refresh_cache_disk_admission_once(
     handle: &CacheDiskAdmissionHandle,
     kind: CacheDiskRefreshKind,
 ) -> Result<(), String> {
+    #[cfg(test)]
+    handle.looks.fetch_add(1, Ordering::SeqCst);
     tokio::task::spawn_blocking({
         let monitor = Arc::clone(&handle.monitor);
-        move || monitor.refresh(kind)
+        #[cfg(test)]
+        let before_look = handle.before_look.clone();
+        move || {
+            #[cfg(test)]
+            if let Some(stall) = before_look {
+                let _ = stall.lock().unwrap_or_else(|e| e.into_inner()).recv();
+            }
+            monitor.refresh(kind)
+        }
     })
     .await
     .map_err(|error| format!("disk admission refresh task failed: {error}"))?
@@ -257,7 +285,12 @@ async fn run_cache_disk_admission_refresh_loop<F>(
             }
         }
     };
-    tokio::join!(probes, listings);
+    // With volumes off there is nothing to list, and the probe is the only look.
+    if handle.counts_volumes() {
+        tokio::join!(probes, listings);
+    } else {
+        probes.await;
+    }
     tracing::debug!(name, "cache disk admission refresh loop stopped");
 }
 

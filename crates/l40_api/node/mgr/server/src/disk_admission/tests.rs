@@ -701,10 +701,90 @@ async fn node_reading(
     admission
 }
 
-/// With volumes off the node publishes what it published before volumes were
-/// counted, at every level of free space, also over files left in the folder.
+const FULL: &str = "disk_available_below_threshold";
+const LOW: &str = "disk_available_warning";
+const OPEN: &str = "disk_open";
+const ADMITTED: &str = "admitted";
+
+/// From `free` GiB up to the next row: the published state and reason, and what
+/// the door answers a new sandbox.
+type Answer = (
+    u64,
+    ProtoCacheDiskAdmissionState,
+    &'static str,
+    &'static str,
+);
+
+/// What a node answered before volumes were counted, on a disk of `total` GiB
+/// with or without a btrfs reading. Printed from that code, not worked out here.
+fn answers_without_volume_accounting() -> [(u64, bool, Vec<Answer>); 6] {
+    use ProtoCacheDiskAdmissionState::{Full, Ready, Warning};
+    [
+        (
+            100,
+            false,
+            vec![
+                (0, Full, FULL, FULL),
+                (5, Warning, LOW, FULL),
+                (10, Ready, OPEN, FULL),
+                (13, Ready, OPEN, ADMITTED),
+            ],
+        ),
+        (
+            100,
+            true,
+            vec![
+                (0, Full, FULL, FULL),
+                (50, Ready, OPEN, FULL),
+                (58, Ready, OPEN, ADMITTED),
+            ],
+        ),
+        (
+            500,
+            false,
+            vec![
+                (0, Full, FULL, FULL),
+                (25, Warning, LOW, FULL),
+                (33, Warning, LOW, LOW),
+                (50, Ready, OPEN, ADMITTED),
+            ],
+        ),
+        (
+            500,
+            true,
+            vec![
+                (0, Full, FULL, FULL),
+                (50, Ready, OPEN, FULL),
+                (58, Ready, OPEN, ADMITTED),
+            ],
+        ),
+        (
+            1024,
+            false,
+            vec![
+                (0, Full, FULL, FULL),
+                (52, Warning, LOW, FULL),
+                (60, Warning, LOW, LOW),
+                (103, Ready, OPEN, ADMITTED),
+            ],
+        ),
+        (
+            1024,
+            true,
+            vec![
+                (0, Full, FULL, FULL),
+                (52, Warning, LOW, FULL),
+                (60, Warning, LOW, LOW),
+                (103, Ready, OPEN, ADMITTED),
+            ],
+        ),
+    ]
+}
+
+/// With volumes off the node answers as it did before volumes were counted, at
+/// every level of free space, also over files left in the folder.
 #[tokio::test]
-async fn with_volumes_off_the_published_status_counts_free_space_only() {
+async fn with_volumes_off_the_node_answers_from_free_space_only() {
     let empty = tempfile::tempdir().unwrap();
     let left = tempfile::tempdir().unwrap();
     std::fs::create_dir(left.path().join("left")).unwrap();
@@ -712,7 +792,6 @@ async fn with_volumes_off_the_published_status_counts_free_space_only() {
         .unwrap()
         .set_len(2048 * GIB)
         .unwrap();
-    let config = CacheDiskAdmissionConfig::default();
     let usage = pplx_space_btrfs::FilesystemUsage {
         device_unallocated_bytes: 10 * GIB,
         metadata_total_bytes: 2 * GIB,
@@ -721,45 +800,46 @@ async fn with_volumes_off_the_published_status_counts_free_space_only() {
         data_used_bytes: 50 * GIB,
     };
     let mut on_differs = 0;
-    for total in [100, 500, 1024] {
-        for btrfs in [None, Some(usage)] {
-            let mut measurement = pplx_space_node_disk_admission::CacheDiskMeasurement {
-                status: pplx_space_host_linux::disk::DiskStatus {
-                    total_bytes: total * GIB,
-                    free_bytes: 0,
-                    available_bytes: 0,
-                },
-                btrfs,
-            };
-            let mut off = node_reading(left.path(), false, measurement).await;
-            let mut on_left = node_reading(left.path(), true, measurement).await;
-            let mut on_empty = node_reading(empty.path(), true, measurement).await;
-            for free in 0..=total {
-                measurement.status.free_bytes = free * GIB;
-                measurement.status.available_bytes = free * GIB;
-                for node in [&mut off, &mut on_left, &mut on_empty] {
-                    node.handle.listing_probe = Some(measurement);
-                    list(node).await;
-                }
-                // The evaluation of free space alone, which volumes do not touch.
-                let real = cache_disk_status_from_decision(
-                    &pplx_space_node_disk_admission::evaluate_cache_disk_measurement(
-                        config,
-                        measurement,
-                        0,
-                    ),
-                );
-                let case = format!("{free} of {total} GiB, btrfs {}", btrfs.is_some());
-                assert_eq!(off.cache_disk_status(), real, "{case}");
-                assert_eq!(on_empty.cache_disk_status(), real, "{case}");
-                on_differs += u64::from(on_left.cache_disk_status() != real);
+    for (total, btrfs, answers) in answers_without_volume_accounting() {
+        let mut measurement = pplx_space_node_disk_admission::CacheDiskMeasurement {
+            status: pplx_space_host_linux::disk::DiskStatus {
+                total_bytes: total * GIB,
+                free_bytes: 0,
+                available_bytes: 0,
+            },
+            btrfs: btrfs.then_some(usage),
+        };
+        let mut off = node_reading(left.path(), false, measurement).await;
+        let mut on_left = node_reading(left.path(), true, measurement).await;
+        let mut on_empty = node_reading(empty.path(), true, measurement).await;
+        for free in 0..=total {
+            measurement.status.free_bytes = free * GIB;
+            measurement.status.available_bytes = free * GIB;
+            for node in [&mut off, &mut on_left, &mut on_empty] {
+                node.handle.listing_probe = Some(measurement);
+                list(node).await;
             }
-            assert_eq!(
-                outcome(off.reserve_volume_attach(GIB)),
-                "volumes_off",
-                "{total} GiB"
-            );
+            let &(_, state, reason, door) = answers.iter().rfind(|row| row.0 <= free).unwrap();
+            let said = (state as i32, reason.to_string());
+            let answered = match door {
+                ADMITTED => ADMITTED.to_string(),
+                name => format!("node disk admission rejected prepare_sandbox: {name}"),
+            };
+            let case = format!("{free} of {total} GiB, btrfs {btrfs}");
+            for node in [&off, &on_empty] {
+                assert_eq!(published(node), said, "{case}");
+                let asked = node.reserve(DiskAllocationOperation::PrepareSandbox, None);
+                let asked =
+                    asked.map_or_else(|s| s.message().to_string(), |_| ADMITTED.to_string());
+                assert_eq!(asked, answered, "{case}");
+            }
+            on_differs += u64::from(published(&on_left) != said);
         }
+        assert_eq!(
+            outcome(off.reserve_volume_attach(GIB)),
+            "volumes_off",
+            "{total} GiB"
+        );
     }
     // The same files do change what a node with volumes on publishes.
     assert!(on_differs > 0);
