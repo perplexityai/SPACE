@@ -60,6 +60,9 @@ pub enum ParentError {
         declared: Uuid,
         below: Uuid,
     },
+    /// The oldest layer names a parent: the layers under it are not in the list.
+    #[error("the oldest layer names the parent {declared}: the layers under it are missing")]
+    BaseNamesParent { declared: Uuid },
 }
 
 /// Why the open of a sparse upper refuses a record of its index file that has a place in

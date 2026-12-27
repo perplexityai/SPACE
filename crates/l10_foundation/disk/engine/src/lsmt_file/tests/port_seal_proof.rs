@@ -9,7 +9,7 @@ use crate::lsmt_file::error::{FileError, ParentError, SealError};
 use crate::lsmt_file::io::virtual_file::VirtualFile;
 use crate::lsmt_file::{
     LSMTFile, RwLayout, SealProof, SealedLayer, is_lsmt, open_file_index, open_file_ro,
-    open_files_ro, open_files_ro_unchecked,
+    open_files_ro, open_files_ro_unchecked, stack_files,
 };
 use crate::lsmt_index::format::{DiskSegmentMapping, HeaderTrailer};
 use crate::lsmt_index::index::SegmentMapping;
@@ -263,9 +263,8 @@ async fn assert_chain_refused(layers: &[SealedLayer], want: ParentError) {
 #[tokio::test]
 async fn open_files_ro_takes_only_layers_that_name_the_layer_under_them() {
     let dir = TempDir::new().unwrap();
-    let [absent, a, b, c] = [(); 4].map(|()| Uuid::now_v7());
-    // The parent of the oldest layer is not read.
-    let base = link(&dir, "base", a, Some(absent));
+    let [a, b, c] = [(); 3].map(|()| Uuid::now_v7());
+    let base = link(&dir, "base", a, None);
     let mid = link(&dir, "mid", b, Some(a));
     let top = link(&dir, "top", c, Some(b));
     open_files_ro(&[base.clone(), mid.clone(), top.clone()])
@@ -293,11 +292,32 @@ async fn open_files_ro_takes_only_layers_that_name_the_layer_under_them() {
     // The order is wrong.
     assert_chain_refused(
         &[mid, base, top],
-        ParentError::LayerMismatch {
-            layer: 1,
-            declared: absent,
-            below: b,
-        },
+        ParentError::LayerNamesNoParent { layer: 1 },
     )
     .await;
+}
+
+#[tokio::test]
+async fn the_checked_opens_refuse_a_chain_whose_base_is_missing() {
+    let dir = TempDir::new().unwrap();
+    let [a, b, c] = [(); 3].map(|()| Uuid::now_v7());
+    let mid = link(&dir, "mid", b, Some(a));
+    let top = link(&dir, "top", c, Some(b));
+    let want = ParentError::BaseNamesParent { declared: a };
+    for layers in [vec![mid.clone()], vec![mid.clone(), top.clone()]] {
+        assert_chain_refused(&layers, want.clone()).await;
+
+        let lower = open_files_ro_unchecked(&layers).await.unwrap();
+        let newest = lower.get_uuid(0).unwrap();
+        let upper = Upper::created_over(RwLayout::LogStructured, MIB, newest).await;
+        let paths = [upper.data_path(), upper.index_path()];
+        let before = paths.clone().map(|path| std::fs::read(path).unwrap());
+        let file = upper.open(vec![]).await.unwrap();
+        let err = refused(stack_files(file, &lower).await.map(drop));
+        assert_eq!(err.downcast_ref(), Some(&want));
+        assert!(paths.map(|path| std::fs::read(path).unwrap()) == before);
+    }
+    // A nil parent names no layer.
+    let nil = link(&dir, "nil", a, Some(Uuid::nil()));
+    open_files_ro(&[nil, mid, top]).await.unwrap();
 }
