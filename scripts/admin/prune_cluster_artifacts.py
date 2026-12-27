@@ -761,24 +761,26 @@ def present_volume_tables(args: argparse.Namespace) -> frozenset[str]:
 
 def volume_held_sandboxes(
     args: argparse.Namespace,
-    sandbox_ids: Iterable[str],
+    sandbox_ids: Iterable[str] | None,
     tables: frozenset[str] | None = None,
 ) -> set[str]:
-    """Those of the sandboxes that have an open volume attachment or mount.
+    """Those of the sandboxes (all, with None) with an open volume attachment or mount.
 
     Deleting one here would drop the sandbox while a volume, and maybe the only
     copy of its unsaved writes, still depends on it. It is deleted through the
     API instead.
     """
-    ids = ",".join(parse_uuid(sandbox_id) for sandbox_id in sandbox_ids)
-    if not ids:
-        return set()
+    asked = ""
+    if sandbox_ids is not None:
+        ids = ",".join(parse_uuid(sandbox_id) for sandbox_id in sandbox_ids)
+        if not ids:
+            return set()
+        # A join against the ids, not `= ANY`: that looks an index up once for each id.
+        asked = f" AND sandbox_id IN (SELECT unnest({sql_literal('{' + ids + '}')}::uuid[]))"
     if tables is None:
         tables = present_volume_tables(args)
-    # A join against the ids, not `= ANY`: that looks an index up once for each id.
-    asked = f"sandbox_id IN (SELECT unnest({sql_literal('{' + ids + '}')}::uuid[]))"
     selects = [
-        f"SELECT sandbox_id::text AS sandbox_id FROM {table}\nWHERE {still_open} AND {asked}"
+        f"SELECT sandbox_id::text AS sandbox_id FROM {table}\nWHERE {still_open}{asked}"
         for table, still_open in (
             ("volume_attachments", "detached_at IS NULL"),
             ("volume_mounts", "TRUE"),
@@ -866,6 +868,14 @@ writer_cutoffs AS (
     ) a
     GROUP BY a.sandbox_id
 )"""
+
+
+def limit_cuts(args: argparse.Namespace, listed: int) -> bool:
+    """Whether the limit may have left sandboxes out of a list of this length.
+
+    Only then is it worth sending the listed ids to ask which are held.
+    """
+    return 0 < effective_oldest_limit(args) <= listed
 
 
 def old_generation_rows(
@@ -1717,7 +1727,10 @@ ORDER BY s.updated_at, s.id
 {oldest_limit_clause(args)}
 """
     rows = psql_csv_query(args, query)
-    held = volume_held_sandboxes(args, [row["sandbox_id"] for row in rows], tables)
+    held: set[str] = set()
+    if rows:
+        ids = [row["sandbox_id"] for row in rows] if limit_cuts(args, len(rows)) else None
+        held = volume_held_sandboxes(args, ids, tables)
     for row in rows:
         if row["sandbox_id"] in held:
             row["volume_hold"] = "open_volume_attachment_or_mount"
@@ -2160,7 +2173,11 @@ def run_old_sandboxes(args: argparse.Namespace, *, node_cache_only: bool = False
 
     if node_cache_only:
         # Asked again: an attach may have followed the listing.
-        held = volume_held_sandboxes(args, [c.sandbox_id for c in selected], tables)
+        held = set()
+        if selected:
+            cut = limit_cuts(args, len(raw_candidate_rows))
+            ids = [c.sandbox_id for c in selected] if cut else None
+            held = volume_held_sandboxes(args, ids, tables)
         selected = [c for c in selected if c.sandbox_id not in held]
         node_results = run_node_cleanup(args, selected)
         write_csv(

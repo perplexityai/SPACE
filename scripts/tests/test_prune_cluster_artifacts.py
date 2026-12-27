@@ -1222,6 +1222,15 @@ class PruneClusterArtifactsTests(unittest.TestCase):
                 self.assertEqual(
                     prune.volume_held_sandboxes(args, [held, plain]), {held}
                 )
+                # With no limit all are candidates, and the marks are the same.
+                args.oldest_limit = 0
+                self.assertEqual(
+                    [
+                        (row["sandbox_id"], "volume_hold" in row)
+                        for row in prune.sandbox_candidate_rows(args, cutoff)
+                    ],
+                    [(held, True), (plain, False), (outside, True)],
+                )
                 deleted = prune.delete_sandbox_batch(
                     args,
                     [sandbox_candidate(i) for i in (held, plain, outside)],
