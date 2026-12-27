@@ -1724,3 +1724,22 @@ async fn a_tree_with_something_mounted_below_its_directory_is_left() {
         );
     }
 }
+
+/// A mount can be below the depth at which the look for it stops.
+#[tokio::test]
+async fn a_delete_whose_look_for_mounts_did_not_finish_writes_no_mark() {
+    let rig = Rig::new();
+    let (supervisor, _) = rig.start().await;
+    let spec = rig.spec(1);
+    supervisor.serve(spec.clone()).await.unwrap();
+    supervisor.stop(spec.id, StopMode::Forced).await.unwrap();
+    let directory = rig.config.directory_of(spec.id);
+    let mut path = directory.clone();
+    // Deeper than the look and the removal go.
+    path.extend(std::iter::repeat_n("d", 600));
+    std::fs::create_dir_all(path).unwrap();
+    let before = std::fs::read(directory.join(RECORD_FILE)).unwrap();
+    let refused = supervisor.forget(spec.id, ForgetMode::VolumeDeleted).await;
+    assert!(matches!(refused, Err(Error::Removal { .. })), "{refused:?}");
+    assert_eq!(std::fs::read(directory.join(RECORD_FILE)).unwrap(), before);
+}

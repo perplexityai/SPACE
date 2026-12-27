@@ -205,6 +205,7 @@ pub(crate) enum Step {
     ForgetDeviceEnded,
     ForgetRemoved,
     SyncServeTaken,
+    SyncJoins,
     SyncAsked,
     SyncFailed,
     SyncLooked,
@@ -271,6 +272,9 @@ pub(crate) struct Entry {
     pub(crate) held: Option<Arc<Hold>>,
     /// The last sync of the device.
     pub(crate) job: Option<Job>,
+    /// The rests that wait for the syncs or write their mark. No new sync is
+    /// taken while there is one.
+    pub(crate) resting: u32,
     /// The last end of the device.
     ending: Option<Ending>,
     /// Set when a flush of this serve failed, before the record says so.
@@ -300,6 +304,7 @@ impl Entry {
             state,
             held: None,
             job: None,
+            resting: 0,
             ending: None,
             flush_failed: false,
             failure_recorded: false,

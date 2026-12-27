@@ -18,7 +18,9 @@ own process as a library.
   of the volume runs. The record goes after every other file, no symlink is
   followed and no mount is entered. With a mount on the volume's directory or
   inside its tree when the start looks through it, nothing of that tree is
-  removed, its record stays and the report names the mount point. A directory
+  removed, its record stays and the report names the mount point. A delete
+  writes no mark on the record when the look for mounts finds one or cannot
+  finish. A directory
   of this boot that is not marked, one with a record that cannot be read and one
   with no record stay. One with no record that holds `flush-failed` is listed by
   name in the `StartReport`. Only after that do `serve` and `local_layers`
@@ -101,6 +103,9 @@ own process as a library.
   was noted, the record gets the mark. A write file that holds writes changes nothing.
   `stop` never writes the mark. The caller writes a seal's change to the
   record before it calls `rest`. The mark waits for every sync in flight.
+  Once the rest's own sync has ended, the volume takes no new sync until the
+  call returns; one refused so is not in time. A rest that wrote its mark lets
+  go of the open device.
 - A serve of a record at rest takes its place, after the host said that the
   program is gone and the old device was ended. The device ID stays, the tag
   is new, and the old write file and the layer files that the new record does

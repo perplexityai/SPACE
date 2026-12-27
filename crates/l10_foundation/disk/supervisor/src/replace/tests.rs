@@ -2435,3 +2435,65 @@ async fn a_rest_waits_for_a_sync_in_flight_after_the_device_is_let_go() {
     sync.await.unwrap().unwrap();
     assert!(!rig.record(volume).unwrap().at_rest);
 }
+
+/// A sync call that has read the record and not yet begun its device sync.
+async fn sync_before_it_joins(
+    supervisor: &Supervisor,
+    volume: Uuid,
+) -> JoinHandle<Result<Synced, Error>> {
+    let reached = stop_at(supervisor, Cut::SyncJoins);
+    let one = supervisor.clone();
+    let sync = tokio::spawn(async move { one.sync_device(volume, Duration::MAX).await });
+    reached.notified().await;
+    *lock(&supervisor.inner.stop_at) = None;
+    sync
+}
+
+#[tokio::test]
+async fn a_sync_that_comes_to_its_device_during_or_after_a_rest_does_not_run() {
+    // Where the rest stands when the sync goes on; `None` is after its end.
+    for stopped_at in [Some(Cut::RestAsked), None] {
+        let rig = Rig::new();
+        let (supervisor, _) = rig.start().await;
+        let spec = rig.spec(1);
+        supervisor.serve(spec.clone()).await.unwrap();
+        let volume = spec.id;
+        let late = sync_before_it_joins(&supervisor, volume).await;
+        let reached = stopped_at.map(|step| stop_at(&supervisor, step));
+        let one = supervisor.clone();
+        let rest = tokio::spawn(async move { one.rest(volume, 10 * SECOND).await });
+        let (synced, rested) = match reached {
+            Some(reached) => {
+                reached.notified().await;
+                *lock(&supervisor.inner.stop_at) = None;
+                // The sync waited first, so it is the one that goes on.
+                supervisor.inner.go.notify_one();
+                let synced = late.await.unwrap().unwrap();
+                supervisor.inner.go.notify_one();
+                (synced, rest.await.unwrap().unwrap())
+            }
+            None => {
+                let rested = rest.await.unwrap().unwrap();
+                supervisor.inner.go.notify_one();
+                (late.await.unwrap().unwrap(), rested)
+            }
+        };
+        assert_eq!(synced, Synced::NotInTime, "{stopped_at:?}");
+        assert_eq!(rested, Rested::AtRest, "{stopped_at:?}");
+        // The sync of the rest is the only one that asked the device.
+        assert_eq!(rig.sync.syncs.asked.load(SeqCst), 1, "{stopped_at:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_rest_that_ended_without_its_mark_lets_syncs_run_again() {
+    let rig = Rig::new();
+    let (supervisor, _) = rig.start().await;
+    let spec = rig.spec(1);
+    supervisor.serve(spec.clone()).await.unwrap();
+    assert!(rig.host.stand_in(spec.id).guest_write());
+    let held = supervisor.rest(spec.id, SECOND).await.unwrap();
+    assert_eq!(held, Rested::HoldsWrites);
+    let synced = supervisor.sync_device(spec.id, SECOND).await.unwrap();
+    assert_eq!(synced, Synced::Done);
+}

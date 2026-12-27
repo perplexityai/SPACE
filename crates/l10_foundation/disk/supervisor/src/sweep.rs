@@ -39,9 +39,7 @@ use pplx_space_disk_record::{
     FLUSH_FAILED_FILE, FailReason, LOCK_FILE, PENDING_FILE, Phase, RECORD_DELETED_FILE,
     RECORD_FILE, Record, RecordDir, RecordError,
 };
-use pplx_space_nofollow_fs::same_mount::{
-    Limits, SameMountError, Visit, look, open_dir_same_mount, remove_tree,
-};
+use pplx_space_nofollow_fs::same_mount::{Limits, Visit, look, open_dir_same_mount, remove_tree};
 use pplx_space_procfs::fdinfo::parse_fdinfo_mount_id;
 use uuid::Uuid;
 
@@ -502,8 +500,9 @@ fn not_looked(error: &io::Error) -> Halt {
 }
 
 /// Refuses a tree with a filesystem mounted on it or below it, before its
-/// record is marked deleted: the removal would not enter it. Another failure
-/// of the look below the top is left to the removal.
+/// record is marked deleted: the removal would not enter it. A look that did
+/// not go through the whole tree refuses too: a mount can be below where it
+/// stopped.
 pub(crate) async fn refuse_mounted(inner: &Inner, volume: Uuid) -> Result<(), Error> {
     let (volumes, name) = (inner.config.volumes_root.clone(), volume.to_string());
     let looked = blocking(move || {
@@ -512,10 +511,8 @@ pub(crate) async fn refuse_mounted(inner: &Inner, volume: Uuid) -> Result<(), Er
         }
         let flags = DIRECTORY.difference(OFlag::O_NOFOLLOW);
         let above = File::from(open(&volumes, flags, Mode::empty())?);
-        match look(&above, name.as_ref(), &Limits::default()) {
-            Err(error @ SameMountError::Mounted { .. }) => Err(io::Error::other(error)),
-            _ => Ok(()),
-        }
+        let found = look(&above, name.as_ref(), &Limits::default());
+        found.map(drop).map_err(io::Error::other)
     });
     let looked: io::Result<()> = looked.await?;
     looked.map_err(|source| Error::Removal { volume, source })

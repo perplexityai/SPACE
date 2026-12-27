@@ -9,6 +9,7 @@ use uuid::Uuid;
 
 use crate::control::{ControlError, RestAnswer};
 use crate::supervisor::{Inner, NO_ANSWER, Step, blocking, record_error, same_serve};
+use crate::sync::Shut;
 use crate::{
     DeviceEnd, Endpoint, Error, Supervisor, Synced, VolumeSpec, VolumeState, Why, after, within,
 };
@@ -167,6 +168,9 @@ impl Supervisor {
             Synced::NotKnown => return Ok(Rested::NotKnown),
             Synced::Failed(reason) => return Ok(Rested::Failed(reason)),
         }
+        // No sync is taken from here until this call ends: one that hangs
+        // must not hold back the mark of a program that came to rest.
+        let _shut = Shut::new(inner, volume);
         let Some(_held) = within(deadline, gate.lock()).await else {
             return Ok(Rested::NotInTime);
         };
@@ -216,7 +220,8 @@ impl Supervisor {
             .entries()
             .get(&volume)
             .and_then(|entry| entry.held.clone());
-        let quiet = inner.quiet_syncs(volume, serve, hold.as_deref(), self.changes());
+        let changes = self.changes();
+        let quiet = inner.quiet_syncs(volume, serve, hold.as_deref(), changes);
         let Some(_turn) = within(after(remaining()), quiet).await else {
             return Ok(Rested::NotInTime);
         };
@@ -236,7 +241,13 @@ impl Supervisor {
         }
         // The record refuses a write file that is not its own.
         let mark = move |dir: &RecordDir| dir.rest(&record.identity(), write);
-        inner.change(&writing, volume, false, mark).await?;
+        let marked = inner.change(&writing, volume, false, mark).await;
+        // A sync that has not joined yet finds no device to ask: the program
+        // takes no write. It stays for a retry when the record has no mark.
+        if !matches!(inner.read(volume).await, Ok(Some(now)) if !now.at_rest) {
+            inner.let_go(volume);
+        }
+        marked?;
         inner.at(Step::RestRecorded).await;
         Ok(Rested::AtRest)
     }
