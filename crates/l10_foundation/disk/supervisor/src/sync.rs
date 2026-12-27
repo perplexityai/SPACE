@@ -18,7 +18,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use nix::sys::stat::{major, minor};
 use pplx_space_disk_record::{FailReason, NewWrite, Phase, Record, RecordDir, SealedLayer};
-use tokio::sync::{Mutex, oneshot, watch};
+use tokio::sync::{Mutex, MutexGuard, oneshot, watch};
 use tokio::time::Instant;
 use uuid::Uuid;
 
@@ -696,6 +696,55 @@ impl Inner {
             answer.send_replace(ran);
         });
         Some(job)
+    }
+
+    /// Waits until no sync can still lose a flush of `serve` unseen: each
+    /// that runs has ended, or has noted its failure. A sync that fails
+    /// waits for the volume's lock to write it, so a caller that holds the
+    /// lock is woken by the note. The guard of `hold`, the volume's open
+    /// device, keeps the next sync from beginning; with a failure noted there
+    /// is none. `changes` is [`Supervisor::changes`].
+    pub(crate) async fn quiet_syncs<'a>(
+        &self,
+        volume: Uuid,
+        serve: ServeId,
+        hold: Option<&'a Hold>,
+        mut changes: watch::Receiver<u64>,
+    ) -> Option<MutexGuard<'a, ()>> {
+        // The syncs of earlier serves of the same write file count too. Those
+        // of this serve take turns at `hold`.
+        let earlier: Vec<Job> = {
+            let entries = self.entries();
+            let entry = entries.get(&volume);
+            let counts =
+                |of: ServeId| of != serve && entry.is_some_and(|entry| entry.takes_failure_of(of));
+            let syncing = self.syncing();
+            let found = syncing
+                .iter()
+                .filter(|(v, of, _)| *v == volume && counts(*of));
+            found.map(|(_, _, job)| job.clone()).collect()
+        };
+        let quiet = async {
+            for mut job in earlier {
+                while runs_sync(&job) && job.changed().await.is_ok() {}
+            }
+            match hold {
+                Some(hold) => Some(hold.turn.lock().await),
+                None => None,
+            }
+        };
+        let failed = async {
+            while !self.flush_failed(volume, serve) {
+                if changes.changed().await.is_err() {
+                    break;
+                }
+            }
+        };
+        tokio::select! {
+            biased;
+            () = failed => None,
+            turn = quiet => turn,
+        }
     }
 
     /// Whether the volume still holds `hold`. Its sync begins then, and a

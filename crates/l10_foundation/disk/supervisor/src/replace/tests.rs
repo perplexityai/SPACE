@@ -2627,3 +2627,38 @@ async fn a_forget_of_a_kept_volume_loses_to_a_serve_that_comes_while_it_waits() 
     let record = rig.record(spec.id).unwrap();
     assert_eq!(record.phase, Phase::Serving);
 }
+
+/// A sync that began while the rest was on its way can still lose a flush:
+/// the mark waits for it, and its failure wins.
+#[tokio::test]
+async fn a_rest_waits_for_a_sync_in_flight_and_its_failure_wins() {
+    let rig = Rig::new();
+    let (supervisor, _) = rig.start().await;
+    let spec = rig.spec(1);
+    supervisor.serve(spec.clone()).await.unwrap();
+    rig.sync.syncs.held.store(true, SeqCst);
+    let (one, volume) = (supervisor.clone(), spec.id);
+    let rest = tokio::spawn(async move { one.rest(volume, 10 * SECOND).await });
+    while rig.sync.syncs.asked.load(SeqCst) < 1 {
+        tokio::task::yield_now().await;
+    }
+    let two = supervisor.clone();
+    let sync = tokio::spawn(async move { two.sync_device(volume, Duration::MAX).await });
+    settle().await;
+    // The sync of the rest ends well; the one behind it hangs.
+    rig.sync.syncs.release.notify_one();
+    while rig.sync.syncs.asked.load(SeqCst) < 2 {
+        tokio::task::yield_now().await;
+    }
+    tokio::time::sleep(SECOND / 5).await;
+    assert!(!rig.record(volume).unwrap().at_rest);
+    assert!(!rest.is_finished());
+    rig.sync.syncs.fail.store(true, SeqCst);
+    rig.sync.syncs.release.notify_one();
+    let rested = rest.await.unwrap().unwrap();
+    assert_eq!(rested, Rested::Failed(FailReason::FlushFailed));
+    sync.await.unwrap().unwrap();
+    let record = rig.record(volume).unwrap();
+    assert_eq!(record.phase, Phase::Failed(FailReason::FlushFailed));
+    assert!(!record.at_rest);
+}
