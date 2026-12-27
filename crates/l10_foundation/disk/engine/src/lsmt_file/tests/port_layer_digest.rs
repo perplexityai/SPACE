@@ -3,11 +3,11 @@
 use super::port_readonly::write_layer;
 use super::port_readwrite_open::{MIB, Upper, assert_message, refused};
 use super::port_readwrite_write::{LAYOUTS, pattern};
-use super::sealed::{open_file_ro};
+use super::sealed::open_file_ro;
 use crate::lsmt_file::backend::local::LocalFile;
 use crate::lsmt_file::error::Result;
 use crate::lsmt_file::io::virtual_file::VirtualFile;
-use crate::lsmt_file::{meta_sha256};
+use crate::lsmt_file::meta_sha256;
 use async_trait::async_trait;
 use bytes::Bytes;
 use sha2::{Digest, Sha256};

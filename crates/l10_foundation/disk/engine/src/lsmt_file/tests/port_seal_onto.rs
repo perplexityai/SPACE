@@ -12,7 +12,8 @@ use crate::lsmt_file::io::virtual_file::VirtualFile;
 use crate::lsmt_file::stack::stack_files_from;
 use crate::lsmt_file::{
     LSMTFile, LSMTFileType, LSMTReadOnlyFile, LayerInfo, MAX_STACK_LAYERS, RwLayout,
-    create_file_rw, open_file_rw, stack_files, stack_files_unchecked, undo_unfinished_seal};
+    create_file_rw, open_file_rw, stack_files, stack_files_unchecked, undo_unfinished_seal,
+};
 use crate::lsmt_index::format::HeaderTrailer;
 use crate::lsmt_index::index::ReadOnlyIndex;
 use async_trait::async_trait;

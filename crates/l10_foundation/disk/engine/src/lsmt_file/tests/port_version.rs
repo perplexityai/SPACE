@@ -7,8 +7,9 @@ use super::sealed::{open_file_index, open_file_ro, open_files_ro};
 use crate::lsmt_file::error::{FileError, FileErrorKind};
 use crate::lsmt_file::io::virtual_file::VirtualFile;
 use crate::lsmt_file::{
-    RwLayout, UnknownVersionError, create_file_rw, is_lsmt, meta_sha256, read_rw_parent_uuid, undo_unfinished_seal,
-    validate_rw_header_pair_paths};
+    RwLayout, UnknownVersionError, create_file_rw, is_lsmt, meta_sha256, read_rw_parent_uuid,
+    undo_unfinished_seal, validate_rw_header_pair_paths,
+};
 use std::error::Error;
 use std::fs;
 use std::iter::successors;
