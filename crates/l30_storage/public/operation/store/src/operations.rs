@@ -1660,17 +1660,12 @@ pub async fn scrub_finished_payload_path(
 
 /// Up to `limit` finished operations past their `gc_after` by the database
 /// clock, earliest first.
-///
-/// An operation that still lists a volume release
-/// ([`remember_volume_releases`]) is not one of them: it is the only record
-/// of the node.
 pub async fn due_for_gc(executor: impl Executor<'_>, limit: i64) -> Result<Vec<Uuid>, DbError> {
     Ok(sqlx::query_scalar::<_, Uuid>(sql!(
         "SELECT operation_id
          FROM public_operations
          WHERE state IN ($2, $3, $4, $5)
            AND gc_after <= NOW()
-           AND payload_json -> 'volume_releases' IS NULL
          ORDER BY gc_after ASC, operation_id ASC
          LIMIT $1"
     ))
@@ -1681,166 +1676,6 @@ pub async fn due_for_gc(executor: impl Executor<'_>, limit: i64) -> Result<Vec<U
     .bind(OperationState::Expired.as_str())
     .fetch_all(executor.into_sqlx())
     .await?)
-}
-
-/// A node that has to release a volume of a deleted sandbox.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct VolumeRelease {
-    pub volume_id: Uuid,
-    pub node_id: Uuid,
-    /// The attachment through which the node held the volume.
-    pub attachment_id: Uuid,
-}
-
-/// The `target_id` values an operation on one of `sandbox_ids` is recorded
-/// under: an id of each in both its forms.
-fn sandbox_targets(sandbox_ids: &[SandboxId]) -> Vec<String> {
-    sandbox_ids
-        .iter()
-        .flat_map(|&id| [PublicSandboxId::from(id).to_string(), id.to_string()])
-        .collect()
-}
-
-/// Add `releases` to the ones the operation `operation_id` lists, in its
-/// payload. Call it before the transaction that ends the volumes' attachments:
-/// after it, nothing else names the node of a volume that was never saved.
-/// Adding one again changes nothing, and nothing is taken off the list here.
-///
-/// The operation must be a delete or a kill of `sandbox_id`, the sandbox of
-/// each attachment listed: [`volume_releases`] reads no other. Fails for any
-/// other operation and for none, so that a list is never lost unseen.
-pub async fn remember_volume_releases(
-    executor: impl Executor<'_>,
-    operation_id: Uuid,
-    sandbox_id: SandboxId,
-    releases: &[VolumeRelease],
-) -> Result<(), DbError> {
-    if releases.is_empty() {
-        return Ok(());
-    }
-    let volumes: Vec<Uuid> = releases.iter().map(|release| release.volume_id).collect();
-    let nodes: Vec<Uuid> = releases.iter().map(|release| release.node_id).collect();
-    let attachments: Vec<Uuid> = releases
-        .iter()
-        .map(|release| release.attachment_id)
-        .collect();
-    let listed = sqlx::query(sql!(
-        "UPDATE public_operations o
-            SET payload_json = jsonb_set(o.payload_json, '{volume_releases}', (
-                    SELECT jsonb_agg(DISTINCT e)
-                      FROM (SELECT jsonb_array_elements(
-                                       COALESCE(o.payload_json -> 'volume_releases', '[]')) AS e
-                             UNION ALL
-                            SELECT jsonb_build_object(
-                                       'volume_id', v, 'node_id', n, 'attachment_id', a)
-                              FROM UNNEST($2::UUID[], $3::UUID[], $4::UUID[]) AS t (v, n, a)
-                           ) AS all_of
-                ))
-          WHERE o.operation_id = $1
-            AND o.target_type = 'sandbox'
-            AND o.target_id = ANY($5)
-            AND o.kind IN ('delete_sandbox', 'kill_sandbox')"
-    ))
-    .bind(operation_id)
-    .bind(volumes)
-    .bind(nodes)
-    .bind(attachments)
-    .bind(sandbox_targets(&[sandbox_id]))
-    .execute(executor.into_sqlx())
-    .await?
-    .rows_affected();
-    if listed == 0 {
-        return Err(sqlx::Error::RowNotFound.into());
-    }
-    Ok(())
-}
-
-/// The releases of `volume_id` that the deletes of `sandbox_ids` of `org_id`
-/// list. A release listed on another sandbox is not seen, so a caller passes
-/// every sandbox that had an attachment of the volume, in parts if need be.
-///
-/// Each target is looked up on its own. As one `= ANY` list, the planner took
-/// an index on the organization alone when the table had no statistics, and
-/// read all of its operations.
-pub async fn volume_releases(
-    executor: impl Executor<'_>,
-    org_id: OrgId,
-    sandbox_ids: &[SandboxId],
-    volume_id: Uuid,
-) -> Result<Vec<VolumeRelease>, DbError> {
-    let rows = sqlx::query_as::<_, (Uuid, Uuid)>(sql!(
-        "SELECT DISTINCT (e ->> 'node_id')::UUID, (e ->> 'attachment_id')::UUID
-           FROM UNNEST($2::TEXT[]) AS t (target_id)
-          CROSS JOIN LATERAL (
-                    SELECT payload_json
-                      FROM public_operations
-                     WHERE org_id = $1
-                       AND target_type = 'sandbox'
-                       AND target_id = t.target_id
-                       AND kind IN ('delete_sandbox', 'kill_sandbox')
-                    OFFSET 0
-                ) AS p,
-                jsonb_array_elements(p.payload_json -> 'volume_releases') AS e
-          WHERE jsonb_typeof(p.payload_json -> 'volume_releases') = 'array'
-            AND e ->> 'volume_id' = $3::UUID::TEXT"
-    ))
-    .bind(org_id)
-    .bind(sandbox_targets(sandbox_ids))
-    .bind(volume_id)
-    .fetch_all(executor.into_sqlx())
-    .await?;
-    Ok(rows
-        .into_iter()
-        .map(|(node_id, attachment_id)| VolumeRelease {
-            volume_id,
-            node_id,
-            attachment_id,
-        })
-        .collect())
-}
-
-/// Take `volume_id` off the lists of the operations on `sandbox_ids` of
-/// `org_id`. Only for a volume whose delete has finished: until then a list
-/// may be the only record of its node. Safe to repeat.
-pub async fn forget_volume_releases(
-    executor: impl Executor<'_>,
-    org_id: OrgId,
-    sandbox_ids: &[SandboxId],
-    volume_id: Uuid,
-) -> Result<(), DbError> {
-    // The new list is read from the row being updated, not from a snapshot, so
-    // that two volumes of one operation can be forgotten at the same time.
-    sqlx::query(sql!(
-        "UPDATE public_operations o
-            SET payload_json = COALESCE(
-                    jsonb_set(o.payload_json, '{volume_releases}', (
-                        SELECT jsonb_agg(e)
-                          FROM jsonb_array_elements(o.payload_json -> 'volume_releases') AS e
-                         WHERE e ->> 'volume_id' <> $3::UUID::TEXT)),
-                    o.payload_json - 'volume_releases')
-          WHERE o.operation_id = ANY(ARRAY(
-                    SELECT p.operation_id
-                      FROM UNNEST($2::TEXT[]) AS t (target_id)
-                     CROSS JOIN LATERAL (
-                               SELECT operation_id
-                                 FROM public_operations
-                                WHERE org_id = $1
-                                  AND target_type = 'sandbox'
-                                  AND target_id = t.target_id
-                                  AND kind IN ('delete_sandbox', 'kill_sandbox')
-                               OFFSET 0
-                           ) AS p))
-            AND jsonb_typeof(o.payload_json -> 'volume_releases') = 'array'
-            AND o.payload_json -> 'volume_releases'
-                @> jsonb_build_array(jsonb_build_object('volume_id', $3::UUID))"
-    ))
-    .bind(org_id)
-    .bind(sandbox_targets(sandbox_ids))
-    .bind(volume_id)
-    .execute(executor.into_sqlx())
-    .await?;
-    Ok(())
 }
 
 /// One `(api_product, kind, state)` group of the operations [`backlog`]

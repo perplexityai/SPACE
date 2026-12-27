@@ -126,6 +126,7 @@ impl State {
             .find(|row| row.id == id && !row.ended)?;
         row.ended = true;
         let volume_id = row.volume_id;
+        self.ended_at.insert(id, OffsetDateTime::now_utc());
         // No token above the one in force when a delete was asked.
         if !self
             .rows
@@ -321,6 +322,17 @@ impl State {
         })
     }
 
+    /// The later of the layer's own row and the last end of an attachment of
+    /// the volume that made it.
+    fn last_use(&self, layer: &Layer) -> OffsetDateTime {
+        self.rows
+            .attachments
+            .iter()
+            .filter(|row| row.volume_id.as_uuid() == layer.volume_id)
+            .filter_map(|row| self.ended_at.get(&row.id).copied())
+            .fold(layer.created_at, OffsetDateTime::max)
+    }
+
     fn sweep(&mut self, limit: u32) -> u64 {
         let now = OffsetDateTime::now_utc();
         let mut marked = 0;
@@ -334,7 +346,7 @@ impl State {
                 .filter(|row| {
                     row.layer.delete_requested_at.is_none()
                         && (row.layer.backup_completed_at.is_some()
-                            || now - row.layer.created_at >= UNSTORED_LAYER_GRACE)
+                            || now - self.last_use(&row.layer) >= UNSTORED_LAYER_GRACE)
                 })
                 .map(|row| row.layer.id)
                 .collect();
@@ -363,6 +375,21 @@ impl State {
             row.layer.delete_requested_at = Some(OffsetDateTime::now_utc());
         }
         Release::MarkedForDelete
+    }
+
+    /// [`Self::release`], then on down while the layer below is now unused.
+    /// Returns how many it marked.
+    fn release_down(&mut self, id: Uuid) -> (Release, u64) {
+        let first = self.release(id);
+        let mut marked = 0;
+        let mut next = Some(id);
+        let mut answer = first;
+        while answer == Release::MarkedForDelete {
+            marked += 1;
+            next = next.and_then(|id| self.row(id)?.layer.parent_id);
+            answer = next.map_or(Release::NotFound, |id| self.release(id));
+        }
+        (first, marked)
     }
 
     /// Ends the live saved states that `matches` picks, and releases their
@@ -1210,7 +1237,11 @@ impl State {
             return Err(Refusal::EmptyVmRunId);
         }
         let mut rows = Vec::new();
+        let mut reported = BTreeSet::new();
         for result in results {
+            if !reported.insert(result.mount_id) {
+                return Err(Refusal::BadMountList);
+            }
             let index = self
                 .rows
                 .mounts
@@ -1296,6 +1327,17 @@ impl State {
             return Ok(MountAnswer::AttachmentEnded);
         }
         let of_vm = self.open_of_vm(sandbox_id, vm_run_id);
+        // Every mount of the start: not one still being added to the running VM.
+        if self.live_mounts(sandbox_id).any(|mount| {
+            !reported.contains(&mount.id)
+                && (mount.mounted || !self.added_running.contains(&mount.id))
+                && of_vm.iter().any(|&id| {
+                    self.attachment(id)
+                        .is_some_and(|row| row.volume_id == mount.volume_id)
+                })
+        }) {
+            return Err(Refusal::BadMountList);
+        }
         if failed
             && self
                 .live_mounts(sandbox_id)
@@ -2019,7 +2061,9 @@ impl State {
             if rows.iter().any(|row| row.deleted) {
                 return Ok(SaveOutcome::SavedStateEnded);
             }
-            let same = rows.len() == volumes.len()
+            let named: BTreeSet<_> = volumes.iter().map(|saved| saved.volume_id).collect();
+            let same = named.len() == volumes.len()
+                && rows.len() == volumes.len()
                 && volumes.iter().all(|saved| {
                     rows.iter().any(|row| {
                         row.sandbox_id == sandbox_id
@@ -2932,7 +2976,7 @@ impl VolumeSteps for MemTx {
         self.step(
             "release_layer_if_unused",
             |out| *out == Release::MarkedForDelete,
-            |state| Ok(state.release(id)),
+            |state| Ok(state.release_down(id).0),
         )
     }
 
@@ -2954,14 +2998,18 @@ impl VolumeSteps for MemTx {
                     })
                     .map(|row| row.layer.id)
                     .collect();
+                // With what is below them, which may be of another volume.
+                let ids: BTreeSet<_> = ids
+                    .into_iter()
+                    .flat_map(|id| state.stack(id))
+                    .map(|layer| layer.id)
+                    .collect();
                 let mut marked = 0;
                 loop {
                     // A marked child frees its parent, so go round again.
                     let before = marked;
                     for id in &ids {
-                        if state.release(*id) == Release::MarkedForDelete {
-                            marked += 1;
-                        }
+                        marked += state.release_down(*id).1;
                     }
                     if marked == before {
                         return Ok(marked);
@@ -3041,11 +3089,7 @@ impl VolumeSteps for MemTx {
         };
         let mut pin = BTreeSet::new();
         for id in ids {
-            let attached = self.work.attached_nodes(id)?;
-            if !attached.is_empty() {
-                pin.extend(attached);
-                continue;
-            }
+            pin.extend(self.work.attached_nodes(id)?);
             let top = self
                 .work
                 .rows

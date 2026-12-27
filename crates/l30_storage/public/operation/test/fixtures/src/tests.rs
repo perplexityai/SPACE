@@ -5,12 +5,10 @@ use std::time::Duration;
 
 use pplx_space_accounts::{OrgId, UserId};
 use pplx_space_db_test_fixtures::{SEED_ORG_ID, SEED_USER_ID, pg_test_db};
-use pplx_space_public_api::{OperationId, OperationKind, OperationTargetType, PublicSandboxId};
+use pplx_space_public_api::{OperationId, OperationKind, OperationTargetType};
 use pplx_space_public_operation_store::idempotency::{self, IdempotencyKeyRef};
 use pplx_space_public_operation_store::operations::{self, PublicOperationRow, Requeue};
 use pplx_space_public_operation_store::test_support;
-use pplx_space_sandbox_model::SandboxId;
-use pplx_space_sql_locator::sql;
 use pplx_space_test_env::TestResult;
 use sqlx::PgPool;
 use time::OffsetDateTime;
@@ -63,28 +61,6 @@ async fn queued(pool: &PgPool) -> TestResult<OperationId> {
     )
     .await?;
     Ok(operation_id)
-}
-
-/// Make a [`queued`] operation a delete, which alone lists releases.
-async fn make_delete(pool: &PgPool, operation_id: OperationId) -> TestResult {
-    sqlx::query(sql!(
-        "UPDATE public_operations SET kind = 'delete_sandbox' WHERE operation_id = $1"
-    ))
-    .bind(operation_id.as_uuid())
-    .execute(pool)
-    .await?;
-    Ok(())
-}
-
-/// The sandbox that the operation is on.
-async fn target_of(pool: &PgPool, operation_id: OperationId) -> TestResult<SandboxId> {
-    let target: String = sqlx::query_scalar(sql!(
-        "SELECT target_id FROM public_operations WHERE operation_id = $1"
-    ))
-    .bind(operation_id.as_uuid())
-    .fetch_one(pool)
-    .await?;
-    Ok(SandboxId::from(target.parse::<PublicSandboxId>()?))
 }
 
 /// Claim `operation_id` as the inline admission does, returning the token.
@@ -419,59 +395,6 @@ async fn operation_first_claimed_now_keeps_its_creation() -> TestResult {
     assert_ago(after.started_at.ok_or("never started")?, secs(0));
     assert_eq!(after.requested_at, after.created_at);
     assert_eq!(stamps(&db.pool, other).await?, other_before);
-    Ok(())
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn an_operation_is_kept_until_every_volume_release_it_lists_is_forgotten() -> TestResult {
-    let db = pg_test_db().await?;
-    let finished = queued(&db.pool).await?;
-    let sandbox_id = target_of(&db.pool, finished).await?;
-    make_delete(&db.pool, finished).await?;
-    let page = [sandbox_id];
-    let token = claim(&db.pool, finished).await?;
-    assert!(
-        operations::complete_claimed(&db.pool, finished, &token, "done", serde_json::json!({}))
-            .await?
-    );
-    aged::operation_retention_ended(&db.pool, finished).await?;
-    let id = finished.as_uuid();
-    let [first, second] = [1, 2].map(Uuid::from_u128);
-    let releases = [first, second].map(|volume_id| operations::VolumeRelease {
-        volume_id,
-        node_id: Uuid::from_u128(9),
-        attachment_id: Uuid::from_u128(5),
-    });
-
-    operations::remember_volume_releases(&db.pool, id, sandbox_id, &releases).await?;
-    let no_such_operation = Uuid::from_u128(7);
-    assert!(
-        operations::remember_volume_releases(&db.pool, no_such_operation, sandbox_id, &releases)
-            .await
-            .is_err()
-    );
-    // A list on an operation of another sandbox would never be found.
-    assert!(
-        operations::remember_volume_releases(&db.pool, id, SandboxId::new(), &releases)
-            .await
-            .is_err()
-    );
-    // A repeat of the delete reads fewer and must not drop one.
-    operations::remember_volume_releases(&db.pool, id, sandbox_id, &releases[..1]).await?;
-    assert_eq!(
-        operations::volume_releases(&db.pool, seed_org(), &page, second).await?,
-        [releases[1]]
-    );
-    assert!(operations::due_for_gc(&db.pool, 10).await?.is_empty());
-    operations::forget_volume_releases(&db.pool, seed_org(), &page, first).await?;
-    assert!(
-        operations::volume_releases(&db.pool, seed_org(), &page, first)
-            .await?
-            .is_empty()
-    );
-    assert!(operations::due_for_gc(&db.pool, 10).await?.is_empty());
-    operations::forget_volume_releases(&db.pool, seed_org(), &page, second).await?;
-    assert_eq!(operations::due_for_gc(&db.pool, 10).await?, [id]);
     Ok(())
 }
 

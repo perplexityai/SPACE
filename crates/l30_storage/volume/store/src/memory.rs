@@ -125,6 +125,8 @@ struct State {
     unnamed_runs: BTreeMap<SandboxId, u64>,
     /// Where in that order each attachment was made.
     opened_at: BTreeMap<VolumeAttachmentId, u64>,
+    /// When each ended attachment ended.
+    ended_at: BTreeMap<VolumeAttachmentId, OffsetDateTime>,
     /// Ended attachments under which nothing was ever written.
     never_wrote: BTreeSet<VolumeAttachmentId>,
     /// Mounts asked for after the sandbox's first run row.

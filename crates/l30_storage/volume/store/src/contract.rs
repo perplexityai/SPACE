@@ -296,6 +296,10 @@ impl Refusal {
                 | Self::SandboxNotDeleted { .. }
                 | Self::SandboxHoldsVolume { .. }
                 | Self::VolumeDeleteUnfinished { .. }
+                | Self::TooDeepToFork {
+                    merge_can_help: true,
+                    ..
+                }
         )
     }
 }
@@ -1241,7 +1245,8 @@ pub trait VolumeSteps: Send {
 
     /// The one report of a start about all its mounts. With no failure every
     /// mount is confirmed. All or none; a repeat is
-    /// [`MountAnswer::AlreadyDone`]. Every `attachment_id` is one of
+    /// [`MountAnswer::AlreadyDone`]. A report that names a mount twice or
+    /// leaves one out is [`Refusal::BadMountList`]. Every `attachment_id` is one of
     /// [`attachment_id`] of this `vm_run_id` for the mount's volume, or the
     /// report is [`Refusal::AttachmentConflict`]. A sandbox that is placed on
     /// another node than `node_id` is [`Refusal::NotOnSandboxNode`].

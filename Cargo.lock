@@ -9076,7 +9076,6 @@ dependencies = [
  "pplx-space-postgres-pool",
  "pplx-space-public-api",
  "pplx-space-public-operation-store",
- "pplx-space-sandbox-model",
  "pplx-space-sql-locator",
  "pplx-space-test-env",
  "serde_json",
