@@ -2538,7 +2538,10 @@ impl LSMTFile {
             let wanted = (len - digest.offset).min(buffer.len() as u64) as usize;
             let (chunk, _) = buffer.split_at_mut(wanted);
             let read = self.rw_data_file.read_at_into(digest.offset, chunk).await?;
-            ensure!(read == wanted, "the sealed file was not read back for its digest");
+            ensure!(
+                read == wanted,
+                "the sealed file was not read back for its digest"
+            );
             digest.absorb(digest.offset, chunk)?;
         }
         Ok(digest)
@@ -2619,14 +2622,18 @@ impl LSMTFile {
         // Not in the ported source, which syncs nothing. The order is the point: the cut
         // below and the header write after it go to a disk that holds the whole trailer,
         // so a power cut leaves a file that [`undo_unfinished_seal`] takes.
-        self.seal_sync("the sync of the trailer in the seal failed: the seal may not be on the disk")
-            .await?;
+        self.seal_sync(
+            "the sync of the trailer in the seal failed: the seal may not be on the disk",
+        )
+        .await?;
         if self.file_type == LSMTFileType::HybridReadWrite
             && self.rw_data_file.size().await? > final_size
         {
             self.rw_data_file.truncate(final_size).await?;
-            self.seal_sync("the sync of the cut in the seal failed: the seal may not be on the disk")
-                .await?;
+            self.seal_sync(
+                "the sync of the cut in the seal failed: the seal may not be on the disk",
+            )
+            .await?;
         }
         // The header last: it names the new parent only in a file that ends in the whole
         // trailer. The index file keeps the old parent, for an undo.

@@ -794,7 +794,11 @@ async fn close_seal_onto_puts_the_sealed_file_on_the_merged_layers() {
             // header has changed.
             let data = std::fs::read(&path).unwrap();
             let (mut expected, _) = HeaderTrailer::read_from_prefix(&header).unwrap();
-            assert_eq!(parents(&data), [MERGED.to_string(), MERGED.to_string()], "{about}");
+            assert_eq!(
+                parents(&data),
+                [MERGED.to_string(), MERGED.to_string()],
+                "{about}"
+            );
             expected.parent_uuid = [0; 37];
             expected.parent_uuid[..36].copy_from_slice(MERGED.to_string().as_bytes());
             let mut expected_block = header.clone();

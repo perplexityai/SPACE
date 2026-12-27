@@ -77,7 +77,10 @@ async fn after_a_seal_a_power_cut_leaves_the_whole_layer_on_the_new_parent() {
         }
         fs::write(w.upper.data_path(), &state).unwrap();
         assert_eq!(parent_of(&w.upper).await, Some(NEW), "{shape:?}");
-        assert!(opens_sealed_over(&w.upper, NEW, &w.image).await, "{shape:?}");
+        assert!(
+            opens_sealed_over(&w.upper, NEW, &w.image).await,
+            "{shape:?}"
+        );
         refused(w.upper.open(vec![]).await);
     }
 }
@@ -89,7 +92,10 @@ async fn after_a_seal_with_the_same_parent_a_power_cut_leaves_the_whole_layer() 
         let w = written(shape).await;
         w.file.close_seal().await.unwrap();
         fs::write(w.upper.data_path(), w.data.power_cut(Keep::Nothing)).unwrap();
-        assert!(opens_sealed_over(&w.upper, OLD, &w.image).await, "{shape:?}");
+        assert!(
+            opens_sealed_over(&w.upper, OLD, &w.image).await,
+            "{shape:?}"
+        );
     }
 }
 
@@ -113,7 +119,11 @@ async fn a_failed_sync_of_a_seal_has_the_seal_sync_error_and_nothing_follows_it(
             let error = refused(seal_onto(&w, NEW).await);
             let found = seal_sync_error(&error).unwrap_or_else(|| panic!("{about}: {error:#}"));
             assert_eq!(found.to_string(), *what, "{about}");
-            assert_eq!(found.source().unwrap().to_string(), "the sync failed", "{about}");
+            assert_eq!(
+                found.source().unwrap().to_string(),
+                "the sync failed",
+                "{about}"
+            );
             refused(w.file.sync().await);
             // The header is written only after the syncs before it.
             let parent = if *what == HEADER { NEW } else { OLD };
