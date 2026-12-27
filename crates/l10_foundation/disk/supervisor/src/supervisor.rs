@@ -373,7 +373,7 @@ pub(crate) struct Inner {
     /// The syncs of devices that may still run, for the last look of a close.
     pub(crate) syncing: Mutex<Vec<(Uuid, ServeId, Job)>>,
     /// The volumes whose record could not say that a sync still ran.
-    doubt_unwritten: Mutex<BTreeSet<Uuid>>,
+    doubt_unwritten: Mutex<BTreeSet<(Uuid, ServeId)>>,
     /// Held by one close at a time, so that none of them shuts the gate
     /// before the writes of failed flushes of another are done.
     close_turn: Arc<tokio::sync::Mutex<()>>,
@@ -383,6 +383,12 @@ pub(crate) struct Inner {
     /// Set by a test: run by each change of a record before its work.
     #[cfg(test)]
     pub(crate) at_change: Mutex<Option<Hook>>,
+    /// Set by a test: the next change of a record finds its lock held.
+    #[cfg(test)]
+    pub(crate) busy_change: Arc<AtomicBool>,
+    /// Set by a test: run on the thread of a rest's look for mounts.
+    #[cfg(test)]
+    pub(crate) at_look: Mutex<Option<crate::stand_in::Probe>>,
     /// Set by a test: the next change of a record does its work and ends as
     /// one whose directory sync failed.
     #[cfg(test)]
@@ -844,8 +850,9 @@ impl Inner {
         found
     }
 
-    /// The volumes whose record could not be told of a sync that still ran.
-    fn doubt_unwritten(&self) -> MutexGuard<'_, BTreeSet<Uuid>> {
+    /// The volumes whose record could not be told of a sync that still ran,
+    /// each with the serve of that sync.
+    pub(crate) fn doubt_unwritten(&self) -> MutexGuard<'_, BTreeSet<(Uuid, ServeId)>> {
         let unwritten = self.doubt_unwritten.lock();
         unwritten.unwrap_or_else(PoisonError::into_inner)
     }
@@ -880,29 +887,34 @@ impl Inner {
             }
         })
         .await;
+        // Also one that an earlier close could not write: its sync may have
+        // ended since, and the record still does not say it.
+        let mut owed: BTreeSet<(Uuid, ServeId)> = self.doubt_unwritten().clone();
+        owed.extend(self.syncs_running());
         let mut running = BTreeMap::<Uuid, Vec<ServeId>>::new();
-        for (volume, serve) in self.syncs_running() {
+        for (volume, serve) in owed {
             running.entry(volume).or_default().push(serve);
         }
         // Each volume's write is a task of its own: one that the close's limit
         // leaves runs on and keeps the gate, so the close does not say that
         // the writes ended.
         let write = |(volume, serves): (Uuid, Vec<ServeId>)| {
-            self.doubt_unwritten().insert(volume);
+            let owed = serves.iter().map(|&serve| (volume, serve));
+            self.doubt_unwritten().extend(owed);
             let inner = Arc::clone(self);
             let task = tokio::spawn(async move {
                 let mut all = true;
                 for serve in serves {
                     let error = match inner.doubt(volume, serve).await {
-                        Ok(true) => continue,
+                        Ok(true) => {
+                            inner.doubt_unwritten().remove(&(volume, serve));
+                            continue;
+                        }
                         Ok(false) => None,
                         Err(error) => Some(error.to_string()),
                     };
                     tracing::error!(%volume, ?error, "a sync still runs and the record does not say it");
                     all = false;
-                }
-                if all {
-                    inner.doubt_unwritten().remove(&volume);
                 }
                 all
             });
@@ -1049,7 +1061,7 @@ impl Inner {
             inner.close_looked.store(true, SeqCst);
             let found = Inner::unrecorded(&entries).into_iter();
             let mut found: BTreeSet<Uuid> = found.map(|(volume, _)| volume).collect();
-            found.extend(inner.doubt_unwritten().iter().copied());
+            found.extend(inner.doubt_unwritten().iter().map(|&(volume, _)| volume));
             // Also a volume that the limit left before its record said it.
             let running = inner.syncs_running().map(|(volume, _)| volume);
             found.extend(running.filter(|volume| !said.contains(volume)));
@@ -1274,10 +1286,17 @@ impl Inner {
             let volumes = volumes.unwrap_or_else(PoisonError::into_inner);
             volumes.contains(&volume)
         };
+        #[cfg(test)]
+        let busy_change = Arc::clone(&self.busy_change);
         let done = blocking(move || {
             #[cfg(test)]
             if let Some(hook) = at_change {
                 hook().map_err(|source| Error::Directory { volume, source })?;
+            }
+            #[cfg(test)]
+            if busy_change.swap(false, SeqCst) {
+                let source = RecordError::Busy;
+                return Err(Error::Record { volume, source });
             }
             if make {
                 let made = std::fs::DirBuilder::new()
@@ -1889,6 +1908,10 @@ impl Supervisor {
             #[cfg(test)]
             at_change: Mutex::default(),
             #[cfg(test)]
+            busy_change: Arc::default(),
+            #[cfg(test)]
+            at_look: Mutex::default(),
+            #[cfg(test)]
             fail_next_change: AtomicBool::default(),
             #[cfg(test)]
             unwritable: Mutex::default(),
@@ -2114,7 +2137,12 @@ impl Supervisor {
             drop(entries);
             // No record can be written now: a sync that runs is in doubt.
             left.extend(self.inner.syncs_running().map(|(volume, _)| volume));
-            left.extend(self.inner.doubt_unwritten().iter().copied());
+            left.extend(
+                self.inner
+                    .doubt_unwritten()
+                    .iter()
+                    .map(|&(volume, _)| volume),
+            );
             let unrecorded: Vec<Uuid> = left.into_iter().collect();
             for &volume in &unrecorded {
                 metrics::unrecorded(volume, "the runtime ended before the close did");
@@ -2274,7 +2302,13 @@ impl Supervisor {
                 Phase::Starting => {}
                 Phase::Stopping | Phase::Failed(_) => return Err(refused(Why::Ended)),
                 Phase::Serving => {
-                    let (endpoint, hold) = match inner.live(volume, &record).await {
+                    let live = match inner.live(volume, &record).await {
+                        // A failure can have been noted while the program was
+                        // asked: its record waits for this call's lock.
+                        Ok(_) if inner.flush_failed(volume, serve) => Err(NotLive::FlushFailed),
+                        live => live,
+                    };
+                    let (endpoint, hold) = match live {
                         Ok(live) => live,
                         Err(NotLive::FlushFailed) => {
                             inner.hear(volume, serve);

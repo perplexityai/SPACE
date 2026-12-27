@@ -439,6 +439,14 @@ async fn a_flush_failure_told_before_a_new_attach_does_not_fail_its_new_write_fi
 }
 
 /// Lets each task that can go on do so, on this runtime's one thread.
+/// Returns when no task and no blocking thread of the test has work left: the
+/// stopped clock only moves then.
+async fn idle() {
+    tokio::time::pause();
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    tokio::time::resume();
+}
+
 async fn settle() {
     for _ in 0..100 {
         tokio::task::yield_now().await;
@@ -2651,7 +2659,7 @@ async fn a_rest_waits_for_a_sync_in_flight_and_its_failure_wins() {
     while rig.sync.syncs.asked.load(SeqCst) < 2 {
         tokio::task::yield_now().await;
     }
-    tokio::time::sleep(SECOND / 5).await;
+    idle().await;
     assert!(!rig.record(volume).unwrap().at_rest);
     assert!(!rest.is_finished());
     rig.sync.syncs.fail.store(true, SeqCst);
@@ -2747,9 +2755,21 @@ async fn a_rest_whose_intent_took_all_the_time_asks_the_program_nothing() {
     let (supervisor, _) = rig.start().await;
     let spec = rig.spec(1);
     supervisor.serve(spec.clone()).await.unwrap();
-    before_the_next_change(&supervisor, || std::thread::sleep(SECOND));
+    let written = Arc::new(Notify::new());
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let (at, held) = (Arc::clone(&written), std::sync::Mutex::new(held));
+    before_the_next_change(&supervisor, move || {
+        at.notify_one();
+        let _released = lock(&held).recv();
+    });
     rig.calls();
-    let late = supervisor.rest(spec.id, SECOND / 2).await;
+    tokio::time::pause();
+    let (one, volume) = (supervisor.clone(), spec.id);
+    let rest = tokio::spawn(async move { one.rest(volume, SECOND / 2).await });
+    written.notified().await;
+    tokio::time::advance(SECOND).await;
+    release.send(()).unwrap();
+    let late = rest.await.unwrap();
     assert_eq!(late.unwrap(), Rested::NotInTime);
     assert_eq!(asks(&rig), 0);
 }
@@ -2777,7 +2797,7 @@ async fn a_rest_waits_for_a_sync_of_an_earlier_serve_of_its_write_file() {
     supervisor.serve_again(spec.clone()).await.unwrap();
     let (one, volume) = (supervisor.clone(), spec.id);
     let rest = tokio::spawn(async move { one.rest(volume, 10 * SECOND).await });
-    tokio::time::sleep(SECOND / 5).await;
+    idle().await;
     assert!(!rest.is_finished());
     fail_the_held_sync(&rig, old).await;
     let rested = rest.await.unwrap().unwrap();
@@ -2838,7 +2858,7 @@ async fn a_rest_waits_for_a_sync_in_flight_after_the_device_is_let_go() {
     supervisor.inner.let_go(volume);
     *lock(&supervisor.inner.stop_at) = None;
     supervisor.inner.go.notify_one();
-    tokio::time::sleep(SECOND / 5).await;
+    idle().await;
     assert!(!rest.is_finished());
     rig.sync.syncs.fail.store(true, SeqCst);
     rig.sync.syncs.release.notify_one();
@@ -2846,4 +2866,68 @@ async fn a_rest_waits_for_a_sync_in_flight_after_the_device_is_let_go() {
     assert_eq!(rested, Rested::Failed(FailReason::FlushFailed));
     sync.await.unwrap().unwrap();
     assert!(!rig.record(volume).unwrap().at_rest);
+}
+
+#[tokio::test]
+async fn a_flush_that_fails_while_the_confirm_of_a_rest_is_written_takes_the_mark_back() {
+    let rig = Rig::new();
+    let (supervisor, _) = rig.start().await;
+    let spec = rig.spec(1);
+    supervisor.serve(spec.clone()).await.unwrap();
+    let volume = spec.id;
+    let record = rig.record(volume).unwrap();
+    let serve = (record.device_id, record.owner_tag);
+    let reached = stop_at(&supervisor, Cut::RestUnconfirmed);
+    let one = supervisor.clone();
+    let rest = tokio::spawn(async move { one.rest(volume, SECOND).await });
+    reached.notified().await;
+    // The next change of the record is the confirm.
+    let inner = Arc::downgrade(&supervisor.inner);
+    before_the_next_change(&supervisor, move || {
+        inner.upgrade().unwrap().note_flush_failed(volume, serve);
+    });
+    *lock(&supervisor.inner.stop_at) = None;
+    supervisor.inner.go.notify_one();
+    let rested = rest.await.unwrap().unwrap();
+    assert_eq!(rested, Rested::Failed(FailReason::FlushFailed));
+    let record = rig.record(volume).unwrap();
+    assert!(!record.at_rest, "{record:?}");
+    assert_eq!(record.phase, Phase::Failed(FailReason::FlushFailed));
+}
+
+#[tokio::test]
+async fn a_rest_whose_look_for_mounts_did_not_finish_writes_no_mark() {
+    let rig = Rig::new();
+    let (supervisor, _) = rig.start().await;
+    let spec = rig.spec(1);
+    supervisor.serve(spec.clone()).await.unwrap();
+    let volume = spec.id;
+    // Deeper than the look goes.
+    let mut deep = rig.config.directory_of(volume);
+    deep.extend(std::iter::repeat_n("d", 600));
+    std::fs::create_dir_all(deep).unwrap();
+    supervisor.rest(volume, 10 * SECOND).await.unwrap_err();
+    let record = rig.record(volume).unwrap();
+    assert!(!record.at_rest && !record.rest_unconfirmed, "{record:?}");
+}
+
+#[tokio::test]
+async fn a_look_for_mounts_that_hangs_does_not_hold_a_rest_past_its_limit() {
+    let rig = Rig::new();
+    let (supervisor, _) = rig.start().await;
+    let spec = rig.spec(1);
+    supervisor.serve(spec.clone()).await.unwrap();
+    let volume = spec.id;
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let held = std::sync::Mutex::new(held);
+    *lock(&supervisor.inner.at_look) = Some(Arc::new(move || {
+        let _released = lock(&held).recv();
+    }));
+    let rest = supervisor.rest(volume, SECOND / 2);
+    let rested = tokio::time::timeout(5 * SECOND, rest).await;
+    drop(release);
+    let rested = rested.expect("the rest still waits").unwrap();
+    assert_eq!(rested, Rested::NotInTime);
+    let record = rig.record(volume).unwrap();
+    assert!(!record.at_rest && !record.rest_unconfirmed, "{record:?}");
 }

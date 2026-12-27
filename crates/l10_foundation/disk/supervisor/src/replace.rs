@@ -11,7 +11,7 @@ use uuid::Uuid;
 
 use crate::control::{ControlError, Refusal, RestAnswer};
 use crate::supervisor::{Entry, Gate, Inner, NO_ANSWER, Step, blocking, record_error, same_serve};
-use crate::sweep::refuse_mounted;
+use crate::sweep::seen_unmounted;
 use crate::{
     DeviceEnd, Endpoint, Error, Supervisor, Synced, VolumeSpec, VolumeState, Why, after, within,
 };
@@ -276,7 +276,7 @@ impl Supervisor {
         };
         // Looked for here, as close to the mark as a look can be. One that
         // comes later changes nothing that was synced.
-        let mounted = refuse_mounted(inner, volume).await;
+        let looked = seen_unmounted(inner, volume, deadline).await;
         // A flush can have failed while the program was asked: a volume
         // that lost a flush gets no mark.
         if inner.flush_failed(volume, serve) {
@@ -285,10 +285,12 @@ impl Supervisor {
             let reason = inner.fail(volume, serve).await?;
             return Ok(Rested::Failed(reason));
         }
-        if let Err(Error::Removal { source, .. }) = mounted {
+        if let Err(Error::Removal { source, .. }) = looked {
             return Err(Error::Directory { volume, source });
         }
-        mounted?;
+        if !looked? {
+            return Ok(Rested::NotInTime);
+        }
         match word {
             Ok(true) => {}
             Ok(false) => return Ok(Rested::NotKnown),
@@ -342,11 +344,19 @@ impl Supervisor {
         if turn.is_none() && !inner.flush_failed(volume, serve) {
             return Ok(Rested::NotInTime);
         }
-        match refuse_mounted(inner, volume).await {
-            Err(Error::Removal { source, .. }) => {
-                return Err(Error::Directory { volume, source });
+        let looked = seen_unmounted(inner, volume, deadline).await;
+        // A noted failure is written whatever the look found.
+        if !inner.flush_failed(volume, serve) {
+            match looked {
+                Err(Error::Removal { source, .. }) => {
+                    return Err(Error::Directory { volume, source });
+                }
+                looked => {
+                    if !looked? {
+                        return Ok(Rested::NotInTime);
+                    }
+                }
             }
-            looked => looked?,
         }
         let writing = inner.writing().await?;
         let failed = inner.mark_rest(&writing, volume, record, deadline).await?;
@@ -409,19 +419,23 @@ impl Inner {
         if self.marked(volume).await? {
             self.note_flush_failed(volume, serve);
         }
-        let of = record.clone();
-        if self.flush_failed(volume, serve) {
-            let reason = FailReason::FlushFailed;
-            let failed =
-                move |dir: &RecordDir| dir.set_phase(&of.identity(), Phase::Failed(reason));
-            self.while_busy(writing, volume, until, failed).await?;
-            self.note(volume, serve, VolumeState::Failed(reason));
-            self.note_recorded(volume, serve);
-            return Ok(Some(reason));
+        if !self.flush_failed(volume, serve) {
+            let of = record.clone();
+            let second = move |dir: &RecordDir| dir.confirm_rest(&of.identity(), write);
+            self.while_busy(writing, volume, until, second).await?;
+            // One can be noted while that write runs: the mark is then taken
+            // back before anyone is told of it.
+            if !self.flush_failed(volume, serve) {
+                return Ok(None);
+            }
         }
-        let second = move |dir: &RecordDir| dir.confirm_rest(&of.identity(), write);
-        self.while_busy(writing, volume, until, second).await?;
-        Ok(None)
+        let reason = FailReason::FlushFailed;
+        let of = record.clone();
+        let failed = move |dir: &RecordDir| dir.set_phase(&of.identity(), Phase::Failed(reason));
+        self.while_busy(writing, volume, until, failed).await?;
+        self.note(volume, serve, VolumeState::Failed(reason));
+        self.note_recorded(volume, serve);
+        Ok(Some(reason))
     }
 
     /// The record that [`Supervisor::serve_again`] may start.

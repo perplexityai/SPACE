@@ -2405,8 +2405,15 @@ async fn a_busy_record_at_the_confirm_of_a_rest_is_asked_again() {
     let one = supervisor.clone();
     let rest = tokio::spawn(async move { one.rest(volume, 10 * SECOND).await });
     reached.notified().await;
-    // The second change from here on is the confirm.
-    lock_at_change(&supervisor, rig.config.directory_of(volume), 2);
+    // The second change from here on is the confirm: it finds the record busy.
+    let changes = AtomicUsize::new(0);
+    let busy = Arc::clone(&supervisor.inner.busy_change);
+    *lock(&supervisor.inner.at_change) = Some(Arc::new(move || {
+        if changes.fetch_add(1, SeqCst) == 1 {
+            busy.store(true, SeqCst);
+        }
+        Ok(())
+    }));
     *lock(&supervisor.inner.stop_at) = None;
     supervisor.inner.go.notify_one();
     assert_eq!(rest.await.unwrap().unwrap(), Rested::AtRest);
@@ -2438,4 +2445,22 @@ async fn a_flush_that_fails_at_the_rest_mark_of_a_failed_start_takes_the_mark_ba
     let record = rig.record(volume).unwrap();
     assert!(!record.at_rest, "{record:?}");
     assert_eq!(record.phase, Phase::Failed(FailReason::FlushFailed));
+}
+
+#[tokio::test]
+async fn a_failure_noted_while_a_repeated_serve_asks_the_program_answers_no_endpoint() {
+    let rig = Rig::new();
+    let (supervisor, _) = rig.start().await;
+    let spec = rig.spec(1);
+    supervisor.serve(spec.clone()).await.unwrap();
+    let volume = spec.id;
+    let record = rig.record(volume).unwrap();
+    let serve = (record.device_id, record.owner_tag);
+    let inner = Arc::downgrade(&supervisor.inner);
+    *lock(&rig.control.at_health) = Some(Arc::new(move || {
+        inner.upgrade().unwrap().note_flush_failed(volume, serve);
+    }));
+    supervisor.serve(spec.clone()).await.unwrap_err();
+    let failed = Phase::Failed(FailReason::FlushFailed);
+    assert_eq!(phase_of(&rig, volume), Some(failed));
 }

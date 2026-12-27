@@ -2596,3 +2596,24 @@ async fn a_repeat_of_a_close_syncs_the_doubt_that_it_finds_before_it_is_good() {
     supervisor.close().await.unwrap();
     call.abort();
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_close_tries_the_doubt_again_after_its_sync_has_ended() {
+    let rig = Rig::new();
+    let (supervisor, spec) = served(&rig).await;
+    rig.sync.syncs.held.store(true, SeqCst);
+    let call = syncing(&rig, &supervisor, spec.id, 1).await;
+    supervisor.close().await.unwrap();
+    supervisor.inner.fail_tree_sync.store(true, SeqCst);
+    supervisor.close().await.unwrap_err();
+    rig.sync.syncs.release.notify_one();
+    call.await.unwrap().unwrap_err();
+    // The record still waits for its directory's sync, and the next close
+    // makes that sync although no sync of the device runs any more.
+    supervisor.close().await.unwrap_err();
+    supervisor.inner.fail_tree_sync.store(false, SeqCst);
+    // The sync that the close refused counts as a failed flush.
+    let last = supervisor.close().await.unwrap_err();
+    assert_eq!(last.unrecorded, [spec.id]);
+    assert!(supervisor.inner.doubt_unwritten().is_empty());
+}

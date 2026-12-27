@@ -49,6 +49,7 @@ use crate::Error;
 use crate::Why;
 use crate::scan::{Unreadable, read_record};
 use crate::supervisor::{Inner, Named, blocking, mark_found, stays};
+use crate::within;
 
 /// The flags that open a directory and never a symlink to one.
 const DIRECTORY: OFlag = OFlag::O_RDONLY
@@ -506,19 +507,69 @@ fn not_looked(error: &io::Error) -> Halt {
 /// of the look below the top is left to the removal.
 pub(crate) async fn refuse_mounted(inner: &Inner, volume: Uuid) -> Result<(), Error> {
     let (volumes, name) = (inner.config.volumes_root.clone(), volume.to_string());
-    let looked = blocking(move || {
-        if open_unmounted(&volumes, &name)?.is_none() {
-            return Ok(());
-        }
-        let flags = DIRECTORY.difference(OFlag::O_NOFOLLOW);
-        let above = File::from(open(&volumes, flags, Mode::empty())?);
-        match look(&above, name.as_ref(), &Limits::default()) {
+    let looked = blocking(
+        move || match mounts_in(&volumes, &name, &Limits::default())? {
             Err(error @ SameMountError::Mounted { .. }) => Err(io::Error::other(error)),
             _ => Ok(()),
-        }
-    });
+        },
+    );
     let looked: io::Result<()> = looked.await?;
     looked.map_err(|source| Error::Removal { volume, source })
+}
+
+/// The look of a rest before its mark. Nothing else looks after it, so only a
+/// look that went through the whole tree says that nothing is mounted: any
+/// failure of it is an error. `false` when it did not end by `until`.
+pub(crate) async fn seen_unmounted(
+    inner: &Inner,
+    volume: Uuid,
+    until: Option<tokio::time::Instant>,
+) -> Result<bool, Error> {
+    let (volumes, name) = (inner.config.volumes_root.clone(), volume.to_string());
+    let limits = Limits {
+        deadline: until.map(tokio::time::Instant::into_std),
+        ..Limits::default()
+    };
+    #[cfg(test)]
+    let at_look = {
+        let hook = inner.at_look.lock();
+        hook.unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    };
+    let looked = blocking(move || {
+        #[cfg(test)]
+        if let Some(hook) = at_look {
+            hook();
+        }
+        match mounts_in(&volumes, &name, &limits)? {
+            Ok(()) => Ok(true),
+            Err(SameMountError::Limit {
+                limit: "deadline", ..
+            }) => Ok(false),
+            Err(error) => Err(io::Error::other(error)),
+        }
+    });
+    // A look that hangs on the disk is left to run on its thread.
+    let Some(looked) = within(until, looked).await else {
+        return Ok(false);
+    };
+    let looked: io::Result<bool> = looked?;
+    looked.map_err(|source| Error::Removal { volume, source })
+}
+
+/// What [`look`] says of the directory of the volume `name`. A name that is
+/// not there holds no mount.
+fn mounts_in(
+    volumes: &Path,
+    name: &str,
+    limits: &Limits,
+) -> io::Result<Result<(), SameMountError>> {
+    if open_unmounted(volumes, name)?.is_none() {
+        return Ok(Ok(()));
+    }
+    let flags = DIRECTORY.difference(OFlag::O_NOFOLLOW);
+    let above = File::from(open(volumes, flags, Mode::empty())?);
+    Ok(look(&above, name.as_ref(), limits).map(drop))
 }
 
 /// The directory of the volume `name`, opened, when no filesystem is mounted
