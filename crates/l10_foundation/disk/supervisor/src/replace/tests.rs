@@ -2,7 +2,7 @@
 
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::time::Duration;
 
 use pplx_space_disk_record::{
@@ -2930,4 +2930,112 @@ async fn a_look_for_mounts_that_hangs_does_not_hold_a_rest_past_its_limit() {
     assert_eq!(rested, Rested::NotInTime);
     let record = rig.record(volume).unwrap();
     assert!(!record.at_rest && !record.rest_unconfirmed, "{record:?}");
+}
+
+/// A sync call that has read the record and not yet begun its device sync.
+async fn sync_before_it_joins(
+    supervisor: &Supervisor,
+    volume: Uuid,
+) -> JoinHandle<Result<Synced, Error>> {
+    let reached = stop_at(supervisor, Cut::SyncJoins);
+    let one = supervisor.clone();
+    let sync = tokio::spawn(async move { one.sync_device(volume, Duration::MAX).await });
+    reached.notified().await;
+    *lock(&supervisor.inner.stop_at) = None;
+    sync
+}
+
+#[tokio::test]
+async fn a_sync_that_comes_to_its_device_during_or_after_a_rest_does_not_run() {
+    // Where the rest stands when the sync goes on; `None` is after its end.
+    for stopped_at in [Some(Cut::RestAsked), None] {
+        let rig = Rig::new();
+        let (supervisor, _) = rig.start().await;
+        let spec = rig.spec(1);
+        supervisor.serve(spec.clone()).await.unwrap();
+        let volume = spec.id;
+        let late = sync_before_it_joins(&supervisor, volume).await;
+        let reached = stopped_at.map(|step| stop_at(&supervisor, step));
+        let one = supervisor.clone();
+        let rest = tokio::spawn(async move { one.rest(volume, 10 * SECOND).await });
+        let (synced, rested) = match reached {
+            Some(reached) => {
+                reached.notified().await;
+                *lock(&supervisor.inner.stop_at) = None;
+                // The sync waited first, so it is the one that goes on.
+                supervisor.inner.go.notify_one();
+                let synced = late.await.unwrap().unwrap();
+                supervisor.inner.go.notify_one();
+                (synced, rest.await.unwrap().unwrap())
+            }
+            None => {
+                let rested = rest.await.unwrap().unwrap();
+                supervisor.inner.go.notify_one();
+                (late.await.unwrap().unwrap(), rested)
+            }
+        };
+        assert_eq!(synced, Synced::NotInTime, "{stopped_at:?}");
+        assert_eq!(rested, Rested::AtRest, "{stopped_at:?}");
+        // The sync of the rest is the only one that asked the device.
+        assert_eq!(rig.sync.syncs.asked.load(SeqCst), 1, "{stopped_at:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_rest_that_ended_without_its_mark_lets_syncs_run_again() {
+    let rig = Rig::new();
+    let (supervisor, _) = rig.start().await;
+    let spec = rig.spec(1);
+    supervisor.serve(spec.clone()).await.unwrap();
+    assert!(rig.host.stand_in(spec.id).guest_write());
+    let held = supervisor.rest(spec.id, SECOND).await.unwrap();
+    assert_eq!(held, Rested::HoldsWrites);
+    let synced = supervisor.sync_device(spec.id, SECOND).await.unwrap();
+    assert_eq!(synced, Synced::Done);
+}
+
+#[tokio::test]
+async fn a_sync_that_comes_to_its_device_during_or_after_a_confirm_does_not_run() {
+    // Where the confirm stands when the sync goes on; `None` is after its end.
+    for stopped_at in [Some(Cut::RestUnconfirmed), None] {
+        let rig = Rig::new();
+        let (supervisor, _) = rig.start().await;
+        let spec = rig.spec(1);
+        supervisor.serve(spec.clone()).await.unwrap();
+        let volume = spec.id;
+        let late = sync_before_it_joins(&supervisor, volume).await;
+        // The intent and the first mark are written; the confirm is not.
+        let changes = AtomicUsize::default();
+        *lock(&supervisor.inner.at_change) =
+            Some(Arc::new(move || match changes.fetch_add(1, SeqCst) {
+                0 | 1 => Ok(()),
+                _ => Err(std::io::Error::other("the record cannot be written")),
+            }));
+        supervisor.rest(volume, 10 * SECOND).await.unwrap_err();
+        *lock(&supervisor.inner.at_change) = None;
+        assert!(rig.record(volume).unwrap().rest_unconfirmed);
+        let reached = stopped_at.map(|step| stop_at(&supervisor, step));
+        let one = supervisor.clone();
+        let rest = tokio::spawn(async move { one.rest(volume, 10 * SECOND).await });
+        let (synced, rested) = match reached {
+            Some(reached) => {
+                reached.notified().await;
+                *lock(&supervisor.inner.stop_at) = None;
+                // The sync waited first, so it is the one that goes on.
+                supervisor.inner.go.notify_one();
+                let synced = tokio::time::timeout(5 * SECOND, late).await;
+                supervisor.inner.go.notify_one();
+                (synced, rest.await.unwrap().unwrap())
+            }
+            None => {
+                let rested = rest.await.unwrap().unwrap();
+                supervisor.inner.go.notify_one();
+                (tokio::time::timeout(5 * SECOND, late).await, rested)
+            }
+        };
+        let synced = synced.expect("the sync waits").unwrap().unwrap();
+        assert_eq!(synced, Synced::NotInTime, "{stopped_at:?}");
+        assert_eq!(rested, Rested::AtRest, "{stopped_at:?}");
+        assert_eq!(rig.sync.syncs.asked.load(SeqCst), 1, "{stopped_at:?}");
+    }
 }

@@ -503,16 +503,15 @@ fn not_looked(error: &io::Error) -> Halt {
 }
 
 /// Refuses a tree with a filesystem mounted on it or below it, before its
-/// record is marked deleted: the removal would not enter it. Another failure
-/// of the look below the top is left to the removal.
+/// record is marked deleted: the removal would not enter it. A look that did
+/// not go through the whole tree refuses too: a mount can be below where it
+/// stopped.
 pub(crate) async fn refuse_mounted(inner: &Inner, volume: Uuid) -> Result<(), Error> {
     let (volumes, name) = (inner.config.volumes_root.clone(), volume.to_string());
-    let looked = blocking(
-        move || match mounts_in(&volumes, &name, &Limits::default())? {
-            Err(error @ SameMountError::Mounted { .. }) => Err(io::Error::other(error)),
-            _ => Ok(()),
-        },
-    );
+    let looked = blocking(move || {
+        let found = mounts_in(&volumes, &name, &Limits::default())?;
+        found.map_err(io::Error::other)
+    });
     let looked: io::Result<()> = looked.await?;
     looked.map_err(|source| Error::Removal { volume, source })
 }

@@ -12,6 +12,7 @@ use uuid::Uuid;
 use crate::control::{ControlError, Refusal, RestAnswer};
 use crate::supervisor::{Entry, Gate, Inner, NO_ANSWER, Step, blocking, record_error, same_serve};
 use crate::sweep::seen_unmounted;
+use crate::sync::Shut;
 use crate::{
     DeviceEnd, Endpoint, Error, Supervisor, Synced, VolumeSpec, VolumeState, Why, after, within,
 };
@@ -184,6 +185,9 @@ impl Supervisor {
             Synced::NotKnown => return Ok(Rested::NotKnown),
             Synced::Failed(reason) => return Ok(Rested::Failed(reason)),
         }
+        // No sync is taken from here until this call ends: one that hangs
+        // must not hold back the mark of a program that came to rest.
+        let _shut = Shut::new(inner, volume);
         let Some(_held) = within(deadline, gate.lock()).await else {
             return Ok(Rested::NotInTime);
         };
@@ -270,7 +274,8 @@ impl Supervisor {
             .entries()
             .get(&volume)
             .and_then(|entry| entry.held.clone());
-        let quiet = inner.quiet_syncs(volume, serve, hold.as_deref(), self.changes());
+        let changes = self.changes();
+        let quiet = inner.quiet_syncs(volume, serve, hold.as_deref(), changes);
         let Some(_turn) = within(after(remaining()), quiet).await else {
             return Ok(Rested::NotInTime);
         };
@@ -304,8 +309,9 @@ impl Supervisor {
             let source = RecordError::NotTheWriteFile;
             return Err(Error::Record { volume, source });
         }
-        let failed = inner.mark_rest(&writing, volume, &record, deadline).await?;
-        if let Some(reason) = failed {
+        let marked = inner.mark_rest(&writing, volume, &record, deadline).await;
+        inner.let_go_at_rest(volume).await;
+        if let Some(reason) = marked? {
             return Ok(Rested::Failed(reason));
         }
         inner.at(Step::RestRecorded).await;
@@ -325,6 +331,8 @@ impl Supervisor {
         deadline: Option<Instant>,
     ) -> Result<Rested, Error> {
         let inner = &self.inner;
+        // As after the sync of a rest: no new one is taken until this ends.
+        let _shut = Shut::new(inner, volume);
         let serve = (record.device_id, record.owner_tag);
         let hold = inner
             .entries()
@@ -359,8 +367,9 @@ impl Supervisor {
             }
         }
         let writing = inner.writing().await?;
-        let failed = inner.mark_rest(&writing, volume, record, deadline).await?;
-        Ok(failed.map_or(Rested::AtRest, Rested::Failed))
+        let marked = inner.mark_rest(&writing, volume, record, deadline).await;
+        inner.let_go_at_rest(volume).await;
+        Ok(marked?.map_or(Rested::AtRest, Rested::Failed))
     }
 
     /// Finishes each rest that a supervisor before this one asked for and
@@ -394,6 +403,15 @@ impl Inner {
         let serve = (record.device_id, record.owner_tag);
         let began = |entry: &Entry| entry.marking && (entry.device_id, entry.owner_tag) == serve;
         self.entries().get(&volume).is_some_and(began)
+    }
+
+    /// Lets go of the device of a volume whose record can hold the mark of
+    /// rest: a sync that has not joined yet finds none to ask, and the
+    /// program takes no write. It stays for a retry when the record has none.
+    async fn let_go_at_rest(&self, volume: Uuid) {
+        if !matches!(self.read(volume).await, Ok(Some(now)) if !now.at_rest) {
+            self.let_go(volume);
+        }
     }
 
     /// Puts `record` at rest in two writes, with a second look for a failed

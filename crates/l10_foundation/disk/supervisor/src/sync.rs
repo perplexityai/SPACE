@@ -156,6 +156,32 @@ pub(crate) fn runs_sync(job: &Job) -> bool {
     job.borrow().is_none() && job.has_changed().is_ok()
 }
 
+/// A rest's claim that the volume takes no new sync. It is counted in the
+/// entry until the value is dropped, however the rest ends.
+pub(crate) struct Shut<'a> {
+    inner: &'a Inner,
+    volume: Uuid,
+}
+
+impl<'a> Shut<'a> {
+    /// A sync is taken before this or not at all: both take the lock of the
+    /// entries.
+    pub(crate) fn new(inner: &'a Inner, volume: Uuid) -> Self {
+        if let Some(entry) = inner.entries().get_mut(&volume) {
+            entry.resting += 1;
+        }
+        Self { inner, volume }
+    }
+}
+
+impl Drop for Shut<'_> {
+    fn drop(&mut self) {
+        if let Some(entry) = self.inner.entries().get_mut(&self.volume) {
+            entry.resting = entry.resting.saturating_sub(1);
+        }
+    }
+}
+
 /// The supervisor's hold of one device. Whoever drops the last handle to it
 /// waits for no close.
 pub(crate) struct Hold {
@@ -407,6 +433,7 @@ impl Supervisor {
         if !matches!(state, Some(Ok(HostState::Running))) {
             return Ok(Synced::NotInTime);
         }
+        inner.at(Step::SyncJoins).await;
         let Some(mut job) = Inner::join(inner, volume, hold, serve) else {
             return Ok(Synced::NotInTime);
         };
@@ -670,7 +697,7 @@ impl Inner {
 
     /// The sync of the volume that has not begun yet, or a new one, which
     /// begins when the one that runs has ended. `None` when the supervisor no
-    /// longer holds `hold` for the volume.
+    /// longer holds `hold` for the volume, and when a rest takes no new sync.
     fn join(inner: &Arc<Self>, volume: Uuid, hold: Arc<Hold>, serve: ServeId) -> Option<Job> {
         let mut entries = inner.entries();
         let entry = entries.get_mut(&volume)?;
@@ -687,6 +714,9 @@ impl Inner {
         }
         if let Some(job) = entry.job.as_ref().filter(|job| runs_sync(job)) {
             return Some(job.clone());
+        }
+        if entry.resting > 0 {
+            return None;
         }
         let (answer, job) = watch::channel(None);
         entry.job = Some(job.clone());
@@ -714,7 +744,8 @@ impl Inner {
     /// waits for the volume's lock to write it, so a caller that holds the
     /// lock is woken by the note. The guard of `hold`, the volume's open
     /// device, keeps the next sync from beginning; with a failure noted there
-    /// is none. `changes` is [`Supervisor::changes`].
+    /// is none. `changes` is [`Supervisor::changes`]. The caller holds a
+    /// [`Shut`], so no sync is taken that the list below misses.
     pub(crate) async fn quiet_syncs<'a>(
         &self,
         volume: Uuid,
