@@ -174,7 +174,7 @@ async fn confirm_kill(
             state,
             ..
         })) if owner_tag == request.owner_tag.get() => match request.server_pid {
-            Some(named) if named.get() == server_pid => outcome,
+            Some(named) if server_pid > 0 && named.get() == server_pid => outcome,
             // `OtherServer` says that no stop went out.
             Some(_)
                 if state == DeviceState::Live

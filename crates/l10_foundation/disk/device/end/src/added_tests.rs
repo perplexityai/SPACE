@@ -398,14 +398,15 @@ fn a_note_stays_without_proof_that_its_device_is_over() {
 }
 
 /// A live device whose stop has begun: size 0, served by process 41.
-struct StopBegun;
+/// A live device with a size of 0 that shows this server.
+struct StopBegun(i32);
 
 impl DeviceCalls for StopBegun {
     fn read_device(&self, _: u32, _: Duration) -> DeviceCall<'_, Result<DeviceRead, EndFailure>> {
         Box::pin(async {
             Ok(DeviceRead::Device {
                 owner_tag: 1,
-                server_pid: 41,
+                server_pid: self.0,
                 state: DeviceState::Live,
                 disk: DiskSize::Sectors(0),
             })
@@ -442,20 +443,23 @@ impl DeviceCalls for StopBegun {
 
 #[test]
 fn a_kill_is_asked_for_only_with_the_server_that_the_device_shows() {
-    for (named, outcome) in [
-        (42, EndOutcome::OtherServer),
-        (41, EndOutcome::Stuck { kill_server: true }),
-        (0, EndOutcome::Stuck { kill_server: false }),
+    for (named, shown, outcome) in [
+        (42, 41, EndOutcome::OtherServer),
+        (41, 41, EndOutcome::Stuck { kill_server: true }),
+        (0, 41, EndOutcome::Stuck { kill_server: false }),
+        // A kill of -1 or 0 would reach more than one process.
+        (-1, -1, EndOutcome::Stuck { kill_server: false }),
+        (-1, 0, EndOutcome::Stuck { kill_server: false }),
     ] {
         // A process keeps the lock of a device that it ended.
-        let folder = Folder::new(&format!("kill-{named}"));
+        let folder = Folder::new(&format!("kill-{named}-{shown}"));
         prepare_end(&folder.0).unwrap();
         let boot_id = folder.0.join("boot-id");
         fs::write(&boot_id, "boot").unwrap();
         let mut request = request(&folder.0);
         request.server_pid = NonZeroI32::new(named);
         request.limit = Duration::from_millis(600);
-        let answer = settle(&request, &StopBegun, &boot_id);
-        assert_eq!(answer.outcome, outcome, "{named}");
+        let answer = settle(&request, &StopBegun(shown), &boot_id);
+        assert_eq!(answer.outcome, outcome, "{named} {shown}");
     }
 }
