@@ -1,15 +1,25 @@
 //! Power cuts and failed calls in a seal, on the model of `port_undo_power.rs`.
 
-use super::port_readwrite_open::refused;
+use super::port_readwrite_open::{MIB, Upper, refused};
+use super::port_readwrite_write::pattern;
+use super::port_undo::{Call, Gate};
 use super::port_undo_power::{
     EXACT_TAIL, Keep, LONG_TAIL, NEW, OLD, SHAPES, Shape, check_power_cuts, check_state,
-    opens_sealed_over, parent_of, seal_onto, torn_headers, undo, written,
+    lower, opens_sealed_over, parent_of, seal_onto, torn_headers, undo, written,
 };
+use super::port_seal_guards::poll_once;
+use super::sealed::layers_of;
 use crate::lsmt_file::SealSyncError;
+use crate::lsmt_file::{LSMTFile, RwLayout, create_file_rw, open_files_ro};
 use crate::lsmt_file::error::FileError;
 use crate::lsmt_file::io::virtual_file::VirtualFile;
 use std::error::Error;
 use std::fs;
+use std::pin::pin;
+use std::sync::Arc;
+
+const BESIDE: &str =
+    "A sync of this file failed while it was sealed; the sealed file is no layer to use.";
 
 fn seal_sync_error(error: &FileError) -> Option<&SealSyncError> {
     let mut cause: Option<&(dyn Error + 'static)> = Some(error);
@@ -130,6 +140,50 @@ async fn a_failed_sync_of_a_seal_has_the_seal_sync_error_and_nothing_follows_it(
             assert_eq!(parent_of(&w.upper).await, Some(parent), "{about}");
         }
     }
+}
+
+/// A sync beside the seal fails after the last sync of the seal: the header names the new
+/// parent already, so the caller must learn that it is to make no undo.
+#[tokio::test]
+async fn a_sync_that_fails_beside_a_seal_has_the_seal_sync_error() {
+    let upper = Upper::new();
+    let mut info = upper.info(RwLayout::LogStructured, MIB);
+    info.parent_uuid = Some(OLD);
+    create_file_rw(info).await.unwrap();
+    let data = Gate::new(upper.data.clone());
+    let file = LSMTFile::open(data.clone(), Some(upper.index.clone()), None, vec![])
+        .await
+        .unwrap();
+    file.write_at(0, &pattern(4096, 1)).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let files: [Arc<dyn VirtualFile>; 1] = [lower(&dir, NEW)];
+    let lowers = open_files_ro(&layers_of(&files).await).await.unwrap();
+
+    data.hold(Call::Sync);
+    let sealing = file.close_seal_onto(&lowers, NEW);
+    let beside = async {
+        // The sync of the trailer, then the sync of the header.
+        data.reached().await;
+        data.hold(Call::Sync);
+        data.release();
+        data.reached().await;
+        // It waits for the seal's sync, which passes, and then fails.
+        data.fail_syncs_after(1);
+        let mut failing = pin!(file.sync());
+        assert!(poll_once(failing.as_mut()).is_pending());
+        data.release();
+        refused(failing.await);
+    };
+    let (sealed, ()) = tokio::join!(sealing, beside);
+
+    let error = refused(sealed);
+    let found = seal_sync_error(&error).unwrap_or_else(|| panic!("{error:#}"));
+    assert_eq!(found.to_string(), BESIDE);
+    assert_eq!(
+        found.source().unwrap().to_string(),
+        "An earlier sync of this file failed."
+    );
+    assert_eq!(parent_of(&upper).await, Some(NEW));
 }
 
 #[tokio::test]

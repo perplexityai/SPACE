@@ -554,8 +554,8 @@ pub struct UndoSyncError {
     source: Box<dyn std::error::Error + Send + Sync + 'static>,
 }
 
-/// Not in the ported source: a `sync` of a seal failed, so the seal, and data that was
-/// written before it, may not be on the disk. The caller stops the use of the files: it
+/// Not in the ported source: a `sync` of a seal, or one beside it, failed, so the seal,
+/// and data that was written before it, may not be on the disk. The caller stops the use of the files: it
 /// makes no undo and records no layer. The object is marked as after a failed `sync`.
 ///
 /// It is not the top error of the call but its cause, as [`UndoSyncError`] is, and is
@@ -2374,7 +2374,8 @@ impl LSMTFile {
     /// a trailer block go after the data. `Ok` means that the data file is on the disk: the
     /// seal syncs it. Reads go on while it runs.
     ///
-    /// A failed `sync` of the seal gives an error with [`SealSyncError`] in its cause
+    /// A failed `sync` of the seal, or one beside it that fails before the call answers
+    /// `Ok`, gives an error with [`SealSyncError`] in its cause
     /// chain; see there. After any other error the caller takes the seal off with
     /// [`undo_unfinished_seal`]. The caller takes the layer as made only after it has
     /// recorded it durably, after an `Ok`.
@@ -2711,10 +2712,14 @@ impl LSMTFile {
         // may have lost data that the trailer and the digest name, which a later sync of
         // the data file does not report. The lock first: a sync that still runs ends.
         let _no_sync = self.sync_lock.lock().await;
-        ensure!(
-            !self.sync_failed.load(Ordering::Acquire),
-            "A sync of this file failed while it was sealed; the sealed file is no layer to use."
-        );
+        if self.sync_failed.load(Ordering::Acquire) {
+            // The header can name the new parent already: no undo, as after a failed
+            // sync of the seal itself.
+            const WHAT: &str =
+                "A sync of this file failed while it was sealed; the sealed file is no layer to use.";
+            let source = FileError::msg("An earlier sync of this file failed.").into_cause();
+            return Err(SealSyncError { what: WHAT, source }).context(WHAT);
+        }
         Ok(SealOutcome {
             uuid: parse_uuid_field(&header.uuid),
             file_size: final_size,

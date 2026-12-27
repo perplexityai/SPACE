@@ -109,7 +109,7 @@ impl Gate {
     }
 
     /// Every sync after the next `count` fails.
-    fn fail_syncs_after(&self, count: usize) {
+    pub(super) fn fail_syncs_after(&self, count: usize) {
         self.passing_syncs.store(count, Ordering::SeqCst);
         self.fail_syncs();
     }
