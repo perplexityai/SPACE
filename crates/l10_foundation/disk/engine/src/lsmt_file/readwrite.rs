@@ -2205,9 +2205,14 @@ impl LSMTFile {
 
         // Not in the ported source, which reads nothing back: the answer is `Ok` only
         // for a file that opens as a layer.
-        LSMTReadOnlyFile::open(self.rw_data_file.clone())
-            .await
-            .context("the sealed file does not open as a layer")?;
+        // The proof is what this seal wrote: the uuid of its header and its size.
+        let uuid = parse_uuid_field(&header.uuid).unwrap_or_else(Uuid::nil);
+        LSMTReadOnlyFile::open(SealedLayer {
+            file: self.rw_data_file.clone(),
+            proof: SealProof::new(uuid, final_size)?,
+        })
+        .await
+        .context("the sealed file does not open as a layer")?;
 
         Ok(tracker.as_ref().map(AppendDigestTracker::descriptor))
     }
