@@ -811,12 +811,9 @@ async fn undo_counted(
         } else {
             None
         };
-        let Some(seal) = seal.filter(|trailer| {
-            trailer.uuid == header.uuid
-                && trailer.virtual_size.get() == header.virtual_size.get()
-                && (data_end..=data_len).contains(&trailer.index_offset.get())
-                && layer_end(trailer) == Some(size)
-        }) else {
+        let Some(seal) =
+            seal.filter(|trailer| is_trailer_of(trailer, &header, size, data_end, data_len))
+        else {
             bail!(
                 "undo_unfinished_seal refused: the data file has {size} bytes, less than the \
                  recorded length {data_len}, and no seal of this upper cut it; it is not made \
@@ -930,9 +927,16 @@ fn is_trailer_of(
     data_end: u64,
     data_len: u64,
 ) -> bool {
+    // A seal of a log-structured upper writes its index at the first sector from the end
+    // of the file, and a failed write can have left that end inside a sector. No record
+    // names a byte of the gap: a record follows a data write of whole sectors that ended
+    // well, and `open` takes no record that ends past the file.
+    let last_index_offset = data_len
+        .checked_next_multiple_of(ALIGNMENT)
+        .unwrap_or(data_len);
     trailer.uuid == header.uuid
         && trailer.virtual_size.get() == header.virtual_size.get()
-        && (data_end..=data_len).contains(&trailer.index_offset.get())
+        && (data_end..=last_index_offset).contains(&trailer.index_offset.get())
         && layer_end(trailer) == Some(size)
 }
 
