@@ -18,9 +18,12 @@ crash before the directory is synced, the old record may come back; read the
 record before you act on it.
 
 A record without `stored` and `object` reads as false and none. This build also
-refuses a record that gives a file the name `server-open` or `device.lock`, or a
-name that starts with `write-mark-`. Nothing in this repository sets `stored` or
-`object` yet.
+refuses a record that gives a file the name `server-open` or `device.lock`, a
+name that starts with `write-mark-` or `.fetch-`, or the name `layer-<layer id>`
+of another layer than the one whose file it is. These rules, and the rule that
+no two files have one name, ignore the case of ASCII letters. A record whose
+layer has a local digest and an object with another `sha256` is refused too.
+Nothing in this repository sets `stored` or `object` yet.
 
 No build that serves volumes shipped before this record form. The build that
 first turns volumes on is the oldest one to go back to.

@@ -13,7 +13,8 @@ use tempfile::TempDir;
 use super::*;
 use crate::tests::{assert_refused, id, malformed_as, record};
 use crate::{
-    Check, FailReason, MAX_ID_BYTES, MAX_NAME_BYTES, MAX_TEXT_BYTES, Malformed, decode, to_bytes,
+    Check, FailReason, MAX_ID_BYTES, MAX_NAME_BYTES, MAX_TEXT_BYTES, Malformed, ObjectFacts,
+    decode, to_bytes,
 };
 
 const REASONS: [FailReason; 3] = [
@@ -1606,6 +1607,29 @@ fn an_attach_with_a_size_a_key_or_a_file_that_differs_is_refused() {
     new.layers[0].local.as_mut().unwrap().digest = None;
     let written = attach_to(&temp, &dir, &old, new).unwrap();
     assert_eq!(written.layers, old.layers);
+}
+
+#[test]
+fn an_attach_that_lists_an_object_with_another_digest_than_the_file_is_refused() {
+    let (temp, dir, old) = rested(1);
+    let had = old.layers[0]
+        .local
+        .as_ref()
+        .unwrap()
+        .digest
+        .clone()
+        .unwrap();
+    let mut new = attached(&old);
+    new.layers[0].object = Some(ObjectFacts {
+        etag: "\"etag\"".into(),
+        sha256: "f".repeat(64),
+        meta_sha256: had.clone(),
+    });
+    let refused = attach_to(&temp, &dir, &old, new.clone());
+    assert_refused!(refused, RecordError::Invalid(Check::DigestsDiffer));
+    // The same list with the file's digest is taken.
+    new.layers[0].object.as_mut().unwrap().sha256 = had;
+    attach_to(&temp, &dir, &old, new).unwrap();
 }
 
 #[test]
