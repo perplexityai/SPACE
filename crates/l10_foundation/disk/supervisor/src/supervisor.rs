@@ -385,6 +385,9 @@ pub(crate) struct Inner {
     closing: AtomicBool,
     /// The syncs of devices that may still run, for the last look of a close.
     pub(crate) syncing: Mutex<Vec<(Uuid, ServeId, Job)>>,
+    /// The sync calls that have yet to note what they find. Each closes its
+    /// channel when it has, or when it gives up.
+    pub(crate) asking: Mutex<Vec<(Uuid, ServeId, watch::Receiver<()>)>>,
     /// The volumes whose record could not say that a sync still ran.
     doubt_unwritten: Mutex<BTreeSet<(Uuid, ServeId)>>,
     /// Held by one close at a time, so that none of them shuts the gate
@@ -2005,6 +2008,7 @@ impl Supervisor {
             closed: Arc::default(),
             closing: AtomicBool::default(),
             syncing: Mutex::default(),
+            asking: Mutex::default(),
             doubt_unwritten: Mutex::default(),
             close_turn: Arc::default(),
             close_looked: AtomicBool::default(),

@@ -10,8 +10,8 @@ use std::fs::File;
 use std::io;
 use std::mem::ManuallyDrop;
 use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::{Arc, PoisonError};
 use std::thread;
 use std::time::Duration;
 
@@ -324,7 +324,10 @@ impl Supervisor {
             (serve, Arc::clone(&entry.forgotten_failed))
         });
         inner.at(Step::SyncServeTaken).await;
-        let synced = self.clone().sync_now(volume, limit).await?;
+        // Held until the word of this call is noted.
+        let mut asking = None;
+        let synced = self.clone().sync_asking(volume, limit, &mut asking);
+        let synced = synced.await?;
         // The answer is about the serve that the call came for, never about
         // one that took its place while the call waited.
         if let Some((serve, forgotten_failed)) = &entry {
@@ -366,6 +369,8 @@ impl Supervisor {
                 none_failed = false;
             }
         }
+        // Noted: a rest that waited for it looks from here on.
+        drop(asking);
         inner.at(Step::SyncLooked).await;
         // In this order: a forget sets the second before the first goes.
         let noted = inner.flush_failed(volume, serve);
@@ -397,6 +402,17 @@ impl Supervisor {
     }
 
     pub(crate) async fn sync_now(self, volume: Uuid, limit: Duration) -> Result<Synced, Error> {
+        self.sync_asking(volume, limit, &mut None).await
+    }
+
+    /// [`Supervisor::sync_now`] for a call that asks the program afterwards:
+    /// a rest waits until it drops what `asking` then holds.
+    async fn sync_asking(
+        self,
+        volume: Uuid,
+        limit: Duration,
+        asking: &mut Option<watch::Sender<()>>,
+    ) -> Result<Synced, Error> {
         let inner = &self.inner;
         inner.usable()?;
         let deadline = after(limit);
@@ -410,7 +426,7 @@ impl Supervisor {
             Ask::Answer(synced) => return Ok(synced),
             Ask::Device(hold, serve, forgotten_failed) => (hold, serve, forgotten_failed),
         };
-        let synced = self.sync_held(volume, deadline, hold, serve).await;
+        let synced = self.sync_held(volume, deadline, hold, serve, asking).await;
         // Whatever the wait found: the volume failed before it was forgotten.
         if forgotten_failed.load(SeqCst) {
             return Ok(Synced::Failed(FailReason::FlushFailed));
@@ -425,6 +441,7 @@ impl Supervisor {
         deadline: Option<Instant>,
         hold: Arc<Hold>,
         serve: ServeId,
+        asking: &mut Option<watch::Sender<()>>,
     ) -> Result<Synced, Error> {
         let inner = &self.inner;
         let gate = inner.locks.gate(&volume);
@@ -434,11 +451,12 @@ impl Supervisor {
             return Ok(Synced::NotInTime);
         }
         inner.at(Step::SyncJoins).await;
-        let Some(mut job) = Inner::join(inner, volume, hold, serve) else {
+        let Some((mut job, sender)) = Inner::join(inner, volume, hold, serve) else {
             // A close lets no sync in, and the call says so.
             inner.usable()?;
             return Ok(Synced::NotInTime);
         };
+        *asking = Some(sender);
         let ran = match within(deadline, job.wait_for(Option::is_some)).await {
             None => return Ok(Synced::NotInTime),
             Some(Ok(ran)) => *ran,
@@ -710,7 +728,12 @@ impl Inner {
     /// The sync of the volume that has not begun yet, or a new one, which
     /// begins when the one that runs has ended. `None` when the supervisor no
     /// longer holds `hold` for the volume, and when a rest takes no new sync.
-    fn join(inner: &Arc<Self>, volume: Uuid, hold: Arc<Hold>, serve: ServeId) -> Option<Job> {
+    fn join(
+        inner: &Arc<Self>,
+        volume: Uuid,
+        hold: Arc<Hold>,
+        serve: ServeId,
+    ) -> Option<(Job, watch::Sender<()>)> {
         let mut entries = inner.entries();
         let entry = entries.get_mut(&volume)?;
         // Under the lock: a close sees every sync that began before it.
@@ -725,7 +748,7 @@ impl Inner {
             return None;
         }
         if let Some(job) = entry.job.as_ref().filter(|job| runs_sync(job)) {
-            return Some(job.clone());
+            return Some((job.clone(), inner.asks(volume, serve)));
         }
         if entry.resting > 0 {
             return None;
@@ -736,6 +759,7 @@ impl Inner {
         syncing.retain(|(_, _, job)| runs_sync(job));
         syncing.push((volume, serve, job.clone()));
         drop(syncing);
+        let asking = inner.asks(volume, serve);
         let inner = Arc::clone(inner);
         tokio::spawn(async move {
             let turn = hold.turn.lock().await;
@@ -748,11 +772,26 @@ impl Inner {
             drop(hold);
             answer.send_replace(ran);
         });
-        Some(job)
+        Some((job, asking))
+    }
+
+    /// Lists a sync call that joins. Under the lock of the entries, so that
+    /// a rest that has seen its sync end has it in the list.
+    fn asks(&self, volume: Uuid, serve: ServeId) -> watch::Sender<()> {
+        let (sender, receiver) = watch::channel(());
+        let mut asking = self.asking();
+        asking.retain(|(_, _, call)| call.has_changed().is_ok());
+        asking.push((volume, serve, receiver));
+        sender
+    }
+
+    fn asking(&self) -> std::sync::MutexGuard<'_, Vec<(Uuid, ServeId, watch::Receiver<()>)>> {
+        self.asking.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Waits until no sync can still lose a flush of `serve` unseen: each
-    /// that runs has ended, or has noted its failure. A sync that fails
+    /// that runs has ended, or has noted its failure, and no call of one
+    /// still waits for the program's word. A sync that fails
     /// waits for the volume's lock to write it, so a caller that holds the
     /// lock is woken by the note. The guard of `hold`, the volume's open
     /// device, keeps the next sync from beginning; with a failure noted there
@@ -780,6 +819,20 @@ impl Inner {
         let quiet = async {
             for mut job in running {
                 while runs_sync(&job) && job.changed().await.is_ok() {}
+            }
+            // Read only now: with each sync ended, no more call joins one.
+            let asking: Vec<_> = {
+                let entries = self.entries();
+                let entry = entries.get(&volume);
+                let counts = |of: ServeId| entry.is_some_and(|entry| entry.takes_failure_of(of));
+                let asking = self.asking();
+                let found = asking
+                    .iter()
+                    .filter(|(v, of, _)| *v == volume && counts(*of));
+                found.map(|(_, _, call)| call.clone()).collect()
+            };
+            for mut call in asking {
+                while call.changed().await.is_ok() {}
             }
             match hold {
                 Some(hold) => Some(hold.turn.lock().await),

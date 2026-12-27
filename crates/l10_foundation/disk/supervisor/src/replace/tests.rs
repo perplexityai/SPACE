@@ -2875,6 +2875,58 @@ async fn a_rest_waits_for_a_sync_in_flight_after_the_device_is_let_go() {
     assert!(!rig.record(volume).unwrap().at_rest);
 }
 
+/// The call asks the program after its sync ended. A failure that it is
+/// told there comes to a rest that began meanwhile.
+#[tokio::test]
+async fn a_rest_waits_for_a_sync_call_that_still_asks_for_its_word() {
+    let rig = Rig::new();
+    let (supervisor, _) = rig.start().await;
+    let spec = rig.spec(1);
+    supervisor.serve(spec.clone()).await.unwrap();
+    let word = |flush_failed| {
+        let Step::Says(mut health) = says(MgrPhase::Serving, 7, 100) else {
+            unreachable!()
+        };
+        health.flush_failed = Some(flush_failed);
+        Step::Says(health)
+    };
+    let write = spec.write.id;
+    let resting = Step::Rests(RestAnswer::Resting { write });
+    let answers = [word(true), resting, word(false)];
+    *lock(&rig.control.script) = Some(VecDeque::from(answers));
+    // The first question, the sync call's, gets its answer only when told.
+    let (answer, held) = std::sync::mpsc::channel::<()>();
+    let held = std::sync::Mutex::new(Some(held));
+    *lock(&rig.control.at_health) = Some(Arc::new(move || {
+        let first = lock(&held).take();
+        if let Some(held) = first {
+            held.recv_timeout(10 * SECOND).unwrap();
+        }
+    }));
+    let (one, volume) = (supervisor.clone(), spec.id);
+    // On a thread of its own: the wait for the answer blocks it.
+    let sync = std::thread::spawn(move || {
+        let mut runtime = tokio::runtime::Builder::new_current_thread();
+        let runtime = runtime.enable_all().build().unwrap();
+        runtime.block_on(one.sync_device(volume, 10 * SECOND))
+    });
+    while lock(&rig.control.script).as_ref().unwrap().len() > 2 {
+        tokio::task::yield_now().await;
+    }
+    let one = supervisor.clone();
+    let rest = tokio::spawn(async move { one.rest(volume, 10 * SECOND).await });
+    while !lock(&rig.control.script).as_ref().unwrap().is_empty() {
+        tokio::task::yield_now().await;
+    }
+    idle().await;
+    assert!(!rest.is_finished());
+    answer.send(()).unwrap();
+    let failed = FailReason::FlushFailed;
+    assert_eq!(rest.await.unwrap().unwrap(), Rested::Failed(failed));
+    assert_eq!(sync.join().unwrap().unwrap(), Synced::Failed(failed));
+    assert!(!rig.record(volume).unwrap().at_rest);
+}
+
 #[tokio::test]
 async fn a_flush_that_fails_while_the_confirm_of_a_rest_is_written_takes_the_mark_back() {
     let rig = Rig::new();
