@@ -240,7 +240,8 @@ pub enum Found {
     /// volume is served at this endpoint.
     Adopted(Endpoint),
     /// The record says serving and the program is gone or answers
-    /// otherwise, or the mark of a failed flush could not be looked up, for
+    /// otherwise, a rest that was asked for has not ended, or the mark of a
+    /// failed flush could not be looked up, for
     /// this reason. The volume has no endpoint.
     Lost(String),
     /// The record says starting. A repeat of the serve goes on with it.
@@ -1512,6 +1513,47 @@ impl Inner {
         }
     }
 
+    /// Opens the device of a volume whose rest was asked and that holds
+    /// none, with the checks of the open, so that a repeat of the rest can
+    /// sync it. No endpoint is answered for it. The caller holds the
+    /// volume's lock.
+    pub(crate) async fn hold_again(&self, volume: Uuid, record: &Record) {
+        let held = |entry: &Entry| entry.held.is_some();
+        if self.entries().get(&volume).is_none_or(held) {
+            return;
+        }
+        match self.live(volume, record).await {
+            Ok((_, hold)) => self.keep(volume, hold),
+            Err(NotLive::FlushFailed) => self.hear(volume, (record.device_id, record.owner_tag)),
+            Err(NotLive::Other(why)) => {
+                tracing::warn!(%volume, why, "the device of an asked rest is not held");
+            }
+        }
+    }
+
+    /// Answers the endpoint again for a program that said it holds writes,
+    /// when the open kept it back. The caller holds the volume's lock.
+    pub(crate) async fn give_back(&self, volume: Uuid, record: &Record) {
+        let serve = (record.device_id, record.owner_tag);
+        let kept_back =
+            |entry: &Entry| matches!(entry.state, VolumeState::Stopping | VolumeState::Lost);
+        if !self.entries().get(&volume).is_some_and(kept_back) {
+            return;
+        }
+        match self.live(volume, record).await {
+            // A failure noted meanwhile is recorded by its own path.
+            Ok(_) if self.flush_failed(volume, serve) => {}
+            Ok((endpoint, hold)) => {
+                self.keep(volume, hold);
+                self.note(volume, serve, VolumeState::Serving(endpoint));
+            }
+            Err(NotLive::FlushFailed) => self.hear(volume, serve),
+            Err(NotLive::Other(why)) => {
+                tracing::warn!(%volume, why, "a volume that holds writes has no endpoint");
+            }
+        }
+    }
+
     /// What the open finds for one record. It starts and ends nothing and
     /// writes nothing.
     async fn look(&self, volume: Uuid, record: &Record) -> (Found, Entry) {
@@ -1537,6 +1579,14 @@ impl Inner {
                 return lost(why);
             }
             return match self.live(volume, record).await {
+                // A program that was told to rest can take no write: no
+                // endpoint until `rest` hears that it holds writes.
+                Ok((_, hold)) if record.rest_asked => {
+                    let why = "a rest that was asked for has not ended".to_owned();
+                    let mut entry = Entry::new(serve, VolumeState::Stopping);
+                    entry.held = Some(hold);
+                    (Found::Lost(why), entry)
+                }
                 Ok((endpoint, hold)) => {
                     let mut entry = Entry::new(serve, VolumeState::Serving(endpoint.clone()));
                     entry.held = Some(hold);

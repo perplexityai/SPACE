@@ -126,7 +126,10 @@ own process as a library.
   volume can make it up to `control_limit` longer, plus its record writes.
   It is never read as rest. While the record has it, a serve whose program
   answers as healthy is refused as `Why::RestPending`: `rest` ends it. A rest
-  that `start` cannot finish leaves the volume with no endpoint. An older
+  that `start` cannot finish leaves the volume with no endpoint. The open
+  gives such a volume none either and names it in `Found::Lost`; the endpoint
+  comes back when the program says that it holds writes. A repeat of `rest`
+  opens the device, with the checks of the open, when none is held. An older
   build refuses a record
   that has it, so a node is not rolled back across it.
 - A serve of a record at rest takes its place, after the host said that the
@@ -390,6 +393,14 @@ limit means no limit.
   the record is at rest with its flush known, it names at least one layer,
   every one marked as stored, no flush failed and it names every file: the
   next start removes such a tree.
+- A failed start whose look for mounts fails or finds one is not put at rest.
+  Nothing tries it again, also when the mounts can be read again: the same
+  spec is refused as `Why::Ended`, another as `Why::NotAtRest`, and `forget`
+  is the way out.
+- A flush failure that is noted while the second write of a rest's mark runs
+  is taken back by the same supervisor. When the process ends after that write
+  and before the failure or the take-back is on disk, the record says at rest
+  and has no failure.
 - The mount cases were run with bind mounts of directories in a mount
   namespace of the test's own. A mounted file and other kinds of mount have no
   test here. A mount of another mount namespace is not seen.

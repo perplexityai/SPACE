@@ -19,7 +19,7 @@ use crate::control::{MgrPhase, RestAnswer};
 use crate::stand_in::{BOOT, How, Rig, Step, device, lock, says};
 use crate::supervisor::{Step as Cut, UNLOOKABLE};
 use crate::sweep::KeptReason;
-use crate::{Error, SealSync, StopMode, Supervisor, Synced, VolumeSpec, Why};
+use crate::{Error, Found, SealSync, StopMode, Supervisor, Synced, VolumeSpec, Why};
 
 const SECOND: Duration = Duration::from_secs(1);
 
@@ -2487,7 +2487,7 @@ async fn the_intent_of_a_rest_is_taken_away_when_the_program_holds_writes() {
     let (_first, spec) = gone_at(&rig, Cut::RestIntended).await;
     let word = || says(MgrPhase::Serving, 7, 100);
     let holds = Step::Rests(RestAnswer::HoldsWrites);
-    *lock(&rig.control.script) = Some(VecDeque::from([word(), word(), holds]));
+    *lock(&rig.control.script) = Some(VecDeque::from([word(), word(), holds, word()]));
     let (next, _) = rig.start().await;
     assert_eq!(asks(&rig), 1);
     let record = rig.record(spec.id).unwrap();
@@ -3156,6 +3156,32 @@ async fn a_program_that_was_told_to_rest_is_not_served_until_the_rest_ends() {
 
 /// The same after a restart, where the start cannot finish the rest: also
 /// no endpoint that was found at the start is left.
+/// The same at the open of the next supervisor, before any start.
+#[tokio::test]
+async fn an_open_answers_no_endpoint_for_an_asked_rest_until_it_holds_writes() {
+    let rig = Rig::new();
+    let (_first, spec) = gone_at(&rig, Cut::RestIntended).await;
+    assert!(rig.host.stand_in(spec.id).guest_write());
+    let (next, report) = rig.opened().await;
+    assert_eq!(next.endpoint(spec.id), None, "{report:?}");
+    let adopted = matches!(report.volumes[0].1, Found::Adopted(_));
+    assert!(!adopted, "{report:?}");
+    next.start().await.unwrap();
+    assert_eq!(next.endpoint(spec.id), Some(device(7)));
+}
+
+/// The open got no answer, so it holds no device.
+#[tokio::test]
+async fn a_repeated_rest_opens_the_device_that_the_open_could_not() {
+    let rig = Rig::new();
+    let (_first, spec) = gone_at(&rig, Cut::RestIntended).await;
+    *lock(&rig.control.script) = Some(VecDeque::from([Step::Fails, Step::Fails]));
+    let (next, _) = rig.start().await;
+    *lock(&rig.control.script) = None;
+    let rested = next.rest(spec.id, 10 * SECOND).await.unwrap();
+    assert_eq!(rested, Rested::AtRest);
+}
+
 #[tokio::test]
 async fn a_rest_that_the_start_cannot_finish_leaves_no_endpoint() {
     for asks_program in [true, false] {

@@ -175,7 +175,12 @@ impl Supervisor {
             (record, None) if record.rest_unconfirmed => {
                 return self.confirm_own_rest(volume, &record, deadline).await;
             }
-            (record, None) => (record.device_id, record.owner_tag),
+            (record, None) => {
+                if record.rest_asked {
+                    inner.hold_again(volume, &record).await;
+                }
+                (record.device_id, record.owner_tag)
+            }
         };
         drop(held);
         // With no lock held: a sync that hangs must not hold up a stop.
@@ -259,6 +264,7 @@ impl Supervisor {
                 let identity = record.clone();
                 let undo = move |dir: &RecordDir| dir.set_rest_asked(&identity.identity(), false);
                 inner.change(&writing, volume, false, undo).await?;
+                inner.give_back(volume, &record).await;
                 return Ok(Rested::HoldsWrites);
             }
             Some(Ok(RestAnswer::Resting { write })) => write,
@@ -397,14 +403,6 @@ impl Supervisor {
                 .await;
             if !matches!(rested, Ok(Rested::AtRest | Rested::HoldsWrites)) {
                 tracing::warn!(%volume, ?rested, "a rest that was asked for did not end");
-                // No endpoint stays for a program that can be at rest.
-                if let Ok(Some(now)) = self.inner.read(volume).await
-                    && now.rest_asked
-                    && now.phase == Phase::Serving
-                {
-                    let serve = (now.device_id, now.owner_tag);
-                    self.inner.note(volume, serve, VolumeState::Stopping);
-                }
             }
         }
     }
