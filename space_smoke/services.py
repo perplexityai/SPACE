@@ -511,6 +511,7 @@ class SmokeServices:
             fixture._handoff_control = cast(Any, kind)
             fixture._teardown_restart_control = cast(Any, kind)
             fixture._retained_only_copy_control = cast(Any, kind)
+            fixture._failed_cold_create_control = cast(Any, kind)
             fixture._orphaned_restore_pod_gc_control = cast(Any, kind)
             fixture._warm_pool_worker_readiness_control = cast(Any, kind)
             fixture._orphaned_sandbox_lost_control = cast(Any, kind)

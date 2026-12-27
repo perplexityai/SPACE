@@ -1022,6 +1022,51 @@ class TeardownRestartControl(PendingBackupControl, Protocol):
         ...
 
 
+class FailedColdCreateControl(Protocol):
+    """Kind-only operations for a cold create that its node gives up.
+
+    The fault is a process fault: node-manager is held on the sandbox workers
+    until the create's start has timed out. Everything else goes through the
+    public API and pod reads.
+    """
+
+    def sandbox_pool_nodes(self) -> list[str]: ...
+
+    def hold_node_manager(self, node_name: str) -> None:
+        """Stop node-manager on the node, so its RPCs wait."""
+        ...
+
+    def release_node_manager(self, node_name: str) -> None:
+        """Continue node-manager on the node."""
+        ...
+
+    def native_create_accepted(
+        self, *, template: str, metadata: Mapping[str, str]
+    ) -> tuple[str, str]:
+        """Native create; returns its operation id and bare sandbox uuid without waiting."""
+        ...
+
+    def operation(self, operation_id: str) -> dict[str, Any]:
+        """The public operation's record."""
+        ...
+
+    def native_sandbox_present(self, sandbox_id: str) -> bool:
+        """Whether the native API still finds the sandbox."""
+        ...
+
+    def native_sandbox_state(self, sandbox_id: str) -> str:
+        """The sandbox's control-plane state from the native API."""
+        ...
+
+    def sandbox_pods(self, sandbox_id: str) -> list[SandboxPodView]:
+        """The sandbox's pods by label, including terminating ones."""
+        ...
+
+    def api_delete(self, sandbox_id: str) -> str:
+        """The public delete; returns its operation id without waiting."""
+        ...
+
+
 class RetainedOnlyCopyControl(Protocol):
     """Kind-only operations for an interrupted suspend that leaves the only copy.
 

@@ -6213,7 +6213,11 @@ class KindHarness:
     def sandbox_pod_count(self) -> int:
         return len(self.live_sandbox_pods())
 
-    def native_create_sandbox(self, *, template: str, metadata: Mapping[str, str]) -> str:
+    def native_create_accepted(
+        self, *, template: str, metadata: Mapping[str, str]
+    ) -> tuple[str, str]:
+        """`POST /v1/sandboxes`; returns the operation id and bare sandbox uuid without waiting."""
+
         self._require_isolated_kind("native create")
         body = json.dumps(
             {"template": template, "runtime": "fc", "env": {}, "metadata": dict(metadata), "resources": None}
@@ -6239,6 +6243,14 @@ class KindHarness:
         raw_id = payload.get("sandbox_id") if isinstance(payload, dict) else None
         if not isinstance(operation_id, str) or not operation_id or not isinstance(raw_id, str) or not raw_id:
             raise RuntimeError("native create returned no operation_id or sandbox_id")
+        # The native route answers `sbx_<uuid>`; the pod label and the ECW route
+        # speak the bare uuid (`ids::sandbox_label_or_id` strips the prefix).
+        return operation_id, _sql_uuid(raw_id.removeprefix("sbx_"))
+
+    def native_create_sandbox(self, *, template: str, metadata: Mapping[str, str]) -> str:
+        operation_id, sandbox_id = self.native_create_accepted(
+            template=template, metadata=metadata
+        )
         deadline = time.monotonic() + 180
         while True:
             state = self.operation_state(operation_id)
@@ -6247,9 +6259,7 @@ class KindHarness:
             if state in ("failed", "canceled", "expired") or time.monotonic() >= deadline:
                 raise RuntimeError(f"native create operation {operation_id} ended {state or 'pending'}")
             time.sleep(1)
-        # The native route answers `sbx_<uuid>`; the pod label and the ECW route
-        # speak the bare uuid (`ids::sandbox_label_or_id` strips the prefix).
-        return _sql_uuid(raw_id.removeprefix("sbx_"))
+        return sandbox_id
 
     def node_groups(self) -> list[AdminNodeGroupView]:
         listing = self._admin("GET", "node-groups", expect=(200,))
