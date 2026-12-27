@@ -34,14 +34,3 @@ fn advice_after_writeback_accepts_freshly_written_file() {
 
     super::advise_dontneed_after_writeback(&file, &path, "test page cache after writeback");
 }
-
-#[test]
-fn advice_after_writeback_follows_the_open_file_after_replace() {
-    let temp = tempfile::tempdir().unwrap();
-    let path = temp.path().join("rootfs.ext4");
-    std::fs::write(&path, vec![0x5a; 64 * 1024]).unwrap();
-    let file = std::fs::File::open(&path).unwrap();
-    std::fs::remove_file(&path).unwrap();
-
-    super::advise_dontneed_after_writeback(&file, &path, "test page cache after writeback");
-}

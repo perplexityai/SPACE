@@ -10,10 +10,13 @@
 //! The advice is only a hint, so the controller drops work rather than queue
 //! it: at most [`WRITEBACK_ADVICE_CONCURRENCY`] waits run at once, which keeps
 //! slow storage from filling the shared blocking pool, and nothing new starts
-//! once shutdown begins. Running waits are tracked so the service drain can
-//! join them before it releases the service mutex.
+//! once shutdown begins. Running waits are tracked so the service can join
+//! them before it releases the service mutex. The drain closes the controller
+//! when it begins and joins it only after the transfer and admission drains,
+//! under its own short deadline, so these hints never take time from work
+//! that must reach durable state.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use pplx_space_page_cache as page_cache;
@@ -66,6 +69,20 @@ impl WritebackAdviceController {
     /// destination lock. The file is opened here, so the wait and the advice
     /// apply to this output even if a later pull replaces the path first.
     pub(super) fn submit(&self, path: &Path, operation: &'static str) -> WritebackAdviceAdmission {
+        self.submit_with(path, operation, move |file, path| {
+            page_cache::advise_dontneed_after_writeback(&file, &path, operation);
+        })
+    }
+
+    fn submit_with<F>(
+        &self,
+        path: &Path,
+        operation: &'static str,
+        wait: F,
+    ) -> WritebackAdviceAdmission
+    where
+        F: FnOnce(std::fs::File, PathBuf) + Send + 'static,
+    {
         let Ok(permit) = self.inner.permits.clone().try_acquire_owned() else {
             tracing::debug!(
                 path = %path.display(),
@@ -74,14 +91,11 @@ impl WritebackAdviceController {
             );
             return WritebackAdviceAdmission::AtCapacity;
         };
-        let closed = self
-            .inner
-            .closed
-            .lock()
-            .expect("writeback advice admission lock poisoned");
-        if *closed {
+        if self.is_closed() {
             return WritebackAdviceAdmission::ShuttingDown;
         }
+        // Open before taking the admission lock, so a slow open delays only
+        // this submission and never shutdown.
         let file = match std::fs::File::open(path) {
             Ok(file) => file,
             Err(error) => {
@@ -95,27 +109,45 @@ impl WritebackAdviceController {
             }
         };
         let path = path.to_path_buf();
+        let closed = self
+            .inner
+            .closed
+            .lock()
+            .expect("writeback advice admission lock poisoned");
+        if *closed {
+            return WritebackAdviceAdmission::ShuttingDown;
+        }
         drop(self.inner.tasks.spawn_blocking(move || {
             let _permit = permit;
-            page_cache::advise_dontneed_after_writeback(&file, &path, operation);
+            wait(file, path);
         }));
         WritebackAdviceAdmission::Started
     }
 
-    /// Stop starting waits and join the running ones within `timeout`.
+    fn is_closed(&self) -> bool {
+        *self
+            .inner
+            .closed
+            .lock()
+            .expect("writeback advice admission lock poisoned")
+    }
+
+    /// Stop starting waits. Running ones keep going until [`Self::wait`].
+    pub fn close(&self) {
+        let mut closed = self
+            .inner
+            .closed
+            .lock()
+            .expect("writeback advice admission lock poisoned");
+        *closed = true;
+        self.inner.tasks.close();
+    }
+
+    /// Join the running waits within `timeout`, after [`Self::close`].
     ///
     /// Returns `false` when a wait is still running at the deadline. The
     /// caller must then not release the service mutex through a normal exit.
-    pub async fn shutdown(&self, timeout: std::time::Duration) -> bool {
-        {
-            let mut closed = self
-                .inner
-                .closed
-                .lock()
-                .expect("writeback advice admission lock poisoned");
-            *closed = true;
-            self.inner.tasks.close();
-        }
+    pub async fn wait(&self, timeout: std::time::Duration) -> bool {
         tokio::time::timeout(timeout, self.inner.tasks.wait())
             .await
             .is_ok()
@@ -123,66 +155,4 @@ impl WritebackAdviceController {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn written_file(dir: &tempfile::TempDir) -> std::path::PathBuf {
-        let path = dir.path().join("rootfs.ext4");
-        std::fs::write(&path, vec![0x5a; 64 * 1024]).unwrap();
-        path
-    }
-
-    #[tokio::test]
-    async fn submit_starts_a_tracked_wait_and_shutdown_joins_it() {
-        let temp = tempfile::tempdir().unwrap();
-        let path = written_file(&temp);
-        let controller = WritebackAdviceController::new();
-
-        assert_eq!(
-            controller.submit(&path, "test"),
-            WritebackAdviceAdmission::Started
-        );
-        assert!(
-            controller
-                .shutdown(std::time::Duration::from_secs(10))
-                .await
-        );
-    }
-
-    #[tokio::test]
-    async fn submit_after_shutdown_starts_nothing() {
-        let temp = tempfile::tempdir().unwrap();
-        let path = written_file(&temp);
-        let controller = WritebackAdviceController::new();
-
-        assert!(controller.shutdown(std::time::Duration::from_secs(1)).await);
-        assert_eq!(
-            controller.submit(&path, "test"),
-            WritebackAdviceAdmission::ShuttingDown
-        );
-    }
-
-    #[tokio::test]
-    async fn submit_at_capacity_is_skipped() {
-        let temp = tempfile::tempdir().unwrap();
-        let path = written_file(&temp);
-        let controller = WritebackAdviceController::with_concurrency(0);
-
-        assert_eq!(
-            controller.submit(&path, "test"),
-            WritebackAdviceAdmission::AtCapacity
-        );
-    }
-
-    #[tokio::test]
-    async fn submit_of_missing_file_is_skipped() {
-        let temp = tempfile::tempdir().unwrap();
-        let controller = WritebackAdviceController::new();
-
-        assert_eq!(
-            controller.submit(&temp.path().join("missing"), "test"),
-            WritebackAdviceAdmission::OpenFailed
-        );
-        assert!(controller.shutdown(std::time::Duration::from_secs(1)).await);
-    }
-}
+mod tests;
