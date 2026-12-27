@@ -1032,6 +1032,27 @@ async fn an_undo_that_stops_between_two_of_its_steps_is_made_again() {
     assert!(stopped >= SHAPES.len(), "{stopped}");
 }
 
+/// A write that failed can leave a part of a sector at the end of the file. The seal then
+/// writes its index at the next sector, past the recorded length.
+#[tokio::test]
+async fn an_undo_mends_a_torn_header_after_a_failed_write_left_a_part_of_a_sector() {
+    for part in [1, 513] {
+        let mut w = written(LOG).await;
+        w.data.torn.store(part, Ordering::SeqCst);
+        refused(w.file.write_at(32768, &pattern(4096, 9)).await);
+        let (data_len, index_len) = w.file.sync_for_undo(LIMIT).await.unwrap();
+        assert!(!data_len.is_multiple_of(512), "{part}: {data_len}");
+        w.file.close_seal().await.unwrap();
+        drop(w.file);
+        w.upper.data.write_at(0, &[0; 4096]).await.unwrap();
+
+        assert!(undo(&w.upper, data_len, index_len).await.unwrap());
+
+        assert_eq!(w.upper.data.size().await.unwrap(), data_len);
+        opens_and_writes(&w.upper, w.image, &format!("{part} bytes")).await;
+    }
+}
+
 #[tokio::test]
 async fn an_undo_after_a_failed_call_is_made_again_and_the_error_is_no_refusal() {
     for shape in [LOG, PREALLOCATED] {
