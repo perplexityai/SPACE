@@ -23,10 +23,7 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use uuid::Uuid;
 
-use crate::{Detach, Driver, Served, ServedLists};
-
-/// The list version that the control plane answers to every register.
-pub(crate) const LIST_VERSION: u64 = 41;
+use crate::{Detach, Driver, Error, Served, ServedLists};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Call {
@@ -148,6 +145,7 @@ pub(crate) type TestDriver = Driver<World, World, World, World>;
 /// One process: a driver and the task that runs it.
 pub(crate) struct Process {
     pub(crate) driver: Arc<TestDriver>,
+    world: Arc<World>,
     task: JoinHandle<()>,
 }
 
@@ -159,16 +157,30 @@ impl Process {
 
     /// Drops the call of `run` and makes another on the same driver.
     pub(crate) async fn run_again(self) -> Process {
-        let Process { driver, task } = self;
+        let Process {
+            driver,
+            world,
+            task,
+        } = self;
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
         let running = Arc::clone(&driver);
         let task = tokio::spawn(async move { running.run().await });
-        Process { driver, task }
+        Process {
+            driver,
+            world,
+            task,
+        }
+    }
+
+    /// Asks for the offer of a save on the list as it is.
+    pub(crate) fn ready_merge(&self, volume: Uuid, epoch: u64) -> Result<Option<Offer>, Error> {
+        let list = self.world.list(volume);
+        self.driver.ready_merge(volume, epoch, &list)
     }
 
     pub(crate) fn offer(&self, volume: Uuid, epoch: u64) -> Option<Uuid> {
-        let offer = self.driver.ready_merge(volume, epoch).unwrap();
+        let offer = self.ready_merge(volume, epoch).unwrap();
         offer.map(|offer| offer.merged)
     }
 
@@ -266,7 +278,11 @@ impl World {
         *driver.acts_on.lock().unwrap() = acts;
         let running = Arc::clone(&driver);
         let task = tokio::spawn(async move { running.run().await });
-        Process { driver, task }
+        Process {
+            driver,
+            world: Arc::clone(self),
+            task,
+        }
     }
 
     fn lists(&self) -> MutexGuard<'_, BTreeMap<Uuid, Vol>> {
@@ -498,6 +514,7 @@ impl World {
                 holds_point: layer.holds_point,
                 mappings: layer.mappings,
                 unproven: layer.digest.is_none(),
+                stored: layer.key.is_some(),
             })
             .collect()
     }
@@ -578,10 +595,10 @@ impl World {
     pub(crate) fn adopt(&self, process: &Process, volume: Uuid) -> bool {
         let mut lists = self.lists();
         let epoch = lists[&volume].epoch;
-        let Some(offer) = process.driver.ready_merge(volume, epoch).unwrap() else {
+        let list = &lists[&volume].list;
+        let Some(offer) = process.driver.ready_merge(volume, epoch, list).unwrap() else {
             return false;
         };
-        assert_eq!(offer.list_version, LIST_VERSION);
         let list = &mut lists.get_mut(&volume).unwrap().list;
         let first = list.iter().position(|l| l.id == offer.run[0]).unwrap();
         let merged = ListLayer {
@@ -615,12 +632,10 @@ impl World {
         (after("\"merged\""), after("\"tries\"").parse().unwrap())
     }
 
-    /// Puts a list version into the job file, which holds none yet.
-    pub(crate) fn save_list_version(&self, volume: Uuid, version: u64) {
-        let path = self.lists()[&volume].directory.path().join(JOB_FILE);
-        let text = fs::read_to_string(&path).unwrap();
-        let rest = text.strip_prefix('{').unwrap();
-        fs::write(path, format!("{{\"list_version\":{version},{rest}")).unwrap();
+    /// The layers of the volume, or none for a volume that is not served.
+    pub(crate) fn list(&self, volume: Uuid) -> Vec<ListLayer> {
+        let found = self.lists().get(&volume).map(|v| v.list.clone());
+        found.unwrap_or_default()
     }
 
     pub(crate) fn job_text(&self, volume: Uuid) -> String {
@@ -711,6 +726,7 @@ impl ServedLists for World {
                 directory: found.directory.path(),
                 list: &found.list,
                 fence: 7,
+                attachment: Uuid::from_u128(8),
                 moved: found.moved,
                 epoch: found.epoch,
                 ended: &found.ended,
@@ -761,9 +777,7 @@ fn unreachable() -> RegistryOutcome {
 impl Registry for World {
     async fn register(&self, request: RegistryRequest<'_>) -> RegisterOutcome {
         match self.call(request.volume, Call::Register).await {
-            Mode::Answer => RegisterOutcome::Done {
-                list_version: Some(LIST_VERSION),
-            },
+            Mode::Answer => RegisterOutcome::Done,
             Mode::Refuse => RegisterOutcome::Refused {
                 reason: "a point".to_owned(),
             },

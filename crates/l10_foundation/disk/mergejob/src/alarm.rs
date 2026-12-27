@@ -17,9 +17,9 @@ pub const ALARM_DROPS: u32 = 3;
 pub enum Reason {
     Stops,
     ClearWaits,
+    Saves,
     Mismatch,
     Points,
-    ListVersion,
     NoDigest,
     Helper,
     Store,
@@ -32,9 +32,9 @@ impl Reason {
         match self {
             Self::Stops => "stops",
             Self::ClearWaits => "clear_waits",
+            Self::Saves => "saves",
             Self::Mismatch => "mismatch",
             Self::Points => "points",
-            Self::ListVersion => "list_version",
             Self::NoDigest => "no_digest",
             Self::Helper => "helper",
             Self::Store => "store",

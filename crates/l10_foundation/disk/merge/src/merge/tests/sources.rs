@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs;
 
-use super::support::{Call, FENCE, Fault, Volume, config, digest_of, id, layer, six};
+use super::support::{ATTACHMENT, Call, FENCE, Fault, Volume, config, digest_of, id, layer, six};
 use crate::act::Outcome;
 use crate::{
     Act, ActKind, BuildOutcome, BuildRequest, Committed, Config, Decision, Error, JOB_FILE,
@@ -99,6 +99,7 @@ async fn the_mappings_and_the_digest_reach_the_build_request() {
             (102, Some(digest_of(id(3)))),
             (103, Some(digest_of(id(4)))),
             (104, Some(digest_of(id(5)))),
+            (105, Some(digest_of(id(6)))),
         ]
     );
 }
@@ -109,7 +110,7 @@ fn refused_at_both(spoil: impl Fn(&mut ListLayer), expected: impl Fn(&Error) -> 
     let mut v = Volume::new(six());
     spoil(&mut v.list[2]);
     let list = v.list.clone();
-    let error = v.merge().decide(&list, 1).unwrap_err();
+    let error = v.merge().decide(&list, 1, ATTACHMENT).unwrap_err();
     assert!(expected(&error), "{error}");
     assert!(v.files().is_empty());
 
@@ -118,7 +119,7 @@ fn refused_at_both(spoil: impl Fn(&mut ListLayer), expected: impl Fn(&Error) -> 
     let before = fs::read(v.directory.path().join(JOB_FILE)).unwrap();
     spoil(&mut v.list[2]);
     let list = v.list.clone();
-    let error = v.merge().decide(&list, 1).unwrap_err();
+    let error = v.merge().decide(&list, 1, ATTACHMENT).unwrap_err();
     assert!(expected(&error), "{error}");
     assert_eq!(fs::read(v.directory.path().join(JOB_FILE)).unwrap(), before);
     assert_eq!(v.files(), BTreeSet::from([JOB_FILE.to_owned()]));
@@ -177,7 +178,7 @@ fn mappings_past_u64_are_refused_at_a_build_request_too() {
     v.list[5].mappings = 1;
     let list = v.list.clone();
     assert!(matches!(
-        v.merge().decide(&list, 1),
+        v.merge().decide(&list, 1, ATTACHMENT),
         Err(Error::Pick(PickError::MappingsOverflow))
     ));
     assert_eq!(fs::read(v.directory.path().join(JOB_FILE)).unwrap(), before);
@@ -209,7 +210,7 @@ fn a_run_that_only_unproven_layers_stop_is_named() {
     for layer in &mut v.list {
         layer.digest = Some(digest_of(layer.id));
     }
-    assert_eq!(request(&v.decide().unwrap()).run.len(), 4);
+    assert_eq!(request(&v.decide().unwrap()).run.len(), 5);
 }
 
 #[test]
@@ -217,7 +218,10 @@ fn an_unproven_layer_is_left_out_of_the_run() {
     let mut v = Volume::new(six());
     unprove(&mut v.list, &[3]);
     let run = request(&v.decide().unwrap()).run;
-    assert_eq!(run.iter().map(|l| l.id).collect::<Vec<_>>(), [id(4), id(5)]);
+    assert_eq!(
+        run.iter().map(|l| l.id).collect::<Vec<_>>(),
+        [id(4), id(5), id(6)]
+    );
 }
 
 #[tokio::test]
@@ -225,7 +229,10 @@ async fn a_node_file_with_no_digest_is_never_merged() {
     let mut v = Volume::new(six());
     v.list[2].digest = None;
     let run = request(&v.decide().unwrap()).run;
-    assert_eq!(run.iter().map(|l| l.id).collect::<Vec<_>>(), [id(4), id(5)]);
+    assert_eq!(
+        run.iter().map(|l| l.id).collect::<Vec<_>>(),
+        [id(4), id(5), id(6)]
+    );
 
     // A planned job whose run lost a digest is dropped, the file or not.
     let mut v = Volume::new(six());
@@ -284,7 +291,7 @@ fn a_least_gain_is_asked_of_a_short_list_only() {
     assert_eq!(
         request(&v.decide().unwrap()).least_gain,
         Some(LeastGain {
-            run_mappings: 120,
+            run_mappings: 180,
             per_cent: 30
         })
     );
@@ -303,7 +310,7 @@ fn a_least_gain_is_asked_of_a_short_list_only() {
     assert_eq!(
         request(&v.decide().unwrap()).least_gain,
         Some(LeastGain {
-            run_mappings: 240,
+            run_mappings: 300,
             per_cent: 30
         })
     );
@@ -336,7 +343,7 @@ async fn a_run_that_gains_too_little_is_held_back() {
         mappings: 60,
         ..layer(4, 10, false)
     });
-    assert_eq!(request(&v.decide().unwrap()).run.len(), 3);
+    assert_eq!(request(&v.decide().unwrap()).run.len(), 4);
 }
 
 #[tokio::test]
@@ -407,7 +414,7 @@ async fn a_key_of_another_form_is_a_failed_try() {
         let committed = commit_as(&mut v, act, stored(key.clone())).await;
         if good {
             assert_eq!(committed, Committed::Advanced, "{key:?}");
-            assert_eq!(v.merge().ready_merge().unwrap().unwrap().key, key);
+            assert_eq!(v.ready_merge().unwrap().unwrap().key, key);
         } else {
             assert_eq!(
                 committed,
@@ -431,7 +438,7 @@ fn assert_stays(v: &mut Volume, context: &str) {
     v.merge().moved();
     for _ in 0..2 {
         assert!(matches!(v.decision(), Decision::Moved), "{context}");
-        assert_eq!(v.merge().ready_merge().unwrap(), None, "{context}");
+        assert_eq!(v.ready_merge().unwrap(), None, "{context}");
     }
     assert_eq!(v.merge().status(), Status::NoJob, "{context}");
     assert_eq!((file(v), v.files(), v.merge().job()), before, "{context}");
@@ -451,7 +458,7 @@ async fn a_moved_volume_gets_no_act() {
         let mut v = Volume::new(six());
         if stage == Stage::Offered {
             v.to(Stage::Stored).await;
-            v.merge().ready_merge().unwrap().unwrap();
+            v.ready_merge().unwrap().unwrap();
         } else {
             v.to(stage).await;
         }
@@ -520,9 +527,7 @@ async fn the_result_of_an_act_in_flight_is_thrown_away_after_a_move() {
         (InFlight::DroppedBuild, built(id(1_000_001))),
         (
             InFlight::Register,
-            Outcome::Register(RegisterOutcome::Done {
-                list_version: Some(1),
-            }),
+            Outcome::Register(RegisterOutcome::Done {}),
         ),
         (InFlight::Register, Outcome::Register(refused)),
         (InFlight::Upload, Outcome::Upload(stored)),
@@ -750,7 +755,7 @@ async fn after_a_move(at: At, verb: Verb, by_take_up: bool, named: bool) -> Opti
         At::Stored => v.to(Stage::Stored).await,
         At::Offered => {
             v.to(Stage::Stored).await;
-            v.merge().ready_merge().unwrap().unwrap();
+            v.ready_merge().unwrap().unwrap();
         }
         At::Clearing => {
             v.to(Stage::Registered).await;
@@ -790,12 +795,11 @@ async fn after_a_move(at: At, verb: Verb, by_take_up: bool, named: bool) -> Opti
     }
 
     for _ in 0..2 {
+        let list = v.list.clone();
         let merge = v.merge();
         let (right, answer) = match verb {
             Verb::Decide => {
-                let list = v.list.clone();
-                let merge = v.merge();
-                let got = merge.decide(&list, FENCE);
+                let got = merge.decide(&list, FENCE, ATTACHMENT);
                 let answer = format!("{:?}", v.merge().status());
                 (matches!(got, Ok(Decision::Moved)), answer)
             }
@@ -809,7 +813,7 @@ async fn after_a_move(at: At, verb: Verb, by_take_up: bool, named: bool) -> Opti
                 )
             }
             Verb::ReadyMerge => {
-                let got = merge.ready_merge();
+                let got = merge.ready_merge(&list);
                 (matches!(got, Ok(None)), format!("{got:?}"))
             }
             Verb::Adopted | Verb::AdoptedOther => {
@@ -879,7 +883,7 @@ async fn after_a_move(at: At, verb: Verb, by_take_up: bool, named: bool) -> Opti
 async fn an_offer_adopted_after_a_move_ends_at_a_later_take_up() {
     let mut v = Volume::new(six());
     v.to(Stage::Stored).await;
-    let offer = v.merge().ready_merge().unwrap().unwrap();
+    let offer = v.ready_merge().unwrap().unwrap();
     v.merge().moved();
     v.swap_in(&offer.run, offer.merged);
     for _ in 0..2 {
@@ -898,7 +902,7 @@ async fn a_dropped_job_whose_merged_layer_is_listed_keeps_its_file() {
     for by_cut in [true, false] {
         let mut v = Volume::new(six());
         v.to(Stage::Stored).await;
-        let offer = v.merge().ready_merge().unwrap().unwrap();
+        let offer = v.ready_merge().unwrap().unwrap();
         v.swap_in(&offer.run, offer.merged);
         v.merge().not_taken(offer.merged).unwrap();
         if by_cut {
@@ -935,7 +939,7 @@ async fn a_take_up_of_a_moved_volume_changes_no_file() {
         let mut v = Volume::new(six());
         if offered {
             v.to(Stage::Stored).await;
-            assert!(v.merge().ready_merge().unwrap().is_some());
+            assert!(v.ready_merge().unwrap().is_some());
         } else {
             v.to(Stage::Built).await;
         }
@@ -952,7 +956,7 @@ async fn a_take_up_of_a_moved_volume_changes_no_file() {
         assert_eq!(v.merge().status(), Status::NoJob, "{context}");
         assert_eq!(*v.merge().watch_status().borrow(), Status::NoJob);
         assert!(matches!(v.decision(), Decision::Moved), "{context}");
-        assert_eq!(v.merge().ready_merge().unwrap(), None, "{context}");
+        assert_eq!(v.ready_merge().unwrap(), None, "{context}");
         assert_eq!(bytes_of(&v), before, "{context}");
         assert_eq!(v.world.seen().calls, calls, "{context}");
     }

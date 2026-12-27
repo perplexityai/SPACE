@@ -1,6 +1,5 @@
 //! The pick of the run of neighbor layers that a merge writes as one layer.
 
-use std::cmp::Reverse;
 use std::collections::HashSet;
 
 use uuid::Uuid;
@@ -23,6 +22,9 @@ pub struct Layer {
     /// The digest of the layer's file is not known; such a layer is never
     /// merged.
     pub unproven: bool,
+    /// The store has the layer's file; a layer that it does not have yet is
+    /// never merged.
+    pub stored: bool,
 }
 
 /// The numbers that steer the pick.
@@ -131,21 +133,18 @@ pub enum PickError {
 struct Candidate {
     first: usize,
     count: usize,
-    /// Exact: `MAX_LAYERS` sizes of `u64::MAX` stay far below `u128::MAX`.
-    sum: u128,
     /// Does not pass the sum of the list, which was checked to fit.
     mappings: u64,
 }
 
 /// Picks the run to merge from `layers`, the list of one disk, oldest first.
 ///
-/// A list of more than `start_above` layers is picked by their count: the run
-/// with the most layers wins, then the smaller sum of sizes, then the newer
-/// run. The sums are exact, so this holds for sizes of any `u64`.
+/// Every run ends at the newest layer, as a merged layer can take the place of
+/// no other run, and the longest run that is allowed wins.
 ///
-/// A shorter list is picked only if `mappings` is set and all its mappings sum
-/// to more than that start. The size rule is off then: the run with the most
-/// mappings wins, then the run with more layers, then the newer run.
+/// A list of more than `start_above` layers is picked by their count. A shorter
+/// list is picked only if `mappings` is set and all its mappings sum to more
+/// than that start. The size rule is off then.
 ///
 /// `None` means that there is nothing to merge.
 pub fn pick_run(layers: &[Layer], settings: &Settings) -> Result<Option<Run>, PickError> {
@@ -175,14 +174,8 @@ pub fn pick_run(layers: &[Layer], settings: &Settings) -> Result<Option<Run>, Pi
     };
     let size_factor = (by == Start::Layers && layers.len() < settings.size_rule_off_from)
         .then_some(settings.size_factor);
-    // The newest layer is never part of a run, so no run starts there.
-    let candidates = (0..layers.len().saturating_sub(1))
-        .map(|start| grow(layers, start, size_factor))
-        .filter(|candidate| candidate.count >= 2);
-    let best = match by {
-        Start::Layers => candidates.max_by_key(|run| (run.count, Reverse(run.sum), run.first)),
-        Start::Mappings => candidates.max_by_key(|run| (run.mappings, run.count, run.first)),
-    };
+    // The longest run has the most layers and the most mappings.
+    let best = runs_to_the_newest(layers, size_factor).last();
     Ok(best.map(|run| Run {
         first: run.first,
         ids: layers
@@ -203,30 +196,38 @@ pub fn gains_enough(run_mappings: u64, merged_mappings: u64, least_gain_per_cent
     u128::from(merged_mappings) * 100 <= u128::from(run_mappings) * u128::from(kept_per_cent)
 }
 
-/// Grows a run from the layer at `start` toward older layers, up to a layer
-/// with a point, an unproven one or, when `size_factor` is set, one that is
-/// too large.
-fn grow(layers: &[Layer], start: usize, size_factor: Option<u64>) -> Candidate {
-    let mut run = Candidate {
-        first: start + 1,
-        count: 0,
-        sum: 0,
-        mappings: 0,
-    };
-    for layer in layers.iter().take(start + 1).rev() {
-        let too_large = run.count > 0
-            && size_factor.is_some_and(|factor| {
-                u128::from(layer.size) > u128::from(factor).saturating_mul(run.sum)
-            });
-        if layer.holds_point || layer.unproven || too_large {
-            break;
-        }
-        run.first -= 1;
-        run.count += 1;
-        run.sum += u128::from(layer.size);
-        run.mappings += layer.mappings;
-    }
-    run
+/// The runs of 2 or more layers that end at the newest layer, the shortest
+/// first. They go toward older layers up to one that holds a point, is unproven
+/// or is not stored. With `size_factor`, a run whose oldest layer is too large
+/// for the layers above it is left out, and longer ones are not, so that a
+/// small newest layer does not stop every run.
+fn runs_to_the_newest(
+    layers: &[Layer],
+    size_factor: Option<u64>,
+) -> impl Iterator<Item = Candidate> + '_ {
+    // Exact: `MAX_LAYERS` sizes of `u64::MAX` stay far below `u128::MAX`.
+    let mut above = 0_u128;
+    let mut mappings = 0_u64;
+    layers
+        .iter()
+        .enumerate()
+        .rev()
+        // One run is at most one layer short of the longest list.
+        .take(MAX_LAYERS - 1)
+        .take_while(|(_, layer)| !layer.holds_point && !layer.unproven && layer.stored)
+        .filter_map(move |(first, layer)| {
+            let size = u128::from(layer.size);
+            let fits =
+                size_factor.is_none_or(|factor| size <= u128::from(factor).saturating_mul(above));
+            above += size;
+            mappings += layer.mappings;
+            let run = Candidate {
+                first,
+                count: layers.len() - first,
+                mappings,
+            };
+            (fits && run.count >= 2).then_some(run)
+        })
 }
 
 #[cfg(test)]

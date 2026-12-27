@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::num::NonZeroUsize;
 
-use super::support::{Call, FENCE, Fault, Volume, id, layer, six};
+use super::support::{ATTACHMENT, Call, FENCE, Fault, Volume, id, layer, six};
 use crate::act::Outcome;
 use crate::job::WRITES_LEFT;
 use crate::{
@@ -29,7 +29,7 @@ async fn a_cut_into_the_run_or_a_drop_ends_the_job_in_every_state() {
                 v.merge().drop_job().unwrap();
             }
             assert!(v.merge().pinned_layers().is_empty(), "{stage:?}");
-            assert_eq!(v.merge().ready_merge().unwrap(), None);
+            assert_eq!(v.ready_merge().unwrap(), None);
             // A new job may follow the dropped one; look before it can.
             if clears == 1 {
                 assert_eq!(v.step().await, Some(Committed::Cleared { refused: None }));
@@ -43,15 +43,13 @@ async fn a_cut_into_the_run_or_a_drop_ends_the_job_in_every_state() {
 }
 
 #[tokio::test]
-async fn a_cut_above_or_below_the_run_keeps_the_job() {
+async fn a_cut_below_the_run_keeps_the_job() {
     let mut v = Volume::new(six());
     v.to(Stage::Built).await;
     let job = v.merge().job();
-    for removed in [6, 1] {
-        v.list.retain(|l| l.id != id(removed));
-        v.merge().list_cut(&[id(removed)]).unwrap();
-        assert_eq!(v.merge().job(), job);
-    }
+    v.list.retain(|l| l.id != id(1));
+    v.merge().list_cut(&[id(1)]).unwrap();
+    assert_eq!(v.merge().job(), job);
     v.to(Stage::Stored).await;
 }
 
@@ -59,7 +57,7 @@ async fn a_cut_above_or_below_the_run_keeps_the_job() {
 async fn no_cut_or_drop_while_the_layer_is_offered() {
     let mut v = Volume::new(six());
     v.to(Stage::Stored).await;
-    v.merge().ready_merge().unwrap().unwrap();
+    v.ready_merge().unwrap().unwrap();
     for removed in [3, 6] {
         assert!(matches!(
             v.merge().list_cut(&[id(removed)]),
@@ -74,7 +72,7 @@ async fn no_cut_or_drop_while_the_layer_is_offered() {
 async fn an_offer_that_was_not_taken_lets_a_cut_end_the_job() {
     let mut v = Volume::new(six());
     v.to(Stage::Stored).await;
-    let merged = v.merge().ready_merge().unwrap().unwrap().merged;
+    let merged = v.ready_merge().unwrap().unwrap().merged;
     assert_eq!(v.merge().not_taken(merged).unwrap(), Status::Ready);
     v.list.truncate(4);
     v.merge().list_cut(&[id(5), id(6)]).unwrap();
@@ -87,9 +85,9 @@ async fn an_offer_that_was_not_taken_lets_a_cut_end_the_job() {
 async fn an_offer_that_was_not_taken_is_given_again() {
     let mut v = Volume::new(six());
     v.to(Stage::Stored).await;
-    let offer = v.merge().ready_merge().unwrap().unwrap();
+    let offer = v.ready_merge().unwrap().unwrap();
     v.merge().not_taken(offer.merged).unwrap();
-    assert_eq!(v.merge().ready_merge().unwrap(), Some(offer));
+    assert_eq!(v.ready_merge().unwrap(), Some(offer));
 }
 
 #[tokio::test]
@@ -101,7 +99,7 @@ async fn not_taken_with_no_such_offer_is_an_error() {
         v.merge().not_taken(merged),
         Err(Error::NotOffered { .. })
     ));
-    v.merge().ready_merge().unwrap().unwrap();
+    v.ready_merge().unwrap().unwrap();
     assert!(matches!(
         v.merge().not_taken(id(2)),
         Err(Error::NotOffered { .. })
@@ -114,7 +112,7 @@ async fn a_stop_after_not_taken_takes_up_as_stored() {
     for cut in [false, true] {
         let mut v = Volume::new(six());
         v.to(Stage::Stored).await;
-        let merged = v.merge().ready_merge().unwrap().unwrap().merged;
+        let merged = v.ready_merge().unwrap().unwrap().merged;
         v.merge().not_taken(merged).unwrap();
         assert_eq!(v.job_file().unwrap()["state"]["name"], "stored");
         // With the offer still in the file, a cut here would be a lost offer.
@@ -139,7 +137,7 @@ async fn decide_drops_a_stored_job_after_a_cut_that_was_not_told() {
         act.kind(),
         ActKind::Clear(call) if call.merged == merged && call.fence == FENCE
     ));
-    assert_eq!(v.merge().ready_merge().unwrap(), None);
+    assert_eq!(v.ready_merge().unwrap(), None);
     let done = v.run(act).await;
     v.merge().commit(done).unwrap();
     assert!(v.files().is_empty());
@@ -186,7 +184,7 @@ async fn a_result_that_comes_after_a_drop_is_thrown_away() {
 async fn a_refused_adopt_keeps_the_merged_file_and_calls_nothing() {
     let mut v = Volume::new(six());
     v.to(Stage::Stored).await;
-    let merged = v.merge().ready_merge().unwrap().unwrap().merged;
+    let merged = v.ready_merge().unwrap().unwrap().merged;
     let calls = v.world.seen().calls.len();
     v.merge().refused(merged).unwrap();
     assert_eq!(v.files(), BTreeSet::from([merged_file_name(merged)]));
@@ -198,7 +196,7 @@ async fn a_refused_adopt_keeps_the_merged_file_and_calls_nothing() {
 async fn an_offer_with_neither_the_layer_nor_its_run_is_an_error() {
     let mut v = Volume::new(six());
     v.to(Stage::Stored).await;
-    let merged = v.merge().ready_merge().unwrap().unwrap().merged;
+    let merged = v.ready_merge().unwrap().unwrap().merged;
     v.list = vec![layer(1, 10, true), layer(2, 10, false), layer(9, 10, false)];
     let before = v.job_file();
     assert!(matches!(v.restart(), Err(Error::OfferLost { merged: m }) if m == merged));
@@ -243,7 +241,7 @@ async fn a_take_up_never_removes_a_file_that_is_a_layer() {
         v.swap_in(&[id(2), id(3), id(4), id(5)], merged);
         let list = v.list.clone();
         assert!(matches!(
-            v.merge().decide(&list, 1),
+            v.merge().decide(&list, 1, ATTACHMENT),
             Err(Error::MergedNotOffered { .. })
         ));
         assert_eq!(v.restart().unwrap(), TakeUp::Adopted(merged));
@@ -308,7 +306,7 @@ async fn a_restart_of_an_offered_job_writes_it_back_as_stored() {
     for by_drop in [false, true] {
         let mut v = Volume::new(six());
         v.to(Stage::Stored).await;
-        let merged = v.merge().ready_merge().unwrap().unwrap().merged;
+        let merged = v.ready_merge().unwrap().unwrap().merged;
         assert_eq!(v.restart().unwrap(), TakeUp::Goes(Stage::Stored));
         assert_eq!(v.merge().job(), Some((Stage::Stored, merged)));
         assert_eq!(v.job_file().unwrap()["state"]["name"], "stored");
@@ -358,7 +356,7 @@ async fn a_result_of_another_object_never_reaches_the_job() {
             );
             // The job goes on, and its offer has its own key.
             v.drain().await;
-            let offer = v.merge().ready_merge().unwrap().unwrap();
+            let offer = v.ready_merge().unwrap().unwrap();
             assert_eq!(offer.key, format!("stored/{}", offer.merged), "{context}");
         }
     }
@@ -400,9 +398,7 @@ async fn a_result_that_does_not_fit_the_stage_is_thrown_away() {
     let mut v = Volume::new(six());
     let act = v.decide().unwrap();
     let mut done = v.run(act).await;
-    done.outcome = Outcome::Register(RegisterOutcome::Done {
-        list_version: Some(1),
-    });
+    done.outcome = Outcome::Register(RegisterOutcome::Done {});
     let before = v.job_file();
     assert_eq!(
         v.merge().commit(done).unwrap(),
@@ -569,7 +565,7 @@ async fn the_clear_of_a_given_up_job_counts_its_tries_from_zero() {
 async fn offered() -> (Volume, Offer) {
     let mut v = Volume::new(six());
     v.to(Stage::Stored).await;
-    let offer = v.merge().ready_merge().unwrap().unwrap();
+    let offer = v.ready_merge().unwrap().unwrap();
     (v, offer)
 }
 

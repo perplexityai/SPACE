@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use tokio::task::JoinHandle;
 
-use super::support::{Call, FENCE, Fault, Volume, digest_of, id, six};
+use super::support::{ATTACHMENT, Call, FENCE, Fault, Volume, digest_of, id, six};
 use crate::act::Outcome;
 use crate::{
     ActKind, BuildOutcome, Committed, Decision, Discarded, Error, HelperGate, JOB_FILE, Stage,
@@ -23,7 +23,7 @@ fn state(volume: &Volume) -> String {
 #[tokio::test]
 async fn the_straight_path_writes_each_step() {
     let mut v = Volume::new(six());
-    let run = vec![id(2), id(3), id(4), id(5)];
+    let run = vec![id(2), id(3), id(4), id(5), id(6)];
 
     let act = v.decide().unwrap();
     let ActKind::Build(build) = act.kind() else {
@@ -43,7 +43,7 @@ async fn the_straight_path_writes_each_step() {
     let done = v.run(act).await;
     assert_eq!(v.merge().commit(done).unwrap().0, Committed::Advanced);
     assert_eq!(state(&v), "built");
-    assert_eq!(v.job_file().unwrap()["state"]["built"]["size"], 40);
+    assert_eq!(v.job_file().unwrap()["state"]["built"]["size"], 50);
 
     v.step().await;
     assert_eq!(state(&v), "registered");
@@ -51,19 +51,19 @@ async fn the_straight_path_writes_each_step() {
     assert_eq!(state(&v), "stored");
     assert!(v.decide().is_none());
 
-    let offer = v.merge().ready_merge().unwrap().unwrap();
+    let offer = v.ready_merge().unwrap().unwrap();
     assert_eq!(state(&v), "offered");
     assert_eq!(
         (offer.run.clone(), offer.merged, offer.size),
-        (run.clone(), merged, 40)
+        (run.clone(), merged, 50)
     );
     assert_eq!(offer.digest, digest_of(merged));
     assert_eq!(offer.key, format!("stored/{merged}"));
-    assert_eq!(v.merge().ready_merge().unwrap(), Some(offer));
+    assert_eq!(v.ready_merge().unwrap(), Some(offer));
     assert!(v.decide().is_none());
     assert_eq!(
         v.merge().pinned_layers(),
-        [id(2), id(3), id(4), id(5), merged]
+        [id(2), id(3), id(4), id(5), id(6), merged]
     );
 
     v.swap_in(&run, merged);
@@ -76,15 +76,17 @@ async fn the_straight_path_writes_each_step() {
         [
             Call::Register {
                 volume: v.volume,
+                attachment: ATTACHMENT,
                 fence: FENCE,
                 run,
                 merged,
-                size: 40
+                size: 50,
+                sha256: digest_of(merged)
             },
             Call::Upload {
                 volume: v.volume,
                 merged,
-                size: 40,
+                size: 50,
                 digest: digest_of(merged)
             },
         ]
@@ -129,7 +131,7 @@ async fn a_stop_at_any_point_loses_no_step() {
                 }
                 continue;
             }
-            let offer = v.merge().ready_merge().unwrap().unwrap();
+            let offer = v.ready_merge().unwrap().unwrap();
             if stop.here() {
                 // The seal did not happen.
                 assert_eq!(v.restart().unwrap(), TakeUp::Goes(Stage::Stored));
@@ -158,16 +160,12 @@ async fn a_stop_at_any_point_loses_no_step() {
 #[tokio::test]
 async fn the_layer_is_not_offered_before_it_is_stored() {
     let mut v = Volume::new(six());
-    assert_eq!(v.merge().ready_merge().unwrap(), None);
+    assert_eq!(v.ready_merge().unwrap(), None);
     for stage in [Stage::Planned, Stage::Built, Stage::Registered] {
         v.to(stage).await;
-        assert_eq!(v.merge().ready_merge().unwrap(), None, "{stage:?}");
+        assert_eq!(v.ready_merge().unwrap(), None, "{stage:?}");
         let act = v.decide().unwrap();
-        assert_eq!(
-            v.merge().ready_merge().unwrap(),
-            None,
-            "{stage:?} in flight"
-        );
+        assert_eq!(v.ready_merge().unwrap(), None, "{stage:?} in flight");
         drop(act);
     }
     let merged = v.merge().job().unwrap().1;
@@ -217,7 +215,7 @@ async fn a_stop_before_the_upload_answers_sends_the_same_request_again() {
     assert_eq!(again.kind(), &first);
     assert!(matches!(
         again.kind(),
-        ActKind::Upload(request) if request.size == 40 && request.digest == digest_of(merged)
+        ActKind::Upload(request) if request.size == 50 && request.digest == digest_of(merged)
     ));
 }
 
@@ -442,7 +440,7 @@ async fn a_second_job_for_a_volume_is_refused() {
     drop(v.decide());
     let before = v.job_file();
     assert!(matches!(
-        other.decide(&v.list, FENCE),
+        other.decide(&v.list, FENCE, ATTACHMENT),
         Err(Error::JobExists)
     ));
     assert_eq!(v.job_file(), before);
@@ -461,8 +459,8 @@ async fn a_bad_job_file_is_an_error_until_discarded() {
     let cases = [
         ("not json", false),
         ("{}", false),
-        (r#"{"version":4}"#, false),
-        (r#"{"version":5,"new":true}"#, true),
+        (r#"{"version":5}"#, false),
+        (r#"{"version":6,"new":true}"#, true),
     ];
     for (content, unknown) in cases {
         let mut v = Volume::new(six());
@@ -470,7 +468,7 @@ async fn a_bad_job_file_is_an_error_until_discarded() {
         v.stop();
         fs::write(&path, content).unwrap();
         match v.restart() {
-            Err(Error::UnknownVersion { version: 5 }) => assert!(unknown, "{content}"),
+            Err(Error::UnknownVersion { version: 6 }) => assert!(unknown, "{content}"),
             Err(Error::BrokenJob { .. }) => assert!(!unknown, "{content}"),
             other => panic!("{content}: {other:?}"),
         }
@@ -523,7 +521,7 @@ async fn stored_as(version: u64, absent: &[&str]) -> Volume {
 
 #[tokio::test]
 async fn a_version_1_job_file_is_refused_and_nothing_is_deleted() {
-    let mut v = stored_as(1, &["offered", "list_version"]).await;
+    let mut v = stored_as(1, &["offered"]).await;
     let before = contents(&v);
 
     let refused = v.restart();
@@ -537,7 +535,7 @@ async fn a_version_1_job_file_is_refused_and_nothing_is_deleted() {
 
 #[tokio::test]
 async fn a_discard_of_a_version_1_job_file_removes_that_file_only() {
-    let v = stored_as(1, &["offered", "list_version"]).await;
+    let v = stored_as(1, &["offered"]).await;
     let mut kept = contents(&v);
 
     let discarded = discard(v.directory.path(), false).unwrap();
@@ -549,7 +547,7 @@ async fn a_discard_of_a_version_1_job_file_removes_that_file_only() {
 
 #[tokio::test]
 async fn a_version_2_job_file_is_refused_and_nothing_is_deleted() {
-    let mut v = stored_as(2, &["list_version"]).await;
+    let mut v = stored_as(2, &[]).await;
     let before = contents(&v);
 
     let refused = v.restart();
@@ -563,7 +561,7 @@ async fn a_version_2_job_file_is_refused_and_nothing_is_deleted() {
 
 #[tokio::test]
 async fn a_discard_of_a_version_2_job_file_removes_that_file_only() {
-    let v = stored_as(2, &["list_version"]).await;
+    let v = stored_as(2, &[]).await;
     let mut kept = contents(&v);
 
     let discarded = discard(v.directory.path(), false).unwrap();
@@ -575,7 +573,7 @@ async fn a_discard_of_a_version_2_job_file_removes_that_file_only() {
 
 #[tokio::test]
 async fn a_job_file_without_the_offer_record_is_broken() {
-    let mut v = stored_as(4, &["offered"]).await;
+    let mut v = stored_as(5, &["offered"]).await;
     let before = contents(&v);
 
     let refused = v.restart();
@@ -603,7 +601,7 @@ async fn the_status_follows_each_step() {
     v.step().await;
     assert_eq!(v.merge().status(), Status::Ready);
     assert!(matches!(v.decision(), Decision::Ready));
-    let merged = v.merge().ready_merge().unwrap().unwrap().merged;
+    let merged = v.ready_merge().unwrap().unwrap().merged;
     assert_eq!(v.merge().status(), Status::Ready);
     assert_eq!(v.merge().adopted(merged).unwrap(), Status::NoJob);
 }
@@ -643,7 +641,7 @@ async fn a_waiter_is_woken_by_the_upload_and_by_a_drop() {
     assert!(!waiter.is_finished());
     v.merge().commit(done).unwrap();
     assert_eq!(woken(waiter).await, Status::Ready);
-    assert!(v.merge().ready_merge().unwrap().is_some());
+    assert!(v.ready_merge().unwrap().is_some());
 
     let mut v = Volume::new(six());
     v.to(Stage::Built).await;
@@ -692,4 +690,27 @@ async fn a_job_file_whose_run_holds_the_merged_id_is_broken() {
     v.stop();
     fs::write(v.directory.path().join(JOB_FILE), job.to_string()).unwrap();
     assert!(matches!(v.restart(), Err(Error::BrokenJob { .. })));
+}
+
+#[tokio::test]
+async fn a_repeat_of_the_register_keeps_one_row() {
+    let mut v = Volume::new(six());
+    v.to(Stage::Built).await;
+    let merged = v.merge().job().unwrap().1;
+    // The row is made and the answer is lost.
+    v.world.fail_next(Fault::Lose);
+    assert!(matches!(v.step().await, Some(Committed::Retry { .. })));
+    // The answer comes, and the process stops before the commit.
+    let act = v.decide().unwrap();
+    drop(v.run(act).await);
+    v.restart().unwrap();
+    v.to(Stage::Stored).await;
+    let seen = v.world.seen();
+    let registers = seen
+        .calls
+        .iter()
+        .filter(|call| matches!(call, Call::Register { .. }))
+        .count();
+    assert_eq!(registers, 3);
+    assert_eq!(seen.rows.iter().copied().collect::<Vec<_>>(), [merged]);
 }

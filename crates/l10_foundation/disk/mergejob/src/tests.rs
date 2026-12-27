@@ -75,10 +75,10 @@ async fn five_stops_at_each_act_still_merge_before_255() {
             } else {
                 assert_eq!(jobs.last(), Some(&merged));
             }
-            // About an hour of seals.
-            world.seal(one, 11);
         }
         world.set(one, stopped, Mode::Answer);
+        // Hours of seals. They end the job, as they add layers above its run.
+        world.seal(one, 55);
     }
     assert_eq!(world.layers(one), 230);
 
@@ -529,7 +529,7 @@ async fn an_adopted_merge_ends_the_alarm() {
     pass(30 * MINUTE).await;
     world.set(one, Call::Build, Mode::Answer);
     pass(30 * MINUTE).await;
-    let offer = process.driver.ready_merge(one, 0).unwrap().unwrap();
+    let offer = process.ready_merge(one, 0).unwrap().unwrap();
     process.not_taken(one, 0, offer.merged).unwrap();
     pass(MINUTE).await;
     assert!(world.adopt(&process, one));
@@ -551,7 +551,7 @@ async fn an_offer_given_back_that_lands_is_followed_by_the_next_merge() {
     let process = world.start();
     world.until(one, Call::Upload, 1).await;
     pass(MINUTE).await;
-    let offer = process.driver.ready_merge(one, 0).unwrap().unwrap();
+    let offer = process.ready_merge(one, 0).unwrap().unwrap();
     process.not_taken(one, 0, offer.merged).unwrap();
     // Enough layers for a next merge once this one has landed.
     world.seal(one, 100);
@@ -684,31 +684,6 @@ async fn an_offer_that_is_not_taken_is_named_store() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn another_list_version_is_refused_and_counted_as_one_drop() {
-    let world = World::new();
-    let one = volume(1);
-    world.serve(one, 70);
-    world.set(one, Call::Register, Mode::Hang);
-    let process = world.start();
-    world.until(one, Call::Register, 1).await;
-    process.stop().await;
-    world.save_list_version(one, 5);
-    world.set(one, Call::Register, Mode::Answer);
-
-    // Two refusals are two drops: no alarm yet.
-    let process = world.start();
-    world.until(one, Call::Register, 3).await;
-    assert_eq!(process.driver.stuck(one), None);
-    // The third is the third.
-    world.until(one, Call::Register, 4).await;
-    pass(MINUTE).await;
-    assert_eq!(process.driver.stuck(one), Some(Reason::ListVersion));
-    process.stop().await;
-    assert!(world.job_text(one).contains("\"list_version\":5,"));
-    assert!(world.times(one, Call::Upload).is_empty());
-}
-
-#[tokio::test(start_paused = true)]
 async fn a_panic_in_an_act_frees_the_gate_and_is_counted() {
     for call in [Call::Build, Call::Register, Call::Upload, Call::Clear] {
         let world = World::new();
@@ -755,9 +730,9 @@ async fn a_volume_served_anew_between_two_looks_is_taken_up_again() {
     world.set(one, Call::Build, Mode::Answer);
     pass(2 * ACT_PAST).await;
     let epoch = world.epoch(one);
-    assert!(process.driver.ready_merge(one, epoch).unwrap().is_some());
+    assert!(process.ready_merge(one, epoch).unwrap().is_some());
     world.serve_anew(one);
-    assert_eq!(process.driver.ready_merge(one, epoch + 1).unwrap(), None);
+    assert_eq!(process.ready_merge(one, epoch + 1).unwrap(), None);
     process.stop().await;
 }
 
@@ -1397,7 +1372,8 @@ async fn a_second_run_goes_on_where_the_first_was_dropped() {
     let task = tokio::spawn(async move { again.run().await });
     sleep(600 * SECOND).await;
     assert_eq!(world.times(one, Call::Build).len(), 2);
-    assert!(driver.ready_merge(one, 0).unwrap().is_some());
+    let list = world.list(one);
+    assert!(driver.ready_merge(one, 0, &list).unwrap().is_some());
     task.abort();
 }
 
@@ -1480,7 +1456,8 @@ async fn a_job_file_that_takes_no_write_is_tried_again() {
     fs::remove_dir_all(directory.unwrap().join(JOB_FILE)).unwrap();
     sleep(600 * SECOND).await;
     assert_eq!(world.times(one, Call::Build).len(), 2);
-    assert!(driver.ready_merge(one, 0).unwrap().is_some());
+    let list = world.list(one);
+    assert!(driver.ready_merge(one, 0, &list).unwrap().is_some());
     task.abort();
 }
 
@@ -1510,13 +1487,10 @@ async fn after_a_move_each_seal_answer_and_cut_is_answered_as_the_merge_says() {
     let world = World::new();
     let one = volume(1);
     let process = stored(&world, one).await;
-    let offer = process.driver.ready_merge(one, 0).unwrap().unwrap();
+    let offer = process.ready_merge(one, 0).unwrap().unwrap();
     let merged = offer.merged;
-    let other = world
-        .ids(one)
-        .into_iter()
-        .find(|id| !offer.run.contains(id))
-        .unwrap();
+    // The run holds every layer, so this is one that the list lacks.
+    let other = volume(999_999);
     let files = world.files(one);
     process.moved(one, 0).unwrap();
 
@@ -1850,7 +1824,7 @@ async fn a_row_whose_layer_the_record_took_is_not_told() {
         let world = World::new();
         let one = volume(1);
         let process = stored(&world, one).await;
-        let offer = process.driver.ready_merge(one, 0).unwrap().unwrap();
+        let offer = process.ready_merge(one, 0).unwrap().unwrap();
         // The next job sends no register.
         world.set(one, Call::Build, Mode::Hang);
         if told {
@@ -2016,7 +1990,7 @@ async fn an_offer_that_lands_after_its_job_was_dropped_ends_the_alarm_and_the_wa
     world.set(one, Call::Build, Mode::Answer);
     world.until(one, Call::Upload, 1).await;
     pass(SECOND).await;
-    let offer = process.driver.ready_merge(one, 0).unwrap().unwrap();
+    let offer = process.ready_merge(one, 0).unwrap().unwrap();
     process.not_taken(one, 0, offer.merged).unwrap();
     world.set(one, Call::Clear, Mode::Fail);
     process.drop_job(one, 0).unwrap();
@@ -2054,7 +2028,7 @@ async fn a_refused_clear_of_a_landed_layer_is_done_at_once() {
     let world = World::new();
     let one = volume(1);
     let process = stored(&world, one).await;
-    let offer = process.driver.ready_merge(one, 0).unwrap().unwrap();
+    let offer = process.ready_merge(one, 0).unwrap().unwrap();
     process.not_taken(one, 0, offer.merged).unwrap();
     world.set(one, Call::Clear, Mode::Held);
     process.drop_job(one, 0).unwrap();

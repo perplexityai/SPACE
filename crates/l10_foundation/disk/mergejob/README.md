@@ -4,7 +4,7 @@
 
 ## What the caller gives
 
-`ServedLists` says which volumes are served. For each it gives the directory, the list of layers, the fence number, whether the record marks the volume as moved, an `epoch`, a number that grows each time the volume is served anew, and an `ended` flag, one for each serving, that the caller sets when the serving ends. Its `changes` channel says when any of that changed. The caller also fills the merge's `Helper`, `Registry`, `Uploader` and `LayerIds`, and hands over one `HelperGate`.
+`ServedLists` says which volumes are served. For each it gives the directory, the list of layers, the id of the attachment that serves it, the fence number, whether the record marks the volume as moved, an `epoch`, a number that grows each time the volume is served anew, and an `ended` flag, one for each serving, that the caller sets when the serving ends. Its `changes` channel says when any of that changed. The caller also fills the merge's `Helper`, `Registry`, `Uploader` and `LayerIds`, and hands over one `HelperGate`.
 
 `with_served` calls back under the lock that guards the volume's list, and the driver takes its own lock inside that call. So a caller may hold its list lock while it calls a method of `Driver`. The driver puts the result of an act back inside that call too, so a serving cannot end between the check of its flag and the write. It takes no other order of the two.
 
@@ -38,7 +38,7 @@ A volume that comes back with a new directory leaves the job file, the merged fi
 
 `Driver::run` takes up each volume, with the moved flag, and then repeats decide, act and commit. `set_planning(false)` stops the planning of new jobs for all volumes, while open jobs go on; it is kept in memory only, so a caller that wants it off after a start of the process calls it before `run`. Volumes are asked fullest list first, but one whose build has waited an hour for the helper gate goes ahead of the others, the longest wait first, so that builds which never end cannot keep the gate from it. Acts of different volumes run side by side. Run one `run` per `Driver`.
 
-Seals stay with the caller: `ready_merge` gives the offer, and the caller answers `adopted`, `refused` or `not_taken`. `list_cut`, `drop_job` and `moved` pass the merge's calls through.
+Seals stay with the caller: `ready_merge` takes the list of the save and gives the offer, and the caller answers `adopted`, `refused` or `not_taken`. `list_cut`, `drop_job` and `moved` pass the merge's calls through.
 
 `refused` says that the caller no longer holds the volume, so the driver plans no new job for that serving.
 
@@ -54,7 +54,7 @@ When the store answers that a volume moved, the caller calls `Driver::moved`, be
 | No run, unproven layers, an offer waits, or a build gained too little | At the next change |
 | The helper gate is full | When an act of this call of `run` ends, at the next change, or after 1 minute |
 
-A job that the merge gives up counts as a drop. One that the caller drops with `drop_job` or `refused`, one whose run left the list and one whose build gained too little do not count.
+A job that the merge gives up counts as a drop. One that the caller drops with `drop_job` or `refused`, one whose run left the list and one whose build gained too little do not count. A job that ends because a save added a layer above its run is not counted either, and nothing waits for it: the next job is planned in the next round. This holds for 6 such jobs of a volume in an hour (`SAVED_OVER_PER_HOUR`); past that such a job counts as any drop, with its wait and the alarm. So a volume that saves more often than one merge takes never merges.
 
 A list above 64 layers is never given up. A list of 64 layers or fewer gets no new job with the default settings, and a job it already has ends after its tries. A clear that is owed is repeated until it is answered, however short the list. A panic inside an act ends that act only and frees its place at the gate. In a build, a register or an upload it counts as a try.
 
@@ -72,7 +72,7 @@ The driver sets these limits by dropping the act's future; the merge crate has n
 One ERROR line and one count of the metric `space_volume_merge_stuck`, when
 
 - the list has 200 layers or more, or
-- 3 jobs in a row were dropped and the list is above 64 layers. A refused list version counts as a drop, although the job is kept for its next try, or
+- 3 jobs in a row were dropped and the list is above 64 layers., or
 - an act that the driver dropped before its time limit has not ended when that limit, counted from its start, is over. An act that was not dropped before and blocks past its limit does not raise this.
 
 It is sent again every 15 minutes while it holds, and at once when its reason changes. A merge that the record adopted, also one that lands after its job was dropped, clears the count of drops. The metric is tagged with `reason` only. The line carries the volume, the layer count and the reason.
@@ -80,10 +80,10 @@ It is sent again every 15 minutes while it holds, and at once when its reason ch
 | Reason | Meaning |
 |---|---|
 | `stops` | Tries ran out with no answer, or no failure is known to this process. |
+| `saves` | Saves added layers above the run of one job after another, past the 6 an hour that are not counted. |
 | `clear_waits` | The clear of a dropped job gets no answer. |
 | `mismatch` | The merged file differs from the run, or from its size or digest. |
 | `points` | A register was refused, or a list of 200 layers or more has no run to merge. |
-| `list_version` | A register answered another list version than the job holds. |
 | `no_digest` | The digest of layers of the run is not known, or a layer of the list has a digest of a wrong form. |
 | `helper` | The build failed or ran past its limit, it waits for the gate, or an act panicked. |
 | `upload_refused` | The store refused the merged file for good; the job is held. |

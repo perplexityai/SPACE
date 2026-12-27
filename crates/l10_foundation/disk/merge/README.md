@@ -8,9 +8,11 @@ For each layer the caller also gives the mappings in the layer's index and, if t
 
 ## The pick
 
-`pick_run` is a pure function. It takes the list of layers, oldest first, and the settings. For each layer it needs the id, the size of the layer's file in bytes, the mappings in its index, whether the layer holds a point, and whether it is unproven. A layer holds a point when a checkpoint of the sandbox names it, so that a rollback can cut the list back to that layer; a merge leaves such a layer as it is. It returns the ids of the picked run, oldest first, with the position of the first one, the sum of its mappings and which start gave it, or nothing.
+`pick_run` is a pure function. It takes the list of layers, oldest first, and the settings. For each layer it needs the id, the size of the layer's file in bytes, the mappings in its index, whether the layer holds a point, whether it is unproven, and whether it is stored: its seal has ended and the store has it. A layer holds a point when a checkpoint of the sandbox names it, so that a rollback can cut the list back to that layer; a merge leaves such a layer as it is. It returns the ids of the picked run, oldest first, with the position of the first one, the sum of its mappings and which start gave it, or nothing.
 
 A layer is unproven when its digest is not known, even when its file is on the node. Such a layer is never merged. A digest that is not known is `None`, never an empty string; an empty string is refused. When there is no run only because of that, `decide` answers `Unproven` and names the layers of the run it would have taken.
+
+The merged layer can take the place of its run only at the top of the list, so every run ends at the newest layer.
 
 | Setting | Default | Meaning |
 |---|---|---|
@@ -23,12 +25,12 @@ A layer is unproven when its digest is not known, even when its file is on the n
 
 There are two starts. The count comes first: a list of more than `start_above` layers is picked by R3 or R4, whatever its mappings. Only a list of `start_above` layers or fewer is looked at for the start by mappings (R6).
 
-- R1. A run is 2 or more neighbors in the list. It never holds the newest layer. It never holds a layer that holds a point, or an unproven one.
+- R1. A run is 2 to 254 neighbors in the list that end at the newest layer. It never holds a layer that holds a point, or one that is unproven or not stored.
 - R2. A list of `start_above` layers or fewer gives no run, unless R6 applies.
-- R3. Below `size_rule_off_from` layers, the size rule is on. A run starts at its newest layer and grows toward older layers. The next older layer joins only if R1 allows it and its size is at most `size_factor` times the sum of the sizes already in the run. The run with the most layers wins. On a tie, the smaller sum of sizes wins, then the newer run. The sums are exact, so the tie holds for sizes of any `u64`. So a large old layer is not written again for each small layer above it.
-- R4. From `size_rule_off_from` layers on, the size rule is off. The longest run that R1 allows wins. Ties go as in R3.
+- R3. Below `size_rule_off_from` layers, the size rule is on. A run is left out if the size of its oldest layer is more than `size_factor` times the sum of the sizes above it in the run. A longer run is still looked at, so a small newest layer does not stop every run, and a large layer can be written again with a run that starts below it. The longest run left wins. The sums are exact for sizes of any `u64`.
+- R4. From `size_rule_off_from` layers on, the size rule is off. The longest run that R1 allows wins.
 - R5. If no run of 2 or more layers exists, there is no run.
-- R6. When `mappings` is set and all mappings of a list of `start_above` layers or fewer sum to more than `mappings.start_above`, the size rule is off. The run with the most mappings wins, then the run with more layers, then the newer run.
+- R6. When `mappings` is set and all mappings of a list of `start_above` layers or fewer sum to more than `mappings.start_above`, the size rule is off, and the longest run wins.
 
 A list of more than 255 layers, an id that is in the list twice, mappings that sum past a `u64`, and bad settings are errors.
 
@@ -53,14 +55,12 @@ The caller holds its lock for the volume around every method of `VolumeMerge`, a
 | Stage | `status()` | What is done | Next | After a stop |
 |---|---|---|---|---|
 | planned | working, planned | The job is written. | The helper builds the merged file. | The build runs again. |
-| built | working, built | The file is in place, with its size and digest. | The control plane makes a prepared row and answers the list version. | The register runs again. |
+| built | working, built | The file is in place, with its size and digest. | The control plane makes a prepared row for the merged layer, with its digest. | The register runs again. |
 | registered | working, registered | The row exists. | The merged file is uploaded. | The upload runs again. |
 | held | no job | The store refused the merged file for good. | Nothing: the file and the row stay, until the job is dropped. | It stays held. |
-| stored | ready | The store has the file. | `ready_merge` offers it to a seal. | It can be offered. |
-| offered | ready | The caller has the offer. | `adopted`, `refused` or `not_taken`. | The list decides: the merged layer is in it (the job ends), or the run is whole (stored again), or else an error. |
+| stored | ready | The store has the file. | `ready_merge` offers it to a seal while the run ends the list. | It can be offered. |
+| offered | ready | The caller has the offer. | `adopted`, `refused` or `not_taken`. | The list decides: the merged layer is in it (the job ends), or the run is whole (stored again, and dropped by `decide` if it no longer ends the list), or else an error. |
 | dropping | no job | The job is given up. | A clear if a row may exist, then the files go; the merged file of a job that was offered stays. | It goes on. |
-
-The answer to a register carries the new version of the volume's list of layers. The job file keeps that number, and the offer carries it, because the caller's record needs it to adopt the merged layer. The number is only ever the one in the answer. An answer without it counts as a failed try; the row may exist, so a job that is dropped after it is still cleared. A repeat of the register gets the same number: that is the control plane's contract. When the job file already holds a number and an answer carries another one, the answer is refused by name with both numbers, the saved number stays and the job is kept. The try counts, so after the last try the job is dropped and cleared as after any failed step. With no number saved there is nothing to compare. A job file of a job past its register that has no number is broken.
 
 The key that the upload answers must be 1 to 1,024 bytes without a control character, the form that a record takes. Another key counts as a failed try.
 
@@ -99,14 +99,18 @@ The caller calls exactly one of `adopted`, `refused` or `not_taken` for each off
 - `not_taken`: the seal did not take the offer, and the caller still holds the volume. The job does not end. It is stored again.
 - `adopted`: the job file goes. The merged file is a layer now and stays.
 - `refused`: the caller no longer holds the volume. The job file goes, the merged file stays, and the control plane is not called.
-- A seal can have taken an offer although the caller's list does not show it. So the job file records that the layer was offered, and that stays through `not_taken`, `take_up` and `discard`. Such a job, when it is dropped, is cleared as any other and its job file goes, but its merged file stays. A job file of version 4 without the record is broken, and so is an offered job whose record says that nothing was offered.
-- A cut of a layer of the run (`list_cut`), `drop_job`, a helper that finds a difference, an upload that finds the file differs from its size or digest, a refused register, or too many failed tries of one step: the job is dropped. A cut that takes no layer of the run keeps the job. A cut or a drop while the layer is offered is an error. So is a drop, or a cut of the run, after the volume moved.
+- A seal can have taken an offer although the caller's list does not show it. So the job file records that the layer was offered, and that stays through `not_taken`, `take_up` and `discard`. Such a job, when it is dropped, is cleared as any other and its job file goes, but its merged file stays. A job file of version 5 without the record is broken, and so is an offered job whose record says that nothing was offered.
+- A cut of a layer of the run (`list_cut`), `drop_job`, a helper that finds a difference, an upload that finds the file differs from its size or digest, a refused register, or too many failed tries of one step: the job is dropped. A cut that takes no layer of the run keeps the job while the run still ends the list. A cut or a drop while the layer is offered is an error. So is a drop, or a cut of the run, after the volume moved.
 - `decide` writes a try into the job before it hands out a build, a register or an upload. So a try that ends the whole process counts too, and a stop of the process while such an act is in flight costs one try. A step that succeeds starts the count again, and so does a drop, for the clears. When a step has had all its tries, `decide` drops the job.
 - A dropped job stays until its act in flight has ended. If the register was ever sent, it also stays until the clear gets an answer. The clear has no limit of tries.
 
-`take_up` opens a volume after a start of the process. It needs the list before the list changes again, and whether the volume moved. If the run is no longer whole in the list, the job of a volume that did not move is dropped. `decide` does the same for a job that is not offered. A dropped job whose merged layer is in the list, after an offer that was given back had landed, is forgotten by `decide` with no clear, and its file stays. So is a stored job that had offered it: `decide` answers `Adopted`, and its file stays. For a job that never offered it, the list is the error `MergedNotOffered`. It also drops a planned job whose run now holds an unproven layer. A job file that cannot be read is an error. `discard` removes it on the caller's word, unless the caller says that the volume moved. A file of an older version, 1, 2 or 3, is refused as of an unknown version and no file changes: it and its merged file stay until such a `discard`, which removes the job file only. `discard` does not ask whose job it is: the job of another volume is dropped too, and the volume that the `OtherVolume` error names must take the job up to end it.
+A layer above the run ends a job that is not offered: `decide` drops it, and plans anew at a later call. So a save that lands during a build, a register or an upload throws that work away. `ready_merge` takes the list and gives nothing when the run no longer ends it, or when it holds the merged layer.
 
-Before a rollback to a build that writes version 1, 2 or 3, finish or give up every open job with the new build, wait until its job file is gone (`drop_job` and `discard` only start that, and a sent register still needs its clear answered), and then call `decide` for that volume no more: the older build cannot read version 4, and its `discard` removes the job file and can leave a merged file and a prepared row behind. The job file of a volume that moved stays. `pplx-space-disk-mergejob` calls `decide` itself: stop its planning with `Driver::set_planning(false)` first, and keep the driver running until the job files are gone. A stored job waits for a seal to take its offer, and a held one for `drop_job`.
+`take_up` opens a volume after a start of the process. It needs the list before the list changes again, and whether the volume moved. If the run is no longer whole in the list, the job of a volume that did not move is dropped. `decide` does the same for a job that is not offered. A dropped job whose merged layer is in the list, after an offer that was given back had landed, is forgotten by `decide` with no clear, and its file stays. So is a stored job that had offered it: `decide` answers `Adopted`, and its file stays. For a job that never offered it, the list is the error `MergedNotOffered`. It also drops a planned job whose run now holds an unproven layer. A job file that cannot be read is an error. `discard` removes it on the caller's word, unless the caller says that the volume moved. A file of an older version, 1 to 4, is refused as of an unknown version and no file changes: it and its merged file stay until such a `discard`, which removes the job file only. `discard` does not ask whose job it is: the job of another volume is dropped too, and the volume that the `OtherVolume` error names must take the job up to end it.
+
+The same holds for a change to this build: finish or give up every open job with the old build first, or `discard` it here and leave its merged file and prepared row to be removed by other means.
+
+Before a rollback to a build that writes an older version, finish or give up every open job with the new build, wait until its job file is gone (`drop_job` and `discard` only start that, and a sent register still needs its clear answered), and then call `decide` for that volume no more: the older build cannot read version 5, and its `discard` removes the job file and can leave a merged file and a prepared row behind. The job file of a volume that moved stays. `pplx-space-disk-mergejob` calls `decide` itself: stop its planning with `Driver::set_planning(false)` first, and keep the driver running until the job files are gone. A stored job waits for a seal to take its offer, and a held one for `drop_job`.
 
 The caller holds at most one `VolumeMerge` per directory at a time. A second `take_up` in one process makes a new object, which discards the result of an act of the first. While a build act of the first lives, the new one waits for it. That wait covers builds only: a register or an upload of the first does not hold the directory, so the new one can hand out the same call while the old one runs. A `discard` that removes a job file it cannot read does not stop a build that still runs, whose merged file can then be left with no job.
 
@@ -165,7 +169,7 @@ Not here: the three steps on layer files (plan, build and compare) and the code 
 
 ## What the crate relies on
 
-- The register and the clear can be sent again. A repeat of a register gets the same list version. A register that answers no means that there is no row.
+- The register and the clear can be sent again. A repeat of a register for the same merged layer answers done and keeps one row. The register carries the id of the attachment, the fence number, and the size and SHA-256 of the merged file. A register that answers no means that there is no row.
 - A clear is final. The control plane keeps the merged layer's id as cleared, also when it had no row for it, and refuses a register of that id that arrives later.
 - The build replaces what an earlier try left, and it does not go on after the process that started it has stopped.
 - Every act is run or dropped. A build, a register or an upload that is dropped counts as a try.
@@ -175,7 +179,8 @@ Not here: the three steps on layer files (plan, build and compare) and the code 
 ## Not done yet
 
 - The helper has no code for the three steps on layer files, and no code starts it. There is no real control plane call or upload. Only `pplx-space-disk-mergejob` calls the crate, and nothing calls that.
-- The newest layer and a layer that holds a point are never in a run, so no merge lowers the mappings in those.
+- A layer that holds a point, and every layer older than it, is never in a run, so no merge lowers the mappings in those. While the newest layer holds a point there is no run.
+- A volume that saves more often than one merge takes is never merged, and can reach the limit of 255 layers.
 - A source file is hashed once, before the build. A change of its bytes after that is not seen, as the compare reads the same file.
 - The job hands the size and the digest of the merged file to the upload and checks neither value itself. It checks only that the digest is 64 lower-case hex characters.
 - A planned job whose run gained a point is dropped before a build is handed out. After that it does not look at points again: the control plane refuses a register when it must, and the caller takes no offer whose run holds one.

@@ -242,12 +242,19 @@ impl Walk {
     }
 
     fn seal(&mut self, may_refuse: bool) {
-        if self.v.list.len() < 14 {
+        let ends = self.model.job.as_ref().is_some_and(|(_, run)| {
+            let newest = self.v.list.iter().rev().take(run.len()).rev();
+            newest.map(|layer| &layer.id).eq(run)
+        });
+        let ready = self.v.merge().status() == Status::Ready && ends;
+        let offer = self.v.ready_merge().unwrap();
+        assert_eq!(ready, offer.is_some(), "status and offer differ");
+        // The layer that this seal adds goes above the run. It ends a job, so
+        // while there is one few seals add a layer.
+        let adds = self.v.merge().job().is_none() || self.random.one_in(4);
+        if adds && self.v.list.len() < 14 {
             self.push_layer();
         }
-        let ready = self.v.merge().status() == Status::Ready;
-        let offer = self.v.merge().ready_merge().unwrap();
-        assert_eq!(ready, offer.is_some(), "status and offer differ");
         let Some(offer) = offer else {
             return;
         };
@@ -433,7 +440,7 @@ async fn walks(part: u64) {
     // The walks reach the cases they are for.
     println!("adopted, dropped, late, cleared, differed: {total:?}");
     assert!(
-        total.0 > 40 && total.1 > 50 && total.2 > 10 && total.3 > 10 && total.4 > 5,
+        total.0 > 10 && total.1 > 50 && total.2 > 10 && total.3 > 10 && total.4 > 2,
         "{total:?}"
     );
 }

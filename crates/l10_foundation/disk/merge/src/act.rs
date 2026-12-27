@@ -127,10 +127,12 @@ pub enum ActKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RegistryCall {
     pub volume: Uuid,
+    pub attachment: Uuid,
     pub fence: u64,
     pub run: Vec<Uuid>,
     pub merged: Uuid,
     pub size: u64,
+    pub sha256: String,
 }
 
 impl RegistryCall {
@@ -141,6 +143,8 @@ impl RegistryCall {
             run: &self.run,
             merged: self.merged,
             size: self.size,
+            attachment: self.attachment,
+            sha256: &self.sha256,
         }
     }
 }

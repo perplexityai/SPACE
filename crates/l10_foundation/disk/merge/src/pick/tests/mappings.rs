@@ -33,32 +33,18 @@ fn picked(layers: &[Layer], settings: &Settings) -> Option<(usize, usize, u64, S
 }
 
 #[test]
-fn a_short_list_with_many_mappings_gives_the_run_with_the_most() {
+fn a_short_list_with_many_mappings_gives_the_longest_run() {
     let layers = with_points(mapped(&[5, 5, 0, 50, 50, 0, 1, 1, 1, 900]), &[2, 5]);
     // The size rule is off: these sizes would not matter either.
     assert_eq!(
         picked(&layers, &by_mappings(100)),
-        Some((3, 2, 100, Start::Mappings))
+        Some((6, 4, 903, Start::Mappings))
     );
     let mut large_bottom = mapped(&[1, 1, 1]);
     large_bottom[0].size = u64::MAX;
     assert_eq!(
         picked(&large_bottom, &by_mappings(2)),
-        Some((0, 2, 2, Start::Mappings))
-    );
-}
-
-#[test]
-fn a_tie_of_mappings_goes_to_more_layers_then_to_the_newer_run() {
-    let more_layers = with_points(mapped(&[2, 2, 2, 0, 3, 3, 0]), &[3]);
-    assert_eq!(
-        picked(&more_layers, &by_mappings(1)),
-        Some((0, 3, 6, Start::Mappings))
-    );
-    let equal = with_points(mapped(&[3, 3, 0, 3, 3, 0]), &[2]);
-    assert_eq!(
-        picked(&equal, &by_mappings(1)),
-        Some((3, 2, 6, Start::Mappings))
+        Some((0, 3, 3, Start::Mappings))
     );
 }
 
@@ -68,7 +54,7 @@ fn the_start_is_above_the_sum_and_off_by_default() {
     assert_eq!(picked(&layers, &by_mappings(100)), None);
     assert_eq!(
         picked(&layers, &by_mappings(99)),
-        Some((0, 2, 80, Start::Mappings))
+        Some((0, 3, 100, Start::Mappings))
     );
     assert_eq!(picked(&layers, &Settings::default()), None);
     assert_eq!(Settings::default().mappings, None);
@@ -87,7 +73,7 @@ fn the_count_rule_comes_first() {
         ..settings
     };
     assert_eq!(picked(&layers, &settings), picked(&layers, &without));
-    assert_eq!(picked(&layers, &settings), Some((0, 4, 20, Start::Layers)));
+    assert_eq!(picked(&layers, &settings), Some((0, 5, 20, Start::Layers)));
 }
 
 #[test]
@@ -98,7 +84,7 @@ fn an_unproven_layer_ends_a_run_in_both_starts() {
         pick_run(&layers, &short_lists()),
         Ok(Some(Run {
             first: 3,
-            ids: layers[3..5].iter().map(|layer| layer.id).collect(),
+            ids: layers[3..].iter().map(|layer| layer.id).collect(),
             mappings: 0,
             by: Start::Layers,
         }))
@@ -107,7 +93,7 @@ fn an_unproven_layer_ends_a_run_in_both_starts() {
     layers[1].unproven = true;
     assert_eq!(
         picked(&layers, &by_mappings(1)),
-        Some((2, 3, 11, Start::Mappings))
+        Some((2, 4, 12, Start::Mappings))
     );
 }
 
@@ -151,7 +137,7 @@ fn mappings_past_u64_are_refused_always() {
         }
     }
     let all = picked(&mapped(&[u64::MAX, 0, 0]), &by_mappings(u64::MAX - 1));
-    assert_eq!(all, Some((0, 2, u64::MAX, Start::Mappings)));
+    assert_eq!(all, Some((0, 3, u64::MAX, Start::Mappings)));
     assert_eq!(
         PickError::MappingsOverflow.to_string(),
         "the mappings of the list sum to more than a u64 holds"
@@ -183,18 +169,15 @@ fn gains_enough_at_the_edges() {
     assert!(!gains_enough(u64::MAX, most + 1, 1));
 }
 
-/// Every run of 2 or more neighbors that holds no barrier, as
+/// Every run of 2 or more layers that ends the list and holds no barrier, as
 /// (mappings, count, first).
 fn allowed_runs(layers: &[Layer]) -> Vec<(u128, usize, usize)> {
     let mut runs = Vec::new();
-    for first in 0..layers.len() {
-        // The newest layer ends no run.
-        for last in first + 1..layers.len() - 1 {
-            let run = &layers[first..=last];
-            if run.iter().all(|l| !l.holds_point && !l.unproven) {
-                let mappings = run.iter().map(|l| u128::from(l.mappings)).sum();
-                runs.push((mappings, run.len(), first));
-            }
+    for first in 0..layers.len().saturating_sub(1) {
+        let run = &layers[first..];
+        if run.iter().all(|l| !l.holds_point && !l.unproven) {
+            let mappings = run.iter().map(|l| u128::from(l.mappings)).sum();
+            runs.push((mappings, run.len(), first));
         }
     }
     runs
@@ -248,7 +231,7 @@ fn random_short_lists_agree_with_the_plain_search_by_mappings() {
             picks += 1;
             assert_eq!(run.by, Start::Mappings, "{context}");
             let end = run.first + run.ids.len();
-            assert!(end < count, "holds the newest layer: {context}");
+            assert_eq!(end, count, "misses the newest layer: {context}");
             let taken = &layers[run.first..end];
             assert!(
                 taken.iter().all(|l| !l.holds_point && !l.unproven),

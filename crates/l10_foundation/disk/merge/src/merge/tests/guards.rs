@@ -10,7 +10,7 @@ use std::pin::pin;
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 
-use super::support::{FENCE, Fault, Volume, id, six};
+use super::support::{ATTACHMENT, FENCE, Fault, Volume, id, six};
 use crate::act::claim_build;
 use crate::{
     ActKind, BuildOutcome, BuildRequest, Committed, Decision, Discarded, Error, Helper, HelperGate,
@@ -50,7 +50,7 @@ fn a_source_under_a_name_of_the_job_is_refused_before_any_write() {
             let path = v.directory.path().join(&name);
             fs::write(&path, SOURCE).unwrap();
             let list = v.list.clone();
-            let got = v.merge().decide(&list, FENCE);
+            let got = v.merge().decide(&list, FENCE, ATTACHMENT);
             assert_eq!(fs::read(&path).ok().as_deref(), Some(SOURCE), "{context}");
             let got = format!("{got:?}");
             let layer = list[at].id;
@@ -76,7 +76,7 @@ async fn a_later_layer_under_a_name_of_the_job_stops_the_next_write() {
     let path = v.directory.path().join(&name);
     fs::write(&path, SOURCE).unwrap();
     let list = v.list.clone();
-    let got = v.merge().decide(&list, FENCE);
+    let got = v.merge().decide(&list, FENCE, ATTACHMENT);
     assert_eq!(fs::read(&path).ok().as_deref(), Some(SOURCE));
     assert!(got.is_err(), "{got:?}");
     let got = v.restart();
@@ -164,7 +164,7 @@ fn a_reopen_under_another_spelling_waits_too() {
             false,
         )
         .unwrap();
-        let got = merge.decide(&v.list, FENCE).unwrap();
+        let got = merge.decide(&v.list, FENCE, ATTACHMENT).unwrap();
         assert!(matches!(got, Decision::InFlight), "{directory:?}: {got:?}");
     }
 }
@@ -243,7 +243,7 @@ async fn a_discard_starts_the_count_of_the_clears_again() {
 async fn an_offered_job_with_no_record_of_the_offer_is_broken() {
     let mut v = Volume::new(six());
     v.to(Stage::Stored).await;
-    v.merge().ready_merge().unwrap().unwrap();
+    v.ready_merge().unwrap().unwrap();
     v.stop();
     let mut job = v.job_file().unwrap();
     job["offered"] = serde_json::Value::Bool(false);
@@ -262,11 +262,11 @@ async fn an_offered_job_with_no_record_of_the_offer_is_broken() {
 async fn an_offer_given_back_that_had_landed_is_adopted_at_the_next_decide() {
     let mut v = Volume::new(six());
     v.to(Stage::Stored).await;
-    let offer = v.merge().ready_merge().unwrap().unwrap();
+    let offer = v.ready_merge().unwrap().unwrap();
     v.merge().not_taken(offer.merged).unwrap();
     v.swap_in(&offer.run, offer.merged);
     let list = v.list.clone();
-    let got = v.merge().decide(&list, FENCE);
+    let got = v.merge().decide(&list, FENCE, ATTACHMENT);
     let merged = offer.merged;
     assert_eq!(format!("{got:?}"), format!("Ok(Adopted({merged}))"));
     assert_eq!(v.merge().job(), None);

@@ -2,7 +2,7 @@
 //! side by side and puts their results back.
 
 use std::cmp::Reverse;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -28,6 +28,10 @@ pub const MAX_WAIT: Duration = Duration::from_secs(15 * 60);
 pub const ACT_LIMIT: Duration = Duration::from_secs(60 * 60);
 /// The time a register or a clear has.
 pub const CALL_LIMIT: Duration = Duration::from_secs(60);
+/// The most jobs of one volume in an hour that a save ends and that are not
+/// counted as drops. It bounds the builds of a volume that saves all the time.
+const SAVED_OVER_PER_HOUR: usize = 6;
+const HOUR: Duration = Duration::from_secs(60 * 60);
 
 /// What the caller serves of one volume now.
 #[derive(Debug, Clone, Copy)]
@@ -37,6 +41,8 @@ pub struct Served<'a> {
     pub list: &'a [ListLayer],
     /// Passed through to the register and the clear.
     pub fence: u64,
+    /// The id of the attachment of this serving, passed to the register.
+    pub attachment: Uuid,
     /// The record marks the volume as moved to another holder.
     pub moved: bool,
     /// A number that grows each time the volume is served anew. The driver
@@ -271,6 +277,10 @@ struct Volume {
     /// The caller is detaching the serving, or said that it no longer holds
     /// the volume: no new job is planned.
     closed: bool,
+    /// The job being dropped ends because a save added a layer above its run.
+    saved_over: bool,
+    /// When each such job of the last hour was dropped.
+    saves: VecDeque<Instant>,
     /// When to ask next. Nothing: at the next change or call.
     due: Option<Instant>,
     blocked: Blocked,
@@ -289,6 +299,8 @@ impl Volume {
             merge: None,
             moved: false,
             closed: false,
+            saved_over: false,
+            saves: VecDeque::new(),
             due: Some(now),
             blocked: Blocked::No,
             waits_since: None,
@@ -324,6 +336,19 @@ impl Volume {
 
     fn job(&self) -> Option<(Stage, Uuid)> {
         self.merge.as_ref().and_then(VolumeMerge::job)
+    }
+
+    /// Notes a job that a save ended. False past the most for one hour: it is
+    /// then counted as any drop.
+    fn free_save(&mut self, now: Instant) -> bool {
+        while self.saves.front().is_some_and(|at| now - *at >= HOUR) {
+            self.saves.pop_front();
+        }
+        let free = self.saves.len() < SAVED_OVER_PER_HOUR;
+        if free {
+            self.saves.push_back(now);
+        }
+        free
     }
 
     /// Whether the job that was `before` was dropped since.
@@ -417,10 +442,8 @@ impl<H: Send + Sync, R: Registry, U: Send + Sync> Registry for Watched<H, R, U> 
         }
         match &outcome {
             RegisterOutcome::Refused { .. } => self.saw(Reason::Points),
-            RegisterOutcome::Unreachable { .. } | RegisterOutcome::Done { list_version: None } => {
-                self.saw(Reason::Store)
-            }
-            RegisterOutcome::Done { .. } => {}
+            RegisterOutcome::Unreachable { .. } => self.saw(Reason::Store),
+            RegisterOutcome::Done => {}
         }
         outcome
     }
@@ -593,14 +616,20 @@ where
 
     /// The merged layer that a seal of `volume` may put in its run's place.
     /// Nothing until the driver has taken up the serving `epoch`, and nothing
-    /// once it has ended.
-    pub fn ready_merge(&self, volume: Uuid, epoch: u64) -> Result<Option<Offer>, Error> {
+    /// once it has ended. `list` is the list that the seal is made on, and the
+    /// caller holds its lock. A list that the run does not end gets nothing.
+    pub fn ready_merge(
+        &self,
+        volume: Uuid,
+        epoch: u64,
+        list: &[ListLayer],
+    ) -> Result<Option<Offer>, Error> {
         let mut state = self.state();
         let found = state
             .get_mut(&volume)
             .filter(|v| v.epoch == epoch && !v.has_ended());
         match found.and_then(|v| v.merge.as_mut()) {
-            Some(merge) => Ok(merge.ready_merge()?),
+            Some(merge) => Ok(merge.ready_merge(list)?),
             None => Ok(None),
         }
     }
@@ -917,17 +946,30 @@ where
             return;
         }
         let pinned = merge.pinned_layers();
-        let decision = merge.decide(served.list, served.fence);
-        if volume.dropped_since(before)
-            && let Some((stage, merged)) = before
-            && let Some(reason) = why_dropped(
-                &pinned,
-                merged,
-                served.list,
-                volume.alarm.known(),
-                stage == Stage::Planned,
-            )
-        {
+        let decision = merge.decide(served.list, served.fence, served.attachment);
+        // Nothing if no job was dropped, or if its run left the list.
+        let reason = before
+            .filter(|_| volume.dropped_since(before))
+            .and_then(|(stage, merged)| {
+                why_dropped(
+                    &pinned,
+                    merged,
+                    served.list,
+                    volume.alarm.known(),
+                    stage == Stage::Planned,
+                )
+            });
+        // The run is whole, and a save added a layer above it. That is no
+        // failure of the merge: it is not counted, and nothing waits for it.
+        let saved_over = reason.is_some()
+            && served
+                .list
+                .last()
+                .is_some_and(|top| !pinned.contains(&top.id));
+        if saved_over && volume.free_save(Instant::now()) {
+            volume.saved_over = true;
+        } else if let Some(reason) = reason {
+            let reason = if saved_over { Reason::Saves } else { reason };
             volume.alarm.dropped(reason);
         }
         volume.blocked = Blocked::No;
@@ -952,6 +994,9 @@ where
             Ok(Decision::GateFull) => (Blocked::Gate, Some(FIRST_WAIT)),
             // An act that was stopped has not let go yet.
             Ok(Decision::InFlight) => (Blocked::No, Some(FIRST_WAIT)),
+            Ok(Decision::Dropped) if std::mem::take(&mut volume.saved_over) => {
+                (Blocked::No, Some(Duration::ZERO))
+            }
             Ok(Decision::Dropped) => (Blocked::No, Some(backoff(volume.alarm.drops()))),
             Err(error) => {
                 tracing::warn!(volume = %id, %error, "a volume's merge could not decide");
@@ -1155,15 +1200,8 @@ where
                     backoff(volume.alarm.drops())
                 }
             }
-            Ok((Committed::OtherListVersion { saved, answered }, _)) => {
-                tracing::error!(
-                    volume = %id,
-                    saved,
-                    answered,
-                    "a register answered another list version and was refused"
-                );
-                volume.alarm.dropped(Reason::ListVersion);
-                backoff(volume.alarm.drops())
+            Ok((Committed::Cleared { .. }, _)) if std::mem::take(&mut volume.saved_over) => {
+                Duration::ZERO
             }
             Ok((Committed::Cleared { .. }, _)) => backoff(volume.alarm.drops()),
             Ok((Committed::HeldBack { .. } | Committed::Discarded | Committed::Moved, _)) => {

@@ -14,6 +14,7 @@ fn layer(position: usize, size: u64) -> Layer {
         mappings: 0,
         holds_point: false,
         unproven: false,
+        stored: true,
     }
 }
 
@@ -78,7 +79,7 @@ fn a_run_holds_the_ids_oldest_first() {
         pick_run(&layers, &short_lists()),
         Ok(Some(Run {
             first: 0,
-            ids: layers[..3].iter().map(|layer| layer.id).collect(),
+            ids: layers.iter().map(|layer| layer.id).collect(),
             mappings: 0,
             by: Start::Layers,
         }))
@@ -88,49 +89,40 @@ fn a_run_holds_the_ids_oldest_first() {
 #[test]
 fn lists_around_the_two_limits() {
     assert_eq!(default_span(&same_size(64)), None);
-    assert_eq!(default_span(&same_size(65)), Some((0, 64)));
-    assert_eq!(default_span(&same_size(199)), Some((0, 198)));
-    assert_eq!(default_span(&same_size(200)), Some((0, 199)));
-    assert_eq!(default_span(&same_size(255)), Some((0, 254)));
+    assert_eq!(default_span(&same_size(65)), Some((0, 65)));
+    assert_eq!(default_span(&same_size(199)), Some((0, 199)));
+    assert_eq!(default_span(&same_size(200)), Some((0, 200)));
+    assert_eq!(default_span(&same_size(255)), Some((1, 254)));
 }
 
 #[test]
 fn a_large_bottom_layer_is_taken_only_without_the_size_rule() {
     let over = |small: usize| list(std::iter::once(512 * GIB).chain(vec![10 * MIB; small]));
-    // 100 small layers: the newest stays out, the bottom is too large.
-    assert_eq!(default_span(&over(100)), Some((1, 99)));
-    assert_eq!(default_span(&over(198)), Some((1, 197)));
-    assert_eq!(default_span(&over(199)), Some((0, 199)));
+    // 100 small layers: the bottom is too large.
+    assert_eq!(default_span(&over(100)), Some((1, 100)));
+    assert_eq!(default_span(&over(198)), Some((1, 198)));
+    assert_eq!(default_span(&over(199)), Some((0, 200)));
     // A point right above the bottom keeps it out from 200 layers on too.
-    assert_eq!(default_span(&with_points(over(199), &[1])), Some((2, 197)));
+    assert_eq!(default_span(&with_points(over(199), &[1])), Some((2, 198)));
 }
 
 #[test]
 fn a_layer_of_exactly_the_factor_joins() {
     let settings = short_lists();
-    assert_eq!(span(&list([8, 1, 1, 1]), &settings), Some((0, 3)));
-    assert_eq!(span(&list([9, 1, 1, 1]), &settings), Some((1, 2)));
+    assert_eq!(span(&list([12, 1, 1, 1]), &settings), Some((0, 4)));
+    assert_eq!(span(&list([13, 1, 1, 1]), &settings), Some((1, 3)));
 }
 
 #[test]
 fn the_longer_run_wins() {
     let layers = with_points(list([MIB; 8]), &[2]);
-    assert_eq!(span(&layers, &short_lists()), Some((3, 4)));
-}
-
-#[test]
-fn a_tie_goes_to_the_smaller_sum_then_to_the_newer_run() {
-    let settings = short_lists();
-    let smaller_is_older = with_points(list([1, 1, 0, 2, 2, 0]), &[2]);
-    assert_eq!(span(&smaller_is_older, &settings), Some((0, 2)));
-    let equal = with_points(list([1, 1, 0, 1, 1, 0]), &[2]);
-    assert_eq!(span(&equal, &settings), Some((3, 2)));
+    assert_eq!(span(&layers, &short_lists()), Some((3, 5)));
 }
 
 #[test]
 fn points_next_to_each_other() {
     let layers = with_points(same_size(100), &[40, 41, 42]);
-    assert_eq!(default_span(&layers), Some((43, 56)));
+    assert_eq!(default_span(&layers), Some((43, 57)));
 }
 
 #[test]
@@ -144,10 +136,10 @@ fn a_point_on_every_second_layer_leaves_nothing() {
 #[test]
 fn sizes_of_zero() {
     let settings = short_lists();
-    assert_eq!(span(&list([0; 5]), &settings), Some((0, 4)));
-    // Nothing above zero joins a run whose sum is zero.
-    assert_eq!(span(&list([1, 0, 0, 0]), &settings), Some((1, 2)));
-    assert_eq!(span(&list([1, 0, 0]), &settings), None);
+    assert_eq!(span(&list([0; 5]), &settings), Some((0, 5)));
+    // Nothing above zero joins layers whose sum is zero.
+    assert_eq!(span(&list([1, 0, 0, 0]), &settings), Some((1, 3)));
+    assert_eq!(span(&list([1, 0, 0]), &settings), Some((1, 2)));
 }
 
 #[test]
@@ -156,15 +148,7 @@ fn huge_sizes_and_factors_saturate() {
         size_factor: u64::MAX,
         ..short_lists()
     };
-    assert_eq!(span(&list([u64::MAX; 5]), &settings), Some((0, 4)));
-}
-
-#[test]
-fn the_smaller_sum_wins_a_tie_above_the_top_of_u64() {
-    const H: u64 = 1 << 63;
-    // The sums are 2^64 and 2^64 + 2, and the older run has the smaller one.
-    let layers = with_points(list([H, H, 0, H + 1, H + 1, 0]), &[2]);
-    assert_eq!(span(&layers, &short_lists()), Some((0, 2)));
+    assert_eq!(span(&list([u64::MAX; 5]), &settings), Some((0, 5)));
 }
 
 #[test]
@@ -175,19 +159,19 @@ fn a_factor_times_a_sum_past_u128_does_not_wrap() {
         size_factor: H,
         ..short_lists()
     };
-    assert_eq!(span(&list([1, H, H, H, H, 0]), &settings), Some((0, 5)));
+    assert_eq!(span(&list([1, H, H, H, H, 0]), &settings), Some((0, 6)));
 }
 
 #[test]
-fn the_newest_layer_and_short_lists() {
+fn short_lists_give_a_run_from_two_layers() {
     let settings = Settings {
         start_above: 0,
         ..Settings::default()
     };
     assert_eq!(pick_run(&[], &settings), Ok(None));
     assert_eq!(pick_run(&list([1]), &settings), Ok(None));
-    assert_eq!(pick_run(&list([1, 1]), &settings), Ok(None));
-    assert_eq!(span(&list([1, 1, 1]), &settings), Some((0, 2)));
+    assert_eq!(span(&list([1, 1]), &settings), Some((0, 2)));
+    assert_eq!(span(&list([1, 1, 1]), &settings), Some((0, 3)));
 }
 
 #[test]
@@ -290,44 +274,26 @@ impl Seeded {
     }
 }
 
-/// Whether the layers from `first` to `last` are a run, checked from the rules.
-fn is_run(layers: &[Layer], settings: &Settings, first: usize, last: usize) -> bool {
-    let neighbors = first < last && last + 1 < layers.len();
-    if !neighbors || layers[first..=last].iter().any(|layer| layer.holds_point) {
+/// Whether the layers from `first` to the newest are a run, checked from the
+/// rules.
+fn is_run(layers: &[Layer], settings: &Settings, first: usize) -> bool {
+    let run = &layers[first..];
+    if run.len() < 2 || run.len() >= MAX_LAYERS || run.iter().any(|layer| layer.holds_point) {
         return false;
     }
-    if layers.len() >= settings.size_rule_off_from {
-        return true;
-    }
-    // From the newest layer of the run downward, with the sum of those above.
-    let mut above = u128::from(layers[last].size);
-    layers[first..last].iter().rev().all(|older| {
-        let fits = u128::from(older.size) <= u128::from(settings.size_factor) * above;
-        above += u128::from(older.size);
-        fits
-    })
+    let above: u128 = run[1..].iter().map(|layer| u128::from(layer.size)).sum();
+    layers.len() >= settings.size_rule_off_from
+        || u128::from(run[0].size) <= u128::from(settings.size_factor) * above
 }
 
-/// The slow answer: try every pair of ends and keep the best one.
+/// The slow answer: try every start and keep the longest run.
 fn reference(layers: &[Layer], settings: &Settings) -> Option<(usize, usize)> {
     if layers.len() <= settings.start_above {
         return None;
     }
-    let mut runs = Vec::new();
-    for first in 0..layers.len() {
-        for last in first..layers.len() {
-            if is_run(layers, settings, first, last) {
-                let sum: u128 = layers[first..=last]
-                    .iter()
-                    .map(|layer| u128::from(layer.size))
-                    .sum();
-                runs.push((last - first + 1, sum, first));
-            }
-        }
-    }
-    // Most layers, then the smaller sum, then the newer run.
-    runs.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(b.2.cmp(&a.2)));
-    runs.first().map(|&(count, _, first)| (first, count))
+    (0..layers.len())
+        .find(|&first| is_run(layers, settings, first))
+        .map(|first| (first, layers.len() - first))
 }
 
 #[test]
@@ -362,7 +328,7 @@ fn random_lists_agree_with_the_rules_and_the_slow_search() {
         if let Some(run) = &answer {
             let end = run.first + run.ids.len();
             assert!(run.ids.len() >= 2, "{context}");
-            assert!(end < layers.len(), "holds the newest layer: {context}");
+            assert_eq!(end, layers.len(), "misses the newest layer: {context}");
             let taken = &layers[run.first..end];
             assert!(
                 taken.iter().all(|layer| !layer.holds_point),
@@ -373,7 +339,7 @@ fn random_lists_agree_with_the_rules_and_the_slow_search() {
                 taken.iter().map(|layer| layer.id).collect::<Vec<_>>(),
                 "{context}"
             );
-            assert!(is_run(&layers, &settings, run.first, end - 1), "{context}");
+            assert!(is_run(&layers, &settings, run.first), "{context}");
             picked[usize::from(layers.len() >= settings.size_rule_off_from)] += 1;
         }
         assert_eq!(

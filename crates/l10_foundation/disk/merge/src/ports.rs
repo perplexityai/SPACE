@@ -79,12 +79,18 @@ pub trait Helper: Send + Sync {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RegistryRequest<'a> {
     pub volume: Uuid,
+    /// The id of the attachment that serves the volume, as the caller gave it
+    /// to [`crate::VolumeMerge::decide`].
+    pub attachment: Uuid,
     /// The caller's fence number, passed through unchanged.
     pub fence: u64,
     pub run: &'a [Uuid],
     pub merged: Uuid,
     /// Bytes of the merged file.
     pub size: u64,
+    /// SHA-256 of the whole merged file as 64 lower-case hex characters, as
+    /// the helper gave it.
+    pub sha256: &'a str,
 }
 
 /// What names the prepared row of a dropped job.
@@ -106,23 +112,14 @@ pub enum RegistryOutcome {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RegisterOutcome {
-    Done {
-        /// The new version of the volume's list of layers, as the control
-        /// plane's answer carries it. `None` if the answer carries none: never
-        /// fill one in. Without it the call counts as a failed try.
-        list_version: Option<u64>,
-    },
-    Refused {
-        reason: String,
-    },
-    Unreachable {
-        reason: String,
-    },
+    Done,
+    Refused { reason: String },
+    Unreachable { reason: String },
 }
 
 pub trait Registry: Send + Sync {
     /// Makes the row of the merged layer, as prepared. Done if the row is
-    /// there already, with the same list version as the first time. Refused
+    /// there already. Refused
     /// means that there is no row.
     fn register(
         &self,

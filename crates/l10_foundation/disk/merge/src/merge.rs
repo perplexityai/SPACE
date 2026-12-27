@@ -53,6 +53,7 @@ impl From<&ListLayer> for Layer {
             holds_point: layer.holds_point,
             mappings: layer.mappings,
             unproven: layer.digest.is_none(),
+            stored: layer.key.is_some(),
         }
     }
 }
@@ -89,9 +90,6 @@ pub struct Offer {
     /// the helper gave it. This crate checks its form, not its value.
     pub digest: String,
     pub key: String,
-    /// The new version of the volume's list of layers, from the answer to the
-    /// register. The caller's record needs it to adopt the layer.
-    pub list_version: u64,
 }
 
 /// What a caller that waits for a merged layer needs to know.
@@ -172,12 +170,6 @@ pub enum Committed {
     /// was offered: then the file stays. A merged file of an older object's job
     /// is not removed by it.
     Discarded,
-    /// A register answered another list version than the job holds. The
-    /// answer is refused: the saved number stays, and so does the job. The try
-    /// counts, so a register that goes on like this drops the job. With no
-    /// number saved there is nothing to compare: that a repeat gets the same
-    /// number is the control plane's contract.
-    OtherListVersion { saved: u64, answered: u64 },
     /// The clear of a dropped job is over. `refused` holds the reason if the
     /// control plane said no.
     Cleared { refused: Option<String> },
@@ -346,14 +338,19 @@ fn check_names(list: &[ListLayer], merged: Option<Uuid>) -> Result<(), Error> {
     }
 }
 
-/// Whether the layers of `run` are neighbors in `list` and each can be merged.
+/// Whether the layers of `run` are the newest ones of `list`, in order. A
+/// merged layer can take the place of no other run.
+fn ends_list(list: &[ListLayer], run: &[Uuid]) -> bool {
+    position_of(list, run).is_some_and(|first| first + run.len() == list.len())
+}
+
+/// Whether `run` ends `list` and each of its layers can be merged.
 fn can_merge(list: &[ListLayer], run: &[Uuid]) -> bool {
-    position_of(list, run).is_some_and(|first| {
-        list.iter()
-            .skip(first)
-            .take(run.len())
-            .all(|layer| !layer.holds_point && !Layer::from(layer).unproven)
-    })
+    ends_list(list, run)
+        && list.iter().rev().take(run.len()).all(|layer| {
+            let picked = Layer::from(layer);
+            !picked.holds_point && !picked.unproven && picked.stored
+        })
 }
 
 /// Whether the store's key has the form that the caller's record takes.
@@ -550,7 +547,12 @@ impl VolumeMerge {
     /// same ids in the same order. That memory does not outlive the process:
     /// after a restart the run is planned once more, and a plan copies no
     /// bytes.
-    pub fn decide(&mut self, list: &[ListLayer], fence: u64) -> Result<Decision, Error> {
+    pub fn decide(
+        &mut self,
+        list: &[ListLayer],
+        fence: u64,
+        attachment: Uuid,
+    ) -> Result<Decision, Error> {
         if self.moved {
             return Ok(Decision::Moved);
         }
@@ -593,13 +595,15 @@ impl VolumeMerge {
                 }
                 return Err(Error::MergedNotOffered { merged: job.merged });
             }
-            // A planned job has no merged file yet, so its sources must still
-            // be proven and no checkpoint may have come to name one.
+            // A save that added a layer above the run ends the job: its merged
+            // layer can take the place of nothing now. A planned job has no
+            // merged file yet, so its sources must also still be proven and no
+            // checkpoint may have come to name one.
             let gone = if job.state == State::Planned {
                 check_sources(list)?;
                 !can_merge(list, &job.run)
             } else {
-                position_of(list, &job.run).is_none()
+                !ends_list(list, &job.run)
             };
             if gone {
                 self.drop_job()?;
@@ -648,7 +652,7 @@ impl VolumeMerge {
                 ActKind::Build(request)
             }
             State::Built { built } => {
-                let call = self.registry_call(&job, fence, built.size);
+                let call = self.registry_call(&job, fence, attachment, built);
                 job.register_asked = true;
                 self.start_try(job)?;
                 ActKind::Register(call)
@@ -718,14 +722,6 @@ impl VolumeMerge {
             self.settle()?;
             return Ok(Committed::Discarded);
         }
-        if let Outcome::Register(RegisterOutcome::Done {
-            list_version: Some(answered),
-        }) = outcome
-            && let Some(saved) = job.list_version
-            && saved != answered
-        {
-            return Ok(Committed::OtherListVersion { saved, answered });
-        }
         let next = match (job.state.clone(), outcome) {
             (State::Planned, Outcome::Build(BuildOutcome::Built { size, digest }))
                 if job::is_digest(&digest) =>
@@ -758,12 +754,7 @@ impl VolumeMerge {
             | (State::Registered { .. }, Outcome::Upload(UploadOutcome::Unreachable { reason })) => {
                 return self.failed_try(job, reason);
             }
-            (State::Built { built }, Outcome::Register(RegisterOutcome::Done { list_version })) => {
-                let Some(version) = list_version else {
-                    let reason = "the answer has no list version".to_owned();
-                    return self.failed_try(job, reason);
-                };
-                job.list_version = Some(version);
+            (State::Built { built }, Outcome::Register(RegisterOutcome::Done)) => {
                 State::Registered { built }
             }
             (State::Built { .. }, Outcome::Register(RegisterOutcome::Refused { reason })) => {
@@ -800,12 +791,19 @@ impl VolumeMerge {
         Ok(Committed::Advanced)
     }
 
-    /// The stored merged layer, for a seal to put in its run's place. It gives
-    /// nothing until the layer is stored, and the same offer until it is
-    /// answered. The caller calls exactly one of [`Self::adopted`],
-    /// [`Self::refused`] or [`Self::not_taken`] for each offer before any
-    /// other change of the list.
-    pub fn ready_merge(&mut self) -> Result<Option<Offer>, Error> {
+    /// The stored merged layer, for a seal to put in its run's place. `list`
+    /// is the list that the seal is made on. It gives nothing until the layer
+    /// is stored, and the same offer until it is answered. It also gives
+    /// nothing for a list that holds the merged layer already, or that the run
+    /// does not end; [`Self::decide`] then ends the job. The caller calls
+    /// exactly one of [`Self::adopted`], [`Self::refused`] or
+    /// [`Self::not_taken`] for each offer before any other change of the
+    /// list.
+    pub fn ready_merge(&mut self, list: &[ListLayer]) -> Result<Option<Offer>, Error> {
+        if !self.moved {
+            // Before any write of the job.
+            check_names(list, self.job.as_ref().map(|job| job.merged))?;
+        }
         let Some(mut job) = self.job.clone().filter(|_| !self.moved) else {
             return Ok(None);
         };
@@ -813,10 +811,11 @@ impl VolumeMerge {
         else {
             return Ok(None);
         };
-        // A stored job without one is not read from its file.
-        let Some(list_version) = job.list_version else {
+        // An offer given back can have landed, and the save can have moved the
+        // top since the last `decide`.
+        if holds(list, job.merged) || !ends_list(list, &job.run) {
             return Ok(None);
-        };
+        }
         let offer = Offer {
             run: job.run.clone(),
             merged: job.merged,
@@ -824,7 +823,6 @@ impl VolumeMerge {
             file: merged_file_name(job.merged),
             digest: built.digest.clone(),
             key: key.clone(),
-            list_version,
         };
         // Written before the caller hears of it: after a stop, only the list
         // can say whether the adopt happened.
@@ -1016,13 +1014,21 @@ impl VolumeMerge {
         }
     }
 
-    fn registry_call(&self, job: &Job, fence: u64, size: u64) -> RegistryCall {
+    fn registry_call(
+        &self,
+        job: &Job,
+        fence: u64,
+        attachment: Uuid,
+        built: &Built,
+    ) -> RegistryCall {
         RegistryCall {
             volume: self.volume,
+            attachment,
             fence,
             run: job.run.clone(),
             merged: job.merged,
-            size,
+            size: built.size,
+            sha256: built.digest.clone(),
         }
     }
 
