@@ -2686,3 +2686,56 @@ async fn a_rest_whose_last_health_timed_out_is_finished_by_the_next_supervisor()
     let record = rig.record(volume).unwrap();
     assert!(record.at_rest && !record.rest_asked, "{record:?}");
 }
+
+/// A hook that runs `once` before the first change of a record from here on.
+fn before_the_next_change(supervisor: &Supervisor, once: impl Fn() + Send + Sync + 'static) {
+    let done = AtomicBool::default();
+    let hook = move || {
+        if !done.swap(true, SeqCst) {
+            once();
+        }
+        Ok(())
+    };
+    *lock(&supervisor.inner.at_change) = Some(Arc::new(hook));
+}
+
+/// A seal of the record alone takes no lock of the supervisor, so it can come
+/// between the last look of a rest and the write of its intent.
+#[tokio::test]
+async fn a_seal_before_the_intent_is_written_gets_no_intent_and_no_rest() {
+    let rig = Arc::new(Rig::new());
+    let (supervisor, _) = rig.start().await;
+    let spec = rig.spec(1);
+    supervisor.serve(spec.clone()).await.unwrap();
+    let (other, volume) = (Arc::clone(&rig), spec.id);
+    before_the_next_change(&supervisor, move || {
+        seal_record(&other, volume, 2001, None, None);
+    });
+    rig.calls();
+    supervisor.rest(volume, SECOND).await.unwrap_err();
+    let record = rig.record(volume).unwrap();
+    assert!(!record.rest_asked && !record.at_rest, "{record:?}");
+    assert_eq!(asks(&rig), 0);
+}
+
+#[tokio::test]
+async fn an_answer_for_the_write_file_of_a_later_seal_gets_no_mark() {
+    let rig = Rig::new();
+    let (supervisor, _) = rig.start().await;
+    let spec = rig.spec(1);
+    supervisor.serve(spec.clone()).await.unwrap();
+    let volume = spec.id;
+    let serve = rig.record(volume).unwrap();
+    let reached = stop_at(&supervisor, Cut::RestIntended);
+    let one = supervisor.clone();
+    let rest = tokio::spawn(async move { one.rest(volume, SECOND).await });
+    reached.notified().await;
+    let write = seal_record(&rig, volume, 2001, None, None);
+    let rests = Step::Rests(RestAnswer::Resting { write });
+    let word = says(MgrPhase::Serving, serve.device_id, serve.owner_tag);
+    *lock(&rig.control.script) = Some(VecDeque::from([rests, word]));
+    *lock(&supervisor.inner.stop_at) = None;
+    supervisor.inner.go.notify_one();
+    rest.await.unwrap().unwrap_err();
+    assert!(!rig.record(volume).unwrap().at_rest);
+}

@@ -214,7 +214,8 @@ impl Supervisor {
         // supervisor that goes away before the mark leaves the next one to
         // ask again.
         let identity = record.clone();
-        let intent = move |dir: &RecordDir| dir.set_rest_asked(&identity.identity(), true);
+        let checked = record.write.id;
+        let intent = move |dir: &RecordDir| dir.ask_rest(&identity.identity(), checked);
         inner.change(&writing, volume, false, intent).await?;
         inner.at(Step::RestIntended).await;
         let socket = inner.config.socket_of(volume);
@@ -265,8 +266,15 @@ impl Supervisor {
             Err(ControlError::TimedOut) => return Ok(Rested::NotInTime),
             Err(source) => return Err(Error::Control { volume, source }),
         }
-        // The record refuses a write file that is not its own.
-        let mark = move |dir: &RecordDir| dir.rest(&record.identity(), write);
+        // The record refuses a write file that is not its own. A seal can
+        // also have changed both the record and the program since the intent,
+        // and the answer is then of another file than the one asked for.
+        let mark = move |dir: &RecordDir| {
+            if write != record.write.id {
+                return Err(RecordError::NotTheWriteFile);
+            }
+            dir.rest(&record.identity(), write)
+        };
         inner.change(&writing, volume, false, mark).await?;
         inner.at(Step::RestRecorded).await;
         Ok(Rested::AtRest)

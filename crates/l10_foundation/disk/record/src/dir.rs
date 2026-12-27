@@ -259,6 +259,20 @@ impl RecordDir {
         .map(drop)
     }
 
+    /// Writes [`Record::rest_asked`] for a rest of the write file `write`. A
+    /// record that names another one is [`RecordError::NotTheWriteFile`] and
+    /// gets nothing: a seal can have come since the caller looked.
+    pub fn ask_rest(&self, identity: &Identity<'_>, write: Uuid) -> Result<(), RecordError> {
+        self.change(identity, |record| {
+            if record.write.id != write {
+                return Err(RecordError::NotTheWriteFile);
+            }
+            record.rest_asked = true;
+            Ok(())
+        })
+        .map(drop)
+    }
+
     /// Writes [`Record::writes_in_doubt`]. Nothing takes it away. From then
     /// on every step that the mark of a failed flush refuses is refused.
     pub fn set_writes_in_doubt(&self, identity: &Identity<'_>) -> Result<(), RecordError> {
