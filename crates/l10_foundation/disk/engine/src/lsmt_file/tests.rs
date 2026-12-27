@@ -78,6 +78,8 @@ mod port_sys;
 mod port_undo;
 #[cfg(target_os = "linux")]
 mod port_undo_dropped;
+#[cfg(target_os = "linux")]
+mod port_undo_power;
 pub(crate) mod probe;
 #[cfg(target_os = "linux")]
 mod sealed;

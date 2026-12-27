@@ -313,7 +313,7 @@ fn header_block(header: &HeaderTrailer) -> Vec<u8> {
 /// The header that `create` wrote to the data file of the pair whose index file starts with
 /// `block`: the two changes of `create` are turned back. `None` for a block that `create`
 /// does not write, which has no known way back.
-fn data_header_of_index_block(block: &[u8]) -> Option<HeaderTrailer> {
+pub(super) fn data_header_of_index_block(block: &[u8]) -> Option<HeaderTrailer> {
     let (head, _) = block.split_at_checked(size_of::<HeaderTrailer>())?;
     let mut data = HeaderTrailer::read_from_bytes(head).ok()?;
     data.set_data_file();
