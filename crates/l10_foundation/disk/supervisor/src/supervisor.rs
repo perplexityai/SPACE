@@ -1784,7 +1784,7 @@ impl Inner {
             }
         }
         // The record says a failed flush before anything else is done.
-        let flush_failed = matches!(started, Err(StartFailure::FlushFailed));
+        let mut flush_failed = matches!(started, Err(StartFailure::FlushFailed));
         if flush_failed {
             self.hear(volume, serve);
             if let Err(error) = self.fail(volume, serve).await {
@@ -1797,7 +1797,7 @@ impl Inner {
         }
         // One step that writes: the move to serving, or the kill and the
         // move to stopping.
-        let gate = self.writing().await?;
+        let mut gate = self.writing().await?;
         if started.is_ok() {
             let record = record.clone();
             let serving = move |dir: &RecordDir| dir.set_phase(&record.identity(), Phase::Serving);
@@ -1817,6 +1817,22 @@ impl Inner {
                 }
                 Err(error) => started = Err(StartFailure::Record(error.to_string())),
             }
+        }
+        // A failure can have been noted while the record was moved: no
+        // endpoint is answered then, and the record says failed.
+        if !flush_failed && self.flush_failed(volume, serve) {
+            flush_failed = true;
+            started = Err(StartFailure::FlushFailed);
+            // `fail` takes the gate of a step that writes for itself.
+            drop(gate);
+            if let Err(error) = self.fail(volume, serve).await {
+                tracing::error!(
+                    %volume,
+                    %error,
+                    "a failed flush could not be written to the volume's record"
+                );
+            }
+            gate = self.writing().await?;
         }
         match started {
             Ok((endpoint, hold)) => {

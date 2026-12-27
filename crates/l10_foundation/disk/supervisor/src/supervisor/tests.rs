@@ -2464,3 +2464,32 @@ async fn a_failure_noted_while_a_repeated_serve_asks_the_program_answers_no_endp
     let failed = Phase::Failed(FailReason::FlushFailed);
     assert_eq!(phase_of(&rig, volume), Some(failed));
 }
+
+#[tokio::test]
+async fn a_failure_noted_while_a_started_volume_is_recorded_answers_no_endpoint() {
+    let rig = Rig::new();
+    let (supervisor, _) = rig.start().await;
+    let spec = rig.spec(1);
+    let volume = spec.id;
+    let reached = Arc::new(Notify::new());
+    *lock(&supervisor.inner.stop_at) = Some((Cut::ServeStarted, Arc::clone(&reached)));
+    let (one, asked) = (supervisor.clone(), spec.clone());
+    let served = tokio::spawn(async move { one.serve(asked).await });
+    reached.notified().await;
+    let record = rig.record(volume).unwrap();
+    let serve = (record.device_id, record.owner_tag);
+    // The next change of the record is the move to serving.
+    let inner = Arc::downgrade(&supervisor.inner);
+    *lock(&supervisor.inner.at_change) = Some(Arc::new(move || {
+        if let Some(inner) = inner.upgrade() {
+            inner.note_flush_failed(volume, serve);
+        }
+        Ok(())
+    }));
+    *lock(&supervisor.inner.stop_at) = None;
+    supervisor.inner.go.notify_one();
+    let refused = served.await.unwrap();
+    assert!(refused.is_err(), "{refused:?}");
+    let failed = Phase::Failed(FailReason::FlushFailed);
+    assert_eq!(phase_of(&rig, volume), Some(failed));
+}
