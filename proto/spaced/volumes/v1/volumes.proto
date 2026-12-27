@@ -77,6 +77,9 @@ message VolumeFlush {
 
 // One row for each disk of a slot, however many paths show it. An empty report
 // is a guest with no such disk. A guest that cannot list them sends no report.
+// A slot with no row, and each slot of an answer with no report, is not
+// flushed, also when the guest advertises the operation. A row speaks for a
+// volume only when its slot and its file-system UUID both match.
 message VolumeFlushReport {
   repeated VolumeFlush volumes = 1;
 }
@@ -201,6 +204,10 @@ message VolumeOwner {
 // exclusive holder of it. A process that holds the device by a plain open is
 // not seen. A repeat succeeds and changes nothing. A mount that is in use
 // stays, and the call fails.
+//
+// When the guest's last sync of the volume did not pass, the call takes every
+// mount off all the same and fails with `volume-unmount-unsaved`, also on each
+// repeat: the volume is out of the guest, and its last writes may be lost.
 message UnmountVolumeRequest {
   reserved 2, 4;
   reserved "path", "counter";

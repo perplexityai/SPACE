@@ -200,12 +200,12 @@ message NotifyResumeResponse {
 // status says of the root and of each volume, also by PrepareSuspend.
 message FlushGuestFilesystemsRequest {}
 message FlushGuestFilesystemsResponse {
-  // Absent when the guest sent none.
+  // Absent when the guest sent none: no volume then counts as flushed.
   space.spaced.volumes.v1.VolumeFlushReport volumes = 1;
 }
 
 message PrepareSuspendRequest {}
 message PrepareSuspendResponse {
-  // Absent when the guest sent none.
+  // Absent when the guest sent none: no volume then counts as flushed.
   space.spaced.volumes.v1.VolumeFlushReport volumes = 1;
 }

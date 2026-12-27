@@ -203,10 +203,14 @@ pub enum VolumeFailure {
     /// whether that mount shows the volume of the unmount. Whether the
     /// volume is unmounted is not known; the unmount is not noted as done.
     UnmountUnknown,
+    /// Every mount of the volume is off, and the guest's last sync of it did
+    /// not pass: its last writes may not be on the disk. A repeat of the
+    /// unmount answers the same.
+    UnmountUnsaved,
 }
 
 impl VolumeFailure {
-    pub const ALL: [Self; 29] = [
+    pub const ALL: [Self; 30] = [
         Self::EntriesInvalid,
         Self::EntriesUnsupported,
         Self::AccessInvalid,
@@ -236,6 +240,7 @@ impl VolumeFailure {
         Self::UnmountBusy,
         Self::UnmountFailed,
         Self::UnmountUnknown,
+        Self::UnmountUnsaved,
     ];
 
     /// The stable reason on the wire.
@@ -270,6 +275,7 @@ impl VolumeFailure {
             Self::UnmountBusy => "volume-unmount-busy",
             Self::UnmountFailed => "volume-unmount-failed",
             Self::UnmountUnknown => "volume-unmount-unknown",
+            Self::UnmountUnsaved => "volume-unmount-unsaved",
         }
     }
 
@@ -278,7 +284,7 @@ impl VolumeFailure {
     /// INTERNAL. A call the host did not confirm is ABORTED: it is the one
     /// answer that asks for the same call again. A mount whose time ended
     /// before its turn is DEADLINE_EXCEEDED. An unmount the guest cannot
-    /// judge is UNKNOWN.
+    /// judge is UNKNOWN, and one that may have lost writes is DATA_LOSS.
     pub fn code(self) -> Code {
         match self {
             Self::EntriesInvalid
@@ -309,6 +315,7 @@ impl VolumeFailure {
             Self::DeadlineExceeded => Code::DeadlineExceeded,
             Self::MountFailed | Self::UnmountFailed => Code::Internal,
             Self::UnmountUnknown => Code::Unknown,
+            Self::UnmountUnsaved => Code::DataLoss,
         }
     }
 
