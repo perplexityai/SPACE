@@ -163,7 +163,8 @@ pub struct ObjectFacts {
     /// The object's ETag as S3 returns it, with its quotes: 1 to
     /// [`MAX_ID_BYTES`] bytes with no control character.
     pub etag: String,
-    /// The SHA-256 of the object, in the form of [`LocalFile::digest`].
+    /// The SHA-256 of the object, in the form of [`LocalFile::digest`]. When
+    /// the layer has both, they are equal.
     pub sha256: String,
     /// The SHA-256 of the first `HEADER_SIZE` bytes of the layer followed by
     /// all bytes from the trailer's `index_offset` to the end of the file
@@ -279,6 +280,9 @@ pub enum Check {
     /// A digest is not [`DIGEST_HEX_BYTES`] characters, each one of `0-9`
     /// or `a-f`.
     Digest,
+    /// The digest of a layer's local file and the `sha256` of its object
+    /// differ. They are the digests of the same bytes.
+    DigestsDiffer,
     /// Two layers have one ID, or the write file has the ID of a layer.
     IdRepeated,
     /// The write file's parent is not the last layer, or there is a parent
@@ -340,6 +344,15 @@ impl Record {
             if let Some(local) = &layer.local {
                 if !local.digest.as_deref().is_none_or(is_digest) {
                     return Err(Check::Digest);
+                }
+                let object = layer.object.as_ref().map(|object| &object.sha256);
+                if local
+                    .digest
+                    .as_ref()
+                    .zip(object)
+                    .is_some_and(|(a, b)| a != b)
+                {
+                    return Err(Check::DigestsDiffer);
                 }
                 take_name(&mut names, &local.file, Some(layer.id))?;
             }
