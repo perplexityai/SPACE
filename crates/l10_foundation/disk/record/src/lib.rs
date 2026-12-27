@@ -56,6 +56,20 @@ pub const RECORD_DELETED_FILE: &str = "server.json.deleted";
 /// The name under which a later build marks a failed flush of the volume.
 /// This build only refuses a directory that holds it.
 pub const FLUSH_FAILED_FILE: &str = "flush-failed";
+/// The name that a volume's server keeps in the volume's directory until it
+/// has ended well. No file of a record takes it.
+pub const SERVER_OPEN_FILE: &str = "server-open";
+/// The name of the file in the volume's directory that a server locks for as
+/// long as its process runs. No file of a record takes it. It goes only with
+/// the whole directory.
+pub const DEVICE_LOCK_FILE: &str = "device.lock";
+/// Starts the name of the empty file that a server makes in the volume's
+/// directory for a write file. No file of a record takes a name that starts
+/// so.
+pub const WRITE_MARK_PREFIX: &str = "write-mark-";
+/// Starts the name of the file that a fetch of a layer is writing. No file of
+/// a record takes a name that starts so: a fetch removes such files.
+pub const SIDE_FILE_PREFIX: &str = ".fetch-";
 /// The largest record file, in bytes. Every record that passes the check
 /// makes a smaller file; the test
 /// `the_largest_record_that_passes_the_check_is_written_under_the_file_limit`
@@ -126,9 +140,36 @@ pub struct Layer {
     /// The key under which the layer is stored away from the host.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
+    /// The store holds the whole layer under [`Layer::key`]: it was read
+    /// back with an equal length and digest. Only then is a local file of
+    /// the layer a copy that can go. A key alone does not say so. Nothing in
+    /// this repository sets it yet. The file leaves the field out when it is
+    /// false, and a file without it reads as false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stored: bool,
     /// The layer's file in the volume's directory.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub local: Option<LocalFile>,
+    /// What the store says of the object under [`Layer::key`]. The file
+    /// leaves the field out when there is none, and a file without it reads
+    /// as none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub object: Option<ObjectFacts>,
+}
+
+/// The facts of a layer's stored object.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObjectFacts {
+    /// The object's ETag as S3 returns it, with its quotes: 1 to
+    /// [`MAX_ID_BYTES`] bytes with no control character.
+    pub etag: String,
+    /// The SHA-256 of the object, in the form of [`LocalFile::digest`]. When
+    /// the layer has both, they are equal.
+    pub sha256: String,
+    /// The SHA-256 of the first `HEADER_SIZE` bytes of the layer followed by
+    /// all bytes from the trailer's `index_offset` to the end of the file
+    /// (index, padding, trailer block), in the same form.
+    pub meta_sha256: String,
 }
 
 /// A layer's file in the volume's directory.
@@ -231,18 +272,25 @@ pub enum Check {
     /// A key is empty, longer than [`MAX_TEXT_BYTES`], or has a control
     /// character.
     Key,
+    /// A layer has the facts of an object and no key.
+    ObjectNoKey,
+    /// An ETag is empty, longer than [`MAX_ID_BYTES`], or has a control
+    /// character.
+    Etag,
     /// A digest is not [`DIGEST_HEX_BYTES`] characters, each one of `0-9`
     /// or `a-f`.
     Digest,
+    /// The digest of a layer's local file and the `sha256` of its object
+    /// differ. They are the digests of the same bytes.
+    DigestsDiffer,
     /// Two layers have one ID, or the write file has the ID of a layer.
     IdRepeated,
     /// The write file's parent is not the last layer, or there is a parent
     /// and no layer.
     WriteParent,
-    /// A file name is empty, longer than [`MAX_NAME_BYTES`], `.` or `..`,
-    /// one of this crate's own names, or has `/` or a control character.
+    /// A file name is one that [`may_name_file`] refuses.
     Name,
-    /// Two files of the record have one name.
+    /// Two files of the record have one name, in any case of its letters.
     NameRepeated,
     /// The record is at rest in another phase than [`Phase::Stopping`].
     RestPhase,
@@ -279,6 +327,17 @@ impl Record {
             if !layer.key.as_deref().is_none_or(is_long_text) {
                 return Err(Check::Key);
             }
+            if let Some(object) = &layer.object {
+                if layer.key.is_none() {
+                    return Err(Check::ObjectNoKey);
+                }
+                if !is_text(&object.etag, MAX_ID_BYTES) {
+                    return Err(Check::Etag);
+                }
+                if !is_digest(&object.sha256) || !is_digest(&object.meta_sha256) {
+                    return Err(Check::Digest);
+                }
+            }
             if !ids.insert(layer.id) {
                 return Err(Check::IdRepeated);
             }
@@ -286,7 +345,16 @@ impl Record {
                 if !local.digest.as_deref().is_none_or(is_digest) {
                     return Err(Check::Digest);
                 }
-                take_name(&mut names, &local.file)?;
+                let object = layer.object.as_ref().map(|object| &object.sha256);
+                if local
+                    .digest
+                    .as_ref()
+                    .zip(object)
+                    .is_some_and(|(a, b)| a != b)
+                {
+                    return Err(Check::DigestsDiffer);
+                }
+                take_name(&mut names, &local.file, Some(layer.id))?;
             }
         }
         if !ids.insert(self.write.id) {
@@ -295,8 +363,8 @@ impl Record {
         if self.write.parent != self.layers.last().map(|layer| layer.id) {
             return Err(Check::WriteParent);
         }
-        take_name(&mut names, &self.write.data)?;
-        take_name(&mut names, &self.write.index)
+        take_name(&mut names, &self.write.data, None)?;
+        take_name(&mut names, &self.write.index, None)
     }
 }
 
@@ -314,21 +382,53 @@ fn is_digest(text: &str) -> bool {
     text.len() == DIGEST_HEX_BYTES && text.bytes().all(is_hex)
 }
 
-// A name is one plain path component, so it stays in the volume's directory,
-// and it is not a name of this crate, so no layer file replaces the record.
-fn take_name<'a>(names: &mut BTreeSet<&'a str>, name: &'a str) -> Result<(), Check> {
+/// The name of the file of a layer that has no local file yet: `layer-` and
+/// the layer's ID.
+pub fn layer_file_name(id: Uuid) -> String {
+    format!("layer-{id}")
+}
+
+/// Whether a record may give a file the name `name`. `layer` is the ID of the
+/// layer whose file it is, and `None` for a write file.
+///
+/// The name is one plain path component of at most [`MAX_NAME_BYTES`] bytes
+/// with no control character, so it stays in the volume's directory. It is no
+/// name of this crate or of a server, and it does not start with
+/// [`SIDE_FILE_PREFIX`] or [`WRITE_MARK_PREFIX`]. A name in the form of
+/// [`layer_file_name`] is only for the layer with that ID. All of this holds
+/// in any case of the ASCII letters: a directory that folds case takes such
+/// names for one file.
+pub fn may_name_file(name: &str, layer: Option<Uuid>) -> bool {
+    let folded = name.to_ascii_lowercase();
     let own = [
         RECORD_FILE,
         RECORD_DELETED_FILE,
         PENDING_FILE,
         LOCK_FILE,
         FLUSH_FAILED_FILE,
+        SERVER_OPEN_FILE,
+        DEVICE_LOCK_FILE,
     ]
-    .contains(&name);
-    if !is_text(name, MAX_NAME_BYTES) || name.contains('/') || name == "." || name == ".." || own {
+    .contains(&folded.as_str())
+        || folded.starts_with(WRITE_MARK_PREFIX)
+        || folded.starts_with(SIDE_FILE_PREFIX);
+    let of_another_layer = folded
+        .strip_prefix("layer-")
+        .and_then(|id| Uuid::parse_str(id).ok())
+        .is_some_and(|id| folded == layer_file_name(id) && Some(id) != layer);
+    is_text(name, MAX_NAME_BYTES)
+        && !name.contains('/')
+        && name != "."
+        && name != ".."
+        && !own
+        && !of_another_layer
+}
+
+fn take_name(names: &mut BTreeSet<String>, name: &str, layer: Option<Uuid>) -> Result<(), Check> {
+    if !may_name_file(name, layer) {
         return Err(Check::Name);
     }
-    if !names.insert(name) {
+    if !names.insert(name.to_ascii_lowercase()) {
         return Err(Check::NameRepeated);
     }
     Ok(())

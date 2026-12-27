@@ -368,7 +368,9 @@ impl RecordDir {
             id: sealed.id,
             size: sealed.size,
             key: sealed.key,
+            stored: false,
             local: Some(sealed.local),
+            object: None,
         };
         let write = WriteFile {
             id: next.id,
@@ -380,7 +382,14 @@ impl RecordDir {
             if record.at_rest {
                 return Err(RecordError::AtRest);
             }
-            if record.layers.last() == Some(&layer) && record.write == write {
+            // A repeat also finds a layer that has got its object since.
+            let sealed_before = |last: &Layer| {
+                let mut asked = layer.clone();
+                asked.stored = last.stored;
+                asked.object = last.object.clone();
+                *last == asked
+            };
+            if record.layers.last().is_some_and(sealed_before) && record.write == write {
                 return Ok(());
             }
             if record.write.id != expected_write {
@@ -683,6 +692,12 @@ fn take_over(listed: &mut Layer, here: &Layer) -> Result<(), RecordError> {
         return Err(RecordError::LayerDiffers);
     }
     keep(&mut listed.key, here.key.as_ref())?;
+    listed.stored |= here.stored;
+    match (&listed.object, &here.object) {
+        (Some(given), Some(had)) if given != had => return Err(RecordError::LayerDiffers),
+        (None, had) => listed.object.clone_from(had),
+        (Some(_), _) => {}
+    }
     match (&mut listed.local, &here.local) {
         (Some(given), Some(had)) => {
             if given.file != had.file {
