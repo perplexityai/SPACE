@@ -218,7 +218,10 @@ async fn a_seal_that_fails_after_a_failed_sync_beside_it_has_the_seal_sync_error
     let error = refused(sealed);
     let found = seal_sync_error(&error).unwrap_or_else(|| panic!("{error:#}"));
     assert_eq!(found.to_string(), BESIDE);
-    assert!(format!("{error:#}").contains("the call failed"), "{error:#}");
+    assert!(
+        format!("{error:#}").contains("the call failed"),
+        "{error:#}"
+    );
     assert_eq!(parent_of(&upper).await, Some(OLD));
 }
 

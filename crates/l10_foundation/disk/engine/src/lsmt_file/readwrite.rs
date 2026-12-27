@@ -2620,7 +2620,8 @@ impl LSMTFile {
         if !self.sync_failed.load(Ordering::Acquire) {
             return sealed;
         }
-        const WHAT: &str = "A sync of this file failed while it was sealed; the sealed file is no layer to use.";
+        const WHAT: &str =
+            "A sync of this file failed while it was sealed; the sealed file is no layer to use.";
         let message = match sealed {
             Err(error) if has_seal_sync_error(&error) => return Err(error),
             Err(error) => format!("{WHAT} The seal failed too: {error:#}"),
