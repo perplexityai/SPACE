@@ -1,7 +1,7 @@
 //! Tests of `close_seal_and_reopen`, `close_seal_onto_lowers` and `close_seal_onto` beyond
 //! those of the source.
 
-use super::port_readonly::write_layer;
+use super::port_readonly::{chain, write_layer};
 use super::port_readwrite_open::{MIB, Upper, assert_message, refused};
 use super::port_readwrite_write::{LAYOUTS, pattern};
 use super::port_undo::{Call, Gate};
@@ -337,7 +337,7 @@ async fn assert_refused_at_open(file: Arc<dyn VirtualFile>, had: Uuid) {
     let proof = SealProof::new(had, file_size).unwrap();
     let error = refused(lsmt_file::open_file_ro(SealedLayer { file, proof }).await);
     let want = SealError::OtherLayer { sealed: had }.to_string();
-    assert!(format!("{error:#}").contains(&want), "{error:#}");
+    assert!(chain(&error).contains(&want), "{}", chain(&error));
 }
 
 /// The top and the bottom one of two layers, where the uuid field is `field`, are refused.
