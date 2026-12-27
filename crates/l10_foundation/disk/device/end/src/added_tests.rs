@@ -15,8 +15,12 @@ use std::{
 use tokio::time::Instant;
 
 use crate::{
-    BeforeStop, DeviceCall, DeviceCalls, DeviceRead, DeviceTarget, EndFailure, EndHow, EndOutcome,
-    EndRequest, Launched, Launcher, end_volume_device, note::Note, prepare_end, program::settle,
+    BeforeStop, DeviceCall, DeviceCalls, DeviceRead, DeviceState, DeviceTarget, DiskSize,
+    EndFailure, EndHow, EndOutcome, EndRequest, IoStep, Launched, Launcher, NoteFault, NoteState,
+    end_volume_device,
+    note::Note,
+    prepare_end,
+    program::{end, settle},
 };
 
 /// A folder of one test, removed when it is dropped.
@@ -163,4 +167,166 @@ fn a_note_and_its_clearing_keep_the_space_of_both_files() {
     assert_eq!(files(), prepared);
     let left = fs::read(folder.0.join("stop-sent")).unwrap();
     assert!(left.iter().all(|byte| *byte == 0));
+}
+
+/// A note that names no device reads as damaged, not as that of another
+/// device, which would let a stop go out.
+#[test]
+fn a_note_with_a_bad_field_counts_for_this_device() {
+    let folder = Folder::new("fields");
+    let request = request(&folder.0);
+    let boot_id = folder.0.join("boot-id");
+    fs::write(&boot_id, "boot").unwrap();
+    let open = |fields: &str| {
+        let note = format!("ublk-stop-sent-1 {fields} end\n");
+        fs::write(folder.0.join("stop-sent"), note).unwrap();
+        Note::open(&request, &boot_id, None)
+    };
+    for fields in [
+        "boot invalid",
+        "boot 2",
+        "boot 2 x",
+        "boot 0 7",
+        "boot +2 7",
+        "boot 2 4294967296",
+        "boot 2 7 8",
+        " 2 7",
+    ] {
+        let mut note = open(fields);
+        assert!(note.is_from_before(), "{fields:?}");
+        assert_eq!(
+            note.settle(EndOutcome::NotKnown),
+            NoteState::NotWritten(NoteFault::Damaged),
+            "{fields:?}"
+        );
+    }
+    assert!(!open("boot 2 7").is_from_before(), "a note of another tag");
+}
+
+/// The open of the lock and the read of the boot id can hang. The call must
+/// still answer by its limit, and a lock that it has stays taken.
+#[test]
+fn a_set_up_that_hangs_is_answered_by_the_limit() {
+    for hangs in ["boot-id", "stop-lock"] {
+        let folder = Folder::new(&format!("hangs-{hangs}"));
+        let fifo = folder.0.join(hangs);
+        let mode = rustix::fs::Mode::from_raw_mode(0o600);
+        rustix::fs::mknodat(rustix::fs::CWD, &fifo, rustix::fs::FileType::Fifo, mode, 0).unwrap();
+        let mut request = request(&folder.0);
+        request.limit = Duration::from_millis(200);
+        let boot_id = folder.0.join("boot-id");
+        if hangs != "boot-id" {
+            fs::write(&boot_id, "boot").unwrap();
+        }
+        let (done, answer) = std::sync::mpsc::channel();
+        std::thread::spawn(move || done.send(settle(&request, &NoDevice, &boot_id)));
+        let answer = answer.recv_timeout(Duration::from_secs(10));
+        if hangs == "boot-id" {
+            let lock = fs::File::open(folder.0.join("stop-lock")).unwrap();
+            let operation = rustix::fs::FlockOperation::NonBlockingLockExclusive;
+            assert_eq!(
+                rustix::fs::flock(&lock, operation),
+                Err(rustix::io::Errno::WOULDBLOCK)
+            );
+        }
+        // Lets the thread that hangs go on.
+        drop(fs::OpenOptions::new().read(true).write(true).open(&fifo));
+        let answer = answer.expect("an answer by the limit");
+        let failed = EndFailure::Io {
+            step: IoStep::Start,
+            errno: None,
+        };
+        assert_eq!(answer.outcome, EndOutcome::Failed(failed), "{hangs}");
+    }
+}
+
+/// The read ends late, and then the call that ends the device never does.
+struct Late;
+
+impl DeviceCalls for Late {
+    fn read_device(
+        &self,
+        _: u32,
+        limit: Duration,
+    ) -> DeviceCall<'_, Result<DeviceRead, EndFailure>> {
+        Box::pin(async move {
+            tokio::time::sleep(limit + Duration::from_millis(90)).await;
+            Ok(DeviceRead::Device {
+                owner_tag: 1,
+                state: DeviceState::Dead,
+                disk: DiskSize::Sectors(0),
+            })
+        })
+    }
+
+    fn end_device<'a>(
+        &'a self,
+        _: &'a DeviceTarget,
+        _: BeforeStop<'a>,
+        _: Duration,
+    ) -> DeviceCall<'a, EndOutcome> {
+        Box::pin(std::future::pending())
+    }
+
+    fn end_device_after_stop<'a>(
+        &'a self,
+        device: &'a DeviceTarget,
+        before_stop: BeforeStop<'a>,
+        limit: Duration,
+    ) -> DeviceCall<'a, EndOutcome> {
+        self.end_device(device, before_stop, limit)
+    }
+
+    fn give_up_device<'a>(
+        &'a self,
+        device: &'a DeviceTarget,
+        before_stop: BeforeStop<'a>,
+        limit: Duration,
+    ) -> DeviceCall<'a, EndOutcome> {
+        self.end_device(device, before_stop, limit)
+    }
+}
+
+/// The caller waits 200 ms past the limit. Calls that overrun one after the
+/// other must not push the answer past that.
+#[test]
+fn calls_that_overrun_do_not_add_up_past_the_callers_wait() {
+    let folder = Folder::new("overrun");
+    let mut request = request(&folder.0);
+    // Long enough that each call's own allowance is at its cap.
+    request.limit = Duration::from_millis(2400);
+    let boot_id = folder.0.join("boot-id");
+    fs::write(&boot_id, "boot").unwrap();
+    let mut note = Note::open(&request, &boot_id, None);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let start = Instant::now();
+    let outcome = runtime.block_on(end(&request, &Late, &mut note, start + request.limit));
+    let over = start.elapsed().saturating_sub(request.limit);
+    assert_eq!(outcome, EndOutcome::NotKnown);
+    assert!(over < Duration::from_millis(170), "{over:?}");
+}
+
+/// What the calls used of the allowance is not spent a second time on the
+/// clearing of the note.
+#[test]
+fn the_wait_for_a_note_to_clear_ends_with_the_call() {
+    let folder = Folder::new("clear");
+    let request = request(&folder.0);
+    let boot_id = folder.0.join("boot-id");
+    fs::write(&boot_id, "boot").unwrap();
+    fs::write(
+        folder.0.join("stop-sent"),
+        "ublk-stop-sent-1 boot 1 7 end\n",
+    )
+    .unwrap();
+    let mut note = Note::open(&request, &boot_id, None);
+    let _write = note.hang_a_write();
+    note.answer_by(Instant::now());
+    let start = Instant::now();
+    let _state = note.settle(EndOutcome::Gone);
+    let waited = start.elapsed();
+    assert!(waited < Duration::from_millis(200), "{waited:?}");
 }

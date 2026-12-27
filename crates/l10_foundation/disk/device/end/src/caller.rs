@@ -6,7 +6,7 @@ use crate::{
 
 /// How long a launcher may overrun the limit before the call stops waiting
 /// for it.
-const LAUNCHER_GRACE: Duration = Duration::from_millis(200);
+pub(crate) const LAUNCHER_GRACE: Duration = Duration::from_millis(200);
 
 /// Ends the device of `request` in a process of its own and says how it went.
 ///

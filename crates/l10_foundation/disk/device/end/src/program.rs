@@ -2,14 +2,15 @@
 
 use std::{
     ffi::OsString, io::Write, mem::ManuallyDrop, num::NonZeroU64, path::Path, process::ExitCode,
-    time::Duration,
+    sync::mpsc::channel, thread, time::Duration,
 };
 
-use tokio::time::{Instant, sleep, timeout};
+use tokio::time::{Instant, sleep, timeout_at};
 
 use crate::{
     DeviceCalls, DeviceRead, DeviceState, DeviceTarget, DiskSize, EndAnswer, EndFailure, EndHow,
     EndOutcome, EndRequest, IoStep, NoteFault,
+    caller::LAUNCHER_GRACE,
     note::{BOOT_ID, Note, lock_device},
     request::LONGEST_LIMIT,
 };
@@ -85,29 +86,52 @@ pub(crate) fn settle(request: &EndRequest, calls: &dyn DeviceCalls, boot_id: &Pa
         Ok(runtime) => runtime,
         Err(error) => return failed(IoStep::Start, error.raw_os_error()),
     };
-    // Never unlocked by hand: a process that cannot exit, because its stop is
-    // stuck, must keep others away from the device.
-    let (_lock, no_lock) = match lock_device(&request.note_dir) {
-        Ok(lock) => (Some(ManuallyDrop::new(lock)), None),
-        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-            return EndAnswer::without_stop(EndOutcome::InProgress);
-        }
-        // No stop goes out without the lock. The device is still looked at, as
-        // it may be gone.
-        Err(error) => (
-            None,
-            Some(NoteFault::NoLock {
-                errno: error.raw_os_error(),
-            }),
-        ),
+    let deadline = Instant::now() + request.limit.min(LONGEST_LIMIT);
+    let mut note = match set_up(request, boot_id, deadline) {
+        Ok(note) => note,
+        Err(answer) => return answer,
     };
-    let mut note = Note::open(request, boot_id, no_lock);
-    let outcome = runtime.block_on(end(request, calls, &mut note));
+    note.answer_by(deadline + LAUNCHER_GRACE * 3 / 4);
+    let outcome = runtime.block_on(end(request, calls, &mut note, deadline));
     let note = note.settle(outcome);
     EndAnswer {
         outcome: after_kill(request, outcome),
         note,
     }
+}
+
+/// Takes the device's lock and reads the note, by `deadline`. Neither an open
+/// nor a read can be given a limit, so a thread of its own does both.
+fn set_up(request: &EndRequest, boot_id: &Path, deadline: Instant) -> Result<Note, EndAnswer> {
+    let (done, ready) = channel();
+    let (request, boot_id) = (request.clone(), boot_id.to_path_buf());
+    let worker = move || {
+        // Never unlocked by hand: a process that cannot exit, because its stop
+        // is stuck, must keep others away from the device. That holds too for
+        // a lock that comes after nobody waits for it.
+        let (_lock, no_lock) = match lock_device(&request.note_dir) {
+            Ok(lock) => (Some(ManuallyDrop::new(lock)), None),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                drop(done.send(Err(EndAnswer::without_stop(EndOutcome::InProgress))));
+                return;
+            }
+            // No stop goes out without the lock. The device is still looked
+            // at, as it may be gone.
+            Err(error) => (
+                None,
+                Some(NoteFault::NoLock {
+                    errno: error.raw_os_error(),
+                }),
+            ),
+        };
+        drop(done.send(Ok(Note::open(&request, &boot_id, no_lock))));
+    };
+    if let Err(error) = thread::Builder::new().spawn(worker) {
+        return Err(failed(IoStep::Start, error.raw_os_error()));
+    }
+    ready
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .unwrap_or_else(|_| Err(failed(IoStep::Start, None)))
 }
 
 #[derive(Clone, Copy)]
@@ -117,8 +141,12 @@ enum Call {
     GiveUp,
 }
 
-async fn end(request: &EndRequest, calls: &dyn DeviceCalls, note: &mut Note) -> EndOutcome {
-    let deadline = Instant::now() + request.limit.min(LONGEST_LIMIT);
+pub(crate) async fn end(
+    request: &EndRequest,
+    calls: &dyn DeviceCalls,
+    note: &mut Note,
+    deadline: Instant,
+) -> EndOutcome {
     let device = DeviceTarget {
         write_file: request.write_file.clone(),
         claim_dir: request.claim_dir.clone(),
@@ -170,7 +198,7 @@ async fn limited(
         Call::EndAfterStop => calls.end_device_after_stop(device, &mut before_stop, left),
         Call::GiveUp => calls.give_up_device(device, &mut before_stop, left),
     };
-    match timeout(left + grace(request), call).await {
+    match timeout_at(deadline + grace(request), call).await {
         Ok(outcome) => outcome,
         Err(_) if note.stop_sent() => EndOutcome::Stuck {
             kill_server: request.server_pid.is_some(),
@@ -197,7 +225,7 @@ async fn wait_until_ready(
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
         let read = calls.read_device(request.dev_id, left);
-        let read = timeout(left + grace(request), read).await;
+        let read = timeout_at(deadline + grace(request), read).await;
         let not_yet = match read {
             Ok(Err(failure)) => return Some(EndOutcome::Failed(failure)),
             Err(_) | Ok(Ok(DeviceRead::NotKnown)) => EndOutcome::NotKnown,
@@ -228,9 +256,12 @@ async fn wait_until_ready(
     }
 }
 
-/// Leaves the caller time to hear the answer of a call that broke its limit.
+/// How far past the deadline a call that broke its limit is still heard. It
+/// is counted from the deadline, so that calls do not add up, and leaves the
+/// caller, who waits [`LAUNCHER_GRACE`] past a longer limit, time to hear the
+/// answer.
 fn grace(request: &EndRequest) -> Duration {
-    (request.limit / 6).min(Duration::from_millis(500))
+    (request.limit / 6).min(LAUNCHER_GRACE / 2)
 }
 
 /// The caller kills the server once. After that, an answer must not ask for it

@@ -4,6 +4,7 @@
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read},
+    num::NonZeroU64,
     os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::{
@@ -172,6 +173,9 @@ pub(crate) struct Note {
     fault: Option<NoteFault>,
     /// How long the answer may wait for the note to be cleared.
     patience: Duration,
+    /// No wait for the clearing goes past this, however long the calls to the
+    /// device took.
+    answer_by: Option<Instant>,
     /// A write that nobody waits for any more and that goes on.
     late: Option<Receiver<io::Result<()>>>,
 }
@@ -205,8 +209,29 @@ impl Note {
             earlier_sent: false,
             fault: None,
             patience: (request.limit / 8).min(Duration::from_millis(250)),
+            answer_by: None,
             late: None,
         }
+    }
+
+    pub(crate) fn answer_by(&mut self, at: Instant) {
+        self.answer_by = Some(at);
+    }
+
+    /// What is left for one wait of [`Note::settle`].
+    fn settle_wait(&self) -> Duration {
+        self.answer_by.map_or(self.patience, |by| {
+            self.patience
+                .min(by.saturating_duration_since(Instant::now()))
+        })
+    }
+
+    /// A write that never ends, as on a file system that hangs.
+    #[cfg(test)]
+    pub(crate) fn hang_a_write(&mut self) -> std::sync::mpsc::Sender<io::Result<()>> {
+        let (done, late) = channel();
+        self.late = Some(late);
+        done
     }
 
     pub(crate) fn is_from_before(&self) -> bool {
@@ -280,11 +305,11 @@ impl Note {
         };
         if clear && self.has_lock {
             if let Some(late) = self.late.take()
-                && let Err(RecvTimeoutError::Timeout) = late.recv_timeout(self.patience)
+                && let Err(RecvTimeoutError::Timeout) = late.recv_timeout(self.settle_wait())
             {
                 self.late = Some(late);
             }
-            match self.in_time(self.patience, clear_note) {
+            match self.in_time(self.settle_wait(), clear_note) {
                 Err(error) if !self.is_empty() => {
                     self.fault = Some(NoteFault::NotCleared {
                         errno: error.raw_os_error(),
@@ -442,13 +467,28 @@ fn read_content(page: &[u8], boot: Option<&str>, device: &str) -> Content {
         .and_then(|page| page.trim_end_matches('\0').strip_suffix(" end\n"))
         .and_then(|text| text.strip_prefix(FORMAT)?.strip_prefix(' '))
         .and_then(|text| text.split_once(' '));
+    // Every field is checked before a note can count for another device:
+    // that answer lets a stop go out.
     match words {
-        None => Content::Damaged,
-        Some((noted_boot, noted_device))
-            if noted_device == device && boot.is_none_or(|boot| boot == noted_boot) =>
-        {
-            Content::ThisDevice
+        Some((noted_boot, noted_device)) if !noted_boot.is_empty() && is_device(noted_device) => {
+            if noted_device == device && boot.is_none_or(|boot| boot == noted_boot) {
+                Content::ThisDevice
+            } else {
+                Content::Other
+            }
         }
-        Some(_) => Content::Other,
+        _ => Content::Damaged,
     }
+}
+
+/// Whether `words` are an owner tag and a device number, as a note writes them.
+fn is_device(words: &str) -> bool {
+    words.split_once(' ').is_some_and(|(owner_tag, dev_id)| {
+        owner_tag
+            .parse::<NonZeroU64>()
+            .is_ok_and(|tag| tag.to_string() == owner_tag)
+            && dev_id
+                .parse::<u32>()
+                .is_ok_and(|id| id.to_string() == dev_id)
+    })
 }
