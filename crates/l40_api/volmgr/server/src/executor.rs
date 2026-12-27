@@ -499,6 +499,20 @@ pub fn dedup_key(
     }
 }
 
+/// Repeat a downloaded file's page-cache advice once its writeback finishes.
+///
+/// The advice issued right after a download is written drops only its clean
+/// pages. The still-dirty rest stays cached after writeback, charged to this
+/// container, and a later read marks it active, so it counts toward the
+/// working set until the kernel reclaims it at the memory limit. The wait runs
+/// on a blocking thread so the transfer is not held up by the disk.
+fn advise_dontneed_after_writeback(path: &Path, operation: &'static str) {
+    let path = path.to_path_buf();
+    drop(tokio::task::spawn_blocking(move || {
+        page_cache::advise_path_dontneed_after_writeback(&path, operation);
+    }));
+}
+
 /// Sibling `.partial` path used for atomic-rename downloads.
 ///
 /// The download streams into `<local_path>.partial`; on success the file is
@@ -683,6 +697,10 @@ async fn decompress_in_place(
             std::fs::rename(&tmp, &dst)
                 .map_err(|e| JobError::Permanent(format!("rename decompressed file: {e}")))?;
             page_cache::advise_path_dontneed(&dst, "decompressed volume download output");
+            advise_dontneed_after_writeback(
+                &dst,
+                "decompressed volume download output after writeback",
+            );
             Ok(CappedDecode::Complete(DecompressionReport {
                 mode,
                 candidate_hole_bytes,

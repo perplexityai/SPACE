@@ -24,3 +24,22 @@ fn range_writeback_and_advice_accept_regular_file() {
     super::wait_writeback_range(&file, 0, 64 * 1024).unwrap();
     super::advise_range_dontneed(&file, 0, 64 * 1024).unwrap();
 }
+
+#[test]
+fn advice_after_writeback_accepts_freshly_written_file() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("rootfs.ext4");
+    std::fs::write(&path, vec![0x5a; 64 * 1024]).unwrap();
+
+    super::advise_path_dontneed_after_writeback(&path, "test page cache after writeback");
+}
+
+#[test]
+fn advice_after_writeback_ignores_missing_file() {
+    let temp = tempfile::tempdir().unwrap();
+
+    super::advise_path_dontneed_after_writeback(
+        &temp.path().join("missing"),
+        "test page cache after writeback",
+    );
+}

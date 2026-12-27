@@ -626,6 +626,7 @@ impl TransferExecutor {
         }
         apply_file_mode(local_path, p.file_mode, FileModeApplyPolicy::Required).await?;
         page_cache::advise_path_dontneed(local_path, "download volume output");
+        advise_dontneed_after_writeback(local_path, "download volume output after writeback");
         // For any encrypted pull — chained decrypt+decompress *or*
         // straight decrypt — the on-disk file is the decrypted plaintext
         // payload, not the downloaded ciphertext: AEAD stripped the
