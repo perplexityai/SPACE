@@ -281,6 +281,7 @@ impl Supervisor {
             Err(ControlError::TimedOut) => return Ok(Rested::NotInTime),
             Err(source) => return Err(Error::Control { volume, source }),
         }
+        let taken = record.clone();
         // The record refuses a write file that is not its own. A seal can
         // also have changed both the record and the program since the intent,
         // and the answer is then of another file than the one asked for.
@@ -292,6 +293,20 @@ impl Supervisor {
         };
         inner.change(&writing, volume, false, mark).await?;
         inner.at(Step::RestRecorded).await;
+        // A failure can come between the last look and the mark. Before
+        // anyone is told, it is looked for again, and the mark is taken back.
+        if inner.marked(volume).await? {
+            inner.note_flush_failed(volume, serve);
+        }
+        if inner.flush_failed(volume, serve) {
+            let reason = FailReason::FlushFailed;
+            let failed =
+                move |dir: &RecordDir| dir.set_phase(&taken.identity(), Phase::Failed(reason));
+            inner.change(&writing, volume, false, failed).await?;
+            inner.note(volume, serve, VolumeState::Failed(reason));
+            inner.note_recorded(volume, serve);
+            return Ok(Rested::Failed(reason));
+        }
         Ok(Rested::AtRest)
     }
 }

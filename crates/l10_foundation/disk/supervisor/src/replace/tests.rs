@@ -2783,3 +2783,30 @@ async fn a_rest_waits_for_a_sync_of_an_earlier_serve_of_its_write_file() {
     assert_eq!(rested, Rested::Failed(FailReason::FlushFailed));
     assert!(!rig.record(volume).unwrap().at_rest);
 }
+
+#[tokio::test]
+async fn a_flush_that_fails_between_the_last_look_and_the_mark_takes_the_mark_back() {
+    let rig = Rig::new();
+    let (supervisor, _) = rig.start().await;
+    let spec = rig.spec(1);
+    supervisor.serve(spec.clone()).await.unwrap();
+    let volume = spec.id;
+    let record = rig.record(volume).unwrap();
+    let serve = (record.device_id, record.owner_tag);
+    let reached = stop_at(&supervisor, Cut::RestAsked);
+    let one = supervisor.clone();
+    let rest = tokio::spawn(async move { one.rest(volume, SECOND).await });
+    reached.notified().await;
+    // The next change of the record is the mark.
+    let inner = Arc::downgrade(&supervisor.inner);
+    before_the_next_change(&supervisor, move || {
+        inner.upgrade().unwrap().note_flush_failed(volume, serve);
+    });
+    *lock(&supervisor.inner.stop_at) = None;
+    supervisor.inner.go.notify_one();
+    let rested = rest.await.unwrap().unwrap();
+    assert_eq!(rested, Rested::Failed(FailReason::FlushFailed));
+    let record = rig.record(volume).unwrap();
+    assert!(!record.at_rest, "{record:?}");
+    assert_eq!(record.phase, Phase::Failed(FailReason::FlushFailed));
+}

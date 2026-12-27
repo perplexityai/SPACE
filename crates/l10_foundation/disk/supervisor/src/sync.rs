@@ -802,7 +802,7 @@ impl Inner {
     }
 
     /// Notes that the record of this serve says that it failed.
-    fn note_recorded(&self, volume: Uuid, serve: ServeId) {
+    pub(crate) fn note_recorded(&self, volume: Uuid, serve: ServeId) {
         if let Some(entry) = self.entries().get_mut(&volume) {
             entry.failure_recorded |= (entry.device_id, entry.owner_tag) == serve;
         }
