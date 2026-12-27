@@ -1143,7 +1143,8 @@ async fn claim_created_operation_tx(
     let claim_sent = tokio::time::Instant::now();
     let row =
         operation_store::operations::claim_created(&mut *tx, operation_id, &claim_token).await?;
-    let operation = ClaimedPublicOperation::try_from((row, claim_sent))?;
+    let claim_answered = tokio::time::Instant::now();
+    let operation = ClaimedPublicOperation::try_from((row, claim_sent, claim_answered))?;
     operation_store::events::append(
         &mut *tx,
         operation.id,
@@ -2631,12 +2632,16 @@ async fn claim_operations(
     )
     .await?;
 
+    // One answer for the whole batch: the awaits below, row by row, are not
+    // part of the claim's round trip.
+    let claim_answered = tokio::time::Instant::now();
     let org_limit_held_back = claimed.org_limit_held_back;
     let mut operations = Vec::with_capacity(claimed.operations.len());
     let mut queue_waits = Vec::with_capacity(claimed.operations.len());
     for row in claimed.operations {
         let row = row?;
-        let operation = ClaimedPublicOperation::try_from((row.operation, claim_sent))?;
+        let operation =
+            ClaimedPublicOperation::try_from((row.operation, claim_sent, claim_answered))?;
         // A stale reclaim was already running, so its wait is not queue time.
         queue_waits.push((!row.reclaimed).then_some(row.queue_wait_ms));
         operation_store::events::append(
@@ -3329,11 +3334,22 @@ impl TryFrom<operation_store::idempotency::OperationKeyRow> for PublicIdempotenc
     }
 }
 
-impl TryFrom<(ClaimedPublicOperationRow, tokio::time::Instant)> for ClaimedPublicOperation {
+/// The row, then when its claim was sent and when the claim was answered.
+impl
+    TryFrom<(
+        ClaimedPublicOperationRow,
+        tokio::time::Instant,
+        tokio::time::Instant,
+    )> for ClaimedPublicOperation
+{
     type Error = PublicOperationStoreError;
 
     fn try_from(
-        (row, claim_sent): (ClaimedPublicOperationRow, tokio::time::Instant),
+        (row, claim_sent, claim_answered): (
+            ClaimedPublicOperationRow,
+            tokio::time::Instant,
+            tokio::time::Instant,
+        ),
     ) -> Result<Self, Self::Error> {
         Ok(Self {
             id: OperationId::from_uuid(row.operation_id),
@@ -3357,7 +3373,7 @@ impl TryFrom<(ClaimedPublicOperationRow, tokio::time::Instant)> for ClaimedPubli
                 .age_at_first_claim_secs
                 .map(|secs| u32::try_from(secs.max(0)).unwrap_or(u32::MAX)),
             claim_sent,
-            claim_answered: tokio::time::Instant::now(),
+            claim_answered,
         })
     }
 }

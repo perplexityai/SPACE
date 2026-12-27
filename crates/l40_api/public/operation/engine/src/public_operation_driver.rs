@@ -478,7 +478,7 @@ fn while_claimed<F: Future>(
 /// time of the claim is gone, and then ends the attempt with its error. `None` means that there is no
 /// result to record: the store refused a renewal, so another claimant owns the operation, or no renewal
 /// proved the claim of work that was too late to start on the claim alone, or
-/// one did only at or after `start_by`.
+/// `start_by` passed while that work waited for one.
 async fn run_under_renewed_claim<F>(
     store: &PublicOperationStore,
     claim_token: &str,
@@ -515,11 +515,12 @@ where
     loop {
         // A process that stood still past the end of its claim stops at once.
         stopped |= tokio::time::Instant::now() >= good_send + claim_stale_after;
+        // The claim found it in time; the wait may have outlasted that. Late
+        // answers keep the work stopped, and must not keep it from expiring.
+        if never_polled && start_by.is_some_and(|by| tokio::time::Instant::now() >= by) {
+            return Ok(None);
+        }
         if !stopped {
-            // The claim found it in time; the wait may have outlasted that.
-            if never_polled && start_by.is_some_and(|by| tokio::time::Instant::now() >= by) {
-                return Ok(None);
-            }
             never_polled = false;
             // The work is asked first, here and below: what has just finished
             // is recorded, though its time ran out in the same moment, as
