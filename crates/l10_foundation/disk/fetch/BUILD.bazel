@@ -38,9 +38,9 @@ space_rust_library(
 space_rust_test(
     name = "unit_test",
     srcs = [
-        "src/added_tests.rs",
         "src/lib.rs",
         "src/mark.rs",
+        "src/tests.rs",
         "src/work.rs",
     ],
     aliases = {

@@ -20,9 +20,9 @@ use pplx_space_disk_record::{Layer, WriteFile};
 use tokio::sync::{Notify, watch};
 use uuid::Uuid;
 
-#[cfg(test)]
-mod added_tests;
 mod mark;
+#[cfg(test)]
+mod tests;
 mod work;
 
 /// Where the bytes of a layer come from.
