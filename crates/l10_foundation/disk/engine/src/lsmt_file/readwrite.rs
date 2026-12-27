@@ -2715,8 +2715,7 @@ impl LSMTFile {
         if self.sync_failed.load(Ordering::Acquire) {
             // The header can name the new parent already: no undo, as after a failed
             // sync of the seal itself.
-            const WHAT: &str =
-                "A sync of this file failed while it was sealed; the sealed file is no layer to use.";
+            const WHAT: &str = "A sync of this file failed while it was sealed; the sealed file is no layer to use.";
             let source = FileError::msg("An earlier sync of this file failed.").into_cause();
             return Err(SealSyncError { what: WHAT, source }).context(WHAT);
         }

@@ -2,17 +2,17 @@
 
 use super::port_readwrite_open::{MIB, Upper, refused};
 use super::port_readwrite_write::pattern;
+use super::port_seal_guards::poll_once;
 use super::port_undo::{Call, Gate};
 use super::port_undo_power::{
-    EXACT_TAIL, Keep, LONG_TAIL, NEW, OLD, SHAPES, Shape, check_power_cuts, check_state,
-    lower, opens_sealed_over, parent_of, seal_onto, torn_headers, undo, written,
+    EXACT_TAIL, Keep, LONG_TAIL, NEW, OLD, SHAPES, Shape, check_power_cuts, check_state, lower,
+    opens_sealed_over, parent_of, seal_onto, torn_headers, undo, written,
 };
-use super::port_seal_guards::poll_once;
 use super::sealed::layers_of;
 use crate::lsmt_file::SealSyncError;
-use crate::lsmt_file::{LSMTFile, RwLayout, create_file_rw, open_files_ro};
 use crate::lsmt_file::error::FileError;
 use crate::lsmt_file::io::virtual_file::VirtualFile;
+use crate::lsmt_file::{LSMTFile, RwLayout, create_file_rw, open_files_ro};
 use std::error::Error;
 use std::fs;
 use std::pin::pin;
