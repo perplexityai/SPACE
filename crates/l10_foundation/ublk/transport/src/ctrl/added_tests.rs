@@ -2,12 +2,17 @@
 //! go to a scripted port, and each expected value is written here and not
 //! taken from the crate.
 
+use std::fs::{self, Permissions};
 use std::future::Future;
-use std::io;
+use std::io::{self, Read, Seek, Write};
+use std::num::NonZeroU64;
+use std::os::unix::fs::PermissionsExt;
 use std::pin::{Pin, pin};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::task::{Context, Poll, Waker};
 use std::thread;
+use std::time::Duration;
 
 use super::scripted_port::{Header, Reply, ScriptedCtrlPort, Sent};
 use super::*;
@@ -18,8 +23,8 @@ const GET_FEATURES: u32 = 0x8020_7513;
 const GET_DEV_INFO: u32 = 0x8020_7502;
 /// `UBLK_U_CMD_ADD_DEV`, `_IOWR('u', 0x04, struct ublksrv_ctrl_cmd)`.
 const ADD_DEV: u32 = 0xc020_7504;
-/// `UBLK_U_CMD_DEL_DEV`, `_IOWR('u', 0x05, struct ublksrv_ctrl_cmd)`.
-const DEL_DEV: u32 = 0xc020_7505;
+/// `UBLK_U_CMD_DEL_DEV_ASYNC`, `_IOR('u', 0x14, struct ublksrv_ctrl_cmd)`.
+const DEL_DEV_ASYNC: u32 = 0x8020_7514;
 /// `UBLK_U_CMD_START_DEV`, `_IOWR('u', 0x06, struct ublksrv_ctrl_cmd)`.
 const START_DEV: u32 = 0xc020_7506;
 /// `UBLK_U_CMD_STOP_DEV`, `_IOWR('u', 0x07, struct ublksrv_ctrl_cmd)`.
@@ -35,8 +40,13 @@ const END_USER_RECOVERY: u32 = 0xc020_7511;
 /// `UBLK_U_CMD_UPDATE_SIZE`, `_IOWR('u', 0x15, struct ublksrv_ctrl_cmd)`.
 const UPDATE_SIZE: u32 = 0xc020_7515;
 
+const COMMAND_END_LIMIT: Duration = Duration::from_secs(10);
+pub(super) const LIMITS: CtrlLimits = CtrlLimits::new(COMMAND_END_LIMIT);
+
 fn ctrl(script: impl IntoIterator<Item = Reply>) -> UVMUblkCtrl<ScriptedCtrlPort> {
-    UVMUblkCtrlBuilder::new().with_port(ScriptedCtrlPort::new(script))
+    UVMUblkCtrlBuilder::new()
+        .with_port(ScriptedCtrlPort::new(script), LIMITS)
+        .of_its_own_process()
 }
 
 #[test]
@@ -94,11 +104,12 @@ fn the_handle_holds_the_builders_values_or_defaults_the_pid_and_the_cdev_path() 
         .name("disk")
         .nr_queues(3)
         .depth(64)
-        .max_io_buf_bytes(4096)
+        .max_io_buf_bytes(IoBufBytes::new(4096).unwrap())
         .user_recovery(true)
-        .owner_tag(0xfeed)
+        .owner_tag(NonZeroU64::new(0xfeed).unwrap())
         .dev_id(7)
-        .with_port(ScriptedCtrlPort::new([]));
+        .with_port(ScriptedCtrlPort::new([]), LIMITS)
+        .of_its_own_process();
     assert_eq!(set.name, "disk");
     let info = set.dev_info;
     assert_eq!(
@@ -121,7 +132,11 @@ fn the_handle_holds_the_builders_values_or_defaults_the_pid_and_the_cdev_path() 
 #[test]
 fn every_switch_on_gives_the_user_recovery_flags_and_no_zero_copy_flag() {
     let flags = |builder: UVMUblkCtrlBuilder<'_>| {
-        builder.with_port(ScriptedCtrlPort::new([])).dev_info.flags
+        builder
+            .with_port(ScriptedCtrlPort::new([]), LIMITS)
+            .of_its_own_process()
+            .dev_info
+            .flags
     };
     assert_eq!(flags(UVMUblkCtrlBuilder::new()), 0);
 
@@ -288,9 +303,10 @@ fn pid() -> u64 {
 fn ctrl_of(dev_id: u32, script: impl IntoIterator<Item = Reply>) -> UVMUblkCtrl<ScriptedCtrlPort> {
     UVMUblkCtrlBuilder::new()
         .user_recovery(true)
-        .owner_tag(0xfeed)
+        .owner_tag(NonZeroU64::new(0xfeed).unwrap())
         .dev_id(dev_id)
-        .with_port(ScriptedCtrlPort::new(script))
+        .with_port(ScriptedCtrlPort::new(script), LIMITS)
+        .of_its_own_process()
 }
 
 /// The device info of `ctrl_of(dev_id, ..)` before any command.
@@ -393,6 +409,51 @@ fn bare(op: u32, dev_id: u32, data: u64) -> Sent {
     }
 }
 
+/// The number that `add_dev` picked for this command: below the driver's 2^20.
+fn picked(sent: &Sent) -> u32 {
+    let dev_id = sent.header.dev_id;
+    assert!(dev_id < 1 << 20, "{dev_id}");
+    dev_id
+}
+
+/// A caller that names no number gets a random one, not the lowest free one:
+/// a taken one is followed by another, up to a bound.
+#[tokio::test]
+async fn a_picked_number_that_is_taken_is_followed_by_another() {
+    let exists = || Reply::completes(-libc::EEXIST);
+    let good = Reply::writes(&dev_info_bytes(KERNEL_WROTE));
+    let mut ctrl = ctrl_of(u32::MAX, [exists(), good]);
+    ctrl.add_dev().await.unwrap();
+    let sent = ctrl.port.sent();
+    assert_ne!(picked(&sent[0]), picked(&sent[1]));
+    assert_eq!(sent[1].payload, dev_info_bytes(built(picked(&sent[1]))));
+    assert_eq!(dev_info_fields(&ctrl.dev_info), KERNEL_WROTE);
+
+    let taken = std::iter::repeat_with(exists).take(16);
+    let mut ctrl = ctrl_of(u32::MAX, taken);
+    let error = ctrl.add_dev().await.unwrap_err();
+    assert!(
+        matches!(error, CtrlError::NoFreeDeviceNumber { tries: 16 }),
+        "{error:?}"
+    );
+    assert_eq!(dev_info_fields(&ctrl.dev_info), built(u32::MAX));
+    let numbers: std::collections::HashSet<u32> = ctrl.port.sent().iter().map(picked).collect();
+    // Sixteen draws from 2^20: all equal by chance is not to be expected.
+    assert!(numbers.len() > 1, "{numbers:?}");
+
+    // Any other refusal ends the call at once.
+    let mut ctrl = ctrl_of(u32::MAX, [Reply::completes(-libc::EPERM)]);
+    let error = ctrl.add_dev().await.unwrap_err();
+    assert_refused(&error, CtrlOp::AddDev, libc::EPERM, "add_dev ctrl request");
+    assert_eq!(ctrl.port.sent().len(), 1);
+
+    // A number of the caller is asked for once, and not changed.
+    let mut ctrl = ctrl_of(7, [exists()]);
+    let error = ctrl.add_dev().await.unwrap_err();
+    assert_refused(&error, CtrlOp::AddDev, libc::EEXIST, "add_dev ctrl request");
+    assert_eq!(ctrl.port.sent()[0].header.dev_id, 7);
+}
+
 #[tokio::test]
 async fn add_dev_gives_the_kernel_the_device_info_and_stores_what_the_kernel_wrote() {
     let mut ctrl = ctrl_of(u32::MAX, [Reply::writes(&dev_info_bytes(KERNEL_WROTE))]);
@@ -410,15 +471,15 @@ async fn add_dev_gives_the_kernel_the_device_info_and_stores_what_the_kernel_wro
             ..sent[0].header
         },
         Header {
-            dev_id: u32::MAX,
+            dev_id: picked(&sent[0]),
             queue_id: u16::MAX,
             len: 64,
             ..Header::default()
         }
     );
     assert_eq!(sent[0].tail, [0; 48]);
-    // The kernel read the device info of the builder.
-    assert_eq!(sent[0].payload, dev_info_bytes(built(u32::MAX)));
+    // The kernel read the device info of the builder, with the picked number.
+    assert_eq!(sent[0].payload, dev_info_bytes(built(picked(&sent[0]))));
 
     assert_eq!(dev_info_fields(&ctrl.dev_info), KERNEL_WROTE);
     assert_eq!(ctrl.get_cdev_path(), PathBuf::from("/dev/ublkc5"));
@@ -436,7 +497,7 @@ async fn add_dev_that_the_kernel_refuses_leaves_the_handle_without_a_device_id()
         assert_refused(&error, CtrlOp::AddDev, errno, "add_dev ctrl request");
         assert_eq!(dev_info_fields(&ctrl.dev_info), built(u32::MAX));
 
-        let error = ctrl.del_dev().await.unwrap_err();
+        let error = ctrl.del_dev_async().await.unwrap_err();
         assert_no_device(&error, CtrlOp::DelDev, "del_dev needs a device id");
         let error = ctrl.start_dev().await.unwrap_err();
         assert_no_device(&error, CtrlOp::StartDev, "start_dev needs a device id");
@@ -447,7 +508,7 @@ async fn add_dev_that_the_kernel_refuses_leaves_the_handle_without_a_device_id()
 }
 
 #[tokio::test]
-async fn an_add_dev_after_a_refused_one_asks_the_kernel_to_choose_the_id() {
+async fn an_add_dev_after_a_refused_one_picks_a_number() {
     let mut ctrl = ctrl_of(
         7,
         [
@@ -458,18 +519,15 @@ async fn an_add_dev_after_a_refused_one_asks_the_kernel_to_choose_the_id() {
     ctrl.add_dev().await.unwrap_err();
     ctrl.add_dev().await.unwrap();
     let sent = ctrl.port.sent();
-    assert_eq!(
-        (sent[0].header.dev_id, sent[1].header.dev_id),
-        (7, u32::MAX)
-    );
-    assert_eq!(sent[1].payload, dev_info_bytes(built(u32::MAX)));
+    assert_eq!(sent[0].header.dev_id, 7);
+    assert_eq!(sent[1].payload, dev_info_bytes(built(picked(&sent[1]))));
 }
 
 #[tokio::test]
 async fn a_handle_without_a_device_id_sends_no_device_command() {
     let mut handle = ctrl([]);
     let errors = [
-        (CtrlOp::DelDev, handle.del_dev().await.unwrap_err()),
+        (CtrlOp::DelDev, handle.del_dev_async().await.unwrap_err()),
         (CtrlOp::StartDev, handle.start_dev().await.unwrap_err()),
         (CtrlOp::StopDev, handle.stop_dev().await.unwrap_err()),
         (
@@ -600,62 +658,45 @@ fn a_dropped_get_dev_info_leaves_the_device_info_of_the_handle() {
     assert_eq!(dev_info_fields(&ctrl.dev_info), built(7));
 }
 
+/// A refused delete deleted nothing. One whose answer is lost may still come,
+/// also to a new device with the number.
 #[tokio::test]
-async fn del_dev_sends_the_command_again_while_the_kernel_answers_eintr() {
-    let mut ctrl = ctrl_of(
-        7,
-        [
-            Reply::completes(-libc::EINTR),
-            Reply::completes(-libc::EINTR),
-            Reply::completes(0),
-        ],
+async fn a_delete_is_sent_again_after_a_refusal_and_not_after_a_lost_answer() {
+    let refused = Reply::completes(-libc::EBUSY);
+    let mut ctrl = ctrl_of(7, [refused, Reply::completes(0)]);
+    ctrl.del_dev_async().await.unwrap_err();
+    ctrl.del_dev_async().await.unwrap();
+    assert_eq!(without_reads(ctrl.port.sent()).len(), 2);
+
+    let lost = Reply::completes(0).and_is_lost();
+    let mut ctrl = ctrl_of(7, [lost, Reply::completes(0)]);
+    ctrl.del_dev_async().await.unwrap_err();
+    ctrl.add_dev().await.unwrap();
+    let again = ctrl.del_dev_async().await;
+    assert!(
+        matches!(again, Err(CtrlError::EndNotKnown { .. })),
+        "{again:?}"
     );
-    ctrl.del_dev().await.unwrap();
-    assert_eq!(ctrl.port.sent(), vec![bare(DEL_DEV, 7, 0); 3]);
-    assert_eq!((ctrl.port.in_flight(), ctrl.port.freed()), (0, 0));
-}
-
-#[tokio::test]
-async fn del_dev_fails_with_the_errno_of_any_other_result() {
-    // 4 is EINTR and not its negation: no retry.
-    for (res, errno) in [
-        (-libc::EBUSY, libc::EBUSY),
-        (-libc::EINVAL, libc::EINVAL),
-        (-libc::ENODEV, libc::ENODEV),
-        (libc::EINTR, -libc::EINTR),
-    ] {
-        let mut ctrl = ctrl_of(7, [Reply::completes(res)]);
-        let error = ctrl.del_dev().await.unwrap_err();
-        assert_refused(&error, CtrlOp::DelDev, errno, "del_dev ctrl request");
-        assert_eq!(ctrl.port.sent().len(), 1);
-    }
-
-    // A command that is not sent is not sent again.
-    let mut ctrl = ctrl_of(7, [ebadf()]);
-    let error = ctrl.del_dev().await.unwrap_err();
-    assert_not_sent(&error, CtrlOp::DelDev, "send del_dev ctrl cmd to ring");
-    assert_eq!(ctrl.port.sent().len(), 1);
-}
-
-#[tokio::test]
-async fn del_dev_after_eintr_fails_with_any_errno_but_enodev() {
-    for errno in [libc::EBUSY, libc::EINVAL] {
-        let mut ctrl = ctrl_of(
-            7,
-            [Reply::completes(-libc::EINTR), Reply::completes(-errno)],
-        );
-        let error = ctrl.del_dev().await.unwrap_err();
-        assert_refused(&error, CtrlOp::DelDev, errno, "del_dev ctrl request");
-        assert_eq!(ctrl.port.sent().len(), 2);
-    }
+    assert_eq!(without_reads(ctrl.port.sent()).len(), 2);
 }
 
 #[tokio::test]
 async fn start_dev_sends_the_process_id_and_retries_on_eintr() {
-    let mut ctrl = ctrl_of(7, [Reply::completes(-libc::EINTR), Reply::completes(0)]);
+    let mut ctrl = ctrl_of(
+        7,
+        [
+            Reply::completes(-libc::EINTR),
+            Reply::completes(0),
+            Reply::completes(0),
+        ],
+    );
     ctrl.start_dev().await.unwrap();
     // `data[0]` is the id of the process that serves the device.
-    assert_eq!(ctrl.port.sent(), vec![bare(START_DEV, 7, pid()); 2]);
+    assert_eq!(
+        without_reads(ctrl.port.sent()),
+        vec![bare(START_DEV, 7, pid()); 2]
+    );
+    assert_eq!(reads(&ctrl.port.sent()), 1);
 }
 
 #[tokio::test]
@@ -975,12 +1016,18 @@ async fn start_user_recovery_retries_eintr_with_no_pause_before_the_deadline() {
             7,
             [
                 Reply::completes(-libc::EINTR),
+                Reply::completes(0),
                 Reply::completes(-libc::EINTR),
+                Reply::completes(0),
                 Reply::completes(0),
             ],
         );
         ctrl.start_user_recovery(timeout).await.unwrap();
-        assert_eq!(ctrl.port.sent(), vec![bare(START_USER_RECOVERY, 7, 0); 3]);
+        assert_eq!(
+            without_reads(ctrl.port.sent()),
+            vec![bare(START_USER_RECOVERY, 7, 0); 3]
+        );
+        assert_eq!(reads(&ctrl.port.sent()), 2);
     }
     assert_eq!(start.elapsed(), Duration::ZERO);
 }
@@ -1049,10 +1096,21 @@ async fn start_user_recovery_fails_at_once_with_the_errno_of_any_other_result() 
 
 #[tokio::test]
 async fn end_user_recovery_sends_the_process_id_and_retries_on_eintr() {
-    let mut ctrl = ctrl_of(7, [Reply::completes(-libc::EINTR), Reply::completes(0)]);
+    let mut ctrl = ctrl_of(
+        7,
+        [
+            Reply::completes(-libc::EINTR),
+            Reply::completes(0),
+            Reply::completes(0),
+        ],
+    );
     ctrl.end_user_recovery().await.unwrap();
     // `data[0]` is the id of the process that serves the device from now.
-    assert_eq!(ctrl.port.sent(), vec![bare(END_USER_RECOVERY, 7, pid()); 2]);
+    assert_eq!(
+        without_reads(ctrl.port.sent()),
+        vec![bare(END_USER_RECOVERY, 7, pid()); 2]
+    );
+    assert_eq!(reads(&ctrl.port.sent()), 1);
 }
 
 #[tokio::test]
@@ -1195,9 +1253,8 @@ async fn update_size_after_stop_dev_or_del_dev_sends_nothing() {
     assert_eq!(stopped.port.sent().len(), 2);
 
     let mut deleted = started([Reply::completes(0)]);
-    deleted.del_dev().await.unwrap();
-    let error = deleted.update_size(8).await.unwrap_err();
-    assert_no_device(&error, CtrlOp::UpdateSize, "update_size needs a device id");
+    deleted.del_dev_async().await.unwrap();
+    assert_not_started(&deleted.update_size(8).await.unwrap_err());
     assert_eq!(deleted.port.sent().len(), 2);
 }
 
@@ -1244,7 +1301,7 @@ async fn update_size_after_an_add_dev_of_the_handle_sends_nothing() {
     assert_not_started(&ctrl.update_size(8).await.unwrap_err());
     let sent = ctrl.port.sent();
     assert_eq!(ops(&sent), [START_DEV, ADD_DEV, ADD_DEV]);
-    assert_eq!(sent[2].header.dev_id, u32::MAX);
+    picked(&sent[2]);
 
     let mut ctrl = started([Reply::writes(&dev_info_bytes(kernel_wrote))]);
     ctrl.add_dev().await.unwrap();
@@ -1274,9 +1331,10 @@ async fn update_size_tells_a_command_that_was_not_sent() {
 async fn the_owner_tag_keeps_its_64_bits_on_the_handle_and_in_add_dev() {
     const TAG: u64 = 0xfedc_ba98_7654_3210;
     let mut ctrl = UVMUblkCtrlBuilder::new()
-        .owner_tag(TAG)
+        .owner_tag(NonZeroU64::new(TAG).unwrap())
         .dev_id(7)
-        .with_port(ScriptedCtrlPort::new([Reply::completes(0)]));
+        .with_port(ScriptedCtrlPort::new([Reply::completes(0)]), LIMITS)
+        .of_its_own_process();
     let on_handle = ctrl.dev_info.ublksrv_flags;
     assert_eq!(on_handle, TAG);
 
@@ -1362,31 +1420,6 @@ fn the_port_keeps_the_reply_buffer_of_a_dropped_get_params_until_the_completion(
     assert_eq!(ctrl.port.complete(), wrote);
     assert_eq!((ctrl.port.in_flight(), ctrl.port.freed()), (0, 1));
     assert_eq!(ctrl.port.sent().len(), 1);
-}
-
-#[test]
-fn a_del_dev_that_is_dropped_while_its_retry_is_in_flight_sends_no_further_command() {
-    let mut ctrl = ctrl_of(
-        7,
-        [
-            Reply::completes(-libc::EINTR),
-            Reply::completes(-libc::EINTR).later(),
-        ],
-    );
-
-    // The first command is answered with EINTR inside the first poll, and
-    // the call sends the second, which stays in flight.
-    let mut call = Box::pin(ctrl.del_dev());
-    let poll = call.as_mut().poll(&mut Context::from_waker(Waker::noop()));
-    assert!(matches!(poll, Poll::Pending));
-    drop(call);
-    assert_eq!(ctrl.port.in_flight(), 1);
-
-    // The second answer is EINTR too. The call is gone: a third command
-    // would find no reply in the script, and would be in flight.
-    assert_eq!(ctrl.port.complete(), Vec::<u8>::new());
-    assert_eq!(ctrl.port.in_flight(), 0);
-    assert_eq!(ctrl.port.sent(), vec![bare(DEL_DEV, 7, 0); 2]);
 }
 
 #[test]
@@ -1479,7 +1512,7 @@ async fn a_kernel_that_writes_half_a_device_info_changes_only_those_fields_of_th
 }
 
 #[tokio::test]
-async fn a_call_after_a_command_that_was_not_sent_sends_the_same_command_again() {
+async fn a_call_after_a_command_that_was_not_sent_sends_the_command_again() {
     let mut ctrl = ctrl_of(
         u32::MAX,
         [ebadf(), Reply::writes(&dev_info_bytes(KERNEL_WROTE))],
@@ -1498,34 +1531,17 @@ async fn a_call_after_a_command_that_was_not_sent_sends_the_same_command_again()
                 ..command.header
             },
             Header {
-                dev_id: u32::MAX,
+                dev_id: picked(command),
                 queue_id: u16::MAX,
                 len: 64,
                 ..Header::default()
             }
         );
-        assert_eq!(command.payload, dev_info_bytes(built(u32::MAX)));
+        assert_eq!(command.payload, dev_info_bytes(built(picked(command))));
     }
     assert_eq!(dev_info_fields(&ctrl.dev_info), KERNEL_WROTE);
     // The port freed the payload of the command that was not sent.
     assert_eq!((ctrl.port.in_flight(), ctrl.port.freed()), (0, 1));
-}
-
-/// The driver marks a device as deleted and then waits until its number is
-/// free. A signal ends that wait with EINTR. The command that `del_dev` sends
-/// again then finds no device: the delete worked.
-#[tokio::test]
-async fn del_dev_takes_enodev_after_eintr_as_a_device_that_is_deleted() {
-    let mut ctrl = ctrl_of(
-        7,
-        [
-            Reply::completes(-libc::EINTR),
-            Reply::completes(-libc::ENODEV),
-        ],
-    );
-    let result = ctrl.del_dev().await;
-    assert!(result.is_ok(), "{result:?}");
-    assert_eq!(ctrl.port.sent(), vec![bare(DEL_DEV, 7, 0); 2]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -1573,38 +1589,6 @@ fn a_reply_that_is_not_later_completes_its_own_command_and_not_the_oldest() {
     ));
 }
 
-#[tokio::test]
-async fn a_del_dev_that_succeeds_leaves_the_handle_without_a_device_id() {
-    // Both ways in which `del_dev` succeeds.
-    for script in [vec![0], vec![-libc::EINTR, -libc::ENODEV]] {
-        let commands = script.len();
-        let mut ctrl = ctrl_of(
-            7,
-            script.into_iter().map(Reply::completes).collect::<Vec<_>>(),
-        );
-        ctrl.del_dev().await.unwrap();
-        assert_eq!(dev_info_fields(&ctrl.dev_info), built(u32::MAX));
-
-        let error = ctrl.del_dev().await.unwrap_err();
-        assert_no_device(&error, CtrlOp::DelDev, "del_dev needs a device id");
-        let error = ctrl.start_dev().await.unwrap_err();
-        assert_no_device(&error, CtrlOp::StartDev, "start_dev needs a device id");
-        let error = ctrl.get_dev_info().await.unwrap_err();
-        assert_no_device(&error, CtrlOp::GetDevInfo, "get_dev_info needs a device id");
-        assert_eq!(ctrl.port.sent(), vec![bare(DEL_DEV, 7, 0); commands]);
-    }
-}
-
-#[tokio::test]
-async fn get_cdev_path_after_a_del_dev_that_succeeds_names_no_device() {
-    let mut ctrl = ctrl_of(7, vec![Reply::completes(0)]);
-    ctrl.del_dev().await.unwrap();
-    assert_eq!(
-        ctrl.get_cdev_path(),
-        std::path::Path::new("/dev/ublkc4294967295")
-    );
-}
-
 fn assert_lost(error: &CtrlError, op: CtrlOp, text: &str) {
     assert!(
         matches!(error, CtrlError::Lost { op: named } if *named == op),
@@ -1618,6 +1602,77 @@ fn lost() -> Reply {
     Reply::completes(0).and_is_lost()
 }
 
+#[test]
+fn the_control_file_opens_for_reading_and_writing() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("control");
+    fs::write(&path, b"old").unwrap();
+    let mut file = open_ctrl_file(&path).unwrap();
+    file.write_all(b"new").unwrap();
+    file.rewind().unwrap();
+    let mut read = String::new();
+    file.read_to_string(&mut read).unwrap();
+    assert_eq!(read, "new");
+}
+
+fn assert_not_opened(path: &Path, kind: io::ErrorKind) {
+    let error = open_ctrl_file(path).unwrap_err();
+    assert_eq!((error.path.as_path(), error.source.kind()), (path, kind));
+    assert_eq!(
+        error.to_string(),
+        format!("failed to open {}", path.display())
+    );
+}
+
+#[test]
+fn a_missing_control_file_is_an_error_with_its_path_and_cause() {
+    let dir = tempfile::tempdir().unwrap();
+    assert_not_opened(&dir.path().join("control"), io::ErrorKind::NotFound);
+}
+
+#[test]
+fn a_control_file_without_read_or_write_permission_is_an_error() {
+    if !pplx_space_test_env::unprivileged_or_skip("be refused the open of a file of mode 000") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("control");
+    fs::write(&path, b"").unwrap();
+    // No permission, read only, write only: the open asks for both.
+    for mode in [0o000, 0o400, 0o200] {
+        fs::set_permissions(&path, Permissions::from_mode(mode)).unwrap();
+        assert_not_opened(&path, io::ErrorKind::PermissionDenied);
+    }
+}
+
+#[test]
+fn an_io_buffer_size_is_a_multiple_of_4096_from_4096_to_32_mib() {
+    use IoBufBytesError::{NotAMultipleOf4096, TooLarge, TooSmall};
+
+    const MAX: u32 = 33_554_432;
+    assert_eq!((IoBufBytes::MIN, IoBufBytes::MAX), (4096, MAX));
+    for bytes in [4096, 8192, MAX - 4096, MAX] {
+        assert_eq!(IoBufBytes::new(bytes).map(IoBufBytes::get), Ok(bytes));
+    }
+    for (bytes, error) in [
+        (0, TooSmall(0)),
+        (4095, TooSmall(4095)),
+        (4097, NotAMultipleOf4096(4097)),
+        (MAX + 1, TooLarge(MAX + 1)),
+        (MAX + 4096, TooLarge(MAX + 4096)),
+        (u32::MAX, TooLarge(u32::MAX)),
+    ] {
+        assert_eq!(IoBufBytes::new(bytes), Err(error));
+    }
+}
+
+#[test]
+fn the_default_io_buffer_size_is_upstreams_and_is_valid() {
+    assert_eq!(IoBufBytes::DEFAULT.get(), 256 * 1024);
+    assert_eq!(IoBufBytes::new(256 * 1024), Ok(IoBufBytes::DEFAULT));
+}
+
+// A caller can tell whether the kernel may have run the command.
 #[tokio::test]
 async fn a_lost_completion_is_lost_and_a_command_not_sent_is_submit() {
     let mut ctrl = ctrl_of(7, [lost()]);
@@ -1628,11 +1683,11 @@ async fn a_lost_completion_is_lost_and_a_command_not_sent_is_submit() {
     let error = ctrl.add_dev().await.unwrap_err();
     assert_not_sent(&error, CtrlOp::AddDev, "send add_dev ctrl cmd to ring");
     let mut ctrl = ctrl_of(7, [lost()]);
-    let error = ctrl.del_dev().await.unwrap_err();
+    let error = ctrl.del_dev_async().await.unwrap_err();
     let text = "del_dev ctrl cmd: the outcome is unknown";
     assert_lost(&error, CtrlOp::DelDev, text);
     let mut ctrl = ctrl_of(7, [ebadf()]);
-    let error = ctrl.del_dev().await.unwrap_err();
+    let error = ctrl.del_dev_async().await.unwrap_err();
     assert_not_sent(&error, CtrlOp::DelDev, "send del_dev ctrl cmd to ring");
     let mut ctrl = ctrl_of(7, [lost()]);
     let error = ctrl.stop_dev().await.unwrap_err();
@@ -1648,9 +1703,6 @@ async fn a_lost_completion_is_lost_and_a_command_not_sent_is_submit() {
 async fn no_command_is_sent_again_after_a_lost_completion() {
     let script = || [Reply::completes(-libc::EINTR), lost()];
     let mut ctrl = ctrl_of(7, script());
-    ctrl.del_dev().await.unwrap_err();
-    assert_eq!(ctrl.port.sent().len(), 2);
-    let mut ctrl = ctrl_of(7, script());
     ctrl.start_dev().await.unwrap_err();
     assert_eq!(ctrl.port.sent().len(), 2);
     let mut ctrl = ctrl_of(7, script());
@@ -1663,14 +1715,38 @@ async fn no_command_is_sent_again_after_a_lost_completion() {
     assert_eq!(ctrl.port.sent().len(), 2);
 }
 
+// The kernel writes the device info and the completion is lost: the handle
+// cannot use what the kernel wrote, and the port cannot free the buffer.
+#[tokio::test]
+async fn add_dev_with_a_lost_completion_keeps_the_device_info_and_the_payload() {
+    let reply = Reply::writes(&dev_info_bytes(KERNEL_WROTE)).and_is_lost();
+    let mut ctrl = ctrl_of(u32::MAX, [reply]);
+    let error = ctrl.add_dev().await.unwrap_err();
+    let text = "add_dev ctrl cmd: the outcome is unknown";
+    assert_lost(&error, CtrlOp::AddDev, text);
+    assert_eq!(dev_info_fields(&ctrl.dev_info), built(u32::MAX));
+    assert_eq!((ctrl.port.lost(), ctrl.port.freed()), (1, 0));
+}
+
+#[tokio::test]
+async fn get_dev_info_with_a_lost_completion_keeps_the_device_info_and_the_payload() {
+    let reply = Reply::writes(&dev_info_bytes(KERNEL_WROTE)).and_is_lost();
+    let mut ctrl = ctrl_of(7, [reply]);
+    let error = ctrl.get_dev_info().await.unwrap_err();
+    let text = "get_dev_info ctrl cmd: the outcome is unknown";
+    assert_lost(&error, CtrlOp::GetDevInfo, text);
+    assert_eq!(dev_info_fields(&ctrl.dev_info), built(7));
+    assert_eq!((ctrl.port.lost(), ctrl.port.freed()), (1, 0));
+}
+
 #[tokio::test]
 async fn a_lost_completion_confirms_nothing() {
     // A delete keeps the number, and the handle sends no second delete.
     let mut ctrl = ctrl_of(7, [lost()]);
-    ctrl.del_dev().await.unwrap_err();
+    ctrl.del_dev_async().await.unwrap_err();
     assert_eq!(dev_info_fields(&ctrl.dev_info), built(7));
-    ctrl.del_dev().await.unwrap_err();
-    assert_eq!(ctrl.port.sent(), vec![bare(DEL_DEV, 7, 0)]);
+    ctrl.del_dev_async().await.unwrap_err();
+    assert_eq!(ctrl.port.sent(), vec![bare(DEL_DEV_ASYNC, 7, 0)]);
 
     // Neither way to start a device counts.
     let mut ctrl = ctrl_of(7, [lost()]);
@@ -1712,7 +1788,7 @@ fn an_update_size_made_before_a_delete_sends_nothing_during_or_after_it() {
     let after_add = ctrl.update_size(32);
     let port = Arc::clone(&ctrl.port);
     {
-        let mut delete = pin!(ctrl.del_dev());
+        let mut delete = pin!(ctrl.del_dev_async());
         assert!(delete.as_mut().poll(&mut context).is_pending());
         assert_resize_refused(pin!(during));
         port.complete();
@@ -1728,7 +1804,7 @@ fn an_update_size_made_before_a_delete_sends_nothing_during_or_after_it() {
     ));
     assert_resize_refused(pin!(after_add));
     let ops: Vec<_> = port.sent().iter().map(|sent| sent.op).collect();
-    assert_eq!(ops, [START_DEV, DEL_DEV, ADD_DEV]);
+    assert_eq!(ops, [START_DEV, DEL_DEV_ASYNC, ADD_DEV]);
 }
 
 #[tokio::test]
@@ -1736,43 +1812,365 @@ async fn a_delete_that_the_kernel_did_not_act_on_lets_an_earlier_update_size_sen
     for reply in [Reply::completes(-libc::EPERM), ebadf()] {
         let mut ctrl = started([reply, Reply::completes(0)]);
         let resize = ctrl.update_size(8);
-        ctrl.del_dev().await.unwrap_err();
+        ctrl.del_dev_async().await.unwrap_err();
         resize.await.unwrap();
         assert_eq!(ctrl.port.sent()[2], bare(UPDATE_SIZE, 7, 8));
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_delete_that_may_have_happened_keeps_an_earlier_update_size_unsent() {
-    // No answer, and a refusal after an EINTR: the driver may have marked
-    // the device. A later delete does not lift it.
-    let eintr = Reply::completes(-libc::EINTR);
-    for (script, deletes) in [
-        (vec![lost()], 1),
-        (vec![lost()], 2),
-        (vec![eintr, Reply::completes(-libc::EPERM)], 2),
-    ] {
-        let commands = script.len();
-        let mut ctrl = started(script);
+    // No answer: the driver may have marked the device. A later delete does
+    // not lift it.
+    for deletes in [1, 2] {
+        let mut ctrl = started([lost()]);
         let resize = ctrl.update_size(8);
         for _ in 0..deletes {
-            ctrl.del_dev().await.unwrap_err();
+            ctrl.del_dev_async().await.unwrap_err();
         }
         assert_resize_refused(pin!(resize));
         assert_resize_refused(pin!(ctrl.update_size(16)));
-        assert_eq!(ctrl.port.sent().len(), 1 + commands);
+        assert_eq!(ctrl.port.sent().len(), 2);
     }
 
     // A delete that is dropped with its command in flight.
     let mut ctrl = started([Reply::completes(0).later()]);
     let resize = ctrl.update_size(8);
     {
-        let mut delete = pin!(ctrl.del_dev());
+        let mut delete = pin!(ctrl.del_dev_async());
         let mut context = Context::from_waker(Waker::noop());
         assert!(delete.as_mut().poll(&mut context).is_pending());
     }
     assert_resize_refused(pin!(resize));
     assert_eq!(ctrl.port.sent().len(), 2);
+}
+
+#[tokio::test]
+async fn update_size_holds_the_delete_flag_while_the_port_takes_the_command() {
+    let ctrl = started([Reply::completes(0)]);
+    let flag = Arc::clone(&ctrl.deleting);
+    let held = Arc::new(AtomicBool::new(false));
+    let seen = Arc::clone(&held);
+    ctrl.port
+        .on_submit(move |_| seen.store(flag.try_lock().is_err(), Ordering::Relaxed));
+    ctrl.update_size(8).await.unwrap();
+    assert!(held.load(Ordering::Relaxed));
+}
+
+/// The commands that change the device, without the reads of its info.
+fn without_reads(mut sent: Vec<Sent>) -> Vec<Sent> {
+    sent.retain(|command| command.op != GET_DEV_INFO);
+    sent
+}
+
+fn reads(sent: &[Sent]) -> usize {
+    sent.iter()
+        .filter(|command| command.op == GET_DEV_INFO)
+        .count()
+}
+
+/// The reply to `GET_DEV_INFO` for device 7 with this server id and tag.
+fn seen(pid: i32, tag: u64) -> Reply {
+    let mut bytes = Vec::new();
+    for field in [1u16, 16, 0, 0] {
+        bytes.extend(field.to_ne_bytes());
+    }
+    for field in [4096u32, 7, pid.cast_unsigned(), 0] {
+        bytes.extend(field.to_ne_bytes());
+    }
+    for field in [0, tag, 0, 0, 0] {
+        bytes.extend(u64::to_ne_bytes(field));
+    }
+    Reply::writes(&bytes)
+}
+
+fn eintr() -> Reply {
+    Reply::completes(-libc::EINTR)
+}
+
+fn my_pid() -> i32 {
+    nix::unistd::getpid().as_raw()
+}
+
+/// Another device, no device, and no answer.
+fn not_ours() -> [Reply; 5] {
+    [
+        seen(my_pid(), 0xbeef),
+        seen(my_pid().wrapping_add(1), 0xfeed),
+        seen(-1, 0xbeef),
+        Reply::completes(-libc::ENODEV),
+        Reply::completes(-libc::EPERM),
+    ]
+}
+
+#[tokio::test]
+async fn after_an_eintr_the_other_commands_are_not_sent_to_a_device_that_is_not_ours() {
+    for reply in not_ours() {
+        let mut ctrl = ctrl_of(7, [eintr(), reply]);
+        let ended = ctrl.start_dev().await;
+        assert!(matches!(ended, Err(CtrlError::Lost { .. })), "{ended:?}");
+        assert_eq!(without_reads(ctrl.port.sent()).len(), 1);
+    }
+    for reply in not_ours() {
+        let mut ctrl = ctrl_of(7, [eintr(), reply]);
+        let ended = ctrl.end_user_recovery().await;
+        assert!(matches!(ended, Err(CtrlError::Lost { .. })), "{ended:?}");
+        assert_eq!(without_reads(ctrl.port.sent()).len(), 1);
+    }
+    for reply in not_ours() {
+        let mut ctrl = ctrl_of(7, [eintr(), reply]);
+        let ended = ctrl.start_user_recovery(Duration::from_secs(1)).await;
+        assert!(matches!(ended, Err(CtrlError::Lost { .. })), "{ended:?}");
+        assert_eq!(without_reads(ctrl.port.sent()).len(), 1);
+    }
+}
+
+/// A device that was never started and a stopped one read -1 for their
+/// server: the tag alone is no proof.
+#[tokio::test]
+async fn after_an_eintr_no_command_is_sent_again_to_a_device_that_reads_minus_one() {
+    let mut ctrl = ctrl_of(7, [eintr(), seen(-1, 0xfeed)]);
+    let ended = ctrl.start_dev().await;
+    assert!(matches!(ended, Err(CtrlError::Lost { .. })), "{ended:?}");
+    assert_eq!(without_reads(ctrl.port.sent()).len(), 1);
+
+    let mut ctrl = ctrl_of(7, [eintr(), seen(-1, 0xfeed)]);
+    let ended = ctrl.end_user_recovery().await;
+    assert!(matches!(ended, Err(CtrlError::Lost { .. })), "{ended:?}");
+    assert_eq!(without_reads(ctrl.port.sent()).len(), 1);
+
+    let mut ctrl = ctrl_of(7, [eintr(), seen(-1, 0xfeed)]);
+    let ended = ctrl.start_user_recovery(Duration::from_secs(1)).await;
+    assert!(matches!(ended, Err(CtrlError::Lost { .. })), "{ended:?}");
+    assert_eq!(without_reads(ctrl.port.sent()).len(), 1);
+}
+
+/// A device in recovery still holds the id of the old server, which has
+/// ended: another process can have that id by now.
+#[tokio::test]
+async fn after_an_eintr_the_pid_that_was_read_is_no_proof() {
+    let old = my_pid().wrapping_add(1);
+    for command in 0..3 {
+        let mut ctrl = ctrl_of(7, [seen(old, 0xfeed), eintr(), seen(old, 0xfeed)]);
+        ctrl.get_dev_info().await.unwrap();
+        let ended = match command {
+            0 => ctrl.start_dev().await,
+            1 => ctrl.end_user_recovery().await,
+            _ => ctrl.start_user_recovery(Duration::from_secs(1)).await,
+        };
+        assert!(matches!(ended, Err(CtrlError::Lost { .. })), "{ended:?}");
+        assert_eq!(without_reads(ctrl.port.sent()).len(), 1);
+    }
+}
+
+/// After the recovery the old server's id is another process's, if any.
+#[tokio::test]
+async fn a_recovery_by_the_handle_renews_the_kept_server_id() {
+    let old = my_pid().wrapping_add(1);
+    let mut ctrl = ctrl_of(7, [seen(old, 0xfeed), Reply::completes(0)]);
+    ctrl.get_dev_info().await.unwrap();
+    ctrl.end_user_recovery().await.unwrap();
+    assert_eq!(ctrl.dev_info().ublksrv_pid, my_pid());
+
+    // Also when the command ended well after the handle asked for its end.
+    let mut ctrl = ctrl_of(7, [seen(old, 0xfeed), Reply::completes(0).later()]);
+    ctrl.get_dev_info().await.unwrap();
+    {
+        let mut call = pin!(ctrl.end_user_recovery());
+        let mut context = Context::from_waker(Waker::noop());
+        assert!(call.as_mut().poll(&mut context).is_pending());
+    }
+    ctrl.port.complete();
+    let end = ctrl.end_waiting_command(COMMAND_END_LIMIT).await;
+    assert_eq!(end, CommandEnd::Live);
+    assert_eq!(ctrl.dev_info().ublksrv_pid, my_pid());
+}
+
+/// A refused `add_dev` made nothing, and the device of the handle stays.
+#[tokio::test]
+async fn a_refused_add_dev_keeps_the_id_of_a_device_that_the_handle_made_or_recovered() {
+    let exists = || Reply::completes(-libc::EEXIST);
+
+    let mut made = ctrl_of(7, [Reply::completes(0), exists()]);
+    made.add_dev().await.unwrap();
+    let id = made.dev_info().dev_id;
+    made.add_dev().await.unwrap_err();
+    assert_eq!(made.dev_info().dev_id, id);
+
+    let mut recovering = ctrl_of(7, [Reply::completes(0), exists()]);
+    recovering
+        .start_user_recovery(Duration::from_secs(1))
+        .await
+        .unwrap();
+    recovering.add_dev().await.unwrap_err();
+    assert_eq!(recovering.dev_info().dev_id, 7);
+
+    let mut resumed = ctrl_of(7, [Reply::completes(0), exists()]);
+    resumed.end_user_recovery().await.unwrap();
+    resumed.add_dev().await.unwrap_err();
+    assert_eq!(resumed.dev_info().dev_id, 7);
+}
+
+#[tokio::test]
+async fn a_handle_with_no_owner_tag_adds_no_device() {
+    let port = ScriptedCtrlPort::new([]);
+    let mut ctrl = UVMUblkCtrlBuilder::new()
+        .with_port(port, LIMITS)
+        .of_its_own_process();
+    let added = ctrl.add_dev().await;
+    assert!(
+        matches!(added, Err(CtrlError::NoOwnerTag { op: CtrlOp::AddDev })),
+        "{added:?}"
+    );
+    assert!(ctrl.port.sent().is_empty());
+}
+
+/// A stop that waits for ever, or whose answer was lost: no delete follows and
+/// no second stop, from this handle or another one of the process.
+#[tokio::test]
+async fn nothing_that_ends_a_device_is_sent_beside_a_stop_with_no_known_end() {
+    for reply in [Reply::completes(0).later(), lost()] {
+        let mut ctrl = ctrl_of(7, [reply]);
+        {
+            let mut stop = pin!(ctrl.stop_dev());
+            let mut context = Context::from_waker(Waker::noop());
+            assert!(!matches!(
+                stop.as_mut().poll(&mut context),
+                Poll::Ready(Ok(()))
+            ));
+        }
+        let mut other = ctrl_of(7, []);
+        other.numbers = Arc::clone(&ctrl.numbers);
+        for ended in [
+            ctrl.del_dev_async().await,
+            ctrl.stop_dev().await,
+            other.del_dev_async().await,
+            other.stop_dev().await,
+        ] {
+            assert!(
+                matches!(ended, Err(CtrlError::EndNotKnown { .. })),
+                "{ended:?}"
+            );
+        }
+        assert_eq!(ctrl.port.so_far().len(), 1);
+        assert_eq!(other.port.so_far().len(), 0);
+    }
+
+    // A stop that the driver refused has ended.
+    let mut ctrl = ctrl_of(7, [Reply::completes(-libc::EPERM), Reply::completes(0)]);
+    ctrl.stop_dev().await.unwrap_err();
+    ctrl.del_dev_async().await.unwrap();
+    assert_eq!(ctrl.port.so_far().len(), 2);
+}
+
+/// The kernel holds a `START_DEV` whose caller went away: a second one is
+/// not sent beside it.
+#[tokio::test(start_paused = true)]
+async fn a_second_start_beside_a_waiting_one_is_not_sent() {
+    let mut ctrl = ctrl_of(7, [Reply::completes(0).later()]);
+    let mut call = Box::pin(ctrl.start_dev());
+    let poll = call.as_mut().poll(&mut Context::from_waker(Waker::noop()));
+    assert!(poll.is_pending());
+    drop(call);
+    let error = ctrl.start_dev().await.unwrap_err();
+    assert!(
+        matches!(
+            error,
+            CtrlError::Waiting {
+                op: CtrlOp::StartDev
+            }
+        ),
+        "{error:?}"
+    );
+    assert_eq!(ctrl.port.sent().len(), 1);
+}
+
+#[tokio::test]
+async fn an_add_dev_after_a_delete_sends_the_settings_and_nothing_that_the_kernel_wrote() {
+    let mut ctrl = ctrl_of(
+        u32::MAX,
+        [
+            Reply::writes(&dev_info_bytes(KERNEL_WROTE)),
+            Reply::writes(&dev_info_bytes(KERNEL_WROTE)),
+            Reply::completes(0),
+            Reply::writes(&dev_info_bytes(KERNEL_WROTE)),
+        ],
+    );
+    ctrl.add_dev().await.unwrap();
+    ctrl.get_dev_info().await.unwrap();
+    ctrl.del_dev_async().await.unwrap();
+    ctrl.add_dev().await.unwrap();
+    let sent = ctrl.port.sent();
+    assert_eq!(sent[3].op, ADD_DEV);
+    assert_eq!(sent[3].payload, dev_info_bytes(built(5)));
+}
+
+#[tokio::test]
+async fn a_delete_that_finds_no_device_gives_up_the_id_and_blocks_an_older_resize() {
+    let mut ctrl = ctrl_of(
+        u32::MAX,
+        [
+            Reply::writes(&dev_info_bytes(KERNEL_WROTE)),
+            Reply::completes(0),
+            Reply::completes(-libc::ENODEV),
+        ],
+    );
+    ctrl.add_dev().await.unwrap();
+    ctrl.start_dev().await.unwrap();
+    let resize = ctrl.update_size(8);
+    let error = ctrl.del_dev_async().await.unwrap_err();
+    assert_refused(&error, CtrlOp::DelDev, libc::ENODEV, "del_dev ctrl request");
+    let error = resize.await.unwrap_err();
+    assert_no_device(&error, CtrlOp::UpdateSize, "update_size needs a device id");
+    let error = ctrl.del_dev_async().await.unwrap_err();
+    assert_no_device(&error, CtrlOp::DelDev, "del_dev needs a device id");
+    assert_eq!(ctrl.port.sent().len(), 3);
+}
+
+#[tokio::test]
+async fn a_first_add_dev_with_no_answer_gives_up_the_id_of_the_builder() {
+    let lost = Reply::completes(0).and_is_lost();
+    for reply in [ebadf(), lost] {
+        let mut ctrl = ctrl_of(7, [reply]);
+        ctrl.add_dev().await.unwrap_err();
+        assert_eq!(dev_info_fields(&ctrl.dev_info), built(u32::MAX));
+    }
+
+    // Dropped while the command is in flight.
+    let mut ctrl = ctrl_of(7, [Reply::completes(0).later()]);
+    let mut call = Box::pin(ctrl.add_dev());
+    let poll = call.as_mut().poll(&mut Context::from_waker(Waker::noop()));
+    assert!(matches!(poll, Poll::Pending));
+    drop(call);
+    assert_eq!(dev_info_fields(&ctrl.dev_info), built(u32::MAX));
+}
+
+/// Starts a recovery with a timeout of 40 ms and `script`, whose last reply
+/// is marked `later`. That reply comes `late` after the deadline. Checks that
+/// the call ends there, and returns its error and the number of commands.
+async fn recovery_answered_late(script: Vec<Reply>, late: Duration) -> (CtrlError, usize) {
+    let timeout = Duration::from_millis(40);
+    let start = tokio::time::Instant::now();
+    let mut ctrl = ctrl_of(7, script);
+    let port = Arc::clone(&ctrl.port);
+    let mut call = pin!(ctrl.start_user_recovery(timeout));
+    let mut context = Context::from_waker(Waker::noop());
+    assert!(call.as_mut().poll(&mut context).is_pending());
+    tokio::time::advance(timeout + late).await;
+    port.complete();
+    let error = call.await.unwrap_err();
+    assert_eq!(start.elapsed(), timeout + late);
+    (error, port.sent().len())
+}
+
+#[tokio::test]
+async fn a_delete_dropped_before_its_first_poll_changes_nothing() {
+    let mut ctrl = started([Reply::completes(0)]);
+    let resize = ctrl.update_size(8);
+    drop(ctrl.del_dev_async());
+    resize.await.unwrap();
+    assert_eq!(dev_info_fields(&ctrl.dev_info), built(7));
+    assert_eq!(ctrl.port.sent()[1], bare(UPDATE_SIZE, 7, 8));
 }
 
 #[test]
@@ -1797,7 +2195,7 @@ fn a_delete_waits_until_the_port_has_taken_a_resize() {
     let delete = thread::spawn(move || {
         begun.recv().unwrap();
         let mut context = Context::from_waker(Waker::noop());
-        let poll = pin!(ctrl.del_dev()).poll(&mut context);
+        let poll = pin!(ctrl.del_dev_async()).poll(&mut context);
         assert!(matches!(poll, Poll::Ready(Ok(()))));
         end.send(()).unwrap();
     });
@@ -1806,119 +2204,7 @@ fn a_delete_waits_until_the_port_has_taken_a_resize() {
     assert!(matches!(poll, Poll::Ready(Ok(()))));
     delete.join().unwrap();
     let ops: Vec<_> = port.sent().iter().map(|sent| sent.op).collect();
-    assert_eq!(ops, [START_DEV, UPDATE_SIZE, DEL_DEV]);
-}
-
-#[tokio::test]
-async fn del_dev_is_lost_when_the_command_sent_again_after_eintr_is_not_sent() {
-    let mut ctrl = ctrl_of(7, [Reply::completes(-libc::EINTR), ebadf()]);
-    let error = ctrl.del_dev().await.unwrap_err();
-    let text = "del_dev ctrl cmd: the outcome is unknown";
-    assert_lost(&error, CtrlOp::DelDev, text);
-    assert_eq!(ctrl.port.sent(), vec![bare(DEL_DEV, 7, 0); 2]);
-}
-
-#[tokio::test(start_paused = true)]
-async fn start_user_recovery_is_lost_when_a_command_after_eintr_is_not_sent() {
-    let eintr = || Reply::completes(-libc::EINTR);
-    // Right after the EINTR, and after an EBUSY that followed it.
-    for script in [vec![eintr(), ebadf()], vec![eintr(), busy(), ebadf()]] {
-        let commands = script.len();
-        let mut ctrl = ctrl_of(7, script);
-        let timeout = Duration::from_secs(1);
-        let error = ctrl.start_user_recovery(timeout).await.unwrap_err();
-        assert_recovery_unknown(&error);
-        assert_eq!(ctrl.port.sent().len(), commands);
-    }
-
-    // With no EINTR before it, no command can have acted.
-    let mut ctrl = ctrl_of(7, [busy(), ebadf()]);
-    let timeout = Duration::from_secs(1);
-    let error = ctrl.start_user_recovery(timeout).await.unwrap_err();
-    let text = "send start_user_recovery ctrl cmd to ring";
-    assert_not_sent(&error, CtrlOp::StartUserRecovery, text);
-}
-
-#[tokio::test]
-async fn a_second_add_dev_that_fails_keeps_the_device_of_the_handle() {
-    let added = || Reply::writes(&dev_info_bytes(KERNEL_WROTE));
-    let mut other = KERNEL_WROTE;
-    other[5] = 9;
-    let refused = || Reply::writes(&dev_info_bytes(other)).and_completes(-libc::EEXIST);
-    let mut ctrl = ctrl_of(
-        u32::MAX,
-        [
-            added(),
-            Reply::completes(0),
-            refused(),
-            Reply::completes(0),
-            lost(),
-            Reply::completes(0).later(),
-            Reply::completes(0),
-            Reply::completes(0),
-        ],
-    );
-    ctrl.add_dev().await.unwrap();
-    ctrl.start_dev().await.unwrap();
-
-    let error = ctrl.add_dev().await.unwrap_err();
-    assert_refused(&error, CtrlOp::AddDev, libc::EEXIST, "add_dev ctrl request");
-    assert_eq!(dev_info_fields(&ctrl.dev_info), KERNEL_WROTE);
-    // The device stays started.
-    ctrl.update_size(8).await.unwrap();
-
-    // One whose completion is lost, and one that is dropped.
-    ctrl.add_dev().await.unwrap_err();
-    {
-        let mut call = pin!(ctrl.add_dev());
-        let mut context = Context::from_waker(Waker::noop());
-        assert!(call.as_mut().poll(&mut context).is_pending());
-    }
-    assert_eq!(dev_info_fields(&ctrl.dev_info), KERNEL_WROTE);
-
-    ctrl.stop_dev().await.unwrap();
-    ctrl.del_dev().await.unwrap();
-    let sent = ctrl.port.sent();
-    assert_eq!((sent[6].op, sent[6].header.dev_id), (STOP_DEV, 5));
-    assert_eq!((sent[7].op, sent[7].header.dev_id), (DEL_DEV, 5));
-
-    // After a delete that may have happened, the number may not be the
-    // handle's any more: a refused add_dev drops it.
-    let mut ctrl = ctrl_of(u32::MAX, [added(), lost(), refused()]);
-    ctrl.add_dev().await.unwrap();
-    ctrl.del_dev().await.unwrap_err();
-    ctrl.add_dev().await.unwrap_err();
-    let error = ctrl.del_dev().await.unwrap_err();
-    assert_no_device(&error, CtrlOp::DelDev, "del_dev needs a device id");
-    assert_eq!(ctrl.port.sent().len(), 3);
-}
-
-#[tokio::test]
-async fn a_new_device_of_the_handle_can_be_resized_after_a_delete() {
-    // A delete that succeeded, and one whose completion is lost.
-    for (delete, deleted) in [(Reply::completes(0), true), (lost(), false)] {
-        let mut ctrl = started([
-            delete,
-            Reply::writes(&dev_info_bytes(KERNEL_WROTE)),
-            Reply::completes(0),
-            Reply::completes(0),
-        ]);
-        assert_eq!(ctrl.del_dev().await.is_ok(), deleted);
-        ctrl.add_dev().await.unwrap();
-        ctrl.start_dev().await.unwrap();
-        ctrl.update_size(8).await.unwrap();
-        assert_eq!(ctrl.port.sent()[4], bare(UPDATE_SIZE, 5, 8));
-    }
-}
-
-#[tokio::test]
-async fn a_delete_dropped_before_its_first_poll_changes_nothing() {
-    let mut ctrl = started([Reply::completes(0)]);
-    let resize = ctrl.update_size(8);
-    drop(ctrl.del_dev());
-    resize.await.unwrap();
-    assert_eq!(dev_info_fields(&ctrl.dev_info), built(7));
-    assert_eq!(ctrl.port.sent()[1], bare(UPDATE_SIZE, 7, 8));
+    assert_eq!(ops, [START_DEV, UPDATE_SIZE, DEL_DEV_ASYNC]);
 }
 
 /// With the test of `add_dev`, `del_dev`, `stop_dev` and `get_features`
@@ -1976,22 +2262,95 @@ async fn a_lost_completion_names_its_command_and_the_port_keeps_the_payload() {
     assert_eq!(ctrl.port.sent().len(), 3);
 }
 
-/// Starts a recovery with a timeout of 40 ms and `script`, whose last reply
-/// is marked `later`. That reply comes `late` after the deadline. Checks that
-/// the call ends there, and returns its error and the number of commands.
-async fn recovery_answered_late(script: Vec<Reply>, late: Duration) -> (CtrlError, usize) {
-    let timeout = Duration::from_millis(40);
-    let start = tokio::time::Instant::now();
-    let mut ctrl = ctrl_of(7, script);
-    let port = Arc::clone(&ctrl.port);
-    let mut call = pin!(ctrl.start_user_recovery(timeout));
-    let mut context = Context::from_waker(Waker::noop());
-    assert!(call.as_mut().poll(&mut context).is_pending());
-    tokio::time::advance(timeout + late).await;
-    port.complete();
-    let error = call.await.unwrap_err();
-    assert_eq!(start.elapsed(), timeout + late);
-    (error, port.sent().len())
+#[tokio::test]
+async fn a_new_device_of_the_handle_can_be_resized_after_a_delete() {
+    // A delete that succeeded, and one whose completion is lost.
+    for (delete, deleted) in [(Reply::completes(0), true), (lost(), false)] {
+        let mut ctrl = started([
+            delete,
+            Reply::writes(&dev_info_bytes(KERNEL_WROTE)),
+            Reply::completes(0),
+            Reply::completes(0),
+        ]);
+        assert_eq!(ctrl.del_dev_async().await.is_ok(), deleted);
+        ctrl.add_dev().await.unwrap();
+        ctrl.start_dev().await.unwrap();
+        ctrl.update_size(8).await.unwrap();
+        assert_eq!(ctrl.port.sent()[4], bare(UPDATE_SIZE, 5, 8));
+    }
+}
+
+#[tokio::test]
+async fn del_dev_fails_with_the_errno_of_any_other_result() {
+    // 4 is EINTR and not its negation: no retry.
+    for (res, errno) in [
+        (-libc::EBUSY, libc::EBUSY),
+        (-libc::EINVAL, libc::EINVAL),
+        (-libc::ENODEV, libc::ENODEV),
+        (libc::EINTR, -libc::EINTR),
+    ] {
+        let mut ctrl = ctrl_of(7, [Reply::completes(res)]);
+        let error = ctrl.del_dev_async().await.unwrap_err();
+        assert_refused(&error, CtrlOp::DelDev, errno, "del_dev ctrl request");
+        assert_eq!(ctrl.port.sent().len(), 1);
+    }
+
+    // A command that is not sent is not sent again.
+    let mut ctrl = ctrl_of(7, [ebadf()]);
+    let error = ctrl.del_dev_async().await.unwrap_err();
+    assert_not_sent(&error, CtrlOp::DelDev, "send del_dev ctrl cmd to ring");
+    assert_eq!(ctrl.port.sent().len(), 1);
+}
+
+#[tokio::test]
+async fn end_user_recovery_is_lost_when_the_command_sent_again_after_eintr_is_not_sent() {
+    let mut ctrl = ctrl_of(
+        7,
+        [Reply::completes(-libc::EINTR), Reply::completes(0), ebadf()],
+    );
+    let error = ctrl.end_user_recovery().await.unwrap_err();
+    let text = "end_user_recovery ctrl cmd: the outcome is unknown";
+    assert_lost(&error, CtrlOp::EndUserRecovery, text);
+    assert_eq!(ctrl.port.sent().len(), 3);
+    assert_not_started(&ctrl.update_size(8).await.unwrap_err());
+}
+
+#[tokio::test]
+async fn start_dev_is_lost_when_the_command_sent_again_after_eintr_is_not_sent() {
+    let mut ctrl = ctrl_of(
+        7,
+        [Reply::completes(-libc::EINTR), Reply::completes(0), ebadf()],
+    );
+    let error = ctrl.start_dev().await.unwrap_err();
+    let text = "start_dev ctrl cmd: the outcome is unknown";
+    assert_lost(&error, CtrlOp::StartDev, text);
+    assert_eq!(ctrl.port.sent().len(), 3);
+    assert_not_started(&ctrl.update_size(8).await.unwrap_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn start_user_recovery_is_lost_when_a_command_after_eintr_is_not_sent() {
+    let eintr = || Reply::completes(-libc::EINTR);
+    // Right after the EINTR, and after an EBUSY that followed it.
+    let read = || Reply::completes(0);
+    for script in [
+        vec![eintr(), read(), ebadf()],
+        vec![eintr(), read(), busy(), ebadf()],
+    ] {
+        let commands = script.len();
+        let mut ctrl = ctrl_of(7, script);
+        let timeout = Duration::from_secs(1);
+        let error = ctrl.start_user_recovery(timeout).await.unwrap_err();
+        assert_recovery_unknown(&error);
+        assert_eq!(ctrl.port.sent().len(), commands);
+    }
+
+    // With no EINTR before it, no command can have acted.
+    let mut ctrl = ctrl_of(7, [busy(), ebadf()]);
+    let timeout = Duration::from_secs(1);
+    let error = ctrl.start_user_recovery(timeout).await.unwrap_err();
+    let text = "send start_user_recovery ctrl cmd to ring";
+    assert_not_sent(&error, CtrlOp::StartUserRecovery, text);
 }
 
 #[tokio::test(start_paused = true)]
@@ -2004,97 +2363,17 @@ async fn start_user_recovery_does_not_pause_after_ebusy_past_the_deadline() {
     assert_eq!(commands, 1);
 }
 
-// The last answer decides: a refusal after `EINTR` is a known outcome.
 #[tokio::test(start_paused = true)]
 async fn start_user_recovery_takes_a_refusal_after_eintr_at_the_deadline_as_the_outcome() {
     for errno in [libc::EBUSY, libc::ENODEV, libc::EINVAL] {
         let script = vec![
             Reply::completes(-libc::EINTR),
+            Reply::completes(0),
             Reply::completes(-errno).later(),
         ];
         let (error, commands) = recovery_answered_late(script, Duration::ZERO).await;
         let text = "start_user_recovery ctrl request";
         assert_refused(&error, CtrlOp::StartUserRecovery, errno, text);
-        assert_eq!(commands, 2);
+        assert_eq!(commands, 3);
     }
-}
-
-#[tokio::test]
-async fn start_dev_is_lost_when_the_command_sent_again_after_eintr_is_not_sent() {
-    let mut ctrl = ctrl_of(7, [Reply::completes(-libc::EINTR), ebadf()]);
-    let error = ctrl.start_dev().await.unwrap_err();
-    let text = "start_dev ctrl cmd: the outcome is unknown";
-    assert_lost(&error, CtrlOp::StartDev, text);
-    assert_eq!(ctrl.port.sent().len(), 2);
-    assert_not_started(&ctrl.update_size(8).await.unwrap_err());
-}
-
-#[tokio::test]
-async fn end_user_recovery_is_lost_when_the_command_sent_again_after_eintr_is_not_sent() {
-    let mut ctrl = ctrl_of(7, [Reply::completes(-libc::EINTR), ebadf()]);
-    let error = ctrl.end_user_recovery().await.unwrap_err();
-    let text = "end_user_recovery ctrl cmd: the outcome is unknown";
-    assert_lost(&error, CtrlOp::EndUserRecovery, text);
-    assert_eq!(ctrl.port.sent().len(), 2);
-    assert_not_started(&ctrl.update_size(8).await.unwrap_err());
-}
-
-#[tokio::test]
-async fn an_add_dev_after_a_delete_sends_the_settings_and_nothing_that_the_kernel_wrote() {
-    let mut ctrl = ctrl_of(
-        u32::MAX,
-        [
-            Reply::writes(&dev_info_bytes(KERNEL_WROTE)),
-            Reply::writes(&dev_info_bytes(KERNEL_WROTE)),
-            Reply::completes(0),
-            Reply::writes(&dev_info_bytes(KERNEL_WROTE)),
-        ],
-    );
-    ctrl.add_dev().await.unwrap();
-    ctrl.get_dev_info().await.unwrap();
-    ctrl.del_dev().await.unwrap();
-    ctrl.add_dev().await.unwrap();
-    let sent = ctrl.port.sent();
-    assert_eq!(sent[3].op, ADD_DEV);
-    assert_eq!(sent[3].payload, dev_info_bytes(built(u32::MAX)));
-}
-
-#[tokio::test]
-async fn a_delete_that_finds_no_device_gives_up_the_id_and_blocks_an_older_resize() {
-    let mut ctrl = ctrl_of(
-        u32::MAX,
-        [
-            Reply::writes(&dev_info_bytes(KERNEL_WROTE)),
-            Reply::completes(0),
-            Reply::completes(-libc::ENODEV),
-        ],
-    );
-    ctrl.add_dev().await.unwrap();
-    ctrl.start_dev().await.unwrap();
-    let resize = ctrl.update_size(8);
-    let error = ctrl.del_dev().await.unwrap_err();
-    assert_refused(&error, CtrlOp::DelDev, libc::ENODEV, "del_dev ctrl request");
-    let error = resize.await.unwrap_err();
-    assert_no_device(&error, CtrlOp::UpdateSize, "update_size needs a device id");
-    let error = ctrl.del_dev().await.unwrap_err();
-    assert_no_device(&error, CtrlOp::DelDev, "del_dev needs a device id");
-    assert_eq!(ctrl.port.sent().len(), 3);
-}
-
-#[tokio::test]
-async fn a_first_add_dev_with_no_answer_gives_up_the_id_of_the_builder() {
-    let lost = Reply::completes(0).and_is_lost();
-    for reply in [ebadf(), lost] {
-        let mut ctrl = ctrl_of(7, [reply]);
-        ctrl.add_dev().await.unwrap_err();
-        assert_eq!(dev_info_fields(&ctrl.dev_info), built(u32::MAX));
-    }
-
-    // Dropped while the command is in flight.
-    let mut ctrl = ctrl_of(7, [Reply::completes(0).later()]);
-    let mut call = Box::pin(ctrl.add_dev());
-    let poll = call.as_mut().poll(&mut Context::from_waker(Waker::noop()));
-    assert!(matches!(poll, Poll::Pending));
-    drop(call);
-    assert_eq!(dev_info_fields(&ctrl.dev_info), built(u32::MAX));
 }
