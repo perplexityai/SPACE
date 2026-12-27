@@ -36,9 +36,18 @@ fn a_missing_path_is_tried_through_the_whole_schedule() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("node");
     let start = Instant::now();
-    let error = wait_for_path(&path, [3, 20], [2, 3], Duration::from_millis(60)).unwrap_err();
+    let mut tries = Vec::new();
+    let error = wait_for_path_seen(&path, [3, 20], [2, 3], Duration::from_secs(1), || {
+        tries.push(Instant::now());
+    })
+    .unwrap_err();
     // Five tries, and the pause of each but the last.
     assert!(start.elapsed() >= Duration::from_millis(2 * 3 + 2 * 20));
+    for (gap, pause) in tries.windows(2).zip([3, 3, 20, 20, 20]) {
+        let gap = gap[1] - gap[0];
+        assert!(gap >= Duration::from_millis(pause), "{gap:?} < {pause} ms");
+    }
+    assert!(tries.len() > 5, "{} tries", tries.len());
     assert!(
         matches!(&error, WaitForDevError::NotAccessible { path: at } if *at == path),
         "{error:?}"

@@ -243,7 +243,8 @@ Test names are module paths in this crate.
 13. Comments and layout, with no test because no behaviour changes. Each ported
     file starts with lines that name its source and license. `ctrl.rs`,
     `ctrl/delete.rs` and `wait.rs` gain module docs, as do `io_buffer.rs` and
-    `queue.rs`. `ctrl.rs` gains or extends comments on the port field, `build`,
+    `queue.rs`. `ctrl.rs` gains or
+    extends comments on the port field, `build`,
     `with_port`, the size assertion, `encode`, `send`, `update_size`, `add_dev`
     and `get_dev_info`; `wait.rs` gains the doc comments of `WaitForDevError`.
     Two doc comments of `linux_cap.rs` say that dropping a capability is not a
@@ -637,11 +638,11 @@ Test names are module paths in this crate.
     by `fork` without `exec` keeps the lock, which refuses the next server.
 
     Each target answers `write_guard`: `WriteGuard::Lock` with the lock of its
-    write file, or `WriteGuard::ReadOnly`. `FileTarget::open` takes the lock and
-    opens its write file, and `EngineTarget::writable` takes the lock and gives
-    its write file to the caller's open. `recover` takes no lock of its own, so
-    no other lock can be given to it. A read-only target takes none:
-    `FileTarget::open_read_only` and `EngineTarget::read_only`. A target that
+    write file, or `WriteGuard::ReadOnly`. A caller of a writable target takes
+    the lock with `ServerLock::take(...).await` and gives it to
+    `FileTarget::open(lock)`, which opens its write file. `recover` takes no
+    lock of its own, so no other lock can be given to it. A read-only target
+    takes none: `FileTarget::open_read_only`. A target that
     answers `ReadOnly` and whose parameters are not read-only is
     `DevError::WritableWithoutLock` in `recover`, with no command sent.
 
@@ -1054,7 +1055,6 @@ Test names are module paths in this crate.
     - A retry inside the target is not seen: only its last result counts, so a
       write that a retry completes is good. `FileTarget` writes with
       `write_all_at`, which goes on after a short or interrupted write.
-      `EngineTarget` does not retry.
 
     Not covered: a read-only target holds no lock and no write file. A write
     that is dropped with its queue before the target answered is not counted.

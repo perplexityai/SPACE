@@ -113,6 +113,7 @@ space_rust_test(
         "src/queue_thread.rs",
         "src/served.rs",
         "src/server_lock.rs",
+        "src/server_lock/added_tests.rs",
         "src/slot.rs",
         "src/target.rs",
         "src/ublk_caps.rs",
