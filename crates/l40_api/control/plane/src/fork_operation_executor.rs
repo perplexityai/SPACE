@@ -42,7 +42,6 @@ use crate::public_operations::{ClaimedPublicOperation, PublicOperationRequeueRea
 const RETRY_AFTER: Duration = Duration::from_secs(2);
 const MAX_SOURCE_REFREEZES: u8 = 3;
 const MAX_BACKUP_ATTEMPTS: u8 = 3;
-const CLAIM_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
 const EXTERNAL_WORK_DEADLINE: Duration = Duration::from_secs(600);
 
 struct SuccessfulForkTargetRecord {
@@ -352,7 +351,9 @@ impl ForkSandboxOperationExecutor {
         }
         Ok(())
     }
-    async fn with_claim_heartbeat<T>(
+    /// Runs `future`, a step outside the database, only if the claim is still
+    /// held. The driver renews the claim while the step runs.
+    async fn with_claim_check<T>(
         &self,
         claim_token: &str,
         operation: &ClaimedPublicOperation,
@@ -368,29 +369,13 @@ impl ForkSandboxOperationExecutor {
                 "fork operation claim was superseded before external work".to_string(),
             ));
         }
-        let mut heartbeat = tokio::time::interval(CLAIM_HEARTBEAT_INTERVAL);
-        heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        heartbeat.tick().await;
-        let future = bounded_external_work(future, EXTERNAL_WORK_DEADLINE);
-        tokio::pin!(future);
-        loop {
-            tokio::select! {
-                result = &mut future => {
-                    return result.map_err(|_| ForkExecutionError::Retry(
-                        "fork external work exceeded its execution deadline".to_string(),
-                    ));
-                }
-                _ = heartbeat.tick() => {
-                    if !self.store.renew_claimed_operation(claim_token, operation).await
-                        .map_err(ForkExecutionError::retry_error)?
-                    {
-                        return Err(ForkExecutionError::Retry(
-                            "fork operation claim was superseded during external work".to_string(),
-                        ));
-                    }
-                }
-            }
-        }
+        bounded_external_work(future, EXTERNAL_WORK_DEADLINE)
+            .await
+            .map_err(|_| {
+                ForkExecutionError::Retry(
+                    "fork external work exceeded its execution deadline".to_string(),
+                )
+            })
     }
 
     async fn execute_phase(
@@ -630,7 +615,7 @@ impl ForkSandboxOperationExecutor {
 
         if let ForkCaptureProgress::EnqueueBackup(local_artifact_id) = payload.capture_progress() {
             let enqueued = self
-                .with_claim_heartbeat(
+                .with_claim_check(
                     claim_token,
                     operation,
                     pplx_space_substrate::enqueue_artifact_backup_with_client(
@@ -667,7 +652,7 @@ impl ForkSandboxOperationExecutor {
             .ok_or_else(|| ForkExecutionError::terminal("source generation is not frozen"))?;
         let response = tokio::time::timeout(
             remaining,
-            self.with_claim_heartbeat(
+            self.with_claim_check(
                 claim_token,
                 operation,
                 client.create_sandbox_snapshot(
@@ -737,7 +722,7 @@ impl ForkSandboxOperationExecutor {
         self.persist_payload(claim_token, operation, payload)
             .await?;
         let enqueued = self
-            .with_claim_heartbeat(
+            .with_claim_check(
                 claim_token,
                 operation,
                 pplx_space_substrate::enqueue_artifact_backup_with_client(
@@ -1030,7 +1015,7 @@ impl ForkSandboxOperationExecutor {
             )?;
             match tokio::time::timeout(
                 remaining,
-                self.with_claim_heartbeat(
+                self.with_claim_check(
                     claim_token,
                     operation,
                     self.controller.restore_fork_disk_as_new(
