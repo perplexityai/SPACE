@@ -218,6 +218,11 @@ impl Supervisor {
         let intent = move |dir: &RecordDir| dir.ask_rest(&identity.identity(), checked);
         inner.change(&writing, volume, false, intent).await?;
         inner.at(Step::RestIntended).await;
+        // The write took time of its own.
+        let left = remaining();
+        if left.is_zero() {
+            return Ok(Rested::NotInTime);
+        }
         let socket = inner.config.socket_of(volume);
         let asked = within(after(left), inner.control.rest(&socket, left)).await;
         let write = match asked {

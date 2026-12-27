@@ -2739,3 +2739,16 @@ async fn an_answer_for_the_write_file_of_a_later_seal_gets_no_mark() {
     rest.await.unwrap().unwrap_err();
     assert!(!rig.record(volume).unwrap().at_rest);
 }
+
+#[tokio::test]
+async fn a_rest_whose_intent_took_all_the_time_asks_the_program_nothing() {
+    let rig = Rig::new();
+    let (supervisor, _) = rig.start().await;
+    let spec = rig.spec(1);
+    supervisor.serve(spec.clone()).await.unwrap();
+    before_the_next_change(&supervisor, || std::thread::sleep(SECOND));
+    rig.calls();
+    let late = supervisor.rest(spec.id, SECOND / 2).await;
+    assert_eq!(late.unwrap(), Rested::NotInTime);
+    assert_eq!(asks(&rig), 0);
+}
