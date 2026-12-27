@@ -10,7 +10,7 @@
 
 `Helper::build` and `Uploader::upload` must end their work when their future is dropped. The driver drops an act at its time limit, at a volume that moved, at a volume that left and at one that is served anew. A volume served anew is taken up again, and its alarm counts start again. A dropped act runs on until its task has really ended. Until then the driver takes up, decides and starts nothing for that volume, also for a next serving of it; other volumes go on. A dropped build keeps its place at the helper gate until it ends. With one place, no other volume builds until then.
 
-The driver also drops the act of a serving whose `ended` flag is set. Such a serving that stays in the list is driven no more: no act, no try, no call, no file write and no alarm. The next serving needs a new flag; one that is given a set flag is not driven either.
+The driver also drops the act of a serving whose `ended` flag is set. An act whose task first runs after the flag is set is dropped unrun; one that already started goes on until the driver drops it. Such a serving that stays in the list is driven no more: no act, no try, no call, no file write and no alarm. The next serving needs a new flag; one that is given a set flag is not driven either.
 
 The caller keeps the epoch of each serving it started and passes it with every call about that serving. `ready_merge` gives nothing for another serving than the driver holds. `adopted`, `refused`, `not_taken`, `list_cut` and `drop_job` refuse it with `OtherEpoch`, and with `NotTakenUp` when the driver holds none. `moved` refuses an earlier serving, and keeps a later one in mind until the driver looks at it, so it is not lost when it comes first.
 
@@ -36,9 +36,11 @@ A volume that comes back with a new directory leaves the job file, the merged fi
 
 ## What the driver does
 
-`Driver::run` takes up each volume, with the moved flag, and then repeats decide, act and commit. Volumes are asked fullest list first, but one whose build has waited an hour for the helper gate goes ahead of the others, the longest wait first, so that builds which never end cannot keep the gate from it. Acts of different volumes run side by side. Run one `run` per `Driver`.
+`Driver::run` takes up each volume, with the moved flag, and then repeats decide, act and commit. `set_planning(false)` stops the planning of new jobs for all volumes, while open jobs go on; it is kept in memory only, so a caller that wants it off after a start of the process calls it before `run`. Volumes are asked fullest list first, but one whose build has waited an hour for the helper gate goes ahead of the others, the longest wait first, so that builds which never end cannot keep the gate from it. Acts of different volumes run side by side. Run one `run` per `Driver`.
 
 Seals stay with the caller: `ready_merge` gives the offer, and the caller answers `adopted`, `refused` or `not_taken`. `list_cut`, `drop_job` and `moved` pass the merge's calls through.
+
+`refused` says that the caller no longer holds the volume, so the driver plans no new job for that serving.
 
 When the store answers that a volume moved, the caller calls `Driver::moved`, before any `refused`. Call `Driver::moved` before any other call for that volume. After a move, `refused`, `drop_job` and a `list_cut` that takes a layer of the run are refused with the merge's `DropAfterMove`, and a detach takes that error as done. `not_taken` is refused with `NotTakenAfterMove`, and `adopted` of the offered layer answers and writes nothing. `adopted`, `refused`, `not_taken`, `list_cut` and `drop_job` about a volume that the driver has not taken up yet answer `NotTakenUp`, moved or not.
 
@@ -46,8 +48,8 @@ When the store answers that a volume moved, the caller calls `Driver::moved`, be
 |---|---|
 | A step succeeded | At once |
 | The job could not be taken up | After 1 minute, doubled with each failure in a row, at most 15 |
-| A step failed or had no answer in time | After 1 minute |
-| A clear failed | After 1 minute, doubled with each failure, at most 15 |
+| A build, a register or an upload failed or had no answer in time | After 1 minute |
+| A clear failed or had no answer in time | After 1 minute, doubled with each failure, at most 15 |
 | A drop was counted | After 1 minute, doubled with each drop in a row, at most 15 |
 | No run, unproven layers, an offer waits, or a build gained too little | At the next change |
 | The helper gate is full | When an act of this call of `run` ends, at the next change, or after 1 minute |

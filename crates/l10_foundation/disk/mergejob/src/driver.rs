@@ -268,8 +268,9 @@ struct Volume {
     ended: Arc<AtomicBool>,
     merge: Option<VolumeMerge>,
     moved: bool,
-    /// The caller is detaching the serving: no new job is planned.
-    detaching: bool,
+    /// The caller is detaching the serving, or said that it no longer holds
+    /// the volume: no new job is planned.
+    closed: bool,
     /// When to ask next. Nothing: at the next change or call.
     due: Option<Instant>,
     blocked: Blocked,
@@ -287,7 +288,7 @@ impl Volume {
             ended: Arc::clone(served.ended),
             merge: None,
             moved: false,
-            detaching: false,
+            closed: false,
             due: Some(now),
             blocked: Blocked::No,
             waits_since: None,
@@ -472,6 +473,8 @@ pub struct Driver<L, H, R, U> {
     gate: Arc<HelperGate>,
     config: Config,
     volumes: Mutex<HashMap<Uuid, Volume>>,
+    /// Read and written under the lock of `volumes`.
+    planning_off: AtomicBool,
     /// Taken after `volumes`, never before it.
     rows: Arc<Rows>,
     /// The serving of a volume that `moved` named before the driver looked at
@@ -512,6 +515,7 @@ where
             gate,
             config,
             volumes: Mutex::default(),
+            planning_off: AtomicBool::new(false),
             rows: Arc::default(),
             moved_early: Mutex::default(),
             running: Mutex::default(),
@@ -564,6 +568,24 @@ where
         }
     }
 
+    /// Stops or resumes the planning of new jobs, for all volumes. Open jobs
+    /// go on either way. Once this returns with `false`, no new job is
+    /// written. Kept in memory: a caller that wants it off after a start of the
+    /// process calls this before `run`.
+    pub fn set_planning(&self, on: bool) {
+        let mut state = self.state();
+        self.planning_off.store(!on, Ordering::Relaxed);
+        if on {
+            // A volume with a job keeps the wait of its retry.
+            for volume in state.values_mut() {
+                if volume.job().is_none() && volume.due.is_none() {
+                    volume.due = Some(Instant::now());
+                }
+            }
+            self.called.notify_one();
+        }
+    }
+
     /// Why the merge of `volume` is stuck, if its alarm held at the last look.
     pub fn stuck(&self, volume: Uuid) -> Option<Reason> {
         self.state().get(&volume).and_then(|v| v.alarm.stuck())
@@ -598,9 +620,13 @@ where
         Ok(())
     }
 
+    /// The caller no longer holds the volume. No new job is planned for the
+    /// serving `epoch`.
     pub fn refused(&self, volume: Uuid, epoch: u64, merged: Uuid) -> Result<(), Error> {
-        self.answer(volume, epoch, |_, _, merge| {
-            merge.refused(merged).map(|_| true)
+        self.answer(volume, epoch, |_, closed, merge| {
+            merge.refused(merged)?;
+            *closed = true;
+            Ok(true)
         })
     }
 
@@ -629,14 +655,14 @@ where
     /// runs can still write the merged file. An offer must be answered first.
     pub fn detach(&self, volume: Uuid, epoch: u64) -> Result<Detach, Error> {
         let mut found = Detach::NotYet;
-        self.answer(volume, epoch, |_, detaching, merge| {
+        self.answer(volume, epoch, |_, closed, merge| {
             let before = merge.job();
             let done = match merge.drop_job() {
                 Ok(_) => merge.job().is_none(),
                 Err(pplx_space_disk_merge::Error::DropAfterMove) => true,
                 Err(error) => return Err(error),
             };
-            *detaching = true;
+            *closed = true;
             if done {
                 found = self.rows.answer(volume);
             }
@@ -709,13 +735,13 @@ where
             merge: Some(merge),
             alarm,
             due,
-            detaching,
+            closed,
             ..
         } = found
         else {
             return Err(Error::NotTakenUp { volume });
         };
-        if call(alarm, detaching, merge)? {
+        if call(alarm, closed, merge)? {
             *due = Some(Instant::now());
             self.called.notify_one();
         }
@@ -884,7 +910,8 @@ where
         let Some(merge) = &mut volume.merge else {
             return;
         };
-        if volume.detaching && before.is_none() {
+        let planning_off = self.planning_off.load(Ordering::Relaxed);
+        if (volume.closed || planning_off) && before.is_none() {
             volume.blocked = Blocked::No;
             volume.due = None;
             return;
@@ -960,10 +987,17 @@ where
             rows: Arc::clone(&self.rows),
         };
         let until = Instant::now() + kind.limit();
+        let ended = Arc::clone(&volume.ended);
         let act = async move {
-            let done = tokio::time::timeout(kind.limit(), act.run(&ports, &ports, &ports))
-                .await
-                .ok();
+            // The task can first run after its serving ended. The act is then
+            // dropped unrun, and its result is not put back: the flag stays set.
+            let done = if ended.load(Ordering::Acquire) {
+                None
+            } else {
+                tokio::time::timeout(kind.limit(), act.run(&ports, &ports, &ports))
+                    .await
+                    .ok()
+            };
             let failure = *ports.failure.lock().unwrap_or_else(PoisonError::into_inner);
             Ended {
                 volume: id,
@@ -1071,7 +1105,21 @@ where
         let (Some(merge), Some(done)) = (&mut volume.merge, done) else {
             tracing::warn!(volume = %id, act = ?kind, "an act of a merge ran past its limit");
             volume.alarm.failed(reason);
-            volume.after(FIRST_WAIT);
+            // A build, a register and an upload counted their try when they
+            // were handed out. A clear counts its try by its outcome.
+            let mut wait = FIRST_WAIT;
+            if kind == Kind::Clear
+                && let Some(merge) = &mut volume.merge
+            {
+                match merge.clear_unanswered() {
+                    Ok(Some(tries)) => wait = backoff(tries),
+                    Ok(None) => {}
+                    Err(error) => {
+                        tracing::warn!(volume = %id, %error, "a try of a clear was not counted");
+                    }
+                }
+            }
+            volume.after(wait);
             return;
         };
         let committed = merge.commit(done);

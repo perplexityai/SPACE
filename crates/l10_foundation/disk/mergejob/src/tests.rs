@@ -190,8 +190,14 @@ async fn a_clear_with_no_answer_raises_the_alarm() {
     pass(120 * MINUTE).await;
     assert_eq!(process.driver.stuck(one), Some(Reason::ClearWaits));
     process.stop().await;
-    // It goes on asking, and plans no new job meanwhile.
-    assert!(world.times(one, Call::Clear).len() > 20);
+    // It goes on asking, later and later, and plans no new job meanwhile.
+    // Each gap is the minute the call may take and the wait after it.
+    let gaps: Vec<u64> = world
+        .times(one, Call::Clear)
+        .windows(2)
+        .map(|pair| (pair[1] - pair[0]).as_secs() / 60)
+        .collect();
+    assert_eq!(gaps[..6], [2, 3, 5, 9, 16, 16]);
     assert_eq!(world.times(one, Call::Build).len(), 1);
 }
 

@@ -14,7 +14,7 @@ use uuid::Uuid;
 
 use crate::{
     BuildOutcome, BuildRequest, EXIT_BAD_REQUEST, EXIT_BUILT, EXIT_FAILED, EXIT_LOW_GAIN,
-    EXIT_MISMATCH, HelperError, JOB_FILE, LayerFiles, LeastGain, MAX_LAYERS, Opened, SourceLayer,
+    EXIT_MISMATCH, HelperError, JOB_FILE, LayerFiles, LeastGain, MAX_LAYERS, SourceLayer,
     build_outcome, merged_file_name, read_request, run_helper, write_request,
 };
 
@@ -77,19 +77,13 @@ fn joined(run: &[PathBuf]) -> Result<Vec<u8>, String> {
 impl LayerFiles for Files {
     type Source = PathBuf;
 
-    fn open(&self, directory: &Path, layer: &SourceLayer) -> Result<Opened<PathBuf>, String> {
+    fn open(&self, directory: &Path, layer: &SourceLayer) -> Result<PathBuf, String> {
         self.check(At::Open)?;
         let own = layer.file.as_ref().map(|file| directory.join(file));
-        Ok(match own.filter(|path| path.exists()) {
-            Some(source) => Opened {
-                source,
-                from_store: false,
-            },
-            None => Opened {
-                source: self.store.join(layer.key.as_ref().ok_or("no key")?),
-                from_store: true,
-            },
-        })
+        match own.filter(|path| path.exists()) {
+            Some(source) => Ok(source),
+            None => Ok(self.store.join(layer.key.as_ref().ok_or("no key")?)),
+        }
     }
 
     fn digest(&self, source: &PathBuf) -> Result<String, String> {
@@ -447,12 +441,16 @@ fn a_layer_from_the_store_must_have_its_digest() {
 }
 
 #[test]
-fn a_file_of_the_node_is_not_hashed() {
-    let mut case = Case::new();
-    // Would not match, if anything read it.
-    case.request.run[0].digest = Some(sha(b"something else"));
+fn a_file_of_the_node_must_have_its_digest() {
+    let case = Case::new();
     case.assert_built();
-    assert_eq!(case.files.digests.get(), 1);
+    assert_eq!(case.files.digests.get(), 2);
+
+    let case = Case::new();
+    fs::write(case.path("1.layer"), b"other bytes").unwrap();
+    let reason = case.reason();
+    assert!(reason.contains(&id(1).to_string()), "{reason}");
+    assert_eq!(case.files.builds.get(), 0);
 }
 
 #[test]
@@ -796,7 +794,7 @@ fn a_reason_is_one_short_line() {
     struct Loud;
     impl LayerFiles for Loud {
         type Source = ();
-        fn open(&self, _: &Path, _: &SourceLayer) -> Result<Opened<()>, String> {
+        fn open(&self, _: &Path, _: &SourceLayer) -> Result<(), String> {
             Err("\n\u{e9}".repeat(1000))
         }
         fn digest(&self, (): &()) -> Result<String, String> {

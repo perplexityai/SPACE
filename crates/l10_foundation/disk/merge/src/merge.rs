@@ -1053,6 +1053,19 @@ impl VolumeMerge {
         Ok(Committed::Cleared { refused })
     }
 
+    /// Writes that a clear which was handed out had no answer in time, and
+    /// gives how many have failed. `None` if no clear is owed.
+    pub fn clear_unanswered(&mut self) -> Result<Option<u32>, Error> {
+        let owed = |job: &Job| job.state == State::Dropping && job.register_asked;
+        let Some(mut job) = self.job.clone().filter(|job| !self.moved && owed(job)) else {
+            return Ok(None);
+        };
+        job.tries = job.tries.saturating_add(1);
+        let tries = job.tries;
+        self.store(job)?;
+        Ok(Some(tries))
+    }
+
     /// Writes that a try of the job's step starts.
     fn start_try(&mut self, mut job: Job) -> Result<(), Error> {
         job.tries = job.tries.saturating_add(1);

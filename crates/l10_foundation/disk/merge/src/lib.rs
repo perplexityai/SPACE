@@ -10,7 +10,7 @@ mod ports;
 pub use act::{Act, ActKind, ClearCall, Done, HelperGate, RegistryCall};
 pub use helper::{
     EXIT_BAD_REQUEST, EXIT_BUILT, EXIT_FAILED, EXIT_LOW_GAIN, EXIT_MISMATCH, HELPER_SUBCOMMAND,
-    HelperError, LayerFiles, Opened, build_outcome, read_request, run_helper, write_request,
+    HelperError, LayerFiles, build_outcome, read_request, run_helper, write_request,
 };
 pub use job::{JOB_FILE, Stage, merged_file_name, merged_temporary_name};
 pub use merge::{

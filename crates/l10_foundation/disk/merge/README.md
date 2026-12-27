@@ -106,7 +106,7 @@ The caller calls exactly one of `adopted`, `refused` or `not_taken` for each off
 
 `take_up` opens a volume after a start of the process. It needs the list before the list changes again, and whether the volume moved. If the run is no longer whole in the list, the job of a volume that did not move is dropped. `decide` does the same for a job that is not offered. A dropped job whose merged layer is in the list, after an offer that was given back had landed, is forgotten by `decide` with no clear, and its file stays. So is a stored job that had offered it: `decide` answers `Adopted`, and its file stays. For a job that never offered it, the list is the error `MergedNotOffered`. It also drops a planned job whose run now holds an unproven layer. A job file that cannot be read is an error. `discard` removes it on the caller's word, unless the caller says that the volume moved. A file of an older version, 1, 2 or 3, is refused as of an unknown version and no file changes: it and its merged file stay until such a `discard`, which removes the job file only. `discard` does not ask whose job it is: the job of another volume is dropped too, and the volume that the `OtherVolume` error names must take the job up to end it.
 
-Before a rollback to a build that writes version 1, 2 or 3, finish or give up every open job with the new build, wait until its job file is gone (`drop_job` and `discard` only start that, and a sent register still needs its clear answered), and then call `decide` for that volume no more: the older build cannot read version 4, and its `discard` removes the job file and can leave a merged file and a prepared row behind. The job file of a volume that moved stays. `pplx-space-disk-mergejob` calls `decide` itself, plans the next job as soon as one ends and has no call that stops only the planning, so with it a volume cannot be emptied of jobs this way, and a job file can be left for the older build.
+Before a rollback to a build that writes version 1, 2 or 3, finish or give up every open job with the new build, wait until its job file is gone (`drop_job` and `discard` only start that, and a sent register still needs its clear answered), and then call `decide` for that volume no more: the older build cannot read version 4, and its `discard` removes the job file and can leave a merged file and a prepared row behind. The job file of a volume that moved stays. `pplx-space-disk-mergejob` calls `decide` itself: stop its planning with `Driver::set_planning(false)` first, and keep the driver running until the job files are gone. A stored job waits for a seal to take its offer, and a held one for `drop_job`.
 
 The caller holds at most one `VolumeMerge` per directory at a time. A second `take_up` in one process makes a new object, which discards the result of an act of the first. While a build act of the first lives, the new one waits for it. That wait covers builds only: a register or an upload of the first does not hold the directory, so the new one can hand out the same call while the old one runs. A `discard` that removes a job file it cannot read does not stop a build that still runs, whose merged file can then be left with no job.
 
@@ -148,7 +148,7 @@ The other answers are `{"version":1,"outcome":"mismatch"}`, `{"version":1,"outco
 
 1. Check the request again. The directory must exist.
 2. Remove the temporary file `<file>.tmp`.
-3. Open each layer of the run, oldest first. A layer that was fetched from the store must have a digest, and the fetched file must have that digest. A file of the node is not hashed.
+3. Open each layer of the run, oldest first. Each must have a digest, and the opened file, whether the node's own or fetched from the store, must have that digest. This reads the run once more.
 4. With `least_gain`: plan. When the plan gains too little, remove a file under the final name and answer `low_gain`. Nothing is built.
 5. Build under the temporary name.
 6. Compare with the run. On a difference, remove the temporary file and a file under the final name, and answer `mismatch`.
@@ -176,7 +176,7 @@ Not here: the three steps on layer files (plan, build and compare) and the code 
 
 - The helper has no code for the three steps on layer files, and no code starts it. There is no real control plane call or upload. Only `pplx-space-disk-mergejob` calls the crate, and nothing calls that.
 - The newest layer and a layer that holds a point are never in a run, so no merge lowers the mappings in those.
-- A source read from the node's own file is not hashed. The job takes such a layer only when its digest is known, but nothing compares the file with it.
+- A source file is hashed once, before the build. A change of its bytes after that is not seen, as the compare reads the same file.
 - The job hands the size and the digest of the merged file to the upload and checks neither value itself. It checks only that the digest is 64 lower-case hex characters.
 - A planned job whose run gained a point is dropped before a build is handed out. After that it does not look at points again: the control plane refuses a register when it must, and the caller takes no offer whose run holds one.
 - It does not decide when to run or how long to wait between tries; `pplx-space-disk-mergejob` does.
