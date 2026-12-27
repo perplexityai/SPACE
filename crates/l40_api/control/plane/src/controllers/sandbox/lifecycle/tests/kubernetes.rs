@@ -394,138 +394,104 @@ async fn a_rolled_back_create_stops_counting_against_the_live_cap() -> TestResul
     Ok(())
 }
 
-/// A create the node gave up is removed pod first: while the API server
-/// rejects the pod's delete, the failed row and the retired execution naming
-/// the pod both stay, and once it accepts, the row goes. A failed row whose
-/// execution is still active, and a row its create still owns, aren't this
-/// path's to remove.
+/// A create its node gave up is `failed` and unplaced with its execution still
+/// active, so its rollback never loses the pod: while the API server rejects
+/// the pod's delete the row goes back to `failed`, a rollback that dies right
+/// after claiming the row leaves the execution that names the pod active, and
+/// once the delete is accepted the row goes.
 #[tokio::test(flavor = "current_thread")]
-async fn a_create_its_node_failed_keeps_its_row_until_the_pod_delete_is_accepted() -> TestResult {
+async fn a_create_its_node_failed_keeps_its_pod_findable_until_it_is_deleted() -> TestResult {
     use crate::controllers::substrate::kubernetes::test_fixtures::{
-        KubeRequest, kube_status, scripted_kube_client, substrate_with_store_and_client,
+        KubeReply, KubeRequest, kube_status, scripted_kube_client, substrate_with_store_and_client,
     };
     use hyper::http::{Method, StatusCode};
     use pplx_space_db_test_fixtures::pg_test_db;
-    use pplx_space_sandbox_store::create::CreateRollbackFence;
+    use pplx_space_sandbox_store::create::{CreateRollbackFence, claim_failed_create_for_delete};
     use pplx_space_sandbox_store::k8s_executions::{
-        claim::insert_creating_claim, inactive_pod_names,
+        active_execution_status, claim::insert_creating_claim,
     };
 
     let db = pg_test_db().await?;
     let pool = &db.pool;
     let dbh = Db::from(pool.clone());
-    let seed = async |lifecycle: &str, pod: &str, retired: bool| {
-        let id = SandboxId::new();
-        pplx_space_sandbox_test_fixtures::insert_unplaced_k8s_sandbox(pool, id, lifecycle).await?;
-        insert_creating_claim(pool, id, 1, pod, "space").await?;
-        if retired {
-            sqlx::query(sql!(
-                "UPDATE sandbox_k8s_executions
-                    SET active = FALSE, state = 'replaced', terminated_at = clock_timestamp()
-                  WHERE sandbox_id = $1"
-            ))
-            .bind(id)
-            .execute(pool)
-            .await?;
-        }
-        let row = pplx_space_sandbox_store::get(&dbh, id)
-            .await?
-            .ok_or("no row")?;
-        pplx_space_db_test_fixtures::TestDbResult::Ok((id, row.created_at))
+    let id = SandboxId::new();
+    pplx_space_sandbox_test_fixtures::insert_unplaced_k8s_sandbox(pool, id, "failed").await?;
+    insert_creating_claim(pool, id, 1, "sbx-given-up", "space").await?;
+    let created_at = pplx_space_sandbox_store::get(&dbh, id)
+        .await?
+        .ok_or("no row")?
+        .created_at;
+    let fence = CreateRollbackFence {
+        created_at,
+        active_node_id: None,
+        restore_lease_token: None,
+        execution_generation: None,
+        activation_attempt_id: None,
+        only_failed: true,
     };
-    let lifecycle = async |id| -> TestResult<Option<String>> {
+    let lifecycle = async || -> TestResult<Option<String>> {
         Ok(pplx_space_sandbox_store::get(&dbh, id)
             .await?
             .map(|row| row.lifecycle))
     };
+    let active_pod = async || -> TestResult<Option<String>> {
+        Ok(active_execution_status(pool, id, 0)
+            .await?
+            .map(|row| row.pod_name))
+    };
     let controller = |status| {
-        let (client, log) = scripted_kube_client(move |_| kube_status(status, "Scripted"));
+        let (client, log) = scripted_kube_client(move |request| {
+            if request.method != Method::GET {
+                return kube_status(status, "Scripted");
+            }
+            KubeReply::Json(
+                StatusCode::OK,
+                serde_json::json!({
+                    "apiVersion": "v1",
+                    "kind": "Pod",
+                    "metadata": {"name": "sbx-given-up", "namespace": "space", "uid": "uid-given-up"},
+                    "status": {"phase": "Pending"},
+                }),
+            )
+        });
         let substrate = substrate_with_store_and_client(pool.clone(), client);
         (SandboxController::new(kubernetes(substrate)), log)
     };
-
-    let fence = |created_at| CreateRollbackFence {
-        created_at,
-        active_node_id: None,
-        restore_lease_token: None,
-        execution_generation: Some(1),
-        activation_attempt_id: None,
-        only_failed: true,
-    };
     let deletes_pod =
         |r: &KubeRequest| r.method == Method::DELETE && r.path.ends_with("/sbx-given-up");
+
     let (rejecting, rejected) = controller(StatusCode::INTERNAL_SERVER_ERROR);
-    let (id, created_at) = seed("failed", "sbx-given-up", true).await?;
-    let changed_at = async || -> TestResult<Option<time::OffsetDateTime>> {
-        Ok(pplx_space_sandbox_store::get(&dbh, id)
-            .await?
-            .map(|row| row.lifecycle_changed_at))
-    };
-    let failed_at = changed_at().await?;
-    assert_eq!(
-        rejecting
-            .remove_node_failed_create(&dbh, id, fence(created_at))
-            .await,
-        Some(false)
+    assert!(
+        !rejecting
+            .rollback_created_sandbox_fenced(&dbh, id, fence)
+            .await
     );
     assert!(rejected.lock().unwrap().iter().any(deletes_pod));
-    assert_eq!(lifecycle(id).await?.as_deref(), Some("failed"));
-    // The row never left `failed`: a claim put back would have moved the clock.
-    assert_eq!(changed_at().await?, failed_at);
-    assert_eq!(inactive_pod_names(pool, id).await?, ["sbx-given-up"]);
+    assert_eq!(lifecycle().await?.as_deref(), Some("failed"));
+    assert_eq!(active_pod().await?.as_deref(), Some("sbx-given-up"));
 
-    let (accepting, accepted) = controller(StatusCode::OK);
-    assert_eq!(
-        accepting
-            .remove_node_failed_create(&dbh, id, fence(created_at))
-            .await,
-        Some(true)
-    );
-    assert_eq!(lifecycle(id).await?, None);
-    assert!(accepted.lock().unwrap().iter().any(deletes_pod));
-
-    let (untouched, requests) = controller(StatusCode::NOT_FOUND);
-    for (stored, pod, retired) in [
-        ("failed", "sbx-still-active", false),
-        ("creating", "sbx-owned", true),
-    ] {
-        let (id, created_at) = seed(stored, pod, retired).await?;
-        // An older retired execution doesn't make an active one removable.
-        sqlx::query(sql!(
-            "INSERT INTO sandbox_k8s_executions
-                    (sandbox_id, generation, pod_name, pod_namespace, state, active, terminated_at)
-             VALUES ($1, 0, $2, 'space', 'replaced', FALSE, clock_timestamp())"
-        ))
-        .bind(id)
-        .bind(format!("{pod}-older"))
-        .execute(pool)
-        .await?;
-        assert_eq!(
-            untouched
-                .remove_node_failed_create(&dbh, id, fence(created_at))
-                .await,
-            None
-        );
-        assert_eq!(lifecycle(id).await?.as_deref(), Some(stored));
-    }
-    // A successor's execution, though retired, isn't this create's to remove.
-    let (id, created_at) = seed("failed", "sbx-superseded", true).await?;
+    // The claim commits before the pod's delete is sent.
+    let mut tx = dbh.begin().await?;
+    let claim = claim_failed_create_for_delete(&mut tx, id, fence, None).await?;
+    tx.commit().await?;
+    assert!(claim.is_some());
+    assert_eq!(lifecycle().await?.as_deref(), Some("deleting"));
+    assert_eq!(active_pod().await?.as_deref(), Some("sbx-given-up"));
     sqlx::query(sql!(
-        "INSERT INTO sandbox_k8s_executions
-                (sandbox_id, generation, pod_name, pod_namespace, state, active, terminated_at)
-         VALUES ($1, 2, 'sbx-successor', 'space', 'replaced', FALSE, clock_timestamp())"
+        "UPDATE sandboxes SET lifecycle = 'failed' WHERE id = $1"
     ))
     .bind(id)
     .execute(pool)
     .await?;
-    assert_eq!(
-        untouched
-            .remove_node_failed_create(&dbh, id, fence(created_at))
-            .await,
-        None
+
+    let (accepting, accepted) = controller(StatusCode::OK);
+    assert!(
+        accepting
+            .rollback_created_sandbox_fenced(&dbh, id, fence)
+            .await
     );
-    assert_eq!(lifecycle(id).await?.as_deref(), Some("failed"));
-    assert!(requests.lock().unwrap().is_empty());
+    assert!(accepted.lock().unwrap().iter().any(deletes_pod));
+    assert_eq!(lifecycle().await?, None);
     Ok(())
 }
 

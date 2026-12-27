@@ -810,7 +810,8 @@ async fn port_exposures(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<Vec<
 /// execution count can't stand in for that. The move unplaces the row, clears
 /// `active_node_id`, backfills an empty `target_node_id` from it, retires the
 /// execution (`replaced`, or `suspended` for a suspended target, since this
-/// publishes with abandoned-restore retirement disabled), and
+/// publishes with abandoned-restore retirement disabled) unless it failed a
+/// create, whose cleanup needs it active and not `running`, and
 /// resets the observation of open port exposures only. The candidate query
 /// compares the lifecycle trimmed and lower-cased, so a padded `quarantined`
 /// is refused like the canonical one. It also reads the normalized lifecycle
@@ -869,20 +870,20 @@ async fn activation_rollback_receipt_converges_its_target_out_of_every_live_life
         let mut expected = before.clone();
         let mut expected_exposures = exposures_before.clone();
         if converges {
-            expected.lifecycle = match (target, stored, command_ready_pending) {
-                ("created", "creating", _) | ("created", "started", true) => "failed",
-                _ => target,
-            }
-            .to_owned();
+            let fails_create =
+                target == "created" && (stored == "creating" || command_ready_pending);
+            expected.lifecycle = if fails_create { "failed" } else { target }.to_owned();
             expected.placement = "unplaced".to_owned();
             expected.active_node_id = None;
             expected.target_node_id = Some(node_id);
-            expected.execution_active = Some(false);
+            // A failed create's cleanup finds the pod through its execution,
+            // which goes back to an unfinished first activation.
+            expected.execution_active = Some(fails_create);
             expected.execution_state = Some(
-                if target == "suspended" {
-                    "suspended"
-                } else {
-                    "replaced"
+                match target {
+                    _ if fails_create => "created",
+                    "suspended" => "suspended",
+                    _ => "replaced",
                 }
                 .to_owned(),
             );

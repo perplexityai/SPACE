@@ -94,8 +94,10 @@ Inspect a running process with `GET /v1/sandboxes/{sandbox_id}/processes/{proces
 
 When a worker gives up a Kubernetes sandbox's first start, the control plane
 marks the sandbox `failed`. A create that is still running then deletes the pod
-and the sandbox. If the create has already returned, or can't delete the pod, the
-sandbox stays `failed`: delete it like any other failed sandbox.
+and the sandbox. If the create has already returned, or can't delete the pod,
+the cluster controller's failed-sandbox cleanup, which is on by default, removes
+the pod later, and the sandbox stays `failed`: delete it like any other failed
+sandbox.
 
 Older releases stored `created` instead. Nothing retries or ages out such a row,
 and the API reports it as `creating`. Upgrading doesn't change existing rows,

@@ -1135,73 +1135,6 @@ fn pool_attempt_resources(pool_shape: Option<PooledExecutionPoolShape>) -> Sandb
 }
 
 impl SandboxController {
-    /// Remove a create its node already gave up: the rollback receipt failed
-    /// the row and retired the execution while this create still ran. `None`
-    /// when the row isn't one, otherwise whether it is gone.
-    ///
-    /// That retired execution is the only record of the pod, and the
-    /// substrate's own pod delete is best effort, so the pod's delete must be
-    /// accepted before the row is claimed. Recovery of an interrupted delete
-    /// reads active executions only, so a claim made first could lose the pod
-    /// if this process died. If the pod can't be deleted, the row stays
-    /// `failed` and a later delete finds the pod through it. A failed row
-    /// whose execution is still active is left to the failed-sandbox cleanup,
-    /// which may have to reach its node.
-    pub(super) async fn remove_node_failed_create(
-        &self,
-        db: &Db,
-        sandbox_id: SandboxId,
-        fence: sandbox_store::create::CreateRollbackFence,
-    ) -> Option<bool> {
-        use crate::controllers::substrate::SubstrateAdapter;
-        let fence = sandbox_store::create::CreateRollbackFence {
-            only_failed: true,
-            ..fence
-        };
-        let given_up: Result<bool, DbError> = async {
-            let row = sandbox_store::get(db, sandbox_id)
-                .await
-                .map_err(sandbox_store_db_error)?;
-            // A later execution, even a retired one, belongs to a successor.
-            if let Some(generation) = fence.execution_generation {
-                let mut tx = db.begin().await?;
-                if sandbox_store::create::has_k8s_execution_after(&mut tx, sandbox_id, generation)
-                    .await?
-                {
-                    return Ok(false);
-                }
-            }
-            Ok(row
-                .is_some_and(|row| sandbox_store::create::create_rollback_row_matches(&row, fence))
-                && sandbox_store::k8s_executions::active_execution_status(db, sandbox_id, 0)
-                    .await?
-                    .is_none()
-                && !sandbox_store::k8s_executions::inactive_pod_names(db, sandbox_id)
-                    .await?
-                    .is_empty())
-        }
-        .await;
-        match given_up {
-            Ok(true) => {}
-            Ok(false) => return None,
-            Err(error) => {
-                tracing::warn!(%sandbox_id, %error, "failed to read a failed create before removing it");
-                return None;
-            }
-        }
-        // This delete takes whatever execution the sandbox has. Only this
-        // create, which is done with the substrate, could give a `failed` row a
-        // new one: starts and restores refuse that lifecycle.
-        if let Err(error) = self.lifecycle.substrate.delete_execution(sandbox_id).await {
-            tracing::warn!(%sandbox_id, %error, "failed to delete a failed create's pod; keeping its row");
-            return Some(false);
-        }
-        Some(
-            self.rollback_created_sandbox_fenced(db, sandbox_id, fence)
-                .await,
-        )
-    }
-
     pub async fn list_responses(
         &self,
         db: &Db,
@@ -2037,9 +1970,12 @@ impl SandboxController {
                     "failed to delete sandbox row after substrate create failure",
                 )
                 .await
+                    // The node can give the create up, which fails its row,
+                    // while this waits. The rollback claims a row this create
+                    // inserted only once it is `failed`.
                     || (restore_operation_id.is_none()
                         && self
-                            .remove_node_failed_create(
+                            .rollback_created_sandbox_fenced(
                                 db,
                                 sandbox_uuid,
                                 sandbox_store::create::CreateRollbackFence {
@@ -2051,8 +1987,7 @@ impl SandboxController {
                                     only_failed: true,
                                 },
                             )
-                            .await
-                            .unwrap_or(false));
+                            .await);
                 // With the row gone, this create did NOT leave node work
                 // converging (a timeout here failed the substrate's preserve
                 // check, e.g. the pod never scheduled), so strip any retry
@@ -2090,24 +2025,8 @@ impl SandboxController {
                 only_failed,
             }
         };
-        // The node can give the create up after the substrate reported it, too.
-        let rb_and_release = |f, l| async move {
-            if restore_operation_id.is_none()
-                && let Some(removed) = self
-                    .remove_node_failed_create(db, outcome_sandbox_uuid, f)
-                    .await
-            {
-                if !removed {
-                    self.lifecycle
-                        .substrate
-                        .complete_activation_lease(outcome_sandbox_uuid, l)
-                        .await;
-                }
-                return removed;
-            }
-            self.rollback_created_and_release_lease(db, outcome_sandbox_uuid, f, l)
-                .await
-        };
+        let rb_and_release =
+            |f, l| self.rollback_created_and_release_lease(db, outcome_sandbox_uuid, f, l);
         let complete_lease = |l| {
             self.lifecycle
                 .substrate
@@ -2378,14 +2297,16 @@ impl SandboxController {
             && !outcome.command_ready
             && sandbox.lifecycle == pplx_space_sandbox_model::SandboxLifecycle::Failed.as_str()
         {
+            // This create's lease is complete, which can clear the attempt the
+            // fence would compare. The generation is enough: starts and
+            // restores refuse a `failed` row.
             let removed = self
-                .remove_node_failed_create(
+                .rollback_created_sandbox_fenced(
                     db,
                     outcome_sandbox_uuid,
-                    mk_rollback_fence(execution_generation, activation_attempt_id, true),
+                    mk_rollback_fence(execution_generation, None, true),
                 )
-                .await
-                .unwrap_or(false);
+                .await;
             let message = "the sandbox failed before its guest was ready; retry";
             emit_create_sandbox_event(
                 outcome.sandbox_id,

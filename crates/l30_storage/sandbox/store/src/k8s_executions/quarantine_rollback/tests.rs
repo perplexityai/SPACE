@@ -349,14 +349,29 @@ async fn fail_rolled_back_create_moves_only_a_row_on_its_node_and_ends_the_creat
         ("deleting", node_id, false),
     ] {
         let (sandbox_id, _, attempt) = seed(pool, node_id, lifecycle).await?;
-        assert!(retire_rolled_back_execution(pool, sandbox_id, 4, "replaced", attempt).await?);
         let before = read(sandbox_id).await?;
         let mut tx = pool.begin().await?;
         let failed =
             crate::quarantine::fail_rolled_back_create(&mut *tx, reporting_node, sandbox_id)
                 .await?;
+        if failed {
+            super::reopen_failed_create_activation(&mut *tx, sandbox_id, 4, attempt).await?;
+        }
         tx.commit().await?;
         assert_eq!(failed, fails, "{lifecycle}");
+        // A first activation that never finished: the sweep then removes the
+        // pod even if kubelet boots it again.
+        let swept = crate::k8s_executions::first_activation(
+            pool,
+            sandbox_id,
+            pplx_space_node_model::SubstrateKind::Kubernetes,
+        )
+        .await?;
+        assert_eq!(
+            swept.is_some_and(|first| first.first_activation_unfinished),
+            fails,
+            "{lifecycle}"
+        );
         let expected = if fails {
             ("failed".to_owned(), None, Some(node_id))
         } else {

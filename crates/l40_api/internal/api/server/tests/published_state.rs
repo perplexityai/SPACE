@@ -4093,7 +4093,7 @@ async fn activation_rollback_receipts_converge_stable_targets_with_attempt_fence
             "creating",
             SandboxQuarantineReasonCode::CreateInterrupted,
             Source::Missing,
-            "replaced",
+            "creating",
         ),
         (
             "stopped",
@@ -4241,12 +4241,10 @@ async fn activation_rollback_receipts_converge_stable_targets_with_attempt_fence
         .await?;
         tx.commit().await?;
         assert_eq!(outcome.post_commit_events.len(), 1);
-        // A create the node gave up is a failed sandbox.
-        let resting = if target == "created" {
-            "failed"
-        } else {
-            target
-        };
+        // A create the node gave up is a failed sandbox, whose cleanup finds
+        // the pod through the execution it leaves active.
+        let fails_create = target == "created";
+        let resting = if fails_create { "failed" } else { target };
         assert_eq!(sandbox_lifecycle(&db.pool, sandbox_id).await?, resting);
         let record = sandbox_record(&db.pool, sandbox_id).await?;
         assert_eq!(record.placement, "unplaced");
@@ -4255,7 +4253,7 @@ async fn activation_rollback_receipts_converge_stable_targets_with_attempt_fence
         let execution = execution_at(&db.pool, sandbox_id, 7).await?;
         let (active, execution_state, pod_ip) =
             (execution.active, execution.state, execution.pod_ip);
-        assert!(!active);
+        assert_eq!(active, fails_create);
         let expected_state = match execution_state_after {
             REPLACED_IF_ENABLED if retirement.is_enabled() => "replaced",
             REPLACED_IF_ENABLED => "suspended",
@@ -4275,7 +4273,7 @@ async fn activation_rollback_receipts_converge_stable_targets_with_attempt_fence
                 "{reason_code} {source:?} {retirement:?}"
             );
         }
-        assert!(pod_ip.is_none());
+        assert_eq!(pod_ip.is_some(), fails_create);
 
         let mut tx = Db::from(db.pool.clone()).begin().await?;
         let replay =

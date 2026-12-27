@@ -137,12 +137,15 @@ where
 /// failed. **Observed projection**: the node reported it gave up the
 /// activation.
 ///
-/// It guards, and relies on its caller, exactly as
-/// [`converge_activation_rollback`] does: the row is still on `node_id`,
-/// outside the `quarantined`, `deleted` and `deleting` lifecycles, and no
-/// runtime-upgrade dispatch is unsettled; the caller has locked the row and
-/// retired the exact execution the receipt names. `false` is lost ownership,
-/// and the caller rolls back. The caller must pass its open transaction.
+/// It guards the row as [`converge_activation_rollback`] does: still on
+/// `node_id`, outside the `quarantined`, `deleted` and `deleting` lifecycles,
+/// with no unsettled runtime-upgrade dispatch. Fencing the receipt's exact
+/// execution belongs to the caller, whose
+/// [`crate::k8s_executions::quarantine_rollback::lock_activation_rollback_candidates`]
+/// selection holds the row and its active execution `FOR UPDATE` in the same
+/// transaction. That execution must stay active: cleanup of a `failed` row
+/// finds the pod through it. `false` when the row no longer matches, and
+/// nothing changes. The caller must pass its open transaction.
 pub async fn fail_rolled_back_create<C>(
     tx: &mut C,
     node_id: NodeId,

@@ -407,8 +407,11 @@ fn skip_non_canonical_stored_lifecycle(
 /// capture.
 ///
 /// The row converges to [`ActivationRollbackCandidate::target_lifecycle`].
-/// A failed create keeps its retired execution, which names the pod: the
-/// create still waiting for it, or a later delete, finds the pod through it.
+/// A failed create's execution stays active. Every cleanup of a `failed` row
+/// finds the pod through its active execution: the rollback of the create
+/// still waiting for it, the recovery of an interrupted delete, and the
+/// transient lifecycle sweeper. The row is unplaced, so the same receipt
+/// published again no longer selects it.
 pub(super) async fn apply_activation_rollback_candidates(
     conn: &mut Tx<'_>,
     node_id: NodeId,
@@ -417,6 +420,29 @@ pub(super) async fn apply_activation_rollback_candidates(
 ) -> Result<Vec<ActivationRollbackCandidate>, Status> {
     let mut applied = Vec::with_capacity(candidates.len());
     for candidate in candidates {
+        if candidate.fails_create() {
+            let failed = pplx_space_sandbox_store::quarantine::fail_rolled_back_create(
+                &mut *conn,
+                node_id,
+                candidate.sandbox_id,
+            )
+            .await
+            .map_err(|error| Status::internal(format!("fail rolled back create: {error}")))?;
+            if !failed {
+                continue;
+            }
+            pplx_space_sandbox_store::k8s_executions::quarantine_rollback::reopen_failed_create_activation(
+                &mut *conn,
+                candidate.sandbox_id,
+                candidate.execution_generation,
+                candidate.activation_attempt_id,
+            )
+            .await
+            .map_err(|error| Status::internal(format!("reopen failed create activation: {error}")))?;
+            invalidate_rollback_port_state(&mut *conn, candidate.sandbox_id).await?;
+            applied.push(candidate);
+            continue;
+        }
         let restore = candidate.target_state == SandboxTransitionTargetState::Suspended;
         let retires_restore = restore
             && retirement.is_enabled()
@@ -448,12 +474,7 @@ pub(super) async fn apply_activation_rollback_candidates(
             continue;
         }
 
-        pplx_space_sandbox_store::port_exposures::invalidate_open_observations(
-            &mut *conn,
-            candidate.sandbox_id,
-        )
-        .await
-        .map_err(|error| Status::internal(format!("invalidate rollback port state: {error}")))?;
+        invalidate_rollback_port_state(&mut *conn, candidate.sandbox_id).await?;
         // A stay-stopped runtime upgrade's boot ran on the disk where it
         // already lies, and its rollback leaves the sandbox `stopped` there.
         // Unplacing it would leave a `stopped` row no node is recorded as
@@ -466,23 +487,14 @@ pub(super) async fn apply_activation_rollback_candidates(
             applied.push(candidate);
             continue;
         }
-        let converged = if candidate.fails_create() {
-            pplx_space_sandbox_store::quarantine::fail_rolled_back_create(
-                &mut *conn,
-                node_id,
-                candidate.sandbox_id,
-            )
-            .await
-        } else {
-            pplx_space_sandbox_store::quarantine::converge_activation_rollback(
-                &mut *conn,
-                node_id,
-                candidate.sandbox_id,
-                candidate.target_state,
-                retires_restore,
-            )
-            .await
-        }
+        let converged = pplx_space_sandbox_store::quarantine::converge_activation_rollback(
+            &mut *conn,
+            node_id,
+            candidate.sandbox_id,
+            candidate.target_state,
+            retires_restore,
+        )
+        .await
         .map_err(|error| Status::internal(format!("converge activation rollback: {error}")))?;
         if !converged {
             return Err(Status::aborted(format!(
@@ -493,6 +505,16 @@ pub(super) async fn apply_activation_rollback_candidates(
         applied.push(candidate);
     }
     Ok(applied)
+}
+
+async fn invalidate_rollback_port_state(
+    conn: &mut Tx<'_>,
+    sandbox_id: SandboxId,
+) -> Result<(), Status> {
+    pplx_space_sandbox_store::port_exposures::invalidate_open_observations(conn, sandbox_id)
+        .await
+        .map_err(|error| Status::internal(format!("invalidate rollback port state: {error}")))?;
+    Ok(())
 }
 
 /// Clear an sbx-manager-authored pause failure after the same node publishes a
