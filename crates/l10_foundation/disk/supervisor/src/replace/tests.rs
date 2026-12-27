@@ -2764,3 +2764,22 @@ async fn a_rest_that_the_program_does_not_know_leaves_no_intent() {
     let record = rig.record(spec.id).unwrap();
     assert!(!record.rest_asked && !record.at_rest, "{record:?}");
 }
+
+#[tokio::test]
+async fn a_rest_waits_for_a_sync_of_an_earlier_serve_of_its_write_file() {
+    let rig = Rig::new();
+    let (supervisor, _) = rig.start().await;
+    let spec = rig.spec(1);
+    supervisor.serve(spec.clone()).await.unwrap();
+    let old = held_sync(&rig, &supervisor, spec.id).await;
+    supervisor.stop(spec.id, StopMode::Forced).await.unwrap();
+    supervisor.serve_again(spec.clone()).await.unwrap();
+    let (one, volume) = (supervisor.clone(), spec.id);
+    let rest = tokio::spawn(async move { one.rest(volume, 10 * SECOND).await });
+    tokio::time::sleep(SECOND / 5).await;
+    assert!(!rest.is_finished());
+    fail_the_held_sync(&rig, old).await;
+    let rested = rest.await.unwrap().unwrap();
+    assert_eq!(rested, Rested::Failed(FailReason::FlushFailed));
+    assert!(!rig.record(volume).unwrap().at_rest);
+}
