@@ -15,10 +15,12 @@
 // (https://github.com/kvcache-ai/AgentENV). Copyright (c) 2026 AgentENV. MIT License:
 // see LICENSE-AgentENV.txt in this crate. Modified for SPACE by Perplexity AI.
 use super::helper::*;
+use super::read_plan::read_mappings;
+use super::readonly::read_step;
 use super::types::*;
-use crate::lsmt_file::error::{Context, FileError, Result, bail, ensure};
+use crate::lsmt_file::error::{Context, FileError, Result, SparseMappingError, bail, ensure};
 use async_trait::async_trait;
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use std::cmp::min;
 use std::collections::{BTreeMap, BTreeSet};
 use std::mem::size_of;
@@ -31,7 +33,7 @@ use zerocopy::little_endian::U64;
 use zerocopy::{FromBytes, IntoBytes};
 
 use crate::lsmt_file::io::vfile_io::{
-    DirectRead, DirectWrite, FileReader, FileWriter, read_exact, write_exact, write_exact_bytes,
+    DirectRead, DirectWrite, FileReader, FileWriter, write_exact, write_exact_bytes,
 };
 use crate::lsmt_file::io::virtual_file::VirtualFile;
 use crate::lsmt_file::readonly::LSMTReadOnlyFile;
@@ -46,6 +48,10 @@ use crate::lsmt_index::index::{
 /// this is the largest multiple of 4096 that is at most that many sectors.
 const MAX_IO_SIZE_LIMIT: usize =
     Segment::MAX_LENGTH as usize * ALIGNMENT_USIZE / ALIGNMENT_4K * ALIGNMENT_4K;
+
+/// Not in the ported source, which reads one mapping at a time: the most reads of layers
+/// that one step of a read waits for at the same time.
+const MAX_CONCURRENT_STEP_READS: usize = 8;
 
 // The size that `open` and `create` start with is inside the limit.
 const _: () = assert!(MAX_IO_SIZE <= MAX_IO_SIZE_LIMIT);
@@ -373,6 +379,33 @@ impl AsyncWriteback {
             state.inflight.store(false, Ordering::Release);
         });
     }
+}
+
+/// A backed record of a sparse upper names the place of its own sector, after the header
+/// block, and ends inside the image of `image` sectors. The extents that stand for the
+/// records of an upper without an index file give such places by their construction.
+fn check_sparse_mapping(m: &SegmentMapping, image: u64) -> Result<(), SparseMappingError> {
+    let logical = m.offset();
+    if logical
+        .checked_add(u64::from(m.length()))
+        .is_none_or(|end| end > image)
+    {
+        return Err(SparseMappingError::PastImage {
+            logical,
+            sectors: m.length(),
+            image,
+        });
+    }
+    // No overflow: `logical` is inside the image, whose sectors are bytes of a `u64`.
+    let expected = HEADER_SIZE / ALIGNMENT + logical;
+    if m.moffset != expected {
+        return Err(SparseMappingError::Displaced {
+            logical,
+            physical: m.moffset,
+            expected,
+        });
+    }
+    Ok(())
 }
 
 struct PlannedHybridOp {
@@ -812,7 +845,10 @@ impl LSMTFile {
     // Top means the newest (the direct parent of upper) and the bottom means the oldest (base layer).
     /// Do not write an older file object of the same two files after this call, and have no write of
     /// it waiting: a write that this file has acknowledged could be lost.
-    pub async fn open(
+    ///
+    /// It takes lower layers without a look at any parent, so only this module calls it with
+    /// some: [`stack_files`](super::stack_files) checks them.
+    pub(super) async fn open(
         rw_data_file: Arc<dyn VirtualFile>,
         rw_index_file: Option<Arc<dyn VirtualFile>>,
         lower_index: Option<Arc<ReadOnlyIndex>>,
@@ -985,6 +1021,10 @@ impl LSMTFile {
                                 m.moffset
                             );
                         };
+                        // Not in the ported source.
+                        if rw_layout == RwLayout::Sparse {
+                            check_sparse_mapping(&m, header.virtual_size.get() / ALIGNMENT)?;
+                        }
                         max_mapped_data_end = max_mapped_data_end.max(phys_end);
                         trailer_is_mapped |= phys_end > last_block_start;
                     }
@@ -1499,12 +1539,12 @@ impl LSMTFile {
         // nothing to read, and a large `end` takes many queries under the index lock.
         let end = end.min(self.virtual_size.load(Ordering::Acquire));
         if end <= begin {
-            return Ok(0);
+            return Ok(segs.len());
         }
         let begin_blk = begin / ALIGNMENT;
         let end_blk = end.div_ceil(ALIGNMENT);
         if end_blk <= begin_blk {
-            return Ok(0);
+            return Ok(segs.len());
         }
         let mappings = self.lookup_sectors(begin_blk, end_blk).await;
         self.ensure_reads_not_moved()?;
@@ -2315,11 +2355,11 @@ impl LSMTFile {
         let max_io_size = self.max_io_size.load(Ordering::Acquire);
 
         while remaining > 0 {
-            let step = min(remaining, max_io_size);
+            let (step, sectors) = read_step(remaining, max_io_size);
 
             let begin_blk = curr_offset / ALIGNMENT;
-            let count_blk = (step as u64).div_ceil(ALIGNMENT);
-            let query = Segment::new(begin_blk, count_blk as u32);
+            let count_blk = u64::from(sectors);
+            let query = Segment::new(begin_blk, sectors);
 
             let mut mappings: Vec<SegmentMapping> = Vec::new();
             if matches!(
@@ -2352,8 +2392,15 @@ impl LSMTFile {
                 let window = buf
                     .get_mut(buf_pos..buf_pos + step)
                     .context("read step is past the buffer")?;
-                self.read_mappings_into_generic(reader, mappings, begin_blk, count_blk, window)
-                    .await?;
+                read_mappings(
+                    reader,
+                    &self.layers,
+                    mappings,
+                    begin_blk,
+                    MAX_CONCURRENT_STEP_READS,
+                    window,
+                )
+                .await?;
             } else {
                 {
                     let idx = self.index.read().await;
@@ -2365,8 +2412,15 @@ impl LSMTFile {
                 let window = buf
                     .get_mut(buf_pos..buf_pos + step)
                     .context("read step is past the buffer")?;
-                self.read_mappings_into_generic(reader, mappings, begin_blk, count_blk, window)
-                    .await?;
+                read_mappings(
+                    reader,
+                    &self.layers,
+                    mappings,
+                    begin_blk,
+                    MAX_CONCURRENT_STEP_READS,
+                    window,
+                )
+                .await?;
             }
 
             remaining -= step;
@@ -2375,84 +2429,6 @@ impl LSMTFile {
         }
 
         Ok(read_len)
-    }
-
-    async fn read_mappings_into_generic<R: FileReader>(
-        &self,
-        reader: &R,
-        mappings: Vec<SegmentMapping>,
-        begin_blk: u64,
-        count_blk: u64,
-        buf: &mut [u8],
-    ) -> Result<()> {
-        // Not in the ported source, which takes the whole buffer with the position and
-        // the length of this step: here `buf` is the part of this step.
-        let step = buf.len();
-        let buf_pos = 0;
-        let mut current_blk = begin_blk;
-        let end_blk = begin_blk + count_blk;
-
-        for m in mappings {
-            if m.offset() > current_blk {
-                let hole_blks = m.offset() - current_blk;
-                let hole_bytes = (hole_blks * ALIGNMENT) as usize;
-                let local_buf_pos = buf_pos + ((current_blk - begin_blk) * ALIGNMENT) as usize;
-
-                let fill_len = min(hole_bytes, step.saturating_sub(local_buf_pos - buf_pos));
-                if fill_len > 0 {
-                    buf.get_mut(local_buf_pos..local_buf_pos + fill_len)
-                        .context("read range is past the buffer")?
-                        .fill(0);
-                }
-                current_blk = m.offset();
-            }
-
-            if current_blk >= end_blk {
-                break;
-            }
-
-            let local_buf_pos = buf_pos + ((current_blk - begin_blk) * ALIGNMENT) as usize;
-            if local_buf_pos - buf_pos >= step {
-                break;
-            }
-
-            let chunk_bytes = (m.length() as u64 * ALIGNMENT) as usize;
-            let actual_read_len = min(chunk_bytes, step - (local_buf_pos - buf_pos));
-
-            if m.zeroed {
-                buf.get_mut(local_buf_pos..local_buf_pos + actual_read_len)
-                    .context("read range is past the buffer")?
-                    .fill(0);
-            } else {
-                let phys_offset = m.moffset * ALIGNMENT;
-                let layer_idx = m.tag as usize;
-
-                if let Some(layer) = self.layers.get(layer_idx) {
-                    read_exact(
-                        reader,
-                        layer.as_ref(),
-                        phys_offset,
-                        buf.get_mut(local_buf_pos..local_buf_pos + actual_read_len)
-                            .context("read range is past the buffer")?,
-                    )
-                    .await?;
-                } else {
-                    bail!("Invalid layer tag {}", layer_idx);
-                }
-            }
-            current_blk = m.end();
-        }
-
-        if current_blk < end_blk {
-            let local_buf_pos = buf_pos + ((current_blk - begin_blk) * ALIGNMENT) as usize;
-            if local_buf_pos - buf_pos < step {
-                buf.get_mut(local_buf_pos..buf_pos + step)
-                    .context("read range is past the buffer")?
-                    .fill(0);
-            }
-        }
-
-        Ok(())
     }
 
     async fn read_internal_into(&self, offset: u64, dst: &mut [u8]) -> Result<usize> {
@@ -2554,14 +2530,14 @@ impl VirtualFile for LSMTFile {
             return Ok(Bytes::new());
         }
         let read_len = min(len as u64, virtual_size - offset) as usize;
-        // NOTE: zeroed() means hole regions will be zeroed twice (once here, once
-        // in read_internal_into). This is acceptable because read_at is not the
-        // hot path in ublk — that uses read_at_into which avoids this allocation
+        // NOTE: hole regions are zeroed twice (once here, once in
+        // read_internal_into). This is acceptable because read_at is not the hot
+        // path in ublk — that uses read_at_into which avoids this allocation
         // entirely.
-        let mut buffer = BytesMut::zeroed(read_len);
+        let mut buffer = zeroed_buffer(read_len)?;
         let n = self.read_internal_into(offset, &mut buffer).await?;
         buffer.truncate(n);
-        Ok(buffer.freeze())
+        Ok(Bytes::from(buffer))
     }
 
     async fn read_at_into(&self, offset: u64, dst: &mut [u8]) -> Result<usize> {

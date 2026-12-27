@@ -5,6 +5,7 @@
 //! bytes, and the trailer of 4096 bytes.
 
 use super::port_readwrite_open::{MIB, Upper, assert_message, refused};
+use super::sealed::{layer_of, open_file_index, open_file_ro, open_files_ro};
 use crate::lsmt_file::backend::local::LocalFile;
 use crate::lsmt_file::error::{FileErrorKind, Result, bail};
 use crate::lsmt_file::helper::{load_index_and_reset_tags, try_vec_with_capacity};
@@ -13,7 +14,7 @@ use crate::lsmt_file::readonly::read_step;
 use crate::lsmt_file::types::MAX_SEALED_INDEX_MAPPINGS;
 use crate::lsmt_file::{
     DataStat, LSMTFile, LSMTFileType, LSMTReadOnlyFile, MAX_STACK_LAYERS, RwLayout, is_lsmt,
-    open_file_index, open_file_ro, open_files_ro, stack_files,
+    stack_files, stack_files_unchecked,
 };
 use crate::lsmt_index::format::{DiskSegmentMapping, HeaderTrailer};
 use crate::lsmt_index::index::{ReadOnlyIndex, Segment, SegmentMapping};
@@ -53,7 +54,7 @@ fn block_of(bytes: &HeaderTrailer) -> Vec<u8> {
     block
 }
 
-fn uuid_field(uuid: Uuid) -> [u8; 37] {
+pub(super) fn uuid_field(uuid: Uuid) -> [u8; 37] {
     let mut field = [0; 37];
     field[..36].copy_from_slice(uuid.hyphenated().to_string().as_bytes());
     field
@@ -61,7 +62,7 @@ fn uuid_field(uuid: Uuid) -> [u8; 37] {
 
 /// The bytes of a sealed layer. `data` follows the header, so its first byte is sector 8
 /// of the file; `records` are the index as it stands on the disk.
-fn sealed_bytes(
+pub(super) fn sealed_bytes(
     virtual_size: u64,
     data: &[u8],
     records: &[SegmentMapping],
@@ -99,7 +100,7 @@ fn sealed_bytes(
     bytes
 }
 
-fn file_of(dir: &TempDir, name: &str, bytes: &[u8]) -> Arc<LocalFile> {
+pub(super) fn file_of(dir: &TempDir, name: &str, bytes: &[u8]) -> Arc<LocalFile> {
     let path = dir.path().join(format!("{name}.data"));
     std::fs::write(&path, bytes).unwrap();
     Arc::new(LocalFile::builder().open(path).unwrap())
@@ -175,7 +176,7 @@ pub(super) async fn create_sealed_layer(
 
 /// A layer of `blocks` blocks that are each their own read: the data stands in the file in
 /// the reverse of the order of the image. Block `n` holds the byte `n + 1`.
-fn fragmented(dir: &TempDir, blocks: usize) -> Arc<LocalFile> {
+pub(super) fn fragmented(dir: &TempDir, blocks: usize) -> Arc<LocalFile> {
     let mut data = Vec::new();
     let mut records = Vec::new();
     for n in (0..blocks).rev() {
@@ -197,23 +198,23 @@ fn fragmented(dir: &TempDir, blocks: usize) -> Arc<LocalFile> {
     )
 }
 
-fn fragmented_content(blocks: usize) -> Vec<u8> {
+pub(super) fn fragmented_content(blocks: usize) -> Vec<u8> {
     (0..blocks)
         .flat_map(|n| vec![u8::try_from(n + 1).unwrap(); BLOCK])
         .collect()
 }
 
 /// Counts the reads that are in flight at one time, and can fail one of them.
-struct TrackingFile {
+pub(super) struct TrackingFile {
     inner: Arc<dyn VirtualFile>,
     now: AtomicUsize,
-    peak: AtomicUsize,
-    done: AtomicUsize,
-    fail_at: AtomicUsize,
+    pub(super) peak: AtomicUsize,
+    pub(super) done: AtomicUsize,
+    pub(super) fail_at: AtomicUsize,
 }
 
 impl TrackingFile {
-    fn new(inner: Arc<dyn VirtualFile>) -> Arc<Self> {
+    pub(super) fn new(inner: Arc<dyn VirtualFile>) -> Arc<Self> {
         Arc::new(Self {
             inner,
             now: AtomicUsize::new(0),
@@ -298,7 +299,7 @@ async fn read_all(file: &dyn VirtualFile) -> Vec<u8> {
     dst
 }
 
-fn pattern(len: usize) -> Vec<u8> {
+pub(super) fn pattern(len: usize) -> Vec<u8> {
     (0..len).map(|n| (n % 251) as u8 + 1).collect()
 }
 
@@ -648,7 +649,7 @@ async fn stack_files_refuses_a_write_file_of_virtual_size_0() {
     let upper = Upper::created(RwLayout::LogStructured, 0).await;
     let file = upper.open(vec![]).await.unwrap();
     assert_message(
-        &refused(stack_files(file, &lower, false).await.map(drop)),
+        &refused(stack_files_unchecked(file, &lower).await.map(drop)),
         "stack_files: the virtual size of the write file is 0; create the write file with \
          the virtual size of the volume",
     );
@@ -661,14 +662,14 @@ async fn stack_files_reads_the_lower_layers_and_writes_the_write_file() {
     let base = write_layer(&dir, "base", MIB, &[(0, 1), (4096, 1)], ids[0], None);
     let top = write_layer(&dir, "top", MIB, &[(4096, 2)], ids[1], Some(ids[0]));
     let lower = open_files_ro(&[base, top]).await.unwrap();
-    let upper = Upper::created(RwLayout::LogStructured, 2 * MIB).await;
+    let upper = Upper::created_over(RwLayout::LogStructured, 2 * MIB, ids[1]).await;
     let file = upper.open(vec![]).await.unwrap();
     file.set_max_io_size(8192).unwrap();
     file.set_prealloc_chunk_size(MIB);
     let group_commit_size = file.get_index_group_commit_size();
     let uuid = file.get_uuid(0).unwrap();
 
-    let stacked = stack_files(file, &lower, true).await.unwrap();
+    let stacked = stack_files(file, &lower).await.unwrap();
     assert_eq!(stacked.size().await.unwrap(), 2 * MIB);
     assert_eq!(stacked.get_max_io_size(), 8192);
     assert_eq!(stacked.get_index_group_commit_size(), group_commit_size);
@@ -688,11 +689,12 @@ async fn stack_files_reads_the_lower_layers_and_writes_the_write_file() {
 #[tokio::test]
 async fn stack_files_with_check_order_takes_one_lower_layer() {
     let dir = TempDir::new().unwrap();
-    let base = write_layer(&dir, "base", MIB, &[(0, 1)], Uuid::now_v7(), None);
+    let id = Uuid::now_v7();
+    let base = write_layer(&dir, "base", MIB, &[(0, 1)], id, None);
     let lower = open_files_ro(&[base]).await.unwrap();
-    let upper = Upper::created(RwLayout::LogStructured, MIB).await;
+    let upper = Upper::created_over(RwLayout::LogStructured, MIB, id).await;
     let file = upper.open(vec![]).await.unwrap();
-    let stacked = stack_files(file, &lower, true).await.unwrap();
+    let stacked = stack_files(file, &lower).await.unwrap();
     assert_eq!(stacked.read_at(0, 4096).await.unwrap()[..], [1; BLOCK]);
 }
 
@@ -704,15 +706,68 @@ async fn stack_files_with_check_order_takes_a_right_chain_of_three_layers() {
     let mid = write_layer(&dir, "mid", MIB, &[(4096, 2)], ids[1], Some(ids[0]));
     let top = write_layer(&dir, "top", MIB, &[(8192, 3)], ids[2], Some(ids[1]));
     let lower = open_files_ro(&[base, mid, top]).await.unwrap();
-    let upper = Upper::created(RwLayout::LogStructured, MIB).await;
+    let upper = Upper::created_over(RwLayout::LogStructured, MIB, ids[2]).await;
     let file = upper.open(vec![]).await.unwrap();
-    let stacked = stack_files(file, &lower, true).await.unwrap();
+    let stacked = stack_files(file, &lower).await.unwrap();
     for (offset, byte) in [(0, 1), (4096, 2), (8192, 3)] {
         assert_eq!(
             stacked.read_at(offset, 4096).await.unwrap()[..],
             [byte; BLOCK]
         );
     }
+}
+
+/// One lower layer has no pair to compare, so only the write file can tell that it is not
+/// its parent.
+#[tokio::test]
+async fn stack_files_refuses_one_lower_layer_that_the_write_file_does_not_name() {
+    let dir = TempDir::new().unwrap();
+    let [parent, other] = [(); 2].map(|()| Uuid::now_v7());
+    let lower = write_layer(&dir, "other", MIB, &[(0, 1)], other, None);
+    let lower = open_files_ro(&[lower]).await.unwrap();
+    let upper = Upper::created_over(RwLayout::LogStructured, MIB, parent).await;
+    let file = upper.open(vec![]).await.unwrap();
+    assert_message(
+        &refused(stack_files(file, &lower).await.map(drop)),
+        &format!(
+            "parent uuid mismatch at the write file: it names {parent}, the newest lower layer \
+             is {other}"
+        ),
+    );
+}
+
+#[tokio::test]
+async fn stack_files_refuses_a_right_chain_that_the_write_file_does_not_name() {
+    let dir = TempDir::new().unwrap();
+    let [parent, base_id, top_id] = [(); 3].map(|()| Uuid::now_v7());
+    let base = write_layer(&dir, "base", MIB, &[(0, 1)], base_id, None);
+    let top = write_layer(&dir, "top", MIB, &[(4096, 2)], top_id, Some(base_id));
+    let lower = open_files_ro(&[base, top]).await.unwrap();
+    // The write file names a layer under the newest, or one that is not there.
+    for named in [base_id, parent] {
+        let upper = Upper::created_over(RwLayout::LogStructured, MIB, named).await;
+        let file = upper.open(vec![]).await.unwrap();
+        assert_message(
+            &refused(stack_files(file, &lower).await.map(drop)),
+            &format!(
+                "parent uuid mismatch at the write file: it names {named}, the newest lower \
+                 layer is {top_id}"
+            ),
+        );
+    }
+}
+
+#[tokio::test]
+async fn stack_files_refuses_a_missing_identity() {
+    let dir = TempDir::new().unwrap();
+    let base = write_layer(&dir, "base", MIB, &[(0, 1)], Uuid::now_v7(), None);
+    let lower = open_files_ro(&[base]).await.unwrap();
+    let upper = Upper::created(RwLayout::LogStructured, MIB).await;
+    let file = upper.open(vec![]).await.unwrap();
+    assert_message(
+        &refused(stack_files(file, &lower).await.map(drop)),
+        "the write file names no parent",
+    );
 }
 
 #[tokio::test]
@@ -749,16 +804,21 @@ async fn open_files_ro_keeps_the_order_of_the_layers_when_an_older_layer_answers
 fn layer_with_parent_field(dir: &TempDir, name: &str, parent_field: &[u8]) -> Arc<LocalFile> {
     let mut bytes = sealed_bytes(MIB, &[], &[], Uuid::now_v7(), None);
     let at = std::mem::offset_of!(HeaderTrailer, parent_uuid);
-    bytes[at..at + parent_field.len()].copy_from_slice(parent_field);
+    let trailer = bytes.len() - BLOCK;
+    for block in [0, trailer] {
+        bytes[block + at..block + at + parent_field.len()].copy_from_slice(parent_field);
+    }
     file_of(dir, name, &bytes)
 }
 
-/// Stacks a new write file on `layers`, given oldest first, with `check_order`.
+/// Stacks a new write file that names the newest of `layers`, given oldest first, as its
+/// parent.
 async fn stack_checked(layers: &[Arc<dyn VirtualFile>]) -> Result<()> {
     let lower = open_files_ro(layers).await.unwrap();
-    let upper = Upper::created(RwLayout::LogStructured, MIB).await;
+    let newest = lower.get_uuid(0).unwrap();
+    let upper = Upper::created_over(RwLayout::LogStructured, MIB, newest).await;
     let file = upper.open(vec![]).await.unwrap();
-    stack_files(file, &lower, true).await.map(drop)
+    stack_files(file, &lower).await.map(drop)
 }
 
 #[tokio::test]
@@ -830,17 +890,9 @@ async fn stack_files_with_check_order_refuses_a_parent_field_that_is_no_uuid() {
     );
 }
 
-/// A layer whose parent field holds the nil uuid, over a layer with no uuid of its own:
-/// the uuid field of both blocks of the older one is empty. The oldest is first.
-fn nil_parent_over_no_uuid(dir: &TempDir) -> [Arc<dyn VirtualFile>; 2] {
-    write_layer(dir, "base", MIB, &[(0, 1)], Uuid::nil(), None);
-    let mut bytes = std::fs::read(dir.path().join("base.data")).unwrap();
-    let at = std::mem::offset_of!(HeaderTrailer, uuid);
-    let trailer = bytes.len() - BLOCK;
-    for block in [0, trailer] {
-        bytes[block + at..block + at + 37].fill(0);
-    }
-    let base = file_of(dir, "base", &bytes);
+/// A layer whose parent field holds the nil uuid, over a layer. The oldest is first.
+fn nil_parent_over_a_layer(dir: &TempDir) -> [Arc<dyn VirtualFile>; 2] {
+    let base = write_layer(dir, "base", MIB, &[(0, 1)], Uuid::now_v7(), None);
     let nil = Some(Uuid::nil());
     let top = write_layer(dir, "top", MIB, &[(4096, 2)], Uuid::now_v7(), nil);
     [base, top]
@@ -850,7 +902,7 @@ fn nil_parent_over_no_uuid(dir: &TempDir) -> [Arc<dyn VirtualFile>; 2] {
 async fn stack_files_with_check_order_refuses_the_nil_uuid_as_a_parent() {
     let dir = TempDir::new().unwrap();
     assert_message(
-        &refused(stack_checked(&nil_parent_over_no_uuid(&dir)).await),
+        &refused(stack_checked(&nil_parent_over_a_layer(&dir)).await),
         "layer 0 names no parent: its parent uuid field is empty, no uuid or the nil uuid, \
          and a layer lies under it",
     );
@@ -859,40 +911,16 @@ async fn stack_files_with_check_order_refuses_the_nil_uuid_as_a_parent() {
 #[tokio::test]
 async fn stack_files_without_check_order_takes_the_nil_uuid_as_a_parent() {
     let dir = TempDir::new().unwrap();
-    let lower = open_files_ro(&nil_parent_over_no_uuid(&dir)).await.unwrap();
+    let lower = open_files_ro(&nil_parent_over_a_layer(&dir)).await.unwrap();
     let upper = Upper::created(RwLayout::LogStructured, MIB).await;
     let file = upper.open(vec![]).await.unwrap();
-    let stacked = stack_files(file, &lower, false).await.unwrap();
+    let stacked = stack_files_unchecked(file, &lower).await.unwrap();
     for (offset, byte) in [(0, 1), (4096, 2)] {
         assert_eq!(
             stacked.read_at(offset, 4096).await.unwrap()[..],
             [byte; BLOCK]
         );
     }
-}
-
-/// The order check reads the parent field of the first block of a layer, while an open of
-/// the layer reads its last block. The two differ here.
-#[tokio::test]
-async fn stack_files_with_check_order_compares_the_parent_of_the_first_block() {
-    let dir = TempDir::new().unwrap();
-    let [base_id, wrong_id] = [(); 2].map(|()| Uuid::now_v7());
-    let base = write_layer(&dir, "base", MIB, &[(0, 1)], base_id, None);
-    let top = |name, first: Uuid, last: Uuid| {
-        let mut bytes = sealed_bytes(MIB, &[], &[], Uuid::now_v7(), Some(last));
-        let at = std::mem::offset_of!(HeaderTrailer, parent_uuid);
-        bytes[at..at + 37].copy_from_slice(&uuid_field(first));
-        file_of(&dir, name, &bytes)
-    };
-
-    let right_first = top("right_first", base_id, wrong_id);
-    stack_checked(&[base.clone(), right_first]).await.unwrap();
-
-    let wrong_first = top("wrong_first", wrong_id, base_id);
-    assert_message(
-        &refused(stack_checked(&[base, wrong_first]).await),
-        &format!("parent uuid mismatch at layer 1: got {base_id}, expected {wrong_id}"),
-    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1016,7 +1044,7 @@ async fn open_file_index_refuses_a_file_shorter_than_a_header_and_a_trailer() {
     let file = file_of(&dir, "short", &bytes[bytes.len() - BLOCK..]);
     assert_message(
         &refused(open_file_index(file).await.map(drop)),
-        "sealed layer file of 4096 bytes is shorter than a header and a trailer",
+        "header magic/type don't match",
     );
 }
 
@@ -1025,7 +1053,10 @@ async fn an_index_count_above_the_top_is_refused_with_no_read_of_the_index() {
     let count = MAX_SEALED_INDEX_MAPPINGS + 1;
     let size = 2 * HEADER + count * 16 + HEADER;
     let hollow = Hollow::new(size, HEADER, count);
-    let err = refused(open_file_ro(hollow.clone()).await.map(drop));
+    let layer = layer_of(hollow.clone()).await;
+    // Only the reads of the open are counted, not the one that made the proof.
+    hollow.reads.lock().unwrap().clear();
+    let err = refused(crate::lsmt_file::open_file_ro(layer).await.map(drop));
     assert_message(&err, &above_the_top(count));
     // The header block and the trailer block, and no byte of the index.
     let reads = hollow.reads.lock().unwrap();
@@ -1253,8 +1284,10 @@ const BAD_HEADER: &str = "header magic/type don't match";
 async fn open_file_ro_refuses_a_bad_header_before_a_good_trailer() {
     let dir = TempDir::new().unwrap();
     let file = broken_header(&dir);
-    // `open_file_index` reads the trailer only, and takes the file.
-    open_file_index(file.clone()).await.unwrap();
+    assert_message(
+        &refused(open_file_index(file.clone()).await.map(drop)),
+        BAD_HEADER,
+    );
     assert_message(&refused(open_file_ro(file).await.map(drop)), BAD_HEADER);
 }
 
@@ -1420,6 +1453,10 @@ async fn seek_data_returns_the_length_of_the_list_it_is_given() {
     let mut segments = vec![before];
     assert_eq!(ro.seek_data(0, 16384, &mut segments).unwrap(), 2);
     assert_eq!(segments, [before, Segment::new(8, 8)]);
+    for (begin, end) in [(16384, 20480), (8192, 4096)] {
+        assert_eq!(ro.seek_data(begin, end, &mut segments).unwrap(), 2);
+    }
+    assert_eq!(segments.len(), 2);
 }
 
 /// A compile-time check: the futures of the opens, of the stack and of the reads are
@@ -1429,7 +1466,7 @@ fn the_futures_of_the_opens_the_stack_and_the_reads_are_send() {
     fn require_send<T: Send>(_: T) {}
     fn require_spawnable<T: Send + 'static>(_: T) {}
     fn of_a_stack(upper: LSMTFile, lower: &LSMTReadOnlyFile) {
-        require_send(stack_files(upper, lower, true));
+        require_send(stack_files(upper, lower));
         require_send(lower.read_at(0, 0));
         require_send(lower.read_at_into(0, &mut []));
     }
@@ -1494,7 +1531,7 @@ async fn what_a_smaller_layer_cut_off_reads_as_zeros_through_a_larger_write_file
         let lower = open_files_ro(&shrunk(&dir)).await.unwrap();
         let upper = Upper::created(kind, 8 * MIB).await;
         let file = upper.open(vec![]).await.unwrap();
-        let file = stack_files(file, &lower, false).await.unwrap();
+        let file = stack_files_unchecked(file, &lower).await.unwrap();
 
         let read = file.read_at(3 * MIB, BLOCK).await.unwrap();
         assert!(read == vec![0u8; BLOCK], "{kind:?}");
@@ -1580,7 +1617,7 @@ async fn a_sparse_upper_without_an_index_takes_no_stack_after_a_write_into_it() 
         .write_all_at(&[9u8; 512], BLOCK as u64)
         .unwrap();
     let before = std::fs::read(&path).unwrap();
-    let err = refused(stack_files(upper, &lower, false).await.map(drop));
+    let err = refused(stack_files_unchecked(upper, &lower).await.map(drop));
     assert!(
         chain(&err).contains("a sparse upper without an index file takes no lower layer"),
         "{err}"
@@ -1686,7 +1723,10 @@ async fn random_stacks_of_layers_of_different_sizes_agree_with_a_plain_model() {
         lower
             .seek_data(0, MODEL_SECTORS * SECTOR, &mut found)
             .unwrap();
-        assert_eq!(sectors_of(&found), model_data(&model), "seek {round}");
+        // A layer of size 0 can have data past the size of the stack: a seek ends there.
+        let mut inside = model_data(&model);
+        inside.retain(|sector| *sector < size_of_stack);
+        assert_eq!(sectors_of(&found), inside, "seek {round}");
         // One layer at a time gives the index of all of them at once.
         assert_eq!(
             stacked.unwrap().mappings(),
@@ -1702,7 +1742,7 @@ async fn random_stacks_of_layers_of_different_sizes_agree_with_a_plain_model() {
         let size = 8 * (1 + roll(&mut state, MODEL_SECTORS / 8));
         let upper = Upper::created(kind, size * SECTOR).await;
         let file = upper.open(vec![]).await.unwrap();
-        let file = stack_files(file, &lower, false).await.unwrap();
+        let file = stack_files_unchecked(file, &lower).await.unwrap();
         let mut writes = random_writes(&mut state);
         writes.retain(|write| write.0 + write.1 <= size);
         for &(at, count, byte) in &writes {

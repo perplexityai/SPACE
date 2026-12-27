@@ -108,6 +108,15 @@ impl Upper {
         upper
     }
 
+    /// As [`Self::created`], with `parent` as the parent that the write file names.
+    pub(super) async fn created_over(layout: RwLayout, virtual_size: u64, parent: Uuid) -> Self {
+        let upper = Self::new();
+        let mut info = upper.info(layout, virtual_size);
+        info.parent_uuid = Some(parent);
+        create_file_rw(info).await.unwrap();
+        upper
+    }
+
     pub(super) async fn open(&self, lowers: Vec<Arc<dyn VirtualFile>>) -> Result<LSMTFile> {
         LSMTFile::open(self.data.clone(), Some(self.index.clone()), None, lowers).await
     }

@@ -23,6 +23,8 @@ mod port_local_offload;
 mod port_local_seek;
 mod port_pool_writes;
 #[cfg(target_os = "linux")]
+mod port_read_plan;
+#[cfg(target_os = "linux")]
 mod port_readonly;
 #[cfg(target_os = "linux")]
 mod port_readwrite_dropped;
@@ -62,6 +64,9 @@ mod port_seal;
 mod port_seal_guards;
 #[cfg(target_os = "linux")]
 mod port_seal_mends;
+#[cfg(target_os = "linux")]
+mod port_seal_proof;
+#[cfg(target_os = "linux")]
 mod port_sealed_index;
 #[cfg(target_os = "linux")]
 mod port_stack;
@@ -74,3 +79,5 @@ mod port_undo;
 #[cfg(target_os = "linux")]
 mod port_undo_dropped;
 pub(crate) mod probe;
+#[cfg(target_os = "linux")]
+mod sealed;

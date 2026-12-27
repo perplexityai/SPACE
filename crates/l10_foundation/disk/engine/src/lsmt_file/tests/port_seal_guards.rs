@@ -2,12 +2,12 @@
 //! pieces. They are not in the ported source.
 
 use super::port_readwrite_open::{BLOCK, MIB, Upper};
+use super::sealed::{open_file_ro, open_files_ro};
 use crate::lsmt_file::error::{Result, bail};
 use crate::lsmt_file::io::virtual_file::VirtualFile;
 use crate::lsmt_file::stack::stack_files_from;
 use crate::lsmt_file::{
-    LSMTFile, LSMTReadOnlyFile, LayerInfo, RwLayout, create_file_rw, open_file_ro, open_file_rw,
-    open_files_ro,
+    LSMTFile, LSMTReadOnlyFile, LayerInfo, RwLayout, create_file_rw, open_file_rw,
 };
 use crate::lsmt_index::format::{DiskSegmentMapping, HeaderTrailer, NO_PHYSICAL_OFFSET};
 use crate::lsmt_index::index::SegmentMapping;

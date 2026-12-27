@@ -5,8 +5,9 @@ use super::port_readonly::write_layer;
 use super::port_readwrite_dropped::Held;
 use super::port_readwrite_open::{BLOCK, MIB, Upper, assert_message, refused};
 use super::port_readwrite_write::LAYOUTS;
+use super::sealed::open_file_ro;
 use crate::lsmt_file::io::virtual_file::VirtualFile;
-use crate::lsmt_file::{LSMTFile, RwLayout, create_file_rw, open_file_ro, stack_files};
+use crate::lsmt_file::{LSMTFile, RwLayout, create_file_rw, stack_files_unchecked};
 use crate::lsmt_index::format::HeaderTrailer;
 use bytes::Bytes;
 use sha2::{Digest, Sha256};
@@ -240,7 +241,7 @@ async fn stack_files_refuses_a_write_file_whose_seal_failed() {
     refused(file.close_seal().await);
 
     assert_message(
-        &refused(stack_files(file, &lower, false).await),
+        &refused(stack_files_unchecked(file, &lower).await),
         "stack_files: the write file is sealed",
     );
 }
@@ -255,7 +256,7 @@ async fn stack_files_refuses_a_write_file_that_was_stopped() {
     assert!(file.stop_writes_if_unwritten().await.unwrap());
 
     assert_message(
-        &refused(stack_files(file, &lower, false).await),
+        &refused(stack_files_unchecked(file, &lower).await),
         "stack_files: the write file was stopped while it held nothing",
     );
 }
@@ -274,7 +275,7 @@ async fn stack_files_refuses_a_write_file_that_failed_a_sync() {
     refused(file.sync().await);
 
     assert_message(
-        &refused(stack_files(file, &lower, false).await),
+        &refused(stack_files_unchecked(file, &lower).await),
         "stack_files: a sync of the write file has failed",
     );
 }
