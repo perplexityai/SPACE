@@ -4090,7 +4090,7 @@ async fn activation_rollback_receipts_converge_stable_targets_with_attempt_fence
     for (target, central_lifecycle, reason_code, source, execution_state_after) in [
         (
             "created",
-            "created",
+            "creating",
             SandboxQuarantineReasonCode::CreateInterrupted,
             Source::Missing,
             "replaced",
@@ -4241,8 +4241,7 @@ async fn activation_rollback_receipts_converge_stable_targets_with_attempt_fence
         .await?;
         tx.commit().await?;
         assert_eq!(outcome.post_commit_events.len(), 1);
-        // `created` is no resting state: a runtime that never started leaves
-        // a failed sandbox.
+        // A create the node gave up is a failed sandbox.
         let resting = if target == "created" {
             "failed"
         } else {

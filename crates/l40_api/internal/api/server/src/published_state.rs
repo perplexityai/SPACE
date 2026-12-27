@@ -2446,7 +2446,7 @@ async fn apply_activation_receipts(
             sandbox_id: rollback.sandbox_id,
             event_type: SandboxEventType::ActivationRollbackCompleted,
             prior_lifecycle: rollback.prior_lifecycle,
-            target_lifecycle: rollback.resting_lifecycle(),
+            target_lifecycle: rollback.target_lifecycle(),
             reason_code: rollback.reason_code,
             error: rollback.failure_message,
         })

@@ -63,30 +63,29 @@ pub(super) struct ActivationRollbackCandidate {
     /// The receipt's execution is a stay-stopped runtime upgrade's: it
     /// records an upgrade and its claim targets `stopped`.
     pub(super) stay_stopped_upgrade: bool,
-    pub(super) first_execution: bool,
+    pub(super) command_ready_pending: bool,
 }
 
 impl ActivationRollbackCandidate {
-    /// Whether the node gave up the sandbox's first start, so its create
-    /// failed. The receipt's `created` target alone doesn't say so: a restart
-    /// or a restore onto a fresh runtime rolls back to it too, and that
-    /// sandbox may have data to go back to, so its row converges to the
-    /// target as before. A `started` row can still be a create, one whose
-    /// caller stopped waiting before the node gave up.
+    /// Whether the node gave up the sandbox's create. The receipt's `created`
+    /// target alone doesn't say so: a restart or a restore onto a fresh
+    /// runtime rolls back to it too, sometimes on the sandbox's first
+    /// execution, and that sandbox may have data to go back to, so its row
+    /// converges to the target as before. A create's row is `creating`, or
+    /// `started` with `command_ready_pending` when its caller stopped waiting;
+    /// only a create sets that marker, and leaving `started` or the first
+    /// guest access clears it.
     fn fails_create(&self) -> bool {
         self.target_state == SandboxTransitionTargetState::Created
-            && match self.prior_lifecycle {
-                SandboxLifecycle::Creating => true,
-                SandboxLifecycle::Restoring
-                | SandboxLifecycle::Stopped
-                | SandboxLifecycle::Suspended => false,
-                _ => self.first_execution,
-            }
+            && (self.prior_lifecycle == SandboxLifecycle::Creating
+                || (self.prior_lifecycle == SandboxLifecycle::Started
+                    && self.command_ready_pending))
     }
 
-    /// The lifecycle the rollback leaves the sandbox in: `failed` for a failed
-    /// create, otherwise the receipt's target.
-    pub(super) fn resting_lifecycle(&self) -> SandboxLifecycle {
+    /// The lifecycle the rollback moves the sandbox towards: `failed` for a
+    /// failed create, otherwise the receipt's target. A rollback to `suspended`
+    /// that must keep its restore's retry window leaves the row `restoring`.
+    pub(super) fn target_lifecycle(&self) -> SandboxLifecycle {
         if self.fails_create() {
             SandboxLifecycle::Failed
         } else {
@@ -312,7 +311,7 @@ pub(super) async fn select_activation_rollback_candidates(
         prior_lifecycle,
         failure_message,
         stay_stopped_upgrade,
-        first_execution,
+        command_ready_pending,
     } in rows
     {
         // The stored column has no CHECK, so it can hold text no lifecycle
@@ -344,7 +343,7 @@ pub(super) async fn select_activation_rollback_candidates(
             prior_lifecycle,
             failure_message,
             stay_stopped_upgrade,
-            first_execution,
+            command_ready_pending,
         });
     }
     Ok(candidates)
@@ -407,7 +406,7 @@ fn skip_non_canonical_stored_lifecycle(
 /// stages its selected storage URI doesn't, and a later restore may select the
 /// capture.
 ///
-/// The row converges to [`ActivationRollbackCandidate::resting_lifecycle`].
+/// The row converges to [`ActivationRollbackCandidate::target_lifecycle`].
 /// A failed create keeps its retired execution, which names the pod: the
 /// create still waiting for it, or a later delete, finds the pod through it.
 pub(super) async fn apply_activation_rollback_candidates(

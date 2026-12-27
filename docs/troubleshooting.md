@@ -132,8 +132,10 @@ A `created` sandbox can still be started, and a delete doesn't check that it is
 still the one you listed. Have the owner stop using it first, then run the query
 again for that `id` alone, and delete it only if the row still comes back with
 the same `lifecycle_changed_at` and `executions`. Then send
-`DELETE /v1/sandboxes/{sandbox_id}` with an `Idempotency-Key`, which also removes
-a pod that remains. Don't delete the rows in SQL. On a shared deployment, get a
+`DELETE /v1/sandboxes/{sandbox_id}` with an `Idempotency-Key`. The delete tries to
+remove a pod that remains, but it can succeed without doing so, and it drops the
+only record of the pod's name. Note `pod_name` from the row's
+`sandbox_k8s_executions` first, and check afterwards that the pod is gone. Don't delete the rows in SQL. On a shared deployment, get a
 cluster administrator's approval of the list first.
 
 ## A sandbox quarantined after an interrupted suspend

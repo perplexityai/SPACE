@@ -1140,17 +1140,23 @@ impl SandboxController {
     /// still waited. Returns whether the row is gone.
     ///
     /// That retired execution is the only record of the pod, and the
-    /// substrate's own pod delete is best effort, so the rollback deletes the
-    /// pod before the row. If it can't, the row stays `failed` and a later
-    /// delete finds the pod through it. A failed row whose execution is still
-    /// active is left to the failed-sandbox cleanup, which may have to reach
-    /// its node.
+    /// substrate's own pod delete is best effort, so the pod's delete must be
+    /// accepted before the row is claimed. Recovery of an interrupted delete
+    /// reads active executions only, so a claim made first could lose the pod
+    /// if this process died. If the pod can't be deleted, the row stays
+    /// `failed` and a later delete finds the pod through it. A failed row
+    /// whose execution is still active is left to the failed-sandbox cleanup,
+    /// which may have to reach its node.
+    #[cfg(feature = "kubernetes")]
     pub(super) async fn remove_node_failed_create(
         &self,
         db: &Db,
         sandbox_id: SandboxId,
         created_at: time::OffsetDateTime,
     ) -> bool {
+        let Some(kubernetes) = self.lifecycle.substrate.as_kubernetes() else {
+            return false;
+        };
         let fence = sandbox_store::create::CreateRollbackFence {
             created_at,
             active_node_id: None,
@@ -1159,33 +1165,55 @@ impl SandboxController {
             activation_attempt_id: None,
             only_failed: true,
         };
-        let given_up: Result<bool, DbError> = async {
+        let pod_deleted: Result<bool, String> = async {
             let Some(record) = sandbox_store::get(db, sandbox_id)
                 .await
-                .map_err(sandbox_store_db_error)?
+                .map_err(|error| error.to_string())?
             else {
                 return Ok(false);
             };
+            // The rollback that failed the create left its node as the target.
+            let Some(node_id) = record.target_node_id else {
+                return Ok(false);
+            };
+            if !sandbox_store::create::create_rollback_row_matches(&record, fence) {
+                return Ok(false);
+            }
+            // Its result is about releasing a `stopped` row's node, which a
+            // failed row never has, so the absence is read again below.
+            kubernetes
+                .delete_execution_with_no_active_execution(sandbox_id, node_id)
+                .await
+                .map_err(|error| error.to_string())?;
             Ok(
-                record.managed_by == pplx_space_node_model::SubstrateKind::Kubernetes
-                    && sandbox_store::create::create_rollback_row_matches(&record, fence)
-                    && sandbox_store::k8s_executions::active_execution_status(db, sandbox_id, 0)
-                        .await?
-                        .is_none(),
+                sandbox_store::k8s_executions::active_execution_status(db, sandbox_id, 0)
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .is_none(),
             )
         }
         .await;
-        match given_up {
+        match pod_deleted {
             Ok(true) => {
                 self.rollback_created_sandbox_fenced(db, sandbox_id, fence)
                     .await
             }
             Ok(false) => false,
             Err(error) => {
-                tracing::warn!(%sandbox_id, %error, "failed to read a failed create before removing it");
+                tracing::warn!(%sandbox_id, %error, "failed to delete a failed create's pod; keeping its row");
                 false
             }
         }
+    }
+
+    #[cfg(not(feature = "kubernetes"))]
+    pub(super) async fn remove_node_failed_create(
+        &self,
+        _db: &Db,
+        _sandbox_id: SandboxId,
+        _created_at: time::OffsetDateTime,
+    ) -> bool {
+        false
     }
 
     pub async fn list_responses(

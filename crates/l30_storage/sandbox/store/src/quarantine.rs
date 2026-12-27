@@ -131,9 +131,9 @@ where
     Ok(converged.rows_affected() == 1)
 }
 
-/// Fail a sandbox whose node gave up its first start: the create failed, and
-/// nothing would move the row on from `created`. Moves the row to `failed`, unplaced, keeping the node
-/// as its `target_node_id` when it has none. Returns `true` when the row
+/// Fail a sandbox whose node gave up its create: nothing would move the row on
+/// from `created`. Moves the row to `failed`, unplaced, keeping the node as its
+/// `target_node_id` when it has none. Returns `true` when the row
 /// failed. **Observed projection**: the node reported it gave up the
 /// activation.
 ///

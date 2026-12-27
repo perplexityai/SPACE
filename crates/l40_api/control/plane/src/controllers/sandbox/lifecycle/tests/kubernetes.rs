@@ -415,6 +415,15 @@ async fn a_create_its_node_failed_keeps_its_row_until_the_pod_delete_is_accepted
     let seed = async |lifecycle: &str, pod: &str, retired: bool| {
         let id = SandboxId::new();
         pplx_space_sandbox_test_fixtures::insert_unplaced_k8s_sandbox(pool, id, lifecycle).await?;
+        let node_id = NodeId::new();
+        insert_ready_worker_node(pool, node_id).await?;
+        sqlx::query(sql!(
+            "UPDATE sandboxes SET target_node_id = $2 WHERE id = $1"
+        ))
+        .bind(id)
+        .bind(node_id)
+        .execute(pool)
+        .await?;
         insert_creating_claim(pool, id, 1, pod, "space").await?;
         if retired {
             sqlx::query(sql!(
@@ -444,6 +453,12 @@ async fn a_create_its_node_failed_keeps_its_row_until_the_pod_delete_is_accepted
 
     let (rejecting, rejected) = controller(StatusCode::INTERNAL_SERVER_ERROR);
     let (id, created_at) = seed("failed", "sbx-given-up", true).await?;
+    let changed_at = async || -> TestResult<Option<time::OffsetDateTime>> {
+        Ok(pplx_space_sandbox_store::get(&dbh, id)
+            .await?
+            .map(|row| row.lifecycle_changed_at))
+    };
+    let failed_at = changed_at().await?;
     assert!(
         !rejecting
             .remove_node_failed_create(&dbh, id, created_at)
@@ -454,6 +469,8 @@ async fn a_create_its_node_failed_keeps_its_row_until_the_pod_delete_is_accepted
         "the pod delete is tried"
     );
     assert_eq!(lifecycle(id).await?.as_deref(), Some("failed"));
+    // The row never left `failed`: a claim put back would have moved the clock.
+    assert_eq!(changed_at().await?, failed_at);
     assert_eq!(inactive_pod_names(pool, id).await?, ["sbx-given-up"]);
 
     let (accepting, accepted) = controller(StatusCode::NOT_FOUND);
