@@ -6560,6 +6560,7 @@ dependencies = [
  "anyhow",
  "clap",
  "pplx-space-credmgr",
+ "pplx-space-env-vars",
  "pplx-space-host-layout",
  "pplx-space-service-host",
  "pplx-space-service-lifecycle",
@@ -6872,6 +6873,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "pplx-space-disk-mergejob"
+version = "0.8.3"
+dependencies = [
+ "pplx-space-disk-merge",
+ "pplx-space-metrics-emit",
+ "tempfile",
+ "thiserror 2.0.20",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "pplx-space-disk-mkfs"
 version = "0.8.3"
 dependencies = [
@@ -6980,6 +6994,9 @@ dependencies = [
 [[package]]
 name = "pplx-space-env-vars"
 version = "0.8.3"
+dependencies = [
+ "thiserror 2.0.20",
+]
 
 [[package]]
 name = "pplx-space-events"
@@ -11474,6 +11491,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "pplx-space-ublk-transport"
+version = "0.8.3"
+dependencies = [
+ "libc",
+ "nix 0.31.3",
+ "pplx-space-test-env",
+ "pplx-space-ublk-uapi",
+ "tempfile",
+ "thiserror 2.0.20",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "pplx-space-ublk-uapi"
 version = "0.8.3"
 
@@ -11665,6 +11696,7 @@ dependencies = [
  "anyhow",
  "clap",
  "pplx-space-credmgr-client",
+ "pplx-space-env-vars",
  "pplx-space-host-layout",
  "pplx-space-service-host",
  "pplx-space-service-lifecycle",
@@ -11682,11 +11714,16 @@ name = "pplx-space-volume-store"
 version = "0.8.3"
 dependencies = [
  "pplx-space-accounts",
+ "pplx-space-artifact-model",
  "pplx-space-db-test-fixtures",
+ "pplx-space-node-model",
  "pplx-space-postgres-pool",
  "pplx-space-public-api",
+ "pplx-space-sandbox-model",
+ "pplx-space-snapshot-model",
  "pplx-space-sql-locator",
  "pplx-space-test-env",
+ "sha2 0.11.0",
  "sqlx",
  "thiserror 2.0.20",
  "time",

@@ -1,0 +1,31 @@
+[package]
+name = "pplx-space-ublk-transport"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license = "Apache-2.0 AND MIT"
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+pplx-space-ublk-uapi = { workspace = true }
+
+[[test]]
+name = "capability"
+path = "tests/capability.rs"
+harness = false
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = { workspace = true }
+nix = { workspace = true, features = ["process"] }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["time"] }
+tracing = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+pplx-space-test-env = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt", "sync", "test-util"] }
