@@ -364,6 +364,8 @@ async fn a_renewal_that_errors_stops_the_work_and_leaves_the_claim() -> TestDbRe
     fall_due.send(())?;
     let (work, stopped) = unending_work();
 
+    // The retries and their waits run on the paused clock.
+    tokio::time::pause();
     let ended = run_under_renewed_claim(
         &unreachable,
         &claim_token,
@@ -375,6 +377,7 @@ async fn a_renewal_that_errors_stops_the_work_and_leaves_the_claim() -> TestDbRe
         work,
     )
     .await;
+    tokio::time::resume();
 
     assert!(ended.is_err(), "the store error ends it: {ended:?}");
     assert!(stopped.load(Ordering::SeqCst), "the work is stopped");

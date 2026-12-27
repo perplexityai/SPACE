@@ -273,6 +273,25 @@ impl Driven {
         }
     }
 
+    /// Move the replica's clock to `at` in small steps, and give the database
+    /// a real moment after each to answer. A paused clock skips ahead whenever
+    /// the runtime is idle, but never past the end of the step. The database's
+    /// clock does not move with it.
+    async fn drive_to(&mut self, at: tokio::time::Instant) {
+        while tokio::time::Instant::now() < at {
+            let step = at.min(tokio::time::Instant::now() + Duration::from_millis(100));
+            tokio::time::pause();
+            self.while_driving(tokio::time::sleep_until(step)).await;
+            tokio::time::resume();
+            self.while_driving(tokio::time::sleep(Duration::from_millis(5)))
+                .await;
+        }
+    }
+
+    async fn drive_for(&mut self, span: Duration) {
+        self.drive_to(tokio::time::Instant::now() + span).await;
+    }
+
     async fn poll_once(&mut self) {
         if self.ended.is_some() {
             return;
@@ -742,20 +761,22 @@ async fn work_kept_through_a_slow_renewal_answer_runs_once(
     let taken = pool.acquire().await?;
     let answer_at = operation.claim_sent + answered_after;
     driven
-        .while_driving(tokio::time::sleep_until(
-            operation.claim_sent + Duration::from_millis(5200),
-        ))
+        .drive_to(operation.claim_sent + Duration::from_millis(5200))
         .await;
     assert!(!driven.work_runs(&hand).await, "{kind:?} stands still");
     assert!(!hand.dropped(), "{kind:?} is kept");
-    driven
-        .while_driving(tokio::time::sleep_until(answer_at))
-        .await;
+    driven.drive_to(answer_at).await;
     drop(taken);
-    driven
-        .while_driving(tokio::time::sleep(Duration::from_millis(500)))
-        .await;
-    assert!(driven.work_runs(&hand).await, "{kind:?} goes on");
+    let goes_on = async {
+        while !driven.work_runs(&hand).await {
+            driven
+                .while_driving(tokio::time::sleep(Duration::from_millis(10)))
+                .await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), goes_on)
+        .await
+        .map_err(|_| format!("{kind:?} does not go on"))?;
     hand.finish(result(OperationState::Succeeded, None));
     let (report, outcome) = driven.end().await??;
     assert_eq!(outcome, ExecutionOutcome::Succeeded);
@@ -910,12 +931,12 @@ async fn stopped_work_that_holds_the_only_connection_ends_the_attempt() -> TestD
 /// stopped: the result is recorded.
 #[tokio::test]
 async fn work_finished_before_a_late_renewal_error_is_recorded() -> TestDbResult<()> {
-    let db = pg_test_db().await?;
+    let db = pg_test_db_with_max_connections(8).await?;
     let store = PublicOperationStore::new(db.pool.clone());
     let stale = Duration::from_secs(12);
     let mut claim = claimed(&store, OperationKind::WakeSandbox, "sbx_late_error", stale).await?;
-    // The work stops after four seconds, the renewal fails after five, and the
-    // claim ends after six.
+    // The work stops after four seconds, the renewal fails once the test lets
+    // it, and the claim ends after six.
     claim.1.claim_sent -= Duration::from_secs(6);
     let operation = claim.1.clone();
     // Only the renewal writes `claimed_at` from here on. A statement trigger
@@ -923,7 +944,7 @@ async fn work_finished_before_a_late_renewal_error_is_recorded() -> TestDbResult
     for statement in [
         sql!(
             "CREATE FUNCTION fail_renewal() RETURNS trigger LANGUAGE plpgsql AS
-             $$ BEGIN PERFORM pg_sleep(5); RAISE EXCEPTION 'failed'; END $$"
+             $$ BEGIN PERFORM pg_advisory_xact_lock_shared(7703); RAISE EXCEPTION 'failed'; END $$"
         ),
         sql!(
             "CREATE TRIGGER fail_renewal BEFORE UPDATE OF claimed_at ON public_operations
@@ -932,13 +953,19 @@ async fn work_finished_before_a_late_renewal_error_is_recorded() -> TestDbResult
     ] {
         sqlx::query(statement).execute(&db.pool).await?;
     }
+    let mut failure = store.db().begin().await?;
+    sqlx::query(sql!("SELECT pg_advisory_xact_lock(7703)"))
+        .execute((&mut failure).into_sqlx())
+        .await?;
     let (hand, execution) = work();
-    let mut driven = Driven::new(store, claim, stale, execution);
+    let mut driven = Driven::new(store.clone(), claim, stale, execution);
     driven
-        .while_driving(tokio::time::sleep(Duration::from_millis(4_500)))
-        .await;
+        .while_driving(crate::test_support::wait_until_blocked_by(&mut failure))
+        .await?;
+    driven.drive_for(Duration::from_millis(4_500)).await;
     assert!(driven.ended.is_none() && !hand.dropped());
     hand.finish(result(OperationState::Succeeded, None));
+    failure.commit().await?;
     let (report, outcome) = driven.end().await??;
     assert_eq!(outcome, ExecutionOutcome::Succeeded);
     assert_eq!(report.succeeded, 1);
@@ -1015,13 +1042,9 @@ async fn the_looks_at_a_free_row_back_off() -> TestDbResult<()> {
     ))
     .execute((&mut tx).into_sqlx())
     .await?;
-    driven
-        .while_driving(tokio::time::sleep(Duration::from_secs(7)))
-        .await;
+    driven.drive_for(Duration::from_secs(7)).await;
     let before = released.load(Ordering::SeqCst);
-    driven
-        .while_driving(tokio::time::sleep(Duration::from_secs(3)))
-        .await;
+    driven.drive_for(Duration::from_secs(3)).await;
     let looks = released.load(Ordering::SeqCst) - before;
     assert!((1..=5).contains(&looks), "{looks} looks in 3 s");
     Ok(())
@@ -1831,7 +1854,7 @@ async fn a_renewal_error_after_the_claim_ended_leaves_a_ready_result_unrecorded(
     for statement in [
         sql!(
             "CREATE FUNCTION fail_renewal() RETURNS trigger LANGUAGE plpgsql AS
-             $$ BEGIN PERFORM pg_sleep(4); RAISE EXCEPTION 'failed'; END $$"
+             $$ BEGIN PERFORM pg_advisory_xact_lock_shared(7704); RAISE EXCEPTION 'failed'; END $$"
         ),
         sql!(
             "CREATE TRIGGER fail_renewal BEFORE UPDATE OF claimed_at ON public_operations
@@ -1840,14 +1863,20 @@ async fn a_renewal_error_after_the_claim_ended_leaves_a_ready_result_unrecorded(
     ] {
         sqlx::query(statement).execute(&db.pool).await?;
     }
+    let mut failure = second.db().begin().await?;
+    sqlx::query(sql!("SELECT pg_advisory_xact_lock(7704)"))
+        .execute((&mut failure).into_sqlx())
+        .await?;
     let (hand, execution) = work();
     let first = PublicOperationStore::new(replica(&db, 4).await?);
     let mut driven = Driven::new(first, claim, SIX, execution);
     driven
-        .while_driving(tokio::time::sleep(Duration::from_millis(3_300)))
-        .await;
+        .while_driving(crate::test_support::wait_until_blocked_by(&mut failure))
+        .await?;
+    driven.drive_for(Duration::from_millis(3_300)).await;
     assert!(hand.started() && driven.ended.is_none());
     hand.finish(result(OperationState::Succeeded, None));
+    failure.commit().await?;
     let Err(_) = driven.end().await? else {
         return Err("the attempt did not end on the failed renewal".into());
     };
@@ -1884,7 +1913,10 @@ async fn work_is_not_polled_after_a_stall_past_the_claim(
             .while_driving(tokio::time::sleep(Duration::from_millis(200)))
             .await;
     }
+    // Nothing polls the replica while its clock skips past the claim.
+    tokio::time::pause();
     tokio::time::sleep_until(claim_ends + Duration::from_millis(100)).await;
+    tokio::time::resume();
     assert!(!driven.work_runs(&hand).await, "the claim has ended");
     drop(held);
     hand.finish(result(OperationState::Succeeded, None));
