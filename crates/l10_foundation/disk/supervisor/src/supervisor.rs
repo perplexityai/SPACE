@@ -24,7 +24,8 @@ use crate::scan::{Scan, read_record, scan};
 #[cfg(test)]
 use crate::sweep::Hook;
 use crate::sweep::{
-    StartReport, files_stand, record_of_any_boot, remove_deleted, remove_empty, sweep,
+    StartReport, files_stand, record_of_any_boot, refuse_mounted, remove_deleted, remove_empty,
+    sweep,
 };
 use crate::sync::{AFTER_CLOSE, DeviceSync, Hold, Job, ServeId};
 use crate::{
@@ -1197,8 +1198,9 @@ impl Inner {
     }
 
     /// Marks the volume's record deleted. No file of the volume goes before
-    /// the mark is on disk.
+    /// the mark is on disk. A tree with a mount gets no mark.
     async fn mark_deleted(&self, volume: Uuid, record: Record) -> Result<(), Error> {
+        refuse_mounted(self, volume).await?;
         // The gate is given back at once: each removal takes it again.
         let writing = self.writing().await?;
         let mark = move |dir: &RecordDir| dir.mark_deleted(&record.identity());
