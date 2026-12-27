@@ -377,6 +377,12 @@ impl Drop for WriteTask {
 static UNFINISHED_UNDOS: parking_lot::Mutex<BTreeSet<Uuid>> =
     parking_lot::Mutex::new(BTreeSet::new());
 
+/// Takes the mark of `uuid` away, as the end of the process does.
+#[cfg(all(test, target_os = "linux"))]
+pub(super) fn forget_undo_mark(uuid: Uuid) {
+    UNFINISHED_UNDOS.lock().remove(&uuid);
+}
+
 /// An error where an undo of `uuid` did not end well.
 fn check_undo_mark(uuid: Uuid) -> Result<()> {
     if !UNFINISHED_UNDOS.lock().contains(&uuid) {
@@ -531,7 +537,7 @@ fn undo_refusal(what: impl std::fmt::Display) -> FileError {
 }
 
 /// Not in the ported source: the change of an [`undo_unfinished_seal`] may not be on the
-/// disk. It is the cause of the error of a call whose last `sync` failed, and of the error
+/// disk. It is the cause of the error of a call one of whose `sync`s failed, and of the error
 /// of every later undo and open of that uuid in the same process after a call that did not
 /// end well once it had begun to change the files.
 ///
@@ -561,6 +567,41 @@ async fn undo_header(file: &Arc<dyn VirtualFile>, name: &str) -> Result<HeaderTr
     Ok(header)
 }
 
+/// The header of the data file of [`undo_unfinished_seal`], and whether it was built from
+/// the header of the index file because the block in the data file is no header. A seal
+/// that was cut off in the write of the header can leave such a block. Nothing is written.
+async fn undo_data_header(
+    data_file: &Arc<dyn VirtualFile>,
+    index_file: Option<&Arc<dyn VirtualFile>>,
+) -> Result<(HeaderTrailer, bool)> {
+    let refusal = match undo_header(data_file, "data").await {
+        Ok(header) => return Ok((header, false)),
+        Err(error) => error,
+    };
+    // A header of another format version is not written over.
+    if refusal.kind() == FileErrorKind::UnknownVersion {
+        return Err(refusal);
+    }
+    let Some(index_file) = index_file else {
+        return Err(refusal);
+    };
+    let block = index_file.read_at(0, HEADER_SIZE as usize).await?;
+    data_header_of_index_block(&block)
+        .map(|header| (header, true))
+        .ok_or(refusal)
+}
+
+/// A `sync` of [`undo_unfinished_seal`], whose failure has [`UndoSyncError`] as its cause.
+async fn undo_sync(data_file: &Arc<dyn VirtualFile>, what: &'static str) -> Result<()> {
+    let Err(error) = data_file.sync().await else {
+        return Ok(());
+    };
+    // The message stays that of the failed call; the type is its cause.
+    let message = error.to_string();
+    let source = error.into_cause();
+    Err(UndoSyncError { what, source }).context(message)
+}
+
 /// Takes an unfinished seal, or a finished one, off the files of a write file, so that
 /// [`LSMTFile::open`] takes them again. `data_len` and `index_len` are the pair that
 /// [`LSMTFile::sync_for_undo`] gave before the seal began. The answer is whether the data
@@ -571,6 +612,13 @@ async fn undo_header(file: &Arc<dyn VirtualFile>, name: &str) -> Result<HeaderTr
 /// The caller makes sure that no write of the file was let in after that call. The index
 /// file is only read, and no byte that a mapping of it names is changed. It may be `None`,
 /// with `None` for its length, for a sparse upper only.
+///
+/// With an index file, the first change is a write of the header of the data file with the
+/// parent id that the header of the index file has, which is the one that the file had
+/// before the seal. It is made also where the header reads that way already, and a `sync`
+/// follows it before the file is cut: so no power loss leaves a file that takes writes and
+/// names the parent of the seal. A block of the data file that is no header is made again
+/// from the header of the index file, only where the file ends in a trailer of this upper.
 ///
 /// A call first waits for the writes, seals, undos and opens of the uuid that still run;
 /// one that is dropped there changes nothing. The checks and the change then run in a task of
@@ -601,21 +649,21 @@ pub async fn undo_unfinished_seal(
         index_file.is_some() == index_len.is_some(),
         "undo_unfinished_seal refused: an index file and its recorded length go together"
     );
-    let header = undo_header(&data_file, "data").await?;
+    let (header, _) = undo_data_header(&data_file, index_file.as_ref()).await?;
     // An index file has a header that reads too, and the cut would take its records.
     ensure!(
         header.is_data_file(),
         "undo_unfinished_seal refused: the data file is not a data file"
     );
-    // A write or a seal that was dropped still runs in its task, and the last step of a
-    // seal can cut the file: it ends before anything here is read.
+    // A write or a seal that was dropped still runs in its task, and it can cut the file
+    // or write its header: it ends before what is read here is used.
     let uuid = parse_uuid_field(&header.uuid).unwrap_or_else(Uuid::nil);
     let alone = WriteTask::alone(&write_tasks(uuid)).await?;
     check_undo_mark(uuid)?;
     // A task of its own, which a dropped caller does not stop, holds the count to its end.
     joined(tokio::spawn(async move {
         let _alone = alone;
-        undo_counted(data_file, index_file, data_len, index_len, header, uuid).await
+        undo_counted(data_file, index_file, data_len, index_len, uuid).await
     }))
     .await
 }
@@ -626,13 +674,18 @@ async fn undo_counted(
     index_file: Option<Arc<dyn VirtualFile>>,
     data_len: u64,
     index_len: Option<u64>,
-    header: HeaderTrailer,
     uuid: Uuid,
 ) -> Result<bool> {
     data_file.wait_for_pool_writes().await;
     if let Some(ref file) = index_file {
         file.wait_for_pool_writes().await;
     }
+    // Again: a call that was waited for can have written the header.
+    let (header, rebuilt) = undo_data_header(&data_file, index_file.as_ref()).await?;
+    ensure!(
+        parse_uuid_field(&header.uuid).unwrap_or_else(Uuid::nil) == uuid,
+        "undo_unfinished_seal refused: the data file got another uuid while the call waited"
+    );
     let size = data_file.size().await?;
     let layout = LSMTFile::rw_layout_from_header(&header)
         .and_then(RwLayout::ensure_supported)
@@ -646,6 +699,8 @@ async fn undo_counted(
     } else {
         HEADER_SIZE
     };
+    // The parent id that the data file had before the seal.
+    let mut old_parent = None;
     if let (Some(file), Some(recorded)) = (index_file.as_ref(), index_len) {
         let record = size_of::<DiskSegmentMapping>() as u64;
         ensure!(
@@ -664,6 +719,7 @@ async fn undo_counted(
             !index_header.is_data_file() && index_header.uuid == header.uuid,
             "undo_unfinished_seal refused: the index file is not the one of this data file"
         );
+        old_parent = Some(index_header.parent_uuid);
         let count = (recorded - HEADER_SIZE) / record;
         if count > 0 {
             let count = usize::try_from(count).context("index size does not fit usize")?;
@@ -708,34 +764,66 @@ async fn undo_counted(
         trailer_at_end(&data_file, data_len, data_end, &header).await?;
     }
 
-    let mut changed = false;
-    if size != data_len {
-        if size < data_len {
-            // The last step of a seal of a hybrid upper cuts preallocated space off.
-            let seal = if layout == RwLayout::HybridLogStructured {
-                trailer_at_end(&data_file, size, data_end, &header).await?
-            } else {
-                None
-            };
-            let Some(seal) = seal.filter(|trailer| {
-                trailer.uuid == header.uuid
-                    && trailer.virtual_size.get() == header.virtual_size.get()
-                    && (data_end..=data_len).contains(&trailer.index_offset.get())
-                    && layer_end(trailer) == Some(size)
-            }) else {
-                bail!(
-                    "undo_unfinished_seal refused: the data file has {size} bytes, less than the \
-                     recorded length {data_len}, and no seal of this upper cut it; it is not made \
-                     longer"
-                );
-            };
-            let longest = longest_before_seal(seal.index_offset.get(), header.virtual_size.get());
-            ensure!(
-                data_len <= longest,
-                "undo_unfinished_seal refused: the recorded length {data_len} is more than the \
-                 data file can have had before its seal, at most {longest} bytes"
+    // A header that was built from the index file says nothing of the data file: an older
+    // copy of the upper has the same one. The trailer of the seal that left the block says
+    // that the file is the one.
+    if rebuilt {
+        let ends_in_its_seal = trailer_at_end(&data_file, size, data_end, &header)
+            .await?
+            .is_some_and(|trailer| {
+                is_trailer_of(&trailer, &header, size, data_end, data_len)
+                    && LSMTFile::rw_layout_from_header(&trailer).is_ok_and(|found| found == layout)
+            });
+        ensure!(
+            ends_in_its_seal,
+            "undo_unfinished_seal refused: the header of the data file is not valid"
+        );
+    }
+    if size < data_len {
+        // The last step of a seal of a hybrid upper cuts preallocated space off.
+        let seal = if layout == RwLayout::HybridLogStructured {
+            trailer_at_end(&data_file, size, data_end, &header).await?
+        } else {
+            None
+        };
+        let Some(seal) = seal.filter(|trailer| {
+            trailer.uuid == header.uuid
+                && trailer.virtual_size.get() == header.virtual_size.get()
+                && (data_end..=data_len).contains(&trailer.index_offset.get())
+                && layer_end(trailer) == Some(size)
+        }) else {
+            bail!(
+                "undo_unfinished_seal refused: the data file has {size} bytes, less than the \
+                 recorded length {data_len}, and no seal of this upper cut it; it is not made \
+                 longer"
             );
-        }
+        };
+        let longest = longest_before_seal(seal.index_offset.get(), header.virtual_size.get());
+        ensure!(
+            data_len <= longest,
+            "undo_unfinished_seal refused: the recorded length {data_len} is more than the \
+             data file can have had before its seal, at most {longest} bytes"
+        );
+    }
+
+    // The header before the cut: a file that is cut takes writes, and must not then name
+    // the parent of the seal.
+    let mut changed = false;
+    if let Some(parent_uuid) = old_parent {
+        let mut old = header;
+        old.parent_uuid = parent_uuid;
+        changed = rebuilt || old.parent_uuid != header.parent_uuid;
+        UNFINISHED_UNDOS.lock().insert(uuid);
+        // Also where the header reads that way: after a failed `sync` the cache can show
+        // bytes that the disk does not have.
+        write_header_block(&data_file, &old).await?;
+        undo_sync(
+            &data_file,
+            "the sync of the header in undo_unfinished_seal failed: the change may not be on the disk",
+        )
+        .await?;
+    }
+    if size != data_len {
         UNFINISHED_UNDOS.lock().insert(uuid);
         data_file.truncate(data_len).await?;
         changed = true;
@@ -749,14 +837,11 @@ async fn undo_counted(
         write_whole(&data_file, data_len - HEADER_SIZE, &zeros).await?;
         changed = true;
     }
-    if let Err(error) = data_file.sync().await {
-        // The message stays that of the failed call; the type is its cause.
-        let message = error.to_string();
-        let source = error.into_cause();
-        let what =
-            "the sync at the end of undo_unfinished_seal failed: the change may not be on the disk";
-        return Err(UndoSyncError { what, source }).context(message);
-    }
+    undo_sync(
+        &data_file,
+        "the sync at the end of undo_unfinished_seal failed: the change may not be on the disk",
+    )
+    .await?;
     UNFINISHED_UNDOS.lock().remove(&uuid);
     Ok(changed)
 }
@@ -809,6 +894,21 @@ fn longest_before_seal(index_offset: u64, virtual_size: u64) -> u64 {
     index_offset
         .saturating_add(virtual_size.saturating_mul(2))
         .saturating_add(MAX_PREALLOC_CHUNK + ALIGNMENT_4K as u64)
+}
+
+/// Whether `trailer`, the last block of the first `size` bytes, is one that a seal of the
+/// upper of `header` wrote there, with no data byte of the upper at or past its index.
+fn is_trailer_of(
+    trailer: &HeaderTrailer,
+    header: &HeaderTrailer,
+    size: u64,
+    data_end: u64,
+    data_len: u64,
+) -> bool {
+    trailer.uuid == header.uuid
+        && trailer.virtual_size.get() == header.virtual_size.get()
+        && (data_end..=data_len).contains(&trailer.index_offset.get())
+        && layer_end(trailer) == Some(size)
 }
 
 /// Where a file ends whose last block is `trailer`, as `write_layer_tail` lays it out.

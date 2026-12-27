@@ -173,6 +173,7 @@ space_rust_test(
         "src/lsmt_file/tests/port_undo_cut.rs",
         "src/lsmt_file/tests/port_undo_dropped.rs",
         "src/lsmt_file/tests/port_undo_guards.rs",
+        "src/lsmt_file/tests/port_undo_power.rs",
         "src/lsmt_file/tests/port_version.rs",
         "src/lsmt_file/tests/probe.rs",
         "src/lsmt_file/tests/sealed.rs",
