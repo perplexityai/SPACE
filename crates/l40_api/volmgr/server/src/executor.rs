@@ -64,6 +64,7 @@ mod sparse_shadow;
 mod stream_pull_timing;
 mod stream_writeback;
 mod transfer_metrics;
+mod writeback_advice;
 mod writeback_coordinator;
 
 pub(crate) use artifact_role::*;
@@ -75,6 +76,7 @@ pub use sparse_shadow::*;
 use stream_pull_timing::*;
 use stream_writeback::*;
 use transfer_metrics::*;
+pub use writeback_advice::WritebackAdviceController;
 pub use writeback_coordinator::*;
 
 // zstd compression level: 3 gives a good balance of speed vs. ratio for large
@@ -499,20 +501,6 @@ pub fn dedup_key(
     }
 }
 
-/// Repeat a downloaded file's page-cache advice once its writeback finishes.
-///
-/// The advice issued right after a download is written drops only its clean
-/// pages. The still-dirty rest stays cached after writeback, charged to this
-/// container, and a later read marks it active, so it counts toward the
-/// working set until the kernel reclaims it at the memory limit. The wait runs
-/// on a blocking thread so the transfer is not held up by the disk.
-fn advise_dontneed_after_writeback(path: &Path, operation: &'static str) {
-    let path = path.to_path_buf();
-    drop(tokio::task::spawn_blocking(move || {
-        page_cache::advise_path_dontneed_after_writeback(&path, operation);
-    }));
-}
-
 /// Sibling `.partial` path used for atomic-rename downloads.
 ///
 /// The download streams into `<local_path>.partial`; on success the file is
@@ -697,10 +685,6 @@ async fn decompress_in_place(
             std::fs::rename(&tmp, &dst)
                 .map_err(|e| JobError::Permanent(format!("rename decompressed file: {e}")))?;
             page_cache::advise_path_dontneed(&dst, "decompressed volume download output");
-            advise_dontneed_after_writeback(
-                &dst,
-                "decompressed volume download output after writeback",
-            );
             Ok(CappedDecode::Complete(DecompressionReport {
                 mode,
                 candidate_hole_bytes,
@@ -1071,6 +1055,7 @@ pub struct TransferExecutor {
     shadow_staging_dir: PathBuf,
     shadow_comparison_permits: Arc<tokio::sync::Semaphore>,
     shadow_comparisons: ShadowComparisonController,
+    writeback_advice: WritebackAdviceController,
 }
 
 fn codec_admission_closed(closed: CodecAdmissionClosed) -> JobError {
@@ -1206,6 +1191,7 @@ impl TransferExecutor {
                 SHADOW_COMPARISON_CONCURRENCY,
             )),
             shadow_comparisons,
+            writeback_advice: WritebackAdviceController::new(),
         }
     }
 
@@ -1221,6 +1207,10 @@ impl TransferExecutor {
 
     pub fn shadow_comparison_controller(&self) -> ShadowComparisonController {
         self.shadow_comparisons.clone()
+    }
+
+    pub fn writeback_advice_controller(&self) -> WritebackAdviceController {
+        self.writeback_advice.clone()
     }
 
     pub(crate) fn stream_pull_context(&self) -> StreamPullContext {

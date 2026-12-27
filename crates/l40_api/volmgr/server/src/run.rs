@@ -601,6 +601,7 @@ pub async fn run(
 
     let worker = service.worker();
     let shadow_comparisons = service.shadow_comparison_controller();
+    let writeback_advice = service.writeback_advice_controller();
     let transfer_admission = service.transfer_admission();
     let stream_receive_scopes = service.stream_receive_scopes();
     worker.recover_and_log("vol-mgr.transfer");
@@ -688,11 +689,23 @@ pub async fn run(
     let transfer_drain_timeout = config.transfer_drain_timeout;
     let transfer_drain_deadline = tokio::time::Instant::now() + transfer_drain_timeout;
     tracing::info!("finishing running transfers; new submissions are persisted for the successor");
-    let (executors_quiescent, shadow_comparisons_drained, stream_receives_drained) = tokio::join!(
+    let (
+        executors_quiescent,
+        shadow_comparisons_drained,
+        stream_receives_drained,
+        writeback_advice_drained,
+    ) = tokio::join!(
         worker.wait_for_executors(transfer_drain_timeout),
         shadow_comparisons.shutdown(transfer_drain_timeout),
         stream_receive_scopes.wait_for_idle(transfer_drain_timeout),
+        writeback_advice.shutdown(transfer_drain_timeout),
     );
+    if !writeback_advice_drained {
+        tracing::error!(
+            drain_timeout_secs = config.transfer_drain_timeout.as_secs(),
+            "page-cache writeback waits exceeded the transfer drain deadline; process will exit while holding ownership"
+        );
+    }
     if !shadow_comparisons_drained {
         tracing::warn!(
             drain_timeout_secs = config.transfer_drain_timeout.as_secs(),
@@ -768,6 +781,18 @@ pub async fn run(
         &mut service_mutex,
     )
     .await;
+    if !writeback_advice_drained {
+        // A blocking writeback wait cannot be cancelled, and the runtime
+        // would wait for it without a deadline after `run` returns. Exit
+        // here instead; the kernel releases flock at the process boundary.
+        service_mutex
+            .take()
+            .expect("service mutex held until writeback waits stop")
+            .hard_exit(
+                1,
+                "page-cache writeback waits exceeded the transfer drain deadline",
+            );
+    }
     if !executors_quiescent {
         // Do not drop the mutex while old executor tasks still exist. A hard
         // process boundary stops those tasks before the kernel releases flock;

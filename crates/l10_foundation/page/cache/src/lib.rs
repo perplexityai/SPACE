@@ -141,28 +141,20 @@ pub fn advise_path_dontneed(_path: &Path, _operation: &'static str) {}
 
 /// Wait for a file's writeback to finish, then ask Linux to reclaim its cache.
 ///
-/// [`advise_path_dontneed`] right after a write drops only the pages that are
+/// [`advise_dontneed`] right after a write drops only the pages that are
 /// already clean. The rest stay cached after writeback completes, charged to
 /// the writer's cgroup, and a later read of the file marks them active, so
 /// they count toward the writer's working set. This blocks until the file's
 /// dirty pages reach the disk, so call it off the latency path.
+///
+/// It takes an open file rather than a path so the advice applies to the file
+/// the caller wrote, even if the path is replaced before this runs. `path` is
+/// used only in log fields.
 #[cfg(target_os = "linux")]
-pub fn advise_path_dontneed_after_writeback(path: &Path, operation: &'static str) {
-    let file = match std::fs::File::open(path) {
-        Ok(file) => file,
-        Err(error) => {
-            tracing::debug!(
-                error = %error,
-                path = %path.display(),
-                operation,
-                "failed to open file for page-cache advice after writeback"
-            );
-            return;
-        }
-    };
+pub fn advise_dontneed_after_writeback(file: &std::fs::File, path: &Path, operation: &'static str) {
     // A zero length covers the range from the offset to the end of the file.
     if let Err(error) = sync_file_range(
-        &file,
+        file,
         0,
         0,
         libc::SYNC_FILE_RANGE_WAIT_BEFORE
@@ -176,11 +168,16 @@ pub fn advise_path_dontneed_after_writeback(path: &Path, operation: &'static str
             "failed to wait for file writeback before page-cache advice"
         );
     }
-    advise_dontneed(&file, path, operation);
+    advise_dontneed(file, path, operation);
 }
 
 #[cfg(not(target_os = "linux"))]
-pub fn advise_path_dontneed_after_writeback(_path: &Path, _operation: &'static str) {}
+pub fn advise_dontneed_after_writeback(
+    _file: &std::fs::File,
+    _path: &Path,
+    _operation: &'static str,
+) {
+}
 
 #[cfg(target_os = "linux")]
 fn advise_dontneed_inner(file: &std::fs::File) -> std::io::Result<()> {
