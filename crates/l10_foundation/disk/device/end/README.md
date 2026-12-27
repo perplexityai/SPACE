@@ -80,6 +80,8 @@ A server that cannot record its claim file gets `ServerLockError::Record` from `
 
 ## What stays open
 
+- A call without `server_pid` never asks for a kill.
+- A server that hangs after an answered stop gets no kill advice, and the volume stays held.
 - A device that is not dead after its stop was answered well gets no second stop. If it never dies by itself, it keeps its number until the next boot. If its server is killed and the device then waits for recovery, the answer is `Stuck`, and `EndHow::GiveUp` does not end it.
 - A program that dies between the note and the stop leaves a device that no later call stops. If the device does not die by itself, its number is lost until the next boot. The same holds for a program that dies after a refused stop and before it has cleared the note.
 - If the limit passes while the rename of a note is under way, and the rename does not end soon after, the note can still come for a stop that never went out. It then counts as a note from before, so no later call sends a stop until the device is dead. The answer says `NotCleared`.
