@@ -5,7 +5,7 @@ use std::{
     sync::mpsc::channel, thread, time::Duration,
 };
 
-use tokio::time::{Instant, sleep, timeout_at};
+use tokio::time::{Instant, sleep, timeout, timeout_at};
 
 use crate::{
     DeviceCalls, DeviceRead, DeviceState, DeviceTarget, DiskSize, EndAnswer, EndFailure, EndHow,
@@ -142,6 +142,55 @@ enum Call {
 }
 
 pub(crate) async fn end(
+    request: &EndRequest,
+    calls: &dyn DeviceCalls,
+    note: &mut Note,
+    deadline: Instant,
+) -> EndOutcome {
+    let outcome = attempt(request, calls, note, deadline).await;
+    confirm_kill(request, calls, note, outcome).await
+}
+
+/// A kill is asked for only if a read of the device, made for this, shows the
+/// server that the caller named.
+async fn confirm_kill(
+    request: &EndRequest,
+    calls: &dyn DeviceCalls,
+    note: &Note,
+    outcome: EndOutcome,
+) -> EndOutcome {
+    let without_kill = match outcome {
+        EndOutcome::KillServer(_) => EndOutcome::NotKnown,
+        EndOutcome::Stuck { kill_server: true } => EndOutcome::Stuck { kill_server: false },
+        outcome => return outcome,
+    };
+    // A call that broke its limit is heard until one grace past the deadline,
+    // and the caller waits for two.
+    let limit = grace(request) / 2;
+    match timeout(limit, calls.read_device(request.dev_id, limit)).await {
+        Ok(Ok(DeviceRead::Device {
+            owner_tag,
+            server_pid,
+            state,
+            ..
+        })) if owner_tag == request.owner_tag.get() => match request.server_pid {
+            Some(named) if named.get() == server_pid => outcome,
+            // `OtherServer` says that no stop went out.
+            Some(_)
+                if state == DeviceState::Live
+                    && server_pid > 0
+                    && !note.stop_sent()
+                    && !note.is_from_before() =>
+            {
+                EndOutcome::OtherServer
+            }
+            _ => without_kill,
+        },
+        _ => without_kill,
+    }
+}
+
+async fn attempt(
     request: &EndRequest,
     calls: &dyn DeviceCalls,
     note: &mut Note,

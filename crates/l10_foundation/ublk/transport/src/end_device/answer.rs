@@ -66,8 +66,7 @@ pub enum DeviceEnd {
     /// The device `dev_id` waits for a server that recovers it, or will when
     /// the driver has seen that its server ended. The driver keeps the writes
     /// that were not answered for that server, and a stop would fail them: the
-    /// data would be lost. So this call sent no stop and no delete. Also a live
-    /// device with recovery whose server is not the one that the caller named.
+    /// data would be lost. So this call sent no stop and no delete.
     ///
     /// Recover the device. Only an explicit end of the volume gives them up:
     /// [`give_up_device`](super::give_up_device).

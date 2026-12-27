@@ -80,6 +80,9 @@ pub enum DeviceRead {
     Device {
         /// 0 if the device has no readable tag.
         owner_tag: u64,
+        /// The process id of the server as the driver shows it. 0 or less is
+        /// none.
+        server_pid: i32,
         state: DeviceState,
         disk: DiskSize,
     },

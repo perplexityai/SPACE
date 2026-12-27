@@ -138,10 +138,12 @@ fn to_read(read: ublk::DeviceRead) -> DeviceRead {
         ublk::DeviceRead::NotKnown => DeviceRead::NotKnown,
         ublk::DeviceRead::Device {
             owner_tag,
+            server_pid,
             state,
             disk,
         } => DeviceRead::Device {
             owner_tag,
+            server_pid,
             state: match state {
                 ublk::DeviceState::Dead => DeviceState::Dead,
                 ublk::DeviceState::Live => DeviceState::Live,

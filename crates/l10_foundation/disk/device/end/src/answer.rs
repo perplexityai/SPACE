@@ -31,8 +31,8 @@ pub enum EndOutcome {
     /// The device waits for a new server. Only
     /// [`EndHow::GiveUp`](crate::EndHow::GiveUp) ends it.
     WaitsForRecovery,
-    /// The device has recovery and reads live with another server than
-    /// `server_pid`. A successor may serve it, or that id is old. No stop was
+    /// The device reads live with another server than `server_pid`. A
+    /// successor may serve it, or that id is old. No stop was
     /// sent, with [`EndHow::GiveUp`](crate::EndHow::GiveUp) neither. Read the
     /// server of the volume again, and call again with it.
     OtherServer,

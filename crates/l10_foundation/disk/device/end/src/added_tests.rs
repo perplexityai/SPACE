@@ -260,6 +260,7 @@ impl DeviceCalls for Late {
             tokio::time::sleep(limit + Duration::from_millis(90)).await;
             Ok(DeviceRead::Device {
                 owner_tag: 1,
+                server_pid: 0,
                 state: DeviceState::Dead,
                 disk: DiskSize::Sectors(0),
             })
@@ -393,5 +394,68 @@ fn a_note_stays_without_proof_that_its_device_is_over() {
         fs::write(&path, &written).unwrap();
         let _state = Note::open(&request, &boot_id, None).settle(outcome);
         assert_eq!(fs::read_to_string(&path).unwrap(), written, "{outcome:?}");
+    }
+}
+
+/// A live device whose stop has begun: size 0, served by process 41.
+struct StopBegun;
+
+impl DeviceCalls for StopBegun {
+    fn read_device(&self, _: u32, _: Duration) -> DeviceCall<'_, Result<DeviceRead, EndFailure>> {
+        Box::pin(async {
+            Ok(DeviceRead::Device {
+                owner_tag: 1,
+                server_pid: 41,
+                state: DeviceState::Live,
+                disk: DiskSize::Sectors(0),
+            })
+        })
+    }
+
+    fn end_device<'a>(
+        &'a self,
+        _: &'a DeviceTarget,
+        _: BeforeStop<'a>,
+        _: Duration,
+    ) -> DeviceCall<'a, EndOutcome> {
+        unreachable!("no stop goes to this device")
+    }
+
+    fn end_device_after_stop<'a>(
+        &'a self,
+        device: &'a DeviceTarget,
+        before_stop: BeforeStop<'a>,
+        limit: Duration,
+    ) -> DeviceCall<'a, EndOutcome> {
+        self.end_device(device, before_stop, limit)
+    }
+
+    fn give_up_device<'a>(
+        &'a self,
+        device: &'a DeviceTarget,
+        before_stop: BeforeStop<'a>,
+        limit: Duration,
+    ) -> DeviceCall<'a, EndOutcome> {
+        self.end_device(device, before_stop, limit)
+    }
+}
+
+#[test]
+fn a_kill_is_asked_for_only_with_the_server_that_the_device_shows() {
+    for (named, outcome) in [
+        (42, EndOutcome::OtherServer),
+        (41, EndOutcome::Stuck { kill_server: true }),
+        (0, EndOutcome::Stuck { kill_server: false }),
+    ] {
+        // A process keeps the lock of a device that it ended.
+        let folder = Folder::new(&format!("kill-{named}"));
+        prepare_end(&folder.0).unwrap();
+        let boot_id = folder.0.join("boot-id");
+        fs::write(&boot_id, "boot").unwrap();
+        let mut request = request(&folder.0);
+        request.server_pid = NonZeroI32::new(named);
+        request.limit = Duration::from_millis(600);
+        let answer = settle(&request, &StopBegun, &boot_id);
+        assert_eq!(answer.outcome, outcome, "{named}");
     }
 }
