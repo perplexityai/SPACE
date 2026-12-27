@@ -17,13 +17,15 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use nix::sys::stat::{major, minor};
-use pplx_space_disk_record::{FailReason, NewWrite, Phase, Record, RecordDir, SealedLayer};
+use pplx_space_disk_record::{
+    FailReason, NewWrite, Phase, Record, RecordDir, RecordError, SealedLayer,
+};
 use tokio::sync::{Mutex, MutexGuard, oneshot, watch};
 use tokio::time::Instant;
 use uuid::Uuid;
 
 use crate::control::ControlError;
-use crate::supervisor::{Inner, Step, Supervisor, VolumeState, WORD_LIMIT};
+use crate::supervisor::{Inner, Step, Supervisor, VolumeState, WORD_LIMIT, blocking};
 use crate::{Endpoint, Error, FillError, HostState, Why, after, metrics, within};
 
 /// Opens the block device of a served volume, to sync it later.
@@ -587,6 +589,15 @@ impl Supervisor {
         if serve.is_some_and(|serve| inner.note_flush_failed(volume, serve)) {
             metrics::unrecorded(volume, AFTER_CLOSE);
         }
+        // On disk before the wait for the volume: a rest that holds it can
+        // then not confirm its mark, and a supervisor that starts after this
+        // one ended reads the failure.
+        if let Some(serve) = serve
+            && !inner.new_write().contains(&volume)
+            && let Err(error) = Inner::mark_failure(inner, volume, serve).await
+        {
+            tracing::error!(%volume, %error, "no mark of a failed flush was left");
+        }
         inner.usable()?;
         let gate = inner.locks.gate(&volume);
         let _held = gate.lock().await;
@@ -782,6 +793,47 @@ impl Inner {
         let gate = self.locks.gate(&volume);
         let _held = gate.lock().await;
         Some(Ran::Failed(self.fail(volume, serve).await.ok()))
+    }
+
+    /// Leaves the mark of a failed flush of `serve` in the volume's
+    /// directory, when the record there is of the same write file. It takes
+    /// no volume's lock.
+    async fn mark_failure(inner: &Arc<Self>, volume: Uuid, serve: ServeId) -> Result<(), Error> {
+        let _writing = inner.writing_failure().await?;
+        let until = after(inner.config.control_limit);
+        loop {
+            let (of, directory) = (Arc::clone(inner), inner.config.directory_of(volume));
+            let marked = blocking(move || {
+                RecordDir::open(&directory)?.mark_flush_failed(|record| {
+                    of.same_write_file(volume, serve, serve_of(record)) == Some(true)
+                })
+            });
+            match marked.await? {
+                Ok(()) => return Ok(()),
+                Err(RecordError::Busy) if until.is_none_or(|until| Instant::now() < until) => {}
+                Err(source) => return Err(Error::Record { volume, source }),
+            }
+        }
+    }
+
+    /// Whether `of`, the serve that a record names, has the write file of
+    /// `serve`. `Some(false)` when that is not known, `None` when no serve
+    /// has that write file after `serve`. Ask only after the record was read:
+    /// a new serve of the write file is in the record before its entry moves.
+    pub(crate) fn same_write_file(
+        &self,
+        volume: Uuid,
+        serve: ServeId,
+        of: ServeId,
+    ) -> Option<bool> {
+        let entries = self.entries();
+        let entry = entries.get(&volume);
+        match entry.filter(|entry| entry.takes_failure_of(serve)) {
+            Some(entry) => Some(
+                entry.takes_failure_of(of) || (of.0 == entry.device_id && entry.next == Some(of.1)),
+            ),
+            None => (of == serve).then_some(true),
+        }
     }
 
     /// Notes a failed flush in memory. `true` when a close has looked for

@@ -2493,3 +2493,33 @@ async fn a_failure_noted_while_a_started_volume_is_recorded_answers_no_endpoint(
     let failed = Phase::Failed(FailReason::FlushFailed);
     assert_eq!(phase_of(&rig, volume), Some(failed));
 }
+
+#[tokio::test]
+async fn a_failure_reported_while_a_rest_holds_the_volume_is_there_for_the_next_supervisor() {
+    let rig = Rig::new();
+    let (supervisor, _) = rig.start().await;
+    let spec = rig.spec(1);
+    supervisor.serve(spec.clone()).await.unwrap();
+    let volume = spec.id;
+    let reached = Arc::new(Notify::new());
+    *lock(&supervisor.inner.stop_at) = Some((Cut::RestUnconfirmed, Arc::clone(&reached)));
+    let one = supervisor.clone();
+    let _rest = tokio::spawn(async move { one.rest(volume, 10 * SECOND).await });
+    reached.notified().await;
+    let one = supervisor.clone();
+    let _told = tokio::spawn(async move { one.fail_flush(volume).await });
+    // This supervisor goes no further: both calls stay where they are.
+    let mark = rig
+        .config
+        .directory_of(volume)
+        .join(pplx_space_disk_record::FLUSH_FAILED_FILE);
+    for _ in 0..500 {
+        if mark.exists() {
+            break;
+        }
+        tokio::time::sleep(SECOND / 100).await;
+    }
+    let (next, _) = rig.start().await;
+    let rested = next.rest(volume, 10 * SECOND).await.unwrap();
+    assert_eq!(rested, Rested::Failed(FailReason::FlushFailed));
+}

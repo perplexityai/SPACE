@@ -109,7 +109,8 @@ own process as a library.
   rest is rest. A volume left between the two is held with its files: it has
   not failed, and it takes no seal, restart or attach. A rest ends only when
   a new attach replaces the record, before its program starts; a start of the
-  supervisor ends none.
+  supervisor ends none. The mark of a failed start is held back by a mount in
+  the same way.
 - Before the program is asked, the record says that a rest is asked for
   (`rest_asked`). The mark, a program that holds writes, a seal and a start
   of the write file take it away. `start` finishes a served record that still has it,
@@ -159,7 +160,11 @@ own process as a library.
   the volume's directory; `FLUSH_FAILED_FILE` of the record crate says what a
   program has to do, and no real program is in this tree yet. A verb that finds
   the mark fails the volume, also with the program gone. A `stop` looks again
-  after the program ended and then writes no mark of a good flush.
+  after the program ended and then writes no mark of a good flush. A failure
+  that is reported to the supervisor (`fail_flush`) makes the same mark before
+  it waits for the volume, so it is there after a restart and no rest is
+  confirmed past it. A new attach with a new write file that is writing its
+  record gets none: the failure is of the write file that goes.
 - After a good sync, `sync_device` asks the program for its health, for at most
   one second: a program that could not write the mark says it only there. A
   sync is done only when that health says that no flush had failed. With no

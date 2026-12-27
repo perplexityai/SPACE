@@ -305,7 +305,7 @@ pub(crate) struct Entry {
     earlier: Vec<u64>,
     /// The tag of a later serve of the same write file that the record can
     /// have: the change that writes it failed, and so did the read after it.
-    next: Option<u64>,
+    pub(crate) next: Option<u64>,
 }
 
 impl Entry {
@@ -358,6 +358,9 @@ pub(crate) struct Inner {
     changes: watch::Sender<u64>,
     /// One lock for each volume: its verbs run one at a time.
     pub(crate) locks: Arc<KeyedLock<Uuid>>,
+    /// The volumes whose record a new write file is being written into. A
+    /// failed flush told then is of the one that goes, and leaves no mark.
+    pub(crate) new_write: Mutex<HashSet<Uuid>>,
     /// An entry for each record of this boot, in every phase.
     entries: Mutex<HashMap<Uuid, Entry>>,
     /// Device IDs of forgotten volumes whose device is another's.
@@ -574,6 +577,12 @@ impl Inner {
 
     pub(crate) fn entries(&self) -> MutexGuard<'_, HashMap<Uuid, Entry>> {
         self.entries.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn new_write(&self) -> MutexGuard<'_, HashSet<Uuid>> {
+        self.new_write
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Notes the state of a serve of the volume. An entry of the same serve
@@ -937,20 +946,10 @@ impl Inner {
         let Some(record) = record.filter(|record| !record.deleted) else {
             return Ok(true);
         };
-        // Looked at only after the read: a new serve of the write file is in
-        // the record before its entry moves.
         let of = (record.device_id, record.owner_tag);
-        let covered = match self
-            .entries()
-            .get(&volume)
-            .filter(|entry| entry.takes_failure_of(serve))
-        {
-            Some(entry) => {
-                entry.takes_failure_of(of) || (of.0 == entry.device_id && entry.next == Some(of.1))
-            }
-            None if of == serve => true,
+        let Some(covered) = self.same_write_file(volume, serve, of) else {
             // No serve has the write file of that sync after it.
-            None => return Ok(true),
+            return Ok(true);
         };
         if !covered {
             return Ok(false);
@@ -1912,6 +1911,7 @@ impl Supervisor {
             sync,
             changes: watch::Sender::new(0),
             locks: Arc::default(),
+            new_write: Mutex::default(),
             entries: Mutex::new(HashMap::new()),
             foreign: Mutex::default(),
             unmarked: Mutex::default(),

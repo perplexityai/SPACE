@@ -177,6 +177,25 @@ impl RecordDir {
         }
     }
 
+    /// Makes [`FLUSH_FAILED_FILE`] and syncs it and the directory, when
+    /// `ours` says so of the record that is there. It holds the lock of the
+    /// changes, so no change that the mark refuses is between its look and
+    /// its write. With no record, or a deleted one, nothing is made.
+    pub fn mark_flush_failed(&self, ours: impl FnOnce(&Record) -> bool) -> Result<(), RecordError> {
+        let _lock = self.lock()?;
+        let record = self.load()?;
+        if !record.is_some_and(|record| !record.deleted && ours(&record)) {
+            return Ok(());
+        }
+        // Any entry with the name is the mark.
+        if !self.flush_marked()? {
+            let flags = OFlag::O_WRONLY | OFlag::O_CREAT;
+            let mark = self.open_own(FLUSH_FAILED_FILE, flags)?;
+            mark.ok_or(RecordError::NoDirectory)?.sync_all()?;
+        }
+        Ok(sync_directory(&self.dir)?)
+    }
+
     fn refuse_marked(&self) -> Result<(), RecordError> {
         let in_doubt = || Ok::<_, RecordError>(self.load()?.is_some_and(|r| r.writes_in_doubt));
         if self.flush_marked()? || in_doubt()? {

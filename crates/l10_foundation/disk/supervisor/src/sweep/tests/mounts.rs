@@ -289,3 +289,25 @@ fn a_repeated_rest_looks_for_a_mount_before_it_confirms_the_mark() {
         },
     );
 }
+
+#[test]
+fn a_failed_start_over_a_mount_gets_no_rest_mark() {
+    in_private_mounts("a_failed_start_over_a_mount_gets_no_rest_mark", async {
+        let rig = Rig::new();
+        let (supervisor, _) = rig.start().await;
+        let spec = rig.spec(1);
+        *lock(&rig.host.how) = How::FailStart;
+        let reached = Arc::new(Notify::new());
+        *lock(&supervisor.inner.stop_at) = Some((Step::FailedStartEnded, Arc::clone(&reached)));
+        let (one, volume) = (supervisor.clone(), spec.id);
+        let failed = tokio::spawn(async move { one.serve(spec).await });
+        reached.notified().await;
+        let directory = rig.config.directory_of(volume);
+        bind(&directory, &directory);
+        *lock(&supervisor.inner.stop_at) = None;
+        supervisor.inner.go.notify_one();
+        failed.await.unwrap().unwrap_err();
+        let record = rig.record(volume).unwrap();
+        assert!(!record.at_rest && !record.rest_unconfirmed, "{record:?}");
+    });
+}

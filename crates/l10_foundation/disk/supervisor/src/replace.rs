@@ -414,18 +414,24 @@ impl Inner {
         }
         let (of, write) = (record.clone(), record.write.id);
         let first = move |dir: &RecordDir| dir.rest_unconfirmed(&of.identity(), write);
-        self.while_busy(writing, volume, until, first).await?;
-        self.at(Step::RestUnconfirmed).await;
-        if self.marked(volume).await? {
-            self.note_flush_failed(volume, serve);
+        // A failure that is reported meanwhile refuses either write by its
+        // mark: that is an answer of failed, not an error of the rest.
+        let written = self.while_busy(writing, volume, until, first).await;
+        if !self.flush_failed(volume, serve) {
+            written?;
+            self.at(Step::RestUnconfirmed).await;
+            if self.marked(volume).await? {
+                self.note_flush_failed(volume, serve);
+            }
         }
         if !self.flush_failed(volume, serve) {
             let of = record.clone();
             let second = move |dir: &RecordDir| dir.confirm_rest(&of.identity(), write);
-            self.while_busy(writing, volume, until, second).await?;
+            let written = self.while_busy(writing, volume, until, second).await;
             // One can be noted while that write runs: the mark is then taken
             // back before anyone is told of it.
             if !self.flush_failed(volume, serve) {
+                written?;
                 return Ok(None);
             }
         }
@@ -540,8 +546,14 @@ impl Inner {
         let Ok(writing) = self.writing().await else {
             return false;
         };
-        // The record refuses the mark when it failed in the meantime.
+        // As at a rest: a tree with a mount gets no mark.
         let until = after(self.config.stop_limit);
+        let looked = seen_unmounted(self, volume, until).await;
+        if !matches!(looked, Ok(true)) {
+            tracing::warn!(%volume, ?looked, "a failed start left its record not at rest");
+            return false;
+        }
+        // The record refuses the mark when it failed in the meantime.
         let marked = self.mark_rest(&writing, volume, &now, until).await;
         if let Err(error) = &marked {
             tracing::warn!(%volume, %error, "a failed start left its record not at rest");
@@ -613,7 +625,11 @@ impl Inner {
             let replaced = dir.replace(&before.identity(), Replace::Attach(new));
             replaced.map(drop)
         };
+        if !same_file {
+            self.new_write().insert(volume);
+        }
         let changed = self.change(&writing, volume, false, replace).await;
+        self.new_write().remove(&volume);
         // Also after a failed change: the new record can be there then.
         if same_file {
             match self.read(volume).await {

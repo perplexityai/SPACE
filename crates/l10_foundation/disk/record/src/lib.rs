@@ -63,6 +63,7 @@ pub const LOCK_FILE: &str = "server.lock";
 /// - When it cannot write the mark, it answers every later write and flush
 ///   with an error and goes on saying `flush_failed`.
 ///
+/// The supervisor makes it too, for a failure that is reported to it.
 /// A record takes no seal, no rest, no replace and no mark of a good last
 /// flush while the file is there. It goes with a record that says failed, and before it. With
 /// no record it stays, and no new record is written beside it.
