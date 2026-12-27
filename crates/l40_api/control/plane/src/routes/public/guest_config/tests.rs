@@ -7,7 +7,7 @@ use tokio::sync::{Mutex, mpsc};
 const TEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Client frames, masked with a zero key: close with status 1000, and one byte
-/// of binary data.
+/// of binary data, which is the last byte of the frame.
 const CLIENT_CLOSE: [u8; 8] = [0x88, 0x82, 0, 0, 0, 0, 0x03, 0xe8];
 const CLIENT_DATA: [u8; 7] = [0x82, 0x81, 0, 0, 0, 0, b'x'];
 
@@ -120,7 +120,8 @@ async fn worker_end_sends_close_and_waits_for_the_client_without_holding_the_wor
         .await
         .expect("the relay held the worker while closing");
     assert!(worker_input.is_none());
-    // Data the client sent before it saw the close does not end the wait.
+    // Data already in flight when the server sent its close arrives after it,
+    // and does not end the wait.
     relay.client.write_all(&CLIENT_DATA).await.expect("data");
     let mut byte = [0; 1];
     tokio::time::timeout(Duration::from_millis(200), relay.client.read(&mut byte))
@@ -140,4 +141,51 @@ async fn worker_refusing_input_sends_close() {
     assert!(relay.to_client.is_closed(), "the relay held the worker");
     relay.client.write_all(&CLIENT_CLOSE).await.expect("reply");
     assert_disconnected(&mut relay.client).await;
+}
+
+#[tokio::test]
+async fn rejected_client_message_is_not_reported_as_a_normal_close() {
+    let mut relay = open_relay().await;
+    // The first ping, so that only a close frame could follow.
+    let mut ping = [0; 2];
+    relay.client.read_exact(&mut ping).await.expect("ping");
+    assert_eq!(ping, [0x89, 0x00]);
+    // Clients must mask their frames, so the server rejects this one.
+    relay.client.write_all(&[0x82, 1, 0]).await.expect("data");
+
+    assert_disconnected(&mut relay.client).await;
+}
+
+#[tokio::test]
+async fn stalled_worker_neither_hides_the_client_close_nor_loses_earlier_input() {
+    let mut relay = open_relay().await;
+    // More messages than the queue to the worker holds.
+    let input: Vec<u8> = (0..12).collect();
+    for byte in &input {
+        let mut frame = CLIENT_DATA;
+        frame[6] = *byte;
+        relay.client.write_all(&frame).await.expect("data");
+    }
+    relay.client.write_all(&CLIENT_CLOSE).await.expect("close");
+    assert_eq!(next_frame(&mut relay.client).await, CLOSE_ECHO);
+    assert_disconnected(&mut relay.client).await;
+
+    let mut received = Vec::new();
+    while let Some(chunk) = tokio::time::timeout(TEST_TIMEOUT, relay.from_client.recv())
+        .await
+        .expect("the relay held the worker")
+    {
+        // Like a shell's echo: the worker takes no more input until its output
+        // is read. The relay drops the stream after the last input.
+        let echo = relay.to_client.send(Ok(relay_input(chunk.data.clone())));
+        let echoed = tokio::time::timeout(TEST_TIMEOUT, echo)
+            .await
+            .expect("the relay stopped reading worker output");
+        // The relay still has input to send, so it must still take output.
+        if received.len() < 5 {
+            echoed.expect("the relay dropped worker output early");
+        }
+        received.extend(chunk.data);
+    }
+    assert_eq!(received, input);
 }
