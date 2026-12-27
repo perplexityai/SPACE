@@ -1,4 +1,4 @@
-use std::{num::NonZeroI32, path::Path, time::Duration};
+use std::{path::Path, time::Duration};
 
 use crate::{
     EndAnswer, EndFailure, EndOutcome, EndRequest, Launched, Launcher, request::to_program_limit,
@@ -21,10 +21,10 @@ pub async fn end_volume_device(
     program: &Path,
     request: EndRequest,
 ) -> EndAnswer {
-    let own_pid = i32::try_from(std::process::id())
-        .ok()
-        .and_then(NonZeroI32::new);
-    if request.server_pid.is_some() && request.server_pid == own_pid {
+    // Asked by the number of the device: a process id means another process
+    // in each pid namespace.
+    #[cfg(target_os = "linux")]
+    if pplx_space_ublk_transport::serves_device(request.dev_id) {
         return EndAnswer::without_stop(EndOutcome::Failed(EndFailure::ServedByCaller));
     }
     let args = request.to_args(to_program_limit(request.limit));

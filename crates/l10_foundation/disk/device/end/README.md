@@ -12,6 +12,8 @@ A process that stops the device it serves can block for ever in the kernel. `end
 |---|---|
 | `stop-sent` | The note that a stop was sent or was about to be sent: boot id, owner tag and device number. It has a fixed size, and its space is taken at once. |
 | `stop-sent.new` | The space for the next note. No reader looks at it. |
+
+A note takes its place, and is cleared, by a swap of the two names, so both files keep their space. A file system that cannot swap two names renames the new note over the old one: a later stop then needs free space, and is not sent until there is some.
 | `stop-lock` | The lock of the program that ends the device. It is never removed. |
 
 ## Rules
@@ -28,7 +30,7 @@ A process that stops the device it serves can block for ever in the kernel. `end
 - After every other answer to a call that sent a stop, the program leaves the note: the stop was answered well and the device is not dead, or another step failed. A later call then only reads until the device is dead, and goes on to its own stop and the delete.
 - After `Gone`, `StoppedNotFreed` or a refused stop, the program also tries to clear a note from an earlier call, and that can fail in the same way. After no other answer does it try.
 - If the driver says that a stop was not sent, the call takes its own note away again, except after a late rename, a crash or a clear that failed (see What stays open); that note then counts as from before. The note also stays if one from an earlier call was there.
-- A note is written whole to `stop-sent.new`, synced, and renamed over `stop-sent`. A program that is killed there leaves the old note or the new one, never a part of one.
+- A note is written whole to `stop-sent.new`, synced, and swapped with `stop-sent`, or renamed over it where the two names cannot be swapped. A program that is killed there leaves the old note or the new one, never a part of one.
 - A whole note of another boot, owner tag or number says nothing about this device.
 - A file that holds something else is a damaged note. It counts as a note for this device, so no stop goes to a device that is not dead. If the call sends no stop, the answer says `NotWritten(Damaged)`, which tells it from a disk that hangs.
 - A note file that is missing counts as no note.

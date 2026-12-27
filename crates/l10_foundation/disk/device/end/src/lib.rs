@@ -15,6 +15,9 @@ mod note;
 mod program;
 mod request;
 
+#[cfg(all(test, target_os = "linux"))]
+mod added_tests;
+
 pub use answer::{EndAnswer, EndFailure, EndOutcome, IoStep, KillReason, NoteFault, NoteState};
 pub use caller::end_volume_device;
 pub use device::{

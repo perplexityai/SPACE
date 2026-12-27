@@ -7,7 +7,7 @@ use std::{
 
 const FORMAT: &str = "end-device-1";
 /// Keeps every deadline inside what the clock can hold.
-const LONGEST_LIMIT: Duration = Duration::from_secs(24 * 60 * 60);
+pub(crate) const LONGEST_LIMIT: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// How to end a device.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

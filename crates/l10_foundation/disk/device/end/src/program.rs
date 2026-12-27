@@ -11,6 +11,7 @@ use crate::{
     DeviceCalls, DeviceRead, DeviceState, DeviceTarget, DiskSize, EndAnswer, EndFailure, EndHow,
     EndOutcome, EndRequest, IoStep, NoteFault,
     note::{BOOT_ID, Note, lock_device},
+    request::LONGEST_LIMIT,
 };
 
 const READ_AGAIN_AFTER: Duration = Duration::from_millis(50);
@@ -76,7 +77,7 @@ fn answer(args: &[OsString], calls: &dyn DeviceCalls, boot_id: &Path) -> EndAnsw
     }
 }
 
-fn settle(request: &EndRequest, calls: &dyn DeviceCalls, boot_id: &Path) -> EndAnswer {
+pub(crate) fn settle(request: &EndRequest, calls: &dyn DeviceCalls, boot_id: &Path) -> EndAnswer {
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_time()
         .build()
@@ -117,7 +118,7 @@ enum Call {
 }
 
 async fn end(request: &EndRequest, calls: &dyn DeviceCalls, note: &mut Note) -> EndOutcome {
-    let deadline = Instant::now() + request.limit;
+    let deadline = Instant::now() + request.limit.min(LONGEST_LIMIT);
     let device = DeviceTarget {
         write_file: request.write_file.clone(),
         claim_dir: request.claim_dir.clone(),

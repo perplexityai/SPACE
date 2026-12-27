@@ -39,7 +39,9 @@ const NO_NUMBER: i32 = 5;
 ///
 /// Call it before the device is first given out. A full file system then fails
 /// here and not at the end of the device: the first note goes into the space of
-/// `stop-sent.new`, and each later one finds the space of the note before it.
+/// `stop-sent.new`, and each later one finds the space of the note before it,
+/// where the file system can swap two names. Where it cannot, a later note
+/// needs free space, and without it no stop is sent until there is some.
 /// It is safe to repeat, and it keeps a note that is there. `stop-lock` is
 /// never removed, because a second file under that name would let two processes
 /// end one device.
@@ -345,7 +347,33 @@ fn write_note(path: &Path, page: &[u8], turn: &Turn) -> io::Result<()> {
     if !turn.try_set(Turn::PLACED) {
         return Err(io::ErrorKind::TimedOut.into());
     }
-    fs::rename(new_path, path)?;
+    // Without a swap the old note's space is given up.
+    if swap(&new_path, path).is_err() {
+        fs::rename(new_path, path)?;
+    }
+    sync_dir(path)
+}
+
+/// Gives each of two files the other's name, in one step, so that both keep
+/// their space.
+#[cfg(target_os = "linux")]
+fn swap(first: &Path, second: &Path) -> io::Result<()> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    Ok(renameat_with(
+        CWD,
+        first,
+        CWD,
+        second,
+        RenameFlags::EXCHANGE,
+    )?)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn swap(_: &Path, _: &Path) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+fn sync_dir(path: &Path) -> io::Result<()> {
     match path.parent() {
         Some(dir) => File::open(dir)?.sync_all(),
         None => Ok(()),
@@ -377,10 +405,15 @@ fn write_new(path: &Path, page: &[u8]) -> io::Result<PathBuf> {
     Ok(new_path)
 }
 
-/// Empties the note and keeps its space. It reads as no note from the first
-/// step on, so a process that is killed here leaves no part of one. It needs no
-/// space, unlike a new file.
+/// Empties the note and keeps the space of both files. A process that is killed
+/// here leaves the old note or no note, and never a part of one. Where the
+/// names cannot be swapped, it empties the note in its place, which needs no
+/// new file.
 fn clear_note(path: &Path) -> io::Result<()> {
+    let empty = write_new(path, &[0; NOTE_SIZE]);
+    if empty.and_then(|empty| swap(&empty, path)).is_ok() {
+        return sync_dir(path);
+    }
     let note = open_options(true).open(path)?;
     note.set_len(0)?;
     note.write_all_at(&[0; NOTE_SIZE], 0)?;
