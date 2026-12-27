@@ -401,11 +401,11 @@ pub fn set_run_mark_failed(path: &Path) -> io::Result<()> {
 }
 
 /// Removes the word at `path` unless it reads failed, for a caller that knows
-/// of a lost write and could not store it. A word that does not read is
-/// removed, and so is a link in its place. A word that cannot be opened or
-/// locked stays, and the call is an error. With `held`, only the file that the
-/// caller holds is removed: a word that another has since put at the path
-/// stays.
+/// of a lost write and could not store it. A file whose bytes are not a word
+/// is removed, and so is a link in its place. A word that cannot be opened,
+/// locked or read stays, and the call is an error. With `held`, only the file
+/// that the caller holds is removed: a word that another has since put at the
+/// path stays.
 ///
 /// `Ok(true)`: it was removed. `Ok(false)`: it was left, or there was none.
 /// The folder is synced before `Ok(true)`, and before the `Ok(false)` of a
@@ -458,13 +458,17 @@ pub fn remove_run_mark_unless_failed(path: &Path, held: Option<&File>) -> io::Re
                 return Ok(false);
             }
         }
-        if let Some(file) = &locked
-            && matches!(
-                read_again(|| read_file(file)),
-                Ok(written) if written.word == RunWord::Failed
-            )
-        {
-            return Ok(false);
+        if let Some(file) = &locked {
+            match read_again(|| read_file(file)) {
+                Ok(written) if written.word == RunWord::Failed => return Ok(false),
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::InvalidData => {}
+                // It may say failed.
+                Err(error) => {
+                    let why = format!("can't read the word, so it is kept: {error}");
+                    return Err(io::Error::new(error.kind(), why));
+                }
+            }
         }
         match fs::remove_file(path) {
             Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),

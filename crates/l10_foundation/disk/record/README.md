@@ -27,8 +27,12 @@ first turns volumes on is the oldest one to go back to.
   program is gone before it takes the word over.
 - A `RunMark` keeps one entry for each good flush end that the word did not
   take. The list is not pruned, so it grows while such errors go on.
-- A removal refuses a word that it cannot open or lock. A caller that could not
-  store a failure is then left with the word as it was, and must not treat the
-  volume as good.
+- A removal refuses a word that it cannot open, lock or read. A caller that
+  could not store a failure is then left with the word as it was, and must not
+  treat the volume as good.
+- The same end mark published twice is not told apart, so a caller must not
+  publish a mark again while a clear of the first one may still run.
+- A retried end of a check can clear a newer check of the same serve, so a
+  caller must not begin another check until the first end is settled.
 - `end` is a reserved record file name: a record refuses it for a layer or
   write file. No volume record exists anywhere yet.

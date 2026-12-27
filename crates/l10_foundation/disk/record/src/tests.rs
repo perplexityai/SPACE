@@ -635,6 +635,9 @@ fn the_largest_record_is_700_460_bytes_and_one_more_of_anything_breaks_a_rule() 
 fn a_removal_keeps_a_word_that_it_cannot_open() {
     use std::os::unix::fs::PermissionsExt as _;
 
+    if !pplx_space_test_env::unprivileged_or_skip("be refused a file of mode 000") {
+        return;
+    }
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("word");
     let opened = temp.path().join("opened");
@@ -642,15 +645,25 @@ fn a_removal_keeps_a_word_that_it_cannot_open() {
     crate::set_run_mark_failed(&path).unwrap();
     let mode = |bits| std::fs::set_permissions(&path, std::fs::Permissions::from_mode(bits));
     mode(0o000).unwrap();
-    // Root opens a file of any mode: NOT RUN as root.
-    if std::fs::File::open(&path).is_ok() {
-        return;
-    }
+    let refused = std::fs::File::open(&path).unwrap_err();
+    assert_eq!(refused.kind(), std::io::ErrorKind::PermissionDenied);
     let removed = crate::remove_run_mark_unless_failed(&path, None);
     mode(0o600).unwrap();
     removed.unwrap_err();
     let left = crate::read_run_mark(&path).unwrap().unwrap().word;
     assert_eq!(left, crate::RunWord::Failed);
+}
+
+/// The memory of this process is a plain file that opens and locks, and a read
+/// at its start gives an I/O error.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_removal_keeps_a_word_that_it_cannot_read() {
+    let path = std::path::Path::new("/proc/self/mem");
+    let unread = crate::look_at_run_mark(path).unwrap_err();
+    assert_ne!(unread.kind(), std::io::ErrorKind::InvalidData);
+    let refused = crate::remove_run_mark_unless_failed(path, None).unwrap_err();
+    assert!(refused.to_string().contains("can't read"), "{refused}");
 }
 
 #[test]
