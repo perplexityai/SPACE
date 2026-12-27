@@ -300,8 +300,10 @@ async fn fetch_all(
     // failed, may have left a rename that is not on the disk.
     sync_folder(folder).map_err(|error| FetchError::Folder(error.kind()))?;
     // A file that is only looked at takes time too.
-    if let Some(last) = wanted.last() {
-        in_time(last, end)?;
+    match wanted.last() {
+        Some(last) => in_time(last, end)?,
+        None if Instant::now() >= end => return Err(FetchError::TimedOut),
+        None => {}
     }
     Ok(wanted
         .iter()

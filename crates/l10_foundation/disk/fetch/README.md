@@ -47,8 +47,8 @@ pub async fn fetch_layers(
   cannot be read ends the call, and the file stays as it was. Its owner
   and group are those of the process, and no other attribute or access list of
   the old file is kept.
-- A file that is there and is written anew is no missing byte: it does not count
-  for the limit of missing bytes. A volume with more such bytes than the limit
+- A file that is there with the right bytes and is written anew is no missing
+  byte: it does not count for the limit of missing bytes. A volume with more such bytes than the limit
   is not refused for them.
 - A side file has the mode 0600 before its first byte. A file fetched from the
   source keeps that mode, also where it replaces a file of another mode.

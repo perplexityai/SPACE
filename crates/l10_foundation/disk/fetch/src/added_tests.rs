@@ -92,6 +92,25 @@ async fn files_that_are_not_read_are_under_the_total_limit_too() {
 }
 
 #[tokio::test]
+async fn an_empty_list_is_under_the_total_limit_too() {
+    let folder = tempfile::tempdir().unwrap();
+    let write = WriteFile {
+        id: Uuid::from_u128(2),
+        parent: None,
+        data: "write.data".into(),
+        index: "write.index".into(),
+    };
+    let limits = Limits {
+        reserve_bytes: 0,
+        total: Duration::ZERO,
+        ..Limits::default()
+    };
+    let source = Arc::new(NoSource);
+    let late = fetch_layers("empty", folder.path(), &[], &write, source, limits).await;
+    assert_eq!(late, Err(FetchError::TimedOut));
+}
+
+#[tokio::test]
 async fn a_saved_mode_that_cannot_be_read_ends_the_call() {
     let (folder, layer) = folder(true);
     let path = folder.path().join("sealed");
