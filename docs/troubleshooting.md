@@ -93,8 +93,8 @@ Inspect a running process with `GET /v1/sandboxes/{sandbox_id}/processes/{proces
 ## A sandbox that stays `creating` after its create failed
 
 When a worker gives up a Kubernetes sandbox's first start, the control plane
-marks the sandbox `failed`, and the create that is still waiting for it deletes
-the pod, then the sandbox. If that create is gone, or can't delete the pod, the
+marks the sandbox `failed`. A create that is still running then deletes the pod
+and the sandbox. If the create has already returned, or can't delete the pod, the
 sandbox stays `failed`: delete it like any other failed sandbox.
 
 Older releases stored `created` instead. Nothing retries or ages out such a row,

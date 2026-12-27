@@ -1184,8 +1184,9 @@ impl SandboxController {
                 return None;
             }
         }
-        // This delete takes whatever execution the sandbox has. It can't meet
-        // a new one: an execution claim locks the row and refuses `failed`.
+        // This delete takes whatever execution the sandbox has. Only this
+        // create, which is done with the substrate, could give a `failed` row a
+        // new one: starts and restores refuse that lifecycle.
         if let Err(error) = self.lifecycle.substrate.delete_execution(sandbox_id).await {
             tracing::warn!(%sandbox_id, %error, "failed to delete a failed create's pod; keeping its row");
             return Some(false);
@@ -2352,6 +2353,28 @@ impl SandboxController {
             .and_then(|opt| opt.ok_or(CreatedSandboxFetchError::Missing))
             // Not classified: post-side-effect, as above.
             .map_err(|err| internal_error("Sandbox started but DB fetch failed", err))?;
+
+        // The node can still give up a create preserved before its guest was
+        // ready. Don't report that one as created.
+        if restore_operation_id.is_none()
+            && sandbox.lifecycle == pplx_space_sandbox_model::SandboxLifecycle::Failed.as_str()
+            && let Some(removed) = self
+                .remove_node_failed_create(db, outcome_sandbox_uuid, inserted_at)
+                .await
+        {
+            let message = "the node gave up starting the sandbox; retry";
+            emit_create_sandbox_event(
+                outcome.sandbox_id,
+                SandboxEventType::CreateFailed,
+                create_event_details().error(message),
+            );
+            return Err(on_demand_create_terminal_error(
+                crate::controllers::substrate::SubstrateError::Unavailable {
+                    message: message.into(),
+                },
+                removed,
+            ));
+        }
 
         // When the readiness wait exhausted its ALB-aware budget the substrate
         // returns `command_ready: false`: the pod is running and the row is now

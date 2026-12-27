@@ -402,7 +402,7 @@ async fn a_rolled_back_create_stops_counting_against_the_live_cap() -> TestResul
 #[tokio::test(flavor = "current_thread")]
 async fn a_create_its_node_failed_keeps_its_row_until_the_pod_delete_is_accepted() -> TestResult {
     use crate::controllers::substrate::kubernetes::test_fixtures::{
-        kube_status, scripted_kube_client, substrate_with_store_and_client,
+        KubeRequest, kube_status, scripted_kube_client, substrate_with_store_and_client,
     };
     use hyper::http::{Method, StatusCode};
     use pplx_space_db_test_fixtures::pg_test_db;
@@ -443,6 +443,8 @@ async fn a_create_its_node_failed_keeps_its_row_until_the_pod_delete_is_accepted
         (SandboxController::new(kubernetes(substrate)), log)
     };
 
+    let deletes_pod =
+        |r: &KubeRequest| r.method == Method::DELETE && r.path.ends_with("/sbx-given-up");
     let (rejecting, rejected) = controller(StatusCode::INTERNAL_SERVER_ERROR);
     let (id, created_at) = seed("failed", "sbx-given-up", true).await?;
     let changed_at = async || -> TestResult<Option<time::OffsetDateTime>> {
@@ -457,16 +459,13 @@ async fn a_create_its_node_failed_keeps_its_row_until_the_pod_delete_is_accepted
             .await,
         Some(false)
     );
-    assert!(
-        !rejected.lock().unwrap().is_empty(),
-        "the pod delete is tried"
-    );
+    assert!(rejected.lock().unwrap().iter().any(deletes_pod));
     assert_eq!(lifecycle(id).await?.as_deref(), Some("failed"));
     // The row never left `failed`: a claim put back would have moved the clock.
     assert_eq!(changed_at().await?, failed_at);
     assert_eq!(inactive_pod_names(pool, id).await?, ["sbx-given-up"]);
 
-    let (accepting, accepted) = controller(StatusCode::NOT_FOUND);
+    let (accepting, accepted) = controller(StatusCode::OK);
     assert_eq!(
         accepting
             .remove_node_failed_create(&dbh, id, created_at)
@@ -474,13 +473,7 @@ async fn a_create_its_node_failed_keeps_its_row_until_the_pod_delete_is_accepted
         Some(true)
     );
     assert_eq!(lifecycle(id).await?, None);
-    assert!(
-        accepted
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|r| r.method == Method::DELETE && r.path.ends_with("/sbx-given-up"))
-    );
+    assert!(accepted.lock().unwrap().iter().any(deletes_pod));
 
     let (untouched, requests) = controller(StatusCode::NOT_FOUND);
     for (stored, pod, retired) in [
