@@ -23,7 +23,8 @@ name that starts with `write-mark-` or `.fetch-`, or the name `layer-<layer id>`
 of another layer than the one whose file it is. These rules, and the rule that
 no two files have one name, ignore the case of ASCII letters. A record whose
 layer has a local digest and an object with another `sha256` is refused too.
-Nothing in this repository sets `stored` or `object` yet.
+Only `RecordDir::set_layer_stored` sets `stored`, and nothing in this repository
+calls it yet.
 
 No build that serves volumes shipped before this record form. The build that
 first turns volumes on is the oldest one to go back to.
