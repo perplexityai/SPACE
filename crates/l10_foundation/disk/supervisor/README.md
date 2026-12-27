@@ -102,7 +102,10 @@ own process as a library.
   when all of it ended well, the program said that no flush had failed and none
   was noted, the record gets the mark. A write file that holds writes changes nothing.
   `stop` never writes the mark. The caller writes a seal's change to the
-  record before it calls `rest`.
+  record before it calls `rest`. The mark waits for every sync in flight, and
+  a volume directory with a filesystem mounted on it or below it gets none. A
+  failed flush that shows up after the mark takes it back before the call
+  answers.
 - Before the program is asked, the record says that a rest is asked for
   (`rest_asked`). The mark, a program that holds writes, a seal and a start
   of the write file take it away. `start` finishes a served record that still has it,
@@ -280,7 +283,9 @@ program, for both sides. A program takes three requests:
 - `health`: how it is.
 - `stop`: end the serving.
 - `rest`: take no further write, unless the write file holds writes since
-  the last seal. `rest` sends it.
+  the last seal. `rest` sends it. A program at rest goes on answering `health`
+  as serving: a rest that got no mark yet is finished only then, by a repeat
+  or at the next start.
 
 A caller that writes a layer's file never gives a file name of the volume
 to other bytes: the record refuses only names of the record that it

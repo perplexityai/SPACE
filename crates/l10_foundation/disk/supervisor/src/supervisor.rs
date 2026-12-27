@@ -648,7 +648,7 @@ impl Inner {
     }
 
     /// Gives up the volume's open device. Nothing waits for its close.
-    fn let_go(&self, volume: Uuid) {
+    pub(crate) fn let_go(&self, volume: Uuid) {
         if let Some(entry) = self.entries().get_mut(&volume) {
             entry.held = None;
             entry.job = None;

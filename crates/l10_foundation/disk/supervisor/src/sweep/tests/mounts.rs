@@ -225,3 +225,31 @@ fn a_delete_of_a_stopped_volume_that_a_mount_refuses_writes_no_mark() {
         },
     );
 }
+
+#[test]
+fn a_mount_that_lands_before_the_rest_mark_gets_no_mark() {
+    in_private_mounts(
+        "a_mount_that_lands_before_the_rest_mark_gets_no_mark",
+        async {
+            let rig = Rig::new();
+            let (supervisor, _) = rig.start().await;
+            let spec = rig.spec(1);
+            supervisor.serve(spec.clone()).await.unwrap();
+            let reached = Arc::new(Notify::new());
+            *lock(&supervisor.inner.stop_at) = Some((Step::RestAsked, Arc::clone(&reached)));
+            let (one, volume) = (supervisor.clone(), spec.id);
+            let rest = tokio::spawn(async move { one.rest(volume, Duration::from_secs(5)).await });
+            reached.notified().await;
+            let directory = rig.config.directory_of(volume);
+            bind(&directory, &directory);
+            *lock(&supervisor.inner.stop_at) = None;
+            supervisor.inner.go.notify_one();
+            let refused = rest.await.unwrap();
+            assert!(
+                matches!(refused, Err(Error::Directory { .. })),
+                "{refused:?}"
+            );
+            assert!(!rig.record(volume).unwrap().at_rest);
+        },
+    );
+}

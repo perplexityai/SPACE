@@ -71,6 +71,10 @@ pub enum Request {
     ///
     /// Else the answer is [`Answer::HoldsWrites`], and nothing changes. The
     /// caller checks none of this.
+    ///
+    /// A program at rest goes on answering [`Request::Health`] with the phase
+    /// serving. A rest that got no mark yet is finished only then, by a
+    /// repeat of the call or at the next start.
     Rest,
 }
 

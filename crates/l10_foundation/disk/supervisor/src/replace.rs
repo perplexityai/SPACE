@@ -11,6 +11,7 @@ use uuid::Uuid;
 
 use crate::control::{ControlError, Refusal, RestAnswer};
 use crate::supervisor::{Inner, NO_ANSWER, Step, blocking, record_error, same_serve};
+use crate::sweep::refuse_mounted;
 use crate::{
     DeviceEnd, Endpoint, Error, Supervisor, Synced, VolumeSpec, VolumeState, Why, after, within,
 };
@@ -267,6 +268,9 @@ impl Supervisor {
         let Some(_turn) = within(after(remaining()), quiet).await else {
             return Ok(Rested::NotInTime);
         };
+        // Looked for here, as close to the mark as a look can be. One that
+        // comes later changes nothing that was synced.
+        let mounted = refuse_mounted(inner, volume).await;
         // A flush can have failed while the program was asked: a volume
         // that lost a flush gets no mark.
         if inner.flush_failed(volume, serve) {
@@ -275,6 +279,10 @@ impl Supervisor {
             let reason = inner.fail(volume, serve).await?;
             return Ok(Rested::Failed(reason));
         }
+        if let Err(Error::Removal { source, .. }) = mounted {
+            return Err(Error::Directory { volume, source });
+        }
+        mounted?;
         match word {
             Ok(true) => {}
             Ok(false) => return Ok(Rested::NotKnown),

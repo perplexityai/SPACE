@@ -711,13 +711,12 @@ impl Inner {
         hold: Option<&'a Hold>,
         mut changes: watch::Receiver<u64>,
     ) -> Option<MutexGuard<'a, ()>> {
-        // The syncs of earlier serves of the same write file count too. Those
-        // of this serve take turns at `hold`.
-        let earlier: Vec<Job> = {
+        // Every sync of the write file, of this serve and of earlier ones. A
+        // stop can let go of `hold` while a sync of this serve still runs.
+        let running: Vec<Job> = {
             let entries = self.entries();
             let entry = entries.get(&volume);
-            let counts =
-                |of: ServeId| of != serve && entry.is_some_and(|entry| entry.takes_failure_of(of));
+            let counts = |of: ServeId| entry.is_some_and(|entry| entry.takes_failure_of(of));
             let syncing = self.syncing();
             let found = syncing
                 .iter()
@@ -725,7 +724,7 @@ impl Inner {
             found.map(|(_, _, job)| job.clone()).collect()
         };
         let quiet = async {
-            for mut job in earlier {
+            for mut job in running {
                 while runs_sync(&job) && job.changed().await.is_ok() {}
             }
             match hold {
