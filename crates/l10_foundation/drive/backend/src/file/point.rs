@@ -59,6 +59,11 @@
 //!   with it, before the clone takes the file's name. So one rename takes
 //!   the pending mark away and brings this one.
 //!
+//! The pending mark counts only on a drive that has a point of its own or
+//! the clone at [`POINT_TEMPORARY_NAME`]. Without both, `prepare`,
+//! `pinned`, `check` and the two counter calls answer as if it were not
+//! there. A take still refuses it.
+//!
 //! The marks are trusted. Setting a user attribute takes write permission
 //! on the file, checked on the file itself and not on how a descriptor was
 //! opened. By the file's permissions alone, whoever can forge a mark can
@@ -498,6 +503,55 @@ impl FileDrive {
             Err(DriveError::Missing) => Ok(None),
             file => read_mark(&file?, PENDING_ATTRIBUTE),
         }
+    }
+
+    /// Whether points are in use for the drive of `directory`: it holds a
+    /// point of the drive's own, or the clone that a put back keeps. Only
+    /// then do its pending marks count. A drive without them is served as
+    /// it was before there were points, whatever attributes its file has.
+    fn uses_points(&self, directory: &File) -> Result<bool, DriveError> {
+        if read_points(directory)?.iter().any(|p| p.identity.is_some()) {
+            return Ok(true);
+        }
+        match statat(directory, POINT_TEMPORARY_NAME, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(_) => Ok(true),
+            Err(rustix::io::Errno::NOENT) => Ok(false),
+            Err(errno) => Err(DriveError::Io(errno.into())),
+        }
+    }
+
+    /// As [`refuse_pending`] for `file`, the drive's file, when points are
+    /// in use for the drive, and `Ok` when they are not.
+    pub(super) fn refuse_pending_file(&self, file: &File) -> Result<(), DriveError> {
+        let answer = refuse_pending(file);
+        if answer.is_ok() {
+            return answer;
+        }
+        match self.open_directory() {
+            Ok(directory) if self.uses_points(&directory)? => answer,
+            Ok(_) | Err(DriveError::Missing) => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Refuses the pinned file for its pending mark. A file that has lost
+    /// its name keeps the mark of the put back that replaced it.
+    pub(super) fn refuse_pending_pin(&self, pin: &Pin) -> Result<(), DriveError> {
+        if matches!(refuse_pending(&pin.file), Err(DriveError::PutBackPending))
+            && pin.file.metadata().map_err(DriveError::Io)?.nlink() == 0
+        {
+            return Err(DriveError::Replaced);
+        }
+        self.refuse_pending_file(&pin.file)
+    }
+
+    /// Refuses a drive in `directory` whose put back is pending, without a
+    /// look at the drive's file when points are not in use.
+    pub(super) fn refuse_pending_drive(&self, directory: &File) -> Result<(), DriveError> {
+        if self.uses_points(directory)? && self.pending_in(directory)?.is_some() {
+            return Err(DriveError::PutBackPending);
+        }
+        Ok(())
     }
 
     /// Lets go of the pin when it is not of `file`, the drive's file.

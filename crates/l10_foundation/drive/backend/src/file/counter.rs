@@ -69,9 +69,7 @@ impl FileDrive {
         self.require_lock(lock)?;
         self.refuse_retired()?;
         let directory = self.open_directory()?;
-        if self.pending_in(&directory)?.is_some() {
-            return Err(DriveError::PutBackPending);
-        }
+        self.refuse_pending_drive(&directory)?;
         let raised = self
             .read_counter(&directory)?
             .checked_add(1)
@@ -94,9 +92,7 @@ impl FileDrive {
     pub fn check_save_counter(&self, saved: u64) -> Result<(), DriveError> {
         self.refuse_retired()?;
         let directory = self.open_directory()?;
-        if self.pending_in(&directory)?.is_some() {
-            return Err(DriveError::PutBackPending);
-        }
+        self.refuse_pending_drive(&directory)?;
         if self.read_counter(&directory)? == saved {
             Ok(())
         } else {

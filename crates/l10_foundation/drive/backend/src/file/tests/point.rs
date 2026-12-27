@@ -2468,3 +2468,23 @@ mod cloning {
         assert_eq!(fs::read(point_file(&host, POINT)).unwrap(), taken);
     }
 }
+
+/// Whoever can write a drive's file can set its attributes. On a drive
+/// that has no point they count for nothing.
+#[test]
+fn a_drive_without_points_is_served_whatever_its_pending_mark_says() {
+    let identity = "0123456789abcdef0123456789abcdef";
+    for value in [format!("0 {identity} save-1").into_bytes(), b"bad".to_vec()] {
+        let host = Host::with_drive();
+        let mut drive = host.drive();
+        drive.prepare().unwrap();
+        set_mark_by_hand(&host.file(), PENDING_ATTRIBUTE, &value);
+        drive.prepare().unwrap();
+        drive.pinned().unwrap();
+        drive.check().unwrap();
+        host.drive().prepare().unwrap();
+        let mut lock = host.lock();
+        assert_eq!(drive.raise_save_counter(&mut lock).unwrap(), 1);
+        drive.check_save_counter(1).unwrap();
+    }
+}

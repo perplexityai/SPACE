@@ -29,6 +29,8 @@
 //! [`FileDrive::pending_put_back`]. A pending put back has no abort, and
 //! whoever can write the drive's file can set its marks: see the limits of
 //! [`FileDrive::put_point_back`].
+//! On a drive with no point and no clone of a put back, a pending mark
+//! counts for nothing: the drive is served and its counter raised.
 //!
 //! The caller's duties, besides those of [`DriveBackend`]:
 //!
@@ -106,7 +108,6 @@ pub use counter::{SAVE_COUNTER_FILE_NAME, SAVE_COUNTER_TEMPORARY_NAME};
 pub use discard::{ATTACHED_ONCE_FILE_NAME, DISCARDED_DIRECTORY_NAME};
 use discard::{hold_the_name, refuse_discarded, remove_discarded};
 pub use lock::{DriveLock, KEPT_DIRECTORY_NAME, LOCK_FILE_NAME};
-use point::refuse_pending;
 pub use point::{POINT_NAME_MAX_BYTES, POINT_TEMPORARY_NAME, Point, PutBack};
 pub use retired::RETIRED_DIRECTORY_NAME;
 
@@ -135,21 +136,6 @@ struct Pin {
     attachment: Attachment,
     /// A flush of `file` failed. Nothing sets it back: the pin is dropped.
     flush_failed: bool,
-}
-
-impl Pin {
-    /// Refuses the pinned file when it has a pending mark. A file that has
-    /// lost its name keeps the mark of the put back that replaced it.
-    fn refuse_pending(&self) -> Result<(), DriveError> {
-        match refuse_pending(&self.file) {
-            Err(DriveError::PutBackPending)
-                if self.file.metadata().map_err(DriveError::Io)?.nlink() == 0 =>
-            {
-                Err(DriveError::Replaced)
-            }
-            answer => answer,
-        }
-    }
 }
 
 impl FileDrive {
@@ -592,12 +578,12 @@ impl DriveBackend for FileDrive {
         // the pin.
         self.refuse_retired()?;
         if let Some(pin) = &self.pin {
-            pin.refuse_pending()?;
+            self.refuse_pending_pin(pin)?;
             return Ok(pin.attachment.clone());
         }
         let file = self.open_beneath_root(&self.path)?;
         let metadata = self.checked_metadata(&file)?;
-        refuse_pending(&file)?;
+        self.refuse_pending_file(&file)?;
         let length = metadata.len();
         let size = DiskSize::b(length).map_err(|_| DriveError::InvalidSize(length))?;
         let growth_bytes = if self.read_only { 0 } else { length };
@@ -622,7 +608,7 @@ impl DriveBackend for FileDrive {
     /// and fails as `prepare` does for it.
     fn pinned(&self) -> Result<BorrowedFd<'_>, DriveError> {
         let pin = self.pin.as_ref().ok_or(DriveError::NotPrepared)?;
-        pin.refuse_pending()?;
+        self.refuse_pending_pin(pin)?;
         Ok(pin.file.as_fd())
     }
 
@@ -650,7 +636,7 @@ impl DriveBackend for FileDrive {
         if found.len() != pin.attachment.size().as_bytes() {
             return Err(DriveError::Unavailable);
         }
-        pin.refuse_pending()
+        self.refuse_pending_pin(pin)
     }
 
     /// Syncs the pinned file, data and metadata, whatever the path leads to
