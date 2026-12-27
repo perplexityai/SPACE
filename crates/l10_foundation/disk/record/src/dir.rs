@@ -247,7 +247,9 @@ impl RecordDir {
     /// layer, or has a name that the old record does not use. With the
     /// old list version it has the same layer IDs in the same order; with a
     /// higher one it holds the old record's last layer. Where a listed layer
-    /// is in the old record, the two agree on every value that both give.
+    /// is in the old record, the two agree on every value that both give. A
+    /// listed layer that makes one of the record [`Layer::stored`] gives its
+    /// key and a digest itself.
     ///
     /// A record that is refused writes nothing. The same call again, while
     /// the record is still as that call wrote it, writes nothing, syncs the
@@ -696,6 +698,11 @@ impl Layer {
 fn take_over(listed: &mut Layer, here: &Layer) -> Result<(), RecordError> {
     if listed.size != here.size {
         return Err(RecordError::LayerDiffers);
+    }
+    // A list that makes a layer stored gives the key and the digest itself:
+    // the ones that the record has were never read back.
+    if listed.stored && !here.stored {
+        listed.check_stored().map_err(RecordError::Invalid)?;
     }
     keep(&mut listed.key, here.key.as_ref())?;
     listed.stored |= here.stored;

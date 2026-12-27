@@ -1861,3 +1861,62 @@ fn an_attach_whose_list_turns_two_layers_round_is_refused() {
     let refused = attach_to(&temp, &dir, &old, new);
     assert_refused!(refused, RecordError::ListTurnsLayers);
 }
+
+#[test]
+fn a_listed_stored_layer_brings_its_own_key_and_digest() {
+    // The old record has both, and nothing says that they are stored.
+    let (temp, dir, old) = rested(2);
+    let mut unkeyed = attached(&old);
+    unkeyed.layers[0].stored = true;
+    unkeyed.layers[0].key = None;
+    let refused = attach_to(&temp, &dir, &old, unkeyed);
+    assert_refused!(refused, RecordError::Invalid(Check::StoredNoKey));
+    let mut undigested = attached(&old);
+    undigested.layers[0].stored = true;
+    let refused = attach_to(&temp, &dir, &old, undigested.clone());
+    assert_refused!(refused, RecordError::Invalid(Check::StoredNoDigest));
+
+    let digest = old.layers[0]
+        .local
+        .as_ref()
+        .unwrap()
+        .digest
+        .clone()
+        .unwrap();
+    undigested.layers[0].object = Some(ObjectFacts {
+        etag: "\"etag\"".into(),
+        sha256: digest.clone(),
+        meta_sha256: digest,
+    });
+    let written = attach_to(&temp, &dir, &old, undigested).unwrap();
+    assert!(written.layers[0].stored);
+}
+
+#[test]
+fn a_stored_layer_of_the_record_takes_no_other_key_or_digest() {
+    let mut old = record(2);
+    old.layers[0].stored = true;
+    old.phase = Phase::Stopping;
+    old.at_rest = true;
+    let (temp, dir) = with(&old);
+    let mut other_key = attached(&old);
+    other_key.layers[0].stored = false;
+    other_key.layers[0].key = Some("other".into());
+    let refused = attach_to(&temp, &dir, &old, other_key);
+    assert_refused!(refused, RecordError::LayerDiffers);
+    let mut other_digest = attached(&old);
+    other_digest.layers[0].object = Some(ObjectFacts {
+        etag: "\"etag\"".into(),
+        sha256: "f".repeat(64),
+        meta_sha256: "f".repeat(64),
+    });
+    let refused = attach_to(&temp, &dir, &old, other_digest);
+    assert_refused!(refused, RecordError::Invalid(Check::DigestsDiffer));
+
+    // A list that only repeats what the record holds as stored says enough.
+    let mut repeated = attached(&old);
+    repeated.layers[0].key = None;
+    let written = attach_to(&temp, &dir, &old, repeated).unwrap();
+    assert!(written.layers[0].stored);
+    assert_eq!(written.layers[0].key, old.layers[0].key);
+}

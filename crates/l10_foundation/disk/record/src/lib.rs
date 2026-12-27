@@ -329,15 +329,7 @@ impl Record {
             if layer.key.is_none() && layer.local.is_none() {
                 return Err(Check::LayerSource);
             }
-            if layer.stored {
-                if layer.key.is_none() {
-                    return Err(Check::StoredNoKey);
-                }
-                let local = layer.local.as_ref();
-                if layer.object.is_none() && local.is_none_or(|local| local.digest.is_none()) {
-                    return Err(Check::StoredNoDigest);
-                }
-            }
+            layer.check_stored()?;
             if !layer.key.as_deref().is_none_or(is_long_text) {
                 return Err(Check::Key);
             }
@@ -379,6 +371,23 @@ impl Record {
         }
         take_name(&mut names, &self.write.data, None)?;
         take_name(&mut names, &self.write.index, None)
+    }
+}
+
+impl Layer {
+    /// A layer that is [`Layer::stored`] says under which key, and a digest.
+    fn check_stored(&self) -> Result<(), Check> {
+        if !self.stored {
+            return Ok(());
+        }
+        if self.key.is_none() {
+            return Err(Check::StoredNoKey);
+        }
+        let local = self.local.as_ref();
+        if self.object.is_none() && local.is_none_or(|local| local.digest.is_none()) {
+            return Err(Check::StoredNoDigest);
+        }
+        Ok(())
     }
 }
 
