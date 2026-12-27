@@ -19,7 +19,7 @@ use super::readonly::read_step;
 use super::types::*;
 use crate::lsmt_file::error::{Context, FileError, Result, SparseMappingError, bail, ensure};
 use async_trait::async_trait;
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use std::cmp::min;
 use std::collections::BTreeMap;
 use std::mem::size_of;
@@ -1149,12 +1149,12 @@ impl LSMTFile {
         // nothing to read, and a large `end` takes many queries under the index lock.
         let end = end.min(self.virtual_size.load(Ordering::Acquire));
         if end <= begin {
-            return Ok(0);
+            return Ok(segs.len());
         }
         let begin_blk = begin / ALIGNMENT;
         let end_blk = end.div_ceil(ALIGNMENT);
         if end_blk <= begin_blk {
-            return Ok(0);
+            return Ok(segs.len());
         }
         let mappings = self.lookup_sectors(begin_blk, end_blk).await;
         for m in mappings {
@@ -1707,14 +1707,14 @@ impl VirtualFile for LSMTFile {
             return Ok(Bytes::new());
         }
         let read_len = min(len as u64, virtual_size - offset) as usize;
-        // NOTE: zeroed() means hole regions will be zeroed twice (once here, once
-        // in read_internal_into). This is acceptable because read_at is not the
-        // hot path in ublk — that uses read_at_into which avoids this allocation
+        // NOTE: hole regions are zeroed twice (once here, once in
+        // read_internal_into). This is acceptable because read_at is not the hot
+        // path in ublk — that uses read_at_into which avoids this allocation
         // entirely.
-        let mut buffer = BytesMut::zeroed(read_len);
+        let mut buffer = zeroed_buffer(read_len)?;
         let n = self.read_internal_into(offset, &mut buffer).await?;
         buffer.truncate(n);
-        Ok(buffer.freeze())
+        Ok(Bytes::from(buffer))
     }
 
     async fn read_at_into(&self, offset: u64, dst: &mut [u8]) -> Result<usize> {

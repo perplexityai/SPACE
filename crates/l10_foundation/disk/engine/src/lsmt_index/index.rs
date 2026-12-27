@@ -372,11 +372,13 @@ impl ReadOnlyIndex {
         self
     }
 
-    /// [`ReadOnlyIndex::with_size`] for a shared index, which is copied only when a
-    /// mapping of it reaches past the size.
+    /// [`ReadOnlyIndex::with_size`] for a shared index, which is copied only when the
+    /// size gets smaller or a mapping of it reaches past the size. The smaller size is
+    /// kept also where no mapping is cut: it hides what a later stack puts under it.
     pub(crate) fn shared_with_size(self: Arc<Self>, sectors: u64) -> Arc<Self> {
+        let smaller = self.size.is_none_or(|size| sectors < size);
         let past = self.mappings.last().is_some_and(|m| m.end() > sectors);
-        if sectors == 0 || !past {
+        if sectors == 0 || !(smaller || past) {
             return self;
         }
         Arc::new(Self::clone(&self).with_size(sectors))

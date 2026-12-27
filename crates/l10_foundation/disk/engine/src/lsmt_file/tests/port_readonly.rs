@@ -1453,6 +1453,10 @@ async fn seek_data_returns_the_length_of_the_list_it_is_given() {
     let mut segments = vec![before];
     assert_eq!(ro.seek_data(0, 16384, &mut segments).unwrap(), 2);
     assert_eq!(segments, [before, Segment::new(8, 8)]);
+    for (begin, end) in [(16384, 20480), (8192, 4096)] {
+        assert_eq!(ro.seek_data(begin, end, &mut segments).unwrap(), 2);
+    }
+    assert_eq!(segments.len(), 2);
 }
 
 /// A compile-time check: the futures of the opens, of the stack and of the reads are

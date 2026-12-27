@@ -8,7 +8,9 @@
 // (https://github.com/kvcache-ai/AgentENV). Copyright (c) 2026 AgentENV. MIT License:
 // see LICENSE-AgentENV.txt in this crate. Modified for SPACE by Perplexity AI.
 use super::types::*;
-use crate::lsmt_file::error::{Context, FileError, Result, SealError, bail, ensure};
+use crate::lsmt_file::error::{
+    Context, FileError, ReadBufferError, Result, SealError, bail, ensure,
+};
 use futures_util::stream::{self, StreamExt};
 use std::fs::File;
 use std::mem::size_of;
@@ -427,6 +429,17 @@ pub async fn create_mappings_from_sparse(
         cursor = end;
     }
     Ok(mappings)
+}
+
+/// Not in the ported source, which panics on a length that no allocation can hold: the
+/// buffer of a `read_at`, or [`ReadBufferError`].
+pub(super) fn zeroed_buffer(len: usize) -> Result<Vec<u8>> {
+    let mut buffer = Vec::new();
+    buffer
+        .try_reserve_exact(len)
+        .map_err(|_| ReadBufferError { len })?;
+    buffer.resize(len, 0);
+    Ok(buffer)
 }
 
 pub(super) fn check_alignment(offset: u64, len: usize) -> Result<()> {

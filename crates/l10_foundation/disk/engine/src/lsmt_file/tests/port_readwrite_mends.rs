@@ -6,13 +6,13 @@
 use super::port_readonly::write_layer;
 use super::port_readwrite_open::{BLOCK, MIB, RECORD, Upper, assert_message, refused};
 use super::sealed::open_file_ro;
-use crate::lsmt_file::error::{Result, bail};
+use crate::lsmt_file::error::{ReadBufferError, Result, bail};
 use crate::lsmt_file::io::virtual_file::VirtualFile;
 use crate::lsmt_file::{
     LSMTFile, LayerInfo, RwLayout, create_file_rw, open_file_rw, stack_files_unchecked,
 };
 use crate::lsmt_index::format::{DiskSegmentMapping, HeaderTrailer, NO_PHYSICAL_OFFSET};
-use crate::lsmt_index::index::SegmentMapping;
+use crate::lsmt_index::index::{ReadOnlyIndex, SegmentMapping};
 use async_trait::async_trait;
 use bytes::Bytes;
 use std::fs;
@@ -418,6 +418,60 @@ async fn a_record_of_an_unused_place_is_skipped() {
     let record = DiskSegmentMapping::from_memory(&unused).unwrap();
     let read = read_with_record(record.as_bytes()).await.unwrap();
     assert!(read.iter().all(|byte| *byte == 0));
+}
+
+#[tokio::test]
+async fn an_open_for_writes_skips_a_record_of_an_unused_place() {
+    let upper = upper_with(0, 1).await;
+    let unused = SegmentMapping::new((1 << 50) - 1, 0, 0, false, 0);
+    let record = DiskSegmentMapping::from_memory(&unused).unwrap();
+    let index = fs::OpenOptions::new()
+        .write(true)
+        .open(upper.index_path())
+        .unwrap();
+    index
+        .write_all_at(record.as_bytes(), BLOCK + RECORD)
+        .unwrap();
+    let file = upper.open(vec![]).await.unwrap();
+    assert_eq!(byte_at(&file, 0).await, 1);
+}
+
+#[tokio::test]
+async fn the_lower_index_of_a_write_file_keeps_the_size_of_the_write_file() {
+    let dir = TempDir::new().unwrap();
+    let lower_file = write_layer(&dir, "lower", MIB, &[(0, 1)], Uuid::now_v7(), None);
+    // The lower layers are of 1 MiB and map nothing past the 4 KiB of the write file.
+    let mapped = SegmentMapping::new(0, 8, 8, false, 0);
+    let lower = ReadOnlyIndex::new(vec![mapped]).unwrap().with_size(2048);
+    let upper = Upper::created(LOG, 4096).await;
+    let file = LSMTFile::open(
+        upper.data.clone(),
+        Some(upper.index.clone()),
+        Some(Arc::new(lower)),
+        vec![lower_file],
+    )
+    .await
+    .unwrap();
+    let kept = file.index().read().await.lower.clone().unwrap();
+    let older = ReadOnlyIndex::new(vec![SegmentMapping::new(16, 8, 100, false, 0)]).unwrap();
+    assert_eq!(kept.stack_onto(&older).unwrap().mappings(), [mapped]);
+}
+
+/// A length that no allocation holds is refused by name, by both kinds of file.
+#[tokio::test]
+async fn a_read_at_of_more_than_memory_holds_is_refused() {
+    let size = 1u64 << 63;
+    let len = 1usize << 63;
+    let dir = TempDir::new().unwrap();
+    let file = write_layer(&dir, "huge", size, &[(0, 1)], Uuid::now_v7(), None);
+    let read_only = open_file_ro(file).await.unwrap();
+    let upper = Upper::created(LOG, size).await;
+    let written = upper.open(vec![]).await.unwrap();
+    let files: [&dyn VirtualFile; 2] = [&read_only, &written];
+    for file in files {
+        let err = refused(file.read_at(0, len).await);
+        assert_eq!(err.downcast_ref(), Some(&ReadBufferError { len }));
+    }
 }
 
 #[tokio::test]

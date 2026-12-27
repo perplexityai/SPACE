@@ -14,6 +14,14 @@ type Cause = Box<dyn StdError + Send + Sync + 'static>;
 /// The result of a call of the file layer.
 pub type Result<T, E = FileError> = std::result::Result<T, E>;
 
+/// Why `read_at` of an LSMT file gives no bytes: there is no memory for a buffer of the
+/// length of the read. [`FileError::downcast_ref`] gives it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("read_at cannot allocate a buffer of {len} bytes")]
+pub struct ReadBufferError {
+    pub len: usize,
+}
+
 /// What a [`FileError`] is, for a caller that must turn it into a reply code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileErrorKind {
@@ -185,6 +193,12 @@ impl From<SysError> for FileError {
 
 impl From<ParentError> for FileError {
     fn from(err: ParentError) -> Self {
+        Self(Repr::Wrapped(Box::new(err)))
+    }
+}
+
+impl From<ReadBufferError> for FileError {
+    fn from(err: ReadBufferError) -> Self {
         Self(Repr::Wrapped(Box::new(err)))
     }
 }
