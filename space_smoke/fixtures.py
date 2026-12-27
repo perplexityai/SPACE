@@ -31,7 +31,6 @@ from space_smoke.capabilities import (
     NodeSelectorExtrasControl,
     NodeCtlFacetControl,
     PendingBackupControl,
-    FailedColdCreateControl,
     RetainedOnlyCopyControl,
     TeardownRestartControl,
     OrphanedRestorePodGcControl,
@@ -124,7 +123,6 @@ from space_smoke.warm_pool_worker_readiness import WarmPoolWorkerReadinessAssert
 from space_smoke.orphaned_sandbox_lost import OrphanedSandboxLostAssertions
 from space_smoke.unanswered_template_eviction import UnansweredTemplateEvictionAssertions
 from space_smoke.pending_backup import PendingBackupAssertions
-from space_smoke.failed_cold_create import FailedColdCreateAssertions
 from space_smoke.retained_only_copy import RetainedOnlyCopyAssertions
 from space_smoke.teardown_restart import TeardownRestartAssertions
 from space_smoke.reconcile_queue_gc import ReconcileQueueGcAssertions
@@ -3494,23 +3492,6 @@ class KindEcw(Ecw, KindAdmin):
                 self, self._pending_backup_control, self._context.scope
             )
         return self._pending_backup_assertions
-
-    _failed_cold_create_control: FailedColdCreateControl | None = None
-    _failed_cold_create_assertions: FailedColdCreateAssertions | None = None
-
-    @property
-    def failed_cold_create(self) -> FailedColdCreateAssertions:
-        """Privileged assertions for a cold create that its node gives up."""
-
-        if self._failed_cold_create_control is None:
-            raise SmokeConfigurationError(
-                "failed cold-create control is only available on the kind backend"
-            )
-        if self._failed_cold_create_assertions is None:
-            self._failed_cold_create_assertions = FailedColdCreateAssertions(
-                self, self._failed_cold_create_control, self._context.scope
-            )
-        return self._failed_cold_create_assertions
 
     _retained_only_copy_control: RetainedOnlyCopyControl | None = None
     _retained_only_copy_assertions: RetainedOnlyCopyAssertions | None = None
