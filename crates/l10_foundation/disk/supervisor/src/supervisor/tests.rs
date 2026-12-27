@@ -59,6 +59,7 @@ fn written(spec: &VolumeSpec, device_id: u32, owner_tag: u64, phase: Phase) -> O
         flushed_at_stop: false,
         file_system_made: true,
         writes_in_doubt: false,
+        rest_unconfirmed: false,
         rest_asked: false,
         recoveries: Vec::new(),
         deleted: false,
@@ -2343,4 +2344,78 @@ async fn an_old_end_that_lands_late_ends_nothing_of_the_new_device() {
     let late = lock(&rig.devices.late_ends).clone();
     assert!(matches!(late[..], [(55, Ended::NotOurs)]), "{late:?}");
     assert_eq!(next.endpoint(spec.id), Some(device(7)));
+}
+
+/// A hook for the changes of records from here on: a flush of `serve` fails
+/// at the first, and the change after it is not made.
+fn fails_a_flush_then_the_next_change(supervisor: &Supervisor, volume: Uuid, serve: (u32, u64)) {
+    let inner = Arc::downgrade(&supervisor.inner);
+    let changes = AtomicUsize::new(0);
+    *lock(&supervisor.inner.at_change) = Some(Arc::new(move || {
+        if changes.fetch_add(1, SeqCst) == 0 {
+            inner.upgrade().unwrap().note_flush_failed(volume, serve);
+            return Ok(());
+        }
+        Err(std::io::Error::other("the supervisor ends here"))
+    }));
+}
+
+/// A supervisor that ends between the mark of a rest and the word of a flush
+/// that failed leaves a volume that is not at rest, and not failed.
+#[tokio::test]
+async fn a_rest_that_was_not_confirmed_is_held_by_the_next_supervisor() {
+    let rig = Rig::new();
+    let (first, _) = rig.start().await;
+    let spec = rig.spec(1);
+    first.serve(spec.clone()).await.unwrap();
+    let volume = spec.id;
+    let record = rig.record(volume).unwrap();
+    let serve = (record.device_id, record.owner_tag);
+    let reached = Arc::new(Notify::new());
+    *lock(&first.inner.stop_at) = Some((Cut::RestAsked, Arc::clone(&reached)));
+    let one = first.clone();
+    let rest = tokio::spawn(async move { one.rest(volume, SECOND).await });
+    reached.notified().await;
+    fails_a_flush_then_the_next_change(&first, volume, serve);
+    *lock(&first.inner.stop_at) = None;
+    first.inner.go.notify_one();
+    rest.await.unwrap().unwrap_err();
+    assert!(!rig.record(volume).unwrap().at_rest);
+    drop(first);
+    let (second, _) = rig.start().await;
+    let record = rig.record(volume).unwrap();
+    assert!(
+        !record.at_rest && record.phase == Phase::Stopping,
+        "{record:?}"
+    );
+    second.serve_again(spec.clone()).await.unwrap_err();
+    second.forget(volume, rig.kept(volume)).await.unwrap_err();
+    assert!(!rig.record(volume).unwrap().at_rest);
+}
+
+#[tokio::test]
+async fn a_flush_that_fails_at_the_rest_mark_of_a_failed_start_takes_the_mark_back() {
+    let rig = Rig::new();
+    let (supervisor, _) = rig.start().await;
+    let spec = rig.spec(1);
+    let volume = spec.id;
+    *lock(&rig.host.how) = How::WrongTag;
+    let reached = Arc::new(Notify::new());
+    *lock(&supervisor.inner.stop_at) = Some((Cut::FailedStartEnded, Arc::clone(&reached)));
+    let (one, asked) = (supervisor.clone(), spec.clone());
+    let served = tokio::spawn(async move { one.serve(asked).await });
+    reached.notified().await;
+    let record = rig.record(volume).unwrap();
+    let serve = (record.device_id, record.owner_tag);
+    let inner = Arc::downgrade(&supervisor.inner);
+    *lock(&supervisor.inner.at_change) = Some(Arc::new(move || {
+        inner.upgrade().unwrap().note_flush_failed(volume, serve);
+        Ok(())
+    }));
+    *lock(&supervisor.inner.stop_at) = None;
+    supervisor.inner.go.notify_one();
+    served.await.unwrap().unwrap_err();
+    let record = rig.record(volume).unwrap();
+    assert!(!record.at_rest, "{record:?}");
+    assert_eq!(record.phase, Phase::Failed(FailReason::FlushFailed));
 }

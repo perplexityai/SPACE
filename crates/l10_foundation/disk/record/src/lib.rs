@@ -133,6 +133,15 @@ pub struct Record {
     /// file is no proof. The file leaves the field out when it is false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub at_rest: bool,
+    /// The first of the two steps to [`Record::at_rest`] is written and the
+    /// second is not: nobody has looked again for a failed flush, or the
+    /// look did not end. It is not rest. The volume has not failed either:
+    /// it is held with its files, takes no seal, restart, attach or mark of
+    /// a good stop, and only a failed flush or a deletion moves it on. The
+    /// file leaves the field out when it is false, and a reader that does not
+    /// know the field refuses a record that has it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rest_unconfirmed: bool,
     /// Whether a stop saw the write file's last flush good: the program
     /// said that no flush had failed, then answered the request to end and
     /// ended without a kill. Without it the write file of a stopping record
@@ -367,7 +376,8 @@ impl Record {
         if self.recoveries.len() > MAX_RECOVERIES {
             return Err(Check::RecoveryCount);
         }
-        if self.at_rest && self.phase != Phase::Stopping {
+        let rest = self.at_rest || self.rest_unconfirmed;
+        if rest && self.phase != Phase::Stopping || self.at_rest && self.rest_unconfirmed {
             return Err(Check::RestPhase);
         }
         if self.flushed_at_stop && self.phase != Phase::Stopping {

@@ -104,8 +104,12 @@ own process as a library.
   `stop` never writes the mark. The caller writes a seal's change to the
   record before it calls `rest`. The mark waits for every sync in flight, and
   a volume directory with a filesystem mounted on it or below it gets none. A
-  failed flush that shows up after the mark takes it back before the call
-  answers.
+  failed flush is looked for again between two writes of the mark: the first
+  says the rest is not confirmed, the second confirms it. Only a confirmed
+  rest is rest. A volume left between the two is held with its files: it has
+  not failed, and it takes no seal, restart or attach. A rest ends only when
+  a new attach replaces the record, before its program starts; a start of the
+  supervisor ends none.
 - Before the program is asked, the record says that a rest is asked for
   (`rest_asked`). The mark, a program that holds writes, a seal and a start
   of the write file take it away. `start` finishes a served record that still has it,

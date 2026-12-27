@@ -10,7 +10,7 @@ use tokio::time::Instant;
 use uuid::Uuid;
 
 use crate::control::{ControlError, Refusal, RestAnswer};
-use crate::supervisor::{Inner, NO_ANSWER, Step, blocking, record_error, same_serve};
+use crate::supervisor::{Entry, Gate, Inner, NO_ANSWER, Step, blocking, record_error, same_serve};
 use crate::sweep::refuse_mounted;
 use crate::{
     DeviceEnd, Endpoint, Error, Supervisor, Synced, VolumeSpec, VolumeState, Why, after, within,
@@ -289,32 +289,19 @@ impl Supervisor {
             Err(ControlError::TimedOut) => return Ok(Rested::NotInTime),
             Err(source) => return Err(Error::Control { volume, source }),
         }
-        let taken = record.clone();
         // The record refuses a write file that is not its own. A seal can
         // also have changed both the record and the program since the intent,
         // and the answer is then of another file than the one asked for.
-        let mark = move |dir: &RecordDir| {
-            if write != record.write.id {
-                return Err(RecordError::NotTheWriteFile);
-            }
-            dir.rest(&record.identity(), write)
-        };
-        inner.change(&writing, volume, false, mark).await?;
-        inner.at(Step::RestRecorded).await;
-        // A failure can come between the last look and the mark. Before
-        // anyone is told, it is looked for again, and the mark is taken back.
-        if inner.marked(volume).await? {
-            inner.note_flush_failed(volume, serve);
+        if write != record.write.id {
+            let source = RecordError::NotTheWriteFile;
+            return Err(Error::Record { volume, source });
         }
-        if inner.flush_failed(volume, serve) {
-            let reason = FailReason::FlushFailed;
-            let failed =
-                move |dir: &RecordDir| dir.set_phase(&taken.identity(), Phase::Failed(reason));
-            inner.change(&writing, volume, false, failed).await?;
-            inner.note(volume, serve, VolumeState::Failed(reason));
-            inner.note_recorded(volume, serve);
+        let once = Some(Instant::now());
+        let failed = inner.mark_rest(&writing, volume, &record, once).await?;
+        if let Some(reason) = failed {
             return Ok(Rested::Failed(reason));
         }
+        inner.at(Step::RestRecorded).await;
         Ok(Rested::AtRest)
     }
 }
@@ -346,6 +333,51 @@ impl Supervisor {
 }
 
 impl Inner {
+    /// Whether this supervisor began the rest of `record`'s serve.
+    fn marking(&self, volume: Uuid, record: &Record) -> bool {
+        let serve = (record.device_id, record.owner_tag);
+        let began = |entry: &Entry| entry.marking && (entry.device_id, entry.owner_tag) == serve;
+        self.entries().get(&volume).is_some_and(began)
+    }
+
+    /// Puts `record` at rest in two writes, with a second look for a failed
+    /// flush between them. A supervisor that ends between the two leaves
+    /// [`Record::rest_unconfirmed`], which is not rest. The reason when the
+    /// look found a failure: the record then says failed. The caller holds
+    /// the volume's lock, and a busy record is asked again until `until`.
+    async fn mark_rest(
+        &self,
+        writing: &Gate<'_>,
+        volume: Uuid,
+        record: &Record,
+        until: Option<Instant>,
+    ) -> Result<Option<FailReason>, Error> {
+        let serve = (record.device_id, record.owner_tag);
+        if let Some(entry) = self.entries().get_mut(&volume) {
+            entry.marking |= (entry.device_id, entry.owner_tag) == serve;
+        }
+        let (of, write) = (record.clone(), record.write.id);
+        let first = move |dir: &RecordDir| dir.rest_unconfirmed(&of.identity(), write);
+        self.while_busy(writing, volume, until, first).await?;
+        self.at(Step::RestUnconfirmed).await;
+        if self.marked(volume).await? {
+            self.note_flush_failed(volume, serve);
+        }
+        let of = record.clone();
+        if self.flush_failed(volume, serve) {
+            let reason = FailReason::FlushFailed;
+            let failed =
+                move |dir: &RecordDir| dir.set_phase(&of.identity(), Phase::Failed(reason));
+            self.while_busy(writing, volume, until, failed).await?;
+            self.note(volume, serve, VolumeState::Failed(reason));
+            self.note_recorded(volume, serve);
+            return Ok(Some(reason));
+        }
+        let second = move |dir: &RecordDir| dir.confirm_rest(&of.identity(), write);
+        self.while_busy(writing, volume, until, second).await?;
+        Ok(None)
+    }
+
     /// The record that [`Supervisor::serve_again`] may start.
     async fn to_start_again(&self, spec: &VolumeSpec) -> Result<Record, Error> {
         let volume = spec.id;
@@ -362,6 +394,7 @@ impl Inner {
         let why = match same_serve(&record, spec) {
             Err(why) => why,
             Ok(()) => match phase {
+                Phase::Stopping if record.rest_unconfirmed => Why::NotAtRest,
                 Phase::Stopping if !record.flush_known() => return Ok(record),
                 Phase::Stopping | Phase::Failed(_) => Why::Ended,
                 Phase::Starting | Phase::Serving => Why::NotStopped,
@@ -379,6 +412,17 @@ impl Inner {
         let answer = match record.phase {
             Phase::Failed(reason) => Some(Rested::Failed(reason)),
             _ if record.at_rest => Some(Rested::AtRest),
+            // An earlier supervisor's: held, since nothing can say any more
+            // whether a flush failed.
+            _ if record.rest_unconfirmed && !self.marking(volume, &record) => {
+                Some(Rested::NotKnown)
+            }
+            _ if record.rest_unconfirmed => {
+                let writing = self.writing().await?;
+                let once = Some(Instant::now());
+                let failed = self.mark_rest(&writing, volume, &record, once).await?;
+                Some(failed.map_or(Rested::AtRest, Rested::Failed))
+            }
             // Its endpoint was never answered: there is nothing to suspend.
             phase @ Phase::Starting => {
                 let why = Why::NotLive;
@@ -441,13 +485,12 @@ impl Inner {
             return false;
         };
         // The record refuses the mark when it failed in the meantime.
-        let mark = move |dir: &RecordDir| dir.rest(&now.identity(), now.write.id);
         let until = after(self.config.stop_limit);
-        let marked = self.while_busy(&writing, volume, until, mark).await;
+        let marked = self.mark_rest(&writing, volume, &now, until).await;
         if let Err(error) = &marked {
             tracing::warn!(%volume, %error, "a failed start left its record not at rest");
         }
-        marked.is_ok()
+        matches!(marked, Ok(None))
     }
 
     /// The record that a new attach with `spec` puts in the place of `old`.
@@ -469,6 +512,7 @@ impl Inner {
             flushed_at_stop: false,
             file_system_made: spec.file_system_made,
             writes_in_doubt: false,
+            rest_unconfirmed: false,
             rest_asked: false,
             recoveries: Vec::new(),
             deleted: false,

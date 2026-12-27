@@ -242,6 +242,7 @@ impl RecordDir {
             record.phase = phase;
             if matches!(phase, Phase::Failed(_)) {
                 record.at_rest = false;
+                record.rest_unconfirmed = false;
                 record.flushed_at_stop = false;
             }
             Ok(())
@@ -289,6 +290,10 @@ impl RecordDir {
     /// is a repeat: nothing is written and the call is `Ok`.
     pub fn set_flushed_at_stop(&self, identity: &Identity<'_>) -> Result<(), RecordError> {
         self.change(identity, |record| {
+            if record.rest_unconfirmed {
+                let phase = record.phase;
+                return Err(RecordError::NotAtRest { phase });
+            }
             self.refuse_marked()?;
             record.flushed_at_stop = true;
             Ok(())
@@ -375,7 +380,7 @@ impl RecordDir {
             if owner_tag.is_none() && from == Phase::Starting && !record.recoveries.is_empty() {
                 return Ok(());
             }
-            if from != Phase::Stopping || record.flush_known() {
+            if from != Phase::Stopping || record.flush_known() || record.rest_unconfirmed {
                 let to = Phase::Starting;
                 return Err(RecordError::PhaseMove { from, to });
             }
@@ -412,6 +417,60 @@ impl RecordDir {
             record.phase = Phase::Stopping;
             record.at_rest = true;
             record.rest_asked = false;
+            Ok(())
+        })
+        .map(drop)
+    }
+
+    /// The first of the two steps of [`RecordDir::rest`], for a caller that
+    /// looks for a failed flush between them: the record gets
+    /// [`Record::rest_unconfirmed`] and phase [`Phase::Stopping`]. It takes
+    /// and refuses what [`RecordDir::rest`] does.
+    pub fn rest_unconfirmed(
+        &self,
+        old: &Identity<'_>,
+        expected_write: Uuid,
+    ) -> Result<(), RecordError> {
+        self.change(old, |record| {
+            if let Phase::Failed(reason) = record.phase {
+                return Err(RecordError::VolumeFailed(reason));
+            }
+            if record.write.id != expected_write {
+                return Err(RecordError::NotTheWriteFile);
+            }
+            self.refuse_marked()?;
+            if !record.at_rest {
+                record.phase = Phase::Stopping;
+                record.rest_unconfirmed = true;
+                record.rest_asked = false;
+            }
+            Ok(())
+        })
+        .map(drop)
+    }
+
+    /// The second step: the caller has looked again and found no failed
+    /// flush. A record that is at rest already is a repeat. One without the
+    /// first step is [`RecordError::NotAtRest`].
+    pub fn confirm_rest(
+        &self,
+        old: &Identity<'_>,
+        expected_write: Uuid,
+    ) -> Result<(), RecordError> {
+        self.change(old, |record| {
+            if let Phase::Failed(reason) = record.phase {
+                return Err(RecordError::VolumeFailed(reason));
+            }
+            if record.write.id != expected_write {
+                return Err(RecordError::NotTheWriteFile);
+            }
+            self.refuse_marked()?;
+            if !record.at_rest && !record.rest_unconfirmed {
+                let phase = record.phase;
+                return Err(RecordError::NotAtRest { phase });
+            }
+            record.at_rest = true;
+            record.rest_unconfirmed = false;
             Ok(())
         })
         .map(drop)
@@ -670,7 +729,7 @@ impl RecordDir {
             index: next.index,
         };
         self.change(identity, |record| {
-            if record.at_rest {
+            if record.at_rest || record.rest_unconfirmed {
                 return Err(RecordError::AtRest);
             }
             // A repeat also finds a layer that has got its object since.

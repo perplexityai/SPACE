@@ -219,6 +219,8 @@ pub(crate) enum Step {
     /// A start again wrote the record; the entry is still of the old serve.
     ServeRetagged,
     RestAsked,
+    /// The first of the two writes of a rest is made.
+    RestUnconfirmed,
     RestRecorded,
     ReplaceChecked,
     ReplaceRecorded,
@@ -290,6 +292,10 @@ pub(crate) struct Entry {
     /// Set when a stop of this serve saw the last flush good, so that a
     /// later stop can write it when this one could not.
     saw_good_flush: bool,
+    /// Set when this supervisor writes the first step of a rest of this
+    /// serve. It still has every failure that it was told of, so a repeat
+    /// may look again and confirm. A later supervisor may not.
+    pub(crate) marking: bool,
     /// Set when the entry goes with a failed flush noted. A sync that still
     /// waits holds it, and no other note is left for it then.
     pub(crate) forgotten_failed: Arc<AtomicBool>,
@@ -314,6 +320,7 @@ impl Entry {
             flush_failed: false,
             failure_recorded: false,
             saw_good_flush: false,
+            marking: false,
             forgotten_failed: Arc::default(),
             earlier: Vec::new(),
             next: None,
@@ -413,7 +420,7 @@ pub(crate) struct Inner {
 }
 
 /// The proof that a close waits: held for one step that writes.
-type Gate<'a> = RwLockReadGuard<'a, bool>;
+pub(crate) type Gate<'a> = RwLockReadGuard<'a, bool>;
 
 /// The supervisor of the ublk-mgr programs of the volumes under one root.
 /// A clone is another handle to the same supervisor.
@@ -690,6 +697,10 @@ impl Inner {
         let Some(record) = self.read(volume).await? else {
             return Ok(false);
         };
+        // The record takes no such mark while its rest is not confirmed.
+        if record.rest_unconfirmed {
+            return Ok(false);
+        }
         let writing = self.writing().await?;
         let mark = move |dir: &RecordDir| dir.set_flushed_at_stop(&record.identity());
         let written = self.change(&writing, volume, false, mark).await;
@@ -1643,6 +1654,7 @@ impl Inner {
             flushed_at_stop: false,
             file_system_made: spec.file_system_made,
             writes_in_doubt: false,
+            rest_unconfirmed: false,
             rest_asked: false,
             recoveries: Vec::new(),
             deleted: false,
