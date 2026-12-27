@@ -31,6 +31,12 @@ fn path(path: &str) -> NewMount<'_> {
     }
 }
 
+/// `new`, at the place the store records it. A merged layer is named that way
+/// from its registration on.
+fn placed(w: &World, new: NewLayer) -> NewLayer {
+    BUCKET.place(w.org, w.volume, &new)
+}
+
 fn layer_on(node: NodeId) -> NewLayer {
     let id = Uuid::now_v7();
     NewLayer {
@@ -821,7 +827,7 @@ async fn backups_go_bottom_up_and_a_merged_layer_is_recorded_with_its_save() {
     let merged = MergedLayer {
         run_top: second.id,
         parent_id: Some(first.id),
-        layer: layer_on(w.node),
+        layer: placed(&w, layer_on(w.node)),
     };
 
     let mut tx = w.db.begin().await;
@@ -855,7 +861,7 @@ async fn backups_go_bottom_up_and_a_merged_layer_is_recorded_with_its_save() {
     }
     let marked = tx.mark_layer_backed_up(second.id, node, DIGEST);
     assert_eq!(marked.await.unwrap(), MarkBackedUp::Done);
-    let inserted = tx.insert_merged_layer(&held, Some(first.id), &merged.layer);
+    let inserted = tx.insert_merged_layer(&held, Some(first.id), &merged.layer, &BUCKET);
     assert_eq!(inserted.await.unwrap(), InsertMerged::Inserted);
     let check = tx.check_before_seal(w.sandbox, w.node, SealKind::Timed, &volumes);
     assert_eq!(check.await.unwrap(), SealCheck::Proceed);
@@ -889,7 +895,7 @@ async fn backups_go_bottom_up_and_a_merged_layer_is_recorded_with_its_save() {
         vec![(first.id, true), (merged.layer.id, true), (third.id, false)]
     );
     assert_eq!(tx.layer_stack(third.id).await.unwrap().len(), 3);
-    let again = tx.insert_merged_layer(&held, Some(first.id), &merged.layer);
+    let again = tx.insert_merged_layer(&held, Some(first.id), &merged.layer, &BUCKET);
     assert_eq!(again.await.unwrap(), InsertMerged::AlreadyDone);
     let pin = tx.node_pin(PinBy::Sandbox(w.sandbox)).await.unwrap();
     assert!(pin.contains(&w.node));
@@ -910,7 +916,7 @@ async fn backups_go_bottom_up_and_a_merged_layer_is_recorded_with_its_save() {
         Release::StillUsed
     );
     let on_deleted = layer_on(w.node);
-    let inserted = tx.insert_layer(w.volume.as_uuid(), Some(second.id), &on_deleted);
+    let inserted = tx.insert_layer(w.volume.as_uuid(), Some(second.id), &on_deleted, &BUCKET);
     assert_eq!(inserted.await.unwrap(), InsertLayer::ParentBeingDeleted);
 }
 
@@ -1040,9 +1046,9 @@ async fn a_full_stack_takes_only_a_save_that_merges() {
     let merged = MergedLayer {
         run_top: layers[MAX_STACK_LAYERS - 1].id,
         parent_id: Some(layers[MAX_STACK_LAYERS - 3].id),
-        layer: layer_on(w.node),
+        layer: placed(&w, layer_on(w.node)),
     };
-    tx.insert_merged_layer(&held, merged.parent_id, &merged.layer)
+    tx.insert_merged_layer(&held, merged.parent_id, &merged.layer, &BUCKET)
         .await
         .unwrap();
     let volumes = [seal(held, top, Some(&merged))];
@@ -1155,14 +1161,14 @@ impl World {
         let merged = MergedLayer {
             run_top: below.last().unwrap().id,
             parent_id: None,
-            layer: layer_on(self.node),
+            layer: placed(self, layer_on(self.node)),
         };
         let new = layer_on(self.node);
         let held = claim(open);
         let built_on = below.last().map(id_of);
         let volumes = [seal(held, built_on, Some(&merged))];
         let mut tx = self.db.begin().await;
-        tx.insert_merged_layer(&held, None, &merged.layer)
+        tx.insert_merged_layer(&held, None, &merged.layer, &BUCKET)
             .await
             .unwrap();
         let check = tx.check_before_seal(self.sandbox, self.node, SealKind::Timed, &volumes);
@@ -1287,10 +1293,10 @@ async fn a_registered_merged_layer_with_no_object_has_a_day() {
     let merged = MergedLayer {
         run_top: layers[0].id,
         parent_id: None,
-        layer: layer_on(w.node),
+        layer: placed(&w, layer_on(w.node)),
     };
     let mut tx = w.db.begin().await;
-    tx.insert_merged_layer(&claim(&open), None, &merged.layer)
+    tx.insert_merged_layer(&claim(&open), None, &merged.layer, &BUCKET)
         .await
         .unwrap();
     tx.commit().unwrap();
@@ -1512,7 +1518,7 @@ async fn clearing_a_merged_layer_says_what_happened() {
     let open = w.mounted().await;
     let mut layers = Vec::new();
     w.stored_layers(&open, &mut layers, 1).await;
-    let merged = layer_on(w.node);
+    let merged = placed(&w, layer_on(w.node));
     let LayerStorage::S3 { object_key, .. } = merged.storage.clone();
     let id = id_of(&merged);
     let ask = async |volume, token, key: &str| {
@@ -1527,7 +1533,7 @@ async fn clearing_a_merged_layer_says_what_happened() {
     let answer = ask(w.volume, token, &object_key).await;
     assert_eq!(answer, refused(ClearRefusal::NotRegistered));
     let mut tx = w.db.begin().await;
-    tx.insert_merged_layer(&claim(&open), None, &merged)
+    tx.insert_merged_layer(&claim(&open), None, &merged, &BUCKET)
         .await
         .unwrap();
     tx.commit().unwrap();
@@ -1942,9 +1948,13 @@ async fn a_layer_with_no_size_is_refused() {
         let saved = w.save(&claim(&open), None, &layer).await;
         assert_eq!(refusal(saved), refused);
         let mut tx = w.db.begin().await;
-        let merged = tx.insert_merged_layer(&claim(&open), None, &layer).await;
+        let merged = tx
+            .insert_merged_layer(&claim(&open), None, &layer, &BUCKET)
+            .await;
         assert_eq!(refusal(merged), refused);
-        let inserted = tx.insert_layer(w.volume.as_uuid(), None, &layer).await;
+        let inserted = tx
+            .insert_layer(w.volume.as_uuid(), None, &layer, &BUCKET)
+            .await;
         assert_eq!(refusal(inserted), refused);
     }
     assert!(w.db.rows().await.layers.is_empty());
@@ -2206,11 +2216,11 @@ async fn a_first_save_compares_the_storage_of_the_merged_layer() {
     let mut merged = MergedLayer {
         run_top: layers[0].id,
         parent_id: None,
-        layer: layer_on(w.node),
+        layer: placed(&w, layer_on(w.node)),
     };
     let held = claim(&open);
     let mut tx = w.db.begin().await;
-    tx.insert_merged_layer(&held, None, &merged.layer)
+    tx.insert_merged_layer(&held, None, &merged.layer, &BUCKET)
         .await
         .unwrap();
     let built_on = Some(id_of(&layers[0]));
