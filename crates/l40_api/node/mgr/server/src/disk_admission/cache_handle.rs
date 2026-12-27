@@ -44,12 +44,19 @@ impl CacheDiskAdmissionHandle {
         self.monitor.counts_layered_volumes()
     }
 
-    fn new(config: CacheDiskAdmissionConfig) -> Self {
+    pub(super) fn counts_volumes(&self) -> bool {
+        self.monitor.counts_volumes()
+    }
+
+    fn new(config: CacheDiskAdmissionConfig, volume_devices: bool) -> Self {
         Self {
             config,
-            monitor: Arc::new(CacheDiskAdmissionMonitor::new(PathBuf::from(
-                pplx_space_host_layout::paths::VOLUME_FILE_DIR,
-            ))),
+            monitor: Arc::new(
+                CacheDiskAdmissionMonitor::new(PathBuf::from(
+                    pplx_space_host_layout::paths::VOLUME_FILE_DIR,
+                ))
+                .with_volumes(volume_devices),
+            ),
             held: HeldVolumes::default(),
             sequence: Arc::default(),
             #[cfg(test)]
@@ -63,7 +70,7 @@ impl CacheDiskAdmissionHandle {
 
     #[cfg(test)]
     pub(super) fn new_for_test(config: CacheDiskAdmissionConfig) -> Self {
-        Self::new(config)
+        Self::new(config, true)
     }
 
     #[cfg(test)]
@@ -74,8 +81,9 @@ impl CacheDiskAdmissionHandle {
 
     pub async fn with_initial_refresh(
         config: CacheDiskAdmissionConfig,
+        volume_devices: bool,
     ) -> (Self, Result<(), String>) {
-        let handle = Self::new(config);
+        let handle = Self::new(config, volume_devices);
         let refresh_result = if config.enabled {
             handle.first_refresh().await
         } else {
@@ -186,7 +194,8 @@ pub async fn start_cache_disk_admission_refresh_loop<F>(
 where
     F: Fn(&CacheDiskAdmissionHandle) + Send + Sync + 'static,
 {
-    let (handle, initial_refresh) = CacheDiskAdmissionHandle::with_initial_refresh(config).await;
+    let (handle, initial_refresh) =
+        CacheDiskAdmissionHandle::with_initial_refresh(config, super::volume_devices_on()).await;
     if !config.enabled {
         return (handle, tokio::spawn(async {}));
     }
@@ -253,6 +262,8 @@ async fn run_cache_disk_admission_refresh_loop<F>(
 }
 
 pub fn emit_cache_disk_admission_metrics(decision: &CacheDiskAdmissionDecision) {
+    // The state shown is the one the node publishes.
+    let decision = &decision.clone().published();
     if let Some(measurement) = decision.measurement {
         crate::disk_admission::metrics::sandbox_admission_available_fraction(
             measurement.status.available_fraction(),

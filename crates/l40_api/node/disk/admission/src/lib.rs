@@ -88,6 +88,23 @@ pub struct CacheDiskMeasurement {
     pub btrfs: Option<FilesystemUsage>,
 }
 
+/// The room a node has left once its volumes have written all they may, less
+/// `save_reserve_bytes`, kept back for saving them. Only a volume attach keeps
+/// that back: a new sandbox, the node's state and what it publishes pass 0.
+/// Every check of room beside volumes is this sum held against one line of a
+/// decision: `hard_floor_bytes` for a new sandbox, `offer_line_bytes` for a new
+/// volume and for what the node publishes.
+#[must_use]
+pub fn room_beside_volumes(
+    available_bytes: u64,
+    unwritten_volume_bytes: u64,
+    save_reserve_bytes: u64,
+) -> u64 {
+    available_bytes
+        .saturating_sub(unwritten_volume_bytes)
+        .saturating_sub(save_reserve_bytes)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CacheDiskAdmissionState {
     Ready,
@@ -112,6 +129,8 @@ pub enum CacheDiskAdmissionReason {
     DiskUnknownStale,
     DiskAvailableBelowThreshold,
     BtrfsAllocationPressure,
+    /// What the volumes may still write leaves too little for a new sandbox.
+    DiskCommittedToVolumes,
 }
 
 impl CacheDiskAdmissionReason {
@@ -123,6 +142,7 @@ impl CacheDiskAdmissionReason {
             Self::DiskUnknownStale => "disk_unknown_stale",
             Self::DiskAvailableBelowThreshold => "disk_available_below_threshold",
             Self::BtrfsAllocationPressure => "btrfs_allocation_pressure",
+            Self::DiskCommittedToVolumes => "disk_committed_to_volumes",
         }
     }
 }
@@ -163,6 +183,10 @@ pub struct CacheDiskAdmissionDecision {
     /// holds no volume.
     pub listed_available_bytes: Option<u64>,
     pub hard_floor_bytes: u64,
+    /// The floor plus the room between the warning and the minimum
+    /// fractions. A volume attach leaves this much, and a node whose volume
+    /// promises leave less is no longer offered to new sandboxes.
+    pub offer_line_bytes: u64,
     pub stale_measurement: bool,
 }
 
@@ -196,39 +220,74 @@ impl CacheDiskAdmissionDecision {
         );
         match class {
             CacheDiskAllocationClass::NewSandbox => {
-                effect == CacheDiskSchedulingEffect::Open && self.fits_beside_readable_volumes()
+                effect == CacheDiskSchedulingEffect::Open
+                    && self.fits_beside_readable_volumes(self.hard_floor_bytes)
             }
             CacheDiskAllocationClass::Standard => real_space_admits,
             CacheDiskAllocationClass::VolumeAttach => {
-                real_space_admits && !self.volumes_unknown && self.fits_beside_volumes()
+                // The offer line, not the floor: an attach must not take the
+                // room that absorbs writes until the node stops being offered.
+                real_space_admits
+                    && !self.volumes_unknown
+                    && self.fits_beside(
+                        self.volume_unwritten_bytes,
+                        self.listed_available_bytes,
+                        self.offer_line_bytes,
+                    )
             }
         }
     }
 
-    /// Whether the floor still holds once the volume files are fully written.
-    fn fits_beside_volumes(&self) -> bool {
-        self.fits_beside(self.volume_unwritten_bytes, self.listed_available_bytes)
+    /// What volumes that can be read may still write. One that cannot be read
+    /// must not close a node to new sandboxes.
+    fn readable_unwritten_bytes(&self) -> u64 {
+        self.volume_unwritten_bytes
+            .saturating_sub(self.unreadable_volume_bytes)
     }
 
-    /// [`Self::fits_beside_volumes`] without the entries that cannot be read:
-    /// one of them must not close a node to new sandboxes.
-    fn fits_beside_readable_volumes(&self) -> bool {
+    /// Whether `line` still holds once the readable volumes are fully written.
+    fn fits_beside_readable_volumes(&self, line: u64) -> bool {
         self.fits_beside(
-            self.volume_unwritten_bytes
-                .saturating_sub(self.unreadable_volume_bytes),
+            self.readable_unwritten_bytes(),
             self.listed_available_bytes
                 .filter(|_| !self.unreadable_volumes_only),
+            line,
         )
     }
 
-    fn fits_beside(&self, unwritten_bytes: u64, listed_available_bytes: Option<u64>) -> bool {
+    /// This decision as told to whoever chooses a node. Volume promises turn
+    /// an open node into a warning one before [`Self::admits`] refuses a new
+    /// sandbox, so that none is sent here to be refused. With no promise it
+    /// is this decision unchanged.
+    #[must_use]
+    pub fn published(mut self) -> Self {
+        let closes = !self.fits_beside_readable_volumes(self.hard_floor_bytes)
+            || (self.readable_unwritten_bytes() > 0
+                && !self.fits_beside_readable_volumes(self.offer_line_bytes));
+        if self.state == CacheDiskAdmissionState::Ready && closes {
+            self.state = CacheDiskAdmissionState::Warning;
+            self.reason = CacheDiskAdmissionReason::DiskCommittedToVolumes;
+            self.detail = format!(
+                "volumes may still write {} bytes, which leaves a new sandbox less than {} bytes",
+                self.readable_unwritten_bytes(),
+                self.offer_line_bytes
+            );
+        }
+        self
+    }
+
+    fn fits_beside(
+        &self,
+        unwritten_bytes: u64,
+        listed_available_bytes: Option<u64>,
+        line: u64,
+    ) -> bool {
         let at_listing = listed_available_bytes.map_or(u64::MAX, |available| {
             available.saturating_sub(self.pending_reservation_bytes)
         });
-        self.effective_available_bytes
-            .min(at_listing)
-            .saturating_sub(unwritten_bytes)
-            >= self.hard_floor_bytes
+        // Nothing is kept back for saves yet.
+        let available = self.effective_available_bytes.min(at_listing);
+        room_beside_volumes(available, unwritten_bytes, 0) >= line
     }
 
     /// [`Self::admits`] for a [`CacheDiskAllocationClass::Standard`] allocation.
@@ -333,7 +392,8 @@ pub struct CacheDiskAdmissionMonitor {
     /// Orders listings. Separate from `refresh_lock`: a slow listing must not
     /// delay or age the disk measurement.
     listing_lock: Mutex<()>,
-    volume_root: PathBuf,
+    /// `None` while volumes are off: no folder is looked at.
+    volume_root: Option<PathBuf>,
     /// `None` until the caller names it: no layered volume is counted.
     layered_volume_root: Option<PathBuf>,
     layered_volumes: Mutex<VolumeFiles>,
@@ -350,11 +410,25 @@ impl CacheDiskAdmissionMonitor {
             refresh_lock: Mutex::default(),
             volumes: Mutex::new(VolumeFiles::unknown()),
             listing_lock: Mutex::default(),
-            volume_root,
+            volume_root: Some(volume_root),
             layered_volume_root: None,
             layered_volumes: Mutex::default(),
             listed: Mutex::default(),
         }
+    }
+
+    /// With `on` false no volume folder is looked at and no decision holds
+    /// room for a volume: only what is written counts, as free space.
+    #[must_use]
+    pub fn with_volumes(mut self, on: bool) -> Self {
+        if !on {
+            self.volume_root = None;
+        }
+        self
+    }
+
+    pub fn counts_volumes(&self) -> bool {
+        self.volume_root.is_some()
     }
 
     /// Also counts the layered volumes under `root`, one directory each. It
@@ -368,7 +442,7 @@ impl CacheDiskAdmissionMonitor {
 
     /// Whether layered volumes are counted, so that room can be held for one.
     pub fn counts_layered_volumes(&self) -> bool {
-        self.layered_volume_root.is_some()
+        self.counts_volumes() && self.layered_volume_root.is_some()
     }
 
     pub fn evaluate_cached(
@@ -407,6 +481,9 @@ impl CacheDiskAdmissionMonitor {
 
         let mut decision =
             evaluate_cache_disk_measurement(config, cached.measurement, pending_reservation_bytes);
+        if !self.counts_volumes() {
+            return decision;
+        }
         let listed = *self.listed.lock().unwrap_or_else(|e| e.into_inner());
         decision.volumes_unknown = listed.is_none_or(|listed| {
             listed.unlisted
@@ -515,10 +592,16 @@ impl CacheDiskAdmissionMonitor {
     ) {
         let _listing = self.listing_lock.lock().unwrap_or_else(|e| e.into_inner());
         let listed_at = Instant::now();
-        let plain = relist(&self.volumes, |previous| list(&self.volume_root, previous));
+        let plain = self
+            .volume_root
+            .as_ref()
+            .map_or_else(VolumeFiles::default, |root| {
+                relist(&self.volumes, |previous| list(root, previous))
+            });
         let layered = self
             .layered_volume_root
             .as_ref()
+            .filter(|_| self.counts_volumes())
             .map_or_else(VolumeFiles::default, |root| {
                 relist(&self.layered_volumes, |previous| {
                     volumes::list_layered_volumes(root, previous)
@@ -683,6 +766,15 @@ pub fn evaluate_cache_disk_measurement(
     } else {
         config.fraction_floor_bytes(measurement.status.total_bytes)
     };
+    let total_bytes = measurement.status.total_bytes;
+    let offer_line_bytes = hard_floor_bytes.saturating_add(
+        CacheDiskAdmissionConfig {
+            min_available_fraction: config.warning_available_fraction,
+            ..config
+        }
+        .fraction_floor_bytes(total_bytes)
+        .saturating_sub(config.fraction_floor_bytes(total_bytes)),
+    );
     let effective_available_bytes = measurement
         .status
         .available_bytes
@@ -704,6 +796,7 @@ pub fn evaluate_cache_disk_measurement(
             volumes_unknown: false,
             listed_available_bytes: None,
             hard_floor_bytes,
+            offer_line_bytes,
             stale_measurement: false,
         };
     }
@@ -725,6 +818,7 @@ pub fn evaluate_cache_disk_measurement(
             volumes_unknown: false,
             listed_available_bytes: None,
             hard_floor_bytes,
+            offer_line_bytes,
             stale_measurement: false,
         };
     }
@@ -744,6 +838,7 @@ pub fn evaluate_cache_disk_measurement(
             volumes_unknown: false,
             listed_available_bytes: None,
             hard_floor_bytes,
+            offer_line_bytes,
             stale_measurement: false,
         };
     }
@@ -762,6 +857,7 @@ pub fn evaluate_cache_disk_measurement(
         volumes_unknown: false,
         listed_available_bytes: None,
         hard_floor_bytes,
+        offer_line_bytes,
         stale_measurement: false,
     }
 }
@@ -792,6 +888,7 @@ fn disabled_decision(pending_reservation_bytes: u64) -> CacheDiskAdmissionDecisi
         volumes_unknown: false,
         listed_available_bytes: None,
         hard_floor_bytes: 0,
+        offer_line_bytes: 0,
         stale_measurement: false,
     }
 }
@@ -815,6 +912,7 @@ fn unavailable_decision(
         volumes_unknown: false,
         listed_available_bytes: None,
         hard_floor_bytes: config.min_available_bytes,
+        offer_line_bytes: 0,
         stale_measurement: true,
     }
 }

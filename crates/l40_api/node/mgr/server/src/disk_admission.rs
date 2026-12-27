@@ -64,6 +64,12 @@ pub enum VolumeRelease {
     NotCounted,
 }
 
+/// The node's volume setting. A value that does not read counts as on: a typo
+/// must not read as "no volumes here".
+pub(crate) fn volume_devices_on() -> bool {
+    pplx_space_env_vars::volume_devices_from_env().unwrap_or(true)
+}
+
 #[derive(Clone, Debug)]
 pub struct DiskAdmission {
     handle: CacheDiskAdmissionHandle,
@@ -76,9 +82,11 @@ pub struct DiskAdmission {
 }
 
 impl DiskAdmission {
-    pub async fn new(config: CacheDiskAdmissionConfig) -> Self {
+    /// `volume_devices` is the node's volume setting: off, no volume folder is
+    /// looked at and no volume is attached.
+    pub async fn new(config: CacheDiskAdmissionConfig, volume_devices: bool) -> Self {
         let (handle, initial_refresh) =
-            CacheDiskAdmissionHandle::with_initial_refresh(config).await;
+            CacheDiskAdmissionHandle::with_initial_refresh(config, volume_devices).await;
         let admission = Self {
             handle,
             pending_reservation_bytes: Arc::new(AtomicU64::new(0)),
@@ -95,7 +103,7 @@ impl DiskAdmission {
     }
 
     pub async fn from_env() -> Self {
-        Self::new(CacheDiskAdmissionConfig::from_env()).await
+        Self::new(CacheDiskAdmissionConfig::from_env(), volume_devices_on()).await
     }
 
     pub fn config(&self) -> CacheDiskAdmissionConfig {
@@ -107,7 +115,7 @@ impl DiskAdmission {
     }
 
     pub fn cache_disk_status(&self) -> CacheDiskStatus {
-        cache_disk_status_from_decision(&self.decision())
+        cache_disk_status_from_decision(&self.decision().published())
     }
 
     fn decision(&self) -> CacheDiskAdmissionDecision {
@@ -205,6 +213,13 @@ impl DiskAdmission {
         &self,
         size_bytes: u64,
     ) -> Result<DiskAdmissionReservation, Status> {
+        if !self.handle.counts_volumes() {
+            return Err(Status::resource_exhausted(format!(
+                "node disk admission rejected {}: {}",
+                DiskAllocationOperation::VolumeAttach.as_str(),
+                with_action("volumes_off")
+            )));
+        }
         self.reserve_bytes(DiskAllocationOperation::VolumeAttach, size_bytes)
     }
 
@@ -216,7 +231,7 @@ impl DiskAdmission {
         &self,
         size_bytes: u64,
     ) -> Result<DiskAdmissionReservation, Status> {
-        if !self.handle.counts_layered_volumes() {
+        if self.handle.counts_volumes() && !self.handle.counts_layered_volumes() {
             return Err(Status::resource_exhausted(format!(
                 "node disk admission rejected {}: {}",
                 DiskAllocationOperation::VolumeAttach.as_str(),
@@ -421,7 +436,7 @@ fn refusal_name(
         DiskAllocationOperation::PrepareSandbox
             if decision.state == CoreCacheDiskAdmissionState::Ready =>
         {
-            "disk_committed_to_volumes"
+            CacheDiskAdmissionReason::DiskCommittedToVolumes.as_str()
         }
         DiskAllocationOperation::VolumeAttach if real_space_admits && decision.volumes_unknown => {
             "volume_listing_unknown"
@@ -450,6 +465,7 @@ fn with_action(name: &str) -> String {
         "volume_does_not_fit" => {
             "use a smaller volume or another node, or free or add cache disk space"
         }
+        "volumes_off" => "volumes are off on this node, so use a node with SPACE_VOLUME_DEVICES on",
         "layered_volumes_not_counted" => {
             "this node-manager sets no layered volume root and no node setting does, so run \
              a version that sets one before attaching layered volumes"

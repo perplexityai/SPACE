@@ -92,10 +92,13 @@ async fn prepared_rootfs() -> PreparedRootfsFixture {
         sandbox_id,
         reservations: PreparedRootfsReservations::default(),
         disk_admission: Arc::new(
-            DiskAdmission::new(CacheDiskAdmissionConfig {
-                enabled: false,
-                ..Default::default()
-            })
+            DiskAdmission::new(
+                CacheDiskAdmissionConfig {
+                    enabled: false,
+                    ..Default::default()
+                },
+                false,
+            )
             .await,
         ),
         _tempdir: tempdir,

@@ -31,21 +31,29 @@ fn listed(handle: &CacheDiskAdmissionHandle) -> (u64, u64) {
 
 #[test]
 fn a_new_handle_lists_the_node_volume_folder() {
-    let handle = CacheDiskAdmissionHandle::new(enabled());
+    let handle = CacheDiskAdmissionHandle::new(enabled(), true);
 
     // The monitor has no reader for its folder, so its debug text is read.
     let folder = Path::new(pplx_space_host_layout::paths::VOLUME_FILE_DIR);
     let monitor = format!("{:?}", handle.monitor);
     assert!(
-        monitor.contains(&format!("volume_root: {folder:?},")),
+        monitor.contains(&format!("volume_root: Some({folder:?}),")),
         "{monitor}"
     );
+}
+
+#[test]
+fn a_new_handle_with_volumes_off_lists_no_folder() {
+    let handle = CacheDiskAdmissionHandle::new(enabled(), false);
+
+    let monitor = format!("{:?}", handle.monitor);
+    assert!(monitor.contains("volume_root: None,"), "{monitor}");
 }
 
 #[tokio::test]
 async fn a_node_with_no_volume_folder_has_listed_nothing_at_its_first_answer() {
     let parent = tempfile::tempdir().unwrap();
-    let mut handle = CacheDiskAdmissionHandle::new(enabled());
+    let mut handle = CacheDiskAdmissionHandle::new(enabled(), true);
     handle.set_monitor(CacheDiskAdmissionMonitor::new(parent.path().join("absent")));
 
     // The result is the disk probe's, which fails on a host with no cache disk.
@@ -62,7 +70,7 @@ async fn the_first_answer_waits_for_a_long_first_listing() {
     for number in 0..VOLUMES {
         sparse_volume(root.path(), &number.to_string());
     }
-    let mut handle = CacheDiskAdmissionHandle::new(enabled());
+    let mut handle = CacheDiskAdmissionHandle::new(enabled(), true);
     handle.set_monitor(CacheDiskAdmissionMonitor::new(root.path().to_path_buf()));
 
     // The result is the disk probe's, which fails on a host with no cache disk.
@@ -95,7 +103,7 @@ async fn the_timer_counts_a_new_volume_and_probes_while_a_listing_hangs() {
     let root = tempfile::tempdir().unwrap();
     // Each listing waits for one message.
     let (allow_listing, listing_allowed) = mpsc::channel::<()>();
-    let mut handle = CacheDiskAdmissionHandle::new(enabled());
+    let mut handle = CacheDiskAdmissionHandle::new(enabled(), true);
     handle.set_monitor(CacheDiskAdmissionMonitor::new(root.path().to_path_buf()));
     handle.before_listing = Some(Arc::new(Mutex::new(listing_allowed)));
     let probes = Arc::new(AtomicUsize::new(0));

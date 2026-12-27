@@ -22,6 +22,7 @@ fn warning_refuses_only_a_new_sandbox_rootfs() {
         volumes_unknown: false,
         listed_available_bytes: None,
         hard_floor_bytes: 0,
+        offer_line_bytes: 0,
         stale_measurement: false,
     };
     for (operation, admitted) in [
@@ -48,7 +49,7 @@ async fn grow_reservation_tracks_and_rolls_back_streamed_bytes() {
         min_available_bytes: 100,
         allocation_reservation_bytes: 50,
     };
-    let admission = DiskAdmission::new(config).await;
+    let admission = DiskAdmission::new(config, true).await;
 
     let mut reservation = admission
         .reserve(DiskAllocationOperation::BtrfsReceiveInstance, Some(60))
@@ -98,7 +99,7 @@ async fn reserve_and_grow_reject_counter_overflow_without_wrapping_pending_bytes
         min_available_bytes: 100,
         allocation_reservation_bytes: 50,
     };
-    let admission = DiskAdmission::new(config).await;
+    let admission = DiskAdmission::new(config, true).await;
 
     let mut existing = admission
         .reserve(DiskAllocationOperation::BtrfsReceiveInstance, Some(100))
@@ -168,7 +169,7 @@ const GIB: u64 = 1024 * 1024 * 1024;
 /// A 1024 GiB cache disk with `free` GiB really free and `volumes` GiB that
 /// volume files may still write, judged by the shipped thresholds.
 async fn node_with(free: u64, volumes: u64) -> DiskAdmission {
-    let mut admission = DiskAdmission::new(CacheDiskAdmissionConfig::default()).await;
+    let mut admission = DiskAdmission::new(CacheDiskAdmissionConfig::default(), true).await;
     let status = pplx_space_host_linux::disk::DiskStatus {
         total_bytes: 1024 * GIB,
         free_bytes: free * GIB,
@@ -215,7 +216,7 @@ async fn volume_files_refuse_only_a_new_sandbox_and_a_new_volume() {
     for (free, volumes, expected, volume) in [
         (500, 512, ["disk_committed_to_volumes", OK, OK, OK], NO_FIT),
         (500, 0, [OK, OK, OK, OK], OK),
-        (80, 0, ["disk_available_warning", OK, OK, OK], OK),
+        (80, 0, ["disk_available_warning", OK, OK, OK], NO_FIT),
         (40, 0, [LOW, LOW, LOW, LOW], NO_FIT),
     ] {
         let admission = node_with(free, volumes).await;
@@ -234,26 +235,27 @@ async fn volume_files_refuse_only_a_new_sandbox_and_a_new_volume() {
     admission
         .grow_reservation(&mut receive, BtrfsReceiveInstance, 100 * GIB)
         .unwrap();
-    // The status field and state are those of real free space.
+    // The status field is that of real free space. The state says that the
+    // volumes leave no room for a new sandbox.
     let status = admission.cache_disk_status();
     assert_eq!(status.effective_statvfs_available_bytes, 392 * GIB);
-    assert_eq!(status.admission_reason, "disk_open");
+    assert_eq!(status.admission_reason, "disk_committed_to_volumes");
 }
 
 #[tokio::test]
 async fn a_volume_being_made_is_held_against_new_work_only() {
-    let admission = node_with(100, 0).await;
+    let admission = node_with(150, 0).await;
     let volume = admission.reserve_volume_attach(45 * GIB).unwrap();
     assert_eq!(admission.pending_reservation_bytes(), 0);
-    // 55 GiB stay above the 51.2 GiB floor; a second 45 GiB does not fit.
+    // 105 GiB stay above the 102.4 GiB offer line; a second 45 GiB does not fit.
     assert_eq!(
         outcome(admission.reserve_volume_attach(45 * GIB)),
         "volume_does_not_fit"
     );
-    // Counted as pending bytes, the volume would leave 10 GiB and refuse this.
+    // Counted as pending bytes, the volume would leave 45 GiB and refuse this.
     let restore = DiskAllocationOperation::PrepareRetainedSandbox;
     assert_eq!(
-        outcome(admission.reserve(restore, Some(45 * GIB))),
+        outcome(admission.reserve(restore, Some(60 * GIB))),
         "admitted"
     );
     drop(volume);
@@ -271,16 +273,16 @@ async fn a_layered_attach_holds_all_that_its_write_files_may_take() {
         CacheDiskAdmissionMonitor::new("unused".into()).with_layered_volume_root("unused".into()),
     );
     admission.handle.scripted = measurement;
-    // 400 GiB fit in the free space; with the room beside it they take 425 GiB.
-    let volume = admission.reserve_layered_volume_attach(400 * GIB).unwrap();
+    // 370 GiB fit in the free space; with the room beside it they take 393 GiB.
+    let volume = admission.reserve_layered_volume_attach(370 * GIB).unwrap();
     assert_eq!(
         admission.pending_volume_bytes.load(Ordering::Acquire),
-        425 * GIB + 20 * 1024
+        393 * GIB + GIB / 8 + 20 * 1024
     );
     drop(volume);
-    // 430 GiB would leave 70 GiB; its bound leaves 43 GiB, under the floor.
+    // 380 GiB would leave 120 GiB; its bound leaves 96 GiB, under the offer line.
     assert_eq!(
-        outcome(admission.reserve_layered_volume_attach(430 * GIB)),
+        outcome(admission.reserve_layered_volume_attach(380 * GIB)),
         "volume_does_not_fit"
     );
 }
@@ -625,5 +627,149 @@ mod bad_entry {
             outcome(admission.reserve_volume_attach(GIB)),
             "volume_does_not_fit"
         );
+    }
+}
+
+fn published(admission: &DiskAdmission) -> (i32, String) {
+    let status = admission.cache_disk_status();
+    (status.admission_state, status.admission_reason)
+}
+
+/// The node stops being offered while its door still admits, and an attach
+/// leaves that room free.
+#[tokio::test]
+async fn volume_promises_close_the_offer_before_the_door() {
+    let ready = ProtoCacheDiskAdmissionState::Ready as i32;
+    let warning = ProtoCacheDiskAdmissionState::Warning as i32;
+    // On 1024 GiB the floor is 51.2 GiB and the offer line 102.4 GiB. The door
+    // also holds 8 GiB for the new sandbox itself.
+    for (free, volumes, state, reason, door) in [
+        (500, 397, ready, "disk_open", "admitted"),
+        (500, 398, warning, "disk_committed_to_volumes", "admitted"),
+        (500, 440, warning, "disk_committed_to_volumes", "admitted"),
+        (
+            500,
+            441,
+            warning,
+            "disk_committed_to_volumes",
+            "disk_committed_to_volumes",
+        ),
+        // With no promise, and in the warning band, main's words stand.
+        (
+            80,
+            0,
+            warning,
+            "disk_available_warning",
+            "disk_available_warning",
+        ),
+        (
+            80,
+            1,
+            warning,
+            "disk_available_warning",
+            "disk_available_warning",
+        ),
+    ] {
+        let admission = node_with(free, volumes).await;
+        let case = format!("{free} GiB free, {volumes} GiB volumes");
+        assert_eq!(published(&admission), (state, reason.to_string()), "{case}");
+        let answer = admission.reserve(DiskAllocationOperation::PrepareSandbox, None);
+        assert_eq!(outcome(answer), door, "{case}");
+    }
+
+    let admission = node_with(500, 300).await;
+    let room = 200 * GIB - admission.decision().offer_line_bytes;
+    let over = admission.reserve_volume_attach(room + 1);
+    assert_eq!(outcome(over), "volume_does_not_fit");
+    let attached = admission.reserve_volume_attach(room).unwrap();
+    assert_eq!(published(&admission), (ready, "disk_open".to_string()));
+    drop(attached);
+}
+
+/// A node over `root` whose disk the listing job reads as `measurement`.
+async fn node_reading(
+    root: &Path,
+    volume_devices: bool,
+    measurement: pplx_space_node_disk_admission::CacheDiskMeasurement,
+) -> DiskAdmission {
+    let mut admission = node_over(root);
+    admission.handle.set_monitor(
+        CacheDiskAdmissionMonitor::new(root.to_path_buf()).with_volumes(volume_devices),
+    );
+    admission.handle.listing_probe = Some(measurement);
+    list(&admission).await;
+    admission
+}
+
+/// With volumes off the node publishes what it published before volumes were
+/// counted, at every level of free space, also over files left in the folder.
+#[tokio::test]
+async fn with_volumes_off_the_published_status_counts_free_space_only() {
+    let empty = tempfile::tempdir().unwrap();
+    let left = tempfile::tempdir().unwrap();
+    std::fs::create_dir(left.path().join("left")).unwrap();
+    std::fs::File::create(left.path().join("left").join("disk.img"))
+        .unwrap()
+        .set_len(2048 * GIB)
+        .unwrap();
+    let config = CacheDiskAdmissionConfig::default();
+    let usage = pplx_space_btrfs::FilesystemUsage {
+        device_unallocated_bytes: 10 * GIB,
+        metadata_total_bytes: 2 * GIB,
+        metadata_used_bytes: GIB,
+        data_total_bytes: 100 * GIB,
+        data_used_bytes: 50 * GIB,
+    };
+    let mut on_differs = 0;
+    for total in [100, 500, 1024] {
+        for btrfs in [None, Some(usage)] {
+            let mut measurement = pplx_space_node_disk_admission::CacheDiskMeasurement {
+                status: pplx_space_host_linux::disk::DiskStatus {
+                    total_bytes: total * GIB,
+                    free_bytes: 0,
+                    available_bytes: 0,
+                },
+                btrfs,
+            };
+            let mut off = node_reading(left.path(), false, measurement).await;
+            let mut on_left = node_reading(left.path(), true, measurement).await;
+            let mut on_empty = node_reading(empty.path(), true, measurement).await;
+            for free in 0..=total {
+                measurement.status.free_bytes = free * GIB;
+                measurement.status.available_bytes = free * GIB;
+                for node in [&mut off, &mut on_left, &mut on_empty] {
+                    node.handle.listing_probe = Some(measurement);
+                    list(node).await;
+                }
+                // The evaluation of free space alone, which volumes do not touch.
+                let real = cache_disk_status_from_decision(
+                    &pplx_space_node_disk_admission::evaluate_cache_disk_measurement(
+                        config,
+                        measurement,
+                        0,
+                    ),
+                );
+                let case = format!("{free} of {total} GiB, btrfs {}", btrfs.is_some());
+                assert_eq!(off.cache_disk_status(), real, "{case}");
+                assert_eq!(on_empty.cache_disk_status(), real, "{case}");
+                on_differs += u64::from(on_left.cache_disk_status() != real);
+            }
+            assert_eq!(
+                outcome(off.reserve_volume_attach(GIB)),
+                "volumes_off",
+                "{total} GiB"
+            );
+        }
+    }
+    // The same files do change what a node with volumes on publishes.
+    assert!(on_differs > 0);
+}
+
+#[tokio::test]
+async fn the_volume_setting_reaches_the_monitor() {
+    let config = CacheDiskAdmissionConfig::default();
+    for on in [false, true] {
+        let admission = DiskAdmission::new(config, on).await;
+        assert_eq!(admission.handle.counts_volumes(), on);
     }
 }

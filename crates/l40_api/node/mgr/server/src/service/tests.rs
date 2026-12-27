@@ -1277,6 +1277,7 @@ pub(super) mod service_tests {
                         enabled: false,
                         ..Default::default()
                     },
+                    false,
                 )
                 .await,
             ),

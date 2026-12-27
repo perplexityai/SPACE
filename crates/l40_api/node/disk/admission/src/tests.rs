@@ -70,6 +70,7 @@ fn scheduling_effect_is_the_single_admission_policy_mapping() {
         volumes_unknown: false,
         listed_available_bytes: None,
         hard_floor_bytes: 0,
+        offer_line_bytes: 0,
         stale_measurement: true,
     };
 
@@ -638,11 +639,12 @@ fn volume_bytes_refuse_new_work_and_leave_the_state_of_real_space() {
         refresh(&monitor, CacheDiskRefreshKind::Periodic, node);
         monitor.evaluate_cached(config, 0)
     };
-    // The floor is 51.2 GiB: 60 GiB beside the volume is room enough, and the
-    // warning band does not look at volumes.
+    // The floor is 51.2 GiB: 60 GiB beside the volume admits a sandbox, but not
+    // a volume, which must leave 102.4 GiB. The warning band does not look at
+    // volumes.
     sparse_volume(root.path(), "a", 440 * GIB);
     let decision = decide();
-    assert_eq!(admitted(&decision), [true, true, true]);
+    assert_eq!(admitted(&decision), [true, true, false]);
     assert_eq!(decision.state, CacheDiskAdmissionState::Ready);
 
     sparse_volume(root.path(), "b", 72 * GIB);
@@ -1230,7 +1232,7 @@ fn a_later_free_space_reading_only_makes_the_volume_check_stricter() {
         probe_reads(&monitor, large_disk(later));
         admitted(&monitor.evaluate_cached(config(), pending * GIB))
     };
-    assert_eq!(admitted_at(500, 500, 0), [true, true, true]);
+    assert_eq!(admitted_at(500, 500, 0), [true, true, false]);
     // More free now does not help until a listing has been made beside it.
     assert_eq!(admitted_at(480, 600, 0), [false, true, false]);
     assert_eq!(admitted_at(500, 490, 0), [false, true, false]);
@@ -1422,7 +1424,7 @@ fn a_volume_with_nothing_left_to_write_keeps_the_reading_beside_its_listing() {
     for (volume, expected) in [
         ("plain", held),
         ("layered", held),
-        ("none", [true, true, true]),
+        ("none", [true, true, false]),
     ] {
         let none = tempfile::tempdir().unwrap();
         let root = tempfile::tempdir().unwrap();
@@ -1917,5 +1919,78 @@ mod bad_entry_and_start {
         );
         assert!(result.is_ok(), "{result:?}");
         assert_eq!(looks.load(Ordering::SeqCst), 2);
+    }
+}
+
+#[test]
+fn a_monitor_with_volumes_off_counts_no_file_and_no_layered_volume() {
+    let root = tempfile::tempdir().unwrap();
+    sparse_volume(root.path(), "left", 2048 * GIB);
+    for on in [false, true] {
+        let monitor = monitor_over(root.path())
+            .with_volumes(on)
+            .with_layered_volume_root(root.path().to_path_buf());
+        list_with_free(&monitor, large_disk(500));
+        let decision = monitor.evaluate_cached(config(), 0);
+        assert_eq!(decision.volume_unwritten_bytes > 0, on);
+        assert_eq!(decision.listed_available_bytes.is_some(), on);
+        assert_eq!(monitor.counts_volumes(), on);
+        assert_eq!(monitor.counts_layered_volumes(), on);
+    }
+}
+
+/// Volume promises change what is published only, and only an open state.
+#[test]
+fn published_warns_of_volume_promises_and_leaves_every_other_state() {
+    let decide = |free: u64, unwritten: u64, unreadable: u64| {
+        let mut decision = evaluate_cache_disk_measurement(config(), large_disk(free), 0);
+        decision.volume_unwritten_bytes = unwritten * GIB;
+        decision.unreadable_volume_bytes = unreadable * GIB;
+        decision
+    };
+    let told = |decision: &CacheDiskAdmissionDecision| {
+        (decision.state, decision.reason, decision.detail.clone())
+    };
+    // The floor is 51.2 GiB and the offer line 102.4 GiB.
+    for (free, unwritten, unreadable, closes) in [
+        (500, 0, 0, false),
+        (500, 397, 0, false),
+        (500, 398, 0, true),
+        // An entry that cannot be read promises nothing here.
+        (500, 448, 448, false),
+    ] {
+        let decision = decide(free, unwritten, unreadable);
+        assert_eq!(decision.state, CacheDiskAdmissionState::Ready);
+        let published = decision.clone().published();
+        if closes {
+            assert_eq!(published.state, CacheDiskAdmissionState::Warning);
+            assert_eq!(
+                published.reason,
+                CacheDiskAdmissionReason::DiskCommittedToVolumes
+            );
+        } else {
+            assert_eq!(told(&published), told(&decision), "{free} {unwritten}");
+        }
+    }
+    for free in [20, 80] {
+        let decision = decide(free, 448, 0);
+        assert_ne!(decision.state, CacheDiskAdmissionState::Ready);
+        assert_eq!(
+            told(&decision.clone().published()),
+            told(&decision),
+            "{free}"
+        );
+    }
+}
+
+#[test]
+fn room_beside_volumes_takes_promises_and_the_save_reserve_and_stops_at_zero() {
+    for (available, unwritten, reserve, room) in [
+        (100, 30, 0, 70),
+        (100, 30, 4, 66),
+        (100, 98, 4, 0),
+        (100, 101, 0, 0),
+    ] {
+        assert_eq!(room_beside_volumes(available, unwritten, reserve), room);
     }
 }
