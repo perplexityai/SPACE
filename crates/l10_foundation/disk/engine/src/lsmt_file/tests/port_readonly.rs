@@ -923,10 +923,10 @@ async fn stack_files_without_check_order_takes_the_nil_uuid_as_a_parent() {
     }
 }
 
-/// A seal can write another parent into the last block than the first block of the file
-/// has, so the order check reads the last block, as an open of the layer does.
+/// The order check reads the parent from the last block of a layer. The open refuses a
+/// layer whose first block names another one, so no stack holds such a layer.
 #[tokio::test]
-async fn stack_files_with_check_order_compares_the_parent_of_the_last_block() {
+async fn open_files_ro_refuses_a_layer_whose_two_blocks_name_another_parent() {
     let dir = TempDir::new().unwrap();
     let [base_id, wrong_id] = [(); 2].map(|()| Uuid::now_v7());
     let base = write_layer(&dir, "base", MIB, &[(0, 1)], base_id, None);
@@ -937,14 +937,21 @@ async fn stack_files_with_check_order_compares_the_parent_of_the_last_block() {
         file_of(&dir, name, &bytes)
     };
 
-    let right_last = top("right_last", wrong_id, base_id);
-    stack_checked(&[base.clone(), right_last]).await.unwrap();
-
-    let wrong_last = top("wrong_last", base_id, wrong_id);
-    assert_message(
-        &refused(stack_checked(&[base, wrong_last]).await),
-        &format!("parent uuid mismatch at layer 1: got {base_id}, expected {wrong_id}"),
-    );
+    for (name, first, last) in [
+        ("right_last", wrong_id, base_id),
+        ("wrong_last", base_id, wrong_id),
+    ] {
+        let layers = [base.clone(), top(name, first, last)];
+        let Err(err) = open_files_ro(&layers).await else {
+            panic!("{name}: the open must refuse the layer");
+        };
+        let got = chain(&err);
+        assert!(
+            got.contains("failed to read readonly layer 1 metadata")
+                && got.contains("the header and the trailer of the layer differ in the parent uuid"),
+            "{name}: {got}"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
