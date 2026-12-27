@@ -52,7 +52,8 @@ pub trait DeviceCalls {
 
     /// Ends a device that waits for recovery, and loses the writes that the
     /// driver holds. [`EndHow::GiveUp`](crate::EndHow::GiveUp) says when a
-    /// caller may ask for it.
+    /// caller may ask for it. A live device whose server is not
+    /// [`DeviceTarget::server_pid`] is left as it is.
     fn give_up_device<'a>(
         &'a self,
         device: &'a DeviceTarget,

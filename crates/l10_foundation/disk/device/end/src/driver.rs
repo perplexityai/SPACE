@@ -122,6 +122,7 @@ impl DeviceCalls for UblkDriver {
                     &device.claim_dir,
                     device.dev_id,
                     device.owner_tag,
+                    device.server_pid,
                     before_stop,
                     limit,
                 )
@@ -173,6 +174,7 @@ fn to_outcome(end: Result<DeviceEnd, EndDeviceError>) -> EndOutcome {
         Ok(DeviceEnd::Stuck { kill_server, .. }) => EndOutcome::Stuck { kill_server },
         Ok(DeviceEnd::WaitsForRecovery { .. }) => EndOutcome::WaitsForRecovery,
         Ok(DeviceEnd::Busy) => EndOutcome::Busy,
+        Ok(DeviceEnd::OtherServer { .. }) => EndOutcome::OtherServer,
         Ok(DeviceEnd::NotKnown) => EndOutcome::NotKnown,
         Err(error) => EndOutcome::Failed(to_failure(&error)),
     }

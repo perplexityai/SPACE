@@ -80,6 +80,59 @@ async fn a_stop_that_the_limit_keeps_back_is_answered_as_not_sent() {
     }
 }
 
+/// A live device with recovery whose server is another than the caller's: a
+/// successor that serves it gets no stop, also not from a give-up.
+#[tokio::test(start_paused = true)]
+async fn a_live_successor_is_not_stopped() {
+    let only_ours = std::fs::Permissions::from_mode(0o700);
+    let mut builder = tempfile::Builder::new();
+    let dir = builder.permissions(only_ours).tempdir().unwrap();
+    let path = dir.path().canonicalize().unwrap().join("written");
+    File::create(&path).unwrap();
+    let place = ClaimPlace::of(&path, path.parent().unwrap()).unwrap();
+    ClaimFile::open(place.path()).unwrap();
+    let server = File::options()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(lock_path(&path))
+        .unwrap();
+    place.record_in(&server).unwrap();
+    try_lock(&server).unwrap();
+    lock_byte(&server, SERVES).unwrap();
+
+    let known = NonZeroI32::new(41);
+    for road in [
+        Road::GiveUp { server_pid: known },
+        Road::End { server_pid: known },
+    ] {
+        let mut bytes = [0; 64];
+        let state = u16::try_from(ublk_sys::UBLK_S_DEV_LIVE).unwrap();
+        bytes[4..6].copy_from_slice(&state.to_ne_bytes());
+        bytes[12..16].copy_from_slice(&DEV_ID.to_ne_bytes());
+        bytes[16..20].copy_from_slice(&42_i32.to_ne_bytes());
+        let flags = u64::from(ublk_sys::UBLK_F_USER_RECOVERY);
+        bytes[24..32].copy_from_slice(&flags.to_ne_bytes());
+        bytes[32..40].copy_from_slice(&OWNER.get().to_ne_bytes());
+        let port = Arc::new(ScriptedCtrlPort::new([Reply::writes(&bytes)]));
+        let mut ctrl = UVMUblkCtrlBuilder::new()
+            .dev_id(DEV_ID)
+            .with_port(Arc::clone(&port), CtrlLimits::new(LIMIT))
+            .of_its_own_process();
+        let mut stops = 0;
+        let mut before_stop = || {
+            stops += 1;
+            Ok(())
+        };
+        let volume = (path.as_path(), path.parent().unwrap(), OWNER);
+        let ended = end_with(&mut ctrl, volume, road, &mut before_stop, LIMIT).await;
+        assert_eq!(stops, 0, "{road:?}: {ended:?}");
+        let other = DeviceEnd::OtherServer { dev_id: DEV_ID };
+        assert_eq!(ended, Ok(other), "{road:?}");
+        assert_eq!(port.sent().len(), 1, "{road:?}");
+    }
+}
+
 /// A caller in any pid namespace can ask this, and needs no process id.
 #[test]
 fn a_device_is_served_here_while_a_handle_of_this_process_serves_it() {

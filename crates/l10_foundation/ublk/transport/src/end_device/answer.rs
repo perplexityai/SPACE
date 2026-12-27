@@ -72,6 +72,12 @@ pub enum DeviceEnd {
     /// Recover the device. Only an explicit end of the volume gives them up:
     /// [`give_up_device`](super::give_up_device).
     WaitsForRecovery { dev_id: u32 },
+    /// The device `dev_id` has recovery and reads live with another server
+    /// than the one that the caller named. A successor may serve it, or the
+    /// caller's record is old. No stop and no delete was sent, by
+    /// [`give_up_device`](super::give_up_device) neither. Read the server of
+    /// the volume again, and call again with it.
+    OtherServer { dev_id: u32 },
     /// Another call holds the claim of the volume. This one sent nothing.
     /// Call again.
     Busy,

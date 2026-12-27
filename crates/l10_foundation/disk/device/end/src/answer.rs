@@ -31,6 +31,11 @@ pub enum EndOutcome {
     /// The device waits for a new server. Only
     /// [`EndHow::GiveUp`](crate::EndHow::GiveUp) ends it.
     WaitsForRecovery,
+    /// The device has recovery and reads live with another server than
+    /// `server_pid`. A successor may serve it, or that id is old. No stop was
+    /// sent, with [`EndHow::GiveUp`](crate::EndHow::GiveUp) neither. Read the
+    /// server of the volume again, and call again with it.
+    OtherServer,
     /// A stop may still be out, or a note says that one was sent and the device
     /// is not dead. This call cannot end the device, and
     /// [`EndHow::GiveUp`](crate::EndHow::GiveUp) does not change that. With
@@ -201,6 +206,7 @@ fn outcome_word(outcome: EndOutcome) -> String {
         EndOutcome::GoneUnlocked => "gone-unlocked".into(),
         EndOutcome::OtherOwner { dev_id, owner_tag } => format!("other-owner:{dev_id}:{owner_tag}"),
         EndOutcome::WaitsForRecovery => "waits-for-recovery".into(),
+        EndOutcome::OtherServer => "other-server".into(),
         EndOutcome::Stuck { kill_server: true } => "stuck:kill".into(),
         EndOutcome::Stuck { kill_server: false } => "stuck".into(),
         EndOutcome::KillServer(KillReason::FailureTold) => "kill:failure-told".into(),
@@ -239,6 +245,7 @@ fn parse_outcome(word: &str) -> Option<EndOutcome> {
         "gone" => return Some(EndOutcome::Gone),
         "gone-unlocked" => return Some(EndOutcome::GoneUnlocked),
         "waits-for-recovery" => return Some(EndOutcome::WaitsForRecovery),
+        "other-server" => return Some(EndOutcome::OtherServer),
         "stuck:kill" => return Some(EndOutcome::Stuck { kill_server: true }),
         "stuck" => return Some(EndOutcome::Stuck { kill_server: false }),
         "kill:failure-told" => return Some(EndOutcome::KillServer(KillReason::FailureTold)),
