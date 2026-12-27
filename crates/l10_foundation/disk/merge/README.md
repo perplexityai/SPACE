@@ -10,7 +10,7 @@ For each layer the caller also gives the mappings in the layer's index and, if t
 
 `pick_run` is a pure function. It takes the list of layers, oldest first, and the settings. For each layer it needs the id, the size of the layer's file in bytes, the mappings in its index, whether the layer holds a point, and whether it is unproven. A layer holds a point when a checkpoint of the sandbox names it, so that a rollback can cut the list back to that layer; a merge leaves such a layer as it is. It returns the ids of the picked run, oldest first, with the position of the first one, the sum of its mappings and which start gave it, or nothing.
 
-A layer is unproven when it has no file on the node and the store has no digest for it. Such a layer is never merged. When there is no run only because of that, `decide` answers `Unproven` and names the layers of the run it would have taken.
+A layer is unproven when its digest is not known, even when its file is on the node. Such a layer is never merged. A digest that is not known is `None`, never an empty string; an empty string is refused. When there is no run only because of that, `decide` answers `Unproven` and names the layers of the run it would have taken.
 
 | Setting | Default | Meaning |
 |---|---|---|
@@ -38,7 +38,7 @@ The build request of a list of `start_above` layers or fewer says, when `mapping
 
 ## The job
 
-A volume has at most one job. It names the volume, the ids of the run and the id of the merged layer. `LayerIds` must never give an id twice: the merged file is named by it, so a repeat could overwrite a file that was kept. It is one file, `merge-job.json`, in the volume's directory. The merged layer's file, `merge-<id>.layer`, is in the same directory. The file is not synced: the directory is not meant to outlive a boot of the machine, and the job goes with it.
+A volume has at most one job. It names the volume, the ids of the run and the id of the merged layer. `LayerIds` must never give an id twice: the merged file is named by it, so a repeat could overwrite a file that was kept. The job is one file, `merge-job.json`, in the volume's directory. The merged layer's file, `merge-<id>.layer`, is in the same directory. The file is not synced: the directory is not meant to outlive a boot of the machine, and the job goes with it.
 
 The job writes and removes four names there: `merge-job.json`, its temporary file `merge-job.json.tmp`, `merge-<id>.layer` and `merge-<id>.layer.tmp`. No layer of the list may have its file under one of them, whether or not it is in the run. `decide`, and a `take_up` that finds a job and no mark of a move, refuse such a list, and a list with a file name that is not plain, with `SourceNameTaken` before they write or remove anything. The calls that get no list, `discard` among them, cannot check this: they can overwrite or remove a file under one of these names, so the caller gives no layer such a name while a job is open.
 
@@ -53,11 +53,13 @@ The caller holds its lock for the volume around every method of `VolumeMerge`, a
 | Stage | `status()` | What is done | Next | After a stop |
 |---|---|---|---|---|
 | planned | working, planned | The job is written. | The helper builds the merged file. | The build runs again. |
-| built | working, built | The file is in place, with its size and digest. | The control plane makes a prepared row. | The register runs again. |
+| built | working, built | The file is in place, with its size and digest. | The control plane makes a prepared row and answers the list version. | The register runs again. |
 | registered | working, registered | The row exists. | The merged file is uploaded. | The upload runs again. |
 | stored | ready | The store has the file. | `ready_merge` offers it to a seal. | It can be offered. |
 | offered | ready | The caller has the offer. | `adopted`, `refused` or `not_taken`. | The list decides: the merged layer is in it (the job ends), or the run is whole (stored again), or else an error. |
 | dropping | no job | The job is given up. | A clear if a row may exist, then the files go; the merged file of a job that was offered stays. | It goes on. |
+
+The answer to a register carries the new version of the volume's list of layers. The job file keeps that number, and the offer carries it, because the caller's record needs it to adopt the merged layer. The number is only ever the one in the answer. An answer without it counts as a failed try; the row may exist, so a job that is dropped after it is still cleared. A repeat of the register gets the same number: that is the control plane's contract. When the job file already holds a number and an answer carries another one, the answer is refused by name with both numbers, the saved number stays and the job is kept. The try counts, so after the last try the job is dropped and cleared as after any failed step. With no number saved there is nothing to compare. A job file of a job past its register that has no number is broken.
 
 The key that the upload answers must be 1 to 1,024 bytes without a control character, the form that a record takes. Another key counts as a failed try.
 
@@ -96,14 +98,14 @@ The caller calls exactly one of `adopted`, `refused` or `not_taken` for each off
 - `not_taken`: the seal did not take the offer, and the caller still holds the volume. The job does not end. It is stored again.
 - `adopted`: the job file goes. The merged file is a layer now and stays.
 - `refused`: the caller no longer holds the volume. The job file goes, the merged file stays, and the control plane is not called.
-- A seal can have taken an offer although the caller's list does not show it. So the job file records that the layer was offered, and that stays through `not_taken`, `take_up` and `discard`. Such a job, when it is dropped, is cleared as any other and its job file goes, but its merged file stays. A job file of version 2 without the record is broken, and so is an offered job whose record says that nothing was offered.
+- A seal can have taken an offer although the caller's list does not show it. So the job file records that the layer was offered, and that stays through `not_taken`, `take_up` and `discard`. Such a job, when it is dropped, is cleared as any other and its job file goes, but its merged file stays. A job file of version 3 without the record is broken, and so is an offered job whose record says that nothing was offered.
 - A cut of a layer of the run (`list_cut`), `drop_job`, a helper that finds a difference, an upload that finds the file differs from its size or digest, a refused register, or too many failed tries of one step: the job is dropped. A cut that takes no layer of the run keeps the job. A cut or a drop while the layer is offered is an error. So is a drop, or a cut of the run, after the volume moved.
 - `decide` writes a try into the job before it hands out a build, a register or an upload. So a try that ends the whole process counts too, and a stop of the process while such an act is in flight costs one try. A step that succeeds starts the count again, and so does a drop, for the clears. When a step has had all its tries, `decide` drops the job.
 - A dropped job stays until its act in flight has ended. If the register was ever sent, it also stays until the clear gets an answer. The clear has no limit of tries.
 
-`take_up` opens a volume after a start of the process. It needs the list before the list changes again, and whether the volume moved. If the run is no longer whole in the list, the job of a volume that did not move is dropped. `decide` does the same for a job that is not offered. A dropped job whose merged layer is in the list, after an offer that was given back had landed, is forgotten by `decide` with no clear, and its file stays. So is a stored job that had offered it: `decide` answers `Adopted`, and its file stays. For a job that never offered it, the list is the error `MergedNotOffered`. It also drops a planned job whose run now holds an unproven layer. A job file that cannot be read is an error. `discard` removes it on the caller's word, unless the caller says that the volume moved. A file of version 1 is refused as of an unknown version and no file changes: it and its merged file stay until such a `discard`, which removes the job file only. `discard` does not ask whose job it is: the job of another volume is dropped too, and the volume that the `OtherVolume` error names must take the job up to end it.
+`take_up` opens a volume after a start of the process. It needs the list before the list changes again, and whether the volume moved. If the run is no longer whole in the list, the job of a volume that did not move is dropped. `decide` does the same for a job that is not offered. A dropped job whose merged layer is in the list, after an offer that was given back had landed, is forgotten by `decide` with no clear, and its file stays. So is a stored job that had offered it: `decide` answers `Adopted`, and its file stays. For a job that never offered it, the list is the error `MergedNotOffered`. It also drops a planned job whose run now holds an unproven layer. A job file that cannot be read is an error. `discard` removes it on the caller's word, unless the caller says that the volume moved. A file of an older version, 1 or 2, is refused as of an unknown version and no file changes: it and its merged file stay until such a `discard`, which removes the job file only. `discard` does not ask whose job it is: the job of another volume is dropped too, and the volume that the `OtherVolume` error names must take the job up to end it.
 
-Before a rollback to a build that writes version 1, finish or give up every open job with the new build, wait until its job file is gone (`drop_job` and `discard` only start that, and a sent register still needs its clear answered), and then call `decide` for that volume no more: the older build cannot read version 2, and its `discard` removes the job file and can leave a merged file and a prepared row behind. The job file of a volume that moved stays.
+Before a rollback to a build that writes version 1 or 2, finish or give up every open job with the new build, wait until its job file is gone (`drop_job` and `discard` only start that, and a sent register still needs its clear answered), and then call `decide` for that volume no more: the older build cannot read version 3, and its `discard` removes the job file and can leave a merged file and a prepared row behind. The job file of a volume that moved stays. `pplx-space-disk-mergejob` calls `decide` itself, plans the next job as soon as one ends and has no call that stops only the planning, so with it a volume cannot be emptied of jobs this way, and a job file can be left for the older build.
 
 The caller holds at most one `VolumeMerge` per directory at a time. A second `take_up` in one process makes a new object, which discards the result of an act of the first. While a build act of the first lives, the new one waits for it. That wait covers builds only: a register or an upload of the first does not hold the directory, so the new one can hand out the same call while the old one runs. A `discard` that removes a job file it cannot read does not stop a build that still runs, whose merged file can then be left with no job.
 
@@ -118,7 +120,7 @@ The caller holds at most one `VolumeMerge` per directory at a time. A second `ta
 The request is one JSON document of at most 4 MiB, written by `write_request` and read by `read_request`. How it gets to the process is for the code that starts it.
 
 ```json
-{"version":1,"directory":"/volumes/a","run":[{"id":"00000000-0000-0000-0000-000000000001","size":4096,"mappings":3,"digest":null,"file":"1.layer","key":null},{"id":"00000000-0000-0000-0000-000000000002","size":4096,"mappings":2,"digest":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855","file":null,"key":"layers/2"}],"merged":"00000000-0000-0000-0000-000000000009","file":"merge-00000000-0000-0000-0000-000000000009.layer","under":null,"least_gain":{"run_mappings":5,"per_cent":20}}
+{"version":1,"directory":"/volumes/a","run":[{"id":"00000000-0000-0000-0000-000000000001","size":4096,"mappings":3,"digest":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855","file":"1.layer","key":null},{"id":"00000000-0000-0000-0000-000000000002","size":4096,"mappings":2,"digest":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855","file":null,"key":"layers/2"}],"merged":"00000000-0000-0000-0000-000000000009","file":"merge-00000000-0000-0000-0000-000000000009.layer","under":null,"least_gain":{"run_mappings":5,"per_cent":20}}
 ```
 
 A request is refused for another version or an unknown field; a run of fewer than 2 or more than 254 layers; an id that is in the run twice; a merged id that is in the run or equal to `under`; an `under` that is in the run; a `file` that is not the merged file's name, `merge-<merged>.layer`; a source's `file` that is not a plain name of at most 255 bytes; a source's `file` or a `key` that an earlier layer of the run has; a source's `file` that is the merged file's name or its temporary name; a source with neither `file` nor `key`; mappings that sum past a `u64`; a `run_mappings` that is not the sum of the mappings of the run; a digest that is not 64 lower-case hex characters; and a `per_cent` outside 1 to 100. The helper renames onto `file` and removes it, so no other name is taken there. Two layers that read one file would give a wrong merged layer that the compare cannot find, as it reads the same sources.
@@ -162,7 +164,7 @@ Not here: the three steps on layer files (plan, build and compare) and the code 
 
 ## What the crate relies on
 
-- The register and the clear can be sent again. A register that answers no means that there is no row.
+- The register and the clear can be sent again. A repeat of a register gets the same list version. A register that answers no means that there is no row.
 - A clear is final. The control plane keeps the merged layer's id as cleared, also when it had no row for it, and refuses a register of that id that arrives later.
 - The build replaces what an earlier try left, and it does not go on after the process that started it has stopped.
 - Every act is run or dropped. A build, a register or an upload that is dropped counts as a try.
@@ -171,11 +173,11 @@ Not here: the three steps on layer files (plan, build and compare) and the code 
 
 ## Not done yet
 
-- The helper has no code for the three steps on layer files, and no code starts it. There is no real control plane call or upload, and nothing calls the crate.
+- The helper has no code for the three steps on layer files, and no code starts it. There is no real control plane call or upload. Only `pplx-space-disk-mergejob` calls the crate, and nothing calls that.
 - The newest layer and a layer that holds a point are never in a run, so no merge lowers the mappings in those.
-- A source read from the node's own file is merged with no proof of its bytes.
+- A source read from the node's own file is not hashed. The job takes such a layer only when its digest is known, but nothing compares the file with it.
 - The job hands the size and the digest of the merged file to the upload and checks neither value itself. It checks only that the digest is 64 lower-case hex characters.
-- It does not look at points again after the pick: the control plane refuses a register when it must.
-- It does not decide when to run or how long to wait between tries.
+- A planned job whose run gained a point is dropped before a build is handed out. After that it does not look at points again: the control plane refuses a register when it must, and the caller takes no offer whose run holds one.
+- It does not decide when to run or how long to wait between tries; `pplx-space-disk-mergejob` does.
 - The merged file of an offered job that is dropped stays on the node. Nothing in this crate removes it. The file that a really refused offer leaves is for the planned node sweep, which removes it only with a proven second copy, or when no list names it and it is never offered again.
 - A discarded job file that could not be read may leave a merged file and a prepared row behind. So does a `discard` by a build older than the job file, which reads it as of another version.

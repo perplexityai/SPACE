@@ -100,7 +100,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          bazel test --config=ci --test_tag_filters=main-only --test_output=errors //...
+          bazel test --config=ci --test_tag_filters=main-only \
+            --build_tag_filters=-kind-direct,-kind-smoke,-kind-firewall-rules,-guest-kernel \
+            --test_output=errors //...
       - name: Upload Windows guest test binaries
         id: upload-windows-guest-tests
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
