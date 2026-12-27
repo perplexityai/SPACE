@@ -125,16 +125,12 @@ tarball linearly once per `fileExistenceTest` entry:
   [`.github/actions/setup-buildbuddy/populate_bcr_cache.py`](../.github/actions/setup-buildbuddy/populate_bcr_cache.py)
   and saved **before** any `bazel` command runs so large downloaded source
   tarballs never enter the saved cache.
-- **`rules_distroless` `deb_import` & `deb_filemap` reproducibility.** Upstream
-  `rules_distroless@0.9.4` (latest on BCR) does not return
-  `rctx.repo_metadata(reproducible = True)` in `apt/private/deb_import.bzl`,
-  causing Bazel 9 to skip `--repo_contents_cache` for all 98+
-  `rules_distroless++apt+*` `.deb` repos (~8 s wall / 73 s cumulative per job).
-  `bazel-contrib/rules_distroless#279` (in `v0.11.2`) adds it to `deb_import`,
-  and `bazel-contrib/rules_distroless#300` adds it to
-  `apt/private/deb_filemap.bzl`. The `perplexityai/rules_distroless` commit
-  pinned via `archive_override` in [`MODULE.bazel`](../MODULE.bazel) includes
-  both, dropping `rules_distroless++apt+*` cache misses to 0.
+- **`perplexity_rules_distroless` repositories are reproducible.** Every apt
+  repository returns `rctx.repo_metadata(reproducible = True)`, so Bazel 9 keeps
+  the downloaded `.deb` files in `--repo_contents_cache`. Upstream
+  `rules_distroless@0.9.4` did not, which cost ~8 s wall / 73 s cumulative per
+  job. The apt lockfiles pin the packages and `MODULE.bazel.lock` does not, so
+  `setup-buildbuddy` includes both in its cache keys.
 - **Why `--experimental_remote_repo_contents_cache` was deferred on Bazel 9.2.0.**
   The original evaluation found a gRPC
   ByteStream timeout hang (`bazelbuild/bazel#30780`, fixed in 9.3.2),
@@ -161,7 +157,8 @@ Evaluated on SPACE `main` (`ae8fd88`) on a 4 vCPU / 7.8 GiB RAM Linux runner
    runs `bazel-diff-rust-linux-amd64` v83.0.0 (SHA-256 verified) with
    `--partialGraph` and `-s .github/actions/bazel-diff-gate/seed-filepaths.txt`
    (`.bazelrc`, `tools/buildbuddy.bazelrc`, `.bazelversion`, `MODULE.bazel`,
-   `MODULE.bazel.lock`) and saves `base_pg.json` to `actions/cache` under
+   `MODULE.bazel.lock`, the apt lockfiles) and saves `base_pg.json` to
+   `actions/cache` under
    `bazel-diff-v83-${{ github.sha }}`.
 2. **Pre-flight `diff-gate` job (`ubuntu-24.04`, ~15–30 s when the head
    hashes derive without Bazel).** Pull CI invokes
@@ -212,8 +209,9 @@ skip a required test:
   diff as a source change. The gate reads no `git diff` output and keeps no
   changed-path list; `precheck.sh` only picks the base commit.
 - **Global Bazel configuration is seeded.** `.bazelrc`,
-  `tools/buildbuddy.bazelrc`, `.bazelversion`, `MODULE.bazel`, and
-  `MODULE.bazel.lock` are `--seed-filepaths` entries, so they hash into every
+  `tools/buildbuddy.bazelrc`, `.bazelversion`, `MODULE.bazel`,
+  `MODULE.bazel.lock`, and the apt `*_apt.lock.json` files are
+  `--seed-filepaths` entries, so they hash into every
   target and a change to one opens every group.
 - **Module-level files are followed by `bazel-diff`.** A patch, a repository
   `build_file`, `Cargo.lock`, or an included `*.MODULE.bazel` segment forces a
@@ -244,7 +242,7 @@ runner (4 vCPU), with base hashes generated once in the same job:
 | --- | --- | --- | --- |
 | Content edit to a source file (`Tiltfile`, a Kind script, a Rust source, a Bazel workflow) | derived, no Bazel | 0.3 s | Only the groups whose targets depend on the file; all groups for a `//:bazel_ci_config` file |
 | File added, deleted, or renamed | full generation | 5.6–8.0 s | Same as above |
-| Seed file (`.bazelrc`, `tools/buildbuddy.bazelrc`, `MODULE.bazel`, `MODULE.bazel.lock`) | full generation | 7.2–7.7 s | All |
+| Seed file (`.bazelrc`, `tools/buildbuddy.bazelrc`, `MODULE.bazel`, `MODULE.bazel.lock`, apt lockfiles) | full generation | 7.2–7.7 s | All |
 | `bazel/patches/*.patch`, `bazel/worker/*.BUILD.bazel` | full generation | 5.6–7.6 s | Groups that depend on the patched repository |
 | `Cargo.lock` version bump | full generation | 11.0 s | All |
 | `crate.annotation` added in `bazel/crates.MODULE.bazel` | full generation | 10.9 s | Groups that depend on the crate |

@@ -1,6 +1,6 @@
 load("@bazel_lib//lib:expand_template.bzl", "expand_template")
 load("@bazel_skylib//rules:write_file.bzl", "write_file")
-load("@rules_distroless//distroless:defs.bzl", "group", "home", "passwd")
+load("@perplexity_rules_distroless//distroless:defs.bzl", "group", "home", "passwd")
 load("@rules_oci//oci:defs.bzl", "oci_image", "oci_load", "oci_push")
 load("@rules_pkg//pkg:mappings.bzl", "pkg_attributes", "pkg_files", "pkg_mkdirs", "pkg_mklink")
 load("@rules_pkg//pkg:tar.bzl", "pkg_tar")
@@ -574,8 +574,9 @@ pkg_tar(
 )
 
 # Full production worker image built hermetically on //bazel/worker:worker_runtime_base
-# (pinned Ubuntu 24.04 apt runtime tools via rules_distroless, SPACE unix identities
-# from node-identities.sh, e2fsprogs v1.47.4, btrfs-progs v7.3, and aws-cli 2.27.41).
+# (pinned Ubuntu 24.04 apt runtime tools via perplexity_rules_distroless, SPACE
+# unix identities from node-identities.sh, e2fsprogs v1.47.4, btrfs-progs v7.3,
+# and aws-cli 2.27.41).
 oci_image(
     name = "worker_image",
     base = "//bazel/worker:worker_runtime_base",
