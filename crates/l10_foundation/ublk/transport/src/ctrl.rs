@@ -209,6 +209,7 @@ impl<'a> UVMUblkCtrlBuilder<'a> {
             limits,
             started: false,
             deleting: Arc::default(),
+            deleted_number: None,
             waiting: Mutex::new(None),
             holds: false,
             worker_not_known: Arc::default(),
@@ -235,6 +236,9 @@ pub struct UVMUblkCtrl<P> {
     /// device. Each device of the handle has its own flag, which the futures
     /// of `update_size` for that device share.
     deleting: Arc<Mutex<bool>>,
+    /// The number of the last delete that was sent, until an `add_dev`
+    /// succeeds. No pick takes it.
+    deleted_number: Option<u32>,
     /// The `START_DEV` or `END_USER_RECOVERY` that was sent and whose end was
     /// not seen. Only a `Mutex` to keep the handle `Sync`.
     waiting: Mutex<Option<Waiting>>,
@@ -280,9 +284,21 @@ const DEVICE_NUMBERS: u32 = 1 << 20;
 /// gives up.
 const ADD_TRIES: u32 = 16;
 
-/// A random device number that is not `last`. It only has to be unlikely to
-/// meet another, so the source never blocks.
-fn random_number(last: Option<u32>) -> Result<u32, CtrlError> {
+/// A random device number that is none of `not`. It only has to be unlikely
+/// to meet another, so the source never blocks.
+fn random_number(not: [Option<u32>; 2]) -> Result<u32, CtrlError> {
+    let mut number = random()? % DEVICE_NUMBERS;
+    while not.contains(&Some(number)) {
+        number = (number + 1) % DEVICE_NUMBERS;
+    }
+    Ok(number)
+}
+
+fn random() -> Result<u32, CtrlError> {
+    #[cfg(test)]
+    if let Some(number) = NEXT_RANDOM.take() {
+        return Ok(number);
+    }
     let mut bytes = [0u8; 4];
     // SAFETY: the pointer and the length are those of `bytes`.
     let read =
@@ -291,12 +307,13 @@ fn random_number(last: Option<u32>) -> Result<u32, CtrlError> {
         let source = std::io::Error::last_os_error();
         return Err(CtrlError::NoRandomNumber { source });
     }
-    let number = u32::from_ne_bytes(bytes) % DEVICE_NUMBERS;
-    Ok(if last == Some(number) {
-        (number + 1) % DEVICE_NUMBERS
-    } else {
-        number
-    })
+    Ok(u32::from_ne_bytes(bytes))
+}
+
+// What the next `random` of this thread gives, when a test sets it.
+#[cfg(test)]
+thread_local! {
+    static NEXT_RANDOM: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
 /// How a waiting `START_DEV` or `END_USER_RECOVERY` ended.
@@ -678,7 +695,6 @@ impl<P: CtrlPort> UVMUblkCtrl<P> {
         } else {
             self.dev_info.dev_id
         };
-        let mut last = deleted.then_some(self.dev_info.dev_id);
         // An id that only the caller gave can be another owner's device. It
         // goes before anything can fail, so that no way out of this call
         // keeps it.
@@ -695,12 +711,13 @@ impl<P: CtrlPort> UVMUblkCtrl<P> {
         // take the lowest free one, so that a late delete by number meets the
         // next device there. So a random one is asked for.
         let pick = asked == u32::MAX;
+        let mut last = None;
         let mut tries = 0;
         let (res, dev_info) = loop {
             let mut info = self.requested;
             info.dev_id = asked;
             if pick {
-                info.dev_id = random_number(last)?;
+                info.dev_id = random_number([self.deleted_number, last])?;
                 last = Some(info.dev_id);
             }
             let cmd = ublk_sys::ublksrv_ctrl_cmd {
@@ -742,6 +759,7 @@ impl<P: CtrlPort> UVMUblkCtrl<P> {
         self.started = false;
         // A new device: a future for the one before keeps the old flag.
         self.deleting = Arc::default();
+        self.deleted_number = None;
         self.holds = true;
         Ok(())
     }
@@ -761,6 +779,7 @@ impl<P: CtrlPort> UVMUblkCtrl<P> {
         // Marked before the command: a delete that is dropped, or gets no
         // answer, leaves the flag set.
         let before = std::mem::replace(&mut *lock(&self.deleting), true);
+        self.deleted_number = Some(dev_id);
         let sent = Self::send(
             &self.port,
             ublk_sys::UBLK_U_CMD_DEL_DEV_ASYNC,
