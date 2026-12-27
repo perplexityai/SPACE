@@ -2382,3 +2382,32 @@ async fn start_user_recovery_takes_a_refusal_after_eintr_at_the_deadline_as_the_
         assert_eq!(commands, 3);
     }
 }
+
+/// The source gives the deleted number to a later call, and to a later try of
+/// one call: neither asks for it.
+#[tokio::test]
+async fn no_later_add_dev_picks_the_number_of_the_deleted_device() {
+    let mut ctrl = ctrl_of(
+        u32::MAX,
+        [
+            Reply::writes(&dev_info_bytes(KERNEL_WROTE)),
+            Reply::completes(0),
+            Reply::completes(-libc::EINVAL),
+            Reply::completes(-libc::EEXIST),
+            Reply::writes(&dev_info_bytes(KERNEL_WROTE)),
+        ],
+    );
+    ctrl.add_dev().await.unwrap();
+    ctrl.del_dev_async().await.unwrap();
+    // The device had the number 5.
+    super::NEXT_RANDOM.set(Some(5));
+    ctrl.add_dev().await.unwrap_err();
+    super::NEXT_RANDOM.set(Some(5));
+    ctrl.add_dev().await.unwrap();
+    let asked: Vec<u32> = ctrl.port.sent()[2..]
+        .iter()
+        .map(|sent| u32::from_ne_bytes(sent.payload[12..16].try_into().unwrap()))
+        .collect();
+    assert_eq!(asked[..2], [6, 6]);
+    assert_ne!(asked[2], 5);
+}
