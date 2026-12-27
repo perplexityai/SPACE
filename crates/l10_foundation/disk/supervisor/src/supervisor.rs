@@ -353,6 +353,8 @@ pub(crate) struct Inner {
     closed: Arc<RwLock<bool>>,
     /// Set at the first poll of the first close. No call is taken after it.
     closing: AtomicBool,
+    /// The syncs of devices that may still run, for the last look of a rest.
+    syncing: Mutex<Vec<(Uuid, ServeId, Job)>>,
     /// Held by one close at a time, so that none of them shuts the gate
     /// before the writes of failed flushes of another are done.
     close_turn: Arc<tokio::sync::Mutex<()>>,
@@ -631,8 +633,12 @@ impl Inner {
         }
     }
 
+    pub(crate) fn syncing(&self) -> MutexGuard<'_, Vec<(Uuid, ServeId, Job)>> {
+        self.syncing.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Gives up the volume's open device. Nothing waits for its close.
-    fn let_go(&self, volume: Uuid) {
+    pub(crate) fn let_go(&self, volume: Uuid) {
         if let Some(entry) = self.entries().get_mut(&volume) {
             entry.held = None;
             entry.job = None;
@@ -1579,7 +1585,7 @@ impl Inner {
             }
         }
         // The record says a failed flush before anything else is done.
-        let flush_failed = matches!(started, Err(StartFailure::FlushFailed));
+        let mut flush_failed = matches!(started, Err(StartFailure::FlushFailed));
         if flush_failed {
             self.hear(volume, serve);
             if let Err(error) = self.fail(volume, serve).await {
@@ -1592,7 +1598,7 @@ impl Inner {
         }
         // One step that writes: the move to serving, or the kill and the
         // move to stopping.
-        let gate = self.writing().await?;
+        let mut gate = self.writing().await?;
         if started.is_ok() {
             let record = record.clone();
             let serving = move |dir: &RecordDir| dir.set_phase(&record.identity(), Phase::Serving);
@@ -1612,6 +1618,22 @@ impl Inner {
                 }
                 Err(error) => started = Err(StartFailure::Record(error.to_string())),
             }
+        }
+        // A failure can have been noted while the record was moved: no
+        // endpoint is answered then, and the record says failed.
+        if !flush_failed && self.flush_failed(volume, serve) {
+            flush_failed = true;
+            started = Err(StartFailure::FlushFailed);
+            // `fail` takes the gate of a step that writes for itself.
+            drop(gate);
+            if let Err(error) = self.fail(volume, serve).await {
+                tracing::error!(
+                    %volume,
+                    %error,
+                    "a failed flush could not be written to the volume's record"
+                );
+            }
+            gate = self.writing().await?;
         }
         match started {
             Ok((endpoint, hold)) => {
@@ -1696,6 +1718,7 @@ impl Supervisor {
             unmarked: Mutex::default(),
             closed: Arc::default(),
             closing: AtomicBool::default(),
+            syncing: Mutex::default(),
             close_turn: Arc::default(),
             close_looked: AtomicBool::default(),
             #[cfg(test)]
@@ -2077,7 +2100,13 @@ impl Supervisor {
                 Phase::Starting => {}
                 Phase::Stopping | Phase::Failed(_) => return Err(refused(Why::Ended)),
                 Phase::Serving => {
-                    let (endpoint, hold) = match inner.live(volume, &record).await {
+                    let live = match inner.live(volume, &record).await {
+                        // A failure can have been noted while the program was
+                        // asked: its record waits for this call's lock.
+                        Ok(_) if inner.flush_failed(volume, serve) => Err(NotLive::FlushFailed),
+                        live => live,
+                    };
+                    let (endpoint, hold) = match live {
                         Ok(live) => live,
                         Err(NotLive::FlushFailed) => {
                             inner.hear(volume, serve);

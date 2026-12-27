@@ -2399,3 +2399,39 @@ async fn a_failure_of_the_first_serve_fails_the_third_after_its_seal() {
     fail_the_held_sync(&rig, old).await;
     still_failed(&rig, &supervisor, spec.id);
 }
+
+/// A stop lets go of the device between the two looks of a rest.
+#[tokio::test]
+async fn a_rest_waits_for_a_sync_in_flight_after_the_device_is_let_go() {
+    let rig = Rig::new();
+    let (supervisor, _) = rig.start().await;
+    let spec = rig.spec(1);
+    supervisor.serve(spec.clone()).await.unwrap();
+    rig.sync.syncs.held.store(true, SeqCst);
+    let reached = stop_at(&supervisor, Cut::RestAsked);
+    let (one, volume) = (supervisor.clone(), spec.id);
+    let rest = tokio::spawn(async move { one.rest(volume, 10 * SECOND).await });
+    while rig.sync.syncs.asked.load(SeqCst) < 1 {
+        tokio::task::yield_now().await;
+    }
+    let two = supervisor.clone();
+    let sync = tokio::spawn(async move { two.sync_device(volume, Duration::MAX).await });
+    settle().await;
+    // The sync of the rest ends well; the one behind it hangs.
+    rig.sync.syncs.release.notify_one();
+    reached.notified().await;
+    while rig.sync.syncs.asked.load(SeqCst) < 2 {
+        tokio::task::yield_now().await;
+    }
+    supervisor.inner.let_go(volume);
+    *lock(&supervisor.inner.stop_at) = None;
+    supervisor.inner.go.notify_one();
+    settle().await;
+    assert!(!rest.is_finished());
+    rig.sync.syncs.fail.store(true, SeqCst);
+    rig.sync.syncs.release.notify_one();
+    let rested = rest.await.unwrap().unwrap();
+    assert_eq!(rested, Rested::Failed(FailReason::FlushFailed));
+    sync.await.unwrap().unwrap();
+    assert!(!rig.record(volume).unwrap().at_rest);
+}

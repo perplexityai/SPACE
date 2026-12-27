@@ -210,6 +210,16 @@ impl Supervisor {
         if inner.marked(volume).await? {
             inner.note_flush_failed(volume, serve);
         }
+        // A sync in flight can still lose a flush. No mark is written before
+        // each has ended or noted its failure.
+        let hold = inner
+            .entries()
+            .get(&volume)
+            .and_then(|entry| entry.held.clone());
+        let quiet = inner.quiet_syncs(volume, serve, hold.as_deref(), self.changes());
+        let Some(_turn) = within(after(remaining()), quiet).await else {
+            return Ok(Rested::NotInTime);
+        };
         // A flush can have failed while the program was asked: a volume
         // that lost a flush gets no mark.
         if inner.flush_failed(volume, serve) {

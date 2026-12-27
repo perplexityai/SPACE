@@ -18,7 +18,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use nix::sys::stat::{major, minor};
 use pplx_space_disk_record::{FailReason, NewWrite, Phase, Record, RecordDir, SealedLayer};
-use tokio::sync::{Mutex, oneshot, watch};
+use tokio::sync::{Mutex, MutexGuard, oneshot, watch};
 use tokio::time::Instant;
 use uuid::Uuid;
 
@@ -147,6 +147,11 @@ fn drop_on_own_thread<T: Send + 'static>(value: T) {
     let thread = thread::Builder::new().name("device-close".to_owned());
     // A failed spawn drops the closure, which does not drop the value.
     drop(thread.spawn(move || drop(ManuallyDrop::into_inner(value))));
+}
+
+/// A job that has answered, or ended with no answer, is over.
+pub(crate) fn runs_sync(job: &Job) -> bool {
+    job.borrow().is_none() && job.has_changed().is_ok()
 }
 
 /// The supervisor's hold of one device. Whoever drops the last handle to it
@@ -665,13 +670,15 @@ impl Inner {
         {
             return None;
         }
-        // A job that has answered, or ended with no answer, is over.
-        let runs = |job: &&Job| job.borrow().is_none() && job.has_changed().is_ok();
-        if let Some(job) = entry.job.as_ref().filter(runs) {
+        if let Some(job) = entry.job.as_ref().filter(|job| runs_sync(job)) {
             return Some(job.clone());
         }
         let (answer, job) = watch::channel(None);
         entry.job = Some(job.clone());
+        let mut syncing = inner.syncing();
+        syncing.retain(|(_, _, job)| runs_sync(job));
+        syncing.push((volume, serve, job.clone()));
+        drop(syncing);
         let inner = Arc::clone(inner);
         tokio::spawn(async move {
             let turn = hold.turn.lock().await;
@@ -685,6 +692,54 @@ impl Inner {
             answer.send_replace(ran);
         });
         Some(job)
+    }
+
+    /// Waits until no sync can still lose a flush of `serve` unseen: each
+    /// that runs has ended, or has noted its failure. A sync that fails
+    /// waits for the volume's lock to write it, so a caller that holds the
+    /// lock is woken by the note. The guard of `hold`, the volume's open
+    /// device, keeps the next sync from beginning; with a failure noted there
+    /// is none. `changes` is [`Supervisor::changes`].
+    pub(crate) async fn quiet_syncs<'a>(
+        &self,
+        volume: Uuid,
+        serve: ServeId,
+        hold: Option<&'a Hold>,
+        mut changes: watch::Receiver<u64>,
+    ) -> Option<MutexGuard<'a, ()>> {
+        // Every sync of the write file, of this serve and of earlier ones. A
+        // stop can let go of `hold` while a sync of this serve still runs.
+        let running: Vec<Job> = {
+            let entries = self.entries();
+            let entry = entries.get(&volume);
+            let counts = |of: ServeId| entry.is_some_and(|entry| entry.takes_failure_of(of));
+            let syncing = self.syncing();
+            let found = syncing
+                .iter()
+                .filter(|(v, of, _)| *v == volume && counts(*of));
+            found.map(|(_, _, job)| job.clone()).collect()
+        };
+        let quiet = async {
+            for mut job in running {
+                while runs_sync(&job) && job.changed().await.is_ok() {}
+            }
+            match hold {
+                Some(hold) => Some(hold.turn.lock().await),
+                None => None,
+            }
+        };
+        let failed = async {
+            while !self.flush_failed(volume, serve) {
+                if changes.changed().await.is_err() {
+                    break;
+                }
+            }
+        };
+        tokio::select! {
+            biased;
+            () = failed => None,
+            turn = quiet => turn,
+        }
     }
 
     /// Whether the volume still holds `hold`. Its sync begins then, and a

@@ -100,7 +100,7 @@ own process as a library.
   when all of it ended well, the program said that no flush had failed and none
   was noted, the record gets the mark. A write file that holds writes changes nothing.
   `stop` never writes the mark. The caller writes a seal's change to the
-  record before it calls `rest`.
+  record before it calls `rest`. The mark waits for every sync in flight.
 - A serve of a record at rest takes its place, after the host said that the
   program is gone and the old device was ended. The device ID stays, the tag
   is new, and the old write file and the layer files that the new record does
