@@ -123,6 +123,7 @@ impl<'a> UVMUblkCtrlBuilder<'a> {
         UVMUblkCtrl {
             name,
             dev_info,
+            requested: dev_info,
             port: Arc::new(port),
             added: false,
             delete_unknown: false,
@@ -135,6 +136,10 @@ impl<'a> UVMUblkCtrlBuilder<'a> {
 pub struct UVMUblkCtrl<P> {
     pub name: String,
     dev_info: ublk_sys::ublksrv_ctrl_dev_info,
+    /// The settings and the owner tag of the builder: what each `add_dev`
+    /// asks for. The kernel copies all of an ADD_DEV payload, the state of
+    /// the device too, so nothing that it wrote goes back to it.
+    requested: ublk_sys::ublksrv_ctrl_dev_info,
     /// Shared with each future of `update_size`, which does not borrow the
     /// handle.
     port: Arc<P>,
@@ -278,8 +283,8 @@ impl<P: CtrlPort> UVMUblkCtrl<P> {
     ///
     /// A future that is first polled after `del_dev` sent its first command
     /// for the device sends nothing and fails with `NoDevice`, also after a
-    /// later `add_dev` of the handle. A delete that the kernel refused, or
-    /// that was not sent, lifts this.
+    /// later `add_dev` of the handle. A delete that was not sent, or that
+    /// the kernel refused with an errno other than `ENODEV`, lifts this.
     pub fn update_size(
         &self,
         new_sectors: u64,
@@ -352,7 +357,10 @@ impl<P: CtrlPort> UVMUblkCtrl<P> {
             queue_id: u16::MAX,
             ..Default::default()
         };
-        let payload = Box::new(self.dev_info);
+        let payload = Box::new(ublk_sys::ublksrv_ctrl_dev_info {
+            dev_id: self.dev_info.dev_id,
+            ..self.requested
+        });
         // An id that only the caller gave can be another owner's device. It
         // goes before the send, so that no way out of this call keeps it.
         if !(self.added || self.started) || *lock(&self.deleting) {
@@ -384,6 +392,7 @@ impl<P: CtrlPort> UVMUblkCtrl<P> {
 
     /// After a delete that succeeded the handle holds no device id: the number
     /// can be another device's from then on. The rest of `dev_info` stays.
+    /// An `ENODEV` answer is an error, and leaves no device id either.
     ///
     /// After a delete that failed with [`CtrlError::Lost`], was refused after
     /// an `EINTR` answer or was dropped, the number may belong to another
@@ -415,6 +424,12 @@ impl<P: CtrlPort> UVMUblkCtrl<P> {
                 // The driver marks the device as deleted before it waits for
                 // the number, and EINTR ends that wait.
                 Ok((errno, _)) if errno == -libc::ENODEV && interrupted => break,
+                // No device has the number, so it can be another's from now
+                // on. The flag of the resize futures stays set.
+                Ok((errno, _)) if errno == -libc::ENODEV => {
+                    self.retire_id();
+                    return Err(CtrlOp::DelDev.refused(errno));
+                }
                 Ok((errno, _)) => CtrlOp::DelDev.refused(errno),
                 // The command before this one may have acted.
                 Err(_) if interrupted => CtrlError::Lost { op: CtrlOp::DelDev },
@@ -427,11 +442,16 @@ impl<P: CtrlPort> UVMUblkCtrl<P> {
             }
             return Err(error);
         }
+        self.retire_id();
+        Ok(())
+    }
+
+    /// The handle's device is gone, and so is its number.
+    fn retire_id(&mut self) {
         self.added = false;
         self.delete_unknown = false;
         self.started = false;
         self.dev_info.dev_id = u32::MAX;
-        Ok(())
     }
 
     pub async fn start_dev(&mut self) -> Result<(), CtrlError> {
