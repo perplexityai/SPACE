@@ -564,6 +564,11 @@ async fn open_files_ro_names_the_layer_that_fails() {
     let no_layer: Arc<dyn VirtualFile> = file_of(&dir, "no", &[7; 8192]);
     let err = refused(open_files_ro(&[good.clone(), no_layer]).await.map(drop));
     assert_message(&err, "failed to read readonly layer 1 metadata");
+    assert!(
+        chain(&err).contains("header magic/type don't match"),
+        "{}",
+        chain(&err)
+    );
 
     // A record of data that has the marker of no backing as its place.
     let mut bytes = sealed_bytes(
@@ -577,6 +582,11 @@ async fn open_files_ro_names_the_layer_that_fails() {
     let bad_index: Arc<dyn VirtualFile> = file_of(&dir, "bad", &bytes);
     let err = refused(open_files_ro(&[good, bad_index]).await.map(drop));
     assert_message(&err, "failed to load readonly layer 1 index");
+    assert!(
+        chain(&err).contains("is not below the no-backing marker"),
+        "{}",
+        chain(&err)
+    );
 }
 
 // ---------------------------------------------------------------------------
