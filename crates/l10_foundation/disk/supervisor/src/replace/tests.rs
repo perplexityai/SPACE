@@ -2662,3 +2662,27 @@ async fn a_rest_waits_for_a_sync_in_flight_and_its_failure_wins() {
     assert_eq!(record.phase, Phase::Failed(FailReason::FlushFailed));
     assert!(!record.at_rest);
 }
+
+/// The program answered that it rests and the look after it timed out: the
+/// next supervisor finishes the rest.
+#[tokio::test]
+async fn a_rest_whose_last_health_timed_out_is_finished_by_the_next_supervisor() {
+    let rig = Rig::new();
+    let (first, _) = rig.start().await;
+    let spec = rig.spec(1);
+    first.serve(spec.clone()).await.unwrap();
+    let reached = stop_at(&first, Cut::RestAsked);
+    let (one, volume) = (first.clone(), spec.id);
+    let rest = tokio::spawn(async move { one.rest(volume, SECOND).await });
+    reached.notified().await;
+    *lock(&rig.control.script) = Some(VecDeque::from([Step::Hangs]));
+    *lock(&first.inner.stop_at) = None;
+    first.inner.go.notify_one();
+    assert_eq!(rest.await.unwrap().unwrap(), Rested::NotInTime);
+    *lock(&rig.control.script) = None;
+    let record = rig.record(volume).unwrap();
+    assert!(record.rest_asked && !record.at_rest, "{record:?}");
+    let (_next, _) = rig.start().await;
+    let record = rig.record(volume).unwrap();
+    assert!(record.at_rest && !record.rest_asked, "{record:?}");
+}
