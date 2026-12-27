@@ -1274,9 +1274,11 @@ impl SubstrateAdapter for Substrate {
         charge: RecoveryCharge,
     ) -> Result<Option<RuntimeClient>, ControllerError> {
         match &self.inner {
-            Inner::Direct(substrate) => substrate.kill_client(sandbox_id, charge).await,
+            Inner::Direct(substrate) => Box::pin(substrate.kill_client(sandbox_id, charge)).await,
             #[cfg(feature = "kubernetes")]
-            Inner::Kubernetes(substrate) => substrate.kill_client(sandbox_id, charge).await,
+            Inner::Kubernetes(substrate) => {
+                Box::pin(substrate.kill_client(sandbox_id, charge)).await
+            }
         }
     }
 

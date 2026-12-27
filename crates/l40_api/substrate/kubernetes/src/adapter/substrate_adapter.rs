@@ -763,7 +763,11 @@ impl SubstrateAdapter for KubernetesSubstrate {
         if self.settle_gone_launch_for_kill(sandbox_id).await? {
             return Ok(None);
         }
-        self.runtime_client(sandbox_id, charge).await.map(Some)
+        // Boxed: the recovery future is large, and inline it adds enough
+        // stack under a kill to overflow a 2 MiB thread in a debug build.
+        Box::pin(self.runtime_client(sandbox_id, charge))
+            .await
+            .map(Some)
     }
 
     async fn probe_runtime_client(

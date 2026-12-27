@@ -38,18 +38,17 @@ async fn kill(
     sandbox_id: SandboxId,
 ) -> TestResult<Result<serde_json::Value, ControllerError>> {
     let sandbox = tracked(pool, sandbox_id).await?;
-    bounded(
-        "kill",
-        run_action(
-            controller,
-            pool,
-            sandbox_id,
-            Some(&sandbox),
-            SandboxAction::Kill,
-            None,
-        ),
-    )
-    .await
+    let run = run_action(
+        controller,
+        pool,
+        sandbox_id,
+        Some(&sandbox),
+        SandboxAction::Kill,
+        None,
+    );
+    // Boxed for stack margin: a kill that goes on to rebuild the pod nearly
+    // fills a 2 MiB test thread in an unoptimized build.
+    bounded("kill", Box::pin(run)).await
 }
 
 async fn lifecycle(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<String> {
