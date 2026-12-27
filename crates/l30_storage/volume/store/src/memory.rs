@@ -129,6 +129,10 @@ struct State {
     ended_at: BTreeMap<VolumeAttachmentId, OffsetDateTime>,
     /// Ended attachments under which nothing was ever written.
     never_wrote: BTreeSet<VolumeAttachmentId>,
+    /// Attachments under which an attach has an unknown outcome.
+    outcome_unknown: BTreeSet<VolumeAttachmentId>,
+    /// Mounts confirmed into a running sandbox.
+    confirmed_running: BTreeSet<SandboxMountId>,
     /// Mounts asked for after the sandbox's first run row.
     added_running: BTreeSet<SandboxMountId>,
     need: BTreeMap<SandboxId, NodeVolumeNeed>,

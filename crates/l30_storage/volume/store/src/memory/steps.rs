@@ -34,7 +34,14 @@ fn unavailable(volume_id: VolumeId) -> Refusal {
     Refusal::VolumeUnavailable { volume_id }
 }
 
-fn sized(layer: &NewLayer) -> Result<(), Refusal> {
+/// What every new layer row must hold.
+fn well_formed(layer: &NewLayer) -> Result<(), Refusal> {
+    let hex = |byte: u8| matches!(byte, b'0'..=b'9' | b'a'..=b'f');
+    if layer.content_sha256.len() != 64 || !layer.content_sha256.bytes().all(hex) {
+        return Err(Refusal::BadLayerDigest {
+            layer_id: layer_id(layer.id),
+        });
+    }
     if layer.size_bytes <= 0 {
         return Err(Refusal::BadLayerSize {
             layer_id: layer_id(layer.id),
@@ -108,14 +115,20 @@ impl State {
     }
 
     /// The guest may have written through it: it is writable and a mount of the
-    /// volume has not failed or been cancelled.
+    /// volume has not failed or been cancelled, or an attach under it has an
+    /// unknown outcome.
     fn may_hold_writes(&self, row: &AttachmentRow) -> bool {
         row.access == Access::Write
-            && self.rows.mounts.iter().any(|mount| {
-                mount.sandbox_id == row.sandbox_id
-                    && mount.volume_id == row.volume_id
-                    && (mount.mounted || !mount.unmounted)
-            })
+            && (self.outcome_unknown.contains(&row.id)
+                || self.rows.mounts.iter().any(|mount| {
+                    mount.sandbox_id == row.sandbox_id
+                        && mount.volume_id == row.volume_id
+                        && (mount.mounted || !mount.unmounted)
+                }))
+    }
+
+    fn may_hold_unknown(&self, row: &AttachmentRow) -> bool {
+        row.access == Access::Write && self.outcome_unknown.contains(&row.id)
     }
 
     fn end(&mut self, id: VolumeAttachmentId) -> Option<EndedAttachment> {
@@ -257,6 +270,33 @@ impl State {
         let org_id = self.volume(volume_id)?.org_id;
         let org_id = org_id.ok_or(Refusal::VolumeNotFound { volume_id })?;
         Ok(bucket.place(org_id, volume_id, new))
+    }
+
+    /// `new`, where a registration records it. Unlike [`Self::placed_in`], a
+    /// volume being deleted still has its place.
+    fn registered(
+        &self,
+        bucket: &LayerBucket,
+        volume_id: VolumeId,
+        new: &NewLayer,
+    ) -> Result<NewLayer, Refusal> {
+        let org_id = self
+            .rows
+            .volumes
+            .get(&volume_id)
+            .and_then(|volume| volume.org_id)
+            .ok_or(Refusal::VolumeNotFound { volume_id })?;
+        Ok(bucket.place(org_id, volume_id, new))
+    }
+
+    /// A new file is recorded as made by the node that saves it.
+    fn made_by(node_id: NodeId, new: &NewLayer) -> Result<(), Refusal> {
+        if new.source_node_id != node_id.as_uuid() {
+            return Err(Refusal::NotThisNodesLayer {
+                layer_id: layer_id(new.id),
+            });
+        }
+        Ok(())
     }
 
     fn add_layer(&mut self, volume_id: VolumeId, parent_id: Option<Uuid>, new: &NewLayer) {
@@ -546,7 +586,9 @@ impl State {
                 });
                 if other {
                     Some(KeptWhy::OtherNode)
-                } else if self.worked_under(id) {
+                } else if self.worked_under(id)
+                    || (row.access == Access::Write && self.outcome_unknown.contains(&id))
+                {
                     Some(KeptWhy::EverMounted)
                 } else {
                     live.then_some(KeptWhy::StillMounted)
@@ -1236,6 +1278,16 @@ impl State {
         if vm_run_id.is_empty() {
             return Err(Refusal::EmptyVmRunId);
         }
+        // A mount of the start that the report leaves out, for any attachment
+        // of `of_vm`. One still being added to the running VM is none.
+        let of_start = |mount: &MountRow| mount.mounted || !self.added_running.contains(&mount.id);
+        if results.is_empty()
+            && self
+                .live_mounts(sandbox_id)
+                .any(|mount| of_start(mount) && !self.confirmed_running.contains(&mount.id))
+        {
+            return Err(Refusal::BadMountList);
+        }
         let mut rows = Vec::new();
         let mut reported = BTreeSet::new();
         for result in results {
@@ -1311,31 +1363,33 @@ impl State {
                     .get(row.0)
                     .is_some_and(|mount| !used.contains(&mount.volume_id))
         };
-        if rows.iter().all(told) && (!failed || !rows.iter().any(ends)) && !superseded {
+        let of_vm = self.open_of_vm(sandbox_id, vm_run_id);
+        // With `repeat`, a mount added and confirmed since the start is not
+        // missed.
+        let left_out = |repeat: bool| {
+            self.live_mounts(sandbox_id).any(|mount| {
+                !reported.contains(&mount.id)
+                    && of_start(mount)
+                    && !(repeat && self.confirmed_running.contains(&mount.id))
+                    && of_vm.iter().any(|&id| {
+                        self.attachment(id)
+                            .is_some_and(|row| row.volume_id == mount.volume_id)
+                    })
+            })
+        };
+        if rows.iter().all(told)
+            && (!failed || !rows.iter().any(ends))
+            && !superseded
+            && !left_out(true)
+        {
             return Ok(MountAnswer::AlreadyDone);
         }
-        if self
-            .run_node(sandbox_id)
-            .is_some_and(|node| node != node_id)
-        {
-            return Err(Refusal::NotOnSandboxNode {
-                sandbox_id,
-                node_id,
-            });
-        }
+        self.placed_on(sandbox_id, node_id)?;
         if !rows.iter().all(open) {
             return Ok(MountAnswer::AttachmentEnded);
         }
-        let of_vm = self.open_of_vm(sandbox_id, vm_run_id);
-        // Every mount of the start: not one still being added to the running VM.
-        if self.live_mounts(sandbox_id).any(|mount| {
-            !reported.contains(&mount.id)
-                && (mount.mounted || !self.added_running.contains(&mount.id))
-                && of_vm.iter().any(|&id| {
-                    self.attachment(id)
-                        .is_some_and(|row| row.volume_id == mount.volume_id)
-                })
-        }) {
+        // Every mount of the start.
+        if left_out(false) {
             return Err(Refusal::BadMountList);
         }
         if failed
@@ -1360,11 +1414,16 @@ impl State {
             }
             return Ok(MountAnswer::Done);
         }
+        for (_, result) in &rows {
+            if result.failure == Some(MountFailure::AttachOutcomeUnknown) {
+                self.outcome_unknown.insert(result.attachment_id);
+            }
+        }
         // A used volume may hold writes made before this report.
         for id in of_vm {
             if self
                 .attachment(id)
-                .is_some_and(|row| !used.contains(&row.volume_id))
+                .is_some_and(|row| !used.contains(&row.volume_id) && !self.may_hold_unknown(row))
             {
                 self.end(id);
             }
@@ -1775,9 +1834,9 @@ impl State {
         if vm_run_id.is_empty() {
             return Err(Refusal::EmptyVmRunId);
         }
-        sized(new)?;
+        well_formed(new)?;
         if let Some(merged) = merged {
-            sized(&merged.layer)?;
+            well_formed(&merged.layer)?;
         }
         let volume_id = claim.volume_id;
         let built_on_id = built_on.map(LayerId::as_uuid);
@@ -1820,7 +1879,8 @@ impl State {
                     layer_id: layer_id(new.id),
                 });
             }
-            if row.was_current {
+            // A marked layer never becomes current: the sweep may take it.
+            if row.was_current || row.layer.delete_requested_at.is_some() {
                 return Ok(SaveLayer::AlreadyDone);
             }
         }
@@ -1868,6 +1928,7 @@ impl State {
             }
         }
         if self.row(new.id).is_none() {
+            Self::made_by(node_id, new)?;
             let new = &self.placed_in(bucket, volume_id, new)?;
             if let Some(refusal) = self.parent_refusal(volume_id, parent) {
                 return Err(refusal);
@@ -2034,7 +2095,7 @@ impl State {
         bucket: Option<&LayerBucket>,
     ) -> Result<SaveOutcome, Refusal> {
         for new in volumes.iter().filter_map(|saved| saved.new_layer.as_ref()) {
-            sized(new)?;
+            well_formed(new)?;
         }
         let mut new_ids = BTreeSet::new();
         for new in volumes.iter().filter_map(|saved| saved.new_layer.as_ref()) {
@@ -2096,6 +2157,17 @@ impl State {
                 .as_ref()
                 .is_some_and(|new| state.row(new.id).is_some())
         };
+        // Before any answer that says a layer is in: one that was given up,
+        // with no stored file, is not.
+        for new in volumes.iter().filter_map(|saved| saved.new_layer.as_ref()) {
+            if self.row(new.id).is_some_and(|row| {
+                row.layer.delete_requested_at.is_some() && row.layer.backup_completed_at.is_none()
+            }) {
+                return Err(Refusal::LayerBeingDeleted {
+                    layer_id: layer_id(new.id),
+                });
+            }
+        }
         let mut slots = Vec::new();
         for saved in volumes {
             let volume_id = saved.volume_id;
@@ -2163,6 +2235,9 @@ impl State {
             if let Some(new) = &saved.new_layer
                 && !self.recorded_current(volume_id, new)
             {
+                if !has_row(self, saved) {
+                    Self::made_by(node_id, new)?;
+                }
                 let new = self.placed_in(bucket, volume_id, new)?;
                 self.add_layer(volume_id, saved.built_on.map(LayerId::as_uuid), &new);
                 self.make_current(volume_id, new.id);
@@ -2399,6 +2474,7 @@ impl VolumeSteps for MemTx {
                 } else {
                     mount.mounted = true;
                     mount.mounted_by = Some(attachment_id);
+                    state.confirmed_running.insert(mount_id);
                     Ok(MountAnswer::Done)
                 }
             },
@@ -2413,7 +2489,12 @@ impl VolumeSteps for MemTx {
     ) -> Result<MountAnswer, StepError> {
         self.step(
             "fail_mount",
-            |out| *out == MountAnswer::Done,
+            // A repeat of an unknown outcome still writes it down.
+            |out| {
+                *out == MountAnswer::Done
+                    || (reason == MountFailure::AttachOutcomeUnknown
+                        && *out == MountAnswer::AlreadyDone)
+            },
             |state| {
                 let Some(index) = state.answered(mount_id, attachment_id)? else {
                     return Ok(MountAnswer::AttachmentEnded);
@@ -2424,14 +2505,19 @@ impl VolumeSteps for MemTx {
                     .get_mut(index)
                     .ok_or(Refusal::NoSuchMount)?;
                 if mount.mounted {
-                    Err(Refusal::MountAlreadyWorked)
-                } else if mount.unmounted {
-                    Ok(MountAnswer::AlreadyDone)
+                    return Err(Refusal::MountAlreadyWorked);
+                }
+                let answer = if mount.unmounted {
+                    MountAnswer::AlreadyDone
                 } else {
                     mount.failure = Some(reason);
                     mount.unmounted = true;
-                    Ok(MountAnswer::Done)
+                    MountAnswer::Done
+                };
+                if reason == MountFailure::AttachOutcomeUnknown {
+                    state.outcome_unknown.insert(attachment_id);
                 }
+                Ok(answer)
             },
         )
     }
@@ -2813,12 +2899,14 @@ impl VolumeSteps for MemTx {
         volume_id: Uuid,
         parent_id: Option<Uuid>,
         new: &NewLayer,
+        bucket: &LayerBucket,
     ) -> Result<InsertLayer, StepError> {
         self.step(
             "insert_layer",
             |out| *out == InsertLayer::Inserted,
             |state| {
-                sized(new)?;
+                well_formed(new)?;
+                let new = &state.registered(bucket, VolumeId::from_uuid(volume_id), new)?;
                 if let Some(row) = state.row(new.id) {
                     let same = same_file(&row.layer, new)
                         && row.layer.storage == new.storage
@@ -2889,12 +2977,14 @@ impl VolumeSteps for MemTx {
         claim: &WriteClaim,
         parent_id: Option<Uuid>,
         merged: &NewLayer,
+        bucket: &LayerBucket,
     ) -> Result<InsertMerged, StepError> {
         self.step(
             "insert_merged_layer",
             |out| *out == InsertMerged::Inserted,
             |state| {
-                sized(merged)?;
+                well_formed(merged)?;
+                let merged = &state.registered(bucket, claim.volume_id, merged)?;
                 if let Some(row) = state.row(merged.id) {
                     let same = same_file(&row.layer, merged)
                         && row.layer.storage == merged.storage
@@ -2906,14 +2996,18 @@ impl VolumeSteps for MemTx {
                         InsertMerged::OtherLayer
                     });
                 }
-                let open = state
+                let Some(access) = state
                     .attachment(claim.attachment_id)
-                    .is_some_and(|row| !row.ended && row.volume_id == claim.volume_id);
-                if !open {
+                    .filter(|row| !row.ended && row.volume_id == claim.volume_id)
+                    .map(|row| row.access)
+                else {
                     return Ok(InsertMerged::AttachmentEnded);
-                }
+                };
                 if state.volume(claim.volume_id)?.fencing_token != claim.fencing_token {
                     return Ok(InsertMerged::StaleToken);
+                }
+                if access != Access::Write {
+                    return Ok(InsertMerged::ReadOnly);
                 }
                 if let Some(parent) = parent_id {
                     if state.row(parent).is_none() {
@@ -2956,10 +3050,29 @@ impl VolumeSteps for MemTx {
         limit: u32,
     ) -> Result<BackupPage, StepError> {
         let state = &self.work;
+        // Only what a volume's list holds: not a layer that is only registered.
+        let listed: BTreeSet<Uuid> = state
+            .rows
+            .volumes
+            .values()
+            .filter(|volume| !volume.delete_requested)
+            .filter_map(|volume| volume.current_layer)
+            .chain(
+                state
+                    .rows
+                    .saved_states
+                    .iter()
+                    .filter(|row| !row.deleted)
+                    .map(|row| row.layer_id),
+            )
+            .flat_map(|top| state.stack(top.as_uuid()))
+            .map(|layer| layer.id)
+            .collect();
         let mut layers: Vec<_> = state
             .unstored()
             .filter(|row| {
-                row.layer.source_node_id == source_node_id
+                listed.contains(&row.layer.id)
+                    && row.layer.source_node_id == source_node_id
                     && !state.deleting(row.layer.id)
                     && after_layer_id.is_none_or(|after| row.layer.id > after)
             })
@@ -3129,10 +3242,11 @@ impl VolumeSteps for MemTx {
     }
 
     async fn node_volume_holds(&mut self, node_id: NodeId) -> Result<NodeVolumeHolds, StepError> {
-        let attachments = self
-            .work
-            .open()
-            .filter(|row| self.work.open_run_on(row.sandbox_id, node_id).is_ok());
+        // A removed sandbox whose run is still active counts.
+        let attachments = self.work.open().filter(|row| {
+            !self.work.idle_sandboxes.contains(&row.sandbox_id)
+                && self.work.run_node(row.sandbox_id) == Some(node_id)
+        });
         let layers = self
             .work
             .unstored()

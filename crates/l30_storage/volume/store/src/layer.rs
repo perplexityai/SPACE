@@ -12,7 +12,9 @@
 
 use std::sync::LazyLock;
 
-use crate::contract::BackupPage;
+use crate::contract::{BackupPage, LayerBucket};
+use pplx_space_accounts::OrgId;
+use pplx_space_artifact_model::VolumeId;
 use pplx_space_postgres_pool::{DbError, Executor, Tx};
 use pplx_space_sql_locator::sql;
 use sqlx::Row;
@@ -107,6 +109,8 @@ pub enum InsertMerged {
     NoSuchParent,
     /// `parent_id` is not a layer of the volume's current stack.
     ParentNotInVolume,
+    /// The claimed attachment only reads.
+    ReadOnly,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -298,7 +302,17 @@ pub async fn insert_layer(
     volume_id: Uuid,
     parent_id: Option<Uuid>,
     new: &NewLayer,
+    bucket: &LayerBucket,
 ) -> Result<InsertLayer, DbError> {
+    let org_id: Uuid = sqlx::query_scalar(sql!("SELECT org_id FROM volumes WHERE id = $1"))
+        .bind(volume_id)
+        .fetch_one(tx.into_sqlx())
+        .await?;
+    let new = &bucket.place(
+        OrgId::from_uuid(org_id),
+        VolumeId::from_uuid(volume_id),
+        new,
+    );
     let judge = |found: &Layer| {
         if same(found, volume_id, parent_id, new) {
             InsertLayer::AlreadyDone
@@ -375,15 +389,20 @@ pub async fn insert_merged_layer(
     claim: &WriteClaim,
     parent_id: Option<Uuid>,
     merged: &NewLayer,
+    bucket: &LayerBucket,
 ) -> Result<InsertMerged, DbError> {
     let volume_id = claim.volume_id.as_uuid();
     // The volume first: the token cannot move until this transaction ends.
-    let token: Option<i64> = sqlx::query_scalar(sql!(
-        "SELECT fencing_token FROM volumes WHERE id = $1 FOR NO KEY UPDATE"
+    let volume: Option<(i64, Uuid)> = sqlx::query_as(sql!(
+        "SELECT fencing_token, org_id FROM volumes WHERE id = $1 FOR NO KEY UPDATE"
     ))
     .bind(volume_id)
     .fetch_optional(tx.into_sqlx())
     .await?;
+    let Some((token, org_id)) = volume else {
+        return Ok(InsertMerged::AttachmentEnded);
+    };
+    let merged = &bucket.place(OrgId::from_uuid(org_id), claim.volume_id, merged);
     let judge = |found: &Layer| {
         if same(found, volume_id, parent_id, merged) {
             InsertMerged::AlreadyDone
@@ -394,20 +413,22 @@ pub async fn insert_merged_layer(
     if let Some(found) = find(tx, merged.id).await? {
         return Ok(judge(&found));
     }
-    let open: bool = sqlx::query_scalar(sql!(
-        "SELECT EXISTS (
-             SELECT 1 FROM volume_attachments
-              WHERE id = $1 AND volume_id = $2 AND detached_at IS NULL)"
+    let writable: Option<bool> = sqlx::query_scalar(sql!(
+        "SELECT access = 'write' FROM volume_attachments
+          WHERE id = $1 AND volume_id = $2 AND detached_at IS NULL"
     ))
     .bind(claim.attachment_id.as_uuid())
     .bind(volume_id)
-    .fetch_one(tx.into_sqlx())
+    .fetch_optional(tx.into_sqlx())
     .await?;
-    if !open {
+    let Some(writable) = writable else {
         return Ok(InsertMerged::AttachmentEnded);
-    }
-    if token != Some(claim.fencing_token) {
+    };
+    if token != claim.fencing_token {
         return Ok(InsertMerged::StaleToken);
+    }
+    if !writable {
+        return Ok(InsertMerged::ReadOnly);
     }
     if let Some(parent) = parent_id {
         if find(tx, parent).await?.is_none() {

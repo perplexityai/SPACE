@@ -5,8 +5,8 @@
 //! back with whatever else the caller writes. Each step does everything or
 //! nothing, and is safe to repeat.
 //!
-//! Lock order, for every implementation: the node (attach only, `FOR KEY
-//! SHARE`), sandboxes in id order, the run, volumes in id order, saved states,
+//! Lock order, for every implementation: the node (attach only, `FOR SHARE`,
+//! because a drain's `FOR NO KEY UPDATE` does not wait for `FOR KEY SHARE`), sandboxes in id order, the run, volumes in id order, saved states,
 //! then layers, deepest first: within one volume by the parent chain, even
 //! where `created_at` says otherwise, and across the branches of forks by
 //! `created_at` and then id. Row locks are `FOR NO KEY UPDATE`.
@@ -191,6 +191,8 @@ pub enum Refusal {
     },
     #[error("layer {layer_id} has no size")]
     BadLayerSize { layer_id: LayerId },
+    #[error("layer {layer_id} has a digest that is not 64 lower-case hex characters")]
+    BadLayerDigest { layer_id: LayerId },
     #[error("volume {volume_id} is asked for read-only paths only")]
     OnlyReadOnlyPaths { volume_id: VolumeId },
     #[error("the VM run id is empty")]
@@ -351,9 +353,11 @@ pub struct LayerBucket {
 }
 
 impl LayerBucket {
-    /// `new`, at the place this bucket gives the layer.
-    #[cfg_attr(not(any(test, feature = "test-support")), allow(dead_code))]
-    pub(crate) fn place(&self, org_id: OrgId, volume_id: VolumeId, new: &NewLayer) -> NewLayer {
+    /// `new`, at the place this bucket gives the layer: a key made of the
+    /// organization, the volume and the layer. Whoever uploads a file uses
+    /// this place.
+    #[must_use]
+    pub fn place(&self, org_id: OrgId, volume_id: VolumeId, new: &NewLayer) -> NewLayer {
         let id = LayerId::from_uuid(new.id);
         let object_key = volume_layer_object_key(&self.key_prefix, org_id, volume_id, id);
         NewLayer {
@@ -784,7 +788,8 @@ pub enum KeptWhy {
     /// [`EndProof::MachineLost`] on a writable volume: what was written since
     /// its last save, or all of it, is on the lost machine.
     NeverSaved,
-    /// A mount worked under it, so only a proof about the whole VM ends it.
+    /// A mount worked under it, or may have, so only a proof about the whole
+    /// VM ends it.
     EverMounted,
     /// A mount of the volume in the sandbox is still live: fail it first, in
     /// the same transaction.
@@ -1257,6 +1262,10 @@ pub trait VolumeSteps: Send {
     /// a running sandbox is answered with [`Self::fail_mount`], which ends no
     /// attachment.
     ///
+    /// [`MountFailure::AttachOutcomeUnknown`] also keeps a writable
+    /// attachment of a volume that was never in use: the guest may have
+    /// written, and only [`EndProof::NodeHoldsNothing`] ends it.
+    ///
     /// A failure never ends the attachment of a volume that was ever in use:
     /// one with a layer, or with a mount that was ever confirmed, in any
     /// sandbox. Code that runs before this report may have written to it.
@@ -1325,7 +1334,9 @@ pub trait VolumeSteps: Send {
     /// ([`KeptAttachment`]). Where a mount into a running
     /// sandbox failed with an unknown outcome, or after the disk was in, the
     /// guest may have written: only the node's word that it holds nothing
-    /// unsaved ([`EndProof::NodeHoldsNothing`]) ends it.
+    /// unsaved ([`EndProof::NodeHoldsNothing`]) ends it. A writable
+    /// attachment under which a mount had an unknown outcome is kept by every
+    /// other proof too.
     ///
     /// The store does not check that a save happened and cannot prove that the
     /// VM did not run after one. The caller ends an attachment only after its
@@ -1596,11 +1607,14 @@ pub trait VolumeSteps: Send {
 
     fn layer_stack<'a>(&'a mut self, top: Uuid) -> step!('a, Vec<Layer>);
 
+    /// The layer is recorded at [`LayerBucket::place`] of `bucket`, whatever
+    /// place `new` names.
     fn insert_layer<'a>(
         &'a mut self,
         volume_id: Uuid,
         parent_id: Option<Uuid>,
         new: &'a NewLayer,
+        bucket: &'a LayerBucket,
     ) -> step!('a, InsertLayer);
 
     /// Sets `backup_completed_at`, only when every layer below has it.
@@ -1612,12 +1626,18 @@ pub trait VolumeSteps: Send {
     ) -> step!('a, MarkBackedUp);
 
     /// Registers a merged layer: its row, with where the object will be and no
-    /// stored date, written before the upload starts.
+    /// stored date, written before the upload starts. The claimed attachment
+    /// has to be writable.
+    ///
+    /// The place is [`LayerBucket::place`] of `bucket`, whatever `merged`
+    /// names, so no layer is recorded at another one's object. Upload there,
+    /// and pass the placed layer to [`Self::check_before_seal`].
     fn insert_merged_layer<'a>(
         &'a mut self,
         claim: &'a WriteClaim,
         parent_id: Option<Uuid>,
         merged: &'a NewLayer,
+        bucket: &'a LayerBucket,
     ) -> step!('a, InsertMerged);
 
     /// Layers of the node that still need an upload, in the order of their
@@ -2115,8 +2135,9 @@ impl VolumeSteps for Tx<'static> {
         volume_id: Uuid,
         parent_id: Option<Uuid>,
         new: &NewLayer,
+        bucket: &LayerBucket,
     ) -> Result<InsertLayer, StepError> {
-        Ok(layer::insert_layer(self, volume_id, parent_id, new).await?)
+        Ok(layer::insert_layer(self, volume_id, parent_id, new, bucket).await?)
     }
 
     async fn mark_layer_backed_up(
@@ -2133,8 +2154,9 @@ impl VolumeSteps for Tx<'static> {
         claim: &WriteClaim,
         parent_id: Option<Uuid>,
         merged: &NewLayer,
+        bucket: &LayerBucket,
     ) -> Result<InsertMerged, StepError> {
-        Ok(layer::insert_merged_layer(self, claim, parent_id, merged).await?)
+        Ok(layer::insert_merged_layer(self, claim, parent_id, merged, bucket).await?)
     }
 
     async fn layers_to_back_up(

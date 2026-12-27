@@ -669,6 +669,8 @@ mod owner_schema_tests;
 #[cfg(test)]
 mod read_rules_tests;
 #[cfg(test)]
+mod review_tests;
+#[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod volume_tables_schema_tests;

@@ -62,6 +62,7 @@ space_rust_test(
         "src/mount_facts_schema_tests.rs",
         "src/owner_schema_tests.rs",
         "src/read_rules_tests.rs",
+        "src/review_tests.rs",
         "src/tests.rs",
         "src/volume_tables_schema_tests.rs",
     ],
