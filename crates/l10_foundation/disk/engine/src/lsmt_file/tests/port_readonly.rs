@@ -176,7 +176,7 @@ pub(super) async fn create_sealed_layer(
 
 /// A layer of `blocks` blocks that are each their own read: the data stands in the file in
 /// the reverse of the order of the image. Block `n` holds the byte `n + 1`.
-fn fragmented(dir: &TempDir, blocks: usize) -> Arc<LocalFile> {
+pub(super) fn fragmented(dir: &TempDir, blocks: usize) -> Arc<LocalFile> {
     let mut data = Vec::new();
     let mut records = Vec::new();
     for n in (0..blocks).rev() {
@@ -198,23 +198,23 @@ fn fragmented(dir: &TempDir, blocks: usize) -> Arc<LocalFile> {
     )
 }
 
-fn fragmented_content(blocks: usize) -> Vec<u8> {
+pub(super) fn fragmented_content(blocks: usize) -> Vec<u8> {
     (0..blocks)
         .flat_map(|n| vec![u8::try_from(n + 1).unwrap(); BLOCK])
         .collect()
 }
 
 /// Counts the reads that are in flight at one time, and can fail one of them.
-struct TrackingFile {
+pub(super) struct TrackingFile {
     inner: Arc<dyn VirtualFile>,
     now: AtomicUsize,
-    peak: AtomicUsize,
-    done: AtomicUsize,
-    fail_at: AtomicUsize,
+    pub(super) peak: AtomicUsize,
+    pub(super) done: AtomicUsize,
+    pub(super) fail_at: AtomicUsize,
 }
 
 impl TrackingFile {
-    fn new(inner: Arc<dyn VirtualFile>) -> Arc<Self> {
+    pub(super) fn new(inner: Arc<dyn VirtualFile>) -> Arc<Self> {
         Arc::new(Self {
             inner,
             now: AtomicUsize::new(0),
@@ -299,7 +299,7 @@ async fn read_all(file: &dyn VirtualFile) -> Vec<u8> {
     dst
 }
 
-fn pattern(len: usize) -> Vec<u8> {
+pub(super) fn pattern(len: usize) -> Vec<u8> {
     (0..len).map(|n| (n % 251) as u8 + 1).collect()
 }
 

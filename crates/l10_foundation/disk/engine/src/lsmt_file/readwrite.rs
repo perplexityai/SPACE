@@ -14,6 +14,8 @@
 // (https://github.com/kvcache-ai/AgentENV). Copyright (c) 2026 AgentENV. MIT License:
 // see LICENSE-AgentENV.txt in this crate. Modified for SPACE by Perplexity AI.
 use super::helper::*;
+use super::read_plan::read_mappings;
+use super::readonly::read_step;
 use super::types::*;
 use crate::lsmt_file::error::{Context, FileError, Result, SparseMappingError, bail, ensure};
 use async_trait::async_trait;
@@ -28,7 +30,7 @@ use uuid::Uuid;
 use zerocopy::IntoBytes;
 
 use crate::lsmt_file::io::vfile_io::{
-    DirectRead, DirectWrite, FileReader, FileWriter, read_exact, write_exact, write_exact_bytes,
+    DirectRead, DirectWrite, FileReader, FileWriter, write_exact, write_exact_bytes,
 };
 use crate::lsmt_file::io::virtual_file::VirtualFile;
 use crate::lsmt_index::format::{DiskSegmentMapping, HeaderTrailer};
@@ -41,6 +43,10 @@ use crate::lsmt_index::index::{
 /// this is the largest multiple of 4096 that is at most that many sectors.
 const MAX_IO_SIZE_LIMIT: usize =
     Segment::MAX_LENGTH as usize * ALIGNMENT_USIZE / ALIGNMENT_4K * ALIGNMENT_4K;
+
+/// Not in the ported source, which reads one mapping at a time: the most reads of layers
+/// that one step of a read waits for at the same time.
+const MAX_CONCURRENT_STEP_READS: usize = 8;
 
 // The size that `open` and `create` start with is inside the limit.
 const _: () = assert!(MAX_IO_SIZE <= MAX_IO_SIZE_LIMIT);
@@ -1610,11 +1616,11 @@ impl LSMTFile {
         let max_io_size = self.max_io_size.load(Ordering::Acquire);
 
         while remaining > 0 {
-            let step = min(remaining, max_io_size);
+            let (step, sectors) = read_step(remaining, max_io_size);
 
             let begin_blk = curr_offset / ALIGNMENT;
-            let count_blk = (step as u64).div_ceil(ALIGNMENT);
-            let query = Segment::new(begin_blk, count_blk as u32);
+            let count_blk = u64::from(sectors);
+            let query = Segment::new(begin_blk, sectors);
 
             let mut mappings: Vec<SegmentMapping> = Vec::new();
             if matches!(
@@ -1645,8 +1651,15 @@ impl LSMTFile {
                 let window = buf
                     .get_mut(buf_pos..buf_pos + step)
                     .context("read step is past the buffer")?;
-                self.read_mappings_into_generic(reader, mappings, begin_blk, count_blk, window)
-                    .await?;
+                read_mappings(
+                    reader,
+                    &self.layers,
+                    mappings,
+                    begin_blk,
+                    MAX_CONCURRENT_STEP_READS,
+                    window,
+                )
+                .await?;
             } else {
                 {
                     let idx = self.index.read().await;
@@ -1655,8 +1668,15 @@ impl LSMTFile {
                 let window = buf
                     .get_mut(buf_pos..buf_pos + step)
                     .context("read step is past the buffer")?;
-                self.read_mappings_into_generic(reader, mappings, begin_blk, count_blk, window)
-                    .await?;
+                read_mappings(
+                    reader,
+                    &self.layers,
+                    mappings,
+                    begin_blk,
+                    MAX_CONCURRENT_STEP_READS,
+                    window,
+                )
+                .await?;
             }
 
             remaining -= step;
@@ -1665,84 +1685,6 @@ impl LSMTFile {
         }
 
         Ok(read_len)
-    }
-
-    async fn read_mappings_into_generic<R: FileReader>(
-        &self,
-        reader: &R,
-        mappings: Vec<SegmentMapping>,
-        begin_blk: u64,
-        count_blk: u64,
-        buf: &mut [u8],
-    ) -> Result<()> {
-        // Not in the ported source, which takes the whole buffer with the position and
-        // the length of this step: here `buf` is the part of this step.
-        let step = buf.len();
-        let buf_pos = 0;
-        let mut current_blk = begin_blk;
-        let end_blk = begin_blk + count_blk;
-
-        for m in mappings {
-            if m.offset() > current_blk {
-                let hole_blks = m.offset() - current_blk;
-                let hole_bytes = (hole_blks * ALIGNMENT) as usize;
-                let local_buf_pos = buf_pos + ((current_blk - begin_blk) * ALIGNMENT) as usize;
-
-                let fill_len = min(hole_bytes, step.saturating_sub(local_buf_pos - buf_pos));
-                if fill_len > 0 {
-                    buf.get_mut(local_buf_pos..local_buf_pos + fill_len)
-                        .context("read range is past the buffer")?
-                        .fill(0);
-                }
-                current_blk = m.offset();
-            }
-
-            if current_blk >= end_blk {
-                break;
-            }
-
-            let local_buf_pos = buf_pos + ((current_blk - begin_blk) * ALIGNMENT) as usize;
-            if local_buf_pos - buf_pos >= step {
-                break;
-            }
-
-            let chunk_bytes = (m.length() as u64 * ALIGNMENT) as usize;
-            let actual_read_len = min(chunk_bytes, step - (local_buf_pos - buf_pos));
-
-            if m.zeroed {
-                buf.get_mut(local_buf_pos..local_buf_pos + actual_read_len)
-                    .context("read range is past the buffer")?
-                    .fill(0);
-            } else {
-                let phys_offset = m.moffset * ALIGNMENT;
-                let layer_idx = m.tag as usize;
-
-                if let Some(layer) = self.layers.get(layer_idx) {
-                    read_exact(
-                        reader,
-                        layer.as_ref(),
-                        phys_offset,
-                        buf.get_mut(local_buf_pos..local_buf_pos + actual_read_len)
-                            .context("read range is past the buffer")?,
-                    )
-                    .await?;
-                } else {
-                    bail!("Invalid layer tag {}", layer_idx);
-                }
-            }
-            current_blk = m.end();
-        }
-
-        if current_blk < end_blk {
-            let local_buf_pos = buf_pos + ((current_blk - begin_blk) * ALIGNMENT) as usize;
-            if local_buf_pos - buf_pos < step {
-                buf.get_mut(local_buf_pos..buf_pos + step)
-                    .context("read range is past the buffer")?
-                    .fill(0);
-            }
-        }
-
-        Ok(())
     }
 
     async fn read_internal_into(&self, offset: u64, dst: &mut [u8]) -> Result<usize> {

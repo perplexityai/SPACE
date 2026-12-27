@@ -6,6 +6,7 @@
 // (https://github.com/kvcache-ai/AgentENV). Copyright (c) 2026 AgentENV. MIT License:
 // see LICENSE-AgentENV.txt in this crate. Modified for SPACE by Perplexity AI.
 use super::helper::*;
+use super::read_plan::read_mappings;
 use super::types::*;
 use crate::lsmt_file::error::{Context, Result, bail, ensure};
 use async_trait::async_trait;
@@ -15,7 +16,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use uuid::Uuid;
 
-use crate::lsmt_file::io::vfile_io::{DirectRead, FileReader, read_exact};
+use crate::lsmt_file::io::vfile_io::{DirectRead, FileReader};
 use crate::lsmt_file::io::virtual_file::VirtualFile;
 use crate::lsmt_index::index::{LogIndex, ReadOnlyIndex, Segment, SegmentMapping};
 
@@ -215,13 +216,6 @@ impl LSMTReadOnlyFile {
         let max_io_size = self.max_io_size.load(Ordering::Acquire);
         let max_reads = self.max_concurrent_segment_reads.load(Ordering::Acquire);
 
-        struct ReadOp {
-            layer_idx: usize,
-            phys_offset: u64,
-            buf_offset: usize,
-            len: usize,
-        }
-
         while remaining > 0 {
             let (step, sectors) = read_step(remaining, max_io_size);
             let step_buf = buf
@@ -229,130 +223,18 @@ impl LSMTReadOnlyFile {
                 .context("read step is past the buffer")?;
 
             let begin_blk = curr_offset / ALIGNMENT;
-            let count_blk = u64::from(sectors);
-            let query_segment = Segment::new(begin_blk, sectors);
-
             let mut mappings: Vec<SegmentMapping> = Vec::new();
-            self.index.lookup(query_segment, &mut mappings);
-
-            let mut current_blk = begin_blk;
-            let end_blk = begin_blk + count_blk;
-            let mut ops: Vec<ReadOp> = Vec::new();
-
-            for m in mappings {
-                if m.offset() > current_blk {
-                    let hole_blks = m.offset() - current_blk;
-                    let hole_bytes = (hole_blks * ALIGNMENT) as usize;
-
-                    let local_rel = ((current_blk - begin_blk) * ALIGNMENT) as usize;
-                    let fill_len = min(hole_bytes, step.saturating_sub(local_rel));
-                    if fill_len > 0 {
-                        step_buf
-                            .get_mut(local_rel..local_rel + fill_len)
-                            .context("read range is past the buffer")?
-                            .fill(0);
-                    }
-                    current_blk = m.offset();
-                }
-
-                if current_blk >= end_blk {
-                    break;
-                }
-
-                let local_rel = ((current_blk - begin_blk) * ALIGNMENT) as usize;
-                if local_rel >= step {
-                    break;
-                }
-
-                let chunk_bytes = (m.length() as u64 * ALIGNMENT) as usize;
-                let actual_copy_len = min(chunk_bytes, step - local_rel);
-
-                if m.zeroed {
-                    step_buf
-                        .get_mut(local_rel..local_rel + actual_copy_len)
-                        .context("read range is past the buffer")?
-                        .fill(0);
-                } else {
-                    let phys_offset = m.moffset * ALIGNMENT;
-                    let layer_idx = m.tag as usize;
-                    if layer_idx >= self.layers.len() {
-                        bail!("Layer index {} out of range", layer_idx);
-                    }
-                    if let Some(prev) = ops.last_mut()
-                        && prev.layer_idx == layer_idx
-                        && prev.buf_offset + prev.len == local_rel
-                        && prev.phys_offset.checked_add(prev.len as u64) == Some(phys_offset)
-                    {
-                        prev.len += actual_copy_len;
-                        current_blk = m.end();
-                        continue;
-                    }
-                    ops.push(ReadOp {
-                        layer_idx,
-                        phys_offset,
-                        buf_offset: local_rel,
-                        len: actual_copy_len,
-                    });
-                }
-                current_blk = m.end();
-            }
-
-            if current_blk < end_blk {
-                let local_rel = ((current_blk - begin_blk) * ALIGNMENT) as usize;
-                if local_rel < step {
-                    step_buf
-                        .get_mut(local_rel..step)
-                        .context("read range is past the buffer")?
-                        .fill(0);
-                }
-            }
-
-            if let [op] = ops.as_slice() {
-                read_exact(
-                    reader,
-                    self.layer(op.layer_idx)?,
-                    op.phys_offset,
-                    step_buf
-                        .get_mut(op.buf_offset..op.buf_offset + op.len)
-                        .context("read range is past the buffer")?,
-                )
-                .await?;
-            } else if ops.len() >= 2 {
-                let mut cursor = 0usize;
-                let mut rest = step_buf;
-                // Bound concurrent in-flight reads per step so heavily fragmented
-                // requests cannot exhaust the fd or memory budget.
-                for chunk in ops.chunks(max_reads) {
-                    if let [op] = chunk {
-                        let (_, after_gap) = rest.split_at_mut(op.buf_offset - cursor);
-                        let (target, tail) = after_gap.split_at_mut(op.len);
-                        cursor = op.buf_offset + op.len;
-                        rest = tail;
-                        read_exact(reader, self.layer(op.layer_idx)?, op.phys_offset, target)
-                            .await?;
-                        continue;
-                    }
-                    let mut futs = Vec::with_capacity(chunk.len());
-                    for op in chunk {
-                        let (_, after_gap) = rest.split_at_mut(op.buf_offset - cursor);
-                        let (target, tail) = after_gap.split_at_mut(op.len);
-                        cursor = op.buf_offset + op.len;
-                        rest = tail;
-                        futs.push(read_exact(
-                            reader,
-                            self.layer(op.layer_idx)?,
-                            op.phys_offset,
-                            target,
-                        ));
-                    }
-                    // Wait for every in-flight read in this batch before returning an
-                    // error.
-                    let results = futures_util::future::join_all(futs).await;
-                    for result in results {
-                        result?;
-                    }
-                }
-            }
+            self.index
+                .lookup(Segment::new(begin_blk, sectors), &mut mappings);
+            read_mappings(
+                reader,
+                &self.layers,
+                mappings,
+                begin_blk,
+                max_reads,
+                step_buf,
+            )
+            .await?;
 
             remaining -= step;
             curr_offset += step as u64;
@@ -360,14 +242,6 @@ impl LSMTReadOnlyFile {
         }
 
         Ok(read_len)
-    }
-
-    /// Not in the ported source, which indexes `layers`.
-    fn layer(&self, layer_idx: usize) -> Result<&dyn VirtualFile> {
-        self.layers
-            .get(layer_idx)
-            .map(AsRef::as_ref)
-            .with_context(|| format!("Layer index {layer_idx} out of range"))
     }
 
     async fn read_internal_into(&self, offset: u64, dst: &mut [u8]) -> Result<usize> {
