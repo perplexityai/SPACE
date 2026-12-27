@@ -399,8 +399,8 @@ async fn break_01_an_index_count_too_large_for_memory_is_refused_and_takes_no_me
     ];
     for (call, got) in got {
         assert!(
-            got.starts_with("Err: "),
-            "{call} must refuse an index of 2^59 records with an error, and gave: {got}"
+            got.starts_with("Err: ") && got.contains("index size overflow: sealed layer index"),
+            "{call} must refuse an index of 2^59 records for its count, and gave: {got}"
         );
     }
     assert!(
@@ -430,10 +430,14 @@ async fn break_22_an_index_in_the_header_block_or_in_the_trailer_block_is_refuse
 
     let trailer_at = good.len() - BLOCK;
     let cases = [
-        ("in_the_header_block", 0),
-        ("in_the_trailer_block", trailer_at as u64),
+        ("in_the_header_block", 0, "inside the header block"),
+        (
+            "in_the_trailer_block",
+            trailer_at as u64,
+            "past the start of the trailer block",
+        ),
     ];
-    for (name, index_offset) in cases {
+    for (name, index_offset, why) in cases {
         let mut bytes = good.clone();
         let field = trailer_at + INDEX_OFFSET_AT;
         bytes[field..field + 8].copy_from_slice(&index_offset.to_le_bytes());
@@ -450,8 +454,8 @@ async fn break_22_an_index_in_the_header_block_or_in_the_trailer_block_is_refuse
         ];
         for (call, got) in got {
             assert!(
-                got.starts_with("Err: "),
-                "{call} must refuse an index {name} with an error, and gave: {got}"
+                got.starts_with("Err: ") && got.contains(why),
+                "{call} must refuse an index {name} for its place, and gave: {got}"
             );
         }
     }
