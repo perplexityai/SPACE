@@ -20,7 +20,7 @@ use axum::{
     },
     response::IntoResponse,
 };
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{SinkExt, Stream, StreamExt};
 use pplx_space_accounts::OrgId;
 use pplx_space_guest_config::{PrivilegeElevation, SshAccess};
 use pplx_space_postgres_pool::Db;
@@ -287,7 +287,7 @@ const SSH_RELAY_MAX_MESSAGE_BYTES: usize = 64 * 1024;
 async fn bridge_ssh_websocket(
     socket: WebSocket,
     to_worker_tx: tokio::sync::mpsc::Sender<SshRelayChunk>,
-    mut from_worker: tonic::Streaming<SshRelayChunk>,
+    mut from_worker: impl Stream<Item = Result<SshRelayChunk, tonic::Status>> + Unpin,
     org_id: OrgId,
     sandbox_id: SandboxId,
 ) {
@@ -330,10 +330,10 @@ async fn bridge_ssh_websocket(
         ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             let message = tokio::select! {
-                chunk = from_worker.message() => match chunk {
-                    Ok(Some(chunk)) if chunk.data.is_empty() => continue,
-                    Ok(Some(chunk)) => Message::Binary(chunk.data.into()),
-                    Ok(None) | Err(_) => break,
+                chunk = from_worker.next() => match chunk {
+                    Some(Ok(chunk)) if chunk.data.is_empty() => continue,
+                    Some(Ok(chunk)) => Message::Binary(chunk.data.into()),
+                    None | Some(Err(_)) => break,
                 },
                 _ = ping.tick() => Message::Ping(Vec::new().into()),
             };
@@ -343,7 +343,6 @@ async fn bridge_ssh_websocket(
                 break;
             }
         }
-        let _ = tokio::time::timeout(SSH_RELAY_WRITE_TIMEOUT, ws_write.close()).await;
     };
 
     // Run in this task, not in spawned ones: dropping the connection drops
@@ -352,6 +351,18 @@ async fn bridge_ssh_websocket(
         () = ws_to_grpc => {}
         () = grpc_to_ws => {}
     }
+    // The close below waits for the client, which must not hold the worker.
+    drop(to_worker_tx);
+    drop(from_worker);
+
+    // Send our close frame, or the reply to the client's, then read until the
+    // client's side of the handshake ends.
+    let _ = tokio::time::timeout(SSH_RELAY_WRITE_TIMEOUT, async {
+        if ws_write.close().await.is_ok() {
+            while let Some(Ok(_)) = ws_read.next().await {}
+        }
+    })
+    .await;
 
     tracing::info!(
         audit = "ssh",
@@ -422,3 +433,6 @@ async fn ensure_sandbox_owner(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;
