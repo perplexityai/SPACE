@@ -267,8 +267,8 @@ async fn stack_files_refuses_a_write_file_that_failed_a_sync() {
     let layer = write_layer(&dir, "layer", MIB, &[(BLOCK, 1)], Uuid::now_v7(), None);
     let lower = open_file_ro(layer).await.unwrap();
     let upper = Upper::created(RwLayout::LogStructured, MIB).await;
-    // `Held` has no sync of its own, which the trait refuses.
     let data = Held::new(upper.data.clone());
+    data.fail_syncs();
     let file = LSMTFile::open(data, Some(upper.index.clone()), None, vec![])
         .await
         .unwrap();
