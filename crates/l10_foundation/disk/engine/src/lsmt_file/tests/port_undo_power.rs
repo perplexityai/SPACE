@@ -200,8 +200,8 @@ impl VirtualFile for PowerCutFile {
 
     async fn sync(&self) -> Result<()> {
         self.lives()?;
-        let fails = self.syncs.fetch_add(1, Ordering::SeqCst)
-            == self.failing_sync.load(Ordering::SeqCst);
+        let fails =
+            self.syncs.fetch_add(1, Ordering::SeqCst) == self.failing_sync.load(Ordering::SeqCst);
         let keep = if fails {
             *self.kept_by_failure.lock()
         } else {
@@ -484,10 +484,19 @@ async fn a_failed_write_of_the_header_is_undone_in_a_new_process() {
 async fn a_header_is_made_again_only_under_a_trailer_of_this_upper() {
     type Change = fn(&mut HeaderTrailer);
     let changes: [(&str, Option<Change>); 6] = [
-        ("an index before the data", Some(|t| t.index_offset = U64::new(4096))),
-        ("an index past the length", Some(|t| t.index_offset = U64::new(1 << 30))),
+        (
+            "an index before the data",
+            Some(|t| t.index_offset = U64::new(4096)),
+        ),
+        (
+            "an index past the length",
+            Some(|t| t.index_offset = U64::new(1 << 30)),
+        ),
         ("another layout", Some(HeaderTrailer::set_hybrid_rw)),
-        ("another virtual size", Some(|t| t.virtual_size = U64::new(MIB * 2))),
+        (
+            "another virtual size",
+            Some(|t| t.virtual_size = U64::new(MIB * 2)),
+        ),
         ("another uuid", Some(|t| t.uuid[0] ^= 1)),
         ("no trailer", None),
     ];
