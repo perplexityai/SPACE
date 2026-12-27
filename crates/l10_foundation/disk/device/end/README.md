@@ -86,5 +86,8 @@ A server that cannot record its claim file gets `ServerLockError::Record` from `
 
 ## Not done yet
 
-- It has no tests yet. No run on a ublk device has used it.
+- The tests use no ublk device and no root. They cover a few rules: a note with a bad field reads as damaged; a note and its clearing keep the space of both files; a lock file or boot id that does not open is answered by the limit; calls that overrun do not add up past the wait of the caller; the wait for a note to clear ends with the call; the longest limit; and a caller that has the process id of the server. A hung file system is stood in for by a FIFO.
+- No test covers the calls to the driver, the stop and the delete of a device, the rules that keep a second stop back, a real launcher, or a disk that is full or read-only.
+- The read-back of the note after a clear that failed has no limit. A file system that hangs there keeps the answer back.
+- No run on a ublk device has used it.
 - No crate calls this one yet.
