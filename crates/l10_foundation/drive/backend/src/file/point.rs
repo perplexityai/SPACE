@@ -81,7 +81,10 @@
 //! and raises the counter while a put back is pending, and replaces the
 //! file again on a repeat. So the first caller of these calls needs a
 //! gate beside its rule for a rollback: no such build runs on the drives
-//! of a host again, or no put back is pending on them when one does.
+//! of a host again, or, before one does, the caller repeats each recorded
+//! put back that has had no success until it has one. That no pending
+//! mark is there is not enough: the rename takes the mark away before the
+//! sync of the directory has passed.
 //!
 //! The caller's duties:
 //!
@@ -484,7 +487,8 @@ impl FileDrive {
     /// The put back that is pending on the drive, so that a caller that
     /// lost its record can finish it: it calls
     /// [`FileDrive::put_point_back`] with the three. `None` when none is,
-    /// also when the drive has no file.
+    /// also when the drive has no file. `None` does not say that the last
+    /// put back is durable: only a success of that put back says so.
     ///
     /// The mark is read from the drive's file, which whoever can write the
     /// file can set. `lock` is the drive's lock, held by the caller: see
@@ -535,13 +539,20 @@ impl FileDrive {
     }
 
     /// Refuses the pinned file for its pending mark. A file that has lost
-    /// its name keeps the mark of the put back that replaced it.
+    /// its name keeps the mark of the put back that replaced it. A marked
+    /// file must still be the one at the drive's path: the points that say
+    /// whether its mark counts are looked for there.
     pub(super) fn refuse_pending_pin(&self, pin: &Pin) -> Result<(), DriveError> {
-        if matches!(refuse_pending(&pin.file), Err(DriveError::PutBackPending))
-            && pin.file.metadata().map_err(DriveError::Io)?.nlink() == 0
-        {
-            return Err(DriveError::Replaced);
+        match refuse_pending(&pin.file) {
+            Ok(()) => return Ok(()),
+            Err(DriveError::PutBackPending)
+                if pin.file.metadata().map_err(DriveError::Io)?.nlink() == 0 =>
+            {
+                return Err(DriveError::Replaced);
+            }
+            Err(_) => {}
         }
+        self.found_at_path(pin)?;
         self.refuse_pending_file(&pin.file)
     }
 

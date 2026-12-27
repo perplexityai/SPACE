@@ -541,6 +541,20 @@ impl FileDrive {
         }
     }
 
+    /// What is at the drive's path, when it is the pinned file, and
+    /// [`DriveError::Replaced`] when it is another.
+    fn found_at_path(&self, pin: &Pin) -> Result<Metadata, DriveError> {
+        let found = self
+            .open_beneath_root(&self.path)?
+            .metadata()
+            .map_err(DriveError::Io)?;
+        // The pin keeps the file's inode number from being used again.
+        if (found.dev(), found.ino()) != (pin.device, pin.inode) {
+            return Err(DriveError::Replaced);
+        }
+        Ok(found)
+    }
+
     /// The name of the drive's directory in the root.
     fn directory_name(&self) -> Result<&OsStr, DriveError> {
         self.directory.file_name().ok_or(DriveError::Unsafe)
@@ -605,7 +619,10 @@ impl DriveBackend for FileDrive {
     /// pinned the file before the drive was retired gets the same
     /// descriptor here until `release`. `prepare` and `check` tell that
     /// the drive is retired. It does read the pinned file's pending mark,
-    /// and fails as `prepare` does for it.
+    /// and fails as `prepare` does for it. Only for a file that has a mark
+    /// does it look at the drive's path: it fails with
+    /// [`DriveError::Replaced`] when another file is there, and as `check`
+    /// does when the path cannot be opened.
     fn pinned(&self) -> Result<BorrowedFd<'_>, DriveError> {
         let pin = self.pin.as_ref().ok_or(DriveError::NotPrepared)?;
         self.refuse_pending_pin(pin)?;
@@ -622,14 +639,7 @@ impl DriveBackend for FileDrive {
     fn check(&self) -> Result<(), DriveError> {
         let pin = self.pin.as_ref().ok_or(DriveError::NotPrepared)?;
         self.refuse_retired()?;
-        let found = self
-            .open_beneath_root(&self.path)?
-            .metadata()
-            .map_err(DriveError::Io)?;
-        // The pin keeps the file's inode number from being used again.
-        if (found.dev(), found.ino()) != (pin.device, pin.inode) {
-            return Err(DriveError::Replaced);
-        }
+        let found = self.found_at_path(pin)?;
         if found.nlink() > 1 {
             return Err(DriveError::Unsafe);
         }

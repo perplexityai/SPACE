@@ -2040,6 +2040,41 @@ fn a_handle_that_pinned_the_file_before_a_pending_put_back_is_refused() {
     other.check().unwrap();
 }
 
+/// Whether a mark counts is asked of the drive's path, so a marked pin
+/// that is not the file there is refused.
+#[test]
+fn a_marked_pin_is_refused_when_its_directory_was_moved_from_the_path() {
+    let (host, _) = with_point_and_later_bytes();
+    let mut other = host.drive();
+    other.prepare().unwrap();
+    cut_after_the_raise(&host);
+    fs::rename(host.directory(), host.directory().with_extension("aside")).unwrap();
+    fs::create_dir(host.directory()).unwrap();
+    fs::write(host.file(), LATER).unwrap();
+
+    is_replaced(other.pinned().map(|_| ()));
+    is_replaced(other.prepare());
+}
+
+/// The clone that a put back keeps is enough for the pending mark to
+/// count, with no point left.
+#[test]
+fn a_pending_mark_counts_with_the_kept_clone_and_no_point() {
+    let (host, _) = with_point_and_later_bytes();
+    let mut other = host.drive();
+    other.prepare().unwrap();
+    cut_at_the_rename(&host);
+    fs::remove_file(point_file(&host, POINT)).unwrap();
+    assert!(temporary(&host).exists(), "no clone was kept");
+
+    is_pending("pinned", other.pinned().map(|_| ()));
+    is_pending("check", other.check());
+    is_pending("prepare", other.prepare());
+    is_pending("a new handle", host.drive().prepare());
+    is_pending("number", host.drive().check_save_counter(2));
+    is_pending("raise", host.raise());
+}
+
 #[test]
 fn a_file_system_without_attributes_holds_no_mark_and_the_other_calls_run() {
     let (host, _) = with_point_and_later_bytes();
