@@ -406,6 +406,7 @@ async fn a_create_its_node_failed_keeps_its_row_until_the_pod_delete_is_accepted
     };
     use hyper::http::{Method, StatusCode};
     use pplx_space_db_test_fixtures::pg_test_db;
+    use pplx_space_sandbox_store::create::CreateRollbackFence;
     use pplx_space_sandbox_store::k8s_executions::{
         claim::insert_creating_claim, inactive_pod_names,
     };
@@ -443,6 +444,14 @@ async fn a_create_its_node_failed_keeps_its_row_until_the_pod_delete_is_accepted
         (SandboxController::new(kubernetes(substrate)), log)
     };
 
+    let fence = |created_at| CreateRollbackFence {
+        created_at,
+        active_node_id: None,
+        restore_lease_token: None,
+        execution_generation: Some(1),
+        activation_attempt_id: None,
+        only_failed: true,
+    };
     let deletes_pod =
         |r: &KubeRequest| r.method == Method::DELETE && r.path.ends_with("/sbx-given-up");
     let (rejecting, rejected) = controller(StatusCode::INTERNAL_SERVER_ERROR);
@@ -455,7 +464,7 @@ async fn a_create_its_node_failed_keeps_its_row_until_the_pod_delete_is_accepted
     let failed_at = changed_at().await?;
     assert_eq!(
         rejecting
-            .remove_node_failed_create(&dbh, id, created_at)
+            .remove_node_failed_create(&dbh, id, fence(created_at))
             .await,
         Some(false)
     );
@@ -468,7 +477,7 @@ async fn a_create_its_node_failed_keeps_its_row_until_the_pod_delete_is_accepted
     let (accepting, accepted) = controller(StatusCode::OK);
     assert_eq!(
         accepting
-            .remove_node_failed_create(&dbh, id, created_at)
+            .remove_node_failed_create(&dbh, id, fence(created_at))
             .await,
         Some(true)
     );
@@ -493,12 +502,29 @@ async fn a_create_its_node_failed_keeps_its_row_until_the_pod_delete_is_accepted
         .await?;
         assert_eq!(
             untouched
-                .remove_node_failed_create(&dbh, id, created_at)
+                .remove_node_failed_create(&dbh, id, fence(created_at))
                 .await,
             None
         );
         assert_eq!(lifecycle(id).await?.as_deref(), Some(stored));
     }
+    // A successor's execution, though retired, isn't this create's to remove.
+    let (id, created_at) = seed("failed", "sbx-superseded", true).await?;
+    sqlx::query(sql!(
+        "INSERT INTO sandbox_k8s_executions
+                (sandbox_id, generation, pod_name, pod_namespace, state, active, terminated_at)
+         VALUES ($1, 2, 'sbx-successor', 'space', 'replaced', FALSE, clock_timestamp())"
+    ))
+    .bind(id)
+    .execute(pool)
+    .await?;
+    assert_eq!(
+        untouched
+            .remove_node_failed_create(&dbh, id, fence(created_at))
+            .await,
+        None
+    );
+    assert_eq!(lifecycle(id).await?.as_deref(), Some("failed"));
     assert!(requests.lock().unwrap().is_empty());
     Ok(())
 }

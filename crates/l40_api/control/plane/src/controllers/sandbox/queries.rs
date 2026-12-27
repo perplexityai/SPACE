@@ -1151,21 +1151,26 @@ impl SandboxController {
         &self,
         db: &Db,
         sandbox_id: SandboxId,
-        created_at: time::OffsetDateTime,
+        fence: sandbox_store::create::CreateRollbackFence,
     ) -> Option<bool> {
         use crate::controllers::substrate::SubstrateAdapter;
         let fence = sandbox_store::create::CreateRollbackFence {
-            created_at,
-            active_node_id: None,
-            restore_lease_token: None,
-            execution_generation: None,
-            activation_attempt_id: None,
             only_failed: true,
+            ..fence
         };
         let given_up: Result<bool, DbError> = async {
             let row = sandbox_store::get(db, sandbox_id)
                 .await
                 .map_err(sandbox_store_db_error)?;
+            // A later execution, even a retired one, belongs to a successor.
+            if let Some(generation) = fence.execution_generation {
+                let mut tx = db.begin().await?;
+                if sandbox_store::create::has_k8s_execution_after(&mut tx, sandbox_id, generation)
+                    .await?
+                {
+                    return Ok(false);
+                }
+            }
             Ok(row
                 .is_some_and(|row| sandbox_store::create::create_rollback_row_matches(&row, fence))
                 && sandbox_store::k8s_executions::active_execution_status(db, sandbox_id, 0)
@@ -2034,7 +2039,18 @@ impl SandboxController {
                 .await
                     || (restore_operation_id.is_none()
                         && self
-                            .remove_node_failed_create(db, sandbox_uuid, inserted_at)
+                            .remove_node_failed_create(
+                                db,
+                                sandbox_uuid,
+                                sandbox_store::create::CreateRollbackFence {
+                                    created_at: inserted_at,
+                                    active_node_id: None,
+                                    restore_lease_token: None,
+                                    execution_generation: None,
+                                    activation_attempt_id: None,
+                                    only_failed: true,
+                                },
+                            )
                             .await
                             .unwrap_or(false));
                 // With the row gone, this create did NOT leave node work
@@ -2078,7 +2094,7 @@ impl SandboxController {
         let rb_and_release = |f, l| async move {
             if restore_operation_id.is_none()
                 && let Some(removed) = self
-                    .remove_node_failed_create(db, outcome_sandbox_uuid, inserted_at)
+                    .remove_node_failed_create(db, outcome_sandbox_uuid, f)
                     .await
             {
                 if !removed {
@@ -2355,14 +2371,22 @@ impl SandboxController {
             .map_err(|err| internal_error("Sandbox started but DB fetch failed", err))?;
 
         // The node can still give up a create preserved before its guest was
-        // ready. Don't report that one as created.
+        // ready. Report that as a failure, whether or not it can be removed. A
+        // create whose guest was ready may already hold data, so it is left as
+        // it is.
         if restore_operation_id.is_none()
+            && !outcome.command_ready
             && sandbox.lifecycle == pplx_space_sandbox_model::SandboxLifecycle::Failed.as_str()
-            && let Some(removed) = self
-                .remove_node_failed_create(db, outcome_sandbox_uuid, inserted_at)
-                .await
         {
-            let message = "the node gave up starting the sandbox; retry";
+            let removed = self
+                .remove_node_failed_create(
+                    db,
+                    outcome_sandbox_uuid,
+                    mk_rollback_fence(execution_generation, activation_attempt_id, true),
+                )
+                .await
+                .unwrap_or(false);
+            let message = "the sandbox failed before its guest was ready; retry";
             emit_create_sandbox_event(
                 outcome.sandbox_id,
                 SandboxEventType::CreateFailed,
