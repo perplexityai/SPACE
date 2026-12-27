@@ -10,8 +10,7 @@ use crate::lsmt_file::error::{Result, bail};
 use crate::lsmt_file::io::virtual_file::VirtualFile;
 use crate::lsmt_file::read_back::{CHECKED_ON, ListCheck, PIECE_RECORDS, check_sealed_layer};
 use crate::lsmt_file::readwrite::no_refusal;
-use crate::lsmt_file::{
-    LSMTReadOnlyFile, LayerDescriptor, RwLayout, undo_unfinished_seal};
+use crate::lsmt_file::{LSMTReadOnlyFile, LayerDescriptor, RwLayout, undo_unfinished_seal};
 use crate::lsmt_index::format::{DiskSegmentMapping, HeaderTrailer, NO_PHYSICAL_OFFSET};
 use crate::lsmt_index::index::{ReadOnlyIndex, SegmentMapping};
 use async_trait::async_trait;
@@ -541,7 +540,10 @@ async fn the_read_back_refuses_a_bad_last_record_that_is_alone_in_its_piece() {
         assert!(read_back.is_err(), "{name}: the read-back takes the file");
         assert_eq!(
             format!("{:#}", read_back.unwrap_err()),
-            format!("{:#}", refused(LSMTReadOnlyFile::open(layer_of(file).await).await)),
+            format!(
+                "{:#}",
+                refused(LSMTReadOnlyFile::open(layer_of(file).await).await)
+            ),
             "{name}"
         );
     }

@@ -2538,11 +2538,7 @@ impl LSMTFile {
     }
 
     /// The writes of [`Self::close_seal`], which calls it from a task of its own.
-    async fn write_seal(
-        &self,
-        limit: u64,
-        parent: Option<Uuid>,
-    ) -> Result<SealOutcome> {
+    async fn write_seal(&self, limit: u64, parent: Option<Uuid>) -> Result<SealOutcome> {
         // Not in the ported source: a call on the data file whose future was
         // dropped can still run on the pool. A write of this file holds its range
         // until it ends, but a task that was cancelled leaves a call with no range.

@@ -12,7 +12,8 @@ use crate::lsmt_file::io::virtual_file::VirtualFile;
 use crate::lsmt_file::stack::stack_files_from;
 use crate::lsmt_file::{
     LSMTFile, LSMTFileType, LSMTReadOnlyFile, LayerInfo, MAX_STACK_LAYERS, RwLayout,
-    create_file_rw, open_file_rw, stack_files, stack_files_unchecked, undo_unfinished_seal};
+    create_file_rw, open_file_rw, stack_files, stack_files_unchecked, undo_unfinished_seal,
+};
 use crate::lsmt_index::format::HeaderTrailer;
 use crate::lsmt_index::index::ReadOnlyIndex;
 use async_trait::async_trait;
@@ -982,10 +983,13 @@ async fn close_seal_onto_is_refused_for_lower_layers_without_a_merged_index() {
     .await;
 }
 
-/// `count` layers that pass the order check: one file that names itself as its parent.
+/// `count` layers that pass the order check: one file that names itself as its parent, over
+/// an oldest layer of the same uuid that names none.
 async fn many(dir: &TempDir, count: usize) -> LSMTReadOnlyFile {
     let layer = write_layer(dir, "many", MIB, &[], MERGED, Some(MERGED));
-    let layers: Vec<Arc<dyn VirtualFile>> = vec![layer; count];
+    let base = write_layer(dir, "base", MIB, &[], MERGED, None);
+    let mut layers: Vec<Arc<dyn VirtualFile>> = vec![layer; count];
+    layers[0] = base;
     open_files_ro(&layers).await.unwrap()
 }
 
@@ -1116,7 +1120,8 @@ async fn a_failed_close_seal_onto_can_be_undone_and_made_again() {
             .unwrap();
         // Back on the old layers, and then the same seal again.
         let plain = stacked.upper.open(vec![]).await.unwrap();
-        let again = stack_files(plain, &stacked.lower).await.unwrap();
+        // Unchecked: the write file of `Stacked` names no parent.
+        let again = stack_files_unchecked(plain, &stacked.lower).await.unwrap();
         assert!(image(&again).await == before, "{layout:?}");
         let (stack, _) = again.close_seal_onto(&lowers, MERGED).await.unwrap();
         assert!(image(&stack).await == before, "{layout:?}");

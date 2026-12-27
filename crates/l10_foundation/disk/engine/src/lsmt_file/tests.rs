@@ -78,9 +78,9 @@ mod port_seal_onto;
 #[cfg(target_os = "linux")]
 mod port_seal_power;
 #[cfg(target_os = "linux")]
-mod port_seal_stream;
-#[cfg(target_os = "linux")]
 mod port_seal_proof;
+#[cfg(target_os = "linux")]
+mod port_seal_stream;
 #[cfg(target_os = "linux")]
 mod port_sealed_index;
 #[cfg(target_os = "linux")]
