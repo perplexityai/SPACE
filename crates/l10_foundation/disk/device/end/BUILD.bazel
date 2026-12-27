@@ -1,0 +1,35 @@
+load("//bazel:rust.bzl", "space_rust_binary", "space_rust_library")
+
+space_rust_library(
+    name = "lib",
+    srcs = [
+        "src/answer.rs",
+        "src/caller.rs",
+        "src/device.rs",
+        "src/driver.rs",
+        "src/launcher.rs",
+        "src/lib.rs",
+        "src/note.rs",
+        "src/program.rs",
+        "src/request.rs",
+    ],
+    crate_name = "pplx_space_disk_device_end",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/ublk/transport:lib",
+        "@crates//:rustix-1.1.6",
+        "@crates//:tokio-1.53.3",
+    ],
+)
+
+space_rust_binary(
+    name = "ublk-device-end",
+    srcs = ["src/main.rs"],
+    crate_name = "ublk_device_end",
+    crate_root = "src/main.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [":lib"],
+)

@@ -6823,6 +6823,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "pplx-space-disk-device-end"
+version = "0.8.3"
+dependencies = [
+ "pplx-space-ublk-transport",
+ "rustix",
+ "tokio",
+]
+
+[[package]]
 name = "pplx-space-disk-engine"
 version = "0.8.3"
 dependencies = [
