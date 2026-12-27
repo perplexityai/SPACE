@@ -127,10 +127,6 @@ impl State {
                 }))
     }
 
-    fn may_hold_unknown(&self, row: &AttachmentRow) -> bool {
-        row.access == Access::Write && self.outcome_unknown.contains(&row.id)
-    }
-
     fn end(&mut self, id: VolumeAttachmentId) -> Option<EndedAttachment> {
         let row = self
             .rows
@@ -1414,16 +1410,11 @@ impl State {
             }
             return Ok(MountAnswer::Done);
         }
-        for (_, result) in &rows {
-            if result.failure == Some(MountFailure::AttachOutcomeUnknown) {
-                self.outcome_unknown.insert(result.attachment_id);
-            }
-        }
         // A used volume may hold writes made before this report.
         for id in of_vm {
             if self
                 .attachment(id)
-                .is_some_and(|row| !used.contains(&row.volume_id) && !self.may_hold_unknown(row))
+                .is_some_and(|row| !used.contains(&row.volume_id))
             {
                 self.end(id);
             }

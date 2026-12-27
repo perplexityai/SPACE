@@ -30,6 +30,8 @@ use crate::contract::{
 use crate::layer::Layer;
 
 mod steps;
+#[cfg(test)]
+mod tests;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VolumeRow {
@@ -277,6 +279,25 @@ impl MemVolumes {
                 state.unnamed_runs.insert(sandbox_id, seq);
             }
             (None, Some(_)) => {}
+        }
+    }
+
+    /// Makes a layer and the ends of its volume's attachments older, for the
+    /// sweep's grace period, which starts at the later of the two.
+    #[cfg(test)]
+    pub(crate) async fn age_layer(&self, id: Uuid, by: std::time::Duration) {
+        let mut state = self.state.lock().await;
+        let State { rows, ended_at, .. } = &mut *state;
+        let Some(row) = rows.layers.iter_mut().find(|row| row.layer.id == id) else {
+            return;
+        };
+        row.layer.created_at -= by;
+        for attachment in &rows.attachments {
+            if attachment.volume_id.as_uuid() == row.layer.volume_id
+                && let Some(ended) = ended_at.get_mut(&attachment.id)
+            {
+                *ended -= by;
+            }
         }
     }
 

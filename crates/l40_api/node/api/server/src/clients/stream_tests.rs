@@ -30,18 +30,34 @@ async fn volume_calls_answer_unsupported_and_prove_nothing() {
         subpath: None,
         filesystem_uuid: "11111111-2222-4333-8444-555555555555".into(),
     };
-    for request in [Default::default(), named] {
-        let attach = worker.attach_volume(Request::new(request)).await;
-        let attach = attach.unwrap().into_inner();
-        assert_eq!(
-            attach.outcome(),
-            crate::proto::attach_volume_response::Outcome::LiveAttachUnsupported
-        );
-        assert_eq!(attach.cleanup, None);
-        assert_eq!(attach.failure_reason(), None);
-        assert!(!attach.safe_to_reuse());
+    let trailing_slash = crate::proto::AttachVolumeRequest {
+        path: "/data/".into(),
+        ..named.clone()
+    };
+    for malformed in [Default::default(), trailing_slash] {
+        let refused = worker.attach_volume(Request::new(malformed)).await;
+        assert_eq!(refused.unwrap_err().code(), tonic::Code::InvalidArgument);
     }
-    let detach = worker.detach_volume(Request::new(Default::default())).await;
+    let refused = worker.detach_volume(Request::new(Default::default())).await;
+    assert_eq!(refused.unwrap_err().code(), tonic::Code::InvalidArgument);
+
+    let attach = worker.attach_volume(Request::new(named)).await;
+    let attach = attach.unwrap().into_inner();
+    assert_eq!(
+        attach.outcome(),
+        crate::proto::attach_volume_response::Outcome::LiveAttachUnsupported
+    );
+    assert_eq!(attach.cleanup, None);
+    assert_eq!(attach.failure_reason(), None);
+    assert!(!attach.safe_to_reuse());
+    let detach = worker
+        .detach_volume(Request::new(crate::proto::DetachVolumeRequest {
+            operation_id: "op-2".into(),
+            sandbox_id: "sbx-1".into(),
+            volume_id: "00000000-0000-4000-8000-000000000001".into(),
+            attach_operation_id: "op-1".into(),
+        }))
+        .await;
     let detach = detach.unwrap().into_inner();
     assert_eq!(
         detach.outcome(),

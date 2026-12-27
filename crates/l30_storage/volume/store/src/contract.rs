@@ -383,6 +383,14 @@ impl NewLayer {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn test_bucket() -> LayerBucket {
+    LayerBucket {
+        bucket: "layers".to_owned(),
+        key_prefix: String::new(),
+    }
+}
+
 /// A layer that stands for a run of layers ending at the top one. The save
 /// that uses it records it, together with the new layer above it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1261,10 +1269,6 @@ pub trait VolumeSteps: Send {
     /// this VM was confirmed is [`Refusal::MountAlreadyWorked`]; a mount into
     /// a running sandbox is answered with [`Self::fail_mount`], which ends no
     /// attachment.
-    ///
-    /// [`MountFailure::AttachOutcomeUnknown`] also keeps a writable
-    /// attachment of a volume that was never in use: the guest may have
-    /// written, and only [`EndProof::NodeHoldsNothing`] ends it.
     ///
     /// A failure never ends the attachment of a volume that was ever in use:
     /// one with a layer, or with a mount that was ever confirmed, in any

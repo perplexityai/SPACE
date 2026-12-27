@@ -268,21 +268,6 @@ async fn an_unknown_attach_keeps_the_writable_attachment_until_the_node_says() {
 }
 
 #[tokio::test]
-async fn an_unknown_start_keeps_the_attachment_of_an_empty_volume() {
-    let w = World::new().await;
-    let mut tx = w.db.begin().await;
-    let results = w.results(Some(MountFailure::AttachOutcomeUnknown));
-    for _ in 0..2 {
-        assert_eq!(
-            w.report(&mut tx, &results).await.unwrap(),
-            MountAnswer::Done
-        );
-    }
-    let holds = tx.node_volume_holds(w.node).await.unwrap();
-    assert_eq!(holds.open_attachments, 1);
-}
-
-#[tokio::test]
 async fn a_start_report_is_whole_before_it_is_a_repeat() {
     let w = World::new().await;
     let mut tx = w.db.begin().await;
