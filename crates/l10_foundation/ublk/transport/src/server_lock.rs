@@ -608,24 +608,26 @@ async fn lock_opened(
 ) -> Result<&'static ServerLock, ServerLockError> {
     let start = Instant::now();
     let deadline = start.checked_add(timeout);
+    let expired = || deadline.is_some_and(|end| Instant::now() >= end);
+    // The first try is made whatever the limit, a further one only within it.
     while let Err(source) = try_lock(&file) {
-        match source.raw_os_error() {
-            Some(libc::EINTR) => {}
-            Some(libc::EWOULDBLOCK) if deadline.is_none_or(|end| Instant::now() < end) => {
-                tokio::time::sleep(PAUSE).await;
-            }
-            Some(libc::EWOULDBLOCK) => {
-                return Err(ServerLockError::Held {
-                    path: path.to_path_buf(),
-                    waited: start.elapsed(),
-                });
-            }
-            _ => {
-                return Err(ServerLockError::Flock {
-                    path: path.to_path_buf(),
-                    source,
-                });
-            }
+        if !matches!(source.raw_os_error(), Some(libc::EINTR | libc::EWOULDBLOCK)) {
+            return Err(ServerLockError::Flock {
+                path: path.to_path_buf(),
+                source,
+            });
+        }
+        if source.raw_os_error() == Some(libc::EWOULDBLOCK) && !expired() {
+            let pause = deadline.map_or(PAUSE, |end| {
+                PAUSE.min(end.saturating_duration_since(Instant::now()))
+            });
+            tokio::time::sleep(pause).await;
+        }
+        if expired() {
+            return Err(ServerLockError::Held {
+                path: path.to_path_buf(),
+                waited: start.elapsed(),
+            });
         }
     }
     match locked(&file, path, place) {
@@ -721,3 +723,6 @@ pub(crate) fn check_same_file(file: &File, path: &Path) -> Result<(), ServerLock
         Err(replaced())
     }
 }
+
+#[cfg(test)]
+mod added_tests;

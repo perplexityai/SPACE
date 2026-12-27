@@ -668,16 +668,14 @@ async fn a_delete_is_sent_again_after_a_refusal_and_not_after_a_lost_answer() {
     ctrl.del_dev_async().await.unwrap();
     assert_eq!(without_reads(ctrl.port.sent()).len(), 2);
 
+    // The next device of the handle gets another number, which can be deleted.
     let lost = Reply::completes(0).and_is_lost();
-    let mut ctrl = ctrl_of(7, [lost, Reply::completes(0)]);
+    let mut ctrl = ctrl_of(7, [lost, Reply::completes(0), Reply::completes(0)]);
     ctrl.del_dev_async().await.unwrap_err();
     ctrl.add_dev().await.unwrap();
-    let again = ctrl.del_dev_async().await;
-    assert!(
-        matches!(again, Err(CtrlError::EndNotKnown { .. })),
-        "{again:?}"
-    );
-    assert_eq!(without_reads(ctrl.port.sent()).len(), 2);
+    assert_ne!(ctrl.dev_info().dev_id, 7);
+    ctrl.del_dev_async().await.unwrap();
+    assert_eq!(without_reads(ctrl.port.sent()).len(), 3);
 }
 
 #[tokio::test]
@@ -1701,18 +1699,22 @@ async fn a_lost_completion_is_lost_and_a_command_not_sent_is_submit() {
 
 #[tokio::test]
 async fn no_command_is_sent_again_after_a_lost_completion() {
-    let script = || [Reply::completes(-libc::EINTR), lost()];
-    let mut ctrl = ctrl_of(7, script());
-    ctrl.start_dev().await.unwrap_err();
-    assert_eq!(ctrl.port.sent().len(), 2);
-    let mut ctrl = ctrl_of(7, script());
-    ctrl.start_user_recovery(Duration::from_secs(1))
-        .await
-        .unwrap_err();
-    assert_eq!(ctrl.port.sent().len(), 2);
-    let mut ctrl = ctrl_of(7, script());
-    ctrl.end_user_recovery().await.unwrap_err();
-    assert_eq!(ctrl.port.sent().len(), 2);
+    // An interrupted command, the read that shows the device is the handle's,
+    // and the command again, whose completion is lost.
+    for command in 0..3 {
+        let script = [eintr(), seen(my_pid(), 0xfeed), lost()];
+        let mut ctrl = ctrl_of(7, script);
+        let ended = match command {
+            0 => ctrl.start_dev().await,
+            1 => ctrl.start_user_recovery(Duration::from_secs(1)).await,
+            _ => ctrl.end_user_recovery().await,
+        };
+        assert!(matches!(ended, Err(CtrlError::Lost { .. })), "{ended:?}");
+        // The command, its one repeat, one read between them and nothing after.
+        let sent = ctrl.port.sent();
+        assert_eq!(sent.len(), 3);
+        assert_eq!(without_reads(sent).len(), 2);
+    }
 }
 
 // The kernel writes the device info and the completion is lost: the handle
@@ -2102,7 +2104,10 @@ async fn an_add_dev_after_a_delete_sends_the_settings_and_nothing_that_the_kerne
     ctrl.add_dev().await.unwrap();
     let sent = ctrl.port.sent();
     assert_eq!(sent[3].op, ADD_DEV);
-    assert_eq!(sent[3].payload, dev_info_bytes(built(5)));
+    // Another number than the deleted one, which was 5.
+    let picked = u32::from_ne_bytes(sent[3].payload[12..16].try_into().unwrap());
+    assert_ne!(picked, 5);
+    assert_eq!(sent[3].payload, dev_info_bytes(built(picked)));
 }
 
 #[tokio::test]

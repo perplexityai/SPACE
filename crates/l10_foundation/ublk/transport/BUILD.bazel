@@ -82,6 +82,7 @@ space_rust_test(
         "src/linux_cap/tests.rs",
         "src/served.rs",
         "src/server_lock.rs",
+        "src/server_lock/added_tests.rs",
         "src/ublk_caps.rs",
         "src/ublk_caps/added_tests.rs",
         "src/ublk_caps/tests.rs",

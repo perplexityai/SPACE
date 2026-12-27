@@ -659,8 +659,8 @@ impl<P: CtrlPort> UVMUblkCtrl<P> {
     /// device of that id. A device that the kernel made then is one that this handle does not
     /// know.
     ///
-    /// A caller that named no number gets a random one. A taken one is
-    /// followed by another, then [`CtrlError::NoFreeDeviceNumber`].
+    /// A caller that named no number gets a random one, and so does a handle
+    /// after its delete. A taken one is followed by another, then [`CtrlError::NoFreeDeviceNumber`].
     #[cfg(test)]
     pub(crate) async fn add_dev(&mut self) -> Result<(), CtrlError> {
         self.add_dev_checked(|| Ok(())).await
@@ -671,11 +671,19 @@ impl<P: CtrlPort> UVMUblkCtrl<P> {
         &mut self,
         mut before_send: impl FnMut() -> Result<(), E>,
     ) -> Result<(), E> {
-        let asked = self.dev_info.dev_id;
+        // A deleted device's number is not asked for again: a late delete by
+        // that number would meet the new device.
+        let deleted = *lock(&self.deleting);
+        let asked = if deleted {
+            u32::MAX
+        } else {
+            self.dev_info.dev_id
+        };
+        let mut last = deleted.then_some(self.dev_info.dev_id);
         // An id that only the caller gave can be another owner's device. It
         // goes before anything can fail, so that no way out of this call
         // keeps it.
-        if !(self.holds || self.started) || *lock(&self.deleting) {
+        if !(self.holds || self.started) || deleted {
             self.dev_info.dev_id = u32::MAX;
             self.started = false;
         }
@@ -688,7 +696,6 @@ impl<P: CtrlPort> UVMUblkCtrl<P> {
         // take the lowest free one, so that a late delete by number meets the
         // next device there. So a random one is asked for.
         let pick = asked == u32::MAX;
-        let mut last = None;
         let mut tries = 0;
         let (res, dev_info) = loop {
             let mut info = self.requested;

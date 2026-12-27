@@ -209,8 +209,9 @@ Test names are module paths in this crate.
     Test: `ublk_caps::added_tests::local_definitions_equal_the_uapi_constants`.
 13. Comments and layout, with no test because no behaviour changes. Each ported
     file starts with lines that name its source and license. `ctrl.rs`,
-    `ctrl/delete.rs` and `wait.rs` gain module docs, as do `io_buffer.rs` and
-    `queue.rs`. `ctrl.rs` gains or extends comments on the port field, `build`,
+    `ctrl/delete.rs` and `wait.rs` gain module docs. `io_buffer.rs` and
+    `queue.rs` come with the next PR, which adds the device. `ctrl.rs` gains or
+    extends comments on the port field, `build`,
     `with_port`, the size assertion, `encode`, `send`, `update_size`, `add_dev`
     and `get_dev_info`; `wait.rs` gains the doc comments of `WaitForDevError`.
     Two doc comments of `linux_cap.rs` say that dropping a capability is not a
@@ -490,6 +491,9 @@ Test names are module paths in this crate.
 96. Comes with the device.
 97. Every time limit is a value that the caller gives. There is no `Default`
     and no constant to fall back on. Upstream has fixed values or none.
+
+    The device comes with the next PR. So do the rows below for
+    `UVMUblkDev`, `UVMUblkDevBuilder`, `DevLimits` and `QueueThreads`.
 
     | Value | Given to | What it limits |
     | --- | --- | --- |
