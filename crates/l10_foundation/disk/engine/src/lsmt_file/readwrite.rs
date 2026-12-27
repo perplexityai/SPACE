@@ -2867,7 +2867,8 @@ impl LSMTFile {
             }
         }
         // Nor does the source look at them. A lower layer without a uuid cannot be named
-        // as a parent, so that order check would refuse the returned stack.
+        // as a parent, so that order check would refuse the returned stack. A second wall:
+        // the opens refuse such a layer, so no public call reaches this today.
         if let Some(layer) = lower_uuids.iter().position(Uuid::is_nil) {
             bail!(
                 "close_seal_onto_lowers: lower layer {layer}, counted from the top, has no \
