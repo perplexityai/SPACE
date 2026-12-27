@@ -746,52 +746,80 @@ def load_sandbox_manager_pods(args: argparse.Namespace) -> dict[str, ManagerPod]
     return managers
 
 
-def table_present(args: argparse.Namespace, table: str) -> bool:
+VOLUME_TABLES = ("volume_attachments", "volume_mounts", "sandbox_mounts")
+
+
+def present_volume_tables(args: argparse.Namespace) -> frozenset[str]:
+    """The volume tables that exist. A run asks once: its schema does not change."""
+    names = ", ".join(f"({sql_literal(table)})" for table in VOLUME_TABLES)
     rows = psql_csv_query(
         args,
-        f"SELECT (to_regclass({sql_literal(table)}) IS NOT NULL)::text AS present",
+        f"SELECT name FROM (VALUES {names}) AS t (name) WHERE to_regclass(name) IS NOT NULL",
     )
-    return any(row["present"] == "true" for row in rows)
+    return frozenset(row["name"] for row in rows)
 
 
-def volume_held_sandboxes(args: argparse.Namespace) -> set[str]:
-    """Sandboxes with an open volume attachment or mount.
+def volume_held_sandboxes(
+    args: argparse.Namespace,
+    sandbox_ids: Iterable[str],
+    tables: frozenset[str] | None = None,
+) -> set[str]:
+    """Those of the sandboxes that have an open volume attachment or mount.
 
     Deleting one here would drop the sandbox while a volume, and maybe the only
     copy of its unsaved writes, still depends on it. It is deleted through the
     API instead.
     """
-    held: set[str] = set()
-    for table, still_open in (
-        ("volume_attachments", "detached_at IS NULL"),
-        ("volume_mounts", "TRUE"),
-        ("sandbox_mounts", "unmounted_at IS NULL AND volume_id IS NOT NULL"),
-    ):
-        if table_present(args, table):
-            rows = psql_csv_query(
-                args,
-                f"SELECT DISTINCT sandbox_id::text AS sandbox_id FROM {table} WHERE {still_open}",
-            )
-            held.update(row["sandbox_id"] for row in rows)
-    return held
+    ids = ",".join(parse_uuid(sandbox_id) for sandbox_id in sandbox_ids)
+    if not ids:
+        return set()
+    if tables is None:
+        tables = present_volume_tables(args)
+    # A join against the ids, not `= ANY`: that looks an index up once for each id.
+    asked = f"sandbox_id IN (SELECT unnest({sql_literal('{' + ids + '}')}::uuid[]))"
+    selects = [
+        f"SELECT sandbox_id::text AS sandbox_id FROM {table}\nWHERE {still_open} AND {asked}"
+        for table, still_open in (
+            ("volume_attachments", "detached_at IS NULL"),
+            ("volume_mounts", "TRUE"),
+            ("sandbox_mounts", "unmounted_at IS NULL AND volume_id IS NOT NULL"),
+        )
+        if table in tables
+    ]
+    if not selects:
+        return set()
+    rows = psql_csv_query(args, "\nUNION\n".join(selects))
+    return {row["sandbox_id"] for row in rows}
 
 
-def volume_writer_guard(args: argparse.Namespace) -> str:
-    """SQL that keeps the runs a sandbox needs while a write to a volume is unsaved.
+def unsaved_volume_writes(tables: frozenset[str]) -> list[tuple[str, str]]:
+    """Each volume table that can hold an unsaved write, and which rows `a` do.
 
     A write attachment that is still open is not saved: the volume store ends
     one only after its save, or when it is given up. A write mount row is
-    removed only when its volume is released. For either, the runs are the
-    newest one at or before the row was made and every later one; with none
-    before, all of them. Empty where the volume tables do not exist.
+    removed only when its volume is released.
+    """
+    return [
+        (table, unsaved)
+        for table, unsaved in (
+            ("volume_attachments", "a.access = 'write' AND a.detached_at IS NULL"),
+            ("volume_mounts", "a.access = 'write'"),
+        )
+        if table in tables
+    ]
+
+
+def volume_writer_guard(tables: frozenset[str]) -> str:
+    """SQL that keeps the runs a sandbox needs while a write to a volume is unsaved.
+
+    For an unsaved write, the runs are the newest one at or before its row was
+    made and every later one; with none before, all of them. Empty where the
+    volume tables do not exist. The delete uses this; the listing states the
+    same rule in `volume_writer_cutoffs_sql`.
     """
     guard = ""
-    for table, unsaved in (
-        ("volume_attachments", "a.access = 'write' AND a.detached_at IS NULL"),
-        ("volume_mounts", "a.access = 'write'"),
-    ):
-        if table_present(args, table):
-            guard += f"""
+    for table, unsaved in unsaved_volume_writes(tables):
+        guard += f"""
       AND NOT EXISTS (
           SELECT 1
           FROM {table} a
@@ -810,13 +838,53 @@ def volume_writer_guard(args: argparse.Namespace) -> str:
     return guard
 
 
-def old_generation_rows(args: argparse.Namespace) -> list[dict[str, str]]:
+def volume_writer_cutoffs_sql(tables: frozenset[str]) -> str:
+    """The rule of `volume_writer_guard` as one first kept run for each writer.
+
+    For a listing: it works the cutoffs out once, not once for each run.
+    """
+    writes = "\n        UNION ALL\n        ".join(
+        f"SELECT a.sandbox_id, a.created_at FROM {table} a WHERE {unsaved}"
+        for table, unsaved in unsaved_volume_writes(tables)
+    )
+    if not writes:
+        return ""
+    return f""",
+writer_cutoffs AS (
+    SELECT a.sandbox_id,
+           MIN(COALESCE(
+               (
+                   SELECT MAX(s.generation)
+                   FROM sandbox_k8s_executions s
+                   WHERE s.sandbox_id = a.sandbox_id
+                     AND s.created_at <= a.created_at
+               ),
+               '-9223372036854775808'::bigint
+           )) AS kept_from
+    FROM (
+        {writes}
+    ) a
+    GROUP BY a.sandbox_id
+)"""
+
+
+def old_generation_rows(
+    args: argparse.Namespace,
+    tables: frozenset[str] | None = None,
+) -> list[dict[str, str]]:
+    if tables is None:
+        tables = present_volume_tables(args)
+    writer_cutoffs = volume_writer_cutoffs_sql(tables)
+    writer_join = writer_kept = ""
+    if writer_cutoffs:
+        writer_join = "\nLEFT JOIN writer_cutoffs w ON w.sandbox_id = e.sandbox_id"
+        writer_kept = "\n  AND (w.kept_from IS NULL OR e.generation < w.kept_from)"
     query = f"""
 WITH latest AS (
     SELECT sandbox_id, MAX(generation) AS latest_generation
     FROM sandbox_k8s_executions
     GROUP BY sandbox_id
-)
+){writer_cutoffs}
 SELECT e.sandbox_id::text AS sandbox_id,
        e.generation::text AS generation,
        e.pod_name,
@@ -825,9 +893,9 @@ SELECT e.sandbox_id::text AS sandbox_id,
        e.created_at::text AS created_at,
        e.updated_at::text AS updated_at
 FROM sandbox_k8s_executions e
-JOIN latest l USING (sandbox_id)
+JOIN latest l USING (sandbox_id){writer_join}
 WHERE e.generation < l.latest_generation
-  AND e.active = false{volume_writer_guard(args)}
+  AND e.active = false{writer_kept}
 ORDER BY e.created_at, e.sandbox_id, e.generation
 {oldest_limit_clause(args)}
 """
@@ -889,7 +957,10 @@ def delete_pod(args: argparse.Namespace, pod_name: str) -> tuple[bool, str]:
 def delete_old_generation_batch(
     args: argparse.Namespace,
     batch: list[OldGenerationCandidate],
+    tables: frozenset[str] | None = None,
 ) -> list[dict[str, str]]:
+    if tables is None:
+        tables = present_volume_tables(args)
     values = values_uuid_generation(batch)
     script = f"""
 BEGIN;
@@ -916,7 +987,7 @@ WITH deleted AS (
           SELECT MAX(generation)
           FROM sandbox_k8s_executions
           WHERE sandbox_id = e.sandbox_id
-      ){volume_writer_guard(args)}
+      ){volume_writer_guard(tables)}
     RETURNING e.sandbox_id::text, e.generation, e.pod_name
 )
 INSERT INTO deleted_old_generations
@@ -953,7 +1024,8 @@ def without_candidate_limit(args: argparse.Namespace) -> argparse.Namespace:
 def run_old_generations(args: argparse.Namespace) -> int:
     out = output_dir(args)
     live_pods = load_live_pods(args)
-    candidates = classify_old_generations(old_generation_rows(args), live_pods)
+    tables = present_volume_tables(args)
+    candidates = classify_old_generations(old_generation_rows(args, tables), live_pods)
     candidate_rows = [candidate.__dict__ for candidate in candidates]
     write_csv(
         out / "old_generations_candidates.csv",
@@ -1027,7 +1099,7 @@ def run_old_generations(args: argparse.Namespace) -> int:
     for batch_index, batch in enumerate(chunks(db_eligible, args.batch_size), start=1):
         if max_batches is not None and batch_index > max_batches:
             break
-        deleted_rows.extend(delete_old_generation_batch(args, batch))
+        deleted_rows.extend(delete_old_generation_batch(args, batch, tables))
     write_csv(
         out / "old_generations_db_deletes.csv",
         deleted_rows,
@@ -1595,7 +1667,11 @@ SELECT NOW()::text AS db_now,
     return rows[0]
 
 
-def sandbox_candidate_rows(args: argparse.Namespace, cutoff: str) -> list[dict[str, str]]:
+def sandbox_candidate_rows(
+    args: argparse.Namespace,
+    cutoff: str,
+    tables: frozenset[str] | None = None,
+) -> list[dict[str, str]]:
     query = f"""
 SELECT s.id::text AS sandbox_id,
        s.lifecycle,
@@ -1641,7 +1717,7 @@ ORDER BY s.updated_at, s.id
 {oldest_limit_clause(args)}
 """
     rows = psql_csv_query(args, query)
-    held = volume_held_sandboxes(args) if rows else set()
+    held = volume_held_sandboxes(args, [row["sandbox_id"] for row in rows], tables)
     for row in rows:
         if row["sandbox_id"] in held:
             row["volume_hold"] = "open_volume_attachment_or_mount"
@@ -2032,7 +2108,9 @@ def run_old_sandboxes(args: argparse.Namespace, *, node_cache_only: bool = False
     cutoff_row = db_cutoff(args)
     cutoff = cutoff_row["cutoff"]
     live_pods = load_live_pods(args)
-    raw_candidate_rows = sandbox_candidate_rows(args, cutoff)
+    # Node-cache mode asks what is held twice; the full delete looks for itself.
+    tables = present_volume_tables(args) if node_cache_only else None
+    raw_candidate_rows = sandbox_candidate_rows(args, cutoff, tables)
     initial_candidates = classify_sandbox_candidates(raw_candidate_rows, live_pods)
     scoped_snapshot_bucket = snapshot_s3_bucket(args) if initial_candidates else ""
     snapshot_storage = classify_snapshot_storage_rows(
@@ -2082,7 +2160,7 @@ def run_old_sandboxes(args: argparse.Namespace, *, node_cache_only: bool = False
 
     if node_cache_only:
         # Asked again: an attach may have followed the listing.
-        held = volume_held_sandboxes(args) if selected else set()
+        held = volume_held_sandboxes(args, [c.sandbox_id for c in selected], tables)
         selected = [c for c in selected if c.sandbox_id not in held]
         node_results = run_node_cleanup(args, selected)
         write_csv(
@@ -3345,11 +3423,12 @@ def run_scan(args: argparse.Namespace) -> int:
     cutoff_row = db_cutoff(args)
     cutoff = cutoff_row["cutoff"]
     live_pods = load_live_pods(args)
+    tables = present_volume_tables(args)
     old_execution_candidates = classify_old_generations(
-        old_generation_rows(no_limit_args),
+        old_generation_rows(no_limit_args, tables),
         live_pods,
     )
-    raw_sandbox_candidate_rows = sandbox_candidate_rows(no_limit_args, cutoff)
+    raw_sandbox_candidate_rows = sandbox_candidate_rows(no_limit_args, cutoff, tables)
     initial_sandbox_candidates = classify_sandbox_candidates(
         raw_sandbox_candidate_rows,
         live_pods,

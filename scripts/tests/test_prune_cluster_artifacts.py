@@ -1156,6 +1156,82 @@ class PruneClusterArtifactsTests(unittest.TestCase):
                 runner.execute("SET search_path TO public")
                 runner.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
 
+    def test_a_held_sandbox_outside_the_candidates_changes_nothing_in_postgres(
+        self,
+    ) -> None:
+        runner = postgres_runner_or_skip(self)
+        schema = f"prune_cluster_artifacts_test_{uuid.uuid4().hex}"
+        held, plain, outside = sorted(str(uuid.uuid4()) for _ in range(3))
+        cutoff = "2026-01-08 00:00:00+00"
+
+        def execute_script(_args: argparse.Namespace, script: str) -> str:
+            # Sent whole: the runner's own splitting would cut the DO block.
+            before, _, rest = script.partition("COPY (")
+            body, _, after = rest.partition(") TO STDOUT WITH CSV HEADER;")
+            if before.strip():
+                runner.execute(before)
+            output = runner.copy_stdout(f"COPY ({body}) TO STDOUT WITH CSV HEADER;")
+            if after.strip():
+                runner.execute(after)
+            return output
+
+        try:
+            runner.execute(f"CREATE SCHEMA {schema}")
+            runner.execute(f"SET search_path TO {schema}")
+            runner.execute_script(
+                "CREATE TABLE sandboxes (id uuid PRIMARY KEY, lifecycle text,"
+                " created_at timestamptz, updated_at timestamptz, active_node_id uuid,"
+                " target_node_id uuid, placement text,"
+                " placement_changed_at timestamptz);"
+                "CREATE TABLE node_k8s (node_id uuid, k8s_node_name text);"
+                "CREATE TABLE sandbox_k8s_executions (sandbox_id uuid,"
+                " generation bigint, pod_name text);"
+                "CREATE TABLE snapshots (id uuid, sandbox_id uuid, state text);"
+                "CREATE TABLE snapshot_storage_locations (id uuid, snapshot_id uuid,"
+                " orphaned_at timestamptz);"
+                "CREATE TABLE sandbox_observed_states (sandbox_id uuid);"
+                "CREATE TABLE node_reconcile_queue (facet text, element text);"
+                "CREATE TABLE node_facet_observed_status (facet text, element text);"
+                "CREATE TABLE node_facet_conditions (facet text, element text);"
+                "CREATE TABLE volume_mounts (sandbox_id uuid);"
+            )
+            # `outside` is the newest, so a limit of two leaves it out.
+            for sandbox_id, updated_at in (
+                (held, "2026-01-01"),
+                (plain, "2026-01-02"),
+                (outside, "2026-01-03"),
+            ):
+                runner.execute(
+                    "INSERT INTO sandboxes (id, lifecycle, created_at, updated_at)"
+                    " VALUES (%s, 'suspended', '2026-01-01', %s)",
+                    (sandbox_id, updated_at),
+                )
+            runner.execute(
+                "INSERT INTO volume_mounts VALUES (%s), (%s)", (held, outside)
+            )
+
+            args = make_args("/tmp")
+            args.oldest_limit = 2
+            with mock.patch.object(prune, "psql_script", side_effect=execute_script):
+                rows = prune.sandbox_candidate_rows(args, cutoff)
+                self.assertEqual(
+                    [(row["sandbox_id"], "volume_hold" in row) for row in rows],
+                    [(held, True), (plain, False)],
+                )
+                # Only the candidates are asked about.
+                self.assertEqual(
+                    prune.volume_held_sandboxes(args, [held, plain]), {held}
+                )
+                deleted = prune.delete_sandbox_batch(
+                    args,
+                    [sandbox_candidate(i) for i in (held, plain, outside)],
+                    cutoff,
+                )
+            self.assertEqual([row["sandbox_id"] for row in deleted], [plain])
+        finally:
+            runner.execute("SET search_path TO public")
+            runner.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
+
     def test_snapshot_generation_mutation_rechecks_active_execution_in_postgres(
         self,
     ) -> None:
