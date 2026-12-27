@@ -34,3 +34,67 @@ fn advice_after_writeback_accepts_freshly_written_file() {
 
     super::advise_dontneed_after_writeback(&file, &path, "test page cache after writeback");
 }
+
+/// Count the file's pages that are resident in the page cache.
+#[cfg(target_os = "linux")]
+fn resident_pages(file: &std::fs::File, len: usize) -> usize {
+    use std::os::fd::AsRawFd;
+
+    // SAFETY: sysconf has no preconditions.
+    let page = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap();
+    let pages = len.div_ceil(page);
+    // SAFETY: a shared read-only mapping of `len` bytes of an open file. It
+    // is unmapped below and never dereferenced, so the pages are not faulted
+    // in.
+    let addr = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            len,
+            libc::PROT_READ,
+            libc::MAP_SHARED,
+            file.as_raw_fd(),
+            0,
+        )
+    };
+    assert_ne!(addr, libc::MAP_FAILED, "mmap for residency probe");
+    let mut residency = vec![0u8; pages];
+    // SAFETY: `addr` maps `len` bytes and `residency` holds one byte per page.
+    let result = unsafe { libc::mincore(addr, len, residency.as_mut_ptr()) };
+    // SAFETY: `addr` and `len` are the mapping created above.
+    unsafe { libc::munmap(addr, len) };
+    assert_eq!(result, 0, "mincore for residency probe");
+    residency.iter().filter(|byte| **byte & 1 == 1).count()
+}
+
+/// Regression test for dirty download pages surviving the immediate advice.
+///
+/// Advice issued right after a write leaves the still-dirty pages cached.
+/// Waiting for writeback first must leave none of them. Page-cache advice
+/// does nothing on tmpfs, so the test skips there.
+#[cfg(target_os = "linux")]
+#[test]
+fn advice_after_writeback_drops_pages_that_were_dirty() {
+    const TMPFS_MAGIC: libc::c_long = 0x0102_1994;
+    const LEN: usize = 4 * 1024 * 1024;
+
+    let root = std::env::var_os("TEST_TMPDIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let temp = tempfile::tempdir_in(root).unwrap();
+    let path = temp.path().join("rootfs.ext4");
+    let c_path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+    std::fs::write(&path, vec![0x5a; LEN]).unwrap();
+    // SAFETY: `libc::statfs` is plain old data, valid when zeroed.
+    let mut fs: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `c_path` is a valid C string and `fs` is a writable struct.
+    assert_eq!(unsafe { libc::statfs(c_path.as_ptr(), &mut fs) }, 0);
+    if fs.f_type as libc::c_long == TMPFS_MAGIC {
+        eprintln!("skipping: page-cache advice has no effect on tmpfs");
+        return;
+    }
+    let file = std::fs::File::open(&path).unwrap();
+
+    super::advise_dontneed_after_writeback(&file, &path, "test page cache after writeback");
+
+    assert_eq!(resident_pages(&file, LEN), 0);
+}

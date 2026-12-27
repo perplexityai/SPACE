@@ -63,11 +63,13 @@ impl WritebackAdviceController {
         }
     }
 
-    /// Start a writeback wait for `path`, then advise its cache away.
+    /// Advise `path`'s cache away now, then again once its writeback ends.
     ///
     /// Call this while the caller still owns `path`, such as under the pull's
-    /// destination lock. The file is opened here, so the wait and the advice
-    /// apply to this output even if a later pull replaces the path first.
+    /// destination lock. The file is opened once, here, for both the
+    /// immediate advice and the wait, so a pull opens its output no more often
+    /// than with the immediate advice alone, and the wait applies to this
+    /// output even if a later pull replaces the path first.
     pub(super) fn submit(&self, path: &Path, operation: &'static str) -> WritebackAdviceAdmission {
         self.submit_with(path, operation, move |file, path| {
             page_cache::advise_dontneed_after_writeback(&file, &path, operation);
@@ -83,19 +85,6 @@ impl WritebackAdviceController {
     where
         F: FnOnce(std::fs::File, PathBuf) + Send + 'static,
     {
-        let Ok(permit) = self.inner.permits.clone().try_acquire_owned() else {
-            tracing::debug!(
-                path = %path.display(),
-                operation,
-                "skipping page-cache advice after writeback; waits at capacity"
-            );
-            return WritebackAdviceAdmission::AtCapacity;
-        };
-        if self.is_closed() {
-            return WritebackAdviceAdmission::ShuttingDown;
-        }
-        // Open before taking the admission lock, so a slow open delays only
-        // this submission and never shutdown.
         let file = match std::fs::File::open(path) {
             Ok(file) => file,
             Err(error) => {
@@ -103,10 +92,19 @@ impl WritebackAdviceController {
                     error = %error,
                     path = %path.display(),
                     operation,
-                    "failed to open file for page-cache advice after writeback"
+                    "failed to open file for page-cache advice"
                 );
                 return WritebackAdviceAdmission::OpenFailed;
             }
+        };
+        page_cache::advise_dontneed(&file, path, operation);
+        let Ok(permit) = self.inner.permits.clone().try_acquire_owned() else {
+            tracing::debug!(
+                path = %path.display(),
+                operation,
+                "skipping page-cache advice after writeback; waits at capacity"
+            );
+            return WritebackAdviceAdmission::AtCapacity;
         };
         let path = path.to_path_buf();
         let closed = self
@@ -122,14 +120,6 @@ impl WritebackAdviceController {
             wait(file, path);
         }));
         WritebackAdviceAdmission::Started
-    }
-
-    fn is_closed(&self) -> bool {
-        *self
-            .inner
-            .closed
-            .lock()
-            .expect("writeback advice admission lock poisoned")
     }
 
     /// Stop starting waits. Running ones keep going until [`Self::wait`].

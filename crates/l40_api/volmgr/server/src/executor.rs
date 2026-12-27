@@ -684,7 +684,6 @@ async fn decompress_in_place(
             drop(writer);
             std::fs::rename(&tmp, &dst)
                 .map_err(|e| JobError::Permanent(format!("rename decompressed file: {e}")))?;
-            page_cache::advise_path_dontneed(&dst, "decompressed volume download output");
             Ok(CappedDecode::Complete(DecompressionReport {
                 mode,
                 candidate_hole_bytes,

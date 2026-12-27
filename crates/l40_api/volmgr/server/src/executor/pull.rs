@@ -526,10 +526,8 @@ impl TransferExecutor {
                 .await?;
             let report = report?;
             apply_file_mode(local_path, p.file_mode, FileModeApplyPolicy::Required).await?;
-            self.writeback_advice.submit(
-                local_path,
-                "decompressed volume download output after writeback",
-            );
+            self.writeback_advice
+                .submit(local_path, "decompressed volume download output");
             let decompressed = tokio::fs::metadata(local_path)
                 .await
                 .map(|m| m.len())
@@ -629,9 +627,8 @@ impl TransferExecutor {
             }
         }
         apply_file_mode(local_path, p.file_mode, FileModeApplyPolicy::Required).await?;
-        page_cache::advise_path_dontneed(local_path, "download volume output");
         self.writeback_advice
-            .submit(local_path, "download volume output after writeback");
+            .submit(local_path, "download volume output");
         // For any encrypted pull — chained decrypt+decompress *or*
         // straight decrypt — the on-disk file is the decrypted plaintext
         // payload, not the downloaded ciphertext: AEAD stripped the
