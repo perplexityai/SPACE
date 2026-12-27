@@ -5,6 +5,7 @@
 //! bytes, and the trailer of 4096 bytes.
 
 use super::port_readwrite_open::{MIB, Upper, assert_message, refused};
+use super::sealed::{layer_of, open_file_index, open_file_ro, open_files_ro};
 use crate::lsmt_file::backend::local::LocalFile;
 use crate::lsmt_file::error::{FileErrorKind, Result, bail};
 use crate::lsmt_file::helper::{load_index_and_reset_tags, try_vec_with_capacity};
@@ -13,7 +14,7 @@ use crate::lsmt_file::readonly::read_step;
 use crate::lsmt_file::types::MAX_SEALED_INDEX_MAPPINGS;
 use crate::lsmt_file::{
     DataStat, LSMTFile, LSMTFileType, LSMTReadOnlyFile, MAX_STACK_LAYERS, RwLayout, is_lsmt,
-    open_file_index, open_file_ro, open_files_ro, stack_files, stack_files_unchecked,
+    stack_files, stack_files_unchecked,
 };
 use crate::lsmt_index::format::{DiskSegmentMapping, HeaderTrailer};
 use crate::lsmt_index::index::{ReadOnlyIndex, Segment, SegmentMapping};
@@ -53,7 +54,7 @@ fn block_of(bytes: &HeaderTrailer) -> Vec<u8> {
     block
 }
 
-fn uuid_field(uuid: Uuid) -> [u8; 37] {
+pub(super) fn uuid_field(uuid: Uuid) -> [u8; 37] {
     let mut field = [0; 37];
     field[..36].copy_from_slice(uuid.hyphenated().to_string().as_bytes());
     field
@@ -61,7 +62,7 @@ fn uuid_field(uuid: Uuid) -> [u8; 37] {
 
 /// The bytes of a sealed layer. `data` follows the header, so its first byte is sector 8
 /// of the file; `records` are the index as it stands on the disk.
-fn sealed_bytes(
+pub(super) fn sealed_bytes(
     virtual_size: u64,
     data: &[u8],
     records: &[SegmentMapping],
@@ -99,7 +100,7 @@ fn sealed_bytes(
     bytes
 }
 
-fn file_of(dir: &TempDir, name: &str, bytes: &[u8]) -> Arc<LocalFile> {
+pub(super) fn file_of(dir: &TempDir, name: &str, bytes: &[u8]) -> Arc<LocalFile> {
     let path = dir.path().join(format!("{name}.data"));
     std::fs::write(&path, bytes).unwrap();
     Arc::new(LocalFile::builder().open(path).unwrap())
@@ -767,15 +768,6 @@ async fn stack_files_refuses_a_missing_identity() {
         &refused(stack_files(file, &lower).await.map(drop)),
         "the write file names no parent",
     );
-
-    let [no_uuid, _] = nil_parent_over_no_uuid(&dir);
-    let lower = open_files_ro(&[no_uuid]).await.unwrap();
-    let upper = Upper::created_over(RwLayout::LogStructured, MIB, Uuid::now_v7()).await;
-    let file = upper.open(vec![]).await.unwrap();
-    assert_message(
-        &refused(stack_files(file, &lower).await.map(drop)),
-        "the newest lower layer has no uuid",
-    );
 }
 
 #[tokio::test]
@@ -812,7 +804,10 @@ async fn open_files_ro_keeps_the_order_of_the_layers_when_an_older_layer_answers
 fn layer_with_parent_field(dir: &TempDir, name: &str, parent_field: &[u8]) -> Arc<LocalFile> {
     let mut bytes = sealed_bytes(MIB, &[], &[], Uuid::now_v7(), None);
     let at = std::mem::offset_of!(HeaderTrailer, parent_uuid);
-    bytes[at..at + parent_field.len()].copy_from_slice(parent_field);
+    let trailer = bytes.len() - BLOCK;
+    for block in [0, trailer] {
+        bytes[block + at..block + at + parent_field.len()].copy_from_slice(parent_field);
+    }
     file_of(dir, name, &bytes)
 }
 
@@ -895,17 +890,9 @@ async fn stack_files_with_check_order_refuses_a_parent_field_that_is_no_uuid() {
     );
 }
 
-/// A layer whose parent field holds the nil uuid, over a layer with no uuid of its own:
-/// the uuid field of both blocks of the older one is empty. The oldest is first.
-fn nil_parent_over_no_uuid(dir: &TempDir) -> [Arc<dyn VirtualFile>; 2] {
-    write_layer(dir, "base", MIB, &[(0, 1)], Uuid::nil(), None);
-    let mut bytes = std::fs::read(dir.path().join("base.data")).unwrap();
-    let at = std::mem::offset_of!(HeaderTrailer, uuid);
-    let trailer = bytes.len() - BLOCK;
-    for block in [0, trailer] {
-        bytes[block + at..block + at + 37].fill(0);
-    }
-    let base = file_of(dir, "base", &bytes);
+/// A layer whose parent field holds the nil uuid, over a layer. The oldest is first.
+fn nil_parent_over_a_layer(dir: &TempDir) -> [Arc<dyn VirtualFile>; 2] {
+    let base = write_layer(dir, "base", MIB, &[(0, 1)], Uuid::now_v7(), None);
     let nil = Some(Uuid::nil());
     let top = write_layer(dir, "top", MIB, &[(4096, 2)], Uuid::now_v7(), nil);
     [base, top]
@@ -915,7 +902,7 @@ fn nil_parent_over_no_uuid(dir: &TempDir) -> [Arc<dyn VirtualFile>; 2] {
 async fn stack_files_with_check_order_refuses_the_nil_uuid_as_a_parent() {
     let dir = TempDir::new().unwrap();
     assert_message(
-        &refused(stack_checked(&nil_parent_over_no_uuid(&dir)).await),
+        &refused(stack_checked(&nil_parent_over_a_layer(&dir)).await),
         "layer 0 names no parent: its parent uuid field is empty, no uuid or the nil uuid, \
          and a layer lies under it",
     );
@@ -924,7 +911,7 @@ async fn stack_files_with_check_order_refuses_the_nil_uuid_as_a_parent() {
 #[tokio::test]
 async fn stack_files_without_check_order_takes_the_nil_uuid_as_a_parent() {
     let dir = TempDir::new().unwrap();
-    let lower = open_files_ro(&nil_parent_over_no_uuid(&dir)).await.unwrap();
+    let lower = open_files_ro(&nil_parent_over_a_layer(&dir)).await.unwrap();
     let upper = Upper::created(RwLayout::LogStructured, MIB).await;
     let file = upper.open(vec![]).await.unwrap();
     let stacked = stack_files_unchecked(file, &lower).await.unwrap();
@@ -934,30 +921,6 @@ async fn stack_files_without_check_order_takes_the_nil_uuid_as_a_parent() {
             [byte; BLOCK]
         );
     }
-}
-
-/// The order check reads the parent field of the first block of a layer, while an open of
-/// the layer reads its last block. The two differ here.
-#[tokio::test]
-async fn stack_files_with_check_order_compares_the_parent_of_the_first_block() {
-    let dir = TempDir::new().unwrap();
-    let [base_id, wrong_id] = [(); 2].map(|()| Uuid::now_v7());
-    let base = write_layer(&dir, "base", MIB, &[(0, 1)], base_id, None);
-    let top = |name, first: Uuid, last: Uuid| {
-        let mut bytes = sealed_bytes(MIB, &[], &[], Uuid::now_v7(), Some(last));
-        let at = std::mem::offset_of!(HeaderTrailer, parent_uuid);
-        bytes[at..at + 37].copy_from_slice(&uuid_field(first));
-        file_of(&dir, name, &bytes)
-    };
-
-    let right_first = top("right_first", base_id, wrong_id);
-    stack_checked(&[base.clone(), right_first]).await.unwrap();
-
-    let wrong_first = top("wrong_first", wrong_id, base_id);
-    assert_message(
-        &refused(stack_checked(&[base, wrong_first]).await),
-        &format!("parent uuid mismatch at layer 1: got {base_id}, expected {wrong_id}"),
-    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1081,7 +1044,7 @@ async fn open_file_index_refuses_a_file_shorter_than_a_header_and_a_trailer() {
     let file = file_of(&dir, "short", &bytes[bytes.len() - BLOCK..]);
     assert_message(
         &refused(open_file_index(file).await.map(drop)),
-        "sealed layer file of 4096 bytes is shorter than a header and a trailer",
+        "header magic/type don't match",
     );
 }
 
@@ -1090,7 +1053,10 @@ async fn an_index_count_above_the_top_is_refused_with_no_read_of_the_index() {
     let count = MAX_SEALED_INDEX_MAPPINGS + 1;
     let size = 2 * HEADER + count * 16 + HEADER;
     let hollow = Hollow::new(size, HEADER, count);
-    let err = refused(open_file_ro(hollow.clone()).await.map(drop));
+    let layer = layer_of(hollow.clone()).await;
+    // Only the reads of the open are counted, not the one that made the proof.
+    hollow.reads.lock().unwrap().clear();
+    let err = refused(crate::lsmt_file::open_file_ro(layer).await.map(drop));
     assert_message(&err, &above_the_top(count));
     // The header block and the trailer block, and no byte of the index.
     let reads = hollow.reads.lock().unwrap();
@@ -1318,8 +1284,10 @@ const BAD_HEADER: &str = "header magic/type don't match";
 async fn open_file_ro_refuses_a_bad_header_before_a_good_trailer() {
     let dir = TempDir::new().unwrap();
     let file = broken_header(&dir);
-    // `open_file_index` reads the trailer only, and takes the file.
-    open_file_index(file.clone()).await.unwrap();
+    assert_message(
+        &refused(open_file_index(file.clone()).await.map(drop)),
+        BAD_HEADER,
+    );
     assert_message(&refused(open_file_ro(file).await.map(drop)), BAD_HEADER);
 }
 

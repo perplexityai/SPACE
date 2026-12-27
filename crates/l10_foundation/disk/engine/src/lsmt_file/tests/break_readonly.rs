@@ -5,13 +5,11 @@
 
 use super::port_readonly::{chain, write_layer, write_layer_of};
 use super::port_readwrite_open::{MIB, Upper, assert_message, refused};
+use super::sealed::{open_file_index, open_file_ro, open_files_ro};
 use crate::lsmt_file::backend::local::LocalFile;
 use crate::lsmt_file::error::{Result, bail};
 use crate::lsmt_file::io::virtual_file::VirtualFile;
-use crate::lsmt_file::{
-    LSMTReadOnlyFile, RwLayout, is_lsmt, open_file_index, open_file_ro, open_files_ro, stack_files,
-    stack_files_unchecked,
-};
+use crate::lsmt_file::{LSMTReadOnlyFile, RwLayout, is_lsmt, stack_files, stack_files_unchecked};
 use crate::lsmt_index::format::{DiskSegmentMapping, HeaderTrailer};
 use crate::lsmt_index::index::{Segment, SegmentMapping};
 use async_trait::async_trait;
@@ -692,7 +690,7 @@ async fn break_12_a_short_read_of_a_header_a_trailer_or_an_index_is_an_error_at_
     let err = refused(open_file_ro(short(256)).await.map(drop));
     assert_message(&err, "failed to read file header.");
     let err = refused(open_file_index(short(256)).await.map(drop));
-    assert_message(&err, "failed to read file trailer.");
+    assert_message(&err, "failed to read file header.");
     let err = refused(open_files_ro(&[short(256)]).await.map(drop));
     assert_message(&err, "failed to read readonly layer 0 metadata");
     assert!(chain(&err).contains("failed to read file header."));
@@ -733,17 +731,12 @@ fn layers_with_a_bad_header() -> (Vec<u8>, [(&'static str, Vec<u8>); 2]) {
 }
 
 #[tokio::test]
-async fn break_13_open_file_index_reads_the_trailer_only_and_takes_a_bad_header() {
+async fn break_13_open_file_index_refuses_a_bad_header_before_a_good_trailer() {
     let dir = TempDir::new().unwrap();
     let (_, bad) = layers_with_a_bad_header();
     for (name, bytes) in bad {
-        let index = open_file_index(file_of(&dir, name, &bytes)).await.unwrap();
-        let mappings = index.mappings();
-        assert_eq!(mappings.len(), 1, "{name}");
-        assert_eq!(mappings[0].offset(), 0, "{name}");
-        assert_eq!(mappings[0].length(), 8, "{name}");
-        assert_eq!(mappings[0].moffset, 8, "{name}");
-        assert!(!mappings[0].zeroed, "{name}");
+        let err = refused(open_file_index(file_of(&dir, name, &bytes)).await.map(drop));
+        assert_message(&err, "header magic/type don't match");
     }
 }
 

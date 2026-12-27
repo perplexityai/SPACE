@@ -46,31 +46,26 @@ pub struct LSMTReadOnlyFile {
 }
 
 impl LSMTReadOnlyFile {
-    pub async fn open(file: Arc<dyn VirtualFile>) -> Result<Self> {
-        let file_size = file.size().await?;
-
-        verify_ht(&file, false, file_size).await?;
-
-        let trailer = verify_ht(&file, true, file_size).await?;
-        ensure_whole_sectors(trailer.virtual_size.get())?;
+    /// Opens one sealed layer. Its header and its trailer must agree, and both must match
+    /// the proof: [`SealError`](crate::lsmt_file::error::SealError) says what does not.
+    pub async fn open(layer: SealedLayer) -> Result<Self> {
+        let metadata = read_sealed_metadata(&layer).await?;
+        let file = layer.file;
 
         let mappings =
-            load_sealed_layer_index(&file, trailer.index_offset.get(), trailer.index_size.get())
-                .await?;
+            load_sealed_layer_index(&file, metadata.index_offset, metadata.index_size).await?;
 
-        let index = Arc::new(
-            ReadOnlyIndex::new(mappings)?.with_size(trailer.virtual_size.get() / ALIGNMENT),
-        );
-        let uuid = parse_uuid_field(&trailer.uuid).unwrap_or_else(Uuid::nil);
+        let index =
+            Arc::new(ReadOnlyIndex::new(mappings)?.with_size(metadata.virtual_size / ALIGNMENT));
 
         Ok(Self {
             index: index.clone(),
             index_view: Some(index),
             layers: vec![file],
-            virtual_size: trailer.virtual_size.get(),
+            virtual_size: metadata.virtual_size,
             max_io_size: AtomicUsize::new(MAX_IO_SIZE),
             max_concurrent_segment_reads: AtomicUsize::new(MAX_CONCURRENT_SEGMENT_READS),
-            uuids: vec![uuid],
+            uuids: vec![metadata.uuid],
             file_type: LSMTFileType::ReadOnly,
         })
     }

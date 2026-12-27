@@ -33,9 +33,6 @@ pub enum ParentError {
     /// The parent field of the write file is empty, no uuid or the nil uuid.
     #[error("the write file names no parent")]
     UpperNamesNoParent,
-    /// The uuid field of the newest lower layer is empty, no uuid or the nil uuid.
-    #[error("the newest lower layer has no uuid")]
-    LowerHasNoUuid,
     /// The write file was made over another layer.
     #[error(
         "parent uuid mismatch at the write file: it names {declared}, the newest lower layer is {newest}"
@@ -67,6 +64,26 @@ pub enum SparseMappingError {
         sectors: u32,
         image: u64,
     },
+}
+
+/// Why a read-only open does not take a file for the sealed layer of its
+/// [`SealProof`](crate::lsmt_file::SealProof). [`FileError::downcast_ref`] gives it for
+/// the open of one layer; the open of several puts the number of the layer in front, and
+/// `source()` leads to it.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SealError {
+    /// A proof cannot name the nil uuid: it names no layer.
+    #[error("the proof of a sealed layer cannot name the nil uuid")]
+    NilUuid,
+    /// The file is longer or shorter than the layer was when it was sealed.
+    #[error("the sealed layer had {sealed} bytes at its seal, the file has {found}")]
+    FileSize { sealed: u64, found: u64 },
+    /// The first block of the file and the last are not of one layer.
+    #[error("the header and the trailer of the layer differ in the {field}")]
+    BlocksDiffer { field: &'static str },
+    /// The two blocks agree on a layer that is not the one of the proof.
+    #[error("the file does not have the uuid of the sealed layer {sealed}")]
+    OtherLayer { sealed: Uuid },
 }
 
 /// The error of the file layer.
@@ -154,6 +171,12 @@ impl From<SysError> for FileError {
 
 impl From<ParentError> for FileError {
     fn from(err: ParentError) -> Self {
+        Self(Repr::Wrapped(Box::new(err)))
+    }
+}
+
+impl From<SealError> for FileError {
+    fn from(err: SealError) -> Self {
         Self(Repr::Wrapped(Box::new(err)))
     }
 }

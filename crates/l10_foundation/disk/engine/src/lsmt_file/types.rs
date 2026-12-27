@@ -6,7 +6,7 @@
 // Ported from AgentENV storage/overlaybd/src/lsmt/file/types.rs L279-306 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // (https://github.com/kvcache-ai/AgentENV). Copyright (c) 2026 AgentENV. MIT License:
 // see LICENSE-AgentENV.txt in this crate. Modified for SPACE by Perplexity AI.
-use crate::lsmt_file::error::{Context, Result, ensure};
+use crate::lsmt_file::error::{Context, Result, SealError, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
@@ -155,6 +155,45 @@ impl AppendDigestTracker {
     pub(super) fn digest(&self) -> [u8; 32] {
         self.hasher.clone().finalize().into()
     }
+}
+
+/// What the owner of a layer holds of its seal in a durable record of its own, written
+/// after the seal and its sync have ended. A read-only open takes a file only where it
+/// matches.
+///
+/// Take neither value from the layer file, its size or its blocks: a write file that was
+/// never sealed holds what its writer put there, and that can look like a sealed layer.
+/// The library cannot tell where the values come from.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SealProof {
+    uuid: Uuid,
+    file_size: u64,
+}
+
+impl SealProof {
+    /// The uuid of the sealed layer and the size of its file in bytes. Refuses the nil
+    /// uuid with [`SealError::NilUuid`].
+    pub fn new(uuid: Uuid, file_size: u64) -> Result<Self, SealError> {
+        if uuid.is_nil() {
+            return Err(SealError::NilUuid);
+        }
+        Ok(Self { uuid, file_size })
+    }
+
+    pub fn uuid(&self) -> Uuid {
+        self.uuid
+    }
+
+    pub fn file_size(&self) -> u64 {
+        self.file_size
+    }
+}
+
+/// A layer file together with the proof that it was sealed.
+#[derive(Clone)]
+pub struct SealedLayer {
+    pub file: Arc<dyn VirtualFile>,
+    pub proof: SealProof,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]

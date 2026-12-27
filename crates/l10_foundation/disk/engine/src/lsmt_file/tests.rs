@@ -46,7 +46,11 @@ mod port_release_space;
 #[cfg(target_os = "linux")]
 mod port_reserve_space;
 #[cfg(target_os = "linux")]
+mod port_seal_proof;
+#[cfg(target_os = "linux")]
 mod port_sealed_index;
 #[cfg(target_os = "linux")]
 mod port_sys;
 pub(crate) mod probe;
+#[cfg(target_os = "linux")]
+mod sealed;

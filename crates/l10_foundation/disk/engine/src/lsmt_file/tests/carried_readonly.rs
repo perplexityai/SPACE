@@ -20,13 +20,14 @@
 //! has the same two helpers of the source.
 
 use super::port_readonly::{chain, create_sealed_layer, write_layer, write_layer_of};
+use super::sealed::{open_file_ro, open_files_ro};
 use crate::lsmt_file::backend::local::LocalFile;
 use crate::lsmt_file::error::{FileError, Result, bail};
 use crate::lsmt_file::helper::*;
 use crate::lsmt_file::io::virtual_file::VirtualFile;
 use crate::lsmt_file::readonly::LSMTReadOnlyFile;
 use crate::lsmt_file::readwrite::LSMTFile;
-use crate::lsmt_file::stack::{open_file_ro, open_files_ro, stack_files, stack_files_unchecked};
+use crate::lsmt_file::stack::{stack_files, stack_files_unchecked};
 use crate::lsmt_file::types::*;
 use crate::lsmt_index::format::{DiskSegmentMapping, NO_PHYSICAL_OFFSET};
 use crate::lsmt_index::index::{ReadOnlyIndex, SegmentMapping};
@@ -221,7 +222,7 @@ async fn test_stack_files_with_sparse_upper_and_sparse_lower() {
 
     let base_data = create_sealed_layer(&temp_dir, "base", vsize, &[(4096, 0xBB)]).await;
 
-    let base_ro = LSMTReadOnlyFile::open(base_data).await.unwrap();
+    let base_ro = open_file_ro(base_data).await.unwrap();
 
     let upper_dir = TempDir::new().unwrap();
     let (upper_data, upper_index, upper_lsmt) = create_sparse_lsmt_env(&upper_dir, vsize).await;

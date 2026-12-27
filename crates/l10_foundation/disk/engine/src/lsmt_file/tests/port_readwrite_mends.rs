@@ -5,11 +5,11 @@
 
 use super::port_readonly::write_layer;
 use super::port_readwrite_open::{BLOCK, MIB, RECORD, Upper, assert_message, refused};
+use super::sealed::open_file_ro;
 use crate::lsmt_file::error::{Result, bail};
 use crate::lsmt_file::io::virtual_file::VirtualFile;
 use crate::lsmt_file::{
-    LSMTFile, LayerInfo, RwLayout, create_file_rw, open_file_ro, open_file_rw,
-    stack_files_unchecked,
+    LSMTFile, LayerInfo, RwLayout, create_file_rw, open_file_rw, stack_files_unchecked,
 };
 use crate::lsmt_index::format::{DiskSegmentMapping, HeaderTrailer, NO_PHYSICAL_OFFSET};
 use crate::lsmt_index::index::SegmentMapping;

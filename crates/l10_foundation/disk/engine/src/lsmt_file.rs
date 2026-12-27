@@ -18,7 +18,9 @@ pub use stack::{create_file_rw, open_file_rw};
 pub use stack::{
     is_lsmt, open_file_index, open_file_ro, open_files_ro, stack_files, stack_files_unchecked,
 };
-pub use types::{DataStat, LSMTFileType, LayerInfo, MAX_STACK_LAYERS, RwLayout};
+pub use types::{
+    DataStat, LSMTFileType, LayerInfo, MAX_STACK_LAYERS, RwLayout, SealProof, SealedLayer,
+};
 
 #[cfg(test)]
 mod tests;
