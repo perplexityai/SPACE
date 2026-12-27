@@ -22,7 +22,7 @@ use tokio::time::{Instant, sleep};
 use uuid::Uuid;
 
 use crate::control::{
-    Answer, BlockNumber, Control, ControlError, ControlHandler, Health, MgrPhase, Request,
+    Answer, BlockNumber, Control, ControlError, ControlHandler, Health, MgrPhase, Refusal, Request,
     RestAnswer, ServeOptions, SocketControl, bind_control, serve_control,
 };
 use crate::{
@@ -520,6 +520,8 @@ impl OwnerTags for Tags {
 pub(crate) enum Step {
     Says(Health),
     Rests(RestAnswer),
+    /// The rest is refused: the program does not know the verb.
+    UnknownVerb,
     Fails,
     Hangs,
 }
@@ -556,7 +558,7 @@ impl Control for TestControl {
         match step {
             None => SocketControl.health(socket, limit).await,
             Some(Step::Says(health)) => Ok(health),
-            Some(Step::Rests(_) | Step::Fails) => Err(ControlError::Closed),
+            Some(Step::Rests(_) | Step::UnknownVerb | Step::Fails) => Err(ControlError::Closed),
             Some(Step::Hangs) => pending().await,
         }
     }
@@ -564,7 +566,7 @@ impl Control for TestControl {
     async fn stop(&self, socket: &Path, limit: Duration) -> Result<(), ControlError> {
         match self.note("stop", limit) {
             None => SocketControl.stop(socket, limit).await,
-            Some(Step::Says(_) | Step::Rests(_)) => Ok(()),
+            Some(Step::Says(_) | Step::Rests(_) | Step::UnknownVerb) => Ok(()),
             Some(Step::Fails) => Err(ControlError::Closed),
             Some(Step::Hangs) => pending().await,
         }
@@ -574,6 +576,7 @@ impl Control for TestControl {
         match self.note("rest", limit) {
             None => SocketControl.rest(socket, limit).await,
             Some(Step::Rests(answer)) => Ok(answer),
+            Some(Step::UnknownVerb) => Err(ControlError::Refused(Refusal::UnknownVerb)),
             Some(Step::Says(_) | Step::Fails) => Err(ControlError::Closed),
             Some(Step::Hangs) => pending().await,
         }

@@ -2752,3 +2752,15 @@ async fn a_rest_whose_intent_took_all_the_time_asks_the_program_nothing() {
     assert_eq!(late.unwrap(), Rested::NotInTime);
     assert_eq!(asks(&rig), 0);
 }
+
+#[tokio::test]
+async fn a_rest_that_the_program_does_not_know_leaves_no_intent() {
+    let rig = Rig::new();
+    let (supervisor, _) = rig.start().await;
+    let spec = rig.spec(1);
+    supervisor.serve(spec.clone()).await.unwrap();
+    *lock(&rig.control.script) = Some(VecDeque::from([Step::UnknownVerb]));
+    supervisor.rest(spec.id, SECOND).await.unwrap_err();
+    let record = rig.record(spec.id).unwrap();
+    assert!(!record.rest_asked && !record.at_rest, "{record:?}");
+}

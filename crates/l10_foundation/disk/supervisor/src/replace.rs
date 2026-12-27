@@ -9,7 +9,7 @@ use pplx_space_disk_record::{
 use tokio::time::Instant;
 use uuid::Uuid;
 
-use crate::control::{ControlError, RestAnswer};
+use crate::control::{ControlError, Refusal, RestAnswer};
 use crate::supervisor::{Inner, NO_ANSWER, Step, blocking, record_error, same_serve};
 use crate::{
     DeviceEnd, Endpoint, Error, Supervisor, Synced, VolumeSpec, VolumeState, Why, after, within,
@@ -227,7 +227,17 @@ impl Supervisor {
         let asked = within(after(left), inner.control.rest(&socket, left)).await;
         let write = match asked {
             None | Some(Err(ControlError::TimedOut)) => return Ok(Rested::NotInTime),
-            Some(Err(source)) => return Err(Error::Control { volume, source }),
+            Some(Err(source)) => {
+                // Refused by name: nothing came to rest, and a repeat would
+                // be refused the same way.
+                if matches!(source, ControlError::Refused(Refusal::UnknownVerb)) {
+                    let identity = record.clone();
+                    let undo =
+                        move |dir: &RecordDir| dir.set_rest_asked(&identity.identity(), false);
+                    inner.change(&writing, volume, false, undo).await?;
+                }
+                return Err(Error::Control { volume, source });
+            }
             Some(Ok(RestAnswer::HoldsWrites)) => {
                 // Nothing came to rest, so there is nothing to finish.
                 let identity = record.clone();
