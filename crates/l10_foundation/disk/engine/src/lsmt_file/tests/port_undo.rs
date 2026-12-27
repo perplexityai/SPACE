@@ -187,7 +187,7 @@ impl VirtualFile for Gate {
         self.io()?;
         let passes = self
             .passing_syncs
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
                 left.checked_sub(1)
             })
             .is_ok();
@@ -1427,6 +1427,10 @@ impl VirtualFile for CutPanics {
     async fn truncate(&self, _size: u64) -> Result<()> {
         panic!("the planned panic of the cut");
     }
+
+    async fn sync(&self) -> Result<()> {
+        self.0.sync().await
+    }
 }
 
 #[tokio::test]
@@ -1689,6 +1693,8 @@ struct Racer {
     /// For the data file, the turns that its undo waits after both have read the header.
     /// `None` for the index file.
     held_back: Option<u32>,
+    /// The syncs of this file.
+    syncs: AtomicUsize,
 }
 
 #[async_trait]
@@ -1716,8 +1722,13 @@ impl VirtualFile for Racer {
         Ok(block)
     }
 
-    async fn write_at(&self, _offset: u64, _data: &[u8]) -> Result<usize> {
-        bail!("an undo with nothing to undo wrote");
+    /// An undo with nothing to undo writes the header as it is.
+    async fn write_at(&self, offset: u64, data: &[u8]) -> Result<usize> {
+        let start = usize::try_from(offset).unwrap();
+        if offset == 0 && self.bytes.get(start..start + data.len()) == Some(data) {
+            return Ok(data.len());
+        }
+        bail!("an undo with nothing to undo changed the file");
     }
 
     async fn size(&self) -> Result<u64> {
@@ -1738,9 +1749,11 @@ impl VirtualFile for Racer {
         }
     }
 
-    /// The last call of an undo, on the data file alone.
+    /// The second `sync` is the last call of an undo, on the data file alone.
     async fn sync(&self) -> Result<()> {
-        self.pair.at_work.fetch_sub(1, Ordering::SeqCst);
+        if self.syncs.fetch_add(1, Ordering::SeqCst) == 1 {
+            self.pair.at_work.fetch_sub(1, Ordering::SeqCst);
+        }
         Ok(())
     }
 }
@@ -1778,6 +1791,7 @@ fn two_undos_that_ask_at_the_same_time_are_never_both_at_work() {
                     bytes: Arc::clone(bytes),
                     pair: Arc::clone(&pair),
                     held_back,
+                    syncs: AtomicUsize::new(0),
                 })
             };
             let data = file(&data, Some(turns));

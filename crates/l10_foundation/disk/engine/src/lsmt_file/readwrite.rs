@@ -572,6 +572,11 @@ pub struct SealSyncError {
 /// block that is no header are told apart.
 async fn undo_header(file: &Arc<dyn VirtualFile>, name: &str) -> Result<HeaderTrailer> {
     let block = file.read_at(0, HEADER_SIZE as usize).await?;
+    header_of(&block, name)
+}
+
+/// The header that `block`, read from the start of the `name` file, holds.
+fn header_of(block: &[u8], name: &str) -> Result<HeaderTrailer> {
     let header = block
         .get(..size_of::<HeaderTrailer>())
         .and_then(|bytes| HeaderTrailer::read_from_bytes(bytes).ok())
@@ -583,12 +588,14 @@ async fn undo_header(file: &Arc<dyn VirtualFile>, name: &str) -> Result<HeaderTr
 
 /// The header of the data file of [`undo_unfinished_seal`], and whether it was built from
 /// the header of the index file because the block in the data file is no header. A seal
-/// that was cut off in the write of the header can leave such a block. Nothing is written.
+/// that was cut off in the write of the header can leave such a block. A read that fails
+/// is an error of its own, after which nothing is made again. Nothing is written.
 async fn undo_data_header(
     data_file: &Arc<dyn VirtualFile>,
     index_file: Option<&Arc<dyn VirtualFile>>,
 ) -> Result<(HeaderTrailer, bool)> {
-    let refusal = match undo_header(data_file, "data").await {
+    let block = data_file.read_at(0, HEADER_SIZE as usize).await?;
+    let refusal = match header_of(&block, "data") {
         Ok(header) => return Ok((header, false)),
         Err(error) => error,
     };
