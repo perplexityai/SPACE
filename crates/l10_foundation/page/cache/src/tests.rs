@@ -69,8 +69,10 @@ fn resident_pages(file: &std::fs::File, len: usize) -> usize {
 /// Regression test for dirty download pages surviving the immediate advice.
 ///
 /// Advice issued right after a write leaves the still-dirty pages cached.
-/// Waiting for writeback first must leave none of them. Page-cache advice
-/// does nothing on tmpfs, so the test skips there.
+/// Waiting for writeback first must drop them. The advice is only a hint, so
+/// every filesystem must show fewer resident pages, and only ext4 and XFS,
+/// where eviction of clean pages is reliable, must show none. Page-cache
+/// advice does nothing on tmpfs, so the test skips there.
 #[cfg(target_os = "linux")]
 #[test]
 fn advice_after_writeback_drops_pages_that_were_dirty() {
@@ -92,9 +94,23 @@ fn advice_after_writeback_drops_pages_that_were_dirty() {
         eprintln!("skipping: page-cache advice has no effect on tmpfs");
         return;
     }
+    const EXT4_MAGIC: libc::c_long = 0xef53;
+    const XFS_MAGIC: libc::c_long = 0x5846_5342;
     let file = std::fs::File::open(&path).unwrap();
+    let resident_before = resident_pages(&file, LEN);
+    assert!(
+        resident_before > 0,
+        "the fixture must start with resident pages"
+    );
 
     super::advise_dontneed_after_writeback(&file, &path, "test page cache after writeback");
 
-    assert_eq!(resident_pages(&file, LEN), 0);
+    let resident_after = resident_pages(&file, LEN);
+    assert!(
+        resident_after < resident_before,
+        "advice after writeback left {resident_after} of {resident_before} pages resident"
+    );
+    if matches!(fs.f_type as libc::c_long, EXT4_MAGIC | XFS_MAGIC) {
+        assert_eq!(resident_after, 0);
+    }
 }

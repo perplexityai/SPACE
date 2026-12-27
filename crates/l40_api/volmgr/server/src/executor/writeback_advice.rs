@@ -66,18 +66,37 @@ impl WritebackAdviceController {
     /// Advise `path`'s cache away now, then again once its writeback ends.
     ///
     /// Call this while the caller still owns `path`, such as under the pull's
-    /// destination lock. The file is opened once, here, for both the
-    /// immediate advice and the wait, so a pull opens its output no more often
-    /// than with the immediate advice alone, and the wait applies to this
-    /// output even if a later pull replaces the path first.
-    pub(super) fn submit(&self, path: &Path, operation: &'static str) -> WritebackAdviceAdmission {
-        self.submit_with(path, operation, move |file, path| {
+    /// destination lock. The file is opened once, on a blocking thread, for
+    /// both the immediate advice and the wait, so a pull opens its output no
+    /// more often than with the immediate advice alone, and the wait applies
+    /// to this output even if a later pull replaces the path first.
+    pub(super) async fn submit(
+        &self,
+        path: &Path,
+        operation: &'static str,
+    ) -> WritebackAdviceAdmission {
+        match open_and_advise(path, operation).await {
+            Some(file) => self.submit_opened(file, path, operation),
+            None => WritebackAdviceAdmission::OpenFailed,
+        }
+    }
+
+    /// Wait for writeback of a file whose immediate advice the caller already
+    /// applied on a blocking thread, then advise it again.
+    pub(super) fn submit_opened(
+        &self,
+        file: std::fs::File,
+        path: &Path,
+        operation: &'static str,
+    ) -> WritebackAdviceAdmission {
+        self.submit_opened_with(file, path, operation, move |file, path| {
             page_cache::advise_dontneed_after_writeback(&file, &path, operation);
         })
     }
 
-    fn submit_with<F>(
+    fn submit_opened_with<F>(
         &self,
+        file: std::fs::File,
         path: &Path,
         operation: &'static str,
         wait: F,
@@ -85,19 +104,6 @@ impl WritebackAdviceController {
     where
         F: FnOnce(std::fs::File, PathBuf) + Send + 'static,
     {
-        let file = match std::fs::File::open(path) {
-            Ok(file) => file,
-            Err(error) => {
-                tracing::debug!(
-                    error = %error,
-                    path = %path.display(),
-                    operation,
-                    "failed to open file for page-cache advice"
-                );
-                return WritebackAdviceAdmission::OpenFailed;
-            }
-        };
-        page_cache::advise_dontneed(&file, path, operation);
         let Ok(permit) = self.inner.permits.clone().try_acquire_owned() else {
             tracing::debug!(
                 path = %path.display(),
@@ -142,6 +148,29 @@ impl WritebackAdviceController {
             .await
             .is_ok()
     }
+}
+
+/// Advise `path`'s cache away on a blocking thread and return the open file.
+pub(super) async fn open_and_advise(path: &Path, operation: &'static str) -> Option<std::fs::File> {
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || match std::fs::File::open(&path) {
+        Ok(file) => {
+            page_cache::advise_dontneed(&file, &path, operation);
+            Some(file)
+        }
+        Err(error) => {
+            tracing::debug!(
+                error = %error,
+                path = %path.display(),
+                operation,
+                "failed to open file for page-cache advice"
+            );
+            None
+        }
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 #[cfg(test)]

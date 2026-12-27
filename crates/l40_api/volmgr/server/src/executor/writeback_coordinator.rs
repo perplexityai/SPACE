@@ -30,6 +30,9 @@ pub(super) struct StreamWritebackRange {
 pub(super) enum StreamWritebackCommand {
     Range(StreamWritebackRange),
     ReapToLowWatermark,
+    /// The stream that owns this file finished: write back, advise and
+    /// release every range still queued for it, then forget the file.
+    RetireFile(Arc<std::fs::File>),
 }
 
 pub(super) trait StreamPageCacheOperations: std::fmt::Debug + Send + Sync {
@@ -265,6 +268,36 @@ pub(super) fn drain_all_stream_writeback_ranges(
     }
 }
 
+/// Retire every queued range of `file`, including a tail that never reached
+/// the low watermark, so later budget pressure cannot advise it again.
+pub(super) fn retire_stream_writeback_file(
+    pending: &mut std::collections::VecDeque<StreamWritebackRange>,
+    file: &Arc<std::fs::File>,
+    budget: &StreamWritebackBudget,
+    page_cache_operations: &dyn StreamPageCacheOperations,
+    writeback_enabled: &mut bool,
+    cache_advice_enabled: &mut bool,
+) {
+    let (mut retiring, keep): (std::collections::VecDeque<_>, _) = std::mem::take(pending)
+        .into_iter()
+        .partition(|range| Arc::ptr_eq(&range.file, file));
+    *pending = keep;
+    start_pending_stream_writeback_ranges(
+        &mut retiring,
+        budget,
+        page_cache_operations,
+        writeback_enabled,
+        0,
+    );
+    drain_all_stream_writeback_ranges(
+        &mut retiring,
+        budget,
+        page_cache_operations,
+        writeback_enabled,
+        cache_advice_enabled,
+    );
+}
+
 pub(super) fn queue_stream_writeback_range(
     pending: &mut std::collections::VecDeque<StreamWritebackRange>,
     range: StreamWritebackRange,
@@ -433,6 +466,17 @@ impl StreamWritebackCoordinator {
                                 page_cache_operations.as_ref(),
                                 &mut writeback_enabled,
                                 0,
+                            );
+                        }
+                        Ok(StreamWritebackCommand::RetireFile(file)) => {
+                            force_outstanding_metric = true;
+                            retire_stream_writeback_file(
+                                &mut pending,
+                                &file,
+                                &worker_budget,
+                                page_cache_operations.as_ref(),
+                                &mut writeback_enabled,
+                                &mut cache_advice_enabled,
                             );
                         }
                         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
@@ -630,6 +674,17 @@ impl StreamWritebackCoordinator {
             .expect("stream writeback budget lock poisoned");
         *outstanding = outstanding.saturating_sub(bytes);
         self.budget.available.notify_all();
+    }
+
+    /// Hand every range still queued for `file` back to the worker to finish.
+    pub(super) fn retire_file(&self, file: Arc<std::fs::File>) {
+        if self
+            .sender
+            .send(StreamWritebackCommand::RetireFile(file))
+            .is_err()
+        {
+            tracing::debug!("stream writeback worker stopped before a file could be retired");
+        }
     }
 
     pub(super) fn submit(

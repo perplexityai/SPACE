@@ -83,7 +83,7 @@ impl CompletingWrite for DecryptedFileSink {
         if let Some(materialization) = materialization {
             writeback.classify(&file, materialization)?;
         }
-        writeback.flush_pending(&file)?;
+        writeback.finish(&file)?;
         Ok(())
     }
 }
