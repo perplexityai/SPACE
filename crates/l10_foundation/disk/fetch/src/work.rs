@@ -31,8 +31,9 @@ const WRONG: &str = ".wrong";
 const CLAIM_TRIES: u32 = 8;
 /// The mode bit that lets the owner write.
 const OWNER_WRITE: u32 = 0o200;
-/// The sticky bit, which Linux ignores on a regular file. It says that the
-/// owner's write bit is there only until the file is marked.
+/// The sticky bit, which Linux ignores on a regular file. A file has it, with
+/// the owner's write bit, only until it is marked. The file then also records
+/// the mode that it is to have: the bit alone says nothing.
 const WRITE_FOR_NOW: u32 = 0o1000;
 /// The most bytes that are written between two looks at the stop flag.
 const PIECE: usize = 1 << 20;
@@ -167,14 +168,17 @@ pub(crate) fn run(
 }
 
 /// All names are checked before any file is read or written. Returns also
-/// every name that the list and the write file hold.
+/// every name that the list and the write file hold, in lower case.
 fn wanted<'a>(
     layers: &'a [Layer],
     write: &WriteFile,
 ) -> Result<(Vec<Wanted<'a>>, HashSet<String>), FetchError> {
     let (mut names, mut ids) = (HashSet::new(), HashSet::new());
     for name in [&write.data, &write.index] {
-        if !may_name_file(name, None) || !names.insert(name.clone()) {
+        if !name.is_ascii()
+            || !may_name_file(name, None)
+            || !names.insert(name.to_ascii_lowercase())
+        {
             return Err(FetchError::Layer {
                 layer: write.id,
                 file: name.clone(),
@@ -194,10 +198,12 @@ fn wanted<'a>(
             file: local.map_or_else(|| layer_file_name(layer.id), |l| l.file.clone()),
             digests: digests.into_iter().flatten().collect(),
         };
-        if !may_name_file(&one.file, Some(layer.id)) {
+        // Beyond ASCII, two spellings that a directory folds to one are not
+        // told apart here.
+        if !one.file.is_ascii() || !may_name_file(&one.file, Some(layer.id)) {
             return Err(one.error(Reason::BadName));
         }
-        if !names.insert(one.file.clone()) || !ids.insert(layer.id) {
+        if !names.insert(one.file.to_ascii_lowercase()) || !ids.insert(layer.id) {
             return Err(one.error(Reason::NameTwice));
         }
         wanted.push(one);
@@ -366,11 +372,12 @@ fn check(
     if before.size != one.layer.size {
         return Err(Reason::Changed);
     }
-    let mode = file.metadata().map_err(local)?.permissions().mode();
+    let mode = file.metadata().map_err(local)?.permissions().mode() & 0o7777;
     // A file that still has the write bit of an earlier call is written anew,
     // also with a mark that holds: it then gets the mode that it had.
-    let for_now = mode & WRITE_FOR_NOW != 0;
-    if !for_now && mark::holds(&file, &before, &one.digests) {
+    let had = mark::recorded_mode(&file)
+        .filter(|&had| had & OWNER_WRITE == 0 && mode == had | OWNER_WRITE | WRITE_FOR_NOW);
+    if had.is_none() && mark::holds(&file, &before, &one.digests) {
         return Ok(Held::Marked);
     }
     let folder = path.parent().ok_or(Reason::BadName)?;
@@ -430,11 +437,7 @@ fn check(
     }
     // The mode goes to the disk with the bytes. A mode without the owner's
     // write bit takes no attribute, so that bit goes only after the mark.
-    let wanted = if for_now {
-        mode & !(OWNER_WRITE | WRITE_FOR_NOW)
-    } else {
-        mode
-    };
+    let wanted = had.unwrap_or(mode);
     let writable = if wanted & OWNER_WRITE == 0 {
         wanted | OWNER_WRITE | WRITE_FOR_NOW
     } else {
@@ -443,6 +446,9 @@ fn check(
     side.file
         .set_permissions(Permissions::from_mode(writable))
         .map_err(local)?;
+    if writable != wanted {
+        mark::record_mode(&side.file, wanted).map_err(local)?;
+    }
     let identity = Identity::of(&side.file).map_err(local)?;
     side.file.sync_all().map_err(local)?;
     if stop.stopped() {
@@ -663,7 +669,7 @@ fn sweep(folder: &Path, held: &HashSet<String>) {
         let name = entry.file_name();
         let ours = name
             .to_str()
-            .filter(|name| !held.contains(*name))
+            .filter(|name| !held.contains(&name.to_ascii_lowercase()))
             .and_then(|name| name.strip_prefix(SIDE))
             .is_some_and(|id| Uuid::parse_str(id).is_ok_and(|uuid| uuid.to_string() == id));
         if !ours || !entry.file_type().is_ok_and(|kind| kind.is_file()) {
@@ -717,7 +723,7 @@ fn keep(folder: &Path, names: &HashSet<String>, file: &str) -> Result<(), Reason
         next = next
             .checked_add(1)
             .ok_or(Reason::Io(io::ErrorKind::AlreadyExists))?;
-        if names.contains(&other) {
+        if names.contains(&other.to_ascii_lowercase()) {
             continue;
         }
         let kept = folder.join(&other);

@@ -13,6 +13,8 @@ use std::os::unix::fs::MetadataExt;
 use rustix::fs::{XattrFlags, fgetxattr, fremovexattr, fsetxattr};
 
 const NAME: &str = "user.pplx.space.layer";
+/// The mode that a file with a write bit for the time of its mark is to have.
+const MODE: &str = "user.pplx.space.layer-mode";
 
 /// What tells one state of one file from another.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,6 +65,20 @@ pub(crate) fn holds(file: &File, identity: &Identity, digests: &[&str]) -> bool 
 pub(crate) fn set(file: &File, identity: &Identity, digest: &str) -> io::Result<()> {
     let mark = identity.mark(digest);
     fsetxattr(file, NAME, mark.as_bytes(), XattrFlags::empty()).map_err(io::Error::from)
+}
+
+/// Records the mode that the file is to have. The file must be writable.
+pub(crate) fn record_mode(file: &File, mode: u32) -> io::Result<()> {
+    let mode = format!("{mode:o}");
+    fsetxattr(file, MODE, mode.as_bytes(), XattrFlags::empty()).map_err(io::Error::from)
+}
+
+/// The mode that [`record_mode`] recorded, if any.
+pub(crate) fn recorded_mode(file: &File) -> Option<u32> {
+    let mut value = [0u8; 16];
+    let length = fgetxattr(file, MODE, &mut value[..]).ok()?;
+    let value = std::str::from_utf8(value.get(..length)?).ok()?;
+    u32::from_str_radix(value, 8).ok()
 }
 
 pub(crate) fn remove(file: &File) -> io::Result<()> {

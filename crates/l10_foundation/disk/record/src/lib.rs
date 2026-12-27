@@ -286,7 +286,7 @@ pub enum Check {
     WriteParent,
     /// A file name is one that [`may_name_file`] refuses.
     Name,
-    /// Two files of the record have one name.
+    /// Two files of the record have one name, in any case of its letters.
     NameRepeated,
     /// The record is at rest in another phase than [`Phase::Stopping`].
     RestPhase,
@@ -382,8 +382,11 @@ pub fn layer_file_name(id: Uuid) -> String {
 /// with no control character, so it stays in the volume's directory. It is no
 /// name of this crate or of a server, and it does not start with
 /// [`SIDE_FILE_PREFIX`] or [`WRITE_MARK_PREFIX`]. A name in the form of
-/// [`layer_file_name`] is only for the layer with that ID.
+/// [`layer_file_name`] is only for the layer with that ID. All of this holds
+/// in any case of the ASCII letters: a directory that folds case takes such
+/// names for one file.
 pub fn may_name_file(name: &str, layer: Option<Uuid>) -> bool {
+    let folded = name.to_ascii_lowercase();
     let own = [
         RECORD_FILE,
         RECORD_DELETED_FILE,
@@ -393,13 +396,13 @@ pub fn may_name_file(name: &str, layer: Option<Uuid>) -> bool {
         SERVER_OPEN_FILE,
         DEVICE_LOCK_FILE,
     ]
-    .contains(&name)
-        || name.starts_with(WRITE_MARK_PREFIX)
-        || name.starts_with(SIDE_FILE_PREFIX);
-    let of_another_layer = name
+    .contains(&folded.as_str())
+        || folded.starts_with(WRITE_MARK_PREFIX)
+        || folded.starts_with(SIDE_FILE_PREFIX);
+    let of_another_layer = folded
         .strip_prefix("layer-")
         .and_then(|id| Uuid::parse_str(id).ok())
-        .is_some_and(|id| name == layer_file_name(id) && Some(id) != layer);
+        .is_some_and(|id| folded == layer_file_name(id) && Some(id) != layer);
     is_text(name, MAX_NAME_BYTES)
         && !name.contains('/')
         && name != "."
@@ -408,15 +411,11 @@ pub fn may_name_file(name: &str, layer: Option<Uuid>) -> bool {
         && !of_another_layer
 }
 
-fn take_name<'a>(
-    names: &mut BTreeSet<&'a str>,
-    name: &'a str,
-    layer: Option<Uuid>,
-) -> Result<(), Check> {
+fn take_name(names: &mut BTreeSet<String>, name: &str, layer: Option<Uuid>) -> Result<(), Check> {
     if !may_name_file(name, layer) {
         return Err(Check::Name);
     }
-    if !names.insert(name) {
+    if !names.insert(name.to_ascii_lowercase()) {
         return Err(Check::NameRepeated);
     }
     Ok(())

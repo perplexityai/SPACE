@@ -39,9 +39,11 @@ pub async fn fetch_layers(
   The new file takes the layer's full size, also where the old one had holes. It
   has the mode of the old file, synced with its bytes. Where the old mode gives
   the owner no write bit, the new file has that bit until it is marked, together
-  with the sticky bit, which Linux ignores on a file. Both may stay after a
+  with the sticky bit, which Linux ignores on a file, and the attribute
+  `user.pplx.space.layer-mode` records the old mode. Both bits may stay after a
   crash or a failure in between; the next call then writes the file anew, also
-  with a mark that holds, and gives it the old mode. Its owner
+  with a mark that holds, and gives it the recorded mode. A file with those
+  bits and no such record keeps its mode. Its owner
   and group are those of the process, and no other attribute or access list of
   the old file is kept.
 - A file that is there and is written anew is no missing byte: it does not count
@@ -63,6 +65,9 @@ pub async fn fetch_layers(
   gives no file a name that starts with `.fetch-`, and the name
   `layer-<layer id>` only to the file of that layer (`may_name_file` of
   `pplx-space-disk-record`).
+- Names are compared ignoring the case of ASCII letters, so a folder that folds
+  case gives no two of them one file. A layer or write file name that is not
+  ASCII refuses the call.
 - Side files that ended fetches left are removed.
 - `Fetched::checked` says for each layer whether its bytes were hashed in this
   call, are covered by a mark, or only measured.
@@ -77,9 +82,9 @@ pub async fn fetch_layers(
   again, with longer waits, and only the limit of the whole fetch ends this.
 - The bytes that running fetches of the process are still to write are not free
   for another fetch.
-- A call for a volume whose fetch is running joins it when the folder and the
-  layers are the same, and is refused when they are not. The source and the
-  limits of the first call hold.
+- A call for a volume whose fetch is running joins it when the folder, the
+  layers and the write file are the same, and is refused when they are not. The
+  source and the limits of the first call hold.
 - The work ends when the last caller's future is dropped. The drop joins the
   work's thread and so blocks the thread it runs on. A first caller has to take
   this: call it from a blocking thread; a hung disk is not limited here. No

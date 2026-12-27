@@ -20,7 +20,8 @@ record before you act on it.
 A record without `stored` and `object` reads as false and none. This build also
 refuses a record that gives a file the name `server-open` or `device.lock`, a
 name that starts with `write-mark-` or `.fetch-`, or the name `layer-<layer id>`
-of another layer than the one whose file it is. Nothing in this repository sets `stored` or
+of another layer than the one whose file it is. These rules, and the rule that
+no two files have one name, ignore the case of ASCII letters. Nothing in this repository sets `stored` or
 `object` yet.
 
 No build that serves volumes shipped before this record form. The build that
