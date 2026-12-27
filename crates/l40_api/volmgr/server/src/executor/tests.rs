@@ -2615,6 +2615,31 @@ fn retired_file_is_not_advised_again_under_later_budget_pressure() {
 }
 
 #[test]
+fn failed_retirement_of_a_finished_stream_keeps_admission_open() {
+    // arrange
+    const W: u64 = STREAM_WRITEBACK_WINDOW_BYTES;
+    let operations = Arc::new(RecordingPageCacheOperations::default());
+    let coordinator =
+        StreamWritebackCoordinator::new_with_page_cache_operations(8 * W, None, operations.clone());
+    let retired = Arc::new(tempfile::tempfile().unwrap());
+    let priority = JobPriority::default();
+    coordinator.reserve(W / 2, priority).unwrap();
+    coordinator.submit(Arc::clone(&retired), 0, W / 2, W / 2, Arc::default());
+    operations.fail_start.store(true, Ordering::SeqCst);
+
+    // act
+    coordinator.retire_file(retired);
+    wait_until(|| stream_writeback_outstanding_bytes(&coordinator.budget) == 0);
+
+    // assert
+    assert!(
+        !coordinator.budget.failed.load(Ordering::Acquire),
+        "cache work on a finished output must not close admission for other pulls"
+    );
+    assert!(coordinator.try_reserve(W, priority).unwrap());
+}
+
+#[test]
 fn complete_writeback_window_starts_before_budget_pressure() {
     let operations = Arc::new(RecordingPageCacheOperations::default());
     let coordinator = StreamWritebackCoordinator::new_with_page_cache_operations(

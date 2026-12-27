@@ -268,34 +268,60 @@ pub(super) fn drain_all_stream_writeback_ranges(
     }
 }
 
-/// Retire every queued range of `file`, including a tail that never reached
-/// the low watermark, so later budget pressure cannot advise it again.
-pub(super) fn retire_stream_writeback_file(
+/// Take every queued range of `file` out of `pending`, including a tail that
+/// never reached the low watermark, so later budget pressure cannot advise it
+/// again.
+pub(super) fn take_stream_writeback_file_ranges(
     pending: &mut std::collections::VecDeque<StreamWritebackRange>,
     file: &Arc<std::fs::File>,
-    budget: &StreamWritebackBudget,
-    page_cache_operations: &dyn StreamPageCacheOperations,
-    writeback_enabled: &mut bool,
-    cache_advice_enabled: &mut bool,
-) {
-    let (mut retiring, keep): (std::collections::VecDeque<_>, _) = std::mem::take(pending)
+) -> Vec<StreamWritebackRange> {
+    let (retiring, keep): (std::collections::VecDeque<_>, _) = std::mem::take(pending)
         .into_iter()
         .partition(|range| Arc::ptr_eq(&range.file, file));
     *pending = keep;
-    start_pending_stream_writeback_ranges(
-        &mut retiring,
-        budget,
-        page_cache_operations,
-        writeback_enabled,
-        0,
-    );
-    drain_all_stream_writeback_ranges(
-        &mut retiring,
-        budget,
-        page_cache_operations,
-        writeback_enabled,
-        cache_advice_enabled,
-    );
+    retiring.into()
+}
+
+/// Write back, advise and release a finished stream's ranges.
+///
+/// This runs on its own thread, so a slow disk never delays the reaps other
+/// pulls wait on. The output is already complete, so its cache work is only
+/// a hint: an error here skips the rest of that work and never closes
+/// admission for other pulls.
+pub(super) fn retire_finished_stream_ranges(
+    ranges: Vec<StreamWritebackRange>,
+    budget: &StreamWritebackBudget,
+    page_cache_operations: &dyn StreamPageCacheOperations,
+    cache_advice_enabled: &mut bool,
+) {
+    for range in ranges {
+        let result = (|| {
+            if !range.started {
+                page_cache_operations.start(&range.file, range.offset, range.length)?;
+            }
+            let wait_started_at = Instant::now();
+            let result = page_cache_operations.wait(&range.file, range.offset, range.length);
+            StreamPullTiming::add_elapsed(&range.timing.writeback_wait_us, wait_started_at);
+            result?;
+            if *cache_advice_enabled
+                && let Err(error) =
+                    page_cache_operations.advise_dontneed(&range.file, range.offset, range.length)
+            {
+                *cache_advice_enabled = false;
+                return Err(error);
+            }
+            Ok::<(), std::io::Error>(())
+        })();
+        if let Err(error) = result {
+            tracing::debug!(
+                %error,
+                offset = range.offset,
+                length = range.length,
+                "finished streamed output range writeback or advice failed"
+            );
+        }
+        release_stream_writeback_budget(budget, range.debt_bytes);
+    }
 }
 
 pub(super) fn queue_stream_writeback_range(
@@ -404,6 +430,24 @@ impl StreamWritebackCoordinator {
         let worker_budget = Arc::clone(&budget);
         let low_watermark_bytes = high_watermark_bytes / 2;
         let writeback_window_bytes = STREAM_WRITEBACK_WINDOW_BYTES.min(low_watermark_bytes);
+        let (retire_sender, retire_receiver) =
+            std::sync::mpsc::channel::<Vec<StreamWritebackRange>>();
+        let retire_budget = Arc::clone(&budget);
+        let retire_operations = Arc::clone(&page_cache_operations);
+        std::thread::Builder::new()
+            .name("volmgr-writeback-retire".to_string())
+            .spawn(move || {
+                let mut cache_advice_enabled = true;
+                for ranges in retire_receiver {
+                    retire_finished_stream_ranges(
+                        ranges,
+                        &retire_budget,
+                        retire_operations.as_ref(),
+                        &mut cache_advice_enabled,
+                    );
+                }
+            })
+            .expect("spawn volume-manager writeback retire worker");
         std::thread::Builder::new()
             .name("volmgr-writeback".to_string())
             .spawn(move || {
@@ -469,15 +513,17 @@ impl StreamWritebackCoordinator {
                             );
                         }
                         Ok(StreamWritebackCommand::RetireFile(file)) => {
-                            force_outstanding_metric = true;
-                            retire_stream_writeback_file(
-                                &mut pending,
-                                &file,
-                                &worker_budget,
-                                page_cache_operations.as_ref(),
-                                &mut writeback_enabled,
-                                &mut cache_advice_enabled,
-                            );
+                            let ranges = take_stream_writeback_file_ranges(&mut pending, &file);
+                            if let Err(std::sync::mpsc::SendError(ranges)) =
+                                retire_sender.send(ranges)
+                            {
+                                for range in ranges {
+                                    release_stream_writeback_budget(
+                                        &worker_budget,
+                                        range.debt_bytes,
+                                    );
+                                }
+                            }
                         }
                         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                             if pending_stream_writeback_debt(&pending) >= low_watermark_bytes {
