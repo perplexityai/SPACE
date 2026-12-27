@@ -2927,6 +2927,58 @@ async fn a_rest_waits_for_a_sync_call_that_still_asks_for_its_word() {
     assert!(!rig.record(volume).unwrap().at_rest);
 }
 
+/// The same for the later call that confirms a rest of this supervisor.
+#[tokio::test]
+async fn a_confirm_waits_for_a_sync_call_that_still_asks_for_its_word() {
+    let rig = Rig::new();
+    let (supervisor, _) = rig.start().await;
+    let spec = rig.spec(1);
+    supervisor.serve(spec.clone()).await.unwrap();
+    let volume = spec.id;
+    // The intent and the first mark are written; the confirm is not.
+    let changes = AtomicUsize::default();
+    *lock(&supervisor.inner.at_change) =
+        Some(Arc::new(move || match changes.fetch_add(1, SeqCst) {
+            0 | 1 => Ok(()),
+            _ => Err(std::io::Error::other("the record cannot be written")),
+        }));
+    supervisor.rest(volume, 10 * SECOND).await.unwrap_err();
+    *lock(&supervisor.inner.at_change) = None;
+    assert!(rig.record(volume).unwrap().rest_unconfirmed);
+    let Step::Says(mut health) = says(MgrPhase::Serving, 7, 100) else {
+        unreachable!()
+    };
+    health.flush_failed = Some(true);
+    *lock(&rig.control.script) = Some(VecDeque::from([Step::Says(health)]));
+    let (answer, held) = std::sync::mpsc::channel::<()>();
+    let held = std::sync::Mutex::new(Some(held));
+    *lock(&rig.control.at_health) = Some(Arc::new(move || {
+        let first = lock(&held).take();
+        if let Some(held) = first {
+            held.recv_timeout(10 * SECOND).unwrap();
+        }
+    }));
+    let one = supervisor.clone();
+    // On a thread of its own: the wait for the answer blocks it.
+    let sync = std::thread::spawn(move || {
+        let mut runtime = tokio::runtime::Builder::new_current_thread();
+        let runtime = runtime.enable_all().build().unwrap();
+        runtime.block_on(one.sync_device(volume, 10 * SECOND))
+    });
+    while !lock(&rig.control.script).as_ref().unwrap().is_empty() {
+        tokio::task::yield_now().await;
+    }
+    let one = supervisor.clone();
+    let rest = tokio::spawn(async move { one.rest(volume, 10 * SECOND).await });
+    idle().await;
+    assert!(!rest.is_finished());
+    answer.send(()).unwrap();
+    let failed = FailReason::FlushFailed;
+    assert_eq!(rest.await.unwrap().unwrap(), Rested::Failed(failed));
+    assert_eq!(sync.join().unwrap().unwrap(), Synced::Failed(failed));
+    assert!(!rig.record(volume).unwrap().at_rest);
+}
+
 #[tokio::test]
 async fn a_flush_that_fails_while_the_confirm_of_a_rest_is_written_takes_the_mark_back() {
     let rig = Rig::new();
