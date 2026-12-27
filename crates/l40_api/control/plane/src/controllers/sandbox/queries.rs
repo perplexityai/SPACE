@@ -1135,9 +1135,9 @@ fn pool_attempt_resources(pool_shape: Option<PooledExecutionPoolShape>) -> Sandb
 }
 
 impl SandboxController {
-    /// Remove a Kubernetes create the node already gave up: its rollback
-    /// receipt failed the row and retired the execution while this create
-    /// still waited. Returns whether the row is gone.
+    /// Remove a create its node already gave up: the rollback receipt failed
+    /// the row and retired the execution while this create still ran. `None`
+    /// when the row isn't one, otherwise whether it is gone.
     ///
     /// That retired execution is the only record of the pod, and the
     /// substrate's own pod delete is best effort, so the pod's delete must be
@@ -1147,16 +1147,13 @@ impl SandboxController {
     /// `failed` and a later delete finds the pod through it. A failed row
     /// whose execution is still active is left to the failed-sandbox cleanup,
     /// which may have to reach its node.
-    #[cfg(feature = "kubernetes")]
     pub(super) async fn remove_node_failed_create(
         &self,
         db: &Db,
         sandbox_id: SandboxId,
         created_at: time::OffsetDateTime,
-    ) -> bool {
-        let Some(kubernetes) = self.lifecycle.substrate.as_kubernetes() else {
-            return false;
-        };
+    ) -> Option<bool> {
+        use crate::controllers::substrate::SubstrateAdapter;
         let fence = sandbox_store::create::CreateRollbackFence {
             created_at,
             active_node_id: None,
@@ -1165,55 +1162,38 @@ impl SandboxController {
             activation_attempt_id: None,
             only_failed: true,
         };
-        let pod_deleted: Result<bool, String> = async {
-            let Some(record) = sandbox_store::get(db, sandbox_id)
+        let given_up: Result<bool, DbError> = async {
+            let row = sandbox_store::get(db, sandbox_id)
                 .await
-                .map_err(|error| error.to_string())?
-            else {
-                return Ok(false);
-            };
-            // The rollback that failed the create left its node as the target.
-            let Some(node_id) = record.target_node_id else {
-                return Ok(false);
-            };
-            if !sandbox_store::create::create_rollback_row_matches(&record, fence) {
-                return Ok(false);
-            }
-            // Its result is about releasing a `stopped` row's node, which a
-            // failed row never has, so the absence is read again below.
-            kubernetes
-                .delete_execution_with_no_active_execution(sandbox_id, node_id)
-                .await
-                .map_err(|error| error.to_string())?;
-            Ok(
-                sandbox_store::k8s_executions::active_execution_status(db, sandbox_id, 0)
-                    .await
-                    .map_err(|error| error.to_string())?
-                    .is_none(),
-            )
+                .map_err(sandbox_store_db_error)?;
+            Ok(row
+                .is_some_and(|row| sandbox_store::create::create_rollback_row_matches(&row, fence))
+                && sandbox_store::k8s_executions::active_execution_status(db, sandbox_id, 0)
+                    .await?
+                    .is_none()
+                && !sandbox_store::k8s_executions::inactive_pod_names(db, sandbox_id)
+                    .await?
+                    .is_empty())
         }
         .await;
-        match pod_deleted {
-            Ok(true) => {
-                self.rollback_created_sandbox_fenced(db, sandbox_id, fence)
-                    .await
-            }
-            Ok(false) => false,
+        match given_up {
+            Ok(true) => {}
+            Ok(false) => return None,
             Err(error) => {
-                tracing::warn!(%sandbox_id, %error, "failed to delete a failed create's pod; keeping its row");
-                false
+                tracing::warn!(%sandbox_id, %error, "failed to read a failed create before removing it");
+                return None;
             }
         }
-    }
-
-    #[cfg(not(feature = "kubernetes"))]
-    pub(super) async fn remove_node_failed_create(
-        &self,
-        _db: &Db,
-        _sandbox_id: SandboxId,
-        _created_at: time::OffsetDateTime,
-    ) -> bool {
-        false
+        // This delete takes whatever execution the sandbox has. It can't meet
+        // a new one: an execution claim locks the row and refuses `failed`.
+        if let Err(error) = self.lifecycle.substrate.delete_execution(sandbox_id).await {
+            tracing::warn!(%sandbox_id, %error, "failed to delete a failed create's pod; keeping its row");
+            return Some(false);
+        }
+        Some(
+            self.rollback_created_sandbox_fenced(db, sandbox_id, fence)
+                .await,
+        )
     }
 
     pub async fn list_responses(
@@ -2054,7 +2034,8 @@ impl SandboxController {
                     || (restore_operation_id.is_none()
                         && self
                             .remove_node_failed_create(db, sandbox_uuid, inserted_at)
-                            .await);
+                            .await
+                            .unwrap_or(false));
                 // With the row gone, this create did NOT leave node work
                 // converging (a timeout here failed the substrate's preserve
                 // check, e.g. the pod never scheduled), so strip any retry
@@ -2092,8 +2073,24 @@ impl SandboxController {
                 only_failed,
             }
         };
-        let rb_and_release =
-            |f, l| self.rollback_created_and_release_lease(db, outcome_sandbox_uuid, f, l);
+        // The node can give the create up after the substrate reported it, too.
+        let rb_and_release = |f, l| async move {
+            if restore_operation_id.is_none()
+                && let Some(removed) = self
+                    .remove_node_failed_create(db, outcome_sandbox_uuid, inserted_at)
+                    .await
+            {
+                if !removed {
+                    self.lifecycle
+                        .substrate
+                        .complete_activation_lease(outcome_sandbox_uuid, l)
+                        .await;
+                }
+                return removed;
+            }
+            self.rollback_created_and_release_lease(db, outcome_sandbox_uuid, f, l)
+                .await
+        };
         let complete_lease = |l| {
             self.lifecycle
                 .substrate

@@ -405,6 +405,7 @@ async fn a_create_its_node_failed_keeps_its_row_until_the_pod_delete_is_accepted
         kube_status, scripted_kube_client, substrate_with_store_and_client,
     };
     use hyper::http::{Method, StatusCode};
+    use pplx_space_db_test_fixtures::pg_test_db;
     use pplx_space_sandbox_store::k8s_executions::{
         claim::insert_creating_claim, inactive_pod_names,
     };
@@ -415,15 +416,6 @@ async fn a_create_its_node_failed_keeps_its_row_until_the_pod_delete_is_accepted
     let seed = async |lifecycle: &str, pod: &str, retired: bool| {
         let id = SandboxId::new();
         pplx_space_sandbox_test_fixtures::insert_unplaced_k8s_sandbox(pool, id, lifecycle).await?;
-        let node_id = NodeId::new();
-        insert_ready_worker_node(pool, node_id).await?;
-        sqlx::query(sql!(
-            "UPDATE sandboxes SET target_node_id = $2 WHERE id = $1"
-        ))
-        .bind(id)
-        .bind(node_id)
-        .execute(pool)
-        .await?;
         insert_creating_claim(pool, id, 1, pod, "space").await?;
         if retired {
             sqlx::query(sql!(
@@ -459,10 +451,11 @@ async fn a_create_its_node_failed_keeps_its_row_until_the_pod_delete_is_accepted
             .map(|row| row.lifecycle_changed_at))
     };
     let failed_at = changed_at().await?;
-    assert!(
-        !rejecting
+    assert_eq!(
+        rejecting
             .remove_node_failed_create(&dbh, id, created_at)
-            .await
+            .await,
+        Some(false)
     );
     assert!(
         !rejected.lock().unwrap().is_empty(),
@@ -474,10 +467,11 @@ async fn a_create_its_node_failed_keeps_its_row_until_the_pod_delete_is_accepted
     assert_eq!(inactive_pod_names(pool, id).await?, ["sbx-given-up"]);
 
     let (accepting, accepted) = controller(StatusCode::NOT_FOUND);
-    assert!(
+    assert_eq!(
         accepting
             .remove_node_failed_create(&dbh, id, created_at)
-            .await
+            .await,
+        Some(true)
     );
     assert_eq!(lifecycle(id).await?, None);
     assert!(
@@ -494,10 +488,21 @@ async fn a_create_its_node_failed_keeps_its_row_until_the_pod_delete_is_accepted
         ("creating", "sbx-owned", true),
     ] {
         let (id, created_at) = seed(stored, pod, retired).await?;
-        assert!(
-            !untouched
+        // An older retired execution doesn't make an active one removable.
+        sqlx::query(sql!(
+            "INSERT INTO sandbox_k8s_executions
+                    (sandbox_id, generation, pod_name, pod_namespace, state, active, terminated_at)
+             VALUES ($1, 0, $2, 'space', 'replaced', FALSE, clock_timestamp())"
+        ))
+        .bind(id)
+        .bind(format!("{pod}-older"))
+        .execute(pool)
+        .await?;
+        assert_eq!(
+            untouched
                 .remove_node_failed_create(&dbh, id, created_at)
-                .await
+                .await,
+            None
         );
         assert_eq!(lifecycle(id).await?.as_deref(), Some(stored));
     }

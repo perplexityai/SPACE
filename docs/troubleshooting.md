@@ -98,10 +98,12 @@ the pod, then the sandbox. If that create is gone, or can't delete the pod, the
 sandbox stays `failed`: delete it like any other failed sandbox.
 
 Older releases stored `created` instead. Nothing retries or ages out such a row,
-and the API reports it as `creating`. Upgrading doesn't change existing rows, and
-an internal API replica still on an older release can add more, so finish the
-rollout first. Then list the rows, 100 at a time. To read the next page, replace
-the zero UUID with the last `id` you got:
+and the API reports it as `creating`. Upgrading doesn't change existing rows,
+and an internal API replica still on an older release can add more, so finish
+the rollout first. A few rows can still reach `created` after that: a restart
+the worker gave up, or a create that a drain or a timeout had already failed
+when the worker's report arrived. List the rows, 100 at a time. To read the next
+page, replace the zero UUID with the last `id` you got:
 
 ```sql
 SELECT s.id, 'sbx_' || s.id AS sandbox_id, s.org_id, s.lifecycle_changed_at,
@@ -123,20 +125,21 @@ SELECT s.id, 'sbx_' || s.id AS sandbox_id, s.org_id, s.lifecycle_changed_at,
  LIMIT 100;
 ```
 
-A row with one execution and no snapshot is most likely a create that never ran,
-but that isn't proof. Any other row may be a stopped or suspended sandbox whose
-restart failed, with data its owner still wants. Get the owner's agreement before
-you delete any of them.
+`executions` and `has_snapshot` help the owner recognize a sandbox, but no value
+of them proves that a create never ran. Any row may be a sandbox whose restart
+failed, with data its owner still wants. Get the owner's agreement before you
+delete any of them.
 
 A `created` sandbox can still be started, and a delete doesn't check that it is
 still the one you listed. Have the owner stop using it first, then run the query
 again for that `id` alone, and delete it only if the row still comes back with
-the same `lifecycle_changed_at` and `executions`. Then send
-`DELETE /v1/sandboxes/{sandbox_id}` with an `Idempotency-Key`. The delete tries to
+the same `lifecycle_changed_at` and `executions`. Then send `DELETE
+/v1/sandboxes/{sandbox_id}` with an `Idempotency-Key`. The delete tries to
 remove a pod that remains, but it can succeed without doing so, and it drops the
 only record of the pod's name. Note `pod_name` from the row's
-`sandbox_k8s_executions` first, and check afterwards that the pod is gone. Don't delete the rows in SQL. On a shared deployment, get a
-cluster administrator's approval of the list first.
+`sandbox_k8s_executions` first, wait for the delete operation to finish, and
+check that the pod is gone. Don't delete the rows in SQL. On a shared
+deployment, get a cluster administrator's approval of the list first.
 
 ## A sandbox quarantined after an interrupted suspend
 
