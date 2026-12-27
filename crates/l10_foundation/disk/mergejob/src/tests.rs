@@ -198,6 +198,9 @@ async fn a_clear_with_no_answer_raises_the_alarm() {
         .map(|pair| (pair[1] - pair[0]).as_secs() / 60)
         .collect();
     assert_eq!(gaps[..6], [2, 3, 5, 9, 16, 16]);
+    // And it never stops: the two hours hold this many gaps, each of the most.
+    assert!(gaps.len() >= 10, "{gaps:?}");
+    assert!(gaps[4..].iter().all(|gap| *gap == 16), "{gaps:?}");
     assert_eq!(world.times(one, Call::Build).len(), 1);
 }
 
