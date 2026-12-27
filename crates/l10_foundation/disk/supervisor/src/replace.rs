@@ -392,6 +392,14 @@ impl Supervisor {
                 .await;
             if !matches!(rested, Ok(Rested::AtRest | Rested::HoldsWrites)) {
                 tracing::warn!(%volume, ?rested, "a rest that was asked for did not end");
+                // No endpoint stays for a program that can be at rest.
+                if let Ok(Some(now)) = self.inner.read(volume).await
+                    && now.rest_asked
+                    && now.phase == Phase::Serving
+                {
+                    let serve = (now.device_id, now.owner_tag);
+                    self.inner.note(volume, serve, VolumeState::Stopping);
+                }
             }
         }
     }
@@ -643,18 +651,22 @@ impl Inner {
             let replaced = dir.replace(&before.identity(), Replace::Attach(new));
             replaced.map(drop)
         };
-        if !same_file {
+        if same_file {
+            // The record can have the new tag before the entry does, and a
+            // failure told in between is marked on that record.
+            self.may_be_again(volume, serve, next_tag);
+        } else {
             self.new_write().insert(volume);
         }
         let changed = self.change(&writing, volume, false, replace).await;
         self.new_write().remove(&volume);
+        self.at(Step::AttachWritten).await;
         // Also after a failed change: the new record can be there then.
         if same_file {
             match self.read(volume).await {
                 Ok(Some(now)) if now.owner_tag != serve.1 => {
                     self.note_again(volume, serve, (now.device_id, now.owner_tag));
                 }
-                Err(_) => self.may_be_again(volume, serve, next_tag),
                 _ => {}
             }
         }

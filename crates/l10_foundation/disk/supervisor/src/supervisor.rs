@@ -225,6 +225,8 @@ pub(crate) enum Step {
     RestRecorded,
     ReplaceChecked,
     ReplaceRecorded,
+    /// The record of a new attach is written and its entry has not moved.
+    AttachWritten,
     FailedStartEnded,
 }
 
@@ -2342,6 +2344,11 @@ impl Supervisor {
                             return Err(refused(Why::NotLive));
                         }
                     };
+                    // A program that was told to rest can answer as healthy
+                    // and take no write: only the end of the rest says which.
+                    if record.rest_asked {
+                        return Err(refused(Why::RestPending));
+                    }
                     // The device is held before anyone reads the endpoint.
                     inner.keep(volume, hold);
                     inner.note(volume, serve, VolumeState::Serving(endpoint.clone()));

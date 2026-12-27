@@ -435,6 +435,8 @@ impl Supervisor {
         }
         inner.at(Step::SyncJoins).await;
         let Some(mut job) = Inner::join(inner, volume, hold, serve) else {
+            // A close lets no sync in, and the call says so.
+            inner.usable()?;
             return Ok(Synced::NotInTime);
         };
         let ran = match within(deadline, job.wait_for(Option::is_some)).await {

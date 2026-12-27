@@ -367,7 +367,10 @@ pub enum Why {
     /// The record stops, is of another serve and is not at rest. Its write
     /// file may hold writes, so no serve takes its place.
     NotAtRest,
-    /// A start failed and its record does not have the mark yet: ask again.
+    /// A rest has not ended. A start failed and its record does not have
+    /// the mark yet: ask again. Or a program was asked to come to rest and
+    /// the record says neither that it did nor that it holds writes: call
+    /// [`Supervisor::rest`] again.
     RestPending,
     /// A layer that the call would leave with no copy is not stored: for a
     /// forget, one with no key; for a removal of the write file and for a new

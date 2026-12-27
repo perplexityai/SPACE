@@ -122,7 +122,10 @@ own process as a library.
   by a sync and the same steps, so a `rest` that got no good answer is also
   finished then. `start` does this for one volume after another, so each such
   volume can make it up to `control_limit` longer, plus its record writes.
-  It is never read as rest. An older build refuses a record
+  It is never read as rest. While the record has it, a serve whose program
+  answers as healthy is refused as `Why::RestPending`: `rest` ends it. A rest
+  that `start` cannot finish leaves the volume with no endpoint. An older
+  build refuses a record
   that has it, so a node is not rolled back across it.
 - A serve of a record at rest takes its place, after the host said that the
   program is gone and the old device was ended. The device ID stays, the tag
@@ -340,6 +343,10 @@ limit means no limit.
   to hear it: the record says `writes_in_doubt`, the volume reads as a failed
   flush from then on, and no save of it is called good. Such a volume is not
   brought back to good, also when the sync later ends well.
+- When `close` cannot write `writes_in_doubt` for a sync that still runs, it
+  names the volume in its `CloseError` and takes no later write, so a repeat
+  cannot write it either. No successor learns of that sync: the caller must
+  not hand the volume over, and has to arrange its recovery.
 - What a guest sees when its volume fails, and while a flush waits, is not
   shown.
 - A sync error that comes between the end of one supervisor and the open of

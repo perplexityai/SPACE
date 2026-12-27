@@ -3039,3 +3039,102 @@ async fn a_sync_that_comes_to_its_device_during_or_after_a_confirm_does_not_run(
         assert_eq!(rig.sync.syncs.asked.load(SeqCst), 1, "{stopped_at:?}");
     }
 }
+
+#[tokio::test]
+async fn a_flush_failure_told_between_a_new_attach_and_its_entry_is_on_disk() {
+    let rig = Rig::new();
+    let (supervisor, _) = rig.start().await;
+    let spec = rig.spec(1);
+    supervisor.serve(spec.clone()).await.unwrap();
+    supervisor.stop(spec.id, StopMode::Forced).await.unwrap();
+    let record = rig.record(spec.id).unwrap();
+    let dir = RecordDir::open(&rig.config.directory_of(spec.id)).unwrap();
+    dir.rest(&record.identity(), record.write.id).unwrap();
+    let mut again = next(&rig, &spec, 3001);
+    again.write = spec.write.clone();
+    again.bind_counter += 1;
+    let reached = stop_at(&supervisor, Cut::AttachWritten);
+    let one = supervisor.clone();
+    let attach = tokio::spawn(async move { one.serve(again).await });
+    reached.notified().await;
+    *lock(&supervisor.inner.stop_at) = None;
+    let (two, volume) = (supervisor.clone(), spec.id);
+    let told = tokio::spawn(async move { two.fail_flush(volume).await });
+    idle().await;
+    // A supervisor that starts now must read the failure.
+    let mark = rig.config.directory_of(volume).join("flush-failed");
+    assert!(mark.exists());
+    supervisor.inner.go.notify_one();
+    attach.await.unwrap().unwrap_err();
+    told.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn a_sync_that_a_close_keeps_from_its_device_says_closed() {
+    let rig = Rig::new();
+    let (supervisor, _) = rig.start().await;
+    let spec = rig.spec(1);
+    supervisor.serve(spec.clone()).await.unwrap();
+    let sync = sync_before_it_joins(&supervisor, spec.id).await;
+    supervisor.close().await.unwrap();
+    supervisor.inner.go.notify_one();
+    let synced = sync.await.unwrap();
+    assert!(matches!(synced, Err(Error::Closed)), "{synced:?}");
+}
+
+/// Takes a [`too_deep`] directory out of its volume. A removal would hold a
+/// descriptor for each level, too many beside the other tests.
+fn move_aside(rig: &Rig, top: &std::path::Path) {
+    let aside = rig.config.volumes_root.with_file_name("moved-aside");
+    std::fs::rename(top, aside).unwrap();
+}
+
+/// A directory deeper than the look for mounts goes, so that the look of a
+/// rest fails after the program came to rest.
+fn too_deep(rig: &Rig, volume: Uuid) -> std::path::PathBuf {
+    let top = rig.config.directory_of(volume).join("d");
+    let mut deep = top.clone();
+    deep.extend(std::iter::repeat_n("d", 600));
+    std::fs::create_dir_all(deep).unwrap();
+    top
+}
+
+#[tokio::test]
+async fn a_program_that_was_told_to_rest_is_not_served_until_the_rest_ends() {
+    let rig = Rig::new();
+    let (supervisor, _) = rig.start().await;
+    let spec = rig.spec(1);
+    supervisor.serve(spec.clone()).await.unwrap();
+    let top = too_deep(&rig, spec.id);
+    supervisor.rest(spec.id, 10 * SECOND).await.unwrap_err();
+    let served = supervisor.serve(spec.clone()).await;
+    assert_eq!(why(served), Some(Why::RestPending));
+    move_aside(&rig, &top);
+    let rested = supervisor.rest(spec.id, 10 * SECOND).await.unwrap();
+    assert_eq!(rested, Rested::AtRest);
+}
+
+/// The same after a restart, where the start cannot finish the rest: also
+/// no endpoint that was found at the start is left.
+#[tokio::test]
+async fn a_rest_that_the_start_cannot_finish_leaves_no_endpoint() {
+    for asks_program in [true, false] {
+        let rig = Rig::new();
+        let (_first, spec) = gone_at(&rig, Cut::RestIntended).await;
+        let top = asks_program.then(|| too_deep(&rig, spec.id));
+        if !asks_program {
+            let word = || says(MgrPhase::Serving, 7, 100);
+            *lock(&rig.control.script) = Some(VecDeque::from([word(), word(), Step::Fails]));
+        }
+        let (next, _) = rig.start().await;
+        *lock(&rig.control.script) = None;
+        assert_eq!(next.endpoint(spec.id), None, "{asks_program}");
+        let served = next.serve(spec.clone()).await;
+        assert_eq!(why(served), Some(Why::RestPending), "{asks_program}");
+        if let Some(top) = top {
+            move_aside(&rig, &top);
+        }
+        let rested = next.rest(spec.id, 10 * SECOND).await.unwrap();
+        assert_eq!(rested, Rested::AtRest, "{asks_program}");
+    }
+}
