@@ -133,6 +133,35 @@ pub fn set_pool_template(conn: &Connection, id: &str, pool_template: Option<&str
     Ok(())
 }
 
+/// Mark a sandbox that boots as a Kubernetes warm-pool slot, before it can
+/// start. It isn't its user's until [`claim_pool_slot`]. Kubernetes slots don't
+/// set `pool_template`, which marks the pools this node claims from itself.
+pub fn mark_unclaimed_pool_slot(conn: &Connection, id: &str) -> Result<()> {
+    conn.execute(
+        "UPDATE sandboxes SET unclaimed_pool_slot = 1 WHERE id = ?1",
+        [id],
+    )?;
+    Ok(())
+}
+
+/// Record that a warm-pool slot was claimed. True if it was unclaimed.
+pub fn claim_pool_slot(conn: &Connection, id: &str) -> Result<bool> {
+    // Every control-plane wake asks; only a slot's first one takes the write lock.
+    let unclaimed: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sandboxes WHERE id = ?1 AND unclaimed_pool_slot = 1)",
+        [id],
+        |row| row.get(0),
+    )?;
+    if !unclaimed {
+        return Ok(false);
+    }
+    let claimed = conn.execute(
+        "UPDATE sandboxes SET unclaimed_pool_slot = 0 WHERE id = ?1 AND unclaimed_pool_slot = 1",
+        [id],
+    )?;
+    Ok(claimed == 1)
+}
+
 fn restore_pool_donor(
     conn: &Connection,
     sandbox_id: SandboxId,
