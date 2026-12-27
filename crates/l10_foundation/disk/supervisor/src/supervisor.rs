@@ -392,7 +392,8 @@ pub(crate) struct Inner {
     started: OnceCell<StartReport>,
     #[cfg(test)]
     pub(crate) before_removal: Mutex<Option<Hook>>,
-    /// Set by a test: the sync of a deleted volume's tree fails.
+    /// Set by a test: the sync of a deleted volume's tree fails, and so does
+    /// the sync of a directory whose record says the doubt already.
     #[cfg(test)]
     pub(crate) fail_tree_sync: AtomicBool,
     /// The volumes whose failed start is about to get the mark.
@@ -928,13 +929,32 @@ impl Inner {
             // No serve has the write file of that sync after it.
             None => return Ok(true),
         };
-        if !covered || record.writes_in_doubt {
-            return Ok(covered);
+        if !covered {
+            return Ok(false);
+        }
+        // The mark can be there with its sync still to come, or failed: a
+        // host crash would then bring back the record without it.
+        if record.writes_in_doubt {
+            self.sync_directory_of(volume).await?;
+            return Ok(true);
         }
         let writing = self.writing_failure().await?;
         let doubt = move |dir: &RecordDir| dir.set_writes_in_doubt(&record.identity());
         self.change(&writing, volume, false, doubt).await?;
         Ok(true)
+    }
+
+    /// Syncs the volume's directory, which writes nothing: also a close that
+    /// takes no more writes may do it.
+    async fn sync_directory_of(&self, volume: Uuid) -> Result<(), Error> {
+        #[cfg(test)]
+        if self.fail_tree_sync.load(SeqCst) {
+            let source = io::Error::other("a test failed this sync");
+            return Err(Error::Directory { volume, source });
+        }
+        let directory = self.config.directory_of(volume);
+        let synced = blocking(move || std::fs::File::open(directory)?.sync_all()).await?;
+        synced.map_err(|source| Error::Directory { volume, source })
     }
 
     /// Begins, for each volume with a failed flush that its record may not

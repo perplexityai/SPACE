@@ -2581,3 +2581,18 @@ fn a_close_cut_while_it_reads_for_the_doubt_names_the_volume() {
 fn a_close_cut_at_its_first_read_for_the_doubt_names_every_volume() {
     close_while_no_record_can_be_read(2);
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_repeat_of_a_close_syncs_the_doubt_that_it_finds_before_it_is_good() {
+    let rig = Rig::new();
+    let (supervisor, spec) = served(&rig).await;
+    rig.sync.syncs.held.store(true, SeqCst);
+    let call = syncing(&rig, &supervisor, spec.id, 1).await;
+    supervisor.close().await.unwrap();
+    supervisor.inner.fail_tree_sync.store(true, SeqCst);
+    let repeat = supervisor.close().await.unwrap_err();
+    assert_eq!(repeat.unrecorded, [spec.id]);
+    supervisor.inner.fail_tree_sync.store(false, SeqCst);
+    supervisor.close().await.unwrap();
+    call.abort();
+}
