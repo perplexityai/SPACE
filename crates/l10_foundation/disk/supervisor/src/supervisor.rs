@@ -222,6 +222,8 @@ pub(crate) enum Step {
     RestAsked,
     /// The first of the two writes of a rest is made.
     RestUnconfirmed,
+    /// The second write of a rest has ended.
+    RestConfirmed,
     RestRecorded,
     ReplaceChecked,
     ReplaceRecorded,
@@ -1475,8 +1477,28 @@ impl Inner {
     /// for a volume with no open device, one open, all within one control
     /// limit.
     async fn live(&self, volume: Uuid, record: &Record) -> Result<(Endpoint, Arc<Hold>), NotLive> {
+        self.live_until(volume, record, None).await
+    }
+
+    /// [`Inner::live`], ended at `deadline` when that comes before the
+    /// control limit.
+    async fn live_until(
+        &self,
+        volume: Uuid,
+        record: &Record,
+        deadline: Option<Instant>,
+    ) -> Result<(Endpoint, Arc<Hold>), NotLive> {
+        let limit = self.config.control_limit;
+        let left = deadline.map_or(limit, |deadline| {
+            deadline
+                .saturating_duration_since(Instant::now())
+                .min(limit)
+        });
+        if left.is_zero() {
+            return Err(NotLive::Other(NO_ANSWER.to_owned()));
+        }
         let checks = self.live_checks(volume, record);
-        let checked = within(after(self.config.control_limit), checks).await;
+        let checked = within(after(left), checks).await;
         checked.unwrap_or_else(|| Err(NotLive::Other(NO_ANSWER.to_owned())))
     }
 
@@ -1515,14 +1537,19 @@ impl Inner {
 
     /// Opens the device of a volume whose rest was asked and that holds
     /// none, with the checks of the open, so that a repeat of the rest can
-    /// sync it. No endpoint is answered for it. The caller holds the
-    /// volume's lock.
-    pub(crate) async fn hold_again(&self, volume: Uuid, record: &Record) {
+    /// sync it. No endpoint is answered for it. The checks end at
+    /// `deadline`. The caller holds the volume's lock.
+    pub(crate) async fn hold_again(
+        &self,
+        volume: Uuid,
+        record: &Record,
+        deadline: Option<Instant>,
+    ) {
         let held = |entry: &Entry| entry.held.is_some();
         if self.entries().get(&volume).is_none_or(held) {
             return;
         }
-        match self.live(volume, record).await {
+        match self.live_until(volume, record, deadline).await {
             Ok((_, hold)) => self.keep(volume, hold),
             Err(NotLive::FlushFailed) => self.hear(volume, (record.device_id, record.owner_tag)),
             Err(NotLive::Other(why)) => {
@@ -1532,15 +1559,16 @@ impl Inner {
     }
 
     /// Answers the endpoint again for a program that said it holds writes,
-    /// when the open kept it back. The caller holds the volume's lock.
-    pub(crate) async fn give_back(&self, volume: Uuid, record: &Record) {
+    /// when the open kept it back. Only a serving record gets one, and the
+    /// checks end at `deadline`. The caller holds the volume's lock.
+    pub(crate) async fn give_back(&self, volume: Uuid, record: &Record, deadline: Option<Instant>) {
         let serve = (record.device_id, record.owner_tag);
         let kept_back =
             |entry: &Entry| matches!(entry.state, VolumeState::Stopping | VolumeState::Lost);
-        if !self.entries().get(&volume).is_some_and(kept_back) {
+        if record.phase != Phase::Serving || !self.entries().get(&volume).is_some_and(kept_back) {
             return;
         }
-        match self.live(volume, record).await {
+        match self.live_until(volume, record, deadline).await {
             // A failure noted meanwhile is recorded by its own path.
             Ok(_) if self.flush_failed(volume, serve) => {}
             Ok((endpoint, hold)) => {
@@ -1804,7 +1832,7 @@ impl Inner {
     /// moves to failed, not to stopping, and gets no mark. `held` is the
     /// volume's lock.
     pub(crate) async fn bring_up(
-        &self,
+        self: &Arc<Self>,
         held: impl Sized + Send,
         volume: Uuid,
         record: Record,

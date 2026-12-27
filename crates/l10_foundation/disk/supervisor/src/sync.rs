@@ -603,7 +603,17 @@ impl Supervisor {
     /// can fail or wait, so an error of this call does not forget it. It is
     /// of the serve at the time of the call: one that replaced it gets
     /// nothing, and with none then, a later one is [`Error::NoRecord`].
-    pub async fn fail_flush(&self, volume: Uuid) -> Result<(), Error> {
+    ///
+    /// Crate-private: a caller outside could report after the last look of a
+    /// rest, and the first one brings the rule for that.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "no caller yet; it could report after a rest looked"
+        )
+    )]
+    pub(crate) async fn fail_flush(&self, volume: Uuid) -> Result<(), Error> {
         Self::own(self.clone().fail_flush_now(volume)).await
     }
 

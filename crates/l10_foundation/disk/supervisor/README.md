@@ -178,6 +178,11 @@ own process as a library.
   it waits for the volume, so it is there after a restart and no rest is
   confirmed past it. A new attach with a new write file that is writing its
   record gets none: the failure is of the write file that goes.
+  The second write of a rest's mark asks once more for a failure noted in
+  memory, under the record's lock and before its rename, and writes the
+  `flush-failed` mark instead when there is one. `fail_flush` is private to
+  the crate: a rest waits for its own syncs, but it cannot wait for a report
+  from a caller, so the first such caller has to bring the rule for one.
 - After a good sync, `sync_device` asks the program for its health, for at most
   one second: a program that could not write the mark says it only there. A
   sync is done only when that health says that no flush had failed. With no
@@ -397,10 +402,6 @@ limit means no limit.
   Nothing tries it again, also when the mounts can be read again: the same
   spec is refused as `Why::Ended`, another as `Why::NotAtRest`, and `forget`
   is the way out.
-- A flush failure that is noted while the second write of a rest's mark runs
-  is taken back by the same supervisor. When the process ends after that write
-  and before the failure or the take-back is on disk, the record says at rest
-  and has no failure.
 - The mount cases were run with bind mounts of directories in a mount
   namespace of the test's own. A mounted file and other kinds of mount have no
   test here. A mount of another mount namespace is not seen.

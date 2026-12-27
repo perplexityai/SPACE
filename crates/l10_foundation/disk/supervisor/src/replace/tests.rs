@@ -19,7 +19,7 @@ use crate::control::{MgrPhase, RestAnswer};
 use crate::stand_in::{BOOT, How, Rig, Step, device, lock, says};
 use crate::supervisor::{Step as Cut, UNLOOKABLE};
 use crate::sweep::KeptReason;
-use crate::{Error, Found, SealSync, StopMode, Supervisor, Synced, VolumeSpec, Why};
+use crate::{Error, Found, SealSync, StopMode, Supervisor, Synced, VolumeSpec, VolumeState, Why};
 
 const SECOND: Duration = Duration::from_secs(1);
 
@@ -2846,15 +2846,16 @@ async fn a_rest_waits_for_a_sync_in_flight_after_the_device_is_let_go() {
     let spec = rig.spec(1);
     supervisor.serve(spec.clone()).await.unwrap();
     rig.sync.syncs.held.store(true, SeqCst);
-    let reached = stop_at(&supervisor, Cut::RestAsked);
     let (one, volume) = (supervisor.clone(), spec.id);
     let rest = tokio::spawn(async move { one.rest(volume, 10 * SECOND).await });
     while rig.sync.syncs.asked.load(SeqCst) < 1 {
         tokio::task::yield_now().await;
     }
-    let two = supervisor.clone();
-    let sync = tokio::spawn(async move { two.sync_device(volume, Duration::MAX).await });
+    // The second sync is behind the first before the rest takes no new one.
+    let sync = sync_before_it_joins(&supervisor, volume).await;
+    supervisor.inner.go.notify_one();
     settle().await;
+    let reached = stop_at(&supervisor, Cut::RestAsked);
     // The sync of the rest ends well; the one behind it hangs.
     rig.sync.syncs.release.notify_one();
     reached.notified().await;
@@ -3209,4 +3210,141 @@ async fn a_rest_that_the_start_cannot_finish_leaves_no_endpoint() {
         let rested = next.rest(spec.id, 10 * SECOND).await.unwrap();
         assert_eq!(rested, Rested::AtRest, "{asks_program}");
     }
+}
+
+/// A failure that is only noted in memory when the second write of the mark
+/// comes, as one whose report has not made its mark yet. What a process that
+/// ends right after that write leaves is read before the take-back.
+#[tokio::test]
+async fn a_failure_noted_before_the_confirm_is_in_place_is_marked_and_the_record_gets_no_rest() {
+    let rig = Rig::new();
+    let (supervisor, _) = rig.start().await;
+    let spec = rig.spec(1);
+    supervisor.serve(spec.clone()).await.unwrap();
+    let volume = spec.id;
+    let record = rig.record(volume).unwrap();
+    let serve = (record.device_id, record.owner_tag);
+    let reached = stop_at(&supervisor, Cut::RestUnconfirmed);
+    let one = supervisor.clone();
+    let rest = tokio::spawn(async move { one.rest(volume, SECOND).await });
+    reached.notified().await;
+    let left = Arc::new(std::sync::Mutex::new(None));
+    let directory = rig.config.directory_of(volume);
+    let (other, seen) = (supervisor.clone(), Arc::clone(&left));
+    before_the_next_change(&supervisor, move || {
+        other.inner.note_flush_failed(volume, serve);
+        let (directory, seen) = (directory.clone(), Arc::clone(&seen));
+        before_the_next_change(&other, move || {
+            let bytes = std::fs::read(directory.join(RECORD_FILE)).unwrap();
+            let text = String::from_utf8(bytes).unwrap();
+            let marked = directory.join(FLUSH_FAILED_FILE).exists();
+            *lock(&seen) = Some((text, marked));
+        });
+    });
+    *lock(&supervisor.inner.stop_at) = None;
+    supervisor.inner.go.notify_one();
+    let rested = rest.await.unwrap().unwrap();
+    assert_eq!(rested, Rested::Failed(FailReason::FlushFailed));
+    let (text, marked) = lock(&left).take().unwrap();
+    assert!(marked, "{text}");
+    // The record is the one of the first write: a false flag is left out.
+    assert!(text.contains("\"rest_unconfirmed\":true"), "{text}");
+    assert!(!text.contains("\"at_rest\":true"), "{text}");
+}
+
+/// A report that comes after the second write of the mark still leaves its
+/// own mark over the rest, before the volume is free for it.
+#[tokio::test]
+async fn a_failure_reported_after_the_confirm_is_in_place_is_marked_over_the_rest() {
+    let rig = Rig::new();
+    let (supervisor, _) = rig.start().await;
+    let spec = rig.spec(1);
+    supervisor.serve(spec.clone()).await.unwrap();
+    let volume = spec.id;
+    let reached = stop_at(&supervisor, Cut::RestConfirmed);
+    let one = supervisor.clone();
+    let rest = tokio::spawn(async move { one.rest(volume, 10 * SECOND).await });
+    reached.notified().await;
+    let one = supervisor.clone();
+    let told = tokio::spawn(async move { one.fail_flush(volume).await });
+    let mark = rig.config.directory_of(volume).join(FLUSH_FAILED_FILE);
+    for _ in 0..500 {
+        if mark.exists() {
+            break;
+        }
+        tokio::time::sleep(SECOND / 100).await;
+    }
+    assert!(mark.exists());
+    assert!(rig.record(volume).unwrap().at_rest);
+    *lock(&supervisor.inner.stop_at) = None;
+    supervisor.inner.go.notify_one();
+    let rested = rest.await.unwrap().unwrap();
+    assert_eq!(rested, Rested::Failed(FailReason::FlushFailed));
+    told.await.unwrap().unwrap();
+    let record = rig.record(volume).unwrap();
+    assert_eq!(record.phase, Phase::Failed(FailReason::FlushFailed));
+}
+
+#[tokio::test]
+async fn a_rest_that_holds_no_device_does_not_look_for_one_past_its_limit() {
+    let mut rig = Rig::new();
+    rig.config.control_limit = 30 * SECOND;
+    let (_first, spec) = gone_at(&rig, Cut::RestIntended).await;
+    *lock(&rig.control.script) = Some(VecDeque::from([Step::Fails, Step::Fails]));
+    let (next, _) = rig.start().await;
+    // Every later call hangs.
+    *lock(&rig.control.script) = Some(VecDeque::new());
+    let rest = next.rest(spec.id, SECOND / 5);
+    let rested = tokio::time::timeout(5 * SECOND, rest).await;
+    let rested = rested.expect("the rest still waits").unwrap();
+    assert_eq!(rested, Rested::NotInTime);
+    assert_eq!(next.endpoint(spec.id), None);
+}
+
+#[tokio::test]
+async fn a_program_that_holds_writes_is_not_looked_at_past_the_limit_of_the_rest() {
+    let mut rig = Rig::new();
+    rig.config.control_limit = 30 * SECOND;
+    let (_first, spec) = gone_at(&rig, Cut::RestIntended).await;
+    *lock(&rig.control.script) = Some(VecDeque::from([Step::Fails, Step::Fails]));
+    let (next, _) = rig.start().await;
+    // The device is opened, the program holds writes, and then says nothing.
+    let holds = Step::Rests(RestAnswer::HoldsWrites);
+    let answers = [
+        says(MgrPhase::Serving, 7, 100),
+        says(MgrPhase::Serving, 7, 100),
+        holds,
+    ];
+    *lock(&rig.control.script) = Some(VecDeque::from(answers));
+    let rest = next.rest(spec.id, SECOND);
+    let rested = tokio::time::timeout(5 * SECOND, rest).await;
+    let rested = rested.expect("the rest still waits").unwrap();
+    assert_eq!(rested, Rested::HoldsWrites);
+    assert_eq!(next.endpoint(spec.id), None);
+}
+
+#[tokio::test]
+async fn a_record_that_is_not_serving_gets_no_endpoint_back_from_a_program_that_holds_writes() {
+    let rig = Rig::new();
+    let (supervisor, _) = rig.start().await;
+    let spec = rig.spec(1);
+    supervisor.serve(spec.clone()).await.unwrap();
+    let volume = spec.id;
+    let record = rig.record(volume).unwrap();
+    let serve = (record.device_id, record.owner_tag);
+    // As a stop that moved the record and did not end the program.
+    let dir = RecordDir::open(&rig.config.directory_of(volume)).unwrap();
+    dir.set_phase(&record.identity(), Phase::Stopping).unwrap();
+    supervisor.inner.note(volume, serve, VolumeState::Stopping);
+    let holds = Step::Rests(RestAnswer::HoldsWrites);
+    // Every check of a serving program would pass.
+    let answers = [
+        holds,
+        says(MgrPhase::Serving, 7, 100),
+        says(MgrPhase::Serving, 7, 100),
+    ];
+    *lock(&rig.control.script) = Some(VecDeque::from(answers));
+    let rested = supervisor.rest(volume, SECOND).await.unwrap();
+    assert_eq!(rested, Rested::HoldsWrites);
+    assert_eq!(supervisor.endpoint(volume), None);
 }

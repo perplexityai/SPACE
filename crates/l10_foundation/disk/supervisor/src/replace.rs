@@ -1,6 +1,7 @@
 //! The rest of a volume, the record of its next attach in this boot, and
 //! the way back for one whose flush is not known.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use pplx_space_disk_record::{
@@ -177,7 +178,7 @@ impl Supervisor {
             }
             (record, None) => {
                 if record.rest_asked {
-                    inner.hold_again(volume, &record).await;
+                    inner.hold_again(volume, &record, deadline).await;
                 }
                 (record.device_id, record.owner_tag)
             }
@@ -264,7 +265,7 @@ impl Supervisor {
                 let identity = record.clone();
                 let undo = move |dir: &RecordDir| dir.set_rest_asked(&identity.identity(), false);
                 inner.change(&writing, volume, false, undo).await?;
-                inner.give_back(volume, &record).await;
+                inner.give_back(volume, &record, deadline).await;
                 return Ok(Rested::HoldsWrites);
             }
             Some(Ok(RestAnswer::Resting { write })) => write,
@@ -431,7 +432,7 @@ impl Inner {
     /// look found a failure: the record then says failed. The caller holds
     /// the volume's lock, and a busy record is asked again until `until`.
     async fn mark_rest(
-        &self,
+        self: &Arc<Self>,
         writing: &Gate<'_>,
         volume: Uuid,
         record: &Record,
@@ -454,10 +455,16 @@ impl Inner {
             }
         }
         if !self.flush_failed(volume, serve) {
-            let of = record.clone();
-            let second = move |dir: &RecordDir| dir.confirm_rest(&of.identity(), write);
+            let (of, inner) = (record.clone(), Arc::clone(self));
+            // Asked under the record's lock: a failure noted by then is on
+            // disk before the rest could be.
+            let second = move |dir: &RecordDir| {
+                let noted = || inner.flush_failed(volume, serve);
+                dir.confirm_rest(&of.identity(), write, noted)
+            };
             let written = self.while_busy(writing, volume, until, second).await;
-            // One can be noted while that write runs: the mark is then taken
+            self.at(Step::RestConfirmed).await;
+            // One can be noted after that write: the mark is then taken
             // back before anyone is told of it.
             if !self.flush_failed(volume, serve) {
                 written?;
@@ -533,7 +540,7 @@ impl Inner {
     /// A record that cannot get the mark stays without it, and the next
     /// attach is refused. `true` when the record got the mark.
     pub(crate) async fn rest_failed_start(
-        &self,
+        self: &Arc<Self>,
         held: impl Sized + Send,
         volume: Uuid,
         record: &Record,
@@ -552,7 +559,7 @@ impl Inner {
     }
 
     async fn mark_failed_start(
-        &self,
+        self: &Arc<Self>,
         held: impl Sized + Send,
         volume: Uuid,
         record: &Record,

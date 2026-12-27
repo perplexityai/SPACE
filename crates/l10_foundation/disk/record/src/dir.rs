@@ -187,6 +187,11 @@ impl RecordDir {
         if !record.is_some_and(|record| !record.deleted && ours(&record)) {
             return Ok(());
         }
+        self.make_mark()
+    }
+
+    /// [`RecordDir::mark_flush_failed`] for a caller that holds the lock.
+    fn make_mark(&self) -> Result<(), RecordError> {
         // Any entry with the name is the mark.
         if !self.flush_marked()? {
             let flags = OFlag::O_WRONLY | OFlag::O_CREAT;
@@ -469,14 +474,19 @@ impl RecordDir {
     }
 
     /// The second step: the caller has looked again and found no failed
-    /// flush. A record that is at rest already is a repeat. One without the
+    /// flush. `noted` says whether one was noted all the same and has no
+    /// mark yet. It is asked under the lock, with the new record written
+    /// and not yet in place. When it says yes, the mark is made under the
+    /// same lock, the record stays, and the call is
+    /// [`RecordError::VolumeFailed`]. A record that is at rest already is a repeat. One without the
     /// first step is [`RecordError::NotAtRest`].
     pub fn confirm_rest(
         &self,
         old: &Identity<'_>,
         expected_write: Uuid,
+        noted: impl FnMut() -> bool,
     ) -> Result<(), RecordError> {
-        self.change(old, |record| {
+        let step = |record: &mut Record| {
             if let Phase::Failed(reason) = record.phase {
                 return Err(RecordError::VolumeFailed(reason));
             }
@@ -491,8 +501,9 @@ impl RecordDir {
             record.at_rest = true;
             record.rest_unconfirmed = false;
             Ok(())
-        })
-        .map(drop)
+        };
+        let mut noted = noted;
+        self.change_unless(old, step, Some(&mut noted)).map(drop)
     }
 
     /// Replaces the record in one rename, under the lock, and returns the
@@ -960,6 +971,18 @@ impl RecordDir {
         identity: &Identity<'_>,
         step: impl FnOnce(&mut Record) -> Result<(), RecordError>,
     ) -> Result<Record, RecordError> {
+        self.change_unless(identity, step, None)
+    }
+
+    /// [`RecordDir::change`], which leaves the mark of a failed flush in
+    /// place of its write when `noted` says at the last moment that one
+    /// failed.
+    fn change_unless(
+        &self,
+        identity: &Identity<'_>,
+        step: impl FnOnce(&mut Record) -> Result<(), RecordError>,
+        mut noted: Option<&mut dyn FnMut() -> bool>,
+    ) -> Result<Record, RecordError> {
         let _lock = self.lock()?;
         let (before, replaced) = self.load_after()?.ok_or(RecordError::NoRecord)?;
         identity.check(&before)?;
@@ -969,9 +992,23 @@ impl RecordDir {
         let mut after = before.clone();
         step(&mut after)?;
         if after == before {
+            if noted.is_some_and(|noted| noted()) {
+                self.make_mark()?;
+                return Err(RecordError::VolumeFailed(FailReason::FlushFailed));
+            }
             sync_directory(&self.dir)?;
         } else {
-            self.store(&encode_after(&after, replaced)?)?;
+            let bytes = encode_after(&after, replaced)?;
+            let mut held = false;
+            let stored = self.store_unless(&bytes, || {
+                held = noted.as_mut().is_some_and(|noted| noted());
+                held
+            });
+            if held {
+                self.make_mark()?;
+                return Err(RecordError::VolumeFailed(FailReason::FlushFailed));
+            }
+            stored?;
         }
         Ok(after)
     }
@@ -1035,6 +1072,12 @@ impl RecordDir {
     }
 
     fn store(&self, bytes: &[u8]) -> Result<(), RecordError> {
+        self.store_unless(bytes, || false)
+    }
+
+    /// Writes the record, unless `held` says so when the bytes are on disk
+    /// beside it and only the rename is left.
+    fn store_unless(&self, bytes: &[u8], held: impl FnOnce() -> bool) -> Result<(), RecordError> {
         // The write unlinks what is at the pending name. Only the file of
         // an interrupted change may be there.
         self.open_own(PENDING_FILE, OFlag::O_RDONLY)?;
@@ -1049,7 +1092,15 @@ impl RecordDir {
             OsStr::new(RECORD_FILE),
             WriteOptions::fixed(OsStr::new(PENDING_FILE)),
             Durability::Durable,
-            |mut pending| pending.write_all(bytes),
+            |mut pending| {
+                pending.write_all(bytes)?;
+                // Here, so that the rename follows the question closely.
+                pending.sync_all()?;
+                match held() {
+                    true => Err(io::Error::other("a failed flush was noted")),
+                    false => Ok(()),
+                }
+            },
         )?;
         // A test fails the directory sync of a write here. As after the
         // real failure, the new record is in place already.
