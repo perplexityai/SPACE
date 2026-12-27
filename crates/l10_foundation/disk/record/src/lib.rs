@@ -338,6 +338,7 @@ fn take_name<'a>(names: &mut BTreeSet<&'a str>, name: &'a str) -> Result<(), Che
         PENDING_FILE,
         LOCK_FILE,
         FLUSH_FAILED_FILE,
+        END_DIR,
     ]
     .contains(&name);
     if !is_text(name, MAX_NAME_BYTES) || name.contains('/') || name == "." || name == ".." || own {

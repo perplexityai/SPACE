@@ -42,7 +42,17 @@ fn mark_directory(directory: &Path) -> PathBuf {
 /// The mark in the volume's `directory`, if there is one. A file that does not
 /// read as a mark is an error, and its volume counts as marked.
 pub fn read_end_mark(directory: &Path) -> io::Result<Option<EndMark>> {
-    let Some(text) = mark_text(directory)? else {
+    let end = match open_end_dir(directory) {
+        Ok(end) => end,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    read_mark_in(&end)
+}
+
+/// [`read_end_mark`] in the open directory of the mark.
+fn read_mark_in(end: &File) -> io::Result<Option<EndMark>> {
+    let Some(text) = mark_text(end)? else {
         return Ok(None);
     };
     let words: Vec<&str> = text.split_whitespace().collect();
@@ -68,14 +78,9 @@ fn invalid(why: &str) -> io::Error {
 /// The text of the mark, from a small plain file only. The writer of the mark
 /// can put anything of that name there, and the reader must neither follow it
 /// nor wait on it.
-fn mark_text(directory: &Path) -> io::Result<Option<String>> {
-    let end = match open_end_dir(directory) {
-        Ok(end) => end,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error),
-    };
+fn mark_text(end: &File) -> io::Result<Option<String>> {
     let flags = OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC;
-    let file = match openat(&end, END_MARK_FILE, flags, Mode::empty()) {
+    let file = match openat(end, END_MARK_FILE, flags, Mode::empty()) {
         Ok(file) => File::from(file),
         Err(Errno::ENOENT) => return Ok(None),
         Err(errno) => return Err(errno.into()),
@@ -128,7 +133,20 @@ pub fn narrow_end_mark(directory: &Path) -> io::Result<()> {
 /// made and synced itself, under a name of its own, and the mark of the last
 /// rename stays. A process that ends inside a call can leave that file behind;
 /// nothing reads it.
+///
+/// A mark that [`read_end_mark`] would not read back is an error of the kind
+/// `InvalidInput`, and no file is touched.
 pub fn write_end_mark(directory: &Path, mark: &EndMark) -> io::Result<()> {
+    let EndMark {
+        device_id,
+        owner_tag,
+        boot_id,
+    } = mark;
+    let line = format!("v1 {device_id} {owner_tag} {boot_id}\n");
+    if boot_id.is_empty() || boot_id.contains(char::is_whitespace) || line.len() as u64 > MARK_LIMIT
+    {
+        return Err(io::Error::from(io::ErrorKind::InvalidInput));
+    }
     let end = open_end_dir(directory)?;
     let pending = format!("{END_MARK_FILE}.{}.pending", Uuid::now_v7().simple());
     let flags = OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_NOFOLLOW;
@@ -139,7 +157,7 @@ pub fn write_end_mark(directory: &Path, mark: &EndMark) -> io::Result<()> {
         flags | OFlag::O_CLOEXEC,
         mode,
     )?);
-    let published = publish(&end, &pending, &mut file, mark);
+    let published = publish(&end, &pending, &mut file, &line);
     if published.is_err() {
         // This call's own file. Its error is the one to report.
         let _ = remove(&end, &pending);
@@ -148,16 +166,11 @@ pub fn write_end_mark(directory: &Path, mark: &EndMark) -> io::Result<()> {
 }
 
 /// Fills the file `pending` and gives it the mark's name.
-fn publish(end: &File, pending: &str, file: &mut File, mark: &EndMark) -> io::Result<()> {
+fn publish(end: &File, pending: &str, file: &mut File, line: &str) -> io::Result<()> {
     // Other users of the group of the directory read the mark, whatever the
     // umask of the writer is.
     file.set_permissions(Permissions::from_mode(0o640))?;
-    let EndMark {
-        device_id,
-        owner_tag,
-        boot_id,
-    } = mark;
-    writeln!(file, "v1 {device_id} {owner_tag} {boot_id}")?;
+    file.write_all(line.as_bytes())?;
     file.sync_all()?;
     // Held to the close of the directory, so that no clear removes this mark on
     // the strength of the one that was there before.
@@ -176,13 +189,13 @@ pub fn clear_end_mark(directory: &Path, seen: &EndMark) -> io::Result<bool> {
         Err(error) => return Err(error),
     };
     end.lock()?;
-    match read_end_mark(directory)? {
+    match read_mark_in(&end)? {
         Some(there) if there != *seen => return Ok(false),
         _ => {}
     }
-    if remove(&end, END_MARK_FILE)? {
-        end.sync_all()?;
-    }
+    remove(&end, END_MARK_FILE)?;
+    // Also with no mark left: the removal that took it may not be on the disk.
+    end.sync_all()?;
     Ok(true)
 }
 

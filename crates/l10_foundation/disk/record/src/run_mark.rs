@@ -137,6 +137,10 @@ pub fn takeover_path(socket: &Path, volume: Uuid) -> PathBuf {
 /// made and synced itself, under a name of its own, and the file of the last
 /// rename stays. A process that ends inside a call can leave that file behind;
 /// nothing reads it.
+///
+/// A takeover that [`read_takeover`] would not read back, or whose boot ID is
+/// empty or has a space or a new line, is an error of the kind `InvalidInput`,
+/// and no file is touched.
 pub fn write_takeover(path: &Path, takeover: &Takeover) -> io::Result<()> {
     let Takeover {
         recovery_at_ms: at,
@@ -148,6 +152,9 @@ pub fn write_takeover(path: &Path, takeover: &Takeover) -> io::Result<()> {
         "v1 {at} {} {} {} {} {boot_id}\n",
         data.0, data.1, index.0, index.1
     );
+    if boot_id.is_empty() || boot_id.contains([' ', '\n']) || line.len() as u64 > TAKEOVER_BYTES {
+        return Err(io::Error::from(io::ErrorKind::InvalidInput));
+    }
     let pending = path.with_extension(format!("takeover.{}.pending", Uuid::now_v7().simple()));
     let mut file = OpenOptions::new()
         .write(true)
@@ -407,7 +414,9 @@ pub fn remove_run_mark_unless_failed(path: &Path, held: Option<&File>) -> io::Re
     loop {
         // Held to the removal, so that no holder stores failed in between. A
         // word that cannot be opened or locked takes no store either way.
-        let locked = open_as(path, false).ok().filter(|file| file.lock().is_ok());
+        let opened = open_as(path, false);
+        let absent = matches!(&opened, Err(error) if error.kind() == io::ErrorKind::NotFound);
+        let locked = opened.ok().filter(|file| file.lock().is_ok());
         if let Some(file) = &locked
             && file.metadata()?.nlink() == 0
         {
@@ -421,6 +430,10 @@ pub fn remove_run_mark_unless_failed(path: &Path, held: Option<&File>) -> io::Re
             }
             Err(error) => return Err(error),
         };
+        if absent && held.is_none() {
+            // Put there since the open: taken up again, so that it is locked.
+            continue;
+        }
         if let Some(held) = held {
             let held = held.metadata()?;
             if (held.dev(), held.ino()) != (there.dev(), there.ino()) {
@@ -561,6 +574,24 @@ struct Progress {
     failed: bool,
 }
 
+/// A good flush whose end the word did not take.
+#[derive(Clone, Copy)]
+struct UnstoredEnd {
+    number: u64,
+    /// The number that the next flush had at that end: every flush below it
+    /// had begun.
+    next: u64,
+}
+
+/// Whether the answer of the flush `number`, which covers the flushes below
+/// `before`, covers one of `unstored` that ended after `number` had begun.
+fn covers_unstored(unstored: &Mutex<Vec<UnstoredEnd>>, number: u64, before: u64) -> bool {
+    let unstored = unstored.lock().unwrap_or_else(PoisonError::into_inner);
+    unstored
+        .iter()
+        .any(|ended| ended.number < before && ended.next > number)
+}
+
 struct State {
     /// The word, held open.
     file: File,
@@ -568,6 +599,8 @@ struct State {
     under_way: BTreeSet<u64>,
     /// The number of the next flush.
     next: u64,
+    /// The good flushes whose end the word did not take.
+    unstored: Arc<Mutex<Vec<UnstoredEnd>>>,
     failed: bool,
     /// A change could not be written.
     unwritable: bool,
@@ -687,6 +720,7 @@ impl RunMark {
                 file,
                 under_way: BTreeSet::new(),
                 next: 0,
+                unstored: Arc::default(),
                 failed: false,
                 unwritable: false,
                 unread: false,
@@ -748,6 +782,15 @@ impl RunMark {
     /// be answered as good. [`Self::fail`], a failed flush and a word that
     /// cannot be written release every waiter with `false`.
     ///
+    /// A good flush whose end the word did not take, although the volume has
+    /// not failed, is answered with `false`, and so is every flush that had
+    /// begun by then and whose answer covers it. The word may be read again
+    /// later; that does not change these answers.
+    ///
+    /// A `flush` of another [`RunMark`] counts out nothing here. It is
+    /// answered with `false` and fails both: this one, and by its drop the one
+    /// that began it.
+    ///
     /// Whoever awaits the answer must not be needed by another flush to reach
     /// its end: a caller that ends flushes one after another on one task must
     /// await the answer elsewhere.
@@ -756,43 +799,80 @@ impl RunMark {
         mut flush: Flush,
         good: bool,
     ) -> impl Future<Output = bool> + Send + use<> {
+        let number = flush.number;
+        let mine = self.began(&flush);
+        if !mine {
+            self.core.fail();
+        }
         let mut state = self.state();
-        state.under_way.remove(&flush.number);
-        let stored = if good {
-            // Written also while another flush runs: another holder of the
-            // file may have put failed there.
-            let word = if state.under_way.is_empty() {
-                GOOD
+        let stored = mine && {
+            state.under_way.remove(&number);
+            if good {
+                // Written also while another flush runs: another holder of the
+                // file may have put failed there.
+                let word = if state.under_way.is_empty() {
+                    GOOD
+                } else {
+                    FLUSHING
+                };
+                let stored = !state.failed && self.core.write(&mut state, word);
+                if !stored && !state.failed {
+                    let next = state.next;
+                    let mut unstored = state
+                        .unstored
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    unstored.push(UnstoredEnd { number, next });
+                }
+                stored
             } else {
-                FLUSHING
-            };
-            !state.failed && self.core.write(&mut state, word)
-        } else {
-            state.failed = true;
-            self.core.write(&mut state, FAILED);
-            false
+                state.failed = true;
+                self.core.write(&mut state, FAILED);
+                false
+            }
         };
         // All under way now were begun before this call.
         let (before, clear) = (state.next, state.under_way.is_empty());
+        let unstored = Arc::clone(&state.unstored);
         self.core.publish(&state);
         let mut progress = self.core.progress.subscribe();
         drop(state);
-        // Ended: only now, so that a panic before here fails the volume.
-        flush.core = None;
-        async move {
-            if !stored || clear {
-                return stored;
-            }
-            let ended = progress.wait_for(|now| now.failed || now.oldest >= before);
-            // An error: nothing is left that could say how they ended.
-            ended.await.is_ok_and(|now| !now.failed)
+        if mine {
+            // Ended: only now, so that a panic before here fails the volume.
+            flush.core = None;
         }
+        async move {
+            if !stored {
+                return false;
+            }
+            if !clear {
+                let ended = progress.wait_for(|now| now.failed || now.oldest >= before);
+                // An error: nothing is left that could say how they ended.
+                if !ended.await.is_ok_and(|now| !now.failed) {
+                    return false;
+                }
+            }
+            !covers_unstored(&unstored, number, before)
+        }
+    }
+
+    /// Whether `flush` is one that this [`RunMark`] began.
+    fn began(&self, flush: &Flush) -> bool {
+        flush
+            .core
+            .as_ref()
+            .is_some_and(|core| Arc::ptr_eq(core, &self.core))
     }
 
     /// A flush was begun and did not run. Nothing is written: the file stays
     /// not good until a flush that did run ends well. If the writer ends
-    /// first, [`end_run_mark_check_of_ended`] makes it failed.
+    /// first, [`end_run_mark_check_of_ended`] makes it failed. A `flush` of
+    /// another [`RunMark`] fails both, as in [`Self::end_flush`].
     pub fn flush_not_run(&self, mut flush: Flush) {
+        if !self.began(&flush) {
+            self.core.fail();
+            return;
+        }
         let mut state = self.state();
         state.under_way.remove(&flush.number);
         self.core.publish(&state);
