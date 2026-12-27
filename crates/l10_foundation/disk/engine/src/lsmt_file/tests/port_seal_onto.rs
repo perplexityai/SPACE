@@ -1081,9 +1081,17 @@ async fn a_reopen_that_fails_after_a_good_close_seal_onto_is_sealed_not_reopened
     let dir = tempfile::tempdir().unwrap();
     let lowers = merged(&dir, false).await;
     for layout in LAYOUTS {
+        // The reads of the header that the reopen makes, and then those that the seal onto
+        // `lowers` makes itself: the next one is the first of the reopen.
         let (_upper, data, file) = counted(layout).await;
         file.close_seal().await.unwrap();
-        let of_the_seal = data.count.load(Ordering::SeqCst);
+        let of_a_seal = data.count.load(Ordering::SeqCst);
+        let (_upper, data, file) = counted(layout).await;
+        file.close_seal_and_reopen().await.unwrap();
+        let of_the_reopen = data.count.load(Ordering::SeqCst) - of_a_seal;
+        let (_upper, data, file) = counted(layout).await;
+        file.close_seal_onto(&lowers, MERGED).await.unwrap();
+        let of_the_seal = data.count.load(Ordering::SeqCst) - of_the_reopen;
 
         let (upper, data, file) = counted(layout).await;
         data.fail_at.store(of_the_seal, Ordering::SeqCst);
@@ -1094,6 +1102,16 @@ async fn a_reopen_that_fails_after_a_good_close_seal_onto_is_sealed_not_reopened
         let sealed = std::fs::read(upper.data_path()).unwrap();
         assert_eq!(parents(&sealed)[1], MERGED.to_string(), "{layout:?}");
     }
+}
+
+/// A new write file whose header names the top of `stack`, not stacked yet.
+async fn naming_the_top_of(stack: &LSMTReadOnlyFile, layout: RwLayout) -> (Upper, LSMTFile) {
+    let upper = Upper::new();
+    let mut info = upper.info(layout, MIB);
+    info.uuid = Uuid::now_v7();
+    info.parent_uuid = Some(stack.get_uuid(0).unwrap());
+    let plain = create_file_rw(info).await.unwrap();
+    (upper, plain)
 }
 
 /// The order check takes the sealed layer on the merged layer, and not on the old top that
@@ -1127,8 +1145,7 @@ async fn a_stack_of_close_seal_onto_checks_in_order_after_a_reopen_from_its_file
         let layers = [base.clone(), new as Arc<dyn VirtualFile>, sealed.clone()];
         let opened = open_files_ro(&layers).await.unwrap();
         let (_next, again) = {
-            let next = Upper::created(layout, MIB).await;
-            let plain = next.open(vec![]).await.unwrap();
+            let (next, plain) = naming_the_top_of(&opened, layout).await;
             let again = stack_files(plain, &opened).await.unwrap();
             (next, again)
         };
@@ -1136,8 +1153,7 @@ async fn a_stack_of_close_seal_onto_checks_in_order_after_a_reopen_from_its_file
 
         let layers = [base as Arc<dyn VirtualFile>, old, sealed];
         let opened = open_files_ro(&layers).await.unwrap();
-        let next = Upper::created(layout, MIB).await;
-        let plain = next.open(vec![]).await.unwrap();
+        let (_next, plain) = naming_the_top_of(&opened, layout).await;
         assert_message(
             &refused(stack_files(plain, &opened).await),
             &format!("parent uuid mismatch at layer 1: got {two}, expected {MERGED}"),
