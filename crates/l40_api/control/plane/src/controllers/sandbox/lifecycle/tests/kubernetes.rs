@@ -394,6 +394,100 @@ async fn a_rolled_back_create_stops_counting_against_the_live_cap() -> TestResul
     Ok(())
 }
 
+/// A create the node gave up is removed pod first: while the API server
+/// rejects the pod's delete, the failed row and the retired execution naming
+/// the pod both stay, and once it accepts, the row goes. A failed row whose
+/// execution is still active, and a row its create still owns, aren't this
+/// path's to remove.
+#[tokio::test(flavor = "current_thread")]
+async fn a_create_its_node_failed_keeps_its_row_until_the_pod_delete_is_accepted() -> TestResult {
+    use crate::controllers::substrate::kubernetes::test_fixtures::{
+        kube_status, scripted_kube_client, substrate_with_store_and_client,
+    };
+    use hyper::http::{Method, StatusCode};
+    use pplx_space_sandbox_store::k8s_executions::{
+        claim::insert_creating_claim, inactive_pod_names,
+    };
+
+    let db = pg_test_db().await?;
+    let pool = &db.pool;
+    let dbh = Db::from(pool.clone());
+    let seed = async |lifecycle: &str, pod: &str, retired: bool| {
+        let id = SandboxId::new();
+        pplx_space_sandbox_test_fixtures::insert_unplaced_k8s_sandbox(pool, id, lifecycle).await?;
+        insert_creating_claim(pool, id, 1, pod, "space").await?;
+        if retired {
+            sqlx::query(sql!(
+                "UPDATE sandbox_k8s_executions
+                    SET active = FALSE, state = 'replaced', terminated_at = clock_timestamp()
+                  WHERE sandbox_id = $1"
+            ))
+            .bind(id)
+            .execute(pool)
+            .await?;
+        }
+        let row = pplx_space_sandbox_store::get(&dbh, id)
+            .await?
+            .ok_or("no row")?;
+        pplx_space_db_test_fixtures::TestDbResult::Ok((id, row.created_at))
+    };
+    let lifecycle = async |id| -> TestResult<Option<String>> {
+        Ok(pplx_space_sandbox_store::get(&dbh, id)
+            .await?
+            .map(|row| row.lifecycle))
+    };
+    let controller = |status| {
+        let (client, log) = scripted_kube_client(move |_| kube_status(status, "Scripted"));
+        let substrate = substrate_with_store_and_client(pool.clone(), client);
+        (SandboxController::new(kubernetes(substrate)), log)
+    };
+
+    let (rejecting, rejected) = controller(StatusCode::INTERNAL_SERVER_ERROR);
+    let (id, created_at) = seed("failed", "sbx-given-up", true).await?;
+    assert!(
+        !rejecting
+            .remove_node_failed_create(&dbh, id, created_at)
+            .await
+    );
+    assert!(
+        !rejected.lock().unwrap().is_empty(),
+        "the pod delete is tried"
+    );
+    assert_eq!(lifecycle(id).await?.as_deref(), Some("failed"));
+    assert_eq!(inactive_pod_names(pool, id).await?, ["sbx-given-up"]);
+
+    let (accepting, accepted) = controller(StatusCode::NOT_FOUND);
+    assert!(
+        accepting
+            .remove_node_failed_create(&dbh, id, created_at)
+            .await
+    );
+    assert_eq!(lifecycle(id).await?, None);
+    assert!(
+        accepted
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|r| r.method == Method::DELETE && r.path.ends_with("/sbx-given-up"))
+    );
+
+    let (untouched, requests) = controller(StatusCode::NOT_FOUND);
+    for (stored, pod, retired) in [
+        ("failed", "sbx-still-active", false),
+        ("creating", "sbx-owned", true),
+    ] {
+        let (id, created_at) = seed(stored, pod, retired).await?;
+        assert!(
+            !untouched
+                .remove_node_failed_create(&dbh, id, created_at)
+                .await
+        );
+        assert_eq!(lifecycle(id).await?.as_deref(), Some(stored));
+    }
+    assert!(requests.lock().unwrap().is_empty());
+    Ok(())
+}
+
 /// Direct twin lives in `crates/l40_api/substrate/direct/src/tests.rs`
 /// (`delete_execution_fenced_refuses_replacement_and_blocks_concurrent_activation`).
 #[tokio::test(flavor = "current_thread")]

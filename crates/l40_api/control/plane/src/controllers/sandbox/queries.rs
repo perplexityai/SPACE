@@ -1135,6 +1135,59 @@ fn pool_attempt_resources(pool_shape: Option<PooledExecutionPoolShape>) -> Sandb
 }
 
 impl SandboxController {
+    /// Remove a Kubernetes create the node already gave up: its rollback
+    /// receipt failed the row and retired the execution while this create
+    /// still waited. Returns whether the row is gone.
+    ///
+    /// That retired execution is the only record of the pod, and the
+    /// substrate's own pod delete is best effort, so the rollback deletes the
+    /// pod before the row. If it can't, the row stays `failed` and a later
+    /// delete finds the pod through it. A failed row whose execution is still
+    /// active is left to the failed-sandbox cleanup, which may have to reach
+    /// its node.
+    pub(super) async fn remove_node_failed_create(
+        &self,
+        db: &Db,
+        sandbox_id: SandboxId,
+        created_at: time::OffsetDateTime,
+    ) -> bool {
+        let fence = sandbox_store::create::CreateRollbackFence {
+            created_at,
+            active_node_id: None,
+            restore_lease_token: None,
+            execution_generation: None,
+            activation_attempt_id: None,
+            only_failed: true,
+        };
+        let given_up: Result<bool, DbError> = async {
+            let Some(record) = sandbox_store::get(db, sandbox_id)
+                .await
+                .map_err(sandbox_store_db_error)?
+            else {
+                return Ok(false);
+            };
+            Ok(
+                record.managed_by == pplx_space_node_model::SubstrateKind::Kubernetes
+                    && sandbox_store::create::create_rollback_row_matches(&record, fence)
+                    && sandbox_store::k8s_executions::active_execution_status(db, sandbox_id, 0)
+                        .await?
+                        .is_none(),
+            )
+        }
+        .await;
+        match given_up {
+            Ok(true) => {
+                self.rollback_created_sandbox_fenced(db, sandbox_id, fence)
+                    .await
+            }
+            Ok(false) => false,
+            Err(error) => {
+                tracing::warn!(%sandbox_id, %error, "failed to read a failed create before removing it");
+                false
+            }
+        }
+    }
+
     pub async fn list_responses(
         &self,
         db: &Db,
@@ -1969,7 +2022,11 @@ impl SandboxController {
                     restore_operation_id.map(|id| id.as_uuid()),
                     "failed to delete sandbox row after substrate create failure",
                 )
-                .await;
+                .await
+                    || (restore_operation_id.is_none()
+                        && self
+                            .remove_node_failed_create(db, sandbox_uuid, inserted_at)
+                            .await);
                 // With the row gone, this create did NOT leave node work
                 // converging (a timeout here failed the substrate's preserve
                 // check, e.g. the pod never scheduled), so strip any retry
