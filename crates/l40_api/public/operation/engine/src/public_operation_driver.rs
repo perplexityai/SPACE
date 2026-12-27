@@ -8,6 +8,7 @@
 //! and metrics either way. Only the `executor` metric tag tells them apart.
 
 use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use pplx_space_durations::format_simple_duration;
@@ -478,7 +479,7 @@ fn while_claimed<F: Future>(
 /// time of the claim is gone, and then ends the attempt with its error. `None` means that there is no
 /// result to record: the store refused a renewal, so another claimant owns the operation, or no renewal
 /// proved the claim of work that was too late to start on the claim alone, or
-/// `start_by` passed while that work waited for one.
+/// `start_by` passed before the first poll of that work.
 async fn run_under_renewed_claim<F>(
     store: &PublicOperationStore,
     claim_token: &str,
@@ -491,7 +492,20 @@ async fn run_under_renewed_claim<F>(
 where
     F: Future,
 {
-    let mut execution = std::pin::pin!(execution);
+    // Set by the first poll of the work. Past `start_by` there is none: the
+    // check sits on that poll, so no stall or first drive can come after it.
+    let polled = AtomicBool::new(false);
+    let too_late = || start_by.is_some_and(|by| tokio::time::Instant::now() >= by);
+    let mut work = std::pin::pin!(execution);
+    let mut execution = std::pin::pin!(std::future::poll_fn(|context| {
+        if !polled.load(Ordering::Relaxed) {
+            if too_late() {
+                return std::task::Poll::Ready(None);
+            }
+            polled.store(true, Ordering::Relaxed);
+        }
+        work.as_mut().poll(context).map(Some)
+    }));
     // The work stands still from this long after the send of the last renewal
     // that succeeded, a sixth before another claimant may take the operation,
     // until the store answers: a renewal that gets no answer must not leave
@@ -511,30 +525,29 @@ where
     // little time left runs out.
     let mut stopped =
         tokio::time::Instant::now() >= good_send + claim_renewal_interval(claim_stale_after);
-    let mut never_polled = stopped;
     loop {
         // A process that stood still past the end of its claim stops at once.
         stopped |= tokio::time::Instant::now() >= good_send + claim_stale_after;
-        // The claim found it in time; the wait may have outlasted that. Late
-        // answers keep the work stopped, and must not keep it from expiring.
-        if never_polled && start_by.is_some_and(|by| tokio::time::Instant::now() >= by) {
+        // Late answers keep the work stopped, and must not keep it from
+        // expiring.
+        if stopped && !polled.load(Ordering::Relaxed) && too_late() {
             return Ok(None);
         }
         if !stopped {
-            never_polled = false;
             // The work is asked first, here and below: what has just finished
             // is recorded, though its time ran out in the same moment, as
             // long as the claim has not ended.
             tokio::select! {
                 biased;
                 executed = while_claimed(execution.as_mut(), good_send + claim_stale_after) => {
-                    return Ok(Some(executed));
+                    return Ok(executed);
                 }
                 () = &mut run_out => {}
                 () = renewals.due() => {}
             }
         }
         let started = Instant::now();
+        let never_polled = !polled.load(Ordering::Relaxed);
         // A renewal that fails says nothing about the claim. Before the bound
         // it is asked again, so the work loses nothing to a short trouble. It
         // ends the attempt after the bound: the stopped work may itself hold
@@ -578,7 +591,7 @@ where
             tokio::select! {
                 biased;
                 executed = while_claimed(execution.as_mut(), good_send + claim_stale_after) => {
-                    return Ok(Some(executed));
+                    return Ok(executed);
                 }
                 () = &mut run_out => None,
                 answered = &mut renewal => Some(answered),
@@ -620,7 +633,7 @@ where
                             biased;
                             answered = &mut renewal => break answered,
                             executed = while_claimed(execution.as_mut(), held_until) => {
-                                return Ok(Some(executed));
+                                return Ok(executed);
                             }
                             () = tokio::time::sleep_until(held_until.min(now + LOCKED_ROW_SLICE)) => {}
                         }
@@ -651,7 +664,7 @@ where
                 })
                 .await
                 {
-                    std::task::Poll::Ready(executed) => Ok(Some(executed)),
+                    std::task::Poll::Ready(executed) => Ok(executed),
                     std::task::Poll::Pending => Err(error),
                 };
             }

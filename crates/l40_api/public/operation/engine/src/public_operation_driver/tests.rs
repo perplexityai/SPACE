@@ -160,7 +160,9 @@ async fn each_exit_of_an_execution_returns_how_it_ended() -> TestDbResult<()> {
                     ..config
                 };
                 let exhausted = run(&store, claim, exhausted, executed(OperationState::Queued));
-                let claim = claimed(&store, wake, "sbx_passes_its_deadline").await?;
+                let mut claim = claimed(&store, wake, "sbx_passes_its_deadline").await?;
+                // Not a first start: that would expire before its work ran.
+                claim.1.age_at_first_claim_secs = None;
                 let overdue = OperationExecutionConfig {
                     native_max_age: Some(Duration::ZERO),
                     ..config

@@ -2118,24 +2118,34 @@ async fn a_renewal_that_waited_for_the_row_stamps_the_time_it_got_it() -> TestDb
     Ok(())
 }
 
-/// Claimed in time, a second before its deadline, with its first renewal
-/// overdue: the deadline passes while that renewal waits for its answer.
+/// Claimed in time, with its first renewal overdue: the deadline passes while
+/// that renewal waits for its answer.
 #[tokio::test]
 async fn a_start_that_waited_past_its_deadline_expires_unrun() -> TestDbResult<()> {
     let db = pg_test_db_with_max_connections(8).await?;
     let store = PublicOperationStore::new(db.pool.clone());
+    let mut held = unanswered_renewals(&db.pool).await?;
+    let first = PublicOperationStore::new(held_replica(&db, 2).await?);
     let mut claim = claimed(&store, OperationKind::WakeSandbox, "sbx_too_late", SIX).await?;
     claim.1.claim_sent -= Duration::from_secs(3);
     let max_age = u32::try_from(DEFAULT_NATIVE_MAX_AGE.as_secs())?;
-    claim.1.age_at_first_claim_secs = Some(max_age - 1);
+    claim.1.age_at_first_claim_secs = Some(max_age - 3);
+    let start_by = claim.1.claim_answered + Duration::from_secs(3);
     let operation = claim.1.clone();
-    let held = unanswered_renewals(&db.pool).await?;
     let (hand, execution) = work();
     hand.finish(result(OperationState::Succeeded, None));
-    let first = PublicOperationStore::new(held_replica(&db, 2).await?);
     let mut driven = Driven::new(first, claim, SIX, execution);
     driven
-        .while_driving(tokio::time::sleep(Duration::from_millis(1_500)))
+        .while_driving(crate::test_support::wait_until_blocked_by(&mut *held))
+        .await?;
+    assert!(
+        tokio::time::Instant::now() < start_by,
+        "no renewal was waiting before the deadline"
+    );
+    driven
+        .while_driving(tokio::time::sleep_until(
+            start_by + Duration::from_millis(500),
+        ))
         .await;
     held.commit().await?;
     let (report, _) = driven.end().await??;
@@ -2151,23 +2161,39 @@ async fn a_start_that_waited_past_its_deadline_expires_unrun() -> TestDbResult<(
 async fn late_successes_do_not_keep_an_overdue_start_from_expiring() -> TestDbResult<()> {
     let db = pg_test_db_with_max_connections(8).await?;
     let store = PublicOperationStore::new(db.pool.clone());
-    let mut claim = claimed(&store, OperationKind::WakeSandbox, "sbx_always_late", SIX).await?;
-    claim.1.claim_sent -= Duration::from_secs(3);
-    let max_age = u32::try_from(DEFAULT_NATIVE_MAX_AGE.as_secs())?;
-    claim.1.age_at_first_claim_secs = Some(max_age - 1);
-    let operation = claim.1.clone();
+    sqlx::query(sql!("CREATE SEQUENCE renewals"))
+        .execute(&db.pool)
+        .await?;
     on_renewal(
         &db.pool,
         sql!(
-            "CREATE FUNCTION hold_renewal() RETURNS trigger LANGUAGE plpgsql AS
-             $$ BEGIN PERFORM pg_sleep(2.5); RETURN NULL; END $$"
+            "CREATE FUNCTION hold_renewal() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+             IF current_setting('test.hold_renewal', true) = '1' THEN
+             PERFORM nextval('renewals'); PERFORM pg_sleep(2.5); END IF; RETURN NULL; END $$"
         ),
     )
     .await?;
+    let first = PublicOperationStore::new(held_replica(&db, 2).await?);
+    let mut claim = claimed(&store, OperationKind::WakeSandbox, "sbx_always_late", SIX).await?;
+    claim.1.claim_sent -= Duration::from_secs(3);
+    let max_age = u32::try_from(DEFAULT_NATIVE_MAX_AGE.as_secs())?;
+    claim.1.age_at_first_claim_secs = Some(max_age - 4);
+    let start_by = claim.1.claim_answered + Duration::from_secs(4);
+    let operation = claim.1.clone();
     let (hand, execution) = work();
     hand.finish(result(OperationState::Succeeded, None));
-    let driven = Driven::new(store, claim, SIX, execution).end();
-    let (report, _) = tokio::time::timeout(Duration::from_secs(12), driven)
+    let mut driven = Driven::new(first, claim, SIX, execution);
+    driven
+        .while_driving(tokio::time::sleep(Duration::from_secs(3)))
+        .await;
+    let renewals: i64 = sqlx::query_scalar(sql!("SELECT last_value FROM renewals"))
+        .fetch_one(&db.pool)
+        .await?;
+    assert!(
+        renewals == 2 && tokio::time::Instant::now() < start_by,
+        "no late answer before the deadline"
+    );
+    let (report, _) = tokio::time::timeout(Duration::from_secs(12), driven.end())
         .await
         .map_err(|_| "the start neither ran nor expired")???;
     assert!(!hand.started(), "the work ran past its deadline");
@@ -2176,39 +2202,130 @@ async fn late_successes_do_not_keep_an_overdue_start_from_expiring() -> TestDbRe
     Ok(())
 }
 
-/// Work that has begun waits through several renewals answered too late, 5.5 s
-/// after they were sent, and goes on once one is answered in time.
+/// The deadline passes between the claim and the first drive, before any
+/// renewal is due.
+#[tokio::test]
+async fn a_first_drive_past_the_deadline_does_not_start_the_work() -> TestDbResult<()> {
+    let db = pg_test_db().await?;
+    let store = PublicOperationStore::new(db.pool.clone());
+    let mut claim = claimed(&store, OperationKind::WakeSandbox, "sbx_driven_late", SIX).await?;
+    let max_age = u32::try_from(DEFAULT_NATIVE_MAX_AGE.as_secs())?;
+    claim.1.age_at_first_claim_secs = Some(max_age - 1);
+    claim.1.claim_answered -= Duration::from_secs(2);
+    let operation = claim.1.clone();
+    let (hand, execution) = work();
+    hand.finish(result(OperationState::Succeeded, None));
+    let (report, _) = Driven::new(store, claim, SIX, execution).end().await??;
+    assert!(!hand.started(), "the work ran past its deadline");
+    assert_eq!(report.expired, 1);
+    assert_eq!(row(&db.pool, &operation).await?.0, "expired");
+    Ok(())
+}
+
+/// Begun under an earlier claim, then taken over long past the age at which a
+/// first start expires: it is not a first start, and runs.
+#[tokio::test]
+async fn work_begun_under_an_earlier_claim_does_not_expire() -> TestDbResult<()> {
+    let db = pg_test_db().await?;
+    let store = PublicOperationStore::new(db.pool.clone());
+    let (_, operation) =
+        claimed(&store, OperationKind::WakeSandbox, "sbx_begun_before", SIX).await?;
+    sqlx::query(sql!(
+        "UPDATE public_operations SET created_at = NOW() - INTERVAL '2 hours',
+             claimed_at = NOW() - INTERVAL '1 hour'
+         WHERE operation_id = $1"
+    ))
+    .bind(operation.id.as_uuid())
+    .execute(&db.pool)
+    .await?;
+    let mut claim = claim_now(&store, OperationKind::WakeSandbox, SIX, true)
+        .await?
+        .ok_or("the stale claim is taken over")?;
+    claim.1.claim_sent -= Duration::from_secs(3);
+    let (hand, execution) = work();
+    hand.finish(result(OperationState::Succeeded, None));
+    let (report, _) = Driven::new(store, claim, SIX, execution).end().await??;
+    assert!(hand.started(), "begun work was given up");
+    assert_eq!(report.succeeded, 1);
+    assert_eq!(row(&db.pool, &operation).await?.0, "succeeded");
+    Ok(())
+}
+
+/// Work that has begun is stopped while three renewals are answered too late,
+/// and takes its next step on the first answer in time.
 #[tokio::test]
 async fn begun_work_runs_on_once_at_the_first_answer_in_time() -> TestDbResult<()> {
     let db = pg_test_db_with_max_connections(8).await?;
     let store = PublicOperationStore::new(db.pool.clone());
-    let claim = claimed(&store, OperationKind::WakeSandbox, "sbx_late_then_ok", SIX).await?;
-    let operation = claim.1.clone();
     sqlx::query(sql!("CREATE SEQUENCE renewals"))
         .execute(&db.pool)
         .await?;
+    // Each renewal waits for the lock of its own number.
     on_renewal(
         &db.pool,
         sql!(
-            "CREATE FUNCTION hold_renewal() RETURNS trigger LANGUAGE plpgsql AS
-             $$ BEGIN
-                 IF nextval('renewals') <= 3 THEN PERFORM pg_sleep(5.5); END IF;
-                 RETURN NULL;
-             END $$"
+            "CREATE FUNCTION hold_renewal() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+             IF current_setting('test.hold_renewal', true) = '1' THEN
+             PERFORM pg_advisory_xact_lock_shared(7800 + nextval('renewals')); END IF;
+             RETURN NULL; END $$"
         ),
     )
     .await?;
+    let mut gate = db.pool.acquire().await?;
+    for renewal in 1..=5_i64 {
+        sqlx::query(sql!("SELECT pg_advisory_lock($1)"))
+            .bind(7800 + renewal)
+            .execute(&mut *gate)
+            .await?;
+    }
+    let first = PublicOperationStore::new(held_replica(&db, 2).await?);
+    let claim = claimed(&store, OperationKind::WakeSandbox, "sbx_late_then_ok", SIX).await?;
+    let operation = claim.1.clone();
     let (hand, execution) = work();
-    let mut driven = Driven::new(store, claim, SIX, execution);
-    // The renewals sent from 2 s on are answered late; the claim lasts 6 s.
+    let mut driven = Driven::new(first, claim, SIX, execution);
     driven
-        .while_driving(tokio::time::sleep(Duration::from_secs(15)))
-        .await;
-    assert!(hand.started() && !hand.dropped(), "begun work was given up");
+        .while_driving(crate::test_support::wait_until_blocked_by(&mut *gate))
+        .await?;
+    assert!(hand.started());
+    let (reply, mut step) = oneshot::channel();
+    let mut reply = Some(reply);
+    for renewal in 1..=3_i64 {
+        // Longer than the 5 s for which an answer lets the work go on.
+        driven
+            .while_driving(tokio::time::sleep(Duration::from_millis(5_500)))
+            .await;
+        // The work is stopped by now: its next step is asked for, once.
+        if let Some(reply) = reply.take() {
+            hand.commands
+                .send(Command::Probe(reply))
+                .map_err(|_| "the work is gone")?;
+        }
+        sqlx::query(sql!("SELECT pg_advisory_unlock($1)"))
+            .bind(7800 + renewal)
+            .execute(&mut *gate)
+            .await?;
+        driven
+            .while_driving(crate::test_support::wait_until_blocked_by(&mut *gate))
+            .await?;
+        assert!(step.try_recv().is_err(), "a late answer let the work go on");
+    }
+    // The fourth renewal is answered at once, and none after it.
+    sqlx::query(sql!("SELECT pg_advisory_unlock($1)"))
+        .bind(7804_i64)
+        .execute(&mut *gate)
+        .await?;
+    driven
+        .while_driving(tokio::time::timeout(Duration::from_secs(4), &mut step))
+        .await
+        .map_err(|_| "the work took no step on an answer in time")??;
+    sqlx::query(sql!("SELECT pg_advisory_unlock($1)"))
+        .bind(7805_i64)
+        .execute(&mut *gate)
+        .await?;
     hand.finish(result(OperationState::Succeeded, None));
     let (report, _) = driven.end().await??;
     assert_eq!(report.succeeded, 1);
-    assert_eq!(row(&db.pool, &operation).await?.0, "succeeded");
+    assert_eq!(completed_events(&db.pool, &operation).await?, 1);
     Ok(())
 }
 
