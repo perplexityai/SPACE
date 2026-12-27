@@ -242,7 +242,8 @@ Test names are module paths in this crate.
 13. Comments and layout, with no test because no behaviour changes. Each ported
     file starts with lines that name its source and license. `ctrl.rs`,
     `ctrl/delete.rs` and `wait.rs` gain module docs, as do `io_buffer.rs` and
-    `queue.rs`. `ctrl.rs` gains or extends comments on the port field, `build`,
+    `queue.rs`. `ctrl.rs` gains or
+    extends comments on the port field, `build`,
     `with_port`, the size assertion, `encode`, `send`, `update_size`, `add_dev`
     and `get_dev_info`; `wait.rs` gains the doc comments of `WaitForDevError`.
     Two doc comments of `linux_cap.rs` say that dropping a capability is not a
