@@ -148,14 +148,53 @@ fn build_readonly_stack_from_merged(
     ))
 }
 
-/// Each layer is checked against its own proof, as [`LSMTReadOnlyFile::open`] does.
+/// Opens sealed layers, given oldest first. Each is checked against its own proof, as
+/// [`LSMTReadOnlyFile::open`] does, and each but the oldest must name the one before it as
+/// its parent: [`ParentError`] says which does not. The parent of the oldest is not read.
+/// [`open_files_ro_unchecked`] takes layers that do not name each other.
 pub async fn open_files_ro(layers: &[SealedLayer]) -> Result<LSMTReadOnlyFile> {
     validate_open_files_ro_inputs(layers)?;
     let metadata = load_readonly_layers_metadata(layers).await?;
-    let files: Vec<Arc<dyn VirtualFile>> = layers.iter().map(|layer| layer.file.clone()).collect();
-    let merged = merge_readonly_indexes(&files, &metadata).await?;
-    build_readonly_stack_from_merged(&files, &metadata, merged)
+    // Not in the ported source, which compares no parent here.
+    verify_chain(&metadata)?;
+    merge_readonly_layers(layers, &metadata).await
 }
+
+/// [`open_files_ro`] without a check of any parent: the caller knows that the layers
+/// belong together. A wrong layer gives the reads of another image, and no error.
+pub async fn open_files_ro_unchecked(layers: &[SealedLayer]) -> Result<LSMTReadOnlyFile> {
+    validate_open_files_ro_inputs(layers)?;
+    let metadata = load_readonly_layers_metadata(layers).await?;
+    merge_readonly_layers(layers, &metadata).await
+}
+
+fn verify_chain(metadata: &[ReadOnlyLayerMetadata]) -> Result<()> {
+    for (below, (under, over)) in metadata.iter().zip(metadata.iter().skip(1)).enumerate() {
+        let layer = below + 1;
+        let declared = over
+            .parent_uuid
+            .ok_or(ParentError::LayerNamesNoParent { layer })?;
+        if declared != under.uuid {
+            return Err(ParentError::LayerMismatch {
+                layer,
+                declared,
+                below: under.uuid,
+            }
+            .into());
+        }
+    }
+    Ok(())
+}
+
+async fn merge_readonly_layers(
+    layers: &[SealedLayer],
+    metadata: &[ReadOnlyLayerMetadata],
+) -> Result<LSMTReadOnlyFile> {
+    let files: Vec<Arc<dyn VirtualFile>> = layers.iter().map(|layer| layer.file.clone()).collect();
+    let merged = merge_readonly_indexes(&files, metadata).await?;
+    build_readonly_stack_from_merged(&files, metadata, merged)
+}
+
 async fn verify_layer_order(
     layers: &[Arc<dyn VirtualFile>],
     uuids: &[Uuid],

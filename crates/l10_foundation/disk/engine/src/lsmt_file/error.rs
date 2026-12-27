@@ -27,7 +27,9 @@ pub enum FileErrorKind {
 }
 
 /// Why [`stack_files`](crate::lsmt_file::stack_files) does not take the write file for the
-/// child of the newest lower layer. [`FileError::downcast_ref`] gives it.
+/// child of the newest lower layer, or why [`open_files_ro`](crate::lsmt_file::open_files_ro)
+/// does not take a layer of its list for the child of the one under it. A `layer` is the
+/// position in that list, where the oldest is 0. [`FileError::downcast_ref`] gives it.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ParentError {
     /// The parent field of the write file is empty, no uuid or the nil uuid.
@@ -38,6 +40,18 @@ pub enum ParentError {
         "parent uuid mismatch at the write file: it names {declared}, the newest lower layer is {newest}"
     )]
     Mismatch { declared: Uuid, newest: Uuid },
+    /// The parent field of a layer over another is empty, no uuid or the nil uuid.
+    #[error("layer {layer} of the list names no parent, and a layer lies under it")]
+    LayerNamesNoParent { layer: usize },
+    /// A layer was made over another layer than the one under it in the list.
+    #[error(
+        "parent uuid mismatch at layer {layer} of the list: it names {declared}, the layer under it is {below}"
+    )]
+    LayerMismatch {
+        layer: usize,
+        declared: Uuid,
+        below: Uuid,
+    },
 }
 
 /// Why the open of a sparse upper refuses a record of its index file that has a place in

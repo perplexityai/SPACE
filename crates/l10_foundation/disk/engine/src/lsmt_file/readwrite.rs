@@ -481,7 +481,10 @@ impl LSMTFile {
     // Top means the newest (the direct parent of upper) and the bottom means the oldest (base layer).
     /// Do not write an older file object of the same two files after this call, and have no write of
     /// it waiting: a write that this file has acknowledged could be lost.
-    pub async fn open(
+    ///
+    /// It takes lower layers without a look at any parent, so only this module calls it with
+    /// some: [`stack_files`](super::stack_files) checks them.
+    pub(super) async fn open(
         rw_data_file: Arc<dyn VirtualFile>,
         rw_index_file: Option<Arc<dyn VirtualFile>>,
         lower_index: Option<Arc<ReadOnlyIndex>>,

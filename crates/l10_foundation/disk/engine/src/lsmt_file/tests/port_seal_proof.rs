@@ -5,11 +5,11 @@
 use super::port_readonly::{chain, file_of, sealed_bytes, uuid_field, write_layer};
 use super::port_readwrite_open::{MIB, Upper, refused};
 use super::port_readwrite_write::LAYOUTS;
-use crate::lsmt_file::error::{FileError, SealError};
+use crate::lsmt_file::error::{FileError, ParentError, SealError};
 use crate::lsmt_file::io::virtual_file::VirtualFile;
 use crate::lsmt_file::{
     LSMTFile, RwLayout, SealProof, SealedLayer, is_lsmt, open_file_index, open_file_ro,
-    open_files_ro,
+    open_files_ro, open_files_ro_unchecked,
 };
 use crate::lsmt_index::format::{DiskSegmentMapping, HeaderTrailer};
 use crate::lsmt_index::index::SegmentMapping;
@@ -208,10 +208,10 @@ async fn a_header_and_a_trailer_that_differ_in_one_field_are_not_one_layer() {
 async fn a_layer_opens_with_the_proof_of_its_seal_and_no_other() {
     let dir = TempDir::new().unwrap();
     let uuid = Uuid::now_v7();
-    let bytes = sealed_bytes(MIB, &[], &[], uuid, None);
+    let base = good_base(&dir);
+    let bytes = sealed_bytes(MIB, &[], &[], uuid, Some(base.proof.uuid()));
     let size = bytes.len() as u64;
     let file = file_of(&dir, "layer", &bytes);
-    let base = good_base(&dir);
 
     let right = proven(file.clone(), uuid, size);
     let lower = open_files_ro(&[base.clone(), right.clone()]).await.unwrap();
@@ -246,4 +246,58 @@ async fn a_layer_with_no_uuid_has_no_proof_that_opens_it() {
     let layer = proven(file_of(&dir, "bare", &bytes), sealed, size);
     let want = SealError::OtherLayer { sealed };
     assert_each_open_refuses(&layer, &good_base(&dir), &want).await;
+}
+
+/// A layer of `uuid` that names `parent`, with the proof of its seal.
+fn link(dir: &TempDir, name: &str, uuid: Uuid, parent: Option<Uuid>) -> SealedLayer {
+    let bytes = sealed_bytes(MIB, &[], &[], uuid, parent);
+    proven(file_of(dir, name, &bytes), uuid, bytes.len() as u64)
+}
+
+async fn assert_chain_refused(layers: &[SealedLayer], want: ParentError) {
+    let err = refused(open_files_ro(layers).await.map(drop));
+    assert_eq!(err.downcast_ref(), Some(&want));
+    open_files_ro_unchecked(layers).await.unwrap();
+}
+
+#[tokio::test]
+async fn open_files_ro_takes_only_layers_that_name_the_layer_under_them() {
+    let dir = TempDir::new().unwrap();
+    let [absent, a, b, c] = [(); 4].map(|()| Uuid::now_v7());
+    // The parent of the oldest layer is not read.
+    let base = link(&dir, "base", a, Some(absent));
+    let mid = link(&dir, "mid", b, Some(a));
+    let top = link(&dir, "top", c, Some(b));
+    open_files_ro(&[base.clone(), mid.clone(), top.clone()])
+        .await
+        .unwrap();
+
+    for (name, parent) in [("none", None), ("nil", Some(Uuid::nil()))] {
+        let orphan = link(&dir, name, c, parent);
+        assert_chain_refused(
+            &[base.clone(), mid.clone(), orphan],
+            ParentError::LayerNamesNoParent { layer: 2 },
+        )
+        .await;
+    }
+    // A layer is left out.
+    assert_chain_refused(
+        &[base.clone(), top.clone()],
+        ParentError::LayerMismatch {
+            layer: 1,
+            declared: b,
+            below: a,
+        },
+    )
+    .await;
+    // The order is wrong.
+    assert_chain_refused(
+        &[mid, base, top],
+        ParentError::LayerMismatch {
+            layer: 1,
+            declared: absent,
+            below: b,
+        },
+    )
+    .await;
 }

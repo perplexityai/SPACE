@@ -546,6 +546,7 @@ pub(super) async fn read_sealed_metadata(layer: &SealedLayer) -> Result<ReadOnly
     ensure_whole_sectors(trailer.virtual_size.get())?;
     Ok(ReadOnlyLayerMetadata {
         uuid: proof.uuid(),
+        parent_uuid: parse_uuid_field(&trailer.parent_uuid).filter(|u| !u.is_nil()),
         virtual_size: trailer.virtual_size.get(),
         index_offset: trailer.index_offset.get(),
         index_size: trailer.index_size.get(),

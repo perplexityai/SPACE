@@ -40,8 +40,10 @@ pub(super) async fn open_file_ro(file: Arc<dyn VirtualFile>) -> Result<LSMTReadO
     lsmt_file::open_file_ro(layer_of(file).await).await
 }
 
+/// The open that compares no parent: most layers of these tests name none. The tests of
+/// the parent check call `open_files_ro` of the library.
 pub(super) async fn open_files_ro(files: &[Arc<dyn VirtualFile>]) -> Result<LSMTReadOnlyFile> {
-    lsmt_file::open_files_ro(&layers_of(files).await).await
+    lsmt_file::open_files_ro_unchecked(&layers_of(files).await).await
 }
 
 pub(super) async fn open_file_index(file: Arc<dyn VirtualFile>) -> Result<ReadOnlyIndex> {

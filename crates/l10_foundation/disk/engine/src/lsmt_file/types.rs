@@ -33,6 +33,8 @@ pub(super) const MAX_SEALED_INDEX_MAPPINGS: u64 = 268_435_456;
 #[derive(Clone, Debug)]
 pub(super) struct ReadOnlyLayerMetadata {
     pub(super) uuid: Uuid,
+    /// `None` where the field is empty, no uuid or the nil uuid.
+    pub(super) parent_uuid: Option<Uuid>,
     pub(super) virtual_size: u64,
     pub(super) index_offset: u64,
     pub(super) index_size: u64,
