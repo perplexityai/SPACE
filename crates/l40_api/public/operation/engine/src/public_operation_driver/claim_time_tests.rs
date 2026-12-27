@@ -1475,6 +1475,45 @@ async fn late_work_does_not_start_while_its_renewal_gets_no_answer() -> TestDbRe
     Ok(())
 }
 
+#[tokio::test]
+async fn a_renewal_that_began_earlier_does_not_move_the_claim_time_back() -> TestDbResult<()> {
+    let db = pg_test_db_with_max_connections(8).await?;
+    let store = PublicOperationStore::new(db.pool.clone());
+    let (token, operation) =
+        claimed(&store, OperationKind::WakeSandbox, "sbx_two_writers", SIX).await?;
+    let claimed_at = sql!(
+        "SELECT EXTRACT(EPOCH FROM claimed_at)::float8 FROM public_operations
+         WHERE operation_id = $1"
+    );
+    let mut held = unanswered_renewals(&db.pool).await?;
+    // Its statement, and so its NOW(), starts before the other renewal's.
+    let earlier = tokio::spawn({
+        let store = PublicOperationStore::new(held_replica(&db, 1).await?);
+        let (token, operation) = (token.clone(), operation.clone());
+        async move { store.renew_claimed_operation(&token, &operation).await }
+    });
+    crate::test_support::wait_until_blocked_by(&mut *held).await?;
+    assert!(store.renew_claimed_operation(&token, &operation).await?);
+    let later: f64 = sqlx::query_scalar(claimed_at)
+        .bind(operation.id.as_uuid())
+        .fetch_one(&db.pool)
+        .await?;
+
+    held.commit().await?;
+    assert!(earlier.await??);
+
+    let stored: f64 = sqlx::query_scalar(claimed_at)
+        .bind(operation.id.as_uuid())
+        .fetch_one(&db.pool)
+        .await?;
+    assert!(
+        stored >= later,
+        "the claim time went back {}s",
+        later - stored
+    );
+    Ok(())
+}
+
 /// Makes renewals on a session with `test.hold_renewal` set run `body` first.
 async fn on_renewal(pool: &PgPool, body: &'static str) -> TestDbResult<()> {
     for statement in [

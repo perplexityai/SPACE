@@ -1104,6 +1104,9 @@ pub async fn scrub_claimed_payload_path(
 /// Renew the claim on `operation_id` held under `claim_token` at
 /// `claim_generation`, stamping it at the database clock. `false` means the
 /// claim was lost, and nothing changed.
+///
+/// Two renewals of one claim can be in flight, and the one that began first can
+/// write last: the stamp only moves forward.
 pub async fn renew_claim(
     executor: impl Executor<'_>,
     operation_id: OperationId,
@@ -1112,7 +1115,7 @@ pub async fn renew_claim(
 ) -> Result<bool, DbError> {
     let updated = sqlx::query(sql!(
         "UPDATE public_operations
-             SET claimed_at = NOW(), updated_at = NOW()
+             SET claimed_at = GREATEST(claimed_at, NOW()), updated_at = NOW()
              WHERE operation_id = $1
                AND claim_token = $2
                AND claim_generation = $3
