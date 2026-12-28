@@ -119,8 +119,8 @@ Not covered:
 Not proven:
 
 - No run on a real device or with a real source.
-- The promised bytes are counted in one process only, and over all disks as if
-  they were one.
+- The promised bytes are counted in one process only, for each file system on
+  its own.
 - How long the writes and syncs that a drop waits for take on a real disk.
 - The link that is tried is for one file: a refusal that holds for another file
   alone is seen only after its read.

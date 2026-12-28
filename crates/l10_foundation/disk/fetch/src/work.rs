@@ -6,7 +6,7 @@ use std::future::Future;
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
@@ -45,32 +45,56 @@ const AGAIN: Duration = Duration::from_millis(100);
 /// The longest such wait.
 const AGAIN_AT_MOST: Duration = Duration::from_secs(2);
 
-/// The bytes that running fetches of this process are still to write, by
-/// folder. They are not free for another fetch.
-pub(crate) static PROMISED: LazyLock<Mutex<HashMap<PathBuf, u64>>> = LazyLock::new(Mutex::default);
+/// The bytes that running fetches of this process are still to write, one
+/// count for each file system. They are not free for another fetch.
+///
+/// Each count has its own lock, which is held over the look at the disk: a
+/// disk that hangs there holds back only the fetches of its own file system.
+/// The lock of the map is held only to get a count.
+static PROMISED: LazyLock<Mutex<HashMap<u64, Arc<Mutex<u64>>>>> = LazyLock::new(Mutex::default);
 
-fn promised() -> MutexGuard<'static, HashMap<PathBuf, u64>> {
-    PROMISED.lock().unwrap_or_else(PoisonError::into_inner)
+/// The count of the file system with the device number `disk`.
+fn count_of(disk: u64) -> Arc<Mutex<u64>> {
+    let mut counts = PROMISED.lock().unwrap_or_else(PoisonError::into_inner);
+    Arc::clone(counts.entry(disk).or_default())
 }
 
-/// One fetch's part of [`PROMISED`]. Its drop gives back what was not written,
-/// also when the work ends by an error, a stop or a panic.
+fn lock(count: &Mutex<u64>) -> MutexGuard<'_, u64> {
+    count.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// One fetch's part of a count in [`PROMISED`]. Its drop gives back what was
+/// not written, also when the work ends by an error, a stop or a panic.
 struct Promise {
-    folder: PathBuf,
+    count: Arc<Mutex<u64>>,
     left: u64,
 }
 
 impl Promise {
-    /// Promises `bytes` when they, the reserve and the other promises fit.
+    /// Promises `bytes` when they, the reserve and the other promises on the
+    /// folder's file system fit.
     fn take(folder: &Path, bytes: u64, reserve: u64) -> Result<Self, FetchError> {
+        let disk = fs::metadata(folder)
+            .map_err(|error| FetchError::Folder(error.kind()))?
+            .dev();
+        Self::take_on(disk, bytes, reserve, || {
+            let room = statvfs(folder).map_err(io::Error::from)?;
+            Ok(room.blocks_available().saturating_mul(room.fragment_size()))
+        })
+    }
+
+    /// [`Self::take`], with `free` as the look at the file system `disk`.
+    fn take_on(
+        disk: u64,
+        bytes: u64,
+        reserve: u64,
+        free: impl FnOnce() -> io::Result<u64>,
+    ) -> Result<Self, FetchError> {
+        let count = count_of(disk);
         // Held over the look at the disk: no two fetches take the same room.
-        let mut promised = promised();
-        let others = promised
-            .values()
-            .fold(0u64, |sum, &n| sum.saturating_add(n));
-        let room =
-            statvfs(folder).map_err(|errno| FetchError::Folder(io::Error::from(errno).kind()))?;
-        let free = room.blocks_available().saturating_mul(room.fragment_size());
+        let mut promised = lock(&count);
+        let others = *promised;
+        let free = free().map_err(|error| FetchError::Folder(error.kind()))?;
         let need = bytes.saturating_add(reserve).saturating_add(others);
         if need > free {
             return Err(FetchError::NoRoom {
@@ -79,12 +103,9 @@ impl Promise {
                 free,
             });
         }
-        let entry = promised.entry(folder.to_path_buf()).or_insert(0);
-        *entry = entry.saturating_add(bytes);
-        Ok(Self {
-            folder: folder.to_path_buf(),
-            left: bytes,
-        })
+        *promised = others.saturating_add(bytes);
+        drop(promised);
+        Ok(Self { count, left: bytes })
     }
 
     /// Bytes on the disk are no longer free, so they are no longer promised.
@@ -93,13 +114,8 @@ impl Promise {
     fn give_back(&mut self, bytes: u64) {
         let bytes = bytes.min(self.left);
         self.left = self.left.saturating_sub(bytes);
-        let mut promised = promised();
-        if let Some(entry) = promised.get_mut(&self.folder) {
-            *entry = entry.saturating_sub(bytes);
-            if *entry == 0 {
-                promised.remove(&self.folder);
-            }
-        }
+        let mut promised = lock(&self.count);
+        *promised = promised.saturating_sub(bytes);
     }
 }
 
@@ -949,4 +965,74 @@ async fn fetch_one(
     // Only now, when the bytes and the name are on the disk.
     let name = folder.join(&one.file);
     mark(&name, &side.file, &identity, &digest, None)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
+    use std::thread::JoinHandle;
+
+    use super::*;
+
+    const LONG: Duration = Duration::from_secs(10);
+
+    /// A take on `disk`, of a file system with 100 free bytes, whose look at
+    /// the disk does not return until the sender is used.
+    fn stalled(disk: u64, bytes: u64) -> (Sender<()>, JoinHandle<Result<Promise, FetchError>>) {
+        let (looking, looks) = channel();
+        let (release, released) = channel::<()>();
+        let taking = thread::spawn(move || {
+            Promise::take_on(disk, bytes, 0, || {
+                let _ = looking.send(());
+                let _ = released.recv();
+                Ok(100)
+            })
+        });
+        looks
+            .recv_timeout(LONG)
+            .expect("the look at the disk began");
+        (release, taking)
+    }
+
+    #[test]
+    fn a_disk_that_hangs_holds_back_no_fetch_of_another_disk() {
+        // Device numbers that no file system of this process has.
+        let (hung, other) = (u64::MAX, u64::MAX - 1);
+        let mut held = Promise::take_on(other, 10, 0, || Ok(100)).expect("10 of 100 bytes");
+        let (release, taking) = stalled(hung, 60);
+        let (done, ended) = channel();
+        let working = thread::spawn(move || {
+            held.give_back(10);
+            let taken = Promise::take_on(other, 100, 0, || Ok(100));
+            let _ = done.send(taken.map(drop));
+        });
+        let ended = ended.recv_timeout(LONG);
+        release.send(()).expect("the stalled take waits");
+        working.join().expect("the other disk's thread");
+        drop(taking.join().expect("the stalled thread"));
+        assert_eq!(ended, Ok(Ok(())));
+    }
+
+    #[test]
+    fn two_fetches_of_one_disk_do_not_take_the_same_room() {
+        let disk = u64::MAX - 2;
+        let (release, taking) = stalled(disk, 60);
+        let (done, ended) = channel();
+        let second = thread::spawn(move || {
+            let taken = Promise::take_on(disk, 60, 0, || Ok(100));
+            let _ = done.send(taken.map(drop));
+        });
+        // It waits for the first one's look and promise.
+        let early = ended.recv_timeout(Duration::from_millis(200));
+        assert_eq!(early, Err(RecvTimeoutError::Timeout));
+        release.send(()).expect("the stalled take waits");
+        let refused = FetchError::NoRoom {
+            need: 120,
+            promised: 60,
+            free: 100,
+        };
+        assert_eq!(ended.recv_timeout(LONG), Ok(Err(refused)));
+        second.join().expect("the second thread");
+        drop(taking.join().expect("the first thread"));
+    }
 }
