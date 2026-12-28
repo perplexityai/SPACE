@@ -8,7 +8,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, ExitStatus},
     sync::mpsc::{self, RecvTimeoutError},
-    thread::{self, JoinHandle},
+    thread,
     time::{Duration, Instant},
 };
 
@@ -16,9 +16,11 @@ use uuid::Uuid;
 
 mod check;
 mod child;
+mod helper;
 mod make;
 mod superblock;
 
+pub use helper::{HELPER, HelperCall, helper_answer, make_in_helper, run_helper};
 pub use superblock::ReadBack;
 
 const SYS_BLOCK: &str = "/sys/dev/block";
@@ -155,23 +157,36 @@ pub enum Tool {
 /// [`StillRunning::child_ended`] returns true. Dropping the handle stops
 /// nothing: the thread still waits for the tool and reaps it, and only the
 /// means to ask is lost.
-#[derive(Debug)]
 #[must_use = "the device may not be thrown away until the child has ended"]
 pub struct StillRunning {
-    worker: JoinHandle<()>,
+    ended: Box<dyn FnMut() -> bool + Send + Sync>,
+}
+
+impl std::fmt::Debug for StillRunning {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("StillRunning")
+    }
 }
 
 impl StillRunning {
+    /// Work that is elsewhere: `ended` says, without blocking, whether it is
+    /// gone.
+    pub fn until(ended: impl FnMut() -> bool + Send + Sync + 'static) -> Self {
+        Self {
+            ended: Box::new(ended),
+        }
+    }
+
     /// Without blocking: whether the tool is gone and reaped, and this process
     /// is done with the device.
     pub fn child_ended(&mut self) -> bool {
-        self.worker.is_finished()
+        (self.ended)()
     }
 }
 
 impl Drop for StillRunning {
     fn drop(&mut self) {
-        if !self.worker.is_finished() {
+        if !(self.ended)() {
             tracing::warn!("gave up asking about a file system make that is still running");
         }
     }
@@ -251,6 +266,10 @@ pub enum MkfsError {
     /// Not known whether the file system was made, and work goes on.
     #[error("the time limit passed and the work is still running")]
     NotKnownStillRunning(StillRunning),
+    /// The make of another process failed, or gave no answer. What was
+    /// written is not known: treat the file system as not made.
+    #[error("the make failed: {0}")]
+    InHelper(String),
     #[error("the thread that made the file system was lost")]
     WorkerLost,
 }
@@ -322,9 +341,9 @@ fn bounded(
         .map_err(io("start a thread"))?;
     match receive.recv_timeout(wait) {
         Ok(result) => result,
-        Err(RecvTimeoutError::Timeout) => {
-            Err(MkfsError::NotKnownStillRunning(StillRunning { worker }))
-        }
+        Err(RecvTimeoutError::Timeout) => Err(MkfsError::NotKnownStillRunning(
+            StillRunning::until(move || worker.is_finished()),
+        )),
         Err(RecvTimeoutError::Disconnected) => Err(MkfsError::WorkerLost),
     }
 }

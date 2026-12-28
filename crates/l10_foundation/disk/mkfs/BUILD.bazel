@@ -5,6 +5,7 @@ space_rust_library(
     srcs = [
         "src/check.rs",
         "src/child.rs",
+        "src/helper.rs",
         "src/lib.rs",
         "src/make.rs",
         "src/superblock.rs",
@@ -30,6 +31,7 @@ space_rust_test(
         "src/check/tests.rs",
         "src/child.rs",
         "src/child/tests.rs",
+        "src/helper.rs",
         "src/lib.rs",
         "src/make.rs",
         "src/make/tests.rs",
