@@ -9,6 +9,7 @@ space_rust_library(
     name = "lib",
     srcs = [
         "src/attached.rs",
+        "src/confinement.rs",
         "src/execution.rs",
         "src/filesystem.rs",
         "src/filesystem/compat.rs",
@@ -45,6 +46,7 @@ space_rust_library(
         "//crates/l10_foundation/host/linux:lib": "pplx_space_host_linux",
         "//crates/l10_foundation/observability:lib": "pplx_space_observability",
         "//crates/l10_foundation/pii:lib": "pplx_space_pii",
+        "//crates/l10_foundation/policy/decision:lib": "pplx_space_policy_decision",
         "//crates/l10_foundation/pty:lib": "pplx_space_pty",
         "//crates/l10_foundation/upload/writer:lib": "pplx_space_upload_writer",
         "//crates/l20_domain/cluster/id:lib": "pplx_space_cluster_id",
@@ -87,6 +89,7 @@ space_rust_library(
         "@crates//:prost-0.14.4",
         "@crates//:prost-types-0.14.4",
         "@crates//:rustix-1.1.6",
+        "@crates//:sha2-0.11.0",
         "@crates//:thiserror-2.0.20",
         "@crates//:tokio-1.53.3",
         "@crates//:tokio-stream-0.1.19",
@@ -98,6 +101,7 @@ space_rust_library(
     ] + select({
         "@platforms//os:linux": [
             "//crates/l10_foundation/host/linux:lib",
+            "//crates/l10_foundation/policy/decision:lib",
             "//crates/l20_domain/cluster/id:lib",
             "//crates/l20_domain/rpc/contracts:lib",
             "//crates/l40_api/service/host:lib",
@@ -112,6 +116,7 @@ space_rust_test(
     srcs = [
         "src/attached.rs",
         "src/attached/tests.rs",
+        "src/confinement.rs",
         "src/execution.rs",
         "src/execution/tests.rs",
         "src/filesystem.rs",
@@ -167,6 +172,7 @@ space_rust_test(
         "//crates/l10_foundation/host/linux:lib": "pplx_space_host_linux",
         "//crates/l10_foundation/observability:lib": "pplx_space_observability",
         "//crates/l10_foundation/pii:lib": "pplx_space_pii",
+        "//crates/l10_foundation/policy/decision:lib": "pplx_space_policy_decision",
         "//crates/l10_foundation/pty:lib": "pplx_space_pty",
         "//crates/l10_foundation/upload/writer:lib": "pplx_space_upload_writer",
         "//crates/l20_domain/cluster/id:lib": "pplx_space_cluster_id",
@@ -217,6 +223,7 @@ space_rust_test(
         "@crates//:prost-0.14.4",
         "@crates//:prost-types-0.14.4",
         "@crates//:rustix-1.1.6",
+        "@crates//:sha2-0.11.0",
         "@crates//:tempfile-3.27.0",
         "@crates//:thiserror-2.0.20",
         "@crates//:tokio-1.53.3",
@@ -229,6 +236,7 @@ space_rust_test(
     ] + select({
         "@platforms//os:linux": [
             "//crates/l10_foundation/host/linux:lib",
+            "//crates/l10_foundation/policy/decision:lib",
             "//crates/l20_domain/cluster/id:lib",
             "//crates/l20_domain/rpc/contracts:lib",
             "//crates/l40_api/service/host:lib",

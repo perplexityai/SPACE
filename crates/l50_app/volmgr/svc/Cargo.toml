@@ -42,6 +42,7 @@ pplx-space-service-host = { workspace = true }
 pplx-space-service-lifecycle = { workspace = true }
 pplx-space-tokio-runtime = { workspace = true }
 pplx-space-volmgr = { workspace = true }
+pplx-space-volume-settings = { workspace = true }
 
 [dev-dependencies]
 tokio-stream = { workspace = true, features = ["net"] }
