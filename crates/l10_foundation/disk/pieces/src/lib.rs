@@ -320,6 +320,7 @@ fn invalid(error: Error) -> io::Error {
 /// goes through here.
 pub fn is_named(mut layer: impl Read + Seek, size: u64, name: &str) -> io::Result<bool> {
     let hex = |sum: Sha256Sum| sum.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    layer.rewind()?;
     let (length, whole) = read_whole(&mut layer)?;
     if length != size {
         return Ok(false);
@@ -332,7 +333,15 @@ pub fn is_named(mut layer: impl Read + Seek, size: u64, name: &str) -> io::Resul
     match PieceList::read_layer(layer) {
         Ok(list) => Ok(list.size() == size && hex(list.root()) == name),
         // No list is made of no bytes, or of more than a list can have.
-        Err(error) if error.kind() == io::ErrorKind::InvalidData => Ok(false),
+        // The reader's own errors, of any kind, go up.
+        Err(error)
+            if matches!(
+                error.get_ref().and_then(|inner| inner.downcast_ref()),
+                Some(Error::LayerSize(_))
+            ) =>
+        {
+            Ok(false)
+        }
         Err(error) => Err(error),
     }
 }
