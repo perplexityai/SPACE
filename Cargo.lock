@@ -6565,6 +6565,7 @@ dependencies = [
  "pplx-space-service-host",
  "pplx-space-service-lifecycle",
  "pplx-space-tokio-runtime",
+ "pplx-space-volume-settings",
 ]
 
 [[package]]
@@ -11710,11 +11711,20 @@ dependencies = [
  "pplx-space-service-lifecycle",
  "pplx-space-tokio-runtime",
  "pplx-space-volmgr",
+ "pplx-space-volume-settings",
  "tokio",
  "tokio-stream",
  "tonic",
  "tower",
  "uuid",
+]
+
+[[package]]
+name = "pplx-space-volume-settings"
+version = "0.8.3"
+dependencies = [
+ "pplx-space-env-vars",
+ "thiserror 2.0.20",
 ]
 
 [[package]]
