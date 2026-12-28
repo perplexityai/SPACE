@@ -465,7 +465,7 @@ impl GuestAccessConfigV1 {
 /// Persisted guest OS configuration document stored as JSON on templates and
 /// sandboxes.
 ///
-/// Organized into sections (starting with `access`; future sections such as
+/// Organized into sections (including `access`; future sections such as
 /// `accounts`, `time`, and `services` are additive struct fields requiring no
 /// schema migrations). Unknown fields are retained across read-modify-write
 /// for mixed-version forward compatibility.
@@ -484,6 +484,12 @@ pub struct GuestConfigV1 {
         serde(default, skip_serializing_if = "Option::is_none")
     )]
     pub access: Option<GuestAccessConfigV1>,
+    /// Create-only sandbox ceiling. Never inherited from a template.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub confinement: Option<SandboxConfinement>,
     #[cfg(feature = "serde")]
     #[serde(
         flatten,
@@ -493,8 +499,72 @@ pub struct GuestConfigV1 {
     pub extra: std::collections::BTreeMap<String, serde_json::Value>,
 }
 
+/// Absolute guest paths. The current Linux adapter accepts slash-separated
+/// paths only. Read access never implies execution. An empty profile grants
+/// nothing through the checked interfaces.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default, deny_unknown_fields))]
+pub struct SandboxConfinement {
+    pub minimum_level: crate::registry::ConfinementLevel,
+    pub read_only: Vec<String>,
+    pub read_write: Vec<String>,
+    pub execute: Vec<String>,
+    pub execute_roots: Vec<String>,
+}
+
+impl SandboxConfinement {
+    /// Bound the projected ConfigureGuest payload before persisting intent.
+    /// Each path needs a one-byte field tag and at most two length bytes.
+    pub fn is_valid(&self) -> bool {
+        let mut bytes = 2; // optional fallback flag
+        let mut count = 0;
+        for paths in [
+            &self.read_only,
+            &self.read_write,
+            &self.execute,
+            &self.execute_roots,
+        ] {
+            for path in paths {
+                count += 1;
+                bytes += path.len() + 3;
+                if count > 256
+                    || bytes > 64 * 1024
+                    || path.len() >= 4096
+                    || !path.starts_with('/')
+                    || path.contains('\0')
+                    || (path != "/"
+                        && path
+                            .split('/')
+                            .skip(1)
+                            .any(|s| matches!(s, "" | "." | "..")))
+                {
+                    return false;
+                }
+            }
+        }
+        !self
+            .read_write
+            .iter()
+            .chain(&self.execute)
+            .any(|path| path == "/")
+    }
+}
+
 impl GuestConfigV1 {
+    /// An unreadable stored ceiling still excludes access changes and forks.
+    pub fn has_confinement(&self) -> bool {
+        #[cfg(feature = "serde")]
+        if self.extra.contains_key("confinement") {
+            return true;
+        }
+        self.confinement.is_some()
+    }
+
     pub fn is_empty(&self) -> bool {
+        if self.confinement.is_some() {
+            return false;
+        }
         #[cfg(feature = "serde")]
         if !self.extra.is_empty() {
             return false;
@@ -628,6 +698,13 @@ impl GuestConfigV1 {
     #[must_use]
     pub fn for_create_at(mut self, now: OffsetDateTime) -> Self {
         self.template_revision = None;
+        if self.confinement.is_some() {
+            let access = self.access.get_or_insert_default();
+            access.privilege_elevation = Some(PrivilegeElevation::Disabled);
+            access.privilege_elevation_expires_at = None;
+            access.ssh = Some(SshAccessPolicy::disabled().into());
+            access.ssh_expires_at = None;
+        }
         if let Some(access) = self.access.as_mut()
             && access.ssh_expires_at.is_none()
             && access
@@ -696,10 +773,10 @@ impl GuestConfigV1 {
 
 /// A [`GuestConfigV1`] as read from storage.
 ///
-/// Releases without `access.ssh` and `template_revision` stored whatever a
-/// caller put there. Rows are read in batches, so failing on one would hold back
-/// the others. If either cannot be read, SSH is disabled and the revision
-/// dropped. Requests are still strict.
+/// Earlier releases accepted arbitrary values for newly typed keys. Keep
+/// unknown profiles opaque across edits, without relaxing request decoding or
+/// letting a single row block a batch. Invalid legacy SSH and revision data
+/// still use the disabled/absent fallback.
 #[cfg(feature = "serde")]
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(try_from = "serde_json::Value")]
@@ -710,21 +787,34 @@ impl TryFrom<serde_json::Value> for StoredGuestConfigV1 {
     type Error = serde_json::Error;
 
     fn try_from(mut document: serde_json::Value) -> Result<Self, Self::Error> {
-        if let Ok(mut config) = GuestConfigV1::deserialize(&document) {
+        let profile = document
+            .as_object_mut()
+            .and_then(|fields| fields.remove("confinement"));
+        let mut config = if let Ok(mut config) = GuestConfigV1::deserialize(&document) {
             // Longer than the 15 digits that the store's queries accept.
             config
                 .template_revision
                 .take_if(|revision| *revision >= 10_u64.pow(15));
-            return Ok(Self(config));
-        }
-        if let Some(fields) = document.as_object_mut() {
-            fields.remove("template_revision");
-            if let Some(access) = fields.get_mut("access").and_then(|a| a.as_object_mut()) {
-                access.remove("ssh_expires_at");
-                access.insert("ssh".to_owned(), serde_json::json!({ "state": "disabled" }));
+            config
+        } else {
+            if let Some(fields) = document.as_object_mut() {
+                fields.remove("template_revision");
+                if let Some(access) = fields.get_mut("access").and_then(|a| a.as_object_mut()) {
+                    access.remove("ssh_expires_at");
+                    access.insert("ssh".to_owned(), serde_json::json!({ "state": "disabled" }));
+                }
+            }
+            serde_json::from_value(document)?
+        };
+        if let Some(raw) = profile {
+            match Option::<SandboxConfinement>::deserialize(&raw) {
+                Ok(profile) => config.confinement = profile,
+                Err(_) => {
+                    config.extra.insert("confinement".into(), raw);
+                }
             }
         }
-        serde_json::from_value(document).map(Self)
+        Ok(Self(config))
     }
 }
 
