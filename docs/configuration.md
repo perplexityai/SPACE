@@ -629,6 +629,7 @@ calls.
 | `SPACE_CREDMGR_INTERMEDIATE_KEY_BROKER_URL`, `SPACE_CREDMGR_INTERMEDIATE_KEY_BROKER_TOKEN_FILE`, `SPACE_CREDMGR_INTERMEDIATE_KEY_BROKER_TLS_CA`, `SPACE_CREDMGR_INTERMEDIATE_KEY_BROKER_GRANT_SCHEME`, `SPACE_CREDMGR_INTERMEDIATE_KEY_BROKER_TENANT_NAMESPACE` | unset | Configure as a group. |
 | `SPACE_PLATFORM_KEK_PROVIDER` | none | |
 | `SPACE_BYOK_VOLUME_ENCRYPTION` | off | |
+| `SPACE_CONFINEMENT_TEMPLATE_BUILDS` | empty | Comma-separated `name@sha256:<64 lowercase hex digits>` Linux builds for Firecracker or catalog-bound Cloud Hypervisor. Every environment twin must start `spaced-svc --require-confinement` on boot and update. Warm donors and base snapshots must be waiting for their first profile. Set on admission and execution workers after verifying [managed confinement](../crates/l40_api/spaced/guest/execution/README.md#cloud-sandbox-configuration). Clearing it stops admissions, not existing profiles. |
 | `SPACE_EGRESS_PROFILES`, `SPACE_NET_GATEWAY_KNOWN_EGRESS_DOMAINS` | unset / empty | |
 | `SPACE_FORK_EGRESS_PROFILE_ADDITIONS_ENABLED` | off | API: whether a federated ECW fork may add egress profiles with `X-Space-Egress-Profiles: +name`. Off, forks ignore the header. Turn it on only after every cluster-controller applies fork additions, and off before downgrading one; see [egress-profiles.md](egress-profiles.md). |
 

@@ -110,6 +110,13 @@ space_rust_library(
     }),
 )
 
+exports_files(
+    [
+        "README.md",
+    ],
+    visibility = ["//:__pkg__"],
+)
+
 space_rust_test(
     name = "unit_test",
     timeout = "moderate",
