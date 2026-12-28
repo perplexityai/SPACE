@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 use crate::{
     Asked, MAX_TIME_LIMIT, Made, MkfsError, NewWriteFile, Served, StillRunning, Tool, Wanted,
-    child, make_file_system,
+    child, make_until,
 };
 
 /// What the helper's first argument is, for a program that has other work too.
@@ -93,7 +93,8 @@ pub struct HelperCall {
     pub args: Vec<OsString>,
     /// The tag of the device, which names this try.
     pub owner_tag: u64,
-    /// The limit of the make.
+    /// What is left of the limit of the make, for whoever runs the process. The
+    /// process itself has the deadline in [`HelperCall::args`].
     pub limit: Duration,
 }
 
@@ -105,8 +106,11 @@ pub struct HelperCall {
 /// [`NewWriteFile::served`] then. This function cannot check that answer.
 /// Without one the other process writes nothing and fails at its limit.
 ///
-/// The limit in [`HelperCall`] is what is left of the whole limit after the first
-/// ask. When nothing is left, `run` is not called.
+/// [`HelperCall::limit`] is what is left of the whole limit after the first ask.
+/// When nothing is left, `run` is not called. The arguments carry the deadline
+/// itself as a reading of the system's monotonic clock, so the time that the
+/// process takes to start is not added to it. The process has to be in the time
+/// namespace of its caller.
 ///
 /// # Errors
 ///
@@ -126,18 +130,14 @@ pub fn make_in_helper(
     };
     let deadline = child::now() + wanted.time_limit.min(MAX_TIME_LIMIT);
     ask(Asked::BeforeMake)?;
+    // The system's clock is read first: the deadline that the helper gets is
+    // then never later than this one.
+    let clock = child::monotonic().map_err(crate::io("read the clock"))?;
     let left = deadline.saturating_duration_since(child::now());
     if left.is_zero() {
         return Err(MkfsError::TimedOut(Tool::Mke2fs));
     }
-    let time_limit = left;
-    let made = run(call(
-        &file,
-        &Wanted {
-            time_limit,
-            ..wanted
-        },
-    ))?;
+    let made = run(call(&file, &wanted, clock + left, left))?;
     ask(Asked::BeforeMade)?;
     // The limit is for the whole call: a late answer makes nothing "made".
     if child::now() >= deadline {
@@ -146,7 +146,7 @@ pub fn make_in_helper(
     Ok(made)
 }
 
-fn call(file: &NewWriteFile, wanted: &Wanted) -> HelperCall {
+fn call(file: &NewWriteFile, wanted: &Wanted, until: Duration, limit: Duration) -> HelperCall {
     let words = [
         file.major.to_string(),
         file.minor.to_string(),
@@ -156,13 +156,7 @@ fn call(file: &NewWriteFile, wanted: &Wanted) -> HelperCall {
         wanted.uuid.to_string(),
         wanted.root_uid.to_string(),
         wanted.root_gid.to_string(),
-        // Rounded up, so that a limit under a millisecond is not none.
-        wanted
-            .time_limit
-            .min(MAX_TIME_LIMIT)
-            .as_nanos()
-            .div_ceil(1_000_000)
-            .to_string(),
+        until.as_nanos().to_string(),
     ];
     let paths = [&file.path, &wanted.mke2fs, &wanted.e2fsck];
     let args = [OsString::from(HELPER)]
@@ -173,8 +167,18 @@ fn call(file: &NewWriteFile, wanted: &Wanted) -> HelperCall {
     HelperCall {
         args,
         owner_tag: file.owner_tag,
-        limit: wanted.time_limit.min(MAX_TIME_LIMIT),
+        limit,
     }
+}
+
+/// The deadline that the last argument of a [`HelperCall`] carries, as this
+/// process counts it. Never later than the caller's.
+fn deadline_of(args: &[OsString]) -> Option<Instant> {
+    let until = Duration::from_nanos(args.last()?.to_str()?.parse().ok()?);
+    // This process's clock is read first, for the same reason.
+    let now = child::now();
+    let left = until.saturating_sub(child::monotonic().ok()?);
+    Some(now + left.min(MAX_TIME_LIMIT))
 }
 
 pub(crate) fn parse(args: &[OsString]) -> Option<(NewWriteFile, Wanted)> {
@@ -185,7 +189,7 @@ pub(crate) fn parse(args: &[OsString]) -> Option<(NewWriteFile, Wanted)> {
         .iter()
         .map(|word| word.to_str())
         .collect::<Option<_>>()?;
-    let [major, minor, id, size, tag, uuid, uid, gid, limit] = words.as_slice() else {
+    let [major, minor, id, size, tag, uuid, uid, gid, _until] = words.as_slice() else {
         return None;
     };
     let file = NewWriteFile::of_a_new_make_serve(
@@ -202,7 +206,7 @@ pub(crate) fn parse(args: &[OsString]) -> Option<(NewWriteFile, Wanted)> {
         root_gid: gid.parse().ok()?,
         mke2fs: mke2fs.into(),
         e2fsck: e2fsck.into(),
-        time_limit: Duration::from_millis(limit.parse().ok()?),
+        time_limit: deadline_of(args)?.saturating_duration_since(child::now()),
     };
     (helper == HELPER).then_some((file, wanted))
 }
@@ -216,13 +220,13 @@ pub(crate) fn parse(args: &[OsString]) -> Option<(NewWriteFile, Wanted)> {
 pub fn run_helper(args: impl Iterator<Item = OsString>) -> ExitCode {
     let mut args: Vec<OsString> = args.collect();
     let go = args.pop().map(PathBuf::from);
-    let Some((go, (file, wanted))) = go.zip(parse(&args)) else {
+    let read = parse(&args).zip(deadline_of(&args));
+    let Some((go, ((file, wanted), deadline))) = go.zip(read) else {
         answer("failed the arguments of the make do not read");
         return ExitCode::FAILURE;
     };
-    let deadline = Instant::now() + wanted.time_limit.min(MAX_TIME_LIMIT);
     let still_served = serve_by_asking(file.served(), go, deadline, || answer("ask"));
-    match make_file_system(file, wanted, still_served) {
+    match make_until(file, wanted, deadline, still_served) {
         Ok(made) => answer(&format!("made {}", made.blocks)),
         Err(MkfsError::NotKnownStillRunning(mut tool)) => {
             answer(TOOL_HOLDS);

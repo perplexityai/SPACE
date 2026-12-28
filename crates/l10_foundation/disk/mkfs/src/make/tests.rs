@@ -622,7 +622,7 @@ fn the_time_limit_of_a_helper_make_reads_back_in_range() {
         (
             Duration::from_micros(1),
             Duration::from_micros(1),
-            Duration::from_millis(1),
+            Duration::from_micros(1),
         ),
     ];
     hold_clock();
@@ -829,4 +829,38 @@ fn a_helper_gets_only_what_is_left_of_the_limit() {
     let left = Duration::from_secs(10)..=Duration::from_secs(20);
     assert!(left.contains(&runner), "{runner:?}");
     assert!(left.contains(&helper), "{helper:?}");
+}
+
+/// The limit that a helper reads when it starts `late` after its caller.
+fn read_by_a_helper_that_starts(late: Duration, limit: Duration) -> Duration {
+    let mut read = None;
+    let _ = crate::make_in_helper(
+        helper_file(),
+        helper_wanted(limit),
+        || Some(SERVED),
+        |call| {
+            move_clock_to(crate::child::now() + late);
+            read = crate::helper::parse(&call.args).map(|(_, wanted)| wanted.time_limit);
+            Ok(Made { blocks: 1 })
+        },
+    );
+    read.unwrap()
+}
+
+#[test]
+fn a_helper_that_starts_late_has_only_what_is_left() {
+    let limit = Duration::from_secs(60);
+    let read = read_by_a_helper_that_starts(Duration::from_secs(40), limit);
+    let left = Duration::from_secs(10)..=Duration::from_secs(20);
+    assert!(left.contains(&read), "{read:?}");
+
+    let read = read_by_a_helper_that_starts(limit, limit);
+    assert_eq!(read, Duration::ZERO);
+}
+
+#[test]
+fn a_limit_under_a_millisecond_is_not_rounded_up_for_a_helper() {
+    hold_clock();
+    let limit = Duration::from_micros(500);
+    assert_eq!(read_by_a_helper_that_starts(Duration::ZERO, limit), limit);
 }

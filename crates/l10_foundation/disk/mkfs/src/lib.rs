@@ -310,11 +310,22 @@ fn io(step: &'static str) -> impl FnOnce(std::io::Error) -> MkfsError {
 pub fn make_file_system(
     file: NewWriteFile,
     wanted: Wanted,
+    still_served: impl FnMut() -> Option<Served> + Send + 'static,
+) -> Result<Made, MkfsError> {
+    let deadline = Instant::now() + wanted.time_limit.min(MAX_TIME_LIMIT);
+    make_until(file, wanted, deadline, still_served)
+}
+
+/// [`make_file_system`] to a deadline that is set already, in place of
+/// [`Wanted::time_limit`].
+fn make_until(
+    file: NewWriteFile,
+    wanted: Wanted,
+    deadline: Instant,
     mut still_served: impl FnMut() -> Option<Served> + Send + 'static,
 ) -> Result<Made, MkfsError> {
-    let limit = wanted.time_limit.min(MAX_TIME_LIMIT);
-    bounded(limit.saturating_add(KILL_GRACE), move || {
-        let deadline = Instant::now() + limit;
+    let left = deadline.saturating_duration_since(Instant::now());
+    bounded(left.saturating_add(KILL_GRACE), move || {
         check::check_request(&file)?;
         let args = make::mke2fs_args(&wanted);
         make::check_tools(&wanted, file.size_bytes, &args, deadline, Child::kill)?;

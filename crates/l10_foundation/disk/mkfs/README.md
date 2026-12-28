@@ -89,7 +89,9 @@ uses either yet. The caller starts the process and must:
 The process writes nothing to the device without a go. The serve is also asked by
 `make_in_helper` before the process starts and after it answers, and an answer
 after the time limit is `TimedOut`. The process gets only what is left of the
-limit, and with none left it is not started. `run_helper` itself has no test: it
+limit, and with none left it is not started. It gets the deadline as a reading
+of the system's monotonic clock, so its start takes nothing extra: it has to run
+in the time namespace of its caller. `run_helper` itself has no test: it
 needs a block device.
 
 ## Features
