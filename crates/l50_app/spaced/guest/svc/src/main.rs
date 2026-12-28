@@ -56,6 +56,11 @@ struct Cli {
     #[arg(long, requires = "confine", value_name = "PATH")]
     execute: Vec<std::path::PathBuf>,
 
+    /// Grant execution of a regular file or beneath a directory (repeatable).
+    #[cfg(target_os = "linux")]
+    #[arg(long, requires = "confine", value_name = "PATH")]
+    execute_root: Vec<std::path::PathBuf>,
+
     /// Select the committed or single-trial release before systemd starts us.
     #[cfg(target_os = "linux")]
     #[arg(long, hide = true, conflicts_with = "hold_cgroup")]
@@ -101,6 +106,7 @@ impl From<Cli> for SpacedGuestRunConfig {
                 read_only: cli.read_only,
                 read_write: cli.read_write,
                 execute: cli.execute,
+                execute_roots: cli.execute_root,
             })
         } else {
             ConfinementMode::Disabled

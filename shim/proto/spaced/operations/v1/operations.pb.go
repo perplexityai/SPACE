@@ -4157,15 +4157,18 @@ func (x *WindowsFileMetadata) GetAttributes() uint32 {
 	return 0
 }
 
-// Absolute guest paths. An empty profile grants nothing. Execution grants
-// name individual files; read/write grants do not imply execution.
+// Absolute guest paths. An empty profile grants nothing. Read and write
+// grants do not imply execution.
 type ConfinementProfile struct {
 	state     protoimpl.MessageState `protogen:"open.v1"`
 	ReadOnly  []string               `protobuf:"bytes,1,rep,name=read_only,json=readOnly,proto3" json:"read_only,omitempty"`
 	ReadWrite []string               `protobuf:"bytes,2,rep,name=read_write,json=readWrite,proto3" json:"read_write,omitempty"`
-	Execute   []string               `protobuf:"bytes,3,rep,name=execute,proto3" json:"execute,omitempty"`
+	Execute   []string               `protobuf:"bytes,3,rep,name=execute,proto3" json:"execute,omitempty"` // Exact regular files only.
 	// Without this opt-in, require kernel enforcement on the process tree.
-	AllowRpcOnly  bool `protobuf:"varint,4,opt,name=allow_rpc_only,json=allowRpcOnly,proto3" json:"allow_rpc_only,omitempty"`
+	AllowRpcOnly bool `protobuf:"varint,4,opt,name=allow_rpc_only,json=allowRpcOnly,proto3" json:"allow_rpc_only,omitempty"`
+	// Explicitly allow execution of a regular file or beneath a directory.
+	// Only send on routes that preserve this field through to the guest.
+	ExecuteRoots  []string `protobuf:"bytes,5,rep,name=execute_roots,json=executeRoots,proto3" json:"execute_roots,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -4226,6 +4229,13 @@ func (x *ConfinementProfile) GetAllowRpcOnly() bool {
 		return x.AllowRpcOnly
 	}
 	return false
+}
+
+func (x *ConfinementProfile) GetExecuteRoots() []string {
+	if x != nil {
+		return x.ExecuteRoots
+	}
+	return nil
 }
 
 // Bound to one guest daemon lifetime and one immutable sandbox profile.
@@ -4667,13 +4677,14 @@ const file_spaced_operations_v1_operations_proto_rawDesc = "" +
 	"attributes\x18\x02 \x01(\rR\n" +
 	"attributesB\f\n" +
 	"\n" +
-	"_owner_sid\"\x90\x01\n" +
+	"_owner_sid\"\xb5\x01\n" +
 	"\x12ConfinementProfile\x12\x1b\n" +
 	"\tread_only\x18\x01 \x03(\tR\breadOnly\x12\x1d\n" +
 	"\n" +
 	"read_write\x18\x02 \x03(\tR\treadWrite\x12\x18\n" +
 	"\aexecute\x18\x03 \x03(\tR\aexecute\x12$\n" +
-	"\x0eallow_rpc_only\x18\x04 \x01(\bR\fallowRpcOnly\"\xa3\x01\n" +
+	"\x0eallow_rpc_only\x18\x04 \x01(\bR\fallowRpcOnly\x12#\n" +
+	"\rexecute_roots\x18\x05 \x03(\tR\fexecuteRoots\"\xa3\x01\n" +
 	"\x0eConfinementAck\x12\x1e\n" +
 	"\n" +
 	"generation\x18\x01 \x01(\x04R\n" +

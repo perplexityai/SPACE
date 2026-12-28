@@ -71,6 +71,7 @@ impl From<ConfinementProfile> for Confinement {
             read_only: profile.read_only.into_iter().map(Into::into).collect(),
             read_write: profile.read_write.into_iter().map(Into::into).collect(),
             execute: profile.execute.into_iter().map(Into::into).collect(),
+            execute_roots: profile.execute_roots.into_iter().map(Into::into).collect(),
         }
     }
 }
@@ -196,6 +197,7 @@ impl ExecutionService {
             (&limits.read_only, Action::Read),
             (&limits.read_write, Action::Write),
             (&limits.execute, Action::Execute),
+            (&limits.execute_roots, Action::Execute),
         ] {
             for path in paths {
                 base.require_file(action, path)?;
@@ -272,13 +274,16 @@ pub enum ConfinementLevel {
 }
 
 /// Additive grants against a trusted guest filesystem at startup.
-/// Read/write does not imply execute. Executables must be individual files.
+/// Read/write does not imply execute.
 #[derive(Clone, Debug, Default)]
 pub struct Confinement {
     pub landlock: LandlockPolicy,
     pub read_only: Vec<PathBuf>,
     pub read_write: Vec<PathBuf>,
+    /// Exact regular files. Never interprets a directory as a recursive grant.
     pub execute: Vec<PathBuf>,
+    /// Regular files or directory trees, resolved at installation.
+    pub execute_roots: Vec<PathBuf>,
 }
 
 // Linux UAPI <linux/landlock.h>. Require ABI 3: earlier versions cannot
@@ -310,6 +315,7 @@ pub(crate) struct Ruleset {
     pub(crate) enforcement: Enforcement,
     user: GuestUserName,
     policy: PathPolicy,
+    exact_programs: Vec<PathBuf>,
 }
 
 pub(crate) enum Enforcement {
@@ -428,19 +434,21 @@ impl Confinement {
         mut source: Source<'_>,
     ) -> io::Result<Arc<Ruleset>> {
         let mut policy = PathPolicy::default();
-        for (paths, rights) in [
-            (&self.read_only, READ),
-            (&self.read_write, READ | WRITE),
-            (&self.execute, EXECUTE),
+        for (paths, grant) in [
+            (&self.read_only, Grant::Read),
+            (&self.read_write, Grant::ReadWrite),
+            (&self.execute, Grant::Program),
+            (&self.execute_roots, Grant::ExecuteRoot),
         ] {
             for path in paths {
-                add_rule(&enforcement, &mut policy, path, rights, &mut source)?;
+                add_rule(&enforcement, &mut policy, path, grant, &mut source)?;
             }
         }
         Ok(Arc::new(Ruleset {
             enforcement,
             user,
             policy,
+            exact_programs: self.execute,
         }))
     }
 }
@@ -488,6 +496,14 @@ fn create_ruleset() -> io::Result<OwnedFd> {
     Ok(unsafe { OwnedFd::from_raw_fd(raw as RawFd) })
 }
 
+#[derive(Clone, Copy)]
+enum Grant {
+    Read,
+    ReadWrite,
+    Program,
+    ExecuteRoot,
+}
+
 struct Anchor {
     path: PathBuf,
     target: Target,
@@ -502,7 +518,12 @@ enum Source<'a> {
 }
 
 impl Source<'_> {
-    fn open(&mut self, path: &Path, rights: u64) -> io::Result<std::fs::File> {
+    fn open(&mut self, path: &Path, grant: Grant) -> io::Result<std::fs::File> {
+        let rights = match grant {
+            Grant::Read => READ,
+            Grant::ReadWrite => READ | WRITE,
+            Grant::Program | Grant::ExecuteRoot => EXECUTE,
+        };
         let flags = OFlags::PATH | OFlags::CLOEXEC;
         // Bind aliases once during installation. A wire request can reuse an
         // approved object or walk below it, never resolve the alias again.
@@ -538,7 +559,11 @@ impl Source<'_> {
             path,
             flags,
             Mode::empty(),
-            ResolveFlags::NO_MAGICLINKS,
+            if matches!(grant, Grant::ExecuteRoot) {
+                ResolveFlags::NO_SYMLINKS
+            } else {
+                ResolveFlags::NO_MAGICLINKS
+            },
         )?))
     }
 }
@@ -547,7 +572,7 @@ fn add_rule(
     enforcement: &Enforcement,
     policy: &mut PathPolicy,
     path: &Path,
-    mut rights: u64,
+    grant: Grant,
     source: &mut Source<'_>,
 ) -> io::Result<()> {
     if !valid_path(path) {
@@ -556,14 +581,20 @@ fn add_rule(
             "expected absolute grant without ..",
         ));
     }
-    let file = source.open(path, rights)?;
+    let file = source.open(path, grant)?;
     let metadata = file.metadata()?;
-    if rights == EXECUTE && !metadata.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "expected regular executable",
-        ));
-    }
+    let mut rights = match grant {
+        Grant::Read => READ,
+        Grant::ReadWrite => READ | WRITE,
+        Grant::ExecuteRoot if metadata.is_dir() => EXECUTE,
+        Grant::Program | Grant::ExecuteRoot if metadata.is_file() => EXECUTE,
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid executable grant",
+            ));
+        }
+    };
     let target = if metadata.is_dir() {
         Target::Tree
     } else {
@@ -695,6 +726,40 @@ impl Ruleset {
         };
         if decision != Decision::Allow {
             return Err(Status::permission_denied("executable not granted"));
+        }
+        // Only exact grants may intentionally name an alias. A tree grant
+        // must not follow even a pre-existing link on an RPC-only guest.
+        if self.level() == ConfinementLevel::RpcOnly
+            && std::iter::once(self).chain(limits).any(|rules| {
+                !rules
+                    .exact_programs
+                    .iter()
+                    .any(|p| p.as_os_str() == program)
+            })
+        {
+            let path = std::ffi::CString::new(program.as_encoded_bytes())
+                .map_err(|_| Status::invalid_argument("invalid executable path"))?;
+            // SAFETY: the child uses an already allocated C string and only
+            // openat2, close and errno. Lookup runs as the workload user.
+            unsafe {
+                command.pre_exec(move || {
+                    openat2(
+                        CWD,
+                        path.as_c_str(),
+                        OFlags::PATH | OFlags::CLOEXEC,
+                        Mode::empty(),
+                        ResolveFlags::NO_SYMLINKS,
+                    )
+                    .map(drop)
+                    .map_err(|err| {
+                        if err == rustix::io::Errno::LOOP {
+                            io::Error::from_raw_os_error(libc::EACCES)
+                        } else {
+                            err.into()
+                        }
+                    })
+                });
+            }
         }
         // Grants within a Landlock layer are additive. Separate layers let the
         // kernel intersect the actual resolved objects, not just their names.

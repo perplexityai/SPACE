@@ -7,7 +7,11 @@ use crate::proto::operations::{ConfinementAck, ConfinementLevel, ConfinementProf
 impl ConfinementProfile {
     pub fn validate(&self) -> Result<(), Status> {
         use prost::Message;
-        if self.read_only.len() + self.read_write.len() + self.execute.len() > 256
+        if self.read_only.len()
+            + self.read_write.len()
+            + self.execute.len()
+            + self.execute_roots.len()
+            > 256
             || self.encoded_len() > 64 * 1024
         {
             return Err(Status::resource_exhausted("confinement profile too large"));

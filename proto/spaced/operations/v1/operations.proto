@@ -390,14 +390,17 @@ message WindowsFileMetadata {
   uint32 attributes = 2;
 }
 
-// Absolute guest paths. An empty profile grants nothing. Execution grants
-// name individual files; read/write grants do not imply execution.
+// Absolute guest paths. An empty profile grants nothing. Read and write
+// grants do not imply execution.
 message ConfinementProfile {
   repeated string read_only = 1;
   repeated string read_write = 2;
-  repeated string execute = 3;
+  repeated string execute = 3; // Exact regular files only.
   // Without this opt-in, require kernel enforcement on the process tree.
   bool allow_rpc_only = 4;
+  // Explicitly allow execution of a regular file or beneath a directory.
+  // Only send on routes that preserve this field through to the guest.
+  repeated string execute_roots = 5;
 }
 
 enum ConfinementLevel {
