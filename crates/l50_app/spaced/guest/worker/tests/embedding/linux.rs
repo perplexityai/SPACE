@@ -156,7 +156,9 @@ impl Drop for Adopted {
 }
 
 async fn confined_tree(root: &std::path::Path, executable: WorkerExecutable) {
-    use pplx_space_spaced_guest_execution::{Confinement, CreateExecutionServiceError};
+    use pplx_space_spaced_guest_execution::{
+        AttachedProgram, Confinement, CreateExecutionServiceError,
+    };
     use pplx_space_spaced_guest_protocol::proto::bridge_guest::ReadRequest;
 
     let allowed = root.join("allowed");
@@ -229,10 +231,19 @@ async fn confined_tree(root: &std::path::Path, executable: WorkerExecutable) {
             user: None,
         })
     };
-    files
-        .write_batch(write(&allowed.join("input"), "ok"))
-        .await
-        .unwrap();
+    // Refuse an override before account lookup or reserving a retry key.
+    let other = "unconfigured-account";
+    let input = allowed.join("input");
+    let mut override_write = write(&input, "ok");
+    override_write.get_mut().user = Some(other.into());
+    assert_eq!(
+        files.write_batch(override_write).await.unwrap_err().code(),
+        tonic::Code::PermissionDenied
+    );
+    files.write_batch(write(&input, "default")).await.unwrap();
+    let mut granted = write(&input, "ok");
+    granted.get_mut().user = Some("nobody".into());
+    files.write_batch(granted).await.unwrap();
     assert_eq!(
         files
             .write_batch(write(&denied, "denied"))
@@ -262,6 +273,25 @@ async fn confined_tree(root: &std::path::Path, executable: WorkerExecutable) {
     };
     let refused = Process::start(&service, start(vec!["/bin/true".into()], "blocked")).await;
     assert!(matches!(refused, Err(error) if error.code() == tonic::Code::PermissionDenied));
+    let mut override_start = start(vec!["/bin/sh".into()], "tree");
+    override_start.get_mut().user = Some(other.into());
+    assert!(matches!(
+        Process::start(&service, override_start).await,
+        Err(error) if error.code() == tonic::Code::PermissionDenied
+    ));
+    assert_eq!(
+        service
+            .attached_command(
+                GuestUserName::parse(other).unwrap(),
+                1,
+                AttachedProgram::LoginShell,
+                &[]
+            )
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::PermissionDenied
+    );
     // The second shell opens the files itself, without another service call.
     let script = r#"
         read line < allowed/input && test "$line" = granted || exit 1

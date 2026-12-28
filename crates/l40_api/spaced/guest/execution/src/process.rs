@@ -2341,6 +2341,10 @@ impl Process for ExecutionService {
             return Err(process_id_in_use());
         }
         let account_name = user.unwrap_or_else(|| self.inner.default_operation_user.clone());
+        #[cfg(target_os = "linux")]
+        if let Some(rules) = &self.inner.confinement {
+            rules.require_user(&account_name)?;
+        }
         let (account, _start_admission) = resolve_process_account(
             self.inner.process_tasks.clone(),
             self.inner.process_payload_slots.clone(),

@@ -67,6 +67,10 @@ impl ExecutionService {
         env: &[(String, String)],
     ) -> Result<AttachedCommand, Status> {
         crate::execution::require_running(&self.inner.shutdown)?;
+        #[cfg(target_os = "linux")]
+        if let Some(rules) = &self.inner.confinement {
+            rules.require_user(&user)?;
+        }
         let account = tokio::task::spawn_blocking(move || GuestAccount::resolve(user))
             .await
             .map_err(|error| Status::internal(format!("account resolution failed: {error}")))?

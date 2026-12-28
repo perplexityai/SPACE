@@ -63,9 +63,11 @@ spaced-svc --confine \
 ```
 
 Adapt the runtime paths to the image. This example grants a shell, not an
-allowlist of shell commands. The same policy applies to all accounts and
-all starts for this daemon. Workload environment variables and requests
-cannot select or extend it.
+allowlist of shell commands. The launcher fixes the account to
+`default_operation_user` (`user` in the daemon). Process starts, attached
+shells and file operations cannot switch to another account. The guest
+account database supplies its UID, primary group and supplementary groups;
+protect it for the service lifetime.
 
 Check the running kernel before opting in. The catalog's x86-64 Linux
 6.18.44 image supports the required ABI; Linux 6.1.155 does not, even with

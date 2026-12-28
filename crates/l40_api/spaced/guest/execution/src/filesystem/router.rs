@@ -184,12 +184,12 @@ impl FilesystemHandle {
     #[cfg(target_os = "linux")]
     pub(crate) fn with_confinement(
         mut self,
-        fd: Arc<std::os::fd::OwnedFd>,
+        rules: Arc<crate::confinement::Ruleset>,
     ) -> Result<Self, crate::CreateExecutionServiceError> {
         let Backend::Workers(pool) = &mut self.backend else {
             return Err(crate::CreateExecutionServiceError::RestrictedRequiresIdentityWorkers);
         };
-        pool.ruleset = Some(fd);
+        pool.ruleset = Some(rules);
         Ok(self)
     }
 
@@ -622,7 +622,14 @@ impl FilesystemHandle {
     }
 
     fn effective_user(&self, requested_user: Option<String>) -> Result<GuestUserName, Status> {
-        crate::guest_path::effective_user(requested_user, &self.default_user)
+        let user = crate::guest_path::effective_user(requested_user, &self.default_user)?;
+        #[cfg(target_os = "linux")]
+        if let Backend::Workers(pool) = &self.backend
+            && let Some(rules) = &pool.ruleset
+        {
+            rules.require_user(&user)?;
+        }
+        Ok(user)
     }
 
     #[cfg(target_os = "linux")]

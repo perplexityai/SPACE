@@ -24,6 +24,7 @@ pub(crate) fn require_running(shutdown: &CancellationToken) -> Result<(), Status
 /// Other platforms default to Direct filesystem execution with the guest policy.
 #[derive(Clone, Debug)]
 pub struct ExecutionServiceConfig {
+    /// The only allowed account when confinement is configured.
     pub default_operation_user: GuestUserName,
     /// Image WORKDIR for commands without an explicit cwd; None uses the account home.
     pub default_working_dir: Option<std::path::PathBuf>,
@@ -112,7 +113,7 @@ pub(super) struct ExecutionServiceInner {
     pub(super) default_working_dir: Option<std::path::PathBuf>,
     pub(super) identity_policy: IdentityPolicy,
     #[cfg(target_os = "linux")]
-    pub(super) confinement: Option<crate::confinement::Ruleset>,
+    pub(super) confinement: Option<Arc<crate::confinement::Ruleset>>,
     pub(super) process_env: RwLock<EnvMap>,
     pub(super) processes: ProcessRegistry,
     pub(super) idempotency: IdempotencyStore,
@@ -218,10 +219,10 @@ impl ExecutionService {
                 return Err(CreateExecutionServiceError::UnrestrictedConfinement);
             }
             let rules = profile
-                .compile()
+                .compile(config.default_operation_user.clone())
                 .map_err(CreateExecutionServiceError::Confinement)?;
             (
-                filesystem.with_confinement(Arc::clone(&rules.fd))?,
+                filesystem.with_confinement(Arc::clone(&rules))?,
                 Some(rules),
             )
         } else {
