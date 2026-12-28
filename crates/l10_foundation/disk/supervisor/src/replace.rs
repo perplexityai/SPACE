@@ -322,7 +322,7 @@ impl Supervisor {
             return Err(Error::Record { volume, source });
         }
         let marked = inner.mark_rest(&writing, volume, &record, deadline).await;
-        inner.let_go_at_rest(volume).await;
+        inner.let_go_at_rest(volume, marked.is_ok()).await;
         if let Some(reason) = marked? {
             return Ok(Rested::Failed(reason));
         }
@@ -380,7 +380,7 @@ impl Supervisor {
         }
         let writing = inner.writing().await?;
         let marked = inner.mark_rest(&writing, volume, record, deadline).await;
-        inner.let_go_at_rest(volume).await;
+        inner.let_go_at_rest(volume, marked.is_ok()).await;
         Ok(marked?.map_or(Rested::AtRest, Rested::Failed))
     }
 
@@ -419,9 +419,14 @@ impl Inner {
 
     /// Lets go of the device of a volume whose record can hold the mark of
     /// rest: a sync that has not joined yet finds none to ask, and the
-    /// program takes no write. It stays for a retry when the record has none.
-    async fn let_go_at_rest(&self, volume: Uuid) {
-        if !matches!(self.read(volume).await, Ok(Some(now)) if !now.at_rest) {
+    /// program takes no write. It stays for a retry when the record has none,
+    /// and when the mark did not succeed and the record cannot be read.
+    async fn let_go_at_rest(&self, volume: Uuid, marked: bool) {
+        let can_hold = match self.read(volume).await {
+            Ok(now) => now.is_none_or(|now| now.at_rest),
+            Err(_) => marked,
+        };
+        if can_hold {
             self.let_go(volume);
         }
     }

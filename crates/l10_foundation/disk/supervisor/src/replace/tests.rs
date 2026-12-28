@@ -3454,3 +3454,43 @@ async fn a_record_that_is_not_serving_gets_no_endpoint_back_from_a_program_that_
     assert_eq!(rested, Rested::HoldsWrites);
     assert_eq!(supervisor.endpoint(volume), None);
 }
+
+#[tokio::test]
+async fn a_rest_whose_mark_and_readback_fail_keeps_the_device() {
+    let rig = Rig::new();
+    let (supervisor, _) = rig.start().await;
+    let spec = rig.spec(1);
+    supervisor.serve(spec.clone()).await.unwrap();
+    let volume = spec.id;
+    let reached = Arc::new(Notify::new());
+    *lock(&supervisor.inner.stop_at) = Some((Cut::RestAsked, Arc::clone(&reached)));
+    let one = supervisor.clone();
+    let rest = tokio::spawn(async move { one.rest(volume, 10 * SECOND).await });
+    reached.notified().await;
+    // The mark's first write fails, and so does the read after it.
+    let inner = Arc::downgrade(&supervisor.inner);
+    before_the_next_failing_change(&supervisor, move || {
+        let inner = inner.upgrade().unwrap();
+        inner.reads_to_a_failure.store(1, SeqCst);
+    });
+    *lock(&supervisor.inner.stop_at) = None;
+    supervisor.inner.go.notify_one();
+    rest.await.unwrap().unwrap_err();
+    *lock(&supervisor.inner.at_change) = None;
+    let rested = supervisor.rest(volume, 10 * SECOND).await.unwrap();
+    assert_eq!(rested, Rested::AtRest);
+    // The retry synced the device that was held: it opened none again.
+    assert_eq!(rig.sync.syncs.opened.load(SeqCst), 1);
+}
+
+/// A hook that runs `once` and fails each change of a record from here on.
+fn before_the_next_failing_change(
+    supervisor: &Supervisor,
+    once: impl Fn() + Send + Sync + 'static,
+) {
+    let hook = move || {
+        once();
+        Err(std::io::Error::other("a test failed this write"))
+    };
+    *lock(&supervisor.inner.at_change) = Some(Arc::new(hook));
+}
