@@ -244,6 +244,7 @@ async fn confined_tree(root: &std::path::Path, executable: WorkerExecutable) {
         ExecutionService::with_config(CancellationToken::new(), invalid),
         Err(CreateExecutionServiceError::Confinement(error)) if error.kind() == std::io::ErrorKind::NotFound
     ));
+    let mut limits = config.confinement.clone().unwrap();
     let service = ExecutionService::with_config(CancellationToken::new(), config).unwrap();
     assert_eq!(service.confinement_level(), Some(expected));
     eprintln!("testing guest confinement: {expected:?}");
@@ -422,6 +423,80 @@ async fn confined_tree(root: &std::path::Path, executable: WorkerExecutable) {
     };
     let refused = Process::start(&service, start(vec!["/bin/true".into()], "blocked")).await;
     assert!(matches!(refused, Err(error) if error.code() == tonic::Code::PermissionDenied));
+    if expected == ConfinementLevel::RpcOnly {
+        assert!(matches!(service.restrict_launch(Confinement::default()),
+            Err(e) if e.kind() == std::io::ErrorKind::Unsupported));
+    }
+    let empty = service
+        .restrict_launch(Confinement {
+            landlock: LandlockPolicy::BestEffort,
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(
+        matches!(service.start_restricted(&empty, start(vec!["/bin/sh".into()], "limited")).await,
+        Err(error) if error.code() == tonic::Code::PermissionDenied)
+    );
+
+    // Remove one base read, narrow the output tree to read-only, and try
+    // granting a file and executable that the base never authorized.
+    limits.read_only.retain(|path| path != &readable);
+    limits.read_only.push(allowed.clone());
+    limits.read_write = vec![denied.clone()];
+    limits.execute.push("/bin/true".into());
+    let limited = service.restrict_launch(limits).unwrap();
+    assert_eq!(limited.confinement_level(), expected);
+    assert!(
+        matches!(service.start_restricted(&limited, start(vec!["/bin/true".into()], "limited")).await,
+        Err(error) if error.code() == tonic::Code::PermissionDenied)
+    );
+    let probe = match expected {
+        ConfinementLevel::Landlock => {
+            r#"
+            read line < allowed/input && test "$line" = granted || exit 1
+            (read line < readable) && exit 2
+            (echo changed > allowed/result) && exit 3
+            (read line < denied) && exit 4
+            exit 0
+        "#
+        }
+        // Only the initial program is checked without process-tree support.
+        ConfinementLevel::RpcOnly => r#"read line < denied && test "$line" = private"#,
+    };
+    let scoped_start = || {
+        start(
+            vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                r#"/bin/sh -c "$1""#.into(),
+                "probe".into(),
+                probe.into(),
+            ],
+            "limited",
+        )
+    };
+    let mut assigned = scoped_start();
+    assigned.get_mut().process_id = Some("assigned".into());
+    assert!(matches!(service.start_restricted(&limited, assigned).await,
+        Err(error) if error.code() == tonic::Code::InvalidArgument));
+    for _ in 0..2 {
+        let mut events = service
+            .start_restricted(&limited, scoped_start())
+            .await
+            .unwrap()
+            .into_inner();
+        let mut exited = false;
+        while let Some(event) = events.next().await {
+            if let Some(Event::Exit(exit)) = event.unwrap().event {
+                assert!(matches!(exit.outcome, Some(Outcome::Exited(exit)) if exit.exit_code == 0));
+                exited = true;
+            }
+        }
+        assert!(exited);
+    }
+    assert!(!allowed.join("result").exists());
+    assert!(matches!(Process::start(&service, scoped_start()).await,
+        Err(error) if error.code() == tonic::Code::FailedPrecondition));
     let mut override_start = start(vec!["/bin/sh".into()], "tree");
     override_start.get_mut().user = Some(other.into());
     assert!(matches!(
