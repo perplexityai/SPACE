@@ -361,10 +361,20 @@ fn remove_if_old_then(entry: &fs::DirEntry, looked: impl FnOnce(&Path)) -> io::R
         }
         opened => opened.transpose()?,
     };
-    match held.as_ref().map(File::try_lock) {
-        Some(Err(TryLockError::WouldBlock)) => Ok(()),
-        Some(Err(TryLockError::Error(error))) => Err(error),
-        Some(Ok(())) | None => fs::remove_file(entry.path()),
+    remove_unlocked(&entry.path(), held)
+}
+
+/// Removes `path` unless a writer holds `held`, the file the scan opened there.
+fn remove_unlocked(path: &Path, held: Option<File>) -> io::Result<()> {
+    let Some(held) = held else {
+        return fs::remove_file(path);
+    };
+    match held.try_lock() {
+        Err(TryLockError::WouldBlock) => Ok(()),
+        Err(TryLockError::Error(error)) => Err(error),
+        // Another scan removed it since the open. The name may be a new file's.
+        Ok(()) if held.metadata()?.nlink() == 0 => Ok(()),
+        Ok(()) => fs::remove_file(path),
     }
 }
 

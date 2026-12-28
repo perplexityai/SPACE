@@ -32,3 +32,17 @@ fn a_link_that_takes_an_old_file_s_place_is_skipped() {
     .unwrap();
     assert!(fs::symlink_metadata(&path).unwrap().is_symlink());
 }
+
+#[test]
+fn a_scan_whose_file_another_scan_removed_leaves_the_new_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("unfinished");
+    let old = File::create(&path).unwrap();
+    old.set_modified(SystemTime::UNIX_EPOCH).unwrap();
+    let held = File::open(&path).unwrap();
+    let entry = fs::read_dir(dir.path()).unwrap().next().unwrap().unwrap();
+    remove_if_old(&entry).unwrap();
+    let new = create_locked(&path, |_| {}).unwrap();
+    remove_unlocked(&path, Some(held)).unwrap();
+    assert_eq!(new.metadata().unwrap().nlink(), 1);
+}
