@@ -63,6 +63,25 @@ catches an old file system's superblock, not old bytes further in.
 
 Only then is the answer `Ok(Made)`. There is no "already made" answer.
 
+## The make in another process
+
+`make_in_helper` does the same make in a process of its own, so that a device
+that does not answer holds that process. `run_helper` is that process. No program
+uses either yet. The caller starts the process and must:
+
+- add one argument to `HelperCall::args`: a path for its answer, with no file
+  there yet;
+- watch the standard output of the process, and once `helper_asks` is true,
+  answer with `tell_helper`: a go only if the serve still serves
+  `NewWriteFile::served`;
+- give what the process wrote to `helper_answer`;
+- on `HeldInHelper`, keep the device and write file until the process is gone.
+
+The process writes nothing to the device without a go. The serve is also asked by
+`make_in_helper` before the process starts and after it answers, and an answer
+after the time limit is `TimedOut`. `run_helper` itself has no test: it needs a
+block device.
+
 ## Features
 
 `has_journal ext_attr resize_inode dir_index filetype extent 64bit flex_bg

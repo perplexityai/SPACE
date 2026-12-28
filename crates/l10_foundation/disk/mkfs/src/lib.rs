@@ -20,7 +20,9 @@ mod helper;
 mod make;
 mod superblock;
 
-pub use helper::{HELPER, HelperCall, helper_answer, make_in_helper, run_helper};
+pub use helper::{
+    HELPER, HelperCall, helper_answer, helper_asks, make_in_helper, run_helper, tell_helper,
+};
 pub use superblock::ReadBack;
 
 const SYS_BLOCK: &str = "/sys/dev/block";
@@ -93,7 +95,9 @@ impl NewWriteFile {
         }
     }
 
-    fn served(&self) -> Served {
+    /// What the serve of this make serves.
+    #[must_use]
+    pub fn served(&self) -> Served {
         Served {
             major: self.major,
             minor: self.minor,
@@ -270,6 +274,11 @@ pub enum MkfsError {
     /// written is not known: treat the file system as not made.
     #[error("the make failed: {0}")]
     InHelper(String),
+    /// The make of another process passed its limit, and a tool of it still
+    /// holds the device. The caller must keep the device until that process
+    /// is gone.
+    #[error("the time limit passed and a tool still holds the device")]
+    HeldInHelper,
     #[error("the thread that made the file system was lost")]
     WorkerLost,
 }

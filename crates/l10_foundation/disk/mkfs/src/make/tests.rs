@@ -540,3 +540,213 @@ fn a_read_back_with_other_features_is_refused() {
         }
     }
 }
+
+fn helper_file() -> NewWriteFile {
+    NewWriteFile::of_a_new_make_serve("/dev/ublkb7", 259, 7, 7, 1 << 30, OWNER_TAG)
+}
+
+fn helper_wanted(time_limit: Duration) -> Wanted {
+    Wanted {
+        uuid: UUID,
+        root_uid: 1000,
+        root_gid: 1001,
+        mke2fs: "/usr/sbin/mke2fs".into(),
+        e2fsck: "/usr/sbin/e2fsck".into(),
+        time_limit,
+    }
+}
+
+#[test]
+fn a_helper_gets_the_make_as_asked_and_a_serve_changed_meanwhile_is_not_made() {
+    let wanted = helper_wanted(Duration::from_secs(9));
+    let served = std::cell::Cell::new(Some(SERVED));
+    let made = crate::make_in_helper(
+        helper_file(),
+        wanted.clone(),
+        || served.get(),
+        |call| {
+            let (given, asked) = crate::helper::parse(&call.args).unwrap();
+            assert_eq!(format!("{given:?}"), format!("{:?}", helper_file()));
+            assert_eq!(format!("{asked:?}"), format!("{wanted:?}"));
+            served.set(None);
+            Ok(Made { blocks: 1 })
+        },
+    );
+    assert!(matches!(
+        made,
+        Err(MkfsError::NotStillServed {
+            at: Asked::BeforeMade,
+            ..
+        })
+    ));
+
+    let made = crate::make_in_helper(
+        helper_file(),
+        wanted,
+        || None,
+        |_| panic!("a helper was started for a serve that is gone"),
+    );
+    assert!(matches!(
+        made,
+        Err(MkfsError::NotStillServed {
+            at: Asked::BeforeMake,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn a_late_answer_for_a_helper_make_is_not_made() {
+    let limit = Duration::from_secs(5);
+    let made = crate::make_in_helper(
+        helper_file(),
+        helper_wanted(limit),
+        || Some(SERVED),
+        |_| {
+            move_clock_to(crate::child::now() + limit);
+            Ok(Made { blocks: 1 })
+        },
+    );
+    assert!(
+        matches!(made, Err(MkfsError::TimedOut(Tool::E2fsck))),
+        "{made:?}"
+    );
+}
+
+#[test]
+fn the_time_limit_of_a_helper_make_reads_back_in_range() {
+    let day = Duration::from_secs(24 * 60 * 60);
+    let cases = [
+        (Duration::MAX, day, day),
+        (
+            Duration::from_micros(1),
+            Duration::from_micros(1),
+            Duration::from_millis(1),
+        ),
+    ];
+    for (wanted, limit, read) in cases {
+        let mut seen = None;
+        // The short limit has passed by the answer, so the result is not looked at.
+        let _ = crate::make_in_helper(
+            helper_file(),
+            helper_wanted(wanted),
+            || Some(SERVED),
+            |call| {
+                let parsed = crate::helper::parse(&call.args);
+                seen = Some((call.limit, parsed.map(|(_, wanted)| wanted.time_limit)));
+                Ok(Made { blocks: 1 })
+            },
+        );
+        assert_eq!(seen, Some((limit, Some(read))), "{wanted:?}");
+    }
+}
+
+/// Makes on the image as the helper does, with a caller that answers its ask as
+/// `told` says. Returns how often it asked.
+fn make_as_helper(
+    image: &Image,
+    told: Option<bool>,
+    go: &Path,
+    wait: Duration,
+) -> (Result<Made, MkfsError>, u32) {
+    let mut asked = 0;
+    let still_served =
+        crate::helper::serve_by_asking(SERVED, go.to_owned(), Instant::now() + wait, || {
+            asked += 1;
+            assert_eq!(superblock_of(image), [0; 2048], "written before the ask");
+            if let Some(write) = told {
+                crate::tell_helper(go, write).unwrap();
+            }
+        });
+    let made = make_while(image, &wanted(), still_served, number_asked_for);
+    (made, asked)
+}
+
+fn refused_before_mke2fs(made: &Result<Made, MkfsError>) -> bool {
+    matches!(
+        made,
+        Err(MkfsError::NotStillServed {
+            at: Asked::BeforeMake,
+            served: None,
+        })
+    )
+}
+
+#[test]
+fn a_helper_writes_nothing_until_it_is_told_to() {
+    let cases = [
+        (Some(true), Duration::from_secs(60)),
+        (Some(false), Duration::from_secs(60)),
+        (None, Duration::from_millis(200)),
+    ];
+    for (told, wait) in cases {
+        let image = image(SIZE);
+        let go = image.dir.path().join("go");
+        let (made, asked) = make_as_helper(&image, told, &go, wait);
+        assert_eq!(asked, 1, "{told:?}");
+        if told == Some(true) {
+            assert!(made.is_ok(), "{made:?}");
+        } else {
+            assert!(refused_before_mke2fs(&made), "{told:?}: {made:?}");
+            assert_eq!(superblock_of(&image), [0; 2048], "{told:?}");
+        }
+    }
+}
+
+#[test]
+fn a_go_that_is_there_before_the_ask_is_no_go() {
+    let image = image(SIZE);
+    let go = image.dir.path().join("go");
+    crate::tell_helper(&go, true).unwrap();
+    let (made, asked) = make_as_helper(&image, None, &go, Duration::from_secs(60));
+    assert!(refused_before_mke2fs(&made), "{made:?}");
+    assert_eq!(asked, 0);
+    assert_eq!(superblock_of(&image), [0; 2048]);
+}
+
+#[test]
+fn a_helper_that_asked_writes_only_on_a_whole_go() {
+    let dir = tempfile::tempdir().unwrap();
+    let cases: [(Option<&str>, bool); 4] = [
+        (Some("go\n"), true),
+        (Some("no\n"), false),
+        (Some("go"), false),
+        (None, false),
+    ];
+    for (number, (said, write)) in cases.into_iter().enumerate() {
+        let go = dir.path().join(number.to_string());
+        if let Some(said) = said {
+            fs::write(&go, said).unwrap();
+        }
+        let deadline = Instant::now() + Duration::from_millis(200);
+        assert_eq!(
+            crate::helper::told_to_write(&go, deadline),
+            write,
+            "{said:?}"
+        );
+    }
+}
+
+#[test]
+fn what_a_helper_said_reads_as_its_answer() {
+    let held = "failed the time limit passed and a tool still holds the device\n";
+    for before in ["", "ask\n"] {
+        let read = |line: &str| crate::helper_answer(format!("{before}{line}").as_bytes());
+        assert!(matches!(read("made 7\n"), Some(Ok(Made { blocks: 7 }))));
+        assert!(
+            matches!(read("failed why\n"), Some(Err(MkfsError::InHelper(why))) if why == "why")
+        );
+        assert!(matches!(read(held), Some(Err(MkfsError::HeldInHelper))));
+        assert!(read("made 7").is_none());
+    }
+    assert!(crate::helper_answer(b"ask\n").is_none());
+    assert!(crate::helper_asks(b"ask\n"));
+    assert!(!crate::helper_asks(b"ask"));
+    assert!(!crate::helper_asks(b"made 7\n"));
+
+    let dir = tempfile::tempdir().unwrap();
+    let go = dir.path().join("go");
+    crate::tell_helper(&go, false).unwrap();
+    assert!(crate::tell_helper(&go, true).is_err());
+    assert_eq!(fs::read(&go).unwrap(), b"no\n");
+}

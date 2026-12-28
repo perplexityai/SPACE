@@ -2,7 +2,13 @@
 //! answer then holds that process and not the node manager.
 
 use std::{
-    ffi::OsString, io::Write as _, path::PathBuf, process::ExitCode, thread, time::Duration,
+    ffi::OsString,
+    fs::{self, OpenOptions},
+    io::{self, Write as _},
+    path::{Path, PathBuf},
+    process::ExitCode,
+    thread,
+    time::{Duration, Instant},
 };
 
 use uuid::Uuid;
@@ -16,11 +22,73 @@ use crate::{
 pub const HELPER: &str = "mkfs";
 /// How often a helper whose tool cannot be stopped looks whether it is gone.
 const HELD_POLL: Duration = Duration::from_millis(100);
+/// The answer of a helper whose tool still holds the device.
+const TOOL_HOLDS: &str = "failed the time limit passed and a tool still holds the device";
+
+/// The line of a helper that holds the device and asks whether to write it.
+const ASK: &[u8] = b"ask\n";
+const GO: &[u8] = b"go\n";
+const NO: &[u8] = b"no\n";
+/// How often a helper that asked looks for the answer.
+const ASK_POLL: Duration = Duration::from_millis(20);
+
+/// Whether a helper has asked, see [`tell_helper`].
+#[must_use]
+pub fn helper_asks(said: &[u8]) -> bool {
+    said.starts_with(ASK)
+}
+
+/// Answers a helper that asks, in the file that its last argument names.
+///
+/// # Errors
+///
+/// When the file is there already or is not written.
+pub fn tell_helper(go: &Path, write: bool) -> io::Result<()> {
+    let said = if write { GO } else { NO };
+    let mut file = OpenOptions::new().write(true).create_new(true).open(go)?;
+    file.write_all(said)
+}
+
+/// Waits for the answer to an ask. All but a whole go before `deadline` is a no.
+pub(crate) fn told_to_write(go: &Path, deadline: Instant) -> bool {
+    loop {
+        match fs::read(go) {
+            Ok(said) if said == GO => return true,
+            Ok(said) if said == NO => return false,
+            _ if Instant::now() >= deadline => return false,
+            _ => thread::sleep(ASK_POLL),
+        }
+    }
+}
+
+/// The serve as the helper knows it. Its first ask comes with the device open,
+/// just before the first write: the helper asks its caller there with `say`,
+/// and without a go it serves nothing. A `go` that is there before the helper
+/// asked is no answer. The caller looks at the serve again itself before it
+/// takes the make.
+pub(crate) fn serve_by_asking(
+    served: Served,
+    go: PathBuf,
+    deadline: Instant,
+    mut say: impl FnMut(),
+) -> impl FnMut() -> Option<Served> {
+    let mut write = None;
+    move || {
+        let write = *write.get_or_insert_with(|| {
+            matches!(go.try_exists(), Ok(false)) && {
+                say();
+                told_to_write(&go, deadline)
+            }
+        });
+        write.then_some(served)
+    }
+}
 
 /// One make for [`run_helper`] to do.
 #[derive(Debug, Clone)]
 pub struct HelperCall {
-    /// The arguments of the program, [`HELPER`] first.
+    /// The arguments of the program, [`HELPER`] first. The caller adds one
+    /// more, see [`run_helper`].
     pub args: Vec<OsString>,
     /// The tag of the device, which names this try.
     pub owner_tag: u64,
@@ -30,7 +98,11 @@ pub struct HelperCall {
 
 /// [`make_file_system`] by another process, which `run` starts with the call's
 /// arguments and whose answer it reads with [`helper_answer`]. The other
-/// process cannot ask the serve, so it is asked here, before and after.
+/// process cannot ask the serve, so it is asked here, before and after. When
+/// that process is about to write it asks too ([`helper_asks`]). `run` has to
+/// answer it with [`tell_helper`]: a go only if the serve still serves
+/// [`NewWriteFile::served`] then. This function cannot check that answer.
+/// Without one the other process writes nothing and fails at its limit.
 ///
 /// # Errors
 ///
@@ -86,7 +158,7 @@ fn call(file: &NewWriteFile, wanted: &Wanted) -> HelperCall {
     HelperCall {
         args,
         owner_tag: file.owner_tag,
-        limit: wanted.time_limit,
+        limit: wanted.time_limit.min(MAX_TIME_LIMIT),
     }
 }
 
@@ -120,19 +192,25 @@ pub(crate) fn parse(args: &[OsString]) -> Option<(NewWriteFile, Wanted)> {
     (helper == HELPER).then_some((file, wanted))
 }
 
-/// The helper itself. It writes one line to its standard output, and ends only
-/// once no tool of its own holds the device.
+/// The helper itself. Its arguments are the [`HelperCall::args`] of one call and
+/// one more, which the caller adds: the path of the file for its answer to the
+/// ask. No file may be at that path when the helper starts. The helper opens the
+/// device, asks on its standard output, and writes only when that file says to.
+/// It answers in one line, and ends only once no tool of its own holds the
+/// device.
 pub fn run_helper(args: impl Iterator<Item = OsString>) -> ExitCode {
-    let args: Vec<OsString> = args.collect();
-    let Some((file, wanted)) = parse(&args) else {
+    let mut args: Vec<OsString> = args.collect();
+    let go = args.pop().map(PathBuf::from);
+    let Some((go, (file, wanted))) = go.zip(parse(&args)) else {
         answer("failed the arguments of the make do not read");
         return ExitCode::FAILURE;
     };
-    let served = file.served();
-    match make_file_system(file, wanted, move || Some(served)) {
+    let deadline = Instant::now() + wanted.time_limit.min(MAX_TIME_LIMIT);
+    let still_served = serve_by_asking(file.served(), go, deadline, || answer("ask"));
+    match make_file_system(file, wanted, still_served) {
         Ok(made) => answer(&format!("made {}", made.blocks)),
         Err(MkfsError::NotKnownStillRunning(mut tool)) => {
-            answer("failed the time limit passed and a tool still holds the device");
+            answer(TOOL_HOLDS);
             while !tool.child_ended() {
                 thread::sleep(HELD_POLL);
             }
@@ -160,6 +238,7 @@ fn answer(line: &str) {
 /// What a helper said: `None` until it has said a whole line.
 #[must_use]
 pub fn helper_answer(said: &[u8]) -> Option<Result<Made, MkfsError>> {
+    let said = said.strip_prefix(ASK).unwrap_or(said);
     let end = said.iter().position(|byte| *byte == b'\n')?;
     let line = String::from_utf8_lossy(said.get(..end)?);
     let made = line
@@ -167,6 +246,7 @@ pub fn helper_answer(said: &[u8]) -> Option<Result<Made, MkfsError>> {
         .and_then(|blocks| blocks.parse().ok());
     Some(match made {
         Some(blocks) => Ok(Made { blocks }),
+        None if line == TOOL_HOLDS => Err(MkfsError::HeldInHelper),
         None => Err(MkfsError::InHelper(
             line.strip_prefix("failed ").unwrap_or(&line).to_owned(),
         )),
