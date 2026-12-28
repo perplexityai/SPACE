@@ -6873,6 +6873,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "pplx-space-disk-handover"
+version = "0.8.3"
+dependencies = [
+ "nix 0.31.3",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.20",
+ "uuid",
+]
+
+[[package]]
 name = "pplx-space-disk-headroom"
 version = "0.8.3"
 dependencies = [
