@@ -151,7 +151,7 @@ impl ExecutionService {
                     "attached workers disabled under confinement",
                 ));
             }
-            rules.configure(&mut command)?;
+            rules.configure(&mut command, None)?;
         }
         Ok(AttachedCommand {
             command,

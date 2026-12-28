@@ -8,7 +8,9 @@ use pplx_space_guest_process::GuestUserName;
 use pplx_space_policy_decision::{Action, Decision, PathPolicy, Target, valid_path};
 use rustix::fs::{CWD, Mode, OFlags, ResolveFlags, openat2};
 use tokio::process::Command;
-use tonic::Status;
+use tonic::{Request, Response, Status};
+
+use crate::{ExecutionService, Process, StartRequest};
 
 /// How a trusted launcher handles a guest without Landlock ABI 3.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -72,6 +74,80 @@ pub(crate) enum Enforcement {
     RpcOnly,
 }
 
+/// Prepared restrictions carry no authority to start a process. Only the
+/// service that prepared them can apply them, including on retries.
+#[derive(Clone)]
+pub struct LaunchRestriction {
+    owner: std::sync::Weak<crate::execution::ExecutionServiceInner>,
+    limits: LaunchLimits,
+}
+
+#[derive(Clone)]
+pub(crate) struct LaunchLimits {
+    pub(crate) id: uuid::Uuid,
+    pub(crate) rules: Arc<Ruleset>,
+}
+
+impl ExecutionService {
+    /// Prepare an independent restriction against the service's fixed profile.
+    /// Blocking: resolves trusted grant paths. Reuse the restriction for retries.
+    pub fn restrict_launch(&self, limits: Confinement) -> io::Result<LaunchRestriction> {
+        let base = self.inner.confinement.as_ref().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "launch limits require a service profile",
+            )
+        })?;
+        let enforcement = match base.level() {
+            ConfinementLevel::Landlock => Enforcement::Landlock(Arc::new(create_ruleset()?)),
+            ConfinementLevel::RpcOnly if limits.landlock == LandlockPolicy::BestEffort => {
+                Enforcement::RpcOnly
+            }
+            ConfinementLevel::RpcOnly => {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "launch requires process-tree confinement",
+                ));
+            }
+        };
+        Ok(LaunchRestriction {
+            owner: Arc::downgrade(&self.inner),
+            limits: LaunchLimits {
+                id: uuid::Uuid::now_v7(),
+                rules: limits.prepare(base.user.clone(), enforcement)?,
+            },
+        })
+    }
+}
+
+impl LaunchRestriction {
+    pub fn confinement_level(&self) -> ConfinementLevel {
+        self.limits.rules.level()
+    }
+}
+
+impl ExecutionService {
+    /// Use the same admission, retry, lifecycle and supervision as ordinary starts.
+    pub async fn start_restricted(
+        &self,
+        restriction: &LaunchRestriction,
+        mut request: Request<StartRequest>,
+    ) -> Result<Response<<ExecutionService as Process>::StartStream>, Status> {
+        if !restriction.owner.ptr_eq(&Arc::downgrade(&self.inner)) {
+            return Err(Status::invalid_argument(
+                "restriction belongs to another service",
+            ));
+        }
+        if request.get_ref().process_id.is_some() {
+            return Err(Status::invalid_argument(
+                "restricted launches use service-assigned process IDs",
+            ));
+        }
+        request.extensions_mut().insert(restriction.limits.clone());
+        Process::start(self, request).await
+    }
+}
+
 impl Confinement {
     pub(crate) fn compile(self, user: GuestUserName) -> io::Result<Arc<Ruleset>> {
         let enforcement = match probe() {
@@ -85,6 +161,10 @@ impl Confinement {
             }
             Err(error) => return Err(error),
         };
+        self.prepare(user, enforcement)
+    }
+
+    fn prepare(self, user: GuestUserName, enforcement: Enforcement) -> io::Result<Arc<Ruleset>> {
         let mut policy = PathPolicy::default();
         for (paths, rights) in [
             (&self.read_only, READ),
@@ -279,20 +359,40 @@ impl Ruleset {
         Ok(())
     }
 
-    pub(crate) fn configure(&self, command: &mut Command) -> Result<(), Status> {
+    pub(crate) fn configure(
+        &self,
+        command: &mut Command,
+        limits: Option<&Ruleset>,
+    ) -> Result<(), Status> {
         // Admission never searches a workload-controlled PATH.
         let program = command.as_std().get_program();
-        if self.policy.evaluate(Action::Execute, program) != Decision::Allow {
+        let decision = match limits {
+            Some(extra) => self
+                .policy
+                .restrict(&extra.policy)
+                .evaluate(Action::Execute, program),
+            None => self.policy.evaluate(Action::Execute, program),
+        };
+        if decision != Decision::Allow {
             return Err(Status::permission_denied("executable not granted"));
         }
+        // Grants within a Landlock layer are additive. Separate layers let the
+        // kernel intersect the actual resolved objects, not just their names.
+        self.install(command);
+        if let Some(extra) = limits {
+            extra.install(command);
+        }
+        Ok(())
+    }
+
+    fn install(&self, command: &mut Command) {
         let Enforcement::Landlock(fd) = &self.enforcement else {
-            return Ok(());
+            return;
         };
         let fd = Arc::clone(fd);
         // SAFETY: credentials already installed no_new_privs. Only the
         // restriction syscall and errno access run between fork and exec.
         unsafe { command.pre_exec(move || restrict(fd.as_raw_fd())) };
-        Ok(())
     }
 }
 

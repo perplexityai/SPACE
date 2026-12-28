@@ -36,7 +36,7 @@ mod attached;
 #[cfg(target_os = "linux")]
 mod confinement;
 #[cfg(target_os = "linux")]
-pub use confinement::{Confinement, ConfinementLevel, LandlockPolicy};
+pub use confinement::{Confinement, ConfinementLevel, LandlockPolicy, LaunchRestriction};
 mod execution;
 mod filesystem;
 pub use filesystem::router::FilesystemHandle;

@@ -103,6 +103,29 @@ Landlock enabled. Keep the flags on rollback: an unsupported daemon must
 reject them rather than serve unconfined. Removing the flags explicitly
 disables confinement. No template or execution environment opts in by default.
 
+### Narrowing a launch in an embedded service
+
+Call `ExecutionService::restrict_launch` off the async runtime with a second
+complete allowlist, including runtime dependencies. The resulting
+`LaunchRestriction` cannot start a process. Pass it to the same service's
+`start_restricted` to check both executable lists and assign a process ID.
+The child enters both Landlock rulesets. Sibling permissions are unchanged.
+
+Allocate keys service-wide and reuse the same restriction and key for
+retries. Detached output beyond each
+record's guaranteed share competes for the service's byte budget. Keep a
+reader attached for lossless delivery; a lagged cursor is not a reason to
+rerun a command. Use separate services for independent resource budgets.
+
+Without a configured base, construction fails. An RPC-only base requires
+explicit best effort on the launch too: only initial admission is narrowed,
+not what the program can do once started. Check `confinement_level()`.
+Grant paths must be trusted when preparing either profile. This handle
+exposes no filesystem, attach or control methods. Standalone file requests
+still use the service profile; do not give restricted callers the service
+or its file handle. The launch limits are local to the Rust embedding API,
+not fields on the process RPC.
+
 ## Guest process requirements
 
 - Linux identity workers require `ExecutionServiceConfig::worker_executable`.
