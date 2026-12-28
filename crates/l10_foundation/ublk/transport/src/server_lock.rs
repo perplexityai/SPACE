@@ -117,7 +117,7 @@ pub enum ServerLockError {
     Replaced { path: PathBuf },
 }
 
-/// What `UVMUblkDev::failures` gives.
+/// What [`UVMUblkDev::failures`](crate::UVMUblkDev::failures) gives.
 pub(crate) type Failures = watch::Receiver<Option<ServeFailure>>;
 
 /// The held lock of one write file. There is no `Drop`, no unlock and no close:
@@ -534,6 +534,12 @@ impl ServerLock {
         }
     }
 
+    /// Whether an end is not known: a mark, or a command still counted.
+    #[cfg(test)]
+    pub(crate) fn end_not_known(&self) -> bool {
+        self.refusal().is_some()
+    }
+
     /// Whether an end on this lock is not known, for good: a queue worker
     /// that did not end or was not set up in time, a command whose end is lost
     /// or did not come, or a call that was dropped or panicked with a command
@@ -563,7 +569,7 @@ impl ServerLock {
     /// - a read-only target, which holds no lock.
     ///
     /// [`Self::is_end_not_known`] and
-    /// `UVMUblkDev::failures` tell of the lost
+    /// [`UVMUblkDev::failures`](crate::UVMUblkDev::failures) tell of the lost
     /// ends and of the failed queues.
     pub fn is_flush_failed(&self) -> bool {
         self.flush_failed.load(Ordering::SeqCst)
@@ -721,6 +727,21 @@ pub(crate) fn check_same_file(file: &File, path: &Path) -> Result<(), ServerLock
         Ok(())
     } else {
         Err(replaced())
+    }
+}
+
+/// The lock of a write file that no one holds, for a test with no runtime.
+#[cfg(test)]
+pub(crate) fn taken(write_file: &Path) -> &'static ServerLock {
+    let take = std::pin::pin!(ServerLock::take(
+        write_file,
+        write_file.parent().unwrap(),
+        Duration::ZERO
+    ));
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    match std::future::Future::poll(take, &mut context) {
+        std::task::Poll::Ready(lock) => lock.unwrap(),
+        std::task::Poll::Pending => panic!("a free lock is taken at once"),
     }
 }
 

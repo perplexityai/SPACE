@@ -179,3 +179,10 @@ pub(crate) fn path_of(hex: &str) -> Option<PathBuf> {
         .then_some(bytes?)
         .map(|bytes| OsString::from_vec(bytes).into())
 }
+
+/// The claim file of a test whose `claim_dir` is the folder of its write file.
+#[cfg(test)]
+pub(crate) fn claim_path(write_file: &Path) -> PathBuf {
+    let place = ClaimPlace::of(write_file, write_file.parent().unwrap());
+    place.unwrap().path
+}

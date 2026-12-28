@@ -61,18 +61,42 @@ target in the package of another crate that names the library does not build.
   a thread of its own. No caller waits in the kernel. `new` blocks until the
   thread is set up, with a time limit. No test sends a command of the ublk
   driver through it. Linux only.
+- `UserBuffer` and `IOBuffer`: the I/O buffer of a queue slot, one aligned
+  heap allocation that starts as zeros. Linux only.
+- `UVMUblkQueue`, `UblkQueueIoDesc` and `UblkDescOperation`: the descriptors of
+  a queue and the two commands of a slot. Linux only.
 - `end_device`, `end_device_after_stop` and `give_up_device`: stop and delete
   the device of an owner from another process than its server, within a limit
   of the caller. `read_device`: what a number names, with no change. Linux
   only.
+- `probe_control_device`: open the control device, send one `GET_FEATURES`
+  and return the feature bits, or a typed `ProbeError` after a time limit at
+  the latest. Linux only.
 - `wait_for_ublk_dev`: wait until the block node of a device opens for
   reading. Linux only.
-- `ServerLock`: the lock of a write file, which a server holds for as long as
-  its process lives. Linux only.
+- `UVMUblkTarget`, `basic_params` and `BLOCK_SHIFT`: what a device serves, the
+  basic parameters of a block device, and the size of its blocks, 4096 bytes;
+  `request_range`, the byte offset and length of a request. Linux only.
+- `run_slots`, `QueueEnd` and `SlotTaskError`: the jobs of the slots of one
+  queue, one for each tag, on the thread that polls them. Linux only.
+- `UVMUblkDevBuilder`, `UVMUblkDev` and `QueueWorkers`: add a device for a
+  target, or attach to one by user recovery, open its char device, spawn a
+  worker for each queue, start or resume it, and wait for its stop by another
+  process. `QueueThreads` serves each queue on a thread with a ring of its
+  own. Linux only.
+- `ServerLock`, `WriteGuard` and `WriteMethod` (how a target says it writes): the lock of a write file, which a server holds
+  for as long as its process lives, and what a target says guards its write
+  file. A writable target of this crate is made from the lock, so that the old
+  server is seen ended, by the lock, before a recovery. Linux only.
+- `block_device_numbers`: the major and minor number of `/dev/ublkbN`, from
+  the status of the node itself, without an open; a symbolic link is refused.
+  Linux only.
+- `impls::file_target::FileTarget`: a target on one flat file, for tests and
+  examples. Its calls block the thread of the queue. Linux only.
 
 ## Source
 
-Six files are ported from AgentENV, <https://github.com/kvcache-ai/AgentENV>,
+Twelve files are ported from AgentENV, <https://github.com/kvcache-ai/AgentENV>,
 commit `468d29d6717d4a1256bbbf069a855b4c7f9dd5e9`, MIT License, Copyright (c)
 2026 AgentENV. `LICENSE-AgentENV.txt` is that repository's `LICENSE` file,
 unchanged.
@@ -83,7 +107,15 @@ unchanged.
 | `src/ctrl/delete.rs` | `storage/ublk/src/lib.rs`, lines 34 to 56 | `89a504fc7d683e1ee53afce4f9f18ecf5d718d1ce4ab3d749eb1f34d1ddc309f` |
 | `src/ctrl/uring_ring.rs` | `storage/util/src/io_ring/worker.rs`, lines 106 to 157 | `dee701445e916174e3e08449d9374feb066890384b8d90573fe0bcaa94b6624f` |
 | `src/ctrl/uring_ring.rs` | `storage/util/src/io_ring/uring.rs`, lines 278 to 297 | `ba6b51006663bf296b73d00add1197fabc8904e9db729d49aff16006356e814c` |
+| `src/dev.rs` | `storage/ublk/src/dev.rs`, lines 15 to 67, 69 to 122, 133 to 175, 273, 373 to 427, 431 to 465, 467 to 485 and 487 to 539 | `78c1ff4fe1b22fbda823fef9343bf6dab5017e461e60b252766019efd965b13c` |
+| `src/io_buffer.rs` | `storage/ublk/src/io_buffer.rs`, lines 3, 164 to 245, 248 to 259, 267 to 329, 410 to 429, 437, 445 to 455, 593 to 596 and 613 to 637 | `b7929d245ec31861881ae558c71bc9ec498aad947bbb2668927c50712b4ad597` |
 | `src/linux_cap.rs` | `crates/linux-cap/src/lib.rs` | `0e4d50d43383755a62b1a7509d3d1f8ab987aaac4916dcd78f69b68dfba1e599` |
+| `src/queue.rs` | `storage/ublk/src/queue.rs`, lines 1 to 2, 5 to 6, 10, 58 to 151, 161 to 178, 200 to 201, 205 to 213, 219 to 235 and 242 to 309 | `e109b0ab9044c7a3e3832742bdabddce60969ead0f5141c2462f7d0a2a6cc723` |
+| `src/queue_thread.rs` | `storage/ublk/src/dev.rs`, lines 281 to 282 and 307 to 315 | `78c1ff4fe1b22fbda823fef9343bf6dab5017e461e60b252766019efd965b13c` |
+| `src/queue_thread.rs` | `storage/ublk/src/queue.rs`, line 178 | `e109b0ab9044c7a3e3832742bdabddce60969ead0f5141c2462f7d0a2a6cc723` |
+| `src/slot.rs` | `storage/ublk/src/dev.rs`, lines 183 to 187, 238 to 248, 252 to 271 and 338 to 369 | `78c1ff4fe1b22fbda823fef9343bf6dab5017e461e60b252766019efd965b13c` |
+| `src/target.rs` | `storage/ublk/src/dev.rs`, lines 541 to 542, 555 to 556, 558 to 560, 562 to 567 and 570 to 571 | `78c1ff4fe1b22fbda823fef9343bf6dab5017e461e60b252766019efd965b13c` |
+| `src/target.rs` | `storage/ublk/src/impls/overlaybd_target.rs`, lines 19 to 20, 176 to 182, 265 to 290 and 303 to 305 | `4a786539c9922b7cc43244ee08cee167bfd781021b8a26352867541f4220bbb7` |
 | `src/ublk_caps.rs` | `storage/ublk/src/ublk_caps.rs` | `39be28f8e6be4ca9640dc652d4d10de1b20fc5e9f0fb969236b2386af80a32e4` |
 | `src/wait.rs` | `storage/ublk/src/lib.rs`, lines 58 to 93 | `89a504fc7d683e1ee53afce4f9f18ecf5d718d1ce4ab3d749eb1f34d1ddc309f` |
 
@@ -209,8 +241,8 @@ Test names are module paths in this crate.
     Test: `ublk_caps::added_tests::local_definitions_equal_the_uapi_constants`.
 13. Comments and layout, with no test because no behaviour changes. Each ported
     file starts with lines that name its source and license. `ctrl.rs`,
-    `ctrl/delete.rs` and `wait.rs` gain module docs. `io_buffer.rs` and
-    `queue.rs` come with the next PR, which adds the device. `ctrl.rs` gains or
+    `ctrl/delete.rs` and `wait.rs` gain module docs, as do `io_buffer.rs` and
+    `queue.rs`. `ctrl.rs` gains or
     extends comments on the port field, `build`,
     `with_port`, the size assertion, `encode`, `send`, `update_size`, `add_dev`
     and `get_dev_info`; `wait.rs` gains the doc comments of `WaitForDevError`.
@@ -371,57 +403,279 @@ Test names are module paths in this crate.
 28. The builder's `max_io_buf_bytes` takes an `IoBufBytes`, a multiple of 4096
     from 4096 to 33,554,432 (`1 << UBLK_IO_BUF_BITS`); upstream takes any
     `u32`. The default is upstream's 256 KiB.
-    Tests: `ctrl::added_tests::an_io_buffer_size_is_a_multiple_of_4096_from_4096_to_32_mib`
+    Tests: `ctrl::added_tests::an_io_buffer_size_is_a_multiple_of_4096_from_4096_to_32_mib`,
     and `ctrl::added_tests::the_default_io_buffer_size_is_upstreams_and_is_valid`.
-29. Comes with the device.
-30. Comes with the device.
-31. Comes with the device.
-32. Comes with the device.
-33. Comes with the device.
-34. Comes with the device.
-35. Comes with the device.
-36. Comes with the device.
-37. Comes with the device.
-38. Comes with the device.
-39. Comes with the device.
-40. Comes with the device.
-41. Comes with the device.
-42. Comes with the device.
-43. Comes with the device.
-44. Comes with the device.
-45. Comes with the device.
-46. Comes with the device.
-47. Comes with the device.
-48. Comes with the device.
-49. Comes with the device.
-50. Comes with the device.
-51. Comes with the device.
-52. Comes with the device.
-53. Comes with the device.
-54. Comes with the device.
-55. Comes with the device.
-56. Comes with the device.
-57. Comes with the device.
-58. Comes with the device.
-59. Comes with the device.
-60. Comes with the device.
-61. Comes with the device.
-62. Comes with the device.
-63. Comes with the device.
-64. Comes with the device.
-65. Comes with the device.
-66. Comes with the device.
-67. Comes with the device.
-68. Comes with the device.
-69. Comes with the device.
-70. Comes with the device.
-71. Comes with the device.
-72. Comes with the device.
-73. Comes with the device.
-74. Comes with the device.
-75. Comes with the device.
-76. Comes with the device.
-77. Comes with the device.
+29. A `UserBuffer` owns one allocation. It has no `Rc` and holds no ring, and
+    `new` is not async. A size of 0, a bad layout and a failed allocation are
+    an `IoBufferError`, not an `anyhow::Error`.
+30. The memory starts as zeros. Upstream takes it with `alloc` and gives it
+    out as `&[u8]` before anything wrote it.
+31. `subslice_mut` takes `&mut self`; upstream gives a `&mut [u8]` from `&self`.
+    `subslice` and `subslice_mut` return an `IoBufferError` for a range outside
+    the buffer, also when the sum of offset and length overflows; upstream
+    panics.
+32. `copy_from` takes `&mut self` and returns the same error for a copy out of
+    range.
+33. `UserBuffer` is `Send`: it owns its allocation and nothing ties it to a
+    thread, so that the command of a slot can hold it and a ring can complete
+    that command on any thread.
+34. The test `unregistered_user_buffer_skips_uring_registration` is here as
+    `a_user_buffer_is_aligned_and_takes_a_copy`, with no ring and no check of
+    registration. The test `pin_failures_are_retried_but_other_errors_are_not`
+    is not here: it tests the retry of the registration.
+35. A `UVMUblkQueue` has its ring as a `QueueRing` type parameter. It makes no
+    ring, no completion task and no thread local, and registers no descriptor,
+    so it has nothing to do in a `Drop`. For each command the trait costs a
+    boxed closure and a oneshot channel; that cost is not measured.
+36. The 16 bytes of a command are written field by field, with no `transmute`.
+    A size assertion holds the header at 16 bytes.
+    Test: the one of difference 35.
+37. The slot buffer belongs to its command while that is in flight: the kernel
+    copies the data of a write request into it before the completion of a
+    fetch, and copies from the buffer of a commit. That is so for a device
+    without user copy, zero copy or auto buffer registration (see "Not
+    ported"). `prep_slot` and `submit_and_fetch_for_slot` take the `IOBuffer`
+    by value and give it back with the result; upstream takes `&IOBuffer`. A
+    dropped future leaves the buffer with the command until the completion. A
+    ring that drops the command without a result leaks it.
+38. A command of a slot ends with a `SlotError`, not an `std::io::Result`:
+    `NotSent` (the buffer is freed) or `CompletionLost` (the buffer is kept).
+39. A slot buffer shorter than the device's `max_io_buf_bytes` is refused with
+    `SlotError::BufferTooShort` before anything is sent, and freed; upstream
+    has no such check. The kernel copies the size of a request whatever the
+    length of the buffer. `new` is `unsafe`: its caller states that the
+    `max_io_buf_bytes` of `dev_info` is not below the value in the kernel's
+    record, which the kernel can lower at `ADD_DEV`.
+40. The fields of `UVMUblkQueue` are private, so that safe code cannot change
+    the `dev_info` that difference 39 reads; upstream's are public. There is no
+    `depth` field: `iodepth` gives it.
+41. `UblkQueueIoDesc` does not `Deref` to a slice, which would be a reference to
+    memory that the kernel writes. Its `io_desc` gives a copy that it reads
+    with a volatile read.
+42. A queue that cannot be made is a `QueueError`, not an `anyhow::Error`. A
+    depth above `UBLK_MAX_QUEUE_DEPTH` is refused like a depth of 0.
+43. `handle_io_request` of a `UVMUblkTarget` is a method that returns a future,
+    without the `async-trait` crate. The future need not be `Send`: it runs on
+    the thread of its queue.
+44. `max_sectors` of `basic_params` is `max_io_buf_bytes / 512`. Upstream
+    shifts by the logical block shift, which at 4096-byte blocks gives one
+    eighth of the buffer. The kernel counts `max_sectors` in sectors of 512
+    bytes and refuses a value above `max_io_buf_bytes >> 9`
+    (`ublk_validate_params`, read, not run).
+45. `basic_params` sets `UBLK_ATTR_READ_ONLY` for a read-only device and
+    `UBLK_ATTR_VOLATILE_CACHE` for one with a volatile cache; upstream sets no
+    attribute.
+46. Every block of a device of this crate has 4096 bytes (`BLOCK_SHIFT`):
+    `basic_params` takes no block shift, writes this one as the logical, the
+    physical, the smallest and the best I/O size, and sets no discard
+    parameters. Upstream's function is that of its image target: it takes the
+    shifts of its image, its physical block is at least 4096 bytes, and it sets
+    the discard group when the image allows discard.
+47. A request counts sectors of 512 bytes: `request_range` gives its byte
+    offset and length from `start_sector` and `nr_sectors`, or `EINVAL`.
+    Upstream's image target shifts both numbers by its logical block shift,
+    which at blocks of 4096 bytes is 8 times too far. Both must be multiples of
+    8, whole blocks of 4096 bytes; the end must not overflow or pass the disk,
+    and the length must fit the buffer.
+48. The job of a slot is the function `slot_task`, not a method of the queue,
+    and reads the queue id and the buffer size from the queue, through two
+    getters of the crate, because the fields of the queue are private
+    (difference 40). It makes one
+    buffer of `max_io_buf_bytes`, aligned to 4096, which moves through the two
+    commands of the queue and comes back. A target that panics does not end
+    the job: its request is answered with `EIO`, and from then on every request
+    of every slot of every queue of the device is answered with `EIO` with no
+    call of the target, so the device takes no more writes. A call that runs
+    while the panic happens is answered with `EIO` when it ends. The queues
+    share this record in a `DeviceTarget`. Upstream's task ends and leaves its
+    request open. This needs a build that unwinds on a panic.
+49. A command that completes with `ENODEV`, the fetch or a commit, ends the
+    job with `Ok`; upstream returns an error and later looks for `ENODEV` in
+    its chain. Upstream logs a negative result of the fetch and returns it, as
+    here for any other errno.
+50. The job ends with a typed `SlotTaskError`, not an `anyhow::Error`.
+    The errno of a negative result is `errno_of(res)`, its checked negation,
+    where upstream writes `-res`: `i32::MIN` gives `i32::MAX` and no panic.
+51. `run_slots` runs the jobs on a `LocalSet` of its own and returns a
+    `QueueEnd`: the number of slots, those that ended with an error, and the
+    number of panics. Upstream logs a failed slot, lets the
+    others go on and returns `Ok`. Here the first failed slot, or slot job that
+    panics, ends the queue
+    and the jobs of the other slots are dropped, so that the worker ends and
+    the handle learns of it; a request that such a job held is not answered by
+    this crate. What the kernel does when the ring of the worker goes away was
+    not run. It takes a queue that is made, so that it has no ring, thread or
+    runtime of its own. A worker calls it through its
+    `QueueReport`, which also tells a failed slot at once (difference 77).
+
+    A queue that ends early leaves its requests open: see difference 55 for
+    what the caller does then.
+52. The worker of a queue is a `QueueWorkers`, a sealed trait, and the builder
+    takes one. Upstream's `spawn_queue_workers` takes the function that spawns
+    one worker; this is that seam as a trait. The crate has no thread, runtime
+    or ring of a queue. A worker gets a `QueueReport`: it runs its slots with it
+    and ends it with how the queue ended.
+53. An `ADD_DEV` that fails with `EEXIST` is `DevError::IdInUse` with the id
+    that was asked for. Errors are a typed `DevError`, not `anyhow::Error`.
+54. The open of the char device ends with `DevError::OpenCdev`, with the path,
+    the number of the last try and its cause. The tries and the pauses are
+    upstream's.
+55. `start` keeps the receiver of each worker as it spawns it, so that a failed
+    spawn leaves those before it; the failure is `DevError::SpawnWorker` and a
+    state other than dead is `DevError::NotDead`. A handle spawns its workers
+    once: after the first spawn, `start` returns `DevError::WorkersSpawned`
+    before it sends a command. After a refused `SET_PARAMS` or `START_DEV` the
+    device is still dead, and upstream's `start` would spawn a second set of
+    workers on the same slots. `START_DEV` completes only when every slot has
+    fetched, so `start` waits for it and for the end of a worker together. A
+    worker that ends first is `DevError::ServeFailed`; upstream waits on.
+    Requests can be open then, and this crate does not answer them. End the
+    process.
+    Recovery gives the requests again only on a device with both
+    `UBLK_F_USER_RECOVERY` and `UBLK_F_USER_RECOVERY_REISSUE`. A write that was
+    in progress can still reach the file until the process has ended.
+56. `wait_for_bg_tasks` returns how each queue ended; upstream logs and
+    returns nothing. A wait that is dropped loses nothing: the handle keeps
+    what the workers sent and the receivers of those that run, and gives the
+    results out only when none runs.
+
+    `next_queue_end` gives one queue that has ended while the others run, also
+    one that ended before the call, and each queue once. Upstream has no such
+    wait.
+57. `UVMUblkDev` has no `inner`: its char device and receivers are private
+    fields. `target_name` reads the constant of the target.
+58. When the char device does not open, `build` sends `DEL_DEV_ASYNC` and then
+    returns the error; upstream returns the error and leaves the device in the
+    kernel. A delete that fails too is `DevError::CdevNotDeleted`, with both
+    errors. An `ADD_DEV` that fails or whose completion is lost sends no
+    delete.
+59. Upstream's `del` of a handle is not here: the server does not delete the
+    device that it serves (item 120). `wait_stop_and_close` closes the char
+    device (item 111). The kernel gives a number back when the last open file
+    of the char device is closed (`ublk_cdev_rel`; read, not run), so a handle
+    that held the file would keep the number.
+60. `UblkDescOperation::of` reads the operation of a descriptor, the low 8
+    bits of `op_flags`; upstream takes them where its target serves a request.
+61. Not used.
+62. Not used.
+63. Not used.
+64. Not used.
+65. Not used.
+66. Not used.
+67. Not used.
+68. Not used.
+69. Not used.
+70. `recover` attaches to a device whose server has exited, in upstream's order:
+    `GET_DEV_INFO`, `GET_PARAMS`, `START_USER_RECOVERY`, then the open of the
+    char device. Its errors are typed: `NoTarget`, `NoUserRecovery` and
+    `GeometryMismatch`, where upstream gives a text in an `anyhow::Error`. The
+    driver refuses `START_USER_RECOVERY` while a file of the char device is
+    open (`ublk_ctrl_start_recovery`), and the char device takes one open at a
+    time (`ublk_ch_open`). Read, not run. A writable target holds the
+    `ServerLock` of its write file (difference 76).
+71. `recover` compares four parameters of the kernel with those of the target:
+    `dev_sectors`, `logical_bs_shift`, `physical_bs_shift` and `attrs`.
+    Upstream compares the first two, so it attaches a read-only target to a
+    writable device. `types` and `len` are not compared.
+72. When the char device does not open, `recover` deletes nothing and the device
+    stays quiesced; `build` deletes the device that it added. Upstream's notes
+    say that with some drivers a second recovery, after one that did not
+    finish, fails with `EINVAL` or crashes the kernel (read, not run). In the
+    driver source read for this port, `START_USER_RECOVERY` is accepted again
+    while the char device is closed and the device is quiesced
+    (`ublk_ctrl_start_recovery`; read, not run). `give_up_device`
+    removes the device without a recovery. Not proven, for a run
+    in a guest: a second `recover` after one that did not finish.
+73. `recover` refuses a dead device at once: after the check of the flags it is
+    `DevError::NothingToRecover`, with no further command. Upstream does not
+    check. In the driver source read for this port, a dead device answers
+    `START_USER_RECOVERY` with `EBUSY` for ever (`ublk_ctrl_start_recovery`;
+    read, not run), so with a long limit `recover` would wait for nothing. A
+    live device is not refused: its old server may be ending, and `EBUSY` is
+    tried again until the kernel has quiesced it. Not proven, for a run in a
+    guest: a dead device with the recovery flags.
+74. `resume` reads the device info first, and a device that is not quiesced is
+    `NotQuiesced` with no worker and no other command. Upstream does not check.
+    It refuses a device of another owner in the same place (item 96).
+75. `resume` shares the spawn of the workers with `start`: it spawns them, then
+    sends `END_USER_RECOVERY` and sets no parameters. The driver answers that
+    command only after every slot of every queue has fetched, and the call has
+    no time limit of its own. It takes the command only from the process that
+    opened the char device (`ublk_ctrl_end_recovery`), so the workers are
+    threads of this process. `resume` waits for the answer and for the end of a
+    worker together; a worker that ends first is `DevError::ServeFailed`.
+    Requests can be open then, and this crate does not answer them. End the
+    process.
+    Recovery gives the requests again only on a device with both
+    `UBLK_F_USER_RECOVERY` and `UBLK_F_USER_RECOVERY_REISSUE`. A write that was
+    in progress can still reach the file until the process has ended.
+    Read, not run: this crate has not
+    been run against a kernel's recovery. A second `resume` on a handle that has spawned is
+    `DevError::WorkersSpawned` with no command and no spawn.
+
+76. The old server is seen ENDED, by the lock; reaping it is the process
+    manager's. Upstream takes no lock. `ServerLock::take` takes the lock of one
+    write file, which must be there: the lock file is the canonical path of the
+    write file with `.server-lock` after it, so two spellings or a symbolic
+    link of one write file give one lock. It opens the lock file for reading
+    and writing, close-on-exec, makes it if it is not there (mode 0600 before
+    the umask), and refuses a symbolic link at its place. It takes an exclusive
+    `flock` without waiting and tries again every 20 ms while another holds it;
+    at the limit it is `ServerLockError::Held`, with the path and how long it
+    tried. The limit is the caller's (`ServerLock::take`, item 97). The slowest
+    lock take was 21.57 ms after `SIGKILL`, over 500 kills in each of three
+    cases, in one guest VM, not a real node; a hung disk and a loaded node were
+    not measured. Passing the limit is no proof that the old process is gone,
+    and nothing may be started or deleted then. `EINTR` is tried again at once; another errno is its own error with
+    no second try. A path that names another file after the lock than the one
+    that was opened, or none, is `ServerLockError::Replaced`. No code of this
+    crate removes or renames the lock file, and only the take writes to it: the
+    place of the claim file, at its end (item 127). The lock
+    is leaked on purpose, with no unlock and no close: a server that let go
+    while one of its threads still wrote the write file would let a second
+    server in. A child made by `exec` does not get the descriptor; a child made
+    by `fork` without `exec` keeps the lock, which refuses the next server.
+
+    Each target answers `write_guard`: `WriteGuard::Lock` with the lock of its
+    write file, or `WriteGuard::ReadOnly`. A caller of a writable target takes
+    the lock with `ServerLock::take(...).await` and gives it to
+    `FileTarget::open(lock)`, which opens its write file. `recover` takes no
+    lock of its own, so no other lock can be given to it. A read-only target
+    takes none: `FileTarget::open_read_only`. A target that
+    answers `ReadOnly` and whose parameters are not read-only is
+    `DevError::WritableWithoutLock` in `recover`, with no command sent.
+
+77. The first failure of a queue is told when it happens. Upstream logs a
+    failed slot and says no more, so `START_DEV` or `END_USER_RECOVERY` can
+    wait with no word. `UVMUblkDev::failures` gives a watch channel of
+    `ServeFailure`: the queue, the slot or none for the queue as a whole, the
+    kind and the cause. The kinds are a spawn that fails, a queue or a slot
+    buffer that is not made, a fetch or a commit that fails, a panic and a
+    worker that ends with no result. It is set once; a later failure is only
+    logged. A queue ends at its first failed slot, and at the first panic of
+    a slot task. A panic of the target is told too, and its queue goes on and
+    answers each request with `EIO`. A queue that ends with `ENODEV` sets
+    nothing, and the channel closes when every worker has ended. A queue that
+    ends with no failure while `start` or `resume` waits ends the call with the
+    kind `Ended`, which is only in the error.
+
+    A queue that ends early drops the calls of the target that are in progress,
+    also a waiting sync. Their requests are never answered, so they are never
+    told as done, and the caller ends its process. A write that was in progress
+    can still reach the file until the process has ended.
+
+    `start` and `resume` then end their command (item 83) and are
+    `DevError::ServeFailed` when it ended with no effect; a failure that is
+    there before a command is sent means that it is not sent. A spawn that fails is
+    still `DevError::SpawnWorker`, and the errors of the queues still come from
+    `wait_for_bg_tasks`. The crate ends no process, and sends
+    no `STOP_DEV` and no delete because of a failure. After a told failure
+    end the process: a `STOP_DEV` with a request open may not return until the
+    machine restarts. A
+    command whose wait is dropped keeps its memory in the control port
+    (`ctrl::added_tests::the_port_keeps_the_parameters_of_a_dropped_set_params_until_the_completion`;
+    `START_DEV` and `END_USER_RECOVERY` have no memory of their own).
+
 78. The ring of the control commands is `CtrlRing`, a thread named
     `ublk-ctrl-ring` with a current-thread runtime that reads a channel.
     Upstream's thread is a worker of its storage utility crate, which also
@@ -472,28 +726,173 @@ Test names are module paths in this crate.
     no further command, and the delete of a build that failed is
     `CtrlError::ServeFailureTold`, asked right before the send. Not covered: a
     failure told between the check and the send.
-84. Comes with the device.
-85. Comes with the device.
-86. Comes with the device.
-87. Comes with the device.
-88. Comes with the device.
-89. Comes with the device.
+84. The thread of a queue polls its slots and its ring in one future: it
+    reads the completions, polls the slot jobs, then submits what they queued,
+    and sleeps in the runtime. Upstream submits from a hook at each park of the
+    runtime, keeps the ring in a thread local and reads completions in a task
+    that panics when the ring fails. A wake from another thread and a timer end
+    the sleep with no completion.
+85. The char device is a plain descriptor of each command. Nothing is
+    registered with the ring, where upstream registers the descriptor and
+    reserves tables of fixed files and buffers. The completion ring has the
+    size that the kernel picks, twice the submission ring, where upstream makes
+    them equal. Not covered: no test runs a kernel with a ublk device.
+86. `QueueThreads` waits for the setup of each thread, for at most
+    `DevLimits::queue_setup` for all the queues of a device together, and
+    the spawn returns its error. Upstream
+    returns from the spawn at once and logs the error on the thread. After the
+    limit the spawn is an error of kind `TimedOut`, and a thread that is set up
+    later serves nothing. `start` and `resume` block their thread while they
+    wait: an async caller runs them on a blocking thread.
+87. When a submit or the reading of completions fails, the ring is not used
+    again. The closures that wait are dropped without a call, so their slots
+    end with a lost completion and their buffers are never freed, and a later
+    command is refused as not sent. The queue then ends as for any failed
+    slot: the other jobs are dropped, also one that waits for its target. A
+    call of the target that holds the thread returns first.
+    A submit of a queue ring that the kernel refuses with `EAGAIN` or `EBUSY`
+    fails nothing at once: the thread takes the completions off the ring and
+    submits again after 1 ms, for up to `QueueThreads::submit_limit`. A ring
+    that still refuses then
+    fails, with an error in the log.
+88. A queue thread drops its jobs, its ring with its share of the char device,
+    then its runtime, and only then reports. Dropping the runtime waits for
+    work that a target gave to a blocking thread, as a sync whose caller was
+    dropped. A second thread of the queue drops it, and after
+    `QueueThreads::end_limit` the queue ends with
+    `QueueWorkError::EndNotKnown`, not as ended: the work still runs and can
+    still write. The limit starts when the slots have ended. It does not bound
+    a slot that waits for its target while no slot has failed.
+    It does not bound a call of the target that holds the queue thread and does
+    not return. Then no request of that queue is answered, that one or any
+    after it, and the driver sets no time limit on them, so the I/O of the
+    guest on that queue waits (read, not run). The crate tells nothing: no
+    failure, no end of the queue, and this limit has not started. The caller
+    needs a watch of its own and ends its process. Not covered: no test runs a
+    kernel.
+89. After a limit of item 86 or 88 the control handle of the device sends no
+    `ADD_DEV`, `STOP_DEV` or `DEL_DEV_ASYNC`: `CtrlError::WorkerNotKnown`. The
+    device stands; the caller ends its process with a failure. The limit also
+    marks the lock (item 92), so `build`, `recover`, `start` and `resume` on a
+    handle whose target holds it are refused.
 90. `CtrlRing::new` waits for the setup of its ring thread for at most
     the limit that its caller gives, and then is an error of kind `TimedOut` that
     says "not known". A thread that is set up later drops its ring and serves
     nothing. The ring is made before `start`, so this limit cannot share the
     deadline of `start` (item 86): the two waits can add up.
-91. Comes with the device.
-92. Comes with the device.
-93. Comes with the device.
-94. Comes with the device.
-95. Comes with the device.
-96. Comes with the device.
+91. A write or a flush for which the target gave an error is answered to the
+    kernel with `EIO`, whatever number the target gave, and the slot logs that
+    number. A read or a write succeeds only with exactly the bytes of its
+    request: less, 0 or more is `EIO` too, with one error line.
+    This is done where the slot takes the answer, so it holds for every target,
+    also one of another crate. Flags, as FUA, do not change the operation.
+    A negative number of a read, the number of a discard or a write-zeroes,
+    and a number of 0 or more of a flush are passed on as the target gave them.
+    `basic_params` sets no `UBLK_ATTR_FUA`.
+92. "Not known" belongs to the `ServerLock` of the target, not only to the
+    control handle. Before the device handle or its builder sends a command
+    that can change the device or its file (`ADD_DEV`, `DEL_DEV`,
+    `START_USER_RECOVERY`, `SET_PARAMS`, `START_DEV`, `END_USER_RECOVERY`,
+    `STOP_DEV`), it counts a pending end on the lock. The count is taken off
+    only when the end of the command is known: it succeeded, was refused or
+    was not sent. So a call that is dropped or panics, a time limit, a lost
+    completion and `EndNotKnown` leave the lock marked. Commands that only
+    read are not counted. `build` keeps its count from `ADD_DEV` until the
+    device is open or deleted again. A queue that ends as not known, a queue
+    that is not set up in time and a worker that does not end in time after a
+    stop mark the lock for good.
+
+    A marked lock refuses `build`, `recover`, `start` and `resume` on any
+    handle whose target holds it, with `DevError::EarlierEndNotKnown`. A mark
+    stays: end the process. While a command of a call that still runs is
+    counted, the same four calls are refused with `DevError::LockBusy`: try
+    again when that call has ended. Each of the four reads the lock at its
+    start, and checks and counts in one step before it changes anything:
+    `start` and `resume` before they spawn their workers, `build` and
+    `recover` right before their first command that changes the device. So a
+    mark or a count that came in between refuses too, and `LockBusy` comes
+    only with nothing done. A mark that is there before `recover` so leaves no
+    unfinished recovery; one that is set between `recover` and `resume` does.
+    `recover` counts each try of `START_USER_RECOVERY` by itself: dropped in
+    the pause after `EBUSY`, it leaves no mark.
+
+    Before each later command of a call, also one that is sent again after
+    `EINTR`, the mark is read once more. Set by then, the call sends no more
+    and is `EarlierEndNotKnown`, with its own count taken off; `start` and
+    `resume` can have spawned their workers. The delete after a failed open in
+    `build` reads it too.
+
+    `ServerLock::is_end_not_known` tells a target whether the lock is marked.
+    It is false while a command is only in flight, also the `STOP_DEV` that
+    makes the kernel flush, so a target can read it at each flush answer.
+
+    Not covered: a call of
+    `UVMUblkCtrl` alone knows no lock and marks nothing.
+    The control handle inside `UVMUblkDev` is private, so no command goes
+    around the count; upstream's field is public. A
+    read-only target holds no lock. A caller that drops
+    `wait_for_bg_tasks` itself, or the handle while workers run, marks
+    nothing. No test makes a call panic with a command counted. No test runs
+    a kernel.
+93. A panic of the target is recorded while its unwind passes, by a drop guard
+    around the call, not only after the whole call has unwound. What can still
+    be answered as done: only an answer that ends before the guard drops, that
+    is while the panic hook runs and while the frames inside the target's call
+    unwind. The guards are `_polled`, which drops before the future of the target,
+    and `_made`, for a panic in the call that makes that future. So the drop of what that future owns, when
+    its poll did not drop it, comes after the record. A server whose panic
+    hook ends the process has no unwind window: only an answer given while the
+    hook runs is left. A panic that the target catches, or one on another
+    thread whose error it takes, is not seen. No panic hook is installed by
+    this crate.
+94. `recover`, `start` and `resume` read the flags of the device and refuse
+    it, with `DevError::UnaskedFlags`, before they send a command that changes
+    it, when it holds a flag other than these. `UBLK_F_USER_RECOVERY` and
+    `UBLK_F_USER_RECOVERY_REISSUE`, which `user_recovery` of the builder asks
+    for. `UBLK_F_URING_CMD_COMP_IN_TASK`, `UBLK_F_CMD_IOCTL_ENCODE`,
+    `UBLK_F_PER_IO_DAEMON`, `UBLK_F_BUF_REG_OFF_DAEMON` and
+    `UBLK_F_SAFE_STOP_DEV`, which the driver sets by itself in
+    `ublk_ctrl_add_dev` of `drivers/block/ublk_drv.c`. The error names the
+    other flags, and gives a bit that has no name by its number. With
+    `UBLK_F_NEED_GET_DATA` a slot would take the "data not there yet" answer
+    for a write and write an old buffer; upstream serves such a device. The
+    lists are from the upstream master source; no kernel ran this. A refused
+    `resume` has spawned no worker and sends no `END_USER_RECOVERY`: the
+    device stays in the recovery that `recover` started, and a later `resume`
+    reads it again.
+95. `ServerLock::is_flush_failed` is true once a write to the write file was
+    lost (item 106), or a flush of a device that is served on the lock failed: the target answered it with an error, the
+    target panicked in it or before it, or the running call was dropped with
+    its queue. It is set before the error is committed to the driver, also
+    while the device stops, and nothing clears it. It does not wait. Upstream
+    has no such flag.
+
+    Not covered: `false` is no proof that every flush succeeded. A call that
+    got no answer because the process died, a success that could not be
+    committed, an error that the driver gives by itself, a flush of an earlier
+    server process and a read-only target, which holds no lock, set nothing.
+    No test runs a kernel.
+96. `recover` takes the owner tag that the caller expects, which cannot be left
+    out, and serves only a device that has it. The tag is the value that
+    `ADD_DEV` stored (`UVMUblkCtrlBuilder::owner_tag`, the field
+    `ublksrv_flags` of the device info). `recover` reads it from the driver
+    before the first command that changes the device, and again when the
+    recovery is started and the char device is open, before any queue fetches.
+    `resume` reads it once more, against the tag of `build` or `recover`.
+    Another tag is `DevError::OtherOwner`, no tag (0) is
+    `DevError::NoOwnerTag`, and a read that fails is `DevError::OwnerNotRead`.
+    Upstream has no such check.
+
+    At the first read nothing is changed. At the second read the recovery has
+    started and is not ended: `recover` closes the char device and returns, and
+    sends no `END_USER_RECOVERY`, stop or delete. No handle is left
+    that could send one, and the lock is not marked. The device stays quiesced
+    (item 72 says what is not proven about a later recovery).
+
+    The calls that end a device compare the tag too (item 108).
+    Not covered: the crate does not make tags unique. No test runs a kernel.
 97. Every time limit is a value that the caller gives. There is no `Default`
     and no constant to fall back on. Upstream has fixed values or none.
-
-    The device comes with the next PR. So do the rows below for
-    `UVMUblkDev`, `UVMUblkDevBuilder`, `DevLimits` and `QueueThreads`.
 
     | Value | Given to | What it limits |
     | --- | --- | --- |
@@ -521,7 +920,51 @@ Test names are module paths in this crate.
 
     `start` returns `Started`: `user_recovery` is true when the device has both
     recovery flags. A device without them can never be recovered.
-98. Comes with the device.
+98. Flushes of a device, over all its queues. Upstream passes each one to the
+    target and goes on after a failed one.
+
+    - One call of the target for a flush runs at a time. The flushes that
+      arrive while it runs wait and share one next call, which starts after
+      the running one ended. No flush takes the answer of a call that had
+      started when it arrived. If a shared call fails, each of them is `EIO`.
+    - After one failed flush or lost write (item 106), each later write, discard, write-zeroes and
+      flush of the device is `EIO`, with no call of the target. Reads go on.
+      This holds with and without a hook. `basic_params` offers no discard and
+      no write-zeroes; they are refused all the same.
+    - A write that was in flight when the flush failed may end either way. No
+      write that the slot took after the failure was set is answered as done.
+    - `ServerLock::set_flush_failed_hook(limit, hook)` gives a hook that runs
+      once, on a thread of its own, at the first failed flush on the lock: a
+      caller can write a mark that outlives the process. The order is: the
+      refusal is set, the hook runs, and then the errors are committed. They
+      are committed when the hook returned, panicked or passed `limit`,
+      whatever it did. Past the limit the error is answered while the mark may
+      still be missing: when the process is killed in that moment, the failure
+      is not known afterwards. A hook that is set after a failure is never
+      called.
+
+    - `ServerLock::wait_flush_hook(limit)` waits for a started hook, also one
+      that a dropped flush started and one past its own limit, and says
+      `NotStarted`, `Done`, `Failed` (it returned an error or panicked, or its
+      thread was not made) or `StillRunning`. It clears nothing. A hook whose
+      mark was not written returns the error. The error changes nothing in the
+      refusal and in the `EIO`. Once `is_flush_failed` is true, the wait sees
+      the hook of the failure: `NotStarted` then means that no mark is known.
+    - A stop or a delete of a live device does not drop a flush that runs: a
+      slot that the driver ends with `ENODEV` ends alone, and the others go on
+      (read in `slot::serve_slots`; no test runs a kernel). A queue drops its
+      running calls when one of its slots ends with another error or its job
+      panics, and when the caller drops `run_slots`. A flush dropped so counts
+      as failed, although it may have been good.
+    - The calls that end a device do not look at a failed flush. The server
+      must, with `ServerLock::is_flush_failed`.
+
+    Not covered: the refusal is in the memory of the process and lasts as long
+    as the device handle. A new server of the same device, after `recover`,
+    does not know of the failure: keeping it from writing is the work of the
+    caller, with the mark of its hook. A hook that passed its limit goes on
+    running, and the process can die before the mark is complete. A queue that
+    ends while the hook runs commits nothing. No test runs a kernel.
 99. A delete is `DEL_DEV_ASYNC`. Upstream sends `DEL_DEV`, which waits in the
     kernel with no limit until the number is free. After an accepted
     `DEL_DEV_ASYNC` the number is read until the device is not there, within
@@ -550,23 +993,84 @@ Test names are module paths in this crate.
      taken one and takes numbers below 2^20 is read in its source, not run.
      Tests: `ctrl::added_tests::a_picked_number_that_is_taken_is_followed_by_another`
      and `ctrl::added_tests::add_dev_gives_the_kernel_the_device_info_and_stores_what_the_kernel_wrote`.
-101. Comes with the device.
-102. Comes with the device.
+101. `UVMUblkDev::start` and `resume` take a limit of the caller, one time
+     for the whole call: the reads of the device, the setup of the queues
+     (never more than what is left), each command, and what follows a queue
+     that failed. Upstream has none. Past it the call is
+     `DevError::NotKnownAtLimit`: the lock is marked and nothing more is sent.
+     The command stays with the handle, as after a dropped call (item 83).
+
+     Not covered: the limit takes no command back. `START_DEV` can still make
+     the device live after the answer and `END_USER_RECOVERY` can still resume
+     it, and a command that waits in the kernel can keep the process from
+     ending. A queue setup that runs out of what is left of the call is
+     `NotKnownAtLimit` too. The setup of the queues blocks the thread, so it is bounded by
+     its own limit and not interrupted. No test runs a kernel.
+102. `UVMUblkDev::stop`, of an earlier state of this crate, is not here
+     (item 120). `wait_stop_and_close` has a limit in its place (item 111).
+
 103. A device is added only with an owner tag that is not 0, which upstream
     does not ask. `UVMUblkDevBuilder::build` is `DevError::NoOwnerTag` and
     `UVMUblkCtrl::add_dev` is `CtrlError::NoOwnerTag`, with no command sent and
     nothing counted on the lock. `UVMUblkCtrlBuilder::owner_tag` takes a
     `NonZeroU64`.
     Test: `ctrl::added_tests::a_handle_with_no_owner_tag_adds_no_device`.
+
 104. `UVMUblkCtrl::add_dev` is not public, which it is in upstream. Only a
     build sends `ADD_DEV`: it counts the command on the server lock before it
     is sent. A caller of `add_dev` alone held no lock and could lose the
     answer, and the device could still come after someone read the number as
     free. This does not cover a caller that writes its own command and gives
     it to `CtrlPort::submit`, which is `unsafe`.
-105. Comes with the device.
-106. Comes with the device.
-107. Comes with the device.
+
+105. Every target states how it writes (`UVMUblkTarget::write_method`, with no
+    default), which upstream does not ask. `build` and `recover` refuse
+    `WriteMethod::IoUring` with `DevError::IoUringWrites`, before any command.
+    `IoUring` also stands for any other write that the kernel can finish after
+    the thread that asked for it is gone. They also refuse, with
+    `DevError::NoWritesUnderLock`, a target whose `write_guard` is a lock and
+    that answers `WriteMethod::NoWrites`: one of the two answers is wrong. A
+    read-only target that answers `SystemCall` is not refused. This trusts the
+    answer of the target: nothing checks what a target or a `VirtualFile`
+    does. The reason: the lock of the write file can be free while a write on
+    a ring still changes the file (not run). Before such writes are allowed,
+    one of these must come first: a lock on the open write file, or a proof
+    that the ring has no write in flight before that lock goes. Neither is
+    built. A free lock never means that the device is gone; a new server still
+    reads the owner tag.
+106. A write to the write file that fails counts as a failed flush (items 95
+    and 98). Upstream passes the error on and goes on. The flag is set, then
+    the hook runs, and only then is the `EIO` committed; nothing takes the flag
+    back while the process lives. A hook that cannot write its mark changes
+    nothing in the answer. A later flush that would succeed is `EIO` too: it
+    cannot make the lost write good. Without this a full disk (`ENOSPC`) fails
+    writes while the flag stays false.
+
+    - Counted: a write that the target answers with an error or with another
+      number of bytes than asked, or that panics; and a write-zeroes or a
+      write-same that fails with another error than `EOPNOTSUPP`.
+    - Not counted: a read; a discard, which stores no data; an operation that
+      is not supported; zone operations, as `basic_params` offers no zones.
+    - A retry inside the target is not seen: only its last result counts, so a
+      write that a retry completes is good. `FileTarget` writes with
+      `write_all_at`, which goes on after a short or interrupted write.
+
+    Not covered: a read-only target holds no lock and no write file. A write
+    that is dropped with its queue before the target answered is not counted.
+    An error that the driver gives by itself is not seen. No test runs a kernel
+    or a full disk.
+107. After a queue failure was told on a server lock, `build`, `recover`,
+     `start` and `resume` on that lock are refused with
+     `DevError::EarlierFailureTold`, for each handle of the process: before
+     the first command that changes a device, and again right before each one
+     after it. The device that failed can still hold writes to the same write
+     file, so only a new server process serves it again. Upstream has no lock
+     and no such rule. A failure of the handle's own queues that is told right
+     before a send is `DevError::ServeFailed`, as before.
+
+     Not covered: a failure that is told between the last check and the send,
+     and a target that never writes, which holds no lock.
+
 108. `end_device` ends a device from another process than its server. Upstream
      stops and deletes in the server. A server that is killed inside its own
      `STOP_DEV` with a write in flight is not reaped. The call sends
@@ -597,6 +1101,7 @@ Test names are module paths in this crate.
 
      Not covered: a process whose `STOP_DEV` waits may never exit, so its
      caller waits for the answer and not for the exit. No test runs a kernel.
+
 109. One `end_device` at a time works on a volume, over all processes. It takes
      a `flock` on the claim file, a file in a folder that the caller names (item
      127), which is made when it is missing and stays. While a command of a call
@@ -613,15 +1118,39 @@ Test names are module paths in this crate.
 
      The delete of a device that was added and never started takes the same
      claim before its first read and keeps it under the same rule. A claim that
-     is not got within its limit marks the lock, and nothing is sent.
+     is not got within its limit marks the lock, and nothing is sent. Tests, in
+     `dev::added_tests`:
+     `a_delete_after_a_failed_open_sends_nothing_under_a_claim_of_another`,
+     `a_delete_after_a_failed_open_holds_the_claim_while_it_sends` and
+     `a_delete_after_a_failed_open_keeps_the_claim_of_a_command_with_no_end`.
 
      Not covered: a sender that is killed between its send and its answer
      leaves a delete that may not have been sent; while the device stands each
      later call is `NotKnown`. A note that a server could not take out has the
      same effect.
-110. Comes with the device.
-111. Comes with the device.
+
+110. A queue failure that is told is also told to other processes: the server
+     holds a lock on the first byte of its lock file and lets it go before it
+     tells the failure in its own process. While such a server lives,
+     `end_device` sends nothing and answers `KillServer(FailureTold)`.
+     `ServerLock::take` fails with `ServerLockError::Mark` or
+     `ServerLockError::ClaimFile` when it cannot set this up. When the byte
+     cannot be let go, the failure is still told in the process, and the lock
+     is marked as "not known", so that nothing serves on it again; another
+     process can then still send one stop.
+
+     Not covered: a failure that is told between the last look and the send. A
+     server that is held up for more than 20 ms between its lock and the byte
+     reads as one that told a failure.
+
+111. `UVMUblkDev::wait_stop_and_close` waits for the stop that another process
+     sends: it sends nothing, gives how each queue ended and closes the char
+     device. At its limit it is `DevError::StillServed`, and it can be called
+     again. After a queue failure it is `DevError::ServeFailed` at once and
+     closes nothing. Upstream has no such call.
+
 112. Left out: no program reads an answer of `end_device` as a line.
+
 113. A delete is sent only when two things hold: a `STOP_DEV` of the same call
      was answered with the server shown gone, and `GET_DEV_INFO` just before
      the delete says dead. No option skips this. On a real driver a delete of a
@@ -642,8 +1171,15 @@ Test names are module paths in this crate.
      answer, it is `Stuck` again.
 
      Not covered: a caller of `CtrlPort::submit` builds its own commands.
-114. Comes with the device.
+
+114. When the char device of a new device does not open, `build` deletes the
+     device with no `STOP_DEV` before it, as before. It is the one exception:
+     a device that never started has no request to wait for. The read just
+     before the delete has to say dead. In any other state nothing is sent, and
+     the error is `DevError::CdevNotDeleted`.
+
 115. Left out: no program asks for the names of the crate's files.
+
 116. `end_device` does not end a device that waits for a recovery. The driver
      keeps the writes that no server answered for the next server, and a stop
      fails them (`ublk_force_abort_dev`; read, not run). The answer is
@@ -690,6 +1226,7 @@ Test names are module paths in this crate.
      in flight when a server is killed because a stop waits; and, for a caller
      that gives no process id, a new server that holds the lock while the device
      of the old one still reads live.
+
 117. The calls that end a device take a step of the caller, `before_stop`, and
      run it right before each `STOP_DEV`, after every check. There the caller
      writes and syncs a note that a stop was sent. If it fails, no stop and no
@@ -715,6 +1252,7 @@ Test names are module paths in this crate.
      and the stop. Its note names a stop that was never sent, and a device that
      is not dead then stands until the machine restarts. A server that ends while
      the step runs is not seen before the stop.
+
 118. `read_device` gives the state, the owner tag and the size of the disk
      together, and changes nothing. The size comes from
      `/sys/class/block/ublkbN/size`; the disk is not opened, which can wait
@@ -722,6 +1260,7 @@ Test names are module paths in this crate.
      decides by the size: a stop that hangs on a device with recovery waits for
      the open requests before the size gets 0 (`ublk_force_abort_dev`; read, not
      run). Upstream has no such call.
+
 119. A process counts the device numbers that it serves: from before the first
      command of a recovery, and from the answer to `ADD_DEV` in a build, until
      the last share of the char device is closed. While a number is served, a
@@ -739,12 +1278,50 @@ Test names are module paths in this crate.
      whose handle no one else has.
      Test:
      `ctrl::added_tests::nothing_that_ends_a_device_is_sent_beside_a_stop_with_no_known_end`.
-120. Comes with the device.
+
+120. The server sends no stop and no delete for the device that it serves.
+     `UVMUblkDev::stop` and `del`, `delete_dev`, `delete_dev_unlocked`,
+     `Deleted` and `DeleteDevError` are not in this crate; upstream has a `del`
+     of the handle and a `delete_dev`. A server killed inside its own `STOP_DEV` with a
+     write in flight is never reaped, on a real driver (see "A server that is
+     ended at each step"). The server drains, calls `wait_stop_and_close` and
+     exits, and another process calls `end_device`. No public call sends a stop
+     but the three that end a device, and none sends a delete but these and a
+     build that fails. `recover`, `resume`, `start` and a drop send neither.
+
+     With these calls some rules of the server lock have no use and are gone:
+     the claim of a delete inside one process, the memory of an accepted
+     delete, and the watch of an `ADD_DEV` that may still land. They kept two
+     deletes of one process apart. The claim file keeps those of all processes
+     apart, and the lock of the server, which the ending call takes, shows that
+     no `ADD_DEV` of the server can come. What stays on the lock: the mark of an
+     end that is not known, the count of commands in flight, and the told
+     failure.
+
 121. `CtrlLimits::delete_wait` is gone. It was public and had no effect: no
      call read it. `CtrlLimits::new` takes `command_end` alone, and each call
      that ends a device takes its limit.
-122. Comes with the device.
-123. Comes with the device.
+
+122. `DevError::ServedAfterFailure` has no field `removed`. It was false in
+     every case, as nothing deletes a device after a failure.
+
+123. The time that the caller gives to `UVMUblkDevBuilder::recover` is one
+     limit for the whole call: the reads of the device, the start of the
+     recovery, and the open of the char device, which `DevLimits::cdev_open`
+     can end sooner. In upstream it limits only the tries of a busy
+     `START_USER_RECOVERY`. Past the limit the call is
+     `DevError::NotKnownAtLimit`: the recovery may have started or not, the
+     lock is marked, nothing more is sent, and nothing is stopped or deleted.
+     The lock is marked also when only a read had no answer, as in item 101.
+     A start that is `EBUSY` up to the limit is still the error of the command:
+     its end is known, the lock is not marked, and `recover` can be called
+     again.
+
+     Not covered: the limit takes no command back. `START_USER_RECOVERY` can
+     still take effect after the answer, and a command that waits in the
+     kernel can keep the process from ending. An `open` that blocks its thread
+     is not interrupted. No test runs a kernel.
+
 124. A `STOP_DEV` goes out only to a number that a fresh read shows as ours, and
      never while an earlier `STOP_DEV` has no answer. Upstream has no such rule.
 
@@ -764,6 +1341,7 @@ Test names are module paths in this crate.
 
      Not covered: a caller that keeps no note, or calls `end_device` in spite of
      one. No test runs a kernel.
+
 125. The number, the path and the major and minor number do not name a device.
      Seen on a real driver in a guest, with one kernel and in one run that was
      not of this crate's tests: four devices, made one after another under the
@@ -796,6 +1374,7 @@ Test names are module paths in this crate.
        would guard no stop and no delete.
      - Nobody has noted a `diskseq` to compare with. A caller that opens the disk
        can note it.
+
 126. A number that a device of another owner has is
      `DeviceEnd::OtherOwner { dev_id, owner_tag }`, with the tag that the read
      gave, and not `Gone`. It is the answer of each of the three calls, whichever
@@ -819,6 +1398,7 @@ Test names are module paths in this crate.
      Not covered: a device that takes the number between the read and the
      command after it. The crate cannot tell a wrong tag of the caller from
      another owner. No test runs a kernel.
+
 127. The claim file is in `claim_dir`, a folder that the caller names, and no
      more beside the write file. On a full disk `STOP_DEV` was answered, the
      note before the delete failed, and the device stayed. On a file system that
@@ -878,6 +1458,7 @@ Test names are module paths in this crate.
 
      Not covered: a lock file that someone removes in use, and a claim file that
      someone other than this crate puts in the place of the one that was there.
+
 128. The clock is read once more between the note of a delete and its send.
      The note is a write, and one that lasts past the limit was followed by the
      delete. Now nothing is sent then, the note is taken out, and the call is
@@ -885,6 +1466,7 @@ Test names are module paths in this crate.
      call, and each command under the limit of `recover`, `resume` and the
      removal of a device that a build did not start, already had such a look
      right before it.
+
 129. A call that ends lets go of its claim and of the server lock itself. The
      close of the file did it before, and that has no effect while a child that
      was forked and has not run its `exec` keeps a copy of the descriptor: the
@@ -895,6 +1477,7 @@ Test names are module paths in this crate.
 
      Not covered: a child made by `fork` that drops such a value itself ends the
      lock of its parent, whose open file it shares.
+
 130. `UVMUblkCtrlBuilder::build_at` opens the control device at a path that the
      caller names. It takes only the character device with the numbers of the
      control device: the major number 10 of the misc devices, and the minor
@@ -915,6 +1498,46 @@ Test names are module paths in this crate.
 
      No test opens the real control device.
 
+## What a caller does when a queue fails
+
+The crate tells; the caller acts. `start` or `resume` that fails with
+`ServeFailed` leaves the workers that run, and the handle cannot start again.
+`START_DEV` or `END_USER_RECOVERY` then had no effect or was not sent. A
+`SET_PARAMS` that was dropped in flight has no known end: it marks the lock
+(item 92), and a later handle on it is `DevError::EarlierEndNotKnown`. Take
+`failures()` before `start` and watch it also while the device is served.
+`next_queue_end` gives how each queue ended.
+
+Requests can be open then, and this crate does not answer them. End the
+process: a `STOP_DEV` with a request open may not return until the machine
+restarts. `end_device` of another process sends none while a server lives that
+told a failure, and asks for its kill.
+Recovery gives the requests again only on a device with both
+`UBLK_F_USER_RECOVERY` and `UBLK_F_USER_RECOVERY_REISSUE`. A write that was in
+progress can still reach the file until the process has ended.
+
+The server ends its own process at the first panic, with a panic hook or with
+`panic=abort`. This crate installs no hook.
+
+## Duties of the caller of `recover`
+
+No type enforces these.
+
+- Each volume has its own owner tag, not 0. Give it to the builder of the
+  handle that adds the device (`owner_tag`), and the same value to `recover`.
+  Two volumes with one tag are not told apart.
+- The write file is on a local disk, in a folder that takes the lock file, and
+  has one hard link. Nothing removes, renames or replaces it or its lock file.
+- A target answers `write_method` truly (difference 105).
+- A target of another crate that writes takes the lock before `ADD_DEV`. The
+  writable targets of this crate cannot be made without it; `build` does not
+  check that a target holds one.
+- The order for a recovery: end every process of the old server, take the lock,
+  make the target from it, `recover`, `resume`.
+- If the lock is not got by the limit, do NOT delete the device by a command of
+  your own, and the volume stays held: it is not served anywhere until
+  the old process is shown gone or its host is.
+
 ## Known behaviour, as upstream
 
 1. `start_dev` and `end_user_recovery` send `std::process::id()`, the id of
@@ -932,7 +1555,9 @@ Test names are module paths in this crate.
    Tests: `ctrl::added_tests::start_dev_sends_the_process_id_and_retries_on_eintr`,
    `ctrl::added_tests::end_user_recovery_sends_the_process_id_and_retries_on_eintr`
    and `ctrl::added_tests::start_user_recovery_retries_eintr_with_no_pause_before_the_deadline`.
-3. Comes with the device.
+3. The job of a slot does not send a command again after `EINTR`: a fetch or a
+   commit that completes with `EINTR` ends the job with an error, as any errno
+   but `ENODEV`. Upstream has a FIXME at this place and this port keeps it.
 
 ## The driver while no server runs
 
@@ -953,7 +1578,50 @@ when the server of that device exits or is killed.
 
 ## Not ported
 
-What is left out of upstream's crate is listed with the device.
+This crate has the capability functions, the control commands, the I/O buffer
+of a queue slot, the queue of a device, the job of a slot and the device. It leaves out of upstream's crate:
+
+- Zero copy (auto-registered buffers): no code here registers or uses such a
+  buffer. A target reads and writes the memory of a slot's buffer. The
+  builder's `zero_copy` switch is not here (difference 14). The
+  same holds for `AutoRegBuffer`, `IOBuffer::AutoReg`, the address argument of a
+  queue command and `is_zero_copy`.
+- Registration of a slot buffer with the ring (`register_buffer_with_retry`,
+  `is_transient_pin_error`, `REGISTER_BUFFER_ATTEMPTS`, the buffer index,
+  `is_registered`, `uring_buf_idx` and the constructors that differ only in
+  the registration): no code here uses a registered buffer. For a device
+  without `UBLK_F_USER_COPY`, `UBLK_F_SUPPORT_ZERO_COPY` or
+  `UBLK_F_AUTO_BUF_REG`, the kernel copies the data of a request into and out
+  of the memory of a slot's buffer; the builder of this crate sets none of the
+  three.
+- Fixed-buffer file I/O (`read_all_from_fixed`, `write_all_into_fixed`): it
+  needs a registered buffer.
+- The views of a buffer (`IOBufferView`, `split_at`, `dup` and the `Rc`) and
+  `AsMut`: in upstream's ublk crate only the fixed-buffer I/O uses the views.
+- The ring inside a buffer (`ring`, `io_ring`): a buffer is memory only.
+- `RawSqe` and `override_sqe!`: only the address of a zero-copy command used
+  them.
+- The completion task of a queue, `UBLK_QUEUE_URING` and the registration of
+  the char device (`register_fd`, `unregister_fd_sync`): differences 84 and
+  85.
+- The startup recorder: it records the reads of a start for prefetch, and no
+  target here prefetches.
+- Hot swap of the image (`ArcSwap`, `swap_state`) and upstream's target on a
+  layered image: this crate has no image target.
+- Module loading (`modprobe`, also through `sudo`), and the functions that ask
+  whether the module is there: loading a kernel module is a task of the host's
+  operator, not of a library.
+- Log setup: the program that uses a library sets up its logging.
+- Metrics and slow-request tracking: they measure the I/O requests that a
+  server serves. This crate has no server.
+- `init` of a target, with the queue id and the ring, and the `io_ring`
+  argument of `handle_io_request`: a target takes plain slices, and no ring
+  reaches a target.
+- `per_slot_extra_buf_len` and the extra buffer of a slot: no target here
+  needs a second buffer.
+- `REGISTER_USER_BUFFERS`: no buffer is registered with a ring (above).
+- `self: &Arc<Self>` in `handle_io_request`, which takes `&self`: no target
+  here keeps a share of itself past the request.
 
 ## Dependencies and new files
 
@@ -972,10 +1640,10 @@ upstream's `ublk-sys`; `pplx-space-test-env` is not upstream's, it is for the
 three tests that need a user that is not root. `sha2` makes the name of a claim file
 and is not upstream's here. This crate uses no other dependency of upstream.
 
-`src/lib.rs`, `src/claim.rs`, `src/claim_place.rs`, `src/end_device.rs`, `src/end_device/answer.rs`, `src/end_device/reading.rs`, `src/in_flight.rs`, `src/ctrl/control_file.rs`, `src/ctrl/io_buf.rs`,
+`src/lib.rs`, `src/claim.rs`, `src/claim_place.rs`, `src/end_device.rs`, `src/end_device/answer.rs`, `src/end_device/reading.rs`, `src/errno.rs`, `src/in_flight.rs`, `src/ctrl/control_file.rs`, `src/ctrl/io_buf.rs`,
 `src/ctrl/port.rs`, `src/ctrl/ring_port.rs`, `src/ctrl/scripted_port.rs`,
-`src/uring.rs`, `src/served.rs`, `src/server_lock.rs`,
-`src/failure.rs`, the four files named `added_tests.rs`,
+`src/probe.rs`, `src/queue/ring.rs`, `src/queue/uring_ring.rs`, `src/uring.rs`, `src/served.rs`, `src/server_lock.rs`, `src/devnode.rs`, `src/impls.rs`,
+`src/impls/file_target.rs`, the four files named `added_tests.rs`,
 `tests/capability.rs` are not from upstream. The drop of a capability of 32 or
 more, which is in the second word of each set, is tested in
 `tests/capability.rs` with `CAP_WAKE_ALARM` (35).

@@ -36,7 +36,6 @@ pub(crate) mod ring_port;
 mod uring_ring;
 
 pub use control_file::CtrlPathError;
-#[allow(unused_imports)] // Only until PR 2 adds the device.
 pub(crate) use delete::{Deleted, deadline, delete_unstarted, not_known};
 pub use io_buf::{IoBufBytes, IoBufBytesError};
 use port::ParamsPayload;
@@ -245,7 +244,7 @@ pub struct UVMUblkCtrl<P> {
     waiting: Mutex<Option<Waiting>>,
     /// The device id names a device that this handle added or recovered.
     holds: bool,
-    /// The flag of `QueueReport`: a limit on a queue
+    /// The flag of [`QueueReport`](crate::QueueReport): a limit on a queue
     /// worker of the device ended.
     pub(crate) worker_not_known: Arc<AtomicBool>,
     /// Which numbers this process serves.

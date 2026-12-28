@@ -53,7 +53,7 @@ const PAUSE: Duration = Duration::from_millis(20);
 /// the answer. The order for a device is:
 ///
 /// 1. The server drains and syncs, and calls
-///    `UVMUblkDev::wait_stop_and_close`.
+///    [`UVMUblkDev::wait_stop_and_close`](crate::UVMUblkDev::wait_stop_and_close).
 ///    It exits after the stop, not before. Or it is dead.
 /// 2. This call, from another process. It sends `STOP_DEV`, waits until the
 ///    server is shown gone, and deletes the device.
@@ -69,7 +69,7 @@ const PAUSE: Duration = Duration::from_millis(20);
 /// [`DeviceEnd::Gone`] does not say that every write reached the file: a dead
 /// device reads the same after a server that ended too soon. The end was clean
 /// only if the server drained and synced, and exited well after
-/// `wait_stop_and_close` gave it a
+/// [`wait_stop_and_close`](crate::UVMUblkDev::wait_stop_and_close) gave it a
 /// good end of each queue.
 ///
 /// Never wait for the end of the process of this call without a limit. A
