@@ -221,6 +221,7 @@ impl SpaceComputeDriver {
             return Err(InvalidCreate::MissingIdentity);
         }
         let spec = sandbox.spec.unwrap_or_default();
+        translate(spec.policy.as_ref(), &self.config.baseline_allow_domains)?;
         // With no command the gateway sets tty=true for its default shell.
         // This lifecycle-only driver neither starts nor attaches to a shell.
         if !spec.environment.is_empty()
@@ -290,6 +291,8 @@ impl SpaceComputeDriver {
 enum InvalidCreate {
     #[error("sandbox is required")]
     MissingSandbox,
+    #[error(transparent)]
+    Policy(#[from] crate::policy::Untranslatable),
     #[error("sandbox name and workspace are required")]
     MissingIdentity,
     #[error("caller driver configuration is disabled")]

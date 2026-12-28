@@ -324,7 +324,16 @@ async fn validation_and_create_reject_driver_overrides_without_mutating_space() 
     unnamed.name.clear();
     let mut unscoped = gateway_sandbox("sb-1", &[]);
     unscoped.workspace.clear();
+    let mut unsupported = gateway_sandbox("sb-1", &[]);
+    unsupported
+        .spec
+        .as_mut()
+        .unwrap()
+        .policy
+        .get_or_insert_default()
+        .filesystem = Some(Default::default());
     for invalid in [
+        unsupported,
         command,
         labels,
         default,

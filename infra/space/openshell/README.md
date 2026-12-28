@@ -125,10 +125,14 @@ driver does not report Ready.
 Sync starts with deny-all and replaces it with the effective gateway policy
 every time its generation changes (two-second poll). Leave `driver.networkPolicy`
 unset. Ready requires Running, a successful SPACE PATCH operation and gateway
-acceptance. The operation does not prove host enforcement. Empty network rules
-deny all. L4 host rules allow every port and ignore binary selectors; domain
-rules add the guest DNS resolvers. Unsupported rules reject the initial policy
-or fail a later load without a PATCH. The driver renews gateway credentials
+acceptance. The operation does not prove host enforcement. L4 rules allow
+only the listed ports on exact domains or IPs. Configured baseline domains
+use port 443 even with empty rules; domain grants add the guest DNS resolvers
+on port 53. Exact HTTP rules omit the baseline and use TLS interception.
+Binary-specific selectors, wildcard hosts and unsupported policy sections
+reject the create or fail a later load without a PATCH. Upgrade all SPACE
+policy readers before enabling this driver: older protobuf readers can
+discard the port selector and allow every port. The driver renews gateway credentials
 while polling. Without session recovery, recreate the sandbox after a driver
 restart to resume sync. Expiry does not revoke the last submitted policy.
 

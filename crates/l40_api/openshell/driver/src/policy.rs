@@ -2,16 +2,12 @@
 //! SPACE network policy that enforces it.
 //!
 //! SPACE enforces egress per sandbox: default deny plus an allow list of
-//! domains, wildcard domains and IPs. A translation never grants more than
-//! the OpenShell policy asks for, with two exceptions it states in its
-//! notes:
-//! - SPACE egress has no port selector, so an allowed `host:port` is allowed
-//!   on every port.
-//! - A domain allow also allows the guest's static DNS resolvers by IP. The
+//! exact domains and IPs on the requested ports. Two additions are possible:
+//! - A domain allow also allows the guest's static DNS resolvers on port 53. The
 //!   SPACE gateway learns which IPs belong to an allowed domain from the DNS
 //!   answers the guest receives, and the guest image resolves through
 //!   [`GUEST_DNS_RESOLVERS`].
-//! - The operator's baseline domains, if any, are allowed in every policy
+//! - The operator's baseline domains, if any, are allowed on port 443 in every policy
 //!   without HTTP rules, including an empty one, along with the resolvers.
 //!   Sandbox tools that download their binaries on first use otherwise hang
 //!   on dropped DNS and TCP under deny-all.
@@ -26,21 +22,15 @@
 //!   the HTTP rules win and the host is not opened wholesale;
 //! - an L4 allow for any other host alongside HTTP rules rejects the policy.
 //!
-//! Per-binary rules (`binaries`) cannot be expressed per sandbox and are
-//! ignored with a note; they are deferred. Everything else the SPACE policy
-//! cannot express (other L7 protocols, globs, deny rules, access presets,
-//! audit mode, TLS skip on HTTP rules, credential injection, middlewares,
-//! Cedar) rejects the whole policy, so a policy is never silently widened.
-//!
-//! Filesystem, Landlock and process settings are not network policy; they
-//! are reported in the notes and not applied.
+//! Only sandbox-wide rules (no binary selectors or the unrestricted `/**`)
+//! are supported. Unsupported policy sections reject the entire policy.
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr};
 
 use pplx_space_net_common::{
-    DomainName, EgressDefaultAction, EgressDestinationV1, EgressPolicyV1, ExactEndpointV1,
-    NetworkPolicyV1, TlsInterception, WildcardDomainName,
+    DomainName, EgressAllowV1, EgressDefaultAction, EgressDestinationV1, EgressPolicyV1,
+    ExactEndpointV1, NetworkPolicyV1, PortRange, TlsInterception,
 };
 use pplx_space_openshell_protocol::openshell::sandbox::v1::{
     L7Allow, L7Rule, NetworkEndpoint, NetworkEnforcementMode, NetworkPolicyRule, NetworkTlsMode,
@@ -83,22 +73,21 @@ pub fn translate(
     let mut grants = Grants::default();
     if let Some(policy) = policy {
         reject_unsupported_sections(policy)?;
-        note_unapplied_sections(policy, &mut notes);
         let rules: BTreeMap<_, _> = policy.network_policies.iter().collect();
         for (key, rule) in rules {
-            translate_rule(key, rule, &mut grants, &mut notes)?;
+            translate_rule(key, rule, &mut grants)?;
         }
     }
     let mut network = NetworkPolicyV1::deny_all();
     if grants.exact.is_empty() {
-        network.egress = EgressPolicyV1::new(
+        network.egress = EgressPolicyV1::new_with_allow(
             EgressDefaultAction::Deny,
-            host_allows(grants.hosts, baseline, &mut notes),
+            host_allows(grants.hosts, baseline, &mut notes)?,
             Vec::new(),
         )
         .map_err(|error| Untranslatable(error.to_string()))?;
     } else {
-        for (key, host) in grants.hosts {
+        for (key, host, _) in grants.hosts {
             match host {
                 EgressDestinationV1::Domain(domain)
                     if grants.exact.iter().any(|endpoint| endpoint.host == domain) =>
@@ -142,7 +131,7 @@ pub fn translate(
 #[derive(Default)]
 struct Grants {
     /// L4 allows with the rule key that asked for each.
-    hosts: Vec<(String, EgressDestinationV1)>,
+    hosts: Vec<(String, EgressDestinationV1, Vec<PortRange>)>,
     /// HTTP rules, without duplicates.
     exact: Vec<ExactEndpointV1>,
 }
@@ -150,24 +139,49 @@ struct Grants {
 /// The allow list for a policy with only host allows: the guest resolvers
 /// when a domain must resolve, the baseline, then the hosts.
 fn host_allows(
-    hosts: Vec<(String, EgressDestinationV1)>,
+    hosts: Vec<(String, EgressDestinationV1, Vec<PortRange>)>,
     baseline: &[DomainName],
     notes: &mut Vec<String>,
-) -> Vec<EgressDestinationV1> {
-    let mut allow: Vec<EgressDestinationV1> = Vec::new();
-    if !baseline.is_empty() || hosts.iter().any(|(_, host)| is_domain(host)) {
+) -> Result<Vec<EgressAllowV1>, Untranslatable> {
+    let mut entries: Vec<(EgressDestinationV1, Vec<PortRange>)> = Vec::new();
+    let mut add = |destination, ports: Vec<PortRange>| {
+        if let Some((_, current)) = entries.iter_mut().find(|(host, _)| *host == destination) {
+            current.extend(ports);
+        } else {
+            entries.push((destination, ports));
+        }
+    };
+    if !baseline.is_empty()
+        || hosts
+            .iter()
+            .any(|(_, host, _)| matches!(host, EgressDestinationV1::Domain(_)))
+    {
         notes.push(format!(
-            "allowing the guest DNS resolvers {GUEST_DNS_RESOLVERS:?} so allowed domains resolve"
+            "allowing the guest DNS resolvers {GUEST_DNS_RESOLVERS:?} on port 53 so allowed domains resolve"
         ));
-        allow.extend(GUEST_DNS_RESOLVERS.map(EgressDestinationV1::Ip));
-    }
-    allow.extend(baseline.iter().cloned().map(EgressDestinationV1::Domain));
-    for (_, host) in hosts {
-        if !allow.contains(&host) {
-            allow.push(host);
+        for ip in GUEST_DNS_RESOLVERS {
+            add(
+                EgressDestinationV1::Ip(ip),
+                vec![PortRange::new(53, 53).expect("valid DNS port")],
+            );
         }
     }
-    allow
+    for domain in baseline {
+        add(
+            EgressDestinationV1::Domain(domain.clone()),
+            vec![PortRange::new(443, 443).expect("valid HTTPS port")],
+        );
+    }
+    for (_, host, ports) in hosts {
+        add(host, ports);
+    }
+    entries
+        .into_iter()
+        .map(|(host, ports)| {
+            EgressAllowV1::with_ports(host, ports)
+                .map_err(|error| Untranslatable(error.to_string()))
+        })
+        .collect()
 }
 
 fn destination_label(destination: &EgressDestinationV1) -> String {
@@ -180,13 +194,10 @@ fn reject_unsupported_sections(policy: &SandboxPolicy) -> Result<(), Untranslata
             "network_middlewares",
             !policy.network_middlewares.is_empty(),
         ),
-        (
-            "cedar_policy",
-            policy
-                .cedar_policy
-                .as_ref()
-                .is_some_and(|cedar| !cedar.source.trim().is_empty()),
-        ),
+        ("cedar_policy", policy.cedar_policy.is_some()),
+        ("filesystem", policy.filesystem.is_some()),
+        ("landlock", policy.landlock.is_some()),
+        ("process", policy.process.is_some()),
         (
             "provider_credential_rules",
             !policy.provider_credential_rules.is_empty(),
@@ -199,32 +210,17 @@ fn reject_unsupported_sections(policy: &SandboxPolicy) -> Result<(), Untranslata
     }
 }
 
-fn note_unapplied_sections(policy: &SandboxPolicy, notes: &mut Vec<String>) {
-    for (section, present) in [
-        ("filesystem", policy.filesystem.is_some()),
-        ("landlock", policy.landlock.is_some()),
-        ("process", policy.process.is_some()),
-    ] {
-        if present {
-            notes.push(format!(
-                "{section} settings are not network policy; not applied"
-            ));
-        }
-    }
-}
-
 fn translate_rule(
     key: &str,
     rule: &NetworkPolicyRule,
     grants: &mut Grants,
-    notes: &mut Vec<String>,
 ) -> Result<(), Untranslatable> {
-    if !rule.binaries.is_empty() {
-        notes.push(format!(
-            "network_policies.{key}: binaries ignored; SPACE applies the rule to the whole sandbox"
+    let refuse = |reason: String| Untranslatable(format!("network_policies.{key}: {reason}"));
+    if rule.binaries.iter().any(|binary| binary.path != "/**") {
+        return Err(refuse(
+            "specific binaries are not supported; grants apply to the whole sandbox".into(),
         ));
     }
-    let refuse = |reason: String| Untranslatable(format!("network_policies.{key}: {reason}"));
     for endpoint in &rule.endpoints {
         if endpoint.protocol == "rest" {
             for exact in exact_endpoints(endpoint).map_err(refuse)? {
@@ -235,11 +231,8 @@ fn translate_rule(
             continue;
         }
         let destination = destination(endpoint).map_err(refuse)?;
-        notes.push(format!(
-            "network_policies.{key}: {} allowed on all ports; SPACE egress has no port selector",
-            endpoint.host
-        ));
-        grants.hosts.push((key.to_owned(), destination));
+        let ports = l4_ports(endpoint).map_err(refuse)?;
+        grants.hosts.push((key.to_owned(), destination, ports));
     }
     Ok(())
 }
@@ -341,8 +334,25 @@ fn allow_rule(rule: &L7Rule) -> Result<(String, String), String> {
     Ok((method.to_owned(), path.to_owned()))
 }
 
-/// The SPACE destination for an L4 endpoint. Anything beyond host, ports,
-/// protocol `tcp` and enforce mode is refused.
+/// A nonempty repeated selector takes precedence over the legacy scalar.
+fn l4_ports(endpoint: &NetworkEndpoint) -> Result<Vec<PortRange>, String> {
+    let ports = if endpoint.ports.is_empty() {
+        std::slice::from_ref(&endpoint.port)
+    } else {
+        &endpoint.ports
+    };
+    ports
+        .iter()
+        .map(|&port| {
+            u16::try_from(port)
+                .ok()
+                .and_then(|p| PortRange::new(p, p))
+                .ok_or_else(|| format!("{}: port must be in 1..=65535, got {port}", endpoint.host))
+        })
+        .collect()
+}
+
+/// The SPACE destination for an L4 endpoint.
 fn destination(endpoint: &NetworkEndpoint) -> Result<EgressDestinationV1, String> {
     let host = endpoint.host.trim();
     if !matches!(endpoint.protocol.as_str(), "" | "tcp") {
@@ -385,22 +395,13 @@ fn destination(endpoint: &NetworkEndpoint) -> Result<EgressDestinationV1, String
     if let Ok(ip) = host.parse::<IpAddr>() {
         return Ok(EgressDestinationV1::Ip(ip));
     }
-    if host.starts_with("*.") {
-        return host
-            .parse::<WildcardDomainName>()
-            .map(EgressDestinationV1::WildcardDomain)
-            .map_err(|error| format!("{host}: {error}"));
+    // OpenShell's * matches one label; SPACE wildcards span multiple labels.
+    if host.contains('*') {
+        return Err(format!("{host}: wildcard hosts are not supported"));
     }
     host.parse::<DomainName>()
         .map(EgressDestinationV1::Domain)
         .map_err(|error| format!("{host}: {error}"))
-}
-
-fn is_domain(destination: &EgressDestinationV1) -> bool {
-    matches!(
-        destination,
-        EgressDestinationV1::Domain(_) | EgressDestinationV1::WildcardDomain(_)
-    )
 }
 
 #[cfg(test)]

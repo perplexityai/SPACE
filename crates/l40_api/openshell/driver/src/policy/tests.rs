@@ -64,37 +64,19 @@ fn a_domain_allow_also_allows_the_guest_resolvers() {
         json(&translation)["egress"],
         serde_json::json!({
             "default_action": "deny",
-            "allow": [{"ip": "8.8.8.8"}, {"ip": "1.1.1.1"}, {"domain": "api.github.com"}],
+            "allow": [{"ip": "8.8.8.8", "ports":"53"}, {"ip": "1.1.1.1", "ports":"53"}, {"domain": "api.github.com","ports":"443"}],
             "deny": [],
         })
-    );
-    assert!(
-        translation
-            .notes
-            .iter()
-            .any(|note| note.contains("all ports"))
     );
     assert!(translation.notes.iter().any(|note| note.contains("DNS")));
 }
 
 #[test]
-fn ips_and_wildcards_translate_to_their_own_destinations() {
-    let translation = translate(Some(&with_rule(
-        "mixed",
-        vec![endpoint("10.0.0.7", 22), endpoint("*.example.com", 443)],
-    )))
-    .unwrap();
-
-    let allow = &json(&translation)["egress"]["allow"];
-    assert_eq!(
-        allow,
-        &serde_json::json!([
-            {"ip": "8.8.8.8"},
-            {"ip": "1.1.1.1"},
-            {"ip": "10.0.0.7"},
-            {"wildcard_domain": "*.example.com"},
-        ])
-    );
+fn wildcard_rules_cannot_be_widened_to_deeper_subdomains() {
+    for host in ["*.example.com", "**.example.com"] {
+        let mixed = with_rule("mixed", vec![endpoint("10.0.0.7", 22), endpoint(host, 443)]);
+        assert!(translate(Some(&mixed)).unwrap_err().0.contains("wildcard"));
+    }
 }
 
 #[test]
@@ -103,40 +85,79 @@ fn an_ip_only_policy_needs_no_resolvers() {
 
     assert_eq!(
         json(&translation)["egress"]["allow"],
-        serde_json::json!([{"ip": "10.0.0.7"}])
+        serde_json::json!([{"ip": "10.0.0.7","ports":"22"}])
     );
 }
 
 #[test]
-fn binaries_are_ignored_with_a_note() {
+fn binary_selectors_are_not_widened_to_the_whole_sandbox() {
     let mut policy = with_rule("github", vec![endpoint("api.github.com", 443)]);
     policy.network_policies.get_mut("github").unwrap().binaries = vec![NetworkBinary {
         path: "/usr/bin/curl".to_owned(),
     }];
-
-    let translation = translate(Some(&policy)).unwrap();
-
-    assert!(
-        translation
-            .notes
-            .iter()
-            .any(|note| note.contains("binaries ignored"))
-    );
+    let error = translate(Some(&policy)).unwrap_err();
+    assert!(error.0.contains("network_policies.github"));
+    assert!(error.0.contains("binaries"));
 }
 
 #[test]
-fn filesystem_settings_are_noted_not_applied() {
-    let mut policy = with_rule("github", vec![endpoint("api.github.com", 443)]);
-    policy.filesystem = Some(FilesystemPolicy::default());
+fn unsupported_sections_reject_even_otherwise_valid_grants() {
+    let base = with_rule("github", vec![endpoint("api.github.com", 443)]);
+    for (section, policy) in [
+        (
+            "filesystem",
+            SandboxPolicy {
+                filesystem: Some(FilesystemPolicy::default()),
+                ..base.clone()
+            },
+        ),
+        (
+            "landlock",
+            SandboxPolicy {
+                landlock: Some(Default::default()),
+                ..base.clone()
+            },
+        ),
+        (
+            "process",
+            SandboxPolicy {
+                process: Some(Default::default()),
+                ..base.clone()
+            },
+        ),
+        (
+            "cedar_policy",
+            SandboxPolicy {
+                cedar_policy: Some(Default::default()),
+                ..base
+            },
+        ),
+    ] {
+        assert!(translate(Some(&policy)).unwrap_err().0.contains(section));
+    }
+}
 
-    let translation = translate(Some(&policy)).unwrap();
-
-    assert!(
-        translation
-            .notes
-            .iter()
-            .any(|note| note.starts_with("filesystem"))
+#[test]
+fn l4_ports_never_default_to_an_unrestricted_grant() {
+    let mut target = endpoint("api.github.com", 80);
+    target.ports = vec![65535, 1, 443, 443];
+    let policy = with_rule(
+        "github",
+        vec![target.clone(), endpoint("api.github.com", 444)],
     );
+    let result = translate(Some(&policy)).unwrap();
+    assert_eq!(
+        json(&result)["egress"]["allow"][2],
+        serde_json::json!({"domain":"api.github.com","ports":"1,443-444,65535"})
+    );
+    for invalid in [0, 65536] {
+        for ports in [vec![], vec![443, invalid]] {
+            target.port = invalid;
+            target.ports = ports;
+            let policy = with_rule("github", vec![target.clone()]);
+            assert!(translate(Some(&policy)).unwrap_err().0.contains("port"));
+        }
+    }
 }
 
 #[test]
@@ -183,10 +204,10 @@ fn rules_translate_in_key_order_without_duplicates() {
     assert_eq!(
         json(&first)["egress"]["allow"],
         serde_json::json!([
-            {"ip": "8.8.8.8"},
-            {"ip": "1.1.1.1"},
-            {"domain": "example.org"},
-            {"domain": "api.github.com"},
+            {"ip": "8.8.8.8", "ports":"53"},
+            {"ip": "1.1.1.1", "ports":"53"},
+            {"domain": "example.org","ports":"443"},
+            {"domain": "api.github.com","ports":"80,443"},
         ])
     );
     assert_eq!(first, translate(Some(&policy)).unwrap());
@@ -279,12 +300,6 @@ fn golden_a_second_appended_approval_adds_one_endpoint() {
         ])
     );
     assert_eq!(json(&translation)["egress"]["allow"], serde_json::json!([]));
-    assert!(
-        translation
-            .notes
-            .iter()
-            .any(|note| note.contains("approval-a: binaries ignored"))
-    );
 }
 
 #[test]
@@ -450,10 +465,22 @@ fn the_baseline_and_resolvers_are_allowed_even_by_an_empty_policy() {
     assert_eq!(
         json(&translation)["egress"]["allow"],
         serde_json::json!([
-            {"ip": "8.8.8.8"},
-            {"ip": "1.1.1.1"},
-            {"domain": "tools.example.com"},
+            {"ip": "8.8.8.8", "ports":"53"},
+            {"ip": "1.1.1.1", "ports":"53"},
+            {"domain": "tools.example.com","ports":"443"},
         ])
+    );
+}
+
+#[test]
+fn an_approval_adds_only_its_port_to_a_baseline_host() {
+    let policy = with_rule("tools", vec![endpoint("tools.example.com", 8443)]);
+    let translation = super::translate(Some(&policy), &baseline()).unwrap();
+    let allow = &json(&translation)["egress"]["allow"];
+    assert_eq!(allow.as_array().unwrap().len(), 3);
+    assert_eq!(
+        allow[2],
+        serde_json::json!({"domain": "tools.example.com", "ports": "443,8443"})
     );
 }
 
