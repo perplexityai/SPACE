@@ -61,6 +61,16 @@ test('detailed policy edits keep allow ports and drop them from denies', () => {
   assert.deepEqual(egress.deny, [{ domain: 'bad.example.com' }]);
 });
 
+test('detailed policy edits drop allow ports under default allow', () => {
+  const rules = [
+    { matchKind: 'domain' as const, pattern: 'git.example.com', decision: 'allow' as const, ports: '443' },
+  ];
+
+  assert.deepEqual(networkPolicyFromDetailed('allow', rules, LEGACY_POLICY).egress.allow, [
+    { domain: 'git.example.com' },
+  ]);
+});
+
 test('generated policies explicitly default missing TLS interception mode to off', () => {
   assert.equal(networkPolicyFromMode('open', LEGACY_POLICY).tls_interception, 'off');
   assert.equal(networkPolicyFromDetailed('deny', [], LEGACY_POLICY).tls_interception, 'off');

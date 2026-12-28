@@ -48,7 +48,10 @@ export function networkPolicyFromDetailed(
     version: 'v1',
     egress: {
       default_action: defaultAction,
-      allow: rules.filter((rule) => rule.decision === 'allow').map(destinationFromRule),
+      // Default allow admits every port, and the manager refuses ports there.
+      allow: rules
+        .filter((rule) => rule.decision === 'allow')
+        .map((rule) => destinationFromRule(defaultAction === 'deny' ? rule : { ...rule, ports: undefined })),
       deny: rules.filter((rule) => rule.decision === 'deny').map(destinationFromRule),
     },
     tls_interception: tlsInterceptionMode(loadedPolicy),
