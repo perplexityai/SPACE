@@ -3,11 +3,15 @@
 
 use std::collections::BTreeMap;
 
+use pplx_space_guest_config::{SandboxConfinement, registry::ConfinementLevel};
 use pplx_space_openshell_protocol::openshell::compute::v1::{
     DriverSandboxSpec, ResolvedWorkloadIdentity,
 };
 use pplx_space_spaced_guest_protocol::proto::operations::ConfinementProfile;
 use tonic::Status;
+
+mod inventory;
+pub use inventory::QualifiedInventory;
 
 /// Canonical, symlink-free path in the pinned guest filesystem, never the host.
 pub enum GuestPath {
@@ -41,6 +45,27 @@ pub struct CompiledFilesystem {
 }
 
 impl CompiledFilesystem {
+    /// Native create input. Retain this compiler result for admission_path.
+    pub fn sandbox_confinement(&self) -> Result<SandboxConfinement, Status> {
+        let profile = SandboxConfinement {
+            read_only: self.profile.read_only.clone(),
+            read_write: self.profile.read_write.clone(),
+            execute: self.profile.execute.clone(),
+            execute_roots: self.profile.execute_roots.clone(),
+            minimum_level: if self.profile.allow_rpc_only {
+                ConfinementLevel::RpcOnly
+            } else {
+                ConfinementLevel::ProcessTree
+            },
+        };
+        if !profile.is_valid() {
+            return Err(Status::invalid_argument(
+                "invalid native confinement profile",
+            ));
+        }
+        Ok(profile)
+    }
+
     /// Translate an absolute program or file path before sending it to spaced.
     /// This does not authorize access. Never rewrite command arguments or follow
     /// new links: admission and Landlock still check the translated request.
@@ -81,6 +106,28 @@ pub fn compile_filesystem(
     workdir: &str,
     inventory: &impl GuestInventory,
 ) -> Result<CompiledFilesystem, Status> {
+    compile(spec, identity, workdir, inventory, false)
+}
+
+/// Explicit SPACE compatibility mode, weaker than upstream best_effort.
+/// Without Landlock only direct process and file requests are checked.
+/// A hard requirement cannot opt out of kernel enforcement.
+pub fn compile_with_rpc_fallback(
+    spec: &DriverSandboxSpec,
+    identity: &ResolvedWorkloadIdentity,
+    workdir: &str,
+    inventory: &impl GuestInventory,
+) -> Result<CompiledFilesystem, Status> {
+    compile(spec, identity, workdir, inventory, true)
+}
+
+fn compile(
+    spec: &DriverSandboxSpec,
+    identity: &ResolvedWorkloadIdentity,
+    workdir: &str,
+    inventory: &impl GuestInventory,
+    allow_rpc_fallback: bool,
+) -> Result<CompiledFilesystem, Status> {
     let policy = spec
         .policy
         .as_ref()
@@ -88,12 +135,11 @@ pub fn compile_filesystem(
     if policy.version != 1 || policy.cedar_policy.is_some() {
         return Err(Status::unimplemented("expected a structured v1 policy"));
     }
-    if !matches!(
-        policy.landlock.as_ref().map(|p| p.compatibility.as_str()),
-        None | Some("" | "best_effort" | "hard_requirement")
-    ) {
-        return Err(Status::invalid_argument("unknown Landlock mode"));
-    }
+    let allow_rpc_only = match policy.landlock.as_ref().map(|p| p.compatibility.as_str()) {
+        None | Some("" | "best_effort") => allow_rpc_fallback,
+        Some("hard_requirement") => false,
+        Some(_) => return Err(Status::invalid_argument("unknown Landlock mode")),
+    };
     let matches_id =
         |selector: &str, id: u32| matches!(selector, "" | "sandbox") || selector == id.to_string();
     if [identity.uid, identity.gid]
@@ -147,8 +193,6 @@ pub fn compile_filesystem(
         }
     }
 
-    // Even best_effort needs the capability-free runtime's ABI 3 baseline.
-    // Prefer refusal to silently admitting an RPC-only guest.
     let mut resolved = BTreeMap::new();
     let mut bindings = BTreeMap::new();
     for (path, access) in paths {
@@ -195,7 +239,10 @@ pub fn compile_filesystem(
             }
         }
     }
-    let mut profile = ConfinementProfile::default();
+    let mut profile = ConfinementProfile {
+        allow_rpc_only,
+        ..Default::default()
+    };
     for (canonical, ((_, access), executable)) in resolved {
         if executable {
             profile.execute_roots.push(canonical.clone());

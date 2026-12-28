@@ -51,6 +51,98 @@ fn spec() -> DriverSandboxSpec {
 }
 
 #[test]
+fn qualified_build_compiles_network_defaults_and_rejects_incomplete_evidence() {
+    use serde_json::json;
+
+    let identity = ResolvedWorkloadIdentity {
+        uid: 1000,
+        gid: 100,
+        ..Default::default()
+    };
+    let mut request = spec();
+    let policy = request.policy.as_mut().unwrap();
+    policy
+        .network_policies
+        .insert("service".into(), Default::default());
+    policy.filesystem = Some(FilesystemPolicy {
+        read_only: vec!["/bin".into()],
+        include_workdir: true,
+        ..Default::default()
+    });
+    for runtime in ["firecracker", "cloud-hypervisor"] {
+        let variant = json!({"runtime":runtime,"name":"seed","artifact_digest":format!("sha256:{}", "0".repeat(64))});
+        let expected = serde_json::from_value(variant.clone()).unwrap();
+        // Debian with merged /usr and no /app. Component IDs are local to one walk.
+        let manifest = json!({"version":1,"variant":variant,"roots":[
+            ["/app",null],
+            ["/bin",{"path":"/usr/bin","kind":"directory","component":5}],
+            ["/dev/null",{"path":"/dev/null","kind":"device","component":0}],
+            ["/dev/urandom",{"path":"/dev/urandom","kind":"device","component":1}],
+            ["/etc",{"path":"/etc","kind":"directory","component":2}],
+            ["/lib",{"path":"/usr/lib","kind":"directory","component":5}],
+            ["/proc",{"path":"/proc","kind":"directory","component":null}],
+            ["/tmp",{"path":"/tmp","kind":"directory","component":4}],
+            ["/usr",{"path":"/usr","kind":"directory","component":5}],
+            ["/var/log",{"path":"/var/log","kind":"directory","component":8}],
+            ["/work",{"path":"/work","kind":"directory","component":9}]
+        ]});
+        let load = |data: &serde_json::Value| {
+            QualifiedInventory::load(&expected, &serde_json::to_vec(data).unwrap())
+        };
+        let inventory = load(&manifest).unwrap();
+        assert_eq!(inventory.variant(), &expected);
+        let compile = |view: &QualifiedInventory| {
+            compile_with_rpc_fallback(&request, &identity, "/work", view)
+        };
+        let compiled = compile(&inventory).unwrap();
+        assert_eq!(
+            compiled.admission_path("/bin/tool").unwrap(),
+            "/usr/bin/tool"
+        );
+        let native = compiled.sandbox_confinement().unwrap();
+        assert_eq!(native.read_write, ["/dev/null", "/tmp", "/work"]);
+        assert_eq!(native.minimum_level, ConfinementLevel::RpcOnly);
+        assert!(!native.read_only.iter().any(|p| p == "/app"));
+        for (pointer, value) in [
+            ("/version", json!(2)),
+            ("/variant/name", json!("other")),
+            (
+                "/variant/runtime",
+                json!(if runtime == "firecracker" {
+                    "cloud-hypervisor"
+                } else {
+                    "firecracker"
+                }),
+            ),
+            (
+                "/variant/artifact_digest",
+                json!(format!("sha256:{}", "1".repeat(64))),
+            ),
+            ("/roots/0/0", json!("/usr")),
+            ("/roots/0/0", json!("/usr/bin")),
+            ("/roots/1/1/path", json!("/../bin")),
+        ] {
+            let mut bad = manifest.clone();
+            *bad.pointer_mut(pointer).unwrap() = value;
+            assert!(load(&bad).is_err(), "{pointer}");
+        }
+        for (pointer, value) in [
+            ("/roots/0/0", json!("/other")),
+            ("/roots/1/1/component", json!(4)),
+            ("/roots/1/1/component", json!(null)),
+            ("/roots/10/1", json!(null)),
+        ] {
+            let mut bad = manifest.clone();
+            *bad.pointer_mut(pointer).unwrap() = value;
+            assert_eq!(
+                compile(&load(&bad).unwrap()).unwrap_err().code(),
+                Code::FailedPrecondition
+            );
+        }
+    }
+}
+
+#[test]
 fn workdir_defaults_and_execution_are_adapter_decisions() {
     let mut request = spec();
     let profile = compile(&request).unwrap().profile;
@@ -71,6 +163,47 @@ fn workdir_defaults_and_execution_are_adapter_decisions() {
         assert_eq!(profile.read_write, ["/data"]);
         assert_eq!(profile.execute_roots, ["/data", "/program"]);
         assert!(!profile.allow_rpc_only);
+    }
+}
+
+#[test]
+fn rpc_fallback_is_explicit_and_never_weakens_a_hard_requirement() {
+    let identity = ResolvedWorkloadIdentity {
+        uid: 1000,
+        gid: 100,
+        ..Default::default()
+    };
+    let mut request = spec();
+    let compatibility =
+        |spec: &DriverSandboxSpec| compile_with_rpc_fallback(spec, &identity, "/work", &Inventory);
+    for mode in [
+        None,
+        Some(""),
+        Some("best_effort"),
+        Some("hard_requirement"),
+        Some("unknown"),
+    ] {
+        request.policy.as_mut().unwrap().landlock = mode.map(|mode| LandlockPolicy {
+            compatibility: mode.into(),
+        });
+        if mode == Some("unknown") {
+            assert_eq!(
+                compatibility(&request).unwrap_err().code(),
+                Code::InvalidArgument
+            );
+            continue;
+        }
+        let mut strict = compile(&request).unwrap().sandbox_confinement().unwrap();
+        assert_eq!(strict.minimum_level, ConfinementLevel::ProcessTree);
+        if mode != Some("hard_requirement") {
+            strict.minimum_level = ConfinementLevel::RpcOnly;
+        }
+        let compiled = compatibility(&request).unwrap();
+        assert_eq!(compiled.sandbox_confinement().unwrap(), strict);
+        assert_eq!(
+            compiled.profile.allow_rpc_only,
+            mode != Some("hard_requirement")
+        );
     }
 }
 
