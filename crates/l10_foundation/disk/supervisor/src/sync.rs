@@ -785,7 +785,9 @@ impl Inner {
         sender
     }
 
-    fn asking(&self) -> std::sync::MutexGuard<'_, Vec<(Uuid, ServeId, watch::Receiver<()>)>> {
+    pub(crate) fn asking(
+        &self,
+    ) -> std::sync::MutexGuard<'_, Vec<(Uuid, ServeId, watch::Receiver<()>)>> {
         self.asking.lock().unwrap_or_else(PoisonError::into_inner)
     }
 

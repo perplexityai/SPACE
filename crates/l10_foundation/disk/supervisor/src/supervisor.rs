@@ -907,6 +907,16 @@ impl Inner {
             for mut job in jobs {
                 while runs_sync(&job) && job.changed().await.is_ok() {}
             }
+            // A call whose sync has ended can still wait for the program's
+            // word. It notes a failure there before its channel closes.
+            let asking = self.asking().clone();
+            for (volume, serve, mut call) in asking {
+                // A noted failure needs no word, and its call may now wait
+                // for the volume's lock.
+                if !self.flush_failed(volume, serve) {
+                    while call.changed().await.is_ok() {}
+                }
+            }
         })
         .await;
         // Also one that an earlier close could not write: its sync may have
@@ -2216,6 +2226,8 @@ impl Supervisor {
     /// [`Config::control_limit`], and at most half of its own limit. The
     /// record of a volume whose sync still runs then says that its writes
     /// are in doubt, and the next supervisor reads that as a failed flush.
+    /// Within the same time it waits for the program's word to a sync call
+    /// that asks after its sync, so that a failure told there is named.
     ///
     /// A close that is asked for while another runs waits for that one
     /// first, so no close returns before the failures are written or named.

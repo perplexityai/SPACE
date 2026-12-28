@@ -937,6 +937,33 @@ async fn a_write_that_hangs_holds_the_close_only_to_its_limit() {
     supervisor.close().await.unwrap();
 }
 
+/// The device's sync has ended and the answer to the question after it is
+/// still out when the close is asked for.
+#[tokio::test(start_paused = true)]
+async fn a_close_waits_for_a_word_on_flushes_that_is_still_out() {
+    let rig = Rig::new();
+    let (supervisor, spec) = served(&rig).await;
+    let record = rig.record(spec.id).unwrap();
+    let word = says(MgrPhase::Serving, record.device_id, record.owner_tag);
+    let Answer::Says(mut health) = word else {
+        panic!("not a health answer");
+    };
+    health.flush_failed = Some(true);
+    *lock(&rig.control.script) = Some([Answer::SaysLater(SECOND / 2, health)].into());
+    let (one, id) = (supervisor.clone(), spec.id);
+    let call = tokio::spawn(async move { one.sync_device(id, Duration::MAX).await });
+    while !lock(&rig.log).iter().any(|call| call == "health") {
+        tokio::task::yield_now().await;
+    }
+    let closed = supervisor.close().await;
+    let failed = Some(Phase::Failed(FailReason::FlushFailed));
+    assert!(
+        phase_of(&rig, spec.id) == failed || closed == unrecorded(&[spec.id]),
+        "{closed:?}"
+    );
+    call.abort();
+}
+
 #[tokio::test]
 async fn a_sync_that_fails_after_the_close_answered_is_counted_and_named_by_a_repeat() {
     let rig = Rig::new();
@@ -2619,7 +2646,7 @@ async fn a_close_tries_the_doubt_again_after_its_sync_has_ended() {
 }
 
 /// The tag changes after the close read the record and before it writes.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_close_says_the_doubt_when_the_tag_changes_under_its_write() {
     let rig = Rig::new();
     let (supervisor, spec) = served(&rig).await;

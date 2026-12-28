@@ -358,6 +358,10 @@ limit means no limit.
   to hear it: the record says `writes_in_doubt`, the volume reads as a failed
   flush from then on, and no save of it is called good. Such a volume is not
   brought back to good, also when the sync later ends well.
+- Within that same wait, `close` waits for the program's word to a
+  `sync_device` call whose sync has ended, and names the volume when the word
+  is a failed flush that no record says. It does not wait so for the question
+  that `sync_for_seal`, a stop or a rest asks.
 - When `close` cannot write `writes_in_doubt` for a sync that still runs, it
   names the volume in its `CloseError` and takes no later write, so a repeat
   cannot write it either. No successor learns of that sync: the caller must

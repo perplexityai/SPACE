@@ -519,6 +519,8 @@ impl OwnerTags for Tags {
 /// One step of a scripted control.
 pub(crate) enum Step {
     Says(Health),
+    /// As [`Step::Says`], after this long.
+    SaysLater(Duration, Health),
     Rests(RestAnswer),
     /// The rest is refused: the program does not know the verb.
     UnknownVerb,
@@ -558,6 +560,10 @@ impl Control for TestControl {
         match step {
             None => SocketControl.health(socket, limit).await,
             Some(Step::Says(health)) => Ok(health),
+            Some(Step::SaysLater(wait, health)) => {
+                tokio::time::sleep(wait).await;
+                Ok(health)
+            }
             Some(Step::Rests(_) | Step::UnknownVerb | Step::Fails) => Err(ControlError::Closed),
             Some(Step::Hangs) => pending().await,
         }
@@ -566,7 +572,9 @@ impl Control for TestControl {
     async fn stop(&self, socket: &Path, limit: Duration) -> Result<(), ControlError> {
         match self.note("stop", limit) {
             None => SocketControl.stop(socket, limit).await,
-            Some(Step::Says(_) | Step::Rests(_) | Step::UnknownVerb) => Ok(()),
+            Some(Step::Says(_) | Step::SaysLater(..) | Step::Rests(_) | Step::UnknownVerb) => {
+                Ok(())
+            }
             Some(Step::Fails) => Err(ControlError::Closed),
             Some(Step::Hangs) => pending().await,
         }
@@ -577,7 +585,7 @@ impl Control for TestControl {
             None => SocketControl.rest(socket, limit).await,
             Some(Step::Rests(answer)) => Ok(answer),
             Some(Step::UnknownVerb) => Err(ControlError::Refused(Refusal::UnknownVerb)),
-            Some(Step::Says(_) | Step::Fails) => Err(ControlError::Closed),
+            Some(Step::Says(_) | Step::SaysLater(..) | Step::Fails) => Err(ControlError::Closed),
             Some(Step::Hangs) => pending().await,
         }
     }
