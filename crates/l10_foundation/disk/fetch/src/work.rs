@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions, Permissions, TryLockError};
 use std::future::Future;
 use std::io::{self, Read, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
@@ -52,25 +53,67 @@ const AGAIN_AT_MOST: Duration = Duration::from_secs(2);
 /// Each count has its own lock, which is held over the look at the disk: a
 /// disk that hangs there holds back only the fetches of its own count.
 /// The lock of the map is held only to get a count.
-static PROMISED: LazyLock<Mutex<HashMap<u64, Arc<Mutex<u64>>>>> = LazyLock::new(Mutex::default);
+static PROMISED: LazyLock<Mutex<HashMap<CountKey, Arc<Mutex<u64>>>>> =
+    LazyLock::new(Mutex::default);
 
-/// The key of the count that all btrfs folders share. No file system has this
-/// device number.
-const ONE_COUNT: u64 = 0;
+/// What a count of [`PROMISED`] is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum CountKey {
+    /// A file system that is not btrfs, by its device number.
+    Device(u64),
+    /// A btrfs file system, by its id. btrfs gives each subvolume a device
+    /// number of its own while all of them share the free room.
+    Btrfs(FsId),
+}
+
+/// The id of a btrfs file system.
+type FsId = [u8; 16];
 
 /// The key of the count for a folder with the device number `disk`, on a file
-/// system of the type `kind`. btrfs gives each subvolume a device number of
-/// its own while all of them share the free room, so the number does not tell
-/// its pools apart. A type that could not be read may be btrfs.
-fn count_key(disk: u64, kind: Option<FsType>) -> u64 {
-    match kind {
-        Some(kind) if kind != BTRFS_SUPER_MAGIC => disk,
-        _ => ONE_COUNT,
+/// system of the type `kind`. `id` reads the id of a btrfs file system. A type
+/// or an id that cannot be read is an error: a count under a guessed key could
+/// promise the same room twice.
+fn count_key(
+    disk: u64,
+    kind: io::Result<FsType>,
+    id: impl FnOnce() -> io::Result<FsId>,
+) -> io::Result<CountKey> {
+    if kind? == BTRFS_SUPER_MAGIC {
+        id().map(CountKey::Btrfs)
+    } else {
+        Ok(CountKey::Device(disk))
     }
 }
 
+/// The answer of `BTRFS_IOC_FS_INFO`, `struct btrfs_ioctl_fs_info_args`.
+#[repr(C)]
+struct BtrfsFsInfo {
+    max_id: u64,
+    num_devices: u64,
+    fsid: FsId,
+    rest: [u8; 992],
+}
+
+nix::ioctl_read!(btrfs_fs_info, 0x94, 31, BtrfsFsInfo);
+
+/// The id of the btrfs file system of `folder`. The call needs no right
+/// beyond opening the folder.
+fn btrfs_id(folder: &Path) -> io::Result<FsId> {
+    let folder = File::open(folder)?;
+    let mut info = BtrfsFsInfo {
+        max_id: 0,
+        num_devices: 0,
+        fsid: [0; 16],
+        rest: [0; 992],
+    };
+    // SAFETY: the descriptor is open for the whole call, and `info` has the
+    // size and layout that the request number says the kernel writes.
+    unsafe { btrfs_fs_info(folder.as_raw_fd(), &raw mut info) }.map_err(io::Error::from)?;
+    Ok(info.fsid)
+}
+
 /// The count under `key`.
-fn count_of(key: u64) -> Arc<Mutex<u64>> {
+fn count_of(key: CountKey) -> Arc<Mutex<u64>> {
     let mut counts = PROMISED.lock().unwrap_or_else(PoisonError::into_inner);
     Arc::clone(counts.entry(key).or_default())
 }
@@ -93,8 +136,12 @@ impl Promise {
         let disk = fs::metadata(folder)
             .map_err(|error| FetchError::Folder(error.kind()))?
             .dev();
-        let kind = statfs(folder).ok().map(|found| found.filesystem_type());
-        Self::take_on(count_key(disk, kind), bytes, reserve, || {
+        let kind = statfs(folder)
+            .map(|found| found.filesystem_type())
+            .map_err(io::Error::from);
+        let key = count_key(disk, kind, || btrfs_id(folder))
+            .map_err(|error| FetchError::Folder(error.kind()))?;
+        Self::take_on(key, bytes, reserve, || {
             let room = statvfs(folder).map_err(io::Error::from)?;
             Ok(room.blocks_available().saturating_mul(room.fragment_size()))
         })
@@ -103,12 +150,12 @@ impl Promise {
     /// [`Self::take`], with the key of the count and `free` as the look at
     /// the disk.
     fn take_on(
-        disk: u64,
+        key: CountKey,
         bytes: u64,
         reserve: u64,
         free: impl FnOnce() -> io::Result<u64>,
     ) -> Result<Self, FetchError> {
-        let count = count_of(disk);
+        let count = count_of(key);
         // Held over the look at the disk: no two fetches take the same room.
         let mut promised = lock(&count);
         let others = *promised;
@@ -1002,7 +1049,7 @@ mod tests {
         let (looking, looks) = channel();
         let (release, released) = channel::<()>();
         let taking = thread::spawn(move || {
-            Promise::take_on(disk, bytes, 0, || {
+            Promise::take_on(CountKey::Device(disk), bytes, 0, || {
                 let _ = looking.send(());
                 let _ = released.recv();
                 Ok(100)
@@ -1018,12 +1065,13 @@ mod tests {
     fn a_disk_that_hangs_holds_back_no_fetch_of_another_disk() {
         // Device numbers that no file system of this process has.
         let (hung, other) = (u64::MAX, u64::MAX - 1);
-        let mut held = Promise::take_on(other, 10, 0, || Ok(100)).expect("10 of 100 bytes");
+        let mut held =
+            Promise::take_on(CountKey::Device(other), 10, 0, || Ok(100)).expect("10 of 100 bytes");
         let (release, taking) = stalled(hung, 60);
         let (done, ended) = channel();
         let working = thread::spawn(move || {
             held.give_back(10);
-            let taken = Promise::take_on(other, 100, 0, || Ok(100));
+            let taken = Promise::take_on(CountKey::Device(other), 100, 0, || Ok(100));
             let _ = done.send(taken.map(drop));
         });
         let ended = ended.recv_timeout(LONG);
@@ -1039,7 +1087,7 @@ mod tests {
         let (release, taking) = stalled(disk, 60);
         let (done, ended) = channel();
         let second = thread::spawn(move || {
-            let taken = Promise::take_on(disk, 60, 0, || Ok(100));
+            let taken = Promise::take_on(CountKey::Device(disk), 60, 0, || Ok(100));
             let _ = done.send(taken.map(drop));
         });
         // It waits for the first one's look and promise.
@@ -1058,11 +1106,15 @@ mod tests {
 
     #[test]
     fn btrfs_folders_of_two_device_numbers_share_one_count() {
-        let btrfs = Some(BTRFS_SUPER_MAGIC);
-        let ext4 = Some(EXT4_SUPER_MAGIC);
-        // Device numbers that no file system of this process has.
+        let btrfs = BTRFS_SUPER_MAGIC;
+        let ext4 = EXT4_SUPER_MAGIC;
+        // Device numbers and an id that no file system of this process has.
         let (one, two) = (u64::MAX - 10, u64::MAX - 11);
-        let take = |disk, kind| Promise::take_on(count_key(disk, kind), 60, 0, || Ok(100));
+        let id = [0xa1; 16];
+        let take = |disk, kind| {
+            let key = count_key(disk, Ok(kind), || Ok(id)).expect("a key");
+            Promise::take_on(key, 60, 0, || Ok(100))
+        };
         let refused = Err(FetchError::NoRoom {
             need: 120,
             promised: 60,
@@ -1070,11 +1122,28 @@ mod tests {
         });
         let first = take(one, btrfs).expect("60 of 100 bytes");
         assert_eq!(take(two, btrfs).map(drop), refused);
-        // A type that cannot be read may be btrfs.
-        assert_eq!(take(two, None).map(drop), refused);
         // Another type keeps a count for each device number.
         let other = take(two, ext4).expect("its own count");
         assert_eq!(take(one, ext4).map(drop), Ok(()));
         drop((first, other));
+    }
+
+    #[test]
+    fn two_btrfs_file_systems_keep_a_count_each() {
+        let key = |id| count_key(7, Ok(BTRFS_SUPER_MAGIC), || Ok(id)).expect("a key");
+        assert_ne!(key([1; 16]), key([2; 16]));
+    }
+
+    #[test]
+    fn a_file_system_type_or_id_that_cannot_be_read_is_an_error() {
+        let unread = || io::Error::from(io::ErrorKind::PermissionDenied);
+        let kind = count_key(7, Err(unread()), || Ok([1; 16]));
+        let id = count_key(7, Ok(BTRFS_SUPER_MAGIC), || Err(unread()));
+        for found in [kind, id] {
+            assert_eq!(
+                found.map_err(|error| error.kind()),
+                Err(io::ErrorKind::PermissionDenied)
+            );
+        }
     }
 }

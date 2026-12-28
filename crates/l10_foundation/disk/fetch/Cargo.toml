@@ -14,7 +14,7 @@ workspace = true
 async-trait = { workspace = true }
 bytes = { workspace = true }
 hex = { workspace = true }
-nix = { workspace = true, features = ["fs"] }
+nix = { workspace = true, features = ["fs", "ioctl"] }
 pplx-space-disk-record = { workspace = true }
 rustix = { workspace = true, features = ["fs"] }
 sha2 = { workspace = true }

@@ -119,10 +119,11 @@ Not covered:
 Not proven:
 
 - No run on a real device or with a real source.
-- The promised bytes are counted in one process only. All btrfs folders, and
-  those whose file system type cannot be read, share one count, since btrfs
-  gives its subvolumes device numbers of their own. Other folders have a count
-  for each device number. Other file systems that share one pool of free room
+- The promised bytes are counted in one process only. The folders of one btrfs
+  file system share one count, keyed by the file system's id, since btrfs gives
+  its subvolumes device numbers of their own. Other folders have a count for
+  each device number. A fetch whose folder gives no type or no id gets that
+  error. The read of the id has not run on a real btrfs. Other file systems that share one pool of free room
   are still counted apart, and so is a folder on overlayfs or NFS over btrfs,
   which reports that type and not btrfs.
 - How long the writes and syncs that a drop waits for take on a real disk.
