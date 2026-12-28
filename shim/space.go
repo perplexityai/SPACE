@@ -2588,13 +2588,6 @@ type egressPolicyJSON struct {
 	Allow         []egressDestinationJSON `json:"allow"`
 	Deny          []egressDestinationJSON `json:"deny"`
 	ForwardRules  json.RawMessage         `json:"forward_rules"`
-	AllowPorts    []*egressPortAllowJSON  `json:"allow_ports"`
-}
-
-// The manager validates domains and ports; the shim only preserves them.
-type egressPortAllowJSON struct {
-	Domain string   `json:"domain"`
-	Ports  []uint32 `json:"ports"`
 }
 
 type egressDestinationJSON struct {
@@ -2602,6 +2595,9 @@ type egressDestinationJSON struct {
 	CIDR           string `json:"cidr"`
 	Domain         string `json:"domain"`
 	WildcardDomain string `json:"wildcard_domain"`
+	// "443,60000-65535"; absent admits every port. On the wire so does an
+	// empty list, so the shim refuses null and "" and the manager checks bounds.
+	Ports json.RawMessage `json:"ports"`
 }
 
 // networkNamespace returns the network namespace path from the OCI spec, if set.
@@ -3180,13 +3176,6 @@ func parseNetworkPolicyJSON(raw string) (*netpb.NetworkPolicyV1, error) {
 	if err != nil {
 		return nil, fmt.Errorf("network policy egress.forward_rules: %w", err)
 	}
-	allowPorts := make([]*netpb.EgressPortAllowV1, 0, len(decoded.Egress.AllowPorts))
-	for index, rule := range decoded.Egress.AllowPorts {
-		if rule == nil {
-			return nil, fmt.Errorf("network policy egress.allow_ports entry %d is null", index)
-		}
-		allowPorts = append(allowPorts, &netpb.EgressPortAllowV1{Domain: rule.Domain, Ports: rule.Ports})
-	}
 	return &netpb.NetworkPolicyV1{
 		Version:                   netpb.NetworkPolicyVersion_NETWORK_POLICY_VERSION_V1,
 		EgressDefaultAction:       action,
@@ -3196,7 +3185,6 @@ func parseNetworkPolicyJSON(raw string) (*netpb.NetworkPolicyV1, error) {
 		TlsInterceptionExemptions: exemptions,
 		NetworkCredentialRules:    credentialRules,
 		EgressForwardRules:        forwardRules,
-		AllowPorts:                allowPorts,
 	}, nil
 }
 
@@ -3315,12 +3303,40 @@ func parseEgressDestinations(raw []egressDestinationJSON, field string) ([]*netp
 	out := make([]*netpb.EgressDestinationV1, 0, len(raw))
 	for index, destination := range raw {
 		parsed, err := parseEgressDestination(destination)
+		if err == nil && destination.Ports != nil {
+			err = fmt.Errorf("ports are only supported on allow entries")
+			if field == "egress allow" {
+				parsed.Ports, err = parseEgressPorts(destination.Ports)
+			}
+		}
 		if err != nil {
 			return nil, fmt.Errorf("network policy %s[%d]: %w", field, index, err)
 		}
 		out = append(out, parsed)
 	}
 	return out, nil
+}
+
+func parseEgressPorts(raw json.RawMessage) ([]*netpb.Port, error) {
+	var list string
+	if err := json.Unmarshal(raw, &list); err != nil || list == "" {
+		return nil, fmt.Errorf("ports must be a string like \"443,60000-65535\"")
+	}
+	var ports []*netpb.Port
+	for _, item := range strings.Split(list, ",") {
+		lower, upper, isRange := strings.Cut(item, "-")
+		low, lowErr := strconv.ParseUint(strings.TrimSpace(lower), 10, 32)
+		high, highErr := strconv.ParseUint(strings.TrimSpace(upper), 10, 32)
+		switch {
+		case lowErr != nil || (isRange && highErr != nil):
+			return nil, fmt.Errorf("invalid port %q", item)
+		case isRange:
+			ports = append(ports, &netpb.Port{Value: &netpb.Port_Range{Range: &netpb.PortRange{Lower: uint32(low), Upper: uint32(high)}}})
+		default:
+			ports = append(ports, &netpb.Port{Value: &netpb.Port_Port{Port: uint32(low)}})
+		}
+	}
+	return ports, nil
 }
 
 func parseEgressDestination(destination egressDestinationJSON) (*netpb.EgressDestinationV1, error) {

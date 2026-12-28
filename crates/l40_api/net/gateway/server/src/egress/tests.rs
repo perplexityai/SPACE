@@ -185,13 +185,14 @@ fn allows_dns_query_applies_domain_deny_then_domain_allow_then_default() {
 }
 
 #[test]
-fn authorize_host_applies_port_allows_to_the_destination_port() {
+fn authorize_host_applies_allow_ports_to_the_destination_port() {
     use crate::dns::test_fixtures::a_response;
-    use pplx_space_net_common::EgressPortAllowV1;
+    use pplx_space_net_common::{EgressAllowV1, EgressDestinationV1};
 
     let host: DomainName = "api.example.test".parse().unwrap();
     let mut policy = v1_deny_all();
-    policy.egress.allow_ports = vec![EgressPortAllowV1::new(host.clone(), vec![443]).unwrap()];
+    let destination = EgressDestinationV1::Domain(host.clone());
+    policy.egress.allow = vec![EgressAllowV1::with_port_list(destination, "443").unwrap()];
     let cache = DnsAllowCache::default();
     assert!(cache.observe_response(&a_response(host.as_str(), [203, 0, 113, 10], 60), &policy));
 

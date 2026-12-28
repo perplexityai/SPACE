@@ -11,9 +11,8 @@ fn host_control_policy_with_forward_rules_is_refused() {
     };
     let mut policy = NetworkPolicyV1::deny_all();
     policy.tls_interception = TlsInterception::On;
-    policy.egress.allow = vec![EgressDestinationV1::Domain(
-        "api.example.test".parse().unwrap(),
-    )];
+    policy.egress.allow =
+        vec![EgressDestinationV1::Domain("api.example.test".parse().unwrap()).into()];
     policy.egress.forward_rules = vec![EgressForwardRuleV1 {
         rule_id: "r1".into(),
         destination: NetworkCredentialDestinationV1::new(

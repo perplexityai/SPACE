@@ -1277,20 +1277,17 @@ func TestParseNetworkPolicyJSONDecodesRustForwardRulesFixture(t *testing.T) {
 }
 
 func TestParseNetworkPolicyAllowPorts(t *testing.T) {
-	const prefix = `{"version":"v1","egress":{"default_action":"deny","allow_ports":`
-	got, err := parseNetworkPolicyJSON(prefix + `[{"domain":"git.example.test","ports":[22,443]}]}}`)
+	const prefix = `{"version":"v1","egress":{"default_action":"deny",`
+	got, err := parseNetworkPolicyJSON(prefix + `"allow":[{"domain":"git.example.test","ports":"22, 60000-65535"}]}}`)
 	if err != nil {
 		t.Fatalf("parseNetworkPolicyJSON error = %v", err)
 	}
-	want := []*netpb.EgressPortAllowV1{{Domain: "git.example.test", Ports: []uint32{22, 443}}}
-	if !proto.Equal(got, &netpb.NetworkPolicyV1{
-		Version:             netpb.NetworkPolicyVersion_NETWORK_POLICY_VERSION_V1,
-		EgressDefaultAction: got.GetEgressDefaultAction(),
-		AllowPorts:          want,
-	}) {
-		t.Fatalf("allow_ports = %v, want %v", got.GetAllowPorts(), want)
+	ports := []*netpb.Port{{Value: &netpb.Port_Port{Port: 22}}, {Value: &netpb.Port_Range{Range: &netpb.PortRange{Lower: 60000, Upper: 65535}}}}
+	want := &netpb.EgressDestinationV1{Destination: &netpb.EgressDestinationV1_Domain{Domain: "git.example.test"}, Ports: ports}
+	if allow := got.GetAllow(); len(allow) != 1 || !proto.Equal(allow[0], want) {
+		t.Fatalf("allow = %v, want [%v]", allow, want)
 	}
-	for _, invalid := range []string{`[null]`, `[{"domain":"a.test","ports":[22],"binaries":[]}]`, `[{"domain":"a.test","ports":[-1]}]`} {
+	for _, invalid := range []string{`"allow":[{"domain":"a.test","ports":null}]`, `"allow":[{"domain":"a.test","ports":""}]`, `"allow":[{"domain":"a.test","ports":[22]}]`, `"allow":[{"domain":"a.test","ports":"22,"}]`, `"allow":[{"domain":"a.test","ports":"22-"}]`, `"deny":[{"domain":"a.test","ports":"22"}]`} {
 		if _, err := parseNetworkPolicyJSON(prefix + invalid + `}}`); err == nil {
 			t.Fatalf("parseNetworkPolicyJSON(%s) succeeded, want an error", invalid)
 		}

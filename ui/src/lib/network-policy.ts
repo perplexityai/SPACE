@@ -11,6 +11,8 @@ export interface NetworkPolicyDraftRule {
   matchKind: 'domain' | 'wildcard_domain' | 'ip' | 'cidr';
   pattern: string;
   decision: NetworkPolicyAction;
+  // Kept from the loaded allow entry so saving does not widen it to every port.
+  ports?: string;
 }
 
 export function tlsInterceptionMode(
@@ -78,6 +80,12 @@ function normalizedNetworkPolicy(policy?: NetworkPolicyV1 | null): NetworkPolicy
 }
 
 function destinationFromRule(rule: NetworkPolicyDraftRule): NetworkPolicyDestinationV1 {
+  return rule.decision === 'allow' && rule.ports
+    ? { ...bareDestinationFromRule(rule), ports: rule.ports }
+    : bareDestinationFromRule(rule);
+}
+
+function bareDestinationFromRule(rule: NetworkPolicyDraftRule): NetworkPolicyDestinationV1 {
   const pattern = rule.pattern.trim();
   switch (rule.matchKind) {
     case 'ip':

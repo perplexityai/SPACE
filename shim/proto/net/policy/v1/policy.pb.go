@@ -394,11 +394,8 @@ type NetworkPolicyV1 struct {
 	// Each rule forwards every request for one admitted destination to one
 	// target. Rules grant no access. Writers reject them until forwarding ships.
 	EgressForwardRules []*EgressForwardRuleV1 `protobuf:"bytes,8,rep,name=egress_forward_rules,json=egressForwardRules,proto3" json:"egress_forward_rules,omitempty"`
-	// TCP egress to one exact domain on the listed ports only. A domain in
-	// allow admits every port. Requires egress_default_action deny.
-	AllowPorts    []*EgressPortAllowV1 `protobuf:"bytes,10,rep,name=allow_ports,json=allowPorts,proto3" json:"allow_ports,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	unknownFields      protoimpl.UnknownFields
+	sizeCache          protoimpl.SizeCache
 }
 
 func (x *NetworkPolicyV1) Reset() {
@@ -487,66 +484,6 @@ func (x *NetworkPolicyV1) GetEgressForwardRules() []*EgressForwardRuleV1 {
 	return nil
 }
 
-func (x *NetworkPolicyV1) GetAllowPorts() []*EgressPortAllowV1 {
-	if x != nil {
-		return x.AllowPorts
-	}
-	return nil
-}
-
-type EgressPortAllowV1 struct {
-	state  protoimpl.MessageState `protogen:"open.v1"`
-	Domain string                 `protobuf:"bytes,1,opt,name=domain,proto3" json:"domain,omitempty"`
-	// Each port is 1 to 65535. Readers sort them and drop duplicates.
-	Ports         []uint32 `protobuf:"varint,2,rep,packed,name=ports,proto3" json:"ports,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *EgressPortAllowV1) Reset() {
-	*x = EgressPortAllowV1{}
-	mi := &file_net_policy_v1_policy_proto_msgTypes[1]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *EgressPortAllowV1) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*EgressPortAllowV1) ProtoMessage() {}
-
-func (x *EgressPortAllowV1) ProtoReflect() protoreflect.Message {
-	mi := &file_net_policy_v1_policy_proto_msgTypes[1]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use EgressPortAllowV1.ProtoReflect.Descriptor instead.
-func (*EgressPortAllowV1) Descriptor() ([]byte, []int) {
-	return file_net_policy_v1_policy_proto_rawDescGZIP(), []int{1}
-}
-
-func (x *EgressPortAllowV1) GetDomain() string {
-	if x != nil {
-		return x.Domain
-	}
-	return ""
-}
-
-func (x *EgressPortAllowV1) GetPorts() []uint32 {
-	if x != nil {
-		return x.Ports
-	}
-	return nil
-}
-
 type EgressForwardRuleV1 struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Caller-chosen key, unique within this policy.
@@ -564,7 +501,7 @@ type EgressForwardRuleV1 struct {
 
 func (x *EgressForwardRuleV1) Reset() {
 	*x = EgressForwardRuleV1{}
-	mi := &file_net_policy_v1_policy_proto_msgTypes[2]
+	mi := &file_net_policy_v1_policy_proto_msgTypes[1]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -576,7 +513,7 @@ func (x *EgressForwardRuleV1) String() string {
 func (*EgressForwardRuleV1) ProtoMessage() {}
 
 func (x *EgressForwardRuleV1) ProtoReflect() protoreflect.Message {
-	mi := &file_net_policy_v1_policy_proto_msgTypes[2]
+	mi := &file_net_policy_v1_policy_proto_msgTypes[1]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -589,7 +526,7 @@ func (x *EgressForwardRuleV1) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EgressForwardRuleV1.ProtoReflect.Descriptor instead.
 func (*EgressForwardRuleV1) Descriptor() ([]byte, []int) {
-	return file_net_policy_v1_policy_proto_rawDescGZIP(), []int{2}
+	return file_net_policy_v1_policy_proto_rawDescGZIP(), []int{1}
 }
 
 func (x *EgressForwardRuleV1) GetRuleId() string {
@@ -636,7 +573,7 @@ type EgressForwardTargetV1 struct {
 
 func (x *EgressForwardTargetV1) Reset() {
 	*x = EgressForwardTargetV1{}
-	mi := &file_net_policy_v1_policy_proto_msgTypes[3]
+	mi := &file_net_policy_v1_policy_proto_msgTypes[2]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -648,7 +585,7 @@ func (x *EgressForwardTargetV1) String() string {
 func (*EgressForwardTargetV1) ProtoMessage() {}
 
 func (x *EgressForwardTargetV1) ProtoReflect() protoreflect.Message {
-	mi := &file_net_policy_v1_policy_proto_msgTypes[3]
+	mi := &file_net_policy_v1_policy_proto_msgTypes[2]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -661,7 +598,7 @@ func (x *EgressForwardTargetV1) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EgressForwardTargetV1.ProtoReflect.Descriptor instead.
 func (*EgressForwardTargetV1) Descriptor() ([]byte, []int) {
-	return file_net_policy_v1_policy_proto_rawDescGZIP(), []int{3}
+	return file_net_policy_v1_policy_proto_rawDescGZIP(), []int{2}
 }
 
 func (x *EgressForwardTargetV1) GetHost() string {
@@ -702,7 +639,7 @@ type NetworkCredentialRuleV1 struct {
 
 func (x *NetworkCredentialRuleV1) Reset() {
 	*x = NetworkCredentialRuleV1{}
-	mi := &file_net_policy_v1_policy_proto_msgTypes[4]
+	mi := &file_net_policy_v1_policy_proto_msgTypes[3]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -714,7 +651,7 @@ func (x *NetworkCredentialRuleV1) String() string {
 func (*NetworkCredentialRuleV1) ProtoMessage() {}
 
 func (x *NetworkCredentialRuleV1) ProtoReflect() protoreflect.Message {
-	mi := &file_net_policy_v1_policy_proto_msgTypes[4]
+	mi := &file_net_policy_v1_policy_proto_msgTypes[3]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -727,7 +664,7 @@ func (x *NetworkCredentialRuleV1) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use NetworkCredentialRuleV1.ProtoReflect.Descriptor instead.
 func (*NetworkCredentialRuleV1) Descriptor() ([]byte, []int) {
-	return file_net_policy_v1_policy_proto_rawDescGZIP(), []int{4}
+	return file_net_policy_v1_policy_proto_rawDescGZIP(), []int{3}
 }
 
 func (x *NetworkCredentialRuleV1) GetRuleId() string {
@@ -768,7 +705,7 @@ type CredentialHeaderBindingV1 struct {
 
 func (x *CredentialHeaderBindingV1) Reset() {
 	*x = CredentialHeaderBindingV1{}
-	mi := &file_net_policy_v1_policy_proto_msgTypes[5]
+	mi := &file_net_policy_v1_policy_proto_msgTypes[4]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -780,7 +717,7 @@ func (x *CredentialHeaderBindingV1) String() string {
 func (*CredentialHeaderBindingV1) ProtoMessage() {}
 
 func (x *CredentialHeaderBindingV1) ProtoReflect() protoreflect.Message {
-	mi := &file_net_policy_v1_policy_proto_msgTypes[5]
+	mi := &file_net_policy_v1_policy_proto_msgTypes[4]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -793,7 +730,7 @@ func (x *CredentialHeaderBindingV1) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CredentialHeaderBindingV1.ProtoReflect.Descriptor instead.
 func (*CredentialHeaderBindingV1) Descriptor() ([]byte, []int) {
-	return file_net_policy_v1_policy_proto_rawDescGZIP(), []int{5}
+	return file_net_policy_v1_policy_proto_rawDescGZIP(), []int{4}
 }
 
 func (x *CredentialHeaderBindingV1) GetHeaderName() string {
@@ -824,7 +761,7 @@ type NetworkCredentialDestinationV1 struct {
 
 func (x *NetworkCredentialDestinationV1) Reset() {
 	*x = NetworkCredentialDestinationV1{}
-	mi := &file_net_policy_v1_policy_proto_msgTypes[6]
+	mi := &file_net_policy_v1_policy_proto_msgTypes[5]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -836,7 +773,7 @@ func (x *NetworkCredentialDestinationV1) String() string {
 func (*NetworkCredentialDestinationV1) ProtoMessage() {}
 
 func (x *NetworkCredentialDestinationV1) ProtoReflect() protoreflect.Message {
-	mi := &file_net_policy_v1_policy_proto_msgTypes[6]
+	mi := &file_net_policy_v1_policy_proto_msgTypes[5]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -849,7 +786,7 @@ func (x *NetworkCredentialDestinationV1) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use NetworkCredentialDestinationV1.ProtoReflect.Descriptor instead.
 func (*NetworkCredentialDestinationV1) Descriptor() ([]byte, []int) {
-	return file_net_policy_v1_policy_proto_rawDescGZIP(), []int{6}
+	return file_net_policy_v1_policy_proto_rawDescGZIP(), []int{5}
 }
 
 func (x *NetworkCredentialDestinationV1) GetExactHost() string {
@@ -881,14 +818,18 @@ type EgressDestinationV1 struct {
 	//	*EgressDestinationV1_Cidr
 	//	*EgressDestinationV1_Domain
 	//	*EgressDestinationV1_WildcardDomain
-	Destination   isEgressDestinationV1_Destination `protobuf_oneof:"destination"`
+	Destination isEgressDestinationV1_Destination `protobuf_oneof:"destination"`
+	// Ports this allow admits; empty admits every port. Allow entries only,
+	// under egress default deny. Readers merge overlapping and adjacent ports.
+	// Domain entries need TLS SNI or an HTTP Host to match.
+	Ports         []*Port `protobuf:"bytes,5,rep,name=ports,proto3" json:"ports,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *EgressDestinationV1) Reset() {
 	*x = EgressDestinationV1{}
-	mi := &file_net_policy_v1_policy_proto_msgTypes[7]
+	mi := &file_net_policy_v1_policy_proto_msgTypes[6]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -900,7 +841,7 @@ func (x *EgressDestinationV1) String() string {
 func (*EgressDestinationV1) ProtoMessage() {}
 
 func (x *EgressDestinationV1) ProtoReflect() protoreflect.Message {
-	mi := &file_net_policy_v1_policy_proto_msgTypes[7]
+	mi := &file_net_policy_v1_policy_proto_msgTypes[6]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -913,7 +854,7 @@ func (x *EgressDestinationV1) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EgressDestinationV1.ProtoReflect.Descriptor instead.
 func (*EgressDestinationV1) Descriptor() ([]byte, []int) {
-	return file_net_policy_v1_policy_proto_rawDescGZIP(), []int{7}
+	return file_net_policy_v1_policy_proto_rawDescGZIP(), []int{6}
 }
 
 func (x *EgressDestinationV1) GetDestination() isEgressDestinationV1_Destination {
@@ -959,6 +900,13 @@ func (x *EgressDestinationV1) GetWildcardDomain() string {
 	return ""
 }
 
+func (x *EgressDestinationV1) GetPorts() []*Port {
+	if x != nil {
+		return x.Ports
+	}
+	return nil
+}
+
 type isEgressDestinationV1_Destination interface {
 	isEgressDestinationV1_Destination()
 }
@@ -987,11 +935,146 @@ func (*EgressDestinationV1_Domain) isEgressDestinationV1_Destination() {}
 
 func (*EgressDestinationV1_WildcardDomain) isEgressDestinationV1_Destination() {}
 
+type Port struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Types that are valid to be assigned to Value:
+	//
+	//	*Port_Port
+	//	*Port_Range
+	Value         isPort_Value `protobuf_oneof:"value"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *Port) Reset() {
+	*x = Port{}
+	mi := &file_net_policy_v1_policy_proto_msgTypes[7]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *Port) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*Port) ProtoMessage() {}
+
+func (x *Port) ProtoReflect() protoreflect.Message {
+	mi := &file_net_policy_v1_policy_proto_msgTypes[7]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use Port.ProtoReflect.Descriptor instead.
+func (*Port) Descriptor() ([]byte, []int) {
+	return file_net_policy_v1_policy_proto_rawDescGZIP(), []int{7}
+}
+
+func (x *Port) GetValue() isPort_Value {
+	if x != nil {
+		return x.Value
+	}
+	return nil
+}
+
+func (x *Port) GetPort() uint32 {
+	if x != nil {
+		if x, ok := x.Value.(*Port_Port); ok {
+			return x.Port
+		}
+	}
+	return 0
+}
+
+func (x *Port) GetRange() *PortRange {
+	if x != nil {
+		if x, ok := x.Value.(*Port_Range); ok {
+			return x.Range
+		}
+	}
+	return nil
+}
+
+type isPort_Value interface {
+	isPort_Value()
+}
+
+type Port_Port struct {
+	Port uint32 `protobuf:"varint,1,opt,name=port,proto3,oneof"`
+}
+
+type Port_Range struct {
+	Range *PortRange `protobuf:"bytes,2,opt,name=range,proto3,oneof"`
+}
+
+func (*Port_Port) isPort_Value() {}
+
+func (*Port_Range) isPort_Value() {}
+
+// Inclusive; 1 <= lower <= upper <= 65535.
+type PortRange struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Lower         uint32                 `protobuf:"varint,1,opt,name=lower,proto3" json:"lower,omitempty"`
+	Upper         uint32                 `protobuf:"varint,2,opt,name=upper,proto3" json:"upper,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *PortRange) Reset() {
+	*x = PortRange{}
+	mi := &file_net_policy_v1_policy_proto_msgTypes[8]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *PortRange) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*PortRange) ProtoMessage() {}
+
+func (x *PortRange) ProtoReflect() protoreflect.Message {
+	mi := &file_net_policy_v1_policy_proto_msgTypes[8]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use PortRange.ProtoReflect.Descriptor instead.
+func (*PortRange) Descriptor() ([]byte, []int) {
+	return file_net_policy_v1_policy_proto_rawDescGZIP(), []int{8}
+}
+
+func (x *PortRange) GetLower() uint32 {
+	if x != nil {
+		return x.Lower
+	}
+	return 0
+}
+
+func (x *PortRange) GetUpper() uint32 {
+	if x != nil {
+		return x.Upper
+	}
+	return 0
+}
+
 var File_net_policy_v1_policy_proto protoreflect.FileDescriptor
 
 const file_net_policy_v1_policy_proto_rawDesc = "" +
 	"\n" +
-	"\x1anet/policy/v1/policy.proto\x12\x13space.net.policy.v1\"\xfa\x05\n" +
+	"\x1anet/policy/v1/policy.proto\x12\x13space.net.policy.v1\"\xb1\x05\n" +
 	"\x0fNetworkPolicyV1\x12C\n" +
 	"\aversion\x18\x01 \x01(\x0e2).space.net.policy.v1.NetworkPolicyVersionR\aversion\x12\\\n" +
 	"\x15egress_default_action\x18\x02 \x01(\x0e2(.space.net.policy.v1.EgressDefaultActionR\x13egressDefaultAction\x12>\n" +
@@ -1000,13 +1083,7 @@ const file_net_policy_v1_policy_proto_rawDesc = "" +
 	"\x10tls_interception\x18\x05 \x01(\x0e2$.space.net.policy.v1.TlsInterceptionR\x0ftlsInterception\x12f\n" +
 	"\x18network_credential_rules\x18\x06 \x03(\v2,.space.net.policy.v1.NetworkCredentialRuleV1R\x16networkCredentialRules\x12h\n" +
 	"\x1btls_interception_exemptions\x18\a \x03(\v2(.space.net.policy.v1.EgressDestinationV1R\x19tlsInterceptionExemptions\x12Z\n" +
-	"\x14egress_forward_rules\x18\b \x03(\v2(.space.net.policy.v1.EgressForwardRuleV1R\x12egressForwardRules\x12G\n" +
-	"\vallow_ports\x18\n" +
-	" \x03(\v2&.space.net.policy.v1.EgressPortAllowV1R\n" +
-	"allowPorts\"A\n" +
-	"\x11EgressPortAllowV1\x12\x16\n" +
-	"\x06domain\x18\x01 \x01(\tR\x06domain\x12\x14\n" +
-	"\x05ports\x18\x02 \x03(\rR\x05ports\"\xb7\x02\n" +
+	"\x14egress_forward_rules\x18\b \x03(\v2(.space.net.policy.v1.EgressForwardRuleV1R\x12egressForwardRules\"\xb7\x02\n" +
 	"\x13EgressForwardRuleV1\x12\x17\n" +
 	"\arule_id\x18\x01 \x01(\tR\x06ruleId\x12U\n" +
 	"\vdestination\x18\x02 \x01(\v23.space.net.policy.v1.NetworkCredentialDestinationV1R\vdestination\x12B\n" +
@@ -1033,13 +1110,21 @@ const file_net_policy_v1_policy_proto_rawDesc = "" +
 	"\vpath_prefix\x18\x03 \x01(\tH\x01R\n" +
 	"pathPrefix\x88\x01\x01B\a\n" +
 	"\x05_portB\x0e\n" +
-	"\f_path_prefix\"\x91\x01\n" +
+	"\f_path_prefix\"\xc2\x01\n" +
 	"\x13EgressDestinationV1\x12\x10\n" +
 	"\x02ip\x18\x01 \x01(\tH\x00R\x02ip\x12\x14\n" +
 	"\x04cidr\x18\x02 \x01(\tH\x00R\x04cidr\x12\x18\n" +
 	"\x06domain\x18\x03 \x01(\tH\x00R\x06domain\x12)\n" +
-	"\x0fwildcard_domain\x18\x04 \x01(\tH\x00R\x0ewildcardDomainB\r\n" +
-	"\vdestination*}\n" +
+	"\x0fwildcard_domain\x18\x04 \x01(\tH\x00R\x0ewildcardDomain\x12/\n" +
+	"\x05ports\x18\x05 \x03(\v2\x19.space.net.policy.v1.PortR\x05portsB\r\n" +
+	"\vdestination\"]\n" +
+	"\x04Port\x12\x14\n" +
+	"\x04port\x18\x01 \x01(\rH\x00R\x04port\x126\n" +
+	"\x05range\x18\x02 \x01(\v2\x1e.space.net.policy.v1.PortRangeH\x00R\x05rangeB\a\n" +
+	"\x05value\"7\n" +
+	"\tPortRange\x12\x14\n" +
+	"\x05lower\x18\x01 \x01(\rR\x05lower\x12\x14\n" +
+	"\x05upper\x18\x02 \x01(\rR\x05upper*}\n" +
 	"\x13EgressDefaultAction\x12%\n" +
 	"!EGRESS_DEFAULT_ACTION_UNSPECIFIED\x10\x00\x12\x1f\n" +
 	"\x1bEGRESS_DEFAULT_ACTION_ALLOW\x10\x01\x12\x1e\n" +
@@ -1085,7 +1170,7 @@ func file_net_policy_v1_policy_proto_rawDescGZIP() []byte {
 }
 
 var file_net_policy_v1_policy_proto_enumTypes = make([]protoimpl.EnumInfo, 7)
-var file_net_policy_v1_policy_proto_msgTypes = make([]protoimpl.MessageInfo, 8)
+var file_net_policy_v1_policy_proto_msgTypes = make([]protoimpl.MessageInfo, 9)
 var file_net_policy_v1_policy_proto_goTypes = []any{
 	(EgressDefaultAction)(0),               // 0: space.net.policy.v1.EgressDefaultAction
 	(NetworkPolicyVersion)(0),              // 1: space.net.policy.v1.NetworkPolicyVersion
@@ -1095,35 +1180,37 @@ var file_net_policy_v1_policy_proto_goTypes = []any{
 	(TlsInterception)(0),                   // 5: space.net.policy.v1.TlsInterception
 	(NetworkCredentialHttpMethodV1)(0),     // 6: space.net.policy.v1.NetworkCredentialHttpMethodV1
 	(*NetworkPolicyV1)(nil),                // 7: space.net.policy.v1.NetworkPolicyV1
-	(*EgressPortAllowV1)(nil),              // 8: space.net.policy.v1.EgressPortAllowV1
-	(*EgressForwardRuleV1)(nil),            // 9: space.net.policy.v1.EgressForwardRuleV1
-	(*EgressForwardTargetV1)(nil),          // 10: space.net.policy.v1.EgressForwardTargetV1
-	(*NetworkCredentialRuleV1)(nil),        // 11: space.net.policy.v1.NetworkCredentialRuleV1
-	(*CredentialHeaderBindingV1)(nil),      // 12: space.net.policy.v1.CredentialHeaderBindingV1
-	(*NetworkCredentialDestinationV1)(nil), // 13: space.net.policy.v1.NetworkCredentialDestinationV1
-	(*EgressDestinationV1)(nil),            // 14: space.net.policy.v1.EgressDestinationV1
+	(*EgressForwardRuleV1)(nil),            // 8: space.net.policy.v1.EgressForwardRuleV1
+	(*EgressForwardTargetV1)(nil),          // 9: space.net.policy.v1.EgressForwardTargetV1
+	(*NetworkCredentialRuleV1)(nil),        // 10: space.net.policy.v1.NetworkCredentialRuleV1
+	(*CredentialHeaderBindingV1)(nil),      // 11: space.net.policy.v1.CredentialHeaderBindingV1
+	(*NetworkCredentialDestinationV1)(nil), // 12: space.net.policy.v1.NetworkCredentialDestinationV1
+	(*EgressDestinationV1)(nil),            // 13: space.net.policy.v1.EgressDestinationV1
+	(*Port)(nil),                           // 14: space.net.policy.v1.Port
+	(*PortRange)(nil),                      // 15: space.net.policy.v1.PortRange
 }
 var file_net_policy_v1_policy_proto_depIdxs = []int32{
 	1,  // 0: space.net.policy.v1.NetworkPolicyV1.version:type_name -> space.net.policy.v1.NetworkPolicyVersion
 	0,  // 1: space.net.policy.v1.NetworkPolicyV1.egress_default_action:type_name -> space.net.policy.v1.EgressDefaultAction
-	14, // 2: space.net.policy.v1.NetworkPolicyV1.allow:type_name -> space.net.policy.v1.EgressDestinationV1
-	14, // 3: space.net.policy.v1.NetworkPolicyV1.deny:type_name -> space.net.policy.v1.EgressDestinationV1
+	13, // 2: space.net.policy.v1.NetworkPolicyV1.allow:type_name -> space.net.policy.v1.EgressDestinationV1
+	13, // 3: space.net.policy.v1.NetworkPolicyV1.deny:type_name -> space.net.policy.v1.EgressDestinationV1
 	5,  // 4: space.net.policy.v1.NetworkPolicyV1.tls_interception:type_name -> space.net.policy.v1.TlsInterception
-	11, // 5: space.net.policy.v1.NetworkPolicyV1.network_credential_rules:type_name -> space.net.policy.v1.NetworkCredentialRuleV1
-	14, // 6: space.net.policy.v1.NetworkPolicyV1.tls_interception_exemptions:type_name -> space.net.policy.v1.EgressDestinationV1
-	9,  // 7: space.net.policy.v1.NetworkPolicyV1.egress_forward_rules:type_name -> space.net.policy.v1.EgressForwardRuleV1
-	8,  // 8: space.net.policy.v1.NetworkPolicyV1.allow_ports:type_name -> space.net.policy.v1.EgressPortAllowV1
-	13, // 9: space.net.policy.v1.EgressForwardRuleV1.destination:type_name -> space.net.policy.v1.NetworkCredentialDestinationV1
-	10, // 10: space.net.policy.v1.EgressForwardRuleV1.target:type_name -> space.net.policy.v1.EgressForwardTargetV1
-	12, // 11: space.net.policy.v1.EgressForwardRuleV1.credential_header_bindings:type_name -> space.net.policy.v1.CredentialHeaderBindingV1
-	13, // 12: space.net.policy.v1.NetworkCredentialRuleV1.destination:type_name -> space.net.policy.v1.NetworkCredentialDestinationV1
-	12, // 13: space.net.policy.v1.NetworkCredentialRuleV1.credential_header_bindings:type_name -> space.net.policy.v1.CredentialHeaderBindingV1
-	6,  // 14: space.net.policy.v1.NetworkCredentialRuleV1.supported_http_methods:type_name -> space.net.policy.v1.NetworkCredentialHttpMethodV1
-	15, // [15:15] is the sub-list for method output_type
-	15, // [15:15] is the sub-list for method input_type
-	15, // [15:15] is the sub-list for extension type_name
-	15, // [15:15] is the sub-list for extension extendee
-	0,  // [0:15] is the sub-list for field type_name
+	10, // 5: space.net.policy.v1.NetworkPolicyV1.network_credential_rules:type_name -> space.net.policy.v1.NetworkCredentialRuleV1
+	13, // 6: space.net.policy.v1.NetworkPolicyV1.tls_interception_exemptions:type_name -> space.net.policy.v1.EgressDestinationV1
+	8,  // 7: space.net.policy.v1.NetworkPolicyV1.egress_forward_rules:type_name -> space.net.policy.v1.EgressForwardRuleV1
+	12, // 8: space.net.policy.v1.EgressForwardRuleV1.destination:type_name -> space.net.policy.v1.NetworkCredentialDestinationV1
+	9,  // 9: space.net.policy.v1.EgressForwardRuleV1.target:type_name -> space.net.policy.v1.EgressForwardTargetV1
+	11, // 10: space.net.policy.v1.EgressForwardRuleV1.credential_header_bindings:type_name -> space.net.policy.v1.CredentialHeaderBindingV1
+	12, // 11: space.net.policy.v1.NetworkCredentialRuleV1.destination:type_name -> space.net.policy.v1.NetworkCredentialDestinationV1
+	11, // 12: space.net.policy.v1.NetworkCredentialRuleV1.credential_header_bindings:type_name -> space.net.policy.v1.CredentialHeaderBindingV1
+	6,  // 13: space.net.policy.v1.NetworkCredentialRuleV1.supported_http_methods:type_name -> space.net.policy.v1.NetworkCredentialHttpMethodV1
+	14, // 14: space.net.policy.v1.EgressDestinationV1.ports:type_name -> space.net.policy.v1.Port
+	15, // 15: space.net.policy.v1.Port.range:type_name -> space.net.policy.v1.PortRange
+	16, // [16:16] is the sub-list for method output_type
+	16, // [16:16] is the sub-list for method input_type
+	16, // [16:16] is the sub-list for extension type_name
+	16, // [16:16] is the sub-list for extension extendee
+	0,  // [0:16] is the sub-list for field type_name
 }
 
 func init() { file_net_policy_v1_policy_proto_init() }
@@ -1131,12 +1218,16 @@ func file_net_policy_v1_policy_proto_init() {
 	if File_net_policy_v1_policy_proto != nil {
 		return
 	}
-	file_net_policy_v1_policy_proto_msgTypes[6].OneofWrappers = []any{}
-	file_net_policy_v1_policy_proto_msgTypes[7].OneofWrappers = []any{
+	file_net_policy_v1_policy_proto_msgTypes[5].OneofWrappers = []any{}
+	file_net_policy_v1_policy_proto_msgTypes[6].OneofWrappers = []any{
 		(*EgressDestinationV1_Ip)(nil),
 		(*EgressDestinationV1_Cidr)(nil),
 		(*EgressDestinationV1_Domain)(nil),
 		(*EgressDestinationV1_WildcardDomain)(nil),
+	}
+	file_net_policy_v1_policy_proto_msgTypes[7].OneofWrappers = []any{
+		(*Port_Port)(nil),
+		(*Port_Range)(nil),
 	}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
@@ -1144,7 +1235,7 @@ func file_net_policy_v1_policy_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_net_policy_v1_policy_proto_rawDesc), len(file_net_policy_v1_policy_proto_rawDesc)),
 			NumEnums:      7,
-			NumMessages:   8,
+			NumMessages:   9,
 			NumExtensions: 0,
 			NumServices:   0,
 		},
