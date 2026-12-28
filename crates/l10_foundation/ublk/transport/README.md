@@ -1,9 +1,10 @@
 # pplx-space-ublk-transport
 
-Pieces of a ublk server. No test of this crate needs a ublk device. No crate
-of this repository depends on this crate and nothing calls it. In `BUILD.bazel`
-the `visibility` of `lib`, `unit_test` and `integration_capability` names this
-package. Bazel also lets the package `//bazel` see them, because the macros
+Pieces of a ublk server. No test of this crate needs a ublk device. Of the crates of
+this repository only the one that ends a device, `disk/device/end`, depends
+on it. In `BUILD.bazel` the `visibility` of `lib`, `unit_test` and
+`integration_capability` names this package, and that of `lib` also names that
+one. Bazel also lets the package `//bazel` see them, because the macros
 `_space_rust_library` and `_space_rust_test` of `bazel/rust.bzl` make them. A
 target in the package of another crate that names the library does not build.
 
@@ -1197,17 +1198,18 @@ Test names are module paths in this crate.
      not before it. One that was killed for a told failure leaves a device that
      waits.
 
-     Only `give_up_device` ends such a device. It has the arguments and the
-     answers of `end_device`, and skips no other rule. It is for an explicit end
+     Only `give_up_device` ends such a device. It has the arguments of
+     `end_device` and its answers, and skips no other rule. It is for an explicit end
      of the volume: its removal, or a decided return to an earlier saved state.
      If the device has served, the caller first notes that the volume was never
      sealed; the crate asks for no note. A device that never served needs none.
      No sweep, cleanup or restart calls it. Upstream has no such rule.
 
-     `end_device` takes the process id of the server that the caller knows, or
-     `None`. A device with recovery that reads live with another server is
-     `WaitsForRecovery` too: a new server can hold the lock before the driver has
-     seen the end of the old one. The driver sets that id at the start and at the
+     `end_device` and `give_up_device` take the process id of the server that
+     the caller knows, or `None`. A device with recovery that reads live with
+     another server is `OtherServer`, and gets no stop: a successor may serve
+     it, or a new server holds the lock before the driver has seen the end of
+     the old one. The driver sets that id at the start and at the
      end of a recovery. With no recovery it is not compared: nothing can take
      such a device over.
 

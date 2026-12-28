@@ -318,6 +318,7 @@ members = [
     "crates/tools/metrics/workload",
     "crates/l10_foundation/ublk/transport",
     "crates/l10_foundation/ublk/uapi",
+    "crates/l10_foundation/disk/device/end",
     "crates/l10_foundation/disk/engine",
     "crates/l10_foundation/disk/fetch",
     "crates/l10_foundation/disk/merge",
@@ -542,6 +543,7 @@ pplx-space-reflink = { path = "crates/l10_foundation/reflink" }
 pplx-space-nofollow-fs = { path = "crates/l10_foundation/nofollow/fs" }
 pplx-space-env-map = { path = "crates/l10_foundation/env/map" }
 pplx-space-root-command = { path = "crates/l10_foundation/root/command" }
+pplx-space-ublk-transport = { path = "crates/l10_foundation/ublk/transport" }
 pplx-space-disk-headroom = { path = "crates/l10_foundation/disk/headroom" }
 pplx-space-disk-merge = { path = "crates/l10_foundation/disk/merge" }
 pplx-space-disk-record = { path = "crates/l10_foundation/disk/record" }

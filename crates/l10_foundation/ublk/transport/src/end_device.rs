@@ -139,10 +139,11 @@ const PAUSE: Duration = Duration::from_millis(20);
 /// `server_pid` is the process id of the server in the caller's record, as the
 /// first pid namespace of the machine shows it: the driver takes no other at a
 /// start and at the end of a recovery. A device with recovery that reads live
-/// with another server is [`DeviceEnd::WaitsForRecovery`], and nothing is sent.
-/// Then a new server can hold the lock to recover the device, while the driver
-/// has not yet seen that the old one ended; or the record is old. The read just
-/// before the stop decides. With `None` this is not checked.
+/// with another server is [`DeviceEnd::OtherServer`], and nothing is sent: a
+/// successor serves it; or a new server holds the lock to recover it, while the
+/// driver has not yet seen that the old one ended; or the record is old. The
+/// read just before the stop decides. With `None` this is not checked.
+/// [`give_up_device`] takes the same id and checks it in the same way.
 ///
 /// For a device with no recovery the pid says nothing, and is not checked: no
 /// server can take it over, and its owner tag names it.
@@ -249,14 +250,22 @@ pub async fn end_device_after_stop<R: UringCmdRing>(
 /// The caller must not hold the server lock here either. This call would stop a
 /// device that waits, and then wait for the lock.
 ///
+/// `server_pid` is that of [`end_device`]: a live device with recovery and
+/// another server gets no stop here either.
+///
 /// It gives up nothing else: every other rule, answer and error is that of
 /// [`end_device`], [`DeviceEnd::Stuck`] too.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each one is another fact of the caller"
+)]
 pub async fn give_up_device<R: UringCmdRing>(
     ring: R,
     write_file: &Path,
     claim_dir: &Path,
     dev_id: u32,
     owner_tag: NonZeroU64,
+    server_pid: Option<NonZeroI32>,
     mut before_stop: impl FnMut() -> io::Result<()> + Send,
     limit: Duration,
 ) -> Result<DeviceEnd, EndDeviceError> {
@@ -266,7 +275,7 @@ pub async fn give_up_device<R: UringCmdRing>(
         ring,
         dev_id,
         volume,
-        Road::GiveUp,
+        Road::GiveUp { server_pid },
         &mut before_stop,
         limit,
     )
@@ -280,8 +289,8 @@ pub(crate) enum Road {
     End { server_pid: Option<NonZeroI32> },
     /// [`end_device_after_stop`].
     AfterStop,
-    /// [`give_up_device`].
-    GiveUp,
+    /// [`give_up_device`], with the same `server_pid`.
+    GiveUp { server_pid: Option<NonZeroI32> },
 }
 
 /// What the caller does right before each stop.
@@ -718,24 +727,30 @@ enum State {
     Live,
     /// Live, and it waits for a recovery when its server has ended.
     LiveWithRecovery,
+    /// Live, with recovery, and its server is not the one that the caller
+    /// knows: a successor may serve it.
+    OtherServer,
     /// It waits for a recovery: `UBLK_S_DEV_QUIESCED`, and
     /// `UBLK_S_DEV_FAIL_IO`, whose requests fail at once and which a server can
-    /// recover too. So does each state that this crate does not know, and a live
-    /// device with recovery whose server is not the one that the caller knows.
+    /// recover too. So does each state that this crate does not know.
     Waits,
 }
 
 impl State {
     fn of(info: &ublk_sys::ublksrv_ctrl_dev_info, road: Road) -> Self {
         let another_server = match road {
-            Road::End { server_pid } => server_pid.is_some_and(|pid| pid.get() != info.ublksrv_pid),
-            Road::AfterStop | Road::GiveUp => false,
+            Road::End { server_pid } | Road::GiveUp { server_pid } => {
+                server_pid.is_some_and(|pid| pid.get() != info.ublksrv_pid)
+            }
+            Road::AfterStop => false,
         };
         let recovery = info.flags & u64::from(ublk_sys::UBLK_F_USER_RECOVERY) != 0;
         if is_dead(info) {
             Self::Dead
-        } else if info.state != ublk_sys::UBLK_S_DEV_LIVE as u16 || recovery && another_server {
+        } else if info.state != ublk_sys::UBLK_S_DEV_LIVE as u16 {
             Self::Waits
+        } else if recovery && another_server {
+            Self::OtherServer
         } else if recovery {
             Self::LiveWithRecovery
         } else {
@@ -953,15 +968,18 @@ impl<P: CtrlPort> Call<'_, P> {
     fn not_to_stop(&self, state: State, server_gone: bool) -> Option<DeviceEnd> {
         let waits = match state {
             State::Dead => return None,
-            State::Waits => true,
+            State::OtherServer | State::Waits => true,
             State::LiveWithRecovery => server_gone,
             State::Live => false,
         };
         let dev_id = self.dev_id;
         match self.road {
             Road::AfterStop => Some(self.earlier_stop()),
+            Road::End { .. } | Road::GiveUp { .. } if state == State::OtherServer => {
+                Some(DeviceEnd::OtherServer { dev_id })
+            }
             Road::End { .. } if waits => Some(DeviceEnd::WaitsForRecovery { dev_id }),
-            Road::End { .. } | Road::GiveUp => None,
+            Road::End { .. } | Road::GiveUp { .. } => None,
         }
     }
 

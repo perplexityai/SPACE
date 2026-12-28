@@ -23,6 +23,9 @@ pub enum DeviceRead {
     Device {
         /// 0 for a device with none.
         owner_tag: u64,
+        /// The process id of the server as the driver shows it. 0 or less is
+        /// none.
+        server_pid: i32,
         state: DeviceState,
         disk: DiskSize,
     },
@@ -87,6 +90,7 @@ pub(super) async fn read_with<P: CtrlPort>(
         Ok(Ok(None)) => Ok(DeviceRead::NoDevice),
         Ok(Ok(Some(info))) => Ok(DeviceRead::Device {
             owner_tag: info.ublksrv_flags,
+            server_pid: info.ublksrv_pid,
             state: match u32::from(info.state) {
                 ublk_sys::UBLK_S_DEV_DEAD => DeviceState::Dead,
                 ublk_sys::UBLK_S_DEV_LIVE => DeviceState::Live,
