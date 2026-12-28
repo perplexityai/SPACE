@@ -236,6 +236,21 @@ pub(crate) async fn apply_to_host(
     .await;
 
     match call {
+        // An access acknowledgement can confirm revocation, not installation.
+        Ok(Ok(_))
+            if config.has_confinement()
+                || config
+                    .extra
+                    .contains_key(GuestConfigV1::UNREADABLE_CONFINEMENT) =>
+        {
+            GuestConfigApplyOutcome {
+                applied_generation: 0,
+                apply_state: ApplyState::Failed,
+                error: Some("access disabled but confinement not installed".into()),
+                service_generation: None,
+                guest_capabilities: None,
+            }
+        }
         Ok(Ok(response)) => {
             // The guest chose these, and one oversized report would fail the
             // node's whole batch.

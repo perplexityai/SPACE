@@ -552,6 +552,11 @@ impl SandboxConfinement {
 }
 
 impl GuestConfigV1 {
+    /// Node projection only: deliver revocations but never acknowledge the
+    /// generation as installed. The original profile stays in storage.
+    #[cfg(feature = "serde")]
+    pub const UNREADABLE_CONFINEMENT: &'static str = "unreadable_confinement";
+
     /// An unreadable stored ceiling still excludes access changes and forks.
     pub fn has_confinement(&self) -> bool {
         #[cfg(feature = "serde")]
@@ -591,6 +596,10 @@ impl GuestConfigV1 {
         &self,
         now: OffsetDateTime,
     ) -> Option<PrivilegeElevation> {
+        // Legacy overrides can predate the disabled settings pinned at create.
+        if self.has_confinement() {
+            return Some(PrivilegeElevation::Disabled);
+        }
         let value = self.privilege_elevation()?;
         if value == PrivilegeElevation::Enabled
             && self
@@ -628,6 +637,9 @@ impl GuestConfigV1 {
     /// Effective `ssh` policy at `now`, treating an expired `Enabled` grant as
     /// `Disabled` even before the sweeper writes back.
     pub fn effective_ssh_at(&self, now: OffsetDateTime) -> Option<SshAccessPolicy> {
+        if self.has_confinement() {
+            return Some(SshAccessPolicy::disabled());
+        }
         let value = self.ssh()?;
         if value.state == SshAccess::Enabled && self.ssh_expires_at().is_some_and(|exp| exp <= now)
         {
