@@ -68,7 +68,7 @@ impl ExecutionService {
     ) -> Result<AttachedCommand, Status> {
         crate::execution::require_running(&self.inner.shutdown)?;
         #[cfg(target_os = "linux")]
-        if let Some(rules) = &self.inner.confinement {
+        if let Some(rules) = self.active_rules()? {
             rules.require_user(&user)?;
         }
         let account = tokio::task::spawn_blocking(move || GuestAccount::resolve(user))
@@ -143,7 +143,7 @@ impl ExecutionService {
             &progress,
         )?;
         #[cfg(target_os = "linux")]
-        if let Some(rules) = &self.inner.confinement {
+        if let Some(rules) = self.active_rules()? {
             // Attached helpers (including SFTP) have a separate entry point,
             // not the confined filesystem worker protocol.
             if executable.is_some() {

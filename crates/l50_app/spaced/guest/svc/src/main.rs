@@ -31,6 +31,11 @@ struct Cli {
     #[arg(long, conflicts_with_all = ["hold_cgroup", "select", "initialize_update"])]
     confine: bool,
 
+    /// Wait for a host-supplied sandbox profile before serving process and file requests.
+    #[cfg(target_os = "linux")]
+    #[arg(long, conflicts_with_all = ["confine", "hold_cgroup", "select", "initialize_update"])]
+    require_confinement: bool,
+
     /// Allow RPC-only checks when the guest lacks Landlock ABI 3.
     #[cfg(target_os = "linux")]
     #[arg(long, requires = "confine")]
@@ -82,9 +87,12 @@ struct Cli {
 impl From<Cli> for SpacedGuestRunConfig {
     fn from(cli: Cli) -> Self {
         #[cfg(target_os = "linux")]
-        let confinement = cli
-            .confine
-            .then_some(pplx_space_spaced_guest_server::Confinement {
+        use pplx_space_spaced_guest_server::ConfinementMode;
+        #[cfg(target_os = "linux")]
+        let confinement = if cli.require_confinement {
+            ConfinementMode::HostManaged
+        } else if cli.confine {
+            ConfinementMode::Fixed(pplx_space_spaced_guest_server::Confinement {
                 landlock: if cli.best_effort {
                     pplx_space_spaced_guest_server::LandlockPolicy::BestEffort
                 } else {
@@ -93,7 +101,10 @@ impl From<Cli> for SpacedGuestRunConfig {
                 read_only: cli.read_only,
                 read_write: cli.read_write,
                 execute: cli.execute,
-            });
+            })
+        } else {
+            ConfinementMode::Disabled
+        };
         #[cfg(not(target_os = "linux"))]
         let _ = cli;
         Self {

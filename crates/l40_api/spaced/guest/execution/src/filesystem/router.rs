@@ -175,12 +175,38 @@ enum TreeMutation {
 }
 
 impl FilesystemHandle {
+    /// Candidate startup only. No caller-supplied path, account or metadata.
+    pub async fn check_update_readiness(&self) -> Result<(), Status> {
+        #[cfg(target_os = "linux")]
+        if let Backend::Workers(pool) = &self.backend
+            && pool.ruleset.is_some()
+        {
+            let _operation = self.lifecycle.admit()?;
+            return pool.probe(&self.default_user).await;
+        }
+        let response = self
+            .stat_info(Request::new(StatRequest {
+                path: "/".into(),
+                user: None,
+            }))
+            .await?;
+        if response.into_inner().info.is_none() {
+            return Err(Status::internal(
+                "candidate filesystem self-test omitted root",
+            ));
+        }
+        Ok(())
+    }
+
     #[cfg(target_os = "linux")]
-    fn rpc_grants(&self) -> Option<&crate::confinement::Ruleset> {
+    fn rpc_grants(&self) -> Result<Option<&crate::confinement::Ruleset>, Status> {
         let Backend::Workers(pool) = &self.backend else {
-            return None;
+            return Ok(None);
         };
-        pool.ruleset.as_deref()
+        pool.ruleset
+            .as_deref()
+            .map(|policy| policy.rules())
+            .transpose()
     }
 
     #[cfg(target_os = "linux")]
@@ -196,7 +222,7 @@ impl FilesystemHandle {
 
     fn require_tree_mutation(&self, _kind: TreeMutation, _paths: &[&str]) -> Result<(), Status> {
         #[cfg(target_os = "linux")]
-        if let Some(rules) = self.rpc_grants() {
+        if let Some(rules) = self.rpc_grants()? {
             if rules.level() == crate::ConfinementLevel::RpcOnly {
                 return Err(Status::permission_denied(
                     "directory mutations and renames require Landlock",
@@ -229,7 +255,7 @@ impl FilesystemHandle {
     #[cfg(target_os = "linux")]
     pub(crate) fn with_confinement(
         mut self,
-        rules: Arc<crate::confinement::Ruleset>,
+        rules: Arc<crate::confinement::SandboxPolicy>,
     ) -> Result<Self, crate::CreateExecutionServiceError> {
         let Backend::Workers(pool) = &mut self.backend else {
             return Err(crate::CreateExecutionServiceError::RestrictedRequiresIdentityWorkers);
@@ -491,7 +517,7 @@ impl FilesystemHandle {
             .map_err(invalid_argument_status)?;
         let user = self.effective_user(open.user)?;
         #[cfg(target_os = "linux")]
-        if let Some(grants) = self.rpc_grants() {
+        if let Some(grants) = self.rpc_grants()? {
             grants.write(&open.path)?;
         }
         let key = if open.append {
@@ -673,9 +699,7 @@ impl FilesystemHandle {
     fn effective_user(&self, requested_user: Option<String>) -> Result<GuestUserName, Status> {
         let user = crate::guest_path::effective_user(requested_user, &self.default_user)?;
         #[cfg(target_os = "linux")]
-        if let Backend::Workers(pool) = &self.backend
-            && let Some(rules) = &pool.ruleset
-        {
+        if let Some(rules) = self.rpc_grants()? {
             rules.require_user(&user)?;
         }
         Ok(user)
@@ -1257,7 +1281,7 @@ impl Filesystem for FilesystemHandle {
             Backend::Workers(_) => {
                 let mut request = request.into_inner();
                 let user = request.user.take();
-                if let Some(grants) = self.rpc_grants() {
+                if let Some(grants) = self.rpc_grants()? {
                     grants.read(&request.path)?;
                 }
                 if let Some(stream) = self
@@ -1297,7 +1321,7 @@ impl Filesystem for FilesystemHandle {
         }
         let user = self.effective_user(request.user)?;
         #[cfg(target_os = "linux")]
-        if let Some(grants) = self.rpc_grants() {
+        if let Some(grants) = self.rpc_grants()? {
             for entry in &request.entries {
                 grants.write(&entry.path)?;
             }
@@ -1332,7 +1356,7 @@ impl Filesystem for FilesystemHandle {
         // An existing parent of a writable file or tree needs no mutation,
         // whether or not mkdir may create missing ancestors.
         #[cfg(target_os = "linux")]
-        if let Some(rules) = self.rpc_grants()
+        if let Some(rules) = self.rpc_grants()?
             && request.get_ref().exist_ok
             && rules.check_only_parent(&request.get_ref().path)
         {

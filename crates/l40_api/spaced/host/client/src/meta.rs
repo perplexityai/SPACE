@@ -79,6 +79,53 @@ impl SpacedHostClient {
         ssh: Option<proto::SshAccessConfig>,
         generation: u64,
     ) -> Result<proto::ConfigureGuestResponse, tonic::Status> {
+        self.apply_guest(privilege_elevation, ssh, generation, None)
+            .await
+    }
+
+    /// Configure a fresh managed guest. No missing or weaker acknowledgement
+    /// can authorize a subsequent launch, including through legacy hosts.
+    pub async fn configure_confined_guest(
+        &self,
+        profile: proto::ConfinementProfile,
+        generation: u64,
+    ) -> Result<proto::ConfinementAck, tonic::Status> {
+        profile.validate()?;
+        if generation == 0 {
+            return Err(tonic::Status::invalid_argument(
+                "confinement generation is required",
+            ));
+        }
+        let response = self
+            .apply_guest(
+                pplx_space_guest_config::PrivilegeElevation::Disabled,
+                None,
+                generation,
+                Some(profile.clone()),
+            )
+            .await?;
+        if response.applied_generation != generation {
+            return Err(tonic::Status::aborted(
+                "guest configuration generation changed",
+            ));
+        }
+        profile.verify_ack(
+            response.confinement.as_ref(),
+            generation,
+            &response.service_generation,
+        )?;
+        response.confinement.ok_or_else(|| {
+            tonic::Status::failed_precondition("missing confinement acknowledgement")
+        })
+    }
+
+    async fn apply_guest(
+        &self,
+        privilege_elevation: pplx_space_guest_config::PrivilegeElevation,
+        ssh: Option<proto::SshAccessConfig>,
+        generation: u64,
+        confinement: Option<proto::ConfinementProfile>,
+    ) -> Result<proto::ConfigureGuestResponse, tonic::Status> {
         let proto_elevation = match privilege_elevation {
             pplx_space_guest_config::PrivilegeElevation::Disabled => {
                 proto::PrivilegeElevation::Disabled as i32
@@ -89,10 +136,12 @@ impl SpacedHostClient {
         };
         self.call_meta_once("configure_guest", |mut client| {
             let ssh = ssh.clone();
+            let confinement = confinement.clone();
             async move {
                 client
                     .configure_guest(proto::ConfigureGuestRequest {
                         config: Some(proto::GuestConfig {
+                            confinement,
                             access: Some(proto::GuestAccessConfig {
                                 privilege_elevation: proto_elevation,
                                 ssh,

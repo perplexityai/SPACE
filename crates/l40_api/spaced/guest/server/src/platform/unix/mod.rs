@@ -194,7 +194,7 @@ pub enum RunGuestServerError {
 
 mod cgroup;
 #[cfg(target_os = "linux")]
-pub use pplx_space_spaced_guest_execution::{Confinement, LandlockPolicy};
+pub use pplx_space_spaced_guest_execution::{Confinement, ConfinementMode, LandlockPolicy};
 pub use pplx_space_spaced_guest_execution::{
     ExecutionService, ExecutionServiceConfig, FilesystemExecutionMode, RunFilesystemWorkerError,
     WORKER_SERVICE_NAME, filesystem_worker_requested, run_filesystem_worker_from_environment,
@@ -391,19 +391,19 @@ impl SpacedGuestService {
             shutdown,
             config,
             #[cfg(target_os = "linux")]
-            None,
+            ConfinementMode::Disabled,
         )
     }
 
     fn with_launch_config(
         shutdown: CancellationToken,
         config: SpacedGuestServiceConfig,
-        #[cfg(target_os = "linux")] confinement: Option<Confinement>,
+        #[cfg(target_os = "linux")] confinement: ConfinementMode,
     ) -> Result<Self, CreateSpacedGuestServiceError> {
         use pplx_space_spaced_guest_execution::IdentityPolicy;
         let identity_policy = IdentityPolicy::Guest;
         #[cfg(target_os = "linux")]
-        let identity_policy = if confinement.is_some() {
+        let identity_policy = if !matches!(confinement, ConfinementMode::Disabled) {
             IdentityPolicy::Restricted
         } else {
             identity_policy
