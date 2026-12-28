@@ -10,7 +10,7 @@
 //! regular file of a bounded size is read, and it must be about `M`.
 
 use std::collections::BTreeSet;
-use std::fs::{self, File, OpenOptions, Permissions};
+use std::fs::{self, File, OpenOptions, Permissions, TryLockError};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, fchown};
 use std::path::{Path, PathBuf};
@@ -291,6 +291,8 @@ impl Folder {
             .create_new(true)
             .open(&unfinished)?;
         let renamed = (|| {
+            // Held until the file is closed: the scan leaves it alone.
+            file.lock()?;
             let group = fs::metadata(&self.0)?.gid();
             if file.metadata()?.gid() != group {
                 fchown(&file, None, Some(group))?;
@@ -317,10 +319,23 @@ fn remove_if_old(entry: &fs::DirEntry) -> io::Result<()> {
         return Ok(());
     }
     let age = metadata.modified()?.elapsed();
-    if age.is_ok_and(|age| age > UNFINISHED_AFTER) {
-        fs::remove_file(entry.path())?;
+    if !age.is_ok_and(|age| age > UNFINISHED_AFTER) {
+        return Ok(());
     }
-    Ok(())
+    // A writer holds a lock on its file until the rename, and a dead one holds
+    // none. A link or a pipe is no writer's.
+    let mut options = OpenOptions::new();
+    options.read(true).custom_flags(O_NOFOLLOW | O_NONBLOCK);
+    let held = match metadata.is_file().then(|| options.open(entry.path())) {
+        // What cannot be locked is never removed, and it does no harm there.
+        Some(Err(error)) if error.kind() == io::ErrorKind::PermissionDenied => return Ok(()),
+        opened => opened.transpose()?,
+    };
+    match held.as_ref().map(File::try_lock) {
+        Some(Err(TryLockError::WouldBlock)) => Ok(()),
+        Some(Err(TryLockError::Error(error))) => Err(error),
+        Some(Ok(())) | None => fs::remove_file(entry.path()),
+    }
 }
 
 /// The other side renames and removes files while this one looks at them.
