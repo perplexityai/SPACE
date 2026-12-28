@@ -17,10 +17,13 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use nix::libc::{O_NOFOLLOW, O_NONBLOCK};
+use nix::libc::{ELOOP, O_NOFOLLOW, O_NONBLOCK};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+
+#[cfg(test)]
+mod tests;
 
 const NOTE: &str = "merge";
 const FILE: &str = "merged";
@@ -284,15 +287,9 @@ impl Folder {
             };
             return Err(io::Error::new(io::ErrorKind::InvalidData, error));
         }
-        // It fails on anything of the name, a link included, and then that
-        // is not this write's to remove.
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&unfinished)?;
+        // Locked until the file is closed: the scan leaves it alone.
+        let mut file = create_locked(&unfinished, |_| {})?;
         let renamed = (|| {
-            // Held until the file is closed: the scan leaves it alone.
-            file.lock()?;
             let group = fs::metadata(&self.0)?.gid();
             if file.metadata()?.gid() != group {
                 fchown(&file, None, Some(group))?;
@@ -311,7 +308,33 @@ impl Folder {
     }
 }
 
+/// A new file at `path`, locked. A scan can take it for a leftover and remove
+/// it before the lock is held, so it is made until the locked file still has
+/// its name. `made` runs between the making and the lock.
+fn create_locked(path: &Path, mut made: impl FnMut(&Path)) -> io::Result<File> {
+    loop {
+        // It fails on anything of the name, a link included, and then that is
+        // not this write's to remove.
+        let file = OpenOptions::new().write(true).create_new(true).open(path)?;
+        made(path);
+        match file.lock().and_then(|()| file.metadata()) {
+            // A scan removed it before the lock was held.
+            Ok(metadata) if metadata.nlink() == 0 => {}
+            Ok(_) => return Ok(file),
+            Err(error) => {
+                drop(fs::remove_file(path));
+                return Err(error);
+            }
+        }
+    }
+}
+
 fn remove_if_old(entry: &fs::DirEntry) -> io::Result<()> {
+    remove_if_old_then(entry, |_| {})
+}
+
+/// `remove_if_old`, with `looked` run once the entry is known to be old.
+fn remove_if_old_then(entry: &fs::DirEntry, looked: impl FnOnce(&Path)) -> io::Result<()> {
     // Of the entry itself: a link is not followed.
     let metadata = entry.metadata()?;
     // No write leaves a directory, and one is not removed as a file is.
@@ -322,13 +345,20 @@ fn remove_if_old(entry: &fs::DirEntry) -> io::Result<()> {
     if !age.is_ok_and(|age| age > UNFINISHED_AFTER) {
         return Ok(());
     }
+    looked(&entry.path());
     // A writer holds a lock on its file until the rename, and a dead one holds
     // none. A link or a pipe is no writer's.
     let mut options = OpenOptions::new();
     options.read(true).custom_flags(O_NOFOLLOW | O_NONBLOCK);
     let held = match metadata.is_file().then(|| options.open(entry.path())) {
-        // What cannot be locked is never removed, and it does no harm there.
-        Some(Err(error)) if error.kind() == io::ErrorKind::PermissionDenied => return Ok(()),
+        // What cannot be locked is never removed, and it does no harm there. A
+        // link here took the file's place since the look above.
+        Some(Err(error))
+            if error.kind() == io::ErrorKind::PermissionDenied
+                || error.raw_os_error() == Some(ELOOP) =>
+        {
+            return Ok(());
+        }
         opened => opened.transpose()?,
     };
     match held.as_ref().map(File::try_lock) {
