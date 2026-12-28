@@ -275,12 +275,22 @@ impl Folder {
         unfinished.push(format!(".{}-{number}.tmp", std::process::id()));
         let unfinished = PathBuf::from(unfinished);
         let bytes = serde_json::to_vec(value)?;
+        // No reader takes a longer one, so it must not replace one that it can.
+        let length = bytes.len() as u64;
+        if length > MOST_BYTES {
+            let error = ReadError::Size {
+                found: length,
+                expected: MOST_BYTES,
+            };
+            return Err(io::Error::new(io::ErrorKind::InvalidData, error));
+        }
+        // It fails on anything of the name, a link included, and then that
+        // is not this write's to remove.
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&unfinished)?;
         let renamed = (|| {
-            // It fails on anything of the name, a link included.
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&unfinished)?;
             let group = fs::metadata(&self.0)?.gid();
             if file.metadata()?.gid() != group {
                 fchown(&file, None, Some(group))?;
@@ -300,7 +310,13 @@ impl Folder {
 }
 
 fn remove_if_old(entry: &fs::DirEntry) -> io::Result<()> {
-    let age = entry.metadata()?.modified()?.elapsed();
+    // Of the entry itself: a link is not followed.
+    let metadata = entry.metadata()?;
+    // No write leaves a directory, and one is not removed as a file is.
+    if metadata.is_dir() {
+        return Ok(());
+    }
+    let age = metadata.modified()?.elapsed();
     if age.is_ok_and(|age| age > UNFINISHED_AFTER) {
         fs::remove_file(entry.path())?;
     }
