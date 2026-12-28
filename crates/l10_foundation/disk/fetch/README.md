@@ -123,7 +123,8 @@ Not proven:
   those whose file system type cannot be read, share one count, since btrfs
   gives its subvolumes device numbers of their own. Other folders have a count
   for each device number. Other file systems that share one pool of free room
-  are still counted apart.
+  are still counted apart, and so is a folder on overlayfs or NFS over btrfs,
+  which reports that type and not btrfs.
 - How long the writes and syncs that a drop waits for take on a real disk.
 - The link that is tried is for one file: a refusal that holds for another file
   alone is seen only after its read.
