@@ -11341,6 +11341,7 @@ mod kubernetes_tests {
                     .collect(),
                 deny: Vec::new(),
                 forward_rules: Vec::new(),
+                allow_ports: Vec::new(),
             },
             ..Default::default()
         };

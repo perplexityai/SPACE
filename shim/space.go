@@ -2588,6 +2588,13 @@ type egressPolicyJSON struct {
 	Allow         []egressDestinationJSON `json:"allow"`
 	Deny          []egressDestinationJSON `json:"deny"`
 	ForwardRules  json.RawMessage         `json:"forward_rules"`
+	AllowPorts    []*egressPortAllowJSON  `json:"allow_ports"`
+}
+
+// The manager validates domains and ports; the shim only preserves them.
+type egressPortAllowJSON struct {
+	Domain string   `json:"domain"`
+	Ports  []uint32 `json:"ports"`
 }
 
 type egressDestinationJSON struct {
@@ -3173,6 +3180,13 @@ func parseNetworkPolicyJSON(raw string) (*netpb.NetworkPolicyV1, error) {
 	if err != nil {
 		return nil, fmt.Errorf("network policy egress.forward_rules: %w", err)
 	}
+	allowPorts := make([]*netpb.EgressPortAllowV1, 0, len(decoded.Egress.AllowPorts))
+	for index, rule := range decoded.Egress.AllowPorts {
+		if rule == nil {
+			return nil, fmt.Errorf("network policy egress.allow_ports entry %d is null", index)
+		}
+		allowPorts = append(allowPorts, &netpb.EgressPortAllowV1{Domain: rule.Domain, Ports: rule.Ports})
+	}
 	return &netpb.NetworkPolicyV1{
 		Version:                   netpb.NetworkPolicyVersion_NETWORK_POLICY_VERSION_V1,
 		EgressDefaultAction:       action,
@@ -3182,6 +3196,7 @@ func parseNetworkPolicyJSON(raw string) (*netpb.NetworkPolicyV1, error) {
 		TlsInterceptionExemptions: exemptions,
 		NetworkCredentialRules:    credentialRules,
 		EgressForwardRules:        forwardRules,
+		AllowPorts:                allowPorts,
 	}, nil
 }
 

@@ -183,3 +183,22 @@ fn allows_dns_query_applies_domain_deny_then_domain_allow_then_default() {
         assert_eq!(allows_dns_query(policy, &name), expected, "{case}");
     }
 }
+
+#[test]
+fn authorize_host_applies_port_allows_to_the_destination_port() {
+    use crate::dns::test_fixtures::a_response;
+    use pplx_space_net_common::EgressPortAllowV1;
+
+    let host: DomainName = "api.example.test".parse().unwrap();
+    let mut policy = v1_deny_all();
+    policy.egress.allow_ports = vec![EgressPortAllowV1::new(host.clone(), vec![443]).unwrap()];
+    let cache = DnsAllowCache::default();
+    assert!(cache.observe_response(&a_response(host.as_str(), [203, 0, 113, 10], 60), &policy));
+
+    authorize_host(&policy, dst(), &host, &cache).unwrap();
+    let other_port = "203.0.113.10:8443".parse().unwrap();
+    assert!(matches!(
+        authorize_host(&policy, other_port, &host, &cache),
+        Err(HostBindingError::HostNotAllowed)
+    ));
+}

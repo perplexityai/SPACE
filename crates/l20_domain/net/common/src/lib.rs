@@ -25,6 +25,8 @@ const MAX_FORWARD_RULE_ID_BYTES: usize = 128;
 
 pub mod condition;
 pub use condition::NetworkPolicyCondition;
+pub mod port_allows;
+pub use port_allows::EgressPortAllowV1;
 pub mod tls_interception;
 pub use tls_interception::{TlsInterception, TlsInterceptionParseError};
 #[cfg(feature = "serde")]
@@ -130,6 +132,20 @@ pub enum NetworkPolicyValidationError {
     ForwardRulesWithAddressExemption,
     #[error("a policy can carry at most {MAX_EGRESS_FORWARD_RULES} forward rules")]
     TooManyForwardRules,
+    #[error(
+        "allow_ports entry for '{0}' must list 1 to {max} ports, each 1 to 65535",
+        max = port_allows::MAX_PORTS_PER_ALLOW
+    )]
+    InvalidPortAllowPorts(String),
+    #[error("allow_ports names '{0}' more than once")]
+    DuplicatePortAllow(String),
+    #[error("allow_ports requires egress default_action deny")]
+    PortAllowsRequireDefaultDeny,
+    #[error(
+        "a policy can carry at most {max} allow_ports entries",
+        max = port_allows::MAX_EGRESS_PORT_ALLOWS
+    )]
+    TooManyPortAllows,
 }
 
 impl From<IpCidrParseError> for NetworkPolicyValidationError {
@@ -575,11 +591,18 @@ impl NetworkPolicyV1 {
         EgressAddressMatch::NoMatch
     }
 
+    /// Whether an allow names `domain` on some port: a domain allow, which
+    /// admits every port, or a port allow. DNS and attribution use this.
     pub fn matches_domain_allow_rule(&self, domain: &DomainName) -> bool {
         self.egress
             .allow
             .iter()
             .any(|rule| rule.matches_domain_name(domain))
+            || self
+                .egress
+                .allow_ports
+                .iter()
+                .any(|rule| rule.domain == *domain)
     }
 
     pub fn denies_domain(&self, domain: &DomainName) -> bool {
@@ -596,6 +619,23 @@ impl NetworkPolicyV1 {
     /// the default action or an address rule already allows.
     pub fn explicitly_allows_domain_name(&self, domain: &DomainName) -> bool {
         !self.denies_domain(domain) && self.matches_domain_allow_rule(domain)
+    }
+
+    /// Whether an explicit allow admits TCP to `domain` on `port`, without an
+    /// overlapping deny. Like [`Self::explicitly_allows_domain_name`], this is
+    /// a permission predicate, not a verdict.
+    pub fn explicitly_allows_domain_port(&self, domain: &DomainName, port: u16) -> bool {
+        !self.denies_domain(domain)
+            && (self
+                .egress
+                .allow
+                .iter()
+                .any(|rule| rule.matches_domain_name(domain))
+                || self
+                    .egress
+                    .allow_ports
+                    .iter()
+                    .any(|rule| rule.allows(domain, port)))
     }
 
     pub fn allows_domain(&self, domain: &str) -> bool {
@@ -1444,9 +1484,26 @@ impl TryFrom<&proto::NetworkPolicyV1> for NetworkPolicyV1 {
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
+        let mut allow_ports = policy
+            .allow_ports
+            .iter()
+            .enumerate()
+            .map(|(index, rule)| {
+                EgressPortAllowV1::try_from(rule).map_err(|error| {
+                    NetworkPolicyProtoError::InvalidDestination {
+                        field: "allow_ports",
+                        index,
+                        message: error.to_string(),
+                    }
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        port_allows::validate(default_action, &mut allow_ports)
+            .map_err(NetworkPolicyProtoError::from_validation_error)?;
         let mut policy = EgressPolicyV1::new(default_action, allow, deny)
             .map(|mut egress| {
                 egress.forward_rules = forward_rules;
+                egress.allow_ports = allow_ports;
                 Self {
                     version: NetworkPolicyVersion::V1,
                     egress,
@@ -1496,6 +1553,7 @@ impl From<&NetworkPolicyV1> for proto::NetworkPolicyV1 {
                 .map(Into::into)
                 .collect(),
             egress_forward_rules: policy.egress.forward_rules.iter().map(Into::into).collect(),
+            allow_ports: policy.egress.allow_ports.iter().map(Into::into).collect(),
         }
     }
 }
@@ -1716,6 +1774,12 @@ pub struct EgressPolicyV1 {
         serde(default, skip_serializing_if = "Vec::is_empty")
     )]
     pub forward_rules: Vec<EgressForwardRuleV1>,
+    /// Omitted when empty so policies without them keep their bytes and hash.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Vec::is_empty")
+    )]
+    pub allow_ports: Vec<EgressPortAllowV1>,
 }
 
 impl EgressPolicyV1 {
@@ -1729,6 +1793,7 @@ impl EgressPolicyV1 {
             allow,
             deny,
             forward_rules: Vec::new(),
+            allow_ports: Vec::new(),
         })
     }
 
@@ -1738,6 +1803,7 @@ impl EgressPolicyV1 {
             allow: Vec::new(),
             deny: Vec::new(),
             forward_rules: Vec::new(),
+            allow_ports: Vec::new(),
         }
     }
 
@@ -1747,6 +1813,7 @@ impl EgressPolicyV1 {
             allow: Vec::new(),
             deny: Vec::new(),
             forward_rules: Vec::new(),
+            allow_ports: Vec::new(),
         }
     }
 
@@ -1806,12 +1873,17 @@ impl<'de> Deserialize<'de> for EgressPolicyV1 {
             deny: Vec<EgressDestinationV1>,
             #[serde(default)]
             forward_rules: Vec<EgressForwardRuleV1>,
+            #[serde(default)]
+            allow_ports: Vec<EgressPortAllowV1>,
         }
 
-        let helper = Helper::deserialize(deserializer)?;
+        let mut helper = Helper::deserialize(deserializer)?;
+        port_allows::validate(helper.default_action, &mut helper.allow_ports)
+            .map_err(de::Error::custom)?;
         let mut egress = EgressPolicyV1::new(helper.default_action, helper.allow, helper.deny)
             .map_err(de::Error::custom)?;
         egress.forward_rules = helper.forward_rules;
+        egress.allow_ports = helper.allow_ports;
         Ok(egress)
     }
 }

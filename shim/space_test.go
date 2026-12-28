@@ -1276,6 +1276,27 @@ func TestParseNetworkPolicyJSONDecodesRustForwardRulesFixture(t *testing.T) {
 	}
 }
 
+func TestParseNetworkPolicyAllowPorts(t *testing.T) {
+	const prefix = `{"version":"v1","egress":{"default_action":"deny","allow_ports":`
+	got, err := parseNetworkPolicyJSON(prefix + `[{"domain":"git.example.test","ports":[22,443]}]}}`)
+	if err != nil {
+		t.Fatalf("parseNetworkPolicyJSON error = %v", err)
+	}
+	want := []*netpb.EgressPortAllowV1{{Domain: "git.example.test", Ports: []uint32{22, 443}}}
+	if !proto.Equal(got, &netpb.NetworkPolicyV1{
+		Version:             netpb.NetworkPolicyVersion_NETWORK_POLICY_VERSION_V1,
+		EgressDefaultAction: got.GetEgressDefaultAction(),
+		AllowPorts:          want,
+	}) {
+		t.Fatalf("allow_ports = %v, want %v", got.GetAllowPorts(), want)
+	}
+	for _, invalid := range []string{`[null]`, `[{"domain":"a.test","ports":[22],"binaries":[]}]`, `[{"domain":"a.test","ports":[-1]}]`} {
+		if _, err := parseNetworkPolicyJSON(prefix + invalid + `}}`); err == nil {
+			t.Fatalf("parseNetworkPolicyJSON(%s) succeeded, want an error", invalid)
+		}
+	}
+}
+
 func TestSandboxNetworkPolicyForwardRules(t *testing.T) {
 	const binding = `{"header_name":"authorization","credential_reference_id":"00000000-0000-4000-8000-000000000001"}`
 	const target = `{"host":"proxy.example.net","port":8443,"path_prefix":"/in"}`

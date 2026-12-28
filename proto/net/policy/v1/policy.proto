@@ -61,6 +61,15 @@ message NetworkPolicyV1 {
   // Each rule forwards every request for one admitted destination to one
   // target. Rules grant no access. Writers reject them until forwarding ships.
   repeated EgressForwardRuleV1 egress_forward_rules = 8;
+  // TCP egress to one exact domain on the listed ports only. A domain in
+  // allow admits every port. Requires egress_default_action deny.
+  repeated EgressPortAllowV1 allow_ports = 10;
+}
+
+message EgressPortAllowV1 {
+  string domain = 1;
+  // Each port is 1 to 65535. Readers sort them and drop duplicates.
+  repeated uint32 ports = 2;
 }
 
 message EgressForwardRuleV1 {
