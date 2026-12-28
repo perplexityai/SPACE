@@ -257,6 +257,7 @@ space_rust_library(
         "//crates/l10_foundation/byte/size:lib",
         "//crates/l10_foundation/common/grpc/transport:lib",
         "//crates/l10_foundation/content/digest:lib",
+        "//crates/l10_foundation/cpu/arch:lib",
         "//crates/l10_foundation/durations:lib",
         "//crates/l10_foundation/env/vars:lib",
         "//crates/l10_foundation/feature/flags:lib",

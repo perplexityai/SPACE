@@ -458,6 +458,26 @@ fn native_create_preserves_explicit_auto_lifecycle_policy() {
 }
 
 #[test]
+fn native_create_fingerprints_confinement_and_its_minimum_level() {
+    let prepare = |grants: serde_json::Value| {
+        let mut request = create_request_with_auto_lifecycle(None);
+        request.guest_config = Some(
+            serde_json::from_value(serde_json::json!({
+                "confinement": grants
+            }))
+            .unwrap(),
+        );
+        prepare_native_create_request(request).unwrap().1
+    };
+    let base = prepare(serde_json::json!({"read_only":["/input"]}));
+    assert_ne!(base, prepare(serde_json::json!({"read_write":["/input"]})));
+    assert_ne!(
+        base,
+        prepare(serde_json::json!({"read_only":["/input"], "minimum_level":"process_tree"}))
+    );
+}
+
+#[test]
 fn native_create_default_preserves_pre_deploy_idempotency_fingerprint() {
     let request = create_request_with_auto_lifecycle(None);
     let pre_deploy_fingerprint = request_fingerprint(&request).unwrap();

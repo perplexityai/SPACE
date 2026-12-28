@@ -146,11 +146,78 @@ Disable confined traffic before rolling back to an incompatible version.
 Starts without limits and standalone file operations use the sandbox
 ceiling. Keep file, control and reconnect access away from narrower callers.
 
-The sandbox lifecycle controller that opts in must persist the profile and
-generation, keep the daemon flag on restart and rollback, and retry installation
-after reconnect. It must block workload readiness until it verifies a fresh
-acknowledgement for the current daemon instance. The manager's access reconciler
-does not own that state. No lifecycle controller opts in here.
+### Cloud sandbox configuration
+
+Native create accepts an immutable `guest_config.confinement`. For example,
+this fragment permits reading and launching `/opt/tool` and writing under
+`/work`. On a Landlock guest, add the program's runtime dependencies,
+including read and execute grants for any script interpreter or ELF loader.
+
+```json
+{
+  "guest_config": {
+    "confinement": {
+      "read_only": ["/input", "/usr/lib", "/opt/tool"],
+      "read_write": ["/work"],
+      "execute": ["/opt/tool"],
+      "minimum_level": "rpc_only"
+    }
+  }
+}
+```
+
+Native read grants do not imply execution. Use `execute_roots` for executable
+trees. Omitting the profile preserves ordinary behavior; an empty profile
+grants nothing. SSH and elevation stay off. Recreate the sandbox to change
+the profile. Normal boot selection applies: a warm pool member, a template
+base snapshot or a cold boot can all supply a managed guest. A disk fork of
+an existing tenant sandbox is not a template base snapshot and is unsupported.
+
+`minimum_level` describes coverage, not the kernel mechanism. The default,
+`rpc_only`, permits checks of the initial executable and spaced's file RPCs.
+A permitted shell or interpreter can still run other programs and modify
+files outside the grants at this level. Use `process_tree` to require
+filesystem enforcement on descendants too. Neither mode filters arguments.
+The Linux guest uses Landlock whenever available, even for the lower minimum.
+Only an unsupported probe permits fallback, never an invalid path or an
+installation error. A strict guest stays closed if enforcement is unavailable.
+
+Start, resume and restore do not wait for a confinement RPC. A resident guest
+keeps its installed profile. A new daemon refuses process and file requests
+until the manager delivers the profile through reconciliation or replay.
+VM activation can therefore precede the first successful command. Inspect
+`GET /v1/sandboxes/{id}/guest-config` for `confinement_level` (`rpc_only` or
+`process_tree`). This reports the last matching acknowledgement, not a live lease.
+Neither a running VM nor an access-only `applied` response proves installation.
+Maintenance can finish before first delivery. In that case the managed daemon
+still refuses launches and file requests until desired-state reconciliation
+installs the profile.
+For narrower launches verify the current daemon acknowledgement as described
+above.
+
+Stop submissions with a formerly unknown `confinement` key and drain queued
+creates before upgrading admission or workers. Record their outcomes: even
+a completed request can fail to replay after parsing or fingerprint changes.
+Recover the original operation or sandbox before retrying with a new key.
+Deploy compatible control planes, managers, hosts and guests first. Older
+consumers may ignore the profile. Qualify a dedicated Linux guest on
+Firecracker or Cloud Hypervisor by template name and full
+digest only if every environment twin uses `--require-confinement` across boot,
+restart, restore and guest update. Placement can select another twin of the
+same build, so new twins must meet that contract before becoming eligible.
+Cloud Hypervisor needs an explicit catalog binding to a Linux guest.
+Windows and macOS have no confinement backend, including RPC-only mode.
+The flag requires host configuration, not Landlock. Before enabling a build,
+replace any older donors and base snapshots. Capture them in managed mode
+before the first profile is installed, never from a tenant sandbox. Reserve
+these builds for requests with a profile: a managed guest without one stays
+closed.
+
+Set the same `SPACE_CONFINEMENT_TEMPLATE_BUILDS` list on create executors
+first, then on admission workers. Missing admission configuration skips warm
+reservations. Missing executor configuration rejects even a reserved create.
+To roll back, stop new confined creates, drain queued requests and retire
+confined sandboxes before downgrading any component.
 
 ### Narrowing a launch in an embedded service
 
