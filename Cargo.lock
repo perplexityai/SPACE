@@ -9014,6 +9014,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "pplx-space-policy-decision"
+version = "0.8.3"
+dependencies = [
+ "thiserror 2.0.20",
+]
+
+[[package]]
 name = "pplx-space-postgres-contention"
 version = "0.8.3"
 dependencies = [
@@ -10330,6 +10337,7 @@ dependencies = [
  "pplx-space-host-linux",
  "pplx-space-observability",
  "pplx-space-pii",
+ "pplx-space-policy-decision",
  "pplx-space-pty",
  "pplx-space-rpc-contracts",
  "pplx-space-service-host",

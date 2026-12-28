@@ -1,10 +1,11 @@
 //! Compile grants once in the trusted launcher, never in a forked child.
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use pplx_space_guest_process::GuestUserName;
+use pplx_space_policy_decision::{Action, Decision, PathPolicy, Target, valid_path};
 use rustix::fs::{CWD, Mode, OFlags, ResolveFlags, openat2};
 use tokio::process::Command;
 use tonic::Status;
@@ -63,75 +64,41 @@ struct PathBeneath {
 pub(crate) struct Ruleset {
     pub(crate) enforcement: Enforcement,
     user: GuestUserName,
-    programs: Vec<PathBuf>,
+    policy: PathPolicy,
 }
 
 pub(crate) enum Enforcement {
     Landlock(Arc<OwnedFd>),
-    RpcOnly(RpcGrants),
-}
-
-#[derive(Default)]
-pub(crate) struct RpcGrants(Vec<Grant>);
-
-struct Grant {
-    path: PathBuf,
-    directory: bool,
-    writable: bool,
-}
-
-impl RpcGrants {
-    pub(crate) fn read(&self, path: &str) -> Result<(), Status> {
-        self.check(Path::new(path), false)
-    }
-
-    pub(crate) fn write(&self, path: &str) -> Result<(), Status> {
-        self.check(Path::new(path), true)
-    }
-
-    fn check(&self, path: &Path, write: bool) -> Result<(), Status> {
-        // The worker opens without following symlinks. Never admit a path
-        // whose normalization or account-home expansion can change the root.
-        if valid_path(path)
-            && self.0.iter().any(|grant| {
-                // Even appends may create a file. Overwrites may also publish
-                // a temporary sibling, so require a writable parent tree.
-                (!write || (grant.writable && grant.directory && path != grant.path))
-                    && (path == grant.path || (grant.directory && path.starts_with(&grant.path)))
-            })
-        {
-            return Ok(());
-        }
-        Err(Status::permission_denied("file access not granted"))
-    }
+    RpcOnly,
 }
 
 impl Confinement {
     pub(crate) fn compile(self, user: GuestUserName) -> io::Result<Arc<Ruleset>> {
-        let mut enforcement = match probe() {
+        let enforcement = match probe() {
             Ok(()) => Enforcement::Landlock(Arc::new(create_ruleset()?)),
             Err(error)
                 if self.landlock == LandlockPolicy::BestEffort
                     && error.kind() == io::ErrorKind::Unsupported =>
             {
                 tracing::warn!(%error, "RPC-only confinement: guest processes can access files and launch descendants outside the profile");
-                Enforcement::RpcOnly(RpcGrants::default())
+                Enforcement::RpcOnly
             }
             Err(error) => return Err(error),
         };
+        let mut policy = PathPolicy::default();
         for (paths, rights) in [
             (&self.read_only, READ),
             (&self.read_write, READ | WRITE),
             (&self.execute, EXECUTE),
         ] {
             for path in paths {
-                add_rule(&mut enforcement, path, rights)?;
+                add_rule(&enforcement, &mut policy, path, rights)?;
             }
         }
         Ok(Arc::new(Ruleset {
             enforcement,
             user,
-            programs: self.execute,
+            policy,
         }))
     }
 }
@@ -179,11 +146,12 @@ fn create_ruleset() -> io::Result<OwnedFd> {
     Ok(unsafe { OwnedFd::from_raw_fd(raw as RawFd) })
 }
 
-fn valid_path(path: &Path) -> bool {
-    path.is_absolute() && !path.components().any(|part| part == Component::ParentDir)
-}
-
-fn add_rule(enforcement: &mut Enforcement, path: &Path, mut rights: u64) -> io::Result<()> {
+fn add_rule(
+    enforcement: &Enforcement,
+    policy: &mut PathPolicy,
+    path: &Path,
+    mut rights: u64,
+) -> io::Result<()> {
     if !valid_path(path) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -204,19 +172,38 @@ fn add_rule(enforcement: &mut Enforcement, path: &Path, mut rights: u64) -> io::
             "expected regular executable",
         ));
     }
-    let fd = match enforcement {
-        Enforcement::Landlock(fd) => fd,
-        Enforcement::RpcOnly(grants) => {
-            if rights != EXECUTE {
-                grants.0.push(Grant {
-                    path: path.to_owned(),
-                    directory: metadata.is_dir(),
-                    writable: rights & WRITE_FILE != 0,
-                });
-            }
-            return Ok(());
-        }
+    let target = if metadata.is_dir() {
+        Target::Tree
+    } else {
+        Target::Exact
     };
+    for (mask, action) in [
+        (READ_FILE, Action::Read),
+        (WRITE_FILE, Action::Write),
+        (EXECUTE, Action::Execute),
+    ] {
+        if rights & mask != 0 {
+            policy
+                .add(action, target, path, Decision::Allow)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+        }
+    }
+    let Enforcement::Landlock(fd) = enforcement else {
+        return Ok(());
+    };
+    if (metadata.is_file() || metadata.is_dir())
+        && rights & WRITE_FILE != 0
+        && let Some(parent) = path.parent()
+    {
+        policy
+            .add(
+                Action::CheckDirectory,
+                Target::Exact,
+                parent,
+                Decision::Allow,
+            )
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+    }
     if !metadata.is_dir() {
         rights &= EXECUTE | READ_FILE | WRITE_FILE | TRUNCATE;
     }
@@ -245,8 +232,44 @@ impl Ruleset {
     pub(crate) fn level(&self) -> ConfinementLevel {
         match self.enforcement {
             Enforcement::Landlock(_) => ConfinementLevel::Landlock,
-            Enforcement::RpcOnly(_) => ConfinementLevel::RpcOnly,
+            Enforcement::RpcOnly => ConfinementLevel::RpcOnly,
         }
+    }
+
+    pub(crate) fn read(&self, path: &str) -> Result<(), Status> {
+        self.require_file(Action::Read, path)
+    }
+
+    pub(crate) fn check_only_parent(&self, path: &str) -> bool {
+        self.policy.evaluate(Action::CheckDirectory, path) == Decision::Allow
+            && self.policy.evaluate(Action::Write, path) != Decision::Allow
+    }
+
+    pub(crate) fn write(&self, path: &str) -> Result<(), Status> {
+        // Only the kernel can distinguish a permitted in-place write from
+        // creating a temporary sibling and renaming it over the destination.
+        if self.level() == ConfinementLevel::RpcOnly {
+            self.require_writable_parent(path)?;
+        }
+        self.require_file(Action::Write, path)
+    }
+
+    pub(crate) fn require_writable_parent(&self, path: &str) -> Result<(), Status> {
+        if Path::new(path)
+            .parent()
+            .is_some_and(|parent| self.policy.evaluate(Action::Write, parent) == Decision::Allow)
+        {
+            Ok(())
+        } else {
+            Err(Status::permission_denied("parent directory not writable"))
+        }
+    }
+
+    fn require_file(&self, action: Action, path: &str) -> Result<(), Status> {
+        if self.policy.evaluate(action, path) != Decision::Allow {
+            return Err(Status::permission_denied("file access not granted"));
+        }
+        Ok(())
     }
 
     pub(crate) fn require_user(&self, user: &GuestUserName) -> Result<(), Status> {
@@ -259,7 +282,7 @@ impl Ruleset {
     pub(crate) fn configure(&self, command: &mut Command) -> Result<(), Status> {
         // Admission never searches a workload-controlled PATH.
         let program = command.as_std().get_program();
-        if !self.programs.iter().any(|path| path.as_os_str() == program) {
+        if self.policy.evaluate(Action::Execute, program) != Decision::Allow {
             return Err(Status::permission_denied("executable not granted"));
         }
         let Enforcement::Landlock(fd) = &self.enforcement else {

@@ -28,6 +28,14 @@ An empty profile denies launches and file reads and writes. Both enforcement
 levels require restricted non-root identities and a matching worker. Older
 workers reject the new launch modes.
 
+Both modes use [the policy decision crate](../../../../l10_foundation/policy/decision)
+for explicit requests. It checks the exact initial executable and absolute
+file paths, including every batch entry and both sides of a rename, before
+dispatch. A denied path leaves earlier entries untouched. The check is lexical:
+the worker must still enforce the open or mutation. A later filesystem error
+does not roll back a batch. The daemon supplies allowlists only; the library's
+`AskUser` decision is not an approval or a way to prompt from the guest.
+
 | Launcher policy | Landlock ABI 3 or newer | Missing, disabled or older Landlock |
 | --- | --- | --- |
 | `--confine` (default `LandlockPolicy::Required`) | Landlock | Refuse startup |

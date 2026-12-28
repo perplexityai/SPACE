@@ -163,7 +163,12 @@ async fn confined_tree(root: &std::path::Path, executable: WorkerExecutable) {
 
     let allowed = root.join("allowed");
     let denied = root.join("denied");
-    let exact = root.join("exact");
+    let existing = root.join("existing");
+    std::fs::create_dir(&existing).unwrap();
+    std::fs::set_permissions(&existing, std::fs::Permissions::from_mode(0o777)).unwrap();
+    let exact = existing.join("exact");
+    let linked = root.join("linked");
+    std::os::unix::fs::symlink(&existing, &linked).unwrap();
     std::fs::write(&exact, b"original").unwrap();
     let owner = std::fs::metadata(root).unwrap();
     std::os::unix::fs::chown(&exact, Some(owner.uid()), Some(owner.gid())).unwrap();
@@ -188,7 +193,7 @@ async fn confined_tree(root: &std::path::Path, executable: WorkerExecutable) {
                 .filter(|path| path.exists())
                 .chain([readable.clone()])
                 .collect(),
-            read_write: vec![allowed.clone(), exact.clone()],
+            read_write: vec![allowed.clone(), exact.clone(), linked.join("exact")],
             // The ELF interpreter also needs execute permission.
             execute: [
                 "/bin/sh",
@@ -270,10 +275,67 @@ async fn confined_tree(root: &std::path::Path, executable: WorkerExecutable) {
         assert_eq!(std::fs::read(&exact).unwrap(), b"original");
     } else {
         result.unwrap();
+        // A parents-enabled batch retries mkdir for every candidate, even
+        // when only the other entry has a missing directory.
+        let mkdir = |path: &std::path::Path, parents| {
+            files.mkdir(tonic::Request::new(
+                pplx_space_spaced_guest_protocol::proto::bridge_guest::MkdirRequest {
+                    path: path.display().to_string(),
+                    parents,
+                    exist_ok: true,
+                    user: None,
+                },
+            ))
+        };
+        for parents in [true, false] {
+            mkdir(root, parents).await.unwrap();
+            mkdir(&existing, parents).await.unwrap();
+            mkdir(&linked, parents).await.unwrap();
+        }
+        let removal = files
+            .remove(tonic::Request::new(
+                pplx_space_spaced_guest_protocol::proto::bridge_guest::RemoveRequest {
+                    path: allowed.display().to_string(),
+                    recursive: true,
+                    ..Default::default()
+                },
+            ))
+            .await;
+        assert_eq!(removal.unwrap_err().code(), tonic::Code::PermissionDenied);
+        assert!(
+            allowed.join("other").exists(),
+            "reject before walking the tree"
+        );
+        for parent in [root, &existing] {
+            assert_eq!(
+                mkdir(&parent.join("sibling"), true)
+                    .await
+                    .unwrap_err()
+                    .code(),
+                tonic::Code::PermissionDenied
+            );
+        }
+        let missing = allowed.join("missing");
+        mkdir(&missing, true).await.unwrap();
+        assert!(missing.is_dir());
+        std::fs::remove_dir(missing).unwrap();
     }
     // Refuse an override before account lookup or reserving a retry key.
     let other = "unconfigured-account";
     let input = allowed.join("input");
+    let mut batch = write(&input, "partial");
+    batch
+        .get_mut()
+        .entries
+        .extend(write(&denied, "ignored").into_inner().entries);
+    assert_eq!(
+        files.write_batch(batch).await.unwrap_err().code(),
+        tonic::Code::PermissionDenied
+    );
+    assert!(
+        !input.exists(),
+        "check the entire batch before its first write"
+    );
     let mut override_write = write(&input, "ok");
     override_write.get_mut().user = Some(other.into());
     assert_eq!(

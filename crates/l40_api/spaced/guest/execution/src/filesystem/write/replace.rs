@@ -187,7 +187,6 @@ pub(super) async fn open_write_target(
     use std::os::unix::fs::OpenOptionsExt;
     tokio::task::spawn_blocking(move || -> io::Result<_> {
         let (destination, parent) = match resolution {
-            Resolution::Normal => (destination, None),
             #[cfg(target_os = "linux")]
             Resolution::NoSymlinks => {
                 use rustix::fs::OFlags;
@@ -205,6 +204,7 @@ pub(super) async fn open_write_target(
                 let target = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd())).join(name);
                 (target, Some(Arc::new(dir)))
             }
+            _ => (destination, None),
         };
         if !append
             && let Some((file, replacement)) =

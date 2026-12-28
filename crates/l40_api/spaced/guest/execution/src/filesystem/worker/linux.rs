@@ -674,7 +674,7 @@ impl WorkerPool {
                     // SAFETY: only fcntl on a live descriptor in the forked child.
                     unsafe { command.pre_exec(move || clear_fd_cloexec(fd.as_ref())) };
                 }
-                crate::confinement::Enforcement::RpcOnly(_) => {
+                crate::confinement::Enforcement::RpcOnly => {
                     command.env(WORKER_IDENTITY_POLICY_ENV, "restricted-rpc");
                 }
             }
@@ -1050,7 +1050,7 @@ fn run_worker(
             crate::confinement::restrict(fd).map_err(FilesystemWorkerError::Confinement)?;
             nix::unistd::close(fd)
                 .map_err(|error| FilesystemWorkerError::Confinement(error.into()))?;
-            Resolution::Normal
+            Resolution::Landlock
         }
     };
 

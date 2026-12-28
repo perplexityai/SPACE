@@ -46,6 +46,7 @@ space_rust_library(
         "//crates/l10_foundation/host/linux:lib": "pplx_space_host_linux",
         "//crates/l10_foundation/observability:lib": "pplx_space_observability",
         "//crates/l10_foundation/pii:lib": "pplx_space_pii",
+        "//crates/l10_foundation/policy/decision:lib": "pplx_space_policy_decision",
         "//crates/l10_foundation/pty:lib": "pplx_space_pty",
         "//crates/l10_foundation/upload/writer:lib": "pplx_space_upload_writer",
         "//crates/l20_domain/cluster/id:lib": "pplx_space_cluster_id",
@@ -99,6 +100,7 @@ space_rust_library(
     ] + select({
         "@platforms//os:linux": [
             "//crates/l10_foundation/host/linux:lib",
+            "//crates/l10_foundation/policy/decision:lib",
             "//crates/l20_domain/cluster/id:lib",
             "//crates/l20_domain/rpc/contracts:lib",
             "//crates/l40_api/service/host:lib",
@@ -169,6 +171,7 @@ space_rust_test(
         "//crates/l10_foundation/host/linux:lib": "pplx_space_host_linux",
         "//crates/l10_foundation/observability:lib": "pplx_space_observability",
         "//crates/l10_foundation/pii:lib": "pplx_space_pii",
+        "//crates/l10_foundation/policy/decision:lib": "pplx_space_policy_decision",
         "//crates/l10_foundation/pty:lib": "pplx_space_pty",
         "//crates/l10_foundation/upload/writer:lib": "pplx_space_upload_writer",
         "//crates/l20_domain/cluster/id:lib": "pplx_space_cluster_id",
@@ -231,6 +234,7 @@ space_rust_test(
     ] + select({
         "@platforms//os:linux": [
             "//crates/l10_foundation/host/linux:lib",
+            "//crates/l10_foundation/policy/decision:lib",
             "//crates/l20_domain/cluster/id:lib",
             "//crates/l20_domain/rpc/contracts:lib",
             "//crates/l40_api/service/host:lib",
