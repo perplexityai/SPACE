@@ -13,6 +13,7 @@ use crate::lsmt_index::format::{DiskSegmentMapping, NO_PHYSICAL_OFFSET};
 use crate::lsmt_index::index::{IndexError, SegmentMapping};
 use std::mem::size_of;
 use std::sync::Arc;
+use uuid::Uuid;
 
 /// The most records that are in memory at a time: 1 MiB of them.
 pub(super) const PIECE_RECORDS: usize = (1 << 20) / size_of::<DiskSegmentMapping>();
@@ -49,9 +50,10 @@ impl ListCheck {
     }
 }
 
-/// Refuses a file that [`super::LSMTReadOnlyFile::open`] refuses with the proof of the seal
-/// that wrote it.
-pub(super) async fn check_sealed_layer(file: &Arc<dyn VirtualFile>) -> Result<()> {
+/// Refuses a file whose two blocks or index [`super::LSMTReadOnlyFile::open`] refuses, and
+/// gives the uuid of the trailer. The open also compares the length and the uuid of the file
+/// with its proof: that is for the caller, which knows what its seal wrote.
+pub(super) async fn check_sealed_layer(file: &Arc<dyn VirtualFile>) -> Result<Uuid> {
     let file_size = file.size().await?;
 
     let header = verify_ht(file, false, file_size).await?;
@@ -61,9 +63,9 @@ pub(super) async fn check_sealed_layer(file: &Arc<dyn VirtualFile>) -> Result<()
         return Err(SealError::BlocksDiffer { field }.into());
     }
     // A proof cannot name a layer without a uuid.
-    if parse_uuid_field(&trailer.uuid).is_none_or(|uuid| uuid.is_nil()) {
+    let Some(uuid) = parse_uuid_field(&trailer.uuid).filter(|uuid| !uuid.is_nil()) else {
         return Err(SealError::NilUuid.into());
-    }
+    };
     ensure_whole_sectors(trailer.virtual_size.get())?;
     let (index_offset, index_size) = (trailer.index_offset.get(), trailer.index_size.get());
 
@@ -114,7 +116,7 @@ pub(super) async fn check_sealed_layer(file: &Arc<dyn VirtualFile>) -> Result<()
             .context("parse the index")??;
         taken += records;
     }
-    Ok(())
+    Ok(uuid)
 }
 
 /// The checks of the `records` records in `raw`, which follow those that `list` has taken.
