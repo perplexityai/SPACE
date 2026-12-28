@@ -169,6 +169,30 @@ impl std::fmt::Debug for FilesystemHandle {
 }
 
 impl FilesystemHandle {
+    // Landlock checks opens and mutations but not stat, readlink or
+    // inotify registrations. Do not expose those RPCs under a profile.
+    fn require_metadata_access(&self) -> Result<(), Status> {
+        #[cfg(target_os = "linux")]
+        if matches!(&self.backend, Backend::Workers(pool) if pool.ruleset.is_some()) {
+            return Err(Status::permission_denied(
+                "metadata and watches disabled under confinement",
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn with_confinement(
+        mut self,
+        fd: Arc<std::os::fd::OwnedFd>,
+    ) -> Result<Self, crate::CreateExecutionServiceError> {
+        let Backend::Workers(pool) = &mut self.backend else {
+            return Err(crate::CreateExecutionServiceError::RestrictedRequiresIdentityWorkers);
+        };
+        pool.ruleset = Some(fd);
+        Ok(self)
+    }
+
     pub(crate) async fn has_update_obligations(&self) -> bool {
         if self.operations.has_live_records() || !self.tasks.is_empty() {
             return true;
@@ -1120,6 +1144,7 @@ impl Filesystem for FilesystemHandle {
         &self,
         request: Request<StatRequest>,
     ) -> Result<Response<StatResponse>, Status> {
+        self.require_metadata_access()?;
         let _operation = self.lifecycle.admit()?;
         crate::payload::check_message(request.get_ref(), filesystem_limits::MAX_MESSAGE_BYTES)?;
         match &self.backend {
@@ -1143,6 +1168,7 @@ impl Filesystem for FilesystemHandle {
         &self,
         request: Request<ListRequest>,
     ) -> Result<Response<Self::ListInfoStream>, Status> {
+        self.require_metadata_access()?;
         let _operation = self.lifecycle.admit()?;
         crate::payload::check_message(request.get_ref(), filesystem_limits::MAX_MESSAGE_BYTES)?;
         match &self.backend {
@@ -1317,6 +1343,7 @@ impl Filesystem for FilesystemHandle {
         &self,
         request: Request<NormalizeWatchRootRequest>,
     ) -> Result<Response<NormalizeWatchRootResponse>, Status> {
+        self.require_metadata_access()?;
         let _operation = self.lifecycle.admit()?;
         crate::payload::check_message(request.get_ref(), filesystem_limits::MAX_MESSAGE_BYTES)?;
         match &self.backend {
@@ -1342,6 +1369,7 @@ impl Filesystem for FilesystemHandle {
         &self,
         request: Request<WatchRequest>,
     ) -> Result<Response<Self::WatchStream>, Status> {
+        self.require_metadata_access()?;
         let _operation = self.lifecycle.admit()?;
         crate::payload::check_message(request.get_ref(), filesystem_limits::MAX_MESSAGE_BYTES)?;
         match &self.backend {
@@ -1368,6 +1396,7 @@ impl Filesystem for FilesystemHandle {
         &self,
         request: Request<CreateWatcherRequest>,
     ) -> Result<Response<CreateWatcherResponse>, Status> {
+        self.require_metadata_access()?;
         let _operation = self.lifecycle.admit()?;
         crate::payload::check_message(request.get_ref(), filesystem_limits::MAX_MESSAGE_BYTES)?;
         match &self.backend {
@@ -1489,6 +1518,7 @@ impl Filesystem for FilesystemHandle {
         &self,
         request: Request<EnableFileChangesRequest>,
     ) -> Result<Response<EnableFileChangesResponse>, Status> {
+        self.require_metadata_access()?;
         let _operation = self.lifecycle.admit()?;
         crate::payload::check_message(request.get_ref(), filesystem_limits::MAX_MESSAGE_BYTES)?;
         match &self.backend {

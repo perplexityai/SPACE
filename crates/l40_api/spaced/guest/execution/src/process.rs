@@ -2478,6 +2478,10 @@ impl Process for ExecutionService {
             command.stdout(std::process::Stdio::piped());
             command.stderr(std::process::Stdio::piped());
         }
+        #[cfg(target_os = "linux")]
+        if let Some(rules) = &self.inner.confinement {
+            rules.configure(&mut command)?;
+        }
         // The last hook, so it runs only once every other one has.
         spawn_progress.record_exec(&mut command);
 

@@ -155,6 +155,151 @@ impl Drop for Adopted {
     }
 }
 
+async fn confined_tree(root: &std::path::Path, executable: WorkerExecutable) {
+    use pplx_space_spaced_guest_execution::{Confinement, CreateExecutionServiceError};
+    use pplx_space_spaced_guest_protocol::proto::bridge_guest::ReadRequest;
+
+    let allowed = root.join("allowed");
+    let denied = root.join("denied");
+    let readable = root.join("readable");
+    std::fs::write(&readable, b"public\n").unwrap();
+    std::fs::set_permissions(&readable, std::fs::Permissions::from_mode(0o666)).unwrap();
+    std::fs::create_dir(&allowed).unwrap();
+    std::fs::set_permissions(&allowed, std::fs::Permissions::from_mode(0o777)).unwrap();
+    std::fs::write(&denied, b"private\n").unwrap();
+    std::fs::set_permissions(&denied, std::fs::Permissions::from_mode(0o666)).unwrap();
+    std::os::unix::fs::symlink(&denied, allowed.join("alias")).unwrap();
+    // A distinct inode even if sh and true are applets of one binary.
+    std::fs::copy("/bin/true", allowed.join("other")).unwrap();
+    let config = ExecutionServiceConfig {
+        default_operation_user: GuestUserName::parse("nobody").unwrap(),
+        worker_executable: Some(executable),
+        confinement: Some(Confinement {
+            read_only: ["/bin/sh", "/lib", "/lib64", "/usr/lib"]
+                .into_iter()
+                .map(std::path::PathBuf::from)
+                .filter(|path| path.exists())
+                .chain([readable.clone()])
+                .collect(),
+            read_write: vec![allowed.clone()],
+            // The ELF interpreter also needs execute permission.
+            execute: [
+                "/bin/sh",
+                "/lib/ld-linux-aarch64.so.1",
+                "/lib64/ld-linux-x86-64.so.2",
+                "/lib/ld-musl-aarch64.so.1",
+                "/lib/ld-musl-x86_64.so.1",
+            ]
+            .into_iter()
+            .map(std::path::PathBuf::from)
+            .filter(|path| path.exists())
+            .collect(),
+        }),
+        ..Default::default()
+    };
+    let service = match ExecutionService::with_config(CancellationToken::new(), config) {
+        Ok(service) => service,
+        Err(CreateExecutionServiceError::Confinement(error))
+            if matches!(
+                error.raw_os_error(),
+                Some(nix::libc::ENOSYS | nix::libc::EOPNOTSUPP | nix::libc::EPERM)
+            ) || error.kind() == std::io::ErrorKind::Unsupported =>
+        {
+            eprintln!("kernel refused required confinement; service stayed closed: {error}");
+            return;
+        }
+        Err(error) => panic!("confined service: {error}"),
+    };
+    let files = service.filesystem_service();
+    let stat = files
+        .stat_info(tonic::Request::new(StatRequest {
+            path: denied.display().to_string(),
+            user: None,
+        }))
+        .await;
+    assert_eq!(stat.unwrap_err().code(), tonic::Code::PermissionDenied);
+    let write = |path: &std::path::Path, key: &str| {
+        tonic::Request::new(WriteBatchRequest {
+            entries: vec![WriteBatchEntry {
+                path: path.display().to_string(),
+                data: b"granted\n".to_vec(),
+                append: true,
+            }],
+            idempotency_key: Some(key.into()),
+            user: None,
+        })
+    };
+    files
+        .write_batch(write(&allowed.join("input"), "ok"))
+        .await
+        .unwrap();
+    assert_eq!(
+        files
+            .write_batch(write(&denied, "denied"))
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::PermissionDenied
+    );
+    let read = files
+        .read(tonic::Request::new(ReadRequest {
+            path: allowed.join("alias").display().to_string(),
+            ..Default::default()
+        }))
+        .await;
+    let error = match read {
+        Err(error) => error,
+        Ok(response) => response.into_inner().next().await.unwrap().unwrap_err(),
+    };
+    assert_eq!(error.code(), tonic::Code::PermissionDenied);
+    let start = |command: Vec<String>, key: &str| {
+        tonic::Request::new(StartRequest {
+            command,
+            cwd: Some(root.display().to_string()),
+            idempotency_key: Some(key.into()),
+            ..Default::default()
+        })
+    };
+    let refused = Process::start(&service, start(vec!["/bin/true".into()], "blocked")).await;
+    assert!(matches!(refused, Err(error) if error.code() == tonic::Code::PermissionDenied));
+    // The second shell opens the files itself, without another service call.
+    let script = r#"
+        read line < allowed/input && test "$line" = granted || exit 1
+        read line < readable && test "$line" = public || exit 5
+        (echo changed > readable) && exit 6
+        (read line < allowed/alias) && exit 2
+        (echo changed > denied) && exit 3
+        allowed/other && exit 4
+        echo success > allowed/result
+    "#;
+    let mut events = Process::start(
+        &service,
+        start(
+            vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                r#"/bin/sh -c "$1""#.into(),
+                "probe".into(),
+                script.into(),
+            ],
+            "tree",
+        ),
+    )
+    .await
+    .unwrap()
+    .into_inner();
+    while let Some(event) = events.next().await {
+        if let Some(Event::Exit(exit)) = event.unwrap().event {
+            assert!(matches!(exit.outcome, Some(Outcome::Exited(exit)) if exit.exit_code == 0));
+        }
+    }
+    assert_eq!(std::fs::read(allowed.join("result")).unwrap(), b"success\n");
+    assert_eq!(std::fs::read(denied).unwrap(), b"private\n");
+    assert_eq!(std::fs::read(readable).unwrap(), b"public\n");
+    service.close();
+    service.drain().await.unwrap();
+}
+
 pub(super) async fn run() {
     let host_identity = super::identity::current_status();
     assert!(host_identity.len() > 1, "exercise a multithreaded host");
@@ -182,6 +327,7 @@ pub(super) async fn run() {
     std::fs::copy(env!("CARGO_BIN_EXE_spaced-filesystem-worker"), &artifact)
         .expect("worker artifact");
     let executable = WorkerExecutable::open(&artifact).expect("dedicated worker");
+    confined_tree(directory.path(), executable.clone()).await;
     let replacement = artifacts.path().join("replacement");
     std::fs::copy("/bin/true", &replacement).expect("replacement artifact");
     std::fs::rename(&replacement, &artifact).expect("atomic replacement");

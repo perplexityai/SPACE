@@ -175,6 +175,7 @@ enum ClientAcquisition {
 
 #[derive(Clone)]
 pub(crate) struct WorkerPool {
+    pub(crate) ruleset: Option<Arc<std::os::fd::OwnedFd>>,
     executable: crate::WorkerExecutable,
     identity_policy: crate::IdentityPolicy,
     guest_cgroups: Option<Arc<crate::ExecutionCgroups>>,
@@ -277,6 +278,7 @@ impl WorkerPool {
     ) -> Self {
         Self {
             executable,
+            ruleset: None,
             identity_policy,
             guest_cgroups,
             shutdown,
@@ -659,6 +661,16 @@ impl WorkerPool {
             worker_raw_fd,
             self.identity_policy,
         );
+        if let Some(fd) = self.ruleset.clone() {
+            // An old worker rejects the unknown identity mode instead of
+            // silently serving requests without the required restriction.
+            command.env(
+                WORKER_IDENTITY_POLICY_ENV,
+                format!("restricted-landlock:{}", fd.as_raw_fd()),
+            );
+            // SAFETY: only fcntl on a live descriptor in the forked child.
+            unsafe { command.pre_exec(move || clear_fd_cloexec(fd.as_ref())) };
+        }
         // The socketpair is CLOEXEC by default. Clear it only in the forked
         // worker so concurrent user process spawns cannot inherit this fd.
         // SAFETY: `pre_exec` installs a closure that runs in the forked child
@@ -935,6 +947,8 @@ pub(crate) enum FilesystemWorkerError {
     ResolveAccount(#[source] crate::identity::ResolveGuestAccountError),
     #[error("failed to assume filesystem worker identity: {0}")]
     AssumeIdentity(#[source] std::io::Error),
+    #[error("failed to confine filesystem worker: {0}")]
+    Confinement(#[source] std::io::Error),
     #[error("failed to create filesystem worker runtime: {0}")]
     CreateRuntime(#[source] std::io::Error),
     #[cfg(feature = "telemetry")]
@@ -962,9 +976,19 @@ pub(crate) fn run_from_environment() -> Result<bool, FilesystemWorkerError> {
         .map_err(FilesystemWorkerError::InvalidFd)?;
     let policy = std::env::var(WORKER_IDENTITY_POLICY_ENV)
         .map_err(FilesystemWorkerError::MissingIdentityPolicy)?;
-    let policy = crate::IdentityPolicy::parse(&policy)
-        .map_err(FilesystemWorkerError::InvalidIdentityPolicy)?;
-    run_worker(user, raw_fd, policy)?;
+    let (policy, ruleset) = if let Some(fd) = policy.strip_prefix("restricted-landlock:") {
+        (
+            crate::IdentityPolicy::Restricted,
+            Some(fd.parse().map_err(FilesystemWorkerError::InvalidFd)?),
+        )
+    } else {
+        (
+            crate::IdentityPolicy::parse(&policy)
+                .map_err(FilesystemWorkerError::InvalidIdentityPolicy)?,
+            None,
+        )
+    };
+    run_worker(user, raw_fd, policy, ruleset)?;
     Ok(true)
 }
 
@@ -972,6 +996,7 @@ fn run_worker(
     user: GuestUserName,
     raw_fd: RawFd,
     policy: crate::IdentityPolicy,
+    ruleset: Option<RawFd>,
 ) -> Result<(), FilesystemWorkerError> {
     if policy == crate::IdentityPolicy::Restricted {
         // capset and no_new_privs affect only the calling thread. Dispatch must
@@ -1001,6 +1026,10 @@ fn run_worker(
     account
         .assume_process_credentials(policy)
         .map_err(FilesystemWorkerError::AssumeIdentity)?;
+    if let Some(fd) = ruleset {
+        crate::confinement::restrict(fd).map_err(FilesystemWorkerError::Confinement)?;
+        nix::unistd::close(fd).map_err(|error| FilesystemWorkerError::Confinement(error.into()))?;
+    }
 
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()

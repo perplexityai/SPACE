@@ -138,6 +138,17 @@ impl ExecutionService {
             &working_dir,
             &progress,
         )?;
+        #[cfg(target_os = "linux")]
+        if let Some(rules) = &self.inner.confinement {
+            // Attached helpers (including SFTP) have a separate entry point,
+            // not the confined filesystem worker protocol.
+            if executable.is_some() {
+                return Err(Status::permission_denied(
+                    "attached workers disabled under confinement",
+                ));
+            }
+            rules.configure(&mut command)?;
+        }
         Ok(AttachedCommand {
             command,
             _executable: executable,

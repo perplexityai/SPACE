@@ -20,6 +20,36 @@ upgrading, including configuration literals and exhaustive error matches. The
 crate APIs. A stable external API, including supported configuration construction
 and error evolution, requires a separate crate-level policy before stabilization.
 
+## Optional Linux confinement
+
+Set `ExecutionServiceConfig::confinement` to apply one fixed profile to a
+service and its identity workers. It requires restricted non-root identities
+and Landlock ABI 3 or newer (including truncate). An absent profile keeps
+existing behavior; a present profile with empty grants denies program launches
+and opening files for read or write. Failure to prepare the ruleset fails construction.
+Failure to enter it prevents the child from executing or the worker from
+serving. Use a matching worker: older workers reject the new identity mode.
+
+- Use absolute paths that exist at startup. Grants are additive: a read-only
+  child cannot narrow a writable parent. Protect the guest filesystem, grant
+  roots and symlink targets during startup and on restart. The kernel binds
+  grants to objects, not future replacements at the same path.
+- Grant reads for executables, shared libraries and runtime data. Grant
+  execution separately for each program and its ELF or script interpreter.
+  Initial launches require an exact path, with no PATH search. Descendants
+  inherit kernel restrictions, not the launcher's string comparison.
+- File contents and mutations go through confined workers. Metadata, listing,
+  watch creation and change tracking are unavailable under this profile, as
+  are attached helper processes such as SFTP. Login shells need their own
+  execute grant. The supervisor does not enter the ruleset.
+
+This trusts the guest kernel, daemon, worker and launcher. It does not confine
+unrelated services, revoke open descriptors, hide all metadata, filter network
+traffic or authorize code interpreted by an allowed program. A loader or
+interpreter can run code it can read; keep executable inputs and libraries
+outside writable trees. Changing a profile requires replacing the service
+and draining old workloads. Existing processes cannot acquire new grants.
+
 ## Guest process requirements
 
 - Linux identity workers require `ExecutionServiceConfig::worker_executable`.
