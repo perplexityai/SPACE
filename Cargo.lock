@@ -8926,8 +8926,12 @@ version = "0.8.4"
 dependencies = [
  "futures-util",
  "hyper-util",
+ "pplx-space-execution-spec",
+ "pplx-space-guest-config",
  "pplx-space-openshell-protocol",
  "pplx-space-spaced-guest-protocol",
+ "pplx-space-template-model",
+ "serde",
  "serde_json",
  "socket2",
  "tempfile",

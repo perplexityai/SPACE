@@ -180,6 +180,7 @@ py_library(
         "scenarios/native_contract_file_operations_match_on_the_data_plane.py",
         "scenarios/native_contract_file_upload_admission_429.py",
         "scenarios/native_contract_file_write_size_boundary_on_the_data_plane.py",
+        "scenarios/native_contract_guest_confinement.py",
         "scenarios/native_contract_permanent_command_error.py",
         "scenarios/native_contract_tenant_isolation.py",
         "scenarios/native_contract_token_scope.py",
