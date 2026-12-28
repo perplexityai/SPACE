@@ -11,6 +11,7 @@ use std::thread;
 use std::time::{Duration, SystemTime};
 
 use nix::libc;
+use nix::sys::statfs::{BTRFS_SUPER_MAGIC, FsType, statfs};
 use nix::sys::statvfs::statvfs;
 use pplx_space_disk_record::{
     Layer, MAX_NAME_BYTES, SIDE_FILE_PREFIX as SIDE, WriteFile, layer_file_name, may_name_file,
@@ -46,17 +47,32 @@ const AGAIN: Duration = Duration::from_millis(100);
 const AGAIN_AT_MOST: Duration = Duration::from_secs(2);
 
 /// The bytes that running fetches of this process are still to write, one
-/// count for each file system. They are not free for another fetch.
+/// count for each key of [`count_key`]. They are not free for another fetch.
 ///
 /// Each count has its own lock, which is held over the look at the disk: a
-/// disk that hangs there holds back only the fetches of its own file system.
+/// disk that hangs there holds back only the fetches of its own count.
 /// The lock of the map is held only to get a count.
 static PROMISED: LazyLock<Mutex<HashMap<u64, Arc<Mutex<u64>>>>> = LazyLock::new(Mutex::default);
 
-/// The count of the file system with the device number `disk`.
-fn count_of(disk: u64) -> Arc<Mutex<u64>> {
+/// The key of the count that all btrfs folders share. No file system has this
+/// device number.
+const ONE_COUNT: u64 = 0;
+
+/// The key of the count for a folder with the device number `disk`, on a file
+/// system of the type `kind`. btrfs gives each subvolume a device number of
+/// its own while all of them share the free room, so the number does not tell
+/// its pools apart. A type that could not be read may be btrfs.
+fn count_key(disk: u64, kind: Option<FsType>) -> u64 {
+    match kind {
+        Some(kind) if kind != BTRFS_SUPER_MAGIC => disk,
+        _ => ONE_COUNT,
+    }
+}
+
+/// The count under `key`.
+fn count_of(key: u64) -> Arc<Mutex<u64>> {
     let mut counts = PROMISED.lock().unwrap_or_else(PoisonError::into_inner);
-    Arc::clone(counts.entry(disk).or_default())
+    Arc::clone(counts.entry(key).or_default())
 }
 
 fn lock(count: &Mutex<u64>) -> MutexGuard<'_, u64> {
@@ -71,19 +87,21 @@ struct Promise {
 }
 
 impl Promise {
-    /// Promises `bytes` when they, the reserve and the other promises on the
-    /// folder's file system fit.
+    /// Promises `bytes` when they, the reserve and the other promises in the
+    /// folder's count fit.
     fn take(folder: &Path, bytes: u64, reserve: u64) -> Result<Self, FetchError> {
         let disk = fs::metadata(folder)
             .map_err(|error| FetchError::Folder(error.kind()))?
             .dev();
-        Self::take_on(disk, bytes, reserve, || {
+        let kind = statfs(folder).ok().map(|found| found.filesystem_type());
+        Self::take_on(count_key(disk, kind), bytes, reserve, || {
             let room = statvfs(folder).map_err(io::Error::from)?;
             Ok(room.blocks_available().saturating_mul(room.fragment_size()))
         })
     }
 
-    /// [`Self::take`], with `free` as the look at the file system `disk`.
+    /// [`Self::take`], with the key of the count and `free` as the look at
+    /// the disk.
     fn take_on(
         disk: u64,
         bytes: u64,
@@ -972,6 +990,8 @@ mod tests {
     use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
     use std::thread::JoinHandle;
 
+    use nix::sys::statfs::EXT4_SUPER_MAGIC;
+
     use super::*;
 
     const LONG: Duration = Duration::from_secs(10);
@@ -1034,5 +1054,27 @@ mod tests {
         assert_eq!(ended.recv_timeout(LONG), Ok(Err(refused)));
         second.join().expect("the second thread");
         drop(taking.join().expect("the first thread"));
+    }
+
+    #[test]
+    fn btrfs_folders_of_two_device_numbers_share_one_count() {
+        let btrfs = Some(BTRFS_SUPER_MAGIC);
+        let ext4 = Some(EXT4_SUPER_MAGIC);
+        // Device numbers that no file system of this process has.
+        let (one, two) = (u64::MAX - 10, u64::MAX - 11);
+        let take = |disk, kind| Promise::take_on(count_key(disk, kind), 60, 0, || Ok(100));
+        let refused = Err(FetchError::NoRoom {
+            need: 120,
+            promised: 60,
+            free: 100,
+        });
+        let first = take(one, btrfs).expect("60 of 100 bytes");
+        assert_eq!(take(two, btrfs).map(drop), refused);
+        // A type that cannot be read may be btrfs.
+        assert_eq!(take(two, None).map(drop), refused);
+        // Another type keeps a count for each device number.
+        let other = take(two, ext4).expect("its own count");
+        assert_eq!(take(one, ext4).map(drop), Ok(()));
+        drop((first, other));
     }
 }

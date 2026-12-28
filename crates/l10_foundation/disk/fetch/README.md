@@ -119,10 +119,11 @@ Not covered:
 Not proven:
 
 - No run on a real device or with a real source.
-- The promised bytes are counted in one process only, for each device number on
-  its own. That is not always one pool of free room: btrfs counts its subvolumes
-  apart, so fetches into two of them can be promised the same bytes, and one can
-  then fail for lack of room.
+- The promised bytes are counted in one process only. All btrfs folders, and
+  those whose file system type cannot be read, share one count, since btrfs
+  gives its subvolumes device numbers of their own. Other folders have a count
+  for each device number. Other file systems that share one pool of free room
+  are still counted apart.
 - How long the writes and syncs that a drop waits for take on a real disk.
 - The link that is tried is for one file: a refusal that holds for another file
   alone is seen only after its read.
