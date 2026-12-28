@@ -1311,6 +1311,10 @@ impl SandboxController {
             || req.disk_mib.is_some()
             || req.node_pool.is_some()
             || req.gpu_count.is_some_and(|count| count > 0)
+            || req
+                .guest_config
+                .as_ref()
+                .is_some_and(|c| c.has_confinement())
         {
             return AdmissionPoolPlan::Ineligible;
         }
@@ -1542,6 +1546,11 @@ impl SandboxController {
             )?;
         }
         if let Some(guest_config) = req.guest_config.as_ref() {
+            if guest_config.has_confinement() {
+                return Err(ControllerError::bad_request(
+                    "sandbox confinement requires a qualified guest release",
+                ));
+            }
             pplx_space_guest_config::admit_guest_config(
                 guest_config,
                 pplx_space_guest_config::create_environment(runtime),
