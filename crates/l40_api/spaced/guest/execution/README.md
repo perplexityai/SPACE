@@ -30,7 +30,7 @@ levels require restricted non-root identities and a matching worker. Older
 workers reject the new launch modes.
 
 Both modes use [the policy decision crate](../../../../l10_foundation/policy/decision)
-for explicit requests. It checks the exact initial executable and absolute
+for explicit requests. It checks the initial executable and absolute
 file paths, including every batch entry and both sides of a rename, before
 dispatch. A denied path leaves earlier entries untouched. The check is lexical:
 the worker must still enforce the open or mutation. A later filesystem error
@@ -64,8 +64,15 @@ service lifetime. Mkdir, remove and rename are refused in this mode.
   roots and symlink targets during startup and on restart. Landlock binds
   grants to objects, not future replacements at the same path.
 - Grant reads for executables, shared libraries and runtime data. Grant
-  execution separately for each program and its ELF or script interpreter.
-  Initial launches require an exact path, with no PATH search. Under Landlock descendants
+  execution separately for programs and their ELF or script interpreters.
+  Use `execute` (`--execute`) for exact regular files. Use `execute_roots`
+  (`--execute-root`) for a file or an entire directory, including programs
+  added later. Supply the real path: executable roots reject symlink components.
+  A writable executable tree lets its writers supply new programs. In RPC-only
+  mode the child rejects symlinks on a tree-authorized path before exec.
+  This check and exec are separate: keep the tree immutable. Only a separately
+  named exact program may use a trusted alias. Use required mode for untrusted workloads.
+  Initial launches require an absolute path, with no PATH search. Under Landlock descendants
   inherit kernel restrictions, not the launcher's string comparison.
 - File contents and mutations go through confined workers. Metadata, listing,
   watch creation and change tracking are unavailable under this profile, as
@@ -131,7 +138,9 @@ ordered limits on retries.
 
 Only enable per-launch limits on routes whose minimum versions preserve
 `StartRequest.confinement` across every hop, including the manager and host.
-Older intermediaries can silently discard the field. The host checks guest
+The same prerequisite applies to `execute_roots` on both configuration and
+launch. Older peers can silently discard those grants, narrowing access;
+the acknowledgement does not echo individual grants. The host checks guest
 support on the dispatch connection; this cannot detect an older host.
 Disable confined traffic before rolling back to an incompatible version.
 Starts without limits and standalone file operations use the sandbox

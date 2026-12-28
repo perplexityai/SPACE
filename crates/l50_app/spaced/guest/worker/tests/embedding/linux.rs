@@ -184,15 +184,22 @@ async fn confined_tree(root: &std::path::Path, executable: WorkerExecutable) {
     std::os::unix::fs::symlink(root, allowed.join("outside")).unwrap();
     // A distinct inode even if sh and true are applets of one binary.
     std::fs::copy("/bin/true", allowed.join("other")).unwrap();
+    let tools = root.join("tools");
+    std::fs::create_dir(&tools).unwrap();
+    let tool = tools.join("tool");
+    std::fs::copy("/bin/true", &tool).unwrap();
+    let outside_tool = tools.join("outside");
+    std::os::unix::fs::symlink(allowed.join("other"), &outside_tool).unwrap();
     let mut limits = Confinement {
         landlock: LandlockPolicy::Required,
         read_only: ["/bin/sh", "/lib", "/lib64", "/usr/lib"]
             .into_iter()
             .map(std::path::PathBuf::from)
             .filter(|path| path.exists())
-            .chain([readable.clone()])
+            .chain([readable.clone(), tools.clone()])
             .collect(),
         read_write: vec![allowed.clone(), exact.clone(), linked.join("exact")],
+        execute_roots: vec![tools.clone()],
         // The ELF interpreter also needs execute permission.
         execute: [
             "/bin/sh",
@@ -239,6 +246,20 @@ async fn confined_tree(root: &std::path::Path, executable: WorkerExecutable) {
         Err(error) => panic!("confined service: {error}"),
     };
     limits.landlock = LandlockPolicy::BestEffort;
+    let alias = root.join("tool-alias");
+    std::os::unix::fs::symlink(&tools, &alias).unwrap();
+    for exact in [true, false] {
+        let mut profile = limits.clone();
+        if exact {
+            profile.execute.push(tools.clone());
+        } else {
+            profile.execute_roots.push(alias.clone());
+        }
+        assert!(matches!(
+            ExecutionService::with_config(CancellationToken::new(), fixed_config(profile)),
+            Err(CreateExecutionServiceError::Confinement(_))
+        ));
+    }
     let mut invalid = limits.clone();
     invalid.read_only.push(root.join("missing"));
     assert!(matches!(
@@ -255,6 +276,7 @@ async fn confined_tree(root: &std::path::Path, executable: WorkerExecutable) {
             read_only: paths(&profile.read_only),
             read_write: paths(&profile.read_write),
             execute: paths(&profile.execute),
+            execute_roots: paths(&profile.execute_roots),
             allow_rpc_only: true,
         }
     };
@@ -433,6 +455,9 @@ async fn confined_tree(root: &std::path::Path, executable: WorkerExecutable) {
         })
     };
     let check_processes = async |service: &ExecutionService| {
+        let alias = start(vec![outside_tool.display().to_string()], "outside-tool");
+        assert!(matches!(Process::start(service, alias).await,
+            Err(error) if error.code() == tonic::Code::PermissionDenied));
         let refused = Process::start(service, start(vec!["/bin/true".into()], "blocked")).await;
         assert!(matches!(refused, Err(error) if error.code() == tonic::Code::PermissionDenied));
         let mut override_start = start(vec!["/bin/sh".into()], "tree");
@@ -470,6 +495,7 @@ async fn confined_tree(root: &std::path::Path, executable: WorkerExecutable) {
         (read line < allowed/alias) && exit 2
         (echo changed > denied) && exit 3
         allowed/other && exit 4
+        tools/tool || exit 7
         echo success > allowed/result
     "#
             }
@@ -581,6 +607,38 @@ async fn confined_tree(root: &std::path::Path, executable: WorkerExecutable) {
     );
     eprintln!("testing guest confinement: {expected:?}");
     check_files(&service).await;
+    // A sandbox tree authorizes a direct launch. A launch can narrow it to
+    // this regular file without granting the rest of the tree.
+    let mut one_tool = wire(&limits);
+    one_tool.execute_roots = vec![tool.display().to_string()];
+    let link = tools.join("alias");
+    std::os::unix::fs::symlink(&tool, &link).unwrap();
+    let mut linked_tool = one_tool.clone();
+    linked_tool.execute.push(link.display().to_string());
+    let mut probe = start(vec![tool.display().to_string()], "linked_tool-grant");
+    probe.get_mut().confinement = Some(LaunchConfinement {
+        expected: Some(ack.clone()),
+        limits: Some(linked_tool),
+    });
+    assert!(matches!(service.start(probe).await,
+        Err(error) if error.code() == tonic::Code::FailedPrecondition));
+    let mut request = start(vec![tool.display().to_string()], "one-tool");
+    request.get_mut().confinement = Some(LaunchConfinement {
+        expected: Some(ack.clone()),
+        limits: Some(one_tool),
+    });
+    let events = service.start(request).await.unwrap().into_inner();
+    let exit = events
+        .filter_map(|event| async move {
+            match event.unwrap().event {
+                Some(Event::Exit(exit)) => exit.outcome,
+                _ => None,
+            }
+        })
+        .boxed()
+        .next()
+        .await;
+    assert!(matches!(exit, Some(Outcome::Exited(status)) if status.exit_code == 0));
     // Remove one base read, narrow the output tree to read-only, and try
     // granting a file and executable that the base never authorized.
     limits
@@ -589,6 +647,7 @@ async fn confined_tree(root: &std::path::Path, executable: WorkerExecutable) {
     limits.read_only.push(allowed.clone());
     limits.read_write = vec![denied.clone()];
     limits.execute.push("/bin/true".into());
+    limits.execute_roots.clear();
     let mut narrower = wire(&limits);
     narrower.read_write.clear();
     narrower.execute.retain(|path| path != "/bin/true");
@@ -605,6 +664,7 @@ async fn confined_tree(root: &std::path::Path, executable: WorkerExecutable) {
             (read line < readable) && exit 2
             (echo changed > allowed/result) && exit 3
             (read line < denied) && exit 4
+            tools/tool && exit 5
             exit 0
         "#
         }
@@ -645,6 +705,10 @@ async fn confined_tree(root: &std::path::Path, executable: WorkerExecutable) {
         );
 
         let limited = service.restrict_launch(limits.clone()).unwrap();
+        assert!(
+            matches!(service.start_restricted(&limited, start(vec![tool.display().to_string()], "limited")).await,
+                Err(error) if error.code() == tonic::Code::PermissionDenied)
+        );
         assert_eq!(limited.confinement_level(), expected);
         assert!(
             matches!(service.start_restricted(&limited, start(vec!["/bin/true".into()], "limited")).await,
@@ -689,6 +753,12 @@ async fn confined_tree(root: &std::path::Path, executable: WorkerExecutable) {
         service.start(tonic::Request::new(request))
     };
     let mut stale = ack.clone();
+    let mut outside_tree = narrower.clone();
+    outside_tree.execute_roots.push(root.display().to_string());
+    assert!(
+        matches!(attempt(Some(ack.clone()), Some(outside_tree)).await,
+        Err(e) if e.code() == tonic::Code::PermissionDenied)
+    );
     let mut linked_grant = narrower.clone();
     linked_grant
         .read_only

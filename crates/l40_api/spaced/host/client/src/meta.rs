@@ -79,8 +79,9 @@ impl SpacedHostClient {
         ssh: Option<proto::SshAccessConfig>,
         generation: u64,
     ) -> Result<proto::ConfigureGuestResponse, tonic::Status> {
-        self.apply_guest(privilege_elevation, ssh, generation, None)
-            .await
+        // Wake can replay an upgrade and restore in one future. Keep the
+        // profile-bearing RPC out of that stack even for access-only calls.
+        Box::pin(self.apply_guest(privilege_elevation, ssh, generation, None)).await
     }
 
     /// Configure a fresh managed guest. No missing or weaker acknowledgement

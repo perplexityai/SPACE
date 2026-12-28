@@ -46,8 +46,20 @@ fn match_components_and_exact_program_spelling() {
             Err(InvalidRule::InvalidPath)
         );
     }
+    let mut tree = PathPolicy::default();
+    tree.add(Execute, Tree, dir, Allow).unwrap();
+    assert_eq!(tree.evaluate(Execute, dir.join("nested/tool")), Allow);
+    assert_eq!(tree.evaluate(Execute, format!("{root}ary/tool")), Deny);
+    assert_eq!(tree.evaluate(Execute, dir.join("../other")), Deny);
+    assert_eq!(tree.evaluate(Read, dir.join("tool")), Deny);
     assert_eq!(
-        policy.add(Execute, Tree, dir, Allow),
-        Err(InvalidRule::ExecutableTree)
+        tree.restrict(&policy).evaluate(Execute, dir.join("tool")),
+        Allow
     );
+    assert_eq!(
+        tree.restrict(&policy).evaluate(Execute, dir.join("other")),
+        Deny
+    );
+    tree.add(Execute, Exact, dir.join("tool"), Deny).unwrap();
+    assert_eq!(tree.evaluate(Execute, dir.join("./tool")), Deny);
 }

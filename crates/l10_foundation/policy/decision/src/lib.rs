@@ -58,8 +58,6 @@ pub enum Target {
 pub enum InvalidRule {
     #[error("expected an absolute path without parent traversal or NUL")]
     InvalidPath,
-    #[error("execution requires an exact program path")]
-    ExecutableTree,
 }
 
 #[derive(Clone, Debug)]
@@ -96,9 +94,6 @@ impl PathPolicy {
         let path = path.into();
         if !valid_path(&path) {
             return Err(InvalidRule::InvalidPath);
-        }
-        if action == Action::Execute && target == Target::Tree {
-            return Err(InvalidRule::ExecutableTree);
         }
         self.rules.push(Rule {
             action,
