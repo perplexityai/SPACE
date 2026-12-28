@@ -22,16 +22,17 @@ pub const SERVICE_NAME: &str = "space-spaced-guest";
 
 /// Everything [`run`] needs from the process that hosts it.
 ///
-/// `spaced-svc` takes no flags beyond `--version`, so the deployed binary
-/// passes the default: the guest daemon is configured by the environment the
-/// microVM boots it in, and reading that environment stays here with the code
-/// that acts on it. The override exists for a host that already knows which
+/// The daemon derives sockets from its environment by default. The
+/// override exists for a host that already knows which
 /// sockets the service should bind, which is how the in-process signal test
 /// and an embedding `main` reach the service.
 #[derive(Clone, Debug, Default)]
 pub struct SpacedGuestRunConfig {
     /// Service configuration to serve. `None` derives it from the environment.
     pub service_config: Option<SpacedGuestServiceConfig>,
+    /// Trusted launcher policy, independent of request and sandbox environments.
+    #[cfg(target_os = "linux")]
+    pub confinement: Option<super::Confinement>,
 }
 
 /// Why the guest daemon returned without a clean shutdown.
@@ -155,7 +156,12 @@ pub async fn serve(
             config
         }
     };
-    let service = SpacedGuestService::with_config(shutdown.clone(), service_config)?;
+    let service = SpacedGuestService::with_launch_config(
+        shutdown.clone(),
+        service_config,
+        #[cfg(target_os = "linux")]
+        config.confinement,
+    )?;
     // systemd already ordered spaced.service after local-fs.target. The remaining
     // required readiness edge is binding the bridge-guest command listener; the
     // server marks SPACE-ready immediately after that bind succeeds, and only

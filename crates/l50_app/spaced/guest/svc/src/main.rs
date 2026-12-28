@@ -26,6 +26,26 @@ struct Cli {
     #[arg(long = "hold-cgroup", hide = true)]
     hold_cgroup: bool,
 
+    /// Require Landlock and restricted non-root identities for this daemon.
+    #[cfg(target_os = "linux")]
+    #[arg(long, conflicts_with_all = ["hold_cgroup", "select", "initialize_update"])]
+    confine: bool,
+
+    /// Grant read access to a file or directory tree (repeatable).
+    #[cfg(target_os = "linux")]
+    #[arg(long, requires = "confine", value_name = "PATH")]
+    read_only: Vec<std::path::PathBuf>,
+
+    /// Grant read and write access to a file or directory tree (repeatable).
+    #[cfg(target_os = "linux")]
+    #[arg(long, requires = "confine", value_name = "PATH")]
+    read_write: Vec<std::path::PathBuf>,
+
+    /// Grant execution of one absolute program path (repeatable).
+    #[cfg(target_os = "linux")]
+    #[arg(long, requires = "confine", value_name = "PATH")]
+    execute: Vec<std::path::PathBuf>,
+
     /// Select the committed or single-trial release before systemd starts us.
     #[cfg(target_os = "linux")]
     #[arg(long, hide = true, conflicts_with = "hold_cgroup")]
@@ -55,10 +75,22 @@ struct Cli {
 
 #[cfg(unix)]
 impl From<Cli> for SpacedGuestRunConfig {
-    fn from(_cli: Cli) -> Self {
-        // The guest daemon takes no flags: the microVM's environment is its
-        // configuration, and the library reads it.
-        Self::default()
+    fn from(cli: Cli) -> Self {
+        #[cfg(target_os = "linux")]
+        let confinement = cli
+            .confine
+            .then_some(pplx_space_spaced_guest_server::Confinement {
+                read_only: cli.read_only,
+                read_write: cli.read_write,
+                execute: cli.execute,
+            });
+        #[cfg(not(target_os = "linux"))]
+        let _ = cli;
+        Self {
+            service_config: None,
+            #[cfg(target_os = "linux")]
+            confinement,
+        }
     }
 }
 
