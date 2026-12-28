@@ -114,7 +114,7 @@ pub(crate) fn run(
 pub(crate) fn now() -> Instant {
     #[cfg(test)]
     {
-        Instant::now() + tests::ahead()
+        tests::held().unwrap_or_else(Instant::now) + tests::ahead()
     }
     #[cfg(not(test))]
     {

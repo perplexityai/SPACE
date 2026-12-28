@@ -12,7 +12,7 @@ use tempfile::TempDir;
 use super::*;
 use crate::{
     Asked, NewWriteFile, ReadBack, Served, Tool, bounded,
-    child::tests::{move_clock_to, sleeper, stand_in, state, tool, wait_for},
+    child::tests::{hold_clock, move_clock_to, sleeper, stand_in, state, tool, wait_for},
     superblock,
 };
 
@@ -558,6 +558,7 @@ fn helper_wanted(time_limit: Duration) -> Wanted {
 
 #[test]
 fn a_helper_gets_the_make_as_asked_and_a_serve_changed_meanwhile_is_not_made() {
+    hold_clock();
     let wanted = helper_wanted(Duration::from_secs(9));
     let served = std::cell::Cell::new(Some(SERVED));
     let made = crate::make_in_helper(
@@ -624,6 +625,7 @@ fn the_time_limit_of_a_helper_make_reads_back_in_range() {
             Duration::from_millis(1),
         ),
     ];
+    hold_clock();
     for (wanted, limit, read) in cases {
         let mut seen = None;
         // The short limit has passed by the answer, so the result is not looked at.
@@ -774,4 +776,57 @@ fn a_held_tool_of_a_helper_is_still_running_until_the_helper_exits() {
     assert!(!tool.child_ended());
     gone.store(true, std::sync::atomic::Ordering::Relaxed);
     assert!(tool.child_ended());
+}
+
+#[test]
+fn a_go_read_after_the_deadline_is_no_go() {
+    let dir = tempfile::tempdir().unwrap();
+    let go = dir.path().join("go");
+    crate::tell_helper(&go, true).unwrap();
+    assert!(!crate::helper::told_to_write(&go, Instant::now()));
+}
+
+#[test]
+fn a_helper_is_not_started_once_the_first_ask_used_up_the_limit() {
+    let limit = Duration::from_secs(5);
+    let made = crate::make_in_helper(
+        helper_file(),
+        helper_wanted(limit),
+        || {
+            move_clock_to(crate::child::now() + limit);
+            Some(SERVED)
+        },
+        |_| panic!("a helper was started after the limit"),
+    );
+    assert!(
+        matches!(made, Err(MkfsError::TimedOut(Tool::Mke2fs))),
+        "{made:?}"
+    );
+}
+
+#[test]
+fn a_helper_gets_only_what_is_left_of_the_limit() {
+    let mut asked = 0;
+    let mut seen = None;
+    let made = crate::make_in_helper(
+        helper_file(),
+        helper_wanted(Duration::from_secs(60)),
+        || {
+            asked += 1;
+            if asked == 1 {
+                move_clock_to(crate::child::now() + Duration::from_secs(40));
+            }
+            Some(SERVED)
+        },
+        |call| {
+            let parsed = crate::helper::parse(&call.args);
+            seen = parsed.map(|(_, wanted)| (call.limit, wanted.time_limit));
+            Ok(Made { blocks: 1 })
+        },
+    );
+    assert!(made.is_ok(), "{made:?}");
+    let (runner, helper) = seen.unwrap();
+    let left = Duration::from_secs(10)..=Duration::from_secs(20);
+    assert!(left.contains(&runner), "{runner:?}");
+    assert!(left.contains(&helper), "{helper:?}");
 }

@@ -77,6 +77,21 @@ thread_local! {
     static AHEAD: Cell<Duration> = const { Cell::new(Duration::ZERO) };
 }
 
+thread_local! {
+    static HELD: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
+/// Where this thread's deadline clock stands still, if it does.
+pub(super) fn held() -> Option<Instant> {
+    HELD.get()
+}
+
+/// Stops this thread's deadline clock, so that a test can compare what is left
+/// of a limit exactly.
+pub(crate) fn hold_clock() {
+    HELD.set(Some(Instant::now()));
+}
+
 /// How far this thread's deadline clock was moved on.
 pub(super) fn ahead() -> Duration {
     AHEAD.get()

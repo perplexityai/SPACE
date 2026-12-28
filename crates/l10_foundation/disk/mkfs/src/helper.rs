@@ -49,11 +49,12 @@ pub fn tell_helper(go: &Path, write: bool) -> io::Result<()> {
     file.write_all(said)
 }
 
-/// Waits for the answer to an ask. All but a whole go before `deadline` is a no.
+/// Waits for the answer to an ask. All but a whole go read before `deadline` is
+/// a no.
 pub(crate) fn told_to_write(go: &Path, deadline: Instant) -> bool {
     loop {
         match fs::read(go) {
-            Ok(said) if said == GO => return true,
+            Ok(said) if said == GO => return child::now() < deadline,
             Ok(said) if said == NO => return false,
             _ if Instant::now() >= deadline => return false,
             _ => thread::sleep(ASK_POLL),
@@ -104,6 +105,9 @@ pub struct HelperCall {
 /// [`NewWriteFile::served`] then. This function cannot check that answer.
 /// Without one the other process writes nothing and fails at its limit.
 ///
+/// The limit in [`HelperCall`] is what is left of the whole limit after the first
+/// ask. When nothing is left, `run` is not called.
+///
 /// # Errors
 ///
 /// As [`make_file_system`].
@@ -122,7 +126,18 @@ pub fn make_in_helper(
     };
     let deadline = child::now() + wanted.time_limit.min(MAX_TIME_LIMIT);
     ask(Asked::BeforeMake)?;
-    let made = run(call(&file, &wanted))?;
+    let left = deadline.saturating_duration_since(child::now());
+    if left.is_zero() {
+        return Err(MkfsError::TimedOut(Tool::Mke2fs));
+    }
+    let time_limit = left;
+    let made = run(call(
+        &file,
+        &Wanted {
+            time_limit,
+            ..wanted
+        },
+    ))?;
     ask(Asked::BeforeMade)?;
     // The limit is for the whole call: a late answer makes nothing "made".
     if child::now() >= deadline {
@@ -235,10 +250,12 @@ fn answer(line: &str) {
     }
 }
 
-/// What a helper said: `None` until it has said a whole line. `exited` says,
+/// What a helper said: `None` until it has said a whole line. A helper that is
+/// gone and still reads as `None` has failed. `exited` says,
 /// without blocking, whether the helper's process is gone. It is kept only for a
 /// helper whose tool still holds the device, which reads as
-/// [`MkfsError::NotKnownStillRunning`] until then.
+/// [`MkfsError::NotKnownStillRunning`] until then. A helper that was killed or
+/// died is no proof that its tool let go of the device.
 #[must_use]
 pub fn helper_answer(
     said: &[u8],
