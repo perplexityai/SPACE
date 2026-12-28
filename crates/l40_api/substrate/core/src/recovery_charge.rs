@@ -58,6 +58,19 @@ pub struct ActivationAdmissionRejection {
     pub(super) message: String,
     pub(super) retry_after: Option<Duration>,
     pub(super) kind: ActivationRejectionKind,
+    pub(super) precheck_state: Option<PrecheckBucketState>,
+}
+
+/// What a shedding [`ActivationAdmission::precheck`] read, handed back to
+/// [`ActivationAdmission::record_precheck_refusal`] so the refusal meters
+/// the same gauges a refused charge does.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PrecheckBucketState {
+    /// The eligible-node count the empty-cluster guard read; `None` when
+    /// the substrate couldn't say.
+    pub eligible_nodes: Option<u64>,
+    /// The bucket's tokens at the peek.
+    pub tokens: f64,
 }
 
 impl ActivationAdmissionRejection {
@@ -70,7 +83,14 @@ impl ActivationAdmissionRejection {
             message,
             retry_after,
             kind,
+            precheck_state: None,
         }
+    }
+
+    /// Attach what the shedding pre-check read, for its metering.
+    pub fn with_precheck_state(mut self, state: PrecheckBucketState) -> Self {
+        self.precheck_state = Some(state);
+        self
     }
 }
 
@@ -105,6 +125,27 @@ pub trait ActivationAdmission: Send + Sync {
     /// Whether any live cap is configured, so callers can skip the work they
     /// do only to feed a check (a pod-store scan, a record read).
     fn live_cap_configured(&self) -> bool;
+
+    /// Refuse when [`Self::admit`] would shed `class` right now, spending
+    /// nothing: the pre-check a restore runs before it writes a claim it would
+    /// only have to revert. Meters nothing; a caller that returns the refusal
+    /// meters it with [`Self::record_precheck_refusal`], and an admitted
+    /// pre-check still pays through [`Self::admit`]. The default admits.
+    fn precheck(&self, class: ActivationAdmissionClass) -> ActivationAdmissionFuture<'_> {
+        let _ = class;
+        Box::pin(std::future::ready(Ok(())))
+    }
+
+    /// Meter a [`Self::precheck`] refusal that ended its request, as the
+    /// rejected charge it stands in for. `state` is what the pre-check
+    /// attached with [`ActivationAdmissionRejection::with_precheck_state`].
+    fn record_precheck_refusal(
+        &self,
+        class: ActivationAdmissionClass,
+        state: Option<PrecheckBucketState>,
+    ) {
+        let _ = (class, state);
+    }
 }
 
 /// The kind of client an activation is for (RFC "Per-client admission
@@ -478,6 +519,28 @@ impl RecoveryCharge {
             })
     }
 
+    /// The non-spending pre-check of a Restore charge, for a caller about to
+    /// write a restore claim: `Some` refusal when [`Self::charge_restore_claim`]
+    /// would shed the claim right now. `None` unless this policy enforces a
+    /// charge with a configured limiter. The caller still decides whether the
+    /// refusal applies; [`RestorePrecheckRefusal::refuse`] meters and returns
+    /// it, and dropping it records nothing. An admitted pre-check still pays
+    /// through [`Self::charge_restore_claim`].
+    #[cfg(feature = "kubernetes")]
+    pub async fn precheck_restore_claim(&self) -> Option<RestorePrecheckRefusal> {
+        let (ChargeState::Enforce, Some(admission)) = (self.state, self.admission.as_ref()) else {
+            return None;
+        };
+        let rejection = admission
+            .precheck(ActivationAdmissionClass::Restore)
+            .await
+            .err()?;
+        Some(RestorePrecheckRefusal {
+            admission: Arc::clone(admission),
+            rejection,
+        })
+    }
+
     /// Charge a Restore activation for a freshly-won restore claim. No-op
     /// unless this policy enforces one with a configured limiter. Exactly
     /// the claim-winner pays: joining followers never call this, and a
@@ -533,6 +596,41 @@ impl RecoveryCharge {
             CapPolicy::Check,
             ActivationAttribution::inherit_unresolved(),
         )
+    }
+}
+
+/// A shed restore found by [`RecoveryCharge::precheck_restore_claim`],
+/// before its claim was written.
+#[cfg(feature = "kubernetes")]
+pub struct RestorePrecheckRefusal {
+    admission: Arc<dyn ActivationAdmission>,
+    rejection: ActivationAdmissionRejection,
+}
+
+#[cfg(feature = "kubernetes")]
+impl std::fmt::Debug for RestorePrecheckRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RestorePrecheckRefusal")
+            .field("rejection", &self.rejection)
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(feature = "kubernetes")]
+impl RestorePrecheckRefusal {
+    /// End the request with the refusal the charge would have returned,
+    /// metered as that rejected charge.
+    pub fn refuse(self) -> SubstrateError {
+        self.admission.record_precheck_refusal(
+            ActivationAdmissionClass::Restore,
+            self.rejection.precheck_state,
+        );
+        SubstrateError::AdmissionRejected {
+            retry_after: self.rejection.retry_after,
+            kind: self.rejection.kind,
+            live_cap: false,
+            message: self.rejection.to_string(),
+        }
     }
 }
 

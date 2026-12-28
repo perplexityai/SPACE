@@ -500,6 +500,65 @@ pub async fn claim_user_restore(
     Ok(claim_user_restore_checked(exec, id, ttl, tok, own_ttl, target).await?)
 }
 
+/// Whether [`claim_user_restore_checked_with_policy`] would claim the row
+/// fresh from `suspended` right now, the claim a refused charge would only
+/// revert. Reads the guards of that claim's `suspended` arm (no live restore
+/// lease, no active execution in `creating`/`created`/`recovering`/`running`
+/// updated within `execution_ownership_ttl_secs`, not pinned to a disk, no
+/// unsettled runtime-upgrade dispatch) and, given `policy_check`, the
+/// implicit-wake policy the claim checks first. Locks nothing, so a
+/// concurrent writer can change the answer before the caller acts on it.
+/// `false` for a missing row.
+///
+/// The one guard it leaves out is the commit-time capture-clock cutoff
+/// ([`RestoreClaimError::CaptureAheadOfClock`]): a row whose placement
+/// change or latest full-snapshot attempt is not yet behind the database
+/// clock reads as claimable, so a shed request for it gets the limiter's
+/// `429` where the claim would have failed with a retryable `503` lock
+/// contention. Both are retried, and the window is the clock skew between
+/// writers.
+///
+/// A caller can refuse a request it would shed before writing a claim; a
+/// `false` leaves the request to the claim, whose own guards decide.
+pub async fn user_restore_claimable_from_suspended(
+    executor: impl Executor<'_>,
+    sandbox_id: SandboxId,
+    execution_ownership_ttl_secs: i64,
+    policy_check: Option<ImplicitWakePolicyCheck>,
+) -> Result<bool, DbError> {
+    let policy: Option<sqlx::types::Json<pplx_space_auto_lifecycle::AutoLifecyclePolicy>> =
+        sqlx::query_scalar(sql!(
+            "SELECT auto_lifecycle_json
+               FROM sandboxes
+              WHERE id = $1
+                AND LOWER(TRIM(lifecycle)) = 'suspended'
+                AND (
+                  restore_lease_expires_at IS NULL
+                  OR restore_lease_expires_at <= NOW()
+                )
+                AND NOT EXISTS (
+                  SELECT 1
+                    FROM sandbox_k8s_executions e
+                   WHERE e.sandbox_id = sandboxes.id
+                     AND e.active
+                     AND e.state IN ('creating', 'created', 'recovering', 'running')
+                     AND e.updated_at > NOW() - make_interval(secs => $2)
+                )
+                AND current_local_artifact_kind IS DISTINCT FROM 'disk'
+                AND NOT EXISTS (
+                  SELECT 1
+                    FROM sandbox_runtime_upgrade_dispatches d
+                   WHERE d.sandbox_id = sandboxes.id
+                     AND d.settled_at IS NULL
+                )"
+        ))
+        .bind(sandbox_id)
+        .bind(execution_ownership_ttl_secs)
+        .fetch_optional(executor.into_sqlx())
+        .await?;
+    Ok(policy.is_some_and(|policy| policy_check.is_none_or(|check| check.allows(&policy.0))))
+}
+
 /// Take the restore lease of a markerless `restoring` row without moving its
 /// lifecycle, so a retry may re-drive it. Writes an **operation step** (the
 /// lease claim). Returns the claimed row, or `None` when the row isn't a
@@ -1153,3 +1212,6 @@ pub async fn observe_user_restores(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod claimable_tests;

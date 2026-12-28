@@ -34,7 +34,7 @@ pub(crate) use pplx_space_substrate::retry_after::{capacity_retry_after, jittere
 use pplx_space_substrate::{
     ActivationAdmission, ActivationAdmissionClass, ActivationAdmissionFuture,
     ActivationAdmissionRejection, ActivationRejectionKind, LiveCapFuture, NetworkSlotHeadroom,
-    UnscheduledPodBacklog, UnscheduledPodBacklogUnknown,
+    PrecheckBucketState, UnscheduledPodBacklog, UnscheduledPodBacklogUnknown,
 };
 
 #[cfg(any(test, feature = "test-support"))]
@@ -425,17 +425,7 @@ impl ClusterSandboxAdmission {
                     AdmissionRejectReason::RateLimited,
                     Some(remaining),
                 );
-                Err(ClusterAdmissionError {
-                    kind: ActivationRejectionKind::RateLimited,
-                    // Server-wide throttle, worded so a client can tell it apart
-                    // from the per-client concurrency limit: this one is not
-                    // caused by (nor fixable by) the client's own request rate.
-                    message: "Server rate limit: the sandbox platform is shedding \
-                              create/restore load to protect shared cluster capacity. \
-                              Not specific to your client — retry with backoff."
-                        .to_string(),
-                    retry_after: rate_limited_retry_after(remaining, self.config.refill_rps),
-                })
+                Err(self.rate_limited(remaining))
             }
             Err(error) => {
                 tracing::warn!(
@@ -455,12 +445,110 @@ impl ClusterSandboxAdmission {
     }
 }
 
+impl ClusterSandboxAdmission {
+    fn rate_limited(&self, remaining: f64) -> ClusterAdmissionError {
+        ClusterAdmissionError {
+            kind: ActivationRejectionKind::RateLimited,
+            // Server-wide throttle, worded so a client can tell it apart
+            // from the per-client concurrency limit: this one is not
+            // caused by (nor fixable by) the client's own request rate.
+            message: "Server rate limit: the sandbox platform is shedding \
+                      create/restore load to protect shared cluster capacity. \
+                      Not specific to your client — retry with backoff."
+                .to_string(),
+            retry_after: rate_limited_retry_after(remaining, self.config.refill_rps),
+        }
+    }
+
+    /// Refuse when [`Self::admit_activation`] would refuse `class` as
+    /// [`ActivationRejectionKind::RateLimited`] right now, taking no token.
+    /// Every other outcome of the charge admits here and is left to it: a
+    /// disabled limiter, a failed capacity probe or Redis error (both of
+    /// which the charge fails open on), a missing store, and an empty
+    /// cluster (which the charge refuses with its own error).
+    ///
+    /// Meters nothing: the caller decides whether the refusal ends its
+    /// request, and meters it with [`Self::record_precheck_refusal`] when it
+    /// does. An admitted pre-check is metered by the charge that follows.
+    pub async fn precheck_activation(
+        &self,
+        class: ClusterActivationClass,
+    ) -> Result<(), PrecheckShed> {
+        if !self.admission_enabled() {
+            return Ok(());
+        }
+        // The same probe the charge's empty-cluster guard reads, so a probe
+        // failure keeps the charge's fail-open. It's a node-cache read on
+        // Kubernetes, the one substrate that pre-checks.
+        let eligible_nodes = match self.substrate.eligible_start_node_count().await {
+            Ok(eligible_nodes) if !should_reject_empty(eligible_nodes, self.config.refill_rps) => {
+                eligible_nodes
+            }
+            Ok(_) | Err(_) => return Ok(()),
+        };
+        let Some(bucket) = self.bucket.as_ref() else {
+            return Ok(());
+        };
+        match bucket.peek(self.config.refill_rps, self.config.burst).await {
+            Ok(tokens) if tokens < 1.0 => Err(PrecheckShed {
+                error: self.rate_limited(tokens),
+                state: PrecheckBucketState {
+                    eligible_nodes,
+                    tokens,
+                },
+            }),
+            Ok(_) => Ok(()),
+            Err(error) => {
+                tracing::debug!(
+                    %error,
+                    operation_class = %class.metric_class(),
+                    "cluster activation admission pre-check store unavailable; admitting"
+                );
+                Ok(())
+            }
+        }
+    }
+
+    /// Meter a [`Self::precheck_activation`] refusal the caller returned, as
+    /// the rejected charge it stands in for: the same decision and the same
+    /// eligible-node, refill-rate and token gauges.
+    pub fn record_precheck_refusal(
+        &self,
+        class: ClusterActivationClass,
+        state: Option<PrecheckBucketState>,
+    ) {
+        if let Some(count) = state.and_then(|state| state.eligible_nodes) {
+            pplx_space_sandbox_metrics::admission::cluster_eligible_nodes(count);
+        }
+        pplx_space_sandbox_metrics::admission::cluster_refill_rps(self.config.refill_rps);
+        emit_decision(
+            class,
+            AdmissionDecision::Rejected,
+            AdmissionRejectReason::RateLimited,
+            state.map(|state| state.tokens),
+        );
+    }
+}
+
+/// A [`ClusterSandboxAdmission::precheck_activation`] shed: the refusal the
+/// charge would return, and what the pre-check read, for its metering.
+#[derive(Debug, thiserror::Error)]
+#[error("{error}")]
+pub struct PrecheckShed {
+    pub error: ClusterAdmissionError,
+    pub state: PrecheckBucketState,
+}
+
+fn cluster_class(class: ActivationAdmissionClass) -> ClusterActivationClass {
+    match class {
+        ActivationAdmissionClass::Cold => ClusterActivationClass::Cold,
+        ActivationAdmissionClass::Restore => ClusterActivationClass::Restore,
+    }
+}
+
 impl ActivationAdmission for ClusterSandboxAdmission {
     fn admit(&self, class: ActivationAdmissionClass) -> ActivationAdmissionFuture<'_> {
-        let class = match class {
-            ActivationAdmissionClass::Cold => ClusterActivationClass::Cold,
-            ActivationAdmissionClass::Restore => ClusterActivationClass::Restore,
-        };
+        let class = cluster_class(class);
         Box::pin(async move {
             self.admit_with_slot_check(class, false)
                 .await
@@ -472,6 +560,30 @@ impl ActivationAdmission for ClusterSandboxAdmission {
                     )
                 })
         })
+    }
+
+    fn precheck(&self, class: ActivationAdmissionClass) -> ActivationAdmissionFuture<'_> {
+        let class = cluster_class(class);
+        Box::pin(async move {
+            self.precheck_activation(class)
+                .await
+                .map_err(|PrecheckShed { error, state }| {
+                    ActivationAdmissionRejection::new(
+                        error.to_string(),
+                        Some(error.retry_after()),
+                        error.kind(),
+                    )
+                    .with_precheck_state(state)
+                })
+        })
+    }
+
+    fn record_precheck_refusal(
+        &self,
+        class: ActivationAdmissionClass,
+        state: Option<PrecheckBucketState>,
+    ) {
+        ClusterSandboxAdmission::record_precheck_refusal(self, cluster_class(class), state);
     }
 
     fn reserve_live(&self, client: ClientId, sandbox: SandboxId) -> LiveCapFuture<'_> {
