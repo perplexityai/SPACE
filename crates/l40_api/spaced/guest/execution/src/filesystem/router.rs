@@ -169,6 +169,27 @@ impl std::fmt::Debug for FilesystemHandle {
 }
 
 impl FilesystemHandle {
+    #[cfg(target_os = "linux")]
+    fn rpc_grants(&self) -> Option<&crate::confinement::RpcGrants> {
+        let Backend::Workers(pool) = &self.backend else {
+            return None;
+        };
+        match &pool.ruleset.as_ref()?.enforcement {
+            crate::confinement::Enforcement::Landlock(_) => None,
+            crate::confinement::Enforcement::RpcOnly(grants) => Some(grants),
+        }
+    }
+
+    fn require_tree_mutation(&self) -> Result<(), Status> {
+        #[cfg(target_os = "linux")]
+        if self.rpc_grants().is_some() {
+            return Err(Status::permission_denied(
+                "directory mutations and renames require Landlock",
+            ));
+        }
+        Ok(())
+    }
+
     // Landlock checks opens and mutations but not stat, readlink or
     // inotify registrations. Do not expose those RPCs under a profile.
     fn require_metadata_access(&self) -> Result<(), Status> {
@@ -445,6 +466,10 @@ impl FilesystemHandle {
             .transpose()
             .map_err(invalid_argument_status)?;
         let user = self.effective_user(open.user)?;
+        #[cfg(target_os = "linux")]
+        if let Some(grants) = self.rpc_grants() {
+            grants.write(&open.path)?;
+        }
         let key = if open.append {
             Some(require_idempotency_key(
                 open.idempotency_key,
@@ -1214,6 +1239,9 @@ impl Filesystem for FilesystemHandle {
             Backend::Workers(_) => {
                 let mut request = request.into_inner();
                 let user = request.user.take();
+                if let Some(grants) = self.rpc_grants() {
+                    grants.read(&request.path)?;
+                }
                 if let Some(stream) = self
                     .read_through_descriptor(user.clone(), request.clone())
                     .await?
@@ -1250,6 +1278,12 @@ impl Filesystem for FilesystemHandle {
             return Err(Status::invalid_argument("too many write_batch entries"));
         }
         let user = self.effective_user(request.user)?;
+        #[cfg(target_os = "linux")]
+        if let Some(grants) = self.rpc_grants() {
+            for entry in &request.entries {
+                grants.write(&entry.path)?;
+            }
+        }
         let key = if request.entries.iter().any(|entry| entry.append) {
             Some(require_idempotency_key(
                 request.idempotency_key,
@@ -1275,6 +1309,7 @@ impl Filesystem for FilesystemHandle {
         &self,
         request: Request<MkdirRequest>,
     ) -> Result<Response<MkdirResponse>, Status> {
+        self.require_tree_mutation()?;
         let _operation = self.lifecycle.admit()?;
         crate::payload::check_message(request.get_ref(), filesystem_limits::MAX_MESSAGE_BYTES)?;
         match &self.backend {
@@ -1298,6 +1333,7 @@ impl Filesystem for FilesystemHandle {
         &self,
         request: Request<RemoveRequest>,
     ) -> Result<Response<RemoveResponse>, Status> {
+        self.require_tree_mutation()?;
         let _operation = self.lifecycle.admit()?;
         crate::payload::check_message(request.get_ref(), filesystem_limits::MAX_MESSAGE_BYTES)?;
         match &self.backend {
@@ -1321,6 +1357,7 @@ impl Filesystem for FilesystemHandle {
         &self,
         mut request: Request<RenameRequest>,
     ) -> Result<Response<RenameResponse>, Status> {
+        self.require_tree_mutation()?;
         let _operation = self.lifecycle.admit()?;
         let admission = crate::payload::admit(
             &mut request,

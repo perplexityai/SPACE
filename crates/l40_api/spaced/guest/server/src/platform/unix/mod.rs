@@ -194,7 +194,7 @@ pub enum RunGuestServerError {
 
 mod cgroup;
 #[cfg(target_os = "linux")]
-pub use pplx_space_spaced_guest_execution::Confinement;
+pub use pplx_space_spaced_guest_execution::{Confinement, LandlockPolicy};
 pub use pplx_space_spaced_guest_execution::{
     ExecutionService, ExecutionServiceConfig, FilesystemExecutionMode, RunFilesystemWorkerError,
     WORKER_SERVICE_NAME, filesystem_worker_requested, run_filesystem_worker_from_environment,
