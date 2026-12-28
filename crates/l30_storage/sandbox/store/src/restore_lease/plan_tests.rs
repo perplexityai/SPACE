@@ -8,9 +8,9 @@
 //! spelled `lifecycle = 'restoring'` lets the planner scan
 //! `idx_sandboxes_lifecycle` for `restoring` and filter on `id`, which those
 //! statistics price below the primary-key probe, so each call reads every
-//! `restoring` row. Every shed restore in a herd reverts its claim under this
-//! lock, and every admitted one completes, so that scan runs once per restore
-//! while the herd keeps the `restoring` set large.
+//! `restoring` row. During a restore wave, rejected fresh claims that revert
+//! under this lock and successful owner completions can repeat that scan
+//! while the `restoring` set is large.
 //!
 //! [`restoring_guards_read_one_row_under_stale_statistics`] seeds
 //! [`SUSPENDED`] `suspended` rows, analyzes them, then moves [`RESTORING`] rows

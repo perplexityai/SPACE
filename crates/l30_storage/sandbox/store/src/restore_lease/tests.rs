@@ -355,10 +355,19 @@ async fn run_revert_evidence_case(pool: &PgPool, idx: usize) -> TestResult {
         let (ntok, mut ttx) = (Uuid::now_v7(), pool.begin().await?);
         assert!(!complete_u(pool, id, tok).await? && !lock_cl(&mut *ttx, id, Some(tok)).await?);
         let taken = rdf::take_over_unsent_user_restore(&mut *ttx, id, 60, ntok).await?;
-        assert!(
-            taken.unwrap().restore_lease_token == Some(ntok)
-                && complete_u(&mut *ttx, id, ntok).await?
-        );
+        assert_eq!(taken.unwrap().restore_lease_token, Some(ntok));
+
+        // Both locks and owner completion must accept the same lifecycle
+        // spellings as the claim, including mixed case with padding.
+        let mut sp = sqlx::Acquire::begin(&mut *ttx).await?;
+        let padded = sql!("UPDATE sandboxes SET lifecycle = ' Restoring ' WHERE id = $1");
+        exec_sql(&mut *sp, padded, id).await?;
+        assert!(lock_cl(&mut *sp, id, Some(ntok)).await?);
+        assert!(lock_cl(&mut *sp, id, None).await?);
+        assert!(complete_u(&mut *sp, id, ntok).await?);
+        sp.rollback().await?;
+
+        assert!(complete_u(&mut *ttx, id, ntok).await?);
     } else if idx == 3 {
         assert!(rdf::fence_unsent_user_restore(&mut *tx, id, tok, 30).await?);
         assert!(rdf::release_reverted_user_restore_fence(&mut *tx, id, tok, None).await?);
