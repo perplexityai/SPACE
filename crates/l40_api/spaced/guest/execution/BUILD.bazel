@@ -9,6 +9,7 @@ space_rust_library(
     name = "lib",
     srcs = [
         "src/attached.rs",
+        "src/confinement.rs",
         "src/execution.rs",
         "src/filesystem.rs",
         "src/filesystem/compat.rs",
@@ -112,6 +113,7 @@ space_rust_test(
     srcs = [
         "src/attached.rs",
         "src/attached/tests.rs",
+        "src/confinement.rs",
         "src/execution.rs",
         "src/execution/tests.rs",
         "src/filesystem.rs",
