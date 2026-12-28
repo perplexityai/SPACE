@@ -267,6 +267,7 @@ members = [
     "crates/l20_domain/admin/protocol",
     "crates/l20_domain/archive/model",
     "crates/l20_domain/policy/authority",
+    "crates/l10_foundation/policy/decision",
     "crates/l20_domain/firewall/rules/model",
     "crates/l20_domain/firewall/rules/protocol",
     "crates/l10_foundation/linux/ids",
@@ -314,6 +315,7 @@ members = [
     "crates/l50_app/volmgr/svc",
     "crates/l40_api/volmgr/client",
     "crates/l40_api/volmgr/server",
+    "crates/l40_api/volume/settings",
     "crates/tools/archcheck",
     "crates/tools/metrics/workload",
     "crates/l10_foundation/ublk/transport",
@@ -329,7 +331,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.8.3"
+version = "0.8.4"
 edition = "2024"
 # Minimum supported Rust version (MSRV) floor. Cargo refuses to build on any
 # toolchain below this, giving a clear "requires rustc >= X" error instead of a
@@ -604,6 +606,7 @@ pplx-space-credential-provider-proto = { path = "crates/l20_domain/credential/pr
 pplx-space-credential-references = { path = "crates/l40_api/credential/references" }
 pplx-space-volmgr = { path = "crates/l40_api/volmgr/server" }
 pplx-space-volmgr-client = { path = "crates/l40_api/volmgr/client" }
+pplx-space-volume-settings = { path = "crates/l40_api/volume/settings" }
 pplx-space-volmgr-store = { path = "crates/l30_storage/volmgr/store" }
 pplx-space-volume-store = { path = "crates/l30_storage/volume/store" }
 pplx-space-net-gateway = { path = "crates/l40_api/net/gateway/server" }
@@ -693,6 +696,7 @@ pplx-space-admin-protocol = { path = "crates/l20_domain/admin/protocol" }
 pplx-space-firewall-rules-model = { path = "crates/l20_domain/firewall/rules/model" }
 pplx-space-firewall-rules-protocol = { path = "crates/l20_domain/firewall/rules/protocol" }
 pplx-space-policy-authority = { path = "crates/l20_domain/policy/authority" }
+pplx-space-policy-decision = { path = "crates/l10_foundation/policy/decision" }
 pplx-space-linux-ids = { path = "crates/l10_foundation/linux/ids" }
 pplx-space-host-command = { path = "crates/l10_foundation/host/command" }
 pplx-space-procfs = { path = "crates/l10_foundation/procfs" }

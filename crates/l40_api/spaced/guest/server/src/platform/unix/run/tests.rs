@@ -17,6 +17,7 @@ fn unix_stop_signals_drain_the_service() {
         );
         run(SpacedGuestRunConfig {
             service_config: Some(service_config),
+            ..Default::default()
         })
         .expect("graceful service stop");
         return;

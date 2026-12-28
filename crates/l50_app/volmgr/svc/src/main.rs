@@ -6,7 +6,6 @@ use std::time::Duration;
 use anyhow::Context as _;
 use clap::Parser;
 use pplx_space_env_vars::ProcessEnvironment;
-use pplx_space_env_vars::volume::volume_manager_settings;
 use pplx_space_host_layout::paths::{
     VOLUME_MANAGER_DB, VOLUME_MANAGER_SOCKET, VOLUME_MANAGER_STAGING_DIR,
 };
@@ -21,6 +20,7 @@ use pplx_space_volmgr::{
     PushPriorityBand, SERVICE_NAME, SnapshotUploadMode, VolmgrRunConfig,
     default_push_priority_bands,
 };
+use pplx_space_volume_settings::volume_manager_settings;
 
 #[derive(Parser)]
 #[command(

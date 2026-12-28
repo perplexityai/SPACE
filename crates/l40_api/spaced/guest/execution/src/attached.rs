@@ -67,6 +67,10 @@ impl ExecutionService {
         env: &[(String, String)],
     ) -> Result<AttachedCommand, Status> {
         crate::execution::require_running(&self.inner.shutdown)?;
+        #[cfg(target_os = "linux")]
+        if let Some(rules) = self.active_rules()? {
+            rules.require_user(&user)?;
+        }
         let account = tokio::task::spawn_blocking(move || GuestAccount::resolve(user))
             .await
             .map_err(|error| Status::internal(format!("account resolution failed: {error}")))?
@@ -138,6 +142,17 @@ impl ExecutionService {
             &working_dir,
             &progress,
         )?;
+        #[cfg(target_os = "linux")]
+        if let Some(rules) = self.active_rules()? {
+            // Attached helpers (including SFTP) have a separate entry point,
+            // not the confined filesystem worker protocol.
+            if executable.is_some() {
+                return Err(Status::permission_denied(
+                    "attached workers disabled under confinement",
+                ));
+            }
+            rules.configure(&mut command, None)?;
+        }
         Ok(AttachedCommand {
             command,
             _executable: executable,
