@@ -7,7 +7,10 @@ use std::{
 
 use uuid::Uuid;
 
-use crate::{Asked, Made, MkfsError, NewWriteFile, Served, Wanted, make_file_system};
+use crate::{
+    Asked, MAX_TIME_LIMIT, Made, MkfsError, NewWriteFile, Served, Tool, Wanted, child,
+    make_file_system,
+};
 
 /// What the helper's first argument is, for a program that has other work too.
 pub const HELPER: &str = "mkfs";
@@ -45,9 +48,14 @@ pub fn make_in_helper(
             false => Err(MkfsError::NotStillServed { at, served }),
         }
     };
+    let deadline = child::now() + wanted.time_limit.min(MAX_TIME_LIMIT);
     ask(Asked::BeforeMake)?;
     let made = run(call(&file, &wanted))?;
     ask(Asked::BeforeMade)?;
+    // The limit is for the whole call: a late answer makes nothing "made".
+    if child::now() >= deadline {
+        return Err(MkfsError::TimedOut(Tool::E2fsck));
+    }
     Ok(made)
 }
 
@@ -61,7 +69,13 @@ fn call(file: &NewWriteFile, wanted: &Wanted) -> HelperCall {
         wanted.uuid.to_string(),
         wanted.root_uid.to_string(),
         wanted.root_gid.to_string(),
-        wanted.time_limit.as_millis().to_string(),
+        // Rounded up, so that a limit under a millisecond is not none.
+        wanted
+            .time_limit
+            .min(MAX_TIME_LIMIT)
+            .as_nanos()
+            .div_ceil(1_000_000)
+            .to_string(),
     ];
     let paths = [&file.path, &wanted.mke2fs, &wanted.e2fsck];
     let args = [OsString::from(HELPER)]
