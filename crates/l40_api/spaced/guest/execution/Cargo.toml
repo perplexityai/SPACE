@@ -49,6 +49,7 @@ prost-types = { workspace = true }
 [target.'cfg(target_os = "linux")'.dependencies]
 pplx-space-cluster-id = { workspace = true }
 pplx-space-host-linux = { workspace = true }
+pplx-space-policy-decision = { workspace = true }
 pplx-space-rpc-contracts = { workspace = true }
 pplx-space-service-host = { workspace = true, optional = true }
 

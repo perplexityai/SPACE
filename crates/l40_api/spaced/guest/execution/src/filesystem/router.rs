@@ -168,24 +168,48 @@ impl std::fmt::Debug for FilesystemHandle {
     }
 }
 
+#[derive(Clone, Copy)]
+enum TreeMutation {
+    EnsureDirectory,
+    RemoveOrRename,
+}
+
 impl FilesystemHandle {
     #[cfg(target_os = "linux")]
-    fn rpc_grants(&self) -> Option<&crate::confinement::RpcGrants> {
+    fn rpc_grants(&self) -> Option<&crate::confinement::Ruleset> {
         let Backend::Workers(pool) = &self.backend else {
             return None;
         };
-        match &pool.ruleset.as_ref()?.enforcement {
-            crate::confinement::Enforcement::Landlock(_) => None,
-            crate::confinement::Enforcement::RpcOnly(grants) => Some(grants),
-        }
+        pool.ruleset.as_deref()
     }
 
-    fn require_tree_mutation(&self) -> Result<(), Status> {
+    #[cfg(target_os = "linux")]
+    async fn worker_stat(
+        &self,
+        mut request: StatRequest,
+    ) -> Result<Response<StatResponse>, Status> {
+        let worker = self.worker(request.user.take()).await?;
+        let mut client = worker.client.clone();
+        self.observe_worker_result(&worker, client.stat(request).await)
+            .await
+    }
+
+    fn require_tree_mutation(&self, _kind: TreeMutation, _paths: &[&str]) -> Result<(), Status> {
         #[cfg(target_os = "linux")]
-        if self.rpc_grants().is_some() {
-            return Err(Status::permission_denied(
-                "directory mutations and renames require Landlock",
-            ));
+        if let Some(rules) = self.rpc_grants() {
+            if rules.level() == crate::ConfinementLevel::RpcOnly {
+                return Err(Status::permission_denied(
+                    "directory mutations and renames require Landlock",
+                ));
+            }
+            for path in _paths {
+                rules.write(path)?;
+                // A writable tree does not grant its own directory entry.
+                // Check before recursive removal can delete any children.
+                if matches!(_kind, TreeMutation::RemoveOrRename) {
+                    rules.require_writable_parent(path)?;
+                }
+            }
         }
         Ok(())
     }
@@ -1186,13 +1210,7 @@ impl Filesystem for FilesystemHandle {
                     .await
             }
             #[cfg(target_os = "linux")]
-            Backend::Workers(_) => {
-                let mut request = request.into_inner();
-                let worker = self.worker(request.user.take()).await?;
-                let mut client = worker.client.clone();
-                self.observe_worker_result(&worker, client.stat(request).await)
-                    .await
-            }
+            Backend::Workers(_) => self.worker_stat(request.into_inner()).await,
         }
     }
 
@@ -1309,9 +1327,31 @@ impl Filesystem for FilesystemHandle {
         &self,
         request: Request<MkdirRequest>,
     ) -> Result<Response<MkdirResponse>, Status> {
-        self.require_tree_mutation()?;
         let _operation = self.lifecycle.admit()?;
         crate::payload::check_message(request.get_ref(), filesystem_limits::MAX_MESSAGE_BYTES)?;
+        // An existing parent of a writable file or tree needs no mutation,
+        // whether or not mkdir may create missing ancestors.
+        #[cfg(target_os = "linux")]
+        if let Some(rules) = self.rpc_grants()
+            && request.get_ref().exist_ok
+            && rules.check_only_parent(&request.get_ref().path)
+        {
+            use pplx_space_spaced_guest_protocol::proto::bridge_guest::FileType;
+            let request = request.into_inner();
+            let stat = StatRequest {
+                path: request.path,
+                user: request.user,
+            };
+            let response = self.worker_stat(stat).await?.into_inner();
+            if response
+                .info
+                .is_some_and(|info| info.file_type() == FileType::Directory)
+            {
+                return Ok(Response::new(MkdirResponse {}));
+            }
+            return Err(Status::permission_denied("parent directory not writable"));
+        }
+        self.require_tree_mutation(TreeMutation::EnsureDirectory, &[&request.get_ref().path])?;
         match &self.backend {
             Backend::Direct(service) => {
                 service
@@ -1333,7 +1373,7 @@ impl Filesystem for FilesystemHandle {
         &self,
         request: Request<RemoveRequest>,
     ) -> Result<Response<RemoveResponse>, Status> {
-        self.require_tree_mutation()?;
+        self.require_tree_mutation(TreeMutation::RemoveOrRename, &[&request.get_ref().path])?;
         let _operation = self.lifecycle.admit()?;
         crate::payload::check_message(request.get_ref(), filesystem_limits::MAX_MESSAGE_BYTES)?;
         match &self.backend {
@@ -1357,7 +1397,10 @@ impl Filesystem for FilesystemHandle {
         &self,
         mut request: Request<RenameRequest>,
     ) -> Result<Response<RenameResponse>, Status> {
-        self.require_tree_mutation()?;
+        self.require_tree_mutation(
+            TreeMutation::RemoveOrRename,
+            &[&request.get_ref().old_path, &request.get_ref().new_path],
+        )?;
         let _operation = self.lifecycle.admit()?;
         let admission = crate::payload::admit(
             &mut request,

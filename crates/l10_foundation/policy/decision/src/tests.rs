@@ -1,0 +1,53 @@
+use super::*;
+use Action::{Execute, Read, Write};
+use Decision::{Allow, AskUser, Deny};
+use Target::{Exact, Tree};
+
+#[test]
+fn independent_limits_never_expand_permissions() {
+    let root = if cfg!(windows) { r"C:\data" } else { "/data" };
+    let dir = Path::new(root);
+    let file = dir.join("report");
+    let mut base = PathPolicy::default();
+    base.add(Read, Tree, dir, Allow).unwrap();
+    base.add(Write, Exact, &file, AskUser).unwrap();
+    let mut limits = PathPolicy::default();
+    assert_eq!(base.restrict(&limits).evaluate(Read, &file), Deny);
+    limits.add(Read, Exact, &file, Allow).unwrap();
+    limits.add(Write, Tree, dir, Allow).unwrap();
+    limits.add(Execute, Exact, &file, Allow).unwrap();
+    let restricted = base.restrict(&limits);
+    assert_eq!(restricted.evaluate(Read, &file), Allow);
+    assert_eq!(restricted.evaluate(Write, &file), AskUser);
+    assert_eq!(restricted.evaluate(Execute, &file), Deny);
+    assert_eq!(restricted.evaluate(Read, dir.join("other")), Deny);
+    assert_eq!(base.evaluate(Read, dir.join("other")), Allow);
+    base.add(Write, Tree, dir, Deny).unwrap();
+    base.add(Write, Exact, &file, Allow).unwrap();
+    assert_eq!(base.restrict(&limits).evaluate(Write, &file), Deny);
+}
+
+#[test]
+fn match_components_and_exact_program_spelling() {
+    let root = if cfg!(windows) { r"C:\bin" } else { "/bin" };
+    let dir = Path::new(root);
+    let mut policy = PathPolicy::default();
+    policy.add(Read, Tree, dir, Allow).unwrap();
+    policy.add(Execute, Exact, dir.join("tool"), Allow).unwrap();
+    assert_eq!(policy.evaluate(Execute, dir.join("tool")), Allow);
+    assert_eq!(policy.evaluate(Execute, dir.join(".").join("tool")), Deny);
+    assert_eq!(policy.evaluate(Read, format!("{root}ary/tool")), Deny);
+    policy.add(Read, Exact, dir.join("private"), Deny).unwrap();
+    assert_eq!(policy.evaluate(Read, dir.join(".").join("private")), Deny);
+    for path in ["relative".into(), dir.join("../other"), dir.join("a\0b")] {
+        assert_eq!(policy.evaluate(Read, &path), Deny);
+        assert_eq!(
+            policy.add(Read, Exact, path, Allow),
+            Err(InvalidRule::InvalidPath)
+        );
+    }
+    assert_eq!(
+        policy.add(Execute, Tree, dir, Allow),
+        Err(InvalidRule::ExecutableTree)
+    );
+}

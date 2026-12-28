@@ -53,6 +53,8 @@ pub(crate) fn run_worker_from_environment() -> Result<bool, FilesystemWorkerErro
 enum Resolution {
     Normal,
     #[cfg(target_os = "linux")]
+    Landlock,
+    #[cfg(target_os = "linux")]
     NoSymlinks,
 }
 
@@ -271,9 +273,15 @@ impl WorkerFilesystem for FilesystemWorkerService {
         let response_path = request.path.clone();
         let path = self.normalize_path(request.path, request.user).await?;
 
-        let metadata = tokio::fs::symlink_metadata(path.expose())
-            .await
-            .map_err(map_io_error)?;
+        // The router blocks public stat under confinement. Landlock workers
+        // only get the existing-parent probe, which follows directory links
+        // just like mkdir with parents and exist_ok.
+        let metadata = match self.resolution {
+            #[cfg(target_os = "linux")]
+            Resolution::Landlock => tokio::fs::metadata(path.expose()).await,
+            _ => tokio::fs::symlink_metadata(path.expose()).await,
+        }
+        .map_err(map_io_error)?;
         let file_type = metadata.file_type();
         let modified_at = metadata.modified().ok().and_then(system_time_to_timestamp);
 

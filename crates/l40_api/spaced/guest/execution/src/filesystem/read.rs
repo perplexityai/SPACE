@@ -53,12 +53,12 @@ pub(super) async fn open_for_read<G: Send + 'static>(
             options.custom_flags(libc::O_NONBLOCK);
         }
         let mut file = match resolution {
-            super::Resolution::Normal => options.open(path.expose())?,
             #[cfg(target_os = "linux")]
             super::Resolution::NoSymlinks => super::open_without_symlinks(
                 std::path::Path::new(path.expose()),
                 rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::NONBLOCK,
             )?,
+            _ => options.open(path.expose())?,
         };
         std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(offset))?;
         #[cfg(unix)]
