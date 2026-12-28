@@ -4,8 +4,14 @@
 use std::fmt;
 use std::future::Future;
 use std::io;
+use std::pin::Pin;
 
 use pplx_space_ublk_uapi as ublk_sys;
+
+use super::ring_port::EndCommand;
+
+/// The future of a command that does not borrow its port.
+pub type Held<T> = Pin<Box<dyn Future<Output = Result<(i32, Box<T>), PortError>> + Send>>;
 
 /// Sends one ublk control command to the kernel.
 ///
@@ -44,6 +50,20 @@ pub trait CtrlPort: sealed::Sealed {
         cmd: [u8; 80],
         payload: Box<T>,
     ) -> impl Future<Output = Result<(i32, Box<T>), PortError>> + Send;
+
+    /// [`Self::submit`], for a command that the kernel can hold without limit.
+    /// A drop of the [`EndCommand`] asks for the end of the command and does
+    /// not wait for it: only the future tells how the command ended.
+    ///
+    /// # Safety
+    ///
+    /// The contract of [`Self::submit`].
+    unsafe fn submit_endable<T: Payload>(
+        &self,
+        op: u32,
+        cmd: [u8; 80],
+        payload: Box<T>,
+    ) -> (EndCommand, Held<T>);
 }
 
 /// Why a port gave no result of a command.
@@ -270,6 +290,10 @@ impl fmt::Display for CtrlOp {
 /// Why a control command failed.
 #[derive(Debug, thiserror::Error)]
 pub enum CtrlError {
+    /// The handle has no owner tag, so a device that it added could not be
+    /// told from one of another. The command was not sent.
+    #[error("{op} ctrl cmd not sent: the handle has no owner tag")]
+    NoOwnerTag { op: CtrlOp },
     /// The command did not reach the kernel.
     #[error("send {op} ctrl cmd to ring")]
     Submit {
@@ -277,12 +301,9 @@ pub enum CtrlError {
         #[source]
         source: io::Error,
     },
-    /// The state of the device in the kernel is unknown. The command was sent
-    /// and its completion did not come back, `start_user_recovery` got `EINTR`
-    /// at or after its deadline, or `del_dev` or `start_user_recovery` got
-    /// `EINTR` and a later command of the same call was not sent. `stop_dev`
-    /// and `del_dev` also fail so, and send nothing, after a delete of the
-    /// handle that may have happened.
+    /// The command was sent, and its outcome is not known: the state of the
+    /// device in the kernel is unknown. Its completion did not come back, or
+    /// `start_user_recovery` got `EINTR` at or after its deadline.
     #[error("{op} ctrl cmd: the outcome is unknown")]
     Lost { op: CtrlOp },
     /// The kernel completed the command with a result other than 0.
@@ -293,14 +314,45 @@ pub enum CtrlError {
         source: io::Error,
     },
     /// The handle has no device id. Nothing was sent.
-    /// Also, for a future of `update_size` that is first polled after a
-    /// delete of its device began: whether it was made before the delete, or
-    /// after one that was dropped or ended in `Lost`.
+    /// Also: a delete of that device has begun, for a future of `update_size`
+    /// that was made before it.
     #[error("{op} needs a device id")]
     NoDevice { op: CtrlOp },
     /// The handle did not start its device. Nothing was sent.
     #[error("{op} needs a started device")]
     NotStarted { op: CtrlOp },
+    /// A `START_DEV` or `END_USER_RECOVERY` of the handle still waits. Nothing
+    /// was sent.
+    #[error("{op}: an earlier command of the handle still waits")]
+    Waiting { op: CtrlOp },
+    /// The end of the waiting command did not come, and the driver did not
+    /// tell the state of the device. The command of `op` was not sent.
+    #[error("{op}: the end of an earlier command is not known")]
+    EndNotKnown { op: CtrlOp },
+    /// A time limit on a queue worker ended, so it is not known what the
+    /// worker holds or does. The command of `op` was not sent.
+    #[error("{op} not sent: a queue worker is not known to have ended or started")]
+    WorkerNotKnown { op: CtrlOp },
+    /// A failure of a queue was told to this process, by the handle or by one
+    /// on the same [`ServerLock`](crate::ServerLock). A request can be open
+    /// then, and a stop or a delete may never return. The command of `op` was
+    /// not sent: end the process.
+    #[error("{op} not sent after a queue failure: end the process")]
+    ServeFailureTold { op: CtrlOp },
+    /// This process serves the device: only another one may stop or delete it
+    /// ([`end_device`](crate::end_device)). Nothing was sent.
+    #[error("{op} not sent: this process serves device {dev_id}")]
+    ServedHere { op: CtrlOp, dev_id: u32 },
+    /// The driver does not know `DEL_DEV_ASYNC`. The device is stopped and
+    /// not deleted.
+    #[error("the driver has no DEL_DEV_ASYNC: device {dev_id} is not deleted")]
+    NoAsyncDelete { dev_id: u32 },
+    /// Each number that `add_dev` picked was taken. No device was added.
+    #[error("no free ublk device number in {tries} tries")]
+    NoFreeDeviceNumber { tries: u32 },
+    /// The system gave no random bytes for a device number. Nothing was sent.
+    #[error("no random device number: {source}")]
+    NoRandomNumber { source: std::io::Error },
 }
 
 impl CtrlError {
@@ -308,7 +360,18 @@ impl CtrlError {
     pub fn errno(&self) -> Option<i32> {
         match self {
             Self::Submit { source, .. } | Self::Request { source, .. } => source.raw_os_error(),
-            Self::Lost { .. } | Self::NoDevice { .. } | Self::NotStarted { .. } => None,
+            Self::Lost { .. }
+            | Self::NoDevice { .. }
+            | Self::NotStarted { .. }
+            | Self::Waiting { .. }
+            | Self::EndNotKnown { .. }
+            | Self::WorkerNotKnown { .. }
+            | Self::ServedHere { .. }
+            | Self::ServeFailureTold { .. }
+            | Self::NoAsyncDelete { .. }
+            | Self::NoFreeDeviceNumber { .. }
+            | Self::NoOwnerTag { .. } => None,
+            Self::NoRandomNumber { source } => source.raw_os_error(),
         }
     }
 }

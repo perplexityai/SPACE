@@ -15,7 +15,8 @@ use std::sync::{Arc, Mutex};
 
 use tokio::sync::oneshot;
 
-use super::{CtrlPort, Payload, PortError};
+use super::port::Held;
+use super::{CtrlPort, EndCommand, Payload, PortError};
 
 /// The header of a control command, read from the command bytes at the
 /// offsets of `struct ublksrv_ctrl_cmd` in `include/uapi/linux/ublk_cmd.h`.
@@ -158,12 +159,16 @@ pub(crate) struct ScriptedCtrlPort {
     /// The payloads of the commands whose completion was lost.
     lost: Mutex<Vec<Owned>>,
     freed: Arc<AtomicUsize>,
-    /// Runs inside each `submit`, with the command number, before the port
-    /// records the command. Calls on two threads can be inside it at once.
+    /// Runs inside each `submit`, with the command number.
     on_submit: Mutex<Option<SubmitHook>>,
+    /// Answers each command in place of the script.
+    answerer: Mutex<Option<Answerer>>,
+    /// The commands whose end was asked for.
+    ends: Arc<AtomicUsize>,
 }
 
-type SubmitHook = Arc<dyn Fn(u32) + Send + Sync>;
+type SubmitHook = Box<dyn Fn(u32) + Send>;
+type Answerer = Box<dyn Fn(&Sent) -> Reply + Send>;
 
 impl ScriptedCtrlPort {
     pub(crate) fn new(script: impl IntoIterator<Item = Reply>) -> Self {
@@ -174,6 +179,8 @@ impl ScriptedCtrlPort {
             lost: Mutex::new(Vec::new()),
             freed: Arc::new(AtomicUsize::new(0)),
             on_submit: Mutex::new(None),
+            answerer: Mutex::new(None),
+            ends: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -184,9 +191,14 @@ impl ScriptedCtrlPort {
         self.sent.lock().unwrap().clone()
     }
 
+    /// The commands so far, with replies still in the script.
+    pub(crate) fn so_far(&self) -> Vec<Sent> {
+        self.sent.lock().unwrap().clone()
+    }
+
     /// Makes `hook` run inside each `submit` from now on.
-    pub(crate) fn on_submit(&self, hook: impl Fn(u32) + Send + Sync + 'static) {
-        *self.on_submit.lock().unwrap() = Some(Arc::new(hook));
+    pub(crate) fn on_submit(&self, hook: impl Fn(u32) + Send + 'static) {
+        *self.on_submit.lock().unwrap() = Some(Box::new(hook));
     }
 
     /// The number of commands that the port holds.
@@ -265,18 +277,9 @@ impl ScriptedCtrlPort {
 
 impl super::port::sealed::Sealed for ScriptedCtrlPort {}
 
-impl CtrlPort for ScriptedCtrlPort {
-    /// `complete` asserts what a caller promises: that the header names the
-    /// payload.
-    unsafe fn submit<T: Payload>(
-        &self,
-        op: u32,
-        cmd: [u8; 80],
-        payload: Box<T>,
-    ) -> impl Future<Output = Result<(i32, Box<T>), PortError>> + Send {
-        // The hook runs with no lock of the port held.
-        let hook = self.on_submit.lock().unwrap().clone();
-        if let Some(hook) = hook {
+impl ScriptedCtrlPort {
+    fn give<T: Payload>(&self, op: u32, cmd: [u8; 80], payload: Box<T>) -> Held<T> {
+        if let Some(hook) = &*self.on_submit.lock().unwrap() {
             hook(op);
         }
         let header = Header::parse(&cmd);
@@ -285,14 +288,20 @@ impl CtrlPort for ScriptedCtrlPort {
         // the payload, which this call owns. A `Payload` has no padding, so
         // each byte is set.
         let read = unsafe { std::slice::from_raw_parts(start, size_of::<T>()) }.to_vec();
-        self.sent.lock().unwrap().push(Sent {
+        let sent = Sent {
             op,
             header,
             tail: cmd[32..].try_into().unwrap(),
             payload: read,
-        });
-        let reply = self.script.lock().unwrap().pop_front();
-        let reply = reply.expect("the script holds a reply for each command");
+        };
+        let reply = match &*self.answerer.lock().unwrap() {
+            Some(answerer) => answerer(&sent),
+            None => {
+                let reply = self.script.lock().unwrap().pop_front();
+                reply.expect("the script holds a reply for each command")
+            }
+        };
+        self.sent.lock().unwrap().push(sent);
         let later = reply.later;
         let (done, completion) = oneshot::channel();
         let slot = Slot {
@@ -309,7 +318,7 @@ impl CtrlPort for ScriptedCtrlPort {
         } else {
             self.finish(slot);
         }
-        async move {
+        Box::pin(async move {
             let (res, mut owned) = match completion.await {
                 Ok(result) => result.map_err(PortError::NotSent)?,
                 Err(_dropped) => return Err(PortError::CompletionLost),
@@ -321,6 +330,57 @@ impl CtrlPort for ScriptedCtrlPort {
                     .downcast::<T>()
                     .expect("the payload of this command"),
             ))
-        }
+        })
+    }
+}
+
+impl CtrlPort for ScriptedCtrlPort {
+    /// `complete` asserts what a caller promises: that the header names the
+    /// payload.
+    unsafe fn submit<T: Payload>(
+        &self,
+        op: u32,
+        cmd: [u8; 80],
+        payload: Box<T>,
+    ) -> impl Future<Output = Result<(i32, Box<T>), PortError>> + Send {
+        self.give(op, cmd, payload)
+    }
+
+    unsafe fn submit_endable<T: Payload>(
+        &self,
+        op: u32,
+        cmd: [u8; 80],
+        payload: Box<T>,
+    ) -> (EndCommand, Held<T>) {
+        let ends = Arc::clone(&self.ends);
+        let end = EndCommand::new(move || {
+            ends.fetch_add(1, Ordering::SeqCst);
+        });
+        (end, self.give(op, cmd, payload))
+    }
+}
+
+// A port that the test keeps a share of, for a call that takes the port.
+impl super::port::sealed::Sealed for Arc<ScriptedCtrlPort> {}
+
+impl CtrlPort for Arc<ScriptedCtrlPort> {
+    unsafe fn submit<T: Payload>(
+        &self,
+        op: u32,
+        cmd: [u8; 80],
+        payload: Box<T>,
+    ) -> impl Future<Output = Result<(i32, Box<T>), PortError>> + Send {
+        // SAFETY: the promise of the caller is the one that the port needs.
+        unsafe { ScriptedCtrlPort::submit(self, op, cmd, payload) }
+    }
+
+    unsafe fn submit_endable<T: Payload>(
+        &self,
+        op: u32,
+        cmd: [u8; 80],
+        payload: Box<T>,
+    ) -> (EndCommand, Held<T>) {
+        // SAFETY: the promise of the caller is the one that the port needs.
+        unsafe { ScriptedCtrlPort::submit_endable(self, op, cmd, payload) }
     }
 }
