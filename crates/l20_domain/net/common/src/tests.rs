@@ -452,8 +452,16 @@ fn domain_allow_can_be_checked_by_dns_response_name() {
     assert!(policy.allows_domain("example.com"));
     assert!(policy.allows_domain("api.github.com"));
     assert!(!policy.allows_domain("github.com"));
-    assert!(policy.egress.allow[0].matches_domain("Example.COM."));
-    assert!(policy.egress.allow[1].matches_domain("API.GITHUB.COM."));
+    assert!(
+        policy.egress.allow[0]
+            .destination()
+            .matches_domain("Example.COM.")
+    );
+    assert!(
+        policy.egress.allow[1]
+            .destination()
+            .matches_domain("API.GITHUB.COM.")
+    );
 }
 
 #[test]
@@ -706,8 +714,8 @@ fn shim_forward_rules_fixture_policy() -> NetworkPolicyV1 {
     let mut policy = NetworkPolicyV1::deny_all();
     policy.tls_interception = TlsInterception::On;
     policy.egress.allow = vec![
-        EgressDestinationV1::Domain("api.example.test".parse().unwrap()),
-        EgressDestinationV1::Domain("files.example.test".parse().unwrap()),
+        EgressDestinationV1::Domain("api.example.test".parse().unwrap()).into(),
+        EgressDestinationV1::Domain("files.example.test".parse().unwrap()).into(),
     ];
     policy.egress.forward_rules = vec![
         EgressForwardRuleV1 {
@@ -1268,6 +1276,10 @@ fn exact_endpoints_round_trip_requires_a_closed_policy() {
     let wire = proto::NetworkPolicyV1::from(&policy);
     let restored = NetworkPolicyV1::try_from(&wire).unwrap();
     assert_eq!(serde_json::to_string(&restored).unwrap(), raw);
+    let host = "example.test".parse().unwrap();
+    assert!(restored.explicitly_allows_domain_port(&host, 443));
+    assert!(!restored.explicitly_allows_domain_port(&host, 8443));
+    assert!(!restored.explicitly_allows_domain_port(&"other.test".parse().unwrap(), 443));
     for bad in [
         raw.replace("\"deny\",", "\"allow\","),
         raw.replace("\"allow\":[]", r#""allow":[{"domain":"other.test"}]"#),
@@ -1381,9 +1393,8 @@ fn policy_hash_survives_the_host_control_round_trip() {
 fn forward_rule_policy() -> NetworkPolicyV1 {
     let mut policy = NetworkPolicyV1::deny_all();
     policy.tls_interception = TlsInterception::On;
-    policy.egress.allow = vec![EgressDestinationV1::Domain(
-        "api.example.test".parse().unwrap(),
-    )];
+    policy.egress.allow =
+        vec![EgressDestinationV1::Domain("api.example.test".parse().unwrap()).into()];
     policy.egress.forward_rules = vec![EgressForwardRuleV1 {
         rule_id: "r1".into(),
         destination: NetworkCredentialDestinationV1::new(
@@ -1570,9 +1581,10 @@ fn forward_rule_ids_are_nonempty_and_unique() {
     assert_rejected(&policy, NetworkPolicyValidationError::InvalidForwardRuleId);
 
     let mut policy = forward_rule_policy();
-    policy.egress.allow.push(EgressDestinationV1::Domain(
-        "files.example.test".parse().unwrap(),
-    ));
+    policy
+        .egress
+        .allow
+        .push(EgressDestinationV1::Domain("files.example.test".parse().unwrap()).into());
     policy.egress.forward_rules.push(forward_rule(
         "r1",
         "files.example.test",
@@ -1614,9 +1626,10 @@ fn forward_rule_destinations_are_unique() {
 #[test]
 fn forward_rule_target_is_not_a_destination() {
     let mut policy = forward_rule_policy();
-    policy.egress.allow.push(EgressDestinationV1::Domain(
-        "proxy.example.net".parse().unwrap(),
-    ));
+    policy
+        .egress
+        .allow
+        .push(EgressDestinationV1::Domain("proxy.example.net".parse().unwrap()).into());
     policy.egress.forward_rules.push(forward_rule(
         "r2",
         "proxy.example.net",

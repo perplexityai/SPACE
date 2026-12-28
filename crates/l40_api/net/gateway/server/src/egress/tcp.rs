@@ -186,7 +186,7 @@ fn check_tcp(
     let (evidence, outcome, result) = match scan {
         ClientHelloScan::ServerName(host) => {
             let attributed = attributed_host == Some(host);
-            if authorize_domain(policy, host, attributed).is_ok() {
+            if authorize_domain(policy, host, destination.port(), attributed).is_ok() {
                 (
                     "tls_sni",
                     if interception.is_off() {

@@ -2984,7 +2984,14 @@ fn create_translation_maps_network_policy_permutations() {
                     case.name
                 );
                 assert_eq!(
-                    destination_set(&policy.egress.allow),
+                    destination_set(
+                        &policy
+                            .egress
+                            .allow
+                            .iter()
+                            .map(|allow| allow.destination().clone())
+                            .collect::<Vec<_>>()
+                    ),
                     string_set(expected.allow),
                     "{} allow",
                     case.name

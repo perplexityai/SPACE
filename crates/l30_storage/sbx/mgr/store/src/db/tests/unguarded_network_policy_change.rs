@@ -8,9 +8,10 @@ use super::*;
 fn with_forward_rule() -> NetworkPolicyV1 {
     let mut policy = NetworkPolicyV1::deny_all();
     policy.tls_interception = pplx_space_net_common::TlsInterception::On;
-    policy.egress.allow = vec![pplx_space_net_common::EgressDestinationV1::Domain(
-        "api.example.test".parse().unwrap(),
-    )];
+    policy.egress.allow = vec![
+        pplx_space_net_common::EgressDestinationV1::Domain("api.example.test".parse().unwrap())
+            .into(),
+    ];
     policy.egress.forward_rules = vec![pplx_space_net_common::EgressForwardRuleV1 {
         rule_id: "forward".to_string(),
         destination: pplx_space_net_common::NetworkCredentialDestinationV1::new(

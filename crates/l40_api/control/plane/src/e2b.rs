@@ -16,7 +16,7 @@ use axum::{
     response::IntoResponse,
 };
 use pplx_space_ecw_credential::{EcwCredentialKeyring, EcwCredentialKind};
-use pplx_space_net_common::{EgressDestinationV1, IpCidr};
+use pplx_space_net_common::{EgressAllowV1, EgressDestinationV1, IpCidr};
 use pplx_space_public_api_http::metrics::{ResponseKind, ResponseOrigin};
 use pplx_space_sandbox_model::{EcwCredentialEpoch, SandboxId};
 use serde::{Deserialize, Serialize};
@@ -35,9 +35,10 @@ pub(crate) use pplx_space_sandbox_lifecycle::timeout_policy::{
 pub(crate) const ECW_RESPONSE_DEFAULT_ENVD_VERSION: &str = "0.5.7";
 const ECW_STATIC_RESOLVER_ALLOW_IPS: &[&str] = &["8.8.8.8", "1.1.1.1"];
 
+/// Adds each resolver, all ports, unless an allow already admits it on port 53.
 pub(crate) fn with_ecw_dns_resolver_allows(
-    allow_destinations: Vec<EgressDestinationV1>,
-) -> Vec<EgressDestinationV1> {
+    allow_destinations: Vec<EgressAllowV1>,
+) -> Vec<EgressAllowV1> {
     let missing_resolvers = ECW_STATIC_RESOLVER_ALLOW_IPS
         .iter()
         .filter(|raw_ip| {
@@ -46,13 +47,13 @@ pub(crate) fn with_ecw_dns_resolver_allows(
                 .expect("static ECW resolver IP must be valid");
             !allow_destinations
                 .iter()
-                .any(|destination| destination.matches_ip(ip))
+                .any(|allow| allow.destination().matches_ip(ip) && allow.admits_port(53))
         })
         .map(|raw_ip| {
             let cidr = format!("{raw_ip}/32")
                 .parse::<IpCidr>()
                 .expect("static ECW resolver CIDR must be valid");
-            EgressDestinationV1::Cidr(cidr)
+            EgressDestinationV1::Cidr(cidr).into()
         })
         .collect::<Vec<_>>();
 
