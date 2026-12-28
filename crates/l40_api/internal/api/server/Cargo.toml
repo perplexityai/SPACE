@@ -142,6 +142,7 @@ pplx-space-node-api-sim = { workspace = true }
 pplx-space-observability = { workspace = true, features = ["otel", "test-capture"] }
 pplx-space-public-operation-store = { workspace = true }
 pplx-space-rpc-auth = { workspace = true, features = ["test-hooks", "test-support"] }
+pplx-space-rpc-contracts = { workspace = true }
 pplx-space-sandbox-residency = { workspace = true }
 pplx-space-snapshot-model = { workspace = true, features = ["serde"] }
 pplx-space-test-env = { workspace = true }
