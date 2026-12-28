@@ -26,10 +26,15 @@ struct Cli {
     #[arg(long = "hold-cgroup", hide = true)]
     hold_cgroup: bool,
 
-    /// Require Landlock and restricted non-root identities for this daemon.
+    /// Confine the daemon's workloads. Requires Landlock unless --best-effort is set.
     #[cfg(target_os = "linux")]
     #[arg(long, conflicts_with_all = ["hold_cgroup", "select", "initialize_update"])]
     confine: bool,
+
+    /// Allow RPC-only checks when the guest lacks Landlock ABI 3.
+    #[cfg(target_os = "linux")]
+    #[arg(long, requires = "confine")]
+    best_effort: bool,
 
     /// Grant read access to a file or directory tree (repeatable).
     #[cfg(target_os = "linux")]
@@ -80,6 +85,11 @@ impl From<Cli> for SpacedGuestRunConfig {
         let confinement = cli
             .confine
             .then_some(pplx_space_spaced_guest_server::Confinement {
+                landlock: if cli.best_effort {
+                    pplx_space_spaced_guest_server::LandlockPolicy::BestEffort
+                } else {
+                    pplx_space_spaced_guest_server::LandlockPolicy::Required
+                },
                 read_only: cli.read_only,
                 read_write: cli.read_write,
                 execute: cli.execute,

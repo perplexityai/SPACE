@@ -14,13 +14,14 @@ mod tests;
 
 pub(super) async fn read_stream(
     path: GuestPath,
+    resolution: super::Resolution,
     offset: u64,
     length: Option<u64>,
     stream_slot: OwnedSemaphorePermit,
     tasks: tokio_util::task::TaskTracker,
     shutdown: tokio_util::sync::CancellationToken,
 ) -> Result<GuestFileChunkStream, Status> {
-    let (file, stream_slot) = open_for_read(path, offset, stream_slot).await?;
+    let (file, stream_slot) = open_for_read(path, resolution, offset, stream_slot).await?;
     Ok(stream_file(
         file,
         length,
@@ -37,6 +38,7 @@ pub(super) async fn read_stream(
 /// with the file.
 pub(super) async fn open_for_read<G: Send + 'static>(
     path: GuestPath,
+    resolution: super::Resolution,
     offset: u64,
     guard: G,
 ) -> Result<(std::fs::File, G), Status> {
@@ -50,7 +52,14 @@ pub(super) async fn open_for_read<G: Send + 'static>(
             use std::os::unix::fs::OpenOptionsExt;
             options.custom_flags(libc::O_NONBLOCK);
         }
-        let mut file = options.open(path.expose())?;
+        let mut file = match resolution {
+            super::Resolution::Normal => options.open(path.expose())?,
+            #[cfg(target_os = "linux")]
+            super::Resolution::NoSymlinks => super::open_without_symlinks(
+                std::path::Path::new(path.expose()),
+                rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::NONBLOCK,
+            )?,
+        };
         std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(offset))?;
         #[cfg(unix)]
         nix::fcntl::fcntl(

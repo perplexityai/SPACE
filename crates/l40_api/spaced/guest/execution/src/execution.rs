@@ -80,7 +80,7 @@ pub enum CreateExecutionServiceError {
     #[error("confinement requires restricted identities")]
     UnrestrictedConfinement,
     #[cfg(target_os = "linux")]
-    #[error("cannot prepare required Landlock confinement: {0}")]
+    #[error("cannot prepare guest confinement: {0}")]
     Confinement(#[source] std::io::Error),
     #[error("identity workers require an explicit worker executable")]
     MissingWorkerExecutable,
@@ -122,6 +122,12 @@ pub(super) struct ExecutionServiceInner {
 }
 
 impl ExecutionService {
+    /// Actual protection, or None for an unconfigured service.
+    #[cfg(target_os = "linux")]
+    pub fn confinement_level(&self) -> Option<crate::ConfinementLevel> {
+        self.inner.confinement.as_ref().map(|rules| rules.level())
+    }
+
     /// Extend the same admission lifetime to daemon-owned forwarding operations.
     pub fn admit_external_operation(
         &self,

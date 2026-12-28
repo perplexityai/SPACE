@@ -157,12 +157,16 @@ impl Drop for Adopted {
 
 async fn confined_tree(root: &std::path::Path, executable: WorkerExecutable) {
     use pplx_space_spaced_guest_execution::{
-        AttachedProgram, Confinement, CreateExecutionServiceError,
+        AttachedProgram, Confinement, ConfinementLevel, CreateExecutionServiceError, LandlockPolicy,
     };
     use pplx_space_spaced_guest_protocol::proto::bridge_guest::ReadRequest;
 
     let allowed = root.join("allowed");
     let denied = root.join("denied");
+    let exact = root.join("exact");
+    std::fs::write(&exact, b"original").unwrap();
+    let owner = std::fs::metadata(root).unwrap();
+    std::os::unix::fs::chown(&exact, Some(owner.uid()), Some(owner.gid())).unwrap();
     let readable = root.join("readable");
     std::fs::write(&readable, b"public\n").unwrap();
     std::fs::set_permissions(&readable, std::fs::Permissions::from_mode(0o666)).unwrap();
@@ -173,17 +177,18 @@ async fn confined_tree(root: &std::path::Path, executable: WorkerExecutable) {
     std::os::unix::fs::symlink(&denied, allowed.join("alias")).unwrap();
     // A distinct inode even if sh and true are applets of one binary.
     std::fs::copy("/bin/true", allowed.join("other")).unwrap();
-    let config = ExecutionServiceConfig {
+    let mut config = ExecutionServiceConfig {
         default_operation_user: GuestUserName::parse("nobody").unwrap(),
         worker_executable: Some(executable),
         confinement: Some(Confinement {
+            landlock: LandlockPolicy::Required,
             read_only: ["/bin/sh", "/lib", "/lib64", "/usr/lib"]
                 .into_iter()
                 .map(std::path::PathBuf::from)
                 .filter(|path| path.exists())
                 .chain([readable.clone()])
                 .collect(),
-            read_write: vec![allowed.clone()],
+            read_write: vec![allowed.clone(), exact.clone()],
             // The ELF interpreter also needs execute permission.
             execute: [
                 "/bin/sh",
@@ -199,19 +204,44 @@ async fn confined_tree(root: &std::path::Path, executable: WorkerExecutable) {
         }),
         ..Default::default()
     };
-    let service = match ExecutionService::with_config(CancellationToken::new(), config) {
-        Ok(service) => service,
+    let expected = match ExecutionService::with_config(CancellationToken::new(), config.clone()) {
+        Ok(strict) => {
+            strict.close();
+            strict.drain().await.unwrap();
+            ConfinementLevel::Landlock
+        }
         Err(CreateExecutionServiceError::Confinement(error))
-            if matches!(
-                error.raw_os_error(),
-                Some(nix::libc::ENOSYS | nix::libc::EOPNOTSUPP | nix::libc::EPERM)
-            ) || error.kind() == std::io::ErrorKind::Unsupported =>
+            if error.kind() == std::io::ErrorKind::Unsupported =>
         {
-            eprintln!("kernel refused required confinement; service stayed closed: {error}");
+            ConfinementLevel::RpcOnly
+        }
+        Err(CreateExecutionServiceError::Confinement(error))
+            if error.raw_os_error() == Some(nix::libc::EPERM) =>
+        {
+            config.confinement.as_mut().unwrap().landlock = LandlockPolicy::BestEffort;
+            assert!(
+                matches!(ExecutionService::with_config(CancellationToken::new(), config),
+                Err(CreateExecutionServiceError::Confinement(err)) if err.raw_os_error() == Some(nix::libc::EPERM))
+            );
             return;
         }
         Err(error) => panic!("confined service: {error}"),
     };
+    config.confinement.as_mut().unwrap().landlock = LandlockPolicy::BestEffort;
+    let mut invalid = config.clone();
+    invalid
+        .confinement
+        .as_mut()
+        .unwrap()
+        .read_only
+        .push(root.join("missing"));
+    assert!(matches!(
+        ExecutionService::with_config(CancellationToken::new(), invalid),
+        Err(CreateExecutionServiceError::Confinement(error)) if error.kind() == std::io::ErrorKind::NotFound
+    ));
+    let service = ExecutionService::with_config(CancellationToken::new(), config).unwrap();
+    assert_eq!(service.confinement_level(), Some(expected));
+    eprintln!("testing guest confinement: {expected:?}");
     let files = service.filesystem_service();
     let stat = files
         .stat_info(tonic::Request::new(StatRequest {
@@ -231,6 +261,16 @@ async fn confined_tree(root: &std::path::Path, executable: WorkerExecutable) {
             user: None,
         })
     };
+    // A writable file alone cannot authorize publishing a sibling over it.
+    let mut replace = write(&exact, "exact");
+    replace.get_mut().entries[0].append = false;
+    let result = files.write_batch(replace).await;
+    if expected == ConfinementLevel::RpcOnly {
+        assert_eq!(result.unwrap_err().code(), tonic::Code::PermissionDenied);
+        assert_eq!(std::fs::read(&exact).unwrap(), b"original");
+    } else {
+        result.unwrap();
+    }
     // Refuse an override before account lookup or reserving a retry key.
     let other = "unconfigured-account";
     let input = allowed.join("input");
@@ -244,6 +284,22 @@ async fn confined_tree(root: &std::path::Path, executable: WorkerExecutable) {
     let mut granted = write(&input, "ok");
     granted.get_mut().user = Some("nobody".into());
     files.write_batch(granted).await.unwrap();
+    let mut overwrite = write(&input, "overwrite");
+    overwrite.get_mut().entries[0].append = false;
+    files.write_batch(overwrite).await.unwrap();
+    let mut contents = files
+        .read(tonic::Request::new(ReadRequest {
+            path: input.display().to_string(),
+            ..Default::default()
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        &contents.next().await.unwrap().unwrap().data[..],
+        b"granted\n"
+    );
+    drop(contents);
     assert_eq!(
         files
             .write_batch(write(&denied, "denied"))
@@ -252,17 +308,48 @@ async fn confined_tree(root: &std::path::Path, executable: WorkerExecutable) {
             .code(),
         tonic::Code::PermissionDenied
     );
-    let read = files
-        .read(tonic::Request::new(ReadRequest {
-            path: allowed.join("alias").display().to_string(),
+    for path in [denied.clone(), allowed.join("alias")] {
+        let read = files
+            .read(tonic::Request::new(ReadRequest {
+                path: path.display().to_string(),
+                ..Default::default()
+            }))
+            .await;
+        let error = match read {
+            Err(error) => error,
+            Ok(response) => response.into_inner().next().await.unwrap().unwrap_err(),
+        };
+        assert_eq!(error.code(), tonic::Code::PermissionDenied);
+    }
+    let upload = futures_util::stream::iter([Ok(WriteRequest {
+        message: Some(WriteMessage::Open(WriteOpen {
+            path: denied.display().to_string(),
             ..Default::default()
-        }))
-        .await;
-    let error = match read {
-        Err(error) => error,
-        Ok(response) => response.into_inner().next().await.unwrap().unwrap_err(),
-    };
-    assert_eq!(error.code(), tonic::Code::PermissionDenied);
+        })),
+    })]);
+    assert_eq!(
+        files
+            .write_file(tonic::Request::new(upload))
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::PermissionDenied
+    );
+    std::os::unix::fs::symlink(root, allowed.join("outside")).unwrap();
+    for (key, path) in [
+        ("ancestor", allowed.join("outside/denied")),
+        ("parent", allowed.join("../denied")),
+        ("readonly", readable.clone()),
+    ] {
+        assert_eq!(
+            files
+                .write_batch(write(&path, key))
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+    }
     let start = |command: Vec<String>, key: &str| {
         tonic::Request::new(StartRequest {
             command,
@@ -293,7 +380,15 @@ async fn confined_tree(root: &std::path::Path, executable: WorkerExecutable) {
         tonic::Code::PermissionDenied
     );
     // The second shell opens the files itself, without another service call.
-    let script = r#"
+    let script = match expected {
+        ConfinementLevel::RpcOnly => {
+            r#"
+        read line < allowed/input && test "$line" = granted || exit 1
+        echo success > allowed/result
+    "#
+        }
+        ConfinementLevel::Landlock => {
+            r#"
         read line < allowed/input && test "$line" = granted || exit 1
         read line < readable && test "$line" = public || exit 5
         (echo changed > readable) && exit 6
@@ -301,7 +396,9 @@ async fn confined_tree(root: &std::path::Path, executable: WorkerExecutable) {
         (echo changed > denied) && exit 3
         allowed/other && exit 4
         echo success > allowed/result
-    "#;
+    "#
+        }
+    };
     let mut events = Process::start(
         &service,
         start(

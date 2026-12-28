@@ -661,15 +661,23 @@ impl WorkerPool {
             worker_raw_fd,
             self.identity_policy,
         );
-        if let Some(rules) = self.ruleset.clone() {
+        if let Some(rules) = &self.ruleset {
             // An old worker rejects the unknown identity mode instead of
             // silently serving requests without the required restriction.
-            command.env(
-                WORKER_IDENTITY_POLICY_ENV,
-                format!("restricted-landlock:{}", rules.fd.as_raw_fd()),
-            );
-            // SAFETY: only fcntl on a live descriptor in the forked child.
-            unsafe { command.pre_exec(move || clear_fd_cloexec(&rules.fd)) };
+            match &rules.enforcement {
+                crate::confinement::Enforcement::Landlock(fd) => {
+                    let fd = Arc::clone(fd);
+                    command.env(
+                        WORKER_IDENTITY_POLICY_ENV,
+                        format!("restricted-landlock:{}", fd.as_raw_fd()),
+                    );
+                    // SAFETY: only fcntl on a live descriptor in the forked child.
+                    unsafe { command.pre_exec(move || clear_fd_cloexec(fd.as_ref())) };
+                }
+                crate::confinement::Enforcement::RpcOnly(_) => {
+                    command.env(WORKER_IDENTITY_POLICY_ENV, "restricted-rpc");
+                }
+            }
         }
         // The socketpair is CLOEXEC by default. Clear it only in the forked
         // worker so concurrent user process spawns cannot inherit this fd.
@@ -976,27 +984,35 @@ pub(crate) fn run_from_environment() -> Result<bool, FilesystemWorkerError> {
         .map_err(FilesystemWorkerError::InvalidFd)?;
     let policy = std::env::var(WORKER_IDENTITY_POLICY_ENV)
         .map_err(FilesystemWorkerError::MissingIdentityPolicy)?;
-    let (policy, ruleset) = if let Some(fd) = policy.strip_prefix("restricted-landlock:") {
+    let (policy, protection) = if let Some(fd) = policy.strip_prefix("restricted-landlock:") {
         (
             crate::IdentityPolicy::Restricted,
-            Some(fd.parse().map_err(FilesystemWorkerError::InvalidFd)?),
+            WorkerProtection::Landlock(fd.parse().map_err(FilesystemWorkerError::InvalidFd)?),
         )
+    } else if policy == "restricted-rpc" {
+        (crate::IdentityPolicy::Restricted, WorkerProtection::RpcOnly)
     } else {
         (
             crate::IdentityPolicy::parse(&policy)
                 .map_err(FilesystemWorkerError::InvalidIdentityPolicy)?,
-            None,
+            WorkerProtection::None,
         )
     };
-    run_worker(user, raw_fd, policy, ruleset)?;
+    run_worker(user, raw_fd, policy, protection)?;
     Ok(true)
+}
+
+enum WorkerProtection {
+    None,
+    Landlock(RawFd),
+    RpcOnly,
 }
 
 fn run_worker(
     user: GuestUserName,
     raw_fd: RawFd,
     policy: crate::IdentityPolicy,
-    ruleset: Option<RawFd>,
+    protection: WorkerProtection,
 ) -> Result<(), FilesystemWorkerError> {
     if policy == crate::IdentityPolicy::Restricted {
         // capset and no_new_privs affect only the calling thread. Dispatch must
@@ -1026,10 +1042,17 @@ fn run_worker(
     account
         .assume_process_credentials(policy)
         .map_err(FilesystemWorkerError::AssumeIdentity)?;
-    if let Some(fd) = ruleset {
-        crate::confinement::restrict(fd).map_err(FilesystemWorkerError::Confinement)?;
-        nix::unistd::close(fd).map_err(|error| FilesystemWorkerError::Confinement(error.into()))?;
-    }
+    use crate::filesystem::Resolution;
+    let resolution = match protection {
+        WorkerProtection::None => Resolution::Normal,
+        WorkerProtection::RpcOnly => Resolution::NoSymlinks,
+        WorkerProtection::Landlock(fd) => {
+            crate::confinement::restrict(fd).map_err(FilesystemWorkerError::Confinement)?;
+            nix::unistd::close(fd)
+                .map_err(|error| FilesystemWorkerError::Confinement(error.into()))?;
+            Resolution::Normal
+        }
+    };
 
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -1043,7 +1066,7 @@ fn run_worker(
         let telemetry =
             pplx_space_service_host::init_service_subprocess(crate::WORKER_SERVICE_NAME)
                 .map_err(FilesystemWorkerError::Telemetry)?;
-        let result = serve_worker_stream(stream, account).await;
+        let result = serve_worker_stream(stream, account, resolution).await;
         // Keep this current-thread runtime driving network I/O while the
         // shared guard performs its bounded metrics and trace shutdown.
         // Supervisor SIGKILL bypasses destructors and can lose pending data.
@@ -1056,6 +1079,7 @@ fn run_worker(
 async fn serve_worker_stream(
     stream: std::os::unix::net::UnixStream,
     account: GuestAccount,
+    resolution: crate::filesystem::Resolution,
 ) -> Result<(), FilesystemWorkerError> {
     let stream =
         tokio::net::UnixStream::from_std(stream).map_err(FilesystemWorkerError::AdoptStream)?;
@@ -1065,6 +1089,7 @@ async fn serve_worker_stream(
     let mut service =
         FilesystemWorkerService::new(account.name().clone(), CancellationToken::new());
     service.account = Some(Arc::new(account));
+    service.resolution = resolution;
     pplx_space_common_grpc::grpc_server_builder()
         .concurrency_limit_per_connection(IDENTITY_WORKER_MAX_CONCURRENT_REQUESTS)
         .add_service(

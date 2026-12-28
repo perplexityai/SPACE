@@ -23,20 +23,40 @@ and error evolution, requires a separate crate-level policy before stabilization
 ## Optional Linux confinement
 
 Set `ExecutionServiceConfig::confinement` to apply one fixed profile to a
-service and its identity workers. It requires restricted non-root identities
-and Landlock ABI 3 or newer (including truncate). An absent profile keeps
-existing behavior; a present profile with empty grants denies program launches
-and opening files for read or write. Failure to prepare the ruleset fails construction.
-Failure to enter it prevents the child from executing or the worker from
-serving. Use a matching worker: older workers reject the new identity mode.
+service and its identity workers. An absent profile keeps existing behavior.
+An empty profile denies launches and file reads and writes. Both enforcement
+levels require restricted non-root identities and a matching worker. Older
+workers reject the new launch modes.
+
+| Launcher policy | Landlock ABI 3 or newer | Missing, disabled or older Landlock |
+| --- | --- | --- |
+| `--confine` (default `LandlockPolicy::Required`) | Landlock | Refuse startup |
+| `--confine --best-effort` (`LandlockPolicy::BestEffort`) | Landlock | Warn and use RPC checks only |
+
+The service probes once at startup. Check `ExecutionService::confinement_level()`
+for the effective level. Invalid grants, permission errors, and failures to
+create, populate or enter a supported ruleset never trigger a downgrade.
+Restart on an upgraded kernel to pick up the stronger enforcement.
+
+**RPC-only is not a boundary for untrusted code.** It checks the initial
+executable and account, plus read, upload and batch-write requests. Once an
+allowed interpreter starts, its own file access and child launches are governed
+by ordinary OS permissions. Use required mode when that distinction matters.
+RPC-only file requests require absolute paths without `..` or symlinks. The
+worker uses Linux `openat2` and pins write parents through `/proc/self/fd`.
+RPC-only writes require a writable parent directory: appends may create a
+file and overwrites may rename a temporary sibling. An exact file grant
+alone permits reads but cannot authorize those directory changes.
+Protect grant roots, mount topology and executable paths throughout the
+service lifetime. Mkdir, remove and rename are refused in this mode.
 
 - Use absolute paths that exist at startup. Grants are additive: a read-only
   child cannot narrow a writable parent. Protect the guest filesystem, grant
-  roots and symlink targets during startup and on restart. The kernel binds
+  roots and symlink targets during startup and on restart. Landlock binds
   grants to objects, not future replacements at the same path.
 - Grant reads for executables, shared libraries and runtime data. Grant
   execution separately for each program and its ELF or script interpreter.
-  Initial launches require an exact path, with no PATH search. Descendants
+  Initial launches require an exact path, with no PATH search. Under Landlock descendants
   inherit kernel restrictions, not the launcher's string comparison.
 - File contents and mutations go through confined workers. Metadata, listing,
   watch creation and change tracking are unavailable under this profile, as
