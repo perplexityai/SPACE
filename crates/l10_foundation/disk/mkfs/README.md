@@ -74,8 +74,10 @@ uses either yet. The caller starts the process and must:
 - watch the standard output of the process, and once `helper_asks` is true,
   answer with `tell_helper`: a go only if the serve still serves
   `NewWriteFile::served`;
-- give what the process wrote to `helper_answer`;
-- on `HeldInHelper`, keep the device and write file until the process is gone.
+- give what the process wrote to `helper_answer`, with a way to ask whether the
+  process is gone. A process whose tool still holds the device reads as
+  `NotKnownStillRunning`: keep the device and write file until `child_ended` says
+  it is gone.
 
 The process writes nothing to the device without a go. The serve is also asked by
 `make_in_helper` before the process starts and after it answers, and an answer

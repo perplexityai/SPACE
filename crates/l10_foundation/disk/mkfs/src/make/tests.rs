@@ -731,15 +731,18 @@ fn a_helper_that_asked_writes_only_on_a_whole_go() {
 fn what_a_helper_said_reads_as_its_answer() {
     let held = "failed the time limit passed and a tool still holds the device\n";
     for before in ["", "ask\n"] {
-        let read = |line: &str| crate::helper_answer(format!("{before}{line}").as_bytes());
+        let read = |line: &str| crate::helper_answer(format!("{before}{line}").as_bytes(), || true);
         assert!(matches!(read("made 7\n"), Some(Ok(Made { blocks: 7 }))));
         assert!(
             matches!(read("failed why\n"), Some(Err(MkfsError::InHelper(why))) if why == "why")
         );
-        assert!(matches!(read(held), Some(Err(MkfsError::HeldInHelper))));
+        assert!(matches!(
+            read(held),
+            Some(Err(MkfsError::NotKnownStillRunning(_)))
+        ));
         assert!(read("made 7").is_none());
     }
-    assert!(crate::helper_answer(b"ask\n").is_none());
+    assert!(crate::helper_answer(b"ask\n", || true).is_none());
     assert!(crate::helper_asks(b"ask\n"));
     assert!(!crate::helper_asks(b"ask"));
     assert!(!crate::helper_asks(b"made 7\n"));
@@ -749,4 +752,26 @@ fn what_a_helper_said_reads_as_its_answer() {
     crate::tell_helper(&go, false).unwrap();
     assert!(crate::tell_helper(&go, true).is_err());
     assert_eq!(fs::read(&go).unwrap(), b"no\n");
+}
+
+#[test]
+fn a_held_tool_of_a_helper_is_still_running_until_the_helper_exits() {
+    let gone = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let seen = gone.clone();
+    let made = crate::make_in_helper(
+        helper_file(),
+        helper_wanted(Duration::from_secs(9)),
+        || Some(SERVED),
+        |_| {
+            let exited = move || seen.load(std::sync::atomic::Ordering::Relaxed);
+            let said = b"ask\nfailed the time limit passed and a tool still holds the device\n";
+            crate::helper_answer(said, exited).unwrap()
+        },
+    );
+    let Err(MkfsError::NotKnownStillRunning(mut tool)) = made else {
+        panic!("{made:?}");
+    };
+    assert!(!tool.child_ended());
+    gone.store(true, std::sync::atomic::Ordering::Relaxed);
+    assert!(tool.child_ended());
 }

@@ -274,11 +274,6 @@ pub enum MkfsError {
     /// written is not known: treat the file system as not made.
     #[error("the make failed: {0}")]
     InHelper(String),
-    /// The make of another process passed its limit, and a tool of it still
-    /// holds the device. The caller must keep the device until that process
-    /// is gone.
-    #[error("the time limit passed and a tool still holds the device")]
-    HeldInHelper,
     #[error("the thread that made the file system was lost")]
     WorkerLost,
 }

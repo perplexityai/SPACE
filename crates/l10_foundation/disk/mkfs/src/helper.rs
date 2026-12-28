@@ -14,8 +14,8 @@ use std::{
 use uuid::Uuid;
 
 use crate::{
-    Asked, MAX_TIME_LIMIT, Made, MkfsError, NewWriteFile, Served, Tool, Wanted, child,
-    make_file_system,
+    Asked, MAX_TIME_LIMIT, Made, MkfsError, NewWriteFile, Served, StillRunning, Tool, Wanted,
+    child, make_file_system,
 };
 
 /// What the helper's first argument is, for a program that has other work too.
@@ -235,9 +235,15 @@ fn answer(line: &str) {
     }
 }
 
-/// What a helper said: `None` until it has said a whole line.
+/// What a helper said: `None` until it has said a whole line. `exited` says,
+/// without blocking, whether the helper's process is gone. It is kept only for a
+/// helper whose tool still holds the device, which reads as
+/// [`MkfsError::NotKnownStillRunning`] until then.
 #[must_use]
-pub fn helper_answer(said: &[u8]) -> Option<Result<Made, MkfsError>> {
+pub fn helper_answer(
+    said: &[u8],
+    exited: impl FnMut() -> bool + Send + Sync + 'static,
+) -> Option<Result<Made, MkfsError>> {
     let said = said.strip_prefix(ASK).unwrap_or(said);
     let end = said.iter().position(|byte| *byte == b'\n')?;
     let line = String::from_utf8_lossy(said.get(..end)?);
@@ -246,7 +252,9 @@ pub fn helper_answer(said: &[u8]) -> Option<Result<Made, MkfsError>> {
         .and_then(|blocks| blocks.parse().ok());
     Some(match made {
         Some(blocks) => Ok(Made { blocks }),
-        None if line == TOOL_HOLDS => Err(MkfsError::HeldInHelper),
+        None if line == TOOL_HOLDS => {
+            Err(MkfsError::NotKnownStillRunning(StillRunning::until(exited)))
+        }
         None => Err(MkfsError::InHelper(
             line.strip_prefix("failed ").unwrap_or(&line).to_owned(),
         )),
