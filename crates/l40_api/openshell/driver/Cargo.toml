@@ -24,6 +24,7 @@ url = { workspace = true }
 
 # internal
 pplx-space-openshell-protocol = { workspace = true }
+pplx-space-spaced-guest-protocol = { workspace = true }
 
 [dev-dependencies]
 hyper-util = { workspace = true, features = ["tokio"] }
