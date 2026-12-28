@@ -22,8 +22,9 @@ and error evolution, requires a separate crate-level policy before stabilization
 
 ## Optional Linux confinement
 
-Set `ExecutionServiceConfig::confinement` to apply one fixed profile to a
-service and its identity workers. An absent profile keeps existing behavior.
+Set `ExecutionServiceConfig::confinement` to `ConfinementMode::Fixed(profile)`
+for a local profile or `HostManaged` to wait for the host. The default
+is `Disabled`, which preserves existing behavior.
 An empty profile denies launches and file reads and writes. Both enforcement
 levels require restricted non-root identities and a matching worker. Older
 workers reject the new launch modes.
@@ -41,8 +42,8 @@ does not roll back a batch. The daemon supplies allowlists only; the library's
 | `--confine` (default `LandlockPolicy::Required`) | Landlock | Refuse startup |
 | `--confine --best-effort` (`LandlockPolicy::BestEffort`) | Landlock | Warn and use RPC checks only |
 
-The service probes once at startup. Check `ExecutionService::confinement_level()`
-for the effective level. Invalid grants, permission errors, and failures to
+Check `ExecutionService::confinement_state()` for `Disabled`, `Pending` or
+`Active(level)`. Invalid grants, permission errors, and failures to
 create, populate or enter a supported ruleset never trigger a downgrade.
 Restart on an upgraded kernel to pick up the stronger enforcement.
 
@@ -103,6 +104,45 @@ Landlock enabled. Keep the flags on rollback: an unsupported daemon must
 reject them rather than serve unconfined. Removing the flags explicitly
 disables confinement. No template or execution environment opts in by default.
 
+### Configuring a sandbox from spaced-host
+
+Start the Linux daemon with `--require-confinement` instead of `--confine`.
+Readiness allows the control connection; process starts and file access stay
+closed until the trusted host calls `SpacedHostClient::configure_confined_guest`
+with a profile and a nonzero generation. This mode requires disabled SSH and
+privilege elevation. Disable any live SSH grant in a separate access update
+before installation. Access-only reconciliation can confirm those disabled
+settings independently, but cannot install a profile or unlock execution.
+Retry installation with the same profile and profile generation, even if
+the manager has since advanced its access generation.
+Recreate the sandbox to change its ceiling. Reapply after a daemon restart;
+do not reuse the old acknowledgement.
+
+Set `StartProcessOptions::confinement` to a `LaunchConfinement` with the
+returned acknowledgement and optional narrower profile. Use the same
+`start_process_stream_with_options` call for every launch. Both profiles
+must explicitly set `allow_rpc_only` to accept a guest without Landlock.
+A stale generation, a different daemon or an unexpected level fails the
+launch. Wire grants must be within the sandbox grants for the requested
+operation. The daemon retains one descriptor per managed grant (at most 256).
+Exact grants reuse the installed object. Descendants resolve beneath that
+descriptor without following symlinks. Keep the same idempotency key and
+ordered limits on retries.
+
+Only enable per-launch limits on routes whose minimum versions preserve
+`StartRequest.confinement` across every hop, including the manager and host.
+Older intermediaries can silently discard the field. The host checks guest
+support on the dispatch connection; this cannot detect an older host.
+Disable confined traffic before rolling back to an incompatible version.
+Starts without limits and standalone file operations use the sandbox
+ceiling. Keep file, control and reconnect access away from narrower callers.
+
+The sandbox lifecycle controller that opts in must persist the profile and
+generation, keep the daemon flag on restart and rollback, and retry installation
+after reconnect. It must block workload readiness until it verifies a fresh
+acknowledgement for the current daemon instance. The manager's access reconciler
+does not own that state. No lifecycle controller opts in here.
+
 ### Narrowing a launch in an embedded service
 
 Call `ExecutionService::restrict_launch` off the async runtime with a second
@@ -123,8 +163,7 @@ not what the program can do once started. Check `confinement_level()`.
 Grant paths must be trusted when preparing either profile. This handle
 exposes no filesystem, attach or control methods. Standalone file requests
 still use the service profile; do not give restricted callers the service
-or its file handle. The launch limits are local to the Rust embedding API,
-not fields on the process RPC.
+or its file handle.
 
 ## Guest process requirements
 

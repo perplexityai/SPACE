@@ -93,7 +93,7 @@ pub(super) enum IdempotencyRecord {
     ProcessStarted {
         instance: Arc<()>,
         process_id: ProcessId,
-        scope: Option<uuid::Uuid>,
+        scope: Option<[u8; 32]>,
     },
 }
 

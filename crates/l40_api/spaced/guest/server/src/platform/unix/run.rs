@@ -32,7 +32,7 @@ pub struct SpacedGuestRunConfig {
     pub service_config: Option<SpacedGuestServiceConfig>,
     /// Trusted launcher policy, independent of request and sandbox environments.
     #[cfg(target_os = "linux")]
-    pub confinement: Option<super::Confinement>,
+    pub confinement: super::ConfinementMode,
 }
 
 /// Why the guest daemon returned without a clean shutdown.

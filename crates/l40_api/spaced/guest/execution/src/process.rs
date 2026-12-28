@@ -714,7 +714,7 @@ impl Drop for ProcessIdClaim {
     }
 }
 
-type LaunchScope = Option<uuid::Uuid>;
+type LaunchScope = Option<[u8; 32]>;
 
 struct ProcessRecord {
     scope: LaunchScope,
@@ -2325,11 +2325,13 @@ impl Process for ExecutionService {
         )?;
         let received_at = Instant::now();
         #[cfg(target_os = "linux")]
-        let limits = request
-            .extensions_mut()
-            .remove::<crate::confinement::LaunchLimits>();
+        let limits = self.launch_limits(&mut request)?;
+        #[cfg(not(target_os = "linux"))]
+        if request.get_ref().confinement.is_some() {
+            return Err(Status::failed_precondition("confinement requires Linux"));
+        }
         #[cfg(target_os = "linux")]
-        let scope = limits.as_ref().map(|limits| limits.id);
+        let scope = limits.as_ref().map(|limits| limits.id());
         #[cfg(not(target_os = "linux"))]
         let scope = None;
         let ingress = request
@@ -2380,7 +2382,7 @@ impl Process for ExecutionService {
         }
         let account_name = user.unwrap_or_else(|| self.inner.default_operation_user.clone());
         #[cfg(target_os = "linux")]
-        if let Some(rules) = &self.inner.confinement {
+        if let Some(rules) = self.active_rules()? {
             rules.require_user(&account_name)?;
         }
         let (account, _start_admission) = resolve_process_account(
@@ -2520,16 +2522,6 @@ impl Process for ExecutionService {
             command.stdout(std::process::Stdio::piped());
             command.stderr(std::process::Stdio::piped());
         }
-        #[cfg(target_os = "linux")]
-        if let Some(rules) = &self.inner.confinement {
-            rules.configure(
-                &mut command,
-                limits.as_ref().map(|limits| limits.rules.as_ref()),
-            )?;
-        }
-        // The last hook, so it runs only once every other one has.
-        spawn_progress.record_exec(&mut command);
-
         let reservation = match self
             .inner
             .idempotency
@@ -2567,6 +2559,17 @@ impl Process for ExecutionService {
             IdempotencyLookup::Completed(Err(status)) => return Err(status),
             IdempotencyLookup::Reserved(reservation) => reservation,
         };
+
+        #[cfg(target_os = "linux")]
+        if let Some(rules) = self.active_rules()? {
+            let limits = match limits {
+                Some(policy) => Some(policy.resolve(self, &_start_admission).await?),
+                None => None,
+            };
+            rules.configure(&mut command, limits.as_deref())?;
+        }
+        // The last hook, so it runs only once every other one has.
+        spawn_progress.record_exec(&mut command);
 
         let process_reservation = self.inner.processes.reserve(scope)?;
         // Before the start begins: a refused thread ends this start with its

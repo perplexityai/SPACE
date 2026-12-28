@@ -175,7 +175,7 @@ enum ClientAcquisition {
 
 #[derive(Clone)]
 pub(crate) struct WorkerPool {
-    pub(crate) ruleset: Option<Arc<crate::confinement::Ruleset>>,
+    pub(crate) ruleset: Option<Arc<crate::confinement::SandboxPolicy>>,
     executable: crate::WorkerExecutable,
     identity_policy: crate::IdentityPolicy,
     guest_cgroups: Option<Arc<crate::ExecutionCgroups>>,
@@ -619,6 +619,20 @@ impl WorkerPool {
         result
     }
 
+    /// Check the real worker's Ready handshake without publishing it in the
+    /// pool. A managed candidate has no profile yet and cannot serve traffic.
+    pub(crate) async fn probe(&self, user: &GuestUserName) -> Result<(), Status> {
+        let mut probe = self.clone();
+        probe.shutdown = self.shutdown.child_token();
+        let _cancel = probe.shutdown.clone().drop_guard();
+        if matches!(probe.ruleset.as_deref(), Some(crate::confinement::SandboxPolicy::Managed(slot)) if slot.get().is_none())
+        {
+            probe.ruleset = None;
+        }
+        probe.spawn_worker(user).await?.stop().await;
+        Ok(())
+    }
+
     async fn spawn_worker(&self, user: &GuestUserName) -> Result<WorkerClient, Status> {
         if self.shutdown.is_cancelled() {
             return Err(crate::refused(Status::unavailable("guest shutting down")));
@@ -661,7 +675,8 @@ impl WorkerPool {
             worker_raw_fd,
             self.identity_policy,
         );
-        if let Some(rules) = &self.ruleset {
+        if let Some(policy) = &self.ruleset {
+            let rules = policy.rules()?;
             // An old worker rejects the unknown identity mode instead of
             // silently serving requests without the required restriction.
             match &rules.enforcement {

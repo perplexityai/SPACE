@@ -183,6 +183,7 @@ pub(super) async fn open_write_target(
     tasks: tokio_util::task::TaskTracker,
     resolution: crate::filesystem::Resolution,
 ) -> Result<WriteTarget, Status> {
+    #[cfg(target_os = "linux")]
     use crate::filesystem::Resolution;
     use std::os::unix::fs::OpenOptionsExt;
     tokio::task::spawn_blocking(move || -> io::Result<_> {

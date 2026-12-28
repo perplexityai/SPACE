@@ -30,9 +30,9 @@ pub struct ExecutionServiceConfig {
     pub default_working_dir: Option<std::path::PathBuf>,
     pub filesystem_execution: FilesystemExecutionMode,
     pub identity_policy: IdentityPolicy,
-    /// Mandatory when present. Requires restricted identities and identity workers.
+    /// Fixed and host-managed profiles require restricted identity workers.
     #[cfg(target_os = "linux")]
-    pub confinement: Option<crate::Confinement>,
+    pub confinement: crate::ConfinementMode,
     /// Required on Linux when using identity workers. Never inferred from the host.
     pub worker_executable: Option<crate::WorkerExecutable>,
     /// Grace for supervised filesystem work after request cancellation. Service
@@ -64,7 +64,7 @@ impl Default for ExecutionServiceConfig {
             guest_memory_bytes: None,
             worker_executable: None,
             #[cfg(target_os = "linux")]
-            confinement: None,
+            confinement: crate::ConfinementMode::Disabled,
             identity_policy: if cfg!(target_os = "linux") {
                 IdentityPolicy::Restricted
             } else {
@@ -113,7 +113,7 @@ pub(super) struct ExecutionServiceInner {
     pub(super) default_working_dir: Option<std::path::PathBuf>,
     pub(super) identity_policy: IdentityPolicy,
     #[cfg(target_os = "linux")]
-    pub(super) confinement: Option<Arc<crate::confinement::Ruleset>>,
+    pub(super) confinement: Option<Arc<crate::confinement::SandboxPolicy>>,
     pub(super) process_env: RwLock<EnvMap>,
     pub(super) processes: ProcessRegistry,
     pub(super) idempotency: IdempotencyStore,
@@ -122,12 +122,6 @@ pub(super) struct ExecutionServiceInner {
 }
 
 impl ExecutionService {
-    /// Actual protection, or None for an unconfigured service.
-    #[cfg(target_os = "linux")]
-    pub fn confinement_level(&self) -> Option<crate::ConfinementLevel> {
-        self.inner.confinement.as_ref().map(|rules| rules.level())
-    }
-
     /// Extend the same admission lifetime to daemon-owned forwarding operations.
     pub fn admit_external_operation(
         &self,
@@ -220,19 +214,29 @@ impl ExecutionService {
             .identity_policy
             .validate(config.filesystem_execution)?;
         #[cfg(target_os = "linux")]
-        let (filesystem, confinement) = if let Some(profile) = config.confinement {
-            if config.identity_policy != IdentityPolicy::Restricted {
-                return Err(CreateExecutionServiceError::UnrestrictedConfinement);
+        let (filesystem, confinement) = {
+            use crate::{ConfinementMode, confinement::SandboxPolicy};
+            let policy = match config.confinement {
+                ConfinementMode::Disabled => None,
+                _ if config.identity_policy != IdentityPolicy::Restricted => {
+                    return Err(CreateExecutionServiceError::UnrestrictedConfinement);
+                }
+                ConfinementMode::Fixed(profile) => Some(SandboxPolicy::Fixed(
+                    profile
+                        .compile(config.default_operation_user.clone())
+                        .map_err(CreateExecutionServiceError::Confinement)?,
+                )),
+                ConfinementMode::HostManaged => Some(SandboxPolicy::Managed(Default::default())),
+            };
+            if let Some(policy) = policy {
+                let rules = Arc::new(policy);
+                (
+                    filesystem.with_confinement(Arc::clone(&rules))?,
+                    Some(rules),
+                )
+            } else {
+                (filesystem, None)
             }
-            let rules = profile
-                .compile(config.default_operation_user.clone())
-                .map_err(CreateExecutionServiceError::Confinement)?;
-            (
-                filesystem.with_confinement(Arc::clone(&rules))?,
-                Some(rules),
-            )
-        } else {
-            (filesystem, None)
         };
         Ok(Self {
             inner: Arc::new(ExecutionServiceInner {
