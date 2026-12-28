@@ -153,8 +153,22 @@ fn slot_look(view: &File, name: &str) -> Result<SlotLook, Status> {
         StatxFlags::TYPE | StatxFlags::INO | StatxFlags::SIZE,
     ) {
         Ok(found) => slot_look_of(&found),
-        Err(rustix::io::Errno::NOENT) => Err(Refusal::NoSuchSlot.status()),
-        Err(error) => Err(Status::internal(format!("stat of a disk slot: {error}"))),
+        Err(error) => Err(stat_failed(error)),
+    }
+}
+
+/// The answer when the kernel refuses the stat of a slot's name.
+#[cfg(target_os = "linux")]
+fn stat_failed(error: rustix::io::Errno) -> Status {
+    match error {
+        rustix::io::Errno::NOENT => Refusal::NoSuchSlot.status(),
+        // Before Linux 4.11 there is no statx: the host lacks what the look
+        // needs, as one that says nothing of mount points does.
+        rustix::io::Errno::NOSYS => {
+            tracing::warn!("the kernel of this node has no statx");
+            Refusal::HostMountUnsupported.status_with("the kernel has no statx")
+        }
+        error => Status::internal(format!("stat of a disk slot: {error}")),
     }
 }
 
