@@ -964,7 +964,7 @@ async fn a_close_waits_for_a_word_on_flushes_that_is_still_out() {
     call.abort();
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_sync_that_fails_after_the_close_answered_is_counted_and_named_by_a_repeat() {
     let rig = Rig::new();
     let (supervisor, spec) = served(&rig).await;
