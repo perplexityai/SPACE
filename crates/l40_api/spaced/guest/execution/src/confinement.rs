@@ -4,6 +4,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
+use pplx_space_guest_process::GuestUserName;
 use rustix::fs::{CWD, Mode, OFlags, ResolveFlags, openat2};
 use tokio::process::Command;
 use tonic::Status;
@@ -43,12 +44,13 @@ struct PathBeneath {
 }
 
 pub(crate) struct Ruleset {
-    pub(crate) fd: Arc<OwnedFd>,
+    pub(crate) fd: OwnedFd,
+    user: GuestUserName,
     programs: Vec<PathBuf>,
 }
 
 impl Confinement {
-    pub(crate) fn compile(self) -> io::Result<Ruleset> {
+    pub(crate) fn compile(self, user: GuestUserName) -> io::Result<Arc<Ruleset>> {
         // SAFETY: the version query takes no attributes and dereferences nothing.
         let abi = unsafe {
             libc::syscall(
@@ -90,10 +92,11 @@ impl Confinement {
                 add_rule(&fd, path, rights)?;
             }
         }
-        Ok(Ruleset {
-            fd: Arc::new(fd),
+        Ok(Arc::new(Ruleset {
+            fd,
+            user,
             programs: self.execute,
-        })
+        }))
     }
 }
 
@@ -143,17 +146,24 @@ fn add_rule(fd: &OwnedFd, path: &Path, mut rights: u64) -> io::Result<()> {
 }
 
 impl Ruleset {
-    pub(crate) fn configure(&self, command: &mut Command) -> Result<(), Status> {
+    pub(crate) fn require_user(&self, user: &GuestUserName) -> Result<(), Status> {
+        if user != &self.user {
+            return Err(Status::permission_denied("account not granted"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn configure(self: &Arc<Self>, command: &mut Command) -> Result<(), Status> {
         // Admission never searches a workload-controlled PATH. The kernel
         // independently checks the inode at exec, including later execs.
         let program = command.as_std().get_program();
         if !self.programs.iter().any(|path| path.as_os_str() == program) {
             return Err(Status::permission_denied("executable not granted"));
         }
-        let fd = Arc::clone(&self.fd);
+        let rules = Arc::clone(self);
         // SAFETY: credentials already installed no_new_privs. Only the
         // restriction syscall and errno access run between fork and exec.
-        unsafe { command.pre_exec(move || restrict(fd.as_raw_fd())) };
+        unsafe { command.pre_exec(move || restrict(rules.fd.as_raw_fd())) };
         Ok(())
     }
 }

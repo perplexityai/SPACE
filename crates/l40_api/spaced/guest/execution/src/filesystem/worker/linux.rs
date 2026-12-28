@@ -175,7 +175,7 @@ enum ClientAcquisition {
 
 #[derive(Clone)]
 pub(crate) struct WorkerPool {
-    pub(crate) ruleset: Option<Arc<std::os::fd::OwnedFd>>,
+    pub(crate) ruleset: Option<Arc<crate::confinement::Ruleset>>,
     executable: crate::WorkerExecutable,
     identity_policy: crate::IdentityPolicy,
     guest_cgroups: Option<Arc<crate::ExecutionCgroups>>,
@@ -661,15 +661,15 @@ impl WorkerPool {
             worker_raw_fd,
             self.identity_policy,
         );
-        if let Some(fd) = self.ruleset.clone() {
+        if let Some(rules) = self.ruleset.clone() {
             // An old worker rejects the unknown identity mode instead of
             // silently serving requests without the required restriction.
             command.env(
                 WORKER_IDENTITY_POLICY_ENV,
-                format!("restricted-landlock:{}", fd.as_raw_fd()),
+                format!("restricted-landlock:{}", rules.fd.as_raw_fd()),
             );
             // SAFETY: only fcntl on a live descriptor in the forked child.
-            unsafe { command.pre_exec(move || clear_fd_cloexec(fd.as_ref())) };
+            unsafe { command.pre_exec(move || clear_fd_cloexec(&rules.fd)) };
         }
         // The socketpair is CLOEXEC by default. Clear it only in the forked
         // worker so concurrent user process spawns cannot inherit this fd.
