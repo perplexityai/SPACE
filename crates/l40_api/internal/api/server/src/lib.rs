@@ -749,7 +749,7 @@ impl ClusterApiService {
     /// write, so a refused caller writes nothing.
     ///
     /// The whole call, including the cohort-restore `NOTIFY`, runs on the one
-    /// connection its transaction holds: under pool pressure it waits for a
+    /// connection held across commit: under pool pressure it waits for a
     /// connection once rather than once per statement group.
     ///
     /// A READY suspend backup projects the sandbox `suspended` unless
@@ -768,8 +768,11 @@ impl ClusterApiService {
             artifact_digests,
             suspend_uncommitted,
         } = finalization;
-        let mut tx = self
-            .db
+        let mut connection =
+            self.db.acquire().await.map_err(|e| {
+                Status::internal(format!("acquire finalize snapshot connection: {e}"))
+            })?;
+        let mut tx = connection
             .begin()
             .await
             .map_err(|e| Status::internal(format!("begin finalize snapshot tx: {e}")))?;
@@ -887,25 +890,6 @@ impl ClusterApiService {
             _ => false,
         };
 
-        // Every backup upload finalizes `ready` here, so this is the primary
-        // wake point for the controller's event-driven cohort restore.
-        // Postgres delivers a transaction's `NOTIFY` only once it commits, and
-        // drops it on rollback, so the listener cannot see it before the row
-        // is visible. Sending it here rather than after commit saves a second
-        // pool checkout, at a price: the signal is advisory (see
-        // [`pplx_space_cluster_trigger_queue::signal`]), yet its failure now
-        // fails the call. The realistic one is Postgres refusing the COMMIT
-        // because the instance-wide `NOTIFY` queue is full; the node retries
-        // the resulting `Internal`, and a replayed finalize to the same state
-        // is a no-op that notifies again.
-        if target_state.is_ready() {
-            pplx_space_cluster_trigger_queue::signal::notify_evacuation_restore_ready(
-                &mut tx, sandbox_id,
-            )
-            .await
-            .map_err(|e| Status::internal(format!("notify cohort-restore listener: {e}")))?;
-        }
-
         tx.commit()
             .await
             .map_err(|e| Status::internal(format!("commit finalize snapshot tx: {e}")))?;
@@ -922,6 +906,23 @@ impl ClusterApiService {
                 projected_sandbox_id,
                 source_node_id,
                 &from_lifecycle,
+            );
+        }
+
+        // A full NOTIFY queue can reject a commit. Keep the advisory wake-up
+        // outside the transaction so it cannot undo a durable backup.
+        if target_state.is_ready()
+            && let Err(err) =
+                pplx_space_cluster_trigger_queue::signal::notify_evacuation_restore_ready(
+                    &mut connection,
+                    sandbox_id,
+                )
+                .await
+        {
+            tracing::warn!(
+                error = %err,
+                sandbox_id = %sandbox_id,
+                "failed to NOTIFY cohort-restore listener; the periodic restore sweep will still pick it up"
             );
         }
 

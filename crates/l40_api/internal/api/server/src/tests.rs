@@ -7195,6 +7195,52 @@ async fn finalize_artifact_backup_checks_out_one_pooled_connection() -> TestResu
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn finalize_artifact_backup_keeps_ready_when_notify_fails() -> TestResult {
+    let Some(fixture) = cluster_fixture_with_max_connections(1).await? else {
+        return Ok(());
+    };
+    let pool = &fixture.db.pool;
+    let sandbox_id = seed_sandbox(pool).await?;
+    let attempt = SnapshotId::new();
+    begin_artifact_backup(
+        &fixture.service,
+        sandbox_id,
+        LocalArtifactId::new(),
+        attempt,
+        pplx_space_sbx_mgr_client::proto::ArtifactKind::Full,
+        pplx_space_sbx_mgr_client::proto::ArtifactOrigin::Suspend,
+    )
+    .await?;
+
+    // Shadow pg_notify only on this fixture's single connection. Sequence
+    // advances survive rollback, so we can prove the failing call ran.
+    sqlx::query(sql!("CREATE SEQUENCE notify_attempts"))
+        .execute(pool)
+        .await?;
+    sqlx::query(sql!(
+        "CREATE FUNCTION public.pg_notify(text, text) RETURNS void LANGUAGE plpgsql AS $$
+         BEGIN
+             PERFORM nextval('notify_attempts');
+             RAISE EXCEPTION 'notification unavailable';
+         END $$"
+    ))
+    .execute(pool)
+    .await?;
+    sqlx::query(sql!("SET search_path = public, pg_catalog"))
+        .execute(pool)
+        .await?;
+
+    finalize_artifact_backup(&fixture.service, attempt).await?;
+    assert!(
+        sqlx::query_scalar::<_, bool>(sql!("SELECT is_called FROM notify_attempts"))
+            .fetch_one(pool)
+            .await?
+    );
+    assert_eq!(snapshot_state(pool, attempt).await?, "ready");
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn begin_artifact_backup_rejects_missing_or_invalid_snapshot_name() -> TestResult {
     let Some(fixture) = cluster_fixture().await? else {
         return Ok(());

@@ -23,7 +23,7 @@ pub mod identity;
 mod listener;
 pub mod metrics;
 
-pub use db::{Db, DbOptions, Executor, SavedLockTimeout, Tx, TxSettings};
+pub use db::{Connection, Db, DbOptions, Executor, SavedLockTimeout, Tx, TxSettings};
 pub use error::{DbError, DbErrorKind};
 pub use listener::set_listener_keepalives;
 

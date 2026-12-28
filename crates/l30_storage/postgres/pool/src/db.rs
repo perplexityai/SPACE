@@ -1,6 +1,6 @@
-//! Store-owned handles on the control-plane database: the pool ([`Db`]), an
-//! open transaction ([`Tx`]), and the [`Executor`] a store verb runs on, which
-//! is either of them.
+//! Store-owned handles on the control-plane database: the pool ([`Db`]), a
+//! checked-out [`Connection`], and an open transaction ([`Tx`]). Each can
+//! supply the [`Executor`] a store verb runs on.
 //!
 //! A crate above the storage layer holds a [`Db`], opens a [`Tx`] when it
 //! needs several statements to commit together, and passes either to store
@@ -168,6 +168,14 @@ impl Db {
 }
 
 impl Db {
+    /// Keep one checkout across a transaction and a post-commit statement.
+    /// Prefer [`Db::begin`] when the transaction alone suffices.
+    pub async fn acquire(&self) -> Result<Connection, DbError> {
+        Ok(Connection {
+            inner: self.pool.acquire().await?,
+        })
+    }
+
     /// Begin a transaction on a connection from the pool.
     pub async fn begin(&self) -> Result<Tx<'static>, DbError> {
         Ok(Tx {
@@ -185,6 +193,22 @@ impl Db {
                 .pool
                 .begin_with(sql!("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY"))
                 .await?,
+        })
+    }
+}
+
+/// A pooled connection returned to the pool on drop. Pass `&mut connection`
+/// to a store verb outside the transaction to run it in autocommit mode.
+#[derive(Debug)]
+pub struct Connection {
+    inner: sqlx::pool::PoolConnection<Postgres>,
+}
+
+impl Connection {
+    /// Borrow this connection until the transaction ends.
+    pub async fn begin(&mut self) -> Result<Tx<'_>, DbError> {
+        Ok(Tx {
+            inner: sqlx::Acquire::begin(&mut *self.inner).await?,
         })
     }
 }
@@ -568,6 +592,7 @@ mod sealed {
     pub trait Sealed {}
 
     impl Sealed for &super::Db {}
+    impl Sealed for &mut super::Connection {}
     impl Sealed for &mut super::Tx<'_> {}
     impl Sealed for &sqlx::PgPool {}
     impl Sealed for &mut sqlx::PgConnection {}
@@ -575,10 +600,10 @@ mod sealed {
     impl Sealed for sqlx::PgConnection {}
 }
 
-/// Where a store verb runs its statements: the pool (`&Db`) or an open
-/// transaction (`&mut Tx`).
+/// Where a store verb runs its statements: the pool (`&Db`), a checked-out
+/// connection (`&mut Connection`), or an open transaction (`&mut Tx`).
 ///
-/// Sealed: only this crate implements it. Besides [`Db`] and [`Tx`], it is
+/// Sealed: only this crate implements it. Besides the handles above, it is
 /// implemented for the driver's pool and connection for the transition, so a
 /// store verb can switch to `impl Executor<'_>` while some of its callers
 /// still hold a `sqlx` pool or pass an open `sqlx` transaction as
@@ -592,6 +617,12 @@ pub trait Executor<'c>: sealed::Sealed + Send {
 impl<'c> Executor<'c> for &'c Db {
     fn into_sqlx(self) -> SqlxExecutor<'c> {
         SqlxExecutor(SqlxExecutorInner::Pool(&self.pool))
+    }
+}
+
+impl<'c> Executor<'c> for &'c mut Connection {
+    fn into_sqlx(self) -> SqlxExecutor<'c> {
+        SqlxExecutor(SqlxExecutorInner::Connection(&mut self.inner))
     }
 }
 
