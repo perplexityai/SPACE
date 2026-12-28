@@ -1,6 +1,104 @@
 use super::*;
 use tokio::sync::Notify;
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn managed_guest_publishes_only_after_access_settings_succeed() {
+    use pplx_space_spaced_guest_protocol::proto::bridge_guest::{
+        ConfinementProfile, GuestAccessConfig, GuestConfig, LaunchConfinement,
+    };
+    if !pplx_space_test_env::root_or_skip("managed guest confinement") {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let user = GuestUserName::parse("nobody").unwrap();
+    let mut service = SpacedGuestService::with_launch_config(
+        CancellationToken::new(),
+        SpacedGuestServiceConfig {
+            default_operation_user: user.clone(),
+            ..Default::default()
+        },
+        ConfinementMode::HostManaged,
+    )
+    .unwrap();
+    let inner = Arc::get_mut(&mut service.inner).unwrap();
+    let sudoers = temp.path().join("sudoers");
+    inner.guest_config =
+        guest_config::GuestConfigController::with_paths(sudoers.clone(), vec![], user);
+    inner.ssh = Arc::new(ssh::SshRuntime::with_host_key_path(
+        temp.path().join("key"),
+        ssh::SshLauncher {
+            execution: inner.execution.clone(),
+            sftp_worker: None,
+        },
+    ));
+    service.ready();
+    let apply = |generation, confinement| {
+        BridgeGuestMeta::configure_guest(
+            &service,
+            Request::new(ConfigureGuestRequest {
+                config: Some(GuestConfig {
+                    access: Some(GuestAccessConfig {
+                        privilege_elevation: ProtoPrivilegeElevation::Disabled as i32,
+                        ssh: None,
+                    }),
+                    confinement,
+                }),
+                generation,
+            }),
+        )
+    };
+    let profile = Some(ConfinementProfile {
+        allow_rpc_only: true,
+        ..Default::default()
+    });
+    let access = apply(9, None).await.unwrap().into_inner();
+    assert_eq!(access.applied_generation, 9);
+    assert!(access.confinement.is_none());
+    assert!(service.inner.execution.confinement_ack().is_none());
+    std::fs::write(&sudoers, b"not a directory").unwrap();
+    assert_eq!(
+        apply(7, profile.clone()).await.unwrap_err().code(),
+        tonic::Code::Internal
+    );
+    assert!(service.inner.execution.confinement_ack().is_none());
+    std::fs::remove_file(sudoers).unwrap();
+    let result = apply(7, profile.clone()).await.unwrap().into_inner();
+    assert_eq!(result.applied_generation, 7);
+    assert_eq!(
+        result.confinement.as_ref().unwrap().service_generation,
+        result.service_generation
+    );
+    assert_eq!(
+        apply(8, profile.clone()).await.unwrap_err().code(),
+        tonic::Code::FailedPrecondition
+    );
+    let access = apply(10, None).await.unwrap().into_inner();
+    assert_eq!(access.applied_generation, 10);
+    assert!(access.confinement.is_none());
+    assert_eq!(
+        apply(9, None).await.unwrap_err().code(),
+        tonic::Code::Aborted
+    );
+    assert_eq!(
+        apply(7, profile).await.unwrap().into_inner().confinement,
+        result.confinement
+    );
+    let request = Request::new(StartRequest {
+        confinement: Some(LaunchConfinement {
+            expected: result.confinement,
+            limits: None,
+        }),
+        command: vec!["/bin/true".into()],
+        cwd: Some("/".into()),
+        idempotency_key: Some("blocked".into()),
+        ..Default::default()
+    });
+    assert!(
+        matches!(service.start(request).await, Err(e) if e.code() == tonic::Code::PermissionDenied)
+    );
+}
+
 #[tokio::test]
 async fn listener_failures_preserve_drain_and_initial_error_priority() {
     use futures_util::FutureExt;

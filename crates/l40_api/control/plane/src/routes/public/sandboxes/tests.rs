@@ -1603,6 +1603,182 @@ async fn native_reads_never_show_the_owners_email() -> TestDbResult<()> {
     .await
 }
 
+/// A create that asks for `mounts` must never be accepted and dropped, and
+/// refusing it must not refuse the empty or extra keys other clients send.
+#[tokio::test]
+async fn create_refuses_requested_mounts_and_nothing_else() -> TestDbResult<()> {
+    Box::pin(async {
+        const KEY: &str = "mounts-refusal-test-key";
+        let db = pg_test_db().await?;
+        insert_creatorless_api_key(&db.pool, "mounts-refusal-test", KEY).await?;
+        let state = AppState::from_pool(db.pool.clone()).await?;
+        let app = axum::Router::new()
+            .nest("/v1", crate::routes::public::v1_router(state.clone()))
+            .with_state(state);
+
+        let deep = format!("{}{}", "[".repeat(200), "]".repeat(200));
+        let cases = [
+            (
+                r#""mounts":[{"path":"/data"}]"#.to_string(),
+                StatusCode::BAD_REQUEST,
+            ),
+            (r#""mounts":{}"#.to_string(), StatusCode::BAD_REQUEST),
+            (format!(r#""mounts":{deep}"#), StatusCode::BAD_REQUEST),
+            (
+                r#""zzz":1e999,"mounts":[{}]"#.to_string(),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                r#""zzz":"\ud800","mounts":[{}]"#.to_string(),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                r#""mounts":[{}],"mounts":[]"#.to_string(),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                r#""mounts":[{}],"mounts":null"#.to_string(),
+                StatusCode::BAD_REQUEST,
+            ),
+            (r#""moun\u0074s":[{}]"#.to_string(), StatusCode::BAD_REQUEST),
+            (r#""mounts":"""#.to_string(), StatusCode::BAD_REQUEST),
+            (r#""mounts":0"#.to_string(), StatusCode::BAD_REQUEST),
+            (r#""mounts":false"#.to_string(), StatusCode::BAD_REQUEST),
+            (r#""mounts":[null]"#.to_string(), StatusCode::BAD_REQUEST),
+            (r#""mounts":[[]]"#.to_string(), StatusCode::BAD_REQUEST),
+            (r#""mounts":[]"#.to_string(), StatusCode::ACCEPTED),
+            (r#""mounts":null"#.to_string(), StatusCode::ACCEPTED),
+            (
+                r#""volumes":[{"path":"/data"}]"#.to_string(),
+                StatusCode::ACCEPTED,
+            ),
+            (r#""zzz":1e999"#.to_string(), StatusCode::ACCEPTED),
+        ]
+        .map(|(fields, expected)| {
+            (
+                format!(r#"{{"template":"seed:latest",{fields}}}"#),
+                expected,
+            )
+        })
+        .into_iter()
+        // A body that is an array names no field, and is taken as before.
+        .chain([(r#"["seed:latest"]"#.to_string(), StatusCode::ACCEPTED)])
+        .map(|(body, expected)| (body.into_bytes(), expected))
+        .chain([
+            // Bytes that are no UTF-8, in a value the create skips.
+            (
+                b"{\"template\":\"seed:latest\",\"zzz\":\"\xff\",\"mounts\":[{}]}".to_vec(),
+                StatusCode::BAD_REQUEST,
+            ),
+            // White space before the object.
+            (
+                b" \t\r\n{\"template\":\"seed:latest\",\"mounts\":[{}]}".to_vec(),
+                StatusCode::BAD_REQUEST,
+            ),
+        ]);
+
+        // A wrong content type is answered first, also for a body with mounts.
+        for body in [
+            vec![b' '; 3 * 1024 * 1024],
+            br#"{"template":"seed:latest","mounts":[{}]}"#.to_vec(),
+        ] {
+            let request = axum::http::Request::post("/v1/sandboxes")
+                .header("authorization", format!("Bearer {KEY}"))
+                .header(IDEMPOTENCY_KEY_HEADER, "mounts-content-type")
+                .header("content-type", "text/plain")
+                .body(axum::body::Body::from(body))?;
+            let response = tower::ServiceExt::oneshot(app.clone(), request).await?;
+            assert_eq!(response.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        }
+
+        for (index, (body, expected)) in cases.enumerate() {
+            let request = axum::http::Request::post("/v1/sandboxes")
+                .header("authorization", format!("Bearer {KEY}"))
+                .header(IDEMPOTENCY_KEY_HEADER, format!("mounts-{index}"))
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(body.clone()))?;
+            let body = String::from_utf8_lossy(&body);
+            let response = tower::ServiceExt::oneshot(app.clone(), request).await?;
+            let status = response.status();
+            let answer = axum::body::to_bytes(response.into_body(), 1024 * 1024).await?;
+            let answer = String::from_utf8(answer.to_vec())?;
+            assert_eq!(status, expected, "{body}: {answer}");
+            assert_eq!(
+                answer.contains("mounts is not supported"),
+                expected == StatusCode::BAD_REQUEST,
+                "{body}: {answer}"
+            );
+        }
+        Ok(())
+    })
+    .await
+}
+
+/// Creates were accepted with `mounts` dropped before they were refused, and a
+/// retry of one must still get the create it was promised.
+#[tokio::test]
+async fn create_with_mounts_replays_a_recorded_create_and_refuses_a_new_one() -> TestDbResult<()> {
+    Box::pin(async {
+        const KEY: &str = "mounts-replay-test-key";
+        let db = pg_test_db().await?;
+        insert_creatorless_api_key(&db.pool, "mounts-replay-test", KEY).await?;
+        let state = AppState::from_pool(db.pool.clone()).await?;
+        let app = axum::Router::new()
+            .nest("/v1", crate::routes::public::v1_router(state.clone()))
+            .with_state(state);
+        let create = async |key: &str, body: &str| -> TestDbResult<_> {
+            let request = axum::http::Request::post("/v1/sandboxes")
+                .header("authorization", format!("Bearer {KEY}"))
+                .header(IDEMPOTENCY_KEY_HEADER, key)
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(body.to_string()))?;
+            let response = tower::ServiceExt::oneshot(app.clone(), request).await?;
+            let status = response.status();
+            let answer = axum::body::to_bytes(response.into_body(), 1024 * 1024).await?;
+            Ok((
+                status,
+                serde_json::from_slice::<serde_json::Value>(&answer)?,
+            ))
+        };
+        let recorded = async || -> TestDbResult<(i64, i64)> {
+            Ok(sqlx::query_as(
+                "SELECT (SELECT COUNT(*) FROM public_operations), \
+                        (SELECT COUNT(*) FROM sandboxes)",
+            )
+            .fetch_one(&db.pool)
+            .await?)
+        };
+        let mounts = r#"{"template":"seed:latest","mounts":[{"path":"/data"}]}"#;
+
+        // The dropped field was never part of the request's fingerprint, so
+        // this records what an accepted create with mounts recorded.
+        let (status, first) = create("replayed", r#"{"template":"seed:latest"}"#).await?;
+        assert_eq!(status, StatusCode::ACCEPTED, "{first}");
+        let before = recorded().await?;
+
+        let (status, replay) = create("replayed", mounts).await?;
+        assert_eq!(status, StatusCode::ACCEPTED, "{replay}");
+        assert_eq!(replay["operation_id"], first["operation_id"]);
+        assert_eq!(replay["sandbox_id"], first["sandbox_id"]);
+
+        let (status, refused) = create("new", mounts).await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+        assert_eq!(refused["code"], "invalid_request", "{refused}");
+        assert_eq!(
+            refused["details"],
+            serde_json::json!([{"key": "field", "value": "mounts"}]),
+            "{refused}"
+        );
+
+        let other = r#"{"template":"other:latest","mounts":[{}]}"#;
+        let (status, conflict) = create("replayed", other).await?;
+        assert_eq!(status, StatusCode::CONFLICT, "{conflict}");
+        assert_eq!(recorded().await?, before);
+        Ok(())
+    })
+    .await
+}
+
 /// A `deleted` tombstone is gone to the public API: `GET /v1/sandboxes/{id}`
 /// answers 404 and `GET /v1/sandboxes` leaves it out.
 #[tokio::test]

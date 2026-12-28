@@ -2,16 +2,13 @@ load("//bazel:rust.bzl", "space_rust_library", "space_rust_test")
 
 space_rust_library(
     name = "lib",
-    srcs = [
-        "src/lib.rs",
-        "src/volume.rs",
-    ],
+    srcs = ["src/lib.rs"],
     crate_features = ["default"],
     crate_name = "pplx_space_env_vars",
     crate_root = "src/lib.rs",
     edition = "2024",
     visibility = ["//visibility:public"],
-    deps = ["@crates//:thiserror-2.0.20"],
+    deps = ["@crates//:thiserror-2.0.20"],  # keep
 )
 
 space_rust_test(
@@ -19,12 +16,11 @@ space_rust_test(
     srcs = [
         "src/lib.rs",
         "src/tests.rs",
-        "src/volume.rs",
     ],
     crate_features = ["default"],
     crate_name = "pplx_space_env_vars",
     crate_root = "src/lib.rs",
     edition = "2024",
     visibility = ["//visibility:public"],
-    deps = ["@crates//:thiserror-2.0.20"],
+    deps = ["@crates//:thiserror-2.0.20"],  # keep
 )

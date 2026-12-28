@@ -7,6 +7,25 @@ fn space_volmgr_svc_path() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_space-volmgr-svc")))
 }
 
+/// The service with no volume settings inherited from the caller.
+fn space_volmgr_svc() -> Command {
+    let mut command = Command::new(space_volmgr_svc_path());
+    if cfg!(target_os = "macos") {
+        command.env("SSL_CERT_FILE", "/etc/ssl/cert.pem");
+    }
+    for name in [
+        "SPACE_VOLUME_BUCKET",
+        "SPACE_VOLUME_KEY_PREFIX",
+        "SPACE_VOLUME_REGION",
+        "SPACE_CREDMGR_VOLUME_ROLE_ARN",
+        "SPACE_SNAPSHOT_BUCKET",
+        "SPACE_VOLUME_STREAM_PUSH_BUFFER_BUDGET_BYTES",
+    ] {
+        command.env_remove(name);
+    }
+    command
+}
+
 #[test]
 fn duplicate_pull_priority_bands_return_a_configuration_error() {
     let tempdir = std::env::temp_dir().join(format!(
@@ -18,11 +37,7 @@ fn duplicate_pull_priority_bands_return_a_configuration_error() {
     let socket = tempdir.join("volmgr.sock");
     let db = tempdir.join("volmgr.db");
     let staging = tempdir.join("staging");
-    let mut command = Command::new(space_volmgr_svc_path());
-    if cfg!(target_os = "macos") {
-        command.env("SSL_CERT_FILE", "/etc/ssl/cert.pem");
-    }
-    let output = command
+    let output = space_volmgr_svc()
         .args([
             "--socket",
             socket.to_str().unwrap(),
@@ -59,19 +74,7 @@ fn volume_start(environment: &[(&str, &str)]) -> Command {
         std::process::id(),
         environment.len()
     ));
-    let mut command = Command::new(space_volmgr_svc_path());
-    if cfg!(target_os = "macos") {
-        command.env("SSL_CERT_FILE", "/etc/ssl/cert.pem");
-    }
-    for name in [
-        "SPACE_VOLUME_BUCKET",
-        "SPACE_VOLUME_KEY_PREFIX",
-        "SPACE_VOLUME_REGION",
-        "SPACE_CREDMGR_VOLUME_ROLE_ARN",
-        "SPACE_SNAPSHOT_BUCKET",
-    ] {
-        command.env_remove(name);
-    }
+    let mut command = space_volmgr_svc();
     command
         .envs(environment.iter().copied())
         .arg("--socket")
