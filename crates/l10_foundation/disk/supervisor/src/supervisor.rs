@@ -351,8 +351,10 @@ pub(crate) struct Inner {
     /// Device IDs of forgotten volumes whose device is another's.
     foreign: Mutex<HashSet<u32>>,
     /// The volumes whose deletion a forget asked for and could not mark in
-    /// the record. It is in memory only: the record on disk does not say it.
-    unmarked: Mutex<HashSet<Uuid>>,
+    /// the record, each with the owner tag of the record that was to be
+    /// marked: a later serve under another tag is not refused. It is in
+    /// memory only: the record on disk does not say it.
+    unmarked: Mutex<HashSet<(Uuid, u64)>>,
     /// Whether the supervisor is closed. A step that writes holds it
     /// shared; the close takes it alone.
     closed: Arc<RwLock<bool>>,
@@ -926,7 +928,7 @@ impl Inner {
         })
     }
 
-    pub(crate) fn unmarked(&self) -> MutexGuard<'_, HashSet<Uuid>> {
+    pub(crate) fn unmarked(&self) -> MutexGuard<'_, HashSet<(Uuid, u64)>> {
         self.unmarked.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -1214,14 +1216,15 @@ impl Inner {
         refuse_mounted(self, volume).await?;
         // The gate is given back at once: each removal takes it again.
         let writing = self.writing().await?;
+        let tag = record.owner_tag;
         let mark = move |dir: &RecordDir| dir.mark_deleted(&record.identity());
         let marked = self.change(&writing, volume, false, mark).await;
         drop(writing);
         if marked.is_err() {
-            self.unmarked().insert(volume);
+            self.unmarked().insert((volume, tag));
             self.release(volume).await;
         } else {
-            self.unmarked().remove(&volume);
+            self.unmarked().retain(|(marked, _)| *marked != volume);
         }
         marked
     }
@@ -2046,7 +2049,7 @@ impl Supervisor {
             let refused = move |why| Error::Refused { volume, phase, why };
             // A volume that was to be deleted is not served, also when the
             // record could not say so.
-            if record.deleted || inner.unmarked().contains(&volume) {
+            if record.deleted || inner.unmarked().contains(&(volume, record.owner_tag)) {
                 return Err(refused(Why::Deleted));
             }
             let made = record.file_system_made;
@@ -2349,8 +2352,10 @@ impl Supervisor {
     ///
     /// When the record of a deleted volume cannot be marked, the call is an
     /// error and removes no file. Until the process ends, a serve of the
-    /// volume is refused with [`Why::Deleted`]. The record on disk does not
-    /// say it, so the caller calls again until the answer is `Ok`.
+    /// volume under the owner tag of that record is refused with
+    /// [`Why::Deleted`]; a serve again that changed the tag while the forget
+    /// waited is not refused. The record on disk does not say it, so the
+    /// caller calls again until the answer is `Ok`.
     ///
     /// With [`ForgetMode::VolumeKept`], only a record at rest goes. Every
     /// other one, a failed one too, may have a write file with writes that
@@ -2577,7 +2582,7 @@ impl Supervisor {
             let phase = record.phase;
             Err(Error::Refused { volume, phase, why })
         };
-        if record.deleted || inner.unmarked().contains(&volume) {
+        if record.deleted || inner.unmarked().contains(&(volume, record.owner_tag)) {
             return refused(&record, Why::Deleted);
         }
         if record.bind_counter != bind_counter {

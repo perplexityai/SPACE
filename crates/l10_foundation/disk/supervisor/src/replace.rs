@@ -266,7 +266,7 @@ impl Inner {
         let mut record = record.ok_or(Error::NoRecord { volume })?;
         // A volume that was to be deleted is not started again, also when
         // the record could not say so.
-        if record.deleted || self.unmarked().contains(&volume) {
+        if record.deleted || self.unmarked().contains(&(volume, record.owner_tag)) {
             let (phase, why) = (record.phase, Why::Deleted);
             return Err(Error::Refused { volume, phase, why });
         }

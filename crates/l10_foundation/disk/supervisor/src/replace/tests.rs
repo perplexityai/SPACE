@@ -1665,6 +1665,28 @@ async fn serve_again_refuses_a_volume_that_is_marked_deleted() {
 }
 
 #[tokio::test]
+async fn a_delete_that_a_new_owner_tag_overtook_does_not_refuse_its_successor() {
+    let rig = Rig::new();
+    let (supervisor, _) = rig.start().await;
+    let spec = forced(&rig, &supervisor).await;
+    let old = rig.record(spec.id).unwrap().owner_tag;
+    let reached = stop_at(&supervisor, Cut::ForgetDeviceEnded);
+    let (one, id) = (supervisor.clone(), spec.id);
+    let forget = tokio::spawn(async move { one.forget(id, VolumeDeleted).await });
+    reached.notified().await;
+    // The serve again writes its new tag and loses the read of it, so the
+    // entry still names the old one.
+    supervisor.inner.reads_to_a_failure.store(3, SeqCst);
+    let again = supervisor.serve_again(spec.clone()).await;
+    assert!(matches!(again, Err(Error::Record { .. })), "{again:?}");
+    assert_ne!(rig.record(spec.id).unwrap().owner_tag, old);
+    supervisor.inner.go.notify_one();
+    let forgotten = forget.await.unwrap();
+    assert!(forgotten.is_err(), "{forgotten:?}");
+    supervisor.serve(spec.clone()).await.unwrap();
+}
+
+#[tokio::test]
 async fn serve_again_refuses_a_volume_whose_deletion_could_not_be_marked() {
     let rig = Rig::new();
     let (supervisor, _) = rig.start().await;
