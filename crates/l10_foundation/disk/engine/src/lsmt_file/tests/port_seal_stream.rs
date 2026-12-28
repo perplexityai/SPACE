@@ -1,16 +1,19 @@
 //! Tests of the seal that writes its records while it walks the index, and that reads
 //! them back a piece at a time. They are not in the ported source.
 
+use super::port_readonly::chain;
 use super::port_readwrite_open::{BLOCK, MIB, Upper, refused};
 use super::port_readwrite_write::{LAYOUTS, pattern};
 use super::port_seal_guards::{ends, run_a_while};
 use super::sealed::{layer_of, open_file_ro};
 use crate::lsmt_file::backend::local::LocalFile;
-use crate::lsmt_file::error::{Result, bail};
+use crate::lsmt_file::error::{Result, SealError, bail};
 use crate::lsmt_file::io::virtual_file::VirtualFile;
 use crate::lsmt_file::read_back::{CHECKED_ON, ListCheck, PIECE_RECORDS, check_sealed_layer};
 use crate::lsmt_file::readwrite::no_refusal;
-use crate::lsmt_file::{LSMTReadOnlyFile, LayerDescriptor, RwLayout, undo_unfinished_seal};
+use crate::lsmt_file::{
+    LSMTFile, LSMTReadOnlyFile, LayerDescriptor, RwLayout, undo_unfinished_seal,
+};
 use crate::lsmt_index::format::{DiskSegmentMapping, HeaderTrailer, NO_PHYSICAL_OFFSET};
 use crate::lsmt_index::index::{ReadOnlyIndex, SegmentMapping};
 use async_trait::async_trait;
@@ -20,6 +23,7 @@ use std::mem::size_of;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::watch;
+use uuid::Uuid;
 use zerocopy::{FromBytes, IntoBytes};
 
 /// The bytes of one record.
@@ -501,6 +505,101 @@ async fn the_read_back_refuses_what_an_open_refuses() {
             format!("{:#}", refused(open)),
             "{name}"
         );
+    }
+}
+
+/// What another writer of the data file does while a seal writes it.
+#[derive(Clone, Copy, Debug)]
+enum Meddling {
+    /// Puts a copy of the trailer block after the trailer.
+    Longer,
+    /// Gives the header and the trailer the uuid of another layer.
+    OtherUuid,
+}
+
+/// A data file that another writer changes at the first sync after `armed` is set.
+struct Meddled {
+    inner: Arc<LocalFile>,
+    armed: Mutex<Option<Meddling>>,
+}
+
+impl Meddled {
+    async fn meddle(&self, meddling: Meddling) -> Result<()> {
+        let end = self.inner.size().await?;
+        let last = end - BLOCK;
+        let other = Uuid::now_v7();
+        let places = match meddling {
+            Meddling::Longer => vec![(last, end)],
+            Meddling::OtherUuid => vec![(0, 0), (last, last)],
+        };
+        for (from, to) in places {
+            let mut bytes = self.inner.read_at(from, BLOCK as usize).await?.to_vec();
+            if let Meddling::OtherUuid = meddling {
+                let size = size_of::<HeaderTrailer>();
+                let mut block = HeaderTrailer::read_from_bytes(&bytes[..size]).unwrap();
+                block.set_uuid(&other);
+                bytes[..size].copy_from_slice(block.as_bytes());
+            }
+            self.inner.write_at(to, &bytes).await?;
+        }
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl VirtualFile for Meddled {
+    async fn read_at(&self, offset: u64, len: usize) -> Result<Bytes> {
+        self.inner.read_at(offset, len).await
+    }
+
+    async fn read_at_into(&self, offset: u64, dst: &mut [u8]) -> Result<usize> {
+        self.inner.read_at_into(offset, dst).await
+    }
+
+    async fn write_at(&self, offset: u64, data: &[u8]) -> Result<usize> {
+        self.inner.write_at(offset, data).await
+    }
+
+    async fn size(&self) -> Result<u64> {
+        self.inner.size().await
+    }
+
+    async fn sync(&self) -> Result<()> {
+        let meddling = self.armed.lock().unwrap().take();
+        if let Some(meddling) = meddling {
+            self.meddle(meddling).await?;
+        }
+        self.inner.sync().await
+    }
+}
+
+#[tokio::test]
+async fn a_seal_is_refused_where_the_file_does_not_have_the_length_or_the_uuid_it_wrote() {
+    for meddling in [Meddling::Longer, Meddling::OtherUuid] {
+        let upper = Upper::created(RwLayout::LogStructured, MIB).await;
+        let data = Arc::new(Meddled {
+            inner: upper.data.clone(),
+            armed: Mutex::new(None),
+        });
+        let index = Some(upper.index.clone() as Arc<dyn VirtualFile>);
+        let file = LSMTFile::open(data.clone(), index, None, vec![])
+            .await
+            .unwrap();
+        file.write_at(0, &pattern(512, 1)).await.unwrap();
+        *data.armed.lock().unwrap() = Some(meddling);
+
+        let error = file.close_seal().await.err();
+
+        let size = upper.data.size().await.unwrap();
+        let want = match meddling {
+            Meddling::Longer => SealError::FileSize {
+                sealed: size - BLOCK,
+                found: size,
+            },
+            Meddling::OtherUuid => SealError::OtherLayer { sealed: upper.uuid },
+        };
+        let text = error.map(|error| chain(&error));
+        assert_eq!(text, Some(want.to_string()), "{meddling:?}");
     }
 }
 

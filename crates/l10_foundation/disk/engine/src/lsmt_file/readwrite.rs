@@ -18,6 +18,7 @@ use super::read_plan::read_mappings;
 use super::readonly::read_step;
 use super::types::*;
 use crate::lsmt_file::error::FileErrorKind;
+use crate::lsmt_file::error::SealError;
 use crate::lsmt_file::error::{Context, FileError, Result, SparseMappingError, bail, ensure};
 use crate::lsmt_file::helper::check_version;
 use async_trait::async_trait;
@@ -2731,10 +2732,22 @@ impl LSMTFile {
         }
 
         // Not in the ported source, which reads nothing back: the answer is `Ok` only
-        // for a file that opens as a layer.
-        check_sealed_layer(&self.rw_data_file)
+        // for a file that opens as a layer, with the length and the uuid that this seal wrote.
+        let found = self.rw_data_file.size().await?;
+        if found != final_size {
+            return Err(SealError::FileSize {
+                sealed: final_size,
+                found,
+            }
+            .into());
+        }
+        let read_uuid = check_sealed_layer(&self.rw_data_file)
             .await
             .context("the sealed file does not open as a layer")?;
+        if let Some(sealed) = parse_uuid_field(&header.uuid).filter(|&uuid| uuid != read_uuid) {
+            return Err(SealError::OtherLayer { sealed }.into());
+        }
+
         // The digest that was kept is of the file with the old header.
         if new_parent && tracker.is_some() {
             *tracker = Some(self.digest_of_data_file(final_size).await?);
