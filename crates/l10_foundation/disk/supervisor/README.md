@@ -111,7 +111,12 @@ own process as a library.
   failed flush is looked for again between two writes of the mark: the first
   says the rest is not confirmed, the second confirms it. Only a confirmed
   rest is rest. A volume left between the two is held with its files: it has
-  not failed, and it takes no seal, restart or attach. A rest ends only when
+  not failed, and it takes no seal, restart or attach. When the supervisor
+  that wrote the first is gone, only a deletion ends this in the same boot, and
+  it gives the volume up: `stop`, then `forget` with `VolumeDeleted`, which
+  removes the write file too. A forget that keeps the volume is refused. Going
+  back to the volume's last save is not wired: nothing in this repository calls
+  the supervisor yet. A rest ends only when
   a new attach replaces the record, before its program starts; a start of the
   supervisor ends none. The mark of a failed start is held back by a mount in
   the same way.

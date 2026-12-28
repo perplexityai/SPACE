@@ -2617,3 +2617,34 @@ async fn a_close_tries_the_doubt_again_after_its_sync_has_ended() {
     assert_eq!(last.unrecorded, [spec.id]);
     assert!(supervisor.inner.doubt_unwritten().is_empty());
 }
+
+/// The tag changes after the close read the record and before it writes.
+#[tokio::test]
+async fn a_close_says_the_doubt_when_the_tag_changes_under_its_write() {
+    let rig = Rig::new();
+    let (supervisor, spec) = served(&rig).await;
+    rig.sync.syncs.held.store(true, SeqCst);
+    let call = syncing(&rig, &supervisor, spec.id, 1).await;
+    supervisor.stop(spec.id, StopMode::Forced).await.unwrap();
+    let record = rig.record(spec.id).unwrap();
+    let tag = record.owner_tag + 1;
+    let directory = rig.config.directory_of(spec.id);
+    let (other, volume) = (supervisor.clone(), spec.id);
+    let done = AtomicBool::default();
+    *lock(&supervisor.inner.at_change) = Some(Arc::new(move || {
+        if !done.swap(true, SeqCst) {
+            let serve = (record.device_id, record.owner_tag);
+            other.inner.may_be_again(volume, serve, tag);
+            let dir = RecordDir::open(&directory).unwrap();
+            dir.start_again_as(&record.identity(), tag, 1).unwrap();
+        }
+        Ok(())
+    }));
+    supervisor.close().await.unwrap();
+    let record = rig.record(spec.id).unwrap();
+    assert!(
+        record.owner_tag == tag && record.writes_in_doubt,
+        "{record:?}"
+    );
+    call.abort();
+}

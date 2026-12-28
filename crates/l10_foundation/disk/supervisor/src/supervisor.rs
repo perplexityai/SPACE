@@ -954,6 +954,19 @@ impl Inner {
     /// when the record is not known to be of a serve of the same write file
     /// as that one, so nothing was said.
     async fn doubt(&self, volume: Uuid, serve: ServeId) -> Result<bool, Error> {
+        let said = self.doubt_once(volume, serve).await;
+        // A serve again can give the record a new tag between its read and
+        // its write. The record is then read again.
+        match said {
+            Err(Error::Record {
+                source: RecordError::OtherOwner,
+                ..
+            }) => self.doubt_once(volume, serve).await,
+            said => said,
+        }
+    }
+
+    async fn doubt_once(&self, volume: Uuid, serve: ServeId) -> Result<bool, Error> {
         let record = self.read(volume).await?;
         // A deleted volume needs no word.
         let Some(record) = record.filter(|record| !record.deleted) else {

@@ -2896,7 +2896,8 @@ async fn a_rest_waits_for_a_sync_call_that_still_asks_for_its_word() {
     *lock(&rig.control.script) = Some(VecDeque::from(answers));
     // The first question, the sync call's, gets its answer only when told.
     let (answer, held) = std::sync::mpsc::channel::<()>();
-    let held = std::sync::Mutex::new(Some(held));
+    let held = Arc::new(std::sync::Mutex::new(Some(held)));
+    let taken = Arc::clone(&held);
     *lock(&rig.control.at_health) = Some(Arc::new(move || {
         let first = lock(&held).take();
         if let Some(held) = first {
@@ -2910,7 +2911,7 @@ async fn a_rest_waits_for_a_sync_call_that_still_asks_for_its_word() {
         let runtime = runtime.enable_all().build().unwrap();
         runtime.block_on(one.sync_device(volume, 10 * SECOND))
     });
-    while lock(&rig.control.script).as_ref().unwrap().len() > 2 {
+    while lock(&taken).is_some() {
         tokio::task::yield_now().await;
     }
     let one = supervisor.clone();
@@ -2951,7 +2952,8 @@ async fn a_confirm_waits_for_a_sync_call_that_still_asks_for_its_word() {
     health.flush_failed = Some(true);
     *lock(&rig.control.script) = Some(VecDeque::from([Step::Says(health)]));
     let (answer, held) = std::sync::mpsc::channel::<()>();
-    let held = std::sync::Mutex::new(Some(held));
+    let held = Arc::new(std::sync::Mutex::new(Some(held)));
+    let taken = Arc::clone(&held);
     *lock(&rig.control.at_health) = Some(Arc::new(move || {
         let first = lock(&held).take();
         if let Some(held) = first {
@@ -2965,7 +2967,7 @@ async fn a_confirm_waits_for_a_sync_call_that_still_asks_for_its_word() {
         let runtime = runtime.enable_all().build().unwrap();
         runtime.block_on(one.sync_device(volume, 10 * SECOND))
     });
-    while !lock(&rig.control.script).as_ref().unwrap().is_empty() {
+    while lock(&taken).is_some() {
         tokio::task::yield_now().await;
     }
     let one = supervisor.clone();
