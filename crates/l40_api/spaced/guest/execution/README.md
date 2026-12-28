@@ -50,6 +50,29 @@ interpreter can run code it can read; keep executable inputs and libraries
 outside writable trees. Changing a profile requires replacing the service
 and draining old workloads. Existing processes cannot acquire new grants.
 
+### Launching a confined guest daemon
+
+Only a trusted guest launcher should supply the following arguments. For
+example, on an x86-64 glibc image with a pre-created writable workspace:
+
+```sh
+spaced-svc --confine \
+  --read-only /bin/sh --read-only /lib --read-only /lib64 \
+  --read-write /work \
+  --execute /bin/sh --execute /lib64/ld-linux-x86-64.so.2
+```
+
+Adapt the runtime paths to the image. This example grants a shell, not an
+allowlist of shell commands. The same policy applies to all accounts and
+all starts for this daemon. Workload environment variables and requests
+cannot select or extend it.
+
+Check the running kernel before opting in. The catalog's x86-64 Linux
+6.18.44 image supports the required ABI; Linux 6.1.155 does not, even with
+Landlock enabled. Keep the flags on rollback: an unsupported daemon must
+reject them rather than serve unconfined. Removing the flags explicitly
+disables confinement. No template or execution environment opts in by default.
+
 ## Guest process requirements
 
 - Linux identity workers require `ExecutionServiceConfig::worker_executable`.
@@ -101,8 +124,9 @@ and draining old workloads. Existing processes cannot acquire new grants.
   Only child credentials change, before worker threads or command exec. Custom
   entrypoints must dispatch worker mode before starting threads; restricted
   workers reject startup if another thread already exists.
-- The daemon explicitly selects `IdentityPolicy::Guest`, retaining its existing
-  account switching, root authority and executable privilege semantics. Other
+- By default the daemon selects `IdentityPolicy::Guest`, retaining its existing
+  account switching, root authority and executable privilege semantics.
+  On Linux, `--confine` selects `IdentityPolicy::Restricted` instead. Other
   platforms retain Guest/Direct defaults. Restricted is a Linux-only policy;
   neither policy restricts reachable paths or replaces caller-provided isolation.
   Changing policy requires constructing a new execution service. Use a worker
