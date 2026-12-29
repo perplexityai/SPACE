@@ -44,14 +44,117 @@ fn map_process_event(event: ProcessEvent) -> Result<ProcessEvent, Status> {
     Ok(event)
 }
 
+/// What a guest must offer for the created-process calls.
+const CREATED: Requirement =
+    Requirement::Operations(&[GuestOperation::Process, GuestOperation::ProcessCreate]);
+
+fn launch_requirement(request: &StartRequest, created: bool) -> Result<Requirement, Status> {
+    if let Some(policy) = &request.confinement {
+        if policy.expected.is_none() {
+            return Err(Status::invalid_argument("expected confinement is required"));
+        }
+        if let Some(limits) = &policy.limits {
+            limits.validate()?;
+        }
+    }
+    Ok(Requirement::Features(
+        GuestOperation::Process,
+        [
+            created.then_some(GuestOperation::ProcessCreate),
+            request
+                .confinement
+                .as_ref()
+                .map(|_| GuestOperation::ProcessConfinement),
+        ],
+    ))
+}
+
 #[tonic::async_trait]
 impl Process for SpacedHostService {
     type StartStream =
         std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<ProcessEvent, Status>> + Send>>;
+    type StartCreatedProcessStream = Self::StartStream;
     type ConnectProcessStream =
         std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<ProcessEvent, Status>> + Send>>;
     type ListProcessesStream =
         std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<ProcessInfo, Status>> + Send>>;
+
+    async fn create_process(
+        &self,
+        request: Request<CreateProcessRequest>,
+    ) -> Result<Response<CreateProcessResponse>, Status> {
+        let process = request
+            .into_inner()
+            .process
+            .ok_or_else(|| Status::invalid_argument("process is required"))?;
+        let process = bridge_process_start_request(process, self.inner.guest_agent)?;
+        let required = launch_requirement(&process, true)?;
+        let request = CreateProcessRequest {
+            process: Some(process),
+        };
+        // Sent once: the guest names the record, so a repeat of a create
+        // whose answer was lost would leave a second one waiting.
+        let response = self
+            .call_bridge_guest_process_once(
+                "bridge_guest_process_create",
+                required,
+                BridgeGuestOperationBudget::ProcessControl,
+                move |mut client| {
+                    let request = request.clone();
+                    async move { client.create_process(request).await }
+                },
+            )
+            .await?;
+        Ok(Response::new(response))
+    }
+
+    async fn start_created_process(
+        &self,
+        request: Request<StartCreatedProcessRequest>,
+    ) -> Result<Response<Self::StartCreatedProcessStream>, Status> {
+        let request = request.into_inner();
+        ProcessId::parse(&request.process_id).map_err(invalid_argument_status)?;
+        // Sent once: a record starts once, so a repeat of a start that
+        // reached the guest would report the first attempt's process as
+        // already existing.
+        let guest_stream = self
+            .call_bridge_guest_process_once(
+                "bridge_guest_process_start_created",
+                CREATED,
+                BridgeGuestOperationBudget::ProcessStreamOpen,
+                move |mut client| {
+                    let request = request.clone();
+                    async move {
+                        client
+                            .start_created_process(request)
+                            .await
+                            .map_err(pplx_space_rpc_status_protocol::mark_guest_process_error)
+                    }
+                },
+            )
+            .await?;
+        Ok(Response::new(relay_stream(guest_stream, map_process_event)))
+    }
+
+    async fn inspect_process(
+        &self,
+        request: Request<InspectProcessRequest>,
+    ) -> Result<Response<InspectProcessResponse>, Status> {
+        let request = request.into_inner();
+        ProcessId::parse(&request.process_id).map_err(invalid_argument_status)?;
+        let response = self
+            .call_bridge_guest_process(
+                "bridge_guest_process_inspect",
+                CREATED,
+                BridgeGuestOperationBudget::ProcessMetadata,
+                move |mut client| {
+                    let request = request.clone();
+                    async move { client.inspect_process(request).await }
+                },
+            )
+            .await?;
+        Ok(Response::new(response))
+    }
 
     async fn start(
         &self,
@@ -59,17 +162,7 @@ impl Process for SpacedHostService {
     ) -> Result<Response<Self::StartStream>, Status> {
         let request = bridge_process_start_request(request.into_inner(), self.inner.guest_agent)
             .map_err(pplx_space_rpc_status_protocol::mark_guest_process_error)?;
-        let required = if let Some(policy) = &request.confinement {
-            if policy.expected.is_none() {
-                return Err(Status::invalid_argument("expected confinement is required"));
-            }
-            if let Some(limits) = &policy.limits {
-                limits.validate()?;
-            }
-            Requirement::Operations(&[GuestOperation::Process, GuestOperation::ProcessConfinement])
-        } else {
-            Requirement::Operations(&[GuestOperation::Process])
-        };
+        let required = launch_requirement(&request, false)?;
         let guest_stream = self
             .call_bridge_guest_process(
                 "bridge_guest_process_start",

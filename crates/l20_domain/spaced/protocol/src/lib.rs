@@ -92,10 +92,16 @@ pub fn allowed_guest_operations(
             InteractiveProcessControl,
             GuestConfig,
             ProcessConfinement,
+            ProcessCreate,
         ],
-        QualifiedGuestAgent::WindowsV1 => {
-            &[Process, Files, Flush, Resume, InteractiveProcessControl]
-        }
+        QualifiedGuestAgent::WindowsV1 => &[
+            Process,
+            Files,
+            Flush,
+            Resume,
+            InteractiveProcessControl,
+            ProcessCreate,
+        ],
     }
 }
 

@@ -2,6 +2,7 @@
 use super::{identity::Identity, launch, path::LocalPath};
 use pplx_space_guest_process::{IdempotencyKey, ProcessCommand, ProcessId, status::*};
 use pplx_space_spaced_guest_protocol::{proto::bridge_guest::*, validate_optional_duration};
+use pplx_space_spaced_guest_runtime::created::{self, Created, Launch};
 use std::{
     collections::{HashMap, VecDeque},
     fs::File,
@@ -17,7 +18,7 @@ const PROCESS_RECORD_LIMIT: usize = 512;
 // the oldest are forgotten.
 const EVICTED_START_LIMIT: usize = 4_096;
 const OUTPUT_CHUNK_BYTES: usize = 8 * 1024;
-const PROCESS_RETENTION: Duration = Duration::from_secs(900);
+pub(super) const PROCESS_RETENTION: Duration = Duration::from_secs(900);
 
 type Stream =
     std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<ProcessEvent, Status>> + Send>>;
@@ -26,6 +27,8 @@ pub(super) struct Processes {
     identity: Arc<Identity>,
     admission: super::execution::Admission,
     records: Arc<Mutex<Records>>,
+    // Taken before `records`, so a record and a process never share an id.
+    created: Arc<Mutex<Created>>,
     running: Arc<Semaphore>,
     output_limit: usize,
     tasks: TaskTracker,
@@ -73,30 +76,49 @@ impl Records {
             }
         }
     }
-    fn was_evicted(&mut self, id: &ProcessId, key: &IdempotencyKey) -> bool {
+    fn id_was_evicted(&self, id: &ProcessId) -> bool {
+        self.evicted
+            .iter()
+            .any(|start| &start.id == id && start.ended.elapsed() < PROCESS_RETENTION)
+    }
+    fn was_evicted(&mut self, id: &ProcessId, key: Option<&IdempotencyKey>) -> bool {
         self.evicted
             .retain(|start| start.ended.elapsed() < PROCESS_RETENTION);
         self.evicted
             .iter()
-            .any(|start| &start.id == id || start.key.as_ref() == Some(key))
+            .any(|start| &start.id == id || (key.is_some() && start.key.as_ref() == key))
     }
 }
 struct Record {
     id: ProcessId,
-    request: StartRequest,
+    /// What a start with an idempotency key asked for, to tell a repeat of it
+    /// from another request under the same key.
+    request: Option<StartRequest>,
     state: Mutex<State>,
     notify: Arc<Notify>,
     consumed: Condvar,
     output_limit: usize,
-    job: Mutex<Option<Arc<std::os::windows::io::OwnedHandle>>>,
+    job: Mutex<Job>,
     stdin: Mutex<Option<File>>,
     input: Arc<Semaphore>,
     readers: Arc<Semaphore>,
 }
 #[derive(Default)]
+struct Job {
+    handle: Option<Arc<std::os::windows::io::OwnedHandle>>,
+    /// A kill that arrived before the job existed. Whoever stores the handle
+    /// applies it, under this lock, so the kill is never lost between them.
+    kill_requested: bool,
+}
+#[derive(Default)]
 struct State {
     info: Option<ProcessInfo>,
     error: Option<Status>,
+    /// Why the command never ran, when `error` is about a start that did
+    /// not reach it: the operating system refused it, or a kill came first.
+    closed: Option<ProcessState>,
+    /// Bytes stdout and stderr have produced, retained or not.
+    produced: [u64; 2],
     output: VecDeque<process_event::Event>,
     first: u64,
     bytes: usize,
@@ -106,12 +128,34 @@ struct State {
     primary_claimed: bool,
     drain_deadline: Option<Instant>,
 }
+impl Record {
+    /// Ends a start whose command never ran.
+    fn close(&self, error: Status, closed: ProcessState) {
+        let mut state = self.state.lock().expect("process journal");
+        state.error = Some(error);
+        state.closed = Some(closed);
+        drop(state);
+        self.notify.notify_waiters();
+    }
+    /// What a repeated start of this created process is told: the answers
+    /// the Unix guest gives.
+    fn repeated_start(&self) -> Status {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        match (&state.info, &state.error) {
+            (Some(_), _) => Status::already_exists("process identity already used"),
+            (None, None) => Status::unavailable("the created process is starting; retry"),
+            (None, Some(_)) => Status::failed_precondition(
+                "the created process is closed; inspect it for the reason",
+            ),
+        }
+    }
+}
 // Own cleanup even when the supervising worker unwinds or cannot start readers.
 struct ProcessCleanup(Arc<Record>);
 impl Drop for ProcessCleanup {
     fn drop(&mut self) {
         let mut job = self.0.job.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(job) = job.take() {
+        if let Some(job) = job.handle.take() {
             let _ = launch::kill(&job);
         }
         self.0
@@ -192,6 +236,11 @@ impl Record {
             _ => 0,
         } + std::mem::size_of::<process_event::Event>();
         let mut s = self.state.lock().expect("process journal");
+        match &event {
+            process_event::Event::Stdout(o) => s.produced[0] += o.data.len() as u64,
+            process_event::Event::Stderr(o) => s.produced[1] += o.data.len() as u64,
+            _ => {}
+        }
         if size > self.output_limit {
             s.error = Some(Status::resource_exhausted(
                 "process output record exceeds retention budget",
@@ -374,7 +423,7 @@ fn require_supported_signal(signal: i32) -> Result<(), Status> {
     Ok(())
 }
 
-fn start_key(request: &StartRequest) -> Result<IdempotencyKey, Status> {
+fn check_tag(request: &StartRequest) -> Result<(), Status> {
     if request
         .tag
         .as_ref()
@@ -384,6 +433,11 @@ fn start_key(request: &StartRequest) -> Result<IdempotencyKey, Status> {
             "process tag must be NUL-free and at most 4096 bytes",
         ));
     }
+    Ok(())
+}
+
+fn start_key(request: &StartRequest) -> Result<IdempotencyKey, Status> {
+    check_tag(request)?;
     let key = request.idempotency_key.as_ref().ok_or_else(|| {
         Status::failed_precondition("process_start requires idempotency_key for retry safety")
     })?;
@@ -418,6 +472,7 @@ impl Processes {
             identity,
             admission,
             records: Arc::default(),
+            created: Arc::default(),
             running: Arc::new(Semaphore::new(32)),
             output_limit: output_limit(),
             tasks,
@@ -425,6 +480,8 @@ impl Processes {
         }
     }
     pub(super) fn has_update_obligations(&self) -> bool {
+        // Read on its own: `created` is never taken while `records` is held.
+        let pending = created::lock(&self.created).has_records(Instant::now());
         let Ok(mut records) = self.records.lock() else {
             return true;
         };
@@ -441,7 +498,7 @@ impl Processes {
         });
         let retained: std::collections::HashSet<_> = records.processes.keys().cloned().collect();
         records.keys.retain(|_, id| retained.contains(id));
-        !records.processes.is_empty()
+        !records.processes.is_empty() || pending
     }
     fn get(&self, id: &str) -> Result<Arc<Record>, Status> {
         let id = ProcessId::parse(id).map_err(|e| Status::invalid_argument(e.to_string()))?;
@@ -454,19 +511,25 @@ impl Processes {
             .ok_or_else(|| Status::not_found("process not found"))
     }
 }
-#[tonic::async_trait]
-impl process_server::Process for Processes {
-    type StartStream = Stream;
-    type ConnectProcessStream = Stream;
-    type ListProcessesStream =
-        std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<ProcessInfo, Status>> + Send>>;
-    async fn start(&self, r: Request<StartRequest>) -> Result<Response<Stream>, Status> {
-        let _admission = self.admission.admit()?;
-        let r = r.into_inner();
+impl Processes {
+    /// Launches `r`. A created process comes with the claim on its record: it
+    /// has no idempotency key, and its start is never replayed from one.
+    async fn launch(
+        &self,
+        r: StartRequest,
+        _admission: tokio_util::task::task_tracker::TaskTrackerToken,
+        created: Option<Launch>,
+    ) -> Result<Response<Stream>, Status> {
         if r.confinement.is_some() {
             return Err(super::unsupported("Windows confinement is not qualified"));
         }
-        let key = start_key(&r)?;
+        let key = match &created {
+            Some(_) => {
+                check_tag(&r)?;
+                None
+            }
+            None => Some(start_key(&r)?),
+        };
         self.identity.check_user(r.user.as_deref())?;
         ProcessCommand::new(r.command.clone())
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
@@ -480,7 +543,7 @@ impl process_server::Process for Processes {
                 "process environment exceeds bound",
             ));
         }
-        let environment = self.admission.environment(r.env.clone())?;
+        let environment = self.admission.environment(r.env.clone(), r.clean_env)?;
         let cwd = LocalPath::parse(r.cwd.as_deref().unwrap_or("."), &self.identity.home)?;
         let timeout = validate_optional_duration("timeout", r.timeout)?;
         let id = r
@@ -491,16 +554,23 @@ impl process_server::Process for Processes {
             .map_err(|e| Status::invalid_argument(e.to_string()))?
             .unwrap_or_default();
         let (existing, record, permit) = {
+            // Only its record may launch a process under an id that
+            // CreateProcess issues.
+            if created.is_none() && id.is_record() {
+                return Err(Status::invalid_argument(
+                    "only CreateProcess can issue a record handle",
+                ));
+            }
             let mut records = self
                 .records
                 .lock()
                 .map_err(|_| Status::internal("process records poisoned"))?;
-            if let Some(previous) = records
-                .keys
-                .get(&key)
+            if let Some(previous) = key
+                .as_ref()
+                .and_then(|key| records.keys.get(key))
                 .and_then(|id| records.processes.get(id))
             {
-                if previous.request != r {
+                if previous.request.as_ref() != Some(&r) {
                     return Err(Status::already_exists("process idempotency key reused"));
                 }
                 (true, previous.clone(), None)
@@ -508,7 +578,7 @@ impl process_server::Process for Processes {
                 if records.processes.contains_key(&id) {
                     return Err(Status::already_exists("process identity already used"));
                 }
-                if records.was_evicted(&id, &key) {
+                if records.was_evicted(&id, key.as_ref()) {
                     return Err(replay_expired());
                 }
                 let mut ended = records
@@ -542,7 +612,7 @@ impl process_server::Process for Processes {
                     .map_err(|_| Status::resource_exhausted("too many running processes"))?;
                 let record = Arc::new(Record {
                     id: id.clone(),
-                    request: r.clone(),
+                    request: key.is_some().then(|| r.clone()),
                     state: Mutex::new(State {
                         primary: Some(0),
                         ..State::default()
@@ -556,10 +626,19 @@ impl process_server::Process for Processes {
                     readers: Arc::new(Semaphore::new(4)),
                 });
                 records.processes.insert(id.clone(), record.clone());
-                records.keys.insert(key, id);
+                if let Some(key) = key {
+                    records.keys.insert(key, id);
+                }
                 (false, record, Some(permit))
             }
         };
+        // The process record answers for the id from here on, and takes
+        // over a kill that reached the created record while it started. The
+        // job is held meanwhile, so no inspection sees the kill missing.
+        {
+            let mut job = record.job.lock().expect("process job");
+            job.kill_requested |= created.is_some_and(Launch::published);
+        }
         if !existing {
             let record = record.clone();
             let identity = self.identity.clone();
@@ -567,14 +646,21 @@ impl process_server::Process for Processes {
             self.tasks.spawn_blocking(move || {
                 let _permit = permit;
                 let _cleanup = ProcessCleanup(record.clone());
+                // A kill that came before the command is spawned keeps it
+                // from running. A later one is applied to the job below.
+                if record.job.lock().expect("process job").kill_requested {
+                    let cancelled = Status::failed_precondition("process cancelled before it ran");
+                    record.close(cancelled, ProcessState::Cancelled);
+                    return;
+                }
                 let child =
                     match launch::spawn(&identity, &r.command, cwd.as_path(), environment.as_map())
                     {
                         Ok(c) => c,
                         Err(e) => {
-                            record.state.lock().expect("process journal").error =
-                                Some(process_io_status(e));
-                            record.notify.notify_waiters();
+                            // Every failure of `spawn` precedes the child's
+                            // first instruction.
+                            record.close(process_io_status(e), ProcessState::Refused);
                             return;
                         }
                     };
@@ -586,7 +672,15 @@ impl process_server::Process for Processes {
                     stdout,
                     stderr,
                 } = child;
-                *record.job.lock().expect("process job") = Some(job.clone());
+                {
+                    let mut slot = record.job.lock().expect("process job");
+                    slot.handle = Some(job.clone());
+                    if slot.kill_requested
+                        && let Err(e) = launch::kill(&job)
+                    {
+                        tracing::error!(%e,"Windows job termination failed");
+                    }
+                }
                 if r.stdin {
                     *record.stdin.lock().expect("process stdin") = Some(stdin);
                 } else {
@@ -676,7 +770,7 @@ impl process_server::Process for Processes {
                 let _ = out.join();
                 let _ = err.join();
                 record.stdin.lock().expect("process stdin").take();
-                record.job.lock().expect("process job").take();
+                record.job.lock().expect("process job").handle.take();
                 let exit = ProcessExit {
                     outcome: Some(if timed_out {
                         process_exit::Outcome::TimedOut(ProcessTimedOut { signal: None })
@@ -699,6 +793,109 @@ impl process_server::Process for Processes {
             record.stream(Some(0), false, true).await?,
             _admission,
         )))
+    }
+}
+#[tonic::async_trait]
+impl process_server::Process for Processes {
+    type StartStream = Stream;
+    type StartCreatedProcessStream = Stream;
+    type ConnectProcessStream = Stream;
+    type ListProcessesStream =
+        std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<ProcessInfo, Status>> + Send>>;
+    async fn create_process(
+        &self,
+        r: Request<CreateProcessRequest>,
+    ) -> Result<Response<CreateProcessResponse>, Status> {
+        let _admission = self.admission.admit()?;
+        // What cannot change is checked now. The account, directory and
+        // limits are checked when the process starts.
+        let r = created::process(r.into_inner())?;
+        check_tag(&r)?;
+        ProcessCommand::new(r.command.clone())
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        validate_optional_duration("timeout", r.timeout)?;
+        let process_id = ProcessId::new_record().to_string();
+        created::lock(&self.created).create(process_id.clone(), r, Instant::now())?;
+        Ok(Response::new(CreateProcessResponse { process_id }))
+    }
+    async fn start_created_process(
+        &self,
+        r: Request<StartCreatedProcessRequest>,
+    ) -> Result<Response<Stream>, Status> {
+        let admission = self.admission.admit()?;
+        let id = ProcessId::parse(r.into_inner().process_id)
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        // A launched process is recorded before its created record goes, so
+        // an id with no created record is answered by the process records.
+        let (mut r, launch) = match Launch::begin(&self.created, id.as_str(), Instant::now()) {
+            Ok(taken) => taken,
+            Err(status) if status.code() == tonic::Code::NotFound => {
+                let records = self
+                    .records
+                    .lock()
+                    .map_err(|_| Status::internal("process records poisoned"))?;
+                return Err(match records.processes.get(&id) {
+                    Some(record) => record.repeated_start(),
+                    None if records.id_was_evicted(&id) => replay_expired(),
+                    None => status,
+                });
+            }
+            Err(status) => return Err(status),
+        };
+        r.process_id = Some(id.as_str().to_owned());
+        self.launch(r, admission, Some(launch)).await
+    }
+    async fn inspect_process(
+        &self,
+        r: Request<InspectProcessRequest>,
+    ) -> Result<Response<InspectProcessResponse>, Status> {
+        let _admission = self.admission.admit()?;
+        let id = ProcessId::parse(r.into_inner().process_id)
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        let recorded = created::lock(&self.created).inspect(id.as_str(), Instant::now());
+        if let Some(recorded) = recorded {
+            return Ok(Response::new(recorded));
+        }
+        let record = {
+            let records = self
+                .records
+                .lock()
+                .map_err(|_| Status::internal("process records poisoned"))?;
+            match records.processes.get(&id) {
+                Some(record) => record.clone(),
+                None if records.id_was_evicted(&id) => return Err(replay_expired()),
+                None => return Err(Status::not_found("process not found")),
+            }
+        };
+        let kill_requested = record
+            .job
+            .lock()
+            .map_err(|_| Status::internal("process job poisoned"))?
+            .kill_requested;
+        let state = record
+            .state
+            .lock()
+            .map_err(|_| Status::internal("process journal poisoned"))?;
+        let phase = match (&state.info, &state.error) {
+            (Some(info), _) if info.exit.is_some() => ProcessState::Exited,
+            (Some(_), _) => ProcessState::Running,
+            (None, None) => ProcessState::Starting,
+            (None, Some(_)) => state.closed.unwrap_or(ProcessState::Aborted),
+        };
+        let [stdout_bytes, stderr_bytes] = state
+            .produced
+            .map(|bytes| state.info.as_ref().map(|_| bytes));
+        Ok(Response::new(InspectProcessResponse {
+            state: phase as i32,
+            kill_requested: kill_requested && phase == ProcessState::Starting,
+            info: state.info.clone(),
+            stdout_bytes,
+            stderr_bytes,
+        }))
+    }
+    async fn start(&self, r: Request<StartRequest>) -> Result<Response<Stream>, Status> {
+        let admission = self.admission.admit()?;
+        self.launch(r.into_inner(), admission, None).await
     }
     async fn connect_process(
         &self,
@@ -751,14 +948,27 @@ impl process_server::Process for Processes {
         let r = r.into_inner();
         // Linux-numbered SIGKILL requests forced termination of the Windows job.
         require_supported_signal(r.signal)?;
+        // The kill cancels a created process that has not started, and one
+        // that is starting remembers it.
+        if created::lock(&self.created).kill(&r.process_id, Instant::now())? {
+            return Ok(Response::new(SendSignalResponse {}));
+        }
         let record = self.get(&r.process_id)?;
-        let job = record
+        let mut job = record
             .job
             .lock()
-            .map_err(|_| Status::internal("process job poisoned"))?
-            .clone()
-            .ok_or_else(|| Status::failed_precondition("process is not running"))?;
-        launch::kill(&job).map_err(process_io_status)?;
+            .map_err(|_| Status::internal("process job poisoned"))?;
+        match &job.handle {
+            Some(handle) => launch::kill(handle).map_err(process_io_status)?,
+            None => {
+                let state = record.state.lock().expect("process journal");
+                if state.info.is_some() || state.error.is_some() {
+                    return Err(Status::failed_precondition("process is not running"));
+                }
+                // Its job does not exist yet: whoever stores it applies this.
+                job.kill_requested = true;
+            }
+        }
         Ok(Response::new(SendSignalResponse {}))
     }
     async fn send_input(

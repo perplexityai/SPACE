@@ -73,12 +73,18 @@ impl Admission {
             owner,
         })
     }
+    /// The environment a process starts with: the request's own, over the
+    /// configured defaults unless `clean` leaves those out.
     pub(super) fn environment(
         &self,
         request: HashMap<String, String>,
+        clean: bool,
     ) -> Result<WindowsEnv, Status> {
         let request =
             WindowsEnv::parse(request).map_err(|e| Status::invalid_argument(e.to_string()))?;
+        if clean {
+            return Ok(request);
+        }
         let mut merged = self
             .0
             .environment

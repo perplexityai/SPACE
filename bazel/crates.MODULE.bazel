@@ -1606,6 +1606,11 @@ crate.annotation(
     repositories = ["space_crates"],
 )
 crate.annotation(
+    crate = "pplx-space-spaced-guest-runtime",
+    crate_features = [],
+    repositories = ["space_crates"],
+)
+crate.annotation(
     crate = "pplx-space-spaced-guest-server",
     crate_features = [
         "datadog",

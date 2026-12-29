@@ -34,9 +34,28 @@ struct RejectingControlService {
 #[tonic::async_trait]
 impl proto::process_server::Process for RejectingControlService {
     type StartStream = EventStream;
+    type StartCreatedProcessStream = EventStream;
     type ConnectProcessStream = EventStream;
     type ListProcessesStream = ProcessInfoStream;
 
+    async fn create_process(
+        &self,
+        _request: Request<proto::CreateProcessRequest>,
+    ) -> Result<tonic::Response<proto::CreateProcessResponse>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
+    async fn start_created_process(
+        &self,
+        _request: Request<proto::StartCreatedProcessRequest>,
+    ) -> Result<tonic::Response<Self::StartCreatedProcessStream>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
+    async fn inspect_process(
+        &self,
+        _request: Request<proto::InspectProcessRequest>,
+    ) -> Result<tonic::Response<proto::InspectProcessResponse>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
     async fn start(
         &self,
         _request: Request<proto::StartRequest>,

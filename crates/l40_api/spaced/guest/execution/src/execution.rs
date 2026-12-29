@@ -1,6 +1,7 @@
 //! Process and filesystem state shared by the guest daemon adapters.
 use super::*;
 use pplx_space_spaced_guest_protocol::proto::bridge_guest::{WriteRequest, WriteResponse};
+use pplx_space_spaced_guest_runtime::created::{self, Created};
 
 pub(crate) const DEFAULT_NATIVE_UPLOAD_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -106,7 +107,9 @@ pub(super) struct ExecutionServiceInner {
     pub(super) process_tasks: tokio_util::task::TaskTracker,
     // Serializes process identity reservations without holding the gate across
     // a spawn that could stall unrelated starts. Lifecycle guards own admission.
-    pub(super) start_gate: std::sync::Mutex<()>,
+    // It also holds the processes CreateProcess recorded, so a record and a
+    // process never share an id.
+    pub(super) start_gate: Arc<std::sync::Mutex<Created>>,
     pub(super) process_payload_slots: Arc<Semaphore>,
     pub(super) start_admission: process::StartAdmissionBound,
     pub(super) default_operation_user: GuestUserName,
@@ -146,7 +149,9 @@ impl ExecutionService {
         if self.inner.processes.has_records() {
             reasons.push(DeferReason::RetainedProcesses);
         }
-        if self.inner.idempotency.has_live_records() {
+        if self.inner.idempotency.has_live_records()
+            || created::lock(&self.inner.start_gate).has_records(Instant::now())
+        {
             reasons.push(DeferReason::RetryRecords);
         }
         if self.inner.filesystem.has_update_obligations().await {
@@ -244,7 +249,7 @@ impl ExecutionService {
                 drain_gate: Mutex::new(()),
                 shutdown,
                 process_tasks: tokio_util::task::TaskTracker::new(),
-                start_gate: std::sync::Mutex::new(()),
+                start_gate: Arc::default(),
                 process_payload_slots: Arc::new(Semaphore::new(
                     pplx_space_spaced_guest_protocol::process_limits::PAYLOAD_SLOTS,
                 )),

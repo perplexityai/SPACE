@@ -55,10 +55,12 @@ async fn maintenance_owns_configuration_and_waits_for_stream_lifetimes() {
         .unwrap();
     let env = execution
         .admission
-        .environment(HashMap::from([("PATH".into(), "request".into())]))
+        .environment(HashMap::from([("PATH".into(), "request".into())]), false)
         .unwrap()
         .into_map();
     assert_eq!(env, HashMap::from([("PATH".into(), "request".into())]));
+    let clean = execution.admission.environment(HashMap::new(), true);
+    assert!(clean.unwrap().into_map().is_empty(), "configured values");
     execution
         .configure_process_env_for_update(&hold, WindowsEnv::parse(HashMap::new()).unwrap())
         .await
@@ -66,7 +68,7 @@ async fn maintenance_owns_configuration_and_waits_for_stream_lifetimes() {
     assert!(
         execution
             .admission
-            .environment(HashMap::new())
+            .environment(HashMap::new(), false)
             .unwrap()
             .into_map()
             .is_empty()

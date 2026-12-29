@@ -22,72 +22,118 @@ pub(super) fn connect_process_request(
     }
 }
 
+/// The request that launches what `options` describe.
+fn start_request(options: StartProcessOptions) -> Result<StartRequest, tonic::Status> {
+    if let Some(limits) = options
+        .confinement
+        .as_ref()
+        .and_then(|policy| policy.limits.as_ref())
+    {
+        limits.validate()?;
+    }
+    let timeout = options
+        .timeout
+        .map(ReadyTimeout::new)
+        .transpose()
+        .map_err(invalid_argument_status)?;
+    Ok(StartRequest {
+        confinement: options.confinement,
+        command: Pii::new(&options.command).expose_pii().argv().to_vec(),
+        cwd: options.cwd.map(|cwd| cwd.expose().to_string()),
+        env: proto_env(&options.env),
+        user: options.user.map(|user| user.as_str().to_string()),
+        timeout: timeout.map(proto_duration),
+        background: options.background,
+        idempotency_key: proto_idempotency_key(options.idempotency_key),
+        tag: options.tag,
+        stdin: options.stdin,
+        pty: options.pty,
+        clean_env: options.clean_env,
+        process_id: options.process_id.map(|process_id| process_id.to_string()),
+    })
+}
+
 impl SpacedHostClient {
-    pub async fn start_process_stream_with_options(
+    /// Records a process without launching it and returns the ID the guest
+    /// gave it. `options` name neither a process ID nor an idempotency key:
+    /// the ID is the record's only name. Sent once, because a repeat would
+    /// leave a second record; a create whose answer is lost is created again,
+    /// and the record nobody starts expires.
+    pub async fn create_process(
         &self,
         options: StartProcessOptions,
+    ) -> Result<ProcessId, tonic::Status> {
+        let request = proto::CreateProcessRequest {
+            process: Some(start_request(options)?),
+        };
+        let created = self.process.clone().create_process(request).await?;
+        ProcessId::parse(created.into_inner().process_id).map_err(invalid_argument_status)
+    }
+
+    /// Launches the process `create_process` recorded and streams its events.
+    /// Sent once. A failure does not say whether the command ran:
+    /// `inspect_process` does. ALREADY_EXISTS means it was launched: connect
+    /// to it. UNAVAILABLE says neither whether the request reached the guest
+    /// nor whether the command ran: inspect the same ID before deciding.
+    /// FAILED_PRECONDITION means the record is closed, or only its ID is kept.
+    pub async fn start_created_process_stream(
+        &self,
+        process_id: &ProcessId,
     ) -> Result<tonic::Streaming<proto::ProcessEvent>, tonic::Status> {
-        let confinement = options.confinement;
-        if let Some(limits) = confinement
-            .as_ref()
-            .and_then(|policy| policy.limits.as_ref())
-        {
-            limits.validate()?;
+        let request = proto::StartCreatedProcessRequest {
+            process_id: process_id.to_string(),
+        };
+        self.process
+            .clone()
+            .start_created_process(request)
+            .await
+            .map(Response::into_inner)
+    }
+
+    /// Where a created process stands, without changing it.
+    pub async fn inspect_process(
+        &self,
+        process_id: &ProcessId,
+    ) -> Result<proto::InspectProcessResponse, tonic::Status> {
+        pplx_space_spaced_client::retry_status(
+            "spaced host",
+            "process_inspect",
+            self.config.command_retry_policy,
+            || {
+                let mut client = self.process.clone();
+                let request = proto::InspectProcessRequest {
+                    process_id: process_id.to_string(),
+                };
+                async move {
+                    client
+                        .inspect_process(request)
+                        .await
+                        .map(Response::into_inner)
+                }
+            },
+        )
+        .await
+    }
+
+    pub async fn start_process_stream_with_options(
+        &self,
+        mut options: StartProcessOptions,
+    ) -> Result<tonic::Streaming<proto::ProcessEvent>, tonic::Status> {
+        if options.idempotency_key.is_none() {
+            options.idempotency_key = Some(
+                IdempotencyKey::parse(uuid::Uuid::now_v7().to_string())
+                    .map_err(invalid_argument_status)?,
+            );
         }
-        let tag = options.tag.clone();
-        let command = options.command;
-        let cwd = options.cwd;
-        let env = options.env;
-        let user = options.user;
-        let timeout = options
-            .timeout
-            .map(ReadyTimeout::new)
-            .transpose()
-            .map_err(invalid_argument_status)?;
-        let background = options.background;
-        let stdin = options.stdin;
-        let pty = options.pty;
-        let clean_env = options.clean_env;
-        let assigned_process_id = options.process_id;
-        let idempotency_key = Some(match options.idempotency_key {
-            Some(key) => key,
-            None => IdempotencyKey::parse(uuid::Uuid::now_v7().to_string())
-                .map_err(invalid_argument_status)?,
-        });
+        let request = start_request(options)?;
         pplx_space_spaced_client::retry_status(
             "spaced host",
             "process_start",
             self.config.command_retry_policy,
             || {
                 let mut client = self.process.clone();
-                let command = Pii::new(&command).expose_pii().argv().to_vec();
-                let cwd = cwd.as_ref().map(|cwd| cwd.expose().to_string());
-                let env = proto_env(&env);
-                let user = user.as_ref().map(|user| user.as_str().to_string());
-                let idempotency_key = idempotency_key.clone();
-                let tag = tag.clone();
-                let process_id = assigned_process_id
-                    .as_ref()
-                    .map(|process_id| process_id.to_string());
-                let confinement = confinement.clone();
-                async move {
-                    let request = StartRequest {
-                        command,
-                        cwd,
-                        env,
-                        user,
-                        timeout: timeout.map(proto_duration),
-                        background,
-                        idempotency_key: proto_idempotency_key(idempotency_key),
-                        tag,
-                        stdin,
-                        pty,
-                        clean_env,
-                        process_id,
-                        confinement,
-                    };
-                    client.start(request).await.map(Response::into_inner)
-                }
+                let request = request.clone();
+                async move { client.start(request).await.map(Response::into_inner) }
             },
         )
         .await

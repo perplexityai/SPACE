@@ -54,6 +54,7 @@ impl meta_server::Meta for Meta {
         if self.operations {
             platform.operations.extend([
                 GuestOperation::Process as i32,
+                GuestOperation::ProcessCreate as i32,
                 GuestOperation::Files as i32,
                 GuestOperation::InteractiveProcessControl as i32,
             ]);

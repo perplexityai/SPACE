@@ -389,11 +389,44 @@ impl Filesystem for MockBridgeGuest {
 impl Process for MockBridgeGuest {
     type StartStream =
         std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<ProcessEvent, Status>> + Send>>;
+    type StartCreatedProcessStream = Self::StartStream;
     type ConnectProcessStream =
         std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<ProcessEvent, Status>> + Send>>;
     type ListProcessesStream =
         std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<ProcessInfo, Status>> + Send>>;
 
+    async fn create_process(
+        &self,
+        _request: Request<
+            pplx_space_spaced_guest_protocol::proto::operations::CreateProcessRequest,
+        >,
+    ) -> Result<
+        tonic::Response<pplx_space_spaced_guest_protocol::proto::operations::CreateProcessResponse>,
+        Status,
+    > {
+        Err(Status::unimplemented("unused"))
+    }
+    async fn start_created_process(
+        &self,
+        _request: Request<
+            pplx_space_spaced_guest_protocol::proto::operations::StartCreatedProcessRequest,
+        >,
+    ) -> Result<Response<Self::StartCreatedProcessStream>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
+    async fn inspect_process(
+        &self,
+        _request: Request<
+            pplx_space_spaced_guest_protocol::proto::operations::InspectProcessRequest,
+        >,
+    ) -> Result<
+        tonic::Response<
+            pplx_space_spaced_guest_protocol::proto::operations::InspectProcessResponse,
+        >,
+        Status,
+    > {
+        Err(Status::unimplemented("unused"))
+    }
     async fn start(
         &self,
         request: Request<StartRequest>,

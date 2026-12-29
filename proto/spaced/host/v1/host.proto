@@ -47,6 +47,9 @@ service Ssh {
 }
 
 service Process {
+  rpc CreateProcess(space.spaced.operations.v1.CreateProcessRequest) returns (space.spaced.operations.v1.CreateProcessResponse);
+  rpc StartCreatedProcess(space.spaced.operations.v1.StartCreatedProcessRequest) returns (stream space.spaced.operations.v1.ProcessEvent);
+  rpc InspectProcess(space.spaced.operations.v1.InspectProcessRequest) returns (space.spaced.operations.v1.InspectProcessResponse);
   rpc Start(space.spaced.operations.v1.StartRequest) returns (stream space.spaced.operations.v1.ProcessEvent);
   rpc ConnectProcess(space.spaced.operations.v1.ConnectProcessRequest) returns (stream space.spaced.operations.v1.ProcessEvent);
   rpc ListProcesses(space.spaced.operations.v1.ListProcessesRequest) returns (stream space.spaced.operations.v1.ProcessInfo);

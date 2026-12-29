@@ -4,7 +4,7 @@ use futures_util::StreamExt;
 fn record() -> Arc<Record> {
     Arc::new(Record {
         id: ProcessId::default(),
-        request: StartRequest::default(),
+        request: None,
         state: Mutex::new(State {
             info: Some(ProcessInfo {
                 pid: 42,
@@ -54,6 +54,25 @@ async fn attached_output_is_backpressured_and_detach_releases_the_producer() {
     let state = record.state.lock().unwrap();
     assert!(state.bytes <= record.output_limit);
     assert_eq!(state.first, 2);
+}
+
+// A repeated start of a created process is told what the Unix guest tells
+// it, whichever of the two records answers.
+#[test]
+fn a_repeated_start_says_where_the_first_one_stands() {
+    let record = record();
+    assert_eq!(record.repeated_start().code(), tonic::Code::AlreadyExists);
+    record.state.lock().unwrap().info = None;
+    assert_eq!(record.repeated_start().code(), tonic::Code::Unavailable);
+    record.close(Status::internal("refused"), ProcessState::Refused);
+    assert_eq!(
+        record.repeated_start().code(),
+        tonic::Code::FailedPrecondition
+    );
+    assert_eq!(
+        record.state.lock().unwrap().closed,
+        Some(ProcessState::Refused)
+    );
 }
 
 #[test]
@@ -187,13 +206,24 @@ fn an_evicted_start_keeps_its_id_and_key_claimed_until_retention_ends() {
         (0, 0, false),
     ] {
         assert_eq!(
-            records.was_evicted(&id(process), &key(start_key)),
+            records.was_evicted(&id(process), Some(&key(start_key))),
             evicted,
             "process {process}, key {start_key}"
+        );
+        // A created process has no key: only its ID is claimed.
+        assert_eq!(
+            records.was_evicted(&id(process), None),
+            evicted && process == last,
+            "process {process}"
+        );
+        assert_eq!(
+            records.id_was_evicted(&id(process)),
+            evicted && process == last,
+            "process {process}"
         );
     }
     for start in &mut records.evicted {
         start.ended = now.checked_sub(PROCESS_RETENTION).unwrap();
     }
-    assert!(!records.was_evicted(&id(last), &key(last)));
+    assert!(!records.was_evicted(&id(last), Some(&key(last))));
 }

@@ -224,6 +224,234 @@ fn cancellation_start_request() -> Request<StartRequest> {
     })
 }
 
+fn script(script: &str) -> StartRequest {
+    StartRequest {
+        command: vec!["/bin/sh".into(), "-c".into(), script.into()],
+        ..Default::default()
+    }
+}
+
+async fn create(service: &ExecutionService, process: StartRequest) -> Result<String, Status> {
+    let request = CreateProcessRequest {
+        process: Some(process),
+    };
+    Process::create_process(service, Request::new(request))
+        .await
+        .map(|created| created.into_inner().process_id)
+}
+
+async fn start_created(
+    service: &ExecutionService,
+    id: &str,
+) -> Result<<ExecutionService as Process>::StartCreatedProcessStream, Status> {
+    let request = StartCreatedProcessRequest {
+        process_id: id.into(),
+    };
+    Process::start_created_process(service, Request::new(request))
+        .await
+        .map(Response::into_inner)
+}
+
+async fn inspect(service: &ExecutionService, id: &str) -> InspectProcessResponse {
+    let request = InspectProcessRequest {
+        process_id: id.into(),
+    };
+    Process::inspect_process(service, Request::new(request))
+        .await
+        .expect("the process is known")
+        .into_inner()
+}
+
+async fn signal(service: &ExecutionService, id: &str, signal: i32) -> Result<(), Status> {
+    let request = SendSignalRequest {
+        process_id: id.into(),
+        signal,
+    };
+    Process::send_signal(service, Request::new(request))
+        .await
+        .map(drop)
+}
+
+async fn exit_of(
+    mut events: <ExecutionService as Process>::StartCreatedProcessStream,
+) -> Option<pplx_space_spaced_guest_protocol::proto::bridge_guest::process_exit::Outcome> {
+    use pplx_space_spaced_guest_protocol::proto::bridge_guest::process_event::Event;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(event) = events.next().await {
+            if let Some(Event::Exit(exit)) = event.expect("process event").event {
+                return exit.outcome;
+            }
+        }
+        None
+    })
+    .await
+    .expect("the created process exits")
+}
+
+#[tokio::test]
+async fn a_created_process_runs_once_from_the_id_the_guest_gave_it() {
+    use pplx_space_spaced_guest_protocol::proto::bridge_guest::{
+        ProcessExited, process_exit::Outcome,
+    };
+    let service = cancellation_service();
+    // The guest names the record: a caller's name for it is refused, so no
+    // earlier process or request can be mistaken for this one.
+    for named in [
+        StartRequest {
+            process_id: Some("mine".into()),
+            ..script("exit 7")
+        },
+        StartRequest {
+            idempotency_key: Some("key".into()),
+            ..script("exit 7")
+        },
+    ] {
+        let refused = create(&service, named).await;
+        assert_eq!(refused.unwrap_err().code(), tonic::Code::InvalidArgument);
+    }
+    let id = create(&service, script("printf out; exit 7"))
+        .await
+        .unwrap();
+    let waiting = inspect(&service, &id).await;
+    assert_eq!(waiting.state(), ProcessState::Created);
+    assert_eq!((waiting.info, waiting.stdout_bytes), (None, None));
+    // No Start may name an id like the ones the guest issues, held or not,
+    // so a retired one cannot come back as another process, and no start
+    // that already answered under the same key answers for it. An id the
+    // guest never gave starts nothing.
+    let earlier = StartRequest {
+        process_id: Some("created-job".into()),
+        idempotency_key: Some("another-start".into()),
+        ..script("exit 0")
+    };
+    Process::start(&service, Request::new(earlier))
+        .await
+        .unwrap();
+    for issued in [id.clone(), ProcessId::new_record().to_string()] {
+        let taken = StartRequest {
+            process_id: Some(issued),
+            idempotency_key: Some("another-start".into()),
+            ..script("exit 8")
+        };
+        let taken = Process::start(&service, Request::new(taken)).await;
+        assert_eq!(taken.err().unwrap().code(), tonic::Code::InvalidArgument);
+    }
+    let unknown = start_created(&service, ProcessId::new().as_str()).await;
+    assert_eq!(unknown.err().unwrap().code(), tonic::Code::NotFound);
+
+    let exit = exit_of(start_created(&service, &id).await.unwrap()).await;
+    assert_eq!(exit, Some(Outcome::Exited(ProcessExited { exit_code: 7 })));
+    let exited = inspect(&service, &id).await;
+    assert_eq!(exited.state(), ProcessState::Exited);
+    assert_eq!(
+        (exited.stdout_bytes, exited.stderr_bytes),
+        (Some(3), Some(0))
+    );
+    assert!(exited.info.is_some_and(|info| info.exit.is_some()));
+    // It launched: a repeated start sends the caller to reconnect.
+    let repeated = start_created(&service, &id).await;
+    assert_eq!(repeated.err().unwrap().code(), tonic::Code::AlreadyExists);
+    service.cancel();
+}
+
+#[tokio::test]
+async fn a_created_process_that_will_never_run_says_why() {
+    let service = cancellation_service();
+    let marker = tempfile::NamedTempFile::new().unwrap();
+    let cancelled = script(&format!("echo ran > {}", marker.path().display()));
+    let cancelled = create(&service, cancelled).await.unwrap();
+    // Only SIGKILL cancels a record: it has no process to signal.
+    let term = signal(&service, &cancelled, libc::SIGTERM).await;
+    assert_eq!(term.unwrap_err().code(), tonic::Code::NotFound);
+    signal(&service, &cancelled, libc::SIGKILL).await.unwrap();
+    signal(&service, &cancelled, libc::SIGKILL).await.unwrap();
+    // The operating system refuses this one when it starts.
+    let refused = StartRequest {
+        command: vec!["/nonexistent/command".into()],
+        ..Default::default()
+    };
+    let refused = create(&service, refused).await.unwrap();
+    assert!(start_created(&service, &refused).await.is_err());
+    for (id, state) in [
+        (&cancelled, ProcessState::Cancelled),
+        (&refused, ProcessState::Refused),
+    ] {
+        assert_eq!(inspect(&service, id).await.state(), state);
+        let closed = start_created(&service, id).await;
+        assert_eq!(
+            closed.err().unwrap().code(),
+            tonic::Code::FailedPrecondition,
+            "{state:?}"
+        );
+    }
+    assert_eq!(std::fs::read(marker.path()).unwrap(), b"");
+    service.cancel();
+}
+
+// The command of this one ran, and the guest then failed to take its child
+// over. It is not REFUSED, which would tell the caller to run it again.
+#[tokio::test]
+async fn a_created_process_whose_start_fails_after_it_ran_is_aborted() {
+    let service = cancellation_service();
+    let id = create(&service, script("sleep 30")).await.unwrap();
+    REFUSE_ADOPTION.set(true);
+    let failed = start_created(&service, &id).await;
+    REFUSE_ADOPTION.set(false);
+    assert_eq!(failed.err().unwrap().code(), tonic::Code::Internal);
+    assert_eq!(inspect(&service, &id).await.state(), ProcessState::Aborted);
+    let kill = signal(&service, &id, libc::SIGKILL).await;
+    assert_eq!(kill.unwrap_err().code(), tonic::Code::FailedPrecondition);
+    service.cancel();
+}
+
+// A kill that arrives while a created process launches is accepted and
+// applied once the process exists: the caller does not have to ask again.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_kill_during_a_created_start_is_remembered_and_applied() {
+    use pplx_space_spaced_guest_protocol::proto::bridge_guest::process_exit::Outcome;
+    if !pplx_space_test_env::enter_test_process(&[]) {
+        return;
+    }
+    // This test has a process of its own, so its only child is the one the
+    // start forks. A kill sent before that fork could still come ahead of
+    // the dispatch and cancel the command instead.
+    let forked = || {
+        use nix::sys::wait::{Id, WaitPidFlag, waitid};
+        let peek = WaitPidFlag::WEXITED | WaitPidFlag::WNOHANG | WaitPidFlag::WNOWAIT;
+        waitid(Id::All, peek) != Err(nix::errno::Errno::ECHILD)
+    };
+    let (service, placement) = stalled_placement_service();
+    let id = create(&service, script("sleep 60")).await.unwrap();
+    assert!(!forked(), "nothing has been spawned yet");
+    let owner = tokio::spawn({
+        let (service, id) = (service.clone(), id.clone());
+        async move { start_created(&service, &id).await.unwrap() }
+    });
+    tokio::time::timeout(Duration::from_secs(4), async {
+        while !forked() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the start forks its child while its placement stalls");
+    assert_eq!(inspect(&service, &id).await.state(), ProcessState::Starting);
+    signal(&service, &id, libc::SIGKILL).await.unwrap();
+    let starting = inspect(&service, &id).await;
+    assert_eq!(
+        (starting.state(), starting.kill_requested),
+        (ProcessState::Starting, true)
+    );
+    let second = start_created(&service, &id).await;
+    assert_eq!(second.err().unwrap().code(), tonic::Code::Unavailable);
+    placement.release();
+    let exit = exit_of(owner.await.unwrap()).await;
+    assert!(
+        matches!(exit, Some(Outcome::Signaled(signal)) if signal.signal == Some(libc::SIGKILL))
+    );
+    shut_down(&service).await;
+}
+
 fn cancellation_service() -> ExecutionService {
     let user = nix::unistd::User::from_uid(nix::unistd::Uid::current())
         .expect("current user lookup")

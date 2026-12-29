@@ -10349,6 +10349,7 @@ dependencies = [
  "pplx-space-spaced-guest-file-watch",
  "pplx-space-spaced-guest-protocol",
  "pplx-space-spaced-guest-rpc-status",
+ "pplx-space-spaced-guest-runtime",
  "pplx-space-test-env",
  "pplx-space-upload-writer",
  "prost",
@@ -10435,6 +10436,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "pplx-space-spaced-guest-runtime"
+version = "0.8.4"
+dependencies = [
+ "pplx-space-spaced-guest-protocol",
+ "prost",
+ "tonic",
+]
+
+[[package]]
 name = "pplx-space-spaced-guest-server"
 version = "0.8.4"
 dependencies = [
@@ -10462,6 +10472,7 @@ dependencies = [
  "pplx-space-spaced-guest-execution",
  "pplx-space-spaced-guest-port-forward",
  "pplx-space-spaced-guest-protocol",
+ "pplx-space-spaced-guest-runtime",
  "pplx-space-spaced-guest-update",
  "pplx-space-spaced-protocol",
  "pplx-space-spaced-update",

@@ -228,13 +228,91 @@ message StartRequest {
   // is what the E2B compatibility path does. The native data plane derives this
   // from the data-plane session id so the control plane can return a usable
   // process id before the process exists, and so a retried start is refused
-  // rather than executing the command twice. An id stays in use after its
-  // process exits, for as long as the guest retains the exit (15 minutes, or
-  // less once many newer processes start).
+  // rather than executing the command twice. The guest can keep the ID
+  // claimed after evicting the exit record, up to 15 minutes after exit.
+  // Both records and claims are bounded and lost when the agent restarts.
+  // All caller IDs of up to 128 bytes retain their original meaning.
+  // A guest-issued 129-byte handle is never a valid ordinary Start ID.
   optional string process_id = 12;
   // Requires a route that preserves this field end to end. Omission uses
   // the sandbox profile alone; presence never grants additional access.
   LaunchConfinement confinement = 13;
+}
+// Records a process without launching it and returns the ID the guest issued
+// for it, which begins with `created-`. StartCreatedProcess launches that
+// record once, so a repeated or delayed request cannot run the command a
+// second time. An ID is never issued twice, and no Start can take one. A
+// lost response leaves a record nobody can start; it expires.
+//
+// A record waits 15 minutes for its start. SendSignal with SIGKILL cancels
+// a record the guest has not committed to launching, and is applied to any
+// other as soon as its process can be signalled. That the kill was accepted
+// does not say which: InspectProcess does, and only CANCELLED means the
+// command never ran. A kill of an ABORTED process fails with
+// FAILED_PRECONDITION: its command may still run, and the guest holds
+// nothing to signal it by. The guest bounds how many records wait and how much
+// they hold, and loses them all when the agent restarts. All of this holds
+// for one continuous run of the guest: restoring a memory snapshot can bring
+// back a record that was started or cancelled after the snapshot was taken.
+message CreateProcessRequest {
+  // What to launch, as a Start would describe it. `process_id` and
+  // `idempotency_key` must be unset: the issued ID is the only identity.
+  StartRequest process = 1;
+}
+message CreateProcessResponse { string process_id = 1; }
+// Launches a created process and streams its events, as Start does.
+//
+// A failed call does not say whether the command ran. InspectProcess does,
+// and is what a caller that lost the response asks. ALREADY_EXISTS: it was
+// launched; use ConnectProcess. UNAVAILABLE says neither whether the
+// request reached the guest nor whether the command ran: inspect the same
+// process ID before deciding. FAILED_PRECONDITION: it is closed, or only
+// its ID is kept. NOT_FOUND: the guest has no record of the ID.
+// Create another process to try again only once InspectProcess shows
+// CANCELLED, EXPIRED or REFUSED. A record that is still CREATED can be
+// launched by a start that is on its way: start it again or kill it.
+message StartCreatedProcessRequest { string process_id = 1; }
+enum ProcessState {
+  PROCESS_STATE_UNSPECIFIED = 0;
+  // Waiting for StartCreatedProcess. It has not run, and a start can still
+  // launch it.
+  PROCESS_STATE_CREATED = 1;
+  // StartCreatedProcess is launching it. The command may already be running.
+  PROCESS_STATE_STARTING = 2;
+  PROCESS_STATE_RUNNING = 3;
+  PROCESS_STATE_EXITED = 4;
+  // Killed before the guest committed to launching it. It never ran.
+  PROCESS_STATE_CANCELLED = 5;
+  // Not started within its wait. It never ran.
+  PROCESS_STATE_EXPIRED = 6;
+  // Its start failed before the command could run. It never ran.
+  PROCESS_STATE_REFUSED = 7;
+  // Its start failed where the guest cannot rule out that the command ran.
+  // The guest kills what it started; where the operating system refuses
+  // that, the command may still be running and the guest cannot signal it.
+  // Do not run it again without checking what it did.
+  PROCESS_STATE_ABORTED = 8;
+}
+// Reads what the guest knows about a process, created or started, without
+// changing it. It is the authority on whether a created process ran.
+// CANCELLED, EXPIRED and REFUSED never ran and never will. CREATED has not
+// run and still can. STARTING and ABORTED may have. NOT_FOUND: the guest
+// has no record of the ID, which says nothing about whether the process
+// ran. FAILED_PRECONDITION with the `process-replay-expired` reason: it ran
+// and only its ID is kept.
+message InspectProcessRequest { string process_id = 1; }
+message InspectProcessResponse {
+  ProcessState state = 1;
+  // A kill reached a process that was starting. The guest cancels the
+  // process if it has not committed to launching it, and otherwise applies
+  // the kill as soon as the process can be signalled.
+  bool kill_requested = 2;
+  // Set once the process is running or has exited.
+  ProcessInfo info = 3;
+  // Bytes each stream has produced since the process started, including
+  // output the guest no longer retains. Set with `info`.
+  optional uint64 stdout_bytes = 4;
+  optional uint64 stderr_bytes = 5;
 }
 message PtySize {
   uint32 rows = 1;

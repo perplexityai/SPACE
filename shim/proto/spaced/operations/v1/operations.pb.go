@@ -136,6 +136,83 @@ func (FileEventKind) EnumDescriptor() ([]byte, []int) {
 	return file_spaced_operations_v1_operations_proto_rawDescGZIP(), []int{1}
 }
 
+type ProcessState int32
+
+const (
+	ProcessState_PROCESS_STATE_UNSPECIFIED ProcessState = 0
+	// Waiting for StartCreatedProcess. It has not run, and a start can still
+	// launch it.
+	ProcessState_PROCESS_STATE_CREATED ProcessState = 1
+	// StartCreatedProcess is launching it. The command may already be running.
+	ProcessState_PROCESS_STATE_STARTING ProcessState = 2
+	ProcessState_PROCESS_STATE_RUNNING  ProcessState = 3
+	ProcessState_PROCESS_STATE_EXITED   ProcessState = 4
+	// Killed before the guest committed to launching it. It never ran.
+	ProcessState_PROCESS_STATE_CANCELLED ProcessState = 5
+	// Not started within its wait. It never ran.
+	ProcessState_PROCESS_STATE_EXPIRED ProcessState = 6
+	// Its start failed before the command could run. It never ran.
+	ProcessState_PROCESS_STATE_REFUSED ProcessState = 7
+	// Its start failed where the guest cannot rule out that the command ran.
+	// The guest kills what it started; where the operating system refuses
+	// that, the command may still be running and the guest cannot signal it.
+	// Do not run it again without checking what it did.
+	ProcessState_PROCESS_STATE_ABORTED ProcessState = 8
+)
+
+// Enum value maps for ProcessState.
+var (
+	ProcessState_name = map[int32]string{
+		0: "PROCESS_STATE_UNSPECIFIED",
+		1: "PROCESS_STATE_CREATED",
+		2: "PROCESS_STATE_STARTING",
+		3: "PROCESS_STATE_RUNNING",
+		4: "PROCESS_STATE_EXITED",
+		5: "PROCESS_STATE_CANCELLED",
+		6: "PROCESS_STATE_EXPIRED",
+		7: "PROCESS_STATE_REFUSED",
+		8: "PROCESS_STATE_ABORTED",
+	}
+	ProcessState_value = map[string]int32{
+		"PROCESS_STATE_UNSPECIFIED": 0,
+		"PROCESS_STATE_CREATED":     1,
+		"PROCESS_STATE_STARTING":    2,
+		"PROCESS_STATE_RUNNING":     3,
+		"PROCESS_STATE_EXITED":      4,
+		"PROCESS_STATE_CANCELLED":   5,
+		"PROCESS_STATE_EXPIRED":     6,
+		"PROCESS_STATE_REFUSED":     7,
+		"PROCESS_STATE_ABORTED":     8,
+	}
+)
+
+func (x ProcessState) Enum() *ProcessState {
+	p := new(ProcessState)
+	*p = x
+	return p
+}
+
+func (x ProcessState) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (ProcessState) Descriptor() protoreflect.EnumDescriptor {
+	return file_spaced_operations_v1_operations_proto_enumTypes[2].Descriptor()
+}
+
+func (ProcessState) Type() protoreflect.EnumType {
+	return &file_spaced_operations_v1_operations_proto_enumTypes[2]
+}
+
+func (x ProcessState) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use ProcessState.Descriptor instead.
+func (ProcessState) EnumDescriptor() ([]byte, []int) {
+	return file_spaced_operations_v1_operations_proto_rawDescGZIP(), []int{2}
+}
+
 type LoopbackBridgeStatus int32
 
 const (
@@ -178,11 +255,11 @@ func (x LoopbackBridgeStatus) String() string {
 }
 
 func (LoopbackBridgeStatus) Descriptor() protoreflect.EnumDescriptor {
-	return file_spaced_operations_v1_operations_proto_enumTypes[2].Descriptor()
+	return file_spaced_operations_v1_operations_proto_enumTypes[3].Descriptor()
 }
 
 func (LoopbackBridgeStatus) Type() protoreflect.EnumType {
-	return &file_spaced_operations_v1_operations_proto_enumTypes[2]
+	return &file_spaced_operations_v1_operations_proto_enumTypes[3]
 }
 
 func (x LoopbackBridgeStatus) Number() protoreflect.EnumNumber {
@@ -191,7 +268,7 @@ func (x LoopbackBridgeStatus) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use LoopbackBridgeStatus.Descriptor instead.
 func (LoopbackBridgeStatus) EnumDescriptor() ([]byte, []int) {
-	return file_spaced_operations_v1_operations_proto_rawDescGZIP(), []int{2}
+	return file_spaced_operations_v1_operations_proto_rawDescGZIP(), []int{3}
 }
 
 type ResumeReason int32
@@ -227,11 +304,11 @@ func (x ResumeReason) String() string {
 }
 
 func (ResumeReason) Descriptor() protoreflect.EnumDescriptor {
-	return file_spaced_operations_v1_operations_proto_enumTypes[3].Descriptor()
+	return file_spaced_operations_v1_operations_proto_enumTypes[4].Descriptor()
 }
 
 func (ResumeReason) Type() protoreflect.EnumType {
-	return &file_spaced_operations_v1_operations_proto_enumTypes[3]
+	return &file_spaced_operations_v1_operations_proto_enumTypes[4]
 }
 
 func (x ResumeReason) Number() protoreflect.EnumNumber {
@@ -240,7 +317,7 @@ func (x ResumeReason) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use ResumeReason.Descriptor instead.
 func (ResumeReason) EnumDescriptor() ([]byte, []int) {
-	return file_spaced_operations_v1_operations_proto_rawDescGZIP(), []int{3}
+	return file_spaced_operations_v1_operations_proto_rawDescGZIP(), []int{4}
 }
 
 type ClockSyncStatus int32
@@ -276,11 +353,11 @@ func (x ClockSyncStatus) String() string {
 }
 
 func (ClockSyncStatus) Descriptor() protoreflect.EnumDescriptor {
-	return file_spaced_operations_v1_operations_proto_enumTypes[4].Descriptor()
+	return file_spaced_operations_v1_operations_proto_enumTypes[5].Descriptor()
 }
 
 func (ClockSyncStatus) Type() protoreflect.EnumType {
-	return &file_spaced_operations_v1_operations_proto_enumTypes[4]
+	return &file_spaced_operations_v1_operations_proto_enumTypes[5]
 }
 
 func (x ClockSyncStatus) Number() protoreflect.EnumNumber {
@@ -289,7 +366,7 @@ func (x ClockSyncStatus) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use ClockSyncStatus.Descriptor instead.
 func (ClockSyncStatus) EnumDescriptor() ([]byte, []int) {
-	return file_spaced_operations_v1_operations_proto_rawDescGZIP(), []int{4}
+	return file_spaced_operations_v1_operations_proto_rawDescGZIP(), []int{5}
 }
 
 type ConfinementLevel int32
@@ -325,11 +402,11 @@ func (x ConfinementLevel) String() string {
 }
 
 func (ConfinementLevel) Descriptor() protoreflect.EnumDescriptor {
-	return file_spaced_operations_v1_operations_proto_enumTypes[5].Descriptor()
+	return file_spaced_operations_v1_operations_proto_enumTypes[6].Descriptor()
 }
 
 func (ConfinementLevel) Type() protoreflect.EnumType {
-	return &file_spaced_operations_v1_operations_proto_enumTypes[5]
+	return &file_spaced_operations_v1_operations_proto_enumTypes[6]
 }
 
 func (x ConfinementLevel) Number() protoreflect.EnumNumber {
@@ -338,7 +415,7 @@ func (x ConfinementLevel) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use ConfinementLevel.Descriptor instead.
 func (ConfinementLevel) EnumDescriptor() ([]byte, []int) {
-	return file_spaced_operations_v1_operations_proto_rawDescGZIP(), []int{5}
+	return file_spaced_operations_v1_operations_proto_rawDescGZIP(), []int{6}
 }
 
 type StatRequest struct {
@@ -2426,9 +2503,11 @@ type StartRequest struct {
 	// is what the E2B compatibility path does. The native data plane derives this
 	// from the data-plane session id so the control plane can return a usable
 	// process id before the process exists, and so a retried start is refused
-	// rather than executing the command twice. An id stays in use after its
-	// process exits, for as long as the guest retains the exit (15 minutes, or
-	// less once many newer processes start).
+	// rather than executing the command twice. The guest can keep the ID
+	// claimed after evicting the exit record, up to 15 minutes after exit.
+	// Both records and claims are bounded and lost when the agent restarts.
+	// All caller IDs of up to 128 bytes retain their original meaning.
+	// A guest-issued 129-byte handle is never a valid ordinary Start ID.
 	ProcessId *string `protobuf:"bytes,12,opt,name=process_id,json=processId,proto3,oneof" json:"process_id,omitempty"`
 	// Requires a route that preserves this field end to end. Omission uses
 	// the sandbox profile alone; presence never grants additional access.
@@ -2558,6 +2637,300 @@ func (x *StartRequest) GetConfinement() *LaunchConfinement {
 	return nil
 }
 
+// Records a process without launching it and returns the ID the guest issued
+// for it, which begins with `created-`. StartCreatedProcess launches that
+// record once, so a repeated or delayed request cannot run the command a
+// second time. An ID is never issued twice, and no Start can take one. A
+// lost response leaves a record nobody can start; it expires.
+//
+// A record waits 15 minutes for its start. SendSignal with SIGKILL cancels
+// a record the guest has not committed to launching, and is applied to any
+// other as soon as its process can be signalled. That the kill was accepted
+// does not say which: InspectProcess does, and only CANCELLED means the
+// command never ran. A kill of an ABORTED process fails with
+// FAILED_PRECONDITION: its command may still run, and the guest holds
+// nothing to signal it by. The guest bounds how many records wait and how much
+// they hold, and loses them all when the agent restarts. All of this holds
+// for one continuous run of the guest: restoring a memory snapshot can bring
+// back a record that was started or cancelled after the snapshot was taken.
+type CreateProcessRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// What to launch, as a Start would describe it. `process_id` and
+	// `idempotency_key` must be unset: the issued ID is the only identity.
+	Process       *StartRequest `protobuf:"bytes,1,opt,name=process,proto3" json:"process,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *CreateProcessRequest) Reset() {
+	*x = CreateProcessRequest{}
+	mi := &file_spaced_operations_v1_operations_proto_msgTypes[36]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *CreateProcessRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*CreateProcessRequest) ProtoMessage() {}
+
+func (x *CreateProcessRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_spaced_operations_v1_operations_proto_msgTypes[36]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use CreateProcessRequest.ProtoReflect.Descriptor instead.
+func (*CreateProcessRequest) Descriptor() ([]byte, []int) {
+	return file_spaced_operations_v1_operations_proto_rawDescGZIP(), []int{36}
+}
+
+func (x *CreateProcessRequest) GetProcess() *StartRequest {
+	if x != nil {
+		return x.Process
+	}
+	return nil
+}
+
+type CreateProcessResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	ProcessId     string                 `protobuf:"bytes,1,opt,name=process_id,json=processId,proto3" json:"process_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *CreateProcessResponse) Reset() {
+	*x = CreateProcessResponse{}
+	mi := &file_spaced_operations_v1_operations_proto_msgTypes[37]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *CreateProcessResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*CreateProcessResponse) ProtoMessage() {}
+
+func (x *CreateProcessResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_spaced_operations_v1_operations_proto_msgTypes[37]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use CreateProcessResponse.ProtoReflect.Descriptor instead.
+func (*CreateProcessResponse) Descriptor() ([]byte, []int) {
+	return file_spaced_operations_v1_operations_proto_rawDescGZIP(), []int{37}
+}
+
+func (x *CreateProcessResponse) GetProcessId() string {
+	if x != nil {
+		return x.ProcessId
+	}
+	return ""
+}
+
+// Launches a created process and streams its events, as Start does.
+//
+// A failed call does not say whether the command ran. InspectProcess does,
+// and is what a caller that lost the response asks. ALREADY_EXISTS: it was
+// launched; use ConnectProcess. UNAVAILABLE says neither whether the
+// request reached the guest nor whether the command ran: inspect the same
+// process ID before deciding. FAILED_PRECONDITION: it is closed, or only
+// its ID is kept. NOT_FOUND: the guest has no record of the ID.
+// Create another process to try again only once InspectProcess shows
+// CANCELLED, EXPIRED or REFUSED. A record that is still CREATED can be
+// launched by a start that is on its way: start it again or kill it.
+type StartCreatedProcessRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	ProcessId     string                 `protobuf:"bytes,1,opt,name=process_id,json=processId,proto3" json:"process_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *StartCreatedProcessRequest) Reset() {
+	*x = StartCreatedProcessRequest{}
+	mi := &file_spaced_operations_v1_operations_proto_msgTypes[38]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *StartCreatedProcessRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*StartCreatedProcessRequest) ProtoMessage() {}
+
+func (x *StartCreatedProcessRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_spaced_operations_v1_operations_proto_msgTypes[38]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use StartCreatedProcessRequest.ProtoReflect.Descriptor instead.
+func (*StartCreatedProcessRequest) Descriptor() ([]byte, []int) {
+	return file_spaced_operations_v1_operations_proto_rawDescGZIP(), []int{38}
+}
+
+func (x *StartCreatedProcessRequest) GetProcessId() string {
+	if x != nil {
+		return x.ProcessId
+	}
+	return ""
+}
+
+// Reads what the guest knows about a process, created or started, without
+// changing it. It is the authority on whether a created process ran.
+// CANCELLED, EXPIRED and REFUSED never ran and never will. CREATED has not
+// run and still can. STARTING and ABORTED may have. NOT_FOUND: the guest
+// has no record of the ID, which says nothing about whether the process
+// ran. FAILED_PRECONDITION with the `process-replay-expired` reason: it ran
+// and only its ID is kept.
+type InspectProcessRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	ProcessId     string                 `protobuf:"bytes,1,opt,name=process_id,json=processId,proto3" json:"process_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *InspectProcessRequest) Reset() {
+	*x = InspectProcessRequest{}
+	mi := &file_spaced_operations_v1_operations_proto_msgTypes[39]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *InspectProcessRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*InspectProcessRequest) ProtoMessage() {}
+
+func (x *InspectProcessRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_spaced_operations_v1_operations_proto_msgTypes[39]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use InspectProcessRequest.ProtoReflect.Descriptor instead.
+func (*InspectProcessRequest) Descriptor() ([]byte, []int) {
+	return file_spaced_operations_v1_operations_proto_rawDescGZIP(), []int{39}
+}
+
+func (x *InspectProcessRequest) GetProcessId() string {
+	if x != nil {
+		return x.ProcessId
+	}
+	return ""
+}
+
+type InspectProcessResponse struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	State ProcessState           `protobuf:"varint,1,opt,name=state,proto3,enum=space.spaced.operations.v1.ProcessState" json:"state,omitempty"`
+	// A kill reached a process that was starting. The guest cancels the
+	// process if it has not committed to launching it, and otherwise applies
+	// the kill as soon as the process can be signalled.
+	KillRequested bool `protobuf:"varint,2,opt,name=kill_requested,json=killRequested,proto3" json:"kill_requested,omitempty"`
+	// Set once the process is running or has exited.
+	Info *ProcessInfo `protobuf:"bytes,3,opt,name=info,proto3" json:"info,omitempty"`
+	// Bytes each stream has produced since the process started, including
+	// output the guest no longer retains. Set with `info`.
+	StdoutBytes   *uint64 `protobuf:"varint,4,opt,name=stdout_bytes,json=stdoutBytes,proto3,oneof" json:"stdout_bytes,omitempty"`
+	StderrBytes   *uint64 `protobuf:"varint,5,opt,name=stderr_bytes,json=stderrBytes,proto3,oneof" json:"stderr_bytes,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *InspectProcessResponse) Reset() {
+	*x = InspectProcessResponse{}
+	mi := &file_spaced_operations_v1_operations_proto_msgTypes[40]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *InspectProcessResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*InspectProcessResponse) ProtoMessage() {}
+
+func (x *InspectProcessResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_spaced_operations_v1_operations_proto_msgTypes[40]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use InspectProcessResponse.ProtoReflect.Descriptor instead.
+func (*InspectProcessResponse) Descriptor() ([]byte, []int) {
+	return file_spaced_operations_v1_operations_proto_rawDescGZIP(), []int{40}
+}
+
+func (x *InspectProcessResponse) GetState() ProcessState {
+	if x != nil {
+		return x.State
+	}
+	return ProcessState_PROCESS_STATE_UNSPECIFIED
+}
+
+func (x *InspectProcessResponse) GetKillRequested() bool {
+	if x != nil {
+		return x.KillRequested
+	}
+	return false
+}
+
+func (x *InspectProcessResponse) GetInfo() *ProcessInfo {
+	if x != nil {
+		return x.Info
+	}
+	return nil
+}
+
+func (x *InspectProcessResponse) GetStdoutBytes() uint64 {
+	if x != nil && x.StdoutBytes != nil {
+		return *x.StdoutBytes
+	}
+	return 0
+}
+
+func (x *InspectProcessResponse) GetStderrBytes() uint64 {
+	if x != nil && x.StderrBytes != nil {
+		return *x.StderrBytes
+	}
+	return 0
+}
+
 type PtySize struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Rows          uint32                 `protobuf:"varint,1,opt,name=rows,proto3" json:"rows,omitempty"`
@@ -2568,7 +2941,7 @@ type PtySize struct {
 
 func (x *PtySize) Reset() {
 	*x = PtySize{}
-	mi := &file_spaced_operations_v1_operations_proto_msgTypes[36]
+	mi := &file_spaced_operations_v1_operations_proto_msgTypes[41]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2580,7 +2953,7 @@ func (x *PtySize) String() string {
 func (*PtySize) ProtoMessage() {}
 
 func (x *PtySize) ProtoReflect() protoreflect.Message {
-	mi := &file_spaced_operations_v1_operations_proto_msgTypes[36]
+	mi := &file_spaced_operations_v1_operations_proto_msgTypes[41]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2593,7 +2966,7 @@ func (x *PtySize) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PtySize.ProtoReflect.Descriptor instead.
 func (*PtySize) Descriptor() ([]byte, []int) {
-	return file_spaced_operations_v1_operations_proto_rawDescGZIP(), []int{36}
+	return file_spaced_operations_v1_operations_proto_rawDescGZIP(), []int{41}
 }
 
 func (x *PtySize) GetRows() uint32 {
@@ -2619,7 +2992,7 @@ type PtyConfig struct {
 
 func (x *PtyConfig) Reset() {
 	*x = PtyConfig{}
-	mi := &file_spaced_operations_v1_operations_proto_msgTypes[37]
+	mi := &file_spaced_operations_v1_operations_proto_msgTypes[42]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2631,7 +3004,7 @@ func (x *PtyConfig) String() string {
 func (*PtyConfig) ProtoMessage() {}
 
 func (x *PtyConfig) ProtoReflect() protoreflect.Message {
-	mi := &file_spaced_operations_v1_operations_proto_msgTypes[37]
+	mi := &file_spaced_operations_v1_operations_proto_msgTypes[42]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2644,7 +3017,7 @@ func (x *PtyConfig) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PtyConfig.ProtoReflect.Descriptor instead.
 func (*PtyConfig) Descriptor() ([]byte, []int) {
-	return file_spaced_operations_v1_operations_proto_rawDescGZIP(), []int{37}
+	return file_spaced_operations_v1_operations_proto_rawDescGZIP(), []int{42}
 }
 
 func (x *PtyConfig) GetSize() *PtySize {
@@ -2687,7 +3060,7 @@ type ConnectProcessRequest struct {
 
 func (x *ConnectProcessRequest) Reset() {
 	*x = ConnectProcessRequest{}
-	mi := &file_spaced_operations_v1_operations_proto_msgTypes[38]
+	mi := &file_spaced_operations_v1_operations_proto_msgTypes[43]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2699,7 +3072,7 @@ func (x *ConnectProcessRequest) String() string {
 func (*ConnectProcessRequest) ProtoMessage() {}
 
 func (x *ConnectProcessRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_spaced_operations_v1_operations_proto_msgTypes[38]
+	mi := &file_spaced_operations_v1_operations_proto_msgTypes[43]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2712,7 +3085,7 @@ func (x *ConnectProcessRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ConnectProcessRequest.ProtoReflect.Descriptor instead.
 func (*ConnectProcessRequest) Descriptor() ([]byte, []int) {
-	return file_spaced_operations_v1_operations_proto_rawDescGZIP(), []int{38}
+	return file_spaced_operations_v1_operations_proto_rawDescGZIP(), []int{43}
 }
 
 func (x *ConnectProcessRequest) GetProcessId() string {
@@ -2757,7 +3130,7 @@ type ListProcessesRequest struct {
 
 func (x *ListProcessesRequest) Reset() {
 	*x = ListProcessesRequest{}
-	mi := &file_spaced_operations_v1_operations_proto_msgTypes[39]
+	mi := &file_spaced_operations_v1_operations_proto_msgTypes[44]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2769,7 +3142,7 @@ func (x *ListProcessesRequest) String() string {
 func (*ListProcessesRequest) ProtoMessage() {}
 
 func (x *ListProcessesRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_spaced_operations_v1_operations_proto_msgTypes[39]
+	mi := &file_spaced_operations_v1_operations_proto_msgTypes[44]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2782,7 +3155,7 @@ func (x *ListProcessesRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListProcessesRequest.ProtoReflect.Descriptor instead.
 func (*ListProcessesRequest) Descriptor() ([]byte, []int) {
-	return file_spaced_operations_v1_operations_proto_rawDescGZIP(), []int{39}
+	return file_spaced_operations_v1_operations_proto_rawDescGZIP(), []int{44}
 }
 
 func (x *ListProcessesRequest) GetIncludeExited() bool {
@@ -2818,7 +3191,7 @@ type ProcessInfo struct {
 
 func (x *ProcessInfo) Reset() {
 	*x = ProcessInfo{}
-	mi := &file_spaced_operations_v1_operations_proto_msgTypes[40]
+	mi := &file_spaced_operations_v1_operations_proto_msgTypes[45]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2830,7 +3203,7 @@ func (x *ProcessInfo) String() string {
 func (*ProcessInfo) ProtoMessage() {}
 
 func (x *ProcessInfo) ProtoReflect() protoreflect.Message {
-	mi := &file_spaced_operations_v1_operations_proto_msgTypes[40]
+	mi := &file_spaced_operations_v1_operations_proto_msgTypes[45]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2843,7 +3216,7 @@ func (x *ProcessInfo) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ProcessInfo.ProtoReflect.Descriptor instead.
 func (*ProcessInfo) Descriptor() ([]byte, []int) {
-	return file_spaced_operations_v1_operations_proto_rawDescGZIP(), []int{40}
+	return file_spaced_operations_v1_operations_proto_rawDescGZIP(), []int{45}
 }
 
 func (x *ProcessInfo) GetProcessId() string {
@@ -2927,7 +3300,7 @@ type SendSignalRequest struct {
 
 func (x *SendSignalRequest) Reset() {
 	*x = SendSignalRequest{}
-	mi := &file_spaced_operations_v1_operations_proto_msgTypes[41]
+	mi := &file_spaced_operations_v1_operations_proto_msgTypes[46]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2939,7 +3312,7 @@ func (x *SendSignalRequest) String() string {
 func (*SendSignalRequest) ProtoMessage() {}
 
 func (x *SendSignalRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_spaced_operations_v1_operations_proto_msgTypes[41]
+	mi := &file_spaced_operations_v1_operations_proto_msgTypes[46]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2952,7 +3325,7 @@ func (x *SendSignalRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SendSignalRequest.ProtoReflect.Descriptor instead.
 func (*SendSignalRequest) Descriptor() ([]byte, []int) {
-	return file_spaced_operations_v1_operations_proto_rawDescGZIP(), []int{41}
+	return file_spaced_operations_v1_operations_proto_rawDescGZIP(), []int{46}
 }
 
 func (x *SendSignalRequest) GetProcessId() string {
@@ -2977,7 +3350,7 @@ type SendSignalResponse struct {
 
 func (x *SendSignalResponse) Reset() {
 	*x = SendSignalResponse{}
-	mi := &file_spaced_operations_v1_operations_proto_msgTypes[42]
+	mi := &file_spaced_operations_v1_operations_proto_msgTypes[47]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2989,7 +3362,7 @@ func (x *SendSignalResponse) String() string {
 func (*SendSignalResponse) ProtoMessage() {}
 
 func (x *SendSignalResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_spaced_operations_v1_operations_proto_msgTypes[42]
+	mi := &file_spaced_operations_v1_operations_proto_msgTypes[47]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3002,7 +3375,7 @@ func (x *SendSignalResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SendSignalResponse.ProtoReflect.Descriptor instead.
 func (*SendSignalResponse) Descriptor() ([]byte, []int) {
-	return file_spaced_operations_v1_operations_proto_rawDescGZIP(), []int{42}
+	return file_spaced_operations_v1_operations_proto_rawDescGZIP(), []int{47}
 }
 
 type SendInputRequest struct {
@@ -3016,7 +3389,7 @@ type SendInputRequest struct {
 
 func (x *SendInputRequest) Reset() {
 	*x = SendInputRequest{}
-	mi := &file_spaced_operations_v1_operations_proto_msgTypes[43]
+	mi := &file_spaced_operations_v1_operations_proto_msgTypes[48]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3028,7 +3401,7 @@ func (x *SendInputRequest) String() string {
 func (*SendInputRequest) ProtoMessage() {}
 
 func (x *SendInputRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_spaced_operations_v1_operations_proto_msgTypes[43]
+	mi := &file_spaced_operations_v1_operations_proto_msgTypes[48]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3041,7 +3414,7 @@ func (x *SendInputRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SendInputRequest.ProtoReflect.Descriptor instead.
 func (*SendInputRequest) Descriptor() ([]byte, []int) {
-	return file_spaced_operations_v1_operations_proto_rawDescGZIP(), []int{43}
+	return file_spaced_operations_v1_operations_proto_rawDescGZIP(), []int{48}
 }
 
 func (x *SendInputRequest) GetProcessId() string {
@@ -3066,7 +3439,7 @@ type SendInputResponse struct {
 
 func (x *SendInputResponse) Reset() {
 	*x = SendInputResponse{}
-	mi := &file_spaced_operations_v1_operations_proto_msgTypes[44]
+	mi := &file_spaced_operations_v1_operations_proto_msgTypes[49]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3078,7 +3451,7 @@ func (x *SendInputResponse) String() string {
 func (*SendInputResponse) ProtoMessage() {}
 
 func (x *SendInputResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_spaced_operations_v1_operations_proto_msgTypes[44]
+	mi := &file_spaced_operations_v1_operations_proto_msgTypes[49]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3091,7 +3464,7 @@ func (x *SendInputResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SendInputResponse.ProtoReflect.Descriptor instead.
 func (*SendInputResponse) Descriptor() ([]byte, []int) {
-	return file_spaced_operations_v1_operations_proto_rawDescGZIP(), []int{44}
+	return file_spaced_operations_v1_operations_proto_rawDescGZIP(), []int{49}
 }
 
 // Closes pipe stdin and delivers EOF. PTYs have no half-close: returns
@@ -3105,7 +3478,7 @@ type CloseStdinRequest struct {
 
 func (x *CloseStdinRequest) Reset() {
 	*x = CloseStdinRequest{}
-	mi := &file_spaced_operations_v1_operations_proto_msgTypes[45]
+	mi := &file_spaced_operations_v1_operations_proto_msgTypes[50]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3117,7 +3490,7 @@ func (x *CloseStdinRequest) String() string {
 func (*CloseStdinRequest) ProtoMessage() {}
 
 func (x *CloseStdinRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_spaced_operations_v1_operations_proto_msgTypes[45]
+	mi := &file_spaced_operations_v1_operations_proto_msgTypes[50]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3130,7 +3503,7 @@ func (x *CloseStdinRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CloseStdinRequest.ProtoReflect.Descriptor instead.
 func (*CloseStdinRequest) Descriptor() ([]byte, []int) {
-	return file_spaced_operations_v1_operations_proto_rawDescGZIP(), []int{45}
+	return file_spaced_operations_v1_operations_proto_rawDescGZIP(), []int{50}
 }
 
 func (x *CloseStdinRequest) GetProcessId() string {
@@ -3148,7 +3521,7 @@ type CloseStdinResponse struct {
 
 func (x *CloseStdinResponse) Reset() {
 	*x = CloseStdinResponse{}
-	mi := &file_spaced_operations_v1_operations_proto_msgTypes[46]
+	mi := &file_spaced_operations_v1_operations_proto_msgTypes[51]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3160,7 +3533,7 @@ func (x *CloseStdinResponse) String() string {
 func (*CloseStdinResponse) ProtoMessage() {}
 
 func (x *CloseStdinResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_spaced_operations_v1_operations_proto_msgTypes[46]
+	mi := &file_spaced_operations_v1_operations_proto_msgTypes[51]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3173,7 +3546,7 @@ func (x *CloseStdinResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CloseStdinResponse.ProtoReflect.Descriptor instead.
 func (*CloseStdinResponse) Descriptor() ([]byte, []int) {
-	return file_spaced_operations_v1_operations_proto_rawDescGZIP(), []int{46}
+	return file_spaced_operations_v1_operations_proto_rawDescGZIP(), []int{51}
 }
 
 type ResizePtyRequest struct {
@@ -3186,7 +3559,7 @@ type ResizePtyRequest struct {
 
 func (x *ResizePtyRequest) Reset() {
 	*x = ResizePtyRequest{}
-	mi := &file_spaced_operations_v1_operations_proto_msgTypes[47]
+	mi := &file_spaced_operations_v1_operations_proto_msgTypes[52]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3198,7 +3571,7 @@ func (x *ResizePtyRequest) String() string {
 func (*ResizePtyRequest) ProtoMessage() {}
 
 func (x *ResizePtyRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_spaced_operations_v1_operations_proto_msgTypes[47]
+	mi := &file_spaced_operations_v1_operations_proto_msgTypes[52]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3211,7 +3584,7 @@ func (x *ResizePtyRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ResizePtyRequest.ProtoReflect.Descriptor instead.
 func (*ResizePtyRequest) Descriptor() ([]byte, []int) {
-	return file_spaced_operations_v1_operations_proto_rawDescGZIP(), []int{47}
+	return file_spaced_operations_v1_operations_proto_rawDescGZIP(), []int{52}
 }
 
 func (x *ResizePtyRequest) GetProcessId() string {
@@ -3236,7 +3609,7 @@ type ResizePtyResponse struct {
 
 func (x *ResizePtyResponse) Reset() {
 	*x = ResizePtyResponse{}
-	mi := &file_spaced_operations_v1_operations_proto_msgTypes[48]
+	mi := &file_spaced_operations_v1_operations_proto_msgTypes[53]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3248,7 +3621,7 @@ func (x *ResizePtyResponse) String() string {
 func (*ResizePtyResponse) ProtoMessage() {}
 
 func (x *ResizePtyResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_spaced_operations_v1_operations_proto_msgTypes[48]
+	mi := &file_spaced_operations_v1_operations_proto_msgTypes[53]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3261,7 +3634,7 @@ func (x *ResizePtyResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ResizePtyResponse.ProtoReflect.Descriptor instead.
 func (*ResizePtyResponse) Descriptor() ([]byte, []int) {
-	return file_spaced_operations_v1_operations_proto_rawDescGZIP(), []int{48}
+	return file_spaced_operations_v1_operations_proto_rawDescGZIP(), []int{53}
 }
 
 type KillRequest struct {
@@ -3273,7 +3646,7 @@ type KillRequest struct {
 
 func (x *KillRequest) Reset() {
 	*x = KillRequest{}
-	mi := &file_spaced_operations_v1_operations_proto_msgTypes[49]
+	mi := &file_spaced_operations_v1_operations_proto_msgTypes[54]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3285,7 +3658,7 @@ func (x *KillRequest) String() string {
 func (*KillRequest) ProtoMessage() {}
 
 func (x *KillRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_spaced_operations_v1_operations_proto_msgTypes[49]
+	mi := &file_spaced_operations_v1_operations_proto_msgTypes[54]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3298,7 +3671,7 @@ func (x *KillRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use KillRequest.ProtoReflect.Descriptor instead.
 func (*KillRequest) Descriptor() ([]byte, []int) {
-	return file_spaced_operations_v1_operations_proto_rawDescGZIP(), []int{49}
+	return file_spaced_operations_v1_operations_proto_rawDescGZIP(), []int{54}
 }
 
 func (x *KillRequest) GetProcessId() string {
@@ -3316,7 +3689,7 @@ type KillResponse struct {
 
 func (x *KillResponse) Reset() {
 	*x = KillResponse{}
-	mi := &file_spaced_operations_v1_operations_proto_msgTypes[50]
+	mi := &file_spaced_operations_v1_operations_proto_msgTypes[55]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3328,7 +3701,7 @@ func (x *KillResponse) String() string {
 func (*KillResponse) ProtoMessage() {}
 
 func (x *KillResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_spaced_operations_v1_operations_proto_msgTypes[50]
+	mi := &file_spaced_operations_v1_operations_proto_msgTypes[55]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3341,7 +3714,7 @@ func (x *KillResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use KillResponse.ProtoReflect.Descriptor instead.
 func (*KillResponse) Descriptor() ([]byte, []int) {
-	return file_spaced_operations_v1_operations_proto_rawDescGZIP(), []int{50}
+	return file_spaced_operations_v1_operations_proto_rawDescGZIP(), []int{55}
 }
 
 type ProcessEvent struct {
@@ -3362,7 +3735,7 @@ type ProcessEvent struct {
 
 func (x *ProcessEvent) Reset() {
 	*x = ProcessEvent{}
-	mi := &file_spaced_operations_v1_operations_proto_msgTypes[51]
+	mi := &file_spaced_operations_v1_operations_proto_msgTypes[56]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3374,7 +3747,7 @@ func (x *ProcessEvent) String() string {
 func (*ProcessEvent) ProtoMessage() {}
 
 func (x *ProcessEvent) ProtoReflect() protoreflect.Message {
-	mi := &file_spaced_operations_v1_operations_proto_msgTypes[51]
+	mi := &file_spaced_operations_v1_operations_proto_msgTypes[56]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3387,7 +3760,7 @@ func (x *ProcessEvent) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ProcessEvent.ProtoReflect.Descriptor instead.
 func (*ProcessEvent) Descriptor() ([]byte, []int) {
-	return file_spaced_operations_v1_operations_proto_rawDescGZIP(), []int{51}
+	return file_spaced_operations_v1_operations_proto_rawDescGZIP(), []int{56}
 }
 
 func (x *ProcessEvent) GetProcessId() string {
@@ -3499,7 +3872,7 @@ type ProcessStarted struct {
 
 func (x *ProcessStarted) Reset() {
 	*x = ProcessStarted{}
-	mi := &file_spaced_operations_v1_operations_proto_msgTypes[52]
+	mi := &file_spaced_operations_v1_operations_proto_msgTypes[57]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3511,7 +3884,7 @@ func (x *ProcessStarted) String() string {
 func (*ProcessStarted) ProtoMessage() {}
 
 func (x *ProcessStarted) ProtoReflect() protoreflect.Message {
-	mi := &file_spaced_operations_v1_operations_proto_msgTypes[52]
+	mi := &file_spaced_operations_v1_operations_proto_msgTypes[57]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3524,7 +3897,7 @@ func (x *ProcessStarted) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ProcessStarted.ProtoReflect.Descriptor instead.
 func (*ProcessStarted) Descriptor() ([]byte, []int) {
-	return file_spaced_operations_v1_operations_proto_rawDescGZIP(), []int{52}
+	return file_spaced_operations_v1_operations_proto_rawDescGZIP(), []int{57}
 }
 
 func (x *ProcessStarted) GetStartTime() *timestamppb.Timestamp {
@@ -3547,7 +3920,7 @@ type ProcessConnected struct {
 
 func (x *ProcessConnected) Reset() {
 	*x = ProcessConnected{}
-	mi := &file_spaced_operations_v1_operations_proto_msgTypes[53]
+	mi := &file_spaced_operations_v1_operations_proto_msgTypes[58]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3559,7 +3932,7 @@ func (x *ProcessConnected) String() string {
 func (*ProcessConnected) ProtoMessage() {}
 
 func (x *ProcessConnected) ProtoReflect() protoreflect.Message {
-	mi := &file_spaced_operations_v1_operations_proto_msgTypes[53]
+	mi := &file_spaced_operations_v1_operations_proto_msgTypes[58]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3572,7 +3945,7 @@ func (x *ProcessConnected) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ProcessConnected.ProtoReflect.Descriptor instead.
 func (*ProcessConnected) Descriptor() ([]byte, []int) {
-	return file_spaced_operations_v1_operations_proto_rawDescGZIP(), []int{53}
+	return file_spaced_operations_v1_operations_proto_rawDescGZIP(), []int{58}
 }
 
 func (x *ProcessConnected) GetOutputCursor() uint64 {
@@ -3591,7 +3964,7 @@ type ProcessOutput struct {
 
 func (x *ProcessOutput) Reset() {
 	*x = ProcessOutput{}
-	mi := &file_spaced_operations_v1_operations_proto_msgTypes[54]
+	mi := &file_spaced_operations_v1_operations_proto_msgTypes[59]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3603,7 +3976,7 @@ func (x *ProcessOutput) String() string {
 func (*ProcessOutput) ProtoMessage() {}
 
 func (x *ProcessOutput) ProtoReflect() protoreflect.Message {
-	mi := &file_spaced_operations_v1_operations_proto_msgTypes[54]
+	mi := &file_spaced_operations_v1_operations_proto_msgTypes[59]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3616,7 +3989,7 @@ func (x *ProcessOutput) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ProcessOutput.ProtoReflect.Descriptor instead.
 func (*ProcessOutput) Descriptor() ([]byte, []int) {
-	return file_spaced_operations_v1_operations_proto_rawDescGZIP(), []int{54}
+	return file_spaced_operations_v1_operations_proto_rawDescGZIP(), []int{59}
 }
 
 func (x *ProcessOutput) GetData() []byte {
@@ -3641,7 +4014,7 @@ type ProcessExit struct {
 
 func (x *ProcessExit) Reset() {
 	*x = ProcessExit{}
-	mi := &file_spaced_operations_v1_operations_proto_msgTypes[55]
+	mi := &file_spaced_operations_v1_operations_proto_msgTypes[60]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3653,7 +4026,7 @@ func (x *ProcessExit) String() string {
 func (*ProcessExit) ProtoMessage() {}
 
 func (x *ProcessExit) ProtoReflect() protoreflect.Message {
-	mi := &file_spaced_operations_v1_operations_proto_msgTypes[55]
+	mi := &file_spaced_operations_v1_operations_proto_msgTypes[60]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3666,7 +4039,7 @@ func (x *ProcessExit) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ProcessExit.ProtoReflect.Descriptor instead.
 func (*ProcessExit) Descriptor() ([]byte, []int) {
-	return file_spaced_operations_v1_operations_proto_rawDescGZIP(), []int{55}
+	return file_spaced_operations_v1_operations_proto_rawDescGZIP(), []int{60}
 }
 
 func (x *ProcessExit) GetOutcome() isProcessExit_Outcome {
@@ -3750,7 +4123,7 @@ type ProcessExited struct {
 
 func (x *ProcessExited) Reset() {
 	*x = ProcessExited{}
-	mi := &file_spaced_operations_v1_operations_proto_msgTypes[56]
+	mi := &file_spaced_operations_v1_operations_proto_msgTypes[61]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3762,7 +4135,7 @@ func (x *ProcessExited) String() string {
 func (*ProcessExited) ProtoMessage() {}
 
 func (x *ProcessExited) ProtoReflect() protoreflect.Message {
-	mi := &file_spaced_operations_v1_operations_proto_msgTypes[56]
+	mi := &file_spaced_operations_v1_operations_proto_msgTypes[61]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3775,7 +4148,7 @@ func (x *ProcessExited) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ProcessExited.ProtoReflect.Descriptor instead.
 func (*ProcessExited) Descriptor() ([]byte, []int) {
-	return file_spaced_operations_v1_operations_proto_rawDescGZIP(), []int{56}
+	return file_spaced_operations_v1_operations_proto_rawDescGZIP(), []int{61}
 }
 
 func (x *ProcessExited) GetExitCode() int32 {
@@ -3795,7 +4168,7 @@ type ProcessSignaled struct {
 
 func (x *ProcessSignaled) Reset() {
 	*x = ProcessSignaled{}
-	mi := &file_spaced_operations_v1_operations_proto_msgTypes[57]
+	mi := &file_spaced_operations_v1_operations_proto_msgTypes[62]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3807,7 +4180,7 @@ func (x *ProcessSignaled) String() string {
 func (*ProcessSignaled) ProtoMessage() {}
 
 func (x *ProcessSignaled) ProtoReflect() protoreflect.Message {
-	mi := &file_spaced_operations_v1_operations_proto_msgTypes[57]
+	mi := &file_spaced_operations_v1_operations_proto_msgTypes[62]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3820,7 +4193,7 @@ func (x *ProcessSignaled) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ProcessSignaled.ProtoReflect.Descriptor instead.
 func (*ProcessSignaled) Descriptor() ([]byte, []int) {
-	return file_spaced_operations_v1_operations_proto_rawDescGZIP(), []int{57}
+	return file_spaced_operations_v1_operations_proto_rawDescGZIP(), []int{62}
 }
 
 func (x *ProcessSignaled) GetSignal() int32 {
@@ -3840,7 +4213,7 @@ type ProcessTimedOut struct {
 
 func (x *ProcessTimedOut) Reset() {
 	*x = ProcessTimedOut{}
-	mi := &file_spaced_operations_v1_operations_proto_msgTypes[58]
+	mi := &file_spaced_operations_v1_operations_proto_msgTypes[63]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3852,7 +4225,7 @@ func (x *ProcessTimedOut) String() string {
 func (*ProcessTimedOut) ProtoMessage() {}
 
 func (x *ProcessTimedOut) ProtoReflect() protoreflect.Message {
-	mi := &file_spaced_operations_v1_operations_proto_msgTypes[58]
+	mi := &file_spaced_operations_v1_operations_proto_msgTypes[63]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3865,7 +4238,7 @@ func (x *ProcessTimedOut) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ProcessTimedOut.ProtoReflect.Descriptor instead.
 func (*ProcessTimedOut) Descriptor() ([]byte, []int) {
-	return file_spaced_operations_v1_operations_proto_rawDescGZIP(), []int{58}
+	return file_spaced_operations_v1_operations_proto_rawDescGZIP(), []int{63}
 }
 
 func (x *ProcessTimedOut) GetSignal() int32 {
@@ -3883,7 +4256,7 @@ type ProcessUnknown struct {
 
 func (x *ProcessUnknown) Reset() {
 	*x = ProcessUnknown{}
-	mi := &file_spaced_operations_v1_operations_proto_msgTypes[59]
+	mi := &file_spaced_operations_v1_operations_proto_msgTypes[64]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3895,7 +4268,7 @@ func (x *ProcessUnknown) String() string {
 func (*ProcessUnknown) ProtoMessage() {}
 
 func (x *ProcessUnknown) ProtoReflect() protoreflect.Message {
-	mi := &file_spaced_operations_v1_operations_proto_msgTypes[59]
+	mi := &file_spaced_operations_v1_operations_proto_msgTypes[64]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3908,7 +4281,7 @@ func (x *ProcessUnknown) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ProcessUnknown.ProtoReflect.Descriptor instead.
 func (*ProcessUnknown) Descriptor() ([]byte, []int) {
-	return file_spaced_operations_v1_operations_proto_rawDescGZIP(), []int{59}
+	return file_spaced_operations_v1_operations_proto_rawDescGZIP(), []int{64}
 }
 
 type OpenLoopbackBridgeRequest struct {
@@ -3921,7 +4294,7 @@ type OpenLoopbackBridgeRequest struct {
 
 func (x *OpenLoopbackBridgeRequest) Reset() {
 	*x = OpenLoopbackBridgeRequest{}
-	mi := &file_spaced_operations_v1_operations_proto_msgTypes[60]
+	mi := &file_spaced_operations_v1_operations_proto_msgTypes[65]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3933,7 +4306,7 @@ func (x *OpenLoopbackBridgeRequest) String() string {
 func (*OpenLoopbackBridgeRequest) ProtoMessage() {}
 
 func (x *OpenLoopbackBridgeRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_spaced_operations_v1_operations_proto_msgTypes[60]
+	mi := &file_spaced_operations_v1_operations_proto_msgTypes[65]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3946,7 +4319,7 @@ func (x *OpenLoopbackBridgeRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use OpenLoopbackBridgeRequest.ProtoReflect.Descriptor instead.
 func (*OpenLoopbackBridgeRequest) Descriptor() ([]byte, []int) {
-	return file_spaced_operations_v1_operations_proto_rawDescGZIP(), []int{60}
+	return file_spaced_operations_v1_operations_proto_rawDescGZIP(), []int{65}
 }
 
 func (x *OpenLoopbackBridgeRequest) GetPort() uint32 {
@@ -3974,7 +4347,7 @@ type OpenLoopbackBridgeResponse struct {
 
 func (x *OpenLoopbackBridgeResponse) Reset() {
 	*x = OpenLoopbackBridgeResponse{}
-	mi := &file_spaced_operations_v1_operations_proto_msgTypes[61]
+	mi := &file_spaced_operations_v1_operations_proto_msgTypes[66]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3986,7 +4359,7 @@ func (x *OpenLoopbackBridgeResponse) String() string {
 func (*OpenLoopbackBridgeResponse) ProtoMessage() {}
 
 func (x *OpenLoopbackBridgeResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_spaced_operations_v1_operations_proto_msgTypes[61]
+	mi := &file_spaced_operations_v1_operations_proto_msgTypes[66]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3999,7 +4372,7 @@ func (x *OpenLoopbackBridgeResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use OpenLoopbackBridgeResponse.ProtoReflect.Descriptor instead.
 func (*OpenLoopbackBridgeResponse) Descriptor() ([]byte, []int) {
-	return file_spaced_operations_v1_operations_proto_rawDescGZIP(), []int{61}
+	return file_spaced_operations_v1_operations_proto_rawDescGZIP(), []int{66}
 }
 
 func (x *OpenLoopbackBridgeResponse) GetStatus() LoopbackBridgeStatus {
@@ -4032,7 +4405,7 @@ type CloseLoopbackBridgeRequest struct {
 
 func (x *CloseLoopbackBridgeRequest) Reset() {
 	*x = CloseLoopbackBridgeRequest{}
-	mi := &file_spaced_operations_v1_operations_proto_msgTypes[62]
+	mi := &file_spaced_operations_v1_operations_proto_msgTypes[67]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4044,7 +4417,7 @@ func (x *CloseLoopbackBridgeRequest) String() string {
 func (*CloseLoopbackBridgeRequest) ProtoMessage() {}
 
 func (x *CloseLoopbackBridgeRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_spaced_operations_v1_operations_proto_msgTypes[62]
+	mi := &file_spaced_operations_v1_operations_proto_msgTypes[67]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4057,7 +4430,7 @@ func (x *CloseLoopbackBridgeRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CloseLoopbackBridgeRequest.ProtoReflect.Descriptor instead.
 func (*CloseLoopbackBridgeRequest) Descriptor() ([]byte, []int) {
-	return file_spaced_operations_v1_operations_proto_rawDescGZIP(), []int{62}
+	return file_spaced_operations_v1_operations_proto_rawDescGZIP(), []int{67}
 }
 
 func (x *CloseLoopbackBridgeRequest) GetPort() uint32 {
@@ -4075,7 +4448,7 @@ type CloseLoopbackBridgeResponse struct {
 
 func (x *CloseLoopbackBridgeResponse) Reset() {
 	*x = CloseLoopbackBridgeResponse{}
-	mi := &file_spaced_operations_v1_operations_proto_msgTypes[63]
+	mi := &file_spaced_operations_v1_operations_proto_msgTypes[68]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4087,7 +4460,7 @@ func (x *CloseLoopbackBridgeResponse) String() string {
 func (*CloseLoopbackBridgeResponse) ProtoMessage() {}
 
 func (x *CloseLoopbackBridgeResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_spaced_operations_v1_operations_proto_msgTypes[63]
+	mi := &file_spaced_operations_v1_operations_proto_msgTypes[68]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4100,7 +4473,7 @@ func (x *CloseLoopbackBridgeResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CloseLoopbackBridgeResponse.ProtoReflect.Descriptor instead.
 func (*CloseLoopbackBridgeResponse) Descriptor() ([]byte, []int) {
-	return file_spaced_operations_v1_operations_proto_rawDescGZIP(), []int{63}
+	return file_spaced_operations_v1_operations_proto_rawDescGZIP(), []int{68}
 }
 
 // Ownership and attributes of a file on a Windows guest.
@@ -4115,7 +4488,7 @@ type WindowsFileMetadata struct {
 
 func (x *WindowsFileMetadata) Reset() {
 	*x = WindowsFileMetadata{}
-	mi := &file_spaced_operations_v1_operations_proto_msgTypes[64]
+	mi := &file_spaced_operations_v1_operations_proto_msgTypes[69]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4127,7 +4500,7 @@ func (x *WindowsFileMetadata) String() string {
 func (*WindowsFileMetadata) ProtoMessage() {}
 
 func (x *WindowsFileMetadata) ProtoReflect() protoreflect.Message {
-	mi := &file_spaced_operations_v1_operations_proto_msgTypes[64]
+	mi := &file_spaced_operations_v1_operations_proto_msgTypes[69]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4140,7 +4513,7 @@ func (x *WindowsFileMetadata) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use WindowsFileMetadata.ProtoReflect.Descriptor instead.
 func (*WindowsFileMetadata) Descriptor() ([]byte, []int) {
-	return file_spaced_operations_v1_operations_proto_rawDescGZIP(), []int{64}
+	return file_spaced_operations_v1_operations_proto_rawDescGZIP(), []int{69}
 }
 
 func (x *WindowsFileMetadata) GetOwnerSid() string {
@@ -4175,7 +4548,7 @@ type ConfinementProfile struct {
 
 func (x *ConfinementProfile) Reset() {
 	*x = ConfinementProfile{}
-	mi := &file_spaced_operations_v1_operations_proto_msgTypes[65]
+	mi := &file_spaced_operations_v1_operations_proto_msgTypes[70]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4187,7 +4560,7 @@ func (x *ConfinementProfile) String() string {
 func (*ConfinementProfile) ProtoMessage() {}
 
 func (x *ConfinementProfile) ProtoReflect() protoreflect.Message {
-	mi := &file_spaced_operations_v1_operations_proto_msgTypes[65]
+	mi := &file_spaced_operations_v1_operations_proto_msgTypes[70]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4200,7 +4573,7 @@ func (x *ConfinementProfile) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ConfinementProfile.ProtoReflect.Descriptor instead.
 func (*ConfinementProfile) Descriptor() ([]byte, []int) {
-	return file_spaced_operations_v1_operations_proto_rawDescGZIP(), []int{65}
+	return file_spaced_operations_v1_operations_proto_rawDescGZIP(), []int{70}
 }
 
 func (x *ConfinementProfile) GetReadOnly() []string {
@@ -4250,7 +4623,7 @@ type ConfinementAck struct {
 
 func (x *ConfinementAck) Reset() {
 	*x = ConfinementAck{}
-	mi := &file_spaced_operations_v1_operations_proto_msgTypes[66]
+	mi := &file_spaced_operations_v1_operations_proto_msgTypes[71]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4262,7 +4635,7 @@ func (x *ConfinementAck) String() string {
 func (*ConfinementAck) ProtoMessage() {}
 
 func (x *ConfinementAck) ProtoReflect() protoreflect.Message {
-	mi := &file_spaced_operations_v1_operations_proto_msgTypes[66]
+	mi := &file_spaced_operations_v1_operations_proto_msgTypes[71]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4275,7 +4648,7 @@ func (x *ConfinementAck) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ConfinementAck.ProtoReflect.Descriptor instead.
 func (*ConfinementAck) Descriptor() ([]byte, []int) {
-	return file_spaced_operations_v1_operations_proto_rawDescGZIP(), []int{66}
+	return file_spaced_operations_v1_operations_proto_rawDescGZIP(), []int{71}
 }
 
 func (x *ConfinementAck) GetGeneration() uint64 {
@@ -4310,7 +4683,7 @@ type LaunchConfinement struct {
 
 func (x *LaunchConfinement) Reset() {
 	*x = LaunchConfinement{}
-	mi := &file_spaced_operations_v1_operations_proto_msgTypes[67]
+	mi := &file_spaced_operations_v1_operations_proto_msgTypes[72]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4322,7 +4695,7 @@ func (x *LaunchConfinement) String() string {
 func (*LaunchConfinement) ProtoMessage() {}
 
 func (x *LaunchConfinement) ProtoReflect() protoreflect.Message {
-	mi := &file_spaced_operations_v1_operations_proto_msgTypes[67]
+	mi := &file_spaced_operations_v1_operations_proto_msgTypes[72]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4335,7 +4708,7 @@ func (x *LaunchConfinement) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use LaunchConfinement.ProtoReflect.Descriptor instead.
 func (*LaunchConfinement) Descriptor() ([]byte, []int) {
-	return file_spaced_operations_v1_operations_proto_rawDescGZIP(), []int{67}
+	return file_spaced_operations_v1_operations_proto_rawDescGZIP(), []int{72}
 }
 
 func (x *LaunchConfinement) GetExpected() *ConfinementAck {
@@ -4561,7 +4934,26 @@ const file_spaced_operations_v1_operations_proto_rawDesc = "" +
 	"\x10_idempotency_keyB\x06\n" +
 	"\x04_tagB\x06\n" +
 	"\x04_ptyB\r\n" +
-	"\v_process_id\"1\n" +
+	"\v_process_id\"Z\n" +
+	"\x14CreateProcessRequest\x12B\n" +
+	"\aprocess\x18\x01 \x01(\v2(.space.spaced.operations.v1.StartRequestR\aprocess\"6\n" +
+	"\x15CreateProcessResponse\x12\x1d\n" +
+	"\n" +
+	"process_id\x18\x01 \x01(\tR\tprocessId\";\n" +
+	"\x1aStartCreatedProcessRequest\x12\x1d\n" +
+	"\n" +
+	"process_id\x18\x01 \x01(\tR\tprocessId\"6\n" +
+	"\x15InspectProcessRequest\x12\x1d\n" +
+	"\n" +
+	"process_id\x18\x01 \x01(\tR\tprocessId\"\xae\x02\n" +
+	"\x16InspectProcessResponse\x12>\n" +
+	"\x05state\x18\x01 \x01(\x0e2(.space.spaced.operations.v1.ProcessStateR\x05state\x12%\n" +
+	"\x0ekill_requested\x18\x02 \x01(\bR\rkillRequested\x12;\n" +
+	"\x04info\x18\x03 \x01(\v2'.space.spaced.operations.v1.ProcessInfoR\x04info\x12&\n" +
+	"\fstdout_bytes\x18\x04 \x01(\x04H\x00R\vstdoutBytes\x88\x01\x01\x12&\n" +
+	"\fstderr_bytes\x18\x05 \x01(\x04H\x01R\vstderrBytes\x88\x01\x01B\x0f\n" +
+	"\r_stdout_bytesB\x0f\n" +
+	"\r_stderr_bytes\"1\n" +
 	"\aPtySize\x12\x12\n" +
 	"\x04rows\x18\x01 \x01(\rR\x04rows\x12\x12\n" +
 	"\x04cols\x18\x02 \x01(\rR\x04cols\"D\n" +
@@ -4706,7 +5098,17 @@ const file_spaced_operations_v1_operations_proto_rawDesc = "" +
 	"\x18FILE_EVENT_KIND_MODIFIED\x10\x02\x12\x1b\n" +
 	"\x17FILE_EVENT_KIND_REMOVED\x10\x03\x12\x1b\n" +
 	"\x17FILE_EVENT_KIND_RENAMED\x10\x04\x12\x19\n" +
-	"\x15FILE_EVENT_KIND_CHMOD\x10\x05*\x8e\x02\n" +
+	"\x15FILE_EVENT_KIND_CHMOD\x10\x05*\x87\x02\n" +
+	"\fProcessState\x12\x1d\n" +
+	"\x19PROCESS_STATE_UNSPECIFIED\x10\x00\x12\x19\n" +
+	"\x15PROCESS_STATE_CREATED\x10\x01\x12\x1a\n" +
+	"\x16PROCESS_STATE_STARTING\x10\x02\x12\x19\n" +
+	"\x15PROCESS_STATE_RUNNING\x10\x03\x12\x18\n" +
+	"\x14PROCESS_STATE_EXITED\x10\x04\x12\x1b\n" +
+	"\x17PROCESS_STATE_CANCELLED\x10\x05\x12\x19\n" +
+	"\x15PROCESS_STATE_EXPIRED\x10\x06\x12\x19\n" +
+	"\x15PROCESS_STATE_REFUSED\x10\a\x12\x19\n" +
+	"\x15PROCESS_STATE_ABORTED\x10\b*\x8e\x02\n" +
 	"\x14LoopbackBridgeStatus\x12&\n" +
 	"\"LOOPBACK_BRIDGE_STATUS_UNSPECIFIED\x10\x00\x12!\n" +
 	"\x1dLOOPBACK_BRIDGE_STATUS_DIRECT\x10\x01\x12-\n" +
@@ -4739,136 +5141,145 @@ func file_spaced_operations_v1_operations_proto_rawDescGZIP() []byte {
 	return file_spaced_operations_v1_operations_proto_rawDescData
 }
 
-var file_spaced_operations_v1_operations_proto_enumTypes = make([]protoimpl.EnumInfo, 6)
-var file_spaced_operations_v1_operations_proto_msgTypes = make([]protoimpl.MessageInfo, 70)
+var file_spaced_operations_v1_operations_proto_enumTypes = make([]protoimpl.EnumInfo, 7)
+var file_spaced_operations_v1_operations_proto_msgTypes = make([]protoimpl.MessageInfo, 75)
 var file_spaced_operations_v1_operations_proto_goTypes = []any{
 	(FileType)(0),                       // 0: space.spaced.operations.v1.FileType
 	(FileEventKind)(0),                  // 1: space.spaced.operations.v1.FileEventKind
-	(LoopbackBridgeStatus)(0),           // 2: space.spaced.operations.v1.LoopbackBridgeStatus
-	(ResumeReason)(0),                   // 3: space.spaced.operations.v1.ResumeReason
-	(ClockSyncStatus)(0),                // 4: space.spaced.operations.v1.ClockSyncStatus
-	(ConfinementLevel)(0),               // 5: space.spaced.operations.v1.ConfinementLevel
-	(*StatRequest)(nil),                 // 6: space.spaced.operations.v1.StatRequest
-	(*StatResponse)(nil),                // 7: space.spaced.operations.v1.StatResponse
-	(*FileInfo)(nil),                    // 8: space.spaced.operations.v1.FileInfo
-	(*ListRequest)(nil),                 // 9: space.spaced.operations.v1.ListRequest
-	(*ReadRequest)(nil),                 // 10: space.spaced.operations.v1.ReadRequest
-	(*FileChunk)(nil),                   // 11: space.spaced.operations.v1.FileChunk
-	(*WriteRequest)(nil),                // 12: space.spaced.operations.v1.WriteRequest
-	(*WriteOpen)(nil),                   // 13: space.spaced.operations.v1.WriteOpen
-	(*WriteResponse)(nil),               // 14: space.spaced.operations.v1.WriteResponse
-	(*WriteBatchEntry)(nil),             // 15: space.spaced.operations.v1.WriteBatchEntry
-	(*WriteBatchRequest)(nil),           // 16: space.spaced.operations.v1.WriteBatchRequest
-	(*WriteBatchResponse)(nil),          // 17: space.spaced.operations.v1.WriteBatchResponse
-	(*MkdirRequest)(nil),                // 18: space.spaced.operations.v1.MkdirRequest
-	(*MkdirResponse)(nil),               // 19: space.spaced.operations.v1.MkdirResponse
-	(*RemoveRequest)(nil),               // 20: space.spaced.operations.v1.RemoveRequest
-	(*RemoveResponse)(nil),              // 21: space.spaced.operations.v1.RemoveResponse
-	(*RenameRequest)(nil),               // 22: space.spaced.operations.v1.RenameRequest
-	(*RenameResponse)(nil),              // 23: space.spaced.operations.v1.RenameResponse
-	(*NormalizeWatchRootRequest)(nil),   // 24: space.spaced.operations.v1.NormalizeWatchRootRequest
-	(*NormalizeWatchRootResponse)(nil),  // 25: space.spaced.operations.v1.NormalizeWatchRootResponse
-	(*WatchRequest)(nil),                // 26: space.spaced.operations.v1.WatchRequest
-	(*FileEvent)(nil),                   // 27: space.spaced.operations.v1.FileEvent
-	(*CreateWatcherRequest)(nil),        // 28: space.spaced.operations.v1.CreateWatcherRequest
-	(*CreateWatcherResponse)(nil),       // 29: space.spaced.operations.v1.CreateWatcherResponse
-	(*GetWatcherEventsRequest)(nil),     // 30: space.spaced.operations.v1.GetWatcherEventsRequest
-	(*GetWatcherEventsResponse)(nil),    // 31: space.spaced.operations.v1.GetWatcherEventsResponse
-	(*RemoveWatcherRequest)(nil),        // 32: space.spaced.operations.v1.RemoveWatcherRequest
-	(*RemoveWatcherResponse)(nil),       // 33: space.spaced.operations.v1.RemoveWatcherResponse
-	(*EnableFileChangesRequest)(nil),    // 34: space.spaced.operations.v1.EnableFileChangesRequest
-	(*EnableFileChangesResponse)(nil),   // 35: space.spaced.operations.v1.EnableFileChangesResponse
-	(*DisableFileChangesRequest)(nil),   // 36: space.spaced.operations.v1.DisableFileChangesRequest
-	(*DisableFileChangesResponse)(nil),  // 37: space.spaced.operations.v1.DisableFileChangesResponse
-	(*GetModifiedFilesRequest)(nil),     // 38: space.spaced.operations.v1.GetModifiedFilesRequest
-	(*ModifiedFile)(nil),                // 39: space.spaced.operations.v1.ModifiedFile
-	(*GetModifiedFilesResponse)(nil),    // 40: space.spaced.operations.v1.GetModifiedFilesResponse
-	(*StartRequest)(nil),                // 41: space.spaced.operations.v1.StartRequest
-	(*PtySize)(nil),                     // 42: space.spaced.operations.v1.PtySize
-	(*PtyConfig)(nil),                   // 43: space.spaced.operations.v1.PtyConfig
-	(*ConnectProcessRequest)(nil),       // 44: space.spaced.operations.v1.ConnectProcessRequest
-	(*ListProcessesRequest)(nil),        // 45: space.spaced.operations.v1.ListProcessesRequest
-	(*ProcessInfo)(nil),                 // 46: space.spaced.operations.v1.ProcessInfo
-	(*SendSignalRequest)(nil),           // 47: space.spaced.operations.v1.SendSignalRequest
-	(*SendSignalResponse)(nil),          // 48: space.spaced.operations.v1.SendSignalResponse
-	(*SendInputRequest)(nil),            // 49: space.spaced.operations.v1.SendInputRequest
-	(*SendInputResponse)(nil),           // 50: space.spaced.operations.v1.SendInputResponse
-	(*CloseStdinRequest)(nil),           // 51: space.spaced.operations.v1.CloseStdinRequest
-	(*CloseStdinResponse)(nil),          // 52: space.spaced.operations.v1.CloseStdinResponse
-	(*ResizePtyRequest)(nil),            // 53: space.spaced.operations.v1.ResizePtyRequest
-	(*ResizePtyResponse)(nil),           // 54: space.spaced.operations.v1.ResizePtyResponse
-	(*KillRequest)(nil),                 // 55: space.spaced.operations.v1.KillRequest
-	(*KillResponse)(nil),                // 56: space.spaced.operations.v1.KillResponse
-	(*ProcessEvent)(nil),                // 57: space.spaced.operations.v1.ProcessEvent
-	(*ProcessStarted)(nil),              // 58: space.spaced.operations.v1.ProcessStarted
-	(*ProcessConnected)(nil),            // 59: space.spaced.operations.v1.ProcessConnected
-	(*ProcessOutput)(nil),               // 60: space.spaced.operations.v1.ProcessOutput
-	(*ProcessExit)(nil),                 // 61: space.spaced.operations.v1.ProcessExit
-	(*ProcessExited)(nil),               // 62: space.spaced.operations.v1.ProcessExited
-	(*ProcessSignaled)(nil),             // 63: space.spaced.operations.v1.ProcessSignaled
-	(*ProcessTimedOut)(nil),             // 64: space.spaced.operations.v1.ProcessTimedOut
-	(*ProcessUnknown)(nil),              // 65: space.spaced.operations.v1.ProcessUnknown
-	(*OpenLoopbackBridgeRequest)(nil),   // 66: space.spaced.operations.v1.OpenLoopbackBridgeRequest
-	(*OpenLoopbackBridgeResponse)(nil),  // 67: space.spaced.operations.v1.OpenLoopbackBridgeResponse
-	(*CloseLoopbackBridgeRequest)(nil),  // 68: space.spaced.operations.v1.CloseLoopbackBridgeRequest
-	(*CloseLoopbackBridgeResponse)(nil), // 69: space.spaced.operations.v1.CloseLoopbackBridgeResponse
-	(*WindowsFileMetadata)(nil),         // 70: space.spaced.operations.v1.WindowsFileMetadata
-	(*ConfinementProfile)(nil),          // 71: space.spaced.operations.v1.ConfinementProfile
-	(*ConfinementAck)(nil),              // 72: space.spaced.operations.v1.ConfinementAck
-	(*LaunchConfinement)(nil),           // 73: space.spaced.operations.v1.LaunchConfinement
-	nil,                                 // 74: space.spaced.operations.v1.StartRequest.EnvEntry
-	nil,                                 // 75: space.spaced.operations.v1.ProcessInfo.EnvEntry
-	(*timestamppb.Timestamp)(nil),       // 76: google.protobuf.Timestamp
-	(*durationpb.Duration)(nil),         // 77: google.protobuf.Duration
+	(ProcessState)(0),                   // 2: space.spaced.operations.v1.ProcessState
+	(LoopbackBridgeStatus)(0),           // 3: space.spaced.operations.v1.LoopbackBridgeStatus
+	(ResumeReason)(0),                   // 4: space.spaced.operations.v1.ResumeReason
+	(ClockSyncStatus)(0),                // 5: space.spaced.operations.v1.ClockSyncStatus
+	(ConfinementLevel)(0),               // 6: space.spaced.operations.v1.ConfinementLevel
+	(*StatRequest)(nil),                 // 7: space.spaced.operations.v1.StatRequest
+	(*StatResponse)(nil),                // 8: space.spaced.operations.v1.StatResponse
+	(*FileInfo)(nil),                    // 9: space.spaced.operations.v1.FileInfo
+	(*ListRequest)(nil),                 // 10: space.spaced.operations.v1.ListRequest
+	(*ReadRequest)(nil),                 // 11: space.spaced.operations.v1.ReadRequest
+	(*FileChunk)(nil),                   // 12: space.spaced.operations.v1.FileChunk
+	(*WriteRequest)(nil),                // 13: space.spaced.operations.v1.WriteRequest
+	(*WriteOpen)(nil),                   // 14: space.spaced.operations.v1.WriteOpen
+	(*WriteResponse)(nil),               // 15: space.spaced.operations.v1.WriteResponse
+	(*WriteBatchEntry)(nil),             // 16: space.spaced.operations.v1.WriteBatchEntry
+	(*WriteBatchRequest)(nil),           // 17: space.spaced.operations.v1.WriteBatchRequest
+	(*WriteBatchResponse)(nil),          // 18: space.spaced.operations.v1.WriteBatchResponse
+	(*MkdirRequest)(nil),                // 19: space.spaced.operations.v1.MkdirRequest
+	(*MkdirResponse)(nil),               // 20: space.spaced.operations.v1.MkdirResponse
+	(*RemoveRequest)(nil),               // 21: space.spaced.operations.v1.RemoveRequest
+	(*RemoveResponse)(nil),              // 22: space.spaced.operations.v1.RemoveResponse
+	(*RenameRequest)(nil),               // 23: space.spaced.operations.v1.RenameRequest
+	(*RenameResponse)(nil),              // 24: space.spaced.operations.v1.RenameResponse
+	(*NormalizeWatchRootRequest)(nil),   // 25: space.spaced.operations.v1.NormalizeWatchRootRequest
+	(*NormalizeWatchRootResponse)(nil),  // 26: space.spaced.operations.v1.NormalizeWatchRootResponse
+	(*WatchRequest)(nil),                // 27: space.spaced.operations.v1.WatchRequest
+	(*FileEvent)(nil),                   // 28: space.spaced.operations.v1.FileEvent
+	(*CreateWatcherRequest)(nil),        // 29: space.spaced.operations.v1.CreateWatcherRequest
+	(*CreateWatcherResponse)(nil),       // 30: space.spaced.operations.v1.CreateWatcherResponse
+	(*GetWatcherEventsRequest)(nil),     // 31: space.spaced.operations.v1.GetWatcherEventsRequest
+	(*GetWatcherEventsResponse)(nil),    // 32: space.spaced.operations.v1.GetWatcherEventsResponse
+	(*RemoveWatcherRequest)(nil),        // 33: space.spaced.operations.v1.RemoveWatcherRequest
+	(*RemoveWatcherResponse)(nil),       // 34: space.spaced.operations.v1.RemoveWatcherResponse
+	(*EnableFileChangesRequest)(nil),    // 35: space.spaced.operations.v1.EnableFileChangesRequest
+	(*EnableFileChangesResponse)(nil),   // 36: space.spaced.operations.v1.EnableFileChangesResponse
+	(*DisableFileChangesRequest)(nil),   // 37: space.spaced.operations.v1.DisableFileChangesRequest
+	(*DisableFileChangesResponse)(nil),  // 38: space.spaced.operations.v1.DisableFileChangesResponse
+	(*GetModifiedFilesRequest)(nil),     // 39: space.spaced.operations.v1.GetModifiedFilesRequest
+	(*ModifiedFile)(nil),                // 40: space.spaced.operations.v1.ModifiedFile
+	(*GetModifiedFilesResponse)(nil),    // 41: space.spaced.operations.v1.GetModifiedFilesResponse
+	(*StartRequest)(nil),                // 42: space.spaced.operations.v1.StartRequest
+	(*CreateProcessRequest)(nil),        // 43: space.spaced.operations.v1.CreateProcessRequest
+	(*CreateProcessResponse)(nil),       // 44: space.spaced.operations.v1.CreateProcessResponse
+	(*StartCreatedProcessRequest)(nil),  // 45: space.spaced.operations.v1.StartCreatedProcessRequest
+	(*InspectProcessRequest)(nil),       // 46: space.spaced.operations.v1.InspectProcessRequest
+	(*InspectProcessResponse)(nil),      // 47: space.spaced.operations.v1.InspectProcessResponse
+	(*PtySize)(nil),                     // 48: space.spaced.operations.v1.PtySize
+	(*PtyConfig)(nil),                   // 49: space.spaced.operations.v1.PtyConfig
+	(*ConnectProcessRequest)(nil),       // 50: space.spaced.operations.v1.ConnectProcessRequest
+	(*ListProcessesRequest)(nil),        // 51: space.spaced.operations.v1.ListProcessesRequest
+	(*ProcessInfo)(nil),                 // 52: space.spaced.operations.v1.ProcessInfo
+	(*SendSignalRequest)(nil),           // 53: space.spaced.operations.v1.SendSignalRequest
+	(*SendSignalResponse)(nil),          // 54: space.spaced.operations.v1.SendSignalResponse
+	(*SendInputRequest)(nil),            // 55: space.spaced.operations.v1.SendInputRequest
+	(*SendInputResponse)(nil),           // 56: space.spaced.operations.v1.SendInputResponse
+	(*CloseStdinRequest)(nil),           // 57: space.spaced.operations.v1.CloseStdinRequest
+	(*CloseStdinResponse)(nil),          // 58: space.spaced.operations.v1.CloseStdinResponse
+	(*ResizePtyRequest)(nil),            // 59: space.spaced.operations.v1.ResizePtyRequest
+	(*ResizePtyResponse)(nil),           // 60: space.spaced.operations.v1.ResizePtyResponse
+	(*KillRequest)(nil),                 // 61: space.spaced.operations.v1.KillRequest
+	(*KillResponse)(nil),                // 62: space.spaced.operations.v1.KillResponse
+	(*ProcessEvent)(nil),                // 63: space.spaced.operations.v1.ProcessEvent
+	(*ProcessStarted)(nil),              // 64: space.spaced.operations.v1.ProcessStarted
+	(*ProcessConnected)(nil),            // 65: space.spaced.operations.v1.ProcessConnected
+	(*ProcessOutput)(nil),               // 66: space.spaced.operations.v1.ProcessOutput
+	(*ProcessExit)(nil),                 // 67: space.spaced.operations.v1.ProcessExit
+	(*ProcessExited)(nil),               // 68: space.spaced.operations.v1.ProcessExited
+	(*ProcessSignaled)(nil),             // 69: space.spaced.operations.v1.ProcessSignaled
+	(*ProcessTimedOut)(nil),             // 70: space.spaced.operations.v1.ProcessTimedOut
+	(*ProcessUnknown)(nil),              // 71: space.spaced.operations.v1.ProcessUnknown
+	(*OpenLoopbackBridgeRequest)(nil),   // 72: space.spaced.operations.v1.OpenLoopbackBridgeRequest
+	(*OpenLoopbackBridgeResponse)(nil),  // 73: space.spaced.operations.v1.OpenLoopbackBridgeResponse
+	(*CloseLoopbackBridgeRequest)(nil),  // 74: space.spaced.operations.v1.CloseLoopbackBridgeRequest
+	(*CloseLoopbackBridgeResponse)(nil), // 75: space.spaced.operations.v1.CloseLoopbackBridgeResponse
+	(*WindowsFileMetadata)(nil),         // 76: space.spaced.operations.v1.WindowsFileMetadata
+	(*ConfinementProfile)(nil),          // 77: space.spaced.operations.v1.ConfinementProfile
+	(*ConfinementAck)(nil),              // 78: space.spaced.operations.v1.ConfinementAck
+	(*LaunchConfinement)(nil),           // 79: space.spaced.operations.v1.LaunchConfinement
+	nil,                                 // 80: space.spaced.operations.v1.StartRequest.EnvEntry
+	nil,                                 // 81: space.spaced.operations.v1.ProcessInfo.EnvEntry
+	(*timestamppb.Timestamp)(nil),       // 82: google.protobuf.Timestamp
+	(*durationpb.Duration)(nil),         // 83: google.protobuf.Duration
 }
 var file_spaced_operations_v1_operations_proto_depIdxs = []int32{
-	8,  // 0: space.spaced.operations.v1.StatResponse.info:type_name -> space.spaced.operations.v1.FileInfo
+	9,  // 0: space.spaced.operations.v1.StatResponse.info:type_name -> space.spaced.operations.v1.FileInfo
 	0,  // 1: space.spaced.operations.v1.FileInfo.file_type:type_name -> space.spaced.operations.v1.FileType
-	76, // 2: space.spaced.operations.v1.FileInfo.modified_at:type_name -> google.protobuf.Timestamp
-	70, // 3: space.spaced.operations.v1.FileInfo.windows_metadata:type_name -> space.spaced.operations.v1.WindowsFileMetadata
-	13, // 4: space.spaced.operations.v1.WriteRequest.open:type_name -> space.spaced.operations.v1.WriteOpen
-	15, // 5: space.spaced.operations.v1.WriteBatchRequest.entries:type_name -> space.spaced.operations.v1.WriteBatchEntry
+	82, // 2: space.spaced.operations.v1.FileInfo.modified_at:type_name -> google.protobuf.Timestamp
+	76, // 3: space.spaced.operations.v1.FileInfo.windows_metadata:type_name -> space.spaced.operations.v1.WindowsFileMetadata
+	14, // 4: space.spaced.operations.v1.WriteRequest.open:type_name -> space.spaced.operations.v1.WriteOpen
+	16, // 5: space.spaced.operations.v1.WriteBatchRequest.entries:type_name -> space.spaced.operations.v1.WriteBatchEntry
 	1,  // 6: space.spaced.operations.v1.FileEvent.kind:type_name -> space.spaced.operations.v1.FileEventKind
-	76, // 7: space.spaced.operations.v1.FileEvent.observed_at:type_name -> google.protobuf.Timestamp
-	27, // 8: space.spaced.operations.v1.GetWatcherEventsResponse.events:type_name -> space.spaced.operations.v1.FileEvent
-	76, // 9: space.spaced.operations.v1.EnableFileChangesResponse.observed_since:type_name -> google.protobuf.Timestamp
-	77, // 10: space.spaced.operations.v1.GetModifiedFilesRequest.window:type_name -> google.protobuf.Duration
-	76, // 11: space.spaced.operations.v1.GetModifiedFilesRequest.since:type_name -> google.protobuf.Timestamp
-	76, // 12: space.spaced.operations.v1.ModifiedFile.last_modified_at:type_name -> google.protobuf.Timestamp
+	82, // 7: space.spaced.operations.v1.FileEvent.observed_at:type_name -> google.protobuf.Timestamp
+	28, // 8: space.spaced.operations.v1.GetWatcherEventsResponse.events:type_name -> space.spaced.operations.v1.FileEvent
+	82, // 9: space.spaced.operations.v1.EnableFileChangesResponse.observed_since:type_name -> google.protobuf.Timestamp
+	83, // 10: space.spaced.operations.v1.GetModifiedFilesRequest.window:type_name -> google.protobuf.Duration
+	82, // 11: space.spaced.operations.v1.GetModifiedFilesRequest.since:type_name -> google.protobuf.Timestamp
+	82, // 12: space.spaced.operations.v1.ModifiedFile.last_modified_at:type_name -> google.protobuf.Timestamp
 	1,  // 13: space.spaced.operations.v1.ModifiedFile.kinds:type_name -> space.spaced.operations.v1.FileEventKind
-	39, // 14: space.spaced.operations.v1.GetModifiedFilesResponse.files:type_name -> space.spaced.operations.v1.ModifiedFile
-	76, // 15: space.spaced.operations.v1.GetModifiedFilesResponse.observed_since:type_name -> google.protobuf.Timestamp
-	76, // 16: space.spaced.operations.v1.GetModifiedFilesResponse.retained_since:type_name -> google.protobuf.Timestamp
-	74, // 17: space.spaced.operations.v1.StartRequest.env:type_name -> space.spaced.operations.v1.StartRequest.EnvEntry
-	77, // 18: space.spaced.operations.v1.StartRequest.timeout:type_name -> google.protobuf.Duration
-	43, // 19: space.spaced.operations.v1.StartRequest.pty:type_name -> space.spaced.operations.v1.PtyConfig
-	73, // 20: space.spaced.operations.v1.StartRequest.confinement:type_name -> space.spaced.operations.v1.LaunchConfinement
-	42, // 21: space.spaced.operations.v1.PtyConfig.size:type_name -> space.spaced.operations.v1.PtySize
-	77, // 22: space.spaced.operations.v1.ConnectProcessRequest.timeout:type_name -> google.protobuf.Duration
-	75, // 23: space.spaced.operations.v1.ProcessInfo.env:type_name -> space.spaced.operations.v1.ProcessInfo.EnvEntry
-	61, // 24: space.spaced.operations.v1.ProcessInfo.exit:type_name -> space.spaced.operations.v1.ProcessExit
-	76, // 25: space.spaced.operations.v1.ProcessInfo.ended_at:type_name -> google.protobuf.Timestamp
-	42, // 26: space.spaced.operations.v1.ResizePtyRequest.size:type_name -> space.spaced.operations.v1.PtySize
-	58, // 27: space.spaced.operations.v1.ProcessEvent.started:type_name -> space.spaced.operations.v1.ProcessStarted
-	59, // 28: space.spaced.operations.v1.ProcessEvent.connected:type_name -> space.spaced.operations.v1.ProcessConnected
-	60, // 29: space.spaced.operations.v1.ProcessEvent.stdout:type_name -> space.spaced.operations.v1.ProcessOutput
-	60, // 30: space.spaced.operations.v1.ProcessEvent.stderr:type_name -> space.spaced.operations.v1.ProcessOutput
-	61, // 31: space.spaced.operations.v1.ProcessEvent.exit:type_name -> space.spaced.operations.v1.ProcessExit
-	76, // 32: space.spaced.operations.v1.ProcessStarted.start_time:type_name -> google.protobuf.Timestamp
-	62, // 33: space.spaced.operations.v1.ProcessExit.exited:type_name -> space.spaced.operations.v1.ProcessExited
-	63, // 34: space.spaced.operations.v1.ProcessExit.signaled:type_name -> space.spaced.operations.v1.ProcessSignaled
-	64, // 35: space.spaced.operations.v1.ProcessExit.timed_out:type_name -> space.spaced.operations.v1.ProcessTimedOut
-	65, // 36: space.spaced.operations.v1.ProcessExit.unknown:type_name -> space.spaced.operations.v1.ProcessUnknown
-	77, // 37: space.spaced.operations.v1.OpenLoopbackBridgeRequest.wait_timeout:type_name -> google.protobuf.Duration
-	2,  // 38: space.spaced.operations.v1.OpenLoopbackBridgeResponse.status:type_name -> space.spaced.operations.v1.LoopbackBridgeStatus
-	5,  // 39: space.spaced.operations.v1.ConfinementAck.level:type_name -> space.spaced.operations.v1.ConfinementLevel
-	72, // 40: space.spaced.operations.v1.LaunchConfinement.expected:type_name -> space.spaced.operations.v1.ConfinementAck
-	71, // 41: space.spaced.operations.v1.LaunchConfinement.limits:type_name -> space.spaced.operations.v1.ConfinementProfile
-	42, // [42:42] is the sub-list for method output_type
-	42, // [42:42] is the sub-list for method input_type
-	42, // [42:42] is the sub-list for extension type_name
-	42, // [42:42] is the sub-list for extension extendee
-	0,  // [0:42] is the sub-list for field type_name
+	40, // 14: space.spaced.operations.v1.GetModifiedFilesResponse.files:type_name -> space.spaced.operations.v1.ModifiedFile
+	82, // 15: space.spaced.operations.v1.GetModifiedFilesResponse.observed_since:type_name -> google.protobuf.Timestamp
+	82, // 16: space.spaced.operations.v1.GetModifiedFilesResponse.retained_since:type_name -> google.protobuf.Timestamp
+	80, // 17: space.spaced.operations.v1.StartRequest.env:type_name -> space.spaced.operations.v1.StartRequest.EnvEntry
+	83, // 18: space.spaced.operations.v1.StartRequest.timeout:type_name -> google.protobuf.Duration
+	49, // 19: space.spaced.operations.v1.StartRequest.pty:type_name -> space.spaced.operations.v1.PtyConfig
+	79, // 20: space.spaced.operations.v1.StartRequest.confinement:type_name -> space.spaced.operations.v1.LaunchConfinement
+	42, // 21: space.spaced.operations.v1.CreateProcessRequest.process:type_name -> space.spaced.operations.v1.StartRequest
+	2,  // 22: space.spaced.operations.v1.InspectProcessResponse.state:type_name -> space.spaced.operations.v1.ProcessState
+	52, // 23: space.spaced.operations.v1.InspectProcessResponse.info:type_name -> space.spaced.operations.v1.ProcessInfo
+	48, // 24: space.spaced.operations.v1.PtyConfig.size:type_name -> space.spaced.operations.v1.PtySize
+	83, // 25: space.spaced.operations.v1.ConnectProcessRequest.timeout:type_name -> google.protobuf.Duration
+	81, // 26: space.spaced.operations.v1.ProcessInfo.env:type_name -> space.spaced.operations.v1.ProcessInfo.EnvEntry
+	67, // 27: space.spaced.operations.v1.ProcessInfo.exit:type_name -> space.spaced.operations.v1.ProcessExit
+	82, // 28: space.spaced.operations.v1.ProcessInfo.ended_at:type_name -> google.protobuf.Timestamp
+	48, // 29: space.spaced.operations.v1.ResizePtyRequest.size:type_name -> space.spaced.operations.v1.PtySize
+	64, // 30: space.spaced.operations.v1.ProcessEvent.started:type_name -> space.spaced.operations.v1.ProcessStarted
+	65, // 31: space.spaced.operations.v1.ProcessEvent.connected:type_name -> space.spaced.operations.v1.ProcessConnected
+	66, // 32: space.spaced.operations.v1.ProcessEvent.stdout:type_name -> space.spaced.operations.v1.ProcessOutput
+	66, // 33: space.spaced.operations.v1.ProcessEvent.stderr:type_name -> space.spaced.operations.v1.ProcessOutput
+	67, // 34: space.spaced.operations.v1.ProcessEvent.exit:type_name -> space.spaced.operations.v1.ProcessExit
+	82, // 35: space.spaced.operations.v1.ProcessStarted.start_time:type_name -> google.protobuf.Timestamp
+	68, // 36: space.spaced.operations.v1.ProcessExit.exited:type_name -> space.spaced.operations.v1.ProcessExited
+	69, // 37: space.spaced.operations.v1.ProcessExit.signaled:type_name -> space.spaced.operations.v1.ProcessSignaled
+	70, // 38: space.spaced.operations.v1.ProcessExit.timed_out:type_name -> space.spaced.operations.v1.ProcessTimedOut
+	71, // 39: space.spaced.operations.v1.ProcessExit.unknown:type_name -> space.spaced.operations.v1.ProcessUnknown
+	83, // 40: space.spaced.operations.v1.OpenLoopbackBridgeRequest.wait_timeout:type_name -> google.protobuf.Duration
+	3,  // 41: space.spaced.operations.v1.OpenLoopbackBridgeResponse.status:type_name -> space.spaced.operations.v1.LoopbackBridgeStatus
+	6,  // 42: space.spaced.operations.v1.ConfinementAck.level:type_name -> space.spaced.operations.v1.ConfinementLevel
+	78, // 43: space.spaced.operations.v1.LaunchConfinement.expected:type_name -> space.spaced.operations.v1.ConfinementAck
+	77, // 44: space.spaced.operations.v1.LaunchConfinement.limits:type_name -> space.spaced.operations.v1.ConfinementProfile
+	45, // [45:45] is the sub-list for method output_type
+	45, // [45:45] is the sub-list for method input_type
+	45, // [45:45] is the sub-list for extension type_name
+	45, // [45:45] is the sub-list for extension extendee
+	0,  // [0:45] is the sub-list for field type_name
 }
 
 func init() { file_spaced_operations_v1_operations_proto_init() }
@@ -4900,34 +5311,35 @@ func file_spaced_operations_v1_operations_proto_init() {
 	file_spaced_operations_v1_operations_proto_msgTypes[33].OneofWrappers = []any{}
 	file_spaced_operations_v1_operations_proto_msgTypes[34].OneofWrappers = []any{}
 	file_spaced_operations_v1_operations_proto_msgTypes[35].OneofWrappers = []any{}
-	file_spaced_operations_v1_operations_proto_msgTypes[38].OneofWrappers = []any{}
-	file_spaced_operations_v1_operations_proto_msgTypes[39].OneofWrappers = []any{}
 	file_spaced_operations_v1_operations_proto_msgTypes[40].OneofWrappers = []any{}
-	file_spaced_operations_v1_operations_proto_msgTypes[51].OneofWrappers = []any{
+	file_spaced_operations_v1_operations_proto_msgTypes[43].OneofWrappers = []any{}
+	file_spaced_operations_v1_operations_proto_msgTypes[44].OneofWrappers = []any{}
+	file_spaced_operations_v1_operations_proto_msgTypes[45].OneofWrappers = []any{}
+	file_spaced_operations_v1_operations_proto_msgTypes[56].OneofWrappers = []any{
 		(*ProcessEvent_Started)(nil),
 		(*ProcessEvent_Connected)(nil),
 		(*ProcessEvent_Stdout)(nil),
 		(*ProcessEvent_Stderr)(nil),
 		(*ProcessEvent_Exit)(nil),
 	}
-	file_spaced_operations_v1_operations_proto_msgTypes[52].OneofWrappers = []any{}
-	file_spaced_operations_v1_operations_proto_msgTypes[53].OneofWrappers = []any{}
-	file_spaced_operations_v1_operations_proto_msgTypes[55].OneofWrappers = []any{
+	file_spaced_operations_v1_operations_proto_msgTypes[57].OneofWrappers = []any{}
+	file_spaced_operations_v1_operations_proto_msgTypes[58].OneofWrappers = []any{}
+	file_spaced_operations_v1_operations_proto_msgTypes[60].OneofWrappers = []any{
 		(*ProcessExit_Exited)(nil),
 		(*ProcessExit_Signaled)(nil),
 		(*ProcessExit_TimedOut)(nil),
 		(*ProcessExit_Unknown)(nil),
 	}
-	file_spaced_operations_v1_operations_proto_msgTypes[57].OneofWrappers = []any{}
-	file_spaced_operations_v1_operations_proto_msgTypes[58].OneofWrappers = []any{}
-	file_spaced_operations_v1_operations_proto_msgTypes[64].OneofWrappers = []any{}
+	file_spaced_operations_v1_operations_proto_msgTypes[62].OneofWrappers = []any{}
+	file_spaced_operations_v1_operations_proto_msgTypes[63].OneofWrappers = []any{}
+	file_spaced_operations_v1_operations_proto_msgTypes[69].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_spaced_operations_v1_operations_proto_rawDesc), len(file_spaced_operations_v1_operations_proto_rawDesc)),
-			NumEnums:      6,
-			NumMessages:   70,
+			NumEnums:      7,
+			NumMessages:   75,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

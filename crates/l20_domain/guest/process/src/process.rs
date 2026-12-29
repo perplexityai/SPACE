@@ -19,6 +19,10 @@ pub use pplx_space_idempotency_key::{
 
 const MAX_UNIX_SIGNAL_NUMBER: i32 = 64;
 pub const MAX_PROCESS_ID_BYTES: usize = 128;
+// A record handle must be outside the entire caller-assigned ID space,
+// including on guests that predate the record protocol.
+const RECORD_PREFIX: &str = "created-";
+const RECORD_WIDTH: usize = MAX_PROCESS_ID_BYTES + 1 - RECORD_PREFIX.len();
 /// Bound on a guest user name, shared by the runtime parser and the
 /// published schema so the two cannot disagree about what is accepted.
 pub const MAX_GUEST_USER_NAME_BYTES: usize = 64;
@@ -71,7 +75,19 @@ impl ProcessId {
         Self(Uuid::now_v7().to_string())
     }
 
-    /// Parses a bounded, non-empty, NUL-free process ID.
+    /// Issue an opaque handle one byte longer than any caller-assigned ID.
+    pub fn new_record() -> Self {
+        Self(format!(
+            "{RECORD_PREFIX}{:0>RECORD_WIDTH$}",
+            Uuid::now_v7().to_string()
+        ))
+    }
+
+    pub fn is_record(&self) -> bool {
+        self.0.len() > MAX_PROCESS_ID_BYTES
+    }
+
+    /// Parses a caller ID or the canonical handle of a guest-created record.
     ///
     /// # Examples
     ///
@@ -82,6 +98,15 @@ impl ProcessId {
     /// ```
     pub fn parse(value: impl Into<String>) -> Result<Self, ProcessParseError> {
         let value = value.into();
+        if value.len() == MAX_PROCESS_ID_BYTES + 1
+            && let Some(record) = value.strip_prefix(RECORD_PREFIX)
+            && let Some((padding, uuid)) = record.split_at_checked(RECORD_WIDTH - 36)
+            && padding.bytes().all(|b| b == b'0')
+            && Uuid::try_parse(uuid)
+                .is_ok_and(|id| id.get_version_num() == 7 && id.to_string() == uuid)
+        {
+            return Ok(Self(value));
+        }
         bounded_non_empty(&value, MAX_PROCESS_ID_BYTES, "process id is too long")?;
         Ok(Self(value))
     }

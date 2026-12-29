@@ -8,6 +8,11 @@ use crate::identity::GuestAccount;
 use dashmap::DashMap;
 use pplx_space_guest_process::{GuestUserName, ProcessCommand, ProcessId, ProcessSignal};
 use pplx_space_pii::Pii;
+use pplx_space_spaced_guest_protocol::proto::operations::{
+    CreateProcessRequest, CreateProcessResponse, InspectProcessRequest, InspectProcessResponse,
+    ProcessState, StartCreatedProcessRequest,
+};
+use pplx_space_spaced_guest_runtime::created::{self, Launch};
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::sync::Weak;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -285,6 +290,8 @@ struct ProcessLaunch {
     /// slot at [`START_ADMISSION_HOLD_LIMIT`] while the start carries on.
     start_admission: pplx_space_common_grpc::RequestPermit,
     account_lookup: Duration,
+    /// The record this start launches, when CreateProcess made one.
+    created: Option<Launch>,
     inner: Arc<crate::execution::ExecutionServiceInner>,
 }
 
@@ -514,18 +521,21 @@ struct LaunchedProcess {
 
 impl ProcessLaunch {
     /// Publish the process and settle the start's idempotent operation with
-    /// the outcome, so a same-key retry replays it.
-    async fn run(self, operation: IdempotencyOperation) -> Result<LaunchedProcess, Status> {
+    /// the outcome, so a same-key retry replays it. A created process has no
+    /// key: its record is its only identity.
+    async fn run(self, operation: Option<IdempotencyOperation>) -> Result<LaunchedProcess, Status> {
         let process_id = self.process_id.clone();
         let launched = self.publish().await;
-        operation.complete(match &launched {
-            Ok(launch) => Ok(IdempotencyRecord::ProcessStarted {
-                instance: Arc::clone(&launch.supervision.record.instance),
-                process_id,
-                scope: launch.supervision.record.scope,
-            }),
-            Err(status) => Err(status.clone()),
-        });
+        if let Some(operation) = operation {
+            operation.complete(match &launched {
+                Ok(launch) => Ok(IdempotencyRecord::ProcessStarted {
+                    instance: Arc::clone(&launch.supervision.record.instance),
+                    process_id,
+                    scope: launch.supervision.record.scope,
+                }),
+                Err(status) => Err(status.clone()),
+            });
+        }
         launched
     }
 
@@ -543,10 +553,20 @@ impl ProcessLaunch {
             process_reservation,
             start_admission,
             account_lookup,
+            mut created,
             inner,
         } = self;
         let _start_admission = start_admission;
         let spawn_started_at = Instant::now();
+        // From here the command may run, whatever this start goes on to
+        // report, unless a kill came first.
+        if let Some(created) = &mut created
+            && !created.dispatched()
+        {
+            return Err(Status::failed_precondition(
+                "the created process was cancelled before it ran",
+            ));
+        }
         let spawned = spawn_thread.spawn(command, prepared_pty).await;
         let spawn = spawn_started_at.elapsed();
         if [account_lookup, spawn]
@@ -566,6 +586,10 @@ impl ProcessLaunch {
         let (child, handles) = match spawn_result {
             Ok(started) => started,
             Err(SpawnFailure::Spawn(error)) => {
+                // A spawn fails at or before `exec`: the command never ran.
+                if let Some(created) = &mut created {
+                    created.refused();
+                }
                 return Err(spawn_error_status(error, spawn_progress.stage()));
             }
             Err(SpawnFailure::Adoption { error, pid, reaped }) => {
@@ -646,6 +670,20 @@ impl ProcessLaunch {
             process_reservation,
         ));
         claim.publish(Arc::clone(&record));
+        // The registry answers for the id from here. A kill that reached the
+        // record while the process was starting applies now.
+        if created.is_some_and(Launch::published) {
+            if let Ok(kill) = ProcessSignal::try_from_i32(libc::SIGKILL)
+                && let Err(error) = record.signal_handle.signal(kill)
+            {
+                tracing::warn!(
+                    process_id = %process_id,
+                    %error,
+                    "failed to apply a kill requested during start"
+                );
+            }
+            record.journal.release_backpressure();
+        }
 
         let cursor = record.journal.cursor(Some(0), false);
         let mut output_tasks = VecDeque::new();
@@ -950,7 +988,25 @@ impl ProcessRecord {
         self.input.resize_pty(size)
     }
 
-    /// What `list` reports for this process.
+    /// What `list` and `inspect` report: nothing for an exited process
+    /// unless `include_exited`.
+    fn info(&self, include_exited: bool) -> Option<ProcessInfo> {
+        use pplx_space_spaced_guest_protocol::proto::bridge_guest::process_event::Event;
+        let Some((exit, ended_at)) = self.journal.ended() else {
+            return Some(self.listed_info());
+        };
+        let Some(Event::Exit(exit)) = exit.event else {
+            return None;
+        };
+        include_exited.then(|| ProcessInfo {
+            exit: Some(exit),
+            ended_at: ended_at.and_then(|ended_at| {
+                pplx_space_spaced_guest_protocol::system_time_to_proto(ended_at).ok()
+            }),
+            ..self.listed_info()
+        })
+    }
+
     fn listed_info(&self) -> ProcessInfo {
         ProcessInfo {
             env: self
@@ -1472,6 +1528,14 @@ impl ProcessEventJournal {
             .next_sequence
     }
 
+    /// Bytes of stdout and of stderr the process has produced, kept or not.
+    fn produced(&self) -> [u64; 2] {
+        self.state
+            .lock()
+            .expect("process output journal lock poisoned")
+            .produced
+    }
+
     fn exit(&self) -> Option<ProcessEvent> {
         self.state
             .lock()
@@ -1661,7 +1725,7 @@ impl ProcessEventJournal {
                 state.output.clear();
                 state.retained_bytes = 0;
                 state.guaranteed_bytes = 0;
-                state.next_sequence += 1;
+                state.consume(&event);
                 state.first_sequence = state.next_sequence;
             }
             self.changed
@@ -1715,7 +1779,7 @@ impl ProcessEventJournal {
                 state.guaranteed_bytes += guaranteed_bytes;
                 break Some((guaranteed_bytes, shared_output_slot));
             };
-            state.next_sequence += 1;
+            state.consume(&event);
             let Some((guaranteed_bytes, shared_output_slot)) = shared_output_slot else {
                 drop(state);
                 self.changed
@@ -1801,6 +1865,23 @@ struct ProcessJournalState {
     completed_at: Option<tokio::time::Instant>,
     ended_at: Option<SystemTime>,
     output_released: bool,
+    // Bytes of stdout and of stderr the process has produced, kept or not.
+    produced: [u64; 2],
+}
+
+impl ProcessJournalState {
+    /// Numbers an output event the journal takes, whether it keeps or drops
+    /// it, so that inspection counts what the process produced.
+    fn consume(&mut self, event: &ProcessEvent) {
+        use pplx_space_spaced_guest_protocol::proto::bridge_guest::process_event::Event;
+        let (output, produced) = match event.event.as_ref() {
+            Some(Event::Stdout(output)) => (output, &mut self.produced[0]),
+            Some(Event::Stderr(output)) => (output, &mut self.produced[1]),
+            _ => unreachable!("process journal only retains output events"),
+        };
+        *produced += output.data.len() as u64;
+        self.next_sequence += 1;
+    }
 }
 
 struct SequencedProcessEvent {
@@ -1912,6 +1993,13 @@ impl ProcessRegistry {
         self.evicted_ids
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// What InspectProcess reports for a published process: its listing, with
+    /// its exit once it has one, and the bytes each stream has produced.
+    fn inspect(&self, process_id: &ProcessId) -> Option<(ProcessInfo, [u64; 2])> {
+        let record = self.get_record(process_id)?;
+        Some((record.info(true)?, record.journal.produced()))
     }
 
     fn is_published(&self, process_id: &ProcessId) -> bool {
@@ -2114,24 +2202,7 @@ impl ProcessRegistry {
                     expired.push((entry.key().clone(), Arc::clone(&record.instance)));
                     return None;
                 }
-                let Some((exit, ended_at)) = record.journal.ended() else {
-                    return Some(record.listed_info());
-                };
-                let Some(
-                    pplx_space_spaced_guest_protocol::proto::bridge_guest::process_event::Event::Exit(
-                        exit,
-                    ),
-                ) = exit.event
-                else {
-                    return None;
-                };
-                include_exited.then(|| ProcessInfo {
-                    exit: Some(exit),
-                    ended_at: ended_at.and_then(|ended_at| {
-                        pplx_space_spaced_guest_protocol::system_time_to_proto(ended_at).ok()
-                    }),
-                    ..record.listed_info()
-                })
+                record.info(include_exited)
             })
             .collect();
         for (process_id, instance) in expired {
@@ -2580,27 +2651,25 @@ fn process_exit_event(
     }
 }
 
-#[tonic::async_trait]
-impl Process for ExecutionService {
-    type StartStream =
-        std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<ProcessEvent, Status>> + Send>>;
-    type ConnectProcessStream =
-        std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<ProcessEvent, Status>> + Send>>;
-    type ListProcessesStream =
-        std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<ProcessInfo, Status>> + Send>>;
+type ProcessEventStream =
+    std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<ProcessEvent, Status>> + Send>>;
 
-    async fn start(
+impl ExecutionService {
+    /// Starts the process `request` describes: for Start, or for
+    /// StartCreatedProcess with the record it took.
+    async fn launch(
         &self,
-        mut request: Request<StartRequest>,
-    ) -> Result<Response<Self::StartStream>, Status> {
-        let _operation = self.inner.lifecycle.admit()?;
-        crate::payload::check_message(
-            request.get_ref(),
-            pplx_space_spaced_guest_protocol::process_limits::MAX_MESSAGE_BYTES,
-        )?;
-        let received_at = Instant::now();
+        request: Request<StartRequest>,
+        ingress: Option<pplx_space_common_grpc::RequestPermit>,
+        received_at: Instant,
+        created: Option<Launch>,
+    ) -> Result<Response<ProcessEventStream>, Status> {
         #[cfg(target_os = "linux")]
-        let limits = self.launch_limits(&mut request)?;
+        let (request, limits) = {
+            let mut request = request;
+            let limits = self.launch_limits(&mut request)?;
+            (request, limits)
+        };
         #[cfg(not(target_os = "linux"))]
         if request.get_ref().confinement.is_some() {
             return Err(Status::failed_precondition("confinement requires Linux"));
@@ -2609,9 +2678,6 @@ impl Process for ExecutionService {
         let scope = limits.as_ref().map(|limits| limits.id());
         #[cfg(not(target_os = "linux"))]
         let scope = None;
-        let ingress = request
-            .extensions_mut()
-            .remove::<pplx_space_common_grpc::RequestPermit>();
         let request = request.into_inner();
         let process_command =
             ProcessCommand::new(request.command).map_err(invalid_argument_status)?;
@@ -2634,6 +2700,13 @@ impl Process for ExecutionService {
             .transpose()
             .map_err(invalid_argument_status)?
             .unwrap_or_else(ProcessId::new);
+        // Only its record may launch a process under an id that CreateProcess
+        // issues. Before any lookup, so no earlier start answers for the id.
+        if created.is_none() && process_id.is_record() {
+            return Err(Status::invalid_argument(
+                "only CreateProcess can issue a record handle",
+            ));
+        }
         // An assigned id that is already in use is a definitive answer, so give
         // it precedence over every later rejection and wait in this handler.
         // The data plane reconnects only on `AlreadyExists`, and a reconnect
@@ -2706,8 +2779,14 @@ impl Process for ExecutionService {
         let stdin_enabled = request.stdin;
         let pty_config = request.pty;
         let clean_env = request.clean_env;
-        let idempotency_key =
-            require_idempotency_key(request.idempotency_key.clone(), "process_start")?;
+        // A created process is launched from its record, which no key names.
+        let idempotency_key = match &created {
+            Some(_) => None,
+            None => Some(require_idempotency_key(
+                request.idempotency_key.clone(),
+                "process_start",
+            )?),
+        };
 
         let process_command = Pii::new(&process_command);
         let argv = process_command.expose_pii().argv();
@@ -2797,35 +2876,33 @@ impl Process for ExecutionService {
             command.stdout(std::process::Stdio::piped());
             command.stderr(std::process::Stdio::piped());
         }
-        let reservation = match self
-            .inner
-            .idempotency
-            .reserve_or_get(idempotency_key)
-            .await?
-        {
-            IdempotencyLookup::Completed(Ok(IdempotencyRecord::ProcessStarted {
-                instance,
-                process_id,
-                scope: previous,
-            })) => {
-                if previous != scope {
-                    return Err(Status::failed_precondition(
-                        "start key belongs to another launch profile",
+        let reservation = match idempotency_key {
+            None => None,
+            Some(key) => match self.inner.idempotency.reserve_or_get(key).await? {
+                IdempotencyLookup::Completed(Ok(IdempotencyRecord::ProcessStarted {
+                    instance,
+                    process_id,
+                    scope: previous,
+                })) => {
+                    if previous != scope {
+                        return Err(Status::failed_precondition(
+                            "start key belongs to another launch profile",
+                        ));
+                    }
+                    // A lost Start response may hide both identity and earlier output.
+                    // Recover the original stream, rather than attaching at its tail.
+                    let replay = self
+                        .inner
+                        .processes
+                        .replay(&process_id, Some(&instance), Some(0), false)
+                        .ok_or_else(process_replay_expired)?;
+                    return Ok(Response::new(
+                        replay_process_event_stream(replay) as ProcessEventStream
                     ));
                 }
-                // A lost Start response may hide both identity and earlier output.
-                // Recover the original stream, rather than attaching at its tail.
-                let replay = self
-                    .inner
-                    .processes
-                    .replay(&process_id, Some(&instance), Some(0), false)
-                    .ok_or_else(process_replay_expired)?;
-                return Ok(Response::new(
-                    replay_process_event_stream(replay) as Self::StartStream
-                ));
-            }
-            IdempotencyLookup::Completed(Err(status)) => return Err(status),
-            IdempotencyLookup::Reserved(reservation) => reservation,
+                IdempotencyLookup::Completed(Err(status)) => return Err(status),
+                IdempotencyLookup::Reserved(reservation) => Some(reservation),
+            },
         };
 
         #[cfg(target_os = "linux")]
@@ -2851,11 +2928,7 @@ impl Process for ExecutionService {
         // the owner below is tracked there are no suspension points, and from
         // then on the owner, not this request, carries the start through
         // publication and supervisor handoff.
-        let start_gate = self
-            .inner
-            .start_gate
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let start_gate = created::lock(&self.inner.start_gate);
         crate::execution::require_running(&self.inner.shutdown)?;
         // Re-claim the identity inside the gate. The check at the top of this
         // handler is reachable across suspension points, so on its own it would
@@ -2879,7 +2952,9 @@ impl Process for ExecutionService {
         };
         // Only a new identity may displace another process's history.
         let process_reservation = self.inner.processes.reserve(scope)?;
-        let operation = reservation.begin()?;
+        let operation = reservation
+            .map(|reservation| reservation.begin())
+            .transpose()?;
         let request_lifetime = _start_admission.request_lifetime();
         let launch = ProcessLaunch {
             command,
@@ -2905,6 +2980,7 @@ impl Process for ExecutionService {
             process_reservation,
             start_admission: _start_admission,
             account_lookup,
+            created,
             inner: Arc::clone(&self.inner),
         };
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
@@ -2940,10 +3016,127 @@ impl Process for ExecutionService {
             "spaced bridge guest command succeeded"
         );
         Ok(Response::new(
-            process_event_stream_with_prefix(vec![started], Some(cursor)) as Self::StartStream,
+            process_event_stream_with_prefix(vec![started], Some(cursor)) as ProcessEventStream,
         ))
     }
+}
 
+#[tonic::async_trait]
+impl Process for ExecutionService {
+    type StartStream = ProcessEventStream;
+    type StartCreatedProcessStream = ProcessEventStream;
+    type ConnectProcessStream =
+        std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<ProcessEvent, Status>> + Send>>;
+    type ListProcessesStream =
+        std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<ProcessInfo, Status>> + Send>>;
+
+    async fn create_process(
+        &self,
+        mut request: Request<CreateProcessRequest>,
+    ) -> Result<Response<CreateProcessResponse>, Status> {
+        let _operation = self.inner.lifecycle.admit()?;
+        let _admission = crate::payload::admit(
+            &mut request,
+            &self.inner.process_payload_slots,
+            pplx_space_spaced_guest_protocol::process_limits::START_PAYLOAD_SLOTS,
+            pplx_space_grpc_metrics::payload::Budget::GuestProcess,
+            pplx_space_spaced_guest_protocol::process_limits::MAX_MESSAGE_BYTES,
+        )?;
+        // What cannot change is checked now. The account, directory and
+        // limits are checked when the process starts.
+        let process = created::process(request.into_inner())?;
+        ProcessCommand::new(process.command.clone()).map_err(invalid_argument_status)?;
+        validate_process_tag(process.tag.clone())?;
+        validate_optional_timeout(process.timeout)?;
+        let process_id = ProcessId::new_record().to_string();
+        created::lock(&self.inner.start_gate).create(
+            process_id.clone(),
+            process,
+            Instant::now(),
+        )?;
+        Ok(Response::new(CreateProcessResponse { process_id }))
+    }
+    async fn start_created_process(
+        &self,
+        mut request: Request<StartCreatedProcessRequest>,
+    ) -> Result<Response<Self::StartCreatedProcessStream>, Status> {
+        let _operation = self.inner.lifecycle.admit()?;
+        let received_at = Instant::now();
+        let ingress = request
+            .extensions_mut()
+            .remove::<pplx_space_common_grpc::RequestPermit>();
+        let process_id =
+            ProcessId::parse(request.into_inner().process_id).map_err(invalid_argument_status)?;
+        // A launched process is published before its record goes, so an id
+        // with no record is answered by the registry.
+        let (mut process, created) =
+            match Launch::begin(&self.inner.start_gate, process_id.as_str(), Instant::now()) {
+                Ok(taken) => taken,
+                Err(status) if status.code() == tonic::Code::NotFound => {
+                    return Err(if self.inner.processes.is_published(&process_id) {
+                        process_id_in_use()
+                    } else if self.inner.processes.evicted_ids().contains(&process_id) {
+                        process_replay_expired()
+                    } else {
+                        status
+                    });
+                }
+                Err(status) => return Err(status),
+            };
+        process.process_id = Some(process_id.as_str().to_owned());
+        self.launch(Request::new(process), ingress, received_at, Some(created))
+            .await
+    }
+    async fn inspect_process(
+        &self,
+        request: Request<InspectProcessRequest>,
+    ) -> Result<Response<InspectProcessResponse>, Status> {
+        let _operation = self.inner.lifecycle.admit()?;
+        let process_id =
+            ProcessId::parse(request.into_inner().process_id).map_err(invalid_argument_status)?;
+        let recorded =
+            created::lock(&self.inner.start_gate).inspect(process_id.as_str(), Instant::now());
+        if let Some(recorded) = recorded {
+            return Ok(Response::new(recorded));
+        }
+        let Some((info, [stdout_bytes, stderr_bytes])) = self.inner.processes.inspect(&process_id)
+        else {
+            return Err(
+                if self.inner.processes.evicted_ids().contains(&process_id) {
+                    process_replay_expired()
+                } else {
+                    Status::not_found("process not found")
+                },
+            );
+        };
+        let state = if info.exit.is_some() {
+            ProcessState::Exited
+        } else {
+            ProcessState::Running
+        };
+        Ok(Response::new(InspectProcessResponse {
+            state: state as i32,
+            kill_requested: false,
+            info: Some(info),
+            stdout_bytes: Some(stdout_bytes),
+            stderr_bytes: Some(stderr_bytes),
+        }))
+    }
+    async fn start(
+        &self,
+        mut request: Request<StartRequest>,
+    ) -> Result<Response<Self::StartStream>, Status> {
+        let _operation = self.inner.lifecycle.admit()?;
+        crate::payload::check_message(
+            request.get_ref(),
+            pplx_space_spaced_guest_protocol::process_limits::MAX_MESSAGE_BYTES,
+        )?;
+        let received_at = Instant::now();
+        let ingress = request
+            .extensions_mut()
+            .remove::<pplx_space_common_grpc::RequestPermit>();
+        self.launch(request, ingress, received_at, None).await
+    }
     async fn connect_process(
         &self,
         request: Request<ConnectProcessRequest>,
@@ -3032,12 +3225,19 @@ impl Process for ExecutionService {
         let process_id = ProcessId::parse(request.process_id).map_err(invalid_argument_status)?;
         let signal =
             ProcessSignal::try_from_i32(request.signal).map_err(invalid_argument_status)?;
+        let kill = signal.as_i32() == libc::SIGKILL;
+        // SIGKILL cancels a created process that has not started, and one
+        // that is starting remembers it.
+        if kill
+            && created::lock(&self.inner.start_gate).kill(process_id.as_str(), Instant::now())?
+        {
+            return Ok(Response::new(SendSignalResponse {}));
+        }
         let handle = self
             .inner
             .processes
             .get_running(&process_id)
             .ok_or_else(|| Status::not_found("process not found"))?;
-        let kill = signal.as_i32() == libc::SIGKILL;
         match handle.signal_handle.signal(signal) {
             Ok(()) => {}
             // The leader can be reaped while buffered output still awaits its reader.

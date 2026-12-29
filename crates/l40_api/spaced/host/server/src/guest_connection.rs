@@ -10,6 +10,9 @@ pub(super) enum Requirement {
     Probe,
     Teardown,
     Operations(&'static [GuestOperation]),
+    /// An operation and the optional features this request uses. An older
+    /// guest ignores a feature's field, so the host must refuse instead.
+    Features(GuestOperation, [Option<GuestOperation>; 2]),
     GuestConfig(&'static [pplx_space_spaced_guest_protocol::proto::platform::GuestSetting]),
     InteractiveProcessControl(&'static str),
 }
@@ -37,9 +40,14 @@ impl<C> OperationClient<C> {
     }
 
     pub(super) async fn authorize(&self, required: Requirement) -> Result<(), Status> {
+        let mut features = None;
         let (required, required_settings, rpc) = match required {
             Requirement::Probe | Requirement::Teardown => return Ok(()),
             Requirement::Operations(operations) => (operations, &[][..], None),
+            Requirement::Features(operation, used) => {
+                features = Some(std::iter::once(operation).chain(used.into_iter().flatten()));
+                (&[][..], &[][..], None)
+            }
             Requirement::GuestConfig(settings) => {
                 (&[GuestOperation::GuestConfig][..], settings, None)
             }
@@ -78,7 +86,11 @@ impl<C> OperationClient<C> {
                 GuestPlatformObservation::parse(&response, self.policy)
             })
             .await?;
-        for &operation in required {
+        for operation in required
+            .iter()
+            .copied()
+            .chain(features.into_iter().flatten())
+        {
             platform.require(operation, rpc)?;
         }
         for &setting in required_settings {

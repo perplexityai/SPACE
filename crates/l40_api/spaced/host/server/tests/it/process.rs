@@ -170,6 +170,15 @@ async fn confined_launch_requires_negotiation_and_an_adequate_ack() {
                 "proc-1"
             );
         } else {
+            let mut created = StartProcessOptions::new(
+                pplx_space_guest_process::ProcessCommand::new(vec!["echo".into()]).unwrap(),
+            );
+            created.confinement = options.confinement.clone();
+            let refused = client.create_process(created).await.unwrap_err();
+            assert!(
+                pplx_space_guest_capability::GuestCapabilityUnsupported::from_status(&refused)
+                    .is_some()
+            );
             let error = client
                 .start_process_stream_with_options(options)
                 .await
@@ -472,6 +481,52 @@ async fn operation_connection_does_not_inherit_readiness_capabilities() {
     assert_eq!(error.code(), tonic::Code::FailedPrecondition);
     assert!(pplx_space_guest_capability::GuestCapabilityUnsupported::from_status(&error).is_some());
     assert_eq!(calls.load(Ordering::SeqCst), 0);
+    fixture.stop().await;
+    task.abort();
+}
+
+#[tokio::test]
+async fn older_guest_accepts_start_but_refuses_created_process_calls() {
+    let directory = tempfile::tempdir().unwrap();
+    let socket = directory.path().join("bridge.sock");
+    let task =
+        start_mock_bridge_guest_with_service(socket.clone(), MockBridgeGuest::default()).await;
+    let fixture = HostFixture::start(Some(socket)).await;
+    let client = fixture.client().await;
+    let options = || {
+        let command = vec!["echo".to_owned(), "hello".to_owned()];
+        pplx_space_spaced_host_client::StartProcessOptions::new(
+            pplx_space_guest_process::ProcessCommand::new(command).expect("command"),
+        )
+    };
+    let start = client
+        .start_process_stream_with_options(pplx_space_spaced_host_client::StartProcessOptions {
+            idempotency_key: Some("start-key".parse().expect("key")),
+            ..options()
+        })
+        .await;
+    assert!(start.is_ok(), "{start:?}");
+    let process_id = pplx_space_guest_process::ProcessId::new();
+    for (name, result) in [
+        ("create", client.create_process(options()).await.map(drop)),
+        (
+            "start",
+            client
+                .start_created_process_stream(&process_id)
+                .await
+                .map(drop),
+        ),
+        (
+            "inspect",
+            client.inspect_process(&process_id).await.map(drop),
+        ),
+    ] {
+        let refused = result
+            .as_ref()
+            .err()
+            .and_then(pplx_space_guest_capability::GuestCapabilityUnsupported::from_status);
+        assert!(refused.is_some(), "{name}: {result:?}");
+    }
     fixture.stop().await;
     task.abort();
 }

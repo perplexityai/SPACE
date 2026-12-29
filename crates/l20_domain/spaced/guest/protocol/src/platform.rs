@@ -90,6 +90,7 @@ impl GuestPlatform {
                 GuestOperation::Resume,
                 GuestOperation::LoopbackForward,
                 GuestOperation::GuestConfig,
+                GuestOperation::ProcessCreate,
             ]
             .map(|op| op as i32)
             .to_vec(),
