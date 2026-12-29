@@ -62,9 +62,11 @@ fn discard_attempt_window(value: Option<&OsStr>) -> Duration {
 }
 
 /// Whether `attempt`, started at `started_at` (epoch seconds), is still inside
-/// `window` at `now`. A clock that moved backward reads as inside it.
+/// `window` at `now`. A clock that moved backward reads as inside it, except
+/// that nothing is inside a zero window.
 pub(crate) fn attempt_inside_window(started_at: i64, now: i64, window: Duration) -> bool {
-    now.saturating_sub(started_at) < i64::try_from(window.as_secs()).unwrap_or(i64::MAX)
+    !window.is_zero()
+        && now.saturating_sub(started_at) < i64::try_from(window.as_secs()).unwrap_or(i64::MAX)
 }
 
 /// The longest operator reason a discard accepts, in characters.

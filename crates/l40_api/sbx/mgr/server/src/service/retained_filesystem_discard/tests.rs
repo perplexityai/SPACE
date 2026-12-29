@@ -673,10 +673,12 @@ fn the_discard_window_is_the_recovery_window_unless_configured() {
         attempt_inside_window(1_000, 900, window),
         "a backward clock stays inside"
     );
-    assert!(
-        !attempt_inside_window(1_000, 1_000, Duration::ZERO),
-        "a zero window doesn't wait"
-    );
+    for now in [1_000, 900] {
+        assert!(
+            !attempt_inside_window(1_000, now, Duration::ZERO),
+            "a zero window doesn't wait, even after a backward clock: {now}"
+        );
+    }
 }
 
 /// With no window, a discard erases a sandbox quarantined moments ago, but
