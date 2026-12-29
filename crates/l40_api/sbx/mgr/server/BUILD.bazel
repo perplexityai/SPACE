@@ -177,6 +177,7 @@ space_rust_library(
         "src/snapshot_upload_jobs/priority.rs",
         "src/template_resolver.rs",
         "src/transfer_directory.rs",
+        "src/usage_reports.rs",
         "src/watchdog.rs",
         "src/watchdog/diagnostics.rs",
         "src/watchdog/diagnostics/admission.rs",
@@ -275,10 +276,6 @@ space_rust_library(
     crate_root = "src/lib.rs",
     edition = "2024",
     proc_macro_deps = ["@crates//:async-trait-0.1.92"],
-    rustc_env = {
-        "CARGO_PKG_VERSION": "0.8.3",
-    },
-    version = "0.8.3",
     visibility = ["//visibility:public"],
     deps = [
         "//crates/l10_foundation/btrfs:lib",
@@ -530,6 +527,7 @@ space_rust_test(
         "src/service/grpc_core/create_environment_tests.rs",
         "src/service/grpc_core/create_required_environment_tests.rs",
         "src/service/grpc_core/create_template_lookup_tests.rs",
+        "src/service/grpc_core/guarded_create_tests.rs",
         "src/service/grpc_core/tests.rs",
         "src/service/grpc_core/unpersisted_cleanup_tests.rs",
         "src/service/grpc_lifecycle.rs",
@@ -561,6 +559,7 @@ space_rust_test(
         "src/service/grpc_net_gateway.rs",
         "src/service/grpc_net_gateway/tests.rs",
         "src/service/grpc_pool_wait_clone.rs",
+        "src/service/grpc_pool_wait_clone/guarded_adoption_tests.rs",
         "src/service/grpc_pool_wait_clone/tests.rs",
         "src/service/grpc_spaced_files.rs",
         "src/service/grpc_spaced_files/tests.rs",
@@ -693,6 +692,8 @@ space_rust_test(
         "src/template_resolver/fake.rs",
         "src/transfer_directory.rs",
         "src/transfer_directory/tests.rs",
+        "src/usage_reports.rs",
+        "src/usage_reports/tests.rs",
         "src/watchdog.rs",
         "src/watchdog/diagnostics.rs",
         "src/watchdog/diagnostics/admission.rs",
@@ -811,14 +812,12 @@ space_rust_test(
     privileged_filters = _PRIVILEGED_FILTERS,
     proc_macro_deps = ["@crates//:async-trait-0.1.92"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.8.3",
         "INSTA_WORKSPACE_ROOT": ".",
     },
     tags = [
         "exclusive",
         "no-remote-exec",
     ],
-    version = "0.8.3",
     visibility = ["//visibility:public"],
     deps = [
         "//crates/l10_foundation/bearer/token:lib",

@@ -1,7 +1,7 @@
 //! The route reads against Postgres, with the Direct route identity and the
 //! node's `node_direct` row seeded.
 
-use pplx_space_accounts::{NodeId, OrgId, UserId};
+use pplx_space_accounts::{NodeId, OrgId, SandboxOwnerSource, UserId};
 use pplx_space_db_test_fixtures::{
     SEED_ORG_ID, SEED_USER_ID, TestDbResult, insert_suspended_sandbox, pg_test_db,
 };
@@ -131,6 +131,7 @@ async fn service_route_row_joins_the_route_identity_only_while_placed() -> TestD
         .expect("the row exists");
     assert_eq!(row.sandbox_id, placed);
     assert_eq!(row.org_id, OrgId::from_uuid(SEED_ORG_ID));
+    assert_eq!(row.owner_source, SandboxOwnerSource::Local);
     assert_eq!(row.lifecycle, "started");
     assert_eq!(row.active_node_id, Some(node_id));
     assert_eq!(row.node_address.as_deref(), Some("127.0.0.1"));
@@ -153,10 +154,37 @@ async fn service_route_row_joins_the_route_identity_only_while_placed() -> TestD
     let row = service_route_row(pool, unplaced)
         .await?
         .expect("the row exists");
+    assert_eq!(row.owner_source, SandboxOwnerSource::Local);
     assert_eq!(row.active_node_id, None);
     assert_eq!(row.direct_node_api_endpoint, None);
     assert_eq!(row.execution_generation, None);
     assert_eq!(row.activation_attempt_id, None);
+
+    let federated_user_id = UserId::new();
+    sqlx::query(sql!(
+        "INSERT INTO users (
+             id, email, password_hash, display_name, org_id, role,
+             owner_source, upstream_issuer, upstream_subject_id
+         )
+         VALUES (
+             $1, $2, 'federated-user-no-local-password', 'Federated Route User', $3, 'member',
+             'federated_identity', 'example-issuer', 'subject-1'
+         )"
+    ))
+    .bind(federated_user_id)
+    .bind(format!("federated-{federated_user_id}@space.invalid"))
+    .bind(OrgId::from_uuid(SEED_ORG_ID))
+    .execute(pool)
+    .await?;
+    let federated_sandbox =
+        insert_suspended_sandbox(pool, OrgId::from_uuid(SEED_ORG_ID), federated_user_id).await?;
+    let federated_row = service_route_row(pool, federated_sandbox)
+        .await?
+        .expect("the federated row exists");
+    assert_eq!(
+        federated_row.owner_source,
+        SandboxOwnerSource::FederatedIdentity
+    );
 
     assert!(service_route_row(pool, SandboxId::new()).await?.is_none());
     Ok(())

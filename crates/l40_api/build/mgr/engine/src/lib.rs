@@ -5,14 +5,15 @@ mod blob_storage;
 mod egress;
 mod environment;
 mod execution_binding;
+mod guest_error;
 mod guest_session;
 pub mod metrics;
 pub mod object_store;
 pub mod oci;
+mod operator_ssh;
 pub mod publish;
 pub mod recipe;
 mod runtime;
-mod ssh;
 mod storage;
 mod vm;
 
@@ -54,31 +55,23 @@ use environment::StepEnvironment;
 pub use environment::{BuildEnvironmentError, PreparedRecipe};
 use execution_binding::BuildExecutionBinding;
 pub use execution_binding::BuildExecutionBindingError;
+pub use guest_error::GuestError;
 pub use pplx_space_accounts::{SystemPublicationGrantId, TenantPublicationGrantId};
 pub use publish::{
     PublishError, TemplateOrg, TemplatePublication, publish_build, register_build_template,
 };
 pub use recipe::RecipeError;
-pub use ssh::SshError;
 pub use storage::StorageAdmissionError;
 
-use guest_session::{BuilderTransport, GuestSession, SpacedSession, builder_transport_from_env};
+use guest_session::GuestSession;
 use recipe::{CopyPayload, GuestKernelPin, Origin, PackageManager, Recipe, Step};
-use ssh::SshSession;
 use vm::TEMPLATE_DIR;
 
 const UBUNTU_APT_MIRROR_ENV: &str = "SPACE_UBUNTU_APT_MIRROR";
 const BUILDER_INJECT_MITM_CA_ENV: &str = "SPACE_BUILDER_INJECT_MITM_CA";
 const MITM_ROOT_CA_MOUNT_ENV: &str = "SPACE_SEED_MITM_ROOT_CA_MOUNT";
 const DEFAULT_MITM_ROOT_CA_MOUNT: &str = "/space/etc/space-mitm/root-ca.pem";
-/// Foreground flush before terminating the build VM. Wait for it before
-/// requesting guest exit so the last recipe step reaches the backing disk.
-/// Sysrq sync starts writeback asynchronously; immediate reset can race it.
-/// Subsequent e2fsck journal recovery can then discard the final recipe write,
-/// even when the guest command itself returned success.
-const GUEST_FLUSH_CMD: &str = "sync; sync";
-
-const SSH_READY_TIMEOUT: Duration = Duration::from_secs(300);
+const GUEST_READY_TIMEOUT: Duration = Duration::from_secs(300);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
 const TEMPLATE_ARTIFACT_HEADROOM_MB: u32 = 512;
 const DEFAULT_BUILD_VM_ROOTFS_SIZE_MB: u32 = 20 * 1024;
@@ -102,6 +95,7 @@ struct ScratchScriptBundle {
     _tempdir: TempDir,
     helper_path: PathBuf,
     rootfs_builder_path: PathBuf,
+    operator_ssh_dir: Option<PathBuf>,
 }
 
 pub struct BuildOutcome {
@@ -135,7 +129,7 @@ pub enum BuildPhase {
     CreateBuildVm,
     PrepareOciRootfs,
     StartBuildVm,
-    WaitSsh,
+    WaitGuest,
     ConfigureGuest,
     RecipeStep,
     ShutdownGuest,
@@ -160,7 +154,7 @@ impl BuildPhase {
             BuildPhase::CreateBuildVm => "create_build_vm",
             BuildPhase::PrepareOciRootfs => "prepare_oci_rootfs",
             BuildPhase::StartBuildVm => "start_build_vm",
-            BuildPhase::WaitSsh => "wait_ssh",
+            BuildPhase::WaitGuest => "wait_ssh",
             BuildPhase::ConfigureGuest => "configure_guest",
             BuildPhase::RecipeStep => "recipe_step",
             BuildPhase::ShutdownGuest => "shutdown_guest",
@@ -210,7 +204,7 @@ pub enum BuildError {
     #[error(transparent)]
     Recipe(#[from] RecipeError),
     #[error(transparent)]
-    Ssh(#[from] SshError),
+    Guest(#[from] GuestError),
     #[error(transparent)]
     OciImageAssembly(#[from] oci::OciImageAssemblyError),
     #[error(transparent)]
@@ -242,7 +236,7 @@ pub enum BuildError {
         step_num: usize,
         step: String,
         #[source]
-        source: SshError,
+        source: GuestError,
     },
 }
 
@@ -260,7 +254,7 @@ impl BuildError {
             | Self::TemplateRef(_)
             | Self::OciGuestSeed(_)
             | Self::UnsupportedGuestImage => TemplateBuildErrorKind::Recipe,
-            Self::Ssh(error) => error.error_kind(),
+            Self::Guest(error) => error.error_kind(),
             Self::Step { source, .. } => source.recipe_step_error_kind(),
             Self::OciImageAssembly(error) => error.error_kind(),
             Self::RootfsReservation(status) if status.code() == tonic::Code::ResourceExhausted => {
@@ -521,6 +515,7 @@ fn build_vm_create_request(
     network_policy: &NetworkPolicyV1,
 ) -> CreateRequest {
     let mut request = CreateRequest {
+        expected_policy_ref: String::new(),
         environment: None,
         template: base_template_name,
         owner: BUILDER_SANDBOX_OWNER.to_string(),
@@ -807,7 +802,6 @@ impl TemplateBuilder {
             ))?;
         let execution_binding =
             BuildExecutionBinding::for_base(self.environment, base_execution).await?;
-        let builder_transport = builder_transport_from_env()?;
         let guest_exit_command = vm::guest_exit_command(execution_binding.as_ref().map_or(
             base_execution.runtime().kind,
             BuildExecutionBinding::runtime_kind,
@@ -969,19 +963,10 @@ impl TemplateBuilder {
             pplx_space_sandbox_model::ids::sandbox_label(&sandbox_id)?,
         );
 
-        // Wait for guest transport readiness (SSH by default, or spaced vsock when opted in).
-        let session = match builder_transport {
-            BuilderTransport::Ssh => GuestSession::Ssh(SshSession::new(
-                vm::GUEST_IP.to_string(),
-                start_resp.namespace,
-            )?),
-            BuilderTransport::Spaced => {
-                GuestSession::Spaced(Box::new(SpacedSession::new(&sandbox_id)))
-            }
-        };
-        if let Err(e) = build_phase(template_id, BuildPhase::WaitSsh, async {
+        let session = GuestSession::new(&sandbox_id);
+        if let Err(e) = build_phase(template_id, BuildPhase::WaitGuest, async {
             session
-                .wait_ready(SSH_READY_TIMEOUT)
+                .wait_ready(GUEST_READY_TIMEOUT)
                 .await
                 .map_err(BuildError::from)
         })
@@ -996,6 +981,7 @@ impl TemplateBuilder {
             let runtime = runtime::RuntimeBuild::prepare(&session, recipe).await?;
             configure_guest_apt_mirror(&session).await?;
             configure_guest_mitm_ca(&session).await?;
+            operator_ssh::configure_guest(&session).await?;
             Ok::<_, BuildError>(runtime)
         })
         .await
@@ -1047,7 +1033,7 @@ impl TemplateBuilder {
                 step_result
                     .as_ref()
                     .err()
-                    .map(SshError::recipe_step_error_kind),
+                    .map(GuestError::recipe_step_error_kind),
                 started_at,
             );
             let duration_ms = started_at.elapsed().as_millis() as u64;
@@ -1095,8 +1081,8 @@ impl TemplateBuilder {
         build_phase(template_id, BuildPhase::ShutdownGuest, async {
             // Flush the guest filesystem to disk and WAIT for it before issuing
             // the backgrounded guest exit. This is the durability barrier that
-            // guarantees the build's final recipe step survives the snapshot —
-            // see GUEST_FLUSH_CMD. Best-effort: if the flush call fails we still
+            // guarantees the build's final recipe step survives the snapshot.
+            // Best-effort: if the flush call fails we still
             // attempt the exit, but log it since a failed flush is exactly the
             // condition that can drop the last write.
             if let Err(e) = session.flush().await {
@@ -1501,6 +1487,9 @@ impl TemplateBuilder {
                 cmd.env("SPACE_SEED_GUEST_BIN_DIR", dir);
             }
             cmd.env("SPACE_SEED_ROOTFS_BUILDER_SCRIPT", &rootfs_builder_path);
+            if let Some(dir) = &scripts.operator_ssh_dir {
+                cmd.env("SPACE_SEED_OPERATOR_SSH_DIR", dir);
+            }
             if let Some(prebuilt) = &prebuilt_seed {
                 cmd.env(PREBUILT_SEED_ROOTFS_ENV, &prebuilt.rootfs_path);
                 cmd.env(PREBUILT_SEED_ROOTFS_SHA256_ENV, &prebuilt.sha256);
@@ -2485,11 +2474,13 @@ fn write_scratch_scripts() -> Result<ScratchScriptBundle, BuildError> {
 
     write_executable_script(&helper_path, BUNDLED_BUILD_SEED_SCRIPT)?;
     write_executable_script(&rootfs_builder_path, BUNDLED_ROOTFS_BUILDER_SCRIPT)?;
+    let operator_ssh_dir = operator_ssh::write_seed_inputs(tempdir.path())?;
 
     Ok(ScratchScriptBundle {
         _tempdir: tempdir,
         helper_path,
         rootfs_builder_path,
+        operator_ssh_dir,
     })
 }
 
@@ -2740,7 +2731,7 @@ fn scratch_output_permission_targets(output_dir: &Path) -> Result<Vec<PathBuf>, 
     Ok(targets)
 }
 
-async fn configure_guest_apt_mirror(session: &GuestSession) -> Result<(), SshError> {
+async fn configure_guest_apt_mirror(session: &GuestSession) -> Result<(), GuestError> {
     let configured = std::env::var(UBUNTU_APT_MIRROR_ENV).ok();
     let Some(cmd) = guest_apt_mirror_command(configured.as_deref()) else {
         return Ok(());
@@ -2934,9 +2925,9 @@ async fn execute_step(
     named_step: &recipe::NamedStep,
     session: &GuestSession,
     step_env: &StepEnvironment<'_>,
-) -> Result<(), SshError> {
+) -> Result<(), GuestError> {
     match &named_step.step {
-        Step::SetRuntime(_) | Step::ClearRuntime => Err(SshError::CopyPayload(
+        Step::SetRuntime(_) | Step::ClearRuntime => Err(GuestError::CopyPayload(
             "runtime steps require the finalization owner".into(),
         )),
         Step::Env { .. } => Ok(()),
@@ -3047,26 +3038,26 @@ async fn copy_staged_payload_to_guest(
     session: &GuestSession,
     source: &Path,
     dest: &str,
-) -> Result<(), SshError> {
+) -> Result<(), GuestError> {
     let source_name = source
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or_else(|| {
-            SshError::CopyPayload(format!("copy source has no filename: {}", source.display()))
+            GuestError::CopyPayload(format!("copy source has no filename: {}", source.display()))
         })?;
     let remote_stage_name = source
         .parent()
         .and_then(Path::file_name)
         .and_then(|name| name.to_str())
         .ok_or_else(|| {
-            SshError::CopyPayload(format!(
+            GuestError::CopyPayload(format!(
                 "staged payload has no staging directory: {}",
                 source.display()
             ))
         })?;
     let source = source
         .to_str()
-        .ok_or_else(|| SshError::CopyPayload("staged path is not UTF-8".into()))?;
+        .ok_or_else(|| GuestError::CopyPayload("staged path is not UTF-8".into()))?;
     let remote_stage_dir = guest_path_join("/tmp", remote_stage_name);
     session
         .exec(
@@ -3137,24 +3128,24 @@ impl StagedCopyPayload {
 fn materialize_copy_payload(
     payload: &CopyPayload,
     source_path: Option<&str>,
-) -> Result<StagedCopyPayload, SshError> {
+) -> Result<StagedCopyPayload, GuestError> {
     let tempdir = tempfile::Builder::new()
         .prefix("space-builder-copy-")
         .tempdir()
-        .map_err(|err| SshError::CopyPayload(format!("create staging dir: {err}")))?;
+        .map_err(|err| GuestError::CopyPayload(format!("create staging dir: {err}")))?;
 
     let path = match payload {
         CopyPayload::InlineBytes(bytes) => {
             let path = tempdir.path().join("payload");
             fs::write(&path, bytes)
-                .map_err(|err| SshError::CopyPayload(format!("write inline payload: {err}")))?;
+                .map_err(|err| GuestError::CopyPayload(format!("write inline payload: {err}")))?;
             path
         }
         CopyPayload::BlobSha256(sha256) => {
             let blob_path = blob::blob_path(sha256)
-                .map_err(|err| SshError::CopyPayload(format!("resolve blob {sha256}: {err}")))?;
+                .map_err(|err| GuestError::CopyPayload(format!("resolve blob {sha256}: {err}")))?;
             if !blob_path.exists() {
-                return Err(SshError::CopyPayload(format!("blob {sha256} not found")));
+                return Err(GuestError::CopyPayload(format!("blob {sha256} not found")));
             }
             extract_tar_payload(&blob_path, tempdir.path(), source_path)?
         }
@@ -3170,14 +3161,14 @@ fn extract_tar_payload(
     archive: &Path,
     dst: &Path,
     source_path: Option<&str>,
-) -> Result<PathBuf, SshError> {
+) -> Result<PathBuf, GuestError> {
     tar_extract::extract_tar_payload(
         archive,
         dst,
         source_path,
         "extract build copy payload input",
     )
-    .map_err(|err| SshError::CopyPayload(err.to_string()))
+    .map_err(|err| GuestError::CopyPayload(err.to_string()))
 }
 
 /// Resolve `$VAR` references using a provided env map.

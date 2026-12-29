@@ -705,6 +705,7 @@ pub(crate) mod service_tests {
 
         let adopt = super::grpc_core::pool_adoption_request(
             &create,
+            None,
             "seed".to_string(),
             DEPLOY_SANDBOX_OWNER.to_string(),
             crate::proto::AutoLifecyclePolicy::default(),
@@ -1682,6 +1683,14 @@ pub(crate) mod service_tests {
         let error = super::grpc_pool_wait_clone::inherited_policy_to_check(unresolved(), true)
             .expect_err("a running gateway must not be claimed with an unknown policy");
         assert_eq!(error.code(), tonic::Code::Unavailable);
+        // An unguarded adoption waits on a default that doesn't match its
+        // reference too; only a guarded one answers the mismatch.
+        let mismatch = Err(pplx_space_sbx_mgr_client::policy_ref_mismatch_status(
+            Status::failed_precondition("template-manager's default doesn't match its reference"),
+        ));
+        let error = super::grpc_pool_wait_clone::inherited_policy_to_check(mismatch, true)
+            .expect_err("a running gateway must not be claimed with a mismatched default");
+        assert_eq!(error.code(), tonic::Code::Unavailable);
 
         assert_eq!(
             super::grpc_pool_wait_clone::inherited_policy_to_check(unresolved(), false)
@@ -2373,6 +2382,51 @@ pub(crate) mod service_tests {
             SandboxManagerService::identity_free_start_authority(&peer, &sandbox),
             IdentityFreeDirectActivationAuthority::LocalProducer
         );
+    }
+
+    #[tokio::test]
+    async fn no_owner_kind_both_mints_a_local_route_identity_and_may_hold_a_volume() {
+        // (owner, may mint a local route identity, may hold a volume)
+        let rows: [(SandboxOwner, bool, bool); 8] = [
+            (TEMPLATE_MANAGER_SANDBOX_OWNER.clone(), true, false),
+            (BUILDER_SANDBOX_OWNER.clone(), true, false),
+            (ROOT_SANDBOX_OWNER.clone(), true, false),
+            (DEPLOY_SANDBOX_OWNER.clone(), true, false),
+            (DEV_SANDBOX_OWNER.clone(), true, false),
+            (ORPHANED_SANDBOX_OWNER.clone(), false, false),
+            (
+                SandboxOwner::parse("user:00000000-0000-0000-0000-000000000020").unwrap(),
+                false,
+                true,
+            ),
+            (SandboxOwner::parse("someone@local").unwrap(), false, false),
+        ];
+        let conn = crate::db::test_conn();
+        let ids = rows.each_ref().map(|(owner, ..)| {
+            let id = SandboxId::new().to_string();
+            insert_test_sandbox(&conn, &id, SandboxState::Stopped);
+            crate::db::update_user(&conn, &id, owner).unwrap();
+            id
+        });
+        let service = service_for_teardown_test(conn);
+
+        for (id, (owner, may_mint, may_hold)) in ids.iter().zip(rows) {
+            let row = service.lookup_sandbox(id).unwrap();
+            assert_eq!(row.user, owner);
+            let actual = (
+                SandboxManagerService::sandbox_owner_allows_local_route_identity_mint(&row),
+                row.user.kind().may_hold_volume(),
+            );
+            assert_eq!(
+                actual,
+                (may_mint, may_hold),
+                "owner {owner}: (mint, volume)"
+            );
+            assert!(
+                !(actual.0 && actual.1),
+                "owner {owner} may mint locally and may hold a volume"
+            );
+        }
     }
 
     #[test]
@@ -19847,6 +19901,7 @@ pub(crate) mod service_tests {
                         disk_io_max_operations_per_sec: None,
                         disk_io_max_bandwidth_mib_per_sec: None,
                         volume_encryption: false,
+                        ..Default::default()
                     }),
                     ..Default::default()
                 },

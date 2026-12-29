@@ -807,7 +807,7 @@ mod json {
     use super::*;
 
     const VOLUME_ENTRY: &str = r#"{"path": "/data", "access": "write", "source": {"type": "volume", "volume_id": "vol_00000000-0000-0000-0000-000000000001"}}"#;
-    const LOCAL_ENTRY: &str = r#"{"path": "/home/user/downloads", "access": "read", "source": {"type": "local", "host_path": "/Users/alice/Downloads"}}"#;
+    const LOCAL_ENTRY: &str = r#"{"path": "/home/user/downloads", "access": "read", "source": {"type": "local", "host_path": "/srv/Downloads"}}"#;
     const OBJECT_STORE_ENTRY: &str = r#"{"path": "/mnt/memory", "access": "read", "subpath": "2026", "source": {"type": "object_store", "bucket": "example-bucket", "prefix": "org-1/", "credential_reference_id": "0193b2f5-0000-7000-8000-000000000001"}}"#;
 
     /// Each source type with its fields, as a JSON name and a JSON value.
@@ -879,7 +879,7 @@ mod json {
                 path: "/home/user/downloads".to_owned(),
                 access: MountAccess::Read,
                 subpath: None,
-                source: local("/Users/alice/Downloads"),
+                source: local("/srv/Downloads"),
             }
         );
         let object_store = object_store(
@@ -1050,6 +1050,158 @@ mod json {
         }
     }
 
+    const NOT_A_SOURCE_OBJECT: &str = "invalid type: sequence, expected a mount source object";
+    const NOT_AN_ENTRY_OBJECT: &str = "invalid type: sequence, expected a mount entry object";
+    const NOT_AN_ACCESS_STRING: &str = "invalid type: map, expected a mount access string";
+
+    /// The text of the refusal to read `json`, up to the place in the input
+    /// that `serde_json` puts at its end. It shows none of `values`.
+    fn refusal_without_place<T>(json: &str, values: &[&str]) -> String
+    where
+        T: serde::de::DeserializeOwned + std::fmt::Debug,
+    {
+        let text = serde_json::from_str::<T>(json).unwrap_err().to_string();
+        for value in values {
+            assert!(!text.contains(value), "{value}: {text}");
+        }
+        let (refusal, _place) = text.split_once(" at line ").unwrap();
+        refusal.to_owned()
+    }
+
+    /// A source given as an array is refused alone and inside an entry.
+    fn assert_source_array_is_refused(source: &str, values: &[&str]) {
+        assert_eq!(
+            refusal_without_place::<MountSource>(source, values),
+            NOT_A_SOURCE_OBJECT
+        );
+        let entry = object(&[
+            ("path", r#""/mnt""#),
+            ("access", r#""read""#),
+            ("source", source),
+        ]);
+        assert_eq!(
+            refusal_without_place::<RequestedMount>(&entry, values),
+            NOT_A_SOURCE_OBJECT
+        );
+    }
+
+    #[test]
+    fn reading_refuses_a_local_source_given_as_an_array() {
+        assert_source_array_is_refused(r#"["local","/srv/data"]"#, &["local", "/srv/data"]);
+    }
+
+    #[test]
+    fn reading_refuses_a_volume_source_given_as_an_array() {
+        let id = "vol_00000000-0000-0000-0000-000000000001";
+        let source = format!(r#"["volume","{id}"]"#);
+        assert_source_array_is_refused(&source, &["volume", id]);
+    }
+
+    #[test]
+    fn reading_refuses_an_entry_given_as_an_array_with_an_array_source() {
+        let entry = r#"["/data","write",null,["local","/srv/data"]]"#;
+        let values = ["/data", "write", "local", "/srv/data"];
+        assert_eq!(
+            refusal_without_place::<RequestedMount>(entry, &values),
+            NOT_AN_ENTRY_OBJECT
+        );
+    }
+
+    #[test]
+    fn reading_refuses_an_entry_given_as_an_array_with_an_object_source() {
+        let entry = r#"["/data","write",null,{"type":"local","host_path":"/srv/data"}]"#;
+        let values = ["/data", "write", "local", "/srv/data"];
+        assert_eq!(
+            refusal_without_place::<RequestedMount>(entry, &values),
+            NOT_AN_ENTRY_OBJECT
+        );
+    }
+
+    /// An access given as an object is refused alone and as the access of an
+    /// entry.
+    fn assert_access_object_is_refused(access: &str, values: &[&str]) {
+        assert_eq!(
+            refusal_without_place::<MountAccess>(access, values),
+            NOT_AN_ACCESS_STRING
+        );
+        let source = object(&[("type", r#""local""#), ("host_path", r#""/srv/data""#)]);
+        let entry = object(&[
+            ("path", r#""/data""#),
+            ("access", access),
+            ("source", &source),
+        ]);
+        assert_eq!(
+            refusal_without_place::<RequestedMount>(&entry, values),
+            NOT_AN_ACCESS_STRING
+        );
+    }
+
+    #[test]
+    fn reading_refuses_a_write_access_given_as_an_object() {
+        assert_access_object_is_refused(r#"{"write": null}"#, &["write"]);
+    }
+
+    #[test]
+    fn reading_refuses_a_read_access_given_as_an_object() {
+        assert_access_object_is_refused(r#"{"read": null}"#, &["read"]);
+    }
+
+    const UNKNOWN_ACCESS: &str = "unknown mount access, expected `read` or `write`";
+
+    /// A string that is not the name of an access is refused alone and as the
+    /// access of an entry.
+    fn assert_access_string_is_refused(given: &str, values: &[&str]) {
+        let access = format!(r#""{given}""#);
+        assert_eq!(
+            refusal_without_place::<MountAccess>(&access, values),
+            UNKNOWN_ACCESS
+        );
+        let source = object(&[("type", r#""local""#), ("host_path", r#""/srv/data""#)]);
+        let entry = object(&[
+            ("path", r#""/data""#),
+            ("access", &access),
+            ("source", &source),
+        ]);
+        assert_eq!(
+            refusal_without_place::<RequestedMount>(&entry, values),
+            UNKNOWN_ACCESS
+        );
+    }
+
+    /// The refusal shows the given string nowhere, and no four characters of
+    /// it that stand side by side.
+    #[test]
+    fn reading_refuses_an_unknown_access_string_with_a_text_that_does_not_show_it() {
+        let given = "Customer-SECRET_0193b2f5.Zq7/kv";
+        let chars: Vec<char> = given.chars().collect();
+        let parts: Vec<String> = chars.windows(4).map(|part| part.iter().collect()).collect();
+        let mut values = vec![given];
+        values.extend(parts.iter().map(String::as_str));
+        assert_access_string_is_refused(given, &values);
+    }
+
+    /// The two names are taken whole and in lower case only.
+    #[test]
+    fn reading_refuses_an_access_string_that_only_holds_or_resembles_a_name() {
+        for given in ["readwrite", "write ", " read", "Write", "rea", "read,write"] {
+            assert_access_string_is_refused(given, &[]);
+        }
+    }
+
+    /// The text of this refusal is not pinned here.
+    #[test]
+    fn reading_refuses_an_access_given_as_an_array() {
+        let access = r#"["write"]"#;
+        serde_json::from_str::<MountAccess>(access).unwrap_err();
+        let source = object(&[("type", r#""local""#), ("host_path", r#""/srv/data""#)]);
+        let entry = object(&[
+            ("path", r#""/data""#),
+            ("access", access),
+            ("source", &source),
+        ]);
+        read(&entry).unwrap_err();
+    }
+
     #[test]
     fn reading_refuses_a_volume_id_that_is_not_in_canonical_form() {
         for volume_id in [
@@ -1136,11 +1288,11 @@ mod json {
     #[test]
     fn reading_refuses_an_access_that_is_not_read_or_write() {
         for (access, expected) in [
-            (r#""READ""#, "unknown variant"),
-            (r#""rw""#, "unknown variant"),
-            (r#""""#, "unknown variant"),
-            ("null", "expected value"),
-            ("true", "expected value"),
+            (r#""READ""#, "unknown mount access"),
+            (r#""rw""#, "unknown mount access"),
+            (r#""""#, "unknown mount access"),
+            ("null", "invalid type"),
+            ("true", "invalid type"),
         ] {
             let source = object(&[("type", r#""local""#), ("host_path", r#""/srv/data""#)]);
             let entry = object(&[

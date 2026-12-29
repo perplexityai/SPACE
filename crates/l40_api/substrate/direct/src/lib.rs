@@ -3970,6 +3970,7 @@ impl DirectSubstrate {
                     let boot_mode = direct_create_boot_mode(request.template_ref.boot_mode)?;
                     let create_response = client
                         .create_sandbox(pplx_space_sbx_mgr_client::proto::CreateRequest {
+                            expected_policy_ref: String::new(),
                             environment: None,
                             template: request.template_ref.template.as_str().to_string(),
                             owner: request.actor.sandbox_owner.to_string(),
@@ -4240,6 +4241,7 @@ impl SubstrateAdapter for DirectSubstrate {
             let mut client = runtime.internal_client();
             let response = client
                 .adopt_pool_sandbox(pplx_space_sbx_mgr_client::proto::AdoptPoolSandboxRequest {
+                    expected_policy_sha256: String::new(),
                     template: request.template.to_string(),
                     owner: request.actor.sandbox_owner.to_string(),
                     env: request

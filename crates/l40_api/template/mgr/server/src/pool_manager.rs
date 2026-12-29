@@ -472,6 +472,7 @@ async fn do_create_from_base(
 
     let create_resp = sbx_client
         .create(pplx_space_sbx_mgr_client::proto::CreateRequest {
+            expected_policy_ref: String::new(),
             environment: None,
             template: template.to_string(),
             owner: TEMPLATE_MANAGER_SANDBOX_OWNER.to_string(),

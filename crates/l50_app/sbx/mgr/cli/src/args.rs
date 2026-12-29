@@ -413,6 +413,17 @@ pub(super) enum Commands {
         #[arg(trailing_var_arg = true, required = true)]
         command: Vec<String>,
     },
+    /// Connect stdin and stdout to a vsock port in a sandbox on this node.
+    /// Serves as an OpenSSH `ProxyCommand` for the operators' break-glass
+    /// login, so it uses only the VM's own socket, not sandbox-manager
+    GuestVsock {
+        /// Full sandbox ID (UUID or `sbx_...`)
+        #[arg(value_parser = |id: &str| id.strip_prefix("sbx_").unwrap_or(id).parse::<SandboxId>())]
+        sandbox_id: SandboxId,
+        /// Guest vsock port
+        #[arg(default_value_t = 22)]
+        port: u32,
+    },
     /// Update resource limits for a running sandbox
     Update {
         /// Sandbox ID, long UUID prefix, or short label

@@ -3,13 +3,126 @@
 use std::path::Path;
 
 use futures_util::future::{BoxFuture, join_all};
-use pplx_space_artifact_model::SnapshotArtifact;
-use pplx_space_snapshot_model::ArtifactKind;
+use pplx_space_artifact_model::{ExactStorageUri, SnapshotArtifact};
+use pplx_space_sandbox_model::SandboxId;
+use pplx_space_snapshot_model::{ArtifactKind, TransferScopeId};
 use pplx_space_template_model::{TemplateCachePartition, deterministic_template_received_uuid};
+use sha2::{Digest, Sha256};
 use tracing::Instrument;
 
-use super::{RestoreCodec, RestoreError, RestoreTransferIdentity, pull_artifact};
+use super::{
+    RestoreCodec, RestoreError, RestoreTransferIdentity, hash_file_identity, pull_artifact,
+    restore_artifact_uri,
+};
 use crate::snapshot_upload::SnapshotUploadConfig;
+
+const STREAMED_ROOTFS_VERSION: u32 = 1;
+
+/// What a completed streamed receive reconstructed, and from which source.
+///
+/// Volume-manager streams the rootfs straight to node-manager, so there is no
+/// `rootfs.btrfs-send` and no replica record beside it. This takes their place
+/// when a restore is sealed or recovered. Every field must equal what the
+/// verifier expects, and the rootfs must not have changed since.
+#[derive(PartialEq, serde::Deserialize, serde::Serialize)]
+struct StreamedRootfs {
+    version: u32,
+    sandbox_id: String,
+    subject_id: String,
+    s3_uri: String,
+    transfer_scope_id: String,
+    rootfs: [u8; 32],
+}
+
+pub(super) fn streamed_rootfs_path(root: &Path) -> std::path::PathBuf {
+    root.join("snapshot/.streamed-rootfs.json")
+}
+
+impl StreamedRootfs {
+    /// Describe the rootfs now under `root`, or `None` if it isn't a file
+    /// with contents.
+    fn observe(
+        root: &Path,
+        identity: RestoreTransferIdentity<'_>,
+        config: &SnapshotUploadConfig,
+        transfer_scope_id: String,
+    ) -> Option<Self> {
+        let mut rootfs = Sha256::new();
+        hash_file_identity(&mut rootfs, &root.join("instance/rootfs.ext4"))?;
+        Some(Self {
+            version: STREAMED_ROOTFS_VERSION,
+            sandbox_id: identity.sandbox_id.to_owned(),
+            subject_id: format!("sandbox:{}", identity.credential_subject_id),
+            s3_uri: restore_artifact_uri(
+                config,
+                crate::snapshot_upload::ROOTFS_BTRFS_SEND_FILENAME,
+            ),
+            transfer_scope_id,
+            rootfs: rootfs.finalize().into(),
+        })
+    }
+}
+
+/// Whether a streamed receive of `source`, made as the sandbox itself, produced
+/// the rootfs now under `root`. Without `transfer_scope_id`, any scope's
+/// receive counts.
+pub(crate) fn streamed_rootfs_verified(
+    root: &Path,
+    sandbox_id: SandboxId,
+    source: &ExactStorageUri,
+    transfer_scope_id: Option<TransferScopeId>,
+) -> bool {
+    let Some(recorded) = std::fs::read(streamed_rootfs_path(root))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<StreamedRootfs>(&bytes).ok())
+    else {
+        return false;
+    };
+    let Ok(config) = SnapshotUploadConfig::from_uri(source.as_wire()) else {
+        return false;
+    };
+    let sandbox_id = sandbox_id.to_string();
+    StreamedRootfs::observe(
+        root,
+        RestoreTransferIdentity {
+            sandbox_id: &sandbox_id,
+            credential_subject_id: &sandbox_id,
+        },
+        &config,
+        transfer_scope_id.map_or_else(
+            || recorded.transfer_scope_id.clone(),
+            |scope| scope.to_string(),
+        ),
+    )
+    .is_some_and(|expected| recorded == expected)
+}
+
+/// Record a streamed receive that node-manager has acknowledged.
+async fn record_streamed_rootfs(
+    snapshot_dir: &Path,
+    identity: RestoreTransferIdentity<'_>,
+    config: &SnapshotUploadConfig,
+    transfer_scope_id: TransferScopeId,
+) -> Result<(), RestoreError> {
+    let failed = |reason: String| {
+        RestoreError::Other(format!(
+            "record streamed btrfs receive beside {}: {reason}",
+            snapshot_dir.display()
+        ))
+    };
+    let root = snapshot_dir
+        .parent()
+        .ok_or_else(|| failed("no parent directory".to_owned()))?;
+    let record = StreamedRootfs::observe(root, identity, config, transfer_scope_id.to_string())
+        .ok_or_else(|| failed("cannot inspect the reconstructed rootfs".to_owned()))?;
+    let path = streamed_rootfs_path(root);
+    tokio::task::spawn_blocking(move || {
+        crate::snapshot_scheduler::write_file_atomic(&path, &serde_json::to_vec(&record)?)
+    })
+    .await
+    .map_err(|error| failed(error.to_string()))?
+    .map_err(|error| failed(error.to_string()))
+}
 
 /// Restore-side staging for the `btrfs-send-v1` codec.
 ///
@@ -133,6 +246,19 @@ pub(super) async fn stage_btrfs_send_restore(
 
                 match stream_result {
                     Ok((wire_bytes, stream_bytes)) => {
+                        // The rootfs is complete either way. Without its record,
+                        // sealing and recovery refuse it. Neither accepts a
+                        // receive made as another sandbox, so a fork needs none.
+                        if identity.credential_subject_id == sandbox_id
+                            && let Err(error) =
+                                record_streamed_rootfs(snapshot_dir, identity, config, scope).await
+                        {
+                            tracing::warn!(
+                                sandbox_id,
+                                %error,
+                                "btrfs-send codec: streamed receive could not be recorded",
+                            );
+                        }
                         tracing::info!(
                             sandbox_id,
                             template = %template_name,
@@ -252,6 +378,15 @@ async fn try_stream_btrfs_receive(
     environment: Option<pplx_space_execution_spec::EnvironmentReference>,
     restore_scope_id: pplx_space_snapshot_model::TransferScopeId,
 ) -> Result<(u64, u64), tonic::Status> {
+    #[cfg(test)]
+    if super::tests::STREAMED_RECEIVE
+        .try_with(|root| {
+            std::fs::write(root.join("instance/rootfs.ext4"), b"streamed disk").unwrap();
+        })
+        .is_ok()
+    {
+        return Ok((1, 1));
+    }
     let s3_uri =
         super::restore_artifact_uri(config, crate::snapshot_upload::ROOTFS_BTRFS_SEND_FILENAME);
     let mut client = pplx_space_volmgr_client::lazy(std::path::Path::new(
@@ -387,7 +522,7 @@ pub(super) async fn ensure_stream_parent_template(
     initial_template_dir: String,
     stream_path: &Path,
 ) -> Result<String, RestoreError> {
-    let stream_parent = read_stream_parent_uuid(sandbox_id, stream_path);
+    let stream_parent = read_stream_parent_uuid(sandbox_id, stream_path).await;
     let required = match required_parent_partition(
         template_name,
         content_hash,
@@ -557,10 +692,60 @@ fn find_matching_cached_partition_dir(
     None
 }
 
-fn read_stream_parent_uuid(sandbox_id: &str, stream_path: &Path) -> Option<uuid::Uuid> {
-    match std::fs::File::open(stream_path)
-        .and_then(|file| pplx_space_btrfs::send_stream::incremental_parent_uuid(&file))
-    {
+/// Longest search for the parent of a staged stream whose first command is
+/// unreadable; past it the lookup falls back to the binding-based one.
+const STREAM_PARENT_SEARCH_BUDGET: std::time::Duration = std::time::Duration::from_secs(60);
+
+async fn read_stream_parent_uuid(sandbox_id: &str, stream_path: &Path) -> Option<uuid::Uuid> {
+    read_stream_parent_uuid_within(sandbox_id, stream_path, STREAM_PARENT_SEARCH_BUDGET).await
+}
+
+pub(super) async fn read_stream_parent_uuid_within(
+    sandbox_id: &str,
+    stream_path: &Path,
+    budget: std::time::Duration,
+) -> Option<uuid::Uuid> {
+    read_stream_parent_uuid_with_worker(sandbox_id, stream_path, budget, stream_parent_within).await
+}
+
+pub(super) async fn read_stream_parent_uuid_with_worker<F>(
+    sandbox_id: &str,
+    stream_path: &Path,
+    budget: std::time::Duration,
+    worker: F,
+) -> Option<uuid::Uuid>
+where
+    F: FnOnce(&Path, &dyn Fn() -> bool) -> std::io::Result<Option<uuid::Uuid>> + Send + 'static,
+{
+    // The budget counts from here, queueing included, and bounds the await
+    // itself. On timeout or drop, `stop` is cancelled so a queued worker skips
+    // opening the file and a running worker stops before its next read.
+    // Staging cleanup remains safe if a worker detaches after timeout: the
+    // worker only opens read-only and never writes or creates entries, so
+    // unlinking the file and removing its directory succeed on Linux.
+    let deadline = std::time::Instant::now() + budget;
+    let stop = tokio_util::sync::CancellationToken::new();
+    let _stop_on_drop = stop.clone().drop_guard();
+    let worker_stop = stop.clone();
+    let path = stream_path.to_path_buf();
+    let handle = tokio::task::spawn_blocking(move || {
+        worker(&path, &|| {
+            worker_stop.is_cancelled() || std::time::Instant::now() >= deadline
+        })
+    });
+    let parent = match tokio::time::timeout(budget, handle).await {
+        Ok(joined) => joined
+            .map_err(std::io::Error::other)
+            .and_then(std::convert::identity),
+        Err(_) => {
+            stop.cancel();
+            Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "timed out inspecting btrfs-send stream parent UUID",
+            ))
+        }
+    };
+    match parent {
         Ok(parent) => parent,
         Err(error) => {
             tracing::warn!(
@@ -573,6 +758,30 @@ fn read_stream_parent_uuid(sandbox_id: &str, stream_path: &Path) -> Option<uuid:
             None
         }
     }
+}
+
+/// The parent the staged stream at `path` names, for a blocking thread: the
+/// file is opened without following a link or blocking and must be regular;
+/// `stopped` is checked before opening and before every read.
+pub(super) fn stream_parent_within(
+    path: &Path,
+    stopped: &dyn Fn() -> bool,
+) -> std::io::Result<Option<uuid::Uuid>> {
+    if stopped() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Interrupted,
+            "parent lookup stopped",
+        ));
+    }
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::other("staged stream is not a regular file"));
+    }
+    pplx_space_btrfs::send_stream::received_stream_parent_uuid(&file, stopped)
 }
 
 fn strict_lookup_environment(

@@ -32,7 +32,6 @@ ROOTFS_BUILDER_SCRIPT="${SPACE_SEED_ROOTFS_BUILDER_SCRIPT:-${REPO_ROOT}/template
 ID="seed"
 PROFILE="release"
 FORCE=""
-PUBKEY=""
 ARCH=""
 
 IMAGE_REF="docker.io/library/ubuntu:26.04@sha256:da6fc2be547864451aa253836dd926da33623312df4a9a243e35dc877c378a78"
@@ -64,10 +63,6 @@ while [[ $# -gt 0 ]]; do
     --force)
       FORCE="--force"
       shift
-      ;;
-    --pubkey)
-      PUBKEY="$2"
-      shift 2
       ;;
     --arch)
       ARCH="$2"
@@ -135,38 +130,6 @@ if [[ -f "${OUTDIR}/rootfs.ext4" && -z "$FORCE" ]]; then
   echo "Output already exists at ${OUTDIR}/rootfs.ext4. Use --force to overwrite." >&2
   exit 1
 fi
-
-resolve_builder_pubkey() {
-  local pubkey="$PUBKEY"
-  if [[ -z "$pubkey" ]]; then
-    local -a candidates=("${OUTDIR}/sandbox_ed25519.pub" /space/etc/ssh/sandbox_ed25519.pub)
-    if [[ -n "${HOME:-}" ]]; then
-      candidates+=("${HOME}/.ssh/sandbox_ed25519.pub")
-    fi
-    local candidate
-    for candidate in "${candidates[@]}"; do
-      if [[ -f "$candidate" ]]; then
-        pubkey="$candidate"
-        break
-      fi
-    done
-  fi
-
-  if [[ -n "$pubkey" && -f "$pubkey" ]]; then
-    BUILDER_PUBKEY="$pubkey"
-    return 0
-  fi
-
-  echo "ERROR: No sandbox SSH public key found." >&2
-  echo "  Checked:" >&2
-  echo "    ${OUTDIR}/sandbox_ed25519.pub" >&2
-  echo "    /space/etc/ssh/sandbox_ed25519.pub" >&2
-  if [[ -n "${HOME:-}" ]]; then
-    echo "    ${HOME}/.ssh/sandbox_ed25519.pub" >&2
-  fi
-  echo "  Or provide one manually: --pubkey /path/to/key.pub" >&2
-  exit 1
-}
 
 resolve_cargo_toml_source() {
   CARGO_TOML_SOURCE=""
@@ -327,19 +290,6 @@ EOF
   }
 }
 
-debugfs_resolve_default_user_ids() {
-  local img="$1"
-  local passwd_line=""
-  if debugfs_path_exists "$img" /etc/passwd; then
-    passwd_line="$("$DEBUGFS_BIN" -R "cat /etc/passwd" "$img" 2>/dev/null | awk -F: '$1 == "user" { print $3 ":" $4; exit }' || true)"
-  fi
-  if [[ "$passwd_line" =~ ^[0-9]+:[0-9]+$ ]]; then
-    printf '%s' "$passwd_line"
-  else
-    printf '2000:2000'
-  fi
-}
-
 debugfs_assert_clean_mitm_ca_baseline() {
   local img="$1"
   local dir stat_out listing bundle_stat baseline_bundle bundle_subjects
@@ -409,7 +359,6 @@ if [[ -n "$PREBUILT_ROOTFS" ]]; then
   fi
 
   validate_execution_metadata_env
-  resolve_builder_pubkey
   SPACED_VERSION="$(resolve_prebuilt_spaced_version)"
   SPACED_COMPATIBILITY_FAMILY="$(spaced_compatibility_family "$SPACED_VERSION")"
 
@@ -446,16 +395,10 @@ if [[ -n "$PREBUILT_ROOTFS" ]]; then
 
   debugfs_assert_clean_mitm_ca_baseline "$WORK_ROOTFS"
 
-  echo "Injecting sandbox SSH public key: ${BUILDER_PUBKEY}"
-  debugfs_ensure_dir "$WORK_ROOTFS" /root 0040700 0 0
-  debugfs_ensure_dir "$WORK_ROOTFS" /root/.ssh 0040700 0 0
-  debugfs_write_file "$WORK_ROOTFS" "$BUILDER_PUBKEY" /root/.ssh/authorized_keys 0100600 0 0
-
-  IFS=':' read -r DEFAULT_USER_UID DEFAULT_USER_GID <<< "$(debugfs_resolve_default_user_ids "$WORK_ROOTFS")"
-  debugfs_ensure_dir "$WORK_ROOTFS" /home 0040755 0 0
-  debugfs_ensure_dir "$WORK_ROOTFS" /home/user 0040755 "$DEFAULT_USER_UID" "$DEFAULT_USER_GID"
-  debugfs_ensure_dir "$WORK_ROOTFS" /home/user/.ssh 0040700 "$DEFAULT_USER_UID" "$DEFAULT_USER_GID"
-  debugfs_write_file "$WORK_ROOTFS" "$BUILDER_PUBKEY" /home/user/.ssh/authorized_keys 0100600 "$DEFAULT_USER_UID" "$DEFAULT_USER_GID"
+  # A supplied image can still trust an older build's SSH key.
+  for home in /root /home/user; do
+    "$DEBUGFS_BIN" -w -R "rm $home/.ssh/authorized_keys" "$WORK_ROOTFS" >/dev/null
+  done
 
   SSHD_AUTH_CONF="${BUNDLE_DIR}/00-space-prebuilt-auth.conf"
   cat >"$SSHD_AUTH_CONF" <<'EOF'
@@ -576,6 +519,13 @@ EOF
     debugfs_write_file "$WORK_ROOTFS" "$BUILD_GIT_SHA_SOURCE" /etc/space/build-git-sha 0100644
   fi
 
+  if [[ -n "${SPACE_SEED_OPERATOR_SSH_DIR:-}" ]]; then
+    echo "Adding the operators' login"
+    # shellcheck source=templates/firecracker/seed/rootfs-builder.sh
+    (source "$ROOTFS_BUILDER_SCRIPT" && install_operator_login "$WORK_ROOTFS" \
+      "$SPACE_SEED_OPERATOR_SSH_DIR/install.sh" "$SPACE_SEED_OPERATOR_SSH_DIR/ca.pub" "$DEBUGFS_BIN")
+  fi
+
   echo "=== Checking injected ext4 filesystem integrity ==="
   "$E2FSCK_BIN" -fn "$WORK_ROOTFS"
 
@@ -659,10 +609,6 @@ if ! "${CTR[@]}" version >/dev/null 2>&1; then
   echo "ERROR: ctr cannot talk to containerd. Is containerd running locally?" >&2
   exit 1
 fi
-
-resolve_builder_pubkey
-echo "Injecting sandbox SSH public key: ${BUILDER_PUBKEY}"
-cp "$BUILDER_PUBKEY" "${INPUT_DIR}/sandbox_ed25519.pub"
 
 resolve_cargo_toml_source
 
@@ -765,6 +711,11 @@ MOUNTS=(
   "--mount" "type=bind,src=${GUEST_BIN_STAGE_DIR},dst=/guest-bin,options=rbind:ro"
 )
 
+if [[ -n "${SPACE_SEED_OPERATOR_SSH_DIR:-}" ]]; then
+  cp -R "$SPACE_SEED_OPERATOR_SSH_DIR" "${BUNDLE_DIR}/operator-ssh"
+  MOUNTS+=("--mount" "type=bind,src=${BUNDLE_DIR}/operator-ssh,dst=/operator-ssh,options=rbind:ro")
+fi
+
 RUN_ARGS=(bash --id "$ID")
 if [[ -n "$FORCE" ]]; then
   RUN_ARGS+=(--force)
@@ -796,8 +747,7 @@ apt-get install -y --no-install-recommends \
   util-linux \
   wget
 source /workspace/inputs/rootfs-builder.env
-mkdir -p /space /space/etc/ssh
-cp /workspace/inputs/sandbox_ed25519.pub /space/etc/ssh/sandbox_ed25519.pub
+mkdir -p /space
 if [[ -f /workspace/inputs/Cargo.toml ]]; then
   cp /workspace/inputs/Cargo.toml /space/Cargo.toml
 fi

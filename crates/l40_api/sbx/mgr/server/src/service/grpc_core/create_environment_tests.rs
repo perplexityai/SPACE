@@ -926,6 +926,7 @@ async fn the_adoption_rpc_reports_an_all_refused_pool_as_exhausted() {
             .service
             .adopt_pool_sandbox(internal_request(super::pool_adoption_request(
                 &request,
+                None,
                 TEMPLATE.into(),
                 OWNER.into(),
                 (&AutoLifecyclePolicy::disabled()).into(),

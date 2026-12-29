@@ -25,6 +25,8 @@ const MAX_FORWARD_RULE_ID_BYTES: usize = 128;
 
 pub mod condition;
 pub use condition::NetworkPolicyCondition;
+pub mod egress_allow;
+pub use egress_allow::{EgressAllowV1, PortRange};
 pub mod tls_interception;
 pub use tls_interception::{TlsInterception, TlsInterceptionParseError};
 #[cfg(feature = "serde")]
@@ -130,6 +132,13 @@ pub enum NetworkPolicyValidationError {
     ForwardRulesWithAddressExemption,
     #[error("a policy can carry at most {MAX_EGRESS_FORWARD_RULES} forward rules")]
     TooManyForwardRules,
+    #[error(
+        "allow entry '{0}' ports must be 1 to {max} ports or ranges like 443,60000-65535",
+        max = egress_allow::MAX_PORT_RANGES_PER_ALLOW
+    )]
+    InvalidAllowPorts(String),
+    #[error("allow entries with ports require egress default_action deny")]
+    AllowPortsRequireDefaultDeny,
 }
 
 impl From<IpCidrParseError> for NetworkPolicyValidationError {
@@ -521,18 +530,29 @@ impl NetworkPolicyV1 {
     pub fn egress_decision_for_socket_parts(
         &self,
         ip: IpAddr,
-        _port: u16,
+        port: u16,
         dns_allowed_ip: bool,
     ) -> EgressDecision {
-        self.egress_decision_for_ip_with_dns_allow(ip, dns_allowed_ip)
+        self.egress_decision(ip, Some(port), dns_allowed_ip)
     }
 
+    /// Port-agnostic: an allow that admits some port counts. Socket checks
+    /// use [`Self::egress_decision_for_socket`], which checks the port.
     pub fn egress_decision_for_ip_with_dns_allow(
         &self,
         ip: IpAddr,
         dns_allowed_ip: bool,
     ) -> EgressDecision {
-        match self.egress_match_for_ip(ip) {
+        self.egress_decision(ip, None, dns_allowed_ip)
+    }
+
+    fn egress_decision(
+        &self,
+        ip: IpAddr,
+        port: Option<u16>,
+        dns_allowed_ip: bool,
+    ) -> EgressDecision {
+        match self.egress_match(ip, port) {
             EgressAddressMatch::PlatformGuardrail { guardrail_id } => {
                 return EgressDecision::platform_guardrail(guardrail_id);
             }
@@ -560,7 +580,13 @@ impl NetworkPolicyV1 {
 
     /// Return the highest-precedence explicit address match without applying
     /// DNS-derived evidence or the policy's default action.
+    ///
+    /// Port-agnostic: an allow that admits some port counts.
     pub fn egress_match_for_ip(&self, ip: IpAddr) -> EgressAddressMatch {
+        self.egress_match(ip, None)
+    }
+
+    fn egress_match(&self, ip: IpAddr, port: Option<u16>) -> EgressAddressMatch {
         if let Some(guardrail) = platform_egress_hard_deny_for_ip(ip) {
             return EgressAddressMatch::PlatformGuardrail {
                 guardrail_id: guardrail.id,
@@ -569,17 +595,21 @@ impl NetworkPolicyV1 {
         if self.egress.deny.iter().any(|rule| rule.matches_ip(ip)) {
             return EgressAddressMatch::ExplicitDeny;
         }
-        if self.egress.allow.iter().any(|rule| rule.matches_ip(ip)) {
+        if self.egress.allow.iter().any(|rule| {
+            rule.destination().matches_ip(ip) && port.is_none_or(|port| rule.admits_port(port))
+        }) {
             return EgressAddressMatch::ExplicitAllow;
         }
         EgressAddressMatch::NoMatch
     }
 
+    /// Whether an allow names `domain` on some port. DNS and attribution use
+    /// this; TCP admission uses [`Self::explicitly_allows_domain_port`].
     pub fn matches_domain_allow_rule(&self, domain: &DomainName) -> bool {
         self.egress
             .allow
             .iter()
-            .any(|rule| rule.matches_domain_name(domain))
+            .any(|rule| rule.destination().matches_domain_name(domain))
     }
 
     pub fn denies_domain(&self, domain: &DomainName) -> bool {
@@ -596,6 +626,16 @@ impl NetworkPolicyV1 {
     /// the default action or an address rule already allows.
     pub fn explicitly_allows_domain_name(&self, domain: &DomainName) -> bool {
         !self.denies_domain(domain) && self.matches_domain_allow_rule(domain)
+    }
+
+    /// Whether an explicit allow admits TCP to `domain` on `port`, without an
+    /// overlapping deny. Like [`Self::explicitly_allows_domain_name`], this is
+    /// a permission predicate, not a verdict.
+    pub fn explicitly_allows_domain_port(&self, domain: &DomainName, port: u16) -> bool {
+        !self.denies_domain(domain)
+            && self.egress.allow.iter().any(|rule| {
+                rule.destination().matches_domain_name(domain) && rule.admits_port(port)
+            })
     }
 
     pub fn allows_domain(&self, domain: &str) -> bool {
@@ -1422,7 +1462,12 @@ impl TryFrom<&proto::NetworkPolicyV1> for NetworkPolicyV1 {
                 return Err(NetworkPolicyProtoError::UnspecifiedEgressDefaultAction);
             }
         };
-        let allow = proto_destinations_to_common("allow", &policy.allow)?;
+        let allow = proto_destinations_to_common("allow", &policy.allow)?
+            .into_iter()
+            .zip(&policy.allow)
+            .map(|(destination, value)| EgressAllowV1::from_proto_ports(destination, &value.ports))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(NetworkPolicyProtoError::from_validation_error)?;
         let deny = proto_destinations_to_common("deny", &policy.deny)?;
         let tls_interception_exemptions = proto_destinations_to_common(
             "tls_interception_exemptions",
@@ -1468,7 +1513,7 @@ impl TryFrom<&proto::NetworkPolicyV1> for NetworkPolicyV1 {
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let mut policy = EgressPolicyV1::new(default_action, allow, deny)
+        let mut policy = EgressPolicyV1::new_with_allow(default_action, allow, deny)
             .map(|mut egress| {
                 egress.forward_rules = forward_rules;
                 Self {
@@ -1703,6 +1748,13 @@ fn proto_destinations_to_common(
         .iter()
         .enumerate()
         .map(|(index, value)| {
+            if field != "allow" && !value.ports.is_empty() {
+                return Err(NetworkPolicyProtoError::InvalidDestination {
+                    field,
+                    index,
+                    message: "ports are only supported on allow entries".to_owned(),
+                });
+            }
             EgressDestinationV1::try_from(value).map_err(|error| match error {
                 ProtoDestinationError::MissingDestination => {
                     NetworkPolicyProtoError::MissingDestination { field, index }
@@ -1731,7 +1783,7 @@ impl Default for NetworkPolicyV1 {
 pub struct EgressPolicyV1 {
     pub default_action: EgressDefaultAction,
     #[cfg_attr(feature = "serde", serde(default))]
-    pub allow: Vec<EgressDestinationV1>,
+    pub allow: Vec<EgressAllowV1>,
     #[cfg_attr(feature = "serde", serde(default))]
     pub deny: Vec<EgressDestinationV1>,
     /// Omitted when empty so policies without rules keep their bytes and hash.
@@ -1748,6 +1800,19 @@ impl EgressPolicyV1 {
         allow: Vec<EgressDestinationV1>,
         deny: Vec<EgressDestinationV1>,
     ) -> Result<Self, NetworkPolicyValidationError> {
+        Self::new_with_allow(
+            default_action,
+            allow.into_iter().map(Into::into).collect(),
+            deny,
+        )
+    }
+
+    pub fn new_with_allow(
+        default_action: EgressDefaultAction,
+        allow: Vec<EgressAllowV1>,
+        deny: Vec<EgressDestinationV1>,
+    ) -> Result<Self, NetworkPolicyValidationError> {
+        egress_allow::validate(default_action, &allow)?;
         Ok(Self {
             default_action,
             allow,
@@ -1775,7 +1840,7 @@ impl EgressPolicyV1 {
     }
 
     pub fn allow_counts(&self) -> EgressDestinationCounts {
-        EgressDestinationCounts::of(&self.allow)
+        EgressDestinationCounts::of(self.allow.iter().map(EgressAllowV1::destination))
     }
 
     pub fn deny_counts(&self) -> EgressDestinationCounts {
@@ -1797,12 +1862,10 @@ pub struct EgressDestinationCounts {
 }
 
 impl EgressDestinationCounts {
-    pub fn of(rules: &[EgressDestinationV1]) -> Self {
-        let mut counts = Self {
-            total: rules.len(),
-            ..Self::default()
-        };
+    pub fn of<'a>(rules: impl IntoIterator<Item = &'a EgressDestinationV1>) -> Self {
+        let mut counts = Self::default();
         for rule in rules {
+            counts.total += 1;
             match rule {
                 EgressDestinationV1::Ip(_) => counts.ips += 1,
                 EgressDestinationV1::Cidr(_) => counts.cidrs += 1,
@@ -1825,7 +1888,7 @@ impl<'de> Deserialize<'de> for EgressPolicyV1 {
         struct Helper {
             default_action: EgressDefaultAction,
             #[serde(default)]
-            allow: Vec<EgressDestinationV1>,
+            allow: Vec<EgressAllowV1>,
             #[serde(default)]
             deny: Vec<EgressDestinationV1>,
             #[serde(default)]
@@ -1833,8 +1896,9 @@ impl<'de> Deserialize<'de> for EgressPolicyV1 {
         }
 
         let helper = Helper::deserialize(deserializer)?;
-        let mut egress = EgressPolicyV1::new(helper.default_action, helper.allow, helper.deny)
-            .map_err(de::Error::custom)?;
+        let mut egress =
+            EgressPolicyV1::new_with_allow(helper.default_action, helper.allow, helper.deny)
+                .map_err(de::Error::custom)?;
         egress.forward_rules = helper.forward_rules;
         Ok(egress)
     }
@@ -1952,6 +2016,7 @@ impl From<&EgressDestinationV1> for proto::EgressDestinationV1 {
         };
         Self {
             destination: Some(destination),
+            ports: Vec::new(),
         }
     }
 }

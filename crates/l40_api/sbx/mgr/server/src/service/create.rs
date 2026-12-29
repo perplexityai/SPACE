@@ -668,6 +668,7 @@ impl SandboxManagerService {
             };
             let r = start_resp.into_inner();
             return Ok(Response::new(CreateResponse {
+                accepted_policy_ref: String::new(),
                 environment: None,
                 sandbox_id: id,
                 pid: Some(r.pid),

@@ -7,6 +7,8 @@ async fn idempotency_store_rejects_expired_keys() {
         IdempotencyKey::parse("key").unwrap(),
         IdempotencyRecord::ProcessStarted {
             process_id: ProcessId::new(),
+            instance: Arc::new(()),
+            scope: None,
         },
     );
     let error = match store
@@ -32,6 +34,8 @@ async fn idempotency_store_rejects_new_keys_at_record_limit() {
                     .unwrap()
                     .complete(Ok(IdempotencyRecord::ProcessStarted {
                         process_id: ProcessId::new(),
+                        instance: Arc::new(()),
+                        scope: None,
                     }));
             }
             IdempotencyLookup::Completed(_) => panic!("new key unexpectedly completed"),
@@ -135,6 +139,8 @@ async fn old_reservation_cannot_complete_a_reused_key() {
     };
     old.complete(Ok(IdempotencyRecord::ProcessStarted {
         process_id: ProcessId::new(),
+        instance: Arc::new(()),
+        scope: None,
     }));
 
     {
@@ -151,9 +157,13 @@ async fn old_reservation_cannot_complete_a_reused_key() {
 
     new.complete(Ok(IdempotencyRecord::ProcessStarted {
         process_id: ProcessId::parse("new-generation").unwrap(),
+        instance: Arc::new(()),
+        scope: None,
     }));
     match store.reserve_or_get(key).await.unwrap() {
-        IdempotencyLookup::Completed(Ok(IdempotencyRecord::ProcessStarted { process_id })) => {
+        IdempotencyLookup::Completed(Ok(IdempotencyRecord::ProcessStarted {
+            process_id, ..
+        })) => {
             assert_eq!(process_id.as_str(), "new-generation");
         }
         _ => panic!("new reservation result was not retained"),
@@ -255,6 +265,8 @@ async fn ownership_transitions_wake_waiters_without_repeating_uncertain_effects(
                     .unwrap()
                     .complete(Ok(IdempotencyRecord::ProcessStarted {
                         process_id: ProcessId::new(),
+                        instance: Arc::new(()),
+                        scope: None,
                     }))
             }
             Finish::Failure => reservation
@@ -365,6 +377,8 @@ async fn capacity_pressure_cannot_reuse_an_expired_operation_that_is_still_runni
 
     reservation.complete(Ok(IdempotencyRecord::ProcessStarted {
         process_id: ProcessId::new(),
+        instance: Arc::new(()),
+        scope: None,
     }));
     let state = store.state();
     assert!(matches!(
@@ -422,6 +436,8 @@ async fn duplicate_waiters_are_bounded_and_release_slots() {
     .expect("replacement waiter did not acquire its slot");
     reservation.complete(Ok(IdempotencyRecord::ProcessStarted {
         process_id: ProcessId::new(),
+        instance: Arc::new(()),
+        scope: None,
     }));
     assert!(matches!(
         tokio::time::timeout(Duration::from_secs(1), completed_waiter)

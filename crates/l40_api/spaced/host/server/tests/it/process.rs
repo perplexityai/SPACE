@@ -76,6 +76,115 @@ async fn process_validation_is_terminal_before_guest_connection() {
 }
 
 #[tokio::test]
+async fn confined_launch_requires_negotiation_and_an_adequate_ack() {
+    use pplx_space_spaced_guest_protocol::proto::{
+        operations::{ConfinementAck, ConfinementProfile, LaunchConfinement},
+        platform::{GuestOperation, GuestSetting},
+    };
+    use pplx_space_spaced_host_client::StartProcessOptions;
+    for supported in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let socket = temp.path().join("guest.sock");
+        let mut platform =
+            pplx_space_spaced_guest_protocol::platform::GuestPlatform::linux().wire();
+        if supported {
+            platform
+                .operations
+                .push(GuestOperation::ProcessConfinement as i32);
+            platform
+                .supported_settings
+                .push(GuestSetting::Confinement as i32);
+        }
+        let bridge = start_mock_bridge_guest_with_service(
+            socket.clone(),
+            MockBridgeGuest {
+                platform: Some(platform),
+                ..Default::default()
+            },
+        )
+        .await;
+        let fixture = HostFixture::start(Some(socket)).await;
+        let client = fixture.client().await;
+        client
+            .wait_ready(std::time::Duration::from_secs(1))
+            .await
+            .unwrap();
+        let mut options = StartProcessOptions {
+            idempotency_key: Some(
+                pplx_space_guest_process::IdempotencyKey::parse("start-key").unwrap(),
+            ),
+            ..StartProcessOptions::new(
+                pplx_space_guest_process::ProcessCommand::new(vec!["echo".into(), "hello".into()])
+                    .unwrap(),
+            )
+        };
+        let limits = Some(ConfinementProfile {
+            read_only: vec!["/data".into()],
+            allow_rpc_only: true,
+            ..Default::default()
+        });
+        let strict = client
+            .configure_confined_guest(ConfinementProfile::default(), 7)
+            .await
+            .unwrap_err();
+        assert_eq!(strict.code(), tonic::Code::FailedPrecondition);
+        let ack = if supported {
+            let profile = ConfinementProfile {
+                allow_rpc_only: true,
+                execute: vec!["/bin/sh".into()],
+                ..Default::default()
+            };
+            let ack = client
+                .configure_confined_guest(profile.clone(), 7)
+                .await
+                .unwrap();
+            for (change, generation) in [(profile.clone(), 8), (limits.clone().unwrap(), 7)] {
+                assert_eq!(
+                    client
+                        .configure_confined_guest(change, generation)
+                        .await
+                        .unwrap_err()
+                        .code(),
+                    tonic::Code::FailedPrecondition
+                );
+            }
+            assert_eq!(
+                client.configure_confined_guest(profile, 7).await.unwrap(),
+                ack
+            );
+            ack
+        } else {
+            ConfinementAck::default()
+        };
+        options.confinement = Some(LaunchConfinement {
+            expected: Some(ack),
+            limits,
+        });
+        if supported {
+            let mut stream = client
+                .start_process_stream_with_options(options)
+                .await
+                .unwrap();
+            assert_eq!(
+                stream.message().await.unwrap().unwrap().process_id,
+                "proc-1"
+            );
+        } else {
+            let error = client
+                .start_process_stream_with_options(options)
+                .await
+                .unwrap_err();
+            assert!(
+                pplx_space_guest_capability::GuestCapabilityUnsupported::from_status(&error)
+                    .is_some()
+            );
+        }
+        fixture.stop().await;
+        bridge.abort();
+    }
+}
+
+#[tokio::test]
 async fn process_start_relays_to_guest_bridge() {
     let temp_dir = tempfile::tempdir().expect("temp dir created");
     let bridge_guest_socket = temp_dir.path().join("spaced-bridge-guest.sock");

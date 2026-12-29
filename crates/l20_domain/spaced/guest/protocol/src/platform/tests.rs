@@ -1,6 +1,21 @@
 use super::*;
 
 #[test]
+fn executable_roots_share_the_profile_budget() {
+    let mut profile = ConfinementProfile {
+        read_only: vec!["/usr".into()],
+        execute_roots: vec!["/usr/bin".into(); 255],
+        ..Default::default()
+    };
+    profile.validate().unwrap();
+    profile.execute.push("/bin/sh".into());
+    assert_eq!(
+        profile.validate().unwrap_err().code(),
+        tonic::Code::ResourceExhausted
+    );
+}
+
+#[test]
 fn explicit_capabilities_never_fall_back_to_version_defaults() {
     let mut descriptor = GuestPlatform::linux().wire();
     descriptor.operations = vec![9999];
@@ -44,4 +59,17 @@ fn oversized_descriptor_is_a_terminal_contract_refusal() {
             assert_eq!(result.unwrap_err().code(), tonic::Code::FailedPrecondition);
         }
     }
+}
+
+#[test]
+fn volume_mount_is_granted_only_by_an_explicit_claim() {
+    assert_eq!(GuestOperation::VolumeMount as i32, 10);
+    let mut wire = GuestPlatform::linux().wire();
+    wire.operations = vec![GuestOperation::Files as i32];
+    let without = GuestPlatform::parse(wire.clone(), GuestOs::Linux).unwrap();
+    assert!(!without.supports(GuestOperation::VolumeMount));
+
+    wire.operations.push(10);
+    let with = GuestPlatform::parse(wire, GuestOs::Linux).unwrap();
+    assert!(with.supports(GuestOperation::VolumeMount));
 }

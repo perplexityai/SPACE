@@ -121,6 +121,7 @@ fn local_create_request(
     auto_lifecycle: Option<AutoLifecyclePolicy>,
 ) -> CreateRequest {
     let mut request = CreateRequest {
+        expected_policy_ref: String::new(),
         environment: None,
         template: input.template,
         owner,

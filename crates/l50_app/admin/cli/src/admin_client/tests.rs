@@ -1439,3 +1439,208 @@ fn node_detail_preserves_unknown_and_absent_execution_reporting() {
         }));
     }
 }
+
+#[tokio::test]
+async fn post_drain_sends_exact_v2_and_legacy_v1_wire_payloads_and_surfaces_refusals() {
+    use axum::{
+        Json, Router,
+        body::Bytes,
+        extract::Path,
+        http::{HeaderMap, StatusCode},
+        response::IntoResponse,
+    };
+    use pplx_space_node_model::NodeDrainMode;
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    let node_id = "11111111-2222-3333-4444-555555555555";
+    let list_calls = Arc::new(AtomicUsize::new(0));
+    type RecordedPost = (String, Option<String>, String);
+    let recorded: Arc<Mutex<Vec<RecordedPost>>> = Arc::default();
+
+    let list_counter = Arc::clone(&list_calls);
+    let post_recorder = Arc::clone(&recorded);
+    let app = Router::new()
+        .route(
+            "/admin/api/v1/nodes",
+            axum::routing::get(move || {
+                let list_counter = Arc::clone(&list_counter);
+                async move {
+                    list_counter.fetch_add(1, Ordering::SeqCst);
+                    Json(vec![row(node_id)]).into_response()
+                }
+            }),
+        )
+        .route(
+            "/admin/api/v1/nodes/{spec}",
+            axum::routing::post(
+                move |Path(spec): Path<String>, headers: HeaderMap, body: Bytes| {
+                    let post_recorder = Arc::clone(&post_recorder);
+                    async move {
+                        let auth = headers
+                            .get(reqwest::header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok())
+                            .map(ToString::to_string);
+                        let raw = String::from_utf8(body.to_vec()).unwrap();
+                        post_recorder
+                            .lock()
+                            .unwrap()
+                            .push((spec.clone(), auth, raw));
+                        match spec.as_str() {
+                            s if s == format!("{node_id}:drain") => Json(serde_json::json!({
+                                "id": node_id, "drain_phase": "draining", "drain_engine": "v2",
+                                "terminate_decrement_capacity": true
+                            }))
+                            .into_response(),
+                            "22222222-2222-2222-2222-222222222222:drain" => (
+                                StatusCode::CONFLICT,
+                                Json(serde_json::json!({ "error": "node is already draining" })),
+                            )
+                                .into_response(),
+                            _ => (
+                                StatusCode::BAD_REQUEST,
+                                Json(serde_json::json!({ "error": "v2 drains are disabled" })),
+                            )
+                                .into_response(),
+                        }
+                    }
+                },
+            ),
+        );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = AdminClient::new(
+        &format!("http://{}", listener.local_addr().unwrap()),
+        "synthetic-token",
+    )
+    .unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let v2_decrement = DrainRequest {
+        replace_after_terminate: Some(false),
+        require_undrained: true,
+        engine: Some(NodeDrainEngine::V2),
+        hold_seconds: Some(0),
+        ..DrainRequest::default()
+    };
+    // Shared `DrainRequest` serde is untouched and keeps its default `mode: "gentle"`.
+    assert_eq!(
+        serde_json::to_value(&v2_decrement).unwrap().get("mode"),
+        Some(&serde_json::json!("gentle"))
+    );
+
+    // Non-UUID targets fail client-side with zero HTTP calls.
+    for non_uuid in [
+        "",
+        "11111111",
+        "ip-192-0-2-125.ec2.internal",
+        "192.0.2.125",
+        "11111111-2222-3333-4444-555555555555,22222222-2222-2222-2222-222222222222",
+    ] {
+        let err = client
+            .post_drain(non_uuid, &v2_decrement)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, CliError::Argument(_)),
+            "{non_uuid:?}: {err:?}"
+        );
+    }
+    assert_eq!(list_calls.load(Ordering::SeqCst), 0);
+
+    // Valid v2 drains hit only POST with exact wire JSON and never list nodes.
+    let v2_cases = [
+        (
+            " 11111111-2222-3333-4444-555555555555 ",
+            v2_decrement.clone(),
+            r#"{"replace_after_terminate":false,"require_undrained":true,"engine":"v2","hold_seconds":0}"#.to_string(),
+        ),
+        (
+            node_id,
+            DrainRequest { replace_after_terminate: None, hold_seconds: Some(MAX_V2_HOLD_SECONDS), ..v2_decrement.clone() },
+            format!(r#"{{"require_undrained":true,"engine":"v2","hold_seconds":{MAX_V2_HOLD_SECONDS}}}"#),
+        ),
+    ];
+    for (target, req, _) in &v2_cases {
+        let out = client.post_drain(target, req).await.unwrap();
+        assert!(out.contains("\"drain_engine\": \"v2\""), "{out}");
+    }
+    assert_eq!(list_calls.load(Ordering::SeqCst), 0);
+
+    // 409 and 400 server refusals surface as CliError::Api with no retries.
+    for (target, status, snippet) in [
+        (
+            "22222222-2222-2222-2222-222222222222",
+            409,
+            "already draining",
+        ),
+        (
+            "33333333-3333-3333-3333-333333333333",
+            400,
+            "v2 drains are disabled",
+        ),
+    ] {
+        let err = client.post_drain(target, &v2_decrement).await.unwrap_err();
+        assert!(
+            matches!(&err, CliError::Api { status: s, body } if *s == status && body.contains(snippet)),
+            "{err:?}"
+        );
+    }
+
+    // Legacy v1 gentle (with prefix resolution), forced escalation, and forced decrement
+    // keep their exact pre-existing wire bytes.
+    let v1_cases = [
+        ("11111111", DrainRequest::default(), r#"{"mode":"gentle"}"#),
+        (
+            node_id,
+            DrainRequest {
+                mode: NodeDrainMode::Forced,
+                ..DrainRequest::default()
+            },
+            r#"{"mode":"forced"}"#,
+        ),
+        (
+            node_id,
+            DrainRequest {
+                replace_after_terminate: Some(false),
+                mode: NodeDrainMode::Forced,
+                ..DrainRequest::default()
+            },
+            r#"{"replace_after_terminate":false,"mode":"forced"}"#,
+        ),
+    ];
+    for (target, req, _) in &v1_cases {
+        client.post_drain(target, req).await.unwrap();
+    }
+    assert_eq!(list_calls.load(Ordering::SeqCst), 1);
+
+    server.abort();
+    assert!(server.await.unwrap_err().is_cancelled());
+
+    let expected: Vec<(String, String)> = [
+        (format!("{node_id}:drain"), v2_cases[0].2.clone()),
+        (format!("{node_id}:drain"), v2_cases[1].2.clone()),
+        (
+            "22222222-2222-2222-2222-222222222222:drain".into(),
+            v2_cases[0].2.clone(),
+        ),
+        (
+            "33333333-3333-3333-3333-333333333333:drain".into(),
+            v2_cases[0].2.clone(),
+        ),
+        (format!("{node_id}:drain"), v1_cases[0].2.into()),
+        (format!("{node_id}:drain"), v1_cases[1].2.into()),
+        (format!("{node_id}:drain"), v1_cases[2].2.into()),
+    ]
+    .into();
+    let posts = recorded.lock().unwrap();
+    assert_eq!(posts.len(), expected.len());
+    for ((spec, auth, raw), (exp_spec, exp_raw)) in posts.iter().zip(&expected) {
+        assert_eq!(spec, exp_spec);
+        assert_eq!(auth.as_deref(), Some("Bearer synthetic-token"));
+        assert_eq!(raw, exp_raw);
+        let _: DrainRequest = serde_json::from_str(raw).unwrap();
+    }
+}
