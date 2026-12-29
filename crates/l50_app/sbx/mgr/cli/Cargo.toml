@@ -20,7 +20,7 @@ comfy-table = { workspace = true }
 jiff = { workspace = true }
 nix = { workspace = true, features = ["user"] }
 prost-types = { workspace = true }
-tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+tokio = { workspace = true, features = ["macros", "io-std", "io-util", "net", "rt-multi-thread", "time"] }
 tonic = { workspace = true }
 uuid = { workspace = true, features = ["v7"] }
 serde = { workspace = true, features = ["derive"] }
@@ -41,7 +41,9 @@ pplx-space-guest-process = { workspace = true }
 pplx-space-net-common = { workspace = true }
 pplx-space-net-gateway-client = { workspace = true }
 pplx-space-node-api-client = { workspace = true }
+pplx-space-node-runtime-core = { workspace = true }
 pplx-space-policy-authority = { workspace = true }
 pplx-space-rpc-contracts = { workspace = true }
 pplx-space-sbx-mgr-client = { workspace = true }
+pplx-space-spaced-client = { workspace = true }
 pplx-space-template-mgr-client = { workspace = true }

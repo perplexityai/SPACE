@@ -20,6 +20,227 @@ upgrading, including configuration literals and exhaustive error matches. The
 crate APIs. A stable external API, including supported configuration construction
 and error evolution, requires a separate crate-level policy before stabilization.
 
+## Optional Linux confinement
+
+Set `ExecutionServiceConfig::confinement` to `ConfinementMode::Fixed(profile)`
+for a local profile or `HostManaged` to wait for the host. The default
+is `Disabled`, which preserves existing behavior.
+An empty profile denies launches and file reads and writes. Both enforcement
+levels require restricted non-root identities and a matching worker. Older
+workers reject the new launch modes.
+
+Both modes use [the policy decision crate](../../../../l10_foundation/policy/decision)
+for explicit requests. It checks the initial executable and absolute
+file paths, including every batch entry and both sides of a rename, before
+dispatch. A denied path leaves earlier entries untouched. The check is lexical:
+the worker must still enforce the open or mutation. A later filesystem error
+does not roll back a batch. The daemon supplies allowlists only; the library's
+`AskUser` decision is not an approval or a way to prompt from the guest.
+
+| Launcher policy | Landlock ABI 3 or newer | Missing, disabled or older Landlock |
+| --- | --- | --- |
+| `--confine` (default `LandlockPolicy::Required`) | Landlock | Refuse startup |
+| `--confine --best-effort` (`LandlockPolicy::BestEffort`) | Landlock | Warn and use RPC checks only |
+
+Check `ExecutionService::confinement_state()` for `Disabled`, `Pending` or
+`Active(level)`. Invalid grants, permission errors, and failures to
+create, populate or enter a supported ruleset never trigger a downgrade.
+Restart on an upgraded kernel to pick up the stronger enforcement.
+
+**RPC-only is not a boundary for untrusted code.** It checks the initial
+executable and account, plus read, upload and batch-write requests. Once an
+allowed interpreter starts, its own file access and child launches are governed
+by ordinary OS permissions. Use required mode when that distinction matters.
+RPC-only file requests require absolute paths without `..` or symlinks. The
+worker uses Linux `openat2` and pins write parents through `/proc/self/fd`.
+RPC-only writes require a writable parent directory: appends may create a
+file and overwrites may rename a temporary sibling. An exact file grant
+alone permits reads but cannot authorize those directory changes.
+Protect grant roots, mount topology and executable paths throughout the
+service lifetime. Mkdir, remove and rename are refused in this mode.
+
+- Use absolute paths that exist at startup. Grants are additive: a read-only
+  child cannot narrow a writable parent. Protect the guest filesystem, grant
+  roots and symlink targets during startup and on restart. Landlock binds
+  grants to objects, not future replacements at the same path.
+- Grant reads for executables, shared libraries and runtime data. Grant
+  execution separately for programs and their ELF or script interpreters.
+  Use `execute` (`--execute`) for exact regular files. Use `execute_roots`
+  (`--execute-root`) for a file or an entire directory, including programs
+  added later. Supply the real path: executable roots reject symlink components.
+  A writable executable tree lets its writers supply new programs. In RPC-only
+  mode the child rejects symlinks on a tree-authorized path before exec.
+  This check and exec are separate: keep the tree immutable. Only a separately
+  named exact program may use a trusted alias. Use required mode for untrusted workloads.
+  Initial launches require an absolute path, with no PATH search. Under Landlock descendants
+  inherit kernel restrictions, not the launcher's string comparison.
+- File contents and mutations go through confined workers. Metadata, listing,
+  watch creation and change tracking are unavailable under this profile, as
+  are attached helper processes such as SFTP. Login shells need their own
+  execute grant. The supervisor does not enter the ruleset.
+
+This trusts the guest kernel, daemon, worker and launcher. It does not confine
+unrelated services, revoke open descriptors, hide all metadata, filter network
+traffic or authorize code interpreted by an allowed program. A loader or
+interpreter can run code it can read; keep executable inputs and libraries
+outside writable trees. Changing a profile requires replacing the service
+and draining old workloads. Existing processes cannot acquire new grants.
+
+### Launching a confined guest daemon
+
+Only a trusted guest launcher should supply the following arguments. For
+example, on an x86-64 glibc image with a pre-created writable workspace:
+
+```sh
+spaced-svc --confine \
+  --read-only /bin/sh --read-only /lib --read-only /lib64 \
+  --read-write /work \
+  --execute /bin/sh --execute /lib64/ld-linux-x86-64.so.2
+```
+
+Adapt the runtime paths to the image. This example grants a shell, not an
+allowlist of shell commands. The launcher fixes the account to
+`default_operation_user` (`user` in the daemon). Process starts, attached
+shells and file operations cannot switch to another account. The guest
+account database supplies its UID, primary group and supplementary groups;
+protect it for the service lifetime.
+
+Check the running kernel before opting in. The catalog's x86-64 Linux
+6.18.44 image supports the required ABI; Linux 6.1.155 does not, even with
+Landlock enabled. Keep the flags on rollback: an unsupported daemon must
+reject them rather than serve unconfined. Removing the flags explicitly
+disables confinement. No template or execution environment opts in by default.
+
+### Configuring a sandbox from spaced-host
+
+Start the Linux daemon with `--require-confinement` instead of `--confine`.
+Readiness allows the control connection; process starts and file access stay
+closed until the trusted host calls `SpacedHostClient::configure_confined_guest`
+with a profile and a nonzero generation. This mode requires disabled SSH and
+privilege elevation. Disable any live SSH grant in a separate access update
+before installation. Access-only reconciliation can confirm those disabled
+settings independently, but cannot install a profile or unlock execution.
+Retry installation with the same profile and profile generation, even if
+the manager has since advanced its access generation.
+Recreate the sandbox to change its ceiling. Reapply after a daemon restart;
+do not reuse the old acknowledgement.
+
+Set `StartProcessOptions::confinement` to a `LaunchConfinement` with the
+returned acknowledgement and optional narrower profile. Use the same
+`start_process_stream_with_options` call for every launch. Both profiles
+must explicitly set `allow_rpc_only` to accept a guest without Landlock.
+A stale generation, a different daemon or an unexpected level fails the
+launch. Wire grants must be within the sandbox grants for the requested
+operation. The daemon retains one descriptor per managed grant (at most 256).
+Exact grants reuse the installed object. Descendants resolve beneath that
+descriptor without following symlinks. Keep the same idempotency key and
+ordered limits on retries.
+
+Only enable per-launch limits on routes whose minimum versions preserve
+`StartRequest.confinement` across every hop, including the manager and host.
+The same prerequisite applies to `execute_roots` on both configuration and
+launch. Older peers can silently discard those grants, narrowing access;
+the acknowledgement does not echo individual grants. The host checks guest
+support on the dispatch connection; this cannot detect an older host.
+Disable confined traffic before rolling back to an incompatible version.
+Starts without limits and standalone file operations use the sandbox
+ceiling. Keep file, control and reconnect access away from narrower callers.
+
+### Cloud sandbox configuration
+
+Native create accepts an immutable `guest_config.confinement`. For example,
+this fragment permits reading and launching `/opt/tool` and writing under
+`/work`. On a Landlock guest, add the program's runtime dependencies,
+including read and execute grants for any script interpreter or ELF loader.
+
+```json
+{
+  "guest_config": {
+    "confinement": {
+      "read_only": ["/input", "/usr/lib", "/opt/tool"],
+      "read_write": ["/work"],
+      "execute": ["/opt/tool"],
+      "minimum_level": "rpc_only"
+    }
+  }
+}
+```
+
+Native read grants do not imply execution. Use `execute_roots` for executable
+trees. Omitting the profile preserves ordinary behavior; an empty profile
+grants nothing. SSH and elevation stay off. Recreate the sandbox to change
+the profile. Normal boot selection applies: a warm pool member, a template
+base snapshot or a cold boot can all supply a managed guest. A disk fork of
+an existing tenant sandbox is not a template base snapshot and is unsupported.
+
+`minimum_level` describes coverage, not the kernel mechanism. The default,
+`rpc_only`, permits checks of the initial executable and spaced's file RPCs.
+A permitted shell or interpreter can still run other programs and modify
+files outside the grants at this level. Use `process_tree` to require
+filesystem enforcement on descendants too. Neither mode filters arguments.
+The Linux guest uses Landlock whenever available, even for the lower minimum.
+Only an unsupported probe permits fallback, never an invalid path or an
+installation error. A strict guest stays closed if enforcement is unavailable.
+
+Start, resume and restore do not wait for a confinement RPC. A resident guest
+keeps its installed profile. A new daemon refuses process and file requests
+until the manager delivers the profile through reconciliation or replay.
+VM activation can therefore precede the first successful command. Inspect
+`GET /v1/sandboxes/{id}/guest-config` for `confinement_level` (`rpc_only` or
+`process_tree`). This reports the last matching acknowledgement, not a live lease.
+Neither a running VM nor an access-only `applied` response proves installation.
+Maintenance can finish before first delivery. In that case the managed daemon
+still refuses launches and file requests until desired-state reconciliation
+installs the profile.
+For narrower launches verify the current daemon acknowledgement as described
+above.
+
+Stop submissions with a formerly unknown `confinement` key and drain queued
+creates before upgrading admission or workers. Record their outcomes: even
+a completed request can fail to replay after parsing or fingerprint changes.
+Recover the original operation or sandbox before retrying with a new key.
+Deploy compatible control planes, managers, hosts and guests first. Older
+consumers may ignore the profile. Qualify a dedicated Linux guest on
+Firecracker or Cloud Hypervisor by template name and full
+digest only if every environment twin uses `--require-confinement` across boot,
+restart, restore and guest update. Placement can select another twin of the
+same build, so new twins must meet that contract before becoming eligible.
+Cloud Hypervisor needs an explicit catalog binding to a Linux guest.
+Windows and macOS have no confinement backend, including RPC-only mode.
+The flag requires host configuration, not Landlock. Before enabling a build,
+replace any older donors and base snapshots. Capture them in managed mode
+before the first profile is installed, never from a tenant sandbox. Reserve
+these builds for requests with a profile: a managed guest without one stays
+closed.
+
+Set the same `SPACE_CONFINEMENT_TEMPLATE_BUILDS` list on create executors
+first, then on admission workers. Missing admission configuration skips warm
+reservations. Missing executor configuration rejects even a reserved create.
+To roll back, stop new confined creates, drain queued requests and retire
+confined sandboxes before downgrading any component.
+
+### Narrowing a launch in an embedded service
+
+Call `ExecutionService::restrict_launch` off the async runtime with a second
+complete allowlist, including runtime dependencies. The resulting
+`LaunchRestriction` cannot start a process. Pass it to the same service's
+`start_restricted` to check both executable lists and assign a process ID.
+The child enters both Landlock rulesets. Sibling permissions are unchanged.
+
+Allocate keys service-wide and reuse the same restriction and key for
+retries. Detached output beyond each
+record's guaranteed share competes for the service's byte budget. Keep a
+reader attached for lossless delivery; a lagged cursor is not a reason to
+rerun a command. Use separate services for independent resource budgets.
+
+Without a configured base, construction fails. An RPC-only base requires
+explicit best effort on the launch too: only initial admission is narrowed,
+not what the program can do once started. Check `confinement_level()`.
+Grant paths must be trusted when preparing either profile. This handle
+exposes no filesystem, attach or control methods. Standalone file requests
+still use the service profile; do not give restricted callers the service
+or its file handle.
+
 ## Guest process requirements
 
 - Linux identity workers require `ExecutionServiceConfig::worker_executable`.
@@ -71,8 +292,9 @@ and error evolution, requires a separate crate-level policy before stabilization
   Only child credentials change, before worker threads or command exec. Custom
   entrypoints must dispatch worker mode before starting threads; restricted
   workers reject startup if another thread already exists.
-- The daemon explicitly selects `IdentityPolicy::Guest`, retaining its existing
-  account switching, root authority and executable privilege semantics. Other
+- By default the daemon selects `IdentityPolicy::Guest`, retaining its existing
+  account switching, root authority and executable privilege semantics.
+  On Linux, `--confine` selects `IdentityPolicy::Restricted` instead. Other
   platforms retain Guest/Direct defaults. Restricted is a Linux-only policy;
   neither policy restricts reachable paths or replaces caller-provided isolation.
   Changing policy requires constructing a new execution service. Use a worker

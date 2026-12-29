@@ -275,6 +275,37 @@ and then wait for queued and running forks to finish. An older API refuses a
 retry of a fork that set the window with a 409 rather than replay it, so
 collect those results before rolling back.
 
+## Network policy at fork
+
+Without network-policy fields, a fork inherits the source sandbox's saved
+effective network policy and composes only any `X-Space-Egress-Profiles`
+additions onto it. To replace the target's network policy at fork time without
+changing the source's, include the same network fields create accepts at the top
+level of the fork body:
+
+- `network.policy`: a full `NetworkPolicyV1` JSON object or JSON string, using
+  native replacement semantics (including explicit DNS permissions). Cannot be
+  combined with `network`, `allow_internet_access` (`allowInternetAccess`), or
+  `network.tls_interception`.
+- `allow_internet_access` (`allowInternetAccess`), `network`
+  (`allowOut`/`denyOut`/`allowPublicTraffic`), and `network.tls_interception`
+  (`off`/`on`): translated with the same rules as create.
+
+When a fork replaces the network policy, the target keeps the source's selected
+egress profiles plus any `X-Space-Egress-Profiles` additions and composes the
+full selection (and any cluster TLS interception exemptions) onto the
+replacement policy. The target sandbox's gateway enforces the effective policy
+before `guest_ready` on boot.
+
+Deploy an API, cluster-controller, shim, and sandbox-manager version supporting
+fork network policies to every replica and node before callers send these
+fields. An older API or cluster controller ignores the fields and forks with
+the source's policy, and an older shim omits the policy seed on fork start
+until node reconciliation runs. Before rolling back, stop sending fork
+network-policy fields, let accepted requests finish admission, and wait for
+queued and running forks to finish; an older API refuses a retry of a fork that
+set a network policy with HTTP 409 rather than replaying it.
+
 ## Compatibility contract
 
 ECW supports the E2B-shaped sandbox create, list, inspect, delete, connect,

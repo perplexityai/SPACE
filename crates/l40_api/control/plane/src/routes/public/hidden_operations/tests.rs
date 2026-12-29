@@ -9,7 +9,7 @@ use pplx_space_accounts::OrgId;
 use pplx_space_db_test_fixtures::{SEED_ORG_ID, TestDb, TestDbResult, pg_test_db};
 use pplx_space_feature_flags::{
     AttributeValue, Attributes, FeatureFlagClient, FeatureFlagProvider, ProviderState,
-    SPACE_NATIVE_HIDDEN_OPERATIONS_FLAG, Unresolved,
+    SPACE_NATIVE_HIDDEN_OPERATIONS_FLAG, SPACE_NATIVE_VOLUME_OPERATIONS_FLAG, Unresolved,
 };
 use pplx_space_public_api::{PublicSandboxId, routes::NATIVE_V1_OPERATIONS};
 use pplx_space_sql_locator::sql;
@@ -134,9 +134,19 @@ fn the_router_refuses_a_hidden_operation_no_check_covers() {
     }
 }
 
+#[test]
+fn a_volume_operation_that_is_no_longer_hidden_keeps_its_route_gate() {
+    let mounts: &[&[NativeOperation]] = &[&[native::GET_VOLUME]];
+    assert_eq!(
+        route_gates_marking(mounts, &[native::GET_VOLUME], |_| false),
+        [Some(native::GET_VOLUME)]
+    );
+}
+
 /// A flag backend that opens hidden operations only for `subject`, and only
 /// the operation `operation_id` names.
 struct Targeted {
+    flag: &'static str,
     subject: String,
     operation_id: &'static str,
 }
@@ -152,7 +162,7 @@ impl FeatureFlagProvider for Targeted {
         subject_key: &str,
         attributes: &Attributes,
     ) -> Result<bool, Unresolved> {
-        assert_eq!(flag_key, SPACE_NATIVE_HIDDEN_OPERATIONS_FLAG.key());
+        assert_eq!(flag_key, self.flag);
         Ok(subject_key == self.subject
             && attributes.get("operation_id")
                 == Some(&AttributeValue::String(self.operation_id.to_owned())))
@@ -186,13 +196,14 @@ async fn shared_hidden_path_only_dispatches_and_advertises_enabled_methods() -> 
     state.native_hidden_operations = HiddenOperationsGate::listing(EnabledOrgs::None);
     let only = |operation: NativeOperation| {
         FeatureFlagClient::from_provider(Targeted {
+            flag: SPACE_NATIVE_HIDDEN_OPERATIONS_FLAG.key(),
             subject: org_id.to_string(),
             operation_id: operation.operation_id(),
         })
     };
 
-    // No hidden DELETE exists yet. Use two independent hidden IDs to gate a
-    // synthetic GET/DELETE pair and compare to mounting only visible methods.
+    // Use independent hidden IDs so this dispatch check doesn't depend on
+    // the handlers or the resource's current state.
     let read = axum::routing::get(|| async { "read" });
     let remove = axum::routing::delete(|| async { "removed" });
     let gated = gated_methods(vec![
@@ -276,6 +287,90 @@ async fn shared_hidden_path_only_dispatches_and_advertises_enabled_methods() -> 
                 axum::body::to_bytes(want.into_body(), 65536).await?,
                 "body for {method} with {case}"
             );
+        }
+    }
+    Ok(())
+}
+
+/// The read and the delete of a volume share one path and are hidden apart.
+/// For each set of enabled operations, every method on the item answers as
+/// a router that mounts only the enabled ones: same status, same `Allow`,
+/// same body.
+#[tokio::test]
+async fn volume_methods_match_mounting_only_the_enabled_operations() -> TestDbResult<()> {
+    use super::super::{mount, native_router, volumes};
+    use pplx_space_public_api::PublicVolumeId;
+
+    let db = pg_test_db().await?;
+    let mut state = volumes::tests::volume_test_state(&db, KEY).await?;
+    let id = PublicVolumeId::new();
+    let only = |op: NativeOperation| {
+        FeatureFlagClient::from_provider(Targeted {
+            flag: SPACE_NATIVE_VOLUME_OPERATIONS_FLAG.key(),
+            subject: OrgId::from_uuid(SEED_ORG_ID).to_string(),
+            operation_id: op.operation_id(),
+        })
+    };
+    let get = mount(native::GET_VOLUME, volumes::get_volume);
+    let delete = mount(native::DELETE_VOLUME, volumes::delete_volume);
+    for (case, flags, enabled) in [
+        ("none", FeatureFlagClient::disabled(), vec![]),
+        ("GET", only(native::GET_VOLUME), vec![get.clone()]),
+        ("DELETE", only(native::DELETE_VOLUME), vec![delete.clone()]),
+        (
+            "both",
+            FeatureFlagClient::fixed_bools([(SPACE_NATIVE_VOLUME_OPERATIONS_FLAG.key(), true)]),
+            vec![get, delete],
+        ),
+    ] {
+        state.native_hidden_operations = HiddenOperationsGate::listing(EnabledOrgs::None);
+        state.feature_flags = flags;
+        let actual = app(state.clone());
+        // An empty reference mount takes the ordinary unknown-path fallback.
+        state.feature_flags =
+            FeatureFlagClient::fixed_bools([(SPACE_NATIVE_VOLUME_OPERATIONS_FLAG.key(), true)]);
+        let reference = native_router(state.clone(), enabled);
+        let expected = ROOTS
+            .into_iter()
+            .fold(Router::new(), |router, root| {
+                router.nest(root, reference.clone())
+            })
+            .with_state::<()>(state.clone());
+        for root in ROOTS {
+            let uri = format!("{root}/volumes/{id}");
+            for method in [
+                Method::GET,
+                Method::HEAD,
+                Method::DELETE,
+                Method::POST,
+                Method::PATCH,
+                Method::OPTIONS,
+            ] {
+                let request = || {
+                    Request::builder()
+                        .uri(&uri)
+                        .method(method.clone())
+                        .header("authorization", format!("Bearer {KEY}"))
+                        .header("x-request-id", "req-hidden")
+                        .body(Body::empty())
+                };
+                let got = actual.clone().oneshot(request()?).await?;
+                let want = expected.clone().oneshot(request()?).await?;
+                assert_eq!(got.status(), want.status(), "{root} {method} with {case}");
+                assert_eq!(got.headers()["x-request-id"], "req-hidden");
+                for header in ["allow", "content-type", "x-request-id"] {
+                    assert_eq!(
+                        got.headers().get(header),
+                        want.headers().get(header),
+                        "{header} for {root} {method} with {case}"
+                    );
+                }
+                assert_eq!(
+                    axum::body::to_bytes(got.into_body(), 65536).await?,
+                    axum::body::to_bytes(want.into_body(), 65536).await?,
+                    "body for {root} {method} with {case}"
+                );
+            }
         }
     }
     Ok(())
@@ -530,6 +625,7 @@ type Enabled = fn(Caller, NativeOperation) -> bool;
     Box::new(|_| HiddenOperationsGate::default()),
     Box::new(|federated: OrgId| {
         FeatureFlagClient::from_provider(Targeted {
+            flag: SPACE_NATIVE_HIDDEN_OPERATIONS_FLAG.key(),
             subject: federated.to_string(),
             operation_id: native::LIST_SNAPSHOTS.operation_id(),
         })

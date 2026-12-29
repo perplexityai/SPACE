@@ -905,6 +905,7 @@ impl SpacedHostService {
         };
         Self {
             inner: Arc::new(SpacedHostServiceInner {
+                guest_config: Default::default(),
                 ssh_grant: Default::default(),
                 ssh_host_instance: uuid::Uuid::now_v7(),
                 ssh_listening: Default::default(),

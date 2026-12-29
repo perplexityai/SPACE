@@ -112,6 +112,7 @@ impl RuntimeSupervisorService {
             .map(parse_execution)
             .transpose()?;
         check_caller(Some(&caller))?;
+        let usage = self.usage.clone();
         self.execution_io(move |store| {
             check_caller(Some(&caller))?;
             let current = store.read(sandbox).map_err(store_status)?;
@@ -124,6 +125,7 @@ impl RuntimeSupervisorService {
                 ));
             }
             require_quiescence(sandbox)?;
+            usage.ended(sandbox);
             store.write(sandbox, execution).map_err(store_status)
         })
         .await
@@ -139,6 +141,7 @@ impl RuntimeSupervisorService {
         let lock = self.runtime_lock(sandbox);
         let _guard = await_runtime_lock(lock.write()).await?;
         check_caller(Some(&caller))?;
+        let usage = self.usage.clone();
         self.execution_io(move |store| {
             check_caller(Some(&caller))?;
             if store
@@ -151,6 +154,7 @@ impl RuntimeSupervisorService {
                 ));
             }
             require_quiescence(sandbox)?;
+            usage.ended(sandbox);
             store.remove(sandbox).map_err(store_status)
         })
         .await

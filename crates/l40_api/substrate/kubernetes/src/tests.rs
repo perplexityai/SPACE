@@ -27,6 +27,7 @@ pub(super) mod environment_placement;
 mod leftover_upgrade_pod;
 mod native_pod_failover;
 mod node_instance;
+mod pod_policy_reference;
 mod runtime_upgrade_dispatch;
 mod runtime_upgrade_fixture;
 mod runtime_upgrade_memory_drop;
@@ -6276,9 +6277,9 @@ mod kubernetes_tests {
         insert_unplaced_k8s_sandbox(&pool, sandbox_id, "suspended").await?;
         let mut policy = pplx_space_net_common::NetworkPolicyV1::deny_all();
         policy.tls_interception = pplx_space_net_common::TlsInterception::On;
-        policy.egress.allow = vec![pplx_space_net_common::EgressDestinationV1::Domain(
-            "api.example.test".parse()?,
-        )];
+        policy.egress.allow = vec![
+            pplx_space_net_common::EgressDestinationV1::Domain("api.example.test".parse()?).into(),
+        ];
         policy.egress.forward_rules = vec![pplx_space_net_common::EgressForwardRuleV1 {
             rule_id: "r1".into(),
             destination: pplx_space_net_common::NetworkCredentialDestinationV1::new(
@@ -9183,7 +9184,9 @@ mod kubernetes_tests {
     async fn restore_deferred_on_a_lingering_pod_mints_no_execution() -> Result<(), BoxError> {
         // Arrange: a restore whose prior generation's pod stays after its
         // delete is accepted, as a pod does while its node holds the
-        // teardown. Every attempt must defer until the pod is gone.
+        // teardown. Every attempt must defer until the pod is gone. The pod is
+        // a claimed warm-pool one, the kind the orphaned-restore-pod GC deletes
+        // for a suspended sandbox, so its delete can't reach the wake's pod.
         let db = pplx_space_db_test_fixtures::pg_test_db().await?;
         let pool = db.pool.clone();
         let sandbox_id = SandboxId::new();
@@ -9209,6 +9212,10 @@ mod kubernetes_tests {
                 "name": lingering_pod_name,
                 "namespace": "space",
                 "uid": "lingering-pod-uid",
+                "labels": {
+                    pplx_space_sandbox_pod::SANDBOX_POOL_ROLE_KEY:
+                        pplx_space_sandbox_pod::SANDBOX_POOL_ROLE_WARM
+                },
                 "annotations": {
                     pplx_space_sandbox_pod::SANDBOX_ID_ANNOTATION: sandbox_id.to_string(),
                     SANDBOX_EXECUTION_GENERATION_ANNOTATION: "1"
@@ -11458,6 +11465,7 @@ mod kubernetes_tests {
                         pplx_space_net_common::EgressDestinationV1::Ip(IpAddr::V4(
                             std::net::Ipv4Addr::from(0x0a00_0000 + offset),
                         ))
+                        .into()
                     })
                     .collect(),
                 deny: Vec::new(),
@@ -11553,6 +11561,19 @@ mod kubernetes_tests {
             }
         };
 
+        let store_network_policy_override = |sandbox_id: SandboxId, policy: Option<String>| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query(sql!(
+                    "UPDATE sandboxes SET network_policy_override_json = $1::jsonb WHERE id = $2"
+                ))
+                .bind(policy)
+                .bind(sandbox_id.as_uuid())
+                .execute(&pool)
+                .await
+            }
+        };
+
         let sandbox_id = SandboxId::new();
         insert_unplaced_k8s_sandbox(&pool, sandbox_id, "creating").await?;
         let pod_creates_before = pod_creates();
@@ -11570,6 +11591,14 @@ mod kubernetes_tests {
                     rename_auto_lifecycle_column(
                         "auto_lifecycle_json",
                         "auto_lifecycle_json_unreadable",
+                    )
+                    .await?;
+                }
+                let policy_too_large = matches!(end, CreateEnd::NetworkPolicyAnnotationTooLarge);
+                if policy_too_large {
+                    store_network_policy_override(
+                        sandbox_id,
+                        Some(serde_json::to_string(&oversized_network_policy)?),
                     )
                     .await?;
                 }
@@ -11593,6 +11622,9 @@ mod kubernetes_tests {
                         "auto_lifecycle_json",
                     )
                     .await?;
+                }
+                if policy_too_large {
+                    store_network_policy_override(sandbox_id, None).await?;
                 }
                 if let Ok(outcome) = failed {
                     panic!(

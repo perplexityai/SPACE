@@ -5,7 +5,7 @@
 use super::*;
 use crate::SandboxPodKey;
 use pplx_space_execution_spec::EnvironmentReference;
-use pplx_space_net_common::EffectiveNetworkPolicyRef;
+use pplx_space_net_common::{EffectiveNetworkPolicyRef, EffectiveNetworkPolicyRefScope};
 use pplx_space_substrate_placement::environment_placement::{
     BoundEnvironmentError, pool_pod_environment,
 };
@@ -532,12 +532,14 @@ impl KubernetesSubstrate {
         // future shim Create sees nil NetworkPolicy and sbx-mgr inherits the
         // template default. This is best-effort and fire-and-forget — sbx-mgr's
         // DB already holds the correct policy from the preceding
-        // set_sandbox_network_policy call.
+        // set_sandbox_network_policy call. The patch names the claimed Pod's
+        // UID, so it changes no other Pod; a claim without one sends none.
         if let Some(expected_network_policy_ref) = adopted_network_policy_annotations(
             override_policy.is_some(),
             expected_network_policy_ref.as_ref(),
             &set_policy_response,
-        ) {
+        ) && let Some(pod_uid) = claim.pod_uid.as_ref()
+        {
             use kube::api::{Patch, PatchParams};
             match serde_json::to_string(&effective_policy) {
                 Err(err) => {
@@ -557,6 +559,7 @@ impl KubernetesSubstrate {
                 }
                 Ok(policy_json) => {
                     let patch = adopted_network_policy_patch(
+                        pod_uid,
                         policy_json,
                         network_policy_generation,
                         authority,
@@ -715,8 +718,9 @@ impl KubernetesSubstrate {
 /// written only with a reference, and only when `confirmed`, the answer that
 /// confirmed the adoption's policy, is the template default that reference
 /// names: inherited, at the reference's generation, and with that reference
-/// installed when the gateway reports one. When the template has moved since
-/// the request read it, nothing is written.
+/// installed when the gateway reports one, or else the cluster's policy from
+/// the reference's template. When the template has moved since the request
+/// read it, nothing is written.
 pub(crate) fn adopted_network_policy_annotations<'r>(
     overriding: bool,
     reference: Option<&'r EffectiveNetworkPolicyRef>,
@@ -728,8 +732,12 @@ pub(crate) fn adopted_network_policy_annotations<'r>(
     let reference = reference?;
     let names_reference = confirmed.inherited
         && reference.generation() == Some(confirmed.effective_generation)
-        && (confirmed.applied_policy_ref.is_empty()
-            || confirmed.applied_policy_ref == reference.to_string());
+        && if confirmed.applied_policy_ref.is_empty() {
+            confirmed.authority == PolicyAuthority::Cluster.as_proto_i32()
+                && names_template(reference, &confirmed.source_template)
+        } else {
+            confirmed.applied_policy_ref == reference.to_string()
+        };
     names_reference.then_some(Some(reference))
 }
 
@@ -772,10 +780,26 @@ pub fn adopted_policy_ref_confirmed(
         .is_ok_and(|applied| applied.meets(expected))
 }
 
-/// The merge patch an adopted pod's network-policy annotations get: the
-/// policy, its generation and authority, and the policy reference when there
-/// is one.
+/// Whether `reference` names a policy of `template`.
+fn names_template(reference: &EffectiveNetworkPolicyRef, template: &str) -> bool {
+    let (Some(generation), Some(sha256)) = (reference.generation(), reference.sha256()) else {
+        return false;
+    };
+    EffectiveNetworkPolicyRef::cluster(
+        EffectiveNetworkPolicyRefScope::Template,
+        template,
+        generation,
+        sha256,
+    )
+    .is_ok_and(|named| named == *reference)
+}
+
+/// The merge patch the network-policy annotations of the adopted pod
+/// `pod_uid` get: the policy, its generation and authority, and the policy
+/// reference when there is one. The apiserver refuses it (422) for a pod with
+/// another UID.
 pub(crate) fn adopted_network_policy_patch(
+    pod_uid: &pplx_space_k8s_ids::PodUid,
     policy_json: String,
     network_policy_generation: u64,
     authority: PolicyAuthority,
@@ -800,5 +824,5 @@ pub(crate) fn adopted_network_policy_patch(
             reference.to_string().into(),
         );
     }
-    serde_json::json!({ "metadata": { "annotations": annotations } })
+    serde_json::json!({ "metadata": { "uid": pod_uid.as_str(), "annotations": annotations } })
 }

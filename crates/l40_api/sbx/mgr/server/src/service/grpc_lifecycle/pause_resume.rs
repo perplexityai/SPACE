@@ -314,7 +314,7 @@ impl SandboxManagerService {
             let db = self.db_conn()?;
             let edge = &edges::PAUSE_ROLLBACK;
             match crate::db::update_state_from(&db, &sandbox.id, edge).map(state_write_result) {
-                Ok(Ok(_)) => {}
+                Ok(Ok(_)) => crate::usage_reports::sandbox_started(&sandbox.id),
                 // Guest preparation fails when a concurrent Stop kills the
                 // VM; that Stop, not the preparation, decided the outcome.
                 Ok(Err(rejected)) if superseded(rejected, edge) => {

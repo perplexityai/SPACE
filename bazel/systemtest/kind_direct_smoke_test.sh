@@ -58,13 +58,16 @@ if [[ "${SPACE_SYSTEMTEST_DRY_RUN:-0}" == "1" ]]; then
   exit 0
 fi
 
-repo_root="${SPACE_REPO_ROOT:-${BUILD_WORKSPACE_DIRECTORY:-}}"
-if [[ -z "${repo_root}" || ! -f "${repo_root}/scripts/tests/smoke-kind-typed.sh" ]]; then
-  echo "ERROR: set SPACE_REPO_ROOT to the SPACE repository checkout" >&2
-  exit 1
+cd "${RUNFILES_DIR:?}/_main"
+for tool in kind kubectl grpcurl kind_helm jq python3; do
+  bin="$PWD/bazel/system_tools/$tool/bin"
+  [[ -x "$bin/${tool#kind_}" ]] || { echo "missing pinned tool: $tool" >&2; exit 1; }
+  export PATH="$bin:$PATH"
+done
+export SPACE_TILT_STATE_DIR="${KUBECONFIG%/*}"
+if [[ -f "$SPACE_TILT_STATE_DIR/observability.status" ]]; then
+  export SPACE_KIND_BACKENDS_STATUS="$SPACE_TILT_STATE_DIR/observability.status"
 fi
-
-cd "${repo_root}"
 
 export SPACE_API_URL
 export SPACE_DATA_PLANE_URL
@@ -91,9 +94,7 @@ export SPACE_SMOKE_KIND_ADMIN_TOKEN_FILE="${smoke_tmp}/space-smoke-admin-token"
 (umask 077 && printf '%s\n' "${admin_token}" >"${SPACE_SMOKE_KIND_ADMIN_TOKEN_FILE}")
 export SPACE_SMOKE_KIND_COLD_RECEIPTS="${smoke_tmp}/space-smoke-cold-receipts"
 install -d -m 0700 "${SPACE_SMOKE_KIND_COLD_RECEIPTS}"
-# The rules_systemtest Kind fixture just ran up.sh (a full bootstrap_kind_stack,
-# including image-provenance verification; the plan is the same for both
-# substrates) on this cluster; skip repeating it in space_smoke's suite startup.
+# The fresh fixture already checked live image provenance and deployment modes.
 export SPACE_SMOKE_FIXTURE_VERIFIED=1
 
 smoke_log="${log_dir}/smoke-kind.log"

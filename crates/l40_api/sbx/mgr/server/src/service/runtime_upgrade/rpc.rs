@@ -746,6 +746,7 @@ impl crate::service::SandboxManagerService {
                 // sandbox off it, and this start was decided without it.
                 expected_node_execution: Some(from_execution),
                 refuses_unguarded_forward_rules: false,
+                guarded_pod: None,
             },
         )
         .await

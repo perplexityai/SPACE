@@ -71,6 +71,54 @@ async fn listed_kernels_match_architecture_and_reject_substituted_sources() {
     assert!(source.list(other, Arch::X86_64).await.unwrap().is_empty());
 }
 
+/// Node-ctl asks for each provisionable environment a node is missing, so one
+/// whose kernel the source dropped would keep failing on such nodes.
+#[tokio::test]
+async fn provisionable_environments_are_exactly_those_with_an_install_source() {
+    use pplx_space_node_runtime_core::catalog::CompiledEnvironment;
+
+    let mut sources = KernelSources::default();
+    sources
+        .insert(std::sync::Arc::new(crate::installs::S3KernelSource::new(
+            FIRECRACKER_CI_KERNEL_SOURCE.parse().unwrap(),
+        )))
+        .unwrap();
+    sources
+        .insert(std::sync::Arc::new(
+            CloudHypervisorKernels::new(CLOUD_HYPERVISOR_KERNEL_SOURCE.parse().unwrap()).unwrap(),
+        ))
+        .unwrap();
+    let mut checked = 0;
+    for architecture in [Arch::X86_64, Arch::Aarch64] {
+        for environment in CompiledEnvironment::for_architecture(architecture).unwrap() {
+            // Firmware comes from an operator's local feed, not a built-in source.
+            let Some(kernel) = environment.kernel() else {
+                continue;
+            };
+            let name = environment.name();
+            let source = sources.get(kernel.runtime).expect(name);
+            let release = kernel.runtime_line.as_str().parse().expect(name);
+            // Firecracker's source lists a live bucket. Offline, the build can
+            // show only that the kernel's runtime and release line have a source.
+            if kernel.runtime == RuntimeKind::Firecracker {
+                continue;
+            }
+            let offered = source
+                .list(RuntimeLine::new(kernel.runtime, release), architecture)
+                .await
+                .unwrap()
+                .iter()
+                .any(|listed| {
+                    listed.version.artifact_version() == &kernel.version
+                        && listed.size == kernel.size
+                });
+            assert_eq!(environment.is_provisionable(), offered, "{name}");
+            checked += 1;
+        }
+    }
+    assert!(checked > 0);
+}
+
 #[tokio::test]
 async fn custom_mirror_base_preserves_layout_without_changing_pins() {
     for raw in [
@@ -334,6 +382,23 @@ async fn cold_install_verifies_both_architectures_coexists_with_original_and_fai
         assert!(
             published.path.exists(),
             "rebuilt 7.2.8+-20261125 must publish"
+        );
+        // The source no longer offers the original, but a node holding it can
+        // still verify it and stage it for execution.
+        // The store checks the parent's own ancestors too, so nest it far
+        // enough that all of them belong to this fixture.
+        let cache_parent = node_root.join("execution");
+        std::fs::create_dir(&cache_parent).unwrap();
+        std::fs::set_permissions(
+            &cache_parent,
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )
+        .unwrap();
+        let cache = store.prepare_execution_cache(&cache_parent).unwrap();
+        let staged_original = store.stage_kernel(&orig_pin, &cache).unwrap();
+        assert_eq!(
+            std::fs::read(staged_original.path.join("vmlinux.bin")).unwrap(),
+            orig_bytes
         );
 
         // 2. Fail closed on SHA-256 mismatch (same length, different bytes).
