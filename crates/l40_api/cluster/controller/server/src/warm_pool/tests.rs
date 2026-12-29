@@ -244,6 +244,7 @@ fn reconcile_stage_test_reconciler_inner() -> Reconciler {
         config_reconcile_cursor: AtomicUsize::new(0),
         unscheduled_reap_backoff: Mutex::new(UnscheduledReapBackoffState::default()),
         receipt_backstops: Mutex::new(ReceiptBackstopState::default()),
+        forward_rules_label_ages: Mutex::new(ForwardRulesLabelAges::default()),
         node_group_placement: disabled_node_group_placement(),
         pass_report: Mutex::new(super::PassReport::default()),
         guarded_cluster_policy_writes: pplx_space_policy_authority::GuardedClusterPolicyWrites::Off,
@@ -304,6 +305,7 @@ pub(super) fn reconcile_test_reconciler(
         config_reconcile_cursor: AtomicUsize::new(0),
         unscheduled_reap_backoff: Mutex::new(UnscheduledReapBackoffState::default()),
         receipt_backstops: Mutex::new(ReceiptBackstopState::default()),
+        forward_rules_label_ages: Mutex::new(ForwardRulesLabelAges::default()),
         node_group_placement: disabled_node_group_placement(),
         pass_report: Mutex::new(super::PassReport::default()),
         guarded_cluster_policy_writes: pplx_space_policy_authority::GuardedClusterPolicyWrites::Off,
@@ -890,7 +892,7 @@ fn pod_config_uses_api_compatible_env_defaults() {
 fn slots_to_create_respects_target_refill_and_warming_budget() {
     let config = pool_config(10, 3, 5);
 
-    let create_count = slots_to_create(&config, 4, 6);
+    let create_count = slots_to_create(&config, target_open_slots(&config), 4, 6);
 
     assert_eq!(create_count, 1);
 }
@@ -899,7 +901,7 @@ fn slots_to_create_respects_target_refill_and_warming_budget() {
 fn slots_to_create_stops_when_open_slots_meet_target() {
     let config = pool_config(2, 3, 5);
 
-    let create_count = slots_to_create(&config, 0, 2);
+    let create_count = slots_to_create(&config, target_open_slots(&config), 0, 2);
 
     assert_eq!(create_count, 0);
 }
@@ -909,7 +911,7 @@ fn slots_to_create_stops_when_pool_is_disabled() {
     let mut config = pool_config(10, 3, 5);
     config.enabled = false;
 
-    let create_count = slots_to_create(&config, 0, 0);
+    let create_count = slots_to_create(&config, target_open_slots(&config), 0, 0);
 
     assert_eq!(create_count, 0);
 }
@@ -1134,6 +1136,7 @@ async fn observe_warming_slots_retries_not_started_probe_and_promotes_slot() -> 
         config_reconcile_cursor: AtomicUsize::new(0),
         unscheduled_reap_backoff: Mutex::new(UnscheduledReapBackoffState::default()),
         receipt_backstops: Mutex::new(ReceiptBackstopState::default()),
+        forward_rules_label_ages: Mutex::new(ForwardRulesLabelAges::default()),
         node_group_placement: disabled_node_group_placement(),
         pass_report: Mutex::new(super::PassReport::default()),
         guarded_cluster_policy_writes: pplx_space_policy_authority::GuardedClusterPolicyWrites::Off,
@@ -1281,6 +1284,7 @@ async fn observe_warming_slots_probes_slots_concurrently_within_permit_bound() -
         config_reconcile_cursor: AtomicUsize::new(0),
         unscheduled_reap_backoff: Mutex::new(UnscheduledReapBackoffState::default()),
         receipt_backstops: Mutex::new(ReceiptBackstopState::default()),
+        forward_rules_label_ages: Mutex::new(ForwardRulesLabelAges::default()),
         node_group_placement: disabled_node_group_placement(),
         pass_report: Mutex::new(super::PassReport::default()),
         guarded_cluster_policy_writes: pplx_space_policy_authority::GuardedClusterPolicyWrites::Off,
@@ -1376,6 +1380,7 @@ async fn observe_warming_slots_keeps_young_slot_missing_from_cache() -> TestResu
         config_reconcile_cursor: AtomicUsize::new(0),
         unscheduled_reap_backoff: Mutex::new(UnscheduledReapBackoffState::default()),
         receipt_backstops: Mutex::new(ReceiptBackstopState::default()),
+        forward_rules_label_ages: Mutex::new(ForwardRulesLabelAges::default()),
         node_group_placement: disabled_node_group_placement(),
         pass_report: Mutex::new(super::PassReport::default()),
         guarded_cluster_policy_writes: pplx_space_policy_authority::GuardedClusterPolicyWrites::Off,
@@ -1845,6 +1850,7 @@ fn pool_creating_reconciler(db: &TestDb, store: &WarmPoolStore) -> Reconciler {
         config_reconcile_cursor: AtomicUsize::new(0),
         unscheduled_reap_backoff: Mutex::new(UnscheduledReapBackoffState::default()),
         receipt_backstops: Mutex::new(ReceiptBackstopState::default()),
+        forward_rules_label_ages: Mutex::new(ForwardRulesLabelAges::default()),
         node_group_placement: disabled_node_group_placement(),
         pass_report: Mutex::new(super::PassReport::default()),
         guarded_cluster_policy_writes: pplx_space_policy_authority::GuardedClusterPolicyWrites::Off,

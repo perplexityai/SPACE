@@ -86,6 +86,9 @@ pub(crate) fn unscheduled_warming_slot_timeout_from(env: &EnvConfig<'_>) -> Opti
 pub(super) struct DeferredConfigRefill {
     pub(super) counts_before_create: PoolSlotCounts,
     pub(super) desired_creates: usize,
+    /// Slots beyond the target to build on labeled workers, with the slot
+    /// budget left after every config's `desired_creates`.
+    pub(super) move_creates: usize,
     pub(super) placement: Option<NodeGroupPlacement>,
     pub(super) environment_read_warned: bool,
     pub(super) override_now: Option<Instant>,
@@ -96,12 +99,16 @@ pub(super) struct ObserveWarmingOutcome {
     pub(super) summary: ReconcileSummary,
     pub(super) bound_warming_slots: HashSet<Uuid>,
     pub(super) reaped_unscheduled_slots: usize,
+    /// Slots deleted without becoming ready, other than the ones reaped as
+    /// unschedulable.
+    pub(super) failed_slots: usize,
 }
 
 #[derive(Debug, Default)]
 struct ObserveSingleWarmingSlot {
     summary: ReconcileSummary,
     reaped_unscheduled: bool,
+    failed: bool,
     retired_bound_slot: Option<Uuid>,
 }
 
@@ -112,6 +119,46 @@ struct ObserveSingleWarmingSlot {
 #[derive(Debug, Default)]
 pub(super) struct UnscheduledReapBackoffState {
     by_config: HashMap<Uuid, ConfigUnscheduledBackoff>,
+    moves: HashMap<Uuid, MoveBackoff>,
+}
+
+/// The wait before a moving config builds beyond its target again after its
+/// warming slots were deleted without becoming ready: none after the first
+/// such pass, then the same doubling cooldown as unschedulable reaps.
+#[derive(Debug, Default)]
+pub(super) struct MoveBackoff {
+    failures: u32,
+    until: Option<Instant>,
+}
+
+impl MoveBackoff {
+    /// Takes in one pass's observation of the config's warming slots. A slot
+    /// that became ready ends the wait. Returns whether the config may build
+    /// beyond its target on this pass.
+    pub(super) fn observe(
+        &mut self,
+        promoted: usize,
+        failed: usize,
+        now: Instant,
+        base: Duration,
+        cap: Duration,
+    ) -> bool {
+        if promoted > 0 {
+            *self = Self::default();
+        } else if failed > 0 {
+            self.failures = self.failures.saturating_add(1);
+            self.until = reap_cooldown(self.failures, base, cap).map(|delay| now + delay);
+        }
+        self.until.is_none_or(|until| now >= until)
+    }
+}
+
+/// No cooldown after the first reap, then `base * 2^(n-2)` up to `cap`.
+fn reap_cooldown(consecutive: u32, base: Duration, cap: Duration) -> Option<Duration> {
+    (consecutive > 1).then(|| {
+        base.saturating_mul(1_u32 << (consecutive - 2).min(20))
+            .min(cap)
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -130,9 +177,35 @@ impl Reconciler {
     }
 
     pub(super) fn prune_unscheduled_reap_backoff(&self, active: &HashSet<Uuid>) {
+        let mut state = self.backoff_lock();
+        state.by_config.retain(|id, _| active.contains(id));
+        state.moves.retain(|id, _| active.contains(id));
+    }
+
+    /// Whether a moving config may build beyond its target on this pass; see
+    /// [`MoveBackoff`].
+    pub(super) fn may_build_beyond_target(
+        &self,
+        config_id: Uuid,
+        promoted: usize,
+        failed: usize,
+        now: Instant,
+    ) -> bool {
+        let cap = self.warming_slot_timeout;
+        let base = self
+            .unscheduled_warming_slot_timeout
+            .unwrap_or(cap)
+            .min(cap);
         self.backoff_lock()
-            .by_config
-            .retain(|id, _| active.contains(id));
+            .moves
+            .entry(config_id)
+            .or_default()
+            .observe(promoted, failed, now, base, cap)
+    }
+
+    /// Drops the config's [`MoveBackoff`] when its slots aren't moving.
+    pub(super) fn clear_move_backoff(&self, config_id: Uuid) {
+        self.backoff_lock().moves.remove(&config_id);
     }
 
     pub(super) fn record_unscheduled_reaps(
@@ -232,10 +305,7 @@ impl Reconciler {
         let base = self
             .unscheduled_warming_slot_timeout?
             .min(self.warming_slot_timeout);
-        (consecutive_reaps > 1).then(|| {
-            base.saturating_mul(1_u32 << (consecutive_reaps - 2).min(20))
-                .min(self.warming_slot_timeout)
-        })
+        reap_cooldown(consecutive_reaps, base, self.warming_slot_timeout)
     }
 
     #[cfg(test)]
@@ -314,6 +384,7 @@ impl Reconciler {
                     outcome.summary += slot_outcome.summary;
                     outcome.reaped_unscheduled_slots +=
                         usize::from(slot_outcome.reaped_unscheduled);
+                    outcome.failed_slots += usize::from(slot_outcome.failed);
                     if let Some(id) = slot_outcome.retired_bound_slot {
                         outcome.bound_warming_slots.remove(&id);
                     }
@@ -354,6 +425,7 @@ impl Reconciler {
                     && self.delete_slot_pod(&slot).await?
                 {
                     outcome.summary.deleted_missing_pods += 1;
+                    outcome.failed = true;
                 }
                 return Ok(outcome);
             };
@@ -482,6 +554,7 @@ impl Reconciler {
         if deleted {
             outcome.summary.deleted_unready_pods += 1;
             outcome.reaped_unscheduled |= short_reap;
+            outcome.failed |= !short_reap;
             if !unsched {
                 outcome.retired_bound_slot = Some(slot.id);
             }
@@ -912,17 +985,27 @@ impl Reconciler {
                     "warm pool: capping warming slot creation to remaining worker network-slots"
                 );
             }
-            if granted > 0 {
-                admitted.push((
-                    idx,
-                    entry.config.clone(),
-                    d.clone(),
-                    env,
-                    egress_forward_rules,
-                    granted,
-                ));
+            admitted.push((
+                idx,
+                entry.config.clone(),
+                d.clone(),
+                env,
+                egress_forward_rules,
+                granted,
+            ));
+        }
+        for (_, _, d, env, egress_forward_rules, granted) in &mut admitted {
+            if *egress_forward_rules && d.move_creates > 0 {
+                let req = env.filter(|e| e.required).map(|e| e.reference);
+                *granted += nh.reserve_move_budget(
+                    d.move_creates,
+                    &self.pod_config,
+                    d.placement.as_ref(),
+                    req.as_ref(),
+                );
             }
         }
+        admitted.retain(|(.., granted)| *granted > 0);
         let outcomes = stream::iter(admitted)
             .map(|(idx, cfg, def, env, egress_forward_rules, granted)| {
                 let pods = &pods;
@@ -1047,6 +1130,17 @@ impl Reconciler {
                 Ok(true)
             }
         }
+    }
+
+    /// The excess-slot sweep's read of whether the template's present policy
+    /// has egress forward rules.
+    pub(super) async fn sweep_egress_forward_rules(
+        &self,
+        config: &PoolConfig,
+    ) -> Result<bool, WarmPoolError> {
+        self.read_egress_forward_rules("warm-pool-sweep-template-network-policy", config)
+            .await
+            .map_err(WarmPoolError::from)
     }
 
     /// Whether the template's present policy has egress forward rules; a

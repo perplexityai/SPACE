@@ -39,10 +39,11 @@ use tonic::codegen::http::{Method, Request, StatusCode};
 use crate::env_config::EnvConfig;
 
 use super::node_health::{
-    NodeEvictionScope, NodeHealthSnapshot, UnboundWarmingSlot,
+    FORWARD_RULES_LABEL_WAIT, NodeEvictionScope, NodeHealthSnapshot, UnboundWarmingSlot,
     UnhealthyNodeReason::{self, Cordoned, NotReady},
 };
 use super::probe::{SbxManagerWarmSlotReadyProbe, WARM_SLOT_STARTED_PROBE_TIMEOUT};
+use super::sweeps::{MoveSlot, next_move_delete};
 use super::tests::{
     SPACED_WAIT_READY, TestResult, TestWorkerApi, fill_execution_metadata,
     kubernetes_json_response, pool_pod_config, pool_slot_created_at, reconcile_test_reconciler,
@@ -211,6 +212,9 @@ struct MockKubeFaults {
     conflict_delete_once: AtomicBool,
     not_found_delete_once: AtomicBool,
     ambiguous_post_once: AtomicBool,
+    reject_posts: AtomicBool,
+    /// The UID every Pod name now has: a delete for another UID conflicts.
+    live_pod_uid: Mutex<Option<String>>,
     delete_opts: Mutex<Vec<serde_json::Value>>,
     pod_gets: Mutex<Vec<String>>,
 }
@@ -242,6 +246,11 @@ fn mock_kube_faults(
                     if let Some(f) = &faults {
                         let name = p.rsplit('/').next().unwrap().into();
                         f.pod_gets.lock().unwrap().push(name);
+                        if let Some(uid) = f.live_pod_uid.lock().unwrap().clone() {
+                            let mut pod = Pod::default();
+                            pod.metadata.uid = Some(uid);
+                            return kubernetes_json_response(StatusCode::OK, &pod);
+                        }
                     }
                     Err(format!("unexpected pod GET: {p}").into())
                 }
@@ -249,8 +258,13 @@ fn mock_kube_faults(
                     let name: String = p.rsplit('/').next().unwrap().into();
                     del_s.lock().unwrap().push(name);
                     if let Some(f) = &faults {
-                        let opts = req_json(req).await?;
+                        let opts: serde_json::Value = req_json(req).await?;
+                        let uid = opts["preconditions"]["uid"].as_str().map(str::to_owned);
                         f.delete_opts.lock().unwrap().push(opts);
+                        let live = f.live_pod_uid.lock().unwrap().clone();
+                        if live.is_some() && uid.is_some() && live != uid {
+                            return kube_err(StatusCode::CONFLICT, "Conflict");
+                        }
                         assert!(
                             !f.panic_delete_once.swap(false, Ordering::SeqCst),
                             "simulated delete panic"
@@ -270,6 +284,12 @@ fn mock_kube_faults(
                     {
                         let _ = req_json::<Pod>(req).await?;
                         return kube_err(StatusCode::INTERNAL_SERVER_ERROR, "InternalError");
+                    }
+                    if let Some(f) = &faults
+                        && f.reject_posts.load(Ordering::SeqCst)
+                    {
+                        let _ = req_json::<Pod>(req).await?;
+                        return kube_err(StatusCode::FORBIDDEN, "Forbidden");
                     }
                     record_created_pod(req, &crt_s).await
                 }
@@ -1374,6 +1394,7 @@ async fn reconcile_once_isolates_failed_config_and_conflict_so_healthy_peer_refi
     let def_b = slot_lifecycle::DeferredConfigRefill {
         counts_before_create: PoolSlotCounts::default(),
         desired_creates: 1,
+        move_creates: 0,
         placement: None,
         environment_read_warned: false,
         override_now: None,
@@ -1784,4 +1805,921 @@ async fn queued_unobserved_and_scheduled_warming_slots_wait_for_full_warming_tim
     assert_eq!((se.deleted_missing_pods, se.created_slots), (1, 1));
     assert!(faults.pod_gets.lock().unwrap().is_empty() && !p.open_ids().await?.contains(&s.id));
     Ok(())
+}
+
+/// Sets the template's policy to one with forward rules, or none, at
+/// `generation`.
+async fn set_seeded_template_policy(
+    p: &SeededPool,
+    forward_rules: bool,
+    generation: i64,
+) -> TestResult {
+    let policy = if forward_rules {
+        super::seeded_slot_tests::forward_rule_policy()
+    } else {
+        pplx_space_net_common::NetworkPolicyV1::deny_all()
+    };
+    sqlx::query(sql!(
+        "UPDATE templates
+         SET network_policy_json = $2, network_policy_generation = $3
+         WHERE name = $1"
+    ))
+    .bind(p.tname.as_str())
+    .bind(serde_json::to_value(&policy)?)
+    .bind(generation)
+    .execute(&p.pool)
+    .await?;
+    Ok(())
+}
+
+/// Claims a ready slot of `p`'s shape on `nodes`, as the substrate does.
+async fn claim_on(p: &SeededPool, nodes: &[&str]) -> TestResult<Option<String>> {
+    let nodes: Vec<String> = nodes.iter().map(|node| (*node).to_owned()).collect();
+    let mut tx = p.pool.begin().await?;
+    let claimed = WarmPoolStore::claim_ready_slot_on_nodes(
+        &mut *tx,
+        p.rel_id,
+        VcpuCount::try_from_u32(2)?,
+        MemorySize::mib(1024)?,
+        "space",
+        Uuid::now_v7(),
+        false,
+        Some(&nodes),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(claimed.map(|slot| slot.pod_name))
+}
+
+/// Makes every read of a template's network policy fail until
+/// [`make_policies_readable`].
+async fn make_policies_unreadable(pool: &sqlx::PgPool) -> TestResult {
+    sqlx::query(sql!(
+        "ALTER TABLE templates RENAME COLUMN network_policy_json TO unread_policy"
+    ))
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+async fn make_policies_readable(pool: &sqlx::PgPool) -> TestResult {
+    sqlx::query(sql!(
+        "ALTER TABLE templates RENAME COLUMN unread_policy TO network_policy_json"
+    ))
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Runs one pass over `configs` in order: each config's pass, then the
+/// refills.
+async fn reconcile_pass(
+    reconciler: &Reconciler,
+    configs: &[&PoolConfig],
+    nh: &NodeHealthSnapshot,
+    now: Instant,
+) -> TestResult<Vec<ReconcileSummary>> {
+    let mut results = Vec::new();
+    for (rotated_order, config) in configs.iter().enumerate() {
+        let (summary, deferred) = reconciler
+            .reconcile_config_deferred(config, nh, Some(now))
+            .await?;
+        results.push(telemetry::ConfigReconcileResult {
+            rotated_order,
+            config: (*config).clone(),
+            result: Ok(summary),
+            deferred,
+        });
+    }
+    reconciler.finalize_pass_creates(&mut results, nh).await?;
+    let mut summaries = Vec::new();
+    for entry in results {
+        summaries.push(entry.result?);
+    }
+    Ok(summaries)
+}
+
+/// One pool on `w-old` and `w-new` that a test reconciles pass by pass. The
+/// Pod cache is rebuilt from the open rows before each pass, and warming rows
+/// become ready only through [`Self::promote`].
+struct MoveSim {
+    p: SeededPool,
+    target: usize,
+    /// Whether `w-old` and `w-new` publish the label.
+    labeled: (bool, bool),
+    new_slots: &'static str,
+    /// Nodes of warming slots' Pods; one not listed has no node.
+    placed: BTreeMap<String, &'static str>,
+    unschedulable: bool,
+    /// Whether the Pods of warming slots have failed on `w-new`.
+    failing: bool,
+    now: Instant,
+    reconciler: Reconciler,
+    faults: Arc<MockKubeFaults>,
+    deleted: SharedVec<String>,
+}
+
+/// What one pass deleted and created.
+#[derive(Debug, PartialEq, Eq)]
+struct SimPass {
+    deleted: Vec<String>,
+    created: usize,
+    failed: usize,
+}
+
+impl MoveSim {
+    /// `target` ready slots on `w-old`, forward rules in the policy, and
+    /// `w-new` labeled for the whole wait.
+    async fn new(pool: &sqlx::PgPool, fill: u8, target: usize) -> TestResult<Self> {
+        let p = SeededPool::new(pool, fill).await?;
+        set_seeded_template_policy(&p, true, 3).await?;
+        p.set_target_ready(i32::try_from(target)?).await?;
+        set_pool_max_warming(pool, p.config_id, 10).await?;
+        for n in 0..target {
+            p.ready(&format!("space-sbx-old-{n}"), "w-old").await?;
+        }
+        let faults = Arc::new(MockKubeFaults::default());
+        let (kube, deleted, _) = mock_kube_faults(Some(Arc::clone(&faults)));
+        let mut sim = Self {
+            target,
+            labeled: (false, true),
+            new_slots: "8",
+            placed: BTreeMap::new(),
+            unschedulable: false,
+            failing: false,
+            now: Instant::now(),
+            reconciler: Reconciler {
+                unscheduled_warming_slot_timeout: Some(Duration::from_secs(30)),
+                ..reconcile_test_reconciler(kube, p.store.clone(), pool.clone())
+            },
+            p,
+            faults,
+            deleted,
+        };
+        sim.snapshot(Vec::new());
+        sim.now += FORWARD_RULES_LABEL_WAIT;
+        Ok(sim)
+    }
+
+    fn snapshot(&self, pods: Vec<Pod>) -> NodeHealthSnapshot {
+        let worker = |name: &str, labeled: bool, slots: &str| {
+            let node = wnode_slots(name, false, true, OK, Some(slots));
+            if labeled {
+                forward_rules_labeled(node)
+            } else {
+                node
+            }
+        };
+        let cfg = &self.reconciler.pod_config;
+        let mut snapshot = NodeHealthSnapshot::capture(
+            &node_store_from([
+                worker("w-old", self.labeled.0, "8"),
+                worker("w-new", self.labeled.1, self.new_slots),
+            ]),
+            &pod_cache_from(pods).store,
+            cfg,
+        );
+        snapshot.record_forward_rules_labels(
+            &mut self.reconciler.forward_rules_label_ages.lock().unwrap(),
+            cfg,
+            self.now,
+        );
+        snapshot
+    }
+
+    async fn open(&self) -> TestResult<Vec<PoolSlot>> {
+        Ok(self.p.store.open_slots(self.p.config_id).await?)
+    }
+
+    async fn ready_count(&self) -> TestResult<usize> {
+        let open = self.open().await?;
+        Ok(open
+            .iter()
+            .filter(|slot| slot.state == PoolSlotState::Ready)
+            .count())
+    }
+
+    async fn pods(&self) -> TestResult<Vec<Pod>> {
+        let id = self.p.config_id;
+        Ok(self
+            .open()
+            .await?
+            .iter()
+            .map(|slot| {
+                let name = &slot.pod_name;
+                match (&slot.k8s_node_name, self.placed.get(name)) {
+                    (Some(node), _) => wpod(name, id, node, true),
+                    (None, Some(node)) => wpod_state(name, id, Some(node), "Pending"),
+                    (None, None) if self.failing => wpod_state(name, id, Some("w-new"), "Failed"),
+                    (None, None) if self.unschedulable => wpod_unsched(name, id),
+                    (None, None) => wpod_state(name, id, None, "Pending"),
+                }
+            })
+            .collect())
+    }
+
+    /// Runs one pass, ten seconds after the last, and checks that it left at
+    /// least `min(target, ready before it)` slots ready and at most two open
+    /// beyond the target or what was open before.
+    async fn pass(&mut self) -> TestResult<SimPass> {
+        self.now += Duration::from_secs(10);
+        let (open_before, ready_before) = (self.open().await?.len(), self.ready_count().await?);
+        let pods = self.pods().await?;
+        let snapshot = self.snapshot(pods.clone());
+        self.reconciler.pod_cache = pod_cache_from(pods);
+        self.deleted.lock().unwrap().clear();
+        let config = seeded_pool_config(&self.p.store, self.p.config_id).await;
+        let summaries = reconcile_pass(&self.reconciler, &[&config], &snapshot, self.now).await?;
+        let (open, ready) = (self.open().await?.len(), self.ready_count().await?);
+        assert!(
+            ready >= self.target.min(ready_before),
+            "{ready} ready of {ready_before}"
+        );
+        assert!(
+            open <= (self.target + 2).max(open_before),
+            "{open} open for target {}",
+            self.target
+        );
+        Ok(SimPass {
+            deleted: self.deleted.lock().unwrap().clone(),
+            created: summaries[0].created_slots,
+            failed: summaries[0].failed_required_operations,
+        })
+    }
+
+    /// Makes up to `most` warming slots ready on `w-new`.
+    async fn promote(&self, most: usize) -> TestResult {
+        for slot in self
+            .p
+            .store
+            .warming_slots(self.p.config_id)
+            .await?
+            .iter()
+            .take(most)
+        {
+            let uid = format!("uid-{}", slot.pod_name);
+            self.p
+                .store
+                .mark_slot_ready(slot.id, &uid, "127.0.0.1", "w-new")
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn ready_on(&self, node: &str) -> TestResult<usize> {
+        let open = self.open().await?;
+        Ok(open
+            .iter()
+            .filter(|slot| slot.k8s_node_name.as_deref() == Some(node))
+            .count())
+    }
+}
+
+/// The slots of a forward-rules pool on an unlabeled worker move to the
+/// labeled one: each pass builds up to two slots beyond the target first and
+/// deletes an old slot once a replacement is ready. The pool ends with its
+/// target of slots on the labeled worker and then stays as it is.
+#[tokio::test]
+async fn a_pool_moves_to_the_labeled_worker_replacements_first() -> TestResult {
+    for (fill, target) in [(0x80, 1), (0x81, 2), (0x82, 5)] {
+        let db = pg_test_db().await?;
+        let mut sim = MoveSim::new(&db.pool, fill, target).await?;
+
+        let first = sim.pass().await?;
+        assert_eq!((first.deleted.len(), first.created), (0, target.min(2)));
+
+        let mut deleted = BTreeSet::new();
+        for _ in 0..3 * target {
+            sim.promote(1).await?;
+            deleted.extend(sim.pass().await?.deleted);
+        }
+
+        let old: BTreeSet<_> = (0..target).map(|n| format!("space-sbx-old-{n}")).collect();
+        assert_eq!(deleted, old, "target {target}: only old slots are deleted");
+        assert_eq!(sim.ready_on("w-new").await?, target);
+        let settled = sim.pass().await?;
+        assert_eq!((settled.deleted.len(), settled.created), (0, 0));
+    }
+    Ok(())
+}
+
+/// While no replacement can be made, no old slot is deleted: the API server
+/// rejects the slot Pods, or the policy can't name the reference its Pods
+/// carry. When replacements can be made again, the pool moves.
+#[tokio::test]
+async fn a_pool_keeps_its_slots_while_no_replacement_is_made() -> TestResult {
+    for (fill, rejected) in [(0x83, true), (0x84, false)] {
+        let db = pg_test_db().await?;
+        let mut sim = MoveSim::new(&db.pool, fill, 2).await?;
+        sim.faults.reject_posts.store(rejected, Ordering::SeqCst);
+        if !rejected {
+            set_seeded_template_policy(&sim.p, true, 0).await?;
+        }
+        for _ in 0..4 {
+            let pass = sim.pass().await?;
+            assert_eq!((pass.deleted.len(), pass.created), (0, 0));
+            assert_eq!(sim.ready_on("w-old").await?, 2);
+        }
+
+        sim.faults.reject_posts.store(false, Ordering::SeqCst);
+        set_seeded_template_policy(&sim.p, true, 3).await?;
+        assert_eq!(sim.pass().await?.created, 2, "rejected {rejected}");
+    }
+    Ok(())
+}
+
+/// Replacements that stay unschedulable are reaped and the old slots stay.
+/// Old slots, ready or warming, don't end the refill's cooldown, so
+/// replacements are built again only after it.
+#[tokio::test]
+async fn unschedulable_replacements_are_reaped_and_keep_the_cooldown() -> TestResult {
+    let db = pg_test_db().await?;
+    let mut sim = MoveSim::new(&db.pool, 0x85, 2).await?;
+    sim.unschedulable = true;
+    for _ in 0..2 {
+        assert_eq!(sim.pass().await?.created, 2);
+        for slot in sim.p.store.warming_slots(sim.p.config_id).await? {
+            sim.p.age_slot(slot.id, 60.0).await?;
+        }
+        let reap = sim.pass().await?;
+        assert_eq!((reap.deleted.len(), reap.created), (2, 0));
+        assert_eq!(sim.ready_on("w-old").await?, 2);
+    }
+
+    assert_eq!(sim.pass().await?.created, 0, "in the cooldown");
+    let old_warming = sim.p.warming("space-sbx-old-warming").await?;
+    sim.placed.insert(old_warming.pod_name, "w-old");
+    let pass = sim.pass().await?;
+    assert_eq!((pass.deleted.len(), pass.created), (1, 0));
+    assert_eq!(sim.pass().await?.created, 2, "after the cooldown");
+    Ok(())
+}
+
+/// Replacements whose Pods fail are deleted and the old slots stay. The first
+/// replacements are built again on the next pass, later ones after a wait
+/// that doubles up to the warming timeout.
+#[tokio::test]
+async fn failing_replacements_are_built_again_after_a_growing_wait() -> TestResult {
+    let db = pg_test_db().await?;
+    let mut sim = MoveSim::new(&db.pool, 0x91, 2).await?;
+    sim.failing = true;
+    let mut built_at = Vec::new();
+    for pass_no in 0..60 {
+        let pass = sim.pass().await?;
+        assert_eq!(sim.ready_on("w-old").await?, 2);
+        if pass.created > 0 {
+            built_at.push(pass_no);
+        }
+    }
+    // Passes are ten seconds apart and the first wait is thirty seconds.
+    let gaps: Vec<_> = built_at.windows(2).map(|w| w[1] - w[0]).collect();
+    assert_eq!(gaps, [1, 4, 7, 13, 25]);
+
+    sim.failing = false;
+    sim.now += sim.reconciler.warming_slot_timeout;
+    sim.pass().await?;
+    sim.promote(2).await?;
+    assert_eq!(sim.pass().await?.deleted.len(), 2);
+    assert_eq!(sim.ready_on("w-new").await?, 2);
+    Ok(())
+}
+
+/// A slot that becomes ready ends the wait after failed replacements.
+#[test]
+fn a_ready_replacement_ends_the_wait_after_failed_ones() {
+    let (base, cap) = (Duration::from_secs(30), Duration::from_secs(100));
+    let mut backoff = super::slot_lifecycle::MoveBackoff::default();
+    let now = Instant::now();
+    assert!(backoff.observe(0, 1, now, base, cap));
+    assert!(!backoff.observe(0, 2, now, base, cap));
+    assert!(!backoff.observe(0, 0, now + base / 2, base, cap));
+    assert!(backoff.observe(1, 1, now + base / 2, base, cap));
+    assert!(backoff.observe(0, 1, now + base / 2, base, cap));
+}
+
+/// A forward-rules claim takes each replacement as soon as it is ready. The
+/// old slots stay ready and another replacement is built.
+#[tokio::test]
+async fn a_claimed_replacement_leaves_the_old_slots() -> TestResult {
+    let db = pg_test_db().await?;
+    let mut sim = MoveSim::new(&db.pool, 0x86, 2).await?;
+    assert_eq!(sim.pass().await?.created, 2);
+    for _ in 0..4 {
+        sim.promote(1).await?;
+        assert!(claim_on(&sim.p, &["w-new"]).await?.is_some());
+        let pass = sim.pass().await?;
+        assert_eq!((pass.deleted.len(), pass.created), (0, 1));
+        assert_eq!(sim.ready_on("w-old").await?, 2);
+    }
+    Ok(())
+}
+
+/// When the policy can't be read, a pool that is over its target while its
+/// slots move deletes and builds nothing, and the pass counts a failed
+/// operation. The move goes on once the policy reads again.
+#[tokio::test]
+async fn an_unreadable_policy_pauses_the_move() -> TestResult {
+    let db = pg_test_db().await?;
+    let mut sim = MoveSim::new(&db.pool, 0x87, 2).await?;
+    assert_eq!(sim.pass().await?.created, 2);
+    sim.promote(2).await?;
+    make_policies_unreadable(&db.pool).await?;
+    for _ in 0..2 {
+        assert_eq!(
+            sim.pass().await?,
+            SimPass {
+                deleted: Vec::new(),
+                created: 0,
+                failed: 1
+            }
+        );
+    }
+
+    make_policies_readable(&db.pool).await?;
+    let pass = sim.pass().await?;
+    assert_eq!((pass.deleted.len(), pass.failed), (2, 0));
+    assert_eq!(sim.ready_on("w-new").await?, 2);
+    Ok(())
+}
+
+/// Replacements are warming when either every worker has the label or none
+/// does. The pool goes back to its target and builds nothing more. With the
+/// labels changing on every pass after that, it neither builds nor deletes.
+#[tokio::test]
+async fn a_pool_settles_at_its_target_when_the_labels_change() -> TestResult {
+    for (fill, labeled) in [(0x88, (true, true)), (0x89, (false, false))] {
+        let db = pg_test_db().await?;
+        let mut sim = MoveSim::new(&db.pool, fill, 2).await?;
+        assert_eq!(sim.pass().await?.created, 2);
+        for slot in sim.open().await? {
+            if slot.state == PoolSlotState::Warming {
+                sim.placed.insert(slot.pod_name, "w-new");
+            }
+        }
+
+        sim.labeled = labeled;
+        let trim = sim.pass().await?;
+        assert_eq!((trim.deleted.len(), trim.created), (2, 0), "{labeled:?}");
+        assert_eq!(sim.ready_on("w-old").await?, 2);
+
+        for on in [true, false].into_iter().cycle().take(80) {
+            sim.labeled = if labeled.0 { (on, true) } else { (false, on) };
+            let pass = sim.pass().await?;
+            assert_eq!((pass.deleted.len(), pass.created), (0, 0), "{labeled:?}");
+        }
+    }
+    Ok(())
+}
+
+/// With no labeled worker left, a forward-rules pool over its target deletes
+/// its warming slots before a ready one, though the ready one is newer.
+#[tokio::test]
+async fn an_unlabeled_pool_deletes_warming_slots_before_ready_ones() -> TestResult {
+    let db = pg_test_db().await?;
+    let mut sim = MoveSim::new(&db.pool, 0x8a, 2).await?;
+    sim.pass().await?;
+    sim.promote(1).await?;
+    assert_eq!(sim.pass().await?.deleted.len(), 1);
+    assert_eq!((sim.open().await?.len(), sim.ready_count().await?), (3, 2));
+
+    for slot in sim.p.store.warming_slots(sim.p.config_id).await? {
+        sim.placed.insert(slot.pod_name, "w-new");
+    }
+    sim.labeled = (false, false);
+    assert_eq!(sim.pass().await?.deleted.len(), 1);
+    assert_eq!(sim.ready_count().await?, 2);
+    Ok(())
+}
+
+/// A config with no forward rules, or with no slot on an unlabeled worker,
+/// deletes its warming slots and then its newest ready ones, and builds
+/// nothing. The second doesn't read the policy for it. A pool at its target
+/// ends its refill cooldown.
+#[tokio::test]
+async fn a_pool_that_does_not_move_keeps_its_sweep_order_and_cooldown() -> TestResult {
+    for (fill, forward_rules, labeled) in [(0x8b, false, (false, true)), (0x8c, true, (true, true))]
+    {
+        let db = pg_test_db().await?;
+        let mut sim = MoveSim::new(&db.pool, fill, 2).await?;
+        set_seeded_template_policy(&sim.p, forward_rules, 3).await?;
+        sim.labeled = labeled;
+        for (name, node) in [("space-sbx-a", "w-new"), ("space-sbx-b", "w-old")] {
+            sim.p.ready(name, node).await?;
+        }
+        let warming = sim.p.warming("space-sbx-c").await?;
+        sim.placed.insert(warming.pod_name, "w-new");
+        let config = seeded_pool_config(&sim.p.store, sim.p.config_id).await;
+        let reaped = slot_lifecycle::ObserveWarmingOutcome {
+            reaped_unscheduled_slots: 1,
+            ..Default::default()
+        };
+        sim.reconciler
+            .record_unscheduled_reaps(&config, &reaped, true, sim.now);
+        sim.reconciler.note_warming_slots_created(config.id);
+        sim.reconciler
+            .record_unscheduled_reaps(&config, &reaped, true, sim.now);
+
+        if forward_rules {
+            make_policies_unreadable(&db.pool).await?;
+        }
+        let pass = sim.pass().await?;
+        if forward_rules {
+            make_policies_readable(&db.pool).await?;
+        }
+
+        assert_eq!(
+            pass,
+            SimPass {
+                deleted: ["space-sbx-c", "space-sbx-b", "space-sbx-a"]
+                    .map(str::to_owned)
+                    .to_vec(),
+                created: 0,
+                failed: 0
+            },
+            "forward rules {forward_rules}"
+        );
+        sim.p.clear_open().await?;
+        assert_eq!(sim.pass().await?.created, 2, "the cooldown ended");
+    }
+    Ok(())
+}
+
+/// Replacements take only network slots left after every config's creates, on
+/// workers whose free slots are known: a config ahead in the order builds
+/// none when the next one needs the last free slot, or when the workers don't
+/// report their slots.
+#[tokio::test]
+async fn creates_to_the_target_come_before_replacements() -> TestResult {
+    for (fill, slots, expected) in [
+        (0x8d, Some("1"), (0, 1)),
+        (0x8f, Some("2"), (1, 1)),
+        (0x91, None, (0, 1)),
+    ] {
+        let db = pg_test_db().await?;
+        let sim = MoveSim::new(&db.pool, fill, 1).await?;
+        let other = SeededPool::new(&db.pool, fill + 1).await?;
+        set_seeded_template_policy(&other, true, 3).await?;
+        other.set_target_ready(1).await?;
+        let nodes = [
+            wnode("w-old", false, true, OK),
+            forward_rules_labeled(wnode_slots("w-new", false, true, OK, slots)),
+        ];
+        let pods = pod_cache_from(sim.pods().await?);
+        let cfg = &sim.reconciler.pod_config;
+        let mut snapshot = NodeHealthSnapshot::capture(&node_store_from(nodes), &pods.store, cfg);
+        snapshot.record_forward_rules_labels(
+            &mut sim.reconciler.forward_rules_label_ages.lock().unwrap(),
+            cfg,
+            sim.now,
+        );
+        let reconciler = Reconciler {
+            pod_cache: pods,
+            ..sim.reconciler
+        };
+        let moving = seeded_pool_config(&sim.p.store, sim.p.config_id).await;
+        let filling = seeded_pool_config(&other.store, other.config_id).await;
+
+        let summaries =
+            reconcile_pass(&reconciler, &[&moving, &filling], &snapshot, sim.now).await?;
+
+        assert_eq!(
+            (summaries[0].created_slots, summaries[1].created_slots),
+            expected,
+            "{slots:?} free slots"
+        );
+    }
+    Ok(())
+}
+
+/// The policy loses its forward rules between the config's pass and the
+/// refill, which then builds no replacement.
+#[tokio::test]
+async fn a_policy_without_forward_rules_at_the_refill_builds_no_replacement() -> TestResult {
+    let db = pg_test_db().await?;
+    let mut sim = MoveSim::new(&db.pool, 0x93, 1).await?;
+    let pods = sim.pods().await?;
+    let snapshot = sim.snapshot(pods.clone());
+    sim.reconciler.pod_cache = pod_cache_from(pods);
+    let config = seeded_pool_config(&sim.p.store, sim.p.config_id).await;
+    let (summary, deferred) = sim
+        .reconciler
+        .reconcile_config_deferred(&config, &snapshot, None)
+        .await?;
+    assert!(deferred.as_ref().is_some_and(|d| d.move_creates == 1));
+    set_seeded_template_policy(&sim.p, false, 4).await?;
+    let mut results = [telemetry::ConfigReconcileResult {
+        rotated_order: 0,
+        config,
+        result: Ok(summary),
+        deferred,
+    }];
+
+    sim.reconciler
+        .finalize_pass_creates(&mut results, &snapshot)
+        .await?;
+
+    let [entry] = results;
+    assert_eq!(entry.result?.created_slots, 0);
+    Ok(())
+}
+
+/// The slots held back from replacements cover a Pod outside the warm pool
+/// that had no node when the budget was initialized, whether or not it has
+/// one now, and one created since. A Pod with a node at that time, and a
+/// warm-pool Pod, hold nothing back.
+#[test]
+fn replacements_leave_room_for_pods_outside_the_warm_pool() {
+    let cfg = pool_pod_config();
+    let config_id = Uuid::now_v7();
+    let other = |name: &str, node: Option<&str>| {
+        let mut pod = wpod_state(name, config_id, node, "Pending");
+        pod.metadata.labels = None;
+        pod
+    };
+    type Change = (&'static str, Vec<Pod>, Vec<Pod>, usize);
+    let cases: Vec<Change> = vec![
+        ("no Pods", vec![], vec![], 3),
+        ("no node", vec![other("a", None)], vec![], 2),
+        (
+            "gained a node since",
+            vec![other("a", None)],
+            vec![other("a", Some("w"))],
+            2,
+        ),
+        ("created since", vec![], vec![other("a", None)], 2),
+        (
+            "created with a node since",
+            vec![],
+            vec![other("a", Some("w"))],
+            2,
+        ),
+        (
+            "one of each",
+            vec![other("a", None)],
+            vec![other("a", Some("w")), other("b", None)],
+            1,
+        ),
+        (
+            "had a node",
+            vec![other("a", Some("w"))],
+            vec![other("a", Some("w"))],
+            2,
+        ),
+        (
+            "warm-pool Pod",
+            vec![wpod_state("a", config_id, None, "Pending")],
+            vec![],
+            3,
+        ),
+    ];
+    for (case, at_first, since, expected) in cases {
+        let (store, mut writer) = reflector::store::<SandboxPodView>();
+        writer.apply_watcher_event(&Event::Init);
+        for pod in at_first {
+            writer.apply_watcher_event(&Event::InitApply(SandboxPodView::from(pod)));
+        }
+        writer.apply_watcher_event(&Event::InitDone);
+        let mut ages = ForwardRulesLabelAges::default();
+        let start = Instant::now();
+        let nodes = || {
+            node_store_from([forward_rules_labeled(wnode_slots(
+                "w",
+                false,
+                true,
+                OK,
+                Some("3"),
+            ))])
+        };
+        NodeHealthSnapshot::capture(&nodes(), &store, &cfg)
+            .record_forward_rules_labels(&mut ages, &cfg, start);
+        let mut snapshot = NodeHealthSnapshot::capture(&nodes(), &store, &cfg);
+        snapshot.record_forward_rules_labels(&mut ages, &cfg, start + FORWARD_RULES_LABEL_WAIT);
+        snapshot.reserve_slot_budget(0, &cfg, None, None, true);
+        for pod in since {
+            writer.apply_watcher_event(&Event::Apply(SandboxPodView::from(pod)));
+        }
+
+        assert_eq!(
+            snapshot.reserve_move_budget(5, &cfg, None, None),
+            expected,
+            "{case}"
+        );
+    }
+}
+
+/// The Pod's name was taken by a Pod with another UID before the sweep's
+/// delete. The delete asks for the slot's UID, so the other Pod stays, and
+/// the slot's row is removed.
+#[tokio::test]
+async fn the_move_deletes_only_the_slots_own_pod() -> TestResult {
+    let db = pg_test_db().await?;
+    let mut sim = MoveSim::new(&db.pool, 0x94, 1).await?;
+    sim.pass().await?;
+    sim.promote(1).await?;
+    *sim.faults.live_pod_uid.lock().unwrap() = Some("uid-other".into());
+
+    let pass = sim.pass().await?;
+
+    assert_eq!((pass.deleted.len(), pass.failed), (1, 0));
+    assert_eq!(
+        sim.faults.delete_opts.lock().unwrap()[0]["preconditions"]["uid"],
+        "uid-space-sbx-old-0"
+    );
+    assert_eq!(sim.faults.pod_gets.lock().unwrap().len(), 1);
+    let rows: i64 = sqlx::query_scalar(sql!(
+        "SELECT COUNT(*) FROM kubernetes_pool_slots WHERE pod_name = $1"
+    ))
+    .bind("space-sbx-old-0")
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(rows, 0);
+    Ok(())
+}
+
+/// The pool's open slots as the sweep reads them, with `w-old` unlabeled.
+async fn move_slots(sim: &MoveSim) -> TestResult<Vec<MoveSlot>> {
+    Ok(sim
+        .open()
+        .await?
+        .into_iter()
+        .map(|slot| MoveSlot {
+            old: slot.k8s_node_name.as_deref() == Some("w-old"),
+            long_old: false,
+            uid: slot.pod_uid.clone(),
+            slot,
+        })
+        .collect())
+}
+
+/// A slot claimed after the sweep read the open slots keeps its row and Pod,
+/// and counts as gone: the sweep deletes no other ready slot in its place.
+#[tokio::test]
+async fn a_slot_claimed_before_the_fence_is_not_deleted() -> TestResult {
+    let db = pg_test_db().await?;
+    let mut sim = MoveSim::new(&db.pool, 0x95, 2).await?;
+    sim.pass().await?;
+    sim.promote(1).await?;
+    let slots = move_slots(&sim).await?;
+    let (picked, _) = next_move_delete(&slots, 2, true).expect("one slot is spare");
+    let picked = slots[picked].slot.clone();
+    sqlx::query(sql!(
+        "UPDATE kubernetes_pool_slots
+         SET state = 'claimed', claim_id = $2, claimed_at = NOW()
+         WHERE id = $1"
+    ))
+    .bind(picked.id)
+    .bind(Uuid::now_v7())
+    .execute(&db.pool)
+    .await?;
+    let config = seeded_pool_config(&sim.p.store, sim.p.config_id).await;
+
+    let summary = sim
+        .reconciler
+        .delete_excess_in_move(&config, slots, 2, true)
+        .await?;
+
+    assert_eq!(summary.deleted_excess_slots, 0);
+    assert!(sim.deleted.lock().unwrap().is_empty());
+    assert_eq!(sim.ready_count().await?, 2);
+    Ok(())
+}
+
+/// The policy is read again before each delete after the first, and the sweep
+/// stops when it no longer has forward rules.
+#[tokio::test]
+async fn the_move_stops_deleting_when_the_policy_loses_its_forward_rules() -> TestResult {
+    let db = pg_test_db().await?;
+    let mut sim = MoveSim::new(&db.pool, 0x97, 2).await?;
+    sim.pass().await?;
+    sim.promote(2).await?;
+    let config = seeded_pool_config(&sim.p.store, sim.p.config_id).await;
+    let slots = move_slots(&sim).await?;
+    set_seeded_template_policy(&sim.p, false, 4).await?;
+
+    let summary = sim
+        .reconciler
+        .delete_excess_in_move(&config, slots, 2, true)
+        .await?;
+
+    assert_eq!(summary.deleted_excess_slots, 1);
+    assert_eq!(sim.ready_count().await?, 3);
+    Ok(())
+}
+
+/// A delete that fails counts as a failed operation, and its slot is no
+/// longer open. The next passes finish the move without going below the
+/// target.
+#[tokio::test]
+async fn the_move_goes_on_after_a_failed_delete() -> TestResult {
+    let db = pg_test_db().await?;
+    let mut sim = MoveSim::new(&db.pool, 0x96, 2).await?;
+    sim.pass().await?;
+    sim.promote(2).await?;
+    *sim.faults.live_pod_uid.lock().unwrap() = Some("uid-space-sbx-old-1".into());
+    sim.faults
+        .conflict_delete_once
+        .store(true, Ordering::SeqCst);
+
+    let failed = sim.pass().await?;
+    assert_eq!((failed.deleted.len(), failed.failed), (1, 1));
+    assert_eq!(sim.ready_count().await?, 3);
+
+    *sim.faults.live_pod_uid.lock().unwrap() = None;
+    let second = sim.pass().await?;
+    assert_eq!((second.deleted.len(), second.failed), (1, 0));
+    assert_eq!(sim.ready_on("w-new").await?, 2);
+    Ok(())
+}
+
+/// The order the move deletes in, by which slots are old and ready. Slots are
+/// listed oldest first; `-` marks one whose Pod UID isn't known.
+#[test]
+fn the_move_deletes_old_and_warming_slots_first() {
+    let slots = |spec: &str| -> Vec<MoveSlot> {
+        spec.split_whitespace()
+            .map(|kind| {
+                let mut slot = pool_slot_created_at(OffsetDateTime::now_utc());
+                slot.state = if kind.contains('r') {
+                    PoolSlotState::Ready
+                } else {
+                    PoolSlotState::Warming
+                };
+                MoveSlot {
+                    slot,
+                    old: kind.starts_with('o'),
+                    long_old: false,
+                    uid: (!kind.ends_with('-')).then(|| "uid".to_owned()),
+                }
+            })
+            .collect()
+    };
+    for (spec, target, labeled, expected) in [
+        ("or or nw nw", 2, true, None),
+        ("or or nw nw nw", 2, true, Some(4)),
+        ("or or nr nw", 2, true, Some(1)),
+        ("or nr nw nw", 2, true, Some(3)),
+        ("or nr ow nw", 2, true, Some(2)),
+        ("or ow ow nr", 2, true, Some(2)),
+        ("or ow ow- nr", 2, true, Some(1)),
+        ("or nr nr", 2, true, Some(0)),
+        ("nr nr nr", 2, true, Some(2)),
+        ("or or nw nw", 2, false, Some(3)),
+        ("or or", 2, true, None),
+    ] {
+        assert_eq!(
+            next_move_delete(&slots(spec), target, labeled).map(|(idx, _)| idx),
+            expected,
+            "{spec}, target {target}, labeled worker {labeled}"
+        );
+    }
+}
+
+/// The wait for a worker with or without the label starts over when the label
+/// changes, when a pass does not see the node, and when the node has a new
+/// UID.
+#[test]
+fn the_label_wait_starts_over_when_the_worker_changes() {
+    let cfg = pool_pod_config();
+    let wait = FORWARD_RULES_LABEL_WAIT;
+    let worker = |uid: &str, labeled: bool| {
+        let mut node = wnode("w", false, true, OK);
+        node.metadata.uid = Some(uid.into());
+        if labeled {
+            forward_rules_labeled(node)
+        } else {
+            node
+        }
+    };
+    type Between = fn(&dyn Fn(&str, bool) -> Node) -> Vec<Node>;
+    let cases: [(&str, Between, bool); 4] = [
+        (
+            "seen on every pass",
+            |worker| vec![worker("u1", false)],
+            true,
+        ),
+        ("labeled between", |worker| vec![worker("u1", true)], false),
+        ("not seen between", |_| vec![], false),
+        (
+            "another UID between",
+            |worker| vec![worker("u2", false)],
+            false,
+        ),
+    ];
+    for (case, between, expected) in cases {
+        let start = Instant::now();
+        let mut ages = ForwardRulesLabelAges::default();
+        let mut long = |nodes: Vec<Node>, at: Instant| {
+            let mut snapshot = cap(nodes, &cfg);
+            snapshot.record_forward_rules_labels(&mut ages, &cfg, at);
+            snapshot.is_long_unlabeled_worker("w")
+        };
+        assert!(!long(vec![worker("u1", false)], start));
+        assert!(!long(between(&worker), start + wait / 2));
+        assert_eq!(
+            long(vec![worker("u1", false)], start + wait),
+            expected,
+            "{case}"
+        );
+        assert!(long(vec![worker("u1", false)], start + 2 * wait), "{case}");
+    }
 }
