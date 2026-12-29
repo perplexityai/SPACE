@@ -238,9 +238,8 @@ fn a_pod_build_renders_the_reference_none_or_no_pod() {
 }
 
 /// With emission off, a rule-free policy is built as before: the override,
-/// else the template's policy, else the default, at the generation
-/// `cold_pod_network_policy_generation` gave it, and no Pod renders a
-/// reference.
+/// else the template's policy, else the default, an override at the sandbox's
+/// generation and an inherited policy at 0, and no Pod renders a reference.
 #[test]
 fn with_emission_off_a_rule_free_pod_policy_is_unchanged() {
     let override_free = NetworkPolicyV1::allow_all();
@@ -260,35 +259,28 @@ fn with_emission_off_a_rule_free_pod_policy_is_unchanged() {
             ..complete()
         },
     ];
-    for (case, built, policy, has_override, sandbox_generation) in [
+    for (case, built, policy, generation) in [
         (
             "override",
             override_policy(Off, &override_free, 4),
             &override_free,
-            true,
             4,
         ),
         (
             "template",
             inherited_policy(Off, Some((&template_free, 7))),
             &template_free,
-            false,
-            3,
+            0,
         ),
         (
             "default",
             inherited_policy(Off, None),
             &NetworkPolicyV1::default(),
-            false,
-            3,
+            0,
         ),
     ] {
         assert_eq!(&built.policy, policy, "{case}");
-        assert_eq!(
-            built.generation,
-            crate::cold_pod_network_policy_generation(has_override, sandbox_generation),
-            "{case}"
-        );
+        assert_eq!(built.generation, generation, "{case}");
         for build in builds {
             assert_eq!(
                 built.expected_ref(sandbox_id(), build).unwrap(),

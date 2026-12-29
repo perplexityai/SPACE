@@ -8,6 +8,7 @@ py_library(
     imports = ["."],
     visibility = [
         "//bazel/seed:__subpackages__",
+        "//bazel/usrmerge:__subpackages__",
         "//bazel/worker:__pkg__",
     ],
 )

@@ -59,10 +59,12 @@ pub(super) async fn fork_sandbox(
 ) -> Result<(StatusCode, Json<serde_json::Value>), E2bApiError> {
     let actor = actor.ok_or_else(E2bApiError::unauthorized)?;
     let source_sandbox_id = parse_fork_source_sandbox_id(&source_sandbox_id)?;
+    let network_policy = super::parse_fork_network_policy(&request)?;
     let delete_after_seconds = super::parse_delete_after(request.delete_after)?;
     let request = ForkRequest::from_wire(request.timeout, request.count)
         .map_err(|error| E2bApiError::bad_request(error.to_string()))?
-        .with_delete_after_seconds(delete_after_seconds);
+        .with_delete_after_seconds(delete_after_seconds)
+        .with_network_policy(network_policy);
     let idempotency_key = parse_idempotency_key(&headers)?;
     let store = PublicOperationStore::new(state.pool.clone());
     let federated_owner = super::lifecycle::federated_owner_ref(&federated);
@@ -97,7 +99,7 @@ pub(super) async fn fork_sandbox(
             &store,
             replay_org_id,
             source_sandbox_id,
-            request,
+            &request,
             replay_subject,
             &idempotency_key,
             &egress_profile_additions,
@@ -173,7 +175,7 @@ pub(super) async fn fork_sandbox(
         &store,
         request_owner_org_id,
         source_sandbox_id,
-        request,
+        &request,
         federated_owner.map(|owner| &owner.subject_id),
         &idempotency_key,
         &egress_profile_additions,
@@ -226,7 +228,7 @@ pub(super) async fn fork_sandbox(
                     &store,
                     request_owner_org_id,
                     source_sandbox_id,
-                    request,
+                    &request,
                     federated_owner.map(|owner| &owner.subject_id),
                     &idempotency_key,
                     &egress_profile_additions,

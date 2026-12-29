@@ -2,7 +2,10 @@ load("@rules_go//go:def.bzl", "go_binary", "go_library", "go_test")
 
 go_library(
     name = "plugin_lib",
-    srcs = ["main.go"],
+    srcs = [
+        "main.go",
+        "services.go",
+    ],
     importpath = "github.com/perplexityai/SPACE/bazel/systemtest/plugin",
     visibility = ["//visibility:private"],
     deps = [
@@ -16,7 +19,11 @@ go_library(
 
 go_binary(
     name = "plugin",
-    data = select({
+    data = [
+        "//bazel/systemtest:precreate",
+        "//bazel/systemtest:stack",
+        "//infra/space/observability/charts:packaged_charts",
+    ] + select({
         "@platforms//os:linux": ["//docker:kind_service_image_tarballs"],
         "//conditions:default": [],
     }),
@@ -27,7 +34,10 @@ go_binary(
 
 go_test(
     name = "plugin_test",
-    srcs = ["plugin_test.go"],
+    srcs = [
+        "plugin_test.go",
+        "services_test.go",
+    ],
     embed = [":plugin_lib"],
     deps = [
         "@org_golang_google_grpc//codes",

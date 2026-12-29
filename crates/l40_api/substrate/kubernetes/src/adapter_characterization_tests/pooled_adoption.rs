@@ -610,9 +610,10 @@ mod policy_reference {
     fn rule_bearing_policy() -> NetworkPolicyV1 {
         let mut policy = NetworkPolicyV1::deny_all();
         policy.tls_interception = pplx_space_net_common::TlsInterception::On;
-        policy.egress.allow = vec![pplx_space_net_common::EgressDestinationV1::Domain(
-            "api.example.test".parse().unwrap(),
-        )];
+        policy.egress.allow = vec![
+            pplx_space_net_common::EgressDestinationV1::Domain("api.example.test".parse().unwrap())
+                .into(),
+        ];
         policy.egress.forward_rules = vec![EgressForwardRuleV1 {
             rule_id: "r1".into(),
             destination: NetworkCredentialDestinationV1::new(

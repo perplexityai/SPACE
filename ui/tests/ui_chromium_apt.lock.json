@@ -1,0 +1,997 @@
+{
+  "version": 2,
+  "kind": "distroless-lock",
+  "manifest_sha256": "2a5760d01330dd32d5c6f818910d512ec15d5191fa16052f8ee8b14b38494f63",
+  "mergedusr": false,
+  "sources": [
+    {
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20260401T000000Z"
+      ],
+      "suite": "jammy",
+      "components": [
+        "main",
+        "universe"
+      ],
+      "architectures": [
+        "amd64"
+      ],
+      "indices": [
+        {
+          "path": "dists/jammy/main/binary-amd64/Packages.xz",
+          "sha256": "37cb57f1554cbfa71c5a29ee9ffee18a9a8c1782bb0568e0874b7ff4ce8f9c11",
+          "size": 1394768
+        },
+        {
+          "path": "dists/jammy/universe/binary-amd64/Packages.xz",
+          "sha256": "d29cb24c93fec5f43255706bce7eb46d4779952039d8c68ac1bb14a6f3655ce2",
+          "size": 14090084
+        }
+      ]
+    },
+    {
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20260401T000000Z"
+      ],
+      "suite": "jammy-updates",
+      "components": [
+        "main",
+        "universe"
+      ],
+      "architectures": [
+        "amd64"
+      ],
+      "indices": [
+        {
+          "path": "dists/jammy-updates/main/binary-amd64/Packages.xz",
+          "sha256": "5ccf644b21965d2e4453e6ec987c78bb1b0c27a693705a494caef9f9a293f317",
+          "size": 3327232
+        },
+        {
+          "path": "dists/jammy-updates/universe/binary-amd64/Packages.xz",
+          "sha256": "3709c5cb549ad4709d9d2a0a29709023ed34a690d3d1fa7d5ab6901c7de91bb2",
+          "size": 1260528
+        }
+      ]
+    },
+    {
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20260401T000000Z"
+      ],
+      "suite": "jammy-security",
+      "components": [
+        "main",
+        "universe"
+      ],
+      "architectures": [
+        "amd64"
+      ],
+      "indices": [
+        {
+          "path": "dists/jammy-security/main/binary-amd64/Packages.xz",
+          "sha256": "f29f316797b85ebb53c9490608172a22c067d0502f421603ae59ad088b004735",
+          "size": 3067388
+        },
+        {
+          "path": "dists/jammy-security/universe/binary-amd64/Packages.xz",
+          "sha256": "67cfef42bf5fe5c18242096c0c59da7db793f30f857a362d5a9e179678d8dc09",
+          "size": 1023880
+        }
+      ]
+    }
+  ],
+  "requested": {
+    "amd64": [
+      "jammy-updates/libasound2:amd64=1.2.6.1-1ubuntu1.1",
+      "jammy-updates/libgbm1:amd64=23.2.1-1ubuntu3.1~22.04.3",
+      "jammy-updates/libnss3:amd64=2:3.98-0ubuntu0.22.04.3",
+      "jammy-updates/libudev1:amd64=249.11-0ubuntu3.19",
+      "jammy/fonts-liberation:amd64=1:1.07.4-11",
+      "jammy/libatk-bridge2.0-0:amd64=2.38.0-3",
+      "jammy/libxcomposite1:amd64=1:0.4.5-1build2",
+      "jammy/libxdamage1:amd64=1:1.1.5-2build2",
+      "jammy/libxfixes3:amd64=1:6.0.0-1",
+      "jammy/libxkbcommon0:amd64=1.4.0-1",
+      "jammy/libxrandr2:amd64=2:1.5.2-1build1"
+    ]
+  },
+  "packages": {
+    "jammy-updates/gcc-12-base:amd64=12.3.0-1ubuntu1~22.04.3": {
+      "name": "gcc-12-base",
+      "version": "12.3.0-1ubuntu1~22.04.3",
+      "suite": "jammy-updates",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20260401T000000Z/pool/main/g/gcc-12/gcc-12-base_12.3.0-1ubuntu1~22.04.3_amd64.deb"
+      ],
+      "sha256": "7f9253b7e0976f0526fc21346c73ee006e185a7b2f2f865048ea78a2af55bc8d",
+      "size": 215782,
+      "control": "Package: gcc-12-base\nArchitecture: amd64\nVersion: 12.3.0-1ubuntu1~22.04.3\nMulti-Arch: same\nPriority: required\nSection: libs\nSource: gcc-12\nOrigin: Ubuntu\nMaintainer: Ubuntu Core developers <ubuntu-devel-discuss@lists.ubuntu.com>\nOriginal-Maintainer: Debian GCC Maintainers <debian-gcc@lists.debian.org>\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nInstalled-Size: 272\nBreaks: gnat (<< 7)\nHomepage: http://gcc.gnu.org/\nDescription: GCC, the GNU Compiler Collection (base package)\nTask: minimal, server-minimal\n",
+      "depends_on": []
+    },
+    "jammy-updates/libasound2-data:amd64=1.2.6.1-1ubuntu1.1": {
+      "name": "libasound2-data",
+      "version": "1.2.6.1-1ubuntu1.1",
+      "suite": "jammy-updates",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20260401T000000Z/pool/main/a/alsa-lib/libasound2-data_1.2.6.1-1ubuntu1.1_all.deb"
+      ],
+      "sha256": "485af0a849f4cbedf12fab93a90bce6cb97660e73119b7efdd8cbae0fe7229ab",
+      "size": 19266,
+      "control": "Package: libasound2-data\nArchitecture: all\nVersion: 1.2.6.1-1ubuntu1.1\nMulti-Arch: foreign\nPriority: optional\nSection: libs\nSource: alsa-lib\nOrigin: Ubuntu\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nOriginal-Maintainer: Debian ALSA Maintainers <pkg-alsa-devel@lists.alioth.debian.org>\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nInstalled-Size: 217\nRecommends: alsa-ucm-conf, alsa-topology-conf\nSuggests: alsa-utils\nBreaks: libasound2 (<< 1.2.6.1-1ubuntu1.1)\nReplaces: libasound2 (<< 1.2.6.1-1ubuntu1.1)\nHomepage: https://www.alsa-project.org/\nDescription: Configuration files and profiles for ALSA drivers\nTask: ubuntu-desktop-minimal, ubuntu-desktop, ubuntu-desktop-raspi, kubuntu-desktop, xubuntu-core, xubuntu-desktop, lubuntu-desktop, ubuntustudio-desktop-core, ubuntustudio-desktop, ubuntukylin-desktop, ubuntu-mate-core, ubuntu-mate-desktop, ubuntu-budgie-desktop, ubuntu-budgie-desktop-raspi\n",
+      "depends_on": []
+    },
+    "jammy-updates/libasound2:amd64=1.2.6.1-1ubuntu1.1": {
+      "name": "libasound2",
+      "version": "1.2.6.1-1ubuntu1.1",
+      "suite": "jammy-updates",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20260401T000000Z/pool/main/a/alsa-lib/libasound2_1.2.6.1-1ubuntu1.1_amd64.deb"
+      ],
+      "sha256": "96c2d9758909227c4ccc7bb199ac87c75a0417fa75a784511a2d60744100ccd5",
+      "size": 390716,
+      "control": "Package: libasound2\nArchitecture: amd64\nVersion: 1.2.6.1-1ubuntu1.1\nMulti-Arch: same\nPriority: optional\nSection: libs\nSource: alsa-lib\nOrigin: Ubuntu\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nOriginal-Maintainer: Debian ALSA Maintainers <pkg-alsa-devel@lists.alioth.debian.org>\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nInstalled-Size: 1154\nDepends: libasound2-data (>= 1.2.6.1-1ubuntu1.1), libc6 (>= 2.34)\nSuggests: libasound2-plugins (>= 1.0.24)\nBreaks: alsa-utils (<< 1.2.1)\nHomepage: https://www.alsa-project.org/\nDescription: shared library for ALSA applications\nTask: ubuntu-desktop-minimal, ubuntu-desktop, ubuntu-desktop-raspi, kubuntu-desktop, xubuntu-core, xubuntu-desktop, lubuntu-desktop, ubuntustudio-desktop-core, ubuntustudio-desktop, ubuntukylin-desktop, ubuntu-mate-core, ubuntu-mate-desktop, ubuntu-budgie-desktop, ubuntu-budgie-desktop-raspi\n",
+      "depends_on": [
+        "jammy-updates/libasound2-data:amd64=1.2.6.1-1ubuntu1.1",
+        "jammy-updates/libc6:amd64=2.35-0ubuntu3.13"
+      ]
+    },
+    "jammy-updates/libblkid1:amd64=2.37.2-4ubuntu3.5": {
+      "name": "libblkid1",
+      "version": "2.37.2-4ubuntu3.5",
+      "suite": "jammy-updates",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20260401T000000Z/pool/main/u/util-linux/libblkid1_2.37.2-4ubuntu3.5_amd64.deb"
+      ],
+      "sha256": "f86de1c4bfb2a4f0df82dbd915b4c7f5e8ee2314311e8411b4cbb7f177bb648d",
+      "size": 103068,
+      "control": "Package: libblkid1\nArchitecture: amd64\nVersion: 2.37.2-4ubuntu3.5\nMulti-Arch: same\nPriority: required\nSection: libs\nSource: util-linux\nOrigin: Ubuntu\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nOriginal-Maintainer: util-linux packagers <util-linux@packages.debian.org>\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nInstalled-Size: 323\nDepends: libc6 (>= 2.33)\nHomepage: https://www.kernel.org/pub/linux/utils/util-linux/\nDescription: block device ID library\nTask: minimal, server-minimal\n",
+      "depends_on": [
+        "jammy-updates/libc6:amd64=2.35-0ubuntu3.13"
+      ]
+    },
+    "jammy-updates/libc6:amd64=2.35-0ubuntu3.13": {
+      "name": "libc6",
+      "version": "2.35-0ubuntu3.13",
+      "suite": "jammy-updates",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20260401T000000Z/pool/main/g/glibc/libc6_2.35-0ubuntu3.13_amd64.deb"
+      ],
+      "sha256": "48f29742cb2096895e932c6708dfebb498e1e96f5cb09955edae42beb6f01dfa",
+      "size": 3234640,
+      "control": "Package: libc6\nArchitecture: amd64\nVersion: 2.35-0ubuntu3.13\nMulti-Arch: same\nPriority: required\nSection: libs\nSource: glibc\nOrigin: Ubuntu\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nOriginal-Maintainer: GNU Libc Maintainers <debian-glibc@lists.debian.org>\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nInstalled-Size: 13598\nDepends: libgcc-s1, libcrypt1 (>= 1:4.4.10-10ubuntu4)\nRecommends: libidn2-0 (>= 2.0.5~), libnss-nis, libnss-nisplus\nSuggests: glibc-doc, debconf | debconf-2.0, locales\nBreaks: busybox (<< 1.30.1-6), fakeroot (<< 1.25.3-1.1ubuntu2~), hurd (<< 1:0.9.git20170910-1), ioquake3 (<< 1.36+u20200211.f2c61c1~dfsg-2~), iraf-fitsutil (<< 2018.07.06-4), libgegl-0.4-0 (<< 0.4.18), libtirpc1 (<< 0.2.3), locales (<< 2.35), locales-all (<< 2.35), macs (<< 2.2.7.1-3~), nocache (<< 1.1-1~), nscd (<< 2.35), openarena (<< 0.8.8+dfsg-4~), openssh-server (<< 1:8.2p1-4), r-cran-later (<< 0.7.5+dfsg-2), wcc (<< 0.0.2+dfsg-3)\nReplaces: libc6-amd64\nHomepage: https://www.gnu.org/software/libc/libc.html\nDescription: GNU C Library: Shared libraries\nTask: minimal, server-minimal\nOriginal-Vcs-Browser: https://salsa.debian.org/glibc-team/glibc\nOriginal-Vcs-Git: https://salsa.debian.org/glibc-team/glibc.git\n",
+      "depends_on": [
+        "jammy-updates/libgcc-s1:amd64=12.3.0-1ubuntu1~22.04.3",
+        "jammy/libcrypt1:amd64=1:4.4.27-1"
+      ]
+    },
+    "jammy-updates/libcap2:amd64=1:2.44-1ubuntu0.22.04.2": {
+      "name": "libcap2",
+      "version": "1:2.44-1ubuntu0.22.04.2",
+      "suite": "jammy-updates",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20260401T000000Z/pool/main/libc/libcap2/libcap2_2.44-1ubuntu0.22.04.2_amd64.deb"
+      ],
+      "sha256": "e7becc8e05744d9459c78c92e5b48decaf067b5bd641b80015d6d0789149f00a",
+      "size": 18252,
+      "control": "Package: libcap2\nArchitecture: amd64\nVersion: 1:2.44-1ubuntu0.22.04.2\nMulti-Arch: same\nPriority: required\nSection: libs\nOrigin: Ubuntu\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nOriginal-Maintainer: Christian Kastner <ckk@debian.org>\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nInstalled-Size: 65\nDepends: libc6 (>= 2.33)\nHomepage: https://sites.google.com/site/fullycapable/\nDescription: POSIX 1003.1e capabilities (library)\nTask: minimal, server-minimal\n",
+      "depends_on": [
+        "jammy-updates/libc6:amd64=2.35-0ubuntu3.13"
+      ]
+    },
+    "jammy-updates/libdbus-1-3:amd64=1.12.20-2ubuntu4.1": {
+      "name": "libdbus-1-3",
+      "version": "1.12.20-2ubuntu4.1",
+      "suite": "jammy-updates",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20260401T000000Z/pool/main/d/dbus/libdbus-1-3_1.12.20-2ubuntu4.1_amd64.deb"
+      ],
+      "sha256": "6a5171696c3b05aca273d637d9c0501c8033fda64a971e09fd545bc1ab72ca1e",
+      "size": 188562,
+      "control": "Package: libdbus-1-3\nArchitecture: amd64\nVersion: 1.12.20-2ubuntu4.1\nMulti-Arch: same\nPriority: important\nSection: libs\nSource: dbus\nOrigin: Ubuntu\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nOriginal-Maintainer: Utopia Maintenance Team <pkg-utopia-maintainers@lists.alioth.debian.org>\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nInstalled-Size: 457\nDepends: libc6 (>= 2.34), libsystemd0\nRecommends: dbus\nBreaks: dbus (<< 1.9.16-1~)\nHomepage: https://dbus.freedesktop.org/\nDescription: simple interprocess messaging system (library)\nTask: minimal, server-minimal\n",
+      "depends_on": [
+        "jammy-updates/libc6:amd64=2.35-0ubuntu3.13",
+        "jammy-updates/libsystemd0:amd64=249.11-0ubuntu3.19"
+      ]
+    },
+    "jammy-updates/libdrm-common:amd64=2.4.113-2~ubuntu0.22.04.1": {
+      "name": "libdrm-common",
+      "version": "2.4.113-2~ubuntu0.22.04.1",
+      "suite": "jammy-updates",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20260401T000000Z/pool/main/libd/libdrm/libdrm-common_2.4.113-2~ubuntu0.22.04.1_all.deb"
+      ],
+      "sha256": "35a306712d8b15b30c42ecd73ec087813eb01c0b3125dc8f7ca2b5134e133522",
+      "size": 5450,
+      "control": "Package: libdrm-common\nArchitecture: all\nVersion: 2.4.113-2~ubuntu0.22.04.1\nMulti-Arch: foreign\nPriority: standard\nSection: libs\nSource: libdrm\nOrigin: Ubuntu\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nOriginal-Maintainer: Debian X Strike Force <debian-x@lists.debian.org>\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nInstalled-Size: 45\nHomepage: https://cgit.freedesktop.org/mesa/drm/\nDescription: Userspace interface to kernel DRM services -- common files\nTask: standard, server-minimal\n",
+      "depends_on": []
+    },
+    "jammy-updates/libdrm2:amd64=2.4.113-2~ubuntu0.22.04.1": {
+      "name": "libdrm2",
+      "version": "2.4.113-2~ubuntu0.22.04.1",
+      "suite": "jammy-updates",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20260401T000000Z/pool/main/libd/libdrm/libdrm2_2.4.113-2~ubuntu0.22.04.1_amd64.deb"
+      ],
+      "sha256": "555925f1caedfd98d89bae3bc11b4fe3401c2c4817dbbafcab25e1144582e946",
+      "size": 38106,
+      "control": "Package: libdrm2\nArchitecture: amd64\nVersion: 2.4.113-2~ubuntu0.22.04.1\nMulti-Arch: same\nPriority: standard\nSection: libs\nSource: libdrm\nOrigin: Ubuntu\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nOriginal-Maintainer: Debian X Strike Force <debian-x@lists.debian.org>\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nInstalled-Size: 128\nDepends: libdrm-common (>= 2.4.113-2~ubuntu0.22.04.1), libc6 (>= 2.33)\nHomepage: https://cgit.freedesktop.org/mesa/drm/\nDescription: Userspace interface to kernel DRM services -- runtime\nTask: standard, server-minimal\n",
+      "depends_on": [
+        "jammy-updates/libc6:amd64=2.35-0ubuntu3.13",
+        "jammy-updates/libdrm-common:amd64=2.4.113-2~ubuntu0.22.04.1"
+      ]
+    },
+    "jammy-updates/libexpat1:amd64=2.4.7-1ubuntu0.7": {
+      "name": "libexpat1",
+      "version": "2.4.7-1ubuntu0.7",
+      "suite": "jammy-updates",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20260401T000000Z/pool/main/e/expat/libexpat1_2.4.7-1ubuntu0.7_amd64.deb"
+      ],
+      "sha256": "a538ba8ea04ac4011337e99f77a8f3387ddef2909b8a83a58d9662d8715df4cd",
+      "size": 92136,
+      "control": "Package: libexpat1\nArchitecture: amd64\nVersion: 2.4.7-1ubuntu0.7\nMulti-Arch: same\nPriority: important\nSection: libs\nSource: expat\nOrigin: Ubuntu\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nOriginal-Maintainer: Laszlo Boszormenyi (GCS) <gcs@debian.org>\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nInstalled-Size: 433\nDepends: libc6 (>= 2.25)\nHomepage: https://libexpat.github.io/\nDescription: XML parsing C library - runtime library\nTask: minimal, server-minimal\n",
+      "depends_on": [
+        "jammy-updates/libc6:amd64=2.35-0ubuntu3.13"
+      ]
+    },
+    "jammy-updates/libgbm1:amd64=23.2.1-1ubuntu3.1~22.04.3": {
+      "name": "libgbm1",
+      "version": "23.2.1-1ubuntu3.1~22.04.3",
+      "suite": "jammy-updates",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20260401T000000Z/pool/main/m/mesa/libgbm1_23.2.1-1ubuntu3.1~22.04.3_amd64.deb"
+      ],
+      "sha256": "ac2ccbd5cb1cb1630da8281e8b5af280b14ecd31a0b06f1e591864704565cc3e",
+      "size": 33526,
+      "control": "Package: libgbm1\nArchitecture: amd64\nVersion: 23.2.1-1ubuntu3.1~22.04.3\nMulti-Arch: same\nPriority: optional\nSection: libs\nSource: mesa\nOrigin: Ubuntu\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nOriginal-Maintainer: Debian X Strike Force <debian-x@lists.debian.org>\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nInstalled-Size: 148\nDepends: libc6 (>= 2.34), libdrm2 (>= 2.4.75), libexpat1 (>= 2.0.1), libwayland-server0 (>= 1.15.0), libxcb-randr0\nHomepage: https://mesa3d.org/\nDescription: generic buffer management API -- runtime\nTask: ubuntu-desktop-minimal, ubuntu-desktop, ubuntu-desktop-raspi, kubuntu-desktop, xubuntu-core, xubuntu-desktop, lubuntu-desktop, ubuntustudio-desktop-core, ubuntustudio-desktop, ubuntukylin-desktop, ubuntu-mate-core, ubuntu-mate-desktop, ubuntu-budgie-desktop, ubuntu-budgie-desktop-raspi\n",
+      "depends_on": [
+        "jammy-updates/libc6:amd64=2.35-0ubuntu3.13",
+        "jammy-updates/libdrm2:amd64=2.4.113-2~ubuntu0.22.04.1",
+        "jammy-updates/libexpat1:amd64=2.4.7-1ubuntu0.7",
+        "jammy-updates/libwayland-server0:amd64=1.20.0-1ubuntu0.1",
+        "jammy/libxcb-randr0:amd64=1.14-3ubuntu3"
+      ]
+    },
+    "jammy-updates/libgcc-s1:amd64=12.3.0-1ubuntu1~22.04.3": {
+      "name": "libgcc-s1",
+      "version": "12.3.0-1ubuntu1~22.04.3",
+      "suite": "jammy-updates",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20260401T000000Z/pool/main/g/gcc-12/libgcc-s1_12.3.0-1ubuntu1~22.04.3_amd64.deb"
+      ],
+      "sha256": "d383e642d83263147f7b4b69fb92cf1036e5246c6be3accf10b77f986684589a",
+      "size": 53896,
+      "control": "Package: libgcc-s1\nArchitecture: amd64\nVersion: 12.3.0-1ubuntu1~22.04.3\nMulti-Arch: same\nPriority: required\nSection: libs\nSource: gcc-12\nOrigin: Ubuntu\nMaintainer: Ubuntu Core developers <ubuntu-devel-discuss@lists.ubuntu.com>\nOriginal-Maintainer: Debian GCC Maintainers <debian-gcc@lists.debian.org>\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nInstalled-Size: 140\nProvides: libgcc1 (= 1:12.3.0-1ubuntu1~22.04.3)\nDepends: gcc-12-base (= 12.3.0-1ubuntu1~22.04.3), libc6 (>= 2.35)\nReplaces: libgcc1 (<< 1:10)\nHomepage: http://gcc.gnu.org/\nDescription: GCC support library\nTask: minimal, server-minimal\n",
+      "depends_on": [
+        "jammy-updates/gcc-12-base:amd64=12.3.0-1ubuntu1~22.04.3",
+        "jammy-updates/libc6:amd64=2.35-0ubuntu3.13"
+      ]
+    },
+    "jammy-updates/libglib2.0-0:amd64=2.72.4-0ubuntu2.9": {
+      "name": "libglib2.0-0",
+      "version": "2.72.4-0ubuntu2.9",
+      "suite": "jammy-updates",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20260401T000000Z/pool/main/g/glib2.0/libglib2.0-0_2.72.4-0ubuntu2.9_amd64.deb"
+      ],
+      "sha256": "aeae7e349026617aa2a5109257631589646c8890996da1778115ac57c840f6fc",
+      "size": 1467084,
+      "control": "Package: libglib2.0-0\nArchitecture: amd64\nVersion: 2.72.4-0ubuntu2.9\nMulti-Arch: same\nPriority: important\nSection: libs\nSource: glib2.0\nOrigin: Ubuntu\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nOriginal-Maintainer: Debian GNOME Maintainers <pkg-gnome-maintainers@lists.alioth.debian.org>\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nInstalled-Size: 4095\nDepends: libc6 (>= 2.34), libffi8 (>= 3.4), libmount1 (>= 2.35.2-7~), libpcre3, libselinux1 (>= 3.1~), zlib1g (>= 1:1.2.2)\nRecommends: libglib2.0-data, shared-mime-info, xdg-user-dirs\nBreaks: gimp (<< 2.10.14-3~), glib-networking-tests (<< 2.70.0~), gnome-keyring (<< 40.0-3~), gnome-shell (<< 42.9-0ubuntu2.1~), libgirepository-1.0-1 (<< 1.62.0-4~), libgladeui-2-6 (<< 3.22.2), libsoup2.4-tests (<< 2.72.0-3~)\nHomepage: https://wiki.gnome.org/Projects/GLib\nDescription: GLib library of C routines\nTask: minimal, server-minimal\n",
+      "depends_on": [
+        "jammy-updates/libc6:amd64=2.35-0ubuntu3.13",
+        "jammy-updates/libmount1:amd64=2.37.2-4ubuntu3.5",
+        "jammy-updates/libpcre3:amd64=2:8.39-13ubuntu0.22.04.1",
+        "jammy-updates/zlib1g:amd64=1:1.2.11.dfsg-2ubuntu9.2",
+        "jammy/libffi8:amd64=3.4.2-4",
+        "jammy/libselinux1:amd64=3.3-1build2"
+      ]
+    },
+    "jammy-updates/libmount1:amd64=2.37.2-4ubuntu3.5": {
+      "name": "libmount1",
+      "version": "2.37.2-4ubuntu3.5",
+      "suite": "jammy-updates",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20260401T000000Z/pool/main/u/util-linux/libmount1_2.37.2-4ubuntu3.5_amd64.deb"
+      ],
+      "sha256": "e5167d2921ee0644c0a1e16b959df7ea54a937ff63911abf098203a161575d57",
+      "size": 121986,
+      "control": "Package: libmount1\nArchitecture: amd64\nVersion: 2.37.2-4ubuntu3.5\nMulti-Arch: same\nPriority: required\nSection: libs\nSource: util-linux\nOrigin: Ubuntu\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nOriginal-Maintainer: util-linux packagers <util-linux@packages.debian.org>\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nInstalled-Size: 382\nDepends: libblkid1 (>= 2.17.2), libc6 (>= 2.34), libselinux1 (>= 3.1~)\nSuggests: cryptsetup-bin\nHomepage: https://www.kernel.org/pub/linux/utils/util-linux/\nDescription: device mounting library\nTask: minimal, server-minimal\n",
+      "depends_on": [
+        "jammy-updates/libblkid1:amd64=2.37.2-4ubuntu3.5",
+        "jammy-updates/libc6:amd64=2.35-0ubuntu3.13",
+        "jammy/libselinux1:amd64=3.3-1build2"
+      ]
+    },
+    "jammy-updates/libnspr4:amd64=2:4.35-0ubuntu0.22.04.1": {
+      "name": "libnspr4",
+      "version": "2:4.35-0ubuntu0.22.04.1",
+      "suite": "jammy-updates",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20260401T000000Z/pool/main/n/nspr/libnspr4_4.35-0ubuntu0.22.04.1_amd64.deb"
+      ],
+      "sha256": "b3c96e4a61675c87f8d9655109346748847d859abc95f20493159d06b5aa30ef",
+      "size": 119208,
+      "control": "Package: libnspr4\nArchitecture: amd64\nVersion: 2:4.35-0ubuntu0.22.04.1\nMulti-Arch: same\nPriority: optional\nSection: libs\nSource: nspr\nOrigin: Ubuntu\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nOriginal-Maintainer: Maintainers of Mozilla-related packages <team+pkg-mozilla@tracker.debian.org>\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nInstalled-Size: 314\nDepends: libc6 (>= 2.34)\nHomepage: http://www.mozilla.org/projects/nspr/\nDescription: NetScape Portable Runtime Library\nTask: print-server, ubuntu-desktop-minimal, ubuntu-desktop, cloud-image, ubuntu-desktop-raspi, server, ubuntu-server-raspi, kubuntu-desktop, xubuntu-core, xubuntu-desktop, lubuntu-desktop, ubuntustudio-desktop-core, ubuntustudio-desktop, ubuntukylin-desktop, ubuntu-mate-core, ubuntu-mate-desktop, ubuntu-budgie-desktop, ubuntu-budgie-desktop-raspi\n",
+      "depends_on": [
+        "jammy-updates/libc6:amd64=2.35-0ubuntu3.13"
+      ]
+    },
+    "jammy-updates/libnss3:amd64=2:3.98-0ubuntu0.22.04.3": {
+      "name": "libnss3",
+      "version": "2:3.98-0ubuntu0.22.04.3",
+      "suite": "jammy-updates",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20260401T000000Z/pool/main/n/nss/libnss3_3.98-0ubuntu0.22.04.3_amd64.deb"
+      ],
+      "sha256": "c293e2259e606b40680dee472ac5cf86ca80e6da9db631d7b4f5cb337a2f9b9e",
+      "size": 1347212,
+      "control": "Package: libnss3\nArchitecture: amd64\nVersion: 2:3.98-0ubuntu0.22.04.3\nMulti-Arch: same\nPriority: optional\nSection: libs\nSource: nss\nOrigin: Ubuntu\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nOriginal-Maintainer: Maintainers of Mozilla-related packages <team+pkg-mozilla@tracker.debian.org>\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nInstalled-Size: 4008\nDepends: libc6 (>= 2.34), libnspr4 (>= 2:4.34), libsqlite3-0 (>= 3.5.9)\nConflicts: libnss3-1d (<< 2:3.13.4-2)\nHomepage: http://www.mozilla.org/projects/security/pki/nss/\nDescription: Network Security Service libraries\nTask: print-server, ubuntu-desktop-minimal, ubuntu-desktop, cloud-image, ubuntu-desktop-raspi, server, ubuntu-server-raspi, kubuntu-desktop, xubuntu-core, xubuntu-desktop, lubuntu-desktop, ubuntustudio-desktop-core, ubuntustudio-desktop, ubuntukylin-desktop, ubuntu-mate-core, ubuntu-mate-desktop, ubuntu-budgie-desktop, ubuntu-budgie-desktop-raspi\n",
+      "depends_on": [
+        "jammy-updates/libc6:amd64=2.35-0ubuntu3.13",
+        "jammy-updates/libnspr4:amd64=2:4.35-0ubuntu0.22.04.1",
+        "jammy-updates/libsqlite3-0:amd64=3.37.2-2ubuntu0.5"
+      ]
+    },
+    "jammy-updates/libpcre2-8-0:amd64=10.39-3ubuntu0.1": {
+      "name": "libpcre2-8-0",
+      "version": "10.39-3ubuntu0.1",
+      "suite": "jammy-updates",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20260401T000000Z/pool/main/p/pcre2/libpcre2-8-0_10.39-3ubuntu0.1_amd64.deb"
+      ],
+      "sha256": "01a5a74f3d305cad32fffffdc200c2a92fd8e5a01bff97de76ac598fb444d53e",
+      "size": 220512,
+      "control": "Package: libpcre2-8-0\nArchitecture: amd64\nVersion: 10.39-3ubuntu0.1\nMulti-Arch: same\nPriority: required\nSection: libs\nSource: pcre2\nOrigin: Ubuntu\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nOriginal-Maintainer: Matthew Vernon <matthew@debian.org>\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nInstalled-Size: 621\nDepends: libc6 (>= 2.14)\nHomepage: https://pcre.org/\nDescription: New Perl Compatible Regular Expression Library- 8 bit runtime files\nTask: minimal, server-minimal\n",
+      "depends_on": [
+        "jammy-updates/libc6:amd64=2.35-0ubuntu3.13"
+      ]
+    },
+    "jammy-updates/libpcre3:amd64=2:8.39-13ubuntu0.22.04.1": {
+      "name": "libpcre3",
+      "version": "2:8.39-13ubuntu0.22.04.1",
+      "suite": "jammy-updates",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20260401T000000Z/pool/main/p/pcre3/libpcre3_8.39-13ubuntu0.22.04.1_amd64.deb"
+      ],
+      "sha256": "0d1eb051047eb0c637c893f618f45e1d419863bfa3bc821897ee05ad418ba22e",
+      "size": 245530,
+      "control": "Package: libpcre3\nArchitecture: amd64\nVersion: 2:8.39-13ubuntu0.22.04.1\nMulti-Arch: same\nPriority: required\nSection: libs\nSource: pcre3\nOrigin: Ubuntu\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nOriginal-Maintainer: Matthew Vernon <matthew@debian.org>\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nInstalled-Size: 683\nDepends: libc6 (>= 2.14)\nConflicts: libpcre3-dev (<= 4.3-3)\nBreaks: approx (<< 4.4-1~), cduce (<< 0.5.3-2~), cmigrep (<< 1.5-7~), galax (<< 1.1-7~), libpcre-ocaml (<< 6.0.1~), liquidsoap (<< 0.9.2-3~), ocsigen (<< 1.3.3-1~)\nDescription: Old Perl 5 Compatible Regular Expression Library - runtime files\nTask: minimal, server-minimal\n",
+      "depends_on": [
+        "jammy-updates/libc6:amd64=2.35-0ubuntu3.13"
+      ]
+    },
+    "jammy-updates/libsqlite3-0:amd64=3.37.2-2ubuntu0.5": {
+      "name": "libsqlite3-0",
+      "version": "3.37.2-2ubuntu0.5",
+      "suite": "jammy-updates",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20260401T000000Z/pool/main/s/sqlite3/libsqlite3-0_3.37.2-2ubuntu0.5_amd64.deb"
+      ],
+      "sha256": "451c2d8b3d715b21c5f29f3adaf8720e9851af03f6770705fd6c3c634dd8a8bb",
+      "size": 643162,
+      "control": "Package: libsqlite3-0\nArchitecture: amd64\nVersion: 3.37.2-2ubuntu0.5\nMulti-Arch: same\nPriority: important\nSection: libs\nSource: sqlite3\nOrigin: Ubuntu\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nOriginal-Maintainer: Laszlo Boszormenyi (GCS) <gcs@debian.org>\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nInstalled-Size: 1603\nDepends: libc6 (>= 2.34)\nBreaks: python-migrate (<< 0.11.0-4~), python3-migrate (<< 0.11.0-4~)\nHomepage: https://www.sqlite.org/\nDescription: SQLite 3 shared library\nTask: minimal, server-minimal\n",
+      "depends_on": [
+        "jammy-updates/libc6:amd64=2.35-0ubuntu3.13"
+      ]
+    },
+    "jammy-updates/libsystemd0:amd64=249.11-0ubuntu3.19": {
+      "name": "libsystemd0",
+      "version": "249.11-0ubuntu3.19",
+      "suite": "jammy-updates",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20260401T000000Z/pool/main/s/systemd/libsystemd0_249.11-0ubuntu3.19_amd64.deb"
+      ],
+      "sha256": "55a7268418e751670641b7679cddfeb981db9e53b9efc794659fdace8c05880b",
+      "size": 317146,
+      "control": "Package: libsystemd0\nArchitecture: amd64\nVersion: 249.11-0ubuntu3.19\nMulti-Arch: same\nPriority: required\nSection: libs\nSource: systemd\nOrigin: Ubuntu\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nOriginal-Maintainer: Debian systemd Maintainers <pkg-systemd-maintainers@lists.alioth.debian.org>\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nInstalled-Size: 997\nPre-Depends: libc6 (>= 2.34), libcap2 (>= 1:2.24-9~), libgcrypt20 (>= 1.9.0), liblz4-1 (>= 0.0~r122), liblzma5 (>= 5.1.1alpha+20120614), libzstd1 (>= 1.4.0)\nHomepage: https://www.freedesktop.org/wiki/Software/systemd\nDescription: systemd utility library\nTask: minimal, server-minimal\n",
+      "depends_on": [
+        "jammy-updates/libc6:amd64=2.35-0ubuntu3.13",
+        "jammy-updates/libcap2:amd64=1:2.44-1ubuntu0.22.04.2",
+        "jammy/libgcrypt20:amd64=1.9.4-3ubuntu3",
+        "jammy/liblz4-1:amd64=1.9.3-2build2",
+        "jammy/liblzma5:amd64=5.2.5-2ubuntu1",
+        "jammy/libzstd1:amd64=1.4.8+dfsg-3build1"
+      ]
+    },
+    "jammy-updates/libudev1:amd64=249.11-0ubuntu3.19": {
+      "name": "libudev1",
+      "version": "249.11-0ubuntu3.19",
+      "suite": "jammy-updates",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20260401T000000Z/pool/main/s/systemd/libudev1_249.11-0ubuntu3.19_amd64.deb"
+      ],
+      "sha256": "eb3d60189f027c5d5e358d0743b9daf1f89c75e6f4d5c2e7994f73087a1b53c3",
+      "size": 76492,
+      "control": "Package: libudev1\nArchitecture: amd64\nVersion: 249.11-0ubuntu3.19\nMulti-Arch: same\nPriority: required\nSection: libs\nSource: systemd\nOrigin: Ubuntu\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nOriginal-Maintainer: Debian systemd Maintainers <pkg-systemd-maintainers@lists.alioth.debian.org>\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nInstalled-Size: 349\nDepends: libc6 (>= 2.34)\nHomepage: https://www.freedesktop.org/wiki/Software/systemd\nDescription: libudev shared library\nTask: minimal, server-minimal\n",
+      "depends_on": [
+        "jammy-updates/libc6:amd64=2.35-0ubuntu3.13"
+      ]
+    },
+    "jammy-updates/libwayland-server0:amd64=1.20.0-1ubuntu0.1": {
+      "name": "libwayland-server0",
+      "version": "1.20.0-1ubuntu0.1",
+      "suite": "jammy-updates",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20260401T000000Z/pool/main/w/wayland/libwayland-server0_1.20.0-1ubuntu0.1_amd64.deb"
+      ],
+      "sha256": "b5d514dc17edac6b93ba2476d90806337ca4afcc914952a7e78af2e5cd0c4a7b",
+      "size": 34268,
+      "control": "Package: libwayland-server0\nArchitecture: amd64\nVersion: 1.20.0-1ubuntu0.1\nMulti-Arch: same\nPriority: optional\nSection: libs\nSource: wayland\nOrigin: Ubuntu\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nOriginal-Maintainer: Debian X Strike Force <debian-x@lists.debian.org>\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nInstalled-Size: 107\nDepends: libc6 (>= 2.34), libffi8 (>= 3.4)\nConflicts: libwayland0 (<< 1.1.0-1)\nBreaks: weston (<< 1.2.0)\nReplaces: libwayland0 (<< 1.1.0-1)\nHomepage: https://wayland.freedesktop.org/\nDescription: wayland compositor infrastructure - server library\nTask: ubuntu-desktop-minimal, ubuntu-desktop, ubuntu-desktop-raspi, kubuntu-desktop, xubuntu-core, xubuntu-desktop, lubuntu-desktop, ubuntustudio-desktop-core, ubuntustudio-desktop, ubuntukylin-desktop, ubuntu-mate-core, ubuntu-mate-desktop, ubuntu-budgie-desktop, ubuntu-budgie-desktop-raspi\n",
+      "depends_on": [
+        "jammy-updates/libc6:amd64=2.35-0ubuntu3.13",
+        "jammy/libffi8:amd64=3.4.2-4"
+      ]
+    },
+    "jammy-updates/libx11-6:amd64=2:1.7.5-1ubuntu0.3": {
+      "name": "libx11-6",
+      "version": "2:1.7.5-1ubuntu0.3",
+      "suite": "jammy-updates",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20260401T000000Z/pool/main/libx/libx11/libx11-6_1.7.5-1ubuntu0.3_amd64.deb"
+      ],
+      "sha256": "d382a3064ecd7576f24661a6d234adc737b854a9a0ec1d9f42cb4d007e77d547",
+      "size": 666946,
+      "control": "Package: libx11-6\nArchitecture: amd64\nVersion: 2:1.7.5-1ubuntu0.3\nMulti-Arch: same\nPriority: standard\nSection: libs\nSource: libx11\nOrigin: Ubuntu\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nOriginal-Maintainer: Debian X Strike Force <debian-x@lists.debian.org>\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nInstalled-Size: 1387\nDepends: libc6 (>= 2.34), libxcb1 (>= 1.11.1), libx11-data\nBreaks: libx11-xcb1 (<< 2:1.7.0-2)\nDescription: X11 client-side library\nTask: standard\n",
+      "depends_on": [
+        "jammy-updates/libc6:amd64=2.35-0ubuntu3.13",
+        "jammy-updates/libx11-data:amd64=2:1.7.5-1ubuntu0.3",
+        "jammy/libxcb1:amd64=1.14-3ubuntu3"
+      ]
+    },
+    "jammy-updates/libx11-data:amd64=2:1.7.5-1ubuntu0.3": {
+      "name": "libx11-data",
+      "version": "2:1.7.5-1ubuntu0.3",
+      "suite": "jammy-updates",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20260401T000000Z/pool/main/libx/libx11/libx11-data_1.7.5-1ubuntu0.3_all.deb"
+      ],
+      "sha256": "d2510de2e1aee7c2bcb149c1d8fac53f73efcf33f08664f563612fc16d16d4d9",
+      "size": 119766,
+      "control": "Package: libx11-data\nArchitecture: all\nVersion: 2:1.7.5-1ubuntu0.3\nMulti-Arch: foreign\nPriority: standard\nSection: x11\nSource: libx11\nOrigin: Ubuntu\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nOriginal-Maintainer: Debian X Strike Force <debian-x@lists.debian.org>\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nInstalled-Size: 1430\nBreaks: libx11-6 (<< 2:1.4.1)\nDescription: X11 client-side library\nTask: standard\n",
+      "depends_on": []
+    },
+    "jammy-updates/zlib1g:amd64=1:1.2.11.dfsg-2ubuntu9.2": {
+      "name": "zlib1g",
+      "version": "1:1.2.11.dfsg-2ubuntu9.2",
+      "suite": "jammy-updates",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20260401T000000Z/pool/main/z/zlib/zlib1g_1.2.11.dfsg-2ubuntu9.2_amd64.deb"
+      ],
+      "sha256": "9dc17e51a1be2d9ed63b7b84ef0e4e29c5abe6f1bc62cb03e7181483cce8a2f2",
+      "size": 58406,
+      "control": "Package: zlib1g\nArchitecture: amd64\nVersion: 1:1.2.11.dfsg-2ubuntu9.2\nMulti-Arch: same\nPriority: required\nSection: libs\nSource: zlib\nOrigin: Ubuntu\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nOriginal-Maintainer: Mark Brown <broonie@debian.org>\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nInstalled-Size: 164\nProvides: libz1\nDepends: libc6 (>= 2.14)\nConflicts: zlib1 (<= 1:1.0.4-7)\nBreaks: libxml2 (<< 2.7.6.dfsg-2), texlive-binaries (<< 2009-12)\nHomepage: http://zlib.net/\nDescription: compression library - runtime\nTask: minimal, server-minimal\n",
+      "depends_on": [
+        "jammy-updates/libc6:amd64=2.35-0ubuntu3.13"
+      ]
+    },
+    "jammy/fonts-liberation:amd64=1:1.07.4-11": {
+      "name": "fonts-liberation",
+      "version": "1:1.07.4-11",
+      "suite": "jammy",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20260401T000000Z/pool/main/f/fonts-liberation/fonts-liberation_1.07.4-11_all.deb"
+      ],
+      "sha256": "d359cba9c3ac8a40fb57773881e20827845e9fab1b2d6fd25cde4b7bade7d57f",
+      "size": 821564,
+      "control": "Package: fonts-liberation\nArchitecture: all\nVersion: 1:1.07.4-11\nMulti-Arch: foreign\nPriority: optional\nSection: fonts\nOrigin: Ubuntu\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nOriginal-Maintainer: Debian Fonts Task Force <pkg-fonts-devel@lists.alioth.debian.org>\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nInstalled-Size: 2089\nHomepage: https://github.com/liberationfonts/liberation-1.7-fonts\nDescription: Fonts with the same metrics as Times, Arial and Courier\nTask: ubuntu-desktop-minimal, ubuntu-desktop, ubuntu-desktop-raspi, kubuntu-desktop, xubuntu-core, xubuntu-desktop, lubuntu-desktop, ubuntustudio-desktop-core, ubuntustudio-desktop, ubuntukylin-desktop, ubuntu-mate-core, ubuntu-mate-desktop, ubuntu-budgie-desktop, ubuntu-budgie-desktop-raspi\n",
+      "depends_on": []
+    },
+    "jammy/libatk-bridge2.0-0:amd64=2.38.0-3": {
+      "name": "libatk-bridge2.0-0",
+      "version": "2.38.0-3",
+      "suite": "jammy",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20260401T000000Z/pool/main/a/at-spi2-atk/libatk-bridge2.0-0_2.38.0-3_amd64.deb"
+      ],
+      "sha256": "98924a5b376da9c075663ea61721fb0d91a55be3473c4643286491247f229b48",
+      "size": 66556,
+      "control": "Package: libatk-bridge2.0-0\nArchitecture: amd64\nVersion: 2.38.0-3\nMulti-Arch: same\nPriority: optional\nSection: libs\nSource: at-spi2-atk\nOrigin: Ubuntu\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nOriginal-Maintainer: Debian Accessibility Team <pkg-a11y-devel@alioth-lists.debian.net>\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nInstalled-Size: 250\nDepends: libatk1.0-0 (>= 2.36.0~), libatspi2.0-0 (>= 2.9.90), libc6 (>= 2.7), libdbus-1-3 (>= 1.9.14), libglib2.0-0 (>= 2.41.1)\nHomepage: https://wiki.gnome.org/Accessibility\nDescription: AT-SPI 2 toolkit bridge - shared library\nTask: ubuntu-desktop-minimal, ubuntu-desktop, ubuntu-desktop-raspi, kubuntu-desktop, xubuntu-core, xubuntu-desktop, lubuntu-desktop, ubuntustudio-desktop-core, ubuntustudio-desktop, ubuntukylin-desktop, ubuntu-mate-core, ubuntu-mate-desktop, ubuntu-budgie-desktop, ubuntu-budgie-desktop-raspi\n",
+      "depends_on": [
+        "jammy-updates/libc6:amd64=2.35-0ubuntu3.13",
+        "jammy-updates/libdbus-1-3:amd64=1.12.20-2ubuntu4.1",
+        "jammy-updates/libglib2.0-0:amd64=2.72.4-0ubuntu2.9",
+        "jammy/libatk1.0-0:amd64=2.36.0-3build1",
+        "jammy/libatspi2.0-0:amd64=2.44.0-3"
+      ]
+    },
+    "jammy/libatk1.0-0:amd64=2.36.0-3build1": {
+      "name": "libatk1.0-0",
+      "version": "2.36.0-3build1",
+      "suite": "jammy",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20260401T000000Z/pool/main/a/atk1.0/libatk1.0-0_2.36.0-3build1_amd64.deb"
+      ],
+      "sha256": "598b522b64a20c9a3ea44fa816b539976c39d41bf2bccd104fed49954638f0f9",
+      "size": 51938,
+      "control": "Package: libatk1.0-0\nArchitecture: amd64\nVersion: 2.36.0-3build1\nMulti-Arch: same\nPriority: optional\nSection: libs\nSource: atk1.0\nOrigin: Ubuntu\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nOriginal-Maintainer: Debian Accessibility Team <pkg-a11y-devel@alioth-lists.debian.net>\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nInstalled-Size: 199\nDepends: libc6 (>= 2.4), libglib2.0-0 (>= 2.55.2), libatk1.0-data (>= 2.36.0-3build1)\nHomepage: https://wiki.gnome.org/Accessibility\nDescription: ATK accessibility toolkit\nTask: ubuntu-desktop-minimal, ubuntu-desktop, ubuntu-desktop-raspi, kubuntu-desktop, xubuntu-core, xubuntu-desktop, lubuntu-desktop, ubuntustudio-desktop-core, ubuntustudio-desktop, ubuntukylin-desktop, ubuntu-mate-core, ubuntu-mate-desktop, ubuntu-budgie-desktop, ubuntu-budgie-desktop-raspi\n",
+      "depends_on": [
+        "jammy-updates/libc6:amd64=2.35-0ubuntu3.13",
+        "jammy-updates/libglib2.0-0:amd64=2.72.4-0ubuntu2.9",
+        "jammy/libatk1.0-data:amd64=2.36.0-3build1"
+      ]
+    },
+    "jammy/libatk1.0-data:amd64=2.36.0-3build1": {
+      "name": "libatk1.0-data",
+      "version": "2.36.0-3build1",
+      "suite": "jammy",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20260401T000000Z/pool/main/a/atk1.0/libatk1.0-data_2.36.0-3build1_all.deb"
+      ],
+      "sha256": "a023521fb4930ba6a1f0c5a72a0d1c575b881ce1e117893621cab74e4bd0a60e",
+      "size": 2824,
+      "control": "Package: libatk1.0-data\nArchitecture: all\nVersion: 2.36.0-3build1\nMulti-Arch: foreign\nPriority: optional\nSection: misc\nSource: atk1.0\nOrigin: Ubuntu\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nOriginal-Maintainer: Debian Accessibility Team <pkg-a11y-devel@alioth-lists.debian.net>\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nInstalled-Size: 44\nHomepage: https://wiki.gnome.org/Accessibility\nDescription: Common files for the ATK accessibility toolkit\nTask: ubuntu-desktop-minimal, ubuntu-desktop, ubuntu-desktop-raspi, kubuntu-desktop, xubuntu-core, xubuntu-desktop, lubuntu-desktop, ubuntustudio-desktop-core, ubuntustudio-desktop, ubuntukylin-desktop, ubuntu-mate-core, ubuntu-mate-desktop, ubuntu-budgie-desktop, ubuntu-budgie-desktop-raspi\n",
+      "depends_on": []
+    },
+    "jammy/libatspi2.0-0:amd64=2.44.0-3": {
+      "name": "libatspi2.0-0",
+      "version": "2.44.0-3",
+      "suite": "jammy",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20260401T000000Z/pool/main/a/at-spi2-core/libatspi2.0-0_2.44.0-3_amd64.deb"
+      ],
+      "sha256": "93b243e9d8fb3de9ba78251cf3dec2c6b66836ea7329ae4026981ce8dda62de4",
+      "size": 80886,
+      "control": "Package: libatspi2.0-0\nArchitecture: amd64\nVersion: 2.44.0-3\nMulti-Arch: same\nPriority: optional\nSection: misc\nSource: at-spi2-core\nOrigin: Ubuntu\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nOriginal-Maintainer: Debian Accessibility Team <pkg-a11y-devel@alioth-lists.debian.net>\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nInstalled-Size: 255\nDepends: libc6 (>= 2.7), libdbus-1-3 (>= 1.9.14), libglib2.0-0 (>= 2.62), libx11-6 (>= 2:1.2.99.901), libxi6 (>= 2:1.2.99.4)\nRecommends: at-spi2-core (= 2.44.0-3)\nHomepage: https://wiki.gnome.org/Accessibility\nDescription: Assistive Technology Service Provider Interface - shared library\nTask: ubuntu-desktop-minimal, ubuntu-desktop, ubuntu-desktop-raspi, kubuntu-desktop, xubuntu-core, xubuntu-desktop, lubuntu-desktop, ubuntustudio-desktop-core, ubuntustudio-desktop, ubuntukylin-desktop, ubuntu-mate-core, ubuntu-mate-desktop, ubuntu-budgie-desktop, ubuntu-budgie-desktop-raspi\n",
+      "depends_on": [
+        "jammy-updates/libc6:amd64=2.35-0ubuntu3.13",
+        "jammy-updates/libdbus-1-3:amd64=1.12.20-2ubuntu4.1",
+        "jammy-updates/libglib2.0-0:amd64=2.72.4-0ubuntu2.9",
+        "jammy-updates/libx11-6:amd64=2:1.7.5-1ubuntu0.3",
+        "jammy/libxi6:amd64=2:1.8-1build1"
+      ]
+    },
+    "jammy/libbsd0:amd64=0.11.5-1": {
+      "name": "libbsd0",
+      "version": "0.11.5-1",
+      "suite": "jammy",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20260401T000000Z/pool/main/libb/libbsd/libbsd0_0.11.5-1_amd64.deb"
+      ],
+      "sha256": "09367acdf59f28ffb71ba7bc36c516cff03b2765930cf9be7bb7ea7273e4c312",
+      "size": 44760,
+      "control": "Package: libbsd0\nArchitecture: amd64\nVersion: 0.11.5-1\nMulti-Arch: same\nPriority: important\nSection: libs\nSource: libbsd\nOrigin: Ubuntu\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nOriginal-Maintainer: Guillem Jover <guillem@debian.org>\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nInstalled-Size: 136\nDepends: libc6 (>= 2.33), libmd0 (>= 1.0.3-2)\nHomepage: https://libbsd.freedesktop.org/\nDescription: utility functions from BSD systems - shared library\nTask: minimal, server-minimal\n",
+      "depends_on": [
+        "jammy-updates/libc6:amd64=2.35-0ubuntu3.13",
+        "jammy/libmd0:amd64=1.0.4-1build1"
+      ]
+    },
+    "jammy/libcrypt1:amd64=1:4.4.27-1": {
+      "name": "libcrypt1",
+      "version": "1:4.4.27-1",
+      "suite": "jammy",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20260401T000000Z/pool/main/libx/libxcrypt/libcrypt1_4.4.27-1_amd64.deb"
+      ],
+      "sha256": "3fa566e9f861a08736cbc5a97562d9d6e4f0c00450fbeafcb6d7583423b04a98",
+      "size": 82004,
+      "control": "Package: libcrypt1\nArchitecture: amd64\nVersion: 1:4.4.27-1\nMulti-Arch: same\nPriority: required\nSection: libs\nSource: libxcrypt\nOrigin: Ubuntu\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nOriginal-Maintainer: Marco d'Itri <md@linux.it>\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nInstalled-Size: 225\nDepends: libc6 (>= 2.25)\nConflicts: libpam0g (<< 1.4.0-10)\nReplaces: libc6 (<< 2.29-4)\nDescription: libcrypt shared library\nTask: minimal, server-minimal\nProtected: yes\nImportant: yes\n",
+      "depends_on": [
+        "jammy-updates/libc6:amd64=2.35-0ubuntu3.13"
+      ]
+    },
+    "jammy/libffi8:amd64=3.4.2-4": {
+      "name": "libffi8",
+      "version": "3.4.2-4",
+      "suite": "jammy",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20260401T000000Z/pool/main/libf/libffi/libffi8_3.4.2-4_amd64.deb"
+      ],
+      "sha256": "b4f88c91fa6f4c942097be6abfc365fb133c5e147640168cbb7704fd855eac10",
+      "size": 22326,
+      "control": "Package: libffi8\nArchitecture: amd64\nVersion: 3.4.2-4\nMulti-Arch: same\nPriority: important\nSection: libs\nSource: libffi\nOrigin: Ubuntu\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nOriginal-Maintainer: Debian GCC Maintainers <debian-gcc@lists.debian.org>\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nInstalled-Size: 69\nProvides: libffi8ubuntu1 (= 3.4.2-4)\nDepends: libc6 (>= 2.27)\nBreaks: libffi8ubuntu1 (<< 3.4.2-1)\nReplaces: libffi8ubuntu1 (<< 3.4.2-1)\nHomepage: https://sourceware.org/libffi/\nDescription: Foreign Function Interface library runtime\nTask: minimal, server-minimal\nBuild-Essential: yes\n",
+      "depends_on": [
+        "jammy-updates/libc6:amd64=2.35-0ubuntu3.13"
+      ]
+    },
+    "jammy/libgcrypt20:amd64=1.9.4-3ubuntu3": {
+      "name": "libgcrypt20",
+      "version": "1.9.4-3ubuntu3",
+      "suite": "jammy",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20260401T000000Z/pool/main/libg/libgcrypt20/libgcrypt20_1.9.4-3ubuntu3_amd64.deb"
+      ],
+      "sha256": "fe7d7e9f83b280f4fafaaa3852e462f43a9e854bc268e06667da2bf1b3e9d658",
+      "size": 515428,
+      "control": "Package: libgcrypt20\nArchitecture: amd64\nVersion: 1.9.4-3ubuntu3\nMulti-Arch: same\nPriority: required\nSection: libs\nOrigin: Ubuntu\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nOriginal-Maintainer: Debian GnuTLS Maintainers <pkg-gnutls-maint@lists.alioth.debian.org>\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nInstalled-Size: 1354\nDepends: libc6 (>= 2.33), libgpg-error0 (>= 1.27)\nSuggests: rng-tools\nHomepage: https://directory.fsf.org/project/libgcrypt/\nDescription: LGPL Crypto library - runtime library\nTask: minimal, server-minimal\n",
+      "depends_on": [
+        "jammy-updates/libc6:amd64=2.35-0ubuntu3.13",
+        "jammy/libgpg-error0:amd64=1.43-3"
+      ]
+    },
+    "jammy/libgpg-error0:amd64=1.43-3": {
+      "name": "libgpg-error0",
+      "version": "1.43-3",
+      "suite": "jammy",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20260401T000000Z/pool/main/libg/libgpg-error/libgpg-error0_1.43-3_amd64.deb"
+      ],
+      "sha256": "1fbacdf9bd1e431cee874a697b339f6f925182bc79bba5a112b53669b33265c5",
+      "size": 69684,
+      "control": "Package: libgpg-error0\nArchitecture: amd64\nVersion: 1.43-3\nMulti-Arch: same\nPriority: required\nSection: libs\nSource: libgpg-error\nOrigin: Ubuntu\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nOriginal-Maintainer: Debian GnuPG Maintainers <pkg-gnupg-maint@lists.alioth.debian.org>\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nInstalled-Size: 189\nDepends: libc6 (>= 2.34)\nRecommends: libgpg-error-l10n\nHomepage: https://www.gnupg.org/related_software/libgpg-error/\nDescription: GnuPG development runtime library\nTask: minimal, server-minimal\n",
+      "depends_on": [
+        "jammy-updates/libc6:amd64=2.35-0ubuntu3.13"
+      ]
+    },
+    "jammy/liblz4-1:amd64=1.9.3-2build2": {
+      "name": "liblz4-1",
+      "version": "1.9.3-2build2",
+      "suite": "jammy",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20260401T000000Z/pool/main/l/lz4/liblz4-1_1.9.3-2build2_amd64.deb"
+      ],
+      "sha256": "ac9b54d0feb840345060c74fb687675c5e1eb2b195effafae38c5f9991041e98",
+      "size": 56930,
+      "control": "Package: liblz4-1\nArchitecture: amd64\nVersion: 1.9.3-2build2\nMulti-Arch: same\nPriority: required\nSection: libs\nSource: lz4\nOrigin: Ubuntu\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nOriginal-Maintainer: Nobuhiro Iwamatsu <iwamatsu@debian.org>\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nInstalled-Size: 145\nDepends: libc6 (>= 2.14)\nBreaks: liblz4-1a\nReplaces: liblz4-1a\nHomepage: https://github.com/Cyan4973/lz4\nDescription: Fast LZ compression algorithm library - runtime\nTask: minimal, server-minimal\n",
+      "depends_on": [
+        "jammy-updates/libc6:amd64=2.35-0ubuntu3.13"
+      ]
+    },
+    "jammy/liblzma5:amd64=5.2.5-2ubuntu1": {
+      "name": "liblzma5",
+      "version": "5.2.5-2ubuntu1",
+      "suite": "jammy",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20260401T000000Z/pool/main/x/xz-utils/liblzma5_5.2.5-2ubuntu1_amd64.deb"
+      ],
+      "sha256": "8f1c46e7d3f5102a5e4fdca7c949728a343ba71c2a7c124118df2c13d4c444f7",
+      "size": 99544,
+      "control": "Package: liblzma5\nArchitecture: amd64\nVersion: 5.2.5-2ubuntu1\nMulti-Arch: same\nPriority: required\nSection: libs\nSource: xz-utils\nOrigin: Ubuntu\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nOriginal-Maintainer: Jonathan Nieder <jrnieder@gmail.com>\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nInstalled-Size: 290\nDepends: libc6 (>= 2.34)\nBreaks: liblzma2 (<< 5.1.1alpha+20110809-3~)\nHomepage: https://tukaani.org/xz/\nDescription: XZ-format compression library\nTask: minimal, server-minimal\n",
+      "depends_on": [
+        "jammy-updates/libc6:amd64=2.35-0ubuntu3.13"
+      ]
+    },
+    "jammy/libmd0:amd64=1.0.4-1build1": {
+      "name": "libmd0",
+      "version": "1.0.4-1build1",
+      "suite": "jammy",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20260401T000000Z/pool/main/libm/libmd/libmd0_1.0.4-1build1_amd64.deb"
+      ],
+      "sha256": "bcdad5e400aeb660f0337a1c5c1a77e3effa91d0803e64ce2d000e9006f67cdb",
+      "size": 22964,
+      "control": "Package: libmd0\nArchitecture: amd64\nVersion: 1.0.4-1build1\nMulti-Arch: same\nPriority: important\nSection: libs\nSource: libmd\nOrigin: Ubuntu\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nOriginal-Maintainer: Guillem Jover <guillem@debian.org>\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nInstalled-Size: 71\nDepends: libc6 (>= 2.33)\nHomepage: https://www.hadrons.org/software/libmd/\nDescription: message digest functions from BSD systems - shared library\nTask: minimal, server-minimal\n",
+      "depends_on": [
+        "jammy-updates/libc6:amd64=2.35-0ubuntu3.13"
+      ]
+    },
+    "jammy/libselinux1:amd64=3.3-1build2": {
+      "name": "libselinux1",
+      "version": "3.3-1build2",
+      "suite": "jammy",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20260401T000000Z/pool/main/libs/libselinux/libselinux1_3.3-1build2_amd64.deb"
+      ],
+      "sha256": "b96c6b40ee2388bd51341cb11c0f1d5bcca29b9180b6e3a77a06b881f2913f7e",
+      "size": 74578,
+      "control": "Package: libselinux1\nArchitecture: amd64\nVersion: 3.3-1build2\nMulti-Arch: same\nPriority: required\nSection: libs\nSource: libselinux\nOrigin: Ubuntu\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nOriginal-Maintainer: Debian SELinux maintainers <selinux-devel@lists.alioth.debian.org>\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nInstalled-Size: 207\nDepends: libc6 (>= 2.34), libpcre2-8-0 (>= 10.22)\nHomepage: https://selinuxproject.org\nDescription: SELinux runtime shared libraries\nTask: minimal, server-minimal\n",
+      "depends_on": [
+        "jammy-updates/libc6:amd64=2.35-0ubuntu3.13",
+        "jammy-updates/libpcre2-8-0:amd64=10.39-3ubuntu0.1"
+      ]
+    },
+    "jammy/libxau6:amd64=1:1.0.9-1build5": {
+      "name": "libxau6",
+      "version": "1:1.0.9-1build5",
+      "suite": "jammy",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20260401T000000Z/pool/main/libx/libxau/libxau6_1.0.9-1build5_amd64.deb"
+      ],
+      "sha256": "551fa4101394af894f5f401285eeca9756da94bb31ecb08ed36a549ec580cd10",
+      "size": 7634,
+      "control": "Package: libxau6\nArchitecture: amd64\nVersion: 1:1.0.9-1build5\nMulti-Arch: same\nPriority: standard\nSection: libs\nSource: libxau\nOrigin: Ubuntu\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nOriginal-Maintainer: Debian X Strike Force <debian-x@lists.debian.org>\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nInstalled-Size: 35\nDepends: libc6 (>= 2.33)\nDescription: X11 authorisation library\nTask: standard\n",
+      "depends_on": [
+        "jammy-updates/libc6:amd64=2.35-0ubuntu3.13"
+      ]
+    },
+    "jammy/libxcb-randr0:amd64=1.14-3ubuntu3": {
+      "name": "libxcb-randr0",
+      "version": "1.14-3ubuntu3",
+      "suite": "jammy",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20260401T000000Z/pool/main/libx/libxcb/libxcb-randr0_1.14-3ubuntu3_amd64.deb"
+      ],
+      "sha256": "39dc0f73fa3bd43f3f7755cb7d12bfd1cd59dd8966f747d66fba47dfc8652f62",
+      "size": 18300,
+      "control": "Package: libxcb-randr0\nArchitecture: amd64\nVersion: 1.14-3ubuntu3\nMulti-Arch: same\nPriority: optional\nSection: libs\nSource: libxcb\nOrigin: Ubuntu\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nOriginal-Maintainer: Debian X Strike Force <debian-x@lists.debian.org>\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nInstalled-Size: 106\nDepends: libc6 (>= 2.4), libxcb1 (>= 1.9.2)\nHomepage: https://xcb.freedesktop.org\nDescription: X C Binding, randr extension\nTask: ubuntu-desktop-minimal, ubuntu-desktop, ubuntu-desktop-raspi, kubuntu-desktop, xubuntu-core, xubuntu-desktop, lubuntu-desktop, ubuntustudio-desktop-core, ubuntustudio-desktop, ubuntukylin-desktop, ubuntu-mate-core, ubuntu-mate-desktop, ubuntu-budgie-desktop, ubuntu-budgie-desktop-raspi\n",
+      "depends_on": [
+        "jammy-updates/libc6:amd64=2.35-0ubuntu3.13",
+        "jammy/libxcb1:amd64=1.14-3ubuntu3"
+      ]
+    },
+    "jammy/libxcb1:amd64=1.14-3ubuntu3": {
+      "name": "libxcb1",
+      "version": "1.14-3ubuntu3",
+      "suite": "jammy",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20260401T000000Z/pool/main/libx/libxcb/libxcb1_1.14-3ubuntu3_amd64.deb"
+      ],
+      "sha256": "9258f04136434e7a0ccd76041505421934284209693373cfa9c24acb3a641ec5",
+      "size": 49030,
+      "control": "Package: libxcb1\nArchitecture: amd64\nVersion: 1.14-3ubuntu3\nMulti-Arch: same\nPriority: standard\nSection: libs\nSource: libxcb\nOrigin: Ubuntu\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nOriginal-Maintainer: Debian X Strike Force <debian-x@lists.debian.org>\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nInstalled-Size: 206\nDepends: libc6 (>= 2.14), libxau6 (>= 1:1.0.9), libxdmcp6\nBreaks: alsa-utils (<< 1.0.24.2-5)\nHomepage: https://xcb.freedesktop.org\nDescription: X C Binding\nTask: standard\n",
+      "depends_on": [
+        "jammy-updates/libc6:amd64=2.35-0ubuntu3.13",
+        "jammy/libxau6:amd64=1:1.0.9-1build5",
+        "jammy/libxdmcp6:amd64=1:1.1.3-0ubuntu5"
+      ]
+    },
+    "jammy/libxcomposite1:amd64=1:0.4.5-1build2": {
+      "name": "libxcomposite1",
+      "version": "1:0.4.5-1build2",
+      "suite": "jammy",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20260401T000000Z/pool/main/libx/libxcomposite/libxcomposite1_0.4.5-1build2_amd64.deb"
+      ],
+      "sha256": "1e3d7e7b53149f6fff92e1fbf4203b61301ca4e251b2949a34bf788dd999621f",
+      "size": 7192,
+      "control": "Package: libxcomposite1\nArchitecture: amd64\nVersion: 1:0.4.5-1build2\nMulti-Arch: same\nPriority: optional\nSection: libs\nSource: libxcomposite\nOrigin: Ubuntu\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nOriginal-Maintainer: Debian X Strike Force <debian-x@lists.debian.org>\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nInstalled-Size: 32\nDepends: libc6 (>= 2.4), libx11-6 (>= 2:1.4.99.1)\nDescription: X11 Composite extension library\nTask: ubuntu-desktop-minimal, ubuntu-desktop, ubuntu-desktop-raspi, kubuntu-desktop, xubuntu-core, xubuntu-desktop, lubuntu-desktop, ubuntustudio-desktop-core, ubuntustudio-desktop, ubuntukylin-desktop, ubuntu-mate-core, ubuntu-mate-desktop, ubuntu-budgie-desktop, ubuntu-budgie-desktop-raspi\n",
+      "depends_on": [
+        "jammy-updates/libc6:amd64=2.35-0ubuntu3.13",
+        "jammy-updates/libx11-6:amd64=2:1.7.5-1ubuntu0.3"
+      ]
+    },
+    "jammy/libxdamage1:amd64=1:1.1.5-2build2": {
+      "name": "libxdamage1",
+      "version": "1:1.1.5-2build2",
+      "suite": "jammy",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20260401T000000Z/pool/main/libx/libxdamage/libxdamage1_1.1.5-2build2_amd64.deb"
+      ],
+      "sha256": "a705af86334b9c219e5f50e21e5bc51bfbf8b8189ca88d4fcafff734de81a503",
+      "size": 7154,
+      "control": "Package: libxdamage1\nArchitecture: amd64\nVersion: 1:1.1.5-2build2\nMulti-Arch: same\nPriority: optional\nSection: libs\nSource: libxdamage\nOrigin: Ubuntu\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nOriginal-Maintainer: Debian X Strike Force <debian-x@lists.debian.org>\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nInstalled-Size: 31\nDepends: libc6 (>= 2.4), libx11-6 (>= 2:1.4.99.1)\nHomepage: https://www.x.org\nDescription: X11 damaged region extension library\nTask: ubuntu-desktop-minimal, ubuntu-desktop, ubuntu-desktop-raspi, kubuntu-desktop, xubuntu-core, xubuntu-desktop, lubuntu-desktop, ubuntustudio-desktop-core, ubuntustudio-desktop, ubuntukylin-desktop, ubuntu-mate-core, ubuntu-mate-desktop, ubuntu-budgie-desktop, ubuntu-budgie-desktop-raspi\n",
+      "depends_on": [
+        "jammy-updates/libc6:amd64=2.35-0ubuntu3.13",
+        "jammy-updates/libx11-6:amd64=2:1.7.5-1ubuntu0.3"
+      ]
+    },
+    "jammy/libxdmcp6:amd64=1:1.1.3-0ubuntu5": {
+      "name": "libxdmcp6",
+      "version": "1:1.1.3-0ubuntu5",
+      "suite": "jammy",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20260401T000000Z/pool/main/libx/libxdmcp/libxdmcp6_1.1.3-0ubuntu5_amd64.deb"
+      ],
+      "sha256": "6f6c869dcfc072fa77d24b72ba127bdf15d606bdffbeba4314fb39f4f324363d",
+      "size": 10904,
+      "control": "Package: libxdmcp6\nArchitecture: amd64\nVersion: 1:1.1.3-0ubuntu5\nMulti-Arch: same\nPriority: standard\nSection: libs\nSource: libxdmcp\nOrigin: Ubuntu\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nOriginal-Maintainer: Debian X Strike Force <debian-x@lists.debian.org>\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nInstalled-Size: 43\nDepends: libbsd0 (>= 0.2.0), libc6 (>= 2.4)\nDescription: X11 Display Manager Control Protocol library\nTask: standard\n",
+      "depends_on": [
+        "jammy-updates/libc6:amd64=2.35-0ubuntu3.13",
+        "jammy/libbsd0:amd64=0.11.5-1"
+      ]
+    },
+    "jammy/libxext6:amd64=2:1.3.4-1build1": {
+      "name": "libxext6",
+      "version": "2:1.3.4-1build1",
+      "suite": "jammy",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20260401T000000Z/pool/main/libx/libxext/libxext6_1.3.4-1build1_amd64.deb"
+      ],
+      "sha256": "875ec849749511dff61c8cc5a775f6f93427b9c3f392fdcec6925f14428e89cd",
+      "size": 31808,
+      "control": "Package: libxext6\nArchitecture: amd64\nVersion: 2:1.3.4-1build1\nMulti-Arch: same\nPriority: standard\nSection: libs\nSource: libxext\nOrigin: Ubuntu\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nOriginal-Maintainer: Debian X Strike Force <debian-x@lists.debian.org>\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nInstalled-Size: 110\nDepends: libc6 (>= 2.14), libx11-6 (>= 2:1.6.0)\nDescription: X11 miscellaneous extension library\nTask: standard\n",
+      "depends_on": [
+        "jammy-updates/libc6:amd64=2.35-0ubuntu3.13",
+        "jammy-updates/libx11-6:amd64=2:1.7.5-1ubuntu0.3"
+      ]
+    },
+    "jammy/libxfixes3:amd64=1:6.0.0-1": {
+      "name": "libxfixes3",
+      "version": "1:6.0.0-1",
+      "suite": "jammy",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20260401T000000Z/pool/main/libx/libxfixes/libxfixes3_6.0.0-1_amd64.deb"
+      ],
+      "sha256": "f627555440060edf19801d77d369c99547cf47123fe4e30c5bdb8b664f0b4467",
+      "size": 11656,
+      "control": "Package: libxfixes3\nArchitecture: amd64\nVersion: 1:6.0.0-1\nMulti-Arch: same\nPriority: optional\nSection: libs\nSource: libxfixes\nOrigin: Ubuntu\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nOriginal-Maintainer: Debian X Strike Force <debian-x@lists.debian.org>\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nInstalled-Size: 51\nDepends: libc6 (>= 2.14), libx11-6 (>= 2:1.6.0)\nDescription: X11 miscellaneous 'fixes' extension library\nTask: ubuntu-desktop-minimal, ubuntu-desktop, ubuntu-desktop-raspi, kubuntu-desktop, xubuntu-core, xubuntu-desktop, lubuntu-desktop, ubuntustudio-desktop-core, ubuntustudio-desktop, ubuntukylin-desktop, ubuntu-mate-core, ubuntu-mate-desktop, ubuntu-budgie-desktop, ubuntu-budgie-desktop-raspi\n",
+      "depends_on": [
+        "jammy-updates/libc6:amd64=2.35-0ubuntu3.13",
+        "jammy-updates/libx11-6:amd64=2:1.7.5-1ubuntu0.3"
+      ]
+    },
+    "jammy/libxi6:amd64=2:1.8-1build1": {
+      "name": "libxi6",
+      "version": "2:1.8-1build1",
+      "suite": "jammy",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20260401T000000Z/pool/main/libx/libxi/libxi6_1.8-1build1_amd64.deb"
+      ],
+      "sha256": "47662736cca4be456fd42a5f0a9d3bed8a5cfad4ee08b809a95dde6004daf275",
+      "size": 32572,
+      "control": "Package: libxi6\nArchitecture: amd64\nVersion: 2:1.8-1build1\nMulti-Arch: same\nPriority: optional\nSection: libs\nSource: libxi\nOrigin: Ubuntu\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nOriginal-Maintainer: Debian X Strike Force <debian-x@lists.debian.org>\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nInstalled-Size: 100\nDepends: libc6 (>= 2.14), libx11-6 (>= 2:1.6.0), libxext6\nHomepage: https://www.x.org/\nDescription: X11 Input extension library\nTask: ubuntu-desktop-minimal, ubuntu-desktop, ubuntu-desktop-raspi, kubuntu-desktop, xubuntu-core, xubuntu-desktop, lubuntu-desktop, ubuntustudio-desktop-core, ubuntustudio-desktop, ubuntukylin-desktop, ubuntu-mate-core, ubuntu-mate-desktop, ubuntu-budgie-desktop, ubuntu-budgie-desktop-raspi\n",
+      "depends_on": [
+        "jammy-updates/libc6:amd64=2.35-0ubuntu3.13",
+        "jammy-updates/libx11-6:amd64=2:1.7.5-1ubuntu0.3",
+        "jammy/libxext6:amd64=2:1.3.4-1build1"
+      ]
+    },
+    "jammy/libxkbcommon0:amd64=1.4.0-1": {
+      "name": "libxkbcommon0",
+      "version": "1.4.0-1",
+      "suite": "jammy",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20260401T000000Z/pool/main/libx/libxkbcommon/libxkbcommon0_1.4.0-1_amd64.deb"
+      ],
+      "sha256": "a0470edb237d52b71ad41f755c043164abed01423585ed5ea19525b3baaf84f7",
+      "size": 124684,
+      "control": "Package: libxkbcommon0\nArchitecture: amd64\nVersion: 1.4.0-1\nMulti-Arch: same\nPriority: optional\nSection: libs\nSource: libxkbcommon\nOrigin: Ubuntu\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nOriginal-Maintainer: Debian X Strike Force <debian-x@lists.debian.org>\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nInstalled-Size: 302\nDepends: xkb-data, libc6 (>= 2.33)\nHomepage: http://www.xkbcommon.org/\nDescription: library interface to the XKB compiler - shared library\nTask: ubuntu-desktop-minimal, ubuntu-desktop, ubuntu-desktop-raspi, kubuntu-desktop, xubuntu-core, xubuntu-desktop, lubuntu-desktop, ubuntustudio-desktop-core, ubuntustudio-desktop, ubuntukylin-desktop, ubuntu-mate-core, ubuntu-mate-desktop, ubuntu-budgie-desktop, ubuntu-budgie-desktop-raspi\n",
+      "depends_on": [
+        "jammy-updates/libc6:amd64=2.35-0ubuntu3.13",
+        "jammy/xkb-data:amd64=2.33-1"
+      ]
+    },
+    "jammy/libxrandr2:amd64=2:1.5.2-1build1": {
+      "name": "libxrandr2",
+      "version": "2:1.5.2-1build1",
+      "suite": "jammy",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20260401T000000Z/pool/main/libx/libxrandr/libxrandr2_1.5.2-1build1_amd64.deb"
+      ],
+      "sha256": "5fbce1f1ec150c715fd83eeef5626363580218db09cedc8ac888b172476b0c82",
+      "size": 20394,
+      "control": "Package: libxrandr2\nArchitecture: amd64\nVersion: 2:1.5.2-1build1\nMulti-Arch: same\nPriority: optional\nSection: libs\nSource: libxrandr\nOrigin: Ubuntu\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nOriginal-Maintainer: Debian X Strike Force <debian-x@lists.debian.org>\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nInstalled-Size: 69\nDepends: libc6 (>= 2.14), libx11-6 (>= 2:1.6.0), libxext6, libxrender1\nDescription: X11 RandR extension library\nTask: ubuntu-desktop-minimal, ubuntu-desktop, ubuntu-desktop-raspi, kubuntu-desktop, xubuntu-core, xubuntu-desktop, lubuntu-desktop, ubuntustudio-desktop-core, ubuntustudio-desktop, ubuntukylin-desktop, ubuntu-mate-core, ubuntu-mate-desktop, ubuntu-budgie-desktop, ubuntu-budgie-desktop-raspi\n",
+      "depends_on": [
+        "jammy-updates/libc6:amd64=2.35-0ubuntu3.13",
+        "jammy-updates/libx11-6:amd64=2:1.7.5-1ubuntu0.3",
+        "jammy/libxext6:amd64=2:1.3.4-1build1",
+        "jammy/libxrender1:amd64=1:0.9.10-1build4"
+      ]
+    },
+    "jammy/libxrender1:amd64=1:0.9.10-1build4": {
+      "name": "libxrender1",
+      "version": "1:0.9.10-1build4",
+      "suite": "jammy",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20260401T000000Z/pool/main/libx/libxrender/libxrender1_0.9.10-1build4_amd64.deb"
+      ],
+      "sha256": "a68f6db4320b5963dd499b83b6cc8c7b5cd39b05e84862d5945da9244e4c96d6",
+      "size": 19678,
+      "control": "Package: libxrender1\nArchitecture: amd64\nVersion: 1:0.9.10-1build4\nMulti-Arch: same\nPriority: optional\nSection: libs\nSource: libxrender\nOrigin: Ubuntu\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nOriginal-Maintainer: Debian X Strike Force <debian-x@lists.debian.org>\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nInstalled-Size: 68\nDepends: libc6 (>= 2.14), libx11-6 (>= 2:1.6.0)\nDescription: X Rendering Extension client library\nTask: print-server, ubuntu-desktop-minimal, ubuntu-desktop, ubuntu-desktop-raspi, kubuntu-desktop, xubuntu-core, xubuntu-desktop, lubuntu-desktop, ubuntustudio-desktop-core, ubuntustudio-desktop, ubuntukylin-desktop, ubuntu-mate-core, ubuntu-mate-desktop, ubuntu-budgie-desktop, ubuntu-budgie-desktop-raspi\n",
+      "depends_on": [
+        "jammy-updates/libc6:amd64=2.35-0ubuntu3.13",
+        "jammy-updates/libx11-6:amd64=2:1.7.5-1ubuntu0.3"
+      ]
+    },
+    "jammy/libzstd1:amd64=1.4.8+dfsg-3build1": {
+      "name": "libzstd1",
+      "version": "1.4.8+dfsg-3build1",
+      "suite": "jammy",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20260401T000000Z/pool/main/libz/libzstd/libzstd1_1.4.8+dfsg-3build1_amd64.deb"
+      ],
+      "sha256": "ae7db00ce8b093e50c994518b90203544e063b4bc574836a048bb142b950b2c9",
+      "size": 324024,
+      "control": "Package: libzstd1\nArchitecture: amd64\nVersion: 1.4.8+dfsg-3build1\nMulti-Arch: same\nPriority: required\nSection: libs\nSource: libzstd\nOrigin: Ubuntu\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nOriginal-Maintainer: Debian Med Packaging Team <debian-med-packaging@lists.alioth.debian.org>\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nInstalled-Size: 846\nDepends: libc6 (>= 2.14)\nHomepage: https://github.com/facebook/zstd\nDescription: fast lossless compression algorithm\nTask: minimal, server-minimal\n",
+      "depends_on": [
+        "jammy-updates/libc6:amd64=2.35-0ubuntu3.13"
+      ]
+    },
+    "jammy/xkb-data:amd64=2.33-1": {
+      "name": "xkb-data",
+      "version": "2.33-1",
+      "suite": "jammy",
+      "architecture": "amd64",
+      "urls": [
+        "https://snapshot.ubuntu.com/ubuntu/20260401T000000Z/pool/main/x/xkeyboard-config/xkb-data_2.33-1_all.deb"
+      ],
+      "sha256": "26f74d6ac0caf3f7b2926d9c1fca85bc868531c8159f943fb78fbb4b6c5a8c80",
+      "size": 394460,
+      "control": "Package: xkb-data\nArchitecture: all\nVersion: 2.33-1\nMulti-Arch: foreign\nPriority: important\nSection: x11\nSource: xkeyboard-config\nOrigin: Ubuntu\nMaintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\nOriginal-Maintainer: Debian X Strike Force <debian-x@lists.debian.org>\nBugs: https://bugs.launchpad.net/ubuntu/+filebug\nInstalled-Size: 4236\nBreaks: libx11-6 (<< 2:1.4.3), x11-xkb-utils (<< 7.7+5)\nHomepage: https://www.freedesktop.org/Software/XKeyboardConfig\nDescription: X Keyboard Extension (XKB) configuration data\nTask: minimal\n",
+      "depends_on": []
+    }
+  },
+  "layers": [
+    {
+      "name": "default",
+      "packages": {
+        "amd64": [
+          "jammy-updates/gcc-12-base:amd64=12.3.0-1ubuntu1~22.04.3",
+          "jammy-updates/libasound2-data:amd64=1.2.6.1-1ubuntu1.1",
+          "jammy-updates/libasound2:amd64=1.2.6.1-1ubuntu1.1",
+          "jammy-updates/libblkid1:amd64=2.37.2-4ubuntu3.5",
+          "jammy-updates/libc6:amd64=2.35-0ubuntu3.13",
+          "jammy-updates/libcap2:amd64=1:2.44-1ubuntu0.22.04.2",
+          "jammy-updates/libdbus-1-3:amd64=1.12.20-2ubuntu4.1",
+          "jammy-updates/libdrm-common:amd64=2.4.113-2~ubuntu0.22.04.1",
+          "jammy-updates/libdrm2:amd64=2.4.113-2~ubuntu0.22.04.1",
+          "jammy-updates/libexpat1:amd64=2.4.7-1ubuntu0.7",
+          "jammy-updates/libgbm1:amd64=23.2.1-1ubuntu3.1~22.04.3",
+          "jammy-updates/libgcc-s1:amd64=12.3.0-1ubuntu1~22.04.3",
+          "jammy-updates/libglib2.0-0:amd64=2.72.4-0ubuntu2.9",
+          "jammy-updates/libmount1:amd64=2.37.2-4ubuntu3.5",
+          "jammy-updates/libnspr4:amd64=2:4.35-0ubuntu0.22.04.1",
+          "jammy-updates/libnss3:amd64=2:3.98-0ubuntu0.22.04.3",
+          "jammy-updates/libpcre2-8-0:amd64=10.39-3ubuntu0.1",
+          "jammy-updates/libpcre3:amd64=2:8.39-13ubuntu0.22.04.1",
+          "jammy-updates/libsqlite3-0:amd64=3.37.2-2ubuntu0.5",
+          "jammy-updates/libsystemd0:amd64=249.11-0ubuntu3.19",
+          "jammy-updates/libudev1:amd64=249.11-0ubuntu3.19",
+          "jammy-updates/libwayland-server0:amd64=1.20.0-1ubuntu0.1",
+          "jammy-updates/libx11-6:amd64=2:1.7.5-1ubuntu0.3",
+          "jammy-updates/libx11-data:amd64=2:1.7.5-1ubuntu0.3",
+          "jammy-updates/zlib1g:amd64=1:1.2.11.dfsg-2ubuntu9.2",
+          "jammy/fonts-liberation:amd64=1:1.07.4-11",
+          "jammy/libatk-bridge2.0-0:amd64=2.38.0-3",
+          "jammy/libatk1.0-0:amd64=2.36.0-3build1",
+          "jammy/libatk1.0-data:amd64=2.36.0-3build1",
+          "jammy/libatspi2.0-0:amd64=2.44.0-3",
+          "jammy/libbsd0:amd64=0.11.5-1",
+          "jammy/libcrypt1:amd64=1:4.4.27-1",
+          "jammy/libffi8:amd64=3.4.2-4",
+          "jammy/libgcrypt20:amd64=1.9.4-3ubuntu3",
+          "jammy/libgpg-error0:amd64=1.43-3",
+          "jammy/liblz4-1:amd64=1.9.3-2build2",
+          "jammy/liblzma5:amd64=5.2.5-2ubuntu1",
+          "jammy/libmd0:amd64=1.0.4-1build1",
+          "jammy/libselinux1:amd64=3.3-1build2",
+          "jammy/libxau6:amd64=1:1.0.9-1build5",
+          "jammy/libxcb-randr0:amd64=1.14-3ubuntu3",
+          "jammy/libxcb1:amd64=1.14-3ubuntu3",
+          "jammy/libxcomposite1:amd64=1:0.4.5-1build2",
+          "jammy/libxdamage1:amd64=1:1.1.5-2build2",
+          "jammy/libxdmcp6:amd64=1:1.1.3-0ubuntu5",
+          "jammy/libxext6:amd64=2:1.3.4-1build1",
+          "jammy/libxfixes3:amd64=1:6.0.0-1",
+          "jammy/libxi6:amd64=2:1.8-1build1",
+          "jammy/libxkbcommon0:amd64=1.4.0-1",
+          "jammy/libxrandr2:amd64=2:1.5.2-1build1",
+          "jammy/libxrender1:amd64=1:0.9.10-1build4",
+          "jammy/libzstd1:amd64=1.4.8+dfsg-3build1",
+          "jammy/xkb-data:amd64=2.33-1"
+        ]
+      }
+    }
+  ]
+}

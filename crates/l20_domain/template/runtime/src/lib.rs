@@ -61,6 +61,10 @@ pub enum TemplateRuntimeError {
     WorkingDirectory,
     #[error("runtime startup_timeout_secs must be between 1 and 60")]
     Timeout,
+    #[error("runtime executable must be nonempty; use an absolute path for names containing '='")]
+    Executable,
+    #[error("runtime user must be an account name or numeric UID")]
+    User,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -281,6 +285,10 @@ impl RuntimeApp {
         self.startup_timeout
     }
 }
+
+pub mod render;
+
+pub use render::{RenderedUnits, render_units};
 
 #[cfg(test)]
 mod tests;

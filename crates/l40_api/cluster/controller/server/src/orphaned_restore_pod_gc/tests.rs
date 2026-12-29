@@ -2,8 +2,8 @@
 //! the reconciler's verify-then-delete flow, driven by in-memory fakes so no
 //! kube cluster or Postgres is needed.
 
-use std::collections::HashMap;
-use std::sync::Mutex;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use pplx_space_durations::PositiveDuration;
@@ -64,6 +64,7 @@ struct FakePods {
     listed: Mutex<Vec<RestorePodSnapshot>>,
     fresh: Mutex<HashMap<String, FreshRead>>,
     delete_outcome: DeleteOutcome,
+    delete_fails: bool,
     deletes: Mutex<Vec<DeleteCall>>,
 }
 
@@ -74,6 +75,7 @@ impl FakePods {
             listed: Mutex::new(listed),
             fresh: Mutex::new(HashMap::new()),
             delete_outcome: DeleteOutcome::Deleted,
+            delete_fails: false,
             deletes: Mutex::new(Vec::new()),
         }
     }
@@ -152,6 +154,9 @@ impl PodBackend for FakePods {
             pod_uid: pod_uid.clone(),
             resource_version: resource_version.map(str::to_string),
         });
+        if self.delete_fails {
+            return Err(BackendError::Kube(fake_kube_error()));
+        }
         Ok(self.delete_outcome)
     }
 }
@@ -173,13 +178,39 @@ struct FakeStore {
     /// When true, the scan call (call index 0 for an id) blocks effectively
     /// forever, so a test can drive the scan's tick-budget timeout.
     block_scan: bool,
+    /// How long the scan takes to answer.
+    scan_delay: Duration,
     /// When true, the recheck call (call index >= 1 for an id) blocks
     /// effectively forever, so a test can drive the tick-budget timeout on the
     /// recheck specifically (the scan call at index 0 still succeeds).
     block_recheck: bool,
+    /// The scan's and the recheck's backup proof per sandbox; unproven when
+    /// absent.
+    backups: HashMap<SandboxId, [BackupRead; 2]>,
+    /// Every sandbox a backup proof was asked for, in call order.
+    proofs: Mutex<Vec<SandboxId>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BackupRead {
+    Proven,
+    Unproven,
+    Error,
+    Hang,
+    /// Answers after 400 ms.
+    Slow(bool),
 }
 
 impl FakeStore {
+    fn with_backup(mut self, id: SandboxId, scan: BackupRead, recheck: BackupRead) -> Self {
+        self.backups.insert(id, [scan, recheck]);
+        self
+    }
+
+    fn proofs(&self) -> Vec<SandboxId> {
+        self.proofs.lock().expect("proofs lock").clone()
+    }
+
     fn with(mut self, id: SandboxId, state: SandboxRestoreState) -> Self {
         self.states.insert(id, state);
         self
@@ -205,6 +236,9 @@ impl SandboxStore for FakeStore {
     ) -> Result<HashMap<SandboxId, SandboxRestoreState>, DbError> {
         if self.fail {
             return Err(DbError::from(sqlx::Error::PoolClosed));
+        }
+        if self.calls.lock().expect("calls lock").is_empty() {
+            tokio::time::sleep(self.scan_delay).await;
         }
         self.floors
             .lock()
@@ -244,6 +278,34 @@ impl SandboxStore for FakeStore {
         }
         unreachable!("pending future never resolves")
     }
+
+    async fn retired_pod_is_backed_up(
+        &self,
+        sandbox_id: SandboxId,
+        _generation: i64,
+        _pod_uid: &PodUid,
+    ) -> Result<bool, DbError> {
+        let earlier = {
+            let mut proofs = self.proofs.lock().expect("proofs lock");
+            let earlier = proofs.iter().filter(|id| **id == sandbox_id).count();
+            proofs.push(sandbox_id);
+            earlier
+        };
+        let read = self
+            .backups
+            .get(&sandbox_id)
+            .map_or(BackupRead::Unproven, |reads| reads[earlier.min(1)]);
+        match read {
+            BackupRead::Proven => Ok(true),
+            BackupRead::Unproven => Ok(false),
+            BackupRead::Error => Err(DbError::from(sqlx::Error::PoolClosed)),
+            BackupRead::Hang => std::future::pending().await,
+            BackupRead::Slow(proven) => {
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                Ok(proven)
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -270,7 +332,10 @@ fn restore_pod(
         terminating: false,
         is_restore: true,
         terminal: false,
+        running: false,
         warm_pool: false,
+        captures_on_teardown: false,
+        swept_before_restore: true,
         created_at: None,
     }
 }
@@ -321,6 +386,7 @@ fn config(dry_run: bool) -> ReconcilerConfig {
         enabled: true,
         terminal_pods: false,
         running_pods: false,
+        suspended_warm_pods: false,
         running_pod_min_age: PositiveDuration::new_panic(Duration::from_secs(900)),
         dry_run,
         interval: Duration::from_secs(60),
@@ -359,6 +425,7 @@ fn config_defaults_to_disabled_dry_run() {
     assert!(!config.enabled);
     assert!(!config.terminal_pods);
     assert!(!config.running_pods);
+    assert!(!config.suspended_warm_pods);
     assert!(config.dry_run);
     assert_eq!(config, ReconcilerConfig::default());
 }
@@ -369,6 +436,7 @@ fn config_reads_every_variable_from_the_environment() {
         ("SPACE_ORPHANED_RESTORE_POD_GC_ENABLED", "true"),
         ("SPACE_ORPHANED_RESTORE_POD_GC_TERMINAL_PODS", "true"),
         ("SPACE_ORPHANED_RESTORE_POD_GC_RUNNING_PODS", "true"),
+        ("SPACE_ORPHANED_RESTORE_POD_GC_SUSPENDED_WARM_PODS", "true"),
         (
             "SPACE_ORPHANED_RESTORE_POD_GC_RUNNING_POD_MIN_AGE_SECS",
             "1800",
@@ -390,6 +458,7 @@ fn config_reads_every_variable_from_the_environment() {
             enabled: true,
             terminal_pods: true,
             running_pods: true,
+            suspended_warm_pods: true,
             running_pod_min_age: PositiveDuration::new_panic(Duration::from_secs(1800)),
             dry_run: false,
             interval: Duration::from_secs(30),
@@ -2295,6 +2364,7 @@ mod postgres_backed {
 fn terminal_scope(terminal_pods: bool) -> ScanScope {
     ScanScope {
         terminal_pods,
+        suspended_warm_pods: false,
         running_pods_created_before: None,
     }
 }
@@ -2845,4 +2915,596 @@ async fn a_running_pod_whose_row_reappears_on_recheck_is_left_alone() {
     r.tick().await;
 
     assert!(r.pod_backend.deletes().is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// Suspended warm pods
+// ---------------------------------------------------------------------------
+
+fn suspended_warm_config(dry_run: bool) -> ReconcilerConfig {
+    ReconcilerConfig {
+        suspended_warm_pods: true,
+        ..config(dry_run)
+    }
+}
+
+/// A running warm-pool pod at its first generation.
+fn warm_pod(name: &str, uid: &str, sandbox_id: SandboxId) -> RestorePodSnapshot {
+    RestorePodSnapshot {
+        warm_pool: true,
+        running: true,
+        generation: Some(1),
+        ..running_pod(name, uid, sandbox_id, OLD)
+    }
+}
+
+fn execution(generation: i64, active: bool) -> ExecutionSupersessionRow {
+    ExecutionSupersessionRow::new(generation, active, false, true)
+}
+
+/// A completed suspend: the first execution is retired and nothing is newer.
+fn suspended_row() -> SandboxRestoreState {
+    with_executions(SandboxLifecycle::Suspended, vec![execution(1, false)])
+}
+
+#[test]
+fn a_warm_pod_is_a_candidate_only_after_a_completed_suspend() {
+    use SandboxLifecycle as L;
+    let owned = Disposition::Skip(SkipClass::WarmPodOwned);
+    let candidate = Disposition::Orphaned(OrphanReason::SuspendedWarmPod);
+    assert_eq!(
+        classify_suspended_warm_pod(None, 1),
+        Disposition::Skip(SkipClass::WarmPodUnclaimed)
+    );
+    assert_eq!(
+        classify_suspended_warm_pod(
+            Some(&SandboxRestoreState {
+                lifecycle: RowLifecycle::Unrecognized,
+                executions: vec![execution(1, false)],
+            }),
+            1
+        ),
+        Disposition::Skip(SkipClass::UnrecognizedRow)
+    );
+    for lifecycle in [
+        L::Created,
+        L::Creating,
+        L::Started,
+        L::Starting,
+        L::Stopped,
+        L::Stopping,
+        L::Paused,
+        L::Pausing,
+        L::Resuming,
+        L::Suspended,
+        L::Suspending,
+        L::Restoring,
+        L::Deleting,
+        L::Checkpointing,
+        L::Failed,
+        L::Quarantined,
+    ] {
+        let retired = with_executions(lifecycle, vec![execution(1, false)]);
+        let want = if lifecycle == L::Suspended {
+            candidate
+        } else {
+            owned
+        };
+        assert_eq!(
+            classify_suspended_warm_pod(Some(&retired), 1),
+            want,
+            "{lifecycle:?}"
+        );
+    }
+    for (label, executions) in [
+        ("active", vec![execution(1, true)]),
+        (
+            "newer active",
+            vec![execution(1, false), execution(2, true)],
+        ),
+        (
+            "newer retired",
+            vec![execution(1, false), execution(2, false)],
+        ),
+        ("none recorded", Vec::new()),
+    ] {
+        assert_eq!(
+            classify_suspended_warm_pod(Some(&with_executions(L::Suspended, executions)), 1),
+            owned,
+            "{label}"
+        );
+    }
+}
+
+/// The switch takes running warm pods at generation 1 that capture nothing on
+/// teardown, and neither it nor `running_pods` widens the other.
+#[test]
+fn the_suspended_warm_scope_is_separate_from_the_running_scope() {
+    let now = jiff::Timestamp::now();
+    let on = suspended_warm_config(false).scan_scope(now);
+    let warm = warm_pod("sbx-a", "uid-a", sandbox_id());
+    assert!(warm.is_scanned(on));
+    for other in [config(false), running_config(false), terminal_config(false)] {
+        assert!(!warm.is_scanned(other.scan_scope(now)), "{other:?}");
+    }
+    for (label, pod) in [
+        (
+            "outside the warm pool",
+            RestorePodSnapshot {
+                warm_pool: false,
+                ..warm.clone()
+            },
+        ),
+        (
+            "not running",
+            RestorePodSnapshot {
+                running: false,
+                ..warm.clone()
+            },
+        ),
+        (
+            "restored since",
+            RestorePodSnapshot {
+                generation: Some(2),
+                ..warm.clone()
+            },
+        ),
+        (
+            "captures on teardown",
+            RestorePodSnapshot {
+                captures_on_teardown: true,
+                ..warm.clone()
+            },
+        ),
+        (
+            "no identity annotations",
+            RestorePodSnapshot {
+                swept_before_restore: false,
+                ..warm
+            },
+        ),
+    ] {
+        assert!(!pod.is_scanned(on), "{label}");
+    }
+}
+
+#[test]
+fn a_warm_pod_snapshot_reads_the_phase_teardown_protocol_and_identity() {
+    let read = |phase: &str, annotations: serde_json::Value| {
+        let pod: k8s_openapi::api::core::v1::Pod = serde_json::from_value(serde_json::json!({
+            "metadata": {
+                "name": "sbx-a", "uid": "uid-a",
+                "labels": { "space.pplx.net/pool-role": "warm" },
+                "annotations": annotations,
+            },
+            "status": { "phase": phase },
+        }))
+        .expect("pod");
+        let pod = RestorePodSnapshot::from_pod(&SandboxPodView::from(pod));
+        assert!(pod.warm_pool);
+        (
+            pod.running,
+            pod.captures_on_teardown,
+            pod.swept_before_restore,
+        )
+    };
+    let identity = serde_json::json!({
+        "space.pplx.net/sandbox-id": sandbox_id().to_string(),
+        "space.pplx.net/execution-generation": "1",
+    });
+    let mut unhyphenated = identity.clone();
+    unhyphenated["space.pplx.net/sandbox-id"] = sandbox_id().to_string().replace('-', "").into();
+    assert_eq!(read("Running", unhyphenated), (true, false, false));
+    assert_eq!(read("Running", identity.clone()), (true, false, true));
+    assert_eq!(read("Pending", identity), (false, false, true));
+    assert_eq!(
+        read(
+            "Running",
+            serde_json::json!({ "space.pplx.net/teardown-protocol": "generation-suspend-v1" })
+        ),
+        (true, true, false)
+    );
+}
+
+/// Only a pod whose backup is proven at the scan and again right before the
+/// delete is deleted, under its UID and resourceVersion. Anything else drops
+/// it from the observation clock.
+#[tokio::test(start_paused = true)]
+async fn a_suspended_warm_pod_is_reaped_only_with_its_backup_proven_twice() {
+    use BackupRead::{Error, Hang, Proven, Unproven};
+    let waking = || with_executions(SandboxLifecycle::Restoring, vec![execution(1, false)]);
+    let woken = || {
+        with_executions(
+            SandboxLifecycle::Started,
+            vec![execution(1, false), execution(2, true)],
+        )
+    };
+    for (label, scan, recheck, row_on_recheck, reaped) in [
+        ("proven", Proven, Proven, None, true),
+        ("unproven", Unproven, Proven, None, false),
+        ("scan read fails", Error, Proven, None, false),
+        ("scan read hangs", Hang, Proven, None, false),
+        ("unproven on recheck", Proven, Unproven, None, false),
+        ("recheck read fails", Proven, Error, None, false),
+        ("recheck read hangs", Proven, Hang, None, false),
+        ("wake starts", Proven, Proven, Some(waking()), false),
+        ("wake completes", Proven, Proven, Some(woken()), false),
+    ] {
+        let sid = sandbox_id();
+        let mut store = FakeStore::default()
+            .with(sid, suspended_row())
+            .with_backup(sid, scan, recheck);
+        if let Some(row) = row_on_recheck {
+            store = store.with_recheck(sid, row);
+        }
+        let base = Instant::now();
+        let mut r = reconciler(
+            suspended_warm_config(false),
+            FakePods::new(vec![warm_pod("sbx-a-g1", "uid-a", sid)]),
+            store,
+            fixed_clock(base, Duration::ZERO),
+        );
+        r.observe_since("uid-a", base - Duration::from_secs(301));
+
+        let report = r.tick().await;
+
+        let want = if reaped {
+            vec![DeleteCall {
+                pod_name: "sbx-a-g1".to_owned(),
+                pod_uid: "uid-a".parse().expect("uid"),
+                resource_version: Some("100".to_owned()),
+            }]
+        } else {
+            Vec::new()
+        };
+        assert_eq!(r.pod_backend.deletes(), want, "{label}");
+        assert_eq!(report.delete_requested, u32::from(reaped), "{label}");
+        assert_eq!(r.observed_count(), 0, "{label}");
+        assert_eq!(
+            report.skipped.contains_key(&SkipClass::BackupUnproven),
+            scan != Proven,
+            "{label}"
+        );
+    }
+}
+
+/// A restore pod needs no backup to be reaped, so a warm pod that reads as one
+/// right before the delete isn't the pod the scan judged.
+#[tokio::test]
+async fn a_warm_pod_that_turns_into_a_restore_pod_is_left_alone() {
+    let sid = sandbox_id();
+    let pod = warm_pod("sbx-a-g1", "uid-a", sid);
+    let restore = RestorePodSnapshot {
+        is_restore: true,
+        ..pod.clone()
+    };
+    let base = Instant::now();
+    let mut r = reconciler(
+        suspended_warm_config(false),
+        FakePods::new(vec![pod]).with_fresh("sbx-a-g1", FreshRead::Replace(Box::new(restore))),
+        FakeStore::default()
+            .with(sid, suspended_row())
+            .with_recheck(
+                sid,
+                with_executions(SandboxLifecycle::Suspended, vec![execution(2, true)]),
+            )
+            .with_backup(sid, BackupRead::Proven, BackupRead::Unproven),
+        fixed_clock(base, Duration::ZERO),
+    );
+    r.observe_since("uid-a", base - Duration::from_secs(301));
+
+    r.tick().await;
+
+    assert!(r.pod_backend.deletes().is_empty());
+    assert_eq!(r.observed_count(), 0);
+}
+
+/// An unclaimed warm pod has no row, and is never deleted or even asked about,
+/// with every switch on.
+#[tokio::test]
+async fn an_unclaimed_warm_pod_is_never_touched() {
+    let sid = sandbox_id();
+    let base = Instant::now();
+    let mut r = reconciler(
+        ReconcilerConfig {
+            terminal_pods: true,
+            running_pods: true,
+            ..suspended_warm_config(false)
+        },
+        FakePods::new(vec![warm_pod("sbx-a-g1", "uid-a", sid)]),
+        FakeStore::default().with_backup(sid, BackupRead::Proven, BackupRead::Proven),
+        fixed_clock(base, Duration::ZERO),
+    );
+    r.observe_since("uid-a", base - Duration::from_secs(301));
+
+    let report = r.tick().await;
+
+    assert_eq!(report.skipped.get(&SkipClass::WarmPodUnclaimed), Some(&1));
+    assert!(r.pod_backend.deletes().is_empty());
+    assert!(r.store.proofs().is_empty());
+}
+
+#[tokio::test]
+async fn a_suspended_warm_pod_waits_for_the_threshold_and_dry_run_only_reports_it() {
+    for (dry_run, observed, too_young, reaped) in [(false, 299, 1, 0), (true, 301, 0, 1)] {
+        let sid = sandbox_id();
+        let base = Instant::now();
+        let mut r = reconciler(
+            suspended_warm_config(dry_run),
+            FakePods::new(vec![warm_pod("sbx-a-g1", "uid-a", sid)]),
+            FakeStore::default().with(sid, suspended_row()).with_backup(
+                sid,
+                BackupRead::Proven,
+                BackupRead::Proven,
+            ),
+            fixed_clock(base, Duration::ZERO),
+        );
+        r.observe_since("uid-a", base - Duration::from_secs(observed));
+
+        let report = r.tick().await;
+
+        assert_eq!((report.too_young, report.reaped), (too_young, reaped));
+        assert!(r.pod_backend.deletes().is_empty(), "dry_run={dry_run}");
+    }
+}
+
+/// A proof the earlier ones left too little time for goes first in the next
+/// tick, and one that hangs for the whole budget lets the next pod go.
+#[tokio::test(start_paused = true)]
+async fn a_timed_out_backup_proof_does_not_hold_up_the_queue() {
+    for (first, second) in [
+        (BackupRead::Slow(false), BackupRead::Slow(true)),
+        (BackupRead::Hang, BackupRead::Proven),
+    ] {
+        let ids = [sandbox_id(), sandbox_id()];
+        let mut config = suspended_warm_config(false);
+        // Proofs get half: enough for one slow read, not two.
+        config.tick_budget = Duration::from_secs(1);
+        let mut r = reconciler(
+            config,
+            FakePods::new(vec![
+                warm_pod("sbx-0-g1", "uid-0", ids[0]),
+                warm_pod("sbx-1-g1", "uid-1", ids[1]),
+            ]),
+            FakeStore::default()
+                .with(ids[0], suspended_row())
+                .with(ids[1], suspended_row())
+                .with_backup(ids[0], first, first)
+                .with_backup(ids[1], second, second),
+            fixed_clock(Instant::now(), Duration::ZERO),
+        );
+
+        r.tick().await;
+        assert_eq!(r.observed_count(), 0, "{first:?}");
+        r.tick().await;
+        assert_eq!(r.observed_count(), 1, "{first:?}");
+    }
+}
+
+/// However late the scan leaves the tick, a hung proof keeps time for the
+/// orphans that need no proof.
+#[tokio::test(start_paused = true)]
+async fn a_hung_backup_proof_leaves_time_for_other_orphans() {
+    let (warm, other) = (sandbox_id(), sandbox_id());
+    let base = Instant::now();
+    let mut r = reconciler(
+        suspended_warm_config(false),
+        FakePods::new(vec![
+            warm_pod("sbx-0-g1", "uid-0", warm),
+            restore_pod("sbx-1", "uid-1", other, Some("node-1")),
+        ]),
+        FakeStore {
+            scan_delay: config(false).tick_budget * 3 / 4,
+            ..FakeStore::default()
+        }
+        .with(warm, suspended_row())
+        .with(other, orphan_state())
+        .with_backup(warm, BackupRead::Hang, BackupRead::Hang),
+        fixed_clock(base, Duration::ZERO),
+    );
+    r.observe_since("uid-1", base - Duration::from_secs(301));
+
+    assert_eq!(r.tick().await.delete_requested, 1);
+    assert_eq!(r.pod_backend.deletes()[0].pod_name, "sbx-1");
+}
+
+/// A failed read says nothing new, so it doesn't get the pod reported again.
+#[tokio::test]
+async fn a_failed_backup_read_keeps_a_dry_run_report() {
+    let sid = sandbox_id();
+    let base = Instant::now();
+    let mut r = reconciler(
+        suspended_warm_config(true),
+        FakePods::new(vec![warm_pod("sbx-a-g1", "uid-a", sid)]),
+        FakeStore::default().with(sid, suspended_row()).with_backup(
+            sid,
+            BackupRead::Proven,
+            BackupRead::Proven,
+        ),
+        fixed_clock(base, Duration::ZERO),
+    );
+    r.observe_since("uid-a", base - Duration::from_secs(301));
+    assert_eq!(r.tick().await.reaped, 1);
+
+    for read in [BackupRead::Error, BackupRead::Proven] {
+        r.store.backups.insert(sid, [read, read]);
+        let report = r.tick().await;
+        assert_eq!((report.already_previewed, report.reaped), (1, 0));
+    }
+}
+
+/// Proofs are capped per tick: a pod already being observed keeps its place,
+/// and the rest take turns.
+#[tokio::test]
+async fn backup_proofs_are_capped_and_take_turns() {
+    let ids: Vec<SandboxId> = (0..4).map(|_| sandbox_id()).collect();
+    let pods = ids
+        .iter()
+        .enumerate()
+        .map(|(i, id)| warm_pod(&format!("sbx-{i}-g1"), &format!("uid-{i}"), *id))
+        .collect();
+    let mut store =
+        FakeStore::default().with_backup(ids[3], BackupRead::Proven, BackupRead::Proven);
+    for id in &ids {
+        store = store.with(*id, suspended_row());
+    }
+    let base = Instant::now();
+    let mut r = reconciler(
+        ReconcilerConfig {
+            max_deletes_per_minute: 2,
+            ..suspended_warm_config(false)
+        },
+        FakePods::new(pods),
+        store,
+        fixed_clock(base, Duration::ZERO),
+    );
+    r.observe_since("uid-3", base);
+
+    for _ in 0..3 {
+        r.tick().await;
+    }
+
+    assert_eq!(
+        r.store.proofs(),
+        [ids[3], ids[0], ids[3], ids[1], ids[3], ids[2]]
+    );
+    assert_eq!(r.observed_count(), 1);
+}
+
+/// With more proven pods than proof slots, one that was reported, or whose
+/// delete keeps failing, gives its slot up to the next.
+#[tokio::test]
+async fn an_acted_on_pod_does_not_hold_a_proof_slot() {
+    for dry_run in [true, false] {
+        let ids = [sandbox_id(), sandbox_id(), sandbox_id()];
+        let mut store = FakeStore::default();
+        for id in ids {
+            store = store.with(id, suspended_row()).with_backup(
+                id,
+                BackupRead::Proven,
+                BackupRead::Proven,
+            );
+        }
+        let mut pods = FakePods::new(vec![
+            warm_pod("sbx-0-g1", "uid-0", ids[0]),
+            warm_pod("sbx-1-g1", "uid-1", ids[1]),
+            warm_pod("sbx-2-g1", "uid-2", ids[2]),
+        ]);
+        pods.delete_fails = true;
+        let base = Instant::now();
+        let elapsed = Arc::new(Mutex::new(Duration::ZERO));
+        let clock = Arc::clone(&elapsed);
+        let mut r = reconciler(
+            ReconcilerConfig {
+                max_deletes_per_minute: 1,
+                ..suspended_warm_config(dry_run)
+            },
+            pods,
+            store,
+            Arc::new(move || base + *clock.lock().expect("clock")),
+        );
+
+        let mut reaped = 0;
+        for minute in 0..30 {
+            *elapsed.lock().expect("clock") = Duration::from_secs(61 * minute);
+            reaped += r.tick().await.reaped;
+        }
+
+        if dry_run {
+            assert_eq!(reaped, 3, "each pod is reported once");
+        } else {
+            let tried: HashSet<String> = r
+                .pod_backend
+                .deletes()
+                .into_iter()
+                .map(|d| d.pod_name)
+                .collect();
+            assert_eq!(tried.len(), 3, "{tried:?}");
+        }
+    }
+}
+
+/// Reported pods take turns too, so one that loses its backup stops counting.
+#[tokio::test]
+async fn reported_pods_take_turns_at_a_backup_proof() {
+    let ids = [sandbox_id(), sandbox_id()];
+    let mut store = FakeStore::default();
+    for id in ids {
+        store =
+            store
+                .with(id, suspended_row())
+                .with_backup(id, BackupRead::Proven, BackupRead::Proven);
+    }
+    let base = Instant::now();
+    let elapsed = Arc::new(Mutex::new(Duration::ZERO));
+    let clock = Arc::clone(&elapsed);
+    let mut r = reconciler(
+        ReconcilerConfig {
+            max_deletes_per_minute: 1,
+            ..suspended_warm_config(true)
+        },
+        FakePods::new(vec![
+            warm_pod("sbx-0-g1", "uid-0", ids[0]),
+            warm_pod("sbx-1-g1", "uid-1", ids[1]),
+        ]),
+        store,
+        Arc::new(move || base + *clock.lock().expect("clock")),
+    );
+    let mut tick = 0;
+    let mut advance = || {
+        tick += 1;
+        *elapsed.lock().expect("clock") = Duration::from_secs(301 * tick);
+    };
+    let mut reaped = 0;
+    for _ in 0..4 {
+        advance();
+        reaped += r.tick().await.reaped;
+    }
+    assert_eq!(reaped, 2, "both are reported");
+
+    // The second stays unproven for good, which must not hide the first.
+    for id in [ids[1], ids[0]] {
+        r.store
+            .backups
+            .insert(id, [BackupRead::Unproven, BackupRead::Unproven]);
+        let mut still_reported = 0;
+        for _ in 0..3 {
+            advance();
+            still_reported = r.tick().await.already_previewed;
+        }
+        assert_eq!(still_reported, u32::from(id == ids[1]));
+    }
+}
+
+/// A deleted pod whose phase turns terminal while it shuts down is out of
+/// scope but not gone, so its reap isn't confirmed yet.
+#[tokio::test]
+async fn a_reap_is_confirmed_only_once_the_warm_pod_leaves_the_cache() {
+    let sid = sandbox_id();
+    let pod = warm_pod("sbx-a-g1", "uid-a", sid);
+    let base = Instant::now();
+    let mut r = reconciler(
+        suspended_warm_config(false),
+        FakePods::new(vec![pod.clone()]),
+        FakeStore::default().with(sid, suspended_row()).with_backup(
+            sid,
+            BackupRead::Proven,
+            BackupRead::Proven,
+        ),
+        fixed_clock(base, Duration::ZERO),
+    );
+    r.observe_since("uid-a", base - Duration::from_secs(301));
+    assert_eq!(r.tick().await.delete_requested, 1);
+
+    r.pod_backend.set_listed(vec![RestorePodSnapshot {
+        running: false,
+        terminal: true,
+        terminating: true,
+        ..pod
+    }]);
+    let report = r.tick().await;
+    assert_eq!((report.terminating, report.reaped), (1, 0));
+
+    r.pod_backend.set_listed(Vec::new());
+    assert_eq!(r.tick().await.reaped, 1);
 }
