@@ -267,7 +267,9 @@ def extract_tar_usrmerge(
                 rewritten = "./" + raw_name.lstrip("./")
             if rewritten in (".", "./"):
                 continue
-            if prune and is_pruned_path(rewritten):
+            if prune and is_pruned_path(
+                rewritten, is_dir=member.isdir(), is_symlink=member.issym()
+            ):
                 continue
             rel = _normalize_rel(rewritten)
             if not rel:

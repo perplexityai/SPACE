@@ -140,11 +140,17 @@ version = "0.8.2"
                 which_info.mode = 0o755
                 tf.addfile(which_info, io.BytesIO(which_data))
 
-                # Pruned doc file
-                doc_info = tarfile.TarInfo("./usr/share/doc/sudo/README")
-                doc_data = b"docs"
-                doc_info.size = len(doc_data)
-                tf.addfile(doc_info, io.BytesIO(doc_data))
+                # Docs are pruned except the license notice, which another
+                # package can share through a doc directory symlink.
+                for doc_name in ("README", "changelog.Debian.gz", "copyright"):
+                    doc_info = tarfile.TarInfo(f"./usr/share/doc/sudo/{doc_name}")
+                    doc_data = b"docs"
+                    doc_info.size = len(doc_data)
+                    tf.addfile(doc_info, io.BytesIO(doc_data))
+                doc_link = tarfile.TarInfo("./usr/share/doc/sudo-common")
+                doc_link.type = tarfile.SYMTYPE
+                doc_link.linkname = "sudo"
+                tf.addfile(doc_link)
 
             staging = tmp_path / "staging"
             staging.mkdir()
@@ -164,7 +170,12 @@ version = "0.8.2"
             self.assertTrue((staging / "bin").is_symlink())
             self.assertEqual((staging / "bin").readlink().as_posix(), "usr/bin")
             self.assertTrue((staging / "usr/bin/ip").is_file())
-            self.assertFalse((staging / "usr/share/doc/sudo/README").exists())
+            self.assertEqual(
+                [p.name for p in (staging / "usr/share/doc/sudo").iterdir()], ["copyright"]
+            )
+            self.assertEqual(
+                (staging / "usr/share/doc/sudo-common/copyright").read_bytes(), b"docs"
+            )
 
             # Debian update-alternatives symlinks created for present targets
             self.assertEqual(

@@ -1,7 +1,7 @@
 load("@bazel_lib//lib:run_binary.bzl", "run_binary")
 load("@perplexity_rules_distroless//distroless:defs.bzl", "cacerts")
 load("@rules_oci//oci:defs.bzl", "oci_image")
-load("@rules_pkg//pkg:mappings.bzl", "pkg_attributes", "pkg_files", "strip_prefix")
+load("@rules_pkg//pkg:mappings.bzl", "pkg_attributes", "pkg_filegroup", "pkg_files", "strip_prefix")
 load("@rules_pkg//pkg:tar.bzl", "pkg_tar")
 load("@rules_python//python:defs.bzl", "py_binary")
 load("//bazel:pytest.bzl", "space_py_test")
@@ -81,16 +81,32 @@ alias(
     visibility = ["//visibility:public"],
 )
 
+# Source-built binaries ship their upstream license files, and those of the
+# libraries linked into them, under /usr/share/licenses/<package>/. The apt
+# packages' notices own /usr/share/doc/<package>/copyright, which the worker also
+# has for its Ubuntu e2fsprogs and util-linux.
+pkg_files(
+    name = "e2fsprogs_licenses",
+    srcs = [
+        "@e2fsprogs//:NOTICE",
+        "@e2fsprogs//:debian/copyright",
+        "@e2fsprogs//:lib/uuid/COPYING",
+    ],
+    attributes = pkg_attributes(mode = "0644"),
+    prefix = "/usr/share/licenses/e2fsprogs",
+    strip_prefix = strip_prefix.from_pkg(),
+)
+
 pkg_tar(
     name = "e2fsprogs_layer",
-    srcs = [
-        ":dumpe2fs",
-        ":e2fsck",
-        ":resize2fs",
-        ":tune2fs",
-    ],
+    srcs = [":e2fsprogs_licenses"],
+    files = {
+        ":dumpe2fs": "usr/local/sbin/dumpe2fs",
+        ":e2fsck": "usr/local/sbin/e2fsck",
+        ":resize2fs": "usr/local/sbin/resize2fs",
+        ":tune2fs": "usr/local/sbin/tune2fs",
+    },
     mode = "0755",
-    package_dir = "/usr/local/sbin",
     target_compatible_with = _LINUX_AMD64_ONLY,
     visibility = ["//visibility:public"],
 )
@@ -120,11 +136,41 @@ alias(
     visibility = ["//visibility:public"],
 )
 
+[
+    pkg_files(
+        name = package + "_licenses",
+        srcs = srcs,
+        attributes = pkg_attributes(mode = "0644"),
+        prefix = "/usr/share/licenses/" + package,
+        strip_prefix = strip_prefix.from_pkg(),
+    )
+    for package, srcs in {
+        "btrfs-progs": ["@btrfs_progs_src//:licenses"],
+        "lzo": ["@lzo//:COPYING"],
+        "util-linux": ["@util_linux_src//:licenses"],
+        "zlib": ["@zlib//:LICENSE"],
+        "zstd": ["@zstd//:LICENSE"],
+    }.items()
+]
+
+# btrfs and mkfs.btrfs, with the libraries linked into both.
+pkg_filegroup(
+    name = "btrfs_progs_licenses",
+    srcs = [
+        ":btrfs-progs_licenses",
+        ":lzo_licenses",
+        ":util-linux_licenses",
+        ":zlib_licenses",
+        ":zstd_licenses",
+    ],
+    visibility = ["//bazel/kind_node:__pkg__"],
+)
+
 pkg_tar(
     name = "btrfs_progs_layer",
-    srcs = [":btrfs"],
+    srcs = [":btrfs_progs_licenses"],
+    files = {":btrfs": "usr/local/sbin/btrfs"},
     mode = "0755",
-    package_dir = "/usr/local/sbin",
     target_compatible_with = _LINUX_AMD64_ONLY,
     visibility = ["//visibility:public"],
 )

@@ -48,6 +48,7 @@ run_binary(
 
 pkg_tar(
     name = "bootstrap",
+    srcs = ["//bazel/worker:btrfs_progs_licenses"],
     files = {
         "//bazel/worker:btrfs": "usr/local/sbin/btrfs",
         "//bazel/worker:mkfs.btrfs": "usr/local/sbin/mkfs.btrfs",
@@ -85,6 +86,7 @@ _KEY_ONLY_INPUTS = [
     "//bazel/kind_node:BUILD.bazel",
     "//bazel/kind_node:configure.py",
     "//bazel/kind_node:publish_metadata.py",
+    "//bazel/patches:lzo-export-license.patch",
     "//bazel/worker:BUILD.bazel",
     "//bazel/worker:btrfs_progs.BUILD.bazel",
     "//bazel/worker:util_linux.BUILD.bazel",
