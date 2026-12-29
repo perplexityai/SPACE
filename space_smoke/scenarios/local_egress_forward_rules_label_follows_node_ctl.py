@@ -49,8 +49,9 @@ def egress_forward_rules_label_follows_node_ctl(test: smoke.KindEcw) -> None:
     and no other Node is labeled. Removing that worker's shim takes the label
     off within a refresh period and restoring it brings the label back. A
     rule-free sandbox created while the labeled worker is cordoned runs on
-    an unlabeled worker, and its Pod doesn't require the label. Putting the
-    standing settings back turns publishing off and removes the label."""
+    an unlabeled worker while the named one still carries the label, and its
+    Pod doesn't require the label. Putting the standing settings back turns
+    publishing off and removes the label."""
 
     label = test.forward_rules_label
     restore = test.cross_node_restore
@@ -100,16 +101,11 @@ def egress_forward_rules_label_follows_node_ctl(test: smoke.KindEcw) -> None:
         with test.phase("a rule-free sandbox runs on an unlabeled worker and its Pod doesn't require the label"):
             label.expect_no_label_requirement(test.sandbox.sandbox_id)
             with restore.cordoned(named):
+                label.expect_labeled_now(named, "just before the rule-free sandbox is created")
                 sandbox = test.sandboxes.create()
                 landed = restore.current_placement(sandbox).node_name
-                landed_label = label.labels().get(landed)
-                test.verify(
-                    landed != named and landed_label is None,
-                    "the rule-free sandbox did not land on an unlabeled worker",
-                    landed=landed,
-                    named=named,
-                    landed_label=landed_label,
-                )
+                test.record("rule_free_worker", landed)
+                label.expect_labeled_now(named, "with the rule-free sandbox on another worker", unlabeled=landed)
                 label.expect_no_label_requirement(sandbox.sandbox_id)
                 test.expect_command(sandbox.run(f"printf %s {MARKER}"), stdout=MARKER)
 

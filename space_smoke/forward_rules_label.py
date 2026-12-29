@@ -38,7 +38,7 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 from space_smoke.capabilities import ForwardRulesLabelControl
-from space_smoke.runtime import Compensation, ResourceScope
+from space_smoke.runtime import Compensation, ResourceScope, ScenarioTimedOut
 
 if TYPE_CHECKING:
     from space_smoke.fixtures import KindEcw
@@ -125,8 +125,8 @@ class ForwardRulesLabelAssertions:
             else:
                 if stayed:
                     body_error.add_note(
-                        f"the forward rules label stayed on {', '.join(stayed)} after the standing settings were "
-                        "restored; the node-ctl mutation lease was released"
+                        f"the forward rules label stayed on, or could not be read on, {', '.join(stayed)} after the "
+                        "standing settings were restored; the node-ctl mutation lease was released"
                     )
             raise
         self.restore_standing()
@@ -184,8 +184,8 @@ class ForwardRulesLabelAssertions:
         smoke's shim links are removed, and the Lease is released. The scope's
         compensation is disarmed only once all of that is done; a step that
         raises leaves it armed for the steps still left. `strict=False`, on a
-        failed body's path, records a label that stays instead of failing and
-        returns those workers.
+        failed body's path, records a label that stays or can't be read
+        instead of failing and returns those workers.
         """
 
         stayed = self._finish_restore(label_seconds=self.stale_seconds + SLACK_SECONDS, strict=strict)
@@ -304,7 +304,10 @@ class ForwardRulesLabelAssertions:
             self._wait_toward(deadline)
 
     def expect_label_only_on(self, node_name: str, *, since: float, within: float, why: str) -> None:
-        """The label appears on `node_name` within `within` s of `since`, and nowhere else meanwhile."""
+        """The label appears on `node_name` within `within` s of `since`, and nowhere else meanwhile.
+
+        A read that ends after that deadline fails the wait whatever it returned.
+        """
 
         deadline = since + within
         while True:
@@ -318,52 +321,81 @@ class ForwardRulesLabelAssertions:
                 labels=labels,
                 failure_evidence=lambda: self._evidence(others),
             )
-            if labels.get(node_name) == LABEL_VALUE:
-                self._labeled.add(node_name)
-                self._fixture.record(_record_name("label_seconds", why), round(time.monotonic() - since, 1))
+            now = time.monotonic()
+            if labels.get(node_name) == LABEL_VALUE and now <= deadline:
+                self._fixture.record(_record_name("label_seconds", why), round(now - since, 1))
                 return
-            if time.monotonic() >= deadline:
+            if now >= deadline:
                 self._fixture.verify(
                     False,
                     f"the forward rules label did not appear on the named worker within {within:g} s, {why}",
                     named=node_name,
                     labels=labels,
+                    read_after_seconds=round(now - since, 1),
                     failure_evidence=lambda: self._evidence([node_name]),
                 )
             self._wait_toward(deadline)
 
+    def expect_labeled_now(self, node_name: str, why: str, *, unlabeled: str | None = None) -> None:
+        """One read of every Node shows the label on `node_name` alone, and has the Node `unlabeled` without it."""
+
+        labels = self.labels()
+        self._fixture.verify(
+            {node: value for node, value in labels.items() if value is not None} == {node_name: LABEL_VALUE}
+            and (unlabeled is None or (unlabeled in labels and labels[unlabeled] is None)),
+            f"the forward rules label is not on the named worker alone {why}",
+            named=node_name,
+            unlabeled=unlabeled,
+            labels=labels,
+            failure_evidence=lambda: self._evidence([node_name]),
+        )
+
     def expect_label_gone(self, node_name: str, *, since: float, within: float, why: str) -> None:
-        """The label leaves `node_name` within `within` s of `since`."""
+        """The label leaves `node_name` within `within` s of `since`; a read that ends later fails the wait."""
 
         deadline = since + within
         while True:
             value = self._control.node_label(node_name, LABEL)
-            if value is None:
+            now = time.monotonic()
+            if value is None and now <= deadline:
                 self._labeled.discard(node_name)
-                self._fixture.record(_record_name("unlabel_seconds", why), round(time.monotonic() - since, 1))
+                self._fixture.record(_record_name("unlabel_seconds", why), round(now - since, 1))
                 return
-            if time.monotonic() >= deadline:
+            if now >= deadline:
                 self._fixture.verify(
                     False,
-                    f"the forward rules label stayed on the worker past {within:g} s, {why}",
+                    f"the forward rules label did not leave the worker within {within:g} s, {why}",
                     node=node_name,
                     value=value,
+                    read_after_seconds=round(now - since, 1),
                     failure_evidence=lambda: self._evidence([node_name]),
                 )
             self._wait_toward(deadline)
 
     def _await_label_gone(self, node_name: str, *, since: float, within: float) -> bool:
-        """Wait up to `within` s of `since` for the label to leave `node_name`; record the outcome, never raise."""
+        """Wait up to `within` s of `since` for the label to leave `node_name`; record the outcome.
+
+        A failed read is recorded and read again until then; only the
+        scenario's own timeout is raised.
+        """
 
         deadline = since + within
         while True:
-            value = self._control.node_label(node_name, LABEL)
-            if value is None or time.monotonic() >= deadline:
+            value: str | None = None
+            failed: str | None = None
+            try:
+                value = self._control.node_label(node_name, LABEL)
+            except ScenarioTimedOut:
+                raise
+            except Exception as error:  # noqa: BLE001 - recorded below
+                failed = repr(error)[:1_000]
+            gone = failed is None and value is None
+            if gone or time.monotonic() >= deadline:
                 self._fixture.record(
                     _record_name("label_after_restore", node_name),
-                    {"value": value, "seconds": round(time.monotonic() - since, 1)},
+                    {"value": value, "read_failure": failed, "seconds": round(time.monotonic() - since, 1)},
                 )
-                return value is None
+                return gone
             self._wait_toward(deadline)
 
     def expect_written_by_node_ctl(self, node_name: str) -> None:

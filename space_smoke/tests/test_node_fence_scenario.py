@@ -127,6 +127,10 @@ class _Control:
         self.calls.append("lease")
         return lambda: self.calls.append("lease:release")
 
+    def acquire_node_ctl_mutation(self):
+        self.calls.append("node-ctl-lease")
+        return lambda: self.calls.append("node-ctl-lease:release")
+
     def node_ctl_identity_for_sandbox(self, sandbox_id):
         return self.identity
 
