@@ -15,14 +15,14 @@ TIMEOUT_MINUTES = 60
 # another canary than revision A's (`space_smoke/firewall_rules_faults.py`).
 # Apart from `local.firewall_rules_controller_and_wakeup_faults_are_safe`
 # because the held target fails only past the controller's attempt deadline
-# (600 s), longer than that scenario's other cases together.
+# (`ATTEMPT_DEADLINE_SECONDS` in `space_smoke/firewall_rules.py`).
 @smoke.scenario(
     "local.firewall_rules_held_wakeup_fails_at_max_attempts",
     tier="manual",
     manual_reason=(
         "Rolls the Internal API, every worker node-manager and node-ctl, the cluster controller and "
-        "the public APIs to turn the firewall rules path on, and back, and cuts a worker's node-api "
-        "for over ten minutes; it can't share the bench with another firewall rules scenario."
+        "the public APIs to turn the firewall rules path on, and back, and holds a worker's node-api "
+        "trigger past the attempt deadline; it can't share the bench with another firewall rules scenario."
     ),
     # Node readbacks aren't access; no guest may idle out within the run.
     sandbox=smoke.SandboxConfig(timeout=TIMEOUT_MINUTES * 60),

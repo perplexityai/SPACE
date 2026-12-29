@@ -196,15 +196,7 @@ control_plane=$cluster-control-plane
 context=kind-$cluster
 kube=(kubectl --context "$context")
 guard_cluster
-python3 "$kind_dir/scripts/datadog_backend.py" guard-owner
-# Refuse an unrelated log namespace/release before installing any receiver.
-bash "$kind_dir/logs/local.sh" preflight
-
-if [[ $(field log_route) != alloy ]]; then
-  # A missing owned log namespace is a no-op, not permission to create one.
-  bash "$kind_dir/logs/local.sh" pause
-  log 'native profile: owned Alloy paused; backends and data retained'
-elif [[ $(field install_observability) == True ]]; then
+configure_placement() {
   backend_scheduling=()
   if [[ $layout == ci ]]; then
     infra_node=$("${kube[@]}" get nodes -l space.pplx.net/node-pool=infra \
@@ -215,7 +207,30 @@ elif [[ $(field install_observability) == True ]]; then
     fi
     backend_scheduling=(--set-string 'scheduling.nodeSelector.space\.pplx\.net/node-pool=infra')
   fi
-  load_pinned_images
+}
+
+# The fixture can populate containerd before its packaged charts arrive.
+# Never create a namespace, run Helm or change an existing release here.
+if [[ ${1:-} == --load-only ]]; then
+  if [[ $(field log_route) == alloy && $(field install_observability) == True ]]; then
+    configure_placement
+    load_pinned_images
+  fi
+  exit 0
+fi
+python3 "$kind_dir/scripts/datadog_backend.py" guard-owner
+# Refuse an unrelated log namespace/release before installing any receiver.
+bash "$kind_dir/logs/local.sh" preflight
+
+if [[ $(field log_route) != alloy ]]; then
+  # A missing owned log namespace is a no-op, not permission to create one.
+  bash "$kind_dir/logs/local.sh" pause
+  log 'native profile: owned Alloy paused; backends and data retained'
+elif [[ $(field install_observability) == True ]]; then
+  configure_placement
+  if [[ ${1:-} != --install-only ]]; then
+    load_pinned_images
+  fi
   signals=$(python3 -c 'import json,sys; print("\n".join(json.load(sys.stdin)["local_signals"]))' <<<"$plan")
   grafana=(--set datasources.prometheus.enabled=false --set datasources.tempo.enabled=false)
   # The metrics and traces receivers and the logs backend are each their own

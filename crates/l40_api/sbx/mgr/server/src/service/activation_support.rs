@@ -1586,6 +1586,7 @@ where
                     );
                     return Err(activation_completion_lost_status(SandboxState::Starting));
                 }
+                crate::usage_reports::sandbox_started(sandbox_id);
                 if let Some(response) = agent
                     && let Ok(Some(sandbox)) = crate::db::read::sandbox(&db, sandbox_id)
                 {
@@ -1884,6 +1885,7 @@ async fn mark_restore_after_network_ready(
             ));
         }
     }
+    crate::usage_reports::sandbox_started(sandbox_id);
     mark_sandbox_dirty(db, sandbox_id);
     Ok(())
 }

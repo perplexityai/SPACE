@@ -33,6 +33,7 @@ async fn run_exec_stream(
                 stdin: false,
                 pty: None,
                 clean_env: false,
+                confinement: None,
                 process_id: None,
             }),
         })
