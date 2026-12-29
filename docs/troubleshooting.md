@@ -184,11 +184,13 @@ sandbox and its filesystem, not just the restore-upgrade backup.
 The command reads the sandbox's state and failure reason before it sends
 anything, and sandbox-manager checks them again under the sandbox's cleanup
 lock. It also refuses while a capture could still finish:
-while the sandbox's suspend attempt is inside its six-hour window, while a
+while the sandbox's suspend attempt is inside its discard window (six hours,
+or `SPACE_SBXMGR_DISCARD_WAIT_SECS`), while a
 backup of its artifacts is being admitted or its upload is pending, running
 or cancelling, and while its runtime is live or its liveness can't be read.
 A sandbox quarantined at once can therefore be discarded only once its
-attempt's window has passed. sandbox-manager logs the reason in a warning
+attempt's window has passed; a window of 0 doesn't wait, and the other checks
+still apply. sandbox-manager logs the reason in a warning
 line before it admits the delete (a restart after admission still finishes
 it), then records it in a `delete_requested` event with operation
 `discard_retained_filesystem` and deletes the sandbox and its filesystem.

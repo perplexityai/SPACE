@@ -13,8 +13,8 @@ while the suspend sits in `suspending`, the sandbox's Firecracker is killed,
 and node-manager is released, so the suspend's next node-manager call finds
 the runtime gone. The sandbox is paused in memory first, so the suspend needs
 no node-manager call before its row reaches `suspending`. Kind sets a short
-discard window through a test hook (`SPACE_SBX_DISCARD_ATTEMPT_WINDOW_SECS`);
-production waits six hours.
+discard window (`SPACE_SBXMGR_DISCARD_WAIT_SECS`); the default is six
+hours.
 """
 
 from __future__ import annotations
@@ -35,7 +35,7 @@ DISCARD_REASON = "space-smoke: the interrupted suspend's filesystem is disposabl
 # (`discard_capture_unfinished`). The in-window check requires it: any other
 # failure, a transport error or another unfinished-capture reason, doesn't show
 # the window refused the discard.
-IN_WINDOW_REFUSAL = "its suspend attempt is inside its recovery window"
+IN_WINDOW_REFUSAL = "its suspend attempt is inside the discard window"
 # How long before the window ends the in-window discard must run, so a slow
 # phase can't let the window close under it and turn the check into a no-op.
 WINDOW_MARGIN_SECONDS = 20
@@ -93,13 +93,24 @@ class RetainedOnlyCopyAssertions:
         return self._node
 
     def locate(self) -> None:
-        """Read the node the sandbox runs on."""
+        """Read the node the sandbox runs on, and check its discard window can be waited out.
+
+        Checked before anything is broken: a bench whose sandbox-manager keeps
+        the six-hour default would leave a quarantined sandbox behind.
+        """
 
         node = self._control.sandbox_node_name(self._sandbox_id)
         self._fixture.verify(node is not None, "the sandbox has no active node")
         assert node is not None
         self._node = node
         self._fixture.record("node", node)
+        window = self._window()
+        if window > CLEANUP_WINDOW_WAIT_SECONDS:
+            raise InconclusiveSmoke(
+                f"the node's discard window is {window} s, longer than the "
+                f"{CLEANUP_WINDOW_WAIT_SECONDS} s this scenario can wait out; "
+                "redeploy sandbox-manager with Kind's values-kind.yaml"
+            )
 
     def _row(self) -> str | None:
         return self._control.node_sandbox_state(self.node, self._sandbox_id)

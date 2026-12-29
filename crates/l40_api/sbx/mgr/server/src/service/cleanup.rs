@@ -1116,11 +1116,12 @@ impl SandboxManagerService {
     }
 
     /// Why a capture of this retained sandbox may still be finishing, if it
-    /// may: its suspend attempt is inside the recovery window in which a
-    /// capture can still converge, a backup upload of its artifacts is
-    /// pending, running or cancelling, or its runtime is live or can't be read
-    /// to be gone. Past the window an unresolved receipt doesn't block: that
-    /// is the evidence the retention policy keeps for this operator recovery.
+    /// may: its suspend attempt is inside the discard window (by default the
+    /// recovery window, in which a capture can still converge), a backup
+    /// upload of its artifacts is pending, running or cancelling, or its
+    /// runtime is live or can't be read to be gone. Past the window an
+    /// unresolved receipt doesn't block: that is the evidence the retention
+    /// policy keeps for this operator recovery.
     fn discard_capture_unfinished(
         &self,
         conn: &crate::db::Connection,
@@ -1137,11 +1138,11 @@ impl SandboxManagerService {
                 crate::service::retained_filesystem_discard::attempt_inside_window(
                     attempt.started_at,
                     jiff::Timestamp::now().as_second(),
-                    crate::service::retained_filesystem_discard::discard_attempt_window(),
+                    self.discard_attempt_window,
                 )
             })
         {
-            return Ok(Some("its suspend attempt is inside its recovery window"));
+            return Ok(Some("its suspend attempt is inside the discard window"));
         }
         if crate::db::read::snapshot_upload_in_flight(conn, sandbox_id).map_err(read_error)? {
             return Ok(Some("a backup upload of its artifacts is in flight"));
