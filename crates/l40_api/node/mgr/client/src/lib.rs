@@ -441,3 +441,4 @@ pub fn local_manager_request<T>(message: T, sync_cluster: bool) -> Request<T> {
 mod tests;
 
 pub use pplx_space_node_mgr_protocol::capture_receipt;
+pub use pplx_space_node_mgr_protocol::volume_slot_refusal;

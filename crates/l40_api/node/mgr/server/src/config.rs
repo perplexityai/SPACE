@@ -17,6 +17,8 @@ pub(crate) struct ServiceSettings {
     pub lifecycle_limiter: crate::lifecycle_limiter::LifecycleLimiter,
     pub runtime_paths: RuntimePaths,
     pub guest_console_logs: bool,
+    /// Report lifecycle facts for usage accounting. Off means nothing is metered.
+    pub usage_accounting: bool,
     /// Startup settings, the upper bound any cluster policy narrows.
     pub execution_policy: pplx_space_node_runtime_core::selection::ExecutionPolicy,
     pub execution_policy_record: PathBuf,
@@ -85,14 +87,8 @@ impl ServiceSettings {
                 ),
                 store: ArtifactStorePaths::default(),
             },
-            guest_console_logs: std::env::var("SPACE_ENABLE_GUEST_CONSOLE_LOGS").is_ok_and(
-                |value| {
-                    matches!(
-                        value.trim().to_ascii_lowercase().as_str(),
-                        "1" | "true" | "yes" | "on"
-                    )
-                },
-            ),
+            guest_console_logs: switch("SPACE_ENABLE_GUEST_CONSOLE_LOGS"),
+            usage_accounting: switch("SPACE_SANDBOX_USAGE_ACCOUNTING"),
             memory_admission_sources: crate::memory_admission::MemoryAdmissionSources::default(),
             runtime_supervisor: crate::runtime_supervisor_client::RuntimeSupervisorLazyClient::new(
             ),
@@ -104,6 +100,7 @@ impl ServiceSettings {
         tracing::info!(
             disk_admission = ?settings.disk_admission,
             guest_console_logs = settings.guest_console_logs,
+            usage_accounting = settings.usage_accounting,
             allowed_environments = ?settings.execution_policy.allowed_references().collect::<Vec<_>>(),
             default_environment = ?settings.execution_policy.default_reference(),
             legacy_unbound_allowed = settings.execution_policy.legacy_unbound_allowed(),
@@ -111,6 +108,16 @@ impl ServiceSettings {
         );
         Ok(settings)
     }
+}
+
+/// An opt-in switch: off when unset or not recognized.
+fn switch(name: &str) -> bool {
+    std::env::var(name).is_ok_and(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
 }
 
 fn path(name: &str, default: &str) -> PathBuf {

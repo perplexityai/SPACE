@@ -1,7 +1,5 @@
 use std::fmt::Debug;
-use std::fs::File;
 use std::os::fd::{AsFd as _, BorrowedFd, OwnedFd};
-use std::os::unix::fs::MetadataExt as _;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -9,183 +7,14 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use pplx_space_byte_size::DiskSize;
 
 use super::{Attachment, DriveBackend, DriveError, SECTOR_BYTES};
+pub(crate) use contract::{Endpoint, assert_drive_backend_contract, identity};
 
-mod model;
+// The same file as the fixtures crate's: here its traits are those of the
+// crate under test, which are not the ones that a dependency would name.
+#[path = "../../test/fixtures/src/contract.rs"]
+mod contract;
 
-/// What a backend's tests give the contract: one endpoint, reached by routes
-/// that do not go through the backend.
-pub(crate) trait Endpoint {
-    type Data: Debug + PartialEq;
-
-    /// A new backend value for the endpoint, as a restarted caller builds.
-    fn open(&self) -> Box<dyn DriveBackend>;
-
-    /// What the first endpoint stores, whatever is at the path now.
-    fn data(&self) -> Self::Data;
-
-    /// Puts another usable endpoint at the path, as a rename over a device
-    /// node does. The contract also calls this when the path is empty. An
-    /// endpoint that was there stays as it is for whoever pinned it.
-    fn swap(&self);
-
-    /// Leaves the path empty, as an unlink of a device node does. The
-    /// endpoint that was there stays as it is for whoever pinned it.
-    fn remove(&self);
-}
-
-/// The rules a caller may rely on for any backend. It ends with another
-/// endpoint at the path.
-pub(crate) fn assert_drive_backend_contract<E: Endpoint>(endpoint: &E) {
-    let data = || endpoint.data();
-    let stored = data();
-    let mut drive = endpoint.open();
-    assert_not_prepared(drive.as_mut(), "before prepare");
-    assert!(
-        drive.release().is_ok(),
-        "release before prepare must succeed"
-    );
-    assert_eq!(data(), stored, "release must not change the endpoint");
-
-    let first = drive.prepare().unwrap();
-    let pinned = identity(drive.pinned().unwrap());
-    assert_eq!(
-        drive.prepare().unwrap(),
-        first,
-        "prepare twice must return an equal attachment"
-    );
-    assert_eq!(
-        identity(drive.pinned().unwrap()),
-        pinned,
-        "prepare twice must keep the same pinned endpoint"
-    );
-    drive.check().unwrap();
-    assert_eq!(data(), stored, "prepare must not change the endpoint");
-
-    drive.flush().unwrap();
-    assert_eq!(data(), stored, "flush must not change the endpoint");
-
-    drive.release().unwrap();
-    assert!(drive.release().is_ok(), "release twice must succeed");
-    assert_not_prepared(drive.as_mut(), "after release");
-    assert_eq!(data(), stored, "release must not change the endpoint");
-
-    assert_eq!(
-        drive.prepare().unwrap(),
-        first,
-        "prepare after release must return an equal attachment"
-    );
-    assert_eq!(identity(drive.pinned().unwrap()), pinned);
-    drop(drive);
-    assert_eq!(data(), stored, "drop must not change the endpoint");
-
-    // A caller that restarts builds a new value from the same inputs, and may
-    // do so on another thread.
-    let mut restarted = endpoint.open();
-    let (mut drive, attachment) = std::thread::spawn(move || {
-        let attachment = restarted.prepare().unwrap();
-        (restarted, attachment)
-    })
-    .join()
-    .unwrap();
-    assert_eq!(
-        attachment, first,
-        "a new backend value must return an equal attachment"
-    );
-    assert_eq!(data(), stored);
-
-    // Another endpoint takes the path. The caller has bound the pin, so the
-    // pin must stay on the endpoint that was checked.
-    let checked = identity(drive.pinned().unwrap());
-    endpoint.swap();
-    assert!(
-        matches!(drive.check(), Err(DriveError::Replaced)),
-        "check must fail with Replaced after the endpoint is swapped"
-    );
-    assert_eq!(
-        identity(drive.pinned().unwrap()),
-        checked,
-        "pinned must keep the endpoint that was checked"
-    );
-    assert_pin_holds(drive.as_mut(), &first, checked, "after a swap");
-    assert!(
-        matches!(drive.check(), Err(DriveError::Replaced)),
-        "check must keep failing with Replaced"
-    );
-    assert_eq!(data(), stored, "a swap must not change the first endpoint");
-
-    drive.release().unwrap();
-    let second = drive.prepare().unwrap();
-    let swapped_in = identity(drive.pinned().unwrap());
-    assert_ne!(
-        swapped_in, checked,
-        "prepare after release must pin the endpoint now at the path"
-    );
-    drive.check().unwrap();
-
-    // Nothing is at the path. The pin still holds; a new pin cannot be made.
-    endpoint.remove();
-    assert!(
-        matches!(drive.check(), Err(DriveError::Missing)),
-        "check must fail with Missing after the endpoint is removed"
-    );
-    assert_pin_holds(drive.as_mut(), &second, swapped_in, "after a removal");
-    drive.release().unwrap();
-    assert!(
-        matches!(drive.prepare(), Err(DriveError::Missing)),
-        "prepare must fail with Missing when the path is empty"
-    );
-    assert_not_prepared(drive.as_mut(), "after a failed prepare");
-
-    endpoint.swap();
-    assert!(
-        drive.prepare().is_ok(),
-        "prepare must succeed after one that failed"
-    );
-    drive.check().unwrap();
-    assert_eq!(data(), stored);
-}
-
-/// With a pin held, `prepare` must not look at the path again.
-fn assert_pin_holds(
-    drive: &mut dyn DriveBackend,
-    attachment: &Attachment,
-    pin: (u64, u64),
-    when: &str,
-) {
-    assert_eq!(
-        drive.prepare().ok().as_ref(),
-        Some(attachment),
-        "prepare must return the pinned endpoint's attachment {when}"
-    );
-    assert_eq!(
-        identity(drive.pinned().unwrap()),
-        pin,
-        "prepare must not change the pin {when}"
-    );
-}
-
-fn assert_not_prepared(drive: &mut dyn DriveBackend, when: &str) {
-    assert!(
-        matches!(drive.pinned(), Err(DriveError::NotPrepared)),
-        "pinned must fail with NotPrepared {when}"
-    );
-    assert!(
-        matches!(drive.check(), Err(DriveError::NotPrepared)),
-        "check must fail with NotPrepared {when}"
-    );
-    assert!(
-        matches!(drive.flush(), Err(DriveError::NotPrepared)),
-        "flush must fail with NotPrepared {when}"
-    );
-}
-
-/// Which file a descriptor names, whatever path it was opened by.
-fn identity(fd: BorrowedFd<'_>) -> (u64, u64) {
-    let metadata = File::from(fd.try_clone_to_owned().unwrap())
-        .metadata()
-        .unwrap();
-    (metadata.dev(), metadata.ino())
-}
+pub(crate) mod model;
 
 /// One way a backend can break the contract. Each test changes only this.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -200,6 +29,8 @@ enum Fault {
     SwapUndetected,
     RemovalUndetected,
     FlushWrites,
+    FailedFlushForgotten,
+    PrepareClearsFailedFlush,
     ReleaseTruncates,
     ReleaseFailsBeforePrepare,
     ReleaseFailsWhenRepeated,
@@ -210,7 +41,7 @@ enum Fault {
 
 /// Every [`Fault`], `None` first. [`calls_can_show`] matches every variant, so
 /// a new one fails the build there until it is sorted and added here.
-const ALL_FAULTS: [Fault; 16] = [
+const ALL_FAULTS: [Fault; 18] = [
     Fault::None,
     Fault::PinnedBeforePrepare,
     Fault::PrepareDrifts,
@@ -221,6 +52,8 @@ const ALL_FAULTS: [Fault; 16] = [
     Fault::SwapUndetected,
     Fault::RemovalUndetected,
     Fault::FlushWrites,
+    Fault::FailedFlushForgotten,
+    Fault::PrepareClearsFailedFlush,
     Fault::ReleaseTruncates,
     Fault::ReleaseFailsBeforePrepare,
     Fault::ReleaseFailsWhenRepeated,
@@ -238,6 +71,8 @@ fn calls_can_show(fault: Fault) -> bool {
         | Fault::PrepareDrifts
         | Fault::PrepareRepins
         | Fault::FlushWrites
+        | Fault::FailedFlushForgotten
+        | Fault::PrepareClearsFailedFlush
         | Fault::ReleaseTruncates
         | Fault::ReleaseFailsBeforePrepare
         | Fault::ReleaseFailsWhenRepeated
@@ -273,7 +108,9 @@ struct FakeDevice {
     opens: u64,
     clones: u64,
     prepares: u64,
+    /// The flushes that reached the device.
     flushes: u64,
+    fail_next_flush: bool,
 }
 
 impl FakeDevice {
@@ -288,6 +125,7 @@ impl FakeDevice {
             clones: 0,
             prepares: 0,
             flushes: 0,
+            fail_next_flush: false,
         }))
     }
 
@@ -302,6 +140,8 @@ struct FakeDrive {
     device: Arc<Mutex<FakeDevice>>,
     fault: Fault,
     pin: Option<OwnedFd>,
+    /// A flush of the pin failed.
+    flush_failed: bool,
     opened: u64,
 }
 
@@ -315,6 +155,7 @@ impl FakeDrive {
             device: Arc::clone(device),
             fault,
             pin: None,
+            flush_failed: false,
             opened: 0,
         };
         let mut device = lock(device);
@@ -346,6 +187,9 @@ impl DriveBackend for FakeDrive {
             self.pin = Some(UnixStream::pair().map_err(DriveError::Io)?.0.into());
         }
         device.prepares += 1;
+        if self.fault == Fault::PrepareClearsFailedFlush {
+            self.flush_failed = false;
+        }
         let growth_bytes = match self.fault {
             Fault::PrepareDrifts => device.prepares,
             Fault::StateOutlivesTheValue => self.opened,
@@ -381,11 +225,21 @@ impl DriveBackend for FakeDrive {
     fn flush(&mut self) -> Result<(), DriveError> {
         self.pinned()?;
         let mut device = lock(&self.device);
-        if !device.read_only {
-            device.flushes += 1;
-        }
         if self.fault == Fault::FlushWrites {
             device.bytes[0] ^= 1;
+        }
+        if device.read_only {
+            return Ok(());
+        }
+        if self.flush_failed {
+            return Err(DriveError::FlushFailed);
+        }
+        device.flushes += 1;
+        if std::mem::take(&mut device.fail_next_flush) {
+            self.flush_failed = self.fault != Fault::FailedFlushForgotten;
+            return Err(DriveError::Io(std::io::Error::other(
+                "the device failed the flush",
+            )));
         }
         Ok(())
     }
@@ -403,6 +257,7 @@ impl DriveBackend for FakeDrive {
         if self.fault != Fault::PinSurvivesRelease {
             self.pin = None;
         }
+        self.flush_failed = false;
         if self.fault == Fault::ReleaseTruncates {
             lock(&self.device).bytes.clear();
         }
@@ -442,6 +297,14 @@ impl Endpoint for FakeEndpoint {
 
     fn remove(&self) {
         lock(&self.device).present = false;
+    }
+
+    fn fail_next_flush(&self, armed: bool) {
+        lock(&self.device).fail_next_flush = armed;
+    }
+
+    fn write(&self, value: u8) {
+        lock(&self.device).bytes[0] = value;
     }
 }
 
@@ -490,7 +353,9 @@ fn attachment_reports_growth_without_a_limit() {
 fn contract_holds_for_a_block_device_shaped_fake() {
     let device = run_contract(Fault::None, false);
     let device = lock(&device);
-    assert_eq!((device.opens, device.flushes), (2, 1));
+    // Four flushes reach the device: two that succeed and two that it
+    // fails. The three after a failed one do not.
+    assert_eq!((device.opens, device.flushes), (2, 4));
 }
 
 #[test]
@@ -578,6 +443,18 @@ fn contract_catches_a_prepare_that_needs_the_path_while_pinned() {
 #[should_panic(expected = "flush must not change the endpoint")]
 fn contract_catches_a_flush_that_writes() {
     run_contract(Fault::FlushWrites, false);
+}
+
+#[test]
+#[should_panic(expected = "flush after one that failed must fail with FlushFailed")]
+fn contract_catches_a_flush_that_succeeds_after_one_that_failed() {
+    run_contract(Fault::FailedFlushForgotten, false);
+}
+
+#[test]
+#[should_panic(expected = "prepare with the endpoint pinned must not clear a failed flush")]
+fn contract_catches_a_prepare_that_clears_a_failed_flush() {
+    run_contract(Fault::PrepareClearsFailedFlush, false);
 }
 
 #[test]

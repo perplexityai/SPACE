@@ -9,11 +9,13 @@ layers and Firecracker seed ext4 rootfs images.
 
 from __future__ import annotations
 
+import posixpath
+
 USRMERGE_PREFIXES: tuple[str, ...] = ("bin", "sbin", "lib", "lib64")
 
 # Documentation, man pages, locales, and packaging metadata that are never read
 # at runtime (keeping every runtime binary, shared library, config file, and CA
-# bundle intact).
+# bundle intact). is_pruned_path exempts the license notices under _DOC_ROOT.
 PRUNED_PREFIXES: tuple[str, ...] = (
     "./usr/share/doc/",
     "./usr/share/man/",
@@ -25,9 +27,32 @@ PRUNED_PREFIXES: tuple[str, ...] = (
 )
 
 
-def is_pruned_path(path: str) -> bool:
-    """Return True if a normalized merged-usr tar path should be pruned."""
-    normalized = path.rstrip("/") + "/"
+_DOC_ROOT = "./usr/share/doc/"
+
+
+def _is_license_notice(path: str, *, is_dir: bool, is_symlink: bool) -> bool:
+    """Return True for the /usr/share/doc entries that carry a package's license.
+
+    Debian Policy 12.5 puts the license at /usr/share/doc/<package>/copyright, and
+    lets a package replace its doc directory with a symlink to another package's.
+    Apache-2.0 section 4(d) also requires passing on an upstream NOTICE file.
+    """
+    match path.removeprefix(_DOC_ROOT).rstrip("/").split("/"):
+        case [""]:
+            return is_dir
+        case [_]:
+            return is_dir or is_symlink
+        case [_, name]:
+            return name == "copyright" or name.upper().startswith("NOTICE")
+        case _:
+            return False
+
+
+def is_pruned_path(path: str, *, is_dir: bool = False, is_symlink: bool = False) -> bool:
+    """Return True if a merged-usr tar path should be pruned."""
+    normalized = "./" + posixpath.normpath("/" + path).lstrip("/") + "/"
+    if normalized.startswith(_DOC_ROOT):
+        return not _is_license_notice(normalized, is_dir=is_dir, is_symlink=is_symlink)
     return any(normalized.startswith(prefix) for prefix in PRUNED_PREFIXES)
 
 

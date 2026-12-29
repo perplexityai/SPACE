@@ -10,6 +10,7 @@ fn main() -> anyhow::Result<()> {
         &[
             proto_root.join("spaced/platform/v1/platform.proto"),
             proto_root.join("spaced/update/v1/update.proto"),
+            proto_root.join("spaced/volumes/v1/volumes.proto"),
         ],
         &shared_includes,
     )?;
@@ -30,7 +31,8 @@ fn main() -> anyhow::Result<()> {
     let builder = tonic_prost_build::configure()
         .extern_path(".space.spaced.update.v1", "crate::proto::update")
         .extern_path(".space.spaced.operations.v1", "crate::proto::operations")
-        .extern_path(".space.spaced.platform.v1", "crate::proto::platform");
+        .extern_path(".space.spaced.platform.v1", "crate::proto::platform")
+        .extern_path(".space.spaced.volumes.v1", "crate::proto::volumes");
     pplx_space_common_proto_build::compile_protos(
         builder,
         &[

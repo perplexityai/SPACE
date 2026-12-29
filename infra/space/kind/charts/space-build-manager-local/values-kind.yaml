@@ -1,0 +1,3 @@
+# Kind's overrides. The bring-up creates this Secret; other clusters opt in.
+operatorSsh:
+  caSecretName: space-operator-ssh-ca

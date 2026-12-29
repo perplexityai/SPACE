@@ -1,5 +1,8 @@
 use super::*;
-use crate::proto::{CloneCapabilitiesRequest, CloneCapabilitiesResponse};
+use crate::proto::{
+    CloneCapabilitiesRequest, CloneCapabilitiesResponse, GetVolumeSlotRequest,
+    GetVolumeSlotResponse,
+};
 use pplx_space_node_runtime_core::launch_admission::runtime_operation_status;
 use tracing::Instrument as _;
 
@@ -303,6 +306,13 @@ impl NodeManager for NodeManagerService {
         NodeManagerService::resume_sandbox(self, request).await
     }
 
+    async fn get_volume_slot(
+        &self,
+        request: Request<GetVolumeSlotRequest>,
+    ) -> Result<Response<GetVolumeSlotResponse>, Status> {
+        NodeManagerService::get_volume_slot(self, request).await
+    }
+
     async fn get_vm_state(
         &self,
         request: Request<crate::proto::GetVmStateRequest>,
@@ -440,6 +450,13 @@ impl NodeManager for NodeManagerService {
         request: Request<UpdateCgroupRequest>,
     ) -> Result<Response<UpdateCgroupResponse>, Status> {
         NodeManagerService::update_cgroup(self, request).await
+    }
+
+    async fn report_sandbox_running(
+        &self,
+        request: Request<crate::proto::ReportSandboxRunningRequest>,
+    ) -> Result<Response<crate::proto::ReportSandboxRunningResponse>, Status> {
+        NodeManagerService::report_sandbox_running(self, request).await
     }
 
     async fn clone_sandbox_into_prepared_root(

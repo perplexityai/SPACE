@@ -68,6 +68,14 @@ pub struct ReconcilerConfig {
     /// on, each tick snapshots every sandbox pod in the reflector cache, not
     /// just the restore and terminal ones.
     pub running_pods: bool,
+    /// Also classify running warm-pool pods still at their first execution
+    /// generation, and reap one whose sandbox is `suspended` with a complete
+    /// backup (see [`super::classify::classify_suspended_warm_pod`]). Off by
+    /// default; turned on with
+    /// `SPACE_ORPHANED_RESTORE_POD_GC_SUSPENDED_WARM_PODS=true`, and subject
+    /// to [`Self::enabled`] and [`Self::dry_run`] like every other reap. It
+    /// doesn't widen [`Self::running_pods`], nor that this.
+    pub suspended_warm_pods: bool,
     /// Minimum pod age, by `creationTimestamp`, before `running_pods`
     /// classifies a pod.
     pub running_pod_min_age: PositiveDuration,
@@ -105,6 +113,7 @@ impl Default for ReconcilerConfig {
             enabled: false,
             terminal_pods: false,
             running_pods: false,
+            suspended_warm_pods: false,
             running_pod_min_age: PositiveDuration::new_panic(DEFAULT_RUNNING_POD_MIN_AGE),
             dry_run: true,
             interval: DEFAULT_INTERVAL,
@@ -138,6 +147,10 @@ impl ReconcilerConfig {
             running_pods: config.truthy_default(
                 "SPACE_ORPHANED_RESTORE_POD_GC_RUNNING_PODS",
                 default.running_pods,
+            ),
+            suspended_warm_pods: config.truthy_default(
+                "SPACE_ORPHANED_RESTORE_POD_GC_SUSPENDED_WARM_PODS",
+                default.suspended_warm_pods,
             ),
             running_pod_min_age: config.bounded_positive_duration_secs(
                 "SPACE_ORPHANED_RESTORE_POD_GC_RUNNING_POD_MIN_AGE_SECS",
@@ -183,6 +196,7 @@ impl ReconcilerConfig {
     pub(crate) fn scan_scope(&self, now: jiff::Timestamp) -> ScanScope {
         ScanScope {
             terminal_pods: self.terminal_pods,
+            suspended_warm_pods: self.suspended_warm_pods,
             running_pods_created_before: self
                 .running_pods
                 .then(|| now.checked_sub(self.running_pod_min_age.get()).ok())

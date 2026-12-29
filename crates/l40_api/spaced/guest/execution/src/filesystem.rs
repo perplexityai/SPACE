@@ -49,9 +49,36 @@ pub(crate) fn run_worker_from_environment() -> Result<bool, FilesystemWorkerErro
     worker::run_from_environment()
 }
 
+#[derive(Clone, Copy)]
+enum Resolution {
+    Normal,
+    #[cfg(target_os = "linux")]
+    Landlock,
+    #[cfg(target_os = "linux")]
+    NoSymlinks,
+}
+
+#[cfg(target_os = "linux")]
+fn open_without_symlinks(path: &Path, flags: rustix::fs::OFlags) -> std::io::Result<std::fs::File> {
+    use rustix::fs::{CWD, Mode, OFlags, ResolveFlags, openat2};
+    openat2(
+        CWD,
+        path,
+        flags | OFlags::CLOEXEC,
+        Mode::empty(),
+        ResolveFlags::NO_SYMLINKS,
+    )
+    .map(std::fs::File::from)
+    .map_err(|error| match error {
+        rustix::io::Errno::LOOP => std::io::Error::from_raw_os_error(libc::EACCES),
+        _ => error.into(),
+    })
+}
+
 #[derive(Clone)]
 pub(super) struct FilesystemWorkerService {
     default_user: GuestUserName,
+    resolution: Resolution,
     account: Option<Arc<GuestAccount>>,
     tasks: tokio_util::task::TaskTracker,
     shutdown: CancellationToken,
@@ -75,6 +102,7 @@ impl FilesystemWorkerService {
         );
         Self {
             default_user,
+            resolution: Resolution::Normal,
             account: None,
             tasks: tokio_util::task::TaskTracker::new(),
             watch_manager: watch::WatchManager::new(shutdown.clone()),
@@ -150,10 +178,21 @@ impl FilesystemWorkerService {
         let cancelled = tokio_util::sync::CancellationToken::new();
         let _cancel_on_drop = cancelled.clone().drop_guard();
         let upload_buffers = Arc::clone(&self.upload_buffers);
+        let resolution = self.resolution;
         let tasks = self.tasks.clone();
         self.execute(async move |account| {
             let owner = direct_owner.map(|_| account.ownership()).transpose()?;
-            match write::write(stream, &account, owner, cancelled, upload_buffers, tasks).await {
+            match write::write(
+                stream,
+                &account,
+                owner,
+                cancelled,
+                upload_buffers,
+                tasks,
+                resolution,
+            )
+            .await
+            {
                 Ok(response) => Ok(mutation_result::Outcome::Write(response)),
                 Err(write::WriteError::Interrupted) => {
                     Ok(mutation_result::Outcome::Interrupted(protocol::Abort {}))
@@ -234,9 +273,15 @@ impl WorkerFilesystem for FilesystemWorkerService {
         let response_path = request.path.clone();
         let path = self.normalize_path(request.path, request.user).await?;
 
-        let metadata = tokio::fs::symlink_metadata(path.expose())
-            .await
-            .map_err(map_io_error)?;
+        // The router blocks public stat under confinement. Landlock workers
+        // only get the existing-parent probe, which follows directory links
+        // just like mkdir with parents and exist_ok.
+        let metadata = match self.resolution {
+            #[cfg(target_os = "linux")]
+            Resolution::Landlock => tokio::fs::metadata(path.expose()).await,
+            _ => tokio::fs::symlink_metadata(path.expose()).await,
+        }
+        .map_err(map_io_error)?;
         let file_type = metadata.file_type();
         let modified_at = metadata.modified().ok().and_then(system_time_to_timestamp);
 
@@ -301,6 +346,7 @@ impl WorkerFilesystem for FilesystemWorkerService {
         let stream_slot = self.acquire_file_operation_slot().await?;
         let stream = read::read_stream(
             path.clone(),
+            self.resolution,
             offset,
             length,
             stream_slot,
@@ -327,7 +373,8 @@ impl WorkerFilesystem for FilesystemWorkerService {
         let request = request.into_inner();
         let path = self.normalize_path(request.path, request.user).await?;
         let stream_slot = self.acquire_file_operation_slot().await?;
-        let (file, stream_slot) = read::open_for_read(path, request.offset, stream_slot).await?;
+        let (file, stream_slot) =
+            read::open_for_read(path, self.resolution, request.offset, stream_slot).await?;
         let fd = file.as_raw_fd();
         // The file and this worker's admission stay held until the caller,
         // done with its own copy of the descriptor, ends the stream.
@@ -447,6 +494,7 @@ impl WorkerFilesystem for FilesystemWorkerService {
         &self,
         request: Request<protocol::BatchCommand>,
     ) -> Result<Response<MutationResult>, Status> {
+        let resolution = self.resolution;
         let tasks = self.tasks.clone();
         let request = request.into_inner();
         self.execute(async move |account| {
@@ -457,7 +505,7 @@ impl WorkerFilesystem for FilesystemWorkerService {
                 idempotency_key: None,
                 user: None,
             };
-            write::write_batch(request, &account, tasks)
+            write::write_batch(request, &account, tasks, resolution)
                 .await
                 .map(mutation_result::Outcome::Batch)
         })

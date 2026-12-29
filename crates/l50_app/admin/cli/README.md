@@ -9,7 +9,8 @@ space-admin-cli login [--print-token] [--api-url URL] [--auth-url URL] [--email 
 space-admin-cli template build seed [--publish-tag latest] [--async]
 space-admin-cli template build code-runtime [--base seed@sha256:...] [--publish-tag latest]
 space-admin-cli template status <seed|code-runtime> <job-id>
-space-admin-cli drain-node     <node> [--forced] [--no-replace-after-terminate]
+space-admin-cli drain-node     <node> [--forced | --engine v2 --hold-seconds N]
+                               [--no-replace-after-terminate]
                                                POST /admin/api/v1/nodes/{node}:drain
 space-admin-cli terminate-node <node>          POST /admin/api/v1/nodes/{node}:terminate
 space-admin-cli undrain-node   <node>          POST /admin/api/v1/nodes/{node}:undrain
@@ -58,7 +59,9 @@ space-admin-cli firewall rollout items <rollout> [--phase pending|in_flight|done
 
 `<node>` accepts a full UUID or a unique short prefix (≥4 chars). Prefix
 resolution is client-side via `GET /admin/api/v1/nodes` and surfaces every match
-when the prefix is ambiguous.
+when the prefix is ambiguous. Explicit `--engine v2` drains are an exception:
+they require a single full node UUID and reject prefixes, node names, and IP
+addresses without querying `/admin/api/v1/nodes`.
 
 For setting up warm pools and checking that creates use them, see
 [Warm pools](../../../../docs/warm-pools.md).
@@ -433,6 +436,84 @@ replacement intent is fixed for its lifetime, so passing the flag against a
 node that's already draining returns 409 if it disagrees with how that drain
 was started. Omit it to escalate on the existing terms, or run `undrain-node`
 and start a fresh drain to change them.
+
+### Explicit v2 drains (`--engine v2 --hold-seconds N`)
+
+Pass `--engine v2 --hold-seconds <SECONDS>` to start a new drain on the v2
+engine. `--hold-seconds 0` begins evacuating running sandboxes immediately; a
+positive value (up to `31536000`, one year) delays drain-initiated suspension
+(not idle or user-initiated lifecycle changes) until
+`drain_started_at + hold_seconds`.
+
+- **Start-only, single full UUID.** The CLI sets `require_undrained=true`
+  automatically so the request only starts a fresh drain and fails with 409 if
+  a drain is already in flight. `<node>` must be one full node UUID — prefixes,
+  Kubernetes node names, and IP addresses are rejected before any API request.
+- **Separate from legacy v1 and `--forced`.** `--engine` only accepts `v2`,
+  requires `--hold-seconds`, and conflicts with `--forced` (`--forced` applies
+  only to legacy v1 drains; v2 drains take no mode). Omitting `--engine` keeps
+  legacy v1 drain and `--forced` escalation behavior unchanged. Server-side
+  admission follows `SPACE_DRAIN_V2_ENABLED`: when disabled, explicit v2
+  requests fail with 400; when enabled, legacy v1 requests (including
+  `--forced`) fail with 409.
+- **Single request, explicit termination.** The CLI sends one
+  `POST /admin/api/v1/nodes/{uuid}:drain` request, prints any non-2xx JSON
+  error body pretty-printed (or raw when non-JSON) on stderr, and never retries,
+  terminates the node, or edits ASG settings. V2 termination is always an
+  explicit `terminate-node` step — the v1 automatic drained-node terminator
+  (`SPACE_DRAINED_NODE_TERMINATOR_ENABLED`) skips v2 drains (`drain_engine IS NULL`).
+- **Authentication boundary.** Uses the existing `SPACE_API_URL` and
+  `SPACE_API_TOKEN` managing-organization `organization_admin` session token
+  (see [Auth model](#auth-model); use `space-admin-cli login --print-token` over
+  a direct admin endpoint or `kubectl port-forward`).
+
+Attended v2 decrement drain procedure (for two-MNG blue-green rollouts):
+
+1. Find the target node's full UUID with `space-admin-cli list-nodes --json` or
+   `space-admin-cli get-node <ref> --json` and confirm `drain_phase` is `null`
+   and `drain_engine` is absent (an absent phase with `drain_engine: "v2"` means
+   a prior undrain cancel is still finishing).
+   Before starting, run the full v2 readiness check
+   (`GET /admin/api/v1/nodes/<full-node-uuid>/drain-v2-preview`, or **Check v2
+   drain readiness** in the console) and resolve any reported blockers,
+   quarantined sandboxes, failed cleanups, or phantom holders (see
+   [A v2 node drain that waits](../../../../docs/troubleshooting.md#a-v2-node-drain-that-waits)).
+2. Start the v2 decrement drain once:
+
+   ```bash
+   space-admin-cli drain-node <full-node-uuid> \
+     --engine v2 \
+     --hold-seconds 0 \
+     --no-replace-after-terminate
+   ```
+
+   Do not repeat this command while the drain is in flight (`require_undrained`
+   causes repeats to fail with 409). If a transport or 5xx error leaves the
+   outcome uncertain, inspect the node with `get-node --json` before taking
+   another action.
+3. Verify persisted intent and track progress with
+   `space-admin-cli get-node <full-node-uuid> --json` (pass `--json`; the
+   human-readable summary omits `drain_engine` and `drain`):
+   - Confirm `drain_engine` is `"v2"`, `drain_phase` is `"draining"` (or
+     already `"drained"`), and `terminate_decrement_capacity` is `true`, and
+     inspect the `drain` object (`generation`, `deadline`, `cancelling`,
+     `fenced`, `reported_at`, `evacuated`, `pending`, `blocked`).
+   - Wait for `drain_phase` to reach `"drained"`. To abort before termination,
+     run `space-admin-cli undrain-node <full-node-uuid>`.
+4. Terminate as a separate explicit step only after confirming `drain_phase` is
+   `"drained"`, `terminate_decrement_capacity` is `true`, and no outstanding
+   control-plane holders remain:
+
+   ```bash
+   space-admin-cli terminate-node <full-node-uuid>
+   ```
+
+   `terminate-node` only records the transition to `terminating`; the cluster
+   controller runs a fresh check asynchronously and returns the node to
+   `drained` with `drain_last_error` if anything blocks it. Before advancing to
+   the next node, verify via `get-node <full-node-uuid> --json` that
+   termination completed without `drain_last_error` and confirm the incumbent
+   ASG's desired capacity decremented as expected.
 
 ### Drain parked on a sandbox with no pod
 

@@ -10,9 +10,9 @@
 # key, so a seed copied from another cluster is one no local build can log
 # into, and a fresh cluster builds its own seed rather than importing one.
 #
-# IRSA rather than Pod Identity to match how every other S3-touching SPACE
-# workload authenticates here (credmgr, the worker node SAs): the chart
-# annotates its ServiceAccount with the role ARN below.
+# IRSA rather than Pod Identity to match the worker node SAs, the other IRSA
+# roles here that read S3: the chart annotates its ServiceAccount with the
+# role ARN below.
 
 locals {
   template_publish_service_account_name = "space-template-publish"

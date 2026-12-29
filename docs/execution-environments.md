@@ -3260,6 +3260,18 @@ unsupported and installs the rest. Its runtime-provisioning facet then reports a
 error on every tick until the build certifies the environment or it's retired,
 so expect that on such nodes before alerting on the facet.
 
+A build can also know an environment its built-in sources no longer offer,
+because upstream replaced one of its artifacts. `CompiledEnvironment::is_provisionable`
+is false for those. The node still reports them as known, and the cluster API
+still lists them, but node-ctl leaves them out of its install plan: it doesn't
+request their artifacts or report them as missing or unsupported, so they never
+hold up convergence. Artifacts they share with another listed environment still
+install. Nothing else reads the flag, so a node that already holds the artifacts
+keeps using them. The decision belongs to the node because each build carries
+its own sources. A node-ctl that predates the flag keeps requesting such an
+environment's missing artifacts, and backing off after each failure, until it's
+upgraded or the environment is retired.
+
 A recipe lists at most 32 environments (`MAX_RECIPE_ENVIRONMENTS` in the node API
 client). The limit counts every listed environment, including ones the node
 can't run, such as another architecture's, so it applies to the whole unretired
@@ -3986,12 +3998,12 @@ environment references, old references are not migrated or aliased. Upgrade
 control-plane services (`sandbox-manager`, `template-manager`, `cluster-api`)
 before allowing or targeting `ch-54.0-linux-7.2.8-20261125`. Nodes running the
 older binary set continue to recognize `ch-54.0-linux-7.2.8` while upgraded
-nodes recognize both. In clusters using control-plane runtime provisioning
-recipes, retiring the superseded
-`sha256:853fb39900b9a5c43217acb836c1af91a1842833d8dc5282d90812429eff8eac` row
-(`runtime_environments.retired_at`) stops fresh nodes from requesting the
-overwritten upstream `7.2.8+` asset while keeping compiled on-node compatibility
-and artifact removal protection intact.
+nodes recognize both. Node-ctl never requests the overwritten upstream `7.2.8+`
+asset, because the build marks `ch-54.0-linux-7.2.8` as not provisionable (see
+[Node runtime provisioning](#node-runtime-provisioning)), so no catalog row
+needs retiring for that. A node-ctl that predates the mark, including after a
+rollback, does request it when its recipe lists the environment and the node
+doesn't already hold the kernel.
 
 Before rolling back to binaries that predate `ch-54.0-linux-7.2.8-20261125`,
 drain, retire, or recreate all sandboxes, in-flight builds, snapshots, and

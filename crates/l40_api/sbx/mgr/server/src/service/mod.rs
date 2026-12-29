@@ -278,6 +278,8 @@ pub struct SandboxManagerService {
     network_policy_reconciler_started: Arc<AtomicBool>,
     cleanup_locks: CleanupLockMap,
     cluster_deleted_eviction_quiescence: Duration,
+    /// How long an operator's discard refuses from the suspend attempt's start.
+    discard_attempt_window: Duration,
     /// Shared attempt capacity for foreground cleanup and durable retries.
     /// Excess work remains in SQLite until a slot is available.
     cleanup_sem: Arc<tokio::sync::Semaphore>,
@@ -1832,6 +1834,7 @@ impl SandboxManagerService {
                     .ok()
                     .as_deref(),
             ),
+            discard_attempt_window: retained_filesystem_discard::discard_attempt_window_from_env(),
             cleanup_sem: Arc::new(tokio::sync::Semaphore::new(DEFAULT_CLEANUP_CONCURRENCY_CAP)),
             guest_update_sem: Arc::new(tokio::sync::Semaphore::new(1)),
             stats_admission: Arc::new(tokio::sync::Semaphore::new(
@@ -2051,6 +2054,18 @@ impl SandboxManagerService {
             shutdown_token,
         ));
     }
+
+    pub fn start_usage_reports(
+        &self,
+        shutdown_token: tokio_util::sync::CancellationToken,
+        task_tracker: &tokio_util::task::TaskTracker,
+    ) {
+        task_tracker.spawn(crate::usage_reports::run(
+            self.db.clone(),
+            self.node_manager.clone(),
+            shutdown_token,
+        ));
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -2131,7 +2146,7 @@ mod activation_support;
 pub(crate) use activation_support::NodeIdentitySource;
 pub(crate) use activation_support::notify_resume_clock_sync_best_effort;
 mod adapter;
-mod auth_lookup;
+pub(crate) mod auth_lookup;
 #[cfg(test)]
 mod auth_lookup_tests;
 pub(crate) mod cache_cleanup;

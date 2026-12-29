@@ -172,12 +172,14 @@ type SandboxManagerClient interface {
 	// cleanup the call waited for has stopped, suspended or deleted, a row
 	// that keeps only an open claim, and a stopping row whose cleanup is still
 	// required or waiting to retry. So StopExecution's empty OK means only that
-	// no registered runtime was running and no activation, rollback or recovery
-	// held the row when it decided. It doesn't confirm that the named execution
-	// was the sandbox's, and, blocking or not, it doesn't mean that an earlier
-	// cleanup has finished or that the sandbox's resources are released. Like
-	// Delete, DeleteExecution answers OK with no IDs only for a sandbox with no
-	// row and no sandbox cache directory; a row that a cleanup the call waited
+	// no registered runtime was running and, where a row exists, that no
+	// activation, rollback or recovery held it when the call decided. For a
+	// sandbox with no row and no sandbox cache directory, the row is read at
+	// selection, before the liveness read. It doesn't confirm that the named
+	// execution was the sandbox's, and, blocking or not, it doesn't mean that an
+	// earlier cleanup has finished or that the sandbox's resources are released.
+	// Like Delete, DeleteExecution answers OK with no IDs only for a sandbox with
+	// no row and no sandbox cache directory; a row that a cleanup the call waited
 	// for deletes is refused with FailedPrecondition. Every refusal before
 	// admission, including one the manager's restart admission returns,
 	// carries the x-space-stop-not-admitted trailer, which these methods share
@@ -1431,12 +1433,14 @@ type SandboxManagerServer interface {
 	// cleanup the call waited for has stopped, suspended or deleted, a row
 	// that keeps only an open claim, and a stopping row whose cleanup is still
 	// required or waiting to retry. So StopExecution's empty OK means only that
-	// no registered runtime was running and no activation, rollback or recovery
-	// held the row when it decided. It doesn't confirm that the named execution
-	// was the sandbox's, and, blocking or not, it doesn't mean that an earlier
-	// cleanup has finished or that the sandbox's resources are released. Like
-	// Delete, DeleteExecution answers OK with no IDs only for a sandbox with no
-	// row and no sandbox cache directory; a row that a cleanup the call waited
+	// no registered runtime was running and, where a row exists, that no
+	// activation, rollback or recovery held it when the call decided. For a
+	// sandbox with no row and no sandbox cache directory, the row is read at
+	// selection, before the liveness read. It doesn't confirm that the named
+	// execution was the sandbox's, and, blocking or not, it doesn't mean that an
+	// earlier cleanup has finished or that the sandbox's resources are released.
+	// Like Delete, DeleteExecution answers OK with no IDs only for a sandbox with
+	// no row and no sandbox cache directory; a row that a cleanup the call waited
 	// for deletes is refused with FailedPrecondition. Every refusal before
 	// admission, including one the manager's restart admission returns,
 	// carries the x-space-stop-not-admitted trailer, which these methods share
