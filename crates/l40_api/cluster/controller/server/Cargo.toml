@@ -95,6 +95,7 @@ pplx-space-k8s-node-id = { workspace = true }
 pplx-space-kube-client = { workspace = true, optional = true }
 pplx-space-kube-leader-election = { workspace = true }
 pplx-space-net-common = { workspace = true, features = ["serde"] }
+pplx-space-policy-authority = { workspace = true }
 pplx-space-rpc-contracts = { workspace = true }
 pplx-space-sandbox-pod = { workspace = true, optional = true }
 pplx-space-postgres-pool = { workspace = true }
@@ -154,7 +155,6 @@ pplx-space-node-template-inventory-store = { workspace = true }
 pplx-space-node-test-fixtures = { workspace = true }
 pplx-space-snapshot-test-fixtures = { workspace = true }
 pplx-space-net-common = { workspace = true }
-pplx-space-policy-authority = { workspace = true }
 pplx-space-public-operation-store = { workspace = true }
 pplx-space-public-operation-test-fixtures = { workspace = true }
 pplx-space-sandbox-test-fixtures = { workspace = true }

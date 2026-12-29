@@ -37,7 +37,7 @@ fn build_pool_pod_sets_sandbox_and_pool_metadata() {
     let slot = pool_slot();
     let config = pool_pod_config();
 
-    let pod = build_pool_pod(&config, &slot, None, None);
+    let pod = build_pool_pod(&config, &slot, None, None, None);
 
     assert_eq!(pod.metadata.name.as_deref(), Some("space-sbx-test-g1"));
     assert_eq!(pod.metadata.namespace.as_deref(), Some("space"));
@@ -131,7 +131,7 @@ fn build_pool_pod_renders_the_node_group_boundary_only_when_resolved() {
     let slot = pool_slot();
     let config = pool_pod_config();
 
-    let ungated = build_pool_pod(&config, &slot, None, None);
+    let ungated = build_pool_pod(&config, &slot, None, None, None);
     assert!(
         node_group_expressions(&ungated).is_empty(),
         "a pool pod with no resolved set must carry no node-group constraint"
@@ -153,7 +153,7 @@ fn build_pool_pod_renders_the_node_group_boundary_only_when_resolved() {
         .expect("a generic group admits a generic template");
     assert!(!placement.targets_dedicated_capacity());
 
-    let placed = build_pool_pod(&config, &slot, Some(&placement), None);
+    let placed = build_pool_pod(&config, &slot, Some(&placement), None, None);
     let expressions = node_group_expressions(&placed);
     assert_eq!(expressions.len(), 1, "expected one node-group term");
     let expression = &expressions[0];
@@ -189,7 +189,7 @@ fn build_pool_pod_sets_explicit_disk_capacity() {
     let mut slot = pool_slot();
     slot.disk_mib = Some(32768);
 
-    let pod = build_pool_pod(&pool_pod_config(), &slot, None, None);
+    let pod = build_pool_pod(&pool_pod_config(), &slot, None, None, None);
 
     assert_eq!(
         pod.metadata
@@ -213,7 +213,7 @@ fn build_pool_pod_requires_all_worker_labels_from_config() {
     let slot = pool_slot();
     let config = pool_pod_config();
 
-    let pod = build_pool_pod(&config, &slot, None, None);
+    let pod = build_pool_pod(&config, &slot, None, None, None);
 
     let selector = pod.spec.as_ref().unwrap().node_selector.as_ref().unwrap();
     assert_eq!(
@@ -613,7 +613,7 @@ fn build_pool_pod_records_its_environment_and_requires_it_only_when_on() {
         .parse()
         .unwrap();
     let key = environment_label_key(&reference);
-    let render = |environment| build_pool_pod(&config, &slot, None, environment);
+    let render = |environment| build_pool_pod(&config, &slot, None, environment, None);
     let annotation = |pod: &Pod| {
         pod.metadata
             .annotations

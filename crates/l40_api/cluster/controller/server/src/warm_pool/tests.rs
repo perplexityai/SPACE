@@ -220,6 +220,7 @@ fn reconcile_stage_test_reconciler_inner() -> Reconciler {
         receipt_backstops: Mutex::new(ReceiptBackstopState::default()),
         node_group_placement: disabled_node_group_placement(),
         pass_report: Mutex::new(super::PassReport::default()),
+        guarded_cluster_policy_writes: pplx_space_policy_authority::GuardedClusterPolicyWrites::Off,
         shutdown_grace: None,
         shutdown_token: CancellationToken::new(),
     }
@@ -279,6 +280,7 @@ pub(super) fn reconcile_test_reconciler(
         receipt_backstops: Mutex::new(ReceiptBackstopState::default()),
         node_group_placement: disabled_node_group_placement(),
         pass_report: Mutex::new(super::PassReport::default()),
+        guarded_cluster_policy_writes: pplx_space_policy_authority::GuardedClusterPolicyWrites::Off,
         shutdown_grace: None,
         shutdown_token: CancellationToken::new(),
     }
@@ -1068,6 +1070,7 @@ async fn observe_warming_slots_retries_not_started_probe_and_promotes_slot() -> 
         receipt_backstops: Mutex::new(ReceiptBackstopState::default()),
         node_group_placement: disabled_node_group_placement(),
         pass_report: Mutex::new(super::PassReport::default()),
+        guarded_cluster_policy_writes: pplx_space_policy_authority::GuardedClusterPolicyWrites::Off,
         shutdown_grace: None,
         shutdown_token: CancellationToken::new(),
     };
@@ -1214,6 +1217,7 @@ async fn observe_warming_slots_probes_slots_concurrently_within_permit_bound() -
         receipt_backstops: Mutex::new(ReceiptBackstopState::default()),
         node_group_placement: disabled_node_group_placement(),
         pass_report: Mutex::new(super::PassReport::default()),
+        guarded_cluster_policy_writes: pplx_space_policy_authority::GuardedClusterPolicyWrites::Off,
         shutdown_grace: None,
         shutdown_token: CancellationToken::new(),
     };
@@ -1308,6 +1312,7 @@ async fn observe_warming_slots_keeps_young_slot_missing_from_cache() -> TestResu
         receipt_backstops: Mutex::new(ReceiptBackstopState::default()),
         node_group_placement: disabled_node_group_placement(),
         pass_report: Mutex::new(super::PassReport::default()),
+        guarded_cluster_policy_writes: pplx_space_policy_authority::GuardedClusterPolicyWrites::Off,
         shutdown_grace: None,
         shutdown_token: CancellationToken::new(),
     };
@@ -1776,6 +1781,7 @@ fn pool_creating_reconciler(db: &TestDb, store: &WarmPoolStore) -> Reconciler {
         receipt_backstops: Mutex::new(ReceiptBackstopState::default()),
         node_group_placement: disabled_node_group_placement(),
         pass_report: Mutex::new(super::PassReport::default()),
+        guarded_cluster_policy_writes: pplx_space_policy_authority::GuardedClusterPolicyWrites::Off,
         shutdown_grace: None,
         shutdown_token: CancellationToken::new(),
     }

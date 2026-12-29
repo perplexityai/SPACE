@@ -940,15 +940,26 @@ mod policy_reference {
     }
 
     /// An adoption with its own policy records it on the pod once applied,
-    /// and records nothing when the sandbox keeps a newer override.
+    /// over the policy the pod was built with, and without a reference drops
+    /// the one it was built with. When the sandbox keeps a newer override,
+    /// the pod's policy annotations are dropped, and a pod built without any
+    /// gets no patch.
     #[rstest::rstest]
-    #[case::applied(false)]
-    #[case::newer_override_kept(true)]
+    #[case::applied(false, true)]
+    #[case::applied_to_a_pod_without_annotations(false, false)]
+    #[case::newer_override_kept(true, true)]
+    #[case::newer_override_kept_for_a_pod_without_annotations(true, false)]
     #[tokio::test(flavor = "current_thread")]
-    async fn adoption_annotates_the_pod_only_with_the_policy_it_applied(
+    async fn adoption_leaves_the_pod_only_the_policy_it_applied(
         #[case] kept: bool,
+        #[case] annotated: bool,
     ) -> TestResult {
         use pplx_space_net_common::proto::NetworkPolicyApplyDecision::{Apply, Skip};
+        use pplx_space_sandbox_pod::{
+            SANDBOX_EXPECTED_NETWORK_POLICY_REF_ANNOTATION, SANDBOX_NETWORK_POLICY_ANNOTATION,
+            SANDBOX_NETWORK_POLICY_AUTHORITY_ANNOTATION,
+            SANDBOX_NETWORK_POLICY_GENERATION_ANNOTATION,
+        };
         if !pplx_space_node_api_sim::enter_sim_worker_process() {
             return Ok(());
         }
@@ -958,7 +969,7 @@ mod policy_reference {
         let (decision, generation, held) = if kept {
             (Skip, 4, NetworkPolicyV1::deny_all())
         } else {
-            (Apply, 3, requested)
+            (Apply, 3, requested.clone())
         };
         let worker = start_scripted_worker(ScriptedWorkerConfig::new(with_reply(
             inputs.accepted(),
@@ -976,19 +987,51 @@ mod policy_reference {
             scripted_kube_client(|_| kube_status(StatusCode::BAD_REQUEST, "BadRequest"));
         let mut substrate = substrate_without_store(worker.port);
         substrate.k8s.client = client;
+        let mut pod = k8s_openapi::api::core::v1::Pod::default();
+        pod.metadata.name = Some(inputs.claim.pod_name.clone());
+        pod.metadata.namespace = Some(substrate.k8s.sandbox_namespace.clone());
+        pod.metadata.annotations = annotated.then(|| {
+            [(
+                SANDBOX_EXPECTED_NETWORK_POLICY_REF_ANNOTATION.to_string(),
+                template_ref(TEMPLATE_GENERATION, &requested),
+            )]
+            .into()
+        });
+        let (pod_store, _, mut writer) = super::super::super::sandbox_pod_view::sandbox_pod_cache();
+        writer.apply_watcher_event(&kube::runtime::watcher::Event::Apply(pod.into()));
+        substrate.pod_store = pod_store;
 
         prepare(&substrate, &inputs, false).await?;
 
         // The adoption doesn't wait for its annotation patch. This runtime
         // has one thread, so a started patch reaches the client in this wait.
         tokio::time::sleep(Duration::from_millis(100)).await;
-        let patches = requests
+        let patches: Vec<_> = requests
             .lock()
             .expect("kube log mutex poisoned")
             .iter()
             .filter(|request| request.method == axum::http::Method::PATCH)
-            .count();
-        assert_eq!(patches, usize::from(!kept));
+            .map(|request| request.body.clone().unwrap()["metadata"]["annotations"].clone())
+            .collect();
+        let policy_json = serde_json::to_string(&requested)?;
+        let expected = if !kept {
+            vec![serde_json::json!({
+                (SANDBOX_NETWORK_POLICY_ANNOTATION): policy_json,
+                (SANDBOX_NETWORK_POLICY_GENERATION_ANNOTATION): "3",
+                (SANDBOX_NETWORK_POLICY_AUTHORITY_ANNOTATION): "cluster",
+                (SANDBOX_EXPECTED_NETWORK_POLICY_REF_ANNOTATION): null,
+            })]
+        } else if annotated {
+            vec![serde_json::json!({
+                (SANDBOX_NETWORK_POLICY_ANNOTATION): null,
+                (SANDBOX_NETWORK_POLICY_GENERATION_ANNOTATION): null,
+                (SANDBOX_NETWORK_POLICY_AUTHORITY_ANNOTATION): null,
+                (SANDBOX_EXPECTED_NETWORK_POLICY_REF_ANNOTATION): null,
+            })]
+        } else {
+            Vec::new()
+        };
+        assert_eq!(patches, expected);
         Ok(())
     }
 
