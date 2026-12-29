@@ -5,11 +5,13 @@
 
 use pplx_space_guest_process::GuestUserName;
 use pplx_space_pii::Pii;
-use tokio::process::{Child, Command};
+use tokio::process::{ChildStderr, ChildStdin, ChildStdout, Command};
 use tonic::Status;
 
 use crate::identity::GuestAccount;
-use crate::process::{DEFAULT_LOGIN_PATH, SpawnProgress, reset_workload_oom_score, spawn_child};
+use crate::process::{
+    DEFAULT_LOGIN_PATH, OwnedChild, SpawnProgress, reset_workload_oom_score, spawn_owned,
+};
 use crate::{ExecutionService, WorkerExecutable};
 
 /// What an attached process runs as the requested account.
@@ -41,8 +43,43 @@ impl AttachedCommand {
         &mut self.command
     }
 
-    pub fn spawn(mut self) -> std::io::Result<Child> {
-        spawn_child(&mut self.command)
+    /// Spawn the command on a thread of its own, so a slow `exec` holds no
+    /// runtime thread. A child the runtime cannot take over is killed and
+    /// reaped, and the spawn fails.
+    pub async fn spawn(self) -> std::io::Result<AttachedChild> {
+        let (child, (stdin, stdout, stderr)) = spawn_owned(self.command, self._executable).await?;
+        Ok(AttachedChild {
+            child,
+            stdin,
+            stdout,
+            stderr,
+        })
+    }
+}
+
+/// A spawned attached process. The caller owns its stdio and its
+/// termination, and reaps it with [`Self::wait`].
+pub struct AttachedChild {
+    child: OwnedChild,
+    pub stdin: Option<ChildStdin>,
+    pub stdout: Option<ChildStdout>,
+    pub stderr: Option<ChildStderr>,
+}
+
+impl AttachedChild {
+    pub fn id(&self) -> u32 {
+        self.child.id()
+    }
+
+    /// Kill the process and its process group. Does nothing once the process
+    /// is reaped.
+    pub fn kill(&mut self) {
+        self.child.kill();
+    }
+
+    /// Wait for the process to exit, and reap it.
+    pub async fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        self.child.wait().await
     }
 }
 

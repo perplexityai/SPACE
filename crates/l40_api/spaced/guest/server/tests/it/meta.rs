@@ -278,12 +278,7 @@ async fn bridge_guest_recycles_incomplete_http2_connections() {
     use tokio::io::AsyncReadExt;
     use tokio::net::UnixStream;
 
-    // The whole point of this test is waiting out a preface deadline, so it
-    // is the test's floor. Shorten it, and keep the window for filling
-    // admission strictly inside it so no stalled peer can expire while the
-    // fixture is still opening them.
-    const PREFACE_TIMEOUT: Duration = Duration::from_millis(750);
-    const FILL_BUDGET: Duration = Duration::from_millis(400);
+    const PREFACE_TIMEOUT: Duration = Duration::from_secs(5);
 
     let temp_dir = tempfile::tempdir().expect("temp dir created");
     let host_socket = temp_dir.path().join("host.sock");
@@ -302,7 +297,13 @@ async fn bridge_guest_recycles_incomplete_http2_connections() {
 
     // One healthy connection plus 63 stalled peers fills the bridge's 64 slots.
     // Receiving the server SETTINGS header proves each peer was admitted.
-    let stalled = tokio::time::timeout(FILL_BUDGET, async {
+    // Socket I/O can leave the runtime idle. A blocking task keeps paused
+    // time from auto-advancing until all peers are admitted. Its wall-clock
+    // deadline also bounds a broken fixture.
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let guard = tokio::task::spawn_blocking(move || held.recv_timeout(Duration::from_secs(15)));
+    tokio::time::pause();
+    let stalled = tokio::time::timeout(PREFACE_TIMEOUT, async {
         let mut peers = Vec::new();
         for _ in 0..63 {
             let mut peer = UnixStream::connect(&guest_socket)
@@ -318,6 +319,10 @@ async fn bridge_guest_recycles_incomplete_http2_connections() {
     })
     .await
     .expect("fill admission before preface deadlines expire");
+    tokio::time::advance(PREFACE_TIMEOUT).await;
+    tokio::time::resume();
+    release.send(()).expect("fixture completed before watchdog");
+    guard.await.unwrap().unwrap();
 
     tokio::time::timeout(Duration::from_secs(10), async {
         let channel = tonic::transport::Endpoint::from_static("http://localhost")
