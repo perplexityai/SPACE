@@ -29,6 +29,20 @@ pub struct SandboxGuestConfigRow {
 }
 
 impl SandboxGuestConfigRow {
+    /// Last confirmed level, never inferred from access state or the image.
+    pub fn confinement_level(&self) -> Option<pplx_space_guest_config::registry::ConfinementLevel> {
+        let profile = self.sandbox_override.as_ref()?.confinement.as_ref()?;
+        let ack = self.guest_capabilities.as_ref()?.confinement.as_ref()?;
+        (self.apply_state == Some(ApplyState::Applied)
+            && self.generation > 0
+            && self.generation == self.applied_generation
+            && u64::try_from(self.generation).ok()? == ack.generation
+            && !ack.service_generation.is_empty()
+            && self.service_generation.as_ref() == Some(&ack.service_generation)
+            && ack.level.satisfies(profile.minimum_level))
+        .then_some(ack.level)
+    }
+
     /// Effective guest configuration resolved from platform default, template
     /// defaults, and sandbox overrides.
     pub fn effective(

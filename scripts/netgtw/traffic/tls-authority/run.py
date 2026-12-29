@@ -11,8 +11,9 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 # The owner publishes this wildcard identity for local development (BSD-2-Clause).
-# Pin every downloaded byte; renewal requires reviewing and updating this pin
-# and the key.pem digest's exception in .gitleaks.toml.
+# Pin every downloaded byte; renewal requires reviewing and updating this pin,
+# the matching tls_authority_identity_* http_file pins in MODULE.bazel (which
+# the Bazel suite fetches) and the key.pem digest's exception in .gitleaks.toml.
 REVISION = "ed2033f452f389d6701d564123e440ed118543b8"
 SOURCE = f"https://raw.githubusercontent.com/appcove/127-0-0-1.dev/{REVISION}"
 ASSETS = {

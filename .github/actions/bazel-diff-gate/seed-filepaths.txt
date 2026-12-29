@@ -3,3 +3,8 @@ tools/buildbuddy.bazelrc
 .bazelversion
 MODULE.bazel
 MODULE.bazel.lock
+bazel/guest_kernel/guest_kernel_qemu_apt.lock.json
+bazel/guest_kernel/guest_kernel_toolchain_apt.lock.json
+bazel/seed/seed_resolute_apt.lock.json
+bazel/worker/worker_noble_apt.lock.json
+ui/tests/ui_chromium_apt.lock.json

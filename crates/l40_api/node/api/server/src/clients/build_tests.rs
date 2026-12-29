@@ -151,14 +151,20 @@ async fn build_manager_rejection_of_gateway_credential_is_internal() {
         start
             .extensions_mut()
             .insert(BuildAuthenticatedCaller::trusted_by_configuration());
-        let status = Request::new(GetBuildStatusRequest {
+        let mut status = Request::new(GetBuildStatusRequest {
             job_id: "synthetic-job".into(),
         });
-        let upload = http::Request::builder()
+        status
+            .extensions_mut()
+            .insert(BuildAuthenticatedCaller::trusted_by_configuration());
+        let mut upload = http::Request::builder()
             .uri("/space.node.api.v1.BuilderApi/UploadBuildBlob")
             .header("content-type", "application/grpc")
             .body(tonic::body::Body::empty())
             .unwrap();
+        upload
+            .extensions_mut()
+            .insert(BuildAuthenticatedCaller::trusted_by_configuration());
 
         let start = builder.build_template(start).await.map(|_| ());
         let status = builder.get_build_template_status(status).await.map(|_| ());

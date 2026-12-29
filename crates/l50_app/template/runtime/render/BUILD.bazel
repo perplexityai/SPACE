@@ -1,0 +1,35 @@
+load("//bazel:rust.bzl", "space_rust_binary", "space_rust_test")
+
+space_rust_binary(
+    name = "space-template-runtime-render",
+    srcs = ["src/main.rs"],
+    aliases = {
+        "//crates/l20_domain/template/runtime:lib": "pplx_space_template_runtime",
+    },
+    crate_features = ["default"],
+    crate_name = "space_template_runtime_render",
+    crate_root = "src/main.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l20_domain/template/runtime:lib",
+        "@crates//:tar-0.4.46",
+    ],
+)
+
+space_rust_test(
+    name = "space-template-runtime-render_test",
+    srcs = ["src/main.rs"],
+    aliases = {
+        "//crates/l20_domain/template/runtime:lib": "pplx_space_template_runtime",
+    },
+    crate_features = ["default"],
+    crate_name = "space_template_runtime_render",
+    crate_root = "src/main.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l20_domain/template/runtime:lib",
+        "@crates//:tar-0.4.46",
+    ],
+)

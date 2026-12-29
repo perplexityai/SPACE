@@ -191,6 +191,10 @@ pub enum AdmissionOutcome {
 /// Typed admission failure when an environment cannot honor a setting value.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum GuestConfigAdmissionError {
+    #[error("invalid sandbox confinement grants")]
+    InvalidConfinement,
+    #[error("sandbox confinement requires a Linux hardware VM with SSH and elevation disabled")]
+    IncompatibleConfinement,
     #[error("setting {setting} cannot be enabled in this environment (support={support})")]
     CannotEnable {
         setting: GuestSettingKey,
@@ -250,6 +254,23 @@ pub fn admit_guest_config(
     config: &GuestConfigV1,
     environment: GuestConfigEnvironment<'_>,
 ) -> Result<(), GuestConfigAdmissionError> {
+    if let Some(profile) = &config.confinement {
+        if !profile.is_valid() {
+            return Err(GuestConfigAdmissionError::InvalidConfinement);
+        }
+        if environment.isolation != IsolationClass::HardwareVm
+            || environment.guest_os != Some(GuestOperatingSystem::Linux)
+            || !environment
+                .supported_settings
+                .contains(&GuestSettingKey::PrivilegeElevation)
+            || config
+                .privilege_elevation()
+                .is_some_and(PrivilegeElevation::is_enabled)
+            || config.ssh().is_some_and(|ssh| ssh.state.is_enabled())
+        {
+            return Err(GuestConfigAdmissionError::IncompatibleConfinement);
+        }
+    }
     if let Some(requested) = config.privilege_elevation() {
         admit_privilege_elevation(requested, environment)?;
     }
@@ -291,6 +312,35 @@ pub const fn create_environment(runtime: RuntimeKind) -> GuestConfigEnvironment<
     }
 }
 
+/// Minimum requested or actual acknowledged coverage, independent of the
+/// guest mechanism. An RPC-only guest cannot constrain a program's own I/O.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
+pub enum ConfinementLevel {
+    #[default]
+    RpcOnly,
+    ProcessTree,
+}
+
+impl ConfinementLevel {
+    pub const fn satisfies(self, minimum: Self) -> bool {
+        match self {
+            Self::RpcOnly => matches!(minimum, Self::RpcOnly),
+            Self::ProcessTree => true,
+        }
+    }
+}
+
+/// Apply reports can retain capabilities across generations and daemon restarts.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct ObservedConfinement {
+    pub generation: u64,
+    pub service_generation: String,
+    pub level: ConfinementLevel,
+}
+
 /// Persisted observed guest capabilities reported by a hosting node for a
 /// sandbox. Used by control-plane admission to replace hardcoded platform
 /// assumptions once a node has observed the running guest.
@@ -309,6 +359,7 @@ pub const fn create_environment(runtime: RuntimeKind) -> GuestConfigEnvironment<
 )]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ObservedGuestCapabilities {
+    pub confinement: Option<ObservedConfinement>,
     pub isolation_class: IsolationClass,
     pub guest_os: Option<GuestOperatingSystem>,
     pub supported_settings: Vec<GuestSettingKey>,
@@ -324,6 +375,8 @@ pub struct ObservedGuestCapabilities {
 #[cfg(feature = "serde")]
 #[derive(serde::Serialize, serde::Deserialize)]
 struct ObservedGuestCapabilitiesWire {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    confinement: Option<ObservedConfinement>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ssh_host_instance: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -346,6 +399,7 @@ impl From<ObservedGuestCapabilities> for ObservedGuestCapabilitiesWire {
     fn from(caps: ObservedGuestCapabilities) -> Self {
         Self {
             isolation_class: caps.isolation_class,
+            confinement: caps.confinement,
             guest_os: caps.guest_os,
             supported_settings: caps
                 .supported_settings
@@ -380,6 +434,7 @@ impl From<ObservedGuestCapabilitiesWire> for ObservedGuestCapabilities {
         }
         Self {
             isolation_class: wire.isolation_class,
+            confinement: wire.confinement,
             guest_os: wire.guest_os,
             supported_settings,
             ssh_host_key_public: wire.ssh_host_key_public,
@@ -405,6 +460,7 @@ impl ObservedGuestCapabilities {
     /// capabilities (for example, pre-boot creates or older nodes).
     pub fn default_hardware_vm_linux() -> Self {
         Self {
+            confinement: None,
             isolation_class: IsolationClass::HardwareVm,
             guest_os: Some(GuestOperatingSystem::Linux),
             supported_settings: HARDWARE_VM_LINUX_SETTINGS.to_vec(),

@@ -23,3 +23,25 @@ fn guest_capability_parse_error_names_unsupported_value() {
         "unsupported guest capability \"missing_capability\""
     );
 }
+
+#[test]
+fn volume_mount_refusal_names_its_capability_across_a_relay() {
+    let status =
+        guest_capability_unsupported_status(GuestCapability::VolumeMount, "guest cannot mount");
+
+    // A relay forwards the metadata, not the typed value, so the name on the
+    // wire has to parse back to the same capability.
+    assert_eq!(
+        status
+            .metadata()
+            .get(GUEST_CAPABILITY_METADATA)
+            .and_then(|value| value.to_str().ok()),
+        Some("volume_mount")
+    );
+    assert_eq!(
+        GuestCapabilityUnsupported::from_status(&status),
+        Some(GuestCapabilityUnsupported {
+            capability: GuestCapability::VolumeMount
+        })
+    );
+}

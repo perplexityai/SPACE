@@ -365,10 +365,13 @@ pub enum CancelTransferScopeError {
 
 /// Cancel currently-submitted pulls for `scope` and await their writer barrier.
 ///
-/// The producer must be quiesced before calling this function. Cancellation
-/// does not permanently close the scope against future submissions, so it is
-/// repeated while volume-manager restarts. The whole call, including an
-/// attempt that gets no answer, is bounded by [`VOLUME_MANAGER_RESTART_BUDGET`].
+/// The producer must be quiesced before calling this function. Volume-manager
+/// can refuse later streamed receives for a cancelled scope, so a retry pulls
+/// into a new scope. That refusal is held in memory and does not outlive a
+/// volume-manager restart, so it is no substitute for quiescing the producer.
+/// The cancellation is repeated while volume-manager restarts. The whole call,
+/// including an attempt that gets no answer, is bounded by
+/// [`VOLUME_MANAGER_RESTART_BUDGET`].
 pub async fn cancel_transfer_scope(
     client: ConnectedVolumeManagerClient,
     scope: pplx_space_snapshot_model::TransferScopeId,

@@ -268,6 +268,7 @@ pub struct NodeManagerService {
     runtime_paths: crate::config::RuntimePaths,
     execution_policy: std::sync::Arc<execution_policy::ExecutionPolicyState>,
     guest_console_logs: bool,
+    usage_reports: usage::UsageReports,
     lifecycle_limiter: std::sync::Arc<crate::lifecycle_limiter::LifecycleLimiter>,
     disk_admission: std::sync::Arc<DiskAdmission>,
     prepared_rootfs_reservations: prepared_rootfs::PreparedRootfsReservations,
@@ -277,6 +278,9 @@ pub struct NodeManagerService {
     cleanup_operations: cleanup_inspect::CleanupOperationRegistry,
     orphan_inventory: orphan_inventory::OrphanInventory,
     snapshot_inventory: snapshot_inventory::SnapshotInventory,
+    volume_slot_readers: volume_slots::SlotReaders,
+    /// One place for each look at a disk slot that can run at a time.
+    volume_slot_looks: std::sync::Arc<tokio::sync::Semaphore>,
     #[cfg(test)]
     encrypted_capture_io: Option<snapshots::EncryptedCaptureTestIo>,
     #[cfg(target_os = "linux")]
@@ -367,6 +371,16 @@ impl SandboxCgroupConfig {
 
     fn update_memory_mib(self, requested: Option<u64>) -> Option<u64> {
         requested.map(|requested| self.clamp_requested_memory_mib(requested))
+    }
+
+    /// The cgroup limit a launch gives a guest of this size on this node.
+    fn cgroup_memory_mib_for(self, guest_mib: u32) -> u64 {
+        self.clamp_requested_memory_mib(
+            pplx_space_sandbox_model::sandbox_cgroup_memory_mib_for_guest(
+                u64::from(guest_mib),
+                self.memory_headroom_guest_mib_per_mib,
+            ),
+        )
     }
 
     fn allocation_memory_mib(self, requested: u64) -> Result<u64, Status> {
@@ -515,6 +529,7 @@ impl NodeManagerService {
             runtime_paths: settings.runtime_paths,
             execution_policy: std::sync::Arc::new(execution_policy),
             guest_console_logs: settings.guest_console_logs,
+            usage_reports: usage::UsageReports::new(settings.usage_accounting),
             lifecycle_limiter: std::sync::Arc::new(
                 settings
                     .lifecycle_limiter
@@ -528,6 +543,10 @@ impl NodeManagerService {
             cleanup_operations: cleanup_inspect::CleanupOperationRegistry::new(task_tracker),
             orphan_inventory: orphan_inventory::OrphanInventory::default(),
             snapshot_inventory: snapshot_inventory::SnapshotInventory::default(),
+            volume_slot_readers: Default::default(),
+            volume_slot_looks: std::sync::Arc::new(tokio::sync::Semaphore::new(
+                volume_slots::MAX_LOOKS,
+            )),
             #[cfg(test)]
             encrypted_capture_io: None,
             #[cfg(target_os = "linux")]
@@ -924,7 +943,9 @@ mod snapshots;
 #[cfg(test)]
 mod tests;
 pub(crate) mod trusted_paths;
+mod usage;
 pub(crate) mod validation;
+mod volume_slots;
 
 pub(crate) use cleanup_helpers::RetainedCacheCleanupError;
 pub(crate) use cleanup_helpers::neutralize_retained_cache_owned_by_uid;

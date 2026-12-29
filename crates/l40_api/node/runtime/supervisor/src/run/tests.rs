@@ -13,6 +13,7 @@ fn launcher_mode_runs_before_telemetry_is_initialized() {
         socket_path: PathBuf::from("/space/run/runtime-supervisor/must-not-be-bound.sock"),
         sidecar_launcher_fd: Some(-1),
         jailer_start_timeout: pplx_space_node_runtime_core::launch::DEFAULT_JAILER_START_TIMEOUT,
+        usage_observation_interval: std::time::Duration::from_secs(300),
     })
     .expect_err("an invalid launcher descriptor must fail");
 

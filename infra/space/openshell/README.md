@@ -104,6 +104,70 @@ development only.
 certificate and a signing bundle for an installation that has no PKI of its
 own.
 
+## Qualify a filesystem policy build
+
+The [filesystem compiler](../../../crates/l40_api/openshell/driver/src/filesystem.rs)
+is a library. Installing the chart does not enable policy-aware creation.
+Only use it with [managed Linux guests](../../../crates/l40_api/spaced/guest/execution/README.md#cloud-sandbox-configuration).
+For a dedicated image derived from the systemd seed, install this drop-in at
+`/etc/systemd/system/spaced.service.d/20-confinement.conf` before building
+the image. Keep the update selector's pre-start command intact.
+
+```ini
+[Service]
+ExecStart=
+ExecStart=/usr/local/bin/spaced-svc --require-confinement
+```
+
+In an isolated, quiescent boot of the exact build, run the
+[collector](../../../scripts/guest_path_inventory.py) as root with Python 3.11+
+through the image qualification harness, not a tenant command or the driver
+host. Supply the runtime and full `name@sha256:...` artifact reference from
+trusted build metadata. Include every supported explicit grant and workdir
+plus the network baseline, even for paths that might not exist:
+
+```sh
+python3 -I guest_path_inventory.py "$runtime" "$build" \
+  /work /bin /usr /lib /etc /app /var/log /proc /dev/urandom /tmp /dev/null
+```
+
+Capture stdout outside the scanned trees. Keep the result in operator-owned,
+read-only configuration keyed by runtime and build. The digest identifies the
+image, not the author of the inventory. Never accept workload-supplied data.
+Every eligible environment twin, warm donor and base snapshot must have the
+same bindings and overlap relationships through installation. Compare captures
+before admission; exclude builds with differing results, dynamic mounts under
+grants or mutable setup between qualification and installation. Requalify
+before adding a twin or changing the supported grants. The collector limits
+one capture to 512 names and one million visited entries. Unknown names fail
+compilation; only confirmed absence can omit an optional default.
+
+Load `QualifiedInventory::load(&resolved_variant, bytes)` once per variant.
+Pass that inventory to `compile_filesystem` (strict) or explicitly opt into
+`compile_with_rpc_fallback`. Neither weakens `hard_requirement`. Pin create
+to the same runtime and artifact, set `guest_config.confinement` from
+`compiled.sandbox_confinement()?` and retain `compiled.admission_path(...)`
+for program and file names. Do not scan on wake. Check the acknowledged
+level against the requested minimum before dispatch; the guest itself gates
+requests during replay. Network checks are separate.
+
+On an isolated test installation with the build admitted, use the
+[native smoke environment](../../../docs/native-api-hardening.md#run-the-native-inventory)
+and a merged-`/usr` guest with ELF `/usr/bin/dash`, its loader under
+`/usr/lib`, `/usr/bin/true` and a normally readable `/etc/passwd`:
+
+```sh
+SPACE_SMOKE_BACKEND=deployed SPACE_SMOKE_API_SURFACE=native \
+  SPACE_TEMPLATE="$build" SPACE_SMOKE_CONFINEMENT_RUNTIME="$runtime" \
+  SPACE_SMOKE_CONFINEMENT_LEVEL=rpc_only \
+  uv run --frozen --python 3.11 -m space_smoke run native_contract.guest_confinement
+```
+
+Use `process_tree` on a Landlock-capable guest. Repeat for `firecracker` and
+`cloud-hypervisor` on each supported creation path. The scenario checks
+command and file access through create, pause/resume, suspend/restore and
+stop/start. It does not force placement or prove which donor supplied create.
+
 ## Run it on Kind
 
 `values-kind.yaml` is for local development: a plaintext listener,
