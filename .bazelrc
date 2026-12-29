@@ -58,6 +58,24 @@ build:ci --nobuild_runfile_links
 build:ci --@rules_rust//rust/settings:extra_rustc_flag=-Cstrip=debuginfo
 test:ci --test_tag_filters=-external,-privileged-btrfs,-privileged-ext4,-gateway-traffic,-kind-direct,-guest-kernel,-kind-smoke,-kind-firewall-rules,-main-only
 
+# CI without a BuildBuddy key (fork pull requests) has no microVMs. Use after
+# `--config=ci`: `ci-no-rbe` leaves out the `privileged-rbe` tests, and
+# `ci-no-rbe-privileged` runs only those, as root on the runner (bazel-ci.yml
+# runs both). Keep the first filter equal to `test:ci`'s plus `-privileged-rbe`.
+# Tests run outside Bazel's sandbox: sudo cannot elevate inside it, and its
+# read-only home directory breaks the non-root companions. The default test
+# directory's path is too long for the tests' Unix sockets.
+test:ci-no-rbe-local --strategy=TestRunner=local
+test:ci-no-rbe-local --test_tmpdir=/tmp/space-tests
+test:ci-no-rbe --config=ci-no-rbe-local
+test:ci-no-rbe --test_tag_filters=-external,-privileged-btrfs,-privileged-ext4,-gateway-traffic,-kind-direct,-guest-kernel,-kind-smoke,-kind-firewall-rules,-main-only,-privileged-rbe
+# The privileged tests share the host, so they run one at a time.
+test:ci-no-rbe-privileged --config=ci-no-rbe-local
+test:ci-no-rbe-privileged --test_tag_filters=privileged-rbe
+test:ci-no-rbe-privileged --build_tests_only
+test:ci-no-rbe-privileged --local_test_jobs=1
+test:ci-no-rbe-privileged --run_under=//bazel:run_privileged_test
+
 # Report tests whose timeout is far above their measured run time, so the
 # `timeout` budgets in BUILD files stay close to what the tests need.
 test:ci --test_verbose_timeout_warnings

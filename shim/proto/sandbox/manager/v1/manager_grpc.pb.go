@@ -176,12 +176,14 @@ type SandboxManagerClient interface {
 	// cleanup the call waited for has stopped, suspended or deleted, a row
 	// that keeps only an open claim, and a stopping row whose cleanup is still
 	// required or waiting to retry. So StopExecution's empty OK means only that
-	// no registered runtime was running and no activation, rollback or recovery
-	// held the row when it decided. It doesn't confirm that the named execution
-	// was the sandbox's, and, blocking or not, it doesn't mean that an earlier
-	// cleanup has finished or that the sandbox's resources are released. Like
-	// Delete, DeleteExecution answers OK with no IDs only for a sandbox with no
-	// row and no sandbox cache directory; a row that a cleanup the call waited
+	// no registered runtime was running and, where a row exists, that no
+	// activation, rollback or recovery held it when the call decided. For a
+	// sandbox with no row and no sandbox cache directory, the row is read at
+	// selection, before the liveness read. It doesn't confirm that the named
+	// execution was the sandbox's, and, blocking or not, it doesn't mean that an
+	// earlier cleanup has finished or that the sandbox's resources are released.
+	// Like Delete, DeleteExecution answers OK with no IDs only for a sandbox with
+	// no row and no sandbox cache directory; a row that a cleanup the call waited
 	// for deletes is refused with FailedPrecondition. Every refusal before
 	// admission, including one the manager's restart admission returns,
 	// carries the x-space-stop-not-admitted trailer, which these methods share
@@ -240,24 +242,31 @@ type SandboxManagerClient interface {
 	// target_state STOPPED, or with suspend_restore_storage_uri,
 	// suspend_restore_source_node or expected_local_artifact_id is refused with
 	// InvalidArgument before anything runs, and a sandbox with no row on this
-	// node with NotFound. Under the sandbox's wake lock it waits while a
-	// transition moves the sandbox, a cleanup owns it or an activation is armed
-	// on it; a non-blocking call answers WAKE_TRANSITION_WAIT then, with the
-	// route the sandbox holds, and starts nothing. Then a STARTED or PAUSED
-	// sandbox whose route names another Pod, or none, is refused with
-	// FailedPrecondition, and nothing is adopted, resumed or started; the Wake
-	// goes on from the row it compared. The resume write compares the pod_uid
-	// again in its own transaction. Route adoption compares it again on the
-	// row it reads, also when it has nothing to write, and the adoption write
-	// compares it once more in its own transaction. The row the answer is
-	// built from is compared too, except for a non-blocking
-	// WAKE_TRANSITION_WAIT: a sandbox that has come to run for another Pod by
+	// node with NotFound; GuardedWake never creates a row. Under the sandbox's
+	// wake lock it waits while a transition moves the sandbox, a cleanup that
+	// hasn't failed owns it or an activation is armed on it; a non-blocking
+	// call answers WAKE_TRANSITION_WAIT then and starts nothing. A sandbox
+	// whose cleanup failed is refused with FailedPrecondition, as Wake refuses
+	// it. Then a STARTED or PAUSED sandbox whose route names another Pod, or
+	// none, is refused with FailedPrecondition, and nothing is adopted, resumed
+	// or started; the Wake goes on from the row it compared. The resume, start
+	// and restore it runs compare the row again after each lock they wait on.
+	// When they find it moving, the Wake waits again. When they find it settled
+	// in a state other than the one the Wake decided from, they claim nothing
+	// and the Wake decides again from that row; a non-blocking call answers
+	// WAKE_TRANSITION_WAIT then. The resume write, the network policy record
+	// before a resume, the activity timer write and the adoption write each
+	// compare the pod_uid again in their own transaction or under the same
+	// database guard, and route adoption compares it on the row it reads, also
+	// when it has nothing to write. The row the answer is built
+	// from is compared too: a sandbox that has come to run for another Pod by
 	// then is answered with FailedPrecondition after the Wake's own writes,
-	// which stay. The sandbox can still change once the answer is sent, so the
-	// caller checks the route it gets back. Otherwise the request runs as
-	// Wake. As for GuardedCreate
-	// and GuardedStart, an Unimplemented the Wake handler returns is answered
-	// as FailedPrecondition, so Unimplemented from this method only means it
+	// which stay. A non-blocking WAKE_TRANSITION_WAIT carries route_identity
+	// only when that route names the pod_uid. The sandbox can still change once
+	// the answer is sent, so the caller checks the route it gets back.
+	// Otherwise the request runs as Wake. As for GuardedCreate and
+	// GuardedStart, an Unimplemented the Wake handler returns is answered as
+	// FailedPrecondition, so Unimplemented from this method only means it
 	// isn't served.
 	GuardedWake(ctx context.Context, in *WakeRequest, opts ...grpc.CallOption) (*WakeResponse, error)
 	// Create a snapshot of a sandbox (disk-only or full VM state).
@@ -1473,12 +1482,14 @@ type SandboxManagerServer interface {
 	// cleanup the call waited for has stopped, suspended or deleted, a row
 	// that keeps only an open claim, and a stopping row whose cleanup is still
 	// required or waiting to retry. So StopExecution's empty OK means only that
-	// no registered runtime was running and no activation, rollback or recovery
-	// held the row when it decided. It doesn't confirm that the named execution
-	// was the sandbox's, and, blocking or not, it doesn't mean that an earlier
-	// cleanup has finished or that the sandbox's resources are released. Like
-	// Delete, DeleteExecution answers OK with no IDs only for a sandbox with no
-	// row and no sandbox cache directory; a row that a cleanup the call waited
+	// no registered runtime was running and, where a row exists, that no
+	// activation, rollback or recovery held it when the call decided. For a
+	// sandbox with no row and no sandbox cache directory, the row is read at
+	// selection, before the liveness read. It doesn't confirm that the named
+	// execution was the sandbox's, and, blocking or not, it doesn't mean that an
+	// earlier cleanup has finished or that the sandbox's resources are released.
+	// Like Delete, DeleteExecution answers OK with no IDs only for a sandbox with
+	// no row and no sandbox cache directory; a row that a cleanup the call waited
 	// for deletes is refused with FailedPrecondition. Every refusal before
 	// admission, including one the manager's restart admission returns,
 	// carries the x-space-stop-not-admitted trailer, which these methods share
@@ -1537,24 +1548,31 @@ type SandboxManagerServer interface {
 	// target_state STOPPED, or with suspend_restore_storage_uri,
 	// suspend_restore_source_node or expected_local_artifact_id is refused with
 	// InvalidArgument before anything runs, and a sandbox with no row on this
-	// node with NotFound. Under the sandbox's wake lock it waits while a
-	// transition moves the sandbox, a cleanup owns it or an activation is armed
-	// on it; a non-blocking call answers WAKE_TRANSITION_WAIT then, with the
-	// route the sandbox holds, and starts nothing. Then a STARTED or PAUSED
-	// sandbox whose route names another Pod, or none, is refused with
-	// FailedPrecondition, and nothing is adopted, resumed or started; the Wake
-	// goes on from the row it compared. The resume write compares the pod_uid
-	// again in its own transaction. Route adoption compares it again on the
-	// row it reads, also when it has nothing to write, and the adoption write
-	// compares it once more in its own transaction. The row the answer is
-	// built from is compared too, except for a non-blocking
-	// WAKE_TRANSITION_WAIT: a sandbox that has come to run for another Pod by
+	// node with NotFound; GuardedWake never creates a row. Under the sandbox's
+	// wake lock it waits while a transition moves the sandbox, a cleanup that
+	// hasn't failed owns it or an activation is armed on it; a non-blocking
+	// call answers WAKE_TRANSITION_WAIT then and starts nothing. A sandbox
+	// whose cleanup failed is refused with FailedPrecondition, as Wake refuses
+	// it. Then a STARTED or PAUSED sandbox whose route names another Pod, or
+	// none, is refused with FailedPrecondition, and nothing is adopted, resumed
+	// or started; the Wake goes on from the row it compared. The resume, start
+	// and restore it runs compare the row again after each lock they wait on.
+	// When they find it moving, the Wake waits again. When they find it settled
+	// in a state other than the one the Wake decided from, they claim nothing
+	// and the Wake decides again from that row; a non-blocking call answers
+	// WAKE_TRANSITION_WAIT then. The resume write, the network policy record
+	// before a resume, the activity timer write and the adoption write each
+	// compare the pod_uid again in their own transaction or under the same
+	// database guard, and route adoption compares it on the row it reads, also
+	// when it has nothing to write. The row the answer is built
+	// from is compared too: a sandbox that has come to run for another Pod by
 	// then is answered with FailedPrecondition after the Wake's own writes,
-	// which stay. The sandbox can still change once the answer is sent, so the
-	// caller checks the route it gets back. Otherwise the request runs as
-	// Wake. As for GuardedCreate
-	// and GuardedStart, an Unimplemented the Wake handler returns is answered
-	// as FailedPrecondition, so Unimplemented from this method only means it
+	// which stay. A non-blocking WAKE_TRANSITION_WAIT carries route_identity
+	// only when that route names the pod_uid. The sandbox can still change once
+	// the answer is sent, so the caller checks the route it gets back.
+	// Otherwise the request runs as Wake. As for GuardedCreate and
+	// GuardedStart, an Unimplemented the Wake handler returns is answered as
+	// FailedPrecondition, so Unimplemented from this method only means it
 	// isn't served.
 	GuardedWake(context.Context, *WakeRequest) (*WakeResponse, error)
 	// Create a snapshot of a sandbox (disk-only or full VM state).

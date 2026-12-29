@@ -63,3 +63,54 @@ fileExistenceTests:
   - name: "etc group"
     path: "/etc/group"
     shouldExist: true
+  - name: "apt package license"
+    path: "/usr/share/doc/iproute2/copyright"
+    shouldExist: true
+  - name: "apt package license through a doc directory symlink"
+    path: "/usr/share/doc/kmod/copyright"
+    shouldExist: true
+  - name: "apt package Apache-2.0 notice"
+    path: "/usr/share/doc/containerd/NOTICE"
+    shouldExist: true
+  - name: "apt package docs pruned"
+    path: "/usr/share/doc/iproute2/changelog.Debian.gz"
+    shouldExist: false
+  - name: "e2fsprogs license"
+    path: "/usr/share/licenses/e2fsprogs/NOTICE"
+    shouldExist: true
+  - name: "e2fsprogs libet and libss license"
+    path: "/usr/share/licenses/e2fsprogs/debian/copyright"
+    shouldExist: true
+  - name: "e2fsprogs libuuid license"
+    path: "/usr/share/licenses/e2fsprogs/lib/uuid/COPYING"
+    shouldExist: true
+  - name: "btrfs-progs license"
+    path: "/usr/share/licenses/btrfs-progs/COPYING"
+    shouldExist: true
+  - name: "libbtrfsutil license"
+    path: "/usr/share/licenses/btrfs-progs/libbtrfsutil/COPYING"
+    shouldExist: true
+  - name: "lzo license"
+    path: "/usr/share/licenses/lzo/COPYING"
+    shouldExist: true
+  - name: "util-linux license"
+    path: "/usr/share/licenses/util-linux/COPYING"
+    shouldExist: true
+  - name: "libblkid license"
+    path: "/usr/share/licenses/util-linux/libblkid/COPYING"
+    shouldExist: true
+  - name: "libblkid license text"
+    path: "/usr/share/licenses/util-linux/Documentation/licenses/COPYING.LGPL-2.1-or-later"
+    shouldExist: true
+  - name: "libuuid license"
+    path: "/usr/share/licenses/util-linux/libuuid/COPYING"
+    shouldExist: true
+  - name: "libuuid license text"
+    path: "/usr/share/licenses/util-linux/Documentation/licenses/COPYING.BSD-3-Clause"
+    shouldExist: true
+  - name: "zlib license"
+    path: "/usr/share/licenses/zlib/LICENSE"
+    shouldExist: true
+  - name: "zstd license"
+    path: "/usr/share/licenses/zstd/LICENSE"
+    shouldExist: true

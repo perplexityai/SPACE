@@ -4,15 +4,13 @@ use super::*;
 /// `/32` CIDRs, when no destination already covers them. api's
 /// `composition_with_the_ecw_resolvers_is_idempotent` repeats the resolver and
 /// idempotence checks below with the real step.
-fn dns_resolver_allows(mut allow: Vec<EgressDestinationV1>) -> Vec<EgressDestinationV1> {
+fn dns_resolver_allows(mut allow: Vec<EgressAllowV1>) -> Vec<EgressAllowV1> {
     for resolver in ["8.8.8.8", "1.1.1.1"] {
         if !allow
             .iter()
-            .any(|destination| destination.matches_ip(resolver.parse().unwrap()))
+            .any(|allow| allow.destination().matches_ip(resolver.parse().unwrap()))
         {
-            allow.push(EgressDestinationV1::Cidr(
-                format!("{resolver}/32").parse().unwrap(),
-            ));
+            allow.push(EgressDestinationV1::Cidr(format!("{resolver}/32").parse().unwrap()).into());
         }
     }
     allow

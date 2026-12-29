@@ -1,68 +1,38 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, btree_map::Entry};
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use pplx_space_guest_process::{EnvMap, GuestUserName, ProcessCommand, ProcessId};
+use pplx_space_guest_process::{
+    EnvKey, EnvMap, EnvValue, GuestPath, GuestUserName, ProcessCommand, ProcessId,
+};
 use pplx_space_host_layout::paths::spaced_host_socket;
 use pplx_space_spaced_host_client::{
     SpacedHostClient, SpacedHostClientConfig, StartProcessOptions, proto,
 };
 use tokio::sync::{OnceCell, mpsc};
 
-use crate::{
-    BuildError, GUEST_FLUSH_CMD,
-    environment::StepEnvironment,
-    ssh::{SshError, SshSession, copy_unpack_command, pack_copy_archive},
-};
-
-pub(crate) const BUILDER_TRANSPORT_ENV: &str = "SPACE_BUILDER_TRANSPORT";
+use crate::{environment::StepEnvironment, guest_error::GuestError};
 
 const STDIN_CHUNK_SIZE: usize = 64 * 1024;
 const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(90);
-const COPY_TIMEOUT: Duration = Duration::from_secs(600);
+/// Room for the largest blob, 8 GiB, at under 3 MiB/s.
+const COPY_TIMEOUT: Duration = Duration::from_secs(3600);
+/// Bounds the read only: comments and repeated names count here, but not against
+/// the environment limit, which `EnvMap` applies.
+const LOGIN_FILES_LIMIT: usize = 1024 * 1024;
 const FLUSH_TIMEOUT: Duration = Duration::from_secs(60);
 const CLEANUP_CLOSE_STDIN_TIMEOUT: Duration = Duration::from_secs(2);
 const CLEANUP_KILL_TIMEOUT: Duration = Duration::from_secs(3);
 const EXIT_AFTER_CLOSE_NOT_FOUND_TIMEOUT: Duration = Duration::from_secs(10);
 const SEND_AFTER_EXIT_TIMEOUT: Duration = Duration::from_secs(10);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum BuilderTransport {
-    Ssh,
-    Spaced,
-}
-
-pub(crate) fn builder_transport_from_env() -> Result<BuilderTransport, BuildError> {
-    parse_builder_transport_with(|name| std::env::var(name).ok())
-}
-
-pub(crate) fn parse_builder_transport_with<F>(lookup: F) -> Result<BuilderTransport, BuildError>
-where
-    F: Fn(&str) -> Option<String>,
-{
-    let Some(raw) = lookup(BUILDER_TRANSPORT_ENV)
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
-    else {
-        return Ok(BuilderTransport::Ssh);
-    };
-
-    match raw.to_ascii_lowercase().as_str() {
-        "ssh" => Ok(BuilderTransport::Ssh),
-        "spaced" => Ok(BuilderTransport::Spaced),
-        _ => Err(BuildError::message(format!(
-            "invalid {BUILDER_TRANSPORT_ENV} value '{raw}': expected 'ssh' or 'spaced'"
-        ))),
-    }
-}
-
-pub(crate) struct SpacedSession {
+pub(crate) struct GuestSession {
     socket_path: PathBuf,
     client: OnceCell<SpacedHostClient>,
 }
 
-impl SpacedSession {
+impl GuestSession {
     pub(crate) fn new(sandbox_id: &str) -> Self {
         Self {
             socket_path: PathBuf::from(spaced_host_socket(sandbox_id)),
@@ -70,23 +40,23 @@ impl SpacedSession {
         }
     }
 
-    async fn connect(&self) -> Result<&SpacedHostClient, SshError> {
+    async fn connect(&self) -> Result<&SpacedHostClient, GuestError> {
         self.client
             .get_or_try_init(|| async {
                 let config = SpacedHostClientConfig::new().with_socket_path(&self.socket_path);
                 SpacedHostClient::new_with_config(config)
                     .await
-                    .map_err(|error| SshError::SpacedConnect(error.to_string()))
+                    .map_err(|error| GuestError::SpacedConnect(error.to_string()))
             })
             .await
     }
 
-    pub(crate) async fn wait_ready(&self, timeout: Duration) -> Result<(), SshError> {
+    pub(crate) async fn wait_ready(&self, timeout: Duration) -> Result<(), GuestError> {
         println!(
             "Waiting for spaced guest agent on {}...",
             self.socket_path.display()
         );
-        let not_ready = || SshError::NotReady {
+        let not_ready = || GuestError::NotReady {
             host: self.socket_path.display().to_string(),
             timeout_secs: timeout.as_secs(),
         };
@@ -127,30 +97,33 @@ impl SpacedSession {
         command: &str,
         user: &str,
         env: &StepEnvironment<'_>,
-    ) -> Result<(), SshError> {
+    ) -> Result<(), GuestError> {
         let client = self.connect().await?;
         let process_command =
-            ProcessCommand::new(vec!["/bin/bash".into(), "-c".into(), command.to_string()])
-                .map_err(|error| SshError::SpacedRpc(format!("invalid guest command: {error}")))?;
+            ProcessCommand::new(vec!["/bin/bash".into(), "-c".into(), step_script(command)])
+                .map_err(|error| {
+                    GuestError::SpacedRpc(format!("invalid guest command: {error}"))
+                })?;
         let guest_user = GuestUserName::parse(user).map_err(|error| {
-            SshError::SpacedRpc(format!("invalid guest user '{user}': {error}"))
+            GuestError::SpacedRpc(format!("invalid guest user '{user}': {error}"))
         })?;
-        let env_map = step_env_to_env_map(env)?;
+        let env_map = self.login_environment(env).await?;
 
         let mut options = StartProcessOptions::new(process_command);
         options.user = Some(guest_user);
+        options.cwd = Some(GuestPath::parse("/").expect("a valid path"));
         options.env = env_map;
         options.stdin = false;
 
         let mut stream = client
             .start_process_stream_with_options(options)
             .await
-            .map_err(|status| SshError::SpacedRpc(format!("process start failed: {status}")))?;
+            .map_err(|status| GuestError::SpacedRpc(format!("process start failed: {status}")))?;
 
         while let Some(event) = stream
             .message()
             .await
-            .map_err(|status| SshError::SpacedRpc(format!("process stream failed: {status}")))?
+            .map_err(|status| GuestError::SpacedRpc(format!("process stream failed: {status}")))?
         {
             match event.event {
                 Some(proto::process_event::Event::Stdout(output)) => {
@@ -174,9 +147,24 @@ impl SpacedSession {
             }
         }
 
-        Err(SshError::SpacedRpc(
+        Err(GuestError::SpacedRpc(
             "guest process stream ended without exit event".into(),
         ))
+    }
+
+    /// A step's variables over the ones a login shell would have. Steps append to
+    /// `/etc/environment`, so it is read again for each.
+    async fn login_environment(&self, env: &StepEnvironment<'_>) -> Result<EnvMap, GuestError> {
+        let files = self
+            .exchange(
+                "set -e; for f in /etc/environment /etc/default/locale; do [ ! -f $f ] || { cat $f; echo; }; done",
+                &[],
+                LOGIN_FILES_LIMIT,
+            )
+            .await?;
+        merge_environment(&String::from_utf8_lossy(&files), env).map_err(|error| {
+            GuestError::SpacedRpc(format!("invalid step env, with /etc/environment: {error}"))
+        })
     }
 
     pub(crate) async fn exchange(
@@ -184,18 +172,21 @@ impl SpacedSession {
         command: &str,
         input: &[u8],
         limit: usize,
-    ) -> Result<Vec<u8>, SshError> {
+    ) -> Result<Vec<u8>, GuestError> {
         let process_command =
-            ProcessCommand::new(vec!["/bin/sh".into(), "-c".into(), command.to_string()])
-                .map_err(|error| SshError::SpacedRpc(format!("invalid guest command: {error}")))?;
-        let guest_user = GuestUserName::parse("root")
-            .map_err(|error| SshError::SpacedRpc(format!("invalid guest user 'root': {error}")))?;
+            ProcessCommand::new(vec!["/bin/sh".into(), "-c".into(), command.to_string()]).map_err(
+                |error| GuestError::SpacedRpc(format!("invalid guest command: {error}")),
+            )?;
+        let guest_user = GuestUserName::parse("root").map_err(|error| {
+            GuestError::SpacedRpc(format!("invalid guest user 'root': {error}"))
+        })?;
 
         let assigned_process_id = ProcessId::new();
         let mut cleanup_process_id = assigned_process_id.as_str().to_string();
         let mut options = StartProcessOptions::new(process_command);
         options.process_id = Some(assigned_process_id);
         options.user = Some(guest_user);
+        options.cwd = Some(GuestPath::parse("/").expect("a valid path"));
         options.stdin = !input.is_empty();
         options.timeout = Some(EXCHANGE_TIMEOUT);
 
@@ -218,9 +209,11 @@ impl SpacedSession {
             let first = stream
                 .message()
                 .await
-                .map_err(|status| SshError::SpacedRpc(format!("process stream failed: {status}")))?
+                .map_err(|status| {
+                    GuestError::SpacedRpc(format!("process stream failed: {status}"))
+                })?
                 .ok_or_else(|| {
-                    SshError::SpacedRpc("guest process stream ended before process start".into())
+                    GuestError::SpacedRpc("guest process stream ended before process start".into())
                 })?;
             let process_id = if first.process_id.is_empty() {
                 cleanup_process_id.clone()
@@ -234,7 +227,7 @@ impl SpacedSession {
 
             let receive = async {
                 while let Some(event) = stream.message().await.map_err(|status| {
-                    SshError::SpacedRpc(format!("process stream failed: {status}"))
+                    GuestError::SpacedRpc(format!("process stream failed: {status}"))
                 })? {
                     if let Some(result) =
                         handle_exchange_event(event.event, &mut stdout_bytes, limit)?
@@ -243,7 +236,7 @@ impl SpacedSession {
                         return Ok(stdout_bytes);
                     }
                 }
-                Err(SshError::SpacedRpc(
+                Err(GuestError::SpacedRpc(
                     "guest process stream ended without exit event".into(),
                 ))
             };
@@ -259,7 +252,7 @@ impl SpacedSession {
                         .send_input(send_process_id.clone(), chunk.to_vec())
                         .await
                         .map_err(|status| {
-                            SshError::SpacedRpc(format!("send_input failed: {status}"))
+                            GuestError::SpacedRpc(format!("send_input failed: {status}"))
                         })?;
                 }
                 match client.close_stdin(send_process_id).await {
@@ -267,9 +260,9 @@ impl SpacedSession {
                     Err(status) if status.code() == tonic::Code::NotFound => {
                         Ok(StdinSendOutcome::CloseStdinNotFound(status))
                     }
-                    Err(status) => {
-                        Err(SshError::SpacedRpc(format!("close_stdin failed: {status}")))
-                    }
+                    Err(status) => Err(GuestError::SpacedRpc(format!(
+                        "close_stdin failed: {status}"
+                    ))),
                 }
             };
 
@@ -283,7 +276,7 @@ impl SpacedSession {
             result
         };
 
-        let result = run_with_deadline(deadline, operation, || SshError::BoundedOperation).await;
+        let result = run_with_deadline(deadline, operation, || GuestError::BoundedOperation).await;
         if result.is_err()
             && start_attempted
             && let Some(client) = connected_client
@@ -293,14 +286,19 @@ impl SpacedSession {
         result
     }
 
-    pub(crate) async fn copy(&self, source: &str, dest: &str, user: &str) -> Result<(), SshError> {
+    pub(crate) async fn copy(
+        &self,
+        source: &str,
+        dest: &str,
+        user: &str,
+    ) -> Result<(), GuestError> {
         let unpack = copy_unpack_command(dest);
         let process_command = ProcessCommand::new(vec!["/bin/sh".into(), "-c".into(), unpack])
             .map_err(|error| {
-                SshError::SpacedRpc(format!("invalid copy unpack command: {error}"))
+                GuestError::SpacedRpc(format!("invalid copy unpack command: {error}"))
             })?;
         let guest_user = GuestUserName::parse(user).map_err(|error| {
-            SshError::SpacedRpc(format!("invalid guest user '{user}': {error}"))
+            GuestError::SpacedRpc(format!("invalid guest user '{user}': {error}"))
         })?;
 
         let assigned_process_id = ProcessId::new();
@@ -329,9 +327,9 @@ impl SpacedSession {
             let first = stream
                 .message()
                 .await
-                .map_err(|status| SshError::SpacedRpc(format!("copy stream failed: {status}")))?
+                .map_err(|status| GuestError::SpacedRpc(format!("copy stream failed: {status}")))?
                 .ok_or_else(|| {
-                    SshError::SpacedRpc("copy process stream ended before process start".into())
+                    GuestError::SpacedRpc("copy process stream ended before process start".into())
                 })?;
             let process_id = if first.process_id.is_empty() {
                 cleanup_process_id.clone()
@@ -366,7 +364,7 @@ impl SpacedSession {
                         {
                             rx.close();
                             drop(rx);
-                            return Err(SshError::SpacedRpc(format!(
+                            return Err(GuestError::SpacedRpc(format!(
                                 "copy send_input failed: {status}"
                             )));
                         }
@@ -377,7 +375,7 @@ impl SpacedSession {
                         Err(status) if status.code() == tonic::Code::NotFound => {
                             Ok(StdinSendOutcome::CloseStdinNotFound(status))
                         }
-                        Err(status) => Err(SshError::SpacedRpc(format!(
+                        Err(status) => Err(GuestError::SpacedRpc(format!(
                             "copy close_stdin failed: {status}"
                         ))),
                     }
@@ -385,7 +383,7 @@ impl SpacedSession {
 
                 let receive = async {
                     while let Some(event) = stream.message().await.map_err(|status| {
-                        SshError::SpacedRpc(format!("copy stream failed: {status}"))
+                        GuestError::SpacedRpc(format!("copy stream failed: {status}"))
                     })? {
                         match event.event {
                             Some(proto::process_event::Event::Stderr(output)) => {
@@ -399,7 +397,7 @@ impl SpacedSession {
                             _ => {}
                         }
                     }
-                    Err(SshError::SpacedRpc(
+                    Err(GuestError::SpacedRpc(
                         "copy process stream ended without exit event".into(),
                     ))
                 };
@@ -414,25 +412,25 @@ impl SpacedSession {
             };
 
             let pack_result = pack_handle.await.map_err(|error| {
-                SshError::CopyPayload(format!("copy packer task failed: {error}"))
+                GuestError::CopyPayload(format!("copy packer task failed: {error}"))
             })?;
             if send_failed {
                 return transfer_result;
             }
             if let Err(pack_err) = pack_result {
                 if pack_err.kind() != std::io::ErrorKind::BrokenPipe {
-                    return Err(SshError::CopyIo(pack_err));
+                    return Err(GuestError::CopyIo(pack_err));
                 }
                 return match transfer_result {
                     Err(transfer_err) => Err(transfer_err),
-                    Ok(()) => Err(SshError::CopyIo(pack_err)),
+                    Ok(()) => Err(GuestError::CopyIo(pack_err)),
                 };
             }
             transfer_result
         };
 
         let result =
-            run_with_deadline(deadline, operation, || SshError::SpacedCommandTimedOut).await;
+            run_with_deadline(deadline, operation, || GuestError::SpacedCommandTimedOut).await;
         if result.is_err()
             && start_attempted
             && let Some(client) = connected_client
@@ -442,13 +440,13 @@ impl SpacedSession {
         result
     }
 
-    pub(crate) async fn flush(&self) -> Result<(), SshError> {
+    pub(crate) async fn flush(&self) -> Result<(), GuestError> {
         let client = self.connect().await?;
         client
             .flush_guest_filesystems(FLUSH_TIMEOUT)
             .await
             .map_err(|status| {
-                SshError::SpacedRpc(format!("flush_guest_filesystems failed: {status}"))
+                GuestError::SpacedRpc(format!("flush_guest_filesystems failed: {status}"))
             })
     }
 }
@@ -464,10 +462,10 @@ async fn drive_stdin_and_receive<T, SendFut, RecvFut>(
     receive: RecvFut,
     close_not_found_exit_timeout: Duration,
     post_exit_send_timeout: Duration,
-) -> (Result<T, SshError>, bool)
+) -> (Result<T, GuestError>, bool)
 where
-    SendFut: std::future::Future<Output = Result<StdinSendOutcome, SshError>>,
-    RecvFut: std::future::Future<Output = Result<T, SshError>>,
+    SendFut: std::future::Future<Output = Result<StdinSendOutcome, GuestError>>,
+    RecvFut: std::future::Future<Output = Result<T, GuestError>>,
 {
     tokio::pin!(send);
     tokio::pin!(receive);
@@ -484,7 +482,7 @@ where
                     .await
                     {
                         Ok(res) => res,
-                        Err(_) => Err(SshError::SpacedRpc(format!(
+                        Err(_) => Err(GuestError::SpacedRpc(format!(
                             "close_stdin returned NotFound ({status}) and guest exit event timed out after {}s",
                             close_not_found_exit_timeout.as_secs()
                         ))),
@@ -503,7 +501,7 @@ where
                         )) => (Ok(value), false),
                         Ok(Err(send_err)) => (Err(send_err), true),
                         Err(_) => (
-                            Err(SshError::SpacedRpc(format!(
+                            Err(GuestError::SpacedRpc(format!(
                                 "guest process exited 0 while stdin transfer did not finish within {}s",
                                 post_exit_send_timeout.as_secs()
                             ))),
@@ -567,75 +565,57 @@ async fn cleanup_guest_process(client: &SpacedHostClient, process_id: &str) {
     }
 }
 
-pub(crate) enum GuestSession {
-    Ssh(SshSession),
-    Spaced(Box<SpacedSession>),
+/// Starts a step in its user's home, or `/` if that is missing, as `sshd` does.
+/// The home is the account's, even when the step sets `HOME`.
+fn step_script(command: &str) -> String {
+    format!("cd \"$(unset HOME; echo ~)\" 2>/dev/null; {command}")
 }
 
-impl GuestSession {
-    pub(crate) async fn wait_ready(&self, timeout: Duration) -> Result<(), SshError> {
-        match self {
-            Self::Ssh(ssh) => ssh.wait_ready(timeout),
-            Self::Spaced(spaced) => spaced.wait_ready(timeout).await,
+/// Checks only the values the step would see: dropping one that does not fit
+/// would run the step without it, or with an older assignment.
+fn merge_environment(files: &str, env: &StepEnvironment<'_>) -> Result<EnvMap, String> {
+    let mut vars = env
+        .iter()
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect::<BTreeMap<_, _>>();
+    for (key, value) in parse_environment_files(files) {
+        if let Entry::Vacant(entry) = vars.entry(key) {
+            let value = EnvValue::try_from(value.to_owned())
+                .map_err(|error| format!("{}: {error}", entry.key()))?;
+            entry.insert(value);
         }
     }
-
-    pub(crate) async fn exec(
-        &self,
-        command: &str,
-        user: &str,
-        env: &StepEnvironment<'_>,
-    ) -> Result<(), SshError> {
-        match self {
-            Self::Ssh(ssh) => ssh.exec(command, user, env),
-            Self::Spaced(spaced) => spaced.exec(command, user, env).await,
-        }
-    }
-
-    pub(crate) async fn exchange(
-        &self,
-        command: &str,
-        input: &[u8],
-        limit: usize,
-    ) -> Result<Vec<u8>, SshError> {
-        match self {
-            Self::Ssh(ssh) => ssh.exchange(command, input, limit).await,
-            Self::Spaced(spaced) => spaced.exchange(command, input, limit).await,
-        }
-    }
-
-    pub(crate) async fn copy(&self, source: &str, dest: &str, user: &str) -> Result<(), SshError> {
-        match self {
-            Self::Ssh(ssh) => ssh.copy(source, dest, user),
-            Self::Spaced(spaced) => spaced.copy(source, dest, user).await,
-        }
-    }
-
-    pub(crate) async fn flush(&self) -> Result<(), SshError> {
-        match self {
-            Self::Ssh(ssh) => ssh.exchange(GUEST_FLUSH_CMD, &[], 0).await.map(|_| ()),
-            Self::Spaced(spaced) => spaced.flush().await,
-        }
-    }
+    EnvMap::new(vars).map_err(|error| error.to_string())
 }
 
-fn step_env_to_env_map(env: &StepEnvironment<'_>) -> Result<EnvMap, SshError> {
-    if env.is_empty() {
-        return Ok(EnvMap::default());
-    }
-    let map: BTreeMap<_, _> = env.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-    EnvMap::new(map).map_err(|error| SshError::SpacedRpc(format!("invalid step env: {error}")))
+/// `pam_env`'s reading of one `KEY=VAL` per line, which is what an SSH login applies.
+fn parse_environment_files(files: &str) -> BTreeMap<EnvKey, &str> {
+    files
+        .lines()
+        .filter_map(|line| {
+            let line = line.trim_start().split('#').next()?;
+            let (key, value) = line
+                .strip_prefix("export ")
+                .unwrap_or(line)
+                .split_once('=')?;
+            let value = match value.strip_prefix(['"', '\'']) {
+                Some(quoted) => quoted.strip_suffix(['"', '\'']).unwrap_or(quoted),
+                None => value,
+            };
+            Some((EnvKey::parse(key).ok()?, value))
+        })
+        .collect()
 }
 
 fn handle_exchange_event(
     event: Option<proto::process_event::Event>,
     stdout_bytes: &mut Vec<u8>,
     limit: usize,
-) -> Result<Option<Result<(), SshError>>, SshError> {
+) -> Result<Option<Result<(), GuestError>>, GuestError> {
     match event {
         Some(proto::process_event::Event::Stdout(output)) => {
             if stdout_bytes.len().saturating_add(output.data.len()) > limit {
-                return Err(SshError::BoundedOperation);
+                return Err(GuestError::BoundedOperation);
             }
             stdout_bytes.extend_from_slice(&output.data);
             Ok(None)
@@ -654,19 +634,19 @@ fn handle_exchange_event(
     }
 }
 
-fn interpret_process_exit(exit: proto::ProcessExit) -> Result<(), SshError> {
+fn interpret_process_exit(exit: proto::ProcessExit) -> Result<(), GuestError> {
     match exit.outcome {
         Some(proto::process_exit::Outcome::Exited(exited)) if exited.exit_code == 0 => Ok(()),
-        Some(proto::process_exit::Outcome::Exited(exited)) => Err(SshError::SpacedCommandExit {
+        Some(proto::process_exit::Outcome::Exited(exited)) => Err(GuestError::SpacedCommandExit {
             exit_code: exited.exit_code,
         }),
         Some(proto::process_exit::Outcome::Signaled(signaled)) => {
-            Err(SshError::SpacedCommandSignaled {
+            Err(GuestError::SpacedCommandSignaled {
                 signal: signaled.signal,
             })
         }
-        Some(proto::process_exit::Outcome::TimedOut(_)) => Err(SshError::SpacedCommandTimedOut),
-        Some(proto::process_exit::Outcome::Unknown(_)) | None => Err(SshError::SpacedRpc(
+        Some(proto::process_exit::Outcome::TimedOut(_)) => Err(GuestError::SpacedCommandTimedOut),
+        Some(proto::process_exit::Outcome::Unknown(_)) | None => Err(GuestError::SpacedRpc(
             "guest process exited with unknown outcome".into(),
         )),
     }
@@ -724,7 +704,7 @@ async fn start_or_recover_process_stream<S, Start, StartFut, Connect, ConnectFut
     process_id: &str,
     start: Start,
     connect: Connect,
-) -> Result<S, SshError>
+) -> Result<S, GuestError>
 where
     Start: FnOnce() -> StartFut,
     StartFut: std::future::Future<Output = Result<S, tonic::Status>>,
@@ -735,12 +715,12 @@ where
         Ok(stream) => Ok(stream),
         Err(status) if status.code() == tonic::Code::AlreadyExists => {
             connect(process_id.to_string()).await.map_err(|reconnect| {
-                SshError::SpacedRpc(format!(
+                GuestError::SpacedRpc(format!(
                     "{start_label} stream recovery failed after AlreadyExists: {reconnect}"
                 ))
             })
         }
-        Err(status) => Err(SshError::SpacedRpc(format!(
+        Err(status) => Err(GuestError::SpacedRpc(format!(
             "{start_label} failed: {status}"
         ))),
     }
@@ -750,10 +730,10 @@ async fn run_with_deadline<T, F, E>(
     deadline: tokio::time::Instant,
     operation: F,
     on_timeout: E,
-) -> Result<T, SshError>
+) -> Result<T, GuestError>
 where
-    F: std::future::Future<Output = Result<T, SshError>>,
-    E: FnOnce() -> SshError,
+    F: std::future::Future<Output = Result<T, GuestError>>,
+    E: FnOnce() -> GuestError,
 {
     match tokio::time::timeout_at(deadline, operation).await {
         Ok(result) => result,
@@ -761,5 +741,35 @@ where
     }
 }
 
+fn copy_unpack_command(dest: &str) -> String {
+    format!("tar -xpf - -C {}", shell_quote(dest))
+}
+
+fn pack_copy_archive(source: &Path, writer: impl std::io::Write) -> std::io::Result<()> {
+    let name = source.file_name().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "copy source has no filename",
+        )
+    })?;
+    let mut archive = tar::Builder::new(writer);
+    // scp -r follows links, including chains that lexically appear contained.
+    archive.follow_symlinks(false);
+    if source.symlink_metadata()?.is_dir() {
+        archive.append_dir_all(name, source)?;
+    } else {
+        archive.append_path_with_name(source, name)?;
+    }
+    archive.finish()
+}
+
+/// Shell-quote a string for safe embedding in `bash -c '...'`.
+fn shell_quote(s: &str) -> String {
+    let escaped = s.replace('\'', "'\\''");
+    format!("'{escaped}'")
+}
+
+#[cfg(test)]
+mod copy_tests;
 #[cfg(test)]
 mod tests;

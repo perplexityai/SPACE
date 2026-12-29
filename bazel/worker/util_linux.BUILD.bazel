@@ -7,6 +7,18 @@ load("@rules_cc//cc:defs.bzl", "cc_library")
 
 _LINUX_COMPATIBLE = ["@platforms//os:linux"]
 
+# The library COPYING files refer to the full texts by relative path.
+filegroup(
+    name = "licenses",
+    srcs = [
+        "COPYING",
+        "README.licensing",
+        "libblkid/COPYING",
+        "libuuid/COPYING",
+    ] + glob(["Documentation/licenses/COPYING.*"]),
+    visibility = ["//visibility:public"],
+)
+
 write_file(
     name = "config_h",
     out = "generated/config.h",

@@ -38,6 +38,7 @@ use pplx_space_accounts::NodeId;
 use pplx_space_api_route::wait_ready_lifecycle_request;
 use pplx_space_auto_lifecycle::AutoLifecyclePolicy;
 use pplx_space_cluster_pool::WarmPoolStore;
+use pplx_space_cpu_arch::Arch;
 use pplx_space_events::{
     CreateShapeSource, SandboxEvent, SandboxEventDetails, SandboxEventSource, SandboxEventTrigger,
     SandboxEventType,
@@ -191,6 +192,126 @@ impl PoolCreateObservation {
 }
 
 const MAX_SANDBOX_GPU_COUNT: u32 = 8;
+
+// Qualify the build, not the boot mode. Its warm donors and base snapshots
+// must still be waiting for the first ConfigureGuest when handed off.
+fn check_confinement_build(
+    template: &str,
+    content_hash: &str,
+    qualified: &str,
+    runtime: RuntimeKind,
+    restoring: bool,
+) -> Result<(), ControllerError> {
+    if !matches!(
+        runtime,
+        RuntimeKind::Firecracker | RuntimeKind::CloudHypervisor
+    ) || restoring
+    {
+        return Err(ControllerError::bad_request(
+            "sandbox confinement requires a hardware VM without a disk fork",
+        ));
+    }
+    // Placement can resolve another environment twin after admission. Qualify
+    // the entire build carried by TemplateRef, never just one release UUID.
+    let digest = content_hash
+        .parse::<pplx_space_template_model::TemplateArtifactDigest>()
+        .map_err(|_| ControllerError::bad_request("confinement requires a full build digest"))?;
+    let build = format!("{template}@{digest}");
+    if !qualified.split(',').any(|entry| entry.trim() == build) {
+        return Err(ControllerError::bad_request(
+            "template build is not qualified for sandbox confinement",
+        ));
+    }
+    Ok(())
+}
+
+// A runtime alone does not identify the guest: Cloud Hypervisor also boots
+// Windows. Only historical Firecracker builds may lack a binding. Check the
+// selected release and every alternative placement could choose for this hash.
+fn check_confinement_guest(
+    runtime: RuntimeKind,
+    execution: Option<&pplx_space_execution_spec::ExecutionMetadata>,
+    bindings: &[String],
+) -> Result<(), ControllerError> {
+    use pplx_space_execution_catalog::catalog::CompiledEnvironment;
+    use pplx_space_execution_catalog::guest::{GuestProfile, QualifiedGuestAgent};
+    use pplx_space_execution_spec::guest_image::GuestImageContract;
+
+    let unsupported =
+        || ControllerError::bad_request("confinement requires a qualified Linux guest");
+    let image = GuestImageContract::default();
+    if execution.is_some_and(|e| e.runtime().kind != runtime)
+        || (runtime != RuntimeKind::Firecracker
+            && execution.and_then(|e| e.environment()).is_none())
+        || GuestProfile::resolve_optional(execution, image)
+            .map_err(|_| unsupported())?
+            .agent_protocol()
+            != QualifiedGuestAgent::LinuxV1
+    {
+        return Err(unsupported());
+    }
+    if !bindings.is_empty() {
+        let arch = execution.map_or(Arch::X86_64, |e| e.guest().architecture);
+        let catalog = CompiledEnvironment::cached_for_architecture(arch)
+            .map_err(|e| internal_error("execution catalog unavailable", e))?;
+        for binding in bindings {
+            let reference = binding.parse().map_err(|_| unsupported())?;
+            if !catalog.iter().any(|env| {
+                env.definition().reference() == reference
+                    && env.release().release.kind == runtime
+                    && env.supports_guest_image(image)
+                    && env.guest_agent_protocol(image) == QualifiedGuestAgent::LinuxV1
+            }) {
+                return Err(unsupported());
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn check_create_confinement(
+    db: &Db,
+    req: &CreateSandboxRequest,
+    template: &str,
+    release: &ResolvedCreateTemplate,
+    runtime: RuntimeKind,
+    restoring: bool,
+) -> Result<(), ControllerError> {
+    use pplx_space_template_release_store::{lookup::bound_release_environments, release_subject};
+    if !req
+        .guest_config
+        .as_ref()
+        .is_some_and(|c| c.has_confinement())
+    {
+        return Ok(());
+    }
+    check_confinement_build(
+        template,
+        &release.content_hash,
+        &std::env::var("SPACE_CONFINEMENT_TEMPLATE_BUILDS").unwrap_or_default(),
+        runtime,
+        restoring,
+    )?;
+    let (selected, bindings) = tokio::try_join!(
+        release_subject(db, release.template_release_id),
+        bound_release_environments(
+            db,
+            template,
+            &release.content_hash,
+            pplx_space_execution_catalog::catalog::initial_environment_reference(),
+        ),
+    )
+    .map_err(|e| db_contention_error("failed to qualify confinement guest", &e))?;
+    let selected = selected
+        .filter(|s| s.template_present)
+        .ok_or_else(|| ControllerError::bad_request("confinement release unavailable"))?;
+    let execution = selected
+        .execution_metadata
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|_| ControllerError::bad_request("invalid confinement execution metadata"))?;
+    check_confinement_guest(runtime, execution.as_ref(), &bindings)
+}
 
 fn pool_bypass_observation(
     placement_requested: bool,
@@ -617,7 +738,39 @@ async fn check_create_rollback_ownership(
     let current = pplx_space_sandbox_store::get(db, sandbox_id)
         .await
         .map_err(|err| internal_error("CAS fetch failed", sandbox_store_db_error(err)))?;
-    Ok(current.map(|record| sandbox_store::create::create_rollback_row_matches(&record, fence)))
+    Ok(current.map(|record| {
+        let owned = sandbox_store::create::create_rollback_row_matches(&record, fence);
+        if !owned {
+            log_create_ownership_winner(sandbox_id, &record, fence);
+        }
+        owned
+    }))
+}
+
+/// Name the row state that took a create's sandbox away: a lost-ownership
+/// 409 otherwise leaves no record of which writer won or what it wrote.
+fn log_create_ownership_winner(
+    sandbox_id: SandboxId,
+    record: &pplx_space_sandbox_store::SandboxRecord,
+    fence: sandbox_store::create::CreateRollbackFence,
+) {
+    tracing::warn!(
+        %sandbox_id,
+        lifecycle = %record.lifecycle,
+        placement = %record.placement,
+        active_node_id = ?record.active_node_id,
+        target_node_id = ?record.target_node_id,
+        restore_lease_token = ?record.restore_lease_token,
+        lifecycle_changed_at = %record.lifecycle_changed_at,
+        updated_at = %record.updated_at,
+        created_at_matches = record.created_at == fence.created_at,
+        fence_active_node_id = ?fence.active_node_id,
+        fence_restore_lease_token = ?fence.restore_lease_token,
+        fence_execution_generation = ?fence.execution_generation,
+        fence_activation_attempt_id = ?fence.activation_attempt_id,
+        fence_only_failed = fence.only_failed,
+        "sandbox create lost ownership: another writer moved the row out of this create's fence"
+    );
 }
 
 async fn try_delete_unclaimed_failed_create(
@@ -1317,7 +1470,18 @@ impl SandboxController {
         let Ok(auto_lifecycle) = effective_create_auto_lifecycle(req, &resolved_template) else {
             return AdmissionPoolPlan::Ineligible;
         };
-        if !self.admitted_pool_adoption_eligible(req, &auto_lifecycle, boot_mode, backend) {
+        if !self.admitted_pool_adoption_eligible(req, &auto_lifecycle, boot_mode, backend)
+            || check_create_confinement(
+                db,
+                req,
+                template_reference.name().as_str(),
+                &resolved_template,
+                runtime,
+                false,
+            )
+            .await
+            .is_err()
+        {
             return AdmissionPoolPlan::Ineligible;
         }
         // An override replaces the template's policy, as the create resolves
@@ -1486,6 +1650,15 @@ impl SandboxController {
             request_succeeded: false,
         };
         let auto_lifecycle = effective_create_auto_lifecycle(req, &resolved_template)?;
+        check_create_confinement(
+            db,
+            req,
+            template,
+            &resolved_template,
+            runtime,
+            restore_from.is_some(),
+        )
+        .await?;
         let template_network_policy = resolved_template.default_network_policy;
         // Fork restoration reuses the source's saved effective policy. Re-resolving
         // its names here would add new destinations without removing old profile
@@ -3441,6 +3614,17 @@ async fn insert_pooled_sandbox(
     claim: &PooledExecutionClaim,
     managed_by: &str,
 ) -> Result<SandboxId, ControllerError> {
+    if input
+        .req
+        .guest_config
+        .as_ref()
+        .is_some_and(|c| c.has_confinement())
+        && claim.content_hash.trim_prefix("sha256:") != input.content_hash.trim_prefix("sha256:")
+    {
+        return Err(ControllerError::bad_request(
+            "pool claim does not match the qualified build",
+        ));
+    }
     let vcpu_i32 = claim.vcpu.map(i32::try_from).transpose().map_err(|err| {
         ControllerError::bad_request(format!("vcpu is too large for pool: {err}"))
     })?;

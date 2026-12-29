@@ -27,14 +27,12 @@ use pplx_space_sandbox_pod::{
 };
 use uuid::Uuid;
 
-use super::node_health::{
-    NodeEvictionScope, NodeHealthSnapshot, UnboundWarmingSlot, UnhealthyNodeReason,
-};
+use super::node_health::{NodeEvictionScope, NodeHealthSnapshot, UnboundWarmingSlot};
 use super::probe::{
     ClaimableSlotMetadata, WARM_SLOT_TEMPLATE_POLICY_TIMEOUT, claimable_slot_metadata,
     emit_promote_attempt, pod_ip_for_log, ready_slot_matches_pod,
 };
-use super::sweeps::{RetirementCandidate, record_unhealthy_slot_eviction};
+use super::sweeps::record_unhealthy_slot_eviction;
 use super::telemetry::{ConfigReconcileResult, emit_slot_gauges, panic_payload_message};
 use super::{
     DEFAULT_WARMING_SLOT_TIMEOUT, FINALIZE_AFTER_K8S_MUTATION_TIMEOUT,
@@ -88,24 +86,9 @@ pub(crate) fn unscheduled_warming_slot_timeout_from(env: &EnvConfig<'_>) -> Opti
 pub(super) struct DeferredConfigRefill {
     pub(super) counts_before_create: PoolSlotCounts,
     pub(super) desired_creates: usize,
-    /// Open slots on workers without the forward-rules label that the refill
-    /// may retire and rebuild with the slot budget left after every config's
-    /// `desired_creates`.
-    pub(super) retire: Vec<RetirementCandidate>,
     pub(super) placement: Option<NodeGroupPlacement>,
     pub(super) environment_read_warned: bool,
     pub(super) override_now: Option<Instant>,
-}
-
-/// A deferred refill [`Reconciler::finalize_pass_creates`] granted budget to.
-struct AdmittedRefill {
-    idx: usize,
-    config: PoolConfig,
-    deferred: DeferredConfigRefill,
-    env: Option<PodEnvironment>,
-    egress_forward_rules: bool,
-    creates: usize,
-    retirements: usize,
 }
 
 #[derive(Debug, Default)]
@@ -929,53 +912,32 @@ impl Reconciler {
                     "warm pool: capping warming slot creation to remaining worker network-slots"
                 );
             }
-            admitted.push(AdmittedRefill {
-                idx,
-                config: entry.config.clone(),
-                deferred: d.clone(),
-                env,
-                egress_forward_rules,
-                creates: granted,
-                retirements: 0,
-            });
-        }
-        // Retirements take only the room left after every config's creates,
-        // less the unbound Pods the budget doesn't charge, only while the
-        // policy read here still has forward rules, and none while the
-        // workers' free network slots are unknown.
-        let mut held_back = None;
-        for refill in &mut admitted {
-            let retire = &refill.deferred.retire;
-            if !refill.egress_forward_rules || retire.is_empty() {
-                continue;
+            if granted > 0 {
+                admitted.push((
+                    idx,
+                    entry.config.clone(),
+                    d.clone(),
+                    env,
+                    egress_forward_rules,
+                    granted,
+                ));
             }
-            let held_back = *held_back.get_or_insert_with(|| nh.unbound_non_warm_pool_slots());
-            let req = refill.env.filter(|e| e.required).map(|e| e.reference);
-            refill.retirements = nh.reserve_retirement_budget(
-                retire.len(),
-                held_back,
-                &self.pod_config,
-                refill.deferred.placement.as_ref(),
-                req.as_ref(),
-            );
         }
-        admitted.retain(|refill| refill.creates + refill.retirements > 0);
         let outcomes = stream::iter(admitted)
-            .map(|refill| {
+            .map(|(idx, cfg, def, env, egress_forward_rules, granted)| {
                 let pods = &pods;
                 async move {
                     let res = catch_config_future(self.execute_admitted_refill(
-                        &refill.config,
-                        &refill.deferred,
-                        refill.env,
-                        refill.egress_forward_rules,
-                        refill.creates,
-                        refill.retirements,
+                        &cfg,
+                        &def,
+                        env,
+                        egress_forward_rules,
+                        granted,
                         nh,
                         pods,
                     ))
                     .await;
-                    (refill.idx, res)
+                    (idx, res)
                 }
             })
             .buffer_unordered(conc)
@@ -994,11 +956,10 @@ impl Reconciler {
                     if let Some(entry) = results.get_mut(idx)
                         && let (Some(d), Ok(summary)) = (&mut entry.deferred, &mut entry.result)
                     {
-                        match cs.reconciled_slot_counts {
-                            Some(next) => d.counts_before_create = next,
-                            None => summary.reconciled_slot_counts = None,
-                        }
+                        let next = counts_after_create(d.counts_before_create, cs.created_slots);
+                        d.counts_before_create = next;
                         *summary += cs;
+                        summary.reconciled_slot_counts = Some(next);
                     }
                 }
                 Err(err) => {
@@ -1064,28 +1025,26 @@ impl Reconciler {
     }
 
     /// The eviction stage's read of whether the template's present policy has
-    /// egress forward rules. `Ok(None)` skips the config's unlabeled-node
-    /// eviction this tick; NotReady eviction runs as for a policy without
-    /// forward rules.
+    /// egress forward rules; `true` when the read fails.
     pub(super) async fn eviction_egress_forward_rules(
         &self,
         config: &PoolConfig,
-    ) -> Result<Option<bool>, WarmPoolError> {
+    ) -> Result<bool, WarmPoolError> {
         match self
             .read_egress_forward_rules("warm-pool-eviction-template-network-policy", config)
             .await
         {
-            Ok(forward_rules) => Ok(Some(forward_rules)),
+            Ok(forward_rules) => Ok(forward_rules),
             Err(TimedIoError::Shutdown) => Err(WarmPoolError::Shutdown),
             Err(error) => {
                 tracing::warn!(
                     pool_config_id = %config.id,
                     template_release_id = %config.template_release_id,
                     %error,
-                    "warm pool: the template's network policy could not be read; skipping \
-                     unlabeled-node slot eviction for this config this tick"
+                    "warm pool: the template's network policy could not be read; judging \
+                     NotReady slot eviction for this config as if it had forward rules this tick"
                 );
-                Ok(None)
+                Ok(true)
             }
         }
     }
@@ -1112,17 +1071,9 @@ impl Reconciler {
         })
     }
 
-    /// Retires up to `retirements` of `d.retire`, then creates `creates`
-    /// warming slots plus one for each slot the retirement fenced. A slot
-    /// that is no longer open fences nothing and gets no replacement. A
-    /// retirement that fails stops the retirements; a slot it fenced is left
-    /// for the next pass's refill to replace. The summary's slot counts are
-    /// `d.counts_before_create` after the retirements and creates; after a
-    /// failed retirement they are read again from the store, and are `None`
-    /// when that read fails.
     #[allow(
         clippy::too_many_arguments,
-        reason = "the admitted refill's config, environment, forward-rules flag and budgets"
+        reason = "the admitted refill's config, environment, forward-rules flag and budget"
     )]
     pub(super) async fn execute_admitted_refill(
         &self,
@@ -1130,45 +1081,13 @@ impl Reconciler {
         d: &DeferredConfigRefill,
         env: Option<PodEnvironment>,
         egress_forward_rules: bool,
-        creates: usize,
-        retirements: usize,
+        granted: usize,
         nh: &NodeHealthSnapshot,
         pods: &Api<Pod>,
     ) -> Result<ReconcileSummary, WarmPoolError> {
         if self.shutdown_token.is_cancelled() {
             return Err(WarmPoolError::Shutdown);
         }
-        let mut summary = ReconcileSummary::default();
-        let mut retired = Vec::new();
-        let mut retirement_failed = false;
-        for candidate in d.retire.iter().take(retirements) {
-            match self.delete_slot_pod(&candidate.slot).await {
-                Ok(true) => {
-                    record_unhealthy_slot_eviction(
-                        &mut summary,
-                        &candidate.slot,
-                        &candidate.node,
-                        UnhealthyNodeReason::ForwardRulesLabelMissing,
-                    );
-                    retired.push(candidate.slot.state);
-                }
-                Ok(false) => {}
-                Err(err) if err.is_shutdown() => return Err(WarmPoolError::Shutdown),
-                Err(error) => {
-                    tracing::warn!(
-                        config_id = %config.id,
-                        template = %config.template_name,
-                        slot_id = %candidate.slot.id,
-                        %error,
-                        "warm pool: failed to retire slot on node without the forward-rules label"
-                    );
-                    summary.failed_required_operations += 1;
-                    retirement_failed = true;
-                    break;
-                }
-            }
-        }
-        let granted = creates + retired.len();
         let pl = d.placement.as_ref();
         let req = env.filter(|e| e.required).map(|e| e.reference);
         let eff =
@@ -1197,42 +1116,7 @@ impl Reconciler {
         if cs.created_slots > 0 || retained_warming_slot.load(Ordering::Relaxed) {
             self.note_warming_slots_created(config.id);
         }
-        summary.reconciled_slot_counts = if retirement_failed {
-            self.slot_counts_after_failed_retirement(config).await?
-        } else {
-            Some(counts_after_create(
-                d.counts_before_create,
-                &retired,
-                cs.created_slots,
-            ))
-        };
-        summary += cs;
-        Ok(summary)
-    }
-
-    /// The config's slot counts read from the store after a retirement
-    /// failed, when whether its fence committed isn't known; `None` when
-    /// the read fails.
-    async fn slot_counts_after_failed_retirement(
-        &self,
-        config: &PoolConfig,
-    ) -> Result<Option<PoolSlotCounts>, WarmPoolError> {
-        match self
-            .timed_postgres("retirement-slot-counts", self.store.slot_counts(config.id))
-            .await
-        {
-            Ok(counts) => Ok(Some(counts)),
-            Err(err) if err.is_shutdown() => Err(WarmPoolError::Shutdown),
-            Err(error) => {
-                tracing::warn!(
-                    config_id = %config.id,
-                    template = %config.template_name,
-                    %error,
-                    "warm pool: failed to read slot counts after a failed retirement; reporting none"
-                );
-                Ok(None)
-            }
-        }
+        Ok(cs)
     }
 
     #[cfg(test)]

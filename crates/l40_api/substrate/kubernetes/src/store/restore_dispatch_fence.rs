@@ -179,6 +179,44 @@ impl K8sStore {
         Ok(())
     }
 
+    /// Expire the fence `restore_lease_token` holds on a restore that stays
+    /// `restoring` and sends no Wake, when the switch is on, so the next
+    /// re-drive may take the restore over at once. Does nothing when the row
+    /// no longer carries the token.
+    pub(crate) async fn expire_unsent_user_restore_fence(
+        &self,
+        sandbox_id: SandboxId,
+        restore_lease_token: Uuid,
+    ) -> Result<(), SubstrateError> {
+        if !self.restore_dispatch_fence.is_enabled() {
+            return Ok(());
+        }
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .db_context("failed to start restore fence transaction")?;
+        let owned = restore_dispatch_fence::lock_dispatch_ownership(
+            &mut tx,
+            sandbox_id,
+            restore_lease_token,
+        )
+        .await
+        .db_context("failed to lock sandbox for its restore fence")?;
+        if owned == Some(true) {
+            self.release_reverted_user_restore_fence_in(
+                &mut tx,
+                sandbox_id,
+                restore_lease_token,
+                None,
+            )
+            .await?;
+        }
+        tx.commit()
+            .await
+            .db_context("failed to commit restore fence transaction")
+    }
+
     /// Take over the user restore of a markerless `restoring` row whose owner
     /// let its fence expire without sending its Wake, when the switch is on.
     /// With [`UnsentRestore::RestoringOrReverted`], also one whose owner

@@ -42,3 +42,18 @@ snapshotCredentialsSecretName: space-object-store
 # (templates/migrate-job.yaml). Small beside migrate.jobDeadlineSeconds.
 migrate:
   postgresWaitSeconds: 120
+
+# Probe cadence. A pod is Ready only at its first passing readiness probe after
+# its startup probe passes, so a 5 s period adds up to 5 s per probe on top of
+# the 3 s initial delay, although the API listens within a second of starting.
+# On the Kind bench that wait delays every bring-up and every rollout. These
+# keep values.yaml's budgets: 90 x 1 s of boot (18 x 5 s) and a 15 s unready
+# window (3 x 5 s). /readyz is an in-process kubelet HTTP GET, so probing every
+# second costs no exec.
+startupProbe:
+  periodSeconds: 1
+  failureThreshold: 90
+readinessProbe:
+  initialDelaySeconds: 0
+  periodSeconds: 1
+  failureThreshold: 15
