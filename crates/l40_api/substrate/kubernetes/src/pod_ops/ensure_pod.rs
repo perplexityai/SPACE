@@ -360,6 +360,35 @@ impl KubernetesSubstrate {
         ))
     }
 
+    /// The Pod at `claim`'s name, read from the API, when this materialization
+    /// may reuse it ([`Self::stale_pod_reason_for_execution`]). It writes
+    /// nothing.
+    async fn reusable_execution_pod(
+        &self,
+        sandbox: &Sandbox,
+        claim: &SandboxExecutionClaim,
+        suspend_restore_storage_uri: Option<&str>,
+        (upgrade, upgrade_kept): (Option<&PodUpgrade>, bool),
+    ) -> Result<Option<Arc<SandboxPodView>>, SubstrateError> {
+        let Some(pod) = fetch_sandbox_pod_uncached(&self.k8s, &claim.row.pod_name)
+            .await
+            .map_err(|err| kube_error_for_substrate("failed to read the execution's pod", err))?
+        else {
+            return Ok(None);
+        };
+        let stale = self
+            .stale_pod_reason_for_execution(
+                sandbox,
+                claim,
+                &pod,
+                suspend_restore_storage_uri,
+                upgrade,
+                upgrade_kept,
+            )
+            .await?;
+        Ok(stale.is_none().then_some(pod))
+    }
+
     pub(super) async fn del_revoked_if_match(
         &self,
         (id, r, op): (SandboxId, &SandboxExecutionRow, &'static str),
@@ -796,76 +825,7 @@ impl KubernetesSubstrate {
         // The policy a Pod is built with is read once, when this pass first
         // needs it: before it deletes a Pod or replaces a claim, or when it
         // builds a Pod. A pass that keeps or hydrates a Pod doesn't read it.
-        // The check before the claim below reads the policy on its own and
-        // doesn't fill this.
         let mut pod_policy: Option<PodNetworkPolicy> = None;
-        // A pass that renders a new runtime upgrade checks for a node it can
-        // run on that publishes the egress-forward-rules label before it
-        // claims the execution, so a refusal from this check leaves no claim
-        // behind. The policy read when the Pod is built decides that Pod: a
-        // policy that gains forward rules after this read is refused by the
-        // check before the Pod is built, which retires the claim. A pass
-        // whose active execution already has a Pod carrying this upgrade
-        // skips this check and goes on to adopt, hydrate or settle that Pod;
-        // the check before a Pod is built covers any new one. Outside an
-        // evacuation, the Pod is pre-bound to the source node, or a start's
-        // to its disk's node, when the pass has no storage URI.
-        //
-        // Until the lookup answers, an earlier attempt's Pod carrying this
-        // upgrade may be running, so an error from either read reports
-        // `MayRun`. A policy without forward rules, or a lookup that finds no
-        // such Pod, reports `Absent` again; a Pod that carries the upgrade
-        // stays `MayRun`.
-        if runtime_upgrade.is_some() && !runtime_upgrade_kept {
-            witness.state = UpgradePod::MayRun;
-            let policy = self.pod_network_policy(sandbox_id).await?;
-            if !policy.policy.has_egress_forward_rules() {
-                witness.state = UpgradePod::Absent;
-            } else if !self
-                .execution_pod_carries_upgrade(sandbox_id, runtime_upgrade.as_ref())
-                .await?
-            {
-                witness.state = UpgradePod::Absent;
-                let disk_node = if materialization_lifecycle == SandboxLifecycle::Stopped
-                    && suspend_restore_source_node.is_none()
-                    && suspend_restore_storage_uri.is_none()
-                {
-                    self.disk_node_name(sandbox_id).await?
-                } else {
-                    None
-                };
-                let source_node = suspend_restore_source_node.or(disk_node.as_deref());
-                let context = match restore.map(|intent| &intent.pod_placement) {
-                    Some(RestorePodPlacement::Evacuation { .. }) => {
-                        PodCreateContext::Restore(RestoreContext::Evacuation {
-                            suspend_restore_storage_uri,
-                            extra_tolerations: &[],
-                            extra_required_affinity: None,
-                            stopped_materialization: stopped_materialization_artifact_id.map(
-                                |artifact_id| StoppedMaterialization {
-                                    artifact_id,
-                                    excluded_node_names: &[],
-                                },
-                            ),
-                        })
-                    }
-                    Some(RestorePodPlacement::SourceAffine) | None => {
-                        PodCreateContext::Restore(RestoreContext::UserRestore {
-                            suspend_restore_storage_uri,
-                            suspend_restore_source_node: source_node,
-                            direct_node_name: suspend_restore_storage_uri
-                                .is_none()
-                                .then_some(source_node)
-                                .flatten(),
-                            preferred_node_name: None,
-                            runtime_upgrade: runtime_upgrade.as_ref(),
-                        })
-                    }
-                };
-                self.egress_forward_rules_placement_for_context(&sandbox, &context)
-                    .await?;
-            }
-        }
         // A Pod built in a replaced Pod's place takes the replacement claim's
         // generation, above the replaced one, and this pass's activation
         // attempt.
@@ -2139,20 +2099,54 @@ impl KubernetesSubstrate {
             environment,
             client_id: pod_client.as_ref(),
         };
-        if egress_forward_rules {
-            let placement = self.egress_forward_rules_placement_for_build(
+        // An execution this call didn't claim may already have its Pod, which
+        // the Pod cache may not hold yet. With no node for a new Pod, the pass
+        // goes on with that one if it may be reused. An execution left active
+        // with no such Pod has its restore's fence expired, so the next retry
+        // takes it over at once.
+        let mut existing_pod = None;
+        if egress_forward_rules
+            && let Err(refusal) = self.egress_forward_rules_placement_for_build(
                 &sandbox,
                 &claim.row,
                 pod_inputs.clone(),
                 pod_create_context,
-            );
-            self.retire_unmaterialized_claim_on_error(
-                &sandbox,
-                &claim,
-                placement,
-                "the egress-forward-rules node",
             )
-            .await?;
+        {
+            if !claim.created {
+                existing_pod = self
+                    .reusable_execution_pod(
+                        &sandbox,
+                        &claim,
+                        suspend_restore_storage_uri,
+                        (runtime_upgrade.as_ref(), runtime_upgrade_kept),
+                    )
+                    .await?;
+            }
+            if existing_pod.is_none() {
+                if !claim.created
+                    && let Some(token) = restore_lease_token
+                    && let Err(error) = self
+                        .store
+                        .expire_unsent_user_restore_fence(sandbox_id, token)
+                        .await
+                {
+                    tracing::warn!(
+                        %sandbox_id,
+                        %error,
+                        "could not expire the restore's dispatch fence after a pod placement \
+                         refusal; the fence ends at its own expiry"
+                    );
+                }
+                return self
+                    .retire_unmaterialized_claim_on_error(
+                        &sandbox,
+                        &claim,
+                        Err(refusal),
+                        "the egress-forward-rules node",
+                    )
+                    .await;
+            }
         }
 
         // Sweep of lingering older-generation pods before a restore create — a
@@ -2228,13 +2222,25 @@ impl KubernetesSubstrate {
         mark_pod_materialization();
         mark_pod_may_exist(&mut live);
         witness.unsent_fresh_pod = None;
-        let pod_result = create_sandbox_pod(
-            &self.k8s,
-            self.sandbox_pod_request(&sandbox, &claim.row, pod_inputs, pod_create_context),
-        )
-        .await;
+        let pod_result = match existing_pod {
+            Some(existing) => {
+                witness.state = if existing.has_annotation(SandboxPodKey::RuntimeUpgradeOperationId)
+                {
+                    UpgradePod::MayRun
+                } else {
+                    UpgradePod::Absent
+                };
+                Ok((existing, false))
+            }
+            None => create_sandbox_pod(
+                &self.k8s,
+                self.sandbox_pod_request(&sandbox, &claim.row, pod_inputs, pod_create_context),
+            )
+            .await
+            .map(|pod| (Arc::new(pod), true)),
+        };
         let (pod, created) = match pod_result {
-            Ok(pod) => (Arc::new(pod), true),
+            Ok(found) => found,
             Err(err) if matches!(&err, kube::Error::Api(resp) if resp.code == 409) => {
                 let execution = &claim.row;
                 let pod_name = execution.pod_name.clone();

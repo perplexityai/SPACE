@@ -557,13 +557,22 @@ async fn wake(
     pool: &sqlx::PgPool,
     sandbox_id: SandboxId,
 ) -> Result<Result<(), SubstrateError>, BoxError> {
+    wake_within(substrate, pool, sandbox_id, Duration::from_secs(1)).await
+}
+
+async fn wake_within(
+    substrate: &KubernetesSubstrate,
+    pool: &sqlx::PgPool,
+    sandbox_id: SandboxId,
+    timeout: Duration,
+) -> Result<Result<(), SubstrateError>, BoxError> {
     let sandbox = fetch_sandbox(pool, sandbox_id)
         .await?
         .ok_or("the sandbox must be visible")?;
     Ok(substrate
         .wake_execution_with_metric_identity(
             &sandbox,
-            Duration::from_secs(1),
+            timeout,
             SandboxApiMetricIdentity::ecw("connect"),
             pplx_space_substrate::RecoveryCharge::exempt_for_tests(),
         )
@@ -677,27 +686,82 @@ async fn a_taken_over_restore_with_no_labeled_node_keeps_restoring_and_frees_its
     Ok(())
 }
 
+/// With the restore dispatch fence on, a restore that takes over an execution
+/// an earlier attempt claimed and never sent is refused, and the next retry
+/// takes it over at once.
+#[tokio::test(flavor = "current_thread")]
+async fn a_refused_takeover_of_a_fenced_execution_can_be_retried_at_once() -> Result<(), BoxError> {
+    let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+    let unlabeled = (*node("unlabeled", false, 8)).clone();
+    let (sandbox_id, mut substrate, creates) =
+        suspended_forward_rules_sandbox(&db.pool, vec![unlabeled]).await?;
+    substrate.store = substrate
+        .store
+        .clone()
+        .with_restore_dispatch_fence(RestoreDispatchFence::Enabled);
+    let token = substrate
+        .store
+        .begin_restore_lifecycle(sandbox_id, false)
+        .await?
+        .restore_lease_token()
+        .ok_or("a user restore carries a lease token")?;
+    substrate
+        .store
+        .ensure_active_execution_claim_for_lifecycle(
+            sandbox_id,
+            SandboxLifecycle::Restoring,
+            Some(token),
+            Some((
+                SandboxActivationAttemptId::new(),
+                SandboxTransitionTargetState::Started,
+            )),
+            None,
+            None,
+        )
+        .await?;
+    aged::active_execution_fence_expiry_lapsed(&db.pool, sandbox_id).await?;
+
+    for attempt in 0..3 {
+        let error = wake(&substrate, &db.pool, sandbox_id)
+            .await?
+            .expect_err("no node publishes the label");
+        assert!(is_placement_refusal(&error), "attempt {attempt}: {error:?}");
+        substrate.task_tracker.close();
+        substrate.task_tracker.wait().await;
+        substrate.task_tracker.reopen();
+    }
+    assert!(creates.lock().unwrap().is_empty(), "no Pod was created");
+    Ok(())
+}
+
 /// What a cross-node re-drive did to its live predecessor.
 struct RedriveRun {
     outcome: Result<crate::pod_ops::RedriveOutcome, SubstrateError>,
     deletes: usize,
-    creates: usize,
-    rows_unchanged: bool,
+    created: Vec<serde_json::Value>,
+    creating_executions: usize,
+    /// Whether an execution claim made right after the re-drive minted a new
+    /// execution.
+    next_claim_is_new: bool,
 }
 
 /// Re-drives a restore whose source-pinned predecessor on `source` is live and
 /// unschedulable, with the Node cache holding `nodes` and the SSD-headroom-tier
-/// affinity set to `ssd_headroom_tier_affinity`.
+/// affinity set to `ssd_headroom_tier_affinity`. The Node cache holds
+/// `nodes_after_delete` instead, when given, once the predecessor is deleted.
 async fn redrive_live_predecessor(
     pool: &sqlx::PgPool,
     nodes: Vec<k8s_openapi::api::core::v1::Node>,
     source: &'static str,
     ssd_headroom_tier_affinity: bool,
+    nodes_after_delete: Option<Vec<k8s_openapi::api::core::v1::Node>>,
 ) -> Result<RedriveRun, BoxError> {
     use crate::test_fixtures as kube_script;
     use axum::http::{Method, StatusCode};
 
-    let (sandbox_id, mut substrate, _) = suspended_forward_rules_sandbox(pool, nodes).await?;
+    let (sandbox_id, mut substrate, _) = suspended_forward_rules_sandbox(pool, Vec::new()).await?;
+    let (caches, set_nodes) = changing_node_cache(nodes);
+    substrate.k8s.caches = caches;
     let deleted = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let seen_delete = Arc::clone(&deleted);
     let (client, log) = kube_script::scripted_kube_client(move |request| {
@@ -710,6 +774,9 @@ async fn redrive_live_predecessor(
         match request.method {
             Method::DELETE => {
                 seen_delete.store(true, std::sync::atomic::Ordering::SeqCst);
+                if let Some(nodes) = &nodes_after_delete {
+                    set_nodes(nodes.clone());
+                }
                 kube_script::kube_status(StatusCode::OK, "Success")
             }
             Method::POST => {
@@ -769,7 +836,6 @@ async fn redrive_live_predecessor(
         .store
         .ensure_active_execution_claim(sandbox_id)
         .await?;
-    let before = format!("{:?}", execution_rows(pool, sandbox_id).await?);
 
     let outcome = tokio::time::timeout(
         Duration::from_secs(20),
@@ -786,12 +852,65 @@ async fn redrive_live_predecessor(
         ),
     )
     .await?;
+    let creating_executions = creating_executions(pool, sandbox_id).await?;
+    let next_claim = substrate
+        .store
+        .ensure_active_execution_claim(sandbox_id)
+        .await?;
     Ok(RedriveRun {
         outcome,
         deletes: kube_script::requests_matching(&log, &Method::DELETE).len(),
-        creates: kube_script::requests_matching(&log, &Method::POST).len(),
-        rows_unchanged: format!("{:?}", execution_rows(pool, sandbox_id).await?) == before,
+        created: kube_script::requests_matching(&log, &Method::POST)
+            .into_iter()
+            .filter_map(|request| request.body)
+            .collect(),
+        creating_executions,
+        next_claim_is_new: next_claim.created,
     })
+}
+
+/// A re-drive refused by the placement check on its successor: the
+/// unschedulable predecessor is deleted, no successor is created, and the
+/// claim is retired, so the next attempt mints its own.
+fn assert_refused_redrive(run: RedriveRun, why: &str) -> Result<(), BoxError> {
+    let error = run.outcome.err().ok_or(why)?;
+    assert!(is_placement_refusal(&error), "{error:?}");
+    assert_eq!(run.deletes, 1, "the unschedulable predecessor is deleted");
+    assert!(run.created.is_empty(), "no successor was created");
+    assert_eq!(run.creating_executions, 0, "the claim is retired");
+    assert!(
+        run.next_claim_is_new,
+        "the next attempt mints its own claim"
+    );
+    Ok(())
+}
+
+/// Caches whose synced Node cache holds `nodes`, and a function that replaces
+/// them, as the Node watch does.
+fn changing_node_cache(
+    nodes: Vec<k8s_openapi::api::core::v1::Node>,
+) -> (
+    Arc<crate::caches::K8sCaches>,
+    impl Fn(Vec<k8s_openapi::api::core::v1::Node>) + Send + Sync + 'static,
+) {
+    use kube::runtime::{reflector, watcher::Event};
+
+    let (pods, _) = reflector::store();
+    let (store, writer) = reflector::store::<k8s_openapi::api::core::v1::Node>();
+    let writer = Mutex::new(writer);
+    let set_nodes = move |nodes: Vec<k8s_openapi::api::core::v1::Node>| {
+        let mut writer = writer.lock().unwrap();
+        writer.apply_watcher_event(&Event::Init);
+        for node in nodes {
+            writer.apply_watcher_event(&Event::InitApply(node));
+        }
+        writer.apply_watcher_event(&Event::InitDone);
+    };
+    set_nodes(nodes);
+    (
+        Arc::new(crate::caches::K8sCaches::for_test(pods, store, true)),
+        set_nodes,
+    )
 }
 
 /// A live Pod named `pod_name`, bound by node name to `source` and reported
@@ -814,31 +933,33 @@ fn predecessor_pod_reply(pod_name: &str, source: &str) -> crate::test_fixtures::
     )
 }
 
-/// The cross-node re-drive builds its successor from scratch, so it checks
-/// placement itself before it deletes its predecessor: with no labeled node
-/// it deletes and creates nothing and leaves the predecessor's claim as it
-/// was.
+/// The cross-node re-drive checks placement for the successor it builds. With
+/// no labeled node, before the re-drive or only once the predecessor is
+/// deleted, it creates none and retires the claim.
+#[rstest::rstest]
+#[case::before(false)]
+#[case::lost_after_the_delete(true)]
 #[tokio::test(flavor = "current_thread")]
-async fn a_cross_node_redrive_with_no_labeled_node_keeps_its_predecessor() -> Result<(), BoxError> {
+async fn a_cross_node_redrive_with_no_labeled_node_retires_its_claim(
+    #[case] lost_after_the_delete: bool,
+) -> Result<(), BoxError> {
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
     let unlabeled = (*node("unlabeled", false, 8)).clone();
-    let run = redrive_live_predecessor(&db.pool, vec![unlabeled], "unlabeled", false).await?;
-
-    let error = run.outcome.err().ok_or("no node publishes the label")?;
-    assert!(is_placement_refusal(&error), "{error:?}");
-    assert_eq!(run.deletes, 0, "the predecessor was not deleted");
-    assert_eq!(run.creates, 0, "no successor was created");
-    assert!(
-        run.rows_unchanged,
-        "the predecessor's execution rows changed"
-    );
-    Ok(())
+    let labeled = (*node("labeled", true, 8)).clone();
+    let (nodes, nodes_after_delete) = if lost_after_the_delete {
+        (vec![unlabeled.clone(), labeled], Some(vec![unlabeled]))
+    } else {
+        (vec![unlabeled], None)
+    };
+    let run =
+        redrive_live_predecessor(&db.pool, nodes, "unlabeled", false, nodes_after_delete).await?;
+    assert_refused_redrive(run, "no node publishes the label")
 }
 
 /// With the SSD-headroom-tier affinity on, the successor's Pod can't land on a
 /// node labeled `ssd-placement-blocked=true`, so a re-drive whose only labeled
-/// node is blocked keeps its predecessor. With the affinity off, the same
-/// node counts and the re-drive goes past the check.
+/// node is blocked is refused. With the affinity off, the same node counts and
+/// the re-drive creates one successor, which requires the forward-rules label.
 #[tokio::test(flavor = "current_thread")]
 async fn a_cross_node_redrive_counts_a_placement_blocked_node_only_without_the_ssd_affinity()
 -> Result<(), BoxError> {
@@ -852,27 +973,134 @@ async fn a_cross_node_redrive_counts_a_placement_blocked_node_only_without_the_s
     };
 
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
-    let run = redrive_live_predecessor(&db.pool, vec![blocked()], "source", true).await?;
-    let error = run
-        .outcome
-        .err()
-        .ok_or("the only labeled node is blocked")?;
-    assert!(is_placement_refusal(&error), "{error:?}");
-    assert_eq!(run.deletes, 0, "the predecessor was not deleted");
-    assert_eq!(run.creates, 0, "no successor was created");
-    assert!(
-        run.rows_unchanged,
-        "the predecessor's execution rows changed"
-    );
+    let run = redrive_live_predecessor(&db.pool, vec![blocked()], "source", true, None).await?;
+    assert_refused_redrive(run, "the only labeled node is blocked")?;
 
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
-    let run = redrive_live_predecessor(&db.pool, vec![blocked()], "source", false).await?;
+    let run = redrive_live_predecessor(&db.pool, vec![blocked()], "source", false, None).await?;
     assert!(
-        !matches!(&run.outcome, Err(error) if is_placement_refusal(error)),
+        matches!(
+            &run.outcome,
+            Ok(crate::pod_ops::RedriveOutcome::Redriven(_))
+        ),
         "{:?}",
         run.outcome.as_ref().err()
     );
     assert_eq!(run.deletes, 1, "the predecessor was deleted");
+    let [successor] = run.created.as_slice() else {
+        panic!("expected one successor, got {}", run.created.len());
+    };
+    assert!(created_pod_requires_forward_rules(successor), "{successor}");
+    Ok(())
+}
+
+/// Longer than a wake waits for the scheduler's verdict on its pinned Pod.
+const SCHEDULING_WAIT: Duration = Duration::from_secs(20);
+
+/// A wake creates its restore's Pod pinned to the labeled source node, the
+/// Pod is unschedulable there, and the label is gone by the time the wake
+/// re-drives it. The re-drive's successor is refused, so the wake goes back
+/// to `suspended` with its lease given back, no active execution and the
+/// pinned Pod deleted, whether or not abandoned-restore retirement is on. A
+/// retry with a labeled node creates its Pod at once.
+#[rstest::rstest]
+#[case::retirement_on(pplx_space_substrate::AbandonedRestoreRetirement::Enabled)]
+#[case::retirement_off(pplx_space_substrate::AbandonedRestoreRetirement::Disabled)]
+#[tokio::test(flavor = "current_thread")]
+async fn a_wake_that_loses_the_last_label_before_its_redrive_can_be_retried_at_once(
+    #[case] retirement: pplx_space_substrate::AbandonedRestoreRetirement,
+) -> Result<(), BoxError> {
+    use crate::test_fixtures as kube_script;
+    use axum::http::{Method, StatusCode};
+
+    let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+    let (sandbox_id, mut substrate, _) =
+        suspended_forward_rules_sandbox(&db.pool, Vec::new()).await?;
+    let source = pplx_space_accounts::NodeId::new();
+    kube_script::register_test_k8s_node(&db.pool, source, "source", "10.0.0.10", "ready").await?;
+    sqlx::query(sql!(
+        "UPDATE sandboxes SET active_node_id = $2 WHERE id = $1"
+    ))
+    .bind(sandbox_id)
+    .bind(source)
+    .execute(&db.pool)
+    .await?;
+
+    let (caches, set_nodes) = changing_node_cache(vec![(*node("source", true, 8)).clone()]);
+    substrate.k8s.caches = caches;
+    let set_nodes = Arc::new(set_nodes);
+    let lose_label = Arc::clone(&set_nodes);
+    let live = Arc::new(Mutex::new(None::<String>));
+    let live_pod = Arc::clone(&live);
+    let (client, log) = kube_script::scripted_kube_client(move |request| {
+        let mut live = live_pod.lock().unwrap();
+        match request.method {
+            Method::POST => {
+                let name = request
+                    .body
+                    .as_ref()
+                    .and_then(|body| body.pointer("/metadata/name"))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                lose_label(vec![(*node("source", false, 8)).clone()]);
+                let reply = predecessor_pod_reply(&name, "source");
+                *live = Some(name);
+                reply
+            }
+            Method::DELETE => {
+                *live = None;
+                kube_script::kube_status(StatusCode::OK, "Success")
+            }
+            _ => match live.as_deref() {
+                Some(name) if request.path.ends_with(name) => predecessor_pod_reply(name, "source"),
+                _ => kube_script::kube_status(StatusCode::NOT_FOUND, "NotFound"),
+            },
+        }
+    });
+    substrate.k8s.client = client;
+    substrate
+        .k8s
+        .sandbox_pod_config
+        .restore_source_node_hard_pin = true;
+    substrate.k8s.abandoned_restore_retirement = retirement;
+
+    let error = wake_within(&substrate, &db.pool, sandbox_id, SCHEDULING_WAIT)
+        .await?
+        .expect_err("the label is gone before the re-drive");
+
+    assert!(is_placement_refusal(&error), "{error:?}");
+    assert_eq!(
+        kube_script::requests_matching(&log, &Method::POST).len(),
+        1,
+        "only the pinned Pod was created"
+    );
+    assert!(live.lock().unwrap().is_none(), "the pinned Pod is deleted");
+    substrate.task_tracker.close();
+    substrate.task_tracker.wait().await;
+    substrate.task_tracker.reopen();
+    assert_eq!(sandbox_lifecycle(&db.pool, sandbox_id).await?, "suspended");
+    assert!(!lease_held(&db.pool, sandbox_id).await?);
+    assert!(
+        execution_rows(&db.pool, sandbox_id)
+            .await?
+            .iter()
+            .all(|execution| !execution.active)
+    );
+
+    let creates = Arc::new(Mutex::new(Vec::new()));
+    substrate.k8s.client = mock_kubernetes_client(Arc::clone(&creates));
+    set_nodes(vec![(*node("source", true, 8)).clone()]);
+    let retried = wake(&substrate, &db.pool, sandbox_id).await?;
+    assert!(
+        !retried.as_ref().is_err_and(is_placement_refusal),
+        "{retried:?}"
+    );
+    assert_eq!(
+        creates.lock().unwrap().len(),
+        1,
+        "the retry creates its Pod"
+    );
     Ok(())
 }
 
@@ -979,10 +1207,9 @@ async fn only_a_labeled_node_in_the_pods_group_and_environment_satisfies_the_che
 
 /// With node-group placement on, the re-drive's successor may run only in the
 /// sandbox's node group. A labeled node outside it doesn't satisfy the check:
-/// the re-drive creates no successor and leaves its predecessor's claim as it
-/// was.
+/// the re-drive creates no successor and retires its claim.
 #[tokio::test(flavor = "current_thread")]
-async fn a_redrive_with_the_only_labeled_node_outside_its_group_keeps_its_predecessor()
+async fn a_redrive_with_the_only_labeled_node_outside_its_group_retires_its_claim()
 -> Result<(), BoxError> {
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
     pplx_space_template_store::templates::insert_if_absent(
@@ -1047,7 +1274,6 @@ async fn a_redrive_with_the_only_labeled_node_outside_its_group_keeps_its_predec
         .store
         .ensure_active_execution_claim(sandbox_id)
         .await?;
-    let before = format!("{:?}", execution_rows(&db.pool, sandbox_id).await?);
 
     let outcome = substrate
         .redrive_unschedulable_restore_cross_node_recorded(
@@ -1071,10 +1297,6 @@ async fn a_redrive_with_the_only_labeled_node_outside_its_group_keeps_its_predec
         creates.lock().unwrap().is_empty(),
         "no successor was created"
     );
-    assert_eq!(
-        format!("{:?}", execution_rows(&db.pool, sandbox_id).await?),
-        before,
-        "the predecessor's execution rows changed"
-    );
+    assert_eq!(creating_executions(&db.pool, sandbox_id).await?, 0);
     Ok(())
 }
