@@ -364,6 +364,28 @@ class VerifySeedRootfsTest(unittest.TestCase):
             }
             self.assertEqual(tar_hashes, ext4_hashes)
 
+    def test_docs_keep_only_license_notices(self) -> None:
+        with tarfile.open(_resolve_runfile(os.environ["SEED_ROOTFS_TAR"]), "r:") as tf:
+            docs = {
+                path: member
+                for member in tf
+                if (path := posixpath.normpath("/" + member.name)).startswith("/usr/share/doc/")
+            }
+        self.assertIn("/usr/share/doc/openssh-client/copyright", docs)
+        self.assertEqual(docs["/usr/share/doc/openssh-server"].linkname, "openssh-client")
+        self.assertEqual(
+            [
+                path
+                for path, member in docs.items()
+                if not re.fullmatch(r"/usr/share/doc/[^/]+/(copyright|NOTICE[^/]*)", path)
+                and not (
+                    posixpath.dirname(path) == "/usr/share/doc"
+                    and (member.isdir() or member.issym())
+                )
+            ],
+            [],
+        )
+
     def test_dpkg_database_registers_unpacked_packages(self) -> None:
         with tarfile.open(_resolve_runfile(os.environ["SEED_ROOTFS_TAR"]), "r:") as tf:
             names = set(tf.getnames())

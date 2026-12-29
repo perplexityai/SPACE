@@ -71,6 +71,8 @@ KEY_ONLY_INPUTS=(
   bazel/kind_node/BUILD.bazel
   bazel/kind_node/configure.py
   bazel/kind_node/publish_metadata.py
+  bazel/patches/lzo-export-license.patch
+  bazel/patches/zstd-export-license.patch
   bazel/worker/BUILD.bazel
   bazel/worker/btrfs_progs.BUILD.bazel
   bazel/worker/util_linux.BUILD.bazel
