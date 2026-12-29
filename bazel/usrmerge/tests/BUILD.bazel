@@ -1,0 +1,8 @@
+load("//bazel:pytest.bzl", "space_py_test")
+
+space_py_test(
+    name = "usrmerge_lib_test",
+    size = "small",
+    srcs = ["usrmerge_lib_test.py"],
+    deps = ["//bazel/usrmerge:usrmerge_lib"],
+)

@@ -1,0 +1,20 @@
+sources:
+  - urls: [https://snapshot.ubuntu.com/ubuntu/20260401T000000Z]
+    suites: [jammy, jammy-updates, jammy-security]
+    components: [main, universe]
+    architectures: [amd64]
+    # The lockfile pins every package by SHA-256.
+    allow_unsigned: true
+
+packages:
+  - fonts-liberation
+  - libasound2
+  - libatk-bridge2.0-0
+  - libgbm1
+  - libnss3
+  - libudev1
+  - libxcomposite1
+  - libxdamage1
+  - libxfixes3
+  - libxkbcommon0
+  - libxrandr2

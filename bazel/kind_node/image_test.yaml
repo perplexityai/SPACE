@@ -9,6 +9,22 @@ fileExistenceTests:
     permissions: "-rwxr-xr-x"
   - path: /usr/local/sbin/mkfs.btrfs
     permissions: "-rwxr-xr-x"
+  - path: /usr/share/licenses/btrfs-progs/COPYING
+    permissions: "-rw-r--r--"
+  - path: /usr/share/licenses/btrfs-progs/libbtrfsutil/COPYING
+    permissions: "-rw-r--r--"
+  - path: /usr/share/licenses/lzo/COPYING
+    permissions: "-rw-r--r--"
+  - path: /usr/share/licenses/util-linux/COPYING
+    permissions: "-rw-r--r--"
+  - path: /usr/share/licenses/util-linux/libblkid/COPYING
+    permissions: "-rw-r--r--"
+  - path: /usr/share/licenses/util-linux/libuuid/COPYING
+    permissions: "-rw-r--r--"
+  - path: /usr/share/licenses/zlib/LICENSE
+    permissions: "-rw-r--r--"
+  - path: /usr/share/licenses/zstd/LICENSE
+    permissions: "-rw-r--r--"
   - path: /usr/local/lib/space/kind-node/space-kind-node.sh
     permissions: "-rwxr-xr-x"
   - path: /usr/local/lib/space/kind-node/space-loop-devices.sh

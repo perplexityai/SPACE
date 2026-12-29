@@ -4,7 +4,6 @@
 //! The SQLite scope outlives publication; activation consumes it before any
 //! guest can write the instance. No receipt is authoritative by itself.
 
-use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 use pplx_space_artifact_model::{ExactStorageUri, SnapshotArtifact};
@@ -21,7 +20,8 @@ use super::SandboxManagerService;
 use super::recovery_cross_node::CrossNodeRestoreTarget;
 use crate::db::{self, RestoreTransferScopeRow, route_activation_claims::OpenRouteActivationClaim};
 use crate::snapshot_restore::{
-    RestoreError, remote_restore_metadata_staging_dir, restore_source_from_artifact_location,
+    RestoreError, hash_file_identity, remote_restore_metadata_staging_dir,
+    restore_source_from_artifact_location, streamed_rootfs_verified,
 };
 use crate::snapshot_upload::{
     ROOTFS_DIFF_FORMAT_BTRFS_SEND_V1, SNAPSHOT_METADATA_VERSION, SnapshotMeta,
@@ -334,9 +334,15 @@ impl Preparation {
         root: &Path,
         publish: impl FnOnce() -> Result<(), Status>,
     ) -> Result<(), Status> {
+        // A streamed receive leaves no file to verify, only its own record.
         if !self.verified(
             &root.join("snapshot/rootfs.btrfs-send"),
             SnapshotArtifact::RootfsBtrfsSend,
+        ) && !streamed_rootfs_verified(
+            root,
+            self.id,
+            &self.source,
+            Some(self.scope.transfer_scope_id),
         ) {
             return Err(Status::failed_precondition("unverified restore stream"));
         }
@@ -347,21 +353,6 @@ impl Preparation {
         crate::snapshot_scheduler::write_file_atomic(root.join(RECEIPT), &fingerprint)
             .map_err(|e| Status::internal(format!("write restore preparation receipt: {e}")))
     }
-}
-
-// A changed or replaced file invalidates completion. The scope and execution
-// fences, not file attributes, exclude writers and prevent post-boot reuse.
-fn hash_file_identity(hash: &mut Sha256, path: &Path) -> Option<()> {
-    let stat = path.symlink_metadata().ok()?;
-    if !stat.is_file() || stat.len() == 0 {
-        return None;
-    }
-    hash.update(stat.dev().to_le_bytes());
-    hash.update(stat.ino().to_le_bytes());
-    hash.update(stat.len().to_le_bytes());
-    hash.update(stat.ctime().to_le_bytes());
-    hash.update(stat.ctime_nsec().to_le_bytes());
-    Some(())
 }
 
 impl SandboxManagerService {

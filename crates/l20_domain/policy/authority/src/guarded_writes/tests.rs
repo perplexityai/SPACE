@@ -101,6 +101,15 @@ fn a_reference_names_its_owner_generation_and_digest() {
             cluster(Template, "base", 9, &allow),
         ),
         (
+            "a rule-bearing default while emitting",
+            Emit,
+            Template,
+            "base",
+            9,
+            &rules,
+            cluster(Template, "base", 9, &rules),
+        ),
+        (
             "a rule-free policy with the setting off",
             Off,
             Sandbox,

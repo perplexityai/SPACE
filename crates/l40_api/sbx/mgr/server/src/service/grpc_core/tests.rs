@@ -2540,14 +2540,14 @@ fn record_started_runtime(
     fixture.mark_running(id);
 }
 
-/// Drives `call` until it holds a reference to `id`'s cleanup fence lock
-/// beyond those held before it first runs: the lock map's, the holder's (a
-/// test's guard, or a cleanup attempt's) and any the test keeps. `Stop`,
-/// `StopExecution` and `DeleteExecution` take that reference only after
-/// selection, to wait on the fence, so the call has selected its target and
-/// is waiting there. Call it before `call` is first polled, while the
-/// holder keeps the fence. Fails if the call answers first; the timeout
-/// only bounds a call that never gets there.
+/// Drives `call` until its lifecycle admission has reached `id`'s cleanup
+/// fence, counted by the executor's `admissions_at_fence` only there. `Stop`,
+/// `StopExecution` and `DeleteExecution` reach it only after selection, so
+/// the call has selected its target and is waiting on the fence; a recovery
+/// scan that briefly takes a reference to the same lock doesn't count. Call
+/// it before `call` is first polled, while the holder keeps the fence. Fails
+/// if the call answers first or the fence is free; the timeout only bounds a
+/// call that never gets there.
 async fn until_waiting_on_fence<T: std::fmt::Debug>(
     fixture: &CleanupFixture,
     id: &str,
@@ -2556,11 +2556,19 @@ async fn until_waiting_on_fence<T: std::fmt::Debug>(
 ) {
     let mut call = call;
     let lock = fixture.service.cleanup_lock(id);
-    let before = Arc::strong_count(&lock);
+    let at_fence = || {
+        fixture
+            .service
+            .cleanup_executor
+            .admissions_at_fence
+            .load(std::sync::atomic::Ordering::Acquire)
+    };
+    let before = at_fence();
     let waiting = async {
-        while Arc::strong_count(&lock) <= before {
+        while at_fence() <= before {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
+        assert!(lock.try_lock().is_err(), "{context}: the fence isn't held");
     };
     tokio::select! {
         biased;

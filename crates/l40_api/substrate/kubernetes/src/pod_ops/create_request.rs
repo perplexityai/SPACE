@@ -13,6 +13,16 @@ impl KubernetesSubstrate {
         &self,
         sandbox_id: SandboxId,
     ) -> Result<PodNetworkPolicy, SubstrateError> {
+        self.pod_network_policy_or(sandbox_id, None).await
+    }
+
+    /// [`Self::pod_network_policy`], inheriting `template_default`, a policy
+    /// and its generation, when the template has no stored policy.
+    pub(crate) async fn pod_network_policy_or(
+        &self,
+        sandbox_id: SandboxId,
+        template_default: Option<(&pplx_space_net_common::NetworkPolicyV1, u64)>,
+    ) -> Result<PodNetworkPolicy, SubstrateError> {
         let inputs = self.store.sandbox_network_policy_inputs(sandbox_id).await?;
         let decode = |json: Option<serde_json::Value>, what: &str| {
             json.map(serde_json::from_value::<pplx_space_net_common::NetworkPolicyV1>)
@@ -35,52 +45,47 @@ impl KubernetesSubstrate {
                     .as_ref()
                     .map(|policy| (policy, generation(inputs.network_policy_generation))),
                 template: inputs.template_id.as_deref(),
-                template_policy: template_policy.as_ref().map(|policy| {
-                    (
-                        policy,
-                        inputs
-                            .template_network_policy_generation
-                            .map_or(0, generation),
-                    )
-                }),
+                template_policy: template_policy
+                    .as_ref()
+                    .map(|policy| {
+                        (
+                            policy,
+                            inputs
+                                .template_network_policy_generation
+                                .map_or(0, generation),
+                        )
+                    })
+                    .or(template_default),
             },
         ))
     }
 
-    /// [`Self::pod_network_policy`], read once per pass into `cached` and
-    /// checked for a Pod built as `build`: a `FailedPrecondition` when the
-    /// Pod couldn't be built ([`PodNetworkPolicy::expected_ref`]). A pass
-    /// runs this before it deletes a Pod or replaces its claim, so a Pod it
-    /// couldn't build in their place isn't removed. When the read or the
-    /// check fails, a `creating` claim this call created is given back.
-    pub(super) async fn pod_network_policy_for_build<'p>(
+    /// [`Self::pod_network_policy`], read now and checked for a Pod built as
+    /// `build`: a `FailedPrecondition` when the Pod couldn't be built
+    /// ([`PodNetworkPolicy::expected_ref`]). A pass checks before it deletes a
+    /// Pod or replaces its claim, so a Pod it couldn't build in their place
+    /// isn't removed, and reads again for the Pod it builds, whose policy,
+    /// generation and reference all come from that one read. When the read or
+    /// the check fails, a `creating` claim this call created is given back.
+    pub(super) async fn pod_network_policy_for_build(
         &self,
         sandbox_id: SandboxId,
-        cached: &'p mut Option<PodNetworkPolicy>,
         build: PodBuildIdentity,
         claim: &SandboxExecutionClaim,
-    ) -> Result<&'p PodNetworkPolicy, SubstrateError> {
-        let checked = match cached {
-            Some(policy) => policy.expected_ref(sandbox_id, build).map(|_| ()),
-            None => match self.pod_network_policy(sandbox_id).await {
-                Ok(policy) => cached
-                    .insert(policy)
-                    .expected_ref(sandbox_id, build)
-                    .map(|_| ()),
-                Err(error) => Err(error),
-            },
-        };
-        if let Err(error) = checked {
-            if claim.created && execution_pod_create_in_flight(claim.row.state) {
-                self.store
-                    .abandon_created_unmaterialized_create_claim(sandbox_id, claim)
-                    .await?;
-            }
-            return Err(error);
+    ) -> Result<PodNetworkPolicy, SubstrateError> {
+        let checked = self
+            .pod_network_policy(sandbox_id)
+            .await
+            .and_then(|policy| {
+                policy.expected_ref(sandbox_id, build)?;
+                Ok(policy)
+            });
+        if checked.is_err() && claim.created && execution_pod_create_in_flight(claim.row.state) {
+            self.store
+                .abandon_created_unmaterialized_create_claim(sandbox_id, claim)
+                .await?;
         }
-        cached.as_ref().ok_or_else(|| SubstrateError::Failed {
-            message: format!("sandbox {sandbox_id}'s network policy wasn't read"),
-        })
+        checked
     }
 
     /// Resolve this pod build's node-group candidate set, and pre-check a

@@ -61,9 +61,9 @@ fn substrate_with_node_cache(
 pub(crate) fn forward_rules_policy() -> Result<pplx_space_net_common::NetworkPolicyV1, BoxError> {
     let mut policy = pplx_space_net_common::NetworkPolicyV1::deny_all();
     policy.tls_interception = pplx_space_net_common::TlsInterception::On;
-    policy.egress.allow = vec![pplx_space_net_common::EgressDestinationV1::Domain(
-        "api.example.test".parse()?,
-    )];
+    policy.egress.allow = vec![
+        pplx_space_net_common::EgressDestinationV1::Domain("api.example.test".parse()?).into(),
+    ];
     policy.egress.forward_rules = vec![pplx_space_net_common::EgressForwardRuleV1 {
         rule_id: "r1".into(),
         destination: pplx_space_net_common::NetworkCredentialDestinationV1::new(
@@ -481,6 +481,17 @@ async fn a_cold_create_needs_a_labeled_node_in_its_node_pool() -> Result<(), Box
         );
         let sandbox_id = SandboxId::new();
         insert_unplaced_k8s_sandbox(&pool, sandbox_id, "creating").await?;
+        // The Pod carries the sandbox's stored policy, read after the claim.
+        sqlx::query(sql!(
+            "UPDATE sandboxes
+                SET network_policy_override_json = $1,
+                    network_policy_generation = 1
+              WHERE id = $2"
+        ))
+        .bind(serde_json::to_value(&forward_rules)?)
+        .bind(sandbox_id)
+        .execute(&pool)
+        .await?;
 
         // A create that sends its Pod goes on to wait for it; the Pod count
         // is all this case reads.

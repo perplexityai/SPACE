@@ -205,6 +205,9 @@ pub(super) struct RecoveredSandboxRowFields {
     pub(super) volume_encryption: bool,
     pub(super) process_env: std::collections::BTreeMap<String, String>,
     pub(super) auto_lifecycle: pplx_space_auto_lifecycle::AutoLifecyclePolicy,
+    pub(super) network_policy_override: Option<pplx_space_net_common::NetworkPolicyV1>,
+    pub(super) network_policy_generation: u64,
+    pub(super) network_policy_authority: crate::db::PolicyAuthority,
 }
 
 impl RecoveredSandboxRowFields {
@@ -233,9 +236,9 @@ impl RecoveredSandboxRowFields {
             volume_encryption: self.volume_encryption,
             process_env: &self.process_env,
             auto_lifecycle: &self.auto_lifecycle,
-            network_policy_override: None,
-            network_policy_generation: 0,
-            network_policy_authority: crate::db::PolicyAuthority::Cluster,
+            network_policy_override: self.network_policy_override.as_ref(),
+            network_policy_generation: self.network_policy_generation,
+            network_policy_authority: self.network_policy_authority,
             auto_lifecycle_authority: crate::db::PolicyAuthority::Cluster,
         })
     }
@@ -601,6 +604,9 @@ pub(super) fn recovered_sandbox_row_fields(
         volume_encryption: metadata.encrypted,
         process_env,
         auto_lifecycle,
+        network_policy_override: None,
+        network_policy_generation: 0,
+        network_policy_authority: crate::db::PolicyAuthority::Cluster,
     })
 }
 

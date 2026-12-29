@@ -37,6 +37,7 @@ pub(crate) mod snapshot_upload;
 pub(crate) mod snapshot_upload_jobs;
 pub(crate) mod template_resolver;
 mod transfer_directory;
+mod usage_reports;
 pub(crate) mod watchdog;
 
 pub use pplx_space_sbx_mgr_client::{SOCKET_PATH, proto};

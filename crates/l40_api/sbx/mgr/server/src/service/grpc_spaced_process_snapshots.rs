@@ -1612,6 +1612,7 @@ impl SandboxManagerService {
                     open_activation_claim_eligible: false,
                     restored_snapshot: RestoredSnapshotProvenance::default(),
                     expected_node_execution: None,
+                    guarded_pod: None,
                 })
                 .await
                 .map_err(|status| {
@@ -1712,6 +1713,7 @@ fn start_process_options(
         stdin: operation.stdin,
         pty: operation.pty,
         clean_env: operation.clean_env,
+        confinement: operation.confinement.clone(),
         process_id: operation
             .process_id
             .clone()

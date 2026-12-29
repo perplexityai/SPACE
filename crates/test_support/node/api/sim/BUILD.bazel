@@ -13,6 +13,7 @@ space_rust_library(
         "src/state.rs",
         "src/templates.rs",
         "src/test_process.rs",
+        "src/volumes.rs",
         "src/worker.rs",
     ],
     aliases = {
@@ -95,6 +96,8 @@ space_rust_test(
         "src/state/tests.rs",
         "src/templates.rs",
         "src/test_process.rs",
+        "src/volumes.rs",
+        "src/volumes/tests.rs",
         "src/worker.rs",
         "src/worker/tests.rs",
     ],

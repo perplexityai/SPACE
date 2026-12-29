@@ -12,7 +12,10 @@ import tempfile
 import time
 from pathlib import Path
 
-from telemetry_config import configuration, datadog_backend, options
+# A rules_python parent sets PYTHONSAFEPATH, so a script invocation does not
+# implicitly put its directory on sys.path. Keep the runfiles path intact.
+sys.path.insert(0, str(Path(__file__).absolute().parent))
+from telemetry_config import configuration, datadog_backend, options  # noqa: E402
 
 ROOT = Path(__file__).absolute().parents[4]
 CHART = ROOT / "infra/space/kind/charts/datadog-agent-local"
