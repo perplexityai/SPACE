@@ -27,6 +27,7 @@ pub(super) mod environment_placement;
 mod leftover_upgrade_pod;
 mod native_pod_failover;
 mod node_instance;
+mod pod_policy_reference;
 mod runtime_upgrade_dispatch;
 mod runtime_upgrade_fixture;
 mod runtime_upgrade_memory_drop;
@@ -11553,6 +11554,19 @@ mod kubernetes_tests {
             }
         };
 
+        let store_network_policy_override = |sandbox_id: SandboxId, policy: Option<String>| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query(sql!(
+                    "UPDATE sandboxes SET network_policy_override_json = $1::jsonb WHERE id = $2"
+                ))
+                .bind(policy)
+                .bind(sandbox_id.as_uuid())
+                .execute(&pool)
+                .await
+            }
+        };
+
         let sandbox_id = SandboxId::new();
         insert_unplaced_k8s_sandbox(&pool, sandbox_id, "creating").await?;
         let pod_creates_before = pod_creates();
@@ -11570,6 +11584,14 @@ mod kubernetes_tests {
                     rename_auto_lifecycle_column(
                         "auto_lifecycle_json",
                         "auto_lifecycle_json_unreadable",
+                    )
+                    .await?;
+                }
+                let policy_too_large = matches!(end, CreateEnd::NetworkPolicyAnnotationTooLarge);
+                if policy_too_large {
+                    store_network_policy_override(
+                        sandbox_id,
+                        Some(serde_json::to_string(&oversized_network_policy)?),
                     )
                     .await?;
                 }
@@ -11593,6 +11615,9 @@ mod kubernetes_tests {
                         "auto_lifecycle_json",
                     )
                     .await?;
+                }
+                if policy_too_large {
+                    store_network_policy_override(sandbox_id, None).await?;
                 }
                 if let Ok(outcome) = failed {
                     panic!(
