@@ -862,7 +862,7 @@ impl SandboxManagerService {
         )
         .await?;
         if let Some(guarded_pod) = guarded_pod {
-            guarded_pod.recheck(self, id)?;
+            guarded_pod.recheck(self, id, Some(SandboxState::Suspended))?;
         }
         // An in-place restore already asked before staging, so this ask
         // catches a retirement that landed during staging. A warm start asks

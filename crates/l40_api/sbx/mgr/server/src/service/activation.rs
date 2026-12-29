@@ -871,13 +871,14 @@ impl SandboxManagerService {
                             ),
                         )
                         .await;
-                    // A GuardedWake whose resume found the row moving goes
-                    // around the loop and waits for it to settle.
+                    // A GuardedWake whose resume found the row moving, or
+                    // settled in another state, goes around the loop and reads
+                    // it again.
                     match finished {
                         Err(_)
-                            if guarded_pod.as_ref().is_some_and(
-                                super::start::GuardedStartPod::found_row_unsettled,
-                            ) =>
+                            if guarded_pod
+                                .as_ref()
+                                .is_some_and(super::start::GuardedStartPod::found_row_changed) =>
                         {
                             continue;
                         }
@@ -939,8 +940,9 @@ impl SandboxManagerService {
                     }
                 }
                 SandboxState::Suspended => {
-                    // A GuardedWake whose Start found the row moving goes
-                    // around the loop and waits for it to settle.
+                    // A GuardedWake whose Start found the row moving, or
+                    // settled in another state, goes around the loop and reads
+                    // it again.
                     self.start_for_wake(
                         start.start_request(
                             &sandbox.id,
@@ -957,8 +959,9 @@ impl SandboxManagerService {
                     .await?;
                 }
                 SandboxState::Created | SandboxState::Stopped => {
-                    // A GuardedWake whose Start found the row moving goes
-                    // around the loop and waits for it to settle.
+                    // A GuardedWake whose Start found the row moving, or
+                    // settled in another state, goes around the loop and reads
+                    // it again.
                     self.start_for_wake(
                         start.start_request(
                             &sandbox.id,
@@ -1095,8 +1098,9 @@ impl SandboxManagerService {
 
     /// Starts or restores the sandbox for a Wake. A `GuardedWake`'s Start
     /// carries its pod UID and compares the row after each lock it waits on;
-    /// `Ok(None)` means it found the row moving and returned before writing.
-    /// A plain Wake's Start is called as before.
+    /// `Ok(None)` means it found the row moving, or settled in a state other
+    /// than the one the Wake decided from, and returned before it claimed the
+    /// row. A plain Wake's Start carries no pod UID.
     async fn start_for_wake(
         &self,
         req: StartRequest,
@@ -1121,7 +1125,7 @@ impl SandboxManagerService {
         ))
         .await;
         match started {
-            Err(_) if guarded_pod.found_row_unsettled() => Ok(None),
+            Err(_) if guarded_pod.found_row_changed() => Ok(None),
             started => started.map(Some),
         }
     }
@@ -1179,13 +1183,14 @@ impl SandboxManagerService {
                         ),
                     )
                     .await;
-                // A GuardedWake whose resume found the row moving resumed
-                // nothing and records no completed wake.
+                // A GuardedWake whose resume found the row moving, or settled
+                // in another state, resumed nothing and records no completed
+                // wake.
                 match finished {
                     Err(_)
                         if guarded_pod
                             .as_ref()
-                            .is_some_and(super::start::GuardedStartPod::found_row_unsettled) =>
+                            .is_some_and(super::start::GuardedStartPod::found_row_changed) =>
                     {
                         return Ok(WakeTransition::Wait);
                     }

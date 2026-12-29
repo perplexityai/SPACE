@@ -149,14 +149,14 @@ struct StartSandboxContext {
 #[derive(Clone, Debug)]
 pub(super) struct GuardedStartPod {
     pod_uid: pplx_space_k8s_ids::PodUid,
-    row_unsettled: Arc<std::sync::atomic::AtomicBool>,
+    row_changed: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl GuardedStartPod {
     pub(super) fn new(pod_uid: pplx_space_k8s_ids::PodUid) -> Self {
         Self {
             pod_uid,
-            row_unsettled: Arc::default(),
+            row_changed: Arc::default(),
         }
     }
 
@@ -164,32 +164,48 @@ impl GuardedStartPod {
         &self.pod_uid
     }
 
-    /// Whether a [`Self::recheck`] found the row unsettled. The Start
-    /// returned then, before it wrote anything, and the Wake waits for the
-    /// row to settle.
-    pub(super) fn found_row_unsettled(&self) -> bool {
-        self.row_unsettled
-            .load(std::sync::atomic::Ordering::Acquire)
+    /// Whether a [`Self::recheck`] found the row unsettled, or settled in a
+    /// state other than the one its caller decided from. The Start returned
+    /// then, before it claimed the row, and the Wake reads the row again: it
+    /// waits for a row that is still moving, and decides again from a settled
+    /// one.
+    pub(super) fn found_row_changed(&self) -> bool {
+        self.row_changed.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Reads the row with [`crate::db::compare_guarded_wake_row`], as the
-    /// Wake did before it called Start. A compared row is returned. A missing
+    /// Wake did before it called Start. A compared row in `decided_from`, or
+    /// any compared row when `decided_from` is `None`, is returned. A missing
     /// row is `NotFound`; a STARTED or PAUSED row whose route names another
-    /// pod is `FailedPrecondition`; a row a transition is moving, that a
-    /// cleanup owns, or with an armed activation is `Unavailable`, and
-    /// [`Self::found_row_unsettled`] is set.
+    /// pod is `FailedPrecondition`. A row a transition is moving, that a
+    /// cleanup owns, or with an armed activation, and a compared row in a
+    /// state other than `decided_from`, are `Unavailable`, and
+    /// [`Self::found_row_changed`] is set.
     pub(super) fn recheck(
         &self,
         service: &SandboxManagerService,
         sandbox_id: &str,
+        decided_from: Option<SandboxState>,
     ) -> Result<crate::db::SandboxRow, Status> {
         let read =
             crate::db::compare_guarded_wake_row(&*service.db_conn()?, sandbox_id, &self.pod_uid)
                 .map_err(super::activation::map_activation_operation_error)?;
         match read {
-            crate::db::GuardedWakeRead::Compared(row) => Ok(*row),
+            crate::db::GuardedWakeRead::Compared(row)
+                if decided_from.is_none_or(|state| row.state.is_unowned(state)) =>
+            {
+                Ok(*row)
+            }
+            crate::db::GuardedWakeRead::Compared(row) => {
+                self.row_changed
+                    .store(true, std::sync::atomic::Ordering::Release);
+                Err(Status::unavailable(format!(
+                    "GuardedWake: sandbox {} is now {}; the Wake decides again from it",
+                    row.id, row.state
+                )))
+            }
             crate::db::GuardedWakeRead::Unsettled(row) => {
-                self.row_unsettled
+                self.row_changed
                     .store(true, std::sync::atomic::Ordering::Release);
                 Err(Status::unavailable(format!(
                     "GuardedWake: sandbox {} is {}; the Wake waits for it to settle",
@@ -202,14 +218,16 @@ impl GuardedStartPod {
 
 impl SandboxManagerService {
     /// The row a Start reads again after a lock wait: compared for
-    /// `guarded_pod` by [`GuardedStartPod::recheck`], else as it is.
+    /// `guarded_pod` by [`GuardedStartPod::recheck`] against `decided_from`,
+    /// else as it is.
     fn reload_start_row(
         &self,
         sandbox_id: &str,
         guarded_pod: Option<&GuardedStartPod>,
+        decided_from: Option<SandboxState>,
     ) -> Result<crate::db::SandboxRow, Status> {
         match guarded_pod {
-            Some(guarded_pod) => guarded_pod.recheck(self, sandbox_id),
+            Some(guarded_pod) => guarded_pod.recheck(self, sandbox_id, decided_from),
             None => self.lookup_sandbox(sandbox_id),
         }
     }
@@ -883,7 +901,7 @@ impl SandboxManagerService {
         ctx: &StartSandboxContext,
         restrict_to_template_manager_owned: bool,
     ) -> Result<StartSandboxTarget, Status> {
-        match self.reload_start_row(sandbox_id, ctx.guarded_pod.as_ref()) {
+        match self.reload_start_row(sandbox_id, ctx.guarded_pod.as_ref(), None) {
             Ok(sandbox) => {
                 super::activation_support::validate_route_identity_sandbox(
                     &ctx.space_api_route_identity,
@@ -1448,7 +1466,11 @@ impl SandboxManagerService {
         // activation claim, and a retiring upgrade's checkpoint may be stale; a
         // runtime upgrade inserts its fence under this lock.
         self.refuse_unretired_runtime_upgrade(&sandbox.id)?;
-        let mut sandbox = self.reload_start_row(&sandbox.id, ctx.guarded_pod.as_ref())?;
+        let mut sandbox = self.reload_start_row(
+            &sandbox.id,
+            ctx.guarded_pod.as_ref(),
+            Some(SandboxState::Suspended),
+        )?;
         let mut remote_stage_completed = false;
 
         if sandbox.state.is_unowned(SandboxState::Restoring) {
@@ -1569,7 +1591,11 @@ impl SandboxManagerService {
                 )
                 .await?,
             );
-            sandbox = self.reload_start_row(&sandbox.id, ctx.guarded_pod.as_ref())?;
+            sandbox = self.reload_start_row(
+                &sandbox.id,
+                ctx.guarded_pod.as_ref(),
+                Some(SandboxState::Suspended),
+            )?;
         }
         let _artifact_guard = artifact_guard;
 
@@ -1643,7 +1669,7 @@ impl SandboxManagerService {
             )
             .await?;
             if let Some(guarded_pod) = &ctx.guarded_pod {
-                guarded_pod.recheck(self, &sandbox.id)?;
+                guarded_pod.recheck(self, &sandbox.id, Some(SandboxState::Suspended))?;
             }
             let candidate = ctx
                 .preparation_claim(self)
@@ -2379,7 +2405,9 @@ impl SandboxManagerService {
         let activation_fence =
             wait_for_activation_admission(id, activation_lock_owner.lock()).await?;
         if let Err(error) = match &start_ctx.guarded_pod {
-            Some(guarded_pod) => guarded_pod.recheck(self, id).map(drop),
+            Some(guarded_pod) => guarded_pod
+                .recheck(self, id, sandbox.state.unowned())
+                .map(drop),
             None => Ok(()),
         } {
             activation_admission_permit.finish(AdmissionPermitOutcome::Failed);

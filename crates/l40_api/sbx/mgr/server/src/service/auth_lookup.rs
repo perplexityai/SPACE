@@ -848,7 +848,7 @@ impl SandboxManagerService {
         // transition is deferred until after the gate succeeds.
         // A GuardedWake compares the row it reads after the resume lock.
         let sandbox = if let Some(guarded_pod) = guarded_pod {
-            let sandbox = guarded_pod.recheck(self, sandbox_id)?;
+            let sandbox = guarded_pod.recheck(self, sandbox_id, Some(SandboxState::Paused))?;
             sandbox
                 .state
                 .transition(SandboxState::Resuming)

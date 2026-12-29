@@ -163,12 +163,15 @@ service SandboxManager {
   // it. Then a STARTED or PAUSED sandbox whose route names another Pod, or
   // none, is refused with FailedPrecondition, and nothing is adopted, resumed
   // or started; the Wake goes on from the row it compared. The resume, start
-  // and restore it runs compare the row again after each lock they wait on,
-  // and go back to waiting when they find it moving. The resume write, the
-  // network policy record before a resume, the activity timer write and the
-  // adoption write each compare the pod_uid again in their own transaction or
-  // under the same database guard, and route adoption compares it on the row
-  // it reads, also when it has nothing to write. The row the answer is built
+  // and restore it runs compare the row again after each lock they wait on.
+  // When they find it moving, the Wake waits again. When they find it settled
+  // in a state other than the one the Wake decided from, they claim nothing
+  // and the Wake decides again from that row; a non-blocking call answers
+  // WAKE_TRANSITION_WAIT then. The resume write, the network policy record
+  // before a resume, the activity timer write and the adoption write each
+  // compare the pod_uid again in their own transaction or under the same
+  // database guard, and route adoption compares it on the row it reads, also
+  // when it has nothing to write. The row the answer is built
   // from is compared too: a sandbox that has come to run for another Pod by
   // then is answered with FailedPrecondition after the Wake's own writes,
   // which stay. A non-blocking WAKE_TRANSITION_WAIT carries route_identity
