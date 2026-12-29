@@ -120,7 +120,7 @@ pub(super) enum CleanupAdmissionError {
     /// race it: `reason` says which evidence is still open.
     DiscardCaptureUnfinished {
         sandbox_id: SandboxId,
-        reason: &'static str,
+        reason: std::borrow::Cow<'static, str>,
     },
     Status(Status),
 }
@@ -1126,35 +1126,42 @@ impl SandboxManagerService {
         &self,
         conn: &crate::db::Connection,
         sandbox_id: &str,
-    ) -> Result<Option<&'static str>, Status> {
+    ) -> Result<Option<std::borrow::Cow<'static, str>>, Status> {
         let read_error = |error: crate::db::Error| {
             Status::internal(format!(
                 "inspect capture evidence during discard admission failed: {error}"
             ))
         };
-        if crate::db::read::suspend_attempt(conn, sandbox_id)
+        if let Some(remaining) = crate::db::read::suspend_attempt(conn, sandbox_id)
             .map_err(read_error)?
-            .is_some_and(|attempt| {
-                crate::service::retained_filesystem_discard::attempt_inside_window(
+            .and_then(|attempt| {
+                crate::service::retained_filesystem_discard::attempt_window_remaining(
                     attempt.started_at,
                     jiff::Timestamp::now().as_second(),
                     self.discard_attempt_window,
                 )
             })
         {
-            return Ok(Some("its suspend attempt is inside the discard window"));
+            return Ok(Some(
+                format!(
+                    "its suspend attempt is inside the discard window: {} s remain of {} s",
+                    remaining.as_secs(),
+                    self.discard_attempt_window.as_secs()
+                )
+                .into(),
+            ));
         }
         if crate::db::read::snapshot_upload_in_flight(conn, sandbox_id).map_err(read_error)? {
-            return Ok(Some("a backup upload of its artifacts is in flight"));
+            return Ok(Some("a backup upload of its artifacts is in flight".into()));
         }
         // The fallible probe: an unreadable runtime path isn't a confirmed exit.
         Ok(match self.capture_runtime_observation(sandbox_id) {
             crate::service::suspend_snapshot_publication::RuntimeObservation::Gone => None,
             crate::service::suspend_snapshot_publication::RuntimeObservation::Live => {
-                Some("its runtime is live")
+                Some("its runtime is live".into())
             }
             crate::service::suspend_snapshot_publication::RuntimeObservation::Unknown => {
-                Some("its runtime's liveness can't be read")
+                Some("its runtime's liveness can't be read".into())
             }
         })
     }
@@ -1214,7 +1221,7 @@ impl SandboxManagerService {
             let Some(guard) = self.write_gate.try_lock(&id, DrainCompatible::Cleanup) else {
                 return Err(CleanupAdmissionError::DiscardCaptureUnfinished {
                     sandbox_id,
-                    reason: "its artifacts are locked, as by a backup being admitted",
+                    reason: "its artifacts are locked, as by a backup being admitted".into(),
                 });
             };
             Some(guard)

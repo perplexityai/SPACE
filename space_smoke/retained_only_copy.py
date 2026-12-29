@@ -61,6 +61,9 @@ ISSUE_ADMISSION_SLACK_SECONDS = 15
 # the discard and the public delete.
 CLEANUP_WINDOW_WAIT_SECONDS = 70
 CLEANUP_DELETE_SECONDS = 30
+# At or below this window, the in-window discard can never run: the admission
+# grace alone reaches the margin before the window's end.
+LONGEST_UNUSABLE_WINDOW_SECONDS = WINDOW_MARGIN_SECONDS + SUSPEND_ADMISSION_GRACE_SECONDS
 
 
 class RetainedOnlyCopyAssertions:
@@ -93,10 +96,11 @@ class RetainedOnlyCopyAssertions:
         return self._node
 
     def locate(self) -> None:
-        """Read the node the sandbox runs on, and check its discard window can be waited out.
+        """Read the node the sandbox runs on, and check its discard window suits the scenario.
 
         Checked before anything is broken: a bench whose sandbox-manager keeps
-        the six-hour default would leave a quarantined sandbox behind.
+        the six-hour default would leave a quarantined sandbox behind, and one
+        with a very short window or none can't show the in-window refusal.
         """
 
         node = self._control.sandbox_node_name(self._sandbox_id)
@@ -109,6 +113,12 @@ class RetainedOnlyCopyAssertions:
             raise InconclusiveSmoke(
                 f"the node's discard window is {window} s, longer than the "
                 f"{CLEANUP_WINDOW_WAIT_SECONDS} s this scenario can wait out; "
+                "redeploy sandbox-manager with Kind's values-kind.yaml"
+            )
+        if window <= LONGEST_UNUSABLE_WINDOW_SECONDS:
+            raise InconclusiveSmoke(
+                f"the node's discard window is {window} s; this scenario needs more than "
+                f"{LONGEST_UNUSABLE_WINDOW_SECONDS} s to check a discard inside it; "
                 "redeploy sandbox-manager with Kind's values-kind.yaml"
             )
 

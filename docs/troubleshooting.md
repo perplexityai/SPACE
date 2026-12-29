@@ -190,7 +190,8 @@ backup of its artifacts is being admitted or its upload is pending, running
 or cancelling, and while its runtime is live or its liveness can't be read.
 A sandbox quarantined at once can therefore be discarded only once its
 attempt's window has passed; a window of 0 doesn't wait, and the other checks
-still apply. sandbox-manager logs the reason in a warning
+still apply. The refusal gives the window and the seconds left in it.
+sandbox-manager logs the reason in a warning
 line before it admits the delete (a restart after admission still finishes
 it), then records it in a `delete_requested` event with operation
 `discard_retained_filesystem` and deletes the sandbox and its filesystem.

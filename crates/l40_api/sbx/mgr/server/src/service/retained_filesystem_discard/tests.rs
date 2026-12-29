@@ -512,6 +512,14 @@ async fn a_discard_delete_refuses_while_a_capture_may_still_finish() {
             .await
             .expect_err("a discard waits for a capture that may still finish");
         assert_eq!(error.code(), tonic::Code::FailedPrecondition, "{open:?}");
+        if matches!(open, Open::AttemptWindow) {
+            // The operator reads when to retry from the refusal.
+            assert!(
+                error.message().contains("inside the discard window: ")
+                    && error.message().contains(" s remain of 21600 s"),
+                "{error:?}"
+            );
+        }
         assert_eq!(
             stranded.service.lookup_sandbox(&id).unwrap().state,
             SandboxStatus::from(SandboxState::Quarantined),
@@ -667,15 +675,27 @@ fn the_discard_window_is_the_recovery_window_unless_configured() {
         );
     }
     let window = Duration::from_secs(60);
-    assert!(attempt_inside_window(1_000, 1_059, window));
-    assert!(!attempt_inside_window(1_000, 1_060, window));
-    assert!(
-        attempt_inside_window(1_000, 900, window),
-        "a backward clock stays inside"
+    for (now, remaining) in [
+        (1_000, Some(60)),
+        (1_059, Some(1)),
+        (1_060, None),
+        (2_000, None),
+    ] {
+        assert_eq!(
+            attempt_window_remaining(1_000, now, window),
+            remaining.map(Duration::from_secs),
+            "{now}"
+        );
+    }
+    assert_eq!(
+        attempt_window_remaining(1_000, 900, window),
+        Some(Duration::from_secs(160)),
+        "a backward clock stays inside until it catches up"
     );
     for now in [1_000, 900] {
-        assert!(
-            !attempt_inside_window(1_000, now, Duration::ZERO),
+        assert_eq!(
+            attempt_window_remaining(1_000, now, Duration::ZERO),
+            None,
             "a zero window doesn't wait, even after a backward clock: {now}"
         );
     }
