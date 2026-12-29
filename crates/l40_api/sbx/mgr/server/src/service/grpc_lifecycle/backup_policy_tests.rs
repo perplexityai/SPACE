@@ -950,6 +950,7 @@ fn wire_policy(egress: Egress) -> policy_proto::NetworkPolicyV1 {
         Egress::RuledOther => policy_proto::NetworkPolicyV1 {
             allow: vec![policy_proto::EgressDestinationV1 {
                 destination: Some(Destination::Domain(RULED_OTHER_ALLOW_DOMAIN.to_string())),
+                ports: Vec::new(),
             }],
             ..rule_less(policy_proto::EgressDefaultAction::Deny)
         },
@@ -958,9 +959,11 @@ fn wire_policy(egress: Egress) -> policy_proto::NetworkPolicyV1 {
             egress_default_action: policy_proto::EgressDefaultAction::Deny as i32,
             allow: vec![policy_proto::EgressDestinationV1 {
                 destination: Some(Destination::Domain(RULED_ALLOW_DOMAIN.to_string())),
+                ports: Vec::new(),
             }],
             deny: vec![policy_proto::EgressDestinationV1 {
                 destination: Some(Destination::Cidr(RULED_DENY_CIDR.to_string())),
+                ports: Vec::new(),
             }],
             tls_interception: policy_proto::TlsInterception::On as i32,
             network_credential_rules: vec![policy_proto::NetworkCredentialRuleV1 {
@@ -996,18 +999,17 @@ fn stored_policy(egress: Egress) -> NetworkPolicyV1 {
         Egress::Deny => NetworkPolicyV1::deny_all(),
         Egress::RuledOther => {
             let mut policy = NetworkPolicyV1::deny_all();
-            policy.egress.allow = vec![EgressDestinationV1::Domain(
-                RULED_OTHER_ALLOW_DOMAIN.parse().unwrap(),
-            )];
+            policy.egress.allow =
+                vec![EgressDestinationV1::Domain(RULED_OTHER_ALLOW_DOMAIN.parse().unwrap()).into()];
             policy
         }
         Egress::Ruled => NetworkPolicyV1 {
             version: NetworkPolicyVersion::V1,
             egress: EgressPolicyV1 {
                 default_action: EgressDefaultAction::Deny,
-                allow: vec![EgressDestinationV1::Domain(
-                    RULED_ALLOW_DOMAIN.parse().unwrap(),
-                )],
+                allow: vec![
+                    EgressDestinationV1::Domain(RULED_ALLOW_DOMAIN.parse().unwrap()).into(),
+                ],
                 deny: vec![EgressDestinationV1::Cidr(RULED_DENY_CIDR.parse().unwrap())],
                 forward_rules: Vec::new(),
             },

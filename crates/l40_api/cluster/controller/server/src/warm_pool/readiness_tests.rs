@@ -1180,11 +1180,12 @@ async fn reconcile_once_runs_admitted_creates_concurrently_and_aborts_on_shutdow
     assert_eq!(wide_rec.take_pass_report().failed_configs, 1);
     clear_created().await?;
 
+    // Production shutdown budgets: the fence that follows the abandoned POST is
+    // a real Postgres transaction, which a tighter cap can cut on a loaded machine.
     sync.0.store(3, Ordering::SeqCst);
     let shut_tok = CancellationToken::new();
     let shut_rec = Reconciler {
         create_permits: Arc::new(Semaphore::new(1)),
-        shutdown_grace: Some(Duration::from_millis(25)),
         shutdown_token: shut_tok.clone(),
         ..wide_rec
     };

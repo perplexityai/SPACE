@@ -48,17 +48,10 @@ case "$command" in
     exec "${BAZEL_REAL:?}" "${startup[@]}" "$command" "${common_flags[@]}" "$@"
     ;;
   build|test|run|coverage|fetch|aquery|cquery)
-    if [[ -z "${BB_RO_KEY:-}" ]]; then
-      echo "::warning::BB_RO_KEY is unset; running Bazel locally without BuildBuddy RBE/cache." >&2
-      exec "${BAZEL_REAL:?}" "${startup[@]}" "$command" "${common_flags[@]}" "$@"
-    fi
-    key=$BB_RO_KEY
-    upload=--noremote_upload_local_results
-    # Downstream shadow test jobs that execute host-local tests (service-backed
-    # and privileged Rust suites) run without the gated `ci` environment's
-    # BB_RW_KEY secret and never upload local test results; BB_READ_ONLY=1 lets
-    # them read RBE-cached build outputs via BB_RO_KEY without weakening the
-    # main-branch writer-key requirement for the primary build job.
+    # Only primary main-push jobs hold the writer key and upload local results.
+    # Everything else reads through the read-only BB_RBE_KEY. Jobs on main that
+    # execute host-local tests (service-backed and privileged Rust suites) set
+    # BB_READ_ONLY=1 so they never upload local test results.
     if [[ "${BB_READ_ONLY:-}" != "1" &&
           "${GITHUB_EVENT_NAME:-}" == push && "${GITHUB_REF:-}" == refs/heads/main &&
           "${GITHUB_REPOSITORY:-}" == perplexityai/SPACE &&
@@ -66,6 +59,13 @@ case "$command" in
       : "${BB_RW_KEY:?Main CI requires the BuildBuddy writer key BB_RW_KEY}"
       key=$BB_RW_KEY
       upload=--remote_upload_local_results
+    elif [[ -n "${BB_RBE_KEY:-}" ]]; then
+      key=$BB_RBE_KEY
+      upload=--noremote_upload_local_results
+    else
+      # GitHub withholds secrets from fork pull requests.
+      echo "::warning::BB_RBE_KEY is unset; running Bazel locally without BuildBuddy RBE/cache." >&2
+      exec "${BAZEL_REAL:?}" "${startup[@]}" "$command" "${common_flags[@]}" "$@"
     fi
     metadata_flags=(
       "--build_metadata=COMMIT_SHA=${GITHUB_SHA:?}"

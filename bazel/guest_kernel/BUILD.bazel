@@ -28,7 +28,7 @@ py_binary(
 )
 
 # Native hermetic Firecracker guest kernel builds (Linux 6.1.155, x86_64 and
-# aarch64). Extracts the pinned Ubuntu 22.04 (jammy) rules_distroless toolchain
+# aarch64). Extracts the pinned Ubuntu 22.04 (jammy) apt toolchain
 # sysroot into a scratch directory, relocates every x86_64 ELF to the bundled
 # ld.so and RPATH via patchelf, verifies zero host-library leakage, and runs
 # templates/firecracker/kernel/build-kernel.sh with a strict sysroot-only PATH.
@@ -47,7 +47,7 @@ py_binary(
         ],
         args = [
             "--arch=" + arch,
-            "--toolchain-tar=$(execpath @guest_kernel_toolchain_apt//:flat)",
+            "--toolchain-tar=$(execpath @guest_kernel_toolchain_apt//:rootfs)",
             "--patchelf=$(execpath @patchelf//:patchelf)",
             "--kernel-source-tar=$(execpath @guest_kernel_source//file)",
             "--base-config=$(execpath @guest_kernel_base_config_" + arch + "//file)",
@@ -62,7 +62,7 @@ py_binary(
         tags = ["guest-kernel"],
         tool = ":build_kernel_action_tool",
         tools = [
-            "@guest_kernel_toolchain_apt//:flat",
+            "@guest_kernel_toolchain_apt//:rootfs",
             "@patchelf",
         ],
         visibility = ["//visibility:public"],
@@ -83,7 +83,7 @@ py_binary(
         srcs = ["qemu_smoke_test.py"],
         args = [
             "--arch=" + arch,
-            "--qemu-tar=$(rlocationpath @guest_kernel_qemu_apt//:flat)",
+            "--qemu-tar=$(rlocationpath @guest_kernel_qemu_apt//:rootfs)",
             "--vmlinux=$(rlocationpath :" + arch + "/vmlinux.bin)",
             "--sha256=$(rlocationpath :" + arch + "/vmlinux.bin.sha256)",
             "--config=$(rlocationpath :" + arch + "/config)",
@@ -92,7 +92,7 @@ py_binary(
             ":" + arch + "/config",
             ":" + arch + "/vmlinux.bin",
             ":" + arch + "/vmlinux.bin.sha256",
-            "@guest_kernel_qemu_apt//:flat",
+            "@guest_kernel_qemu_apt//:rootfs",
         ],
         exec_compatible_with = _LINUX_AMD64_ONLY,
         main = "qemu_smoke_test.py",

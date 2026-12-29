@@ -260,9 +260,12 @@ _KIND_DIRECT_SMOKE_ENV = {
     )
 ]
 
-# Every Direct shard; CI runs one shard per runner.
+# Every Direct shard; CI runs one shard per runner. Bazel applies
+# `--build_tag_filters` before it expands suites, so without the shards' tag
+# `bazel test //...` builds every shard and the Kind image tarballs.
 test_suite(
     name = "kind_direct_smoke_test",
+    tags = ["kind-direct"],
     tests = [
         ":kind_direct_smoke_shard_{}_test".format(shard)
         for shard in range(

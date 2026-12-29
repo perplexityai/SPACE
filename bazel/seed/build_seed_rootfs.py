@@ -2,7 +2,7 @@
 
 Split into two cacheable stages:
 1. ``base`` (``//bazel/seed:base_rootfs``): assembles the Ubuntu 26.04 (resolute)
-   minimal bootable ext4 image from Bazel-managed ``rules_distroless`` apt
+   minimal bootable ext4 image from Bazel-managed ``perplexity_rules_distroless`` apt
    layers, CA certificates, and checked-in static guest configuration under
    ``bazel/seed/rootfs_files/``. Has zero dependency on ``spaced`` or
    ``spaced-svc`` so Rust edits reuse the cached base image.
@@ -103,7 +103,6 @@ _STATIC_ROOTFS_FILES: tuple[tuple[str, int, int, int], ...] = (
     ("etc/apt/sources.list.d/ubuntu.sources", 0o644, 0, 0),
     ("usr/local/sbin/space-configure-apt-mirror", 0o755, 0, 0),
     ("etc/systemd/network/10-eth.network", 0o644, 0, 0),
-    ("etc/systemd/system/ssh.socket.d/00-space-fast-boot.conf", 0o644, 0, 0),
     ("etc/systemd/system/ssh.service.d/00-space-sessions.conf", 0o644, 0, 0),
     ("etc/systemd/system/space.slice", 0o644, 0, 0),
     ("etc/systemd/system/space-sessions.slice", 0o644, 0, 0),
@@ -169,7 +168,7 @@ MASKED_SYSTEMD_UNITS = (
 )
 
 # Standard Debian update-alternatives symlinks normally created by package
-# postinst scripts (rules_distroless unpacks .deb data without running postinst).
+# postinst scripts (perplexity_rules_distroless unpacks .deb data without running postinst).
 _DEBIAN_ALTERNATIVES: tuple[tuple[str, str, str], ...] = (
     ("awk", "usr/bin/awk", "/usr/bin/mawk"),
     ("nawk", "usr/bin/nawk", "/usr/bin/mawk"),
@@ -268,7 +267,9 @@ def extract_tar_usrmerge(
                 rewritten = "./" + raw_name.lstrip("./")
             if rewritten in (".", "./"):
                 continue
-            if prune and is_pruned_path(rewritten):
+            if prune and is_pruned_path(
+                rewritten, is_dir=member.isdir(), is_symlink=member.issym()
+            ):
                 continue
             rel = _normalize_rel(rewritten)
             if not rel:
@@ -484,7 +485,6 @@ def populate_base_overlay(
         "etc/systemd/system",
         "etc/systemd/system/space.target.wants",
         "etc/systemd/system/sockets.target.wants",
-        "etc/systemd/system/ssh.socket.d",
         "etc/systemd/system/ssh.service.d",
         "home",
     ):
@@ -536,12 +536,6 @@ def populate_base_overlay(
         meta,
         "etc/systemd/system/space.target.wants/spaced.service",
         "/etc/systemd/system/spaced.service",
-    )
-    _symlink(
-        staging,
-        meta,
-        "etc/systemd/system/sockets.target.wants/ssh.socket",
-        "/usr/lib/systemd/system/ssh.socket",
     )
 
     for unit in MASKED_SYSTEMD_UNITS:
@@ -764,6 +758,7 @@ def _stage_base_tree(
     *,
     apt_tar: Path,
     cacerts_tar: Path,
+    dpkg_database: Path,
     rootfs_files_dir: Path | None,
     arch: str,
 ) -> dict[str, InodeMeta]:
@@ -771,6 +766,8 @@ def _stage_base_tree(
     staging.mkdir(mode=0o755)
     meta: dict[str, InodeMeta] = {}
     extract_tar_usrmerge(apt_tar, staging, meta, apply_usrmerge=True, prune=True)
+    # Replaces the status file in apt_tar, which lists only requested packages.
+    extract_tar_usrmerge(dpkg_database, staging, meta, apply_usrmerge=False, prune=False)
     extract_tar_usrmerge(cacerts_tar, staging, meta, apply_usrmerge=False, prune=False)
     populate_base_overlay(staging, meta, rootfs_files_dir=rootfs_files_dir, arch=arch)
     return meta
@@ -780,6 +777,7 @@ def build_base_ext4_image(
     *,
     apt_tar: Path,
     cacerts_tar: Path,
+    dpkg_database: Path,
     e2fsprogs_bins: dict[str, Path],
     output_path: Path,
     rootfs_files_dir: Path | None = None,
@@ -797,6 +795,7 @@ def build_base_ext4_image(
             staging,
             apt_tar=apt_tar,
             cacerts_tar=cacerts_tar,
+            dpkg_database=dpkg_database,
             rootfs_files_dir=rootfs_files_dir,
             arch=arch,
         )
@@ -941,6 +940,7 @@ def build_base_tar(
     *,
     apt_tar: Path,
     cacerts_tar: Path,
+    dpkg_database: Path,
     output_path: Path,
     rootfs_files_dir: Path | None = None,
     arch: str = "amd64",
@@ -952,6 +952,7 @@ def build_base_tar(
             staging,
             apt_tar=apt_tar,
             cacerts_tar=cacerts_tar,
+            dpkg_database=dpkg_database,
             rootfs_files_dir=rootfs_files_dir,
             arch=arch,
         )
@@ -1042,6 +1043,7 @@ def _add_base_inputs(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--arch", choices=("amd64", "arm64"), default="amd64")
     parser.add_argument("--apt-tar", required=True, type=Path)
     parser.add_argument("--cacerts-tar", required=True, type=Path)
+    parser.add_argument("--dpkg-database", required=True, type=Path)
     parser.add_argument("--rootfs-files-dir", type=Path, default=None)
     # A file inside rootfs_files/ locates the directory under both _main and
     # external/<repo>/ execroots, which a fixed relative directory cannot.
@@ -1101,6 +1103,7 @@ def main() -> None:
         build_base_ext4_image(
             apt_tar=args.apt_tar,
             cacerts_tar=args.cacerts_tar,
+            dpkg_database=args.dpkg_database,
             rootfs_files_dir=args.rootfs_files_dir,
             e2fsprogs_bins=e2fsprogs_bins,
             output_path=args.output,
@@ -1126,6 +1129,7 @@ def main() -> None:
         build_base_tar(
             apt_tar=args.apt_tar,
             cacerts_tar=args.cacerts_tar,
+            dpkg_database=args.dpkg_database,
             rootfs_files_dir=args.rootfs_files_dir,
             output_path=args.output,
             arch=args.arch,

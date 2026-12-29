@@ -134,21 +134,8 @@ def _keygen(key: Path, comment: str) -> None:
     )
 
 
-def sandbox_key() -> None:
-    ssh = Path(os.environ["SPACE_SANDBOX_SSH_DIR"])
+def ssh_cas(ssh: Path) -> None:
     ssh.mkdir(parents=True, mode=0o700)
-    key = ssh / "sandbox_ed25519"
-    _keygen(key, "space-sandbox-local")
-    kubectl(
-        "-n",
-        "space",
-        "create",
-        "secret",
-        "generic",
-        "space-sandbox-ssh",
-        "--from-file=" + str(key),
-        "--from-file=" + str(key) + ".pub",
-    )
     # The key the API signs sandbox SSH certificates with. Its public half is
     # a Secret of its own: a node can read every key of a Secret its pods use.
     # Both references are optional, so the Secrets must exist before the API
@@ -168,6 +155,20 @@ def sandbox_key() -> None:
             name,
             "--from-file=" + str(source),
         )
+    # Signs the operators' break-glass certificates. The private half is here for
+    # the smoke tests; a real cluster keeps it out of the cluster.
+    operator_ca = ssh / "operator_ca"
+    _keygen(operator_ca, "space-operator-ssh-ca-local")
+    kubectl(
+        "-n",
+        "space",
+        "create",
+        "secret",
+        "generic",
+        "space-operator-ssh-ca",
+        "--from-file=ca=" + str(operator_ca),
+        "--from-file=ca.pub=" + str(operator_ca) + ".pub",
+    )
 
 
 def telemetry_settings() -> list[str]:
@@ -192,8 +193,8 @@ def prepare_stack(
     return prepare(telemetry, checksum, scratch, pool)
 
 
-def stage_seed(key: Future[None]) -> None:
-    key.result()
+def stage_seed(cas: Future[None]) -> None:
+    cas.result()
     shell("build-seed.sh")
     shell("stage-seed-on-infra.sh")
 

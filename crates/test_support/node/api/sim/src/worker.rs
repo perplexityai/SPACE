@@ -19,6 +19,7 @@ use pplx_space_net_gateway_client::proto::{ServicePortIngressFrame, service_port
 use pplx_space_node_api_client::proto::worker_api_internal_server::WorkerApiInternal;
 use pplx_space_node_api_client::proto::worker_api_server::WorkerApi;
 use pplx_space_node_api_client::proto::{
+    AttachVolumeRequest, AttachVolumeResponse, DetachVolumeRequest, DetachVolumeResponse,
     ListNodeTemplatesRequest, ListNodeTemplatesResponse, PullTemplateRequest, PullTemplateResponse,
     TriggerStateReconciliationRequest, TriggerStateReconciliationResponse,
 };
@@ -684,6 +685,32 @@ impl WorkerApi for SimWorkerApiService {
             sandboxes,
             missing_ids: missing,
         }))
+    }
+
+    // ── Volumes ──────────────────────────────────────────────────────────────
+
+    async fn attach_volume(
+        &self,
+        request: Request<AttachVolumeRequest>,
+    ) -> Result<Response<AttachVolumeResponse>, Status> {
+        let request = request.into_inner();
+        let sandbox_id = request.sandbox_id.clone();
+        let attach =
+            |volumes: &mut crate::volumes::SimVolumes, running| volumes.attach(request, running);
+        let reply = self.state.with_volumes(&sandbox_id, attach).await;
+        reply.map(Response::new)
+    }
+
+    async fn detach_volume(
+        &self,
+        request: Request<DetachVolumeRequest>,
+    ) -> Result<Response<DetachVolumeResponse>, Status> {
+        let request = request.into_inner();
+        let sandbox_id = request.sandbox_id.clone();
+        let detach =
+            |volumes: &mut crate::volumes::SimVolumes, running| volumes.detach(request, running);
+        let reply = self.state.with_volumes(&sandbox_id, detach).await;
+        reply.map(Response::new)
     }
 
     // ── Sandbox state management ─────────────────────────────────────────────

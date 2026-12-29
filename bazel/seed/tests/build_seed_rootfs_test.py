@@ -140,11 +140,17 @@ version = "0.8.2"
                 which_info.mode = 0o755
                 tf.addfile(which_info, io.BytesIO(which_data))
 
-                # Pruned doc file
-                doc_info = tarfile.TarInfo("./usr/share/doc/sudo/README")
-                doc_data = b"docs"
-                doc_info.size = len(doc_data)
-                tf.addfile(doc_info, io.BytesIO(doc_data))
+                # Docs are pruned except the license notice, which another
+                # package can share through a doc directory symlink.
+                for doc_name in ("README", "changelog.Debian.gz", "copyright"):
+                    doc_info = tarfile.TarInfo(f"./usr/share/doc/sudo/{doc_name}")
+                    doc_data = b"docs"
+                    doc_info.size = len(doc_data)
+                    tf.addfile(doc_info, io.BytesIO(doc_data))
+                doc_link = tarfile.TarInfo("./usr/share/doc/sudo-common")
+                doc_link.type = tarfile.SYMTYPE
+                doc_link.linkname = "sudo"
+                tf.addfile(doc_link)
 
             staging = tmp_path / "staging"
             staging.mkdir()
@@ -164,7 +170,12 @@ version = "0.8.2"
             self.assertTrue((staging / "bin").is_symlink())
             self.assertEqual((staging / "bin").readlink().as_posix(), "usr/bin")
             self.assertTrue((staging / "usr/bin/ip").is_file())
-            self.assertFalse((staging / "usr/share/doc/sudo/README").exists())
+            self.assertEqual(
+                [p.name for p in (staging / "usr/share/doc/sudo").iterdir()], ["copyright"]
+            )
+            self.assertEqual(
+                (staging / "usr/share/doc/sudo-common/copyright").read_bytes(), b"docs"
+            )
 
             # Debian update-alternatives symlinks created for present targets
             self.assertEqual(
@@ -239,6 +250,9 @@ version = "0.8.2"
                     info = tarfile.TarInfo(name)
                     info.size, info.mode, info.gid, info.mtime = 3, mode, gid, 12345
                     tf.addfile(info, io.BytesIO(b"ELF"))
+                status = tarfile.TarInfo("./var/lib/dpkg/status")
+                status.size = len(b"Package: requested\n")
+                tf.addfile(status, io.BytesIO(b"Package: requested\n"))
                 link = tarfile.TarInfo("./usr/bin/agent-link")
                 link.type = tarfile.LNKTYPE
                 link.linkname = "./usr/bin/ssh-agent"
@@ -246,6 +260,11 @@ version = "0.8.2"
             cacerts_tar = tmp_path / "cacerts.tar"
             with tarfile.open(cacerts_tar, "w"):
                 pass
+            dpkg_database = tmp_path / "dpkg.tar"
+            with tarfile.open(dpkg_database, "w") as tf:
+                status = tarfile.TarInfo("./var/lib/dpkg/status")
+                status.size = len(b"Package: resolved\n")
+                tf.addfile(status, io.BytesIO(b"Package: resolved\n"))
             spaced = tmp_path / "spaced-input"
             spaced.write_bytes(b"spaced")
             spaced_svc = tmp_path / "spaced-svc-input"
@@ -258,7 +277,10 @@ version = "0.8.2"
                 base = tmp_path / f"base{run}.tar"
                 rootfs = tmp_path / f"rootfs{run}.tar"
                 build_seed_rootfs.build_base_tar(
-                    apt_tar=apt_tar, cacerts_tar=cacerts_tar, output_path=base
+                    apt_tar=apt_tar,
+                    cacerts_tar=cacerts_tar,
+                    dpkg_database=dpkg_database,
+                    output_path=base,
                 )
                 build_seed_rootfs.overlay_tar(
                     base_tar=base,
@@ -276,6 +298,10 @@ version = "0.8.2"
 
             with tarfile.open(base) as tf:
                 base_members = tf.getmembers()
+                # The full dpkg database wins over the requested-only status in apt_tar.
+                self.assertEqual(
+                    tf.extractfile("./var/lib/dpkg/status").read(), b"Package: resolved\n"
+                )
             names = [m.name for m in base_members]
             self.assertEqual(names, sorted(set(names)))
             self.assertEqual(

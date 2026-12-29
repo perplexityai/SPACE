@@ -326,6 +326,7 @@ impl RuntimeSupervisorLazyClient {
         retire_execution, proto::RetireExecutionRequest, proto::RetireExecutionResponse;
         stop_process, proto::StopProcessRequest, proto::StopProcessResponse;
         update_cgroup, proto::UpdateCgroupRequest, proto::UpdateCgroupResponse;
+        record_usage_transition, proto::RecordUsageTransitionRequest, proto::RecordUsageTransitionResponse;
     }
 }
 

@@ -971,7 +971,14 @@ impl WorkerApi for WorkerApiService {
             &r.get_ref().checkpoint,
             &r.get_ref().cold_boot_target_environment,
         )?;
-        if r.get_ref().activation_auto_lifecycle.is_some() {
+        if r.get_ref().activation_auto_lifecycle.is_some()
+            || r.get_ref()
+                .restore_artifact_as_new
+                .as_ref()
+                .is_some_and(|ctx| {
+                    ctx.network_policy.is_some() || ctx.network_policy_generation != 0
+                })
+        {
             require_policy_mutation_authority(&r)?;
         }
         self.ensure_disk_allocation_open("StartSandbox").await?;
@@ -1010,6 +1017,39 @@ impl WorkerApi for WorkerApiService {
             record_sandbox_id(&tracing::Span::current(), sandbox_id);
         }
         fwd_sbx_read!(self, "SandboxState", state, r)
+    }
+
+    // ── Volumes ──────────────────────────────────────────────────────────────
+
+    // This worker has no code yet that puts a disk into a slot. It says so
+    // with an outcome instead of UNIMPLEMENTED, and sends no evidence: it has
+    // not looked at any slot, so it can prove nothing about the volume.
+    async fn attach_volume(
+        &self,
+        request: Request<crate::proto::AttachVolumeRequest>,
+    ) -> Result<Response<crate::proto::AttachVolumeResponse>, Status> {
+        request
+            .get_ref()
+            .validate()
+            .map_err(|refused| Status::invalid_argument(refused.to_string()))?;
+        Ok(Response::new(crate::proto::AttachVolumeResponse {
+            outcome: crate::proto::attach_volume_response::Outcome::LiveAttachUnsupported.into(),
+            cleanup: None,
+        }))
+    }
+
+    async fn detach_volume(
+        &self,
+        request: Request<crate::proto::DetachVolumeRequest>,
+    ) -> Result<Response<crate::proto::DetachVolumeResponse>, Status> {
+        request
+            .get_ref()
+            .validate()
+            .map_err(|refused| Status::invalid_argument(refused.to_string()))?;
+        Ok(Response::new(crate::proto::DetachVolumeResponse {
+            outcome: crate::proto::detach_volume_response::Outcome::LiveAttachUnsupported.into(),
+            cleanup: None,
+        }))
     }
 
     // ── Sandbox state management (sandbox-manager) ───────────────────────────

@@ -98,17 +98,31 @@ and Bazel CI workflows in SPACE.
   runtime checks). Verify both symlinks and their target binaries/paths — and
   check `strip_prefix` in `pkg_tar` / `pkg_files` — so layered binaries such as
   `/usr/local/bin/aws` never dangle.
+- **License notices**: A layer with a binary built from third-party source also
+  packages the upstream license files of that source and of the libraries
+  linked into it, under `/usr/share/licenses/<package>/` with their upstream
+  relative paths (`e2fsprogs_licenses` in `bazel/worker/BUILD.bazel`). Layers
+  built from apt packages keep `/usr/share/doc/<package>/copyright`
+  and `NOTICE*`
+  (`bazel/usrmerge/usrmerge_lib.py`).
 
 ## CI workflows, BuildBuddy auth, and local hooks
 
 - **Independent CI workflows**: Keep independent Bazel CI lanes in separate
   top-level `.github/workflows/bazel-*.yml` workflows rather than chaining
   unrelated jobs into one workflow.
-- **Fork-safe remote cache**: Keep PR and fork workflows ungated on top-level
-  `vars.BB_RO_KEY` (with `BB_READ_ONLY: "1"` on read-only lanes) so external
-  contributors get remote cache hits. Bind `environment: ci` and
-  `secrets.BB_RW_KEY` only on `push` to `refs/heads/main` in
-  `perplexityai/SPACE`.
+- **BuildBuddy keys**: Give every Bazel job the read-only `secrets.BB_RBE_KEY`,
+  which allows RBE and cache reads (with `BB_READ_ONLY: "1"` on read-only
+  lanes). Reusable workflows declare it with `required: false`, and every
+  caller forwards it. Never put a BuildBuddy key in a repository variable:
+  those are public. Bind `environment: ci` and `secrets.BB_RW_KEY` only on
+  `push` to `refs/heads/main` in `perplexityai/SPACE`; pull requests and the
+  merge queue never receive the writer key.
+- **Fork pull requests**: GitHub withholds both secrets from forks, so
+  `tools/ci/bazel.sh` warns and runs Bazel on the runner without RBE or the
+  remote cache. `bazel-ci.yml` then runs the `privileged-rbe` tests in a
+  second pass, as root through `//bazel:run_privileged_test`
+  (`--config=ci-no-rbe-privileged`), so no test is dropped.
 - **Buildifier**: Keep all `MODULE.bazel`, `BUILD.bazel`, and `.bzl` files
   clean under `buildifier -mode=check -lint=warn`.
 - **Gazelle**: Let Gazelle (`//bazel/gazelle:gazelle`, configured for Go,
