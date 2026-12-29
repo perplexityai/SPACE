@@ -16,7 +16,8 @@ worker Sandbox Manager DaemonSet, under the public API mutation Lease, after
 recording the standing literals on that Lease so the next holder's repair
 puts them back if this run is killed. The restore puts them back in reverse
 order and in a phase of its own; a failed body puts them back as it unwinds,
-and the Lease is released last. One critical scope compensation runs
+or in the scope's cleanup when the scenario timed out, and the Lease is
+released last. One critical scope compensation runs
 whatever part of that is left.
 
 A reference is `cluster:sandbox:<sandbox uuid>:generation:<g>:sha256:<hex>`,
@@ -38,7 +39,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from space_smoke.capabilities import ColdCreatePod, EcwSandbox, GuardedPolicyWritesControl
-from space_smoke.runtime import Compensation, ResourceScope
+from space_smoke.runtime import Compensation, ResourceScope, ScenarioTimedOut
 
 if TYPE_CHECKING:
     from space_smoke.fixtures import Ecw, KindEcw
@@ -98,13 +99,16 @@ class GuardedPolicyWritesAssertions:
     def scoped_settings(self) -> Iterator[None]:
         """Put the standing settings back as the body unwinds, success or failure alike.
 
-        The scope's compensation stays armed as the backstop. A failed
-        body's error is the one that propagates; a restore failure is
+        The scope's compensation stays armed as the backstop, and is what
+        puts them back when the scenario's own timeout ended the body. A
+        failed body's error is the one that propagates; a restore failure is
         attached to it as a note.
         """
 
         try:
             yield
+        except ScenarioTimedOut:
+            raise
         except BaseException as body_error:
             try:
                 self.restore_standing()
@@ -302,30 +306,59 @@ class GuardedPolicyWritesAssertions:
             sandbox_id=sandbox_id,
         )
 
-    def expect_installed(self, sandbox_id: str, ref: str, *, within: float, reads: int, why: str) -> None:
-        """Sandbox Manager reports `ref` installed within `within` s, then on `reads` more reads a second apart."""
+    def expect_installed(
+        self,
+        sandbox_id: str,
+        ref: str,
+        *,
+        within: float,
+        reads: int,
+        why: str,
+        started: float | None = None,
+        node: str | None = None,
+    ) -> None:
+        """The gateway is ready with `ref` installed, then on `reads` more reads a second apart.
+
+        Every read ends within `within` s of `started` (default now), and
+        comes from the worker `node` when it's given.
+        """
+
+        started = time.monotonic() if started is None else started
 
         def read() -> Mapping[str, str]:
             return self._control.network_policy_state(sandbox_id)
 
+        def installed(state: Mapping[str, str]) -> bool:
+            return (
+                state.get("state") == "ready"
+                and state.get("installed_policy_ref") == ref
+                and node in (None, state.get("node"))
+            )
+
         first = self.wait_for(
             read,
-            lambda state: state.get("installed_policy_ref") == ref,
+            installed,
             within=within,
-            what=f"Sandbox Manager did not report the expected reference installed {why}",
+            started=started,
+            what=f"the gateway was not ready with the expected reference installed {why}",
             expected=ref,
+            node=node,
         )
+        key = "_".join(why.split())
+        self._fixture.record(f"installed_seconds_{key}", round(time.monotonic() - started, 1))
         observed = [first]
         for _ in range(reads):
             self._fixture.wait(POLL_SECONDS)
             observed.append(read())
-        refs = [state.get("installed_policy_ref") for state in observed]
-        self._fixture.record(f"installed_refs_{'_'.join(why.split())}", refs)
+        read_seconds = time.monotonic() - started
+        self._fixture.record(f"installed_reads_{key}", observed)
         self._fixture.verify(
-            all(found == ref for found in refs),
-            f"Sandbox Manager's installed reference did not stay the expected one {why}",
+            all(installed(state) for state in observed) and read_seconds <= within,
+            f"the gateway did not stay ready with the expected reference on repeated reads within {within:g} s {why}",
             expected=ref,
+            node=node,
             observed=observed,
+            read_seconds=round(read_seconds, 1),
         )
 
     def expect_route_pod_uid(self, sandbox_id: str, uid: str, *, why: str) -> None:

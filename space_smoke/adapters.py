@@ -5557,7 +5557,9 @@ class KindHarness:
                 continue
             self._renew_lease(ownership, f"a guarded policy writes write on {workload}")
             if workload == NODE_SANDBOX_MANAGER:
-                self._write_guarded_policy_writes_sandbox_manager(assignments[REQUIRE_GUARDED_POLICY_WRITES_ENV])
+                self._write_guarded_policy_writes_sandbox_manager(
+                    assignments[REQUIRE_GUARDED_POLICY_WRITES_ENV], public_api=ownership
+                )
                 continue
             name = self._firewall_rules_deployment(workload)
             if name is None:
@@ -5569,14 +5571,18 @@ class KindHarness:
             if workload == "api":
                 self.wait_public_api_ready(timeout=300)
 
-    def _write_guarded_policy_writes_sandbox_manager(self, value: str | None) -> None:
+    def _write_guarded_policy_writes_sandbox_manager(
+        self, value: str | None, *, public_api: _LeaseOwnership
+    ) -> None:
         """One write and rollout of the worker Sandbox Manager DaemonSet under the worker-cordon Lease.
 
-        Returns once every sandbox worker's Sandbox Manager pod runs with the value.
+        The caller's `public_api` Lease is renewed once the cordon Lease is
+        held, right before the write. Returns once every sandbox worker's Sandbox Manager pod runs with the value.
         """
 
         release = self.acquire_worker_cordon_mutation()
         try:
+            self._renew_lease(public_api, "a guarded policy writes write on the worker sandbox-manager")
             self._set_daemonset_env(
                 {f"space-{NODE_SANDBOX_MANAGER}": value},
                 NODE_SANDBOX_MANAGER,

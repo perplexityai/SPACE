@@ -3,6 +3,7 @@
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from typing import Any
 
 import space_smoke as smoke
 from space_smoke.capabilities import KindColdCreateConfig, NetworkConfig
@@ -23,7 +24,8 @@ PORTABLE_SECONDS = 300
 HELD_POD_SECONDS = 30
 # From the admin update's submission until policy B reads back stored.
 STORED_SECONDS = 30
-# The released Pod runs, and Sandbox Manager reports B installed.
+# From the scheduler's resume until the Pod has landed and runs, the wake has
+# returned and the last repeated read shows B installed.
 INSTALLED_SECONDS = 90
 REPEATED_READS = 3
 
@@ -44,16 +46,18 @@ REPEATED_READS = 3
 def restore_after_policy_change_starts_on_earlier_reference(test: smoke.KindEcw) -> None:
     """With guarded cluster policy writes emitted and required, a sandbox
     created cold with policy A runs on a Pod annotated with A's reference,
-    and `space-sbxmgr health` names that Pod's UID. Suspended and woken while
-    kube-scheduler is paused once the sandbox can restore on any worker, its
-    restore Pod is built with A's reference;
+    and `space-sbxmgr health` names that Pod's UID. Suspended until it can
+    restore on any worker, it is woken with its source worker cordoned and
+    kube-scheduler paused, and its restore Pod is built with A's reference;
     policy B is stored at A's generation + 1 while that same Pod is still
-    unscheduled. Released, the Pod keeps A's reference, Sandbox Manager
-    reports B's reference installed on repeated reads, traffic follows B
-    both ways, and `space-sbxmgr health` names the restored Pod's UID. The
-    standing settings are back at the end."""
+    unscheduled. Released, the Pod runs on another worker and keeps A's
+    reference, that worker's gateway is ready with B's reference installed
+    on repeated reads, traffic follows B both ways, and `space-sbxmgr
+    health` names the restored Pod's UID. The standing settings are back at
+    the end."""
 
     guarded = test.guarded_policy_writes
+    restore = test.cross_node_restore
 
     with guarded.scoped_settings():
         with test.phase("emit guarded policy references, then require them on every worker"):
@@ -84,6 +88,8 @@ def restore_after_policy_change_starts_on_earlier_reference(test: smoke.KindEcw)
                 document=policy_a.document,
                 pods=pods,
             )
+            source = pods[0]["node_name"]
+            test.record("source_worker", source)
             guarded.expect_route_pod_uid(sandbox_id, cold.pod_uid, why="after the cold create")
             guarded.expect_installed(sandbox_id, policy_a.ref, within=INSTALLED_SECONDS, reads=0, why="after create")
 
@@ -99,96 +105,138 @@ def restore_after_policy_change_starts_on_earlier_reference(test: smoke.KindEcw)
             # through kube-scheduler.
             guarded.wait_until_restore_portable(sandbox_id, within=PORTABLE_SECONDS)
 
-        with test.phase("while its restore Pod is unscheduled, policy B is stored at A's generation + 1"):
+        with test.phase("policy B is stored while the restore Pod is unscheduled, then the Pod runs on another worker"):
             # Not a `with` block: a wake still pending when the block fails must not
             # hold back the settings restore.
             calls = ThreadPoolExecutor(max_workers=1)
             try:
-                with guarded.scheduler_paused():
-                    wake = calls.submit(sandbox.reconnect_by_id)
-                    held = guarded.wait_for(
-                        lambda: guarded.live_pods(sandbox_id),
-                        lambda live: len(live) == 1 or wake.done(),
-                        within=HELD_POD_SECONDS,
-                        what="no restore Pod appeared",
+                with restore.cordoned(source):
+                    with guarded.scheduler_paused():
+                        wake = calls.submit(sandbox.reconnect_by_id)
+                        held = guarded.wait_for(
+                            lambda: guarded.live_pods(sandbox_id),
+                            lambda live: len(live) == 1 or wake.done(),
+                            within=HELD_POD_SECONDS,
+                            what="no restore Pod appeared",
+                        )
+                        test.verify(
+                            not wake.done()
+                            and len(held) == 1
+                            and held[0]["node_name"] is None
+                            and held[0]["uid"] != cold.pod_uid
+                            and held[0]["expected_policy_ref"] == policy_a.ref,
+                            "the held restore Pod is not one unscheduled Pod built with A's reference",
+                            expected_ref=policy_a.ref,
+                            wake_done=wake.done(),
+                            pods=held,
+                        )
+                        held_uid = held[0]["uid"]
+                        test.record("restore_pod_uid", held_uid)
+                        submitted = time.monotonic()
+                        operation_id = guarded.set_policy(sandbox_id, POLICY_B)
+                        test.record("policy_b_operation", operation_id)
+                        operation = guarded.wait_for(
+                            lambda: guarded.operation(operation_id),
+                            lambda found: found.get("state") in ("succeeded", "failed", "canceled", "expired"),
+                            within=STORED_SECONDS,
+                            started=submitted,
+                            what="the admin update setting policy B did not finish",
+                        )
+                        test.verify(
+                            operation.get("state") == "succeeded",
+                            "the admin update setting policy B did not succeed",
+                            operation=operation,
+                        )
+                        policy_b = guarded.stored_policy(sandbox_id, sandbox_uuid)
+                        stored_seconds = time.monotonic() - submitted
+                        test.record("policy_b_ref", policy_b.ref)
+                        test.record("policy_b_stored_seconds", round(stored_seconds, 1))
+                        test.verify(
+                            stored_seconds <= STORED_SECONDS
+                            and policy_b.generation == policy_a.generation + 1
+                            and B_TARGET in allowed_ips(policy_b.document)
+                            and A_TARGET not in allowed_ips(policy_b.document),
+                            f"policy B is not stored at A's generation + 1 within {STORED_SECONDS} s",
+                            stored_seconds=stored_seconds,
+                            generation_a=policy_a.generation,
+                            generation_b=policy_b.generation,
+                            document=policy_b.document,
+                        )
+                        still = guarded.live_pods(sandbox_id)
+                        test.verify(
+                            not wake.done()
+                            and [pod["uid"] for pod in still] == [held_uid]
+                            and still[0]["node_name"] is None
+                            and still[0]["expected_policy_ref"] == policy_a.ref,
+                            "the restore Pod did not stay the same unscheduled Pod with A's reference until B was stored",
+                            held_uid=held_uid,
+                            expected_ref=policy_a.ref,
+                            wake_done=wake.done(),
+                            pods=still,
+                        )
+                        released = time.monotonic()
+
+                    def restoring() -> list[dict[str, Any]]:
+                        if wake.done():
+                            wake.result()  # a failed wake ends the wait with its own error
+                        return guarded.live_pods(sandbox_id)
+
+                    landed = guarded.wait_for(
+                        restoring,
+                        lambda live: len(live) == 1 and bool(live[0]["node_name"]),
+                        within=INSTALLED_SECONDS,
+                        started=released,
+                        what="the restore Pod was not scheduled",
                     )
+                    landing = landed[0]["node_name"]
+                    test.record("landing_worker", landing)
                     test.verify(
-                        not wake.done()
-                        and len(held) == 1
-                        and held[0]["node_name"] is None
-                        and held[0]["uid"] != cold.pod_uid
-                        and held[0]["expected_policy_ref"] == policy_a.ref,
-                        "the held restore Pod is not one unscheduled Pod built with A's reference",
-                        expected_ref=policy_a.ref,
-                        wake_done=wake.done(),
-                        pods=held,
-                    )
-                    held_uid = held[0]["uid"]
-                    test.record("restore_pod_uid", held_uid)
-                    submitted = time.monotonic()
-                    operation_id = guarded.set_policy(sandbox_id, POLICY_B)
-                    test.record("policy_b_operation", operation_id)
-                    operation = guarded.wait_for(
-                        lambda: guarded.operation(operation_id),
-                        lambda found: found.get("state") in ("succeeded", "failed", "canceled", "expired"),
-                        within=STORED_SECONDS,
-                        started=submitted,
-                        what="the admin update setting policy B did not finish",
-                    )
-                    test.verify(
-                        operation.get("state") == "succeeded",
-                        "the admin update setting policy B did not succeed",
-                        operation=operation,
-                    )
-                    policy_b = guarded.stored_policy(sandbox_id, sandbox_uuid)
-                    stored_seconds = time.monotonic() - submitted
-                    test.record("policy_b_ref", policy_b.ref)
-                    test.record("policy_b_stored_seconds", round(stored_seconds, 1))
-                    test.verify(
-                        stored_seconds <= STORED_SECONDS
-                        and policy_b.generation == policy_a.generation + 1
-                        and B_TARGET in allowed_ips(policy_b.document)
-                        and A_TARGET not in allowed_ips(policy_b.document),
-                        f"policy B is not stored at A's generation + 1 within {STORED_SECONDS} s",
-                        stored_seconds=stored_seconds,
-                        generation_a=policy_a.generation,
-                        generation_b=policy_b.generation,
-                        document=policy_b.document,
-                    )
-                    still = guarded.live_pods(sandbox_id)
-                    test.verify(
-                        not wake.done()
-                        and [pod["uid"] for pod in still] == [held_uid]
-                        and still[0]["node_name"] is None
-                        and still[0]["expected_policy_ref"] == policy_a.ref,
-                        "the restore Pod did not stay the same unscheduled Pod with A's reference until B was stored",
+                        landed[0]["uid"] == held_uid and landing != source,
+                        "the held restore Pod did not land on another worker than its source",
                         held_uid=held_uid,
-                        expected_ref=policy_a.ref,
-                        wake_done=wake.done(),
-                        pods=still,
+                        source=source,
+                        pods=landed,
                     )
+                    running = guarded.wait_for(
+                        restoring,
+                        lambda live: len(live) == 1 and live[0]["phase"] == "Running",
+                        within=INSTALLED_SECONDS,
+                        started=released,
+                        what="the restore Pod did not run",
+                    )
+                    test.record("restore_running_seconds", round(time.monotonic() - released, 1))
+                guarded.wait_for(
+                    wake.done,
+                    bool,
+                    within=INSTALLED_SECONDS,
+                    started=released,
+                    what="the wake did not return",
+                )
                 wake.result()
+                test.record("wake_returned_seconds", round(time.monotonic() - released, 1))
             except BaseException:
                 calls.shutdown(wait=False)
                 raise
             calls.shutdown()
 
         with test.phase("the restored sandbox keeps A's reference on its Pod and ends on policy B"):
-            running = guarded.wait_for(
-                lambda: guarded.live_pods(sandbox_id),
-                lambda live: len(live) == 1 and live[0]["phase"] == "Running" and bool(live[0]["node_name"]),
-                within=INSTALLED_SECONDS,
-                what="the restore Pod did not run",
-            )
             test.verify(
-                running[0]["uid"] == held_uid and running[0]["expected_policy_ref"] == policy_a.ref,
+                running[0]["uid"] == held_uid
+                and running[0]["node_name"] == landing
+                and running[0]["expected_policy_ref"] == policy_a.ref,
                 "the sandbox did not restore on the held Pod with A's reference",
                 held_uid=held_uid,
                 expected_ref=policy_a.ref,
                 pods=running,
             )
             guarded.expect_installed(
-                sandbox_id, policy_b.ref, within=INSTALLED_SECONDS, reads=REPEATED_READS, why="after the restore"
+                sandbox_id,
+                policy_b.ref,
+                within=INSTALLED_SECONDS,
+                started=released,
+                reads=REPEATED_READS,
+                why="after the restore",
+                node=landing,
             )
             sandbox.network_policy.verify_egress(reachable=(B_URL,), blocked=(A_URL,))
             guarded.expect_route_pod_uid(sandbox_id, held_uid, why="after the restore")
