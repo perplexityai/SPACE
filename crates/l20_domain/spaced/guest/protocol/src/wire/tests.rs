@@ -143,3 +143,129 @@ fn process_exits_report_shell_style_exit_codes() {
         );
     }
 }
+
+#[test]
+fn volume_failures_keep_their_wire_reason_and_code() {
+    use VolumeFailure::*;
+    let expected = [
+        (
+            AccessInvalid,
+            "volume-access-invalid",
+            Code::InvalidArgument,
+        ),
+        (PathInvalid, "volume-path-invalid", Code::InvalidArgument),
+        (PathReserved, "volume-path-reserved", Code::InvalidArgument),
+        (
+            SubpathInvalid,
+            "volume-subpath-invalid",
+            Code::InvalidArgument,
+        ),
+        (
+            FilesystemUuidInvalid,
+            "volume-filesystem-uuid-invalid",
+            Code::InvalidArgument,
+        ),
+        (
+            PathNotDirectory,
+            "volume-path-not-directory",
+            Code::FailedPrecondition,
+        ),
+        (
+            PathNotEmpty,
+            "volume-path-not-empty",
+            Code::FailedPrecondition,
+        ),
+        (
+            PathIsMountPoint,
+            "volume-path-is-mount-point",
+            Code::FailedPrecondition,
+        ),
+        (
+            DeviceNotFound,
+            "volume-device-not-found",
+            Code::FailedPrecondition,
+        ),
+        (
+            FilesystemMismatch,
+            "volume-filesystem-mismatch",
+            Code::FailedPrecondition,
+        ),
+        (MountFailed, "volume-mount-failed", Code::Internal),
+        (NotMounted, "volume-not-mounted", Code::FailedPrecondition),
+        (UnmountBusy, "volume-unmount-busy", Code::FailedPrecondition),
+        (UnmountFailed, "volume-unmount-failed", Code::Internal),
+    ];
+    assert_eq!(expected.map(|(failure, _, _)| failure), VolumeFailure::ALL);
+
+    for (failure, reason, code) in expected {
+        let status = failure.status("detail for people");
+        assert_eq!(status.code(), code, "{reason}");
+        assert_eq!(status.message(), "detail for people");
+        assert_eq!(
+            status
+                .metadata()
+                .get("space-error-reason")
+                .and_then(|value| value.to_str().ok()),
+            Some(reason)
+        );
+        assert_eq!(VolumeFailure::from_status(&status), Some(failure));
+    }
+}
+
+#[test]
+fn volume_failure_is_read_only_from_its_own_reason_and_code() {
+    assert_eq!(
+        VolumeFailure::from_status(&Status::failed_precondition("no reason")),
+        None
+    );
+
+    let mut other_reason = Status::failed_precondition("another guest reason");
+    other_reason.metadata_mut().insert(
+        ERROR_REASON_METADATA_KEY,
+        MetadataValue::from_static("guest-path-refused"),
+    );
+    assert_eq!(VolumeFailure::from_status(&other_reason), None);
+
+    // A hop that answers with its own code is not the guest's refusal, even
+    // when the guest's metadata is still on the status.
+    let guest = VolumeFailure::PathNotEmpty.status("not empty");
+    let relabeled =
+        Status::with_metadata(Code::Unavailable, "hop failed", guest.metadata().clone());
+    assert_eq!(VolumeFailure::from_status(&relabeled), None);
+}
+
+#[test]
+fn volume_calls_keep_their_wire_form() {
+    use prost::Message;
+
+    use crate::proto::{
+        bridge_guest::volumes_server,
+        volumes::{MountVolumeRequest, UnmountVolumeRequest, VolumeAccess},
+    };
+
+    // A guest in a dormant snapshot decodes what a newer host sends, so the
+    // field numbers and the service name cannot move.
+    let mount = MountVolumeRequest {
+        slot: 1,
+        path: "/d".to_string(),
+        access: VolumeAccess::Write as i32,
+        subpath: Some("s".to_string()),
+        filesystem_uuid: "u".to_string(),
+    };
+    assert_eq!(
+        mount.encode_to_vec(),
+        [
+            0x08, 1, 0x12, 2, b'/', b'd', 0x18, 2, 0x22, 1, b's', 0x2a, 1, b'u'
+        ]
+    );
+    let unmount = UnmountVolumeRequest {
+        slot: 1,
+        path: "/d".to_string(),
+    };
+    assert_eq!(unmount.encode_to_vec(), [0x08, 1, 0x12, 2, b'/', b'd']);
+    assert_eq!(VolumeAccess::Read as i32, 1);
+    assert_eq!(
+        volumes_server::SERVICE_NAME,
+        "space.spaced.bridge.guest.v1.Volumes"
+    );
+}

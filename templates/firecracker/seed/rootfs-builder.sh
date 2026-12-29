@@ -216,6 +216,38 @@ populate_ext4() (
       --directory "$target"
 )
 
+# Add the operators' login (docs/operator-ssh.md) to an image without mounting
+# it, for seeds built elsewhere.
+install_operator_login() (
+  set -euo pipefail
+  local image="$1" installer="$2" ca="$3" debugfs="$4" path
+  tree="$(mktemp -d)"
+  trap 'rm -rf "$tree"' EXIT
+  sh "$installer" "$tree" <"$ca"
+  # debugfs replaces nothing, and its mkdir can orphan an inode when the
+  # directory exists. An rm of a file the image lacks only complains.
+  find "$tree" -mindepth 1 | sort | while read -r path; do
+    if [[ -d "$path" ]]; then
+      "$debugfs" -R "stat ${path#"$tree"}" "$image" 2>/dev/null | grep Inode: >/dev/null || echo "mkdir ${path#"$tree"}"
+      continue
+    fi
+    echo "rm ${path#"$tree"}"
+    if [[ -L "$path" ]]; then
+      echo "symlink ${path#"$tree"} $(readlink "$path")"
+    else
+      echo "write \"$path\" ${path#"$tree"}"
+      printf "sif ${path#"$tree"} %s\n" "mode 0100644" "uid 0" "gid 0"
+    fi
+  done | "$debugfs" -w -f - "$image" >/dev/null
+  find "$tree" -type l | while read -r path; do
+    "$debugfs" -R "stat ${path#"$tree"}" "$image" 2>/dev/null | grep -F "link dest: \"$(readlink "$path")\"" >/dev/null
+  done
+  find "$tree" -type f | while read -r path; do
+    # cat pads a file small enough to live in its inode.
+    "$debugfs" -R "cat ${path#"$tree"}" "$image" 2>/dev/null | cmp -n "$(($(wc -c <"$path")))" - "$path"
+  done
+)
+
 if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then
   return
 fi
@@ -397,16 +429,6 @@ sed -i -E "s#https?://(archive|security)\.ubuntu\.com/ubuntu/?#${mirror}#g" "${f
 APTMIRROR
 chmod 755 "${CHROOT}/usr/local/sbin/space-configure-apt-mirror"
 
-# ── Copy builder SSH public key into chroot (if available) ───────────────────
-BUILDER_PUBKEY="/space/etc/ssh/sandbox_ed25519.pub"
-if [[ -f "$BUILDER_PUBKEY" ]]; then
-  echo "Injecting sandbox SSH public key into rootfs..."
-  cp "$BUILDER_PUBKEY" "${CHROOT}/tmp/builder_pubkey"
-else
-  echo "NOTE: ${BUILDER_PUBKEY} not found — sandbox SSH key will not be injected."
-  echo "      Generated at packer build time in /root/.ssh/sandbox_ed25519"
-fi
-
 # ── Copy guest binaries (spaced daemon + CLI) ───────────────────────────────
 # Mounted into the build container at /guest-bin/ by the outer launcher.
 for bin in spaced-svc spaced; do
@@ -485,19 +507,9 @@ fi
 echo 'user ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/user
 chmod 440 /etc/sudoers.d/user
 mkdir -p /home/user/.ssh /home/user/workspace
+install -d -m 700 /root/.ssh
 chown -R user:user /home/user
 chmod 700 /home/user/.ssh
-
-# Builder SSH key — injected from /tmp/builder_pubkey if present
-if [ -f /tmp/builder_pubkey ]; then
-  cat /tmp/builder_pubkey >> /home/user/.ssh/authorized_keys
-  chmod 600 /home/user/.ssh/authorized_keys
-  chown user:user /home/user/.ssh/authorized_keys
-  mkdir -p /root/.ssh
-  cat /tmp/builder_pubkey >> /root/.ssh/authorized_keys
-  chmod 600 /root/.ssh/authorized_keys
-  rm /tmp/builder_pubkey
-fi
 
 # SSH config
 sed -i 's/^#\?PermitRootLogin.*/PermitRootLogin prohibit-password/' /etc/ssh/sshd_config
@@ -529,15 +541,9 @@ Gateway=169.254.0.22
 PreferredSource=169.254.0.21
 NETEOF
 systemctl disable systemd-networkd 2>/dev/null || true
-# Keep SSH available without making every cold boot wait for sshd startup.
-# The first space-ssh connection socket-activates ssh.service.
-systemctl disable ssh.service sshd.service 2>/dev/null || true
-mkdir -p /etc/systemd/system/ssh.socket.d
-cat > /etc/systemd/system/ssh.socket.d/00-space-fast-boot.conf <<'SSHSOCKET'
-[Unit]
-DefaultDependencies=no
-SSHSOCKET
-systemctl enable ssh.socket 2>/dev/null || true
+# sshd stays installed for the operators' login (docs/operator-ssh.md), but
+# nothing listens on the guest's network.
+systemctl disable ssh.service sshd.service ssh.socket 2>/dev/null || true
 
 # All the work users run lives in space.slice: API workloads
 # (space-workloads.service, below with spaced) and SSH sessions and the native
@@ -630,7 +636,6 @@ cat > /etc/systemd/system/space.target <<'SPACETARGET'
 Description=SPACE Sandbox Target
 DefaultDependencies=no
 Requires=local-fs.target spaced.service space-user-sessions.service
-Wants=ssh.socket
 After=local-fs.target spaced.service space-user-sessions.service
 Conflicts=shutdown.target
 Before=shutdown.target
@@ -900,8 +905,7 @@ rm -f /etc/update-motd.d/60-unminimize
 "
 
 # Install the SPACE MITM root CA(s) if the builder staged one at this fixed
-# path (mirrors the sandbox SSH key — a staged file, no env var). csplit
-# because update-ca-certificates wants one certificate per .crt file.
+# path. csplit because update-ca-certificates wants one certificate per .crt file.
 MITM_ROOT_CA="/space/etc/space-mitm/root-ca.pem"
 if [[ -f "$MITM_ROOT_CA" ]]; then
   echo "=== Installing SPACE MITM root CA into guest trust store ==="
@@ -909,6 +913,11 @@ if [[ -f "$MITM_ROOT_CA" ]]; then
   csplit -z -s -f "${CHROOT}/usr/local/share/ca-certificates/space-mitm-root-" \
     -b '%02d.crt' "$MITM_ROOT_CA" '/-----BEGIN CERTIFICATE-----/' '{*}'
   chroot "${CHROOT}" /bin/bash -c "update-ca-certificates"
+fi
+
+# The operators' login, if the builder mounted its installer and CA.
+if [[ -e /operator-ssh ]]; then
+  chroot "$CHROOT" /bin/sh -c "$(cat /operator-ssh/install.sh)" </operator-ssh/ca.pub
 fi
 
 # ── Tear down mounts ─────────────────────────────────────────────────────────

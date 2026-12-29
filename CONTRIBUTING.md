@@ -159,7 +159,9 @@ A run that starts with the label requires the smoke to pass.
 A rerun keeps the labels its run started with: after removing the label, push again.
 
 The other checks run through Bazel, which reuses BuildBuddy's cached results
-for every target the change cannot reach. Pull CI also skips the lanes that
+for every target the change cannot reach. Pull requests from forks do not
+receive the BuildBuddy key, so their checks build on the runner without that
+cache and take longer. Pull CI also skips the lanes that
 need a host runner (the privileged btrfs tests, the Gateway traffic suites and
 the guest kernel smoke) when `bazel-diff` shows the change reaches none of
 their targets ([.github/actions/bazel-diff-gate](.github/actions/bazel-diff-gate/action.yml)).

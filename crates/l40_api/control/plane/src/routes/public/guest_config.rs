@@ -387,12 +387,14 @@ async fn load_sandbox_guest_config(
     let effective = row.effective(PrivilegeElevation::Enabled, None);
     let generation = u64::try_from(row.generation).unwrap_or_default();
     let applied_generation = u64::try_from(row.applied_generation).unwrap_or_default();
+    let confinement_level = row.confinement_level();
     let (ssh_host_key_public, ssh_host_key_fingerprint) = row
         .guest_capabilities
         .map(|caps| (caps.ssh_host_key_public, caps.ssh_host_key_fingerprint))
         .unwrap_or((None, None));
 
     Ok(SandboxGuestConfigResponse {
+        confinement_level,
         effective,
         sandbox_override: row.sandbox_override,
         template_default: row.template_config,

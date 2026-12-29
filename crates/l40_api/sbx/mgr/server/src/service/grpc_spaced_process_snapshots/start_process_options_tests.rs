@@ -20,6 +20,17 @@ fn populated_request() -> spaced_ops::StartRequest {
             size: Some(spaced_ops::PtySize { rows: 24, cols: 80 }),
         }),
         clean_env: true,
+        confinement: Some(spaced_ops::LaunchConfinement {
+            expected: Some(spaced_ops::ConfinementAck {
+                generation: 7,
+                service_generation: "guest".into(),
+                level: spaced_ops::ConfinementLevel::Landlock as i32,
+            }),
+            limits: Some(spaced_ops::ConfinementProfile {
+                read_only: vec!["/workspace".into()],
+                ..Default::default()
+            }),
+        }),
         process_id: Some("assigned-proc".into()),
     }
 }
@@ -58,6 +69,7 @@ fn start_process_options_carries_every_request_field() {
     assert_eq!(options.stdin, request.stdin);
     assert_eq!(options.pty, request.pty);
     assert_eq!(options.clean_env, request.clean_env);
+    assert_eq!(options.confinement, request.confinement);
     assert_eq!(
         options
             .process_id

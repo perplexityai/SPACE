@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 
+use pplx_space_k8s_ids::PodUid;
 use pplx_space_node_model::SubstrateKind;
 use pplx_space_postgres_pool::{Db, DbError};
 use pplx_space_sandbox_model::{SandboxId, SandboxLifecycle};
@@ -42,8 +43,8 @@ impl SandboxStore for SandboxDbStore {
     /// One lookup over the owning `sandboxes` rows, with their
     /// active execution (the adoption fence) and the execution rows the
     /// backup fence reads for each pod's generation. Read-only: the
-    /// reaper's only mutation is the pod delete, and it only ever deletes
-    /// provably-superseded pods, so no lock is needed here.
+    /// reaper's only mutation is the pod delete, and it only ever deletes a pod
+    /// no restore can adopt, so no lock is needed here.
     ///
     /// Every row but a tombstone is returned — a non-Kubernetes or
     /// unrecognized-lifecycle row as [`RowLifecycle::Unrecognized`], so it is
@@ -86,5 +87,24 @@ impl SandboxStore for SandboxDbStore {
             }
         }
         Ok(states)
+    }
+
+    /// Two reads in one read-only snapshot, so the capture chosen and the
+    /// evidence about it can't straddle a concurrent write.
+    async fn retired_pod_is_backed_up(
+        &self,
+        sandbox_id: SandboxId,
+        generation: i64,
+        pod_uid: &PodUid,
+    ) -> Result<bool, DbError> {
+        let mut tx = self.db.begin_snapshot().await?;
+        pplx_space_sandbox_store::retired_pod_backup::retired_pod_is_backed_up(
+            &mut tx,
+            sandbox_id,
+            generation,
+            pod_uid.as_str(),
+        )
+        .await
+        .map_err(|pplx_space_sandbox_store::SandboxStoreError::Database(error)| error)
     }
 }

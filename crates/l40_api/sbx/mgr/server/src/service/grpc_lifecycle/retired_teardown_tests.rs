@@ -22,7 +22,6 @@ use crate::service::tests::service_tests::{
 use crate::snapshot_upload_jobs::RegistrationProbe;
 use crate::state::SandboxState;
 pub(crate) use cluster_api_stub_tests::answer;
-pub(crate) use cluster_api_stub_tests::with_cluster_api;
 pub(super) use cluster_api_stub_tests::{
     FinalizedBackup, answer_later, begun_attempts, finalized_backups, record_begun_attempt,
     record_finalized_backup,
@@ -30,6 +29,7 @@ pub(super) use cluster_api_stub_tests::{
 use cluster_api_stub_tests::{
     RETIRING, RetiringClusterApi, admitted_registrations, bound_upload_payload,
 };
+pub(crate) use cluster_api_stub_tests::{with_cluster_api, with_cluster_api_suspending_as};
 
 const GENERATION: i64 = 7;
 

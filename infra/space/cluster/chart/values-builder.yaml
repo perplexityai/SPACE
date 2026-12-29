@@ -47,8 +47,10 @@ space-node-api-local:
   serviceName: space-builder-node-api
   buildManagerEndpoint: https://space-builder-build-manager:9900
   # The builder's TokenReview allowlists, which replace the worker's
-  # (values.yaml), as the same file sets them; without the template-build
-  # grant every BuildTemplate call would be refused.
+  # (values.yaml), as the same file sets them. With an empty template-build
+  # list the builder node-api does not start. An account on that list also
+  # needs the system or tenant grant below for the build RPCs (BuildTemplate,
+  # GetBuildTemplateStatus, UploadBuildBlob).
   auth:
     SPACE_NODE_API_AUTH_ALLOWED_SERVICE_ACCOUNTS:
       - space-api

@@ -10,8 +10,10 @@ space_rust_library(
     srcs = [
         "src/contained_copy.rs",
         "src/lib.rs",
+        "src/same_mount.rs",
     ],
     aliases = {
+        "//crates/l10_foundation/procfs:lib": "pplx_space_procfs",
         "//crates/l10_foundation/reflink:lib": "pplx_space_reflink",
     },
     crate_features = ["default"],
@@ -25,7 +27,10 @@ space_rust_library(
         "@crates//:nix-0.31.3",
         "@crates//:thiserror-2.0.20",
         "@crates//:tracing-0.1.44",
-    ],
+    ] + select({
+        "@platforms//os:linux": ["//crates/l10_foundation/procfs:lib"],
+        "//conditions:default": [],
+    }),
 )
 
 space_rust_test(
@@ -34,9 +39,14 @@ space_rust_test(
         "src/contained_copy.rs",
         "src/contained_copy/tests.rs",
         "src/lib.rs",
+        "src/same_mount.rs",
+        "src/same_mount/tests.rs",
+        "src/same_mount/tests/mounts.rs",
     ],
     aliases = {
+        "//crates/l10_foundation/procfs:lib": "pplx_space_procfs",
         "//crates/l10_foundation/reflink:lib": "pplx_space_reflink",
+        "//crates/test_support/test/env:lib": "pplx_space_test_env",
     },
     crate_features = ["default"],
     crate_name = "pplx_space_nofollow_fs",
@@ -49,13 +59,17 @@ space_rust_test(
     visibility = ["//visibility:public"],
     deps = [
         "//crates/l10_foundation/reflink:lib",
+        "//crates/test_support/test/env:lib",
         "@crates//:libc-0.2.189",
         "@crates//:nix-0.31.3",
         "@crates//:tempfile-3.27.0",
         "@crates//:thiserror-2.0.20",
         "@crates//:tracing-0.1.44",
     ] + select({
-        "@platforms//os:linux": ["@crates//:rustix-1.1.6"],
+        "@platforms//os:linux": [
+            "//crates/l10_foundation/procfs:lib",
+            "@crates//:rustix-1.1.6",
+        ],
         "//conditions:default": [],
     }),
 )

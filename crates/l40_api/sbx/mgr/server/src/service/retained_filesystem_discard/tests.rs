@@ -207,7 +207,7 @@ fn stranded_teardown(
     let probe = Arc::clone(&runtime_live);
     let fallible_live = Arc::clone(&runtime_live);
     let fallible_unreadable = Arc::clone(&runtime_unreadable);
-    let service = SandboxManagerService::new_with_options(
+    let mut service = SandboxManagerService::new_with_options(
         conn,
         crate::service::SandboxManagerServiceOptions {
             sandbox_runtime_live: Arc::new(move |_| {
@@ -223,6 +223,9 @@ fn stranded_teardown(
             ..crate::service::SandboxManagerServiceOptions::for_test()
         },
     );
+    // The constructor reads the setting from the environment.
+    service.discard_attempt_window =
+        crate::service::suspend_snapshot_publication::SUSPEND_ATTEMPT_RECOVERY_WINDOW;
     service
         .recover_prelaunch_startup_states_in(cache.path(), &Default::default())
         .unwrap();
@@ -430,7 +433,7 @@ async fn a_discard_delete_refuses_every_other_row_and_caller() {
 }
 
 /// A discard can't race a capture that may still finish: it refuses while the
-/// row's suspend attempt is inside its recovery window, while a backup upload
+/// row's suspend attempt is inside the discard window, while a backup upload
 /// of its artifacts is pending or being admitted, while its runtime is live,
 /// and while its liveness can't be read, and leaves the row quarantined. Past all of them
 /// it's admitted.
@@ -509,6 +512,14 @@ async fn a_discard_delete_refuses_while_a_capture_may_still_finish() {
             .await
             .expect_err("a discard waits for a capture that may still finish");
         assert_eq!(error.code(), tonic::Code::FailedPrecondition, "{open:?}");
+        if matches!(open, Open::AttemptWindow) {
+            // The operator reads when to retry from the refusal.
+            assert!(
+                error.message().contains("inside the discard window: ")
+                    && error.message().contains(" s remain of 21600 s"),
+                "{error:?}"
+            );
+        }
         assert_eq!(
             stranded.service.lookup_sandbox(&id).unwrap().state,
             SandboxStatus::from(SandboxState::Quarantined),
@@ -644,22 +655,85 @@ async fn a_delete_across_versions_without_the_discard_field_still_refuses_the_on
     drain(service).await;
 }
 
-/// The discard's window is the six-hour recovery window unless a test-hooks
-/// build is given a shorter one; anything unparsable keeps the full window.
+/// Unset, empty and unparsable values keep the six-hour recovery window; a
+/// whole number of seconds, 0 included, replaces it.
 #[test]
-fn a_discard_waits_out_the_recovery_window_unless_a_test_hook_shortens_it() {
+fn the_discard_window_is_the_recovery_window_unless_configured() {
     let full = crate::service::suspend_snapshot_publication::SUSPEND_ATTEMPT_RECOVERY_WINDOW;
-    assert_eq!(discard_attempt_window_from(None), full);
-    assert_eq!(discard_attempt_window_from(Some("not-a-number")), full);
-    assert_eq!(
-        discard_attempt_window_from(Some(" 60 ")),
-        Duration::from_secs(60)
-    );
+    for (value, expected) in [
+        (None, full),
+        (Some(""), full),
+        (Some("not-a-number"), full),
+        (Some("-1"), full),
+        (Some(" 60 "), Duration::from_secs(60)),
+        (Some("0"), Duration::ZERO),
+    ] {
+        assert_eq!(
+            discard_attempt_window(value.map(std::ffi::OsStr::new)),
+            expected,
+            "{value:?}"
+        );
+    }
     let window = Duration::from_secs(60);
-    assert!(attempt_inside_window(1_000, 1_059, window));
-    assert!(!attempt_inside_window(1_000, 1_060, window));
-    assert!(
-        attempt_inside_window(1_000, 900, window),
-        "a backward clock stays inside"
+    for (now, remaining) in [
+        (1_000, Some(60)),
+        (1_059, Some(1)),
+        (1_060, None),
+        (2_000, None),
+    ] {
+        assert_eq!(
+            attempt_window_remaining(1_000, now, window),
+            remaining.map(Duration::from_secs),
+            "{now}"
+        );
+    }
+    assert_eq!(
+        attempt_window_remaining(1_000, 900, window),
+        Some(Duration::from_secs(160)),
+        "a backward clock stays inside until it catches up"
     );
+    for now in [1_000, 900] {
+        assert_eq!(
+            attempt_window_remaining(1_000, now, Duration::ZERO),
+            None,
+            "a zero window doesn't wait, even after a backward clock: {now}"
+        );
+    }
+}
+
+/// With no window, a discard erases a sandbox quarantined moments ago, but
+/// still refuses one whose runtime is live.
+#[tokio::test]
+async fn a_zero_window_discards_at_once_and_keeps_the_other_checks() {
+    for runtime_live in [false, true] {
+        let sandbox_id = SandboxId::new();
+        let id = sandbox_id.to_string();
+        let mut stranded = stranded_teardown(
+            sandbox_id,
+            ExecutionGeneration::new(5).unwrap(),
+            Quarantine::StartupRecovery,
+            AttemptWindow::Open,
+        );
+        stranded.service.discard_attempt_window = Duration::ZERO;
+        stranded
+            .runtime_live
+            .store(runtime_live, std::sync::atomic::Ordering::SeqCst);
+
+        let discarded = stranded
+            .service
+            .delete(internal_request(discard_request(&id, REASON)))
+            .await;
+        if runtime_live {
+            let refused = discarded.expect_err("a live runtime still refuses the discard");
+            assert_eq!(refused.code(), tonic::Code::FailedPrecondition);
+            assert_eq!(
+                stranded.service.lookup_sandbox(&id).unwrap().state,
+                SandboxStatus::from(SandboxState::Quarantined)
+            );
+        } else {
+            let deleted = discarded.expect("the discard is admitted at once");
+            assert_eq!(deleted.into_inner().deleted_ids, vec![id]);
+        }
+        drain(stranded.service).await;
+    }
 }

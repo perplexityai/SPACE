@@ -14,6 +14,7 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use tonic::Status;
 
@@ -31,6 +32,9 @@ pub(super) struct WriteTarget {
 /// renames it over the destination, [`Self::discard`] or dropping it removes
 /// it.
 pub(super) struct Replacement {
+    // RPC-only paths refer to /proc/self/fd/N. Every blocking operation
+    // using either name must hold the directory, even after cancellation.
+    parent: Option<Arc<std::fs::File>>,
     temporary: PathBuf,
     destination: PathBuf,
     /// The existing destination, opened for writing: the proof that it may be
@@ -52,8 +56,10 @@ impl Drop for Replacement {
             return;
         }
         let temporary = std::mem::take(&mut self.temporary);
+        let parent = self.parent.take();
         let operation = self.tasks.token();
         let remove = move || {
+            let _parent = parent;
             let _operation = operation;
             if let Err(error) = std::fs::remove_file(&temporary) {
                 tracing::debug!(%error, "failed to remove an abandoned write's temporary file");
@@ -72,7 +78,12 @@ impl Replacement {
     pub(super) async fn discard(mut self) {
         self.settled = true;
         let temporary = std::mem::take(&mut self.temporary);
-        let removed = tokio::task::spawn_blocking(move || std::fs::remove_file(&temporary)).await;
+        let parent = self.parent.take();
+        let removed = tokio::task::spawn_blocking(move || {
+            let _parent = parent;
+            std::fs::remove_file(&temporary)
+        })
+        .await;
         if let Ok(Err(error)) = removed {
             tracing::debug!(%error, "failed to remove an interrupted write's temporary file");
         }
@@ -88,7 +99,9 @@ impl Replacement {
             .transpose()
             .map_err(map_io_error)?;
         let upload = self.upload.try_clone().map_err(map_io_error)?;
+        let parent = self.parent.clone();
         let replaced = tokio::task::spawn_blocking(move || {
+            let _parent = parent;
             match std::fs::rename(&temporary, &destination) {
                 // Neither the temporary file nor the rename is synced: the
                 // rename publishes the complete file atomically, and the
@@ -168,34 +181,56 @@ pub(super) async fn open_write_target(
     append: bool,
     owner_uid: u32,
     tasks: tokio_util::task::TaskTracker,
+    resolution: crate::filesystem::Resolution,
 ) -> Result<WriteTarget, Status> {
-    if !append {
-        let target = destination.clone();
-        let replacement =
-            tokio::task::spawn_blocking(move || open_replacement(target, owner_uid, tasks))
-                .await
-                .map_err(|error| Status::internal(format!("file open task failed: {error}")))?
-                .map_err(map_io_error)?;
-        if let Some((file, replacement)) = replacement {
+    #[cfg(target_os = "linux")]
+    use crate::filesystem::Resolution;
+    use std::os::unix::fs::OpenOptionsExt;
+    tokio::task::spawn_blocking(move || -> io::Result<_> {
+        let (destination, parent) = match resolution {
+            #[cfg(target_os = "linux")]
+            Resolution::NoSymlinks => {
+                use rustix::fs::OFlags;
+                use std::os::fd::AsRawFd;
+                let (Some(directory), Some(name)) = (destination.parent(), destination.file_name())
+                else {
+                    return Err(io::Error::from_raw_os_error(libc::EACCES));
+                };
+                // Pin all ancestors in one lookup. All final opens use
+                // O_NOFOLLOW and rename operates on the entry itself.
+                let dir = crate::filesystem::open_without_symlinks(
+                    directory,
+                    OFlags::PATH | OFlags::DIRECTORY,
+                )?;
+                let target = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd())).join(name);
+                (target, Some(Arc::new(dir)))
+            }
+            _ => (destination, None),
+        };
+        if !append
+            && let Some((file, replacement)) =
+                open_replacement(destination.clone(), owner_uid, tasks, parent.clone())?
+        {
             return Ok(WriteTarget {
                 file: tokio::fs::File::from_std(file),
                 replacement: Some(replacement),
             });
         }
-    }
-    let mut options = tokio::fs::OpenOptions::new();
-    options.create(true).write(true);
-    options.custom_flags(libc::O_NOFOLLOW);
-    if append {
-        options.append(true);
-    } else {
-        options.truncate(true);
-    }
-    let file = options.open(&destination).await.map_err(map_io_error)?;
-    Ok(WriteTarget {
-        file,
-        replacement: None,
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .append(append)
+            .truncate(!append)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(destination)?;
+        Ok(WriteTarget {
+            file: tokio::fs::File::from_std(file),
+            replacement: None,
+        })
     })
+    .await
+    .map_err(|error| Status::internal(format!("file open task failed: {error}")))?
+    .map_err(map_io_error)
 }
 
 /// Create the temporary file for an overwrite, or `None` to write in place.
@@ -207,6 +242,7 @@ fn open_replacement(
     destination: PathBuf,
     owner_uid: u32,
     tasks: tokio_util::task::TaskTracker,
+    pinned_parent: Option<Arc<std::fs::File>>,
 ) -> io::Result<Option<(std::fs::File, Replacement)>> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
     let metadata = match std::fs::symlink_metadata(&destination) {
@@ -270,6 +306,7 @@ fn open_replacement(
     // The guard owns the temporary file before anything else can fail, so
     // that every failure from here on removes it.
     let replacement = Replacement {
+        parent: pinned_parent,
         temporary,
         destination,
         existing,
