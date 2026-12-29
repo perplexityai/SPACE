@@ -4,13 +4,13 @@ This package builds the SPACE Firecracker guest seed rootfs (`//bazel/seed:rootf
 
 ## Downstream Consumption
 
-Other Bzlmod modules can build `@space//bazel/seed:rootfs`, `:base_rootfs`, `:seed_manifest` and the e2fsprogs aliases. The `rules_distroless` apt proxy for `seed_resolute_apt` is a non-dev dependency, and `//bazel:downstream_load_guard_test` keeps `//bazel/seed` free of dev-only loads. The OCI image (`//bazel/seed/image`) and the tests (`//bazel/seed/tests`) stay root-only. SPACE's `rules_distroless` `archive_override` applies only when SPACE is the root module, so consumers must provide their own `rules_distroless` override (0.11.2 is not on BCR).
+Other Bzlmod modules can build `@space//bazel/seed:rootfs`, `:base_rootfs`, `:rootfs_tar`, `:base_rootfs_tar`, `:seed_manifest` and the e2fsprogs aliases. The `perplexity_rules_distroless` apt proxy for `seed_resolute_apt` is a non-dev dependency, and `//bazel:downstream_load_guard_test` keeps `//bazel/seed` free of dev-only loads. The OCI image (`//bazel/seed/image`) and the tests (`//bazel/seed/tests`) stay root-only. SPACE's `perplexity_rules_distroless` `archive_override` applies only when SPACE is the root module, so consumers must copy that override into their own `MODULE.bazel` until the module is in the Bazel Central Registry.
 
-`:rootfs` and `:seed_manifest` also compile the guest Rust binaries. SPACE registers its toolchains as dev dependencies, and Bazel honors `inject_repo` only in the root module, so the consumer must provide both. `:base_rootfs` and the e2fsprogs aliases do not need this:
+`:rootfs`, `:rootfs_tar` and `:seed_manifest` also compile the guest Rust binaries. SPACE registers its toolchains as dev dependencies, and Bazel honors `inject_repo` only in the root module, so the consumer must provide both. `:base_rootfs`, `:base_rootfs_tar` and the e2fsprogs aliases do not need this:
 
 ```starlark
 bazel_dep(name = "rules_rs", version = "0.1.0")
-bazel_dep(name = "aws-lc", version = "5.1.0.bcr.2")
+bazel_dep(name = "aws-lc", version = "5.1.0.bcr.3")
 bazel_dep(name = "llvm", version = "0.8.26")
 
 rust = use_extension("@rules_rs//rs/toolchains:module_extension.bzl", "toolchains")
@@ -40,6 +40,8 @@ SPACE's `.bazelrc` does not apply to consumers either, so a plain build compiles
 bazel build -c opt --@space//bazel/core:release_features=true @space//bazel/seed:rootfs
 ```
 
+To add layers before packing a filesystem, use the tarballs instead of the ext4 images: `:base_rootfs_tar` holds the `:base_rootfs` tree and `:rootfs_tar` holds the `:rootfs` tree. Both keep numeric ownership, setuid/setgid bits, hard links and `/dev/vsock`, and give every member the same fixed mtime. Unpacking them with ownership and the device node requires root; `mke2fs -d` built with libarchive can read a tarball unprivileged.
+
 ## Two-Stage Seed Architecture
 
 Seed creation is split into a cacheable build-time stage and an unprivileged runtime finalization stage so the base ext4 image contains zero per-cluster secrets and can be built once and shared across environments.
@@ -48,16 +50,17 @@ Seed creation is split into a cacheable build-time stage and an unprivileged run
 
 `bazel build //bazel/seed:rootfs` produces `bazel-bin/bazel/seed/rootfs.ext4` (build `//bazel/seed:seed_manifest` to produce the matching `rootfs.ext4.sha256` digest file and `seed-manifest.json`):
 
-1. Extracts `@seed_resolute_apt//:flat` (Ubuntu 26.04 `resolute` packages from `rules_distroless`) with `usrmerge` normalization (`/bin`, `/sbin`, `/lib`, `/lib64` normalized under `/usr/*`).
-2. Installs the Bazel-built guest binaries (`//crates/l50_app/spaced/guest/cli:spaced` and `//crates/l50_app/spaced/guest/svc:spaced-svc`), CA certificate bundle (`:seed_cacerts`), and synthesized Debian `postinst` / SPACE systemd configuration (`/etc/passwd`, `/etc/group`, `/etc/shadow`, `/etc/gshadow`, PAM, OpenSSH, `space.target`, `spaced.service`, `ssh.socket`).
-3. Populates the ext4 filesystem unprivileged via upstream BCR `e2fsprogs@1.47.4.bcr.1` (`mke2fs -d`, `debugfs -w`, `e2fsck -fn`, `tune2fs -T`, `resize2fs -M`, +100 MiB headroom resize, and final `e2fsck -fn`).
+1. Extracts `@seed_resolute_apt//:rootfs` (Ubuntu 26.04 `resolute` packages from `perplexity_rules_distroless`) with `usrmerge` normalization (`/bin`, `/sbin`, `/lib`, `/lib64` normalized under `/usr/*`).
+   It then writes `/var/lib/dpkg` from `:dpkg_database`, which registers every unpacked package, including transitive dependencies, with its file list, checksums, conffiles, maintainer scripts and trigger interests, so APT and dpkg in the guest can install, upgrade and remove packages against the seed.
+2. Installs the Bazel-built guest binaries (`//crates/l50_app/spaced/guest/cli:spaced` and `//crates/l50_app/spaced/guest/svc:spaced-svc`), CA certificate bundle (`:seed_cacerts`), and synthesized Debian `postinst` / SPACE systemd configuration (`/etc/passwd`, `/etc/group`, `/etc/shadow`, `/etc/gshadow`, PAM, OpenSSH, `space.target`, `spaced.service`).
+3. Populates the ext4 filesystem unprivileged via upstream BCR `e2fsprogs@1.47.4.bcr.2` (`mke2fs -d`, `debugfs -w`, `e2fsck -fn`, `tune2fs -T`, `resize2fs -M`, +100 MiB headroom resize, and final `e2fsck -fn`).
 
 ### Stage 2: Runtime Finalization (Per-Cluster, Unprivileged)
 
-Cluster-specific secrets and metadata are injected at runtime using `debugfs -w` (again without root or loop-mounts):
+Cluster-specific files and metadata are added at runtime, without root or loop mounts:
 
-- **Kind systemtests (`infra/space/kind/scripts/build-seed.sh`)**: When `SPACE_KIND_PREBUILT_SEED_ROOTFS` is set (wired automatically by `//bazel/systemtest/plugin`), copies the prebuilt `rootfs.ext4`, injects the per-devbox sandbox SSH public key (reused across builds sharing `HOME`, not rotated per run) into `/root/.ssh/authorized_keys` and `/home/user/.ssh/authorized_keys` via `debugfs -w`, verifies with `e2fsck -fn`, and writes `metadata.json` and `manifest.json`.
-- **Build Manager (`crates/l40_api/build/mgr/engine/scripts/build-seed.sh`)**: When `SPACE_SEED_PREBUILT_ROOTFS` and `SPACE_SEED_PREBUILT_ROOTFS_SHA256` are set, verifies the base image SHA-256, injects the cluster SSH public key, optional MITM root CA certificate (with OpenSSL hash symlinks in `/etc/ssl/certs`), and `/etc/space/build-git-sha` (injected only when at least one configured SHA source file is nonempty; otherwise omitted without failing the build) via `debugfs -w`, runs `e2fsck -fn`, and emits schema v2 `metadata.json`.
+- **Kind systemtests (`infra/space/kind/scripts/build-seed.sh`)**: When `SPACE_KIND_PREBUILT_SEED_ROOTFS` is set (wired automatically by `//bazel/systemtest/plugin`), copies the prebuilt `rootfs.ext4`, removes SSH keys and adds the [operators' login](../../docs/operator-ssh.md) via `debugfs -w`, verifies with `e2fsck -fn`, and writes `metadata.json` and `manifest.json`.
+- **Build Manager (`crates/l40_api/build/mgr/engine/scripts/build-seed.sh`)**: When `SPACE_SEED_PREBUILT_ROOTFS` and `SPACE_SEED_PREBUILT_ROOTFS_SHA256` are set, verifies the base image SHA-256, removes SSH keys, injects the operators' login when it has a CA, the optional MITM root CA certificate (with OpenSSL hash symlinks in `/etc/ssl/certs`), and `/etc/space/build-git-sha` (injected only when at least one configured SHA source file is nonempty; otherwise omitted without failing the build) via `debugfs -w`, runs `e2fsck -fn`, and emits schema v2 `metadata.json`.
 
 ## Standalone Bazel-Only Immutable Seed OCI Flow (Zero Stage 2)
 
@@ -71,17 +74,17 @@ For deployments that eliminate Stage 2 `debugfs` mutation altogether, `//bazel/s
 To consume the immutable seed rootfs in `build-manager` with zero Stage 2 `debugfs` mutation:
 
 1. Extract `rootfs.ext4` (and verify against `rootfs.ext4.sha256` / `seed-manifest.json`) from `//bazel/seed/image:seed_rootfs_image` or `:rootfs`.
-2. Run `build-manager` with `SPACE_SEED_PREBUILT_IMMUTABLE=1`, `SPACE_BUILDER_TRANSPORT=spaced`, and (when live MITM CA injection is desired) `SPACE_BUILDER_INJECT_MITM_CA=1`, setting `SPACE_SEED_PREBUILT_ROOTFS` to the immutable image path and `SPACE_SEED_PREBUILT_ROOTFS_SHA256` to its 64-character lowercase hexadecimal SHA-256 digest (not an image path, checksum-file path, or checksum-file contents). When `SPACE_BUILDER_INJECT_MITM_CA=1` is enabled, a PEM CA bundle must be mounted at `/space/etc/space-mitm/root-ca.pem` (overrideable via `SPACE_SEED_MITM_ROOT_CA_MOUNT`); missing bundles fail `ConfigureGuest` with a configuration error.
+2. Run `build-manager` with `SPACE_SEED_PREBUILT_IMMUTABLE=1` and (when live MITM CA injection is desired) `SPACE_BUILDER_INJECT_MITM_CA=1`, setting `SPACE_SEED_PREBUILT_ROOTFS` to the immutable image path and `SPACE_SEED_PREBUILT_ROOTFS_SHA256` to its 64-character lowercase hexadecimal SHA-256 digest (not an image path, checksum-file path, or checksum-file contents). When `SPACE_BUILDER_INJECT_MITM_CA=1` is enabled, a PEM CA bundle must be mounted at `/space/etc/space-mitm/root-ca.pem` (overrideable via `SPACE_SEED_MITM_ROOT_CA_MOUNT`); missing bundles fail `ConfigureGuest` with a configuration error.
 3. These prebuilt-seed settings apply to `FromScratch` builds: submit a `FromScratch` build, register its resulting template, and then select that registered template as the base for subsequent `FromTemplate` builds.
 4. In this mode, immutable `FromScratch` staging performs no `debugfs` writes; read-only admission (`inspect_immutable_prebuilt_seed`) still requires `debugfs` to be installed or selected through `SPACE_SEED_DEBUGFS`. On a subsequent `FromTemplate` build using that registered template as its base, `build-manager` boots the immutable seed directly over the `spaced` vsock transport and, when `SPACE_BUILDER_INJECT_MITM_CA=1` is set, injects the MITM root CA live into the running guest during `ConfigureGuest`.
 
-## How `apt.install` Is Hermetic
+## How the Package Set Is Hermetic
 
 The guest Ubuntu package graph is fully pinned and verified by Bazel:
 
-- **Frozen archive snapshot**: `MODULE.bazel` defines the `seed_resolute_apt` `apt.install` dependency set against a dated snapshot (`https://snapshot.ubuntu.com/ubuntu/20260908T000000Z`) covering `resolute`, `resolute-updates`, and `resolute-security` (`amd64`). The snapshot date tracks the minimal cloud image date in `templates/firecracker/recipes/seed.toml`; move both together.
-- **Transitive lockfile pinning**: `MODULE.bazel.lock` embeds the complete `lock_content` resolved by `rules_distroless`, pinning every `Packages` index and every direct and transitive `.deb` package by exact version, URL, byte size, and SHA-256 digest. Bazel verifies these digests under `--lockfile_mode=error` and caches fetched `.deb` repos in `--repo_contents_cache`.
-- **Updating or adding packages**: Edit the `packages` list (or snapshot URI) under `seed_resolute_apt` in `MODULE.bazel`, then refresh `MODULE.bazel.lock` (for example with `bazel mod deps --lockfile_mode=update` or `bazel build //bazel/seed:rootfs --lockfile_mode=update`) and run `bazel test //bazel/seed/...`.
+- **Frozen archive snapshot**: [`seed_resolute_apt.yaml`](seed_resolute_apt.yaml) lists the packages to install from a dated snapshot (`https://snapshot.ubuntu.com/ubuntu/20260908T000000Z`) covering `resolute`, `resolute-updates`, and `resolute-security` (`amd64` and `arm64`). The snapshot date tracks the minimal cloud image date in `templates/firecracker/recipes/seed.toml`; move both together.
+- **Transitive pinning in the lockfile**: [`seed_resolute_apt.lock.json`](seed_resolute_apt.lock.json) lists every direct and transitive package with its exact version, URL and SHA-256 digest. Builds read only the lockfile, so nothing is resolved at build time, and Bazel verifies each `.deb` against its digest.
+- **Updating or adding packages**: Edit `seed_resolute_apt.yaml`, run `bazel run @seed_resolute_apt//:lock` to refresh the lockfile, then run `bazel test //bazel/seed/...`. `bazel run @seed_resolute_apt//:lock -- --check` reports a stale lockfile without changing it.
 
 ## Why Legacy `rootfs-builder.sh` Required Privileged Loop-Mounts
 
@@ -89,7 +92,7 @@ The legacy seed builder (`templates/firecracker/seed/rootfs-builder.sh`) was ori
 
 That path required privileged kernel loop-mounts (`mount -o loop`) and GNU `tar` copy-in because older host `e2fsprogs` versions hit inline-symlink corruption bugs under `mke2fs -d` when `inline_data` was enabled ([tytso/e2fsprogs#295](https://github.com/tytso/e2fsprogs/issues/295)).
 
-`//bazel/seed:rootfs` removes both constraints: packages are assembled declaratively by Bazel from pinned `.deb` archives, and ext4 creation, ownership/mode fixups, device node creation (`/dev/vsock`), shrinking, resizing, and checking run completely unprivileged using upstream BCR `e2fsprogs@1.47.4.bcr.1` (`@e2fsprogs//:{mkfs.ext4,debugfs,e2fsck,resize2fs,dumpe2fs,tune2fs}`).
+`//bazel/seed:rootfs` removes both constraints: packages are assembled declaratively by Bazel from pinned `.deb` archives, and ext4 creation, ownership/mode fixups, device node creation (`/dev/vsock`), shrinking, resizing, and checking run completely unprivileged using upstream BCR `e2fsprogs@1.47.4.bcr.2` (`@e2fsprogs//:{mkfs.ext4,debugfs,e2fsck,resize2fs,dumpe2fs,tune2fs}`).
 
 ## Determinism and Hermeticity Invariants
 
@@ -104,4 +107,4 @@ Building byte-identical ext4 images across hosts and RBE workers required enforc
 
 ### Known Limitations
 
-- `rules_distroless`'s `:flat` tar archive extracts package payloads and dpkg status metadata but omits per-package `/var/lib/dpkg/info/<pkg>.list` files. Most runtime tools and `apt-get install` of new packages are unaffected, though tools that inspect installed file lists via `dpkg -L` for pre-installed base packages will not see those `.list` entries until a follow-up populates them.
+- The seed's packages are unpacked without dpkg, so their maintainer scripts never run. `:dpkg_database` records them as configured, and the rootfs builder synthesizes the users, groups, alternatives and units those scripts would have created.

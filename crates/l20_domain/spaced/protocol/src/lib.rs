@@ -91,6 +91,7 @@ pub fn allowed_guest_operations(
             LoopbackForward,
             InteractiveProcessControl,
             GuestConfig,
+            ProcessConfinement,
         ],
         QualifiedGuestAgent::WindowsV1 => {
             &[Process, Files, Flush, Resume, InteractiveProcessControl]
@@ -104,7 +105,7 @@ pub fn allowed_guest_settings(
     use pplx_space_execution_spec::guest_image::QualifiedGuestAgent;
     use pplx_space_spaced_guest_protocol::proto::platform::GuestSetting::*;
     match agent {
-        QualifiedGuestAgent::LinuxV1 => &[PrivilegeElevation],
+        QualifiedGuestAgent::LinuxV1 => &[PrivilegeElevation, Confinement],
         QualifiedGuestAgent::Absent | QualifiedGuestAgent::WindowsV1 => &[],
     }
 }

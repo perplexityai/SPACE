@@ -25,9 +25,11 @@ from space_smoke.capabilities import HeldProcesses, NodeServiceContainer
 from space_smoke.execution_environment import Judge
 from space_smoke.firewall_rules import (
     ALLOWED_PORT,
+    ATTEMPT_DEADLINE_SECONDS,
     BLOCKED_PORT,
     NODE_CTL,
     NODE_MANAGER,
+    REVISIT_SECONDS,
     TABLE_ABSENT,
     FirewallRulesAssertions,
     FirewallRulesControl,
@@ -68,11 +70,11 @@ REPORT_RESENDS_SECONDS = 45.0
 KILL_SETUP_SECONDS = 15
 # The issuance's lease (60 s) lapses, and the controller retakes it.
 REISSUE_TIMEOUT_SECONDS = 240.0
-# ATTEMPT_DEADLINE (600 s) plus MAX_ATTEMPTS (3) charged revisits.
-WAKE_HELD_TIMEOUT_SECONDS = 720.0
-WAKE_HELD = "the node's trigger stayed held, so it was never asked"
+# ATTEMPT_DEADLINE_SECONDS plus MAX_ATTEMPTS charged revisits and margin.
 MAX_ATTEMPTS = 3
 ATTEMPTS = 3
+WAKE_HELD_TIMEOUT_SECONDS = float(ATTEMPT_DEADLINE_SECONDS + MAX_ATTEMPTS * REVISIT_SECONDS + 90)
+WAKE_HELD = "the node's trigger stayed held, so it was never asked"
 
 
 class _Missed(Exception):

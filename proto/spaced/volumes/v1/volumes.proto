@@ -1,0 +1,41 @@
+syntax = "proto3";
+package space.spaced.volumes.v1;
+
+// Payloads for mounting the block device of a disk slot at a guest path, and
+// for unmounting it. Hops forward them unchanged to the guest service.
+//
+// A refusal or failure is a gRPC status whose `space-error-reason` metadata
+// holds one of the stable `volume-*` reasons. The status message is for
+// people and never contains a guest path.
+
+enum VolumeAccess {
+  VOLUME_ACCESS_UNSPECIFIED = 0;
+  // The file system is mounted read-only.
+  VOLUME_ACCESS_READ = 1;
+  VOLUME_ACCESS_WRITE = 2;
+}
+
+message MountVolumeRequest {
+  // Zero-based index of the disk slot whose block device is mounted.
+  uint32 slot = 1;
+  // Absolute guest path to mount at. The guest creates it when it is missing;
+  // when it exists it must be an empty directory that is not a mount point.
+  string path = 2;
+  VolumeAccess access = 3;
+  // Directory inside the volume to mount instead of its root. Absent mounts
+  // the root.
+  optional string subpath = 4;
+  // UUID of the file system the caller expects on the slot's device. The
+  // guest mounts only a device that carries exactly this file system, and
+  // never creates one.
+  string filesystem_uuid = 5;
+}
+message MountVolumeResponse {}
+
+message UnmountVolumeRequest {
+  // The slot whose device is mounted at `path`. Any other mount at `path` is
+  // left alone.
+  uint32 slot = 1;
+  string path = 2;
+}
+message UnmountVolumeResponse {}

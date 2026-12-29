@@ -766,6 +766,24 @@ pub fn restore_adopt_orphan_or_insert_sandbox_in_transaction(
              applied_network_policy_generation = 0,
              applied_network_policy_source = '',
              applied_network_policy_ref = '',
+             network_policy_override_json = CASE
+                 WHEN sandboxes.network_policy_override_json IS NULL
+                  AND sandboxes.network_policy_generation = 0
+                 THEN excluded.network_policy_override_json
+                 ELSE sandboxes.network_policy_override_json
+             END,
+             network_policy_generation = CASE
+                 WHEN sandboxes.network_policy_override_json IS NULL
+                  AND sandboxes.network_policy_generation = 0
+                 THEN excluded.network_policy_generation
+                 ELSE sandboxes.network_policy_generation
+             END,
+             network_policy_authority = CASE
+                 WHEN sandboxes.network_policy_override_json IS NULL
+                  AND sandboxes.network_policy_generation = 0
+                 THEN excluded.network_policy_authority
+                 ELSE sandboxes.network_policy_authority
+             END,
              auto_lifecycle_authority = excluded.auto_lifecycle_authority,
              restore_origin = excluded.restore_origin,
              restore_phase = excluded.restore_phase,

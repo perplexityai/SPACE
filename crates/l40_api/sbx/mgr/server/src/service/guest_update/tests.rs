@@ -706,6 +706,83 @@ async fn refused_endpoint_attestation_waits_for_a_spaced_host_relaunch() {
 }
 
 #[tokio::test]
+async fn confinement_replay_cannot_reuse_a_previous_execution_or_an_unverified_host() {
+    use crate::service::activation_support::internal_request;
+    use futures_util::FutureExt as _;
+    use pplx_space_guest_config::{GuestConfigV1, SandboxConfinement};
+    let observed = ObservedCaptures::start(|| Status::unavailable("no endpoint proof"));
+    let service = &observed.service;
+    let id = &observed.id;
+    let execution = service
+        .lookup_sandbox(id)
+        .unwrap()
+        .node_execution_id
+        .unwrap();
+    let activation = || {
+        crate::service::activation_support::configure_process_env_for_activation(
+            &service.db,
+            id,
+            &Default::default(),
+            "resume",
+            None,
+        )
+        .now_or_never()
+        .expect("activation must not wait for profile delivery")
+        .unwrap();
+    };
+    let installing = crate::guest_config::lock_sandbox_guest_config(id).await;
+    activation();
+    service
+        .replay_confinement(id, execution)
+        .now_or_never()
+        .expect("no profile must not queue behind the installer")
+        .unwrap();
+    let config = GuestConfigV1 {
+        confinement: Some(SandboxConfinement::default()),
+        ..Default::default()
+    }
+    .for_create_at(std::time::SystemTime::UNIX_EPOCH.into());
+    let json = serde_json::to_string(&config).unwrap();
+    {
+        let conn = service.db_conn().unwrap();
+        assert!(crate::db::guest_config::set_guest_config_desired(&conn, id, &json, 2).unwrap());
+        assert!(
+            crate::db::guest_config::record_guest_config_apply(
+                &conn,
+                id,
+                2,
+                2,
+                "applied",
+                None,
+                Some("old")
+            )
+            .unwrap()
+        );
+    }
+    activation();
+    drop(installing);
+    let stale = service
+        .replay_confinement(id, SandboxActivationAttemptId::new())
+        .await
+        .unwrap_err();
+    assert_eq!(stale.code(), tonic::Code::Aborted);
+    let refused = service.replay_confinement(id, execution).await.unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::Unavailable);
+    let result = service
+        .set_guest_config(internal_request(crate::proto::SetGuestConfigRequest {
+            sandbox_id: id.clone(),
+            generation: 2,
+            config_json: json,
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(result.apply_state, "failed");
+    assert!(result.guest_capabilities_json.is_none());
+    assert!(result.service_generation.is_none());
+}
+
+#[tokio::test]
 async fn unavailable_endpoint_proof_keeps_reconnecting() {
     let observed = ObservedCaptures::start(|| Status::unavailable("node-manager restarting"));
     tokio::time::timeout(Duration::from_secs(3), observed.until(4))

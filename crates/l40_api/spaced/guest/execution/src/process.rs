@@ -379,7 +379,11 @@ impl ProcessLaunch {
         let process_id = self.process_id.clone();
         let launched = self.publish().await;
         operation.complete(match &launched {
-            Ok(_) => Ok(IdempotencyRecord::ProcessStarted { process_id }),
+            Ok(launch) => Ok(IdempotencyRecord::ProcessStarted {
+                instance: Arc::clone(&launch.supervision.record.instance),
+                process_id,
+                scope: launch.supervision.record.scope,
+            }),
             Err(status) => Err(status.clone()),
         });
         launched
@@ -710,7 +714,13 @@ impl Drop for ProcessIdClaim {
     }
 }
 
+type LaunchScope = Option<[u8; 32]>;
+
 struct ProcessRecord {
+    scope: LaunchScope,
+    // Start keys can outlive registry eviction and reuse of a caller's ID.
+    // Keep just this identity alive, not the record or its admission slot.
+    instance: Arc<()>,
     // RPCs can retain a completed record beyond registry eviction.
     _record_slot: OwnedSemaphorePermit,
     started: ProcessEvent,
@@ -734,6 +744,8 @@ impl ProcessRecord {
     ) -> Self {
         let env = std::mem::take(&mut info.env);
         Self {
+            instance: Arc::new(()),
+            scope: reservation.scope,
             _record_slot: reservation.record_slot,
             started,
             info,
@@ -806,6 +818,7 @@ impl ProcessRegistry {
 }
 
 struct ProcessRecordReservation {
+    scope: LaunchScope,
     record_slot: OwnedSemaphorePermit,
     shared_output_slots: Arc<Semaphore>,
     output_budget: ProcessOutputBudget,
@@ -1662,11 +1675,12 @@ impl ProcessRegistry {
             .is_some_and(|entry| entry.record().is_some())
     }
 
-    fn reserve(&self) -> Result<ProcessRecordReservation, Status> {
+    fn reserve(&self, scope: LaunchScope) -> Result<ProcessRecordReservation, Status> {
         loop {
             match self.record_slots.clone().try_acquire_owned() {
                 Ok(record_slot) => {
                     return Ok(ProcessRecordReservation {
+                        scope,
                         record_slot,
                         shared_output_slots: Arc::clone(&self.shared_output_slots),
                         output_budget: self.output_budget,
@@ -1684,20 +1698,32 @@ impl ProcessRegistry {
                 .records
                 .iter()
                 .filter_map(|entry| {
-                    entry
-                        .record()?
-                        .journal
-                        .completed_at()
-                        .map(|completed_at| (entry.key().clone(), completed_at))
+                    let record = entry.record()?;
+                    // A narrower start may recycle its own results, but
+                    // cannot discard another launcher's recovery state.
+                    if scope.is_some() && record.scope != scope {
+                        return None;
+                    }
+                    let at = record.journal.completed_at()?;
+                    Some((entry.key().clone(), Arc::clone(&record.instance), at))
                 })
-                .min_by_key(|(_, completed_at)| *completed_at);
-            let Some((process_id, _)) = completed else {
+                .min_by_key(|(_, _, at)| *at);
+            let Some((process_id, instance, _)) = completed else {
                 return Err(crate::refused(Status::resource_exhausted(
                     PROCESS_CAPACITY_MESSAGE,
                 )));
             };
-            self.records.remove(&process_id);
+            self.remove_instance(&process_id, &instance);
         }
+    }
+
+    // The ID may have been reclaimed and reused since the scan.
+    fn remove_instance(&self, id: &ProcessId, instance: &Arc<()>) {
+        self.records.remove_if(id, |_, entry| {
+            entry
+                .record()
+                .is_some_and(|record| Arc::ptr_eq(instance, &record.instance))
+        });
     }
 
     fn get_record(&self, process_id: &ProcessId) -> Option<Arc<ProcessRecord>> {
@@ -1706,7 +1732,7 @@ impl ProcessRegistry {
             .get(process_id)
             .and_then(|entry| entry.record().cloned())?;
         if record.journal.is_expired() {
-            self.records.remove(process_id);
+            self.remove_instance(process_id, &record.instance);
             return None;
         }
         Some(record)
@@ -1723,10 +1749,14 @@ impl ProcessRegistry {
     fn replay(
         &self,
         process_id: &ProcessId,
+        instance: Option<&Arc<()>>,
         output_cursor: Option<u64>,
         from_oldest_retained: bool,
     ) -> Option<ProcessReplay> {
         let record = self.get_record(process_id)?;
+        if instance.is_some_and(|expected| !Arc::ptr_eq(expected, &record.instance)) {
+            return None;
+        }
         if output_cursor.is_none()
             && let Some(exit) = record.journal.exit()
         {
@@ -1816,7 +1846,7 @@ impl ProcessRegistry {
             .filter_map(|entry| {
                 let record = entry.record()?;
                 if record.journal.is_expired() {
-                    expired.push(entry.key().clone());
+                    expired.push((entry.key().clone(), Arc::clone(&record.instance)));
                     return None;
                 }
                 let Some((exit, ended_at)) = record.journal.ended() else {
@@ -1839,8 +1869,8 @@ impl ProcessRegistry {
                 })
             })
             .collect();
-        for process_id in expired {
-            self.records.remove(&process_id);
+        for (process_id, instance) in expired {
+            self.remove_instance(&process_id, &instance);
         }
         listed
     }
@@ -2294,6 +2324,16 @@ impl Process for ExecutionService {
             pplx_space_spaced_guest_protocol::process_limits::MAX_MESSAGE_BYTES,
         )?;
         let received_at = Instant::now();
+        #[cfg(target_os = "linux")]
+        let limits = self.launch_limits(&mut request)?;
+        #[cfg(not(target_os = "linux"))]
+        if request.get_ref().confinement.is_some() {
+            return Err(Status::failed_precondition("confinement requires Linux"));
+        }
+        #[cfg(target_os = "linux")]
+        let scope = limits.as_ref().map(|limits| limits.id());
+        #[cfg(not(target_os = "linux"))]
+        let scope = None;
         let ingress = request
             .extensions_mut()
             .remove::<pplx_space_common_grpc::RequestPermit>();
@@ -2341,6 +2381,10 @@ impl Process for ExecutionService {
             return Err(process_id_in_use());
         }
         let account_name = user.unwrap_or_else(|| self.inner.default_operation_user.clone());
+        #[cfg(target_os = "linux")]
+        if let Some(rules) = self.active_rules()? {
+            rules.require_user(&account_name)?;
+        }
         let (account, _start_admission) = resolve_process_account(
             self.inner.process_tasks.clone(),
             self.inner.process_payload_slots.clone(),
@@ -2478,22 +2522,28 @@ impl Process for ExecutionService {
             command.stdout(std::process::Stdio::piped());
             command.stderr(std::process::Stdio::piped());
         }
-        // The last hook, so it runs only once every other one has.
-        spawn_progress.record_exec(&mut command);
-
         let reservation = match self
             .inner
             .idempotency
             .reserve_or_get(idempotency_key)
             .await?
         {
-            IdempotencyLookup::Completed(Ok(IdempotencyRecord::ProcessStarted { process_id })) => {
+            IdempotencyLookup::Completed(Ok(IdempotencyRecord::ProcessStarted {
+                instance,
+                process_id,
+                scope: previous,
+            })) => {
+                if previous != scope {
+                    return Err(Status::failed_precondition(
+                        "start key belongs to another launch profile",
+                    ));
+                }
                 // A lost Start response may hide both identity and earlier output.
                 // Recover the original stream, rather than attaching at its tail.
                 let replay = self
                     .inner
                     .processes
-                    .replay(&process_id, Some(0), false)
+                    .replay(&process_id, Some(&instance), Some(0), false)
                     .ok_or_else(|| {
                         // The command may have run: say so, rather than read as
                         // a start that failed.
@@ -2510,7 +2560,18 @@ impl Process for ExecutionService {
             IdempotencyLookup::Reserved(reservation) => reservation,
         };
 
-        let process_reservation = self.inner.processes.reserve()?;
+        #[cfg(target_os = "linux")]
+        if let Some(rules) = self.active_rules()? {
+            let limits = match limits {
+                Some(policy) => Some(policy.resolve(self, &_start_admission).await?),
+                None => None,
+            };
+            rules.configure(&mut command, limits.as_deref())?;
+        }
+        // The last hook, so it runs only once every other one has.
+        spawn_progress.record_exec(&mut command);
+
+        let process_reservation = self.inner.processes.reserve(scope)?;
         // Before the start begins: a refused thread ends this start with its
         // key released, so a retry with the same key can succeed.
         let spawn_thread = SpawnThread::start().map_err(|error| {
@@ -2634,6 +2695,7 @@ impl Process for ExecutionService {
             .processes
             .replay(
                 &process_id,
+                None,
                 request.output_cursor,
                 request.resume_from_oldest_retained,
             )

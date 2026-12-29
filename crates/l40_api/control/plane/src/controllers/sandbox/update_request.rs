@@ -157,7 +157,9 @@ impl SandboxController {
         sandbox_id: SandboxId,
         patch: pplx_space_guest_config::GuestConfigPatch,
     ) -> Result<(), ControllerError> {
-        use pplx_space_guest_config::ObservedGuestCapabilities;
+        use pplx_space_guest_config::{
+            ObservedGuestCapabilities, PrivilegeElevation, SettingPatch::Set,
+        };
 
         let mut tx = db
             .begin()
@@ -180,6 +182,27 @@ impl SandboxController {
             )?
             .ok_or_else(|| ControllerError::not_found("sandbox not found"))?;
 
+        if existing
+            .sandbox_override
+            .as_ref()
+            .is_some_and(pplx_space_guest_config::GuestConfigV1::has_confinement)
+            && let Some(access) = &patch.access
+            && (access.privilege_elevation.is_some_and(|p| {
+                !matches!(
+                    p,
+                    Set {
+                        value: PrivilegeElevation::Disabled,
+                        ..
+                    }
+                )
+            }) || access
+                .ssh
+                .is_some_and(|p| !matches!(p, Set { value, .. } if !value.state.is_enabled())))
+        {
+            return Err(ControllerError::bad_request(
+                "confined sandboxes only accept explicit access revocations",
+            ));
+        }
         let capabilities = existing
             .guest_capabilities
             .clone()

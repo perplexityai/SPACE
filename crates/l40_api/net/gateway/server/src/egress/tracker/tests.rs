@@ -376,7 +376,7 @@ fn exempt_tls_survives_dns_expiry_but_rechecks_current_policy() {
             policy
                 .egress
                 .allow
-                .push(EgressDestinationV1::Domain(other_host.parse().unwrap()));
+                .push(EgressDestinationV1::Domain(other_host.parse().unwrap()).into());
             assert!(
                 cache.observe_response(&dns_a_response(other_host, [192, 0, 2, 10], 60), &policy)
             );

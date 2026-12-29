@@ -56,6 +56,11 @@ pub fn deleted(outcome: &str) {
 ///   isn't scoped to (e.g. an org-level
 ///   `snapshot_base_object_storage_uri` override). Terminal from
 ///   this reconciler's perspective until cross-bucket sweep is added.
+/// - `"outside_snapshot_tree"` — the key prefix of the URI is not the
+///   directory of one suspend-snapshot attempt, or below one, so the
+///   objects under it are not the bytes of one snapshot. Nothing is
+///   deleted. Terminal: same row will re-fail every tick until manually
+///   repaired.
 /// - `"s3_delete"` — the S3 list/delete call failed (throttled, network,
 ///   permissions, ...). Transient; next tick retries.
 /// - `"db_delete"` — the `DELETE FROM snapshot_storage_locations` failed

@@ -312,6 +312,9 @@ pub(super) fn update_state_from_best_effort(
     match outcome {
         Ok(outcome @ StateWriteOutcome::Applied { .. }) => {
             mark_sandbox_dirty(db, sandbox_id);
+            if edge.to() == SandboxState::Started {
+                crate::usage_reports::sandbox_started(sandbox_id);
+            }
             Some(outcome)
         }
         Ok(outcome @ StateWriteOutcome::Refused { .. }) => {
