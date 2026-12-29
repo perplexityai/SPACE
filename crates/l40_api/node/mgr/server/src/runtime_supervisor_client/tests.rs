@@ -239,6 +239,10 @@ pub(crate) type UpdateCgroupReply = Arc<
     dyn Fn(proto::UpdateCgroupRequest) -> Result<proto::UpdateCgroupResponse, Status> + Send + Sync,
 >;
 
+/// Answers the stub's `record_usage_transition` RPC with the request it received.
+pub(crate) type UsageTransitionReply =
+    Arc<dyn Fn(proto::RecordUsageTransitionRequest) -> Result<(), Status> + Send + Sync>;
+
 pub(crate) type LaunchReply = Arc<
     dyn Fn(
             pplx_space_node_runtime_core::runtime_launch::FirecrackerLaunch,
@@ -262,6 +266,7 @@ pub(crate) struct SupervisorScript {
     pub(crate) bind_execution_failure: Option<tonic::Code>,
     pub(crate) stop_process: Option<StopProcessReply>,
     pub(crate) update_cgroup: Option<UpdateCgroupReply>,
+    pub(crate) usage_transition: Option<UsageTransitionReply>,
 }
 
 pub(crate) async fn scripted_client(
@@ -388,6 +393,12 @@ impl proto::runtime_supervisor_server::RuntimeSupervisor for RefusingRuntimeSupe
         _request: Request<proto::UpdateCgroupRequest>,
     ) -> Result<Response<proto::UpdateCgroupResponse>, Status> {
         Err(refused("UpdateCgroup"))
+    }
+    async fn record_usage_transition(
+        &self,
+        _request: Request<proto::RecordUsageTransitionRequest>,
+    ) -> Result<Response<proto::RecordUsageTransitionResponse>, Status> {
+        Err(refused("RecordUsageTransition"))
     }
 }
 
@@ -542,6 +553,17 @@ impl proto::runtime_supervisor_server::RuntimeSupervisor for StubRuntimeSupervis
         match &self.script.update_cgroup {
             Some(reply) => reply(request.into_inner()).map(Response::new),
             None => Err(Status::unimplemented("update_cgroup")),
+        }
+    }
+
+    async fn record_usage_transition(
+        &self,
+        request: Request<proto::RecordUsageTransitionRequest>,
+    ) -> Result<Response<proto::RecordUsageTransitionResponse>, Status> {
+        match &self.script.usage_transition {
+            Some(reply) => reply(request.into_inner())
+                .map(|()| Response::new(proto::RecordUsageTransitionResponse {})),
+            None => Err(Status::unimplemented("record_usage_transition")),
         }
     }
 }

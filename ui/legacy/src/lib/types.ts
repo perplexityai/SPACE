@@ -290,11 +290,13 @@ export interface NetworkPolicyStatus {
 export type NetworkPolicyAction = 'allow' | 'deny';
 export type NetworkPolicyTlsInterception = 'off' | 'on';
 
-export type NetworkPolicyDestinationV1 =
+// `ports` appears only on allow entries; absent admits every port.
+export type NetworkPolicyDestinationV1 = (
   | { ip: string }
   | { cidr: string }
   | { domain: string }
-  | { wildcard_domain: string };
+  | { wildcard_domain: string }
+) & { ports?: string };
 
 export interface CredentialHeaderBindingV1 {
   header_name: string;

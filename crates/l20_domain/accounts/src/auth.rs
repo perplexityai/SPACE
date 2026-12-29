@@ -290,6 +290,21 @@ impl SandboxOwnerKind {
     pub fn reserved_owner_label(&self) -> Option<&'static str> {
         self.reserved_owner().map(SandboxOwner::as_str)
     }
+
+    /// Whether a sandbox whose owner is of this kind may hold a volume.
+    ///
+    /// Only a platform user's sandbox may. The node may make a route identity
+    /// by itself for a template manager, builder, root, deploy or dev
+    /// sandbox, so the control plane may not know of that run. Orphaned and
+    /// local owners may not hold one either. The match has no wildcard arm on
+    /// purpose: a new kind does not compile until it is decided here.
+    pub fn may_hold_volume(&self) -> bool {
+        match self {
+            Self::PlatformUser(_) => true,
+            Self::TemplateManager | Self::Builder | Self::Root | Self::Deploy | Self::Dev => false,
+            Self::Orphaned | Self::Local(_) => false,
+        }
+    }
 }
 
 pub fn format_reserved_sandbox_owner_kind_labels(kinds: &[SandboxOwnerKind]) -> String {

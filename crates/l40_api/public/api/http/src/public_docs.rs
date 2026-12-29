@@ -746,6 +746,18 @@ fn insert_volume_paths(paths: &mut Map<String, Value>, idempotency_key_parameter
                     "404": { "description": "Resource not found" },
                     "503": { "description": "Storage temporarily unavailable" }
                 }
+            },
+            "delete": {
+                "summary": "Delete an available volume",
+                "responses": {
+                    "204": { "description": "Volume deleted" },
+                    "400": { "description": "Invalid volume id" },
+                    "401": { "description": "Unauthorized" },
+                    "403": { "description": "Owner assertion rejected" },
+                    "404": { "description": "Resource not found" },
+                    "409": { "description": "Volume is already reserved or attached (volume_in_use)" },
+                    "503": { "description": "Storage temporarily unavailable" }
+                }
             }
         }),
     );

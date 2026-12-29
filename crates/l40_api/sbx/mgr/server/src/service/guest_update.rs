@@ -883,6 +883,8 @@ impl SandboxManagerService {
                 expected_boot_id: seen.boot_id.clone(),
             }))
             .await?;
+        self.replay_confinement(&sandbox.id, record.intent.execution)
+            .await?;
         self.update_execution(record)?;
         Ok(())
     }

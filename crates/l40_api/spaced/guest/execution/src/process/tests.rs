@@ -523,7 +523,7 @@ async fn pending_process_stream_stops_when_receiver_closes() {
 async fn failed_start_retains_admission_until_the_child_is_reaped() {
     for already_exited in [false, true] {
         let registry = ProcessRegistry::default();
-        let reservation = registry.reserve().expect("process admission");
+        let reservation = registry.reserve(None).expect("process admission");
         let mut command = Command::new("/bin/sh");
         command.args([
             "-c",
@@ -567,10 +567,10 @@ fn process_registry_bounds_retained_records() {
     let registry = ProcessRegistry::default();
     let mut reservations = Vec::with_capacity(PROCESS_RECORD_LIMIT);
     for _ in 0..PROCESS_RECORD_LIMIT {
-        reservations.push(registry.reserve().expect("record slot"));
+        reservations.push(registry.reserve(None).expect("record slot"));
     }
 
-    let error = match registry.reserve() {
+    let error = match registry.reserve(None) {
         Ok(_) => panic!("registry must reject overflow"),
         Err(error) => error,
     };
@@ -580,7 +580,7 @@ fn process_registry_bounds_retained_records() {
 
     reservations.pop();
     registry
-        .reserve()
+        .reserve(None)
         .expect("released record slot is reusable");
 }
 
@@ -1392,22 +1392,48 @@ async fn a_repeated_start_whose_process_is_gone_says_its_replay_expired() {
         .await
         .expect("first start")
         .into_inner();
+    let id = events.next().await.unwrap().unwrap().process_id;
     while let Some(event) = events.next().await {
         event.expect("first start's events");
     }
-    service.inner.processes.records.clear();
-
-    let Err(error) = Process::start(&service, cancellation_start_request()).await else {
-        panic!("a start whose process is gone must not replay");
-    };
-    assert_eq!(error.code(), tonic::Code::FailedPrecondition, "{error:?}");
-    assert_eq!(
-        error
-            .metadata()
-            .get(pplx_space_guest_process::status::ERROR_REASON_METADATA_KEY)
-            .and_then(|reason| reason.to_str().ok()),
-        Some(pplx_space_guest_process::status::PROCESS_REPLAY_EXPIRED)
+    let registry = &service.inner.processes;
+    let process_id = ProcessId::parse(id.clone()).unwrap();
+    let old = Arc::clone(&registry.get_record(&process_id).unwrap().instance);
+    let slots = registry
+        .record_slots
+        .try_acquire_many((PROCESS_RECORD_LIMIT - 1) as u32)
+        .unwrap();
+    assert!(matches!(registry.reserve(Some(Default::default())),
+        Err(error) if error.code() == tonic::Code::ResourceExhausted));
+    assert!(registry.is_published(&process_id));
+    drop(
+        registry
+            .reserve(None)
+            .expect("ordinary start can reclaim the completed record"),
     );
+    drop(slots);
+    for reuse in [false, true] {
+        if reuse {
+            let mut next = cancellation_start_request();
+            next.get_mut().process_id = Some(id.clone());
+            next.get_mut().idempotency_key = Some("successor".into());
+            let mut events = Process::start(&service, next).await.unwrap().into_inner();
+            // A second reclaimer selected the same victim before ID reuse.
+            registry.remove_instance(&process_id, &old);
+            assert!(registry.is_published(&process_id));
+            while let Some(event) = events.next().await {
+                event.unwrap();
+            }
+        }
+        let Err(error) = Process::start(&service, cancellation_start_request()).await else {
+            panic!("a start whose process is gone must not replay (reused ID: {reuse})");
+        };
+        assert_eq!(error.code(), tonic::Code::FailedPrecondition, "{error:?}");
+        assert_eq!(
+            start_reason(&error),
+            Some(pplx_space_guest_process::status::PROCESS_REPLAY_EXPIRED)
+        );
+    }
     shut_down(&service).await;
 }
 

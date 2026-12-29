@@ -1,6 +1,10 @@
 use super::*;
 use pplx_space_db_test_fixtures::SEED_ORG_ID;
+use pplx_space_feature_flags::{
+    AttributeValue, FeatureFlagProvider, ProviderState, UnavailableProvider, Unresolved,
+};
 use pplx_space_public_api::routes as native;
+use serde_json::Value;
 use uuid::Uuid;
 
 #[test]
@@ -115,5 +119,151 @@ fn the_flag_master_closes_every_org_the_flag_opened_and_none_the_list_did() {
             "master {flag_enabled}, {case}"
         );
         assert!(gate(flag_enabled).allows(&flags, org, native::LIST_PROCESSES));
+    }
+}
+
+/// A provider that is ready and has one flag on for one operation id, for
+/// every org, and everything else off.
+struct OnlyOperation(&'static str, &'static str);
+
+impl FeatureFlagProvider for OnlyOperation {
+    fn state(&self) -> ProviderState {
+        ProviderState::Ready
+    }
+
+    fn bool_value(&self, key: &str, _: &str, attributes: &Attributes) -> Result<bool, Unresolved> {
+        let named = AttributeValue::String(self.1.to_owned());
+        Ok(key == self.0 && attributes.get("operation_id") == Some(&named))
+    }
+
+    fn integer_value(&self, _: &str, _: &str, _: &Attributes) -> Result<i64, Unresolved> {
+        Err(Unresolved::NoAssignment)
+    }
+
+    fn float_value(&self, _: &str, _: &str, _: &Attributes) -> Result<f64, Unresolved> {
+        Err(Unresolved::NoAssignment)
+    }
+
+    fn string_value(&self, _: &str, _: &str, _: &Attributes) -> Result<String, Unresolved> {
+        Err(Unresolved::NoAssignment)
+    }
+
+    fn json_value(&self, _: &str, _: &str, _: &Attributes) -> Result<Value, Unresolved> {
+        Err(Unresolved::NoAssignment)
+    }
+}
+
+/// The volume operations of the manifest, in its order.
+fn volume_operations() -> Vec<NativeOperation> {
+    native::NATIVE_V1_OPERATIONS
+        .iter()
+        .copied()
+        .filter(|operation| is_volume_operation(*operation))
+        .collect()
+}
+
+/// The names of an operation decide whether it is a volume operation. These
+/// are the ones the manifest has, and each is hidden, so each asks the gate.
+#[test]
+fn the_volume_operations_are_the_hidden_ones_that_name_a_volume() {
+    assert_eq!(
+        volume_operations(),
+        [
+            native::CREATE_VOLUME,
+            native::GET_VOLUME,
+            native::DELETE_VOLUME
+        ]
+    );
+    for operation in volume_operations() {
+        assert!(operation.status().is_hidden_by_default(), "{operation:?}");
+    }
+}
+
+/// The manifest has no operation that only one of the two names, so each is
+/// given alone here.
+#[test]
+fn the_path_alone_or_the_id_alone_makes_a_volume_operation() {
+    for (path, operation_id, expected) in [
+        ("/v1/volumes/{id}/attach", "attachSandbox", true),
+        ("/v1/sandboxes/{id}/mounts", "mountVolume", true),
+        ("/v1/sandboxes", "createSandbox", false),
+    ] {
+        assert_eq!(
+            names_volume(path, operation_id),
+            expected,
+            "{path} {operation_id}"
+        );
+    }
+}
+
+#[test]
+fn a_volume_operation_that_is_no_longer_hidden_still_needs_its_flag() {
+    let org = OrgId::from_uuid(SEED_ORG_ID);
+    let gate = HiddenOperationsGate::listing(EnabledOrgs::All);
+    let flags = FeatureFlagClient::disabled();
+    for operation in volume_operations() {
+        assert!(
+            !gate.allows_marked(&flags, org, operation, false),
+            "{operation:?}"
+        );
+    }
+    assert!(gate.allows_marked(&flags, org, native::LIST_SNAPSHOTS, false));
+}
+
+/// Nothing but their own flag opens a volume operation: not the env list, not
+/// the flag of the hidden operations, and not a missing or failing provider.
+/// The same settings still open the other hidden operations.
+#[test]
+fn only_the_volume_flag_opens_a_volume_operation() {
+    let org = OrgId::from_uuid(SEED_ORG_ID);
+    let settings = [
+        ("no provider", FeatureFlagClient::disabled()),
+        (
+            "the hidden operations' flag on",
+            FeatureFlagClient::fixed_bools([(SPACE_NATIVE_HIDDEN_OPERATIONS_FLAG.key(), true)]),
+        ),
+        (
+            "a provider that cannot answer",
+            FeatureFlagClient::from_provider(UnavailableProvider),
+        ),
+    ];
+    for (case, flags) in &settings {
+        for orgs in [EnabledOrgs::All, EnabledOrgs::Listed(BTreeSet::from([org]))] {
+            let gate = HiddenOperationsGate::listing(orgs.clone());
+            for operation in volume_operations() {
+                assert!(
+                    !gate.allows(flags, org, operation),
+                    "{case}, {orgs:?}: {operation:?}"
+                );
+            }
+            assert!(
+                gate.allows(flags, org, native::LIST_SNAPSHOTS),
+                "{case}, {orgs:?}"
+            );
+        }
+    }
+}
+
+/// The volume flag opens each operation apart, by the operation id that the
+/// gate sends, with no env list and with the hidden operations' master off.
+#[test]
+fn the_volume_flag_opens_each_volume_operation_apart() {
+    let org = OrgId::from_uuid(SEED_ORG_ID);
+    let gate = HiddenOperationsGate {
+        orgs: EnabledOrgs::None,
+        flag_enabled: false,
+    };
+    for open in volume_operations() {
+        let flags = FeatureFlagClient::from_provider(OnlyOperation(
+            SPACE_NATIVE_VOLUME_OPERATIONS_FLAG.key(),
+            open.operation_id(),
+        ));
+        for operation in volume_operations() {
+            assert_eq!(
+                gate.allows(&flags, org, operation),
+                operation == open,
+                "{open:?} is on: {operation:?}"
+            );
+        }
     }
 }

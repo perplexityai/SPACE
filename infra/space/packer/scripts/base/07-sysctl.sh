@@ -240,21 +240,6 @@ install -d -m 0750 -o "$SPACE_RTMGR_USER" -g space-rtmgrclients /space/run/runti
   fi
 } > /space/etc/sandbox.toml
 
-# ── Sandbox SSH key ──────────────────────────────────────────────────────────
-# Private key is root-only. space-ssh and builder read it via sudo.
-# Pubkey is in /root/.ssh (canonical) and copied to /space/etc/ssh/ for seed builds.
-# This key is per-image: every bake mints a new one, so a seed rootfs that
-# trusts it goes stale on the next AMI roll. On EKS the space-build-manager
-# chart shadows both paths with the cluster's secret-delivered key
-# (sandboxSsh.enabled; docs/space/aws/sandbox-ssh-key.md), and this bake-time
-# key then serves direct-deploy and UTM nodes only.
-mkdir -p /root/.ssh
-ssh-keygen -t ed25519 -f /root/.ssh/sandbox_ed25519 -N "" -C "sandbox"
-chmod 600 /root/.ssh/sandbox_ed25519
-chmod 644 /root/.ssh/sandbox_ed25519.pub
-mkdir -p /space/etc/ssh
-cp /root/.ssh/sandbox_ed25519.pub /space/etc/ssh/sandbox_ed25519.pub
-# Private key stays in /root/.ssh/ only — readable by root.
 # deploy — local operator role. Uses scoped sudo for deploys and direct CLI
 # access for sandbox/template operations.
 # dev — local observer role. Debug access without sudo or direct state writes.
