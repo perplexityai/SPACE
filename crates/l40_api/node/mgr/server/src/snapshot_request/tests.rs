@@ -186,3 +186,29 @@ fn missing_execution_fences_are_refused_at_the_snapshot_boundary() {
         assert_eq!(error.code(), tonic::Code::FailedPrecondition);
     }
 }
+
+/// A restore asks for no more slots than a launch takes. The load looks only
+/// for the slots a VM can have, so a larger count would pass for one of those.
+#[test]
+fn a_restore_over_the_empty_disk_slot_limit_is_refused_at_the_snapshot_boundary() {
+    let limit = u32::from(pplx_space_execution_spec::EmptyDiskSlots::MAX);
+    let convert = |empty_disk_slots| {
+        StateRestore::try_from(RestoreVmStateRequest {
+            sandbox_id: "018e390d-4dd8-7000-8000-000000000001".into(),
+            artifacts: artifacts("vmstate".into(), "memory".into()),
+            execution_fence: Some(ExecutionFence {
+                execution_id: "018e390d-4dd8-7000-8000-000000000002".into(),
+                ..Default::default()
+            }),
+            empty_disk_slots,
+            ..Default::default()
+        })
+    };
+    for told in [None, Some(0), Some(limit)] {
+        assert_eq!(convert(told).unwrap().empty_disk_slots, told);
+    }
+    for told in [limit + 1, u32::MAX] {
+        let error = convert(Some(told)).expect_err("a count no VM can have");
+        assert_eq!(error.code(), tonic::Code::InvalidArgument, "{told}");
+    }
+}

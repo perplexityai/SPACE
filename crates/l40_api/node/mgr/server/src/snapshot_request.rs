@@ -4,7 +4,7 @@
 use crate::proto::*;
 use crate::runtime_paths::SnapshotFiles;
 use pplx_space_artifact_model::NodeSpacePath;
-use pplx_space_execution_spec::EnvironmentReference;
+use pplx_space_execution_spec::{EmptyDiskSlots, EnvironmentReference};
 use pplx_space_node_mgr_client::execution_fence::ExecutionFence as ParsedExecutionFence;
 use pplx_space_sandbox_model::SandboxId;
 use tonic::Status;
@@ -72,6 +72,10 @@ impl TryFrom<RestoreVmStateRequest> for StateRestore {
     fn try_from(request: RestoreVmStateRequest) -> Result<Self, Self::Error> {
         let (snapshot_path, mem_file_path) = memory_state_files(request.artifacts)
             .map_err(|error| Status::invalid_argument(error.to_string()))?;
+        if let Some(count) = request.empty_disk_slots {
+            EmptyDiskSlots::try_from(count)
+                .map_err(|error| Status::invalid_argument(error.to_string()))?;
+        }
         let storage = request.storage.unwrap_or_default();
         let execution_fence =
             ParsedExecutionFence::try_from(request.execution_fence.as_ref().ok_or_else(|| {
