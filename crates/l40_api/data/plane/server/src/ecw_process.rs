@@ -740,6 +740,7 @@ fn build_process_start_request(
         stdin: request.stdin.unwrap_or(true),
         pty: translate_process_pty_config(request.pty.as_ref())?,
         clean_env: false,
+        confinement: None,
         // The E2B path leaves process identity to the guest: its clients
         // address processes by pid or tag, never by process id.
         process_id: None,

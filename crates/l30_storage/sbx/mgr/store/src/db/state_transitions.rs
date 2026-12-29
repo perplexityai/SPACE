@@ -661,6 +661,25 @@ pub fn compare_guarded_wake_row(
     Ok(GuardedWakeRead::Compared(Box::new(row)))
 }
 
+/// [`update_auto_lifecycle_state`] for a `GuardedWake`. In one transaction it
+/// reads the row and refuses with [`ActivationOperationError::OtherPod`] when
+/// [`route_names_another_live_pod`] holds for `pod_uid`, else writes the
+/// state as [`update_auto_lifecycle_state`] does.
+pub fn update_auto_lifecycle_state_for_pod(
+    conn: &Connection,
+    id: &str,
+    auto_lifecycle_state: &AutoLifecycleRuntimeState,
+    pod_uid: &PodUid,
+) -> std::result::Result<(), ActivationOperationError> {
+    let tx = immediate_transaction(conn)?;
+    let row = get_sandbox(&tx, id)?.ok_or(ActivationOperationError::MissingSandbox)?;
+    if route_names_another_live_pod(&row, Some(pod_uid)) {
+        return Err(ActivationOperationError::OtherPod);
+    }
+    update_auto_lifecycle_state(&tx, id, auto_lifecycle_state)?;
+    tx.commit().map_err(Into::into)
+}
+
 fn bind_activation_operation_in(
     tx: &Connection,
     id: &str,

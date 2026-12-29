@@ -4,7 +4,7 @@
 //! The Pod's policy is the sandbox's override, else its template's policy,
 //! else the default policy. Its annotated generation is the override's
 //! generation, or 0 for an inherited policy, which the shim's first Create
-//! sends as a seed (`cold_pod_network_policy_generation`). The reference
+//! sends as a seed ([`PodNetworkPolicy::generation`]). The reference
 //! names the policy's owner at the owner's own generation: the sandbox for an
 //! override, the template for an inherited template policy
 //! ([`pplx_space_policy_authority::expected_cluster_policy_ref`]). An
@@ -42,6 +42,13 @@ pub(crate) struct PodNetworkPolicyInputs<'a> {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct PodNetworkPolicy {
     pub(crate) policy: NetworkPolicyV1,
+    /// What the Pod seeds sandbox-manager's network policy with. An override
+    /// is seeded at the sandbox's own generation, the lineage node-ctl
+    /// reconciles it on. An inherited policy is seeded at 0, which
+    /// sandbox-manager keeps as a cluster placeholder: the first reconcile
+    /// carries the sandbox's generation, never below 1, and replaces it with
+    /// template inheritance. The template's generation is an unrelated
+    /// counter and never seeds one.
     pub(crate) generation: u64,
     reference: Option<EffectiveNetworkPolicyRef>,
 }

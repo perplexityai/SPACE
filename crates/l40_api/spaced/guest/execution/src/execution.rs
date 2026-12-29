@@ -24,11 +24,15 @@ pub(crate) fn require_running(shutdown: &CancellationToken) -> Result<(), Status
 /// Other platforms default to Direct filesystem execution with the guest policy.
 #[derive(Clone, Debug)]
 pub struct ExecutionServiceConfig {
+    /// The only allowed account when confinement is configured.
     pub default_operation_user: GuestUserName,
     /// Image WORKDIR for commands without an explicit cwd; None uses the account home.
     pub default_working_dir: Option<std::path::PathBuf>,
     pub filesystem_execution: FilesystemExecutionMode,
     pub identity_policy: IdentityPolicy,
+    /// Fixed and host-managed profiles require restricted identity workers.
+    #[cfg(target_os = "linux")]
+    pub confinement: crate::ConfinementMode,
     /// Required on Linux when using identity workers. Never inferred from the host.
     pub worker_executable: Option<crate::WorkerExecutable>,
     /// Grace for supervised filesystem work after request cancellation. Service
@@ -59,6 +63,8 @@ impl Default for ExecutionServiceConfig {
             native_upload_idle_timeout: DEFAULT_NATIVE_UPLOAD_IDLE_TIMEOUT,
             guest_memory_bytes: None,
             worker_executable: None,
+            #[cfg(target_os = "linux")]
+            confinement: crate::ConfinementMode::Disabled,
             identity_policy: if cfg!(target_os = "linux") {
                 IdentityPolicy::Restricted
             } else {
@@ -70,6 +76,12 @@ impl Default for ExecutionServiceConfig {
 
 #[derive(Debug, thiserror::Error)]
 pub enum CreateExecutionServiceError {
+    #[cfg(target_os = "linux")]
+    #[error("confinement requires restricted identities")]
+    UnrestrictedConfinement,
+    #[cfg(target_os = "linux")]
+    #[error("cannot prepare guest confinement: {0}")]
+    Confinement(#[source] std::io::Error),
     #[error("identity workers require an explicit worker executable")]
     MissingWorkerExecutable,
     #[error("identity workers require Linux")]
@@ -100,6 +112,8 @@ pub(super) struct ExecutionServiceInner {
     pub(super) default_operation_user: GuestUserName,
     pub(super) default_working_dir: Option<std::path::PathBuf>,
     pub(super) identity_policy: IdentityPolicy,
+    #[cfg(target_os = "linux")]
+    pub(super) confinement: Option<Arc<crate::confinement::SandboxPolicy>>,
     pub(super) process_env: RwLock<EnvMap>,
     pub(super) processes: ProcessRegistry,
     pub(super) idempotency: IdempotencyStore,
@@ -199,6 +213,31 @@ impl ExecutionService {
         config
             .identity_policy
             .validate(config.filesystem_execution)?;
+        #[cfg(target_os = "linux")]
+        let (filesystem, confinement) = {
+            use crate::{ConfinementMode, confinement::SandboxPolicy};
+            let policy = match config.confinement {
+                ConfinementMode::Disabled => None,
+                _ if config.identity_policy != IdentityPolicy::Restricted => {
+                    return Err(CreateExecutionServiceError::UnrestrictedConfinement);
+                }
+                ConfinementMode::Fixed(profile) => Some(SandboxPolicy::Fixed(
+                    profile
+                        .compile(config.default_operation_user.clone())
+                        .map_err(CreateExecutionServiceError::Confinement)?,
+                )),
+                ConfinementMode::HostManaged => Some(SandboxPolicy::Managed(Default::default())),
+            };
+            if let Some(policy) = policy {
+                let rules = Arc::new(policy);
+                (
+                    filesystem.with_confinement(Arc::clone(&rules))?,
+                    Some(rules),
+                )
+            } else {
+                (filesystem, None)
+            }
+        };
         Ok(Self {
             inner: Arc::new(ExecutionServiceInner {
                 lifecycle: filesystem.lifecycle.clone(),
@@ -213,6 +252,8 @@ impl ExecutionService {
                 default_operation_user: config.default_operation_user,
                 default_working_dir: config.default_working_dir,
                 identity_policy: config.identity_policy,
+                #[cfg(target_os = "linux")]
+                confinement,
                 process_env: RwLock::new(EnvMap::empty()),
                 processes: ProcessRegistry::new(process::ProcessOutputBudget::for_guest_memory(
                     config.guest_memory_bytes,

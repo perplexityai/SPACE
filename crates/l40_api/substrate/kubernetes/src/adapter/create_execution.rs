@@ -1,7 +1,7 @@
 //! Cold/restore `create_execution` orchestration for `KubernetesSubstrate`.
 
 use super::*;
-use crate::pod_policy_ref::{PodBuildIdentity, PodNetworkPolicy, PodNetworkPolicyInputs};
+use crate::pod_policy_ref::PodBuildIdentity;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct KueueTimeoutCleanupTarget<'a> {
@@ -310,14 +310,6 @@ impl KubernetesSubstrate {
         // setup from its claim request and applies it via gRPC; see
         // `per_sandbox_setup` for the compile-time guarantee that both paths
         // stay in sync.
-        //
-        // An inherited policy is seeded at 0, as adoption also sends it, so the
-        // first reconcile at the sandbox's generation replaces the seed; see
-        // `cold_pod_network_policy_generation`.
-        let cold_network_policy_generation = cold_pod_network_policy_generation(
-            request.network_policy_override.is_some(),
-            request.network_policy_generation,
-        );
         let runtime_kind =
             pplx_space_execution_spec::RuntimeKind::parse(request.template_ref.runtime).ok();
         let gvisor = (runtime_kind == Some(pplx_space_execution_spec::RuntimeKind::Gvisor))
@@ -325,42 +317,37 @@ impl KubernetesSubstrate {
         // Every fallible step between the claim and the pod create, so a
         // failure gives the claim back before the error is returned.
         let prepared = async {
-            // The request's policy, as the setup below resolves it, with the
-            // reference it names; a Pod that can't carry the reference its
-            // forward rules need isn't built.
-            let expected_network_policy_ref = PodNetworkPolicy::resolve(
-                self.k8s.guarded_cluster_policy_writes,
-                PodNetworkPolicyInputs {
-                    sandbox_id: sandbox_uuid,
-                    override_policy: request
-                        .network_policy_override
-                        .map(|policy| (policy, request.network_policy_generation)),
-                    template: Some(request.template_ref.template.as_str()),
-                    template_policy: Some((
-                        request.template_network_policy,
-                        request.template_network_policy_generation,
-                    )),
-                },
-            )
-            .expected_ref(
-                sandbox_uuid,
-                PodBuildIdentity {
-                    execution_generation: execution.generation,
-                    has_activation_attempt: execution.bootstrap_route_activation_id().is_some(),
-                    gvisor: gvisor.is_some(),
-                    runtime_upgrade: false,
-                },
-            )?
-            .cloned();
-            let mut setup = PerSandboxSetup::from_create_request(&request);
-            setup.auto_lifecycle = self
-                .store
-                .auto_lifecycle_policy_after_claim(sandbox_id)
-                .await?;
-            let cold_metadata = setup.into_cold_pod_metadata(
-                cold_network_policy_generation,
-                expected_network_policy_ref,
+            // Read after the claim, as the setup below carries them: an update
+            // the sandbox or its template took since the request was resolved
+            // is the Pod's too. The Pod's policy, generation and reference
+            // come from one read. A template with no stored policy leaves the
+            // request's default.
+            let template_default = (
+                request.template_network_policy,
+                request.template_network_policy_generation,
+            );
+            let (auto_lifecycle, network_policy) = tokio::try_join!(
+                self.store.auto_lifecycle_policy_after_claim(sandbox_id),
+                self.pod_network_policy_or(sandbox_id, Some(template_default)),
             )?;
+            // A Pod that can't carry the reference its forward rules need
+            // isn't built.
+            let expected_network_policy_ref = network_policy
+                .expected_ref(
+                    sandbox_uuid,
+                    PodBuildIdentity {
+                        execution_generation: execution.generation,
+                        has_activation_attempt: execution.bootstrap_route_activation_id().is_some(),
+                        gvisor: gvisor.is_some(),
+                        runtime_upgrade: false,
+                    },
+                )?
+                .cloned();
+            let mut setup = PerSandboxSetup::from_create_request(&request);
+            setup.auto_lifecycle = auto_lifecycle;
+            setup.network_policy.effective_policy = network_policy.policy;
+            let cold_metadata = setup
+                .into_cold_pod_metadata(network_policy.generation, expected_network_policy_ref)?;
             let fork_restore = request
                 .restore_from
                 .as_ref()

@@ -5,7 +5,7 @@ import space_smoke as smoke
 
 # The fault holds node-manager for a few seconds while the suspend sits in
 # `suspending` (see `space_smoke.retained_only_copy`). Kind's discard window
-# is 60 s (`discardAttemptWindowSecs`), which the scenario waits out before
+# is 60 s (`discardWaitSecs`), which the scenario waits out before
 # the discard that must succeed; the ordinary deletes run inside that wait.
 # Do not run concurrently with another suspend-bearing smoke on the same node:
 # holding node-manager stalls them.
@@ -17,9 +17,6 @@ import space_smoke as smoke
     # spent), the row going 60 s, and the control plane's delete and the pod's
     # release 2 x 180 s. Create and the reads come on top.
     sandbox=smoke.SandboxConfig(timeout=1500),
-    # Kind's discard window; the release lane renders no test hook and keeps
-    # the six-hour window, which no smoke can wait out.
-    test_hooks="SPACE_SBX_DISCARD_ATTEMPT_WINDOW_SECS",
 )
 def interrupted_suspend_keeps_only_copy_until_discard(test: smoke.KindEcw) -> None:
     """A suspend that fails with its runtime gone and no capture kept leaves the

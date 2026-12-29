@@ -321,8 +321,7 @@ async fn a_mismatch_under_a_local_template_default_follows_the_stored_authority(
             )
             .unwrap();
         }
-        // The recorder goes in through the service options, as production
-        // startup's sender does.
+        // The recorder goes in through the service options.
         let refresh = Recorder::answering(Some(Ok(())));
         let service = SandboxManagerService::new_with_options(
             conn,

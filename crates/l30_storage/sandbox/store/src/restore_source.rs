@@ -313,6 +313,27 @@ pub(super) async fn durable_restore_source(
     executor: impl Executor<'_>,
     sandbox_id: SandboxId,
 ) -> Result<bool, DbError> {
+    Ok(durable_restore_capture(executor, sandbox_id)
+        .await?
+        .is_some())
+}
+
+/// A capture every applicable restore path agrees on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct DurableCapture {
+    /// The backup one of those paths loads. Another may load a different
+    /// backup attempt of the same `artifact_id`.
+    pub(super) snapshot_id: SnapshotId,
+    /// `None` for a backup recorded without an artifact identity.
+    pub(super) artifact_id: Option<LocalArtifactId>,
+}
+
+/// The capture behind [`durable_restore_source`]'s answer, or `None` when
+/// that is `false`.
+pub(super) async fn durable_restore_capture(
+    executor: impl Executor<'_>,
+    sandbox_id: SandboxId,
+) -> Result<Option<DurableCapture>, DbError> {
     #[derive(sqlx::FromRow)]
     struct Source {
         snapshot_id: Option<SnapshotId>,
@@ -325,13 +346,13 @@ pub(super) async fn durable_restore_source(
         .fetch_all(executor.into_sqlx())
         .await?;
     let Some(first) = rows.first() else {
-        return Ok(false);
+        return Ok(None);
     };
     // Eviction asks about the sandbox, not a reported artifact. Retries may
     // read another backup attempt of the same immutable bytes. Without an
     // identity only the very same snapshot proves agreement; unlike drain
     // we don't have to match a reported id.
-    Ok(rows.iter().all(|row| {
+    let agreed = rows.iter().all(|row| {
         row.uri
             .as_deref()
             .is_some_and(|uri| StorageUri::parse(uri).is_ok())
@@ -339,7 +360,14 @@ pub(super) async fn durable_restore_source(
                 Some(id) => row.artifact_id == Some(id),
                 None => row.snapshot_id == first.snapshot_id,
             }
-    }))
+    });
+    Ok(first
+        .snapshot_id
+        .filter(|_| agreed)
+        .map(|snapshot_id| DurableCapture {
+            snapshot_id,
+            artifact_id: first.artifact_id,
+        }))
 }
 
 pub(super) fn durable_query() -> &'static str {

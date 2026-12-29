@@ -198,6 +198,12 @@ async fn a_body_that_does_not_match_the_schema_names_the_field() -> TestDbResult
         ),
         (
             Method::POST,
+            format!("/v1/sandboxes/{sandbox}:fork"),
+            json!({"idle_timeout": 5}),
+            "idle_timeout",
+        ),
+        (
+            Method::POST,
             format!("/v1/sandboxes/{sandbox}/commands"),
             json!({"command": "ls"}),
             "command",

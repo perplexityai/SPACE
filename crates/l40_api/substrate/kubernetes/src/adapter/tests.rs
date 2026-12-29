@@ -984,6 +984,7 @@ fn confirmed_inherited(
     pplx_space_sbx_mgr_client::proto::SetNetworkPolicyResponse {
         inherited: true,
         source_template: "base".to_string(),
+        authority: PolicyAuthority::Cluster.as_proto_i32(),
         effective_generation: generation,
         applied_policy_ref,
         ..Default::default()
@@ -1069,7 +1070,9 @@ fn an_adopted_pod_takes_its_policy_annotations_in_one_patch() {
     };
 
     let reference = adopted_template_ref(4);
+    let pod_uid = pplx_space_k8s_ids::PodUid::parse("pod-uid").expect("a pod UID");
     let with_reference = adopted_network_policy_patch(
+        &pod_uid,
         "{}".to_string(),
         0,
         PolicyAuthority::Cluster,
@@ -1077,18 +1080,23 @@ fn an_adopted_pod_takes_its_policy_annotations_in_one_patch() {
     );
     assert_eq!(
         with_reference,
-        serde_json::json!({ "metadata": { "annotations": {
+        serde_json::json!({ "metadata": { "uid": "pod-uid", "annotations": {
             SANDBOX_NETWORK_POLICY_ANNOTATION: "{}",
             SANDBOX_NETWORK_POLICY_GENERATION_ANNOTATION: "0",
             SANDBOX_NETWORK_POLICY_AUTHORITY_ANNOTATION: PolicyAuthority::Cluster.to_string(),
             SANDBOX_EXPECTED_NETWORK_POLICY_REF_ANNOTATION: reference.to_string(),
         } } })
     );
-    let without_reference =
-        adopted_network_policy_patch("{}".to_string(), 3, PolicyAuthority::Cluster, None);
+    let without_reference = adopted_network_policy_patch(
+        &pod_uid,
+        "{}".to_string(),
+        3,
+        PolicyAuthority::Cluster,
+        None,
+    );
     assert_eq!(
         without_reference,
-        serde_json::json!({ "metadata": { "annotations": {
+        serde_json::json!({ "metadata": { "uid": "pod-uid", "annotations": {
             SANDBOX_NETWORK_POLICY_ANNOTATION: "{}",
             SANDBOX_NETWORK_POLICY_GENERATION_ANNOTATION: "3",
             SANDBOX_NETWORK_POLICY_AUTHORITY_ANNOTATION: PolicyAuthority::Cluster.to_string(),

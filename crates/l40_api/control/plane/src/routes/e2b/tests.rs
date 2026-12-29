@@ -3027,7 +3027,14 @@ fn create_translation_maps_network_policy_permutations() {
                     case.name
                 );
                 assert_eq!(
-                    destination_set(&policy.egress.allow),
+                    destination_set(
+                        &policy
+                            .egress
+                            .allow
+                            .iter()
+                            .map(|allow| allow.destination().clone())
+                            .collect::<Vec<_>>()
+                    ),
                     string_set(expected.allow),
                     "{} allow",
                     case.name
@@ -9181,4 +9188,80 @@ async fn e2b_connect_wake_and_resume_stamp_activated_while_pause_leaves_stopped_
         .execute(&db.pool)
         .await?;
     Ok(())
+}
+
+#[test]
+fn fork_network_policy_parsing_matches_create_semantics() {
+    use super::parse_fork_network_policy;
+    use crate::e2b::schema::SandboxForkRequestE2b;
+    use pplx_space_net_common::{EgressDefaultAction, TlsInterception};
+
+    let omitted: SandboxForkRequestE2b = serde_json::from_value(json!({})).unwrap();
+    assert_eq!(parse_fork_network_policy(&omitted).unwrap(), None);
+
+    let obj_policy: SandboxForkRequestE2b = serde_json::from_value(json!({
+        "network.policy": {
+            "version": "v1",
+            "egress": {
+                "default_action": "deny",
+                "allow": [{"domain": "api.example.test"}]
+            }
+        }
+    }))
+    .unwrap();
+    let parsed_obj = parse_fork_network_policy(&obj_policy).unwrap().unwrap();
+    assert_eq!(parsed_obj.egress.default_action, EgressDefaultAction::Deny);
+
+    let str_policy: SandboxForkRequestE2b = serde_json::from_value(json!({
+        "network.policy": serde_json::to_string(&parsed_obj).unwrap()
+    }))
+    .unwrap();
+    assert_eq!(
+        parse_fork_network_policy(&str_policy).unwrap(),
+        Some(parsed_obj)
+    );
+
+    let e2b_policy: SandboxForkRequestE2b = serde_json::from_value(json!({
+        "allow_internet_access": false,
+        "network": {"allowOut": ["api.example.test"]},
+        "network.tls_interception": "on"
+    }))
+    .unwrap();
+    let parsed_e2b = parse_fork_network_policy(&e2b_policy).unwrap().unwrap();
+    assert_eq!(parsed_e2b.egress.default_action, EgressDefaultAction::Deny);
+    assert_eq!(parsed_e2b.tls_interception, TlsInterception::On);
+
+    for invalid in [
+        json!({
+            "network.policy": {"version": "v1", "egress": {"default_action": "deny"}},
+            "allow_internet_access": false
+        }),
+        json!({
+            "network.policy": {"version": "v1", "egress": {"default_action": "deny"}},
+            "network.tls_interception": "on"
+        }),
+        json!({"network.tls_interception": "on"}),
+        json!({"network.policy": 42}),
+        json!({
+            "network.policy": {
+                "version": "v1",
+                "egress": {
+                    "default_action": "deny",
+                    "allow": [{"domain": "api.example.test"}],
+                    "forward_rules": [{
+                        "match_destination": {"domain": "api.example.test"},
+                        "forward_target": {"host": "proxy.example.test", "port": 8443}
+                    }]
+                },
+                "tls_interception": "on"
+            }
+        }),
+    ] {
+        let req: SandboxForkRequestE2b = serde_json::from_value(invalid.clone()).unwrap();
+        assert_eq!(
+            parse_fork_network_policy(&req).unwrap_err().status,
+            StatusCode::BAD_REQUEST,
+            "{invalid}"
+        );
+    }
 }
