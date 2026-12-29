@@ -50,7 +50,7 @@ use super::tests::{
 };
 use super::*;
 
-const NR: Option<&str> = Some(NODE_SERVICES_NOT_READY_VALUE);
+pub(super) const NR: Option<&str> = Some(NODE_SERVICES_NOT_READY_VALUE);
 pub(super) const OK: Option<&str> = Some("true");
 
 fn node_store_from(nodes: impl IntoIterator<Item = Node>) -> Store<Node> {
@@ -316,7 +316,7 @@ fn evict(
     n: &str,
     c: &SandboxPodConfigValues,
 ) -> Option<UnhealthyNodeReason> {
-    s.eviction_reason(n, c, true, None, None)
+    s.eviction_reason(n, c, true, None, None, false)
 }
 
 fn eff(s: &NodeHealthSnapshot, cfg: &SandboxPodConfigValues) -> bool {
@@ -475,11 +475,11 @@ fn not_ready_eviction_requires_affinity_flag_and_fails_open_for_fleet_scope_and_
     assert_eq!(evict(&off_snap, "svc-nr", &off_cfg), None);
     assert_eq!(evict(&on_snap, "kubelet-nr", &on_cfg), Some(NotReady));
     assert_eq!(
-        on_snap.eviction_reason("kubelet-nr", &on_cfg, false, None, None),
+        on_snap.eviction_reason("kubelet-nr", &on_cfg, false, None, None, false),
         None
     );
     assert_eq!(
-        on_snap.eviction_reason("cordoned", &on_cfg, false, None, None),
+        on_snap.eviction_reason("cordoned", &on_cfg, false, None, None, false),
         Some(Cordoned)
     );
 
@@ -522,10 +522,10 @@ fn not_ready_eviction_requires_affinity_flag_and_fails_open_for_fleet_scope_and_
     let pl_a = mk_ng_placement("group-a", TemplateName::parse("app-runtime").unwrap());
     assert!(
         grp_snap
-            .eviction_reason("ga-1", &on_cfg, true, Some(&pl_a), None)
+            .eviction_reason("ga-1", &on_cfg, true, Some(&pl_a), None, false)
             .is_none()
             && grp_snap
-                .eviction_reason("ga-1", &on_cfg, true, None, Some(&env_a))
+                .eviction_reason("ga-1", &on_cfg, true, None, Some(&env_a), false)
                 .is_none()
     );
     assert!(!eff_scoped(&grp_snap, &on_cfg, Some(&pl_a), None));
@@ -541,7 +541,7 @@ fn not_ready_eviction_requires_affinity_flag_and_fails_open_for_fleet_scope_and_
     assert!(
         evict(&t_only, "w-a", &on_cfg).is_none()
             && t_only
-                .eviction_reason("w-a", &on_cfg, true, Some(&pl_a), Some(&env_a))
+                .eviction_reason("w-a", &on_cfg, true, Some(&pl_a), Some(&env_a), false)
                 .is_none()
     );
     assert!(!eff(&t_only, &on_cfg) && !eff_scoped(&t_only, &on_cfg, Some(&pl_a), Some(&env_a)));
@@ -634,6 +634,7 @@ async fn evict_slots_on_unhealthy_nodes_preserves_flag_off_cordon_and_evicts_bad
         allow_not_ready_eviction: true,
         placement: None,
         required_environment: None,
+        egress_forward_rules: false,
     };
     let on_sum = on_rec
         .evict_slots_on_unhealthy_nodes(&config, scope)
@@ -956,6 +957,150 @@ fn the_forward_rules_services_signal_counts_only_labeled_workers() {
             .effective_pool_pod_config(&cfg, None, None, true)
             .node_services_ready_affinity
     );
+}
+
+/// A forward-rules config keeps a slot on a not-ready labeled worker while
+/// most labeled workers are not ready, as its refill then builds there. The
+/// whole-scope share still applies, so a scope that is mostly not ready keeps
+/// its slots whatever the labeled share is. Unlabeled and cordoned workers
+/// are judged as they are without forward rules.
+#[test]
+fn not_ready_eviction_for_forward_rules_also_checks_the_labeled_share() {
+    let mut cfg = pool_pod_config();
+    cfg.node_services_ready_affinity = true;
+    let snap = cap(
+        [
+            forward_rules_labeled(wnode("w-labeled", false, true, NR)),
+            forward_rules_labeled(wnode("w-cordoned", true, true, OK)),
+            wnode("w-plain-nr", false, true, NR),
+            wnode("w-plain-1", false, true, OK),
+            wnode("w-plain-2", false, true, OK),
+        ],
+        &cfg,
+    );
+    let reason = |node, rules| snap.eviction_reason(node, &cfg, true, None, None, rules);
+    assert_eq!(reason("w-labeled", true), None);
+    assert_eq!(reason("w-labeled", false), Some(NotReady));
+    for rules in [true, false] {
+        assert_eq!(reason("w-plain-nr", rules), Some(NotReady));
+        assert_eq!(reason("w-cordoned", rules), Some(Cordoned));
+    }
+
+    let grouped = |mut node: Node, group: &str| {
+        node.metadata
+            .labels
+            .get_or_insert_default()
+            .insert(SANDBOX_NODE_GROUP_LABEL.into(), group.into());
+        node
+    };
+    let scoped = cap(
+        [
+            grouped(
+                forward_rules_labeled(wnode("a-1", false, true, NR)),
+                "group-a",
+            ),
+            grouped(
+                forward_rules_labeled(wnode("a-2", false, true, OK)),
+                "group-a",
+            ),
+            grouped(wnode("a-3", false, true, NR), "group-a"),
+            grouped(wnode("a-4", false, true, NR), "group-a"),
+            grouped(wnode("b-1", false, true, OK), "group-b"),
+            grouped(wnode("b-2", false, true, OK), "group-b"),
+        ],
+        &cfg,
+    );
+    let placement = mk_ng_placement("group-a", TemplateName::parse("app-runtime").unwrap());
+    for rules in [true, false] {
+        assert_eq!(
+            scoped.eviction_reason("a-1", &cfg, true, Some(&placement), None, rules),
+            None,
+            "forward rules {rules}"
+        );
+    }
+}
+
+/// A config whose template's network policy can't be read builds no slot that
+/// pass and is counted as a failed operation. Another config in the same pass
+/// builds its slot.
+#[tokio::test]
+async fn an_unreadable_template_policy_skips_only_its_own_refill() -> TestResult {
+    let db = pg_test_db().await?;
+    let unreadable = SeededPool::new(&db.pool, 0x71).await?;
+    let readable = SeededPool::new(&db.pool, 0x72).await?;
+    for pool in [&unreadable, &readable] {
+        pool.set_target_ready(1).await?;
+    }
+    sqlx::query(sql!(
+        "UPDATE templates SET network_policy_json = '{\"version\": \"unknown\"}' WHERE name = $1"
+    ))
+    .bind(unreadable.tname.as_str())
+    .execute(&db.pool)
+    .await?;
+    let (kube, _, created) = mock_kube();
+    let reconciler = Reconciler {
+        node_store: node_store_from([wnode_slots("w", false, true, OK, Some("4"))]),
+        pod_cache: pod_cache_from([]),
+        ..reconcile_test_reconciler(kube, readable.store.clone(), db.pool.clone())
+    };
+
+    let summary = reconciler.reconcile_once().await?;
+
+    assert_eq!(summary.created_slots, 1);
+    assert_eq!(created.lock().unwrap().len(), 1);
+    assert_eq!(summary.failed_required_operations, 1);
+    assert_eq!(unreadable.open_ids().await?.len(), 0);
+    assert_eq!(readable.open_ids().await?.len(), 1);
+    Ok(())
+}
+
+/// While a config's network policy can't be read, NotReady eviction keeps its
+/// slot on a labeled worker when most labeled workers are not ready. Its slots
+/// on unlabeled NotReady workers and on cordoned workers are evicted.
+#[tokio::test]
+async fn an_unreadable_template_policy_keeps_a_slot_on_a_not_ready_labeled_worker() -> TestResult {
+    let db = pg_test_db().await?;
+    let p = SeededPool::new(&db.pool, 0x73).await?;
+    sqlx::query(sql!(
+        "UPDATE templates SET network_policy_json = '{\"version\": \"unknown\"}' WHERE name = $1"
+    ))
+    .bind(p.tname.as_str())
+    .execute(&db.pool)
+    .await?;
+    let labeled = p.warming("space-sbx-labeled").await?;
+    let plain = p.warming("space-sbx-plain").await?;
+    let cordoned = p.warming("space-sbx-cordoned").await?;
+    let pod_cache = pod_cache_from([
+        wpod(&labeled.pod_name, p.config_id, "w-labeled", false),
+        wpod(&plain.pod_name, p.config_id, "w-plain-nr", false),
+        wpod(&cordoned.pod_name, p.config_id, "w-cordoned", false),
+    ]);
+    let node_store = node_store_from([
+        forward_rules_labeled(wnode("w-labeled", false, true, NR)),
+        forward_rules_labeled(wnode("w-cordoned", true, true, OK)),
+        wnode("w-plain-nr", false, true, NR),
+        wnode("w-plain-1", false, true, OK),
+        wnode("w-plain-2", false, true, OK),
+    ]);
+    let mut pod_config = pool_pod_config();
+    pod_config.node_services_ready_affinity = true;
+    let snapshot = NodeHealthSnapshot::capture(&node_store, &pod_cache.store, &pod_config);
+    let (kube, _, _) = mock_kube();
+    let reconciler = Reconciler {
+        pod_cache,
+        node_store,
+        pod_config,
+        ..reconcile_test_reconciler(kube, p.store.clone(), db.pool.clone())
+    };
+    p.set_target_ready(1).await?;
+    let config = seeded_pool_config(&p.store, p.config_id).await;
+
+    let summary = reconciler.reconcile_config(&config, &snapshot).await?;
+
+    assert_eq!(p.open_ids().await?, BTreeSet::from([labeled.id]));
+    assert_eq!(summary.deleted_unhealthy_node_slots, 1);
+    assert_eq!(summary.deleted_cordoned_slots, 1);
+    Ok(())
 }
 
 #[test]

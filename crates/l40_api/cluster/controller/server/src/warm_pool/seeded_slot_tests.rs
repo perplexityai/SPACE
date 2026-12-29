@@ -760,3 +760,76 @@ async fn a_forward_rules_refill_builds_slots_only_with_a_labeled_worker() -> Tes
     }
     Ok(())
 }
+
+/// A forward-rules config with one labeled worker whose node services aren't
+/// ready, in a fleet that is mostly ready, builds its slot there, promotes it
+/// and keeps it on the following pass.
+#[tokio::test]
+async fn a_forward_rules_slot_on_a_not_ready_labeled_worker_is_promoted_and_kept() -> TestResult {
+    use super::readiness_tests::{NR, OK, cap, wnode_slots};
+    if !enter_probe_process() {
+        return Ok(());
+    }
+    let db = pg_test_db().await?;
+    let policy = forward_rule_policy();
+    let pool = TemplatePool::new(&db.pool, &policy, 3, 0x6a).await?;
+    let mut labeled = wnode_slots("w-labeled", false, true, NR, Some("4"));
+    labeled.metadata.labels.get_or_insert_default().insert(
+        pplx_space_sandbox_pod::EGRESS_FORWARD_RULES_NODE_LABEL.into(),
+        pplx_space_sandbox_pod::EGRESS_FORWARD_RULES_NODE_LABEL_VALUE.into(),
+    );
+    let mut pod_config = super::tests::pool_pod_config();
+    pod_config.node_services_ready_affinity = true;
+    let snapshot = || {
+        cap(
+            [
+                labeled.clone(),
+                wnode_slots("w-1", false, true, OK, Some("4")),
+                wnode_slots("w-2", false, true, OK, Some("4")),
+                wnode_slots("w-3", false, true, OK, Some("4")),
+            ],
+            &pod_config,
+        )
+    };
+    let mut config = seeded_pool_config(&pool.store, pool.config_id).await;
+    config.target_ready_slots = 1;
+    let (kube, creates) = pod_recording_kube();
+    let refilling = Reconciler {
+        pod_config: pod_config.clone(),
+        ..reconcile_test_reconciler(kube, pool.store.clone(), db.pool.clone())
+    };
+    let built = refilling.reconcile_config(&config, &snapshot()).await?;
+    assert_eq!(built.created_slots, 1);
+    let mut pod = creates.lock().unwrap()[0].clone();
+    let running = running_ready_pod("pod-uid", "127.0.0.1", "w-labeled");
+    pod.metadata.uid = running.metadata.uid;
+    pod.spec.get_or_insert_default().node_name = Some("w-labeled".to_string());
+    pod.status = running.status;
+    let worker = TestWorkerApi::spawn_answering_policy(vec![confirmed(
+        &policy,
+        &template_ref(3, &policy).to_string(),
+    )])
+    .await;
+    let reconciler = Reconciler {
+        pod_config: pod_config.clone(),
+        ..observing_reconciler(
+            &pool,
+            &db.pool,
+            SandboxPodView::from(pod),
+            &worker,
+            GuardedClusterPolicyWrites::Emit,
+        )
+    };
+
+    let promoted = reconciler.reconcile_config(&config, &snapshot()).await?;
+    let kept = reconciler.reconcile_config(&config, &snapshot()).await?;
+
+    assert_eq!(promoted.marked_ready_slots, 1);
+    for summary in [promoted, kept] {
+        assert_eq!(summary.deleted_unhealthy_node_slots, 0);
+        assert_eq!(summary.created_slots, 0);
+    }
+    let counts = pool.store.slot_counts(pool.config_id).await?;
+    assert_eq!((counts.warming, counts.ready), (0, 1));
+    Ok(())
+}

@@ -50,6 +50,10 @@ pub(super) struct NodeEvictionScope<'a> {
     pub(super) allow_not_ready_eviction: bool,
     pub(super) placement: Option<&'a NodeGroupPlacement>,
     pub(super) required_environment: Option<&'a EnvironmentReference>,
+    /// Whether the config's template policy has egress forward rules, so its
+    /// refill builds slots only on workers that publish the forward-rules
+    /// label.
+    pub(super) egress_forward_rules: bool,
 }
 
 impl<'a> NodeEvictionScope<'a> {
@@ -60,6 +64,7 @@ impl<'a> NodeEvictionScope<'a> {
             allow_not_ready_eviction: false,
             placement: None,
             required_environment: None,
+            egress_forward_rules: false,
         }
     }
 
@@ -79,6 +84,7 @@ impl<'a> NodeEvictionScope<'a> {
             self.allow_not_ready_eviction,
             self.placement,
             self.required_environment,
+            self.egress_forward_rules,
         )
     }
 }
@@ -269,6 +275,7 @@ impl NodeHealthSnapshot {
         allow_not_ready_eviction: bool,
         placement: Option<&NodeGroupPlacement>,
         required_environment: Option<&EnvironmentReference>,
+        egress_forward_rules: bool,
     ) -> Option<UnhealthyNodeReason> {
         if self.cordoned_by_name.contains(node_name) {
             return Some(UnhealthyNodeReason::Cordoned);
@@ -283,18 +290,37 @@ impl NodeHealthSnapshot {
         if !node_is_not_ready_for_eviction(node) {
             return None;
         }
-        let candidates = self.candidate_workers(placement, required_environment, false);
-        if candidates.is_empty() {
+        if !self.scope_within_not_ready_cap(placement, required_environment, false) {
             return None;
         }
-        let candidate_not_ready = candidates
-            .iter()
-            .filter(|candidate| node_is_not_ready_for_eviction(candidate))
-            .count();
-        if !population_within_not_ready_cap(candidate_not_ready, candidates.len()) {
+        // For a forward-rules config judging a host that publishes the label,
+        // the labeled workers in scope must also be within the cap.
+        let labeled_host = egress_forward_rules
+            && node
+                .metadata
+                .labels
+                .as_ref()
+                .is_some_and(node_publishes_egress_forward_rules);
+        if labeled_host && !self.scope_within_not_ready_cap(placement, required_environment, true) {
             return None;
         }
         Some(UnhealthyNodeReason::NotReady)
+    }
+
+    /// Whether the candidate workers in scope, or only those that publish
+    /// the forward-rules label, are non-empty and within the NotReady cap.
+    fn scope_within_not_ready_cap(
+        &self,
+        placement: Option<&NodeGroupPlacement>,
+        required_environment: Option<&EnvironmentReference>,
+        labeled_only: bool,
+    ) -> bool {
+        let candidates = self.candidate_workers(placement, required_environment, labeled_only);
+        let not_ready = candidates
+            .iter()
+            .filter(|candidate| node_is_not_ready_for_eviction(candidate))
+            .count();
+        population_within_not_ready_cap(not_ready, candidates.len())
     }
 
     /// Keeps `node_services_ready_affinity` enabled only while fleet and

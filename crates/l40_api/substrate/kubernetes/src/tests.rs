@@ -12842,6 +12842,94 @@ mod kubernetes_tests {
         Ok(())
     }
 
+    /// When a node stops publishing the forward-rules label after its slot is
+    /// claimed, a claim with forward rules puts that slot back as it was and
+    /// takes the next one on a node that still publishes the label. A claim
+    /// without forward rules adopts the first slot.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_label_withdrawn_during_a_claim_returns_the_slot_to_the_pool() -> Result<(), BoxError>
+    {
+        use kube::runtime::{reflector, watcher::Event};
+        for forward_rules in [true, false] {
+            let label = forward_rules_node_label();
+            let mut fixture = pool_claim_fixture_with_slots(
+                PooledSlotPod {
+                    phase: "Running",
+                    node_name: Some("first-worker"),
+                    nodes: &[("first-worker", Some("workers"))],
+                },
+                &label,
+                &[],
+                &[ExtraPooledSlot {
+                    pod_name: "space-sbx-second-g1",
+                    node_name: "second-worker",
+                    node_labels: &label,
+                }],
+            )
+            .await?;
+            if forward_rules {
+                fixture.network_policy =
+                    super::egress_forward_rules_placement::forward_rules_policy()?;
+            }
+            let warm = fixture.substrate.k8s.caches.clone();
+            let (nodes, mut node_writer) = reflector::store::<Node>();
+            node_writer.apply_watcher_event(&Event::Init);
+            for node in warm.nodes.state() {
+                node_writer.apply_watcher_event(&Event::InitApply((*node).clone()));
+            }
+            node_writer.apply_watcher_event(&Event::InitDone);
+            fixture.substrate.k8s.caches = Arc::new(crate::caches::K8sCaches::for_test(
+                warm.node_api_pods.clone(),
+                nodes,
+                true,
+            ));
+            let first_worker = (*node_with_node_group(
+                "first-worker",
+                &SandboxPodConfigValues::default(),
+                Some("workers"),
+            ))
+            .clone();
+
+            // The claim commits, then waits on this lock to read its node
+            // group candidates.
+            let mut lock = fixture.db.pool.begin().await?;
+            sqlx::query(sql!("LOCK TABLE node_groups IN ACCESS EXCLUSIVE MODE"))
+                .execute(&mut *lock)
+                .await?;
+            let request = fixture.request();
+            let withdraw = async {
+                while fixture.slot_disposition().await?.0 != "claimed" {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+                node_writer.apply_watcher_event(&Event::Apply(first_worker));
+                lock.rollback().await?;
+                Ok::<_, BoxError>(())
+            };
+            let (attempt, withdrawn) = tokio::time::timeout(
+                std::time::Duration::from_secs(30),
+                futures_util::future::join(
+                    fixture.substrate.claim_pooled_execution(&request),
+                    withdraw,
+                ),
+            )
+            .await?;
+            withdrawn?;
+
+            let claim = attempt?.claim.ok_or("a warm slot is adopted")?;
+            if forward_rules {
+                assert_eq!(claim.pod_name, "space-sbx-second-g1");
+                assert_eq!(
+                    fixture.slot_disposition().await?,
+                    ("ready".to_string(), None),
+                    "the first slot goes back to the pool"
+                );
+            } else {
+                assert_eq!(claim.pod_name, "space-sbx-pooled-g1");
+            }
+        }
+        Ok(())
+    }
+
     /// With a cold Node cache no node is known to publish the label, so a
     /// claim with forward rules takes no slot and leaves the pool as it is.
     #[tokio::test(flavor = "current_thread")]
