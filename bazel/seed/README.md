@@ -10,7 +10,7 @@ Other Bzlmod modules can build `@space//bazel/seed:rootfs`, `:base_rootfs`, `:ro
 
 ```starlark
 bazel_dep(name = "rules_rs", version = "0.1.0")
-bazel_dep(name = "aws-lc", version = "5.1.0.bcr.2")
+bazel_dep(name = "aws-lc", version = "5.1.0.bcr.3")
 bazel_dep(name = "llvm", version = "0.8.26")
 
 rust = use_extension("@rules_rs//rs/toolchains:module_extension.bzl", "toolchains")
@@ -53,7 +53,7 @@ Seed creation is split into a cacheable build-time stage and an unprivileged run
 1. Extracts `@seed_resolute_apt//:rootfs` (Ubuntu 26.04 `resolute` packages from `perplexity_rules_distroless`) with `usrmerge` normalization (`/bin`, `/sbin`, `/lib`, `/lib64` normalized under `/usr/*`).
    It then writes `/var/lib/dpkg` from `:dpkg_database`, which registers every unpacked package, including transitive dependencies, with its file list, checksums, conffiles, maintainer scripts and trigger interests, so APT and dpkg in the guest can install, upgrade and remove packages against the seed.
 2. Installs the Bazel-built guest binaries (`//crates/l50_app/spaced/guest/cli:spaced` and `//crates/l50_app/spaced/guest/svc:spaced-svc`), CA certificate bundle (`:seed_cacerts`), and synthesized Debian `postinst` / SPACE systemd configuration (`/etc/passwd`, `/etc/group`, `/etc/shadow`, `/etc/gshadow`, PAM, OpenSSH, `space.target`, `spaced.service`).
-3. Populates the ext4 filesystem unprivileged via upstream BCR `e2fsprogs@1.47.4.bcr.1` (`mke2fs -d`, `debugfs -w`, `e2fsck -fn`, `tune2fs -T`, `resize2fs -M`, +100 MiB headroom resize, and final `e2fsck -fn`).
+3. Populates the ext4 filesystem unprivileged via upstream BCR `e2fsprogs@1.47.4.bcr.2` (`mke2fs -d`, `debugfs -w`, `e2fsck -fn`, `tune2fs -T`, `resize2fs -M`, +100 MiB headroom resize, and final `e2fsck -fn`).
 
 ### Stage 2: Runtime Finalization (Per-Cluster, Unprivileged)
 
@@ -92,7 +92,7 @@ The legacy seed builder (`templates/firecracker/seed/rootfs-builder.sh`) was ori
 
 That path required privileged kernel loop-mounts (`mount -o loop`) and GNU `tar` copy-in because older host `e2fsprogs` versions hit inline-symlink corruption bugs under `mke2fs -d` when `inline_data` was enabled ([tytso/e2fsprogs#295](https://github.com/tytso/e2fsprogs/issues/295)).
 
-`//bazel/seed:rootfs` removes both constraints: packages are assembled declaratively by Bazel from pinned `.deb` archives, and ext4 creation, ownership/mode fixups, device node creation (`/dev/vsock`), shrinking, resizing, and checking run completely unprivileged using upstream BCR `e2fsprogs@1.47.4.bcr.1` (`@e2fsprogs//:{mkfs.ext4,debugfs,e2fsck,resize2fs,dumpe2fs,tune2fs}`).
+`//bazel/seed:rootfs` removes both constraints: packages are assembled declaratively by Bazel from pinned `.deb` archives, and ext4 creation, ownership/mode fixups, device node creation (`/dev/vsock`), shrinking, resizing, and checking run completely unprivileged using upstream BCR `e2fsprogs@1.47.4.bcr.2` (`@e2fsprogs//:{mkfs.ext4,debugfs,e2fsck,resize2fs,dumpe2fs,tune2fs}`).
 
 ## Determinism and Hermeticity Invariants
 

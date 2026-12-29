@@ -4,10 +4,10 @@ module(
     bazel_compatibility = [">=9.2.0"],
 )
 
-bazel_dep(name = "aws-lc", version = "5.1.0.bcr.2")
+bazel_dep(name = "aws-lc", version = "5.1.0.bcr.3")
 bazel_dep(name = "bazel_lib", version = "3.7.0")
 bazel_dep(name = "bazel_skylib", version = "1.9.2")
-bazel_dep(name = "e2fsprogs", version = "1.47.4.bcr.1")
+bazel_dep(name = "e2fsprogs", version = "1.47.4.bcr.2")
 bazel_dep(name = "gazelle", version = "0.53.0")
 bazel_dep(name = "jemalloc", version = "5.3.0-bcr.4")
 bazel_dep(name = "perplexity_rules_distroless", version = "2.0.0")
@@ -35,7 +35,7 @@ bazel_dep(name = "gazelle_rs", version = "1.5.0", dev_dependency = True)
 bazel_dep(name = "gazelle_ts", version = "0.6.5", dev_dependency = True)
 bazel_dep(name = "jq.bzl", version = "0.8.0", dev_dependency = True)
 bazel_dep(name = "llvm", version = "0.8.26", dev_dependency = True)
-bazel_dep(name = "lzo", version = "2.10", dev_dependency = True)
+bazel_dep(name = "lzo", version = "2.10.bcr.1", dev_dependency = True)
 bazel_dep(name = "patchelf", version = "0.19.1", dev_dependency = True)
 bazel_dep(name = "zlib", version = "1.4", dev_dependency = True)
 
@@ -58,26 +58,6 @@ archive_override(
 )
 
 bazel_dep(name = "rules_python_gazelle_plugin", version = "2.4.2", dev_dependency = True)
-
-single_version_override(
-    module_name = "aws-lc",
-    patch_strip = 1,
-    patches = ["//bazel/patches:aws-lc-windows-clang-cl.patch"],
-)
-
-# These modules do not export their license files, which the image layers with
-# binaries built from them include (//bazel/worker).
-single_version_override(
-    module_name = "e2fsprogs",
-    patch_strip = 1,
-    patches = ["//bazel/patches:e2fsprogs-export-licenses.patch"],
-)
-
-single_version_override(
-    module_name = "lzo",
-    patch_strip = 1,
-    patches = ["//bazel/patches:lzo-export-license.patch"],
-)
 
 # perplexity_rules_distroless is not in the Bazel Central Registry yet. Remove
 # this override once a BCR release exists.
@@ -879,29 +859,25 @@ register_execution_platforms(
     dev_dependency = True,
 )
 
+# The next upstream commit removes the in-process Go hooks that
+# //bazel/systemtest/runner uses, so moving past this one means porting the
+# runner to an extension process.
 bazel_dep(name = "rules_systemtest", version = "0.0.0", dev_dependency = True)
 archive_override(
     module_name = "rules_systemtest",
-    integrity = "sha256-ngfTWbpMDyio/TRy5VgVYjZ0m9LzDQchByiAt8fXIX0=",
+    integrity = "sha256-oUm5mMeMHrKifk+E5SuRi/1B78Mb14MgMnuTLtZaYJo=",
     patch_strip = 1,
     patches = ["//bazel/patches:rules-systemtest-env-inherit.patch"],
-    strip_prefix = "rules_systemtest-81bf6124d5cb1a463b698d978567b93cc2303d9f",
-    urls = ["https://github.com/hermeticbuild/rules_systemtest/archive/81bf6124d5cb1a463b698d978567b93cc2303d9f.tar.gz"],
+    strip_prefix = "rules_systemtest-76895139dfe35e6c59ae2f76228103bd401d2ac0",
+    urls = ["https://github.com/hermeticbuild/rules_systemtest/archive/76895139dfe35e6c59ae2f76228103bd401d2ac0.tar.gz"],
 )
 
 bazel_dep(name = "rules_systemtest_src", version = "0.0.0", dev_dependency = True)
 archive_override(
     module_name = "rules_systemtest_src",
-    integrity = "sha256-ngfTWbpMDyio/TRy5VgVYjZ0m9LzDQchByiAt8fXIX0=",
-    patch_strip = 1,
-    patches = [
-        # protobuf >= 37.0 also names its rules_rust crate hub `crates`, and
-        # rules_rust rejects two hubs with one name across modules.
-        "//bazel/patches:rules-systemtest-src-crate-hub-name.patch",
-        "//bazel/patches:rules-systemtest-src-runner.patch",
-    ],
-    strip_prefix = "rules_systemtest-81bf6124d5cb1a463b698d978567b93cc2303d9f/src",
-    urls = ["https://github.com/hermeticbuild/rules_systemtest/archive/81bf6124d5cb1a463b698d978567b93cc2303d9f.tar.gz"],
+    integrity = "sha256-oUm5mMeMHrKifk+E5SuRi/1B78Mb14MgMnuTLtZaYJo=",
+    strip_prefix = "rules_systemtest-76895139dfe35e6c59ae2f76228103bd401d2ac0/src",
+    urls = ["https://github.com/hermeticbuild/rules_systemtest/archive/76895139dfe35e6c59ae2f76228103bd401d2ac0.tar.gz"],
 )
 
 # Register SPACE's custom Kind runner toolchain ahead of the stock runner so
