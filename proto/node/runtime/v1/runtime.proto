@@ -12,6 +12,9 @@ service RuntimeSupervisor {
   rpc StopProcess(StopProcessRequest) returns (StopProcessResponse);
   rpc StopSandboxRuntime(StopSandboxRuntimeRequest) returns (StopSandboxRuntimeResponse);
   rpc UpdateCgroup(UpdateCgroupRequest) returns (UpdateCgroupResponse);
+  // Usage accounting only: never changes the VM. A supervisor that predates it
+  // answers UNIMPLEMENTED and meters nothing.
+  rpc RecordUsageTransition(RecordUsageTransitionRequest) returns (RecordUsageTransitionResponse);
 }
 
 message BindExecutionRequest {
@@ -116,6 +119,36 @@ message UpdateCgroupRequest {
 }
 
 message UpdateCgroupResponse {}
+
+enum UsageTransition {
+  USAGE_TRANSITION_UNSPECIFIED = 0;
+  // The sender probed the VM as running while no pause could start.
+  USAGE_TRANSITION_VERIFIED_RUNNING = 1;
+  // Sent before a pause or stop, whose outcome is still unknown.
+  USAGE_TRANSITION_HALT_REQUESTED = 2;
+  USAGE_TRANSITION_PAUSED = 3;
+  // The pause failed and the sender probed the VM as still running.
+  USAGE_TRANSITION_PAUSE_FAILED = 4;
+}
+
+message RecordUsageTransitionRequest {
+  string sandbox_id = 1;
+  string execution_id = 2;
+  UsageTransition transition = 3;
+  // The guest's memory and the memory.max its launch gives it. With
+  // VERIFIED_RUNNING only, and used only while memory.max still matches.
+  optional uint32 guest_memory_mib = 4;
+  optional uint64 cgroup_memory_mib = 5;
+  // A UUID the sender keeps while it knows that every report about this VM
+  // arrived, and replaces after one may not have or when it restarts. Running
+  // time is counted only between two reports with the same value.
+  string continuity_id = 6;
+  // When the fact held, on the CLOCK_MONOTONIC both processes share. A late
+  // report counts time only up to here.
+  uint64 observed_monotonic_ns = 7;
+}
+
+message RecordUsageTransitionResponse {}
 
 // Node-local host adapter input. Runtime identity, not an executable basename,
 // selects the adapter. Locators supply no trust or artifact identity.

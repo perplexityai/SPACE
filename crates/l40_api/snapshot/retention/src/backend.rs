@@ -33,7 +33,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 #[cfg(feature = "s3")]
-use pplx_space_artifact_model::StorageUri;
+use pplx_space_artifact_model::{StorageUri, is_inside_snapshot_tree};
 #[cfg(feature = "s3")]
 use pplx_space_snapshot_storage::s3::S3StorageBackend;
 #[cfg(feature = "s3")]
@@ -72,6 +72,12 @@ pub enum DeletePrefixError {
         backend: &'static str,
         container: String,
     },
+    /// The URI's key prefix is not a directory inside the suspend-snapshot
+    /// tree. A delete of every object under it could remove objects that
+    /// are not snapshots, so nothing is deleted. Terminal until the row is
+    /// repaired.
+    #[error("storage key prefix {key_prefix:?} is outside the snapshot tree")]
+    OutsideSnapshotTree { key_prefix: String },
     /// Transient or permission-y failure from the object store. Retried
     /// next tick.
     #[error("storage backend delete failed: {0}")]
@@ -166,8 +172,9 @@ fn scheme_of(connection_string: &str) -> &str {
 
 /// S3 implementation of [`StorageBackend`]. Adapts the existing
 /// [`S3StorageBackend`] (list + batch DeleteObjects): parses the `s3://`
-/// URI, enforces the authorized bucket scope, and maps the S3 outcome /
-/// error types onto the neutral ones.
+/// URI, enforces the authorized bucket scope, refuses a key prefix
+/// that is not the directory of one suspend-snapshot attempt or below
+/// one, and maps the S3 outcome / error types onto the neutral ones.
 #[cfg(feature = "s3")]
 pub struct S3Backend {
     inner: S3StorageBackend,
@@ -186,7 +193,7 @@ impl S3Backend {
         }
     }
 
-    /// Parse + scope-check, shared by `validate_route` and
+    /// Parse + scope-check + tree-check, shared by `validate_route` and
     /// `delete_prefix` so the pre-claim answer cannot drift from the
     /// reap-time one.
     fn route(&self, connection_string: &str) -> Result<StorageUri, DeletePrefixError> {
@@ -201,6 +208,14 @@ impl S3Backend {
             return Err(DeletePrefixError::OutOfScope {
                 backend: "s3",
                 container: uri.bucket.clone(),
+            });
+        }
+        // The delete removes every object under the prefix. The
+        // directory of a sandbox holds all of its attempts, and the
+        // bucket also holds objects that are not snapshots.
+        if !is_inside_snapshot_tree(&uri.key_prefix) {
+            return Err(DeletePrefixError::OutsideSnapshotTree {
+                key_prefix: uri.key_prefix.clone(),
             });
         }
         Ok(uri)
@@ -229,6 +244,9 @@ impl StorageBackend for S3Backend {
                     Ok(DeletePrefixOutcome::Deleted { count })
                 }
                 Ok(S3DeletePrefixOutcome::AlreadyGone) => Ok(DeletePrefixOutcome::AlreadyGone),
+                Err(S3DeletePrefixError::OutsideSnapshotTree { key_prefix }) => {
+                    Err(DeletePrefixError::OutsideSnapshotTree { key_prefix })
+                }
                 Err(S3DeletePrefixError::Backend(msg)) => Err(DeletePrefixError::Backend(msg)),
             }
         })

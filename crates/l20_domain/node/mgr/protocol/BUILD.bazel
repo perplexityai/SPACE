@@ -32,6 +32,8 @@ space_rust_library(
         "src/capture_receipt.rs",
         "src/execution_fence.rs",
         "src/lib.rs",
+        "src/volume_slot_refusal.rs",
+        "src/volume_stamp.rs",
     ],
     aliases = {
         "//crates/l20_domain/execution/common:lib": "pplx_space_execution_common",
@@ -60,6 +62,8 @@ space_rust_test(
         "src/capture_receipt.rs",
         "src/execution_fence.rs",
         "src/lib.rs",
+        "src/volume_slot_refusal.rs",
+        "src/volume_stamp.rs",
     ],
     aliases = {
         "//crates/l20_domain/execution/common:lib": "pplx_space_execution_common",

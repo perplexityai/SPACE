@@ -8,19 +8,19 @@ AWS / EKS workload identity for the SPACE credential manager
 Creates a single AWS IAM role whose trust policy grants
 `sts:AssumeRoleWithWebIdentity` to the EKS cluster's OIDC provider, scoped
 to one specific `(namespace, service_account)` pair via the `:sub` claim.
-The Kubernetes ServiceAccount of that name (created by the
-`space-credential-manager` Helm subchart) carries the matching
-`eks.amazonaws.com/role-arn` annotation, which is how IRSA binds the two.
+A Kubernetes ServiceAccount of that name that carries the matching
+`eks.amazonaws.com/role-arn` annotation is bound to the role; that is how
+IRSA binds the two.
 
 ## What this module does **not** do
 
 - It attaches **no** `aws_iam_role_policy`. The role exists but has zero AWS
-  permissions inside this module. The owning stack attaches purpose-specific
-  storage policies used by ExchangeToken. Organization key access remains at
+  permissions, and the owning stack keeps it that way. The node-local
+  credential manager forwards ExchangeToken to the credential authority, which
+  issues the scoped storage credentials. Organization key access remains at
   the external branching-key broker.
 - It does not create the Kubernetes ServiceAccount. The Helm chart owns
-  that resource; this module only emits the annotation map you should
-  apply to it.
+  that resource; this module only emits the annotation map for it.
 
 ## Cross-cloud portability
 
@@ -55,8 +55,9 @@ module "credential_manager_iam" {
 }
 ```
 
-Set `credentialManager.serviceAccount.annotations` in the deployment's worker
-Helm values to use `module.credential_manager_iam.role_arn`.
+The node-local credential manager does not need the annotation: it calls no
+AWS API. If you do set `credentialManager.serviceAccount.annotations` in the
+deployment's worker Helm values, use `module.credential_manager_iam.role_arn`.
 
 ## Inputs
 
@@ -67,5 +68,5 @@ See `variables.tf`.
 | Name | Description |
 |---|---|
 | `role_arn` | ARN of the created IAM role. |
-| `role_name` | Name of the IAM role; used by the owning stack's purpose-specific policy attachments. |
+| `role_name` | Name of the IAM role; the owning stack uses it to keep the role free of managed policies. |
 | `service_account_annotations` | Map suitable for the Helm chart's `serviceAccount.annotations` value (`{ "eks.amazonaws.com/role-arn" = ... }`). |

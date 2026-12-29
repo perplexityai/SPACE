@@ -55,6 +55,7 @@ interface DraftRule {
   decision: DraftDecision;
   script: string;
   notes: string;
+  ports?: string;
 }
 
 interface RuleValidationError {
@@ -174,6 +175,7 @@ function draftRulesFromPolicy(policy?: NetworkPolicyV1 | null): DraftRule[] {
         decision,
         script: '',
         notes: '',
+        ...(entry.ports ? { ports: entry.ports } : {}),
       });
     }
   };
@@ -319,7 +321,8 @@ function draftRulesEqual(left: DraftRule[], right: DraftRule[]): boolean {
       rule.pattern === other.pattern &&
       rule.decision === other.decision &&
       rule.script === other.script &&
-      rule.notes === other.notes
+      rule.notes === other.notes &&
+      rule.ports === other.ports
     );
   });
 }
@@ -332,10 +335,11 @@ function destinationDecisionEntries(
 }
 
 function destinationTagLabel(entry: NetworkPolicyDestinationV1): string {
-  if ('ip' in entry) return `ip:${entry.ip}`;
-  if ('cidr' in entry) return `cidr:${entry.cidr}`;
-  if ('wildcard_domain' in entry) return `domain:${entry.wildcard_domain}`;
-  return `domain:${entry.domain}`;
+  const ports = entry.ports ? ` ports:${entry.ports}` : '';
+  if ('ip' in entry) return `ip:${entry.ip}${ports}`;
+  if ('cidr' in entry) return `cidr:${entry.cidr}${ports}`;
+  if ('wildcard_domain' in entry) return `domain:${entry.wildcard_domain}${ports}`;
+  return `domain:${entry.domain}${ports}`;
 }
 
 export function NetworkPolicyDetails({ policy }: { policy?: NetworkPolicyV1 | null }) {

@@ -107,6 +107,7 @@ impl SandboxManagerService {
                     Err(error) => return Err(error),
                 };
                 let mut resync = tokio::time::interval(Duration::from_secs(5));
+                let mut replayed = None;
                 loop {
                     let seen = tokio::select! {
                         value = stream.message() => value?.ok_or_else(|| Status::unavailable("metadata stream closed"))?,
@@ -114,7 +115,13 @@ impl SandboxManagerService {
                     };
                     let current = self.lookup_sandbox(id)?;
                     if !current.state.is_unowned(SandboxState::Started) || current.node_execution_id != Some(execution) { return Ok::<_, Status>(()); }
-                    if !seen.customer_admission_held { continue; }
+                    if !seen.customer_admission_held {
+                        if replayed.as_ref() != Some(&seen.incarnation) {
+                            self.replay_confinement(id, execution).await?;
+                            replayed = Some(seen.incarnation);
+                        }
+                        continue;
+                    }
                     if crate::db::read::active_guest_update(&*self.db_conn()?, id).map_err(internal)?.is_some() { continue; }
                     if !matches!(phase(&seen)?, wire::Phase::Stable | wire::Phase::Committed | wire::Phase::RolledBack | wire::Phase::Restarted | wire::Phase::Staged | wire::Phase::RecoveryRequired) { continue; }
                     let CleanupLockTryResult::Acquired(_cleanup) = self.try_cleanup_fence(id) else { continue; };
@@ -132,6 +139,8 @@ impl SandboxManagerService {
                         expected_boot_id: seen.boot_id, expected_incarnation: seen.incarnation.clone(), configuration_revision: 1 })).await?;
                     let current = self.lookup_sandbox(id)?;
                     if !current.state.is_unowned(SandboxState::Started) || current.node_execution_id != Some(execution) { return Ok(()); }
+                    self.replay_confinement(id, execution).await?;
+                    replayed = Some(seen.incarnation.clone());
                     client.release(request(wire::ReleaseRequest { owner: Some(owner), expected_incarnation: seen.incarnation, configuration_revision: 1 })).await?;
                 }
             }.await;

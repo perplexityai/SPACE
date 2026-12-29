@@ -53,10 +53,16 @@ BLOCKED_PORT = 18081
 ALLOWED_PORT = 18082
 # What the run sets, keyed as the adapter keys them. The controller's
 # timings are the shortest that keep a check after every tick: a check two
-# ticks after issue, then one every five ticks. The proof's age stays at its
+# ticks after issue, then one every five ticks. The attempt deadline is
+# shorter than its 600 s default so the held-wakeup fault case fails in about
+# two and a half minutes rather than ten. It counts from issuance, and each
+# re-ask past it charges an attempt, so it must outlast a node's pass plus
+# `WITHHELD_HOLD_SECONDS` (90 s): that hold refuses an item that has failed,
+# and it ended 101 s after promotion in CI. The proof's age stays at its
 # default, which must exceed the 300 s report window plus a revisit.
 TICK_SECONDS = 2
 REVISIT_SECONDS = 10
+ATTEMPT_DEADLINE_SECONDS = 120
 SETTINGS: Mapping[str, str] = {
     "internal-api:SPACE_FIREWALL_RULES_ENROLLMENT_ENABLED": "true",
     "internal-api:SPACE_CLUSTER_API_AUTH_FIREWALL_RULES_FETCH_SERVICE_ACCOUNTS": "space-node-ctl",
@@ -74,6 +80,7 @@ SETTINGS: Mapping[str, str] = {
     "controller:SPACE_FIREWALL_RULES_CONTROLLER_TICK_SECS": str(TICK_SECONDS),
     "controller:SPACE_FIREWALL_RULES_CONTROLLER_FIRST_CHECK_IN_SECS": str(2 * TICK_SECONDS),
     "controller:SPACE_FIREWALL_RULES_CONTROLLER_REVISIT_IN_SECS": str(REVISIT_SECONDS),
+    "controller:SPACE_FIREWALL_RULES_CONTROLLER_ATTEMPT_DEADLINE_SECS": str(ATTEMPT_DEADLINE_SECONDS),
     "api:SPACE_FIREWALL_RULES_ENROLLMENT_ENABLED": "true",
     "admin-api:SPACE_FIREWALL_RULES_ENROLLMENT_ENABLED": "true",
 }

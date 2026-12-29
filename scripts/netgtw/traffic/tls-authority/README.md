@@ -5,8 +5,9 @@ encrypted HTTP authority on the same edge IP. This deterministic reproduction
 exercises that boundary in the actual
 `space-netgtw-svc`, using the [traffic harness](../README.md)'s real TPROXY
 network namespaces. The upstream records both parsed authorities and exact
-nonce-bearing payloads. No VM or database is required. The runner downloads a pinned public development
-certificate before starting isolated peers; application traffic stays local.
+nonce-bearing payloads. No VM or database is required. `run.py` downloads a pinned public development
+certificate before starting isolated peers; under Bazel, `MODULE.bazel` fetches
+it before the test starts. Application traffic stays local.
 
 ## Reproduce and compare
 
@@ -75,10 +76,13 @@ the real HostControl gateway-intermediate issuance RPC; the production gateway
 generates its own keys and leaf certificates. Origin peers serve the public
 `*.127-0-0-1.dev` development identity published by
 [AppCove](https://github.com/appcove/127-0-0-1.dev) under BSD-2-Clause. The runner
-pins the source revision and SHA-256 of the chain, key and license. The pinned
+and the matching `MODULE.bazel` `http_file` entries pin the source revision and
+SHA-256 of the chain, key and license. The pinned
 certificate expires **2027-02-03** (UTC); renewal requires updating the reviewed pins.
-An expired or unverifiable identity fails the suite. Downloads and private keys
-stay in temporary directories and are removed after the run.
+An expired or unverifiable identity fails the suite. Standalone `run.py` keeps
+its downloads, including the private key, in a temporary directory that it
+removes after the run. The Bazel suite removes only its temporary copy; the
+fetched files stay in Bazel's caches and output base.
 
 The gateway verifies these peers with its existing public trust roots. The peer
 certificate arguments only configure fixture servers and never reach the gateway.
