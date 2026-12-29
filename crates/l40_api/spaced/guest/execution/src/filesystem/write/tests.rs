@@ -39,6 +39,7 @@ async fn only_explicit_finish_completes_a_worker_upload() {
             tokio_util::sync::CancellationToken::new(),
             Arc::new(UploadBufferPool::new()),
             tokio_util::task::TaskTracker::new(),
+            crate::filesystem::Resolution::Normal,
         )
         .await;
         assert_eq!(result.is_ok(), finished);
@@ -202,6 +203,7 @@ async fn write_frames(
         tokio_util::sync::CancellationToken::new(),
         Arc::new(UploadBufferPool::new()),
         tokio_util::task::TaskTracker::new(),
+        crate::filesystem::Resolution::Normal,
     )
     .await
 }

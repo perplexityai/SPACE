@@ -103,6 +103,9 @@ runs:
       uses: ./.github/actions/setup-buildbuddy
       with:
         repo-cache: "false"
+        # bazel-diff only runs `bazel query`, which tools/ci/bazel.sh never
+        # tags with the fingerprint, and the gate runs no host-local tests.
+        runner-fingerprint: "false"
 
     - name: Evaluate impacted targets with bazel-diff
       id: run-gate
@@ -113,6 +116,7 @@ runs:
         BASE_SHA: ${{ steps.precheck.outputs.base_sha }}
         BASE_CACHE_HIT: ${{ steps.restore-base.outputs.cache-hit }}
         BASE_HASHES_PATH: ${{ runner.temp }}/bazel-diff-cache/base_pg.json
+        SEED_KEY: ${{ steps.restore-seed.outputs.cache-matched-key }}
         SEED_FILEPATHS: ${{ github.action_path }}/seed-filepaths.txt
       run: bash "${GITHUB_ACTION_PATH}/run-gate.sh"
 

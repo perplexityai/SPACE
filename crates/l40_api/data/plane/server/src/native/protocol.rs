@@ -33,6 +33,7 @@ pub(crate) fn process_start_request(
                 stdin: true,
                 pty: Some(pty_config(request.size)),
                 clean_env: false,
+                confinement: None,
                 process_id,
             })
         }
@@ -54,6 +55,7 @@ pub(crate) fn process_start_request(
                 stdin: request.stdin.unwrap_or(false),
                 pty: request.pty.map(|size| pty_config(Some(size))),
                 clean_env: false,
+                confinement: None,
                 process_id,
             })
         }

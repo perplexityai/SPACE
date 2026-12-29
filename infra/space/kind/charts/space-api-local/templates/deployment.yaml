@@ -367,8 +367,10 @@ spec:
             httpGet:
               path: /readyz
               port: http
-            initialDelaySeconds: 3
-            periodSeconds: 5
+            # Cadence and unready window (values.yaml readinessProbe).
+            initialDelaySeconds: {{ .Values.readinessProbe.initialDelaySeconds | int }}
+            periodSeconds: {{ .Values.readinessProbe.periodSeconds | int }}
+            failureThreshold: {{ .Values.readinessProbe.failureThreshold | int }}
           livenessProbe:
             httpGet:
               path: /healthz
