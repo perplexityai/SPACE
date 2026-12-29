@@ -45,6 +45,7 @@ pub fn created_with_armed_create_cleanup(
         None,
         None,
         None,
+        false,
     )
     .unwrap();
     let outcome = update_state_from(conn, &id, &edges::CREATE_COMPLETE).unwrap();

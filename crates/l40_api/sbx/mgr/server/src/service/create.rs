@@ -487,6 +487,7 @@ impl SandboxManagerService {
                 ),
                 open_route_activation.as_ref(),
                 execution,
+                req.warm_pool_slot,
             )
             .map_err(|e| Status::internal(format!("db insert failed: {e}")))?;
         }
@@ -513,14 +514,7 @@ impl SandboxManagerService {
 
         let update_result = {
             let db = self.create_db_conn()?;
-            // Before the state write that lets the sandbox start.
-            if req.warm_pool_slot {
-                crate::db::mark_unclaimed_pool_slot(&db, &id)
-                    .map_err(|e| Status::internal(format!("mark warm-pool slot: {e}")))
-            } else {
-                Ok(())
-            }
-            .and_then(|()| write_create_completed(&db, &id))
+            write_create_completed(&db, &id)
         };
         if let Err(status) = update_result {
             create_cleanup.cleanup_after_failure(

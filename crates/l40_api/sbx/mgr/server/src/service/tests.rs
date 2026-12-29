@@ -2622,6 +2622,7 @@ pub(crate) mod service_tests {
                 )
                 .as_ref(),
                 None,
+                false,
             )
             .unwrap();
             crate::db::test_fixtures::state_write_fixtures::apply_edge(
@@ -7659,6 +7660,7 @@ pub(crate) mod service_tests {
             None,
             None,
             None,
+            false,
         )
         .unwrap();
         let service = service_for_teardown_test(conn);
@@ -10060,6 +10062,7 @@ pub(crate) mod service_tests {
             None,
             None,
             None,
+            false,
         )
         .unwrap();
         let crate::db::CleanupEpisodeRequestOutcome::Requested =
