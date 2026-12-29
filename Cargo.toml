@@ -326,6 +326,7 @@ members = [
     "crates/l10_foundation/disk/merge",
     "crates/l10_foundation/disk/mergejob",
     "crates/l10_foundation/disk/mkfs",
+    "crates/l10_foundation/disk/pieces",
     "crates/l10_foundation/disk/record",
     "crates/l10_foundation/disk/handover",
 ]
@@ -548,6 +549,7 @@ pplx-space-env-map = { path = "crates/l10_foundation/env/map" }
 pplx-space-root-command = { path = "crates/l10_foundation/root/command" }
 pplx-space-ublk-transport = { path = "crates/l10_foundation/ublk/transport" }
 pplx-space-disk-headroom = { path = "crates/l10_foundation/disk/headroom" }
+pplx-space-disk-pieces = { path = "crates/l10_foundation/disk/pieces" }
 pplx-space-disk-merge = { path = "crates/l10_foundation/disk/merge" }
 pplx-space-disk-record = { path = "crates/l10_foundation/disk/record" }
 pplx-space-disk-handover = { path = "crates/l10_foundation/disk/handover" }

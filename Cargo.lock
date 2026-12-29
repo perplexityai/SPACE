@@ -6937,6 +6937,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "pplx-space-disk-pieces"
+version = "0.8.4"
+dependencies = [
+ "sha2 0.11.0",
+ "thiserror 2.0.20",
+]
+
+[[package]]
 name = "pplx-space-disk-record"
 version = "0.8.4"
 dependencies = [
