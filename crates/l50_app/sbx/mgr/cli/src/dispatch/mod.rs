@@ -11,6 +11,7 @@ pub(super) async fn dispatch(
     client: &mut pplx_space_sbx_mgr_client::SandboxManagerGrpcClient,
 ) {
     match command {
+        Commands::GuestVsock { .. } => unreachable!("handled before connecting to sandbox-manager"),
         Commands::GuestUpdate { .. } | Commands::GuestRestart { .. } => {
             guest_update::handle(command, client).await
         }

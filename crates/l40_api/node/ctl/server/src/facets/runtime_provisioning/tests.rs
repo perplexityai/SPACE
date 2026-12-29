@@ -523,6 +523,31 @@ async fn unsupported_entries_do_not_block_known_dependencies_or_claim_convergenc
     assert_eq!(manager.submitted.lock().unwrap().len(), 2);
 }
 
+#[tokio::test]
+async fn environments_kept_for_existing_installs_are_never_requested() {
+    const RETAINED: &str = "ch-54.0-linux-7.2.8";
+    const REBUILT: &str = "ch-54.0-linux-7.2.8-20261125";
+    let manager = FakeManager::default();
+    let state = Provisioning::default();
+
+    let alone = InstallationPlan::new(recipe(&[RETAINED]), host(), catalog()).unwrap();
+    assert_eq!(
+        tick(&alone, &manager, &state).await.unwrap(),
+        Progress::Converged
+    );
+    assert!(manager.submitted.lock().unwrap().is_empty());
+
+    // Its replacement still installs in full, the shared runtime included.
+    let both = InstallationPlan::new(recipe(&[RETAINED, REBUILT]), host(), catalog()).unwrap();
+    let rebuilt = InstallationPlan::new(recipe(&[REBUILT]), host(), catalog()).unwrap();
+    assert_eq!(both.artifacts, rebuilt.artifacts);
+    assert_eq!(
+        tick(&both, &manager, &state).await.unwrap(),
+        Progress::Installing { missing: 2 }
+    );
+    assert_eq!(manager.submitted.lock().unwrap().len(), 2);
+}
+
 #[tokio::test(start_paused = true)]
 async fn timeouts_identify_the_stage_without_extending_the_shared_deadline() {
     let deadline = tokio::time::Instant::now() + RECONCILE_BUDGET;

@@ -175,6 +175,7 @@ enum ClientAcquisition {
 
 #[derive(Clone)]
 pub(crate) struct WorkerPool {
+    pub(crate) ruleset: Option<Arc<crate::confinement::SandboxPolicy>>,
     executable: crate::WorkerExecutable,
     identity_policy: crate::IdentityPolicy,
     guest_cgroups: Option<Arc<crate::ExecutionCgroups>>,
@@ -277,6 +278,7 @@ impl WorkerPool {
     ) -> Self {
         Self {
             executable,
+            ruleset: None,
             identity_policy,
             guest_cgroups,
             shutdown,
@@ -617,6 +619,20 @@ impl WorkerPool {
         result
     }
 
+    /// Check the real worker's Ready handshake without publishing it in the
+    /// pool. A managed candidate has no profile yet and cannot serve traffic.
+    pub(crate) async fn probe(&self, user: &GuestUserName) -> Result<(), Status> {
+        let mut probe = self.clone();
+        probe.shutdown = self.shutdown.child_token();
+        let _cancel = probe.shutdown.clone().drop_guard();
+        if matches!(probe.ruleset.as_deref(), Some(crate::confinement::SandboxPolicy::Managed(slot)) if slot.get().is_none())
+        {
+            probe.ruleset = None;
+        }
+        probe.spawn_worker(user).await?.stop().await;
+        Ok(())
+    }
+
     async fn spawn_worker(&self, user: &GuestUserName) -> Result<WorkerClient, Status> {
         if self.shutdown.is_cancelled() {
             return Err(crate::refused(Status::unavailable("guest shutting down")));
@@ -659,6 +675,25 @@ impl WorkerPool {
             worker_raw_fd,
             self.identity_policy,
         );
+        if let Some(policy) = &self.ruleset {
+            let rules = policy.rules()?;
+            // An old worker rejects the unknown identity mode instead of
+            // silently serving requests without the required restriction.
+            match &rules.enforcement {
+                crate::confinement::Enforcement::Landlock(fd) => {
+                    let fd = Arc::clone(fd);
+                    command.env(
+                        WORKER_IDENTITY_POLICY_ENV,
+                        format!("restricted-landlock:{}", fd.as_raw_fd()),
+                    );
+                    // SAFETY: only fcntl on a live descriptor in the forked child.
+                    unsafe { command.pre_exec(move || clear_fd_cloexec(fd.as_ref())) };
+                }
+                crate::confinement::Enforcement::RpcOnly => {
+                    command.env(WORKER_IDENTITY_POLICY_ENV, "restricted-rpc");
+                }
+            }
+        }
         // The socketpair is CLOEXEC by default. Clear it only in the forked
         // worker so concurrent user process spawns cannot inherit this fd.
         // SAFETY: `pre_exec` installs a closure that runs in the forked child
@@ -935,6 +970,8 @@ pub(crate) enum FilesystemWorkerError {
     ResolveAccount(#[source] crate::identity::ResolveGuestAccountError),
     #[error("failed to assume filesystem worker identity: {0}")]
     AssumeIdentity(#[source] std::io::Error),
+    #[error("failed to confine filesystem worker: {0}")]
+    Confinement(#[source] std::io::Error),
     #[error("failed to create filesystem worker runtime: {0}")]
     CreateRuntime(#[source] std::io::Error),
     #[cfg(feature = "telemetry")]
@@ -962,16 +999,35 @@ pub(crate) fn run_from_environment() -> Result<bool, FilesystemWorkerError> {
         .map_err(FilesystemWorkerError::InvalidFd)?;
     let policy = std::env::var(WORKER_IDENTITY_POLICY_ENV)
         .map_err(FilesystemWorkerError::MissingIdentityPolicy)?;
-    let policy = crate::IdentityPolicy::parse(&policy)
-        .map_err(FilesystemWorkerError::InvalidIdentityPolicy)?;
-    run_worker(user, raw_fd, policy)?;
+    let (policy, protection) = if let Some(fd) = policy.strip_prefix("restricted-landlock:") {
+        (
+            crate::IdentityPolicy::Restricted,
+            WorkerProtection::Landlock(fd.parse().map_err(FilesystemWorkerError::InvalidFd)?),
+        )
+    } else if policy == "restricted-rpc" {
+        (crate::IdentityPolicy::Restricted, WorkerProtection::RpcOnly)
+    } else {
+        (
+            crate::IdentityPolicy::parse(&policy)
+                .map_err(FilesystemWorkerError::InvalidIdentityPolicy)?,
+            WorkerProtection::None,
+        )
+    };
+    run_worker(user, raw_fd, policy, protection)?;
     Ok(true)
+}
+
+enum WorkerProtection {
+    None,
+    Landlock(RawFd),
+    RpcOnly,
 }
 
 fn run_worker(
     user: GuestUserName,
     raw_fd: RawFd,
     policy: crate::IdentityPolicy,
+    protection: WorkerProtection,
 ) -> Result<(), FilesystemWorkerError> {
     if policy == crate::IdentityPolicy::Restricted {
         // capset and no_new_privs affect only the calling thread. Dispatch must
@@ -1001,6 +1057,17 @@ fn run_worker(
     account
         .assume_process_credentials(policy)
         .map_err(FilesystemWorkerError::AssumeIdentity)?;
+    use crate::filesystem::Resolution;
+    let resolution = match protection {
+        WorkerProtection::None => Resolution::Normal,
+        WorkerProtection::RpcOnly => Resolution::NoSymlinks,
+        WorkerProtection::Landlock(fd) => {
+            crate::confinement::restrict(fd).map_err(FilesystemWorkerError::Confinement)?;
+            nix::unistd::close(fd)
+                .map_err(|error| FilesystemWorkerError::Confinement(error.into()))?;
+            Resolution::Landlock
+        }
+    };
 
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -1014,7 +1081,7 @@ fn run_worker(
         let telemetry =
             pplx_space_service_host::init_service_subprocess(crate::WORKER_SERVICE_NAME)
                 .map_err(FilesystemWorkerError::Telemetry)?;
-        let result = serve_worker_stream(stream, account).await;
+        let result = serve_worker_stream(stream, account, resolution).await;
         // Keep this current-thread runtime driving network I/O while the
         // shared guard performs its bounded metrics and trace shutdown.
         // Supervisor SIGKILL bypasses destructors and can lose pending data.
@@ -1027,6 +1094,7 @@ fn run_worker(
 async fn serve_worker_stream(
     stream: std::os::unix::net::UnixStream,
     account: GuestAccount,
+    resolution: crate::filesystem::Resolution,
 ) -> Result<(), FilesystemWorkerError> {
     let stream =
         tokio::net::UnixStream::from_std(stream).map_err(FilesystemWorkerError::AdoptStream)?;
@@ -1036,6 +1104,7 @@ async fn serve_worker_stream(
     let mut service =
         FilesystemWorkerService::new(account.name().clone(), CancellationToken::new());
     service.account = Some(Arc::new(account));
+    service.resolution = resolution;
     pplx_space_common_grpc::grpc_server_builder()
         .concurrency_limit_per_connection(IDENTITY_WORKER_MAX_CONCURRENT_REQUESTS)
         .add_service(

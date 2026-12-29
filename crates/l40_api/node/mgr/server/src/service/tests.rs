@@ -1253,6 +1253,7 @@ pub(super) mod service_tests {
                 },
             },
             guest_console_logs: false,
+            usage_reports: super::usage::UsageReports::new(false),
             execution_policy: std::sync::Arc::new(
                 super::execution_policy::ExecutionPolicyState::load(
                     pplx_space_node_runtime_core::selection::ExecutionPolicy::parse(
@@ -1285,6 +1286,10 @@ pub(super) mod service_tests {
             cleanup_operations: CleanupOperationRegistry::default(),
             orphan_inventory: orphan_inventory::OrphanInventory::default(),
             snapshot_inventory: snapshot_inventory::SnapshotInventory::default(),
+            volume_slot_readers: Default::default(),
+            volume_slot_looks: std::sync::Arc::new(tokio::sync::Semaphore::new(
+                super::super::volume_slots::MAX_LOOKS,
+            )),
             encrypted_capture_io: None,
             #[cfg(target_os = "linux")]
             firewall_sync: None,

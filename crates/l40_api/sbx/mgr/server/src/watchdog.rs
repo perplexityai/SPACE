@@ -3251,6 +3251,8 @@ async fn reconcile_pause_failed_quarantine(
         lifecycle_epochs.record_edge(&sandbox_id_string).await;
         if target == crate::db::PauseFailedRecoveryTarget::Paused {
             snapshot_scheduler.remove_sandbox(&sandbox_id_string).await;
+        } else {
+            crate::usage_reports::sandbox_started(&sandbox_id_string);
         }
         mark_sandbox_dirty(db, &sandbox_id_string);
         tracing::info!(

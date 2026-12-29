@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 use std::time::SystemTime;
-use tokio::sync::{Mutex, MutexGuard, watch};
+use tokio::sync::watch;
 use tokio::time::Instant;
 use tonic::Status;
 use uuid::Uuid;
@@ -24,21 +24,18 @@ impl Grant {
 }
 
 pub(super) struct Grants {
-    generation: Mutex<u64>,
     current: watch::Sender<Option<Grant>>,
 }
 
 impl Default for Grants {
     fn default() -> Self {
         Self {
-            generation: Mutex::new(0),
             current: watch::channel(None).0,
         }
     }
 }
 
 pub(super) struct Update<'a> {
-    _guard: MutexGuard<'a, u64>,
     grants: &'a Grants,
     next: Option<Grant>,
     refused: Option<Status>,
@@ -53,16 +50,7 @@ impl Update<'_> {
 }
 
 impl Grants {
-    pub(super) async fn begin(
-        &self,
-        generation: u64,
-        config: Option<&SshAccessConfig>,
-    ) -> Result<Update<'_>, Status> {
-        let mut guard = self.generation.lock().await;
-        if generation < *guard {
-            return Err(Status::aborted("superseded guest configuration"));
-        }
-        *guard = generation;
+    pub(super) fn begin(&self, config: Option<&SshAccessConfig>) -> Update<'_> {
         let next = config
             .filter(|c| c.state == SshAccessState::Enabled as i32)
             .map(parse_grant)
@@ -84,12 +72,11 @@ impl Grants {
                 }
                 _ => *current = None,
             });
-        Ok(Update {
-            _guard: guard,
+        Update {
             grants: self,
             next,
             refused,
-        })
+        }
     }
 
     pub(super) fn admit(&self) -> Result<Lease, Status> {
@@ -252,16 +239,15 @@ mod tests {
         }
     }
 
-    async fn install(grants: &Grants, generation: u64, config: &SshAccessConfig) {
-        let mut update = grants.begin(generation, Some(config)).await.unwrap();
-        update.commit().unwrap();
+    fn install(grants: &Grants, config: &SshAccessConfig) {
+        grants.begin(Some(config)).commit().unwrap();
     }
 
     #[tokio::test]
     async fn only_an_absent_deadline_is_permanent() {
         let grants = Grants::default();
         let mut config = open(1, None);
-        install(&grants, 1, &config).await;
+        install(&grants, &config);
         grants.admit().unwrap();
         for (seconds, nanos) in [
             (253_402_300_800, 0),
@@ -270,14 +256,7 @@ mod tests {
             (0, 0),
         ] {
             config.expires_at = Some(prost_types::Timestamp { seconds, nanos });
-            assert!(
-                grants
-                    .begin(2, Some(&config))
-                    .await
-                    .unwrap()
-                    .refused()
-                    .is_some()
-            );
+            assert!(grants.begin(Some(&config)).refused().is_some());
             assert!(grants.admit().is_err());
         }
     }
@@ -286,9 +265,9 @@ mod tests {
     async fn continuous_renewal_survives_but_an_expired_or_replaced_lease_never_revives() {
         let grants = Grants::default();
         assert!(grants.admit().is_err());
-        install(&grants, 1, &open(1, Some(5))).await;
+        install(&grants, &open(1, Some(5)));
         let original = grants.admit().unwrap();
-        install(&grants, 2, &open(1, Some(10))).await;
+        install(&grants, &open(1, Some(10)));
         assert!(
             tokio::time::timeout(Duration::from_secs(6), original.clone().cancelled())
                 .await
@@ -296,21 +275,20 @@ mod tests {
         );
         tokio::time::advance(Duration::from_secs(5)).await;
         assert!(grants.admit().is_err());
-        install(&grants, 3, &open(1, Some(10))).await;
+        install(&grants, &open(1, Some(10)));
         tokio::time::timeout(Duration::from_millis(1), original.cancelled())
             .await
             .unwrap();
         let reopened = grants.admit().unwrap();
-        install(&grants, 5, &open(1, Some(10))).await;
+        install(&grants, &open(1, Some(10)));
         assert!(
             tokio::time::timeout(Duration::from_millis(1), reopened.clone().cancelled())
                 .await
                 .is_err()
         );
-        assert!(grants.begin(4, None).await.is_err());
-        drop(grants.begin(6, None).await.unwrap());
+        grants.begin(None);
         assert!(grants.admit().is_err());
-        install(&grants, 7, &open(1, Some(10))).await;
+        install(&grants, &open(1, Some(10)));
         tokio::time::timeout(Duration::from_millis(1), reopened.cancelled())
             .await
             .unwrap();
@@ -330,7 +308,7 @@ mod tests {
             (60, false, tonic::Code::DeadlineExceeded),
         ] {
             let grants = Grants::default();
-            install(&grants, 1, &open(1, Some(window))).await;
+            install(&grants, &open(1, Some(window)));
             let lease = grants.admit().unwrap();
             let shutdown = tokio_util::sync::CancellationToken::new();
             if stop {

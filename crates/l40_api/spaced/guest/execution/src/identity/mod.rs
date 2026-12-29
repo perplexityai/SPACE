@@ -8,9 +8,9 @@ mod unix;
 #[cfg(target_os = "linux")]
 pub(super) use linux::{GuestAccount, ResolveGuestAccountError};
 #[cfg(not(unix))]
-pub(super) use other::{GuestAccount, ResolveGuestAccountError};
+pub(super) use other::GuestAccount;
 #[cfg(all(unix, not(target_os = "linux")))]
-pub(super) use unix::{GuestAccount, ResolveGuestAccountError};
+pub(super) use unix::GuestAccount;
 
 #[cfg(any(target_os = "linux", test))]
 fn supplementary_groups_match(

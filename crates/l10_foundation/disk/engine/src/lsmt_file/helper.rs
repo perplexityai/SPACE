@@ -1,0 +1,463 @@
+// Ported from AgentENV storage/overlaybd/src/lsmt/file/helper.rs L1-29 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
+// Ported from AgentENV storage/overlaybd/src/lsmt/file/helper.rs L33-171 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
+// Ported from AgentENV storage/overlaybd/src/lsmt/file/helper.rs L180-209 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
+// Ported from AgentENV storage/overlaybd/src/lsmt/file/helper.rs L787-796 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
+// Ported from AgentENV storage/overlaybd/src/lsmt/file/helper.rs L912-1067 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
+// Ported from AgentENV storage/overlaybd/src/lsmt/file/helper.rs L1121-1177 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
+// (https://github.com/kvcache-ai/AgentENV). Copyright (c) 2026 AgentENV. MIT License:
+// see LICENSE-AgentENV.txt in this crate. Modified for SPACE by Perplexity AI.
+use super::types::*;
+use crate::lsmt_file::error::{Context, FileError, Result, bail, ensure};
+use std::fs::File;
+use std::mem::size_of;
+use std::os::unix::fs::FileExt;
+use std::path::Path;
+use std::sync::Arc;
+use uuid::Uuid;
+use zerocopy::little_endian::{U32, U64};
+use zerocopy::{FromBytes, IntoBytes};
+
+use crate::lsmt_file::aligned_buffer::AlignedBuffer;
+use crate::lsmt_file::io::vfile_io::{DirectWrite, write_exact};
+use crate::lsmt_file::io::virtual_file::VirtualFile;
+use crate::lsmt_index::format::{DiskSegmentMapping, HeaderTrailer};
+use crate::lsmt_index::index::{Segment, SegmentMapping};
+
+/// The offset of the record of length 0 that fills an unused place of an index: all 50
+/// bits set.
+const UNUSED_OFFSET: u64 = (1 << 50) - 1;
+
+/// Validate the headers and physical layout of an unsealed RW layer pair.
+///
+/// This is intended for external tools that mutate an OverlayBD upper in place
+/// and need a cheap structural check before reopening the image.
+pub fn validate_rw_header_pair_paths(
+    data_path: &Path,
+    index_path: Option<&Path>,
+    expected_virtual_size: u64,
+    expected_layout: RwLayout,
+) -> Result<()> {
+    fn read_header(path: &Path, expected_virtual_size: u64) -> Result<(HeaderTrailer, u64)> {
+        let file = File::open(path).with_context(|| format!("open RW layer {}", path.display()))?;
+        let size = file
+            .metadata()
+            .with_context(|| format!("stat RW layer {}", path.display()))?
+            .len();
+        ensure!(
+            size >= HEADER_SIZE,
+            "RW layer is shorter than its header block: {}",
+            path.display()
+        );
+        let mut bytes = vec![0u8; size_of::<HeaderTrailer>()];
+        file.read_exact_at(&mut bytes, 0)
+            .with_context(|| format!("read RW header {}", path.display()))?;
+        let header = HeaderTrailer::read_from_bytes(&bytes)
+            .map_err(|_| FileError::msg(format!("invalid RW header bytes: {}", path.display())))?;
+        ensure!(
+            header.verify_magic(),
+            "invalid RW header magic: {}",
+            path.display()
+        );
+        ensure!(
+            header.is_header() && !header.is_sealed(),
+            "expected unsealed RW header: {}",
+            path.display()
+        );
+        ensure!(
+            header.virtual_size.get() == expected_virtual_size,
+            "RW virtual size mismatch in {}: expected {}, got {}",
+            path.display(),
+            expected_virtual_size,
+            header.virtual_size.get()
+        );
+        Ok((header, size))
+    }
+
+    let (data_header, data_size) = read_header(data_path, expected_virtual_size)?;
+    ensure!(
+        data_header.is_data_file(),
+        "RW data header has index-file type: {}",
+        data_path.display()
+    );
+    let actual_layout = match (data_header.is_sparse_rw(), data_header.is_hybrid_rw()) {
+        (false, false) => RwLayout::LogStructured,
+        (true, false) => RwLayout::Sparse,
+        (false, true) => RwLayout::HybridLogStructured,
+        (true, true) => bail!("RW data header has both sparse and hybrid flags"),
+    };
+    ensure!(
+        actual_layout == expected_layout,
+        "RW layout mismatch: expected {expected_layout:?}, got {actual_layout:?}"
+    );
+
+    match expected_layout {
+        RwLayout::Sparse => {
+            let expected_size = HEADER_SIZE
+                .checked_add(expected_virtual_size)
+                .context("RW virtual size overflow")?;
+            ensure!(
+                data_size == expected_size,
+                "sparse RW data size mismatch: expected {}, got {}",
+                expected_size,
+                data_size
+            );
+        }
+        RwLayout::LogStructured | RwLayout::HybridLogStructured => {
+            ensure!(
+                index_path.is_some(),
+                "log-structured RW layer requires an index file"
+            );
+        }
+    }
+    if let Some(index_path) = index_path {
+        let (index_header, index_size) = read_header(index_path, expected_virtual_size)?;
+        ensure!(
+            !index_header.is_data_file(),
+            "RW index header has data-file type: {}",
+            index_path.display()
+        );
+        let data_uuid = data_header.uuid;
+        let index_uuid = index_header.uuid;
+        ensure!(index_uuid == data_uuid, "RW data/index UUID mismatch");
+        ensure!(
+            index_header.index_offset.get() == HEADER_SIZE,
+            "RW index header has invalid unsealed index offset: {}",
+            index_header.index_offset.get()
+        );
+        ensure!(
+            index_header.is_hybrid_rw() == data_header.is_hybrid_rw(),
+            "RW data/index hybrid flag mismatch"
+        );
+        ensure!(
+            index_header.is_sparse_rw() == data_header.is_sparse_rw(),
+            "RW data/index sparse flag mismatch"
+        );
+        ensure!(
+            data_size.is_multiple_of(ALIGNMENT),
+            "RW data file size is not {ALIGNMENT}-byte aligned: {data_size}"
+        );
+        ensure!(
+            index_size >= HEADER_SIZE
+                && (index_size - HEADER_SIZE)
+                    .is_multiple_of(size_of::<DiskSegmentMapping>() as u64),
+            "RW index mapping area is misaligned: {index_size}"
+        );
+    }
+    Ok(())
+}
+
+pub(super) fn parse_uuid_field(field: &[u8]) -> Option<Uuid> {
+    let end = field.iter().position(|b| *b == 0).unwrap_or(field.len());
+    if end == 0 {
+        return None;
+    }
+    let s = std::str::from_utf8(field.get(..end)?).ok()?;
+    Uuid::parse_str(s).ok()
+}
+
+fn fill_uuid_field(dst: &mut [u8], uuid: Option<Uuid>) {
+    dst.fill(0);
+    if let Some(u) = uuid {
+        let s = u.hyphenated().to_string();
+        let bytes = s.as_bytes();
+        let n = bytes.len().min(dst.len().saturating_sub(1));
+        let (head, _) = dst.split_at_mut(n);
+        let (text, _) = bytes.split_at(n);
+        head.copy_from_slice(text);
+    }
+}
+
+fn fill_user_tag(dst: &mut [u8], user_tag: Option<&[u8]>) -> Result<()> {
+    dst.fill(0);
+    if let Some(tag) = user_tag {
+        ensure!(
+            tag.len() <= dst.len(),
+            "user tag of {} bytes is longer than the {} bytes of its header field",
+            tag.len(),
+            dst.len()
+        );
+        let n = tag.len().min(dst.len());
+        let (head, _) = dst.split_at_mut(n);
+        head.copy_from_slice(tag);
+    }
+    Ok(())
+}
+
+pub(super) fn rw_header(
+    virtual_size: u64,
+    rw_layout: RwLayout,
+    uuid: Uuid,
+    parent_uuid: Option<Uuid>,
+    user_tag: Option<&[u8]>,
+) -> Result<HeaderTrailer> {
+    let mut header = HeaderTrailer::new();
+    header.size = U32::new(size_of::<HeaderTrailer>() as u32);
+    header.virtual_size = U64::new(virtual_size);
+
+    header.set_header();
+    header.set_data_file();
+    match rw_layout {
+        RwLayout::LogStructured => {}
+        RwLayout::Sparse => header.set_sparse_rw(),
+        RwLayout::HybridLogStructured => header.set_hybrid_rw(),
+    }
+
+    header.set_uuid(&uuid);
+    fill_uuid_field(&mut header.parent_uuid, parent_uuid);
+    fill_user_tag(&mut header.user_tag, user_tag)?;
+    Ok(header)
+}
+
+fn copy_header_block(dst: &mut [u8], header: &HeaderTrailer) {
+    dst.fill(0);
+    let (head, _) = dst.split_at_mut(size_of::<HeaderTrailer>());
+    head.copy_from_slice(header.as_bytes());
+}
+
+pub(super) async fn write_header_block(
+    file: &Arc<dyn VirtualFile>,
+    header: &HeaderTrailer,
+) -> Result<()> {
+    let mut header_buf = AlignedBuffer::new(HEADER_SIZE as usize, ALIGNMENT_USIZE)?;
+    copy_header_block(header_buf.as_mut(), header);
+    write_exact(&DirectWrite, file.as_ref(), 0, header_buf.as_ref()).await?;
+    Ok(())
+}
+
+/// Scan the `file` via seek_data and seek_hole, and creating the [SegmentMapping]s
+/// based on its filled ranges.
+///
+/// - `start_offset`: The begin offset in the file, to start to scan. It will also effect
+///   the logic offset in the SegmentMapping. For example, if start_offset is 4K, then the
+///   logic offset in the returned SegmentMapping will minus 4K from physical offset from the
+///   file.
+///
+/// # The caller decides what "this range is data" is allowed to mean
+///
+/// The extent map is accurate about what it actually claims: which ranges are
+/// *allocated*. The trap is that allocated is not the same as written. APFS
+/// speculatively allocates around scattered writes — a gap smaller than roughly
+/// 16-20 MiB between two written blocks gets allocated whole, see
+/// `crate::lsmt_file::sys::sparse_extents_are_reliable` — so a range can be reported as
+/// data without anyone ever having written it.
+///
+/// This function therefore reports allocation and leaves the interpretation to
+/// the caller, because the two callers need different things from it:
+///
+/// - Recovering a Sparse upper's index (`LSMTFile::open`) needs **written**, and
+///   reading allocation as written is **catastrophic**: a speculatively
+///   allocated block gets claimed as owned by the upper, the upper holds a hole
+///   there, so the read returns zeros and masks every lower layer. That caller
+///   gates on `crate::lsmt_file::sys::sparse_extents_are_reliable`.
+/// - Packaging a raw image into a sealed layer
+///   (`crate::tools::package_raw_as_overlaybd`) only needs **allocated**, and
+///   is happy to copy more than necessary: every reported range is read out of
+///   the source, where an unwritten block reads as zeros, then written to the
+///   output and indexed as ordinary data. The result is byte-for-byte correct
+///   and merely larger. That caller deliberately does not gate — refusing would
+///   leave a fully dense copy as the only option.
+///
+/// The reverse error — written data reported as a hole — would be silent data
+/// loss for both callers, but that would be a filesystem bug rather than a
+/// documented allocation heuristic.
+pub async fn create_mappings_from_sparse(
+    file: &Arc<dyn VirtualFile>,
+    start_offset: u64,
+) -> Result<Vec<SegmentMapping>> {
+    ensure!(
+        start_offset.is_multiple_of(ALIGNMENT),
+        "start_offset {start_offset} of create_mappings_from_sparse must be aligned to {ALIGNMENT} bytes"
+    );
+    let file_size = file.size().await?;
+    if file_size <= start_offset {
+        return Ok(Vec::new());
+    }
+
+    let mut mappings = Vec::new();
+    let mut cursor = start_offset;
+    loop {
+        let begin = match file.seek_data(cursor).await? {
+            Some(v) => v,
+            None => break,
+        };
+        if begin >= file_size {
+            break;
+        }
+        let end = match file.seek_hole(begin).await? {
+            Some(v) => v.min(file_size),
+            // A file has a hole at its end, so `lseek` finds none at or after `begin` only
+            // when the file now ends at or before `begin`.
+            None => bail!(
+                "no hole at or after the data at {begin}: the file was cut short during the \
+                 scan, which started at a size of {file_size} bytes"
+            ),
+        };
+        if end <= begin {
+            break;
+        }
+
+        if begin < start_offset {
+            cursor = end.max(start_offset);
+            continue;
+        }
+
+        // The block arithmetic below truncates, and `end` is clamped to the file
+        // size, so an extent boundary that is not a multiple of ALIGNMENT would
+        // silently drop the trailing partial block: it would read back as zeros
+        // with no error raised anywhere. Both platforms report extent boundaries
+        // at filesystem-block granularity, so in practice this only fires on a
+        // source whose *size* is not a multiple of ALIGNMENT — which is worth
+        // rejecting loudly rather than truncating.
+        ensure!(
+            begin.is_multiple_of(ALIGNMENT) && end.is_multiple_of(ALIGNMENT),
+            "unaligned data extent [{begin}, {end}) reported for a file scanned by \
+             create_mappings_from_sparse: extent boundaries must be multiples of \
+             {ALIGNMENT} bytes"
+        );
+
+        let mut logical = (begin - start_offset) / ALIGNMENT;
+        let mut physical = begin / ALIGNMENT;
+        let mut blocks = (end - begin) / ALIGNMENT;
+        while blocks > 0 {
+            let step = blocks.min(Segment::MAX_LENGTH as u64);
+            mappings.push(SegmentMapping::new(
+                logical,
+                step as u32,
+                physical,
+                false,
+                0,
+            ));
+            logical += step;
+            physical += step;
+            blocks -= step;
+        }
+        cursor = end;
+    }
+    Ok(mappings)
+}
+
+pub(super) fn check_alignment(offset: u64, len: usize) -> Result<()> {
+    ensure!(
+        offset.is_multiple_of(ALIGNMENT) && len.is_multiple_of(ALIGNMENT_USIZE),
+        "IO must be aligned to {} bytes (offset: {}, len: {})",
+        ALIGNMENT,
+        offset,
+        len
+    );
+    Ok(())
+}
+
+/// Not in the ported source: an open refuses a virtual size that no IO can reach the end
+/// of.
+pub(super) fn ensure_whole_sectors(virtual_size: u64) -> Result<()> {
+    ensure!(
+        virtual_size.is_multiple_of(ALIGNMENT),
+        "the virtual size {virtual_size} is not a multiple of {ALIGNMENT} bytes"
+    );
+    Ok(())
+}
+
+/// The trailer that the block `bytes` holds, or an error when it holds none. `bytes` has
+/// at least the size of a [`HeaderTrailer`].
+pub(super) fn parse_trailer(bytes: &[u8]) -> Result<HeaderTrailer> {
+    let (head, _) = bytes.split_at(size_of::<HeaderTrailer>());
+    let ht = HeaderTrailer::read_from_bytes(head).map_err(|_| FileError::msg("Invalid trailer"))?;
+    ensure!(
+        ht.verify_magic() && ht.is_trailer() && ht.is_data_file() && ht.is_sealed(),
+        "trailer magic, trailer type, file type or sealedness doesn't match"
+    );
+    Ok(ht)
+}
+
+pub(super) async fn verify_ht(
+    file: &Arc<dyn VirtualFile>,
+    is_trailer: bool,
+    file_size: u64,
+) -> Result<HeaderTrailer> {
+    if !is_trailer {
+        let mut bytes = vec![0u8; HEADER_SIZE as usize];
+        let read = file.read_at_into(0, &mut bytes).await?;
+        ensure!(
+            read >= size_of::<HeaderTrailer>(),
+            "failed to read file header."
+        );
+        let (head, _) = bytes.split_at(size_of::<HeaderTrailer>());
+        let ht =
+            HeaderTrailer::read_from_bytes(head).map_err(|_| FileError::msg("Invalid header"))?;
+        ensure!(
+            ht.verify_magic() && ht.is_header(),
+            "header magic/type don't match"
+        );
+        Ok(ht)
+    } else {
+        ensure!(file_size >= HEADER_SIZE, "File too small for trailer");
+        let trailer_offset = file_size - HEADER_SIZE;
+        let mut bytes = vec![0u8; HEADER_SIZE as usize];
+        let read = file.read_at_into(trailer_offset, &mut bytes).await?;
+        ensure!(
+            read >= size_of::<HeaderTrailer>(),
+            "failed to read file trailer."
+        );
+        parse_trailer(&bytes)
+    }
+}
+
+async fn load_index(
+    file: &Arc<dyn VirtualFile>,
+    offset: u64,
+    count: usize,
+    reset_tag: bool,
+) -> Result<Vec<SegmentMapping>> {
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+
+    let size_bytes = count
+        .checked_mul(size_of::<DiskSegmentMapping>())
+        .context("index size overflow")?;
+    let file_size = file.size().await?;
+    ensure!(
+        offset
+            .checked_add(size_bytes as u64)
+            .is_some_and(|end| end <= file_size),
+        "index range exceeds file size"
+    );
+    let mut raw_bytes = vec![0u8; size_bytes];
+    let read = file.read_at_into(offset, &mut raw_bytes).await?;
+    ensure!(read >= size_bytes, "Index file too short");
+
+    let mut mappings = Vec::with_capacity(count);
+    let stride = size_of::<DiskSegmentMapping>();
+
+    for bytes in raw_bytes.chunks_exact(stride) {
+        let dm = DiskSegmentMapping::read_from_bytes(bytes)
+            .map_err(|_| FileError::msg("Invalid DiskSegmentMapping"))?;
+
+        let mut m = dm.to_memory()?;
+        // Not in the ported source, which skips every record of length 0: only the
+        // record of an unused place is skipped. A record of that offset with a length
+        // is that of the last sector that a record can name.
+        if m.offset() == UNUSED_OFFSET && m.length() == 0 {
+            continue;
+        }
+        ensure!(m.length() != 0, "the index has a record of length 0");
+        ensure!(
+            m.zeroed || m.has_physical_range(),
+            "data mapping has no physical offset"
+        );
+        if reset_tag {
+            m.tag = 0;
+        }
+        mappings.push(m);
+    }
+
+    Ok(mappings)
+}
+
+pub(super) async fn load_index_and_reset_tags(
+    file: &Arc<dyn VirtualFile>,
+    offset: u64,
+    count: usize,
+) -> Result<Vec<SegmentMapping>> {
+    load_index(file, offset, count, true).await
+}
