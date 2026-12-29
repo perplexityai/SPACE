@@ -8,7 +8,8 @@ import space_smoke as smoke
 # rather than the run waiting out its 60 s facet poll (budget 180 s = three
 # poll periods). The request proves the reconcile path through the fence; the
 # node-ctl crate's TimerTick test proves the poll drives that path. Node writes are serialized with the drain scenario through the
-# worker cordon lease; the boundary label is live on the worker for one probe.
+# worker cordon lease, and with node-ctl setting changes through the node-ctl
+# lease; the boundary label is live on the worker for one probe.
 @smoke.scenario(
     "local.node_ctl_fence_refuses_and_reconciles",
     sandbox=smoke.SandboxConfig(timeout=900),

@@ -321,6 +321,7 @@ class NodeFenceAssertions:
         self._kubeconfig: str | None = None
         self._snapshots: dict[str, Mapping[str, object]] = {}
         self._release_lease: Compensation | None = None
+        self._release_node_ctl_lease: Compensation | None = None
         self._reverts: list[Compensation] = []
         self._slots: str | None = None
         self._slots_stripped = False
@@ -408,9 +409,17 @@ class NodeFenceAssertions:
     # --- snapshots + reverts ----------------------------------------------------
 
     def snapshot_and_arm(self) -> None:
-        """Snapshot every field a probe can touch on both nodes and arm the reverts (and the slots repair) first."""
+        """Snapshot every field a probe can touch on both nodes and arm the reverts (and the slots repair) first.
+
+        Holds the node-ctl Lease, under which the forward-rules label
+        settings change, and then the worker cordon Lease, both until every
+        revert has run. The label scenario takes the two in the same order.
+        """
 
         identity = self._require_identity()
+        self._release_node_ctl_lease = self._scope.defer(
+            "release the node-ctl mutation lease", self._control.acquire_node_ctl_mutation(), critical=True
+        )
         release = self._control.acquire_worker_cordon_mutation()
         self._release_lease = self._scope.defer("release the worker cordon lease", release)
         for node in (identity.node_name, self._require_other()):
@@ -714,12 +723,13 @@ class NodeFenceAssertions:
     def retire(self) -> None:
         """Run the reverts and the slots repair now, then verify both nodes are clean."""
 
-        for compensation in [*self._reverts, self._slots_repair, self._release_lease]:
+        for compensation in [*self._reverts, self._slots_repair, self._release_lease, self._release_node_ctl_lease]:
             if compensation is not None:
                 compensation.release()
         self._reverts = []
         self._slots_repair = None
         self._release_lease = None
+        self._release_node_ctl_lease = None
         for node in (self._require_identity().node_name, self._require_other()):
             found = residue(self._control.node_json(node))
             self._fixture.verify(found == [], "residue remains after the reverts", node=node, residue=found)
