@@ -490,17 +490,18 @@ impl SandboxManagerService {
         if completion == ResidentWakeCompletion::AlreadySatisfied {
             self.auto_lifecycle.record_wake_completed(sandbox_id);
         }
+        let adopted = self.lookup_sandbox(sandbox_id)?;
         // A wake from the control plane claims a warm-pool slot. The shim also
         // sends a route identity, but its wake boots the pod and so names the
         // pod's network namespace.
-        if start.authoritative_route_identity
+        if adopted.unclaimed_pool_slot
+            && start.authoritative_route_identity
             && !matches!(start.network_context, WakeNetworkContext::RuntimePath(_))
             && crate::db::claim_pool_slot(&*self.db_conn()?, sandbox_id)
                 .map_err(|error| Status::internal(format!("claim warm-pool slot: {error}")))?
         {
             crate::usage_reports::sandbox_started(sandbox_id);
         }
-        let adopted = self.lookup_sandbox(sandbox_id)?;
         if let Some(activity) = activity {
             self.touch_runtime_state_for_guest_activity(&adopted, activity)?;
         }
