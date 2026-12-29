@@ -140,11 +140,84 @@ struct StartSandboxContext {
     /// Set only from [`StartAdmission::refuses_unguarded_forward_rules`],
     /// never from the wire, and cleared for Template Manager's Starts.
     refuses_unguarded_forward_rules: bool,
+    /// Set only from [`StartAdmission::guarded_pod`], never from the wire.
+    guarded_pod: Option<GuardedStartPod>,
+}
+
+/// The pod a `GuardedWake`'s Start runs for. After each lock the Start
+/// waits on, it reads the row it goes on with through [`Self::recheck`].
+#[derive(Clone, Debug)]
+pub(super) struct GuardedStartPod {
+    pod_uid: pplx_space_k8s_ids::PodUid,
+    row_unsettled: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl GuardedStartPod {
+    pub(super) fn new(pod_uid: pplx_space_k8s_ids::PodUid) -> Self {
+        Self {
+            pod_uid,
+            row_unsettled: Arc::default(),
+        }
+    }
+
+    pub(super) fn pod_uid(&self) -> &pplx_space_k8s_ids::PodUid {
+        &self.pod_uid
+    }
+
+    /// Whether a [`Self::recheck`] found the row unsettled. The Start
+    /// returned then, before it wrote anything, and the Wake waits for the
+    /// row to settle.
+    pub(super) fn found_row_unsettled(&self) -> bool {
+        self.row_unsettled
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Reads the row with [`crate::db::compare_guarded_wake_row`], as the
+    /// Wake did before it called Start. A compared row is returned. A missing
+    /// row is `NotFound`; a STARTED or PAUSED row whose route names another
+    /// pod is `FailedPrecondition`; a row a transition is moving, that a
+    /// cleanup owns, or with an armed activation is `Unavailable`, and
+    /// [`Self::found_row_unsettled`] is set.
+    pub(super) fn recheck(
+        &self,
+        service: &SandboxManagerService,
+        sandbox_id: &str,
+    ) -> Result<crate::db::SandboxRow, Status> {
+        let read =
+            crate::db::compare_guarded_wake_row(&*service.db_conn()?, sandbox_id, &self.pod_uid)
+                .map_err(super::activation::map_activation_operation_error)?;
+        match read {
+            crate::db::GuardedWakeRead::Compared(row) => Ok(*row),
+            crate::db::GuardedWakeRead::Unsettled(row) => {
+                self.row_unsettled
+                    .store(true, std::sync::atomic::Ordering::Release);
+                Err(Status::unavailable(format!(
+                    "GuardedWake: sandbox {} is {}; the Wake waits for it to settle",
+                    row.id, row.state
+                )))
+            }
+        }
+    }
+}
+
+impl SandboxManagerService {
+    /// The row a Start reads again after a lock wait: compared for
+    /// `guarded_pod` by [`GuardedStartPod::recheck`], else as it is.
+    fn reload_start_row(
+        &self,
+        sandbox_id: &str,
+        guarded_pod: Option<&GuardedStartPod>,
+    ) -> Result<crate::db::SandboxRow, Status> {
+        match guarded_pod {
+            Some(guarded_pod) => guarded_pod.recheck(self, sandbox_id),
+            None => self.lookup_sandbox(sandbox_id),
+        }
+    }
 }
 
 /// What a `Start` from inside sandbox-manager may claim beyond the wire
 /// request, decided by its caller and checked in the activation's claim.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(super) struct StartAdmission {
     /// This cold boot is the runtime upgrade's, and may pass its fence.
     pub(super) runtime_upgrade: Option<crate::db::RuntimeUpgradeOperationId>,
@@ -156,6 +229,9 @@ pub(super) struct StartAdmission {
     /// expected policy reference when the sandbox's persisted cluster policy
     /// has forward rules. Wakes, autostarts and upgrades leave it unset.
     pub(super) refuses_unguarded_forward_rules: bool,
+    /// This is a `GuardedWake`'s Start: a missing row is `NotFound`, and the
+    /// row is compared again after each lock wait.
+    pub(super) guarded_pod: Option<GuardedStartPod>,
 }
 
 struct StartSandboxLookup {
@@ -482,6 +558,7 @@ impl StartSandboxContext {
                 &req.expected_policy_ref,
             )?,
             refuses_unguarded_forward_rules: false,
+            guarded_pod: None,
         })
     }
 }
@@ -806,7 +883,7 @@ impl SandboxManagerService {
         ctx: &StartSandboxContext,
         restrict_to_template_manager_owned: bool,
     ) -> Result<StartSandboxTarget, Status> {
-        match self.lookup_sandbox(sandbox_id) {
+        match self.reload_start_row(sandbox_id, ctx.guarded_pod.as_ref()) {
             Ok(sandbox) => {
                 super::activation_support::validate_route_identity_sandbox(
                     &ctx.space_api_route_identity,
@@ -817,8 +894,11 @@ impl SandboxManagerService {
                     restored_snapshot: RestoredSnapshotProvenance::default(),
                 })))
             }
+            // A GuardedWake wakes a sandbox it found here, so its Start never
+            // restores one that is missing.
             Err(status)
                 if status.code() == tonic::Code::NotFound
+                    && ctx.guarded_pod.is_none()
                     && (ctx.checkpoint == SUSPEND_CHECKPOINT
                         || ctx.restore_artifact_as_new.is_some()) =>
             {
@@ -1368,7 +1448,7 @@ impl SandboxManagerService {
         // activation claim, and a retiring upgrade's checkpoint may be stale; a
         // runtime upgrade inserts its fence under this lock.
         self.refuse_unretired_runtime_upgrade(&sandbox.id)?;
-        let mut sandbox = self.lookup_sandbox(&sandbox.id)?;
+        let mut sandbox = self.reload_start_row(&sandbox.id, ctx.guarded_pod.as_ref())?;
         let mut remote_stage_completed = false;
 
         if sandbox.state.is_unowned(SandboxState::Restoring) {
@@ -1489,7 +1569,7 @@ impl SandboxManagerService {
                 )
                 .await?,
             );
-            sandbox = self.lookup_sandbox(&sandbox.id)?;
+            sandbox = self.reload_start_row(&sandbox.id, ctx.guarded_pod.as_ref())?;
         }
         let _artifact_guard = artifact_guard;
 
@@ -1562,6 +1642,9 @@ impl SandboxManagerService {
                 wait_for_activation_admission(&sandbox.id, staging_lock.lock()),
             )
             .await?;
+            if let Some(guarded_pod) = &ctx.guarded_pod {
+                guarded_pod.recheck(self, &sandbox.id)?;
+            }
             let candidate = ctx
                 .preparation_claim(self)
                 .filter(|_| !sandbox.volume_encryption && restored_snapshot.storage_uri.is_none());
@@ -1682,6 +1765,7 @@ impl SandboxManagerService {
                 open_activation_claim_eligible: ctx.open_activation_claim_eligible,
                 restored_snapshot,
                 expected_node_execution: ctx.expected_node_execution,
+                guarded_pod: ctx.guarded_pod.as_ref(),
             })
             .instrument(resume_span.clone())
             .await;
@@ -1885,6 +1969,7 @@ impl SandboxManagerService {
                     local_artifact_id: None,
                 },
                 expected_node_execution: ctx.expected_node_execution,
+                guarded_pod: None,
             })
             .await?;
         Ok(Some(response))
@@ -1986,9 +2071,11 @@ impl SandboxManagerService {
             runtime_upgrade,
             expected_node_execution,
             refuses_unguarded_forward_rules,
+            guarded_pod,
         } = admission;
         let sandbox_id = &req.sandbox_id;
         let mut start_ctx = StartSandboxContext::from_request(&req)?;
+        start_ctx.guarded_pod = guarded_pod;
         start_ctx.identity_free_direct_authority = identity_free_direct_authority;
         start_ctx.refuses_unguarded_forward_rules =
             refuses_unguarded_forward_rules && !restrict_to_template_manager_owned;
@@ -2291,6 +2378,13 @@ impl SandboxManagerService {
         );
         let activation_fence =
             wait_for_activation_admission(id, activation_lock_owner.lock()).await?;
+        if let Err(error) = match &start_ctx.guarded_pod {
+            Some(guarded_pod) => guarded_pod.recheck(self, id).map(drop),
+            None => Ok(()),
+        } {
+            activation_admission_permit.finish(AdmissionPermitOutcome::Failed);
+            return Err(error);
+        }
         // Under the activation lock, so a rollback cleanup of this claim has
         // either finished, leaving its receipt for the check to see, or can't
         // finish before this start claims the row.

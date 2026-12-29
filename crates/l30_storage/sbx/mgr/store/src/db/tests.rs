@@ -7543,6 +7543,140 @@ fn guarded_wake_read_compares_a_live_row_and_admits_a_retry_of_its_own_pod() {
     ));
 }
 
+/// A STARTED or PAUSED row whose route names `pod`, or none, for the pod
+/// writes below.
+fn live_row_of(conn: &Connection, state: SandboxState, pod: Option<&PodUid>) -> SandboxId {
+    let sandbox_id = SandboxId::new();
+    let id = sandbox_id.to_string();
+    insert_test_sandbox(conn, TestSandboxInsert::new(&id, "podwrit1", state));
+    update_space_api_route_identity(
+        conn,
+        sandbox_id,
+        &SpaceApiRouteIdentity {
+            sandbox_id: Some(sandbox_id),
+            route_generation: Some(RouteGeneration::new(4).unwrap()),
+            current_node_id: Some(pplx_space_accounts::NodeId::new()),
+            substrate_kind: Some(NodeManagedBy::Kubernetes),
+            execution_generation: Some(ExecutionGeneration::new(4).unwrap()),
+            pod_uid: pod.cloned(),
+            activation_attempt_id: Some(SandboxActivationAttemptId::new()),
+        },
+        crate::auto_lifecycle_delete_receipts::RouteIdentityProvenance::ClusterFenced,
+    )
+    .unwrap();
+    sandbox_id
+}
+
+/// The route adoption write for a pod reads the row in its own transaction:
+/// on a STARTED or PAUSED row whose route names another pod, or none, it
+/// answers `false` and writes nothing. For the row's own pod it writes.
+#[test]
+fn the_route_adoption_write_for_a_pod_compares_in_its_transaction() {
+    use super::test_fixtures::state_write_fixtures::{assert_unchanged, snapshot};
+    let own = PodUid::parse("pod-a").unwrap();
+    let other = PodUid::parse("pod-b").unwrap();
+    for state in [SandboxState::Started, SandboxState::Paused] {
+        for row_pod in [Some(&other), None] {
+            let case = format!("{state}: row {row_pod:?}");
+            let conn = test_conn();
+            let sandbox_id = live_row_of(&conn, state, row_pod);
+            let mut adopted = get_sandbox(&conn, &sandbox_id.to_string())
+                .unwrap()
+                .unwrap()
+                .space_api_route_identity;
+            adopted.pod_uid = Some(own.clone());
+            adopted.route_generation = Some(RouteGeneration::new(5).unwrap());
+            let before = snapshot(&conn);
+            assert!(
+                !update_space_api_route_identity_for_pod(
+                    &conn,
+                    sandbox_id,
+                    &adopted,
+                    crate::auto_lifecycle_delete_receipts::RouteIdentityProvenance::ClusterFenced,
+                    &own,
+                )
+                .unwrap(),
+                "{case}"
+            );
+            assert_unchanged(&case, &before, &conn);
+        }
+        let conn = test_conn();
+        let sandbox_id = live_row_of(&conn, state, Some(&own));
+        let mut adopted = get_sandbox(&conn, &sandbox_id.to_string())
+            .unwrap()
+            .unwrap()
+            .space_api_route_identity;
+        adopted.route_generation = Some(RouteGeneration::new(5).unwrap());
+        assert!(
+            update_space_api_route_identity_for_pod(
+                &conn,
+                sandbox_id,
+                &adopted,
+                crate::auto_lifecycle_delete_receipts::RouteIdentityProvenance::ClusterFenced,
+                &own,
+            )
+            .unwrap(),
+            "{state}: own pod"
+        );
+        assert_eq!(
+            get_sandbox(&conn, &sandbox_id.to_string())
+                .unwrap()
+                .unwrap()
+                .space_api_route_identity,
+            adopted,
+            "{state}: own pod"
+        );
+    }
+}
+
+/// The activity timer write for a pod reads the row in its own transaction:
+/// on a STARTED or PAUSED row whose route names another pod, or none, it is
+/// refused with `OtherPod` and writes nothing; a missing row is
+/// `MissingSandbox`. For the row's own pod it writes as
+/// `update_auto_lifecycle_state` does.
+#[test]
+fn the_activity_timer_write_for_a_pod_compares_in_its_transaction() {
+    use super::test_fixtures::state_write_fixtures::{assert_unchanged, snapshot};
+    let own = PodUid::parse("pod-a").unwrap();
+    let other = PodUid::parse("pod-b").unwrap();
+    let state = AutoLifecycleRuntimeState {
+        last_access_at: Some(1_700_000_000),
+        next_auto_event_at: Some(1_700_000_600),
+        ..Default::default()
+    };
+    for live in [SandboxState::Started, SandboxState::Paused] {
+        for row_pod in [Some(&other), None] {
+            let case = format!("{live}: row {row_pod:?}");
+            let conn = test_conn();
+            let id = live_row_of(&conn, live, row_pod).to_string();
+            let before = snapshot(&conn);
+            assert!(
+                matches!(
+                    update_auto_lifecycle_state_for_pod(&conn, &id, &state, &own),
+                    Err(ActivationOperationError::OtherPod)
+                ),
+                "{case}"
+            );
+            assert_unchanged(&case, &before, &conn);
+        }
+        let conn = test_conn();
+        let id = live_row_of(&conn, live, Some(&own)).to_string();
+        update_auto_lifecycle_state_for_pod(&conn, &id, &state, &own).unwrap();
+        let row = get_sandbox(&conn, &id).unwrap().unwrap();
+        assert_eq!(row.auto_lifecycle_state, state, "{live}: own pod");
+        assert_eq!(row.next_auto_event_at, state.next_auto_event_at, "{live}");
+    }
+    assert!(matches!(
+        update_auto_lifecycle_state_for_pod(
+            &test_conn(),
+            &SandboxId::new().to_string(),
+            &state,
+            &own
+        ),
+        Err(ActivationOperationError::MissingSandbox)
+    ));
+}
+
 /// A row an activation is armed on, or a transition is moving, is answered
 /// `Unsettled` for any pod, and nothing is compared or written: the armed
 /// episode keeps the operation it holds.

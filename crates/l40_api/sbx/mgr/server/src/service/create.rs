@@ -42,6 +42,8 @@ pub(super) struct StartFromCheckpointLaunch<'a> {
     /// See [`super::start::StartAdmission::expected_node_execution`].
     pub(super) expected_node_execution:
         Option<Option<pplx_space_sandbox_model::SandboxActivationAttemptId>>,
+    /// See [`super::start::StartAdmission::guarded_pod`].
+    pub(super) guarded_pod: Option<&'a super::start::GuardedStartPod>,
 }
 
 /// BYOK restore: rebuild the encrypted rootfs from the suspended `cow.luks` and
@@ -721,6 +723,7 @@ impl SandboxManagerService {
             open_activation_claim_eligible,
             restored_snapshot,
             expected_node_execution,
+            guarded_pod,
         } = launch;
         // A stopped target is a data placement that must end before
         // Firecracker. The `Start` boundaries answer it before reaching here;
@@ -858,6 +861,9 @@ impl SandboxManagerService {
             activation_lock_owner.lock(),
         )
         .await?;
+        if let Some(guarded_pod) = guarded_pod {
+            guarded_pod.recheck(self, id)?;
+        }
         // An in-place restore already asked before staging, so this ask
         // catches a retirement that landed during staging. A warm start asks
         // only here. It asks under the activation lock, so a rollback cleanup
