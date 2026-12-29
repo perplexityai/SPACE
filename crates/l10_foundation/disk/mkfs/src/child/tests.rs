@@ -77,6 +77,31 @@ thread_local! {
     static AHEAD: Cell<Duration> = const { Cell::new(Duration::ZERO) };
 }
 
+thread_local! {
+    static HELD: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
+/// Where this thread's deadline clock stands still, if it does.
+pub(super) fn held() -> Option<Instant> {
+    HELD.get()
+}
+
+thread_local! {
+    static HELD_MONOTONIC: Cell<Option<Duration>> = const { Cell::new(None) };
+}
+
+/// What [`super::monotonic`] read when this thread's clock was stopped.
+pub(super) fn held_monotonic() -> Option<Duration> {
+    HELD_MONOTONIC.get()
+}
+
+/// Stops this thread's deadline clock, so that a test can compare what is left
+/// of a limit exactly.
+pub(crate) fn hold_clock() {
+    HELD.set(Some(Instant::now()));
+    HELD_MONOTONIC.set(Some(super::system_monotonic().unwrap()));
+}
+
 /// How far this thread's deadline clock was moved on.
 pub(super) fn ahead() -> Duration {
     AHEAD.get()
