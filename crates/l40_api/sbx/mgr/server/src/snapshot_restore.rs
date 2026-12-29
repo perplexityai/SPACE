@@ -1782,12 +1782,6 @@ pub async fn restore_pull_metadata_from_uri_scoped(
     storage_uri: &str,
     transfer_scope_id: pplx_space_snapshot_model::TransferScopeId,
 ) -> Result<RestoreMetadataStaged, RestoreError> {
-    #[cfg(test)]
-    if let Ok(stage) = tests::SCOPED_RECEIVE
-        .try_with(|receive| receive.metadata(sandbox_id, storage_uri, transfer_scope_id))
-    {
-        return Ok(stage);
-    }
     let config = SnapshotUploadConfig::from_uri(storage_uri)
         .map_err(|e| RestoreError::Other(format!("parse storage_uri: {e}")))?;
     restore_pull_metadata_from_source(
@@ -1856,6 +1850,12 @@ async fn restore_pull_metadata_from_source(
     latest: LatestReadySnapshot,
     destination: RestoreMetadataDestination,
 ) -> Result<RestoreMetadataStaged, RestoreError> {
+    #[cfg(test)]
+    if let Ok(stage) = tests::SCOPED_RECEIVE
+        .try_with(|receive| receive.metadata(sandbox_id, &latest.storage_uri, destination))
+    {
+        return Ok(stage);
+    }
     restore_pull_metadata_from_source_for_identity(sandbox_id, sandbox_id, latest, destination)
         .await
 }
@@ -2112,12 +2112,20 @@ pub async fn restore_pull_rootfs(
 ) -> Result<(), RestoreError> {
     use pplx_space_node_mgr_client::execution_fence::InstanceTarget;
     #[cfg(test)]
-    if let Ok(download) = tests::SCOPED_RECEIVE.try_with(|receive| receive.download.clone()) {
+    if let Ok((download, downloading)) = tests::SCOPED_RECEIVE
+        .try_with(|receive| (receive.download.clone(), receive.downloading.clone()))
+    {
         node_manager
             .connect()
             .await
             .map_err(|error| RestoreError::Other(format!("connect node-manager: {error}")))?;
-        std::fs::rename(download, &stage.sandbox_dir).unwrap();
+        if let Some(downloading) = downloading {
+            downloading().await;
+        }
+        // An in-place restore finds the files the first download left.
+        if stage.filesystem_scope_id.is_some() {
+            std::fs::rename(download, &stage.sandbox_dir).unwrap();
+        }
         return Ok(());
     }
     let target = stage.filesystem_scope_id.map_or(

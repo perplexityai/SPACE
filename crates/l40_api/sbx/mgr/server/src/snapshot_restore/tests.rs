@@ -67,7 +67,13 @@ pub(crate) struct ScopedReceive {
     /// Every scope a restore pulled metadata into, in order.
     pub(crate) scopes:
         std::sync::Arc<std::sync::Mutex<Vec<pplx_space_snapshot_model::TransferScopeId>>>,
+    /// Runs as the large files start downloading, before the download
+    /// completes.
+    pub(crate) downloading: Option<Downloading>,
 }
+
+pub(crate) type Downloading =
+    std::sync::Arc<dyn Fn() -> futures_util::future::BoxFuture<'static, ()> + Send + Sync>;
 
 pub(crate) fn canonical_or(path: PathBuf) -> PathBuf {
     SCOPED_RECEIVE
@@ -80,18 +86,27 @@ impl ScopedReceive {
         &self,
         id: &str,
         uri: &str,
-        scope: pplx_space_snapshot_model::TransferScopeId,
+        destination: RestoreMetadataDestination,
     ) -> RestoreMetadataStaged {
+        let (from, root, scope, filesystem_scope_id) = match destination {
+            RestoreMetadataDestination::Scoped(scope) => (
+                &self.download,
+                paths::sandbox_restore_staging_dir_in(
+                    self.canonical.parent().unwrap(),
+                    id,
+                    &scope.to_string(),
+                ),
+                scope,
+                Some(scope),
+            ),
+            RestoreMetadataDestination::InPlace(scope) => {
+                (&self.canonical, self.canonical.clone(), scope, None)
+            }
+        };
         self.scopes.lock().unwrap().push(scope);
-        let meta = serde_json::from_slice(
-            &std::fs::read(self.download.join("snapshot/snapshot.json")).unwrap(),
-        )
-        .unwrap();
-        let root = paths::sandbox_restore_staging_dir_in(
-            self.canonical.parent().unwrap(),
-            id,
-            &scope.to_string(),
-        );
+        let meta =
+            serde_json::from_slice(&std::fs::read(from.join("snapshot/snapshot.json")).unwrap())
+                .unwrap();
         RestoreMetadataStaged {
             snapshot_dir: root.join("snapshot"),
             instance_dir: root.join("instance"),
@@ -102,7 +117,7 @@ impl ScopedReceive {
             meta,
             transfer_scope_id: Some(scope),
             credential_subject_id: id.into(),
-            filesystem_scope_id: Some(scope),
+            filesystem_scope_id,
         }
     }
 }

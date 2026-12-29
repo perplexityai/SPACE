@@ -520,7 +520,7 @@ async fn prepared_restore_withholds_an_unpublished_in_place_replacement() {
 
 async fn check_in_place_replacement() {
     use crate::service::{
-        create::tests::{restore_node_manager, suspended_local_snapshot},
+        create::tests::{restore_node_manager, restored_vm_launches, suspended_local_snapshot},
         recovery_cross_node::tests::{disk_artifact_meta, restore_route, write_received},
         restore_preparation, start,
     };
@@ -568,19 +568,7 @@ async fn check_in_place_replacement() {
     let loaded = Arc::new(std::sync::Mutex::new(Vec::new()));
     let observed = loaded.clone();
     let inspect = db_path.clone();
-    let node = restore_node_manager(&original, &Default::default())
-        .unary("LaunchSandbox", |_: node::LaunchSandboxRequest| {
-            Ok(node::LaunchSandboxResponse {
-                pid: 4242,
-                ..Default::default()
-            })
-        })
-        .unary("Launch", |_: node::LaunchRequest| {
-            Ok(node::LaunchResponse {
-                pid: 4243,
-                ..Default::default()
-            })
-        })
+    let node = restored_vm_launches(restore_node_manager(&original, &Default::default()))
         .unary("RestoreVmState", move |req: node::RestoreVmStateRequest| {
             let directory = std::path::PathBuf::from(req.storage.unwrap().directory.unwrap());
             let metadata: crate::snapshot_upload::SnapshotMeta =
@@ -598,37 +586,6 @@ async fn check_in_place_replacement() {
             ));
             Ok(node::RestoreVmStateResponse {})
         })
-        .unary("ResumeSandbox", |_: node::ResumeSandboxRequest| {
-            Ok(node::ResumeSandboxResponse::default())
-        })
-        .unary(
-            "CaptureSandboxEndpointProof",
-            |req: node::CaptureSandboxEndpointProofRequest| {
-                Ok(node::SandboxEndpointProof {
-                    spaced_host: Some(node::ProcessEndpointIdentity {
-                        pid: 4243,
-                        ..Default::default()
-                    }),
-                    runtime_process: Some(node::ProcessEndpointIdentity {
-                        pid: 4242,
-                        ..Default::default()
-                    }),
-                    vsock: Some(node::VsockEndpointIdentity {
-                        path: pplx_space_node_runtime_core::control::guest_socket_path(
-                            pplx_space_execution_spec::RuntimeKind::Firecracker,
-                            &req.sandbox_id,
-                        )
-                        .unwrap()
-                        .display()
-                        .to_string(),
-                        owner_uid: 10000,
-                        guest_cid: 3,
-                        ..Default::default()
-                    }),
-                    sandbox_id: req.sandbox_id,
-                })
-            },
-        )
         .serve();
     let manager = |conn, enabled| {
         let mut options = crate::service::SandboxManagerServiceOptions::for_test_in(dir.path());
@@ -857,6 +814,7 @@ async fn prepared_restore_retries_only_the_proven_exchange_remnant() {
                 restore_artifact_as_new: None,
                 target: CrossNodeRestoreTarget::SuspendedCheckpoint,
                 staging_admission: CrossNodeRestoreStagingAdmission::Foreground,
+                expected_policy_ref: None,
             }))
         };
         with_completed_restore_scope(&service, scope, async {
@@ -1181,11 +1139,13 @@ async fn unpublished_route_restages_a_pinned_root_without_a_receipt() {
             restore_artifact_as_new: None,
             target: CrossNodeRestoreTarget::SuspendedCheckpoint,
             staging_admission: CrossNodeRestoreStagingAdmission::Foreground,
+            expected_policy_ref: None,
         });
         let transfer = ScopedReceive {
             canonical: root.clone(),
             download,
             scopes: Default::default(),
+            downloading: None,
         };
         let (db, sandbox) = (service.db.clone(), id.clone());
         let recorded = move || {

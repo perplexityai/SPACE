@@ -47,6 +47,34 @@ impl SandboxManagerService {
             .map(|accepted| Some(accepted.to_string()))
     }
 
+    /// Asks node-ctl for `sandbox`'s network policy when the one it holds
+    /// doesn't match `reference`, so the policy can arrive while the
+    /// sandbox's snapshot downloads. Returns at once: the comparison, which
+    /// may read the template's default, and the request run on the task
+    /// tracker, and their outcome changes nothing here. The Start compares
+    /// the policy again after the download, and only that comparison decides.
+    pub(in crate::service) fn request_expected_policy(
+        &self,
+        sandbox: crate::db::SandboxRow,
+        reference: pplx_space_net_common::EffectiveNetworkPolicyRef,
+    ) {
+        let service = self.clone();
+        self.task_tracker.spawn(async move {
+            match service.effective_network_policy(&sandbox).await {
+                Ok(held) => {
+                    if let Err(refusal) = require_start_policy_ref(&sandbox, &held, &reference) {
+                        service.policy_refresh.after_refusal(&refusal, &sandbox);
+                    }
+                }
+                Err(error) => tracing::warn!(
+                    sandbox_id = %sandbox.id,
+                    %error,
+                    "could not read the network policy of a restoring sandbox; no refresh was requested"
+                ),
+            }
+        });
+    }
+
     /// Refuses a Start without an expected reference of a sandbox whose
     /// persisted policy, its override or else its template's default, is a
     /// cluster policy. A pool member holds no policy until adoption. A

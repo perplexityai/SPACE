@@ -4,8 +4,10 @@
 //! The caller's reference can name a policy the cluster has written but
 //! node-ctl hasn't brought here yet. Rather than leaving the sandbox to the
 //! next scheduled pass, node-ctl is asked to read it now, so a retry of the
-//! same request can find it. The request is best effort: it never changes
-//! the answer, which is the mismatch either way. One request per sandbox is
+//! same request can find it. A Start that restores a sandbox new to this
+//! node asks as the snapshot starts downloading, so the policy can arrive
+//! before the Start compares it. The request is best effort: it never
+//! changes the answer to the comparison that sent it. One request per sandbox is
 //! in flight at a time, and node-ctl doesn't queue a sandbox's refresh again
 //! while one is waiting. Nothing is asked for a sandbox whose stored policy
 //! authority is local, since the store keeps a cluster write off such a row,
@@ -141,6 +143,16 @@ async fn send_to_node_ctl(sandbox_id: SandboxId) -> Result<(), Status> {
 #[cfg(test)]
 pub(crate) mod test_support {
     use super::*;
+
+    impl PolicyRefresh {
+        /// Whether a request for `sandbox_id` hasn't ended.
+        pub(crate) fn is_in_flight(&self, sandbox_id: SandboxId) -> bool {
+            self.in_flight
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .contains(&sandbox_id)
+        }
+    }
 
     /// The sandboxes asked for, in order. A request answers `answer`, or
     /// never completes while `answer` is `None`.

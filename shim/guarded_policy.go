@@ -37,8 +37,8 @@ const (
 	guardedPolicyWriteRequiredTrailer = "x-space-guarded-policy-write-required"
 )
 
-// The longest a guarded Create or Start keeps retrying a refusal that may
-// clear, and the first and longest wait between two attempts, before jitter.
+// The longest a guarded Create or Start keeps retrying after a first refusal
+// that may clear, and the first and longest wait between two attempts, before jitter.
 // Variables so tests can shorten them.
 var (
 	guardedPolicyRetryBudget  = 30 * time.Second
@@ -260,23 +260,30 @@ func (e *errGuardedRetry) final() error {
 // retryGuardedPolicy makes attempt, and makes it again while it answers
 // errGuardedRetry: after 100 ms, then twice as long each time up to 2 s,
 // each plus jitter, while guardedPolicyRetryBudget lasts from the first
-// attempt and ctx hasn't ended. No attempt starts once either has. Each
-// attempt keeps ctx's own deadline for its calls, and the waits between calls
-// inside an attempt (for an unreadable activation seal, or a stopped
-// restart's admission) end with the budget, so the longest the loop runs is
-// the budget plus one call already in flight, never past ctx. Past the budget
-// it answers the last refusal's message.
+// refusal and ctx hasn't ended. The budget starts once, so a first attempt
+// that restores a snapshot doesn't use it up. No attempt starts once the
+// budget or ctx has ended. Each attempt keeps ctx's own deadline for its
+// calls. After the first refusal, the waits between calls inside an attempt
+// (for an unreadable activation seal, or a stopped restart's admission) end
+// with the budget, so the longest the loop runs is the first attempt, the
+// budget and one call already in flight, never past ctx. Past the budget it
+// answers the last refusal's message.
 func retryGuardedPolicy(ctx context.Context, attempt func(context.Context) error) error {
-	deadline := time.Now().Add(guardedPolicyRetryBudget)
-	budget, cancel := context.WithDeadline(ctx, deadline)
-	defer cancel()
-	attemptCtx := context.WithValue(ctx, guardedBudgetDeadline{}, deadline)
+	var budget context.Context
+	attemptCtx := ctx
 	delay := guardedPolicyRetryInitial
 	for {
 		err := attempt(attemptCtx)
 		retry, ok := err.(*errGuardedRetry)
 		if !ok {
 			return err
+		}
+		if budget == nil {
+			deadline := time.Now().Add(guardedPolicyRetryBudget)
+			var cancel context.CancelFunc
+			budget, cancel = context.WithDeadline(ctx, deadline)
+			defer cancel()
+			attemptCtx = context.WithValue(ctx, guardedBudgetDeadline{}, deadline)
 		}
 		wait := delay + time.Duration(rand.Int64N(int64(delay/2)+1))
 		if sleepContext(budget, wait) != nil || budget.Err() != nil {
@@ -291,8 +298,9 @@ func retryGuardedPolicy(ctx context.Context, attempt func(context.Context) error
 type guardedBudgetDeadline struct{}
 
 // guardedAttemptWait caps wait, a wait between calls inside one attempt, at
-// what remains of the guarded retry budget, when ctx is an attempt's. The
-// calls themselves keep ctx's deadline.
+// what remains of the guarded retry budget, when ctx is a retry's. The first
+// attempt runs before the budget starts and keeps wait. The calls themselves
+// keep ctx's deadline.
 func guardedAttemptWait(ctx context.Context, wait time.Duration) time.Duration {
 	if deadline, ok := ctx.Value(guardedBudgetDeadline{}).(time.Time); ok {
 		return min(wait, time.Until(deadline))

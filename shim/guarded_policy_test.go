@@ -1602,23 +1602,63 @@ func inBubble(f func(*testing.T)) func(*testing.T) {
 	}
 }
 
-// lateRetry is a client whose first Start spends 1.8 s and answers a
-// mismatch, so the guarded retry starts with about 200 ms left of a 2 s
-// budget; every later Start answers then, counted in the returned count. Run
-// inside synctest.Test, the 1.8 s passes on the bubble's clock: a late
-// attempt capped at what remains ends at 2 s, and one given a fresh wait runs
-// past it.
+// lateRetry is a client whose first Start answers a mismatch at once, which
+// starts the budget, and whose second spends 1.8 s before another, so the
+// next retry starts with about 200 ms left of a 2 s budget; every later Start
+// answers then, counted in the returned count. Run inside synctest.Test, the
+// 1.8 s passes on the bubble's clock: a late attempt capped at what remains
+// ends at 2 s, and one given a fresh wait runs past it.
 func lateRetry(then guardedCall) (*guardedClient, *int) {
 	var calls, answered int
 	return &guardedClient{startFn: func() guardedCall {
 		calls++
-		if calls == 1 {
+		switch calls {
+		case 1:
+			return mismatch()
+		case 2:
 			time.Sleep(1800 * time.Millisecond)
 			return mismatch()
 		}
 		answered++
 		return then
 	}}, &answered
+}
+
+// The budget starts at the first refusal. A Start whose first attempt runs
+// for longer than the whole budget and is then refused is sent again, and
+// further refusals end the call one budget after the first.
+func TestGuardedBudgetStartsAtTheFirstRefusal(t *testing.T) {
+	const first, budget = 5 * time.Second, 2 * time.Second
+	for _, tc := range []struct {
+		name    string
+		then    guardedCall
+		code    codes.Code
+		elapsed time.Duration
+	}{
+		{"then accepted", guardedCall{accepted: sandboxPolicyRef("2")}, codes.OK, 0},
+		{"refused throughout", mismatch(), codes.FailedPrecondition, first + budget},
+	} {
+		t.Run(tc.name, inBubble(func(t *testing.T) {
+			shortRetries(t, budget)
+			calls := 0
+			client := &guardedClient{startFn: func() guardedCall {
+				calls++
+				if calls == 1 {
+					time.Sleep(first)
+					return mismatch()
+				}
+				return tc.then
+			}}
+			began := time.Now()
+			_, err := runGuardedPod(t, client, startPod("checkpoint restore", withRef(sandboxPolicyRef("2"))))
+			if status.Code(err) != tc.code || calls < 2 {
+				t.Fatalf("err = %v after %d Starts, want %s after a retry", err, calls, tc.code)
+			}
+			if elapsed := time.Since(began); tc.elapsed != 0 && elapsed != tc.elapsed {
+				t.Fatalf("ran %s, want %s", elapsed, tc.elapsed)
+			}
+		}))
+	}
 }
 
 // A guarded retry that starts late in the budget gets only what remains of it
