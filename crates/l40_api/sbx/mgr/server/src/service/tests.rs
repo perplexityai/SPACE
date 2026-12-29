@@ -3145,6 +3145,49 @@ pub(crate) mod service_tests {
         }
     }
 
+    /// A sandbox-manager without the mark leaves it set when it claims a slot.
+    #[tokio::test]
+    async fn startup_reports_a_slot_claimed_during_a_rollback() {
+        if !crate::service::tests::enter_route_test_process(&[]) {
+            return;
+        }
+        let conn = crate::db::test_conn();
+        let sandbox_id = SandboxId::new();
+        let id = sandbox_id.to_string();
+        insert_test_sandbox(&conn, &id, SandboxState::Started);
+        crate::db::mark_unclaimed_pool_slot(&conn, &id).unwrap();
+        let service = service_for_teardown_test(conn);
+        let boot = SandboxActivationAttemptId::new();
+        let mut published = runtime_fields(ExecutionGeneration::new(1).unwrap(), 1);
+        published.space_api_route_identity = SpaceApiRouteIdentity {
+            route_generation: Some(RouteGeneration::new(1).unwrap()),
+            current_node_id: Some(NodeId::new()),
+            substrate_kind: Some(NodeManagedBy::Kubernetes),
+            execution_generation: Some(ExecutionGeneration::new(1).unwrap()),
+            pod_uid: Some("019f8000-0000-7000-8000-0000000000bb".parse().unwrap()),
+            activation_attempt_id: Some(boot),
+            ..Default::default()
+        };
+        let route = published.space_api_route_identity.clone();
+        service
+            .update_runtime_fields(sandbox_id, published)
+            .unwrap();
+        for (operation, reported) in [(boot, false), (SandboxActivationAttemptId::new(), true)] {
+            crate::db::complete_resident_wake_operation(
+                &service.db.lock().unwrap(),
+                &id,
+                &route,
+                operation,
+                SandboxState::Started,
+            )
+            .unwrap();
+            service.recover_interrupted_startup_states().await.unwrap();
+            let db = service.db.lock().unwrap();
+            let running = crate::db::read::running_execution(&db, &id).unwrap();
+            assert_eq!(running.is_some(), reported);
+        }
+    }
+
     #[tokio::test]
     async fn wake_path_adopts_only_control_plane_owned_identity_dimensions() {
         if !crate::service::tests::enter_route_test_process(&[]) {

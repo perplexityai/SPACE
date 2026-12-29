@@ -153,6 +153,19 @@ pub fn claim_pool_slot(conn: &Connection, id: &str) -> Result<bool> {
     Ok(claimed == 1)
 }
 
+/// Clear the mark on slots that a sandbox-manager without it claimed, as after
+/// a rollback. A slot's boot leaves a receipt for its own activation; a claim's
+/// wake leaves one for the control plane's operation.
+pub fn recover_claimed_pool_slots(conn: &Connection) -> Result<usize> {
+    conn.execute(
+        "UPDATE sandboxes SET unclaimed_pool_slot = 0
+         WHERE unclaimed_pool_slot = 1
+           AND transition_receipt_kind = 'activation_completed'
+           AND transition_receipt_activation_attempt_id <> space_api_route_activation_attempt_id",
+        [],
+    )
+}
+
 fn restore_pool_donor(
     conn: &Connection,
     sandbox_id: SandboxId,
