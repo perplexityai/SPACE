@@ -98,23 +98,45 @@ and Bazel CI workflows in SPACE.
   runtime checks). Verify both symlinks and their target binaries/paths — and
   check `strip_prefix` in `pkg_tar` / `pkg_files` — so layered binaries such as
   `/usr/local/bin/aws` never dangle.
+- **License notices**: A layer with a binary built from third-party source also
+  packages the upstream license files of that source and of the libraries
+  linked into it, under `/usr/share/licenses/<package>/` with their upstream
+  relative paths (`e2fsprogs_licenses` in `bazel/worker/BUILD.bazel`). Layers
+  built from apt packages keep `/usr/share/doc/<package>/copyright`
+  and `NOTICE*`
+  (`bazel/usrmerge/usrmerge_lib.py`).
 
 ## CI workflows, BuildBuddy auth, and local hooks
 
 - **Independent CI workflows**: Keep independent Bazel CI lanes in separate
   top-level `.github/workflows/bazel-*.yml` workflows rather than chaining
   unrelated jobs into one workflow.
-- **Fork-safe remote cache**: Keep PR and fork workflows ungated on top-level
-  `vars.BB_RO_KEY` (with `BB_READ_ONLY: "1"` on read-only lanes) so external
-  contributors get remote cache hits. Bind `environment: ci` and
-  `secrets.BB_RW_KEY` only on `push` to `refs/heads/main` in
-  `perplexityai/SPACE`.
+- **BuildBuddy keys**: Give every Bazel job the read-only `secrets.BB_RBE_KEY`,
+  which allows RBE and cache reads (with `BB_READ_ONLY: "1"` on read-only
+  lanes). Reusable workflows declare it with `required: false`, and every
+  caller forwards it. Never put a BuildBuddy key in a repository variable:
+  those are public. Bind `environment: ci` and `secrets.BB_RW_KEY` only on
+  `push` to `refs/heads/main` in `perplexityai/SPACE`; pull requests and the
+  merge queue never receive the writer key.
+- **Fork pull requests**: GitHub withholds both secrets from forks, so
+  `tools/ci/bazel.sh` warns and runs Bazel on the runner without RBE or the
+  remote cache. `bazel-ci.yml` then runs the `privileged-rbe` tests in a
+  second pass, as root through `//bazel:run_privileged_test`
+  (`--config=ci-no-rbe-privileged`), so no test is dropped.
 - **Buildifier**: Keep all `MODULE.bazel`, `BUILD.bazel`, and `.bzl` files
   clean under `buildifier -mode=check -lint=warn`.
 - **Gazelle**: Let Gazelle (`//bazel/gazelle:gazelle`, configured for Go,
   Python, Rust, and TypeScript) own generated `BUILD.bazel` files. Avoid
   `# keep` or broad `# gazelle:ignore` directives without a documented reason,
   and keep targets alongside their sources.
+- **Workspace version**: `WORKSPACE_VERSION` in `bazel/core/version.bzl` is
+  the only hand-edited copy. Bump it with
+  `bazel run //bazel/version:sync_workspace_version -- --set X.Y.Z`, which
+  regenerates `Cargo.toml`, `MODULE.bazel`, `Cargo.lock` and `fuzz/Cargo.lock`;
+  never edit those version fields by hand. Never set `version` or
+  `CARGO_PKG_VERSION` in a `BUILD.bazel` file; the Rust macros and
+  `guest_update_catalog_dir` default to `WORKSPACE_VERSION`. Load
+  `//bazel/core:version.bzl` when a new rule needs the version.
 - **Local git hooks (`lefthook.yaml`)**: Install hooks with `lefthook install`.
   `pre-commit` auto-fixes `buildifier` and `rustfmt` (`stage_fixed: true`) and
   checks shell syntax (`bash -n`), while `pre-push` only checks: Gazelle and
@@ -210,6 +232,10 @@ and Bazel CI workflows in SPACE.
 # Main Bazel CI build + test lane, as bazel-ci.yml runs it (runs Clippy and
 # rustfmt aspects by default)
 bazel test --config=ci --build_tests_only=false --test_output=errors //...
+
+# Refresh MODULE.bazel.lock after changing MODULE.bazel, Cargo.lock or another
+# module extension input; CI runs every command with --lockfile_mode=error
+bazel mod deps --lockfile_mode=update
 
 # Regenerate or verify Gazelle-managed BUILD.bazel files (Go, Python, Rust, TS)
 bazel run //bazel/gazelle:gazelle

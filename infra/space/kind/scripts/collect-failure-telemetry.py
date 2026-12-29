@@ -15,7 +15,10 @@ output directory:
   service;
 - the metrics pipeline's own account of the run: the Collector's and
   Prometheus's newest log entries, and the counters each keeps of the points
-  it received, sent, refused and dropped.
+  it received, sent, refused and dropped;
+- last, so they never spend the budget those counters need, the traces and
+  lines of each other sandbox the lines above report failing, such as a fork
+  child whose create the API rolled back before any id reached the scenario.
 
 With no failed scenario to name a sandbox (a step that failed before or
 between scenarios), it saves the window's error traces, the Prometheus
@@ -302,8 +305,9 @@ class Collector:
                 self.write(f"{label}/trace-{trace_id}.json", trace)
         return trace_ids
 
-    def logs(self, label: str, sandbox_id: str) -> int:
-        """Save the Loki lines that mention one sandbox, containers and node journals alike."""
+    def logs(self, label: str, sandbox_id: str) -> tuple[int, bytes | None]:
+        """Save the Loki lines that mention one sandbox, containers and node
+        journals alike; return their count and the response body."""
         body = self.get(
             "loki",
             "/loki/api/v1/query_range",
@@ -316,13 +320,13 @@ class Collector:
             },
         )
         if body is None:
-            return 0
+            return 0, None
         self.write(f"{label}/loki-lines.json", body)
         try:
             streams = json.loads(body)["data"]["result"]
         except (json.JSONDecodeError, KeyError, TypeError):
-            return 0
-        return sum(len(stream.get("values") or ()) for stream in streams)
+            return 0, body
+        return sum(len(stream.get("values") or ()) for stream in streams), body
 
     def metrics(self) -> None:
         """Save the run's `space_*` series, summed by service, one query per metric.
@@ -473,6 +477,41 @@ def _kind_cluster_created() -> int | None:
         return None
 
 
+def failed_peers(body: bytes, known: Iterable[str]) -> list[str]:
+    """Other sandboxes a sandbox's Loki lines report failing, in line order.
+
+    A line counts when it is a WARN or ERROR entry, or a `*_failed` sandbox
+    event, and names a `sandbox_id`: a fork child whose create lost its row
+    fails this way, and its id never reaches the scenario's evidence.
+    """
+    seen = set(known)
+    peers: list[str] = []
+    try:
+        streams = json.loads(body)["data"]["result"]
+    except (json.JSONDecodeError, KeyError, TypeError):
+        return peers
+    for stream in streams if isinstance(streams, list) else ():
+        for value in (stream.get("values") or ()) if isinstance(stream, dict) else ():
+            # Loki sends each value as [timestamp, line]; skip any other shape.
+            if not (isinstance(value, list) and len(value) > 1 and isinstance(value[1], str)):
+                continue
+            try:
+                entry = json.loads(value[1])
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(entry, dict):
+                continue
+            event = entry.get("event_type")
+            failing = entry.get("level") in ("WARN", "ERROR") or (
+                isinstance(event, str) and event.endswith("_failed")
+            )
+            sandbox_id = canonical_sandbox_id(entry.get("sandbox_id"))
+            if failing and sandbox_id is not None and sandbox_id not in seen:
+                seen.add(sandbox_id)
+                peers.append(sandbox_id)
+    return peers
+
+
 def export_order(scenarios: dict[str, list[str]]) -> list[str]:
     """Every sandbox once: each scenario's first, then the rest in log order.
 
@@ -501,8 +540,12 @@ def collect(collector: Collector, args: argparse.Namespace) -> None:
         sandboxes = export_order(scenarios)
         if len(sandboxes) > MAX_SANDBOXES:
             collector.error("sandboxes", f"{len(sandboxes)} found; kept the first {MAX_SANDBOXES}")
-        summary = {}
-        for sandbox_id in sandboxes[:MAX_SANDBOXES]:
+        summary: dict[str, dict[str, object]] = {}
+        peers: dict[str, list[str]] = {}
+        scenario_sandboxes = sandboxes[:MAX_SANDBOXES]
+        pending: deque[str] = deque()
+
+        def export(sandbox_id: str) -> None:
             label = f"sandbox-{sandbox_id}"
             # A busy sandbox has more traces than the bound, so take first
             # those with a span in error status. That is a span its
@@ -515,19 +558,36 @@ def collect(collector: Collector, args: argparse.Namespace) -> None:
                 [("errors", f"{{{selector} && status=error}}"), ("all", f"{{{selector}}}")],
                 MAX_TRACES_PER_SANDBOX,
             )
-            summary[sandbox_id] = {
-                "trace_ids": trace_ids,
-                "loki_lines": collector.logs(label, sandbox_id),
-            }
-        collector.index["sandboxes"] = summary
+            line_count, body = collector.logs(label, sandbox_id)
+            summary[sandbox_id] = {"trace_ids": trace_ids, "loki_lines": line_count}
+            if body is None:
+                return
+            # A failed peer joins only while the cap has room left by the
+            # scenarios' own sandboxes, so it never displaces one of them.
+            planned = set(scenario_sandboxes) | set(summary) | set(pending)
+            room = MAX_SANDBOXES - len(planned)
+            found = failed_peers(body, planned)[: max(room, 0)]
+            if found:
+                peers[sandbox_id] = found
+                pending.extend(found)
+
+        for sandbox_id in scenario_sandboxes:
+            export(sandbox_id)
         if not sandboxes:
             collector.index["error_trace_ids"] = collector.traces(
                 "errors",
                 [("errors", '{resource.service.name=~"space-.+|containerd-shim-space-v2" && status=error}')],
                 MAX_ERROR_TRACES,
             )
+        # Run-wide counters before optional peer exports, which may spend
+        # the remaining budget.
         collector.metrics()
         collector.pipeline_metrics()
+        while pending:
+            export(pending.popleft())
+        collector.index["sandboxes"] = summary
+        if peers:
+            collector.index["failed_peers"] = peers
     finally:
         collector.close()
 

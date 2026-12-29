@@ -164,9 +164,10 @@ pub(crate) enum HostBindingError {
 fn authorize_domain(
     policy: &NetworkPolicyV1,
     host: &DomainName,
+    port: u16,
     attributed: bool,
 ) -> Result<(), HostBindingError> {
-    if !policy.explicitly_allows_domain_name(host) {
+    if !policy.explicitly_allows_domain_port(host, port) {
         Err(HostBindingError::HostNotAllowed)
     } else if !attributed {
         Err(HostBindingError::HostUnattributed)
@@ -187,6 +188,7 @@ pub(crate) fn authorize_host(
     authorize_domain(
         policy,
         host,
+        destination.port(),
         cache.contains_host_binding(destination.ip(), host.as_str()),
     )?;
     match evaluate_egress_unmetered(

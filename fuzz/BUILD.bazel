@@ -3,6 +3,11 @@ load("//bazel:rust.bzl", "space_rust_library", "space_rust_test")
 
 _FUZZ_RUST_SRCS = glob(["**/*.rs"])
 
+exports_files(
+    ["Cargo.lock"],
+    visibility = ["//bazel/version:__pkg__"],
+)
+
 filegroup(
     name = "slot_dhcp_seeds",
     srcs = glob(["seeds/slot_dhcp/*"]),

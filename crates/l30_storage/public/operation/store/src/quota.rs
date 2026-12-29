@@ -65,17 +65,28 @@ pub(crate) const SANDBOXES_HELD: &str = sql!(
              WHERE op.org_id = $1
                AND op.state IN ('queued', 'running')
                AND op.api_product = $3
-               AND op.kind = $4
+               AND CASE op.kind
+                       WHEN $4 THEN TRUE
+                       WHEN $6 THEN (op.payload_json -> 'payload' ->> 'ecw_host_domain') IS NULL
+                       ELSE FALSE
+                   END
                AND NOT EXISTS (
                    SELECT 1
                      FROM sandboxes s
                     WHERE s.id = CASE
-                              WHEN starts_with(op.target_id, $5)
+                              WHEN op.kind = $4
+                               AND starts_with(op.target_id, $5)
                                AND substr(op.target_id, length($5) + 1)
                                    LIKE '________-____-____-____-____________'
                                AND substr(op.target_id, length($5) + 1)
                                    ~ '^[0-9a-f]+-[0-9a-f]+-[0-9a-f]+-[0-9a-f]+-[0-9a-f]+$'
                               THEN substr(op.target_id, length($5) + 1)::uuid
+                              WHEN op.kind = $6
+                               AND (op.payload_json -> 'payload' ->> 'target_sandbox_id')
+                                   LIKE '________-____-____-____-____________'
+                               AND (op.payload_json -> 'payload' ->> 'target_sandbox_id')
+                                   ~ '^[0-9a-f]+-[0-9a-f]+-[0-9a-f]+-[0-9a-f]+-[0-9a-f]+$'
+                              THEN (op.payload_json -> 'payload' ->> 'target_sandbox_id')::uuid
                           END
                       AND s.org_id = $1
                       AND s.lifecycle NOT IN ('failed', 'quarantined', 'deleted')
@@ -133,6 +144,7 @@ pub async fn sandboxes_held(
         .bind(api_product)
         .bind(OperationKind::CreateSandbox.as_str())
         .bind(PUBLIC_SANDBOX_ID_PREFIX)
+        .bind(OperationKind::ForkSandbox.as_str())
         .fetch_one(executor.into_sqlx())
         .await?;
     Ok(SandboxesHeld { org, subject })

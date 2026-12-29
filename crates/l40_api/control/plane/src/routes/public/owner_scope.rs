@@ -69,6 +69,27 @@ pub(super) async fn authorized_sandbox(
     Ok(sandbox)
 }
 
+/// Require an [`AuthorizedSandbox`] row admitted by [`authorize`] for
+/// `sandbox_id` and `org_id` without falling back to an org-only lookup.
+///
+/// Used by handlers that [`authorize`] can also pass through solely for
+/// idempotent replay (where no `AuthorizedSandbox` is attached) so a replay
+/// pass-through whose idempotency record expired before locked admission cannot
+/// fall through to creating a new operation against an out-of-scope sandbox.
+pub(super) fn require_authorized_sandbox(
+    authorized: Option<axum::Extension<AuthorizedSandbox>>,
+    org_id: OrgId,
+    sandbox_id: PublicSandboxId,
+) -> Result<Sandbox, PublicApiError> {
+    let Some(axum::Extension(AuthorizedSandbox(sandbox))) = authorized else {
+        return Err(PublicApiError::not_found("sandbox not found"));
+    };
+    if PublicSandboxId::from(sandbox.id) != sandbox_id || sandbox.org_id != org_id {
+        return Err(PublicApiError::not_found("sandbox not found"));
+    }
+    Ok(sandbox)
+}
+
 pub(super) async fn authorize(
     State(state): State<AppState>,
     request: Request,
@@ -133,7 +154,10 @@ async fn authorize_request(state: &AppState, request: Request) -> Result<Request
         .map_err(|_| PublicApiError::bad_request("invalid resource path"))?;
     if let Some(raw) = params.get("sandbox_id") {
         // Lifecycle actions share the {sandbox_id} mount with point reads.
-        let raw = raw.split_once(':').map_or(raw.as_str(), |(id, _)| id);
+        let (raw, custom_action) = match raw.split_once(':') {
+            Some((id, action)) => (id, Some(action)),
+            None => (raw.as_str(), None),
+        };
         // A malformed id names no sandbox, so rejecting it as the handlers do
         // reveals nothing; only a well-formed id is withheld as not found.
         let sandbox_id = super::sandboxes::parse_public_sandbox_id(raw)?;
@@ -205,6 +229,32 @@ async fn authorize_request(state: &AppState, request: Request) -> Result<Request
                     admitted = sandbox.is_none() && replay().await?;
                 }
                 if admitted {
+                    if let Some(headers) = namespaced {
+                        parts.headers = headers;
+                    }
+                    return Ok(Request::from_parts(parts, body));
+                }
+            } else if parts.method == axum::http::Method::POST
+                && custom_action == Some("fork")
+                && relative
+                    == Some(pplx_space_public_api::routes::FORK_SANDBOX.relative_runtime_path())
+            {
+                // A fork that already committed can be retried after the source
+                // sandbox is deleted. Allow pass-through only when the key names
+                // an existing Native `:fork` operation in the caller's owner
+                // scope; the fork handler then verifies the exact request
+                // fingerprint (returning 202 on match or 409 on mismatch) while
+                // unknown keys continue to return 404.
+                let namespaced = subject_id
+                    .map(|subject_id| {
+                        let mut headers = parts.headers.clone();
+                        namespace_idempotency_key(&mut headers, subject_id).map(|()| headers)
+                    })
+                    .transpose()?;
+                let headers = namespaced.as_ref().unwrap_or(&parts.headers);
+                if super::fork::fork_replay_in_owner_scope(&state.pool, org_id, subject_id, headers)
+                    .await?
+                {
                     if let Some(headers) = namespaced {
                         parts.headers = headers;
                     }

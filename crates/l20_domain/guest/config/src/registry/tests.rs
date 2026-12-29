@@ -95,6 +95,11 @@ fn setting_key_serde_matches_canonical_string() {
 #[test]
 fn observed_guest_capabilities_round_trip_and_drive_admission() {
     let supported = ObservedGuestCapabilities {
+        confinement: Some(ObservedConfinement {
+            generation: 2,
+            service_generation: "guest-1".into(),
+            level: ConfinementLevel::RpcOnly,
+        }),
         ssh_host_key_fingerprint: Some("SHA256:test".to_owned()),
         ..ObservedGuestCapabilities::default_hardware_vm_linux()
     };
@@ -110,6 +115,7 @@ fn observed_guest_capabilities_round_trip_and_drive_admission() {
     );
 
     let legacy_spaced = ObservedGuestCapabilities {
+        confinement: None,
         isolation_class: IsolationClass::HardwareVm,
         guest_os: Some(GuestOperatingSystem::Linux),
         supported_settings: Vec::new(),
@@ -173,6 +179,92 @@ fn capability_json_never_lists_ssh_and_skips_unknown_settings() {
         serde_json::json!(["access.privilege_elevation", "access.future"]);
     let decoded: ObservedGuestCapabilities = serde_json::from_value(newer).expect("deserialize");
     assert_eq!(decoded, caps);
+}
+
+#[test]
+fn confinement_is_create_only_and_overrides_inherited_access() {
+    let linux = create_environment(RuntimeKind::Firecracker);
+    let confined = GuestConfigV1 {
+        confinement: Some(crate::SandboxConfinement::default()),
+        ..Default::default()
+    };
+    assert!(!confined.is_empty());
+    admit_guest_config(&confined, linux).unwrap();
+    admit_guest_config(&confined, create_environment(RuntimeKind::CloudHypervisor)).unwrap();
+    for os in [GuestOperatingSystem::Windows, GuestOperatingSystem::Macos] {
+        admit_guest_config(&confined, env(Some(os), HARDWARE_VM_LINUX_SETTINGS)).unwrap_err();
+    }
+    admit_guest_config(&confined, create_environment(RuntimeKind::Gvisor)).unwrap_err();
+    let elevation = Some(PrivilegeElevation::Enabled);
+    let ssh = Some(SshAccessPolicy::enabled(true).into());
+    let access = |privilege_elevation, ssh| {
+        Some(GuestAccessConfigV1 {
+            privilege_elevation,
+            ssh,
+            ..Default::default()
+        })
+    };
+    for access in [access(elevation, None), access(None, ssh.clone())] {
+        let conflict = GuestConfigV1 {
+            access,
+            ..confined.clone()
+        };
+        assert_eq!(
+            admit_guest_config(&conflict, linux),
+            Err(GuestConfigAdmissionError::IncompatibleConfinement)
+        );
+    }
+    let template = GuestConfigV1 {
+        access: access(elevation, ssh),
+        ..Default::default()
+    };
+    let stored = confined.for_create_at(time::OffsetDateTime::UNIX_EPOCH);
+    let effective = crate::resolve_guest_config(
+        PrivilegeElevation::Enabled,
+        None,
+        Some(&template),
+        Some(&stored),
+    );
+    assert_eq!(
+        effective.access.privilege_elevation.value,
+        PrivilegeElevation::Disabled
+    );
+    assert_eq!(effective.access.ssh.value, SshAccessPolicy::disabled());
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn confinement_rejects_ambiguous_or_unbounded_grants() {
+    use serde_json::json;
+    for paths in [
+        vec!["/"],
+        vec!["/a/../b"],
+        vec!["a"],
+        vec!["//a"],
+        vec!["/a\0b"],
+        vec!["/a"; 257],
+    ] {
+        let config: GuestConfigV1 =
+            serde_json::from_value(json!({"confinement":{"read_write":paths}})).unwrap();
+        assert_eq!(
+            admit_guest_config(&config, create_environment(RuntimeKind::Firecracker)),
+            Err(GuestConfigAdmissionError::InvalidConfinement)
+        );
+    }
+    serde_json::from_value::<GuestConfigV1>(json!({"confinement":{"unknown":true}})).unwrap_err();
+    for invalid in [
+        json!({"minimum_level":"unknown"}),
+        json!({"require_landlock":true}),
+    ] {
+        serde_json::from_value::<crate::SandboxConfinement>(invalid).unwrap_err();
+    }
+    let strict: crate::SandboxConfinement =
+        serde_json::from_value(json!({"minimum_level":"process_tree"})).unwrap();
+    assert_eq!(strict.minimum_level, ConfinementLevel::ProcessTree);
+    assert!(!ConfinementLevel::RpcOnly.satisfies(strict.minimum_level));
+    assert!(ConfinementLevel::ProcessTree.satisfies(ConfinementLevel::RpcOnly));
+    let legacy: GuestConfigV1 = serde_json::from_value(json!({"future": 1})).unwrap();
+    assert_eq!(serde_json::to_value(legacy).unwrap(), json!({"future": 1}));
 }
 
 #[test]

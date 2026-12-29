@@ -20,6 +20,54 @@ fn unsupported_capabilities_json() -> Option<String> {
 }
 
 impl SandboxManagerService {
+    /// Replay locally known intent. Maintenance can precede first desired
+    /// state; it never certifies confinement. A managed daemon stays closed
+    /// until SetGuestConfig supplies the profile even after hold release.
+    pub(super) async fn replay_confinement(
+        &self,
+        id: &str,
+        execution: pplx_space_sandbox_model::SandboxActivationAttemptId,
+    ) -> Result<(), Status> {
+        let desired = db::guest_config::get_guest_config(&*self.db_conn()?, id)
+            .map_err(|error| Status::internal(format!("read guest_config: {error}")))?;
+        let Some(desired) = desired else {
+            return Ok(());
+        };
+        let Some(json) = desired.config_json else {
+            return Ok(());
+        };
+        let config: GuestConfigV1 = serde_json::from_str(&json)
+            .map_err(|_| Status::failed_precondition("invalid stored guest configuration"))?;
+        if config.confinement.is_none() {
+            return Ok(());
+        }
+        // The profile is immutable. Only a positive lookup needs to serialize
+        // with delivery; a first concurrent SetGuestConfig owns that install.
+        let _guard = crate::guest_config::lock_sandbox_guest_config(id).await;
+        let sandbox = self.confined_execution(id, Some(execution))?;
+        let client = self.connect_spaced_host(&sandbox).await?;
+        self.confined_execution(id, Some(execution))?;
+        crate::guest_config::install_confinement(&client, &config, desired.generation).await?;
+        self.confined_execution(id, Some(execution))?;
+        Ok(())
+    }
+
+    fn confined_execution(
+        &self,
+        id: &str,
+        expected: Option<pplx_space_sandbox_model::SandboxActivationAttemptId>,
+    ) -> Result<db::SandboxRow, Status> {
+        let current = self.lookup_sandbox(id)?;
+        if expected.is_none()
+            || current.node_execution_id != expected
+            || !current.state.is_unowned(SandboxState::Started)
+            || current.cleanup_completion.is_some()
+        {
+            return Err(Status::aborted("confinement execution changed"));
+        }
+        Ok(current)
+    }
+
     pub(in crate::service) async fn set_guest_config(
         &self,
         request: Request<SetGuestConfigRequest>,
@@ -49,6 +97,13 @@ impl SandboxManagerService {
             let existing = db::guest_config::get_guest_config(&conn, &req.sandbox_id)
                 .map_err(|error| Status::internal(format!("read guest_config: {error}")))?;
             let is_running = sandbox.state == SandboxStatus::Unowned(SandboxState::Started);
+            crate::guest_config::validate_transition(
+                existing
+                    .as_ref()
+                    .and_then(|state| state.config_json.as_deref()),
+                &config,
+                req.generation,
+            )?;
             // A stopped sandbox keeps its stored state, and omitting the
             // capabilities keeps the ones the cluster already has.
             let capabilities = crate::guest_config::repeat_apply_capabilities(
@@ -58,6 +113,7 @@ impl SandboxManagerService {
                 &config,
             );
             if let Some(ref existing) = existing
+                && config.confinement.is_none()
                 && existing.generation == req.generation
                 && existing.config_json.as_deref() == Some(req.config_json.as_str())
                 && existing.apply_state.as_deref() == Some("applied")
@@ -73,7 +129,8 @@ impl SandboxManagerService {
                 }));
             }
             let cached_not_applicable = existing.filter(|existing| {
-                existing.generation == req.generation
+                config.confinement.is_none()
+                    && existing.generation == req.generation
                     && existing.config_json.as_deref() == Some(req.config_json.as_str())
                     && existing.apply_state.as_deref() == Some("not_applicable")
             });
@@ -125,13 +182,21 @@ impl SandboxManagerService {
             (
                 accepted,
                 local.as_ref().map_or(0, |s| s.applied_generation),
-                local.as_ref().and_then(|s| s.service_generation.clone()),
+                // A previous daemon's identity is never evidence for a new
+                // confinement attempt, including a stopped or stale request.
+                local
+                    .as_ref()
+                    .filter(|_| config.confinement.is_none())
+                    .and_then(|s| s.service_generation.clone()),
                 local.as_ref().and_then(|s| s.apply_state.clone()),
                 local.as_ref().and_then(|s| s.apply_error.clone()),
             )
         };
 
         if !accepted {
+            if config.confinement.is_some() {
+                return Err(Status::aborted("sandbox confinement generation superseded"));
+            }
             return Ok(Response::new(SetGuestConfigResponse {
                 applied_generation: existing_applied,
                 apply_state: stored_apply_state
@@ -152,10 +217,25 @@ impl SandboxManagerService {
             }));
         }
 
-        let client = self.connect_spaced_host(&sandbox).await?;
-        let mut outcome =
-            crate::guest_config::apply_to_host(&client, &req.sandbox_id, &config, req.generation)
-                .await;
+        let mut outcome = match self.connect_spaced_host(&sandbox).await {
+            Ok(client) if config.confinement.is_some() => {
+                self.confined_execution(&req.sandbox_id, sandbox.node_execution_id)?;
+                crate::guest_config::install_confinement(&client, &config, req.generation)
+                    .await
+                    .unwrap_or_else(crate::guest_config::GuestConfigApplyOutcome::failed)
+            }
+            Ok(client) => {
+                crate::guest_config::apply_access(&client, &req.sandbox_id, &config, req.generation)
+                    .await
+            }
+            Err(error) if config.confinement.is_some() => {
+                crate::guest_config::GuestConfigApplyOutcome::failed(error)
+            }
+            Err(error) => return Err(error),
+        };
+        if config.confinement.is_some() {
+            self.confined_execution(&req.sandbox_id, sandbox.node_execution_id)?;
+        }
         if outcome.apply_state == ApplyState::Applied
             && config
                 .effective_ssh_now()

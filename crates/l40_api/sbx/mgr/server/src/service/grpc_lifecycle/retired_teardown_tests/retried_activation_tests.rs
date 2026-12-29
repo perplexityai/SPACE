@@ -282,6 +282,77 @@ async fn prepared_restore_requires_the_current_binding_after_receive() {
     .await;
 }
 
+/// A streamed receive leaves no `rootfs.btrfs-send`, so its record alone must
+/// let the restore be sealed, and recovered once published.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn streamed_receive_seals_and_recovers_only_what_it_reconstructed() {
+    use crate::snapshot_restore::tests::{recovers_as_published, stage_streamed_rootfs};
+    with_cluster_api(CurrencyClusterApi::bound(), async || {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let conn = crate::db::test_conn();
+        let (id, prepared) =
+            crate::service::recovery_cross_node::tests::reconstructed_checkpoint(&conn, root);
+        let service = SandboxManagerService::for_test(conn);
+        let id: SandboxId = id.parse().unwrap();
+        let stream = root.join("snapshot/rootfs.btrfs-send");
+        let rootfs = root.join("instance/rootfs.ext4");
+        let record = root.join("snapshot/.streamed-rootfs.json");
+        for file in [
+            &pplx_space_volmgr_client::verified_replica_provenance_path(&stream),
+            &stream,
+            &rootfs,
+        ] {
+            std::fs::remove_file(file).unwrap();
+        }
+        let accepted = async || {
+            (
+                service
+                    .seal_preparation(&prepared, root, None)
+                    .await
+                    .is_ok(),
+                recovers_as_published(root, id, &prepared.source),
+            )
+        };
+
+        let scope = prepared.scope.transfer_scope_id;
+        stage_streamed_rootfs(root, id, &prepared.source, scope).await;
+        assert_eq!(accepted().await, (true, true));
+        assert!(prepared.matches(root));
+
+        let recorded = std::fs::read(&record).unwrap();
+        // A published root outlives its transfer scope, so only sealing binds it.
+        for (field, value, recovers) in [
+            ("version", serde_json::json!(2), false),
+            ("sandbox_id", SandboxId::new().to_string().into(), false),
+            (
+                "subject_id",
+                format!("sandbox:{}", SandboxId::new()).into(),
+                false,
+            ),
+            (
+                "s3_uri",
+                "s3://bucket/other/rootfs.btrfs-send".into(),
+                false,
+            ),
+            ("transfer_scope_id", "another-scope".into(), true),
+        ] {
+            let mut other: serde_json::Value = serde_json::from_slice(&recorded).unwrap();
+            other[field] = value;
+            std::fs::write(&record, serde_json::to_vec(&other).unwrap()).unwrap();
+            assert_eq!(accepted().await, (false, recovers), "{field}");
+        }
+        std::fs::remove_file(&record).unwrap();
+        assert_eq!(accepted().await, (false, false), "no record");
+
+        std::fs::write(&record, &recorded).unwrap();
+        assert_eq!(accepted().await, (true, true), "the original record");
+        std::fs::write(&rootfs, b"written later").unwrap();
+        assert_eq!(accepted().await, (false, false), "a changed rootfs");
+    })
+    .await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn prepared_restore_replaces_the_previous_suspend_pin() {
     use crate::service::start::finish_in_place_restore;
@@ -631,21 +702,32 @@ async fn with_completed_restore_scope<T>(
     scope: pplx_space_snapshot_model::TransferScopeId,
     operation: impl std::future::Future<Output = T>,
 ) -> T {
+    with_completed_restore_scopes(service, move || scope, operation).await
+}
+
+/// Confirm each cancellation, which must name the scope `expected` returns when
+/// it arrives.
+async fn with_completed_restore_scopes<T>(
+    service: &SandboxManagerService,
+    expected: impl Fn() -> pplx_space_snapshot_model::TransferScopeId + Clone + Send + Sync + 'static,
+    operation: impl std::future::Future<Output = T>,
+) -> T {
     use pplx_space_volmgr_client::proto as vol;
     let listener = tokio::net::UnixListener::bind(&service.volume_manager_socket_path).unwrap();
-    let rpc = tower::service_fn(
-        move |request: http::Request<tonic::body::Body>| async move {
+    let rpc = tower::service_fn(move |request: http::Request<tonic::body::Body>| {
+        let expected = expected.clone();
+        async move {
             assert!(request.uri().path().ends_with("/CancelTransfer"));
             let response = answer(request, move |req: vol::CancelTransferRequest| {
                 let expected =
-                    vol::cancel_transfer_request::Selector::TransferScopeId(scope.to_string());
+                    vol::cancel_transfer_request::Selector::TransferScopeId(expected().to_string());
                 assert_eq!(req.selector, Some(expected));
                 Ok(vol::CancelTransferResponse::default())
             })
             .await;
             Ok::<_, std::convert::Infallible>(response)
-        },
-    );
+        }
+    });
     let server = tonic::transport::Server::builder().serve_with_incoming(
         rpc,
         tokio_stream::wrappers::UnixListenerStream::new(listener),
@@ -993,19 +1075,41 @@ async fn unpublished_route_restages_a_pinned_root_without_a_receipt() {
         let download = dir.path().join("replacement");
         write_received(&download, &received.source, &staged.meta);
         std::fs::write(root.join("old-root"), b"old").unwrap();
-        let remnant = displaced.join("old-root");
+        let (db, cache_root, sandbox) = (
+            service.db.clone(),
+            service.cache_root().to_owned(),
+            id.clone(),
+        );
+        let replacement = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let deleted_remnant = replacement.clone();
         let first = std::sync::atomic::AtomicBool::new(true);
         let node = crate::node_manager_transport::fake::FakeNodeManager::default()
             .unary(
                 "BtrfsDeleteSandboxInstance",
                 move |req: node::BtrfsDeleteSandboxInstanceRequest| {
-                    assert_eq!(req.target, Some(InstanceTarget::RestoreScope(scope).into()));
-                    // Cancel the interrupted transfer first. Only after exchange
-                    // does the same scope contain the old canonical root.
+                    let recorded = crate::db::restore_transfer_scope(&db.lock().unwrap(), &sandbox)
+                        .unwrap()
+                        .unwrap()
+                        .transfer_scope_id;
                     assert_eq!(
-                        remnant.is_file(),
-                        !first.swap(false, std::sync::atomic::Ordering::SeqCst)
+                        req.target,
+                        Some(InstanceTarget::RestoreScope(recorded).into())
                     );
+                    // Cancel the interrupted transfer first. The restage uses a
+                    // new scope, which the exchange fills with the old
+                    // canonical root.
+                    let first = first.swap(false, std::sync::atomic::Ordering::SeqCst);
+                    assert_eq!(recorded == scope, first);
+                    let remnant = pplx_space_host_layout::paths::sandbox_restore_staging_dir_in(
+                        &cache_root,
+                        &sandbox,
+                        &recorded.to_string(),
+                    )
+                    .join("old-root");
+                    assert_eq!(remnant.is_file(), !first);
+                    if !first {
+                        *deleted_remnant.lock().unwrap() = Some(remnant);
+                    }
                     Ok(node::BtrfsDeleteSandboxInstanceResponse {})
                 },
             )
@@ -1026,10 +1130,18 @@ async fn unpublished_route_restages_a_pinned_root_without_a_receipt() {
         let transfer = ScopedReceive {
             canonical: root.clone(),
             download,
+            scopes: Default::default(),
         };
-        let result = with_completed_restore_scope(
+        let (db, sandbox) = (service.db.clone(), id.clone());
+        let recorded = move || {
+            crate::db::restore_transfer_scope(&db.lock().unwrap(), &sandbox)
+                .unwrap()
+                .unwrap()
+                .transfer_scope_id
+        };
+        let result = with_completed_restore_scopes(
             &service,
-            scope,
+            recorded,
             SCOPED_RECEIVE.scope(transfer, Box::pin(restore)),
         )
         .await
@@ -1038,6 +1150,8 @@ async fn unpublished_route_restages_a_pinned_root_without_a_receipt() {
         assert!(result.preparation.is_none());
         assert_eq!(node.calls(), ["BtrfsDeleteSandboxInstance"; 2]);
         assert!(!displaced.exists() && !root.join("old-root").exists());
+        let remnant = replacement.lock().unwrap().take().unwrap();
+        assert!(!remnant.parent().unwrap().exists());
         assert!(
             !root
                 .join(crate::service::restore_preparation::RECEIPT)
