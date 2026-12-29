@@ -149,6 +149,8 @@ fn checkpoint_context(state: impl Into<SandboxStatus>) -> (CheckpointContext, St
             auto_lifecycle,
             health_lifecycle: crate::watchdog::HealthLifecycleEpochs::default(),
             node_manager: crate::node_manager_transport::fake::unbound_in_absent_dir(),
+            config: crate::config::SandboxConfig::default(),
+            cache_root: CheckpointContext::absent_cache_root(),
         },
         sandbox_id,
     )
@@ -1623,6 +1625,7 @@ fn gc_staging_ids_are_canonical() {
     }
 }
 
+mod checkpoint_slots;
 mod incomplete_checkpoint;
 
 /// `ctx` with its own seal, read from its database, sealed when `sealed`.
@@ -1704,5 +1707,27 @@ async fn a_sealed_node_refuses_the_scheduled_capture_of_a_sandbox_without_a_vm()
             );
         }
         ctx.write_gate.seal().assert_quiesced();
+    }
+}
+
+/// A scheduled or requested checkpoint of a running VM records the slots the
+/// VM booted with, as a suspend snapshot does.
+#[test]
+fn checkpoint_sidecar_execution_metadata_records_the_empty_disk_slots() {
+    use pplx_space_cpu_arch::Arch;
+    use pplx_space_execution_spec::{EmptyDiskSlots, ExecutionMetadata};
+    use pplx_space_template_model::TemplateName;
+
+    for count in [0, 2] {
+        let slots = EmptyDiskSlots::new(count).unwrap();
+        let metadata = SandboxArtifactMetadata::new(
+            SandboxId::new(),
+            ExecutionMetadata::initial_firecracker(Arch::X86_64, vec![]),
+            TemplateName::parse("seed").unwrap(),
+            None,
+        )
+        .with_empty_disk_slots(slots);
+        let execution = checkpoint_sidecar_execution_metadata(metadata).unwrap();
+        assert_eq!(execution.empty_disk_slots(), slots);
     }
 }

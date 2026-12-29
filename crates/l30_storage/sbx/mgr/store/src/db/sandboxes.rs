@@ -539,6 +539,8 @@ pub fn inherit_orphan_node_execution(
 
 /// A cleanup reply may acknowledge the predecessor when allocation never
 /// reached the node. Never overwrite an activation that superseded this request.
+/// A predecessor handed back reads a launch count of 0: no VM of it runs, as
+/// activation is admitted only from created, stopped or suspended.
 pub fn acknowledge_node_cleanup(
     conn: &Connection,
     sandbox_id: &str,
@@ -873,6 +875,58 @@ pub fn update_snapshots_enabled(conn: &Connection, id: &str, enabled: bool) -> R
         params![enabled, now()?, id],
     )?;
     Ok(())
+}
+
+/// Record the empty disk slots a VM of the sandbox is about to be launched
+/// with, for the node execution the row names now.
+pub fn set_launched_empty_disk_slots(
+    conn: &Connection,
+    id: &str,
+    slots: pplx_space_execution_spec::EmptyDiskSlots,
+) -> Result<()> {
+    conn.execute(
+        "UPDATE sandboxes SET launched_empty_disk_slots = ?1,
+         launched_empty_disk_slots_execution = node_execution_id, updated_at = ?2
+         WHERE id = ?3",
+        params![u32::from(slots), now()?, id],
+    )?;
+    Ok(())
+}
+
+/// Mark the launch count of a row as not known: the row was rebuilt for a
+/// sandbox this database had lost, whose VM may still run.
+pub fn forget_launched_empty_disk_slots(conn: &Connection, id: &str) -> Result<()> {
+    conn.execute(
+        "UPDATE sandboxes SET launched_empty_disk_slots = NULL,
+         launched_empty_disk_slots_execution = NULL WHERE id = ?1",
+        params![id],
+    )?;
+    Ok(())
+}
+
+/// The empty disk slots the sandbox's VM was launched with; `None` when no
+/// launch has recorded them. A count written for another node execution means
+/// an older release, which has no slots, launched the current one.
+pub fn launched_empty_disk_slots(
+    conn: &Connection,
+    id: &str,
+) -> Result<Option<pplx_space_execution_spec::EmptyDiskSlots>> {
+    let stored: rusqlite::types::Value = conn.query_row(
+        "SELECT CASE
+             WHEN launched_empty_disk_slots IS NULL THEN NULL
+             WHEN launched_empty_disk_slots_execution IS NULL
+                  OR launched_empty_disk_slots_execution IS node_execution_id
+                 THEN launched_empty_disk_slots
+             ELSE 0
+         END
+         FROM sandboxes WHERE id = ?1",
+        params![id],
+        |row| row.get(0),
+    )?;
+    if stored == rusqlite::types::Value::Null {
+        return Ok(None);
+    }
+    Ok(super::sandbox_row::recorded_slots(&stored, id))
 }
 
 /// Check the observation against the current incarnation before replaying
@@ -1433,7 +1487,7 @@ db_private_outside_tests! {
 
 pub(super) const GET_SANDBOX_SQL: &str =
         "SELECT id, uuid8, state, cleanup_state, template, template_hash, user, runtime, uid, slot, guest_cid, pid,
-         spaced_host_pid, netgtw_pid, vsock_uds_path, api_socket_path, created_at, updated_at, snapshots_enabled, rootfs_size_mb, pool_template, guest_uptime_secs, process_env_json, auto_lifecycle_json, auto_lifecycle_state_json, next_auto_event_at, failure_reason, cleanup_completion, cleanup_keep_filesystem, network_policy_override_json, network_tx_bytes, network_rx_bytes, network_policy_generation, applied_network_policy_generation, applied_network_policy_source, applied_network_policy_ref, applied_network_policy_ref_netgtw_pid, applied_network_policy_ref_generation, applied_network_policy_ref_source, network_policy_authority, auto_lifecycle_authority, current_local_artifact_id, current_local_artifact_kind, current_local_artifact_origin, execution_metadata_json, volume_encryption, space_api_route_generation, space_api_route_node_id, space_api_route_execution_generation, space_api_route_pod_uid, restore_origin, restore_phase, restore_storage_uri, space_api_route_substrate_kind, space_api_route_activation_attempt_id, spaced_endpoint_proof_json, disk_io_max_operations_per_sec, disk_io_max_bandwidth_mib_per_sec, node_execution_id, guest_image_contract_json
+         spaced_host_pid, netgtw_pid, vsock_uds_path, api_socket_path, created_at, updated_at, snapshots_enabled, rootfs_size_mb, pool_template, guest_uptime_secs, process_env_json, auto_lifecycle_json, auto_lifecycle_state_json, next_auto_event_at, failure_reason, cleanup_completion, cleanup_keep_filesystem, network_policy_override_json, network_tx_bytes, network_rx_bytes, network_policy_generation, applied_network_policy_generation, applied_network_policy_source, applied_network_policy_ref, applied_network_policy_ref_netgtw_pid, applied_network_policy_ref_generation, applied_network_policy_ref_source, network_policy_authority, auto_lifecycle_authority, current_local_artifact_id, current_local_artifact_kind, current_local_artifact_origin, execution_metadata_json, volume_encryption, space_api_route_generation, space_api_route_node_id, space_api_route_execution_generation, space_api_route_pod_uid, restore_origin, restore_phase, restore_storage_uri, space_api_route_substrate_kind, space_api_route_activation_attempt_id, spaced_endpoint_proof_json, disk_io_max_operations_per_sec, disk_io_max_bandwidth_mib_per_sec, node_execution_id, guest_image_contract_json, launched_empty_disk_slots, launched_empty_disk_slots_execution
          FROM sandboxes WHERE id = ?1";
 
 db_private_outside_tests! {
@@ -1469,7 +1523,7 @@ db_private_outside_tests! {
 
 const LIST_SANDBOXES_SQL: &str =
     "SELECT id, uuid8, state, cleanup_state, template, template_hash, user, runtime, uid, slot, guest_cid, pid,
-         spaced_host_pid, netgtw_pid, vsock_uds_path, api_socket_path, created_at, updated_at, snapshots_enabled, rootfs_size_mb, pool_template, guest_uptime_secs, process_env_json, auto_lifecycle_json, auto_lifecycle_state_json, next_auto_event_at, failure_reason, cleanup_completion, cleanup_keep_filesystem, network_policy_override_json, network_tx_bytes, network_rx_bytes, network_policy_generation, applied_network_policy_generation, applied_network_policy_source, applied_network_policy_ref, applied_network_policy_ref_netgtw_pid, applied_network_policy_ref_generation, applied_network_policy_ref_source, network_policy_authority, auto_lifecycle_authority, current_local_artifact_id, current_local_artifact_kind, current_local_artifact_origin, execution_metadata_json, volume_encryption, space_api_route_generation, space_api_route_node_id, space_api_route_execution_generation, space_api_route_pod_uid, restore_origin, restore_phase, restore_storage_uri, space_api_route_substrate_kind, space_api_route_activation_attempt_id, spaced_endpoint_proof_json, disk_io_max_operations_per_sec, disk_io_max_bandwidth_mib_per_sec, node_execution_id, guest_image_contract_json
+         spaced_host_pid, netgtw_pid, vsock_uds_path, api_socket_path, created_at, updated_at, snapshots_enabled, rootfs_size_mb, pool_template, guest_uptime_secs, process_env_json, auto_lifecycle_json, auto_lifecycle_state_json, next_auto_event_at, failure_reason, cleanup_completion, cleanup_keep_filesystem, network_policy_override_json, network_tx_bytes, network_rx_bytes, network_policy_generation, applied_network_policy_generation, applied_network_policy_source, applied_network_policy_ref, applied_network_policy_ref_netgtw_pid, applied_network_policy_ref_generation, applied_network_policy_ref_source, network_policy_authority, auto_lifecycle_authority, current_local_artifact_id, current_local_artifact_kind, current_local_artifact_origin, execution_metadata_json, volume_encryption, space_api_route_generation, space_api_route_node_id, space_api_route_execution_generation, space_api_route_pod_uid, restore_origin, restore_phase, restore_storage_uri, space_api_route_substrate_kind, space_api_route_activation_attempt_id, spaced_endpoint_proof_json, disk_io_max_operations_per_sec, disk_io_max_bandwidth_mib_per_sec, node_execution_id, guest_image_contract_json, launched_empty_disk_slots, launched_empty_disk_slots_execution
          FROM sandboxes ORDER BY created_at";
 
 db_private_outside_tests! {
@@ -1638,7 +1692,7 @@ db_private_outside_tests! {
     ) -> Result<Vec<SandboxRow>> {
         let mut stmt = conn.prepare(
             "SELECT id, uuid8, state, cleanup_state, template, template_hash, user, runtime, uid, slot, guest_cid, pid,
-         spaced_host_pid, netgtw_pid, vsock_uds_path, api_socket_path, created_at, updated_at, snapshots_enabled, rootfs_size_mb, pool_template, guest_uptime_secs, process_env_json, auto_lifecycle_json, auto_lifecycle_state_json, next_auto_event_at, failure_reason, cleanup_completion, cleanup_keep_filesystem, network_policy_override_json, network_tx_bytes, network_rx_bytes, network_policy_generation, applied_network_policy_generation, applied_network_policy_source, applied_network_policy_ref, applied_network_policy_ref_netgtw_pid, applied_network_policy_ref_generation, applied_network_policy_ref_source, network_policy_authority, auto_lifecycle_authority, current_local_artifact_id, current_local_artifact_kind, current_local_artifact_origin, execution_metadata_json, volume_encryption, space_api_route_generation, space_api_route_node_id, space_api_route_execution_generation, space_api_route_pod_uid, restore_origin, restore_phase, restore_storage_uri, space_api_route_substrate_kind, space_api_route_activation_attempt_id, spaced_endpoint_proof_json, disk_io_max_operations_per_sec, disk_io_max_bandwidth_mib_per_sec, node_execution_id, guest_image_contract_json
+         spaced_host_pid, netgtw_pid, vsock_uds_path, api_socket_path, created_at, updated_at, snapshots_enabled, rootfs_size_mb, pool_template, guest_uptime_secs, process_env_json, auto_lifecycle_json, auto_lifecycle_state_json, next_auto_event_at, failure_reason, cleanup_completion, cleanup_keep_filesystem, network_policy_override_json, network_tx_bytes, network_rx_bytes, network_policy_generation, applied_network_policy_generation, applied_network_policy_source, applied_network_policy_ref, applied_network_policy_ref_netgtw_pid, applied_network_policy_ref_generation, applied_network_policy_ref_source, network_policy_authority, auto_lifecycle_authority, current_local_artifact_id, current_local_artifact_kind, current_local_artifact_origin, execution_metadata_json, volume_encryption, space_api_route_generation, space_api_route_node_id, space_api_route_execution_generation, space_api_route_pod_uid, restore_origin, restore_phase, restore_storage_uri, space_api_route_substrate_kind, space_api_route_activation_attempt_id, spaced_endpoint_proof_json, disk_io_max_operations_per_sec, disk_io_max_bandwidth_mib_per_sec, node_execution_id, guest_image_contract_json, launched_empty_disk_slots, launched_empty_disk_slots_execution
          FROM sandboxes
          WHERE netgtw_pid = ?1 AND uid = ?2
            AND unowned_state IN ('starting', 'started', 'stopping', 'pausing', 'paused',

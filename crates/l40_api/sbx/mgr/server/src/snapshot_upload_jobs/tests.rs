@@ -1316,6 +1316,42 @@ fn begin_request_carries_the_recorded_capture_host_cpu() {
     }
 }
 
+/// The registration names the empty disk slots the capture recorded, which
+/// are part of the snapshot's identity. A capture with none names no count,
+/// so its request is the one a release before the count sends.
+#[test]
+fn begin_request_names_the_empty_disk_slots_of_the_capture() {
+    use pplx_space_cpu_arch::Arch;
+    use pplx_space_execution_spec::{EmptyDiskSlots, ExecutionMetadata, SnapshotExecutionMetadata};
+    use pplx_space_snapshot_model::{ArtifactKind, ArtifactOrigin};
+
+    let execution = SnapshotExecutionMetadata::new(ExecutionMetadata::initial_firecracker(
+        Arch::X86_64,
+        vec![],
+    ))
+    .unwrap();
+    let most = EmptyDiskSlots::MAX;
+    for (count, sent) in [(0, None), (3, Some(3)), (most, Some(u32::from(most)))] {
+        let execution = execution
+            .clone()
+            .with_empty_disk_slots(EmptyDiskSlots::new(count).unwrap());
+        let request = begin_artifact_backup_request(&BeginArtifactBackup {
+            sandbox_id: "01939e3e-eeee-7000-8000-000000000060",
+            local_artifact_id: "01939e3e-eeee-7000-8000-000000000061",
+            artifact_kind: ArtifactKind::Full,
+            artifact_origin: ArtifactOrigin::Suspend,
+            snapshot_name: None,
+            backup_attempt_id: "01939e3e-eeee-7000-8000-000000000062",
+            storage_uri: "s3://space-test/suspend-snapshots/attempt?region=us-east-1",
+            execution: &execution,
+            execution_generation: None,
+            execution_generation_names_capture: false,
+            fence_verdict_only: false,
+        });
+        assert_eq!(request.empty_disk_slots, sent, "{count}");
+    }
+}
+
 /// A persisted upload's mark that its execution generation is the capture's
 /// own reaches the registration, so cluster-api records the generation only
 /// for a marked capture.

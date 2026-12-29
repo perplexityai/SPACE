@@ -476,3 +476,65 @@ fn clone_rebinds_disk_identity_without_losing_its_execution_contract() {
         }
     }
 }
+
+/// A clone restores its donor's saved VM state, which names the donor's
+/// drives. So the count of empty disk slots stays in the record that gets the
+/// clone's id, and in the producer record copied beside the state.
+#[test]
+fn clone_keeps_the_empty_disk_slots_of_its_donor() {
+    use pplx_space_cpu_arch::Arch;
+    use pplx_space_execution_spec::{EmptyDiskSlots, ExecutionMetadata};
+    use pplx_space_sandbox_model::SandboxId;
+    for count in [0u8, 3] {
+        let slots = EmptyDiskSlots::new(count).unwrap();
+        let fixture = Fixture::new();
+        let donor = SandboxId::new();
+        let target = SandboxId::new();
+        let metadata = SandboxArtifactMetadata::new(
+            donor,
+            ExecutionMetadata::initial_firecracker(Arch::X86_64, vec![]),
+            "seed".parse().unwrap(),
+            None,
+        )
+        .with_empty_disk_slots(slots);
+        std::fs::write(
+            fixture.cache.join("donor/metadata.json"),
+            serde_json::to_vec(&metadata).unwrap(),
+        )
+        .unwrap();
+        let producer = format!("{{\"producer\":\"donor\",\"empty_disk_slots\":{count}}}");
+        std::fs::write(fixture.cache.join("donor/snapshot/runtime.json"), &producer).unwrap();
+        for (from, to) in [("donor", donor), ("target", target)] {
+            std::fs::rename(fixture.cache.join(from), fixture.cache.join(to.to_string())).unwrap();
+        }
+
+        let tree = CloneTree::open(
+            &fixture.cache,
+            &fixture.run,
+            &donor.to_string(),
+            &target.to_string(),
+            &fixture.identity,
+        )
+        .unwrap();
+        copy(tree).unwrap();
+
+        let cloned = fixture.cache.join(target.to_string());
+        let record = std::fs::read(cloned.join("metadata.json")).unwrap();
+        let copied: SandboxArtifactMetadata = serde_json::from_slice(&record).unwrap();
+        assert_eq!(copied.sandbox_id, target, "count {count}");
+        assert_eq!(copied.empty_disk_slots, slots, "count {count}");
+        let file: serde_json::Value = serde_json::from_slice(&record).unwrap();
+        assert_eq!(
+            file.get("empty_disk_slots")
+                .and_then(serde_json::Value::as_u64),
+            (count > 0).then_some(u64::from(count)),
+            "count {count}"
+        );
+        assert_eq!(
+            std::fs::read(cloned.join("snapshot/runtime.json")).unwrap(),
+            producer.as_bytes(),
+            "count {count}"
+        );
+        fixture.outside_untouched();
+    }
+}

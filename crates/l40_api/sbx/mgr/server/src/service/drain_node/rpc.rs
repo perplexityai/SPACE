@@ -1054,6 +1054,14 @@ impl SandboxManagerService {
         self.ensure_memory_state_supported(row, "suspend")
             .and_then(|()| self.ensure_no_plaintext_pool_cow_for_snapshots(row, "suspend"))
             .and_then(|()| self.ensure_snapshot_restore_supported("suspend"))
+            .and_then(|()| {
+                // The planner asks nothing of a pool member, so neither is
+                // its record read.
+                if row.pool_template.is_some() {
+                    return Ok(());
+                }
+                self.refuse_suspend_without_slot_count(row).map(drop)
+            })
             .err()
             .map(|status| format!("can't be made durable: {}", status.message()))
     }

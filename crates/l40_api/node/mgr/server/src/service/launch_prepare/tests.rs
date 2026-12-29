@@ -426,6 +426,11 @@ async fn launch_sandbox_refuses_invalid_requests_before_touching_the_jail() {
         pplx_space_node_runtime_core::runtime_inventory::ExecutionSelectionMode::ExistingColdBoot,
     )
     .to_string();
+    let slot_limit = u32::from(pplx_space_execution_spec::EmptyDiskSlots::MAX);
+    let too_many_slots =
+        |count: u32| format!("{count} empty disk slots exceed the maximum of {slot_limit}");
+    let (one_slot_too_many, a_count_that_wraps_a_byte) =
+        (too_many_slots(slot_limit + 1), too_many_slots(257));
     let cases = [
         (
             "rootfs device of another sandbox",
@@ -444,6 +449,34 @@ async fn launch_sandbox_refuses_invalid_requests_before_touching_the_jail() {
             },
             Code::InvalidArgument,
             unsupported_runtime.as_str(),
+        ),
+        (
+            "one empty disk slot over the limit",
+            crate::proto::LaunchSandboxRequest {
+                empty_disk_slots: slot_limit + 1,
+                ..valid.clone()
+            },
+            Code::InvalidArgument,
+            one_slot_too_many.as_str(),
+        ),
+        (
+            "an empty disk slot count that wraps a byte to one",
+            crate::proto::LaunchSandboxRequest {
+                empty_disk_slots: 257,
+                ..valid.clone()
+            },
+            Code::InvalidArgument,
+            a_count_that_wraps_a_byte.as_str(),
+        ),
+        (
+            "empty disk slots on Cloud Hypervisor",
+            crate::proto::LaunchSandboxRequest {
+                runtime: "cloud-hypervisor".into(),
+                empty_disk_slots: 1,
+                ..valid.clone()
+            },
+            Code::InvalidArgument,
+            "empty disk slots need Firecracker, not cloud-hypervisor",
         ),
         (
             "unspecified selection mode",
@@ -1302,4 +1335,102 @@ async fn settling_a_trial_is_served_while_the_gate_is_closed() {
     })
     .await;
     assert_eq!(commit.code(), tonic::Code::Cancelled, "{commit:?}");
+}
+
+/// Zero slots start no host work and need no jail; a count creates exactly
+/// its files.
+#[tokio::test]
+async fn a_launch_creates_slot_files_only_for_a_count_above_zero() {
+    use pplx_space_execution_spec::EmptyDiskSlots;
+    let limiter = crate::lifecycle_limiter::LifecycleLimiter::from_env();
+    let permit = limiter
+        .acquire(crate::lifecycle_limiter::LifecycleMethod::LaunchSandbox)
+        .await
+        .unwrap();
+
+    let parent = tempfile::tempdir().unwrap();
+    let missing = parent.path().join("absent");
+    super::stage_empty_disk_slots(
+        &permit,
+        missing.to_str().unwrap(),
+        EmptyDiskSlots::default(),
+    )
+    .await
+    .unwrap();
+    assert!(!missing.exists());
+
+    let jail = tempfile::tempdir().unwrap();
+    let slots = EmptyDiskSlots::try_from(2u8).unwrap();
+    super::stage_empty_disk_slots(&permit, jail.path().to_str().unwrap(), slots)
+        .await
+        .unwrap();
+    let mut staged: Vec<_> = std::fs::read_dir(jail.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    staged.sort();
+    assert_eq!(staged, ["slot_0.img", "slot_1.img"]);
+}
+
+/// What `prepare_sandbox` writes to `metadata.json` for this request.
+fn prepared_metadata_file(
+    request: &crate::proto::PrepareSandboxRequest,
+    execution: &ExecutionMetadata,
+) -> serde_json::Value {
+    let metadata = super::sandbox_metadata(request, execution.clone()).unwrap();
+    serde_json::from_slice(&serde_json::to_vec_pretty(&metadata).unwrap()).unwrap()
+}
+
+/// A prepare writes the record it is sent, so the count of empty disk slots
+/// the sandbox manager put in it is the one the next snapshot reads.
+#[test]
+fn a_prepare_writes_the_empty_disk_slots_of_the_record_it_is_sent() {
+    use pplx_space_artifact_model::SandboxArtifactMetadata;
+    use pplx_space_execution_spec::EmptyDiskSlots;
+    use pplx_space_template_model::TemplateName;
+
+    let id = SandboxId::new();
+    let execution = ExecutionMetadata::initial_firecracker(Arch::X86_64, vec![]);
+    for count in [0u8, 3] {
+        let sent = SandboxArtifactMetadata::new(
+            id,
+            execution.clone(),
+            TemplateName::parse("base").unwrap(),
+            None,
+        )
+        .with_empty_disk_slots(EmptyDiskSlots::new(count).unwrap());
+        let request = crate::proto::PrepareSandboxRequest {
+            sandbox_id: id.to_string(),
+            metadata_json: serde_json::to_string(&sent).unwrap(),
+            ..Default::default()
+        };
+
+        let file = prepared_metadata_file(&request, &execution);
+
+        assert_eq!(file, serde_json::to_value(&sent).unwrap(), "count {count}");
+        assert_eq!(
+            file.get("empty_disk_slots")
+                .and_then(serde_json::Value::as_u64),
+            (count > 0).then_some(u64::from(count)),
+            "count {count}"
+        );
+    }
+}
+
+/// A prepare that is sent no record builds one of its own. It has no count
+/// to take, so it must write none: a count there would name drives the boot
+/// configuration of this launch does not have.
+#[test]
+fn a_prepare_without_a_record_writes_no_empty_disk_slots() {
+    let execution = ExecutionMetadata::initial_firecracker(Arch::X86_64, vec![]);
+    let request = crate::proto::PrepareSandboxRequest {
+        sandbox_id: SandboxId::new().to_string(),
+        template: Some("base".into()),
+        ..Default::default()
+    };
+
+    let file = prepared_metadata_file(&request, &execution);
+
+    assert_eq!(file["sandbox_id"], request.sandbox_id.as_str());
+    assert_eq!(file.get("empty_disk_slots"), None);
 }

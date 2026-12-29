@@ -9,6 +9,7 @@ use super::validation::*;
 use super::*;
 use crate::snapshot_request::SnapshotStorage;
 
+use pplx_space_execution_spec::EmptyDiskSlots;
 use pplx_space_host_layout::identities::gids;
 use pplx_space_sandbox_model::SandboxId;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -888,7 +889,9 @@ impl NodeManagerService {
                 self.finish_load_snapshot(
                     &lease,
                     req.sandbox_id.as_str(),
-                    rootfs_limiter.as_ref(),
+                    rootfs_limiter
+                        .as_ref()
+                        .map(|limiter| (limiter, req.empty_disk_slots)),
                     &jail_root,
                     &fc_snapshot_path,
                     &fc_mem_file_path,
@@ -932,7 +935,9 @@ impl NodeManagerService {
         self.finish_load_snapshot(
             &lease,
             req.sandbox_id.as_str(),
-            rootfs_limiter.as_ref(),
+            rootfs_limiter
+                .as_ref()
+                .map(|limiter| (limiter, req.empty_disk_slots)),
             &jail_root,
             &fc_snapshot_path,
             &fc_mem_file_path,
@@ -943,13 +948,14 @@ impl NodeManagerService {
 
     /// Shared tail of the load-snapshot paths (plaintext source_dir and BYOK
     /// encrypted volume): wait for the FC API socket, load the snapshot with the
-    /// given memory file, apply the sandbox's validated rootfs rate limit, then
+    /// given memory file, apply the sandbox's validated rootfs rate limit to every drive, then
     /// fix v.sock permissions.
     async fn finish_load_snapshot(
         &self,
         lease: &SlotInfo,
         sandbox_id: &str,
-        rootfs_limiter: Option<&pplx_space_execution_spec::RateLimiter>,
+        // With the slot count the sender told, if it told one.
+        drive_limits: Option<(&pplx_space_execution_spec::RateLimiter, Option<u32>)>,
         jail_root: &str,
         fc_snapshot_path: &str,
         fc_mem_file_path: &str,
@@ -980,20 +986,43 @@ impl NodeManagerService {
             .load_snapshot(fc_snapshot_path, fc_mem_file_path)
             .await
             .map_err(|e| Status::internal(format!("load snapshot failed: {e}")))?;
-        // The loaded drive limiter is the one of the VM the snapshot was taken
-        // from. Replace it with the sandbox's own while the VM is still
-        // paused; a sandbox must not run under another VM's limits.
-        if let Some(limiter) = rootfs_limiter
-            && let Err(error) = client
-                .update_drive_rate_limiter("rootfs", &crate::fc_api::rate_limiter_json(limiter))
-                .await
-        {
-            let status = Status::internal(format!(
-                "apply rootfs rate limit after snapshot load failed: {error}"
-            ));
-            self.rollback_loaded_snapshot(sandbox_id, "rootfs rate limit", &status)
-                .await;
-            return Err(status);
+        // The loaded drive limiters are those of the VM the snapshot was taken
+        // from. Replace them with the sandbox's own while the VM is still
+        // paused; a sandbox must not run under another VM's limits. A cold boot
+        // gives each empty disk slot the root disk's limiter, and so does this.
+        if let Some((limiter, empty_disk_slots)) = drive_limits {
+            let limiter = crate::fc_api::rate_limiter_json(limiter);
+            // The launch staged a file for each slot the snapshot has. A
+            // failed look is no absent slot: it would keep another VM's limit.
+            let mut drive_ids = vec!["rootfs".to_owned()];
+            let looked_for = EmptyDiskSlots::new(EmptyDiskSlots::MAX)
+                .ok()
+                .filter(|_| empty_disk_slots != Some(0));
+            for slot in looked_for.into_iter().flat_map(EmptyDiskSlots::slots) {
+                match Path::new(jail_root).join(slot.file_name()).try_exists() {
+                    Ok(true) => drive_ids.push(slot.drive_id()),
+                    Ok(false) => {}
+                    Err(error) => {
+                        let status = Status::internal(format!(
+                            "look for {} after snapshot load failed: {error}",
+                            slot.file_name()
+                        ));
+                        self.rollback_loaded_snapshot(sandbox_id, "slot file look", &status)
+                            .await;
+                        return Err(status);
+                    }
+                }
+            }
+            for drive_id in drive_ids {
+                if let Err(error) = client.update_drive_rate_limiter(&drive_id, &limiter).await {
+                    let status = Status::internal(format!(
+                        "apply {drive_id} rate limit after snapshot load failed: {error}"
+                    ));
+                    self.rollback_loaded_snapshot(sandbox_id, "drive rate limit", &status)
+                        .await;
+                    return Err(status);
+                }
+            }
         }
         // The snapshot's limiter and the saved assignment may both exceed
         // this worker's operator ceiling. Enforce it before adopting/resuming.

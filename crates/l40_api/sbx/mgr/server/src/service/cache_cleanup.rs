@@ -1380,6 +1380,9 @@ where
                     cache_inspection,
                     source,
                 )?;
+                // Its VM may still run, launched with slots this database no
+                // longer knows.
+                crate::db::forget_launched_empty_disk_slots(&tx, &sandbox_id_string)?;
                 if let Some(fence) = execution {
                     crate::db::inherit_orphan_node_execution(&tx, &sandbox_id_string, fence)?;
                 }

@@ -2271,6 +2271,7 @@ async fn cold_boot_is_admitted_as_a_cold_activation() {
     service.activation_seal.assert_quiesced();
 }
 
+mod empty_disk_slots;
 mod encrypted_cold_start;
 
 /// A guest gets the smallest of its request, `sandbox.toml`'s maximum and the

@@ -7324,6 +7324,11 @@ pub(crate) mod service_tests {
             Some(crate::db::CleanupCompletion::Quarantine)
         );
         assert_eq!(row.cleanup_keep_filesystem, Some(true));
+        // What its VM was launched with went with the lost row.
+        assert_eq!(
+            crate::db::launched_empty_disk_slots(&conn, &sandbox_id_string).unwrap(),
+            None
+        );
         crate::db::complete_row_intent_cleanup(
             &conn,
             &sandbox_id_string,

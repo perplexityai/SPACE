@@ -998,6 +998,7 @@ impl SandboxManagerService {
         let (donor, _wake, _donor_fence) = self.lock_pool_clone_donor(&peer, donor_id)?;
         let template_ref = pool_clone_template_ref(&donor, template)?;
         self.ensure_memory_state_supported(&donor, "clone pool donor")?;
+        self.refuse_donor_clone_without_slot_count(&donor)?;
 
         // Generate new sandbox ID
         let new_id = uuid::Uuid::now_v7().to_string();
@@ -1095,9 +1096,14 @@ impl SandboxManagerService {
                 tracing::warn!(sandbox_id = %donor_id, %error, "capture current pool donor failed");
                 Status::new(error.code(), format!("capture current pool donor failed: {}", error.message()))
             })?;
-        let snapshot_execution =
+        // Read again: a record lost during the capture is not a count of zero.
+        let empty_disk_slots = self.refuse_donor_clone_without_slot_count(&donor)?;
+        let mut snapshot_execution =
             super::tail_support::sandbox_snapshot_execution_metadata_in(self.cache_root(), &donor)
                 .map_err(|error| Status::failed_precondition(error.to_string()))?;
+        if let Some(count) = empty_disk_slots {
+            snapshot_execution = snapshot_execution.with_empty_disk_slots(count);
+        }
         let bytes = serde_json::to_vec(&snapshot_execution).map_err(|error| {
             Status::internal(format!("encode donor checkpoint identity: {error}"))
         })?;

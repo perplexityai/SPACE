@@ -169,12 +169,38 @@ pub(super) fn restored_activation_metadata_json(
     cpu_budget: Option<pplx_space_execution_spec::VcpuCount>,
     captured_vcpu: Option<pplx_space_execution_spec::VcpuCount>,
     snapshot_memory_mib: Option<u32>,
+    captured_slots: pplx_space_execution_spec::EmptyDiskSlots,
 ) -> Result<String, Status> {
     let guest_memory = snapshot_memory_mib
         .map(|mib| pplx_space_byte_size::MemorySize::mib(u64::from(mib)))
         .transpose()
         .map_err(|error| Status::failed_precondition(error.to_string()))?;
-    activation_metadata_json(sandbox, cpu_budget, guest_memory, captured_vcpu)
+    activation_metadata_json(
+        sandbox,
+        cpu_budget,
+        guest_memory,
+        captured_vcpu,
+        captured_slots,
+    )
+}
+
+/// The empty disk slots a restore boots: the count its snapshot recorded,
+/// whatever a cold boot on this node would take now, because the saved VM
+/// state names those drives. Only Firecracker boots slots.
+pub(super) fn restore_empty_disk_slots(
+    snapshot: &pplx_space_execution_spec::SnapshotExecutionMetadata,
+) -> Result<pplx_space_execution_spec::EmptyDiskSlots, Status> {
+    let slots = snapshot.empty_disk_slots();
+    if !slots.is_zero()
+        && snapshot.execution().runtime().kind
+            != pplx_space_execution_spec::RuntimeKind::Firecracker
+    {
+        return Err(Status::failed_precondition(format!(
+            "snapshot records {} empty disk slots for a runtime that boots none",
+            slots.count()
+        )));
+    }
+    Ok(slots)
 }
 
 fn base_snapshot_memory_file_mib(snapshot_dir: &str) -> Result<Option<u64>, Status> {
@@ -800,6 +826,7 @@ impl SandboxManagerService {
         let captured_vcpu = snapshot_execution.cpu_budget();
         let cpu_budget = restore_cpu_budget(vcpu, captured_vcpu)?;
         let captured_memory = snapshot_execution.guest_memory();
+        let captured_slots = restore_empty_disk_slots(&snapshot_execution)?;
         let producer_execution = snapshot_execution.into_execution();
         if sandbox.execution_metadata.as_ref().is_some_and(|saved| {
             saved.runtime().kind != producer_execution.runtime().kind
@@ -829,6 +856,7 @@ impl SandboxManagerService {
             cpu_budget,
             captured_vcpu,
             snapshot_memory_mib,
+            captured_slots,
         )?;
         let cgroup_memory_mib = snapshot_memory_mib
             .map(|memory_mib| node_memory_policy.cgroup_memory_mib_for_guest(memory_mib))
@@ -1122,6 +1150,8 @@ impl SandboxManagerService {
                     huge_pages: self.config.hugepages,
                     console: false,
                     builder,
+                    // Cloud Hypervisor has no empty disk slots.
+                    empty_disk_slots: Default::default(),
                 },
             )
             .map_err(|e| activation_cleanup.failure(Status::failed_precondition(e.to_string())))?
@@ -1271,6 +1301,12 @@ impl SandboxManagerService {
             .revalidate(id)
             .await
             .map_err(|e| activation_cleanup.failure(e))?;
+        self.record_launched_slots(
+            id,
+            captured_slots,
+            sandbox.launched_empty_disk_slots_unreadable,
+        )
+        .map_err(|status| activation_cleanup.failure(status))?;
         let (jailer_result, netgtw_result) = {
             let mut jailer_client = node_client.clone();
             let mut netgtw_client = node_client.clone();
@@ -1291,6 +1327,7 @@ impl SandboxManagerService {
                             as i32,
                         rootfs_block_device_path: rootfs_block_device_path.clone(),
                         launch_disk_source: None,
+                        empty_disk_slots: captured_slots.into(),
                     })
                     .instrument(tracing::info_span!(
                         "sbxmgr.restore.node.launch_firecracker",
@@ -1370,6 +1407,11 @@ impl SandboxManagerService {
             .revalidate(id)
             .await
             .map_err(|e| activation_cleanup.failure(e))?;
+        // A count of 0 is told only where this node gives no slot either;
+        // else the node manager looks for slot files.
+        let told_empty_disk_slots = (!captured_slots.is_zero()
+            || self.config.empty_disk_slots.is_zero())
+        .then(|| u32::from(captured_slots));
         let (load_snapshot_result, spaced_host_result) = {
             let mut snapshot_client = node_client.clone();
             let mut spaced_host_client = node_client.clone();
@@ -1389,6 +1431,7 @@ impl SandboxManagerService {
                                 sandbox.disk_io_limits,
                             )
                             .map(super::start::drive_rate_limit_proto),
+                        empty_disk_slots: told_empty_disk_slots,
                     })
                     .instrument(tracing::info_span!(
                         "sbxmgr.restore.node.load_snapshot",

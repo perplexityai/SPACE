@@ -50,6 +50,48 @@ fn base_snapshot_staging_preserves_cpu_evidence_without_inventing_it() {
     assert!(!target.path().join("runtime.json").exists());
 }
 
+/// A base snapshot's record of empty disk slots is staged with it, so the
+/// restore that follows boots the drives the snapshot names.
+#[test]
+fn base_snapshot_staging_keeps_the_empty_disk_slots_of_the_record() {
+    use pplx_space_cpu_arch::Arch;
+    use pplx_space_execution_spec::{
+        EmptyDiskSlots, ExecutionMetadata, SnapshotExecutionMetadata, VcpuCount,
+    };
+
+    for count in [0_u8, 3] {
+        let slots = EmptyDiskSlots::new(count).unwrap();
+        let source = tempfile::tempdir().unwrap();
+        let target = tempfile::tempdir().unwrap();
+        let record = SnapshotExecutionMetadata::new(ExecutionMetadata::initial_firecracker(
+            Arch::Aarch64,
+            vec![],
+        ))
+        .unwrap()
+        .with_empty_disk_slots(slots);
+        std::fs::write(
+            source.path().join("metadata.json"),
+            serde_json::to_vec(&record).unwrap(),
+        )
+        .unwrap();
+
+        stage_base_snapshot_runtime_metadata(
+            source.path(),
+            target.path(),
+            VcpuCount::try_from_u32(8).ok(),
+        )
+        .unwrap();
+
+        let bytes = std::fs::read(target.path().join("runtime.json")).unwrap();
+        let staged: SnapshotExecutionMetadata = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(staged.empty_disk_slots(), slots);
+        assert_eq!(
+            String::from_utf8_lossy(&bytes).contains("empty_disk_slots"),
+            count != 0
+        );
+    }
+}
+
 const MISSING_TEMPLATE_BUILD: &str =
     "build not found: app-runtime-restricted-automations (tag=latest (default))";
 const INTERNAL_TEMPLATE_ERROR: &str = "template DB mutex poisoned";
@@ -560,6 +602,60 @@ async fn existing_sandbox_cannot_resolve_a_missing_artifact_by_latest_alias() {
     .expect("missing identity cannot select a replacement artifact");
     assert_eq!(error.code(), tonic::Code::FailedPrecondition);
     assert!(error.message().contains("saved template hash"));
+    assert!(templates.requests().is_empty());
+}
+
+/// A refused capture says whether a stop can leave the sandbox unable to start.
+/// That rests on this part of a start.
+#[tokio::test]
+async fn a_start_over_a_root_disk_is_refused_without_a_record_it_can_bind() {
+    use crate::node_manager_transport::fake;
+    use crate::state::SandboxState;
+    use crate::template_resolver::fake::FakeTemplateResolver;
+    let cache = tempfile::tempdir().unwrap();
+    let id = SandboxId::new().to_string();
+    let conn = crate::db::test_conn();
+    super::super::tests::service_tests::insert_test_sandbox(&conn, &id, SandboxState::Stopped);
+    let row = crate::db::get_sandbox(&conn, &id).unwrap().unwrap();
+    let instance = cache.path().join(&id).join("instance");
+    std::fs::create_dir_all(&instance).unwrap();
+    std::fs::write(instance.join("rootfs.ext4"), b"disk").unwrap();
+    let record = cache.path().join(&id).join("metadata.json");
+    std::fs::write(&record, b"{").unwrap();
+    let templates = FakeTemplateResolver::refusing(Status::not_found("must not consult template"));
+    let node = fake::unbound(cache.path().join("unused.sock").as_path());
+    let prepare = || template_source_for_sandbox_prepare_in(&node, &templates, &row, cache.path());
+
+    let error = prepare().await.unwrap_err();
+
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+    assert!(error.message().contains("metadata.json"), "{error:?}");
+
+    // A missing record does not refuse the same start,
+    std::fs::remove_file(&record).unwrap();
+    assert!(prepare().await.unwrap().existing_artifact);
+
+    // unless the saved execution names an environment: the start then takes a
+    // missing record for an execution without the environment's parts.
+    let saved = pplx_space_node_runtime_core::catalog::CompiledEnvironment::for_architecture(
+        pplx_space_cpu_arch::Arch::X86_64,
+    )
+    .unwrap()
+    .into_iter()
+    .find(|environment| environment.supports_memory_state())
+    .unwrap()
+    .definition()
+    .execution_requirements()
+    .unwrap();
+    crate::db::upsert_sandbox_execution_metadata(&conn, &id, &saved).unwrap();
+    let bound = crate::db::get_sandbox(&conn, &id).unwrap().unwrap();
+    let error = template_source_for_sandbox_prepare_in(&node, &templates, &bound, cache.path())
+        .await
+        .unwrap_err();
+    assert!(
+        error.message().contains("disk boot inputs differ"),
+        "{error:?}"
+    );
     assert!(templates.requests().is_empty());
 }
 

@@ -496,6 +496,7 @@ async fn an_encrypted_sandbox_needs_its_cow_and_a_template_digest_for_its_origin
     // The sandbox's row as a create from the template build `digest` records
     // it; the inspection reads the digest only from the row it is handed.
     let row = |digest: Option<&str>| SandboxRow {
+        launched_empty_disk_slots: None,
         template_hash: digest.map(str::to_owned),
         ..f.row()
     };

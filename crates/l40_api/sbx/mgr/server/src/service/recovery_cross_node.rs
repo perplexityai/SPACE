@@ -2599,7 +2599,9 @@ fn rebind_artifact_snapshot_identity(
     rebind_artifact_snapshot_owner(meta.sandbox.as_mut(), target_owner)
 }
 
-fn publish_rebound_sandbox_artifact_metadata(
+/// The record of a disk-only child. It names no empty disk slots: the parent's
+/// are not on its disk, so its cold start takes the count of the node it is on.
+pub(super) fn publish_rebound_sandbox_artifact_metadata(
     meta: &crate::snapshot_upload::SnapshotMeta,
     sandbox_dir: &std::path::Path,
 ) -> Result<(), crate::snapshot_restore::RestoreError> {

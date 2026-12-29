@@ -5606,7 +5606,7 @@ async fn seed_suspend_snapshot_with_identity(
 ) -> Result<(), tonic::Status> {
     let storage_uri = ExactStorageUri::parse(&storage_uri)
         .map_err(|e| tonic::Status::invalid_argument(format!("invalid storage_uri: {e}")))?;
-    let execution_metadata = snapshot_execution_metadata(Some(&execution))?;
+    let execution_metadata = published_state::snapshot_execution_metadata(Some(&execution))?;
     let sandbox = service.lookup_snapshot_sandbox(sandbox_id).await?;
     let snapshot = new_snapshot_from_sandbox(
         &sandbox,
@@ -5836,6 +5836,7 @@ async fn begin_artifact_backup_from_node(
                 execution_generation: None,
                 execution_generation_names_capture: false,
                 fence_verdict_only: false,
+                empty_disk_slots: None,
             },
             node_ip,
         ))
@@ -5872,6 +5873,7 @@ async fn begin_artifact_backup_with_storage_uri(
                 execution_generation: None,
                 execution_generation_names_capture: false,
                 fence_verdict_only: false,
+                empty_disk_slots: None,
             },
             TEST_WORKER_IP,
         ))
@@ -6825,6 +6827,7 @@ async fn begin_artifact_backup_rejects_missing_execution_metadata() -> TestResul
             execution_generation: None,
             execution_generation_names_capture: false,
             fence_verdict_only: false,
+            empty_disk_slots: None,
         }))
         .await
         .expect_err("begin without execution metadata must be rejected");
@@ -6863,6 +6866,7 @@ async fn begin_artifact_backup_persists_capture_host_cpu() -> TestResult {
                 execution_generation: None,
                 execution_generation_names_capture: false,
                 fence_verdict_only: false,
+                empty_disk_slots: None,
             },
             TEST_WORKER_IP,
         ))
@@ -6920,6 +6924,121 @@ async fn begin_artifact_backup_persists_capture_host_cpu() -> TestResult {
     .await?;
     assert_eq!(recorded_host_cpu(disk).await?, Some(None));
     Ok(())
+}
+
+/// A registration records the empty disk slots of the VM its node captured,
+/// and that count is part of what the registration is: a replay that names
+/// the same count is the same registration, one that names another is not.
+/// A sender that names no count, as every sender before the field, records
+/// none.
+#[tokio::test(flavor = "current_thread")]
+async fn a_backup_registration_records_the_empty_disk_slots_of_the_capture() -> TestResult {
+    let Some(fixture) = cluster_fixture().await? else {
+        return Ok(());
+    };
+    let sandbox_id = seed_sandbox(&fixture.db.pool).await?;
+    let recorded_slots = |backup_attempt_id: SnapshotId| {
+        sqlx::query_scalar::<_, Option<i64>>(sql!(
+            "SELECT (execution_metadata->>'empty_disk_slots')::bigint FROM snapshots \
+             WHERE id = $1"
+        ))
+        .bind(backup_attempt_id)
+        .fetch_optional(&fixture.db.pool)
+    };
+
+    let slotted = empty_disk_slots_backup_request(sandbox_id, Some(3));
+    let slotted_id: SnapshotId = slotted.backup_attempt_id.parse()?;
+    begin_backup_from_test_worker(&fixture.service, slotted.clone()).await?;
+    assert_eq!(recorded_slots(slotted_id).await?, Some(Some(3)));
+
+    begin_backup_from_test_worker(&fixture.service, slotted.clone()).await?;
+    let other_count = BeginArtifactBackupRequest {
+        empty_disk_slots: Some(2),
+        ..slotted
+    };
+    let error = begin_backup_from_test_worker(&fixture.service, other_count)
+        .await
+        .expect_err("a replay that names another count is another registration");
+    assert_eq!(error.code(), Code::FailedPrecondition);
+    assert_eq!(recorded_slots(slotted_id).await?, Some(Some(3)));
+
+    for absent in [None, Some(0)] {
+        let request = empty_disk_slots_backup_request(sandbox_id, absent);
+        let id: SnapshotId = request.backup_attempt_id.parse()?;
+        begin_backup_from_test_worker(&fixture.service, request).await?;
+        assert_eq!(recorded_slots(id).await?, Some(None), "{absent:?}");
+    }
+    Ok(())
+}
+
+/// A count no VM can boot with is refused before anything is written: the
+/// largest count registers, and one more leaves no snapshot row.
+#[tokio::test(flavor = "current_thread")]
+async fn a_backup_registration_with_too_many_empty_disk_slots_records_nothing() -> TestResult {
+    let Some(fixture) = cluster_fixture().await? else {
+        return Ok(());
+    };
+    let sandbox_id = seed_sandbox(&fixture.db.pool).await?;
+    let most = u32::from(pplx_space_execution_spec::EmptyDiskSlots::MAX);
+
+    let accepted = empty_disk_slots_backup_request(sandbox_id, Some(most));
+    let accepted_id: SnapshotId = accepted.backup_attempt_id.parse()?;
+    begin_backup_from_test_worker(&fixture.service, accepted).await?;
+    assert_eq!(snapshot_row_count(&fixture.db.pool, accepted_id).await?, 1);
+
+    for too_many in [most + 1, u32::MAX] {
+        let refused = empty_disk_slots_backup_request(sandbox_id, Some(too_many));
+        let refused_id: SnapshotId = refused.backup_attempt_id.parse()?;
+        let error = begin_backup_from_test_worker(&fixture.service, refused)
+            .await
+            .expect_err("a count above the maximum must be refused");
+        assert_eq!(error.code(), Code::InvalidArgument, "{too_many}");
+        assert!(
+            error.message().contains("empty_disk_slots"),
+            "{}",
+            error.message()
+        );
+        assert_eq!(
+            snapshot_row_count(&fixture.db.pool, refused_id).await?,
+            0,
+            "{too_many}"
+        );
+    }
+    Ok(())
+}
+
+/// A full suspend backup of `sandbox_id` under a fresh attempt, alike in
+/// everything but the empty disk slots it names.
+fn empty_disk_slots_backup_request(
+    sandbox_id: SandboxId,
+    empty_disk_slots: Option<u32>,
+) -> BeginArtifactBackupRequest {
+    let backup_attempt_id = SnapshotId::new();
+    BeginArtifactBackupRequest {
+        sandbox_id: sandbox_id.to_string(),
+        local_artifact_id: LocalArtifactId::new().to_string(),
+        artifact_kind: pplx_space_sbx_mgr_client::proto::ArtifactKind::Full as i32,
+        backup_attempt_id: backup_attempt_id.to_string(),
+        storage_uri: test_storage_uri(sandbox_id, backup_attempt_id),
+        artifact_origin: pplx_space_sbx_mgr_client::proto::ArtifactOrigin::Suspend as i32,
+        snapshot_name: None,
+        execution: Some(test_snapshot_execution()),
+        capture_host_cpu: None,
+        execution_generation: None,
+        execution_generation_names_capture: false,
+        fence_verdict_only: false,
+        empty_disk_slots,
+    }
+}
+
+async fn begin_backup_from_test_worker(
+    service: &ClusterApiService,
+    request: BeginArtifactBackupRequest,
+) -> Result<(), tonic::Status> {
+    service
+        .begin_artifact_backup(request_from_node(request, TEST_WORKER_IP))
+        .await
+        .map(|_| ())
 }
 
 #[tokio::test(flavor = "current_thread")]

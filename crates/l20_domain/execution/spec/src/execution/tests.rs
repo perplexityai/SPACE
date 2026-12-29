@@ -284,3 +284,59 @@ fn windows_execution_metadata_does_not_require_kernel_or_state_format() {
         metadata
     );
 }
+
+/// A snapshot without slots writes the JSON it wrote before the count
+/// existed, and reads that JSON as zero slots.
+#[cfg(feature = "serde")]
+#[test]
+fn a_snapshot_records_its_empty_disk_slots_only_above_zero() {
+    let legacy =
+        serde_json::to_value(ExecutionMetadata::initial_firecracker(Arch::X86_64, vec![])).unwrap();
+    let parsed = serde_json::from_value::<SnapshotExecutionMetadata>(legacy.clone()).unwrap();
+    assert_eq!(parsed.empty_disk_slots(), EmptyDiskSlots::default());
+    assert_eq!(serde_json::to_value(&parsed).unwrap(), legacy);
+    let mut zero = legacy.clone();
+    zero["empty_disk_slots"] = 0.into();
+    let parsed = serde_json::from_value::<SnapshotExecutionMetadata>(zero).unwrap();
+    assert_eq!(serde_json::to_value(&parsed).unwrap(), legacy);
+
+    for count in [1, EmptyDiskSlots::MAX] {
+        let mut recorded = legacy.clone();
+        recorded["empty_disk_slots"] = count.into();
+        let parsed = serde_json::from_value::<SnapshotExecutionMetadata>(recorded.clone()).unwrap();
+        assert_eq!(parsed.empty_disk_slots().count(), count);
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), recorded);
+    }
+    for unreadable in [
+        serde_json::json!(EmptyDiskSlots::MAX + 1),
+        serde_json::json!(-1),
+        serde_json::json!("1"),
+    ] {
+        let mut recorded = legacy.clone();
+        recorded["empty_disk_slots"] = unreadable.clone();
+        assert!(
+            serde_json::from_value::<SnapshotExecutionMetadata>(recorded).is_err(),
+            "{unreadable}"
+        );
+    }
+}
+
+/// Two snapshots that differ only in their slot count restore different VMs.
+#[test]
+fn a_different_empty_disk_slot_count_is_a_different_artifact() {
+    let metadata = SnapshotExecutionMetadata::new(ExecutionMetadata::initial_firecracker(
+        Arch::X86_64,
+        vec![],
+    ))
+    .unwrap();
+    let slots = |count| {
+        metadata
+            .clone()
+            .with_empty_disk_slots(EmptyDiskSlots::new(count).unwrap())
+    };
+    assert!(metadata.same_artifact_identity(&slots(0)));
+    assert!(slots(2).same_artifact_identity(&slots(2)));
+    assert!(!metadata.same_artifact_identity(&slots(2)));
+    assert!(!slots(2).same_artifact_identity(&metadata));
+    assert!(!slots(2).same_artifact_identity(&slots(1)));
+}

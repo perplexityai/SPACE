@@ -819,3 +819,40 @@ fn set_mode(path: &std::path::Path, mode: u32) {
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
 }
+
+/// The disk a runtime upgrade stages records the empty disk slots of the
+/// checkpoint it comes from, and the next snapshot of the sandbox reads the
+/// count from that record. A checkpoint without a count records none, in the
+/// bytes it recorded before the count existed.
+#[tokio::test]
+async fn a_staged_disk_keeps_the_empty_disk_slots_of_its_checkpoint() {
+    use pplx_space_execution_spec::{EmptyDiskSlots, SnapshotExecutionMetadata};
+    for count in [0_u8, 3] {
+        let slots = EmptyDiskSlots::new(count).unwrap();
+        let (f, _, _) = staged(false, NodeRelease::Current);
+        if count != 0 {
+            let runtime = f.checkpoint().join("runtime.json");
+            let sidecar: SnapshotExecutionMetadata =
+                serde_json::from_slice(&std::fs::read(&runtime).unwrap()).unwrap();
+            std::fs::write(
+                &runtime,
+                serde_json::to_vec(&sidecar.with_empty_disk_slots(slots)).unwrap(),
+            )
+            .unwrap();
+        }
+
+        f.complete().await.unwrap();
+
+        let record = std::fs::read_to_string(f.dir().join("metadata.json")).unwrap();
+        let metadata: SandboxArtifactMetadata = serde_json::from_str(&record).unwrap();
+        assert_eq!(metadata.empty_disk_slots, slots, "{record}");
+        assert_eq!(record.contains("empty_disk_slots"), count != 0, "{record}");
+        assert_eq!(f.recorded_execution(), Some(f.source.clone()));
+        let next_snapshot = crate::service::tail_support::sandbox_snapshot_execution_metadata_in(
+            f.dir().parent().unwrap(),
+            &f.row(),
+        )
+        .unwrap();
+        assert_eq!(next_snapshot.empty_disk_slots(), slots, "{record}");
+    }
+}

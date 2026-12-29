@@ -570,6 +570,148 @@ free-page hinting then runs one hinting pass bounded by this time; timeouts and
 errors are logged and the snapshot proceeds. Unset, suspend makes no balloon
 calls.
 
+### Empty disk slots
+
+A Firecracker sandbox can cold-boot with empty disk slots: small placeholder
+drives after its root disk, so that a disk can be put in one later without a
+restart of the VM. `empty_disk_slots` in the node's `/space/etc/sandbox.toml`
+sets how many:
+
+```toml
+empty_disk_slots = 2
+```
+
+The default is 0: the VM boots with its root disk alone, and its configuration
+is the one from before slots existed. The largest count is
+`EmptyDiskSlots::MAX` in `crates/l20_domain/execution/spec`; a node refuses to
+load a larger one. The sandbox manager reads the file only when it starts, so
+restart it after you edit the setting.
+
+A slot is a placeholder: bytes written to a placeholder drive are lost. No
+snapshot holds them, and each launch, a restore too, creates its file anew.
+
+The setting counts when a sandbox cold-boots: when it is created without a
+snapshot to restore, started after a stop, or moved to a new runtime version.
+It does not count for Cloud Hypervisor or gVisor sandboxes, nor for the sandbox
+of a template build; those boot with no slot.
+
+A VM restored from a snapshot has the slots that snapshot recorded, whatever
+the setting is at that time. A pool donor or a template's base snapshot made
+before the setting was raised gives its sandboxes the old count until it is
+made again.
+
+A sandbox keeps the slots it had. Its cold boot takes the larger of the setting
+and the count the sandbox recorded on the node at its last boot or restore, so
+a lower setting takes no slot away, and neither does 0. A disk artifact
+restored as a new sandbox, a disk-only fork, is not the same sandbox: its cold
+boot takes the setting of the node it starts on, not its parent's count.
+
+Slot `i` is the drive `slot_<i>`, a sparse 1 MiB file `slot_<i>.img` in the root
+of the VM's Firecracker jail
+(`/space/cache/firecracker/jails/firecracker/<sandbox id>/root`), writable, with
+the rate limiter of the root disk. The node creates the files when it launches
+the VM and refuses the launch when it cannot.
+
+Raise `empty_disk_slots` above 0 only when the whole cluster runs a release
+that has this setting: the control plane (API, internal API and cluster
+controller), every node manager and every sandbox manager. Upgrade them in
+that order, then set it. Test a boot, a snapshot and a restore with slots on,
+with the jailer and the product guest, in a separate deployment before
+production. An older release does not know the count. For example, an internal
+API on the older release registers a snapshot without it, and a node manager
+on the older release creates no slot files.
+
+A downgrade to a release without this setting is not supported once a sandbox or
+a snapshot with slots exists, stopped sandboxes included. Setting the count back
+to 0 gives no slot to a sandbox that has none; it takes none from a sandbox or a
+snapshot that has them, and ending the VMs does not either. No procedure for
+such a downgrade has been tested.
+
+Two files carry the count. The sandbox's `metadata.json` is written with schema
+version 5 when the count is above 0; a sandbox with a guest image keeps schema
+version 4 and adds the count. An older sandbox manager refuses to read that file
+in either version. The `runtime.json` of a checkpoint has no version of its own:
+an older reader takes the file and drops the count. This is why the rule above
+is for the whole cluster.
+
+A checkpoint of a VM with slots is complete only when its `runtime.json` holds
+the count. For such a VM the file is written after the disk snapshot and before
+the memory capture; when that write fails, the checkpoint is refused there, the
+VM is resumed and node-manager is asked to delete the directory.
+
+Where the node's setting is 0 and the sandbox records a count of 0, a
+checkpoint, a suspend, a clone of a pool donor and a template's base snapshot
+ask nothing about slots: they read no record for the count and do not look in
+the VM's jail. Otherwise, when the sandbox's `metadata.json` is missing or
+cannot be read, they take the count the VM was launched with, which the sandbox
+manager writes to its database before a launch with slots, and before every
+launch while the setting is above 0. Where that count is 0 or not recorded, they
+look for slot files in the VM's jail. Where the jail holds one, they are refused
+and no snapshot is saved. Where it holds none, they go on with a count of 0.
+Where there is no jail, or the look at it fails, they go on with 0 if the launch
+recorded 0. With no count recorded they are then refused where the setting is
+above 0, and go on with 0 and a warning in the log where it is 0. No count is
+recorded for a sandbox whose database row was rebuilt from what was found on the
+node, until a launch with slots or above setting 0. A checkpoint refused after a
+failed look is counted as `sandbox.checkpoint.refused_jail_unread`. A Cloud
+Hypervisor or gVisor sandbox has no slot.
+
+A stored launch count that is out of range or not an integer reads as not
+recorded, and a capture over it is refused by name with the VM left as it is. A
+plain stop still works, and the next start writes the count of its VM over it.
+A capture that reads a `metadata.json` whose count is above the limit, or is not
+a number, refuses it by name too, whatever the launch recorded and the jail
+shows.
+
+A `metadata.json` that is there and does not parse is not the same as a missing
+one. A donor clone and a base snapshot read it again after their capture for the
+rest of what they record, and fail then, also where the count was taken as 0.
+
+Where one is refused, a suspend of a running sandbox has by then finished
+or cancelled a guest update that was waiting; a paused sandbox with one waiting
+is refused for that first, and a resume settles it. A node drain reports such a
+sandbox as one it cannot make durable.
+
+Where the record is missing and the sandbox's saved execution names no
+environment, stopping and starting the sandbox writes the record again with the
+node's setting as the count, so the sandbox can come back with fewer slots than
+it had, and with none where the setting is 0. A stop ends the VM and what is in
+its memory is lost. On a draining node, undrain the node and let the cancel
+finish before the stop and the start: a drain doesn't move a stopped sandbox,
+and the node refuses to start one. Or delete the sandbox, and its disk with it.
+
+Do not stop the sandbox where the record is there and cannot be read, or where
+it is missing and the saved execution names an environment. A stop may then
+leave it unable to start: over a root disk on the node, a start refuses a
+damaged record, and takes a missing one for an execution other than the saved
+one. The refusal itself leaves the VM as it is. Copy out the data you need, or
+have an operator repair the record.
+
+A pool donor is deleted.
+
+When the count is known and `runtime.json` cannot be written, as when
+`metadata.json` is lost, the checkpoint fails and node-manager is asked to
+delete its directory. The delete can fail; the incomplete directory then stays,
+and the error names the checkpoint to delete. With no slots, a checkpoint goes
+as before.
+
+A suspend, a donor clone and a base snapshot read the record again for the
+count they record, so the same holds for one lost between the two reads: a
+refusal then comes to a suspend before its capture, and to a clone and a base
+snapshot after it. The VM is left paused. After a refused clone the donor's `snapshot/` directory keeps the
+captured files, with no new `runtime.json`. A refused base snapshot removes its
+staged files.
+
+Never lower `empty_disk_slots` to 0 on a node that still runs VMs with slots:
+drain the node first, with the setting unchanged, and see that none is left.
+Then leave the node drained, so that no snapshot with slots is restored on it,
+until the setting is raised again or the node is retired. A restored VM has its
+snapshot's slots whatever the setting is, and if it is refused a capture as
+above, a stop and a start can bring it back with none.
+
+The node's disk IOPS ceiling
+(`SPACE_NODEMGR_DISK_IO_MAX_OPERATIONS_PER_SEC`) bounds the root drive only. Do
+not set `empty_disk_slots` above 0 until the ceiling covers the slot drives too.
 
 ## Object storage and snapshots
 

@@ -31,6 +31,7 @@ fn teardown_backup_request(
         execution_generation: Some(execution_generation),
         execution_generation_names_capture: true,
         fence_verdict_only: false,
+        empty_disk_slots: None,
     }
 }
 
@@ -732,6 +733,7 @@ async fn verdict_only_registration_persists_nothing() -> TestResult {
 
     let verdict_only = |backup_attempt_id, generation| BeginArtifactBackupRequest {
         fence_verdict_only: true,
+        empty_disk_slots: None,
         ..teardown_backup_request(
             sandbox_id,
             LocalArtifactId::new(),
@@ -807,6 +809,7 @@ async fn the_reply_says_whether_the_fence_admitted_the_registration() -> TestRes
     let first = teardown_backup_request(sandbox_id, captured, first_id, 1);
     let verdict_only = BeginArtifactBackupRequest {
         fence_verdict_only: true,
+        empty_disk_slots: None,
         ..first.clone()
     };
     assert!(
@@ -844,6 +847,7 @@ async fn the_reply_says_whether_the_fence_admitted_the_registration() -> TestRes
     for id in [first_id, retry_id] {
         let reply = begin(BeginArtifactBackupRequest {
             fence_verdict_only: true,
+            empty_disk_slots: None,
             ..teardown_backup_request(sandbox_id, captured, id, 1)
         })
         .await?

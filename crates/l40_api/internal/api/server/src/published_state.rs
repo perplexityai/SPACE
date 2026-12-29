@@ -499,6 +499,29 @@ pub(crate) fn snapshot_execution_metadata(
         .map_err(|error| Status::invalid_argument(error.to_string()))
 }
 
+/// The execution metadata a backup registration records: the sender's
+/// execution, its capture host CPU, and the empty disk slots its VM booted
+/// with. The count is part of the snapshot's identity, so one that no VM
+/// can boot with fails the registration; an absent count is none.
+pub(crate) fn begin_backup_execution_metadata(
+    request: &crate::proto::BeginArtifactBackupRequest,
+    artifact_kind: ArtifactKind,
+    sandbox_id: SandboxId,
+) -> Result<pplx_space_execution_spec::SnapshotExecutionMetadata, Status> {
+    let empty_disk_slots =
+        pplx_space_execution_spec::EmptyDiskSlots::try_from(request.empty_disk_slots.unwrap_or(0))
+            .map_err(|error| {
+                Status::invalid_argument(format!("invalid empty_disk_slots: {error}"))
+            })?;
+    Ok(snapshot_execution_metadata(request.execution.as_ref())?
+        .with_host_cpu(capture_host_cpu(
+            request.capture_host_cpu.as_deref(),
+            artifact_kind,
+            sandbox_id,
+        ))
+        .with_empty_disk_slots(empty_disk_slots))
+}
+
 /// Longest prefix of an invalid capture host CPU that reaches the log. The
 /// value is node-supplied and the begin request isn't authorized yet when it's
 /// parsed, so the log carries a bounded prefix, not the whole string.

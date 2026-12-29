@@ -37,6 +37,8 @@ pub(super) struct SandboxPrepareSource {
     pub(super) template_dir: Option<String>,
     pub(super) execution: pplx_space_execution_spec::ExecutionMetadata,
     pub(super) existing_artifact: bool,
+    /// The empty disk slots the record of a kept disk holds; none without one.
+    pub(super) empty_disk_slots: pplx_space_execution_spec::EmptyDiskSlots,
 }
 
 pub(super) struct RequestedSandboxCreateSpec<'a> {
@@ -1054,6 +1056,7 @@ pub(super) async fn repair_retained_instance_traversal(
     Ok(())
 }
 
+#[cfg(test)]
 pub(super) async fn template_source_for_sandbox_prepare(
     node_manager: &crate::node_manager_transport::NodeManagerConnector,
     templates: &dyn crate::template_resolver::TemplateResolver,
@@ -1081,13 +1084,15 @@ pub(super) async fn template_source_for_sandbox_prepare_in(
             sandbox.id
         ))
     })? {
-        let execution = super::tail_support::sandbox_execution_metadata_in(cache_dir, &sandbox.id)
-            .map_err(|error| Status::failed_precondition(error.to_string()))?;
+        let (execution, empty_disk_slots) =
+            super::tail_support::sandbox_disk_record_in(cache_dir, &sandbox.id)
+                .map_err(|error| Status::failed_precondition(error.to_string()))?;
         return Ok(SandboxPrepareSource {
             template: None,
             template_dir: None,
             execution: bind_saved_execution(sandbox, execution)?,
             existing_artifact: true,
+            empty_disk_slots,
         });
     }
 
@@ -1148,6 +1153,7 @@ pub(super) async fn template_source_for_sandbox_prepare_in(
             resolved_template.execution,
         )?,
         existing_artifact: false,
+        empty_disk_slots: Default::default(),
     })
 }
 

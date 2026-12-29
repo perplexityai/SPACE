@@ -966,6 +966,8 @@ impl SandboxWatchdog {
                 health_lifecycle: lifecycle_epochs.clone(),
                 node_manager: node_manager.clone(),
                 write_gate: write_gate.clone(),
+                config: crate::config::SandboxConfig::default(),
+                cache_root: crate::snapshot_scheduler::CheckpointContext::absent_cache_root(),
             },
         )));
         Self::new(

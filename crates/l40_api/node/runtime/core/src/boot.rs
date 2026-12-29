@@ -25,7 +25,13 @@ pub struct GuestBoot<'a> {
     pub console: bool,
     pub builder: bool,
     pub source: BootSource,
+    /// Placeholder drives the guest boots with after its root disk, so that
+    /// a disk can take one later without a restart. Firecracker only. Zero
+    /// renders the configuration a guest without slots always had.
+    pub empty_disk_slots: EmptyDiskSlots,
 }
+
+pub use pplx_space_execution_spec::{EmptyDiskSlot, EmptyDiskSlots, TooManyEmptyDiskSlots};
 
 pub use pplx_space_execution_catalog::guest::{BootSource, GuestProfile, GuestShutdown};
 
@@ -77,7 +83,17 @@ pub fn configuration(
     }
     let value = match runtime {
         RuntimeKind::Firecracker => firecracker::configuration(input),
-        RuntimeKind::CloudHypervisor => cloud_hypervisor::configuration(input)?,
+        RuntimeKind::CloudHypervisor => {
+            // Only the Firecracker adapter renders slots. Dropping them here
+            // would boot a guest with fewer drives than its caller counted.
+            if !input.empty_disk_slots.is_zero() {
+                return Err(BootConfigError::UnsupportedFeature {
+                    runtime,
+                    feature: "empty disk slots",
+                });
+            }
+            cloud_hypervisor::configuration(input)?
+        }
         RuntimeKind::Gvisor => return Err(BootConfigError::UnsupportedRuntime(runtime)),
     };
     Ok(serde_json::to_string(&value)?)

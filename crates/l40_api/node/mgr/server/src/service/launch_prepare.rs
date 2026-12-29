@@ -333,6 +333,7 @@ impl NodeManagerService {
         let launch_disk = super::launch_source::launch_disk(req)?;
         let (runtime, requested_runtime) =
             parse_runtime_request(&req.runtime, req.requested_execution.as_ref())?;
+        let empty_disk_slots = super::empty_disk_slots::requested(runtime, req.empty_disk_slots)?;
         let selection_mode = parse_execution_selection_mode(req.execution_selection_mode)?;
         if req.snapshot_restore != (selection_mode == ExecutionSelectionMode::PersistedStateRestore)
         {
@@ -591,6 +592,10 @@ impl NodeManagerService {
             .map_err(|e| Status::internal(format!("copy config task failed: {e}")))?
             .map_err(|e| Status::internal(format!("cannot copy config into jail: {e}")))?;
         }
+
+        // Before the chown below, which hands the slot files to the sandbox UID
+        // with the rest of the jail.
+        stage_empty_disk_slots(&_lifecycle_permit, &jail_root, empty_disk_slots).await?;
 
         if standalone {
             let root = PathBuf::from(&jail_root);
@@ -1373,6 +1378,22 @@ fn warn_legacy_execution(sandbox_id: &str) {
             "unbound historical execution uses legacy runtime source admission (warning sampled once per minute)"
         );
     }
+}
+
+async fn stage_empty_disk_slots(
+    permit: &crate::lifecycle_limiter::LifecyclePermit,
+    jail_root: &str,
+    empty_disk_slots: pplx_space_execution_spec::EmptyDiskSlots,
+) -> Result<(), Status> {
+    if empty_disk_slots.is_zero() {
+        return Ok(());
+    }
+    let root = PathBuf::from(jail_root);
+    spawn_lifecycle_blocking(permit, move || {
+        super::empty_disk_slots::stage(&root, empty_disk_slots)
+    })
+    .await
+    .map_err(|e| Status::internal(format!("stage empty disk slots task failed: {e}")))?
 }
 
 #[cfg(test)]

@@ -43,6 +43,7 @@ use pplx_space_metrics_emit::{
 use pplx_space_sbx_mgr_store::metrics::AutoLifecycleDeleteAdmissionReason;
 
 mod auto_lifecycle;
+mod checkpoint;
 mod cleanup;
 mod earlier_release_state;
 mod guest_bridge;
@@ -55,6 +56,7 @@ mod route_authorization;
 mod teardown_suspend;
 
 pub use auto_lifecycle::*;
+pub use checkpoint::*;
 pub use cleanup::*;
 pub use earlier_release_state::*;
 pub use guest_bridge::*;

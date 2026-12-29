@@ -1418,6 +1418,11 @@ message BeginArtifactBackupRequest {
   // infers from a running teardown, or one a node that predates the field
   // sends, fences the registration but orders nothing.
   bool execution_generation_names_capture = 12;
+  // How many empty disk slots the captured VM booted with. The count is
+  // part of the snapshot's identity: a restore boots the same drives.
+  // Absent means none, which is what a sender that predates the field
+  // sends; a sender names the count only when it is above zero.
+  optional uint32 empty_disk_slots = 13;
 }
 
 message BeginArtifactBackupResponse {

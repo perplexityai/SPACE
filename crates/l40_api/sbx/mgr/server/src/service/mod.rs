@@ -364,6 +364,9 @@ pub struct SandboxManagerService {
     cleanup_run_dir: Option<PathBuf>,
     #[cfg(test)]
     create_cache_dir: Option<PathBuf>,
+    /// Set by a test whose fresh start reads its kept disk in `create_cache_dir`.
+    #[cfg(test)]
+    kept_disks_in_cache_root: bool,
     /// See [`SandboxManagerServiceOptions::pause_reconciliation_backoff`].
     #[cfg(test)]
     pause_reconciliation_backoff: Option<Duration>,
@@ -1084,6 +1087,17 @@ pub enum RefundInterruptedSnapshotUploadAttemptsError {
 }
 
 impl SandboxManagerService {
+    /// Where a fresh start looks for a kept disk: the cache root. A test's own
+    /// root stands in only where the test asks, as later VM work has its own
+    /// fixtures.
+    fn kept_disk_root(&self) -> &Path {
+        #[cfg(test)]
+        if !self.kept_disks_in_cache_root {
+            return Path::new(CACHE_DIR);
+        }
+        self.cache_root()
+    }
+
     /// The sandbox cache root: [`CACHE_DIR`], or a test's own root.
     pub(super) fn cache_root(&self) -> &Path {
         #[cfg(test)]
@@ -1091,6 +1105,152 @@ impl SandboxManagerService {
             return root;
         }
         Path::new(CACHE_DIR)
+    }
+
+    /// The count a VM of the sandbox is launched with, kept for a capture.
+    fn record_launched_slots(
+        &self,
+        id: &str,
+        slots: pplx_space_execution_spec::EmptyDiskSlots,
+        replaces_unreadable: bool,
+    ) -> Result<(), Status> {
+        // No write for no slot: the column's default and the row's execution
+        // both read as 0. A stored value that is no count is written over.
+        if slots.is_zero() && self.config.empty_disk_slots.is_zero() && !replaces_unreadable {
+            return Ok(());
+        }
+        let db = self.db_conn()?;
+        crate::db::set_launched_empty_disk_slots(&db, id, slots).map_err(|error| {
+            Status::internal(format!("record the empty disk slots of {id}: {error}"))
+        })
+    }
+
+    /// Refuses a full capture of `sandbox` where its record cannot say how
+    /// many empty disk slots it has and its VM can have some
+    /// ([`crate::snapshot_scheduler::empty_disk_slots_of_sandbox`]): a
+    /// snapshot without the count restores without those drives. Otherwise
+    /// gives the count, or `None` where there is no slot to count and nothing
+    /// is read. Called before the capture changes anything, and again by the
+    /// suspend, donor clone and base snapshot for the count they record.
+    fn refuse_capture_without_slot_count(
+        &self,
+        db: &crate::db::Connection,
+        sandbox: &crate::db::SandboxRow,
+        refused: &str,
+        way_out: fn(&str, &crate::db::SandboxRow) -> &'static str,
+    ) -> Result<Option<pplx_space_execution_spec::EmptyDiskSlots>, Status> {
+        if self.no_slots_to_count(sandbox) {
+            return Ok(None);
+        }
+        let id = &sandbox.id;
+        if sandbox.launched_empty_disk_slots_unreadable {
+            return Err(Status::failed_precondition(format!(
+                "{refused} {id}: {}; no snapshot was saved; {}",
+                crate::snapshot_scheduler::UNREADABLE_LAUNCH_COUNT,
+                crate::snapshot_scheduler::WAY_OUT_OF_UNREADABLE_LAUNCH_COUNT,
+            )));
+        }
+        let path = crate::snapshot_scheduler::sandbox_metadata_path_in(self.cache_root(), id);
+        let launched = crate::db::launched_empty_disk_slots(db, id)
+            .map_err(|error| Status::internal(format!("db error: {error}")))?;
+        crate::snapshot_scheduler::empty_disk_slots_of_sandbox(
+            crate::snapshot_scheduler::recorded_empty_disk_slots(&path),
+            launched,
+            sandbox,
+            self.cache_root(),
+            crate::snapshot_scheduler::SlotCountUse::OtherCapture,
+            !self.config.empty_disk_slots.is_zero(),
+        )
+        .map(Some)
+        .map_err(|error| {
+            let way_out = way_out(&error, sandbox);
+            Status::failed_precondition(format!(
+                "{refused} {id}: {error}; no snapshot was saved; {way_out}"
+            ))
+        })
+    }
+
+    /// Asked before the database is locked: where there is no slot to count, a
+    /// capture's check takes no lock.
+    fn no_slots_to_count(&self, sandbox: &crate::db::SandboxRow) -> bool {
+        !sandbox.launched_empty_disk_slots_unreadable
+            && self
+                .config
+                .no_empty_disk_slots(sandbox.launched_empty_disk_slots)
+    }
+
+    fn refuse_donor_clone_without_slot_count(
+        &self,
+        donor: &crate::db::SandboxRow,
+    ) -> Result<Option<pplx_space_execution_spec::EmptyDiskSlots>, Status> {
+        if self.no_slots_to_count(donor) {
+            return Ok(None);
+        }
+        self.refuse_capture_without_slot_count(
+            &*self.db_conn()?,
+            donor,
+            "clone refused: cannot read the recorded empty disk slots of pool donor",
+            |_, _| "delete the pool sandbox",
+        )
+    }
+
+    /// The second look of a template's base snapshot.
+    fn base_snapshot_slot_count(
+        &self,
+        sandbox: &crate::db::SandboxRow,
+    ) -> Result<Option<pplx_space_execution_spec::EmptyDiskSlots>, Status> {
+        if self.no_slots_to_count(sandbox) {
+            return Ok(None);
+        }
+        self.refuse_base_snapshot_without_slot_count(&*self.db_conn()?, sandbox)
+    }
+
+    fn refuse_base_snapshot_without_slot_count(
+        &self,
+        db: &crate::db::Connection,
+        sandbox: &crate::db::SandboxRow,
+    ) -> Result<Option<pplx_space_execution_spec::EmptyDiskSlots>, Status> {
+        self.refuse_capture_without_slot_count(
+            db,
+            sandbox,
+            "template base snapshot refused: cannot read the recorded empty disk slots of sandbox",
+            crate::snapshot_scheduler::way_out_of_refused_capture,
+        )
+    }
+
+    /// [`Self::refuse_capture_without_slot_count`] for a suspend: the Suspend
+    /// RPC refuses with it, and the node drain asks it what the RPC would say.
+    /// Of a sandbox that is paused with its VM live, it says so first.
+    fn refuse_suspend_without_slot_count(
+        &self,
+        sandbox: &crate::db::SandboxRow,
+    ) -> Result<Option<pplx_space_execution_spec::EmptyDiskSlots>, Status> {
+        self.suspend_slot_count(sandbox).map_err(|refused| {
+            if sandbox.state.is_unowned(SandboxState::Paused)
+                && (self.sandbox_runtime_live)(&sandbox.id)
+            {
+                say_left_paused(&refused)
+            } else {
+                refused
+            }
+        })
+    }
+
+    /// The same without a word on where the sandbox is left: the suspend's
+    /// second read knows that only once the failure is recorded.
+    fn suspend_slot_count(
+        &self,
+        sandbox: &crate::db::SandboxRow,
+    ) -> Result<Option<pplx_space_execution_spec::EmptyDiskSlots>, Status> {
+        if self.no_slots_to_count(sandbox) {
+            return Ok(None);
+        }
+        self.refuse_capture_without_slot_count(
+            &*self.db_conn()?,
+            sandbox,
+            "suspend refused: cannot read the recorded empty disk slots of sandbox",
+            crate::snapshot_scheduler::way_out_of_refused_capture,
+        )
     }
 
     pub(crate) fn db_conn(&self) -> Result<crate::db::ConnectionGuard<'_>, Status> {
@@ -1735,6 +1895,8 @@ impl SandboxManagerService {
             health_lifecycle: health_lifecycle.clone(),
             node_manager: options.node_manager.clone(),
             write_gate: write_gate.clone(),
+            config: config.clone(),
+            cache_root: PathBuf::from(CACHE_DIR),
         });
         let snapshot_scheduler = Arc::new(
             crate::snapshot_scheduler::SnapshotScheduler::new_with_ownership(
@@ -1905,6 +2067,8 @@ impl SandboxManagerService {
             #[cfg(test)]
             create_cache_dir: options.create_cache_dir,
             #[cfg(test)]
+            kept_disks_in_cache_root: false,
+            #[cfg(test)]
             pause_reconciliation_backoff: options.pause_reconciliation_backoff,
             drain_state,
             feature_flags,
@@ -2034,6 +2198,20 @@ impl SandboxManagerService {
             shutdown_token,
         ));
     }
+}
+
+/// What a paused sandbox can still do, told before the ways out that lose its
+/// memory.
+fn say_left_paused(refused: &Status) -> Status {
+    const LEFT_PAUSED: &str = "the sandbox is left paused: Resume brings it back on the same VM, \
+        with its memory not lost (on a draining node, cancel the drain first); the record still \
+        cannot be read, so a next suspend is refused";
+    const BEFORE_THE_WAY_OUT: &str = "; no snapshot was saved; ";
+    Status::failed_precondition(refused.message().replacen(
+        BEFORE_THE_WAY_OUT,
+        &format!("{BEFORE_THE_WAY_OUT}{LEFT_PAUSED}; "),
+        1,
+    ))
 }
 
 #[derive(Debug, Clone, Copy)]
