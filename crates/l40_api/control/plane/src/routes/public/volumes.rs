@@ -282,6 +282,16 @@ pub enum VolumeStoreError {
 #[error("volume service temporarily unavailable")]
 pub struct VolumeUnavailable;
 
+#[derive(Debug, thiserror::Error)]
+pub enum DeleteVolumeError {
+    #[error("volume not found")]
+    NotFound,
+    #[error("volume is already reserved or attached")]
+    InUse,
+    #[error(transparent)]
+    Unavailable(#[from] VolumeUnavailable),
+}
+
 pub type VolumeStoreFuture<'a, T = VolumeRecord, E = VolumeStoreError> =
     Pin<Box<dyn Future<Output = Result<T, E>> + Send + 'a>>;
 
@@ -316,6 +326,29 @@ pub trait VolumeStore: Send + Sync {
         org_id: OrgId,
         volume_id: PublicVolumeId,
     ) -> VolumeStoreFuture<'_, Option<StoredVolume>, VolumeUnavailable>;
+
+    /// Delete the volume `volume_id` of `org_id` if its user is
+    /// `owner_user_id` and it is available. `owner_user_id` is the user of
+    /// the volume that the caller authorized the request against, as
+    /// [`Self::get_volume`] returned it. The store locks the volume, reads
+    /// it again, checks it and deletes it, as one step: nothing changes the
+    /// volume between the check and the delete.
+    ///
+    /// `NotFound`: [`Self::get_volume`] would return `None`, or the volume
+    /// has another user than `owner_user_id`, so it is not the volume that
+    /// the caller authorized. The user is checked first: a volume with
+    /// another user is `NotFound` also when it is in use. `InUse`: the
+    /// volume is reserved or attached. Neither of these two deletes
+    /// anything. `Unavailable` does not say whether the volume is deleted: a
+    /// failure before the commit of the delete leaves the volume, and a
+    /// connection that drops after the commit gives this error for a volume
+    /// that is deleted. A delete keeps the record that replays the create.
+    fn delete_available_volume(
+        &self,
+        org_id: OrgId,
+        volume_id: PublicVolumeId,
+        owner_user_id: UserId,
+    ) -> VolumeStoreFuture<'_, (), DeleteVolumeError>;
 }
 
 fn volume_store(state: &AppState) -> Result<&dyn VolumeStore, PublicApiError> {
@@ -381,6 +414,37 @@ pub(super) async fn get_volume(
     )?))
 }
 
+/// `authorize_volume` ran first. With an asserted owner, the caller is the
+/// owner of the volume it read. With none, the volume it read has no owner,
+/// and any key of its organization may delete it. The store deletes the
+/// volume only if it still has the user of that read, which the store reads
+/// again under a lock on the volume:
+/// [`VolumeStore::delete_available_volume`].
+pub(super) async fn delete_volume(
+    State(state): State<AppState>,
+    Extension(AuthorizedVolume(volume)): Extension<AuthorizedVolume>,
+) -> Result<StatusCode, PublicApiError> {
+    let record = volume.record;
+    match volume_store(&state)?
+        .delete_available_volume(record.org_id, record.id, volume.owner_user_id)
+        .await
+    {
+        Ok(()) => Ok(StatusCode::NO_CONTENT),
+        // The volume went away after the read: another delete won, it got
+        // another user, or the store found it expired: it was old enough
+        // when the store's delete began, or a concurrent change of
+        // `created_at` made it old enough.
+        Err(DeleteVolumeError::NotFound) => Err(volume_not_found()),
+        Err(DeleteVolumeError::InUse) => Err(PublicApiError::conflict_with_reason(
+            "Volume is already reserved or attached.",
+            "volume_in_use",
+        )),
+        Err(DeleteVolumeError::Unavailable(_)) => Err(PublicApiError::service_unavailable(
+            "Storage temporarily unavailable.",
+        )),
+    }
+}
+
 pub(super) async fn create_volume(
     State(state): State<AppState>,
     Extension(AuthOrg(org)): Extension<AuthOrg>,
@@ -443,4 +507,4 @@ pub(super) async fn create_volume(
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

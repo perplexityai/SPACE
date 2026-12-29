@@ -7,8 +7,8 @@ use axum::http::{Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::Instant;
 use tokio::task::JoinSet;
+use tokio::time::Instant;
 
 const CLASSES: [S3TimeoutClass; 3] = [
     S3TimeoutClass::Request,
@@ -158,7 +158,9 @@ fn never_answering(hang: S3Operation, unanswered: Arc<Unanswered>) -> Router {
 /// operation starts and so excludes the multipart work before a stalled part
 /// or completion. The classes are far enough apart that an operation bounded by any other
 /// class falls outside its window.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+// Paused: the clock moves only when every task is idle, so a slow machine
+// cannot time an attempt out before its request arrives.
+#[tokio::test(start_paused = true)]
 async fn never_answered_operations_end_at_their_class_bound() {
     // Allowance scaled down with the attempts, as the production 5 s is to
     // its seconds-long attempts.
@@ -166,9 +168,8 @@ async fn never_answered_operations_end_at_their_class_bound() {
         attempt: Duration::from_millis(attempt_ms),
         operation: Duration::from_millis(3 * attempt_ms + 400),
     };
-    // Long enough that a loaded machine still delivers each attempt's
-    // request before its timeout; an operation in a neighbouring class lands
-    // at least 250 ms outside the window.
+    // Far enough apart that an operation in a neighbouring class lands at
+    // least 250 ms outside the window.
     let timeouts = S3Timeouts {
         request: class(250),
         server_side: class(800),

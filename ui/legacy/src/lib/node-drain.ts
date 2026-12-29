@@ -282,6 +282,7 @@ export function historyMayBeTruncated(loaded: number, limit: number): boolean {
 // `pplx_space_sandbox_store::node_holds`).
 
 export type HoldReason =
+  | 'volume_bound'
   | 'census_absent'
   | 'evacuating'
   | 'upload_in_flight'
@@ -295,7 +296,7 @@ export interface NodeHold {
   sandbox_id: string;
   lifecycle: string;
   lifecycle_changed_at: string;
-  placement: 'active' | 'target' | 'both' | 'upload_source';
+  placement: 'active' | 'target' | 'both' | 'volume' | 'upload_source';
   reason: HoldReason;
   // From the row's terms alone: the API does not know the cluster-controller's
   // termination-blocking gate setting, so the drain is given both ways. With
@@ -303,6 +304,7 @@ export interface NodeHold {
   counted_by: { terminate: boolean; drain: boolean; drain_with_termination_blocking_gate: boolean };
   terms: { resident: boolean; drain_blocker: boolean; active_resident: boolean };
   facts: {
+    volume_on_node: boolean;
     census_absent: boolean;
     durable_snapshot: boolean;
     upload_in_flight: boolean;
@@ -361,6 +363,8 @@ const countedByNone = ({ counted_by: c }: Pick<NodeHold, 'counted_by'>) =>
 export function holdGroup(hold: Pick<NodeHold, 'reason' | 'lifecycle' | 'counted_by'>, stage: DrainStage): HoldGroupKey {
   if (countedByNone(hold)) return 'not_counted';
   switch (hold.reason) {
+    // No drain moves a sandbox away from its volume.
+    case 'volume_bound':
     case 'census_absent':
       return 'needs_you';
     case 'evacuating':
@@ -381,10 +385,20 @@ export function holdGroup(hold: Pick<NodeHold, 'reason' | 'lifecycle' | 'counted
   }
 }
 
+// `:force-upload-local-snapshots` lists the suspended sandboxes pinned to the
+// node that have no durable snapshot and no upload in flight. A hold has one
+// reason, so the reason does not say whether a row is such a sandbox: its
+// lifecycle, placement and facts do.
+const snapshotOnlyHere = (hold: Pick<NodeHold, 'lifecycle' | 'placement' | 'facts'>) =>
+  hold.lifecycle === 'suspended' && (hold.placement === 'target' || hold.placement === 'both')
+  && !hold.facts.durable_snapshot && !hold.facts.upload_in_flight;
+
 export interface HoldGroup {
   key: HoldGroupKey;
   title: string;
   rows: NodeHold[];
+  // A row of the group is one `Upload local snapshots` lists.
+  offersUpload: boolean;
 }
 
 // The non-empty groups in `HOLD_GROUPS` order, each keeping the API's row
@@ -392,7 +406,8 @@ export interface HoldGroup {
 // first).
 export function groupHolds(holds: NodeHold[], stage: DrainStage): HoldGroup[] {
   return HOLD_GROUPS.map(({ key, title }) => ({ key, title, rows: holds.filter((h) => holdGroup(h, stage) === key) }))
-    .filter((group) => group.rows.length > 0);
+    .filter((group) => group.rows.length > 0)
+    .map((group) => ({ ...group, offersUpload: group.rows.some(snapshotOnlyHere) }));
 }
 
 // ------------------------------------------------------------- hold sentences
@@ -430,6 +445,19 @@ function heldSentence(hold: NodeHold, nowMs: number, stuckAfterSecs: number, sta
   const since = elapsed(hold.lifecycle_changed_at, nowMs);
   const changed = since ? ` for ${since}` : '';
   switch (hold.reason) {
+    case 'volume_bound': {
+      const here = 'A volume bound to this sandbox has its data on this node, so no drain moves the sandbox.';
+      const sentences: Record<DrainStage, string> = {
+        none: `${here} A drain of this node would not finish until the sandbox is deleted.`,
+        gentle: `${here} The drain does not finish until the sandbox is deleted; Undrain returns the node to service.`,
+        forced: `${here} The drain does not finish until the sandbox is deleted; Undrain returns the node to service.`,
+        // The API refuses Undrain on a terminating node.
+        parked: `${here} The node cannot be terminated until the sandbox is deleted${phase === 'drained' ? '; Undrain returns the node to service' : ''}.`,
+      };
+      // The upload makes that snapshot durable; the volume still holds the node.
+      const snapshot = snapshotOnlyHere(hold) ? " It is also suspended with its only snapshot on this node's disk; uploading the snapshot does not release the node." : '';
+      return `${sentences[stage]}${snapshot}`;
+    }
     case 'census_absent':
       return `The database says this sandbox is ${hold.lifecycle} here, but the node's latest sandbox report does not list it: a row with nothing behind it on the node.`;
     case 'evacuating': {

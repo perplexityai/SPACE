@@ -227,7 +227,7 @@ def snapshot_storage_row(
     if uri is None:
         uri = (
             "s3://example-snapshots/"
-            f"snapshots/one/{snapshot_id}?region=us-west-2"
+            f"suspend_snapshots/fixture/{snapshot_id}?region=us-west-2"
         )
     return prune.classify_snapshot_storage_rows(
         [
@@ -277,7 +277,7 @@ def keep_snapshot_for_sandbox(
 def snapshot_storage_uri(snapshot_id: str) -> str:
     return (
         "s3://example-snapshots/"
-        f"snapshots/{snapshot_id}?region=us-west-2"
+        f"suspend_snapshots/fixture/{snapshot_id}?region=us-west-2"
     )
 
 
@@ -624,6 +624,103 @@ class PruneClusterArtifactsTests(unittest.TestCase):
             "snapshot_storage_not_sweepable:parse_uri",
         )
 
+    def test_snapshot_shard_matches_the_rust_writer(self) -> None:
+        for sandbox, shard in (
+            ("019e3e2d-7038-7c40-b8fa-b226d6a702c3", 0x27),
+            ("sandbox-1", 0x2E),
+            ("sandbox-a", 0x3E),
+            ("sbx-1", 0x0A),
+        ):
+            self.assertEqual(prune.snapshot_shard(sandbox), shard, sandbox)
+            for other in range(256):
+                for text in (f"{other:02x}", f"{other:02X}"):
+                    prefix = f"suspend_snapshots/{text}/{sandbox}/snap"
+                    self.assertEqual(
+                        prune.is_inside_snapshot_tree(prefix), text == f"{shard:02x}", prefix
+                    )
+                self.assertFalse(
+                    prune.is_inside_snapshot_tree(f"suspend_snapshots/{other:02x}/{sandbox}")
+                )
+
+    def test_a_snapshot_attempt_and_what_is_below_it_are_inside_the_tree(self) -> None:
+        sandbox = "019e3e2d-7038-7c40-b8fa-b226d6a702c3"
+        for prefix in (
+            f"clusters/c/suspend_snapshots/27/{sandbox}/snap",
+            f"/clusters/c/suspend_snapshots/27/{sandbox}/snap/fork/{sandbox}/snap-2",
+            f"suspend_snapshots/27/{sandbox}/snap/memory",
+            f"suspend_snapshots//27//{sandbox}//snap",
+            f"clusters/c/suspend_snapshots/{sandbox}/snap",
+            f"suspend_snapshots/{sandbox}/snap/fork/other/snap-2",
+            "suspend_snapshots/2g/snap",
+            "suspend_snapshots/abc/snap",
+            "suspend_snapshots/a/snap",
+            f"suspend_snapshots/27/suspend_snapshots/27/{sandbox}/snap",
+        ):
+            self.assertTrue(prune.is_inside_snapshot_tree(prefix), prefix)
+
+    def test_a_prefix_that_names_no_single_attempt_is_outside_the_tree(self) -> None:
+        sandbox = "019e3e2d-7038-7c40-b8fa-b226d6a702c3"
+        attempt = f"suspend_snapshots/27/{sandbox}"
+        for prefix in (
+            "",
+            "/",
+            "clusters/c",
+            "suspend_snapshots",
+            "clusters/c/suspend_snapshots/",
+            "clusters/c/suspend_snapshots/27",
+            "clusters/c/suspend_snapshots//27",
+            f"clusters/c/{attempt}",
+            f"clusters/c/{attempt}/",
+            f"clusters/c/suspend_snapshots/{sandbox}",
+            f"clusters/c/suspend_snapshots/28/{sandbox}/snap",
+            f"clusters/c/suspend_snapshots/AA/{sandbox}",
+            f"suspend_snapshots/09/{sandbox}/019e3e2e-1111-7222-8333-444455556666",
+            f"{attempt}/suspend_snapshots",
+            f"{attempt}/suspend_snapshots/27",
+            f"{attempt}/snap/suspend_snapshots/other",
+            f"clusters/c/volumes/{sandbox}/31/{sandbox}/layers",
+            "clusters/c/templates/seed/sha256:abab",
+            f"clusters/c/suspend_snapshots_old/27/{sandbox}/snap",
+            f"clusters/c/my_suspend_snapshots/27/{sandbox}/snap",
+            f"clusters/c/Suspend_Snapshots/27/{sandbox}/snap",
+            f"clusters/c/suspend_snapshot/27/{sandbox}/snap",
+        ):
+            self.assertFalse(prune.is_inside_snapshot_tree(prefix), prefix)
+
+    def test_storage_outside_the_snapshot_tree_is_never_detached(self) -> None:
+        refused_id = "019e5f38-cd2e-7400-b3c8-e33ae36692ff"
+        refused = snapshot_storage_row(
+            storage_id=refused_id,
+            uri=f"s3://example-snapshots/snapshots/{SNAPSHOT_ONE}?region=us-west-2",
+        )
+        self.assertEqual(refused.sweepability_decision, "skip")
+        self.assertEqual(refused.sweepability_reason, "outside_snapshot_tree")
+        rows = [snapshot_storage_row(), refused]
+        blocked = "snapshot_storage_not_sweepable:outside_snapshot_tree"
+        generation = prune.classify_snapshot_generation_candidates(
+            [snapshot_generation_row(storage_location_count="2")], rows
+        )[0]
+        self.assertEqual((generation.decision, generation.decision_reason), ("skip", blocked))
+        sandbox = prune.classify_sandbox_candidates([sandbox_row(SANDBOX_ONE)], {}, rows)[0]
+        self.assertEqual((sandbox.decision, sandbox.decision_reason), ("skip", blocked))
+
+        # The live SQL takes only the listed locations, so the refused one blocks.
+        args = make_args("/tmp")
+        scripts: list[str] = []
+
+        def capture_script(_args: argparse.Namespace, script: str) -> str:
+            scripts.append(script)
+            return "sandbox_id\n"
+
+        with mock.patch.object(prune, "psql_script", side_effect=capture_script):
+            prune.orphan_snapshot_generation_batch(args, [generation], rows)
+            prune.delete_sandbox_batch(args, [sandbox], "2026-01-08 00:00:00+00", rows)
+
+        self.assertEqual(len(scripts), 2)
+        for script in scripts:
+            self.assertIn(STORAGE_ONE, script)
+            self.assertNotIn(refused_id, script)
+
     def test_snapshot_generation_query_keeps_current_plus_rollback(self) -> None:
         args = make_args("/tmp")
         queries: list[str] = []
@@ -804,7 +901,7 @@ class PruneClusterArtifactsTests(unittest.TestCase):
                 snapshot_storage_row(
                     uri=(
                         "s3://example-snapshots/"
-                        f"suspend_snapshots/00/{SANDBOX_ONE}?region=us-west-2"
+                        f"suspend_snapshots/{SANDBOX_ONE}/{DORMANT_NEW_SNAPSHOT}?region=us-west-2"
                     ),
                 )
             ],
@@ -1006,7 +1103,7 @@ WHERE id = %s
                     "snapshot_id": "019e5f38-cd2e-7400-b3c8-e33ae36692d9",
                     "snapshot_storage_location_id": "019e5f38-cd2e-7400-b3c8-e33ae36692da",
                     "storage_connection_string": (
-                        "s3://example-snapshots/snapshots/one/?region=us-west-2"
+                        "s3://example-snapshots/suspend_snapshots/fixture/one/?region=us-west-2"
                     ),
                     "has_encrypted_fields": "false",
                 },
@@ -1015,7 +1112,7 @@ WHERE id = %s
                     "snapshot_id": "019e5f38-cd2e-7400-b3c8-e33ae36692db",
                     "snapshot_storage_location_id": "019e5f38-cd2e-7400-b3c8-e33ae36692dc",
                     "storage_connection_string": (
-                        "s3://example-snapshots/snapshots/two/?region=us-west-2"
+                        "s3://example-snapshots/suspend_snapshots/fixture/two/?region=us-west-2"
                     ),
                     "has_encrypted_fields": "false",
                 },
@@ -1174,7 +1271,7 @@ VALUES (%s, %s, 'fc', %s, '2026-01-09'::timestamptz)
             snapshot_id="019e5f38-cd2e-7400-b3c8-e33ae36692d9",
             snapshot_storage_location_id="019e5f38-cd2e-7400-b3c8-e33ae36692da",
             storage_connection_string=(
-                "s3://example-snapshots/snapshots/one/?region=us-west-2"
+                "s3://example-snapshots/suspend_snapshots/fixture/one/?region=us-west-2"
             ),
             has_encrypted_fields="false",
             sweepability_decision="sweepable",

@@ -232,6 +232,9 @@ message StartRequest {
   // process exits, for as long as the guest retains the exit (15 minutes, or
   // less once many newer processes start).
   optional string process_id = 12;
+  // Requires a route that preserves this field end to end. Omission uses
+  // the sandbox profile alone; presence never grants additional access.
+  LaunchConfinement confinement = 13;
 }
 message PtySize {
   uint32 rows = 1;
@@ -385,4 +388,36 @@ message WindowsFileMetadata {
   optional string owner_sid = 1;
   // Raw Windows FILE_ATTRIBUTE_* bits.
   uint32 attributes = 2;
+}
+
+// Absolute guest paths. An empty profile grants nothing. Read and write
+// grants do not imply execution.
+message ConfinementProfile {
+  repeated string read_only = 1;
+  repeated string read_write = 2;
+  repeated string execute = 3; // Exact regular files only.
+  // Without this opt-in, require kernel enforcement on the process tree.
+  bool allow_rpc_only = 4;
+  // Explicitly allow execution of a regular file or beneath a directory.
+  // Only send on routes that preserve this field through to the guest.
+  repeated string execute_roots = 5;
+}
+
+enum ConfinementLevel {
+  CONFINEMENT_LEVEL_UNSPECIFIED = 0;
+  CONFINEMENT_LEVEL_RPC_ONLY = 1;
+  CONFINEMENT_LEVEL_LANDLOCK = 2;
+}
+
+// Bound to one guest daemon lifetime and one immutable sandbox profile.
+message ConfinementAck {
+  uint64 generation = 1;
+  string service_generation = 2;
+  ConfinementLevel level = 3;
+}
+
+message LaunchConfinement {
+  ConfinementAck expected = 1;
+  // Intersection with the sandbox profile, never a replacement.
+  ConfinementProfile limits = 2;
 }

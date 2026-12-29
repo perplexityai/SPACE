@@ -5,12 +5,18 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
+use pplx_space_guest_config::registry::{ConfinementLevel, ObservedConfinement};
 use pplx_space_guest_config::{
     ApplyState, GuestConfigV1, GuestSettingKey, ObservedGuestCapabilities, PrivilegeElevation,
 };
 use pplx_space_sbx_mgr_store::db;
+use pplx_space_spaced_host_client::proto::{ConfinementLevel as WireLevel, ConfinementProfile};
 
 const GUEST_CONFIG_RPC_TIMEOUT: Duration = Duration::from_secs(10);
+
+// The sandbox ceiling has exactly one revision. The outer guest-config
+// generation also advances for template access edits and must not replace it.
+const PROFILE_REVISION: u64 = 1;
 
 /// Serialize `guest_config` persistence and `spaced` delivery per sandbox so
 /// concurrent `SetGuestConfig` RPCs and post-activation hooks cannot interleave
@@ -18,8 +24,12 @@ const GUEST_CONFIG_RPC_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) async fn lock_sandbox_guest_config(
     sandbox_id: &str,
 ) -> tokio::sync::OwnedMutexGuard<()> {
+    guest_config_lock(sandbox_id).lock_owned().await
+}
+
+fn guest_config_lock(sandbox_id: &str) -> Arc<tokio::sync::Mutex<()>> {
     static LOCKS: OnceLock<Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>> = OnceLock::new();
-    let lock = {
+    {
         let mut map = LOCKS
             .get_or_init(|| Mutex::new(HashMap::new()))
             .lock()
@@ -32,8 +42,7 @@ pub(crate) async fn lock_sandbox_guest_config(
             map.insert(sandbox_id.to_owned(), Arc::downgrade(&fresh));
             fresh
         }
-    };
-    lock.lock_owned().await
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -43,6 +52,65 @@ pub(crate) struct GuestConfigApplyOutcome {
     pub error: Option<String>,
     pub service_generation: Option<String>,
     pub guest_capabilities: Option<ObservedGuestCapabilities>,
+}
+
+impl GuestConfigApplyOutcome {
+    pub(crate) fn failed(error: impl ToString) -> Self {
+        Self {
+            applied_generation: 0,
+            apply_state: ApplyState::Failed,
+            error: Some(error.to_string()),
+            service_generation: None,
+            guest_capabilities: None,
+        }
+    }
+}
+
+fn managed_profile(config: &GuestConfigV1) -> Result<Option<ConfinementProfile>, tonic::Status> {
+    let Some(profile) = &config.confinement else {
+        return Ok(None);
+    };
+    if !profile.is_valid()
+        || config.privilege_elevation() != Some(PrivilegeElevation::Disabled)
+        || config.ssh() != Some(pplx_space_guest_config::SshAccessPolicy::disabled())
+    {
+        return Err(tonic::Status::invalid_argument(
+            "invalid confined guest configuration",
+        ));
+    }
+    Ok(Some(ConfinementProfile {
+        read_only: profile.read_only.clone(),
+        read_write: profile.read_write.clone(),
+        execute: profile.execute.clone(),
+        execute_roots: profile.execute_roots.clone(),
+        allow_rpc_only: ConfinementLevel::RpcOnly.satisfies(profile.minimum_level),
+    }))
+}
+
+pub(crate) fn validate_transition(
+    previous: Option<&str>,
+    config: &GuestConfigV1,
+    generation: u64,
+) -> Result<(), tonic::Status> {
+    if config.confinement.is_some() {
+        if generation == 0 {
+            return Err(tonic::Status::invalid_argument(
+                "missing guest configuration generation",
+            ));
+        }
+        managed_profile(config)?;
+    }
+    if let Some(previous) = previous {
+        let old: GuestConfigV1 = serde_json::from_str(previous).map_err(|_| {
+            tonic::Status::failed_precondition("invalid stored guest configuration")
+        })?;
+        if old.confinement != config.confinement {
+            return Err(tonic::Status::failed_precondition(
+                "sandbox confinement is immutable",
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// What the guest reported when it last applied a config, so a repeated
@@ -106,9 +174,10 @@ pub(crate) fn repeat_apply_capabilities(
     config_json: &str,
     config: &GuestConfigV1,
 ) -> Option<ObservedGuestCapabilities> {
-    if config
-        .ssh()
-        .is_some_and(|ssh| ssh.state == pplx_space_guest_config::SshAccess::Enabled)
+    if config.confinement.is_some()
+        || config
+            .ssh()
+            .is_some_and(|ssh| ssh.state == pplx_space_guest_config::SshAccess::Enabled)
     {
         return None;
     }
@@ -167,6 +236,9 @@ pub(crate) async fn apply_guest_config_to_spaced(
     config: &GuestConfigV1,
     generation: u64,
 ) -> GuestConfigApplyOutcome {
+    if config.confinement.is_some() {
+        return GuestConfigApplyOutcome::failed("confinement requires a verified host connection");
+    }
     let socket_path = pplx_space_host_layout::paths::spaced_host_socket(sandbox_id);
     let client_config = pplx_space_spaced_host_client::SpacedHostClientConfig::default()
         .with_socket_path(socket_path);
@@ -197,10 +269,51 @@ pub(crate) async fn apply_guest_config_to_spaced(
         }
     };
 
-    apply_to_host(&client, sandbox_id, config, generation).await
+    apply_access(&client, sandbox_id, config, generation).await
 }
 
-pub(crate) async fn apply_to_host(
+/// Keep the original RPC status for the maintenance trial's retry policy.
+pub(crate) async fn install_confinement(
+    client: &pplx_space_spaced_host_client::SpacedHostClient,
+    config: &GuestConfigV1,
+    generation: u64,
+) -> Result<GuestConfigApplyOutcome, tonic::Status> {
+    let profile = managed_profile(config)?
+        .ok_or_else(|| tonic::Status::invalid_argument("missing confinement profile"))?;
+    let ack = tokio::time::timeout(
+        GUEST_CONFIG_RPC_TIMEOUT,
+        client.configure_confined_guest(profile, PROFILE_REVISION),
+    )
+    .await
+    .map_err(|_| tonic::Status::deadline_exceeded("guest confinement timed out"))??;
+    // configure_confined_guest already checked the daemon, revision and
+    // minimum accepted level. Never infer a level from a guest version.
+    let level = match ack.level() {
+        WireLevel::Landlock => ConfinementLevel::ProcessTree,
+        WireLevel::RpcOnly => ConfinementLevel::RpcOnly,
+        WireLevel::Unspecified => {
+            return Err(tonic::Status::failed_precondition(
+                "missing confinement level",
+            ));
+        }
+    };
+    Ok(GuestConfigApplyOutcome {
+        applied_generation: generation,
+        apply_state: ApplyState::Applied,
+        error: None,
+        service_generation: Some(ack.service_generation.clone()),
+        guest_capabilities: Some(ObservedGuestCapabilities {
+            confinement: Some(ObservedConfinement {
+                generation,
+                service_generation: ack.service_generation,
+                level,
+            }),
+            ..ObservedGuestCapabilities::default_hardware_vm_linux()
+        }),
+    })
+}
+
+pub(crate) async fn apply_access(
     client: &pplx_space_spaced_host_client::SpacedHostClient,
     sandbox_id: &str,
     config: &GuestConfigV1,
@@ -236,6 +349,15 @@ pub(crate) async fn apply_to_host(
     .await;
 
     match call {
+        // An access acknowledgement can confirm revocation, not installation.
+        Ok(Ok(_))
+            if config.has_confinement()
+                || config
+                    .extra
+                    .contains_key(GuestConfigV1::UNREADABLE_CONFINEMENT) =>
+        {
+            GuestConfigApplyOutcome::failed("access acknowledged but confinement not installed")
+        }
         Ok(Ok(response)) => {
             // The guest chose these, and one oversized report would fail the
             // node's whole batch.
@@ -327,42 +449,49 @@ pub(crate) async fn apply_persisted_guest_config_if_present(
     db: &db::SharedConnection,
     sandbox_id: &str,
 ) {
-    let _apply_guard = lock_sandbox_guest_config(sandbox_id).await;
-    let desired = {
-        let Ok(conn) = crate::node_state_sync::connection_or_signal_failure(db) else {
-            return;
-        };
-        match db::guest_config::get_guest_config(&conn, sandbox_id) {
-            Ok(Some(state)) => state,
-            _ => return,
-        }
+    let read_access = || {
+        let conn = crate::node_state_sync::connection_or_signal_failure(db).ok()?;
+        let desired = db::guest_config::get_guest_config(&conn, sandbox_id).ok()??;
+        drop(conn);
+        let json = desired.config_json?;
+        let config = serde_json::from_str::<GuestConfigV1>(&json)
+            .inspect_err(|_| tracing::warn!(sandbox_id, "invalid guest_config during activation"))
+            .ok()?;
+        config
+            .confinement
+            .is_none()
+            .then_some((desired.generation, json, config))
     };
-    let Some(config_json) = desired.config_json.as_deref() else {
+    // Never queue activation behind profile installation. Only access replay
+    // needs serialization; after contention reread under the lock before use.
+    let lock = guest_config_lock(sandbox_id);
+    let _guard = match lock.try_lock() {
+        Ok(guard) => guard,
+        Err(_) if read_access().is_none() => return,
+        Err(_) => lock.lock().await,
+    };
+    let Some((generation, config_json, config)) = read_access() else {
         return;
     };
-    let Ok(config) = serde_json::from_str::<GuestConfigV1>(config_json) else {
-        tracing::warn!(
-            sandbox_id,
-            "stored guest_config_json could not be parsed during activation"
-        );
-        return;
-    };
-
-    let outcome = apply_guest_config_to_spaced(sandbox_id, &config, desired.generation).await;
+    // Wake and restore already hold the activation future on the stack.
+    let outcome = Box::pin(apply_guest_config_to_spaced(
+        sandbox_id, &config, generation,
+    ))
+    .await;
     if outcome.apply_state == ApplyState::Failed {
         tracing::warn!(
             sandbox_id,
-            generation = desired.generation,
+            generation,
             error = outcome.error.as_deref().unwrap_or("unknown"),
             "failed to apply persisted guest_config after activation"
         );
     }
-    remember_applied(sandbox_id, desired.generation, config_json, &outcome);
+    remember_applied(sandbox_id, generation, &config_json, &outcome);
     if let Ok(conn) = crate::node_state_sync::connection_or_signal_failure(db) {
         let _ = db::guest_config::record_guest_config_apply(
             &conn,
             sandbox_id,
-            desired.generation,
+            generation,
             outcome.applied_generation,
             outcome.apply_state.as_str(),
             outcome.error.as_deref(),
@@ -455,6 +584,52 @@ pub(crate) async fn enforce_expired_guest_configs_once(db: &db::SharedConnection
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn managed_replays_preserve_the_ceiling_and_never_reuse_an_access_ack() {
+        let config = |minimum_level| {
+            GuestConfigV1 {
+                confinement: Some(pplx_space_guest_config::SandboxConfinement {
+                    execute: vec!["/bin/tool".into()],
+                    read_write: vec!["/work".into()],
+                    minimum_level,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }
+            .for_create_at(std::time::SystemTime::UNIX_EPOCH.into())
+        };
+        let best_effort = config(ConfinementLevel::RpcOnly);
+        let wire = managed_profile(&best_effort).unwrap().unwrap();
+        assert!(wire.allow_rpc_only);
+        assert_eq!(wire.execute, ["/bin/tool"]);
+        assert_eq!(wire.read_write, ["/work"]);
+        assert!(
+            !managed_profile(&config(ConfinementLevel::ProcessTree))
+                .unwrap()
+                .unwrap()
+                .allow_rpc_only
+        );
+        let prior = serde_json::to_string(&best_effort).unwrap();
+        validate_transition(None, &best_effort, 0).unwrap_err();
+        validate_transition(Some(&prior), &best_effort, 5).unwrap();
+        for replacement in [
+            GuestConfigV1::default(),
+            config(ConfinementLevel::ProcessTree),
+        ] {
+            let error = validate_transition(Some(&prior), &replacement, 6).unwrap_err();
+            assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+        }
+        let outcome = GuestConfigApplyOutcome {
+            applied_generation: 5,
+            apply_state: ApplyState::Applied,
+            error: None,
+            service_generation: Some("old-daemon".into()),
+            guest_capabilities: Some(ObservedGuestCapabilities::default_hardware_vm_linux()),
+        };
+        remember_applied("managed-retry", 5, &prior, &outcome);
+        assert!(repeat_apply_capabilities("managed-retry", 5, &prior, &best_effort).is_none());
+    }
 
     #[test]
     fn a_route_follows_only_the_config_this_process_saw_open_ssh() {

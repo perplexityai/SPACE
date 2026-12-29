@@ -315,23 +315,28 @@ async fn interception_exemptions_relay_original_tls_only_after_admission() {
                 | "unbound host with IP allow"
                 | "bound host with IP allow"
         ) {
-            policy.egress.allow.push(EgressDestinationV1::Domain(
-                "sensor.example.test".parse().unwrap(),
-            ));
+            policy
+                .egress
+                .allow
+                .push(EgressDestinationV1::Domain("sensor.example.test".parse().unwrap()).into());
         }
         if matches!(
             name,
             "unbound host with IP allow" | "bound host with IP allow"
         ) {
-            policy.egress.allow.push(EgressDestinationV1::Ip(dst.ip()));
+            policy
+                .egress
+                .allow
+                .push(EgressDestinationV1::Ip(dst.ip()).into());
         }
         if name == "explicit IP deny" {
             policy.egress.deny.push(EgressDestinationV1::Ip(dst.ip()));
         }
         if name == "wrong host on open policy" {
-            policy.egress.allow.push(EgressDestinationV1::Domain(
-                "other.example.test".parse().unwrap(),
-            ));
+            policy
+                .egress
+                .allow
+                .push(EgressDestinationV1::Domain("other.example.test".parse().unwrap()).into());
         }
         let (network_state, installed) = ready_policy(policy).await;
         let dns_allow_cache = network_state.dns_allow_cache();
