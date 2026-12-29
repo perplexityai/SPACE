@@ -406,6 +406,9 @@ impl process_server::Process for Processes {
     async fn start(&self, r: Request<StartRequest>) -> Result<Response<Stream>, Status> {
         let _admission = self.admission.admit()?;
         let r = r.into_inner();
+        if r.confinement.is_some() {
+            return Err(super::unsupported("Windows confinement is not qualified"));
+        }
         let key = start_key(&r)?;
         self.identity.check_user(r.user.as_deref())?;
         ProcessCommand::new(r.command.clone())

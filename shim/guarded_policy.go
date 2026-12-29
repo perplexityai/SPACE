@@ -593,7 +593,8 @@ const (
 //
 // Before the call, otherExecution compares the execution the Start asked for
 // with its answer and the row, and a row held by another execution isn't
-// stopped.
+// stopped. A degraded read that lacks a field the Start sent is read again
+// instead.
 func stopUnconfirmedLegacyStart(ctx context.Context, client pb.SandboxManagerClient, sandboxID string, launched launchedExecution, execution *podExecution) (string, error) {
 	// stopSent: a StopExecution that may have been admitted, or that is
 	// never sent again, was sent. resend: the last one was refused before
@@ -629,8 +630,8 @@ func stopUnconfirmedLegacyStart(ctx context.Context, client pb.SandboxManagerCli
 			// still be exiting. State's runtime_alive reports the process
 			// (from the runtime monitor, or the live-process check once a
 			// Stop has dropped the sandbox from that monitor), State names a
-			// PID only while the process is alive, and a degraded read omits
-			// both. Any of the three keeps the row from counting as stopped.
+			// PID only while the process is alive, and a degraded read can
+			// omit both. Any of the three keeps the row from counting as stopped.
 			running := sandbox.GetRuntimeAlive() || sandbox.GetPid() != 0
 			live := running || sandbox.GetStateDegraded()
 			last = lifecycle.String()

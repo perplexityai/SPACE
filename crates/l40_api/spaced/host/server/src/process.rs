@@ -59,10 +59,21 @@ impl Process for SpacedHostService {
     ) -> Result<Response<Self::StartStream>, Status> {
         let request = bridge_process_start_request(request.into_inner(), self.inner.guest_agent)
             .map_err(pplx_space_rpc_status_protocol::mark_guest_process_error)?;
+        let required = if let Some(policy) = &request.confinement {
+            if policy.expected.is_none() {
+                return Err(Status::invalid_argument("expected confinement is required"));
+            }
+            if let Some(limits) = &policy.limits {
+                limits.validate()?;
+            }
+            Requirement::Operations(&[GuestOperation::Process, GuestOperation::ProcessConfinement])
+        } else {
+            Requirement::Operations(&[GuestOperation::Process])
+        };
         let guest_stream = self
             .call_bridge_guest_process(
                 "bridge_guest_process_start",
-                Requirement::Operations(&[GuestOperation::Process]),
+                required,
                 BridgeGuestOperationBudget::ProcessStreamOpen,
                 move |mut client| {
                     let request = request.clone();

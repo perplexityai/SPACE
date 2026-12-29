@@ -349,6 +349,7 @@ space_rust_test(
         "src/tests/leftover_upgrade_pod.rs",
         "src/tests/native_pod_failover.rs",
         "src/tests/node_instance.rs",
+        "src/tests/pod_policy_reference.rs",
         "src/tests/runtime_upgrade_dispatch.rs",
         "src/tests/runtime_upgrade_dispatch/api_faults.rs",
         "src/tests/runtime_upgrade_dispatch/pod_environment.rs",

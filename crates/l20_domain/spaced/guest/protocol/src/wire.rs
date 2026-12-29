@@ -12,9 +12,10 @@ use std::collections::HashMap;
 
 use pplx_space_guest_process::{
     EnvMap, EnvSanitizationIssue, IdempotencyKey, ReadyTimeout, RelativeGlobPattern,
+    status::ERROR_REASON_METADATA_KEY,
 };
 use pplx_space_pii::Pii;
-use tonic::Status;
+use tonic::{Code, Status, metadata::MetadataValue};
 
 use crate::invalid_argument_status;
 
@@ -109,6 +110,124 @@ impl crate::proto::operations::ProcessExit {
             Some(Outcome::TimedOut(_)) => 124,
             Some(Outcome::Unknown(_)) | None => 1,
         }
+    }
+}
+
+/// Why the guest refused or failed a volume mount or unmount.
+///
+/// The reason is the [`ERROR_REASON_METADATA_KEY`] value of the status, which
+/// hops relay unchanged. Each reason has one gRPC code, so a status that
+/// carries the reason under another code is not read as that reason.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum VolumeFailure {
+    /// The request names no access, or one this guest does not know.
+    AccessInvalid,
+    /// The mount path is not an absolute, bounded path free of `..`.
+    PathInvalid,
+    /// The mount path is the root, a protected path, or inside one.
+    PathReserved,
+    /// The subpath is not a relative, bounded path free of `..`.
+    SubpathInvalid,
+    /// The file-system UUID is missing, malformed or nil.
+    FilesystemUuidInvalid,
+    /// The mount path, or a part of it, exists and is not a directory.
+    PathNotDirectory,
+    /// The mount path is a directory that has entries.
+    PathNotEmpty,
+    /// Something else is already mounted at the mount path.
+    PathIsMountPoint,
+    /// The slot has no block device in this guest.
+    DeviceNotFound,
+    /// The slot's device does not carry the file system the request names.
+    FilesystemMismatch,
+    /// The mount itself failed; nothing is left mounted.
+    MountFailed,
+    /// The slot's device is not mounted at the path.
+    NotMounted,
+    /// The mount is in use; it stays mounted.
+    UnmountBusy,
+    /// The unmount failed for another reason; the mount may remain.
+    UnmountFailed,
+}
+
+impl VolumeFailure {
+    pub const ALL: [Self; 14] = [
+        Self::AccessInvalid,
+        Self::PathInvalid,
+        Self::PathReserved,
+        Self::SubpathInvalid,
+        Self::FilesystemUuidInvalid,
+        Self::PathNotDirectory,
+        Self::PathNotEmpty,
+        Self::PathIsMountPoint,
+        Self::DeviceNotFound,
+        Self::FilesystemMismatch,
+        Self::MountFailed,
+        Self::NotMounted,
+        Self::UnmountBusy,
+        Self::UnmountFailed,
+    ];
+
+    /// The stable reason on the wire.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::AccessInvalid => "volume-access-invalid",
+            Self::PathInvalid => "volume-path-invalid",
+            Self::PathReserved => "volume-path-reserved",
+            Self::SubpathInvalid => "volume-subpath-invalid",
+            Self::FilesystemUuidInvalid => "volume-filesystem-uuid-invalid",
+            Self::PathNotDirectory => "volume-path-not-directory",
+            Self::PathNotEmpty => "volume-path-not-empty",
+            Self::PathIsMountPoint => "volume-path-is-mount-point",
+            Self::DeviceNotFound => "volume-device-not-found",
+            Self::FilesystemMismatch => "volume-filesystem-mismatch",
+            Self::MountFailed => "volume-mount-failed",
+            Self::NotMounted => "volume-not-mounted",
+            Self::UnmountBusy => "volume-unmount-busy",
+            Self::UnmountFailed => "volume-unmount-failed",
+        }
+    }
+
+    /// A malformed request is INVALID_ARGUMENT, a guest state that refuses the
+    /// request is FAILED_PRECONDITION, and a failed system call is INTERNAL.
+    pub fn code(self) -> Code {
+        match self {
+            Self::AccessInvalid
+            | Self::PathInvalid
+            | Self::PathReserved
+            | Self::SubpathInvalid
+            | Self::FilesystemUuidInvalid => Code::InvalidArgument,
+            Self::PathNotDirectory
+            | Self::PathNotEmpty
+            | Self::PathIsMountPoint
+            | Self::DeviceNotFound
+            | Self::FilesystemMismatch
+            | Self::NotMounted
+            | Self::UnmountBusy => Code::FailedPrecondition,
+            Self::MountFailed | Self::UnmountFailed => Code::Internal,
+        }
+    }
+
+    /// The status the guest answers with. `message` is for people and must
+    /// not contain a guest path.
+    pub fn status(self, message: impl Into<String>) -> Status {
+        let mut status = Status::new(self.code(), message);
+        status.metadata_mut().insert(
+            ERROR_REASON_METADATA_KEY,
+            MetadataValue::from_static(self.as_str()),
+        );
+        status
+    }
+
+    pub fn from_status(status: &Status) -> Option<Self> {
+        let reason = status
+            .metadata()
+            .get(ERROR_REASON_METADATA_KEY)?
+            .to_str()
+            .ok()?;
+        Self::ALL
+            .into_iter()
+            .find(|failure| failure.as_str() == reason && failure.code() == status.code())
     }
 }
 

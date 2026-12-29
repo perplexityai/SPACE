@@ -2,6 +2,47 @@
 use crate::proto::platform::*;
 use tonic::Status;
 
+use crate::proto::operations::{ConfinementAck, ConfinementLevel, ConfinementProfile};
+
+impl ConfinementProfile {
+    pub fn validate(&self) -> Result<(), Status> {
+        use prost::Message;
+        if self.read_only.len()
+            + self.read_write.len()
+            + self.execute.len()
+            + self.execute_roots.len()
+            > 256
+            || self.encoded_len() > 64 * 1024
+        {
+            return Err(Status::resource_exhausted("confinement profile too large"));
+        }
+        Ok(())
+    }
+
+    /// Check at both forwarding boundaries: an old peer can ignore a field.
+    pub fn verify_ack(
+        &self,
+        ack: Option<&ConfinementAck>,
+        generation: u64,
+        service: &str,
+    ) -> Result<(), Status> {
+        let ack =
+            ack.ok_or_else(|| Status::failed_precondition("missing confinement acknowledgement"))?;
+        if generation == 0
+            || service.is_empty()
+            || ack.generation != generation
+            || ack.service_generation != service
+            || !(ack.level() == ConfinementLevel::Landlock
+                || self.allow_rpc_only && ack.level() == ConfinementLevel::RpcOnly)
+        {
+            return Err(Status::failed_precondition(
+                "guest confinement acknowledgement mismatch",
+            ));
+        }
+        Ok(())
+    }
+}
+
 pub const HOST_CONTRACT_REVISION: u32 = 1;
 const MIN_NON_LINUX_HOST_CONTRACT_REVISION: u32 = 1;
 

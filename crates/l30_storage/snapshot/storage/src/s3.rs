@@ -27,7 +27,7 @@ use aws_sdk_s3::config::Region;
 use aws_sdk_s3::types::{Delete, ObjectIdentifier};
 use aws_smithy_types::error::display::DisplayErrorContext;
 use aws_types::SdkConfig;
-use pplx_space_artifact_model::StorageUri;
+use pplx_space_artifact_model::{StorageUri, is_inside_snapshot_tree};
 use pplx_space_s3_http_client::{DEFAULT_POOL_IDLE_TIMEOUT, S3ClientSpans, s3_http_client};
 
 use super::{DeletePrefixError, DeletePrefixOutcome, StorageBackend};
@@ -124,6 +124,14 @@ impl StorageBackend for S3StorageBackend {
             return Err(DeletePrefixError::Backend(
                 "refusing to delete bucket root: empty key_prefix".to_string(),
             ));
+        } else if !is_inside_snapshot_tree(&uri.key_prefix) {
+            // Every object under the prefix is deleted. A prefix that is
+            // not the directory of one snapshot attempt, or below one,
+            // would reach the other attempts of a sandbox, or objects in
+            // the bucket that are not snapshots.
+            return Err(DeletePrefixError::OutsideSnapshotTree {
+                key_prefix: uri.key_prefix.clone(),
+            });
         } else {
             format!("{}/", uri.key_prefix)
         };
