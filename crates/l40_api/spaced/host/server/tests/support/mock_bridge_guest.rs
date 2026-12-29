@@ -404,6 +404,17 @@ impl Process for MockBridgeGuest {
             vec!["echo".to_string(), "hello".to_string()]
         );
         assert_eq!(request.idempotency_key.as_deref(), Some("start-key"));
+        if self.platform.as_ref().is_some_and(|platform| platform.operations.contains(
+            &(pplx_space_spaced_guest_protocol::proto::platform::GuestOperation::ProcessConfinement as i32)
+        )) {
+            let confinement = request.confinement.unwrap();
+            let expected = confinement.expected.unwrap();
+            assert_eq!(expected.generation, 7);
+            assert_eq!(expected.service_generation, "mock-gen");
+            assert_eq!(confinement.limits.unwrap().read_only, ["/data"]);
+        } else {
+            assert!(request.confinement.is_none());
+        }
         assert!(!request.stdin);
         // Echo a caller-assigned id so tests can prove it survived the host
         // client's request build instead of being silently dropped.
@@ -616,6 +627,21 @@ impl Meta for MockBridgeGuest {
     > {
         Ok(Response::new(
             pplx_space_spaced_guest_protocol::proto::bridge_guest::ConfigureGuestResponse {
+                confinement: request
+                    .get_ref()
+                    .config
+                    .as_ref()
+                    .and_then(|config| config.confinement.as_ref())
+                    .map(|_| {
+                        use pplx_space_spaced_guest_protocol::proto::operations::{
+                            ConfinementAck, ConfinementLevel,
+                        };
+                        ConfinementAck {
+                            generation: request.get_ref().generation,
+                            service_generation: "mock-gen".into(),
+                            level: ConfinementLevel::RpcOnly as i32,
+                        }
+                    }),
                 applied_generation: request.into_inner().generation,
                 service_generation: "mock-gen".to_string(),
                 ssh_host_key_public: String::new(),

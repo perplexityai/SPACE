@@ -31,6 +31,20 @@ pub mod paths {
     pub const SANDBOX_CACHE_DIR: &str = "/space/cache/firecracker/sandboxes";
     /// Reserved staging directory for cross-sandbox durable artifact copies.
     pub const FORK_COPY_STAGING_DIR_NAME: &str = ".fork-copies";
+    /// The tree of every volume's files on a node. Only a volume's own
+    /// cleanup removes a file in it; ending, evicting or reaping a sandbox
+    /// removes none.
+    pub const VOLUME_CACHE_DIR: &str = "/space/cache/volumes";
+    /// Root of the volumes that are one plain file each. Only that volume's
+    /// cleanup removes its file.
+    pub const VOLUME_FILE_DIR: &str = "/space/cache/volumes/files";
+    /// Root of the volumes that are made of layers, one directory for each
+    /// volume. Only that volume's cleanup removes its directory or a file
+    /// in it.
+    pub const VOLUME_LAYER_DIR: &str = "/space/cache/volumes/layers";
+    /// Root of the lock files of the volumes, one for each volume. Only a
+    /// volume's own cleanup removes one.
+    pub const VOLUME_LOCK_DIR: &str = "/space/cache/volumes/locks";
     /// Firecracker jail directory root.
     pub const FIRECRACKER_JAIL_DIR: &str = "/space/cache/firecracker/jails";
     /// Firecracker's log file, in its jail root.
@@ -109,8 +123,13 @@ pub mod paths {
     /// Owned by the sandbox's UID and separate from its control directory,
     /// which node-api cannot enter.
     pub fn ssh_relay_run_dir(sandbox_id: &str) -> String {
+        ssh_relay_run_dir_in(SSH_RELAY_RUN_DIR, sandbox_id)
+    }
+
+    /// Returns a sandbox's SSH relay directory under a handed-in root.
+    pub fn ssh_relay_run_dir_in(root: &str, sandbox_id: &str) -> String {
         let id = canonical_sandbox_id(sandbox_id);
-        format!("{SSH_RELAY_RUN_DIR}/{id}")
+        format!("{root}/{id}")
     }
 
     pub fn ssh_relay_socket(sandbox_id: &str, instance: &str) -> std::path::PathBuf {
@@ -359,8 +378,13 @@ pub mod paths {
 
     /// Gateway-owned runtime directory, outside the VM control directory.
     pub fn isolated_net_gateway_run_dir(sandbox_id: &str) -> String {
+        isolated_net_gateway_run_dir_in(NET_GATEWAY_RUN_DIR, sandbox_id)
+    }
+
+    /// Returns a sandbox's gateway runtime directory under a handed-in root.
+    pub fn isolated_net_gateway_run_dir_in(root: &str, sandbox_id: &str) -> String {
         let id = canonical_sandbox_id(sandbox_id);
-        format!("{NET_GATEWAY_RUN_DIR}/{id}")
+        format!("{root}/{id}")
     }
 
     /// Actual listener path for an isolated gateway. Node-manager publishes

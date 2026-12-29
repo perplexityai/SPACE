@@ -611,7 +611,7 @@ pub struct AdminNodeReconciliationStatus {
     pub last_error: String,
 }
 
-pub use pplx_space_node_drain::DrainRequest;
+pub use pplx_space_node_drain::{DrainRequest, NodeDrainEngine};
 
 /// Response body for `POST /admin/api/v1/nodes/{id}:force-upload-local-snapshots`.
 ///

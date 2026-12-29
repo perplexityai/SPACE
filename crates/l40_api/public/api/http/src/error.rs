@@ -141,6 +141,10 @@ impl PublicApiError {
         )
     }
 
+    pub fn unsupported_media_type(message: impl Into<String>) -> Self {
+        Self::bad_request(message).with_status(StatusCode::UNSUPPORTED_MEDIA_TYPE)
+    }
+
     pub fn not_found(message: impl Into<String>) -> Self {
         Self::from_contract(
             PublicErrorCode::NotFound,
@@ -224,6 +228,34 @@ impl PublicApiError {
             key: pplx_space_public_api::CONFLICT_REASON_DETAIL_KEY.to_string(),
             value: reason.to_string(),
         });
+        error
+    }
+
+    /// An `invalid_request` that names why it was refused in a `reason` detail
+    /// and, when one field is at fault, that field.
+    pub fn bad_request_with_reason(
+        message: impl Into<String>,
+        reason: Option<&str>,
+        field: Option<String>,
+    ) -> Self {
+        let mut error = Self::bad_request(message);
+        for (key, value) in [
+            (
+                pplx_space_public_api::CONFLICT_REASON_DETAIL_KEY,
+                reason.map(str::to_owned),
+            ),
+            (
+                pplx_space_public_api::INVALID_REQUEST_FIELD_DETAIL_KEY,
+                field,
+            ),
+        ] {
+            if let Some(value) = value {
+                error.details.push(PublicErrorDetail {
+                    key: key.to_string(),
+                    value,
+                });
+            }
+        }
         error
     }
 
