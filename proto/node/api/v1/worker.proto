@@ -218,7 +218,7 @@ message DetachVolumeResponse {
 // What the worker can prove about the disk of the request's volume. A field
 // that is false, and a message that is absent, prove nothing.
 message VolumeCleanupEvidence {
-  // The disk is in no slot of the sandbox.
+  // The disk is in no slot of any sandbox on this worker.
   bool disconnected = 1;
   // The sandbox's workload could at no time reach the disk through the
   // attachment the request names.

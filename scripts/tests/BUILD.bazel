@@ -559,6 +559,13 @@ space_py_test(
 )
 
 space_py_test(
+    name = "test_guest_path_inventory_test",
+    srcs = ["test_guest_path_inventory.py"],
+    data = ["//scripts:guest_path_inventory.py"],
+    deps = ["@pip//pytest"],
+)
+
+space_py_test(
     name = "test_kind_collect_failure_telemetry_test",
     srcs = ["test_kind_collect_failure_telemetry.py"],
     data = ["//:infra/space/kind/scripts/collect-failure-telemetry.py"],

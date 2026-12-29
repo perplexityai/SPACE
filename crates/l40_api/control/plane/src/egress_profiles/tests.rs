@@ -177,7 +177,7 @@ fn composition_with_the_ecw_resolvers_is_idempotent(#[case] exemptions_enabled: 
     covered
         .egress
         .allow
-        .push(EgressDestinationV1::Cidr("8.8.8.0/24".parse().unwrap()));
+        .push(EgressDestinationV1::Cidr("8.8.8.0/24".parse().unwrap()).into());
     let composed = recompose(&disabled, &covered);
     assert_eq!(
         serde_json::to_value(&composed.egress.allow).unwrap(),

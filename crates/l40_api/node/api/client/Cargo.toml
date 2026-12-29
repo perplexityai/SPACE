@@ -18,7 +18,7 @@ kubernetes = ["dep:pplx-space-grpc-lb", "pplx-space-grpc-lb/k8s"]
 prost = { workspace = true }
 prost-types = { workspace = true }
 regex = { workspace = true }
-tokio = { workspace = true, features = ["sync"] }
+tokio = { workspace = true, features = ["rt", "sync", "time"] }
 thiserror = { workspace = true }
 tonic = { workspace = true }
 tonic-health = { workspace = true }
@@ -57,6 +57,6 @@ http-body-util = { workspace = true }
 hyper-util = { workspace = true, features = ["tokio"] }
 pplx-space-test-env = { workspace = true }
 tempfile = { workspace = true }
-tokio = { workspace = true, features = ["macros", "net", "rt", "sync"] }
+tokio = { workspace = true, features = ["macros", "net", "rt", "sync", "test-util"] }
 tokio-stream = { workspace = true, features = ["net"] }
 tower = { workspace = true }

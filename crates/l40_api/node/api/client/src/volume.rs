@@ -2,7 +2,18 @@
 //! sent, what a reply means for the volume, and the calls themselves. Each
 //! call is sent once. A caller that gets no clear answer is told that the
 //! outcome is unknown; it never learns that from a second send.
+//!
+//! Each call has a time limit, which its caller gives. The worker is told the
+//! limit as the deadline of the call, and the client waits no longer than the
+//! limit itself. The bearer token is read inside the limit too: a call whose
+//! token is not read in time is not sent. No answer inside the limit is an
+//! unknown outcome.
+use std::time::{Duration, Instant};
+
+use pplx_space_bearer_token::{SpaceBearerToken, space_bearer_metadata};
 use pplx_space_guest_process::{normalize_volume_mount_subpath, validate_volume_mount_paths};
+use tokio::sync::Semaphore;
+use tonic::metadata::{Ascii, MetadataValue};
 
 use crate::connected::RuntimeClient;
 use crate::proto::{
@@ -11,8 +22,8 @@ use crate::proto::{
     detach_volume_response::Outcome as DetachOutcome,
 };
 
-/// Why a volume request is not sent. It names the field and never carries the
-/// text of a guest path.
+/// Why a volume request is not sent. It names the field, or says that the
+/// time limit is zero, and never carries the text of a guest path.
 #[derive(Debug, Clone, Copy, Eq, PartialEq, thiserror::Error)]
 pub enum VolumeRequestError {
     #[error("missing {0}")]
@@ -25,7 +36,13 @@ pub enum VolumeRequestError {
     InvalidSubpath,
     #[error("{0} is not a UUID in lower case with hyphens")]
     NotAUuid(&'static str),
+    #[error("the time limit is zero")]
+    ZeroTimeLimit,
 }
+
+/// The longest time limit of a volume call. A longer one is cut to this: the
+/// deadline header of a call cannot carry every duration.
+const MAX_CALL_TIME: Duration = Duration::from_secs(60 * 60);
 
 /// The reason a failed attach leaves on its volume. [`Self::as_str`] is stable.
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -209,26 +226,125 @@ fn detach_reply(
     }
 }
 
+/// A read that stalls keeps its thread, so only this many run at once.
+const MAX_TOKEN_READS: usize = 4;
+/// One permit for each token read of this process, held until the read ends.
+static TOKEN_READS: Semaphore = Semaphore::const_new(MAX_TOKEN_READS);
+
+/// Reads the bearer token of `kind` on the blocking pool and waits for it no
+/// longer than `time_left`, the wait for a free read included. A read of the
+/// token file can stall, and a timer cannot cut short a read that runs inside
+/// the future it times. The result of a read that ends late is dropped.
+async fn bearer_token_within(
+    kind: SpaceBearerToken,
+    time_left: Duration,
+) -> Result<MetadataValue<Ascii>, tonic::Status> {
+    let read = async {
+        let permit = TOKEN_READS.acquire().await;
+        tokio::task::spawn_blocking(move || {
+            // Held by the thread of the read, also when no one waits for it.
+            let _permit = permit;
+            space_bearer_metadata(kind)
+        })
+        .await
+    };
+    let unattached = |error: &dyn std::fmt::Display| {
+        tonic::Status::unavailable(format!(
+            "failed to attach {} bearer token: {error}",
+            kind.as_str()
+        ))
+    };
+    match tokio::time::timeout(time_left, read).await {
+        Ok(Ok(Ok(token))) => Ok(token),
+        Ok(Ok(Err(error))) => Err(unattached(&error)),
+        Ok(Err(error)) => Err(unattached(&error)),
+        Err(_) => Err(tonic::Status::deadline_exceeded(
+            "no bearer token inside the time limit",
+        )),
+    }
+}
+
+/// Sends one request once, with `time_left` as the deadline of the call and as
+/// the longest wait of this function. The bearer token of `kind` is read first,
+/// inside that limit, and put on the request, so `client` must not attach one.
+/// `send` is the call of `client` that takes the request.
+///
+/// A `time_left` of zero is an error, and nothing is sent. A `time_left` above
+/// [`MAX_CALL_TIME`] is cut to it. A token that is not read in time gives the
+/// status DEADLINE_EXCEEDED, and one that cannot be read gives UNAVAILABLE;
+/// the request is then not sent. No answer in time gives DEADLINE_EXCEEDED.
+/// Each call reads these as it reads a lost reply.
+async fn send_once<'c, Client, Request, Reply, Call>(
+    client: &'c mut Client,
+    kind: SpaceBearerToken,
+    request: Request,
+    time_left: Duration,
+    send: impl FnOnce(&'c mut Client, tonic::Request<Request>) -> Call,
+) -> Result<Result<tonic::Response<Reply>, tonic::Status>, VolumeRequestError>
+where
+    Call: Future<Output = Result<tonic::Response<Reply>, tonic::Status>>,
+{
+    if time_left.is_zero() {
+        return Err(VolumeRequestError::ZeroTimeLimit);
+    }
+    let time_left = time_left.min(MAX_CALL_TIME);
+    let started = Instant::now();
+    let token = match bearer_token_within(kind, time_left).await {
+        Ok(token) => token,
+        Err(status) => return Ok(Err(status)),
+    };
+    let wait = time_left.saturating_sub(started.elapsed());
+    if wait.is_zero() {
+        return Ok(Err(tonic::Status::deadline_exceeded(
+            "no time left after the bearer token was read",
+        )));
+    }
+    let mut call = tonic::Request::new(request);
+    call.set_timeout(time_left);
+    call.metadata_mut().insert("authorization", token);
+    Ok(tokio::time::timeout(wait, send(client, call))
+        .await
+        .unwrap_or_else(|_| {
+            Err(tonic::Status::deadline_exceeded(
+                "no answer inside the time limit",
+            ))
+        }))
+}
+
 impl RuntimeClient {
-    /// Checks the request and sends it once. An error means that nothing was
-    /// sent. A worker that predates the call answers LIVE_ATTACH_UNSUPPORTED;
-    /// a lost or unreadable reply answers ATTACH_OUTCOME_UNKNOWN, after which
-    /// only the same request to the same worker can tell what happened.
+    /// Checks the request and sends it once, with `time_left` as the deadline
+    /// of the call and as the longest this function waits. An error means
+    /// that nothing was sent: the request failed its check, or `time_left` is
+    /// zero. A worker that predates the call answers LIVE_ATTACH_UNSUPPORTED.
+    /// No answer in time and a lost or unreadable reply answer
+    /// ATTACH_OUTCOME_UNKNOWN, after which only the same request to the same
+    /// worker can tell what happened.
     pub async fn attach_volume_once(
         &mut self,
         request: AttachVolumeRequest,
+        time_left: Duration,
     ) -> Result<AttachVolumeResponse, VolumeRequestError> {
         request.validate()?;
-        Ok(attach_reply(self.attach_volume(request).await))
+        let (mut worker, kind) = self.worker_without_token();
+        let sent = send_once(&mut worker, kind, request, time_left, |worker, call| {
+            worker.attach_volume(call)
+        });
+        Ok(attach_reply(sent.await?))
     }
 
-    /// As [`Self::attach_volume_once`]: a lost reply never means "detached".
+    /// As [`Self::attach_volume_once`]: no answer in time and a lost reply
+    /// never mean "detached".
     pub async fn detach_volume_once(
         &mut self,
         request: DetachVolumeRequest,
+        time_left: Duration,
     ) -> Result<DetachVolumeResponse, VolumeRequestError> {
         request.validate()?;
-        Ok(detach_reply(self.detach_volume(request).await))
+        let (mut worker, kind) = self.worker_without_token();
+        let sent = send_once(&mut worker, kind, request, time_left, |worker, call| {
+            worker.detach_volume(call)
+        });
+        Ok(detach_reply(sent.await?))
     }
 }
 

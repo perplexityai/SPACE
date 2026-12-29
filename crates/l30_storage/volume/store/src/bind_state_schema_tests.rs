@@ -10,12 +10,17 @@
 //! runs them.
 //!
 //! A later migration can add a table whose rows point at the sandbox that a
-//! volume is bound to. The down of that migration runs before this one's, so
-//! a test that runs this down to its end first removes such a table
-//! ([`drop_later_tables`]).
+//! volume is bound to, or a `CHECK` of `volumes` that reads a column of this
+//! migration. The down of that migration runs before this one's, so a test
+//! that runs this down to its end first removes such a table and such a
+//! `CHECK` ([`drop_later_tables`], [`drop_later_checks`]). The same holds for
+//! a foreign key and an index of `volumes` on the bound sandbox
+//! ([`drop_later_keys`]).
 //!
 //! No verb of the store writes a state or a mount row yet, so the tests write
 //! them with their own statements.
+//!
+//! The tests of the migration after this one use the helpers of this file.
 
 use std::time::{Duration, Instant};
 
@@ -29,24 +34,24 @@ use pplx_space_test_env::TestResult;
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::in_use_tests::wait_until_blocked;
+use crate::in_use_tests::{new_sandbox, wait_until_blocked};
 use crate::{NewVolume, insert_volume};
 
 const UP: &str = include_str!("../../../../../db/postgres/20261222214847_volume_bind_state.up.sql");
 const DOWN: &str =
     include_str!("../../../../../db/postgres/20261222214847_volume_bind_state.down.sql");
 
-const CHECK_VIOLATION: &str = "23514";
+pub(super) const CHECK_VIOLATION: &str = "23514";
 const NOT_NULL_VIOLATION: &str = "23502";
-const FOREIGN_KEY_VIOLATION: &str = "23503";
-const UNIQUE_VIOLATION: &str = "23505";
-const OBJECT_IN_USE: &str = "55006";
-const DEPENDENT_OBJECTS_STILL_EXIST: &str = "2BP01";
-const DUPLICATE_TABLE: &str = "42P07";
-const LOCK_NOT_AVAILABLE: &str = "55P03";
+pub(super) const FOREIGN_KEY_VIOLATION: &str = "23503";
+pub(super) const UNIQUE_VIOLATION: &str = "23505";
+pub(super) const OBJECT_IN_USE: &str = "55006";
+pub(super) const DEPENDENT_OBJECTS_STILL_EXIST: &str = "2BP01";
+pub(super) const DUPLICATE_TABLE: &str = "42P07";
+pub(super) const LOCK_NOT_AVAILABLE: &str = "55P03";
 
 /// Run one migration file as the migrator does: all of it in one transaction.
-async fn migrate(pool: &PgPool, file: &'static str) -> Result<(), sqlx::Error> {
+pub(super) async fn migrate(pool: &PgPool, file: &'static str) -> Result<(), sqlx::Error> {
     let mut tx = pool.begin().await?;
     sqlx::raw_sql(sqlx::AssertSqlSafe(file))
         .execute(&mut *tx)
@@ -54,11 +59,113 @@ async fn migrate(pool: &PgPool, file: &'static str) -> Result<(), sqlx::Error> {
     tx.commit().await
 }
 
+/// Remove every `CHECK` of `volumes` that a migration after the bind state
+/// added: every one but the two of the bind state that reads the bound
+/// sandbox or whether the file system is made. A migration that adds such a
+/// `CHECK` removes it in its own down, which runs before the down of the
+/// migration that added the column. Without that order PostgreSQL drops the
+/// `CHECK` with the column and says nothing.
+pub(super) async fn drop_later_checks(pool: &PgPool) -> Result<(), sqlx::Error> {
+    sqlx::query(sql!(
+        "DO $$
+         DECLARE
+             later NAME;
+         BEGIN
+             FOR later IN
+                 SELECT c.conname
+                   FROM pg_constraint c
+                  WHERE c.conrelid = 'volumes'::REGCLASS
+                    AND c.contype = 'c'
+                    AND c.conname NOT IN
+                        ('volumes_bound_sandbox_id_check', 'volumes_failure_reason_check')
+                    AND EXISTS (SELECT 1
+                                  FROM pg_attribute a
+                                 WHERE a.attrelid = c.conrelid
+                                   AND a.attnum = ANY (c.conkey)
+                                   AND a.attname IN ('bound_sandbox_id', 'formatted_at'))
+             LOOP
+                 EXECUTE format('ALTER TABLE volumes DROP CONSTRAINT %I', later);
+             END LOOP;
+         END;
+         $$"
+    ))
+    .execute(pool)
+    .await
+    .map(|_| ())
+}
+
+/// Remove every foreign key of `volumes` on the bound sandbox, and every
+/// index of `volumes` on it or on the latest operation but the key of the
+/// bind state, that a migration after the bind state added. Such a migration
+/// removes them in its own down, which runs before the down of the migration
+/// that added the column. Without that order PostgreSQL drops them with the
+/// column and says nothing.
+async fn drop_later_keys(pool: &PgPool) -> Result<(), sqlx::Error> {
+    sqlx::query(sql!(
+        "DO $$
+         DECLARE
+             later NAME;
+         BEGIN
+             FOR later IN
+                 SELECT c.conname
+                   FROM pg_constraint c
+                   JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = ANY (c.conkey)
+                  WHERE c.conrelid = 'volumes'::REGCLASS
+                    AND c.contype = 'f'
+                    AND a.attname = 'bound_sandbox_id'
+             LOOP
+                 EXECUTE format('ALTER TABLE volumes DROP CONSTRAINT %I', later);
+             END LOOP;
+             FOR later IN
+                 SELECT i.indexrelid::REGCLASS::NAME
+                   FROM pg_index i
+                  WHERE i.indrelid = 'volumes'::REGCLASS
+                    AND i.indexrelid <> 'volumes_id_bound_sandbox_id_key'::REGCLASS
+                    AND EXISTS (SELECT 1
+                                  FROM pg_attribute a
+                                 WHERE a.attrelid = i.indrelid
+                                   AND a.attnum = ANY (i.indkey::INT2[])
+                                   AND a.attname IN ('bound_sandbox_id', 'latest_operation_id'))
+             LOOP
+                 EXECUTE format('DROP INDEX %I', later);
+             END LOOP;
+         END;
+         $$"
+    ))
+    .execute(pool)
+    .await
+    .map(|_| ())
+}
+
+/// One index can have both columns that [`drop_later_keys`] looks for. It is
+/// dropped once.
+#[tokio::test]
+async fn a_later_index_on_both_columns_is_dropped_once() -> TestResult {
+    let db = pg_test_db().await?;
+    sqlx::query(sql!(
+        "CREATE INDEX later_volumes_two_columns_idx
+             ON volumes (bound_sandbox_id, latest_operation_id)"
+    ))
+    .execute(&db.pool)
+    .await?;
+    drop_later_keys(&db.pool).await?;
+    let gone: bool = sqlx::query_scalar(sql!(
+        "SELECT to_regclass('later_volumes_two_columns_idx') IS NULL"
+    ))
+    .fetch_one(&db.pool)
+    .await?;
+    assert!(gone, "the helper left the index");
+    Ok(())
+}
+
 /// Remove every table, other than `volume_mounts`, that has a foreign key to
-/// the sandbox that a volume is bound to. A migration after this one that
-/// adds such a table removes it in its own down, which runs before this
-/// one's.
+/// the sandbox that a volume is bound to, every later `CHECK`
+/// ([`drop_later_checks`]) and every later key of `volumes` on the bound
+/// sandbox ([`drop_later_keys`]). A migration after this one that adds such
+/// a table removes it in its own down, which runs before this one's.
 async fn drop_later_tables(pool: &PgPool) -> Result<(), sqlx::Error> {
+    drop_later_checks(pool).await?;
+    drop_later_keys(pool).await?;
     sqlx::query(sql!(
         "DO $$
          DECLARE
@@ -82,7 +189,7 @@ async fn drop_later_tables(pool: &PgPool) -> Result<(), sqlx::Error> {
 }
 
 /// The SQLSTATE of a database error and the constraint that it names.
-fn refusal(error: &sqlx::Error) -> (String, Option<String>) {
+pub(super) fn refusal(error: &sqlx::Error) -> (String, Option<String>) {
     let Some(error) = error.as_database_error() else {
         panic!("not an error of the database: {error}");
     };
@@ -95,13 +202,13 @@ fn refusal(error: &sqlx::Error) -> (String, Option<String>) {
     )
 }
 
-fn refused_by(constraint: &str, sqlstate: &str) -> (String, Option<String>) {
+pub(super) fn refused_by(constraint: &str, sqlstate: &str) -> (String, Option<String>) {
     (sqlstate.to_owned(), Some(constraint.to_owned()))
 }
 
 /// Insert a volume with the store's own verb, which names none of the new
 /// columns.
-async fn new_volume(pool: &PgPool) -> TestResult<Uuid> {
+pub(super) async fn new_volume(pool: &PgPool) -> TestResult<Uuid> {
     let volume = NewVolume {
         id: Uuid::now_v7(),
         org_id: OrgId::from_uuid(SEED_ORG_ID),
@@ -118,11 +225,11 @@ async fn new_volume(pool: &PgPool) -> TestResult<Uuid> {
 /// the latest operation and the failure reason.
 type Bind = (String, Option<Uuid>, Option<Uuid>, Option<String>);
 
-fn available() -> Bind {
+pub(super) fn available() -> Bind {
     ("available".to_owned(), None, None, None)
 }
 
-async fn set_state(
+pub(super) async fn set_state(
     pool: &PgPool,
     id: Uuid,
     state: Option<&str>,
@@ -142,7 +249,7 @@ async fn set_state(
     .map(|_| ())
 }
 
-async fn state(pool: &PgPool, id: Uuid) -> TestResult<Bind> {
+pub(super) async fn state(pool: &PgPool, id: Uuid) -> TestResult<Bind> {
     Ok(sqlx::query_as(sql!(
         "SELECT bind_state, bound_sandbox_id, latest_operation_id, failure_reason
            FROM volumes WHERE id = $1"
@@ -152,8 +259,25 @@ async fn state(pool: &PgPool, id: Uuid) -> TestResult<Bind> {
     .await?)
 }
 
+/// Insert the rows of the sandboxes 1 to `rows` of the index tests, each
+/// started, of the seed user in the seed organization.
+pub(super) async fn insert_sandboxes(pool: &PgPool, rows: i64) -> TestResult {
+    sqlx::query(sql!(
+        "INSERT INTO sandboxes (id, user_id, org_id, lifecycle, network_policy_generation)
+         SELECT ('00000000-0000-7000-9000-' || lpad(to_hex(n), 12, '0'))::uuid, $1, $2,
+                'started', 1
+           FROM generate_series(1, $3) n"
+    ))
+    .bind(SEED_USER_ID)
+    .bind(SEED_ORG_ID)
+    .bind(rows)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 /// A new volume that is attached to `sandbox_id`, with no mount row yet.
-async fn attached_volume(pool: &PgPool, sandbox_id: Uuid) -> TestResult<Uuid> {
+pub(super) async fn attached_volume(pool: &PgPool, sandbox_id: Uuid) -> TestResult<Uuid> {
     let id = new_volume(pool).await?;
     set_state(pool, id, Some("attached"), Some(sandbox_id), None).await?;
     Ok(id)
@@ -188,7 +312,7 @@ async fn mount_count(pool: &PgPool) -> TestResult<i64> {
     )
 }
 
-async fn volume_count(pool: &PgPool) -> TestResult<i64> {
+pub(super) async fn volume_count(pool: &PgPool) -> TestResult<i64> {
     Ok(sqlx::query_scalar(sql!("SELECT COUNT(*) FROM volumes"))
         .fetch_one(pool)
         .await?)
@@ -200,7 +324,7 @@ async fn volume_count(pool: &PgPool) -> TestResult<i64> {
 /// a table are in the order of their names: a column that is dropped and
 /// added again gets a new position, behind the columns that a later
 /// migration added. The tables and the constraints are in byte order.
-async fn catalog(pool: &PgPool) -> TestResult<[Vec<String>; 3]> {
+pub(super) async fn catalog(pool: &PgPool) -> TestResult<[Vec<String>; 3]> {
     let mut relations: Vec<String> = sqlx::query_scalar(sql!(
         "SELECT (c.relname || ' ' || c.relkind::text)::text
            FROM pg_class c
@@ -233,7 +357,7 @@ async fn catalog(pool: &PgPool) -> TestResult<[Vec<String>; 3]> {
 }
 
 /// The lines of `with` that `without` does not have, in the order of `with`.
-fn added(with: &[String], without: &[String]) -> Vec<String> {
+pub(super) fn added(with: &[String], without: &[String]) -> Vec<String> {
     with.iter()
         .filter(|line| !without.contains(line))
         .cloned()
@@ -258,7 +382,7 @@ async fn a_new_volume_is_available_and_bound_to_nothing() -> TestResult {
 async fn the_bind_state_is_never_null_and_the_database_does_not_list_its_words() -> TestResult {
     let db = pg_test_db().await?;
     let id = new_volume(&db.pool).await?;
-    let sandbox = Uuid::now_v7();
+    let sandbox = new_sandbox(&db.pool).await?;
     for word in ["attaching", "attached", "detaching"] {
         set_state(&db.pool, id, Some(word), Some(sandbox), None).await?;
         let stored: Bind = (word.to_owned(), Some(sandbox), None, None);
@@ -296,7 +420,7 @@ async fn the_bind_state_is_never_null_and_the_database_does_not_list_its_words()
 async fn a_volume_has_a_bound_sandbox_if_and_only_if_it_is_not_available() -> TestResult {
     let db = pg_test_db().await?;
     let id = new_volume(&db.pool).await?;
-    let sandbox = Uuid::now_v7();
+    let sandbox = new_sandbox(&db.pool).await?;
     let refused = [
         ("available", Some(sandbox), None),
         ("attaching", None, None),
@@ -323,7 +447,7 @@ async fn a_volume_has_a_bound_sandbox_if_and_only_if_it_is_not_available() -> Te
 async fn a_failure_reason_is_set_if_and_only_if_the_volume_is_failed_bound() -> TestResult {
     let db = pg_test_db().await?;
     let id = new_volume(&db.pool).await?;
-    let sandbox = Uuid::now_v7();
+    let sandbox = new_sandbox(&db.pool).await?;
     let refused = [
         ("failed_bound", Some(sandbox), None),
         ("available", None, Some("mount_failed")),
@@ -350,7 +474,7 @@ async fn a_failure_reason_is_set_if_and_only_if_the_volume_is_failed_bound() -> 
 #[tokio::test]
 async fn a_mount_row_names_a_volume_and_its_organization() -> TestResult {
     let db = pg_test_db().await?;
-    let sandbox = Uuid::now_v7();
+    let sandbox = new_sandbox(&db.pool).await?;
     let volume = attached_volume(&db.pool, sandbox).await?;
     let strangers = [(Uuid::now_v7(), SEED_ORG_ID), (volume, Uuid::now_v7())];
     for (volume_id, org_id) in strangers {
@@ -377,8 +501,8 @@ async fn a_mount_row_names_a_volume_and_its_organization() -> TestResult {
 async fn a_mount_row_belongs_to_the_sandbox_its_volume_is_bound_to() -> TestResult {
     const BOUND_SANDBOX: &str = "volume_mounts_volume_id_sandbox_id_fkey";
     let db = pg_test_db().await?;
-    let sandbox = Uuid::now_v7();
-    let other_sandbox = Uuid::now_v7();
+    let sandbox = new_sandbox(&db.pool).await?;
+    let other_sandbox = new_sandbox(&db.pool).await?;
     let bound = attached_volume(&db.pool, sandbox).await?;
     let free = new_volume(&db.pool).await?;
 
@@ -427,7 +551,7 @@ async fn a_mount_row_belongs_to_the_sandbox_its_volume_is_bound_to() -> TestResu
 #[tokio::test]
 async fn a_volume_with_a_mount_row_cannot_be_deleted() -> TestResult {
     let db = pg_test_db().await?;
-    let sandbox = Uuid::now_v7();
+    let sandbox = new_sandbox(&db.pool).await?;
     let volume = attached_volume(&db.pool, sandbox).await?;
     insert_mount(&db.pool, volume, SEED_ORG_ID, sandbox, "/data").await?;
 
@@ -468,8 +592,8 @@ async fn a_volume_with_a_mount_row_cannot_be_deleted() -> TestResult {
 #[tokio::test]
 async fn a_sandbox_has_at_most_one_mount_at_a_path() -> TestResult {
     let db = pg_test_db().await?;
-    let sandbox = Uuid::now_v7();
-    let other_sandbox = Uuid::now_v7();
+    let sandbox = new_sandbox(&db.pool).await?;
+    let other_sandbox = new_sandbox(&db.pool).await?;
     let first = attached_volume(&db.pool, sandbox).await?;
     let second = attached_volume(&db.pool, sandbox).await?;
     let elsewhere = attached_volume(&db.pool, other_sandbox).await?;
@@ -506,6 +630,7 @@ async fn a_sandbox_has_at_most_one_mount_at_a_path() -> TestResult {
 async fn the_mounts_of_a_volume_and_of_a_sandbox_are_read_by_index() -> TestResult {
     const ROWS: i64 = 400;
     let db = pg_test_db().await?;
+    insert_sandboxes(&db.pool, ROWS).await?;
     sqlx::query(sql!(
         "INSERT INTO volumes (id, org_id, user_id, limit_mib, bind_state, bound_sandbox_id)
          SELECT ('00000000-0000-7000-8000-' || lpad(to_hex(n), 12, '0'))::uuid, $1, $2, 1,
@@ -651,7 +776,7 @@ async fn the_down_refuses_while_a_volume_is_in_use() -> TestResult {
     let db = pg_test_db_with_max_connections(4).await?;
     drop_later_tables(&db.pool).await?;
     let id = new_volume(&db.pool).await?;
-    let sandbox = Uuid::now_v7();
+    let sandbox = new_sandbox(&db.pool).await?;
     let in_use = [
         ("attaching", None),
         ("attached", None),
@@ -700,7 +825,7 @@ async fn the_down_refuses_while_a_volume_is_in_use() -> TestResult {
 async fn the_down_refuses_a_volume_reserved_while_it_waited_for_its_lock() -> TestResult {
     let db = pg_test_db_with_max_connections(4).await?;
     let id = new_volume(&db.pool).await?;
-    let sandbox = Uuid::now_v7();
+    let sandbox = new_sandbox(&db.pool).await?;
     let mut writer = db.pool.begin().await?;
     sqlx::query(sql!(
         "UPDATE volumes SET bind_state = 'attaching', bound_sandbox_id = $2 WHERE id = $1"
@@ -712,7 +837,7 @@ async fn the_down_refuses_a_volume_reserved_while_it_waited_for_its_lock() -> Te
 
     let pool = db.pool.clone();
     let down = tokio::spawn(async move { migrate(&pool, DOWN).await });
-    let seen = wait_until_blocked(&mut writer, || down.is_finished()).await;
+    let seen = wait_until_blocked(&mut *writer, || down.is_finished()).await;
     // The writer ends before any assert, so a failure leaves no blocked task.
     writer.commit().await?;
     let down = down.await?;

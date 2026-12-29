@@ -126,4 +126,21 @@ message EgressDestinationV1 {
     string domain = 3;
     string wildcard_domain = 4;
   }
+  // Ports this allow admits; empty admits every port. Allow entries only,
+  // under egress default deny. Readers merge overlapping and adjacent ports.
+  // Domain entries need TLS SNI or an HTTP Host to match.
+  repeated Port ports = 5;
+}
+
+message Port {
+  oneof value {
+    uint32 port = 1;
+    PortRange range = 2;
+  }
+}
+
+// Inclusive; 1 <= lower <= upper <= 65535.
+message PortRange {
+  uint32 lower = 1;
+  uint32 upper = 2;
 }

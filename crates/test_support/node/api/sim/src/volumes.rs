@@ -128,9 +128,10 @@ impl SimVolumes {
     }
 
     /// The one check that keeps a volume in at most one slot of this worker,
-    /// whichever sandbox the slot belongs to. Nothing else in this table
-    /// relies on it: a slot is found by its sandbox and number, and a detach
-    /// by the attach operation it names.
+    /// whichever sandbox the slot belongs to. A detach that finds no
+    /// attachment asks the same question before it says that the disk is
+    /// out. Nothing else in this table relies on it: a slot is found by its
+    /// sandbox and number, and a detach by the attach operation it names.
     fn already_attached(&self, volume_id: &str) -> bool {
         self.slots
             .keys()
@@ -281,7 +282,8 @@ impl SimVolumes {
             })
         });
         let Some(SimVolumeSlot { slot, mounted, .. }) = found.cloned() else {
-            let disconnected = !self.in_sandbox(&request.sandbox_id, &request.volume_id);
+            // Another sandbox of the worker can hold the disk.
+            let disconnected = !self.already_attached(&request.volume_id);
             return (
                 DetachOutcome::AttachmentNotFound,
                 evidence(disconnected, false),
