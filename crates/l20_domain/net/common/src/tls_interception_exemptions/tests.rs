@@ -105,7 +105,7 @@ fn exact_grants_ignore_unreachable_exemptions_but_reject_conflicting_ones() {
     policy
         .egress
         .allow
-        .push(EgressDestinationV1::Domain("other.test".parse().unwrap()));
+        .push(EgressDestinationV1::Domain("other.test".parse().unwrap()).into());
     assert!(matches!(
         compose_checked(None, Some(policy), None),
         Err(crate::NetworkPolicyProtoError::InvalidEndpoint)
