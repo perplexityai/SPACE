@@ -96,8 +96,10 @@ pub(super) const POOLED_COMMAND_READY_BUDGET: Duration = Duration::from_secs(10)
 pub(super) const ADOPTION_LABEL_TIMEOUT: Duration = Duration::from_secs(5);
 // Planned teardown waits for the exact snapshot upload to become remotely
 // durable before retiring the pod. Full-codec artifacts can outlive the
-// generic node-RPC budget, so this path needs its own outer deadline.
-pub(super) const TEARDOWN_SUSPEND_DURABILITY_BUDGET: Duration = Duration::from_secs(300);
+// generic node-RPC budget, so this path needs its own outer deadline. Upload
+// time grows with the data written to the sandbox's disk: about 90 GB can take
+// more than 5 minutes.
+pub(super) const TEARDOWN_SUSPEND_DURABILITY_BUDGET: Duration = Duration::from_secs(600);
 /// Bound on acknowledging a nonblocking Delete, not on executing cleanup.
 /// sbx-mgr persists admission before replying and its durable executor owns
 /// cleanup independently of the request. A healthy node replies immediately

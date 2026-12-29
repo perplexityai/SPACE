@@ -247,7 +247,7 @@ async fn generation_suspend_timeout_message_names_the_budget() {
     }
     assert_eq!(
         format!("{default:?}"),
-        "300s",
+        "600s",
         "the production suspend budget's rendering"
     );
 }
