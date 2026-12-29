@@ -541,8 +541,24 @@ func (s *spaceTaskService) Create(ctx context.Context, r *taskAPI.CreateTaskRequ
 		return nil, err
 	}
 	if artifactRestore != nil {
+		// A restore-as-new fork creates a brand-new sandbox from an artifact,
+		// so it has no stored node-local policy and must seed net-gateway from
+		// the pod annotation before guest_ready just like cold create.
+		sandboxNetworkPolicy, err := spec.sandboxNetworkPolicy()
+		if err != nil {
+			emitShimStepError("create", "parse_network_policy", "parse_network_policy", err)
+			return nil, status.Errorf(codes.InvalidArgument, "parse sandbox network policy: %v", err)
+		}
+		if len(sandboxNetworkPolicy.Policy.GetEgressForwardRules()) > 0 {
+			err := errors.New(egressForwardRulesNotSupported)
+			emitShimStepError("create", "unsupported_network_policy", "unsupported_network_policy", err)
+			return nil, status.Errorf(codes.InvalidArgument, "parse sandbox network policy: %v", err)
+		}
 		artifactRestore.DiskIoMaxOperationsPerSec = sandboxDiskIOMaxOperationsPerSec
 		artifactRestore.DiskIoMaxBandwidthMibPerSec = sandboxDiskIOMaxBandwidthMiBPerSec
+		artifactRestore.NetworkPolicy = sandboxNetworkPolicy.Policy
+		artifactRestore.NetworkPolicyGeneration = sandboxNetworkPolicy.Generation
+		artifactRestore.NetworkPolicyAuthority = sandboxNetworkPolicy.Authority
 	}
 	if useStartRPC {
 		if requestedSandboxID == nil {
@@ -1520,6 +1536,11 @@ func (s *spaceTaskService) waitForTaskTeardownRelease(
 	}
 	return detach, err
 }
+
+// The refusal for a restore-as-new fork whose policy carries egress forward
+// rules, the same text as EGRESS_FORWARD_RULES_NOT_SUPPORTED in
+// crates/l20_domain/net/common/src/lib.rs.
+const egressForwardRulesNotSupported = "egress.forward_rules is not supported yet"
 
 // The health services naming sandbox-manager capabilities the shim probes
 // for. They mirror ACTIVATION_POLICY_HEALTH_SERVICE and
@@ -2653,6 +2674,9 @@ type egressDestinationJSON struct {
 	CIDR           string `json:"cidr"`
 	Domain         string `json:"domain"`
 	WildcardDomain string `json:"wildcard_domain"`
+	// "443,60000-65535"; absent admits every port. On the wire so does an
+	// empty list, so the shim refuses null and "" and the manager checks bounds.
+	Ports json.RawMessage `json:"ports"`
 }
 
 // networkNamespace returns the network namespace path from the OCI spec, if set.
@@ -3358,12 +3382,40 @@ func parseEgressDestinations(raw []egressDestinationJSON, field string) ([]*netp
 	out := make([]*netpb.EgressDestinationV1, 0, len(raw))
 	for index, destination := range raw {
 		parsed, err := parseEgressDestination(destination)
+		if err == nil && destination.Ports != nil {
+			err = fmt.Errorf("ports are only supported on allow entries")
+			if field == "egress allow" {
+				parsed.Ports, err = parseEgressPorts(destination.Ports)
+			}
+		}
 		if err != nil {
 			return nil, fmt.Errorf("network policy %s[%d]: %w", field, index, err)
 		}
 		out = append(out, parsed)
 	}
 	return out, nil
+}
+
+func parseEgressPorts(raw json.RawMessage) ([]*netpb.Port, error) {
+	var list string
+	if err := json.Unmarshal(raw, &list); err != nil || list == "" {
+		return nil, fmt.Errorf("ports must be a string like \"443,60000-65535\"")
+	}
+	var ports []*netpb.Port
+	for _, item := range strings.Split(list, ",") {
+		lower, upper, isRange := strings.Cut(item, "-")
+		low, lowErr := strconv.ParseUint(strings.TrimSpace(lower), 10, 32)
+		high, highErr := strconv.ParseUint(strings.TrimSpace(upper), 10, 32)
+		switch {
+		case lowErr != nil || (isRange && highErr != nil):
+			return nil, fmt.Errorf("invalid port %q", item)
+		case isRange:
+			ports = append(ports, &netpb.Port{Value: &netpb.Port_Range{Range: &netpb.PortRange{Lower: uint32(low), Upper: uint32(high)}}})
+		default:
+			ports = append(ports, &netpb.Port{Value: &netpb.Port_Port{Port: uint32(low)}})
+		}
+	}
+	return ports, nil
 }
 
 func parseEgressDestination(destination egressDestinationJSON) (*netpb.EgressDestinationV1, error) {

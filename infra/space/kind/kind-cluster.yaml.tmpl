@@ -108,6 +108,7 @@ nodes:
     labels:
       space.pplx.net/node-pool: infra
     extraPortMappings:
+      # @BAZEL_APPLICATION_PORTS@
       - containerPort: 30080
         hostPort: 8080
         listenAddress: 127.0.0.1

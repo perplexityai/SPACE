@@ -90,7 +90,11 @@ struct IdempotencyState {
 
 #[derive(Clone)]
 pub(super) enum IdempotencyRecord {
-    ProcessStarted { process_id: ProcessId },
+    ProcessStarted {
+        instance: Arc<()>,
+        process_id: ProcessId,
+        scope: Option<[u8; 32]>,
+    },
 }
 
 enum StoredIdempotencyRecord {

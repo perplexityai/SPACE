@@ -25,9 +25,15 @@ pub mod launch_admission;
 pub mod metrics;
 pub mod runtime_inventory;
 pub mod selection;
+#[cfg(feature = "host-runtime")]
+pub mod usage_report;
 pub use pplx_space_fs_verity as verity;
 
 pub mod snapshot_files;
+
+pub mod volume_file;
+
+pub mod volume_slot;
 
 pub mod proto {
     tonic::include_proto!("space.node.runtime.v1");

@@ -1,0 +1,39 @@
+load("@rules_python//python:defs.bzl", "py_binary", "py_library")
+load("//bazel:pytest.bzl", "space_py_test")
+
+# Cargo.toml, MODULE.bazel and the Cargo lockfiles cannot load
+# //bazel/core:version.bzl, so this tool regenerates their version literals.
+py_library(
+    name = "sync_workspace_version_lib",
+    srcs = ["sync_workspace_version.py"],
+    imports = ["."],
+)
+
+py_binary(
+    name = "sync_workspace_version",
+    srcs = ["sync_workspace_version.py"],
+)
+
+space_py_test(
+    name = "sync_workspace_version_test",
+    size = "small",
+    srcs = ["sync_workspace_version_test.py"],
+    data = [
+        "//:Cargo.lock",
+        "//:Cargo.toml",
+        "//:MODULE.bazel",
+        "//bazel/core:version.bzl",
+        "//fuzz:Cargo.lock",
+    ],
+    env = {
+        "CARGO_LOCK": "$(rlocationpath //:Cargo.lock)",
+        "CARGO_TOML": "$(rlocationpath //:Cargo.toml)",
+        "FUZZ_CARGO_LOCK": "$(rlocationpath //fuzz:Cargo.lock)",
+        "MODULE_BAZEL": "$(rlocationpath //:MODULE.bazel)",
+        "VERSION_BZL": "$(rlocationpath //bazel/core:version.bzl)",
+    },
+    deps = [
+        ":sync_workspace_version_lib",
+        "@rules_python//python/runfiles",
+    ],
+)

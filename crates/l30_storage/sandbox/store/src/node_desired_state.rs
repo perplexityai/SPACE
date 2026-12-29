@@ -48,6 +48,29 @@ fn merge_guest_config_layers(
     template_default: Option<&GuestConfigV1>,
     sandbox_override: Option<&GuestConfigV1>,
 ) -> GuestConfigV1 {
+    if let Some(config) = sandbox_override.filter(|c| c.has_confinement()) {
+        // A legacy row may still have active grants. Close both independently
+        // of whether this version can deliver the profile.
+        let mut projected = GuestConfigV1 {
+            access: Some(GuestAccessConfigV1 {
+                privilege_elevation: Some(PrivilegeElevation::Disabled),
+                ssh: Some(pplx_space_guest_config::SshAccessPolicy::disabled().into()),
+                ..Default::default()
+            }),
+            confinement: config
+                .confinement
+                .as_ref()
+                .filter(|p| p.is_valid())
+                .cloned(),
+            ..Default::default()
+        };
+        if projected.confinement.is_none() {
+            projected
+                .extra
+                .insert(GuestConfigV1::UNREADABLE_CONFINEMENT.into(), true.into());
+        }
+        return projected;
+    }
     let (privilege_elevation, privilege_elevation_expires_at) =
         if let Some(value) = sandbox_override.and_then(GuestConfigV1::privilege_elevation) {
             (
@@ -193,6 +216,101 @@ mod tests {
                 .map(|config| Json(StoredGuestConfigV1(config))),
             guest_config_generation: Some(generation),
         })
+    }
+
+    #[test]
+    fn confinement_level_requires_current_evidence_at_the_requested_strength() {
+        use pplx_space_guest_config::registry::{
+            ConfinementLevel, ObservedConfinement, ObservedGuestCapabilities,
+        };
+        use pplx_space_guest_config::{ApplyState, SandboxConfinement};
+        let observed = |level, generation| ObservedGuestCapabilities {
+            confinement: Some(ObservedConfinement {
+                generation,
+                service_generation: "guest".into(),
+                level,
+            }),
+            ..ObservedGuestCapabilities::default_hardware_vm_linux()
+        };
+        let mut row = crate::guest_config::SandboxGuestConfigRow {
+            template_config: GuestConfigV1::default(),
+            sandbox_override: Some(GuestConfigV1 {
+                confinement: Some(SandboxConfinement::default()),
+                ..Default::default()
+            }),
+            generation: 3,
+            applied_generation: 3,
+            apply_state: Some(ApplyState::Applied),
+            apply_error: None,
+            service_generation: Some("guest".into()),
+            guest_capabilities: None,
+        };
+        assert_eq!(row.confinement_level(), None);
+        row.guest_capabilities = Some(observed(ConfinementLevel::RpcOnly, 3));
+        assert_eq!(row.confinement_level(), Some(ConfinementLevel::RpcOnly));
+        row.sandbox_override
+            .as_mut()
+            .unwrap()
+            .confinement
+            .as_mut()
+            .unwrap()
+            .minimum_level = ConfinementLevel::ProcessTree;
+        assert_eq!(row.confinement_level(), None);
+        row.guest_capabilities = Some(observed(ConfinementLevel::ProcessTree, 2));
+        assert_eq!(row.confinement_level(), None);
+        row.guest_capabilities = Some(observed(ConfinementLevel::ProcessTree, 3));
+        assert_eq!(row.confinement_level(), Some(ConfinementLevel::ProcessTree));
+        row.apply_state = Some(ApplyState::Failed);
+        assert_eq!(row.confinement_level(), None);
+        row.apply_state = Some(ApplyState::Applied);
+        row.service_generation = Some("replacement".into());
+        assert_eq!(row.confinement_level(), None);
+    }
+
+    #[test]
+    fn unknown_profile_closes_access_in_both_authorization_and_delivery() {
+        let stored: StoredGuestConfigV1 = serde_json::from_value(serde_json::json!({
+            "access": {"privilege_elevation": "enabled", "ssh": {"state": "enabled"}},
+            "confinement": {"future": "x".repeat(4096)}
+        }))
+        .unwrap();
+        let access =
+            resolve_guest_config(PrivilegeElevation::Enabled, None, None, Some(&stored.0)).access;
+        assert_eq!(access.ssh.value, SshAccessPolicy::disabled());
+        assert_eq!(
+            access.privilege_elevation.value,
+            PrivilegeElevation::Disabled
+        );
+        let row = row_with_guest_config(None, Some(stored.0), 3);
+        let wire = serde_json::to_string(&row.guest_config.unwrap()).unwrap();
+        assert!(wire.len() < 256);
+        let config: GuestConfigV1 = serde_json::from_str(&wire).unwrap();
+        assert!(
+            config
+                .extra
+                .contains_key(GuestConfigV1::UNREADABLE_CONFINEMENT)
+        );
+        assert_eq!(
+            config.privilege_elevation(),
+            Some(PrivilegeElevation::Disabled)
+        );
+        assert_eq!(config.ssh(), Some(SshAccessPolicy::disabled()));
+    }
+
+    #[test]
+    fn only_the_sandbox_can_supply_a_confinement_profile() {
+        let config = GuestConfigV1 {
+            confinement: Some(pplx_space_guest_config::SandboxConfinement {
+                execute: vec!["/usr/bin/tool".into()],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let template = row_with_guest_config(Some(config.clone()), None, 0);
+        assert!(template.guest_config.is_none());
+        let row = row_with_guest_config(None, Some(config.clone()), 3);
+        assert_eq!(row.guest_config.unwrap().confinement, config.confinement);
+        assert_eq!(row.guest_config_generation, 3);
     }
 
     #[test]

@@ -153,11 +153,17 @@ fn retained_source_regenerates_after_producer_deletion_and_receives_on_same_file
             .unwrap();
             assert!(if scoped {
                 super::super::cleanup_helpers::neutralize_retained_cache_dir_owned_by_uid(
-                    &root, old_uid,
+                    &root,
+                    old_uid,
+                    &mut super::super::cleanup_helpers::SystemCleanupCommandRunner,
                 )
                 .unwrap()
             } else {
-                super::super::cleanup_helpers::neutralize_retained_cache_dir(&root).unwrap()
+                super::super::cleanup_helpers::neutralize_retained_cache_dir(
+                    &root,
+                    &mut super::super::cleanup_helpers::SystemCleanupCommandRunner,
+                )
+                .unwrap()
             });
             assert_eq!(
                 crate::cache_ownership::first_path_owned_by_uid(&root, old_uid).unwrap(),

@@ -12,6 +12,7 @@ workspace = true
 
 [dependencies]
 futures-util = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 socket2 = { workspace = true }
 thiserror = { workspace = true }
@@ -23,7 +24,11 @@ tracing = { workspace = true }
 url = { workspace = true }
 
 # internal
+pplx-space-execution-spec = { workspace = true }
+pplx-space-guest-config = { workspace = true }
 pplx-space-openshell-protocol = { workspace = true }
+pplx-space-spaced-guest-protocol = { workspace = true }
+pplx-space-template-model = { workspace = true, features = ["serde"] }
 
 [dev-dependencies]
 hyper-util = { workspace = true, features = ["tokio"] }
