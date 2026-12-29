@@ -2,7 +2,7 @@ use std::time::{Duration, Instant};
 
 use pplx_space_accounts::{OrgId, SandboxOwnerSource, UserId};
 use pplx_space_db_test_fixtures::{SEED_ORG_ID, SEED_USER_ID, pg_test_db};
-use pplx_space_postgres_pool::{DbError, DbErrorKind, Executor};
+use pplx_space_postgres_pool::{Db, DbError, DbErrorKind, Executor};
 use pplx_space_public_api::limits::MAX_VOLUME_MIB;
 use pplx_space_sql_locator::sql;
 use pplx_space_test_env::TestResult;
@@ -10,8 +10,9 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::{
-    InsertVolumeError, LiveVolume, NewVolume, VolumeRows, count_expired_volumes, delete_volume,
-    insert_volume, org_volume_rows, prune_expired_volumes, user_volume_rows, volume_by_id,
+    InsertVolumeError, LiveVolume, LockedVolume, NewVolume, VolumeRows, count_expired_volumes,
+    delete_volume, insert_volume, lock_volume_owner, org_volume_rows, prune_expired_volumes,
+    user_volume_rows, volume_by_id,
 };
 
 type StoredVolume = (
@@ -371,30 +372,40 @@ async fn every_verb_expires_a_volume_at_exactly_720_hours() -> TestResult {
         insert_org_with_user(&db.pool, org, user).await?;
     }
 
-    let mut tx = db.pool.begin().await?;
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
     for (volume, org, user, past_expiry_secs, ..) in cases {
-        insert_for(&mut *tx, volume, org, user).await?;
-        backdate(&mut *tx, &[volume], past_expiry_secs).await?;
+        insert_for(&mut tx, volume, org, user).await?;
+        backdate(&mut tx, &[volume], past_expiry_secs).await?;
     }
     let mut expired_by_the_reads = Vec::new();
     for (volume, org, user, _, before, _) in cases {
-        let by_user = user_volume_rows(&mut *tx, UserId::from_uuid(user)).await?;
-        let by_org = org_volume_rows(&mut *tx, OrgId::from_uuid(org)).await?;
+        let by_user = user_volume_rows(&mut tx, UserId::from_uuid(user)).await?;
+        let by_org = org_volume_rows(&mut tx, OrgId::from_uuid(org)).await?;
         assert_eq!((by_user, by_org), (before, before), "volume {volume}");
-        let by_id = volume_by_id(&mut *tx, OrgId::from_uuid(org), volume).await?;
+        let by_id = volume_by_id(&mut tx, OrgId::from_uuid(org), volume).await?;
         assert_eq!(
             by_id.is_some(),
             before == VolumeRows::Live,
+            "volume {volume}"
+        );
+        let locked = lock_volume_owner(&mut tx, OrgId::from_uuid(org), volume).await?;
+        let live = LockedVolume {
+            user_id: UserId::from_uuid(user),
+            free: true,
+        };
+        assert_eq!(
+            locked,
+            (before == VolumeRows::Live).then_some(live),
             "volume {volume}"
         );
         if by_user == VolumeRows::ExpiredOnly {
             expired_by_the_reads.push(volume);
         }
     }
-    assert_eq!(count_expired_volumes(&mut *tx).await?, 2);
+    assert_eq!(count_expired_volumes(&mut tx).await?, 2);
 
-    assert_eq!(prune_expired_volumes(&mut *tx, 10).await?, 2);
-    let left = volume_ids(&mut *tx).await?;
+    assert_eq!(prune_expired_volumes(&mut tx, 10).await?, 2);
+    let left = volume_ids(&mut tx).await?;
     for (volume, ..) in cases {
         assert_eq!(
             left.contains(&volume),
@@ -406,13 +417,13 @@ async fn every_verb_expires_a_volume_at_exactly_720_hours() -> TestResult {
 
     // Only the live row is left: no verb takes it for an expired one.
     for (volume, org, user, _, _, after) in cases {
-        let by_user = user_volume_rows(&mut *tx, UserId::from_uuid(user)).await?;
-        let by_org = org_volume_rows(&mut *tx, OrgId::from_uuid(org)).await?;
+        let by_user = user_volume_rows(&mut tx, UserId::from_uuid(user)).await?;
+        let by_org = org_volume_rows(&mut tx, OrgId::from_uuid(org)).await?;
         assert_eq!((by_user, by_org), (after, after), "volume {volume}");
     }
-    assert_eq!(count_expired_volumes(&mut *tx).await?, 0);
-    assert_eq!(prune_expired_volumes(&mut *tx, 10).await?, 0);
-    assert_eq!(volume_ids(&mut *tx).await?, [id(1)]);
+    assert_eq!(count_expired_volumes(&mut tx).await?, 0);
+    assert_eq!(prune_expired_volumes(&mut tx, 10).await?, 0);
+    assert_eq!(volume_ids(&mut tx).await?, [id(1)]);
     tx.rollback().await?;
     Ok(())
 }
@@ -586,14 +597,48 @@ async fn count_expired_volumes_counts_the_expired_rows_a_pass_left() -> TestResu
     Ok(())
 }
 
-/// The `DELETE` judges the row it deletes, not only the row it selected. A
-/// pass selects an expired volume and waits for a transaction that has
-/// changed the volume's `created_at`; when that commits a live volume, the
-/// pass leaves it. No verb changes `created_at` today, so the test does it
-/// in SQL.
+/// Wait until `holder`, an open transaction or the connection of one, blocks
+/// a lock request of another session: that of the task `waiter`, the only
+/// other session of the test. Each poll takes 10 ms. `Err` when the task
+/// ends first, and at the bound of 30 s; `what` names the task there.
+async fn seen_waiting<C, T>(
+    holder: &mut C,
+    waiter: &tokio::task::JoinHandle<T>,
+    what: &str,
+) -> Result<(), String>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
+    let blocked = sql!(
+        "SELECT EXISTS (
+             SELECT 1 FROM pg_locks
+              WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid))
+         )
+           FROM pg_sleep(0.01)"
+    );
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if waiter.is_finished() {
+            return Err(format!("{what} finished without waiting for the row"));
+        }
+        let waiting = sqlx::query_scalar::<_, bool>(blocked);
+        match waiting.fetch_one((&mut *holder).into_sqlx()).await {
+            Ok(true) => return Ok(()),
+            Ok(false) if Instant::now() < deadline => {}
+            Ok(false) => return Err(format!("{what} was not seen waiting for the row")),
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+}
+
+/// A pass does not wait for a volume whose row another transaction holds,
+/// and it does not delete that volume. Volume 1 is expired, and a
+/// transaction that has changed its `created_at` is open: the pass ends
+/// without waiting and deletes nothing. The transaction rolls back, the
+/// volume is expired as before, and the next pass deletes it. No verb
+/// changes `created_at` today, so the test does it in SQL.
 #[tokio::test]
-async fn prune_expired_volumes_keeps_a_volume_that_stopped_being_expired_while_it_waited()
--> TestResult {
+async fn prune_expired_volumes_passes_over_a_volume_that_another_transaction_holds() -> TestResult {
     let db = pg_test_db().await?;
     insert(&db.pool, id(1)).await?;
     backdate(&db.pool, &[id(1)], HOUR).await?;
@@ -608,41 +653,34 @@ async fn prune_expired_volumes_keeps_a_volume_that_stopped_being_expired_while_i
         .await?;
     let pool = db.pool.clone();
     let pass = tokio::spawn(async move { prune_expired_volumes(&pool, 10).await });
-    // A lock request that the holder blocks. Each poll takes 10 ms.
-    let blocked = sql!(
-        "SELECT EXISTS (
-             SELECT 1 FROM pg_locks
-              WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid))
-         )
-           FROM pg_sleep(0.01)"
-    );
-    let deadline = Instant::now() + Duration::from_secs(30);
-    let seen = loop {
-        if pass.is_finished() {
-            break Err("the pass finished without waiting for the row".to_owned());
-        }
-        let waiting = sqlx::query_scalar::<_, bool>(blocked);
-        match waiting.fetch_one(&mut *holder).await {
-            Ok(true) => break Ok(()),
-            Ok(false) if Instant::now() < deadline => {}
-            Ok(false) => break Err("the pass was not seen waiting for the row".to_owned()),
-            Err(error) => break Err(error.to_string()),
-        }
-    };
+    let seen = seen_waiting(&mut *holder, &pass, "the pass").await;
     // The holder ends before any assert, so a failure leaves no blocked pass.
-    holder.commit().await?;
+    holder.rollback().await?;
     let deleted = pass.await.expect("pass task")?;
-    assert_eq!(seen, Ok(()));
+    assert_eq!(
+        seen,
+        Err("the pass finished without waiting for the row".to_owned())
+    );
     assert_eq!(deleted, 0);
     assert_eq!(volume_ids(&db.pool).await?, [id(1)]);
-    assert_eq!(count_expired_volumes(&db.pool).await?, 0);
+
+    assert_eq!(count_expired_volumes(&db.pool).await?, 1);
+    assert_eq!(prune_expired_volumes(&db.pool, 10).await?, 1);
+    assert!(volume_ids(&db.pool).await?.is_empty());
     Ok(())
 }
 
+/// The issuer of every federated user of these tests.
 const ISSUER: &str = "test-issuer";
 
-/// Insert the organization of the upstream organization `upstream_org`, and
-/// in it the user of the upstream subject `subject`, both of [`ISSUER`].
+/// The issuer of every federated organization of these tests. It is not
+/// [`ISSUER`], so a read that takes the owner's issuer from the organization
+/// row shows. No constraint of the schema makes the two columns equal.
+const ORG_ISSUER: &str = "test-org-issuer";
+
+/// Insert the organization of the upstream organization `upstream_org`, with
+/// the issuer [`ORG_ISSUER`], and in it the user of the upstream subject
+/// `subject`, with the issuer [`ISSUER`].
 async fn insert_federated_org_with_user(
     pool: &sqlx::PgPool,
     (org_id, upstream_org): (Uuid, &str),
@@ -654,7 +692,7 @@ async fn insert_federated_org_with_user(
     ))
     .bind(org_id)
     .bind(format!("federated-test-{org_id}"))
-    .bind(ISSUER)
+    .bind(ORG_ISSUER)
     .bind(upstream_org)
     .execute(pool)
     .await?;
@@ -708,7 +746,9 @@ fn some(text: &str) -> Option<String> {
 /// subject are the user's, and the upstream organization is the
 /// organization's. Two owners share one organization and a third is in
 /// another, so a volume that read another user's subject, or another
-/// organization's id, shows. The first volume has every field set.
+/// organization's id, shows. Each organization has an issuer that its users
+/// do not have, so a volume that read the organization's issuer shows too.
+/// The first volume has every field set.
 #[tokio::test]
 async fn volume_by_id_joins_a_federated_owner_from_its_user_and_its_organization() -> TestResult {
     let db = pg_test_db().await?;
@@ -1027,26 +1067,442 @@ async fn delete_volume_leaves_the_other_volumes_of_the_organization() -> TestRes
     Ok(())
 }
 
-/// [`delete_volume`] does not check the owner of the row it deletes. That
-/// rests on one fact: no statement of this crate, which owns the table,
-/// changes a row after its insert, so the owner that a caller read is the
-/// owner at the delete. This test fails when the production file gains an
-/// `UPDATE` of `volumes`, or an upsert. A verb that changes `user_id` or
-/// `org_id` must then lock the row, and the delete must check the owner
-/// under that lock.
-///
-/// The test does not see a statement in another crate, a statement built
-/// at run time, or a second production file of this crate.
-#[test]
-fn the_store_changes_no_volume_after_its_insert() {
-    let words: Vec<&str> = include_str!("lib.rs")
+/// The lock reads the owner of the row that has the id and the
+/// organization. With the organization of another row, and with an id that
+/// no row has, it reads nothing, as [`delete_volume`] deletes nothing there.
+/// For an expired row:
+/// [`every_verb_expires_a_volume_at_exactly_720_hours`]. For a volume that
+/// is not free:
+/// [`lock_volume_owner_reads_a_row_that_is_not_available_as_not_free`].
+#[tokio::test]
+async fn lock_volume_owner_reads_the_user_of_the_row_of_the_organization() -> TestResult {
+    let db = pg_test_db().await?;
+    let seed_org = OrgId::from_uuid(SEED_ORG_ID);
+    let (org, user) = (id(101), id(201));
+    insert_org_with_user(&db.pool, org, user).await?;
+    insert(&db.pool, vol(1)).await?;
+    insert_for(&db.pool, vol(2), org, user).await?;
+    let org = OrgId::from_uuid(org);
+
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
+    for (org, volume, owner) in [
+        (seed_org, vol(1), Some(UserId::from_uuid(SEED_USER_ID))),
+        (org, vol(2), Some(UserId::from_uuid(user))),
+        (seed_org, vol(2), None),
+        (org, vol(1), None),
+        (seed_org, vol(9), None),
+    ] {
+        let locked = lock_volume_owner(&mut tx, org, volume).await?;
+        let owner = owner.map(|user_id| LockedVolume {
+            user_id,
+            free: true,
+        });
+        assert_eq!(locked, owner, "{org:?} {volume}");
+    }
+    tx.rollback().await?;
+    Ok(())
+}
+
+/// Insert the row of the sandbox that the tests of the lock bind a volume to
+/// and mount it in. A bound volume names a sandbox that has its row.
+async fn insert_the_bound_sandbox(pool: &sqlx::PgPool) -> TestResult {
+    crate::in_use_tests::insert_sandbox(pool, id(900), SEED_ORG_ID, SEED_USER_ID).await
+}
+
+/// Give `volume` the bind state `state`, with a sandbox and, for
+/// `failed_bound`, a failure reason, as the two CHECK constraints of the
+/// table ask. `available` takes the sandbox and the reason away. No verb
+/// changes `bind_state` today, so the tests do it in SQL.
+async fn set_bind_state(executor: impl Executor<'_>, volume: Uuid, state: &str) -> TestResult {
+    let sandbox = (state != "available").then(|| id(900));
+    let reason = (state == "failed_bound").then_some("mount_failed");
+    let update = sqlx::query(sql!(
+        "UPDATE volumes SET bind_state = $2, bound_sandbox_id = $3, failure_reason = $4
+          WHERE id = $1"
+    ));
+    let update = update.bind(volume).bind(state).bind(sandbox).bind(reason);
+    let done = update.execute(executor.into_sqlx()).await?;
+    assert_eq!(done.rows_affected(), 1);
+    Ok(())
+}
+
+/// The lock reads whether the volume is free. To the database a volume is
+/// `available` or it is not: a row with any other word, here the three that
+/// the API has and one that it does not have, with the sandbox that the
+/// table asks for such a row, reads as not free. The lock returns such a
+/// row with its owner and holds it, so the caller can tell a volume in use
+/// from one that is not there. Available again, the row reads as free. For
+/// each of the three conditions alone:
+/// [`lock_volume_owner_reads_free_only_when_each_of_the_three_holds`].
+#[tokio::test]
+async fn lock_volume_owner_reads_a_row_that_is_not_available_as_not_free() -> TestResult {
+    let db = pg_test_db().await?;
+    insert_the_bound_sandbox(&db.pool).await?;
+    let org = OrgId::from_uuid(SEED_ORG_ID);
+    let user_id = UserId::from_uuid(SEED_USER_ID);
+    insert(&db.pool, vol(1)).await?;
+    insert(&db.pool, vol(2)).await?;
+
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
+    for state in ["attaching", "attached", "failed_bound", "a_later_word"] {
+        set_bind_state(&mut tx, vol(1), state).await?;
+        let locked = lock_volume_owner(&mut tx, org, vol(1)).await?;
+        let in_use = LockedVolume {
+            user_id,
+            free: false,
+        };
+        assert_eq!(locked, Some(in_use), "{state}");
+        let beside = lock_volume_owner(&mut tx, org, vol(2)).await?;
+        assert_eq!(beside.map(|row| row.free), Some(true), "{state}");
+    }
+    set_bind_state(&mut tx, vol(1), "available").await?;
+    let locked = lock_volume_owner(&mut tx, org, vol(1)).await?;
+    assert_eq!(locked.map(|row| row.free), Some(true));
+    tx.rollback().await?;
+    Ok(())
+}
+
+/// Take from the test's database the two constraints that make the three
+/// facts of a volume in use agree: the CHECK that a row has a sandbox if and
+/// only if its word is not `available`, and the foreign key that gives a
+/// mount row the sandbox of its volume. Without them a test can set one of
+/// the three alone.
+async fn drop_the_constraints_of_a_bound_volume(pool: &sqlx::PgPool) -> TestResult {
+    for statement in [
+        sql!("ALTER TABLE volumes DROP CONSTRAINT volumes_bound_sandbox_id_check"),
+        sql!(
+            "ALTER TABLE volume_mounts
+              DROP CONSTRAINT volume_mounts_volume_id_sandbox_id_fkey"
+        ),
+    ] {
+        sqlx::query(statement).execute(pool).await?;
+    }
+    Ok(())
+}
+
+/// Insert a mount row of `volume`, a volume of the seed org, at `path` in
+/// one sandbox. A sandbox has one mount at a path, so each row of a test
+/// has a path of its own.
+async fn insert_mount(executor: impl Executor<'_>, volume: Uuid, path: &str) -> TestResult {
+    sqlx::query(sql!(
+        "INSERT INTO volume_mounts (volume_id, org_id, sandbox_id, path, access, operation_id)
+         VALUES ($1, $2, $3, $4, 'write', $5)"
+    ))
+    .bind(volume)
+    .bind(SEED_ORG_ID)
+    .bind(id(900))
+    .bind(path)
+    .bind(id(901))
+    .execute(executor.into_sqlx())
+    .await?;
+    Ok(())
+}
+
+/// The lock reads a volume as free only when all three hold: the word is
+/// `available`, the row names no sandbox, and no mount row names the volume.
+/// The constraints of the tables make the three agree, so the test takes
+/// two of them away and sets each of the three alone: a word that is not
+/// `available`, a sandbox, a mount row. Each of those volumes is not free.
+/// So is one with all three. A volume with none of them is free.
+#[tokio::test]
+async fn lock_volume_owner_reads_free_only_when_each_of_the_three_holds() -> TestResult {
+    let db = pg_test_db().await?;
+    insert_the_bound_sandbox(&db.pool).await?;
+    drop_the_constraints_of_a_bound_volume(&db.pool).await?;
+    let org = OrgId::from_uuid(SEED_ORG_ID);
+    for n in 1..=5 {
+        insert(&db.pool, vol(n)).await?;
+    }
+    for (statement, volumes) in [
+        (
+            sql!("UPDATE volumes SET bind_state = 'attached' WHERE id = ANY($1)"),
+            [vol(1), vol(4)],
+        ),
+        (
+            sql!("UPDATE volumes SET bound_sandbox_id = $2 WHERE id = ANY($1)"),
+            [vol(2), vol(4)],
+        ),
+    ] {
+        let update = sqlx::query(statement).bind(volumes.as_slice());
+        let done = update.bind(id(900)).execute(&db.pool).await?;
+        assert_eq!(done.rows_affected(), 2);
+    }
+    insert_mount(&db.pool, vol(3), "/three").await?;
+    insert_mount(&db.pool, vol(4), "/four").await?;
+
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
+    for (volume, free, what) in [
+        (vol(1), false, "the word alone"),
+        (vol(2), false, "the sandbox alone"),
+        (vol(3), false, "a mount row alone"),
+        (vol(4), false, "all three"),
+        (vol(5), true, "none of the three"),
+    ] {
+        let locked = lock_volume_owner(&mut tx, org, volume).await?;
+        assert_eq!(locked.map(|row| row.free), Some(free), "{what}");
+    }
+    tx.rollback().await?;
+    Ok(())
+}
+
+/// The lock holds the row to the end of its transaction. A second
+/// connection that gives the row another `user_id` waits for it. The
+/// transaction then deletes the row and commits, and the write of the second
+/// connection finds no row. No verb changes `user_id` today, so the test
+/// does it in SQL.
+#[tokio::test]
+async fn lock_volume_owner_makes_a_write_of_a_second_connection_wait_for_its_transaction()
+-> TestResult {
+    let db = pg_test_db().await?;
+    let org = OrgId::from_uuid(SEED_ORG_ID);
+    let other = id(202);
+    insert_user(&db.pool, SEED_ORG_ID, other).await?;
+    insert(&db.pool, vol(1)).await?;
+
+    // The delete has one of the pool's two connections and the writer the
+    // other, so the polls run on the delete's.
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
+    let locked = lock_volume_owner(&mut tx, org, vol(1)).await?;
+    let pool = db.pool.clone();
+    let writer = tokio::spawn(async move {
+        sqlx::query(sql!("UPDATE volumes SET user_id = $2 WHERE id = $1"))
+            .bind(vol(1))
+            .bind(other)
+            .execute(&pool)
+            .await
+    });
+    let seen = seen_waiting(&mut tx, &writer, "the writer").await;
+    let deleted = delete_volume(&mut tx, org, vol(1)).await;
+    // The transaction ends before any assert, so a failure leaves no blocked writer.
+    tx.commit().await?;
+    let written = writer.await.expect("writer task")?;
+    let owner = locked.map(|row| row.user_id);
+    assert_eq!(owner, Some(UserId::from_uuid(SEED_USER_ID)));
+    assert_eq!(seen, Ok(()));
+    assert!(deleted?);
+    assert_eq!(written.rows_affected(), 0);
+    assert!(volume_ids(&db.pool).await?.is_empty());
+    Ok(())
+}
+
+/// The lock waits for a transaction that holds the row, and then reads the
+/// row as that transaction left it. A writer gives the row another `user_id`
+/// and another `bind_state` and commits while the lock waits: the lock
+/// returns the new owner and the new state, not those of the row as it was
+/// when the lock asked. No verb changes either column today, so the test
+/// does it in SQL.
+#[tokio::test]
+async fn lock_volume_owner_reads_the_owner_that_a_writer_committed_while_it_waited() -> TestResult {
+    let db = pg_test_db().await?;
+    insert_the_bound_sandbox(&db.pool).await?;
+    let org = OrgId::from_uuid(SEED_ORG_ID);
+    let other = id(202);
+    insert_user(&db.pool, SEED_ORG_ID, other).await?;
+    insert(&db.pool, vol(1)).await?;
+
+    // The writer has one of the pool's two connections and the lock the
+    // other, so the polls run on the writer's.
+    let mut writer = db.pool.begin().await?;
+    sqlx::query(sql!("UPDATE volumes SET user_id = $2 WHERE id = $1"))
+        .bind(vol(1))
+        .bind(other)
+        .execute(&mut *writer)
+        .await?;
+    set_bind_state(&mut *writer, vol(1), "attached").await?;
+    let db_of_the_lock = Db::from(db.pool.clone());
+    let lock = tokio::spawn(async move {
+        let mut tx = db_of_the_lock.begin().await?;
+        let locked = lock_volume_owner(&mut tx, org, vol(1)).await?;
+        tx.rollback().await?;
+        Ok::<_, DbError>(locked)
+    });
+    let seen = seen_waiting(&mut *writer, &lock, "the lock").await;
+    // The writer ends before any assert, so a failure leaves no blocked lock.
+    writer.commit().await?;
+    let locked = lock.await.expect("lock task")?;
+    assert_eq!(seen, Ok(()));
+    let moved_and_bound = LockedVolume {
+        user_id: UserId::from_uuid(other),
+        free: false,
+    };
+    assert_eq!(locked, Some(moved_and_bound));
+    Ok(())
+}
+
+/// The lock reads the mount rows after it has the row, not as they were when
+/// it asked. A writer inserts a mount row of the volume and commits while
+/// the lock waits: the insert holds a key-share lock on the volume row for
+/// its foreign key, which is what the lock waits for. The lock then reads
+/// the volume as not free. The row itself still says `available` with no
+/// sandbox: the test takes away the constraint that would refuse that, so
+/// the mount row is all that says the volume is in use. One statement that
+/// locks the row and reads the mount rows would read it as free.
+#[tokio::test]
+async fn lock_volume_owner_reads_a_mount_row_that_a_writer_committed_while_it_waited() -> TestResult
+{
+    let db = pg_test_db().await?;
+    insert_the_bound_sandbox(&db.pool).await?;
+    drop_the_constraints_of_a_bound_volume(&db.pool).await?;
+    let org = OrgId::from_uuid(SEED_ORG_ID);
+    insert(&db.pool, vol(1)).await?;
+
+    // The writer has one of the pool's two connections and the lock the
+    // other, so the polls run on the writer's.
+    let mut writer = db.pool.begin().await?;
+    insert_mount(&mut *writer, vol(1), "/data").await?;
+    let db_of_the_lock = Db::from(db.pool.clone());
+    let lock = tokio::spawn(async move {
+        let mut tx = db_of_the_lock.begin().await?;
+        let locked = lock_volume_owner(&mut tx, org, vol(1)).await?;
+        tx.rollback().await?;
+        Ok::<_, DbError>(locked)
+    });
+    let seen = seen_waiting(&mut *writer, &lock, "the lock").await;
+    // The writer ends before any assert, so a failure leaves no blocked lock.
+    writer.commit().await?;
+    let locked = lock.await.expect("lock task")?;
+    assert_eq!(seen, Ok(()));
+    let mounted = LockedVolume {
+        user_id: UserId::from_uuid(SEED_USER_ID),
+        free: false,
+    };
+    assert_eq!(locked, Some(mounted));
+    let row = sqlx::query_as::<_, (String, Option<Uuid>)>(sql!(
+        "SELECT bind_state, bound_sandbox_id FROM volumes WHERE id = $1"
+    ));
+    let row = row.bind(vol(1)).fetch_one(&db.pool).await?;
+    assert_eq!(row, ("available".to_owned(), None));
+    Ok(())
+}
+
+/// The words of `source` in lowercase, with one space between them. A line
+/// that starts with `//` is left out.
+fn code_words(source: &str) -> String {
+    let words: Vec<&str> = source
         .lines()
         .filter(|line| !line.trim_start().starts_with("//"))
         .flat_map(str::split_whitespace)
         .collect();
-    let code = words.join(" ").to_ascii_lowercase();
-    // The scan sees the statements: the table's two deletes are in it.
+    words.join(" ").to_ascii_lowercase()
+}
+
+/// Whether `rest`, the text after `update` and a space, starts with the
+/// table `volumes`: `only` and a space or not, and then a word, up to the
+/// next space, that has `volumes` as a whole name in it. A name is a run of
+/// ASCII letters, digits and `_`. Every other character ends a name.
+fn names_volumes(rest: &str) -> bool {
+    let rest = rest.strip_prefix("only ").unwrap_or(rest);
+    let table = rest.split(' ').next().unwrap_or_default();
+    table
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .any(|name| name == "volumes")
+}
+
+/// How many times `code`, the output of [`code_words`], has an `UPDATE` of
+/// the table `volumes`.
+fn updates_of_volumes(code: &str) -> usize {
+    code.split("update ")
+        .skip(1)
+        .filter(|rest| names_volumes(rest))
+        .count()
+}
+
+/// No statement of this crate, which owns the table, changes a row after
+/// its insert, so a row keeps the owner that a caller read with
+/// [`volume_by_id`], which takes no lock. This test guards that: it fails
+/// when the production file gains an `UPDATE` of `volumes`, or an upsert.
+/// A delete does not rest on it. A caller that lets only the owner delete
+/// reads the owner again under the row lock of [`lock_volume_owner`], in
+/// the transaction of the delete.
+///
+/// The test reads one file as text: it is a guard, not a proof. What it
+/// does, and what it does not see:
+/// - It reads `lib.rs` of this crate, as the file is at the build. It does
+///   not see a statement in another crate, in a migration or in a second
+///   production file of this crate. It does not see a verb or a table name
+///   that is not in the text of the file, as one that a variable holds.
+/// - It reads the text of the file and not the value of a string. An escape
+///   in a string, such as `\n`, is a `\` and a letter for the test, and it
+///   is not white space. A name that the file writes in parts or with an
+///   escape in it, as `vol\u{75}mes`, is not seen.
+/// - [`code_words`] leaves out a line that starts with `//`. A comment
+///   after code on the same line stays, and so does a `/* */` comment: an
+///   `UPDATE` of the table that is only named there fails the test.
+/// - The count of `delete from volumes` must be 2, the table's two deletes.
+///   That shows that the scan sees the statements. A third one fails the
+///   test until the count changes. A delete in another spelling, as with a
+///   schema, is not counted. A delete from a table whose name starts with
+///   `volumes` is counted.
+/// - [`updates_of_volumes`] finds `update` and white space, then `only` and
+///   white space or not, and takes the next word, up to the next white
+///   space. It counts the word when `volumes` is a whole name in it. A name
+///   is a run of ASCII letters, digits and `_`. Every other character ends
+///   a name, also `$` and a letter that is not ASCII. So the name is alone
+///   or after a schema and a `.`, in quotes or in parentheses or not, in
+///   upper or lower case, on one line or on more. The text after the name
+///   can start with no white space: with `;`, with `,`, with a comment or
+///   with an escape, as in `volumes;`, `volumes/*` and `volumes\n`.
+/// - It also counts a word with the name in it when the table of the
+///   update is another one, as in `volumes.old`, `old,volumes` and
+///   `volumes$old`. It does not count a longer name, as `volumes_copy` and
+///   `my_volumes`.
+/// - It does not find the table when `update` has no white space after it,
+///   as in `UPDATE"volumes"` and `UPDATE\nvolumes`. It does not find it
+///   when the name is not in the next word, as after a comment with white
+///   space in it or after it, after `(` and a space, with a space beside
+///   the `.`, after a `\` at the end of a line of a string, or in a second
+///   string, as in `"UPDATE ", "volumes"`. It does not find it when an
+///   escape that ends in a letter or a digit, as `\n`, `\t` or `\r`, is
+///   right before the name, as in `ONLY\nvolumes`: the name there is
+///   `nvolumes`. It does not find a `MERGE`.
+/// - The count of `do update` must be 0: an upsert, of any table. It does
+///   not see an upsert where the text between `do` and `update` is more
+///   than white space: an escape, a comment, or a `\` at the end of a line
+///   of a string.
+#[test]
+fn the_store_changes_no_volume_after_its_insert() {
+    let code = code_words(include_str!("lib.rs"));
     assert_eq!(code.matches("delete from volumes").count(), 2);
-    assert_eq!(code.matches("update volumes").count(), 0);
+    assert_eq!(updates_of_volumes(&code), 0);
     assert_eq!(code.matches("do update").count(), 0);
+
+    // The scan itself: it finds one update of the table in each of the
+    // first six statements, and none in the other four.
+    for (statement, updates) in [
+        ("UPDATE volumes SET user_id = $1", 1),
+        ("UPDATE public.volumes SET user_id = $1", 1),
+        ("UPDATE ONLY volumes SET user_id = $1", 1),
+        ("update only\n  public.volumes v\n set org_id = $1", 1),
+        ("UPDATE \"public\".\"volumes\" SET user_id = $1", 1),
+        ("UPDATE ONLY (volumes) SET user_id = $1", 1),
+        ("UPDATE users SET display_name = $1", 0),
+        ("UPDATE volumes_copy SET user_id = $1", 0),
+        ("SELECT id FROM volumes WHERE id = $1 FOR UPDATE", 0),
+        ("DELETE FROM volumes WHERE id = $1", 0),
+    ] {
+        let found = updates_of_volumes(&code_words(statement));
+        assert_eq!(found, updates, "{statement}");
+    }
+
+    // The same scan on text as a source file has it. In the raw strings an
+    // escape is a `\` and a letter, as `include_str!` gives it, and it is
+    // not white space. The name ends at the `\`, and at every other
+    // character that is not of a name: nine statements with an update of
+    // the table, and two without one.
+    for (source, updates) in [
+        (r"UPDATE volumes\nSET user_id = $1 WHERE id = $2", 1),
+        (r"UPDATE volumes\tSET user_id = $1", 1),
+        (r"UPDATE volumes\r\nSET user_id = $1", 1),
+        (r"UPDATE ONLY public.volumes\nSET user_id = $1", 1),
+        (r#"UPDATE \"public\".\"volumes\"\nSET user_id = $1"#, 1),
+        (r"UPDATE volumes--owner\nSET user_id = $1", 1),
+        ("UPDATE volumes/*owner*/SET user_id = $1", 1),
+        ("UPDATE volumes;SELECT 1", 1),
+        ("UPDATE volumes,users SET user_id = $1", 1),
+        (r"UPDATE volumes_copy\nSET user_id = $1", 0),
+        (r"UPDATE users\nSET display_name = $1", 0),
+    ] {
+        let found = updates_of_volumes(&code_words(source));
+        assert_eq!(found, updates, "{source}");
+    }
 }

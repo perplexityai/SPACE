@@ -12,6 +12,7 @@ const GUEST_CAPABILITY_METADATA: &str = "space-guest-capability";
 pub enum GuestCapability {
     PlatformOperations,
     InteractiveProcessControl,
+    VolumeMount,
 }
 
 impl GuestCapability {
@@ -19,6 +20,7 @@ impl GuestCapability {
         match self {
             Self::PlatformOperations => "platform_operations",
             Self::InteractiveProcessControl => "interactive_process_control",
+            Self::VolumeMount => "volume_mount",
         }
     }
 }
@@ -36,6 +38,7 @@ impl std::str::FromStr for GuestCapability {
         Ok(match value {
             "platform_operations" => Self::PlatformOperations,
             "interactive_process_control" => Self::InteractiveProcessControl,
+            "volume_mount" => Self::VolumeMount,
             _ => {
                 return Err(GuestCapabilityParseError {
                     value: value.to_owned(),

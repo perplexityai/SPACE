@@ -898,8 +898,8 @@ async fn ranged_download(fault: BodyFault, faults: usize) -> RangedDownload {
     .await;
     let recorder = Arc::new(Recorder::default());
     // The SDK only starts the grace period once its fixed one-second window
-    // has seen no bytes, so a short grace cannot cut a healthy chunk, which
-    // finishes in milliseconds; it only shortens the stalled case.
+    // has seen no bytes. On a paused clock that time passes only while every
+    // task is idle, so a slow machine cannot get a healthy chunk cut.
     let mut store = store(
         S3Timeouts::resolve(|_| None),
         Duration::from_millis(100),
@@ -924,7 +924,7 @@ async fn ranged_download(fault: BodyFault, faults: usize) -> RangedDownload {
 #[rstest::rstest]
 #[case::truncated(BodyFault::Truncate, S3AttemptFailureKind::Io)]
 #[case::stalled(BodyFault::Stall, S3AttemptFailureKind::StalledStream)]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn ranged_download_retries_a_chunk_whose_body_fails_once(
     #[case] fault: BodyFault,
     #[case] kind: S3AttemptFailureKind,
@@ -956,7 +956,7 @@ async fn ranged_download_retries_a_chunk_whose_body_fails_once(
     assert_eq!(recoveries[0].1.attempts, 2, "{fault:?}");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn ranged_download_fails_after_three_chunk_body_failures() {
     let download = ranged_download(BodyFault::Truncate, usize::MAX).await;
 

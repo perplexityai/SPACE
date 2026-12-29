@@ -322,3 +322,11 @@ pub struct ublk_params {
 
 #[cfg(test)]
 mod tests;
+
+/// The plain functions of `examples/gen_expected.rs`, taken in for their tests
+/// only: a normal build of the library compiles none of them.
+#[cfg(test)]
+mod generator;
+
+#[cfg(test)]
+mod generator_tests;

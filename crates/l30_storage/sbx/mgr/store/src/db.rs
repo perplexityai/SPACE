@@ -149,6 +149,7 @@ pub mod read {
     mod eviction;
     mod local_artifact;
     mod open_activation;
+    mod running_execution;
     mod runtime_upgrade;
     mod sandbox;
     mod sandbox_view;
@@ -159,6 +160,7 @@ pub mod read {
     pub use eviction::*;
     pub use local_artifact::*;
     pub use open_activation::*;
+    pub use running_execution::*;
     pub use runtime_upgrade::*;
     pub use sandbox::*;
     pub use sandbox_view::*;
@@ -186,6 +188,7 @@ pub mod scan {
     mod quarantine_recovery;
     mod resolve_selector;
     mod rowless_restore_scopes;
+    mod running_executions;
     mod sandbox_pages;
     mod status_entered;
     mod teardown_owned_suspending;
@@ -204,6 +207,7 @@ pub mod scan {
     pub use quarantine_recovery::*;
     pub use resolve_selector::*;
     pub use rowless_restore_scopes::*;
+    pub use running_executions::*;
     pub use sandbox_pages::*;
     pub use status_entered::*;
     pub use teardown_owned_suspending::*;

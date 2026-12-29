@@ -63,6 +63,21 @@ server:
   # server does, so contention shows up in Kind's logs.
   logLockWaits: "on"
 
+# Probe cadence. Tilt starts space-db-migrate, and through it the API, once
+# this pod is Ready, which happens only at the first passing readiness probe
+# after the startup probe passes, so the period is bring-up time. This chart
+# runs only on the Kind bench. The budgets are unchanged from the earlier 5 s
+# probes: 65 x 1 s of startup (13 x 5 s, which spans the old first liveness
+# restart window of 30 s + 2 x 15 s) and an unready window of 8 x 2 s (the
+# kubelet default 3 x 5 s, rounded up). Readiness execs pg_isready for the
+# whole run, so it probes every 2 s rather than every second.
+startupProbe:
+  periodSeconds: 1
+  failureThreshold: 65
+readinessProbe:
+  periodSeconds: 2
+  failureThreshold: 8
+
 # Scheduling priority (infra/space/kind/manifests/priorityclasses.yaml).
 priorityClassName: space-control-plane
 
