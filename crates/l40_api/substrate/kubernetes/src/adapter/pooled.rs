@@ -6,6 +6,7 @@ use super::*;
 use crate::SandboxPodKey;
 use pplx_space_execution_spec::EnvironmentReference;
 use pplx_space_net_common::{EffectiveNetworkPolicyRef, EffectiveNetworkPolicyRefScope};
+use pplx_space_policy_authority::expected_cluster_policy_ref;
 use pplx_space_substrate_placement::environment_placement::{
     BoundEnvironmentError, pool_pod_environment,
 };
@@ -489,27 +490,60 @@ impl KubernetesSubstrate {
                     "pooled sandbox returned an undecodable effective network policy: {err}"
                 ))
             })?;
-        if confirmed_effective_policy.as_ref() != Some(&effective_policy) {
+        // A skipped update leaves the row's policy in force. When that is a
+        // cluster override at a higher generation than the one sent, it was
+        // written after this request read the sandbox's policy, so it stands.
+        let keeps_newer_override = set_policy_response.apply_decision
+            == pplx_space_net_common::proto::NetworkPolicyApplyDecision::Skip as i32
+            && !set_policy_response.inherited
+            && set_policy_response.authority
+                == pplx_space_policy_authority::PolicyAuthority::Cluster.as_proto_i32()
+            && set_policy_response.effective_generation > network_policy_generation;
+        // Either way the reply has to carry the policy in force.
+        let Some(installed_policy) = confirmed_effective_policy
+            .as_ref()
+            .filter(|confirmed| keeps_newer_override || *confirmed == &effective_policy)
+        else {
             return Err(ControllerError::service_unavailable(
                 "pooled sandbox gateway confirmed a network policy that differs from the \
                  request-resolved policy (sbx-mgr template cache may be stale); rolling back",
             ));
-        }
+        };
         // With a reference, the gateway must also have installed the policy it
-        // names, or its owner's later generation. The value check above still
-        // decides whether a later generation is the request's policy.
-        if let Some(reference) = expected_network_policy_ref.as_ref()
+        // names, or its owner's later generation with the same content. A
+        // newer override that stands is checked against its own reference
+        // instead of the request's.
+        let installed_reference = if keeps_newer_override {
+            expected_cluster_policy_ref(
+                self.k8s.guarded_cluster_policy_writes,
+                EffectiveNetworkPolicyRefScope::Sandbox,
+                &claim.sandbox_id.to_string(),
+                set_policy_response.effective_generation,
+                installed_policy,
+            )
+        } else {
+            expected_network_policy_ref.clone()
+        };
+        if let Some(expected) = installed_reference.as_ref()
             && !adopted_policy_ref_confirmed(
-                reference,
+                expected,
                 &set_policy_response.applied_policy_ref,
-                &effective_policy,
+                installed_policy,
             )
         {
-            return Err(ControllerError::service_unavailable(format!(
-                "pooled sandbox gateway installed network policy {:?}, not {reference} or a later \
-                 generation of it; rolling back",
-                set_policy_response.applied_policy_ref
-            )));
+            tracing::warn!(
+                sandbox_id = %sandbox_id,
+                pod_name = %claim.pod_name,
+                %expected,
+                installed = %set_policy_response.applied_policy_ref,
+                "pool adoption: the gateway installed another network policy reference"
+            );
+            // The references hold a template's name, and retries are decided
+            // by the error's text, so they are only logged.
+            return Err(ControllerError::service_unavailable(
+                "pooled sandbox gateway installed a network policy other than the one its \
+                 reference names; rolling back",
+            ));
         }
 
         // Patch the pod's network-policy annotations so that if sbx-mgr ever
@@ -518,12 +552,12 @@ impl KubernetesSubstrate {
         //
         // K8s pool pods have no network-policy annotation at creation time (the
         // pool pod builder uses SandboxPodRequest::Pooled which omits the runtime
-        // annotation block). An explicit override is always written. Template
-        // inheritance is written only when the policy has a reference, and then
-        // as a cold inheriting pod carries it: the template's policy at
-        // generation 0 with the template's reference
-        // ([`adopted_network_policy_annotations`]). sbx-mgr takes that as a seed
-        // below the sandbox's own lineage, not as the sandbox's override:
+        // annotation block). An explicit override is written once applied, not
+        // when the row kept a newer one. Template inheritance is written only
+        // when the policy has a reference, and then as a cold inheriting pod
+        // carries it: the template's policy at generation 0 with the template's
+        // reference ([`adopted_network_policy_annotations`]). sbx-mgr takes that
+        // as a seed below the sandbox's own lineage, not as its override:
         // node-ctl applies inheritance whenever sbx-mgr reports the sandbox as
         // not inheriting (`sandbox_policy_needs_apply`), at the sandbox's own
         // generation, never below 1, which replaces the seed
@@ -534,11 +568,13 @@ impl KubernetesSubstrate {
         // DB already holds the correct policy from the preceding
         // set_sandbox_network_policy call. The patch names the claimed Pod's
         // UID, so it changes no other Pod; a claim without one sends none.
-        if let Some(expected_network_policy_ref) = adopted_network_policy_annotations(
-            override_policy.is_some(),
-            expected_network_policy_ref.as_ref(),
-            &set_policy_response,
-        ) && let Some(pod_uid) = claim.pod_uid.as_ref()
+        if !keeps_newer_override
+            && let Some(expected_network_policy_ref) = adopted_network_policy_annotations(
+                override_policy.is_some(),
+                expected_network_policy_ref.as_ref(),
+                &set_policy_response,
+            )
+            && let Some(pod_uid) = claim.pod_uid.as_ref()
         {
             use kube::api::{Patch, PatchParams};
             match serde_json::to_string(&effective_policy) {
@@ -561,7 +597,12 @@ impl KubernetesSubstrate {
                     let patch = adopted_network_policy_patch(
                         pod_uid,
                         policy_json,
-                        network_policy_generation,
+                        // As on a cold pod, an inherited policy is a seed.
+                        if inherit_template {
+                            0
+                        } else {
+                            network_policy_generation
+                        },
                         authority,
                         expected_network_policy_ref,
                     );
@@ -763,10 +804,10 @@ pub(crate) fn adopted_set_network_policy_request(
 
 /// Whether the reference a confirmed adoption reports installed, `applied`,
 /// confirms `expected`: it is `expected`, or names the same owner's policy at
-/// a later generation. A gateway that doesn't check a pulled policy against
-/// its reference's digest reports none; that confirms a policy without
-/// forward rules, whose value the caller has already compared, and not one
-/// with forward rules.
+/// a later generation with the same content. A gateway that doesn't check a
+/// pulled policy against its reference's digest reports none; that confirms a
+/// policy without forward rules, whose value the caller has already compared,
+/// and not one with forward rules.
 pub(crate) fn adopted_policy_ref_confirmed(
     expected: &EffectiveNetworkPolicyRef,
     applied: &str,
@@ -777,7 +818,7 @@ pub(crate) fn adopted_policy_ref_confirmed(
     }
     applied
         .parse::<EffectiveNetworkPolicyRef>()
-        .is_ok_and(|applied| applied.meets(expected))
+        .is_ok_and(|applied| applied.meets(expected) && applied.sha256() == expected.sha256())
 }
 
 /// Whether `reference` names a policy of `template`.
