@@ -94,13 +94,15 @@ class WorkerLayersTest(unittest.TestCase):
                         "./usr/share/doc/iproute2-extra",
                     ],
                 )
+                self.assertTrue(tf.getmember("./usr/share/doc").isdir())
+                self.assertTrue(tf.getmember("./usr/share/doc/iproute2").isdir())
                 self.assertEqual(
                     tf.extractfile("./usr/share/doc/iproute2/copyright").read(),
                     b"license text",
                 )
-                self.assertEqual(
-                    tf.getmember("./usr/share/doc/iproute2-extra").linkname, "iproute2"
-                )
+                doc_link = tf.getmember("./usr/share/doc/iproute2-extra")
+                self.assertTrue(doc_link.issym())
+                self.assertEqual(doc_link.linkname, "iproute2")
                 self.assertNotIn("./usr/share/man/man8/ip.8.gz", names)
                 self.assertEqual(tf.extractfile("./usr/bin/ip").read(), b"elf-bytes")
                 self.assertEqual(tf.getmember("./usr/sbin/ip").linkname, "/bin/ip")

@@ -377,7 +377,9 @@ class VerifySeedRootfsTest(unittest.TestCase):
             [
                 path
                 for path, member in docs.items()
-                if not re.fullmatch(r"/usr/share/doc/[^/]+/(copyright|NOTICE[^/]*)", path)
+                if not re.fullmatch(
+                    r"/usr/share/doc/[^/]+/(copyright|(?i:NOTICE)[^/]*)", path
+                )
                 and not (
                     posixpath.dirname(path) == "/usr/share/doc"
                     and (member.isdir() or member.issym())
