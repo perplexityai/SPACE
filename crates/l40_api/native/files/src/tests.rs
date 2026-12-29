@@ -37,6 +37,24 @@ fn the_sandbox_key_changes_with_the_request() {
 
 /// Each Native `files:` route is exactly one [`FileOperation`], named by its
 /// action.
+// A retry of a write may reach a server of another version, which must
+// compute the fingerprint the first one bound the key to: a write without
+// `mode` keeps the digest it had before the field existed (pinned here, as
+// that algorithm computes it), and `mode` is part of the request.
+#[test]
+fn a_write_without_mode_keeps_its_fingerprint() {
+    let user = GuestUserName::parse("sandbox").unwrap();
+    let chunks = [b"he".to_vec(), b"llo".to_vec()];
+    let fingerprint =
+        |mode| write_fingerprint("/workspace/a", false, true, Some(&user), mode, &chunks).unwrap();
+    assert_eq!(
+        fingerprint(None).as_str(),
+        "f92bf89827b1fba271950c17bdd2da365633f3cb9e1e53b07c3aad44f261669f"
+    );
+    assert_ne!(fingerprint(Some(0o600)), fingerprint(None));
+    assert_ne!(fingerprint(Some(0o600)), fingerprint(Some(0o644)));
+}
+
 #[test]
 fn every_files_route_is_one_operation() {
     let mut routes: Vec<&str> = pplx_space_public_api::routes::NATIVE_V1_OPERATIONS

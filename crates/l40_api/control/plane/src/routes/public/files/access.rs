@@ -172,6 +172,7 @@ fn metric_name(operation: FileOperation) -> &'static str {
     match operation {
         FileOperation::Stat => "files_stat",
         FileOperation::List => "files_list",
+        FileOperation::Walk => "files_walk",
         FileOperation::Read => "files_read",
         FileOperation::Write => "files_write",
         FileOperation::WriteBatch => "files_write_batch",

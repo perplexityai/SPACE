@@ -10439,8 +10439,11 @@ dependencies = [
 name = "pplx-space-spaced-guest-runtime"
 version = "0.8.4"
 dependencies = [
+ "globset",
  "pplx-space-spaced-guest-protocol",
+ "pplx-space-test-env",
  "prost",
+ "tempfile",
  "tonic",
 ]
 
@@ -10575,6 +10578,7 @@ name = "pplx-space-spaced-host-client"
 version = "0.8.4"
 dependencies = [
  "futures-util",
+ "pplx-space-guest-capability",
  "pplx-space-guest-config",
  "pplx-space-guest-process",
  "pplx-space-host-layout",

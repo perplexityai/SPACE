@@ -23,12 +23,13 @@ use pplx_space_sandbox_model::SandboxId;
 use pplx_space_sbx_mgr_client::operations::{
     DisableFileChangesResponse, EnableFileChangesResponse, FileChunk, FileInfo,
     GetModifiedFilesResponse, MkdirResponse, RemoveResponse, RenameResponse, StatResponse,
-    WriteBatchResponse, WriteResponse,
+    WalkEvent, WriteBatchResponse, WriteResponse,
 };
 use pplx_space_sbx_mgr_client::proto::{
     SpacedDisableFileChangesRequest, SpacedEnableFileChangesRequest, SpacedGetModifiedFilesRequest,
     SpacedListRequest, SpacedMkdirRequest, SpacedReadRequest, SpacedRemoveRequest,
-    SpacedRenameRequest, SpacedStatRequest, SpacedWriteBatchRequest, SpacedWriteRequest,
+    SpacedRenameRequest, SpacedStatRequest, SpacedWalkRequest, SpacedWriteBatchRequest,
+    SpacedWriteRequest,
 };
 use tonic::{Request, Response, Status};
 
@@ -291,6 +292,7 @@ pub(super) struct WorkerCall {
 pub(super) enum WorkerRequest {
     Stat(SpacedStatRequest),
     List(SpacedListRequest),
+    Walk(SpacedWalkRequest),
     Read(SpacedReadRequest),
     Mkdir(SpacedMkdirRequest),
     Remove(SpacedRemoveRequest),
@@ -307,6 +309,7 @@ pub(super) enum WorkerRequest {
 pub(super) enum Reply {
     Stat(Result<StatResponse, Status>),
     List(Result<Vec<Result<FileInfo, Status>>, Status>),
+    Walk(Result<Vec<Result<WalkEvent, Status>>, Status>),
     Read(Result<Vec<Result<FileChunk, Status>>, Status>),
     Mkdir(Result<MkdirResponse, Status>),
     Remove(Result<RemoveResponse, Status>),
@@ -458,6 +461,21 @@ impl tower::Service<axum::http::Request<tonic::body::Body>> for FakeWorker {
                                 {
                                     Some(Reply::List(reply)) => reply,
                                     _ => Err(Status::unimplemented("unscripted list")),
+                                }
+                            }),
+                            request,
+                        )
+                        .await
+                }
+                "/space.node.api.v1.WorkerApi/SpacedWalk" => {
+                    grpc()
+                        .server_streaming(
+                            Streaming(move |request: Request<SpacedWalkRequest>| {
+                                match worker
+                                    .take(&request, WorkerRequest::Walk(request.get_ref().clone()))
+                                {
+                                    Some(Reply::Walk(reply)) => reply,
+                                    _ => Err(Status::unimplemented("unscripted walk")),
                                 }
                             }),
                             request,

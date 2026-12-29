@@ -37,6 +37,7 @@ impl SandboxManager for SandboxManagerService {
         ))
     }
 
+    type SpacedWalkStream = BoxedStatusStream<pplx_space_sbx_mgr_client::operations::WalkEvent>;
     type SpacedListStream = BoxedStatusStream<SpacedFileInfo>;
     type SpacedReadStream = BoxedStatusStream<SpacedFileChunk>;
     type SpacedWatchStream = BoxedStatusStream<SpacedFileEvent>;
@@ -350,6 +351,20 @@ impl SandboxManager for SandboxManagerService {
         request: Request<SpacedWaitReadyRequest>,
     ) -> Result<Response<SpacedWaitReadyResponse>, Status> {
         SandboxManagerService::spaced_wait_ready(self, request).await
+    }
+
+    async fn spaced_discover(
+        &self,
+        request: Request<crate::proto::SpacedDiscoverRequest>,
+    ) -> Result<Response<pplx_space_sbx_mgr_client::operations::DiscoverResponse>, Status> {
+        SandboxManagerService::spaced_discover(self, request).await
+    }
+
+    async fn spaced_walk(
+        &self,
+        request: Request<crate::proto::SpacedWalkRequest>,
+    ) -> Result<Response<Self::SpacedWalkStream>, Status> {
+        SandboxManagerService::spaced_walk(self, request).await
     }
 
     async fn spaced_stat(

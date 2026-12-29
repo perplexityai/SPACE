@@ -143,6 +143,7 @@ macro_rules! restart_rpcs {
                     self,
                     Self::HealthWatch
                         | Self::SandboxSpacedList
+                        | Self::SandboxSpacedWalk
                         | Self::SandboxSpacedRead
                         | Self::SandboxSpacedWatch
                         | Self::SandboxSpacedStartProcess
@@ -251,6 +252,8 @@ restart_rpcs! {
     SandboxSpacedPingGuest => ("/space.sandbox.manager.v1.SandboxManager/SpacedPingGuest", ReadOnly),
     SandboxSpacedGetStatus => ("/space.sandbox.manager.v1.SandboxManager/SpacedGetStatus", ReadOnly),
     SandboxSpacedWaitReady => ("/space.sandbox.manager.v1.SandboxManager/SpacedWaitReady", ReadOnly),
+    SandboxSpacedDiscover => ("/space.sandbox.manager.v1.SandboxManager/SpacedDiscover", ReadOnlyWithNarrowStateWrites),
+    SandboxSpacedWalk => ("/space.sandbox.manager.v1.SandboxManager/SpacedWalk", ReadOnlyWithNarrowStateWrites),
     SandboxSpacedStat => ("/space.sandbox.manager.v1.SandboxManager/SpacedStat", ReadOnlyWithNarrowStateWrites),
     SandboxSpacedList => ("/space.sandbox.manager.v1.SandboxManager/SpacedList", ReadOnlyWithNarrowStateWrites),
     SandboxSpacedRead => ("/space.sandbox.manager.v1.SandboxManager/SpacedRead", ReadOnlyWithNarrowStateWrites),

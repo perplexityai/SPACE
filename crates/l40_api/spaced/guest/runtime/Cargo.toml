@@ -11,8 +11,15 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+globset = { workspace = true }
 prost = { workspace = true }
 tonic = { workspace = true }
 
 # internal
 pplx-space-spaced-guest-protocol = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[target.'cfg(unix)'.dev-dependencies]
+pplx-space-test-env = { workspace = true }

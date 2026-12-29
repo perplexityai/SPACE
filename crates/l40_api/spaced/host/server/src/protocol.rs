@@ -88,27 +88,31 @@ where
 }
 
 pub(super) fn map_write_request(request: WriteRequest) -> Result<WriteRequest, Status> {
-    match &request.message {
-        Some(proto::write_request::Message::Open(open)) => {
-            validate_path_text(&open.path).map_err(invalid_argument_status)?;
-            open.idempotency_key
-                .as_ref()
-                .map(IdempotencyKey::parse)
-                .transpose()
-                .map_err(invalid_argument_status)?;
-            open.user
-                .as_ref()
-                .map(GuestUserName::parse)
-                .transpose()
-                .map_err(invalid_argument_status)?;
-            if open.append && open.idempotency_key.is_none() {
-                return Err(Status::failed_precondition(
-                    "append write requires idempotency_key for retry safety",
-                ));
-            }
-        }
-        Some(proto::write_request::Message::Data(_)) => {}
+    use proto::write_request::Message;
+    let open = match &request.message {
+        Some(Message::Open(open)) => open,
+        Some(Message::OpenWithMode(with_mode)) => with_mode
+            .open
+            .as_ref()
+            .ok_or_else(|| Status::invalid_argument("write open is required"))?,
+        Some(Message::Data(_)) => return Ok(request),
         None => return Err(Status::invalid_argument("write stream had empty message")),
+    };
+    validate_path_text(&open.path).map_err(invalid_argument_status)?;
+    open.idempotency_key
+        .as_ref()
+        .map(IdempotencyKey::parse)
+        .transpose()
+        .map_err(invalid_argument_status)?;
+    open.user
+        .as_ref()
+        .map(GuestUserName::parse)
+        .transpose()
+        .map_err(invalid_argument_status)?;
+    if open.append && open.idempotency_key.is_none() {
+        return Err(Status::failed_precondition(
+            "append write requires idempotency_key for retry safety",
+        ));
     }
     Ok(request)
 }
@@ -153,6 +157,19 @@ pub(super) fn bridge_watch_request(mut request: WatchRequest) -> Result<WatchReq
 pub(super) fn bridge_create_watcher_request(
     mut request: CreateWatcherRequest,
 ) -> Result<CreateWatcherRequest, Status> {
+    request.root = validate_guest_path_input(request.root)?;
+    request.include_globs = proto_globs(&parse_globs(request.include_globs)?);
+    request.exclude_globs = proto_globs(&parse_globs(request.exclude_globs)?);
+    request
+        .user
+        .as_ref()
+        .map(GuestUserName::parse)
+        .transpose()
+        .map_err(invalid_argument_status)?;
+    Ok(request)
+}
+
+pub(super) fn bridge_walk_request(mut request: WalkRequest) -> Result<WalkRequest, Status> {
     request.root = validate_guest_path_input(request.root)?;
     request.include_globs = proto_globs(&parse_globs(request.include_globs)?);
     request.exclude_globs = proto_globs(&parse_globs(request.exclude_globs)?);

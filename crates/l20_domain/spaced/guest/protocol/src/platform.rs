@@ -90,7 +90,10 @@ impl GuestPlatform {
                 GuestOperation::Resume,
                 GuestOperation::LoopbackForward,
                 GuestOperation::GuestConfig,
+                GuestOperation::Discover,
                 GuestOperation::ProcessCreate,
+                GuestOperation::FileDiscovery,
+                GuestOperation::FileMode,
             ]
             .map(|op| op as i32)
             .to_vec(),

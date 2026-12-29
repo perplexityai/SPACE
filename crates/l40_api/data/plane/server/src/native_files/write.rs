@@ -15,7 +15,7 @@ use pplx_space_guest_process::IdempotencyKey;
 use pplx_space_native_files::{
     BatchEntry, FileOperation, decode_write_batch_entries, decode_write_chunks, parse_guest_path,
     parse_guest_user, resend_while_sandbox_manager_hands_over, shared_spaced_write_requests,
-    validate_write_batch_shape, write_batch_fingerprint, write_batch_request,
+    validate_write_batch_shape, write_batch_fingerprint, write_batch_request, write_content,
     write_creating_parents, write_fingerprint,
 };
 use pplx_space_node_api_client::NodeApiOperationBudget;
@@ -55,22 +55,24 @@ async fn write(state: &DataPlaneState, request: Request<Body>) -> Result<Respons
     const OPERATION: FileOperation = FileOperation::Write;
     let (request, authorized, body) = FileRequest::authorize(state, OPERATION, request).await?;
     let (_permit, body) = admit(&request, &authorized, body, OPERATION).await?;
+    let mut write: FileWriteRequest = json_body(&request, body).await?;
+    idempotency_key(&request.headers)?;
+    let (data_base64, mode) = write_content(&mut write).map_err(rejected)?;
     let FileWriteRequest {
         path,
-        data_base64,
         append,
         user,
         parents,
-    } = json_body(&request, body).await?;
-    idempotency_key(&request.headers)?;
+        ..
+    } = write;
     let user = parse_guest_user(user).map_err(rejected)?;
     let path = parse_guest_path(path).map_err(rejected)?;
     let chunks = decode_write_chunks(&data_base64).map_err(rejected)?;
     // The decoded chunks are all the call needs; don't hold the encoded copy
     // for the rest of the request.
     drop(data_base64);
-    let fingerprint =
-        write_fingerprint(&path, append, parents, user.as_ref(), &chunks).map_err(rejected)?;
+    let fingerprint = write_fingerprint(&path, append, parents, user.as_ref(), mode, &chunks)
+        .map_err(rejected)?;
     let call = SandboxCall::prepare(state, &request, Some(fingerprint)).await?;
     let grant = call.grant();
     let guest_key = grant.guest_key()?;
@@ -90,6 +92,7 @@ async fn write(state: &DataPlaneState, request: Request<Body>) -> Result<Respons
                 key.clone(),
                 Arc::clone(chunks_ref),
                 user_ref.clone(),
+                mode,
             );
             send_write(call_ref, stream::iter(requests))
         })

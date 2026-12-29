@@ -132,6 +132,7 @@ pub(crate) fn process_event_frames(event: ProcessEvent, output_seq: &mut u64) ->
             ProcessFrameBatch {
                 frames: vec![DataPlaneServerFrame::Stdout {
                     seq: *output_seq,
+                    offset: stdout.offset,
                     data_base64: BASE64_STANDARD.encode(stdout.data),
                 }],
                 output_bytes,
@@ -143,6 +144,7 @@ pub(crate) fn process_event_frames(event: ProcessEvent, output_seq: &mut u64) ->
             ProcessFrameBatch {
                 frames: vec![DataPlaneServerFrame::Stderr {
                     seq: *output_seq,
+                    offset: stderr.offset,
                     data_base64: BASE64_STANDARD.encode(stderr.data),
                 }],
                 output_bytes,

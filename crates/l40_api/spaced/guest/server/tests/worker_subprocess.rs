@@ -103,6 +103,7 @@ async fn run() {
             .expect("deny ordinary directory traversal");
         client
             .stat_info(StatRequest {
+                resolve: false,
                 path: file.display().to_string(),
                 user: None,
             })
@@ -113,6 +114,7 @@ async fn run() {
     // private execution identity. Keep a live worker to detect collateral reset.
     client
         .stat_info(StatRequest {
+            resolve: false,
             path: directory.path().display().to_string(),
             user: None,
         })
@@ -276,6 +278,7 @@ async fn run() {
         // A new request must use a replacement after worker death; replay must
         // still consult the same router-owned record.
         let stat = StatRequest {
+            resolve: false,
             path: path.display().to_string(),
             user: None,
         };

@@ -44,6 +44,8 @@ spaced_rpcs! {
     PingGuest => ("SpacedPingGuest", RouteTokenRequired),
     GetStatus => ("SpacedGetStatus", RouteTokenRequired),
     WaitReady => ("SpacedWaitReady", TrustedWaitReadyLifecycle),
+    Discover => ("SpacedDiscover", RouteTokenRequired),
+    Walk => ("SpacedWalk", RouteTokenRequired),
     Stat => ("SpacedStat", RouteTokenRequired),
     List => ("SpacedList", RouteTokenRequired),
     Read => ("SpacedRead", RouteTokenRequired),

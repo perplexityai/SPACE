@@ -143,6 +143,7 @@ fn handler(operation: FileOperation) -> axum::routing::MethodRouter<DataPlaneSta
     match operation {
         FileOperation::Stat => any(read::stat_file),
         FileOperation::List => any(read::list_files),
+        FileOperation::Walk => any(read::walk_files),
         FileOperation::Read => any(read::read_file),
         FileOperation::Mkdir => any(mutations::mkdir_file),
         FileOperation::Remove => any(mutations::remove_file),

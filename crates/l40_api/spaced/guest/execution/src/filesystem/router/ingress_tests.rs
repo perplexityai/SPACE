@@ -316,6 +316,7 @@ async fn large_duplicate_batches_share_native_and_transport_budget_and_recover()
         // Metadata remains usable while payload requests occupy the budget.
         other
             .stat_info(StatRequest {
+                resolve: false,
                 path: "/".into(),
                 user: None,
             })
@@ -519,6 +520,7 @@ async fn native_messages_allow_exactly_the_size_limit() {
         .expect("exact limit is allowed");
     let error = router
         .stat_info(Request::new(StatRequest {
+            resolve: false,
             path: "x".repeat(filesystem_limits::MAX_MESSAGE_BYTES),
             user: None,
         }))

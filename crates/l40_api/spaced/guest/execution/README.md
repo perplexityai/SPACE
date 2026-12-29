@@ -299,6 +299,9 @@ or its file handle.
   neither policy restricts reachable paths or replaces caller-provided isolation.
   Changing policy requires constructing a new execution service. Use a worker
   built with the same library: older worker protocols are rejected before dispatch.
+- Native callers can use `launch_defaults` for an authorized account's home,
+  default working directory and login shell. These are account facts, not a
+  check that the executable exists or that a launch is permitted.
 - Native callers use the generated `Process` trait and the owned, cloneable
   `FilesystemHandle` returned by `filesystem_service()`, which implements the
   generated `Filesystem` trait and has an inherent `write_file`. Unary calls
@@ -409,9 +412,15 @@ or its file handle.
   processes only. A list request can name one `process_id`. The window is
   measured on the guest's monotonic clock, so time the sandbox spends suspended
   does not count. Starts beyond the 128-record limit evict the oldest completed
-  records first, which can end it early. The record keeps its output only for
-  the start idempotency window (60 seconds), then just its command and exit,
-  dropping its environment with the output. It closes its stdin and terminal
+  records first, which can end it early. By default the record drops output
+  and environment after the start replay window (60 seconds). A service with
+  `OutputRetention::ExitRecord` keeps bounded output with the exit instead.
+  Set `SPACE_SPACED_RETAIN_OUTPUT_WITH_EXIT=1` on the standalone Unix guest
+  service to select this policy. Check `Discover.output_retention` before
+  relying on a longer window. This is an age limit, not reserved capacity.
+  It still drops the environment after 60 seconds. Long-lived journals can
+  hold shared capacity longer; the per-record floor and total byte cap do
+  not change. A missing cursor range still reports a gap. It closes its stdin and terminal
   descriptors when the process exits; a write still in flight then closes them
   when it returns. A caller-assigned process id stays in use for the whole
   window, even when its record is evicted early: a start that reuses it is

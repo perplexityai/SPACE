@@ -664,6 +664,31 @@ fn file_read_request_requires_bounded_length() {
     assert_eq!(decoded.length, 64);
 }
 
+// A write that asks for permission bits must be refused by a server that
+// cannot apply them. `Predates` reads a write as such a server does: it
+// requires `data_base64` at the top level and ignores fields it does not know.
+#[cfg(feature = "serde")]
+#[test]
+fn a_server_that_predates_publish_refuses_it() {
+    #[derive(Debug, Deserialize)]
+    struct Predates {
+        #[expect(dead_code, reason = "read only to require the field")]
+        data_base64: String,
+    }
+    let publish = serde_json::json!({
+        "path": "/workspace/key",
+        "publish": { "data_base64": "aGk=", "mode": 0o600 }
+    });
+    serde_json::from_value::<Predates>(publish.clone()).unwrap_err();
+    let write: FileWriteRequest = serde_json::from_value(publish).unwrap();
+    assert_eq!(write.publish.unwrap().mode, 0o600);
+    // The same bits at the top level would be dropped without a word.
+    serde_json::from_value::<Predates>(serde_json::json!({
+        "path": "/workspace/key", "data_base64": "aGk=", "mode": 0o600
+    }))
+    .unwrap();
+}
+
 #[cfg(feature = "serde")]
 #[test]
 fn public_response_types_ignore_additive_fields() {

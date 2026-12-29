@@ -67,6 +67,14 @@ go_proto_library(
     compilers = [":go_proto_protoc_35_0"],
     importpath = "github.com/perplexityai/SPACE/shim/proto/spaced/operations/v1",
     proto = "//proto:spaced_operations_v1_proto",
+    deps = [":spaced_platform_v1_go_proto"],
+)
+
+go_proto_library(
+    name = "spaced_platform_v1_go_proto",
+    compilers = [":go_proto_protoc_35_0"],
+    importpath = "github.com/perplexityai/SPACE/shim/proto/spaced/platform/v1",
+    proto = "//proto:spaced_platform_v1_proto",
 )
 
 go_proto_library(
@@ -129,6 +137,13 @@ select_generated_file(
 )
 
 select_generated_file(
+    name = "spaced_platform_v1_pb_go",
+    src = ":spaced_platform_v1_go_proto",
+    filename = "platform.pb.go",
+    visibility = ["//shim/proto/spaced/platform/v1:__pkg__"],
+)
+
+select_generated_file(
     name = "spaced_update_v1_pb_go",
     src = ":spaced_update_v1_go_proto",
     filename = "update.pb.go",
@@ -157,6 +172,7 @@ write_source_files(
         "//shim/proto/net/policy/v1:update_generated_proto",
         "//shim/proto/sandbox/manager/v1:update_generated_proto",
         "//shim/proto/spaced/operations/v1:update_generated_proto",
+        "//shim/proto/spaced/platform/v1:update_generated_proto",
         "//shim/proto/spaced/update/v1:update_generated_proto",
     ],
 )

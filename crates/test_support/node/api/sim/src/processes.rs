@@ -316,6 +316,7 @@ fn event_stream(process: &SimProcess, mode: ConnectMode) -> SimProcessEventStrea
                     Some(pid),
                     sbx::spaced_process_event::Event::Stdout(sbx::SpacedProcessOutput {
                         data: data.clone(),
+                        offset: None,
                     }),
                 ))
             }),

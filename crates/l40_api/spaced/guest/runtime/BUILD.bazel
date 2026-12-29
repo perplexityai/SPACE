@@ -4,6 +4,7 @@ space_rust_library(
     name = "pplx_space_spaced_guest_runtime",
     srcs = [
         "src/created.rs",
+        "src/files.rs",
         "src/lib.rs",
     ],
     aliases = {
@@ -15,6 +16,7 @@ space_rust_library(
     visibility = ["//visibility:public"],
     deps = [
         "//crates/l20_domain/spaced/guest/protocol:lib",
+        "@crates//:globset-0.4.20",
         "@crates//:prost-0.14.4",
         "@crates//:tonic-0.14.6",
     ],
@@ -25,6 +27,8 @@ space_rust_test(
     srcs = [
         "src/created.rs",
         "src/created/tests.rs",
+        "src/files.rs",
+        "src/files/tests.rs",
         "src/lib.rs",
     ],
     aliases = {
@@ -36,7 +40,10 @@ space_rust_test(
     visibility = ["//visibility:public"],
     deps = [
         "//crates/l20_domain/spaced/guest/protocol:lib",
+        "//crates/test_support/test/env:lib",
+        "@crates//:globset-0.4.20",
         "@crates//:prost-0.14.4",
+        "@crates//:tempfile-3.27.0",
         "@crates//:tonic-0.14.6",
     ],
 )

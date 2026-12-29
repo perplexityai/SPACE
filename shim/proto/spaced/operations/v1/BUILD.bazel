@@ -7,6 +7,7 @@ go_library(
     importpath = "github.com/perplexityai/SPACE/shim/proto/spaced/operations/v1",
     visibility = ["//visibility:public"],
     deps = [
+        "//shim/proto/spaced/platform/v1:platform",
         "@org_golang_google_protobuf//reflect/protoreflect",
         "@org_golang_google_protobuf//runtime/protoimpl",
         "@org_golang_google_protobuf//types/known/durationpb",

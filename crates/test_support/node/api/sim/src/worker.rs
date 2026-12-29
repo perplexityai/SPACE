@@ -416,7 +416,10 @@ where
                     .map_err(|err| io_to_status(&host.display().to_string(), err))?;
                 bytes_written += data.len() as u64;
             }
-            Some(sbx::spaced_write_request::Message::Open(_)) => {
+            Some(
+                sbx::spaced_write_request::Message::Open(_)
+                | sbx::spaced_write_request::Message::OpenWithMode(_),
+            ) => {
                 return Err(Status::invalid_argument(
                     "SpacedWriteOpen received twice on the same stream",
                 ));
@@ -453,6 +456,7 @@ impl SimWorkerApiService {
 
 #[tonic::async_trait]
 impl WorkerApi for SimWorkerApiService {
+    type SpacedWalkStream = BoxStream<pplx_space_sbx_mgr_client::operations::WalkEvent>;
     type SpacedListStream = BoxStream<sbx::SpacedFileInfo>;
     type SpacedReadStream = BoxStream<sbx::SpacedFileChunk>;
     type SpacedWatchStream = BoxStream<sbx::SpacedFileEvent>;
@@ -1157,12 +1161,31 @@ impl WorkerApi for SimWorkerApiService {
 
     // ── Spaced file operations: backed by a per-sandbox temp dir ─────────────
 
+    async fn spaced_discover(
+        &self,
+        _: Request<sbx::SpacedDiscoverRequest>,
+    ) -> Result<Response<pplx_space_sbx_mgr_client::operations::DiscoverResponse>, Status> {
+        unimplemented()
+    }
+
+    async fn spaced_walk(
+        &self,
+        _: Request<sbx::SpacedWalkRequest>,
+    ) -> Result<Response<Self::SpacedWalkStream>, Status> {
+        unimplemented()
+    }
+
     async fn spaced_stat(
         &self,
         request: Request<sbx::SpacedStatRequest>,
     ) -> Result<Response<sbx::SpacedStatResponse>, Status> {
         let req = request.into_inner();
         let operation = required_spaced_operation(req.operation)?;
+        if operation.resolve {
+            return Err(Status::unimplemented(
+                "resolved metadata requires a real guest",
+            ));
+        }
         self.state
             .ensure_default_running(&req.sandbox_id)
             .await
@@ -1176,6 +1199,7 @@ impl WorkerApi for SimWorkerApiService {
             .await
             .map_err(|err| io_to_status(&path.display().to_string(), err))?;
         Ok(Response::new(sbx::SpacedStatResponse {
+            resolved: false,
             info: Some(file_info_from_metadata(&operation.path, &meta).await),
         }))
     }

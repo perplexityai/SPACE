@@ -128,6 +128,7 @@ fn spaced_write_requests_include_idempotency_on_open() {
         key,
         vec![b"abc".to_vec()],
         None,
+        None,
     );
 
     assert_eq!(requests.len(), 2);
@@ -360,7 +361,7 @@ async fn the_write_body_limit_admits_the_largest_documented_payload() {
     use tower::ServiceExt;
 
     async fn accept(Json(request): Json<FileWriteRequest>) -> String {
-        request.data_base64.len().to_string()
+        request.data_base64.unwrap_or_default().len().to_string()
     }
     // Written out rather than serialized: base64 needs no JSON escaping, and
     // unoptimized serialization of a multi-MiB string is slow.

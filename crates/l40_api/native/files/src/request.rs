@@ -7,7 +7,8 @@ use pplx_space_guest_process::{
     GuestUserName, PathParseError, ProcessParseError, validate_linux_guest_path_input,
 };
 use pplx_space_public_api::{
-    FileChangeTrackingRequest, FileModifiedRequest, FileWriteBatchEntry, FileWriteBatchRequest,
+    FileChangeTrackingRequest, FileModifiedRequest, FilePublish, FileWriteBatchEntry,
+    FileWriteBatchRequest, FileWriteRequest,
 };
 use pplx_space_sbx_mgr_protocol::proto::SpacedWriteBatchEntry;
 
@@ -26,6 +27,12 @@ pub enum FileRequestError {
     InvalidBase64,
     #[error("file write payload is too large")]
     PayloadTooLarge,
+    #[error("set exactly one of data_base64 and publish; mode belongs inside publish")]
+    WriteContent,
+    #[error("publish cannot be combined with append")]
+    PublishWithAppend,
+    #[error("publish.mode must be permission bits, 0 to 0777")]
+    InvalidMode,
     #[error("entries has {0} items, max is {MAX_WRITE_BATCH_ENTRIES}")]
     TooManyBatchEntries(usize),
     // A batch that met a missing directory is written again once it is
@@ -80,6 +87,27 @@ pub fn admit_list_entry(listed: usize) -> Result<(), FileRequestError> {
         return Err(FileRequestError::TooManyListEntries);
     }
     Ok(())
+}
+
+/// A `files:write`'s content and the permission bits to publish it with:
+/// `data_base64` alone, or `publish`, which carries both. Checked before the
+/// request's key is bound or its sandbox woken.
+pub fn write_content(
+    request: &mut FileWriteRequest,
+) -> Result<(String, Option<u32>), FileRequestError> {
+    match (
+        request.data_base64.take(),
+        request.publish.take(),
+        request.mode,
+    ) {
+        (Some(data), None, None) => Ok((data, None)),
+        (None, Some(_), None) if request.append => Err(FileRequestError::PublishWithAppend),
+        (None, Some(FilePublish { data_base64, mode }), None) if mode <= 0o777 => {
+            Ok((data_base64, Some(mode)))
+        }
+        (None, Some(_), None) => Err(FileRequestError::InvalidMode),
+        _ => Err(FileRequestError::WriteContent),
+    }
 }
 
 pub fn decode_write_payload(data_base64: &str) -> Result<Vec<u8>, FileRequestError> {

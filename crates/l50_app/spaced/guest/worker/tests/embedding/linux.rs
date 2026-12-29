@@ -61,6 +61,7 @@ async fn stop(service: ExecutionService, shutdown: CancellationToken, server: Se
     let error = service
         .filesystem_service()
         .stat_info(tonic::Request::new(StatRequest {
+            resolve: false,
             path: "/".into(),
             user: None,
         }))
@@ -285,6 +286,7 @@ async fn confined_tree(root: &std::path::Path, executable: WorkerExecutable) {
         let files = service.filesystem_service();
         let stat = files
             .stat_info(tonic::Request::new(StatRequest {
+                resolve: false,
                 path: denied.display().to_string(),
                 user: None,
             }))
@@ -534,6 +536,7 @@ async fn confined_tree(root: &std::path::Path, executable: WorkerExecutable) {
         files.check_update_readiness().await.unwrap();
         let root = files
             .stat_info(tonic::Request::new(StatRequest {
+                resolve: false,
                 path: "/".into(),
                 user: None,
             }))
@@ -851,7 +854,7 @@ pub(super) async fn run() {
             append: true,
         }],
         idempotency_key: Some("embedding-write".into()),
-        user: None,
+        ..Default::default()
     };
     let native = service.filesystem_service();
     native
@@ -867,7 +870,7 @@ pub(super) async fn run() {
                 path: upload_path.display().to_string(),
                 append: true,
                 idempotency_key: Some("embedding-upload".into()),
-                user: None,
+                ..Default::default()
             })),
         },
         WriteRequest {
@@ -898,6 +901,7 @@ pub(super) async fn run() {
     assert_eq!(children().len(), 1, "one resident worker");
     let error = client
         .stat_info(StatRequest {
+            resolve: false,
             path: "/".into(),
             user: Some("root".into()),
         })
@@ -1032,6 +1036,7 @@ pub(super) async fn run() {
     let error = tokio::time::timeout(
         Duration::from_secs(3),
         client.stat_info(StatRequest {
+            resolve: false,
             path: "/".into(),
             user: None,
         }),
@@ -1054,6 +1059,7 @@ pub(super) async fn run() {
     let error = tokio::time::timeout(
         Duration::from_secs(3),
         client.stat_info(StatRequest {
+            resolve: false,
             path: "/".into(),
             user: None,
         }),
@@ -1080,6 +1086,7 @@ pub(super) async fn run() {
     let startup = tokio::time::timeout(
         Duration::from_secs(3),
         client.stat_info(StatRequest {
+            resolve: false,
             path: "/".into(),
             user: None,
         }),
@@ -1108,6 +1115,7 @@ pub(super) async fn run() {
     let request = tokio::spawn(async move {
         client
             .stat_info(StatRequest {
+                resolve: false,
                 path: "/".into(),
                 user: None,
             })

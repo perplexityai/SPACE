@@ -6,7 +6,7 @@
 //! a regular file with one link and no access ACL, owned by the writer, that
 //! the writer can open for writing, in a directory where the writer can create
 //! the temporary file. Anything else, and every append, is written in place as
-//! before.
+//! before, unless an explicit mode requires replacement.
 //!
 //! The temporary file's writes complete before the rename, which publishes
 //! it atomically. Neither the file nor the rename is synced; see
@@ -35,6 +35,7 @@ pub(super) struct Replacement {
     // RPC-only paths refer to /proc/self/fd/N. Every blocking operation
     // using either name must hold the directory, even after cancellation.
     parent: Option<Arc<std::fs::File>>,
+    mode: Option<u32>,
     temporary: PathBuf,
     destination: PathBuf,
     /// The existing destination, opened for writing: the proof that it may be
@@ -100,8 +101,15 @@ impl Replacement {
             .map_err(map_io_error)?;
         let upload = self.upload.try_clone().map_err(map_io_error)?;
         let parent = self.parent.clone();
+        let mode = self.mode;
         let replaced = tokio::task::spawn_blocking(move || {
             let _parent = parent;
+            if let Some(mode) = mode {
+                use std::os::unix::fs::PermissionsExt;
+                // The last byte is in place before anyone else gains access.
+                upload.set_permissions(std::fs::Permissions::from_mode(mode))?;
+                return std::fs::rename(&temporary, &destination);
+            }
             match std::fs::rename(&temporary, &destination) {
                 // Neither the temporary file nor the rename is synced: the
                 // rename publishes the complete file atomically, and the
@@ -179,10 +187,12 @@ fn copy_upload_in_place(
 pub(super) async fn open_write_target(
     destination: PathBuf,
     append: bool,
+    mode: Option<u32>,
     owner_uid: u32,
     tasks: tokio_util::task::TaskTracker,
     resolution: crate::filesystem::Resolution,
 ) -> Result<WriteTarget, Status> {
+    pplx_space_spaced_guest_protocol::validate_file_mode(mode, append)?;
     #[cfg(target_os = "linux")]
     use crate::filesystem::Resolution;
     use std::os::unix::fs::OpenOptionsExt;
@@ -209,12 +219,15 @@ pub(super) async fn open_write_target(
         };
         if !append
             && let Some((file, replacement)) =
-                open_replacement(destination.clone(), owner_uid, tasks, parent.clone())?
+                open_replacement(destination.clone(), mode, owner_uid, tasks, parent.clone())?
         {
-            return Ok(WriteTarget {
+            return Ok(Some(WriteTarget {
                 file: tokio::fs::File::from_std(file),
                 replacement: Some(replacement),
-            });
+            }));
+        }
+        if mode.is_some() {
+            return Ok(None);
         }
         let file = std::fs::OpenOptions::new()
             .create(true)
@@ -223,14 +236,15 @@ pub(super) async fn open_write_target(
             .truncate(!append)
             .custom_flags(libc::O_NOFOLLOW)
             .open(destination)?;
-        Ok(WriteTarget {
+        Ok(Some(WriteTarget {
             file: tokio::fs::File::from_std(file),
             replacement: None,
-        })
+        }))
     })
     .await
     .map_err(|error| Status::internal(format!("file open task failed: {error}")))?
-    .map_err(map_io_error)
+    .map_err(map_io_error)?
+    .ok_or_else(|| Status::failed_precondition("setting permissions requires file replacement"))
 }
 
 /// Create the temporary file for an overwrite, or `None` to write in place.
@@ -240,6 +254,7 @@ pub(super) async fn open_write_target(
 /// exists to prevent.
 fn open_replacement(
     destination: PathBuf,
+    mode: Option<u32>,
     owner_uid: u32,
     tasks: tokio_util::task::TaskTracker,
     pinned_parent: Option<Arc<std::fs::File>>,
@@ -290,7 +305,11 @@ fn open_replacement(
     // A replacement for an existing one starts owner-only, so nobody gains
     // access the destination denies before it takes the destination's group
     // and mode: a descriptor opened meanwhile would outlive any later chmod.
-    let creation_mode = if metadata.is_some() { 0o600 } else { 0o666 };
+    let creation_mode = if metadata.is_some() || mode.is_some() {
+        0o600
+    } else {
+        0o666
+    };
     let file = match std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -307,6 +326,7 @@ fn open_replacement(
     // that every failure from here on removes it.
     let replacement = Replacement {
         parent: pinned_parent,
+        mode,
         temporary,
         destination,
         existing,
@@ -316,6 +336,9 @@ fn open_replacement(
         tasks,
     };
     let file = replacement.upload.try_clone()?;
+    if mode.is_some() && metadata.is_none() {
+        remove_access_acl(&file)?;
+    }
     if let Some(metadata) = metadata {
         // Group first, ACL next and mode last, so that the mode is never in
         // force with another group or an ACL, and a group change cannot clear
@@ -329,6 +352,9 @@ fn open_replacement(
             // none, or it is written in place). With the destination's mode
             // applied, its named entries would take effect.
             remove_access_acl(&file)?;
+            if mode.is_some() {
+                return Ok(());
+            }
             file.set_permissions(std::fs::Permissions::from_mode(metadata.mode() & 0o7777))
         })();
         match keeps_metadata {

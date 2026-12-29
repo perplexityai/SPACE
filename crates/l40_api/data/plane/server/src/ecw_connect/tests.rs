@@ -90,6 +90,7 @@ fn process_events_encode_connect_wire_shape() {
             pid: Some(7),
             event: Some(spaced_process_event::Event::Stdout(SpacedProcessOutput {
                 data: b"hello".to_vec(),
+                offset: None,
             })),
         },
         false,
@@ -138,6 +139,7 @@ fn pty_process_events_encode_connect_pty_output() {
             pid: Some(7),
             event: Some(spaced_process_event::Event::Stdout(SpacedProcessOutput {
                 data: b"hello pty".to_vec(),
+                offset: None,
             })),
         },
         false,

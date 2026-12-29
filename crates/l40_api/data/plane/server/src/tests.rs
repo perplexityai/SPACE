@@ -4496,6 +4496,7 @@ fn process_events_map_to_native_data_plane_frames() {
             pid: Some(7),
             event: Some(spaced_process_event::Event::Stdout(SpacedProcessOutput {
                 data: b"hello".to_vec(),
+                offset: Some(40),
             })),
         },
         &mut seq,
@@ -4505,9 +4506,18 @@ fn process_events_map_to_native_data_plane_frames() {
         stdout.frames,
         vec![DataPlaneServerFrame::Stdout {
             seq: 1,
+            offset: Some(40),
             data_base64: BASE64_STANDARD.encode("hello"),
         }]
     );
+    // A sandbox that reports no offset leaves the frame as it was before the
+    // field existed.
+    let without_offset = server_frame_json(&DataPlaneServerFrame::Stderr {
+        seq: 2,
+        offset: None,
+        data_base64: String::new(),
+    });
+    assert!(!without_offset.contains("offset"), "{without_offset}");
 
     // Each outcome's shell-style code, as `getProcess` reports it too.
     for (outcome, exit_code, status) in [
@@ -4603,12 +4613,14 @@ fn process_output_frames_are_the_only_backend_cursor_frames() {
     assert!(process_frame_advances_backend_cursor(
         &DataPlaneServerFrame::Stdout {
             seq: 1,
+            offset: None,
             data_base64: "aGVsbG8=".to_string(),
         }
     ));
     assert!(process_frame_advances_backend_cursor(
         &DataPlaneServerFrame::Stderr {
             seq: 2,
+            offset: None,
             data_base64: "ZXJy".to_string(),
         }
     ));

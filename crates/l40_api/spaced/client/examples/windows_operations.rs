@@ -225,6 +225,7 @@ async fn run(channel: Channel, host: bool) -> anyhow::Result<()> {
         .await?;
     let info = files
         .stat_info(StatRequest {
+            resolve: false,
             path: path.clone(),
             user: None,
         })
@@ -270,6 +271,7 @@ async fn run(channel: Channel, host: bool) -> anyhow::Result<()> {
     ensure!(
         files
             .stat_info(StatRequest {
+                resolve: false,
                 path: path.clone(),
                 user: None
             })

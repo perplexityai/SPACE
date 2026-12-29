@@ -1,5 +1,24 @@
 use super::*;
 
+#[tokio::test]
+async fn missing_directory_is_marked_on_open_and_on_first_entry() {
+    let missing = || Status::not_found("directory");
+    for on_open in [true, false] {
+        let opened = if on_open {
+            Err(missing())
+        } else {
+            Ok(futures_util::stream::iter([Err::<(), _>(missing())]))
+        };
+        let status = match directory_stream(opened) {
+            Err(status) => status,
+            Ok(mut stream) => stream.next().await.unwrap().unwrap_err(),
+        };
+        assert!(pplx_space_rpc_status_protocol::is_guest_path_not_found(
+            &status
+        ));
+    }
+}
+
 #[test]
 fn cpu_stat_usage_usec_parses_the_usage_line() {
     let content = "usage_usec 41398047\nuser_usec 40000000\nsystem_usec 1398047\n";

@@ -47,6 +47,19 @@ impl SpacedHostClient {
         .await
     }
 
+    /// The guest agent's instance and the facts a caller needs to build
+    /// commands and paths for `user`, or for the default user.
+    pub async fn discover(
+        &self,
+        user: Option<GuestUserName>,
+    ) -> Result<proto::DiscoverResponse, tonic::Status> {
+        self.call_meta("discover", |mut client| {
+            let user = user.as_ref().map(|user| user.as_str().to_string());
+            async move { client.discover(proto::DiscoverRequest { user }).await }
+        })
+        .await
+    }
+
     pub async fn configure_process_env(
         &self,
         env: std::collections::HashMap<String, String>,

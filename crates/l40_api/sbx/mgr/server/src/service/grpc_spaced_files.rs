@@ -10,6 +10,21 @@ use super::spaced_bridge::*;
 use super::tail_support::*;
 use super::*;
 
+// A missing directory can surface on open or on the first entry.
+fn directory_stream<T: Send + 'static>(
+    opened: Result<
+        impl futures_util::Stream<Item = Result<T, Status>> + Send + Unpin + 'static,
+        Status,
+    >,
+) -> Result<BoxedStatusStream<T>, Status> {
+    use pplx_space_rpc_status_protocol::mark_guest_path_not_found;
+    let stream = opened.map_err(mark_guest_path_not_found)?;
+    Ok(forward_host_stream(
+        futures_util::TryStreamExt::map_err(stream, mark_guest_path_not_found),
+        Ok,
+    ))
+}
+
 /// How long a failed `Stats` inspect stays quiet before it is logged again:
 /// per node while node-manager is not listening, and per sandbox for every
 /// other failure. Kubelet polls every sandbox's stats, so either would
@@ -592,6 +607,49 @@ impl SandboxManagerService {
         }))
     }
 
+    pub(super) async fn spaced_discover(
+        &self,
+        request: Request<crate::proto::SpacedDiscoverRequest>,
+    ) -> Result<Response<pplx_space_sbx_mgr_client::operations::DiscoverResponse>, Status> {
+        let req = request.get_ref();
+        let route = self.guest_route(
+            &request,
+            SpacedRpc::Discover,
+            GuestWake::ReadOnly,
+            &req.sandbox_id,
+        )?;
+        let operation = required_operation(&req.operation)?;
+        let (route_auth, sandbox) = self.guest_sandbox(route).await?;
+        route_auth.authorize_sandbox(&sandbox)?;
+
+        let client = self.connect_spaced_host(&sandbox).await?;
+        let response = client
+            .discover(parse_operation_user(operation.user)?)
+            .await?;
+        Ok(Response::new(response))
+    }
+
+    pub(super) async fn spaced_walk(
+        &self,
+        request: Request<crate::proto::SpacedWalkRequest>,
+    ) -> Result<Response<BoxedStatusStream<pplx_space_sbx_mgr_client::operations::WalkEvent>>, Status>
+    {
+        let req = request.get_ref();
+        let route = self.guest_route(
+            &request,
+            SpacedRpc::Walk,
+            GuestWake::ReadOnly,
+            &req.sandbox_id,
+        )?;
+        let operation = required_operation(&req.operation)?;
+        let (route_auth, sandbox) = self.guest_sandbox(route).await?;
+        route_auth.authorize_sandbox(&sandbox)?;
+        let identity = self.route_stream_identity_token(&sandbox)?;
+        let client = self.connect_spaced_host(&sandbox).await?;
+        let response = directory_stream(client.walk_stream(operation).await)?;
+        Ok(Response::new(fence_status_stream(response, identity)))
+    }
+
     pub(super) async fn spaced_stat(
         &self,
         request: Request<SpacedStatRequest>,
@@ -607,10 +665,13 @@ impl SandboxManagerService {
         let (route_auth, sandbox) = self.guest_sandbox(route).await?;
         route_auth.authorize_sandbox(&sandbox)?;
         let client = self.connect_spaced_host(&sandbox).await?;
-        let response = client
-            .stat_as_user(operation.path, parse_operation_user(operation.user)?)
-            .await
-            .map_err(pplx_space_rpc_status_protocol::mark_guest_path_not_found)?;
+        let user = parse_operation_user(operation.user)?;
+        let response = if operation.resolve {
+            client.stat_resolved_as_user(operation.path, user).await
+        } else {
+            client.stat_as_user(operation.path, user).await
+        }
+        .map_err(pplx_space_rpc_status_protocol::mark_guest_path_not_found)?;
         Ok(Response::new(stat_to_file_info(response)?))
     }
 
@@ -636,15 +697,9 @@ impl SandboxManagerService {
                 operation.depth,
                 parse_operation_user(operation.user)?,
             )
-            .await
-            .map_err(pplx_space_rpc_status_protocol::mark_guest_path_not_found)?;
-        // A missing directory can surface on the first entry rather than on
-        // open, so entries get the same marking.
-        let stream = futures_util::StreamExt::map(stream, |entry| {
-            entry.map_err(pplx_space_rpc_status_protocol::mark_guest_path_not_found)
-        });
+            .await;
         Ok(Response::new(fence_status_stream(
-            forward_host_stream(stream, Ok),
+            directory_stream(stream)?,
             identity_token,
         )))
     }
@@ -697,12 +752,18 @@ impl SandboxManagerService {
             &first.sandbox_id,
             SpacedRpc::Write,
         )?;
-        let open = match first_operation.message {
-            Some(spaced_write_request::Message::Open(open)) => open,
+        let (open, mode) = match first_operation.message {
+            Some(spaced_write_request::Message::Open(open)) => (open, None),
+            Some(spaced_write_request::Message::OpenWithMode(
+                pplx_space_sbx_mgr_client::operations::WriteOpenWithMode {
+                    open: Some(open),
+                    mode,
+                },
+            )) => (open, Some(mode)),
             Some(spaced_write_request::Message::Data(_)) => {
                 return Err(Status::invalid_argument("write open message must be first"));
             }
-            None => return Err(Status::invalid_argument("write message is required")),
+            _ => return Err(Status::invalid_argument("write message is required")),
         };
 
         let sandbox = self
@@ -735,9 +796,10 @@ impl SandboxManagerService {
             }
             match message.operation.and_then(|operation| operation.message) {
                 Some(spaced_write_request::Message::Data(data)) => Ok(data),
-                Some(spaced_write_request::Message::Open(_)) => {
-                    Err(Status::invalid_argument("write open message must be first"))
-                }
+                Some(
+                    spaced_write_request::Message::Open(_)
+                    | spaced_write_request::Message::OpenWithMode(_),
+                ) => Err(Status::invalid_argument("write open message must be first")),
                 None => Err(Status::invalid_argument("write message is required")),
             }
         });
@@ -750,6 +812,7 @@ impl SandboxManagerService {
             open.append,
             open.idempotency_key,
             user,
+            mode,
             data,
         );
         // Dropping the write on an identity change cancels it, so the guest

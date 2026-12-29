@@ -6,6 +6,8 @@ use pplx_space_guest_process::{
 };
 use tonic::Status;
 
+use crate::proto::operations::write_request::Message as WriteMessage;
+use crate::proto::operations::{WriteOpen, WriteOpenWithMode};
 use crate::proto::volumes::{self, MountVolumeRequest, UnmountVolumeRequest};
 use crate::{VolumeFailure, invalid_argument_status};
 
@@ -29,6 +31,48 @@ pub fn validate_optional_duration(
     duration
         .map(|duration| validate_duration_value(field_name, duration))
         .transpose()
+}
+
+/// Checks the mode a write asks for. An append keeps its file, mode included.
+pub fn validate_file_mode(mode: Option<u32>, append: bool) -> Result<(), Status> {
+    match mode {
+        None => Ok(()),
+        Some(_) if append => Err(Status::invalid_argument(
+            "mode cannot be set on an append write",
+        )),
+        Some(0..=0o777) => Ok(()),
+        Some(_) => Err(Status::invalid_argument(
+            "mode must be permission bits, 0 to 0777",
+        )),
+    }
+}
+
+/// The first frame of a write. A mode travels in a variant of its own, so a
+/// receiver that predates it refuses the write instead of dropping the mode.
+pub fn write_opener(open: WriteOpen, mode: Option<u32>) -> WriteMessage {
+    match mode {
+        None => WriteMessage::Open(open),
+        Some(mode) => WriteMessage::OpenWithMode(WriteOpenWithMode {
+            open: Some(open),
+            mode,
+        }),
+    }
+}
+
+/// The opener a write's first frame carries and the mode it asks for.
+pub fn parse_write_opener(
+    message: Option<WriteMessage>,
+) -> Result<(WriteOpen, Option<u32>), Status> {
+    let (open, mode) = match message {
+        Some(WriteMessage::Open(open)) => (open, None),
+        Some(WriteMessage::OpenWithMode(WriteOpenWithMode {
+            open: Some(open),
+            mode,
+        })) => (open, Some(mode)),
+        _ => return Err(Status::invalid_argument("first write message must be open")),
+    };
+    validate_file_mode(mode, open.append)?;
+    Ok((open, mode))
 }
 
 /// Validates a required positive proto duration for a named field.

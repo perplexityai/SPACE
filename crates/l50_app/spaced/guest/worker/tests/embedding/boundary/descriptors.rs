@@ -93,6 +93,7 @@ pub(super) async fn during_startup(boundary: &super::Boundary, probe: &Path) {
         let filesystem = service.filesystem_service();
         let (worker, process) = tokio::join!(
             filesystem.stat_info(tonic::Request::new(StatRequest {
+                resolve: false,
                 path: "/".into(),
                 user: None
             })),

@@ -27,6 +27,36 @@ impl SpacedHostClient {
         path: String,
         user: Option<GuestUserName>,
     ) -> Result<proto::StatResponse, tonic::Status> {
+        self.stat_request(path, user, false).await
+    }
+
+    /// Follows symlinks and describes the target at its absolute path. A
+    /// host that predates resolution ignores the request and answers for the
+    /// link; that answer is refused as the guest's own capability refusal
+    /// is.
+    pub async fn stat_resolved_as_user(
+        &self,
+        path: String,
+        user: Option<GuestUserName>,
+    ) -> Result<proto::StatResponse, tonic::Status> {
+        let response = self.stat_request(path, user, true).await?;
+        if !response.resolved {
+            return Err(
+                pplx_space_guest_capability::guest_capability_unsupported_status(
+                    pplx_space_guest_capability::GuestCapability::PlatformOperations,
+                    "this route does not resolve stat paths",
+                ),
+            );
+        }
+        Ok(response)
+    }
+
+    async fn stat_request(
+        &self,
+        path: String,
+        user: Option<GuestUserName>,
+        resolve: bool,
+    ) -> Result<proto::StatResponse, tonic::Status> {
         let path = GuestPath::parse(path).map_err(invalid_argument_status)?;
         self.call_filesystem("stat", |mut client| {
             let path = path.clone();
@@ -34,11 +64,25 @@ impl SpacedHostClient {
             async move {
                 client
                     .stat(StatRequest {
+                        resolve,
                         path: path.expose().to_string(),
                         user: user.map(|user| user.as_str().to_string()),
                     })
                     .await
             }
+        })
+        .await
+    }
+
+    /// Streams the entries `request` selects. The summary comes last; a stream
+    /// that ends without one is incomplete.
+    pub async fn walk_stream(
+        &self,
+        request: proto::WalkRequest,
+    ) -> Result<tonic::Streaming<proto::WalkEvent>, tonic::Status> {
+        self.call_filesystem("walk", |mut client| {
+            let request = request.clone();
+            async move { client.walk(request).await }
         })
         .await
     }
@@ -183,6 +227,7 @@ impl SpacedHostClient {
         append: bool,
         idempotency_key: Option<String>,
         user: Option<GuestUserName>,
+        mode: Option<u32>,
         data: S,
     ) -> Result<proto::WriteResponse, tonic::Status>
     where
@@ -193,12 +238,15 @@ impl SpacedHostClient {
         let path = GuestPath::parse(path).map_err(invalid_argument_status)?;
         let idempotency_key = idempotency_key_or_generated(idempotency_key, append)?;
         let open = WriteRequest {
-            message: Some(proto::write_request::Message::Open(proto::WriteOpen {
-                path: path.expose().to_string(),
-                append,
-                idempotency_key: proto_idempotency_key(idempotency_key),
-                user: user.map(|user| user.as_str().to_string()),
-            })),
+            message: Some(pplx_space_spaced_guest_protocol::write_opener(
+                proto::WriteOpen {
+                    path: path.expose().to_string(),
+                    append,
+                    idempotency_key: proto_idempotency_key(idempotency_key),
+                    user: user.map(|user| user.as_str().to_string()),
+                },
+                mode,
+            )),
         };
         let (input_failed, input_failure) = tokio::sync::oneshot::channel();
         let data = futures_util::stream::unfold(

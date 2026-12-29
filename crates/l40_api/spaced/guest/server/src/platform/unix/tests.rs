@@ -33,6 +33,22 @@ async fn managed_guest_publishes_only_after_access_settings_succeed() {
         },
     ));
     service.ready();
+    let discover = BridgeGuestMeta::discover(&service, Request::new(Default::default()))
+        .await
+        .unwrap()
+        .into_inner();
+    let ready = BridgeGuestMeta::wait_ready(
+        &service,
+        Request::new(BridgeGuestWaitReadyRequest {
+            host_contract_revision:
+                pplx_space_spaced_guest_protocol::platform::HOST_CONTRACT_REVISION,
+            timeout: Some(std::time::Duration::from_secs(1).try_into().unwrap()),
+        }),
+    )
+    .await
+    .unwrap()
+    .into_inner();
+    assert_eq!(discover.platform, ready.platform);
     let apply = |generation, confinement| {
         BridgeGuestMeta::configure_guest(
             &service,

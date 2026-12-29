@@ -198,6 +198,9 @@ pub async fn serve(
 /// Firecracker/vsock auto-detect defaults untouched.
 fn service_config_from_environment() -> SpacedGuestServiceConfig {
     let mut config = SpacedGuestServiceConfig::default();
+    if std::env::var("SPACE_SPACED_RETAIN_OUTPUT_WITH_EXIT").as_deref() == Ok("1") {
+        config.output_retention = pplx_space_spaced_guest_execution::OutputRetention::ExitRecord;
+    }
     if let Some(path) = pplx_space_test_hooks::test_hook_var("SPACE_SPACED_GUEST_BRIDGE_SOCKET") {
         config.bridge_socket_path = Some(std::path::PathBuf::from(path));
     }

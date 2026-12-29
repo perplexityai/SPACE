@@ -111,6 +111,7 @@ pub(super) async fn write(
     let WriteTarget { file, replacement } = open_write_target(
         path.expose().into(),
         open.append,
+        open.mode,
         owner_uid,
         tasks.clone(),
         resolution,
@@ -183,6 +184,7 @@ pub(super) async fn write_batch(
         } = open_write_target(
             path.expose().into(),
             entry.append,
+            None,
             effective_uid(),
             tasks.clone(),
             resolution,

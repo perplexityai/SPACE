@@ -76,12 +76,26 @@ impl SandboxController {
         db: &Db,
         sandbox: &Sandbox,
         metric_identity: SandboxApiMetricIdentity,
-        id: SandboxId,
         path: String,
         user: Option<GuestUserName>,
+        resolve: bool,
     ) -> Result<SpacedStatResponse, ControllerError> {
         self.guest_access()
-            .spaced_stat(db, sandbox, metric_identity, id, path, user)
+            .spaced_stat(db, sandbox, metric_identity, path, user, resolve)
+            .await
+    }
+
+    /// Forwards to `GuestAccess::spaced_discover`.
+    pub async fn spaced_discover(
+        &self,
+        db: &Db,
+        sandbox: &Sandbox,
+        metric_identity: SandboxApiMetricIdentity,
+        id: SandboxId,
+        user: Option<GuestUserName>,
+    ) -> Result<pplx_space_sbx_mgr_client::operations::DiscoverResponse, ControllerError> {
+        self.guest_access()
+            .spaced_discover(db, sandbox, metric_identity, id, user)
             .await
     }
 
@@ -96,6 +110,19 @@ impl SandboxController {
     ) -> Result<SpacedFileInfoStream, ControllerError> {
         self.guest_access()
             .spaced_list(db, sandbox, metric_identity, id, options)
+            .await
+    }
+
+    /// Forwards to `GuestAccess::spaced_walk`.
+    pub async fn spaced_walk(
+        &self,
+        db: &Db,
+        sandbox: &Sandbox,
+        metric_identity: SandboxApiMetricIdentity,
+        request: pplx_space_sbx_mgr_client::proto::SpacedWalkRequest,
+    ) -> Result<super::spaced::SpacedWalkEventStream, ControllerError> {
+        self.guest_access()
+            .spaced_walk(db, sandbox, metric_identity, request)
             .await
     }
 

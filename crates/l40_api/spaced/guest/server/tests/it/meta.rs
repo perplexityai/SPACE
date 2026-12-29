@@ -207,6 +207,7 @@ async fn bridge_guest_data_plane_accepts_after_bridge_listener_is_ready() {
 
     let response = client
         .stat_info(StatRequest {
+            resolve: false,
             path: temp_dir.path().display().to_string(),
             user: None,
         })

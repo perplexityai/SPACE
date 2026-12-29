@@ -21,6 +21,7 @@ pub(crate) use files::access::{
     FileAccessAuthorization, FileAccessCall, FileAccessDecision, FileAccessGrant, FileAccessStep,
 };
 pub(crate) mod guest_config;
+mod launch_context;
 pub(crate) mod network_policy;
 mod operations;
 mod owner_scope;
@@ -152,6 +153,10 @@ fn mounted_operations() -> Vec<(NativeOperation, MethodRouter<AppState>)> {
             guest_config::get_sandbox_guest_config,
         ),
         mount(
+            native::GET_SANDBOX_LAUNCH_CONTEXT,
+            launch_context::get_sandbox_launch_context,
+        ),
+        mount(
             native::SET_SANDBOX_PRIVILEGE_ELEVATION,
             guest_config::set_sandbox_privilege_elevation,
         ),
@@ -197,6 +202,7 @@ fn mounted_operations() -> Vec<(NativeOperation, MethodRouter<AppState>)> {
         mount(native::GET_SNAPSHOT, snapshots::get_snapshot),
         mount(native::STAT_FILE, files::stat_file),
         mount(native::LIST_FILES, files::list_files),
+        mount(native::WALK_FILES, files::walk_files),
         mount(native::READ_FILE, files::read_file),
         mount_with_body_limit(
             native::WRITE_FILE,
@@ -245,6 +251,7 @@ fn fails_over_from_silent_pods(operation: NativeOperation) -> bool {
         native::GET_SANDBOX,
         native::GET_SANDBOX_STATS,
         native::STREAM_SANDBOX_METRICS,
+        native::GET_SANDBOX_LAUNCH_CONTEXT,
         native::CREATE_TERMINAL_SESSION,
         native::CREATE_PROCESS_SESSION,
         native::CREATE_COMMAND,
@@ -260,6 +267,7 @@ fn fails_over_from_silent_pods(operation: NativeOperation) -> bool {
         native::CLOSE_PORT,
         native::STAT_FILE,
         native::LIST_FILES,
+        native::WALK_FILES,
         native::READ_FILE,
         native::WRITE_FILE,
         native::WRITE_FILE_BATCH,

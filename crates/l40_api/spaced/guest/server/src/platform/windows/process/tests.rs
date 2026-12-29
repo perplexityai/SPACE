@@ -25,6 +25,7 @@ fn record() -> Arc<Record> {
 fn chunk(byte: u8) -> process_event::Event {
     process_event::Event::Stdout(ProcessOutput {
         data: vec![byte; OUTPUT_CHUNK_BYTES],
+        offset: None,
     })
 }
 

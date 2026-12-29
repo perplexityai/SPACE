@@ -24,7 +24,7 @@ pub use pplx_space_sbx_mgr_protocol::{
     is_restore_upgrade_retained_backup_reason, is_retained_filesystem_only_copy_status,
     is_stop_not_admitted, is_suspend_publication_pending_status, is_template_policy_dependency,
     is_unguarded_forward_rules_refusal, legacy_suspend_evidence_requires_retention, lifecycle,
-    mark_restart_retry_on_successor, memory_policy_refusal_status, operations,
+    mark_restart_retry_on_successor, memory_policy_refusal_status, operations, platform,
     policy_ref_mismatch_status, proto, response_supports_restore_upgrade_retention,
     restart_retry_on_successor_status, retained_filesystem_only_copy_status,
     stop_not_admitted_status, suspend_evidence_requires_retention,

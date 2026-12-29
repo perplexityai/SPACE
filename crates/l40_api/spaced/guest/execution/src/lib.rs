@@ -27,6 +27,16 @@ use tonic::{Request, Response, Status};
 
 type GuestFileInfoStream =
     std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<FileInfo, Status>> + Send>>;
+type GuestWalkStream = std::pin::Pin<
+    Box<
+        dyn futures_util::Stream<
+                Item = Result<
+                    pplx_space_spaced_guest_protocol::proto::bridge_guest::WalkEvent,
+                    Status,
+                >,
+            > + Send,
+    >,
+>;
 type GuestFileChunkStream =
     std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<FileChunk, Status>> + Send>>;
 const IDEMPOTENCY_RECORD_TTL: Duration = Duration::from_secs(60);
@@ -54,7 +64,10 @@ mod placement;
 mod process;
 mod worker_executable;
 pub use attached::{AttachedChild, AttachedCommand, AttachedProgram};
-pub use execution::{CreateExecutionServiceError, ExecutionService, ExecutionServiceConfig};
+pub use execution::{
+    CreateExecutionServiceError, ExecutionService, ExecutionServiceConfig, LaunchDefaults,
+    OutputRetention,
+};
 use idempotency::IdempotencyStore;
 pub use identity_policy::IdentityPolicy;
 pub use placement::ExecutionCgroups;

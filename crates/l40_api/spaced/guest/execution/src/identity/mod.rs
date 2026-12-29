@@ -12,6 +12,15 @@ pub(super) use other::GuestAccount;
 #[cfg(all(unix, not(target_os = "linux")))]
 pub(super) use unix::GuestAccount;
 
+impl GuestAccount {
+    pub(crate) fn login_shell(&self) -> &std::path::Path {
+        match self.shell() {
+            path if path.as_os_str().is_empty() => std::path::Path::new("/bin/sh"),
+            path => path,
+        }
+    }
+}
+
 #[cfg(any(target_os = "linux", test))]
 fn supplementary_groups_match(
     mut current: Vec<nix::unistd::Gid>,

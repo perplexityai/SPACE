@@ -215,11 +215,13 @@ native_operations! {
     REMOVE_FILE = NativeOperation::new("/v1/sandboxes/{sandbox_id}/files:remove", Post, "removeFile", Incubating);
     RENAME_FILE = NativeOperation::new("/v1/sandboxes/{sandbox_id}/files:rename", Post, "renameFile", Incubating);
     STAT_FILE = NativeOperation::new("/v1/sandboxes/{sandbox_id}/files:stat", Post, "statFile", Incubating);
+    WALK_FILES = NativeOperation::new("/v1/sandboxes/{sandbox_id}/files:walk", Post, "walkFiles", Incubating);
     WRITE_FILE = NativeOperation::new("/v1/sandboxes/{sandbox_id}/files:write", Post, "writeFile", Incubating);
     WRITE_FILE_BATCH = NativeOperation::new("/v1/sandboxes/{sandbox_id}/files:write_batch", Post, "writeFileBatch", Incubating);
     STREAM_SANDBOX_LIFECYCLE_EVENTS = NativeOperation::new("/v1/sandboxes/{sandbox_id}/lifecycle-events", Get, "streamSandboxLifecycleEvents", IncubatingHidden);
     STREAM_SANDBOX_METRICS = NativeOperation::new("/v1/sandboxes/{sandbox_id}/metrics-stream", Get, "streamSandboxMetrics", IncubatingHidden);
     GET_SANDBOX_GUEST_CONFIG = NativeOperation::new("/v1/sandboxes/{sandbox_id}/guest-config", Get, "getSandboxGuestConfig", Incubating);
+    GET_SANDBOX_LAUNCH_CONTEXT = NativeOperation::new("/v1/sandboxes/{sandbox_id}/launch-context", Get, "getSandboxLaunchContext", IncubatingHidden);
     SET_SANDBOX_PRIVILEGE_ELEVATION = NativeOperation::new("/v1/sandboxes/{sandbox_id}/guest-config/privilege-elevation", Put, "setSandboxPrivilegeElevation", Incubating);
     SET_SANDBOX_SSH_ACCESS = NativeOperation::new("/v1/sandboxes/{sandbox_id}/guest-config/ssh", Put, "setSandboxSshAccess", Incubating);
     CREATE_SANDBOX_SSH_SESSION = NativeOperation::new("/v1/sandboxes/{sandbox_id}/ssh-sessions", Post, "createSandboxSshSession", Incubating);

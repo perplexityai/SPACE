@@ -22,6 +22,8 @@ fn main() -> anyhow::Result<()> {
         )
         .skip_debug([".space.spaced.operations.v1.SendInputRequest"])
         .bytes(".space.spaced.operations.v1.FileChunk.data");
+    let operations_builder =
+        operations_builder.extern_path(".space.spaced.platform.v1", "crate::proto::platform");
     pplx_space_common_proto_build::compile_protos(
         operations_builder,
         std::slice::from_ref(&operations_proto),

@@ -5,7 +5,8 @@ use std::fmt;
 
 use pplx_space_public_api::routes::{
     CREATE_DIRECTORY, DISABLE_FILE_CHANGES, ENABLE_FILE_CHANGES, LIST_FILES, LIST_MODIFIED_FILES,
-    NativeOperation, READ_FILE, REMOVE_FILE, RENAME_FILE, STAT_FILE, WRITE_FILE, WRITE_FILE_BATCH,
+    NativeOperation, READ_FILE, REMOVE_FILE, RENAME_FILE, STAT_FILE, WALK_FILES, WRITE_FILE,
+    WRITE_FILE_BATCH,
 };
 
 /// One Native `files:*` route.
@@ -13,6 +14,7 @@ use pplx_space_public_api::routes::{
 pub enum FileOperation {
     Stat,
     List,
+    Walk,
     Read,
     Write,
     WriteBatch,
@@ -25,9 +27,10 @@ pub enum FileOperation {
 }
 
 impl FileOperation {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::Stat,
         Self::List,
+        Self::Walk,
         Self::Read,
         Self::Write,
         Self::WriteBatch,
@@ -43,6 +46,7 @@ impl FileOperation {
         match self {
             Self::Stat => STAT_FILE,
             Self::List => LIST_FILES,
+            Self::Walk => WALK_FILES,
             Self::Read => READ_FILE,
             Self::Write => WRITE_FILE,
             Self::WriteBatch => WRITE_FILE_BATCH,
@@ -60,6 +64,7 @@ impl FileOperation {
         match self {
             Self::Stat => "stat",
             Self::List => "list",
+            Self::Walk => "walk",
             Self::Read => "read",
             Self::Write => "write",
             Self::WriteBatch => "write_batch",

@@ -416,10 +416,9 @@ async fn run_case() {
                 entries: vec![WriteBatchEntry {
                     path: path.display().to_string(),
                     data: b"worker data".to_vec(),
-                    append: false,
+                    ..Default::default()
                 }],
-                idempotency_key: None,
-                user: None,
+                ..Default::default()
             }),
         )
         .await

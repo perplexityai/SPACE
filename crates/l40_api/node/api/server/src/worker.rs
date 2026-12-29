@@ -634,6 +634,8 @@ sandbox_scoped_requests!(
     pplx_space_sbx_mgr_client::proto::SetNetworkPolicyRequest,
     pplx_space_sbx_mgr_client::proto::SpacedGetStatusRequest,
     pplx_space_sbx_mgr_client::proto::SpacedWaitReadyRequest,
+    pplx_space_sbx_mgr_client::proto::SpacedDiscoverRequest,
+    pplx_space_sbx_mgr_client::proto::SpacedWalkRequest,
     pplx_space_sbx_mgr_client::proto::SpacedStatRequest,
     pplx_space_sbx_mgr_client::proto::SpacedListRequest,
     pplx_space_sbx_mgr_client::proto::SpacedReadRequest,
@@ -904,6 +906,7 @@ fn reject_public_cold_boot_restore(
 
 #[tonic::async_trait]
 impl WorkerApi for WorkerApiService {
+    type SpacedWalkStream = PinnedResponseStream<pplx_space_sbx_mgr_client::operations::WalkEvent>;
     type SpacedListStream = PinnedResponseStream<pplx_space_sbx_mgr_client::proto::SpacedFileInfo>;
     type SpacedReadStream = PinnedResponseStream<pplx_space_sbx_mgr_client::proto::SpacedFileChunk>;
     type SpacedWatchStream =
@@ -1226,6 +1229,26 @@ impl WorkerApi for WorkerApiService {
             )
         })
         .await
+    }
+
+    async fn spaced_discover(
+        &self,
+        r: Request<pplx_space_sbx_mgr_client::proto::SpacedDiscoverRequest>,
+    ) -> Result<Response<pplx_space_sbx_mgr_client::operations::DiscoverResponse>, Status> {
+        fwd_sbx_guest_read!(
+            self,
+            SandboxBudget::Shared,
+            "SpacedDiscover",
+            spaced_discover,
+            r
+        )
+    }
+
+    async fn spaced_walk(
+        &self,
+        r: Request<pplx_space_sbx_mgr_client::proto::SpacedWalkRequest>,
+    ) -> Result<Response<Self::SpacedWalkStream>, Status> {
+        fwd_sbx_read_stream!(self, "SpacedWalk", spaced_walk, r)
     }
 
     async fn spaced_stat(

@@ -485,8 +485,11 @@ async fn operation_connection_does_not_inherit_readiness_capabilities() {
     task.abort();
 }
 
+// An older guest has no created processes and does not read the opener that
+// carries a write's `mode`. The host refuses a request that needs one of
+// them, and still runs those that do not.
 #[tokio::test]
-async fn older_guest_accepts_start_but_refuses_created_process_calls() {
+async fn opt_in_requests_are_refused_for_a_guest_that_cannot_honour_them() {
     let directory = tempfile::tempdir().unwrap();
     let socket = directory.path().join("bridge.sock");
     let task =
@@ -499,6 +502,10 @@ async fn older_guest_accepts_start_but_refuses_created_process_calls() {
             pplx_space_guest_process::ProcessCommand::new(command).expect("command"),
         )
     };
+    let write = |mode| {
+        let data = futures_util::stream::iter([Ok(b"hello".to_vec())]);
+        client.write_stream_with_idempotency("/tmp/test-file".into(), false, None, None, mode, data)
+    };
     let start = client
         .start_process_stream_with_options(pplx_space_spaced_host_client::StartProcessOptions {
             idempotency_key: Some("start-key".parse().expect("key")),
@@ -506,6 +513,7 @@ async fn older_guest_accepts_start_but_refuses_created_process_calls() {
         })
         .await;
     assert!(start.is_ok(), "{start:?}");
+    write(None).await.expect("a write without a mode");
     let process_id = pplx_space_guest_process::ProcessId::new();
     for (name, result) in [
         ("create", client.create_process(options()).await.map(drop)),
@@ -520,6 +528,7 @@ async fn older_guest_accepts_start_but_refuses_created_process_calls() {
             "inspect",
             client.inspect_process(&process_id).await.map(drop),
         ),
+        ("write mode", write(Some(0o600)).await.map(drop)),
     ] {
         let refused = result
             .as_ref()

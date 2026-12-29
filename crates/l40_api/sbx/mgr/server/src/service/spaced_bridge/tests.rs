@@ -444,8 +444,11 @@ fn process_event_to_spaced_keeps_the_connected_output_cursor() {
 /// caller as an answer with nothing in it.
 #[test]
 fn stat_to_file_info_rejects_a_reply_without_file_info() {
-    let error = stat_to_file_info(host_proto::StatResponse { info: None })
-        .expect_err("a stat reply without file info must fail");
+    let error = stat_to_file_info(host_proto::StatResponse {
+        info: None,
+        resolved: false,
+    })
+    .expect_err("a stat reply without file info must fail");
 
     assert_eq!(error.code(), tonic::Code::Internal);
     assert_eq!(error.message(), "spaced host omitted stat file info");
