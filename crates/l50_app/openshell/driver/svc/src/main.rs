@@ -7,8 +7,9 @@ use anyhow::Context;
 use clap::Parser;
 use pplx_space_openshell_driver::admission::{GatewayTls, gateway_endpoint};
 use pplx_space_openshell_driver::config::DEFAULT_SANDBOX_IMAGE;
+use pplx_space_openshell_driver::policy::BaselineAllow;
 use pplx_space_openshell_driver::{
-    DomainName, DriverConfig, HttpSpaceApi, NetworkPolicyV1, SpaceApiEndpoint, SpaceApiToken,
+    DriverConfig, HttpSpaceApi, NetworkPolicyV1, SpaceApiEndpoint, SpaceApiToken,
     parse_network_policy, serve,
 };
 
@@ -94,7 +95,8 @@ struct Cli {
     #[arg(long, env = "OPENSHELL_DRIVER_NETWORK_POLICY")]
     network_policy: Option<String>,
 
-    /// Domains every synced policy without HTTP rules allows, comma-separated.
+    /// Hosts every synced policy without HTTP rules allows, comma-separated.
+    /// Each is `host` (port 443) or `host:port`; `*.example.com` is a wildcard.
     #[arg(
         long,
         env = "OPENSHELL_DRIVER_BASELINE_ALLOW_DOMAINS",
@@ -119,9 +121,10 @@ fn driver_config(cli: Cli) -> anyhow::Result<DriverConfig> {
         .map(|domain| domain.trim())
         .filter(|domain| !domain.is_empty())
         .map(|domain| {
-            domain.parse::<DomainName>().with_context(|| {
-                format!("invalid OPENSHELL_DRIVER_BASELINE_ALLOW_DOMAINS entry {domain:?}")
-            })
+            domain
+                .parse::<BaselineAllow>()
+                .map_err(anyhow::Error::msg)
+                .context("invalid OPENSHELL_DRIVER_BASELINE_ALLOW_DOMAINS entry")
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
     let gateway = cli

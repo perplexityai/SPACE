@@ -7,8 +7,9 @@
 //!   SPACE gateway learns which IPs belong to an allowed domain from the DNS
 //!   answers the guest receives, and the guest image resolves through
 //!   [`GUEST_DNS_RESOLVERS`].
-//! - The operator's baseline domains, if any, are allowed on port 443 in every policy
-//!   without HTTP rules, including an empty one, along with the resolvers.
+//! - The operator's baseline, if any, is allowed in every policy without HTTP
+//!   rules, including an empty one, along with the resolvers. Each entry is
+//!   an exact domain or a `*.` wildcard on one port, 443 unless it names one.
 //!   Sandbox tools that download their binaries on first use otherwise hang
 //!   on dropped DNS and TCP under deny-all.
 //!
@@ -27,10 +28,11 @@
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr};
+use std::str::FromStr;
 
 use pplx_space_net_common::{
     DomainName, EgressAllowV1, EgressDefaultAction, EgressDestinationV1, EgressPolicyV1,
-    ExactEndpointV1, NetworkPolicyV1, PortRange, TlsInterception,
+    ExactEndpointV1, NetworkPolicyV1, PortRange, TlsInterception, WildcardDomainName,
 };
 use pplx_space_openshell_protocol::openshell::sandbox::v1::{
     L7Allow, L7Rule, NetworkEndpoint, NetworkEnforcementMode, NetworkPolicyRule, NetworkTlsMode,
@@ -63,11 +65,42 @@ pub struct Translation {
 #[error("OpenShell policy cannot be enforced by SPACE: {0}")]
 pub struct Untranslatable(pub String);
 
+/// One operator baseline entry: `host` opens port 443 and `host:port` opens
+/// that port. The host is an exact domain or a `*.example.com` wildcard,
+/// which in SPACE covers every subdomain at any depth but not the apex.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BaselineAllow {
+    pub destination: EgressDestinationV1,
+    pub port: u16,
+}
+
+impl FromStr for BaselineAllow {
+    type Err = String;
+
+    fn from_str(entry: &str) -> Result<Self, Self::Err> {
+        let (host, port) = match entry.rsplit_once(':') {
+            None => (entry, 443),
+            Some((host, port)) => match port.parse::<u16>() {
+                Ok(port) if port != 0 => (host, port),
+                _ => return Err(format!("{entry}: port must be 1 to 65535")),
+            },
+        };
+        let destination = if host.starts_with("*.") {
+            host.parse::<WildcardDomainName>()
+                .map(EgressDestinationV1::WildcardDomain)
+        } else {
+            host.parse::<DomainName>().map(EgressDestinationV1::Domain)
+        }
+        .map_err(|error| format!("{entry}: {error}"))?;
+        Ok(Self { destination, port })
+    }
+}
+
 /// Translates `policy`; no policy, or one without network rules, denies all
 /// egress except `baseline`.
 pub fn translate(
     policy: Option<&SandboxPolicy>,
-    baseline: &[DomainName],
+    baseline: &[BaselineAllow],
 ) -> Result<Translation, Untranslatable> {
     let mut notes = Vec::new();
     let mut grants = Grants::default();
@@ -113,8 +146,12 @@ pub fn translate(
             )));
         }
         if !baseline.is_empty() {
+            let hosts: Vec<_> = baseline
+                .iter()
+                .map(|entry| format!("{}:{}", entry.destination, entry.port))
+                .collect();
             notes.push(format!(
-                "baseline domains {baseline:?} not allowed: SPACE cannot combine host allows \
+                "baseline {hosts:?} not allowed: SPACE cannot combine host allows \
                  with HTTP rules"
             ));
         }
@@ -140,7 +177,7 @@ struct Grants {
 /// when a domain must resolve, the baseline, then the hosts.
 fn host_allows(
     hosts: Vec<(String, EgressDestinationV1, Vec<PortRange>)>,
-    baseline: &[DomainName],
+    baseline: &[BaselineAllow],
     notes: &mut Vec<String>,
 ) -> Result<Vec<EgressAllowV1>, Untranslatable> {
     let mut entries: Vec<(EgressDestinationV1, Vec<PortRange>)> = Vec::new();
@@ -166,10 +203,10 @@ fn host_allows(
             );
         }
     }
-    for domain in baseline {
+    for entry in baseline {
         add(
-            EgressDestinationV1::Domain(domain.clone()),
-            vec![PortRange::new(443, 443).expect("valid HTTPS port")],
+            entry.destination.clone(),
+            vec![PortRange::new(entry.port, entry.port).expect("nonzero baseline port")],
         );
     }
     for (_, host, ports) in hosts {

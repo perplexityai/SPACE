@@ -42,7 +42,6 @@ use crate::lifecycle::{
 use crate::policy::translate;
 use crate::space_api::{SpaceApi, SpaceApiError};
 use crate::status::{Admission, driver_sandbox};
-use pplx_space_net_common::DomainName;
 use pplx_space_openshell_protocol::openshell::sandbox::v1::GetSandboxConfigResponse;
 use pplx_space_public_api::PublicSandboxId;
 
@@ -423,7 +422,7 @@ enum Applied {
 /// for the next poll.
 async fn apply(
     lifecycle: &SandboxLifecycle,
-    baseline: &[DomainName],
+    baseline: &[crate::policy::BaselineAllow],
     sync: &mut ConfigurationSync,
     sandbox_id: &OpenShellSandboxId,
     space_id: PublicSandboxId,

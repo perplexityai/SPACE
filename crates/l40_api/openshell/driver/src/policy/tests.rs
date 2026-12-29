@@ -454,8 +454,40 @@ fn translated_http_policies_pass_space_validation() {
     }
 }
 
-fn baseline() -> Vec<DomainName> {
+fn baseline() -> Vec<BaselineAllow> {
     vec!["tools.example.com".parse().unwrap()]
+}
+
+#[test]
+fn a_baseline_entry_names_its_port_and_may_be_a_wildcard() {
+    let baseline: Vec<BaselineAllow> = [
+        "tools.example.com",
+        "tools.example.com:50051",
+        "*.gpu.example.com",
+    ]
+    .iter()
+    .map(|entry| entry.parse().unwrap())
+    .collect();
+
+    let translation = super::translate(None, &baseline).unwrap();
+
+    assert_eq!(
+        json(&translation)["egress"]["allow"],
+        serde_json::json!([
+            {"ip": "8.8.8.8", "ports":"53"},
+            {"ip": "1.1.1.1", "ports":"53"},
+            {"domain": "tools.example.com","ports":"443,50051"},
+            {"wildcard_domain": "*.gpu.example.com","ports":"443"},
+        ])
+    );
+    for invalid in [
+        "tools.example.com:0",
+        "tools.example.com:https",
+        "*.com:443x",
+        "*",
+    ] {
+        assert!(invalid.parse::<BaselineAllow>().is_err(), "{invalid}");
+    }
 }
 
 #[test]
