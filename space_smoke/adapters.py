@@ -683,7 +683,7 @@ def _check_guarded_policy_writes_env(values: Mapping[str, str | None]) -> None:
     for key, value in values.items():
         if key not in GUARDED_POLICY_WRITES_ENV_KEYS:
             raise ValueError(f"refusing non-guarded-policy-writes env key {key!r}")
-        if value is not None and value not in _GUARDED_POLICY_WRITES_VALUES:
+        if value is not None and (not isinstance(value, str) or value not in _GUARDED_POLICY_WRITES_VALUES):
             raise ValueError(f"refusing guarded policy writes env value {value!r} for {key}")
 
 
