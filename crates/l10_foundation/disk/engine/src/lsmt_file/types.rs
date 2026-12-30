@@ -30,11 +30,29 @@ pub const MAX_STACK_LAYERS: usize = 255;
 /// of the loads.
 pub(super) const MAX_SEALED_INDEX_MAPPINGS: u64 = 268_435_456;
 
+/// What the parent field of a header says.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum ParentField {
+    /// The field is all zero, or it holds the nil uuid as `create` writes it.
+    Absent,
+    Named(Uuid),
+    /// Any other bytes: a base cannot be told from a layer that lost its parent.
+    Malformed,
+}
+
+impl ParentField {
+    pub(super) fn named(self) -> Option<Uuid> {
+        match self {
+            Self::Named(uuid) => Some(uuid),
+            Self::Absent | Self::Malformed => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct ReadOnlyLayerMetadata {
     pub(super) uuid: Uuid,
-    /// `None` where the field is empty, no uuid or the nil uuid.
-    pub(super) parent_uuid: Option<Uuid>,
+    pub(super) parent: ParentField,
     pub(super) virtual_size: u64,
     pub(super) index_offset: u64,
     pub(super) index_size: u64,

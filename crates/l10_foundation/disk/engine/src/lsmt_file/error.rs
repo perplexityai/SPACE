@@ -37,7 +37,8 @@ pub enum FileErrorKind {
 /// Why [`stack_files`](crate::lsmt_file::stack_files) does not take the write file for the
 /// child of the newest lower layer, or why [`open_files_ro`](crate::lsmt_file::open_files_ro)
 /// does not take a layer of its list for the child of the one under it. A `layer` is the
-/// position in that list, where the oldest is 0. [`FileError::downcast_ref`] gives it.
+/// position in that list, where the oldest is 0. An open or a path check of a write file
+/// gives [`DataIndexMismatch`](Self::DataIndexMismatch). [`FileError::downcast_ref`] gives it.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ParentError {
     /// The parent field of the write file is empty, no uuid or the nil uuid.
@@ -63,6 +64,13 @@ pub enum ParentError {
     /// The oldest layer names a parent: the layers under it are not in the list.
     #[error("the oldest layer names the parent {declared}: the layers under it are missing")]
     BaseNamesParent { declared: Uuid },
+    /// The parent field of the oldest layer holds bytes that are neither empty nor a uuid.
+    #[error("the parent field of the oldest layer is malformed: it is neither empty nor a uuid")]
+    BaseParentMalformed,
+    /// The headers of the data file and of the index file of a write file name different
+    /// parents.
+    #[error("RW data/index parent UUID mismatch")]
+    DataIndexMismatch,
 }
 
 /// Why the open of a sparse upper refuses a record of its index file that has a place in

@@ -22,6 +22,8 @@ mod port_local_offload;
 #[cfg(target_os = "linux")]
 mod port_local_seek;
 #[cfg(target_os = "linux")]
+mod port_parent;
+#[cfg(target_os = "linux")]
 mod port_read_plan;
 #[cfg(target_os = "linux")]
 mod port_readonly;
