@@ -10,7 +10,11 @@ use std::task::Poll;
 use std::time::Duration;
 
 #[cfg(target_os = "linux")]
-use pplx_space_ublk_transport::{CtrlPort, DevError, QueueWorkers, UVMUblkDev, UVMUblkTarget};
+use pplx_space_ublk_transport::{
+    CtrlPort, DevError, QueueEnd, QueueWorkError, QueueWorkers, ServeFailure, ServeFailureKind,
+    UVMUblkDev, UVMUblkTarget,
+};
+use tokio::sync::watch;
 
 /// The exit code of a process that ended while its device still stands. It
 /// means nothing else.
@@ -75,9 +79,42 @@ where
     W: QueueWorkers<T>,
 {
     async fn stopped(mut self) -> Result<(), DevError> {
-        self.wait_stop_and_close(STOP_LIMIT).await?;
-        Ok(())
+        let failures = self.failures();
+        clean_stop(failures, self.wait_stop_and_close(STOP_LIMIT)).await
     }
+}
+
+/// What a wait for the stop gave, judged. The stop is clean only when every
+/// queue ended with no slot lost and no panic, and no failure was recorded.
+/// The wait can give the ends and leave a failure unread: a queue can tell it
+/// after the wait last looked, and before its end is taken.
+#[cfg(target_os = "linux")]
+async fn clean_stop(
+    failures: watch::Receiver<Option<ServeFailure>>,
+    wait: impl Future<Output = Result<Vec<Result<QueueEnd, QueueWorkError>>, DevError>>,
+) -> Result<(), DevError> {
+    let ends = wait.await?;
+    // Read after the ends: a queue tells its failure before its end.
+    if let Some(failure) = failures.borrow().clone() {
+        return Err(DevError::ServeFailed(failure));
+    }
+    for (qid, end) in (0u16..).zip(&ends) {
+        let kind = match end {
+            Ok(end) if end.panicked > 0 => ServeFailureKind::Panic,
+            Ok(end) if !end.failed.is_empty() => ServeFailureKind::Slot,
+            Ok(_) => continue,
+            Err(QueueWorkError::Queue(_)) => ServeFailureKind::Setup,
+            Err(QueueWorkError::NoResult) => ServeFailureKind::WorkerLost,
+            Err(QueueWorkError::EndNotKnown) => ServeFailureKind::EndNotKnown,
+        };
+        return Err(DevError::ServeFailed(ServeFailure {
+            qid,
+            tag: None,
+            kind,
+            cause: format!("{end:?}"),
+        }));
+    }
+    Ok(())
 }
 
 /// The call on a device that gave an error.

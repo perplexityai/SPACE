@@ -3,10 +3,13 @@
 use std::time::Duration;
 
 use pplx_space_ublk_transport::{
-    CtrlError, CtrlOp, DevError, Geometry, ServeFailure, ServeFailureKind,
+    CtrlError, CtrlOp, DevError, Geometry, QueueEnd, QueueWorkError, ServeFailure, ServeFailureKind,
 };
+use tokio::sync::watch;
 
-use super::super::{AwaitStop, DeviceCall, end_process_if_device_stands, wait_within};
+use super::super::{
+    AwaitStop, DeviceCall, clean_stop, end_process_if_device_stands, wait_within,
+};
 use super::*;
 
 /// Two queues that do not end and a delete of the test's choosing.
@@ -82,6 +85,79 @@ fn a_stop_that_comes_in_time_is_not_ended_later() {
     let device = Stops(device, std::future::ready(Ok(())));
     run(wait_within(device, limit));
     std::thread::sleep(limit * 3);
+}
+
+fn clean_end() -> Result<QueueEnd, QueueWorkError> {
+    Ok(QueueEnd {
+        slots: 1,
+        failed: Vec::new(),
+        panicked: 0,
+    })
+}
+
+/// The wait of the transport looks for a failure before it looks at the ends.
+/// A queue that reports between the two looks leaves the wait with every end
+/// and a failure that it has not read.
+#[test]
+fn a_failure_told_while_the_ends_are_taken_is_not_a_clean_stop() {
+    if !is_child() {
+        return assert_ended_for(
+            "linux::a_failure_told_while_the_ends_are_taken_is_not_a_clean_stop",
+            "EndNotKnown",
+        );
+    }
+    let (tell, failures) = watch::channel(None);
+    let wait = async move {
+        tell.send_replace(Some(ServeFailure {
+            qid: 2,
+            tag: None,
+            kind: ServeFailureKind::EndNotKnown,
+            cause: "stand-in".to_owned(),
+        }));
+        Ok(vec![
+            clean_end(),
+            clean_end(),
+            Err(QueueWorkError::EndNotKnown),
+        ])
+    };
+    let (device, _ends) = two_queues();
+    let device = Stops(device, clean_stop(failures, wait));
+    run(ServingDevice::new(device).stop());
+}
+
+#[test]
+fn a_stop_is_clean_only_with_clean_ends_and_no_failure() {
+    let judged = |told: Option<ServeFailure>, end| {
+        let (_tell, failures) = watch::channel(told);
+        let ends = vec![clean_end(), end];
+        run(clean_stop(failures, std::future::ready(Ok(ends))))
+    };
+    assert!(judged(None, clean_end()).is_ok());
+    let told = judged(Some(failure()), clean_end());
+    assert!(
+        matches!(&told, Err(DevError::ServeFailed(told)) if *told == failure()),
+        "{told:?}"
+    );
+    let panicked = Ok(QueueEnd {
+        slots: 1,
+        failed: Vec::new(),
+        panicked: 1,
+    });
+    for (end, expected) in [
+        (panicked, ServeFailureKind::Panic),
+        (Err(QueueWorkError::NoResult), ServeFailureKind::WorkerLost),
+        (
+            Err(QueueWorkError::EndNotKnown),
+            ServeFailureKind::EndNotKnown,
+        ),
+    ] {
+        let judged = judged(None, end);
+        assert!(
+            matches!(&judged, Err(DevError::ServeFailed(told))
+                if told.kind == expected && told.qid == 1),
+            "{judged:?}"
+        );
+    }
 }
 
 #[test]

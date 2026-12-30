@@ -46,7 +46,9 @@ which runs no hook.
 
 To stop the device, call `stop`. It takes the device back with `into_stopping`
 and waits for another process to stop the device; the serving process stops and
-deletes nothing. A queue that ends between that look and the stop is not told
+deletes nothing. The stop is clean only when every queue ended with no slot lost
+and no panic, and no queue has told a failure, also one told while the ends were
+taken. Anything else ends the process with 75. A queue that ends between that look and the stop is not told
 apart from the ends that the stop causes.
 
 The wait has `STOP_LIMIT`, 30 s, for the stop and the end of the queues. With no

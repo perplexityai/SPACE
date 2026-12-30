@@ -14,7 +14,7 @@ workspace = true
 async-trait = { workspace = true }
 libc = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["rt"] }
+tokio = { workspace = true, features = ["rt", "sync"] }
 tracing = { workspace = true }
 
 # internal
