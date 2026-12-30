@@ -92,12 +92,53 @@ fn find(directory: &Path, say_so: &mut Vec<PathBuf>) {
                 "UnmountVolumeRequest",
                 "VolumeSlotContent",
             ];
-            if of_the_guest
+            if declared_messages(&text)
                 .iter()
-                .any(|name| text.contains(&format!("message {name} ")))
+                .any(|name| of_the_guest.contains(&name.as_str()))
             {
                 say_so.push(path);
             }
         }
     }
+}
+
+/// The names a `.proto` text declares with `message`, however the declaration
+/// is laid out. Comments declare nothing.
+fn declared_messages(text: &str) -> Vec<String> {
+    let mut code = String::new();
+    let mut rest = text;
+    while let Some((before, comment, end)) = [("//", "\n"), ("/*", "*/")]
+        .into_iter()
+        .filter_map(|(open, end)| {
+            let (before, comment) = rest.split_once(open)?;
+            Some((before, comment, end))
+        })
+        .min_by_key(|(before, _, _)| before.len())
+    {
+        code.push_str(before);
+        // A comment stands between two words as a space does.
+        code.push(' ');
+        rest = comment.split_once(end).map_or("", |(_, after)| after);
+    }
+    code.push_str(rest);
+    let words: Vec<_> = code
+        .split(|symbol: char| !(symbol.is_ascii_alphanumeric() || symbol == '_'))
+        .filter(|word| !word.is_empty())
+        .collect();
+    words
+        .windows(2)
+        .filter(|pair| pair[0] == "message")
+        .map(|pair| pair[1].to_owned())
+        .collect()
+}
+
+#[test]
+fn a_message_is_found_however_its_declaration_is_laid_out() {
+    let text = "// message InAComment {\n/* message InABlock {} */\n\
+                message Spaced {}\nmessage Tight{}\nmessage\n  Broken\n{}\n\
+                message /* between */ Split {}";
+    assert_eq!(
+        declared_messages(text),
+        ["Spaced", "Tight", "Broken", "Split"]
+    );
 }
