@@ -153,15 +153,20 @@ mod tests {
         assert_eq!(Ask::decode(&bytes[..15]), None);
         assert_eq!(Ask::decode(&[0; 17]), None);
 
-        for status in [
-            Status::Present,
-            Status::Later,
-            Status::Failed,
-            Status::Refused,
-            Status::Passed,
+        for (status, code) in [
+            (Status::Present, 0),
+            (Status::Later, 1),
+            (Status::Failed, 2),
+            (Status::Refused, 3),
+            (Status::Passed, 4),
         ] {
-            let answer = Answer { number: 7, status };
-            assert_eq!(Answer::decode(&answer.encode()), Some(answer));
+            let answer = Answer {
+                number: 0x0102,
+                status,
+            };
+            let bytes = [2, 1, 0, 0, 0, 0, 0, 0, code, 0, 0, 0, 0, 0, 0, 0];
+            assert_eq!(answer.encode(), bytes);
+            assert_eq!(Answer::decode(&bytes), Some(answer));
         }
         let unknown = encode(7, 9, 0);
         let answer = Answer::decode(&unknown).expect("an answer");

@@ -56,11 +56,12 @@ fn unknown_to_kernel(pid: i32) -> bool {
 }
 
 /// When the process started, in the kernel's ticks since the boot, or `None`
-/// when there is no such process.
+/// when the kernel has no such process. One that `/proc` only does not show is
+/// an error.
 pub fn process_started(pid: i32) -> io::Result<Option<u64>> {
     match read_stat(pid) {
         Ok(stat) => Ok(Some(state_and_start(&stat)?.1)),
-        Err(error) if no_such(&error) => Ok(None),
+        Err(error) if no_such(&error) && unknown_to_kernel(pid) => Ok(None),
         Err(error) => Err(error),
     }
 }
