@@ -1,0 +1,1 @@
+ALTER TABLE sandboxes ADD COLUMN unclaimed_pool_slot INTEGER NOT NULL DEFAULT 0;

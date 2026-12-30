@@ -178,3 +178,16 @@ func TestBoundCreateTreatsFalseAsNotRequired(t *testing.T) {
 		t.Fatalf("probes = %d, creates = %d, want one create with no required environment", client.probes, len(client.creates))
 	}
 }
+
+// Sandbox-manager doesn't report a warm-pool slot's usage before it's claimed.
+func TestCreateSaysWhetherThePodIsAWarmPoolSlot(t *testing.T) {
+	for _, slotID := range []string{"", "01900000-0000-7000-8000-000000000002"} {
+		client := &requiredEnvironmentClient{}
+		if err := createPod(t, client, map[string]string{sandboxPoolSlotIDAnnotation: slotID}); err != nil {
+			t.Fatal(err)
+		}
+		if got := client.creates[0].WarmPoolSlot; got != (slotID != "") {
+			t.Fatalf("slot %q: warm_pool_slot = %t", slotID, got)
+		}
+	}
+}

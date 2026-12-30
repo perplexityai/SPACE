@@ -174,7 +174,8 @@ fn verify_chain(metadata: &[ReadOnlyLayerMetadata]) -> Result<()> {
     for (below, (under, over)) in metadata.iter().zip(metadata.iter().skip(1)).enumerate() {
         let layer = below + 1;
         let declared = over
-            .parent_uuid
+            .parent
+            .named()
             .ok_or(ParentError::LayerNamesNoParent { layer })?;
         if declared != under.uuid {
             return Err(ParentError::LayerMismatch {
@@ -185,10 +186,20 @@ fn verify_chain(metadata: &[ReadOnlyLayerMetadata]) -> Result<()> {
             .into());
         }
     }
-    if let Some(declared) = metadata.first().and_then(|oldest| oldest.parent_uuid) {
-        return Err(ParentError::BaseNamesParent { declared }.into());
+    if let Some(oldest) = metadata.first() {
+        verify_base(oldest.parent)?;
     }
     Ok(())
+}
+
+/// Not in the ported source: the layers under the oldest one are missing, or its parent
+/// field cannot say that there are none.
+fn verify_base(parent: ParentField) -> Result<(), ParentError> {
+    match parent {
+        ParentField::Absent => Ok(()),
+        ParentField::Named(declared) => Err(ParentError::BaseNamesParent { declared }),
+        ParentField::Malformed => Err(ParentError::BaseParentMalformed),
+    }
 }
 
 async fn merge_readonly_layers(
@@ -226,16 +237,16 @@ async fn verify_layer_order(
 
         let size = layer.size().await?;
         let ht = verify_ht(layer, false, size).await?;
-        parent_uuid = parse_uuid_field(&ht.parent_uuid).filter(|u| !u.is_nil());
+        let parent = parse_parent_field(&ht.parent_uuid);
+        parent_uuid = parent.named();
         if i + 1 < layers.len() {
             ensure!(
                 parent_uuid.is_some(),
                 "layer {i} names no parent: its parent uuid field is empty, no uuid or the nil \
                  uuid, and a layer lies under it"
             );
-        } else if let Some(declared) = parent_uuid {
-            // Not in the ported source: the layers under the oldest one are missing.
-            return Err(ParentError::BaseNamesParent { declared }.into());
+        } else {
+            verify_base(parent)?;
         }
     }
     Ok(())
@@ -246,8 +257,8 @@ async fn verify_layer_order(
 async fn verify_upper_parent(upper: &LSMTFile, lower_layers: &LSMTReadOnlyFile) -> Result<()> {
     let data = &upper.rw_data_file;
     let header = verify_ht(data, false, data.size().await?).await?;
-    let declared = parse_uuid_field(&header.parent_uuid)
-        .filter(|u| !u.is_nil())
+    let declared = parse_parent_field(&header.parent_uuid)
+        .named()
         .ok_or(ParentError::UpperNamesNoParent)?;
     let newest = lower_layers
         .uuids

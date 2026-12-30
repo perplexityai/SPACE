@@ -563,6 +563,10 @@ message CreateRequest {
   // unguarded: such a create is refused when its policy or template default
   // has forward rules.
   string expected_policy_ref = 34;
+  // This sandbox boots as a Kubernetes warm-pool slot. Its usage isn't reported
+  // until a control-plane Wake claims it. Older readers drop the field and
+  // report the slot from its boot.
+  bool warm_pool_slot = 36;
 }
 
 message SetGuestConfigRequest {

@@ -63,6 +63,37 @@ catches an old file system's superblock, not old bytes further in.
 
 Only then is the answer `Ok(Made)`. There is no "already made" answer.
 
+## The make in another process
+
+`make_in_helper` does the same make in a process of its own, so that a device
+that does not answer holds that process. `run_helper` is that process. No program
+uses either yet. The caller starts the process and must:
+
+- add one argument to `HelperCall::args`: a path for its answer, with no file
+  there yet, in a place that belongs to this one try and that only the runner of
+  the process can write;
+- watch the standard output of the process, and once `helper_asks` is true,
+  answer with `tell_helper`: a go only if the serve still serves
+  `NewWriteFile::served`;
+- give what the process wrote to `helper_answer`, with a way to ask whether the
+  process is gone. A process whose tool still holds the device reads as
+  `NotKnownStillRunning`: keep the device and write file until `child_ended` says
+  it is gone;
+- take a process that is gone while `helper_answer` still gives `None` as a
+  failed make;
+- not take a dead process as proof that its tool let go of the device: a tool
+  stuck in the kernel can outlive it, so prove it or fence the device off;
+- after `Ok(Made)` from `make_in_helper`, read the device number of the path
+  again before trusting it: `make_in_helper` does not.
+
+The process writes nothing to the device without a go. The serve is also asked by
+`make_in_helper` before the process starts and after it answers, and an answer
+after the time limit is `TimedOut`. The process gets only what is left of the
+limit, and with none left it is not started. It gets the deadline as a reading
+of the system's monotonic clock, so its start takes nothing extra: it has to run
+in the time namespace of its caller. `run_helper` itself has no test: it
+needs a block device.
+
 ## Features
 
 `has_journal ext_attr resize_inode dir_index filetype extent 64bit flex_bg

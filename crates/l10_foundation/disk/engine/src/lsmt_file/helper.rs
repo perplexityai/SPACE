@@ -9,7 +9,7 @@
 // see LICENSE-AgentENV.txt in this crate. Modified for SPACE by Perplexity AI.
 use super::types::*;
 use crate::lsmt_file::error::{
-    Context, FileError, ReadBufferError, Result, SealError, bail, ensure,
+    Context, FileError, ParentError, ReadBufferError, Result, SealError, bail, ensure,
 };
 use futures_util::stream::{self, StreamExt};
 use std::fs::File;
@@ -160,6 +160,10 @@ pub(super) fn check_rw_index_header(data: &HeaderTrailer, index: &HeaderTrailer)
         index_size == data_size,
         "RW data/index virtual size mismatch: {data_size} and {index_size}"
     );
+    // Not in the ported source, which compares no parent here.
+    if index.parent_uuid != data.parent_uuid {
+        return Err(ParentError::DataIndexMismatch.into());
+    }
     Ok(())
 }
 
@@ -190,6 +194,19 @@ pub async fn read_rw_parent_uuid(data_file: &Arc<dyn VirtualFile>) -> Result<Opt
         .and_then(|text| Uuid::try_parse(text).ok())
         .map(Some)
         .context("the parent id of the header is not a hyphenated UUID")
+}
+
+/// Not in the ported source, which takes every field that is no uuid for no parent.
+pub(super) fn parse_parent_field(field: &[u8]) -> ParentField {
+    let mut nil = [0; 37];
+    fill_uuid_field(&mut nil, Some(Uuid::nil()));
+    if field == [0; 37] || field == nil {
+        return ParentField::Absent;
+    }
+    match parse_uuid_field(field) {
+        Some(uuid) if !uuid.is_nil() => ParentField::Named(uuid),
+        _ => ParentField::Malformed,
+    }
 }
 
 fn fill_uuid_field(dst: &mut [u8], uuid: Option<Uuid>) {
@@ -579,7 +596,7 @@ pub(super) async fn read_sealed_metadata(layer: &SealedLayer) -> Result<ReadOnly
     ensure_whole_sectors(trailer.virtual_size.get())?;
     Ok(ReadOnlyLayerMetadata {
         uuid: proof.uuid(),
-        parent_uuid: parse_uuid_field(&trailer.parent_uuid).filter(|u| !u.is_nil()),
+        parent: parse_parent_field(&trailer.parent_uuid),
         virtual_size: trailer.virtual_size.get(),
         index_offset: trailer.index_offset.get(),
         index_size: trailer.index_size.get(),

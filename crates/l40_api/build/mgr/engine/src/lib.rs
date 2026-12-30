@@ -549,6 +549,7 @@ fn build_vm_create_request(
         required_environment: None,
         guest_config_json: None,
         guest_config_generation: 0,
+        warm_pool_slot: false,
     };
     if let Some(reference) = environment {
         pplx_space_sbx_mgr_client::environment::bind(&mut request, reference);

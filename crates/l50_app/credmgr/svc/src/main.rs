@@ -6,9 +6,9 @@ use anyhow::Context as _;
 use clap::Parser;
 use pplx_space_credmgr::{CredmgrRole, CredmgrRunConfig, SERVICE_NAME};
 use pplx_space_env_vars::ProcessEnvironment;
-use pplx_space_env_vars::volume::volume_authority_settings;
 use pplx_space_host_layout::paths::CREDENTIAL_MANAGER_SOCKET;
 use pplx_space_service_lifecycle::DEFAULT_SERVICE_MUTEX_TIMEOUT;
+use pplx_space_volume_settings::volume_authority_settings;
 
 #[derive(Parser)]
 #[command(

@@ -55,6 +55,7 @@ fn armed_clone_with_image(
         None,
         None,
         None,
+        false,
     )
     .unwrap();
     (SandboxManagerService::for_test(conn), id, cleanup_id)

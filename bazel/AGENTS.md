@@ -98,6 +98,13 @@ and Bazel CI workflows in SPACE.
   runtime checks). Verify both symlinks and their target binaries/paths — and
   check `strip_prefix` in `pkg_tar` / `pkg_files` — so layered binaries such as
   `/usr/local/bin/aws` never dangle.
+- **License notices**: A layer with a binary built from third-party source also
+  packages the upstream license files of that source and of the libraries
+  linked into it, under `/usr/share/licenses/<package>/` with their upstream
+  relative paths (`e2fsprogs_licenses` in `bazel/worker/BUILD.bazel`). Layers
+  built from apt packages keep `/usr/share/doc/<package>/copyright`
+  and `NOTICE*`
+  (`bazel/usrmerge/usrmerge_lib.py`).
 
 ## CI workflows, BuildBuddy auth, and local hooks
 

@@ -596,6 +596,11 @@ pub struct SlotReader {
 }
 
 impl SlotReader {
+    /// How many slots the sandbox has.
+    pub const fn count(&self) -> u8 {
+        self.count
+    }
+
     /// A slot that the sandbox does not have is not known, never empty.
     pub fn answer(&self, slot: u8) -> SlotAnswer {
         if slot >= self.count {

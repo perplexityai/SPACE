@@ -15,6 +15,10 @@ fn main() -> anyhow::Result<()> {
         .type_attribute(
             ".space.net.policy.v1.EgressForwardRuleV1",
             "#[derive(Eq, Hash)]",
+        )
+        .message_attribute(
+            ".space.net.policy.v1.EgressDestinationV1",
+            "#[derive(Eq, Hash)]",
         );
     pplx_space_common_proto_build::compile_protos(builder, &[policy_v1_file], &[proto_root])?;
 
