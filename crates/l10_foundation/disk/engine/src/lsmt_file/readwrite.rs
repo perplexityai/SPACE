@@ -2564,12 +2564,15 @@ impl LSMTFile {
         let file = Self {
             state: Arc::clone(&self.state),
         };
-        joined(tokio::spawn(async move {
+        let sealed = joined(tokio::spawn(async move {
             let _counted = counted;
             let _frozen = frozen;
             file.write_seal(limit, parent).await
         }))
-        .await
+        .await;
+        // Not in the ported source: the task has let the lock of `sync` go, so one can
+        // have failed since its last look.
+        self.unless_a_sync_failed(sealed).await
     }
 
     /// A `sync` of the data file in a seal. A failure marks the file, as one of
@@ -2617,6 +2620,12 @@ impl LSMTFile {
     /// one of this file has failed.
     async fn write_seal(&self, limit: u64, parent: Option<Uuid>) -> Result<SealOutcome> {
         let sealed = self.write_sealed_layer(limit, parent).await;
+        self.unless_a_sync_failed(sealed).await
+    }
+
+    /// Gives `sealed`, or an error with [`SealSyncError`] where a `sync` of this file has
+    /// failed. It waits for a `sync` that runs.
+    async fn unless_a_sync_failed(&self, sealed: Result<SealOutcome>) -> Result<SealOutcome> {
         // Not in the ported source: a `sync` can run beside the seal, and one that fails
         // may have lost data that the trailer and the digest name, which a later sync of
         // the data file does not report. The lock first: a sync that still runs ends.
@@ -2936,8 +2945,9 @@ impl LSMTFile {
     /// that each layer names, from the write file down. So the caller creates each write file
     /// with `parent_uuid` set to the uuid of the top lower file: a write file that names no
     /// parent or another one is refused. A stack that was made with
-    /// [`crate::lsmt_file::stack_files_unchecked`] is made again with that call, and only
-    /// where the caller knows by its own record that the layers belong together.
+    /// [`crate::lsmt_file::stack_files_unchecked`] is made again with that call, its lower
+    /// files opened with [`crate::lsmt_file::open_files_ro_unchecked`], and only where the
+    /// caller knows by its own record that the layers belong together.
     ///
     /// An error of the kind [`SealedNotReopened`](crate::lsmt_file::error::FileErrorKind::SealedNotReopened) says that the seal ended
     /// well: the data file is a whole layer, and only what came after the seal failed.

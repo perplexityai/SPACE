@@ -193,6 +193,35 @@ async fn a_sync_that_fails_beside_a_seal_has_the_seal_sync_error() {
     assert_eq!(parent_of(&upper).await, Some(NEW));
 }
 
+/// A sync fails after the task of the seal has ended and before the call has answered.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_sync_that_fails_before_a_seal_answers_has_the_seal_sync_error() {
+    let (upper, data, file, dir) = gated_log_upper().await;
+    let lowers = open_files_ro(&layers_of(&[lower(&dir, NEW) as Arc<dyn VirtualFile>]).await)
+        .await
+        .unwrap();
+
+    data.hold(Call::Sync);
+    let mut sealing = pin!(file.close_seal_onto(&lowers, NEW));
+    tokio::select! {
+        _ = &mut sealing => panic!("the seal ended at a held sync"),
+        () = data.reached() => {}
+    }
+    data.release();
+    // The task ends while the call is not polled.
+    while file.writes_are_frozen() {
+        tokio::task::yield_now().await;
+    }
+    data.fail_syncs();
+    refused(file.sync().await);
+
+    let error = refused(sealing.await);
+    let found = seal_sync_error(&error).unwrap_or_else(|| panic!("{error:#}"));
+    assert_eq!(found.to_string(), BESIDE);
+    assert_eq!(parent_of(&upper).await, Some(NEW));
+}
+
 /// The same where the seal fails after that sync, here at the write of the header.
 #[tokio::test]
 async fn a_seal_that_fails_after_a_failed_sync_beside_it_has_the_seal_sync_error() {
