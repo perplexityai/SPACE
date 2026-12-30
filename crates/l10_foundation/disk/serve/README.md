@@ -54,7 +54,9 @@ To stop the device, call `stop`. It takes the device back with `into_stopping`
 and waits for another process to stop the device; the serving process stops and
 deletes nothing. The stop is clean only when every queue ended with no slot lost
 and no panic, and no queue has told a failure, also one told while the ends were
-taken. Anything else ends the process with 75. A queue that ends between that look and the stop is not told
+taken. Anything else ends the process with 75. `stop` also does not return when
+a panic or another failure has already begun to end the process by the time the
+wait is over. A queue that ends between that look and the stop is not told
 apart from the ends that the stop causes.
 
 The wait has `STOP_LIMIT`, 30 s, for the stop and the end of the queues. It has
@@ -95,8 +97,12 @@ volume has failed.
 It has one deadline for the whole call. With no end of the syncs by then the
 answer is `NotKnown`, also for syncs that succeed later and are read before the
 caller gave up: the time they ended counts. The error of a sync that is read by
-then is `Failed`, also when it came after the deadline. No try to start the check and no
-sync of either file begins after the deadline. Where a file could not be
+then is `Failed`, also when it came after the deadline; once the caller has stopped
+waiting, the answer is `NotKnown` and a later error is not heard. No try to
+start the check begins after the deadline, and the thread of the syncs looks at
+the time before each sync. It can be paused between that look and the sync, so
+a sync can still begin after the deadline, also after `check_witness` has
+returned `NotKnown`, and use up an error. Such a sync never gives `Ok`. Where a file could not be
 duplicated or the thread not started, the answer is `CouldNotRun` with the
 error: nothing was asked of the disk. The check logs nothing, so the caller
 does, off any path that has a limit. A sync with no end keeps its thread and its

@@ -1,6 +1,7 @@
 //! The wait for the stop of a device, and what its errors say.
 
 use std::collections::BTreeSet;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use pplx_space_ublk_transport::{
@@ -9,7 +10,9 @@ use pplx_space_ublk_transport::{
 };
 use tokio::sync::watch;
 
-use super::super::{AwaitStop, DeviceCall, clean_stop, end_process_if_device_stands, wait_within};
+use super::super::{
+    AwaitStop, DeviceCall, ENDING, clean_stop, end_process_if_device_stands, wait_within,
+};
 use super::*;
 
 /// Two queues that do not end and a delete of the test's choosing.
@@ -128,6 +131,32 @@ fn a_stop_that_ends_past_the_limit_is_not_clean_while_that_is_reported() {
         Ok(())
     });
     run(wait_within(device, limit));
+}
+
+/// A panic has begun to end the process, and its line is still being written,
+/// when the wait for the stop ends well inside its limit.
+#[test]
+fn a_stop_that_ends_while_a_panic_is_reported_does_not_return() {
+    if !is_child() {
+        let (code, stderr) =
+            in_child("linux::a_stop_that_ends_while_a_panic_is_reported_does_not_return");
+        assert_eq!(code, Some(75), "{stderr}");
+        return;
+    }
+    let (device, _ends) = two_queues();
+    let device = Stops(device, async {
+        // Keeps the report waiting for the whole of its own limit.
+        hold_stderr();
+        std::thread::spawn(|| panic!("{QUEUE_PANIC}"));
+        while !ENDING.load(Ordering::SeqCst) {
+            std::thread::yield_now();
+        }
+        Ok(())
+    });
+    run(async { serving(device).await.stop().await });
+    // The caller ends with success as soon as the stop returns.
+    // SAFETY: `_exit` takes any status and does not return.
+    unsafe { libc::_exit(0) }
 }
 
 fn clean_end() -> Result<QueueEnd, QueueWorkError> {

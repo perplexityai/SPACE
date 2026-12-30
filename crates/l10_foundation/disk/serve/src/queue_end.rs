@@ -276,6 +276,12 @@ async fn wait_within(device: impl AwaitStop, limit: Duration) {
     }
     // It fails only when the thread is gone, and then nothing is left to call off.
     let _ = done.send(());
+    // A panic on another thread can be writing why it ends the process, with
+    // the exit still to come: a return here would let the caller end with
+    // success.
+    if ENDING.load(Ordering::SeqCst) {
+        wait_for_the_end();
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -418,14 +424,19 @@ fn end_process(why: &str) -> ! {
 /// the thread that writes, waits for that end.
 fn end_process_by(why: &str, write: fn(&str)) -> ! {
     if ENDING.swap(true, Ordering::SeqCst) {
-        loop {
-            std::thread::park();
-        }
+        wait_for_the_end();
     }
     report(format!("ending the process: {why}"), write);
     // SAFETY: `_exit` takes any status, does not return and runs no code of
     // this process before the process ends.
     unsafe { libc::_exit(i32::from(DEVICE_STANDS_EXIT_CODE)) }
+}
+
+/// For a thread that must not go on while another one ends the process.
+fn wait_for_the_end() -> ! {
+    loop {
+        std::thread::park();
+    }
 }
 
 /// Writes from a thread of its own, so that a full pipe, a held lock of stderr
