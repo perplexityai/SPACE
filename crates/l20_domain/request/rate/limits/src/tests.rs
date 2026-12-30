@@ -3,6 +3,19 @@ use super::*;
 const ROUTE: &str = "POST /v2/sandboxes/{sandboxID}/connect";
 
 #[test]
+fn unlisted_routes_use_the_builtin_rate_unless_the_document_sets_one() {
+    for (document, expected) in [
+        ("", 500.0),
+        ("{}", 500.0),
+        (r#"{"POST /v1/sandboxes": 200}"#, 500.0),
+        (r#"{"default": 1000}"#, 1000.0),
+    ] {
+        let limits = RequestRateLimits::parse(document).expect("valid limits");
+        assert_eq!(limits.rps(ROUTE), expected, "{document:?}");
+    }
+}
+
+#[test]
 fn a_document_lists_limits_by_route_with_a_default() {
     let parsed = RequestRateLimits::parse(&format!(
         r#"{{"default": 50, "{ROUTE}": 400, "POST /v2/sandboxes": 0.5}}"#
