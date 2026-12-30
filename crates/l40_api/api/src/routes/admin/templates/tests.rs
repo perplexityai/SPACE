@@ -584,15 +584,43 @@ fn oci_template_build_request_normalizes_the_image_and_defaults_the_base() -> Te
 }
 
 #[test]
-fn template_build_request_rejects_an_invalid_image_and_ambiguous_origins() -> TestResult {
+fn rejected_oci_image_is_not_echoed_in_the_error() -> TestResult {
     let invalid = oci_template_build_request(serde_json::json!({
-        "from_oci_image": { "image": "Not A Reference" }
+        "from_oci_image": { "image": "not a reference leak-marker" }
     }))?;
-    assert!(matches!(
-        template_build_recipe_proto(invalid.recipe),
-        Err(TemplateBuildRequestError::OciImageReference { image, .. }) if image == "Not A Reference"
-    ));
+    let error = template_build_recipe_proto(invalid.recipe).expect_err("invalid image");
+    assert!(error.to_string().contains("from_oci_image.image"));
+    assert!(!error.to_string().contains("leak-marker"));
+    Ok(())
+}
 
+#[test]
+fn malformed_oci_base_is_a_recipe_error() -> TestResult {
+    let request = oci_template_build_request(serde_json::json!({
+        "from_oci_image": { "image": "python:3.15-slim", "base": "custom:bad/tag" }
+    }))?;
+    let error = template_build_recipe_proto(request.recipe).expect_err("invalid base");
+    assert!(error.to_string().contains("from_oci_image.base"));
+    Ok(())
+}
+
+#[test]
+fn oci_template_build_rejects_nondefault_stock_seed_selectors() -> TestResult {
+    for base in [
+        "seed:stable".to_owned(),
+        format!("seed@sha256:{}", "1".repeat(64)),
+    ] {
+        let request = oci_template_build_request(serde_json::json!({
+            "from_oci_image": { "image": "python:3.15-slim", "base": base }
+        }))?;
+        let error = template_build_recipe_proto(request.recipe).expect_err("stock seed selector");
+        assert!(error.to_string().contains("from_oci_image.base"));
+    }
+    Ok(())
+}
+
+#[test]
+fn template_build_request_rejects_ambiguous_origins() -> TestResult {
     for origin in [
         serde_json::json!({}),
         serde_json::json!({

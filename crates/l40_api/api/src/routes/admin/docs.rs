@@ -798,7 +798,7 @@ fn insert_template_admin_paths(paths: &mut Map<String, Value>) {
             },
             "post": {
                 "summary": "Start a template build through the selected builder node",
-                "description": "Requires a managing-organization administrator. recipe.origin sets exactly one of from_template, from_scratch, or from_oci_image. from_oci_image takes an image reference and an optional base template, seed by default, that supplies the guest services; the image's ENTRYPOINT and CMD are ignored, so declare startup apps with a set_runtime step.",
+                "description": "Requires a managing-organization administrator. recipe.origin sets exactly one of from_template, from_scratch, or from_oci_image. from_oci_image takes an image reference and an optional base template for guest services. The default seed may be selected by image distribution. The seed template accepts only its default selector (latest), not a digest or another tag. The image's ENTRYPOINT and CMD are ignored, so declare startup apps with a set_runtime step.",
                 "parameters": [
                     { "name": "template_name", "in": "path", "required": true, "schema": { "type": "string" } }
                 ],

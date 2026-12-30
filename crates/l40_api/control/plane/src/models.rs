@@ -722,7 +722,7 @@ pub struct TemplateBuildFromScratch {
 pub struct TemplateBuildFromOciImage {
     /// Image reference, such as `docker.io/library/python:3.15-slim`.
     pub image: String,
-    /// Template that supplies the guest services; `seed` when omitted.
+    /// Defaults to the stock seed. Use a name other than `seed` to pin a digest.
     #[serde(default)]
     pub base: Option<String>,
 }

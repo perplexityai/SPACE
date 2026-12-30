@@ -24,7 +24,8 @@ use pplx_space_public_api::{
     RequestFingerprint,
 };
 use pplx_space_template_model::{
-    BuildRunId, SystemTemplate, TemplateDesiredState, TemplateId, TemplateName, TemplateTag,
+    BuildRunId, SystemTemplate, TemplateDesiredState, TemplateId, TemplateName, TemplateReference,
+    TemplateReferenceParseError, TemplateTag,
 };
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -1134,12 +1135,12 @@ pub async fn delete_template(
 enum TemplateBuildRequestError {
     #[error("recipe.origin must set exactly one of from_template, from_scratch, or from_oci_image")]
     OriginOneof,
-    #[error("recipe.origin.from_oci_image.image {image:?} is invalid: {source}")]
-    OciImageReference {
-        image: String,
-        #[source]
-        source: oci_spec::distribution::ParseError,
-    },
+    #[error("recipe.origin.from_oci_image.image is invalid")]
+    OciImageReference(#[source] oci_spec::distribution::ParseError),
+    #[error("recipe.origin.from_oci_image.base is invalid")]
+    OciBaseReference(#[source] TemplateReferenceParseError),
+    #[error("recipe.origin.from_oci_image.base cannot pin seed to a digest or non-default tag")]
+    StockSeedSelector,
     #[error("recipe.origin.from_scratch.source must set ubuntu_minimal_cloud_squashfs")]
     ScratchSourceMissing,
     #[error("recipe.steps[{index}] must set exactly one step body")]
@@ -1250,18 +1251,29 @@ fn template_build_origin_proto(
             }
         }
         (None, None, Some(from_oci_image)) => {
-            let image = from_oci_image.image;
             // Resolve the reference here so a bad one is a 400, not a failed
             // build job, and the builder gets the same normalized form the
             // E2B-compatible route sends.
-            let reference = image
+            let reference = from_oci_image
+                .image
                 .parse::<oci_spec::distribution::Reference>()
-                .map_err(|source| TemplateBuildRequestError::OciImageReference { image, source })?;
+                .map_err(TemplateBuildRequestError::OciImageReference)?;
+            // The builder may substitute a distro-specific guest seed for any
+            // stock seed, even after the API has resolved it to a digest.
+            let base = if let Some(base) = from_oci_image.base {
+                let selector = base
+                    .parse::<TemplateReference>()
+                    .map_err(TemplateBuildRequestError::OciBaseReference)?;
+                if selector.name().as_str() == "seed" && !selector.uses_default_selector() {
+                    return Err(TemplateBuildRequestError::StockSeedSelector);
+                }
+                base
+            } else {
+                SystemTemplate::Seed.to_string()
+            };
             build_proto::recipe::origin::Kind::FromOciImage(
                 build_proto::recipe::origin::FromOciImage {
-                    base: from_oci_image
-                        .base
-                        .unwrap_or_else(|| SystemTemplate::Seed.to_string()),
+                    base,
                     reference: reference.to_string(),
                 },
             )
