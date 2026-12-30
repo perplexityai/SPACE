@@ -15,7 +15,7 @@ pub fn running_execution(conn: &Connection, sandbox_id: &str) -> Result<Option<R
         sql!(
             "SELECT id, node_execution_id FROM sandboxes
              WHERE id = ?1 AND unowned_state = ?2 AND pool_template IS NULL
-               AND node_execution_id IS NOT NULL"
+               AND unclaimed_pool_slot = 0 AND node_execution_id IS NOT NULL"
         ),
         params![sandbox_id, SandboxState::Started.as_str()],
         |row| Ok(decode_running_execution(row)),

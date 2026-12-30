@@ -371,6 +371,8 @@ impl SandboxManagerService {
     pub async fn recover_interrupted_startup_states(
         &self,
     ) -> Result<Vec<crate::db::StartupRecoveryRecord>, StartupRecoveryError> {
+        // First, while each row still has the receipt its claim left.
+        crate::db::recover_claimed_pool_slots(&*self.startup_recovery_db()?)?;
         let mut records = self.recover_interrupted_pauses().await?;
         records.extend(self.recover_interrupted_resident_operations().await?);
         // One listing feeds both the inspection of interrupted publications

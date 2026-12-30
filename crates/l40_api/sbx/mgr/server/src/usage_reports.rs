@@ -61,6 +61,11 @@ pub(crate) fn sandbox_started(sandbox_id: &str) {
     started().add(sandbox_id);
 }
 
+#[cfg(test)]
+pub(crate) fn take_started() -> HashSet<String> {
+    started().take()
+}
+
 pub(crate) async fn run(
     db: SharedConnection,
     node_manager: NodeManagerConnector,

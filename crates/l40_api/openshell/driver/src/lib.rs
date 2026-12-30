@@ -7,6 +7,7 @@
 
 pub mod capabilities;
 pub mod config;
+pub mod filesystem;
 pub mod server;
 pub mod service;
 

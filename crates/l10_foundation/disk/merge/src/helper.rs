@@ -46,15 +46,6 @@ pub enum HelperError {
     Read { reason: String },
 }
 
-/// A layer of the run, opened.
-pub struct Opened<S> {
-    /// What the other calls of [`LayerFiles`] take.
-    pub source: S,
-    /// The file was fetched from the store, so its bytes need the proof of
-    /// the digest.
-    pub from_store: bool,
-}
-
 /// The steps of the helper that read and write layer files. The calls block:
 /// the helper is its own process. An `Err` is a reason for a person to read.
 pub trait LayerFiles {
@@ -62,7 +53,8 @@ pub trait LayerFiles {
     type Source;
     /// Opens one layer of the run: the node's own file in `directory` if the
     /// layer names one and it is there, else a file fetched from the store.
-    fn open(&self, directory: &Path, layer: &SourceLayer) -> Result<Opened<Self::Source>, String>;
+    /// Either way the helper checks its bytes against the layer's digest.
+    fn open(&self, directory: &Path, layer: &SourceLayer) -> Result<Self::Source, String>;
     /// SHA-256 of the whole layer file, 64 lower-case hex characters.
     fn digest(&self, source: &Self::Source) -> Result<String, String>;
     /// How many mappings the merged layer would have. Writes nothing.
@@ -392,21 +384,22 @@ fn merge<L: LayerFiles>(request: &BuildRequest, layers: &L) -> Result<Outcome, S
     let mut run = Vec::with_capacity(request.run.len());
     for layer in &request.run {
         let id = layer.id;
-        let opened = layers
+        let source = layers
             .open(directory, layer)
             .map_err(|reason| format!("cannot open layer {id}: {reason}"))?;
-        if opened.from_store {
-            let expected = layer.digest.as_ref().ok_or_else(|| {
-                format!("layer {id} is from the store and has no digest to check it")
-            })?;
-            let found = layers
-                .digest(&opened.source)
-                .map_err(|reason| format!("cannot hash layer {id}: {reason}"))?;
-            if found != *expected {
-                return Err(format!("layer {id} from the store has another digest"));
-            }
+        // A file of the node is checked as a fetched one is: the compare reads
+        // the same bytes as the build, so a damaged source would pass it.
+        let expected = layer
+            .digest
+            .as_ref()
+            .ok_or_else(|| format!("layer {id} has no digest to check it"))?;
+        let found = layers
+            .digest(&source)
+            .map_err(|reason| format!("cannot hash layer {id}: {reason}"))?;
+        if found != *expected {
+            return Err(format!("layer {id} has another digest"));
         }
-        run.push(opened.source);
+        run.push(source);
     }
 
     if let Some(gain) = request.least_gain {

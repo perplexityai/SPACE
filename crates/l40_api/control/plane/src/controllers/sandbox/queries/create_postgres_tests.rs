@@ -3304,7 +3304,10 @@ impl AdmittedCreateFixture {
 
 #[tokio::test(flavor = "current_thread")]
 async fn postgres_admitted_pool_claim_adopts_the_claimed_slot_under_its_id() -> TestResult {
-    let fixture = AdmittedCreateFixture::new().await?;
+    let mut fixture = AdmittedCreateFixture::new().await?;
+    fixture.req.guest_config = Some(serde_json::from_value(serde_json::json!({
+        "confinement": { "read_only": ["/input"] }
+    }))?);
     // Admission claims a real slot first; the admission and the claim it
     // hands over both name that slot.
     let substrate = fixture.substrate();
@@ -3328,6 +3331,23 @@ async fn postgres_admitted_pool_claim_adopts_the_claimed_slot_under_its_id() -> 
         .response
         .expect("an adoptable admitted slot is adopted");
     assert_eq!(response.id, fixture.sandbox_id);
+    let config = pplx_space_sandbox_store::guest_config::get(&fixture.db.pool, response.id)
+        .await?
+        .ok_or("missing adopted sandbox")?;
+    assert_eq!(
+        config.confinement_level(),
+        None,
+        "adoption is not an acknowledgement"
+    );
+    let profile = config
+        .sandbox_override
+        .and_then(|c| c.confinement)
+        .ok_or("lost pool profile")?;
+    assert_eq!(profile.read_only, ["/input"]);
+    assert_eq!(
+        profile.minimum_level,
+        pplx_space_guest_config::registry::ConfinementLevel::RpcOnly
+    );
     assert_eq!(substrate.admitted_lookup_calls(), 1);
     assert_eq!(
         substrate.claim_calls(),

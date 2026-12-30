@@ -161,6 +161,7 @@ fn insert_with_episode(
             None,
             None,
             None,
+            false,
         )
     });
     inserted.unwrap();
