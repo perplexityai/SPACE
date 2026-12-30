@@ -1369,12 +1369,6 @@ async fn test_lsmt_readonly_read_at_into() {
 
     let base_ro_index = load_base_index(f_data.clone()).await;
 
-    // Create a raw file that serves as the base layer's data
-    let raw_base_path = base_dir.path().join("base.raw");
-    let raw_base_file = Arc::new(LocalFile::new(&raw_base_path).unwrap());
-    raw_base_file.write_at(0, &data_a).await.unwrap();
-    raw_base_file.write_at(8192, &data_b).await.unwrap();
-
     // Create a proper upper LSMT layer (in a separate dir to avoid name collision)
     let upper_dir = TempDir::new().unwrap();
     let (upper_data, upper_index, upper_lsmt) = create_lsmt_env(&upper_dir, vsize).await;
@@ -1384,7 +1378,7 @@ async fn test_lsmt_readonly_read_at_into() {
         upper_data,
         Some(upper_index),
         Some(Arc::new(base_ro_index)),
-        vec![raw_base_file],
+        vec![f_data],
     )
     .await
     .unwrap();
@@ -1395,6 +1389,18 @@ async fn test_lsmt_readonly_read_at_into() {
     assert_read_at_into_matches(&stacked, 0, 16384).await;
     // Hole
     assert_read_at_into_matches(&stacked, 4096, 4096).await;
+
+    // The bytes themselves: the two calls above can agree on wrong ones.
+    let mut expected = vec![0u8; 16384];
+    expected[..4096].copy_from_slice(&data_a);
+    expected[8192..8704].copy_from_slice(&data_b);
+    assert_eq!(&stacked.read_at(0, 4096).await.unwrap()[..], &data_a[..]);
+    assert_eq!(&stacked.read_at(8192, 512).await.unwrap()[..], &data_b[..]);
+    assert_eq!(&stacked.read_at(0, 16384).await.unwrap()[..], &expected[..]);
+    assert_eq!(
+        &stacked.read_at(4096, 4096).await.unwrap()[..],
+        &[0u8; 4096]
+    );
 }
 
 /// Write several blocks, then call `close_seal`.  The seal writes the index

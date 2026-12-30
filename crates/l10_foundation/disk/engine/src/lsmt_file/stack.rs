@@ -374,7 +374,11 @@ pub(super) async fn stack_files_from(
     let mut uuids = lower_layers.uuids.clone();
     uuids.push(upper_layer.uuids.first().copied().unwrap_or_else(Uuid::nil));
     stacked.set_uuids(uuids)?;
-    // A write that left nothing in the files is not seen by the open above.
+    // A write that left nothing in the files is not seen by the open above, nor is it by
+    // `stop_writes_if_unwritten`.
+    if upper_layer.wrote.load(Ordering::SeqCst) {
+        stacked.wrote.store(true, Ordering::SeqCst);
+    }
     if upper_layer.took_write() {
         stacked.took_write.store(true, Ordering::SeqCst);
     }

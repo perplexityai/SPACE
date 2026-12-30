@@ -815,7 +815,7 @@ pub struct LsmtState {
     rw_tag: usize,
     sealed: AtomicBool,
     /// A write call passed its checks on this object.
-    wrote: AtomicBool,
+    pub(super) wrote: AtomicBool,
     /// [`LSMTFile::took_write`]: unlike `wrote` it counts what the files held at the open.
     pub(super) took_write: AtomicBool,
     /// [`LSMTFile::stop_writes_if_unwritten`] found the write file empty; `sealed` is set too.
