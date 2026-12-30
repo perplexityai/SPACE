@@ -754,13 +754,17 @@ impl SandboxManagerService {
     }
 
     /// [`Self::touch_runtime_state_for_guest_activity`] for a `GuardedWake`
-    /// when `pod_uid` is set: the write reads the row again and refuses with
-    /// `FailedPrecondition` when its route names another live pod.
+    /// when `guarded_pod` is set: the write reads the row again and refuses
+    /// with `FailedPrecondition` when its route names another live pod. A row
+    /// in another state or on another node execution than `sandbox` is
+    /// refused too, and [`GuardedStartPod::found_row_changed`] is set.
+    ///
+    /// [`GuardedStartPod::found_row_changed`]: super::start::GuardedStartPod::found_row_changed
     pub(super) fn touch_runtime_state_for_guest_activity_for_pod(
         &self,
         sandbox: &crate::db::SandboxRow,
         activity: GuestActivityKind,
-        pod_uid: Option<&pplx_space_k8s_ids::PodUid>,
+        guarded_pod: Option<&super::start::GuardedStartPod>,
     ) -> Result<(), Status> {
         let now = now_secs();
         let mut state = sandbox.auto_lifecycle_state.clone();
@@ -793,14 +797,19 @@ impl SandboxManagerService {
             return Ok(());
         }
         let db = self.db_conn()?;
-        if let Some(pod_uid) = pod_uid {
+        if let Some(guarded_pod) = guarded_pod {
             return crate::db::update_auto_lifecycle_state_for_pod(
                 &db,
-                &sandbox.id,
+                sandbox,
                 &state,
-                pod_uid,
+                guarded_pod.pod_uid(),
             )
-            .map_err(super::activation::map_activation_operation_error);
+            .map_err(|error| {
+                if matches!(error, crate::db::ActivationOperationError::Superseded) {
+                    guarded_pod.mark_row_changed();
+                }
+                super::activation::map_activation_operation_error(error)
+            });
         }
         crate::db::update_auto_lifecycle_state(&db, &sandbox.id, &state)
             .map_err(|e| Status::internal(format!("db auto_lifecycle_state update failed: {e}")))

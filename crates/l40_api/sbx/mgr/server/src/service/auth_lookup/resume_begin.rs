@@ -32,8 +32,10 @@ impl SandboxManagerService {
     /// none, with `FailedPrecondition`, writing nothing. When the write is
     /// refused because the row is in a state other than `paused`,
     /// [`GuardedStartPod::found_row_changed`] is set and the Wake reads the
-    /// row again. A `paused` row on another execution generation keeps the
-    /// refusal.
+    /// row again. The same happens, before the write, for a `paused` row on
+    /// another node execution than the one the Wake decided from: the read
+    /// and the write hold the same database guard. A `paused` row on another
+    /// execution generation keeps the refusal.
     ///
     /// [`GuardedStartPod::found_row_changed`]: super::super::start::GuardedStartPod::found_row_changed
     pub(super) async fn begin_resident_resume(
@@ -52,6 +54,18 @@ impl SandboxManagerService {
             |error| Status::internal(format!("resume policy admission failed: {error}"));
         let changed = || Status::failed_precondition("resident execution changed before resume");
         if let Some(guarded_pod) = guarded_pod {
+            if let Some(row) = crate::db::read::sandbox(&db, sandbox_id)
+                .map_err(|error| Status::internal(format!("db error: {error}")))?
+                .filter(|row| {
+                    row.state.is_unowned(SandboxState::Paused)
+                        && !crate::db::route_names_another_live_pod(
+                            row,
+                            Some(guarded_pod.pod_uid()),
+                        )
+                })
+            {
+                guarded_pod.require_node_execution(&row)?;
+            }
             let begun = crate::db::begin_resident_resume_for_pod(
                 &db,
                 sandbox_id,
