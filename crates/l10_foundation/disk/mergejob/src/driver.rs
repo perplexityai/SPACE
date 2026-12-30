@@ -2,7 +2,7 @@
 //! side by side and puts their results back.
 
 use std::cmp::Reverse;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -84,19 +84,20 @@ pub enum Error {
 pub enum Detach {
     /// A job is left. Keep serving the volume and ask again.
     NotYet,
-    /// No job is left to drive, and this process knows of no row of the volume
+    /// No job is left to drive, and this driver knows of no row of the volume
     /// that may be left. The serving may end.
     Done,
     /// No job is left to drive, but the control plane refused to clear a row
     /// of this volume, in this serving or an earlier one of this process, so
     /// that row may be left. The serving may end, and as a rule asking again
-    /// gives the same answer. Do not take the row as removed: note the volume and have the
-    /// row removed by other means.
+    /// gives the same answer. Do not take the row as removed: note the volume
+    /// and have the row removed by other means.
     DoneClearRefused,
     /// No job is left to drive, but a register was sent for a row of this
-    /// volume, and this process heard neither that the row was cleared nor
-    /// that the record took its layer, as after a move. The serving may end. Do not take the row as removed: note the volume and have the
-    /// row checked by other means.
+    /// volume, and this driver heard neither that the row was cleared nor
+    /// that the record took its layer, as after a move. The serving may end.
+    /// Do not take the row as removed: note the volume and have the row
+    /// checked by other means.
     DoneClearUnknown,
 }
 
@@ -104,13 +105,15 @@ pub enum Detach {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Row {
     /// A register or a clear was sent and the row is not known to be gone.
-    Open,
+    /// With `once`, one register is all that was ever sent for it.
+    Open { once: bool },
     /// The control plane refused to clear it.
     Refused,
 }
 
 /// The rows that may be left, by volume and then by merged layer. It outlives
-/// servings, moves and a volume that leaves the list.
+/// servings, moves and a volume that leaves the list. It is of one driver, so
+/// a process runs one driver.
 #[derive(Default)]
 struct Rows(Mutex<HashMap<Uuid, HashMap<Uuid, Row>>>);
 
@@ -119,11 +122,26 @@ impl Rows {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// A call of the row is about to be sent.
-    fn sent(&self, volume: Uuid, merged: Uuid) {
+    /// A call of the row is about to be sent. `register` says which.
+    fn sent(&self, volume: Uuid, merged: Uuid, register: bool) {
         let mut rows = self.lock();
         let of_volume = rows.entry(volume).or_default();
-        of_volume.entry(merged).or_insert(Row::Open);
+        of_volume
+            .entry(merged)
+            .and_modify(|row| {
+                if *row == (Row::Open { once: true }) {
+                    *row = Row::Open { once: false };
+                }
+            })
+            .or_insert(Row::Open { once: register });
+    }
+
+    /// A job that was taken up says that a register was sent for its row, by
+    /// a driver that may have heard no answer.
+    fn found(&self, volume: Uuid, merged: Uuid) {
+        let mut rows = self.lock();
+        let of_volume = rows.entry(volume).or_default();
+        of_volume.entry(merged).or_insert(Row::Open { once: false });
     }
 
     fn refused(&self, volume: Uuid, merged: Uuid) {
@@ -136,10 +154,10 @@ impl Rows {
         self.take(volume, merged, |_| true);
     }
 
-    /// The control plane refused the register, so it made no row. That says
-    /// nothing of a refused clear.
+    /// The control plane refused a register. If it was the only one, there is
+    /// no row. An earlier one with no answer may still have made it.
     fn not_made(&self, volume: Uuid, merged: Uuid) {
-        self.take(volume, merged, |row| row == Row::Open);
+        self.take(volume, merged, |row| row == Row::Open { once: true });
     }
 
     /// A row whose layer the record holds was taken.
@@ -221,6 +239,7 @@ enum Blocked {
     HeldBack,
     Gate,
     Offer,
+    Held,
 }
 
 struct Flight {
@@ -249,11 +268,14 @@ struct Volume {
     ended: Arc<AtomicBool>,
     merge: Option<VolumeMerge>,
     moved: bool,
-    /// The caller is detaching the serving: no new job is planned.
-    detaching: bool,
+    /// The caller is detaching the serving, or said that it no longer holds
+    /// the volume: no new job is planned.
+    closed: bool,
     /// When to ask next. Nothing: at the next change or call.
     due: Option<Instant>,
     blocked: Blocked,
+    /// Since when its build waits for the helper gate.
+    waits_since: Option<Instant>,
     flight: Option<Flight>,
     take_up_failures: u32,
     alarm: Alarm,
@@ -266,9 +288,10 @@ impl Volume {
             ended: Arc::clone(served.ended),
             merge: None,
             moved: false,
-            detaching: false,
+            closed: false,
             due: Some(now),
             blocked: Blocked::No,
+            waits_since: None,
             flight: None,
             take_up_failures: 0,
             alarm: Alarm::default(),
@@ -333,20 +356,26 @@ fn reason_of(error: &pplx_space_disk_merge::Error) -> Reason {
 }
 
 /// Why `decide` dropped a job that held `pinned`: nothing if the caller's list
-/// no longer holds its run, which is no failure of the merge.
+/// no longer holds its run, which is no failure of the merge. `planned` says
+/// that nothing was built yet, when a checkpoint in the run drops the job.
 fn why_dropped(
     pinned: &[Uuid],
     merged: Uuid,
     list: &[ListLayer],
     known: Option<Reason>,
+    planned: bool,
 ) -> Option<Reason> {
     let mut unproven = false;
+    let mut named = false;
     for id in pinned.iter().filter(|id| **id != merged) {
         let layer = list.iter().find(|layer| layer.id == *id)?;
         unproven |= layer.digest.is_none();
+        named |= planned && layer.holds_point;
     }
     Some(if unproven {
         Reason::NoDigest
+    } else if named {
+        Reason::Points
     } else {
         known.unwrap_or(Reason::Stops)
     })
@@ -382,7 +411,6 @@ impl<H: Helper, R: Send + Sync, U: Send + Sync> Helper for Watched<H, R, U> {
 impl<H: Send + Sync, R: Registry, U: Send + Sync> Registry for Watched<H, R, U> {
     async fn register(&self, request: RegistryRequest<'_>) -> RegisterOutcome {
         let (volume, merged) = (request.volume, request.merged);
-        self.rows.sent(volume, merged);
         let outcome = self.registry.register(request).await;
         if matches!(outcome, RegisterOutcome::Refused { .. }) {
             self.rows.not_made(volume, merged);
@@ -399,7 +427,6 @@ impl<H: Send + Sync, R: Registry, U: Send + Sync> Registry for Watched<H, R, U> 
 
     async fn clear(&self, request: ClearRequest<'_>) -> RegistryOutcome {
         let (volume, merged) = (request.volume, request.merged);
-        self.rows.sent(volume, merged);
         let outcome = self.registry.clear(request).await;
         match &outcome {
             RegistryOutcome::Unreachable { .. } => self.saw(Reason::ClearWaits),
@@ -420,6 +447,7 @@ impl<H: Send + Sync, R: Send + Sync, U: Uploader> Uploader for Watched<H, R, U> 
         let outcome = self.uploader.upload(request).await;
         match &outcome {
             UploadOutcome::Differs { .. } => self.saw(Reason::Mismatch),
+            UploadOutcome::Refused { .. } => self.saw(Reason::UploadRefused),
             UploadOutcome::Unreachable { .. } => self.saw(Reason::Store),
             UploadOutcome::Stored { .. } => {}
         }
@@ -445,6 +473,8 @@ pub struct Driver<L, H, R, U> {
     gate: Arc<HelperGate>,
     config: Config,
     volumes: Mutex<HashMap<Uuid, Volume>>,
+    /// Read and written under the lock of `volumes`.
+    planning_off: AtomicBool,
     /// Taken after `volumes`, never before it.
     rows: Arc<Rows>,
     /// The serving of a volume that `moved` named before the driver looked at
@@ -485,6 +515,7 @@ where
             gate,
             config,
             volumes: Mutex::default(),
+            planning_off: AtomicBool::new(false),
             rows: Arc::default(),
             moved_early: Mutex::default(),
             running: Mutex::default(),
@@ -537,6 +568,24 @@ where
         }
     }
 
+    /// Stops or resumes the planning of new jobs, for all volumes. Open jobs
+    /// go on either way. Once this returns with `false`, no new job is
+    /// written. Kept in memory: a caller that wants it off after a start of the
+    /// process calls this before `run`.
+    pub fn set_planning(&self, on: bool) {
+        let mut state = self.state();
+        self.planning_off.store(!on, Ordering::Relaxed);
+        if on {
+            // A volume with a job keeps the wait of its retry.
+            for volume in state.values_mut() {
+                if volume.job().is_none() && volume.due.is_none() {
+                    volume.due = Some(Instant::now());
+                }
+            }
+            self.called.notify_one();
+        }
+    }
+
     /// Why the merge of `volume` is stuck, if its alarm held at the last look.
     pub fn stuck(&self, volume: Uuid) -> Option<Reason> {
         self.state().get(&volume).and_then(|v| v.alarm.stuck())
@@ -565,31 +614,37 @@ where
         self.answer(volume, epoch, |alarm, _, merge| {
             merge.adopted(merged)?;
             alarm.merged();
-            Ok(())
+            Ok(true)
         })?;
         self.rows.gone(volume, merged);
         Ok(())
     }
 
+    /// The caller no longer holds the volume. No new job is planned for the
+    /// serving `epoch`.
     pub fn refused(&self, volume: Uuid, epoch: u64, merged: Uuid) -> Result<(), Error> {
-        self.answer(volume, epoch, |_, _, merge| merge.refused(merged).map(drop))
+        self.answer(volume, epoch, |_, closed, merge| {
+            merge.refused(merged)?;
+            *closed = true;
+            Ok(true)
+        })
     }
 
     pub fn not_taken(&self, volume: Uuid, epoch: u64, merged: Uuid) -> Result<(), Error> {
         self.answer(volume, epoch, |_, _, merge| {
-            merge.not_taken(merged).map(drop)
+            merge.not_taken(merged).map(|_| true)
         })
     }
 
     /// The layers `removed` left the list of `volume`.
     pub fn list_cut(&self, volume: Uuid, epoch: u64, removed: &[Uuid]) -> Result<(), Error> {
         self.answer(volume, epoch, |_, _, merge| {
-            merge.list_cut(removed).map(drop)
+            merge.list_cut(removed).map(|_| true)
         })
     }
 
     pub fn drop_job(&self, volume: Uuid, epoch: u64) -> Result<(), Error> {
-        self.answer(volume, epoch, |_, _, merge| merge.drop_job().map(drop))
+        self.answer(volume, epoch, |_, _, merge| merge.drop_job().map(|_| true))
     }
 
     /// Drops the job ahead of a detach and plans no new one for this serving.
@@ -600,17 +655,19 @@ where
     /// runs can still write the merged file. An offer must be answered first.
     pub fn detach(&self, volume: Uuid, epoch: u64) -> Result<Detach, Error> {
         let mut found = Detach::NotYet;
-        self.answer(volume, epoch, |_, detaching, merge| {
+        self.answer(volume, epoch, |_, closed, merge| {
+            let before = merge.job();
             let done = match merge.drop_job() {
                 Ok(_) => merge.job().is_none(),
                 Err(pplx_space_disk_merge::Error::DropAfterMove) => true,
                 Err(error) => return Err(error),
             };
-            *detaching = true;
+            *closed = true;
             if done {
                 found = self.rows.answer(volume);
             }
-            Ok(())
+            // Asking again must not cut short the wait of a retry.
+            Ok(merge.job() != before)
         })?;
         Ok(found)
     }
@@ -645,6 +702,8 @@ where
         Ok(())
     }
 
+    /// Passes `call` on to the merge of the serving `epoch`. It answers
+    /// whether the volume is to be asked at once.
     fn answer(
         &self,
         volume: Uuid,
@@ -653,7 +712,7 @@ where
             &mut Alarm,
             &mut bool,
             &mut VolumeMerge,
-        ) -> Result<(), pplx_space_disk_merge::Error>,
+        ) -> Result<bool, pplx_space_disk_merge::Error>,
     ) -> Result<(), Error> {
         let mut state = self.state();
         let Some(found) = state.get_mut(&volume) else {
@@ -676,15 +735,16 @@ where
             merge: Some(merge),
             alarm,
             due,
-            detaching,
+            closed,
             ..
         } = found
         else {
             return Err(Error::NotTakenUp { volume });
         };
-        call(alarm, detaching, merge)?;
-        *due = Some(Instant::now());
-        self.called.notify_one();
+        if call(alarm, closed, merge)? {
+            *due = Some(Instant::now());
+            self.called.notify_one();
+        }
         Ok(())
     }
 
@@ -705,26 +765,38 @@ where
     /// Looks at every served volume, the fullest list first.
     fn pass(&self, acts: &mut JoinSet<Ended>, now: Instant) {
         // Only a note that was there before the list of volumes was asked
-        // for can be of a volume that has left.
-        let noted: Vec<Uuid> = self.early().keys().copied().collect();
+        // for can be of a volume that has left. One that names a later
+        // serving since is not that note.
+        let noted = self.early().clone();
         let served = self.lists.volumes();
+        let listed: HashSet<Uuid> = served.iter().copied().collect();
         self.early()
-            .retain(|id, _| served.contains(id) || !noted.contains(id));
+            .retain(|id, told| listed.contains(id) || noted.get(id) != Some(told));
         self.state().retain(|id, volume| {
-            let keep = served.contains(id);
+            let keep = listed.contains(id);
             if !keep {
                 volume.stop_act();
             }
             keep
         });
         self.running().retain(|_, running| running.goes_on());
-        let mut order: Vec<(usize, Uuid)> = Vec::with_capacity(served.len());
+        // The fullest list first, but one that has waited for the helper gate
+        // as long as a build may take goes ahead, the longest wait first.
+        // Without that, two builds that never end would take turns for good.
+        let mut order = Vec::with_capacity(served.len());
         for volume in served {
-            self.lists
-                .with_served(volume, &mut |found| order.push((found.list.len(), volume)));
+            self.lists.with_served(volume, &mut |found| {
+                let turn = self
+                    .state()
+                    .get(&volume)
+                    .and_then(|v| v.waits_since)
+                    .filter(|since| now.saturating_duration_since(*since) >= ACT_LIMIT)
+                    .unwrap_or(now);
+                order.push((turn, Reverse(found.list.len()), volume));
+            });
         }
-        order.sort_unstable_by_key(|&(layers, volume)| (Reverse(layers), volume));
-        for (_, volume) in order {
+        order.sort_unstable();
+        for (_, _, volume) in order {
             self.lists
                 .with_served(volume, &mut |served| self.look(volume, served, now, acts));
         }
@@ -754,6 +826,15 @@ where
         if (served.moved || told == Some(served.epoch)) && !volume.moved {
             volume.mark_moved();
         }
+        // An offer given back can land after its job was dropped. The merge
+        // then forgets the job, which is no end it tells of.
+        if !volume.moved
+            && let Some((Stage::Dropping, merged)) = volume.job()
+            && served.list.iter().any(|layer| layer.id == merged)
+        {
+            volume.alarm.merged();
+            volume.due = Some(now);
+        }
         let (busy, late) = self.running().get(&id).map_or((false, false), |running| {
             let busy = running.goes_on();
             (
@@ -775,6 +856,7 @@ where
                 _ if late => Reason::OldAct,
                 Blocked::NoRun if layers >= self.config.pick.size_rule_off_from => Reason::Points,
                 Blocked::Unproven => Reason::NoDigest,
+                Blocked::Held => Reason::UploadRefused,
                 blocked => volume.alarm.known().unwrap_or(match blocked {
                     Blocked::Offer => Reason::Store,
                     Blocked::Gate => Reason::Helper,
@@ -800,6 +882,13 @@ where
         );
         match taken {
             Ok((merge, found, _)) => {
+                // Noted before any call: a detach may come first, and after a
+                // move none follows.
+                if let Some(merged) = merge.row_may_be()
+                    && served.list.iter().all(|layer| layer.id != merged)
+                {
+                    self.rows.found(id, merged);
+                }
                 if matches!(found, TakeUp::Adopted(_)) {
                     volume.alarm.merged();
                 }
@@ -821,7 +910,8 @@ where
         let Some(merge) = &mut volume.merge else {
             return;
         };
-        if volume.detaching && before.is_none() {
+        let planning_off = self.planning_off.load(Ordering::Relaxed);
+        if (volume.closed || planning_off) && before.is_none() {
             volume.blocked = Blocked::No;
             volume.due = None;
             return;
@@ -829,12 +919,19 @@ where
         let pinned = merge.pinned_layers();
         let decision = merge.decide(served.list, served.fence);
         if volume.dropped_since(before)
-            && let Some((_, merged)) = before
-            && let Some(reason) = why_dropped(&pinned, merged, served.list, volume.alarm.known())
+            && let Some((stage, merged)) = before
+            && let Some(reason) = why_dropped(
+                &pinned,
+                merged,
+                served.list,
+                volume.alarm.known(),
+                stage == Stage::Planned,
+            )
         {
             volume.alarm.dropped(reason);
         }
         volume.blocked = Blocked::No;
+        let waited = volume.waits_since.take();
         let (blocked, wait) = match decision {
             Ok(Decision::Act(act)) => {
                 self.start(id, act, volume, acts);
@@ -845,6 +942,7 @@ where
             Ok(Decision::Unproven { .. }) => (Blocked::Unproven, None),
             Ok(Decision::HeldBack) => (Blocked::HeldBack, None),
             Ok(Decision::Ready) => (Blocked::Offer, None),
+            Ok(Decision::Held) => (Blocked::Held, None),
             Ok(Decision::Moved) => (Blocked::No, None),
             // An offer given back had landed, as a take-up can find.
             Ok(Decision::Adopted(_)) => {
@@ -861,6 +959,9 @@ where
                 (Blocked::No, Some(FIRST_WAIT))
             }
         };
+        if blocked == Blocked::Gate {
+            volume.waits_since = waited.or_else(|| Some(Instant::now()));
+        }
         volume.blocked = blocked;
         volume.due = wait.map(|wait| Instant::now() + wait);
         if wait == Some(Duration::ZERO) {
@@ -871,6 +972,13 @@ where
 
     fn start(&self, id: Uuid, act: Act, volume: &mut Volume, acts: &mut JoinSet<Ended>) {
         let kind = Kind::of(&act);
+        // Noted here, under the lock of the volumes, and not by the task of
+        // the act: a detach must not miss a call that is about to go out.
+        match act.kind() {
+            ActKind::Register(call) => self.rows.sent(id, call.merged, true),
+            ActKind::Clear(call) => self.rows.sent(id, call.merged, false),
+            ActKind::Build(_) | ActKind::Upload(_) => {}
+        }
         let ports = Watched {
             helper: Arc::clone(&self.helper),
             registry: Arc::clone(&self.registry),
@@ -879,10 +987,17 @@ where
             rows: Arc::clone(&self.rows),
         };
         let until = Instant::now() + kind.limit();
+        let ended = Arc::clone(&volume.ended);
         let act = async move {
-            let done = tokio::time::timeout(kind.limit(), act.run(&ports, &ports, &ports))
-                .await
-                .ok();
+            // The task can first run after its serving ended. The act is then
+            // dropped unrun, and its result is not put back: the flag stays set.
+            let done = if ended.load(Ordering::Acquire) {
+                None
+            } else {
+                tokio::time::timeout(kind.limit(), act.run(&ports, &ports, &ports))
+                    .await
+                    .ok()
+            };
             let failure = *ports.failure.lock().unwrap_or_else(PoisonError::into_inner);
             Ended {
                 volume: id,
@@ -956,6 +1071,8 @@ where
         let mut ended = Some(ended);
         self.lists.with_served(id, &mut |served| {
             let mut state = self.state();
+            // A clear can be refused because its layer has landed.
+            self.rows.listed(id, served.list);
             if let Some(volume) = state.get_mut(&id).filter(is_of_the_act)
                 && volume.epoch == served.epoch
                 && !volume.has_ended()
@@ -988,7 +1105,21 @@ where
         let (Some(merge), Some(done)) = (&mut volume.merge, done) else {
             tracing::warn!(volume = %id, act = ?kind, "an act of a merge ran past its limit");
             volume.alarm.failed(reason);
-            volume.after(FIRST_WAIT);
+            // A build, a register and an upload counted their try when they
+            // were handed out. A clear counts its try by its outcome.
+            let mut wait = FIRST_WAIT;
+            if kind == Kind::Clear
+                && let Some(merge) = &mut volume.merge
+            {
+                match merge.clear_unanswered() {
+                    Ok(Some(tries)) => wait = backoff(tries),
+                    Ok(None) => {}
+                    Err(error) => {
+                        tracing::warn!(volume = %id, %error, "a try of a clear was not counted");
+                    }
+                }
+            }
+            volume.after(wait);
             return;
         };
         let committed = merge.commit(done);
@@ -1009,6 +1140,11 @@ where
                 } else {
                     FIRST_WAIT
                 }
+            }
+            Ok((Committed::Held { reason: why }, _)) => {
+                tracing::error!(volume = %id, why, "the store refused a merged file; the job is held");
+                volume.alarm.failed(reason);
+                Duration::ZERO
             }
             Ok((Committed::Dropped { reason: why }, _)) => {
                 tracing::warn!(volume = %id, act = ?kind, why, "a merge job was dropped");

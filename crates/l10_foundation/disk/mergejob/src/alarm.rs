@@ -24,6 +24,7 @@ pub enum Reason {
     Helper,
     Store,
     OldAct,
+    UploadRefused,
 }
 
 impl Reason {
@@ -38,6 +39,7 @@ impl Reason {
             Self::Helper => "helper",
             Self::Store => "store",
             Self::OldAct => "old_act",
+            Self::UploadRefused => "upload_refused",
         }
     }
 }

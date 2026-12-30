@@ -461,8 +461,8 @@ async fn a_bad_job_file_is_an_error_until_discarded() {
     let cases = [
         ("not json", false),
         ("{}", false),
-        (r#"{"version":3}"#, false),
-        (r#"{"version":4,"new":true}"#, true),
+        (r#"{"version":4}"#, false),
+        (r#"{"version":5,"new":true}"#, true),
     ];
     for (content, unknown) in cases {
         let mut v = Volume::new(six());
@@ -470,7 +470,7 @@ async fn a_bad_job_file_is_an_error_until_discarded() {
         v.stop();
         fs::write(&path, content).unwrap();
         match v.restart() {
-            Err(Error::UnknownVersion { version: 4 }) => assert!(unknown, "{content}"),
+            Err(Error::UnknownVersion { version: 5 }) => assert!(unknown, "{content}"),
             Err(Error::BrokenJob { .. }) => assert!(!unknown, "{content}"),
             other => panic!("{content}: {other:?}"),
         }
@@ -574,8 +574,8 @@ async fn a_discard_of_a_version_2_job_file_removes_that_file_only() {
 }
 
 #[tokio::test]
-async fn a_version_3_job_file_without_the_offer_record_is_broken() {
-    let mut v = stored_as(3, &["offered"]).await;
+async fn a_job_file_without_the_offer_record_is_broken() {
+    let mut v = stored_as(4, &["offered"]).await;
     let before = contents(&v);
 
     let refused = v.restart();

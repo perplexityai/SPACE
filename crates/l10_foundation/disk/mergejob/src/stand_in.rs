@@ -120,7 +120,11 @@ pub(crate) struct World {
     reached: AtomicU64,
     released: Semaphore,
     jump: Mutex<Option<Jump>>,
+    in_volumes: Mutex<Option<Hook>>,
+    after_look: Mutex<Option<Hook>>,
 }
+
+type Hook = Box<dyn FnOnce() + Send>;
 
 /// Does something inside a pass, after the look at one volume.
 struct Jump {
@@ -231,6 +235,8 @@ impl World {
             reached: AtomicU64::new(0),
             released: Semaphore::new(0),
             jump: Mutex::default(),
+            in_volumes: Mutex::default(),
+            after_look: Mutex::default(),
         })
     }
 
@@ -409,6 +415,18 @@ impl World {
     /// Runs `then` in the next pass, after the look at `volume`.
     pub(crate) fn run_in_the_next_pass(&self, volume: Uuid, then: impl FnOnce() + Send + 'static) {
         self.arm(volume, Then::Run(Box::new(then)));
+    }
+
+    /// Runs `then` once, after the next pass has taken the list of volumes.
+    pub(crate) fn run_in_the_next_volumes(&self, then: impl FnOnce() + Send + 'static) {
+        *self.in_volumes.lock().unwrap() = Some(Box::new(then));
+        self.changed();
+    }
+
+    /// Runs `then` once, after the next call of `with_served` has returned
+    /// from the driver. Sends no change.
+    pub(crate) fn run_after_the_next_look(&self, then: impl FnOnce() + Send + 'static) {
+        *self.after_look.lock().unwrap() = Some(Box::new(then));
     }
 
     fn arm(&self, volume: Uuid, then: Then) {
@@ -658,7 +676,9 @@ impl World {
         }
         if mode == Mode::Held {
             self.released.acquire().await.unwrap().forget();
-            return Mode::Answer;
+            // The test may have said by now how the call is answered.
+            let mode = self.script().modes.get(&(volume, call)).copied();
+            return mode.filter(|m| *m != Mode::Held).unwrap_or(Mode::Answer);
         }
         if mode == Mode::Hang {
             let _hung = Hung {
@@ -676,7 +696,12 @@ impl ServedLists for World {
     fn volumes(&self) -> Vec<Uuid> {
         self.reached.fetch_add(1, Ordering::SeqCst);
         self.passes.fetch_add(1, Ordering::Relaxed);
-        self.lists().keys().copied().collect()
+        let volumes = self.lists().keys().copied().collect();
+        let then = self.in_volumes.lock().unwrap().take();
+        if let Some(then) = then {
+            then();
+        }
+        volumes
     }
 
     fn with_served(&self, volume: Uuid, f: &mut dyn FnMut(Served<'_>)) {
@@ -690,6 +715,10 @@ impl ServedLists for World {
                 epoch: found.epoch,
                 ended: &found.ended,
             });
+        }
+        let then = self.after_look.lock().unwrap().take();
+        if let Some(then) = then {
+            then();
         }
         self.jump_if_looked(volume);
     }
@@ -768,6 +797,9 @@ impl Uploader for World {
             },
             Mode::Differ => UploadOutcome::Differs {
                 reason: "not the file".to_owned(),
+            },
+            Mode::Refuse => UploadOutcome::Refused {
+                reason: "too large".to_owned(),
             },
             _ => UploadOutcome::Unreachable {
                 reason: "no answer".to_owned(),

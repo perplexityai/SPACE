@@ -10,13 +10,13 @@
 
 `Helper::build` and `Uploader::upload` must end their work when their future is dropped. The driver drops an act at its time limit, at a volume that moved, at a volume that left and at one that is served anew. A volume served anew is taken up again, and its alarm counts start again. A dropped act runs on until its task has really ended. Until then the driver takes up, decides and starts nothing for that volume, also for a next serving of it; other volumes go on. A dropped build keeps its place at the helper gate until it ends. With one place, no other volume builds until then.
 
-The driver also drops the act of a serving whose `ended` flag is set. Such a serving that stays in the list is driven no more: no act, no try, no call, no file write and no alarm. The next serving needs a new flag; one that is given a set flag is not driven either.
+The driver also drops the act of a serving whose `ended` flag is set. An act whose task first runs after the flag is set is dropped unrun; one that already started goes on until the driver drops it. Such a serving that stays in the list is driven no more: no act, no try, no call, no file write and no alarm. The next serving needs a new flag; one that is given a set flag is not driven either.
 
 The caller keeps the epoch of each serving it started and passes it with every call about that serving. `ready_merge` gives nothing for another serving than the driver holds. `adopted`, `refused`, `not_taken`, `list_cut` and `drop_job` refuse it with `OtherEpoch`, and with `NotTakenUp` when the driver holds none. `moved` refuses an earlier serving, and keeps a later one in mind until the driver looks at it, so it is not lost when it comes first.
 
 Until the driver has looked at a new serving it still holds the one before. The `ended` flag closes that gap: once it is set, `ready_merge` gives nothing, the other calls refuse that serving with `ServingEnded`, and the answer of an act that is still in flight is not written. The caller sets the flag under the lock of `with_served`, before it starts the next serving, and makes its calls under that lock too, or a serving can end while a call runs. The driver only reads the flag and calls nothing back. A caller that does not set it can act on the job of the next serving until the driver looks at that one.
 
-Before an ordinary detach the caller calls `Driver::detach`, under the lock of `with_served`. It drops the job, and from then on the driver plans no new one for that serving. It answers `Detach::NotYet` while a job is left, and until then the caller keeps the serving in the list and asks again: a sent register still needs its clear, which the driver repeats until it is answered. An offer must be answered first.
+Before an ordinary detach the caller calls `Driver::detach`, under the lock of `with_served`. It drops the job, and from then on the driver plans no new one for that serving. It answers `Detach::NotYet` while a job is left, and until then the caller keeps the serving in the list and asks again: a sent register still needs its clear, which the driver repeats until it is answered. Asking again does not bring a retry forward. An offer must be answered first.
 
 With no job left the answer is one of three, and the serving may end on all of them:
 
@@ -28,7 +28,7 @@ With no job left the answer is one of three, and the serving may end on all of t
 
 The control plane answers a clear with no when the row is not this serving's to remove. The merge then ends the job and, as a rule, the driver does not send that clear again. It does send it again when the merge could not write the job file after the answer, or got no result because the serving ended, and a later serving finds the job in the same directory. Each refusal that the driver hears is a WARN line with the volume, the merged layer and the reason.
 
-The driver notes a row when it sends a register or a clear for it, by volume and merged layer. It notes a refusal the moment it hears it, and keeps both in memory across servings, moves, a new call of `run` and a volume that leaves the list and comes back. A note goes only when a clear of that same row is answered as done, when the record is seen to hold the row's layer, by `adopted` or in the list, or, for a row never refused, when its register is refused. So `DoneClearUnknown` is also the answer after a move that comes once a register was sent, answered or not; a refusal of the same volume comes first. A good clear of another row changes nothing, and a removal by other means is not seen, so later servings of the volume answer the same until the process ends. Memory grows by one note per row that never goes, also for volumes that left for good. A new process starts with none, so `Done` does not prove that no row is left.
+The driver notes a row when it sends a register or a clear for it, or takes up a job that says a register was sent, by volume and merged layer. It notes a refusal the moment it hears it, and keeps both in memory across servings, moves, a new call of `run` and a volume that leaves the list and comes back. A note goes only when a clear of that same row is answered as done, when the record is seen to hold the row's layer, by `adopted` or in the list, or when the control plane refuses the only register ever sent for it: after one with no answer, which may still land, the note stays. So `DoneClearUnknown` is also the answer after a move that comes once a register was sent, answered or not; a refusal of the same volume comes first. A good clear of another row changes nothing, and a removal by other means is not seen, so later servings of the volume answer the same until the process ends. The notes belong to one `Driver`, so a process runs one driver. Memory grows by one note per row that never goes, also for volumes that left for good. A new process starts with none, so `Done` does not prove that no row is left.
 
 A serving that ends before `detach` gave an answer other than `NotYet`, at a stop of the process or a forced detach, leaves the clear to whoever opens the same directory next; for a volume that never comes back the caller has to remove the row by other means.
 
@@ -36,9 +36,11 @@ A volume that comes back with a new directory leaves the job file, the merged fi
 
 ## What the driver does
 
-`Driver::run` takes up each volume, with the moved flag, and then repeats decide, act and commit. Volumes are asked fullest list first. Acts of different volumes run side by side. Run one `run` per `Driver`.
+`Driver::run` takes up each volume, with the moved flag, and then repeats decide, act and commit. `set_planning(false)` stops the planning of new jobs for all volumes, while open jobs go on; it is kept in memory only, so a caller that wants it off after a start of the process calls it before `run`. Volumes are asked fullest list first, but one whose build has waited an hour for the helper gate goes ahead of the others, the longest wait first, so that builds which never end cannot keep the gate from it. Acts of different volumes run side by side. Run one `run` per `Driver`.
 
 Seals stay with the caller: `ready_merge` gives the offer, and the caller answers `adopted`, `refused` or `not_taken`. `list_cut`, `drop_job` and `moved` pass the merge's calls through.
+
+`refused` says that the caller no longer holds the volume, so the driver plans no new job for that serving.
 
 When the store answers that a volume moved, the caller calls `Driver::moved`, before any `refused`. Call `Driver::moved` before any other call for that volume. After a move, `refused`, `drop_job` and a `list_cut` that takes a layer of the run are refused with the merge's `DropAfterMove`, and a detach takes that error as done. `not_taken` is refused with `NotTakenAfterMove`, and `adopted` of the offered layer answers and writes nothing. `adopted`, `refused`, `not_taken`, `list_cut` and `drop_job` about a volume that the driver has not taken up yet answer `NotTakenUp`, moved or not.
 
@@ -46,8 +48,8 @@ When the store answers that a volume moved, the caller calls `Driver::moved`, be
 |---|---|
 | A step succeeded | At once |
 | The job could not be taken up | After 1 minute, doubled with each failure in a row, at most 15 |
-| A step failed or had no answer in time | After 1 minute |
-| A clear failed | After 1 minute, doubled with each failure, at most 15 |
+| A build, a register or an upload failed or had no answer in time | After 1 minute |
+| A clear failed or had no answer in time | After 1 minute, doubled with each failure, at most 15 |
 | A drop was counted | After 1 minute, doubled with each drop in a row, at most 15 |
 | No run, unproven layers, an offer waits, or a build gained too little | At the next change |
 | The helper gate is full | When an act of this call of `run` ends, at the next change, or after 1 minute |
@@ -73,7 +75,7 @@ One ERROR line and one count of the metric `space_volume_merge_stuck`, when
 - 3 jobs in a row were dropped and the list is above 64 layers. A refused list version counts as a drop, although the job is kept for its next try, or
 - an act that the driver dropped before its time limit has not ended when that limit, counted from its start, is over. An act that was not dropped before and blocks past its limit does not raise this.
 
-It is sent again every 15 minutes while it holds, and at once when its reason changes. A merge that the record adopted clears the count of drops. The metric is tagged with `reason` only. The line carries the volume, the layer count and the reason.
+It is sent again every 15 minutes while it holds, and at once when its reason changes. A merge that the record adopted, also one that lands after its job was dropped, clears the count of drops. The metric is tagged with `reason` only. The line carries the volume, the layer count and the reason.
 
 | Reason | Meaning |
 |---|---|
@@ -84,6 +86,7 @@ It is sent again every 15 minutes while it holds, and at once when its reason ch
 | `list_version` | A register answered another list version than the job holds. |
 | `no_digest` | The digest of layers of the run is not known, or a layer of the list has a digest of a wrong form. |
 | `helper` | The build failed or ran past its limit, it waits for the gate, or an act panicked. |
+| `upload_refused` | The store refused the merged file for good; the job is held. |
 | `store` | A call to the record or the store failed, the job or the list could not be used, or an offer is not taken. |
 | `old_act` | A dropped act has not ended within its time limit, and the volume waits for it. |
 
