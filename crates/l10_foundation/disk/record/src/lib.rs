@@ -37,10 +37,36 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 mod dir;
+mod end_mark;
+mod mark;
+mod refused_mark;
+mod run_mark;
+mod sync_marks;
 #[cfg(test)]
 mod tests;
 
 pub use dir::{Identity, NewWrite, RecordDir, Replace, SealedLayer};
+pub use end_mark::{
+    END_DIR, END_MARK_FILE, EndMark, PublishedEndMark, clear_end_mark, narrow_end_mark,
+    open_end_dir, read_end_mark, write_end_mark,
+};
+pub use mark::{
+    clear_mark, clear_mark_in, mark_is_set, mark_is_set_in, premake_mark, remove_clear_marks,
+    server_mark_paths, set_mark, set_mark_in,
+};
+pub use refused_mark::{RefusedMark, make_refused_mark, refused_mark_path, says_refused_for_room};
+pub use run_mark::{
+    BegunCheck, CheckId, CheckProof, EndedCheck, Flush, RunId, RunMark, RunWord, Takeover, WordOf,
+    WordTrouble, Written, begin_run_mark_check, close_dead_run_mark_check, end_run_mark_check,
+    end_run_mark_check_of_ended, look_at_run_mark, note_made, pass_run_mark_on, read_run_mark,
+    read_takeover, remove_run_mark_unless_failed, run_mark_path, run_mark_unbegun,
+    run_mark_unbegun_path, set_run_mark_failed, settle_ended_flush, takeover_path,
+    while_run_mark_locked, write_takeover,
+};
+pub use sync_marks::{
+    SyncLoss, is_sync_mark, is_unproven, sync_failed_mark, sync_loss, sync_marked, syncing_mark,
+    unproven_name,
+};
 
 /// The format version that this crate reads and writes.
 pub const FORMAT_VERSION: u32 = 1;
@@ -67,6 +93,19 @@ pub const DEVICE_LOCK_FILE: &str = "device.lock";
 /// directory for a write file. No file of a record takes a name that starts
 /// so.
 pub const WRITE_MARK_PREFIX: &str = "write-mark-";
+/// The name of the mark of the write file with the ID `write`.
+pub fn write_mark_name(write: Uuid) -> String {
+    format!("{WRITE_MARK_PREFIX}{write}")
+}
+
+/// The name of the empty file that says that the write file with the ID
+/// `write` held nothing when it was left. It says nothing once the mark of
+/// [`write_mark_name`] is there, which a server makes durable before any
+/// change reaches the file.
+pub fn blank_mark_name(write: Uuid) -> String {
+    format!("{}-blank", write_mark_name(write))
+}
+
 /// Starts the name of the file that a fetch of a layer is writing. No file of
 /// a record takes a name that starts so: a fetch removes such files.
 pub const SIDE_FILE_PREFIX: &str = ".fetch-";

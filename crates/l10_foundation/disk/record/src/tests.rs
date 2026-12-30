@@ -631,3 +631,214 @@ fn the_largest_record_is_700_460_bytes_and_one_more_of_anything_breaks_a_rule() 
     digest.unwrap().push('0');
     assert_eq!(longer.check(), Err(Check::Digest));
 }
+
+/// A volume directory with its end directory, the path of the mark, and the
+/// text of a mark that reads.
+fn end_directory() -> (tempfile::TempDir, std::path::PathBuf, &'static str) {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir(root.path().join(END_DIR)).unwrap();
+    let path = root.path().join(END_DIR).join(END_MARK_FILE);
+    (
+        root,
+        path,
+        "v2 7 9 a-boot 0190000000007000800000000000000a\n",
+    )
+}
+
+#[test]
+fn a_written_end_mark_is_read_until_it_is_cleared() {
+    let (root, _, _) = end_directory();
+    let mark = EndMark {
+        device_id: 7,
+        owner_tag: 9,
+        boot_id: "a-boot".to_owned(),
+    };
+    let published = write_end_mark(root.path(), &mark).unwrap();
+    assert_eq!(published.mark, mark);
+    let read = read_end_mark(root.path()).unwrap();
+    assert_eq!(read, Some(published.clone()));
+    assert!(clear_end_mark(root.path(), &published).unwrap());
+    assert_eq!(read_end_mark(root.path()).unwrap(), None);
+}
+
+#[test]
+fn an_end_mark_of_format_v1_is_refused_by_name_and_kept() {
+    let (root, path, _) = end_directory();
+    std::fs::write(&path, "v1 7 9 a-boot\n").unwrap();
+    let refused = read_end_mark(root.path()).unwrap_err();
+    assert!(refused.to_string().contains("format v1"), "{refused}");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "v1 7 9 a-boot\n");
+}
+
+#[test]
+fn a_link_in_place_of_the_end_mark_is_not_followed() {
+    let (root, path, text) = end_directory();
+    let other = root.path().join("other");
+    std::fs::write(&other, text).unwrap();
+    std::os::unix::fs::symlink(&other, path).unwrap();
+    read_end_mark(root.path()).unwrap_err();
+}
+
+#[test]
+fn a_link_in_place_of_the_end_directory_is_not_followed() {
+    let (root, path, text) = end_directory();
+    std::fs::write(path, text).unwrap();
+    let other = root.path().join("other");
+    std::fs::rename(root.path().join(END_DIR), &other).unwrap();
+    std::os::unix::fs::symlink(&other, root.path().join(END_DIR)).unwrap();
+    read_end_mark(root.path()).unwrap_err();
+}
+
+/// A read of a FIFO with no writer would not return.
+#[test]
+fn a_fifo_in_place_of_the_end_mark_is_an_error_at_once() {
+    let (root, path, _) = end_directory();
+    nix::unistd::mkfifo(&path, nix::sys::stat::Mode::S_IRWXU).unwrap();
+    let (answer, answered) = std::sync::mpsc::channel();
+    let directory = root.path().to_owned();
+    std::thread::spawn(move || answer.send(read_end_mark(&directory).is_err()));
+    let limit = std::time::Duration::from_secs(5);
+    assert_eq!(answered.recv_timeout(limit), Ok(true));
+}
+
+#[test]
+fn a_directory_in_place_of_the_end_mark_is_an_error() {
+    let (root, path, _) = end_directory();
+    std::fs::create_dir(path).unwrap();
+    read_end_mark(root.path()).unwrap_err();
+}
+
+#[test]
+fn an_end_mark_that_is_too_long_is_an_error() {
+    let (root, path, text) = end_directory();
+    std::fs::write(path, format!("{text}{}", " ".repeat(300))).unwrap();
+    read_end_mark(root.path()).unwrap_err();
+}
+
+/// Another user of the group reads the mark, also when its writer's umask or a
+/// file left behind would not let it.
+#[test]
+fn an_end_mark_is_readable_by_the_group() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let directory = tempfile::tempdir().unwrap();
+    let end = directory.path().join(END_DIR);
+    std::fs::create_dir(&end).unwrap();
+    let left = end.join(END_MARK_FILE);
+    std::fs::write(&left, b"").unwrap();
+    std::fs::set_permissions(&left, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let mark = EndMark {
+        device_id: 1,
+        owner_tag: 7,
+        boot_id: "boot".to_owned(),
+    };
+    write_end_mark(directory.path(), &mark).unwrap();
+    let written = std::fs::metadata(end.join(END_MARK_FILE)).unwrap();
+    assert_eq!(written.permissions().mode() & 0o777, 0o640);
+    let read = read_end_mark(directory.path()).unwrap();
+    assert_eq!(read.map(|read| read.mark), Some(mark));
+}
+
+/// The writer makes its file anew: a link left at the name is replaced, and what
+/// it names is left as it was.
+#[test]
+fn an_end_mark_is_not_written_through_a_link() {
+    let directory = tempfile::tempdir().unwrap();
+    let end = directory.path().join(END_DIR);
+    std::fs::create_dir(&end).unwrap();
+    let other = directory.path().join("other");
+    std::fs::write(&other, b"kept").unwrap();
+    std::os::unix::fs::symlink(&other, end.join(END_MARK_FILE)).unwrap();
+    let mark = EndMark {
+        device_id: 1,
+        owner_tag: 7,
+        boot_id: "boot".to_owned(),
+    };
+    write_end_mark(directory.path(), &mark).unwrap();
+    assert_eq!(std::fs::read(&other).unwrap(), b"kept");
+    let read = read_end_mark(directory.path()).unwrap();
+    assert_eq!(read.map(|read| read.mark), Some(mark));
+}
+
+/// A word that cannot be opened cannot be locked, and it may say failed.
+#[test]
+fn a_removal_keeps_a_word_that_it_cannot_open() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    if !pplx_space_test_env::unprivileged_or_skip("be refused a file of mode 000") {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("word");
+    let opened = temp.path().join("opened");
+    let run = crate::RunMark::create(&path, 7, "made-up-boot", &opened)
+        .unwrap()
+        .run_id();
+    crate::set_run_mark_failed(&path).unwrap();
+    let mode = |bits| std::fs::set_permissions(&path, std::fs::Permissions::from_mode(bits));
+    mode(0o000).unwrap();
+    let refused = std::fs::File::open(&path).unwrap_err();
+    assert_eq!(refused.kind(), std::io::ErrorKind::PermissionDenied);
+    let removed = crate::remove_run_mark_unless_failed(&path, crate::WordOf::Run(run));
+    mode(0o600).unwrap();
+    removed.unwrap_err();
+    let left = crate::read_run_mark(&path).unwrap().unwrap().word;
+    assert_eq!(left, crate::RunWord::Failed);
+}
+
+/// The memory of this process is a plain file that opens and locks, and a read
+/// at its start gives an I/O error.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_removal_keeps_a_word_that_it_cannot_read() {
+    let path = std::path::Path::new("/proc/self/mem");
+    let unread = crate::look_at_run_mark(path).unwrap_err();
+    assert_ne!(unread.kind(), std::io::ErrorKind::InvalidData);
+    let run = crate::WordOf::Run(crate::RunId(uuid::Uuid::now_v7()));
+    let refused = crate::remove_run_mark_unless_failed(path, run).unwrap_err();
+    assert!(refused.to_string().contains("can't read"), "{refused}");
+}
+
+#[test]
+fn a_held_word_replaced_at_its_path_is_not_good_while_another_name_keeps_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("word");
+    let other = temp.path().join("other");
+    let opened = temp.path().join("opened");
+    let mark = crate::RunMark::create(&path, 7, "made-up-boot", &opened).unwrap();
+    std::fs::hard_link(&path, temp.path().join("kept")).unwrap();
+    drop(crate::RunMark::create(&other, 8, "made-up-boot", &opened).unwrap());
+    std::fs::rename(&other, &path).unwrap();
+    assert!(!mark.reads_good());
+    assert!(mark.is_failed().unwrap());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_removal_that_waited_reads_the_word_that_is_at_the_path_now() {
+    let temp = tempfile::tempdir().unwrap();
+    let folder = temp.path().canonicalize().unwrap();
+    let path = folder.join("word");
+    let other = folder.join("other");
+    let opened = folder.join("opened");
+    drop(crate::RunMark::create(&path, 7, "made-up-boot", &opened).unwrap());
+    std::fs::hard_link(&path, temp.path().join("kept")).unwrap();
+    drop(crate::RunMark::create(&other, 8, "made-up-boot", &opened).unwrap());
+    crate::set_run_mark_failed(&other).unwrap();
+    // The run of the word that is replaced: read from it, the removal would
+    // take the path's new word away.
+    let of = crate::WordOf::Run(crate::read_run_mark(&path).unwrap().unwrap().run);
+    let removed = std::thread::scope(|scope| {
+        // Locked in here: a panic drops the lock before the scope joins.
+        let held = std::fs::File::open(&path).unwrap();
+        held.lock().unwrap();
+        let removal = scope.spawn(|| crate::remove_run_mark_unless_failed(&path, of));
+        crate::run_mark::tests::wait_for_second_open(&path);
+        std::fs::rename(&other, &path).unwrap();
+        held.unlock().unwrap();
+        removal.join().unwrap()
+    });
+    assert!(!removed.unwrap());
+    let left = crate::read_run_mark(&path).unwrap().unwrap().word;
+    assert_eq!(left, crate::RunWord::Failed);
+}
