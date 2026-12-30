@@ -27,4 +27,6 @@ pub mod public_operation_driver;
 pub mod public_operations;
 
 #[cfg(test)]
+mod payload_scrub_index_tests;
+#[cfg(test)]
 mod test_support;
