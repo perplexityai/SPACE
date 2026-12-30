@@ -5,8 +5,7 @@
 //! list. A `sync` moves the list to the disk. A power cut leaves the disk with any part of
 //! the list, in pieces of 512 bytes; the end of the process leaves the cache.
 //!
-//! The header that names the parent of a seal is patched into a sealed file by hand, as a
-//! seal that changes the parent leaves it.
+//! `port_seal_power.rs` cuts the power in a seal on the same model.
 
 use super::port_readonly::write_layer;
 use super::port_readwrite_open::{MIB, Upper, assert_message, refused};
@@ -35,8 +34,8 @@ use zerocopy::{FromBytes, IntoBytes};
 const SIZE: usize = MIB as usize;
 const LIMIT: Duration = Duration::from_secs(30);
 const PIECE: usize = 512;
-const OLD: Uuid = Uuid::from_u128(1);
-const NEW: Uuid = Uuid::from_u128(2);
+pub(super) const OLD: Uuid = Uuid::from_u128(1);
+pub(super) const NEW: Uuid = Uuid::from_u128(2);
 /// Where the block of the lower layers lies, which the upper never writes.
 const LOWER_AT: u64 = 65536;
 
@@ -154,6 +153,11 @@ impl PowerCutFile {
         Ok(())
     }
 
+    /// The writes, truncates and syncs since `dies_at`.
+    pub(super) fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+
     /// The number of pieces that are not synced.
     pub(super) fn pieces(&self) -> usize {
         self.pending
@@ -225,19 +229,25 @@ impl VirtualFile for PowerCutFile {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Shape {
     Plain(RwLayout),
-    /// A hybrid upper that preallocates this many bytes, more than its sealed layer has:
-    /// the seal cuts a tail, and the undo makes the file long again.
-    LongTail,
+    /// A hybrid upper whose data file is preallocated to this many bytes.
+    Preallocated(u64),
 }
 
-pub(super) const SHAPES: [Shape; 4] = [
+/// More than the sealed layer has: the seal cuts a tail, and the undo makes the file long
+/// again.
+pub(super) const LONG_TAIL: Shape = Shape::Preallocated(65536);
+/// Where the sealed layer ends: the seal cuts nothing, and the undo blanks its trailer.
+pub(super) const EXACT_TAIL: Shape = Shape::Preallocated(20480);
+
+pub(super) const SHAPES: [Shape; 5] = [
     Shape::Plain(RwLayout::LogStructured),
     Shape::Plain(RwLayout::HybridLogStructured),
     Shape::Plain(RwLayout::Sparse),
-    Shape::LongTail,
+    LONG_TAIL,
+    EXACT_TAIL,
 ];
 
 /// A write file over `OLD` with two written blocks, after its `sync_for_undo`.
@@ -253,7 +263,7 @@ pub(super) struct Written {
 pub(super) async fn written(shape: Shape) -> Written {
     let layout = match shape {
         Shape::Plain(layout) => layout,
-        Shape::LongTail => RwLayout::HybridLogStructured,
+        Shape::Preallocated(_) => RwLayout::HybridLogStructured,
     };
     let upper = Upper::new();
     let mut info = upper.info(layout, MIB);
@@ -263,8 +273,8 @@ pub(super) async fn written(shape: Shape) -> Written {
     let file = LSMTFile::open(data.clone(), Some(upper.index.clone()), None, vec![])
         .await
         .unwrap();
-    if matches!(shape, Shape::LongTail) {
-        file.set_prealloc_chunk_size(65536 - 4096);
+    if let Shape::Preallocated(end) = shape {
+        file.set_prealloc_chunk_size(end - 4096);
     }
     let mut image = vec![0; SIZE];
     for (at, seed) in [(0, 1), (8192, 2)] {
@@ -292,14 +302,14 @@ fn lower(dir: &tempfile::TempDir, uuid: Uuid) -> Arc<LocalFile> {
     write_layer(dir, &uuid.to_string(), MIB, &[(LOWER_AT, 9)], uuid, None)
 }
 
-async fn parent_of(upper: &Upper) -> Option<Uuid> {
+pub(super) async fn parent_of(upper: &Upper) -> Option<Uuid> {
     let data: Arc<dyn VirtualFile> = upper.data.clone();
     read_rw_parent_uuid(&data).await.unwrap()
 }
 
 /// Whether the file at `upper` opens as a layer over `lower`, and then reads as the whole
 /// layer.
-async fn opens_sealed_over(upper: &Upper, parent: Uuid, image: &[u8]) -> bool {
+pub(super) async fn opens_sealed_over(upper: &Upper, parent: Uuid, image: &[u8]) -> bool {
     let dir = tempfile::tempdir().unwrap();
     let files: [Arc<dyn VirtualFile>; 2] = [lower(&dir, parent), upper.data.clone()];
     let Ok(stack) = open_files_ro(&layers_of(&files).await).await else {
@@ -358,6 +368,14 @@ pub(super) async fn check_power_cuts(w: &Written, new: Uuid, about: &str) {
     }
 }
 
+/// Seals the write file onto one lower layer with the uuid `parent`.
+pub(super) async fn seal_onto(w: &Written, parent: Uuid) -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let files: [Arc<dyn VirtualFile>; 1] = [lower(&dir, parent)];
+    let lowers = open_files_ro(&layers_of(&files).await).await.unwrap();
+    w.file.close_seal_onto(&lowers, parent).await.map(drop)
+}
+
 fn patched_parent(block: &mut [u8], parent: Uuid) {
     let (mut header, _) = HeaderTrailer::read_from_prefix(block).unwrap();
     header.parent_uuid = [0; 37];
@@ -368,14 +386,7 @@ fn patched_parent(block: &mut [u8], parent: Uuid) {
 /// A sealed write file whose header and trailer name `NEW`, all of it on the disk.
 async fn sealed_onto_new(shape: Shape) -> Written {
     let w = written(shape).await;
-    w.file.close_seal().await.unwrap();
-    let mut bytes = fs::read(w.upper.data_path()).unwrap();
-    let end = bytes.len() - 4096;
-    patched_parent(&mut bytes[..4096], NEW);
-    patched_parent(&mut bytes[end..], NEW);
-    fs::write(w.upper.data_path(), &bytes).unwrap();
-    *w.data.disk.lock() = bytes;
-    w.data.pending.lock().clear();
+    seal_onto(&w, NEW).await.unwrap();
     assert_eq!(parent_of(&w.upper).await, Some(NEW));
     w
 }

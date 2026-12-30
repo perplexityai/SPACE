@@ -127,7 +127,7 @@ async fn forged_upper(layout: RwLayout, copy: bool) -> (Upper, Uuid) {
 async fn an_index_and_a_trailer_written_with_write_at_open_no_read_only_layer() {
     for layout in LAYOUTS {
         let (upper, uuid) = forged_upper(layout, false).await;
-        assert_eq!(is_lsmt(upper.data.clone()).await, 0, "{layout:?}");
+        assert_eq!(is_lsmt(upper.data.clone()).await.unwrap(), 0, "{layout:?}");
 
         let dir = TempDir::new().unwrap();
         let size = upper.data.size().await.unwrap();
@@ -154,7 +154,7 @@ async fn an_index_and_a_trailer_written_with_write_at_open_no_read_only_layer() 
 async fn a_trailer_that_copies_the_header_has_a_shape_and_no_proof() {
     for layout in LAYOUTS {
         let (upper, uuid) = forged_upper(layout, true).await;
-        assert_eq!(is_lsmt(upper.data.clone()).await, 1, "{layout:?}");
+        assert_eq!(is_lsmt(upper.data.clone()).await.unwrap(), 1, "{layout:?}");
 
         // A fixed size of an earlier seal, of another length than the forged file.
         let sealed = 3 * BLOCK as u64;
@@ -197,7 +197,7 @@ async fn a_header_and_a_trailer_that_differ_in_one_field_are_not_one_layer() {
         bytes[at..at + size_of::<HeaderTrailer>()].copy_from_slice(block.as_bytes());
 
         let file = file_of(&dir, &format!("case{n}"), &bytes);
-        assert_eq!(is_lsmt(file.clone()).await, 0, "{field}");
+        assert_eq!(is_lsmt(file.clone()).await.unwrap(), 0, "{field}");
         let layer = proven(file, uuid, bytes.len() as u64);
         let want = SealError::BlocksDiffer { field };
         assert_each_open_refuses(&layer, &base, &want).await;

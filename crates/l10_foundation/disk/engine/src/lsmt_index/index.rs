@@ -224,6 +224,15 @@ pub fn compress_raw_index(mapping: &mut Vec<SegmentMapping>) -> usize {
     mapping.len()
 }
 
+/// Not in the ported source: [`compress_raw_index`] for a list that grows: `next` is
+/// merged into the last mapping of `mapping`, or added after it.
+pub(crate) fn push_merged(mapping: &mut Vec<SegmentMapping>, next: SegmentMapping) {
+    match mapping.last_mut() {
+        Some(last) if last.can_merge_with(&next) => last.segment.length += next.length(),
+        _ => mapping.push(next),
+    }
+}
+
 /// The length [`compress_raw_index`] would return for `mapping`, without changing it.
 pub fn compress_raw_index_predict(mapping: &[SegmentMapping]) -> usize {
     let Some((first, rest)) = mapping.split_first() else {
@@ -500,6 +509,16 @@ pub struct MutableIndex {
 }
 
 impl MutableIndex {
+    /// Not in the ported source: the offset of the mapping that stands `count` places
+    /// after the first one at or after `from`.
+    pub(crate) fn offset_after(&self, from: u64, count: usize) -> Option<u64> {
+        let key = SegmentMapping::new(from, 0, 0, false, 0);
+        self.mappings
+            .range(key..)
+            .nth(count)
+            .map(SegmentMapping::offset)
+    }
+
     pub fn new() -> Self {
         Self {
             mappings: BTreeSet::new(),

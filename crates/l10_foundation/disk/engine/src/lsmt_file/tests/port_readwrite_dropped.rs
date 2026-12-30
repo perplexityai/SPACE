@@ -30,6 +30,8 @@ pub(super) struct Held {
     pub(super) landed: Arc<Notify>,
     /// The next write puts this many of its bytes into the file and returns an error.
     fail_after: Mutex<Option<usize>>,
+    /// Every `sync` returns an error.
+    fail_syncs: AtomicBool,
 }
 
 impl Held {
@@ -41,6 +43,7 @@ impl Held {
             release: Arc::new(Notify::new()),
             landed: Arc::new(Notify::new()),
             fail_after: Mutex::new(None),
+            fail_syncs: AtomicBool::new(false),
         })
     }
 
@@ -50,6 +53,10 @@ impl Held {
 
     pub(super) fn fail_next_write(&self, after: usize) {
         *self.fail_after.lock().unwrap() = Some(after);
+    }
+
+    pub(super) fn fail_syncs(&self) {
+        self.fail_syncs.store(true, Ordering::SeqCst);
     }
 }
 
@@ -87,6 +94,13 @@ impl VirtualFile for Held {
 
     async fn truncate(&self, size: u64) -> Result<()> {
         self.inner.truncate(size).await
+    }
+
+    async fn sync(&self) -> Result<()> {
+        if self.fail_syncs.load(Ordering::SeqCst) {
+            bail!("the sync failed");
+        }
+        self.inner.sync().await
     }
 }
 
@@ -461,7 +475,7 @@ fn spawn_open(upper: &Upper, index: &Arc<CutGate>) -> JoinHandle<Result<LSMTFile
 }
 
 /// Gives the other tasks their turns until `done`. The limit is for a failed test.
-async fn until(what: &str, done: impl Fn() -> bool) {
+pub(super) async fn until(what: &str, done: impl Fn() -> bool) {
     tokio::time::timeout(Duration::from_secs(10), async {
         while !done() {
             tokio::task::yield_now().await;

@@ -7,8 +7,7 @@ use super::helper::*;
 use super::readonly::LSMTReadOnlyFile;
 use super::readwrite::LSMTFile;
 use super::types::*;
-use crate::lsmt_file::error::Result;
-use crate::lsmt_file::error::{Context, FileError, ParentError, ensure};
+use crate::lsmt_file::error::{Context, FileError, FileErrorKind, ParentError, Result, ensure};
 use crate::lsmt_file::types::ALIGNMENT;
 use futures_util::stream::{self, StreamExt};
 use std::sync::Arc;
@@ -211,7 +210,7 @@ async fn merge_readonly_layers(
     build_readonly_stack_from_merged(&files, metadata, merged)
 }
 
-async fn verify_layer_order(
+pub(super) async fn verify_layer_order(
     layers: &[Arc<dyn VirtualFile>],
     uuids: &[Uuid],
     start_layer: usize,
@@ -236,7 +235,8 @@ async fn verify_layer_order(
         }
 
         let size = layer.size().await?;
-        let ht = verify_ht(layer, false, size).await?;
+        // The trailer. An open refuses a layer whose header names another parent.
+        let ht = verify_ht(layer, true, size).await?;
         let parent = parse_parent_field(&ht.parent_uuid);
         parent_uuid = parent.named();
         if i + 1 < layers.len() {
@@ -314,8 +314,7 @@ pub async fn stack_files_unchecked(
 /// what [`stack_files_unchecked`] does.
 ///
 /// Once the call has succeeded, `read_at`, `read_at_into`, `data_stat` and `seek_data` of
-/// `upper_layer` are refused too, with an error of the kind `FileErrorKind::Moved` that has
-/// `MovedError` in its cause chain: make the call again on the returned file. That holds
+/// `upper_layer` are refused too, with the message "moved: use the returned object". That holds
 /// for every range, also an empty one or one past the end, and for a read that was waiting.
 /// A read of a log-structured upper that began before the switch may still end with the old
 /// bytes. `index`, `mapping_count`, `size` and `took_write` still answer from the old
@@ -400,16 +399,23 @@ pub async fn open_file_index(layer: SealedLayer) -> Result<ReadOnlyIndex> {
 /// two agree, and 0 otherwise. 1 is only the shape of a sealed layer, which the writer of
 /// a write file can give it: never use it to allow a read-only open. A read-only open
 /// takes a [`SealProof`].
-pub async fn is_lsmt(file: Arc<dyn VirtualFile>) -> i32 {
+pub async fn is_lsmt(file: Arc<dyn VirtualFile>) -> Result<i32> {
     let file_size = match file.size().await {
         Ok(s) => s,
-        Err(_) => return 0,
+        Err(_) => return Ok(0),
     };
-    let Ok(header) = verify_ht(&file, false, file_size).await else {
-        return 0;
-    };
-    match verify_ht(&file, true, file_size).await {
-        Ok(trailer) if differing_field(&header, &trailer).is_none() => 1,
-        _ => 0,
+    // The header and then the trailer. Not in the source: a block of another format version
+    // is an error, so that no caller takes such a layer for a file that is none.
+    let mut blocks = Vec::with_capacity(2);
+    for is_trailer in [false, true] {
+        match verify_ht(&file, is_trailer, file_size).await {
+            Ok(block) => blocks.push(block),
+            Err(error) if error.kind() == FileErrorKind::UnknownVersion => return Err(error),
+            Err(_) => return Ok(0),
+        }
+    }
+    match blocks.as_slice() {
+        [header, trailer] if differing_field(header, trailer).is_none() => Ok(1),
+        _ => Ok(0),
     }
 }

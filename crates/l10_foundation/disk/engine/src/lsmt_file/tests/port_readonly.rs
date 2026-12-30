@@ -164,16 +164,6 @@ pub(super) fn write_layer(
     layer(dir, name, virtual_size, &writes, uuid, parent)
 }
 
-/// The helper of the upstream tests of the same name, with the layer written by hand.
-pub(super) async fn create_sealed_layer(
-    dir: &TempDir,
-    name: &str,
-    virtual_size: u64,
-    writes: &[(u64, u8)],
-) -> Arc<LocalFile> {
-    write_layer(dir, name, virtual_size, writes, Uuid::now_v7(), None)
-}
-
 /// A layer of `blocks` blocks that are each their own read: the data stands in the file in
 /// the reverse of the order of the image. Block `n` holds the byte `n + 1`.
 pub(super) fn fragmented(dir: &TempDir, blocks: usize) -> Arc<LocalFile> {
@@ -404,19 +394,19 @@ async fn a_layer_that_is_not_sealed_is_not_opened_read_only() {
     let data: Arc<dyn VirtualFile> = upper.data.clone();
     assert!(open_file_ro(data.clone()).await.map(drop).is_err());
     assert!(open_file_index(data.clone()).await.map(drop).is_err());
-    assert_eq!(is_lsmt(data).await, 0);
+    assert_eq!(is_lsmt(data).await.unwrap(), 0);
 
     let dir = TempDir::new().unwrap();
     let other: Arc<dyn VirtualFile> = file_of(&dir, "other", &[7; 8192]);
     assert!(open_file_ro(other.clone()).await.map(drop).is_err());
-    assert_eq!(is_lsmt(other).await, 0);
+    assert_eq!(is_lsmt(other).await.unwrap(), 0);
 }
 
 #[tokio::test]
 async fn is_lsmt_and_open_file_index_take_a_sealed_layer() {
     let dir = TempDir::new().unwrap();
     let file = write_layer(&dir, "one", 16384, &[(4096, 7)], Uuid::now_v7(), None);
-    assert_eq!(is_lsmt(file.clone()).await, 1);
+    assert_eq!(is_lsmt(file.clone()).await.unwrap(), 1);
     let index = open_file_index(file).await.unwrap();
     assert_eq!(index.mappings(), [SegmentMapping::new(8, 8, 8, false, 0)]);
 }
@@ -933,6 +923,38 @@ async fn stack_files_without_check_order_takes_the_nil_uuid_as_a_parent() {
     }
 }
 
+/// The order check reads the parent from the last block of a layer. The open refuses a
+/// layer whose first block names another one, so no stack holds such a layer.
+#[tokio::test]
+async fn open_files_ro_refuses_a_layer_whose_two_blocks_name_another_parent() {
+    let dir = TempDir::new().unwrap();
+    let [base_id, wrong_id] = [(); 2].map(|()| Uuid::now_v7());
+    let base = write_layer(&dir, "base", MIB, &[(0, 1)], base_id, None);
+    let top = |name, first: Uuid, last: Uuid| {
+        let mut bytes = sealed_bytes(MIB, &[], &[], Uuid::now_v7(), Some(last));
+        let at = std::mem::offset_of!(HeaderTrailer, parent_uuid);
+        bytes[at..at + 37].copy_from_slice(&uuid_field(first));
+        file_of(&dir, name, &bytes)
+    };
+
+    for (name, first, last) in [
+        ("right_last", wrong_id, base_id),
+        ("wrong_last", base_id, wrong_id),
+    ] {
+        let layers: [Arc<dyn VirtualFile>; 2] = [base.clone(), top(name, first, last)];
+        let Err(err) = open_files_ro(&layers).await else {
+            panic!("{name}: the open must refuse the layer");
+        };
+        let got = chain(&err);
+        assert!(
+            got.contains("failed to read readonly layer 1 metadata")
+                && got
+                    .contains("the header and the trailer of the layer differ in the parent uuid"),
+            "{name}: {got}"
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------
 // the place and the count of the index of a sealed layer
 // ---------------------------------------------------------------------------
@@ -1304,7 +1326,7 @@ async fn open_file_ro_refuses_a_bad_header_before_a_good_trailer() {
 #[tokio::test]
 async fn is_lsmt_gives_0_for_a_bad_header_before_a_good_trailer() {
     let dir = TempDir::new().unwrap();
-    assert_eq!(is_lsmt(broken_header(&dir)).await, 0);
+    assert_eq!(is_lsmt(broken_header(&dir)).await.unwrap(), 0);
 }
 
 #[tokio::test]
@@ -1315,6 +1337,31 @@ async fn open_files_ro_refuses_a_bad_header_before_a_good_trailer() {
     assert_eq!(
         chain(&err),
         format!("failed to read readonly layer 0 metadata: {BAD_HEADER}")
+    );
+}
+
+/// What a write file with a forged last block looks like: its header has one id and the
+/// block at its end has another.
+#[tokio::test]
+async fn an_open_refuses_a_layer_whose_trailer_has_another_id_than_its_header() {
+    let dir = TempDir::new().unwrap();
+    let records = [SegmentMapping::new(0, 8, 8, false, 0)];
+    let layer = |id| sealed_bytes(8192, &[1; BLOCK], &records, id, None);
+    let mut bytes = layer(Uuid::now_v7());
+    let other = layer(Uuid::now_v7());
+    let end = bytes.len() - BLOCK;
+    bytes[end..].copy_from_slice(&other[end..]);
+    let file: Arc<dyn VirtualFile> = file_of(&dir, "spliced", &bytes);
+
+    const REFUSAL: &str = "the header and the trailer of the layer differ in the uuid";
+    assert_message(
+        &refused(open_file_ro(file.clone()).await.map(drop)),
+        REFUSAL,
+    );
+    let err = refused(open_files_ro(&[file]).await.map(drop));
+    assert_eq!(
+        chain(&err),
+        format!("failed to read readonly layer 0 metadata: {REFUSAL}")
     );
 }
 
@@ -1450,8 +1497,8 @@ impl VirtualFile for NoSize {
 async fn is_lsmt_gives_0_when_the_size_cannot_be_read() {
     let dir = TempDir::new().unwrap();
     let file = write_layer(&dir, "one", 8192, &[(0, 7)], Uuid::now_v7(), None);
-    assert_eq!(is_lsmt(file.clone()).await, 1);
-    assert_eq!(is_lsmt(Arc::new(NoSize(file))).await, 0);
+    assert_eq!(is_lsmt(file.clone()).await.unwrap(), 1);
+    assert_eq!(is_lsmt(Arc::new(NoSize(file))).await.unwrap(), 0);
 }
 
 #[tokio::test]

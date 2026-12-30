@@ -56,8 +56,11 @@ impl LSMTReadOnlyFile {
         let mappings =
             load_sealed_layer_index(&file, metadata.index_offset, metadata.index_size).await?;
 
-        let index =
-            Arc::new(ReadOnlyIndex::new(mappings)?.with_size(metadata.virtual_size / ALIGNMENT));
+        // Not in the ported source, which builds it on the runtime thread.
+        let index = tokio::task::spawn_blocking(move || ReadOnlyIndex::new(mappings))
+            .await
+            .context("build the index")??;
+        let index = Arc::new(index.with_size(metadata.virtual_size / ALIGNMENT));
 
         Ok(Self {
             index: index.clone(),

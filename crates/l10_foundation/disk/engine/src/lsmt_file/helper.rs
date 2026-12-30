@@ -8,6 +8,7 @@
 // (https://github.com/kvcache-ai/AgentENV). Copyright (c) 2026 AgentENV. MIT License:
 // see LICENSE-AgentENV.txt in this crate. Modified for SPACE by Perplexity AI.
 use super::types::*;
+use crate::lsmt_file::error::UnknownVersionError;
 use crate::lsmt_file::error::{
     Context, FileError, ParentError, ReadBufferError, Result, SealError, bail, ensure,
 };
@@ -62,6 +63,7 @@ pub fn validate_rw_header_pair_paths(
             "invalid RW header magic: {}",
             path.display()
         );
+        check_version(&header, "header")?;
         ensure!(
             header.is_header() && !header.is_sealed(),
             "expected unsealed RW header: {}",
@@ -183,17 +185,35 @@ pub(super) fn parse_uuid_field(field: &[u8]) -> Option<Uuid> {
 /// that a new file is given, up to the first zero byte.
 pub async fn read_rw_parent_uuid(data_file: &Arc<dyn VirtualFile>) -> Result<Option<Uuid>> {
     let header = verify_ht(data_file, false, 0).await?;
-    let field = header.parent_uuid;
-    let text = field.split(|b| *b == 0).next().unwrap_or(&field);
+    hyphenated_parent(&header.parent_uuid)
+        .context("the parent id of the header is not a hyphenated UUID")
+}
+
+/// The parent id in the trailer of the sealed layer whose file is `file`. It reads the
+/// last block and changes no file.
+///
+/// `None` is an empty field or the nil uuid. The only other accepted text is that of
+/// [`read_rw_parent_uuid`].
+pub async fn read_sealed_parent_uuid(file: &Arc<dyn VirtualFile>) -> Result<Option<Uuid>> {
+    let size = file.size().await?;
+    let trailer = verify_ht(file, true, size).await?;
+    let parent = hyphenated_parent(&trailer.parent_uuid)
+        .context("the parent id of the trailer is not a hyphenated UUID")?;
+    Ok(parent.filter(|uuid| !uuid.is_nil()))
+}
+
+/// The parent field `field`, up to its first zero byte: `Some(None)` when that is empty,
+/// and `None` when it is other text than a hyphenated uuid.
+fn hyphenated_parent(field: &[u8]) -> Option<Option<Uuid>> {
+    let text = field.split(|b| *b == 0).next().unwrap_or(field);
     if text.is_empty() {
-        return Ok(None);
+        return Some(None);
     }
     std::str::from_utf8(text)
         .ok()
         .filter(|text| text.len() == uuid::fmt::Hyphenated::LENGTH)
         .and_then(|text| Uuid::try_parse(text).ok())
         .map(Some)
-        .context("the parent id of the header is not a hyphenated UUID")
 }
 
 /// Not in the ported source, which takes every field that is no uuid for no parent.
@@ -209,7 +229,7 @@ pub(super) fn parse_parent_field(field: &[u8]) -> ParentField {
     }
 }
 
-fn fill_uuid_field(dst: &mut [u8], uuid: Option<Uuid>) {
+pub(super) fn fill_uuid_field(dst: &mut [u8], uuid: Option<Uuid>) {
     dst.fill(0);
     if let Some(u) = uuid {
         let s = u.hyphenated().to_string();
@@ -396,11 +416,21 @@ pub async fn create_mappings_from_sparse(
     file: &Arc<dyn VirtualFile>,
     start_offset: u64,
 ) -> Result<Vec<SegmentMapping>> {
+    create_mappings_from_sparse_below(file, start_offset, u64::MAX).await
+}
+
+/// [`create_mappings_from_sparse`] of the bytes of the file that lie below `end_offset`.
+/// Not in the ported source.
+pub(super) async fn create_mappings_from_sparse_below(
+    file: &Arc<dyn VirtualFile>,
+    start_offset: u64,
+    end_offset: u64,
+) -> Result<Vec<SegmentMapping>> {
     ensure!(
         start_offset.is_multiple_of(ALIGNMENT),
         "start_offset {start_offset} of create_mappings_from_sparse must be aligned to {ALIGNMENT} bytes"
     );
-    let file_size = file.size().await?;
+    let file_size = file.size().await?.min(end_offset);
     if file_size <= start_offset {
         return Ok(Vec::new());
     }
@@ -500,6 +530,26 @@ pub(super) fn ensure_whole_sectors(virtual_size: u64) -> Result<()> {
     Ok(())
 }
 
+/// The version and sub-version that every header and trailer of this crate is written with,
+/// and the only pair that it reads.
+const LAYER_VERSION: (u8, u8) = (1, 1);
+
+/// Not in the ported source, which writes the two fields and never reads them: refuses a
+/// header or a trailer whose pair is not [`LAYER_VERSION`].
+pub(super) fn check_version(ht: &HeaderTrailer, block: &'static str) -> Result<()> {
+    let (version, sub_version) = (ht.version, ht.sub_version);
+    if (version, sub_version) == LAYER_VERSION {
+        return Ok(());
+    }
+    let error = UnknownVersionError {
+        block,
+        version,
+        sub_version,
+    };
+    let message = error.to_string();
+    Err(error).context(message)
+}
+
 /// The trailer that the block `bytes` holds, or an error when it holds none. `bytes` has
 /// at least the size of a [`HeaderTrailer`].
 pub(super) fn parse_trailer(bytes: &[u8]) -> Result<HeaderTrailer> {
@@ -509,6 +559,7 @@ pub(super) fn parse_trailer(bytes: &[u8]) -> Result<HeaderTrailer> {
         ht.verify_magic() && ht.is_trailer() && ht.is_data_file() && ht.is_sealed(),
         "trailer magic, trailer type, file type or sealedness doesn't match"
     );
+    check_version(&ht, "trailer")?;
     Ok(ht)
 }
 
@@ -531,6 +582,7 @@ pub(super) async fn verify_ht(
             ht.verify_magic() && ht.is_header(),
             "header magic/type don't match"
         );
+        check_version(&ht, "header")?;
         Ok(ht)
     } else {
         ensure!(file_size >= HEADER_SIZE, "File too small for trailer");
@@ -567,6 +619,20 @@ pub(super) fn differing_field(
     } else {
         None
     }
+}
+
+/// Refuses a sealed layer whose trailer has another id than its header. A sealed file has
+/// its trailer from its own header. A write file has guest data at its end, which can have
+/// the form of a trailer.
+pub(super) fn ensure_trailer_of_header(
+    header: &HeaderTrailer,
+    trailer: &HeaderTrailer,
+) -> Result<()> {
+    ensure!(
+        trailer.uuid == header.uuid,
+        "the trailer has another id than the header"
+    );
+    Ok(())
 }
 
 /// Not in the ported source, which checks the header, drops it and trusts the last block:
@@ -732,7 +798,11 @@ async fn load_index(
     let read = file.read_at_into(offset, &mut raw_bytes).await?;
     ensure!(read >= size_bytes, "Index file too short");
 
-    mappings_of(&raw_bytes, count, reset_tag)
+    // Not in the ported source, which parses on the runtime thread: an index of millions of
+    // records would hold the thread for as long.
+    tokio::task::spawn_blocking(move || mappings_of(&raw_bytes, count, reset_tag))
+        .await
+        .context("parse the index")?
 }
 
 /// The mappings that the `count` records in `raw_bytes` hold.

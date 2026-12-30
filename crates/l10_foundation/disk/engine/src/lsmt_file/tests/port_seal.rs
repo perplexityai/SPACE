@@ -7,9 +7,13 @@ use crate::lsmt_file::helper::{load_index_and_reset_tags, verify_ht};
 use crate::lsmt_file::io::virtual_file::VirtualFile;
 use crate::lsmt_file::tests::port_local_offload::{hold_the_pool, runtime_with_one_pool_thread};
 use crate::lsmt_file::tests::port_readwrite_open::{BLOCK, MIB, Upper, assert_message, refused};
-use crate::lsmt_file::{LSMTFile, LayerDescriptor, RwLayout, create_file_rw, read_rw_parent_uuid};
+use crate::lsmt_file::tests::port_undo::{Call, Gate as HeldFile};
+use crate::lsmt_file::{
+    LSMTFile, LayerDescriptor, RwLayout, create_file_rw, read_rw_parent_uuid,
+    read_sealed_parent_uuid,
+};
 use crate::lsmt_index::format::{DiskSegmentMapping, HeaderTrailer};
-use crate::lsmt_index::index::SegmentMapping;
+use crate::lsmt_index::index::{ReadOnlyIndex, SegmentMapping};
 use async_trait::async_trait;
 use bytes::Bytes;
 use sha2::{Digest, Sha256};
@@ -20,6 +24,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
+use std::time::Duration;
 use tokio::sync::Notify;
 use uuid::Uuid;
 use zerocopy::{FromBytes, IntoBytes};
@@ -347,37 +352,52 @@ async fn a_log_or_hybrid_upper_opens_again_after_each_failed_write_of_the_seal()
     }
 }
 
-#[cfg(target_os = "linux")]
+/// Without an index file the open reads the mappings from the extents of the data file.
+/// What a failed seal left there lies past the virtual size and is not read, also where
+/// it ends off a sector.
 #[tokio::test]
-async fn known_limit_a_sparse_upper_maps_the_bytes_that_a_failed_seal_left() {
-    for nth in 1..=3 {
-        let (upper, gate, file) = gated(RwLayout::Sparse).await;
+async fn a_sparse_upper_without_an_index_file_opens_after_a_failed_write_of_the_seal() {
+    // A write of the records, of the zero bytes or of the trailer block, of which the
+    // file takes nothing or a half.
+    let cases = [
+        (1, Fault::Fail, 0),
+        (2, Fault::Fail, 512),
+        (3, Fault::Fail, BLOCK),
+        (1, Fault::Short, 256),
+        (2, Fault::Short, 512 + 1792),
+        (3, Fault::Short, BLOCK + 2048),
+    ];
+    for (nth, fault, tail) in cases {
+        let case = format!("write {nth}, {tail} bytes after the virtual size");
+        let upper = Upper::new();
+        let gate = Gate::new(upper.data.clone());
+        let mut info = upper.info(RwLayout::Sparse, SIZE);
+        info.fdata = gate.clone();
+        info.findex = None;
+        let file = create_file_rw(info).await.unwrap();
         write_three(&file).await;
         let mappings = upper_mappings(&file).await;
         let read = contents(&file).await;
 
-        gate.fail_write(nth, Fault::Fail);
+        gate.fail_write(nth, fault);
         refused(file.close_seal().await);
         drop(file);
         let left = fs::read(upper.data_path()).unwrap().len() as u64;
-        let end = BLOCK + SIZE;
-        let tail = [0, 512, BLOCK][nth - 1];
-        assert_eq!(left, end + tail, "write {nth}");
+        assert_eq!(left, BLOCK + SIZE + tail, "{case}");
 
-        // Without an index file the open reads the mappings from the extents of the data
-        // file, and the bytes past the virtual size are one more mapping.
-        let file = LSMTFile::open(upper.data.clone(), None, None, vec![])
-            .await
-            .unwrap();
-        let opened = upper_mappings(&file).await;
-        let past: Vec<_> = opened.iter().filter(|m| m.offset() >= SIZE / 512).collect();
-        assert_eq!(past.len(), usize::from(tail > 0), "write {nth}");
-        assert_eq!(opened.len(), mappings.len() + past.len(), "write {nth}");
-        assert!(contents(&file).await == read, "write {nth}");
+        let open = || LSMTFile::open(upper.data.clone(), None, None, vec![]);
+        let file = open().await.unwrap();
+        assert_eq!(upper_mappings(&file).await, mappings, "{case}");
+        assert!(contents(&file).await == read, "{case}");
 
-        // A second seal leaves the mappings past the virtual size out.
+        // The second seal ends the file as a layer, which no open takes for writes.
         file.close_seal().await.unwrap();
-        assert_eq!(sealed_records(&upper).await, mappings, "write {nth}");
+        assert_eq!(sealed_records(&upper).await, mappings, "{case}");
+        drop(file);
+        assert_message(
+            &refused(open().await),
+            "Cannot open a Sealed LSMT file in RW mode.",
+        );
     }
 }
 
@@ -605,8 +625,22 @@ async fn the_count_of_mappings_is_that_of_the_write_file() {
     assert_eq!(file.mapping_count().await, 3);
     file.close_seal().await.unwrap();
 
+    let sealed: Arc<dyn VirtualFile> = lower.data.clone();
+    let records = sealed_records(&lower).await;
+    assert_eq!(records.len(), 3);
+    let index = Arc::new(ReadOnlyIndex::new(records).unwrap());
     let upper = Upper::created(RwLayout::LogStructured, SIZE).await;
-    let file = upper.open(vec![lower.data.clone()]).await.unwrap();
+    let file = LSMTFile::open(
+        upper.data.clone(),
+        Some(upper.index.clone()),
+        Some(index),
+        vec![sealed],
+    )
+    .await
+    .unwrap();
+    // The read shows the lower layer, so its mappings are in the index of the file.
+    let block = file.read_at(9 * BLOCK, BLOCK as usize).await.unwrap();
+    assert!(block == vec![0x11u8; BLOCK as usize]);
     assert_eq!(file.mapping_count().await, 0);
     write_blocks(&file, &[0]).await;
     assert_eq!(file.mapping_count().await, 1);
@@ -693,6 +727,87 @@ async fn the_parent_id_of_a_file_with_no_header_is_refused() {
     assert_message(
         &refused(read_rw_parent_uuid(&file).await),
         "header magic/type don't match",
+    );
+}
+
+/// Seals `upper` as a layer whose header names [`PARENT`], then puts `text` into the field
+/// of the parent id of its trailer.
+async fn sealed_with_parent_field(upper: &Upper, text: &[u8]) -> Arc<dyn VirtualFile> {
+    let mut info = upper.info(RwLayout::LogStructured, SIZE);
+    info.parent_uuid = Some(PARENT);
+    let file = create_file_rw(info).await.unwrap();
+    write_three(&file).await;
+    file.close_seal().await.unwrap();
+    let mut data = fs::read(upper.data_path()).unwrap();
+    let at = data.len() - BLOCK as usize;
+    let (_, last) = data.split_at_mut(at);
+    let (head, _) = last.split_at_mut(size_of::<HeaderTrailer>());
+    let mut trailer = HeaderTrailer::read_from_bytes(head).unwrap();
+    trailer.parent_uuid.fill(0);
+    let (start, _) = trailer.parent_uuid.split_at_mut(text.len());
+    start.copy_from_slice(text);
+    head.copy_from_slice(trailer.as_bytes());
+    fs::write(upper.data_path(), data).unwrap();
+    upper.data.clone()
+}
+
+#[tokio::test]
+async fn the_parent_id_of_a_sealed_layer_is_read_from_its_trailer() {
+    let other = Uuid::from_u128(7);
+    let upper = Upper::new();
+    let file = sealed_with_parent_field(&upper, other.to_string().as_bytes()).await;
+    let data = fs::read(upper.data_path()).unwrap();
+
+    assert_eq!(read_sealed_parent_uuid(&file).await.unwrap(), Some(other));
+
+    assert!(fs::read(upper.data_path()).unwrap() == data);
+}
+
+#[tokio::test]
+async fn an_empty_parent_field_and_the_nil_uuid_of_a_trailer_are_no_parent() {
+    let nil = Uuid::nil().to_string();
+    for field in [b"".as_slice(), nil.as_bytes()] {
+        let upper = Upper::new();
+        let file = sealed_with_parent_field(&upper, field).await;
+        assert_eq!(read_sealed_parent_uuid(&file).await.unwrap(), None);
+    }
+}
+
+#[tokio::test]
+async fn only_a_hyphenated_uuid_of_a_trailer_is_a_parent_id() {
+    let hyphenated = PARENT.hyphenated().to_string();
+    let simple = PARENT.simple().to_string();
+    let (short, _) = hyphenated.split_at(35);
+    for field in [
+        simple.as_bytes(),
+        short.as_bytes(),
+        b"not a uuid",
+        &[0xff; 36],
+    ] {
+        let upper = Upper::new();
+        let file = sealed_with_parent_field(&upper, field).await;
+        assert_message(
+            &refused(read_sealed_parent_uuid(&file).await),
+            "the parent id of the trailer is not a hyphenated UUID",
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_parent_id_of_a_file_with_no_trailer_is_refused() {
+    let upper = Upper::new();
+    let file: Arc<dyn VirtualFile> = upper.data.clone();
+    assert_message(
+        &refused(read_sealed_parent_uuid(&file).await),
+        "File too small for trailer",
+    );
+    // A write file that has a parent in its header and is not sealed.
+    let mut info = upper.info(RwLayout::LogStructured, SIZE);
+    info.parent_uuid = Some(PARENT);
+    write_three(&create_file_rw(info).await.unwrap()).await;
+    assert_message(
+        &refused(read_sealed_parent_uuid(&file).await),
+        "trailer magic, trailer type, file type or sealedness doesn't match",
     );
 }
 
@@ -853,6 +968,53 @@ fn a_stop_waits_for_a_dropped_write_that_still_runs_on_the_pool() {
     assert!(!runtime.block_on(stop).unwrap());
     let written = fs::read(upper.data_path()).unwrap();
     assert!(written[BLOCK as usize..] == data);
+}
+
+#[tokio::test]
+async fn a_write_dropped_while_it_waits_to_be_counted_leaves_nothing() {
+    let upper = Upper::created(RwLayout::LogStructured, SIZE).await;
+    let file = upper.open(vec![]).await.unwrap();
+    let held = HeldFile::new(upper.data.clone());
+    // The first `size` of an open comes before it is counted alone, the second one after.
+    held.hold(Call::Size);
+    let open = tokio::spawn(LSMTFile::open(
+        held.clone(),
+        Some(upper.index.clone()),
+        None,
+        vec![],
+    ));
+    held.reached().await;
+    held.hold(Call::Size);
+    held.release();
+    held.reached().await;
+    let files = || {
+        (
+            fs::read(upper.data_path()).unwrap(),
+            fs::read(upper.index_path()).unwrap(),
+        )
+    };
+    let before = files();
+
+    {
+        let data = vec![7u8; BLOCK as usize];
+        let mut write = Box::pin(file.write_at(0, &data));
+        assert!(poll_once(write.as_mut()).is_pending());
+    }
+    held.release();
+    open.await.unwrap().unwrap();
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    upper.data.wait_for_pool_writes().await;
+    assert!(files() == before);
+
+    // A range that the dropped write still held would keep this one waiting.
+    let next = vec![9u8; BLOCK as usize];
+    tokio::time::timeout(Duration::from_secs(30), file.write_at(0, &next))
+        .await
+        .expect("the next write waits")
+        .unwrap();
+    assert!(files().0[BLOCK as usize..] == next);
 }
 
 #[tokio::test]

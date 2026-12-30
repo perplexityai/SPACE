@@ -45,6 +45,8 @@ pub(super) async fn until_waits(file: &LSMTFile, before: usize, ended: impl Fn()
 const DEFAULT_IO_SIZE: usize = 4 * 1024 * 1024;
 /// The largest size of one I/O: 2047 blocks of 4096 bytes, 16376 sectors.
 pub(super) const LARGEST_IO_SIZE: usize = 8_384_512;
+/// The uuid that the digest of a sealed file is pinned with.
+pub(super) const UPPER_UUID: Uuid = Uuid::from_u128(0x0123_4567_89ab_cdef_fedc_ba98_7654_3210);
 const PARENT_UUID: Uuid = Uuid::from_u128(0xfedc_ba98_7654_3210_0123_4567_89ab_cdef);
 
 /// The error of a call that must be refused.

@@ -2,12 +2,13 @@
 //! through new file objects of the same paths must not let the cut land after a write that
 //! was answered and synced. They are not in the ported source.
 
+use super::port_readwrite_dropped::until;
 use super::port_readwrite_open::{MIB, Upper};
 use super::port_readwrite_write::pattern;
 use crate::lsmt_file::backend::local::LocalFile;
 use crate::lsmt_file::error::Result;
 use crate::lsmt_file::io::virtual_file::VirtualFile;
-use crate::lsmt_file::{LSMTFile, RwLayout, undo_unfinished_seal};
+use crate::lsmt_file::{LSMTFile, RwLayout, create_file_rw, undo_unfinished_seal};
 use async_trait::async_trait;
 use bytes::Bytes;
 use std::fs;
@@ -16,6 +17,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Notify;
 use tokio::time::timeout;
+use uuid::Uuid;
 
 const SIZE: usize = MIB as usize;
 const LIMIT: Duration = Duration::from_secs(30);
@@ -78,7 +80,12 @@ fn opened(path: &PathBuf) -> Arc<LocalFile> {
 /// an open, a write and a sync. Then the cut goes on. The synced write must be there.
 async fn synced_write_after_a_dropped_undo_stays(layout: RwLayout, undo: bool) {
     let about = format!("{layout:?}, second undo: {undo}");
-    let upper = Upper::created(layout, MIB).await;
+    // Its own uuid, so that only the calls of this test are counted as waiting.
+    let uuid = Uuid::now_v7();
+    let upper = Upper::new();
+    let mut info = upper.info(layout, MIB);
+    info.uuid = uuid;
+    create_file_rw(info).await.unwrap();
     let file = upper.open(vec![]).await.unwrap();
     let mut image = vec![0; SIZE];
     let first = pattern(4096, 1);
@@ -115,7 +122,7 @@ async fn synced_write_after_a_dropped_undo_stays(layout: RwLayout, undo: bool) {
     }
 
     let (d, i) = (data_path.clone(), index_path.clone());
-    let mut later = tokio::spawn(async move {
+    let later = tokio::spawn(async move {
         let (data, index) = (opened(&d), opened(&i));
         if undo {
             let index = index_len.map(|_| index.clone() as Arc<dyn VirtualFile>);
@@ -129,17 +136,20 @@ async fn synced_write_after_a_dropped_undo_stays(layout: RwLayout, undo: bool) {
         file.write_at(AT as u64, &pattern(4096, 2)).await.unwrap();
         file.sync().await.unwrap();
     });
-    // Without a wait the write is answered and synced before the cut lands.
-    let early = timeout(Duration::from_millis(500), &mut later).await;
+    // The cut is let go only when the later call waits for the dropped undo. A call that
+    // does not wait ends here, with its write answered before the cut lands.
+    until(
+        "the later call neither waited for the undo nor ended",
+        || later.is_finished() || LSMTFile::waiting_opens(uuid) == 1,
+    )
+    .await;
+    let early = later.is_finished();
     held.release.notify_one();
     held.landed.notified().await;
-    match early {
-        Ok(ended) => ended.unwrap(),
-        Err(_) => timeout(LIMIT, later)
-            .await
-            .expect("the later calls did not end after the cut")
-            .unwrap(),
-    }
+    timeout(LIMIT, later)
+        .await
+        .expect("the later calls did not end after the cut")
+        .unwrap();
 
     image[AT..AT + 4096].copy_from_slice(&pattern(4096, 2));
     let file = match upper.open(vec![]).await {
@@ -150,6 +160,7 @@ async fn synced_write_after_a_dropped_undo_stays(layout: RwLayout, undo: bool) {
         file.read_at(0, SIZE).await.unwrap() == image,
         "{about}: a synced write is lost"
     );
+    assert!(!early, "{about}: the later call did not wait for the cut");
 }
 
 #[tokio::test]

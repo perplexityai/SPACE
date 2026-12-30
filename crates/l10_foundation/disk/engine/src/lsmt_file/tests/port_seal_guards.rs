@@ -74,19 +74,19 @@ struct Stage {
 }
 
 /// `call`, or a failed test after 10 seconds.
-async fn ends<F: Future>(call: F, what: &str) -> F::Output {
+pub(super) async fn ends<F: Future>(call: F, what: &str) -> F::Output {
     match tokio::time::timeout(Duration::from_secs(10), call).await {
         Ok(output) => output,
         Err(_) => panic!("did not end: {what}"),
     }
 }
 
-fn poll_once<F: Future + ?Sized>(call: Pin<&mut F>) -> Poll<F::Output> {
+pub(super) fn poll_once<F: Future + ?Sized>(call: Pin<&mut F>) -> Poll<F::Output> {
     call.poll(&mut Context::from_waker(Waker::noop()))
 }
 
 /// Lets `call` and the tasks of the runtime run until the call ends or can only wait.
-async fn run_a_while<F: Future + Unpin>(call: &mut F) -> Option<F::Output> {
+pub(super) async fn run_a_while<F: Future + Unpin>(call: &mut F) -> Option<F::Output> {
     for _ in 0..100 {
         if let Poll::Ready(output) = poll_once(Pin::new(&mut *call)) {
             return Some(output);

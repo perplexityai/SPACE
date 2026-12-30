@@ -89,7 +89,7 @@ async fn a_seal_waits_for_the_range_of_a_dropped_write_in_place() {
     let poll = seal.as_mut().poll(&mut Context::from_waker(Waker::noop()));
     assert!(poll.is_pending());
     assert!(
-        file.waits_for_every_range(),
+        file.writes_are_frozen(),
         "the seal does not wait for the range of the write"
     );
     data.release.notify_one();
@@ -267,8 +267,8 @@ async fn stack_files_refuses_a_write_file_that_failed_a_sync() {
     let layer = write_layer(&dir, "layer", MIB, &[(BLOCK, 1)], Uuid::now_v7(), None);
     let lower = open_file_ro(layer).await.unwrap();
     let upper = Upper::created(RwLayout::LogStructured, MIB).await;
-    // `Held` has no sync of its own, which the trait refuses.
     let data = Held::new(upper.data.clone());
+    data.fail_syncs();
     let file = LSMTFile::open(data, Some(upper.index.clone()), None, vec![])
         .await
         .unwrap();
