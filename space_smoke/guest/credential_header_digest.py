@@ -20,8 +20,13 @@ def _digest_response(echo_format: str) -> str:
         values = [
             value for name, value in headers.items() if name.lower() == "authorization"
         ]
-        if len(values) == 1 and isinstance(values[0], str):
-            return hashlib.sha256(values[0].encode()).hexdigest()
+        if len(values) == 1:
+            # Some echo services represent each header as a list of values.
+            value = values[0]
+            if isinstance(value, list) and len(value) == 1:
+                value = value[0]
+            if isinstance(value, str):
+                return hashlib.sha256(value.encode()).hexdigest()
     else:
         raise SystemExit(f"unsupported credential echo format: {echo_format}")
     raise SystemExit("credential echo response did not contain one valid header value")
