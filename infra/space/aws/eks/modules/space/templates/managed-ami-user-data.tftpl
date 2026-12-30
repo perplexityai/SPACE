@@ -1,0 +1,19 @@
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="==SPACE=="
+
+--==SPACE==
+Content-Type: text/x-shellscript; charset="us-ascii"
+
+#!/bin/bash
+# EKS merges this archive with its own NodeConfig, and cloud-init runs this
+# part before nodeadm starts kubelet, so the Agent's socket sees the cap.
+set -euxo pipefail
+
+# The custom AMIs bake the same line (packer/scripts/base/07-sysctl.sh); see
+# there for why.
+cat > /etc/sysctl.d/99-space.conf <<'SYSCTL'
+net.core.rmem_max = 26214400
+SYSCTL
+sysctl -p /etc/sysctl.d/99-space.conf
+
+--==SPACE==--
