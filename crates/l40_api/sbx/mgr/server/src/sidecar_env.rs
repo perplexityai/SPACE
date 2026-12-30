@@ -51,6 +51,8 @@ const TELEMETRY_ENV_KEYS: &[&str] = &[
     // metrics transport and signal-specific precedence, including invalid
     // settings that the child's exporter must validate rather than ignore.
     "SPACE_METRICS_SINK",
+    // Without it a sidecar would keep sending one datagram per metric event.
+    "SPACE_DOGSTATSD_AGGREGATION",
     "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT",
     "OTEL_EXPORTER_OTLP_METRICS_PROTOCOL",
     // A sidecar exports through its own reader, so an explicitly chosen

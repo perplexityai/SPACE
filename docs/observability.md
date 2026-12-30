@@ -590,6 +590,14 @@ changes the verdict a run reports — the suites decide that, and losing the
 run's metrics is not a suite failure. It exports **once**, at the end, rather
 than on an interval, so there is no cadence to configure.
 
+### DogStatsD aggregation
+
+With `SPACE_DOGSTATSD_AGGREGATION=on`, the Rust sink holds each series for up
+to 2 s and sends its sum, last value or samples together, so a point can reach
+the Agent that much later. Distributions use multi-value lines, which need
+Agent 7.25 or later, and the 8 KiB datagrams assume a node-local Agent: a path
+with a smaller MTU fragments them.
+
 ### Restricted tag configurations
 
 A Datadog organization can limit which tags it keeps or makes queryable for a
