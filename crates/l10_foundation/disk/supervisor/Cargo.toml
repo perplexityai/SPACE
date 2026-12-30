@@ -24,6 +24,5 @@ uuid = { workspace = true }
 
 [dev-dependencies]
 nix = { workspace = true, features = ["socket", "uio"] }
-pplx-space-test-env = { workspace = true }
 rustix = { workspace = true, features = ["process"] }
 tempfile = { workspace = true }

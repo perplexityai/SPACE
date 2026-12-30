@@ -474,11 +474,40 @@ fn a_sticky_folder_of_roots_names_its_server_by_its_group() {
     assert!(!is(2000, 1000, 2000, 0o41770));
 }
 
+/// CI runs the tests as root, which owns `/tmp`. As root this runs the test
+/// `name` again as another user, checks that it passed and answers true: the
+/// caller then returns.
+fn ran_as_another_user(name: &str) -> bool {
+    use std::os::unix::process::CommandExt as _;
+
+    if !rustix::process::geteuid().is_root() {
+        return false;
+    }
+    // Reached through `/proc`, whatever the folders above the binary allow.
+    let ran = std::process::Command::new("/proc/self/exe")
+        .args([name, "--exact"])
+        .uid(65534)
+        .gid(65534)
+        // That user may be kept out of the temporary directory of root.
+        .env("TMPDIR", "/tmp")
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&ran.stdout);
+    assert!(
+        ran.status.success() && said.contains("test result: ok. 1 passed;"),
+        "{name} as another user: {}\n{said}\n{}",
+        ran.status,
+        String::from_utf8_lossy(&ran.stderr)
+    );
+    true
+}
+
 /// The folder of the socket says whose it is. `/tmp` is root's on most
 /// systems; where it is this user's, `/var/tmp` stands in.
 #[tokio::test]
 async fn a_socket_of_another_user_than_its_folder_is_not_spoken_to() {
-    if !pplx_space_test_env::unprivileged_or_skip("own a socket in a folder of another user") {
+    const NAME: &str = "control::tests::a_socket_of_another_user_than_its_folder_is_not_spoken_to";
+    if ran_as_another_user(NAME) {
         return;
     }
     let folder = ["/tmp", "/var/tmp"]
