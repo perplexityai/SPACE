@@ -24,6 +24,7 @@ exports_files(
         "check_sqlite_migrations_rollback.py",
         "disk-usage/reclaim-backed-btrfs-send-streams.py",
         "generate-env-contract.rs",
+        "guest_path_inventory.py",
         "k8s/node-manager-init.sh",
         "k8s/node-manager-runtime-supervisor.sh",
         "k8s/sandbox-manager-start.sh",

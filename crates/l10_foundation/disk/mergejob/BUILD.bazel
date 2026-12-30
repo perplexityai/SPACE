@@ -1,0 +1,56 @@
+load("//bazel:rust.bzl", "space_rust_library", "space_rust_test")
+
+space_rust_library(
+    name = "lib",
+    srcs = [
+        "src/alarm.rs",
+        "src/driver.rs",
+        "src/lib.rs",
+    ],
+    aliases = {
+        "//crates/l10_foundation/disk/merge:lib": "pplx_space_disk_merge",
+        "//crates/l10_foundation/metrics/emit:lib": "pplx_space_metrics_emit",
+    },
+    crate_features = ["default"],
+    crate_name = "pplx_space_disk_mergejob",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/disk/merge:lib",
+        "//crates/l10_foundation/metrics/emit:lib",
+        "@crates//:thiserror-2.0.20",
+        "@crates//:tokio-1.53.3",
+        "@crates//:tracing-0.1.44",
+        "@crates//:uuid-1.26.1",
+    ],
+)
+
+space_rust_test(
+    name = "unit_test",
+    srcs = [
+        "src/alarm.rs",
+        "src/driver.rs",
+        "src/lib.rs",
+        "src/stand_in.rs",
+        "src/tests.rs",
+    ],
+    aliases = {
+        "//crates/l10_foundation/disk/merge:lib": "pplx_space_disk_merge",
+        "//crates/l10_foundation/metrics/emit:lib": "pplx_space_metrics_emit",
+    },
+    crate_features = ["default"],
+    crate_name = "pplx_space_disk_mergejob",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/disk/merge:lib",
+        "//crates/l10_foundation/metrics/emit:lib",
+        "@crates//:tempfile-3.27.0",
+        "@crates//:thiserror-2.0.20",
+        "@crates//:tokio-1.53.3",
+        "@crates//:tracing-0.1.44",
+        "@crates//:uuid-1.26.1",
+    ],
+)

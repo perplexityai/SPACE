@@ -487,6 +487,7 @@ impl SandboxManagerService {
                 ),
                 open_route_activation.as_ref(),
                 execution,
+                req.warm_pool_slot,
             )
             .map_err(|e| Status::internal(format!("db insert failed: {e}")))?;
         }

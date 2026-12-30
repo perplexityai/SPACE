@@ -30,7 +30,9 @@ def normalize_tar(src_path: str, dst_path: str) -> None:
     ):
         for member in src.getmembers():
             new_name = rewrite_path(member.name)
-            if new_name in (".", "./") or is_pruned_path(new_name):
+            if new_name in (".", "./") or is_pruned_path(
+                new_name, is_dir=member.isdir(), is_symlink=member.issym()
+            ):
                 continue
             if member.isdir() and new_name in seen:
                 continue

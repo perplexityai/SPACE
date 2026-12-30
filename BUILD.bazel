@@ -171,6 +171,7 @@ filegroup(
         "//crates/l40_api/node/runtime/manager/server:src/installs/operations.rs",
         "//crates/l40_api/sbx/mgr/server:src/service/suspend_snapshot_publication.rs",
         "//crates/l40_api/sbx/mgr/server:src/snapshot_upload.rs",
+        "//crates/l40_api/spaced/guest/execution:README.md",
         "//crates/l40_api/spaced/guest/server:src/platform/unix/cgroup.rs",
         "//crates/l40_api/substrate/direct:src/lib.rs",
         "//crates/l40_api/substrate/kubernetes:src/lib.rs",

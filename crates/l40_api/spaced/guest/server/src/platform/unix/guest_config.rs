@@ -21,6 +21,11 @@ const DEFAULT_SUDO_TIMESTAMP_DIRS: &[&str] =
     &["/run/sudo/ts", "/var/db/sudo/ts", "/var/lib/sudo/ts"];
 const SUDOERS_FILE_MODE: u32 = 0o440;
 
+pub(super) enum Generation {
+    Access(u64),
+    Confinement(u64),
+}
+
 pub(super) struct GuestConfigController {
     sudoers_dir: PathBuf,
     sudo_timestamp_dirs: Vec<PathBuf>,
@@ -64,8 +69,10 @@ impl GuestConfigController {
         privilege_elevation: PrivilegeElevation,
         generation: u64,
     ) -> Result<u64, Status> {
-        self.apply(privilege_elevation, generation, |_| Ok(()))
-            .await
+        self.apply(privilege_elevation, Generation::Access(generation), |_| {
+            Ok(())
+        })
+        .await
     }
 
     /// Apply every guest setting of `generation` under one lock, or none of
@@ -76,7 +83,7 @@ impl GuestConfigController {
     pub(super) async fn apply(
         &self,
         privilege_elevation: PrivilegeElevation,
-        generation: u64,
+        revision: Generation,
         apply_rest: impl FnOnce(bool) -> Result<(), Status> + Send + 'static,
     ) -> Result<u64, Status> {
         let guard = Arc::clone(&self.apply_lock).lock_owned().await;
@@ -88,13 +95,22 @@ impl GuestConfigController {
 
         let applied = tokio::task::spawn_blocking(move || {
             let _guard = guard;
-            let current = applied_generation.load(Ordering::Acquire);
-            if generation < current {
-                return Ok::<u64, Status>(current);
-            }
-            if generation < attempted_generation.fetch_max(generation, Ordering::AcqRel) {
-                return Err(Status::aborted("a newer guest config came first"));
-            }
+            // Both operations serialize access changes, but only the manager
+            // advances the access fence. The execution service owns the
+            // immutable profile identity, including after a lost reply.
+            let generation = match revision {
+                Generation::Access(generation) => {
+                    let current = applied_generation.load(Ordering::Acquire);
+                    if generation < current {
+                        return Ok::<u64, Status>(current);
+                    }
+                    if generation < attempted_generation.fetch_max(generation, Ordering::AcqRel) {
+                        return Err(Status::aborted("a newer guest config came first"));
+                    }
+                    generation
+                }
+                Generation::Confinement(generation) => generation,
+            };
             let elevation = apply_blocking(
                 &sudoers_dir,
                 &sudo_timestamp_dirs,
@@ -104,7 +120,9 @@ impl GuestConfigController {
             );
             let rest = apply_rest(elevation.is_ok());
             elevation.and(rest)?;
-            applied_generation.store(generation, Ordering::Release);
+            if matches!(revision, Generation::Access(_)) {
+                applied_generation.store(generation, Ordering::Release);
+            }
             Ok::<u64, Status>(generation)
         })
         .await
@@ -296,7 +314,7 @@ mod tests {
             let elevation_changed = Arc::new(std::sync::Mutex::new(None));
             let seen = Arc::clone(&elevation_changed);
             controller
-                .apply(elevation, generation, move |changed| {
+                .apply(elevation, Generation::Access(generation), move |changed| {
                     *seen.lock().expect("lock") = Some(changed);
                     Ok(())
                 })
@@ -335,7 +353,7 @@ mod tests {
             (PrivilegeElevation::Enabled, 1, true),
         ] {
             let applied = controller
-                .apply(privilege, generation, set_ssh(ssh))
+                .apply(privilege, Generation::Access(generation), set_ssh(ssh))
                 .await
                 .expect("apply succeeds");
             assert_eq!(applied, 2);
