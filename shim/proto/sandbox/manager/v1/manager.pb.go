@@ -517,7 +517,10 @@ const (
 	WakeTransition_WAKE_TRANSITION_RESTORE     WakeTransition = 3
 	WakeTransition_WAKE_TRANSITION_START       WakeTransition = 4
 	// Wake observed an in-flight transient lifecycle transition, waited for it to
-	// settle, and then returned without issuing resume/restore/start itself.
+	// settle, and then returned without issuing resume/restore/start itself. A
+	// non-blocking GuardedWake also answers it when the sandbox changed after the
+	// Wake read it, without waiting. Its own resume can have completed before
+	// that, for example when a Stop follows the resume.
 	WakeTransition_WAKE_TRANSITION_WAIT WakeTransition = 5
 )
 

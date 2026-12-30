@@ -567,7 +567,31 @@ impl SandboxManagerService {
             barrier.entered.notify_one();
             let _permit = barrier.release.acquire().await.unwrap();
         }
-        self.adopt_wake_route_identity_locally(sandbox_id, start)?;
+        let recheck = |guarded_pod: &super::start::GuardedStartPod| match completion {
+            ResidentWakeCompletion::AlreadySatisfied => guarded_pod.recheck(self, sandbox_id),
+            ResidentWakeCompletion::Resumed => {
+                guarded_pod.recheck_in(self, sandbox_id, SandboxState::Started)
+            }
+        };
+        if let Err(error) = self.adopt_wake_route_identity_locally(sandbox_id, start) {
+            // Stop and Start don't take the wake lock. When a transition or a
+            // cleanup owns the row by now, the adoption is refused: a
+            // GuardedWake then goes back to read the row again. On a row that
+            // is still settled as expected, the adoption's own answer stands,
+            // as it does for a row that runs for another pod and for a
+            // database error.
+            let refused = match error.code() {
+                tonic::Code::Aborted => true,
+                tonic::Code::FailedPrecondition => {
+                    error.message() != super::guarded_wake_other_pod_status().message()
+                }
+                _ => false,
+            };
+            if refused && let Some(guarded_pod) = guarded_pod {
+                recheck(guarded_pod)?;
+            }
+            return Err(error);
+        }
         #[cfg(test)]
         if let Ok(barrier) = ADOPTED_BARRIER.try_with(std::sync::Arc::clone) {
             barrier.entered.notify_one();
@@ -575,17 +599,9 @@ impl SandboxManagerService {
         }
         // A GuardedWake compares the row it goes on with before it records an
         // already satisfied wake, touches the activity timers or pushes the
-        // route. A row that is moving, or settled in another state, sends the
-        // Wake back to read it again.
-        let guarded_row = match (guarded_pod, completion) {
-            (Some(guarded_pod), ResidentWakeCompletion::AlreadySatisfied) => {
-                Some(guarded_pod.recheck(self, sandbox_id)?)
-            }
-            (Some(guarded_pod), ResidentWakeCompletion::Resumed) => {
-                Some(guarded_pod.recheck_in(self, sandbox_id, SandboxState::Started)?)
-            }
-            (None, _) => None,
-        };
+        // route. A row that is moving, settled in another state, or PAUSED on
+        // another node execution, sends the Wake back to read it again.
+        let guarded_row = guarded_pod.map(recheck).transpose()?;
         if completion == ResidentWakeCompletion::AlreadySatisfied {
             self.auto_lifecycle.record_wake_completed(sandbox_id);
         }
@@ -594,11 +610,7 @@ impl SandboxManagerService {
             None => self.lookup_sandbox(sandbox_id)?,
         };
         if let Some(activity) = activity {
-            self.touch_runtime_state_for_guest_activity_for_pod(
-                &adopted,
-                activity,
-                start.guarded_pod_uid.as_ref(),
-            )?;
+            self.touch_runtime_state_for_guest_activity_for_pod(&adopted, activity, guarded_pod)?;
         }
         if !start.authoritative_route_identity || start.provisional_activation_attempt {
             return self.lookup_sandbox(sandbox_id);
@@ -716,16 +728,19 @@ impl SandboxManagerService {
         })
     }
 
-    /// The pod a `GuardedWake` runs for, with the state of the row it decided
-    /// from; `None` for a `Wake`.
+    /// The pod a `GuardedWake` runs for, with the state and node execution of
+    /// the row it decided from; `None` for a `Wake`.
     fn guarded_pod(
         start: &WakeStartConfig,
         decided: &crate::db::SandboxRow,
     ) -> Option<super::start::GuardedStartPod> {
-        start
-            .guarded_pod_uid
-            .clone()
-            .map(|pod_uid| super::start::GuardedStartPod::new(pod_uid, decided.state.wake_as()))
+        start.guarded_pod_uid.clone().map(|pod_uid| {
+            super::start::GuardedStartPod::new(
+                pod_uid,
+                decided.state.wake_as(),
+                decided.node_execution_id,
+            )
+        })
     }
 
     /// Whether a `GuardedWake`'s step returned `result` because it found the
@@ -1138,11 +1153,11 @@ impl SandboxManagerService {
     }
 
     /// Starts or restores the sandbox for a Wake. A `GuardedWake`'s Start
-    /// carries its pod UID and the state the Wake decided from, and compares
-    /// the row it reads first and after each lock it waits on; `Ok(None)`
-    /// means it found the row moving, settled in another state or on another
-    /// node execution, and returned before it claimed the row. A plain Wake's
-    /// Start carries neither.
+    /// carries its pod UID and the state and node execution the Wake decided
+    /// from, and compares the row it reads first and after each lock it waits
+    /// on; `Ok(None)` means it found the row moving, settled in another state
+    /// or on another node execution, and returned before it claimed the row. A
+    /// plain Wake's Start carries neither.
     async fn start_for_wake(
         &self,
         req: StartRequest,
@@ -1198,8 +1213,9 @@ impl SandboxManagerService {
             return Ok(WakeTransition::Wait);
         }
         self.bind_wake_operation(&sandbox.id, &start)?;
-        // Each step of a GuardedWake below that finds the row moving, or
-        // settled in another state, answers `WAKE_TRANSITION_WAIT`.
+        // Each step of a GuardedWake below that finds the row moving, settled
+        // in another state or on another node execution, answers
+        // `WAKE_TRANSITION_WAIT`.
         let guarded_pod = Self::guarded_pod(&start, &sandbox);
         // A failed cleanup was refused above.
         match sandbox.state.wake_as() {

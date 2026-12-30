@@ -926,10 +926,10 @@ impl SandboxManagerService {
                     ),
                     open_claim: open_route_activation.as_ref(),
                     runtime_upgrade: None,
-                    // A GuardedWake claims only the execution of the row this
-                    // restore was given.
+                    // A GuardedWake claims only the execution of the row it
+                    // decided from.
                     expected_node_execution: guarded_pod
-                        .map(|_| sandbox.node_execution_id)
+                        .map(super::start::GuardedStartPod::node_execution)
                         .or(expected_node_execution)
                         .or_else(|| prepared.map(|p| Some(p.node_execution))),
                     restore_upgrade: false,
