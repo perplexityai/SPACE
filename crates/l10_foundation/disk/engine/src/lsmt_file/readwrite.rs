@@ -2848,10 +2848,10 @@ impl LSMTFile {
     /// files are then taken up again as after any drop of the objects:
     /// [`crate::lsmt_file::open_file_rw`] opens the write file with no lower layers,
     /// [`crate::lsmt_file::open_files_ro`] the lower files, bottom to top, and
-    /// [`crate::lsmt_file::stack_files`] with `check_order` true puts the one on the other.
-    /// That check compares the lower files with each other only, not the write file with the
-    /// top one. So the caller checks the ids of the lower files against its own record, and
-    /// creates each write file with `parent_uuid` set to the uuid of the top lower file.
+    /// [`crate::lsmt_file::stack_files`] puts the one on the other. It checks the parent
+    /// that each layer names, from the write file down. So the caller creates each write file
+    /// with `parent_uuid` set to the uuid of the top lower file: a write file that names no
+    /// parent or another one is refused.
     ///
     /// An error of the kind [`SealedNotReopened`](crate::lsmt_file::error::FileErrorKind::SealedNotReopened) says that the seal ended
     /// well: the data file is a whole layer, and only what came after the seal failed.
@@ -2921,9 +2921,9 @@ impl LSMTFile {
     /// Refused with nothing changed, so that this file goes on as before: `lowers` with no
     /// room for one more layer in [`MAX_STACK_LAYERS`], or without their merged index; a
     /// top of `lowers` without a uuid; a `parent` that is another one; a virtual size of
-    /// this file that is 0 or under that of `lowers`; `lowers` that `stack_files` with
-    /// `check_order` true refuses, or whose blocks cannot be read for that check; and each
-    /// refusal of [`Self::close_seal`].
+    /// this file that is 0 or under that of `lowers`; `lowers` whose layers do not each name
+    /// the one under them, down to an oldest one that names none, or whose blocks cannot be
+    /// read for that check; and each refusal of [`Self::close_seal`].
     ///
     /// Once the seal has begun, a failure or a drop is as for
     /// [`Self::close_seal_onto_lowers`], and so is the road back with
