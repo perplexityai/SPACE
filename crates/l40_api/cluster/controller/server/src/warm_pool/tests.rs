@@ -41,8 +41,6 @@ use pplx_space_sandbox_pod::{
 };
 use pplx_space_template_model::{TemplateName, TemplateVisibility};
 
-use pplx_space_sbx_mgr_client::proto::{SetNetworkPolicyRequest, SetNetworkPolicyResponse};
-use prost::Message as _;
 use time::{Duration as TimeDuration, OffsetDateTime};
 use tokio::{net::TcpListener, sync::oneshot};
 use tokio_stream::wrappers::TcpListenerStream;
@@ -83,11 +81,6 @@ const POD_CONFIG_ENV_VARS: &[&str] = &[
 ];
 
 pub(super) const SPACED_WAIT_READY: &str = "/space.node.api.v1.WorkerApi/SpacedWaitReady";
-pub(super) const SET_SANDBOX_NETWORK_POLICY: &str =
-    "/space.node.api.v1.WorkerApi/SetSandboxNetworkPolicy";
-
-/// What the test worker answers one SetSandboxNetworkPolicy with.
-pub(super) type PolicyAnswer = Result<SetNetworkPolicyResponse, Code>;
 
 pub(super) struct TestWorkerApi {
     port: u16,
@@ -104,14 +97,6 @@ impl TestWorkerApi {
         Self::spawn_with_barrier(faults, None).await
     }
 
-    /// A worker whose sandbox is started and that answers its
-    /// SetSandboxNetworkPolicy calls with `answers`, in order.
-    pub(super) async fn spawn_answering_policy(answers: Vec<PolicyAnswer>) -> Self {
-        let worker = Self::spawn_ready().await;
-        worker.state.lock().unwrap().policy_answers = VecDeque::from(answers);
-        worker
-    }
-
     async fn spawn_with_barrier(
         faults: Vec<Fault>,
         overlap_barrier: Option<Arc<tokio::sync::Barrier>>,
@@ -124,8 +109,6 @@ impl TestWorkerApi {
             peak_in_flight: 0,
             overlap_barrier,
             faults: VecDeque::from(faults),
-            policy_answers: VecDeque::new(),
-            policy_requests: Vec::new(),
         }));
         let service = FaultyGrpcService {
             state: Arc::clone(&state),
@@ -157,17 +140,8 @@ impl TestWorkerApi {
     }
 
     pub(super) fn calls(&self, path: &str) -> usize {
-        let state = self.state.lock().unwrap();
-        match path {
-            SPACED_WAIT_READY => state.calls,
-            SET_SANDBOX_NETWORK_POLICY => state.policy_requests.len(),
-            _ => panic!("the test worker serves no {path}"),
-        }
-    }
-
-    /// The SetSandboxNetworkPolicy requests the worker received.
-    pub(super) fn policy_requests(&self) -> Vec<SetNetworkPolicyRequest> {
-        self.state.lock().unwrap().policy_requests.clone()
+        assert_eq!(path, SPACED_WAIT_READY);
+        self.state.lock().unwrap().calls
     }
 
     fn peak_in_flight(&self) -> usize {
@@ -246,7 +220,6 @@ fn reconcile_stage_test_reconciler_inner() -> Reconciler {
         receipt_backstops: Mutex::new(ReceiptBackstopState::default()),
         node_group_placement: disabled_node_group_placement(),
         pass_report: Mutex::new(super::PassReport::default()),
-        guarded_cluster_policy_writes: pplx_space_policy_authority::GuardedClusterPolicyWrites::Off,
         shutdown_grace: None,
         shutdown_token: CancellationToken::new(),
     }
@@ -306,7 +279,6 @@ pub(super) fn reconcile_test_reconciler(
         receipt_backstops: Mutex::new(ReceiptBackstopState::default()),
         node_group_placement: disabled_node_group_placement(),
         pass_report: Mutex::new(super::PassReport::default()),
-        guarded_cluster_policy_writes: pplx_space_policy_authority::GuardedClusterPolicyWrites::Off,
         shutdown_grace: None,
         shutdown_token: CancellationToken::new(),
     }
@@ -329,8 +301,6 @@ struct FaultState {
     peak_in_flight: usize,
     overlap_barrier: Option<Arc<tokio::sync::Barrier>>,
     faults: VecDeque<Fault>,
-    policy_answers: VecDeque<PolicyAnswer>,
-    policy_requests: Vec<SetNetworkPolicyRequest>,
 }
 
 struct Fault {
@@ -362,9 +332,6 @@ impl Service<Request<GrpcBody>> for FaultyGrpcService {
     fn call(&mut self, request: Request<GrpcBody>) -> Self::Future {
         let path = request.uri().path().to_string();
         let state_arc = Arc::clone(&self.state);
-        if path == SET_SANDBOX_NETWORK_POLICY {
-            return Box::pin(answer_policy_update(state_arc, request));
-        }
         let (response, overlap_barrier) = {
             let mut state = state_arc.lock().unwrap();
             assert_eq!(path, SPACED_WAIT_READY);
@@ -385,41 +352,6 @@ impl Service<Request<GrpcBody>> for FaultyGrpcService {
             Ok(response)
         })
     }
-}
-
-/// Records one SetSandboxNetworkPolicy and answers it with the next queued
-/// answer; with none left, as a worker that doesn't serve the call.
-async fn answer_policy_update(
-    state: Arc<Mutex<FaultState>>,
-    request: Request<GrpcBody>,
-) -> Result<Response<GrpcBody>, Infallible> {
-    let body = http_body_util::BodyExt::collect(request.into_body())
-        .await
-        .unwrap()
-        .to_bytes();
-    let decoded = SetNetworkPolicyRequest::decode(&body[5..]).unwrap();
-    let answer = {
-        let mut state = state.lock().unwrap();
-        state.policy_requests.push(decoded);
-        state.policy_answers.pop_front()
-    };
-    Ok(match answer {
-        Some(Ok(response)) => {
-            let message = response.encode_to_vec();
-            let mut frame = Vec::with_capacity(5 + message.len());
-            frame.push(0);
-            frame.extend_from_slice(&u32::try_from(message.len()).unwrap().to_be_bytes());
-            frame.extend_from_slice(&message);
-            Response::builder()
-                .status(StatusCode::OK)
-                .header("content-type", "application/grpc")
-                .header("grpc-status", "0")
-                .body(GrpcBody::new(Full::new(Bytes::from(frame))))
-                .unwrap()
-        }
-        Some(Err(code)) => grpc_status_response(code, "policy update refused"),
-        None => grpc_status_response(Code::Unimplemented, "no policy answer queued"),
-    })
 }
 
 fn grpc_status_response(code: Code, message: &str) -> Response<GrpcBody> {
@@ -1136,7 +1068,6 @@ async fn observe_warming_slots_retries_not_started_probe_and_promotes_slot() -> 
         receipt_backstops: Mutex::new(ReceiptBackstopState::default()),
         node_group_placement: disabled_node_group_placement(),
         pass_report: Mutex::new(super::PassReport::default()),
-        guarded_cluster_policy_writes: pplx_space_policy_authority::GuardedClusterPolicyWrites::Off,
         shutdown_grace: None,
         shutdown_token: CancellationToken::new(),
     };
@@ -1283,7 +1214,6 @@ async fn observe_warming_slots_probes_slots_concurrently_within_permit_bound() -
         receipt_backstops: Mutex::new(ReceiptBackstopState::default()),
         node_group_placement: disabled_node_group_placement(),
         pass_report: Mutex::new(super::PassReport::default()),
-        guarded_cluster_policy_writes: pplx_space_policy_authority::GuardedClusterPolicyWrites::Off,
         shutdown_grace: None,
         shutdown_token: CancellationToken::new(),
     };
@@ -1378,7 +1308,6 @@ async fn observe_warming_slots_keeps_young_slot_missing_from_cache() -> TestResu
         receipt_backstops: Mutex::new(ReceiptBackstopState::default()),
         node_group_placement: disabled_node_group_placement(),
         pass_report: Mutex::new(super::PassReport::default()),
-        guarded_cluster_policy_writes: pplx_space_policy_authority::GuardedClusterPolicyWrites::Off,
         shutdown_grace: None,
         shutdown_token: CancellationToken::new(),
     };
@@ -1847,7 +1776,6 @@ fn pool_creating_reconciler(db: &TestDb, store: &WarmPoolStore) -> Reconciler {
         receipt_backstops: Mutex::new(ReceiptBackstopState::default()),
         node_group_placement: disabled_node_group_placement(),
         pass_report: Mutex::new(super::PassReport::default()),
-        guarded_cluster_policy_writes: pplx_space_policy_authority::GuardedClusterPolicyWrites::Off,
         shutdown_grace: None,
         shutdown_token: CancellationToken::new(),
     }
