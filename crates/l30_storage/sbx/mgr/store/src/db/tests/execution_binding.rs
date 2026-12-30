@@ -59,6 +59,7 @@ fn selected_create_and_cleanup_intent_commit_or_roll_back_together() {
             None,
             None,
             Some(&execution),
+            false,
         );
         let row = get_sandbox(&conn, &id).unwrap();
         if matches!(fault, Fault::None) {
@@ -71,4 +72,59 @@ fn selected_create_and_cleanup_intent_commit_or_roll_back_together() {
             assert!(cleanup_episode(&conn, &id).unwrap().is_none());
         }
     }
+}
+
+/// The warm-pool mark is part of the row's insert: it rolls back with it, and
+/// a later row under the same ID starts unmarked.
+#[test]
+fn unclaimed_pool_slot_mark_belongs_to_its_insert() {
+    let insert = |conn: &Connection, id: &str, unclaimed_pool_slot: bool| {
+        let params = TestSandboxInsert::new(id, "slot0001", SandboxState::Creating);
+        insert_sandbox_with_cleanup_episode_and_route_evidence(
+            conn,
+            params.insert_params(
+                &SandboxRuntimeLabel::parse(params.uuid8.clone()).unwrap(),
+                &SandboxOwner::parse(params.user.clone()).unwrap(),
+            ),
+            CleanupEpisodeSpec {
+                id: SandboxCleanupEpisodeId::new(),
+                completion: CleanupCompletion::DeleteRow,
+                keep_filesystem: false,
+                entered_from_state: None,
+                activation_state: SandboxState::Creating,
+                execution_generation: None,
+                activation_attempt_id: None,
+            },
+            None,
+            None,
+            None,
+            unclaimed_pool_slot,
+        )
+    };
+    let conn = test_conn();
+    let id = SandboxId::new().to_string();
+
+    conn.execute_batch("CREATE TEMP TRIGGER refuse_cleanup BEFORE INSERT ON sandbox_cleanup_episodes BEGIN SELECT RAISE(ABORT, 'scripted cleanup refusal'); END;").unwrap();
+    assert!(insert(&conn, &id, true).is_err());
+    conn.execute_batch("DROP TRIGGER refuse_cleanup;").unwrap();
+    assert!(get_sandbox(&conn, &id).unwrap().is_none());
+
+    insert(&conn, &id, true).unwrap();
+    conn.execute(
+        "DELETE FROM sandbox_cleanup_episodes WHERE sandbox_id = ?1",
+        [&id],
+    )
+    .unwrap();
+    conn.execute("DELETE FROM sandboxes WHERE id = ?1", [&id])
+        .unwrap();
+    insert(&conn, &id, false).unwrap();
+    assert!(
+        !claim_pool_slot(&conn, &id).unwrap(),
+        "replacement inherited the mark"
+    );
+
+    let slot = SandboxId::new().to_string();
+    insert(&conn, &slot, true).unwrap();
+    assert!(claim_pool_slot(&conn, &slot).unwrap());
+    assert!(!claim_pool_slot(&conn, &slot).unwrap());
 }

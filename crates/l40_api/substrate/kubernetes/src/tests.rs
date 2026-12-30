@@ -11337,6 +11337,7 @@ mod kubernetes_tests {
                         pplx_space_net_common::EgressDestinationV1::Ip(IpAddr::V4(
                             std::net::Ipv4Addr::from(0x0a00_0000 + offset),
                         ))
+                        .into()
                     })
                     .collect(),
                 deny: Vec::new(),

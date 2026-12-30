@@ -11527,7 +11527,7 @@ console.log(JSON.stringify({
         return self._node_shell_exec(node_name, command, timeout=180)
 
     def discard_attempt_window_seconds(self, node_name: str) -> int:
-        """The window the node's discard refuses within (`SPACE_SBX_DISCARD_ATTEMPT_WINDOW_SECS`).
+        """The window the node's discard refuses within (`SPACE_SBXMGR_DISCARD_WAIT_SECS`).
 
         Unset or unparsable is the six-hour recovery window, which no smoke can
         wait out.
@@ -11535,7 +11535,7 @@ console.log(JSON.stringify({
 
         raw = str(
             self._node_service_env(node_name, NODE_SANDBOX_MANAGER).get(
-                "SPACE_SBX_DISCARD_ATTEMPT_WINDOW_SECS"
+                "SPACE_SBXMGR_DISCARD_WAIT_SECS"
             )
             or ""
         ).strip()

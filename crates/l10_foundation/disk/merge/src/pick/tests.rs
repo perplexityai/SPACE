@@ -1,6 +1,8 @@
 use uuid::Uuid;
 
-use super::{Layer, MAX_LAYERS, PickError, Run, Settings, pick_run};
+use super::{Layer, MAX_LAYERS, PickError, Run, Settings, Start, pick_run};
+
+mod mappings;
 
 const MIB: u64 = 1 << 20;
 const GIB: u64 = 1 << 30;
@@ -9,7 +11,9 @@ fn layer(position: usize, size: u64) -> Layer {
     Layer {
         id: Uuid::from_u128(position as u128 + 1),
         size,
+        mappings: 0,
         holds_point: false,
+        unproven: false,
     }
 }
 
@@ -49,6 +53,7 @@ fn short_lists() -> Settings {
         start_above: 2,
         size_factor: 4,
         size_rule_off_from: 200,
+        mappings: None,
     }
 }
 
@@ -60,6 +65,7 @@ fn defaults_are_valid() {
             start_above: 64,
             size_factor: 4,
             size_rule_off_from: 200,
+            mappings: None,
         }
     );
     assert_eq!(Settings::default().check(), Ok(()));
@@ -73,6 +79,8 @@ fn a_run_holds_the_ids_oldest_first() {
         Ok(Some(Run {
             first: 0,
             ids: layers[..3].iter().map(|layer| layer.id).collect(),
+            mappings: 0,
+            by: Start::Layers,
         }))
     );
 }
@@ -152,6 +160,25 @@ fn huge_sizes_and_factors_saturate() {
 }
 
 #[test]
+fn the_smaller_sum_wins_a_tie_above_the_top_of_u64() {
+    const H: u64 = 1 << 63;
+    // The sums are 2^64 and 2^64 + 2, and the older run has the smaller one.
+    let layers = with_points(list([H, H, 0, H + 1, H + 1, 0]), &[2]);
+    assert_eq!(span(&layers, &short_lists()), Some((0, 2)));
+}
+
+#[test]
+fn a_factor_times_a_sum_past_u128_does_not_wrap() {
+    const H: u64 = 1 << 63;
+    // The four layers of H sum to 2^65, and 2^63 times that is 2^128.
+    let settings = Settings {
+        size_factor: H,
+        ..short_lists()
+    };
+    assert_eq!(span(&list([1, H, H, H, H, 0]), &settings), Some((0, 5)));
+}
+
+#[test]
 fn the_newest_layer_and_short_lists() {
     let settings = Settings {
         start_above: 0,
@@ -197,6 +224,33 @@ fn errors() {
                 size_rule_off_from: 200,
             })
         );
+    }
+}
+
+#[test]
+fn each_error_says_what_was_wrong() {
+    let cases = [
+        (
+            PickError::TooManyLayers { count: 256 },
+            "256 layers, and a list holds at most 255",
+        ),
+        (
+            PickError::DuplicateId {
+                id: Uuid::from_u128(7),
+            },
+            "layer 00000000-0000-0000-0000-000000000007 is in the list twice",
+        ),
+        (PickError::SizeFactorZero, "size_factor must be at least 1"),
+        (
+            PickError::StartNotBelowSizeRuleOff {
+                start_above: 201,
+                size_rule_off_from: 200,
+            },
+            "start_above 201 must be below size_rule_off_from 200",
+        ),
+    ];
+    for (error, text) in cases {
+        assert_eq!(error.to_string(), text);
     }
 }
 
@@ -289,6 +343,7 @@ fn random_lists_agree_with_the_rules_and_the_slow_search() {
                 start_above,
                 size_factor: 1 + random.below(8),
                 size_rule_off_from: start_above + 1 + random.below(220) as usize,
+                mappings: None,
             }
         } else {
             Settings::default()

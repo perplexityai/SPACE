@@ -4,4 +4,4 @@
 # Cargo.toml, MODULE.bazel and the Cargo lockfiles are regenerated from it by
 # `bazel run //bazel/version:sync_workspace_version` (`-- --set X.Y.Z` to bump),
 # and //bazel/version:sync_workspace_version_test fails on drift.
-WORKSPACE_VERSION = "0.8.3"
+WORKSPACE_VERSION = "0.8.4"

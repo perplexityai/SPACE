@@ -507,6 +507,7 @@ async fn do_create_from_base(
             route_identity: None,
             guest_config_json: None,
             guest_config_generation: 0,
+            warm_pool_slot: false,
         })
         .await?;
     let created = create_resp.into_inner();

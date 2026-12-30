@@ -33,6 +33,13 @@ const IDEMPOTENCY_RECORD_TTL: Duration = Duration::from_secs(60);
 const MAX_PROCESS_TAG_BYTES: usize = 4 * 1024;
 
 mod attached;
+#[cfg(target_os = "linux")]
+mod confinement;
+#[cfg(target_os = "linux")]
+pub use confinement::{
+    Confinement, ConfinementLevel, ConfinementMode, ConfinementState, LandlockPolicy,
+    LaunchRestriction,
+};
 mod execution;
 mod filesystem;
 pub use filesystem::router::FilesystemHandle;
