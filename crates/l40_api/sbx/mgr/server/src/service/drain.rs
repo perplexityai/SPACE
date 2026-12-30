@@ -535,6 +535,8 @@ fn try_acquire_state_writer(
         "/space.sandbox.manager.v1.SandboxManager/Delete"
             | "/space.sandbox.manager.v1.SandboxManager/Stop"
             | "/space.sandbox.manager.v1.SandboxManager/Kill"
+            | "/space.sandbox.manager.v1.SandboxManager/StopExecution"
+            | "/space.sandbox.manager.v1.SandboxManager/DeleteExecution"
     );
     let capacity = MAX_ACTIVE_STATE_WRITERS
         + if teardown {

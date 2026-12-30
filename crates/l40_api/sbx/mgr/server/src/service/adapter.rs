@@ -106,6 +106,22 @@ impl SandboxManager for SandboxManagerService {
         SandboxManagerService::delete(self, request).await
     }
 
+    async fn stop_execution(
+        &self,
+        request: Request<StopExecutionRequest>,
+    ) -> Result<Response<StopResponse>, Status> {
+        record_entry_sandbox_id(&request.get_ref().sandbox_id);
+        SandboxManagerService::stop_execution(self, request).await
+    }
+
+    async fn delete_execution(
+        &self,
+        request: Request<DeleteExecutionRequest>,
+    ) -> Result<Response<DeleteResponse>, Status> {
+        record_entry_sandbox_id(&request.get_ref().sandbox_id);
+        SandboxManagerService::delete_execution(self, request).await
+    }
+
     async fn list_auto_lifecycle_delete_receipts(
         &self,
         request: Request<ListAutoLifecycleDeleteReceiptsRequest>,

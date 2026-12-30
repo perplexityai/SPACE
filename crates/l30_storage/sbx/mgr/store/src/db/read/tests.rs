@@ -1081,3 +1081,124 @@ fn state_page_charges_both_budgets_exactly_as_the_state_rpc_did() {
         Err(StatePageError::Metadata(InventoryReadError::Limit(_)))
     ));
 }
+
+/// `row_execution` leaves out route columns kept from a finished execution
+/// only while an activation that began from `stopped` or `suspended` holds
+/// the row and the row has neither a route provenance nor a pid. Episodes
+/// entered from any other state, or from none, keep the columns, as does a
+/// row with a provenance and no pid.
+#[test]
+fn row_execution_leaves_out_only_columns_kept_from_a_finished_execution() {
+    let cases = [
+        (Some("stopped"), false, false, false),
+        (Some("suspended"), false, false, false),
+        (Some("created"), false, false, true),
+        (Some("quarantined"), false, false, true),
+        (None, false, false, true),
+        (Some("stopped"), true, false, true),
+        (Some("stopped"), false, true, true),
+    ];
+    for (entered_from, provenance, pid, kept) in cases {
+        let context = format!("entered from {entered_from:?}, provenance {provenance}, pid {pid}");
+        let conn = test_conn();
+        let id = insert_row(&conn, SandboxState::Stopped);
+        conn.execute(
+            "UPDATE sandboxes
+                SET space_api_route_execution_generation = 3,
+                    space_api_route_pod_uid = 'pod-uid-finished',
+                    space_api_route_identity_provenance = CASE WHEN ?1 THEN 'cluster_fenced' END,
+                    pid = CASE WHEN ?2 THEN 4242 END
+              WHERE id = ?3",
+            params![provenance, pid, &id],
+        )
+        .unwrap();
+        assert_eq!(
+            row_execution(&conn, &id).unwrap(),
+            Some(RowExecution {
+                route: Some(RouteExecution {
+                    pod_uid: Some("pod-uid-finished".parse().unwrap()),
+                    execution_generation: Some(ExecutionGeneration::new(3).unwrap()),
+                    activation_attempt_id: None,
+                }),
+                episode: false,
+            }),
+            "{context}: without an episode"
+        );
+        conn.execute(
+            "INSERT INTO sandbox_cleanup_episodes (
+                 sandbox_id, cleanup_id, completion, keep_filesystem, phase,
+                 entered_from_state, activation_state, created_at
+             ) VALUES (?1, ?2, 'mark_stopped', TRUE, 'armed', ?3, 'starting', 0)",
+            params![
+                &id,
+                SandboxCleanupEpisodeId::new().to_string(),
+                entered_from
+            ],
+        )
+        .unwrap();
+        let read = row_execution(&conn, &id)
+            .unwrap()
+            .expect("the row is there");
+        assert!(read.episode, "{context}");
+        assert_eq!(read.route.is_some(), kept, "{context}");
+    }
+    assert_eq!(
+        row_execution(&test_conn(), &SandboxId::new().to_string()).unwrap(),
+        None
+    );
+}
+
+/// A row that records no route names no execution.
+#[test]
+fn row_execution_of_a_row_without_a_route() {
+    let conn = test_conn();
+    let id = insert_row(&conn, SandboxState::Stopped);
+    assert_eq!(
+        row_execution(&conn, &id).unwrap(),
+        Some(RowExecution {
+            route: None,
+            episode: false,
+        })
+    );
+}
+
+/// On a `quarantined` row only a quarantine recovery's episode holds the
+/// row; on any other row every episode does.
+#[test]
+fn row_execution_counts_only_a_recovery_episode_on_a_quarantined_row() {
+    for (state, recovery, holds) in [
+        ("quarantined", false, false),
+        ("quarantined", true, true),
+        ("stopping", false, true),
+    ] {
+        let context = format!("{state}, recovery {recovery}");
+        let conn = test_conn();
+        let id = insert_row(&conn, SandboxState::Stopped);
+        conn.execute_batch("PRAGMA ignore_check_constraints = ON")
+            .unwrap();
+        conn.execute(
+            "UPDATE sandboxes SET state = ?1 WHERE id = ?2",
+            params![state, &id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO sandbox_cleanup_episodes (
+                 sandbox_id, cleanup_id, completion, keep_filesystem, phase,
+                 activation_state, created_at,
+                 recovery_local_artifact_id, recovery_execution_generation
+             ) VALUES (?1, ?2, 'delete_pool_clone', FALSE, 'requested', 'creating', 0,
+                       CASE WHEN ?3 THEN ?4 END, CASE WHEN ?3 THEN 3 END)",
+            params![
+                &id,
+                SandboxCleanupEpisodeId::new().to_string(),
+                recovery,
+                LocalArtifactId::new().to_string()
+            ],
+        )
+        .unwrap();
+        let read = row_execution(&conn, &id)
+            .unwrap()
+            .expect("the row is there");
+        assert_eq!(read.episode, holds, "{context}");
+    }
+}

@@ -233,6 +233,109 @@ impl SandboxManagerService {
     }
 }
 
+fn liveness_unreadable(id: &str, error: std::io::Error) -> Status {
+    Status::unavailable(format!(
+        "sandbox {id}'s runtime liveness can't be read: {error}"
+    ))
+}
+
+impl SandboxManagerService {
+    /// Whether the sandbox's `fc.pid` names a live process, `Err` when that
+    /// can't be read. A missing `fc.pid` reads as no registered runtime, as
+    /// it does for `Stop`. `Stop`'s selection reads an unreadable link as no
+    /// runtime; `StopExecution` doesn't.
+    fn execution_runtime_alive(&self, sandbox_id: &str) -> std::io::Result<bool> {
+        #[cfg(test)]
+        let run_dir = self
+            .cleanup_run_dir
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(RUN_DIR));
+        #[cfg(not(test))]
+        let run_dir = PathBuf::from(RUN_DIR);
+        cache_cleanup::runtime_alive_in(&run_dir, sandbox_id)
+    }
+
+    /// `StopExecution` for a sandbox with no row and no sandbox cache
+    /// directory, which selection doesn't return: it reads the runtime's
+    /// liveness off the async worker. No registered runtime running is `Ok`,
+    /// answered as OK with no IDs. A running runtime, or one whose liveness
+    /// can't be read, is `Unavailable`, and nothing is admitted.
+    pub(super) async fn unselected_execution_stop_look(
+        &self,
+        sandbox_id: SandboxId,
+    ) -> Result<(), Status> {
+        let id = sandbox_id.to_string();
+        self.blocking_io(move |service| {
+            if service
+                .execution_runtime_alive(&id)
+                .map_err(|error| liveness_unreadable(&id, error))?
+            {
+                return Err(Status::unavailable(format!(
+                    "sandbox {id} has a running runtime and no row or sandbox cache directory; \
+                     nothing was admitted"
+                )));
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    /// `StopExecution`'s decision, made in its admission transaction under
+    /// the cleanup fence, which an activation holds until it records its
+    /// runtime and a cleanup holds until it finishes:
+    /// - the runtime's liveness can't be read: `Unavailable`;
+    /// - a runtime is running: `Ok`, and admission compares and admits as
+    ///   for `DeleteExecution`;
+    /// - no registered runtime running, and a cleanup episode holds the row
+    ///   (an activation, its rollback, or a quarantine recovery; on a
+    ///   quarantined row only a recovery's): the request is compared with
+    ///   the row's records. Another execution is `FailedPrecondition`; the
+    ///   named one, or no record, is `Unavailable`;
+    /// - no registered runtime running and no episode, or no row (a cache
+    ///   directory without one): [`CleanupAdmissionError::NothingToStop`],
+    ///   answered as OK with no IDs. Nothing is compared, and a cleanup job
+    ///   still required or waiting to retry is left as it is.
+    ///
+    /// Each error is a refusal before admission, and nothing is written.
+    pub(super) fn execution_stop_look(
+        &self,
+        conn: &crate::db::Connection,
+        id: &str,
+        expected: &super::cleanup::ExpectedExecution,
+    ) -> Result<(), super::cleanup::CleanupAdmissionError> {
+        if self
+            .execution_runtime_alive(id)
+            .map_err(|error| liveness_unreadable(id, error))?
+        {
+            return Ok(());
+        }
+        let read_error = |error: crate::db::Error| {
+            Status::internal(format!(
+                "inspect execution for StopExecution failed: {error}"
+            ))
+        };
+        let Some(row) = crate::db::read::row_execution(conn, id).map_err(read_error)? else {
+            return Err(super::cleanup::CleanupAdmissionError::NothingToStop);
+        };
+        if !row.episode {
+            return Err(super::cleanup::CleanupAdmissionError::NothingToStop);
+        }
+        let claim = crate::db::read::open_activation_execution(conn, id).map_err(read_error)?;
+        let refusal = match expected.compare(id, row.route.as_ref(), claim.as_ref()) {
+            Err(super::cleanup::ExecutionMismatch::Another(message)) => {
+                Status::failed_precondition(message)
+            }
+            Ok(()) | Err(super::cleanup::ExecutionMismatch::NoRecord(_)) => {
+                Status::unavailable(format!(
+                    "sandbox {id} has no running runtime, and an activation, its rollback or a \
+                     recovery holds its row; nothing was admitted"
+                ))
+            }
+        };
+        Err(refusal.into())
+    }
+}
+
 fn resolve_lifecycle_target_blocking(
     db: &crate::db::SharedConnection,
     cache_dir: &Path,

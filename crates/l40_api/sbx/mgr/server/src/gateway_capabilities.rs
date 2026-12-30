@@ -343,6 +343,18 @@ pub(crate) async fn advertise_guarded_policy_delivery(
         .await;
 }
 
+/// Advertise that GuardedCreate, GuardedStart, StopExecution and
+/// DeleteExecution are served. This build serves all four, so it is serving
+/// from startup.
+pub(crate) async fn advertise_guarded_lifecycle(reporter: &tonic_health::server::HealthReporter) {
+    reporter
+        .set_service_status(
+            pplx_space_sbx_mgr_client::GUARDED_LIFECYCLE_HEALTH_SERVICE,
+            tonic_health::ServingStatus::Serving,
+        )
+        .await;
+}
+
 /// Probe the installed gateway at startup and whenever it changes, checking
 /// every [`RECHECK_INTERVAL`], until `shutdown` fires.
 pub(crate) async fn run_advertiser(

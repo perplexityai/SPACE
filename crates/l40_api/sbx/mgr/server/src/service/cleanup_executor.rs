@@ -40,10 +40,17 @@ pub(super) struct CleanupExecutor {
     pub(super) dispatch: Mutex<Option<TestDispatch>>,
     #[cfg(test)]
     pub(super) admission_barrier: Mutex<Option<Arc<TestAdmissionBarrier>>>,
+    /// Ends the next admission task with a panic after admission returns.
+    #[cfg(test)]
+    pub(super) panic_after_admission: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     waiter_read_barrier: Mutex<Option<Arc<TestAdmissionBarrier>>>,
     #[cfg(test)]
     pub(super) cache_dir: Mutex<Option<PathBuf>>,
+    /// Counts lifecycle admissions that have reached the cleanup fence, so a
+    /// test can tell a call waiting there from another holder of the lock.
+    #[cfg(test)]
+    pub(super) admissions_at_fence: std::sync::atomic::AtomicUsize,
     wake: tokio::sync::Notify,
     pub(super) active: dashmap::DashMap<String, bool>,
     waiters: Mutex<CompletionWaiters>,
@@ -69,9 +76,13 @@ impl Default for CleanupExecutor {
             #[cfg(test)]
             admission_barrier: Mutex::new(None),
             #[cfg(test)]
+            panic_after_admission: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
             waiter_read_barrier: Mutex::new(None),
             #[cfg(test)]
             cache_dir: Mutex::new(None),
+            #[cfg(test)]
+            admissions_at_fence: std::sync::atomic::AtomicUsize::new(0),
             wake: tokio::sync::Notify::new(),
             active: dashmap::DashMap::new(),
             waiters: Mutex::new(BTreeMap::new()),
@@ -390,6 +401,12 @@ impl SandboxManagerService {
             permit = Arc::clone(&self.cleanup_executor.admission).acquire_owned() =>
                 permit.map_err(|_| Status::unavailable("cleanup admission closed")),
         }
+    }
+
+    /// Whether [`Self::ensure_cleanup_executor`] has started the executor.
+    #[cfg(test)]
+    pub(super) fn cleanup_executor_started(&self) -> bool {
+        self.cleanup_executor.started.load(Ordering::Acquire)
     }
 
     pub(super) fn ensure_cleanup_executor(&self) {

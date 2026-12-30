@@ -807,6 +807,18 @@ async fn grpc_writer_during_pre_handoff_drain_returns_retry_on_successor() {
             ..Default::default()
         })
         .await;
+    let stop_execution = client
+        .stop_execution(crate::proto::StopExecutionRequest {
+            sandbox_id: "sandbox".to_string(),
+            ..Default::default()
+        })
+        .await;
+    let delete_execution = client
+        .delete_execution(crate::proto::DeleteExecutionRequest {
+            sandbox_id: "sandbox".to_string(),
+            ..Default::default()
+        })
+        .await;
     shutdown_token.cancel();
     server.await.unwrap().unwrap();
 
@@ -814,6 +826,8 @@ async fn grpc_writer_during_pre_handoff_drain_returns_retry_on_successor() {
         ("Update", update.map(|_| ())),
         ("GuardedCreate", guarded_create.map(|_| ())),
         ("GuardedStart", guarded_start.map(|_| ())),
+        ("StopExecution", stop_execution.map(|_| ())),
+        ("DeleteExecution", delete_execution.map(|_| ())),
     ] {
         let status = result.expect_err("a new writer must retry on the successor during drain");
         assert_eq!(
@@ -836,11 +850,12 @@ fn from_root<B>(mut request: http::Request<B>) -> http::Request<B> {
     request
 }
 
-/// The served stack routes GuardedCreate and GuardedStart to their handlers,
-/// past restart admission: a request without a reference is answered
-/// InvalidArgument, never Unimplemented.
+/// The served stack routes GuardedCreate, GuardedStart, StopExecution and
+/// DeleteExecution to their handlers, past restart admission: a request
+/// without a reference or an execution is answered InvalidArgument, never
+/// Unimplemented.
 #[tokio::test]
-async fn grpc_serves_guarded_create_and_guarded_start() {
+async fn grpc_serves_guarded_lifecycle_methods() {
     let dir = temp_socket_dir();
     let socket_path = dir.path().join("sandbox-manager.sock");
     let listener =
@@ -883,9 +898,40 @@ async fn grpc_serves_guarded_create_and_guarded_start() {
             ..Default::default()
         })
         .await;
+    let stop = client
+        .stop_execution(crate::proto::StopExecutionRequest {
+            sandbox_id: pplx_space_sandbox_model::SandboxId::new().to_string(),
+            ..Default::default()
+        })
+        .await;
+    let delete = client
+        .delete_execution(crate::proto::DeleteExecutionRequest {
+            sandbox_id: pplx_space_sandbox_model::SandboxId::new().to_string(),
+            ..Default::default()
+        })
+        .await;
     shutdown_token.cancel();
     server.await.unwrap().unwrap();
 
+    for (method, result) in [
+        ("StopExecution", stop.map(|_| ())),
+        ("DeleteExecution", delete.map(|_| ())),
+    ] {
+        let status = result.expect_err("a request without an execution is refused");
+        assert_eq!(
+            status.code(),
+            tonic::Code::InvalidArgument,
+            "{method}: {status:?}"
+        );
+        assert!(
+            status.message().contains("requires expected_execution"),
+            "{method}: {status:?}"
+        );
+        assert!(
+            pplx_space_sbx_mgr_client::is_stop_not_admitted(&status),
+            "{method}: {status:?}"
+        );
+    }
     for (method, result) in [
         ("GuardedCreate", create.map(|_| ())),
         ("GuardedStart", start.map(|_| ())),
