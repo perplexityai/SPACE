@@ -41,6 +41,13 @@ pub struct PodNetworkPolicyInputs<'a> {
 #[derive(Debug, Clone, PartialEq)]
 pub struct PodNetworkPolicy {
     pub policy: NetworkPolicyV1,
+    /// What the Pod seeds sandbox-manager's network policy with. An override
+    /// is seeded at the sandbox's own generation, the lineage node-ctl
+    /// reconciles it on. An inherited policy is seeded at 0, which
+    /// sandbox-manager keeps as a cluster placeholder: the first reconcile
+    /// carries the sandbox's generation, never below 1, and replaces it with
+    /// template inheritance. The template's generation is an unrelated
+    /// counter and never seeds one.
     pub generation: u64,
     reference: Option<EffectiveNetworkPolicyRef>,
 }

@@ -450,7 +450,7 @@ async fn finalize_pass_creates_marks_deferred_configs_failed_when_budget_incompl
         deferred: Some(DeferredConfigRefill {
             counts_before_create: PoolSlotCounts::default(),
             desired_creates: 1,
-            retire: Vec::new(),
+            move_creates: 0,
             placement: None,
             environment_read_warned: false,
             override_now: None,
@@ -485,7 +485,7 @@ async fn finalize_pass_creates_marks_deferred_configs_failed_when_budget_incompl
             deferred: Some(DeferredConfigRefill {
                 counts_before_create: PoolSlotCounts::default(),
                 desired_creates: 1,
-                retire: Vec::new(),
+                move_creates: 0,
                 placement: None,
                 environment_read_warned: false,
                 override_now: None,

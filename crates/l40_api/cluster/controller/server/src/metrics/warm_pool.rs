@@ -28,7 +28,6 @@ pub enum PromoteOutcome {
     Promoted,
     PodNotReady,
     ProbeFailed,
-    TemplatePolicyNotConfirmed,
 }
 
 /// Why the warm-pool reconciler deleted a slot. One tag stream per reason on
@@ -50,7 +49,6 @@ pub enum SlotDeleteReason {
     CleanupPending,
     Cordoned,
     UnhealthyNode,
-    UnlabeledNode,
 }
 
 impl ProbeOutcome {
@@ -89,7 +87,6 @@ impl PromoteOutcome {
             Self::Promoted => "promoted",
             Self::PodNotReady => "pod_not_ready",
             Self::ProbeFailed => "probe_failed",
-            Self::TemplatePolicyNotConfirmed => "template_policy_not_confirmed",
         }
     }
 }
@@ -125,7 +122,6 @@ impl SlotDeleteReason {
             Self::CleanupPending => "cleanup_pending",
             Self::Cordoned => "cordoned",
             Self::UnhealthyNode => "unhealthy_node",
-            Self::UnlabeledNode => "unlabeled_node",
         }
     }
 }

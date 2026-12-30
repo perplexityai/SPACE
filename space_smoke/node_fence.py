@@ -537,7 +537,8 @@ class NodeFenceAssertions:
             ok("the forward-rules label (server-side apply)", set_outcome)
             metadata = (set_outcome.applied or {}).get("metadata") or {}
             assert isinstance(metadata, Mapping)
-            written = (metadata.get("labels") or {}).get(FORWARD_RULES_LABEL)  # type: ignore[union-attr]
+            labels = metadata.get("labels")
+            written = labels.get(FORWARD_RULES_LABEL) if isinstance(labels, Mapping) else None
             version = metadata.get("resourceVersion")
             self._fixture.verify(
                 written == "true" and isinstance(version, str) and bool(version),

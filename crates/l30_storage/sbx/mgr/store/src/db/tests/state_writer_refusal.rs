@@ -472,7 +472,9 @@ fn teardown_suspend_begins_only_from_paused_and_a_refusal_enqueues_nothing() {
         let id = insert_row(&conn, state);
         let before = database_rows(&conn);
         assert_no_rows(
-            begin_teardown_suspend(&conn, &id, generation, LocalArtifactId::new()).map(|_| ()),
+            begin_teardown_suspend(&conn, &id, generation, LocalArtifactId::new())
+                .map(|_| ())
+                .map_err(database_error),
             state.legacy_label(),
         );
         assert_unchanged(&conn, &before, state.legacy_label());
@@ -489,7 +491,9 @@ fn teardown_suspend_begins_only_from_paused_and_a_refusal_enqueues_nothing() {
 
     let before = database_rows(&conn);
     assert_no_rows(
-        begin_teardown_suspend(&conn, &id, generation, LocalArtifactId::new()).map(|_| ()),
+        begin_teardown_suspend(&conn, &id, generation, LocalArtifactId::new())
+            .map(|_| ())
+            .map_err(database_error),
         "already suspending",
     );
     assert_unchanged(&conn, &before, "already suspending");
@@ -1146,4 +1150,13 @@ fn pinned_suspended_eviction_claim_with_a_version_requires_state_pin_and_version
             .unwrap()
     );
     assert_unchanged(&conn, &before, "already claimed");
+}
+
+fn database_error(error: crate::db::TeardownSuspendClaimError) -> crate::db::Error {
+    match error {
+        crate::db::TeardownSuspendClaimError::Database(error) => error,
+        crate::db::TeardownSuspendClaimError::OtherPod(answer) => {
+            panic!("unexpected other-pod answer {answer:?}")
+        }
+    }
 }

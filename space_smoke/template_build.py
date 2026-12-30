@@ -109,9 +109,7 @@ def oci_recipe(image: str = OCI_IMAGE) -> TemplateRecipe:
     dockerfile = (
         f"FROM {image}\n"
         f"ENV {OCI_DOCKERFILE_ENV_NAME}={OCI_DOCKERFILE_ENV_VALUE}\n"
-        # The Debian fixtures install the SSH client and run a later build
-        # step over SSH, which is how the builder drives RUN after the base
-        # image is assembled.
+        # A package install, then a later step in the assembled image.
         "RUN apt-get update && DEBIAN_FRONTEND=noninteractive "
         "apt-get install -y --no-install-recommends openssh-client </dev/null\n"
         "RUN true\n"
@@ -119,6 +117,8 @@ def oci_recipe(image: str = OCI_IMAGE) -> TemplateRecipe:
         f"COPY copy-marker.txt {OCI_COPY_MARKER_PATH}\n"
         f'RUN test "$(cat {OCI_COPY_MARKER_PATH})" = "{COPY_MARKER_TEXT.rstrip()}"\n'
         f"RUN printf build-step-ran > {OCI_BUILD_MARKER_PATH}\n"
+        # Hardened images do this; the operators' login must survive it.
+        "RUN passwd -l root\n"
         "USER user\n"
         "WORKDIR /home/user\n"
         f"RUN printf user-step-ran > {OCI_USER_MARKER_PATH}\n"
@@ -269,9 +269,9 @@ def guest_checks(image: str = OCI_IMAGE) -> dict[str, str]:
                 "dd if=/dev/zero of=/tmp/oci-smoke/payload bs=1M count=8 status=none && "
                 'test "$(stat -c %s /tmp/oci-smoke/payload)" = 8388608 && rm /tmp/oci-smoke/payload'
             ),
-            "SSH injection": (
-                "sudo test -s /root/.ssh/authorized_keys && test -s /home/user/.ssh/authorized_keys && "
-                "sudo cmp /root/.ssh/authorized_keys /home/user/.ssh/authorized_keys"
+            "no standing SSH access": (
+                "sudo test ! -e /root/.ssh/authorized_keys && test ! -e /home/user/.ssh/authorized_keys && "
+                "{ grep -qE ':0016 [0-9A-F]+:0000 0A' /proc/net/tcp*; test $? = 1; }"
             ),
         }
     )
@@ -567,6 +567,29 @@ class TemplateBuildAssertions:
             passed.append(name)
         self._fixture.record("guest_checks_passed", passed)
         return sandbox.sandbox_id
+
+    def expect_operator_login_without_spaced(self) -> None:
+        """The operators' break-glass login works while the guest daemon is stopped,
+        in the built sandbox and in one from the seed itself."""
+
+        assert self._sandbox is not None
+        seed = self._builder.create(
+            template="seed",
+            timeout=300,
+            metadata={"space_smoke_scenario": SCENARIO_ID, "space_smoke_run": secrets.token_hex(8)},
+        )
+        kill = self._scope.defer("kill the sandbox booted from the seed", seed.kill, critical=True)
+        standing = seed.run(guest_checks()["no standing SSH access"], timeout=60)
+        self._fixture.verify(standing.exit_code == 0, "the seed has standing SSH access", stderr=standing.stderr[-1_000:])
+        for template, sandbox in ((self.alias, self._sandbox), ("seed", seed)):
+            output = self._control.operator_login_without_spaced(sandbox.sandbox_id)
+            self._fixture.verify(
+                output.split() == ["root", "inactive", "active"],
+                "operator SSH over vsock did not work with spaced stopped",
+                template=template,
+                output=output[-1_000:],
+            )
+        kill.release()
 
     # --- teardown -------------------------------------------------------------
 

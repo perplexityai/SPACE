@@ -10,6 +10,7 @@ use crate::db::PolicyAuthority;
 use crate::db::test_fixtures::state_write_fixtures::{Snapshot, snapshot};
 use crate::node_manager_transport::fake::FakeNodeManager;
 use crate::service::activation_support::{WakeStartConfig, internal_request};
+use crate::service::start_support::ActivationAdmissionKind;
 use crate::service::tests::service_tests::{
     insert_test_sandbox, node_api_trusted_lifecycle_request, node_ctl_request, tmplmgr_request,
 };
@@ -289,16 +290,22 @@ async fn guarded_create_compares_the_row_read_under_the_wake_lock() {
     let (id, fixture, _build) = reusable(SandboxState::Started, Some(POD_A));
     let wake_lock = fixture.service.auto_lifecycle.wake_lock(&id);
     let held = wake_lock.lock().await;
+    let handles = std::sync::Arc::strong_count(&wake_lock);
     let create = guarded_create(&fixture, reuse_request(&id, Some(POD_A)));
     tokio::pin!(create);
-    // Drive the reuse until it waits for the wake lock.
-    for _ in 0..50 {
-        assert!(
-            tokio::time::timeout(std::time::Duration::from_millis(10), &mut create)
-                .await
-                .is_err(),
-            "GuardedCreate must wait for the wake lock"
-        );
+    // Drive the reuse until it holds a handle of the wake lock, which the
+    // test holds.
+    let waits = async {
+        while std::sync::Arc::strong_count(&wake_lock) == handles {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    };
+    tokio::select! {
+        biased;
+        answer = &mut create => panic!("GuardedCreate waits for the wake lock: {answer:?}"),
+        waited = tokio::time::timeout(std::time::Duration::from_secs(5), waits) => {
+            waited.expect("GuardedCreate reaches the wake lock");
+        }
     }
     name_pod(&fixture.service.db_conn().unwrap(), &id, Some(POD_B));
     let before = snapshot_of(&fixture);
@@ -562,8 +569,10 @@ async fn guarded_wake_of_its_own_pod_runs_as_wake_and_its_retry_too() {
             guarded_pod_uid: Some(pod(POD_A)),
             ..WakeStartConfig::default()
         };
+        let guarded_pod =
+            super::super::start::GuardedStartPod::new(pod(POD_A), SandboxState::Started);
         service
-            .finish_resident_wake_with_gateway_push(&id, &start, None, |_, _| async {
+            .finish_resident_wake_with_gateway_push(&id, &start, None, Some(&guarded_pod), |_, _| async {
                 Ok(crate::service::network_runtime::NetGatewayRouteSecurityPushOutcome {
                     identity: crate::service::network_runtime::NetGatewayRouteIdentityPushOutcome::Applied {
                         identity_profile_version: 1,
@@ -754,7 +763,7 @@ async fn guarded_wake_admits_only_root() {
 
 /// GuardedWake refuses, with `InvalidArgument` and before it reads the row,
 /// the fields that send a Wake to Start before the pod compare: a STOPPED
-/// target and the checkpoint fields. A sandbox with no row is answered
+/// target, the checkpoint fields and `runtime_upgrade`. A sandbox with no row is answered
 /// `NotFound`, and nothing is staged.
 #[tokio::test]
 async fn guarded_wake_refuses_what_starts_before_the_compare() {
@@ -806,6 +815,23 @@ async fn guarded_wake_refuses_what_starts_before_the_compare() {
             }),
             "GuardedWake doesn't take suspend_restore_storage_uri, suspend_restore_source_node \
              or expected_local_artifact_id",
+        ),
+        (
+            "runtime upgrade",
+            with(|request| request.runtime_upgrade = Some(Default::default())),
+            "GuardedWake doesn't take runtime_upgrade",
+        ),
+        (
+            "runtime upgrade of a Direct sandbox",
+            with(|request| {
+                request.blocking = true;
+                request.target_state = crate::proto::WakeTargetState::Started as i32;
+                request.runtime_upgrade = Some(Default::default());
+                let context = request.start_context.as_mut().unwrap();
+                context.route_identity.as_mut().unwrap().substrate_kind =
+                    crate::proto::SandboxSubstrateKind::Direct as i32;
+            }),
+            "GuardedWake doesn't take runtime_upgrade",
         ),
     ] {
         let error = service
@@ -911,8 +937,8 @@ fn assert_armed_operation(
 
 /// GuardedWake doesn't compare or bind on a row an activation is armed on.
 /// A blocking one waits for it to settle, writing nothing, until its
-/// deadline; a non-blocking one answers `WAKE_TRANSITION_WAIT` with the route
-/// the row holds, starts nothing and records no completed wake. The armed
+/// deadline; a non-blocking one answers `WAKE_TRANSITION_WAIT` without the
+/// route, which names pod A, starts nothing and records no completed wake. The armed
 /// activation keeps its operation, and every row of every table is as it
 /// was.
 #[tokio::test]
@@ -968,14 +994,7 @@ async fn guarded_wake_does_not_bind_another_pod_to_an_armed_activation() {
                     crate::proto::WakeTransition::Wait as i32,
                     "{case}"
                 );
-                assert_eq!(
-                    answer
-                        .route_identity
-                        .and_then(|route| route.pod_uid)
-                        .as_deref(),
-                    Some(POD_A),
-                    "{case}"
-                );
+                assert_eq!(answer.route_identity, None, "{case}");
             }
             assert_armed_operation(&service, &id, operation, &case);
             assert!(
@@ -1401,5 +1420,775 @@ async fn guarded_wake_waits_on_a_created_row_with_an_armed_create() {
             "{case}: no completed wake is recorded"
         );
         assert_unchanged(&case, &before, &service.db_conn().unwrap());
+    }
+}
+
+// ------------------------------------------- GuardedWake after its lock waits
+
+/// `request` with a network namespace, so its Start gets past the checks of
+/// its request and reaches its locks.
+fn with_netns(mut request: WakeRequest) -> WakeRequest {
+    request.start_context.as_mut().unwrap().netns_path = Some("/var/run/netns/test".to_owned());
+    request
+}
+
+/// A barrier that holds its task until the test releases it.
+fn hold() -> std::sync::Arc<crate::service::cleanup_executor::TestAdmissionBarrier> {
+    std::sync::Arc::new(crate::service::cleanup_executor::TestAdmissionBarrier {
+        entered: tokio::sync::Notify::new(),
+        release: tokio::sync::Semaphore::new(0),
+    })
+}
+
+/// Waits until a second handle keeps `id`'s artifact lock alive: the test
+/// holds it, so the other one is a caller waiting for it.
+async fn until_artifact_lock_waited(service: &SandboxManagerService, id: &str, held: usize) {
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while service.write_gate.artifact_lock_handles(id) == held {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the Wake waits for the artifact lock");
+}
+
+/// `id`'s Wake for pod B with a network namespace and a newer execution, so
+/// its Start gets past the checks of its request.
+fn dormant_wake(id: &str) -> Request<WakeRequest> {
+    let mut request = with_netns(wake_request(id, Some(POD_B), true));
+    let route = request
+        .start_context
+        .as_mut()
+        .unwrap()
+        .route_identity
+        .as_mut()
+        .unwrap();
+    route.execution_generation = Some(5);
+    route.route_generation = Some(5);
+    internal_request(request)
+}
+
+/// On a row with no live runtime, GuardedWake doesn't compare the pod and
+/// goes on into its cold start or restore as Wake does: the unit-test
+/// service ends a cold start at the template, and both reach a restore's
+/// artifact lock.
+#[tokio::test]
+async fn guarded_wake_of_a_dormant_sandbox_starts_as_wake() {
+    let mut answers = Vec::new();
+    for guarded in [true, false] {
+        let (id, service) = dormant(SandboxState::Stopped);
+        let request = dormant_wake(&id);
+        let (code, message) = outcome(
+            &id,
+            if guarded {
+                service.guarded_wake(request).await
+            } else {
+                service.wake(request).await
+            },
+        );
+        // The test's template-manager socket is per service.
+        let message = message.split(" at /tmp/").next().unwrap().to_owned();
+        answers.push((code, message));
+    }
+    assert!(
+        answers[0]
+            .1
+            .starts_with("cannot connect to template-manager"),
+        "{answers:?}"
+    );
+    assert_eq!(answers[0], answers[1]);
+
+    for guarded in [true, false] {
+        let (id, service) = dormant(SandboxState::Suspended);
+        let held = service
+            .write_gate
+            .lock_for_activation(&id, ActivationAdmissionKind::Restore)
+            .await;
+        let handles = service.write_gate.artifact_lock_handles(&id);
+        let wake = tokio::spawn({
+            let service = service.clone();
+            let request = dormant_wake(&id);
+            async move {
+                if guarded {
+                    service.guarded_wake(request).await
+                } else {
+                    service.wake(request).await
+                }
+            }
+        });
+        until_artifact_lock_waited(&service, &id, handles).await;
+        wake.abort();
+        drop(held);
+    }
+}
+
+/// A GuardedWake's restore that waited on the artifact lock compares the row
+/// it reads once it has the lock. Here another pod's restore armed the row
+/// while it waited: the Wake goes back to waiting, blocking, or answers
+/// `WAKE_TRANSITION_WAIT`, writing nothing, and the other restore finishes;
+/// the blocking Wake then compares the STARTED row and is refused.
+#[tokio::test]
+async fn a_guarded_restore_queued_on_the_artifact_lock_waits_for_another_restore() {
+    for blocking in [true, false] {
+        let case = format!("blocking {blocking}");
+        let (id, service) = dormant(SandboxState::Suspended);
+        let held = service
+            .write_gate
+            .lock_for_activation(&id, ActivationAdmissionKind::Restore)
+            .await;
+        let handles = service.write_gate.artifact_lock_handles(&id);
+        let unsettled_wait = std::sync::Arc::new(tokio::sync::Notify::new());
+        let wake = tokio::spawn(super::super::activation::UNSETTLED_WAIT.scope(
+            std::sync::Arc::clone(&unsettled_wait),
+            {
+                let service = service.clone();
+                let mut request =
+                    internal_request(with_netns(wake_request(&id, Some(POD_A), blocking)));
+                request
+                    .metadata_mut()
+                    .insert("grpc-timeout", "1500m".parse().unwrap());
+                async move { service.guarded_wake(request).await }
+            },
+        ));
+        until_artifact_lock_waited(&service, &id, handles).await;
+        let (armed, episode) = {
+            let conn = service.db_conn().unwrap();
+            crate::db::begin_activation_with_route_evidence(
+                &conn,
+                &id,
+                SandboxState::Suspended,
+                crate::db::ActivationKind::Restore,
+                Some(ExecutionGeneration::new(4).unwrap()),
+                Some(attempt(&id)),
+                crate::db::ActivationRouteAdmission::default(),
+            )
+            .unwrap()
+            .unwrap();
+            let episode = crate::db::cleanup_episode(&conn, &id).unwrap().unwrap();
+            (snapshot(&conn), episode)
+        };
+        drop(held);
+
+        if blocking {
+            tokio::time::timeout(std::time::Duration::from_secs(2), unsettled_wait.notified())
+                .await
+                .expect("GuardedWake waits on the armed row");
+            assert!(!wake.is_finished(), "{case}: GuardedWake waits for the row");
+        } else {
+            let answer = tokio::time::timeout(std::time::Duration::from_secs(2), wake)
+                .await
+                .expect("GuardedWake answers")
+                .unwrap()
+                .unwrap_or_else(|error| panic!("{case}: {error}"))
+                .into_inner();
+            assert_eq!(
+                answer.transition,
+                crate::proto::WakeTransition::Wait as i32,
+                "{case}"
+            );
+            take_inventory_publish(&service, &id, &case);
+            assert_unchanged(&case, &armed, &service.db_conn().unwrap());
+            assert!(
+                service.auto_lifecycle.last_wake_completed_at(&id).is_none(),
+                "{case}: no completed wake is recorded"
+            );
+            continue;
+        }
+        assert_unchanged(&case, &armed, &service.db_conn().unwrap());
+
+        let finished = {
+            let conn = service.db_conn().unwrap();
+            assert!(
+                crate::db::mark_restore_succeeded(
+                    &conn,
+                    &id,
+                    SandboxState::Started,
+                    Some(episode.id)
+                )
+                .unwrap(),
+                "{case}: the other restore finishes"
+            );
+            name_pod(&conn, &id, Some(POD_B));
+            snapshot(&conn)
+        };
+        let error = tokio::time::timeout(std::time::Duration::from_secs(2), wake)
+            .await
+            .expect("GuardedWake answers")
+            .unwrap()
+            .expect_err(&case);
+        assert_eq!(
+            error.code(),
+            tonic::Code::FailedPrecondition,
+            "{case}: {error}"
+        );
+        assert!(error.message().contains("GuardedWake"), "{case}: {error}");
+        assert_unchanged(&case, &finished, &service.db_conn().unwrap());
+    }
+}
+
+/// A GuardedWake's restore that waited on the artifact lock decided from a
+/// SUSPENDED row. Here a restore for the same pod finished while it waited,
+/// so the row it reads once it has the lock is settled, names its pod and is
+/// STARTED. The restore claims nothing and the Wake decides again from that
+/// row: blocking, it runs as the Wake of a STARTED row, which the unit-test
+/// service ends at the gateway push; non-blocking, it answers
+/// `WAKE_TRANSITION_WAIT`.
+#[tokio::test]
+async fn a_guarded_restore_that_finds_the_row_started_for_its_pod_decides_again() {
+    for blocking in [true, false] {
+        let case = format!("blocking {blocking}");
+        let (id, service) = dormant(SandboxState::Suspended);
+        let held = service
+            .write_gate
+            .lock_for_activation(&id, ActivationAdmissionKind::Restore)
+            .await;
+        let handles = service.write_gate.artifact_lock_handles(&id);
+        let wake = tokio::spawn({
+            let service = service.clone();
+            let request = internal_request(with_netns(wake_request(&id, Some(POD_A), blocking)));
+            async move { service.guarded_wake(request).await }
+        });
+        until_artifact_lock_waited(&service, &id, handles).await;
+        let started = {
+            let conn = service.db_conn().unwrap();
+            crate::db::begin_activation_with_route_evidence(
+                &conn,
+                &id,
+                SandboxState::Suspended,
+                crate::db::ActivationKind::Restore,
+                Some(ExecutionGeneration::new(4).unwrap()),
+                Some(attempt(&id)),
+                crate::db::ActivationRouteAdmission::default(),
+            )
+            .unwrap()
+            .unwrap();
+            let episode = crate::db::cleanup_episode(&conn, &id).unwrap().unwrap();
+            assert!(
+                crate::db::mark_restore_succeeded(
+                    &conn,
+                    &id,
+                    SandboxState::Started,
+                    Some(episode.id)
+                )
+                .unwrap(),
+                "{case}: the other restore finishes"
+            );
+            name_pod(&conn, &id, Some(POD_A));
+            snapshot(&conn)
+        };
+        drop(held);
+
+        let answer = tokio::time::timeout(std::time::Duration::from_secs(2), wake)
+            .await
+            .expect("GuardedWake answers")
+            .unwrap();
+        if blocking {
+            let (code, message) = outcome(&id, answer);
+            assert_eq!(code, tonic::Code::Aborted, "{case}: {message}");
+            assert!(message.starts_with(AT_GATEWAY_PUSH), "{case}: {message}");
+        } else {
+            let answer = answer
+                .unwrap_or_else(|error| panic!("{case}: {error}"))
+                .into_inner();
+            assert_eq!(
+                answer.transition,
+                crate::proto::WakeTransition::Wait as i32,
+                "{case}"
+            );
+            take_inventory_publish(&service, &id, &case);
+            assert_unchanged(&case, &started, &service.db_conn().unwrap());
+        }
+    }
+}
+
+/// A GuardedWake's restore that waited on the staging lock decided from a
+/// SUSPENDED row. Here another restore finished while it waited, so the row
+/// it reads once it has the lock is STARTED. A row whose route names another
+/// pod is refused with `FailedPrecondition`. A row that names its own pod is
+/// not claimed, and the Wake decides again from it: blocking, it runs as the
+/// Wake of a STARTED row, which the unit-test service ends at the gateway
+/// push; non-blocking, it answers `WAKE_TRANSITION_WAIT`.
+#[tokio::test]
+async fn a_guarded_restore_queued_on_the_staging_lock_compares_the_row() {
+    for (row_pod, blocking) in [(POD_B, true), (POD_A, true), (POD_A, false)] {
+        let case = format!("row of {row_pod}, blocking {blocking}");
+        let (id, service) = dormant(SandboxState::Suspended);
+        let staging = service.auto_lifecycle.staging_lock(&id);
+        let held = std::sync::Arc::clone(&staging).lock_owned().await;
+        let holders = std::sync::Arc::strong_count(&staging);
+        let wake = tokio::spawn({
+            let service = service.clone();
+            let mut request = with_netns(wake_request(&id, Some(POD_A), blocking));
+            let route = request
+                .start_context
+                .as_mut()
+                .unwrap()
+                .route_identity
+                .as_mut()
+                .unwrap();
+            route.execution_generation = Some(5);
+            route.route_generation = Some(5);
+            let request = internal_request(request);
+            async move { service.guarded_wake(request).await }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while std::sync::Arc::strong_count(&staging) == holders {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the Wake waits for the staging lock");
+        let started = {
+            let conn = service.db_conn().unwrap();
+            crate::db::begin_activation_with_route_evidence(
+                &conn,
+                &id,
+                SandboxState::Suspended,
+                crate::db::ActivationKind::Restore,
+                Some(ExecutionGeneration::new(4).unwrap()),
+                Some(attempt(&id)),
+                crate::db::ActivationRouteAdmission::default(),
+            )
+            .unwrap()
+            .unwrap();
+            let episode = crate::db::cleanup_episode(&conn, &id).unwrap().unwrap();
+            assert!(
+                crate::db::mark_restore_succeeded(
+                    &conn,
+                    &id,
+                    SandboxState::Started,
+                    Some(episode.id)
+                )
+                .unwrap(),
+                "{case}: the other restore finishes"
+            );
+            name_pod(&conn, &id, Some(row_pod));
+            snapshot(&conn)
+        };
+        drop(held);
+
+        let answer = tokio::time::timeout(std::time::Duration::from_secs(2), wake)
+            .await
+            .expect("GuardedWake answers")
+            .unwrap();
+        if row_pod == POD_B {
+            let (code, message) = outcome(&id, answer);
+            assert_eq!(code, tonic::Code::FailedPrecondition, "{case}: {message}");
+            assert!(message.contains("GuardedWake"), "{case}: {message}");
+            assert_unchanged(&case, &started, &service.db_conn().unwrap());
+        } else if blocking {
+            let (code, message) = outcome(&id, answer);
+            assert_eq!(code, tonic::Code::Aborted, "{case}: {message}");
+            assert!(message.starts_with(AT_GATEWAY_PUSH), "{case}: {message}");
+        } else {
+            let answer = answer
+                .unwrap_or_else(|error| panic!("{case}: {error}"))
+                .into_inner();
+            assert_eq!(
+                answer.transition,
+                crate::proto::WakeTransition::Wait as i32,
+                "{case}"
+            );
+            take_inventory_publish(&service, &id, &case);
+            assert_unchanged(&case, &started, &service.db_conn().unwrap());
+        }
+    }
+}
+
+/// A GuardedWake's Start never restores a sandbox with no row: it answers
+/// `NotFound` and creates none.
+#[tokio::test]
+async fn a_guarded_start_never_restores_a_missing_sandbox() {
+    let (_, service) = dormant(SandboxState::Suspended);
+    let id = SandboxId::new().to_string();
+    let before = snapshot(&service.db_conn().unwrap());
+    let start = WakeStartConfig {
+        guarded_pod_uid: Some(pod(POD_A)),
+        ..WakeStartConfig::default()
+    };
+    let mut request = start.start_request(&id, true, Some(1)).unwrap();
+    request.netns_path = Some("/var/run/netns/test".to_owned());
+    let error = Box::pin(service.start_sandbox_with_upgrade_authority(
+        request,
+        false,
+        super::super::activation_support::IdentityFreeDirectActivationAuthority::Denied,
+        super::super::start::StartAdmission {
+            guarded_pod: Some(super::super::start::GuardedStartPod::new(
+                pod(POD_A),
+                SandboxState::Suspended,
+            )),
+            ..Default::default()
+        },
+    ))
+    .await
+    .expect_err("a missing sandbox");
+    assert_eq!(error.code(), tonic::Code::NotFound, "{error}");
+    assert!(service.lookup_sandbox(&id).is_err());
+    assert_unchanged("missing sandbox", &before, &service.db_conn().unwrap());
+}
+
+/// A resident GuardedWake compares the row it goes on with after its route
+/// adoption, before it records a completed wake or pushes the route: here
+/// the row came to run for pod B after the adoption, and the Wake is refused
+/// with `FailedPrecondition`, writing nothing more.
+#[tokio::test]
+async fn guarded_wake_compares_the_row_it_goes_on_with_after_adoption() {
+    let (id, service) = live(SandboxState::Started, Some(POD_A));
+    let barrier = hold();
+    let wake = tokio::spawn(super::super::activation::ADOPTED_BARRIER.scope(
+        std::sync::Arc::clone(&barrier),
+        {
+            let service = service.clone();
+            let request = internal_request(wake_request(&id, Some(POD_A), true));
+            async move { service.guarded_wake(request).await }
+        },
+    ));
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        barrier.entered.notified(),
+    )
+    .await
+    .expect("the Wake adopts the route");
+    let swapped = {
+        let conn = service.db_conn().unwrap();
+        name_pod(&conn, &id, Some(POD_B));
+        snapshot(&conn)
+    };
+    barrier.release.add_permits(1);
+    let (code, message) = outcome(
+        &id,
+        tokio::time::timeout(std::time::Duration::from_secs(2), wake)
+            .await
+            .expect("the Wake answers")
+            .unwrap(),
+    );
+    assert_eq!(code, tonic::Code::FailedPrecondition, "{message}");
+    assert!(
+        message.starts_with("GuardedWake: sandbox runs for another pod"),
+        "{message}"
+    );
+    assert!(
+        service.auto_lifecycle.last_wake_completed_at(&id).is_none(),
+        "no completed wake is recorded"
+    );
+    assert_unchanged("adopted", &swapped, &service.db_conn().unwrap());
+}
+
+/// A GuardedWake's resume that waited on the resume lock compares the row it
+/// reads once it has the lock. A row that came to run for pod B is refused
+/// with `FailedPrecondition` before the network policy refresh, writing
+/// nothing; a row a transition is moving sends a non-blocking Wake back with
+/// `WAKE_TRANSITION_WAIT`, resuming nothing.
+#[tokio::test]
+async fn a_guarded_resume_compares_the_row_after_the_resume_lock() {
+    for (moved, blocking) in [(false, true), (false, false), (true, false)] {
+        let case = format!("moved {moved}, blocking {blocking}");
+        let (id, service) = live(SandboxState::Paused, Some(POD_A));
+        let held = service
+            .write_gate
+            .lock_for_activation(&id, ActivationAdmissionKind::ResidentResume)
+            .await;
+        let handles = service.write_gate.artifact_lock_handles(&id);
+        let wake = tokio::spawn({
+            let service = service.clone();
+            let request = internal_request(wake_request(&id, Some(POD_A), blocking));
+            async move { service.guarded_wake(request).await }
+        });
+        until_artifact_lock_waited(&service, &id, handles).await;
+        let changed = {
+            let conn = service.db_conn().unwrap();
+            if moved {
+                crate::db::test_fixtures::state_write_fixtures::write_status(
+                    &conn,
+                    &id,
+                    SandboxState::Pausing,
+                );
+            } else {
+                name_pod(&conn, &id, Some(POD_B));
+            }
+            snapshot(&conn)
+        };
+        drop(held);
+        let answer = tokio::time::timeout(std::time::Duration::from_secs(2), wake)
+            .await
+            .expect("the Wake answers")
+            .unwrap();
+        if moved {
+            let answer = answer
+                .unwrap_or_else(|error| panic!("{case}: {error}"))
+                .into_inner();
+            assert_eq!(
+                answer.transition,
+                crate::proto::WakeTransition::Wait as i32,
+                "{case}"
+            );
+            take_inventory_publish(&service, &id, &case);
+        } else {
+            let (code, message) = outcome(&id, answer);
+            assert_eq!(code, tonic::Code::FailedPrecondition, "{case}: {message}");
+            assert!(
+                message.starts_with("GuardedWake: sandbox runs for another pod"),
+                "{case}: {message}"
+            );
+        }
+        assert_unchanged(&case, &changed, &service.db_conn().unwrap());
+    }
+}
+
+/// The network policy record before a GuardedWake's resume reads the row
+/// under the same database guard: a row that runs for pod B is refused with
+/// `FailedPrecondition` and nothing is recorded. For pod B, and without a
+/// pod UID, the reference is stored.
+#[tokio::test]
+async fn the_policy_record_before_a_guarded_resume_compares_the_pod() {
+    let (id, service) = live(SandboxState::Paused, Some(POD_B));
+    let before = snapshot(&service.db_conn().unwrap());
+    let record = |policy_ref: &str, pod_uid: Option<&PodUid>| {
+        service.mark_network_policy_applied_for_pod(
+            &id,
+            super::super::auth_lookup::AppliedNetworkPolicy {
+                inherited: true,
+                generation: 1,
+                authority: PolicyAuthority::Cluster,
+                netgtw_pid: None,
+                policy_ref,
+            },
+            pod_uid,
+        )
+    };
+    let recorded = || {
+        service
+            .lookup_sandbox(&id)
+            .unwrap()
+            .applied_network_policy_ref
+    };
+    let error = record("ref-a", Some(&pod(POD_A))).expect_err("another pod");
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition, "{error}");
+    assert_unchanged("another pod", &before, &service.db_conn().unwrap());
+    record("ref-b", Some(&pod(POD_B))).unwrap();
+    assert_eq!(recorded(), "ref-b");
+    record("ref-none", None).unwrap();
+    assert_eq!(recorded(), "ref-none");
+}
+
+/// Runs a GuardedWake of `id` for pod A under `barrier`, set by `scope`, and
+/// runs `change` on the database once the Wake is held there. Answers the
+/// Wake's result.
+async fn wake_changed_at(
+    service: &SandboxManagerService,
+    id: &str,
+    blocking: bool,
+    barrier: &'static tokio::task::LocalKey<
+        std::sync::Arc<crate::service::cleanup_executor::TestAdmissionBarrier>,
+    >,
+    change: impl FnOnce(&crate::db::Connection),
+) -> tokio::task::JoinHandle<Result<Response<WakeResponse>, Status>> {
+    let held = hold();
+    let wake = tokio::spawn(barrier.scope(std::sync::Arc::clone(&held), {
+        let service = service.clone();
+        let request = internal_request(with_netns(wake_request(id, Some(POD_A), blocking)));
+        async move { service.guarded_wake(request).await }
+    }));
+    tokio::time::timeout(std::time::Duration::from_secs(2), held.entered.notified())
+        .await
+        .expect("the Wake reaches the barrier");
+    change(&service.db_conn().unwrap());
+    held.release.add_permits(16);
+    wake
+}
+
+async fn answered(
+    wake: tokio::task::JoinHandle<Result<Response<WakeResponse>, Status>>,
+) -> Result<Response<WakeResponse>, Status> {
+    tokio::time::timeout(std::time::Duration::from_secs(5), wake)
+        .await
+        .expect("GuardedWake answers")
+        .unwrap()
+}
+
+/// The Wake answers `WAKE_TRANSITION_WAIT`, recording no completed wake.
+fn assert_waits(
+    service: &SandboxManagerService,
+    id: &str,
+    case: &str,
+    answer: Result<Response<WakeResponse>, Status>,
+) {
+    let answer = answer
+        .unwrap_or_else(|error| panic!("{case}: {error}"))
+        .into_inner();
+    assert_eq!(
+        answer.transition,
+        crate::proto::WakeTransition::Wait as i32,
+        "{case}"
+    );
+    take_inventory_publish(service, id, case);
+    assert!(
+        service.auto_lifecycle.last_wake_completed_at(id).is_none(),
+        "{case}: no completed wake is recorded"
+    );
+}
+
+/// A GuardedWake decided to start a STOPPED row, and another Start for the
+/// same pod finishes before its Start first reads the row. That Start claims
+/// nothing: a blocking Wake decides again from the STARTED row, which the
+/// unit-test service ends at the gateway push, and a non-blocking one answers
+/// `WAKE_TRANSITION_WAIT`.
+#[tokio::test]
+async fn a_guarded_start_first_reads_the_state_its_wake_decided_from() {
+    for blocking in [true, false] {
+        let case = format!("blocking {blocking}");
+        let (id, service) = dormant(SandboxState::Stopped);
+        let wake = wake_changed_at(
+            &service,
+            &id,
+            blocking,
+            &super::super::activation::START_BARRIER,
+            |conn| {
+                crate::db::test_fixtures::state_write_fixtures::write_status(
+                    conn,
+                    &id,
+                    SandboxState::Started,
+                );
+            },
+        )
+        .await;
+        let answer = answered(wake).await;
+        if blocking {
+            let (code, message) = outcome(&id, answer);
+            assert_eq!(code, tonic::Code::Aborted, "{case}: {message}");
+            assert!(message.starts_with(AT_GATEWAY_PUSH), "{case}: {message}");
+        } else {
+            assert_waits(&service, &id, &case, answer);
+        }
+    }
+}
+
+/// A GuardedWake decided to start a STOPPED row, and the row is staged for a
+/// restore before its Start first reads it. The Start doesn't restore for
+/// that decision: a non-blocking Wake answers `WAKE_TRANSITION_WAIT` and
+/// every row is as it was.
+#[tokio::test]
+async fn a_guarded_start_does_not_restore_for_a_stopped_decision() {
+    let (id, service) = dormant(SandboxState::Stopped);
+    let mut staged = None;
+    let wake = wake_changed_at(
+        &service,
+        &id,
+        false,
+        &super::super::activation::START_BARRIER,
+        |conn| {
+            crate::db::test_fixtures::state_write_fixtures::write_status(
+                conn,
+                &id,
+                SandboxState::Suspended,
+            );
+            staged = Some(snapshot(conn));
+        },
+    )
+    .await;
+    assert_waits(&service, &id, "restaged", answered(wake).await);
+    assert_unchanged("restaged", &staged.unwrap(), &service.db_conn().unwrap());
+}
+
+/// After its route adoption a resident GuardedWake goes on only from a row
+/// still in the state it decided from. Here another activation is starting
+/// the sandbox for pod B by then: a non-blocking Wake answers
+/// `WAKE_TRANSITION_WAIT`; a blocking one waits, and is refused with
+/// `FailedPrecondition` once the row settles for pod B. Neither records a
+/// completed wake.
+#[tokio::test]
+async fn guarded_wake_waits_when_the_row_is_moving_after_adoption() {
+    use crate::db::test_fixtures::state_write_fixtures::write_status;
+    for blocking in [true, false] {
+        let case = format!("blocking {blocking}");
+        let (id, service) = live(SandboxState::Started, Some(POD_A));
+        let mut wake = wake_changed_at(
+            &service,
+            &id,
+            blocking,
+            &super::super::activation::ADOPTED_BARRIER,
+            |conn| {
+                name_pod(conn, &id, Some(POD_B));
+                write_status(conn, &id, SandboxState::Starting);
+            },
+        )
+        .await;
+        if !blocking {
+            assert_waits(&service, &id, &case, answered(wake).await);
+            continue;
+        }
+        if let Ok(answer) =
+            tokio::time::timeout(std::time::Duration::from_millis(300), &mut wake).await
+        {
+            panic!(
+                "{case}: the Wake waits, but answered {:?}",
+                outcome(&id, answer.unwrap())
+            );
+        }
+        write_status(&service.db_conn().unwrap(), &id, SandboxState::Started);
+        let (code, message) = outcome(&id, answered(wake).await);
+        assert_eq!(code, tonic::Code::FailedPrecondition, "{case}: {message}");
+        assert!(
+            message.starts_with("GuardedWake: sandbox runs for another pod"),
+            "{case}: {message}"
+        );
+        assert!(
+            service.auto_lifecycle.last_wake_completed_at(&id).is_none(),
+            "{case}: no completed wake is recorded"
+        );
+    }
+}
+
+/// The row a GuardedWake's answer is built from is compared in any state: a
+/// STARTING row whose route names pod B is answered with
+/// `FailedPrecondition`, blocking or not, and one that names pod A with its
+/// route.
+#[tokio::test]
+async fn guarded_wake_compares_a_moving_row_its_answer_is_built_from() {
+    for blocking in [true, false] {
+        for row_pod in [POD_B, POD_A] {
+            let case = format!("row of {row_pod}, blocking {blocking}");
+            let (id, service) = live(SandboxState::Started, Some(POD_A));
+            let barrier = hold();
+            let wake = tokio::spawn(super::super::activation::ROUTE_PUSH_APPLIED.scope(
+                (),
+                super::super::activation::ANSWER_BARRIER.scope(std::sync::Arc::clone(&barrier), {
+                    let service = service.clone();
+                    let request = internal_request(wake_request(&id, Some(POD_A), blocking));
+                    async move { service.guarded_wake(request).await }
+                }),
+            ));
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                barrier.entered.notified(),
+            )
+            .await
+            .expect("the Wake reaches its answer");
+            {
+                let conn = service.db_conn().unwrap();
+                name_pod(&conn, &id, Some(row_pod));
+                crate::db::test_fixtures::state_write_fixtures::write_status(
+                    &conn,
+                    &id,
+                    SandboxState::Starting,
+                );
+            }
+            barrier.release.add_permits(1);
+            let answer = answered(wake).await;
+            if row_pod == POD_B {
+                let (code, message) = outcome(&id, answer);
+                assert_eq!(code, tonic::Code::FailedPrecondition, "{case}: {message}");
+            } else {
+                let route = answer
+                    .unwrap_or_else(|error| panic!("{case}: {error}"))
+                    .into_inner()
+                    .route_identity;
+                assert_eq!(
+                    route.and_then(|route| route.pod_uid).as_deref(),
+                    Some(POD_A),
+                    "{case}"
+                );
+            }
+        }
     }
 }

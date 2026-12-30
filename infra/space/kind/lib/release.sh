@@ -43,8 +43,11 @@ guard_namespace() {
   fi
 }
 
-# Sets context, namespace, owner, harness_dir, chart_dir, release and kube for
-# the caller, then runs both guards and vendors the chart's library dependency.
+# Sets context, namespace, owner, harness_dir, chart_dir, chart_ref, release and
+# kube for the caller, then runs both guards. When SPACE_OBSERVABILITY_PACKAGED_CHARTS_DIR
+# is set (the Bazel/fixture path), installs from the pre-packaged `<name>.tgz`
+# output without writing subchart archives into the source tree; otherwise keeps
+# `helm dependency build` for the local developer loop.
 # $1 is the release short name, e.g. traces.
 release_init() {
   local name=$1
@@ -62,13 +65,25 @@ release_init() {
   release=space-$owner
   harness_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[1]}")" && pwd)
   chart_dir=$(cd -- "$harness_dir/../../observability/charts/$name" && pwd)
+  if [[ -n "${SPACE_OBSERVABILITY_PACKAGED_CHARTS_DIR:-}" ]]; then
+    chart_ref="$SPACE_OBSERVABILITY_PACKAGED_CHARTS_DIR/$name.tgz"
+  else
+    chart_ref="$chart_dir"
+  fi
   kube=(kubectl --context "$context")
   guard_cluster
   guard_namespace
   [[ ${namespace_absent:-false} == false ]] || return 0
-  # The chart consumes the common library chart; Helm needs it vendored
-  # into charts/ before lint, template or upgrade. Cheap and idempotent.
-  helm dependency build "$chart_dir" >/dev/null
+  if [[ -n "${SPACE_OBSERVABILITY_PACKAGED_CHARTS_DIR:-}" ]]; then
+    [[ -f "$chart_ref" ]] || {
+      echo "Missing packaged observability chart: $chart_ref" >&2
+      exit 1
+    }
+  else
+    # The chart consumes the common library chart; Helm needs it vendored
+    # into charts/ before lint, template or upgrade. Cheap and idempotent.
+    helm dependency build "$chart_dir" >/dev/null
+  fi
 }
 
 # Accept only the Helm flags these helpers support, so a stray argument cannot
@@ -92,7 +107,7 @@ helm_options() {
 # Helm flags appended after the parsed options.
 helm_upgrade() {
   local timeout=$1; shift
-  local args=(upgrade --install "$release" "$chart_dir" --kube-context "$context"
+  local args=(upgrade --install "$release" "${chart_ref:-$chart_dir}" --kube-context "$context"
     --namespace "$namespace" --wait --timeout "$timeout"
     -f "$chart_dir/profiles/kind.yaml" "${helm_options[@]}" "$@")
   local listing state stored proposed comparison target healthy fresh
@@ -114,7 +129,7 @@ else:
   # An existing release records its Kind overlay and caller overrides. Keep
   # those on reuse, but a first install must still receive the Kind overlay.
   if [[ "$state" != absent && " ${helm_options[*]} " == *" --reset-then-reuse-values "* ]]; then
-    args=(upgrade --install "$release" "$chart_dir" --kube-context "$context"
+    args=(upgrade --install "$release" "${chart_ref:-$chart_dir}" --kube-context "$context"
       --namespace "$namespace" --wait --timeout "$timeout" "${helm_options[@]}" "$@")
   fi
   if [[ "$state" == deployed ]]; then

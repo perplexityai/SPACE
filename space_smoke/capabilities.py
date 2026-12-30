@@ -1216,6 +1216,16 @@ class OrphanedRestorePodGcControl(Protocol):
         """Delete the pods carrying this plant token's label; absent is success."""
         ...
 
+    def retire_paused_suspend(self, sandbox_id: str, *, generation: int, pod_uid: str) -> str | None:
+        """Finalize the row of a sandbox whose suspend left its VM paused, leaving the pod behind.
+
+        Makes the main writes of the product's suspend finalization, except
+        that the current artifact ends up unset. It does nothing until a full
+        suspend snapshot is ready with a stored copy. Returns the row's
+        `target_node_id` (`""` if unset), or None when nothing changed.
+        """
+        ...
+
     def sandbox_executions(self, sandbox_id: str) -> list[ExecutionRow]: ...
 
     def sandbox_pods(self, sandbox_id: str) -> list[SandboxPodView]: ...
@@ -1664,6 +1674,11 @@ class TemplateBuildControl(Protocol):
 
     def containerd_residue(self, node_name: str, image: str) -> list[str]:
         """Source-image records, temporary image records and temporary paths left behind; empty when clean."""
+        ...
+
+    def operator_login_without_spaced(self, sandbox_id: str) -> str:
+        """From the sandbox's worker, log in with an operator certificate, stop
+        `spaced` there, then log in again and start it; what both logins printed."""
         ...
 
     def delete_template_as_admin(self, alias: str) -> str | None:
@@ -3338,6 +3353,40 @@ class SuspendCodecControl(CrossNodeRestoreControl, Protocol):
 
     def end_btrfs_send_interrupt(self, node_name: str, *, token: str) -> None:
         """Stop the interrupter and continue node-manager and volume-manager; idempotent."""
+        ...
+
+    def restart_node_service(self, node_name: str, component: str, *, timeout: float) -> str:
+        """Delete that node service's pod and wait for its Ready replacement on the same node."""
+        ...
+
+    def interrupt_streamed_restore(
+        self, node_name: str, sandbox_id: str, *, token: str, window_seconds: int
+    ) -> Mapping[str, Any]:
+        """SIGKILL the worker's sandbox-manager while the sandbox's streamed `btrfs receive` runs.
+
+        Blocks until `end_streamed_restore_interrupt` or the window ends, and
+        returns what it saw. `interrupted` is None if no receive ran; else the
+        transfer scope and how much of the stream the receiver had read.
+        `receiver_ended` says whether it ended once released, and
+        `completed_instance` whether it finished its rootfs. `scopes` lists the scopes the
+        sandbox's row then held in order, and `received_scopes` those a
+        streamed receive ran under after the kill. The receiver is held stopped
+        until volume-manager drops the killed caller's connections, for a few
+        seconds at most, and always continued; the kubelet restarts
+        sandbox-manager.
+        """
+        ...
+
+    def end_streamed_restore_interrupt(self, node_name: str, *, token: str) -> None:
+        """End that call if it's running on the worker, and continue anything it stopped."""
+        ...
+
+    def sandbox_manager_answers(self, node_name: str) -> bool:
+        """Whether the worker's sandbox-manager answers a request."""
+        ...
+
+    def restore_remnants(self, node_name: str, sandbox_id: str) -> list[str]:
+        """The sandbox's restore staging directories and transfer-scope rows on the worker."""
         ...
 
     def restore_failures(self, sandbox_id: str, *, since_time: str) -> list[RestoreFailure]:

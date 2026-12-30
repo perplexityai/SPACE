@@ -2158,7 +2158,7 @@ async fn r1_enabled_false_returns_on_shutdown_without_ticking() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn r2_enabled_true_ticks_until_shutdown() {
     let cfg = ReconcilerConfig {
         enabled: true,

@@ -24,7 +24,7 @@ use k8s_openapi::api::core::v1::Pod;
 use kube::Api;
 use kube::{Client, Error as KubeError, runtime::reflector::Store};
 use pplx_space_cluster_pool::{
-    PoolConfig, PoolConfigRead, PoolSlot, PoolSlotCounts, PoolSlotState, WarmPoolStore,
+    PoolConfig, PoolConfigRead, PoolSlot, PoolSlotCounts, WarmPoolStore,
 };
 use pplx_space_control_plane::controllers::substrate::environment_placement::pool_pod_environment;
 use pplx_space_control_plane::controllers::substrate::kubernetes::SandboxPodView;
@@ -46,10 +46,7 @@ use uuid::Uuid;
 
 use crate::env_config::EnvConfig;
 
-use self::node_health::{
-    ForwardRulesLabelAbsence, MAX_UNLABELED_RETIREMENTS_PER_CONFIG, NodeEvictionScope,
-    NodeHealthSnapshot,
-};
+use self::node_health::{ForwardRulesLabelAges, NodeEvictionScope, NodeHealthSnapshot};
 use self::pass::{AutoscaleOutcome, ConfigStage, PassReport};
 use self::probe::SbxManagerWarmSlotReadyProbe;
 use self::slot_lifecycle::{
@@ -282,7 +279,6 @@ async fn run_pass(reconciler: &Reconciler) {
                 deleted_cleanup_pending_slots = summary.deleted_cleanup_pending_slots,
                 deleted_cordoned_slots = summary.deleted_cordoned_slots,
                 deleted_unhealthy_node_slots = summary.deleted_unhealthy_node_slots,
-                deleted_unlabeled_node_slots = summary.deleted_unlabeled_node_slots,
                 deferred_refill_configs = summary.deferred_refill_configs,
                 "warm pool reconcile completed"
             );
@@ -495,10 +491,9 @@ struct Reconciler {
     /// backstops; see [`sweeps::RECEIPT_BACKSTOP_INTERVAL`]. Reset to the table
     /// start on process restart, which only shortens the current lap.
     receipt_backstops: Mutex<ReceiptBackstopState>,
-    /// When each worker was first seen without the egress forward-rules
-    /// label. In memory only, so a restarted controller waits the full
-    /// period again before evicting slots for a missing label.
-    forward_rules_label_absence: Mutex<ForwardRulesLabelAbsence>,
+    /// Since when each worker has published, or gone without, the egress
+    /// forward-rules label.
+    forward_rules_label_ages: Mutex<ForwardRulesLabelAges>,
     /// Resolves each config's node-group candidate set, once per config per
     /// tick. Gated by `pod_config.node_group_placement` — the same
     /// `SPACE_SANDBOX_NODE_GROUP_PLACEMENT` the API reads, from the same chart
@@ -556,7 +551,6 @@ pub struct ReconcileSummary {
     pub deleted_cleanup_pending_slots: usize,
     pub deleted_cordoned_slots: usize,
     pub deleted_unhealthy_node_slots: usize,
-    pub deleted_unlabeled_node_slots: usize,
     pub deferred_refill_configs: usize,
     reconciled_slot_counts: Option<PoolSlotCounts>,
     failed_required_operations: usize,
@@ -598,7 +592,7 @@ impl Reconciler {
             config_reconcile_cursor: AtomicUsize::new(0),
             unscheduled_reap_backoff: Mutex::new(UnscheduledReapBackoffState::default()),
             receipt_backstops: Mutex::new(ReceiptBackstopState::default()),
-            forward_rules_label_absence: Mutex::new(ForwardRulesLabelAbsence::default()),
+            forward_rules_label_ages: Mutex::new(ForwardRulesLabelAges::default()),
             node_group_placement,
             pass_report: Mutex::new(PassReport::default()),
             guarded_cluster_policy_writes:
@@ -830,11 +824,11 @@ impl Reconciler {
 
         let mut nh =
             NodeHealthSnapshot::capture(&self.node_store, &self.pod_cache.store, &self.pod_config);
-        nh.record_forward_rules_label_absence(
+        nh.record_forward_rules_labels(
             &mut self
-                .forward_rules_label_absence
+                .forward_rules_label_ages
                 .lock()
-                .expect("forward-rules label absence mutex poisoned"),
+                .expect("forward-rules label ages mutex poisoned"),
             &self.pod_config,
             Instant::now(),
         );
@@ -1232,47 +1226,35 @@ impl Reconciler {
         let placement_ref = node_group_placement
             .as_ref()
             .and_then(ResolvedPlacement::placement);
-        // Re-read the build's environment after annotations for NotReady
-        // eviction and unlabeled-node retirement; refill reads again
-        // immediately before creating pods so bindings reported during
-        // observation/count I/O are never missed.
-        let scoped_eviction_candidates = node_health
-            .has_not_ready_eviction_candidates(&self.pod_config)
-            || node_health.has_unlabeled_retirement_candidates();
-        let eviction_environment = if node_group_placement.is_some()
-            && self.substrate.environment_placement().refuses()
-            && scoped_eviction_candidates
-        {
-            let read = self.pool_environment(config).await?;
-            if let Err(error) = &read
-                && !environment_read_warned
-            {
-                environment_read_warned = true;
-                tracing::warn!(
-                    pool_config_id = %config.id,
-                    template_release_id = %config.template_release_id,
-                    %error,
-                    "warm pool: the template build's environment could not be read; \
-                     skipping NotReady eviction and unlabeled-node retirement for this \
-                     config this tick"
-                );
-            }
-            Some(read)
-        } else {
-            None
-        };
-        // `None` when the template's policy could not be read: NotReady
-        // eviction then runs as for a policy without forward rules, and
-        // nothing is retired for a missing forward-rules label.
-        let eviction_forward_rules = if node_group_placement.is_some() && scoped_eviction_candidates
-        {
-            self.eviction_egress_forward_rules(config).await?
-        } else {
-            Some(false)
-        };
+        // Re-read the build's environment after annotations for NotReady eviction;
+        // refill reads again immediately before creating pods so bindings reported
+        // during observation/count I/O are never missed.
+        let scoped_eviction_candidates = node_group_placement.is_some()
+            && node_health.has_not_ready_eviction_candidates(&self.pod_config);
+        let eviction_environment =
+            if scoped_eviction_candidates && self.substrate.environment_placement().refuses() {
+                let read = self.pool_environment(config).await?;
+                if let Err(error) = &read
+                    && !environment_read_warned
+                {
+                    environment_read_warned = true;
+                    tracing::warn!(
+                        pool_config_id = %config.id,
+                        template_release_id = %config.template_release_id,
+                        %error,
+                        "warm pool: the template build's environment could not be read; \
+                         skipping NotReady slot eviction for this config this tick"
+                    );
+                }
+                Some(read)
+            } else {
+                None
+            };
+        // A policy that could not be read evicts as one with forward rules.
+        let egress_forward_rules =
+            scoped_eviction_candidates && self.eviction_egress_forward_rules(config).await?;
         let allow_not_ready_eviction =
             node_group_placement.is_some() && !matches!(eviction_environment, Some(Err(_)));
-        let egress_forward_rules = eviction_forward_rules == Some(true);
         let eviction_required_env = eviction_environment
             .as_ref()
             .and_then(|read| read.as_ref().ok().copied().flatten())
@@ -1284,7 +1266,6 @@ impl Reconciler {
             placement: placement_ref,
             required_environment: eviction_required_env.as_ref(),
             egress_forward_rules,
-            allow_unlabeled_retirement: allow_not_ready_eviction && egress_forward_rules,
         };
         // Evict unclaimed slots on cordoned/unhealthy workers before probing or refill.
         summary += self
@@ -1310,28 +1291,67 @@ impl Reconciler {
             })
             .await?;
         let obs_failed = obs_stage.failed_required_operations > 0;
+        let promoted = obs_stage.marked_ready_slots + obs.summary.marked_ready_slots;
         summary += obs_stage;
         summary += obs.summary;
         let reap_now = override_now.unwrap_or_else(Instant::now);
         let obs_complete = self.pod_cache.ready.is_ready() && !obs_failed;
         self.record_unscheduled_reaps(config, &obs, obs_complete, reap_now);
-        summary += self
+        let resolved_pl = node_group_placement.as_ref().map(|p| p.placement());
+        let mut moving = false;
+        // Boxed, with the count below, to keep this future small.
+        let sweep = self
             .reconcile_config_stage_or_continue(
                 config,
                 ConfigStage::DeleteExcessOpenSlots,
-                self.delete_excess_open_slots(config),
+                Box::pin(self.delete_excess_open_slots(
+                    config,
+                    resolved_pl,
+                    node_health,
+                    &mut moving,
+                )),
             )
             .await?;
-        let counts = self
-            .reconcile_config_stage(
-                config,
-                ConfigStage::SlotCounts,
-                self.timed_postgres("slot-counts", self.store.slot_counts(config.id)),
+        // A sweep that failed doesn't tell whether the slots move.
+        if !moving && sweep.failed_required_operations == 0 {
+            self.clear_move_backoff(config.id);
+        }
+        summary += sweep;
+        let may_build_beyond_target =
+            moving && self.may_build_beyond_target(config.id, promoted, obs.failed_slots, reap_now);
+        let open_in_move = if moving {
+            Some(
+                self.reconcile_config_stage(
+                    config,
+                    ConfigStage::SlotCounts,
+                    Box::pin(self.open_slots_in_move(config, node_health)),
+                )
+                .await?,
             )
-            .await?;
+        } else {
+            None
+        };
+        let counts = match &open_in_move {
+            Some(open) => open.counts,
+            None => {
+                self.reconcile_config_stage(
+                    config,
+                    ConfigStage::SlotCounts,
+                    self.timed_postgres("slot-counts", self.store.slot_counts(config.id)),
+                )
+                .await?
+            }
+        };
         summary.reconciled_slot_counts = Some(counts);
-        self.maybe_clear_unscheduled_reap_backoff(config, &obs, obs_failed, counts);
-        let resolved_pl = node_group_placement.as_ref().map(|p| p.placement());
+        // While the slots move, only those off the unlabeled workers show
+        // that the refill's Pods can be scheduled.
+        let mut schedulable = counts;
+        if let Some(open) = &open_in_move {
+            schedulable.ready -= open.old_ready;
+            obs.bound_warming_slots
+                .retain(|id| open.new_ids.contains(id));
+        }
+        self.maybe_clear_unscheduled_reap_backoff(config, &obs, obs_failed, schedulable);
         if !self
             .record_surviving_unbound_warming_slots(config, counts, resolved_pl, node_health)
             .await?
@@ -1340,34 +1360,21 @@ impl Reconciler {
         }
         // Zero when placement failed or the pod cache is cold; budgeted in rotated order later.
         let refills = node_group_placement.is_some() && self.pod_cache.ready.is_ready();
-        let wanted = refills
-            .then(|| usize::try_from(slots_to_create(config, counts.warming, counts.open())).ok())
-            .flatten()
-            .unwrap_or(0);
-        let retire = if refills && obs.reaped_unscheduled_slots == 0 {
-            let most = retirement_room(config, counts, wanted);
-            match self
-                .unlabeled_retirement_candidates(config, eviction_scope, most)
-                .await
-            {
-                Ok(retire) => retire,
-                Err(err) if err.is_shutdown() => return Err(WarmPoolError::Shutdown),
-                Err(error) => {
-                    tracing::warn!(
-                        config_id = %config.id,
-                        template = %config.template_name,
-                        %error,
-                        "warm pool: could not read open slots on workers without the \
-                         forward-rules label; retiring none this tick"
-                    );
-                    summary.failed_required_operations += 1;
-                    Vec::new()
-                }
-            }
-        } else {
-            Vec::new()
+        let creates_to = |target: i64| {
+            refills
+                .then(|| slots_to_create(config, target, counts.warming, counts.open()))
+                .and_then(|creates| usize::try_from(creates).ok())
+                .unwrap_or(0)
         };
-        if (wanted == 0 && retire.is_empty()) || obs.reaped_unscheduled_slots > 0 {
+        let target = target_open_slots(config);
+        let wanted = creates_to(target);
+        let move_creates = open_in_move
+            .as_ref()
+            .filter(|_| may_build_beyond_target)
+            .map_or(0, |open| {
+                creates_to(open.raised_target(target)).saturating_sub(wanted)
+            });
+        if wanted + move_creates == 0 || obs.reaped_unscheduled_slots > 0 {
             emit_slot_gauges(config, counts);
             return Ok((summary, None));
         }
@@ -1376,7 +1383,7 @@ impl Reconciler {
             Some(DeferredConfigRefill {
                 counts_before_create: counts,
                 desired_creates: wanted,
-                retire,
+                move_creates,
                 placement: placement_ref.cloned(),
                 environment_read_warned,
                 override_now,
@@ -1480,12 +1487,13 @@ where
         .await
 }
 
-fn slots_to_create(config: &PoolConfig, warming_slots: i64, open_slots: i64) -> i64 {
+/// How many slots a pass builds to bring `open_slots` up to `target` within
+/// the config's refill and warming limits.
+fn slots_to_create(config: &PoolConfig, target: i64, warming_slots: i64, open_slots: i64) -> i64 {
     if !config.enabled {
         return 0;
     }
 
-    let target = target_open_slots(config);
     let refill = i64::from(config.refill_per_tick).max(0);
     let max_warming = i64::from(config.max_warming_slots).max(0);
     let open_deficit = target.saturating_sub(open_slots);
@@ -1515,42 +1523,12 @@ fn target_open_slots(config: &PoolConfig) -> i64 {
     }
 }
 
-/// How many open slots the refill may retire on top of `wanted` creates and
-/// rebuild in the same pass: at most [`MAX_UNLABELED_RETIREMENTS_PER_CONFIG`],
-/// and only as many as [`slots_to_create`] would create for the open
-/// inventory left after them, so the replacements stay within the config's
-/// refill and warming limits.
-fn retirement_room(config: &PoolConfig, counts: PoolSlotCounts, wanted: usize) -> usize {
-    (1..=MAX_UNLABELED_RETIREMENTS_PER_CONFIG)
-        .rev()
-        .find(|&retired| {
-            let open = counts
-                .open()
-                .saturating_sub(i64::try_from(retired).unwrap_or(i64::MAX));
-            usize::try_from(slots_to_create(config, counts.warming, open))
-                .is_ok_and(|creates| creates >= wanted.saturating_add(retired))
-        })
-        .unwrap_or(0)
-}
-
-/// `counts` after the refill retired `retired` open slots and created
-/// `created_slots` warming ones.
-fn counts_after_create(
-    counts: PoolSlotCounts,
-    retired: &[PoolSlotState],
-    created_slots: usize,
-) -> PoolSlotCounts {
-    let retired_in = |state: PoolSlotState| {
-        i64::try_from(retired.iter().filter(|s| **s == state).count()).unwrap_or(i64::MAX)
-    };
+fn counts_after_create(counts: PoolSlotCounts, created_slots: usize) -> PoolSlotCounts {
     PoolSlotCounts {
         warming: counts
             .warming
-            .saturating_sub(retired_in(PoolSlotState::Warming))
             .saturating_add(i64::try_from(created_slots).unwrap_or(i64::MAX)),
-        ready: counts
-            .ready
-            .saturating_sub(retired_in(PoolSlotState::Ready)),
+        ready: counts.ready,
     }
 }
 
@@ -1595,8 +1573,8 @@ fn warming_slot_timed_out(created_at: OffsetDateTime, timeout: Duration) -> bool
 #[cfg(test)]
 mod readiness_tests;
 #[cfg(test)]
-mod seeded_slot_tests;
-#[cfg(test)]
 mod shutdown_tests;
+#[cfg(test)]
+mod slot_policy_tests;
 #[cfg(test)]
 mod tests;

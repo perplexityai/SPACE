@@ -18,7 +18,7 @@ fn recorded_execution_in(
     Ok(recorded_artifact_in(cache, sandbox_id)?.map(|metadata| metadata.execution))
 }
 
-fn recorded_artifact_in(
+pub(super) fn recorded_artifact_in(
     cache: &Path,
     sandbox_id: &str,
 ) -> Result<Option<SandboxArtifactMetadata>, Status> {

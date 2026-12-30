@@ -157,6 +157,30 @@ func checkColdCreatePolicyRef(ref *policyRef, policy sandboxNetworkPolicyConfig)
 	return nil
 }
 
+// The warm-pool slot a pooled Pod was built for. The Pod renderer's constant
+// for it is SANDBOX_POOL_SLOT_ID_KEY in crates/l40_api/sandbox/pod/src/lib.rs;
+// a test there checks both name the same key.
+const sandboxPoolSlotIDAnnotation = "space.pplx.net/pool-slot-id"
+
+// inheritsTemplatePolicy reports whether the Pod's Create sends its annotated
+// policy as the template default its sandbox inherits: a warm-pool slot whose
+// reference names its template's policy.
+func (s *ociSpec) inheritsTemplatePolicy(ref *policyRef) bool {
+	return s.Annotations[sandboxPoolSlotIDAnnotation] != "" && ref != nil && ref.scope == "template"
+}
+
+// inheritTemplatePolicy moves request's policy to the template default ref
+// names, at ref's generation, so the sandbox it creates has no policy of its
+// own and follows its template's.
+func inheritTemplatePolicy(request *pb.CreateRequest, ref policyRef) {
+	request.TemplateNetworkPolicy = request.NetworkPolicy
+	request.TemplateNetworkPolicyGeneration = ref.generation
+	request.TemplateNetworkPolicyAuthority = request.NetworkPolicyAuthority
+	request.NetworkPolicy = nil
+	request.NetworkPolicyGeneration = 0
+	request.NetworkPolicyAuthority = netpb.PolicyAuthority_POLICY_AUTHORITY_UNSPECIFIED
+}
+
 // acceptedPolicyMatches reports whether sandbox-manager's answer accepted
 // names the policy the Pod expects, or a later cluster write of it. It
 // compares parsed fields and never recomputes a digest. seedForm allows the
@@ -593,7 +617,8 @@ const (
 //
 // Before the call, otherExecution compares the execution the Start asked for
 // with its answer and the row, and a row held by another execution isn't
-// stopped.
+// stopped. A degraded read that lacks a field the Start sent is read again
+// instead.
 func stopUnconfirmedLegacyStart(ctx context.Context, client pb.SandboxManagerClient, sandboxID string, launched launchedExecution, execution *podExecution) (string, error) {
 	// stopSent: a StopExecution that may have been admitted, or that is
 	// never sent again, was sent. resend: the last one was refused before
@@ -629,8 +654,8 @@ func stopUnconfirmedLegacyStart(ctx context.Context, client pb.SandboxManagerCli
 			// still be exiting. State's runtime_alive reports the process
 			// (from the runtime monitor, or the live-process check once a
 			// Stop has dropped the sandbox from that monitor), State names a
-			// PID only while the process is alive, and a degraded read omits
-			// both. Any of the three keeps the row from counting as stopped.
+			// PID only while the process is alive, and a degraded read can
+			// omit both. Any of the three keeps the row from counting as stopped.
 			running := sandbox.GetRuntimeAlive() || sandbox.GetPid() != 0
 			live := running || sandbox.GetStateDegraded()
 			last = lifecycle.String()
@@ -801,8 +826,10 @@ func unconfirmedStartError(err error, done string, teardown error) error {
 
 // The capabilities --print-capabilities names. guarded_policy_delivery: the
 // shim sends a Pod's expected policy reference on Create and Start.
-// egress_forward_rules: it delivers forward rules, through guarded calls only.
-var shimCapabilities = []string{"guarded_policy_delivery", "egress_forward_rules"}
+// egress_forward_rules_v2: it delivers forward rules through guarded calls
+// only, and for an annotated Pod it wakes with GuardedWake and names kubelet's
+// pod UID when it prepares a teardown.
+var shimCapabilities = []string{"guarded_policy_delivery", "egress_forward_rules_v2"}
 
 // printCapabilities writes the shim's capabilities as one JSON line and
 // reports true when args, the arguments after the program name, are exactly

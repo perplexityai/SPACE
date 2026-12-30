@@ -15,16 +15,17 @@ The crate mirrors one C header and copies no text from it:
 
 The header is not in this repository. `src/expected-v6.18.txt` lists what gcc
 reports for it, and the tests compare the crate with that list. To make the
-file again, with gcc and python3:
+file again, with gcc, sha256sum and cargo:
 
-    dir=$(mktemp -d) &&
+    dir=$(mktemp -d -p src) &&
     curl -fsSLo "$dir/ublk_cmd.h" 'https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/plain/include/uapi/linux/ublk_cmd.h?h=v6.18' &&
-    python3 gen-expected.py "$dir/ublk_cmd.h" > "$dir/expected-v6.18.txt" &&
+    cargo run -p pplx-space-ublk-uapi --example gen_expected -- "$dir/ublk_cmd.h" > "$dir/expected-v6.18.txt" &&
     mv "$dir/expected-v6.18.txt" src/expected-v6.18.txt &&
     rm -rf "$dir"
 
-The script stops if the header's sha256 is not the value above. If it stops or
-an earlier step fails, `src/expected-v6.18.txt` is left as it was. It takes the
+The example stops if the header's sha256 is not the value above. If it stops or
+an earlier step fails, `src/expected-v6.18.txt` is left as it was. A failed
+step leaves the folder the first line made under `src`; remove it. It takes the
 names from the header, and the values and the layout from a C program that
 gcc compiles against it. The `# compiler:` line of the file names the gcc
 that made it.
