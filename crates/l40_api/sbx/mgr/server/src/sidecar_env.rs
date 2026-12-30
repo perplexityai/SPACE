@@ -67,6 +67,8 @@ const ROUTE_TOKEN_ENV_KEYS: &[&str] = &[
     SPACE_API_ROUTE_ED25519_VERIFICATION_BUNDLE_ENV,
     SPACE_API_ROUTE_ED25519_VERIFICATION_BUNDLE_PATH_ENV,
 ];
+/// Gateway-only settings forwarded across `env_clear` when the manager has them.
+const NET_GATEWAY_ENV_KEYS: &[&str] = &[pplx_space_net_gateway_client::OCSF_DECISIONS_ENV];
 const SPACE_LOG_FORMAT: &str = "json";
 /// The W3C `traceparent` a traced launch passes to the sidecar it starts, the
 /// name OpenTelemetry's environment carrier uses.
@@ -130,6 +132,7 @@ fn net_gateway_env_from_environment(
 ) -> HashMap<String, String> {
     let mut env = telemetry_env_for_service("space-net-gateway");
     insert_non_empty_env_values(&mut env, ROUTE_TOKEN_ENV_KEYS, |key| source.var(key).ok());
+    insert_non_empty_env_values(&mut env, NET_GATEWAY_ENV_KEYS, |key| source.var(key).ok());
     env
 }
 

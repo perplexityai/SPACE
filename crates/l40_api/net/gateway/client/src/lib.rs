@@ -23,6 +23,11 @@ pub const IDENTITY_PROFILE_VERSION: u32 = 1;
 /// `GetStatsResponse.supports_egress_forward_rules`.
 pub const PRINT_CAPABILITIES_FLAG: &str = "--print-capabilities";
 
+/// Environment variable that turns on the gateway's OCSF egress decision
+/// records. Sandbox Manager forwards it from its own environment when set;
+/// unset or falsy leaves the records off.
+pub const OCSF_DECISIONS_ENV: &str = "SPACE_NET_GATEWAY_OCSF_DECISIONS";
+
 /// The capability of a gateway that enforces egress forward rules.
 pub const EGRESS_FORWARD_RULES_CAPABILITY: &str = "egress_forward_rules";
 
