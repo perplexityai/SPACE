@@ -18,18 +18,29 @@
 //! when the filesystem cannot clone the source, staging falls back to a full
 //! data copy and emits a warning so enqueue latency degradation is observable.
 //!
-//! Process restarts are handled by [`cleanup_orphans`], which runs at
-//! startup before the worker recovers any jobs: it removes any staged file
-//! whose owning job is no longer in `pending`/`running` state (either
-//! because the job completed/failed before crash, or because the file
-//! belongs to a dedup-loser submission that crashed before cleaning up).
+//! Process restarts leave staged files whose owning job is no longer in
+//! `pending`/`running` state (the job reached a terminal state before the
+//! exit, or the submission was abandoned before its row was inserted).
+//! Startup handles them in two phases. [`plan_orphans`] runs before the
+//! worker recovers any jobs and freezes the list of names to delete; it does
+//! no deletes. [`reap_orphans`] deletes exactly that list in the background
+//! after the production socket is bound. An unlink of a large reflinked file
+//! can take seconds of btrfs metadata work, so deleting before bind kept the
+//! socket missing for minutes on nodes with many orphans.
+//!
+//! Deleting after bind is safe because the frozen list never gains a name
+//! that becomes live later: new submissions get fresh UUIDv7 names, terminal
+//! jobs are never revived, and fixed-name temporaries of kept sources
+//! (`<staged>.zst.tmp`, `<staged>.enc.tmp`) are excluded from the plan
+//! because a recovered job recreates them under the same name.
 
 use std::collections::HashSet;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use pplx_space_page_cache as page_cache;
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 /// Vol-mgr's staging area for in-flight push sources. One file per active
@@ -228,51 +239,168 @@ pub(crate) async fn reflink_only(src: &Path, dst: &Path) -> Result<(), String> {
     }
 }
 
-/// Remove every file under `staging_dir` whose path is not in `keep`.
+/// Staged files that no recovered job can reference, frozen at startup.
+///
+/// Built by [`plan_orphans`] before job recovery and consumed by
+/// [`reap_orphans`] after the socket is bound. The list is never refreshed:
+/// a name created after planning is not an orphan candidate.
+#[derive(Debug, Default)]
+pub struct OrphanPlan {
+    paths: Vec<PathBuf>,
+}
+
+impl OrphanPlan {
+    pub fn len(&self) -> usize {
+        self.paths.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.paths.is_empty()
+    }
+
+    pub fn paths(&self) -> &[PathBuf] {
+        &self.paths
+    }
+}
+
+/// List every regular file under `staging_dir` that no active job owns.
 ///
 /// Call at startup, before [`JobWorker::recover_and_log`], with `keep`
 /// populated from the staged paths of every job currently in
-/// `pending`/`running`. Files left behind by jobs that completed or
-/// permanently failed before the previous process exit are unreferenced
-/// and removed. Returns the number of files deleted; per-file errors are
-/// logged at WARN and counted, not surfaced (an unremovable staging file
-/// is a noisy disk-leak, not a correctness bug).
+/// `pending`/`running`. A file is kept when its path is in `keep` or when its
+/// name is a kept name followed by a `.` suffix: the executor writes
+/// `<staged>.zst.tmp` and `<staged>.enc.tmp` next to a source, and a recovered
+/// job recreates those temporaries under the same name, so a later delete
+/// could remove a live file. Only lists the directory; nothing is deleted.
 ///
 /// [`JobWorker::recover_and_log`]: pplx_space_volmgr_store::jobs::JobWorker::recover_and_log
-pub fn cleanup_orphans(staging_dir: &Path, keep: &HashSet<PathBuf>) -> usize {
+pub fn plan_orphans(staging_dir: &Path, keep: &HashSet<PathBuf>) -> OrphanPlan {
     let Ok(entries) = std::fs::read_dir(staging_dir) else {
-        return 0;
+        return OrphanPlan::default();
     };
-    let mut removed = 0_usize;
+    let kept_names: HashSet<&std::ffi::OsStr> = keep
+        .iter()
+        .filter(|path| path.parent() == Some(staging_dir))
+        .filter_map(|path| path.file_name())
+        .collect();
+    let mut paths = Vec::new();
     for entry in entries.flatten() {
+        if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
+            continue;
+        }
         let path = entry.path();
-        if !path.is_file() {
+        if keep.contains(&path) || is_kept_sibling(&entry.file_name(), &kept_names) {
             continue;
         }
-        if keep.contains(&path) {
-            continue;
+        paths.push(path);
+    }
+    paths.sort();
+    OrphanPlan { paths }
+}
+
+/// Whether `name` is `<kept>.<suffix>` for a kept staged name.
+fn is_kept_sibling(name: &std::ffi::OsStr, kept_names: &HashSet<&std::ffi::OsStr>) -> bool {
+    let Some(name) = name.to_str() else {
+        return false;
+    };
+    name.match_indices('.').any(|(dot, _)| {
+        name.get(..dot)
+            .is_some_and(|prefix| kept_names.contains(std::ffi::OsStr::new(prefix)))
+    })
+}
+
+/// Outcome of one [`reap_orphans`] run.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ReapSummary {
+    /// Files this run unlinked.
+    pub removed: usize,
+    /// Files already gone when their turn came.
+    pub already_gone: usize,
+    /// Unlinks that failed; the file stays for the next start.
+    pub failed: usize,
+    /// Files not attempted because the run was cancelled.
+    pub remaining: usize,
+}
+
+/// Delete the files in `plan`, one at a time, pausing `pause` between files.
+///
+/// Runs after the production socket is bound, alongside normal traffic, so
+/// it stays serial and paced: each unlink of a large reflinked file is btrfs
+/// metadata work that competes with live reflinks and restores. Cancelling
+/// `cancel` stops before the next file; an unlink already running finishes
+/// first. A file that is already gone counts as done. Files left by a
+/// cancelled or failed run are orphans again at the next start.
+pub async fn reap_orphans(
+    plan: OrphanPlan,
+    pause: Duration,
+    cancel: CancellationToken,
+) -> ReapSummary {
+    let started_at = Instant::now();
+    let total = plan.paths.len();
+    let mut summary = ReapSummary::default();
+    for (index, path) in plan.paths.into_iter().enumerate() {
+        if cancel.is_cancelled() {
+            summary.remaining = total - index;
+            break;
         }
-        match std::fs::remove_file(&path) {
-            Ok(()) => {
-                removed += 1;
-                tracing::debug!(
-                    path = %path.display(),
+        let shown = path.display().to_string();
+        let unlink = tokio::task::spawn_blocking(move || {
+            let metadata = std::fs::symlink_metadata(&path).ok();
+            let unlink_started = Instant::now();
+            let result = std::fs::remove_file(&path);
+            (metadata, unlink_started.elapsed(), result)
+        })
+        .await;
+        match unlink {
+            Ok((metadata, elapsed, Ok(()))) => {
+                summary.removed += 1;
+                let size_bytes = metadata.as_ref().map(std::fs::Metadata::len);
+                let age_secs = metadata
+                    .and_then(|metadata| metadata.modified().ok())
+                    .and_then(|modified| modified.elapsed().ok())
+                    .map(|age| age.as_secs());
+                tracing::info!(
+                    path = %shown,
+                    size_bytes,
+                    age_secs,
+                    unlink_ms = elapsed.as_millis(),
                     "removed orphan staging file"
                 );
             }
+            Ok((_, _, Err(error))) if error.kind() == std::io::ErrorKind::NotFound => {
+                summary.already_gone += 1;
+            }
+            Ok((_, _, Err(error))) => {
+                summary.failed += 1;
+                tracing::warn!(path = %shown, %error, "failed to remove orphan staging file");
+            }
             Err(error) => {
-                tracing::warn!(
-                    path = %path.display(),
-                    %error,
-                    "failed to remove orphan staging file"
-                );
+                summary.failed += 1;
+                tracing::warn!(path = %shown, %error, "orphan staging unlink task failed");
+            }
+        }
+        if index + 1 < total {
+            tokio::select! {
+                () = cancel.cancelled() => {
+                    summary.remaining = total - index - 1;
+                    break;
+                }
+                () = tokio::time::sleep(pause) => {}
             }
         }
     }
-    if removed > 0 {
-        tracing::info!(removed, "cleaned up orphan staging files");
+    if total > 0 {
+        tracing::info!(
+            planned = total,
+            removed = summary.removed,
+            already_gone = summary.already_gone,
+            failed = summary.failed,
+            remaining = summary.remaining,
+            elapsed_ms = started_at.elapsed().as_millis(),
+            "cleaned up orphan staging files"
+        );
     }
-    removed
+    summary
 }
 
 #[cfg(test)]

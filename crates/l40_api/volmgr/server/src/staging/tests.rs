@@ -134,27 +134,129 @@ async fn stage_fails_loudly_when_source_missing() {
     std::fs::remove_dir_all(&root).expect("remove owned staging fixture");
 }
 
-#[test]
-fn cleanup_orphans_keeps_referenced_and_removes_unreferenced() {
+#[tokio::test]
+async fn orphan_plan_keeps_active_sources_and_their_temporaries() {
     let staging_dir = tempdir();
-    let keep_path = staging_dir.join("keep-this");
-    let drop_path = staging_dir.join("drop-this");
-    std::fs::write(&keep_path, b"k").unwrap();
-    std::fs::write(&drop_path, b"d").unwrap();
+    let kept = staging_dir.join("0193a1b2-kept");
+    let kept_zst = staging_dir.join("0193a1b2-kept.zst.tmp");
+    let kept_enc = staging_dir.join("0193a1b2-kept.enc.tmp");
+    let orphan = staging_dir.join("0193a1b2-orphan");
+    let orphan_zst = staging_dir.join("0193a1b2-orphan.zst.tmp");
+    let prefix_lookalike = staging_dir.join("0193a1b2-kept-but-different");
+    for path in [
+        &kept,
+        &kept_zst,
+        &kept_enc,
+        &orphan,
+        &orphan_zst,
+        &prefix_lookalike,
+    ] {
+        std::fs::write(path, b"x").unwrap();
+    }
+    std::fs::create_dir(staging_dir.join("not-a-file")).unwrap();
+    let keep: HashSet<PathBuf> = [kept.clone()].into_iter().collect();
 
-    let keep: HashSet<PathBuf> = [keep_path.clone()].into_iter().collect();
-    let removed = cleanup_orphans(&staging_dir, &keep);
-    assert_eq!(removed, 1);
-    assert!(keep_path.exists(), "referenced file must be preserved");
-    assert!(!drop_path.exists(), "unreferenced file must be removed");
+    let plan = plan_orphans(&staging_dir, &keep);
+    let mut expected = vec![orphan.clone(), orphan_zst.clone(), prefix_lookalike.clone()];
+    expected.sort();
+    assert_eq!(plan.paths(), expected);
+    assert!(orphan.exists(), "planning must not delete anything");
+
+    let summary = reap_orphans(plan, Duration::ZERO, CancellationToken::new()).await;
+    assert_eq!(
+        summary,
+        ReapSummary {
+            removed: 3,
+            ..ReapSummary::default()
+        }
+    );
+    for path in [&kept, &kept_zst, &kept_enc] {
+        assert!(path.exists(), "{} must be preserved", path.display());
+    }
+    for path in [&orphan, &orphan_zst, &prefix_lookalike] {
+        assert!(!path.exists(), "{} must be removed", path.display());
+    }
+    std::fs::remove_dir_all(&staging_dir).expect("remove owned staging fixture");
+}
+
+#[tokio::test]
+async fn orphan_reaper_deletes_only_the_frozen_plan() {
+    let staging_dir = tempdir();
+    let orphan = staging_dir.join("orphan");
+    std::fs::write(&orphan, b"o").unwrap();
+    let plan = plan_orphans(&staging_dir, &HashSet::new());
+
+    // A push staged after planning, before its job row exists, is not in the
+    // keep-set a fresh listing would build. The frozen plan never sees it.
+    let staged_after_plan = staging_dir.join("staged-after-plan");
+    std::fs::write(&staged_after_plan, b"new").unwrap();
+
+    let summary = reap_orphans(plan, Duration::ZERO, CancellationToken::new()).await;
+    assert_eq!(summary.removed, 1);
+    assert!(!orphan.exists());
+    assert!(
+        staged_after_plan.exists(),
+        "files staged after planning survive"
+    );
+    std::fs::remove_dir_all(&staging_dir).expect("remove owned staging fixture");
+}
+
+#[tokio::test]
+async fn orphan_reaper_counts_missing_files_and_stops_when_cancelled() {
+    let staging_dir = tempdir();
+    for name in ["a", "b", "c"] {
+        std::fs::write(staging_dir.join(name), b"x").unwrap();
+    }
+    let plan = plan_orphans(&staging_dir, &HashSet::new());
+    std::fs::remove_file(staging_dir.join("a")).unwrap();
+    let summary = reap_orphans(plan, Duration::ZERO, CancellationToken::new()).await;
+    assert_eq!(
+        summary,
+        ReapSummary {
+            removed: 2,
+            already_gone: 1,
+            ..ReapSummary::default()
+        }
+    );
+
+    for name in ["d", "e", "f"] {
+        std::fs::write(staging_dir.join(name), b"x").unwrap();
+    }
+    let plan = plan_orphans(&staging_dir, &HashSet::new());
+    let cancel = CancellationToken::new();
+    let reaper = tokio::spawn(reap_orphans(
+        plan,
+        Duration::from_secs(3600),
+        cancel.clone(),
+    ));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while staging_dir.join("d").exists() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the first file is deleted without waiting for the pause");
+    cancel.cancel();
+    let summary = tokio::time::timeout(Duration::from_secs(5), reaper)
+        .await
+        .expect("cancel interrupts the pause")
+        .unwrap();
+    assert_eq!(
+        summary,
+        ReapSummary {
+            removed: 1,
+            remaining: 2,
+            ..ReapSummary::default()
+        }
+    );
+    assert!(staging_dir.join("e").exists() && staging_dir.join("f").exists());
     std::fs::remove_dir_all(&staging_dir).expect("remove owned staging fixture");
 }
 
 #[test]
-fn cleanup_orphans_tolerates_missing_dir() {
+fn orphan_plan_tolerates_missing_dir() {
     // No panic if the dir hasn't been created yet (first start before
     // any submit_push has run).
     let missing = std::env::temp_dir().join(format!("volmgr-missing-{}", Uuid::now_v7()));
-    let removed = cleanup_orphans(&missing, &HashSet::new());
-    assert_eq!(removed, 0);
+    assert!(plan_orphans(&missing, &HashSet::new()).is_empty());
 }
