@@ -70,15 +70,19 @@ pub fn set_mark(path: &Path) -> io::Result<bool> {
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
             let set = mark_is_set(path)?;
             if set {
-                // A pipe must not wait for its writer, and only a file or a
-                // folder has content to sync.
-                let there = OpenOptions::new()
-                    .read(true)
-                    .custom_flags(nix::libc::O_NONBLOCK)
-                    .open(path)?;
-                let kind = there.metadata()?.file_type();
-                if kind.is_file() || kind.is_dir() {
-                    there.sync_all()?;
+                // A link is the mark by being there: what it names is not
+                // opened.
+                if !fs::symlink_metadata(path)?.is_symlink() {
+                    // A pipe must not wait for its writer, and only a file or
+                    // a folder has content to sync.
+                    let there = OpenOptions::new()
+                        .read(true)
+                        .custom_flags(NO_WAIT)
+                        .open(path)?;
+                    let kind = there.metadata()?.file_type();
+                    if kind.is_file() || kind.is_dir() {
+                        there.sync_all()?;
+                    }
                 }
             } else {
                 let file = OpenOptions::new()
@@ -320,5 +324,18 @@ mod tests {
         assert_eq!(said.recv_timeout(limit), Ok(true), "the set waits");
         assert_eq!(said.recv_timeout(limit), Ok(true), "the removal waits");
         assert!(blank.exists(), "the pipe is removed");
+    }
+
+    #[test]
+    fn a_link_at_a_mark_is_set_and_not_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("file"), b"kept").unwrap();
+        for named in ["nothing", "file"] {
+            let path = dir.path().join(format!("mark-{named}"));
+            std::os::unix::fs::symlink(dir.path().join(named), &path).unwrap();
+            assert!(set_mark(&path).unwrap());
+        }
+        assert_eq!(fs::read(dir.path().join("file")).unwrap(), b"kept");
+        assert!(!dir.path().join("nothing").exists());
     }
 }

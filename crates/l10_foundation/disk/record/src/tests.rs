@@ -813,6 +813,7 @@ fn a_held_word_replaced_at_its_path_is_not_good_while_another_name_keeps_it() {
     assert!(mark.is_failed().unwrap());
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn a_removal_that_waited_reads_the_word_that_is_at_the_path_now() {
     let temp = tempfile::tempdir().unwrap();
@@ -827,9 +828,10 @@ fn a_removal_that_waited_reads_the_word_that_is_at_the_path_now() {
     // The run of the word that is replaced: read from it, the removal would
     // take the path's new word away.
     let of = crate::WordOf::Run(crate::read_run_mark(&path).unwrap().unwrap().run);
-    let held = std::fs::File::open(&path).unwrap();
-    held.lock().unwrap();
     let removed = std::thread::scope(|scope| {
+        // Locked in here: a panic drops the lock before the scope joins.
+        let held = std::fs::File::open(&path).unwrap();
+        held.lock().unwrap();
         let removal = scope.spawn(|| crate::remove_run_mark_unless_failed(&path, of));
         crate::run_mark::tests::wait_for_second_open(&path);
         std::fs::rename(&other, &path).unwrap();

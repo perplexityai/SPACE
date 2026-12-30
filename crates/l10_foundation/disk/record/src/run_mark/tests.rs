@@ -896,6 +896,7 @@ fn a_word_whose_file_is_held_is_not_passed_on_later() {
 
 /// Returns once another handle of this process than the caller's has `path`
 /// open.
+#[cfg(target_os = "linux")]
 pub(crate) fn wait_for_second_open(path: &Path) {
     let end = std::time::Instant::now() + Duration::from_secs(2);
     let opens = || {
@@ -914,13 +915,15 @@ pub(crate) fn wait_for_second_open(path: &Path) {
 
 /// Runs `call` while the word at `path` is locked, and puts another word there
 /// once the call has opened the first. The call must then fail.
+#[cfg(target_os = "linux")]
 fn fails_on_a_word_replaced_while_it_waited(path: &Path, call: fn(&Path) -> io::Result<()>) {
     let other = path.with_extension("other");
     let opened = path.with_extension("opened");
     drop(RunMark::create(&other, 7, "made-up-boot", &opened).unwrap());
-    let held = File::open(path).unwrap();
-    held.lock().unwrap();
     std::thread::scope(|scope| {
+        // Locked in here: a panic drops the lock before the scope joins.
+        let held = File::open(path).unwrap();
+        held.lock().unwrap();
         let called = scope.spawn(|| call(path));
         wait_for_second_open(path);
         fs::rename(&other, path).unwrap();
@@ -929,6 +932,7 @@ fn fails_on_a_word_replaced_while_it_waited(path: &Path, call: fn(&Path) -> io::
     });
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn a_word_replaced_while_it_waited_to_be_passed_on_is_an_error() {
     let (temp, _, mark) = made();
@@ -943,6 +947,7 @@ fn a_word_replaced_while_it_waited_to_be_passed_on_is_an_error() {
     assert_eq!((written.word, written.owner_tag), (RunWord::Good, 7));
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn a_word_replaced_while_its_dead_check_was_closed_keeps_its_note() {
     let (temp, _, mark) = made();
@@ -973,7 +978,6 @@ fn a_word_with_a_check_that_has_not_begun_is_not_passed_on() {
 }
 
 /// A server that may remove no name must still leave no good word behind a
-/// failure that it could not store.
 /// failure that it could not store.
 #[test]
 fn a_word_that_takes_no_write_and_cannot_be_removed_is_cut() {

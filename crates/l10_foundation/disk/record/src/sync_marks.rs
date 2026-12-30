@@ -5,10 +5,14 @@
 //! and a sync that never ended leaves the first.
 
 use std::ffi::OsStr;
-use std::fs::{metadata, symlink_metadata};
+use std::fs::{File, OpenOptions, metadata};
 use std::io;
+use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 
+use nix::errno::Errno;
+use nix::fcntl::AtFlags;
+use nix::sys::stat::fstatat;
 use uuid::Uuid;
 
 use crate::Layer;
@@ -57,13 +61,29 @@ pub fn is_unproven(name: &OsStr) -> bool {
     name.as_encoded_bytes().ends_with(UNPROVEN.as_bytes())
 }
 
-/// Any entry with the name is the mark. No link is followed.
-fn there(path: &Path) -> io::Result<bool> {
-    match symlink_metadata(path) {
+/// Any entry with the name of `mark` is the mark. No link is followed.
+fn there(folder: &File, mark: &Path) -> io::Result<bool> {
+    let name = mark.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+    match fstatat(folder, name, AtFlags::AT_SYMLINK_NOFOLLOW) {
         Ok(_) => Ok(true),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error),
+        Err(Errno::ENOENT) => Ok(false),
+        Err(error) => Err(error.into()),
     }
+}
+
+/// Runs `look` with the folder at `path` held open. A folder that was removed
+/// or moved meanwhile is an error: what was not found in it says nothing.
+fn in_folder<T>(path: &Path, look: impl FnOnce(&File) -> io::Result<T>) -> io::Result<T> {
+    let folder = OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_DIRECTORY)
+        .open(path)?;
+    let found = look(&folder)?;
+    let (held, named) = (folder.metadata()?, metadata(path)?);
+    if (held.dev(), held.ino()) != (named.dev(), named.ino()) {
+        return Err(io::Error::other("the folder of the marks was replaced"));
+    }
+    Ok(found)
 }
 
 /// Whether `layer` has a mark under either name.
@@ -71,9 +91,10 @@ fn there(path: &Path) -> io::Result<bool> {
 /// # Errors
 /// When the folder cannot be looked at, which is never read as no mark.
 pub fn sync_marked(volume_dir: &Path, layer: Uuid) -> io::Result<bool> {
-    // In a folder that is not there, no mark is found either.
-    metadata(volume_dir)?;
-    Ok(there(&sync_failed_mark(volume_dir, layer))? || there(&syncing_mark(volume_dir, layer))?)
+    in_folder(volume_dir, |folder| {
+        Ok(there(folder, &sync_failed_mark(volume_dir, layer))?
+            || there(folder, &syncing_mark(volume_dir, layer))?)
+    })
 }
 
 /// The worst that the marks say of `layers`. Ask only while no sync of the
@@ -82,17 +103,18 @@ pub fn sync_marked(volume_dir: &Path, layer: Uuid) -> io::Result<bool> {
 /// # Errors
 /// As for [`sync_marked`].
 pub fn sync_loss(volume_dir: &Path, layers: &[Layer]) -> io::Result<Option<SyncLoss>> {
-    metadata(volume_dir)?;
-    let mut loss = None;
-    for layer in layers {
-        if there(&sync_failed_mark(volume_dir, layer.id))? {
-            return Ok(Some(SyncLoss::Lost));
+    in_folder(volume_dir, |folder| {
+        let mut loss = None;
+        for layer in layers {
+            if there(folder, &sync_failed_mark(volume_dir, layer.id))? {
+                return Ok(Some(SyncLoss::Lost));
+            }
+            if there(folder, &syncing_mark(volume_dir, layer.id))? {
+                loss = Some(SyncLoss::MayBeMissing);
+            }
         }
-        if there(&syncing_mark(volume_dir, layer.id))? {
-            loss = Some(SyncLoss::MayBeMissing);
-        }
-    }
-    Ok(loss)
+        Ok(loss)
+    })
 }
 
 #[cfg(test)]
@@ -130,6 +152,7 @@ mod tests {
         let file = folder.path().join("no-folder");
         std::fs::File::create(&file).unwrap();
         sync_loss(&file, &[layer(1)]).unwrap_err();
+        sync_loss(&file, &[]).unwrap_err();
     }
 
     #[test]
@@ -139,5 +162,19 @@ mod tests {
         sync_marked(&missing, Uuid::from_u128(1)).unwrap_err();
         sync_loss(&missing, &[layer(1)]).unwrap_err();
         sync_loss(&missing, &[]).unwrap_err();
+    }
+
+    #[test]
+    fn a_folder_that_leaves_its_path_during_the_lookups_is_an_error() {
+        let temp = tempfile::tempdir().unwrap();
+        let (path, moved) = (temp.path().join("volume"), temp.path().join("moved"));
+        std::fs::create_dir(&path).unwrap();
+        in_folder(&path, |_| std::fs::remove_dir(&path)).unwrap_err();
+        std::fs::create_dir(&path).unwrap();
+        in_folder(&path, |_| {
+            std::fs::rename(&path, &moved)?;
+            std::fs::create_dir(&path)
+        })
+        .unwrap_err();
     }
 }
