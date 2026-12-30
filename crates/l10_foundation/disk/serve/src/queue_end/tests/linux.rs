@@ -1,9 +1,11 @@
 //! The wait for the stop of a device, and what its errors say.
 
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 use pplx_space_ublk_transport::{
-    CtrlError, CtrlOp, DevError, Geometry, QueueEnd, QueueWorkError, ServeFailure, ServeFailureKind,
+    CtrlError, CtrlOp, DevError, Geometry, QueueEnd, QueueError, QueueWorkError, ServeFailure,
+    ServeFailureKind, SlotError, SlotTaskError,
 };
 use tokio::sync::watch;
 
@@ -120,20 +122,22 @@ fn clean_end() -> Result<QueueEnd, QueueWorkError> {
 /// and a failure that it has not read.
 #[test]
 fn a_failure_told_while_the_ends_are_taken_is_not_a_clean_stop() {
+    // Nothing that the end of the queue says.
+    let published = || ServeFailure {
+        qid: 2,
+        tag: None,
+        kind: ServeFailureKind::Panic,
+        cause: "told while the ends were taken".to_owned(),
+    };
     if !is_child() {
         return assert_ended_for(
             "linux::a_failure_told_while_the_ends_are_taken_is_not_a_clean_stop",
-            "EndNotKnown",
+            &DevError::ServeFailed(published()).to_string(),
         );
     }
     let (tell, failures) = watch::channel(None);
     let wait = async move {
-        tell.send_replace(Some(ServeFailure {
-            qid: 2,
-            tag: None,
-            kind: ServeFailureKind::EndNotKnown,
-            cause: "stand-in".to_owned(),
-        }));
+        tell.send_replace(Some(published()));
         Ok(vec![
             clean_end(),
             clean_end(),
@@ -158,19 +162,42 @@ fn a_stop_is_clean_only_with_clean_ends_and_no_failure() {
         matches!(&told, Err(DevError::ServeFailed(told)) if *told == failure()),
         "{told:?}"
     );
+    let failed_slot = SlotTaskError::Slot {
+        tag: 0,
+        source: SlotError::BufferTooShort { len: 0, need: 1 },
+    };
     let panicked = Ok(QueueEnd {
         slots: 1,
         failed: Vec::new(),
         panicked: 1,
     });
+    let slot_lost = Ok(QueueEnd {
+        slots: 1,
+        failed: vec![(0, failed_slot)],
+        panicked: 0,
+    });
+    let mut errors = BTreeSet::new();
     for (end, expected) in [
         (panicked, ServeFailureKind::Panic),
+        (slot_lost, ServeFailureKind::Slot),
+        (
+            Err(QueueWorkError::Queue(QueueError::NoPageSize)),
+            ServeFailureKind::Setup,
+        ),
         (Err(QueueWorkError::NoResult), ServeFailureKind::WorkerLost),
         (
             Err(QueueWorkError::EndNotKnown),
             ServeFailureKind::EndNotKnown,
         ),
     ] {
+        // No wildcard: a new error has to get a row above.
+        if let Err(error) = &end {
+            errors.insert(match error {
+                QueueWorkError::Queue(_) => 0,
+                QueueWorkError::NoResult => 1,
+                QueueWorkError::EndNotKnown => 2,
+            });
+        }
         let judged = judged(None, end);
         assert!(
             matches!(&judged, Err(DevError::ServeFailed(told))
@@ -178,6 +205,7 @@ fn a_stop_is_clean_only_with_clean_ends_and_no_failure() {
             "{judged:?}"
         );
     }
+    assert_eq!(errors, BTreeSet::from([0, 1, 2]));
 }
 
 #[test]
