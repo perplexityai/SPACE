@@ -559,7 +559,10 @@ impl SandboxManagerService {
                             .await?;
                         super::network_policy::require_start_policy_ref(
                             &existing, &held, reference,
-                        )?;
+                        )
+                        .inspect_err(|refusal| {
+                            self.policy_refresh.after_refusal(refusal, &existing);
+                        })?;
                         compared = Some(super::create_support::ComparedPolicy::of(&existing));
                     }
 

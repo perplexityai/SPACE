@@ -57,6 +57,7 @@ use pplx_space_node_ctl_kubernetes as kubernetes_controller;
 pub mod metrics;
 mod orphan_inventory;
 mod outbound_retry;
+mod pending_refresh;
 #[cfg(feature = "test-hooks")]
 pub mod shutdown_events;
 mod twin_metadata_report;
@@ -229,6 +230,14 @@ const ALLOW_NODE_CTL_REFRESH: &[UdsPeerPrincipal] = &[
     UdsPeerPrincipal::Service(user_names::SPACE_NODEAPI),
     UdsPeerPrincipal::Role(LocalRole::Operator),
 ];
+/// RefreshFacetState's callers: those of [`ALLOW_NODE_CTL_REFRESH`], and
+/// Sandbox Manager for its sandboxes' network policies.
+const ALLOW_NODE_CTL_REFRESH_FACET: &[UdsPeerPrincipal] = &[
+    UdsPeerPrincipal::Root,
+    UdsPeerPrincipal::Service(user_names::SPACE_NODEAPI),
+    UdsPeerPrincipal::Service(user_names::SPACE_SBXMGR),
+    UdsPeerPrincipal::Role(LocalRole::Operator),
+];
 const ALLOW_NODE_CTL_MARK_DIRTY: &[UdsPeerPrincipal] = &[
     UdsPeerPrincipal::Root,
     UdsPeerPrincipal::Service(user_names::SPACE_NODEAPI),
@@ -366,6 +375,8 @@ struct NodeCtlService {
     peer_authorizer: UdsPeerAuthorizer,
     /// Firewall rule delivery, on only for a worker that enables it.
     firewall_rules: Option<firewall_rules::Wake>,
+    /// Sandbox Manager's refreshes waiting in the work queue.
+    pending_refreshes: pending_refresh::PendingRefreshes,
 }
 
 impl NodeCtlService {
@@ -381,16 +392,42 @@ impl NodeCtlService {
             db,
             peer_authorizer: peer_authorizer(),
             firewall_rules,
+            pending_refreshes: pending_refresh::PendingRefreshes::default(),
         }
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(crate) enum WorkItem {
-    TimerTick { next_due_at: i64 },
-    ManualRefresh { refs: Vec<dirty_state::FacetRef> },
+    TimerTick {
+        next_due_at: i64,
+    },
+    ManualRefresh {
+        refs: Vec<dirty_state::FacetRef>,
+        /// Sandbox Manager's ref recorded as waiting, released as the
+        /// worker takes the item.
+        pending: Option<pending_refresh::PendingClaim>,
+    },
     DrainClusterQueue,
     SyncDirty,
+}
+
+impl WorkItem {
+    /// The item as the worker takes it: the ref Sandbox Manager has waiting
+    /// is released before the item runs, so a request during the run
+    /// queues one more pass.
+    fn taken(self) -> Self {
+        match self {
+            Self::ManualRefresh { refs, pending } => {
+                drop(pending);
+                Self::ManualRefresh {
+                    refs,
+                    pending: None,
+                }
+            }
+            work => work,
+        }
+    }
 }
 
 struct ClusterReconcileClaim {
@@ -1162,14 +1199,16 @@ impl NodeCtl for NodeCtlService {
         &self,
         request: Request<RefreshFacetStateRequest>,
     ) -> Result<Response<RefreshFacetStateResponse>, Status> {
-        self.peer_authorizer.authorize_request(
+        let peer = self.peer_authorizer.authorize_request(
             &request,
             "RefreshFacetState",
-            ALLOW_NODE_CTL_REFRESH,
+            ALLOW_NODE_CTL_REFRESH_FACET,
         )?;
-        let refs = request
-            .into_inner()
-            .refs
+        let refs = request.into_inner().refs;
+        if peer.principal() == UdsPeerPrincipal::Service(user_names::SPACE_SBXMGR) {
+            return self.refresh_for_sandbox_manager(refs).await;
+        }
+        let refs = refs
             .into_iter()
             .map(dirty_state::FacetRef::from_proto)
             .collect::<Result<Vec<_>, _>>()
@@ -1191,7 +1230,10 @@ impl NodeCtl for NodeCtlService {
             }
         }
         self.tx
-            .send(WorkItem::ManualRefresh { refs })
+            .send(WorkItem::ManualRefresh {
+                refs,
+                pending: None,
+            })
             .await
             .map_err(|_closed| Status::unavailable("node-ctl worker stopped"))?;
         Ok(Response::new(RefreshFacetStateResponse {}))
@@ -1315,6 +1357,52 @@ impl NodeCtl for NodeCtlService {
     }
 }
 
+impl NodeCtlService {
+    /// Sandbox Manager's refresh: exactly one network-policy ref naming a
+    /// sandbox, refused with `PERMISSION_DENIED` otherwise. The count is
+    /// checked before the ref is converted. A ref already waiting isn't
+    /// queued again; the pass that takes it reads the policy as it is then.
+    async fn refresh_for_sandbox_manager(
+        &self,
+        refs: Vec<ProtoFacetRef>,
+    ) -> Result<Response<RefreshFacetStateResponse>, Status> {
+        let refused = || {
+            Status::permission_denied(
+                "Sandbox Manager may refresh only one network policy ref that names a sandbox",
+            )
+        };
+        let [reference] = <[ProtoFacetRef; 1]>::try_from(refs).map_err(|_count| refused())?;
+        let reference = dirty_state::FacetRef::from_proto(reference)
+            .ok()
+            .filter(pending_refresh::is_sandbox_policy_ref)
+            .ok_or_else(refused)?;
+        facets::validate_refs(std::slice::from_ref(&reference))
+            .map_err(Status::invalid_argument)?;
+        // The ref is recorded as waiting only once a queue slot is held, and
+        // queued in the same step, so no request is answered as already
+        // waiting for an item that a cancelled request never queued. A ref
+        // that is waiting has its item in the queue, not yet taken, so a
+        // pass that reads after this request is already due and the request
+        // is answered without waiting for a slot. The claim after the slot
+        // covers two requests that waited for slots together.
+        if self.pending_refreshes.is_waiting(&reference) {
+            return Ok(Response::new(RefreshFacetStateResponse {}));
+        }
+        let permit = self
+            .tx
+            .reserve()
+            .await
+            .map_err(|_closed| Status::unavailable("node-ctl worker stopped"))?;
+        if let Some(pending) = self.pending_refreshes.claim(reference.clone()) {
+            permit.send(WorkItem::ManualRefresh {
+                refs: vec![reference],
+                pending: Some(pending),
+            });
+        }
+        Ok(Response::new(RefreshFacetStateResponse {}))
+    }
+}
+
 impl NodeCtlWorker {
     async fn run(mut self, shutdown_token: CancellationToken) {
         loop {
@@ -1334,7 +1422,7 @@ impl NodeCtlWorker {
             let Some(work) = work else {
                 break;
             };
-            match work {
+            match work.taken() {
                 WorkItem::TimerTick { next_due_at } => {
                     if let Err(error) = self.mark_next_due(next_due_at) {
                         tracing::warn!(%error, "failed to persist next node-ctl reconciliation time");
@@ -1360,7 +1448,7 @@ impl NodeCtlWorker {
                         () = self.orphan_inventory.observe() => {}
                     }
                 }
-                WorkItem::ManualRefresh { refs } => {
+                WorkItem::ManualRefresh { refs, pending: _ } => {
                     self.run_inbound_reconcile(refs, shutdown_token.child_token())
                         .await;
                     self.run_outbound_sync(

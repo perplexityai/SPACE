@@ -43,6 +43,7 @@ impl SandboxManagerService {
         refuse_reference_on_pool_member(sandbox, "Start")?;
         let held = self.effective_network_policy(sandbox).await?;
         require_start_policy_ref(sandbox, &held, reference)
+            .inspect_err(|refusal| self.policy_refresh.after_refusal(refusal, sandbox))
             .map(|accepted| Some(accepted.to_string()))
     }
 

@@ -242,7 +242,7 @@ fn sandbox_inventory_ref(sandbox_id: String) -> FacetRef {
     }
 }
 
-fn network_policy_sandbox_ref(sandbox_id: SandboxId) -> FacetRef {
+pub(crate) fn network_policy_sandbox_ref(sandbox_id: SandboxId) -> FacetRef {
     FacetRef {
         facet: ReconcileFacet::NetworkPolicy as i32,
         element: Some(facet_ref::Element::NetworkPolicyTarget(

@@ -697,11 +697,14 @@ async fn a_guarded_reuse_compares_its_reference_with_the_policy_it_holds() {
             .unwrap();
         }
         let build = TemplateBuild::new();
-        let fixture = Fixture::new(
+        let mut fixture = Fixture::new(
             conn,
             serving_default(&build, &served, 4),
             FakeNodeManager::default(),
         );
+        let refresh =
+            crate::service::policy_refresh::test_support::Recorder::answering(Some(Ok(())));
+        fixture.service.policy_refresh = refresh.refresh(tokio_util::task::TaskTracker::new());
         let before = fixture.row(&id).unwrap();
         let expected_policy_ref = case
             .reference
@@ -751,6 +754,13 @@ async fn a_guarded_reuse_compares_its_reference_with_the_policy_it_holds() {
             "{}: a reuse writes no policy",
             case.name
         );
+        // Only a mismatch asks node-ctl to refresh the sandbox's policy.
+        let refreshed = if case.accepted {
+            Vec::new()
+        } else {
+            vec![id.parse::<SandboxId>().unwrap()]
+        };
+        assert_eq!(refresh.sent(), refreshed, "{}", case.name);
         if case.accepted {
             let created = result.unwrap_or_else(|error| panic!("{}: {error}", case.name));
             assert!(created.reused_existing, "{}", case.name);
@@ -782,6 +792,65 @@ async fn a_guarded_reuse_compares_its_reference_with_the_policy_it_holds() {
             assert_eq!(after.auto_lifecycle, before.auto_lifecycle, "{}", case.name);
         }
     }
+}
+
+/// A guarded reuse of a sandbox whose override is under local authority
+/// sends no refresh on a mismatch: the row is stored under local authority,
+/// so a cluster write doesn't change it.
+#[tokio::test]
+async fn a_reuse_mismatch_of_a_local_policy_asks_for_no_refresh() {
+    if !enter_isolated_test_process() {
+        return;
+    }
+    let held = policy("held.example.test");
+    let other = policy("other.example.test");
+    let conn = crate::db::test_conn();
+    let id = SandboxId::new().to_string();
+    crate::db::seed_historical_lifecycle_rows(&conn, |conn| {
+        super::create_after_lookup_tests::insert_created_row(
+            conn,
+            &id,
+            SandboxState::Created,
+            BUILD,
+            &SandboxOwner::parse(super::create_after_lookup_tests::OWNER.to_owned()).unwrap(),
+            None,
+        );
+    });
+    crate::db::set_network_policy_fields(&conn, &id, Some(&held), 1, PolicyAuthority::Local)
+        .unwrap();
+    let build = TemplateBuild::new();
+    let mut fixture = Fixture::new(
+        conn,
+        serving_default(&build, &held, 4),
+        FakeNodeManager::default(),
+    );
+    let refresh = crate::service::policy_refresh::test_support::Recorder::answering(Some(Ok(())));
+    fixture.service.policy_refresh = refresh.refresh(tokio_util::task::TaskTracker::new());
+    let reference = EffectiveNetworkPolicyRef::local(
+        EffectiveNetworkPolicyRefScope::Sandbox,
+        &id,
+        network_policy_hash(&other),
+    )
+    .unwrap()
+    .to_string();
+
+    let error = fixture
+        .create(CreateRequest {
+            sandbox_id: Some(id.clone()),
+            network_policy: Some(policy_proto(&other)),
+            network_policy_authority: PolicyAuthority::Local.as_proto_i32(),
+            network_policy_generation: 1,
+            expected_policy_ref: reference,
+            ..create_request()
+        })
+        .await
+        .expect_err("another local policy is a mismatch");
+
+    assert!(
+        pplx_space_sbx_mgr_client::is_policy_ref_mismatch(&error),
+        "{error}"
+    );
+    assert!(refresh.sent().is_empty());
 }
 
 /// A guarded reuse of an inheriting sandbox can wait on Template Manager
