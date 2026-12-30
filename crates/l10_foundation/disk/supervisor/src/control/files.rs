@@ -257,10 +257,19 @@ pub async fn call_with_files(
     let call = async {
         let mut stream = socket::connect(socket, is_server, false).await?;
         // A refusal can be written while the rest is still being sent, so a
-        // failed send does not stand in the answer's way.
+        // send that found the peer gone does not stand in the answer's way.
+        // After another failure both sides could wait for each other.
         let sent = match send_with_files(&mut stream, line, files).await {
             Ok(()) => Ok(()),
-            Err(FilesError::Io(error)) => Err(error),
+            Err(FilesError::Io(error))
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+                ) =>
+            {
+                Err(error)
+            }
+            Err(FilesError::Io(error)) => return Err(ControlError::Io(error)),
             // Refused here with nothing sent, so no answer comes.
             Err(error) => return Err(ControlError::Io(io::Error::other(error))),
         };

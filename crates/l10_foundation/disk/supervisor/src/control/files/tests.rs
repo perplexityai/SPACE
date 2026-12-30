@@ -11,8 +11,8 @@ use tokio::net::UnixStream;
 use crate::control::{ControlError, bind_control};
 
 use super::{
-    FilesError, MAX_FILES, TakeFiles, call_with_files, receive_end, receive_line, send_with_files,
-    serve_files,
+    FilesError, MAX_FILES, MAX_FILES_PER_SEND, TakeFiles, call_with_files, receive_end,
+    receive_line, send_with_files, serve_files,
 };
 
 fn marked(word: &str) -> File {
@@ -232,4 +232,72 @@ async fn a_sender_that_does_not_end_reaches_nothing() {
         .unwrap();
     assert!(answer.is_empty());
     assert_eq!(taken.load(Ordering::SeqCst), 0);
+}
+
+/// Set in the process that may lower its limit of open files.
+const ALONE: &str = "PPLX_SPACE_TEST_ALONE";
+
+/// Runs the test `name` in a process of its own. The system does not hold root
+/// to the limit on files in flight, so root runs it as another user.
+fn alone(name: &str) {
+    use std::os::unix::process::CommandExt as _;
+
+    // Reached through `/proc`, whatever the folders above the binary allow.
+    let mut command = std::process::Command::new("/proc/self/exe");
+    command.args([name, "--exact"]).env(ALONE, "1");
+    if rustix::process::geteuid().is_root() {
+        // That user may be kept out of the temporary directory of root.
+        command.uid(65534).gid(65534).env("TMPDIR", "/tmp");
+    }
+    let ran = command.output().unwrap();
+    let said = String::from_utf8_lossy(&ran.stdout);
+    assert!(
+        ran.status.success() && said.contains("test result: ok. 1 passed;"),
+        "{name} alone: {}\n{said}\n{}",
+        ran.status,
+        String::from_utf8_lossy(&ran.stderr)
+    );
+}
+
+/// The kernel refuses more files once those in flight pass the limit on open
+/// files, here after the first message. The socket stays open and the server
+/// waits for the rest, so no answer is to be waited for.
+#[tokio::test]
+async fn a_send_that_fails_between_messages_ends_the_call() {
+    use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+
+    if std::env::var_os(ALONE).is_none() {
+        return alone("control::files::tests::a_send_that_fails_between_messages_ends_the_call");
+    }
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("hand.sock");
+    let listener = bind_control(&path).unwrap();
+    let file = marked("one");
+    let files = vec![file.as_fd(); MAX_FILES_PER_SEND + 1];
+    let limit = Rlimit {
+        current: Some(MAX_FILES_PER_SEND as u64 - 1),
+        ..getrlimit(Resource::Nofile)
+    };
+    setrlimit(Resource::Nofile, limit).unwrap();
+
+    // The count in flight is of the whole user: another process of it can have
+    // the first message refused too. Such a call is made again.
+    for _ in 0..100 {
+        let answer = call_with_files(&path, None, b"{}\n", &files, LIMIT).await;
+        let (mut server, _) = listener.accept().await.unwrap();
+        let mut arrived = Vec::new();
+        server.read_to_end(&mut arrived).await.unwrap();
+        if arrived.is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            continue;
+        }
+        assert_eq!(arrived, b"{", "the first message and no more");
+        assert!(
+            matches!(&answer, Err(ControlError::Io(error))
+                if error.raw_os_error() == Some(nix::libc::ETOOMANYREFS)),
+            "{answer:?}"
+        );
+        return;
+    }
+    panic!("the first message was never sent");
 }
