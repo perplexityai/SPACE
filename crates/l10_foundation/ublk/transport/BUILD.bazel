@@ -5,9 +5,10 @@ exports_files(
     visibility = ["//bazel:__pkg__"],
 )
 
-# Of the crates of other packages, only the one that ends a device, //crates/l10_foundation/disk/device/end, may use the library. The visibility of lib, unit_test and integration_capability names this package, and that of lib also names that one; Bazel also lets //bazel see them, because the macros _space_rust_library and _space_rust_test of bazel/rust.bzl make them. A target in the package of another crate that names the library does not build.
+# Of the crates of other packages, only the one that ends a device, //crates/l10_foundation/disk/device/end, and the one that serves a disk, //crates/l10_foundation/disk/serve, may use the library. The visibility of lib, unit_test and integration_capability names this package, and that of lib also names those two; Bazel also lets //bazel see them, because the macros _space_rust_library and _space_rust_test of bazel/rust.bzl make them. A target in the package of another crate that names the library does not build.
 # gazelle:rust_visibility //crates/l10_foundation/ublk/transport:__pkg__
 # gazelle:rust_visibility //crates/l10_foundation/disk/device/end:__pkg__
+# gazelle:rust_visibility //crates/l10_foundation/disk/serve:__pkg__
 
 space_rust_library(
     name = "lib",
@@ -57,6 +58,7 @@ space_rust_library(
     edition = "2024",
     visibility = [
         "//crates/l10_foundation/disk/device/end:__pkg__",
+        "//crates/l10_foundation/disk/serve:__pkg__",
         "//crates/l10_foundation/ublk/transport:__pkg__",  # keep
     ],
     deps = [
