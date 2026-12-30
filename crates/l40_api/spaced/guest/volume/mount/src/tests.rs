@@ -22,9 +22,15 @@ const BASE: &str = "/run/space-volumes/0";
 const FIRST: &str = "0191d8c2-7b5a-7c11-9d3e-5a4b3c2d1e0f";
 const SECOND: &str = "0191d8c2-7b5a-7c11-9d3e-5a4b3c2d1e10";
 const VOLUME_ID: &str = "volume-a";
+const VM_RUN_ID: &str = "88888888-0000-4000-8000-000000000001";
 const NO_CHANGE: [Change; 0] = [];
 const NO_MOUNT: [MountEntry; 0] = [];
 const OTHER_DEVICE: DeviceNumber = DeviceNumber { major: 7, minor: 0 };
+
+/// The id of an attachment of these tests, by its number.
+fn attachment(number: u64) -> String {
+    format!("55555555-0000-4000-8000-{number:012x}")
+}
 
 /// A call that changes the guest.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -137,9 +143,11 @@ struct State {
     table_reads: usize,
     changes: Vec<Change>,
     /// What the host says a slot holds, for each slot a test names. Of every
-    /// other slot it says [`VOLUME_ID`] at counter 1, which is what the
+    /// other slot it says [`VOLUME_ID`] of attachment 1, which is what the
     /// requests of these tests name.
     host_says: HashMap<u32, HostSays>,
+    /// The VM the host says it runs; [`VM_RUN_ID`] unless a test names one.
+    host_runs: Option<String>,
     /// The slots the host was asked about, in order.
     asks: Vec<u32>,
     /// The time the host was given with each question.
@@ -397,32 +405,34 @@ impl Fake {
 }
 
 impl SlotHost for Fake {
-    fn slot(&self, slot: u32, left: Option<Duration>) -> HostSays {
+    fn slot(&self, slot: u32, left: Option<Duration>) -> Result<SlotAnswer, NoAnswer> {
         let mut state = self.state();
         state.asks.push(slot);
         state.asked_for.push(left);
+        let vm_run_id = state.host_runs.as_deref().unwrap_or(VM_RUN_ID).to_owned();
         state
             .host_says
             .get(&slot)
             .cloned()
             .unwrap_or_else(|| Ok(Some(holds(VOLUME_ID, 1))))
+            .map(|content| SlotAnswer { vm_run_id, content })
     }
 }
 
 /// The slot holds that volume, and it may be mounted.
-fn holds(volume_id: &str, counter: u64) -> SlotContent {
+fn holds(volume_id: &str, number: u64) -> SlotContent {
     SlotContent {
         volume_id: volume_id.to_owned(),
-        counter,
+        attachment_id: attachment(number),
         state: SlotState::Mountable,
     }
 }
 
 /// The slot holds that volume, and the host is taking it out.
-fn leaving(volume_id: &str, counter: u64) -> SlotContent {
+fn leaving(volume_id: &str, number: u64) -> SlotContent {
     SlotContent {
         state: SlotState::Leaving,
-        ..holds(volume_id, counter)
+        ..holds(volume_id, number)
     }
 }
 
@@ -778,11 +788,11 @@ fn directory_at(path: &str, subpath: &str) -> VolumeMountEntry {
 }
 
 fn mount_of(slot: u32, uuid: &str, entries: Vec<VolumeMountEntry>) -> VolumeMount {
-    mount_at_counter(1, slot, uuid, entries)
+    mount_of_attachment(1, slot, uuid, entries)
 }
 
-fn mount_at_counter(
-    counter: u64,
+fn mount_of_attachment(
+    number: u64,
     slot: u32,
     uuid: &str,
     entries: Vec<VolumeMountEntry>,
@@ -791,7 +801,8 @@ fn mount_at_counter(
         slot,
         filesystem_uuid: uuid.to_owned(),
         volume_id: VOLUME_ID.to_owned(),
-        counter,
+        vm_run_id: VM_RUN_ID.to_owned(),
+        attachment_id: attachment(number),
         entries,
         time_left: None,
     })
@@ -805,7 +816,8 @@ fn mount_within(time: Duration, slot: u32, uuid: &str, path: &str) -> VolumeMoun
         slot,
         filesystem_uuid: uuid.to_owned(),
         volume_id: VOLUME_ID.to_owned(),
-        counter: 1,
+        vm_run_id: VM_RUN_ID.to_owned(),
+        attachment_id: attachment(1),
         entries: vec![root_at(path)],
         time_left: Some(time.try_into().unwrap()),
     })
@@ -849,7 +861,8 @@ fn unmount_request(slot: u32) -> VolumeUnmount {
     validate_unmount_volume(UnmountVolumeRequest {
         slot,
         volume_id: VOLUME_ID.to_owned(),
-        counter: 1,
+        vm_run_id: VM_RUN_ID.to_owned(),
+        attachment_id: attachment(1),
         time_left: None,
     })
     .unwrap()
@@ -861,7 +874,8 @@ fn unmount_within(time: Duration, slot: u32) -> VolumeUnmount {
     validate_unmount_volume(UnmountVolumeRequest {
         slot,
         volume_id: VOLUME_ID.to_owned(),
-        counter: 1,
+        vm_run_id: VM_RUN_ID.to_owned(),
+        attachment_id: attachment(1),
         time_left: Some(time.try_into().unwrap()),
     })
     .unwrap()
@@ -1080,6 +1094,26 @@ fn the_same_mount_again_succeeds_and_changes_nothing() {
 
     assert_eq!(fake.changes(), changes);
     assert_eq!(fake.mount_table(), three_places_table());
+}
+
+/// No request gets here with such a path beside another one: a mount refuses
+/// it before. The step is asked by itself, so that it stays right alone.
+#[test]
+fn a_path_that_shows_the_volume_already_is_not_held_and_the_other_path_is_made() {
+    let (volumes, fake) = guest();
+    let request = mount_of(0, FIRST, vec![root_at(PATH), root_at(MODELS)]);
+
+    let held = volumes
+        .volumes
+        .hold_targets(request.places(), vec![Target::Bound, Target::Missing], 0)
+        .unwrap();
+
+    let held: Vec<(&str, &Path)> = held
+        .iter()
+        .map(|(place, folder)| (place.path().expose(), guest_path(folder).unwrap()))
+        .collect();
+    assert_eq!(held, [(MODELS, Path::new(MODELS))]);
+    assert_eq!(fake.changes(), [make(MODELS)]);
 }
 
 /// A device at the base of its slot is the disk of the slot. A mount that
@@ -1750,8 +1784,8 @@ fn an_unmount_of_another_slot_waits_for_a_mount_in_progress() {
 }
 
 /// What the host can say of slot 0 that takes no call for [`VOLUME_ID`] at
-/// counter 1, and the reason of each. A host at counter 2 is the case of an
-/// older call that comes after a newer one.
+/// attachment 1, and the reason of each. A host at attachment 2 is the case
+/// of an older call that comes after a newer one.
 fn answers_that_take_no_call() -> [(&'static str, HostSays, VolumeFailure); 7] {
     [
         (
@@ -1760,7 +1794,7 @@ fn answers_that_take_no_call() -> [(&'static str, HostSays, VolumeFailure); 7] {
             VolumeFailure::SlotMismatch,
         ),
         (
-            "a newer counter of the volume, leaving",
+            "a newer attachment of the volume, leaving",
             Ok(Some(leaving(VOLUME_ID, 2))),
             VolumeFailure::SlotMismatch,
         ),
@@ -1772,12 +1806,12 @@ fn answers_that_take_no_call() -> [(&'static str, HostSays, VolumeFailure); 7] {
             VolumeFailure::SlotMismatch,
         ),
         (
-            "a newer counter",
+            "a newer attachment",
             Ok(Some(holds(VOLUME_ID, 2))),
             VolumeFailure::SlotMismatch,
         ),
         (
-            "a counter the call is ahead of",
+            "an attachment the call is ahead of",
             Ok(Some(holds(VOLUME_ID, 0))),
             VolumeFailure::SlotMismatch,
         ),
@@ -1815,6 +1849,68 @@ fn a_mount_the_host_does_not_take_reads_nothing_and_changes_nothing() {
         assert_eq!(fake.changes(), NO_CHANGE, "{row}");
         assert_eq!(fake.folders(), Vec::<PathBuf>::new(), "{row}");
     }
+}
+
+/// The host holds the volume and the attachment of the call and runs another
+/// VM than the call means. So does a call that names no VM. The guest does
+/// nothing for it, and says so also when the slot is empty or its volume is
+/// leaving.
+#[test]
+fn a_call_for_another_vm_run_is_refused_by_its_name_and_changes_nothing() {
+    let another = "88888888-0000-4000-8000-000000000002";
+    let mount_for = |run: &str| {
+        validate_mount_volume(MountVolumeRequest {
+            slot: 0,
+            filesystem_uuid: FIRST.to_owned(),
+            volume_id: VOLUME_ID.to_owned(),
+            vm_run_id: run.to_owned(),
+            attachment_id: attachment(1),
+            entries: vec![root_at(PATH)],
+            time_left: None,
+        })
+        .unwrap()
+    };
+    let unmount_for = |run: &str| {
+        validate_unmount_volume(UnmountVolumeRequest {
+            slot: 0,
+            volume_id: VOLUME_ID.to_owned(),
+            vm_run_id: run.to_owned(),
+            attachment_id: attachment(1),
+            time_left: None,
+        })
+        .unwrap()
+    };
+    let rows = [
+        ("the volume of the call", Some(holds(VOLUME_ID, 1))),
+        ("the volume, leaving", Some(leaving(VOLUME_ID, 1))),
+        ("an empty slot", None),
+    ];
+    for run in [another, ""] {
+        for (row, content) in rows.clone() {
+            let (volumes, fake) = guest();
+            assert_eq!(volumes.mount(&write_first()), Ok(()), "{row}");
+            let (mounted, changes, reads) = (fake.mount_table(), fake.changes(), fake.reads());
+            fake.state().host_says.insert(0, Ok(content));
+
+            let mount = volumes.mount(&mount_for(run)).unwrap_err();
+            let unmount = volumes.unmount(&unmount_for(run)).unwrap_err();
+
+            assert_eq!(mount.failure(), VolumeFailure::WrongVm, "{run:?} {row}");
+            assert_eq!(mount.aftermath(), NOT_KNOWN, "{run:?} {row}");
+            assert_eq!(unmount.failure(), VolumeFailure::WrongVm, "{run:?} {row}");
+            assert_eq!(fake.mount_table(), mounted, "{run:?} {row}");
+            assert_eq!(fake.changes(), changes, "{run:?} {row}");
+            assert_eq!(fake.reads(), reads, "{run:?} {row}");
+        }
+    }
+
+    // The VM started again: the calls of the run before are refused.
+    let (volumes, fake) = guest();
+    fake.state().host_runs = Some(another.to_owned());
+    let late = volumes.mount(&write_first()).unwrap_err();
+    assert_eq!(late.failure(), VolumeFailure::WrongVm);
+    assert_eq!(fake.changes(), NO_CHANGE);
+    assert_eq!(volumes.mount(&mount_for(another)), Ok(()));
 }
 
 #[test]
@@ -2053,18 +2149,18 @@ fn a_mount_asks_the_host_only_after_the_unmount_in_progress_of_its_slot() {
     assert_eq!(fake.mount_table(), NO_MOUNT);
 }
 
-/// The refusal of a mount that names the volume and counter of the last
+/// The refusal of a mount that names the volume and attachment of the last
 /// unmount of its slot that was answered "done".
 const UNMOUNTED: &str =
-    "the guest unmounted the volume at this counter; a mount needs a new counter";
+    "the guest unmounted the volume of this attachment; a mount needs a new attachment id";
 
-/// The host can say "mountable" for a counter also after the unmount of that
-/// counter: the unmount came with no "leaving" before it, or the host took
+/// The host can say "mountable" for an attachment also after its own
+/// unmount: the unmount came with no "leaving" before it, or the host took
 /// the "leaving" back. The guest notes the unmount that it answered "done",
-/// so the mount of that counter that comes late is refused: it reads nothing
-/// and mounts nothing. A mount at a new counter is taken.
+/// so the mount of that attachment that comes late is refused: it reads
+/// nothing and mounts nothing. A mount of a new attachment is taken.
 #[test]
-fn a_mount_of_the_counter_of_a_done_unmount_is_refused_while_the_host_says_mountable() {
+fn a_mount_of_the_attachment_of_a_done_unmount_is_refused_while_the_host_says_mountable() {
     let (volumes, fake) = guest();
     assert_eq!(volumes.mount(&three_places()), Ok(()));
     assert_eq!(volumes.unmount(&unmount_request(0)), Ok(()));
@@ -2086,14 +2182,14 @@ fn a_mount_of_the_counter_of_a_done_unmount_is_refused_while_the_host_says_mount
     fake.state()
         .host_says
         .insert(0, Ok(Some(holds(VOLUME_ID, 2))));
-    let newer = mount_at_counter(2, 0, FIRST, vec![root_at(PATH)]);
-    assert_eq!(volumes.mount(&newer), Ok(()), "a new counter");
+    let newer = mount_of_attachment(2, 0, FIRST, vec![root_at(PATH)]);
+    assert_eq!(volumes.mount(&newer), Ok(()), "a new attachment");
     assert_eq!(fake.mount_table(), [entry(BASE, "/"), entry(PATH, "/")]);
 }
 
 /// The note is of one slot, and of an unmount that was answered "done",
 /// also one that found nothing mounted. An unmount of slot 0 keeps no mount
-/// of slot 1 out, also when both calls name one volume and one counter, and
+/// of slot 1 out, also when both calls name one volume and one attachment, and
 /// the unmount of slot 1 then keeps the mount of slot 1 out. An unmount that
 /// failed leaves no note, so the same mount is taken again.
 #[test]
@@ -2198,7 +2294,7 @@ impl<'a> SlowHost<'a> {
 }
 
 impl SlotHost for SlowHost<'_> {
-    fn slot(&self, slot: u32, left: Option<Duration>) -> Result<Option<SlotContent>, NoAnswer> {
+    fn slot(&self, slot: u32, left: Option<Duration>) -> Result<SlotAnswer, NoAnswer> {
         if slot == self.slow_slot {
             self.asked.store(true, Ordering::SeqCst);
             let mut let_go = self.let_go.lock().unwrap_or_else(PoisonError::into_inner);
@@ -2762,7 +2858,7 @@ fn a_slot_with_no_call_in_progress_holds_no_lock() {
     assert_eq!(held(), BTreeSet::new(), "after calls that were refused");
 
     assert_eq!(volumes.unmount(&unmount_request(0)), Ok(()));
-    // A mount of slot 0 at the counter of that unmount is refused, so the
+    // A mount of slot 0 of the attachment of that unmount is refused, so the
     // call that dies and the call after it are of slot 1.
     fake.state().host_says.remove(&1);
     let second = mount_of(1, SECOND, vec![root_at("/mnt/two")]);
@@ -2779,8 +2875,9 @@ fn a_slot_with_no_call_in_progress_holds_no_lock() {
 /// the path leads into the other mount. The call fails and its undo runs.
 /// The bind is under the other mount, so the undo cannot take it off; it
 /// stays, and with it the mount at the base. The answer says that a path was
-/// bound and that the undo is not complete, and the repeat is refused for
-/// the path.
+/// bound and that the undo is not complete. The repeat is refused because
+/// its attachment ended, and a mount of a new attachment is refused for the
+/// path.
 #[test]
 fn a_mount_whose_path_another_mount_hides_right_after_the_bind_is_not_confirmed() {
     let (volumes, fake) = guest();
@@ -2813,7 +2910,14 @@ fn a_mount_whose_path_another_mount_hides_right_after_the_bind_is_not_confirmed(
     );
 
     let repeat = volumes.mount(&write_first()).unwrap_err();
-    assert_eq!(repeat.failure(), VolumeFailure::PathIsMountPoint);
+    assert_eq!(repeat.failure(), VolumeFailure::AttachmentEnded);
+
+    fake.state()
+        .host_says
+        .insert(0, Ok(Some(holds(VOLUME_ID, 2))));
+    let newer = mount_of_attachment(2, 0, FIRST, vec![root_at(PATH)]);
+    let newer = volumes.mount(&newer).unwrap_err();
+    assert_eq!(newer.failure(), VolumeFailure::PathIsMountPoint);
 }
 
 /// Each row is a failure after every test passed and before the device is
@@ -3116,6 +3220,104 @@ fn a_mount_that_fails_after_a_bind_while_the_device_is_held_says_the_undo_is_not
         );
         assert_eq!(error.aftermath(), aftermath(true, false), "{fault:?}");
         assert_eq!(fake.mount_table(), NO_MOUNT, "{fault:?}");
+    }
+}
+
+/// A mount that the guest had to undo ends its attachment, whether the undo
+/// is complete or not, and also when the failure came before the first bind.
+/// The guest refuses that attachment by name though the host still says that
+/// the volume may be mounted: the refused call reads nothing and changes
+/// nothing. It takes the unmount of that attachment, and a mount of a new
+/// one. The old one stays refused after the new one was mounted and
+/// unmounted.
+#[test]
+fn a_mount_of_an_attachment_whose_mount_was_undone_is_refused_and_a_new_attachment_is_taken() {
+    type Arrange = fn(&Fake);
+    let rows: [(&str, Arrange, VolumeMountAftermath); 3] = [
+        (
+            "the undo is complete",
+            |fake| fake.fault(Fault::Bind(PathBuf::from(PATH))),
+            aftermath(true, true),
+        ),
+        (
+            "the undo is not complete",
+            |fake| {
+                fake.fault(Fault::Bind(PathBuf::from(PATH)));
+                fake.fault(Fault::DeviceHeld);
+            },
+            aftermath(true, false),
+        ),
+        (
+            "the failure is before the first bind",
+            |fake| fake.fault(Fault::MountsRead(2)),
+            aftermath(false, true),
+        ),
+    ];
+    let ended = |volumes: &Asked, fake: &Fake, row: &str| {
+        let (changes, reads) = (fake.changes(), fake.reads());
+        let refused = volumes.mount(&write_first()).unwrap_err();
+        assert_eq!(
+            refused.failure().as_str(),
+            "volume-attachment-ended",
+            "{row}"
+        );
+        assert!(refused.message().contains("new attachment id"), "{row}");
+        assert_eq!(refused.aftermath(), NOT_KNOWN, "{row}");
+        assert_eq!(fake.changes(), changes, "{row}");
+        assert_eq!(fake.reads(), reads, "{row}");
+    };
+    for (row, arrange, left) in rows {
+        let (volumes, fake) = guest();
+        arrange(&fake);
+        let undone = volumes.mount(&write_first()).unwrap_err();
+        assert_eq!(undone.failure(), VolumeFailure::MountFailed, "{row}");
+        assert_eq!(undone.aftermath(), left, "{row}");
+        fake.state().faults.clear();
+
+        ended(&volumes, &fake, row);
+        ended(&volumes, &fake, row);
+        assert_eq!(volumes.unmount(&unmount_request(0)), Ok(()), "{row}");
+        ended(&volumes, &fake, row);
+
+        fake.state()
+            .host_says
+            .insert(0, Ok(Some(holds(VOLUME_ID, 2))));
+        let newer = mount_of_attachment(2, 0, FIRST, vec![root_at(PATH)]);
+        assert_eq!(volumes.mount(&newer), Ok(()), "{row}");
+        assert_eq!(
+            fake.mount_table(),
+            [entry(BASE, "/"), entry(PATH, "/")],
+            "{row}"
+        );
+        let newer = validate_unmount_volume(UnmountVolumeRequest {
+            slot: 0,
+            volume_id: VOLUME_ID.to_owned(),
+            vm_run_id: VM_RUN_ID.to_owned(),
+            attachment_id: attachment(2),
+            time_left: None,
+        })
+        .unwrap();
+        assert_eq!(volumes.unmount(&newer), Ok(()), "{row}");
+
+        // A host that names the old attachment again does not bring it back.
+        fake.state().host_says.remove(&0);
+        ended(&volumes, &fake, row);
+        assert_eq!(fake.mount_table(), NO_MOUNT, "{row}");
+    }
+}
+
+/// A mount that failed before the guest mounted the device undid nothing, so
+/// the same attachment may be mounted by the next call.
+#[test]
+fn a_mount_that_failed_before_the_device_was_mounted_does_not_end_its_attachment() {
+    for fault in [Fault::MountsRead(1), Fault::Mount] {
+        let (volumes, fake) = guest();
+        fake.fault(fault.clone());
+        volumes.mount(&write_first()).unwrap_err();
+        assert_eq!(fake.mount_table(), NO_MOUNT, "{fault:?}");
+        fake.state().faults.clear();
+
+        assert_eq!(volumes.mount(&write_first()), Ok(()), "{fault:?}");
     }
 }
 
@@ -4004,7 +4206,7 @@ struct HostBeforeTheBusChanges<'a> {
 }
 
 impl SlotHost for HostBeforeTheBusChanges<'_> {
-    fn slot(&self, slot: u32, left: Option<Duration>) -> HostSays {
+    fn slot(&self, slot: u32, left: Option<Duration>) -> Result<SlotAnswer, NoAnswer> {
         let answer = self.fake.slot(slot, left);
         match self.bus {
             Bus::Stays => {}
@@ -4349,6 +4551,212 @@ fn an_unmount_of_a_slot_whose_disk_is_at_its_base_is_taken_beside_a_disk_with_no
     assert_eq!(fake.mount_table(), [entry_of("/mnt/two", 32, "/", false)]);
 }
 
+/// A disk left the bus, a mount of it stayed, and the bus gives slot 0 the
+/// next disk. The base of the slot does not show that disk alone, so nothing
+/// says that the volume of the call is not the one still mounted. The unmount
+/// is not done, takes off no mount of the disk that left and notes nothing:
+/// the same claim mounts once that mount is gone.
+#[test]
+fn an_unmount_is_not_done_while_a_mount_of_a_disk_off_the_bus_stays() {
+    let rows = [
+        (
+            "the mount is at a path alone",
+            &[(PATH, "vdb")][..],
+            (VolumeFailure::UnmountUnknown, OFF_THE_BUS),
+        ),
+        // The call takes the next disk's mount off the base, so the repeat
+        // finds the disk that left there.
+        (
+            "the next disk covers it at the base of the slot",
+            &[(BASE, "vdb"), (BASE, "vdc")][..],
+            (
+                VolumeFailure::UnmountFailed,
+                "the base of the slot shows another device",
+            ),
+        ),
+    ];
+
+    for (name, mounts, of_the_repeat) in rows {
+        let (volumes, fake) = guest();
+        for (path, disk) in mounts {
+            fake.mounted(path, disk, "/", false);
+        }
+        let left = [fake.mount_table().remove(0)];
+        fake.state().disks.retain(|disk| disk.name != "vdb");
+
+        let of_the_call = (VolumeFailure::UnmountUnknown, OFF_THE_BUS);
+        for (call, told) in [("the call", of_the_call), ("its repeat", of_the_repeat)] {
+            assert_eq!(
+                volumes
+                    .unmount(&unmount_request(0))
+                    .map_err(|error| (error.failure(), error.message())),
+                Err(told),
+                "{name}: {call}"
+            );
+            assert_eq!(fake.mount_table(), left, "{name}: {call}");
+        }
+
+        fake.state().mounts.clear();
+        let next = mount_of(0, SECOND, vec![root_at(PATH)]);
+        assert_eq!(volumes.mount(&next), Ok(()), "{name}");
+    }
+}
+
+/// The controls of the test before. A slot whose base shows its disk is
+/// unmounted while another disk left a mount, and so is the repeat of that
+/// call, which finds no base: the guest noted that it was done.
+#[test]
+fn an_unmount_that_is_done_stays_done_beside_a_mount_of_a_disk_off_the_bus() {
+    let (volumes, fake) = guest();
+    assert_eq!(volumes.mount(&write_first()), Ok(()));
+    fake.mounted("/mnt/two", "vdc", "/", false);
+    fake.state().disks.retain(|disk| disk.name != "vdc");
+
+    for call in ["the call", "its repeat"] {
+        assert_eq!(volumes.unmount(&unmount_request(0)), Ok(()), "{call}");
+        assert_eq!(
+            fake.mount_table(),
+            [entry_of("/mnt/two", 32, "/", false)],
+            "{call}"
+        );
+    }
+}
+
+/// A call that saw the slot's disk at the base can take all off and then
+/// fail. Its repeat finds no base, and ends "all off" also while the mount of
+/// a disk off the bus stays.
+#[test]
+fn an_unmount_that_failed_after_it_saw_its_base_is_done_by_its_repeat() {
+    // The first call reads the table twice: before and after its unmounts.
+    let last_read = |fake: &Fake| Fault::MountsRead(fake.state().table_reads + 2);
+    let rows = [
+        ("the device is held", Some(Fault::DeviceHeld)),
+        ("the device cannot be opened", Some(Fault::DeviceOpen)),
+        ("the last read of the table fails", None),
+    ];
+
+    for (name, fault) in rows {
+        let (volumes, fake) = guest();
+        assert_eq!(volumes.mount(&write_first()), Ok(()), "{name}");
+        fake.mounted("/mnt/two", "vdc", "/", false);
+        fake.state().disks.retain(|disk| disk.name != "vdc");
+        let fault = fault.unwrap_or_else(|| last_read(&fake));
+        fake.fault(fault);
+
+        assert!(volumes.unmount(&unmount_request(0)).is_err(), "{name}");
+        fake.state().faults.clear();
+
+        assert_eq!(volumes.unmount(&unmount_request(0)), Ok(()), "{name}");
+        assert_eq!(
+            fake.mount_table(),
+            [entry_of("/mnt/two", 32, "/", false)],
+            "{name}"
+        );
+    }
+}
+
+/// What a failed call saw at the base does not outlive a later mount. Here
+/// the same claim is mounted again while the bus gives the slot another disk,
+/// whose base is then taken off and which leaves the bus, and the first disk
+/// is the slot's again.
+#[test]
+fn a_mount_drops_what_a_failed_unmount_saw_at_the_base() {
+    let (volumes, fake) = guest();
+    assert_eq!(volumes.mount(&write_first()), Ok(()));
+    fake.fault(Fault::DeviceHeld);
+    assert!(volumes.unmount(&unmount_request(0)).is_err());
+    fake.state().faults.clear();
+
+    fake.state().disks.retain(|disk| disk.name != "vdb");
+    let again = mount_of(0, SECOND, vec![root_at(PATH)]);
+    assert_eq!(volumes.mount(&again), Ok(()));
+    take_off_each_base(&fake);
+    let left = fake.mount_table();
+    fake.state().disks.retain(|disk| disk.name != "vdc");
+    fake.state().disks.push(disk("vdb", 16, "virtio-mmio.1"));
+
+    assert_eq!(
+        volumes
+            .unmount(&unmount_request(0))
+            .map_err(|error| (error.failure(), error.message())),
+        Err((VolumeFailure::UnmountUnknown, OFF_THE_BUS))
+    );
+    assert_eq!(fake.mount_table(), left);
+}
+
+/// A mount that fails before it acts on the mounts leaves what a failed
+/// unmount saw at the base, so the repeat of that unmount is still done beside
+/// a lost mount. A mount call that answers an error has acted.
+#[test]
+fn only_an_act_on_the_mounts_drops_what_a_failed_unmount_saw() {
+    let at_new_path = mount_of(0, FIRST, vec![root_at("/mnt/new")]);
+    let not_done = Err((VolumeFailure::UnmountUnknown, OFF_THE_BUS));
+    for (fault, request, of_the_repeat) in [
+        (Fault::MakeFolder, at_new_path, Ok(())),
+        (Fault::PrivateFolder, write_first(), Ok(())),
+        (Fault::Mount, write_first(), not_done),
+    ] {
+        let (volumes, fake) = guest();
+        assert_eq!(volumes.mount(&write_first()), Ok(()));
+        fake.fault(Fault::DeviceHeld);
+        assert!(volumes.unmount(&unmount_request(0)).is_err());
+        fake.state().faults.clear();
+
+        fake.fault(fault);
+        assert!(volumes.mount(&request).is_err());
+        fake.state().faults.clear();
+        let left = lose_the_disk_of_slot_1(&volumes, &fake);
+
+        assert_eq!(told(&volumes, &unmount_request(0)), of_the_repeat);
+        assert_eq!(fake.mount_table(), left);
+    }
+}
+
+/// The base is mounted already, so the binds are the first act of the mount.
+/// The undo of the failed one takes the base off.
+#[test]
+fn a_failed_bind_on_a_mounted_base_drops_what_a_failed_unmount_saw() {
+    let (volumes, fake) = guest();
+    assert_eq!(volumes.mount(&write_first()), Ok(()));
+    fake.fault(Fault::Busy(PathBuf::from(BASE)));
+    assert!(volumes.unmount(&unmount_request(0)).is_err());
+    fake.state().faults.clear();
+
+    fake.fault(Fault::Bind(PathBuf::from(PATH)));
+    assert!(volumes.mount(&write_first()).is_err());
+    fake.state().faults.clear();
+    let left = lose_the_disk_of_slot_1(&volumes, &fake);
+
+    assert_eq!(
+        told(&volumes, &unmount_request(0)),
+        Err((VolumeFailure::UnmountUnknown, OFF_THE_BUS))
+    );
+    assert_eq!(fake.mount_table(), left);
+}
+
+/// What a failed call saw at the base counts only for the same disk. Here
+/// the slot's disk leaves the bus after that call with a mount of it left.
+#[test]
+fn a_repeat_of_a_failed_unmount_is_not_done_for_another_disk_at_the_slot() {
+    let (volumes, fake) = guest();
+    assert_eq!(volumes.mount(&write_first()), Ok(()));
+    fake.fault(Fault::DeviceHeld);
+    assert!(volumes.unmount(&unmount_request(0)).is_err());
+    fake.state().faults.clear();
+
+    fake.mounted(PATH, "vdb", "/", false);
+    let left = fake.mount_table();
+    fake.state().disks.retain(|disk| disk.name != "vdb");
+
+    assert_eq!(
+        volumes
+            .unmount(&unmount_request(0))
+            .map_err(|error| (error.failure(), error.message())),
+        Err((VolumeFailure::UnmountUnknown, OFF_THE_BUS))
+    );
+    assert_eq!(fake.mount_table(), left);
+}
+
 /// A mount acts on the disk that the bus gives for the slot now. Here the
 /// volume of slot 0 is mounted at a path, and then the bus gives slot 0 the
 /// disk of slot 1, which carries the file system that the request names. A
@@ -4596,4 +5004,323 @@ fn a_pci_address_past_the_highest_value_of_a_part_gives_no_disk() {
         );
         assert_eq!(pci_names("0000:00:00.1", above), [None, None], "{above}");
     }
+}
+
+const REFUSED_BESIDE_A_LEFT_MOUNT: Result<(), (VolumeFailure, &str)> =
+    Err((VolumeFailure::UnmountUnknown, OFF_THE_BUS));
+
+/// The volume of slot 1 is mounted, then its disk leaves the bus. Gives the
+/// two rows that stay.
+fn lose_the_disk_of_slot_1(volumes: &Asked, fake: &Fake) -> Vec<MountEntry> {
+    let before = fake.mount_table().len();
+    let second = mount_of(1, SECOND, vec![root_at("/mnt/two")]);
+    assert_eq!(volumes.mount(&second), Ok(()));
+    fake.state().disks.retain(|disk| disk.name != "vdc");
+    let left = fake.mount_table().split_off(before);
+    assert_eq!(left.len(), 2);
+    left
+}
+
+/// What the caller of an unmount is told.
+fn told(volumes: &Asked, request: &VolumeUnmount) -> Result<(), (VolumeFailure, &'static str)> {
+    volumes
+        .unmount(request)
+        .map_err(|error| (error.failure(), error.message()))
+}
+
+/// The note of a done unmount is of its claim. A newer claim of the slot, with
+/// nothing mounted for it, is not done while a lost mount stays.
+#[test]
+fn a_new_claim_after_a_done_unmount_is_not_done_with_no_base() {
+    let (volumes, fake) = guest();
+    assert_eq!(volumes.mount(&write_first()), Ok(()));
+    let left = lose_the_disk_of_slot_1(&volumes, &fake);
+    assert_eq!(told(&volumes, &unmount_request(0)), Ok(()));
+
+    fake.state()
+        .host_says
+        .insert(0, Ok(Some(holds(VOLUME_ID, 2))));
+    let newer = validate_unmount_volume(UnmountVolumeRequest {
+        slot: 0,
+        volume_id: VOLUME_ID.to_owned(),
+        vm_run_id: VM_RUN_ID.to_owned(),
+        attachment_id: attachment(2),
+        time_left: None,
+    })
+    .unwrap();
+    assert_eq!(told(&volumes, &newer), REFUSED_BESIDE_A_LEFT_MOUNT);
+    assert_eq!(fake.mount_table(), left);
+}
+
+/// A guest that goes on from a snapshot of its memory keeps its notes, and the
+/// host names another run of the VM. An attachment id is of one attachment, so
+/// the notes hold in the new run: an attachment that ended stays ended, and
+/// the repeat of an unmount that was done, or that saw its base and then
+/// failed, is done also beside a mount that a disk off the bus left. A new
+/// attachment is taken.
+#[test]
+fn what_a_guest_noted_of_an_attachment_holds_in_a_new_run_of_its_vm() {
+    const NEW_RUN: &str = "88888888-0000-4000-8000-000000000002";
+    let mount = |number: u64| {
+        validate_mount_volume(MountVolumeRequest {
+            slot: 0,
+            filesystem_uuid: FIRST.to_owned(),
+            volume_id: VOLUME_ID.to_owned(),
+            vm_run_id: NEW_RUN.to_owned(),
+            attachment_id: attachment(number),
+            entries: vec![root_at(PATH)],
+            time_left: None,
+        })
+        .unwrap()
+    };
+    let unmount = validate_unmount_volume(UnmountVolumeRequest {
+        slot: 0,
+        volume_id: VOLUME_ID.to_owned(),
+        vm_run_id: NEW_RUN.to_owned(),
+        attachment_id: attachment(1),
+        time_left: None,
+    })
+    .unwrap();
+    let resumed = |fake: &Fake| {
+        fake.state().faults.clear();
+        fake.state().host_runs = Some(NEW_RUN.to_owned());
+        fake.changes()
+    };
+    let refusal = |mounted: Result<(), MountError>| mounted.map_err(|error| error.failure());
+
+    let (undone, fake) = guest();
+    fake.fault(Fault::Bind(PathBuf::from(PATH)));
+    undone.mount(&write_first()).unwrap_err();
+    let changes = resumed(&fake);
+    let mount_of_undone = refusal(undone.mount(&mount(1)));
+    assert_eq!(fake.changes(), changes);
+
+    let (done, fake) = guest();
+    assert_eq!(done.mount(&write_first()), Ok(()));
+    let left = lose_the_disk_of_slot_1(&done, &fake);
+    assert_eq!(told(&done, &unmount_request(0)), Ok(()));
+    let changes = resumed(&fake);
+    let repeat_of_done = told(&done, &unmount);
+    let mount_of_done = refusal(done.mount(&mount(1)));
+
+    let (failed, busy) = guest();
+    assert_eq!(failed.mount(&write_first()), Ok(()));
+    lose_the_disk_of_slot_1(&failed, &busy);
+    busy.fault(Fault::DeviceHeld);
+    let held = failed.unmount(&unmount_request(0)).unwrap_err();
+    assert_eq!(held.failure(), VolumeFailure::UnmountBusy);
+    resumed(&busy);
+    let repeat_of_failed = told(&failed, &unmount);
+
+    assert_eq!(
+        (
+            ("a mount after an undone one", mount_of_undone),
+            ("the repeat of a done unmount", repeat_of_done),
+            ("a mount after a done unmount", mount_of_done),
+            ("the repeat of a failed unmount", repeat_of_failed),
+        ),
+        (
+            (
+                "a mount after an undone one",
+                Err(VolumeFailure::AttachmentEnded)
+            ),
+            ("the repeat of a done unmount", Ok(())),
+            (
+                "a mount after a done unmount",
+                Err(VolumeFailure::SlotLeaving)
+            ),
+            ("the repeat of a failed unmount", Ok(())),
+        )
+    );
+    assert_eq!(fake.changes(), changes);
+    assert_eq!(fake.mount_table(), left);
+
+    undone
+        .host
+        .state()
+        .host_says
+        .insert(0, Ok(Some(holds(VOLUME_ID, 2))));
+    assert_eq!(undone.mount(&mount(2)), Ok(()), "a new attachment");
+}
+
+/// Only the guest agent starts again, so it keeps no note of the unmount it
+/// did. A lost mount does not say whose volume it shows, so the repeat is
+/// told that this is not known.
+#[test]
+fn a_repeat_after_the_agent_restarted_is_not_known_beside_a_lost_mount() {
+    let (volumes, fake) = guest();
+    assert_eq!(volumes.mount(&write_first()), Ok(()));
+    let left = lose_the_disk_of_slot_1(&volumes, &fake);
+    assert_eq!(told(&volumes, &unmount_request(0)), Ok(()));
+
+    let restarted = Asked::new(fake.clone());
+    let (failure, message) = told(&restarted, &unmount_request(0)).unwrap_err();
+    assert_eq!(
+        (failure.as_str(), message),
+        ("volume-unmount-unknown", OFF_THE_BUS)
+    );
+    assert_eq!(fake.mount_table(), left);
+}
+
+/// The read of the table that looks for a lost mount fails once. It is the
+/// third read of a call that had nothing to take off.
+#[test]
+fn an_unmount_whose_look_for_a_lost_mount_fails_notes_nothing() {
+    for (lost, of_the_repeat) in [(false, Ok(())), (true, REFUSED_BESIDE_A_LEFT_MOUNT)] {
+        let (volumes, fake) = guest();
+        if lost {
+            lose_the_disk_of_slot_1(&volumes, &fake);
+        }
+        let table = fake.mount_table();
+        let before = fake.state().table_reads;
+        fake.fault(Fault::MountsRead(before + 3));
+
+        assert_eq!(
+            told(&volumes, &unmount_request(0)),
+            Err((
+                VolumeFailure::UnmountFailed,
+                "the mount table could not be read"
+            )),
+            "lost: {lost}"
+        );
+        assert_eq!(fake.state().table_reads, before + 3, "lost: {lost}");
+        assert!(volumes.volumes.unmounted().is_empty(), "lost: {lost}");
+
+        assert_eq!(
+            told(&volumes, &unmount_request(0)),
+            of_the_repeat,
+            "lost: {lost}"
+        );
+        assert_eq!(fake.mount_table(), table, "lost: {lost}");
+    }
+}
+
+/// An unmount saw its base and then failed, so the guest keeps its claim and
+/// the device. An unmount of another claim at the slot, with the same device,
+/// is not judged by that. The repeat of the first one still is.
+#[test]
+fn what_a_failed_unmount_saw_at_the_base_does_not_count_for_another_claim() {
+    let (volumes, fake) = guest();
+    assert_eq!(volumes.mount(&write_first()), Ok(()));
+    let left = lose_the_disk_of_slot_1(&volumes, &fake);
+    fake.fault(Fault::DeviceHeld);
+    let first = volumes.unmount(&unmount_request(0)).unwrap_err();
+    assert_eq!(first.failure(), VolumeFailure::UnmountBusy);
+    fake.state().faults.clear();
+
+    fake.state()
+        .host_says
+        .insert(0, Ok(Some(holds("volume-b", 1))));
+    let of_b = validate_unmount_volume(UnmountVolumeRequest {
+        slot: 0,
+        volume_id: "volume-b".to_owned(),
+        vm_run_id: VM_RUN_ID.to_owned(),
+        attachment_id: attachment(1),
+        time_left: None,
+    })
+    .unwrap();
+    assert_eq!(told(&volumes, &of_b), REFUSED_BESIDE_A_LEFT_MOUNT);
+    assert!(volumes.volumes.unmounted().is_empty());
+
+    fake.state()
+        .host_says
+        .insert(0, Ok(Some(holds(VOLUME_ID, 1))));
+    assert_eq!(told(&volumes, &unmount_request(0)), Ok(()));
+    assert_eq!(fake.mount_table(), left);
+}
+
+/// An unmount that is done never saw the slot's disk at the base. A disk
+/// leaves the bus later with its mount. The repeat of the call is still done.
+#[test]
+fn an_unmount_that_is_done_stays_done_when_a_disk_leaves_the_bus_later() {
+    let (volumes, fake) = guest();
+    assert_eq!(told(&volumes, &unmount_request(0)), Ok(()));
+    let left = lose_the_disk_of_slot_1(&volumes, &fake);
+
+    assert_eq!(told(&volumes, &unmount_request(0)), Ok(()));
+    assert_eq!(fake.mount_table(), left);
+}
+
+/// The disk of slot 1 is gone and the disk of slot 0, next to it on the bus,
+/// is not. The mount that the gone disk left is still seen as such.
+#[test]
+fn a_left_mount_is_seen_while_the_disk_of_the_slot_below_is_on_the_bus() {
+    let (volumes, fake) = guest();
+    fake.mounted("/mnt/two", "vdc", "/", false);
+    fake.state().disks.retain(|disk| disk.name != "vdc");
+
+    assert_eq!(
+        told(&volumes, &unmount_request(0)),
+        REFUSED_BESIDE_A_LEFT_MOUNT
+    );
+    assert_eq!(fake.mount_table(), [entry_of("/mnt/two", 32, "/", false)]);
+}
+
+/// The time of a call is the caller's, neither more nor less. A mount holds its
+/// slot and the guest; a mount of that slot, an unmount of it and a check each
+/// come with half a second. Each answers "out of time" not before that and not
+/// after three times that.
+#[test]
+fn a_call_out_of_time_ends_at_its_time_and_not_at_a_multiple_of_it() {
+    let (volumes, fake) = guest();
+    let volumes = &volumes;
+    fake.hold_mount_calls();
+    let time = Duration::from_millis(500);
+    let late_mount = mount_within(time, 0, FIRST, "/mnt/late");
+    let late_unmount = unmount_within(time, 0);
+    let late_check = check_within(time, "/mnt/late");
+
+    std::thread::scope(|scope| {
+        let first = scope.spawn(|| volumes.mount(&three_places()));
+        let first_held = fake.a_mount_call_is_held();
+        // The three late calls run on their own thread, so a call that
+        // waits with no limit is seen here and let go, and does not hang the
+        // test.
+        let late = scope.spawn(|| {
+            let timed = |call: &dyn Fn() -> Result<(), VolumeFailure>| {
+                let from = Instant::now();
+                let answer = call();
+                (answer, from.elapsed())
+            };
+            [
+                (
+                    "mount",
+                    timed(&|| volumes.mount(&late_mount).map_err(|error| error.failure())),
+                ),
+                (
+                    "unmount",
+                    timed(&|| {
+                        volumes
+                            .unmount(&late_unmount)
+                            .map_err(|error| error.failure())
+                    }),
+                ),
+                (
+                    "check",
+                    timed(&|| volumes.check(&late_check).map_err(|error| error.failure())),
+                ),
+            ]
+        });
+        let all_ended = came_true(time * 12, || late.is_finished());
+        fake.let_mount_calls_go();
+        let answers = late.join().expect("the late calls ended");
+
+        assert!(
+            all_ended,
+            "a late call had not answered at twelve times its time, with the first mount still held"
+        );
+        assert!(first_held, "the first mount did not reach its mount call");
+        for (call, (answer, took)) in answers {
+            assert_eq!(answer, Err(VolumeFailure::DeadlineExceeded), "{call}");
+            assert!(
+                took >= time,
+                "{call} gave up after {took:?}, before {time:?}"
+            );
+            assert!(
+                took < time * 3,
+                "{call} waited {took:?}, its time was {time:?}"
+            );
+        }
+        assert_eq!(first.join().ok(), Some(Ok(())), "the mount in progress");
+    });
 }

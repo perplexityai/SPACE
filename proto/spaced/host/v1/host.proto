@@ -5,6 +5,7 @@ import "google/protobuf/duration.proto";
 import "google/protobuf/timestamp.proto";
 import "spaced/operations/v1/operations.proto";
 import "spaced/update/v1/update.proto";
+import "spaced/volumes/v1/volumes.proto";
 
 // Only sandbox-manager authorizes operations; this listener executes its fenced
 // instructions under the existing root/sandbox-manager UDS authorization.
@@ -84,6 +85,19 @@ service Filesystem {
   rpc EnableFileChanges(space.spaced.operations.v1.EnableFileChangesRequest) returns (space.spaced.operations.v1.EnableFileChangesResponse);
   rpc DisableFileChanges(space.spaced.operations.v1.DisableFileChangesRequest) returns (space.spaced.operations.v1.DisableFileChangesResponse);
   rpc GetModifiedFiles(space.spaced.operations.v1.GetModifiedFilesRequest) returns (space.spaced.operations.v1.GetModifiedFilesResponse);
+}
+
+// Mounts the block device of a disk slot in the guest and takes it out. Each
+// call is forwarded once, unchanged, to the guest's `Volumes` service, and the
+// guest's answer comes back with its `space-error-reason`. The host sends a
+// call only to a guest that advertises GUEST_OPERATION_VOLUME_MOUNT and whose
+// image is qualified for it; any other guest is refused with
+// FAILED_PRECONDITION before dispatch.
+service Volumes {
+  // Changes nothing in the guest.
+  rpc CheckMount(space.spaced.volumes.v1.CheckVolumeMountRequest) returns (space.spaced.volumes.v1.CheckVolumeMountResponse);
+  rpc Mount(space.spaced.volumes.v1.MountVolumeRequest) returns (space.spaced.volumes.v1.MountVolumeResponse);
+  rpc Unmount(space.spaced.volumes.v1.UnmountVolumeRequest) returns (space.spaced.volumes.v1.UnmountVolumeResponse);
 }
 
 message PingRequest {}

@@ -50,7 +50,8 @@ where
         let path = request.uri().path();
         let customer = path.starts_with("/space.spaced.host.v1.Process/")
             || path.starts_with("/space.spaced.host.v1.Filesystem/")
-            || path.starts_with("/space.spaced.host.v1.Networking/");
+            || path.starts_with("/space.spaced.host.v1.Networking/")
+            || path.starts_with("/space.spaced.host.v1.Volumes/");
         let mut budget = pplx_space_common_grpc::GrpcRetryContext::none();
         if customer && let Some(timeout) = request.headers().get("grpc-timeout") {
             let mut headers = http::HeaderMap::new();

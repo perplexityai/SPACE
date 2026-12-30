@@ -16,22 +16,25 @@ use pplx_space_spaced_guest_protocol::proto::bridge_guest::volumes_client::Volum
 use pplx_space_spaced_guest_protocol::proto::bridge_guest::volumes_server::Volumes as _;
 use pplx_space_spaced_guest_protocol::proto::platform::GuestOperation;
 use pplx_space_spaced_guest_protocol::proto::volumes::{
-    CheckVolumeMountRequest, MountVolumeRequest, UnmountVolumeRequest, VolumeAccess,
-    VolumeMountEntry, VolumeOwner, VolumeSlotContent, VolumeSlotState,
+    CheckVolumeMountRequest, MountVolumeRequest, UnmountVolumeRequest, UnmountVolumeResponse,
+    VolumeAccess, VolumeMountEntry, VolumeOwner, VolumeSlotContent, VolumeSlotState,
 };
 use pplx_space_spaced_guest_protocol::{VolumeFailure, VolumeMountAftermath};
-use pplx_space_spaced_guest_server::{GuestVolumes, SpacedGuestServiceConfig};
+use pplx_space_spaced_guest_server::{GuestVolumes, SpacedGuestService, SpacedGuestServiceConfig};
 use pplx_space_spaced_guest_volume_mount::{
     DeviceNumber, Found, MountEntry, UnmountError, VirtioDisk, VolumeSystem,
 };
+use prost::Message as _;
 use tokio_util::sync::CancellationToken;
+use tonic::codec::{Codec, DecodeBuf, Decoder, EncodeBuf, Encoder};
 use tonic::{Code, Status};
 use uuid::Uuid;
 
 use crate::guest_meta::duration_from_millis;
 use crate::guest_service::{
-    BridgeHostCall, HostVolumeSlots, NEVER_ANSWERED, connect_uds, create_guest_service_with,
-    create_ready_guest_service_with, start_mock_bridge_host, start_mock_bridge_host_with_slots,
+    AWAY_TWICE, BridgeHostCall, HostVolumeSlots, NEVER_ANSWERED, NEVER_ANSWERED_HOLD, NO_VM_NAMED,
+    VM_RUN_ID, connect_uds, create_guest_service_with, create_ready_guest_service_with,
+    start_mock_bridge_host, start_mock_bridge_host_with_slots,
 };
 
 const FILESYSTEM: &str = "6f1f3c52-7d0b-4a8e-9a55-0d6f5a0c1b2e";
@@ -49,6 +52,10 @@ const BASE: &str = "/run/space-volumes/0";
 
 /// The most volume calls the guest runs at one time.
 const VOLUME_CALLS_AT_ONE_TIME: u32 = 8;
+
+/// The most calls to the host that the guest runs at one time, without its
+/// questions about volume slots.
+const HOST_CALLS_AT_ONE_TIME: usize = 32;
 
 /// The longest that the fake system holds a call. A test that passes lets
 /// the call go long before. A test that fails may let nothing go, and the
@@ -322,10 +329,11 @@ impl VolumeSystem for FakeSystem {
 }
 
 /// A ready guest on a bridge socket, with the given volume mounts. Its host
-/// holds [`VOLUME_ID`] at counter 1 in slot 0, which is what the requests of
+/// holds [`VOLUME_ID`] of attachment 1 in slot 0, which is what the requests of
 /// these tests name, until a test changes `host_slots`.
 struct Guest {
     channel: tonic::transport::Channel,
+    agent: SpacedGuestService,
     shutdown: CancellationToken,
     service: tokio::task::JoinHandle<()>,
     host: tokio::task::JoinHandle<()>,
@@ -376,9 +384,11 @@ impl Guest {
         };
         let (service, shutdown) =
             create_ready_guest_service_with(host_socket, None, Some(guest_socket.clone()), adjust);
+        let agent = service.clone();
         let service = tokio::spawn(async move { service.run().await.expect("service stopped") });
         Self {
             channel: connect_uds(guest_socket).await,
+            agent,
             shutdown,
             service,
             host,
@@ -485,7 +495,8 @@ fn mount_request(path: &str, access: VolumeAccess) -> MountVolumeRequest {
         slot: 0,
         filesystem_uuid: FILESYSTEM.into(),
         volume_id: VOLUME_ID.into(),
-        counter: 1,
+        vm_run_id: VM_RUN_ID.into(),
+        attachment_id: attachment(1),
         entries: vec![VolumeMountEntry {
             path: path.into(),
             subpath: None,
@@ -499,25 +510,31 @@ fn unmount_request() -> UnmountVolumeRequest {
     UnmountVolumeRequest {
         slot: 0,
         volume_id: VOLUME_ID.into(),
-        counter: 1,
+        vm_run_id: VM_RUN_ID.into(),
+        attachment_id: attachment(1),
         time_left: None,
     }
 }
 
+/// The id of an attachment of these tests, by its number.
+fn attachment(number: u64) -> String {
+    format!("55555555-0000-4000-8000-{number:012x}")
+}
+
 /// The slot holds that volume, and it may be mounted.
-fn slot_content(volume_id: &str, counter: u64) -> VolumeSlotContent {
+fn slot_content(volume_id: &str, number: u64) -> VolumeSlotContent {
     VolumeSlotContent {
         volume_id: volume_id.into(),
-        counter,
+        attachment_id: attachment(number),
         state: VolumeSlotState::Mountable as i32,
     }
 }
 
 /// The slot holds that volume, and the host is taking it out.
-fn leaving_content(volume_id: &str, counter: u64) -> VolumeSlotContent {
+fn leaving_content(volume_id: &str, number: u64) -> VolumeSlotContent {
     VolumeSlotContent {
         state: VolumeSlotState::Leaving as i32,
-        ..slot_content(volume_id, counter)
+        ..slot_content(volume_id, number)
     }
 }
 
@@ -636,18 +653,19 @@ async fn each_mount_and_unmount_asks_the_host_for_the_slot_of_the_call() {
     guest.stop().await;
 }
 
-/// The calls name [`VOLUME_ID`] at counter 1. A host that holds anything else
+/// The calls name [`VOLUME_ID`] of attachment 1. A host that holds anything else
 /// in the slot takes neither a mount nor an unmount, and the guest calls no
-/// system for them. A host at counter 2 is the case of an older call that
+/// system for them. A host at attachment 2 is the case of an older call that
 /// comes after a newer one.
 #[tokio::test]
-async fn a_call_for_another_volume_or_counter_than_the_host_holds_is_refused_and_calls_no_system() {
+async fn a_call_for_another_volume_or_attachment_than_the_host_holds_is_refused_and_calls_no_system()
+ {
     let rows = [
         ("an empty slot", None),
         ("another volume", Some(slot_content("volume-b", 1))),
-        ("a newer counter", Some(slot_content(VOLUME_ID, 2))),
+        ("a newer attachment", Some(slot_content(VOLUME_ID, 2))),
         (
-            "a counter the call is ahead of",
+            "an attachment the call is ahead of",
             Some(slot_content(VOLUME_ID, 0)),
         ),
     ];
@@ -716,6 +734,156 @@ async fn an_unmount_the_host_does_not_take_leaves_every_mount() {
     assert_eq!(system.mounts(), mounted);
     assert_eq!(mounted.len(), 2);
     assert_eq!(system.all_calls(), calls);
+    guest.stop().await;
+}
+
+/// An unmount in the forms before this one. They name a path, and the later
+/// of them a volume and a counter, where this form names the attachment.
+#[derive(Clone, PartialEq, prost::Message)]
+struct OlderUnmount {
+    #[prost(uint32, tag = "1")]
+    slot: u32,
+    #[prost(string, tag = "2")]
+    path: String,
+    #[prost(string, tag = "3")]
+    volume_id: String,
+    #[prost(uint64, tag = "4")]
+    counter: u64,
+    #[prost(string, tag = "6")]
+    vm_run_id: String,
+}
+
+/// Puts an [`OlderUnmount`] on the connection as an older caller does, so the
+/// guest gets the fields that this form no longer has.
+#[derive(Clone, Copy, Default)]
+struct OlderCaller;
+
+impl Codec for OlderCaller {
+    type Encode = OlderUnmount;
+    type Decode = UnmountVolumeResponse;
+    type Encoder = Self;
+    type Decoder = Self;
+
+    fn encoder(&mut self) -> Self {
+        *self
+    }
+
+    fn decoder(&mut self) -> Self {
+        *self
+    }
+}
+
+impl Encoder for OlderCaller {
+    type Item = OlderUnmount;
+    type Error = Status;
+
+    fn encode(&mut self, unmount: OlderUnmount, to: &mut EncodeBuf<'_>) -> Result<(), Status> {
+        unmount
+            .encode(to)
+            .map_err(|error| Status::internal(error.to_string()))
+    }
+}
+
+impl Decoder for OlderCaller {
+    type Item = UnmountVolumeResponse;
+    type Error = Status;
+
+    fn decode(&mut self, from: &mut DecodeBuf<'_>) -> Result<Option<Self::Item>, Status> {
+        UnmountVolumeResponse::decode(from)
+            .map(Some)
+            .map_err(|error| Status::internal(error.to_string()))
+    }
+}
+
+/// An unmount of an older form says by a path or a counter what it means, and
+/// the guest reads neither. It must not take such a call as an unmount of
+/// what the slot holds now: it refuses the call by what it does not name, and
+/// asks no host, calls no system and leaves every mount. The mounts are the
+/// ones an unmount can take off: the same slot is unmounted after that by a
+/// call of this form.
+#[tokio::test]
+async fn an_unmount_of_an_older_form_with_a_path_is_refused_by_name_and_leaves_every_mount() {
+    let system = FakeSystem::default();
+    let guest = Guest::start(Some(GuestVolumes::new(system.clone()))).await;
+    guest
+        .volumes()
+        .mount(mount_request("/data", VolumeAccess::Write))
+        .await
+        .expect("mount answer");
+    system
+        .state()
+        .add_mount(Path::new("/other"), ROOT, Path::new("/"));
+    let mounted = system.mounts();
+    assert_eq!(mounted.len(), 3);
+    let calls = system.all_calls();
+    let older = |path: &str, volume_id: &str, counter: u64, vm_run_id: &str| OlderUnmount {
+        slot: 0,
+        path: path.to_owned(),
+        volume_id: volume_id.to_owned(),
+        counter,
+        vm_run_id: vm_run_id.to_owned(),
+    };
+    let rows = [
+        (
+            "the path of the volume",
+            older("/data", VOLUME_ID, 1, ""),
+            VolumeFailure::AttachmentIdInvalid,
+        ),
+        (
+            "the path of another mount",
+            older("/other", VOLUME_ID, 1, ""),
+            VolumeFailure::AttachmentIdInvalid,
+        ),
+        (
+            "a volume that was in the slot before",
+            older("/data", "volume-b", 1, ""),
+            VolumeFailure::AttachmentIdInvalid,
+        ),
+        (
+            "the VM that runs, and a counter",
+            older("/data", VOLUME_ID, 1, VM_RUN_ID),
+            VolumeFailure::AttachmentIdInvalid,
+        ),
+        (
+            "the VM that runs, and no volume",
+            older("/data", "", 0, VM_RUN_ID),
+            VolumeFailure::VolumeIdInvalid,
+        ),
+    ];
+
+    for (row, unmount, expected) in rows {
+        let mut caller = tonic::client::Grpc::new(guest.channel.clone());
+        caller.ready().await.expect("connection to the guest");
+        let answer = caller
+            .unary(
+                tonic::Request::new(unmount),
+                "/space.spaced.bridge.guest.v1.Volumes/Unmount"
+                    .parse()
+                    .expect("path of the call"),
+                OlderCaller,
+            )
+            .await;
+
+        assert_eq!(system.mounts(), mounted, "{row}");
+        assert_eq!(system.all_calls(), calls, "{row}");
+        let status = answer.expect_err(row);
+        assert_eq!(VolumeFailure::from_status(&status), Some(expected), "{row}");
+        assert_eq!(status.code(), Code::InvalidArgument, "{row}");
+    }
+    assert_eq!(guest.asked_slots(), [0], "only the mount asked");
+
+    guest
+        .volumes()
+        .unmount(unmount_request())
+        .await
+        .expect("an unmount of this form");
+    assert_eq!(
+        system.mounts(),
+        [MountEntry {
+            device: ROOT,
+            ..mount_entry("/other", "/")
+        }]
+    );
     guest.stop().await;
 }
 
@@ -989,6 +1157,75 @@ async fn a_question_cut_at_the_time_of_the_call_drops_its_connection() {
     guest.stop().await;
 }
 
+/// The other calls to the host fill their bound, and the host answers none of
+/// them. The guest still asks what a slot holds, so it takes a mount and an
+/// unmount.
+#[tokio::test]
+async fn a_slot_question_is_asked_while_the_other_calls_to_the_host_fill_their_bound() {
+    let guest = Guest::start(Some(GuestVolumes::new(FakeSystem::default()))).await;
+    let never_answered =
+        Duration::try_from(NEVER_ANSWERED_HOLD).expect("a time that is not negative");
+    let held: Vec<_> = (0..HOST_CALLS_AT_ONE_TIME)
+        .map(|_| {
+            let agent = guest.agent.clone();
+            tokio::spawn(async move { agent.request_host_active_for(never_answered).await })
+        })
+        .collect();
+    wait_until("the host has each call", || {
+        guest.host_calls.lock().expect("host calls lock").len() == HOST_CALLS_AT_ONE_TIME
+    })
+    .await;
+    let over = guest
+        .agent
+        .request_host_active_for(Duration::from_secs(1))
+        .await
+        .expect_err("a call over the bound");
+    assert_eq!(over.code(), Code::ResourceExhausted);
+
+    guest
+        .volumes()
+        .mount(mount_request("/data", VolumeAccess::Write))
+        .await
+        .expect("the mount");
+    guest
+        .volumes()
+        .unmount(unmount_request())
+        .await
+        .expect("the unmount");
+
+    assert_eq!(guest.asked_slots(), [0, 0]);
+    assert!(
+        held.iter().all(|call| !call.is_finished()),
+        "the bound was not full for the whole test"
+    );
+    for call in held {
+        call.abort();
+    }
+    guest.stop().await;
+}
+
+/// The server behind the host is away for a moment when it restarts. The
+/// guest asks again inside the time of its call, and the mount goes through.
+#[tokio::test]
+async fn a_host_that_is_away_for_a_moment_is_asked_again() {
+    let system = FakeSystem::default();
+    let guest = Guest::start(Some(GuestVolumes::new(system))).await;
+    guest.host_holds(0, Some(slot_content(AWAY_TWICE, 1)));
+
+    guest
+        .volumes()
+        .mount(MountVolumeRequest {
+            volume_id: AWAY_TWICE.into(),
+            time_left: Some(duration_from_millis(9_000)),
+            ..mount_request("/data", VolumeAccess::Write)
+        })
+        .await
+        .expect("a mount asked again");
+
+    assert_eq!(guest.asked_slots(), [0, 0, 0]);
+    guest.stop().await;
+}
+
 /// A check reads the accounts of the guest in its turn too: one whose time
 /// ends before that says so, also in a guest that has no default user.
 #[tokio::test]
@@ -1219,7 +1456,7 @@ async fn a_mount_that_waits_for_the_unmount_of_its_claim_is_refused_and_mounts_n
     assert_eq!(status.code(), Code::FailedPrecondition);
     assert_eq!(
         status.message(),
-        "the guest unmounted the volume at this counter; a mount needs a new counter"
+        "the guest unmounted the volume of this attachment; a mount needs a new attachment id"
     );
     assert_eq!(VolumeMountAftermath::from_status(&status), NOT_KNOWN);
     assert_eq!(guest.asked_slots(), [0, 0, 0]);
@@ -1267,7 +1504,7 @@ async fn a_volume_that_is_leaving_its_slot_is_unmounted_also_twice_and_is_not_mo
     guest.stop().await;
 }
 
-/// A host that names the volume and the counter and does not say whether
+/// A host that names the volume and the attachment and does not say whether
 /// the volume may be mounted, or says it with a word this guest does not
 /// know, gave no answer: the guest takes neither call and calls no system.
 #[tokio::test]
@@ -1310,6 +1547,44 @@ async fn a_host_that_does_not_say_whether_the_volume_may_be_mounted_gave_no_answ
         assert_eq!(system.all_calls(), 0, "{row}");
         guest.stop().await;
     }
+}
+
+/// A host that does not name the VM it runs, as one from before that field,
+/// gave no answer, whatever it says of the slot.
+#[tokio::test]
+async fn a_host_that_names_no_vm_run_gave_no_answer() {
+    let system = FakeSystem::default();
+    let guest = Guest::start(Some(GuestVolumes::new(system.clone()))).await;
+    guest.host_holds(0, Some(slot_content(NO_VM_NAMED, 1)));
+
+    let mount = guest
+        .volumes()
+        .mount(MountVolumeRequest {
+            volume_id: NO_VM_NAMED.into(),
+            vm_run_id: String::new(),
+            ..mount_request("/data", VolumeAccess::Write)
+        })
+        .await
+        .expect_err("a mount");
+    let unmount = guest
+        .volumes()
+        .unmount(UnmountVolumeRequest {
+            volume_id: NO_VM_NAMED.into(),
+            vm_run_id: String::new(),
+            ..unmount_request()
+        })
+        .await
+        .expect_err("an unmount");
+
+    for status in [mount, unmount] {
+        assert_eq!(
+            VolumeFailure::from_status(&status),
+            Some(VolumeFailure::SlotUnconfirmed)
+        );
+        assert_eq!(status.code(), Code::Aborted);
+    }
+    assert_eq!(system.all_calls(), 0);
+    guest.stop().await;
 }
 
 #[tokio::test]
@@ -1361,23 +1636,23 @@ async fn a_protected_path_is_refused_before_any_system_call() {
     guest.stop().await;
 }
 
-/// Each row is a call that does not say which volume it is for, or at which
-/// counter value.
+/// Each row is a call that does not say which volume it is for, or which
+/// attachment.
 #[tokio::test]
-async fn a_call_that_names_no_volume_or_no_counter_is_refused_before_any_system_call() {
+async fn a_call_that_names_no_volume_or_no_attachment_is_refused_before_any_system_call() {
     let system = FakeSystem::default();
     let guest = Guest::start(Some(GuestVolumes::new(system.clone()))).await;
     let rows = [
-        ("", 1, VolumeFailure::VolumeIdInvalid),
-        (VOLUME_ID, 0, VolumeFailure::CounterInvalid),
+        ("", attachment(1), VolumeFailure::VolumeIdInvalid),
+        (VOLUME_ID, String::new(), VolumeFailure::AttachmentIdInvalid),
     ];
 
-    for (volume_id, counter, expected) in rows {
+    for (volume_id, attachment_id, expected) in rows {
         let mount = guest
             .volumes()
             .mount(MountVolumeRequest {
                 volume_id: volume_id.into(),
-                counter,
+                attachment_id: attachment_id.clone(),
                 ..mount_request("/data", VolumeAccess::Write)
             })
             .await
@@ -1386,7 +1661,7 @@ async fn a_call_that_names_no_volume_or_no_counter_is_refused_before_any_system_
             .volumes()
             .unmount(UnmountVolumeRequest {
                 volume_id: volume_id.into(),
-                counter,
+                attachment_id: attachment_id.clone(),
                 ..unmount_request()
             })
             .await
@@ -1431,6 +1706,37 @@ async fn a_guest_that_is_not_ready_refuses_and_calls_no_system() {
         .expect_err("a guest that is not ready refuses");
     assert_eq!(status.message(), "guest_not_ready");
     assert_eq!(system.all_calls(), 0);
+}
+
+/// A Linux guest that is given no other volumes serves the calls. The host
+/// says that the slot is empty, so the calls are refused on that answer and
+/// touch no mount of the machine that runs the test.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_linux_guest_serves_the_volume_calls_by_default() {
+    let guest = Guest::start_with(|_| {}).await;
+    guest.host_holds(0, None);
+
+    let mount = guest
+        .volumes()
+        .mount(mount_request("/data", VolumeAccess::Write))
+        .await
+        .expect_err("the slot is empty");
+    let unmount = guest
+        .volumes()
+        .unmount(unmount_request())
+        .await
+        .expect_err("the slot is empty");
+
+    for status in [mount, unmount] {
+        assert_eq!(
+            VolumeFailure::from_status(&status),
+            Some(VolumeFailure::SlotMismatch),
+            "{status:?}"
+        );
+    }
+    assert_eq!(guest.asked_slots(), [0, 0]);
+    guest.stop().await;
 }
 
 #[tokio::test]

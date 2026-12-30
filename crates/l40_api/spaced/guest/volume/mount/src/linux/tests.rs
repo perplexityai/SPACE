@@ -8,7 +8,7 @@ use pplx_space_spaced_guest_protocol::validate_unmount_volume;
 use tempfile::TempDir;
 
 use super::*;
-use crate::{NoAnswer, SlotContent, SlotHost, SlotState, Volumes};
+use crate::{NoAnswer, SlotAnswer, SlotContent, SlotHost, SlotState, Volumes};
 
 const UUID: &str = "0191d8c2-7b5a-7c11-9d3e-5a4b3c2d1e0f";
 /// A user and a group that no test runs as.
@@ -800,6 +800,15 @@ fn a_subpath_through_a_link_or_a_file_is_not_a_directory_of_the_volume() {
     assert_eq!(error.kind(), io::ErrorKind::InvalidData);
 }
 
+/// "Not a directory" would blame the path of the request for it.
+#[test]
+fn a_directory_of_a_volume_that_goes_away_during_the_walk_is_an_error() {
+    let error = held_or_made(Walk::Absent).unwrap_err();
+
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(error.to_string(), "a directory of the subpath went away");
+}
+
 /// The caller removes what the call made, so the list is filled also when
 /// the call fails.
 #[test]
@@ -1365,16 +1374,15 @@ impl VolumeSystem for GuestWithATableFile {
 struct HoldsTheVolume;
 
 impl SlotHost for HoldsTheVolume {
-    fn slot(
-        &self,
-        _slot: u32,
-        _: Option<std::time::Duration>,
-    ) -> Result<Option<SlotContent>, NoAnswer> {
-        Ok(Some(SlotContent {
-            volume_id: "volume-a".to_owned(),
-            counter: 1,
-            state: SlotState::Mountable,
-        }))
+    fn slot(&self, _slot: u32, _: Option<std::time::Duration>) -> Result<SlotAnswer, NoAnswer> {
+        Ok(SlotAnswer {
+            vm_run_id: "run-a".to_owned(),
+            content: Some(SlotContent {
+                volume_id: "volume-a".to_owned(),
+                attachment_id: "attachment-a".to_owned(),
+                state: SlotState::Mountable,
+            }),
+        })
     }
 }
 
@@ -1398,7 +1406,8 @@ fn an_unmount_reads_past_a_path_of_another_device_that_is_not_text_and_leaves_it
     let request = validate_unmount_volume(UnmountVolumeRequest {
         slot: 0,
         volume_id: "volume-a".to_owned(),
-        counter: 1,
+        vm_run_id: "run-a".to_owned(),
+        attachment_id: "attachment-a".to_owned(),
         time_left: None,
     })
     .unwrap();

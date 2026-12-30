@@ -10,6 +10,7 @@ space_rust_library(
         "src/meta.rs",
         "src/networking.rs",
         "src/process.rs",
+        "src/volumes.rs",
     ],
     aliases = {
         "//crates/l10_foundation/pii:lib": "pplx_space_pii",
@@ -53,6 +54,7 @@ space_rust_test(
         "src/networking.rs",
         "src/process.rs",
         "src/tests.rs",
+        "src/volumes.rs",
     ],
     aliases = {
         "//crates/l10_foundation/pii:lib": "pplx_space_pii",

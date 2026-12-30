@@ -141,23 +141,29 @@ pub enum VolumeFailure {
     FilesystemUuidInvalid,
     /// The volume id is missing, too long, or not visible ASCII.
     VolumeIdInvalid,
-    /// The counter is missing or zero.
-    CounterInvalid,
+    /// The attachment id is missing, too long, or not visible ASCII.
+    AttachmentIdInvalid,
     /// The time a call may wait for its turn is zero, negative or no
     /// duration.
     TimeLeftInvalid,
     /// The host did not say what is in the slot. Nothing changed in the
     /// guest; the same call may be sent again.
     SlotUnconfirmed,
-    /// The host holds another volume or another counter in the slot than the
-    /// call names, or nothing. Nothing changed in the guest.
+    /// The call names another VM than the one the host runs, or none. Nothing
+    /// changed in the guest.
+    WrongVm,
+    /// The host holds another volume or another attachment in the slot than
+    /// the call names, or nothing. Nothing changed in the guest.
     SlotMismatch,
-    /// The host holds the volume and the counter of the call in the slot and
-    /// says that the volume is leaving, so the guest does not mount it. Or
-    /// the guest itself answered "done" to an unmount of that volume and
-    /// counter, and a mount after it needs a new counter value. Nothing
+    /// The host holds the volume and the attachment of the call in the slot
+    /// and says that the volume is leaving, so the guest does not mount it.
+    /// Or the guest itself answered "done" to an unmount of that volume and
+    /// attachment, and a mount after it needs a new attachment id. Nothing
     /// changed in the guest.
     SlotLeaving,
+    /// This guest had to undo a mount of the attachment the call names. A
+    /// mount needs a new attachment id. Nothing changed in the guest.
+    AttachmentEnded,
     /// The mount path, or a part of it, exists and is not a directory.
     PathNotDirectory,
     /// The mount path is a directory that has entries.
@@ -191,10 +197,14 @@ pub enum VolumeFailure {
     /// The unmount failed for another reason, or the guest could not tell
     /// whether the device is free. A mount of the device may remain.
     UnmountFailed,
+    /// A disk that left the bus is still mounted, and the guest cannot tell
+    /// whether that mount shows the volume of the unmount. Whether the
+    /// volume is unmounted is not known; the unmount is not noted as done.
+    UnmountUnknown,
 }
 
 impl VolumeFailure {
-    pub const ALL: [Self; 26] = [
+    pub const ALL: [Self; 29] = [
         Self::EntriesInvalid,
         Self::EntriesUnsupported,
         Self::AccessInvalid,
@@ -204,11 +214,13 @@ impl VolumeFailure {
         Self::SubpathInvalid,
         Self::FilesystemUuidInvalid,
         Self::VolumeIdInvalid,
-        Self::CounterInvalid,
+        Self::AttachmentIdInvalid,
         Self::TimeLeftInvalid,
         Self::SlotUnconfirmed,
+        Self::WrongVm,
         Self::SlotMismatch,
         Self::SlotLeaving,
+        Self::AttachmentEnded,
         Self::PathNotDirectory,
         Self::PathNotEmpty,
         Self::PathIsMountPoint,
@@ -221,6 +233,7 @@ impl VolumeFailure {
         Self::MountFailed,
         Self::UnmountBusy,
         Self::UnmountFailed,
+        Self::UnmountUnknown,
     ];
 
     /// The stable reason on the wire.
@@ -235,11 +248,13 @@ impl VolumeFailure {
             Self::SubpathInvalid => "volume-subpath-invalid",
             Self::FilesystemUuidInvalid => "volume-filesystem-uuid-invalid",
             Self::VolumeIdInvalid => "volume-id-invalid",
-            Self::CounterInvalid => "volume-counter-invalid",
+            Self::AttachmentIdInvalid => "volume-attachment-id-invalid",
             Self::TimeLeftInvalid => "volume-time-left-invalid",
             Self::SlotUnconfirmed => "volume-slot-unconfirmed",
+            Self::WrongVm => "volume-wrong-vm",
             Self::SlotMismatch => "volume-slot-mismatch",
             Self::SlotLeaving => "volume-slot-leaving",
+            Self::AttachmentEnded => "volume-attachment-ended",
             Self::PathNotDirectory => "volume-path-not-directory",
             Self::PathNotEmpty => "volume-path-not-empty",
             Self::PathIsMountPoint => "volume-path-is-mount-point",
@@ -252,6 +267,7 @@ impl VolumeFailure {
             Self::MountFailed => "volume-mount-failed",
             Self::UnmountBusy => "volume-unmount-busy",
             Self::UnmountFailed => "volume-unmount-failed",
+            Self::UnmountUnknown => "volume-unmount-unknown",
         }
     }
 
@@ -259,7 +275,8 @@ impl VolumeFailure {
     /// refuses the request is FAILED_PRECONDITION, and a failed system call is
     /// INTERNAL. A call the host did not confirm is ABORTED: it is the one
     /// answer that asks for the same call again. A mount whose time ended
-    /// before its turn is DEADLINE_EXCEEDED.
+    /// before its turn is DEADLINE_EXCEEDED. An unmount the guest cannot
+    /// judge is UNKNOWN.
     pub fn code(self) -> Code {
         match self {
             Self::EntriesInvalid
@@ -271,11 +288,13 @@ impl VolumeFailure {
             | Self::SubpathInvalid
             | Self::FilesystemUuidInvalid
             | Self::VolumeIdInvalid
-            | Self::CounterInvalid
+            | Self::AttachmentIdInvalid
             | Self::TimeLeftInvalid => Code::InvalidArgument,
             Self::SlotUnconfirmed => Code::Aborted,
-            Self::SlotMismatch
+            Self::WrongVm
+            | Self::SlotMismatch
             | Self::SlotLeaving
+            | Self::AttachmentEnded
             | Self::PathNotDirectory
             | Self::PathNotEmpty
             | Self::PathIsMountPoint
@@ -287,6 +306,7 @@ impl VolumeFailure {
             | Self::UnmountBusy => Code::FailedPrecondition,
             Self::DeadlineExceeded => Code::DeadlineExceeded,
             Self::MountFailed | Self::UnmountFailed => Code::Internal,
+            Self::UnmountUnknown => Code::Unknown,
         }
     }
 

@@ -101,7 +101,8 @@ fn duration_requires_presence() {
 
 const FILESYSTEM_UUID: &str = "6f0a1c52-9d3e-4b7a-8c15-2e4d9b7f0a31";
 const VOLUME_ID: &str = "volume-a";
-const COUNTER: u64 = 7;
+const VM_RUN_ID: &str = "88888888-0000-4000-8000-000000000001";
+const ATTACHMENT_ID: &str = "55555555-0000-4000-8000-000000000001";
 
 /// The root of the volume at the path, for writing.
 fn entry(path: &str) -> VolumeMountEntry {
@@ -125,10 +126,11 @@ fn mount_request() -> MountVolumeRequest {
 
 fn mount_of(entries: Vec<VolumeMountEntry>) -> MountVolumeRequest {
     MountVolumeRequest {
+        vm_run_id: VM_RUN_ID.to_string(),
         slot: 2,
         filesystem_uuid: FILESYSTEM_UUID.to_string(),
         volume_id: VOLUME_ID.to_string(),
-        counter: COUNTER,
+        attachment_id: ATTACHMENT_ID.to_string(),
         entries,
         time_left: None,
     }
@@ -155,7 +157,8 @@ fn mount_request_becomes_a_checked_mount() {
         uuid::Uuid::parse_str(FILESYSTEM_UUID).unwrap()
     );
     assert_eq!(mount.claim().volume_id(), VOLUME_ID);
-    assert_eq!(mount.claim().counter(), COUNTER);
+    assert_eq!(mount.claim().vm_run_id(), VM_RUN_ID);
+    assert_eq!(mount.claim().attachment_id(), ATTACHMENT_ID);
     let [root] = mount.places() else {
         panic!("one entry is one place: {:?}", mount.places());
     };
@@ -504,7 +507,11 @@ fn mount_request_refusals_name_one_stable_reason() {
             |r| r.volume_id = "vol\u{fc}me".into(),
             VolumeIdInvalid,
         ),
-        ("zero counter", |r| r.counter = 0, CounterInvalid),
+        (
+            "missing attachment id",
+            |r| r.attachment_id.clear(),
+            AttachmentIdInvalid,
+        ),
     ];
     for (name, change, expected) in cases {
         let mut request = mount_request();
@@ -552,18 +559,19 @@ fn a_file_system_uuid_in_any_form_but_the_canonical_one_is_refused() {
 }
 
 #[test]
-fn the_longest_volume_id_and_the_largest_counter_pass() {
+fn the_longest_volume_id_and_the_longest_attachment_id_pass() {
     // The limit is part of what a caller is told, so the number stands here
     // and not the constant.
     let longest = "a".repeat(128);
+    let attachment = "~".repeat(128);
     let mount = validate_mount_volume(MountVolumeRequest {
         volume_id: longest.clone(),
-        counter: u64::MAX,
+        attachment_id: attachment.clone(),
         ..mount_request()
     })
     .unwrap();
     assert_eq!(mount.claim().volume_id(), longest);
-    assert_eq!(mount.claim().counter(), u64::MAX);
+    assert_eq!(mount.claim().attachment_id(), attachment);
 }
 
 /// The time a mount may wait is the caller's to set or to leave out. A time
@@ -696,7 +704,8 @@ fn unmount_request() -> UnmountVolumeRequest {
     UnmountVolumeRequest {
         slot: 3,
         volume_id: VOLUME_ID.to_string(),
-        counter: COUNTER,
+        vm_run_id: VM_RUN_ID.to_string(),
+        attachment_id: ATTACHMENT_ID.to_string(),
         time_left: None,
     }
 }
@@ -755,16 +764,17 @@ fn unmount_request_becomes_a_checked_unmount() {
     let unmount = validate_unmount_volume(unmount_request()).unwrap();
     assert_eq!(unmount.slot(), 3);
     assert_eq!(unmount.claim().volume_id(), VOLUME_ID);
-    assert_eq!(unmount.claim().counter(), COUNTER);
+    assert_eq!(unmount.claim().vm_run_id(), VM_RUN_ID);
+    assert_eq!(unmount.claim().attachment_id(), ATTACHMENT_ID);
 }
 
-/// The volume id and the counter of an unmount are refused as those of a
+/// The volume id and the attachment id of an unmount are refused as those of a
 /// mount are, so the two calls name a volume in one way.
 #[test]
-fn an_unmount_request_names_its_volume_and_counter_as_a_mount_does() {
+fn an_unmount_request_names_its_volume_and_attachment_as_a_mount_does() {
     use VolumeFailure::*;
-    type Change = fn(&mut String, &mut u64);
-    let rows: [(&str, Change, VolumeFailure); 4] = [
+    type Change = fn(&mut String, &mut String);
+    let rows: [(&str, Change, VolumeFailure); 8] = [
         ("missing volume id", |id, _| id.clear(), VolumeIdInvalid),
         (
             "volume id over the byte bound",
@@ -776,13 +786,37 @@ fn an_unmount_request_names_its_volume_and_counter_as_a_mount_does() {
             |id, _| *id = "volume a".into(),
             VolumeIdInvalid,
         ),
-        ("zero counter", |_, counter| *counter = 0, CounterInvalid),
+        (
+            "missing attachment id",
+            |_, id| id.clear(),
+            AttachmentIdInvalid,
+        ),
+        (
+            "attachment id over the byte bound",
+            |_, id| *id = "a".repeat(129),
+            AttachmentIdInvalid,
+        ),
+        (
+            "attachment id with a space",
+            |_, id| *id = "attachment a".into(),
+            AttachmentIdInvalid,
+        ),
+        (
+            "attachment id with a control character",
+            |_, id| *id = "attachment\n".into(),
+            AttachmentIdInvalid,
+        ),
+        (
+            "attachment id outside ASCII",
+            |_, id| *id = "attachm\u{e9}nt".into(),
+            AttachmentIdInvalid,
+        ),
     ];
     for (name, change, expected) in rows {
         let mut unmount = unmount_request();
-        change(&mut unmount.volume_id, &mut unmount.counter);
+        change(&mut unmount.volume_id, &mut unmount.attachment_id);
         let mut mount = mount_request();
-        change(&mut mount.volume_id, &mut mount.counter);
+        change(&mut mount.volume_id, &mut mount.attachment_id);
 
         let unmount = validate_unmount_volume(unmount).expect_err(name);
         let (failure, mount) = mount_refusal(mount);

@@ -96,8 +96,12 @@ async fn critical_worker_exit_preserves_failure_status_through_shutdown() {
 }
 
 fn assert_proto_methods_classified(proto: &str, service: &str) -> usize {
+    let name = service.rsplit('.').next().unwrap();
+    let (_, block) = proto
+        .split_once(&format!("\nservice {name} {{\n"))
+        .unwrap_or_else(|| panic!("no service {name}"));
     let mut count = 0;
-    for line in proto.lines() {
+    for line in block.lines().take_while(|line| *line != "}") {
         let Some(declaration) = line.trim().strip_prefix("rpc ") else {
             continue;
         };
@@ -120,8 +124,15 @@ fn every_served_rpc_has_explicit_restart_admission() {
         HOST_CONTROL_PROTO,
         "space.spaced.host.control.v1.HostControl",
     );
+    let slot_methods = assert_proto_methods_classified(
+        HOST_CONTROL_PROTO,
+        "space.spaced.host.control.v1.VolumeSlots",
+    );
 
-    assert_eq!(RestartRpc::ALL.len(), sandbox_methods + host_methods + 2);
+    assert_eq!(
+        RestartRpc::ALL.len(),
+        sandbox_methods + host_methods + slot_methods + 2
+    );
 }
 
 #[test]

@@ -1,4 +1,3 @@
-use std::num::NonZeroU64;
 use std::time::Duration;
 
 use pplx_space_guest_process::{
@@ -100,6 +99,9 @@ pub const PROTECTED_VOLUME_MOUNT_PATHS: &[&str] = &[
 /// Longest volume id a request may carry, in bytes.
 pub const MAX_VOLUME_ID_BYTES: usize = 128;
 
+/// Longest attachment id a volume request may carry, in bytes.
+pub const MAX_VOLUME_ATTACHMENT_ID_BYTES: usize = 128;
+
 /// Longest path a volume is mounted at, in bytes. The kernel takes a path
 /// of this length and no longer one, since it counts the end byte of the
 /// path too. A mount at a longer path could not be taken off by its name.
@@ -108,12 +110,14 @@ pub const MAX_VOLUME_MOUNT_PATH_BYTES: usize = 4095;
 /// Most places one request may mount a volume at.
 pub const MAX_VOLUME_MOUNT_ENTRIES: usize = 16;
 
-/// The volume a call says is in the slot, and the counter value the call
-/// carries. The guest compares the two and gives them no other meaning.
+/// What a call says is in the slot: the volume, the attachment that put it
+/// there, and the run of the VM. The guest compares the three and gives them
+/// no other meaning.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct VolumeClaim {
     volume_id: String,
-    counter: NonZeroU64,
+    vm_run_id: String,
+    attachment_id: String,
 }
 
 impl VolumeClaim {
@@ -121,8 +125,14 @@ impl VolumeClaim {
         &self.volume_id
     }
 
-    pub fn counter(&self) -> u64 {
-        self.counter.get()
+    /// The run of the VM the caller means. It can be empty or malformed: it
+    /// is then no run, and equals no run the host names.
+    pub fn vm_run_id(&self) -> &str {
+        &self.vm_run_id
+    }
+
+    pub fn attachment_id(&self) -> &str {
+        &self.attachment_id
     }
 }
 
@@ -184,7 +194,7 @@ impl VolumeMount {
         self.filesystem
     }
 
-    /// The volume and counter value the caller names for the slot.
+    /// The volume, attachment and VM run the caller names for the slot.
     pub fn claim(&self) -> &VolumeClaim {
         &self.claim
     }
@@ -230,7 +240,7 @@ impl VolumeUnmount {
         self.slot
     }
 
-    /// The volume and counter value the caller names for the slot.
+    /// The volume, attachment and VM run the caller names for the slot.
     pub fn claim(&self) -> &VolumeClaim {
         &self.claim
     }
@@ -253,7 +263,7 @@ pub fn validate_mount_volume(request: MountVolumeRequest) -> Result<VolumeMount,
                 "volume file system UUID must be a lower-case hyphenated UUID other than nil",
             )
         })?;
-    let claim = validate_volume_claim(request.volume_id, request.counter)?;
+    let claim = validate_volume_claim(request.volume_id, request.vm_run_id, request.attachment_id)?;
     let time_left = validate_time_left(request.time_left)?;
     Ok(VolumeMount {
         slot: request.slot,
@@ -299,22 +309,37 @@ pub fn validate_check_volume_mount(
 pub fn validate_unmount_volume(request: UnmountVolumeRequest) -> Result<VolumeUnmount, Status> {
     Ok(VolumeUnmount {
         slot: request.slot,
-        claim: validate_volume_claim(request.volume_id, request.counter)?,
+        claim: validate_volume_claim(request.volume_id, request.vm_run_id, request.attachment_id)?,
         time_left: validate_time_left(request.time_left)?,
     })
 }
 
-/// The id is opaque to the guest, so the check only keeps it short and safe
-/// to log. Zero is what a caller that sets no counter sends.
-fn validate_volume_claim(volume_id: String, counter: u64) -> Result<VolumeClaim, Status> {
-    let visible = volume_id.bytes().all(|byte| byte.is_ascii_graphic());
-    if volume_id.is_empty() || volume_id.len() > MAX_VOLUME_ID_BYTES || !visible {
+/// The ids are opaque to the guest, so the check of the volume id and of the
+/// attachment id only keeps them short and safe to log. The VM run is not
+/// checked here: one that is no run is refused as another VM, against the
+/// answer of the host.
+fn validate_volume_claim(
+    volume_id: String,
+    vm_run_id: String,
+    attachment_id: String,
+) -> Result<VolumeClaim, Status> {
+    if !is_bounded_visible_ascii(&volume_id, MAX_VOLUME_ID_BYTES) {
         return Err(VolumeFailure::VolumeIdInvalid
             .status("volume id must be 1 to 128 visible ASCII characters"));
     }
-    let counter = NonZeroU64::new(counter)
-        .ok_or_else(|| VolumeFailure::CounterInvalid.status("volume counter must not be zero"))?;
-    Ok(VolumeClaim { volume_id, counter })
+    if !is_bounded_visible_ascii(&attachment_id, MAX_VOLUME_ATTACHMENT_ID_BYTES) {
+        return Err(VolumeFailure::AttachmentIdInvalid
+            .status("volume attachment id must be 1 to 128 visible ASCII characters"));
+    }
+    Ok(VolumeClaim {
+        volume_id,
+        vm_run_id,
+        attachment_id,
+    })
+}
+
+fn is_bounded_visible_ascii(id: &str, longest: usize) -> bool {
+    !id.is_empty() && id.len() <= longest && id.bytes().all(|byte| byte.is_ascii_graphic())
 }
 
 /// The places of one request, in its order. A check and a mount share it, so

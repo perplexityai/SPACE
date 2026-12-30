@@ -246,6 +246,9 @@ async fn saturated_output_streams_leave_control_capacity_and_release_on_drop() {
         "Meta/PrepareSuspend",
         "Process/SendSignal",
         "Process/SendInput",
+        "Volumes/CheckMount",
+        "Volumes/Mount",
+        "Volumes/Unmount",
     ] {
         let response = service
             .call(request(method))

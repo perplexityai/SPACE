@@ -11,18 +11,22 @@
 //! volume, or one directory inside it, by a bind of that directory.
 //!
 //! The guest keeps no record of what a slot holds. Each mount and each
-//! unmount names a volume and a counter value, and the guest asks the host
-//! through [`SlotHost`] what the slot holds before it changes anything. The
-//! call is taken only when the answer is that volume and that counter. The
+//! unmount names a volume, the attachment that put it in the slot and the run
+//! of the VM, and the guest asks the host through [`SlotHost`] what runs and
+//! what the slot holds before it changes anything. The call is taken only
+//! when the answer is that run, that volume and that attachment. The
 //! answer also says whether the volume may be mounted or is leaving: a mount
 //! is taken only of a volume that may be mounted, an unmount of both.
 //!
-//! The one thing the guest notes is the last unmount of each slot that it
-//! answered "done": its volume and its counter value. A mount
+//! The guest notes two things. One is the last unmount of each slot that it
+//! answered "done": the volume and the attachment it named. A mount
 //! that names them is refused, whatever the host says, so a mount that comes
-//! after the unmount of its own counter value mounts nothing. The note is in
-//! memory: it is gone when the agent starts again, and from then on only the
-//! answer of the host keeps such a mount out.
+//! after the unmount of its own attachment mounts nothing. The other is the
+//! attachment of each mount that the guest had to undo. A mount that names
+//! one is refused, and a new attachment is needed; an unmount that names one
+//! is taken, since an undo can leave a mount behind. The notes are in
+//! memory: they are gone when the agent starts again, and from then on only
+//! the answer of the host keeps such a mount out.
 //!
 //! The mount at the base of a slot says which disk the slot has. The guest
 //! makes it before the first path of a volume and takes it off after the
@@ -363,12 +367,21 @@ pub enum SlotState {
     Leaving,
 }
 
-/// What the host holds in a slot: a volume, the counter value it was put
-/// there with, and whether the volume may be mounted.
+/// What the host says when it is asked about a slot.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SlotAnswer {
+    /// The VM that runs in the sandbox now. Never empty.
+    pub vm_run_id: String,
+    /// `None` is a slot that holds no volume.
+    pub content: Option<SlotContent>,
+}
+
+/// What the host holds in a slot: a volume, the attachment that put it there,
+/// and whether the volume may be mounted.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SlotContent {
     pub volume_id: String,
-    pub counter: u64,
+    pub attachment_id: String,
     pub state: SlotState,
 }
 
@@ -378,10 +391,10 @@ pub struct NoAnswer;
 
 /// The host of the guest, asked what a slot holds.
 pub trait SlotHost: Send + Sync {
-    /// What the slot holds now. `Ok(None)` is a slot that holds no volume.
+    /// What runs, and what the slot holds now.
     /// `left` is what is left of the time of the call: the host is not
     /// waited for longer than that. `None` is a call with no time.
-    fn slot(&self, slot: u32, left: Option<Duration>) -> Result<Option<SlotContent>, NoAnswer>;
+    fn slot(&self, slot: u32, left: Option<Duration>) -> Result<SlotAnswer, NoAnswer>;
 }
 
 /// The clock that the time of a call is counted on.
@@ -408,8 +421,8 @@ struct SystemClock;
 
 impl Clock for SystemClock {}
 
-/// How long a mount may wait for its turn, from the moment the guest took
-/// the call.
+/// How long a check, a mount or an unmount may wait for its turn, from the
+/// moment the guest took the call.
 #[derive(Clone, Copy)]
 struct WaitLimit<'a> {
     clock: &'a dyn Clock,
@@ -500,28 +513,38 @@ impl Drop for Lock<'_> {
     }
 }
 
-/// Asks the host what the slot holds. The call is taken only when that is the
-/// volume and the counter value the call names. The answer is the state of
-/// that volume; an unmount is taken in each state, a mount is not.
+/// Asks the host what the slot holds. The call is taken only when the host
+/// names the VM run, the volume and the attachment the call names. The answer
+/// is the state of that volume; an unmount is taken in each state, a mount is
+/// not.
 fn taken(
     slot: u32,
     claim: &VolumeClaim,
     host: &dyn SlotHost,
     left: Option<Duration>,
 ) -> Result<SlotState, VolumeError> {
-    match host.slot(slot, left) {
-        Ok(Some(content))
-            if content.volume_id == claim.volume_id() && content.counter == claim.counter() =>
+    let answer = host.slot(slot, left).map_err(|NoAnswer| {
+        VolumeError::new(
+            VolumeFailure::SlotUnconfirmed,
+            "the host did not say what the slot holds; send the call again",
+        )
+    })?;
+    if answer.vm_run_id != claim.vm_run_id() {
+        return Err(VolumeError::new(
+            VolumeFailure::WrongVm,
+            "the call names another VM than the one that runs",
+        ));
+    }
+    match answer.content {
+        Some(content)
+            if content.volume_id == claim.volume_id()
+                && content.attachment_id == claim.attachment_id() =>
         {
             Ok(content.state)
         }
-        Ok(_) => Err(VolumeError::new(
+        _ => Err(VolumeError::new(
             VolumeFailure::SlotMismatch,
-            "the slot does not hold the volume and counter of the call",
-        )),
-        Err(NoAnswer) => Err(VolumeError::new(
-            VolumeFailure::SlotUnconfirmed,
-            "the host did not say what the slot holds; send the call again",
+            "the slot does not hold the volume and attachment of the call",
         )),
     }
 }
@@ -557,18 +580,44 @@ enum Target<Folder> {
     Held(Folder),
 }
 
+/// What the guest notes an attachment by. The run of the VM is not part of it:
+/// a guest that goes on from a snapshot of its memory keeps its notes under a
+/// new run, and an attachment id is never used for a second attachment.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct Attachment {
+    volume_id: String,
+    attachment_id: String,
+}
+
+impl Attachment {
+    fn of(claim: &VolumeClaim) -> Self {
+        Self {
+            volume_id: claim.volume_id().to_owned(),
+            attachment_id: claim.attachment_id().to_owned(),
+        }
+    }
+}
+
 /// The volume mounts of one guest. One mount or unmount changes the guest at
 /// a time, and one call of a slot asks the host at a time.
 pub struct Volumes<S> {
     system: S,
     slots: Locks,
     serial: Locks,
-    /// The claim of the last unmount of each slot that was answered "done".
+    /// The attachment of the last unmount of each slot that was answered "done".
     /// It is read and written under the lock of the slot. An unmount is done
     /// only for a slot that has a disk, so the notes are no more than the
     /// disks.
-    unmounted: Mutex<BTreeMap<u32, VolumeClaim>>,
+    unmounted: Mutex<BTreeMap<u32, Attachment>>,
+    /// The slot and the attachment of each mount this guest had to undo. A note
+    /// is kept until the agent ends, one for each such mount.
+    ended: Mutex<BTreeSet<(u32, Attachment)>>,
     clock: Arc<dyn Clock>,
+    /// For each slot, the attachment of an unmount that found the slot's device,
+    /// and no other, at the base, and that device. It is kept for the repeat
+    /// of a call that failed later, when its base may be gone. A mount drops
+    /// it before its first act on the mounts.
+    at_base: Mutex<BTreeMap<u32, (Attachment, DeviceNumber)>>,
 }
 
 impl<S: VolumeSystem> Volumes<S> {
@@ -578,7 +627,9 @@ impl<S: VolumeSystem> Volumes<S> {
             slots: Locks::default(),
             serial: Locks::default(),
             unmounted: Mutex::new(BTreeMap::new()),
+            ended: Mutex::new(BTreeSet::new()),
             clock: Arc::new(SystemClock),
+            at_base: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -652,8 +703,9 @@ impl<S: VolumeSystem> Volumes<S> {
         Ok(())
     }
 
-    /// Mounts the slot's disk and shows it at each path of the request, all
-    /// of them or none.
+    /// Mounts the slot's disk and shows it at each path of the request. A
+    /// success shows it at all of them. A failure can leave it at some: a
+    /// mount that cannot be taken off again, as one that is in use, stays.
     ///
     /// The order: each path is found without following a link, tested, made
     /// if missing and held open; the device is mounted once, at the base of
@@ -674,9 +726,11 @@ impl<S: VolumeSystem> Volumes<S> {
     /// shows a virtio disk that the bus does not give now: such a mount
     /// stayed when its disk left the bus, and it can show the volume of the
     /// call. A refusal changes nothing in the guest. A failure after the
-    /// device was mounted takes every mount of the device off again and asks
+    /// device was mounted takes the mounts of the device off again and asks
     /// whether something in the guest still holds the device open, as an
-    /// unmount does; [`MountError::aftermath`] says whether both ended well
+    /// unmount does. A mount that cannot be taken off, as one that is in
+    /// use, stays, and the mount at the base stays with it: the undo is then
+    /// not complete. [`MountError::aftermath`] says whether both ended well
     /// and whether a path showed the device.
     ///
     /// The call removes a directory only inside the volume, only one it made
@@ -685,14 +739,16 @@ impl<S: VolumeSystem> Volumes<S> {
     ///
     /// Before all of that the call asks `host` what the slot holds, under the
     /// lock of the slot. A call the host does not confirm, a call that names
-    /// another volume or counter than the slot holds, and a call for a volume
-    /// that is leaving the slot read nothing and change nothing in the guest.
+    /// another VM run, volume or attachment than the host does, and a call
+    /// for a volume that is leaving the slot read nothing and change nothing in the guest.
     /// So a mount that waited for the lock, or that comes late, mounts
     /// nothing once the host has made the slot "leaving". A call that names
-    /// the volume and counter of the last unmount of the slot that this
+    /// the volume and attachment of the last unmount of the slot that this
     /// guest answered "done" is refused the same way, also when the host
     /// says that the volume may be mounted: a mount after that unmount needs
-    /// a new counter value.
+    /// a new attachment id. So does a mount after one that this guest had to
+    /// undo: the attachment of that one is refused with
+    /// [`VolumeFailure::AttachmentEnded`].
     ///
     /// A request can say how long the call may wait for its turn. The time
     /// runs from the start of the call, through the wait for the call in
@@ -737,10 +793,17 @@ impl<S: VolumeSystem> Volumes<S> {
                 "the volume is leaving the slot",
             )));
         }
-        if self.unmounted().get(&slot) == Some(request.claim()) {
+        let attachment = Attachment::of(request.claim());
+        if self.ended().contains(&(slot, attachment.clone())) {
+            return Err(unknown(VolumeError::new(
+                VolumeFailure::AttachmentEnded,
+                "the guest undid a mount of this attachment; a mount needs a new attachment id",
+            )));
+        }
+        if self.unmounted().get(&slot) == Some(&attachment) {
             return Err(unknown(VolumeError::new(
                 VolumeFailure::SlotLeaving,
-                UNMOUNTED_AT_THIS_COUNTER,
+                UNMOUNTED_ALREADY,
             )));
         }
         // From here the call has its turn and its time limit ends: a mount
@@ -851,11 +914,16 @@ impl<S: VolumeSystem> Volumes<S> {
             self.mount_base(&disk, slot).map_err(as_found)?;
         }
 
-        // From here a failure takes every mount of the device off again.
+        // The binds change the mounts, and so does the undo of a failure.
+        self.at_base().remove(&slot);
+        // From here a failure takes the mounts of the device off again, but
+        // for each that cannot be taken off.
         let Err(error) = self.bind_all(&disk, &base, &held, &mut facts, slot) else {
             return Ok(());
         };
-        let undone = self.release(&disk, slot, None);
+        // Before the undo, so that no end of it lets the attachment back in.
+        self.ended().insert((slot, attachment));
+        let undone = self.release(&disk, slot, None, &mut false);
         if let Err(left) = &undone {
             tracing::warn!(
                 slot,
@@ -957,6 +1025,8 @@ impl<S: VolumeSystem> Volumes<S> {
             .system
             .private_folder(Path::new(BASES_FOLDER), &slot.to_string())
             .map_err(|error| failed("the base of the slot could not be made", slot, &error))?;
+        // The first act on the mounts, also when the call answers an error.
+        self.at_base().remove(&slot);
         self.system
             .mount(disk, &folder)
             .map_err(|error| failed("the volume could not be mounted", slot, &error))
@@ -1079,6 +1149,10 @@ impl<S: VolumeSystem> Volumes<S> {
     /// paths are still taken off; the mount at the base stays with each
     /// mount that stays.
     ///
+    /// `alone_at_base` is set when the base of the slot shows the device, and
+    /// no other device, before the first unmount: also in a call that fails
+    /// after that.
+    ///
     /// Nothing is taken off when the table does not show that the device is
     /// the disk of the slot's volume. The device is at the base of another
     /// slot. Or it is not at the base of this slot, and the base holds a
@@ -1090,17 +1164,18 @@ impl<S: VolumeSystem> Volumes<S> {
         device: DeviceNumber,
         slot: u32,
         of_slots: Option<&[DeviceNumber]>,
+        alone_at_base: &mut bool,
     ) -> Result<(), VolumeError> {
-        let unread = |error: io::Error| {
-            let message = "the mount table could not be read";
-            tracing::warn!(slot, %error, "{message}; the mounts of the volume stay");
-            VolumeError::new(VolumeFailure::UnmountFailed, message)
-        };
+        let unread = |error: io::Error| unread_at_unmount(slot, &error);
         let mounts = self.system.mounts().map_err(unread)?;
         let base = base_path(slot);
         let mut at_base = mounts.iter().filter(|mount| mount.path == base).peekable();
         let base_is_used = at_base.peek().is_some();
         let at_own_base = at_base.any(|mount| mount.device == device);
+        *alone_at_base = at_own_base
+            && mounts
+                .iter()
+                .all(|mount| mount.path != base || mount.device == device);
         let refusal = match of_slots {
             _ if at_base_of_another_slot(&mounts, device, slot) => Some(OF_ANOTHER_SLOT),
             Some(_) if at_own_base => None,
@@ -1230,12 +1305,25 @@ impl<S: VolumeSystem> Volumes<S> {
     /// left does not say which mounts are of this slot's volume. That
     /// refusal stays until the table changes.
     ///
+    /// A mount stays in the table when its disk leaves the bus, and the bus
+    /// can then give the slot another disk. So a call whose base does not
+    /// show the slot's device, and no other device, is not "all off" while
+    /// the table shows a virtio disk that the bus does not give now: that
+    /// mount can show the volume of the call. The call takes off the mounts
+    /// of the slot's device as above, then notes nothing and answers
+    /// [`VolumeFailure::UnmountUnknown`]. Nothing in this crate takes the
+    /// other mount off. The repeat of a call that
+    /// ended "all off" still succeeds: the guest noted its attachment. So does
+    /// the repeat of a call that found the slot's device alone at the base
+    /// and then failed, while the bus gives the slot that device: the guest
+    /// keeps both until a mount of the slot changes the guest, or restarts.
+    ///
     /// Before all of that the call asks `host` what the slot holds, as a
     /// mount does. A call that is not taken leaves every mount as it is. An
     /// unmount is taken also of a volume that is leaving the slot, so its
     /// repeat is taken too.
     ///
-    /// A call that ends "all off" notes its volume and counter for the slot.
+    /// A call that ends "all off" notes its volume and attachment for the slot.
     /// From then on a mount that names them is refused.
     ///
     /// A request can say how long the call may wait for its turn, as a
@@ -1268,31 +1356,73 @@ impl<S: VolumeSystem> Volumes<S> {
             .serial
             .hold_within(GUEST, limit)
             .ok_or_else(out_of_time)?;
-        let (disk, of_slots, _) = self.disk(slot, VolumeFailure::UnmountFailed)?;
-        self.release(&disk, slot, Some(&of_slots))?;
-        self.unmounted().insert(slot, request.claim().clone());
+        let (disk, of_slots, on_bus) = self.disk(slot, VolumeFailure::UnmountFailed)?;
+        let attachment = Attachment::of(request.claim());
+        let done_before = self.unmounted().get(&slot) == Some(&attachment);
+        let of_this_call = (attachment.clone(), disk.number);
+        let seen_before = self.at_base().get(&slot) == Some(&of_this_call);
+        let mut alone_at_base = false;
+        let released = self.release(&disk, slot, Some(&of_slots), &mut alone_at_base);
+        if alone_at_base {
+            self.at_base().insert(slot, of_this_call);
+        }
+        released?;
+        if !alone_at_base && !seen_before && !done_before {
+            self.refuse_beside_a_left_mount(disk.number, &on_bus, slot)?;
+        }
+        self.unmounted().insert(slot, attachment);
         Ok(())
     }
 
-    fn unmounted(&self) -> MutexGuard<'_, BTreeMap<u32, VolumeClaim>> {
+    /// Refuses to end an unmount "all off" while the table shows a mount
+    /// that a disk off the bus left behind.
+    fn refuse_beside_a_left_mount(
+        &self,
+        device: DeviceNumber,
+        on_bus: &[DeviceNumber],
+        slot: u32,
+    ) -> Result<(), VolumeError> {
+        let mounts = self
+            .system
+            .mounts()
+            .map_err(|error| unread_at_unmount(slot, &error))?;
+        if off_the_bus(&mounts, device, on_bus) {
+            tracing::warn!(slot, "{OFF_THE_BUS}; the unmount is not done");
+            return Err(VolumeError::new(VolumeFailure::UnmountUnknown, OFF_THE_BUS));
+        }
+        Ok(())
+    }
+
+    fn unmounted(&self) -> MutexGuard<'_, BTreeMap<u32, Attachment>> {
         // A panic of another call cannot leave a note half written.
         self.unmounted
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
     }
 
+    fn ended(&self) -> MutexGuard<'_, BTreeSet<(u32, Attachment)>> {
+        // A panic of another call cannot leave a note half written.
+        self.ended.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn at_base(&self) -> MutexGuard<'_, BTreeMap<u32, (Attachment, DeviceNumber)>> {
+        // A panic of another call cannot leave a note half written.
+        self.at_base.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Takes every mount of the device off and asks whether the guest still
     /// holds the device. An unmount and the undo of a failed mount are done
     /// only when both are so: a device that something holds open with no
     /// mount of it is still a way to the disk. `of_slots` is as
-    /// [`Self::unmount_device`] takes it.
+    /// [`Self::unmount_device`] takes it, and so is `alone_at_base`.
     fn release(
         &self,
         disk: &VirtioDisk,
         slot: u32,
         of_slots: Option<&[DeviceNumber]>,
+        alone_at_base: &mut bool,
     ) -> Result<(), VolumeError> {
-        self.unmount_device(disk.number, slot, of_slots)?;
+        self.unmount_device(disk.number, slot, of_slots, alone_at_base)?;
         // No mount is left. The exclusive open says whether the kernel still
         // has a mount or an exclusive holder of the device.
         match self.system.device_free(disk) {
@@ -1364,14 +1494,21 @@ impl<S: VolumeSystem> Volumes<S> {
 /// The refusal of a call whose device is the disk of another slot's volume.
 const OF_ANOTHER_SLOT: &str = "the device of the slot is mounted for another slot";
 
-/// The refusal of a mount that names the claim of the last unmount of its
+/// The refusal of a mount that names the attachment of the last unmount of its
 /// slot that was answered "done".
-const UNMOUNTED_AT_THIS_COUNTER: &str =
-    "the guest unmounted the volume at this counter; a mount needs a new counter";
+const UNMOUNTED_ALREADY: &str =
+    "the guest unmounted the volume of this attachment; a mount needs a new attachment id";
 
 /// The refusal of a call whose device is not at the base of its slot, in a
 /// guest where the bases do not name every mounted disk of a slot.
 const WITHOUT_A_BASE: &str = "a disk of a slot is mounted with no mount at a base";
+
+/// A read of the mount table that failed in an unmount.
+fn unread_at_unmount(slot: u32, error: &io::Error) -> VolumeError {
+    let message = "the mount table could not be read";
+    tracing::warn!(slot, %error, "{message}; the unmount is not done");
+    VolumeError::new(VolumeFailure::UnmountFailed, message)
+}
 
 /// Whether the mount table shows the disk of a slot at a path and at the base
 /// of no slot.
@@ -1386,8 +1523,8 @@ fn without_a_base(mounts: &[MountEntry], of_slots: &[DeviceNumber]) -> bool {
     })
 }
 
-/// The refusal of a mount in a guest where a disk left the bus and a mount
-/// of it stayed.
+/// The refusal of a mount, and of an unmount that would end "all off", in a
+/// guest where a disk left the bus and a mount of it stayed.
 const OFF_THE_BUS: &str = "a disk that the bus does not give now is still mounted";
 
 /// The minor numbers the kernel gives each virtio disk: its own, then one

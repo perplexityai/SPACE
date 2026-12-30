@@ -404,6 +404,7 @@ space_rust_test(
         "//crates/l20_domain/guest/process:lib",
         "//crates/l20_domain/spaced/guest/protocol:lib",
         "@crates//:futures-util-0.3.34",
+        "@crates//:prost-0.14.4",
         "@crates//:prost-types-0.14.4",
         "@crates//:tempfile-3.27.0",
         "@crates//:tokio-1.53.3",
