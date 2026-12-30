@@ -294,6 +294,22 @@ async fn assuming_forward_rules_needs_an_answer_in_time() {
     assert_eq!(node.applies(), vec![false]);
 }
 
+/// With the assumption, a read that fails (the reader's answer when it
+/// can't connect) or doesn't answer in time leaves an unlabeled Node as it is.
+#[tokio::test(start_paused = true)]
+async fn assuming_forward_rules_keeps_the_label_off_without_a_timely_read() {
+    for read in [Reply::Answer(ManagerAnswer::default()), Reply::Hang] {
+        let shim = FakeShim::new(Reply::Answer(true));
+        let manager = FakeManager::new(read);
+        let node = FakeNode::new(Some(None));
+        let mut publisher = assuming(&shim, &manager, &node);
+        publisher.pass().await;
+        publisher.pass().await;
+        assert_eq!(node.applies(), Vec::<bool>::new());
+        assert_eq!(manager.calls.load(Ordering::SeqCst), 2);
+    }
+}
+
 #[tokio::test]
 async fn a_current_label_is_not_written_again() {
     let shim = FakeShim::new(Reply::Answer(true));
