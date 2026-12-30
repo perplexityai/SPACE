@@ -72,6 +72,7 @@ const (
 	sandboxCheckpointAnnotation                  = "space.pplx.net/checkpoint"
 	sandboxVCPUAnnotation                        = "space.pplx.net/vcpu"
 	sandboxMemoryMiBAnnotation                   = "space.pplx.net/memory-mib"
+	sandboxPoolSlotIDAnnotation                  = "space.pplx.net/pool-slot-id"
 	sandboxMemoryDeclaredAnnotation              = "space.pplx.net/memory-declared"
 	sandboxExecutionGenerationAnnotation         = "space.pplx.net/execution-generation"
 	sandboxActivationAttemptIDAnnotation         = "space.pplx.net/activation-attempt-id"
@@ -737,6 +738,7 @@ func (s *spaceTaskService) Create(ctx context.Context, r *taskAPI.CreateTaskRequ
 		return nil, status.Errorf(codes.InvalidArgument, "parse sandbox network policy: %v", err)
 	}
 	createReq := &pb.CreateRequest{
+		WarmPoolSlot:            spec.Annotations[sandboxPoolSlotIDAnnotation] != "",
 		Template:                sandboxTemplate,
 		Owner:                   sandboxOwner,
 		Runtime:                 runtime,

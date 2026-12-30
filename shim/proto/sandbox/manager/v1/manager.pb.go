@@ -2725,8 +2725,12 @@ type CreateRequest struct {
 	// unguarded: such a create is refused when its policy or template default
 	// has forward rules.
 	ExpectedPolicyRef string `protobuf:"bytes,34,opt,name=expected_policy_ref,json=expectedPolicyRef,proto3" json:"expected_policy_ref,omitempty"`
-	unknownFields     protoimpl.UnknownFields
-	sizeCache         protoimpl.SizeCache
+	// This sandbox boots as a Kubernetes warm-pool slot. Its usage isn't reported
+	// until a control-plane Wake claims it. Older readers drop the field and
+	// report the slot from its boot.
+	WarmPoolSlot  bool `protobuf:"varint,36,opt,name=warm_pool_slot,json=warmPoolSlot,proto3" json:"warm_pool_slot,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *CreateRequest) Reset() {
@@ -2960,6 +2964,13 @@ func (x *CreateRequest) GetExpectedPolicyRef() string {
 		return x.ExpectedPolicyRef
 	}
 	return ""
+}
+
+func (x *CreateRequest) GetWarmPoolSlot() bool {
+	if x != nil {
+		return x.WarmPoolSlot
+	}
+	return false
 }
 
 type SetGuestConfigRequest struct {
@@ -14479,7 +14490,7 @@ const file_sandbox_manager_v1_manager_proto_rawDesc = "" +
 	"\x18_last_auto_transition_atB\x12\n" +
 	"\x10_last_auto_errorB\x11\n" +
 	"\x0f_last_access_atB\x12\n" +
-	"\x10_last_command_at\"\xbc\x10\n" +
+	"\x10_last_command_at\"\xe2\x10\n" +
 	"\rCreateRequest\x12R\n" +
 	"\venvironment\x18\x1e \x01(\v20.space.sandbox.manager.v1.EnvironmentCreateInputR\venvironment\x12\x1a\n" +
 	"\btemplate\x18\x01 \x01(\tR\btemplate\x12\x14\n" +
@@ -14512,7 +14523,8 @@ const file_sandbox_manager_v1_manager_proto_rawDesc = "" +
 	"R\x13requiredEnvironment\x88\x01\x01\x12/\n" +
 	"\x11guest_config_json\x18  \x01(\tH\vR\x0fguestConfigJson\x88\x01\x01\x126\n" +
 	"\x17guest_config_generation\x18! \x01(\x04R\x15guestConfigGeneration\x12.\n" +
-	"\x13expected_policy_ref\x18\" \x01(\tR\x11expectedPolicyRef\x1a6\n" +
+	"\x13expected_policy_ref\x18\" \x01(\tR\x11expectedPolicyRef\x12$\n" +
+	"\x0ewarm_pool_slot\x18$ \x01(\bR\fwarmPoolSlot\x1a6\n" +
 	"\bEnvEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01B\x10\n" +
