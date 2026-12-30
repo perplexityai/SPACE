@@ -271,6 +271,7 @@ impl ColdPodMetadata {
             network_policy_json: &self.network_policy_json,
             network_policy_generation: self.network_policy_generation,
             network_policy_authority: self.authority,
+            expected_network_policy_ref: None,
             vcpu: resources.vcpu,
             memory_mib: resources.memory_mib,
             memory_declared,

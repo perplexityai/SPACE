@@ -508,6 +508,7 @@ fn evacuation_runtime(_sandbox_owner: &SandboxOwner) -> SandboxRuntimePodMetadat
         network_policy_json: EVAC_TEST_NETWORK_POLICY,
         network_policy_generation: 1,
         network_policy_authority: PolicyAuthority::Cluster,
+        expected_network_policy_ref: None,
         volume_encryption: false,
         vcpu: None,
         memory_mib: None,

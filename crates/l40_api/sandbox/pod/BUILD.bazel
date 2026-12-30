@@ -14,6 +14,7 @@ space_rust_library(
         "//crates/l10_foundation/env/vars:lib": "pplx_space_env_vars",
         "//crates/l20_domain/accounts:lib": "pplx_space_accounts",
         "//crates/l20_domain/execution/spec:lib": "pplx_space_execution_spec",
+        "//crates/l20_domain/net/common:lib": "pplx_space_net_common",
         "//crates/l20_domain/node/model:lib": "pplx_space_node_model",
         "//crates/l20_domain/policy/authority:lib": "pplx_space_policy_authority",
         "//crates/l20_domain/sandbox/model:lib": "pplx_space_sandbox_model",
@@ -31,6 +32,7 @@ space_rust_library(
         "//crates/l10_foundation/env/vars:lib",
         "//crates/l20_domain/accounts:lib",
         "//crates/l20_domain/execution/spec:lib",
+        "//crates/l20_domain/net/common:lib",
         "//crates/l20_domain/node/model:lib",
         "//crates/l20_domain/policy/authority:lib",
         "//crates/l20_domain/sandbox/model:lib",
@@ -79,6 +81,7 @@ space_rust_test(
     },
     compile_data = [
         "//crates/l40_api/sandbox/pod/fixtures:all_snapshots",
+        "//shim:guarded_policy.go",
         "//shim/testdata:srcs",
     ],
     crate_features = ["default"],
@@ -87,6 +90,7 @@ space_rust_test(
     data = [
         "src/tests.rs",
         "//crates/l40_api/sandbox/pod/fixtures:all_snapshots",
+        "//shim:guarded_policy.go",
         "//shim/testdata:srcs",
     ],
     edition = "2024",
