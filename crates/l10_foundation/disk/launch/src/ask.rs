@@ -100,17 +100,17 @@ impl Answer {
         encode(self.number, self.status.code(), 0)
     }
 
-    /// `None` when `message` has another length. A status that is not known
-    /// is [`Status::Failed`].
+    /// `None` when `message` has another length or a status that is not known.
     #[must_use]
     pub fn decode(message: &[u8]) -> Option<Self> {
         let (number, status, _) = decode(message)?;
         let status = match status {
             0 => Status::Present,
             1 => Status::Later,
+            2 => Status::Failed,
             3 => Status::Refused,
             4 => Status::Passed,
-            _ => Status::Failed,
+            _ => return None,
         };
         Some(Self { number, status })
     }
@@ -168,8 +168,8 @@ mod tests {
             assert_eq!(answer.encode(), bytes);
             assert_eq!(Answer::decode(&bytes), Some(answer));
         }
-        let unknown = encode(7, 9, 0);
-        let answer = Answer::decode(&unknown).expect("an answer");
-        assert_eq!(answer.status, Status::Failed);
+        for unknown in [5, u32::MAX] {
+            assert_eq!(Answer::decode(&encode(7, unknown, 0)), None);
+        }
     }
 }
