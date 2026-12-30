@@ -474,17 +474,50 @@ fn a_sticky_folder_of_roots_names_its_server_by_its_group() {
     assert!(!is(2000, 1000, 2000, 0o41770));
 }
 
-/// The folder of the socket says whose it is. `/tmp` is root's.
+/// The folder of the socket says whose it is. `/tmp` is root's on most
+/// systems; where it is this user's, `/var/tmp` stands in.
 #[tokio::test]
 async fn a_socket_of_another_user_than_its_folder_is_not_spoken_to() {
-    if std::fs::metadata("/tmp").unwrap().uid() == own_uid() {
+    if !pplx_space_test_env::unprivileged_or_skip("own a socket in a folder of another user") {
         return;
     }
-    let socket = PathBuf::from(format!("/tmp/{}.sock", uuid::Uuid::now_v7()));
+    let folder = ["/tmp", "/var/tmp"]
+        .into_iter()
+        .find(|folder| std::fs::metadata(folder).is_ok_and(|found| found.uid() != own_uid()))
+        .expect("a folder of another user");
+    let socket = PathBuf::from(format!("{folder}/{}.sock", uuid::Uuid::now_v7()));
     let _listener = UnixListener::bind(&socket).unwrap();
     let error = SocketControl.health(&socket, LONG).await.unwrap_err();
     std::fs::remove_file(&socket).unwrap();
     assert!(matches!(error, ControlError::PeerUser { .. }), "{error:?}");
+}
+
+/// A bare name is in the current directory. The call is made in a process of
+/// its own, so that no other test sees the directory change.
+#[test]
+fn a_socket_named_without_a_folder_is_spoken_to() {
+    const NAME: &str = "control::tests::a_socket_named_without_a_folder_is_spoken_to";
+    const IN_ITS_FOLDER: &str = "PPLX_SPACE_TEST_IN_SOCKET_FOLDER";
+    if std::env::var_os(IN_ITS_FOLDER).is_none() {
+        let folder = TempDir::new().unwrap();
+        let ran = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([NAME, "--exact", "--nocapture"])
+            .env(IN_ITS_FOLDER, "1")
+            .current_dir(folder.path())
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&ran.stdout);
+        let why = String::from_utf8_lossy(&ran.stderr);
+        assert!(ran.status.success(), "{said}{why}");
+        assert!(said.contains("1 passed"), "{said}");
+        return;
+    }
+    let mut runtime = tokio::runtime::Builder::new_current_thread();
+    runtime.enable_all().build().unwrap().block_on(async {
+        let socket = std::path::Path::new("c.sock");
+        let _listener = bind_control(socket).unwrap();
+        socket::connect(socket, None, false).await.unwrap();
+    });
 }
 
 /// The check of the process is put to every verb, and one that says no ends

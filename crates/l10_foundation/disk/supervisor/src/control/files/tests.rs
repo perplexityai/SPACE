@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use tokio::io::AsyncWriteExt as _;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::UnixStream;
 
 use crate::control::{ControlError, bind_control};
@@ -130,24 +130,33 @@ async fn bytes_after_the_line_are_refused_and_the_file_closed() {
 
 #[tokio::test]
 async fn a_call_with_too_many_files_is_not_sent() {
-    let (mut send, _receive) = UnixStream::pair().unwrap();
+    let (mut send, receive) = UnixStream::pair().unwrap();
     let file = marked("one");
     let files = vec![file.as_fd(); MAX_FILES + 1];
     let error = send_with_files(&mut send, b"{}\n", &files)
         .await
         .unwrap_err();
     assert!(matches!(error, FilesError::TooManyFiles), "{error}");
+    assert_nothing_arrived(send, receive).await;
 }
 
 #[tokio::test]
 async fn a_line_that_cannot_carry_its_files_is_not_sent() {
-    let (mut send, _receive) = UnixStream::pair().unwrap();
+    let (mut send, receive) = UnixStream::pair().unwrap();
     let file = marked("one");
     let files = vec![file.as_fd(); 300];
     for line in [&b"\n"[..], &b"{}"[..], &b"{}\n{}\n"[..]] {
         let error = send_with_files(&mut send, line, &files).await.unwrap_err();
         assert!(matches!(error, FilesError::BadLine), "{error}");
     }
+    assert_nothing_arrived(send, receive).await;
+}
+
+async fn assert_nothing_arrived(send: UnixStream, mut receive: UnixStream) {
+    drop(send);
+    let mut bytes = Vec::new();
+    receive.read_to_end(&mut bytes).await.unwrap();
+    assert!(bytes.is_empty(), "{bytes:?}");
 }
 
 const LIMIT: Duration = Duration::from_secs(5);
@@ -184,6 +193,19 @@ async fn a_call_with_files_is_answered() {
     let answer = call_with_files(&path, None, b"{}\n", &files, LIMIT).await;
     assert_eq!(answer.unwrap(), b"2\n");
     assert_eq!(taken.load(Ordering::SeqCst), 1);
+}
+
+/// The server waits for a request here, so no answer comes to wait for.
+#[tokio::test]
+async fn a_call_that_cannot_be_sent_fails_without_an_answer() {
+    let folder = tempfile::tempdir().unwrap();
+    let (path, _taken) = serve(folder.path(), own_uid(), Duration::MAX);
+    let answer = call_with_files(&path, None, b"{}", &[], LIMIT).await;
+    let Err(ControlError::Io(error)) = &answer else {
+        panic!("{answer:?}");
+    };
+    let cause = error.get_ref().and_then(|cause| cause.downcast_ref());
+    assert!(matches!(cause, Some(FilesError::BadLine)), "{error}");
 }
 
 #[tokio::test]

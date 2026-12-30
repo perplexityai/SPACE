@@ -107,7 +107,11 @@ pub(super) async fn connect(
         .await
         .map_err(ControlError::Connect)?;
     let peer = stream.peer_cred().map_err(ControlError::Io)?;
-    let folder = socket.parent().unwrap_or(socket);
+    // The parent of a bare name is empty, and stands for the current directory.
+    let folder = match socket.parent() {
+        Some(parent) if parent.as_os_str().is_empty() => Path::new("."),
+        parent => parent.unwrap_or(socket),
+    };
     // Followed: the server of a sandbox has the folders of its volumes in one of
     // its own, and each is named by a link that the node manager made.
     let found = std::fs::metadata(folder).map_err(ControlError::Io)?;

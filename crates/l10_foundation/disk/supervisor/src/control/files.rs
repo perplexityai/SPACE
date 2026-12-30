@@ -258,11 +258,15 @@ pub async fn call_with_files(
         let mut stream = socket::connect(socket, is_server, false).await?;
         // A refusal can be written while the rest is still being sent, so a
         // failed send does not stand in the answer's way.
-        let sent = send_with_files(&mut stream, line, files).await;
+        let sent = match send_with_files(&mut stream, line, files).await {
+            Ok(()) => Ok(()),
+            Err(FilesError::Io(error)) => Err(error),
+            // Refused here with nothing sent, so no answer comes.
+            Err(error) => return Err(ControlError::Io(io::Error::other(error))),
+        };
         match (socket::read_line(&mut stream).await, sent) {
             (Ok(Line::Whole(answer)), _) => Ok(answer),
-            (_, Err(FilesError::Io(error))) | (Err(error), _) => Err(ControlError::Io(error)),
-            (_, Err(error)) => Err(ControlError::Io(io::Error::other(error))),
+            (_, Err(error)) | (Err(error), _) => Err(ControlError::Io(error)),
             (Ok(Line::TooLarge), Ok(())) => Err(ControlError::TooLarge),
             (Ok(Line::Closed), Ok(())) => Err(ControlError::Closed),
         }
