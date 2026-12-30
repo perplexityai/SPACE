@@ -69,7 +69,7 @@ fn open_direct(path: &Path) -> LocalFile {
 }
 
 /// A runtime on the thread of the test whose blocking pool has one thread.
-fn runtime_with_one_pool_thread() -> Runtime {
+pub(super) fn runtime_with_one_pool_thread() -> Runtime {
     Builder::new_current_thread()
         .max_blocking_threads(1)
         .build()
@@ -80,7 +80,7 @@ fn runtime_with_one_pool_thread() -> Runtime {
 /// message or is dropped. The pool runs its tasks in the order in which they come, so until
 /// then no other pool task of the runtime runs.
 #[must_use = "the pool is held only while the sender lives"]
-fn hold_the_pool(runtime: &Runtime) -> Sender<()> {
+pub(super) fn hold_the_pool(runtime: &Runtime) -> Sender<()> {
     let (release, released) = channel::<()>();
     drop(runtime.spawn_blocking(move || released.recv().is_ok()));
     release

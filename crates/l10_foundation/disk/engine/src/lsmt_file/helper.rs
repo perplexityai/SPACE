@@ -176,6 +176,26 @@ pub(super) fn parse_uuid_field(field: &[u8]) -> Option<Uuid> {
     Uuid::parse_str(s).ok()
 }
 
+/// The parent id in the header of the write file whose data file is `data_file`,
+/// read before the file is opened. It reads the header block and changes no file.
+///
+/// `None` is an empty field. The only other accepted text is the hyphenated one
+/// that a new file is given, up to the first zero byte.
+pub async fn read_rw_parent_uuid(data_file: &Arc<dyn VirtualFile>) -> Result<Option<Uuid>> {
+    let header = verify_ht(data_file, false, 0).await?;
+    let field = header.parent_uuid;
+    let text = field.split(|b| *b == 0).next().unwrap_or(&field);
+    if text.is_empty() {
+        return Ok(None);
+    }
+    std::str::from_utf8(text)
+        .ok()
+        .filter(|text| text.len() == uuid::fmt::Hyphenated::LENGTH)
+        .and_then(|text| Uuid::try_parse(text).ok())
+        .map(Some)
+        .context("the parent id of the header is not a hyphenated UUID")
+}
+
 /// Not in the ported source, which takes every field that is no uuid for no parent.
 pub(super) fn parse_parent_field(field: &[u8]) -> ParentField {
     let mut nil = [0; 37];
@@ -310,7 +330,7 @@ fn header_block(header: &HeaderTrailer) -> Vec<u8> {
 /// The header that `create` wrote to the data file of the pair whose index file starts with
 /// `block`: the two changes of `create` are turned back. `None` for a block that `create`
 /// does not write, which has no known way back.
-fn data_header_of_index_block(block: &[u8]) -> Option<HeaderTrailer> {
+pub(super) fn data_header_of_index_block(block: &[u8]) -> Option<HeaderTrailer> {
     let (head, _) = block.split_at_checked(size_of::<HeaderTrailer>())?;
     let mut data = HeaderTrailer::read_from_bytes(head).ok()?;
     data.set_data_file();
@@ -712,6 +732,15 @@ async fn load_index(
     let read = file.read_at_into(offset, &mut raw_bytes).await?;
     ensure!(read >= size_bytes, "Index file too short");
 
+    mappings_of(&raw_bytes, count, reset_tag)
+}
+
+/// The mappings that the `count` records in `raw_bytes` hold.
+pub(super) fn mappings_of(
+    raw_bytes: &[u8],
+    count: usize,
+    reset_tag: bool,
+) -> Result<Vec<SegmentMapping>> {
     let mut mappings = try_vec_with_capacity::<SegmentMapping>(count, || {
         format!("cannot take memory for {count} index mappings")
     })?;

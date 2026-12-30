@@ -1,6 +1,6 @@
 //! Tests of the read-only layer file and of the functions of `stack.rs` that open and stack
-//! sealed layers, beyond the upstream tests of `carried_readonly.rs`. No function of this
-//! crate seals a file yet, so each test writes its sealed layers by hand: the header at 0,
+//! sealed layers, beyond the upstream tests of `carried_readonly.rs`. Each test writes its
+//! sealed layers by hand: the header at 0,
 //! the data, the index records, padded with 0xff to a sector and then with zeros to 4096
 //! bytes, and the trailer of 4096 bytes.
 

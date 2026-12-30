@@ -6,6 +6,7 @@
 use super::port_readwrite_open::{
     BLOCK, LARGEST_IO_SIZE, MIB, RECORD, Upper, assert_message, refused, until_waits,
 };
+use super::sealed::open_file_ro;
 use crate::lsmt_file::backend::local::LocalFile;
 use crate::lsmt_file::error::{Result, bail};
 use crate::lsmt_file::io::virtual_file::VirtualFile;
@@ -588,6 +589,29 @@ async fn a_whole_sector_with_no_record_is_never_read_and_the_next_write_goes_aft
 }
 
 #[tokio::test]
+async fn a_torn_log_upper_is_sealed_with_every_block_and_no_digest() {
+    for tail in [1, 511, 513, 4095] {
+        for write in [false, true] {
+            let upper = torn(tail).await;
+            let file = upper.open(vec![]).await.unwrap();
+            let mut image = pattern(4096, 39);
+            image.resize(8192, 0);
+            if write {
+                file.write_at(4096, &pattern(4096, 40)).await.unwrap();
+                image[4096..].copy_from_slice(&pattern(4096, 40));
+            }
+            assert!(file.close_seal().await.unwrap().is_none(), "{tail} {write}");
+            drop(file);
+            let sealed = open_file_ro(upper.data.clone()).await.unwrap();
+            assert!(
+                sealed.read_at(0, 8192).await.unwrap() == image,
+                "{tail} {write}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn open_refuses_a_record_that_ends_in_the_gap_after_a_torn_tail() {
     for tail in [1usize, 511, 513, 4095] {
         let upper = torn(tail).await;
@@ -643,7 +667,7 @@ async fn open_refuses_a_data_file_size_that_has_no_next_sector() {
 }
 
 #[tokio::test]
-async fn truncate_sync_and_discard_of_the_file_are_not_supported_yet() {
+async fn truncate_and_discard_of_the_file_are_not_supported_yet() {
     for layout in LAYOUTS {
         let upper = Upper::created(layout, MIB).await;
         let file = upper.open(vec![]).await.unwrap();
@@ -654,7 +678,6 @@ async fn truncate_sync_and_discard_of_the_file_are_not_supported_yet() {
             &refused(file.truncate(MIB).await),
             "truncate is not supported",
         );
-        assert_message(&refused(file.sync().await), "sync is not supported");
         assert_message(
             &refused(file.discard(0, 4096).await),
             "discard is not supported",

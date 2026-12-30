@@ -8,7 +8,8 @@ use crate::lsmt_file::error::{FileError, FileErrorKind, Result, bail};
 use crate::lsmt_file::helper::rw_header;
 use crate::lsmt_file::io::virtual_file::VirtualFile;
 use crate::lsmt_file::{
-    LSMTFile, LSMTFileType, LayerInfo, MAX_STACK_LAYERS, RwLayout, create_file_rw, open_file_rw,
+    LSMTFile, LSMTFileType, LayerInfo, MAX_STACK_LAYERS, RwLayout, create_file_rw,
+    create_mappings_from_sparse, open_file_rw, validate_rw_header_pair_paths,
 };
 use crate::lsmt_index::format::{DiskSegmentMapping, HeaderTrailer, NO_PHYSICAL_OFFSET};
 use crate::lsmt_index::index::{IndexError, LogIndex, ReadOnlyIndex, Segment, SegmentMapping};
@@ -44,7 +45,6 @@ pub(super) async fn until_waits(file: &LSMTFile, before: usize, ended: impl Fn()
 const DEFAULT_IO_SIZE: usize = 4 * 1024 * 1024;
 /// The largest size of one I/O: 2047 blocks of 4096 bytes, 16376 sectors.
 pub(super) const LARGEST_IO_SIZE: usize = 8_384_512;
-const UPPER_UUID: Uuid = Uuid::from_u128(0x0123_4567_89ab_cdef_fedc_ba98_7654_3210);
 const PARENT_UUID: Uuid = Uuid::from_u128(0xfedc_ba98_7654_3210_0123_4567_89ab_cdef);
 
 /// The error of a call that must be refused.
@@ -67,6 +67,7 @@ pub(super) struct Upper {
     dir: TempDir,
     pub(super) data: Arc<LocalFile>,
     pub(super) index: Arc<LocalFile>,
+    pub(super) uuid: Uuid,
 }
 
 impl Upper {
@@ -74,7 +75,13 @@ impl Upper {
         let dir = tempfile::tempdir().unwrap();
         let data = Arc::new(LocalFile::new(dir.path().join("upper.data")).unwrap());
         let index = Arc::new(LocalFile::new(dir.path().join("upper.index")).unwrap());
-        Self { dir, data, index }
+        let uuid = Uuid::now_v7();
+        Self {
+            dir,
+            data,
+            index,
+            uuid,
+        }
     }
 
     pub(super) fn data_path(&self) -> std::path::PathBuf {
@@ -88,7 +95,7 @@ impl Upper {
     pub(super) fn info(&self, layout: RwLayout, virtual_size: u64) -> LayerInfo {
         let mut info = LayerInfo::new(self.data.clone(), Some(self.index.clone()), virtual_size);
         info.rw_layout = layout;
-        info.uuid = UPPER_UUID;
+        info.uuid = self.uuid;
         info
     }
 
@@ -284,7 +291,7 @@ async fn create_file_rw_writes_every_field_of_its_argument_to_both_headers() {
 
         assert_eq!(file.file_type(), file_type);
         assert_eq!(file.lower_count(), 0);
-        assert_eq!(file.get_uuid(0).unwrap(), UPPER_UUID);
+        assert_eq!(file.get_uuid(0).unwrap(), upper.uuid);
         assert_message(&refused(file.get_uuid(1)), "layer_idx 1 out of range");
         let layers = file.get_lower_files();
         assert_eq!(layers.len(), 1);
@@ -313,7 +320,7 @@ async fn create_file_rw_writes_every_field_of_its_argument_to_both_headers() {
             assert_eq!(header.size.get() as usize, size_of::<HeaderTrailer>());
             assert_eq!(header.virtual_size.get(), 3 * MIB);
             assert_eq!(header.index_size.get(), 0);
-            assert_eq!(header.uuid.to_vec(), uuid_field(UPPER_UUID));
+            assert_eq!(header.uuid.to_vec(), uuid_field(upper.uuid));
             assert_eq!(header.parent_uuid.to_vec(), uuid_field(PARENT_UUID));
             let (tag, rest) = header.user_tag.split_at(17);
             assert_eq!(tag, b"a tag of the user");
@@ -429,6 +436,28 @@ async fn create_refuses_a_sparse_size_past_u64_max_before_it_writes() {
     assert_eq!(*data.truncated_to.lock().unwrap(), None);
 }
 
+/// The data file of a sparse upper is the header block and the virtual size, and both
+/// `validate_rw_header_pair_paths` and `create_mappings_from_sparse` take whole sectors
+/// only. A file that `create` makes passes both, and `create` makes none that would not.
+#[tokio::test]
+async fn a_sparse_upper_that_create_makes_passes_the_checks_of_whole_sectors() {
+    let upper = Upper::new();
+    let file = LSMTFile::create(upper.data.clone(), Some(upper.index.clone()), 1536, true)
+        .await
+        .unwrap();
+    file.write_at(0, &[0xAB; 512]).await.unwrap();
+    let (data_path, index_path) = (upper.data_path(), upper.index_path());
+    validate_rw_header_pair_paths(&data_path, Some(&index_path), 1536, RwLayout::Sparse).unwrap();
+    let data: Arc<dyn VirtualFile> = upper.data.clone();
+    let mappings = create_mappings_from_sparse(&data, BLOCK).await.unwrap();
+    assert_eq!(mappings, [SegmentMapping::new(0, 3, 8, false, 0)]);
+
+    let odd = Upper::new();
+    let err = refused(LSMTFile::create(odd.data.clone(), None, 100, true).await);
+    assert_message(&err, "the virtual size 100 is not a multiple of 512 bytes");
+    assert_eq!(fs::metadata(odd.data_path()).unwrap().len(), 0);
+}
+
 // ---------------------------------------------------------------------------
 // open
 // ---------------------------------------------------------------------------
@@ -447,7 +476,7 @@ async fn open_gives_the_layout_and_the_uuid_of_the_header() {
             .unwrap();
         assert_eq!(file.file_type(), file_type);
         assert_eq!(file.lower_count(), 0);
-        assert_eq!(file.get_uuid(0).unwrap(), UPPER_UUID);
+        assert_eq!(file.get_uuid(0).unwrap(), upper.uuid);
         let layers = file.get_lower_files();
         assert_eq!(layers.len(), 1);
         assert_eq!(address(&layers[0]), address(&upper.data));
@@ -524,7 +553,7 @@ async fn open_loads_the_records_of_the_index_file_with_the_tag_of_the_upper_laye
         assert_eq!(file.lower_count(), 2);
         assert_eq!(file.get_uuid(0).unwrap(), Uuid::nil());
         assert_eq!(file.get_uuid(1).unwrap(), Uuid::nil());
-        assert_eq!(file.get_uuid(2).unwrap(), UPPER_UUID);
+        assert_eq!(file.get_uuid(2).unwrap(), upper.uuid);
         assert_message(&refused(file.get_uuid(3)), "layer_idx 3 out of range");
         let layers = file.get_lower_files();
         let addresses: Vec<_> = layers.iter().map(address).collect();
@@ -915,7 +944,7 @@ async fn open_refuses_a_lower_index_with_the_tag_of_no_lower_layer() {
 
 /// The header block of a sparse upper of `virtual_size`.
 fn sparse_header_block(virtual_size: u64) -> Vec<u8> {
-    let header = rw_header(virtual_size, RwLayout::Sparse, UPPER_UUID, None, None).unwrap();
+    let header = rw_header(virtual_size, RwLayout::Sparse, Uuid::now_v7(), None, None).unwrap();
     let mut block = header.as_bytes().to_vec();
     block.resize(BLOCK as usize, 0);
     block

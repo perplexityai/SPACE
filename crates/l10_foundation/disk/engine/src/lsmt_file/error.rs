@@ -32,7 +32,16 @@ pub enum FileErrorKind {
     Io(std::io::ErrorKind),
     /// An error that carries no OS error number and is not an `io::Error`.
     Other,
+    /// Not a fault of a file: a read of a write file that `stack_files` has replaced. The
+    /// error has [`MovedError`] in its cause chain. Make the call again on the file that
+    /// `stack_files` returned.
+    Moved,
 }
+
+/// The cause of a refused read of a write file that `stack_files` has replaced.
+#[derive(Debug, thiserror::Error)]
+#[error("the file was stacked: the object that stack_files returned has its files")]
+pub struct MovedError;
 
 /// Why [`stack_files`](crate::lsmt_file::stack_files) does not take the write file for the
 /// child of the newest lower layer, or why [`open_files_ro`](crate::lsmt_file::open_files_ro)
@@ -155,6 +164,23 @@ impl FileError {
         }
     }
 
+    /// The error of a read of a replaced write file.
+    pub(crate) fn moved() -> Self {
+        Self(Repr::Context {
+            message: "moved: use the returned object".into(),
+            source: Box::new(MovedError),
+        })
+    }
+
+    /// The error that this one holds, without a message in front of it; an error that is
+    /// only a message is held as it is.
+    pub(crate) fn into_cause(self) -> Cause {
+        match self.0 {
+            Repr::Wrapped(cause) | Repr::Context { source: cause, .. } => cause,
+            message @ Repr::Message(_) => Box::new(Self(message)),
+        }
+    }
+
     /// The kind of the error. Only the error itself is looked at, not its causes. A message
     /// in front of an error (`context` on a `Result`) does not change the kind: it is the
     /// kind of the error under the message.
@@ -167,6 +193,9 @@ impl FileError {
             Repr::Message(_) => return FileErrorKind::Other,
             Repr::Wrapped(cause) | Repr::Context { source: cause, .. } => cause,
         };
+        if cause.is::<MovedError>() {
+            return FileErrorKind::Moved;
+        }
         if let Some(io) = cause.downcast_ref::<std::io::Error>() {
             return io
                 .raw_os_error()

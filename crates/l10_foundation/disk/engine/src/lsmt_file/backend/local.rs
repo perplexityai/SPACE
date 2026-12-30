@@ -13,6 +13,7 @@ use crate::lsmt_file::error::{Context, FileError, Result, ensure};
 use async_trait::async_trait;
 use bytes::Bytes;
 use nix::errno::Errno;
+use nix::fcntl::{FcntlArg, fcntl};
 use std::cmp::min;
 use std::fmt;
 use std::fs::{File, OpenOptions};
@@ -20,10 +21,12 @@ use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::lsmt_file::aligned_buffer::AlignedBuffer;
 use crate::lsmt_file::io::virtual_file::{BlockingRead, VirtualFile};
 use crate::lsmt_file::sys;
+use tokio::sync::Notify;
 
 const DIRECT_IO_ALIGNMENT: usize = 512;
 #[cfg(test)]
@@ -166,16 +169,7 @@ impl LocalFileBuilder {
                 .with_context(|| format!("truncate {} after direct io setup", path.display()))?;
         }
 
-        Ok(LocalFile {
-            inner: Arc::new(LocalFileInner {
-                path,
-                file,
-                direct_io: self.direct_io,
-                writable: self.write,
-                #[cfg(test)]
-                write_calls: std::sync::atomic::AtomicU64::new(0),
-            }),
-        })
+        Ok(LocalFile::holding(path, file, self.direct_io, self.write))
     }
 }
 
@@ -233,6 +227,27 @@ pub(crate) fn read_in_units(
     Ok(read)
 }
 
+/// The pool tasks of one [`LocalFile`] that change the file and have not ended.
+#[derive(Default)]
+struct PoolWrites {
+    running: AtomicUsize,
+    none: Notify,
+}
+
+/// Counts one such task until it is dropped. The closure of the task owns it, so it is
+/// dropped when the closure returns or panics, and also when the runtime drops a closure
+/// that it never ran.
+struct PoolWrite(Arc<LocalFileInner>);
+
+impl Drop for PoolWrite {
+    fn drop(&mut self) {
+        let writes = &self.0.pool_writes;
+        if writes.running.fetch_sub(1, Ordering::SeqCst) == 1 {
+            writes.none.notify_waiters();
+        }
+    }
+}
+
 /// Shared state of a [`LocalFile`], held behind an `Arc`.
 ///
 /// Split out from `LocalFile` so that the `'static` closures handed to
@@ -246,6 +261,7 @@ struct LocalFileInner {
     /// Whether the file was opened with `write`. The descriptor is not asked: on macOS an
     /// open of `/dev/fd/N` duplicates the descriptor `N` with the access that it has.
     writable: bool,
+    pool_writes: PoolWrites,
     /// Test-only probe counting synchronous positional-write submissions (the
     /// buffered small-write fast path plus explicit sync-pwrite calls).
     #[cfg(test)]
@@ -274,6 +290,47 @@ impl LocalFile {
     /// had.
     pub fn builder() -> LocalFileBuilder {
         LocalFileBuilder::new()
+    }
+
+    /// A [`LocalFile`] over a file that is already open. The call opens, makes and cuts
+    /// nothing. `path` is only what errors and [`Self::path`] give. Direct I/O, with its
+    /// alignment rules, is on where the descriptor has the `O_DIRECT` flag; on a platform
+    /// without that open flag the file is buffered. A descriptor with `O_APPEND` is
+    /// refused.
+    ///
+    /// The flags are read once, in this call: no other holder of the descriptor, or of a
+    /// copy of it, may change them after the file is handed over. `O_APPEND` set later
+    /// makes a positioned write go to the end of the file without an error. Give regular
+    /// files only: the call does not look at the kind of the file, so a folder, a pipe or
+    /// a device is taken. A read-only or write-only descriptor is taken too; a change
+    /// through the first is refused by name, and a read of the second fails at use
+    /// with `EBADF`.
+    pub fn from_file(file: File, path: PathBuf) -> Result<Self> {
+        let flags = fcntl(&file, FcntlArg::F_GETFL)
+            .with_context(|| format!("read the flags of {}", path.display()))?;
+        // Linux writes at the end of such a file, whatever offset the write names.
+        ensure!(
+            flags & libc::O_APPEND == 0,
+            "{} is open for append: a write would not go to its offset",
+            path.display()
+        );
+        let direct_io = sys::direct_io_open_flag().is_some_and(|flag| flags & flag != 0);
+        let writable = flags & libc::O_ACCMODE != libc::O_RDONLY;
+        Ok(Self::holding(path, file, direct_io, writable))
+    }
+
+    fn holding(path: PathBuf, file: File, direct_io: bool, writable: bool) -> Self {
+        Self {
+            inner: Arc::new(LocalFileInner {
+                path,
+                file,
+                direct_io,
+                writable,
+                pool_writes: PoolWrites::default(),
+                #[cfg(test)]
+                write_calls: std::sync::atomic::AtomicU64::new(0),
+            }),
+        }
     }
 
     /// Convenience: create-and-truncate (equivalent to the old `LocalFile::new`).
@@ -324,6 +381,25 @@ impl LocalFile {
             .await
             .map_err(|e| FileError::msg(format!("LocalFile {op} join blocking task failed: {e:?}")))
             .flatten()
+    }
+
+    /// [`Self::offload`] for an operation that changes the bytes or the size of the file:
+    /// the pool task is counted until it ends.
+    async fn offload_write<F, T>(&self, op: &'static str, f: F) -> Result<T>
+    where
+        F: FnOnce(&LocalFileInner) -> Result<T> + Send + 'static,
+        T: Send + 'static,
+    {
+        self.inner
+            .pool_writes
+            .running
+            .fetch_add(1, Ordering::SeqCst);
+        let counted = PoolWrite(self.inner.clone());
+        self.offload(op, move |inner| {
+            let _counted = counted;
+            f(inner)
+        })
+        .await
     }
 }
 
@@ -493,6 +569,18 @@ impl VirtualFile for LocalFile {
         Some(self)
     }
 
+    async fn wait_for_pool_writes(&self) {
+        let writes = &self.inner.pool_writes;
+        loop {
+            // Made before the count is read, so that the last task cannot end unseen.
+            let none = writes.none.notified();
+            if writes.running.load(Ordering::SeqCst) == 0 {
+                return;
+            }
+            none.await;
+        }
+    }
+
     /// Offloaded: the `pread` runs on the blocking pool, into memory that the
     /// pool task owns, and the bytes are then copied to `dst` on the calling
     /// thread. That is one copy, for a buffered file and for direct I/O alike:
@@ -556,7 +644,7 @@ impl VirtualFile for LocalFile {
         } else {
             Bytes::copy_from_slice(buf)
         };
-        self.offload("write_at", move |inner| inner.write_at_sync(offset, &data))
+        self.offload_write("write_at", move |inner| inner.write_at_sync(offset, &data))
             .await
     }
 
@@ -565,7 +653,7 @@ impl VirtualFile for LocalFile {
         if data.is_empty() {
             return Ok(0);
         }
-        self.offload("write_bytes_at", move |inner| {
+        self.offload_write("write_bytes_at", move |inner| {
             inner.write_at_sync(offset, &data)
         })
         .await
@@ -589,7 +677,7 @@ impl VirtualFile for LocalFile {
     /// still cut or extend the file later.
     async fn truncate(&self, size: u64) -> Result<()> {
         self.inner.require_write("truncate")?;
-        self.offload("truncate", move |inner| {
+        self.offload_write("truncate", move |inner| {
             inner.file.set_len(size)?;
             Ok(())
         })
@@ -672,7 +760,7 @@ impl VirtualFile for LocalFile {
         // as zeros, and a range too small to cover a block releases nothing and
         // still succeeds. Real syscall failures are still propagated, unlike the
         // eviction hints below.
-        self.offload("discard", move |inner| {
+        self.offload_write("discard", move |inner| {
             sys::release_space_hint(inner.file.as_fd(), offset, len)
                 .with_context(|| format!("discard {len} bytes at offset {offset}"))
         })
@@ -684,7 +772,7 @@ impl VirtualFile for LocalFile {
         if len == 0 {
             return Ok(true);
         }
-        self.offload(
+        self.offload_write(
             "preallocate",
             move |inner| match sys::preallocate_extending(inner.file.as_fd(), offset, len) {
                 Ok(()) => Ok(true),

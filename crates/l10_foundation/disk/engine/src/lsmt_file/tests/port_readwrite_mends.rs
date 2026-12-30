@@ -291,14 +291,6 @@ async fn open_refuses_the_index_of_another_upper() {
     let one = upper_with(0, 1).await;
     let other = upper_with(8192, 2).await;
     fs::copy(other.index_path(), one.index_path()).unwrap();
-    // The two uppers of `Upper` have one uuid: give the index another one.
-    let mut bytes = fs::read(one.index_path()).unwrap();
-    let (head, _) = bytes.split_at_mut(size_of::<HeaderTrailer>());
-    let mut header = HeaderTrailer::read_from_bytes(head).unwrap();
-    header.set_uuid(&Uuid::now_v7());
-    head.copy_from_slice(header.as_bytes());
-    fs::write(one.index_path(), bytes).unwrap();
-
     let err = refused(one.open(vec![]).await);
     assert_message(&err, "the index file has another uuid than the data file");
 }
