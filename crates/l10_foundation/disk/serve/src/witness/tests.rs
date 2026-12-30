@@ -180,7 +180,7 @@ fn a_check_that_gets_no_thread_is_made_when_one_is_given() {
         setrlimit(Resource::Nproc, before).unwrap();
     });
     lower.send(give_no_more_threads()).unwrap();
-    assert!(std::thread::Builder::new().spawn(|| ()).is_err());
+    std::thread::Builder::new().spawn(|| ()).unwrap_err();
 
     let verdict = check_with(&file, None, LONG, File::sync_data);
 
