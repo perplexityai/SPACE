@@ -2634,8 +2634,8 @@ async fn try_pull_from(
         ProbedPartition::Pull => {}
     }
     // Arm the cleanup guard before any subvolume create / file write
-    // touches the digest dir. Any error path below — including the
-    // create_subvolume fallback's plain-dir path, manifest parse failure,
+    // touches the digest dir. Any error path below — including a plain
+    // digest dir finalize refuses on a btrfs cache, manifest parse failure,
     // hash mismatch, and atomic write failure — drops the guard, which
     // wipes the dir this pull created so a later pull starts clean.
     // Disarmed below right before the final `Ok(())` once the sqlite upsert
@@ -2643,32 +2643,24 @@ async fn try_pull_from(
     let cleanup_guard = PullCleanupGuard::new(name, content_hash, &digest_dir, cleanup);
     // Create the digest dir as a btrfs subvolume via node-manager.
     // The ioctl requires CAP_SYS_ADMIN, so delegate to privileged
-    // node-manager. An unprivileged direct call would return EPERM and
-    // fall back to a plain directory, breaking btrfs-send's subvolume
-    // precondition. Non-btrfs hosts still fall back to plain mkdir.
-    match crate::btrfs_via_nodemgr::create_template_subvolume(name, content_hash, partition).await {
-        Ok(_path) => {
-            tracing::debug!(
-                template = name,
-                content_hash,
-                dir = %digest_dir,
-                "on-demand pull: digest dir created as btrfs subvolume (via nodemgr)"
-            );
-        }
-        Err(err) => {
-            tracing::info!(
-                template = name,
-                content_hash,
-                dir = %digest_dir,
-                error = %err,
-                "on-demand pull: nodemgr btrfs subvolume create failed; falling back to plain directory"
-            );
-            if let Err(err) = tokio::fs::create_dir_all(&digest_dir).await {
-                warn!(error = %err, template = name, content_hash, dir = %digest_dir, "create digest dir failed; falling through");
-                return Err(PullError::Failure(PullFailure::LocalStorageUnavailable));
-            }
-        }
-    }
+    // node-manager. A plain directory is only an acceptable build dir where
+    // the cache is positively not btrfs; see `create_build_dir`.
+    let cache_filesystem = {
+        let name_dir = PathBuf::from(&name_dir);
+        tokio::task::spawn_blocking(move || CacheFilesystem::of(&name_dir))
+            .await
+            .unwrap_or_else(|error| CacheFilesystem::Unknown(error.to_string()))
+    };
+    let subvolume =
+        crate::btrfs_via_nodemgr::create_template_subvolume(name, content_hash, partition).await;
+    create_build_dir(
+        name,
+        content_hash,
+        &digest_dir,
+        &cache_filesystem,
+        subvolume,
+    )
+    .await?;
     if let Err(err) =
         set_template_cache_permissions(Path::new(&digest_dir), TEMPLATE_CACHE_DIR_MODE)
     {
@@ -2948,14 +2940,15 @@ async fn try_pull_from(
     // authoritative regardless of what an unprivileged local probe
     // would say.
     //
-    // FailedPrecondition from nodemgr (`needs subvolume`) is a
-    // benign skip — the digest dir was installed as a plain dir
-    // (non-btrfs host, or a future create_subvolume fallback path);
-    // those templates remain usable via the legacy create-and-
-    // reflink + Full-codec paths, just without btrfs-send
-    // portability. Any other status surfaces as a warn — the
-    // template lands as state=ready regardless (the codec is
-    // best-effort).
+    // FailedPrecondition from nodemgr (`needs subvolume`) means the digest
+    // dir is a plain directory. Where the cache is positively not btrfs that
+    // is the expected shape and a benign skip: the template remains usable
+    // via the create-and-reflink + Full-codec paths, just without btrfs-send
+    // portability. On a btrfs cache, or one whose filesystem couldn't be
+    // read, the pull fails retryably instead: committing the row would
+    // publish a build that every btrfs-send restore on this node rejects as
+    // a parent. Any other status surfaces as a warn — the template lands as
+    // state=ready regardless and a durable retry stamps it.
     match crate::btrfs_via_nodemgr::finalize_template_subvolume(name, content_hash, partition).await
     {
         Ok(received_uuid) => tracing::debug!(
@@ -2967,6 +2960,20 @@ async fn try_pull_from(
         Err(crate::btrfs_via_nodemgr::BtrfsViaNodemgrError::Rpc { status, .. })
             if status.code() == tonic::Code::FailedPrecondition =>
         {
+            if let Some(refusal) =
+                plain_build_dir_refusal(name, content_hash, &cache_filesystem, status.message())
+            {
+                warn!(
+                    template = name,
+                    content_hash,
+                    dir = %digest_dir,
+                    cache_filesystem = %cache_filesystem,
+                    reason = %status.message(),
+                    "on-demand pull: digest dir is not a btrfs subvolume on a btrfs cache; \
+                     failing the pull rather than publishing a build btrfs-send restores reject"
+                );
+                return Err(refusal);
+            }
             tracing::debug!(
                 template = name,
                 content_hash,
@@ -3086,6 +3093,119 @@ async fn try_pull_from(
             Err(PullError::Failure(PullFailure::LocalDatabaseUnavailable))
         }
     }
+}
+
+/// What the template cache's filesystem is, as far as the shape of a build
+/// dir goes: on btrfs a build dir must be a btrfs subvolume, since btrfs-send
+/// restores on this node need it as their parent; elsewhere it is a plain
+/// directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CacheFilesystem {
+    Btrfs,
+    /// Positively not btrfs: the only filesystem where a plain build dir is
+    /// the expected shape.
+    NotBtrfs,
+    /// The filesystem couldn't be read. Treated like btrfs, so a failure to
+    /// probe never turns into a plain build dir on a btrfs cache.
+    Unknown(String),
+}
+
+impl CacheFilesystem {
+    /// The filesystem `dir` is on. `dir` is a directory of the template
+    /// cache, such as a template's name dir.
+    pub(crate) fn of(dir: &Path) -> Self {
+        match std::fs::File::open(dir).and_then(|dir| pplx_space_btrfs::fd::is_on_btrfs(&dir)) {
+            Ok(true) => Self::Btrfs,
+            Ok(false) => Self::NotBtrfs,
+            Err(error) => Self::Unknown(error.to_string()),
+        }
+    }
+}
+
+impl std::fmt::Display for CacheFilesystem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Btrfs => f.write_str("btrfs"),
+            Self::NotBtrfs => f.write_str("not btrfs"),
+            Self::Unknown(error) => write!(f, "unknown ({error})"),
+        }
+    }
+}
+
+/// Create a pull's build dir, given node-manager's answer to creating it as a
+/// btrfs subvolume.
+///
+/// A failed subvolume create falls back to a plain directory only where the
+/// cache is positively not btrfs. On a btrfs cache, or one whose filesystem
+/// couldn't be read, the pull fails retryably instead: a plain build dir
+/// there would be committed as ready and then rejected as the parent of every
+/// btrfs-send restore of the digest on this node, and no later pull would
+/// replace it. A node-manager that's briefly unreachable is the usual cause,
+/// and the caller's retry pulls again.
+async fn create_build_dir(
+    name: &str,
+    content_hash: &str,
+    digest_dir: &str,
+    cache_filesystem: &CacheFilesystem,
+    subvolume: Result<PathBuf, crate::btrfs_via_nodemgr::BtrfsViaNodemgrError>,
+) -> Result<(), PullError> {
+    let error = match subvolume {
+        Ok(_path) => {
+            tracing::debug!(
+                template = name,
+                content_hash,
+                dir = %digest_dir,
+                "on-demand pull: digest dir created as btrfs subvolume (via nodemgr)"
+            );
+            return Ok(());
+        }
+        Err(error) => error,
+    };
+    if *cache_filesystem != CacheFilesystem::NotBtrfs {
+        warn!(
+            template = name,
+            content_hash,
+            dir = %digest_dir,
+            %cache_filesystem,
+            %error,
+            "on-demand pull: nodemgr btrfs subvolume create failed on a cache that may be btrfs; \
+             failing the pull retryably instead of installing a plain directory"
+        );
+        return Err(PullError::Retryable(Status::unavailable(format!(
+            "could not create the build dir of {name}@{content_hash} as a btrfs subvolume \
+             (cache filesystem {cache_filesystem}): {error}"
+        ))));
+    }
+    tracing::info!(
+        template = name,
+        content_hash,
+        dir = %digest_dir,
+        %error,
+        "on-demand pull: nodemgr btrfs subvolume create failed on a non-btrfs cache; \
+         using a plain directory"
+    );
+    if let Err(err) = tokio::fs::create_dir_all(digest_dir).await {
+        warn!(error = %err, template = name, content_hash, dir = %digest_dir, "create digest dir failed; falling through");
+        return Err(PullError::Failure(PullFailure::LocalStorageUnavailable));
+    }
+    Ok(())
+}
+
+/// The failure of a pull whose finalize found its build dir isn't a btrfs
+/// subvolume, or `None` where that's the expected shape: on a cache that's
+/// positively not btrfs. See [`create_build_dir`].
+fn plain_build_dir_refusal(
+    name: &str,
+    content_hash: &str,
+    cache_filesystem: &CacheFilesystem,
+    reason: &str,
+) -> Option<PullError> {
+    (*cache_filesystem != CacheFilesystem::NotBtrfs).then(|| {
+        PullError::Retryable(Status::unavailable(format!(
+            "the build dir of {name}@{content_hash} is not a btrfs subvolume \
+             (cache filesystem {cache_filesystem}): {reason}"
+        )))
+    })
 }
 
 /// Local sync fallback for the privileged delete RPC. Production
