@@ -3098,6 +3098,9 @@ type CreateRequest struct {
 	WarmPoolSlot bool `protobuf:"varint,36,opt,name=warm_pool_slot,json=warmPoolSlot,proto3" json:"warm_pool_slot,omitempty"`
 	// The sandbox has volumes. A server that cannot start such a sandbox refuses
 	// the create. Absent is not known, never "no volumes".
+	// An older sandbox manager, or an older WorkerApi on the way to it, drops
+	// this field and `minimum_disk_slots` and creates without them. Send
+	// neither until every server on the route reads them.
 	HasVolumes *bool `protobuf:"varint,37,opt,name=has_volumes,json=hasVolumes,proto3,oneof" json:"has_volumes,omitempty"`
 	// Empty disk slots this start needs at least. Absent: no minimum.
 	// Passed to the autostart.
@@ -3765,6 +3768,8 @@ type StartRequest struct {
 	// The volumes of this start, for the node's launch request. The VM is
 	// reported on only when every one of them is in and mounted; else the start
 	// fails, naming the volume, and the VM ends. Empty: no volumes.
+	// Same rollout prerequisite as `has_volumes`: an older server on the route
+	// drops the list and starts without the volumes.
 	ExpectedVolumes []*ExpectedVolume `protobuf:"bytes,23,rep,name=expected_volumes,json=expectedVolumes,proto3" json:"expected_volumes,omitempty"`
 	// Empty disk slots this start needs at least. Absent: no minimum.
 	// Same rollout prerequisite as `has_volumes`, also with no volume: see there.

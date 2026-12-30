@@ -576,6 +576,9 @@ message CreateRequest {
   bool warm_pool_slot = 36;
   // The sandbox has volumes. A server that cannot start such a sandbox refuses
   // the create. Absent is not known, never "no volumes".
+  // An older sandbox manager, or an older WorkerApi on the way to it, drops
+  // this field and `minimum_disk_slots` and creates without them. Send
+  // neither until every server on the route reads them.
   optional bool has_volumes = 37;
   // Empty disk slots this start needs at least. Absent: no minimum.
   // Passed to the autostart.
@@ -700,6 +703,8 @@ message StartRequest {
   // The volumes of this start, for the node's launch request. The VM is
   // reported on only when every one of them is in and mounted; else the start
   // fails, naming the volume, and the VM ends. Empty: no volumes.
+  // Same rollout prerequisite as `has_volumes`: an older server on the route
+  // drops the list and starts without the volumes.
   repeated ExpectedVolume expected_volumes = 23;
   // Empty disk slots this start needs at least. Absent: no minimum.
   // Same rollout prerequisite as `has_volumes`, also with no volume: see there.
