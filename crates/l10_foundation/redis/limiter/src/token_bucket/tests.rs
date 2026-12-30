@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use testcontainers::ContainerAsync;
@@ -382,14 +383,11 @@ async fn a_cluster_setup_slower_than_a_take_still_connects() -> TestResult {
     Ok(())
 }
 
-#[tokio::test]
-async fn warm_bucket_does_not_wait_for_an_unrelated_primary() -> TestResult {
-    use std::sync::atomic::{AtomicBool, Ordering};
+async fn two_primary_bucket() -> TestResult<(RedisTokenBucket, Arc<AtomicBool>)> {
     use tokio::io::AsyncWriteExt;
     use tokio::net::TcpListener;
 
-    // Two local primaries. Both answer discovery, then the second stops
-    // answering. The first continues serving the same cached script.
+    // Stall either the unrelated primary or one script on a single socket.
     let first = TcpListener::bind("127.0.0.1:0").await?;
     let second = TcpListener::bind("127.0.0.1:0").await?;
     let seed = first.local_addr()?;
@@ -423,6 +421,7 @@ async fn warm_bucket_does_not_wait_for_an_unrelated_primary() -> TestResult {
                                 format!("+{}\r\n", args.get(1).map_or("PONG", String::as_str))
                             }
                             "CLUSTER" => slots.clone(),
+                            "EVALSHA" if args[3] == "lost:{bar}" => std::future::pending().await,
                             "EVALSHA" if !unrelated => "*2\r\n:0\r\n$1\r\n0\r\n".to_owned(),
                             "DEL" if !unrelated => ":1\r\n".to_owned(),
                             _ => panic!("unexpected command: {args:?}"),
@@ -436,6 +435,23 @@ async fn warm_bucket_does_not_wait_for_an_unrelated_primary() -> TestResult {
         });
     }
     let bucket = RedisTokenBucket::from_cluster_url(&format!("redis://{seed}"))?;
+    Ok((bucket, stalled))
+}
+
+#[tokio::test]
+async fn next_take_does_not_wait_for_a_missing_reply() -> TestResult {
+    let (bucket, _) = two_primary_bucket().await?;
+    bucket.consume("warm:{bar}", 1.0, 1.0, 1.0).await?;
+    let short = bucket.clone().with_timeout(SHORT_TIMEOUT);
+    let result = short.consume("lost:{bar}", 1.0, 1.0, 1.0).await;
+    assert!(matches!(result, Err(BucketError::Timeout(SHORT_TIMEOUT))));
+    bucket.consume("next:{bar}", 1.0, 1.0, 1.0).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn warm_bucket_does_not_wait_for_an_unrelated_primary() -> TestResult {
+    let (bucket, stalled) = two_primary_bucket().await?;
     let key = "test:{bar}"; // slot 5061 on the first primary
     for stall in [false, true] {
         stalled.store(stall, Ordering::Release);

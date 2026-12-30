@@ -81,6 +81,18 @@ struct ClusterManager {
     background_setup: Arc<tokio::sync::Mutex<()>>,
 }
 
+// Cancelling the future doesn't drain the multiplexed reply. Detach the
+// lease on cancellation so the next charge can't queue behind that reply.
+struct InFlight(Option<managed::Object<ClusterManager>>);
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        if let Some(lease) = self.0.take() {
+            drop(managed::Object::take(lease));
+        }
+    }
+}
+
 impl managed::Manager for ClusterManager {
     type Type = ClusterConnection;
     type Error = redis::RedisError;
@@ -256,9 +268,15 @@ impl RedisTokenBucket {
                 invocation.invoke_async(&mut conn).await?
             }
             Backend::Cluster(pool) => {
-                let mut conn = cluster_checkout(pool).await?;
+                let mut in_flight = InFlight(Some(cluster_checkout(pool).await?));
                 *checkout = Some((Instant::now(), pool.status()));
-                invocation.invoke_async(&mut *conn).await?
+                let conn = in_flight.0.as_deref_mut().expect("active lease");
+                let result = invocation.invoke_async(conn).await;
+                if !matches!(&result, Err(e) if e.is_timeout() || e.is_unrecoverable_error()) {
+                    // Normal drop returns the lease to Deadpool.
+                    drop(in_flight.0.take());
+                }
+                result?
             }
         };
         let remaining = remaining
