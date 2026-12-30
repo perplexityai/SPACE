@@ -585,12 +585,14 @@ fn oci_template_build_request_normalizes_the_image_and_defaults_the_base() -> Te
 
 #[test]
 fn rejected_oci_image_is_not_echoed_in_the_error() -> TestResult {
-    let invalid = oci_template_build_request(serde_json::json!({
-        "from_oci_image": { "image": "not a reference leak-marker" }
-    }))?;
-    let error = template_build_recipe_proto(invalid.recipe).expect_err("invalid image");
-    assert!(error.to_string().contains("from_oci_image.image"));
-    assert!(!error.to_string().contains("leak-marker"));
+    for image in ["not a reference leak-marker", "ACME/leak-marker"] {
+        let invalid = oci_template_build_request(serde_json::json!({
+            "from_oci_image": { "image": image }
+        }))?;
+        let error = template_build_recipe_proto(invalid.recipe).expect_err("invalid image");
+        assert!(error.to_string().contains("from_oci_image.image"));
+        assert!(!error.to_string().contains("leak-marker"));
+    }
     Ok(())
 }
 

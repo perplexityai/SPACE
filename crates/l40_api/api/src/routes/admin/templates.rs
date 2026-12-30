@@ -1251,11 +1251,14 @@ fn template_build_origin_proto(
             }
         }
         (None, None, Some(from_oci_image)) => {
-            // Resolve the reference here so a bad one is a 400, not a failed
-            // build job, and the builder gets the same normalized form the
-            // E2B-compatible route sends.
             let reference = from_oci_image
                 .image
+                .parse::<oci_spec::distribution::Reference>()
+                .map_err(TemplateBuildRequestError::OciImageReference)?
+                .to_string();
+            // Validate the builder's input too: normalization can move an
+            // uppercase first component from the registry into the repository.
+            reference
                 .parse::<oci_spec::distribution::Reference>()
                 .map_err(TemplateBuildRequestError::OciImageReference)?;
             // The builder may substitute a distro-specific guest seed for any
@@ -1272,10 +1275,7 @@ fn template_build_origin_proto(
                 SystemTemplate::Seed.to_string()
             };
             build_proto::recipe::origin::Kind::FromOciImage(
-                build_proto::recipe::origin::FromOciImage {
-                    base,
-                    reference: reference.to_string(),
-                },
+                build_proto::recipe::origin::FromOciImage { base, reference },
             )
         }
         _ => return Err(TemplateBuildRequestError::OriginOneof),
