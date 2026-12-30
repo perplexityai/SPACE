@@ -124,6 +124,9 @@ pub(in crate::service) enum TerminalTeardownSuspend {
     /// The delete committed since the request's first snapshot: its receipt
     /// covers the execution and releases it.
     Deleted,
+    /// The sandbox's route names another pod than the request's: nothing is
+    /// closed, and the request gets [`other_pod_teardown_suspend_response`].
+    OtherPod(crate::db::OtherPodAnswer),
 }
 
 impl TerminalTeardownSuspend {
@@ -141,6 +144,7 @@ impl TerminalTeardownSuspend {
                 started_at,
             )),
             Self::Deleted => Some(deleted_teardown_suspend_response(started_at)),
+            Self::OtherPod(answer) => Some(other_pod_teardown_suspend_response(answer, started_at)),
         }
     }
 }
@@ -269,6 +273,28 @@ fn claim_teardown_suspend(
     }
 }
 
+/// The status for a teardown drive that [`crate::db::OtherPodAnswer`]
+/// refuses: see [`SandboxManagerService::ensure_teardown_suspend_pod`].
+pub(super) fn teardown_suspend_other_pod_status(answer: crate::db::OtherPodAnswer) -> Status {
+    match answer {
+        crate::db::OtherPodAnswer::Pending => {
+            Status::unavailable("an activation or cleanup for another pod is in flight")
+        }
+        crate::db::OtherPodAnswer::Superseded => {
+            Status::aborted("another pod holds the sandbox at this execution generation")
+        }
+    }
+}
+
+fn teardown_suspend_pod_result(
+    answer: crate::db::Result<Option<crate::db::OtherPodAnswer>>,
+) -> Result<(), Status> {
+    match answer.map_err(|error| Status::internal(format!("db error: {error}")))? {
+        Some(answer) => Err(teardown_suspend_other_pod_status(answer)),
+        None => Ok(()),
+    }
+}
+
 /// The wake and artifact locks the teardown driver holds for its whole run.
 type TeardownSuspendLocks = (
     crate::auto_lifecycle::LifecycleMutexGuard,
@@ -336,6 +362,24 @@ impl SandboxManagerService {
         let sandbox_id_string = sandbox_id.to_string();
         let evidence = {
             let db = self.db_conn()?;
+            // At the requested generation, the route naming another pod
+            // answers the request before the release evidence is read: that
+            // pod's activation may have left the row in a shape the evidence
+            // doesn't read.
+            if let Some(pod_uid) = pod_uid
+                && let Some(answer) = crate::db::other_pod_answer_at_generation(
+                    &db,
+                    &sandbox_id_string,
+                    execution_generation,
+                    pod_uid,
+                )
+                .map_err(|error| Status::internal(format!("db error: {error}")))?
+            {
+                return Ok(other_pod_teardown_suspend_response(
+                    answer,
+                    metric_started_at,
+                ));
+            }
             crate::db::read::sandbox_view(&db, &sandbox_id_string)
                 .teardown()
                 .release_evidence(execution_generation)
@@ -346,7 +390,7 @@ impl SandboxManagerService {
                 return Ok(deleted_teardown_suspend_response(metric_started_at));
             }
             if let Some(response) = self
-                .close_terminal_teardown_suspend(&sandbox_id_string, execution_generation)?
+                .close_terminal_teardown_suspend(&sandbox_id_string, execution_generation, pod_uid)?
                 .response(metric_started_at)
             {
                 return Ok(response);
@@ -373,7 +417,11 @@ impl SandboxManagerService {
             None if status.state.is_unowned(SandboxState::Suspended) => execution_generation,
             None => {
                 if let Some(response) = self
-                    .close_terminal_teardown_suspend(&sandbox_id_string, execution_generation)?
+                    .close_terminal_teardown_suspend(
+                        &sandbox_id_string,
+                        execution_generation,
+                        pod_uid,
+                    )?
                     .response(metric_started_at)
                 {
                     return Ok(response);
@@ -441,7 +489,7 @@ impl SandboxManagerService {
             ));
         }
         if let Some(response) = self
-            .close_terminal_teardown_suspend(&sandbox_id_string, execution_generation)?
+            .close_terminal_teardown_suspend(&sandbox_id_string, execution_generation, pod_uid)?
             .response(metric_started_at)
         {
             return Ok(response);
@@ -608,11 +656,15 @@ impl SandboxManagerService {
     /// does not retry, and left the generation's pod unreleased. That delete
     /// removes the row and commits the receipt together, possibly after the
     /// request's first snapshot, so a missing row with a receipt covering this
-    /// execution is answered as deleted rather than refused.
+    /// execution is answered as deleted rather than refused. For a request
+    /// that names its pod, the route naming another pod is read again on the
+    /// same connection before a job is closed, and then answers the request
+    /// in place of the close.
     pub(super) fn close_terminal_teardown_suspend(
         &self,
         sandbox_id: &str,
         generation: pplx_space_sandbox_model::ExecutionGeneration,
+        pod_uid: Option<&pplx_space_k8s_ids::PodUid>,
     ) -> Result<TerminalTeardownSuspend, Status> {
         let db = self.db_conn()?;
         let state = crate::db::read::sandbox(&db, sandbox_id)
@@ -657,6 +709,12 @@ impl SandboxManagerService {
         let Some(reason) = reason else {
             return Ok(TerminalTeardownSuspend::Open);
         };
+        if let Some(pod_uid) = pod_uid
+            && let Some(answer) = crate::db::other_pod_answer(&db, sandbox_id, pod_uid)
+                .map_err(|error| Status::internal(format!("db error: {error}")))?
+        {
+            return Ok(TerminalTeardownSuspend::OtherPod(answer));
+        }
         crate::db::fail_teardown_suspend_operation(&db, sandbox_id, generation, reason).map_err(
             |error| Status::internal(format!("persist terminal teardown suspend: {error}")),
         )?;
@@ -1173,6 +1231,7 @@ impl SandboxManagerService {
             }
             status
         };
+        self.ensure_teardown_suspend_pod(&sandbox_id_string, execution_generation)?;
         if status.is_durable_for(execution_generation) {
             return Ok(());
         }
@@ -1368,34 +1427,57 @@ impl SandboxManagerService {
         Ok(locks)
     }
 
+    /// Checks that the generation's running job still owns the sandbox and,
+    /// when the job records a pod, that the sandbox's route names no other pod
+    /// (see [`Self::ensure_teardown_suspend_pod`]). Both are read on the same
+    /// connection.
     fn ensure_teardown_suspend_owner(
         &self,
         sandbox_id: &str,
         execution_generation: pplx_space_sandbox_model::ExecutionGeneration,
     ) -> Result<(), Status> {
-        let status = {
-            let db = self
-                .db
-                .lock()
-                .map_err(|_| Status::internal("database mutex poisoned"))?;
-            crate::db::read::sandbox_view(&db, sandbox_id)
-                .teardown()
-                .status()
-                .map_err(|error| Status::internal(format!("db error: {error}")))?
-        };
+        let db = self
+            .db
+            .lock()
+            .map_err(|_| Status::internal("database mutex poisoned"))?;
+        let status = crate::db::read::sandbox_view(&db, sandbox_id)
+            .teardown()
+            .status()
+            .map_err(|error| Status::internal(format!("db error: {error}")))?;
         let owns_runtime = status
             .and_then(|status| status.operation)
             .is_some_and(|operation| {
                 operation.execution_generation == execution_generation
                     && operation.status == crate::db::TeardownSuspendOperationStatus::Running
             });
-        if owns_runtime {
-            Ok(())
-        } else {
-            Err(Status::aborted(
+        if !owns_runtime {
+            return Err(Status::aborted(
                 "execution generation no longer owns sandbox",
-            ))
+            ));
         }
+        teardown_suspend_pod_result(crate::db::end_teardown_suspend_for_other_pod(
+            &db,
+            sandbox_id,
+            execution_generation,
+        ))
+    }
+
+    /// When the generation's active job records a pod and the sandbox's
+    /// route names another, refuse the drive: `Unavailable` while that pod's
+    /// activation or a cleanup is in flight, so the job's retry comes back
+    /// later, and `Aborted` once the other pod holds the sandbox, which also
+    /// ends the job (see [`crate::db::end_teardown_suspend_for_other_pod`]).
+    fn ensure_teardown_suspend_pod(
+        &self,
+        sandbox_id: &str,
+        execution_generation: pplx_space_sandbox_model::ExecutionGeneration,
+    ) -> Result<(), Status> {
+        let db = self.db_conn()?;
+        teardown_suspend_pod_result(crate::db::end_teardown_suspend_for_other_pod(
+            &db,
+            sandbox_id,
+            execution_generation,
+        ))
     }
 
     pub(super) fn ensure_teardown_suspend_owner_for_durability(

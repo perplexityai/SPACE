@@ -11451,3 +11451,293 @@ fn teardown_suspend_claim_for_pod_answers_another_pod_by_the_row_state() {
         }
     }
 }
+
+/// A sandbox ID for the teardown pod tests below.
+const SB: &str = "0190f2a0-0000-7000-8000-000000000001";
+
+fn teardown_job_payload(conn: &Connection, job_id: &JobId) -> String {
+    conn.query_row(
+        "SELECT payload FROM jobs WHERE job_id = ?1",
+        params![job_id],
+        |row| row.get(0),
+    )
+    .unwrap()
+}
+
+fn teardown_job_error(conn: &Connection, job_id: &JobId) -> Option<String> {
+    conn.query_row(
+        "SELECT error FROM jobs WHERE job_id = ?1",
+        params![job_id],
+        |row| row.get(0),
+    )
+    .unwrap()
+}
+
+fn set_route_pod(conn: &Connection, uid: Option<&str>) {
+    conn.execute(
+        "UPDATE sandboxes SET space_api_route_pod_uid = ?1 WHERE id = ?2",
+        params![uid, SB],
+    )
+    .unwrap();
+}
+
+/// [`SB`] in `state`, its route naming `uid`.
+fn sandbox_with_route_pod(state: SandboxState, uid: Option<&str>) -> Connection {
+    let conn = test_conn();
+    insert_test_sandbox(&conn, TestSandboxInsert::new(SB, "sandbox1", state));
+    set_route_pod(&conn, uid);
+    conn
+}
+
+/// A claim for a pod records that pod on the generation's job, and a later
+/// claim for another pod replaces it. A claim without a pod UID, the
+/// artifact's bind and the job's completion keep the recorded pod. A job no
+/// pod claimed records none, and its payload has no pod field.
+#[test]
+fn teardown_suspend_job_records_the_pod_of_its_last_claim() {
+    let generation = ExecutionGeneration::new(7).unwrap();
+    let own = PodUid::parse("pod-own").unwrap();
+    let other = PodUid::parse("pod-other").unwrap();
+    let conn = sandbox_with_route_pod(SandboxState::Paused, Some("pod-own"));
+    let recorded = |conn: &Connection| {
+        latest_teardown_suspend_operation(conn, SB)
+            .unwrap()
+            .unwrap()
+    };
+
+    begin_teardown_suspend_operation_for_pod(&conn, SB, generation, &own).unwrap();
+    let job = recorded(&conn);
+    assert_eq!(job.pod_uid.as_ref(), Some(&own));
+    assert!(teardown_job_payload(&conn, &job.job_id).contains("pod-own"));
+
+    begin_teardown_suspend_operation(&conn, SB, generation).unwrap();
+    assert_eq!(recorded(&conn).pod_uid.as_ref(), Some(&own));
+
+    set_route_pod(&conn, Some("pod-other"));
+    begin_teardown_suspend_operation_for_pod(&conn, SB, generation, &other).unwrap();
+    assert_eq!(recorded(&conn).job_id, job.job_id);
+    assert_eq!(recorded(&conn).pod_uid.as_ref(), Some(&other));
+
+    let artifact = LocalArtifactId::new();
+    begin_teardown_suspend(&conn, SB, generation, artifact).unwrap();
+    stage_teardown_suspend_artifact(&conn, SB, generation, artifact, "/snapshot").unwrap();
+    mark_local_artifact_backup_completed(&conn, &artifact.to_string()).unwrap();
+    complete_row_intent_cleanup(
+        &conn,
+        SB,
+        CleanupCompletion::MarkSuspended,
+        Some((artifact, "/snapshot")),
+    )
+    .unwrap();
+    assert!(complete_teardown_suspend(&conn, SB, generation, Some(artifact)).unwrap());
+    let completed = recorded(&conn);
+    assert_eq!(completed.status, TeardownSuspendOperationStatus::Completed);
+    assert_eq!(completed.published_artifact_id, Some(artifact));
+    assert_eq!(completed.pod_uid.as_ref(), Some(&other));
+
+    let conn = sandbox_with_route_pod(SandboxState::Paused, Some("pod-own"));
+    begin_teardown_suspend_operation(&conn, SB, generation).unwrap();
+    let plain = recorded(&conn);
+    assert_eq!(plain.pod_uid, None);
+    assert!(!teardown_job_payload(&conn, &plain.job_id).contains("pod_uid"));
+}
+
+/// The generation's job records a pod, and the route names another. A
+/// `paused` row ends the job; a `restoring` one is answered pending and
+/// keeps it. A job that records no pod, the recorded pod's own route, and
+/// another generation are answered `None`. Only the ended job is written.
+#[test]
+fn teardown_suspend_job_for_another_pod_is_ended_by_the_row_state() {
+    use super::test_fixtures::state_write_fixtures::{assert_unchanged, snapshot};
+    let generation = ExecutionGeneration::new(7).unwrap();
+    let own = PodUid::parse("pod-own").unwrap();
+    let job_for = |pod: Option<&PodUid>| {
+        let conn = sandbox_with_route_pod(SandboxState::Paused, Some("pod-own"));
+        match pod {
+            Some(pod) => {
+                begin_teardown_suspend_operation_for_pod(&conn, SB, generation, pod).unwrap();
+            }
+            None => {
+                begin_teardown_suspend_operation(&conn, SB, generation).unwrap();
+            }
+        }
+        conn
+    };
+
+    // Not ended: the recorded pod's route, another generation, no recorded
+    // pod, and a restoring row.
+    let conn = job_for(Some(&own));
+    let before = snapshot(&conn);
+    assert_eq!(
+        end_teardown_suspend_for_other_pod(&conn, SB, generation).unwrap(),
+        None
+    );
+    assert_unchanged("the recorded pod's route", &before, &conn);
+    set_route_pod(&conn, Some("pod-other"));
+    let before_other = snapshot(&conn);
+    assert_eq!(
+        end_teardown_suspend_for_other_pod(&conn, SB, ExecutionGeneration::new(8).unwrap())
+            .unwrap(),
+        None
+    );
+    assert_unchanged("another generation", &before_other, &conn);
+
+    let conn = job_for(None);
+    set_route_pod(&conn, Some("pod-other"));
+    let before = snapshot(&conn);
+    assert_eq!(
+        end_teardown_suspend_for_other_pod(&conn, SB, generation).unwrap(),
+        None
+    );
+    assert_unchanged("no recorded pod", &before, &conn);
+
+    let conn = job_for(Some(&own));
+    set_route_pod(&conn, Some("pod-other"));
+    conn.execute(
+        "UPDATE sandboxes SET state = 'restoring' WHERE id = ?1",
+        params![SB],
+    )
+    .unwrap();
+    let before = snapshot(&conn);
+    assert_eq!(
+        end_teardown_suspend_for_other_pod(&conn, SB, generation).unwrap(),
+        Some(OtherPodAnswer::Pending)
+    );
+    assert_unchanged("restoring", &before, &conn);
+    assert!(
+        active_teardown_suspend_operation(&conn, SB)
+            .unwrap()
+            .is_some()
+    );
+
+    // Ended: a paused row the other pod holds.
+    let conn = job_for(Some(&own));
+    let job = latest_teardown_suspend_operation(&conn, SB)
+        .unwrap()
+        .unwrap();
+    set_route_pod(&conn, Some("pod-other"));
+    assert_eq!(
+        end_teardown_suspend_for_other_pod(&conn, SB, generation).unwrap(),
+        Some(OtherPodAnswer::Superseded)
+    );
+    let ended = latest_teardown_suspend_operation(&conn, SB)
+        .unwrap()
+        .unwrap();
+    assert_eq!(ended.job_id, job.job_id);
+    assert_eq!(ended.status, TeardownSuspendOperationStatus::Failed);
+    assert_eq!(
+        teardown_job_error(&conn, &job.job_id).as_deref(),
+        Some(TeardownSuspendFailure::OtherPod.as_str())
+    );
+    assert_eq!(
+        get_sandbox(&conn, SB).unwrap().unwrap().state,
+        SandboxStatus::from(SandboxState::Paused)
+    );
+}
+
+/// The teardown's PAUSE_BEGIN write and `begin_teardown_suspend` are refused
+/// when the generation's job records a pod and the route names another: a
+/// pending answer writes nothing, a superseded one ends only the job. For
+/// the recorded pod, or a job that records none, both write as before.
+#[test]
+fn teardown_suspend_writes_are_refused_for_another_pods_sandbox() {
+    use super::test_fixtures::state_write_fixtures::{assert_unchanged, snapshot};
+    let generation = ExecutionGeneration::new(7).unwrap();
+    let own = PodUid::parse("pod-own").unwrap();
+    let pause = |conn: &Connection| {
+        update_state_from_for_teardown_suspend(conn, SB, generation, &edges::PAUSE_BEGIN)
+    };
+    let suspend = |conn: &Connection| {
+        begin_teardown_suspend(conn, SB, generation, LocalArtifactId::new()).map(|_| ())
+    };
+    let setup = |state: SandboxState, pod: Option<&PodUid>| {
+        let conn = sandbox_with_route_pod(SandboxState::Paused, Some("pod-own"));
+        match pod {
+            Some(pod) => {
+                begin_teardown_suspend_operation_for_pod(&conn, SB, generation, pod).unwrap();
+            }
+            None => {
+                begin_teardown_suspend_operation(&conn, SB, generation).unwrap();
+            }
+        }
+        conn.execute(
+            "UPDATE sandboxes SET state = ?1 WHERE id = ?2",
+            params![state.as_str(), SB],
+        )
+        .unwrap();
+        conn
+    };
+
+    for write in ["pause", "suspend"] {
+        let run = |conn: &Connection| match write {
+            "pause" => pause(conn).map(|_| ()),
+            _ => suspend(conn),
+        };
+        let from = match write {
+            "pause" => SandboxState::Started,
+            _ => SandboxState::Paused,
+        };
+
+        // Pending: a restoring row for the other pod.
+        let conn = setup(SandboxState::Restoring, Some(&own));
+        set_route_pod(&conn, Some("pod-other"));
+        let before = snapshot(&conn);
+        assert!(
+            matches!(
+                run(&conn),
+                Err(TeardownSuspendClaimError::OtherPod(OtherPodAnswer::Pending))
+            ),
+            "{write}"
+        );
+        assert_unchanged(write, &before, &conn);
+
+        // Superseded: the job ends, the row stays as it is.
+        let conn = setup(from, Some(&own));
+        set_route_pod(&conn, Some("pod-other"));
+        let row = get_sandbox(&conn, SB).unwrap().unwrap();
+        assert!(
+            matches!(
+                run(&conn),
+                Err(TeardownSuspendClaimError::OtherPod(
+                    OtherPodAnswer::Superseded
+                ))
+            ),
+            "{write}"
+        );
+        let after = get_sandbox(&conn, SB).unwrap().unwrap();
+        assert_eq!(after.state, row.state, "{write}");
+        assert_eq!(after.updated_at, row.updated_at, "{write}");
+        let job = latest_teardown_suspend_operation(&conn, SB)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            job.status,
+            TeardownSuspendOperationStatus::Failed,
+            "{write}"
+        );
+        assert_eq!(
+            teardown_job_error(&conn, &job.job_id).as_deref(),
+            Some(TeardownSuspendFailure::OtherPod.as_str()),
+            "{write}"
+        );
+
+        // The recorded pod, and a job that records none, write.
+        for pod in [Some(&own), None] {
+            let conn = setup(from, pod);
+            set_route_pod(
+                &conn,
+                if pod.is_some() {
+                    Some("pod-own")
+                } else {
+                    Some("pod-other")
+                },
+            );
+            run(&conn).unwrap_or_else(|error| panic!("{write} {pod:?}: {error:?}"));
+            assert_ne!(
+                get_sandbox(&conn, SB).unwrap().unwrap().state,
+                SandboxStatus::from(from),
+                "{write} {pod:?}"
+            );
+        }
+    }
+}
