@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::{oneshot, watch};
 use tokio::task::coop;
 
-use super::{EndedQueue, QueueEnds, STOP_LIMIT, ServingDevice, exit_on_panic};
+use super::{Deadline, EndedQueue, QueueEnds, STOP_LIMIT, ServingDevice, exit_on_panic};
 
 #[cfg(target_os = "linux")]
 mod linux;
@@ -189,13 +189,9 @@ fn an_end_before_the_stop_is_not_taken_for_the_stop() {
     });
 }
 
-#[test]
-fn a_held_stderr_does_not_hold_the_exit() {
-    if !is_child() {
-        let (code, stderr) = in_child("a_held_stderr_does_not_hold_the_exit");
-        assert_eq!(code, Some(75), "{stderr}");
-        return;
-    }
+/// Takes the lock of stderr on a thread that never gives it back, so no line of
+/// the process can be written.
+fn hold_stderr() {
     let (held, is_held) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let _lock = std::io::stderr().lock();
@@ -205,6 +201,16 @@ fn a_held_stderr_does_not_hold_the_exit() {
         }
     });
     is_held.recv().expect("stderr is held");
+}
+
+#[test]
+fn a_held_stderr_does_not_hold_the_exit() {
+    if !is_child() {
+        let (code, stderr) = in_child("a_held_stderr_does_not_hold_the_exit");
+        assert_eq!(code, Some(75), "{stderr}");
+        return;
+    }
+    hold_stderr();
     let (device, [ended, _running]) = two_queues();
     ended.send("slot failed").expect("end queue 0");
     run(async { serve(&mut serving(device).await).await });
@@ -448,6 +454,31 @@ fn a_panic_message_that_panics_does_not_leave_the_process_running() {
     exit_on_panic(|_| {});
     let _serving = std::thread::spawn(|| panic!("{}", PanicsWhenShown));
     std::thread::sleep(Duration::from_secs(10));
+}
+
+#[test]
+fn a_deadline_is_met_only_before_it() {
+    let at = Instant::now() + Duration::from_secs(60);
+    let tick = Duration::from_nanos(1);
+    assert!(Deadline::new(at).met(at - tick));
+    for late in [at, at + tick] {
+        let deadline = Deadline::new(at);
+        assert!(!deadline.met(late));
+        // The end of the process is still the limit's to do.
+        assert!(deadline.missed());
+    }
+}
+
+#[test]
+fn a_deadline_is_decided_once_in_either_order() {
+    let at = Instant::now() + Duration::from_secs(60);
+    let before = at - Duration::from_secs(1);
+    let met_first = Deadline::new(at);
+    assert!(met_first.met(before));
+    assert!(!met_first.missed());
+    let missed_first = Deadline::new(at);
+    assert!(missed_first.missed());
+    assert!(!missed_first.met(before));
 }
 
 /// The limit is timed by a thread on the real clock, so the value is checked

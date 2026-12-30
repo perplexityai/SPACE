@@ -109,6 +109,27 @@ fn a_stop_that_comes_in_time_is_not_ended_later() {
     std::thread::sleep(limit * 3);
 }
 
+/// The wait ends past its limit, while the thread of the limit is still writing
+/// why it ends the process.
+#[test]
+fn a_stop_that_ends_past_the_limit_is_not_clean_while_that_is_reported() {
+    if !is_child() {
+        let (code, stderr) =
+            in_child("linux::a_stop_that_ends_past_the_limit_is_not_clean_while_that_is_reported");
+        assert_eq!(code, Some(75), "{stderr}");
+        return;
+    }
+    // Keeps the report waiting for the whole of its own limit.
+    hold_stderr();
+    let limit = Duration::from_millis(200);
+    let (device, _ends) = two_queues();
+    let device = Stops(device, async move {
+        std::thread::sleep(limit + Duration::from_millis(100));
+        Ok(())
+    });
+    run(wait_within(device, limit));
+}
+
 fn clean_end() -> Result<QueueEnd, QueueWorkError> {
     Ok(QueueEnd {
         slots: 1,

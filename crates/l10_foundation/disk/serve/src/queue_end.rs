@@ -5,11 +5,13 @@ use std::fmt::Debug;
 use std::future::{Future, pending, poll_fn};
 use std::io::Write as _;
 use std::pin::pin;
+#[cfg(target_os = "linux")]
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::task::Poll;
 use std::time::Duration;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 use std::time::Instant;
 
 #[cfg(target_os = "linux")]
@@ -202,43 +204,86 @@ where
     }
 }
 
-/// Waits for the stop of the device. A wait that fails or has no end within
-/// `limit` ends the process. A thread watches the time, so a wait that blocks
-/// its caller is ended too. Only the end of the wait calls the thread off: a
-/// wait that is dropped still ends the process at the limit.
+/// The deadline of a wait, decided once: either the wait ended before it, or
+/// the limit ends the process.
+#[cfg(any(target_os = "linux", test))]
+struct Deadline {
+    at: Instant,
+    decided: AtomicBool,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl Deadline {
+    fn new(at: Instant) -> Self {
+        Self {
+            at,
+            decided: AtomicBool::new(false),
+        }
+    }
+
+    /// The wait ended at `now`. True only when that is before the deadline and
+    /// the limit has not decided first; the limit then never does.
+    fn met(&self, now: Instant) -> bool {
+        now < self.at && !self.decided.swap(true, Ordering::SeqCst)
+    }
+
+    /// The deadline has passed. True unless the wait met it.
+    fn missed(&self) -> bool {
+        !self.decided.swap(true, Ordering::SeqCst)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn end_process_at_limit(limit: Duration) -> ! {
+    end_process(&format!(
+        "the wait for the stop had no end within {limit:?}"
+    ))
+}
+
+/// Waits for the stop of the device. A wait that fails or does not end before
+/// `limit` is up ends the process, and this then never returns. A thread watches
+/// the time, so a wait that blocks its caller is ended too. Only an end of the
+/// wait before the deadline calls the thread off: a wait that is dropped still
+/// ends the process at the limit.
 #[cfg(target_os = "linux")]
 async fn wait_within(device: impl AwaitStop, limit: Duration) {
+    let deadline = Arc::new(Deadline::new(Instant::now() + limit));
     let (done, ended) = mpsc::channel::<()>();
+    let watched = Arc::clone(&deadline);
     let watcher = std::thread::Builder::new().spawn(move || {
-        let since = Instant::now();
-        match ended.recv_timeout(limit) {
+        let left = || watched.at.saturating_duration_since(Instant::now());
+        match ended.recv_timeout(left()) {
             Ok(()) => return,
             // The wait was dropped with no end.
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                std::thread::sleep(limit.saturating_sub(since.elapsed()));
-            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => std::thread::sleep(left()),
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
-        end_process(&format!(
-            "the wait for the stop had no end within {limit:?}"
-        ));
+        if watched.missed() {
+            end_process_at_limit(limit);
+        }
     });
     if let Err(error) = watcher {
         end_process(&format!("no thread watches the wait for the stop: {error}"));
     }
     let stopped = device.stopped().await;
-    // It fails only when the thread is ending the process.
-    let _ = done.send(());
     if let Err(error) = &stopped {
         end_process_if_device_stands(DeviceCall::Stop, error);
     }
+    // The thread can be writing why it ends the process, with the exit still
+    // to come: a late end must not return.
+    if !deadline.met(Instant::now()) {
+        end_process_at_limit(limit);
+    }
+    // It fails only when the thread is gone, and then nothing is left to call off.
+    let _ = done.send(());
 }
 
 #[cfg(target_os = "linux")]
 impl<Q: QueueEnds + AwaitStop> ServingDevice<Q> {
     /// The asked stop: [`Self::into_stopping`], then the wait, within
     /// [`STOP_LIMIT`], for another process to stop the device. It returns only
-    /// when the device is stopped. That process deletes it after this one ends.
+    /// when the device is stopped, and only if the wait ended before the limit.
+    /// That process deletes it after this one ends.
     ///
     /// Dropping this future once it has been polled keeps the limit: the
     /// process ends at it. The owner should end the process without that wait.
