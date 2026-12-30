@@ -1,7 +1,6 @@
 use std::fs::File;
 use std::io::{self, Seek, Write};
-use std::sync::mpsc;
-use std::thread;
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 #[cfg(target_os = "linux")]
@@ -88,15 +87,72 @@ fn the_sync_is_on_the_open_file_of_the_caller() {
     assert_eq!(data.stream_position().unwrap(), 5);
 }
 
+/// A clock that moves only when a test moves it, so no deadline passes because
+/// a thread was late.
+#[derive(Clone, Default)]
+struct Clock(Arc<Mutex<Duration>>);
+
+impl Clock {
+    fn advance(&self, by: Duration) {
+        *self.0.lock().unwrap() += by;
+    }
+
+    fn elapsed(&self) -> impl Fn() -> Duration + Clone + Send + 'static {
+        let now = Arc::clone(&self.0);
+        move || *now.lock().unwrap()
+    }
+}
+
+/// A check under `clock`, whose caller waits for the answer only once the
+/// thread of the syncs has done all it does. `before` runs on that thread ahead
+/// of its work.
+fn check_when_done(
+    clock: &Clock,
+    index: Option<&File>,
+    before: impl FnOnce() + Send + 'static,
+    sync: impl FnMut(&File) -> io::Result<()> + Send + 'static,
+) -> WitnessVerdict {
+    let (done, is_done) = mpsc::channel();
+    let mut before = Some(before);
+    let spawn = |work: Work| {
+        let (done, before) = (done.clone(), before.take().unwrap());
+        spawn_sync_thread(Box::new(move || {
+            before();
+            work();
+            done.send(()).unwrap();
+        }))
+    };
+    let given = move || is_done.recv().unwrap();
+    check_after(
+        &file_of(1),
+        index,
+        LONG,
+        clock.elapsed(),
+        spawn,
+        given,
+        sync,
+    )
+}
+
 #[test]
 fn a_sync_with_no_end_is_not_known_at_the_limit() {
     let (release, held) = mpsc::channel::<()>();
     let limit = Duration::from_millis(200);
     let since = Instant::now();
-    let verdict = check_with(&file_of(1), None, limit, move |_| {
+    let sync = move |_: &File| {
         let _ = held.recv();
         Ok(())
-    });
+    };
+    let verdict = check_after(
+        &file_of(1),
+        None,
+        limit,
+        // Only the wait for the answer takes time.
+        || Duration::ZERO,
+        spawn_sync_thread,
+        || {},
+        sync,
+    );
     assert!(matches!(verdict, WitnessVerdict::NotKnown), "{verdict:?}");
     assert!(since.elapsed() >= limit);
     drop(release);
@@ -104,12 +160,22 @@ fn a_sync_with_no_end_is_not_known_at_the_limit() {
 
 #[test]
 fn one_limit_holds_for_both_files_together() {
-    let (data, index) = (file_of(1), file_of(2));
-    let verdict = check_with(&data, Some(&index), Duration::from_millis(500), |_| {
-        thread::sleep(Duration::from_millis(300));
-        Ok(())
-    });
+    let (clock, index) = (Clock::default(), file_of(2));
+    let (seen, synced) = mpsc::channel();
+    let takes = clock.clone();
+    let verdict = check_when_done(
+        &clock,
+        Some(&index),
+        || {},
+        move |_| {
+            // Within the limit for one file, past it for two.
+            takes.advance(LONG * 3 / 5);
+            seen.send(()).unwrap();
+            Ok(())
+        },
+    );
     assert!(matches!(verdict, WitnessVerdict::NotKnown), "{verdict:?}");
+    assert_eq!(synced.iter().count(), 2);
 }
 
 #[test]
@@ -127,73 +193,68 @@ fn a_check_that_panics_before_its_first_sync_could_not_run() {
             panic!("before the first sync");
         }))
     };
-    let verdict = check_after(&file_of(1), None, LONG, panics, || {}, |_| Ok(()));
+    let clock = Clock::default().elapsed();
+    let verdict = check_after(&file_of(1), None, LONG, clock, panics, || {}, |_| Ok(()));
     assert!(
         matches!(verdict, WitnessVerdict::CouldNotRun(_)),
         "{verdict:?}"
     );
 }
 
+/// The answer is there when the caller looks, and no time is left.
 #[test]
 fn syncs_that_end_after_the_limit_are_not_ok_however_late_they_are_read() {
-    let limit = Duration::from_millis(100);
-    let (ends, ended) = mpsc::channel();
-    // The caller is kept from its wait until the answer is there.
-    let late_reader = move || {
-        ended.recv().unwrap();
-        thread::sleep(limit);
-    };
-    let sync = move |_: &File| {
-        thread::sleep(limit * 2);
-        ends.send(()).unwrap();
-        Ok(())
-    };
-    let verdict = check_after(
-        &file_of(1),
+    let clock = Clock::default();
+    let (seen, synced) = mpsc::channel();
+    let takes = clock.clone();
+    let verdict = check_when_done(
+        &clock,
         None,
-        limit,
-        spawn_sync_thread,
-        late_reader,
-        sync,
+        || {},
+        move |_| {
+            takes.advance(LONG * 2);
+            seen.send(()).unwrap();
+            Ok(())
+        },
     );
     assert!(matches!(verdict, WitnessVerdict::NotKnown), "{verdict:?}");
+    assert_eq!(synced.iter().count(), 1);
 }
 
 #[test]
 fn no_sync_starts_after_the_limit() {
-    let limit = Duration::from_millis(100);
+    let clock = Clock::default();
     let (seen, synced) = mpsc::channel();
-    let late_thread = |work: Work| {
-        spawn_sync_thread(Box::new(move || {
-            thread::sleep(limit * 3);
-            work();
-        }))
-    };
-    let sync = move |_: &File| {
-        seen.send(()).unwrap();
-        Ok(())
-    };
-    let verdict = check_after(&file_of(1), None, limit, late_thread, || {}, sync);
+    let late = clock.clone();
+    let verdict = check_when_done(
+        &clock,
+        None,
+        move || late.advance(LONG * 2),
+        move |_| {
+            seen.send(()).unwrap();
+            Ok(())
+        },
+    );
     assert!(matches!(verdict, WitnessVerdict::NotKnown), "{verdict:?}");
-    // The channel closes when the thread has dropped the sync.
-    assert!(synced.recv_timeout(LONG).is_err(), "the sync ran");
+    assert_eq!(synced.iter().count(), 0, "the sync ran");
 }
 
 #[test]
 fn no_try_starts_after_the_limit() {
-    let limit = RETRY_PAUSE * 2 + RETRY_PAUSE / 2;
-    let since = Instant::now();
+    let limit = RETRY_PAUSE * 5 / 2;
+    let clock = Clock::default();
+    let elapsed = clock.elapsed();
     let mut started = Vec::new();
     let done = retried(
-        || limit.saturating_sub(since.elapsed()),
+        || limit.saturating_sub(elapsed()),
+        |pause| clock.advance(pause),
         || -> io::Result<()> {
-            started.push(since.elapsed());
+            started.push(elapsed());
             Err(io::ErrorKind::WouldBlock.into())
         },
     );
     assert_eq!(done.unwrap_err().kind(), io::ErrorKind::WouldBlock);
-    assert!(!started.is_empty());
-    assert!(started.iter().all(|at| *at < limit), "{started:?}");
+    assert_eq!(started, [Duration::ZERO, RETRY_PAUSE, RETRY_PAUSE * 2]);
 }
 
 #[test]
@@ -206,21 +267,44 @@ fn a_thread_that_fails_to_start_is_started_again() {
         }
         spawn_sync_thread(work)
     };
-    let verdict = check_after(&file_of(1), None, LONG, spawn, || {}, File::sync_data);
+    let clock = Clock::default().elapsed();
+    let verdict = check_after(
+        &file_of(1),
+        None,
+        LONG,
+        clock,
+        spawn,
+        || {},
+        File::sync_data,
+    );
     assert!(matches!(verdict, WitnessVerdict::Ok), "{verdict:?}");
     assert_eq!(fails, 0);
 }
 
 #[test]
 fn a_thread_that_never_starts_could_not_run_and_says_why() {
-    let spawn = |_: Work| Err(io::ErrorKind::WouldBlock.into());
-    let limit = Duration::from_millis(50);
-    let verdict = check_after(&file_of(1), None, limit, spawn, || {}, File::sync_data);
+    let clock = Clock::default();
+    let mut tries = 0;
+    let spawn = |_: Work| {
+        tries += 1;
+        clock.advance(LONG / 3);
+        Err(io::ErrorKind::WouldBlock.into())
+    };
+    let verdict = check_after(
+        &file_of(1),
+        None,
+        LONG,
+        clock.elapsed(),
+        spawn,
+        || {},
+        File::sync_data,
+    );
     assert!(
         matches!(&verdict, WitnessVerdict::CouldNotRun(error)
             if error.kind() == io::ErrorKind::WouldBlock),
         "{verdict:?}"
     );
+    assert_eq!(tries, 3);
 }
 
 /// Set in the process that may lower its limit of threads.
@@ -271,7 +355,7 @@ fn a_check_that_gets_no_thread_is_made_when_one_is_given() {
     }
     let file = file_of(1);
     // Made before the limit: it raises it again.
-    let (lower, lowered) = std::sync::mpsc::channel::<Rlimit>();
+    let (lower, lowered) = mpsc::channel::<Rlimit>();
     let raise = std::thread::spawn(move || {
         let before = lowered.recv().unwrap();
         std::thread::sleep(Duration::from_millis(500));

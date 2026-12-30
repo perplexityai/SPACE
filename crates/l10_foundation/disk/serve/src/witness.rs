@@ -58,7 +58,9 @@ fn check_with(
     limit: Duration,
     sync: impl FnMut(&File) -> io::Result<()> + Send + 'static,
 ) -> WitnessVerdict {
-    check_after(data, index, limit, spawn_sync_thread, || {}, sync)
+    let start = Instant::now();
+    let elapsed = move || start.elapsed();
+    check_after(data, index, limit, elapsed, spawn_sync_thread, || {}, sync)
 }
 
 /// What the thread of the syncs runs.
@@ -71,21 +73,25 @@ fn spawn_sync_thread(work: Work) -> io::Result<()> {
         .map(drop)
 }
 
-/// [`check_with`], with the start of its thread from `spawn`. The caller runs
+/// [`check_with`], with the time since its start from `elapsed` and the start
+/// of its thread from `spawn`. The caller runs
 /// `given` once the thread has its work, before it waits for the answer.
 fn check_after(
     data: &File,
     index: Option<&File>,
     limit: Duration,
+    elapsed: impl Fn() -> Duration + Clone + Send + 'static,
     mut spawn: impl FnMut(Work) -> io::Result<()>,
     given: impl FnOnce(),
     sync: impl FnMut(&File) -> io::Result<()> + Send + 'static,
 ) -> WitnessVerdict {
-    let start = Instant::now();
-    let left = move || limit.saturating_sub(start.elapsed());
+    let left = {
+        let elapsed = elapsed.clone();
+        move || limit.saturating_sub(elapsed())
+    };
     // A check that could not be started says nothing of the writes, so a lack
     // of files or threads is waited out.
-    let files = retried(left, || {
+    let files = retried(&left, thread::sleep, || {
         [Some(data), index]
             .into_iter()
             .flatten()
@@ -99,11 +105,12 @@ fn check_after(
     // Set before the first sync, so that an end with no answer before it
     // says that nothing was asked of the disk.
     let began = Arc::new(AtomicBool::new(false));
-    let thread = retried(left, || {
+    let thread = retried(&left, thread::sleep, || {
         // The work is given after the start: a failed start takes nothing.
         let (give, take) = mpsc::sync_channel::<(Vec<File>, _)>(1);
         let (answer, answered) = mpsc::channel();
         let begins = Arc::clone(&began);
+        let (left, elapsed) = (left.clone(), elapsed.clone());
         spawn(Box::new(move || {
             if let Ok((files, mut sync)) = take.recv() {
                 // A sync uses up the errors of its file, and after the
@@ -114,7 +121,7 @@ fn check_after(
                 begins.store(true, Ordering::SeqCst);
                 let synced = files.iter().try_for_each::<_, io::Result<()>>(&mut sync);
                 // No one listens after the limit.
-                drop(answer.send((synced, start.elapsed())));
+                drop(answer.send((synced, elapsed())));
             }
         }))?;
         Ok((give, answered))
@@ -147,10 +154,12 @@ fn check_after(
     }
 }
 
-/// Tries `step` until it works or the time is up. No try starts after that. The
+/// Tries `step` until it works or the time is up, with a `pause` after each try
+/// that failed. No try starts after the time is up. The
 /// error is that of the last try.
 fn retried<T>(
     left: impl Fn() -> Duration,
+    mut pause: impl FnMut(Duration),
     mut step: impl FnMut() -> io::Result<T>,
 ) -> io::Result<T> {
     let mut last = io::Error::from(io::ErrorKind::TimedOut);
@@ -159,7 +168,7 @@ fn retried<T>(
             Ok(done) => return Ok(done),
             Err(error) => last = error,
         }
-        thread::sleep(left().min(RETRY_PAUSE));
+        pause(left().min(RETRY_PAUSE));
     }
     Err(last)
 }
