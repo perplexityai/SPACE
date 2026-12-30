@@ -1,0 +1,241 @@
+//! The first end of a queue that nobody asked for ends the process.
+
+use std::convert::Infallible;
+use std::future::{Future, poll_fn};
+use std::io::Write as _;
+use std::pin::pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::task::Poll;
+use std::time::Duration;
+
+#[cfg(target_os = "linux")]
+use pplx_space_ublk_transport::{CtrlPort, DevError, QueueWorkers, UVMUblkDev, UVMUblkTarget};
+
+/// The exit code of a process that ended while its device still stands. It
+/// means nothing else.
+pub const DEVICE_STANDS_EXIT_CODE: u8 = 75;
+
+/// How long the server waits for another process to stop its device. A queue
+/// waits up to 10 s for blocking work at its end, and this is three times
+/// that.
+pub const STOP_LIMIT: Duration = Duration::from_secs(30);
+
+/// How long the process waits for its last line to be written.
+const REPORT_LIMIT: Duration = Duration::from_millis(500);
+
+/// Set by the first call that ends the process.
+static ENDING: AtomicBool = AtomicBool::new(false);
+
+/// The end of one queue of a device.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EndedQueue {
+    pub qid: u16,
+    /// What the queue gave, for the last line of the process.
+    pub how: String,
+}
+
+/// A device whose queues end, one at a time.
+pub trait QueueEnds {
+    /// Waits until a queue has ended that this has not given yet. A queue that
+    /// ended before the call is given at once. `None` when no queue is left to
+    /// give. A wait that is dropped loses nothing.
+    fn next_queue_end(&mut self) -> impl Future<Output = Option<EndedQueue>>;
+}
+
+#[cfg(target_os = "linux")]
+impl<T, P, W> QueueEnds for UVMUblkDev<T, P, W>
+where
+    T: UVMUblkTarget,
+    P: CtrlPort,
+    W: QueueWorkers<T>,
+{
+    async fn next_queue_end(&mut self) -> Option<EndedQueue> {
+        let (qid, end) = UVMUblkDev::next_queue_end(self).await?;
+        Some(EndedQueue {
+            qid,
+            how: format!("{end:?}"),
+        })
+    }
+}
+
+/// A device that another process stops and deletes. The serving process does
+/// neither: a stop of its own device can hang for ever.
+#[cfg(target_os = "linux")]
+pub trait AwaitStop {
+    /// Waits until the device is stopped and its queues have ended.
+    fn stopped(self) -> impl Future<Output = Result<(), DevError>>;
+}
+
+#[cfg(target_os = "linux")]
+impl<T, P, W> AwaitStop for UVMUblkDev<T, P, W>
+where
+    T: UVMUblkTarget,
+    P: CtrlPort,
+    W: QueueWorkers<T>,
+{
+    async fn stopped(mut self) -> Result<(), DevError> {
+        self.wait_stop_and_close(STOP_LIMIT).await?;
+        Ok(())
+    }
+}
+
+/// The call on a device that gave an error.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeviceCall {
+    Build,
+    Start,
+    /// `recover` and the `resume` after it: the device was there before.
+    Recover,
+    Stop,
+}
+
+/// Ends the process with [`DEVICE_STANDS_EXIT_CODE`] unless `error` of `call`
+/// is one of the few that say that no device is left. Every other error, also
+/// one that the transport adds later, is taken to say that it still stands.
+#[cfg(target_os = "linux")]
+pub fn end_process_if_device_stands(call: DeviceCall, error: &DevError) {
+    let no_device = matches!(
+        (call, error),
+        (
+            DeviceCall::Build,
+            DevError::OpenCdev { .. } | DevError::NoTarget
+        )
+    );
+    if !no_device {
+        end_process(&format!("the device still stands after {call:?}: {error}"));
+    }
+}
+
+/// Waits for the stop of the device. A wait that fails or has no end within
+/// `limit` ends the process. A thread watches the time, so a wait that blocks
+/// its caller is ended too.
+#[cfg(target_os = "linux")]
+async fn wait_within(device: impl AwaitStop, limit: Duration) {
+    let (done, ended) = mpsc::channel::<()>();
+    let watcher = std::thread::Builder::new().spawn(move || {
+        if ended.recv_timeout(limit) == Err(mpsc::RecvTimeoutError::Timeout) {
+            end_process(&format!(
+                "the wait for the stop had no end within {limit:?}"
+            ));
+        }
+    });
+    if let Err(error) = watcher {
+        end_process(&format!("no thread watches the wait for the stop: {error}"));
+    }
+    let stopped = device.stopped().await;
+    drop(done);
+    if let Err(error) = &stopped {
+        end_process_if_device_stands(DeviceCall::Stop, error);
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl<Q: QueueEnds + AwaitStop> ServingDevice<Q> {
+    /// The asked stop: [`Self::into_stopping`], then the wait, within
+    /// [`STOP_LIMIT`], for another process to stop the device. It returns only
+    /// when the device is stopped. That process deletes it after this one ends.
+    pub async fn stop(self) {
+        wait_within(self.into_stopping().await, STOP_LIMIT).await;
+    }
+}
+
+/// A started device that nobody has asked to stop. Any end of a queue here
+/// ends the process. [`Self::into_stopping`] gives the device back for the
+/// stop, so the ends that the stop causes are not taken for failures.
+///
+/// The process ends with [`DEVICE_STANDS_EXIT_CODE`] and nothing of it runs
+/// further: no destructor, so nothing deletes the device, and no exit handler,
+/// which could wait for a lock that a stuck thread holds. A thread that the
+/// system cannot interrupt still delays the end of the process.
+///
+/// Any panic in the process ends it the same way from [`Self::new`] on, also
+/// one that would be caught.
+pub struct ServingDevice<Q> {
+    device: Q,
+}
+
+impl<Q: QueueEnds> ServingDevice<Q> {
+    /// For a device whose queues were started. It sets the panic hook of the
+    /// process, which stays for as long as the process runs.
+    pub fn new(device: Q) -> Self {
+        exit_on_panic(write_stderr);
+        Self { device }
+    }
+
+    pub fn device(&self) -> &Q {
+        &self.device
+    }
+
+    /// Waits for the first end of a queue and ends the process. It does not
+    /// return. The wait can be dropped, for a signal to stop, and called again.
+    pub async fn end_process_on_first_queue_end(&mut self) -> Infallible {
+        match self.device.next_queue_end().await {
+            Some(ended) => end_process(&format!("queue {} ended: {}", ended.qid, ended.how)),
+            None => end_process("no queue is running"),
+        }
+    }
+
+    /// Gives the device for the stop. A queue that has ended by now ends the
+    /// process instead. One that ends between this look and the stop of the
+    /// device is not told apart from the ends that the stop causes.
+    pub async fn into_stopping(mut self) -> Q {
+        let ended = {
+            // Unconstrained: a task that has used up its share of the runtime
+            // would be told "not yet" for a queue that has ended.
+            let mut look = pin!(tokio::task::unconstrained(self.device.next_queue_end()));
+            poll_fn(|cx| Poll::Ready(look.as_mut().poll(cx))).await
+        };
+        if let Poll::Ready(Some(ended)) = ended {
+            end_process(&format!("queue {} ended: {}", ended.qid, ended.how));
+        }
+        self.device
+    }
+}
+
+/// The hook runs before anything is unwound, and does not return.
+fn exit_on_panic(write: fn(&str)) {
+    std::panic::set_hook(Box::new(move |panic| {
+        end_process_by(&panic.to_string(), write)
+    }));
+}
+
+fn end_process(why: &str) -> ! {
+    end_process_by(why, write_stderr)
+}
+
+/// The first caller writes why and ends the process. A later one, which can be
+/// the thread that writes, waits for that end.
+fn end_process_by(why: &str, write: fn(&str)) -> ! {
+    if ENDING.swap(true, Ordering::SeqCst) {
+        loop {
+            std::thread::park();
+        }
+    }
+    report(format!("ending the process: {why}"), write);
+    // SAFETY: `_exit` takes any status, does not return and runs no code of
+    // this process before the process ends.
+    unsafe { libc::_exit(i32::from(DEVICE_STANDS_EXIT_CODE)) }
+}
+
+/// Writes from a thread of its own, so that a full pipe, a held lock of stderr
+/// or a panic of the write cannot keep the process alive.
+fn report(line: String, write: fn(&str)) {
+    let (done, written) = mpsc::channel();
+    let writer = std::thread::Builder::new().spawn(move || {
+        write(&line);
+        let _ = done.send(());
+    });
+    if writer.is_ok() {
+        let _ = written.recv_timeout(REPORT_LIMIT);
+    }
+}
+
+fn write_stderr(line: &str) {
+    // There is nowhere else to say that the line was not written.
+    drop(writeln!(std::io::stderr(), "{line}"));
+}
+
+#[cfg(test)]
+mod tests;

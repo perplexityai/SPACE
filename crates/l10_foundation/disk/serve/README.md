@@ -1,0 +1,90 @@
+# pplx-space-disk-serve
+
+Parts of the process that serves a sandbox disk as a ublk device. It names no
+store and no backend. Nothing calls it yet.
+
+## The volume
+
+`Volume` is what the process needs from the volume under the device: its size,
+read, write, sync and `took_write`. It has no discard.
+Nothing implements it yet.
+
+The size is a `VolumeSize`, taken from the record of the volume and not from the
+length of a file. Zero and a size that is not whole sectors of 512 bytes are
+refused when the value is made, so before any device. The block target of the
+transport asks for more: it serves only a whole number of blocks of 4096 bytes.
+
+## The end of a queue
+
+`ServingDevice` holds a started device. The first end of one of its queues that
+nobody asked for ends the process with `DEVICE_STANDS_EXIT_CODE`. It calls no
+delete of the device: a delete waits for every queue and can wait for ever.
+
+`DEVICE_STANDS_EXIT_CODE` is 75. It says that the process ended while the device
+still stands, and nothing else. For the one who sees it: the device still stands:
+recover it; never add a second device while the old one holds its number. A
+device that was added and never started reads dead and recovery refuses it:
+delete it, see it gone, then add.
+
+The process ends with `_exit`. `std::process::exit` runs exit handlers and
+flushes of the C library first, which can wait for a lock that a stuck thread
+holds, and `abort` gives a signal and no code of its own. No test of this crate
+runs a ublk device: the ends come from a stand-in for the device.
+
+From `ServingDevice::new` on, any panic in the process ends it in the same way
+and with the same code, also a panic that would be caught. The block target of
+the transport catches its own panics: it then answers that request and the later
+ones with an error, and no queue ends. The panic hook runs before anything is
+unwound, so no destructor runs. `new` sets the panic hook of the process, so the
+program must not set another one after it. `into_stopping` leaves the hook: the
+device still stands during the stop. The hook also stays after the device is
+deleted, so a later panic gives 75 too.
+
+Some ends do not reach the hook and give no code: a stack overflow, a panic
+message whose own formatting panics (the process aborts), and `resume_unwind`,
+which runs no hook.
+
+To stop the device, call `stop`. It takes the device back with `into_stopping`
+and waits for another process to stop the device; the serving process stops and
+deletes nothing. A queue that ends between that look and the stop is not told
+apart from the ends that the stop causes.
+
+The wait has `STOP_LIMIT`, 30 s, for the stop and the end of the queues. With no
+end by then the process ends with 75. A thread watches the time, so a wait that
+blocks its caller is ended too.
+
+For the errors of the transport the rule is to fail closed: once an add may have
+reached the kernel, and on any recovery, an error means that the device still
+stands. `end_process_if_device_stands` is the one place that says so. It takes
+the call and its error and ends the process with 75 for every one, also for one
+that the transport adds later, except a `build` whose device node did not open
+(`OpenCdev`: the added device is deleted) or that had no target.
+
+`stop` calls it, so every error of the wait ends the process. Whoever builds,
+starts, recovers or resumes a device has to call it. For that caller:
+`NothingToRecover` says that a dead device stands; delete it.
+
+Open: the constructor of the control ring of the transport, `CtrlRing::new`,
+waits with no limit of its own, and nothing here puts one around it.
+
+## The witness check
+
+`check_witness` runs `fdatasync` on the data file and then on the index file, to
+hear of data that was lost.
+
+The files must be the caller's own opens, not duplicates of the writer's, and
+made before any error that they are to hear. The kernel keeps, for each open
+file, which errors it has been told of. A file opened after a sync of the writer
+returned the error does not hear it.
+
+Call it once per unclean end: it syncs duplicates of the given files, which
+share that record with them. Anything but `WitnessVerdict::Ok` means that the
+volume has failed.
+
+It has one limit for the whole call. With no end by then the answer is
+`NotKnown`. Where a file could not be duplicated or the thread not started, the
+answer is `CouldNotRun`: nothing was asked of the disk. A sync with no end keeps
+its thread and its files for as long as the process lives.
+
+No test runs it on a failing disk. A real `fdatasync` that fails is tested with
+the null device, which takes no sync; a sync with no end is a stand-in.
