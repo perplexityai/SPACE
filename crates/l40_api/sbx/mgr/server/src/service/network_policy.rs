@@ -143,6 +143,41 @@ fn network_policy_ref(
     })
 }
 
+/// The refusal of a guarded inheriting Create or pool adoption whose
+/// template default on this node is under local authority while its hint is
+/// a cluster policy.
+pub(crate) const LOCAL_TEMPLATE_DEFAULT: &str = "the node's template default network policy is under local authority, so a sandbox inheriting it can't hold the cluster policy the expected policy reference names";
+
+/// Refuses a guarded request that would inherit a template default under
+/// local authority while its `hint` is a cluster policy. `checked` is the
+/// default the hint was checked against, and `stored` the authority the new
+/// row would be stored under; either being local refuses. Such a sandbox
+/// would hold the local default, not the cluster policy its reference
+/// names, so every later Start with that reference would be refused, and a
+/// row stored under local authority takes no later cluster write. The
+/// refusal carries no policy reference mismatch marker, so no refresh is
+/// sent: refreshing the sandbox's policy can't help while the node's
+/// default stays under local authority. A request that doesn't inherit
+/// (`checked` is none) or isn't guarded is unchanged.
+pub(crate) fn refuse_guarded_local_default(
+    guarded: bool,
+    checked: Option<&EffectiveNetworkPolicy>,
+    stored: crate::db::PolicyAuthority,
+    hint: &EffectiveNetworkPolicy,
+) -> Result<(), Status> {
+    use crate::db::PolicyAuthority::{Cluster, Local};
+    match checked {
+        Some(checked)
+            if guarded
+                && hint.authority == Cluster
+                && (checked.authority == Local || stored == Local) =>
+        {
+            Err(Status::failed_precondition(LOCAL_TEMPLATE_DEFAULT))
+        }
+        _ => Ok(()),
+    }
+}
+
 /// The refusal of a write involving forward rules from a request without an
 /// expected policy reference.
 pub(crate) const UNGUARDED_FORWARD_RULES: &str =

@@ -420,9 +420,26 @@ impl SandboxManagerService {
                 resolved_template.default_auto_lifecycle_authority
             };
 
+            // A guarded inheriting Create under a cluster hint is refused
+            // when the default it checked, or the one resolved with the
+            // template whose authority a new row would store, is under local
+            // authority. It runs before the pool path and before a cold
+            // Create's first write; the adoption repeats it with the
+            // default it reads.
+            let refuse_local_default = || match &template_hint {
+                Some(hint) => super::network_policy::refuse_guarded_local_default(
+                    expected_policy_ref.is_some(),
+                    checked_default_slot.as_ref(),
+                    resolved_template.default_network_policy_authority,
+                    hint,
+                ),
+                None => Ok(()),
+            };
+
             // Pool path: adopt a paused pool sandbox
             let mut resp_from_pool = None;
             if matches!(intent, SandboxCreateIntent::AdoptPool) {
+                refuse_local_default()?;
                 super::validation::validate_execution_lifecycle_policy(Some(&resolved_template.execution), &auto_lifecycle)?;
                 let adopt_req = internal_request(pool_adoption_request(
                     req,
@@ -655,6 +672,10 @@ impl SandboxManagerService {
                     )));
                 }
             }
+
+            // A new sandbox only: a reused row is compared with the
+            // reference above, by the policy it holds.
+            refuse_local_default()?;
 
             // Reused IDs return above before selection. Cluster placement and
             // pool identity keep their exact environment, which the node must

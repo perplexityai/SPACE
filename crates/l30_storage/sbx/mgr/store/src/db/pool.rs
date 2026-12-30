@@ -13,7 +13,7 @@ db_private_outside_tests! {
         content_hash: Option<&str>,
         required_user: Option<&SandboxOwner>,
     ) -> Result<Option<SandboxRow>> {
-        Ok(find_pool_sandboxes(conn, template, content_hash, required_user, 1)?
+        Ok(find_pool_sandboxes(conn, template, content_hash, required_user, false, 1)?
             .into_iter()
             .next())
     }
@@ -21,12 +21,15 @@ db_private_outside_tests! {
 
 db_private_outside_tests! {
     /// Up to `limit` paused sandboxes with matching pool membership and
-    /// optional content hash, oldest first.
+    /// optional content hash, oldest first. With `cluster_policy_only`, a
+    /// member whose policy is stored under local authority is left out
+    /// before the limit applies.
     fn find_pool_sandboxes(
         conn: &Connection,
         template: &str,
         content_hash: Option<&str>,
         required_user: Option<&SandboxOwner>,
+        cluster_policy_only: bool,
         limit: u32,
     ) -> Result<Vec<SandboxRow>> {
         let mut stmt = conn.prepare(
@@ -37,6 +40,7 @@ db_private_outside_tests! {
            AND state = 'paused'
            AND (?2 IS NULL OR template_hash = ?2)
            AND (?3 IS NULL OR user = ?3)
+           AND (?5 = 0 OR network_policy_authority != 'local')
          ORDER BY created_at, id
          LIMIT ?4",
         )?;
@@ -45,7 +49,8 @@ db_private_outside_tests! {
                 template,
                 content_hash,
                 required_user.map(SandboxOwner::as_str),
-                limit
+                limit,
+                cluster_policy_only
             ],
             row_to_sandbox,
         )?;
@@ -54,12 +59,21 @@ db_private_outside_tests! {
     }
 }
 
+/// Claims paused pool member `sandbox_id` for `user` when it still matches
+/// `template`, `content_hash` and `required_user`, and, with
+/// `cluster_policy_only`, when its policy is not stored under local
+/// authority. `None` when the member no longer matches.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each condition the claim rechecks is named at the call site"
+)]
 pub fn claim_pool_sandbox(
     conn: &Connection,
     sandbox_id: &str,
     template: &str,
     content_hash: Option<&str>,
     required_user: Option<&SandboxOwner>,
+    cluster_policy_only: bool,
     user: &SandboxOwner,
     process_env: &BTreeMap<String, String>,
 ) -> Result<Option<SandboxRow>> {
@@ -74,6 +88,7 @@ pub fn claim_pool_sandbox(
            AND state = 'paused'
            AND (?2 IS NULL OR template_hash = ?2)
            AND (?3 IS NULL OR user = ?3)
+           AND (?5 = 0 OR network_policy_authority != 'local')
          ORDER BY created_at, id
          LIMIT 1",
     )?;
@@ -83,7 +98,8 @@ pub fn claim_pool_sandbox(
                 template,
                 content_hash,
                 required_user.map(SandboxOwner::as_str),
-                sandbox_id
+                sandbox_id,
+                cluster_policy_only
             ],
             row_to_sandbox,
         )
@@ -105,7 +121,8 @@ pub fn claim_pool_sandbox(
            AND pool_template = ?5
            AND state = 'paused'
            AND (?6 IS NULL OR template_hash = ?6)
-           AND (?7 IS NULL OR user = ?7)",
+           AND (?7 IS NULL OR user = ?7)
+           AND (?8 = 0 OR network_policy_authority != 'local')",
         params![
             user.as_str(),
             process_env_json,
@@ -113,7 +130,8 @@ pub fn claim_pool_sandbox(
             donor.id,
             template,
             content_hash,
-            required_user.map(SandboxOwner::as_str)
+            required_user.map(SandboxOwner::as_str),
+            cluster_policy_only
         ],
     )?;
     if changed != 1 {
