@@ -148,7 +148,14 @@ fn syncs_that_end_after_the_limit_are_not_ok_however_late_they_are_read() {
         ends.send(()).unwrap();
         Ok(())
     };
-    let verdict = check_after(&file_of(1), None, limit, spawn_sync_thread, late_reader, sync);
+    let verdict = check_after(
+        &file_of(1),
+        None,
+        limit,
+        spawn_sync_thread,
+        late_reader,
+        sync,
+    );
     assert!(matches!(verdict, WitnessVerdict::NotKnown), "{verdict:?}");
 }
 

@@ -8,9 +8,9 @@ use std::pin::pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::task::Poll;
+use std::time::Duration;
 #[cfg(target_os = "linux")]
 use std::time::Instant;
-use std::time::Duration;
 
 #[cfg(target_os = "linux")]
 use pplx_space_ublk_transport::{

@@ -7,9 +7,7 @@ use pplx_space_ublk_transport::{
 };
 use tokio::sync::watch;
 
-use super::super::{
-    AwaitStop, DeviceCall, clean_stop, end_process_if_device_stands, wait_within,
-};
+use super::super::{AwaitStop, DeviceCall, clean_stop, end_process_if_device_stands, wait_within};
 use super::*;
 
 /// Two queues that do not end and a delete of the test's choosing.
@@ -154,7 +152,7 @@ fn a_stop_is_clean_only_with_clean_ends_and_no_failure() {
         let ends = vec![clean_end(), end];
         run(clean_stop(failures, std::future::ready(Ok(ends))))
     };
-    assert!(judged(None, clean_end()).is_ok());
+    judged(None, clean_end()).unwrap();
     let told = judged(Some(failure()), clean_end());
     assert!(
         matches!(&told, Err(DevError::ServeFailed(told)) if *told == failure()),

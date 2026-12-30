@@ -337,7 +337,9 @@ fn a_caught_panic_of_a_serving_device_ends_the_process() {
 #[test]
 fn a_caught_panic_while_the_device_starts_ends_the_process() {
     if !is_child() {
-        return assert_ended_at_the_panic("a_caught_panic_while_the_device_starts_ends_the_process");
+        return assert_ended_at_the_panic(
+            "a_caught_panic_while_the_device_starts_ends_the_process",
+        );
     }
     let (device, _ends) = two_queues();
     let start = async |_: &mut TwoQueues| panic_on_another_thread();
