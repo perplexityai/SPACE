@@ -164,7 +164,6 @@ pplx-space-sandbox-portability = { workspace = true, features = ["test-support"]
 pplx-space-runtime-upgrade-campaign-store = { workspace = true, features = ["test-support"] }
 pplx-space-test-env = { workspace = true }
 pplx-space-test-hooks = { workspace = true, features = ["test-hooks"] }
-prost = { workspace = true }
 rstest = { workspace = true }
 serde = { workspace = true }
 sqlx = { workspace = true, features = ["migrate", "postgres", "runtime-tokio", "tls-rustls-aws-lc-rs"] }

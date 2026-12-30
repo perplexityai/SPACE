@@ -22,6 +22,9 @@ pub enum TeardownSuspendFailure {
     Failed,
     BackupUnavailable,
     Reconciled,
+    /// The job records a pod, and the sandbox's route names another pod that
+    /// holds it.
+    OtherPod,
 }
 
 impl TeardownSuspendFailure {
@@ -36,6 +39,7 @@ impl TeardownSuspendFailure {
             Self::Reconciled => {
                 "teardown suspend reconciled: sandbox missing, deleting or quarantined"
             }
+            Self::OtherPod => "another pod holds the sandbox at this execution generation",
         }
     }
 }

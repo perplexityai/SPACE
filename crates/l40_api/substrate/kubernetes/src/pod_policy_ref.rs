@@ -49,6 +49,11 @@ impl PodNetworkPolicy {
         ))
     }
 
+    /// The policy the Pod is built with.
+    pub(crate) fn into_policy(self) -> NetworkPolicyV1 {
+        self.0.policy
+    }
+
     /// The reference a Pod built as `build` renders for `sandbox_id`'s
     /// policy, or `None`. `FailedPrecondition` when the policy has forward
     /// rules and the Pod can't render its reference; such a Pod isn't built.

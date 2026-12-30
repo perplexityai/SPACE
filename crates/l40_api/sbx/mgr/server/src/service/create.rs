@@ -862,7 +862,7 @@ impl SandboxManagerService {
         )
         .await?;
         if let Some(guarded_pod) = guarded_pod {
-            guarded_pod.recheck(self, id, Some(SandboxState::Suspended))?;
+            guarded_pod.recheck(self, id)?;
         }
         // An in-place restore already asked before staging, so this ask
         // catches a retirement that landed during staging. A warm start asks
@@ -926,16 +926,21 @@ impl SandboxManagerService {
                     ),
                     open_claim: open_route_activation.as_ref(),
                     runtime_upgrade: None,
-                    expected_node_execution: expected_node_execution
+                    // A GuardedWake claims only the execution of the row this
+                    // restore was given.
+                    expected_node_execution: guarded_pod
+                        .map(|_| sandbox.node_execution_id)
+                        .or(expected_node_execution)
                         .or_else(|| prepared.map(|p| Some(p.node_execution))),
                     restore_upgrade: false,
                 },
             )
             .map_err(|error| {
-                super::runtime_upgrade::begin_activation_status(
-                    error,
-                    "failed to claim restoring state before restore prepare",
-                )
+                let context = "failed to claim restoring state before restore prepare";
+                match guarded_pod {
+                    Some(guarded_pod) => guarded_pod.claim_status(error, context),
+                    None => super::runtime_upgrade::begin_activation_status(error, context),
+                }
             })?
         };
         drop(staging_guard);

@@ -1573,8 +1573,8 @@ fn warming_slot_timed_out(created_at: OffsetDateTime, timeout: Duration) -> bool
 #[cfg(test)]
 mod readiness_tests;
 #[cfg(test)]
-mod seeded_slot_tests;
-#[cfg(test)]
 mod shutdown_tests;
+#[cfg(test)]
+mod slot_policy_tests;
 #[cfg(test)]
 mod tests;

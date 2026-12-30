@@ -990,8 +990,8 @@ pub enum SandboxPodRequest<'a> {
 
 /// The template policy a warm pod is built with: its body at generation 0
 /// with cluster authority, and the template reference that names it. The
-/// shim's first Create sends this as a seed, which the reference guards,
-/// the same form a cold Pod that inherits its template's policy takes.
+/// shim's Create sends it as the template default the sandbox inherits, at
+/// the reference's generation, so the sandbox has no policy of its own.
 #[derive(Debug, Clone, Copy)]
 pub struct PooledPodNetworkPolicy<'a> {
     pub network_policy_json: &'a str,

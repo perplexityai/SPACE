@@ -54,6 +54,13 @@ impl NodeMetadataCache {
         self.rx.borrow().clone()
     }
 
+    /// A cache that always holds `metadata`.
+    #[cfg(test)]
+    pub(crate) fn fixed(metadata: Option<NodeMetadata>) -> Self {
+        let (_tx, rx) = watch::channel(metadata);
+        Self { rx }
+    }
+
     #[cfg(test)]
     pub async fn wait_ready(&self) -> Result<(), NodeMetadataWatchClosedError> {
         let mut rx = self.rx.clone();

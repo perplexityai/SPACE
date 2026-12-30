@@ -638,3 +638,298 @@ async fn teardown_suspend_answers_another_pod_by_the_row_state() {
         }
     }
 }
+
+/// The generation's latest teardown job.
+fn latest_job(
+    service: &SandboxManagerService,
+    sandbox_id: SandboxId,
+) -> crate::db::TeardownSuspendOperation {
+    crate::db::latest_teardown_suspend_operation(
+        &service.db.lock().unwrap(),
+        &sandbox_id.to_string(),
+    )
+    .unwrap()
+    .expect("a teardown job")
+}
+
+fn job_error(
+    service: &SandboxManagerService,
+    job: &crate::db::TeardownSuspendOperation,
+) -> Option<String> {
+    service
+        .db
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT error FROM jobs WHERE job_id = ?1",
+            [job.job_id.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+/// Asserts `job` ended because another pod holds the sandbox.
+fn assert_ended_for_other_pod(
+    service: &SandboxManagerService,
+    sandbox_id: SandboxId,
+    job: &crate::db::TeardownSuspendOperation,
+) {
+    let ended = latest_job(service, sandbox_id);
+    assert_eq!(ended.job_id, job.job_id);
+    assert_eq!(
+        ended.status,
+        crate::db::TeardownSuspendOperationStatus::Failed
+    );
+    assert_eq!(
+        job_error(service, job).as_deref(),
+        Some(crate::db::TeardownSuspendFailure::OtherPod.as_str())
+    );
+}
+
+async fn wait_for_driver(service: &SandboxManagerService, sandbox_id: SandboxId) {
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while service.teardown_suspend_drivers.contains_key(&sandbox_id) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the driver settles");
+}
+
+async fn stop_drivers(service: &SandboxManagerService) {
+    service.shutdown_token.cancel();
+    service.task_tracker.close();
+    service.task_tracker.wait().await;
+}
+
+/// The columns a pause or capture of the runtime would change.
+fn runtime_columns(
+    service: &SandboxManagerService,
+    sandbox_id: SandboxId,
+) -> (String, Option<String>, Option<String>, String) {
+    service
+        .db
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT state, current_local_artifact_id, space_api_route_pod_uid, updated_at
+               FROM sandboxes WHERE id = ?1",
+            [sandbox_id.to_string()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .unwrap()
+}
+
+/// A's BEGIN_OR_JOIN opens a job and admits its driver, which waits for the
+/// wake lock. Meanwhile pod B's activation reaches `started` at the same
+/// generation. Once the lock is free, the driver ends A's job without
+/// pausing or capturing B's runtime, and B's own BEGIN_OR_JOIN then opens a
+/// job for B.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn teardown_suspend_driver_ends_the_job_once_another_pod_started_at_the_generation() {
+    let (conn, sandbox_id) = paused(Some(OWN));
+    let id = sandbox_id.to_string();
+    let service = SandboxManagerService::for_test(conn);
+
+    let wake = service.auto_lifecycle.wake_lock(&id).lock_owned().await;
+    let response = prepare(
+        &service,
+        sandbox_id,
+        GENERATION,
+        TeardownSuspendAction::BeginOrJoin,
+        Some(OWN),
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome(&response), TeardownSuspendOutcome::Pending);
+    assert!(service.teardown_suspend_drivers.contains_key(&sandbox_id));
+    let job = latest_job(&service, sandbox_id);
+    assert_eq!(job.pod_uid, Some(PodUid::parse(OWN).unwrap()));
+
+    // B's activation at the same generation: the row is `started` and its
+    // route names B.
+    {
+        let db = service.db.lock().unwrap();
+        db.execute(
+            "UPDATE sandboxes SET state = 'started' WHERE id = ?1",
+            [&id],
+        )
+        .unwrap();
+        write_route_pod(&db, sandbox_id, OTHER);
+    }
+    let started = runtime_columns(&service, sandbox_id);
+    drop(wake);
+    wait_for_driver(&service, sandbox_id).await;
+    assert_ended_for_other_pod(&service, sandbox_id, &job);
+    assert_eq!(runtime_columns(&service, sandbox_id), started);
+
+    let wake = service.auto_lifecycle.wake_lock(&id).lock_owned().await;
+    let response = prepare(
+        &service,
+        sandbox_id,
+        GENERATION,
+        TeardownSuspendAction::BeginOrJoin,
+        Some(OTHER),
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome(&response), TeardownSuspendOutcome::Pending);
+    let own_job = latest_job(&service, sandbox_id);
+    assert_ne!(own_job.job_id, job.job_id);
+    assert_eq!(own_job.pod_uid, Some(PodUid::parse(OTHER).unwrap()));
+    assert_eq!(
+        own_job.status,
+        crate::db::TeardownSuspendOperationStatus::Running
+    );
+    drop(wake);
+    stop_drivers(&service).await;
+}
+
+/// B's request without a pod UID joins the job A's request opened, which
+/// keeps A's pod. The driver ends that job once the route names B, and B's
+/// next request opens its own job, which records no pod.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn teardown_suspend_request_without_a_pod_uid_joins_and_keeps_the_recorded_pod() {
+    let (conn, sandbox_id) = paused(Some(OWN));
+    let id = sandbox_id.to_string();
+    let service = SandboxManagerService::for_test(conn);
+
+    let wake = service.auto_lifecycle.wake_lock(&id).lock_owned().await;
+    prepare(
+        &service,
+        sandbox_id,
+        GENERATION,
+        TeardownSuspendAction::BeginOrJoin,
+        Some(OWN),
+    )
+    .await
+    .unwrap();
+    let job = latest_job(&service, sandbox_id);
+    write_route_pod(&service.db.lock().unwrap(), sandbox_id, OTHER);
+    let response = prepare(
+        &service,
+        sandbox_id,
+        GENERATION,
+        TeardownSuspendAction::BeginOrJoin,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome(&response), TeardownSuspendOutcome::Pending);
+    let joined = latest_job(&service, sandbox_id);
+    assert_eq!(joined.job_id, job.job_id);
+    assert_eq!(joined.pod_uid, Some(PodUid::parse(OWN).unwrap()));
+    drop(wake);
+    wait_for_driver(&service, sandbox_id).await;
+    assert_ended_for_other_pod(&service, sandbox_id, &job);
+
+    let wake = service.auto_lifecycle.wake_lock(&id).lock_owned().await;
+    let response = prepare(
+        &service,
+        sandbox_id,
+        GENERATION,
+        TeardownSuspendAction::BeginOrJoin,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome(&response), TeardownSuspendOutcome::Pending);
+    let next = latest_job(&service, sandbox_id);
+    assert_ne!(next.job_id, job.job_id);
+    assert_eq!(next.pod_uid, None);
+    drop(wake);
+    stop_drivers(&service).await;
+}
+
+/// B's activation at the request's generation left the row `starting` with
+/// a disk pin from a stop, which the release evidence doesn't read. A's
+/// request is answered SUPERSEDED from the route before that read.
+#[tokio::test]
+async fn teardown_suspend_answers_another_pod_before_reading_the_release_evidence() {
+    let conn = crate::db::test_conn();
+    let id = insert_row(&conn, SandboxState::Starting);
+    let sandbox_id: SandboxId = id.parse().unwrap();
+    write_route_pod(&conn, sandbox_id, OTHER);
+    conn.execute(
+        "UPDATE sandboxes
+            SET current_local_artifact_id = ?1, current_local_artifact_kind = 'disk',
+                current_local_artifact_origin = 'stop'
+          WHERE id = ?2",
+        crate::db::fixture::params![
+            pplx_space_snapshot_model::LocalArtifactId::new().to_string(),
+            id
+        ],
+    )
+    .unwrap();
+    let service = SandboxManagerService::for_test(conn);
+    let before = snapshot(&service.db.lock().unwrap());
+    for action in [
+        TeardownSuspendAction::BeginOrJoin,
+        TeardownSuspendAction::ObserveOnly,
+    ] {
+        let response = prepare(&service, sandbox_id, GENERATION, action, Some(OWN))
+            .await
+            .unwrap();
+        assert_eq!(
+            outcome(&response),
+            TeardownSuspendOutcome::Superseded,
+            "{action:?}"
+        );
+        assert!(response.pod_uid_rule_applied, "{action:?}");
+    }
+    assert_unchanged(
+        "starting for another pod",
+        &before,
+        &service.db.lock().unwrap(),
+    );
+    assert!(service.teardown_suspend_drivers.is_empty());
+}
+
+/// The close of a job its generation can no longer finish reads the route
+/// on its own connection: for a request whose pod the route doesn't name,
+/// it answers that pod and closes nothing. Without a pod UID it closes the
+/// job.
+#[tokio::test]
+async fn teardown_suspend_terminal_close_answers_another_pod_without_closing() {
+    let (conn, sandbox_id) = paused(Some(OTHER));
+    let id = sandbox_id.to_string();
+    crate::db::begin_teardown_suspend_operation(&conn, &id, generation()).unwrap();
+    crate::db::test_fixtures::other_release::lifecycle_under_running_teardown(
+        &conn,
+        &id,
+        SandboxState::Quarantined,
+    );
+    let service = SandboxManagerService::for_test(conn);
+    let before = snapshot(&service.db.lock().unwrap());
+    let own = PodUid::parse(OWN).unwrap();
+
+    let terminal = service
+        .close_terminal_teardown_suspend(&id, generation(), Some(&own))
+        .unwrap();
+    assert!(
+        matches!(
+            terminal,
+            super::teardown_suspend::TerminalTeardownSuspend::OtherPod(
+                crate::db::OtherPodAnswer::Superseded
+            )
+        ),
+        "{terminal:?}"
+    );
+    assert_unchanged(
+        "close for another pod",
+        &before,
+        &service.db.lock().unwrap(),
+    );
+
+    // The pod the route names closes the job, as a request without a pod
+    // UID does.
+    let other = PodUid::parse(OTHER).unwrap();
+    let error = service
+        .close_terminal_teardown_suspend(&id, generation(), Some(&other))
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+    assert_eq!(
+        latest_job(&service, sandbox_id).status,
+        crate::db::TeardownSuspendOperationStatus::Failed
+    );
+}
