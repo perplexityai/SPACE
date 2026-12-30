@@ -168,7 +168,102 @@ impl std::fmt::Debug for FilesystemHandle {
     }
 }
 
+#[derive(Clone, Copy)]
+enum TreeMutation {
+    EnsureDirectory,
+    RemoveOrRename,
+}
+
 impl FilesystemHandle {
+    /// Candidate startup only. No caller-supplied path, account or metadata.
+    pub async fn check_update_readiness(&self) -> Result<(), Status> {
+        #[cfg(target_os = "linux")]
+        if let Backend::Workers(pool) = &self.backend
+            && pool.ruleset.is_some()
+        {
+            let _operation = self.lifecycle.admit()?;
+            return pool.probe(&self.default_user).await;
+        }
+        let response = self
+            .stat_info(Request::new(StatRequest {
+                path: "/".into(),
+                user: None,
+            }))
+            .await?;
+        if response.into_inner().info.is_none() {
+            return Err(Status::internal(
+                "candidate filesystem self-test omitted root",
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn rpc_grants(&self) -> Result<Option<&crate::confinement::Ruleset>, Status> {
+        let Backend::Workers(pool) = &self.backend else {
+            return Ok(None);
+        };
+        pool.ruleset
+            .as_deref()
+            .map(|policy| policy.rules())
+            .transpose()
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn worker_stat(
+        &self,
+        mut request: StatRequest,
+    ) -> Result<Response<StatResponse>, Status> {
+        let worker = self.worker(request.user.take()).await?;
+        let mut client = worker.client.clone();
+        self.observe_worker_result(&worker, client.stat(request).await)
+            .await
+    }
+
+    fn require_tree_mutation(&self, _kind: TreeMutation, _paths: &[&str]) -> Result<(), Status> {
+        #[cfg(target_os = "linux")]
+        if let Some(rules) = self.rpc_grants()? {
+            if rules.level() == crate::ConfinementLevel::RpcOnly {
+                return Err(Status::permission_denied(
+                    "directory mutations and renames require Landlock",
+                ));
+            }
+            for path in _paths {
+                rules.write(path)?;
+                // A writable tree does not grant its own directory entry.
+                // Check before recursive removal can delete any children.
+                if matches!(_kind, TreeMutation::RemoveOrRename) {
+                    rules.require_writable_parent(path)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // Landlock checks opens and mutations but not stat, readlink or
+    // inotify registrations. Do not expose those RPCs under a profile.
+    fn require_metadata_access(&self) -> Result<(), Status> {
+        #[cfg(target_os = "linux")]
+        if matches!(&self.backend, Backend::Workers(pool) if pool.ruleset.is_some()) {
+            return Err(Status::permission_denied(
+                "metadata and watches disabled under confinement",
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn with_confinement(
+        mut self,
+        rules: Arc<crate::confinement::SandboxPolicy>,
+    ) -> Result<Self, crate::CreateExecutionServiceError> {
+        let Backend::Workers(pool) = &mut self.backend else {
+            return Err(crate::CreateExecutionServiceError::RestrictedRequiresIdentityWorkers);
+        };
+        pool.ruleset = Some(rules);
+        Ok(self)
+    }
+
     pub(crate) async fn has_update_obligations(&self) -> bool {
         if self.operations.has_live_records() || !self.tasks.is_empty() {
             return true;
@@ -421,6 +516,10 @@ impl FilesystemHandle {
             .transpose()
             .map_err(invalid_argument_status)?;
         let user = self.effective_user(open.user)?;
+        #[cfg(target_os = "linux")]
+        if let Some(grants) = self.rpc_grants()? {
+            grants.write(&open.path)?;
+        }
         let key = if open.append {
             Some(require_idempotency_key(
                 open.idempotency_key,
@@ -598,7 +697,12 @@ impl FilesystemHandle {
     }
 
     fn effective_user(&self, requested_user: Option<String>) -> Result<GuestUserName, Status> {
-        crate::guest_path::effective_user(requested_user, &self.default_user)
+        let user = crate::guest_path::effective_user(requested_user, &self.default_user)?;
+        #[cfg(target_os = "linux")]
+        if let Some(rules) = self.rpc_grants()? {
+            rules.require_user(&user)?;
+        }
+        Ok(user)
     }
 
     #[cfg(target_os = "linux")]
@@ -1120,6 +1224,7 @@ impl Filesystem for FilesystemHandle {
         &self,
         request: Request<StatRequest>,
     ) -> Result<Response<StatResponse>, Status> {
+        self.require_metadata_access()?;
         let _operation = self.lifecycle.admit()?;
         crate::payload::check_message(request.get_ref(), filesystem_limits::MAX_MESSAGE_BYTES)?;
         match &self.backend {
@@ -1129,13 +1234,7 @@ impl Filesystem for FilesystemHandle {
                     .await
             }
             #[cfg(target_os = "linux")]
-            Backend::Workers(_) => {
-                let mut request = request.into_inner();
-                let worker = self.worker(request.user.take()).await?;
-                let mut client = worker.client.clone();
-                self.observe_worker_result(&worker, client.stat(request).await)
-                    .await
-            }
+            Backend::Workers(_) => self.worker_stat(request.into_inner()).await,
         }
     }
 
@@ -1143,6 +1242,7 @@ impl Filesystem for FilesystemHandle {
         &self,
         request: Request<ListRequest>,
     ) -> Result<Response<Self::ListInfoStream>, Status> {
+        self.require_metadata_access()?;
         let _operation = self.lifecycle.admit()?;
         crate::payload::check_message(request.get_ref(), filesystem_limits::MAX_MESSAGE_BYTES)?;
         match &self.backend {
@@ -1181,6 +1281,9 @@ impl Filesystem for FilesystemHandle {
             Backend::Workers(_) => {
                 let mut request = request.into_inner();
                 let user = request.user.take();
+                if let Some(grants) = self.rpc_grants()? {
+                    grants.read(&request.path)?;
+                }
                 if let Some(stream) = self
                     .read_through_descriptor(user.clone(), request.clone())
                     .await?
@@ -1217,6 +1320,12 @@ impl Filesystem for FilesystemHandle {
             return Err(Status::invalid_argument("too many write_batch entries"));
         }
         let user = self.effective_user(request.user)?;
+        #[cfg(target_os = "linux")]
+        if let Some(grants) = self.rpc_grants()? {
+            for entry in &request.entries {
+                grants.write(&entry.path)?;
+            }
+        }
         let key = if request.entries.iter().any(|entry| entry.append) {
             Some(require_idempotency_key(
                 request.idempotency_key,
@@ -1244,6 +1353,29 @@ impl Filesystem for FilesystemHandle {
     ) -> Result<Response<MkdirResponse>, Status> {
         let _operation = self.lifecycle.admit()?;
         crate::payload::check_message(request.get_ref(), filesystem_limits::MAX_MESSAGE_BYTES)?;
+        // An existing parent of a writable file or tree needs no mutation,
+        // whether or not mkdir may create missing ancestors.
+        #[cfg(target_os = "linux")]
+        if let Some(rules) = self.rpc_grants()?
+            && request.get_ref().exist_ok
+            && rules.check_only_parent(&request.get_ref().path)
+        {
+            use pplx_space_spaced_guest_protocol::proto::bridge_guest::FileType;
+            let request = request.into_inner();
+            let stat = StatRequest {
+                path: request.path,
+                user: request.user,
+            };
+            let response = self.worker_stat(stat).await?.into_inner();
+            if response
+                .info
+                .is_some_and(|info| info.file_type() == FileType::Directory)
+            {
+                return Ok(Response::new(MkdirResponse {}));
+            }
+            return Err(Status::permission_denied("parent directory not writable"));
+        }
+        self.require_tree_mutation(TreeMutation::EnsureDirectory, &[&request.get_ref().path])?;
         match &self.backend {
             Backend::Direct(service) => {
                 service
@@ -1265,6 +1397,7 @@ impl Filesystem for FilesystemHandle {
         &self,
         request: Request<RemoveRequest>,
     ) -> Result<Response<RemoveResponse>, Status> {
+        self.require_tree_mutation(TreeMutation::RemoveOrRename, &[&request.get_ref().path])?;
         let _operation = self.lifecycle.admit()?;
         crate::payload::check_message(request.get_ref(), filesystem_limits::MAX_MESSAGE_BYTES)?;
         match &self.backend {
@@ -1288,6 +1421,10 @@ impl Filesystem for FilesystemHandle {
         &self,
         mut request: Request<RenameRequest>,
     ) -> Result<Response<RenameResponse>, Status> {
+        self.require_tree_mutation(
+            TreeMutation::RemoveOrRename,
+            &[&request.get_ref().old_path, &request.get_ref().new_path],
+        )?;
         let _operation = self.lifecycle.admit()?;
         let admission = crate::payload::admit(
             &mut request,
@@ -1317,6 +1454,7 @@ impl Filesystem for FilesystemHandle {
         &self,
         request: Request<NormalizeWatchRootRequest>,
     ) -> Result<Response<NormalizeWatchRootResponse>, Status> {
+        self.require_metadata_access()?;
         let _operation = self.lifecycle.admit()?;
         crate::payload::check_message(request.get_ref(), filesystem_limits::MAX_MESSAGE_BYTES)?;
         match &self.backend {
@@ -1342,6 +1480,7 @@ impl Filesystem for FilesystemHandle {
         &self,
         request: Request<WatchRequest>,
     ) -> Result<Response<Self::WatchStream>, Status> {
+        self.require_metadata_access()?;
         let _operation = self.lifecycle.admit()?;
         crate::payload::check_message(request.get_ref(), filesystem_limits::MAX_MESSAGE_BYTES)?;
         match &self.backend {
@@ -1368,6 +1507,7 @@ impl Filesystem for FilesystemHandle {
         &self,
         request: Request<CreateWatcherRequest>,
     ) -> Result<Response<CreateWatcherResponse>, Status> {
+        self.require_metadata_access()?;
         let _operation = self.lifecycle.admit()?;
         crate::payload::check_message(request.get_ref(), filesystem_limits::MAX_MESSAGE_BYTES)?;
         match &self.backend {
@@ -1489,6 +1629,7 @@ impl Filesystem for FilesystemHandle {
         &self,
         request: Request<EnableFileChangesRequest>,
     ) -> Result<Response<EnableFileChangesResponse>, Status> {
+        self.require_metadata_access()?;
         let _operation = self.lifecycle.admit()?;
         crate::payload::check_message(request.get_ref(), filesystem_limits::MAX_MESSAGE_BYTES)?;
         match &self.backend {

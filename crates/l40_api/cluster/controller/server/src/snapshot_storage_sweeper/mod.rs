@@ -68,11 +68,9 @@ use std::time::{Duration, Instant};
 
 use crate::metrics::snapshot_storage_sweeper as sweeper_metrics;
 use futures_util::stream::{self, StreamExt};
-use pplx_space_artifact_model::StorageUri;
+use pplx_space_artifact_model::{StorageUri, is_inside_snapshot_tree};
 use pplx_space_postgres_pool::DbError;
-#[cfg(test)]
-use pplx_space_snapshot_storage::DeletePrefixError;
-use pplx_space_snapshot_storage::{DeletePrefixOutcome, StorageBackend};
+use pplx_space_snapshot_storage::{DeletePrefixError, DeletePrefixOutcome, StorageBackend};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -258,6 +256,12 @@ pub struct TickReport {
     /// this reconciler's perspective until cross-bucket sweep is
     /// added — see [`ReconcilerConfig::scoped_bucket`].
     pub bucket_out_of_scope: usize,
+    /// Rows skipped because the key prefix of the parsed URI is not the
+    /// directory of one suspend-snapshot attempt, or a directory below
+    /// one. A delete of every object under such a prefix could remove
+    /// the other snapshots of a sandbox, or objects that are not
+    /// snapshots. Terminal until the row is manually repaired.
+    pub outside_snapshot_tree: usize,
     /// S3 list/delete failures. Transient; retried next tick.
     pub s3_errors: usize,
     /// DB DELETE failures after a successful S3 reap. Transient;
@@ -293,6 +297,7 @@ enum CandidateOutcome {
     SkippedEncrypted,
     ParseError,
     BucketOutOfScope,
+    OutsideSnapshotTree,
     S3Error,
     DbError,
     DriftSkip,
@@ -385,6 +390,7 @@ impl<S: SweeperSink, B: StorageBackend> Reconciler<S, B> {
                 CandidateOutcome::SkippedEncrypted => report.skipped_encrypted += 1,
                 CandidateOutcome::ParseError => report.parse_errors += 1,
                 CandidateOutcome::BucketOutOfScope => report.bucket_out_of_scope += 1,
+                CandidateOutcome::OutsideSnapshotTree => report.outside_snapshot_tree += 1,
                 CandidateOutcome::S3Error => report.s3_errors += 1,
                 CandidateOutcome::DbError => report.db_errors += 1,
                 CandidateOutcome::DriftSkip => report.drift_skips += 1,
@@ -395,6 +401,22 @@ impl<S: SweeperSink, B: StorageBackend> Reconciler<S, B> {
         sweeper_metrics::loop_latency(started_at);
         report
     }
+}
+
+/// Records a row whose prefix is not the directory of one
+/// suspend-snapshot attempt, or below one. Nothing was deleted and the
+/// row stays for manual repair.
+fn outside_snapshot_tree(candidate: &SweepCandidate, uri: &StorageUri) -> CandidateOutcome {
+    tracing::warn!(
+        storage_location_id = %candidate.id,
+        bucket = %uri.bucket,
+        key_prefix = %uri.key_prefix,
+        "snapshot_storage_sweeper: candidate URI is not the directory \
+         of one snapshot attempt; nothing deleted, row left in \
+         place for manual repair"
+    );
+    sweeper_metrics::failed("outside_snapshot_tree");
+    CandidateOutcome::OutsideSnapshotTree
 }
 
 async fn process_candidate<S: SweeperSink, B: StorageBackend>(
@@ -450,9 +472,22 @@ async fn process_candidate<S: SweeperSink, B: StorageBackend>(
         return CandidateOutcome::BucketOutOfScope;
     }
 
+    // Tree guard: the delete below removes every object under the
+    // prefix. A row whose prefix is not the directory of one snapshot
+    // attempt, or below one, is left alone: the directory of a sandbox
+    // holds all of its attempts, and the bucket also holds objects
+    // that are not snapshots.
+    if !is_inside_snapshot_tree(&uri.key_prefix) {
+        return outside_snapshot_tree(&candidate, &uri);
+    }
+
     let delete_started = Instant::now();
     let outcome = match backend.delete_prefix(&uri).await {
         Ok(o) => o,
+        // The backend holds the same guard; it deleted nothing.
+        Err(DeletePrefixError::OutsideSnapshotTree { .. }) => {
+            return outside_snapshot_tree(&candidate, &uri);
+        }
         Err(err) => {
             tracing::warn!(
                 storage_location_id = %candidate.id,

@@ -66,13 +66,22 @@ space_py_test(
         "//bazel/seed:e2fsck",
         "//bazel/seed:e2fsck.conf",
         "//bazel/seed:rootfs",
+        "//bazel/seed:rootfs_tar",
     ],
     env = {
         "DEBUGFS_BIN": "$(rlocationpath //bazel/seed:debugfs)",
         "E2FSCK_BIN": "$(rlocationpath //bazel/seed:e2fsck)",
         "E2FSCK_CONFIG_FILE": "$(rlocationpath //bazel/seed:e2fsck.conf)",
         "SEED_ROOTFS": "$(rlocationpath //bazel/seed:rootfs)",
+        "SEED_ROOTFS_TAR": "$(rlocationpath //bazel/seed:rootfs_tar)",
     },
     target_compatible_with = LINUX_SEED_COMPATIBLE,
     deps = ["@rules_python//python/runfiles"],
+)
+
+space_py_test(
+    name = "build_dpkg_database_test",
+    size = "small",
+    srcs = ["build_dpkg_database_test.py"],
+    deps = ["//bazel/seed:build_dpkg_database_lib"],
 )

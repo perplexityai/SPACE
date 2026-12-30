@@ -106,12 +106,20 @@ pub(crate) fn space_bearer_token_from_environment(
     kind: SpaceBearerToken,
     env: &dyn pplx_space_env_vars::Environment,
 ) -> Result<String, BearerTokenError> {
+    space_bearer_token_with_default_path(kind, env, kind.default_path())
+}
+
+fn space_bearer_token_with_default_path(
+    kind: SpaceBearerToken,
+    env: &dyn pplx_space_env_vars::Environment,
+    default_path: PathBuf,
+) -> Result<String, BearerTokenError> {
     let path = env
         .var(kind.path_env())
         .ok()
         .filter(|path| !path.trim().is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|| kind.default_path());
+        .unwrap_or(default_path);
 
     let explicit_path = env.var_os(kind.path_env()).is_some();
     match read_token_file(&path) {

@@ -42,6 +42,8 @@ pub(super) struct StartFromCheckpointLaunch<'a> {
     /// See [`super::start::StartAdmission::expected_node_execution`].
     pub(super) expected_node_execution:
         Option<Option<pplx_space_sandbox_model::SandboxActivationAttemptId>>,
+    /// See [`super::start::StartAdmission::guarded_pod`].
+    pub(super) guarded_pod: Option<&'a super::start::GuardedStartPod>,
 }
 
 /// BYOK restore: rebuild the encrypted rootfs from the suspended `cow.luks` and
@@ -721,6 +723,7 @@ impl SandboxManagerService {
             open_activation_claim_eligible,
             restored_snapshot,
             expected_node_execution,
+            guarded_pod,
         } = launch;
         // A stopped target is a data placement that must end before
         // Firecracker. The `Start` boundaries answer it before reaching here;
@@ -858,6 +861,9 @@ impl SandboxManagerService {
             activation_lock_owner.lock(),
         )
         .await?;
+        if let Some(guarded_pod) = guarded_pod {
+            guarded_pod.recheck(self, id)?;
+        }
         // An in-place restore already asked before staging, so this ask
         // catches a retirement that landed during staging. A warm start asks
         // only here. It asks under the activation lock, so a rollback cleanup
@@ -920,16 +926,21 @@ impl SandboxManagerService {
                     ),
                     open_claim: open_route_activation.as_ref(),
                     runtime_upgrade: None,
-                    expected_node_execution: expected_node_execution
+                    // A GuardedWake claims only the execution of the row this
+                    // restore was given.
+                    expected_node_execution: guarded_pod
+                        .map(|_| sandbox.node_execution_id)
+                        .or(expected_node_execution)
                         .or_else(|| prepared.map(|p| Some(p.node_execution))),
                     restore_upgrade: false,
                 },
             )
             .map_err(|error| {
-                super::runtime_upgrade::begin_activation_status(
-                    error,
-                    "failed to claim restoring state before restore prepare",
-                )
+                let context = "failed to claim restoring state before restore prepare";
+                match guarded_pod {
+                    Some(guarded_pod) => guarded_pod.claim_status(error, context),
+                    None => super::runtime_upgrade::begin_activation_status(error, context),
+                }
             })?
         };
         drop(staging_guard);

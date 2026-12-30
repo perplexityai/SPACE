@@ -58,15 +58,15 @@ impl KubernetesSubstrate {
             let mut placement: Option<ResolvedPlacement> = None;
             let mut attempted_pool_shape = None;
             let mut spent_reflector_wait = false;
-            // The adopted Pod keeps the node it is on, so a policy with egress
-            // forward rules claims only slots on nodes that publish the label.
-            let slot_nodes = self.pool_claim_slot_nodes(
-                request
-                    .network_policy_override
-                    .unwrap_or(request.template_network_policy)
-                    .has_egress_forward_rules(),
-            );
+            let egress_forward_rules = request
+                .network_policy_override
+                .unwrap_or(request.template_network_policy)
+                .has_egress_forward_rules();
             for attempt in 1..=MAX_STALE_POOL_CLAIMS_PER_REQUEST {
+                // The adopted Pod keeps the node it is on, so a policy with
+                // egress forward rules claims only slots on nodes that publish
+                // the label when the attempt starts.
+                let slot_nodes = self.pool_claim_slot_nodes(egress_forward_rules);
                 let claim_attempt = pool::claim_pooled_execution(
                     self.store.pool(),
                     request,
@@ -410,11 +410,6 @@ impl KubernetesSubstrate {
                             crate::metrics::node_group_placement::PoolClaimAdmission::Unconstrained,
                         );
                     }
-                    return Ok(PooledExecutionClaimAttempt {
-                        claim: Some(claim),
-                        pool_shape: claim_attempt.pool_shape,
-                        refusal: None,
-                    });
                 }
                 Some(placement) => {
                     // Dedicated-only set: every candidate is this caller's own
@@ -574,11 +569,6 @@ impl KubernetesSubstrate {
                             crate::metrics::node_group_placement::pool_claim_admission(
                                 crate::metrics::node_group_placement::PoolClaimAdmission::Admitted,
                             );
-                            return Ok(PooledExecutionClaimAttempt {
-                                claim: Some(claim),
-                                pool_shape: claim_attempt.pool_shape,
-                                refusal: None,
-                            });
                         }
                         // The node's own label puts it outside the set — a
                         // group reassigned under resident slots. Take the slot
@@ -659,6 +649,29 @@ impl KubernetesSubstrate {
                     }
                 }
             }
+            // The node's label is read again here, after the Pod and placement
+            // reads. The slot goes back to the pool: a create without forward
+            // rules can still use it, and the next attempt's node list leaves
+            // it out for this one.
+            let slot_node = self.slot_forward_rules_node(egress_forward_rules, pod.as_deref());
+            if slot_node != SlotForwardRulesNode::Admits {
+                tracing::info!(
+                    claim_id = %claim.claim_id,
+                    sandbox_id = %claim.sandbox_id,
+                    pod_name = %claim.pod_name,
+                    attempt,
+                    ?slot_node,
+                    "the claimed warm-pool pod's node isn't cached with the \
+                     egress-forward-rules label; released the claim"
+                );
+                claim_guard.release_active().await?;
+                continue;
+            }
+            return Ok(PooledExecutionClaimAttempt {
+                claim: Some(claim),
+                pool_shape: claim_attempt.pool_shape,
+                refusal: None,
+            });
         }
 
             tracing::warn!(
@@ -721,11 +734,9 @@ impl KubernetesSubstrate {
                         .network_policy_override
                         .unwrap_or(request.template_network_policy)
                         .has_egress_forward_rules();
-                    match self
-                        .admitted_slot_forward_rules_node(egress_forward_rules, pod.as_deref())
-                    {
-                        AdmittedSlotForwardRulesNode::Admits => {}
-                        AdmittedSlotForwardRulesNode::Unlabeled => {
+                    match self.slot_forward_rules_node(egress_forward_rules, pod.as_deref()) {
+                        SlotForwardRulesNode::Admits => {}
+                        SlotForwardRulesNode::Unlabeled => {
                             tracing::info!(
                                 claim_id = %claim.claim_id,
                                 sandbox_id = %claim.sandbox_id,
@@ -735,7 +746,7 @@ impl KubernetesSubstrate {
                             );
                             return self.invalidate_admitted_pool_slot(&claim).await;
                         }
-                        AdmittedSlotForwardRulesNode::Unknown => {
+                        SlotForwardRulesNode::Unknown => {
                             tracing::info!(
                                 claim_id = %claim.claim_id,
                                 sandbox_id = %claim.sandbox_id,
@@ -840,29 +851,29 @@ impl KubernetesSubstrate {
         Ok(AdmittedPoolClaimLookup::ReleasePending)
     }
 
-    /// Whether an admitted slot's `pod` runs on a node a policy with egress
+    /// Whether a claimed slot's `pod` runs on a node a policy with egress
     /// forward rules can run on. Without forward rules every node admits. A
     /// node the Node cache doesn't have, or a cold cache, is `Unknown`.
-    fn admitted_slot_forward_rules_node(
+    fn slot_forward_rules_node(
         &self,
         egress_forward_rules: bool,
         pod: Option<&SandboxPodView>,
-    ) -> AdmittedSlotForwardRulesNode {
+    ) -> SlotForwardRulesNode {
         if !egress_forward_rules {
-            return AdmittedSlotForwardRulesNode::Admits;
+            return SlotForwardRulesNode::Admits;
         }
         if !self.k8s.caches.nodes_ready() {
-            return AdmittedSlotForwardRulesNode::Unknown;
+            return SlotForwardRulesNode::Unknown;
         }
         let node = pod
             .and_then(SandboxPodView::node_name)
             .and_then(|node_name| self.k8s.caches.node_by_name(node_name));
         match node {
-            None => AdmittedSlotForwardRulesNode::Unknown,
+            None => SlotForwardRulesNode::Unknown,
             Some(node) if node_publishes_egress_forward_rules(&node) => {
-                AdmittedSlotForwardRulesNode::Admits
+                SlotForwardRulesNode::Admits
             }
-            Some(_) => AdmittedSlotForwardRulesNode::Unlabeled,
+            Some(_) => SlotForwardRulesNode::Unlabeled,
         }
     }
 
@@ -1067,15 +1078,10 @@ impl KubernetesSubstrate {
         // Pool ownership precedes this policy capture; the create request may
         // still contain the policy from before the claim.
         setup.auto_lifecycle = policy.clone();
-        // Inheritance is sent at 0 and an override at the request generation,
-        // as the cold pod seeds it: a later reconcile or user override carries
-        // the API's Postgres generation and must not be skipped or collide
-        // with a template counter.
-        let network_policy_generation = if request.network_policy_override.is_some() {
-            request.network_policy_generation
-        } else {
-            0
-        };
+        // Inheritance and an override are both sent at the request's
+        // generation, the sandbox's own lineage, so sandbox-manager orders the
+        // adoption against the sandbox's later policy updates.
+        let network_policy_generation = request.network_policy_generation;
         // The reference the adopted pod's policy names. The adoption's
         // SetNetworkPolicy carries it and checks the gateway installed it,
         // and the pod's annotations record it. A policy with forward rules
@@ -1397,9 +1403,9 @@ impl KubernetesSubstrate {
     }
 }
 
-/// [`KubernetesSubstrate::admitted_slot_forward_rules_node`]'s answer.
+/// [`KubernetesSubstrate::slot_forward_rules_node`]'s answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AdmittedSlotForwardRulesNode {
+enum SlotForwardRulesNode {
     Admits,
     Unlabeled,
     Unknown,

@@ -47,6 +47,10 @@ pub(super) struct CleanupExecutor {
     waiter_read_barrier: Mutex<Option<Arc<TestAdmissionBarrier>>>,
     #[cfg(test)]
     pub(super) cache_dir: Mutex<Option<PathBuf>>,
+    /// Counts lifecycle admissions that have reached the cleanup fence, so a
+    /// test can tell a call waiting there from another holder of the lock.
+    #[cfg(test)]
+    pub(super) admissions_at_fence: std::sync::atomic::AtomicUsize,
     wake: tokio::sync::Notify,
     pub(super) active: dashmap::DashMap<String, bool>,
     waiters: Mutex<CompletionWaiters>,
@@ -77,6 +81,8 @@ impl Default for CleanupExecutor {
             waiter_read_barrier: Mutex::new(None),
             #[cfg(test)]
             cache_dir: Mutex::new(None),
+            #[cfg(test)]
+            admissions_at_fence: std::sync::atomic::AtomicUsize::new(0),
             wake: tokio::sync::Notify::new(),
             active: dashmap::DashMap::new(),
             waiters: Mutex::new(BTreeMap::new()),

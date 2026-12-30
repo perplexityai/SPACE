@@ -129,6 +129,9 @@ fn compiled_environments_have_complete_distinct_bindings_and_operation_support()
         x86_ch_orig.definition().reference(),
         "rebuilt kernel must carry a distinct environment reference from ch-54.0-linux-7.2.8"
     );
+    // The original resolves below like any other; it just isn't requested.
+    assert!(!x86_ch_orig.is_provisionable());
+    assert!(x86_ch.is_provisionable());
     for entry in [x86_ch_orig, x86_ch] {
         assert_eq!(entry.release().release.kind, RuntimeKind::CloudHypervisor);
         assert!(entry.supports_memory_state());

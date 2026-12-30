@@ -187,10 +187,9 @@ impl PerSandboxSetup {
     /// metadata block borrows. Exhaustively destructures `self`, so a new setup
     /// field fails to compile here until handled.
     ///
-    /// `network_policy_generation` is supplied by the caller, which derives it
-    /// from its request (see `cold_pod_network_policy_generation`), and so is
-    /// the policy reference the Pod carries (`crate::pod_policy_ref`); the
-    /// effective policy and owner are shared.
+    /// `network_policy_generation` and the policy reference the Pod carries are
+    /// supplied by the caller, from the read its effective policy comes from
+    /// (`crate::pod_policy_ref`).
     pub(super) fn into_cold_pod_metadata(
         self,
         network_policy_generation: u64,

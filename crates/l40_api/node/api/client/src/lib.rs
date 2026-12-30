@@ -2,6 +2,7 @@ pub mod activation;
 pub mod cluster;
 pub mod connected;
 pub mod node_status_freshness;
+pub mod volume;
 
 pub mod proto {
     tonic::include_proto!("space.node.api.v1");
@@ -30,6 +31,7 @@ use pplx_space_common_grpc::{
 use tonic::transport::{Channel, Endpoint};
 
 pub use pplx_space_rpc_contracts::operation_budget::RuntimeOperationBudget as NodeApiOperationBudget;
+pub use volume::{AttachFailureReason, VolumeRequestError};
 
 type NodeApiConnectFuture = Pin<
     Box<

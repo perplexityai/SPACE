@@ -282,6 +282,77 @@ async fn prepared_restore_requires_the_current_binding_after_receive() {
     .await;
 }
 
+/// A streamed receive leaves no `rootfs.btrfs-send`, so its record alone must
+/// let the restore be sealed, and recovered once published.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn streamed_receive_seals_and_recovers_only_what_it_reconstructed() {
+    use crate::snapshot_restore::tests::{recovers_as_published, stage_streamed_rootfs};
+    with_cluster_api(CurrencyClusterApi::bound(), async || {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let conn = crate::db::test_conn();
+        let (id, prepared) =
+            crate::service::recovery_cross_node::tests::reconstructed_checkpoint(&conn, root);
+        let service = SandboxManagerService::for_test(conn);
+        let id: SandboxId = id.parse().unwrap();
+        let stream = root.join("snapshot/rootfs.btrfs-send");
+        let rootfs = root.join("instance/rootfs.ext4");
+        let record = root.join("snapshot/.streamed-rootfs.json");
+        for file in [
+            &pplx_space_volmgr_client::verified_replica_provenance_path(&stream),
+            &stream,
+            &rootfs,
+        ] {
+            std::fs::remove_file(file).unwrap();
+        }
+        let accepted = async || {
+            (
+                service
+                    .seal_preparation(&prepared, root, None)
+                    .await
+                    .is_ok(),
+                recovers_as_published(root, id, &prepared.source),
+            )
+        };
+
+        let scope = prepared.scope.transfer_scope_id;
+        stage_streamed_rootfs(root, id, &prepared.source, scope).await;
+        assert_eq!(accepted().await, (true, true));
+        assert!(prepared.matches(root));
+
+        let recorded = std::fs::read(&record).unwrap();
+        // A published root outlives its transfer scope, so only sealing binds it.
+        for (field, value, recovers) in [
+            ("version", serde_json::json!(2), false),
+            ("sandbox_id", SandboxId::new().to_string().into(), false),
+            (
+                "subject_id",
+                format!("sandbox:{}", SandboxId::new()).into(),
+                false,
+            ),
+            (
+                "s3_uri",
+                "s3://bucket/other/rootfs.btrfs-send".into(),
+                false,
+            ),
+            ("transfer_scope_id", "another-scope".into(), true),
+        ] {
+            let mut other: serde_json::Value = serde_json::from_slice(&recorded).unwrap();
+            other[field] = value;
+            std::fs::write(&record, serde_json::to_vec(&other).unwrap()).unwrap();
+            assert_eq!(accepted().await, (false, recovers), "{field}");
+        }
+        std::fs::remove_file(&record).unwrap();
+        assert_eq!(accepted().await, (false, false), "no record");
+
+        std::fs::write(&record, &recorded).unwrap();
+        assert_eq!(accepted().await, (true, true), "the original record");
+        std::fs::write(&rootfs, b"written later").unwrap();
+        assert_eq!(accepted().await, (false, false), "a changed rootfs");
+    })
+    .await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn prepared_restore_replaces_the_previous_suspend_pin() {
     use crate::service::start::finish_in_place_restore;
@@ -631,21 +702,32 @@ async fn with_completed_restore_scope<T>(
     scope: pplx_space_snapshot_model::TransferScopeId,
     operation: impl std::future::Future<Output = T>,
 ) -> T {
+    with_completed_restore_scopes(service, move || scope, operation).await
+}
+
+/// Confirm each cancellation, which must name the scope `expected` returns when
+/// it arrives.
+async fn with_completed_restore_scopes<T>(
+    service: &SandboxManagerService,
+    expected: impl Fn() -> pplx_space_snapshot_model::TransferScopeId + Clone + Send + Sync + 'static,
+    operation: impl std::future::Future<Output = T>,
+) -> T {
     use pplx_space_volmgr_client::proto as vol;
     let listener = tokio::net::UnixListener::bind(&service.volume_manager_socket_path).unwrap();
-    let rpc = tower::service_fn(
-        move |request: http::Request<tonic::body::Body>| async move {
+    let rpc = tower::service_fn(move |request: http::Request<tonic::body::Body>| {
+        let expected = expected.clone();
+        async move {
             assert!(request.uri().path().ends_with("/CancelTransfer"));
             let response = answer(request, move |req: vol::CancelTransferRequest| {
                 let expected =
-                    vol::cancel_transfer_request::Selector::TransferScopeId(scope.to_string());
+                    vol::cancel_transfer_request::Selector::TransferScopeId(expected().to_string());
                 assert_eq!(req.selector, Some(expected));
                 Ok(vol::CancelTransferResponse::default())
             })
             .await;
             Ok::<_, std::convert::Infallible>(response)
-        },
-    );
+        }
+    });
     let server = tonic::transport::Server::builder().serve_with_incoming(
         rpc,
         tokio_stream::wrappers::UnixListenerStream::new(listener),
@@ -993,19 +1075,41 @@ async fn unpublished_route_restages_a_pinned_root_without_a_receipt() {
         let download = dir.path().join("replacement");
         write_received(&download, &received.source, &staged.meta);
         std::fs::write(root.join("old-root"), b"old").unwrap();
-        let remnant = displaced.join("old-root");
+        let (db, cache_root, sandbox) = (
+            service.db.clone(),
+            service.cache_root().to_owned(),
+            id.clone(),
+        );
+        let replacement = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let deleted_remnant = replacement.clone();
         let first = std::sync::atomic::AtomicBool::new(true);
         let node = crate::node_manager_transport::fake::FakeNodeManager::default()
             .unary(
                 "BtrfsDeleteSandboxInstance",
                 move |req: node::BtrfsDeleteSandboxInstanceRequest| {
-                    assert_eq!(req.target, Some(InstanceTarget::RestoreScope(scope).into()));
-                    // Cancel the interrupted transfer first. Only after exchange
-                    // does the same scope contain the old canonical root.
+                    let recorded = crate::db::restore_transfer_scope(&db.lock().unwrap(), &sandbox)
+                        .unwrap()
+                        .unwrap()
+                        .transfer_scope_id;
                     assert_eq!(
-                        remnant.is_file(),
-                        !first.swap(false, std::sync::atomic::Ordering::SeqCst)
+                        req.target,
+                        Some(InstanceTarget::RestoreScope(recorded).into())
                     );
+                    // Cancel the interrupted transfer first. The restage uses a
+                    // new scope, which the exchange fills with the old
+                    // canonical root.
+                    let first = first.swap(false, std::sync::atomic::Ordering::SeqCst);
+                    assert_eq!(recorded == scope, first);
+                    let remnant = pplx_space_host_layout::paths::sandbox_restore_staging_dir_in(
+                        &cache_root,
+                        &sandbox,
+                        &recorded.to_string(),
+                    )
+                    .join("old-root");
+                    assert_eq!(remnant.is_file(), !first);
+                    if !first {
+                        *deleted_remnant.lock().unwrap() = Some(remnant);
+                    }
                     Ok(node::BtrfsDeleteSandboxInstanceResponse {})
                 },
             )
@@ -1026,10 +1130,18 @@ async fn unpublished_route_restages_a_pinned_root_without_a_receipt() {
         let transfer = ScopedReceive {
             canonical: root.clone(),
             download,
+            scopes: Default::default(),
         };
-        let result = with_completed_restore_scope(
+        let (db, sandbox) = (service.db.clone(), id.clone());
+        let recorded = move || {
+            crate::db::restore_transfer_scope(&db.lock().unwrap(), &sandbox)
+                .unwrap()
+                .unwrap()
+                .transfer_scope_id
+        };
+        let result = with_completed_restore_scopes(
             &service,
-            scope,
+            recorded,
             SCOPED_RECEIVE.scope(transfer, Box::pin(restore)),
         )
         .await
@@ -1038,6 +1150,8 @@ async fn unpublished_route_restages_a_pinned_root_without_a_receipt() {
         assert!(result.preparation.is_none());
         assert_eq!(node.calls(), ["BtrfsDeleteSandboxInstance"; 2]);
         assert!(!displaced.exists() && !root.join("old-root").exists());
+        let remnant = replacement.lock().unwrap().take().unwrap();
+        assert!(!remnant.parent().unwrap().exists());
         assert!(
             !root
                 .join(crate::service::restore_preparation::RECEIPT)
@@ -1260,15 +1374,22 @@ async fn a_retried_activation_rolled_back_under_an_operation_attempt_does_not_st
     .await;
 }
 
-/// A retried restore whose first attempt's rollback cleanup is still running
-/// when the retry arrives: the cleanup holds the activation lock, has not yet
-/// written its receipt, and finishes only once the retry waits on that lock.
-/// The retry asks under the lock, so it sees the receipt the cleanup just
-/// wrote and is refused before it claims the row. Asked before the lock, it
-/// would see no receipt, start on the unanswered question, and claim the row
-/// the rollback had just returned.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_retry_waiting_on_a_rollback_cleanup_sees_its_receipt() {
+/// A suspended sandbox whose checkpoint `start_from_checkpoint` launches
+/// through the node's `Allocate`, which [`CheckpointLaunch::allocations`]
+/// counts. `prepare` runs on the row before the service opens it, and
+/// [`CheckpointLaunch::row`] is the row as it was before `prepare`.
+struct CheckpointLaunch {
+    service: SandboxManagerService,
+    id: String,
+    row: crate::db::SandboxRow,
+    allocations: Arc<std::sync::atomic::AtomicUsize>,
+    _node: crate::node_manager_transport::fake::ServedNodeManager,
+    _directory: tempfile::TempDir,
+}
+
+fn checkpoint_launch<T>(
+    prepare: impl FnOnce(&crate::db::Connection, &str) -> T,
+) -> (CheckpointLaunch, T) {
     use crate::node_manager_transport::fake::FakeNodeManager;
     use pplx_space_accounts::SandboxOwner;
     use pplx_space_artifact_model::SandboxArtifactMetadata;
@@ -1282,122 +1403,155 @@ async fn a_retry_waiting_on_a_rollback_cleanup_sees_its_receipt() {
         ResolveExecutionEnvironmentResponse,
     };
     use pplx_space_sandbox_model::SandboxRuntimeLabel;
+    let compiled =
+        pplx_space_node_runtime_core::catalog::CompiledEnvironment::for_architecture(Arch::X86_64)
+            .unwrap();
+    let definition = compiled[0].definition().clone();
+    let producer = definition.execution_requirements().unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let cache = directory.path().join("cache");
+    let db_path = directory.path().join("sandbox.sqlite");
+    crate::db::create_test_schema_on_disk(&db_path);
+    let conn = crate::db::Connection::open_at(&db_path).unwrap();
+    let sandbox_id = SandboxId::new();
+    let id = sandbox_id.to_string();
+    let template_hash: ContentHash = format!("sha256:{}", "ab".repeat(32)).parse().unwrap();
+    crate::db::insert_sandbox(
+        &conn,
+        crate::db::InsertSandboxParams {
+            id: &id,
+            uuid8: &SandboxRuntimeLabel::from_sandbox_id(sandbox_id),
+            state: SandboxState::Suspended.into(),
+            template: "active-template",
+            template_hash: Some(&template_hash.to_string()),
+            user: &SandboxOwner::parse("user").unwrap(),
+            runtime: RuntimeKind::Firecracker.alias(),
+            guest_image: Default::default(),
+            snapshots_enabled: false,
+            rootfs_size_mb: Some(2048),
+            disk_io_limits: Default::default(),
+            // A pool member skips the effective network policy lookup.
+            pool_template: Some("pool-template"),
+            volume_encryption: false,
+            process_env: &Default::default(),
+            auto_lifecycle: &AutoLifecyclePolicy::disabled(),
+            network_policy_override: None,
+            network_policy_generation: 0,
+            network_policy_authority: crate::db::PolicyAuthority::Cluster,
+            auto_lifecycle_authority: crate::db::PolicyAuthority::Cluster,
+        },
+    )
+    .unwrap();
+    crate::db::upsert_sandbox_execution_metadata(&conn, &id, &producer).unwrap();
+    crate::service::tests::service_tests::register_full_suspend_artifact(&conn, &id);
+    let instance = cache.join(&id).join("instance");
+    let snapshot = cache.join(&id).join("snapshot");
+    std::fs::create_dir_all(&instance).unwrap();
+    std::fs::create_dir_all(&snapshot).unwrap();
+    std::fs::write(instance.join("rootfs.ext4"), []).unwrap();
+    std::fs::write(
+        instance.parent().unwrap().join("metadata.json"),
+        serde_json::to_vec(&SandboxArtifactMetadata::new(
+            sandbox_id,
+            producer.clone(),
+            "active-template".parse().unwrap(),
+            Some(template_hash),
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        snapshot.join("runtime.json"),
+        serde_json::to_vec(&SnapshotExecutionMetadata::new(producer.clone()).unwrap()).unwrap(),
+    )
+    .unwrap();
+
+    let row = crate::db::get_sandbox(&conn, &id).unwrap().unwrap();
+    let prepared = prepare(&conn, &id);
+
+    let allocations = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let observed_allocations = allocations.clone();
+    let selected = producer.clone();
+    let node = FakeNodeManager::default()
+        .unary("GetNetworkPoolStatus", |_: NetworkPoolStatusRequest| {
+            Ok(NetworkPoolStatusResponse {
+                sandbox_cgroup_memory_mib: 4096,
+                sandbox_guest_memory_max_mib: 3968,
+                sandbox_memory_headroom_mib: 128,
+                ..Default::default()
+            })
+        })
+        .unary(
+            "ResolveExecutionEnvironment",
+            move |_: ResolveExecutionEnvironmentRequest| {
+                Ok(ResolveExecutionEnvironmentResponse {
+                    accepted_selection: ExecutionEnvironmentSelection::Restore as i32,
+                    definition: Some((&definition).into()),
+                    execution: Some((&selected).into()),
+                })
+            },
+        )
+        .unary("Allocate", move |_: AllocateRequest| {
+            observed_allocations.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(AllocateResponse::default())
+        })
+        .serve();
+    let service = SandboxManagerService::new_with_options(
+        conn,
+        crate::service::SandboxManagerServiceOptions {
+            node_manager: node.connector(),
+            create_cache_dir: Some(cache),
+            ..crate::service::SandboxManagerServiceOptions::for_test()
+        },
+    );
+    (
+        CheckpointLaunch {
+            service,
+            id,
+            row,
+            allocations,
+            _node: node,
+            _directory: directory,
+        },
+        prepared,
+    )
+}
+
+/// A retried restore whose first attempt's rollback cleanup is still running
+/// when the retry arrives: the cleanup holds the activation lock, has not yet
+/// written its receipt, and finishes only once the retry waits on that lock.
+/// The retry asks under the lock, so it sees the receipt the cleanup just
+/// wrote and is refused before it claims the row. Asked before the lock, it
+/// would see no receipt, start on the unanswered question, and claim the row
+/// the rollback had just returned.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retry_waiting_on_a_rollback_cleanup_sees_its_receipt() {
     let unknown = CurrencyClusterApi::new(ExecutionCurrency::Unspecified);
     with_cluster_api(unknown, async || {
-        let compiled =
-            pplx_space_node_runtime_core::catalog::CompiledEnvironment::for_architecture(
-                Arch::X86_64,
+        let (
+            CheckpointLaunch {
+                service,
+                id,
+                row,
+                allocations,
+                _node,
+                _directory,
+            },
+            (claim, episode, route),
+        ) = checkpoint_launch(|conn, id| {
+            // The first attempt claimed the row, failed, and requested its
+            // rollback cleanup, which hasn't completed.
+            let (claim, episode, route) = begin_restore(conn, id, None);
+            crate::db::request_cleanup_episode(
+                conn,
+                id,
+                episode.id,
+                pplx_space_sandbox_model::SandboxQuarantineReasonCode::RestorePrepareFailed,
+                "restore prepare failed",
             )
             .unwrap();
-        let definition = compiled[0].definition().clone();
-        let producer = definition.execution_requirements().unwrap();
-        let directory = tempfile::tempdir().unwrap();
-        let cache = directory.path().join("cache");
-        let db_path = directory.path().join("sandbox.sqlite");
-        crate::db::create_test_schema_on_disk(&db_path);
-        let conn = crate::db::Connection::open_at(&db_path).unwrap();
-        let sandbox_id = SandboxId::new();
-        let id = sandbox_id.to_string();
-        let template_hash: ContentHash = format!("sha256:{}", "ab".repeat(32)).parse().unwrap();
-        crate::db::insert_sandbox(
-            &conn,
-            crate::db::InsertSandboxParams {
-                id: &id,
-                uuid8: &SandboxRuntimeLabel::from_sandbox_id(sandbox_id),
-                state: SandboxState::Suspended.into(),
-                template: "active-template",
-                template_hash: Some(&template_hash.to_string()),
-                user: &SandboxOwner::parse("user").unwrap(),
-                runtime: RuntimeKind::Firecracker.alias(),
-                guest_image: Default::default(),
-                snapshots_enabled: false,
-                rootfs_size_mb: Some(2048),
-                disk_io_limits: Default::default(),
-                // A pool member skips the effective network policy lookup.
-                pool_template: Some("pool-template"),
-                volume_encryption: false,
-                process_env: &Default::default(),
-                auto_lifecycle: &AutoLifecyclePolicy::disabled(),
-                network_policy_override: None,
-                network_policy_generation: 0,
-                network_policy_authority: crate::db::PolicyAuthority::Cluster,
-                auto_lifecycle_authority: crate::db::PolicyAuthority::Cluster,
-            },
-        )
-        .unwrap();
-        crate::db::upsert_sandbox_execution_metadata(&conn, &id, &producer).unwrap();
-        crate::service::tests::service_tests::register_full_suspend_artifact(&conn, &id);
-        let instance = cache.join(&id).join("instance");
-        let snapshot = cache.join(&id).join("snapshot");
-        std::fs::create_dir_all(&instance).unwrap();
-        std::fs::create_dir_all(&snapshot).unwrap();
-        std::fs::write(instance.join("rootfs.ext4"), []).unwrap();
-        std::fs::write(
-            instance.parent().unwrap().join("metadata.json"),
-            serde_json::to_vec(&SandboxArtifactMetadata::new(
-                sandbox_id,
-                producer.clone(),
-                "active-template".parse().unwrap(),
-                Some(template_hash),
-            ))
-            .unwrap(),
-        )
-        .unwrap();
-        std::fs::write(
-            snapshot.join("runtime.json"),
-            serde_json::to_vec(&SnapshotExecutionMetadata::new(producer.clone()).unwrap()).unwrap(),
-        )
-        .unwrap();
-
-        // The suspended row the retry starts from, as kubelet's retry sees it.
-        let row = crate::db::get_sandbox(&conn, &id).unwrap().unwrap();
-        // The first attempt claimed the row, failed, and requested its
-        // rollback cleanup, which hasn't completed.
-        let (claim, episode, route) = begin_restore(&conn, &id, None);
-        crate::db::request_cleanup_episode(
-            &conn,
-            &id,
-            episode.id,
-            pplx_space_sandbox_model::SandboxQuarantineReasonCode::RestorePrepareFailed,
-            "restore prepare failed",
-        )
-        .unwrap();
-
-        let allocations = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let observed_allocations = allocations.clone();
-        let selected = producer.clone();
-        let node = FakeNodeManager::default()
-            .unary("GetNetworkPoolStatus", |_: NetworkPoolStatusRequest| {
-                Ok(NetworkPoolStatusResponse {
-                    sandbox_cgroup_memory_mib: 4096,
-                    sandbox_guest_memory_max_mib: 3968,
-                    sandbox_memory_headroom_mib: 128,
-                    ..Default::default()
-                })
-            })
-            .unary(
-                "ResolveExecutionEnvironment",
-                move |_: ResolveExecutionEnvironmentRequest| {
-                    Ok(ResolveExecutionEnvironmentResponse {
-                        accepted_selection: ExecutionEnvironmentSelection::Restore as i32,
-                        definition: Some((&definition).into()),
-                        execution: Some((&selected).into()),
-                    })
-                },
-            )
-            .unary("Allocate", move |_: AllocateRequest| {
-                observed_allocations.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                Ok(AllocateResponse::default())
-            })
-            .serve();
-        let service = SandboxManagerService::new_with_options(
-            conn,
-            crate::service::SandboxManagerServiceOptions {
-                node_manager: node.connector(),
-                create_cache_dir: Some(cache),
-                ..crate::service::SandboxManagerServiceOptions::for_test()
-            },
-        );
+            (claim, episode, route)
+        });
 
         // The rollback cleanup holds the activation lock while it runs.
         let lock = service.cleanup_lock(&id);
@@ -1419,6 +1573,7 @@ async fn a_retry_waiting_on_a_rollback_cleanup_sees_its_receipt() {
                 open_activation_claim_eligible: true,
                 restored_snapshot: Default::default(),
                 expected_node_execution: None,
+                guarded_pod: None,
             });
         let finish_cleanup = async {
             // The retry takes its own handle on the lock just before it waits
@@ -1474,6 +1629,239 @@ async fn a_retry_waiting_on_a_rollback_cleanup_sees_its_receipt() {
         service.shutdown_token.cancel();
         service.task_tracker.close();
         tokio::time::timeout(Duration::from_secs(20), service.task_tracker.wait())
+            .await
+            .unwrap();
+    })
+    .await;
+}
+
+/// A GuardedWake's checkpoint launch that waited on the activation lock
+/// decided from a SUSPENDED row. Here another restore finished while it
+/// waited, so the row it reads once it has the lock is STARTED. A row whose
+/// route names another pod is refused with `FailedPrecondition`; a row that
+/// names its own pod is answered `Unavailable` and marks the row changed, so
+/// the Wake decides again from it. Neither claims the row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_guarded_checkpoint_launch_compares_the_row_after_the_activation_lock() {
+    let unknown = CurrencyClusterApi::new(ExecutionCurrency::Unspecified);
+    with_cluster_api(unknown, async || {
+        for (row_pod, code) in [
+            ("other-pod", tonic::Code::FailedPrecondition),
+            ("retried-pod", tonic::Code::Unavailable),
+        ] {
+            let case = format!("row of {row_pod}");
+            let (
+                CheckpointLaunch {
+                    service,
+                    id,
+                    row,
+                    allocations,
+                    _node,
+                    _directory,
+                },
+                (),
+            ) = checkpoint_launch(|_, _| ());
+            let route = pplx_space_sandbox_model::SpaceApiRouteIdentity {
+                sandbox_id: Some(id.parse().unwrap()),
+                route_generation: Some(RouteGeneration::new(GENERATION as u64).unwrap()),
+                execution_generation: Some(generation(GENERATION)),
+                current_node_id: Some(crate::service::test_options::test_node_id()),
+                substrate_kind: Some(pplx_space_node_model::NodeManagedBy::Kubernetes),
+                activation_attempt_id: Some(SandboxActivationAttemptId::new()),
+                pod_uid: Some("retried-pod".parse().unwrap()),
+            };
+            let guarded_pod = crate::service::start::GuardedStartPod::new(
+                "retried-pod".parse().unwrap(),
+                SandboxState::Suspended,
+            );
+
+            let lock = service.cleanup_lock(&id);
+            let held = Arc::clone(&lock).lock_owned().await;
+            let holders = Arc::strong_count(&lock);
+            let launch =
+                service.start_from_checkpoint(crate::service::create::StartFromCheckpointLaunch {
+                    vcpu: None,
+                    activation_auto_lifecycle: None,
+                    operation_activation_attempt_id: None,
+                    sandbox: &row,
+                    blocking: false,
+                    netns_path: None,
+                    target_state: SandboxState::Started,
+                    execution_generation: route.execution_generation,
+                    space_api_route_identity: route.clone(),
+                    route_identity_provenance:
+                        crate::auto_lifecycle_delete_receipts::RouteIdentityProvenance::ClusterFenced,
+                    open_activation_claim_eligible: false,
+                    restored_snapshot: Default::default(),
+                    expected_node_execution: None,
+                    guarded_pod: Some(&guarded_pod),
+                });
+            let finish_restore = async {
+                tokio::time::timeout(Duration::from_millis(1500), async {
+                    while Arc::strong_count(&lock) == holders {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .expect("the launch waits on the activation lock");
+                {
+                    let db = service.db.lock().unwrap();
+                    let (_, episode, mut started) = begin_restore(&db, &id, None);
+                    assert!(
+                        crate::db::mark_restore_succeeded(
+                            &db,
+                            &id,
+                            SandboxState::Started,
+                            Some(episode.id)
+                        )
+                        .unwrap(),
+                        "{case}: the other restore finishes"
+                    );
+                    started.pod_uid = Some(row_pod.parse().unwrap());
+                    crate::db::update_space_api_route_identity(
+                        &db,
+                        id.parse().unwrap(),
+                        &started,
+                        crate::auto_lifecycle_delete_receipts::RouteIdentityProvenance::ClusterFenced,
+                    )
+                    .unwrap();
+                }
+                drop(held);
+            };
+            let (outcome, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+                tokio::join!(launch, finish_restore)
+            })
+            .await
+            .unwrap();
+
+            let error = outcome.expect_err(&case);
+            assert_eq!(error.code(), code, "{case}: {error}");
+            assert!(error.message().contains("GuardedWake"), "{case}: {error}");
+            assert_eq!(
+                guarded_pod.found_row_changed(),
+                code == tonic::Code::Unavailable,
+                "{case}"
+            );
+            assert_eq!(
+                allocations.load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "{case}: the launch claims nothing"
+            );
+            let after = service.lookup_sandbox(&id).unwrap();
+            assert_eq!(
+                after.state,
+                crate::state::SandboxStatus::from(SandboxState::Started),
+                "{case}"
+            );
+            assert_eq!(
+                after.space_api_route_identity.pod_uid,
+                Some(row_pod.parse().unwrap()),
+                "{case}"
+            );
+            service.shutdown_token.cancel();
+            service.task_tracker.close();
+            tokio::time::timeout(Duration::from_secs(2), service.task_tracker.wait())
+                .await
+                .unwrap();
+        }
+    })
+    .await;
+}
+
+/// A GuardedWake's checkpoint launch claims the row only on the node
+/// execution of the row it was given. Here the row moves to another node
+/// execution while the launch waits on the activation lock, still SUSPENDED:
+/// the launch is answered `FailedPrecondition`, marks the row
+/// changed and claims nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_guarded_checkpoint_launch_claims_only_the_execution_it_was_given() {
+    let unknown = CurrencyClusterApi::new(ExecutionCurrency::Unspecified);
+    with_cluster_api(unknown, async || {
+        let (
+            CheckpointLaunch {
+                service,
+                id,
+                row,
+                allocations,
+                _node,
+                _directory,
+            },
+            (),
+        ) = checkpoint_launch(|_, _| ());
+        let route = pplx_space_sandbox_model::SpaceApiRouteIdentity {
+            sandbox_id: Some(id.parse().unwrap()),
+            route_generation: Some(RouteGeneration::new(GENERATION as u64).unwrap()),
+            execution_generation: Some(generation(GENERATION)),
+            current_node_id: Some(crate::service::test_options::test_node_id()),
+            substrate_kind: Some(pplx_space_node_model::NodeManagedBy::Kubernetes),
+            activation_attempt_id: Some(SandboxActivationAttemptId::new()),
+            pod_uid: Some("retried-pod".parse().unwrap()),
+        };
+        let guarded_pod = crate::service::start::GuardedStartPod::new(
+            "retried-pod".parse().unwrap(),
+            SandboxState::Suspended,
+        );
+
+        let lock = service.cleanup_lock(&id);
+        let held = Arc::clone(&lock).lock_owned().await;
+        let holders = Arc::strong_count(&lock);
+        let launch =
+            service.start_from_checkpoint(crate::service::create::StartFromCheckpointLaunch {
+                vcpu: None,
+                activation_auto_lifecycle: None,
+                operation_activation_attempt_id: None,
+                sandbox: &row,
+                blocking: false,
+                netns_path: None,
+                target_state: SandboxState::Started,
+                execution_generation: route.execution_generation,
+                space_api_route_identity: route.clone(),
+                route_identity_provenance:
+                    crate::auto_lifecycle_delete_receipts::RouteIdentityProvenance::ClusterFenced,
+                open_activation_claim_eligible: false,
+                restored_snapshot: Default::default(),
+                expected_node_execution: None,
+                guarded_pod: Some(&guarded_pod),
+            });
+        let finish_restore = async {
+            tokio::time::timeout(Duration::from_millis(1500), async {
+                while Arc::strong_count(&lock) == holders {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("the launch waits on the activation lock");
+            {
+                let db = service.db.lock().unwrap();
+                db.execute(
+                    "UPDATE sandboxes SET node_execution_id = ?2 WHERE id = ?1",
+                    crate::db::fixture::params![id, SandboxActivationAttemptId::new().to_string()],
+                )
+                .unwrap();
+            }
+            drop(held);
+        };
+        let (outcome, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(launch, finish_restore)
+        })
+        .await
+        .unwrap();
+
+        let error = outcome.expect_err("the row is on another node execution");
+        assert_eq!(error.code(), tonic::Code::FailedPrecondition, "{error}");
+        assert!(guarded_pod.found_row_changed());
+        assert_eq!(
+            allocations.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the launch claims nothing"
+        );
+        assert_eq!(
+            service.lookup_sandbox(&id).unwrap().state,
+            crate::state::SandboxStatus::from(SandboxState::Suspended)
+        );
+        service.shutdown_token.cancel();
+        service.task_tracker.close();
+        tokio::time::timeout(Duration::from_secs(2), service.task_tracker.wait())
             .await
             .unwrap();
     })

@@ -883,28 +883,6 @@ impl KubernetesSubstrate {
             .filter(|value| !value.trim().is_empty())
             .map(str::to_owned)
             .or_else(|| caller_source_node.map(str::to_string));
-        // A successor whose policy has egress forward rules needs a node it
-        // can run on that publishes the label. Checked before the predecessor
-        // is deleted, so a refusal here keeps the predecessor and its claim.
-        // The check before the successor's create runs again on what that
-        // pass resolves; a refusal there comes after the delete and retires
-        // the successor's claim, so a retry rebuilds.
-        if self
-            .pod_network_policy(sandbox.id)
-            .await?
-            .policy
-            .has_egress_forward_rules()
-        {
-            let successor_context = PodCreateContext::Restore(RestoreContext::UserRestore {
-                suspend_restore_storage_uri,
-                suspend_restore_source_node: source_node_annotation.as_deref(),
-                direct_node_name: None,
-                preferred_node_name: None,
-                runtime_upgrade,
-            });
-            self.egress_forward_rules_placement_for_context(sandbox, &successor_context)
-                .await?;
-        }
         // UID + resourceVersion preconditioned delete: it can only remove the
         // exact pod *state* inspected above. A same-name successor created in
         // the GET->DELETE window has a different UID; a concurrent scheduler

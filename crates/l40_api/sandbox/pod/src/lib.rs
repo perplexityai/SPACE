@@ -139,6 +139,10 @@ pub const SANDBOX_USER_ANNOTATION: &str = "space.pplx.net/sandbox-user";
 /// that dropped it would trip the node's immutable-identity check on the
 /// existing sandbox row.
 pub const SANDBOX_VOLUME_ENCRYPTION_ANNOTATION: &str = "space.pplx.net/volume-encryption";
+/// Set on a pod whose teardown should suspend its VM and register the capture
+/// instead of releasing the VM. The shim reads it when it creates the task, and
+/// tears a pod above generation 1 down that way with or without it.
+pub const SANDBOX_TEARDOWN_PROTOCOL_ANNOTATION: &str = "space.pplx.net/teardown-protocol";
 pub const SANDBOX_OWNER_ID_LABEL: &str = "space.pplx.net/user-id";
 pub const SANDBOX_ORG_ID_LABEL: &str = "space.pplx.net/org-id";
 /// The [`ClientId`](pplx_space_accounts::ClientId) whose activation created the pod. Set when
@@ -986,8 +990,8 @@ pub enum SandboxPodRequest<'a> {
 
 /// The template policy a warm pod is built with: its body at generation 0
 /// with cluster authority, and the template reference that names it. The
-/// shim's first Create sends this as a seed, which the reference guards,
-/// the same form a cold Pod that inherits its template's policy takes.
+/// shim's Create sends it as the template default the sandbox inherits, at
+/// the reference's generation, so the sandbox has no policy of its own.
 #[derive(Debug, Clone, Copy)]
 pub struct PooledPodNetworkPolicy<'a> {
     pub network_policy_json: &'a str,

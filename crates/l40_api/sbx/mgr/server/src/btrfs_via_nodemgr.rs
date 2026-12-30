@@ -451,6 +451,13 @@ impl CapabilityCache {
 
 static VOLUME_MANAGER_STREAMS: CapabilityCache = CapabilityCache::new();
 
+/// Answers the streaming probe for tests that own their process.
+#[cfg(test)]
+pub(crate) async fn answer_volume_manager_streams(streams: bool) {
+    VOLUME_MANAGER_STREAMS.clear();
+    VOLUME_MANAGER_STREAMS.get(async { streams }).await;
+}
+
 /// Whether volume-manager can stream an upload from a retained source. Gates
 /// existing retained artifacts too: without it they materialize first.
 pub(crate) async fn volume_manager_streams_btrfs_send() -> bool {

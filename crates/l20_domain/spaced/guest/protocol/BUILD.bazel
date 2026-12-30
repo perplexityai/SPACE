@@ -18,11 +18,7 @@ space_cargo_build_script(
         "//proto:srcs",
     ],
     edition = "2024",
-    rustc_env = {
-        "CARGO_PKG_VERSION": "0.8.3",
-    },
     tools = ["//bazel/core:protoc"],
-    version = "0.8.3",
     deps = [
         "//crates/l10_foundation/common/proto/build:lib",
         "//crates/l10_foundation/spaced/build:lib",
@@ -52,10 +48,6 @@ space_rust_library(
     crate_name = "pplx_space_spaced_guest_protocol",
     crate_root = "src/lib.rs",
     edition = "2024",
-    rustc_env = {
-        "CARGO_PKG_VERSION": "0.8.3",
-    },
-    version = "0.8.3",
     visibility = ["//visibility:public"],
     deps = [
         ":build_script",  # keep
@@ -101,10 +93,6 @@ space_rust_test(
     env = {
         "CARGO_MANIFEST_DIR": "crates/l20_domain/spaced/guest/protocol",
     },
-    rustc_env = {
-        "CARGO_PKG_VERSION": "0.8.3",
-    },
-    version = "0.8.3",
     visibility = ["//visibility:public"],
     deps = [
         ":build_script",  # keep

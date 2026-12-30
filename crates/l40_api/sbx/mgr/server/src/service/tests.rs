@@ -2384,6 +2384,51 @@ pub(crate) mod service_tests {
         );
     }
 
+    #[tokio::test]
+    async fn no_owner_kind_both_mints_a_local_route_identity_and_may_hold_a_volume() {
+        // (owner, may mint a local route identity, may hold a volume)
+        let rows: [(SandboxOwner, bool, bool); 8] = [
+            (TEMPLATE_MANAGER_SANDBOX_OWNER.clone(), true, false),
+            (BUILDER_SANDBOX_OWNER.clone(), true, false),
+            (ROOT_SANDBOX_OWNER.clone(), true, false),
+            (DEPLOY_SANDBOX_OWNER.clone(), true, false),
+            (DEV_SANDBOX_OWNER.clone(), true, false),
+            (ORPHANED_SANDBOX_OWNER.clone(), false, false),
+            (
+                SandboxOwner::parse("user:00000000-0000-0000-0000-000000000020").unwrap(),
+                false,
+                true,
+            ),
+            (SandboxOwner::parse("someone@local").unwrap(), false, false),
+        ];
+        let conn = crate::db::test_conn();
+        let ids = rows.each_ref().map(|(owner, ..)| {
+            let id = SandboxId::new().to_string();
+            insert_test_sandbox(&conn, &id, SandboxState::Stopped);
+            crate::db::update_user(&conn, &id, owner).unwrap();
+            id
+        });
+        let service = service_for_teardown_test(conn);
+
+        for (id, (owner, may_mint, may_hold)) in ids.iter().zip(rows) {
+            let row = service.lookup_sandbox(id).unwrap();
+            assert_eq!(row.user, owner);
+            let actual = (
+                SandboxManagerService::sandbox_owner_allows_local_route_identity_mint(&row),
+                row.user.kind().may_hold_volume(),
+            );
+            assert_eq!(
+                actual,
+                (may_mint, may_hold),
+                "owner {owner}: (mint, volume)"
+            );
+            assert!(
+                !(actual.0 && actual.1),
+                "owner {owner} may mint locally and may hold a volume"
+            );
+        }
+    }
+
     #[test]
     fn runtime_activation_identity_completes_direct_route_incarnation_once() {
         if !crate::service::tests::enter_route_test_process(&[(
@@ -3096,6 +3141,7 @@ pub(crate) mod service_tests {
                 &sandbox_id.to_string(),
                 &start,
                 Some(GuestActivityKind::Command),
+                None,
                 |_, _| async {
                     Ok(NetGatewayRouteSecurityPushOutcome {
                         identity: NetGatewayRouteIdentityPushOutcome::Applied {
@@ -3150,6 +3196,7 @@ pub(crate) mod service_tests {
                 &sandbox_id.to_string(),
                 &repeated_start,
                 Some(GuestActivityKind::Command),
+                None,
                 |_, _| async {
                     Ok(NetGatewayRouteSecurityPushOutcome {
                         identity: NetGatewayRouteIdentityPushOutcome::Applied {
@@ -3184,6 +3231,7 @@ pub(crate) mod service_tests {
             .finish_resident_wake_with_gateway_push(
                 &sandbox_id.to_string(),
                 &resumed_start,
+                None,
                 None,
                 |_, _| async {
                     Ok(NetGatewayRouteSecurityPushOutcome {
@@ -3296,6 +3344,7 @@ pub(crate) mod service_tests {
             .finish_resident_wake_after_resume_with_gateway_push(
                 &sandbox_id.to_string(),
                 &start,
+                None,
                 None,
                 async {
                     let row = service.lookup_sandbox(&sandbox_id.to_string()).unwrap();
@@ -3464,6 +3513,7 @@ pub(crate) mod service_tests {
                 &sandbox_id.to_string(),
                 &start,
                 None,
+                None,
                 |_, _| async {
                     push_attempts.set(push_attempts.get() + 1);
                     Err(Status::unavailable("injected gateway outage"))
@@ -3489,6 +3539,7 @@ pub(crate) mod service_tests {
             .finish_resident_wake_with_gateway_push(
                 &sandbox_id.to_string(),
                 &start,
+                None,
                 None,
                 |pushed_sandbox_id, identity| async {
                     push_attempts.set(push_attempts.get() + 1);
@@ -3749,6 +3800,7 @@ pub(crate) mod service_tests {
                     &sandbox_id.to_string(),
                     &start,
                     None,
+                    None,
                     |_, pushed| async move {
                         assert_eq!(pushed.current_node_id, expected_node);
                         assert_eq!(pushed.activation_attempt_id, Some(candidate));
@@ -3846,6 +3898,7 @@ pub(crate) mod service_tests {
                     .finish_resident_wake_with_gateway_push(
                         &id,
                         &start,
+                        None,
                         None,
                         |_, pushed| async move {
                             assert_eq!(pushed.activation_attempt_id, Some(route_attempt));
@@ -19860,6 +19913,7 @@ pub(crate) mod service_tests {
                         disk_io_max_operations_per_sec: None,
                         disk_io_max_bandwidth_mib_per_sec: None,
                         volume_encryption: false,
+                        ..Default::default()
                     }),
                     ..Default::default()
                 },

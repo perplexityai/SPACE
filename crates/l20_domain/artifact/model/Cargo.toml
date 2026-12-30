@@ -11,6 +11,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+pplx-space-accounts = { workspace = true }
 pplx-space-byte-size = { workspace = true }
 pplx-space-content-digest = { workspace = true }
 pplx-space-execution-spec = { workspace = true }
@@ -21,11 +22,11 @@ pplx-space-storage-uri = { workspace = true }
 pplx-space-template-model = { workspace = true }
 serde = { workspace = true, features = ["derive"], optional = true }
 thiserror = { workspace = true }
+uuid = { workspace = true }
 
 [dev-dependencies]
 pplx-space-cpu-arch = { workspace = true }
 serde_json = { workspace = true }
-uuid = { workspace = true }
 
 [features]
 default = []

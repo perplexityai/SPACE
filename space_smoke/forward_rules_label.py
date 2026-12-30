@@ -3,7 +3,7 @@
 With `SPACE_NODECTL_PUBLISH_EGRESS_FORWARD_RULES_LABEL` on, each worker's
 node-ctl keeps `space.pplx.net/egress-forward-rules: "true"` on its Node
 while four inputs hold: the shim at `SPACE_NODECTL_SHIM_CAPABILITIES_PATH`
-lists `egress_forward_rules` in its `--print-capabilities` answer, and
+lists `egress_forward_rules_v2` in its `--print-capabilities` answer, and
 Sandbox Manager's health service reports guarded lifecycle v2, forward rules
 acceptance and forward rules enforcement as serving. It re-checks them every
 poll interval and removes the label when one fails or publishing is off
@@ -55,7 +55,7 @@ SMOKE_SHIM_LINK = "/usr/local/lib/space/space-smoke-forward-rules-shim"
 # What the Kind chart renders: publishing off, the installed shim, no hook.
 CHART_SETTINGS: Mapping[str, str | None] = {PUBLISH_ENV: "false", SHIM_PATH_ENV: INSTALLED_SHIM, ASSUME_HOOK_ENV: None}
 # One label pass at most: the shim probe (2 s) and Sandbox Manager's read
-# (5 s) run together, then the apply (10 s).
+# (5 s) run together, then the write (10 s), an apply or a removal.
 PASS_SECONDS = 15
 # Headroom for the Node read behind each check.
 SLACK_SECONDS = 15

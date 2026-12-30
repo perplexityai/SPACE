@@ -11,8 +11,8 @@ use crate::metrics::warm_pool::AdmissionClaimOutcome;
 use crate::sandbox_resource_limits::{OverCeilingOutcome, check_ceiling_or_resolve_existing};
 use axum::{
     Extension, Json,
-    body::Bytes,
-    extract::{Path, Query, State},
+    body::{Body, Bytes},
+    extract::{FromRequest, Path, Query, Request, State, rejection::JsonRejection},
     http::{HeaderMap, StatusCode},
     response::{
         IntoResponse, Response,
@@ -37,7 +37,7 @@ use pplx_space_sandbox_store::{
     SandboxMetadata as ControllerSandboxMetadata, SandboxMetadataValue,
 };
 use pplx_space_tenant::Tenant;
-use serde::Deserialize;
+use serde::{Deserialize, de::IgnoredAny};
 use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 
@@ -87,6 +87,72 @@ const DEFAULT_NATIVE_IDLE_TIMEOUT_SECS: u64 = 6 * 60 * 60;
 const NATIVE_CREATE_POOL_CLAIM_ENV: &str = "SPACE_NATIVE_CREATE_POOL_CLAIM_ENABLED";
 const DEFAULT_NATIVE_CREATE_POOL_CLAIM_ENABLED: bool = false;
 
+/// The body of a native create. A new create that asks for `mounts` is
+/// refused: no volume can be mounted yet, and a create that drops the field
+/// would answer yes to a sandbox without its data. A null or empty `mounts`
+/// asks for nothing, and other unknown keys are accepted.
+pub struct CreateBody {
+    request: CreateSandboxRequest,
+    asks_for_mounts: bool,
+}
+
+impl From<CreateSandboxRequest> for CreateBody {
+    fn from(request: CreateSandboxRequest) -> Self {
+        Self {
+            request,
+            asks_for_mounts: false,
+        }
+    }
+}
+
+impl<S: Send + Sync> FromRequest<S> for CreateBody {
+    type Rejection = PublicApiError;
+
+    async fn from_request(request: Request, state: &S) -> Result<Self, Self::Rejection> {
+        let (parts, body) = request.into_parts();
+        // The content type is refused before the body is read, as `Json` does:
+        // an oversized body of another type is a 415, not a 413.
+        let probe = Request::from_parts(parts.clone(), Body::empty());
+        if let Err(rejection @ JsonRejection::MissingJsonContentType(_)) =
+            Json::<IgnoredAny>::from_request(probe, state).await
+        {
+            return Err(rejection.into());
+        }
+        let bytes = Bytes::from_request(Request::from_parts(parts.clone(), body), state)
+            .await
+            .map_err(|rejection| PublicApiError::from(JsonRejection::from(rejection)))?;
+        let request = Request::from_parts(parts, Body::from(bytes.clone()));
+        let PublicJson(create) =
+            PublicJson::<CreateSandboxRequest>::from_request(request, state).await?;
+        Ok(Self {
+            request: create,
+            asks_for_mounts: asks_for_mounts(&bytes),
+        })
+    }
+}
+
+/// Only `mounts` is read, and every other value is skipped unread, as the
+/// request itself skips it: a check that parsed more of the body could fail on a
+/// body the request accepts.
+#[derive(Deserialize)]
+struct AskedMounts {
+    #[serde(default)]
+    mounts: Option<Vec<IgnoredAny>>,
+}
+
+/// Takes a body the request has parsed already, so on an object only `mounts`
+/// itself can fail here: it is no array, or it is given twice. A body that is a
+/// JSON array names no field.
+fn asks_for_mounts(body: &[u8]) -> bool {
+    if !body.trim_ascii_start().starts_with(b"{") {
+        return false;
+    }
+    match serde_json::from_slice::<AskedMounts>(body) {
+        Ok(asked) => asked.mounts.is_some_and(|mounts| !mounts.is_empty()),
+        Err(_) => true,
+    }
+}
+
 pub async fn create_sandbox(
     State(state): State<AppState>,
     Extension(AuthOrg(org)): Extension<AuthOrg>,
@@ -94,10 +160,10 @@ pub async fn create_sandbox(
     federated: Option<Extension<AuthFederatedOwner>>,
     Extension(tenant): Extension<Tenant>,
     headers: HeaderMap,
-    PublicJson(request): PublicJson<CreateSandboxRequest>,
+    body: CreateBody,
 ) -> Result<impl IntoResponse, PublicApiError> {
     let idempotency_key = idempotency_key(&headers)?;
-    let template_name = request.template.name().as_str().to_owned();
+    let template_name = body.request.template.name().as_str().to_owned();
     let owner = federated
         .as_ref()
         .map(|Extension(AuthFederatedOwner(owner))| owner);
@@ -122,7 +188,7 @@ pub async fn create_sandbox(
         org.id,
         actor.id,
         &idempotency_key,
-        request,
+        body,
         federated_create,
         tenant,
         pool_claims,
@@ -236,7 +302,7 @@ pub(crate) async fn create_native_sandbox_operation(
     org_id: OrgId,
     actor_user_id: UserId,
     idempotency_key: &IdempotencyKey,
-    request: CreateSandboxRequest,
+    body: impl Into<CreateBody>,
     federated_create: Option<crate::fork_operations::ForkFederatedCreateContext>,
     tenant: Tenant,
     pool_claims: Option<NativeCreatePoolClaims<'_>>,
@@ -244,6 +310,10 @@ pub(crate) async fn create_native_sandbox_operation(
     inline: Option<&InlineLifecycle>,
     resource_limits: ResourceLimits,
 ) -> Result<SandboxOperationResponse, PublicApiError> {
+    let CreateBody {
+        request,
+        asks_for_mounts,
+    } = body.into();
     let (request, mut fingerprint) = prepare_native_create_request(request)?;
     if let Some(profiles) = federated_create
         .as_ref()
@@ -269,6 +339,40 @@ pub(crate) async fn create_native_sandbox_operation(
         key: idempotency_key,
         request_fingerprint: &fingerprint,
     };
+    // A recorded create is replayed as before; only a new one is refused.
+    if asks_for_mounts {
+        let admission = store
+            .begin_operation_admission(org_id, ApiProduct::Native, &idempotency)
+            .await?;
+        match admission.observation().clone() {
+            ObservePublicOperationIdempotency::Existing(operation_id) => {
+                admission.finish().await?;
+                if let Some(context) = &federated_create {
+                    store
+                        .renew_queued_native_create_grant(
+                            org_id,
+                            actor_user_id,
+                            operation_id,
+                            context,
+                        )
+                        .await?;
+                }
+                return sandbox_operation_response(&store, org_id, operation_id).await;
+            }
+            ObservePublicOperationIdempotency::Conflict { .. } => {
+                return Err(PublicApiError::idempotency_conflict(
+                    "idempotency key was already used with a different request body",
+                ));
+            }
+            ObservePublicOperationIdempotency::Missing => {
+                return Err(PublicApiError::bad_request_with_reason(
+                    "mounts is not supported",
+                    None,
+                    Some("mounts".to_string()),
+                ));
+            }
+        }
+    }
     match check_ceiling_or_resolve_existing(
         &store,
         org_id,
@@ -653,7 +757,7 @@ async fn create_unclaimed_operation(
 /// which then holds the quota locks until it commits; a replay or key
 /// conflict passes. Record the create through `admission` next; an error
 /// drops it, rolling the transaction back.
-async fn admit_within_sandbox_quota(
+pub(super) async fn admit_within_sandbox_quota(
     admission: &mut PublicOperationAdmission,
     quota: SandboxQuota,
 ) -> Result<(), PublicApiError> {
@@ -1007,10 +1111,17 @@ pub async fn update_sandbox(
     Ok((StatusCode::ACCEPTED, Json(response)))
 }
 
+type SandboxActionAuth = (
+    Extension<AuthOrg>,
+    Extension<AuthUser>,
+    Option<Extension<crate::middleware::auth::AuthFederatedOwner>>,
+    Option<Extension<super::owner_scope::AuthorizedSandbox>>,
+    Extension<Tenant>,
+);
+
 pub async fn apply_custom_sandbox_action(
     State(state): State<AppState>,
-    Extension(AuthOrg(org)): Extension<AuthOrg>,
-    Extension(AuthUser(actor)): Extension<AuthUser>,
+    (Extension(AuthOrg(org)), Extension(AuthUser(actor)), federated, authorized, Extension(tenant)): SandboxActionAuth,
     headers: HeaderMap,
     Path(sandbox_id_and_action): Path<String>,
     body: Bytes,
@@ -1019,6 +1130,21 @@ pub async fn apply_custom_sandbox_action(
         return super::timeout::set_timeout(&state, org.id, sandbox_id, &headers, &body)
             .await
             .map(IntoResponse::into_response);
+    }
+    if let Some(sandbox_id) = sandbox_id_and_action.strip_suffix(":fork") {
+        return super::fork::fork_sandbox(
+            &state,
+            org.id,
+            actor.id,
+            federated.as_ref().map(|Extension(owner)| owner),
+            authorized,
+            tenant,
+            sandbox_id,
+            &headers,
+            &body,
+        )
+        .await
+        .map(IntoResponse::into_response);
     }
     let (sandbox_id, action) = parse_action_segment(&sandbox_id_and_action, |operation| {
         crate::routes::hidden_operations::visible(&state, org.id, operation)

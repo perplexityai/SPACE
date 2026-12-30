@@ -1146,6 +1146,48 @@ mod json {
         assert_access_object_is_refused(r#"{"read": null}"#, &["read"]);
     }
 
+    const UNKNOWN_ACCESS: &str = "unknown mount access, expected `read` or `write`";
+
+    /// A string that is not the name of an access is refused alone and as the
+    /// access of an entry.
+    fn assert_access_string_is_refused(given: &str, values: &[&str]) {
+        let access = format!(r#""{given}""#);
+        assert_eq!(
+            refusal_without_place::<MountAccess>(&access, values),
+            UNKNOWN_ACCESS
+        );
+        let source = object(&[("type", r#""local""#), ("host_path", r#""/srv/data""#)]);
+        let entry = object(&[
+            ("path", r#""/data""#),
+            ("access", &access),
+            ("source", &source),
+        ]);
+        assert_eq!(
+            refusal_without_place::<RequestedMount>(&entry, values),
+            UNKNOWN_ACCESS
+        );
+    }
+
+    /// The refusal shows the given string nowhere, and no four characters of
+    /// it that stand side by side.
+    #[test]
+    fn reading_refuses_an_unknown_access_string_with_a_text_that_does_not_show_it() {
+        let given = "Customer-SECRET_0193b2f5.Zq7/kv";
+        let chars: Vec<char> = given.chars().collect();
+        let parts: Vec<String> = chars.windows(4).map(|part| part.iter().collect()).collect();
+        let mut values = vec![given];
+        values.extend(parts.iter().map(String::as_str));
+        assert_access_string_is_refused(given, &values);
+    }
+
+    /// The two names are taken whole and in lower case only.
+    #[test]
+    fn reading_refuses_an_access_string_that_only_holds_or_resembles_a_name() {
+        for given in ["readwrite", "write ", " read", "Write", "rea", "read,write"] {
+            assert_access_string_is_refused(given, &[]);
+        }
+    }
+
     /// The text of this refusal is not pinned here.
     #[test]
     fn reading_refuses_an_access_given_as_an_array() {
@@ -1246,9 +1288,9 @@ mod json {
     #[test]
     fn reading_refuses_an_access_that_is_not_read_or_write() {
         for (access, expected) in [
-            (r#""READ""#, "unknown variant"),
-            (r#""rw""#, "unknown variant"),
-            (r#""""#, "unknown variant"),
+            (r#""READ""#, "unknown mount access"),
+            (r#""rw""#, "unknown mount access"),
+            (r#""""#, "unknown mount access"),
             ("null", "invalid type"),
             ("true", "invalid type"),
         ] {
