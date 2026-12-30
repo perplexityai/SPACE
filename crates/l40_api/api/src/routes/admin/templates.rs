@@ -1132,8 +1132,14 @@ pub async fn delete_template(
 
 #[derive(Debug, thiserror::Error)]
 enum TemplateBuildRequestError {
-    #[error("recipe.origin must set exactly one of from_template or from_scratch")]
+    #[error("recipe.origin must set exactly one of from_template, from_scratch, or from_oci_image")]
     OriginOneof,
+    #[error("recipe.origin.from_oci_image.image {image:?} is invalid: {source}")]
+    OciImageReference {
+        image: String,
+        #[source]
+        source: oci_spec::distribution::ParseError,
+    },
     #[error("recipe.origin.from_scratch.source must set ubuntu_minimal_cloud_squashfs")]
     ScratchSourceMissing,
     #[error("recipe.steps[{index}] must set exactly one step body")]
@@ -1213,13 +1219,17 @@ fn template_build_config_proto(config: TemplateBuildConfig) -> build_proto::reci
 fn template_build_origin_proto(
     origin: TemplateBuildOrigin,
 ) -> Result<build_proto::recipe::Origin, TemplateBuildRequestError> {
-    let kind = match (origin.from_template, origin.from_scratch) {
-        (Some(from_template), None) => build_proto::recipe::origin::Kind::FromTemplate(
+    let kind = match (
+        origin.from_template,
+        origin.from_scratch,
+        origin.from_oci_image,
+    ) {
+        (Some(from_template), None, None) => build_proto::recipe::origin::Kind::FromTemplate(
             build_proto::recipe::origin::FromTemplate {
                 base: from_template.base,
             },
         ),
-        (None, Some(from_scratch)) => {
+        (None, Some(from_scratch), None) => {
             let source = Some(template_build_source_proto(from_scratch.source)?);
             match from_scratch.guest_kernel {
                 Some(guest_kernel) => {
@@ -1238,6 +1248,23 @@ fn template_build_origin_proto(
                     build_proto::recipe::origin::FromScratch { source },
                 ),
             }
+        }
+        (None, None, Some(from_oci_image)) => {
+            let image = from_oci_image.image;
+            // Resolve the reference here so a bad one is a 400, not a failed
+            // build job, and the builder gets the same normalized form the
+            // E2B-compatible route sends.
+            let reference = image
+                .parse::<oci_spec::distribution::Reference>()
+                .map_err(|source| TemplateBuildRequestError::OciImageReference { image, source })?;
+            build_proto::recipe::origin::Kind::FromOciImage(
+                build_proto::recipe::origin::FromOciImage {
+                    base: from_oci_image
+                        .base
+                        .unwrap_or_else(|| SystemTemplate::Seed.to_string()),
+                    reference: reference.to_string(),
+                },
+            )
         }
         _ => return Err(TemplateBuildRequestError::OriginOneof),
     };

@@ -543,6 +543,73 @@ fn unpinned_scratch_template_build_request_uses_legacy_wire_variant() -> TestRes
     Ok(())
 }
 
+fn oci_template_build_request(
+    origin: serde_json::Value,
+) -> serde_json::Result<TemplateBuildRequest> {
+    serde_json::from_value(serde_json::json!({
+        "recipe": { "metadata": {}, "origin": origin }
+    }))
+}
+
+#[test]
+fn oci_template_build_request_normalizes_the_image_and_defaults_the_base() -> TestResult {
+    for (origin, expected_base, expected_reference) in [
+        (
+            serde_json::json!({ "from_oci_image": { "image": "python:3.15-slim" } }),
+            "seed",
+            "docker.io/library/python:3.15-slim",
+        ),
+        (
+            serde_json::json!({
+                "from_oci_image": { "image": "ghcr.io/acme/app:v1", "base": EXACT_SEED_BASE }
+            }),
+            EXACT_SEED_BASE,
+            "ghcr.io/acme/app:v1",
+        ),
+    ] {
+        let proto = template_build_recipe_proto(oci_template_build_request(origin)?.recipe)?;
+
+        assert_eq!(
+            proto.origin.and_then(|origin| origin.kind),
+            Some(build_proto::recipe::origin::Kind::FromOciImage(
+                build_proto::recipe::origin::FromOciImage {
+                    base: expected_base.to_string(),
+                    reference: expected_reference.to_string(),
+                }
+            ))
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn template_build_request_rejects_an_invalid_image_and_ambiguous_origins() -> TestResult {
+    let invalid = oci_template_build_request(serde_json::json!({
+        "from_oci_image": { "image": "Not A Reference" }
+    }))?;
+    assert!(matches!(
+        template_build_recipe_proto(invalid.recipe),
+        Err(TemplateBuildRequestError::OciImageReference { image, .. }) if image == "Not A Reference"
+    ));
+
+    for origin in [
+        serde_json::json!({}),
+        serde_json::json!({
+            "from_template": { "base": "seed" },
+            "from_oci_image": { "image": "python:3.15-slim" }
+        }),
+    ] {
+        let request = oci_template_build_request(origin)?;
+        assert!(matches!(
+            template_build_recipe_proto(request.recipe),
+            Err(TemplateBuildRequestError::OriginOneof)
+        ));
+    }
+
+    Ok(())
+}
+
 #[test]
 fn scratch_template_build_request_rejects_malformed_guest_kernel() {
     for (version, digest) in [

@@ -699,6 +699,8 @@ pub struct TemplateBuildOrigin {
     pub from_template: Option<TemplateBuildFromTemplate>,
     #[serde(default)]
     pub from_scratch: Option<TemplateBuildFromScratch>,
+    #[serde(default)]
+    pub from_oci_image: Option<TemplateBuildFromOciImage>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -713,6 +715,16 @@ pub struct TemplateBuildFromScratch {
     pub source: TemplateBuildSource,
     #[serde(default)]
     pub guest_kernel: Option<TemplateBuildGuestKernel>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TemplateBuildFromOciImage {
+    /// Image reference, such as `docker.io/library/python:3.15-slim`.
+    pub image: String,
+    /// Template that supplies the guest services; `seed` when omitted.
+    #[serde(default)]
+    pub base: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
