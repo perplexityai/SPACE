@@ -1,7 +1,8 @@
-//! The first end of a queue that nobody asked for ends the process.
+//! The first failure or end of a queue that nobody asked for ends the process.
 
 use std::convert::Infallible;
-use std::future::{Future, poll_fn};
+use std::fmt::Debug;
+use std::future::{Future, pending, poll_fn};
 use std::io::Write as _;
 use std::pin::pin;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,7 +13,7 @@ use std::time::Duration;
 #[cfg(target_os = "linux")]
 use pplx_space_ublk_transport::{
     CtrlPort, DevError, QueueEnd, QueueWorkError, QueueWorkers, ServeFailure, ServeFailureKind,
-    UVMUblkDev, UVMUblkTarget,
+    Started, UVMUblkDev, UVMUblkTarget,
 };
 use tokio::sync::watch;
 
@@ -39,8 +40,16 @@ pub struct EndedQueue {
     pub how: String,
 }
 
-/// A device whose queues end, one at a time.
+/// A device whose queues fail, and end one at a time.
 pub trait QueueEnds {
+    /// What a queue tells of its failure.
+    type Failure: Debug;
+
+    /// The first failure of a queue: `None` until there is one, then that one
+    /// for ever. A queue can fail and go on, so this is not told by
+    /// [`Self::next_queue_end`].
+    fn failures(&self) -> watch::Receiver<Option<Self::Failure>>;
+
     /// Waits until a queue has ended that this has not given yet. A queue that
     /// ended before the call is given at once. `None` when no queue is left to
     /// give. A wait that is dropped loses nothing.
@@ -54,6 +63,12 @@ where
     P: CtrlPort,
     W: QueueWorkers<T>,
 {
+    type Failure = ServeFailure;
+
+    fn failures(&self) -> watch::Receiver<Option<ServeFailure>> {
+        UVMUblkDev::failures(self)
+    }
+
     async fn next_queue_end(&mut self) -> Option<EndedQueue> {
         let (qid, end) = UVMUblkDev::next_queue_end(self).await?;
         Some(EndedQueue {
@@ -141,7 +156,46 @@ pub fn end_process_if_device_stands(call: DeviceCall, error: &DevError) {
         )
     );
     if !no_device {
-        end_process(&format!("the device still stands after {call:?}: {error}"));
+        end_process(&device_stands(call, error));
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn device_stands(call: DeviceCall, error: &DevError) -> String {
+    format!("the device still stands after {call:?}: {error}")
+}
+
+#[cfg(target_os = "linux")]
+impl<T, P, W> ServingDevice<UVMUblkDev<T, P, W>>
+where
+    T: UVMUblkTarget,
+    P: CtrlPort,
+    W: QueueWorkers<T>,
+{
+    /// Starts `device` and takes it as serving. An error of the start, or a
+    /// failure that a queue has told by its end, ends the process.
+    ///
+    /// It sets the panic hook of the process before any queue worker exists,
+    /// and the hook stays for as long as the process runs. It blocks its thread
+    /// as [`UVMUblkDev::start`] does.
+    pub async fn start(device: UVMUblkDev<T, P, W>, limit: Duration) -> (Self, Started) {
+        let (serving, started) =
+            Self::start_with(device, async |device| device.start(limit).await).await;
+        match started {
+            Ok(started) => (serving, started),
+            Err(error) => end_process(&device_stands(DeviceCall::Start, &error)),
+        }
+    }
+
+    /// As [`Self::start`], for a recovered device, with
+    /// [`UVMUblkDev::resume`].
+    pub async fn resume(device: UVMUblkDev<T, P, W>, limit: Duration) -> Self {
+        let (serving, resumed) =
+            Self::start_with(device, async |device| device.resume(limit).await).await;
+        match resumed {
+            Ok(()) => serving,
+            Err(error) => end_process(&device_stands(DeviceCall::Recover, &error)),
+        }
     }
 }
 
@@ -181,45 +235,80 @@ impl<Q: QueueEnds + AwaitStop> ServingDevice<Q> {
     }
 }
 
-/// A started device that nobody has asked to stop. Any end of a queue here
-/// ends the process. [`Self::into_stopping`] gives the device back for the
-/// stop, so the ends that the stop causes are not taken for failures.
+/// A started device that nobody has asked to stop. Any failure or end of a
+/// queue here ends the process. [`Self::into_stopping`] gives the device back
+/// for the stop, so the ends that the stop causes are not taken for failures.
 ///
 /// The process ends with [`DEVICE_STANDS_EXIT_CODE`] and nothing of it runs
 /// further: no destructor, so nothing deletes the device, and no exit handler,
 /// which could wait for a lock that a stuck thread holds. A thread that the
 /// system cannot interrupt still delays the end of the process.
 ///
-/// Any panic in the process ends it the same way from [`Self::new`] on, also
-/// one that would be caught.
-pub struct ServingDevice<Q> {
+/// Any panic in the process ends it the same way from before the start of the
+/// queues on, also one that would be caught.
+pub struct ServingDevice<Q: QueueEnds> {
     device: Q,
+    failures: watch::Receiver<Option<Q::Failure>>,
 }
 
 impl<Q: QueueEnds> ServingDevice<Q> {
-    /// For a device whose queues were started. It sets the panic hook of the
-    /// process, which stays for as long as the process runs.
-    pub fn new(device: Q) -> Self {
+    /// Runs `start`, which starts the queues of `device`. The panic hook is set
+    /// and the failures are subscribed to before it, and a failure that was
+    /// told by its end ends the process.
+    #[cfg_attr(
+        not(any(target_os = "linux", test)),
+        expect(dead_code, reason = "a ublk device exists only on Linux")
+    )]
+    async fn start_with<R>(mut device: Q, start: impl AsyncFnOnce(&mut Q) -> R) -> (Self, R) {
         exit_on_panic(write_stderr);
-        Self { device }
+        let failures = device.failures();
+        let started = start(&mut device).await;
+        let serving = Self { device, failures };
+        serving.end_process_if_failed();
+        (serving, started)
     }
 
     pub fn device(&self) -> &Q {
         &self.device
     }
 
-    /// Waits for the first end of a queue and ends the process. It does not
-    /// return. The wait can be dropped, for a signal to stop, and called again.
-    pub async fn end_process_on_first_queue_end(&mut self) -> Infallible {
-        match self.device.next_queue_end().await {
-            Some(ended) => end_process(&format!("queue {} ended: {}", ended.qid, ended.how)),
-            None => end_process("no queue is running"),
+    fn end_process_if_failed(&self) {
+        let told = self.failures.borrow();
+        if let Some(failure) = told.as_ref() {
+            end_process(&format!("a queue failed: {failure:?}"));
         }
     }
 
-    /// Gives the device for the stop. A queue that has ended by now ends the
-    /// process instead. One that ends between this look and the stop of the
-    /// device is not told apart from the ends that the stop causes.
+    /// Waits for the first failure or end of a queue and ends the process. It
+    /// does not return. The wait can be dropped, for a signal to stop, and
+    /// called again.
+    pub async fn end_process_on_first_queue_end(&mut self) -> Infallible {
+        let failures = &mut self.failures;
+        let mut failed = pin!(async {
+            match failures.wait_for(Option::is_some).await {
+                Ok(failure) => format!("a queue failed: {:?}", *failure),
+                // Every worker has ended: the ends say so.
+                Err(_) => pending().await,
+            }
+        });
+        let mut ended = pin!(self.device.next_queue_end());
+        let why = poll_fn(|cx| {
+            // First: a queue tells its failure before its end.
+            if let Poll::Ready(why) = failed.as_mut().poll(cx) {
+                return Poll::Ready(why);
+            }
+            ended.as_mut().poll(cx).map(|ended| match ended {
+                Some(ended) => format!("queue {} ended: {}", ended.qid, ended.how),
+                None => "no queue is running".to_owned(),
+            })
+        })
+        .await;
+        end_process(&why)
+    }
+
+    /// Gives the device for the stop. A queue that has failed or ended by now
+    /// ends the process instead. One that ends between this look and the stop
+    /// of the device is not told apart from the ends that the stop causes.
     pub async fn into_stopping(mut self) -> Q {
         let ended = {
             // Unconstrained: a task that has used up its share of the runtime
@@ -227,6 +316,8 @@ impl<Q: QueueEnds> ServingDevice<Q> {
             let mut look = pin!(tokio::task::unconstrained(self.device.next_queue_end()));
             poll_fn(|cx| Poll::Ready(look.as_mut().poll(cx))).await
         };
+        // After the look: a queue tells its failure before its end.
+        self.end_process_if_failed();
         if let Poll::Ready(Some(ended)) = ended {
             end_process(&format!("queue {} ended: {}", ended.qid, ended.how));
         }

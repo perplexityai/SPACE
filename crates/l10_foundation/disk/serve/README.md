@@ -16,9 +16,13 @@ transport asks for more: it serves only a whole number of blocks of 4096 bytes.
 
 ## The end of a queue
 
-`ServingDevice` holds a started device. The first end of one of its queues that
-nobody asked for ends the process with `DEVICE_STANDS_EXIT_CODE`. It calls no
-delete of the device: a delete waits for every queue and can wait for ever.
+`ServingDevice::start` and `ServingDevice::resume` start the queues of a device
+and hold it. The first failure or end of one of its queues that nobody asked
+for ends the process with `DEVICE_STANDS_EXIT_CODE`. A queue can fail and run
+on, as after a panic of the target, so failures are watched beside the ends:
+subscribed to before the queues start, looked at once they have, and waited for
+while `end_process_on_first_queue_end` runs. It calls no delete of the device: a
+delete waits for every queue and can wait for ever.
 
 `DEVICE_STANDS_EXIT_CODE` is 75. It says that the process ended while the device
 still stands, and nothing else. For the one who sees it: the device still stands:
@@ -31,14 +35,14 @@ flushes of the C library first, which can wait for a lock that a stuck thread
 holds, and `abort` gives a signal and no code of its own. No test of this crate
 runs a ublk device: the ends come from a stand-in for the device.
 
-From `ServingDevice::new` on, any panic in the process ends it in the same way
+From before the queues start, any panic in the process ends it in the same way
 and with the same code, also a panic that would be caught. The block target of
 the transport catches its own panics: it then answers that request and the later
 ones with an error, and no queue ends. The panic hook runs before anything is
-unwound, so no destructor runs. `new` sets the panic hook of the process, so the
-program must not set another one after it. `into_stopping` leaves the hook: the
-device still stands during the stop. The hook also stays after the device is
-deleted, so a later panic gives 75 too.
+unwound, so no destructor runs. `start` and `resume` set the panic hook of the
+process, so the program must not set another one after them. `into_stopping`
+leaves the hook: the device still stands during the stop. The hook also stays
+after the device is deleted, so a later panic gives 75 too.
 
 Some ends do not reach the hook and give no code: a stack overflow, a panic
 message whose own formatting panics (the process aborts), and `resume_unwind`,
@@ -62,8 +66,8 @@ the call and its error and ends the process with 75 for every one, also for one
 that the transport adds later, except a `build` whose device node did not open
 (`OpenCdev`: the added device is deleted) or that had no target.
 
-`stop` calls it, so every error of the wait ends the process. Whoever builds,
-starts, recovers or resumes a device has to call it. For that caller:
+`start`, `resume` and `stop` end the process on every error of theirs. Whoever
+builds or recovers a device has to call it. For that caller:
 `NothingToRecover` says that a dead device stands; delete it.
 
 Open: the constructor of the control ring of the transport, `CtrlRing::new`,

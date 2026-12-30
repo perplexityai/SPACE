@@ -5,7 +5,7 @@ use std::process::{Command, Stdio};
 use std::task::Poll;
 use std::time::{Duration, Instant};
 
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 use tokio::task::coop;
 
 use super::{EndedQueue, QueueEnds, STOP_LIMIT, ServingDevice, exit_on_panic};
@@ -15,19 +15,30 @@ mod linux;
 
 const CHILD: &str = "DISK_SERVE_CHILD";
 
-/// Two queues, each ended by a send and given once.
-struct TwoQueues([Option<oneshot::Receiver<&'static str>>; 2]);
+type Told = watch::Sender<Option<&'static str>>;
+
+/// Two queues, each ended by a send and given once, and their first failure.
+struct TwoQueues([Option<oneshot::Receiver<&'static str>>; 2], Told);
 
 fn two_queues() -> (TwoQueues, [oneshot::Sender<&'static str>; 2]) {
     let (first, first_end) = oneshot::channel();
     let (second, second_end) = oneshot::channel();
     (
-        TwoQueues([Some(first_end), Some(second_end)]),
+        TwoQueues(
+            [Some(first_end), Some(second_end)],
+            watch::Sender::new(None),
+        ),
         [first, second],
     )
 }
 
 impl QueueEnds for TwoQueues {
+    type Failure = &'static str;
+
+    fn failures(&self) -> watch::Receiver<Option<&'static str>> {
+        self.1.subscribe()
+    }
+
     async fn next_queue_end(&mut self) -> Option<EndedQueue> {
         poll_fn(|cx| {
             for (qid, queue) in (0u16..).zip(&mut self.0) {
@@ -98,6 +109,11 @@ fn run<F: Future>(future: F) -> F::Output {
         .block_on(future)
 }
 
+/// A device whose start has nothing to do.
+async fn serving<Q: QueueEnds>(device: Q) -> ServingDevice<Q> {
+    ServingDevice::start_with(device, async |_| ()).await.0
+}
+
 /// Long enough for an exit to happen, so that a missing exit ends the child
 /// with a pass instead of a hang.
 async fn serve<Q: QueueEnds>(device: &mut ServingDevice<Q>) {
@@ -132,7 +148,7 @@ fn an_ended_queue_ends_the_process_without_exit_handlers() {
     assert_eq!(unsafe { libc::atexit(exit_handler) }, 0);
     let (device, [_running, ended]) = two_queues();
     ended.send("slot failed").expect("end queue 1");
-    run(serve(&mut ServingDevice::new(device)));
+    run(async { serve(&mut serving(device).await).await });
 }
 
 #[test]
@@ -142,7 +158,7 @@ fn a_dropped_wait_loses_no_queue_end() {
     }
     run(async {
         let (device, [ended, _running]) = two_queues();
-        let mut device = ServingDevice::new(device);
+        let mut device = serving(device).await;
         let first = tokio::time::timeout(
             Duration::from_millis(20),
             device.end_process_on_first_queue_end(),
@@ -169,7 +185,7 @@ fn an_end_before_the_stop_is_not_taken_for_the_stop() {
         while coop::has_budget_remaining() {
             coop::consume_budget().await;
         }
-        drop(ServingDevice::new(device).into_stopping().await);
+        drop(serving(device).await.into_stopping().await);
     });
 }
 
@@ -191,7 +207,7 @@ fn a_held_stderr_does_not_hold_the_exit() {
     is_held.recv().expect("stderr is held");
     let (device, [ended, _running]) = two_queues();
     ended.send("slot failed").expect("end queue 0");
-    run(serve(&mut ServingDevice::new(device)));
+    run(async { serve(&mut serving(device).await).await });
 }
 
 #[test]
@@ -204,13 +220,74 @@ fn with_every_queue_running_the_device_is_given_for_the_stop() {
     }
     run(async {
         let (device, ends) = two_queues();
-        let mut device = ServingDevice::new(device).into_stopping().await;
+        let mut device = serving(device).await.into_stopping().await;
         // Ends after the stop are the caller's to read.
         for end in ends {
             end.send("stopped").expect("end the queue");
         }
         assert_eq!(device.next_queue_end().await.map(|end| end.qid), Some(0));
         assert_eq!(device.next_queue_end().await.map(|end| end.qid), Some(1));
+    });
+}
+
+const FAILURE: &str = "a target panicked";
+
+#[test]
+fn a_failure_told_while_the_device_starts_ends_the_process() {
+    if !is_child() {
+        return assert_ended_for(
+            "a_failure_told_while_the_device_starts_ends_the_process",
+            FAILURE,
+        );
+    }
+    let (device, _ends) = two_queues();
+    let start = async |device: &mut TwoQueues| {
+        device.1.send_replace(Some(FAILURE));
+    };
+    // Every queue runs on, and nothing waits for one.
+    drop(run(ServingDevice::start_with(device, start)));
+}
+
+#[test]
+fn a_failure_while_serving_ends_the_process_with_every_queue_running() {
+    if !is_child() {
+        return assert_ended_for(
+            "a_failure_while_serving_ends_the_process_with_every_queue_running",
+            FAILURE,
+        );
+    }
+    let (device, _ends) = two_queues();
+    let told = device.1.clone();
+    run(async {
+        let mut device = serving(device).await;
+        let waits = tokio::time::timeout(
+            Duration::from_millis(20),
+            device.end_process_on_first_queue_end(),
+        )
+        .await;
+        assert!(waits.is_err(), "no queue has failed");
+        let fail = async {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            told.send_replace(Some(FAILURE));
+        };
+        tokio::join!(serve(&mut device), fail);
+    });
+}
+
+#[test]
+fn a_failure_before_the_stop_is_not_taken_for_the_stop() {
+    if !is_child() {
+        return assert_ended_for(
+            "a_failure_before_the_stop_is_not_taken_for_the_stop",
+            FAILURE,
+        );
+    }
+    let (device, _ends) = two_queues();
+    let told = device.1.clone();
+    run(async {
+        let device = serving(device).await;
+        told.send_replace(Some(FAILURE));
+        drop(device.into_stopping().await);
     });
 }
 
@@ -253,8 +330,18 @@ fn a_caught_panic_of_a_serving_device_ends_the_process() {
         return assert_ended_at_the_panic("a_caught_panic_of_a_serving_device_ends_the_process");
     }
     let (device, _ends) = two_queues();
-    let _device = ServingDevice::new(device);
+    let _device = run(serving(device));
     panic_on_another_thread();
+}
+
+#[test]
+fn a_caught_panic_while_the_device_starts_ends_the_process() {
+    if !is_child() {
+        return assert_ended_at_the_panic("a_caught_panic_while_the_device_starts_ends_the_process");
+    }
+    let (device, _ends) = two_queues();
+    let start = async |_: &mut TwoQueues| panic_on_another_thread();
+    drop(run(ServingDevice::start_with(device, start)));
 }
 
 #[test]
@@ -263,7 +350,7 @@ fn a_caught_panic_during_the_stop_ends_the_process() {
         return assert_ended_at_the_panic("a_caught_panic_during_the_stop_ends_the_process");
     }
     let (device, _ends) = two_queues();
-    let _device = run(ServingDevice::new(device).into_stopping());
+    let _device = run(async { serving(device).await.into_stopping().await });
     panic_on_another_thread();
 }
 
@@ -277,7 +364,7 @@ fn a_caught_panic_before_a_device_serves_ends_nothing() {
     }
     let (device, _ends) = two_queues();
     panic_on_another_thread();
-    drop(ServingDevice::new(device));
+    drop(run(serving(device)));
 }
 
 #[test]
@@ -289,7 +376,7 @@ fn a_panic_in_the_report_does_not_hold_the_exit() {
         return;
     }
     let (device, _ends) = two_queues();
-    let _device = ServingDevice::new(device);
+    let _device = run(serving(device));
     exit_on_panic(|_line| panic!("the report fails"));
     panic_on_another_thread();
 }

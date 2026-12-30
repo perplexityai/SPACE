@@ -23,4 +23,4 @@ pplx-space-ublk-transport = { workspace = true }
 [dev-dependencies]
 rustix = { workspace = true, features = ["process"] }
 tempfile = { workspace = true }
-tokio = { workspace = true, features = ["rt", "sync", "time"] }
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }

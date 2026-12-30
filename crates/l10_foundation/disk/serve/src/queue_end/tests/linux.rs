@@ -16,6 +16,12 @@ use super::*;
 struct Stops<F>(TwoQueues, F);
 
 impl<F> QueueEnds for Stops<F> {
+    type Failure = &'static str;
+
+    fn failures(&self) -> watch::Receiver<Option<&'static str>> {
+        self.0.failures()
+    }
+
     async fn next_queue_end(&mut self) -> Option<EndedQueue> {
         self.0.next_queue_end().await
     }
@@ -39,8 +45,8 @@ fn failure() -> ServeFailure {
 /// Stops a device whose delete gives `error`, in a runtime of its own.
 fn stop_with(error: DevError) {
     let (device, _ends) = two_queues();
-    let device = ServingDevice::new(Stops(device, std::future::ready(Err(error))));
-    run(device.stop());
+    let device = Stops(device, std::future::ready(Err(error)));
+    run(async { serving(device).await.stop().await });
 }
 
 #[test]
@@ -122,7 +128,7 @@ fn a_failure_told_while_the_ends_are_taken_is_not_a_clean_stop() {
     };
     let (device, _ends) = two_queues();
     let device = Stops(device, clean_stop(failures, wait));
-    run(ServingDevice::new(device).stop());
+    run(async { serving(device).await.stop().await });
 }
 
 #[test]
