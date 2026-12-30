@@ -124,8 +124,8 @@ async fn pooled_adoption_applies_per_sandbox_setup_before_route_adoption() -> Te
     let policy = sbx::SetNetworkPolicyRequest::decode(policy)?;
     assert!(policy.inherit_template, "no override inherits the template");
     assert_eq!(
-        policy.policy_generation, 0,
-        "an inherited adoption keeps the pod's own generation counter"
+        policy.policy_generation, 3,
+        "an inherited adoption carries the request's generation"
     );
     assert!(
         policy.sync_to_gateway,
@@ -746,6 +746,7 @@ mod policy_reference {
             sbx::SetNetworkPolicyRequest {
                 sandbox_id: inputs.claim.sandbox_id.to_string(),
                 inherit_template: true,
+                policy_generation: 3,
                 authority: pplx_space_net_common::proto::PolicyAuthority::Cluster as i32,
                 sync_to_gateway: true,
                 ..Default::default()
@@ -793,7 +794,7 @@ mod policy_reference {
             template_ref(TEMPLATE_GENERATION, &template_policy)
         );
         assert!(request.inherit_template);
-        assert_eq!(request.policy_generation, 0);
+        assert_eq!(request.policy_generation, 3);
         assert_eq!(
             request.template_network_policy,
             Some((&template_policy).into()),
@@ -812,6 +813,225 @@ mod policy_reference {
         } else {
             assert_rolled_back(&outcome, &worker);
         }
+        Ok(())
+    }
+
+    /// A reply whose reference names other content than its policy, as when
+    /// the template changes between the two being read, or whose reference
+    /// doesn't parse, rolls the adoption back. The error names no reference:
+    /// a retry is decided by the error's text, and a reference holds the
+    /// template's name.
+    #[rstest::rstest]
+    #[case::later_generation_of_other_content(true)]
+    #[case::malformed(false)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn adoption_refuses_a_reference_that_doesnt_name_the_confirmed_policy(
+        #[case] parses: bool,
+    ) -> TestResult {
+        if !pplx_space_node_api_sim::enter_sim_worker_process() {
+            return Ok(());
+        }
+        let mut inputs = PooledInputs::new();
+        inputs.create.template = "goaway".parse()?;
+        let policy = inputs.create.template_policy.clone();
+        let other = NetworkPolicyV1::allow_all();
+        assert_ne!(policy, other);
+        let installed = if parses {
+            policy_ref(
+                EffectiveNetworkPolicyRefScope::Template,
+                "goaway",
+                TEMPLATE_GENERATION + 1,
+                &other,
+            )
+        } else {
+            "cluster:template:goaway".to_string()
+        };
+
+        let (outcome, _, worker) = adopt(&inputs, true, &policy, &installed).await?;
+
+        assert_rolled_back(&outcome, &worker);
+        let error = outcome.expect_err("rolled back").to_string();
+        assert!(!error.contains("goaway"), "{error}");
+        Ok(())
+    }
+
+    /// The policy a node reports for a newer override it kept.
+    #[derive(Clone, Copy)]
+    enum KeptPolicy {
+        WithoutRules,
+        ForwardRules,
+        Missing,
+    }
+
+    /// The reference a node reports with a newer override it kept.
+    #[derive(Clone, Copy)]
+    enum KeptReference {
+        ItsOwn,
+        Requested,
+        None,
+    }
+
+    /// An adoption whose update is skipped for the sandbox's newer cluster
+    /// override goes ahead when the gateway installed that override, checked
+    /// against the override's own reference and never the requested one. A
+    /// gateway that reports no reference confirms only a policy without
+    /// forward rules, and a reply without a policy confirms nothing.
+    #[rstest::rstest]
+    #[case::its_own_reference(KeptReference::ItsOwn, KeptPolicy::WithoutRules, true)]
+    #[case::the_requested_reference(KeptReference::Requested, KeptPolicy::WithoutRules, false)]
+    #[case::no_reference(KeptReference::None, KeptPolicy::WithoutRules, true)]
+    #[case::forward_rules_with_their_reference(
+        KeptReference::ItsOwn,
+        KeptPolicy::ForwardRules,
+        true
+    )]
+    #[case::forward_rules_without_one(KeptReference::None, KeptPolicy::ForwardRules, false)]
+    #[case::no_policy(KeptReference::None, KeptPolicy::Missing, false)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn adoption_checks_a_kept_newer_override_against_its_own_reference(
+        #[case] reported: KeptReference,
+        #[case] policy: KeptPolicy,
+        #[case] adopted: bool,
+    ) -> TestResult {
+        if !pplx_space_node_api_sim::enter_sim_worker_process() {
+            return Ok(());
+        }
+        let inputs = PooledInputs::new();
+        let kept = match policy {
+            KeptPolicy::ForwardRules => rule_bearing_policy(),
+            KeptPolicy::WithoutRules | KeptPolicy::Missing => NetworkPolicyV1::allow_all(),
+        };
+        let sandbox = inputs.claim.sandbox_id.to_string();
+        let applied_policy_ref = match reported {
+            KeptReference::ItsOwn => {
+                policy_ref(EffectiveNetworkPolicyRefScope::Sandbox, &sandbox, 4, &kept)
+            }
+            KeptReference::Requested => {
+                template_ref(TEMPLATE_GENERATION, &inputs.create.template_policy)
+            }
+            KeptReference::None => String::new(),
+        };
+        let worker = start_scripted_worker(ScriptedWorkerConfig::new(with_reply(
+            inputs.accepted(),
+            SET_NETWORK_POLICY,
+            ScriptedReply::message(&sbx::SetNetworkPolicyResponse {
+                effective_policy: (!matches!(policy, KeptPolicy::Missing)).then(|| (&kept).into()),
+                inherited: false,
+                effective_generation: 4,
+                apply_decision: pplx_space_net_common::proto::NetworkPolicyApplyDecision::Skip
+                    as i32,
+                authority: pplx_space_net_common::proto::PolicyAuthority::Cluster as i32,
+                applied_policy_ref,
+                ..Default::default()
+            }),
+        )))
+        .await?;
+        let mut substrate = substrate_without_store(worker.port);
+        emit_policy_refs(&mut substrate);
+
+        let outcome = prepare(&substrate, &inputs, false).await;
+
+        if adopted {
+            assert_adopted(&outcome, &worker);
+        } else {
+            assert_rolled_back(&outcome, &worker);
+        }
+        Ok(())
+    }
+
+    /// An adoption with its own policy records it on the pod once applied,
+    /// over the policy the pod was built with, and without a reference drops
+    /// the one it was built with. When the sandbox keeps a newer override,
+    /// the pod's policy annotations are dropped, and a pod built without any
+    /// gets no patch.
+    #[rstest::rstest]
+    #[case::applied(false, true)]
+    #[case::applied_to_a_pod_without_annotations(false, false)]
+    #[case::newer_override_kept(true, true)]
+    #[case::newer_override_kept_for_a_pod_without_annotations(true, false)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn adoption_leaves_the_pod_only_the_policy_it_applied(
+        #[case] kept: bool,
+        #[case] annotated: bool,
+    ) -> TestResult {
+        use pplx_space_net_common::proto::NetworkPolicyApplyDecision::{Apply, Skip};
+        use pplx_space_sandbox_pod::{
+            SANDBOX_EXPECTED_NETWORK_POLICY_REF_ANNOTATION, SANDBOX_NETWORK_POLICY_ANNOTATION,
+            SANDBOX_NETWORK_POLICY_AUTHORITY_ANNOTATION,
+            SANDBOX_NETWORK_POLICY_GENERATION_ANNOTATION,
+        };
+        if !pplx_space_node_api_sim::enter_sim_worker_process() {
+            return Ok(());
+        }
+        let mut inputs = PooledInputs::new();
+        let requested = NetworkPolicyV1::allow_all();
+        inputs.network_policy_override = Some(requested.clone());
+        let (decision, generation, held) = if kept {
+            (Skip, 4, NetworkPolicyV1::deny_all())
+        } else {
+            (Apply, 3, requested.clone())
+        };
+        let worker = start_scripted_worker(ScriptedWorkerConfig::new(with_reply(
+            inputs.accepted(),
+            SET_NETWORK_POLICY,
+            ScriptedReply::message(&sbx::SetNetworkPolicyResponse {
+                effective_policy: Some((&held).into()),
+                effective_generation: generation,
+                apply_decision: decision as i32,
+                authority: pplx_space_net_common::proto::PolicyAuthority::Cluster as i32,
+                ..Default::default()
+            }),
+        )))
+        .await?;
+        let (client, requests) =
+            scripted_kube_client(|_| kube_status(StatusCode::BAD_REQUEST, "BadRequest"));
+        let mut substrate = substrate_without_store(worker.port);
+        substrate.k8s.client = client;
+        let mut pod = k8s_openapi::api::core::v1::Pod::default();
+        pod.metadata.name = Some(inputs.claim.pod_name.clone());
+        pod.metadata.namespace = Some(substrate.k8s.sandbox_namespace.clone());
+        pod.metadata.annotations = annotated.then(|| {
+            [(
+                SANDBOX_EXPECTED_NETWORK_POLICY_REF_ANNOTATION.to_string(),
+                template_ref(TEMPLATE_GENERATION, &requested),
+            )]
+            .into()
+        });
+        let (pod_store, _, mut writer) = super::super::super::sandbox_pod_view::sandbox_pod_cache();
+        writer.apply_watcher_event(&kube::runtime::watcher::Event::Apply(pod.into()));
+        substrate.pod_store = pod_store;
+
+        prepare(&substrate, &inputs, false).await?;
+
+        // The adoption doesn't wait for its annotation patch. This runtime
+        // has one thread, so a started patch reaches the client in this wait.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let patches: Vec<_> = requests
+            .lock()
+            .expect("kube log mutex poisoned")
+            .iter()
+            .filter(|request| request.method == axum::http::Method::PATCH)
+            .map(|request| request.body.clone().unwrap()["metadata"]["annotations"].clone())
+            .collect();
+        let policy_json = serde_json::to_string(&requested)?;
+        let expected = if !kept {
+            vec![serde_json::json!({
+                (SANDBOX_NETWORK_POLICY_ANNOTATION): policy_json,
+                (SANDBOX_NETWORK_POLICY_GENERATION_ANNOTATION): "3",
+                (SANDBOX_NETWORK_POLICY_AUTHORITY_ANNOTATION): "cluster",
+                (SANDBOX_EXPECTED_NETWORK_POLICY_REF_ANNOTATION): null,
+            })]
+        } else if annotated {
+            vec![serde_json::json!({
+                (SANDBOX_NETWORK_POLICY_ANNOTATION): null,
+                (SANDBOX_NETWORK_POLICY_GENERATION_ANNOTATION): null,
+                (SANDBOX_NETWORK_POLICY_AUTHORITY_ANNOTATION): null,
+                (SANDBOX_EXPECTED_NETWORK_POLICY_REF_ANNOTATION): null,
+            })]
+        } else {
+            Vec::new()
+        };
+        assert_eq!(patches, expected);
         Ok(())
     }
 

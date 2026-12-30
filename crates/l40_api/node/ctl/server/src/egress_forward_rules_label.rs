@@ -13,18 +13,36 @@ use tokio::task::JoinError;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
 
-/// Sandbox Manager's health service on its node-local socket: one
-/// connection, three checks.
-struct SandboxManagerHealth;
+/// The URI the channel is built with; every dial opens the socket instead.
+const LOCAL_ENDPOINT_URI: &str = "http://[::]:50051";
+
+/// Sandbox Manager's health service at `socket`: three checks on one
+/// connection that is never redialed, so all three answers come from the
+/// process that accepted it. A connection that closes between checks fails
+/// the checks after it.
+struct SandboxManagerHealth {
+    socket: PathBuf,
+}
+
+impl SandboxManagerHealth {
+    fn new(socket: impl Into<PathBuf>) -> Self {
+        Self {
+            socket: socket.into(),
+        }
+    }
+}
 
 impl ManagerServices for SandboxManagerHealth {
     fn read(&self) -> BoxFuture<'_, ManagerAnswer> {
         Box::pin(async {
             use tonic_health::pb::health_check_response::ServingStatus;
-            let Ok(channel) = pplx_space_common_grpc::connect_uds_channel_with_retry(
+            let Ok(endpoint) = tonic::transport::Endpoint::try_from(LOCAL_ENDPOINT_URI) else {
+                return ManagerAnswer::default();
+            };
+            let Ok(channel) = pplx_space_common_grpc::connect_uds_single_connection_with_endpoint(
                 "sandbox-manager",
-                std::path::Path::new(pplx_space_sbx_mgr_client::SOCKET_PATH),
-                pplx_space_common_grpc::DEFAULT_GRPC_CONNECT_RETRY_POLICY,
+                &self.socket,
+                endpoint,
             )
             .await
             else {
@@ -92,7 +110,7 @@ impl LabelTask {
         let task = egress_forward_rules::spawn(
             publish,
             &shim_path,
-            SandboxManagerHealth,
+            SandboxManagerHealth::new(pplx_space_sbx_mgr_client::SOCKET_PATH),
             node,
             poll_interval,
             shutdown.clone(),
@@ -113,3 +131,6 @@ impl LabelTask {
         ended
     }
 }
+
+#[cfg(test)]
+mod tests;

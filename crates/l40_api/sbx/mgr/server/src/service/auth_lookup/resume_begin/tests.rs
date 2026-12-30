@@ -224,6 +224,113 @@ fn move_row(conn: &crate::db::Connection, id: &str, found: Found) {
     assert_eq!(row.state, state, "{state}: the row moved");
 }
 
+/// Stop doesn't take the wake lock either, so it can settle the paused row
+/// `stopped` before a GuardedWake's `resuming` write, which then writes
+/// nothing. With or without an activation policy, a blocking Wake decides
+/// again from the stopped row and goes on to start it, and a non-blocking
+/// one answers `WAKE_TRANSITION_WAIT`. A write refused for the execution
+/// generation of a row still `paused` keeps its `FailedPrecondition`.
+#[tokio::test]
+async fn guarded_wake_decides_again_when_its_resume_write_finds_the_row_stopped() {
+    for (policy, stopped, blocking) in [
+        (true, true, true),
+        (true, true, false),
+        (false, true, true),
+        (false, true, false),
+        (true, false, true),
+        (true, false, false),
+    ] {
+        let case = format!("policy {policy}, stopped {stopped}, blocking {blocking}");
+        let scratch = tempfile::tempdir().unwrap();
+        let node_manager = FakeNodeManager::default().serve();
+        let conn = crate::db::test_conn();
+        let sandbox_id = SandboxId::new();
+        let id = sandbox_id.to_string();
+        insert_paused_pool_member(&conn, sandbox_id, &scratch.path().to_string_lossy());
+        name_pod(&conn, sandbox_id, "pod-a");
+        let service = SandboxManagerService::new_with_options(
+            conn,
+            SandboxManagerServiceOptions {
+                node_manager: node_manager.connector(),
+                ..SandboxManagerServiceOptions::for_test_in(scratch.path())
+            },
+        );
+        let barrier = Arc::new(TestAdmissionBarrier {
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Semaphore::new(0),
+        });
+        let request = crate::proto::WakeRequest {
+            sandbox_id: id.clone(),
+            blocking,
+            start_context: Some(crate::proto::WakeStartContext {
+                route_identity: Some(crate::proto::SpaceApiRouteIdentity {
+                    sandbox_id: Some(id.clone()),
+                    pod_uid: Some("pod-a".to_owned()),
+                    ..Default::default()
+                }),
+                netns_path: Some("/var/run/netns/test".to_owned()),
+                activation_auto_lifecycle: policy
+                    .then(|| (&AutoLifecyclePolicy::disabled()).into()),
+                // The row's route is at execution generation 7.
+                expected_execution_generation: policy.then_some(if stopped { 7 } else { 6 }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let wake = tokio::spawn(BEGIN_BARRIER.scope(Arc::clone(&barrier), {
+            let service = service.clone();
+            async move { service.guarded_wake(internal_request(request)).await }
+        }));
+        tokio::time::timeout(WAIT, barrier.entered.notified())
+            .await
+            .expect("the resume reaches its write within 30 seconds");
+        if stopped {
+            crate::db::test_fixtures::state_write_fixtures::stop(&service.db_conn().unwrap(), &id);
+        }
+        barrier.release.add_permits(1);
+        let result = tokio::time::timeout(WAIT, wake)
+            .await
+            .expect("the Wake finishes within 30 seconds")
+            .unwrap()
+            .map(|answer| answer.into_inner().transition)
+            .map_err(|status| (status.code(), status.message().to_owned()));
+        match (stopped, blocking) {
+            (true, false) => assert_eq!(
+                result,
+                Ok(crate::proto::WakeTransition::Wait as i32),
+                "{case}"
+            ),
+            (true, true) => {
+                let (_, message) = result.expect_err(&case);
+                assert!(
+                    message.contains("cannot connect to template-manager"),
+                    "{case}: the Wake starts the stopped row: {message}"
+                );
+            }
+            (false, _) => assert_eq!(
+                result,
+                Err((
+                    Code::FailedPrecondition,
+                    "resident execution changed before resume".to_owned()
+                )),
+                "{case}"
+            ),
+        }
+        assert!(
+            !node_manager
+                .calls()
+                .iter()
+                .any(|call| call == "ResumeSandbox"),
+            "{case}: nothing is resumed"
+        );
+        service.shutdown_token.cancel();
+        service.task_tracker.close();
+        tokio::time::timeout(WAIT, service.task_tracker.wait())
+            .await
+            .expect("service tasks stop within 30 seconds of shutdown");
+    }
+}
+
 /// Every case runs before the assertion, so a failure lists each case that
 /// answered differently.
 #[tokio::test]

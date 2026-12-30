@@ -282,6 +282,7 @@ space_rust_test(
         "src/dirty_state.rs",
         "src/dirty_state/tests.rs",
         "src/egress_forward_rules_label.rs",
+        "src/egress_forward_rules_label/tests.rs",
         "src/facets.rs",
         "src/facets/cluster_deleted_eviction.rs",
         "src/facets/execution_inventory.rs",

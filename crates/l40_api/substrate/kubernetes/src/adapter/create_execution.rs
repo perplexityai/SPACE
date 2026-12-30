@@ -387,10 +387,11 @@ impl KubernetesSubstrate {
                 .cloned();
             let mut setup = setup;
             setup.auto_lifecycle = auto_lifecycle;
-            setup.network_policy.effective_policy = network_policy.policy.clone();
+            let network_policy_generation = network_policy.generation;
+            setup.network_policy.effective_policy = network_policy.into_policy();
             let pod_egress_forward_rules = setup.egress_forward_rules();
             let cold_metadata = setup
-                .into_cold_pod_metadata(network_policy.generation, expected_network_policy_ref)?;
+                .into_cold_pod_metadata(network_policy_generation, expected_network_policy_ref)?;
             let fork_restore = request
                 .restore_from
                 .as_ref()

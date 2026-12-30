@@ -2280,6 +2280,8 @@ mod storage;
 mod tail_support;
 mod template_snapshot_support;
 #[cfg(test)]
+mod test_gateway;
+#[cfg(test)]
 pub(crate) mod test_options;
 #[cfg(test)]
 pub(crate) mod tests;

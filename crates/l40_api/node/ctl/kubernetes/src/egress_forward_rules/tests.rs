@@ -7,7 +7,8 @@ use tokio::time::Instant;
 use super::*;
 
 /// The line the Go shim prints for `--print-capabilities`.
-const GO_SHIM_LINE: &str = r#"{"capabilities":["guarded_policy_delivery","egress_forward_rules"]}"#;
+const GO_SHIM_LINE: &str =
+    r#"{"capabilities":["guarded_policy_delivery","egress_forward_rules_v2"]}"#;
 
 const ALL_SERVED: ManagerAnswer = ManagerAnswer {
     guarded_lifecycle_v2: true,
@@ -86,6 +87,11 @@ struct FakeNode {
     cached: Arc<Mutex<Option<Option<String>>>>,
     reply: Arc<Mutex<ApplyReply>>,
     applies: Arc<Mutex<Vec<bool>>>,
+    /// The label another field manager keeps through an apply without it.
+    kept: Arc<Mutex<Option<String>>>,
+    /// The label the Node still has after a merge patch removal.
+    stuck: Arc<Mutex<Option<String>>>,
+    removes: Arc<AtomicUsize>,
 }
 
 impl FakeNode {
@@ -94,6 +100,9 @@ impl FakeNode {
             cached: Arc::default(),
             reply: Arc::new(Mutex::new(ApplyReply::Ok)),
             applies: Arc::default(),
+            kept: Arc::default(),
+            stuck: Arc::default(),
+            removes: Arc::default(),
         };
         node.cache(cached);
         node
@@ -110,6 +119,10 @@ impl FakeNode {
     fn applies(&self) -> Vec<bool> {
         self.applies.lock().unwrap().clone()
     }
+
+    fn removes(&self) -> usize {
+        self.removes.load(Ordering::SeqCst)
+    }
 }
 
 impl NodeLabel for FakeNode {
@@ -117,16 +130,27 @@ impl NodeLabel for FakeNode {
         self.cached.lock().unwrap().clone()
     }
 
-    fn apply(&self, set: bool) -> BoxFuture<'_, Result<(), String>> {
+    fn apply(&self, set: bool) -> BoxFuture<'_, Result<Option<String>, String>> {
         self.applies.lock().unwrap().push(set);
         let reply = *self.reply.lock().unwrap();
+        let label = if set {
+            Some(LABEL_VALUE.to_owned())
+        } else {
+            self.kept.lock().unwrap().clone()
+        };
         Box::pin(async move {
             match reply {
-                ApplyReply::Ok => Ok(()),
+                ApplyReply::Ok => Ok(label),
                 ApplyReply::Refused => Err("admission webhook denied the request".to_owned()),
                 ApplyReply::Hang => std::future::pending().await,
             }
         })
+    }
+
+    fn remove(&self) -> BoxFuture<'_, Result<Option<String>, String>> {
+        self.removes.fetch_add(1, Ordering::SeqCst);
+        let label = self.stuck.lock().unwrap().clone();
+        Box::pin(async move { Ok(label) })
     }
 }
 
@@ -261,6 +285,60 @@ async fn a_refused_apply_is_applied_again_on_the_next_pass() {
     assert_eq!(node.applies(), vec![true, false]);
 }
 
+#[tokio::test]
+async fn a_removal_another_field_manager_shares_is_finished_with_a_merge_patch() {
+    let shim = FakeShim::new(Reply::Answer(true));
+    let manager = FakeManager::new(Reply::Answer(ALL_SERVED));
+    let node = FakeNode::new(Some(Some("true")));
+    *node.kept.lock().unwrap() = Some("true".to_owned());
+    let mut publisher = publisher(false, &shim, &manager, &node);
+    publisher.pass().await;
+    assert_eq!(node.applies(), vec![false]);
+    assert_eq!(node.removes(), 1);
+
+    // The removal counts as done: with the label gone from the cached Node,
+    // nothing more is written.
+    node.cache(Some(None));
+    publisher.pass().await;
+    assert_eq!(node.applies(), vec![false]);
+    assert_eq!(node.removes(), 1);
+}
+
+#[tokio::test]
+async fn a_label_a_merge_patch_leaves_fails_the_pass_and_is_removed_again() {
+    let shim = FakeShim::new(Reply::Answer(true));
+    let manager = FakeManager::new(Reply::Answer(ALL_SERVED));
+    let node = FakeNode::new(Some(Some("true")));
+    *node.kept.lock().unwrap() = Some("true".to_owned());
+    *node.stuck.lock().unwrap() = Some("true".to_owned());
+    let mut publisher = publisher(false, &shim, &manager, &node);
+    publisher.pass().await;
+    assert_eq!(node.applies(), vec![false]);
+    assert_eq!(node.removes(), 1);
+
+    // The failed removal is sent again even though the cached Node now shows
+    // no label.
+    node.cache(Some(None));
+    *node.kept.lock().unwrap() = None;
+    publisher.pass().await;
+    assert_eq!(node.applies(), vec![false, false]);
+    assert_eq!(node.removes(), 1);
+}
+
+#[tokio::test]
+async fn off_with_no_cached_node_the_removal_waits_for_the_node() {
+    let shim = FakeShim::new(Reply::Answer(true));
+    let manager = FakeManager::new(Reply::Answer(ALL_SERVED));
+    let node = FakeNode::new(None);
+    let mut publisher = publisher(false, &shim, &manager, &node);
+    publisher.pass().await;
+    assert_eq!(node.applies(), Vec::<bool>::new());
+
+    node.cache(Some(Some("true")));
+    publisher.pass().await;
+    assert_eq!(node.applies(), vec![false]);
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_timed_out_apply_is_applied_again_on_the_next_pass() {
     let shim = FakeShim::new(Reply::Answer(true));
@@ -391,6 +469,17 @@ fn the_go_shim_line_names_forward_rules() {
 }
 
 #[tokio::test]
+async fn a_shim_that_names_only_the_earlier_capability_does_not_qualify() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut shim = InstalledShim::new(script(
+        &dir,
+        "earlier",
+        &prints(r#"{"capabilities":["guarded_policy_delivery","egress_forward_rules"]}"#),
+    ));
+    assert!(!shim.delivers_forward_rules().await);
+}
+
+#[tokio::test]
 async fn an_unchanged_shim_is_probed_once_and_a_shim_with_no_answer_each_check() {
     let dir = tempfile::tempdir().unwrap();
     let mut shim = InstalledShim::new(script(&dir, "good", &prints(GO_SHIM_LINE)));
@@ -428,4 +517,84 @@ async fn a_switched_symlink_is_probed_again() {
     std::fs::rename(&switched, &link).unwrap();
     assert!(shim.delivers_forward_rules().await);
     assert_eq!(runs(&dir, "newer"), 1);
+}
+
+type Requests = Arc<Mutex<Vec<(String, String, serde_json::Value)>>>;
+
+/// A [`KubeNodeLabel`] for the Node `n1` whose apiserver answers every
+/// request with `node` and records its query, content type and body.
+fn kube_node_label(node: serde_json::Value) -> (KubeNodeLabel, Requests) {
+    use http_body_util::BodyExt;
+    let requests = Requests::default();
+    let seen = Arc::clone(&requests);
+    let service = tower::service_fn(move |request: http::Request<kube::client::Body>| {
+        let (node, seen) = (node.clone(), Arc::clone(&seen));
+        async move {
+            let query = request.uri().query().unwrap_or_default().to_owned();
+            let content_type = request
+                .headers()
+                .get(http::header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or_default()
+                .to_owned();
+            let bytes = request.into_body().collect().await?.to_bytes();
+            let body = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+            seen.lock().unwrap().push((query, content_type, body));
+            http::Response::builder()
+                .status(http::StatusCode::OK)
+                .body(
+                    http_body_util::Full::from(serde_json::to_vec(&node)?)
+                        .map_err(|never: std::convert::Infallible| match never {}),
+                )
+                .map_err(Box::<dyn std::error::Error + Send + Sync>::from)
+        }
+    });
+    (
+        KubeNodeLabel::new(
+            kube::Client::new(service, "default"),
+            "n1".to_owned(),
+            node_watch::NodeMetadataCache::fixed(None),
+        ),
+        requests,
+    )
+}
+
+fn node_with_labels(labels: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({
+        "apiVersion": "v1",
+        "kind": "Node",
+        "metadata": { "name": "n1", "labels": labels },
+    })
+}
+
+#[tokio::test]
+async fn an_apply_reports_the_label_on_the_node_it_returns() {
+    let (label, requests) = kube_node_label(node_with_labels(
+        serde_json::json!({ EGRESS_FORWARD_RULES_NODE_LABEL: "true" }),
+    ));
+    assert_eq!(label.apply(false).await, Ok(Some("true".to_owned())));
+    let (query, content_type, body) = requests.lock().unwrap()[0].clone();
+    assert!(query.contains("fieldManager=space-node-ctl-egress-forward-rules"));
+    assert!(query.contains("force=true"));
+    assert_eq!(content_type, "application/apply-patch+yaml");
+    assert_eq!(body["metadata"]["labels"], serde_json::json!({}));
+
+    let (label, _) = kube_node_label(node_with_labels(serde_json::json!({ "other": "x" })));
+    assert_eq!(label.apply(false).await, Ok(None));
+}
+
+#[tokio::test]
+async fn a_merge_patch_removal_sets_the_label_to_null() {
+    let (label, requests) = kube_node_label(node_with_labels(serde_json::json!({})));
+    assert_eq!(label.remove().await, Ok(None));
+    let (query, content_type, body) = requests.lock().unwrap()[0].clone();
+    assert!(query.contains("fieldManager=space-node-ctl-egress-forward-rules"));
+    assert!(!query.contains("force"));
+    assert_eq!(content_type, "application/merge-patch+json");
+    assert_eq!(
+        body,
+        serde_json::json!({
+            "metadata": { "labels": { EGRESS_FORWARD_RULES_NODE_LABEL: null } },
+        })
+    );
 }

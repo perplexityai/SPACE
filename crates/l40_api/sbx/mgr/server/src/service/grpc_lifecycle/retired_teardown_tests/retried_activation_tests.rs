@@ -1672,6 +1672,7 @@ async fn a_guarded_checkpoint_launch_compares_the_row_after_the_activation_lock(
             };
             let guarded_pod = crate::service::start::GuardedStartPod::new(
                 "retried-pod".parse().unwrap(),
+                SandboxState::Suspended,
             );
 
             let lock = service.cleanup_lock(&id);
@@ -1763,6 +1764,106 @@ async fn a_guarded_checkpoint_launch_compares_the_row_after_the_activation_lock(
                 .await
                 .unwrap();
         }
+    })
+    .await;
+}
+
+/// A GuardedWake's checkpoint launch claims the row only on the node
+/// execution of the row it was given. Here the row moves to another node
+/// execution while the launch waits on the activation lock, still SUSPENDED:
+/// the launch is answered `FailedPrecondition`, marks the row
+/// changed and claims nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_guarded_checkpoint_launch_claims_only_the_execution_it_was_given() {
+    let unknown = CurrencyClusterApi::new(ExecutionCurrency::Unspecified);
+    with_cluster_api(unknown, async || {
+        let (
+            CheckpointLaunch {
+                service,
+                id,
+                row,
+                allocations,
+                _node,
+                _directory,
+            },
+            (),
+        ) = checkpoint_launch(|_, _| ());
+        let route = pplx_space_sandbox_model::SpaceApiRouteIdentity {
+            sandbox_id: Some(id.parse().unwrap()),
+            route_generation: Some(RouteGeneration::new(GENERATION as u64).unwrap()),
+            execution_generation: Some(generation(GENERATION)),
+            current_node_id: Some(crate::service::test_options::test_node_id()),
+            substrate_kind: Some(pplx_space_node_model::NodeManagedBy::Kubernetes),
+            activation_attempt_id: Some(SandboxActivationAttemptId::new()),
+            pod_uid: Some("retried-pod".parse().unwrap()),
+        };
+        let guarded_pod = crate::service::start::GuardedStartPod::new(
+            "retried-pod".parse().unwrap(),
+            SandboxState::Suspended,
+        );
+
+        let lock = service.cleanup_lock(&id);
+        let held = Arc::clone(&lock).lock_owned().await;
+        let holders = Arc::strong_count(&lock);
+        let launch =
+            service.start_from_checkpoint(crate::service::create::StartFromCheckpointLaunch {
+                vcpu: None,
+                activation_auto_lifecycle: None,
+                operation_activation_attempt_id: None,
+                sandbox: &row,
+                blocking: false,
+                netns_path: None,
+                target_state: SandboxState::Started,
+                execution_generation: route.execution_generation,
+                space_api_route_identity: route.clone(),
+                route_identity_provenance:
+                    crate::auto_lifecycle_delete_receipts::RouteIdentityProvenance::ClusterFenced,
+                open_activation_claim_eligible: false,
+                restored_snapshot: Default::default(),
+                expected_node_execution: None,
+                guarded_pod: Some(&guarded_pod),
+            });
+        let finish_restore = async {
+            tokio::time::timeout(Duration::from_millis(1500), async {
+                while Arc::strong_count(&lock) == holders {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("the launch waits on the activation lock");
+            {
+                let db = service.db.lock().unwrap();
+                db.execute(
+                    "UPDATE sandboxes SET node_execution_id = ?2 WHERE id = ?1",
+                    crate::db::fixture::params![id, SandboxActivationAttemptId::new().to_string()],
+                )
+                .unwrap();
+            }
+            drop(held);
+        };
+        let (outcome, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(launch, finish_restore)
+        })
+        .await
+        .unwrap();
+
+        let error = outcome.expect_err("the row is on another node execution");
+        assert_eq!(error.code(), tonic::Code::FailedPrecondition, "{error}");
+        assert!(guarded_pod.found_row_changed());
+        assert_eq!(
+            allocations.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the launch claims nothing"
+        );
+        assert_eq!(
+            service.lookup_sandbox(&id).unwrap().state,
+            crate::state::SandboxStatus::from(SandboxState::Suspended)
+        );
+        service.shutdown_token.cancel();
+        service.task_tracker.close();
+        tokio::time::timeout(Duration::from_secs(2), service.task_tracker.wait())
+            .await
+            .unwrap();
     })
     .await;
 }
