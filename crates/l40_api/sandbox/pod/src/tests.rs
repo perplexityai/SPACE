@@ -876,11 +876,11 @@ fn pooled_pod_requires_node_services_ready_when_affinity_enabled() {
     assert!(node_services_ready_terms(&enabled).is_empty());
 }
 
-/// A warm pod built with its template's policy carries it as a seed: the
-/// body at generation 0 with cluster authority, and the template reference
+/// A warm pod built with its template's policy carries it in its annotations:
+/// the body at generation 0 with cluster authority, and the template reference
 /// that names it. Without one, it carries no policy annotations.
 #[test]
-fn pooled_pod_carries_its_template_policy_as_a_seed() {
+fn pooled_pod_carries_its_template_policy() {
     let env = BTreeMap::new();
     let policy_json = test_network_policy_json();
     let reference = pplx_space_net_common::EffectiveNetworkPolicyRef::cluster(
@@ -894,7 +894,7 @@ fn pooled_pod_carries_its_template_policy_as_a_seed() {
     .unwrap();
     let render = |network_policy| {
         let common = SandboxPodCommon {
-            pod_name: "space-sbx-pool-seed-g1",
+            pod_name: "space-sbx-pool-policy-g1",
             sandbox_id: TEST_POOL_SANDBOX_ID,
             execution_generation: 1,
             template: "seed",
@@ -940,14 +940,14 @@ fn pooled_pod_carries_its_template_policy_as_a_seed() {
             .collect()
     };
 
-    let seeded = render(Some(PooledPodNetworkPolicy {
+    let annotated = render(Some(PooledPodNetworkPolicy {
         network_policy_json: &policy_json,
         expected_network_policy_ref: &reference,
     }));
-    let unseeded = render(None);
+    let bare = render(None);
 
     assert_eq!(
-        policy_annotations(&seeded),
+        policy_annotations(&annotated),
         BTreeMap::from([
             (
                 SANDBOX_NETWORK_POLICY_ANNOTATION.to_string(),
@@ -967,7 +967,7 @@ fn pooled_pod_carries_its_template_policy_as_a_seed() {
             ),
         ])
     );
-    assert_eq!(policy_annotations(&unseeded), BTreeMap::new());
+    assert_eq!(policy_annotations(&bare), BTreeMap::new());
 }
 
 #[test]
@@ -5165,21 +5165,27 @@ fn a_runtime_upgrade_pod_renders_no_expected_policy_ref() {
     assert_eq!(expected_policy_ref_annotation(&pod), None);
 }
 
-/// The shim reads the annotation under its own constant; both name the same
-/// key. The declaration may stand alone or sit in a `const` block, where
+/// The shim reads these annotations under its own constants; both name the
+/// same keys. A declaration may stand alone or sit in a `const` block, where
 /// gofmt aligns the `=`, so whitespace is collapsed before matching.
 #[test]
-fn the_shim_reads_the_expected_policy_ref_annotation_by_the_same_name() {
+fn the_shim_reads_the_policy_ref_and_pool_slot_annotations_by_the_same_name() {
     let shim = include_str!("../../../../../shim/guarded_policy.go");
-    let declaration = format!(
-        "sandboxExpectedNetworkPolicyRefAnnotation = \"{SANDBOX_EXPECTED_NETWORK_POLICY_REF_ANNOTATION}\""
-    );
-    assert!(
-        shim.lines().any(|line| {
-            let line = line.split_whitespace().collect::<Vec<_>>().join(" ");
-            !line.starts_with("//")
-                && (line == declaration || line == format!("const {declaration}"))
-        }),
-        "shim/guarded_policy.go must declare {declaration}"
-    );
+    for (constant, key) in [
+        (
+            "sandboxExpectedNetworkPolicyRefAnnotation",
+            SANDBOX_EXPECTED_NETWORK_POLICY_REF_ANNOTATION,
+        ),
+        ("sandboxPoolSlotIDAnnotation", SANDBOX_POOL_SLOT_ID_KEY),
+    ] {
+        let declaration = format!("{constant} = \"{key}\"");
+        assert!(
+            shim.lines().any(|line| {
+                let line = line.split_whitespace().collect::<Vec<_>>().join(" ");
+                !line.starts_with("//")
+                    && (line == declaration || line == format!("const {declaration}"))
+            }),
+            "shim/guarded_policy.go must declare {declaration}"
+        );
+    }
 }

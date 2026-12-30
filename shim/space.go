@@ -803,6 +803,9 @@ func (s *spaceTaskService) Create(ctx context.Context, r *taskAPI.CreateTaskRequ
 		DiskIoMaxOperationsPerSec:   sandboxDiskIOMaxOperationsPerSec,
 		DiskIoMaxBandwidthMibPerSec: sandboxDiskIOMaxBandwidthMiBPerSec,
 	}
+	if spec.inheritsTemplatePolicy(expectedRef) {
+		inheritTemplatePolicy(createReq, *expectedRef)
+	}
 	if requestedSandboxID != nil {
 		createReq.SandboxId = ptr(requestedSandboxID.String())
 	}

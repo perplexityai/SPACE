@@ -256,6 +256,17 @@ fn record_space_api_route_token_authorization(
     crate::metrics::sandbox::worker::space_api_route_token_authorization(operation, result);
 }
 
+/// A network policy the net-gateway confirmed, as
+/// [`SandboxManagerService::mark_network_policy_applied`] records it.
+pub(super) struct AppliedNetworkPolicy<'a> {
+    pub(super) inherited: bool,
+    pub(super) generation: u64,
+    pub(super) authority: crate::db::PolicyAuthority,
+    /// The gateway registered before the caller asked it to confirm.
+    pub(super) netgtw_pid: Option<u32>,
+    pub(super) policy_ref: &'a str,
+}
+
 impl SandboxManagerService {
     pub(super) fn is_node_ctl_peer(peer: &AuthorizedUdsPeer) -> bool {
         peer.principal() == UdsPeerPrincipal::Service(user_names::SPACE_NODECTL)
@@ -848,7 +859,7 @@ impl SandboxManagerService {
         // transition is deferred until after the gate succeeds.
         // A GuardedWake compares the row it reads after the resume lock.
         let sandbox = if let Some(guarded_pod) = guarded_pod {
-            let sandbox = guarded_pod.recheck(self, sandbox_id, Some(SandboxState::Paused))?;
+            let sandbox = guarded_pod.recheck(self, sandbox_id)?;
             sandbox
                 .state
                 .transition(SandboxState::Resuming)
@@ -898,7 +909,7 @@ impl SandboxManagerService {
             .admit_vm_activation(ActivationAdmissionKind::ResidentResume, &sandbox.id)
             .await?
             .into_parts();
-        self.begin_resident_resume(&sandbox.id, activation_policy, guarded_pod_uid)
+        self.begin_resident_resume(&sandbox.id, activation_policy, guarded_pod)
             .await?;
         self.guest_auto_updates.activation(&sandbox.id);
         self.watchdog.record_lifecycle_edge(&sandbox.id).await;
@@ -1387,11 +1398,13 @@ impl SandboxManagerService {
                 .map_err(network_policy_refresh_error_to_status)?;
         self.mark_network_policy_applied_for_pod(
             &sandbox.id,
-            effective_policy.inherited,
-            effective_policy.generation,
-            effective_policy.authority,
-            sandbox.netgtw_pid,
-            &digest.installed_reference(&effective_policy_ref),
+            AppliedNetworkPolicy {
+                inherited: effective_policy.inherited,
+                generation: effective_policy.generation,
+                authority: effective_policy.authority,
+                netgtw_pid: sandbox.netgtw_pid,
+                policy_ref: &digest.installed_reference(&effective_policy_ref),
+            },
             Some(pod_uid),
         )
     }
@@ -1413,11 +1426,13 @@ impl SandboxManagerService {
     ) -> Result<(), Status> {
         self.mark_network_policy_applied_for_pod(
             sandbox_id,
-            inherited,
-            generation,
-            authority,
-            netgtw_pid,
-            applied_policy_ref,
+            AppliedNetworkPolicy {
+                inherited,
+                generation,
+                authority,
+                netgtw_pid,
+                policy_ref: applied_policy_ref,
+            },
             None,
         )
     }
@@ -1425,15 +1440,10 @@ impl SandboxManagerService {
     /// [`Self::mark_network_policy_applied`]. With `pod_uid` set it first
     /// reads the row under the same database guard and refuses with
     /// `FailedPrecondition` when its route names another live pod.
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn mark_network_policy_applied_for_pod(
         &self,
         sandbox_id: &str,
-        inherited: bool,
-        generation: u64,
-        authority: crate::db::PolicyAuthority,
-        netgtw_pid: Option<u32>,
-        applied_policy_ref: &str,
+        applied: AppliedNetworkPolicy<'_>,
         pod_uid: Option<&pplx_space_k8s_ids::PodUid>,
     ) -> Result<(), Status> {
         let db = self.db_conn()?;
@@ -1447,17 +1457,17 @@ impl SandboxManagerService {
         let recorded = crate::db::mark_network_policy_applied(
             &db,
             sandbox_id,
-            Self::network_policy_applied_source(inherited),
-            generation,
-            authority,
-            netgtw_pid,
-            applied_policy_ref,
+            Self::network_policy_applied_source(applied.inherited),
+            applied.generation,
+            applied.authority,
+            applied.netgtw_pid,
+            applied.policy_ref,
         )
         .map_err(|e| Status::internal(format!("db network_policy applied failed: {e}")))?;
         if !recorded
             && crate::db::read::sandbox(&db, sandbox_id)
                 .map_err(|e| Status::internal(format!("db error: {e}")))?
-                .is_some_and(|sandbox| sandbox.netgtw_pid != netgtw_pid)
+                .is_some_and(|sandbox| sandbox.netgtw_pid != applied.netgtw_pid)
         {
             return Err(Status::unavailable(
                 "the net-gateway was replaced while confirming the network policy; retry",
@@ -1467,6 +1477,10 @@ impl SandboxManagerService {
     }
 
     pub(super) fn sandbox_has_live_net_gateway(sandbox: &crate::db::SandboxRow) -> bool {
+        #[cfg(test)]
+        if sandbox.netgtw_pid.is_some() && super::test_gateway::socket(&sandbox.id).is_some() {
+            return true;
+        }
         sandbox.netgtw_pid.is_some() && sidecar_alive(&sandbox.id, NET_GATEWAY_SIDECAR_PID_NAME)
     }
 

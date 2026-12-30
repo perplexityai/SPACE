@@ -18,7 +18,8 @@ use pplx_space_sandbox_model::{
 };
 use pplx_space_sandbox_pod::{
     SANDBOX_EXECUTION_GENERATION_ANNOTATION, SANDBOX_EXPECTED_NETWORK_POLICY_REF_ANNOTATION,
-    SANDBOX_NETWORK_POLICY_ANNOTATION, SANDBOX_NETWORK_POLICY_GENERATION_ANNOTATION,
+    SANDBOX_NETWORK_POLICY_ANNOTATION, SANDBOX_NETWORK_POLICY_AUTHORITY_ANNOTATION,
+    SANDBOX_NETWORK_POLICY_GENERATION_ANNOTATION,
 };
 use pplx_space_sandbox_test_fixtures::insert_unplaced_k8s_sandbox;
 use pplx_space_sbx_mgr_client::proto as sbx;
@@ -474,12 +475,11 @@ struct PoolPod {
 
 /// Adopt `inputs`' claim with the worker confirming `confirmed`, against an
 /// apiserver holding the claimed Pod's name under `uid`, until the Pod has
-/// been sent a patch when `patched`, or for a short while when none is due.
+/// been sent a patch.
 async fn adopt(
     inputs: &PooledInputs,
     confirmed: sbx::SetNetworkPolicyResponse,
     uid: &'static str,
-    patched: bool,
 ) -> TestResult<Arc<PoolPod>> {
     let pod = Arc::new(PoolPod {
         uid,
@@ -515,17 +515,13 @@ async fn adopt(
 
     prepare(&substrate, inputs, false).await?;
     // The patch is sent from its own task.
-    if patched {
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while pod.patches.lock().unwrap().is_empty() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .map_err(|_| "the adoption sent no patch within 5 seconds")?;
-    } else {
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while pod.patches.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .map_err(|_| "the adoption sent no patch within 5 seconds")?;
     Ok(pod)
 }
 
@@ -561,7 +557,7 @@ async fn an_inheriting_adoption_patches_the_claimed_pod(#[case] reported: bool) 
         confirmed.applied_policy_ref.clear();
     }
 
-    let pod = adopt(&inputs, confirmed, POOLED_POD_UID, true).await?;
+    let pod = adopt(&inputs, confirmed, POOLED_POD_UID).await?;
 
     let patches = pod.patches.lock().unwrap();
     let [patch] = patches.as_slice() else {
@@ -584,7 +580,7 @@ async fn an_adoption_leaves_a_recreated_pod_unchanged() -> TestResult {
     }
     let inputs = PooledInputs::new();
 
-    let pod = adopt(&inputs, confirms_template(&inputs), "a-later-pod-uid", true).await?;
+    let pod = adopt(&inputs, confirms_template(&inputs), "a-later-pod-uid").await?;
 
     assert_eq!(pod.patches.lock().unwrap().len(), 1);
     assert_eq!(*pod.annotations.lock().unwrap(), None);
@@ -613,11 +609,20 @@ async fn an_adoption_records_only_the_requested_templates_cluster_policy(
         ..confirms_template(&inputs)
     };
 
-    let pod = adopt(&inputs, confirmed, POOLED_POD_UID, false).await?;
+    // The Pod isn't in the adapter's cache, so the adoption clears the
+    // annotations it may have been built with.
+    let pod = adopt(&inputs, confirmed, POOLED_POD_UID).await?;
 
     assert_eq!(
         *pod.patches.lock().unwrap(),
-        Vec::<serde_json::Value>::new()
+        [
+            serde_json::json!({ "metadata": { "uid": POOLED_POD_UID, "annotations": {
+            (SANDBOX_NETWORK_POLICY_ANNOTATION): null,
+            (SANDBOX_NETWORK_POLICY_GENERATION_ANNOTATION): null,
+            (SANDBOX_NETWORK_POLICY_AUTHORITY_ANNOTATION): null,
+            (SANDBOX_EXPECTED_NETWORK_POLICY_REF_ANNOTATION): null,
+        } } })
+        ]
     );
     Ok(())
 }

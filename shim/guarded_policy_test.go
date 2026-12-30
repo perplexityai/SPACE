@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -18,6 +20,7 @@ import (
 	taskAPI "github.com/containerd/containerd/api/runtime/task/v3"
 	tasktypes "github.com/containerd/containerd/api/types/task"
 	gatewaypb "github.com/perplexityai/SPACE/shim/proto/net/gateway/v1"
+	netpb "github.com/perplexityai/SPACE/shim/proto/net/policy/v1"
 	pb "github.com/perplexityai/SPACE/shim/proto/sandbox/manager/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -622,6 +625,89 @@ func TestGuardedColdCreateAcceptsTheSeedOfTheNamedBody(t *testing.T) {
 	}
 }
 
+// A warm-pool slot's Create sends the annotated policy as the template default
+// its sandbox inherits, at the reference's generation, and no policy of the
+// sandbox's own. A slot that names no template policy, and a Pod outside a
+// pool, send the annotated policy as the sandbox's own; a slot without policy
+// annotations sends neither.
+func TestWarmSlotCreateInheritsItsTemplatePolicy(t *testing.T) {
+	slot := map[string]string{sandboxPoolSlotIDAnnotation: "019f8000-0000-7000-8000-000000000042"}
+	for _, tc := range []struct {
+		name, ref                     string
+		pooled, annotated, inheriting bool
+	}{
+		{"slot naming its template's policy", templatePolicyRef("3"), true, true, true},
+		{"slot naming its sandbox's policy", sandboxPolicyRef("2"), true, true, false},
+		{"Pod outside a pool", templatePolicyRef("3"), false, true, false},
+		{"slot without policy annotations", "", true, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &guardedClient{creates: []guardedCall{{accepted: tc.ref}}}
+			annotations := withExecution()
+			if tc.ref != "" {
+				annotations = withRef(tc.ref)
+			}
+			if tc.pooled {
+				maps.Copy(annotations, slot)
+			}
+			pod := coldPod(annotations)
+			if !tc.annotated {
+				delete(pod, sandboxNetworkPolicyAnnotation)
+				delete(pod, sandboxNetworkPolicyGenerationAnnotation)
+				delete(pod, sandboxNetworkPolicyAuthorityAnnotation)
+			}
+			if _, err := runGuardedPod(t, client, pod); err != nil {
+				t.Fatalf("Create: %v", err)
+			}
+			request := client.createReqs[0]
+			own, inherited := request.GetNetworkPolicy(), request.GetTemplateNetworkPolicy()
+			if (own != nil) != (tc.annotated && !tc.inheriting) || (inherited != nil) != tc.inheriting {
+				t.Fatalf("network_policy = %v, template_network_policy = %v", own, inherited)
+			}
+			if !tc.inheriting {
+				if request.GetTemplateNetworkPolicyGeneration() != 0 || request.GetTemplateNetworkPolicyAuthority() != netpb.PolicyAuthority_POLICY_AUTHORITY_UNSPECIFIED {
+					t.Fatalf("a request without a template default names one: %v", request)
+				}
+				return
+			}
+			if request.GetTemplateNetworkPolicyGeneration() != 3 || request.GetTemplateNetworkPolicyAuthority() != netpb.PolicyAuthority_POLICY_AUTHORITY_CLUSTER || request.GetExpectedPolicyRef() != tc.ref {
+				t.Fatalf("template default = generation %d, authority %v, reference %q", request.GetTemplateNetworkPolicyGeneration(), request.GetTemplateNetworkPolicyAuthority(), request.GetExpectedPolicyRef())
+			}
+			if request.GetNetworkPolicyGeneration() != 0 || request.GetNetworkPolicyAuthority() != netpb.PolicyAuthority_POLICY_AUTHORITY_UNSPECIFIED {
+				t.Fatalf("a request without a policy of its own names one: %v", request)
+			}
+		})
+	}
+}
+
+// A slot whose template default Sandbox Manager can't yet confirm is retried
+// within the budget; one it refuses for good fails after one Create.
+func TestWarmSlotCreateRefusals(t *testing.T) {
+	behind := guardedCall{err: status.Error(codes.Unavailable, "the template's policy isn't there yet"), trailer: marked(templatePolicyDependencyTrailer)}
+	local := guardedCall{err: status.Error(codes.FailedPrecondition, "the template default is set on this node")}
+	for _, tc := range []struct {
+		name        string
+		script      []guardedCall
+		want        codes.Code
+		wantCreates func(int) bool
+	}{
+		{"behind, then accepted", []guardedCall{behind, behind, {accepted: templatePolicyRef("3")}}, codes.OK, func(n int) bool { return n == 3 }},
+		{"behind past the budget", []guardedCall{behind}, codes.Unavailable, func(n int) bool { return n > 1 }},
+		{"set on the node", []guardedCall{local}, codes.FailedPrecondition, func(n int) bool { return n == 1 }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			shortRetries(t, 60*time.Millisecond)
+			client := &guardedClient{creates: tc.script}
+			annotations := withRef(templatePolicyRef("3"))
+			annotations[sandboxPoolSlotIDAnnotation] = "019f8000-0000-7000-8000-000000000042"
+			_, err := runGuardedPod(t, client, coldPod(annotations))
+			if status.Code(err) != tc.want || !tc.wantCreates(client.count("create")) {
+				t.Fatalf("Create: %v after %d creates, want %v", err, client.count("create"), tc.want)
+			}
+		})
+	}
+}
+
 // A guarded Create that sandbox-manager doesn't serve fails with
 // FailedPrecondition: nothing ran, so nothing is deleted or woken.
 func TestGuardedCreateUnserved(t *testing.T) {
@@ -782,11 +868,14 @@ func TestGuardedCreateWithoutConfirmation(t *testing.T) {
 			}
 		})
 	}
-	client := &guardedClient{creates: []guardedCall{{}}, deleteErr: status.Error(codes.Unavailable, "delete failed")}
-	_, err := runGuardedPod(t, client, coldPod(withRef(sandboxPolicyRef("2"))))
-	if status.Code(err) != codes.FailedPrecondition || !strings.Contains(err.Error(), "may remain: its cleanup Delete failed") || strings.Contains(err.Error(), "deletion was requested") || strings.Contains(err.Error(), "was deleted") {
-		t.Fatalf("failed cleanup: err = %v", err)
-	}
+	// The cleanup reads the row until its 30 seconds end, on synctest's clock.
+	t.Run("failed cleanup", inBubble(func(t *testing.T) {
+		client := &guardedClient{creates: []guardedCall{{}}, deleteErr: status.Error(codes.Unavailable, "delete failed")}
+		_, err := runGuardedPod(t, client, coldPod(withRef(sandboxPolicyRef("2"))))
+		if status.Code(err) != codes.FailedPrecondition || !strings.Contains(err.Error(), "may remain: its cleanup Delete failed") || strings.Contains(err.Error(), "deletion was requested") || strings.Contains(err.Error(), "was deleted") {
+			t.Fatalf("failed cleanup: err = %v", err)
+		}
+	}))
 }
 
 // A reused row that holds another policy is retried within the budget and
@@ -869,7 +958,6 @@ func TestGuardedPodRefusesAnUnusableReference(t *testing.T) {
 		{"another sandbox", coldPod(withRef("cluster:sandbox:019f8000-0000-7000-8000-000000000009:generation:2:sha256:" + guardedDigest))},
 		{"another template", coldPod(withRef("cluster:template:other:generation:3:sha256:" + guardedDigest))},
 		{"another generation", coldPod(withRef(sandboxPolicyRef("3")))},
-		{"no policy", map[string]string{sandboxIDAnnotation: guardedSandboxID, sandboxOwnerAnnotation: "review@example.test", sandboxExpectedNetworkPolicyRefAnnotation: templatePolicyRef("3")}},
 		{"start, another sandbox", startPod("checkpoint restore", withRef("cluster:sandbox:019f8000-0000-7000-8000-000000000009:generation:2:sha256:"+guardedDigest))},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -883,8 +971,17 @@ func TestGuardedPodRefusesAnUnusableReference(t *testing.T) {
 			}
 		})
 	}
+	// A cold Pod that names its whole execution still needs the policy body.
+	pod := coldPod(withRef(sandboxPolicyRef("2")))
+	delete(pod, sandboxNetworkPolicyAnnotation)
+	delete(pod, sandboxNetworkPolicyGenerationAnnotation)
+	client := &guardedClient{}
+	want := sandboxExpectedNetworkPolicyRefAnnotation + " requires " + sandboxNetworkPolicyAnnotation
+	if _, err := runGuardedPod(t, client, pod); status.Code(err) != codes.InvalidArgument || !strings.Contains(err.Error(), want) || len(client.calls) != 0 {
+		t.Fatalf("without a policy: err = %v, calls = %v, want InvalidArgument with %q and no calls", err, client.calls, want)
+	}
 	// A Start keeps the stored policy, so its Pod needs no policy body.
-	client := &guardedClient{starts: []guardedCall{{accepted: sandboxPolicyRef("2")}}}
+	client = &guardedClient{starts: []guardedCall{{accepted: sandboxPolicyRef("2")}}}
 	if _, err := runGuardedPod(t, client, startPod("checkpoint restore", withRef(sandboxPolicyRef("2")))); err != nil {
 		t.Fatalf("Start without a policy body: %v", err)
 	}
@@ -1213,6 +1310,28 @@ func TestGuardedStartWithoutConfirmation(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A StopExecution refused as not admitted for as long as the row holds this
+// execution is sent until the teardown's timeout, and Create then fails with
+// the last refusal.
+func TestUnconfirmedStartStopRefusedUntilTheTimeout(t *testing.T) {
+	shortRetries(t, 50*time.Millisecond)
+	t.Run("marked Unavailable", inBubble(func(t *testing.T) {
+		client := &guardedClient{starts: []guardedCall{{accepted: ""}}, notAdmitted: math.MaxInt, rowID: guardedExecution()}
+		began := time.Now()
+		_, err := runGuardedPod(t, client, startPod("checkpoint restore", withRef(sandboxPolicyRef("2"))))
+		if elapsed := time.Since(began); elapsed < unconfirmedStartTeardownTimeout || elapsed > guardedPolicyRetryBudget+unconfirmedStartTeardownTimeout {
+			t.Fatalf("ran %s, want the teardown's %s timeout", elapsed, unconfirmedStartTeardownTimeout)
+		}
+		want := "STARTED; its StopExecution wasn't admitted: rpc error: code = Unavailable desc = not admitted"
+		if status.Code(err) != codes.FailedPrecondition || !strings.Contains(err.Error(), "may still be running") || !strings.Contains(err.Error(), want) {
+			t.Fatalf("err = %v, want FailedPrecondition with %q", err, want)
+		}
+		if client.count("stop") < 2 || client.count("delete") != 0 {
+			t.Fatalf("calls = %v, want repeated stops and no delete", client.calls)
+		}
+	}))
 }
 
 // The Create error says whether the teardown after an unconfirmed Start

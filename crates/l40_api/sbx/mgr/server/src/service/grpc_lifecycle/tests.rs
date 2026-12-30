@@ -1951,7 +1951,7 @@ async fn teardown_suspend_terminal_decision_releases_a_delete_committed_after_th
     // release is not retried.
     assert_eq!(
         service
-            .close_terminal_teardown_suspend(&id, generation)
+            .close_terminal_teardown_suspend(&id, generation, None)
             .unwrap(),
         super::TerminalTeardownSuspend::Deleted
     );
@@ -1960,7 +1960,8 @@ async fn teardown_suspend_terminal_decision_releases_a_delete_committed_after_th
         service
             .close_terminal_teardown_suspend(
                 &id,
-                pplx_space_sandbox_model::ExecutionGeneration::new(8).unwrap()
+                pplx_space_sandbox_model::ExecutionGeneration::new(8).unwrap(),
+                None,
             )
             .unwrap(),
         super::TerminalTeardownSuspend::Open
@@ -2264,7 +2265,7 @@ async fn teardown_suspend_pause_failure_recovery_allows_same_generation_retry() 
         let service = SandboxManagerService::for_test(conn);
         assert_eq!(
             service
-                .close_terminal_teardown_suspend(&id, generation)
+                .close_terminal_teardown_suspend(&id, generation, None)
                 .unwrap_err()
                 .code(),
             tonic::Code::FailedPrecondition
