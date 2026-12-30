@@ -102,6 +102,7 @@ pub(super) fn base_snapshot_create_request(
         route_identity: None,
         guest_config_json: None,
         guest_config_generation: 0,
+        warm_pool_slot: false,
     }
 }
 

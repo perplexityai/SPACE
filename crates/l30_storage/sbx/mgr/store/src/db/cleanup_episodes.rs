@@ -202,6 +202,7 @@ pub fn insert_sandbox_with_cleanup_episode_and_route_evidence(
     route_evidence: Option<crate::auto_lifecycle_delete_receipts::RouteEvidence>,
     open_route_activation: Option<&route_activation_claims::OpenRouteActivationClaim>,
     execution: Option<&ExecutionMetadata>,
+    unclaimed_pool_slot: bool,
 ) -> std::result::Result<(), InsertSandboxWithCleanupEpisodeError> {
     if params.state != InsertedStatus::Lifecycle(episode.activation_state) {
         return Err(
@@ -226,6 +227,11 @@ pub fn insert_sandbox_with_cleanup_episode_and_route_evidence(
     }
     if let Some(open_route_activation) = open_route_activation {
         route_activation_claims::insert_create_claim(&tx, &sandbox_id, open_route_activation)?;
+    }
+    // In the row's own transaction, so it can't land on a later row that
+    // reuses this ID.
+    if unclaimed_pool_slot {
+        super::mark_unclaimed_pool_slot(&tx, &sandbox_id)?;
     }
     insert_cleanup_episode(&tx, &sandbox_id, episode)?;
     tx.commit()?;

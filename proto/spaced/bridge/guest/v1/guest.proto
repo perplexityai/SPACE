@@ -171,6 +171,7 @@ message GuestAccessConfig {
 
 message GuestConfig {
   GuestAccessConfig access = 1;
+  space.spaced.operations.v1.ConfinementProfile confinement = 2;
 }
 
 message ConfigureGuestRequest {
@@ -183,6 +184,7 @@ message ConfigureGuestResponse {
   string service_generation = 2;
   string ssh_host_key_public = 3;
   string ssh_host_key_fingerprint = 4;
+  space.spaced.operations.v1.ConfinementAck confinement = 5;
 }
 
 message SshRelayFrame {

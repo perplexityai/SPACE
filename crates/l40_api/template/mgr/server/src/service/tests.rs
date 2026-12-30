@@ -3221,7 +3221,7 @@ pub(crate) fn policy_with_egress_forward_rule() -> pplx_space_net_common::Networ
     policy.tls_interception = TlsInterception::On;
     policy.egress.allow = vec![EgressDestinationV1::Domain(
         "api.example.test".parse().unwrap(),
-    )];
+    ).into()];
     policy.egress.forward_rules = vec![EgressForwardRuleV1 {
         rule_id: "r1".into(),
         destination: NetworkCredentialDestinationV1::new(

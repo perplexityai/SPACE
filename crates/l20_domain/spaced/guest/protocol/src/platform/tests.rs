@@ -1,6 +1,21 @@
 use super::*;
 
 #[test]
+fn executable_roots_share_the_profile_budget() {
+    let mut profile = ConfinementProfile {
+        read_only: vec!["/usr".into()],
+        execute_roots: vec!["/usr/bin".into(); 255],
+        ..Default::default()
+    };
+    profile.validate().unwrap();
+    profile.execute.push("/bin/sh".into());
+    assert_eq!(
+        profile.validate().unwrap_err().code(),
+        tonic::Code::ResourceExhausted
+    );
+}
+
+#[test]
 fn explicit_capabilities_never_fall_back_to_version_defaults() {
     let mut descriptor = GuestPlatform::linux().wire();
     descriptor.operations = vec![9999];

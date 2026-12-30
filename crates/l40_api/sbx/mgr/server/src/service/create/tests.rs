@@ -101,6 +101,48 @@ async fn create_refusals_before_insert_persist_nothing() {
     }
 }
 
+/// A slot must be marked before it can start, or its boot reports it running.
+#[tokio::test]
+async fn create_marks_only_a_warm_pool_slot_unclaimed() {
+    let template_dir = tempfile::tempdir().unwrap();
+    for warm_pool_slot in [true, false] {
+        let service = SandboxManagerService::new_with_options(
+            crate::db::test_conn(),
+            SandboxManagerServiceOptions {
+                local_node_id: Some(NodeId::new()),
+                ..SandboxManagerServiceOptions::for_test()
+            },
+        );
+        let id = SandboxId::new().to_string();
+        service
+            .create_with_id(CreateWithIdArgs {
+                guest_image: Default::default(),
+                req: &CreateRequest {
+                    warm_pool_slot,
+                    ..create_request()
+                },
+                sandbox_owner: &SandboxOwner::parse("user").unwrap(),
+                effective_mode: BootMode::Cold,
+                id: id.clone(),
+                template_dir: template_dir.path().to_str().unwrap(),
+                execution: None,
+                snapshot_dir_resolved: None,
+                snapshot_vcpu: None,
+                content_hash_resolved: Some("hash"),
+                auto_lifecycle: &AutoLifecyclePolicy::disabled(),
+                auto_lifecycle_authority: crate::db::PolicyAuthority::Cluster,
+                default_network_policy_authority: crate::db::PolicyAuthority::Cluster,
+            })
+            .await
+            .unwrap();
+        let db = service.db_conn().unwrap();
+        assert_eq!(
+            crate::db::claim_pool_slot(&db, &id).unwrap(),
+            warm_pool_slot
+        );
+    }
+}
+
 /// Stop at allocation's validated rollback boundary, before any VM or host
 /// filesystem mutation. Both attempts must select from the same checkpoint.
 /// E0 restores through a qualified compatible loader; a checkpoint of the

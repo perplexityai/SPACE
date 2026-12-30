@@ -144,12 +144,30 @@ fn guest_vcpu_count() -> Option<u32> {
 mod guest_specs_tests;
 
 impl SpacedGuestService {
+    fn advertised_platform(
+        &self,
+    ) -> pplx_space_spaced_guest_protocol::proto::platform::GuestPlatformDescriptor {
+        let platform =
+            pplx_space_spaced_guest_protocol::platform::GuestPlatform::for_target().wire();
+        #[cfg(target_os = "linux")]
+        if self.inner.execution.requires_confinement() {
+            use pplx_space_spaced_guest_protocol::proto::platform::{GuestOperation, GuestSetting};
+            let mut platform = platform;
+            platform
+                .operations
+                .push(GuestOperation::ProcessConfinement as i32);
+            platform
+                .supported_settings
+                .push(GuestSetting::Confinement as i32);
+            return platform;
+        }
+        platform
+    }
+
     fn current_wait_ready_response(&self) -> BridgeGuestWaitReadyResponse {
         let ready = *self.inner.ready.borrow();
         BridgeGuestWaitReadyResponse {
-            platform: Some(
-                pplx_space_spaced_guest_protocol::platform::GuestPlatform::for_target().wire(),
-            ),
+            platform: Some(self.advertised_platform()),
             ready,
             guest_uptime: ready.then(|| (self.inner.guest_uptime_source)()).flatten(),
             version: pplx_space_spaced_protocol::spaced_version().to_string(),
@@ -360,22 +378,63 @@ impl BridgeGuestMeta for SpacedGuestService {
                 ..Default::default()
             }
         });
+        #[cfg(target_os = "linux")]
+        let managed = self.inner.execution.requires_confinement();
+        #[cfg(not(target_os = "linux"))]
+        let managed = false;
+        let installing = config.confinement.is_some();
+        if installing && !managed {
+            return Err(Status::failed_precondition(
+                "guest confinement mode mismatch",
+            ));
+        }
+        if let Some(profile) = &config.confinement {
+            profile.validate()?;
+        }
+        if managed {
+            use pplx_space_spaced_guest_protocol::proto::bridge_guest::SshAccessState;
+            if (installing && request.generation == 0)
+                || privilege_elevation != pplx_space_guest_config::PrivilegeElevation::Disabled
+                || ssh_config.state != SshAccessState::Disabled as i32
+            {
+                return Err(Status::invalid_argument(
+                    "confinement requires a generation, disabled elevation and disabled SSH",
+                ));
+            }
+        }
+        #[cfg(target_os = "linux")]
+        let execution = self.inner.execution.clone();
+        #[cfg(target_os = "linux")]
+        let service_generation = self.inner.service_generation.clone();
         let ssh = std::sync::Arc::clone(&self.inner.ssh);
+        use super::guest_config::Generation;
+        let revision = if installing {
+            Generation::Confinement(request.generation)
+        } else {
+            Generation::Access(request.generation)
+        };
         let applied_generation = self
             .inner
             .guest_config
-            .apply(
-                privilege_elevation,
-                request.generation,
-                move |elevation_changed| {
-                    if elevation_changed {
-                        ssh.apply_config(&ssh_config)
-                    } else {
-                        ssh.apply_revocations(&ssh_config)
-                    }
-                },
-            )
+            .apply(privilege_elevation, revision, move |elevation_changed| {
+                if !elevation_changed {
+                    return ssh.apply_revocations(&ssh_config);
+                }
+                ssh.apply_config(&ssh_config)?;
+                #[cfg(target_os = "linux")]
+                if let Some(profile) = config.confinement {
+                    execution.install_confinement(
+                        profile,
+                        request.generation,
+                        service_generation,
+                    )?;
+                }
+                Ok(())
+            })
             .await?;
+        if managed && applied_generation != request.generation {
+            return Err(Status::aborted("guest configuration generation changed"));
+        }
         // Already applied, so a missing key is not a failure. An enabled policy
         // has one; the node keeps the identity it pinned when this has none.
         let ssh_identity = match self.inner.ssh.ensure_host_key() {
@@ -394,6 +453,14 @@ impl BridgeGuestMeta for SpacedGuestService {
             "configured sandbox guest settings"
         );
         Ok(Response::new(ConfigureGuestResponse {
+            #[cfg(target_os = "linux")]
+            confinement: if installing {
+                self.inner.execution.confinement_ack()
+            } else {
+                None
+            },
+            #[cfg(not(target_os = "linux"))]
+            confinement: None,
             applied_generation,
             service_generation: self.inner.service_generation.clone(),
             ssh_host_key_public: ssh_identity.public_key_openssh,

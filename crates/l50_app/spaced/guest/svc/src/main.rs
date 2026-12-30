@@ -26,6 +26,41 @@ struct Cli {
     #[arg(long = "hold-cgroup", hide = true)]
     hold_cgroup: bool,
 
+    /// Confine the daemon's workloads. Requires Landlock unless --best-effort is set.
+    #[cfg(target_os = "linux")]
+    #[arg(long, conflicts_with_all = ["hold_cgroup", "select", "initialize_update"])]
+    confine: bool,
+
+    /// Wait for a host-supplied sandbox profile before serving process and file requests.
+    #[cfg(target_os = "linux")]
+    #[arg(long, conflicts_with_all = ["confine", "hold_cgroup", "select", "initialize_update"])]
+    require_confinement: bool,
+
+    /// Allow RPC-only checks when the guest lacks Landlock ABI 3.
+    #[cfg(target_os = "linux")]
+    #[arg(long, requires = "confine")]
+    best_effort: bool,
+
+    /// Grant read access to a file or directory tree (repeatable).
+    #[cfg(target_os = "linux")]
+    #[arg(long, requires = "confine", value_name = "PATH")]
+    read_only: Vec<std::path::PathBuf>,
+
+    /// Grant read and write access to a file or directory tree (repeatable).
+    #[cfg(target_os = "linux")]
+    #[arg(long, requires = "confine", value_name = "PATH")]
+    read_write: Vec<std::path::PathBuf>,
+
+    /// Grant execution of one absolute program path (repeatable).
+    #[cfg(target_os = "linux")]
+    #[arg(long, requires = "confine", value_name = "PATH")]
+    execute: Vec<std::path::PathBuf>,
+
+    /// Grant execution of a regular file or beneath a directory (repeatable).
+    #[cfg(target_os = "linux")]
+    #[arg(long, requires = "confine", value_name = "PATH")]
+    execute_root: Vec<std::path::PathBuf>,
+
     /// Select the committed or single-trial release before systemd starts us.
     #[cfg(target_os = "linux")]
     #[arg(long, hide = true, conflicts_with = "hold_cgroup")]
@@ -55,10 +90,34 @@ struct Cli {
 
 #[cfg(unix)]
 impl From<Cli> for SpacedGuestRunConfig {
-    fn from(_cli: Cli) -> Self {
-        // The guest daemon takes no flags: the microVM's environment is its
-        // configuration, and the library reads it.
-        Self::default()
+    fn from(cli: Cli) -> Self {
+        #[cfg(target_os = "linux")]
+        use pplx_space_spaced_guest_server::ConfinementMode;
+        #[cfg(target_os = "linux")]
+        let confinement = if cli.require_confinement {
+            ConfinementMode::HostManaged
+        } else if cli.confine {
+            ConfinementMode::Fixed(pplx_space_spaced_guest_server::Confinement {
+                landlock: if cli.best_effort {
+                    pplx_space_spaced_guest_server::LandlockPolicy::BestEffort
+                } else {
+                    pplx_space_spaced_guest_server::LandlockPolicy::Required
+                },
+                read_only: cli.read_only,
+                read_write: cli.read_write,
+                execute: cli.execute,
+                execute_roots: cli.execute_root,
+            })
+        } else {
+            ConfinementMode::Disabled
+        };
+        #[cfg(not(target_os = "linux"))]
+        let _ = cli;
+        Self {
+            service_config: None,
+            #[cfg(target_os = "linux")]
+            confinement,
+        }
     }
 }
 

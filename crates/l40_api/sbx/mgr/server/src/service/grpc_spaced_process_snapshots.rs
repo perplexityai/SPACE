@@ -1712,6 +1712,7 @@ fn start_process_options(
         stdin: operation.stdin,
         pty: operation.pty,
         clean_env: operation.clean_env,
+        confinement: operation.confinement.clone(),
         process_id: operation
             .process_id
             .clone()
