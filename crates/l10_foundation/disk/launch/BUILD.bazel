@@ -1,0 +1,65 @@
+load("//bazel:rust.bzl", "space_rust_library", "space_rust_test")
+
+space_rust_library(
+    name = "lib",
+    srcs = [
+        "src/ask.rs",
+        "src/drop_user.rs",
+        "src/flags.rs",
+        "src/hand.rs",
+        "src/lib.rs",
+        "src/process.rs",
+    ],
+    crate_features = ["default"],
+    crate_name = "pplx_space_disk_launch",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "@crates//:uuid-1.26.1",
+    ] + select({
+        "@platforms//os:linux": [
+            "@crates//:libc-0.2.189",
+            "@crates//:nix-0.31.3",
+            "@crates//:rustix-1.1.6",
+            "@crates//:serde-1.0.229",
+            "@crates//:serde_json-1.0.157",
+            "@crates//:thiserror-2.0.20",
+        ],
+        "//conditions:default": [],
+    }),
+)
+
+space_rust_test(
+    name = "unit_test",
+    srcs = [
+        "src/ask.rs",
+        "src/drop_user.rs",
+        "src/drop_user/tests.rs",
+        "src/flags.rs",
+        "src/hand.rs",
+        "src/hand/tests.rs",
+        "src/lib.rs",
+        "src/process.rs",
+        "src/process/tests.rs",
+    ],
+    crate_features = ["default"],
+    crate_name = "pplx_space_disk_launch",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "@crates//:uuid-1.26.1",
+    ] + select({
+        "@platforms//os:linux": [
+            "@crates//:libc-0.2.189",
+            "@crates//:nix-0.31.3",
+            "@crates//:rustix-1.1.6",
+            "@crates//:serde-1.0.229",
+            "@crates//:serde_json-1.0.157",
+            "@crates//:tempfile-3.27.0",
+            "@crates//:thiserror-2.0.20",
+        ],
+        "//conditions:default": [],
+    }),
+)
