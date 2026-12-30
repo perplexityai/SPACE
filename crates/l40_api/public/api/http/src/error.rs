@@ -231,6 +231,34 @@ impl PublicApiError {
         error
     }
 
+    /// An `invalid_request` that names why it was refused in a `reason` detail
+    /// and, when one field is at fault, that field.
+    pub fn bad_request_with_reason(
+        message: impl Into<String>,
+        reason: Option<&str>,
+        field: Option<String>,
+    ) -> Self {
+        let mut error = Self::bad_request(message);
+        for (key, value) in [
+            (
+                pplx_space_public_api::CONFLICT_REASON_DETAIL_KEY,
+                reason.map(str::to_owned),
+            ),
+            (
+                pplx_space_public_api::INVALID_REQUEST_FIELD_DETAIL_KEY,
+                field,
+            ),
+        ] {
+            if let Some(value) = value {
+                error.details.push(PublicErrorDetail {
+                    key: key.to_string(),
+                    value,
+                });
+            }
+        }
+        error
+    }
+
     /// An `invalid_request` for a create or update field outside its limit,
     /// naming the field in `details`.
     pub fn request_limit(error: pplx_space_public_api::limits::RequestLimitError) -> Self {

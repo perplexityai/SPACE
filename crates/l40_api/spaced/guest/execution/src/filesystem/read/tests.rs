@@ -17,6 +17,7 @@ async fn fifo_read_rejects_without_a_writer_and_returns_admission() {
         std::time::Duration::from_secs(1),
         read_stream(
             GuestPath::parse(path.display().to_string()).expect("path"),
+            crate::filesystem::Resolution::Normal,
             0,
             None,
             slots.clone().try_acquire_owned().expect("admission"),
@@ -43,6 +44,7 @@ async fn fifo_read_rejects_without_a_writer_and_returns_admission() {
     tokio::fs::write(&regular, b"data").await.expect("file");
     let mut stream = read_stream(
         GuestPath::parse(regular.display().to_string()).expect("path"),
+        crate::filesystem::Resolution::Normal,
         0,
         None,
         slots
@@ -73,6 +75,7 @@ async fn socket_read_is_refused_as_a_precondition() {
     let slots = Arc::new(tokio::sync::Semaphore::new(1));
     let status = read_stream(
         GuestPath::parse(path.display().to_string()).expect("path"),
+        crate::filesystem::Resolution::Normal,
         0,
         None,
         slots.clone().try_acquire_owned().expect("admission"),

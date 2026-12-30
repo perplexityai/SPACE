@@ -11,6 +11,7 @@ use super::*;
 
 /// Ten seconds in all, so that a slow machine does not fail a test that
 /// waits for another thread. The wait returns at the first open that works.
+const PATIENT_LIMIT: Duration = Duration::from_secs(10);
 const PATIENT: ([u64; 1], [i32; 1]) = ([5], [2000]);
 
 #[test]
@@ -25,7 +26,7 @@ fn a_readable_file_ends_the_wait_at_once() {
     let path = dir.path().join("node");
     File::create(&path).unwrap();
     let start = Instant::now();
-    wait_for_path(&path, [60_000], [1]).unwrap();
+    wait_for_path(&path, [60_000], [1], Duration::from_secs(60)).unwrap();
     // No pause of the schedule was taken.
     assert!(start.elapsed() < Duration::from_secs(30));
 }
@@ -35,9 +36,18 @@ fn a_missing_path_is_tried_through_the_whole_schedule() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("node");
     let start = Instant::now();
-    let error = wait_for_path(&path, [3, 20], [2, 3]).unwrap_err();
+    let mut tries = Vec::new();
+    let error = wait_for_path_seen(&path, [3, 20], [2, 3], Duration::from_secs(1), || {
+        tries.push(Instant::now());
+    })
+    .unwrap_err();
     // Five tries, and the pause of each but the last.
     assert!(start.elapsed() >= Duration::from_millis(2 * 3 + 2 * 20));
+    for (gap, pause) in tries.windows(2).zip([3, 3, 20, 20, 20]) {
+        let gap = gap[1] - gap[0];
+        assert!(gap >= Duration::from_millis(pause), "{gap:?} < {pause} ms");
+    }
+    assert!(tries.len() > 5, "{} tries", tries.len());
     assert!(
         matches!(&error, WaitForDevError::NotAccessible { path: at } if *at == path),
         "{error:?}"
@@ -56,7 +66,7 @@ fn no_pause_follows_the_last_try() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("node");
     let start = Instant::now();
-    wait_for_path(&path, [2000], [1]).unwrap_err();
+    wait_for_path(&path, [2000], [1], Duration::ZERO).unwrap_err();
     assert!(start.elapsed() < Duration::from_millis(1000));
 }
 
@@ -76,7 +86,7 @@ fn the_block_node_of_a_device_is_named_by_its_id() {
 #[test]
 fn the_wait_for_a_device_that_does_not_exist_does_not_end_at_once() {
     let (ended, wait_for_end) = mpsc::channel();
-    thread::spawn(move || ended.send(wait_for_ublk_dev(u32::MAX).is_ok()));
+    thread::spawn(move || ended.send(wait_for_ublk_dev(u32::MAX, PATIENT_LIMIT).is_ok()));
     assert_eq!(
         wait_for_end.recv_timeout(Duration::from_millis(300)),
         Err(mpsc::RecvTimeoutError::Timeout)
@@ -87,12 +97,17 @@ fn the_wait_for_a_device_that_does_not_exist_does_not_end_at_once() {
 fn a_path_that_appears_during_the_wait_ends_it() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("node");
+    let (failed, first_failure) = mpsc::channel();
     thread::scope(|scope| {
-        scope.spawn(|| {
-            thread::sleep(Duration::from_millis(30));
-            File::create(&path).unwrap();
+        let path = &path;
+        scope.spawn(move || {
+            first_failure.recv().unwrap();
+            File::create(path).unwrap();
         });
-        wait_for_path(&path, PATIENT.0, PATIENT.1).unwrap();
+        wait_for_path_seen(path, PATIENT.0, PATIENT.1, PATIENT_LIMIT, move || {
+            let _ = failed.send(());
+        })
+        .unwrap();
     });
 }
 
@@ -102,7 +117,7 @@ fn an_error_that_a_later_try_does_not_change_ends_the_wait_with_its_cause() {
     let file = dir.path().join("file");
     File::create(&file).unwrap();
     let path = file.join("node");
-    let error = wait_for_path(&path, [50], [2]).unwrap_err();
+    let error = wait_for_path(&path, [50], [2], PATIENT_LIMIT).unwrap_err();
     assert!(
         matches!(&error, WaitForDevError::Open { path: at, source }
             if *at == path && source.raw_os_error() == Some(libc::ENOTDIR)),
@@ -121,17 +136,37 @@ fn a_file_without_read_permission_is_tried_again_until_it_opens() {
     File::create(&path).unwrap();
     fs::set_permissions(&path, Permissions::from_mode(0o000)).unwrap();
 
-    let error = wait_for_path(&path, [1], [3]).unwrap_err();
+    let error = wait_for_path(&path, [1], [3], Duration::from_millis(20)).unwrap_err();
     assert!(
         matches!(error, WaitForDevError::NotAccessible { .. }),
         "{error:?}"
     );
 
+    let (failed, first_failure) = mpsc::channel();
     thread::scope(|scope| {
-        scope.spawn(|| {
-            thread::sleep(Duration::from_millis(30));
-            fs::set_permissions(&path, Permissions::from_mode(0o400)).unwrap();
+        let path = &path;
+        scope.spawn(move || {
+            first_failure.recv().unwrap();
+            fs::set_permissions(path, Permissions::from_mode(0o400)).unwrap();
         });
-        wait_for_path(&path, PATIENT.0, PATIENT.1).unwrap();
+        wait_for_path_seen(path, PATIENT.0, PATIENT.1, PATIENT_LIMIT, move || {
+            let _ = failed.send(());
+        })
+        .unwrap();
     });
+}
+
+#[test]
+fn a_short_limit_of_the_caller_ends_the_wait_for_a_device() {
+    let start = Instant::now();
+    let error = wait_for_ublk_dev(u32::MAX, Duration::from_millis(200)).unwrap_err();
+    let waited = start.elapsed();
+    assert!(
+        matches!(error, WaitForDevError::NotAccessible { .. }),
+        "{error:?}"
+    );
+    assert!(
+        (Duration::from_millis(200)..Duration::from_secs(5)).contains(&waited),
+        "{waited:?}"
+    );
 }

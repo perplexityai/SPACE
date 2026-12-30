@@ -421,6 +421,20 @@ impl ForkSandboxOperationExecutor {
                 .await
                 .map(ControlFlow::Break);
         }
+        // A disk fork cannot carry the source's immutable guest policy. A
+        // previous executor may already have frozen or copied the source.
+        let config = pplx_space_sandbox_store::guest_config::get(
+            self.store.db(),
+            payload.source_sandbox_id(),
+        )
+        .await
+        .map_err(ForkExecutionError::retry_error)?
+        .ok_or_else(|| ForkExecutionError::not_found("source sandbox disappeared"))?;
+        if config.sandbox_override.is_some_and(|c| c.has_confinement()) {
+            return Err(ForkExecutionError::failed_precondition(
+                "cannot fork a confined sandbox",
+            ));
+        }
         if payload.target_config().is_none() {
             Box::pin(self.freeze_source(claim_token, operation, &mut payload)).await?;
             return serde_json::to_value(ForkSandboxPayload::v1(payload))

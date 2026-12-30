@@ -1659,6 +1659,12 @@ pub struct CreateSandboxSshSessionResponse {
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[derive(Clone, Debug, PartialEq)]
 pub struct SandboxGuestConfigResponse {
+    /// Last matching apply acknowledgement, not a lease on a live process.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub confinement_level: Option<pplx_space_guest_config::registry::ConfinementLevel>,
     pub effective: pplx_space_guest_config::EffectiveGuestConfig,
     #[cfg_attr(
         feature = "serde",

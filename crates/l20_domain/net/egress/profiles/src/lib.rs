@@ -6,7 +6,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use pplx_space_net_common::{EgressDefaultAction, EgressDestinationV1, NetworkPolicyV1};
+use pplx_space_net_common::{
+    EgressAllowV1, EgressDefaultAction, EgressDestinationV1, NetworkPolicyV1,
+};
 use serde::{Deserialize, Deserializer, Serialize, de};
 
 pub const ENV_VAR: &str = "SPACE_EGRESS_PROFILES";
@@ -288,13 +290,13 @@ impl EgressProfiles {
     pub fn compose(
         &self,
         base: &NetworkPolicyV1,
-        dns_resolver_allows: fn(Vec<EgressDestinationV1>) -> Vec<EgressDestinationV1>,
+        dns_resolver_allows: fn(Vec<EgressAllowV1>) -> Vec<EgressAllowV1>,
     ) -> NetworkPolicyV1 {
         let mut policy = base.clone();
         for profile in self.0.values() {
             for destination in &profile.allow {
-                if !policy.egress.allow.contains(destination) {
-                    policy.egress.allow.push(destination.clone());
+                if !policy.egress.allow.iter().any(|allow| allow == destination) {
+                    policy.egress.allow.push(destination.clone().into());
                 }
             }
             for destination in &profile.tls_interception_exemptions {
@@ -314,7 +316,7 @@ impl EgressProfiles {
         &self,
         policy: Option<NetworkPolicyV1>,
         template: Option<&NetworkPolicyV1>,
-        dns_resolver_allows: fn(Vec<EgressDestinationV1>) -> Vec<EgressDestinationV1>,
+        dns_resolver_allows: fn(Vec<EgressAllowV1>) -> Vec<EgressAllowV1>,
     ) -> Result<Option<NetworkPolicyV1>, NoTemplatePolicy> {
         if self.0.is_empty() {
             return Ok(policy);

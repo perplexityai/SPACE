@@ -3,7 +3,7 @@
 
 use std::env::VarError;
 
-use crate::Environment;
+use pplx_space_env_vars::Environment;
 
 pub const BUCKET: &str = "SPACE_VOLUME_BUCKET";
 pub const KEY_PREFIX: &str = "SPACE_VOLUME_KEY_PREFIX";
@@ -139,3 +139,6 @@ pub fn volume_authority_settings(
 fn required(value: Option<String>, name: &'static str) -> Result<String, VolumeSettingsError> {
     value.ok_or(VolumeSettingsError::Missing(name))
 }
+
+#[cfg(test)]
+mod tests;

@@ -2,6 +2,45 @@ use super::*;
 use crate::bridge::BridgeGuestOperationBudget;
 use crate::protocol::*;
 
+// Serialize guest configuration through acknowledgement, but never let an
+// access generation supersede an immutable profile retry after a lost reply.
+#[derive(Default)]
+pub(super) struct ConfigFence {
+    access_generation: u64,
+    managed: Option<(u64, proto::ConfinementProfile)>,
+}
+
+impl ConfigFence {
+    fn begin<'a>(
+        &mut self,
+        grants: &'a ssh_grant::Grants,
+        generation: u64,
+        ssh: Option<&proto::SshAccessConfig>,
+        profile: Option<&proto::ConfinementProfile>,
+    ) -> Result<Option<ssh_grant::Update<'a>>, Status> {
+        if let Some(profile) = profile {
+            if grants.admit().is_ok() {
+                return Err(Status::failed_precondition(
+                    "disable SSH before installing confinement",
+                ));
+            }
+            if let Some((installed, current)) = &self.managed
+                && (*installed != generation || current != profile)
+            {
+                return Err(Status::failed_precondition(
+                    "sandbox profile is immutable; recreate the sandbox",
+                ));
+            }
+            return Ok(None);
+        }
+        if generation < self.access_generation {
+            return Err(Status::aborted("superseded guest configuration"));
+        }
+        self.access_generation = generation;
+        Ok(Some(grants.begin(ssh)))
+    }
+}
+
 #[tonic::async_trait]
 impl Meta for SpacedHostService {
     async fn ping(&self, _request: Request<PingRequest>) -> Result<Response<PingResponse>, Status> {
@@ -110,13 +149,34 @@ impl Meta for SpacedHostService {
         let access = config
             .access
             .ok_or_else(|| Status::invalid_argument("guest config access section is required"))?;
+        use pplx_space_spaced_guest_protocol::proto::platform::GuestSetting;
+        let confinement = config.confinement;
+        let required = if let Some(profile) = &confinement {
+            profile.validate()?;
+            if request.generation == 0
+                || access.privilege_elevation != proto::PrivilegeElevation::Disabled as i32
+                || access
+                    .ssh
+                    .as_ref()
+                    .is_some_and(|ssh| ssh.state != proto::SshAccessState::Disabled as i32)
+            {
+                return Err(Status::invalid_argument(
+                    "confinement requires a generation, disabled elevation and disabled SSH",
+                ));
+            }
+            Requirement::GuestConfig(&[GuestSetting::PrivilegeElevation, GuestSetting::Confinement])
+        } else {
+            Requirement::GuestConfig(&[GuestSetting::PrivilegeElevation])
+        };
         let privilege_elevation = access.privilege_elevation;
-        let mut update = self
-            .inner
-            .ssh_grant
-            .begin(request.generation, access.ssh.as_ref())
-            .await?;
-        let refused = update.refused().cloned();
+        let mut fence = self.inner.guest_config.lock().await;
+        let mut update = fence.begin(
+            &self.inner.ssh_grant,
+            request.generation,
+            access.ssh.as_ref(),
+            confinement.as_ref(),
+        )?;
+        let refused = update.as_ref().and_then(|update| update.refused()).cloned();
         let ssh = access.ssh.map(|ssh| {
             pplx_space_spaced_guest_protocol::proto::bridge_guest::SshAccessConfig {
                 state: if refused.is_some() {
@@ -134,16 +194,16 @@ impl Meta for SpacedHostService {
         let response = self
             .call_bridge_guest_once(
                 "bridge_guest_configure_guest",
-                Requirement::GuestConfig(&[
-                    pplx_space_spaced_guest_protocol::proto::platform::GuestSetting::PrivilegeElevation,
-                ]),
+                required,
                 BridgeGuestOperationBudget::RuntimeMetadata,
                 |mut client| {
                     let ssh = ssh.clone();
+                    let confinement = confinement.clone();
                     async move {
                         client
                             .configure_guest(BridgeGuestConfigureGuestRequest {
                                 config: Some(BridgeGuestConfig {
+                                    confinement,
                                     access: Some(BridgeGuestAccessConfig {
                                         privilege_elevation,
                                         ssh,
@@ -159,6 +219,14 @@ impl Meta for SpacedHostService {
         if response.applied_generation != generation {
             return Err(Status::aborted("guest configuration generation changed"));
         }
+        if let Some(profile) = confinement {
+            profile.verify_ack(
+                response.confinement.as_ref(),
+                generation,
+                &response.service_generation,
+            )?;
+            fence.managed = Some((generation, profile));
+        }
         if let Some(refused) = refused {
             return Err(refused);
         }
@@ -166,8 +234,13 @@ impl Meta for SpacedHostService {
             .inner
             .ssh_listening
             .load(std::sync::atomic::Ordering::Acquire)
-            && update.commit()?;
+            && update
+                .as_mut()
+                .map(ssh_grant::Update::commit)
+                .transpose()?
+                .unwrap_or(false);
         Ok(Response::new(ConfigureGuestResponse {
+            confinement: response.confinement,
             ssh_host_instance: self.inner.ssh_host_instance.to_string(),
             ssh_grant_enforced,
             applied_generation: response.applied_generation,
@@ -405,4 +478,35 @@ fn require_activity_state(
             Err(Status::invalid_argument("activity_state is required"))
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn profile_retries_neither_revoke_ssh_nor_compete_with_access_generations() {
+    let mut fence = ConfigFence::default();
+    let grants = ssh_grant::Grants::default();
+    let ssh = proto::SshAccessConfig {
+        state: proto::SshAccessState::Enabled as i32,
+        sandbox_id: uuid::Uuid::from_u128(1).to_string(),
+        user_ca_public_key: "configured".into(),
+        ..Default::default()
+    };
+    let profile = proto::ConfinementProfile::default();
+    fence
+        .begin(&grants, 1, Some(&ssh), None)
+        .unwrap()
+        .unwrap()
+        .commit()
+        .unwrap();
+    assert!(fence.begin(&grants, 7, None, Some(&profile)).is_err());
+    grants.admit().unwrap();
+    fence.begin(&grants, 2, None, None).unwrap();
+    assert!(grants.admit().is_err());
+    // Lost reply, then newer access reconciliation, then an identical retry.
+    fence.begin(&grants, 7, None, Some(&profile)).unwrap();
+    fence.begin(&grants, 9, None, None).unwrap();
+    fence.begin(&grants, 7, None, Some(&profile)).unwrap();
+    fence.managed = Some((7, profile.clone()));
+    assert!(fence.begin(&grants, 8, None, None).is_err());
+    assert!(fence.begin(&grants, 8, None, Some(&profile)).is_err());
 }

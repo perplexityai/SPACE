@@ -27,6 +27,13 @@ impl SpacedHostClient {
         &self,
         options: StartProcessOptions,
     ) -> Result<tonic::Streaming<proto::ProcessEvent>, tonic::Status> {
+        let confinement = options.confinement;
+        if let Some(limits) = confinement
+            .as_ref()
+            .and_then(|policy| policy.limits.as_ref())
+        {
+            limits.validate()?;
+        }
         let tag = options.tag.clone();
         let command = options.command;
         let cwd = options.cwd;
@@ -62,24 +69,24 @@ impl SpacedHostClient {
                 let process_id = assigned_process_id
                     .as_ref()
                     .map(|process_id| process_id.to_string());
+                let confinement = confinement.clone();
                 async move {
-                    client
-                        .start(StartRequest {
-                            command,
-                            cwd,
-                            env,
-                            user,
-                            timeout: timeout.map(proto_duration),
-                            background,
-                            idempotency_key: proto_idempotency_key(idempotency_key),
-                            tag,
-                            stdin,
-                            pty,
-                            clean_env,
-                            process_id,
-                        })
-                        .await
-                        .map(Response::into_inner)
+                    let request = StartRequest {
+                        command,
+                        cwd,
+                        env,
+                        user,
+                        timeout: timeout.map(proto_duration),
+                        background,
+                        idempotency_key: proto_idempotency_key(idempotency_key),
+                        tag,
+                        stdin,
+                        pty,
+                        clean_env,
+                        process_id,
+                        confinement,
+                    };
+                    client.start(request).await.map(Response::into_inner)
                 }
             },
         )
