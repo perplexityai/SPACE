@@ -178,6 +178,44 @@ fn one_limit_holds_for_both_files_together() {
     assert_eq!(synced.iter().count(), 2);
 }
 
+/// The first sync alone uses up the limit. Gives the verdict and the lengths of
+/// the files that were synced.
+fn first_sync_uses_the_limit(answer: io::Result<()>) -> (WitnessVerdict, Vec<u64>) {
+    let (clock, index) = (Clock::default(), file_of(2));
+    let (seen, synced) = mpsc::channel();
+    let takes = clock.clone();
+    let mut answer = Some(answer);
+    let verdict = check_when_done(
+        &clock,
+        Some(&index),
+        || {},
+        move |file| {
+            takes.advance(LONG);
+            seen.send(length(file)).unwrap();
+            answer.take().unwrap_or(Ok(()))
+        },
+    );
+    (verdict, synced.iter().collect())
+}
+
+#[test]
+fn no_sync_of_the_index_starts_after_the_limit() {
+    let (verdict, synced) = first_sync_uses_the_limit(Ok(()));
+    assert!(matches!(verdict, WitnessVerdict::NotKnown), "{verdict:?}");
+    assert_eq!(synced, [1]);
+}
+
+#[test]
+fn an_error_of_a_sync_that_used_up_the_limit_is_kept() {
+    let (verdict, synced) = first_sync_uses_the_limit(Err(io::ErrorKind::StorageFull.into()));
+    assert!(
+        matches!(&verdict, WitnessVerdict::Failed(error)
+            if error.kind() == io::ErrorKind::StorageFull),
+        "{verdict:?}"
+    );
+    assert_eq!(synced, [1]);
+}
+
 #[test]
 fn a_check_that_panics_is_failed() {
     let verdict = check_with(&file_of(1), None, LONG, |_| panic!("the sync panics"));

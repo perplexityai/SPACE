@@ -96,7 +96,7 @@ It has one deadline for the whole call. With no end of the syncs by then the
 answer is `NotKnown`, also for syncs that succeed later and are read before the
 caller gave up: the time they ended counts. The error of a sync that is read by
 then is `Failed`, also when it came after the deadline. No try to start the check and no
-sync of the first file begins after the deadline. Where a file could not be
+sync of either file begins after the deadline. Where a file could not be
 duplicated or the thread not started, the answer is `CouldNotRun` with the
 error: nothing was asked of the disk. The check logs nothing, so the caller
 does, off any path that has a limit. A sync with no end keeps its thread and its

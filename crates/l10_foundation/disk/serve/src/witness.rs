@@ -40,8 +40,8 @@ pub enum WitnessVerdict {
 /// one that did not. Anything but `Ok` means that the volume has failed.
 ///
 /// It blocks, so do not call it on a thread that serves requests. `limit` is one
-/// deadline for the whole check: no try to start it and no sync of the first
-/// file begins after it, and syncs that ended after it are not
+/// deadline for the whole check: no try to start it and no sync of either file
+/// begins after it, and syncs that ended after it are not
 /// [`WitnessVerdict::Ok`], however early their answer is read. It logs nothing,
 /// as a log call can block past any limit. The system calls of the setup have no
 /// limit of their own.
@@ -112,14 +112,8 @@ fn check_after(
         let begins = Arc::clone(&began);
         let (left, elapsed) = (left.clone(), elapsed.clone());
         spawn(Box::new(move || {
-            if let Ok((files, mut sync)) = take.recv() {
-                // A sync uses up the errors of its file, and after the
-                // deadline nobody may hear them.
-                if left().is_zero() {
-                    return;
-                }
-                begins.store(true, Ordering::SeqCst);
-                let synced = files.iter().try_for_each::<_, io::Result<()>>(&mut sync);
+            if let Ok((files, sync)) = take.recv() {
+                let synced = sync_in_turn(&files, left, &begins, sync);
                 // No one listens after the limit.
                 drop(answer.send((synced, elapsed())));
             }
@@ -152,6 +146,27 @@ fn check_after(
             WitnessVerdict::Failed(io::Error::other("the sync ended with no answer"))
         }
     }
+}
+
+/// Syncs `files` in turn until one fails or no time is `left`, and sets
+/// `began` ahead of a sync. A file left out makes the end late, so whoever
+/// judges the answer by when it came does not take it for `Ok`.
+fn sync_in_turn(
+    files: &[File],
+    left: impl Fn() -> Duration,
+    began: &AtomicBool,
+    mut sync: impl FnMut(&File) -> io::Result<()>,
+) -> io::Result<()> {
+    for file in files {
+        // A sync uses up the errors of its file, and after the deadline nobody
+        // may hear them.
+        if left().is_zero() {
+            break;
+        }
+        began.store(true, Ordering::SeqCst);
+        sync(file)?;
+    }
+    Ok(())
 }
 
 /// Tries `step` until it works or the time is up, with a `pause` after each try
