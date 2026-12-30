@@ -839,21 +839,31 @@ impl SandboxManagerService {
     /// `GuardedWake`: [`Self::wake`] for the pod named in
     /// `start_context.route_identity.pod_uid`. Only root may send it. A
     /// request without that pod UID, with `target_state` STOPPED, or with
-    /// `suspend_restore_storage_uri`, `suspend_restore_source_node` or
-    /// `expected_local_artifact_id` is refused with `InvalidArgument` before
-    /// any row or node call, and a sandbox with no row with `NotFound`.
+    /// `suspend_restore_storage_uri`, `suspend_restore_source_node`,
+    /// `expected_local_artifact_id` or `runtime_upgrade` is refused with
+    /// `InvalidArgument` before any row or node call, and a sandbox with no
+    /// row with `NotFound`.
     /// Otherwise the request runs as `Wake`. Under the wake lock it waits
     /// while a transition moves the row, a cleanup owns it or an activation
     /// is armed on it (a non-blocking one answers `WAKE_TRANSITION_WAIT` and
     /// starts nothing), then refuses a STARTED or PAUSED sandbox whose route
     /// names another pod, or none, with `FailedPrecondition` before it adopts,
-    /// resumes or starts anything, and goes on from the row it compared. The
+    /// resumes or starts anything, and goes on from the row it compared.
+    /// Start's first read, each read after a lock wait, and the read after
+    /// route adoption compare the row and its state again, and Start's claim
+    /// compares the node execution of the row Start read. When one of them,
+    /// or the resume write, finds the row moving, settled in another state or
+    /// on another node execution, the Wake reads the row again and decides
+    /// from it, or answers `WAKE_TRANSITION_WAIT` when non-blocking. The
     /// resume write compares again in its own transaction. Route adoption
     /// compares the pod UID again on the row it reads, also when it has
     /// nothing to write, and inside the adoption write's own transaction. The
-    /// row the answer is built from is compared too, except for a
-    /// non-blocking `WAKE_TRANSITION_WAIT`: another pod there is answered with
-    /// `FailedPrecondition` after the Wake's own writes, which stay. The row
+    /// row the answer is built from is compared too: a STARTED or PAUSED row
+    /// that names another pod or none, and for an answer other than a
+    /// non-blocking `WAKE_TRANSITION_WAIT` a row in any state that names
+    /// another pod, is answered with `FailedPrecondition` after the Wake's
+    /// own writes, which stay. A non-blocking `WAKE_TRANSITION_WAIT` carries
+    /// the route only when it names the requested pod. The row
     /// can still change once the answer is sent, so the caller checks the
     /// route it gets back. A handler's `Unimplemented` is answered as
     /// `FailedPrecondition` (see [`guarded_handler_status`]).
@@ -885,6 +895,11 @@ impl SandboxManagerService {
             return Err(Status::invalid_argument(
                 "GuardedWake doesn't take suspend_restore_storage_uri, \
                  suspend_restore_source_node or expected_local_artifact_id",
+            ));
+        }
+        if request.get_ref().runtime_upgrade.is_some() {
+            return Err(Status::invalid_argument(
+                "GuardedWake doesn't take runtime_upgrade",
             ));
         }
         let mut request = request;

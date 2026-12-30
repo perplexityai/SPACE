@@ -11240,6 +11240,52 @@ fn suspend_attempt_is_atomic_immutable_and_cleared_only_on_resolution() {
     );
 }
 
+/// An activation claims a row only on the node execution it was decided
+/// from. A sandbox deleted and created again under the same ID, in the same
+/// state, is on another one, so the claim is refused and writes nothing.
+#[test]
+fn an_activation_does_not_claim_a_sandbox_created_again_in_the_same_state() {
+    use state_write_fixtures::{assert_unchanged, snapshot};
+    let conn = test_conn();
+    let id = SandboxId::new().to_string();
+    let claim = |execution| {
+        begin_activation_with_route_evidence(
+            &conn,
+            &id,
+            SandboxState::Created,
+            ActivationKind::ColdStart,
+            None,
+            None,
+            ActivationRouteAdmission {
+                expected_node_execution: Some(execution),
+                ..ActivationRouteAdmission::default()
+            },
+        )
+    };
+    let execution = || get_sandbox(&conn, &id).unwrap().unwrap().node_execution_id;
+
+    insert_test_sandbox(
+        &conn,
+        TestSandboxInsert::new(&id, "again001", SandboxState::Created),
+    );
+    let decided = execution();
+    delete_sandbox(&conn, &id).unwrap();
+    insert_test_sandbox(
+        &conn,
+        TestSandboxInsert::new(&id, "again001", SandboxState::Created),
+    );
+    assert_ne!(execution(), decided);
+    let before = snapshot(&conn);
+
+    let refused = claim(decided);
+    assert!(
+        matches!(refused, Err(BeginActivationError::ExecutionChanged)),
+        "{refused:?}"
+    );
+    assert_unchanged("created again", &before, &conn);
+    assert!(claim(execution()).unwrap().is_some());
+}
+
 #[test]
 fn cleanup_and_eviction_keep_the_capture_attempt_until_physical_work_settles() {
     for completion in [
