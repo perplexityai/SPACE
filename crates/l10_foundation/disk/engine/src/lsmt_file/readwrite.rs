@@ -2406,7 +2406,10 @@ impl LSMTFile {
     /// the call fails, and the seal runs in a task of its own, which a drop of the call
     /// does not stop. A caller that has dropped the call learns which of the two it was
     /// from [`Self::sync_for_undo`] on this object: it waits for the task and then answers
-    /// that the file is sealed, or it succeeds and nothing was changed. After a seal that
+    /// that the file is sealed, or it succeeds and nothing was changed. That the file is
+    /// sealed does not say whether a `sync` of the seal failed: the caller then calls `sync`
+    /// on this object. Where that fails, the rule of [`SealSyncError`] holds: the caller
+    /// makes no undo and records no layer. After a seal that
     /// ran, [`open_file_ro`](super::stack::open_file_ro) on the data file opens a layer only
     /// where the whole end of the file is there; the digest of a dropped call is lost.
     /// Where the process dies during the seal, the data file can hold nothing of it, a part
@@ -2932,7 +2935,9 @@ impl LSMTFile {
     /// [`crate::lsmt_file::stack_files`] puts the one on the other. It checks the parent
     /// that each layer names, from the write file down. So the caller creates each write file
     /// with `parent_uuid` set to the uuid of the top lower file: a write file that names no
-    /// parent or another one is refused.
+    /// parent or another one is refused. A stack that was made with
+    /// [`crate::lsmt_file::stack_files_unchecked`] is made again with that call, and only
+    /// where the caller knows by its own record that the layers belong together.
     ///
     /// An error of the kind [`SealedNotReopened`](crate::lsmt_file::error::FileErrorKind::SealedNotReopened) says that the seal ended
     /// well: the data file is a whole layer, and only what came after the seal failed.
@@ -2941,8 +2946,9 @@ impl LSMTFile {
     /// writes in flight or a `sync`, changes nothing, and the call can be made again.
     /// After those waits the seal runs in its own task, which a drop does not stop.
     /// [`Self::sync_for_undo`] on this object tells which of the two it was, as for
-    /// [`Self::close_seal`]. With no record that says that the file is sealed, do not use
-    /// it as a layer: take the seal off as above.
+    /// [`Self::close_seal`], and where the file is sealed, `sync` on this object comes next,
+    /// as there: where it fails, make no undo. With no record that says that the file is
+    /// sealed, do not use it as a layer: take the seal off as above.
     ///
     /// The data file is on the disk when the call gives `Ok`, as for `close_seal`. This
     /// object still answers reads after the call.
