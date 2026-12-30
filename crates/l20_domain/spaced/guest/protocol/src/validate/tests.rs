@@ -130,11 +130,15 @@ fn mount_of(entries: Vec<VolumeMountEntry>) -> MountVolumeRequest {
         volume_id: VOLUME_ID.to_string(),
         counter: COUNTER,
         entries,
+        time_left: None,
     }
 }
 
 fn check_of(entries: Vec<VolumeMountEntry>) -> CheckVolumeMountRequest {
-    CheckVolumeMountRequest { entries }
+    CheckVolumeMountRequest {
+        entries,
+        time_left: None,
+    }
 }
 
 fn mount_refusal(request: MountVolumeRequest) -> (Option<VolumeFailure>, Status) {
@@ -562,6 +566,44 @@ fn the_longest_volume_id_and_the_largest_counter_pass() {
     assert_eq!(mount.claim().counter(), u64::MAX);
 }
 
+/// The time a mount may wait is the caller's to set or to leave out. A time
+/// that is given is one that can run: each positive duration passes as it
+/// is, up to the longest the wire carries, and a time that is zero, negative
+/// or no duration is refused with its own reason before the guest is asked.
+#[test]
+fn a_mount_carries_the_time_it_may_wait_and_a_time_that_cannot_run_is_refused() {
+    let time_left = |seconds, nanos| MountVolumeRequest {
+        time_left: Some(prost_types::Duration { seconds, nanos }),
+        ..mount_request()
+    };
+
+    let no_limit = validate_mount_volume(mount_request()).unwrap();
+    assert_eq!(no_limit.time_left(), None);
+    for (seconds, nanos, time) in [
+        (0, 1, Duration::from_nanos(1)),
+        (1, 500_000_000, Duration::from_millis(1500)),
+        (
+            i64::MAX,
+            999_999_999,
+            Duration::new(i64::MAX.unsigned_abs(), 999_999_999),
+        ),
+    ] {
+        let mount = validate_mount_volume(time_left(seconds, nanos)).unwrap();
+        assert_eq!(mount.time_left(), Some(time));
+    }
+
+    for (name, seconds, nanos) in [
+        ("zero", 0, 0),
+        ("negative seconds", -1, 0),
+        ("negative nanoseconds", 1, -1),
+        ("a second of nanoseconds", 1, 1_000_000_000),
+    ] {
+        let (failure, status) = mount_refusal(time_left(seconds, nanos));
+        assert_eq!(failure, Some(VolumeFailure::TimeLeftInvalid), "{name}");
+        assert_eq!(status.code(), tonic::Code::InvalidArgument, "{name}");
+    }
+}
+
 /// Each row has one bad path or subpath. The check refuses it with the
 /// reason, code and words a mount request with the same value gets.
 #[test]
@@ -655,6 +697,56 @@ fn unmount_request() -> UnmountVolumeRequest {
         slot: 3,
         volume_id: VOLUME_ID.to_string(),
         counter: COUNTER,
+        time_left: None,
+    }
+}
+
+/// A check and an unmount carry the time they may wait as a mount does, and
+/// refuse the times that a mount refuses, with the same reason.
+#[test]
+fn a_check_and_an_unmount_carry_the_time_they_may_wait_as_a_mount_does() {
+    let time = |seconds, nanos| Some(prost_types::Duration { seconds, nanos });
+    let check = |time_left| {
+        validate_check_volume_mount(CheckVolumeMountRequest {
+            time_left,
+            ..check_of(vec![entry("/data")])
+        })
+        .map(|check| check.time_left())
+    };
+    let unmount = |time_left| {
+        validate_unmount_volume(UnmountVolumeRequest {
+            time_left,
+            ..unmount_request()
+        })
+        .map(|unmount| unmount.time_left())
+    };
+
+    assert_eq!(check(None).unwrap(), None);
+    assert_eq!(unmount(None).unwrap(), None);
+    let longest = Duration::new(i64::MAX.unsigned_abs(), 999_999_999);
+    for (seconds, nanos, expected) in [
+        (0, 1, Duration::from_nanos(1)),
+        (i64::MAX, 999_999_999, longest),
+    ] {
+        assert_eq!(check(time(seconds, nanos)).unwrap(), Some(expected));
+        assert_eq!(unmount(time(seconds, nanos)).unwrap(), Some(expected));
+    }
+
+    for (name, seconds, nanos) in [
+        ("zero", 0, 0),
+        ("negative seconds", -1, 0),
+        ("negative nanoseconds", 1, -1),
+        ("a second of nanoseconds", 1, 1_000_000_000),
+    ] {
+        let refusals = [
+            check(time(seconds, nanos)).expect_err("a check"),
+            unmount(time(seconds, nanos)).expect_err("an unmount"),
+        ];
+        for status in refusals {
+            let failure = VolumeFailure::from_status(&status);
+            assert_eq!(failure, Some(VolumeFailure::TimeLeftInvalid), "{name}");
+            assert_eq!(status.code(), tonic::Code::InvalidArgument, "{name}");
+        }
     }
 }
 

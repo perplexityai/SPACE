@@ -143,6 +143,9 @@ pub enum VolumeFailure {
     VolumeIdInvalid,
     /// The counter is missing or zero.
     CounterInvalid,
+    /// The time a call may wait for its turn is zero, negative or no
+    /// duration.
+    TimeLeftInvalid,
     /// The host did not say what is in the slot. Nothing changed in the
     /// guest; the same call may be sent again.
     SlotUnconfirmed,
@@ -173,6 +176,12 @@ pub enum VolumeFailure {
     DeviceNotFound,
     /// The slot's device does not carry the file system the request names.
     FilesystemMismatch,
+    /// The time the caller gave a call ended before the call had its turn:
+    /// it waited for the call in progress of its slot, for the host's answer
+    /// or for the call that changed the guest. This call read nothing of the
+    /// guest and changed nothing in it: it mounted nothing and took nothing
+    /// off.
+    DeadlineExceeded,
     /// The mount itself failed. What is left in the guest is in
     /// [`VolumeMountAftermath`].
     MountFailed,
@@ -185,7 +194,7 @@ pub enum VolumeFailure {
 }
 
 impl VolumeFailure {
-    pub const ALL: [Self; 24] = [
+    pub const ALL: [Self; 26] = [
         Self::EntriesInvalid,
         Self::EntriesUnsupported,
         Self::AccessInvalid,
@@ -196,6 +205,7 @@ impl VolumeFailure {
         Self::FilesystemUuidInvalid,
         Self::VolumeIdInvalid,
         Self::CounterInvalid,
+        Self::TimeLeftInvalid,
         Self::SlotUnconfirmed,
         Self::SlotMismatch,
         Self::SlotLeaving,
@@ -207,6 +217,7 @@ impl VolumeFailure {
         Self::DefaultUserNotFound,
         Self::DeviceNotFound,
         Self::FilesystemMismatch,
+        Self::DeadlineExceeded,
         Self::MountFailed,
         Self::UnmountBusy,
         Self::UnmountFailed,
@@ -225,6 +236,7 @@ impl VolumeFailure {
             Self::FilesystemUuidInvalid => "volume-filesystem-uuid-invalid",
             Self::VolumeIdInvalid => "volume-id-invalid",
             Self::CounterInvalid => "volume-counter-invalid",
+            Self::TimeLeftInvalid => "volume-time-left-invalid",
             Self::SlotUnconfirmed => "volume-slot-unconfirmed",
             Self::SlotMismatch => "volume-slot-mismatch",
             Self::SlotLeaving => "volume-slot-leaving",
@@ -236,6 +248,7 @@ impl VolumeFailure {
             Self::DefaultUserNotFound => "volume-default-user-not-found",
             Self::DeviceNotFound => "volume-device-not-found",
             Self::FilesystemMismatch => "volume-filesystem-mismatch",
+            Self::DeadlineExceeded => "volume-deadline-exceeded",
             Self::MountFailed => "volume-mount-failed",
             Self::UnmountBusy => "volume-unmount-busy",
             Self::UnmountFailed => "volume-unmount-failed",
@@ -245,7 +258,8 @@ impl VolumeFailure {
     /// A request this guest cannot take is INVALID_ARGUMENT, a guest state that
     /// refuses the request is FAILED_PRECONDITION, and a failed system call is
     /// INTERNAL. A call the host did not confirm is ABORTED: it is the one
-    /// answer that asks for the same call again.
+    /// answer that asks for the same call again. A mount whose time ended
+    /// before its turn is DEADLINE_EXCEEDED.
     pub fn code(self) -> Code {
         match self {
             Self::EntriesInvalid
@@ -257,7 +271,8 @@ impl VolumeFailure {
             | Self::SubpathInvalid
             | Self::FilesystemUuidInvalid
             | Self::VolumeIdInvalid
-            | Self::CounterInvalid => Code::InvalidArgument,
+            | Self::CounterInvalid
+            | Self::TimeLeftInvalid => Code::InvalidArgument,
             Self::SlotUnconfirmed => Code::Aborted,
             Self::SlotMismatch
             | Self::SlotLeaving
@@ -270,6 +285,7 @@ impl VolumeFailure {
             | Self::DeviceNotFound
             | Self::FilesystemMismatch
             | Self::UnmountBusy => Code::FailedPrecondition,
+            Self::DeadlineExceeded => Code::DeadlineExceeded,
             Self::MountFailed | Self::UnmountFailed => Code::Internal,
         }
     }

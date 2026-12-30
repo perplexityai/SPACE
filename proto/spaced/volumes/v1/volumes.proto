@@ -1,6 +1,8 @@
 syntax = "proto3";
 package space.spaced.volumes.v1;
 
+import "google/protobuf/duration.proto";
+
 // Payloads for mounting the block device of a disk slot at a guest path, for
 // unmounting it, and for checking a mount path before a disk is there. Hops
 // forward them unchanged to the guest service.
@@ -64,6 +66,17 @@ message MountVolumeRequest {
   // refused with `volume-paths-mismatch`, and nothing is mounted or taken
   // off.
   repeated VolumeMountEntry entries = 8;
+  // How long the call may wait for its turn, counted by the guest's own
+  // clock from the start of its work on the call. A mount waits for the call
+  // in progress of its slot, for the host's answer about the slot, and for
+  // the call that changes the guest at that time. The guest does not wait
+  // for the host past this time. A mount whose time ends
+  // before it has its turn fails with `volume-deadline-exceeded`: it mounted
+  // nothing and changed nothing. A mount that has its turn runs to its end,
+  // also past this time, and answers what it did. Without the field the
+  // waits have no limit. A time that is zero or negative is refused with
+  // `volume-time-left-invalid`.
+  optional google.protobuf.Duration time_left = 9;
 }
 message MountVolumeResponse {}
 
@@ -80,6 +93,12 @@ message CheckVolumeMountRequest {
   // path passes when nothing is there, or an empty directory that is not a
   // mount point.
   repeated VolumeMountEntry entries = 3;
+  // How long the call may wait for its turn, as `time_left` of a mount
+  // request. A check waits for the call that changes the guest at that time.
+  // A check whose time ends before it has its turn fails with
+  // `volume-deadline-exceeded`: it read nothing of the guest's mounts and
+  // paths. A check that reads them runs to its end, also past this time.
+  optional google.protobuf.Duration time_left = 4;
 }
 message CheckVolumeMountResponse {
   // The guest's default user: the user a process runs as when its start names
@@ -112,6 +131,12 @@ message UnmountVolumeRequest {
   string volume_id = 3;
   // The counter value of the volume that this call carries. Never zero.
   uint64 counter = 4;
+  // How long the call may wait for its turn, as `time_left` of a mount
+  // request. An unmount waits as a mount does. An unmount whose time ends
+  // before it has its turn fails with `volume-deadline-exceeded`: it took
+  // nothing off and changed nothing. An unmount that has its turn runs to
+  // its end, also past this time, and answers what it did.
+  optional google.protobuf.Duration time_left = 5;
 }
 message UnmountVolumeResponse {}
 

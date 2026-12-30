@@ -121,3 +121,28 @@ async fn closed_pinned_connection_is_not_leased_when_reconnect_fails() -> anyhow
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn an_invalidation_cut_while_it_waits_is_done_by_the_next() -> anyhow::Result<()> {
+    let lazy = LazyClient::new();
+    let lease = lazy
+        .get_or_connect_with_generation(|| async { Ok::<_, anyhow::Error>(1) })
+        .await?;
+    let failed = FailedGeneration::default();
+    failed.set(lease.generation());
+
+    let held = lazy.client.lock().await;
+    tokio::select! {
+        biased;
+        () = failed.invalidate(&lazy) => panic!("the channel was not held"),
+        () = std::future::ready(()) => {}
+    }
+    drop(held);
+    failed.invalidate(&lazy).await;
+
+    let next = lazy
+        .get_or_connect::<anyhow::Error, _, _>(|| async { Ok(2) })
+        .await?;
+    assert_eq!(next, 2);
+    Ok(())
+}
