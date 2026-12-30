@@ -389,8 +389,39 @@ fn a_failure_that_cannot_be_stored_removes_the_word_of_an_open_check() {
     end_run_mark_check(&path, 7, "made-up-boot", check, CheckProof::UpToProgramEnd).unwrap_err();
 }
 
+/// Root writes and removes whatever a mode says, and CI runs as root. As root
+/// this runs the calling test again as another user, checks that it passed and
+/// answers true: the caller then returns.
+fn ran_as_another_user() -> bool {
+    use std::os::unix::process::CommandExt as _;
+
+    // The owner of this entry is the effective user.
+    if fs::metadata("/proc/self").unwrap().uid() != 0 {
+        return false;
+    }
+    let thread = std::thread::current();
+    let name = thread.name().unwrap();
+    let mut command = std::process::Command::new("/proc/self/exe");
+    command.args(["--exact", name]).uid(65534).gid(65534);
+    // That user may be kept out of the temporary directory of root.
+    command.env("TMPDIR", "/tmp");
+    let (_, output) =
+        pplx_space_test_env::run_command(&mut command, Duration::from_secs(60)).unwrap();
+    let said = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && said.contains("test result: ok. 1 passed;"),
+        "{name} as another user: {}\n{said}\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    true
+}
+
 #[test]
 fn only_the_held_word_that_does_not_read_failed_is_removed() {
+    if ran_as_another_user() {
+        return;
+    }
     let (temp, path, mark) = made();
     let held = File::open(&path).unwrap();
     drop(RunMark::create(&path, 8, "made-up-boot", &path.with_extension("opened")).unwrap());
@@ -416,6 +447,9 @@ static NOT_REMOVED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
 #[test]
 fn a_word_that_cannot_be_removed_is_reported() {
+    if ran_as_another_user() {
+        return;
+    }
     let (temp, path, mark) = made();
     mark.report_to(|path, trouble| {
         if matches!(trouble, WordTrouble::NotRemoved(_)) {
@@ -865,6 +899,9 @@ fn a_word_whose_file_is_held_is_not_passed_on_later() {
 #[test]
 fn a_word_that_takes_no_write_and_cannot_be_removed_is_cut() {
     use std::os::unix::fs::PermissionsExt as _;
+    if ran_as_another_user() {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("word");
     drop(RunMark::create(&path, 1, "boot", &dir.path().join("opened")).unwrap());
@@ -919,6 +956,9 @@ fn a_wait_for_the_lock_of_the_word_ends_and_writes_nothing_later() {
 #[test]
 fn a_word_that_takes_no_write_removal_or_cut_is_left() {
     use std::os::unix::fs::PermissionsExt as _;
+    if ran_as_another_user() {
+        return;
+    }
     let (temp, path, mark) = made();
     drop(mark);
     let held = File::open(&path).unwrap();
