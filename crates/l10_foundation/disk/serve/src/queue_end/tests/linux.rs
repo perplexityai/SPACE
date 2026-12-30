@@ -1,0 +1,344 @@
+//! The wait for the stop of a device, and what its errors say.
+
+use std::time::Duration;
+
+use pplx_space_ublk_transport::{
+    CtrlError, CtrlOp, DevError, Geometry, ServeFailure, ServeFailureKind,
+};
+
+use super::super::{AwaitStop, DeviceCall, end_process_if_device_stands, wait_within};
+use super::*;
+
+/// Two queues that do not end and a delete of the test's choosing.
+struct Stops<F>(TwoQueues, F);
+
+impl<F> QueueEnds for Stops<F> {
+    async fn next_queue_end(&mut self) -> Option<EndedQueue> {
+        self.0.next_queue_end().await
+    }
+}
+
+impl<F: Future<Output = Result<(), DevError>>> AwaitStop for Stops<F> {
+    async fn stopped(self) -> Result<(), DevError> {
+        self.1.await
+    }
+}
+
+fn failure() -> ServeFailure {
+    ServeFailure {
+        qid: 0,
+        tag: None,
+        kind: ServeFailureKind::Panic,
+        cause: "stand-in".to_owned(),
+    }
+}
+
+/// Stops a device whose delete gives `error`, in a runtime of its own.
+fn stop_with(error: DevError) {
+    let (device, _ends) = two_queues();
+    let device = ServingDevice::new(Stops(device, std::future::ready(Err(error))));
+    run(device.stop());
+}
+
+#[test]
+fn a_wait_for_the_stop_with_no_end_ends_the_process() {
+    if !is_child() {
+        return assert_ended_for(
+            "linux::a_wait_for_the_stop_with_no_end_ends_the_process",
+            "had no end",
+        );
+    }
+    let (device, _ends) = two_queues();
+    let device = Stops(device, std::future::pending());
+    let limit = Duration::from_millis(200);
+    let _ = run(async { tokio::time::timeout(limit * 10, wait_within(device, limit)).await });
+}
+
+#[test]
+fn a_wait_for_the_stop_that_blocks_its_thread_ends_the_process() {
+    if !is_child() {
+        return assert_ended_for(
+            "linux::a_wait_for_the_stop_that_blocks_its_thread_ends_the_process",
+            "had no end",
+        );
+    }
+    let (device, _ends) = two_queues();
+    let device = Stops(device, async {
+        std::thread::sleep(Duration::from_secs(2));
+        Ok(())
+    });
+    run(wait_within(device, Duration::from_millis(200)));
+}
+
+#[test]
+fn a_stop_that_comes_in_time_is_not_ended_later() {
+    let limit = Duration::from_millis(100);
+    if !is_child() {
+        let (code, stderr) = in_child("linux::a_stop_that_comes_in_time_is_not_ended_later");
+        assert_eq!(code, Some(0), "{stderr}");
+        return;
+    }
+    let (device, _ends) = two_queues();
+    let device = Stops(device, std::future::ready(Ok(())));
+    run(wait_within(device, limit));
+    std::thread::sleep(limit * 3);
+}
+
+#[test]
+fn a_recovered_device_that_still_stands_ends_the_process() {
+    if !is_child() {
+        return assert_ended_for(
+            "linux::a_recovered_device_that_still_stands_ends_the_process",
+            "still stands",
+        );
+    }
+    stop_with(DevError::RecoveredAfterFailure(failure()));
+}
+
+#[test]
+fn an_end_of_a_start_that_is_not_known_ends_the_process() {
+    if !is_child() {
+        return assert_ended_for(
+            "linux::an_end_of_a_start_that_is_not_known_ends_the_process",
+            "still stands",
+        );
+    }
+    stop_with(DevError::EndNotKnown {
+        failure: failure(),
+        state: None,
+    });
+}
+
+#[test]
+fn a_command_not_sent_after_an_unknown_end_ends_the_process() {
+    if !is_child() {
+        return assert_ended_for(
+            "linux::a_command_not_sent_after_an_unknown_end_ends_the_process",
+            "still stands",
+        );
+    }
+    stop_with(DevError::Ctrl(CtrlError::EndNotKnown {
+        op: CtrlOp::StopDev,
+    }));
+}
+
+#[test]
+fn a_device_still_served_at_the_limit_ends_the_process() {
+    if !is_child() {
+        return assert_ended_for(
+            "linux::a_device_still_served_at_the_limit_ends_the_process",
+            "still stands",
+        );
+    }
+    stop_with(DevError::StillServed { dev_id: 1 });
+}
+
+#[test]
+fn any_other_error_of_the_wait_ends_the_process_too() {
+    if !is_child() {
+        return assert_ended_for(
+            "linux::any_other_error_of_the_wait_ends_the_process_too",
+            "still stands",
+        );
+    }
+    stop_with(DevError::NoTarget);
+}
+
+fn open_cdev() -> DevError {
+    DevError::OpenCdev {
+        path: "/nonexistent".into(),
+        attempts: 1,
+        source: std::io::ErrorKind::NotFound.into(),
+    }
+}
+
+fn geometry() -> Geometry {
+    Geometry {
+        dev_sectors: 8,
+        logical_bs_shift: 9,
+        physical_bs_shift: 12,
+        attrs: 0,
+    }
+}
+
+fn served_after_failure() -> DevError {
+    DevError::ServedAfterFailure { failure: failure() }
+}
+
+/// The names of the variants of [`DevError`]. A new one does not compile until
+/// it is listed here, and the sweep below then wants a case for it.
+macro_rules! dev_errors {
+    ($($variant:ident),+ $(,)?) => {
+        const DEV_ERRORS: &[&str] = &[$(stringify!($variant)),+];
+
+        fn variant(error: &DevError) -> &'static str {
+            match error {
+                $(DevError::$variant { .. } => stringify!($variant),)+
+            }
+        }
+    };
+}
+
+dev_errors!(
+    WritableWithoutLock,
+    IoUringWrites,
+    NoWritesUnderLock,
+    NotKnownAtLimit,
+    IdInUse,
+    Ctrl,
+    NoTarget,
+    OpenCdev,
+    CdevNotDeleted,
+    NotDead,
+    ServeFailed,
+    ServedAfterFailure,
+    RecoveredAfterFailure,
+    EndNotKnown,
+    EarlierEndNotKnown,
+    EarlierFailureTold,
+    LockBusy,
+    UnaskedFlags,
+    EndsHere,
+    WorkersSpawned,
+    StillServed,
+    NotQuiesced,
+    SpawnWorker,
+    NoUserRecovery,
+    OtherOwner,
+    NoOwnerTag,
+    OwnerNotRead,
+    NothingToRecover,
+    GeometryMismatch,
+);
+
+/// A call, its error and whether the device still stands after it.
+fn mapped_cases() -> Vec<(DeviceCall, DevError, bool)> {
+    use DeviceCall::{Build, Recover, Start};
+    let ctrl = || {
+        DevError::Ctrl(CtrlError::WorkerNotKnown {
+            op: CtrlOp::StartDev,
+        })
+    };
+    vec![
+        (Build, open_cdev(), false),
+        (Build, DevError::NoTarget, false),
+        (Start, served_after_failure(), true),
+        (Start, ctrl(), true),
+        (Start, DevError::ServeFailed(failure()), true),
+        (
+            Start,
+            DevError::SpawnWorker {
+                qid: 0,
+                source: std::io::ErrorKind::OutOfMemory.into(),
+            },
+            true,
+        ),
+        (Build, DevError::IdInUse { dev_id: 1 }, true),
+        (
+            Build,
+            DevError::CdevNotDeleted {
+                path: "/nonexistent".into(),
+                attempts: 1,
+                source: std::io::ErrorKind::NotFound.into(),
+                delete: CtrlError::WorkerNotKnown { op: CtrlOp::DelDev },
+            },
+            true,
+        ),
+        (Recover, open_cdev(), true),
+        (Recover, ctrl(), true),
+        (Recover, DevError::NothingToRecover { dev_id: 1 }, true),
+        (Start, DevError::EarlierEndNotKnown { dev_id: 1 }, true),
+        (Recover, DevError::EarlierEndNotKnown { dev_id: 1 }, true),
+        (Start, DevError::WritableWithoutLock { dev_id: 1 }, true),
+        (Start, DevError::IoUringWrites { dev_id: 1 }, true),
+        (Start, DevError::NoWritesUnderLock { dev_id: 1 }, true),
+        (Recover, DevError::NotKnownAtLimit { dev_id: 1 }, true),
+        (Recover, DevError::NotDead { state: 1 }, true),
+        (Recover, DevError::RecoveredAfterFailure(failure()), true),
+        (
+            Start,
+            DevError::EndNotKnown {
+                failure: failure(),
+                state: None,
+            },
+            true,
+        ),
+        (Start, DevError::EarlierFailureTold { dev_id: 1 }, true),
+        (Start, DevError::LockBusy { dev_id: 1 }, true),
+        (
+            Recover,
+            DevError::UnaskedFlags {
+                dev_id: 1,
+                flags: "stand-in".to_owned(),
+            },
+            true,
+        ),
+        (Start, DevError::EndsHere { dev_id: 1 }, true),
+        (Start, DevError::WorkersSpawned, true),
+        (Start, DevError::StillServed { dev_id: 1 }, true),
+        (Recover, DevError::NotQuiesced { state: 1 }, true),
+        (
+            Recover,
+            DevError::NoUserRecovery {
+                dev_id: 1,
+                flags: 0,
+            },
+            true,
+        ),
+        (
+            Recover,
+            DevError::OtherOwner {
+                dev_id: 1,
+                expected: 2,
+                found: 3,
+            },
+            true,
+        ),
+        (Recover, DevError::NoOwnerTag { dev_id: 1 }, true),
+        (
+            Recover,
+            DevError::OwnerNotRead {
+                dev_id: 1,
+                source: CtrlError::WorkerNotKnown {
+                    op: CtrlOp::GetDevInfo,
+                },
+            },
+            true,
+        ),
+        (
+            Recover,
+            DevError::GeometryMismatch {
+                dev_id: 1,
+                kernel: geometry(),
+                target: geometry(),
+            },
+            true,
+        ),
+    ]
+}
+
+#[test]
+fn every_error_but_a_few_says_that_the_device_still_stands() {
+    let name = "linux::every_error_but_a_few_says_that_the_device_still_stands";
+    if let Ok(case) = std::env::var(CHILD) {
+        let case: usize = case.parse().expect("a case number");
+        let (call, error, _) = mapped_cases().swap_remove(case);
+        end_process_if_device_stands(call, &error);
+        return;
+    }
+    let cases = mapped_cases();
+    for name in DEV_ERRORS {
+        let listed = cases.iter().any(|(_, error, _)| variant(error) == *name);
+        assert!(listed, "no case for {name}");
+    }
+    let wrong: Vec<String> = mapped_cases()
+        .iter()
+        .enumerate()
+        .filter_map(|(case, (call, error, stands))| {
+            let (code, _) = in_child_with(name, &case.to_string());
+            let expected = Some(if *stands { 75 } else { 0 });
+            (code != expected).then(|| format!("{call:?}: {error:?}: {code:?}"))
+        })
+        .collect();
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}

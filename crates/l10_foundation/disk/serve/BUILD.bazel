@@ -32,6 +32,7 @@ space_rust_test(
         "src/lib.rs",
         "src/queue_end.rs",
         "src/queue_end/tests.rs",
+        "src/queue_end/tests/linux.rs",
         "src/volume.rs",
         "src/volume/tests.rs",
         "src/witness.rs",

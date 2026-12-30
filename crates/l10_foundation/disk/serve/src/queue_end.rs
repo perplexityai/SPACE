@@ -136,6 +136,9 @@ impl<Q: QueueEnds + AwaitStop> ServingDevice<Q> {
     /// The asked stop: [`Self::into_stopping`], then the wait, within
     /// [`STOP_LIMIT`], for another process to stop the device. It returns only
     /// when the device is stopped. That process deletes it after this one ends.
+    ///
+    /// Dropping this future before it returns gives up the limit. The owner
+    /// must then end the process.
     pub async fn stop(self) {
         wait_within(self.into_stopping().await, STOP_LIMIT).await;
     }

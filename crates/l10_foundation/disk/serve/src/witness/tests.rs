@@ -124,17 +124,34 @@ fn a_check_that_panics_before_its_first_sync_could_not_run() {
     );
 }
 
+/// Set in the process that may lower its limit of threads.
+const ALONE: &str = "PPLX_SPACE_TEST_ALONE";
+
 /// Runs the test `name` in a process of its own, where it may lower the limit
-/// of threads of the user. The system does not hold root to that limit.
+/// of threads of the user. The system does not hold root to that limit, so
+/// root runs it as another user.
 fn alone(name: &str) {
-    let ran = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([name, "--exact", "--ignored", "--nocapture"])
-        .output()
-        .unwrap();
+    use std::os::unix::process::CommandExt as _;
+
+    // Reached through `/proc`, whatever the folders above the binary allow.
+    let binary = if cfg!(target_os = "linux") {
+        "/proc/self/exe".into()
+    } else {
+        std::env::current_exe().unwrap()
+    };
+    let mut command = std::process::Command::new(binary);
+    command
+        .args([name, "--exact", "--nocapture"])
+        .env(ALONE, "1");
+    if rustix::process::geteuid().is_root() {
+        // That user may be kept out of the temporary directory of root.
+        command.uid(65534).gid(65534).env("TMPDIR", "/tmp");
+    }
+    let ran = command.output().unwrap();
     let said = String::from_utf8_lossy(&ran.stdout);
     let why = String::from_utf8_lossy(&ran.stderr);
     assert!(ran.status.success(), "{said}{why}");
-    assert!(said.contains("1 passed"), "{said}");
+    assert!(said.contains("test result: ok. 1 passed;"), "{said}{why}");
 }
 
 /// The system gives this process no more threads until the soft limit is
@@ -150,10 +167,11 @@ fn give_no_more_threads() -> Rlimit {
 }
 
 #[test]
-#[ignore = "a_check_that_gets_no_thread_is_made_when_one_is_given runs it"]
-fn no_thread_for_a_while() {
+fn a_check_that_gets_no_thread_is_made_when_one_is_given() {
+    if std::env::var_os(ALONE).is_none() {
+        return alone("witness::tests::a_check_that_gets_no_thread_is_made_when_one_is_given");
+    }
     let file = file_of(1);
-    let limited = !is_root();
     // Made before the limit: it raises it again.
     let (lower, lowered) = std::sync::mpsc::channel::<Rlimit>();
     let raise = std::thread::spawn(move || {
@@ -162,19 +180,10 @@ fn no_thread_for_a_while() {
         setrlimit(Resource::Nproc, before).unwrap();
     });
     lower.send(give_no_more_threads()).unwrap();
-    assert_eq!(std::thread::Builder::new().spawn(|| ()).is_err(), limited);
+    assert!(std::thread::Builder::new().spawn(|| ()).is_err());
 
     let verdict = check_with(&file, None, LONG, File::sync_data);
 
     assert!(matches!(verdict, WitnessVerdict::Ok), "{verdict:?}");
     raise.join().unwrap();
-}
-
-#[test]
-fn a_check_that_gets_no_thread_is_made_when_one_is_given() {
-    alone("witness::tests::no_thread_for_a_while");
-}
-
-fn is_root() -> bool {
-    rustix::process::geteuid().is_root()
 }
