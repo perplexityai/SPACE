@@ -73,6 +73,26 @@ impl SandboxManager for SandboxManagerService {
         SandboxManagerService::start(self, request).await
     }
 
+    async fn guarded_create(
+        &self,
+        request: Request<CreateRequest>,
+    ) -> Result<Response<CreateResponse>, Status> {
+        if let Some(sandbox_id) = request.get_ref().sandbox_id.as_deref() {
+            record_entry_sandbox_id(sandbox_id);
+        }
+        let response = SandboxManagerService::guarded_create(self, request).await?;
+        record_entry_sandbox_id(&response.get_ref().sandbox_id);
+        Ok(response)
+    }
+
+    async fn guarded_start(
+        &self,
+        request: Request<StartRequest>,
+    ) -> Result<Response<StartResponse>, Status> {
+        record_entry_sandbox_id(&request.get_ref().sandbox_id);
+        SandboxManagerService::guarded_start(self, request).await
+    }
+
     async fn stop(&self, request: Request<StopRequest>) -> Result<Response<StopResponse>, Status> {
         record_entry_sandbox_id(&request.get_ref().sandbox_id);
         SandboxManagerService::stop(self, request).await

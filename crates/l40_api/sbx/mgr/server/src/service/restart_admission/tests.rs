@@ -58,6 +58,8 @@ async fn stats_is_served_while_lifecycle_writers_hold_every_slot() {
     let mut statuses = Vec::new();
     for path in [
         "/space.sandbox.manager.v1.SandboxManager/Create",
+        "/space.sandbox.manager.v1.SandboxManager/GuardedCreate",
+        "/space.sandbox.manager.v1.SandboxManager/GuardedStart",
         "/space.sandbox.manager.v1.SandboxManager/Stats",
     ] {
         let response = service
@@ -73,7 +75,15 @@ async fn stats_is_served_while_lifecycle_writers_hold_every_slot() {
     }
     // A lifecycle call gets RESOURCE_EXHAUSTED; a stats poll still reaches
     // its handler.
-    assert_eq!(statuses, [Some("8".to_string()), None]);
+    assert_eq!(
+        statuses,
+        [
+            Some("8".to_string()),
+            Some("8".to_string()),
+            Some("8".to_string()),
+            None
+        ]
+    );
 }
 
 #[tokio::test]
