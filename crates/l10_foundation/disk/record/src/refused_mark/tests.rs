@@ -44,3 +44,34 @@ fn a_mark_that_cannot_be_trusted_is_not_known_and_a_note_fails_the_word() {
         fs::remove_file(temp.path().join("v.run-mark")).unwrap();
     }
 }
+
+#[test]
+fn a_noted_flag_is_not_acknowledged_once_the_file_left_its_name() {
+    let temp = tempfile::tempdir().unwrap();
+    let (path, word) = (temp.path().join("v.refused-mark"), word(temp.path()));
+    let mark = RefusedMark::open(&path, "boot", false, Arc::clone(&word));
+    assert!(mark.note_room());
+    fs::remove_file(&path).unwrap();
+    assert!(!mark.note_room());
+    assert!(word.has_failed());
+}
+
+#[test]
+fn a_flag_that_one_handle_stored_stays_when_another_stores_its_own() {
+    type Note = fn(&RefusedMark) -> bool;
+    let orders: [[Note; 2]; 2] = [
+        [RefusedMark::note_room, RefusedMark::note_serve],
+        [RefusedMark::note_serve, RefusedMark::note_room],
+    ];
+    for [first, second] in orders {
+        let temp = tempfile::tempdir().unwrap();
+        let (path, word) = (temp.path().join("v.refused-mark"), word(temp.path()));
+        let one = RefusedMark::open(&path, "boot", false, Arc::clone(&word));
+        let other = RefusedMark::open(&path, "boot", true, Arc::clone(&word));
+        assert!(first(&one));
+        assert!(second(&other));
+        let next = RefusedMark::open(&path, "boot", true, word);
+        assert_eq!(next.refused_for_room(), Some(true));
+        assert_eq!(next.serve_failed(), Some(true));
+    }
+}

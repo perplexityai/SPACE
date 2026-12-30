@@ -724,9 +724,9 @@ fn an_end_mark_is_readable_by_the_group() {
     let directory = tempfile::tempdir().unwrap();
     let end = directory.path().join(END_DIR);
     std::fs::create_dir(&end).unwrap();
-    let pending = end.join(format!("{END_MARK_FILE}.pending"));
-    std::fs::write(&pending, b"").unwrap();
-    std::fs::set_permissions(&pending, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let left = end.join(END_MARK_FILE);
+    std::fs::write(&left, b"").unwrap();
+    std::fs::set_permissions(&left, std::fs::Permissions::from_mode(0o600)).unwrap();
     let mark = EndMark {
         device_id: 1,
         owner_tag: 7,
@@ -739,7 +739,7 @@ fn an_end_mark_is_readable_by_the_group() {
     assert_eq!(read.map(|read| read.mark), Some(mark));
 }
 
-/// The writer makes its file anew: a link left at the name is removed, and what
+/// The writer makes its file anew: a link left at the name is replaced, and what
 /// it names is left as it was.
 #[test]
 fn an_end_mark_is_not_written_through_a_link() {
@@ -748,7 +748,7 @@ fn an_end_mark_is_not_written_through_a_link() {
     std::fs::create_dir(&end).unwrap();
     let other = directory.path().join("other");
     std::fs::write(&other, b"kept").unwrap();
-    std::os::unix::fs::symlink(&other, end.join(format!("{END_MARK_FILE}.pending"))).unwrap();
+    std::os::unix::fs::symlink(&other, end.join(END_MARK_FILE)).unwrap();
     let mark = EndMark {
         device_id: 1,
         owner_tag: 7,
@@ -816,21 +816,22 @@ fn a_held_word_replaced_at_its_path_is_not_good_while_another_name_keeps_it() {
 #[test]
 fn a_removal_that_waited_reads_the_word_that_is_at_the_path_now() {
     let temp = tempfile::tempdir().unwrap();
-    let path = temp.path().join("word");
-    let other = temp.path().join("other");
-    let opened = temp.path().join("opened");
+    let folder = temp.path().canonicalize().unwrap();
+    let path = folder.join("word");
+    let other = folder.join("other");
+    let opened = folder.join("opened");
     drop(crate::RunMark::create(&path, 7, "made-up-boot", &opened).unwrap());
     std::fs::hard_link(&path, temp.path().join("kept")).unwrap();
     drop(crate::RunMark::create(&other, 8, "made-up-boot", &opened).unwrap());
     crate::set_run_mark_failed(&other).unwrap();
-    // The run of the word that takes the place, so only failed keeps it.
-    let of = crate::WordOf::Run(crate::read_run_mark(&other).unwrap().unwrap().run);
+    // The run of the word that is replaced: read from it, the removal would
+    // take the path's new word away.
+    let of = crate::WordOf::Run(crate::read_run_mark(&path).unwrap().unwrap().run);
     let held = std::fs::File::open(&path).unwrap();
     held.lock().unwrap();
     let removed = std::thread::scope(|scope| {
         let removal = scope.spawn(|| crate::remove_run_mark_unless_failed(&path, of));
-        // Time for the removal to open the word and wait for its lock.
-        std::thread::sleep(std::time::Duration::from_millis(500));
+        crate::run_mark::tests::wait_for_second_open(&path);
         std::fs::rename(&other, &path).unwrap();
         held.unlock().unwrap();
         removal.join().unwrap()

@@ -51,7 +51,10 @@ fn store(file: &File, word: &[u8; 16]) -> io::Result<()> {
 }
 
 fn sync_folder(path: &Path) -> io::Result<()> {
-    let folder = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    let mut folder = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    if folder.as_os_str().is_empty() {
+        folder = Path::new(".");
+    }
     File::open(folder)?.sync_all()
 }
 
@@ -67,7 +70,16 @@ pub fn set_mark(path: &Path) -> io::Result<bool> {
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
             let set = mark_is_set(path)?;
             if set {
-                File::open(path)?.sync_all()?;
+                // A pipe must not wait for its writer, and only a file or a
+                // folder has content to sync.
+                let there = OpenOptions::new()
+                    .read(true)
+                    .custom_flags(nix::libc::O_NONBLOCK)
+                    .open(path)?;
+                let kind = there.metadata()?.file_type();
+                if kind.is_file() || kind.is_dir() {
+                    there.sync_all()?;
+                }
             } else {
                 let file = OpenOptions::new()
                     .write(true)
@@ -171,17 +183,11 @@ pub fn premake_mark(path: &Path) -> io::Result<()> {
 /// behind a server.
 pub fn remove_clear_marks(directory: &Path, write: uuid::Uuid) -> io::Result<()> {
     let [flush, open, written, blank] = server_mark_paths(directory, write);
-    for path in [flush, open, written] {
+    // A clear `blank` says that the write is not blank.
+    for path in [flush, open, written, blank] {
         if !mark_is_set(&path)? {
             remove_there(&path)?;
         }
-    }
-    // Clear here means that it does not say blank.
-    match fs::read(&blank) {
-        Ok(bytes) if bytes == CLEAR => remove_there(&blank)?,
-        Ok(_) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error),
     }
     File::open(directory)?.sync_all()
 }
@@ -273,6 +279,9 @@ mod tests {
     #[test]
     fn a_mark_changes_in_place_and_is_never_made_clear_again() {
         use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        if crate::run_mark::tests::ran_as_another_user() {
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("mark");
         premake_mark(&path).unwrap();
@@ -286,5 +295,30 @@ mod tests {
         premake_mark(&path).unwrap();
         assert!(mark_is_set(&path).unwrap());
         assert_eq!(fs::metadata(&path).unwrap().ino(), made);
+    }
+
+    /// A bare file name has the empty path as its parent.
+    #[test]
+    fn the_folder_of_a_bare_name_is_the_current_one() {
+        sync_folder(Path::new("mark")).unwrap();
+    }
+
+    /// An open of a pipe that waits for its other end would never return.
+    #[test]
+    fn a_pipe_at_a_mark_is_set_and_holds_nothing_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let [_, _, _, blank] = server_mark_paths(dir.path(), uuid::Uuid::nil());
+        nix::unistd::mkfifo(&blank, nix::sys::stat::Mode::S_IRWXU).unwrap();
+        let (say, said) = std::sync::mpsc::channel();
+        let (folder, pipe) = (dir.path().to_owned(), blank.clone());
+        std::thread::spawn(move || {
+            say.send(set_mark(&pipe).unwrap()).unwrap();
+            remove_clear_marks(&folder, uuid::Uuid::nil()).unwrap();
+            say.send(true).unwrap();
+        });
+        let limit = std::time::Duration::from_secs(1);
+        assert_eq!(said.recv_timeout(limit), Ok(true), "the set waits");
+        assert_eq!(said.recv_timeout(limit), Ok(true), "the removal waits");
+        assert!(blank.exists(), "the pipe is removed");
     }
 }

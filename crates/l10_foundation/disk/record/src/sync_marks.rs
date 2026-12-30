@@ -5,7 +5,7 @@
 //! and a sync that never ended leaves the first.
 
 use std::ffi::OsStr;
-use std::fs::symlink_metadata;
+use std::fs::{metadata, symlink_metadata};
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -71,6 +71,8 @@ fn there(path: &Path) -> io::Result<bool> {
 /// # Errors
 /// When the folder cannot be looked at, which is never read as no mark.
 pub fn sync_marked(volume_dir: &Path, layer: Uuid) -> io::Result<bool> {
+    // In a folder that is not there, no mark is found either.
+    metadata(volume_dir)?;
     Ok(there(&sync_failed_mark(volume_dir, layer))? || there(&syncing_mark(volume_dir, layer))?)
 }
 
@@ -80,6 +82,7 @@ pub fn sync_marked(volume_dir: &Path, layer: Uuid) -> io::Result<bool> {
 /// # Errors
 /// As for [`sync_marked`].
 pub fn sync_loss(volume_dir: &Path, layers: &[Layer]) -> io::Result<Option<SyncLoss>> {
+    metadata(volume_dir)?;
     let mut loss = None;
     for layer in layers {
         if there(&sync_failed_mark(volume_dir, layer.id))? {
@@ -127,5 +130,14 @@ mod tests {
         let file = folder.path().join("no-folder");
         std::fs::File::create(&file).unwrap();
         sync_loss(&file, &[layer(1)]).unwrap_err();
+    }
+
+    #[test]
+    fn a_missing_volume_folder_is_not_read_as_no_mark() {
+        let folder = tempfile::tempdir().unwrap();
+        let missing = folder.path().join("gone");
+        sync_marked(&missing, Uuid::from_u128(1)).unwrap_err();
+        sync_loss(&missing, &[layer(1)]).unwrap_err();
+        sync_loss(&missing, &[]).unwrap_err();
     }
 }

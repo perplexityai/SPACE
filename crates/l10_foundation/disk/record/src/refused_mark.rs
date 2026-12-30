@@ -60,9 +60,15 @@ fn read(path: &Path, boot_id: &str) -> io::Result<(File, bool, bool)> {
     }
     let mut bytes = Vec::with_capacity(LEN + 1);
     (&file).take(LEN as u64 + 1).read_to_end(&mut bytes)?;
+    let (room, serve) = decode(&bytes, boot_id)?;
+    Ok((file, room, serve))
+}
+
+/// The flags of a whole mark of this boot.
+fn decode(bytes: &[u8], boot_id: &str) -> io::Result<(bool, bool)> {
     for (_, room, serve) in WORDS {
         if bytes == encode(room, serve, boot_id)? {
-            return Ok((file, room, serve));
+            return Ok((room, serve));
         }
     }
     Err(io::Error::from(io::ErrorKind::InvalidData))
@@ -166,7 +172,10 @@ impl RefusedMark {
         if new || !flags.stored {
             flags.stored = self.store(flags.room, flags.serve).is_ok();
         }
-        let stored = flags.stored && self.file.is_some();
+        // Also for a flag that was stored before: a file that left its name is
+        // not read again.
+        let named = |file| still_named(file, &self.path).is_ok();
+        let stored = flags.stored && self.file.as_ref().is_some_and(named);
         if !stored {
             self.word.fail();
         }
@@ -179,9 +188,19 @@ impl RefusedMark {
         let Some(file) = &self.file else {
             return Ok(());
         };
-        file.write_all_at(&encode(room, serve, &self.boot_id)?, 0)?;
-        still_named(file, &self.path)?;
-        Ok(())
+        // Another handle of the file may have stored a flag, which stays.
+        file.lock()?;
+        let mut bytes = [0; LEN];
+        let stored = file
+            .read_exact_at(&mut bytes, 0)
+            .and_then(|()| decode(&bytes, &self.boot_id))
+            .and_then(|(was_room, was_serve)| {
+                let bytes = encode(room || was_room, serve || was_serve, &self.boot_id)?;
+                file.write_all_at(&bytes, 0)?;
+                still_named(file, &self.path)
+            });
+        let unlocked = file.unlock();
+        stored.and(unlocked)
     }
 
     /// `None`: not known.

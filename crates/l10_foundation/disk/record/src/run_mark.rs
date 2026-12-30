@@ -685,17 +685,21 @@ pub fn end_run_mark_check(
 
 /// Gives the word of an ended writer to the next one, `owner_tag`, as passed.
 /// The caller has seen that the file is whole and that no writer ran since. A
-/// word of another boot, and one that is not good or passed, stays as it is:
-/// the next writer then judges it.
+/// word of another boot, one that is not good or passed, and one with a check
+/// that has not begun stays as it is: the next writer then judges it.
 ///
 /// It waits [`PASS_LOCK_LIMIT`] at most for the lock of the file and then is
 /// an error of the kind `TimedOut`, so that no word is written later, over the
 /// one of a server that runs.
 pub fn pass_run_mark_on(path: &Path, owner_tag: u64, boot_id: &str) -> io::Result<()> {
     let file = open(path)?;
-    lock_within(&file, PASS_LOCK_LIMIT)?;
+    lock_named(&file, path, Some(PASS_LOCK_LIMIT))?;
     let stored = read_file(&file).and_then(|written| {
-        if !matches!(written.word, RunWord::Good | RunWord::Passed) || written.boot_id != boot_id {
+        if !matches!(written.word, RunWord::Good | RunWord::Passed)
+            || written.boot_id != boot_id
+            // The note names the old owner tag: a new one would not see it.
+            || run_mark_unbegun(path, written.owner_tag)
+        {
             return Ok(());
         }
         file.write_all_at(
@@ -704,6 +708,7 @@ pub fn pass_run_mark_on(path: &Path, owner_tag: u64, boot_id: &str) -> io::Resul
         )?;
         file.sync_data()
     });
+    let stored = stored.and_then(|()| still_named(&file, path));
     let unlocked = file.unlock();
     stored.and(unlocked)
 }
@@ -723,7 +728,7 @@ pub fn close_dead_run_mark_check(path: &Path, owner_tag: u64, boot_id: &str) -> 
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error),
     };
-    lock_within(&file, PASS_LOCK_LIMIT)?;
+    lock_named(&file, path, Some(PASS_LOCK_LIMIT))?;
     let closed = read_file(&file).and_then(|written| {
         if written.owner_tag != owner_tag || written.boot_id != boot_id {
             return Ok(());
@@ -743,6 +748,7 @@ pub fn close_dead_run_mark_check(path: &Path, owner_tag: u64, boot_id: &str) -> 
             _ => Ok(()),
         }
     });
+    let closed = closed.and_then(|()| still_named(&file, path));
     let unlocked = file.unlock();
     closed.and(unlocked)
 }
@@ -1449,4 +1455,4 @@ impl Core {
 
 #[cfg(test)]
 #[path = "run_mark/tests.rs"]
-mod tests;
+pub(crate) mod tests;

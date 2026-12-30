@@ -355,6 +355,9 @@ fn fails_unstored(path: &Path, mark: &RunMark, held: File) {
 
 #[test]
 fn a_failure_that_cannot_be_stored_keeps_a_word_that_cannot_be_opened() {
+    if ran_as_another_user() {
+        return;
+    }
     let (_temp, path, mark) = made();
     let held = OpenOptions::new()
         .read(true)
@@ -362,10 +365,7 @@ fn a_failure_that_cannot_be_stored_keeps_a_word_that_cannot_be_opened() {
         .open(&path)
         .unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
-    // Root opens a file of any mode: NOT RUN as root.
-    if File::open(&path).is_ok() {
-        return;
-    }
+    File::open(&path).unwrap_err();
     mark.state().file = held;
     mark.fail();
     assert!(mark.is_unwritable());
@@ -392,7 +392,7 @@ fn a_failure_that_cannot_be_stored_removes_the_word_of_an_open_check() {
 /// Root writes and removes whatever a mode says, and CI runs as root. As root
 /// this runs the calling test again as another user, checks that it passed and
 /// answers true: the caller then returns.
-fn ran_as_another_user() -> bool {
+pub(crate) fn ran_as_another_user() -> bool {
     use std::os::unix::process::CommandExt as _;
 
     // The owner of this entry is the effective user.
@@ -894,7 +894,86 @@ fn a_word_whose_file_is_held_is_not_passed_on_later() {
     assert_eq!((written.word, written.owner_tag), (RunWord::Good, 7));
 }
 
+/// Returns once another handle of this process than the caller's has `path`
+/// open.
+pub(crate) fn wait_for_second_open(path: &Path) {
+    let end = std::time::Instant::now() + Duration::from_secs(2);
+    let opens = || {
+        let handles = fs::read_dir("/proc/self/fd").unwrap();
+        let named = handles.filter_map(|handle| fs::read_link(handle.ok()?.path()).ok());
+        named.filter(|named| named == path).count()
+    };
+    while opens() < 2 {
+        assert!(
+            std::time::Instant::now() < end,
+            "nobody else opened the word"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Runs `call` while the word at `path` is locked, and puts another word there
+/// once the call has opened the first. The call must then fail.
+fn fails_on_a_word_replaced_while_it_waited(path: &Path, call: fn(&Path) -> io::Result<()>) {
+    let other = path.with_extension("other");
+    let opened = path.with_extension("opened");
+    drop(RunMark::create(&other, 7, "made-up-boot", &opened).unwrap());
+    let held = File::open(path).unwrap();
+    held.lock().unwrap();
+    std::thread::scope(|scope| {
+        let called = scope.spawn(|| call(path));
+        wait_for_second_open(path);
+        fs::rename(&other, path).unwrap();
+        held.unlock().unwrap();
+        called.join().unwrap().unwrap_err();
+    });
+}
+
+#[test]
+fn a_word_replaced_while_it_waited_to_be_passed_on_is_an_error() {
+    let (temp, _, mark) = made();
+    drop(mark);
+    let path = temp.path().canonicalize().unwrap().join("word");
+    drop(RunMark::create(&path, 7, "made-up-boot", &path.with_extension("opened")).unwrap());
+
+    fails_on_a_word_replaced_while_it_waited(&path, |path| {
+        pass_run_mark_on(path, 8, "made-up-boot")
+    });
+    let written = read_run_mark(&path).unwrap().unwrap();
+    assert_eq!((written.word, written.owner_tag), (RunWord::Good, 7));
+}
+
+#[test]
+fn a_word_replaced_while_its_dead_check_was_closed_keeps_its_note() {
+    let (temp, _, mark) = made();
+    drop(mark);
+    let path = temp.path().canonicalize().unwrap().join("word");
+    drop(RunMark::create(&path, 7, "made-up-boot", &path.with_extension("opened")).unwrap());
+    let note = run_mark_unbegun_path(&path, 7);
+    fs::write(&note, b"").unwrap();
+
+    fails_on_a_word_replaced_while_it_waited(&path, |path| {
+        close_dead_run_mark_check(path, 7, "made-up-boot")
+    });
+
+    assert!(note.exists(), "the note of the check is removed");
+}
+
+#[test]
+fn a_word_with_a_check_that_has_not_begun_is_not_passed_on() {
+    let (_temp, path, mark) = made();
+    drop(mark);
+    fs::write(run_mark_unbegun_path(&path, 7), b"").unwrap();
+
+    pass_run_mark_on(&path, 8, "made-up-boot").unwrap();
+
+    let written = read_run_mark(&path).unwrap().unwrap();
+    assert_eq!((written.word, written.owner_tag), (RunWord::Good, 7));
+    assert!(RunMark::take_over(&path, 8, "made-up-boot").is_err());
+}
+
 /// A server that may remove no name must still leave no good word behind a
+/// failure that it could not store.
 /// failure that it could not store.
 #[test]
 fn a_word_that_takes_no_write_and_cannot_be_removed_is_cut() {
