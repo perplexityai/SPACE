@@ -13,6 +13,7 @@ use std::{
 use nix::{
     fcntl::{FcntlArg, OFlag, fcntl},
     sys::{prctl, signal::Signal},
+    time::{ClockId, clock_gettime},
 };
 
 /// The open device, as the tool sees it.
@@ -114,12 +115,30 @@ pub(crate) fn run(
 pub(crate) fn now() -> Instant {
     #[cfg(test)]
     {
-        Instant::now() + tests::ahead()
+        tests::held().unwrap_or_else(Instant::now) + tests::ahead()
     }
     #[cfg(not(test))]
     {
         Instant::now()
     }
+}
+
+/// The system's monotonic clock. Unlike an [`Instant`], a reading of it means
+/// the same in another process of the same time namespace, so a deadline is
+/// handed to a helper as one. A test moves it with [`now`].
+pub(crate) fn monotonic() -> io::Result<Duration> {
+    #[cfg(test)]
+    {
+        Ok(tests::held_monotonic().map_or_else(system_monotonic, Ok)? + tests::ahead())
+    }
+    #[cfg(not(test))]
+    {
+        system_monotonic()
+    }
+}
+
+pub(crate) fn system_monotonic() -> io::Result<Duration> {
+    Ok(clock_gettime(ClockId::CLOCK_MONOTONIC)?.into())
 }
 
 /// Whether the tool has ended. What it wrote is read only after this look.

@@ -47,10 +47,23 @@ class WorkerLayersTest(unittest.TestCase):
                 s.linkname = "/bin/ip"
                 tf.addfile(s)
 
-                doc = tarfile.TarInfo("./usr/share/doc/iproute2/copyright")
-                doc_payload = b"license text"
-                doc.size = len(doc_payload)
-                tf.addfile(doc, io.BytesIO(doc_payload))
+                for doc_dir in ("./usr/share/doc/", "./usr/share/doc/iproute2/"):
+                    d = tarfile.TarInfo(doc_dir)
+                    d.type = tarfile.DIRTYPE
+                    d.mode = 0o755
+                    tf.addfile(d)
+                for doc_name, doc_payload in (
+                    ("copyright", b"license text"),
+                    ("changelog.Debian.gz", b"changelog"),
+                    ("README.gz", b"readme"),
+                ):
+                    doc = tarfile.TarInfo(f"./usr/share/doc/iproute2/{doc_name}")
+                    doc.size = len(doc_payload)
+                    tf.addfile(doc, io.BytesIO(doc_payload))
+                doc_link = tarfile.TarInfo("./usr/share/doc/iproute2-extra")
+                doc_link.type = tarfile.SYMTYPE
+                doc_link.linkname = "iproute2"
+                tf.addfile(doc_link)
 
                 man = tarfile.TarInfo("./usr/share/man/man8/ip.8.gz")
                 man_payload = b"man page"
@@ -72,7 +85,24 @@ class WorkerLayersTest(unittest.TestCase):
                 self.assertIn("./usr/share/ca-certificates/mozilla/root.crt", names)
                 self.assertNotIn("./bin", names)
                 self.assertNotIn("./bin/ip", names)
-                self.assertNotIn("./usr/share/doc/iproute2/copyright", names)
+                self.assertEqual(
+                    [name for name in names if name.startswith("./usr/share/doc")],
+                    [
+                        "./usr/share/doc",
+                        "./usr/share/doc/iproute2",
+                        "./usr/share/doc/iproute2/copyright",
+                        "./usr/share/doc/iproute2-extra",
+                    ],
+                )
+                self.assertTrue(tf.getmember("./usr/share/doc").isdir())
+                self.assertTrue(tf.getmember("./usr/share/doc/iproute2").isdir())
+                self.assertEqual(
+                    tf.extractfile("./usr/share/doc/iproute2/copyright").read(),
+                    b"license text",
+                )
+                doc_link = tf.getmember("./usr/share/doc/iproute2-extra")
+                self.assertTrue(doc_link.issym())
+                self.assertEqual(doc_link.linkname, "iproute2")
                 self.assertNotIn("./usr/share/man/man8/ip.8.gz", names)
                 self.assertEqual(tf.extractfile("./usr/bin/ip").read(), b"elf-bytes")
                 self.assertEqual(tf.getmember("./usr/sbin/ip").linkname, "/bin/ip")

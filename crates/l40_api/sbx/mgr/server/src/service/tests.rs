@@ -2622,6 +2622,7 @@ pub(crate) mod service_tests {
                 )
                 .as_ref(),
                 None,
+                false,
             )
             .unwrap();
             crate::db::test_fixtures::state_write_fixtures::apply_edge(
@@ -3082,6 +3083,109 @@ pub(crate) mod service_tests {
                 .is_none(),
             "an inert provisional identity must not publish a route epoch"
         );
+    }
+
+    /// The control plane may claim a slot with the identity it booted with, so
+    /// the wake itself, not an identity change, is what makes it reportable.
+    #[tokio::test]
+    async fn only_a_control_plane_wake_claims_a_warm_pool_slot() {
+        if !crate::service::tests::enter_route_test_process(&[]) {
+            return;
+        }
+        let conn = crate::db::test_conn();
+        let sandbox_id = SandboxId::new();
+        let id = sandbox_id.to_string();
+        insert_test_sandbox(&conn, &id, SandboxState::Started);
+        crate::db::mark_unclaimed_pool_slot(&conn, &id).unwrap();
+        let service = service_for_teardown_test(conn);
+        let mut published = runtime_fields(ExecutionGeneration::new(1).unwrap(), 1);
+        published.space_api_route_identity = SpaceApiRouteIdentity {
+            route_generation: Some(RouteGeneration::new(1).unwrap()),
+            current_node_id: Some(NodeId::new()),
+            substrate_kind: Some(NodeManagedBy::Kubernetes),
+            execution_generation: Some(ExecutionGeneration::new(1).unwrap()),
+            pod_uid: Some("019f8000-0000-7000-8000-0000000000bb".parse().unwrap()),
+            activation_attempt_id: Some(SandboxActivationAttemptId::new()),
+            ..Default::default()
+        };
+        let claim = WakeStartConfig {
+            space_api_route_identity: published.space_api_route_identity.clone(),
+            authoritative_route_identity: true,
+            network_context: WakeNetworkContext::MissingRuntimePath,
+            ..WakeStartConfig::default()
+        };
+        service
+            .update_runtime_fields(sandbox_id, published)
+            .unwrap();
+        let shim_retry = WakeStartConfig {
+            network_context: WakeNetworkContext::RuntimePath("/run/netns/slot".into()),
+            ..claim.clone()
+        };
+        for (start, reported) in [
+            (WakeStartConfig::default(), false),
+            (shim_retry, false),
+            (claim, true),
+        ] {
+            service
+                .finish_resident_wake_with_gateway_push(&id, &start, None, |_, _| async {
+                    Ok(NetGatewayRouteSecurityPushOutcome {
+                        identity: NetGatewayRouteIdentityPushOutcome::Applied {
+                            identity_profile_version: 1,
+                        },
+                        verification_keys: None,
+                    })
+                })
+                .await
+                .unwrap();
+            let db = service.db.lock().unwrap();
+            let running = crate::db::read::running_execution(&db, &id).unwrap();
+            assert_eq!(running.is_some(), reported);
+            // Reported at once, not at the next resync.
+            assert_eq!(crate::usage_reports::take_started().contains(&id), reported);
+        }
+    }
+
+    /// A sandbox-manager without the mark leaves it set when it claims a slot.
+    #[tokio::test]
+    async fn startup_reports_a_slot_claimed_during_a_rollback() {
+        if !crate::service::tests::enter_route_test_process(&[]) {
+            return;
+        }
+        let conn = crate::db::test_conn();
+        let sandbox_id = SandboxId::new();
+        let id = sandbox_id.to_string();
+        insert_test_sandbox(&conn, &id, SandboxState::Started);
+        crate::db::mark_unclaimed_pool_slot(&conn, &id).unwrap();
+        let service = service_for_teardown_test(conn);
+        let boot = SandboxActivationAttemptId::new();
+        let mut published = runtime_fields(ExecutionGeneration::new(1).unwrap(), 1);
+        published.space_api_route_identity = SpaceApiRouteIdentity {
+            route_generation: Some(RouteGeneration::new(1).unwrap()),
+            current_node_id: Some(NodeId::new()),
+            substrate_kind: Some(NodeManagedBy::Kubernetes),
+            execution_generation: Some(ExecutionGeneration::new(1).unwrap()),
+            pod_uid: Some("019f8000-0000-7000-8000-0000000000bb".parse().unwrap()),
+            activation_attempt_id: Some(boot),
+            ..Default::default()
+        };
+        let route = published.space_api_route_identity.clone();
+        service
+            .update_runtime_fields(sandbox_id, published)
+            .unwrap();
+        for (operation, reported) in [(boot, false), (SandboxActivationAttemptId::new(), true)] {
+            crate::db::complete_resident_wake_operation(
+                &service.db.lock().unwrap(),
+                &id,
+                &route,
+                operation,
+                SandboxState::Started,
+            )
+            .unwrap();
+            service.recover_interrupted_startup_states().await.unwrap();
+            let db = service.db.lock().unwrap();
+            let running = crate::db::read::running_execution(&db, &id).unwrap();
+            assert_eq!(running.is_some(), reported);
+        }
     }
 
     #[tokio::test]
@@ -7599,6 +7703,7 @@ pub(crate) mod service_tests {
             None,
             None,
             None,
+            false,
         )
         .unwrap();
         let service = service_for_teardown_test(conn);
@@ -10000,6 +10105,7 @@ pub(crate) mod service_tests {
             None,
             None,
             None,
+            false,
         )
         .unwrap();
         let crate::db::CleanupEpisodeRequestOutcome::Requested =

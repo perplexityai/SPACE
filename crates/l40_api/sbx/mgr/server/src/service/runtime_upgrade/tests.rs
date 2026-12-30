@@ -1828,6 +1828,7 @@ fn quarantine_pool_clone_disposal(db: &crate::db::Connection, sandbox_id: &str) 
         None,
         None,
         None,
+        false,
     )
     .unwrap();
     crate::db::request_cleanup_episode(

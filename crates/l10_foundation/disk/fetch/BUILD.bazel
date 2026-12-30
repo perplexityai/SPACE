@@ -1,0 +1,36 @@
+load("//bazel:rust.bzl", "space_rust_library")
+
+exports_files(
+    ["Cargo.toml"],
+    visibility = ["//bazel:__pkg__"],
+)
+
+space_rust_library(
+    name = "lib",
+    srcs = [
+        "src/lib.rs",
+        "src/mark.rs",
+        "src/work.rs",
+    ],
+    aliases = {
+        "//crates/l10_foundation/disk/record:lib": "pplx_space_disk_record",
+    },
+    crate_features = ["default"],
+    crate_name = "pplx_space_disk_fetch",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    proc_macro_deps = ["@crates//:async-trait-0.1.92"],
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l10_foundation/disk/record:lib",
+        "@crates//:bytes-1.12.1",
+        "@crates//:hex-0.4.3",
+        "@crates//:nix-0.31.3",
+        "@crates//:rustix-1.1.6",
+        "@crates//:sha2-0.11.0",
+        "@crates//:thiserror-2.0.20",
+        "@crates//:tokio-1.53.3",
+        "@crates//:tracing-0.1.44",
+        "@crates//:uuid-1.26.1",
+    ],
+)

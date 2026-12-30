@@ -52,6 +52,8 @@ pub struct SandboxRow {
     pub rootfs_size_mb: Option<u32>,
     pub disk_io_limits: pplx_space_execution_spec::DiskIoLimits,
     pub pool_template: Option<String>,
+    /// A Kubernetes warm-pool slot that no one has claimed yet.
+    pub unclaimed_pool_slot: bool,
     /// BYOK: this sandbox runs on dm-crypt encrypted volumes. Immutable for
     /// the sandbox's lifetime — stamped at create by the control plane and
     /// never updated. Every start/suspend/restore decision reads this local
@@ -405,6 +407,7 @@ pub(super) fn row_to_sandbox(row: &rusqlite::Row) -> rusqlite::Result<SandboxRow
             .and_then(|value| u32::try_from(value).ok().filter(|value| *value > 0)),
         disk_io_limits,
         pool_template: row.get("pool_template")?,
+        unclaimed_pool_slot: row.get("unclaimed_pool_slot")?,
         volume_encryption: row.get("volume_encryption")?,
         guest_uptime_secs: row
             .get::<_, Option<i64>>("guest_uptime_secs")?

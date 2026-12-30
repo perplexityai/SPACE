@@ -1,0 +1,156 @@
+//! Synchronous decisions over explicit operations. No I/O or ambient authority.
+//! A decision describes intent; the caller must still bind the checked resource
+//! to the operation and enforce restrictions on any descendants.
+//!
+//! ```
+//! use pplx_space_policy_decision::{Action, Decision, PathPolicy, Target};
+//! let reports = std::path::Path::new(if cfg!(windows) { r"C:\reports" } else { "/reports" });
+//! let mut base = PathPolicy::default();
+//! base.add(Action::Read, Target::Tree, reports, Decision::Allow)?;
+//! let mut command = PathPolicy::default();
+//! command.add(Action::Read, Target::Exact, reports.join("a"), Decision::Allow)?;
+//! let profile = base.restrict(&command);
+//! assert_eq!(profile.evaluate(Action::Read, reports.join("a")), Decision::Allow);
+//! assert_eq!(profile.evaluate(Action::Read, reports.join("b")), Decision::Deny);
+//! # Ok::<(), pplx_space_policy_decision::InvalidRule>(())
+//! ```
+#![forbid(unsafe_code)]
+
+use std::path::{Component, Path, PathBuf};
+
+/// Only Allow authorizes an effect. AskUser requires a separate trusted resolver.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[must_use]
+pub enum Decision {
+    Allow,
+    AskUser,
+    Deny,
+}
+
+impl Decision {
+    /// Combine independent constraints. A hard denial never produces a prompt.
+    pub const fn intersect(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Deny, _) | (_, Self::Deny) => Self::Deny,
+            (Self::AskUser, _) | (_, Self::AskUser) => Self::AskUser,
+            (Self::Allow, Self::Allow) => Self::Allow,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Action {
+    Read,
+    Write,
+    Execute,
+    /// Confirm that a directory exists without listing or creating it.
+    CheckDirectory,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Target {
+    Exact,
+    /// Includes the directory itself. The caller verifies the root is a directory.
+    Tree,
+}
+
+#[derive(Debug, thiserror::Error, Eq, PartialEq)]
+pub enum InvalidRule {
+    #[error("expected an absolute path without parent traversal or NUL")]
+    InvalidPath,
+}
+
+#[derive(Clone, Debug)]
+struct Rule {
+    action: Action,
+    target: Target,
+    path: PathBuf,
+    decision: Decision,
+}
+
+/// Default deny. Matching rules compose as Deny > AskUser > Allow, regardless
+/// of insertion order. Paths use native platform semantics, not URL semantics.
+/// This lexical check does not resolve symlinks, mounts or hard links.
+#[derive(Clone, Debug, Default)]
+pub struct PathPolicy {
+    rules: Vec<Rule>,
+}
+
+/// Check a path before resolving a grant against the local filesystem.
+pub fn valid_path(path: &Path) -> bool {
+    path.is_absolute()
+        && !path.as_os_str().as_encoded_bytes().contains(&0)
+        && !path.components().any(|part| part == Component::ParentDir)
+}
+
+impl PathPolicy {
+    pub fn add(
+        &mut self,
+        action: Action,
+        target: Target,
+        path: impl Into<PathBuf>,
+        decision: Decision,
+    ) -> Result<(), InvalidRule> {
+        let path = path.into();
+        if !valid_path(&path) {
+            return Err(InvalidRule::InvalidPath);
+        }
+        self.rules.push(Rule {
+            action,
+            target,
+            path,
+            decision,
+        });
+        Ok(())
+    }
+
+    pub fn evaluate(&self, action: Action, path: impl AsRef<Path>) -> Decision {
+        let path = path.as_ref();
+        if !valid_path(path) {
+            return Decision::Deny;
+        }
+        self.rules
+            .iter()
+            .filter(|rule| {
+                rule.action == action
+                    && match rule.target {
+                        // Initial launch grants require the approved spelling.
+                        // A redundant separator must never hide a deny or ask.
+                        Target::Exact
+                            if action == Action::Execute && rule.decision == Decision::Allow =>
+                        {
+                            path.as_os_str() == rule.path.as_os_str()
+                        }
+                        Target::Exact => path == rule.path,
+                        Target::Tree => path.starts_with(&rule.path),
+                    }
+            })
+            .map(|rule| rule.decision)
+            .reduce(Decision::intersect)
+            .unwrap_or(Decision::Deny)
+    }
+
+    /// Additional restrictions never mutate the base. An empty overlay
+    /// denies every action; omit the overlay to inherit the original policy.
+    pub fn restrict<'a>(&'a self, limits: &'a Self) -> Restricted<'a> {
+        Restricted { base: self, limits }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Restricted<'a> {
+    base: &'a PathPolicy,
+    limits: &'a PathPolicy,
+}
+
+impl Restricted<'_> {
+    pub fn evaluate(&self, action: Action, path: impl AsRef<Path>) -> Decision {
+        let path = path.as_ref();
+        self.base
+            .evaluate(action, path)
+            .intersect(self.limits.evaluate(action, path))
+    }
+}
+
+#[cfg(test)]
+mod tests;

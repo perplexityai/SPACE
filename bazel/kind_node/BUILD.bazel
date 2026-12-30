@@ -48,6 +48,7 @@ run_binary(
 
 pkg_tar(
     name = "bootstrap",
+    srcs = ["//bazel/worker:btrfs_progs_licenses"],
     files = {
         "//bazel/worker:btrfs": "usr/local/sbin/btrfs",
         "//bazel/worker:mkfs.btrfs": "usr/local/sbin/mkfs.btrfs",
