@@ -115,7 +115,7 @@ async fn a_second_store_change_is_turned_away_while_one_runs() {
 
 #[test]
 fn execution_roots_must_not_alias_the_managed_store() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_dirs::tempdir();
     let mut paths = crate::config::RuntimePaths {
         vendor: dir.path().join("execution/releases"),
         assets: dir.path().join("execution/assets"),

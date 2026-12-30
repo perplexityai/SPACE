@@ -178,7 +178,7 @@ async fn answered(
 // report that touches the rollout.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_pending_round_is_answered_with_the_managers_unfavorable_evidence() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_dirs::tempdir();
     let Some(token) = node_ctl_process(dir.path()) else {
         return;
     };
@@ -245,7 +245,7 @@ async fn a_pending_round_is_answered_with_the_managers_unfavorable_evidence() {
 // a failed item that leaves the rollout going or touches another target.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_refused_ruleset_fails_its_item_with_nfts_error() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_dirs::tempdir();
     let Some(token) = node_ctl_process(dir.path()) else {
         return;
     };

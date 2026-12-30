@@ -42,7 +42,7 @@ fn set_mode(path: &Path, mode: u32) {
 /// exactly when the cache filesystem is btrfs.
 #[test]
 fn an_absent_instance_is_created_and_handed_to_sandbox_manager() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::test_dirs::tempdir();
     let owners = test_owners();
 
     let subvolume = create_sandbox_instance_subvolume(root.path(), owners).unwrap();
@@ -61,7 +61,7 @@ fn an_absent_instance_is_created_and_handed_to_sandbox_manager() {
 /// than refusing it, which would fail every retry of the restore.
 #[test]
 fn an_instance_a_dead_create_left_unowned_is_handed_over() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::test_dirs::tempdir();
     let owners = test_owners();
     let parent = std::fs::File::open(root.path()).unwrap();
     artifact_fs::btrfs::create(&parent, std::ffi::OsStr::new("instance")).unwrap();
@@ -92,7 +92,7 @@ fn a_directory_already_in_place_is_kept_as_it_is() {
         ("holding a rootfs", true, owners),
         ("made by another user", false, other_creator),
     ] {
-        let root = tempfile::tempdir().unwrap();
+        let root = crate::test_dirs::tempdir();
         let instance = root.path().join("instance");
         fs::create_dir(&instance).unwrap();
         if populated {
@@ -133,7 +133,7 @@ fn a_directory_already_in_place_is_kept_as_it_is() {
 fn a_path_that_is_not_a_directory_is_refused_and_left_alone() {
     let owners = test_owners();
 
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::test_dirs::tempdir();
     let instance = root.path().join("instance");
     fs::write(&instance, b"not a directory").unwrap();
     let error = create_sandbox_instance_subvolume(root.path(), owners).unwrap_err();
@@ -141,7 +141,7 @@ fn a_path_that_is_not_a_directory_is_refused_and_left_alone() {
     assert!(error.message().contains("not a directory"), "{error}");
     assert_eq!(fs::read(&instance).unwrap(), b"not a directory");
 
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::test_dirs::tempdir();
     let elsewhere = root.path().join("elsewhere");
     fs::create_dir(&elsewhere).unwrap();
     set_mode(&elsewhere, 0o700);
@@ -165,7 +165,7 @@ fn a_path_that_is_not_a_directory_is_refused_and_left_alone() {
 /// running as that user leave.
 #[test]
 fn a_created_instance_that_is_not_its_creators_is_not_handed_over() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::test_dirs::tempdir();
     let test = test_owners();
     let owners = InstanceOwners {
         creator: test.creator.wrapping_add(1),
@@ -192,7 +192,7 @@ fn a_created_instance_that_is_not_its_creators_is_not_handed_over() {
 /// A sandbox root that doesn't exist fails the call and creates nothing.
 #[test]
 fn a_missing_sandbox_root_fails_without_creating_anything() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::test_dirs::tempdir();
     let missing = root.path().join("absent");
 
     let error = create_sandbox_instance_subvolume(&missing, test_owners()).unwrap_err();
