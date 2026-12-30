@@ -737,11 +737,14 @@ func TestGuardedCreateWithoutConfirmation(t *testing.T) {
 			}
 		})
 	}
-	client := &guardedClient{creates: []guardedCall{{}}, deleteErr: status.Error(codes.Unavailable, "delete failed")}
-	_, err := runGuardedPod(t, client, coldPod(withRef(sandboxPolicyRef("2"))))
-	if status.Code(err) != codes.FailedPrecondition || !strings.Contains(err.Error(), "may remain: its cleanup Delete failed") || strings.Contains(err.Error(), "deletion was requested") || strings.Contains(err.Error(), "was deleted") {
-		t.Fatalf("failed cleanup: err = %v", err)
-	}
+	// The cleanup reads the row until its 30 seconds end, on synctest's clock.
+	t.Run("failed cleanup", inBubble(func(t *testing.T) {
+		client := &guardedClient{creates: []guardedCall{{}}, deleteErr: status.Error(codes.Unavailable, "delete failed")}
+		_, err := runGuardedPod(t, client, coldPod(withRef(sandboxPolicyRef("2"))))
+		if status.Code(err) != codes.FailedPrecondition || !strings.Contains(err.Error(), "may remain: its cleanup Delete failed") || strings.Contains(err.Error(), "deletion was requested") || strings.Contains(err.Error(), "was deleted") {
+			t.Fatalf("failed cleanup: err = %v", err)
+		}
+	}))
 }
 
 // A reused row that holds another policy is retried within the budget and
@@ -824,7 +827,6 @@ func TestGuardedPodRefusesAnUnusableReference(t *testing.T) {
 		{"another sandbox", coldPod(withRef("cluster:sandbox:019f8000-0000-7000-8000-000000000009:generation:2:sha256:" + guardedDigest))},
 		{"another template", coldPod(withRef("cluster:template:other:generation:3:sha256:" + guardedDigest))},
 		{"another generation", coldPod(withRef(sandboxPolicyRef("3")))},
-		{"no policy", map[string]string{sandboxIDAnnotation: guardedSandboxID, sandboxOwnerAnnotation: "review@example.test", sandboxExpectedNetworkPolicyRefAnnotation: templatePolicyRef("3")}},
 		{"start, another sandbox", startPod("checkpoint restore", withRef("cluster:sandbox:019f8000-0000-7000-8000-000000000009:generation:2:sha256:"+guardedDigest))},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -838,8 +840,17 @@ func TestGuardedPodRefusesAnUnusableReference(t *testing.T) {
 			}
 		})
 	}
+	// A cold Pod that names its whole execution still needs the policy body.
+	pod := coldPod(withRef(sandboxPolicyRef("2")))
+	delete(pod, sandboxNetworkPolicyAnnotation)
+	delete(pod, sandboxNetworkPolicyGenerationAnnotation)
+	client := &guardedClient{}
+	want := sandboxExpectedNetworkPolicyRefAnnotation + " requires " + sandboxNetworkPolicyAnnotation
+	if _, err := runGuardedPod(t, client, pod); status.Code(err) != codes.InvalidArgument || !strings.Contains(err.Error(), want) || len(client.calls) != 0 {
+		t.Fatalf("without a policy: err = %v, calls = %v, want InvalidArgument with %q and no calls", err, client.calls, want)
+	}
 	// A Start keeps the stored policy, so its Pod needs no policy body.
-	client := &guardedClient{starts: []guardedCall{{accepted: sandboxPolicyRef("2")}}}
+	client = &guardedClient{starts: []guardedCall{{accepted: sandboxPolicyRef("2")}}}
 	if _, err := runGuardedPod(t, client, startPod("checkpoint restore", withRef(sandboxPolicyRef("2")))); err != nil {
 		t.Fatalf("Start without a policy body: %v", err)
 	}
