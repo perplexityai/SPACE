@@ -1201,16 +1201,16 @@ async fn a_read_refuses_a_layer_that_is_shorter_than_its_mapping() {
 // ---------------------------------------------------------------------------
 
 /// A file that lists its reads and can hold one of them until the test lets it go on.
-struct ReadWatch {
+pub(super) struct ReadWatch {
     inner: Arc<dyn VirtualFile>,
     reads: Mutex<Vec<(u64, usize)>>,
-    hold_the_next_read: AtomicBool,
-    held: Notify,
-    go_on: Notify,
+    pub(super) hold_the_next_read: AtomicBool,
+    pub(super) held: Notify,
+    pub(super) go_on: Notify,
 }
 
 impl ReadWatch {
-    fn new(inner: Arc<dyn VirtualFile>) -> Arc<Self> {
+    pub(super) fn new(inner: Arc<dyn VirtualFile>) -> Arc<Self> {
         Arc::new(Self {
             inner,
             reads: Mutex::new(Vec::new()),

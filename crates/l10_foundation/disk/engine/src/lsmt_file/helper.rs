@@ -3,11 +3,15 @@
 // Ported from AgentENV storage/overlaybd/src/lsmt/file/helper.rs L180-209 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // Ported from AgentENV storage/overlaybd/src/lsmt/file/helper.rs L787-796 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // Ported from AgentENV storage/overlaybd/src/lsmt/file/helper.rs L912-1067 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
+// Ported from AgentENV storage/overlaybd/src/lsmt/file/helper.rs L1068-1120 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // Ported from AgentENV storage/overlaybd/src/lsmt/file/helper.rs L1121-1177 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // (https://github.com/kvcache-ai/AgentENV). Copyright (c) 2026 AgentENV. MIT License:
 // see LICENSE-AgentENV.txt in this crate. Modified for SPACE by Perplexity AI.
 use super::types::*;
-use crate::lsmt_file::error::{Context, FileError, Result, bail, ensure};
+use crate::lsmt_file::error::{
+    Context, FileError, ParentError, ReadBufferError, Result, SealError, bail, ensure,
+};
+use futures_util::stream::{self, StreamExt};
 use std::fs::File;
 use std::mem::size_of;
 use std::os::unix::fs::FileExt;
@@ -119,19 +123,7 @@ pub fn validate_rw_header_pair_paths(
         let data_uuid = data_header.uuid;
         let index_uuid = index_header.uuid;
         ensure!(index_uuid == data_uuid, "RW data/index UUID mismatch");
-        ensure!(
-            index_header.index_offset.get() == HEADER_SIZE,
-            "RW index header has invalid unsealed index offset: {}",
-            index_header.index_offset.get()
-        );
-        ensure!(
-            index_header.is_hybrid_rw() == data_header.is_hybrid_rw(),
-            "RW data/index hybrid flag mismatch"
-        );
-        ensure!(
-            index_header.is_sparse_rw() == data_header.is_sparse_rw(),
-            "RW data/index sparse flag mismatch"
-        );
+        check_rw_index_header(&data_header, &index_header)?;
         ensure!(
             data_size.is_multiple_of(ALIGNMENT),
             "RW data file size is not {ALIGNMENT}-byte aligned: {data_size}"
@@ -146,6 +138,35 @@ pub fn validate_rw_header_pair_paths(
     Ok(())
 }
 
+/// Not in the ported source as a function of its own: what the header of the index file of
+/// an unsealed upper takes over from the header of its data file, and the place where its
+/// records start. `validate_rw_header_pair_paths` and `LSMTFile::open` call it.
+pub(super) fn check_rw_index_header(data: &HeaderTrailer, index: &HeaderTrailer) -> Result<()> {
+    ensure!(
+        index.index_offset.get() == HEADER_SIZE,
+        "RW index header has invalid unsealed index offset: {}",
+        index.index_offset.get()
+    );
+    ensure!(
+        index.is_hybrid_rw() == data.is_hybrid_rw(),
+        "RW data/index hybrid flag mismatch"
+    );
+    ensure!(
+        index.is_sparse_rw() == data.is_sparse_rw(),
+        "RW data/index sparse flag mismatch"
+    );
+    let (data_size, index_size) = (data.virtual_size.get(), index.virtual_size.get());
+    ensure!(
+        index_size == data_size,
+        "RW data/index virtual size mismatch: {data_size} and {index_size}"
+    );
+    // Not in the ported source, which compares no parent here.
+    if index.parent_uuid != data.parent_uuid {
+        return Err(ParentError::DataIndexMismatch.into());
+    }
+    Ok(())
+}
+
 pub(super) fn parse_uuid_field(field: &[u8]) -> Option<Uuid> {
     let end = field.iter().position(|b| *b == 0).unwrap_or(field.len());
     if end == 0 {
@@ -153,6 +174,19 @@ pub(super) fn parse_uuid_field(field: &[u8]) -> Option<Uuid> {
     }
     let s = std::str::from_utf8(field.get(..end)?).ok()?;
     Uuid::parse_str(s).ok()
+}
+
+/// Not in the ported source, which takes every field that is no uuid for no parent.
+pub(super) fn parse_parent_field(field: &[u8]) -> ParentField {
+    let mut nil = [0; 37];
+    fill_uuid_field(&mut nil, Some(Uuid::nil()));
+    if field == [0; 37] || field == nil {
+        return ParentField::Absent;
+    }
+    match parse_uuid_field(field) {
+        Some(uuid) if !uuid.is_nil() => ParentField::Named(uuid),
+        _ => ParentField::Malformed,
+    }
 }
 
 fn fill_uuid_field(dst: &mut [u8], uuid: Option<Uuid>) {
@@ -222,6 +256,84 @@ pub(super) async fn write_header_block(
     copy_header_block(header_buf.as_mut(), header);
     write_exact(&DirectWrite, file.as_ref(), 0, header_buf.as_ref()).await?;
     Ok(())
+}
+
+/// Not in the ported source: the error of a `create` whose index file has bytes after it
+/// wrote `written` to the data file, and the one change that it may then make to the data
+/// file. A refused create never cuts or removes a file, so it may leave a header behind,
+/// and the caller throws the pair away.
+/// The first block of the index file says whose bytes they are:
+/// - `written` itself: the two files are one. Nothing is changed: another `create` may use
+///   that file as its data file.
+/// - The index header of another `create`: that call's header is written back to the data
+///   file, which this call wrote over. Nothing is cut.
+/// - Anything else, or a block that is not read whole: nothing is changed.
+pub(super) async fn refuse_taken_index(
+    data_file: &Arc<dyn VirtualFile>,
+    index_file: &Arc<dyn VirtualFile>,
+    written: &HeaderTrailer,
+) -> FileError {
+    let mut block = vec![0u8; HEADER_SIZE as usize];
+    let unread = "create: the index file is not empty, and its first block is not read";
+    match index_file.read_at_into(0, &mut block).await {
+        Ok(read) if read == block.len() => {}
+        Ok(read) => return FileError::msg(format!("{unread}: {read} bytes")),
+        Err(err) => return FileError::msg(format!("{unread}: {err}")),
+    }
+    if block == header_block(written) {
+        return FileError::msg(
+            "create: the data file and the index file are one file; a refused create may leave \
+             a header, and the caller throws the pair away",
+        );
+    }
+    let Some(other) = data_header_of_index_block(&block) else {
+        return FileError::msg(
+            "create: the index file is not empty, and its first block is not an index header",
+        );
+    };
+    let made = "create: another create made this pair first";
+    match write_header_block(data_file, &other).await {
+        Ok(()) => FileError::msg(format!("{made}; its data header is written back")),
+        Err(err) => FileError::msg(format!(
+            "{made}, and its data header is not written back: {err}"
+        )),
+    }
+}
+
+/// The first block of a file whose header is `header`.
+fn header_block(header: &HeaderTrailer) -> Vec<u8> {
+    let mut block = vec![0u8; HEADER_SIZE as usize];
+    copy_header_block(&mut block, header);
+    block
+}
+
+/// The header that `create` wrote to the data file of the pair whose index file starts with
+/// `block`: the two changes of `create` are turned back. `None` for a block that `create`
+/// does not write, which has no known way back.
+fn data_header_of_index_block(block: &[u8]) -> Option<HeaderTrailer> {
+    let (head, _) = block.split_at_checked(size_of::<HeaderTrailer>())?;
+    let mut data = HeaderTrailer::read_from_bytes(head).ok()?;
+    data.set_data_file();
+    data.index_offset = U64::new(0);
+    let layout = match (data.is_sparse_rw(), data.is_hybrid_rw()) {
+        (false, false) => RwLayout::LogStructured,
+        (true, false) => RwLayout::Sparse,
+        (false, true) => RwLayout::HybridLogStructured,
+        (true, true) => return None,
+    };
+    let virtual_size = data.virtual_size.get();
+    ensure_whole_sectors(virtual_size).ok()?;
+    parse_uuid_field(&data.uuid)?;
+    // The header is made again from the fields that a caller of `create` chooses, so that
+    // every other byte is one that `create` writes.
+    let mut made = rw_header(virtual_size, layout, Uuid::nil(), None, None).ok()?;
+    made.uuid = data.uuid;
+    made.parent_uuid = data.parent_uuid;
+    made.user_tag = data.user_tag;
+    let mut index = made;
+    index.set_index_file();
+    index.set_unsealed_index_offset();
+    (made.as_bytes() == data.as_bytes() && header_block(&index) == block).then_some(made)
 }
 
 /// Scan the `file` via seek_data and seek_hole, and creating the [SegmentMapping]s
@@ -336,6 +448,17 @@ pub async fn create_mappings_from_sparse(
     Ok(mappings)
 }
 
+/// Not in the ported source, which panics on a length that no allocation can hold: the
+/// buffer of a `read_at`, or [`ReadBufferError`].
+pub(super) fn zeroed_buffer(len: usize) -> Result<Vec<u8>> {
+    let mut buffer = Vec::new();
+    buffer
+        .try_reserve_exact(len)
+        .map_err(|_| ReadBufferError { len })?;
+    buffer.resize(len, 0);
+    Ok(buffer)
+}
+
 pub(super) fn check_alignment(offset: u64, len: usize) -> Result<()> {
     ensure!(
         offset.is_multiple_of(ALIGNMENT) && len.is_multiple_of(ALIGNMENT_USIZE),
@@ -402,6 +525,166 @@ pub(super) async fn verify_ht(
     }
 }
 
+/// What the header and the trailer of a sealed layer must have the same, or the name of
+/// the first of these that differs. The header/trailer bit, the sealed bit, the place and
+/// the count of the index and the user tag are not compared.
+pub(super) fn differing_field(
+    header: &HeaderTrailer,
+    trailer: &HeaderTrailer,
+) -> Option<&'static str> {
+    if header.uuid != trailer.uuid {
+        Some("uuid")
+    } else if header.parent_uuid != trailer.parent_uuid {
+        Some("parent uuid")
+    } else if header.virtual_size.get() != trailer.virtual_size.get() {
+        Some("virtual size")
+    } else if header.is_data_file() != trailer.is_data_file() {
+        Some("file type")
+    } else if header.is_sparse_rw() != trailer.is_sparse_rw()
+        || header.is_hybrid_rw() != trailer.is_hybrid_rw()
+    {
+        Some("layout")
+    } else {
+        None
+    }
+}
+
+/// Not in the ported source, which checks the header, drops it and trusts the last block:
+/// the trailer of a layer that `layer.proof` proves to be sealed. The bytes of the two
+/// blocks are not a proof, because the writer of a write file can put both into it.
+pub(super) async fn read_sealed_metadata(layer: &SealedLayer) -> Result<ReadOnlyLayerMetadata> {
+    let SealedLayer { file, proof } = layer;
+    let file_size = file.size().await?;
+    if file_size != proof.file_size() {
+        return Err(SealError::FileSize {
+            sealed: proof.file_size(),
+            found: file_size,
+        }
+        .into());
+    }
+    let header = verify_ht(file, false, file_size).await?;
+    let trailer = verify_ht(file, true, file_size).await?;
+    if let Some(field) = differing_field(&header, &trailer) {
+        return Err(SealError::BlocksDiffer { field }.into());
+    }
+    if parse_uuid_field(&trailer.uuid) != Some(proof.uuid()) {
+        return Err(SealError::OtherLayer {
+            sealed: proof.uuid(),
+        }
+        .into());
+    }
+    ensure_whole_sectors(trailer.virtual_size.get())?;
+    Ok(ReadOnlyLayerMetadata {
+        uuid: proof.uuid(),
+        parent: parse_parent_field(&trailer.parent_uuid),
+        virtual_size: trailer.virtual_size.get(),
+        index_offset: trailer.index_offset.get(),
+        index_size: trailer.index_size.get(),
+    })
+}
+
+pub(super) async fn load_readonly_layers_metadata(
+    layers: &[SealedLayer],
+) -> Result<Vec<ReadOnlyLayerMetadata>> {
+    let s = stream::iter(layers.iter().cloned().enumerate())
+        .map(
+            |(layer_index, layer)| async move { (layer_index, read_sealed_metadata(&layer).await) },
+        )
+        .buffer_unordered(layers.len().min(PARALLEL_LOAD_INDEX))
+        // Boxed: without it the compiler cannot prove that a caller's future is `Send`.
+        .boxed()
+        .collect::<Vec<_>>();
+    let results = s.await;
+
+    let mut ordered: Vec<Option<ReadOnlyLayerMetadata>> =
+        std::iter::repeat_with(|| None).take(layers.len()).collect();
+    for (layer_index, result) in results {
+        let slot = ordered
+            .get_mut(layer_index)
+            .context("readonly layer slot out of range")?;
+        *slot = Some(result.context(format!(
+            "failed to read readonly layer {layer_index} metadata"
+        ))?);
+    }
+
+    ordered
+        .into_iter()
+        .enumerate()
+        .map(|(layer_index, entry)| {
+            entry.ok_or_else(|| {
+                FileError::msg(format!(
+                    "parallel readonly metadata read returned missing layer slot {layer_index}"
+                ))
+            })
+        })
+        .collect()
+}
+
+/// Loads the index of a sealed layer. Its place and count are the words of the layer file,
+/// so they are checked before memory is taken for them: the count must be at most
+/// `MAX_SEALED_INDEX_MAPPINGS`, and the index must lie between the header block and the
+/// trailer block.
+pub(super) async fn load_sealed_layer_index(
+    file: &Arc<dyn VirtualFile>,
+    index_offset: u64,
+    index_size: u64,
+) -> Result<Vec<SegmentMapping>> {
+    let file_size = file.size().await?;
+    let trailer_offset = file_size
+        .checked_sub(HEADER_SIZE)
+        .filter(|&offset| offset >= HEADER_SIZE)
+        .with_context(|| {
+            format!("sealed layer file of {file_size} bytes is shorter than a header and a trailer")
+        })?;
+    ensure!(
+        index_size <= MAX_SEALED_INDEX_MAPPINGS,
+        "index size overflow: sealed layer index has {index_size} mappings, more than the \
+         limit {MAX_SEALED_INDEX_MAPPINGS}"
+    );
+    ensure!(
+        index_offset >= HEADER_SIZE,
+        "sealed layer index starts at {index_offset}, inside the header block"
+    );
+    let index_end = index_size
+        .saturating_mul(size_of::<DiskSegmentMapping>() as u64)
+        .saturating_add(index_offset);
+    ensure!(
+        index_end <= trailer_offset,
+        "sealed layer index ends at {index_end}, past the start of the trailer block \
+         {trailer_offset}"
+    );
+    let count =
+        usize::try_from(index_size).context("readonly layer index size does not fit usize")?;
+    let mappings = load_index_and_reset_tags(file, index_offset, count).await?;
+    // Not in the ported source: the bytes of a record lie between the header block and
+    // the index.
+    for m in mappings.iter().filter(|m| !m.zeroed) {
+        let end = m
+            .moffset
+            .checked_add(u64::from(m.length()))
+            .and_then(|sector| sector.checked_mul(ALIGNMENT));
+        ensure!(
+            m.moffset >= HEADER_SIZE / ALIGNMENT && end.is_some_and(|end| end <= index_offset),
+            "sealed layer index has a mapping outside the data of the layer: {} sectors at \
+             sector {}",
+            m.length(),
+            m.moffset
+        );
+    }
+    Ok(mappings)
+}
+
+/// An empty vector with room for `count` items. Where the memory cannot be taken, the
+/// error has the message of `what`.
+pub(super) fn try_vec_with_capacity<T>(
+    count: usize,
+    what: impl FnOnce() -> String,
+) -> Result<Vec<T>> {
+    let mut items = Vec::new();
+    items.try_reserve_exact(count).with_context(what)?;
+    Ok(items)
+}
+
 async fn load_index(
     file: &Arc<dyn VirtualFile>,
     offset: u64,
@@ -422,11 +705,16 @@ async fn load_index(
             .is_some_and(|end| end <= file_size),
         "index range exceeds file size"
     );
-    let mut raw_bytes = vec![0u8; size_bytes];
+    let mut raw_bytes = try_vec_with_capacity::<u8>(size_bytes, || {
+        format!("cannot take {size_bytes} bytes of memory for the index")
+    })?;
+    raw_bytes.resize(size_bytes, 0);
     let read = file.read_at_into(offset, &mut raw_bytes).await?;
     ensure!(read >= size_bytes, "Index file too short");
 
-    let mut mappings = Vec::with_capacity(count);
+    let mut mappings = try_vec_with_capacity::<SegmentMapping>(count, || {
+        format!("cannot take memory for {count} index mappings")
+    })?;
     let stride = size_of::<DiskSegmentMapping>();
 
     for bytes in raw_bytes.chunks_exact(stride) {

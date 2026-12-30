@@ -268,6 +268,11 @@ async fn seek_data_adds_to_the_list_and_returns_the_length_of_the_whole_list() {
         segments,
         [Segment::new(1, 1), Segment::new(2, 2), Segment::new(8, 16)]
     );
+    // A range past the end, and an empty range, add nothing and count the list.
+    for (begin, end) in [(MIB, MIB + 4096), (8192, 4096)] {
+        assert_eq!(file.seek_data(begin, end, &mut segments).await.unwrap(), 3);
+    }
+    assert_eq!(segments.len(), 3);
 }
 
 #[tokio::test]

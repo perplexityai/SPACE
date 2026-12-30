@@ -1,26 +1,33 @@
 //! Tests of the refusals and limits that the ported source does not have: what an open
-//! takes from the files, what a create takes, and what a write of the index may
+//! takes from the files, what a create and a stack take, and what a write of the index may
 //! leave behind. `Rigged` is a file in memory whose writes a test can
 //! make fail.
 
+use super::port_readonly::write_layer;
 use super::port_readwrite_open::{BLOCK, MIB, RECORD, Upper, assert_message, refused};
-use crate::lsmt_file::error::{Result, bail};
+use super::sealed::open_file_ro;
+use crate::lsmt_file::error::{ReadBufferError, Result, bail};
 use crate::lsmt_file::io::virtual_file::VirtualFile;
-use crate::lsmt_file::{LSMTFile, LayerInfo, RwLayout, create_file_rw, open_file_rw};
-use crate::lsmt_index::format::{DiskSegmentMapping, HeaderTrailer};
-use crate::lsmt_index::index::SegmentMapping;
+use crate::lsmt_file::{
+    LSMTFile, LayerInfo, RwLayout, create_file_rw, open_file_rw, stack_files_unchecked,
+};
+use crate::lsmt_index::format::{DiskSegmentMapping, HeaderTrailer, NO_PHYSICAL_OFFSET};
+use crate::lsmt_index::index::{ReadOnlyIndex, SegmentMapping};
 use async_trait::async_trait;
 use bytes::Bytes;
 use std::fs;
 use std::os::unix::fs::FileExt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use tempfile::TempDir;
 use uuid::Uuid;
 use zerocopy::{FromBytes, IntoBytes};
 
 const LOG: RwLayout = RwLayout::LogStructured;
 const HYBRID: RwLayout = RwLayout::HybridLogStructured;
 const SPARSE: RwLayout = RwLayout::Sparse;
+/// Where a layer of one block has its one index record: after the header and the block.
+const RECORD_AT: u64 = 8192;
 
 /// A file in memory. A write after its header block writes at most `fails_after` bytes and
 /// returns an error; `usize::MAX` writes all and returns no error.
@@ -141,6 +148,68 @@ async fn open_refuses_a_record_of_the_header_block() {
     }
 }
 
+/// A sparse write goes to the place of its sector, so a record of logical sector 0 at
+/// physical sector 9 would read what a write of sector 1 puts there. The record is added
+/// after the open, so that the stack is what reads it.
+#[tokio::test]
+async fn a_stack_refuses_a_sparse_record_of_the_place_of_another_sector() {
+    let dir = TempDir::new().unwrap();
+    let base = write_layer(&dir, "base", MIB, &[(4096, 1)], Uuid::now_v7(), None);
+    let lower = open_file_ro(base).await.unwrap();
+    let upper = Upper::created(SPARSE, MIB).await;
+    let file = upper.open(vec![]).await.unwrap();
+    upper.write_records(&[SegmentMapping::new(0, 1, 9, false, 0)]);
+
+    assert_message(
+        &refused(stack_files_unchecked(file, &lower).await.map(drop)),
+        "the index file maps sector 0 of a sparse upper to sector 9 of the data file, not \
+         to sector 8",
+    );
+}
+
+#[tokio::test]
+async fn open_takes_only_the_places_of_its_own_sectors_for_a_sparse_upper() {
+    let image = MIB / 512;
+    for (record, message) in [
+        // A zeroed mapping that keeps a place is written in that place too.
+        (
+            SegmentMapping::new(0, 8, 16, true, 0),
+            "the index file maps sector 0 of a sparse upper to sector 16 of the data file, \
+             not to sector 8"
+                .to_owned(),
+        ),
+        (
+            SegmentMapping::new(image, 8, image + 8, false, 0),
+            format!(
+                "the index file has a mapping past the image of a sparse upper: 8 sectors at \
+                 sector {image} of an image of {image} sectors"
+            ),
+        ),
+        (
+            SegmentMapping::new(image - 1, 2, image + 7, false, 0),
+            format!(
+                "the index file has a mapping past the image of a sparse upper: 2 sectors at \
+                 sector {} of an image of {image} sectors",
+                image - 1
+            ),
+        ),
+    ] {
+        let upper = Upper::created(SPARSE, MIB).await;
+        // Room for the record that lies past the image.
+        upper.set_data_len(BLOCK + MIB + BLOCK);
+        upper.write_records(&[record]);
+        assert_message(&refused(upper.open(vec![]).await), &message);
+    }
+
+    // The last sector of the image, and a mapping that keeps no place.
+    let upper = Upper::created(SPARSE, MIB).await;
+    upper.write_records(&[
+        SegmentMapping::new(image - 1, 1, image + 7, false, 0),
+        SegmentMapping::new(0, 8, NO_PHYSICAL_OFFSET, true, 0),
+    ]);
+    upper.open(vec![]).await.unwrap();
+}
+
 #[tokio::test]
 async fn a_guest_block_that_looks_like_a_trailer_does_not_stop_an_open() {
     for layout in [LOG, HYBRID, SPARSE] {
@@ -167,6 +236,34 @@ async fn a_guest_block_like_a_trailer_does_not_stop_a_sparse_upper_with_no_index
     drop(file);
     let file = open_file_rw(upper.data.clone(), None).await;
     assert!(file.is_ok(), "the upper does not open again");
+}
+
+#[tokio::test]
+async fn a_trailer_past_the_virtual_size_is_that_of_a_sealed_sparse_file() {
+    for with_index in [true, false] {
+        let upper = Upper::new();
+        let mut info = upper.info(SPARSE, MIB);
+        if !with_index {
+            info.findex = None;
+        }
+        create_file_rw(info).await.unwrap();
+        let trailer = trailer_block(&upper.data_path());
+        let data = fs::OpenOptions::new()
+            .write(true)
+            .open(upper.data_path())
+            .unwrap();
+        let end = data.metadata().unwrap().len();
+        assert_eq!(end, BLOCK + MIB);
+        data.write_all_at(&trailer, end).unwrap();
+
+        let index: Option<Arc<dyn VirtualFile>> = if with_index {
+            Some(upper.index.clone())
+        } else {
+            None
+        };
+        let err = refused(open_file_rw(upper.data.clone(), index).await);
+        assert_message(&err, "Cannot open a Sealed LSMT file in RW mode.");
+    }
 }
 
 #[tokio::test]
@@ -307,7 +404,24 @@ async fn create_refuses_a_virtual_size_that_is_no_multiple_of_512() {
 }
 
 #[tokio::test]
+async fn a_sealed_record_of_length_0_is_refused() {
+    let err = refused(read_with_record(&[0; 16]).await);
+    assert!(
+        format!("{err:?}").contains("a record of length 0"),
+        "{err:?}"
+    );
+}
+
+#[tokio::test]
 async fn a_record_of_an_unused_place_is_skipped() {
+    let unused = SegmentMapping::new((1 << 50) - 1, 0, 0, false, 0);
+    let record = DiskSegmentMapping::from_memory(&unused).unwrap();
+    let read = read_with_record(record.as_bytes()).await.unwrap();
+    assert!(read.iter().all(|byte| *byte == 0));
+}
+
+#[tokio::test]
+async fn an_open_for_writes_skips_a_record_of_an_unused_place() {
     let upper = upper_with(0, 1).await;
     let unused = SegmentMapping::new((1 << 50) - 1, 0, 0, false, 0);
     let record = DiskSegmentMapping::from_memory(&unused).unwrap();
@@ -320,6 +434,59 @@ async fn a_record_of_an_unused_place_is_skipped() {
         .unwrap();
     let file = upper.open(vec![]).await.unwrap();
     assert_eq!(byte_at(&file, 0).await, 1);
+}
+
+#[tokio::test]
+async fn the_lower_index_of_a_write_file_keeps_the_size_of_the_write_file() {
+    let dir = TempDir::new().unwrap();
+    let lower_file = write_layer(&dir, "lower", MIB, &[(0, 1)], Uuid::now_v7(), None);
+    // The lower layers are of 1 MiB and map nothing past the 4 KiB of the write file.
+    let mapped = SegmentMapping::new(0, 8, 8, false, 0);
+    let lower = ReadOnlyIndex::new(vec![mapped]).unwrap().with_size(2048);
+    let upper = Upper::created(LOG, 4096).await;
+    let file = LSMTFile::open(
+        upper.data.clone(),
+        Some(upper.index.clone()),
+        Some(Arc::new(lower)),
+        vec![lower_file],
+    )
+    .await
+    .unwrap();
+    let kept = file.index().read().await.lower.clone().unwrap();
+    let older = ReadOnlyIndex::new(vec![SegmentMapping::new(16, 8, 100, false, 0)]).unwrap();
+    assert_eq!(kept.stack_onto(&older).unwrap().mappings(), [mapped]);
+}
+
+/// A length that no allocation holds is refused by name, by both kinds of file.
+#[tokio::test]
+async fn a_read_at_of_more_than_memory_holds_is_refused() {
+    let size = 1u64 << 63;
+    let len = 1usize << 63;
+    let dir = TempDir::new().unwrap();
+    let file = write_layer(&dir, "huge", size, &[(0, 1)], Uuid::now_v7(), None);
+    let read_only = open_file_ro(file).await.unwrap();
+    let upper = Upper::created(LOG, size).await;
+    let written = upper.open(vec![]).await.unwrap();
+    let files: [&dyn VirtualFile; 2] = [&read_only, &written];
+    for file in files {
+        let err = refused(file.read_at(0, len).await);
+        assert_eq!(err.downcast_ref(), Some(&ReadBufferError { len }));
+    }
+}
+
+#[tokio::test]
+async fn a_sealed_mapping_into_the_header_is_refused() {
+    refused_as_outside_the_data(0).await;
+}
+
+#[tokio::test]
+async fn a_sealed_mapping_into_the_index_is_refused() {
+    refused_as_outside_the_data(16).await;
+}
+
+#[tokio::test]
+async fn a_sealed_mapping_into_the_trailer_is_refused() {
+    refused_as_outside_the_data(24).await;
 }
 
 #[tokio::test]
@@ -349,6 +516,35 @@ async fn a_refused_open_keeps_a_torn_index_tail() {
     let before = files_of(&upper);
     refused(upper.open(vec![]).await);
     assert!(files_of(&upper) == before, "a file changed");
+}
+
+#[tokio::test]
+async fn a_stacked_write_file_keeps_its_uuid() {
+    let dir = TempDir::new().unwrap();
+    let first = write_layer(&dir, "first", MIB, &[(0, 1)], Uuid::now_v7(), None);
+    let first = open_file_ro(first).await.unwrap();
+    let upper = Upper::created(LOG, MIB).await;
+    let old = upper.open(vec![]).await.unwrap();
+    let uuid = old.get_uuid(0).unwrap();
+
+    let stacked = stack_files_unchecked(old, &first).await.unwrap();
+    assert_eq!(stacked.get_uuid(1).unwrap(), uuid);
+}
+
+#[tokio::test]
+async fn a_second_stack_does_not_lose_the_first_layer() {
+    let dir = TempDir::new().unwrap();
+    let first = write_layer(&dir, "first", MIB, &[(0, 1)], Uuid::now_v7(), None);
+    let second = write_layer(&dir, "second", MIB, &[(4096, 2)], Uuid::now_v7(), None);
+    let first = open_file_ro(first).await.unwrap();
+    let second = open_file_ro(second).await.unwrap();
+    let upper = Upper::created(LOG, MIB).await;
+    let old = upper.open(vec![]).await.unwrap();
+    let stacked = stack_files_unchecked(old, &first).await.unwrap();
+    assert_eq!(byte_at(&stacked, 0).await, 1, "the first stack");
+
+    let err = refused(stack_files_unchecked(stacked, &second).await);
+    assert_message(&err, "stack_files: the write file has lower layers already");
 }
 
 #[tokio::test]
@@ -402,6 +598,35 @@ fn trailer_block(path: &std::path::Path) -> Vec<u8> {
     head.copy_from_slice(trailer.as_bytes());
     rest.fill(0);
     bytes
+}
+
+/// Opens a layer of one block of 7s whose one index record is replaced by `record`, and
+/// reads the block. An error of the open or of the read is the error of the call.
+async fn read_with_record(record: &[u8]) -> Result<Vec<u8>> {
+    let dir = TempDir::new().unwrap();
+    let layer = write_layer(&dir, "layer", MIB, &[(0, 7)], Uuid::now_v7(), None);
+    let good = open_file_ro(layer.clone()).await.unwrap();
+    assert_eq!(good.read_at(0, 4096).await.unwrap(), block(7));
+
+    fs::OpenOptions::new()
+        .write(true)
+        .open(dir.path().join("layer.data"))
+        .unwrap()
+        .write_all_at(record, RECORD_AT)
+        .unwrap();
+    let file = open_file_ro(layer).await?;
+    Ok(file.read_at(0, 4096).await?.to_vec())
+}
+
+/// A record of 8 sectors with its data at sector `at` of a sealed layer is refused.
+async fn refused_as_outside_the_data(at: u64) {
+    let mapping = SegmentMapping::new(0, 8, at, false, 0);
+    let record = DiskSegmentMapping::from_memory(&mapping).unwrap();
+    let err = refused(read_with_record(record.as_bytes()).await);
+    assert!(
+        format!("{err:?}").contains("a mapping outside the data of the layer"),
+        "{err:?}"
+    );
 }
 
 /// Tests of what the read-write file asks of the files under it: a write that a file takes

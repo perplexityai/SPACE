@@ -280,6 +280,54 @@ async fn a_read_that_waits_for_the_first_write_of_a_block_lets_the_write_end() {
     assert_eq!(end(read).await, &new[..]);
 }
 
+/// A read looks its blocks up before it knows that it must wait. After the wait it looks
+/// them up again and keeps nothing of the first answer: here the write gives block 0 a
+/// mapping that the first answer, which holds block 1 only, does not have.
+#[tokio::test]
+async fn a_read_that_waited_for_a_write_uses_the_mappings_of_after_the_wait() {
+    let (data, file) = gated_hybrid().await;
+    let old = pattern(4096, 89);
+    end(file.write_at(4096, &old)).await;
+
+    let new = pattern(4096, 90);
+    let mut write = file.write_at(0, &new);
+    let gate = data.hold(&mut write).await;
+    let mut read = file.read_at(0, 8192);
+    assert!(
+        waits(&mut read).await,
+        "the read did not wait for the write of its block"
+    );
+
+    gate.notify_one();
+    assert_eq!(end(write).await, 4096);
+    let bytes = end(read).await;
+    assert_eq!(bytes[..4096], new[..]);
+    assert_eq!(bytes[4096..], old[..]);
+}
+
+/// A hybrid write takes its places of the data file while it holds the write lock of the
+/// index, so no two writes plan at one time. A reader of the index holds that lock off: the
+/// write must not come to its data write.
+#[tokio::test]
+async fn a_hybrid_write_does_not_plan_while_the_index_is_read() {
+    let (data, file) = gated_hybrid().await;
+    let index = file.index();
+    let reader = index.read().await;
+
+    let new = pattern(4096, 91);
+    let mut write = file.write_at(0, &new);
+    assert!(waits(&mut write).await, "the write did not wait");
+    assert_eq!(
+        data.size().await.unwrap(),
+        BLOCK,
+        "the write planned while the index was read"
+    );
+
+    drop(reader);
+    assert_eq!(end(write).await, 4096);
+    assert_eq!(end(file.read_at(0, 4096)).await, &new[..]);
+}
+
 // ---------------------------------------------------------------------------
 // which bytes a write takes, and a data write that fails
 // ---------------------------------------------------------------------------

@@ -7,11 +7,20 @@ use crate::lsmt_file::sys::SysError;
 use crate::lsmt_index::index::IndexError;
 use std::error::Error as StdError;
 use std::fmt::Display;
+use uuid::Uuid;
 
 type Cause = Box<dyn StdError + Send + Sync + 'static>;
 
 /// The result of a call of the file layer.
 pub type Result<T, E = FileError> = std::result::Result<T, E>;
+
+/// Why `read_at` of an LSMT file gives no bytes: there is no memory for a buffer of the
+/// length of the read. [`FileError::downcast_ref`] gives it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("read_at cannot allocate a buffer of {len} bytes")]
+pub struct ReadBufferError {
+    pub len: usize,
+}
 
 /// What a [`FileError`] is, for a caller that must turn it into a reply code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,6 +32,91 @@ pub enum FileErrorKind {
     Io(std::io::ErrorKind),
     /// An error that carries no OS error number and is not an `io::Error`.
     Other,
+}
+
+/// Why [`stack_files`](crate::lsmt_file::stack_files) does not take the write file for the
+/// child of the newest lower layer, or why [`open_files_ro`](crate::lsmt_file::open_files_ro)
+/// does not take a layer of its list for the child of the one under it. A `layer` is the
+/// position in that list, where the oldest is 0. An open or a path check of a write file
+/// gives [`DataIndexMismatch`](Self::DataIndexMismatch). [`FileError::downcast_ref`] gives it.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ParentError {
+    /// The parent field of the write file is empty, no uuid or the nil uuid.
+    #[error("the write file names no parent")]
+    UpperNamesNoParent,
+    /// The write file was made over another layer.
+    #[error(
+        "parent uuid mismatch at the write file: it names {declared}, the newest lower layer is {newest}"
+    )]
+    Mismatch { declared: Uuid, newest: Uuid },
+    /// The parent field of a layer over another is empty, no uuid or the nil uuid.
+    #[error("layer {layer} of the list names no parent, and a layer lies under it")]
+    LayerNamesNoParent { layer: usize },
+    /// A layer was made over another layer than the one under it in the list.
+    #[error(
+        "parent uuid mismatch at layer {layer} of the list: it names {declared}, the layer under it is {below}"
+    )]
+    LayerMismatch {
+        layer: usize,
+        declared: Uuid,
+        below: Uuid,
+    },
+    /// The oldest layer names a parent: the layers under it are not in the list.
+    #[error("the oldest layer names the parent {declared}: the layers under it are missing")]
+    BaseNamesParent { declared: Uuid },
+    /// The parent field of the oldest layer holds bytes that are neither empty nor a uuid.
+    #[error("the parent field of the oldest layer is malformed: it is neither empty nor a uuid")]
+    BaseParentMalformed,
+    /// The headers of the data file and of the index file of a write file name different
+    /// parents.
+    #[error("RW data/index parent UUID mismatch")]
+    DataIndexMismatch,
+}
+
+/// Why the open of a sparse upper refuses a record of its index file that has a place in
+/// the data file. A sparse write goes to the place of its sector, whatever the index says,
+/// so a record of another place reads what a write of another sector put there. All the
+/// numbers are sectors. [`FileError::downcast_ref`] gives it.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SparseMappingError {
+    /// The place in the data file is not that of the sector of the disk.
+    #[error(
+        "the index file maps sector {logical} of a sparse upper to sector {physical} of the data file, not to sector {expected}"
+    )]
+    Displaced {
+        logical: u64,
+        physical: u64,
+        expected: u64,
+    },
+    /// The mapping does not end inside the image.
+    #[error(
+        "the index file has a mapping past the image of a sparse upper: {sectors} sectors at sector {logical} of an image of {image} sectors"
+    )]
+    PastImage {
+        logical: u64,
+        sectors: u32,
+        image: u64,
+    },
+}
+
+/// Why a read-only open does not take a file for the sealed layer of its
+/// [`SealProof`](crate::lsmt_file::SealProof). [`FileError::downcast_ref`] gives it for
+/// the open of one layer; the open of several puts the number of the layer in front, and
+/// `source()` leads to it.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SealError {
+    /// A proof cannot name the nil uuid: it names no layer.
+    #[error("the proof of a sealed layer cannot name the nil uuid")]
+    NilUuid,
+    /// The file is longer or shorter than the layer was when it was sealed.
+    #[error("the sealed layer had {sealed} bytes at its seal, the file has {found}")]
+    FileSize { sealed: u64, found: u64 },
+    /// The first block of the file and the last are not of one layer.
+    #[error("the header and the trailer of the layer differ in the {field}")]
+    BlocksDiffer { field: &'static str },
+    /// The two blocks agree on a layer that is not the one of the proof.
+    #[error("the file does not have the uuid of the sealed layer {sealed}")]
+    OtherLayer { sealed: Uuid },
 }
 
 /// The error of the file layer.
@@ -51,6 +145,14 @@ impl FileError {
     /// An error with a message and no cause.
     pub(crate) fn msg(message: impl Into<String>) -> Self {
         Self(Repr::Message(message.into()))
+    }
+
+    /// The error under this one, or under its message, where it is an `E`.
+    pub fn downcast_ref<E: StdError + 'static>(&self) -> Option<&E> {
+        match &self.0 {
+            Repr::Message(_) => None,
+            Repr::Wrapped(cause) | Repr::Context { source: cause, .. } => cause.downcast_ref(),
+        }
     }
 
     /// The kind of the error. Only the error itself is looked at, not its causes. A message
@@ -96,6 +198,30 @@ impl From<nix::errno::Errno> for FileError {
 
 impl From<SysError> for FileError {
     fn from(err: SysError) -> Self {
+        Self(Repr::Wrapped(Box::new(err)))
+    }
+}
+
+impl From<ParentError> for FileError {
+    fn from(err: ParentError) -> Self {
+        Self(Repr::Wrapped(Box::new(err)))
+    }
+}
+
+impl From<ReadBufferError> for FileError {
+    fn from(err: ReadBufferError) -> Self {
+        Self(Repr::Wrapped(Box::new(err)))
+    }
+}
+
+impl From<SealError> for FileError {
+    fn from(err: SealError) -> Self {
+        Self(Repr::Wrapped(Box::new(err)))
+    }
+}
+
+impl From<SparseMappingError> for FileError {
+    fn from(err: SparseMappingError) -> Self {
         Self(Repr::Wrapped(Box::new(err)))
     }
 }

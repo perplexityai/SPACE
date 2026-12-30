@@ -1,11 +1,12 @@
 // Ported from AgentENV storage/overlaybd/src/lsmt/file/types.rs L1-22 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
+// Ported from AgentENV storage/overlaybd/src/lsmt/file/types.rs L77-88 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // Ported from AgentENV storage/overlaybd/src/lsmt/file/types.rs L108-155 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // Ported from AgentENV storage/overlaybd/src/lsmt/file/types.rs L166-227 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // Ported from AgentENV storage/overlaybd/src/lsmt/file/types.rs L235-242 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // Ported from AgentENV storage/overlaybd/src/lsmt/file/types.rs L279-306 at 468d29d6717d4a1256bbbf069a855b4c7f9dd5e9
 // (https://github.com/kvcache-ai/AgentENV). Copyright (c) 2026 AgentENV. MIT License:
 // see LICENSE-AgentENV.txt in this crate. Modified for SPACE by Perplexity AI.
-use crate::lsmt_file::error::{Context, Result, ensure};
+use crate::lsmt_file::error::{Context, Result, SealError, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
@@ -18,8 +19,44 @@ pub(super) const ALIGNMENT_USIZE: usize = 512;
 pub(super) const HEADER_SIZE: u64 = 4096;
 pub(super) const MAX_IO_SIZE: usize = 4 * 1024 * 1024; // 4MB
 pub(super) const ALIGNMENT_4K: usize = 4096;
+pub(super) const PARALLEL_LOAD_INDEX: usize = 32;
 
 pub const MAX_STACK_LAYERS: usize = 255;
+
+/// The most mappings that the index of a sealed layer can have. The load of a sealed layer
+/// refuses a count above it, so a seal must never write more. The count is read from the
+/// layer file itself. A layer of 1 TiB that was written in pieces of 4 KiB that did not
+/// merge has this many mappings: its virtual size / 4096. It bounds one load, not the sum
+/// of the loads.
+pub(super) const MAX_SEALED_INDEX_MAPPINGS: u64 = 268_435_456;
+
+/// What the parent field of a header says.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum ParentField {
+    /// The field is all zero, or it holds the nil uuid as `create` writes it.
+    Absent,
+    Named(Uuid),
+    /// Any other bytes: a base cannot be told from a layer that lost its parent.
+    Malformed,
+}
+
+impl ParentField {
+    pub(super) fn named(self) -> Option<Uuid> {
+        match self {
+            Self::Named(uuid) => Some(uuid),
+            Self::Absent | Self::Malformed => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct ReadOnlyLayerMetadata {
+    pub(super) uuid: Uuid,
+    pub(super) parent: ParentField,
+    pub(super) virtual_size: u64,
+    pub(super) index_offset: u64,
+    pub(super) index_size: u64,
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LSMTFileType {
@@ -138,6 +175,45 @@ impl AppendDigestTracker {
     pub(super) fn digest(&self) -> [u8; 32] {
         self.hasher.clone().finalize().into()
     }
+}
+
+/// What the owner of a layer holds of its seal in a durable record of its own, written
+/// after the seal and its sync have ended. A read-only open takes a file only where it
+/// matches.
+///
+/// Take neither value from the layer file, its size or its blocks: a write file that was
+/// never sealed holds what its writer put there, and that can look like a sealed layer.
+/// The library cannot tell where the values come from.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SealProof {
+    uuid: Uuid,
+    file_size: u64,
+}
+
+impl SealProof {
+    /// The uuid of the sealed layer and the size of its file in bytes. Refuses the nil
+    /// uuid with [`SealError::NilUuid`].
+    pub fn new(uuid: Uuid, file_size: u64) -> Result<Self, SealError> {
+        if uuid.is_nil() {
+            return Err(SealError::NilUuid);
+        }
+        Ok(Self { uuid, file_size })
+    }
+
+    pub fn uuid(&self) -> Uuid {
+        self.uuid
+    }
+
+    pub fn file_size(&self) -> u64 {
+        self.file_size
+    }
+}
+
+/// A layer file together with the proof that it was sealed.
+#[derive(Clone)]
+pub struct SealedLayer {
+    pub file: Arc<dyn VirtualFile>,
+    pub proof: SealProof,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
