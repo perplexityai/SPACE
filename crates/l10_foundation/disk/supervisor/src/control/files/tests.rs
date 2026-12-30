@@ -1,0 +1,213 @@
+use std::fs::File;
+use std::io::{Read as _, Seek as _, Write as _};
+use std::os::fd::{AsFd as _, BorrowedFd, OwnedFd};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use tokio::io::AsyncWriteExt as _;
+use tokio::net::UnixStream;
+
+use crate::control::{ControlError, bind_control};
+
+use super::{
+    FilesError, MAX_FILES, TakeFiles, call_with_files, receive_end, receive_line, send_with_files,
+    serve_files,
+};
+
+fn marked(word: &str) -> File {
+    let mut file = tempfile::tempfile().unwrap();
+    file.write_all(word.as_bytes()).unwrap();
+    file
+}
+
+fn word_of(file: OwnedFd) -> String {
+    let mut file = File::from(file);
+    file.rewind().unwrap();
+    let mut word = String::new();
+    file.read_to_string(&mut word).unwrap();
+    word
+}
+
+#[tokio::test]
+async fn files_of_two_messages_arrive_in_their_order() {
+    let (mut send, receive) = UnixStream::pair().unwrap();
+    let (first, filler, later, last) = (
+        marked("first"),
+        marked("-"),
+        marked("later"),
+        marked("last"),
+    );
+    let mut files: Vec<BorrowedFd<'_>> = vec![filler.as_fd(); 300];
+    files[0] = first.as_fd();
+    files[253] = later.as_fd();
+    files[299] = last.as_fd();
+
+    send_with_files(&mut send, b"{\"files\":300}\n", &files)
+        .await
+        .unwrap();
+    let mut received = receive_line(&receive).await.unwrap();
+    receive_end(&receive).await.unwrap();
+
+    assert_eq!(received.line, b"{\"files\":300}\n");
+    assert_eq!(received.files.len(), 300);
+    assert_eq!(word_of(received.files.remove(299)), "last");
+    assert_eq!(word_of(received.files.remove(253)), "later");
+    assert_eq!(word_of(received.files.remove(0)), "first");
+}
+
+#[tokio::test]
+async fn a_long_line_arrives_whole_with_its_files() {
+    let (mut send, receive) = UnixStream::pair().unwrap();
+    let file = marked("one");
+    let mut line = vec![b'x'; 60 * 1024];
+    line.push(b'\n');
+
+    let files = [file.as_fd()];
+    let (sent, received) = tokio::join!(
+        send_with_files(&mut send, &line, &files),
+        receive_line(&receive)
+    );
+    sent.unwrap();
+    let received = received.unwrap();
+    receive_end(&receive).await.unwrap();
+
+    assert_eq!(received.line, line);
+    assert_eq!(received.files.len(), 1);
+}
+
+/// Sends a pipe's writing end with `line`, lets the receiver refuse, and
+/// says whether the receiver closed its copy.
+async fn refused(line: &[u8], then: &[u8]) -> (FilesError, bool) {
+    let (mut send, receive) = UnixStream::pair().unwrap();
+    let (mut read, write) = std::io::pipe().unwrap();
+    let files = [write.as_fd()];
+    let mut space = [std::mem::MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+    let mut control = rustix::net::SendAncillaryBuffer::new(&mut space);
+    assert!(control.push(rustix::net::SendAncillaryMessage::ScmRights(&files)));
+    send.writable().await.unwrap();
+    rustix::net::sendmsg(
+        &send,
+        &[std::io::IoSlice::new(line)],
+        &mut control,
+        rustix::net::SendFlags::NOSIGNAL,
+    )
+    .unwrap();
+    send.write_all(then).await.unwrap();
+    send.shutdown().await.unwrap();
+    let error = match receive_line(&receive).await {
+        Ok(received) => {
+            let error = receive_end(&receive).await.unwrap_err();
+            drop(received);
+            error
+        }
+        Err(error) => error,
+    };
+    drop(write);
+    // With no writer left the read ends at once; a copy that is still open
+    // would leave it waiting.
+    rustix::io::ioctl_fionbio(&read, true).unwrap();
+    let closed = matches!(read.read(&mut [0; 1]), Ok(0));
+    (error, closed)
+}
+
+#[tokio::test]
+async fn an_unfinished_line_is_refused_and_its_file_closed() {
+    let (error, closed) = refused(b"{\"files\":1", b"").await;
+    assert!(matches!(error, FilesError::Unfinished), "{error}");
+    assert!(closed);
+}
+
+#[tokio::test]
+async fn bytes_after_the_line_are_refused_and_the_file_closed() {
+    let (error, closed) = refused(b"{}\nx", b"").await;
+    assert!(matches!(error, FilesError::AfterLine), "{error}");
+    assert!(closed);
+    let (error, closed) = refused(b"{}\n", b"x").await;
+    assert!(matches!(error, FilesError::AfterLine), "{error}");
+    assert!(closed);
+}
+
+#[tokio::test]
+async fn a_call_with_too_many_files_is_not_sent() {
+    let (mut send, _receive) = UnixStream::pair().unwrap();
+    let file = marked("one");
+    let files = vec![file.as_fd(); MAX_FILES + 1];
+    let error = send_with_files(&mut send, b"{}\n", &files)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, FilesError::TooManyFiles), "{error}");
+}
+
+#[tokio::test]
+async fn a_line_that_cannot_carry_its_files_is_not_sent() {
+    let (mut send, _receive) = UnixStream::pair().unwrap();
+    let file = marked("one");
+    let files = vec![file.as_fd(); 300];
+    for line in [&b"\n"[..], &b"{}"[..], &b"{}\n{}\n"[..]] {
+        let error = send_with_files(&mut send, line, &files).await.unwrap_err();
+        assert!(matches!(error, FilesError::BadLine), "{error}");
+    }
+}
+
+const LIMIT: Duration = Duration::from_secs(5);
+
+/// Serves in `folder` for `uid`; counts the calls that reach the program and
+/// answers each with its number of files.
+fn serve(
+    folder: &std::path::Path,
+    uid: u32,
+    limit: Duration,
+) -> (std::path::PathBuf, Arc<AtomicUsize>) {
+    let path = folder.join("hand.sock");
+    let listener = bind_control(&path).unwrap();
+    let taken = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&taken);
+    let take: Arc<TakeFiles> = Arc::new(move |received| {
+        count.fetch_add(1, Ordering::SeqCst);
+        format!("{}\n", received.map_or(0, |call| call.files.len())).into_bytes()
+    });
+    tokio::spawn(serve_files(listener, uid, limit, take));
+    (path, taken)
+}
+
+fn own_uid() -> u32 {
+    rustix::process::getuid().as_raw()
+}
+
+#[tokio::test]
+async fn a_call_with_files_is_answered() {
+    let folder = tempfile::tempdir().unwrap();
+    let (path, taken) = serve(folder.path(), own_uid(), LIMIT);
+    let file = marked("one");
+    let files = [file.as_fd(), file.as_fd()];
+    let answer = call_with_files(&path, None, b"{}\n", &files, LIMIT).await;
+    assert_eq!(answer.unwrap(), b"2\n");
+    assert_eq!(taken.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_peer_of_another_user_reaches_nothing() {
+    let folder = tempfile::tempdir().unwrap();
+    let (path, taken) = serve(folder.path(), own_uid() + 1, LIMIT);
+    let answer = call_with_files(&path, None, b"{}\n", &[], LIMIT).await;
+    assert!(
+        matches!(answer, Err(ControlError::Closed | ControlError::Io(_))),
+        "{answer:?}"
+    );
+    assert_eq!(taken.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn a_sender_that_does_not_end_reaches_nothing() {
+    let folder = tempfile::tempdir().unwrap();
+    let (path, taken) = serve(folder.path(), own_uid(), Duration::from_millis(100));
+    let mut stream = UnixStream::connect(&path).await.unwrap();
+    stream.write_all(b"{}\n").await.unwrap();
+    let mut answer = Vec::new();
+    tokio::io::AsyncReadExt::read_to_end(&mut stream, &mut answer)
+        .await
+        .unwrap();
+    assert!(answer.is_empty());
+    assert_eq!(taken.load(Ordering::SeqCst), 0);
+}
