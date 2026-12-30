@@ -80,7 +80,7 @@ async fn a_long_line_arrives_whole_with_its_files() {
 /// says whether the receiver closed its copy.
 async fn refused(line: &[u8], then: &[u8]) -> (FilesError, bool) {
     let (mut send, receive) = UnixStream::pair().unwrap();
-    let (mut read, write) = std::io::pipe().unwrap();
+    let (read, write) = std::io::pipe().unwrap();
     let files = [write.as_fd()];
     let mut space = [std::mem::MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
     let mut control = rustix::net::SendAncillaryBuffer::new(&mut space);
@@ -104,10 +104,12 @@ async fn refused(line: &[u8], then: &[u8]) -> (FilesError, bool) {
         Err(error) => error,
     };
     drop(write);
-    // With no writer left the read ends at once; a copy that is still open
-    // would leave it waiting.
-    rustix::io::ioctl_fionbio(&read, true).unwrap();
-    let closed = matches!(read.read(&mut [0; 1]), Ok(0));
+    // With no writer left the read ends; a copy that is still open would
+    // leave it waiting. A process that another test starts holds one until it
+    // runs its own program, so the end is waited for.
+    let mut read = tokio::net::unix::pipe::Receiver::from_owned_fd(read.into()).unwrap();
+    let end = tokio::time::timeout(LIMIT, read.read(&mut [0; 1])).await;
+    let closed = matches!(end, Ok(Ok(0)));
     (error, closed)
 }
 
