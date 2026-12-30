@@ -26,8 +26,10 @@ pub const PUBLISH_LABEL_ENV: &str = "SPACE_NODECTL_PUBLISH_EGRESS_FORWARD_RULES_
 pub const SHIM_PATH_ENV: &str = "SPACE_NODECTL_SHIM_CAPABILITIES_PATH";
 /// Where the shim is installed on a worker.
 pub const DEFAULT_SHIM_PATH: &str = "/usr/local/lib/space/containerd-shim-space-v2";
-/// The shim capability that says it delivers forward rules.
-pub const SHIM_EGRESS_FORWARD_RULES_CAPABILITY: &str = "egress_forward_rules";
+/// The shim capability that says it delivers forward rules through guarded
+/// calls only, and for an annotated Pod wakes with GuardedWake and names
+/// kubelet's pod UID when it prepares a teardown.
+pub const SHIM_EGRESS_FORWARD_RULES_CAPABILITY: &str = "egress_forward_rules_v2";
 
 const FIELD_MANAGER: &str = "space-node-ctl-egress-forward-rules";
 const LABEL_VALUE: &str = "true";
@@ -36,7 +38,7 @@ const LABEL_VALUE: &str = "true";
 const SHIM_CHECK_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long Sandbox Manager's three health answers may take together.
 const MANAGER_READ_TIMEOUT: Duration = Duration::from_secs(5);
-/// How long the Node apply may take.
+/// How long the Node write may take, a merge patch removal included.
 const APPLY_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// What Sandbox Manager's health service says it serves. A service that
@@ -63,9 +65,14 @@ trait NodeLabel: Send + Sync {
     /// The label's value on the cached Node: `None` while the cache has no
     /// Node, `Some(None)` when the cached Node has no label.
     fn cached(&self) -> Option<Option<String>>;
-    /// Apply the label (`set`) or an apply without it, which removes a label
-    /// this field manager left.
-    fn apply(&self, set: bool) -> BoxFuture<'_, Result<(), String>>;
+    /// Apply the label (`set`) or an apply without it, which removes the
+    /// label only where no other field manager also set it. Returns the
+    /// label's value on the Node the apply returned.
+    fn apply(&self, set: bool) -> BoxFuture<'_, Result<Option<String>, String>>;
+    /// Remove the label whichever field managers set it, with a merge patch
+    /// that sets it to null. Returns the label's value on the Node the patch
+    /// returned.
+    fn remove(&self) -> BoxFuture<'_, Result<Option<String>, String>>;
 }
 
 /// The label on the Node `node_name`, written with its own field manager.
@@ -99,7 +106,7 @@ impl NodeLabel for KubeNodeLabel {
         })
     }
 
-    fn apply(&self, set: bool) -> BoxFuture<'_, Result<(), String>> {
+    fn apply(&self, set: bool) -> BoxFuture<'_, Result<Option<String>, String>> {
         Box::pin(async move {
             let nodes: Api<Node> = Api::all(self.kube.clone());
             nodes
@@ -109,10 +116,41 @@ impl NodeLabel for KubeNodeLabel {
                     &Patch::Apply(label_apply(&self.node_name, set)),
                 )
                 .await
-                .map(|_| ())
+                .map(|node| label_on(&node))
                 .map_err(|error| error.to_string())
         })
     }
+
+    fn remove(&self) -> BoxFuture<'_, Result<Option<String>, String>> {
+        Box::pin(async move {
+            let nodes: Api<Node> = Api::all(self.kube.clone());
+            let params = PatchParams {
+                field_manager: Some(FIELD_MANAGER.to_owned()),
+                ..PatchParams::default()
+            };
+            nodes
+                .patch(&self.node_name, &params, &Patch::Merge(label_removal()))
+                .await
+                .map(|node| label_on(&node))
+                .map_err(|error| error.to_string())
+        })
+    }
+}
+
+fn label_on(node: &Node) -> Option<String> {
+    node.metadata
+        .labels
+        .as_ref()?
+        .get(EGRESS_FORWARD_RULES_NODE_LABEL)
+        .cloned()
+}
+
+fn label_removal() -> serde_json::Value {
+    serde_json::json!({
+        "metadata": {
+            "labels": { EGRESS_FORWARD_RULES_NODE_LABEL: null },
+        }
+    })
 }
 
 fn label_apply(node_name: &str, set: bool) -> serde_json::Value {
@@ -215,7 +253,8 @@ fn first_missing(shim: bool, manager: ManagerAnswer) -> Option<Missing> {
 }
 
 /// This task's last write. Only a write that returned success is `Set` or
-/// `Removed`; one that failed or timed out may or may not have applied.
+/// `Removed`; one that failed or timed out may or may not have applied, and a
+/// removal after which the Node still has the label failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LastWrite {
     Never,
@@ -294,13 +333,30 @@ impl<S: ShimCapabilities, M: ManagerServices, N: NodeLabel> Publisher<S, M, N> {
         missing.is_none()
     }
 
+    /// Apply `set`. A removal whose apply returns a Node that still has the
+    /// label, because another field manager also set it, is finished with a
+    /// merge patch; if the Node that returns still has it, the write failed.
+    async fn write(&self, set: bool) -> Result<(), String> {
+        let label = self.node.apply(set).await?;
+        if set || label.is_none() {
+            return Ok(());
+        }
+        tracing::info!(
+            "egress forward rules node label kept by another field manager; removing it with a merge patch"
+        );
+        match self.node.remove().await? {
+            None => Ok(()),
+            Some(_) => Err("the Node still has the label after a merge patch removal".to_owned()),
+        }
+    }
+
     async fn pass(&mut self) {
         let set = self.wanted().await;
         let cached = self.node.cached();
         if !needs_write(self.publish, set, cached.as_ref(), self.last_write) {
             return;
         }
-        let result = match tokio::time::timeout(APPLY_TIMEOUT, self.node.apply(set)).await {
+        let result = match tokio::time::timeout(APPLY_TIMEOUT, self.write(set)).await {
             Ok(result) => result,
             Err(_) => Err(format!("timed out after {}s", APPLY_TIMEOUT.as_secs())),
         };
