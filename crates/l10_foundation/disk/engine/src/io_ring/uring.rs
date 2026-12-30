@@ -99,6 +99,9 @@ const LINK_REFUSED: &str =
 const BUFFER_SELECT_REFUSED: &str =
     "IOSQE_BUFFER_SELECT is refused: the number of the buffer that the kernel picks would be lost";
 
+const DRAIN_REFUSED: &str =
+    "IOSQE_IO_DRAIN is refused: it holds later entries, a cancel too, behind all earlier ones";
+
 const OPCODE_REFUSED: &str = "the opcode of the entry is refused: send does not take it";
 
 /// The opcodes that [send](AsyncIoRing::send) takes. The result of each is a
@@ -124,6 +127,8 @@ fn unsupported<S: AsyncIoRingSQE>(entry: &S) -> Option<&'static str> {
     let [code, flags, ..] = sqe_word::<0, S>(entry);
     if flags & (Flags::IO_LINK | Flags::IO_HARDLINK).bits() != 0 {
         Some(LINK_REFUSED)
+    } else if flags & Flags::IO_DRAIN.bits() != 0 {
+        Some(DRAIN_REFUSED)
     } else if flags & Flags::BUFFER_SELECT.bits() != 0 {
         Some(BUFFER_SELECT_REFUSED)
     } else if !ALLOWED_OPCODES.contains(&code) {
@@ -131,6 +136,12 @@ fn unsupported<S: AsyncIoRingSQE>(entry: &S) -> Option<&'static str> {
     } else {
         None
     }
+}
+
+/// Whether `entry` is an `AsyncCancel`, of either form.
+pub(crate) fn is_cancel<S: AsyncIoRingSQE>(entry: &S) -> bool {
+    let [code, ..] = sqe_word::<0, S>(entry);
+    code == opcode::AsyncCancel::CODE
 }
 
 /// `SPLICE_F_FD_IN_FIXED`: the input of a splice or tee is a slot.
@@ -527,16 +538,28 @@ impl<S: AsyncIoRingSQE> AsyncIoRing<S> {
         if tokio::runtime::Handle::try_current().is_err() {
             return Err(Error::NoRuntime("handle_completion needs a tokio runtime"));
         }
-        let ring_fd = loop {
+        let ring_fd = self.watch_completions().await?;
+        self.reap_completions(ring_fd).await
+    }
+
+    /// The setup of [handle_completion](Self::handle_completion): all that
+    /// can be refused before the first wait. Needs what that function needs.
+    pub(crate) async fn watch_completions(&self) -> Result<AsyncFd<OwnedFd>, Error> {
+        loop {
             if let Ok(ring) = self.ring.try_borrow() {
                 // SAFETY: `ring` is a borrow of the ring, and the ring owns
                 // its descriptor: it is open until this borrow ends, which
                 // is after the call.
                 let watched = unsafe { watch_ring_fd(ring.as_raw_fd()) };
-                break watched?;
+                return watched;
             }
             tokio::task::yield_now().await;
-        };
+        }
+    }
+
+    /// The loop of [handle_completion](Self::handle_completion), on the
+    /// descriptor that [watch_completions](Self::watch_completions) gave.
+    pub(crate) async fn reap_completions(&self, ring_fd: AsyncFd<OwnedFd>) -> Result<(), Error> {
         // there might be entries in cqe before we are epoll on uring, so try reap first
         self.reap_cqe_when_free().await;
         loop {
@@ -738,6 +761,8 @@ impl<S: AsyncIoRingSQE> AsyncIoRing<S> {
     ///
     /// - `IOSQE_IO_LINK` and `IOSQE_IO_HARDLINK`: a chain cannot cross a
     ///   submit, and a submit can come between two entries of this function.
+    /// - `IOSQE_IO_DRAIN`: the entry, and each one queued after it, would wait
+    ///   for every entry before it, also a cancel of one that never ends.
     /// - `IOSQE_BUFFER_SELECT`: the future does not give the number of the
     ///   buffer that the kernel picks.
     /// - An opcode that is not one of: no-op, read, write, fixed read and
@@ -760,13 +785,32 @@ impl<S: AsyncIoRingSQE> AsyncIoRing<S> {
     /// ring with a `user_data` of `1 << 32` or more, also not a raw push or a
     /// message from a ring that does not use this function.
     ///
-    /// Every address in `entry` must stay valid, and its memory must not be
-    /// moved or freed, until the completion of this entry is seen: the
-    /// returned future gives a value. A dropped future, a dropped ring and a
-    /// stopped [handle_completion](Self::handle_completion) do not end this
-    /// duty. The same holds for each file that `entry` names by descriptor:
-    /// it stays open, and the same file, for that time. A call that returns an
-    /// error asks nothing of the caller.
+    /// For every range of memory that `entry` names, directly or through an
+    /// array that it points to:
+    ///
+    /// - The whole range, from its address over its whole length, lies in one
+    ///   live allocation or mapping (for fixed I/O, also in the registered
+    ///   buffer that the entry names). A stable address is not enough.
+    /// - It is readable where the kernel reads it (a write) and writable
+    ///   where the kernel writes it (a read).
+    /// - Every byte that the kernel reads is initialized.
+    /// - While the kernel may write it, nothing else reads or writes it, no
+    ///   Rust reference to it exists, and no other request names it.
+    /// - While the kernel may read it, nothing writes it, also not through
+    ///   another owner of shared memory or through interior mutability.
+    ///
+    /// All of this holds from this call until the completion of this entry
+    /// is seen: the returned future gives a value. A dropped future, a
+    /// cancel (its own completion is not the one of this entry), a time
+    /// limit, a dropped ring and a stopped
+    /// [handle_completion](Self::handle_completion) do not end it. If the
+    /// completion can no longer be seen, it holds for as long as the process
+    /// runs.
+    ///
+    /// Each file that `entry` names by descriptor stays open, and the same
+    /// file, for the same time.
+    ///
+    /// A call that returns an error asks nothing of the caller.
     pub unsafe fn send(&self, entry: S) -> io::Result<RingFuture> {
         if posts_no_success_completion(&entry) {
             let refused = io::Error::new(io::ErrorKind::InvalidInput, SKIP_SUCCESS_REFUSED);

@@ -8,7 +8,7 @@
 //! The request is handled using a mpsc channel.
 
 use io_uring::{opcode, squeue, types};
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::fmt;
 use std::fs::File;
 use std::io;
@@ -16,63 +16,39 @@ use std::mem::ManuallyDrop;
 use std::os::fd::AsRawFd;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::pin;
-use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::mpsc::{SyncSender, sync_channel};
-use std::thread::{JoinHandle, LocalKey};
+use std::thread::JoinHandle;
 use std::time::Duration;
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc::error::TrySendError;
-use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio::task::{JoinSet, LocalSet};
+use tokio::time::{Instant, sleep_until};
 
 use crate::io_ring::error::Error;
-use crate::io_ring::uring::{AsyncIoRing, AsyncIoRingBuilder, AsyncIoRingSQE};
-
-/// The number of requests that can wait in the channel of one worker.
-const QUEUE_DEPTH: usize = 4096;
+use crate::io_ring::uring::{AsyncIoRing, AsyncIoRingBuilder, AsyncIoRingSQE, is_cancel};
 
 /// The number of requests of one worker that can be without an end: the ones
-/// in its channel and the ones in flight. It is the size of the completion
-/// queue of its ring.
+/// in its channel and the ones in flight. Cancels are not among them.
 const MAX_REQUESTS: usize = 4096;
+
+/// The same for `AsyncCancel` entries. They have places of their own, so a
+/// worker whose other places are all taken can still be told to cancel.
+const MAX_CANCELS: usize = 64;
+
+/// The number of requests that can wait in the channel of one worker: room
+/// for each request that has a place.
+const QUEUE_DEPTH: usize = MAX_REQUESTS + MAX_CANCELS;
 
 const WORKER_ENDED: &str = "the io ring worker has ended";
 
-/// How long a worker waits before it submits again, after a submit at the
-/// park of its thread left entries in the queue.
+/// The number of requests that a worker queues before it submits them.
+const SUBMIT_BATCH: usize = 32;
+
+/// How long a worker waits before it submits again, after a submit left
+/// entries in the queue.
 const SUBMIT_AGAIN_AFTER: Duration = Duration::from_millis(10);
-
-/// A closure of this thread that the park hook calls.
-type ParkCall = RefCell<Option<Box<dyn Fn()>>>;
-
-thread_local! {
-    /// The submit of the ring of this worker thread, for the park hook of its
-    /// runtime: the hook must be `Send`, and the ring is not.
-    static SUBMIT: ParkCall = const { RefCell::new(None) };
-    /// Runs after `SUBMIT`: wakes the loop of the worker when entries are
-    /// still queued.
-    static AFTER_SUBMIT: ParkCall = const { RefCell::new(None) };
-}
-
-/// The park hook of the worker's runtime: the thread is about to sleep, so
-/// the queued entries go to the kernel now.
-fn submit_on_park() {
-    call_at_park(&SUBMIT);
-    call_at_park(&AFTER_SUBMIT);
-}
-
-fn call_at_park(call: &'static LocalKey<ParkCall>) {
-    let _no_thread_local = call.try_with(|call| {
-        let Ok(call) = call.try_borrow() else {
-            return;
-        };
-        let Some(call) = call.as_ref() else {
-            return;
-        };
-        call();
-    });
-}
 
 /// Counts the refused submits in a row, and says which of them to log: the
 /// 1st, 2nd, 4th, 8th and so on. So a refusal that lasts writes few lines.
@@ -91,25 +67,17 @@ impl Refusals {
     }
 }
 
-/// The submit of a worker for the park of its thread. An entry that it
-/// cannot give to the kernel stays queued, since there is no other way to
-/// take it back: the loop of the worker makes the thread park again.
-fn park_submit<S: AsyncIoRingSQE>(uring: AsyncIoRing<S>, worker_id: usize) -> Box<dyn Fn()> {
+/// The submit of a worker. An entry that it cannot give to the kernel stays
+/// queued, since there is no other way to take it back.
+fn logged_submit<S: AsyncIoRingSQE>(uring: AsyncIoRing<S>, worker_id: usize) -> Box<dyn Fn()> {
     let refusals = Refusals::default();
     Box::new(move || {
         let submitted = uring.submit_queued();
         let to_log = refusals.note(&submitted);
         if let (Err(err), Some(in_a_row)) = (submitted, to_log) {
-            tracing::error!(?err, worker_id, in_a_row, "on_thread_park callback failed");
+            tracing::error!(?err, worker_id, in_a_row, "the submit of a worker failed");
         }
     })
-}
-
-/// Ends [SUBMIT_AGAIN_AFTER] after the park hook found entries still queued.
-/// Until the hook finds some it has no timer, so an idle worker sleeps.
-async fn submit_again_due(left_queued: &Notify) {
-    left_queued.notified().await;
-    tokio::time::sleep(SUBMIT_AGAIN_AFTER).await;
 }
 
 /// What `on_completion` gets: exactly one of the three, exactly once.
@@ -168,8 +136,9 @@ impl<S, K, F> fmt::Debug for NotSent<S, K, F> {
 pub enum NotSentReason {
     /// The worker thread has ended.
     WorkerEnded,
-    /// The worker has 4096 requests that have not ended, or its channel is
-    /// full. A later call can succeed.
+    /// The worker has 4096 requests that have not ended (for an `AsyncCancel`
+    /// entry: 64 such entries), or its channel is full. A later call can
+    /// succeed.
     QueueFull,
     /// The offset given to [read_at](IoRingHandle::read_at) or
     /// [write_at](IoRingHandle::write_at) is above `i64::MAX`.
@@ -279,6 +248,8 @@ struct IoRingWorker<S: AsyncIoRingSQE> {
     /// Request receiver
     request_rx: mpsc::Receiver<IoRingRequest<S>>,
     uring: AsyncIoRing<S>,
+    /// Gives the queued entries to the kernel. A test can give another one.
+    submit: Box<dyn Fn()>,
 }
 
 /// A handle that used to communicate with IoRingWorker
@@ -286,6 +257,11 @@ struct IoRingWorker<S: AsyncIoRingSQE> {
 /// It is `Send` and `Sync`: any thread can send through it, and it needs no
 /// runtime of the caller. The worker ends when every clone of the handle is
 /// dropped and no entry is queued or in flight.
+///
+/// A drop of the handles cancels nothing. To end a worker with entries that
+/// may never complete, send an `AsyncCancel` entry that matches them, then
+/// drop the handles. A cancel has places of its own, so a worker at its
+/// limit takes it too.
 ///
 /// A write that a caller has given up on is not taken back: it is still
 /// made, and can land over a newer write. See
@@ -295,6 +271,8 @@ pub struct IoRingHandle<S: AsyncIoRingSQE = io_uring::squeue::Entry> {
     request_tx: mpsc::Sender<IoRingRequest<S>>,
     /// [MAX_REQUESTS] places, shared by the clones of the handle.
     limit: Arc<Semaphore>,
+    /// [MAX_CANCELS] places for `AsyncCancel` entries, shared in the same way.
+    cancels: Arc<Semaphore>,
 }
 
 impl<S: AsyncIoRingSQE> Clone for IoRingHandle<S> {
@@ -303,6 +281,7 @@ impl<S: AsyncIoRingSQE> Clone for IoRingHandle<S> {
             worker_id: self.worker_id,
             request_tx: self.request_tx.clone(),
             limit: self.limit.clone(),
+            cancels: self.cancels.clone(),
         }
     }
 }
@@ -326,13 +305,14 @@ pub type WorkerThread = JoinHandle<Result<(), Error>>;
 
 /// Spawn a new thread, create an IoRingWorker and a current_thread tokio runtime.
 ///
-/// The ring of the worker has 2048 submission entries, 4096 completion
+/// The ring of the worker has 2048 submission entries, 8192 completion
 /// entries, no buffer table and no file table. The call blocks until the
-/// ring and the runtime are made.
+/// ring, the runtime and the watcher of the completions are made.
 ///
-/// `Err`: the thread, the ring or the runtime was refused; no thread is
-/// left. The join handle gives `Ok(())` when the worker ended with no entry
-/// in flight, and the error of the completion loop when that loop failed.
+/// `Err`: the thread, the ring, the runtime or the watcher was refused; no
+/// thread is left. The join handle gives `Ok(())` when the worker ended with
+/// no entry in flight, and the error of the completion loop when that loop
+/// failed.
 pub fn spawn_io_ring_worker<S: AsyncIoRingSQE>(
     worker_id: usize,
 ) -> Result<(IoRingHandle<S>, WorkerThread), Error> {
@@ -347,6 +327,7 @@ pub fn spawn_io_ring_worker<S: AsyncIoRingSQE>(
             worker_id,
             request_tx,
             limit: Arc::new(Semaphore::new(MAX_REQUESTS)),
+            cancels: Arc::new(Semaphore::new(MAX_CANCELS)),
         };
         return Ok((handle, thread));
     }
@@ -362,11 +343,11 @@ fn start<S: AsyncIoRingSQE>() -> Result<(AsyncIoRing<S>, Runtime), Error> {
     // FIXME: different args for different S (128 cal use smaller value)
     let ring = AsyncIoRingBuilder::<S>::new()
         .sqe_entries(2048)
-        .cqe_entries(4096)
+        // Above MAX_REQUESTS and MAX_CANCELS together.
+        .cqe_entries(8192)
         .build()?;
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
-        .on_thread_park(submit_on_park)
         .build()
         .map_err(Error::kernel("build tokio runtime for io ring worker"))?;
     Ok((ring, rt))
@@ -386,18 +367,19 @@ fn worker_thread<S: AsyncIoRingSQE>(
             return Err(err);
         }
     };
-    SUBMIT.set(Some(park_submit(uring.clone(), worker_id)));
     let worker = IoRingWorker {
         worker_id,
         request_rx,
+        submit: logged_submit(uring.clone(), worker_id),
         uring,
     };
-    // The spawner waits for this report, so it has not gone away.
-    let _spawner_gone = started.send(());
     let local_set = LocalSet::new();
-    let ended = local_set.block_on(&rt, worker.run());
+    let ready = move || {
+        // The spawner waits for this report, so it has not gone away.
+        let _spawner_gone = started.send(());
+    };
+    let ended = local_set.block_on(&rt, worker.run(ready));
     drop_tasks(&rt, local_set);
-    drop(SUBMIT.take());
     match &ended {
         Ok(()) => tracing::warn!(worker_id, "io ring worker has exited"),
         Err(err) => tracing::error!(?err, worker_id, "io ring worker has exited"),
@@ -445,25 +427,24 @@ fn push_request<S: AsyncIoRingSQE>(
 impl<S: AsyncIoRingSQE> IoRingWorker<S> {
     /// Run the worker event loop
     ///
-    /// It ends with `Ok(())` when every handle is dropped and no entry is in
-    /// flight, and with the error of the completion loop when that loop
-    /// failed. It must run inside a `LocalSet`.
-    async fn run(mut self) -> Result<(), Error> {
+    /// It calls `ready` once the completions of its ring are watched, and
+    /// does not call it when that fails. It ends with `Ok(())` when every
+    /// handle is dropped and no entry is in flight, and with the error of the
+    /// completion loop when that loop failed. It must run inside a
+    /// `LocalSet`.
+    async fn run(mut self, ready: impl FnOnce()) -> Result<(), Error> {
         tracing::info!(worker_id = self.worker_id, "IoRingWorker main loop started");
-        let mut completion = pin!(self.uring.handle_completion());
+        let watched = self.uring.watch_completions().await;
+        if watched.is_ok() {
+            ready();
+        }
+        let mut completion = pin!(async { self.uring.reap_completions(watched?).await });
         // The tasks that wait for a completion, one for each entry in flight.
         let mut waits = JoinSet::new();
         let mut open = true;
-        // Notified by the park hook while entries are queued. A call during
-        // the wait of `submit_again` wakes nobody.
-        let left_queued = Rc::new(Notify::new());
-        let (uring, notify) = (self.uring.clone(), left_queued.clone());
-        AFTER_SUBMIT.set(Some(Box::new(move || {
-            if uring.has_queued() {
-                notify.notify_one();
-            }
-        })));
-        let mut submit_again = pin!(submit_again_due(&left_queued));
+        let mut batch = Vec::with_capacity(SUBMIT_BATCH);
+        // When to submit the entries that the last submit left in the queue.
+        let mut submit_again = None;
         let ended = loop {
             if !open && waits.is_empty() {
                 break Ok(());
@@ -475,16 +456,19 @@ impl<S: AsyncIoRingSQE> IoRingWorker<S> {
                     // request that waits gets its answer from its guard.
                     break ended;
                 }
-                request = self.request_rx.recv(), if open => match request {
-                    Some(IoRingRequest::Io { entry, tx }) => {
+                taken = self.request_rx.recv_many(&mut batch, SUBMIT_BATCH), if open => {
+                    open = taken > 0;
+                    for IoRingRequest::Io { entry, tx } in batch.drain(..) {
                         push_request(&self.uring, entry, tx, &mut waits);
                     }
-                    None => open = false,
+                    // Here and not when the thread sleeps: a task that keeps
+                    // yielding keeps it awake.
+                    submit_again = self.submit_queued();
                 },
-                () = &mut submit_again => {
-                    // The thread parks after this turn of the loop, and the
-                    // park hook submits.
-                    submit_again.set(submit_again_due(&left_queued));
+                () = sleep_until(submit_again.unwrap_or_else(Instant::now)),
+                    if submit_again.is_some() =>
+                {
+                    submit_again = self.submit_queued();
                 }
                 Some(joined) = waits.join_next() => {
                     if let Err(err) = joined {
@@ -505,17 +489,34 @@ impl<S: AsyncIoRingSQE> IoRingWorker<S> {
                 drop(request);
             }
         }
-        // The closure holds the ring.
-        drop(AFTER_SUBMIT.take());
         ended
+    }
+
+    /// Submits, and says when to submit again if entries are still queued:
+    /// the kernel refused the call or took only a part.
+    fn submit_queued(&self) -> Option<Instant> {
+        (self.submit)();
+        self.uring
+            .has_queued()
+            .then(|| Instant::now() + SUBMIT_AGAIN_AFTER)
     }
 }
 
 impl<S: AsyncIoRingSQE> IoRingHandle<S> {
+    /// The places that `entry` takes one of.
+    fn places(&self, entry: &S) -> &Arc<Semaphore> {
+        if is_cancel(entry) {
+            &self.cancels
+        } else {
+            &self.limit
+        }
+    }
+
     /// Sends `entry` to the worker and waits for its result: the result
     /// field of the completion, as the kernel gave it. Nothing is sent
     /// before the first poll. The future waits while the worker has 4096
-    /// requests that have not ended.
+    /// requests that have not ended. An `AsyncCancel` entry is not one of
+    /// them: it waits only while 64 cancels have not ended.
     ///
     /// While the kernel refuses every submit, this future does not resolve.
     /// A caller with a time limit uses
@@ -530,11 +531,15 @@ impl<S: AsyncIoRingSQE> IoRingHandle<S> {
     ///
     /// # Safety
     ///
-    /// Every address in `entry` must stay valid, and its memory must not be
-    /// moved or freed, until this future returns `Ok` or
-    /// `Err(SendIoError::NotQueued)`. After `Err(SendIoError::MayBeInFlight)`,
-    /// and after a drop of this future that was polled once, the memory must
-    /// never be freed.
+    /// What [send](AsyncIoRing::send) asks of every range of memory that
+    /// `entry` names (the whole range in one allocation, the permissions,
+    /// initialized write sources, no other access while the kernel writes and
+    /// no write while it reads) holds from this call until this future returns
+    /// `Ok` or `Err(SendIoError::NotQueued)`. A cancel, its success included,
+    /// does not end it. After `Err(SendIoError::MayBeInFlight)`, and after a
+    /// drop of this future that was polled once, it never ends: the memory is
+    /// never freed or used again, and of a range that the kernel reads only
+    /// reads are left.
     ///
     /// Each file that `entry` names by descriptor must stay open, and the same
     /// file, for the same time: also while a cancel leaves the entry queued.
@@ -544,7 +549,7 @@ impl<S: AsyncIoRingSQE> IoRingHandle<S> {
     /// sends a write to the end of the file, with `Ok`.
     pub async unsafe fn send_io(&self, entry: S) -> Result<i32, SendIoError> {
         // The semaphore is never closed, so this cannot fail.
-        let Ok(counted) = self.limit.clone().acquire_owned().await else {
+        let Ok(counted) = self.places(&entry).clone().acquire_owned().await else {
             return Err(SendIoError::NotQueued(io::Error::other(WORKER_ENDED)));
         };
         let Ok(permit) = self.request_tx.reserve().await else {
@@ -596,9 +601,20 @@ impl<S: AsyncIoRingSQE> IoRingHandle<S> {
     ///
     /// # Safety
     ///
-    /// Every address in `entry` must point into memory that `keep` owns and
-    /// that does not move when `keep` moves (heap memory, a mapping), or
-    /// into memory that is never freed.
+    /// What [send](AsyncIoRing::send) asks of every range of memory that
+    /// `entry` names (the whole range in one allocation, the permissions,
+    /// initialized write sources, no other access while the kernel writes and
+    /// no write while it reads) holds from this call until the closure gets
+    /// [Completion::Done] or [Completion::NotQueued], also while the caller
+    /// has stopped waiting and after a cancel. After
+    /// [Completion::MayBeInFlight] it never ends. An `Err` of this call asks
+    /// nothing.
+    ///
+    /// Each range lies in memory that `keep` owns and that does not move when
+    /// `keep` moves (heap memory, a mapping), or in memory that is never
+    /// freed. `K: Send` does not make that ownership exclusive: where the
+    /// kernel writes, no other handle to the memory (a clone of an `Arc`, say)
+    /// may reach it, and where it reads, none may change it.
     ///
     /// Each file that `entry` names by descriptor must stay open, and the same
     /// file, until the closure gets [Completion::Done] or
@@ -622,9 +638,9 @@ impl<S: AsyncIoRingSQE> IoRingHandle<S> {
         F: FnOnce(Completion<K>) + Send + 'static,
     {
         // The place under the limit comes first, as in `send_io`: so the
-        // channel, as long as the limit, has room for each request that has
-        // one, and no sender waits for room in it.
-        let reserved = match self.limit.clone().try_acquire_owned() {
+        // channel, as long as the two limits together, has room for each
+        // request that has one, and no sender waits for room in it.
+        let reserved = match self.places(&entry).clone().try_acquire_owned() {
             Ok(counted) => match self.request_tx.try_reserve() {
                 Ok(permit) => Ok((permit, counted)),
                 Err(TrySendError::Full(())) => Err(NotSentReason::QueueFull),

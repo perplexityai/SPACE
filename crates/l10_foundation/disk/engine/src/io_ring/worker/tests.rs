@@ -86,6 +86,7 @@ fn channel_handle(depth: usize) -> (IoRingHandle, mpsc::Receiver<IoRingRequest<E
         worker_id: 7,
         request_tx,
         limit: std::sync::Arc::new(tokio::sync::Semaphore::new(4096)),
+        cancels: std::sync::Arc::new(tokio::sync::Semaphore::new(64)),
     };
     (handle, request_rx)
 }
@@ -346,4 +347,25 @@ fn the_tasks_of_a_worker_are_dropped_inside_its_runtime() {
     });
     drop_tasks(&rt, tasks);
     assert!(inside.load(Ordering::SeqCst));
+}
+
+#[test]
+fn cancels_have_64_places_of_their_own() {
+    let (handle, _request_rx) = channel_handle(128);
+    let cancel = || {
+        let every = io_uring::types::CancelBuilder::any();
+        let entry = io_uring::opcode::AsyncCancel2::new(every).build();
+        // SAFETY: a cancel of every request has no address in it.
+        unsafe { handle.send_io_with(entry, (), |_: Completion<()>| {}) }
+    };
+    for _ in 0..64 {
+        let sent = cancel();
+        assert!(sent.is_ok(), "{sent:?}");
+    }
+    let over = cancel().map_err(|back| back.reason);
+    assert_eq!(over, Err(NotSentReason::QueueFull));
+    // Another entry still has its place.
+    // SAFETY: a no-op has no address in it.
+    let sent = unsafe { handle.send_io_with(Nop::new().build(), (), |_: Completion<()>| {}) };
+    assert!(sent.is_ok(), "{sent:?}");
 }

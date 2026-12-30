@@ -27,8 +27,8 @@ use super::{ENDED, Flag, Got, LIMIT, all, block_on, channel_handle, got, reporte
 use crate::io_ring::error::Error;
 use crate::io_ring::uring::{AsyncIoRing, AsyncIoRingBuilder, AsyncIoRingSQE};
 use crate::io_ring::worker::{
-    Completion, IoRingHandle, IoRingRequest, IoRingWorker, Reply, SUBMIT, SendIoError, drop_tasks,
-    park_submit, push_request, spawn_io_ring_worker, submit_on_park,
+    Completion, IoRingHandle, IoRingRequest, IoRingWorker, Reply, SendIoError, drop_tasks,
+    logged_submit, push_request, spawn_io_ring_worker,
 };
 
 const REFUSED: &str = "real_ring: the worker was refused. This test needs a kernel and a \
@@ -300,6 +300,7 @@ fn a_worker_that_stops_with_an_entry_in_flight_reports_may_be_in_flight() {
         worker_id: 9,
         request_tx,
         limit: std::sync::Arc::new(tokio::sync::Semaphore::new(4096)),
+        cancels: std::sync::Arc::new(tokio::sync::Semaphore::new(64)),
     };
     let (reader, _writer) = pipe().expect("make a pipe");
     let buf = Box::leak(vec![0u8; 8].into_boxed_slice());
@@ -316,9 +317,10 @@ fn a_worker_that_stops_with_an_entry_in_flight_reports_may_be_in_flight() {
         let worker = IoRingWorker {
             worker_id: 9,
             request_rx,
+            submit: logged_submit(uring.clone(), 9),
             uring,
         };
-        let mut run = pin!(worker.run());
+        let mut run = pin!(worker.run(|| ()));
         // One poll of the worker takes the request and queues its entry.
         assert!(poll_once(run.as_mut()).is_pending());
         assert_eq!(ring.inflight_req(), 1);
@@ -338,8 +340,8 @@ fn a_worker_that_stops_with_an_entry_in_flight_reports_may_be_in_flight() {
 }
 
 /// Starts worker 3 by hand on a thread of its own, as
-/// `spawn_io_ring_worker` does, but with the submit at the park that
-/// `submit` makes. Returns the thread and the descriptor of the ring.
+/// `spawn_io_ring_worker` does, but with the submit that `submit` makes.
+/// Returns the thread and the descriptor of the ring.
 fn worker_with_submit(
     request_rx: mpsc::Receiver<IoRingRequest<Entry>>,
     submit: impl FnOnce(AsyncIoRing) -> Box<dyn Fn()> + Send + 'static,
@@ -349,20 +351,17 @@ fn worker_with_submit(
         let uring = AsyncIoRingBuilder::<Entry>::new().build().expect(REFUSED);
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
-            .on_thread_park(submit_on_park)
             .build()
             .expect("build a runtime");
-        SUBMIT.set(Some(submit(uring.clone())));
         let ring_fd = uring.ring.borrow().as_raw_fd();
         fd_tx.send(ring_fd).expect("the test waits");
         let worker = IoRingWorker {
             worker_id: 3,
             request_rx,
+            submit: submit(uring.clone()),
             uring,
         };
-        let ended = LocalSet::new().block_on(&rt, worker.run());
-        drop(SUBMIT.take());
-        ended
+        LocalSet::new().block_on(&rt, worker.run(|| ()))
     });
     (fd_rx.recv_timeout(LIMIT).expect(REFUSED), thread)
 }
@@ -373,13 +372,13 @@ fn put_fd(from: &impl AsRawFd, to: RawFd) {
     assert_eq!(unsafe { libc::dup2(from.as_raw_fd(), to) }, to);
 }
 
-/// The kernel refuses a submit at the park: the descriptor of the ring is
+/// The kernel refuses a submit: the descriptor of the ring is
 /// /dev/null for that time. Then the descriptor is good again and nothing
 /// else happens. The request gets its result.
 #[test]
-fn one_refused_submit_at_park_still_gets_an_answer() {
+fn one_refused_submit_still_gets_an_answer() {
     let (handle, request_rx) = channel_handle(4);
-    let (ring_fd, thread) = worker_with_submit(request_rx, |uring| park_submit(uring, 3));
+    let (ring_fd, thread) = worker_with_submit(request_rx, |uring| logged_submit(uring, 3));
     // SAFETY: a no-op has no address in it.
     let sent = block_on(unsafe { handle.send_io(Nop::new().build()) });
     assert!(matches!(sent, Ok(0)), "{sent:?}");
@@ -410,7 +409,7 @@ fn one_refused_submit_at_park_still_gets_an_answer() {
 #[test]
 fn a_request_given_up_under_a_lasting_refusal_keeps_its_buffer_to_the_completion() {
     let (handle, request_rx) = channel_handle(4);
-    let (ring_fd, thread) = worker_with_submit(request_rx, |uring| park_submit(uring, 3));
+    let (ring_fd, thread) = worker_with_submit(request_rx, |uring| logged_submit(uring, 3));
     // SAFETY: a no-op has no address in it.
     let sent = block_on(unsafe { handle.send_io(Nop::new().build()) });
     assert!(matches!(sent, Ok(0)), "{sent:?}");
@@ -487,7 +486,7 @@ fn refuse_submits(ring_fd: RawFd) -> OwnedFd {
 #[test]
 fn a_write_given_up_under_a_lasting_refusal_is_made_later() {
     let (handle, request_rx) = channel_handle(4);
-    let (ring_fd, thread) = worker_with_submit(request_rx, |uring| park_submit(uring, 3));
+    let (ring_fd, thread) = worker_with_submit(request_rx, |uring| logged_submit(uring, 3));
     // SAFETY: a no-op has no address in it.
     let sent = block_on(unsafe { handle.send_io(Nop::new().build()) });
     assert!(matches!(sent, Ok(0)), "{sent:?}");
@@ -541,7 +540,7 @@ fn a_write_given_up_under_a_lasting_refusal_is_made_later() {
 #[test]
 fn a_worker_with_a_queued_entry_ends_only_after_a_submit_is_taken() {
     let (handle, request_rx) = channel_handle(4);
-    let (ring_fd, thread) = worker_with_submit(request_rx, |uring| park_submit(uring, 3));
+    let (ring_fd, thread) = worker_with_submit(request_rx, |uring| logged_submit(uring, 3));
     // SAFETY: a no-op has no address in it.
     let sent = block_on(unsafe { handle.send_io(Nop::new().build()) });
     assert!(matches!(sent, Ok(0)), "{sent:?}");
@@ -573,7 +572,7 @@ fn a_worker_with_a_queued_entry_ends_only_after_a_submit_is_taken() {
 /// it takes does not complete: a read of an empty pipe. The entry behind it
 /// gets its result all the same.
 #[test]
-fn an_entry_that_a_park_leaves_queued_is_submitted_again() {
+fn an_entry_that_a_submit_leaves_queued_is_submitted_again() {
     let (handle, request_rx) = channel_handle(4);
     // Each submit takes one entry of the queue.
     let (_ring_fd, thread) = worker_with_submit(request_rx, |uring| {
@@ -589,7 +588,7 @@ fn an_entry_that_a_park_leaves_queued_is_submitted_again() {
     let mut byte = vec![0u8; 1];
     let read = Read::new(Fd(reader.as_raw_fd()), byte.as_mut_ptr(), 1).build();
     // The first closure runs on the worker thread, so both requests that it
-    // sends are queued before the thread parks again. By then the worker is
+    // sends are queued before the loop submits again. By then the worker is
     // past its start, where events of the new ring can wake it.
     let again = handle.clone();
     let send_both = move |_: Completion<()>| {
@@ -617,7 +616,7 @@ fn an_entry_that_a_park_leaves_queued_is_submitted_again() {
     ended_ok(thread);
 }
 
-/// While no submit is made, the worker parks again after its wait and does
+/// While no submit is made, the worker waits between its tries and does
 /// not spin. When the queue is empty again, it sleeps with no timer.
 #[test]
 fn a_submit_that_fails_for_long_is_tried_again_without_a_spin() {
@@ -639,7 +638,7 @@ fn a_submit_that_fails_for_long_is_tried_again_without_a_spin() {
     assert!(sent.is_ok(), "{sent:?}");
     assert_eq!(rx.recv_timeout(Duration::from_millis(300)).ok(), None);
     let tries = calls.load(Ordering::SeqCst);
-    assert!((4..100).contains(&tries), "{tries} parks in 300 ms");
+    assert!((4..100).contains(&tries), "{tries} tries in 300 ms");
 
     refused.store(false, Ordering::SeqCst);
     assert_eq!(next_done(&rx), 1);
@@ -677,17 +676,7 @@ fn in_own_process(name: &str, test: impl FnOnce()) {
 
 /// From now on the process may open no new descriptor.
 fn allow_no_new_fd() {
-    let mut limit = libc::rlimit {
-        rlim_cur: 0,
-        rlim_max: 0,
-    };
-    // SAFETY: `limit` is a valid rlimit for the call to write.
-    let read = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) };
-    assert_eq!(read, 0);
-    limit.rlim_cur = 0;
-    // SAFETY: `limit` is a valid rlimit for the call to read.
-    let set = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) };
-    assert_eq!(set, 0);
+    allow_fds_below(0);
 }
 
 #[test]
@@ -708,13 +697,14 @@ fn a_completion_loop_that_fails_is_the_error_of_the_worker() {
             let worker = IoRingWorker {
                 worker_id: 7,
                 request_rx,
+                submit: logged_submit(uring.clone(), 7),
                 uring,
             };
             // The loop fails at its first call: the copy of the descriptor.
             allow_no_new_fd();
             let tasks = LocalSet::new();
             let ended = tasks.block_on(&rt, async {
-                tokio::time::timeout(LIMIT, worker.run()).await
+                tokio::time::timeout(LIMIT, worker.run(|| ())).await
             });
             assert!(
                 matches!(&ended, Ok(Err(Error::Kernel("dup ring fd", _)))),
@@ -752,6 +742,7 @@ fn a_failed_worker_answers_a_request_sent_while_it_closes() {
             let worker = IoRingWorker {
                 worker_id: 7,
                 request_rx,
+                submit: logged_submit(uring.clone(), 7),
                 uring,
             };
             // The loop fails at its first call: the copy of the descriptor.
@@ -759,7 +750,7 @@ fn a_failed_worker_answers_a_request_sent_while_it_closes() {
             let (report, rx) = reporter();
             let tasks = LocalSet::new();
             let ended = tasks.block_on(&rt, async {
-                let mut run = pin!(worker.run());
+                let mut run = pin!(worker.run(|| ()));
                 assert!(
                     poll_once(run.as_mut()).is_pending(),
                     "the worker did not wait for the reserved place"
@@ -976,7 +967,7 @@ fn a_write_keeps_its_file_when_the_caller_drops_it() {
     let dir = tempfile::tempdir().expect("make a directory");
     let (first, second) = (dir.path().join("first"), dir.path().join("second"));
     let (handle, request_rx) = channel_handle(4);
-    let (ring_fd, thread) = worker_with_submit(request_rx, |uring| park_submit(uring, 3));
+    let (ring_fd, thread) = worker_with_submit(request_rx, |uring| logged_submit(uring, 3));
     // SAFETY: a no-op has no address in it.
     let sent = block_on(unsafe { handle.send_io(Nop::new().build()) });
     assert!(matches!(sent, Ok(0)), "{sent:?}");
@@ -1105,7 +1096,7 @@ fn a_worker_holds_at_most_4096_requests() {
     }
     // The channel is empty again, so a refusal is not one of a full channel.
     let empty = Instant::now();
-    while handle.request_tx.capacity() < 4096 {
+    while handle.request_tx.capacity() < handle.request_tx.max_capacity() {
         assert!(
             empty.elapsed() < LIMIT,
             "the worker did not take the requests"
@@ -1141,4 +1132,216 @@ fn a_worker_holds_at_most_4096_requests() {
     assert_eq!(rx.recv_timeout(LIMIT), Ok(Got::Done(0, 1)));
     drop(handle);
     ended_ok(thread);
+}
+
+/// Runs `send` on the worker thread, beside a local task of the worker that
+/// yields until the returned flag is set: the thread does not sleep.
+fn beside_a_yielding_task(
+    handle: &IoRingHandle,
+    send: impl FnOnce(&IoRingHandle) + Send + 'static,
+) -> Arc<AtomicBool> {
+    let stop = Arc::new(AtomicBool::new(false));
+    let (next, stopped) = (handle.clone(), stop.clone());
+    let start = move |_: Completion<()>| {
+        tokio::task::spawn_local(async move {
+            while !stopped.load(Ordering::SeqCst) {
+                tokio::task::yield_now().await;
+            }
+        });
+        send(&next);
+    };
+    // SAFETY: a no-op has no address in it.
+    let sent = unsafe { handle.send_io_with(Nop::new().build(), (), start) };
+    assert!(sent.is_ok(), "{sent:?}");
+    stop
+}
+
+#[test]
+fn a_read_completes_while_a_local_task_keeps_yielding() {
+    let (handle, thread) = worker::<Entry>();
+    let zero = Arc::new(File::open("/dev/zero").expect("open /dev/zero"));
+    let (report, rx) = reporter();
+    let stop = beside_a_yielding_task(&handle, move |handle| {
+        let sent = handle.read_at(zero, vec![9u8; 1], 0, report);
+        assert!(sent.is_ok(), "{sent:?}");
+    });
+    let answer = rx.recv_timeout(LIMIT);
+    stop.store(true, Ordering::SeqCst);
+    assert!(
+        matches!(&answer, Ok(Got::Done(1, (_, buf))) if buf == &[0]),
+        "no byte while the task yields: {answer:?}"
+    );
+    drop(handle);
+    ended_ok(thread);
+}
+
+/// The kernel stops a submit behind an entry that it refuses, so the read
+/// is left in the queue for another submit.
+#[test]
+fn a_read_behind_a_short_submit_completes_while_a_task_keeps_yielding() {
+    let (handle, thread) = worker::<Entry>();
+    let zero = Arc::new(File::open("/dev/zero").expect("open /dev/zero"));
+    let (bad_report, bad_rx) = reporter();
+    let (report, rx) = reporter();
+    let stop = beside_a_yielding_task(&handle, move |handle| {
+        let flags = io_uring::types::FsyncFlags::from_bits_retain(2);
+        let bad = Fsync::new(Fd(zero.as_raw_fd())).flags(flags).build();
+        // SAFETY: a sync has no address in it, and `zero` is kept.
+        let sent = unsafe { handle.send_io_with(bad, zero.clone(), bad_report) };
+        assert!(sent.is_ok(), "{sent:?}");
+        let sent = handle.read_at(zero, vec![9u8; 1], 0, report);
+        assert!(sent.is_ok(), "{sent:?}");
+    });
+    let bad = bad_rx.recv_timeout(LIMIT);
+    let answer = rx.recv_timeout(LIMIT);
+    stop.store(true, Ordering::SeqCst);
+    assert!(
+        matches!(bad, Ok(Got::Done(code, _)) if code == -libc::EINVAL),
+        "the first entry was not refused: {bad:?}"
+    );
+    assert!(
+        matches!(&answer, Ok(Got::Done(1, (_, buf))) if buf == &[0]),
+        "no byte while the task yields: {answer:?}"
+    );
+    drop(handle);
+    ended_ok(thread);
+}
+
+/// A cancel of every request of the ring.
+fn cancel_all() -> Entry {
+    let every = io_uring::types::CancelBuilder::any();
+    io_uring::opcode::AsyncCancel2::new(every).build()
+}
+
+fn assert_canceled<K: Debug>(rx: &Receiver<Got<K>>) {
+    match rx.recv_timeout(LIMIT) {
+        Ok(Got::Done(code, _)) if code == -libc::ECANCELED => {}
+        other => panic!("not canceled in the limit: {other:?}"),
+    }
+}
+
+/// Fills a worker with 4096 reads of a pipe whose writer stays open, has
+/// `cancel` send `cancel_all`, and drops the handle: the worker ends.
+fn a_full_worker_is_canceled_by(cancel: impl FnOnce(&IoRingHandle)) {
+    let (handle, thread) = worker::<Entry>();
+    let (reader, writer) = pipe().expect("make a pipe");
+    let reader = Arc::new(File::from(OwnedFd::from(reader)));
+    let (tx, rx) = channel();
+    for _ in 0..4096 {
+        let sent = handle.read_at(reader.clone(), vec![0u8; 1], 0, report_to(tx.clone()));
+        assert!(sent.is_ok(), "{sent:?}");
+    }
+    cancel(&handle);
+    for _ in 0..4096 {
+        assert_canceled(&rx);
+    }
+    drop(handle);
+    ended_ok(thread);
+    drop(writer);
+}
+
+#[test]
+fn a_full_worker_takes_a_cancel_from_send_io_with() {
+    a_full_worker_is_canceled_by(|handle| {
+        let (report, rx) = reporter();
+        // SAFETY: a cancel of every request has no address in it.
+        let sent = unsafe { handle.send_io_with(cancel_all(), (), report) };
+        assert!(sent.is_ok(), "the cancel was refused: {sent:?}");
+        assert_eq!(rx.recv_timeout(LIMIT), Ok(Got::Done(4096, ())));
+    });
+}
+
+#[test]
+fn a_full_worker_takes_a_cancel_from_send_io() {
+    a_full_worker_is_canceled_by(|handle| {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build a runtime");
+        let canceled = rt.block_on(async {
+            // SAFETY: a cancel of every request has no address in it.
+            let cancel = unsafe { handle.send_io(cancel_all()) };
+            tokio::time::timeout(LIMIT, cancel).await
+        });
+        assert!(matches!(canceled, Ok(Ok(4096))), "{canceled:?}");
+    });
+}
+
+const DRAIN_REFUSAL: &str =
+    "IOSQE_IO_DRAIN is refused: it holds later entries, a cancel too, behind all earlier ones";
+
+#[test]
+fn a_drained_entry_is_refused() {
+    let entry = || Nop::new().build().flags(Flags::IO_DRAIN);
+    refused_on_every_path(entry, DRAIN_REFUSAL);
+}
+
+/// A drained no-op behind a read that does not end would hold the cancel
+/// behind it for ever.
+#[test]
+fn a_cancel_behind_a_drain_still_ends_the_read() {
+    let (handle, thread) = worker::<Entry>();
+    let (reader, writer) = pipe().expect("make a pipe");
+    let reader = Arc::new(File::from(OwnedFd::from(reader)));
+    let (report, read_rx) = reporter();
+    let sent = handle.read_at(reader, vec![0u8; 1], 0, report);
+    assert!(sent.is_ok(), "{sent:?}");
+    let (report, drain_rx) = reporter();
+    let drain = Nop::new().build().flags(Flags::IO_DRAIN);
+    // SAFETY: a no-op has no address in it.
+    let sent = unsafe { handle.send_io_with(drain, 1u8, report) };
+    assert!(sent.is_ok(), "{sent:?}");
+    let (report, _cancel_rx) = reporter();
+    // SAFETY: a cancel of every request has no address in it.
+    let sent = unsafe { handle.send_io_with(cancel_all(), (), report) };
+    assert!(sent.is_ok(), "{sent:?}");
+
+    assert_canceled(&read_rx);
+    let refused = Got::NotQueued(DRAIN_REFUSAL.to_owned(), 1u8);
+    assert_eq!(drain_rx.recv_timeout(LIMIT), Ok(refused));
+    drop(handle);
+    ended_ok(thread);
+    drop(writer);
+}
+
+/// Lets the process open no descriptor of the number `limit` or above.
+fn allow_fds_below(limit: libc::rlim_t) {
+    let mut now = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `now` is a valid rlimit for the call to write.
+    let read = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut now) };
+    assert_eq!(read, 0);
+    now.rlim_cur = limit;
+    // SAFETY: `now` is a valid rlimit for the call to read.
+    let set = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &now) };
+    assert_eq!(set, 0);
+}
+
+/// Raises the limit on descriptors one by one, so that each step of the start
+/// is the first to be refused at some limit. A worker that `spawn` returns
+/// has all it needs.
+#[test]
+fn a_ring_that_cannot_be_watched_is_an_error_of_spawn() {
+    in_own_process("a_ring_that_cannot_be_watched_is_an_error_of_spawn", || {
+        let (handle, thread) = worker::<Entry>();
+        drop(handle);
+        ended_ok(thread);
+        let mut watch_refused = false;
+        for limit in 3..256 {
+            allow_fds_below(limit);
+            match spawn_io_ring_worker::<Entry>(5) {
+                Err(Error::Kernel("dup ring fd", _)) => watch_refused = true,
+                Err(_) => {}
+                Ok((handle, thread)) => {
+                    drop(handle);
+                    ended_ok(thread);
+                    assert!(watch_refused, "no limit refused the watcher");
+                    return;
+                }
+            }
+        }
+        panic!("no worker below the limit");
+    });
 }
