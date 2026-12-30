@@ -1432,14 +1432,61 @@ async fn a_retried_activation_rolled_back_under_an_operation_attempt_does_not_st
 /// A suspended sandbox whose checkpoint `start_from_checkpoint` launches
 /// through the node's `Allocate`, which [`CheckpointLaunch::allocations`]
 /// counts. `prepare` runs on the row before the service opens it, and
-/// [`CheckpointLaunch::row`] is the row as it was before `prepare`.
+/// [`CheckpointLaunch::row`] is the row as it was before `prepare`. While
+/// `memory_policy_refused` is set, the node refuses the memory policy read a
+/// cold start makes between its claim and `Allocate`.
 struct CheckpointLaunch {
+    memory_policy_refused: Arc<std::sync::atomic::AtomicBool>,
     service: SandboxManagerService,
     id: String,
     row: crate::db::SandboxRow,
     allocations: Arc<std::sync::atomic::AtomicUsize>,
     _node: crate::node_manager_transport::fake::ServedNodeManager,
     _directory: tempfile::TempDir,
+}
+
+/// The node's answer to the cleanup of an execution no `Allocate` reached: it
+/// still holds the previous one.
+fn cleanup_of_an_unallocated_execution(
+    request: pplx_space_node_mgr_client::proto::CleanupSandboxRequest,
+) -> Result<pplx_space_node_mgr_client::proto::CleanupSandboxResponse, tonic::Status> {
+    Ok(pplx_space_node_mgr_client::proto::CleanupSandboxResponse {
+        retained_execution_id: request.execution_fence.and_then(|fence| fence.previous_id),
+        ..Default::default()
+    })
+}
+
+/// A template-manager that answers every lookup with a template in
+/// `directory`, built for `execution` when it's given.
+fn template_in(
+    directory: &std::path::Path,
+    execution: Option<&pplx_space_execution_spec::ExecutionMetadata>,
+) -> Arc<crate::template_resolver::fake::FakeTemplateResolver> {
+    use pplx_space_template_mgr_client::proto::GetTemplateResponse;
+    let mut metadata = serde_json::json!({
+        "arch": std::env::consts::ARCH,
+        "spaced_version": pplx_space_spaced_protocol::spaced_version(),
+        "spaced_compatibility_family":
+            pplx_space_spaced_guest_protocol::spaced_compatibility_family(),
+    });
+    if let Some(execution) = execution {
+        metadata["schema_version"] =
+            pplx_space_template_manifest::BOUND_TEMPLATE_METADATA_SCHEMA_VERSION.into();
+        metadata["execution"] = serde_json::to_value(execution).unwrap();
+    }
+    std::fs::write(directory.join("metadata.json"), metadata.to_string()).unwrap();
+    let template_dir = directory.to_str().unwrap().to_owned();
+    Arc::new(crate::template_resolver::fake::FakeTemplateResolver::new(
+        move || {
+            Ok(tonic::Response::new(GetTemplateResponse {
+                template_dir: template_dir.clone(),
+                arch: std::env::consts::ARCH.into(),
+                network_policy_authority: crate::db::PolicyAuthority::Local.as_proto_i32(),
+                auto_lifecycle_authority: crate::db::PolicyAuthority::Local.as_proto_i32(),
+                ..Default::default()
+            }))
+        },
+    ))
 }
 
 fn checkpoint_launch<T>(
@@ -1526,16 +1573,24 @@ fn checkpoint_launch<T>(
 
     let allocations = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let observed_allocations = allocations.clone();
+    let memory_policy_refused = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let selected = producer.clone();
     let node = FakeNodeManager::default()
-        .unary("GetNetworkPoolStatus", |_: NetworkPoolStatusRequest| {
-            Ok(NetworkPoolStatusResponse {
-                sandbox_cgroup_memory_mib: 4096,
-                sandbox_guest_memory_max_mib: 3968,
-                sandbox_memory_headroom_mib: 128,
-                ..Default::default()
-            })
+        .unary("GetNetworkPoolStatus", {
+            let refused = Arc::clone(&memory_policy_refused);
+            move |_: NetworkPoolStatusRequest| {
+                if refused.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Err(tonic::Status::unavailable("the node refuses the read"));
+                }
+                Ok(NetworkPoolStatusResponse {
+                    sandbox_cgroup_memory_mib: 4096,
+                    sandbox_guest_memory_max_mib: 3968,
+                    sandbox_memory_headroom_mib: 128,
+                    ..Default::default()
+                })
+            }
         })
+        .unary("CleanupSandbox", cleanup_of_an_unallocated_execution)
         .unary(
             "ResolveExecutionEnvironment",
             move |_: ResolveExecutionEnvironmentRequest| {
@@ -1556,6 +1611,7 @@ fn checkpoint_launch<T>(
         crate::service::SandboxManagerServiceOptions {
             node_manager: node.connector(),
             create_cache_dir: Some(cache),
+            template_resolver: template_in(directory.path(), Some(&producer)),
             ..crate::service::SandboxManagerServiceOptions::for_test()
         },
     );
@@ -1565,6 +1621,7 @@ fn checkpoint_launch<T>(
             id,
             row,
             allocations,
+            memory_policy_refused,
             _node: node,
             _directory: directory,
         },
@@ -1591,6 +1648,7 @@ async fn a_retry_waiting_on_a_rollback_cleanup_sees_its_receipt() {
                 allocations,
                 _node,
                 _directory,
+                ..
             },
             (claim, episode, route),
         ) = checkpoint_launch(|conn, id| {
@@ -1713,6 +1771,7 @@ async fn a_guarded_checkpoint_launch_compares_the_row_after_the_activation_lock(
                     allocations,
                     _node,
                     _directory,
+                    ..
                 },
                 (),
             ) = checkpoint_launch(|_, _| ());
@@ -1841,6 +1900,7 @@ async fn a_guarded_checkpoint_launch_claims_only_the_execution_it_was_given() {
                 allocations,
                 _node,
                 _directory,
+                ..
             },
             (),
         ) = checkpoint_launch(|_, _| ());
@@ -1992,6 +2052,14 @@ fn started_barrier() -> Arc<crate::service::cleanup_executor::TestAdmissionBarri
     Arc::new(crate::service::cleanup_executor::TestAdmissionBarrier {
         entered: tokio::sync::Notify::new(),
         release: tokio::sync::Semaphore::new(16),
+    })
+}
+
+/// A barrier that holds the call until the test adds a permit.
+fn closed_barrier() -> Arc<crate::service::cleanup_executor::TestAdmissionBarrier> {
+    Arc::new(crate::service::cleanup_executor::TestAdmissionBarrier {
+        entered: tokio::sync::Notify::new(),
+        release: tokio::sync::Semaphore::new(0),
     })
 }
 
@@ -2191,31 +2259,8 @@ fn cold_launch() -> (
     use pplx_space_node_mgr_client::proto::{
         AllocateRequest, AllocateResponse, NetworkPoolStatusRequest, NetworkPoolStatusResponse,
     };
-    use pplx_space_template_mgr_client::proto::GetTemplateResponse;
     let directory = tempfile::tempdir().unwrap();
-    std::fs::write(
-        directory.path().join("metadata.json"),
-        serde_json::json!({
-            "arch": std::env::consts::ARCH,
-            "spaced_version": pplx_space_spaced_protocol::spaced_version(),
-            "spaced_compatibility_family":
-                pplx_space_spaced_guest_protocol::spaced_compatibility_family(),
-        })
-        .to_string(),
-    )
-    .unwrap();
-    let template_dir = directory.path().to_str().unwrap().to_owned();
-    let templates = Arc::new(crate::template_resolver::fake::FakeTemplateResolver::new(
-        move || {
-            Ok(tonic::Response::new(GetTemplateResponse {
-                template_dir: template_dir.clone(),
-                arch: std::env::consts::ARCH.into(),
-                network_policy_authority: crate::db::PolicyAuthority::Local.as_proto_i32(),
-                auto_lifecycle_authority: crate::db::PolicyAuthority::Local.as_proto_i32(),
-                ..Default::default()
-            }))
-        },
-    ));
+    let templates = template_in(directory.path(), None);
     let conn = crate::db::test_conn();
     let id = SandboxId::new().to_string();
     crate::db::fixture::insert_test_sandbox(&conn, &id, SandboxState::Stopped);
@@ -2257,15 +2302,23 @@ fn cold_launch() -> (
     let row = crate::db::get_sandbox(&conn, &id).unwrap().unwrap();
     let allocations = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let counted = Arc::clone(&allocations);
+    let memory_policy_refused = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let node = crate::node_manager_transport::fake::FakeNodeManager::default()
-        .unary("GetNetworkPoolStatus", |_: NetworkPoolStatusRequest| {
-            Ok(NetworkPoolStatusResponse {
-                sandbox_cgroup_memory_mib: 4096,
-                sandbox_guest_memory_max_mib: 3968,
-                sandbox_memory_headroom_mib: 128,
-                ..Default::default()
-            })
+        .unary("GetNetworkPoolStatus", {
+            let refused = Arc::clone(&memory_policy_refused);
+            move |_: NetworkPoolStatusRequest| {
+                if refused.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Err(tonic::Status::unavailable("the node refuses the read"));
+                }
+                Ok(NetworkPoolStatusResponse {
+                    sandbox_cgroup_memory_mib: 4096,
+                    sandbox_guest_memory_max_mib: 3968,
+                    sandbox_memory_headroom_mib: 128,
+                    ..Default::default()
+                })
+            }
         })
+        .unary("CleanupSandbox", cleanup_of_an_unallocated_execution)
         .unary("Allocate", move |_: AllocateRequest| {
             counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Ok(AllocateResponse::default())
@@ -2285,6 +2338,7 @@ fn cold_launch() -> (
             id,
             row,
             allocations,
+            memory_policy_refused,
             _node: node,
             _directory: directory,
         },
@@ -2386,6 +2440,270 @@ async fn a_guarded_cold_start_claims_only_the_decided_node_execution() {
             launch.allocations.load(std::sync::atomic::Ordering::SeqCst),
             0
         );
+    })
+    .await;
+}
+
+/// Runs a cold Start of `launch`'s sandbox for `route`, which stores `policy`.
+/// The Start claims the row and fails before it reaches the node's `Allocate`,
+/// and its cleanup puts the row back in `state` on the node execution it had.
+async fn start_fails_before_allocate(
+    launch: &CheckpointLaunch,
+    state: SandboxState,
+    route: &pplx_space_sandbox_model::SpaceApiRouteIdentity,
+    policy: Option<pplx_space_auto_lifecycle::AutoLifecyclePolicy>,
+) {
+    use std::sync::atomic::Ordering;
+    let (service, id) = (&launch.service, &launch.id);
+    let row = || {
+        let db = service.db.lock().unwrap();
+        crate::db::get_sandbox(&db, id).unwrap().unwrap()
+    };
+    let inventory_change_recorded = || {
+        let db = service.db.lock().unwrap();
+        db.query_row(
+            "SELECT COUNT(*) FROM node_dirty_refs WHERE element_value = ?1",
+            crate::db::fixture::params![id],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap()
+            > 0
+    };
+    let execution = row().node_execution_id;
+    assert!(execution.is_some());
+    launch.memory_policy_refused.store(true, Ordering::SeqCst);
+    let error = service
+        .start(crate::service::activation_support::internal_request(
+            crate::proto::StartRequest {
+                sandbox_id: id.clone(),
+                netns_path: Some("/var/run/netns/test".to_owned()),
+                route_identity:
+                    crate::service::activation_support::space_api_route_identity_to_wire(route),
+                activation_auto_lifecycle: policy.map(Into::into),
+                ..Default::default()
+            },
+        ))
+        .await
+        .expect_err("the node refuses the Start's memory policy read");
+    assert!(
+        error.message().contains("the node refuses the read"),
+        "{error}"
+    );
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !(row().state.is_unowned(state) && row().cleanup_completion.is_none()) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the Start's cleanup ends");
+    // The cleanup records the change for the inventory after it wrote the row.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !inventory_change_recorded() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the cleanup's change is recorded");
+    launch.memory_policy_refused.store(false, Ordering::SeqCst);
+    let calls = launch._node.calls();
+    assert!(
+        calls.iter().any(|call| call == "CleanupSandbox"),
+        "the claimed execution is cleaned up: {calls:?}"
+    );
+    assert_eq!(row().node_execution_id, execution);
+    let claim =
+        crate::db::route_activation_claims::OpenRouteActivationClaim::for_cluster_fenced_identity(
+            route,
+            crate::auto_lifecycle_delete_receipts::RouteIdentityProvenance::ClusterFenced,
+        )
+        .unwrap();
+    let db = service.db.lock().unwrap();
+    assert!(
+        crate::db::read::sandbox_view(&db, id)
+            .route_claim()
+            .matches(&claim)
+            .unwrap(),
+        "the failed Start's claim stays open"
+    );
+}
+
+/// A cold launch, or a checkpoint launch whose restore was rolled back once,
+/// with the state its sandbox is in.
+fn dormant_launch(
+    checkpoint: bool,
+) -> (
+    CheckpointLaunch,
+    SandboxState,
+    pplx_space_sandbox_model::SpaceApiRouteIdentity,
+) {
+    if checkpoint {
+        let (launch, route) = checkpoint_launch(|conn, id| {
+            let (_, episode, route) = begin_restore(conn, id, None);
+            roll_back(conn, id, &episode);
+            route
+        });
+        // The local snapshot a restore through `Wake` starts from.
+        let snapshot = launch
+            ._directory
+            .path()
+            .join("cache")
+            .join(&launch.id)
+            .join("snapshot");
+        for artifact in crate::snapshot_upload::COMMON_VM_ARTIFACTS {
+            std::fs::File::create(snapshot.join(artifact.local_name))
+                .and_then(|file| file.set_len(128 << 20))
+                .unwrap();
+        }
+        (launch, SandboxState::Suspended, route)
+    } else {
+        let (launch, route) = cold_launch();
+        (launch, SandboxState::Stopped, route)
+    }
+}
+
+/// A GuardedWake's cold start passed the route generation check, and before it
+/// takes the activation lock a Start of a newer generation claims the row and
+/// fails before the node's `Allocate`. The row is then in the same state on
+/// the same node execution, with the newer Start's open claim: the Wake is
+/// refused with `Aborted`, as a new call of its generation is, claims nothing
+/// and leaves the row as it was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_guarded_start_checks_its_generation_again_before_the_claim() {
+    let api = CurrencyClusterApi::new(ExecutionCurrency::Current);
+    with_cluster_api(api, async || {
+        for blocking in [true, false] {
+            let case = format!("blocking {blocking}");
+            let (launch, route) = cold_launch();
+            let (service, id) = (&launch.service, &launch.id);
+            let held = closed_barrier();
+            let wake = tokio::spawn(crate::service::activation::CLAIM_BARRIER.scope(
+                Arc::clone(&held),
+                {
+                    let service = service.clone();
+                    let request = guarded_wake_request(id, &route, blocking);
+                    async move { service.guarded_wake(request).await }
+                },
+            ));
+            tokio::time::timeout(Duration::from_secs(5), held.entered.notified())
+                .await
+                .expect("the start reaches the activation lock");
+            let newer = pplx_space_sandbox_model::SpaceApiRouteIdentity {
+                route_generation: Some(RouteGeneration::new(GENERATION as u64 + 1).unwrap()),
+                execution_generation: Some(generation(GENERATION + 1)),
+                activation_attempt_id: Some(SandboxActivationAttemptId::new()),
+                ..route.clone()
+            };
+            start_fails_before_allocate(&launch, SandboxState::Stopped, &newer, None).await;
+            let before = {
+                let conn = service.db.lock().unwrap();
+                crate::db::test_fixtures::state_write_fixtures::snapshot(&conn)
+            };
+            held.release.add_permits(1);
+            let error = tokio::time::timeout(Duration::from_secs(10), wake)
+                .await
+                .expect("the Wake answers")
+                .unwrap()
+                .expect_err(&case);
+            assert_eq!(error.code(), tonic::Code::Aborted, "{case}: {error}");
+            assert_eq!(
+                error.message(),
+                format!(
+                    "runtime activation identity generation is not newer than retained generation {}",
+                    GENERATION + 1
+                ),
+                "{case}"
+            );
+            crate::db::test_fixtures::state_write_fixtures::assert_unchanged(
+                &case,
+                &before,
+                &service.db.lock().unwrap(),
+            );
+            assert_eq!(
+                launch.allocations.load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "{case}"
+            );
+        }
+    })
+    .await;
+}
+
+/// A blocking GuardedWake with an implicit wake source read a policy that lets
+/// it wake the sandbox. Before its start or restore takes the activation lock,
+/// a Start of the same route stores a policy that doesn't, and fails before the
+/// node's `Allocate`. The Wake is refused as a new implicit Wake is, claims
+/// nothing and leaves the row as it was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_guarded_start_checks_the_implicit_wake_policy_again_before_the_claim() {
+    let api = CurrencyClusterApi::new(ExecutionCurrency::Current);
+    with_cluster_api(api, async || {
+        for checkpoint in [false, true] {
+            let case = format!("checkpoint {checkpoint}");
+            let (launch, state, route) = dormant_launch(checkpoint);
+            let (service, id) = (&launch.service, &launch.id);
+            let mut wakes = pplx_space_auto_lifecycle::AutoLifecyclePolicy::disabled();
+            wakes.wake.on = vec![pplx_space_auto_lifecycle::AutoLifecycleWakeSource::Access];
+            service
+                .db
+                .lock()
+                .unwrap()
+                .execute(
+                    "UPDATE sandboxes SET auto_lifecycle_json = ?2 WHERE id = ?1",
+                    crate::db::fixture::params![id, serde_json::to_string(&wakes).unwrap()],
+                )
+                .unwrap();
+            let held = closed_barrier();
+            let wake = tokio::spawn(crate::service::activation::START_BARRIER.scope(
+                Arc::clone(&held),
+                {
+                    let service = service.clone();
+                    let mut request = guarded_wake_request(id, &route, true);
+                    request.get_mut().implicit_wake_source =
+                        crate::proto::AutoLifecycleWakeSource::Access as i32;
+                    async move { service.guarded_wake(request).await }
+                },
+            ));
+            tokio::time::timeout(Duration::from_secs(5), held.entered.notified())
+                .await
+                .expect("the policy lets the Wake start the sandbox");
+            start_fails_before_allocate(
+                &launch,
+                state,
+                &route,
+                Some(pplx_space_auto_lifecycle::AutoLifecyclePolicy::disabled()),
+            )
+            .await;
+            let before = {
+                let conn = service.db.lock().unwrap();
+                crate::db::test_fixtures::state_write_fixtures::snapshot(&conn)
+            };
+            held.release.add_permits(1);
+            let error = tokio::time::timeout(Duration::from_secs(10), wake)
+                .await
+                .expect("the Wake answers")
+                .unwrap()
+                .expect_err(&case);
+            assert_eq!(
+                error.code(),
+                tonic::Code::FailedPrecondition,
+                "{case}: {error}"
+            );
+            assert_eq!(
+                error.message(),
+                format!("sandbox is {state}, not started"),
+                "{case}"
+            );
+            crate::db::test_fixtures::state_write_fixtures::assert_unchanged(
+                &case,
+                &before,
+                &service.db.lock().unwrap(),
+            );
+            assert_eq!(
+                launch.allocations.load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "{case}"
+            );
+        }
     })
     .await;
 }

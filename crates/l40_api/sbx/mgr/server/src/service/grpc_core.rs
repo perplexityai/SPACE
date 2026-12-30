@@ -856,10 +856,15 @@ impl SandboxManagerService {
     /// checkpoint, and the read after route adoption compare the row and its
     /// state again. While the row has no running guest they also compare the
     /// node execution of the row the Wake decided from, as Start's claim and
-    /// the resume write do. When one of them, the activity timer write, or a
-    /// refused route adoption finds the row moving, settled in another state
-    /// or on another node execution, the Wake reads the row again and decides
-    /// from it, or answers `WAKE_TRANSITION_WAIT` when non-blocking. The
+    /// the resume write do. When one of them or the activity timer write finds
+    /// the row moving, settled in another state or on another node execution,
+    /// or a transition or a cleanup that owns the row refuses the route
+    /// adoption, the Wake reads the row again and decides from it, or answers
+    /// `WAKE_TRANSITION_WAIT` when non-blocking. A route adoption refused for
+    /// any other reason is answered as it is. Under the activation lock,
+    /// before a start or restore claims the row, the route's generation and
+    /// open claim, and the wake policy of a blocking call with
+    /// `implicit_wake_source`, are checked again with the same answers. The
     /// resume write compares the pod UID again in its own transaction. Route
     /// adoption compares the pod UID again on the row it reads, also when it
     /// has nothing to write, and inside the adoption write's own transaction.
