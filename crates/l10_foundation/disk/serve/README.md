@@ -71,8 +71,8 @@ that the transport adds later, except a `build` whose device node did not open
 builds or recovers a device has to call it. For that caller:
 `NothingToRecover` says that a dead device stands; delete it.
 
-Open: the constructor of the control ring of the transport, `CtrlRing::new`,
-waits with no limit of its own, and nothing here puts one around it.
+The constructor of the control ring of the transport, `CtrlRing::new`, takes a
+limit for its setup, which whoever makes the ring chooses.
 
 ## The witness check
 
@@ -88,10 +88,14 @@ Call it once per unclean end: it syncs duplicates of the given files, which
 share that record with them. Anything but `WitnessVerdict::Ok` means that the
 volume has failed.
 
-It has one limit for the whole call. With no end by then the answer is
-`NotKnown`. Where a file could not be duplicated or the thread not started, the
-answer is `CouldNotRun`: nothing was asked of the disk. A sync with no end keeps
-its thread and its files for as long as the process lives.
+It has one deadline for the whole call. With no end of the syncs by then the
+answer is `NotKnown`, also for syncs that end later and are read before the
+caller gave up: the time they ended counts. No try to start the check and no
+sync of the first file begins after the deadline. Where a file could not be
+duplicated or the thread not started, the answer is `CouldNotRun` with the
+error: nothing was asked of the disk. The check logs nothing, so the caller
+does, off any path that has a limit. A sync with no end keeps its thread and its
+files for as long as the process lives.
 
 No test runs it on a failing disk. A real `fdatasync` that fails is tested with
 the null device, which takes no sync; a sync with no end is a stand-in.

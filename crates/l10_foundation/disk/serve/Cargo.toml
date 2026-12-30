@@ -15,7 +15,6 @@ async-trait = { workspace = true }
 libc = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["rt", "sync"] }
-tracing = { workspace = true }
 
 # internal
 pplx-space-ublk-transport = { workspace = true }

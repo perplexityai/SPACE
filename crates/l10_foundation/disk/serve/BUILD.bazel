@@ -22,7 +22,6 @@ space_rust_library(
         "@crates//:libc-0.2.189",
         "@crates//:thiserror-2.0.20",
         "@crates//:tokio-1.53.3",
-        "@crates//:tracing-0.1.44",
     ],
 )
 
@@ -54,6 +53,5 @@ space_rust_test(
         "@crates//:tempfile-3.27.0",
         "@crates//:thiserror-2.0.20",
         "@crates//:tokio-1.53.3",
-        "@crates//:tracing-0.1.44",
     ],
 )

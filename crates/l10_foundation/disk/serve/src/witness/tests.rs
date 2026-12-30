@@ -4,9 +4,13 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+#[cfg(target_os = "linux")]
 use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
 
-use super::{WitnessVerdict, check_after, check_with, check_witness};
+use super::{
+    RETRY_PAUSE, WitnessVerdict, Work, check_after, check_with, check_witness, retried,
+    spawn_sync_thread,
+};
 
 const LONG: Duration = Duration::from_secs(60);
 
@@ -116,30 +120,115 @@ fn a_check_that_panics_is_failed() {
 
 #[test]
 fn a_check_that_panics_before_its_first_sync_could_not_run() {
-    let panics = || panic!("before the first sync");
-    let verdict = check_after(&file_of(1), None, LONG, panics, |_| Ok(()));
+    let panics = |work: Work| {
+        spawn_sync_thread(Box::new(move || {
+            // Dropped by the panic, not run.
+            let _work = work;
+            panic!("before the first sync");
+        }))
+    };
+    let verdict = check_after(&file_of(1), None, LONG, panics, || {}, |_| Ok(()));
     assert!(
-        matches!(verdict, WitnessVerdict::CouldNotRun),
+        matches!(verdict, WitnessVerdict::CouldNotRun(_)),
+        "{verdict:?}"
+    );
+}
+
+#[test]
+fn syncs_that_end_after_the_limit_are_not_ok_however_late_they_are_read() {
+    let limit = Duration::from_millis(100);
+    let (ends, ended) = mpsc::channel();
+    // The caller is kept from its wait until the answer is there.
+    let late_reader = move || {
+        ended.recv().unwrap();
+        thread::sleep(limit);
+    };
+    let sync = move |_: &File| {
+        thread::sleep(limit * 2);
+        ends.send(()).unwrap();
+        Ok(())
+    };
+    let verdict = check_after(&file_of(1), None, limit, spawn_sync_thread, late_reader, sync);
+    assert!(matches!(verdict, WitnessVerdict::NotKnown), "{verdict:?}");
+}
+
+#[test]
+fn no_sync_starts_after_the_limit() {
+    let limit = Duration::from_millis(100);
+    let (seen, synced) = mpsc::channel();
+    let late_thread = |work: Work| {
+        spawn_sync_thread(Box::new(move || {
+            thread::sleep(limit * 3);
+            work();
+        }))
+    };
+    let sync = move |_: &File| {
+        seen.send(()).unwrap();
+        Ok(())
+    };
+    let verdict = check_after(&file_of(1), None, limit, late_thread, || {}, sync);
+    assert!(matches!(verdict, WitnessVerdict::NotKnown), "{verdict:?}");
+    // The channel closes when the thread has dropped the sync.
+    assert!(synced.recv_timeout(LONG).is_err(), "the sync ran");
+}
+
+#[test]
+fn no_try_starts_after_the_limit() {
+    let limit = RETRY_PAUSE * 2 + RETRY_PAUSE / 2;
+    let since = Instant::now();
+    let mut started = Vec::new();
+    let done = retried(
+        || limit.saturating_sub(since.elapsed()),
+        || -> io::Result<()> {
+            started.push(since.elapsed());
+            Err(io::ErrorKind::WouldBlock.into())
+        },
+    );
+    assert_eq!(done.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+    assert!(!started.is_empty());
+    assert!(started.iter().all(|at| *at < limit), "{started:?}");
+}
+
+#[test]
+fn a_thread_that_fails_to_start_is_started_again() {
+    let mut fails = 2;
+    let spawn = |work: Work| {
+        if fails > 0 {
+            fails -= 1;
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        spawn_sync_thread(work)
+    };
+    let verdict = check_after(&file_of(1), None, LONG, spawn, || {}, File::sync_data);
+    assert!(matches!(verdict, WitnessVerdict::Ok), "{verdict:?}");
+    assert_eq!(fails, 0);
+}
+
+#[test]
+fn a_thread_that_never_starts_could_not_run_and_says_why() {
+    let spawn = |_: Work| Err(io::ErrorKind::WouldBlock.into());
+    let limit = Duration::from_millis(50);
+    let verdict = check_after(&file_of(1), None, limit, spawn, || {}, File::sync_data);
+    assert!(
+        matches!(&verdict, WitnessVerdict::CouldNotRun(error)
+            if error.kind() == io::ErrorKind::WouldBlock),
         "{verdict:?}"
     );
 }
 
 /// Set in the process that may lower its limit of threads.
+#[cfg(target_os = "linux")]
 const ALONE: &str = "PPLX_SPACE_TEST_ALONE";
 
 /// Runs the test `name` in a process of its own, where it may lower the limit
 /// of threads of the user. The system does not hold root to that limit, so
 /// root runs it as another user.
+#[cfg(target_os = "linux")]
 fn alone(name: &str) {
     use std::os::unix::process::CommandExt as _;
 
     // Reached through `/proc`, whatever the folders above the binary allow.
-    let binary = if cfg!(target_os = "linux") {
-        "/proc/self/exe".into()
-    } else {
-        std::env::current_exe().unwrap()
-    };
-    let mut command = std::process::Command::new(binary);
+    let mut command = std::process::Command::new("/proc/self/exe");
     command
         .args([name, "--exact", "--nocapture"])
         .env(ALONE, "1");
@@ -156,6 +245,7 @@ fn alone(name: &str) {
 
 /// The system gives this process no more threads until the soft limit is
 /// raised again. Answers the limit from before.
+#[cfg(target_os = "linux")]
 fn give_no_more_threads() -> Rlimit {
     let before = getrlimit(Resource::Nproc);
     let none = Rlimit {
@@ -166,6 +256,7 @@ fn give_no_more_threads() -> Rlimit {
     before
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn a_check_that_gets_no_thread_is_made_when_one_is_given() {
     if std::env::var_os(ALONE).is_none() {

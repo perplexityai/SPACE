@@ -22,8 +22,8 @@ pub enum WitnessVerdict {
     /// No answer: no end within the limit.
     NotKnown,
     /// The check never started, so nothing was asked of the disk, and what
-    /// its files have to say is still to be heard.
-    CouldNotRun,
+    /// its files have to say is still to be heard. The error says why.
+    CouldNotRun(io::Error),
 }
 
 /// Runs `fdatasync` on the data file and then on the index file, to hear of
@@ -39,9 +39,15 @@ pub enum WitnessVerdict {
 /// share that record with them, so a second call can answer `Ok` after a first
 /// one that did not. Anything but `Ok` means that the volume has failed.
 ///
-/// It blocks, for at most `limit` in all, so do not call it on a thread that
-/// serves requests. The syncs run on a thread of their own. One that has no end
-/// keeps that thread and the duplicated files for as long as the process lives.
+/// It blocks, so do not call it on a thread that serves requests. `limit` is one
+/// deadline for the whole check: no try to start it and no sync of the first
+/// file begins after it, and syncs that ended after it are not
+/// [`WitnessVerdict::Ok`], however early their answer is read. It logs nothing,
+/// as a log call can block past any limit. The system calls of the setup have no
+/// limit of their own.
+///
+/// The syncs run on a thread of their own. One that has no end keeps that thread
+/// and the duplicated files for as long as the process lives.
 pub fn check_witness(data: &File, index: Option<&File>, limit: Duration) -> WitnessVerdict {
     check_with(data, index, limit, File::sync_data)
 }
@@ -52,19 +58,31 @@ fn check_with(
     limit: Duration,
     sync: impl FnMut(&File) -> io::Result<()> + Send + 'static,
 ) -> WitnessVerdict {
-    check_after(data, index, limit, || {}, sync)
+    check_after(data, index, limit, spawn_sync_thread, || {}, sync)
 }
 
-/// [`check_with`], with a step that its thread runs before the first sync.
+/// What the thread of the syncs runs.
+type Work = Box<dyn FnOnce() + Send>;
+
+fn spawn_sync_thread(work: Work) -> io::Result<()> {
+    thread::Builder::new()
+        .name("witness-sync".into())
+        .spawn(work)
+        .map(drop)
+}
+
+/// [`check_with`], with the start of its thread from `spawn`. The caller runs
+/// `given` once the thread has its work, before it waits for the answer.
 fn check_after(
     data: &File,
     index: Option<&File>,
     limit: Duration,
-    before: impl FnOnce() + Send + 'static,
+    mut spawn: impl FnMut(Work) -> io::Result<()>,
+    given: impl FnOnce(),
     sync: impl FnMut(&File) -> io::Result<()> + Send + 'static,
 ) -> WitnessVerdict {
     let start = Instant::now();
-    let left = || limit.saturating_sub(start.elapsed());
+    let left = move || limit.saturating_sub(start.elapsed());
     // A check that could not be started says nothing of the writes, so a lack
     // of files or threads is waited out.
     let files = retried(left, || {
@@ -74,45 +92,53 @@ fn check_after(
             .map(File::try_clone)
             .collect::<io::Result<Vec<File>>>()
     });
-    let Some(files) = files else {
-        return WitnessVerdict::CouldNotRun;
+    let files = match files {
+        Ok(files) => files,
+        Err(error) => return WitnessVerdict::CouldNotRun(error),
     };
     // Set before the first sync, so that an end with no answer before it
     // says that nothing was asked of the disk.
     let began = Arc::new(AtomicBool::new(false));
-    let mut before: Option<Box<dyn FnOnce() + Send>> = Some(Box::new(before));
     let thread = retried(left, || {
         // The work is given after the start: a failed start takes nothing.
-        let (give, take) =
-            mpsc::sync_channel::<(Vec<File>, _, Option<Box<dyn FnOnce() + Send>>)>(1);
+        let (give, take) = mpsc::sync_channel::<(Vec<File>, _)>(1);
         let (answer, answered) = mpsc::channel();
         let begins = Arc::clone(&began);
-        thread::Builder::new()
-            .name("witness-sync".into())
-            .spawn(move || {
-                if let Ok((files, mut sync, before)) = take.recv() {
-                    if let Some(before) = before {
-                        before();
-                    }
-                    begins.store(true, Ordering::SeqCst);
-                    let synced = files.iter().try_for_each::<_, io::Result<()>>(&mut sync);
-                    // No one listens after the limit.
-                    drop(answer.send(synced));
+        spawn(Box::new(move || {
+            if let Ok((files, mut sync)) = take.recv() {
+                // A sync uses up the errors of its file, and after the
+                // deadline nobody may hear them.
+                if left().is_zero() {
+                    return;
                 }
-            })?;
+                begins.store(true, Ordering::SeqCst);
+                let synced = files.iter().try_for_each::<_, io::Result<()>>(&mut sync);
+                // No one listens after the limit.
+                drop(answer.send((synced, start.elapsed())));
+            }
+        }))?;
         Ok((give, answered))
     });
-    let Some((give, answered)) = thread else {
-        return WitnessVerdict::CouldNotRun;
+    let (give, answered) = match thread {
+        Ok(thread) => thread,
+        Err(error) => return WitnessVerdict::CouldNotRun(error),
     };
     // A thread that is gone gives no answer below.
-    drop(give.send((files, sync, before.take())));
+    drop(give.send((files, sync)));
+    given();
     match answered.recv_timeout(left()) {
-        Ok(Ok(())) => WitnessVerdict::Ok,
-        Ok(Err(error)) => WitnessVerdict::Failed(error),
-        Err(mpsc::RecvTimeoutError::Timeout) => WitnessVerdict::NotKnown,
+        // When the syncs ended counts, not when this thread got to read it.
+        Ok((Ok(()), took)) if took < limit => WitnessVerdict::Ok,
+        Ok((Ok(()), _)) | Err(mpsc::RecvTimeoutError::Timeout) => WitnessVerdict::NotKnown,
+        Ok((Err(error), _)) => WitnessVerdict::Failed(error),
         Err(mpsc::RecvTimeoutError::Disconnected) if !began.load(Ordering::SeqCst) => {
-            WitnessVerdict::CouldNotRun
+            if left().is_zero() {
+                WitnessVerdict::NotKnown
+            } else {
+                WitnessVerdict::CouldNotRun(io::Error::other(
+                    "the thread ended before the first sync",
+                ))
+            }
         }
         // It started and may have heard of a loss that no one can ask for now.
         Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -121,23 +147,21 @@ fn check_after(
     }
 }
 
-/// Tries `step` until it works or nothing is left of the time.
-fn retried<T>(left: impl Fn() -> Duration, mut step: impl FnMut() -> io::Result<T>) -> Option<T> {
-    let mut said = false;
-    loop {
+/// Tries `step` until it works or the time is up. No try starts after that. The
+/// error is that of the last try.
+fn retried<T>(
+    left: impl Fn() -> Duration,
+    mut step: impl FnMut() -> io::Result<T>,
+) -> io::Result<T> {
+    let mut last = io::Error::from(io::ErrorKind::TimedOut);
+    while !left().is_zero() {
         match step() {
-            Ok(done) => return Some(done),
-            Err(error) if !said => {
-                tracing::error!(%error, "a flush through a witness could not start, tried again");
-                said = true;
-            }
-            Err(_) => {}
-        }
-        if left().is_zero() {
-            return None;
+            Ok(done) => return Ok(done),
+            Err(error) => last = error,
         }
         thread::sleep(left().min(RETRY_PAUSE));
     }
+    Err(last)
 }
 
 #[cfg(test)]
