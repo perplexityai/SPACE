@@ -265,9 +265,9 @@ refused. Otherwise the clear behaves as with the setting off:
   the write takes the database lock. A sandbox that stopped being orphaned
   keeps its override, and the clear is `ABORTED`.
 - If a sandbox whose clear applied is later restored under its owner and
-  template, it inherits that template's default. A `Start` sent to Sandbox
-  Manager then needs a reference, and a wake doesn't, as listed under "Not
-  covered".
+  template, it inherits that template's default. If that default is under
+  cluster authority, a `Start` sent to Sandbox Manager then needs a
+  reference. A wake doesn't, as listed under "Not covered".
 
 Template Manager refuses an `UpdateTemplateSettings` that sets a network
 policy under cluster authority without a reference, and any `RegisterTemplate`
