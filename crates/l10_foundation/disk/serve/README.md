@@ -57,7 +57,8 @@ apart from the ends that the stop causes.
 
 The wait has `STOP_LIMIT`, 30 s, for the stop and the end of the queues. With no
 end by then the process ends with 75. A thread watches the time, so a wait that
-blocks its caller is ended too.
+blocks its caller is ended too, and so does a wait that was dropped: only the
+end of the wait calls the thread off.
 
 For the errors of the transport the rule is to fail closed: once an add may have
 reached the kernel, and on any recovery, an error means that the device still

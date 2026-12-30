@@ -8,6 +8,8 @@ use std::pin::pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::task::Poll;
+#[cfg(target_os = "linux")]
+use std::time::Instant;
 use std::time::Duration;
 
 #[cfg(target_os = "linux")]
@@ -201,22 +203,31 @@ where
 
 /// Waits for the stop of the device. A wait that fails or has no end within
 /// `limit` ends the process. A thread watches the time, so a wait that blocks
-/// its caller is ended too.
+/// its caller is ended too. Only the end of the wait calls the thread off: a
+/// wait that is dropped still ends the process at the limit.
 #[cfg(target_os = "linux")]
 async fn wait_within(device: impl AwaitStop, limit: Duration) {
     let (done, ended) = mpsc::channel::<()>();
     let watcher = std::thread::Builder::new().spawn(move || {
-        if ended.recv_timeout(limit) == Err(mpsc::RecvTimeoutError::Timeout) {
-            end_process(&format!(
-                "the wait for the stop had no end within {limit:?}"
-            ));
+        let since = Instant::now();
+        match ended.recv_timeout(limit) {
+            Ok(()) => return,
+            // The wait was dropped with no end.
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                std::thread::sleep(limit.saturating_sub(since.elapsed()));
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
+        end_process(&format!(
+            "the wait for the stop had no end within {limit:?}"
+        ));
     });
     if let Err(error) = watcher {
         end_process(&format!("no thread watches the wait for the stop: {error}"));
     }
     let stopped = device.stopped().await;
-    drop(done);
+    // It fails only when the thread is ending the process.
+    let _ = done.send(());
     if let Err(error) = &stopped {
         end_process_if_device_stands(DeviceCall::Stop, error);
     }
@@ -228,8 +239,8 @@ impl<Q: QueueEnds + AwaitStop> ServingDevice<Q> {
     /// [`STOP_LIMIT`], for another process to stop the device. It returns only
     /// when the device is stopped. That process deletes it after this one ends.
     ///
-    /// Dropping this future before it returns gives up the limit. The owner
-    /// must then end the process.
+    /// Dropping this future once it has been polled keeps the limit: the
+    /// process ends at it. The owner should end the process without that wait.
     pub async fn stop(self) {
         wait_within(self.into_stopping().await, STOP_LIMIT).await;
     }

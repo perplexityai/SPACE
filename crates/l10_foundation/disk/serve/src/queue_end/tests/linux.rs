@@ -80,6 +80,22 @@ fn a_wait_for_the_stop_that_blocks_its_thread_ends_the_process() {
 }
 
 #[test]
+fn a_dropped_wait_for_the_stop_keeps_its_limit() {
+    if !is_child() {
+        return assert_ended_for(
+            "linux::a_dropped_wait_for_the_stop_keeps_its_limit",
+            "had no end",
+        );
+    }
+    let (device, _ends) = two_queues();
+    let device = Stops(device, std::future::pending());
+    let limit = Duration::from_millis(200);
+    let dropped = run(async { tokio::time::timeout(limit / 4, wait_within(device, limit)).await });
+    assert!(dropped.is_err(), "the wait has no end");
+    std::thread::sleep(limit * 10);
+}
+
+#[test]
 fn a_stop_that_comes_in_time_is_not_ended_later() {
     let limit = Duration::from_millis(100);
     if !is_child() {
