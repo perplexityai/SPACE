@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -1179,6 +1180,28 @@ func TestGuardedStartWithoutConfirmation(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A StopExecution refused as not admitted for as long as the row holds this
+// execution is sent until the teardown's timeout, and Create then fails with
+// the last refusal.
+func TestUnconfirmedStartStopRefusedUntilTheTimeout(t *testing.T) {
+	shortRetries(t, 50*time.Millisecond)
+	t.Run("marked Unavailable", inBubble(func(t *testing.T) {
+		client := &guardedClient{starts: []guardedCall{{accepted: ""}}, notAdmitted: math.MaxInt, rowID: guardedExecution()}
+		began := time.Now()
+		_, err := runGuardedPod(t, client, startPod("checkpoint restore", withRef(sandboxPolicyRef("2"))))
+		if elapsed := time.Since(began); elapsed < unconfirmedStartTeardownTimeout || elapsed > guardedPolicyRetryBudget+unconfirmedStartTeardownTimeout {
+			t.Fatalf("ran %s, want the teardown's %s timeout", elapsed, unconfirmedStartTeardownTimeout)
+		}
+		want := "STARTED; its StopExecution wasn't admitted: rpc error: code = Unavailable desc = not admitted"
+		if status.Code(err) != codes.FailedPrecondition || !strings.Contains(err.Error(), "may still be running") || !strings.Contains(err.Error(), want) {
+			t.Fatalf("err = %v, want FailedPrecondition with %q", err, want)
+		}
+		if client.count("stop") < 2 || client.count("delete") != 0 {
+			t.Fatalf("calls = %v, want repeated stops and no delete", client.calls)
+		}
+	}))
 }
 
 // The Create error says whether the teardown after an unconfirmed Start
