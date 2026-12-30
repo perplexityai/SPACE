@@ -486,6 +486,105 @@ pub(super) fn validate_pool_member_create_options(
     Ok(())
 }
 
+/// The checks a requested sandbox must pass to be reused, in the order
+/// Create answers them: its create parameters, then cleanup, then its state.
+pub(super) fn check_requested_reuse(
+    existing: &crate::db::SandboxRow,
+    requested: &RequestedSandboxCreateSpec<'_>,
+) -> Result<(), Status> {
+    let mismatches = requested_sandbox_create_mismatches(existing, requested);
+    if !mismatches.is_empty() {
+        return Err(Status::already_exists(format!(
+            "requested sandbox {} exists with incompatible create parameters: {}",
+            existing.id,
+            mismatches.join(", ")
+        )));
+    }
+    if existing.state.is_cleanup_owned() {
+        return Err(Status::unavailable(format!(
+            "requested sandbox {} is still completing activation cleanup; retry",
+            existing.id
+        )));
+    }
+    if !requested_create_reuse_state(existing.state) {
+        return Err(Status::already_exists(format!(
+            "requested sandbox {} already exists in state {}",
+            existing.id, existing.state
+        )));
+    }
+    Ok(())
+}
+
+/// The fields of a sandbox's own network policy a guarded reuse compared
+/// its reference with.
+#[derive(PartialEq)]
+pub(super) struct ComparedPolicy {
+    network_policy_override: Option<pplx_space_net_common::NetworkPolicy>,
+    generation: u64,
+    authority: crate::db::PolicyAuthority,
+}
+
+impl ComparedPolicy {
+    pub(super) fn of(sandbox: &crate::db::SandboxRow) -> Self {
+        Self {
+            network_policy_override: sandbox.network_policy_override.clone(),
+            generation: sandbox.network_policy_generation,
+            authority: sandbox.network_policy_authority,
+        }
+    }
+}
+
+impl SandboxManagerService {
+    /// The policy `existing`, a guarded reuse's row as last read, holds:
+    /// its override, deny-all for an orphan, or else the template default
+    /// fetched before the row was read, `fetched_default`. Nothing is looked
+    /// up here. A failed fetch is returned only when the row still
+    /// inherits. Today's caller fetches a default whenever the row it
+    /// compares inherits, so an inheriting row with no default fetched is a
+    /// guard against a future caller, refused with the mismatch marker.
+    pub(super) async fn reused_sandbox_policy(
+        &self,
+        existing: &crate::db::SandboxRow,
+        fetched_default: Option<Result<super::network_policy::EffectiveNetworkPolicy, Status>>,
+    ) -> Result<super::network_policy::EffectiveNetworkPolicy, Status> {
+        let inherits_default = existing.network_policy_override.is_none()
+            && !super::auth_lookup::sandbox_is_orphaned(existing);
+        let template_default = match (inherits_default, fetched_default) {
+            (false, _) => None,
+            (true, Some(fetched)) => Some(fetched?),
+            (true, None) => {
+                return Err(pplx_space_sbx_mgr_client::policy_ref_mismatch_status(
+                    Status::failed_precondition(format!(
+                        "requested sandbox {}'s network policy changed during the check; retry",
+                        existing.id
+                    )),
+                ));
+            }
+        };
+        self.effective_network_policy_with_default(existing, template_default)
+            .await
+    }
+}
+
+/// Refuses a guarded reuse whose sandbox, read again, holds an override,
+/// generation or authority other than the one its reference was compared
+/// with. The refusal carries the mismatch marker, so the caller retries
+/// with the reference it then reads.
+pub(super) fn require_compared_policy(
+    compared: &ComparedPolicy,
+    existing: &crate::db::SandboxRow,
+) -> Result<(), Status> {
+    if ComparedPolicy::of(existing) == *compared {
+        return Ok(());
+    }
+    Err(pplx_space_sbx_mgr_client::policy_ref_mismatch_status(
+        Status::failed_precondition(format!(
+            "requested sandbox {}'s network policy changed during the check; retry",
+            existing.id
+        )),
+    ))
+}
+
 pub(super) fn requested_create_reuse_state(state: impl Into<SandboxStatus>) -> bool {
     matches!(
         state.into().unowned(),

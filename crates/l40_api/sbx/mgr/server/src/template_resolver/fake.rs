@@ -45,6 +45,15 @@ pub(crate) struct FakeTemplateResolver {
     delay: std::time::Duration,
     policy_read_refusal: Option<tonic::Status>,
     policy_read_delay: std::time::Duration,
+    policy_read_gate: Option<Arc<PolicyReadGate>>,
+}
+
+/// Holds each policy read until the test lets it go: a read signals
+/// `started`, then waits for `release`.
+#[derive(Default)]
+pub(crate) struct PolicyReadGate {
+    pub(crate) started: tokio::sync::Notify,
+    pub(crate) release: tokio::sync::Notify,
 }
 
 impl FakeTemplateResolver {
@@ -73,7 +82,14 @@ impl FakeTemplateResolver {
             delay: std::time::Duration::ZERO,
             policy_read_refusal: None,
             policy_read_delay: std::time::Duration::ZERO,
+            policy_read_gate: None,
         }
+    }
+
+    /// Hold each policy read at `gate`.
+    pub(crate) fn gating_policy_reads(mut self, gate: Arc<PolicyReadGate>) -> Self {
+        self.policy_read_gate = Some(gate);
+        self
     }
 
     /// Answer each policy read only after `delay`.
@@ -169,6 +185,10 @@ impl TemplateResolver for FakeTemplateResolver {
     ) -> Result<tonic::Response<GetTemplateNetworkPolicyResponse>, tonic::Status> {
         if !self.policy_read_delay.is_zero() {
             tokio::time::sleep(self.policy_read_delay).await;
+        }
+        if let Some(gate) = &self.policy_read_gate {
+            gate.started.notify_one();
+            gate.release.notified().await;
         }
         let (metadata, extensions, request) = request.into_parts();
         let lookup = GetTemplateRequest {

@@ -579,14 +579,220 @@ async fn a_guarded_create_answers_the_reference_of_the_policy_it_holds() {
     }
 }
 
-/// A guarded Create that reuses its requested sandbox writes no policy: it
-/// answers the reference of the policy the sandbox already holds, and the
-/// caller decides.
+/// A guarded Create that reuses its requested sandbox writes no policy. Its
+/// reference is compared with the policy the sandbox holds, as a Start's is:
+/// an equal reference, an earlier generation of the same policy, or the
+/// template default a generation-0 seed holds is accepted and answered with
+/// the reference the sandbox holds. Any other is refused with the mismatch
+/// marker before the reuse writes anything, its lifecycle update included.
+/// A reuse without a reference isn't compared.
 #[tokio::test]
-async fn a_guarded_reuse_answers_the_existing_reference_and_writes_no_policy() {
+async fn a_guarded_reuse_compares_its_reference_with_the_policy_it_holds() {
     if !enter_isolated_test_process() {
         return;
     }
+    use EffectiveNetworkPolicyRefScope::{Sandbox, Template};
+    let held = policy("held.example.test");
+    let other = policy("other.example.test");
+    let served = policy("served.example.test");
+    let cluster = |scope, owner: &str, generation, policy: &NetworkPolicyV1| {
+        EffectiveNetworkPolicyRef::cluster(scope, owner, generation, network_policy_hash(policy))
+            .unwrap()
+            .to_string()
+    };
+    // `held` is the reused row's override and generation, or none to inherit
+    // the served default. `sent` is the request's override and generation,
+    // or none to send the served default as the template hint. `reference`
+    // names a scope, a policy and a generation, or is none for an unguarded
+    // reuse.
+    type Policy<'a> = Option<(&'a NetworkPolicyV1, u64)>;
+    struct Case<'a> {
+        name: &'static str,
+        held: Policy<'a>,
+        sent: Policy<'a>,
+        reference: Option<(EffectiveNetworkPolicyRefScope, &'a NetworkPolicyV1, u64)>,
+        accepted: bool,
+    }
+    let cases = [
+        Case {
+            name: "equal override",
+            held: Some((&held, 5)),
+            sent: Some((&held, 5)),
+            reference: Some((Sandbox, &held, 5)),
+            accepted: true,
+        },
+        Case {
+            name: "earlier generation of the override",
+            held: Some((&held, 5)),
+            sent: Some((&other, 3)),
+            reference: Some((Sandbox, &other, 3)),
+            accepted: true,
+        },
+        Case {
+            name: "later generation than the override",
+            held: Some((&held, 5)),
+            sent: Some((&other, 7)),
+            reference: Some((Sandbox, &other, 7)),
+            accepted: false,
+        },
+        Case {
+            name: "equal inherited default",
+            held: None,
+            sent: None,
+            reference: Some((Template, &served, 4)),
+            accepted: true,
+        },
+        Case {
+            name: "override reference to an inheriting sandbox",
+            held: None,
+            sent: Some((&other, 5)),
+            reference: Some((Sandbox, &other, 5)),
+            accepted: false,
+        },
+        Case {
+            name: "default reference to a sandbox with an override",
+            held: Some((&held, 5)),
+            sent: None,
+            reference: Some((Template, &served, 4)),
+            accepted: false,
+        },
+        Case {
+            name: "seed of the default",
+            held: Some((&held, 0)),
+            sent: Some((&held, 0)),
+            reference: Some((Template, &held, 2)),
+            accepted: true,
+        },
+        Case {
+            name: "unguarded",
+            held: Some((&held, 5)),
+            sent: Some((&other, 7)),
+            reference: None,
+            accepted: true,
+        },
+    ];
+    for case in cases {
+        let conn = crate::db::test_conn();
+        let id = SandboxId::new().to_string();
+        // The row's lifecycle differs from the template's default, so an
+        // accepted reuse updates it.
+        crate::db::seed_historical_lifecycle_rows(&conn, |conn| {
+            super::create_after_lookup_tests::insert_created_row(
+                conn,
+                &id,
+                SandboxState::Created,
+                BUILD,
+                &SandboxOwner::parse(super::create_after_lookup_tests::OWNER.to_owned()).unwrap(),
+                None,
+            );
+        });
+        if let Some((policy, generation)) = case.held {
+            crate::db::set_network_policy_fields(
+                &conn,
+                &id,
+                Some(policy),
+                generation,
+                PolicyAuthority::Cluster,
+            )
+            .unwrap();
+        }
+        let build = TemplateBuild::new();
+        let fixture = Fixture::new(
+            conn,
+            serving_default(&build, &served, 4),
+            FakeNodeManager::default(),
+        );
+        let before = fixture.row(&id).unwrap();
+        let expected_policy_ref = case
+            .reference
+            .map(|(scope, named, generation)| {
+                let owner = if scope == Sandbox {
+                    id.as_str()
+                } else {
+                    TEMPLATE
+                };
+                cluster(scope, owner, generation, named)
+            })
+            .unwrap_or_default();
+        let request = match case.sent {
+            Some((sent, generation)) => CreateRequest {
+                sandbox_id: Some(id.clone()),
+                network_policy: Some(policy_proto(sent)),
+                network_policy_authority: PolicyAuthority::Cluster.as_proto_i32(),
+                network_policy_generation: generation,
+                expected_policy_ref,
+                ..create_request()
+            },
+            None => CreateRequest {
+                sandbox_id: Some(id.clone()),
+                template_network_policy: Some(policy_proto(&served)),
+                template_network_policy_generation: 4,
+                template_network_policy_authority: PolicyAuthority::Cluster.as_proto_i32(),
+                expected_policy_ref,
+                ..create_request()
+            },
+        };
+        let guarded = !request.expected_policy_ref.is_empty();
+
+        let result = fixture.create(request).await;
+
+        let after = fixture.row(&id).unwrap();
+        assert_eq!(
+            (
+                &after.network_policy_override,
+                after.network_policy_generation,
+                after.network_policy_authority,
+            ),
+            (
+                &before.network_policy_override,
+                before.network_policy_generation,
+                before.network_policy_authority,
+            ),
+            "{}: a reuse writes no policy",
+            case.name
+        );
+        if case.accepted {
+            let created = result.unwrap_or_else(|error| panic!("{}: {error}", case.name));
+            assert!(created.reused_existing, "{}", case.name);
+            let holds = match case.held {
+                Some((policy, generation)) => cluster(Sandbox, &id, generation, policy),
+                None => cluster(Template, TEMPLATE, 4, &served),
+            };
+            let answer = if guarded { holds } else { String::new() };
+            assert_eq!(created.accepted_policy_ref, answer, "{}", case.name);
+            assert_ne!(after.auto_lifecycle, before.auto_lifecycle, "{}", case.name);
+        } else {
+            let error = result.expect_err(case.name);
+            assert_eq!(
+                error.code(),
+                tonic::Code::FailedPrecondition,
+                "{}",
+                case.name
+            );
+            assert!(
+                pplx_space_sbx_mgr_client::is_policy_ref_mismatch(&error),
+                "{}: {error}",
+                case.name
+            );
+            assert!(
+                error.message().contains("the sandbox's network policy"),
+                "{}: refused by the reuse, not the request: {error}",
+                case.name
+            );
+            assert_eq!(after.auto_lifecycle, before.auto_lifecycle, "{}", case.name);
+        }
+    }
+}
+
+/// A guarded reuse of an inheriting sandbox can wait on Template Manager
+/// for the default it compares with. The sandbox's artifact lock is free
+/// while it waits, and the reuse still answers the comparison.
+#[tokio::test]
+async fn a_guarded_reuse_does_not_hold_the_artifact_lock_across_its_template_lookup() {
+    if !enter_isolated_test_process() {
+        return;
+    }
+    use crate::template_resolver::fake::{FakeTemplateResolver, PolicyReadGate};
     let conn = crate::db::test_conn();
     let id = SandboxId::new().to_string();
     crate::db::seed_historical_lifecycle_rows(&conn, |conn| {
@@ -601,57 +807,60 @@ async fn a_guarded_reuse_answers_the_existing_reference_and_writes_no_policy() {
     });
     let served = policy("served.example.test");
     let build = TemplateBuild::new();
-    let fixture = Fixture::new(
-        conn,
-        serving_default(&build, &served, 4),
-        FakeNodeManager::default(),
+    let mut response = build.response(BUILD);
+    response.network_policy = Some(policy_proto(&served));
+    response.network_policy_generation = 4;
+    response.network_policy_authority = PolicyAuthority::Cluster.as_proto_i32();
+    let gate = std::sync::Arc::new(PolicyReadGate::default());
+    let resolver = std::sync::Arc::new(
+        FakeTemplateResolver::new(move || {
+            let mut response = tonic::Response::new(response.clone());
+            pplx_space_template_mgr_client::lookup_scope::TemplateLookupScope::LocalExecution
+                .receipt(&mut response);
+            Ok(response)
+        })
+        .gating_policy_reads(std::sync::Arc::clone(&gate)),
     );
-    let before = fixture.row(&id).unwrap();
-    let requested = policy("api.example.test");
+    let fixture = Fixture::new(conn, resolver, FakeNodeManager::default());
+    // The request carries an override, so Create reads no template default
+    // before the reuse; the reused row inherits, so the comparison reads one.
+    let sent = policy("sent.example.test");
     let reference = EffectiveNetworkPolicyRef::cluster(
         EffectiveNetworkPolicyRefScope::Sandbox,
         &id,
         5,
-        network_policy_hash(&requested),
+        network_policy_hash(&sent),
     )
     .unwrap();
 
-    let created = fixture
-        .create(CreateRequest {
-            sandbox_id: Some(id.clone()),
-            network_policy: Some(policy_proto(&requested)),
-            network_policy_authority: PolicyAuthority::Cluster.as_proto_i32(),
-            network_policy_generation: 5,
-            expected_policy_ref: reference.to_string(),
-            ..create_request()
-        })
-        .await
-        .unwrap();
+    let create = fixture.create(CreateRequest {
+        sandbox_id: Some(id.clone()),
+        network_policy: Some(policy_proto(&sent)),
+        network_policy_authority: PolicyAuthority::Cluster.as_proto_i32(),
+        network_policy_generation: 5,
+        expected_policy_ref: reference.to_string(),
+        ..create_request()
+    });
+    let while_blocked = async {
+        tokio::time::timeout(std::time::Duration::from_secs(10), gate.started.notified())
+            .await
+            .expect("the reuse reads its template default");
+        let lock = fixture
+            .service
+            .write_gate
+            .try_lock_for_read(&id, crate::service::write_gate::Reader::ActivationReceipt);
+        let free = lock.is_some();
+        drop(lock);
+        gate.release.notify_one();
+        free
+    };
+    let (result, free) = tokio::join!(create, while_blocked);
 
-    assert!(created.reused_existing);
-    assert_eq!(
-        created.accepted_policy_ref,
-        EffectiveNetworkPolicyRef::cluster(
-            EffectiveNetworkPolicyRefScope::Template,
-            TEMPLATE,
-            4,
-            network_policy_hash(&served),
-        )
-        .unwrap()
-        .to_string()
-    );
-    let after = fixture.row(&id).unwrap();
-    assert_eq!(
-        after.network_policy_override,
-        before.network_policy_override
-    );
-    assert_eq!(
-        after.network_policy_generation,
-        before.network_policy_generation
-    );
-    assert_eq!(
-        after.network_policy_authority,
-        before.network_policy_authority
+    assert!(free, "the artifact lock is held across the template lookup");
+    let error = result.expect_err("the inheriting sandbox doesn't hold the override");
+    assert!(
+        pplx_space_sbx_mgr_client::is_policy_ref_mismatch(&error),
+        "{error}"
     );
 }
 
@@ -757,11 +966,114 @@ async fn a_guarded_reuse_answers_the_default_its_sandbox_holds_after_the_wake_lo
 
 /// A guarded Create whose answer can't be read after it committed still
 /// queues the sandbox for node-state publication, and reports the error.
+/// The reuse's reference is checked against the template default before the
+/// reuse waits for the sandbox's lifecycle lock; the default changes during
+/// that wait and can't be read again for the answer.
 #[tokio::test]
 async fn a_guarded_create_queues_publication_when_its_answer_fails() {
     if !enter_isolated_test_process() {
         return;
     }
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let conn = crate::db::test_conn();
+    let id = SandboxId::new().to_string();
+    // The row's lifecycle differs from the request's, so the reuse waits for
+    // the lock and commits the update.
+    crate::db::seed_historical_lifecycle_rows(&conn, |conn| {
+        super::create_after_lookup_tests::insert_created_row(
+            conn,
+            &id,
+            SandboxState::Created,
+            BUILD,
+            &SandboxOwner::parse(super::create_after_lookup_tests::OWNER.to_owned()).unwrap(),
+            None,
+        );
+    });
+    let build = TemplateBuild::new();
+    let served_policy = policy("served.example.test");
+    let mut served = build.response(BUILD);
+    served.network_policy = Some(policy_proto(&served_policy));
+    served.network_policy_generation = 4;
+    served.network_policy_authority = PolicyAuthority::Cluster.as_proto_i32();
+    let unreadable = std::sync::Arc::new(AtomicBool::new(false));
+    let resolver =
+        std::sync::Arc::new(crate::template_resolver::fake::FakeTemplateResolver::new({
+            let unreadable = std::sync::Arc::clone(&unreadable);
+            move || {
+                if unreadable.load(Ordering::SeqCst) {
+                    return Err(crate::template_resolver::TemplateLookupError::Rpc(
+                        Status::unavailable("template-manager is restarting"),
+                    ));
+                }
+                let mut response = tonic::Response::new(served.clone());
+                pplx_space_template_mgr_client::lookup_scope::TemplateLookupScope::LocalExecution
+                    .receipt(&mut response);
+                Ok(response)
+            }
+        }));
+    let fixture = Fixture::new(conn, resolver, FakeNodeManager::default());
+    let reference = EffectiveNetworkPolicyRef::cluster(
+        EffectiveNetworkPolicyRefScope::Template,
+        TEMPLATE,
+        4,
+        network_policy_hash(&served_policy),
+    )
+    .unwrap();
+    let wake_lock = fixture.service.auto_lifecycle.wake_lock(&id);
+    let held = wake_lock.lock().await;
+
+    let create = fixture.create(CreateRequest {
+        sandbox_id: Some(id.clone()),
+        template_network_policy: Some(policy_proto(&served_policy)),
+        template_network_policy_generation: 4,
+        template_network_policy_authority: PolicyAuthority::Cluster.as_proto_i32(),
+        expected_policy_ref: reference.to_string(),
+        ..create_request()
+    });
+    let change_while_waiting = async {
+        // The reuse holds its own handle on the lock once it waits for it,
+        // past the reference check.
+        wait_for_wake_lock_waiter(&wake_lock).await;
+        unreadable.store(true, Ordering::SeqCst);
+        fixture
+            .service
+            .template_network_policies
+            .template_changed(TEMPLATE)
+            .await;
+        drop(held);
+    };
+    let (result, ()) = tokio::join!(create, change_while_waiting);
+
+    assert!(result.is_err(), "{result:?}");
+    let dirty: Vec<String> =
+        crate::db::list_node_dirty_refs(&fixture.service.db_conn().unwrap(), 100)
+            .unwrap()
+            .into_iter()
+            .map(|row| row.element_value)
+            .collect();
+    assert!(dirty.contains(&id), "{dirty:?}");
+}
+
+/// Waits until a Create holds its own handle on `wake_lock`, besides the
+/// fixture's and the test's.
+async fn wait_for_wake_lock_waiter<T>(wake_lock: &std::sync::Arc<T>) {
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while std::sync::Arc::strong_count(wake_lock) < 3 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the Create waits for the sandbox's wake lock");
+}
+
+/// An inheriting `Created` row whose lifecycle differs from the request's,
+/// so an accepted reuse updates it, and a fixture whose template default is
+/// `served` at generation 4, its reads held by `gate` when given, with the
+/// build, which must outlive the fixture.
+fn inheriting_reuse_fixture(
+    served: &NetworkPolicyV1,
+    gate: Option<std::sync::Arc<crate::template_resolver::fake::PolicyReadGate>>,
+) -> (Fixture, String, TemplateBuild) {
     let conn = crate::db::test_conn();
     let id = SandboxId::new().to_string();
     crate::db::seed_historical_lifecycle_rows(&conn, |conn| {
@@ -775,52 +1087,283 @@ async fn a_guarded_create_queues_publication_when_its_answer_fails() {
         );
     });
     let build = TemplateBuild::new();
-    let served = build.response(BUILD);
-    // Create's template lookup is answered; the inherited default the reuse
-    // answers with can't be read.
-    let answered = std::sync::atomic::AtomicUsize::new(0);
-    let resolver = std::sync::Arc::new(crate::template_resolver::fake::FakeTemplateResolver::new(
-        move || {
-            if answered.fetch_add(1, std::sync::atomic::Ordering::SeqCst) > 0 {
-                return Err(crate::template_resolver::TemplateLookupError::Rpc(
-                    Status::unavailable("template-manager is restarting"),
-                ));
-            }
-            let mut response = tonic::Response::new(served.clone());
-            pplx_space_template_mgr_client::lookup_scope::TemplateLookupScope::LocalExecution
-                .receipt(&mut response);
-            Ok(response)
-        },
-    ));
-    let fixture = Fixture::new(conn, resolver, FakeNodeManager::default());
-    let requested = policy("api.example.test");
-    let reference = EffectiveNetworkPolicyRef::cluster(
+    let mut response = build.response(BUILD);
+    response.network_policy = Some(policy_proto(served));
+    response.network_policy_generation = 4;
+    response.network_policy_authority = PolicyAuthority::Cluster.as_proto_i32();
+    let mut resolver = crate::template_resolver::fake::FakeTemplateResolver::new(move || {
+        let mut response = tonic::Response::new(response.clone());
+        pplx_space_template_mgr_client::lookup_scope::TemplateLookupScope::LocalExecution
+            .receipt(&mut response);
+        Ok(response)
+    });
+    if let Some(gate) = gate {
+        resolver = resolver.gating_policy_reads(gate);
+    }
+    let fixture = Fixture::new(
+        conn,
+        std::sync::Arc::new(resolver),
+        FakeNodeManager::default(),
+    );
+    (fixture, id, build)
+}
+
+/// A guarded reuse naming `sent` at `generation` as its override.
+fn reuse_with_override(id: &str, sent: &NetworkPolicyV1, generation: u64) -> CreateRequest {
+    CreateRequest {
+        sandbox_id: Some(id.to_owned()),
+        network_policy: Some(policy_proto(sent)),
+        network_policy_authority: PolicyAuthority::Cluster.as_proto_i32(),
+        network_policy_generation: generation,
+        expected_policy_ref: sandbox_ref(id, sent, generation),
+        ..create_request()
+    }
+}
+
+fn sandbox_ref(id: &str, policy: &NetworkPolicyV1, generation: u64) -> String {
+    EffectiveNetworkPolicyRef::cluster(
         EffectiveNetworkPolicyRefScope::Sandbox,
-        &id,
-        5,
-        network_policy_hash(&requested),
+        id,
+        generation,
+        network_policy_hash(policy),
     )
-    .unwrap();
+    .unwrap()
+    .to_string()
+}
 
-    let result = fixture
+/// Runs a guarded reuse of an inheriting sandbox naming `sent` at
+/// generation 5, calling `change` on the fixture while the reuse fetches the
+/// template default, and answers the Create's result and the row before the
+/// reuse.
+async fn reuse_changed_during_its_lookup(
+    sent: &NetworkPolicyV1,
+    change: impl FnOnce(&Fixture, &str),
+) -> (
+    Result<CreateResponse, Status>,
+    crate::db::SandboxRow,
+    Fixture,
+    String,
+) {
+    let gate = std::sync::Arc::new(crate::template_resolver::fake::PolicyReadGate::default());
+    let (fixture, id, _build) = inheriting_reuse_fixture(
+        &policy("served.example.test"),
+        Some(std::sync::Arc::clone(&gate)),
+    );
+    let before = fixture.row(&id).unwrap();
+    let create = fixture.create(reuse_with_override(&id, sent, 5));
+    let while_blocked = async {
+        tokio::time::timeout(std::time::Duration::from_secs(10), gate.started.notified())
+            .await
+            .expect("the reuse fetches its template default");
+        change(&fixture, &id);
+        gate.release.notify_one();
+    };
+    let (result, ()) = tokio::join!(create, while_blocked);
+    (result, before, fixture, id)
+}
+
+/// The reference is compared with the row read after the template lookup:
+/// an override the reference names, installed during the lookup, is
+/// accepted, and the reuse goes on to update the lifecycle.
+#[tokio::test]
+async fn a_matching_override_installed_during_the_lookup_is_accepted() {
+    if !enter_isolated_test_process() {
+        return;
+    }
+    let sent = policy("sent.example.test");
+    let (result, before, fixture, id) = reuse_changed_during_its_lookup(&sent, |fixture, id| {
+        crate::db::set_network_policy_fields(
+            &fixture.service.db_conn().unwrap(),
+            id,
+            Some(&sent),
+            5,
+            PolicyAuthority::Cluster,
+        )
+        .unwrap();
+    })
+    .await;
+
+    let created = result.expect("the sandbox holds the override its reference names");
+    assert!(created.reused_existing);
+    assert_eq!(created.accepted_policy_ref, sandbox_ref(&id, &sent, 5));
+    assert_ne!(
+        fixture.row(&id).unwrap().auto_lifecycle,
+        before.auto_lifecycle
+    );
+}
+
+/// An override other than the one the reference names, installed during
+/// the lookup, is refused with the mismatch marker, and the reuse writes
+/// nothing.
+#[tokio::test]
+async fn a_different_override_installed_during_the_lookup_is_refused() {
+    if !enter_isolated_test_process() {
+        return;
+    }
+    let sent = policy("sent.example.test");
+    let local = policy("local.example.test");
+    let (result, before, fixture, id) = reuse_changed_during_its_lookup(&sent, |fixture, id| {
+        crate::db::set_network_policy_fields(
+            &fixture.service.db_conn().unwrap(),
+            id,
+            Some(&local),
+            1,
+            PolicyAuthority::Local,
+        )
+        .unwrap();
+    })
+    .await;
+
+    let error = result.expect_err("the sandbox holds another override");
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+    assert!(
+        pplx_space_sbx_mgr_client::is_policy_ref_mismatch(&error),
+        "{error}"
+    );
+    assert_eq!(
+        fixture.row(&id).unwrap().auto_lifecycle,
+        before.auto_lifecycle
+    );
+}
+
+/// A cleanup taken over during the lookup refuses the reuse as it would
+/// before the comparison: unavailable, to retry.
+#[tokio::test]
+async fn a_cleanup_set_during_the_lookup_refuses_the_reuse() {
+    if !enter_isolated_test_process() {
+        return;
+    }
+    let sent = policy("sent.example.test");
+    let (result, before, fixture, id) = reuse_changed_during_its_lookup(&sent, |fixture, id| {
+        crate::db::seed_historical_lifecycle_rows(&fixture.service.db_conn().unwrap(), |conn| {
+            crate::db::test_fixtures::state_write_fixtures::write_status(
+                conn,
+                id,
+                SandboxStatus::CLEANUP_REQUIRED,
+            );
+        });
+    })
+    .await;
+
+    let error = result.expect_err("the row is cleanup-owned");
+    assert_eq!(error.code(), tonic::Code::Unavailable, "{error}");
+    assert_eq!(
+        fixture.row(&id).unwrap().auto_lifecycle,
+        before.auto_lifecycle
+    );
+}
+
+/// A row deleted during the lookup is not found.
+#[tokio::test]
+async fn a_row_deleted_during_the_lookup_is_not_found() {
+    if !enter_isolated_test_process() {
+        return;
+    }
+    let sent = policy("sent.example.test");
+    let (result, _, fixture, id) = reuse_changed_during_its_lookup(&sent, |fixture, id| {
+        crate::db::delete_sandbox(&fixture.service.db_conn().unwrap(), id).unwrap();
+    })
+    .await;
+
+    let error = result.expect_err("the row is gone");
+    assert_eq!(error.code(), tonic::Code::NotFound, "{error}");
+    assert!(fixture.row(&id).is_none());
+}
+
+/// A sandbox whose override was compared and is then changed or cleared,
+/// or keeps its override at another generation or authority, while the
+/// reuse waits for its wake lock is refused with the mismatch marker before
+/// the lifecycle update.
+#[tokio::test]
+async fn a_policy_changed_while_the_reuse_waits_for_the_wake_lock_refuses_it() {
+    if !enter_isolated_test_process() {
+        return;
+    }
+    let held_policy = policy("held.example.test");
+    let other = policy("other.example.test");
+    for (case, changed_policy, generation, authority) in [
+        ("changed", Some(&other), 6, PolicyAuthority::Cluster),
+        ("cleared", None, 5, PolicyAuthority::Cluster),
+        (
+            "generation",
+            Some(&held_policy),
+            6,
+            PolicyAuthority::Cluster,
+        ),
+        ("authority", Some(&held_policy), 5, PolicyAuthority::Local),
+    ] {
+        let (fixture, id, _build) = inheriting_reuse_fixture(&policy("served.example.test"), None);
+        crate::db::set_network_policy_fields(
+            &fixture.service.db_conn().unwrap(),
+            &id,
+            Some(&held_policy),
+            5,
+            PolicyAuthority::Cluster,
+        )
+        .unwrap();
+        let before = fixture.row(&id).unwrap();
+        let wake_lock = fixture.service.auto_lifecycle.wake_lock(&id);
+        let held = wake_lock.lock().await;
+
+        let create = fixture.create(reuse_with_override(&id, &held_policy, 5));
+        let change_while_waiting = async {
+            wait_for_wake_lock_waiter(&wake_lock).await;
+            crate::db::set_network_policy_fields(
+                &fixture.service.db_conn().unwrap(),
+                &id,
+                changed_policy,
+                generation,
+                authority,
+            )
+            .unwrap();
+            drop(held);
+        };
+        let (result, ()) = tokio::join!(create, change_while_waiting);
+
+        let error = result.expect_err(case);
+        assert_eq!(error.code(), tonic::Code::FailedPrecondition, "{case}");
+        assert!(
+            pplx_space_sbx_mgr_client::is_policy_ref_mismatch(&error),
+            "{case}: {error}"
+        );
+        assert!(
+            error.message().contains("changed during the check"),
+            "{case}: {error}"
+        );
+        assert_eq!(
+            fixture.row(&id).unwrap().auto_lifecycle,
+            before.auto_lifecycle,
+            "{case}"
+        );
+    }
+}
+
+/// A guarded Create naming an existing pool member is refused as a Start
+/// of one is: a pool member holds no network policy until adoption.
+#[tokio::test]
+async fn a_guarded_reuse_of_a_pool_member_is_an_invalid_argument() {
+    if !enter_isolated_test_process() {
+        return;
+    }
+    let (fixture, id, _build) = inheriting_reuse_fixture(&policy("served.example.test"), None);
+    crate::db::set_pool_template(&fixture.service.db_conn().unwrap(), &id, Some(TEMPLATE)).unwrap();
+    let before = fixture.row(&id).unwrap();
+    let sent = policy("sent.example.test");
+
+    let error = fixture
         .create(CreateRequest {
-            sandbox_id: Some(id.clone()),
-            network_policy: Some(policy_proto(&requested)),
-            network_policy_authority: PolicyAuthority::Cluster.as_proto_i32(),
-            network_policy_generation: 5,
-            expected_policy_ref: reference.to_string(),
-            ..create_request()
+            pool_template: Some(TEMPLATE.to_owned()),
+            ..reuse_with_override(&id, &sent, 5)
         })
-        .await;
+        .await
+        .expect_err("a pool member holds no policy");
 
-    assert!(result.is_err(), "{result:?}");
-    let dirty: Vec<String> =
-        crate::db::list_node_dirty_refs(&fixture.service.db_conn().unwrap(), 100)
-            .unwrap()
-            .into_iter()
-            .map(|row| row.element_value)
-            .collect();
-    assert!(dirty.contains(&id), "{dirty:?}");
+    assert_eq!(error.code(), tonic::Code::InvalidArgument, "{error}");
+    assert!(error.message().contains("pool member"), "{error}");
+    assert_eq!(
+        fixture.row(&id).unwrap().auto_lifecycle,
+        before.auto_lifecycle
+    );
 }
 
 /// A guarded Create refuses a cluster generation the store can't keep, as
