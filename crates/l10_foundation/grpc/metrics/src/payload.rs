@@ -98,13 +98,13 @@ pub fn released_at_hold_limit(budget: Budget, slots: usize) {
     );
 }
 
-/// Slots an owner kept past its hold limit because the budget for work that
-/// carries on without them was full; counted once per owner.
-/// `spaced.guest.payload.hold_limit_retained_slots`, tagged by `budget`.
-pub fn retained_at_hold_limit(budget: Budget, slots: usize) {
+/// Requests refused because every slot for work that may carry on past its
+/// hold limit was taken, such as process starts stalled in `spawn`.
+/// `spaced.guest.payload.carry_on_limit_refusals`, tagged by `budget`.
+pub fn refused_at_carry_on_limit(budget: Budget) {
     counter(
-        "spaced.guest.payload.hold_limit_retained_slots",
-        slots as u64,
+        "spaced.guest.payload.carry_on_limit_refusals",
+        1,
         &[tag("budget", budget.as_str())],
     );
 }
