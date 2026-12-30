@@ -249,6 +249,34 @@ fn a_failure_told_while_the_device_starts_ends_the_process() {
 }
 
 #[test]
+fn a_dropped_start_ends_the_process() {
+    if !is_child() {
+        let (code, stderr) = in_child("a_dropped_start_ends_the_process");
+        assert_eq!(code, Some(75), "{stderr}");
+        assert!(stderr.contains("was dropped"), "{stderr}");
+        assert!(!stderr.contains(DESTRUCTOR), "{stderr}");
+        return;
+    }
+    let (device, _ends) = two_queues();
+    let told = device.1.clone();
+    let start = async move |_: &mut TwoQueues| {
+        let _of_the_start = Tell;
+        // The workers are set up, and one of them fails later.
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            told.send_replace(Some(FAILURE));
+        });
+        std::future::pending::<()>().await;
+    };
+    run(async {
+        let started = ServingDevice::start_with(device, start);
+        let dropped = tokio::time::timeout(Duration::from_millis(20), started).await;
+        assert!(dropped.is_err(), "the start has no end");
+    });
+    std::thread::sleep(Duration::from_millis(500));
+}
+
+#[test]
 fn a_failure_while_serving_ends_the_process_with_every_queue_running() {
     if !is_child() {
         return assert_ended_for(

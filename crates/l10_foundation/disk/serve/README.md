@@ -18,7 +18,9 @@ transport asks for more: it serves only a whole number of blocks of 4096 bytes.
 
 `ServingDevice::start` and `ServingDevice::resume` start the queues of a device
 and hold it. The first failure or end of one of its queues that nobody asked
-for ends the process with `DEVICE_STANDS_EXIT_CODE`. A queue can fail and run
+for ends the process with `DEVICE_STANDS_EXIT_CODE`. So does a drop of `start`
+or `resume` before its end, once polled: workers can run by then with nobody to
+watch them. A queue can fail and run
 on, as after a panic of the target, so failures are watched beside the ends:
 subscribed to before the queues start, looked at once they have, and waited for
 while `end_process_on_first_queue_end` runs. It calls no delete of the device: a

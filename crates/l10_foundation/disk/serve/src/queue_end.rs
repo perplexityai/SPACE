@@ -179,7 +179,8 @@ where
     ///
     /// It sets the panic hook of the process before any queue worker exists,
     /// and the hook stays for as long as the process runs. It blocks its thread
-    /// as [`UVMUblkDev::start`] does.
+    /// as [`UVMUblkDev::start`] does. A drop of this future once it has been
+    /// polled, before it is ready, ends the process.
     pub async fn start(device: UVMUblkDev<T, P, W>, limit: Duration) -> (Self, Started) {
         let (serving, started) =
             Self::start_with(device, async |device| device.start(limit).await).await;
@@ -273,7 +274,15 @@ impl<Q: QueueEnds> ServingDevice<Q> {
     async fn start_with<R>(mut device: Q, start: impl AsyncFnOnce(&mut Q) -> R) -> (Self, R) {
         exit_on_panic(write_stderr);
         let failures = device.failures();
-        let started = start(&mut device).await;
+        let started = {
+            // The guard is declared after the start, so a drop ends the
+            // process before anything of the start or of the device is dropped.
+            let start = pin!(start(&mut device));
+            let mut whole = WholeStart(false);
+            let started = start.await;
+            whole.0 = true;
+            started
+        };
         let serving = Self { device, failures };
         serving.end_process_if_failed();
         (serving, started)
@@ -333,6 +342,18 @@ impl<Q: QueueEnds> ServingDevice<Q> {
             end_process(&format!("queue {} ended: {}", ended.qid, ended.how));
         }
         self.device
+    }
+}
+
+/// Ends the process if it is dropped before the start of the queues has ended:
+/// workers can run by then, and nobody would watch for their failures.
+struct WholeStart(bool);
+
+impl Drop for WholeStart {
+    fn drop(&mut self) {
+        if !self.0 {
+            end_process("the start of the queues was dropped before its end");
+        }
     }
 }
 
