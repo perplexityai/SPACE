@@ -50,6 +50,16 @@ fn store(file: &File, word: &[u8; 16]) -> io::Result<()> {
     file.sync_data()
 }
 
+fn says_set(file: &File) -> io::Result<bool> {
+    let there = file.metadata()?;
+    if !there.is_file() || there.len() != SET.len() as u64 {
+        return Ok(false);
+    }
+    let mut word = [0; SET.len()];
+    file.read_exact_at(&mut word, 0)?;
+    Ok(&word == SET)
+}
+
 fn sync_folder(path: &Path) -> io::Result<()> {
     let mut folder = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
     if folder.as_os_str().is_empty() {
@@ -59,7 +69,9 @@ fn sync_folder(path: &Path) -> io::Result<()> {
 }
 
 /// Sets the mark at `path` and syncs it with its folder. `true`: it was set
-/// already, and stays as it was. A mark that was not made ahead is made here,
+/// already. One that says so in words is written again, and must take the write:
+/// after a sync that failed, the next sync can pass with the word not on the
+/// disk. A mark that was not made ahead is made here,
 /// empty, which only a caller with the right to make names can do.
 pub fn set_mark(path: &Path) -> io::Result<bool> {
     let before = match OpenOptions::new().write(true).create_new(true).open(path) {
@@ -80,7 +92,13 @@ pub fn set_mark(path: &Path) -> io::Result<bool> {
                         .custom_flags(NO_WAIT)
                         .open(path)?;
                     let kind = there.metadata()?.file_type();
-                    if kind.is_file() || kind.is_dir() {
+                    if says_set(&there)? {
+                        let file = OpenOptions::new()
+                            .write(true)
+                            .custom_flags(NO_WAIT)
+                            .open(path)?;
+                        store(&file, SET)?;
+                    } else if kind.is_file() || kind.is_dir() {
                         there.sync_all()?;
                     }
                 }
@@ -129,10 +147,11 @@ pub fn mark_is_set_in(file: &File) -> io::Result<bool> {
 /// [`set_mark`] for a mark that is open for writing.
 pub fn set_mark_in(file: &File) -> io::Result<bool> {
     let set = mark_is_set_in(file)?;
-    if set {
-        file.sync_all()?;
-    } else {
+    // A word that is there is written again: see [`set_mark`].
+    if !set || says_set(file)? {
         store(file, SET)?;
+    } else {
+        file.sync_all()?;
     }
     Ok(set)
 }
@@ -337,5 +356,37 @@ mod tests {
         }
         assert_eq!(fs::read(dir.path().join("file")).unwrap(), b"kept");
         assert!(!dir.path().join("nothing").exists());
+    }
+
+    #[test]
+    fn a_repeated_set_of_an_open_mark_writes_it_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mark");
+        premake_mark(&path).unwrap();
+        let open = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        assert!(!set_mark_in(&open).unwrap());
+        assert!(set_mark_in(&open).unwrap());
+        // A handle that takes no write cannot store the word again.
+        set_mark_in(&File::open(&path).unwrap()).unwrap_err();
+    }
+
+    #[test]
+    fn a_repeated_set_of_a_mark_that_takes_no_write_is_an_error() {
+        use std::os::unix::fs::PermissionsExt as _;
+        if crate::run_mark::tests::ran_as_another_user() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mark");
+        premake_mark(&path).unwrap();
+        assert!(!set_mark(&path).unwrap());
+        assert!(set_mark(&path).unwrap());
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o400)).unwrap();
+        set_mark(&path).unwrap_err();
+        assert!(mark_is_set(&path).unwrap());
     }
 }
