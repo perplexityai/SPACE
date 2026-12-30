@@ -303,6 +303,7 @@ impl<Q: QueueEnds + AwaitStop> ServingDevice<Q> {
 ///
 /// Any panic in the process ends it the same way from before the start of the
 /// queues on, also one that would be caught.
+#[must_use = "a queue failure or end is only acted on through this value"]
 pub struct ServingDevice<Q: QueueEnds> {
     device: Q,
     failures: watch::Receiver<Option<Q::Failure>>,
