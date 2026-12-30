@@ -298,7 +298,7 @@ pub(super) async fn written(shape: Shape) -> Written {
 }
 
 /// A lower layer of one block, which reads the same under either uuid.
-fn lower(dir: &tempfile::TempDir, uuid: Uuid) -> Arc<LocalFile> {
+pub(super) fn lower(dir: &tempfile::TempDir, uuid: Uuid) -> Arc<LocalFile> {
     write_layer(dir, &uuid.to_string(), MIB, &[(LOWER_AT, 9)], uuid, None)
 }
 

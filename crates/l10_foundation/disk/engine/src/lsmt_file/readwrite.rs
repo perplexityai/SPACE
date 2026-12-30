@@ -555,8 +555,8 @@ pub struct UndoSyncError {
     source: Box<dyn std::error::Error + Send + Sync + 'static>,
 }
 
-/// Not in the ported source: a `sync` of a seal failed, so the seal, and data that was
-/// written before it, may not be on the disk. The caller stops the use of the files: it
+/// Not in the ported source: a `sync` of a seal, or one beside it, failed, so the seal,
+/// and data that was written before it, may not be on the disk. The caller stops the use of the files: it
 /// makes no undo and records no layer. The object is marked as after a failed `sync`.
 ///
 /// It is not the top error of the call but its cause, as [`UndoSyncError`] is, and is
@@ -567,6 +567,17 @@ pub struct UndoSyncError {
 pub struct SealSyncError {
     what: &'static str,
     source: Box<dyn std::error::Error + Send + Sync + 'static>,
+}
+
+fn has_seal_sync_error(error: &FileError) -> bool {
+    let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(error) = cause {
+        if error.is::<SealSyncError>() {
+            return true;
+        }
+        cause = error.source();
+    }
+    false
 }
 
 /// The header block of a file of [`undo_unfinished_seal`], where a failed read and a
@@ -657,6 +668,10 @@ async fn undo_sync(data_file: &Arc<dyn VirtualFile>, what: &'static str) -> Resu
 ///
 /// The wait and the mark are in this process only. Copies of an upper have the same uuid,
 /// so a copy waits and shares the mark.
+///
+/// The wait for the files covers blocking write calls. It does not cover writes submitted
+/// through an io_uring ring, nor work still under way in the kernel when the file under the
+/// upper is on a network or ublk device.
 ///
 /// A block at the end of the data file is taken for its trailer only when it holds the uuid
 /// of the data file header. This rests on two conditions: the uuid of a write file is never
@@ -1055,6 +1070,46 @@ impl LSMTFile {
         Self {
             state: Arc::new(state),
         }
+    }
+
+    /// Puts a write file without layers on `lower`, with what [`Self::open`] does to the
+    /// lower index that it is given. Refused where anything else holds the object or its
+    /// index; a refusal changes nothing.
+    pub(super) fn put_on(
+        &mut self,
+        lower: Arc<ReadOnlyIndex>,
+        layers: &[Arc<dyn VirtualFile>],
+        uuids: &[Uuid],
+    ) -> Result<()> {
+        let state = Arc::get_mut(&mut self.state).context("the file is already shared")?;
+        let own = state.uuids.first().copied().unwrap_or_else(Uuid::nil);
+        check_undo_mark(own)?;
+        // Such a writer takes no write until its files are opened again.
+        ensure!(
+            !state.index_append_failed.load(Ordering::Acquire),
+            "stack_files: an append to the index file has failed: open the file again"
+        );
+        ensure!(
+            state.file_type != LSMTFileType::SparseReadWrite
+                || state.rw_index_file.is_some()
+                || layers.is_empty(),
+            "{SPARSE_WITHOUT_INDEX}"
+        );
+        let index = Arc::get_mut(&mut state.index)
+            .context("the index is already shared")?
+            .get_mut();
+        let size = state.virtual_size.load(Ordering::Acquire) / ALIGNMENT;
+        // A write file without layers has no lower index, and its tags are 0. So the
+        // check of the lower tags is all that can refuse, and it comes before the take.
+        ComboIndex::new(MutableIndex::new(), Some(Arc::clone(&lower)), layers.len())?;
+        let upper = std::mem::replace(&mut index.upper, MutableIndex::new());
+        *index = ComboIndex::new(upper, Some(lower.shared_with_size(size)), layers.len())?;
+        state.rw_tag = layers.len();
+        state.layers = layers.to_vec();
+        state.layers.push(state.rw_data_file.clone());
+        state.uuids = uuids.to_vec();
+        state.uuids.push(own);
+        Ok(())
     }
 
     /// The uuids of a file that no write task holds yet.
@@ -2331,7 +2386,8 @@ impl LSMTFile {
     /// a trailer block go after the data. `Ok` means that the data file is on the disk: the
     /// seal syncs it. Reads go on while it runs.
     ///
-    /// A failed `sync` of the seal gives an error with [`SealSyncError`] in its cause
+    /// A failed `sync` of the seal, or one beside it that fails before the call answers
+    /// `Ok`, gives an error with [`SealSyncError`] in its cause
     /// chain; see there. After any other error the caller takes the seal off with
     /// [`undo_unfinished_seal`]. The caller takes the layer as made only after it has
     /// recorded it durably, after an `Ok`.
@@ -2350,7 +2406,10 @@ impl LSMTFile {
     /// the call fails, and the seal runs in a task of its own, which a drop of the call
     /// does not stop. A caller that has dropped the call learns which of the two it was
     /// from [`Self::sync_for_undo`] on this object: it waits for the task and then answers
-    /// that the file is sealed, or it succeeds and nothing was changed. After a seal that
+    /// that the file is sealed, or it succeeds and nothing was changed. That the file is
+    /// sealed does not say whether a `sync` of the seal failed: the caller then calls `sync`
+    /// on this object. Where that fails, the rule of [`SealSyncError`] holds: the caller
+    /// makes no undo and records no layer. After a seal that
     /// ran, [`open_file_ro`](super::stack::open_file_ro) on the data file opens a layer only
     /// where the whole end of the file is there; the digest of a dropped call is lost.
     /// Where the process dies during the seal, the data file can hold nothing of it, a part
@@ -2359,7 +2418,8 @@ impl LSMTFile {
     ///
     /// Gives `Ok` only after the sealed data file has opened as a layer: its header, its
     /// trailer and its index are read back. A call that fails there leaves the file as
-    /// every failed seal does, and it is no layer to use.
+    /// every failed seal does, and it is no layer to use. The same holds where a `sync`
+    /// that ran beside the seal has failed; the call waits for such a sync to end.
     ///
     /// Gives the digest and the size of the sealed data file where the upper has kept a
     /// digest of all of it (a log-structured upper that held no data when it was made or
@@ -2504,12 +2564,15 @@ impl LSMTFile {
         let file = Self {
             state: Arc::clone(&self.state),
         };
-        joined(tokio::spawn(async move {
+        let sealed = joined(tokio::spawn(async move {
             let _counted = counted;
             let _frozen = frozen;
             file.write_seal(limit, parent).await
         }))
-        .await
+        .await;
+        // Not in the ported source: the task has let the lock of `sync` go, so one can
+        // have failed since its last look.
+        self.unless_a_sync_failed(sealed).await
     }
 
     /// A `sync` of the data file in a seal. A failure marks the file, as one of
@@ -2552,8 +2615,38 @@ impl LSMTFile {
         Ok(digest)
     }
 
-    /// The writes of [`Self::close_seal`], which calls it from a task of its own.
+    /// The writes of [`Self::close_seal`], which calls it from a task of its own. Every
+    /// exit, `Ok` or not, waits for a `sync` that runs, and gives [`SealSyncError`] where
+    /// one of this file has failed.
     async fn write_seal(&self, limit: u64, parent: Option<Uuid>) -> Result<SealOutcome> {
+        let sealed = self.write_sealed_layer(limit, parent).await;
+        self.unless_a_sync_failed(sealed).await
+    }
+
+    /// Gives `sealed`, or an error with [`SealSyncError`] where a `sync` of this file has
+    /// failed. It waits for a `sync` that runs.
+    async fn unless_a_sync_failed(&self, sealed: Result<SealOutcome>) -> Result<SealOutcome> {
+        // Not in the ported source: a `sync` can run beside the seal, and one that fails
+        // may have lost data that the trailer and the digest name, which a later sync of
+        // the data file does not report. The lock first: a sync that still runs ends.
+        let _no_sync = self.sync_lock.lock().await;
+        if !self.sync_failed.load(Ordering::Acquire) {
+            return sealed;
+        }
+        const WHAT: &str =
+            "A sync of this file failed while it was sealed; the sealed file is no layer to use.";
+        let message = match sealed {
+            Err(error) if has_seal_sync_error(&error) => return Err(error),
+            Err(error) => format!("{WHAT} The seal failed too: {error:#}"),
+            Ok(_) => WHAT.to_string(),
+        };
+        // No undo, as after a failed sync of the seal itself: the header can name the
+        // new parent already.
+        let source = FileError::msg("An earlier sync of this file failed.").into_cause();
+        Err(SealSyncError { what: WHAT, source }).context(message)
+    }
+
+    async fn write_sealed_layer(&self, limit: u64, parent: Option<Uuid>) -> Result<SealOutcome> {
         // Not in the ported source: a call on the data file whose future was
         // dropped can still run on the pool. A write of this file holds its range
         // until it ends, but a task that was cancelled leaves a call with no range.
@@ -2851,7 +2944,10 @@ impl LSMTFile {
     /// [`crate::lsmt_file::stack_files`] puts the one on the other. It checks the parent
     /// that each layer names, from the write file down. So the caller creates each write file
     /// with `parent_uuid` set to the uuid of the top lower file: a write file that names no
-    /// parent or another one is refused.
+    /// parent or another one is refused. A stack that was made with
+    /// [`crate::lsmt_file::stack_files_unchecked`] is made again with that call, its lower
+    /// files opened with [`crate::lsmt_file::open_files_ro_unchecked`], and only where the
+    /// caller knows by its own record that the layers belong together.
     ///
     /// An error of the kind [`SealedNotReopened`](crate::lsmt_file::error::FileErrorKind::SealedNotReopened) says that the seal ended
     /// well: the data file is a whole layer, and only what came after the seal failed.
@@ -2860,8 +2956,9 @@ impl LSMTFile {
     /// writes in flight or a `sync`, changes nothing, and the call can be made again.
     /// After those waits the seal runs in its own task, which a drop does not stop.
     /// [`Self::sync_for_undo`] on this object tells which of the two it was, as for
-    /// [`Self::close_seal`]. With no record that says that the file is sealed, do not use
-    /// it as a layer: take the seal off as above.
+    /// [`Self::close_seal`], and where the file is sealed, `sync` on this object comes next,
+    /// as there: where it fails, make no undo. With no record that says that the file is
+    /// sealed, do not use it as a layer: take the seal off as above.
     ///
     /// The data file is on the disk when the call gives `Ok`, as for `close_seal`. This
     /// object still answers reads after the call.

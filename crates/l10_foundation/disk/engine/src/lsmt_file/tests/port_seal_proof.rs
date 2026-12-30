@@ -8,8 +8,9 @@ use super::port_readwrite_write::LAYOUTS;
 use crate::lsmt_file::error::{FileError, ParentError, SealError};
 use crate::lsmt_file::io::virtual_file::VirtualFile;
 use crate::lsmt_file::{
-    LSMTFile, RwLayout, SealProof, SealedLayer, is_lsmt, open_file_index, open_file_ro,
-    open_files_ro, open_files_ro_unchecked, stack_files,
+    BoundedOpenError, LSMTFile, RwLayout, SealProof, SealedLayer, is_lsmt, open_file_index,
+    open_file_ro, open_files_ro, open_files_ro_unchecked, open_files_ro_within, stack_files,
+    stack_files_owned, stack_on_files_ro,
 };
 use crate::lsmt_index::format::{DiskSegmentMapping, HeaderTrailer};
 use crate::lsmt_index::index::SegmentMapping;
@@ -320,4 +321,74 @@ async fn the_checked_opens_refuse_a_chain_whose_base_is_missing() {
     // A nil parent names no layer.
     let nil = link(&dir, "nil", a, Some(Uuid::nil()));
     open_files_ro(&[nil, mid, top]).await.unwrap();
+}
+
+#[tokio::test]
+async fn open_files_ro_within_checks_the_parents() {
+    let dir = TempDir::new().unwrap();
+    let [a, b] = [(); 2].map(|()| Uuid::now_v7());
+    let mid = link(&dir, "mid", b, Some(a));
+    let opened = open_files_ro_within(&[mid], MIB, u64::MAX).await;
+    let Err(BoundedOpenError::File(err)) = opened else {
+        panic!("a chain whose base is missing is not refused");
+    };
+    let want = ParentError::BaseNamesParent { declared: a };
+    assert_eq!(err.downcast_ref(), Some(&want));
+}
+
+#[tokio::test]
+async fn stack_on_files_ro_checks_the_parents() {
+    let dir = TempDir::new().unwrap();
+    let [a, b, c] = [(); 3].map(|()| Uuid::now_v7());
+    let base = link(&dir, "base", a, None);
+    let mid = link(&dir, "mid", b, Some(a));
+    let top = link(&dir, "top", c, Some(b));
+
+    // The new layer does not name the newest layer of the stack.
+    let lower = open_files_ro(&[base]).await.unwrap();
+    let err = refused(stack_on_files_ro(&lower, top.clone()).await.map(drop));
+    let want = ParentError::LayerMismatch {
+        layer: 1,
+        declared: b,
+        below: a,
+    };
+    assert_eq!(err.downcast_ref(), Some(&want));
+    stack_on_files_ro(&lower, mid.clone()).await.unwrap();
+
+    // The base of the stack is missing.
+    let lower = open_files_ro_unchecked(&[mid]).await.unwrap();
+    let err = refused(stack_on_files_ro(&lower, top).await.map(drop));
+    let want = ParentError::BaseNamesParent { declared: a };
+    assert_eq!(err.downcast_ref(), Some(&want));
+}
+
+#[tokio::test]
+async fn stack_files_owned_checks_the_parents() {
+    let dir = TempDir::new().unwrap();
+    let [a, b, other] = [(); 3].map(|()| Uuid::now_v7());
+    let base = link(&dir, "base", a, None);
+    let mid = link(&dir, "mid", b, Some(a));
+    let whole = open_files_ro(&[base]).await.unwrap();
+    let no_base = open_files_ro_unchecked(&[mid]).await.unwrap();
+    for (lower, named, want) in [
+        // The write file does not name the newest lower layer.
+        (
+            &whole,
+            other,
+            ParentError::Mismatch {
+                declared: other,
+                newest: a,
+            },
+        ),
+        // The base of the lower layers is missing.
+        (&no_base, b, ParentError::BaseNamesParent { declared: a }),
+    ] {
+        let upper = Upper::created_over(RwLayout::LogStructured, MIB, named).await;
+        let file = upper.open(vec![]).await.unwrap();
+        let err = refused(stack_files_owned(file, lower).await.map(drop));
+        assert_eq!(err.downcast_ref(), Some(&want));
+    }
+    let upper = Upper::created_over(RwLayout::LogStructured, MIB, a).await;
+    let file = upper.open(vec![]).await.unwrap();
+    stack_files_owned(file, &whole).await.unwrap();
 }

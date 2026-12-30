@@ -25,8 +25,8 @@ use zerocopy::{FromBytes, IntoBytes};
 use crate::lsmt_file::aligned_buffer::AlignedBuffer;
 use crate::lsmt_file::io::vfile_io::{DirectWrite, write_exact};
 use crate::lsmt_file::io::virtual_file::VirtualFile;
-use crate::lsmt_index::format::{DiskSegmentMapping, HeaderTrailer};
-use crate::lsmt_index::index::{Segment, SegmentMapping};
+use crate::lsmt_index::format::{DiskSegmentMapping, HeaderTrailer, NO_PHYSICAL_OFFSET};
+use crate::lsmt_index::index::{Segment, SegmentMapping, admit};
 
 /// The offset of the record of length 0 that fills an unused place of an index: all 50
 /// bits set.
@@ -709,12 +709,34 @@ pub(super) async fn load_readonly_layers_metadata(
 /// Loads the index of a sealed layer. Its place and count are the words of the layer file,
 /// so they are checked before memory is taken for them: the count must be at most
 /// `MAX_SEALED_INDEX_MAPPINGS`, and the index must lie between the header block and the
-/// trailer block.
+/// trailer block. Of the `index_size` records, one of length 0 is an error, except the
+/// padding records of the source at the end of the index.
 pub(super) async fn load_sealed_layer_index(
     file: &Arc<dyn VirtualFile>,
     index_offset: u64,
     index_size: u64,
 ) -> Result<Vec<SegmentMapping>> {
+    let count = sealed_index_count(file, index_offset, index_size).await?;
+    let records = read_sealed_records(file, index_offset, count).await?;
+    // Not in the ported source, which parses on the runtime thread: an index of millions of
+    // records would hold the thread for as long.
+    tokio::task::spawn_blocking(move || -> Result<_> {
+        let mappings = mappings_of(&records, count, true)?;
+        for m in &mappings {
+            check_data_place(m, index_offset)?;
+        }
+        Ok(mappings)
+    })
+    .await
+    .context("parse the index")?
+}
+
+/// The count of the index of a sealed layer, after the checks of its place.
+async fn sealed_index_count(
+    file: &Arc<dyn VirtualFile>,
+    index_offset: u64,
+    index_size: u64,
+) -> Result<usize> {
     let file_size = file.size().await?;
     let trailer_offset = file_size
         .checked_sub(HEADER_SIZE)
@@ -739,25 +761,137 @@ pub(super) async fn load_sealed_layer_index(
         "sealed layer index ends at {index_end}, past the start of the trailer block \
          {trailer_offset}"
     );
-    let count =
-        usize::try_from(index_size).context("readonly layer index size does not fit usize")?;
-    let mappings = load_index_and_reset_tags(file, index_offset, count).await?;
-    // Not in the ported source: the bytes of a record lie between the header block and
-    // the index.
-    for m in mappings.iter().filter(|m| !m.zeroed) {
-        let end = m
-            .moffset
-            .checked_add(u64::from(m.length()))
-            .and_then(|sector| sector.checked_mul(ALIGNMENT));
-        ensure!(
-            m.moffset >= HEADER_SIZE / ALIGNMENT && end.is_some_and(|end| end <= index_offset),
-            "sealed layer index has a mapping outside the data of the layer: {} sectors at \
-             sector {}",
-            m.length(),
-            m.moffset
-        );
+    usize::try_from(index_size).context("readonly layer index size does not fit usize")
+}
+
+/// Not in the ported source: the bytes of a record lie between the header block
+/// and the index.
+fn check_data_place(m: &SegmentMapping, index_offset: u64) -> Result<()> {
+    if m.zeroed {
+        return Ok(());
     }
-    Ok(mappings)
+    let end = m
+        .moffset
+        .checked_add(u64::from(m.length()))
+        .and_then(|sector| sector.checked_mul(ALIGNMENT));
+    ensure!(
+        m.moffset >= HEADER_SIZE / ALIGNMENT && end.is_some_and(|end| end <= index_offset),
+        "sealed layer index has a mapping outside the data of the layer: {} sectors at \
+         sector {}",
+        m.length(),
+        m.moffset
+    );
+    Ok(())
+}
+
+/// The index of a sealed layer as the bytes of its records, which take half the
+/// memory of the mappings. Each record has passed the checks of
+/// [`load_sealed_layer_index`] and of `ReadOnlyIndex::new`.
+pub(super) struct SealedRecords(Vec<u8>);
+
+impl SealedRecords {
+    pub(super) fn mappings(&self) -> impl Iterator<Item = SegmentMapping> + Clone + '_ {
+        self.0
+            .as_chunks::<{ size_of::<DiskSegmentMapping>() }>()
+            .0
+            .iter()
+            // No record fails here: each was decoded when it was read.
+            .filter_map(|bytes| mapping_of(bytes, true).ok().flatten())
+            .map(|mut m| {
+                if m.zeroed {
+                    m.moffset = NO_PHYSICAL_OFFSET;
+                }
+                m
+            })
+    }
+}
+
+pub(super) async fn load_sealed_layer_records(
+    file: &Arc<dyn VirtualFile>,
+    index_offset: u64,
+    index_size: u64,
+) -> Result<SealedRecords> {
+    let count = sealed_index_count(file, index_offset, index_size).await?;
+    let raw_bytes = read_sealed_records(file, index_offset, count).await?;
+    tokio::task::spawn_blocking(move || -> Result<_> {
+        let (mut floor, mut position) = (0, 0);
+        for bytes in raw_bytes
+            .as_chunks::<{ size_of::<DiskSegmentMapping>() }>()
+            .0
+        {
+            let Some(mut m) = mapping_of(bytes, true)? else {
+                continue;
+            };
+            check_data_place(&m, index_offset)?;
+            admit(&mut m, &mut floor, position)?;
+            position += 1;
+        }
+        Ok(SealedRecords(raw_bytes))
+    })
+    .await
+    .context("check the index")?
+}
+
+/// The record with which the source fills the counted index of a compacted layer to a
+/// block: the offset `(1 << 50) - 1`, the length 0, the physical offset 0, not zeroed and
+/// the tag 0.
+const SOURCE_PADDING_RECORD: [u8; size_of::<DiskSegmentMapping>()] = [
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x03, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+];
+
+/// Refuses, of the counted records of a sealed layer, one of length 0 that is not
+/// [`SOURCE_PADDING_RECORD`], and one of another length after a padding record.
+/// [`load_index`] is looser: it skips every record of length 0 at the unused offset,
+/// whatever its other fields. The records can come in pieces, in their order.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct CountedCheck {
+    place: usize,
+    padded: bool,
+}
+
+impl CountedCheck {
+    /// Takes the records that follow those taken before.
+    pub(super) fn take(&mut self, records: &[u8]) -> Result<()> {
+        let records = records.as_chunks::<{ size_of::<DiskSegmentMapping>() }>().0;
+        for record in records {
+            let place = self.place;
+            self.place += 1;
+            if *record == SOURCE_PADDING_RECORD {
+                self.padded = true;
+                continue;
+            }
+            let disk = DiskSegmentMapping::read_from_bytes(record)
+                .map_err(|_| FileError::msg("Invalid DiskSegmentMapping"))?;
+            ensure!(
+                disk.length() != 0,
+                "sealed layer index record {place} has length 0 and is not a padding record"
+            );
+            ensure!(
+                !self.padded,
+                "sealed layer index record {place} comes after a padding record"
+            );
+        }
+        Ok(())
+    }
+}
+
+/// The bytes of the counted records of a sealed layer, read once, after
+/// [`CountedCheck`].
+async fn read_sealed_records(
+    file: &Arc<dyn VirtualFile>,
+    offset: u64,
+    count: usize,
+) -> Result<Vec<u8>> {
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    let records = read_records(file, offset, count).await?;
+    tokio::task::spawn_blocking(move || -> Result<_> {
+        CountedCheck::default().take(&records)?;
+        Ok(records)
+    })
+    .await
+    .context("check the index")?
 }
 
 /// An empty vector with room for `count` items. Where the memory cannot be taken, the
@@ -771,16 +905,8 @@ pub(super) fn try_vec_with_capacity<T>(
     Ok(items)
 }
 
-async fn load_index(
-    file: &Arc<dyn VirtualFile>,
-    offset: u64,
-    count: usize,
-    reset_tag: bool,
-) -> Result<Vec<SegmentMapping>> {
-    if count == 0 {
-        return Ok(Vec::new());
-    }
-
+/// The bytes of `count` records at `offset`.
+async fn read_records(file: &Arc<dyn VirtualFile>, offset: u64, count: usize) -> Result<Vec<u8>> {
     let size_bytes = count
         .checked_mul(size_of::<DiskSegmentMapping>())
         .context("index size overflow")?;
@@ -797,12 +923,49 @@ async fn load_index(
     raw_bytes.resize(size_bytes, 0);
     let read = file.read_at_into(offset, &mut raw_bytes).await?;
     ensure!(read >= size_bytes, "Index file too short");
+    Ok(raw_bytes)
+}
+
+async fn load_index(
+    file: &Arc<dyn VirtualFile>,
+    offset: u64,
+    count: usize,
+    reset_tag: bool,
+) -> Result<Vec<SegmentMapping>> {
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+
+    let raw_bytes = read_records(file, offset, count).await?;
 
     // Not in the ported source, which parses on the runtime thread: an index of millions of
     // records would hold the thread for as long.
     tokio::task::spawn_blocking(move || mappings_of(&raw_bytes, count, reset_tag))
         .await
         .context("parse the index")?
+}
+
+/// The mapping of one record. `None` for the record of an unused place.
+fn mapping_of(bytes: &[u8], reset_tag: bool) -> Result<Option<SegmentMapping>> {
+    let dm = DiskSegmentMapping::read_from_bytes(bytes)
+        .map_err(|_| FileError::msg("Invalid DiskSegmentMapping"))?;
+
+    let mut m = dm.to_memory()?;
+    // Not in the ported source, which skips every record of length 0: only the
+    // record of an unused place is skipped. A record of that offset with a length
+    // is that of the last sector that a record can name.
+    if m.offset() == UNUSED_OFFSET && m.length() == 0 {
+        return Ok(None);
+    }
+    ensure!(m.length() != 0, "the index has a record of length 0");
+    ensure!(
+        m.zeroed || m.has_physical_range(),
+        "data mapping has no physical offset"
+    );
+    if reset_tag {
+        m.tag = 0;
+    }
+    Ok(Some(m))
 }
 
 /// The mappings that the `count` records in `raw_bytes` hold.
@@ -817,25 +980,7 @@ pub(super) fn mappings_of(
     let stride = size_of::<DiskSegmentMapping>();
 
     for bytes in raw_bytes.chunks_exact(stride) {
-        let dm = DiskSegmentMapping::read_from_bytes(bytes)
-            .map_err(|_| FileError::msg("Invalid DiskSegmentMapping"))?;
-
-        let mut m = dm.to_memory()?;
-        // Not in the ported source, which skips every record of length 0: only the
-        // record of an unused place is skipped. A record of that offset with a length
-        // is that of the last sector that a record can name.
-        if m.offset() == UNUSED_OFFSET && m.length() == 0 {
-            continue;
-        }
-        ensure!(m.length() != 0, "the index has a record of length 0");
-        ensure!(
-            m.zeroed || m.has_physical_range(),
-            "data mapping has no physical offset"
-        );
-        if reset_tag {
-            m.tag = 0;
-        }
-        mappings.push(m);
+        mappings.extend(mapping_of(bytes, reset_tag)?);
     }
 
     Ok(mappings)

@@ -165,7 +165,7 @@ async fn a_seal_wakes_the_reads_that_wait_behind_a_waiting_caller() {
         data.reached(Call::Write).await;
 
         let read = ends(second, "the read behind the waiting caller").await;
-        assert!(read.unwrap().iter().all(|&b| b == 1), "{layout:?}");
+        assert_eq!(&read.unwrap()[..], &[1; LEN], "{layout:?}");
         assert!(!first.is_finished(), "{layout:?}");
         assert!(!seal.is_finished(), "{layout:?}");
 

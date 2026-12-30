@@ -257,6 +257,8 @@ pub fn compress_raw_index_predict(mapping: &[SegmentMapping]) -> usize {
 /// Why a record or an index operation was refused.
 #[derive(Debug, Clone, Copy, Eq, PartialEq, thiserror::Error)]
 pub enum IndexError {
+    #[error("cannot take memory for {mappings} index mappings")]
+    NoMemory { mappings: usize },
     /// A backed mapping fails [`SegmentMapping::check_physical_range`], or a data
     /// mapping (not zeroed) has the marker as its physical offset.
     #[error("physical range of {length} sectors at {moffset} is not below the no-backing marker")]
@@ -312,8 +314,27 @@ pub struct ReadOnlyIndex {
     size: Option<u64>,
 }
 
+/// What [`ReadOnlyIndex::new`] does to each mapping of its list: a zeroed one
+/// gets no physical place, and it must be one that `lookup` can search after
+/// the mappings before it, which end at or before `floor`.
+pub(crate) fn admit(
+    mapping: &mut SegmentMapping,
+    floor: &mut u64,
+    position: usize,
+) -> Result<(), IndexError> {
+    if mapping.zeroed {
+        mapping.moffset = NO_PHYSICAL_OFFSET;
+    }
+    mapping.check_backing()?;
+    match mapping.offset().checked_add(u64::from(mapping.length())) {
+        Some(end) if mapping.length() > 0 && mapping.offset() >= *floor => *floor = end,
+        _ => return Err(IndexError::InvalidMappingList { position }),
+    }
+    Ok(())
+}
+
 /// The part of `mapping` below the sector `end`, if there is one.
-fn below(mut mapping: SegmentMapping, end: Option<u64>) -> Option<SegmentMapping> {
+pub(crate) fn below(mut mapping: SegmentMapping, end: Option<u64>) -> Option<SegmentMapping> {
     if let Some(end) = end {
         if mapping.offset() >= end {
             return None;
@@ -348,14 +369,7 @@ impl ReadOnlyIndex {
         // this, since it must preserve backed-zero offsets across reopen.
         let mut floor = 0;
         for (position, mapping) in mappings.iter_mut().enumerate() {
-            if mapping.zeroed {
-                mapping.moffset = NO_PHYSICAL_OFFSET;
-            }
-            mapping.check_backing()?;
-            match mapping.offset().checked_add(u64::from(mapping.length())) {
-                Some(end) if mapping.length() > 0 && mapping.offset() >= floor => floor = end,
-                _ => return Err(IndexError::InvalidMappingList { position }),
-            }
+            admit(mapping, &mut floor, position)?;
         }
         Ok(Self {
             mappings,
@@ -441,7 +455,12 @@ impl ReadOnlyIndex {
     /// Fails when a lower tag has no room to shift, i.e. `lower` already holds
     /// a mapping with tag `u8::MAX`.
     pub fn stack_onto(&self, lower: &ReadOnlyIndex) -> Result<Self, IndexError> {
-        let mut mi = MutableIndex::new();
+        let mut merged = Vec::new();
+        merged
+            .try_reserve_exact(lower.mappings.len())
+            .map_err(|_| IndexError::NoMemory {
+                mappings: lower.mappings.len(),
+            })?;
         for m in &lower.mappings {
             // Before the cut, so that a full tag is refused whatever the sizes are.
             let mut m_new = *m;
@@ -450,23 +469,250 @@ impl ReadOnlyIndex {
             };
             m_new.tag = tag;
             if let Some(m_new) = below(m_new, self.size) {
-                mi.insert_checked(m_new);
+                merged.push(m_new);
             }
         }
-        for m in &self.mappings {
-            let mut m_new = *m;
-            m_new.tag = 0;
-            mi.insert_checked(m_new);
-        }
+        overlay(&mut merged, self.mappings.iter().map(|&m| tagged(m, 0)))?;
+        merged.shrink_to_fit();
         // As in `merge`: every mapping is normalized and checked.
         Ok(Self {
-            mappings: mi.dump(),
+            mappings: merged,
             size: self.size.into_iter().chain(lower.size).min(),
         })
     }
 
     pub fn mappings(&self) -> &[SegmentMapping] {
         &self.mappings
+    }
+}
+
+/// Not in the ported source: what [`ReadOnlyIndex::merge`] gives, built one index at a
+/// time from the oldest layer to the newest, so that no index has to be kept for it.
+///
+/// A layer does not go straight into one list of all older ones, which would read that
+/// whole list once for every layer. The layers are held as a few lists, and a list is put
+/// on the one below it when that one is not more than twice as long. So the work follows
+/// the mappings of the layers, not the number of layers times the length of the result.
+pub struct IndexFold {
+    /// Each sorted and apart, the oldest first. Lists and no tree: a tree takes twice the
+    /// memory of the map that it becomes.
+    runs: Vec<Vec<SegmentMapping>>,
+    /// The indexes that are still to come, which is the tag of the next one plus one.
+    left: usize,
+    /// As [`ReadOnlyIndex`] has it: the smallest size of the indexes so far.
+    size: Option<u64>,
+}
+
+impl IndexFold {
+    /// A fold of `layers` indexes.
+    pub fn new(layers: usize) -> Result<Self, IndexError> {
+        if layers > usize::from(u8::MAX) + 1 {
+            return Err(IndexError::TooManyLayers { count: layers });
+        }
+        Ok(Self {
+            runs: Vec::new(),
+            left: layers,
+            size: None,
+        })
+    }
+
+    /// Puts the next newer index on top.
+    pub fn push(&mut self, index: &ReadOnlyIndex) -> Result<(), IndexError> {
+        self.push_mappings(index.mappings.iter().copied(), index.size)
+    }
+
+    /// [`Self::push`] for mappings that are not in a list, of a layer of `size` sectors.
+    /// They must be what a [`ReadOnlyIndex`] of that size may hold.
+    pub(crate) fn push_mappings(
+        &mut self,
+        mappings: impl Iterator<Item = SegmentMapping> + Clone,
+        size: Option<u64>,
+    ) -> Result<(), IndexError> {
+        let left = self.left.checked_sub(1);
+        let Some(tag) = left.and_then(|left| u8::try_from(left).ok()) else {
+            return Err(IndexError::TooManyLayers { count: self.left });
+        };
+        self.left -= 1;
+        // As in `merge`: what lies past the size of a layer is hidden in all under it.
+        if let Some(size) = size {
+            self.cut(size);
+            self.size = self.size.into_iter().chain([size]).min();
+        }
+        let count = mappings.clone().count();
+        if count == 0 {
+            return Ok(());
+        }
+        let mappings = mappings.map(move |m| tagged(m, tag));
+        match self.runs.last_mut() {
+            Some(top) if top.len() <= count.saturating_mul(2) => overlay(top, mappings)?,
+            _ => {
+                let mut run = Vec::new();
+                run.try_reserve_exact(count)
+                    .map_err(|_| IndexError::NoMemory { mappings: count })?;
+                run.extend(mappings);
+                self.runs.push(run);
+            }
+        }
+        while let [.., below, top] = self.runs.as_slice()
+            && below.len() <= top.len().saturating_mul(2)
+        {
+            self.merge_top()?;
+        }
+        Ok(())
+    }
+
+    /// Drops all that lies at or past the sector `end`.
+    fn cut(&mut self, end: u64) {
+        for run in &mut self.runs {
+            run.truncate(run.partition_point(|m| m.offset() < end));
+            if let Some(last) = run.last_mut()
+                && last.end() > end
+            {
+                last.segment.backward_end_to(end);
+            }
+        }
+        self.runs.retain(|run| !run.is_empty());
+    }
+
+    /// Puts the newest list on the one below it.
+    fn merge_top(&mut self) -> Result<(), IndexError> {
+        if let Some(top) = self.runs.pop() {
+            match self.runs.last_mut() {
+                Some(below) => overlay(below, top.iter().copied())?,
+                None => self.runs.push(top),
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the map has no mapping yet.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.runs.is_empty()
+    }
+
+    /// The mappings so far and `more`, where that is above `top`. The lists are
+    /// put into one only where their lengths do not already show that it is not.
+    pub fn mappings_above(&mut self, more: usize, top: u64) -> Result<Option<usize>, IndexError> {
+        let above = |mappings: usize| mappings.saturating_add(more) as u64 > top;
+        // A mapping that goes on a list adds at most two to it: itself, and the
+        // second part of one that it cuts.
+        let longest = self
+            .runs
+            .iter()
+            .enumerate()
+            .fold(0_usize, |all, (at, run)| {
+                let each = if at == 0 { 1 } else { 2 };
+                all.saturating_add(run.len().saturating_mul(each))
+            });
+        if !above(longest) {
+            return Ok(None);
+        }
+        while self.runs.len() > 1 {
+            self.merge_top()?;
+        }
+        let mappings = self.runs.first().map_or(0, Vec::len);
+        Ok(above(mappings).then(|| mappings.saturating_add(more)))
+    }
+
+    pub fn finish(mut self) -> Result<ReadOnlyIndex, IndexError> {
+        while self.runs.len() > 1 {
+            self.merge_top()?;
+        }
+        let mut mappings = self.runs.pop().unwrap_or_default();
+        // All came out of an index: normalized and checked.
+        mappings.shrink_to_fit();
+        Ok(ReadOnlyIndex {
+            mappings,
+            size: self.size,
+        })
+    }
+}
+
+fn tagged(mut mapping: SegmentMapping, tag: u8) -> SegmentMapping {
+    mapping.tag = tag;
+    mapping
+}
+
+/// Puts `upper`, sorted and apart, on `merged`, which is sorted and apart too.
+/// Gives what [`MutableIndex::insert`] of each mapping of `upper` gives, in the
+/// memory of `merged`.
+fn overlay(
+    merged: &mut Vec<SegmentMapping>,
+    upper: impl Iterator<Item = SegmentMapping> + Clone,
+) -> Result<(), IndexError> {
+    let below = merged.len();
+    // How far the mappings must move up, so that none is written over before it
+    // is read. A first walk counts it.
+    let (mut room, mut written) = (0_usize, 0_usize);
+    walk(merged, 0, upper.clone(), |_, _, read| {
+        written += 1;
+        room = room.max(written.saturating_sub(read));
+    });
+    merged
+        .try_reserve_exact(room)
+        .map_err(|_| IndexError::NoMemory {
+            mappings: below.saturating_add(room),
+        })?;
+    merged.resize(below + room, SegmentMapping::new(0, 0, 0, false, 0));
+    merged.copy_within(0..below, room);
+    let mut at = 0;
+    walk(merged, room, upper, |merged, mapping, _| {
+        if let Some(place) = merged.get_mut(at) {
+            *place = mapping;
+            at += 1;
+        }
+    });
+    merged.truncate(at);
+    Ok(())
+}
+
+/// Gives to `emit`, in order, the mappings of `merged` from `from` with `upper`
+/// on them. With each it says how many of `merged` have been read, and `emit`
+/// may write over those.
+fn walk(
+    merged: &mut [SegmentMapping],
+    from: usize,
+    upper: impl Iterator<Item = SegmentMapping>,
+    mut emit: impl FnMut(&mut [SegmentMapping], SegmentMapping, usize),
+) {
+    let mut next = from;
+    // The mapping of `merged` that is read and not yet passed.
+    let mut head: Option<SegmentMapping> = None;
+    let read_one = |merged: &[SegmentMapping], next: &mut usize| {
+        let mapping = merged.get(*next).copied();
+        *next += usize::from(mapping.is_some());
+        mapping
+    };
+    for new in upper {
+        while let Some(old) = head.or_else(|| read_one(merged, &mut next)) {
+            head = Some(old);
+            if old.end() <= new.offset() {
+                head = None;
+                emit(merged, old, next - from);
+                continue;
+            }
+            if old.offset() < new.offset() {
+                let mut left = old;
+                left.backward_end_to(new.offset());
+                emit(merged, left, next - from);
+            }
+            break;
+        }
+        emit(merged, new, next - from);
+        while let Some(mut old) = head.or_else(|| read_one(merged, &mut next)) {
+            if old.end() <= new.end() {
+                head = None;
+                continue;
+            }
+            if old.offset() < new.end() {
+                old.forward_offset_to(new.end());
+            }
+            head = Some(old);
+            break;
+        }
+    }
+    while let Some(old) = head.take().or_else(|| read_one(merged, &mut next)) {
+        emit(merged, old, next - from);
     }
 }
 
