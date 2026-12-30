@@ -1,8 +1,9 @@
-//! A warm slot's Pod built with its template's policy as a seed: the shim's
-//! first GuardedCreate sends that policy at generation 0 with cluster
-//! authority and the template's reference, and a later GuardedWake of the
-//! same Pod sends no policy. Both are accepted when Sandbox Manager requires
-//! guarded cluster policy writes, as they are when it doesn't.
+//! A warm slot's Pod built with its template's policy: the shim's
+//! GuardedCreate sends that policy as the template default the sandbox
+//! inherits, with the template's reference, and a later GuardedWake of the
+//! same Pod sends no policy. A shim without that form sends the policy as the
+//! sandbox's own at generation 0. All are accepted when Sandbox Manager
+//! requires guarded cluster policy writes, as they are when it doesn't.
 
 use super::create_after_lookup_tests::{
     BUILD, Fixture, OWNER, TEMPLATE, TemplateBuild, create_request, enter_isolated_test_process,
@@ -26,7 +27,7 @@ const POD: &str = "pool-pod-a";
 const TEMPLATE_GENERATION: u64 = 7;
 
 /// The template's policy, which the slot's Pod is built with.
-fn seed() -> NetworkPolicyV1 {
+fn template_policy() -> NetworkPolicyV1 {
     serde_json::from_value(serde_json::json!({
         "version": "v1",
         "egress": {"default_action": "deny", "allow": [{"domain": "api.example.test"}]}
@@ -49,22 +50,32 @@ fn route(id: &str, generation: u64) -> SpaceApiRouteIdentity {
     }
 }
 
-/// The Create a slot Pod's shim sends: the seed at generation 0 with
-/// cluster authority, named by the template's reference at the template's
-/// generation.
-fn seed_create(id: &str) -> CreateRequest {
-    let seed = seed();
+/// The Create a slot Pod's shim sends: the template's policy at its
+/// generation, as the default to inherit, named by the template's reference.
+fn slot_create(id: &str) -> CreateRequest {
+    let mut request = own_policy_create(id);
+    request.template_network_policy = request.network_policy.take();
+    request.template_network_policy_generation = TEMPLATE_GENERATION;
+    request.template_network_policy_authority =
+        std::mem::take(&mut request.network_policy_authority);
+    request
+}
+
+/// The Create of a shim that sends a slot's policy as the sandbox's own, at
+/// generation 0, with the template's reference.
+fn own_policy_create(id: &str) -> CreateRequest {
+    let policy = template_policy();
     CreateRequest {
         sandbox_id: Some(id.to_owned()),
         owner: OWNER.to_owned(),
-        network_policy: Some((&seed).into()),
+        network_policy: Some((&policy).into()),
         network_policy_authority: PolicyAuthority::Cluster.as_proto_i32(),
         network_policy_generation: 0,
         expected_policy_ref: EffectiveNetworkPolicyRef::cluster(
             EffectiveNetworkPolicyRefScope::Template,
             TEMPLATE,
             TEMPLATE_GENERATION,
-            network_policy_hash(&seed),
+            network_policy_hash(&policy),
         )
         .unwrap()
         .to_string(),
@@ -78,14 +89,16 @@ fn seed_create(id: &str) -> CreateRequest {
     }
 }
 
-/// A template lookup serving the seed at the template's generation.
+/// A template lookup serving the policy at `generation` under `authority`.
 fn templates(
     build: &TemplateBuild,
+    generation: u64,
+    authority: PolicyAuthority,
 ) -> std::sync::Arc<crate::template_resolver::fake::FakeTemplateResolver> {
     let mut response = build.response(BUILD);
-    response.network_policy = Some((&seed()).into());
-    response.network_policy_generation = TEMPLATE_GENERATION;
-    response.network_policy_authority = PolicyAuthority::Cluster.as_proto_i32();
+    response.network_policy = Some((&template_policy()).into());
+    response.network_policy_generation = generation;
+    response.network_policy_authority = authority.as_proto_i32();
     std::sync::Arc::new(crate::template_resolver::fake::FakeTemplateResolver::new(
         move || {
             let mut response = tonic::Response::new(response.clone());
@@ -99,22 +112,22 @@ fn templates(
 fn fixture(build: &TemplateBuild, require: bool) -> Fixture {
     let mut fixture = Fixture::new(
         crate::db::test_conn(),
-        templates(build),
+        templates(build, TEMPLATE_GENERATION, PolicyAuthority::Cluster),
         FakeNodeManager::default(),
     );
     fixture.service.requires_guarded_cluster_policy_writes = require;
     fixture
 }
 
-/// A seed GuardedCreate reaches the row insert whether or not guarded writes
-/// are required: its reference names the policy it carries. The test
-/// fixture's insert fence refuses the row, so reaching the fence is the
-/// admission.
+/// Either form of a slot's GuardedCreate reaches the row insert whether or
+/// not guarded writes are required. The test fixture's insert fence refuses
+/// the row, so reaching the fence is the admission.
 #[rstest::rstest]
-#[case::guarded_writes_required(true)]
-#[case::guarded_writes_not_required(false)]
 #[tokio::test]
-async fn a_warm_slot_seed_create_is_admitted_with_guarded_writes_required(#[case] require: bool) {
+async fn a_warm_slot_create_is_admitted_with_guarded_writes_required(
+    #[values(true, false)] require: bool,
+    #[values(slot_create, own_policy_create)] create: fn(&str) -> CreateRequest,
+) {
     if !enter_isolated_test_process() {
         return;
     }
@@ -122,15 +135,7 @@ async fn a_warm_slot_seed_create_is_admitted_with_guarded_writes_required(#[case
     let fixture = fixture(&build, require);
     let id = SandboxId::new().to_string();
 
-    let error = tokio::time::timeout(
-        super::create_after_lookup_tests::CREATE_WAIT,
-        fixture
-            .service
-            .guarded_create(internal_request(seed_create(&id))),
-    )
-    .await
-    .unwrap()
-    .unwrap_err();
+    let error = guarded_create(&fixture, create(&id)).await;
 
     assert!(
         error.message().contains("create fence refused row: "),
@@ -139,30 +144,52 @@ async fn a_warm_slot_seed_create_is_admitted_with_guarded_writes_required(#[case
     assert!(!pplx_space_sbx_mgr_client::is_guarded_policy_write_required(&error));
 }
 
-/// The same seed sent as a plain Create, without a reference, is refused as
-/// a write that has to be guarded.
+async fn guarded_create(fixture: &Fixture, request: CreateRequest) -> Status {
+    tokio::time::timeout(
+        super::create_after_lookup_tests::CREATE_WAIT,
+        fixture.service.guarded_create(internal_request(request)),
+    )
+    .await
+    .unwrap()
+    .unwrap_err()
+}
+
+/// A slot whose template policy Template Manager serves only at an earlier
+/// generation is refused as not ready yet, which the shim retries, and one
+/// whose template default is set on its node is refused for good. Neither
+/// reaches the row insert.
+#[rstest::rstest]
+#[case::an_earlier_generation(PolicyAuthority::Cluster, tonic::Code::Unavailable)]
+#[case::set_on_the_node(PolicyAuthority::Local, tonic::Code::FailedPrecondition)]
 #[tokio::test]
-async fn a_warm_slot_seed_without_a_reference_is_refused_with_guarded_writes_required() {
+async fn a_warm_slot_create_is_refused_without_its_template_policy(
+    #[case] authority: PolicyAuthority,
+    #[case] code: tonic::Code,
+) {
     if !enter_isolated_test_process() {
         return;
     }
     let build = TemplateBuild::new();
-    let fixture = fixture(&build, true);
+    let mut fixture = Fixture::new(
+        crate::db::test_conn(),
+        templates(&build, TEMPLATE_GENERATION - 1, authority),
+        FakeNodeManager::default(),
+    );
+    fixture.service.requires_guarded_cluster_policy_writes = true;
     let id = SandboxId::new().to_string();
-    let mut request = seed_create(&id);
-    request.expected_policy_ref.clear();
-    request.route_identity = None;
 
-    let error = fixture.create(request).await.unwrap_err();
+    let error = guarded_create(&fixture, slot_create(&id)).await;
 
-    assert!(
-        pplx_space_sbx_mgr_client::is_guarded_policy_write_required(&error),
-        "{error}"
+    assert_eq!(error.code(), code, "{error}");
+    assert!(!error.message().contains("create fence refused row"));
+    assert_eq!(
+        pplx_space_sbx_mgr_client::is_template_policy_dependency(&error),
+        code == tonic::Code::Unavailable
     );
 }
 
-/// A sandbox created from a warm slot's seed and then `state`, with its
-/// Pod's route recorded while it runs.
+/// A sandbox created for a warm slot and then `state`, with its Pod's route
+/// recorded while it runs.
 fn row_as_created(state: SandboxState, require: bool) -> (String, SandboxManagerService) {
     let conn = crate::db::test_conn();
     let id = SandboxId::new().to_string();
@@ -174,8 +201,6 @@ fn row_as_created(state: SandboxState, require: bool) -> (String, SandboxManager
         &SandboxOwner::parse(OWNER.to_owned()).unwrap(),
         None,
     );
-    crate::db::set_network_policy_fields(&conn, &id, Some(&seed()), 0, PolicyAuthority::Cluster)
-        .unwrap();
     if matches!(state, SandboxState::Started | SandboxState::Paused) {
         crate::db::update_space_api_route_identity(
             &conn,

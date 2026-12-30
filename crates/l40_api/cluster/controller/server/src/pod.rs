@@ -10,9 +10,9 @@ use pplx_space_policy_authority::{
 };
 use pplx_space_sandbox_model::SandboxActivationAttemptId;
 use pplx_space_sandbox_pod::{
-    NodeGroupPlacement, PodEnvironment, PooledPodNetworkPolicy, SandboxPodCommon,
-    SandboxPodConfigValues, SandboxPodRequest, SandboxPoolPodMetadata, build_sandbox_pod,
-    sandbox_pod_name,
+    MAX_SANDBOX_NETWORK_POLICY_ANNOTATION_BYTES, NodeGroupPlacement, PodEnvironment,
+    PooledPodNetworkPolicy, SandboxPodCommon, SandboxPodConfigValues, SandboxPodRequest,
+    SandboxPoolPodMetadata, build_sandbox_pod, sandbox_pod_name,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,6 +42,10 @@ pub enum SlotNetworkPolicyError {
     RefMissing(#[from] PodPolicyRefMissing),
     #[error("network policy doesn't serialize: {0}")]
     Serialize(#[source] serde_json::Error),
+    #[error(
+        "network policy annotation is {0} bytes, exceeds {MAX_SANDBOX_NETWORK_POLICY_ANNOTATION_BYTES} byte limit"
+    )]
+    TooLarge(usize),
 }
 
 /// The policy a warm slot for `template` is built with, from the template's
@@ -69,9 +73,13 @@ pub fn slot_network_policy(
     let Some(reference) = policy.expected_ref(PodBuildIdentity::COMPLETE)? else {
         return Ok(None);
     };
+    let network_policy_json =
+        serde_json::to_string(&policy.policy).map_err(SlotNetworkPolicyError::Serialize)?;
+    if network_policy_json.len() > MAX_SANDBOX_NETWORK_POLICY_ANNOTATION_BYTES {
+        return Err(SlotNetworkPolicyError::TooLarge(network_policy_json.len()));
+    }
     Ok(Some(SlotPodNetworkPolicy {
-        network_policy_json: serde_json::to_string(&policy.policy)
-            .map_err(SlotNetworkPolicyError::Serialize)?,
+        network_policy_json,
         expected_network_policy_ref: reference.clone(),
     }))
 }

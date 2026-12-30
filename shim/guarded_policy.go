@@ -157,6 +157,30 @@ func checkColdCreatePolicyRef(ref *policyRef, policy sandboxNetworkPolicyConfig)
 	return nil
 }
 
+// The warm-pool slot a pooled Pod was built for. The Pod renderer's constant
+// for it is SANDBOX_POOL_SLOT_ID_KEY in crates/l40_api/sandbox/pod/src/lib.rs;
+// a test there checks both name the same key.
+const sandboxPoolSlotIDAnnotation = "space.pplx.net/pool-slot-id"
+
+// inheritsTemplatePolicy reports whether the Pod's Create sends its annotated
+// policy as the template default its sandbox inherits: a warm-pool slot whose
+// reference names its template's policy.
+func (s *ociSpec) inheritsTemplatePolicy(ref *policyRef) bool {
+	return s.Annotations[sandboxPoolSlotIDAnnotation] != "" && ref != nil && ref.scope == "template"
+}
+
+// inheritTemplatePolicy moves request's policy to the template default ref
+// names, at ref's generation, so the sandbox it creates has no policy of its
+// own and follows its template's.
+func inheritTemplatePolicy(request *pb.CreateRequest, ref policyRef) {
+	request.TemplateNetworkPolicy = request.NetworkPolicy
+	request.TemplateNetworkPolicyGeneration = ref.generation
+	request.TemplateNetworkPolicyAuthority = request.NetworkPolicyAuthority
+	request.NetworkPolicy = nil
+	request.NetworkPolicyGeneration = 0
+	request.NetworkPolicyAuthority = netpb.PolicyAuthority_POLICY_AUTHORITY_UNSPECIFIED
+}
+
 // acceptedPolicyMatches reports whether sandbox-manager's answer accepted
 // names the policy the Pod expects, or a later cluster write of it. It
 // compares parsed fields and never recomputes a digest. seedForm allows the
@@ -802,8 +826,10 @@ func unconfirmedStartError(err error, done string, teardown error) error {
 
 // The capabilities --print-capabilities names. guarded_policy_delivery: the
 // shim sends a Pod's expected policy reference on Create and Start.
-// egress_forward_rules: it delivers forward rules, through guarded calls only.
-var shimCapabilities = []string{"guarded_policy_delivery", "egress_forward_rules"}
+// egress_forward_rules_v2: it delivers forward rules through guarded calls
+// only, and for an annotated Pod it wakes with GuardedWake and names kubelet's
+// pod UID when it prepares a teardown.
+var shimCapabilities = []string{"guarded_policy_delivery", "egress_forward_rules_v2"}
 
 // printCapabilities writes the shim's capabilities as one JSON line and
 // reports true when args, the arguments after the program name, are exactly
