@@ -879,6 +879,10 @@ fn another_holder_s_failure_refuses_the_next_flush() {
     assert_eq!(word(&path), RunWord::Failed);
 }
 
+/// A lock limit for tests, and the time in which a call with it has answered.
+const SHORT_LOCK_LIMIT: Duration = Duration::from_millis(200);
+const SHORT_LOCK_ANSWER: Duration = Duration::from_millis(900);
+
 #[test]
 fn a_word_whose_file_is_held_is_not_passed_on_later() {
     let (_temp, path, mark) = made();
@@ -886,10 +890,17 @@ fn a_word_whose_file_is_held_is_not_passed_on_later() {
     let held = std::fs::File::open(&path).unwrap();
     held.lock().unwrap();
 
-    let late = pass_run_mark_on(&path, 8, "made-up-boot").unwrap_err();
-
-    assert_eq!(late.kind(), io::ErrorKind::TimedOut);
+    let (say, said) = std::sync::mpsc::channel();
+    let at = path.clone();
+    let call = std::thread::spawn(move || {
+        let late = pass_run_mark_on_within(&at, 8, "made-up-boot", SHORT_LOCK_LIMIT);
+        say.send(late.map_err(|error| error.kind())).unwrap()
+    });
+    let late = said.recv_timeout(SHORT_LOCK_ANSWER);
     held.unlock().unwrap();
+    call.join().unwrap();
+
+    assert_eq!(late, Ok(Err(io::ErrorKind::TimedOut)));
     let written = read_run_mark(&path).unwrap().unwrap();
     assert_eq!((written.word, written.owner_tag), (RunWord::Good, 7));
 }
@@ -1010,8 +1021,11 @@ fn a_wait_for_the_lock_of_the_word_ends_and_writes_nothing_later() {
     held.lock().unwrap();
 
     let calls: [fn(&Path, CheckId) -> io::Result<()>; 2] = [
-        |path, check| end_run_mark_check_of_ended(path, 7, "made-up-boot", check).map(drop),
-        |path, _| begin_run_mark_check(path).map(drop),
+        |path, check| {
+            let limit = SHORT_LOCK_LIMIT;
+            end_run_mark_check_of_ended_within(path, 7, "made-up-boot", check, limit).map(drop)
+        },
+        |path, _| begin_run_mark_check_within(path, SHORT_LOCK_LIMIT).map(drop),
     ];
     let calls = calls.map(|call| {
         let (say, said) = std::sync::mpsc::channel();
@@ -1022,10 +1036,9 @@ fn a_wait_for_the_lock_of_the_word_ends_and_writes_nothing_later() {
         });
         (thread, said)
     });
-    // The time a caller outside the server gives a call.
     let in_time = calls
         .each_ref()
-        .map(|(_, said)| said.recv_timeout(Duration::from_secs(5)));
+        .map(|(_, said)| said.recv_timeout(SHORT_LOCK_ANSWER));
     held.unlock().unwrap();
     for (thread, _) in calls {
         thread.join().unwrap();

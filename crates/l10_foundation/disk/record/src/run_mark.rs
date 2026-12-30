@@ -624,8 +624,12 @@ pub fn remove_run_mark_unless_failed(path: &Path, of: WordOf<'_>) -> io::Result<
 /// and a flush that is left stays held, or is made failed. An error means that
 /// no check is stored, so the flush must not run.
 pub fn begin_run_mark_check(path: &Path) -> io::Result<Option<BegunCheck>> {
+    begin_run_mark_check_within(path, PASS_LOCK_LIMIT)
+}
+
+fn begin_run_mark_check_within(path: &Path, limit: Duration) -> io::Result<Option<BegunCheck>> {
     let file = open(path)?;
-    lock_named(&file, path, Some(PASS_LOCK_LIMIT))?;
+    lock_named(&file, path, Some(limit))?;
     let begun = read_file(&file).and_then(|written| {
         let was = match written.word {
             RunWord::Good | RunWord::Passed => written.word,
@@ -692,8 +696,17 @@ pub fn end_run_mark_check(
 /// an error of the kind `TimedOut`, so that no word is written later, over the
 /// one of a server that runs.
 pub fn pass_run_mark_on(path: &Path, owner_tag: u64, boot_id: &str) -> io::Result<()> {
+    pass_run_mark_on_within(path, owner_tag, boot_id, PASS_LOCK_LIMIT)
+}
+
+fn pass_run_mark_on_within(
+    path: &Path,
+    owner_tag: u64,
+    boot_id: &str,
+    limit: Duration,
+) -> io::Result<()> {
     let file = open(path)?;
-    lock_named(&file, path, Some(PASS_LOCK_LIMIT))?;
+    lock_named(&file, path, Some(limit))?;
     let stored = read_file(&file).and_then(|written| {
         if !matches!(written.word, RunWord::Good | RunWord::Passed)
             || written.boot_id != boot_id
@@ -790,27 +803,44 @@ pub fn end_run_mark_check_of_ended(
     boot_id: &str,
     check: CheckId,
 ) -> io::Result<EndedCheck> {
-    of_serve(path, owner_tag, boot_id, Some(check), |file, said| {
-        if said == RunWord::Failed {
-            return Ok(EndedCheck::Failed);
-        }
-        let word = word_bytes(file)?;
-        let found = if word == *FLUSHING || word == *ASKED {
-            EndedCheck::UnsettledFlush
-        } else if matches!(said, RunWord::Checking | RunWord::Passed) {
-            EndedCheck::Passed
-        } else {
-            return Err(io::Error::other("no check of the word is open"));
-        };
-        if said == RunWord::Checking {
-            // The word first: a process that ends here leaves the check open.
-            if found == EndedCheck::Passed {
-                file.write_all_at(PASSED, 0)?;
+    end_run_mark_check_of_ended_within(path, owner_tag, boot_id, check, PASS_LOCK_LIMIT)
+}
+
+fn end_run_mark_check_of_ended_within(
+    path: &Path,
+    owner_tag: u64,
+    boot_id: &str,
+    check: CheckId,
+    limit: Duration,
+) -> io::Result<EndedCheck> {
+    of_serve_within(
+        path,
+        owner_tag,
+        boot_id,
+        Some(check),
+        limit,
+        |file, said| {
+            if said == RunWord::Failed {
+                return Ok(EndedCheck::Failed);
             }
-            file.write_all_at(&[NO_CHECK], CHECK_AT as u64)?;
-        }
-        Ok(found)
-    })
+            let word = word_bytes(file)?;
+            let found = if word == *FLUSHING || word == *ASKED {
+                EndedCheck::UnsettledFlush
+            } else if matches!(said, RunWord::Checking | RunWord::Passed) {
+                EndedCheck::Passed
+            } else {
+                return Err(io::Error::other("no check of the word is open"));
+            };
+            if said == RunWord::Checking {
+                // The word first: a process that ends here leaves the check open.
+                if found == EndedCheck::Passed {
+                    file.write_all_at(PASSED, 0)?;
+                }
+                file.write_all_at(&[NO_CHECK], CHECK_AT as u64)?;
+            }
+            Ok(found)
+        },
+    )
 }
 
 /// Stores the answer of a witness, a sync that reports every write lost up to
@@ -875,8 +905,19 @@ fn of_serve<T>(
     check: Option<CheckId>,
     then: impl FnOnce(&File, RunWord) -> io::Result<T>,
 ) -> io::Result<T> {
+    of_serve_within(path, owner_tag, boot_id, check, PASS_LOCK_LIMIT, then)
+}
+
+fn of_serve_within<T>(
+    path: &Path,
+    owner_tag: u64,
+    boot_id: &str,
+    check: Option<CheckId>,
+    limit: Duration,
+    then: impl FnOnce(&File, RunWord) -> io::Result<T>,
+) -> io::Result<T> {
     let file = open(path)?;
-    lock_named(&file, path, Some(PASS_LOCK_LIMIT))?;
+    lock_named(&file, path, Some(limit))?;
     let done = read_file(&file).and_then(|written| {
         if written.owner_tag != owner_tag || written.boot_id != boot_id {
             return Err(io::Error::other(
