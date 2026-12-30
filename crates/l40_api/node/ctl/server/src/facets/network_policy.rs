@@ -1124,6 +1124,20 @@ where
                     ),
                 );
             }
+            // Sandbox Manager requires an expected reference on this write, and
+            // the item carried none. The sandbox keeps what it has, and the
+            // pass goes on to the next item.
+            Err(status) if pplx_space_sbx_mgr_client::is_guarded_policy_write_required(&status) => {
+                note_forward_rules(&item, false, node_id, sandbox.generation, "");
+                record_element_error(
+                    element_errors,
+                    &item,
+                    &format!(
+                        "sandbox-manager requires an expected reference for this update: {}",
+                        status.message()
+                    ),
+                );
+            }
             // The orphan was deleted after the pass read it.
             Err(status) if clears_orphan && status.code() == tonic::Code::NotFound => {
                 note_forward_rules(&item, false, node_id, sandbox.generation, "");

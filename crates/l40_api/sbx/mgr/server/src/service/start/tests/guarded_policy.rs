@@ -51,6 +51,16 @@ fn insert_failed_sandbox(
     owner: &str,
     policy: Option<(&NetworkPolicyV1, u64, PolicyAuthority)>,
 ) -> String {
+    insert_sandbox_in(conn, SandboxState::Failed, owner, policy)
+}
+
+/// A row of `TEMPLATE` in `state`, as [`insert_failed_sandbox`].
+fn insert_sandbox_in(
+    conn: &crate::db::Connection,
+    state: SandboxState,
+    owner: &str,
+    policy: Option<(&NetworkPolicyV1, u64, PolicyAuthority)>,
+) -> String {
     let id = SandboxId::new().to_string();
     let uuid8 = pplx_space_sandbox_model::SandboxRuntimeLabel::from_sandbox_id(id.parse().unwrap());
     let user = pplx_space_accounts::SandboxOwner::parse(owner).unwrap();
@@ -60,7 +70,7 @@ fn insert_failed_sandbox(
             guest_image: Default::default(),
             id: &id,
             uuid8: &uuid8,
-            state: SandboxState::Failed.into(),
+            state: state.into(),
             template: TEMPLATE,
             template_hash: Some("hash"),
             user: &user,
@@ -837,4 +847,300 @@ async fn an_unguarded_start_reads_the_template_default_only_once_rules_are_accep
         pplx_space_sbx_mgr_client::is_unguarded_forward_rules_refusal(&refused),
         "{refused:?}"
     );
+}
+
+fn requiring(service: SandboxManagerService) -> SandboxManagerService {
+    SandboxManagerService {
+        requires_guarded_cluster_policy_writes: true,
+        ..service
+    }
+}
+
+/// While guarded cluster writes are required, the Start RPC without a
+/// reference is refused, marked as needing one, when the sandbox's policy,
+/// its override or else its template's default, is under cluster authority.
+/// A local override, Template Manager's Start of its own sandbox, a Start
+/// with a passing reference, a Start from inside Sandbox Manager and the
+/// setting off all get past the check.
+#[test]
+fn an_unguarded_cluster_start_rpc_is_refused_while_guarded_writes_are_required() {
+    if !crate::service::tests::enter_route_test_process(&[]) {
+        return;
+    }
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .unwrap()
+        .block_on(async {
+            let stored = policy("api.example.test");
+            let default = policy("default.example.test");
+            // (case, owner, override, from Template Manager, setting on, refused)
+            let cases = [
+                ("inheriting", "root@local", None, false, true, true),
+                (
+                    "cluster override",
+                    "root@local",
+                    Some(PolicyAuthority::Cluster),
+                    false,
+                    true,
+                    true,
+                ),
+                (
+                    "local override",
+                    "root@local",
+                    Some(PolicyAuthority::Local),
+                    false,
+                    true,
+                    false,
+                ),
+                (
+                    "template manager",
+                    "tmplmgr@local",
+                    Some(PolicyAuthority::Cluster),
+                    true,
+                    true,
+                    false,
+                ),
+                ("setting off", "root@local", None, false, false, false),
+            ];
+            for (case, owner, stored_authority, from_template_manager, on, refused) in cases {
+                let conn = crate::db::test_conn();
+                let id = insert_failed_sandbox(
+                    &conn,
+                    owner,
+                    stored_authority.map(|authority| (&stored, 2, authority)),
+                );
+                let service = crate::service::tests::service_tests::service_for_teardown_test(conn);
+                let service = if on { requiring(service) } else { service };
+                seed_template_default(&service, &default, 3).await;
+                let request = StartRequest {
+                    sandbox_id: id.clone(),
+                    ..Default::default()
+                };
+                let request = if from_template_manager {
+                    crate::service::tests::service_tests::tmplmgr_request(request)
+                } else {
+                    crate::service::activation_support::internal_request(request)
+                };
+
+                let error = service
+                    .start(request)
+                    .await
+                    .expect_err("a failed row never starts");
+
+                if refused {
+                    assert!(
+                        pplx_space_sbx_mgr_client::is_guarded_policy_write_required(&error),
+                        "{case}: {error:?}"
+                    );
+                    assert_eq!(error.code(), tonic::Code::FailedPrecondition, "{case}");
+                    assert!(
+                        !pplx_space_sbx_mgr_client::is_policy_ref_mismatch(&error),
+                        "{case}"
+                    );
+                } else {
+                    assert!(passed_the_checks(&error), "{case}: {error:?}");
+                }
+                let internal = service
+                    .start_sandbox(
+                        StartRequest {
+                            sandbox_id: id.clone(),
+                            ..Default::default()
+                        },
+                        false,
+                    )
+                    .await
+                    .expect_err("a failed row never starts");
+                assert!(
+                    passed_the_checks(&internal),
+                    "{case} internal: {internal:?}"
+                );
+                if refused {
+                    let reference = match stored_authority {
+                        Some(_) => cluster(
+                            EffectiveNetworkPolicyRefScope::Sandbox,
+                            &id,
+                            2,
+                            &network_policy_hash(&stored),
+                        ),
+                        None => cluster(
+                            EffectiveNetworkPolicyRefScope::Template,
+                            TEMPLATE,
+                            3,
+                            &network_policy_hash(&default),
+                        ),
+                    };
+                    let guarded = service
+                        .start(crate::service::activation_support::internal_request(
+                            StartRequest {
+                                sandbox_id: id,
+                                expected_policy_ref: reference,
+                                ..Default::default()
+                            },
+                        ))
+                        .await
+                        .expect_err("a failed row never starts");
+                    assert!(passed_the_checks(&guarded), "{case} guarded: {guarded:?}");
+                }
+            }
+        });
+}
+
+/// A Start that restores an artifact as a new sandbox for a named owner,
+/// over the row an earlier attempt materialized, is refused without a
+/// reference before anything launches. The row stays as it was, so the same
+/// Start with a reference gets past the check to its next step, and a Delete
+/// hands the row to cleanup. The test starts from a present row:
+/// materializing a missing one needs the cluster API's snapshot location, the
+/// artifact download and node-manager's disk restore, which these unit
+/// fixtures don't run end to end.
+#[test]
+fn an_unguarded_restore_as_new_start_is_refused_and_leaves_a_retryable_row() {
+    if !crate::service::tests::enter_route_test_process(&[]) {
+        return;
+    }
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .unwrap()
+        .block_on(async {
+            let default = policy("default.example.test");
+            let owner = format!("user:{}", uuid::Uuid::now_v7());
+            let conn = crate::db::test_conn();
+            let id = insert_sandbox_in(&conn, SandboxState::Stopped, &owner, None);
+            let service =
+                requiring(crate::service::tests::service_tests::service_for_teardown_test(conn));
+            seed_template_default(&service, &default, 3).await;
+            let source = SandboxId::new();
+            let snapshot = pplx_space_snapshot_model::SnapshotId::new();
+            let restore = |expected_policy_ref: String| StartRequest {
+                sandbox_id: id.clone(),
+                suspend_restore_storage_uri: Some(format!(
+                    "s3://snapshots/suspend/{source}/{snapshot}?region=us-east-1"
+                )),
+                route_identity: Some(crate::proto::SpaceApiRouteIdentity {
+                    execution_generation: Some(7),
+                    ..Default::default()
+                }),
+                restore_artifact_as_new: Some(crate::proto::RestoreArtifactAsNewContext {
+                    source_sandbox_id: source.to_string(),
+                    artifact_snapshot_id: snapshot.to_string(),
+                    target_owner: owner.clone(),
+                    artifact_kind: crate::proto::ArtifactKind::Disk as i32,
+                    ..Default::default()
+                }),
+                expected_policy_ref,
+                ..Default::default()
+            };
+            let before = service.lookup_sandbox(&id).unwrap();
+
+            let refused = service
+                .start(crate::service::activation_support::internal_request(
+                    restore(String::new()),
+                ))
+                .await
+                .expect_err("a restore as new without a reference");
+            assert!(
+                pplx_space_sbx_mgr_client::is_guarded_policy_write_required(&refused),
+                "{refused:?}"
+            );
+            let row = service.lookup_sandbox(&id).unwrap();
+            assert_eq!(row.state, before.state);
+            assert_eq!(row.user, before.user);
+            assert!(row.network_policy_override.is_none());
+            assert_eq!(
+                row.network_policy_generation,
+                before.network_policy_generation
+            );
+
+            let reference = cluster(
+                EffectiveNetworkPolicyRefScope::Template,
+                TEMPLATE,
+                3,
+                &network_policy_hash(&default),
+            );
+            // Past the check the restore asks Template Manager, which this
+            // fixture doesn't run.
+            let next = service
+                .start(crate::service::activation_support::internal_request(
+                    restore(reference),
+                ))
+                .await
+                .expect_err("Template Manager isn't running");
+            assert_eq!(next.code(), tonic::Code::Internal, "{next:?}");
+            assert!(
+                next.message()
+                    .starts_with("cannot connect to template-manager: "),
+                "{next:?}"
+            );
+
+            // A Delete is admitted and hands the row to durable cleanup. A
+            // unit test has no node-manager to finish it with, so the row
+            // waits for the cleanup pass.
+            let cleanup = service
+                .delete(crate::service::activation_support::internal_request(
+                    crate::proto::DeleteRequest {
+                        sandbox_id: id.clone(),
+                        template_filter: None,
+                        blocking: true,
+                        discard_retained_filesystem_reason: None,
+                    },
+                ))
+                .await
+                .expect_err("a unit test has no node-manager");
+            assert!(
+                cleanup.message().contains("durable sandbox cleanup"),
+                "{cleanup:?}"
+            );
+            service
+                .lookup_sandbox(&id)
+                .expect("the row waits for the cleanup pass");
+        });
+}
+
+/// A pool member holds no policy until adoption, so the cluster check
+/// passes it even over a cluster override that refuses the same row outside
+/// the pool; an inheriting sandbox under a local default passes too.
+#[tokio::test(start_paused = true)]
+async fn the_cluster_start_check_reads_the_held_policy() {
+    let conn = crate::db::test_conn();
+    let id = insert_failed_sandbox(&conn, "root@local", None);
+    let service = SandboxManagerService::for_test(conn);
+    let local_default = EffectiveNetworkPolicy::new(
+        policy("default.example.test"),
+        0,
+        PolicyAuthority::Local,
+        true,
+    );
+    service
+        .template_network_policies
+        .get_or_fetch_with(TEMPLATE, move |_| async move { Ok(local_default) })
+        .await
+        .unwrap();
+    let sandbox = service.lookup_sandbox(&id).unwrap();
+    service
+        .refuse_unguarded_cluster_start(&sandbox)
+        .await
+        .expect("a local default");
+
+    let mut cluster_override = sandbox.clone();
+    cluster_override.network_policy_override = Some(policy("override.example.test"));
+    cluster_override.network_policy_generation = 2;
+    cluster_override.network_policy_authority = PolicyAuthority::Cluster;
+    let error = service
+        .refuse_unguarded_cluster_start(&cluster_override)
+        .await
+        .expect_err("a cluster override outside the pool");
+    assert!(
+        pplx_space_sbx_mgr_client::is_guarded_policy_write_required(&error),
+        "{error:?}"
+    );
+    let mut member = cluster_override;
+    member.pool_template = Some(TEMPLATE.to_string());
+    service
+        .refuse_unguarded_cluster_start(&member)
+        .await
+        .expect("a pool member");
 }

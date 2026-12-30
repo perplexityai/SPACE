@@ -10,6 +10,7 @@ use tracing_subscriber::layer::SubscriberExt as _;
 mod capabilities_rpc;
 mod digest_claim;
 mod export;
+mod guarded_writes;
 mod lookup_rpc;
 mod manifest_write;
 mod partitions;
