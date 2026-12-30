@@ -14,6 +14,8 @@ import "template/manager/v1/manager.proto";
 // self-managed cluster inventory and template metadata from the Postgres
 // control plane.
 service ClusterApi {
+  // Acceptance means handed to the local encoder, not durable delivery.
+  rpc ReportSandboxUsage(ReportSandboxUsageRequest) returns (ReportSandboxUsageResponse);
   rpc ListNodes(ListNodesRequest) returns (ListNodesResponse);
 
   // Delegate one system publication to a build. Only a system-only publisher
@@ -300,6 +302,26 @@ service ClusterApi {
   // (credmgr GetOrIssueSandboxVolumeDek), so
   // cluster-api carries no encryption RPCs.
 }
+
+// One independently retryable observation, at most 64 KiB encoded.
+// The producer assigns all identity and time fields before queueing.
+message ReportSandboxUsageRequest {
+  string cluster_id = 1;
+  string node_id = 2;
+  string sandbox_id = 3;
+  string event_id = 4;
+  string counter_epoch = 5;
+  uint32 segment_id = 6;
+  google.protobuf.Timestamp observed_at = 7;
+  bool is_final = 8;
+  optional uint64 cpu_usage_usec = 9;
+  optional uint64 allocated_memory_mib_ms = 10;
+  optional uint64 allocated_vcpu_ms = 11;
+  optional uint64 running_ms = 12;
+  // Absent on older rows. An explicit empty metadata object is known.
+  optional string usage_owner_json = 13;
+}
+message ReportSandboxUsageResponse {}
 
 message ListNodesRequest {
   optional NodeRole role = 1;

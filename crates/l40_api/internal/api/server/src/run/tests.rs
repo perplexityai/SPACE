@@ -44,5 +44,11 @@ async fn cluster_api_decodes_a_large_full_sandbox_census() {
     let status = client.publish_node_state(request).await.unwrap_err();
     assert_eq!(status.code(), Code::InvalidArgument);
     assert_eq!(status.message(), format!("unknown node role {}", i32::MAX));
+    // A receiver-first rollout must not acknowledge reports without an encoder.
+    let disabled = client
+        .report_sandbox_usage(crate::proto::ReportSandboxUsageRequest::default())
+        .await
+        .unwrap_err();
+    assert_eq!(disabled.code(), Code::Unimplemented);
     server.abort();
 }
