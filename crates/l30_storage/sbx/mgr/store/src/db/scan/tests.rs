@@ -51,6 +51,8 @@ fn running_executions_are_started_user_sandboxes() {
     let stopped = row(SandboxState::Stopped);
     let pooled = row(SandboxState::Started);
     crate::db::set_pool_template(&conn, &pooled, Some("template")).unwrap();
+    let slot = row(SandboxState::Started);
+    crate::db::mark_unclaimed_pool_slot(&conn, &slot).unwrap();
     let unreadable = row(SandboxState::Started);
     bind(&unreadable, "not an execution");
     let not_text = row(SandboxState::Started);
@@ -75,7 +77,7 @@ fn running_executions_are_started_user_sandboxes() {
         Some(expected.clone())
     );
     assert_eq!(running_executions(&conn).unwrap(), vec![expected]);
-    for id in [&stopped, &pooled, &unreadable, &not_text, &unbound] {
+    for id in [&stopped, &pooled, &slot, &unreadable, &not_text, &unbound] {
         assert_eq!(crate::db::read::running_execution(&conn, id).unwrap(), None);
     }
 }

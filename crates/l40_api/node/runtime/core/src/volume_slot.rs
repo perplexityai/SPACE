@@ -275,6 +275,11 @@ impl<H: SlotHost, V: SlotHypervisor> VolumeSlots<H, V> {
         }
     }
 
+    /// How many slots the sandbox has.
+    pub const fn count(&self) -> u8 {
+        self.count
+    }
+
     pub fn state(&self, slot: u8) -> SlotState {
         match self.held.get(&slot) {
             None => SlotState::Empty,

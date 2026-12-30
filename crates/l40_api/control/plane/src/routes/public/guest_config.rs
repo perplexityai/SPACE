@@ -10,6 +10,7 @@
 //! node-reported apply state, and pinned SSH host key identity. Live mutations
 //! use focused sub-resource endpoints.
 
+use std::collections::VecDeque;
 use std::time::Duration;
 
 use axum::{
@@ -20,7 +21,7 @@ use axum::{
     },
     response::IntoResponse,
 };
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{SinkExt, Stream, StreamExt};
 use pplx_space_accounts::OrgId;
 use pplx_space_guest_config::{PrivilegeElevation, SshAccess};
 use pplx_space_postgres_pool::Db;
@@ -280,14 +281,23 @@ pub async fn relay_sandbox_ssh(
 /// How often the relay writes to the client even when there is nothing to send.
 const SSH_RELAY_PING_INTERVAL: Duration = Duration::from_secs(15);
 const SSH_RELAY_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
-/// Up to 4 messages wait for the worker, so this bounds a relay's memory. The
-/// largest SSH packet is about 35,000 bytes.
+/// SSH is a byte stream, so a client may split it into messages of any size up
+/// to this.
 const SSH_RELAY_MAX_MESSAGE_BYTES: usize = 64 * 1024;
+/// How much client input may wait beyond the 4 messages queued for the worker.
+/// The last message read may pass the byte limit. Once either limit is reached,
+/// a close is seen only after the worker takes some input.
+const SSH_RELAY_READ_AHEAD_BYTES: usize = 256 * 1024;
+/// Bounds the overhead of a client that sends very small messages.
+const SSH_RELAY_READ_AHEAD_MESSAGES: usize = 256;
+/// How long input that was still waiting when the relay ended may take to reach
+/// the worker before the relay drops its ends of the worker stream.
+const SSH_RELAY_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 async fn bridge_ssh_websocket(
     socket: WebSocket,
     to_worker_tx: tokio::sync::mpsc::Sender<SshRelayChunk>,
-    mut from_worker: tonic::Streaming<SshRelayChunk>,
+    mut from_worker: impl Stream<Item = Result<SshRelayChunk, tonic::Status>> + Unpin,
     org_id: OrgId,
     sandbox_id: SandboxId,
 ) {
@@ -302,38 +312,50 @@ async fn bridge_ssh_websocket(
     let (mut ws_write, mut ws_read) = socket.split();
 
     let ws_to_grpc = async {
-        while let Some(msg) = ws_read.next().await {
+        // Read ahead of a worker that is not taking input, so that the
+        // client's close is still seen.
+        let mut unsent = VecDeque::<Vec<u8>>::new();
+        let mut unsent_bytes = 0;
+        let read_failed = loop {
+            let msg = tokio::select! {
+                biased;
+                permit = to_worker_tx.reserve(), if !unsent.is_empty() => {
+                    let Ok(permit) = permit else { break false };
+                    if let Some(data) = unsent.pop_front() {
+                        unsent_bytes -= data.len();
+                        permit.send(relay_input(data));
+                    }
+                    continue;
+                }
+                msg = ws_read.next(), if unsent_bytes < SSH_RELAY_READ_AHEAD_BYTES
+                    && unsent.len() < SSH_RELAY_READ_AHEAD_MESSAGES => msg,
+            };
             match msg {
-                Ok(Message::Binary(bytes)) => {
-                    if !bytes.is_empty()
-                        && to_worker_tx
-                            .send(SshRelayChunk {
-                                sandbox_id: String::new(),
-                                data: bytes.to_vec(),
-                            })
-                            .await
-                            .is_err()
-                    {
-                        break;
+                Some(Ok(Message::Binary(bytes))) => {
+                    if !bytes.is_empty() {
+                        unsent_bytes += bytes.len();
+                        unsent.push_back(bytes.to_vec());
                     }
                 }
-                Ok(Message::Close(_)) | Err(_) => break,
-                Ok(Message::Ping(_) | Message::Pong(_) | Message::Text(_)) => {}
+                None | Some(Ok(Message::Close(_))) => break false,
+                Some(Err(_)) => break true,
+                Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Text(_))) => {}
             }
-        }
+        };
+        (unsent, read_failed)
     };
 
     let grpc_to_ws = async {
-        // While the sandbox is not taking input, the other direction does not
-        // read the socket and cannot see it close. A failed ping can.
+        // Once its read-ahead is full, the other direction does not read the
+        // socket and cannot see it close. A failed ping can.
         let mut ping = tokio::time::interval(SSH_RELAY_PING_INTERVAL);
         ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             let message = tokio::select! {
-                chunk = from_worker.message() => match chunk {
-                    Ok(Some(chunk)) if chunk.data.is_empty() => continue,
-                    Ok(Some(chunk)) => Message::Binary(chunk.data.into()),
-                    Ok(None) | Err(_) => break,
+                chunk = from_worker.next() => match chunk {
+                    Some(Ok(chunk)) if chunk.data.is_empty() => continue,
+                    Some(Ok(chunk)) => Message::Binary(chunk.data.into()),
+                    None | Some(Err(_)) => break,
                 },
                 _ = ping.tick() => Message::Ping(Vec::new().into()),
             };
@@ -343,15 +365,61 @@ async fn bridge_ssh_websocket(
                 break;
             }
         }
-        let _ = tokio::time::timeout(SSH_RELAY_WRITE_TIMEOUT, ws_write.close()).await;
     };
 
     // Run in this task, not in spawned ones: dropping the connection drops
     // both directions, and with them the worker stream.
-    tokio::select! {
-        () = ws_to_grpc => {}
-        () = grpc_to_ws => {}
-    }
+    let (unsent, read_failed) = tokio::select! {
+        ended = ws_to_grpc => ended,
+        () = grpc_to_ws => (VecDeque::new(), false),
+    };
+
+    // Deliver the input read ahead, then drop the worker stream. The close runs
+    // alongside, so neither a stalled worker nor a slow client holds the other.
+    let finish_worker = async move {
+        let mut undelivered = unsent.len();
+        let deliver = async {
+            for data in unsent {
+                if to_worker_tx.send(relay_input(data)).await.is_err() {
+                    break;
+                }
+                undelivered -= 1;
+            }
+        };
+        // A worker whose output is not read may stop taking input. Yield after
+        // each chunk, so that constant output cannot hold up the rest.
+        let discard_output = async {
+            while let Some(Ok(_)) = from_worker.next().await {
+                tokio::task::yield_now().await;
+            }
+        };
+        let drained = tokio::time::timeout(SSH_RELAY_DRAIN_TIMEOUT, async {
+            tokio::select! {
+                () = deliver => {}
+                () = discard_output => {}
+            }
+        })
+        .await;
+        if drained.is_err() {
+            tracing::warn!(
+                org_id = %org_id,
+                sandbox_id = %sandbox_id,
+                undelivered,
+                "SSH relay dropped client input that the worker did not take in time"
+            );
+        }
+    };
+    // Send our close frame, or the reply to the client's, then read until the
+    // client's side of the handshake ends. This owns the socket, so the
+    // connection ends with the handshake. After a failed read, such as a message
+    // over the size limit, it only drops the socket: a close frame would tell the
+    // client that the session ended normally.
+    let close_client = tokio::time::timeout(SSH_RELAY_WRITE_TIMEOUT, async move {
+        if !read_failed && ws_write.close().await.is_ok() {
+            while let Some(Ok(_)) = ws_read.next().await {}
+        }
+    });
+    let ((), _) = tokio::join!(finish_worker, close_client);
 
     tracing::info!(
         audit = "ssh",
@@ -360,6 +428,14 @@ async fn bridge_ssh_websocket(
         sandbox_id = %sandbox_id,
         "closed authenticated SSH WebSocket relay"
     );
+}
+
+/// A chunk of client input. Only the relay's first chunk names the sandbox.
+fn relay_input(data: Vec<u8>) -> SshRelayChunk {
+    SshRelayChunk {
+        sandbox_id: String::new(),
+        data,
+    }
 }
 
 async fn load_sandbox_guest_config(
@@ -387,12 +463,14 @@ async fn load_sandbox_guest_config(
     let effective = row.effective(PrivilegeElevation::Enabled, None);
     let generation = u64::try_from(row.generation).unwrap_or_default();
     let applied_generation = u64::try_from(row.applied_generation).unwrap_or_default();
+    let confinement_level = row.confinement_level();
     let (ssh_host_key_public, ssh_host_key_fingerprint) = row
         .guest_capabilities
         .map(|caps| (caps.ssh_host_key_public, caps.ssh_host_key_fingerprint))
         .unwrap_or((None, None));
 
     Ok(SandboxGuestConfigResponse {
+        confinement_level,
         effective,
         sandbox_override: row.sandbox_override,
         template_default: row.template_config,
@@ -420,3 +498,6 @@ async fn ensure_sandbox_owner(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;

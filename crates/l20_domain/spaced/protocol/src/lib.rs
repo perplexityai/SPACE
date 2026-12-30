@@ -91,6 +91,7 @@ pub fn allowed_guest_operations(
             LoopbackForward,
             InteractiveProcessControl,
             GuestConfig,
+            ProcessConfinement,
             // The image only allows it. The host sends a volume call to a
             // guest that also names the operation itself.
             VolumeMount,
@@ -107,7 +108,7 @@ pub fn allowed_guest_settings(
     use pplx_space_execution_spec::guest_image::QualifiedGuestAgent;
     use pplx_space_spaced_guest_protocol::proto::platform::GuestSetting::*;
     match agent {
-        QualifiedGuestAgent::LinuxV1 => &[PrivilegeElevation],
+        QualifiedGuestAgent::LinuxV1 => &[PrivilegeElevation, Confinement],
         QualifiedGuestAgent::Absent | QualifiedGuestAgent::WindowsV1 => &[],
     }
 }

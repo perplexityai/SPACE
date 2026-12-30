@@ -94,6 +94,7 @@ pub(super) async fn write(
     cancelled: tokio_util::sync::CancellationToken,
     buffers: Arc<UploadBufferPool>,
     tasks: tokio_util::task::TaskTracker,
+    resolution: super::Resolution,
 ) -> Result<WriteResponse, WriteError> {
     let first = stream
         .next()
@@ -107,8 +108,14 @@ pub(super) async fn write(
         .map_err(|_| Status::invalid_argument("invalid execution id"))?;
     let path = guest_path::normalize_for_account(&open.path, account)?;
     let owner_uid = owner.map_or_else(effective_uid, |(uid, _)| uid);
-    let WriteTarget { file, replacement } =
-        open_write_target(path.expose().into(), open.append, owner_uid, tasks.clone()).await?;
+    let WriteTarget { file, replacement } = open_write_target(
+        path.expose().into(),
+        open.append,
+        owner_uid,
+        tasks.clone(),
+        resolution,
+    )
+    .await?;
     let mut file = UploadWriter::new(file, open.append, buffers)
         .await
         .map_err(map_io_error)?;
@@ -162,6 +169,7 @@ pub(super) async fn write_batch(
     request: WriteBatchRequest,
     account: &GuestAccount,
     tasks: tokio_util::task::TaskTracker,
+    resolution: super::Resolution,
 ) -> Result<WriteBatchResponse, Status> {
     if request.entries.len() > pplx_space_guest_process::MAX_WRITE_BATCH_ENTRIES {
         return Err(Status::invalid_argument("too many write_batch entries"));
@@ -177,6 +185,7 @@ pub(super) async fn write_batch(
             entry.append,
             effective_uid(),
             tasks.clone(),
+            resolution,
         )
         .await?;
         let written = file.write_all(&entry.data).await.map_err(map_io_error);

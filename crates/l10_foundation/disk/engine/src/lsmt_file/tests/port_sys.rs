@@ -2,10 +2,11 @@
 //! file, and the error of a descriptor or a range the call cannot take.
 
 use crate::lsmt_file::sys::{
-    SysError, direct_io_open_flag, enable_direct_io, evict_page_cache, sparse_extents_are_reliable,
-    start_writeback,
+    SysError, direct_io_alignment, direct_io_open_flag, enable_direct_io, evict_page_cache,
+    sparse_extents_are_reliable, start_writeback,
 };
 use nix::errno::Errno;
+use pplx_space_test_env::disk_tempdir;
 use std::error::Error;
 use std::fs::File;
 use std::os::fd::AsFd;
@@ -167,4 +168,43 @@ fn start_writeback_reports_unsupported_for_enosys_and_eopnotsupp() {
         );
         assert!(error.is_unsupported());
     }
+}
+
+/// `direct_io_alignment` of an open file gives what `statx` gives for its path: both numbers
+/// where the kernel reports them, else nothing. Also nothing where there is no `statx` to ask: the
+/// call is not known (`ENOSYS`) or is blocked (`EPERM`).
+#[test]
+fn the_alignment_of_an_open_file_is_the_one_that_statx_reports_for_its_path() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let dir = disk_tempdir().unwrap();
+    let file = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+    let path = std::ffi::CString::new(file.path().as_os_str().as_bytes()).unwrap();
+    // `STATX_DIOALIGN`; the mask is the first word of `struct statx`, and the two numbers are
+    // at bytes 152 and 156.
+    let asked: u32 = 0x2000;
+    let mut words = [0u32; 64];
+    // SAFETY: `path` is a C string and `words` has the 256 bytes of `struct statx`, which the
+    // kernel writes. Both live through the call.
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_statx,
+            libc::AT_FDCWD,
+            path.as_ptr(),
+            0,
+            asked,
+            words.as_mut_ptr(),
+        )
+    };
+    if result != 0 {
+        let error = std::io::Error::last_os_error();
+        assert!(
+            matches!(error.raw_os_error(), Some(libc::ENOSYS | libc::EPERM)),
+            "{error}"
+        );
+        assert_eq!(direct_io_alignment(file.as_file()), None);
+        return;
+    }
+    let expected = (words[0] & asked != 0).then(|| (words[38], words[39]));
+    assert_eq!(direct_io_alignment(file.as_file()), expected);
 }

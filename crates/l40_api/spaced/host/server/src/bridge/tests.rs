@@ -347,18 +347,13 @@ async fn the_window_ends_a_relay_whose_ends_have_stopped_reading() {
     service
         .inner
         .ssh_grant
-        .begin(
-            1,
-            Some(&crate::proto::SshAccessConfig {
-                state: crate::proto::SshAccessState::Enabled as i32,
-                sandbox_id: id.clone(),
-                expires_at: Some((std::time::SystemTime::now() + window).into()),
-                user_ca_public_key: "configured".into(),
-                ..Default::default()
-            }),
-        )
-        .await
-        .expect("grant")
+        .begin(Some(&crate::proto::SshAccessConfig {
+            state: crate::proto::SshAccessState::Enabled as i32,
+            sandbox_id: id.clone(),
+            expires_at: Some((std::time::SystemTime::now() + window).into()),
+            user_ca_public_key: "configured".into(),
+            ..Default::default()
+        }))
         .commit()
         .expect("open");
     let host_socket = directory.path().join("host.sock");

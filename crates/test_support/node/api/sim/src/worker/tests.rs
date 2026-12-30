@@ -57,6 +57,7 @@ fn test_create_request(sandbox_id: &str) -> sbx::CreateRequest {
         required_environment: None,
         guest_config_json: None,
         guest_config_generation: 0,
+        warm_pool_slot: false,
     }
 }
 

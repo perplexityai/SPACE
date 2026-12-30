@@ -3,8 +3,8 @@ use crate::metrics::sandbox::api::{
     SandboxApiMetricIdentity, TemplateSelectorKind, TemplateSelectorRequest, TemplateTagShape,
 };
 use pplx_space_net_common::{
-    DomainName, EgressDefaultAction, EgressDestinationV1, EgressPolicyV1, IpCidr, NetworkPolicyV1,
-    NetworkPolicyVersion, TlsInterception, WildcardDomainName,
+    DomainName, EgressAllowV1, EgressDefaultAction, EgressDestinationV1, EgressPolicyV1, IpCidr,
+    NetworkPolicyV1, NetworkPolicyVersion, TlsInterception, WildcardDomainName,
 };
 use pplx_space_public_api_http::metrics::{ResponseKind, ResponseOrigin};
 use pplx_space_sandbox_model::SandboxId;
@@ -464,10 +464,12 @@ fn resolve_e2b_network_policy(
         allow_destinations,
         deny_destinations,
     } = parsed;
+    let allow_destinations: Vec<EgressAllowV1> =
+        allow_destinations.into_iter().map(Into::into).collect();
     let allow_destinations = if default_action == EgressDefaultAction::Deny
         && allow_destinations.iter().any(|destination| {
             matches!(
-                destination,
+                destination.destination(),
                 EgressDestinationV1::Domain(_) | EgressDestinationV1::WildcardDomain(_)
             )
         }) {
@@ -484,8 +486,9 @@ fn resolve_e2b_network_policy(
         deny_destinations
     };
 
-    let egress = EgressPolicyV1::new(default_action, allow_destinations, deny_destinations)
-        .map_err(|err| E2bApiError::bad_request(format!("invalid network policy: {err}")))?;
+    let egress =
+        EgressPolicyV1::new_with_allow(default_action, allow_destinations, deny_destinations)
+            .map_err(|err| E2bApiError::bad_request(format!("invalid network policy: {err}")))?;
 
     Ok(Some(NetworkPolicyV1 {
         version: NetworkPolicyVersion::V1,

@@ -255,6 +255,7 @@ impl GuestReadinessCoordinator {
 }
 
 struct SpacedHostServiceInner {
+    guest_config: tokio::sync::Mutex<meta::ConfigFence>,
     ssh_grant: ssh_grant::Grants,
     ssh_host_instance: uuid::Uuid,
     ssh_listening: std::sync::atomic::AtomicBool,

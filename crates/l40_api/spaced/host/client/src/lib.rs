@@ -99,6 +99,8 @@ pub struct StartProcessOptions {
     pub clean_env: bool,
     /// Caller-assigned process identity. `None` lets the guest mint one.
     pub process_id: Option<ProcessId>,
+    /// Optional sandbox acknowledgement and narrower launch policy.
+    pub confinement: Option<proto::LaunchConfinement>,
 }
 
 impl StartProcessOptions {
@@ -113,6 +115,7 @@ impl StartProcessOptions {
             background: false,
             idempotency_key: None,
             process_id: None,
+            confinement: None,
             tag: None,
             stdin: false,
             pty: None,

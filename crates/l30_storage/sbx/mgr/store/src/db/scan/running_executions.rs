@@ -19,7 +19,8 @@ pub struct RunningExecution {
 pub fn running_executions(conn: &Connection) -> Result<Vec<RunningExecution>> {
     let mut statement = conn.prepare(sql!(
         "SELECT id, node_execution_id FROM sandboxes
-         WHERE unowned_state = ?1 AND pool_template IS NULL AND node_execution_id IS NOT NULL"
+         WHERE unowned_state = ?1 AND pool_template IS NULL
+           AND unclaimed_pool_slot = 0 AND node_execution_id IS NOT NULL"
     ))?;
     let rows = statement
         .query_map([SandboxState::Started.as_str()], |row| {
