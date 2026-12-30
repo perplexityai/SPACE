@@ -24,7 +24,8 @@ use pplx_space_public_api::{
     RequestFingerprint,
 };
 use pplx_space_template_model::{
-    BuildRunId, SystemTemplate, TemplateDesiredState, TemplateId, TemplateName, TemplateTag,
+    BuildRunId, SystemTemplate, TemplateDesiredState, TemplateId, TemplateName, TemplateReference,
+    TemplateReferenceParseError, TemplateTag,
 };
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -1132,8 +1133,14 @@ pub async fn delete_template(
 
 #[derive(Debug, thiserror::Error)]
 enum TemplateBuildRequestError {
-    #[error("recipe.origin must set exactly one of from_template or from_scratch")]
+    #[error("recipe.origin must set exactly one of from_template, from_scratch, or from_oci_image")]
     OriginOneof,
+    #[error("recipe.origin.from_oci_image.image is invalid")]
+    OciImageReference(#[source] oci_spec::distribution::ParseError),
+    #[error("recipe.origin.from_oci_image.base is invalid")]
+    OciBaseReference(#[source] TemplateReferenceParseError),
+    #[error("recipe.origin.from_oci_image.base cannot pin seed to a digest or non-default tag")]
+    StockSeedSelector,
     #[error("recipe.origin.from_scratch.source must set ubuntu_minimal_cloud_squashfs")]
     ScratchSourceMissing,
     #[error("recipe.steps[{index}] must set exactly one step body")]
@@ -1213,13 +1220,17 @@ fn template_build_config_proto(config: TemplateBuildConfig) -> build_proto::reci
 fn template_build_origin_proto(
     origin: TemplateBuildOrigin,
 ) -> Result<build_proto::recipe::Origin, TemplateBuildRequestError> {
-    let kind = match (origin.from_template, origin.from_scratch) {
-        (Some(from_template), None) => build_proto::recipe::origin::Kind::FromTemplate(
+    let kind = match (
+        origin.from_template,
+        origin.from_scratch,
+        origin.from_oci_image,
+    ) {
+        (Some(from_template), None, None) => build_proto::recipe::origin::Kind::FromTemplate(
             build_proto::recipe::origin::FromTemplate {
                 base: from_template.base,
             },
         ),
-        (None, Some(from_scratch)) => {
+        (None, Some(from_scratch), None) => {
             let source = Some(template_build_source_proto(from_scratch.source)?);
             match from_scratch.guest_kernel {
                 Some(guest_kernel) => {
@@ -1238,6 +1249,34 @@ fn template_build_origin_proto(
                     build_proto::recipe::origin::FromScratch { source },
                 ),
             }
+        }
+        (None, None, Some(from_oci_image)) => {
+            let reference = from_oci_image
+                .image
+                .parse::<oci_spec::distribution::Reference>()
+                .map_err(TemplateBuildRequestError::OciImageReference)?
+                .to_string();
+            // Validate the builder's input too: normalization can move an
+            // uppercase first component from the registry into the repository.
+            reference
+                .parse::<oci_spec::distribution::Reference>()
+                .map_err(TemplateBuildRequestError::OciImageReference)?;
+            // The builder may substitute a distro-specific guest seed for any
+            // stock seed, even after the API has resolved it to a digest.
+            let base = if let Some(base) = from_oci_image.base {
+                let selector = base
+                    .parse::<TemplateReference>()
+                    .map_err(TemplateBuildRequestError::OciBaseReference)?;
+                if selector.name().as_str() == "seed" && !selector.uses_default_selector() {
+                    return Err(TemplateBuildRequestError::StockSeedSelector);
+                }
+                base
+            } else {
+                SystemTemplate::Seed.to_string()
+            };
+            build_proto::recipe::origin::Kind::FromOciImage(
+                build_proto::recipe::origin::FromOciImage { base, reference },
+            )
         }
         _ => return Err(TemplateBuildRequestError::OriginOneof),
     };

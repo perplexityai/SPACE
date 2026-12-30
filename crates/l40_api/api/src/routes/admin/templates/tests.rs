@@ -543,6 +543,103 @@ fn unpinned_scratch_template_build_request_uses_legacy_wire_variant() -> TestRes
     Ok(())
 }
 
+fn oci_template_build_request(
+    origin: serde_json::Value,
+) -> serde_json::Result<TemplateBuildRequest> {
+    serde_json::from_value(serde_json::json!({
+        "recipe": { "metadata": {}, "origin": origin }
+    }))
+}
+
+#[test]
+fn oci_template_build_request_normalizes_the_image_and_defaults_the_base() -> TestResult {
+    for (origin, expected_base, expected_reference) in [
+        (
+            serde_json::json!({ "from_oci_image": { "image": "python:3.15-slim" } }),
+            "seed",
+            "docker.io/library/python:3.15-slim",
+        ),
+        (
+            serde_json::json!({
+                "from_oci_image": { "image": "ghcr.io/acme/app:v1", "base": EXACT_SEED_BASE }
+            }),
+            EXACT_SEED_BASE,
+            "ghcr.io/acme/app:v1",
+        ),
+    ] {
+        let proto = template_build_recipe_proto(oci_template_build_request(origin)?.recipe)?;
+
+        assert_eq!(
+            proto.origin.and_then(|origin| origin.kind),
+            Some(build_proto::recipe::origin::Kind::FromOciImage(
+                build_proto::recipe::origin::FromOciImage {
+                    base: expected_base.to_string(),
+                    reference: expected_reference.to_string(),
+                }
+            ))
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn rejected_oci_image_is_not_echoed_in_the_error() -> TestResult {
+    for image in ["not a reference leak-marker", "ACME/leak-marker"] {
+        let invalid = oci_template_build_request(serde_json::json!({
+            "from_oci_image": { "image": image }
+        }))?;
+        let error = template_build_recipe_proto(invalid.recipe).expect_err("invalid image");
+        assert!(error.to_string().contains("from_oci_image.image"));
+        assert!(!error.to_string().contains("leak-marker"));
+    }
+    Ok(())
+}
+
+#[test]
+fn malformed_oci_base_is_a_recipe_error() -> TestResult {
+    let request = oci_template_build_request(serde_json::json!({
+        "from_oci_image": { "image": "python:3.15-slim", "base": "custom:bad/tag" }
+    }))?;
+    let error = template_build_recipe_proto(request.recipe).expect_err("invalid base");
+    assert!(error.to_string().contains("from_oci_image.base"));
+    Ok(())
+}
+
+#[test]
+fn oci_template_build_rejects_nondefault_stock_seed_selectors() -> TestResult {
+    for base in [
+        "seed:stable".to_owned(),
+        format!("seed@sha256:{}", "1".repeat(64)),
+    ] {
+        let request = oci_template_build_request(serde_json::json!({
+            "from_oci_image": { "image": "python:3.15-slim", "base": base }
+        }))?;
+        let error = template_build_recipe_proto(request.recipe).expect_err("stock seed selector");
+        assert!(error.to_string().contains("from_oci_image.base"));
+    }
+    Ok(())
+}
+
+#[test]
+fn template_build_request_rejects_ambiguous_origins() -> TestResult {
+    for origin in [
+        serde_json::json!({}),
+        serde_json::json!({
+            "from_template": { "base": "seed" },
+            "from_oci_image": { "image": "python:3.15-slim" }
+        }),
+    ] {
+        let request = oci_template_build_request(origin)?;
+        assert!(matches!(
+            template_build_recipe_proto(request.recipe),
+            Err(TemplateBuildRequestError::OriginOneof)
+        ));
+    }
+
+    Ok(())
+}
+
 #[test]
 fn scratch_template_build_request_rejects_malformed_guest_kernel() {
     for (version, digest) in [
