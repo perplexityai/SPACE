@@ -935,6 +935,28 @@ impl SandboxManagerService {
                 Some(probe_error) => format!("{reason}; {probe_error}"),
                 None => reason,
             };
+            if resident_mutation_outcome_unknown(&e)
+                && !matches!(
+                    vm_state,
+                    Some(VmState::Running | VmState::NotStarted | VmState::Shutdown)
+                )
+            {
+                // The resume may still thaw the VM after node-manager stopped
+                // waiting for it, and a paused or unreadable VM now says
+                // nothing about later. Leave the row `resuming` under its
+                // durable entry time: resident recovery settles it from a
+                // stable observation, or quarantines it once its bound passes.
+                tracing::warn!(
+                    sandbox_id = %sandbox.id,
+                    ?vm_state,
+                    error = %e,
+                    "resident resume outcome unknown; leaving it to resident recovery"
+                );
+                mark_sandbox_dirty(&self.db, &sandbox.id);
+                return Err(Status::unavailable(format!(
+                    "{reason}; resident recovery settles the resume"
+                )));
+            }
             finish_resident_resume_after_rpc_error(
                 &self.db,
                 &sandbox.id,
@@ -1460,8 +1482,9 @@ fn restore_resident_resume_prior_state(
 /// resume, or the rollback pause) failed with `mutation_error`, and the probe
 /// detail for its failure reason when no state was established.
 ///
-/// The first read is the single read this path has always made, and any
-/// state it returns is used as before, whatever the failure.
+/// The first read is a single read, and any state it returns is reported,
+/// whatever the failure; for an unknown outcome the resume settles only a
+/// running, not-started or shut-down VM from it.
 ///
 /// Only when that first read is unobservable, and the failure passes
 /// [`is_unavailable_without_transport_failure`], does
@@ -1470,10 +1493,11 @@ fn restore_resident_resume_prior_state(
 /// call, for example while sandbox cleanup or reset holds the sandbox, so this
 /// request did not start a change to the VM.
 ///
-/// Every other failure keeps the single read and quarantines when it is
-/// unobservable. A `DeadlineExceeded` or `Cancelled` mutation can leave this
-/// request's change running on the node after the caller stopped waiting,
-/// and `GetVmState` does not wait for it. An `Unavailable` the client made
+/// Every other failure keeps the single read. A `DeadlineExceeded` or
+/// `Cancelled` mutation can leave this request's change running on the node
+/// after the caller stopped waiting, and `GetVmState` does not wait for it;
+/// unless this read shows the VM running or gone, the resume leaves such an
+/// outcome to resident recovery. An `Unavailable` the client made
 /// itself because its transport failed may have reached the node. A
 /// `FailedPrecondition` refusal, such as an execution-fence refusal, keeps the
 /// single read because `GetVmState` checks only the sandbox ID, so an unfenced
@@ -1484,8 +1508,8 @@ fn restore_resident_resume_prior_state(
 /// transport-made, so a client-made status without a transport source is
 /// still read again. A refusal says nothing about other work on the sandbox,
 /// such as the cleanup or reset that caused it, which may still change the VM
-/// between or after the reads. A first read that answers is used as before,
-/// even though a detached mutation can still change the VM after it.
+/// between or after the reads. A first read that answers is reported even
+/// though a detached mutation can still change the VM after it.
 async fn observe_after_failed_resident_mutation(
     sandbox_id: SandboxId,
     probe_context: &'static str,
@@ -1510,6 +1534,19 @@ async fn observe_after_failed_resident_mutation(
         Ok(state) => (Some(state), None),
         Err(error) => (None, Some(format!("{first_error}; {error}"))),
     }
+}
+
+/// Whether a resident mutation that failed with `status` may still change the
+/// VM: node-manager stopped waiting for the runtime (`DeadlineExceeded`), the
+/// call was cancelled, or the client's transport failed after the request may
+/// have reached node-manager. Other failures keep their handling, including
+/// a runtime error node-manager reports as `Internal`, which it does not
+/// distinguish from an I/O failure after the request reached the VMM.
+fn resident_mutation_outcome_unknown(status: &Status) -> bool {
+    matches!(
+        status.code(),
+        tonic::Code::DeadlineExceeded | tonic::Code::Cancelled
+    ) || pplx_space_common_grpc::is_client_transport_failure(status)
 }
 
 /// Whether `status` is `Unavailable` and its source chain carries no evidence

@@ -480,45 +480,64 @@ enum Settled {
     Paused,
     /// Quarantined as a failed resident resume.
     Quarantined,
+    /// Left `resuming` for resident recovery, with no failure reason.
+    Resuming,
+    /// Recovered to `started`, with no failure reason.
+    Started,
 }
 
-/// Resume the paused pool member against `node_manager` with a one-second
-/// ready timeout, and return the caller's result and how the row settled.
-async fn resume_and_settle(node_manager: &ServedNodeManager) -> (Result<(), Status>, Settled) {
-    let scratch = tempfile::tempdir().unwrap();
-    let conn = crate::db::test_conn();
-    let sandbox_id = SandboxId::new();
-    let id = sandbox_id.to_string();
-    insert_paused_pool_member(&conn, sandbox_id, &scratch.path().to_string_lossy());
-    let service = SandboxManagerService::new_with_options(
-        conn,
-        SandboxManagerServiceOptions {
-            node_manager: node_manager.connector(),
-            ..SandboxManagerServiceOptions::for_test_in(scratch.path())
-        },
-    );
-    // A resume may wait out node-manager's whole claim wait.
-    let result = tokio::time::timeout(
-        WAIT + pplx_space_node_mgr_client::SANDBOX_CLAIM_WAIT_LIMIT,
-        service.resume(internal_request(ResumeRequest {
-            sandbox_id: id.clone(),
-            ready_timeout_secs: Some(1),
-            ..Default::default()
-        })),
-    )
-    .await
-    .expect("the resume finishes within its bound")
-    .map(drop);
-    let settled = {
-        let db = service.db_conn().unwrap();
-        let row = crate::db::get_sandbox(&db, &id).unwrap().unwrap();
-        let reason = crate::db::current_quarantine_reason_wire_value(&db, &id).unwrap();
-        if row.state == SandboxStatus::from(SandboxState::Paused) {
-            assert_eq!(row.failure_reason, None);
-            assert_eq!(reason, None);
-            Settled::Paused
-        } else {
-            assert_eq!(row.state, SandboxStatus::from(SandboxState::Quarantined));
+/// A service over one paused pool member that resumes against `node_manager`.
+struct ResumedMember {
+    service: SandboxManagerService,
+    id: String,
+    _scratch: tempfile::TempDir,
+}
+
+impl ResumedMember {
+    /// Resume the paused pool member against `node_manager` with a one-second
+    /// ready timeout, and return the caller's result.
+    async fn resume(node_manager: &ServedNodeManager) -> (Self, Result<(), Status>) {
+        let scratch = tempfile::tempdir().unwrap();
+        let conn = crate::db::test_conn();
+        let sandbox_id = SandboxId::new();
+        let id = sandbox_id.to_string();
+        insert_paused_pool_member(&conn, sandbox_id, &scratch.path().to_string_lossy());
+        let service = SandboxManagerService::new_with_options(
+            conn,
+            SandboxManagerServiceOptions {
+                node_manager: node_manager.connector(),
+                ..SandboxManagerServiceOptions::for_test_in(scratch.path())
+            },
+        );
+        // A resume may wait out node-manager's whole claim wait.
+        let result = tokio::time::timeout(
+            WAIT + pplx_space_node_mgr_client::SANDBOX_CLAIM_WAIT_LIMIT,
+            service.resume(internal_request(ResumeRequest {
+                sandbox_id: id.clone(),
+                ready_timeout_secs: Some(1),
+                ..Default::default()
+            })),
+        )
+        .await
+        .expect("the resume finishes within its bound")
+        .map(drop);
+        let member = Self {
+            service,
+            id,
+            _scratch: scratch,
+        };
+        (member, result)
+    }
+
+    fn row(&self) -> crate::db::SandboxRow {
+        self.service.lookup_sandbox(&self.id).unwrap()
+    }
+
+    fn settled(&self) -> Settled {
+        let db = self.service.db_conn().unwrap();
+        let row = crate::db::get_sandbox(&db, &self.id).unwrap().unwrap();
+        let reason = crate::db::current_quarantine_reason_wire_value(&db, &self.id).unwrap();
+        if row.state == SandboxStatus::from(SandboxState::Quarantined) {
             assert_eq!(
                 reason.as_deref(),
                 Some(
@@ -526,14 +545,33 @@ async fn resume_and_settle(node_manager: &ServedNodeManager) -> (Result<(), Stat
                         .as_str()
                 )
             );
-            Settled::Quarantined
+            return Settled::Quarantined;
         }
-    };
-    service.shutdown_token.cancel();
-    service.task_tracker.close();
-    tokio::time::timeout(WAIT, service.task_tracker.wait())
-        .await
-        .expect("service tasks stop within 30 seconds of shutdown");
+        assert_eq!(row.failure_reason, None);
+        assert_eq!(reason, None);
+        match row.state.unowned() {
+            Some(SandboxState::Paused) => Settled::Paused,
+            Some(SandboxState::Resuming) => Settled::Resuming,
+            Some(SandboxState::Started) => Settled::Started,
+            _ => panic!("unexpected settlement: {}", row.state),
+        }
+    }
+
+    async fn shut_down(self) {
+        self.service.shutdown_token.cancel();
+        self.service.task_tracker.close();
+        tokio::time::timeout(WAIT, self.service.task_tracker.wait())
+            .await
+            .expect("service tasks stop within 30 seconds of shutdown");
+    }
+}
+
+/// Resume the paused pool member against `node_manager` with a one-second
+/// ready timeout, and return the caller's result and how the row settled.
+async fn resume_and_settle(node_manager: &ServedNodeManager) -> (Result<(), Status>, Settled) {
+    let (member, result) = ResumedMember::resume(node_manager).await;
+    let settled = member.settled();
+    member.shut_down().await;
     (result, settled)
 }
 
@@ -553,13 +591,15 @@ fn vm_state_reads(node_manager: &ServedNodeManager) -> usize {
 /// Any other failure keeps the single read: a `FailedPrecondition` fence
 /// refusal, since `GetVmState` does not check the execution the resume was
 /// fenced to, a `DeadlineExceeded` resume, which can still land after later
-/// reads, and a refused-before-start mark on any code but `Unavailable`.
+/// reads and so stays `resuming` unless the read shows it ran or the VM is
+/// gone, and a refused-before-start mark on any code but `Unavailable`.
 #[tokio::test]
 async fn failed_resident_resume_settles_from_the_runtime_state() {
-    use WireVmState::{Paused, Running};
+    use WireVmState::{NotStarted, Paused, Running, Shutdown};
     let unavailable = || Status::unavailable("test resume failed");
     let refused = || Status::failed_precondition("test resume failed");
     let timed_out = || Status::deadline_exceeded("test resume failed");
+    let cancelled = || Status::cancelled("test resume failed");
     // The mark is not reserved to `Unavailable`: the shared transport
     // admission marks a `ResourceExhausted`. Only a marked `Unavailable`
     // skips the observation.
@@ -597,13 +637,24 @@ async fn failed_resident_resume_settles_from_the_runtime_state() {
             Settled::Quarantined,
             1,
         ),
-        // A timed-out resume can still thaw the VM after later reads.
+        // A timed-out resume can still thaw the VM after later reads, so a
+        // paused or unreadable VM leaves the row to resident recovery.
         (
             timed_out(),
             &[None, Some(Paused), Some(Paused)][..],
+            Settled::Resuming,
+            1,
+        ),
+        (timed_out(), &[Some(Paused)][..], Settled::Resuming, 1),
+        (cancelled(), &[None][..], Settled::Resuming, 1),
+        // A VM that is gone is affirmative evidence, whatever the failure.
+        (
+            timed_out(),
+            &[Some(NotStarted)][..],
             Settled::Quarantined,
             1,
         ),
+        (timed_out(), &[Some(Shutdown)][..], Settled::Quarantined, 1),
         // A first read that answers is used as it is.
         (unavailable(), &[Some(Paused)][..], Settled::Paused, 1),
         (
@@ -632,8 +683,91 @@ async fn failed_resident_resume_settles_from_the_runtime_state() {
             "{case}: {error:?}"
         );
         assert_eq!(settled, expected, "{case}: {error:?}");
+        if settled == Settled::Resuming {
+            assert_eq!(error.code(), Code::Unavailable, "{case}: {error:?}");
+        }
         assert_eq!(vm_state_reads(&node_manager), expected_reads, "{case}");
     }
+}
+
+/// Node-manager gave up on a resume that Firecracker had not answered within
+/// its deadline, and the VM state was unreadable too: the resume may still
+/// thaw the VM. The caller gets a retryable error and the row stays
+/// `resuming`; once the runtime answers `running`, resident recovery settles
+/// it `started` instead of the sandbox staying quarantined.
+#[tokio::test(start_paused = true)]
+async fn timed_out_resume_with_unreadable_state_recovers_to_started() {
+    use WireVmState::Running;
+    let node_manager = FakeNodeManager::default()
+        .unary("ResumeSandbox", |_: ResumeSandboxRequest| {
+            Err::<ResumeSandboxResponse, _>(Status::deadline_exceeded(
+                "Firecracker did not resume the VM within 10s",
+            ))
+        })
+        .unary(
+            "GetVmState",
+            scripted_vm_state(&[None, Some(Running), Some(Running)]),
+        )
+        .serve();
+
+    let (member, result) = ResumedMember::resume(&node_manager).await;
+
+    let error = result.expect_err("an unconfirmed resume fails");
+    assert_eq!(member.settled(), Settled::Resuming, "{error:?}");
+    assert_eq!(error.code(), Code::Unavailable, "{error:?}");
+    let service = &member.service;
+    // Until recovery settles the row, a second resume or a blocking wake is
+    // refused at once and retryably, and neither keeps the wake lock that
+    // recovery needs.
+    let retried = tokio::time::timeout(Duration::from_secs(5), async {
+        let resume = service
+            .resume(internal_request(ResumeRequest {
+                sandbox_id: member.id.clone(),
+                ..Default::default()
+            }))
+            .await
+            .map(drop);
+        let wake = service
+            .wake(internal_request(crate::proto::WakeRequest {
+                sandbox_id: member.id.clone(),
+                blocking: true,
+                ..Default::default()
+            }))
+            .await
+            .map(drop);
+        (resume, wake)
+    })
+    .await
+    .expect("callers are answered without waiting for recovery");
+    for retried in [retried.0, retried.1] {
+        assert_eq!(
+            retried.map_err(|status| status.code()),
+            Err(Code::Unavailable)
+        );
+    }
+    assert_eq!(member.settled(), Settled::Resuming);
+    let record = service
+        .recover_resident_with_probe(
+            member.row(),
+            std::path::Path::new(pplx_space_host_layout::paths::SANDBOX_RUN_DIR),
+            |id| async move {
+                crate::runtime_reconciliation::observe_vm_state(
+                    &id,
+                    "test resident recovery",
+                    &service.node_manager,
+                )
+                .await
+            },
+            |_| async { Ok(()) },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        record.outcome,
+        crate::db::StartupRecoveryOutcome::State(SandboxState::Started)
+    );
+    assert_eq!(member.settled(), Settled::Started);
+    member.shut_down().await;
 }
 
 /// Node-manager refused the resume before any of its work started, after its
@@ -725,6 +859,23 @@ fn only_an_unavailable_without_a_transport_failure_is_read_again() {
     for code in [Code::DeadlineExceeded, Code::FailedPrecondition] {
         assert!(
             !is_unavailable_without_transport_failure(&Status::new(code, "synthetic failure")),
+            "{code:?}"
+        );
+    }
+    // A client transport failure may have reached node-manager, unlike a
+    // node-made refusal; a deadline or cancellation leaves the change running.
+    use super::super::resident_mutation_outcome_unknown;
+    assert!(resident_mutation_outcome_unknown(&transport));
+    for (code, unknown) in [
+        (Code::DeadlineExceeded, true),
+        (Code::Cancelled, true),
+        (Code::Unavailable, false),
+        (Code::FailedPrecondition, false),
+        (Code::Internal, false),
+    ] {
+        assert_eq!(
+            resident_mutation_outcome_unknown(&Status::new(code, "synthetic failure")),
+            unknown,
             "{code:?}"
         );
     }

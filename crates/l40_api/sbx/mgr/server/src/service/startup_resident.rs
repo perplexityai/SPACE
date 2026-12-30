@@ -9,6 +9,20 @@ use pplx_space_sandbox_model::SandboxQuarantineReasonCode;
 
 const RESIDENT_SETUP_TIMEOUT: Duration = Duration::from_secs(11);
 const ATTESTED_SETUP_TIMEOUT: Duration = Duration::from_secs(5);
+/// Bound on replaying persisted guest config after a recovered resume; the
+/// replay is best effort, as on a completed resume.
+const GUEST_CONFIG_REPLAY_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long after entering `resuming` recovery waits for a resume whose
+/// outcome it cannot yet establish. A resume node-manager stopped waiting for
+/// can still thaw the VM later, and nothing reports when it does: until this
+/// passes, a paused, unreadable or unstable VM, or guest setup that times out,
+/// defers the row instead of settling it. Node-manager normally gives up on a
+/// resume within its 30 s claim wait and 10 s runtime deadline; its wait for
+/// the sandbox's VM gate before that deadline is unbounded, so this is a
+/// margin, not a fence. Five minutes is several sweeps past the normal bound
+/// and keeps the wait of callers retrying a resume bounded. Measured from the
+/// row's durable `state_changed_at`, so a manager restart does not extend it.
+const RESUME_OUTCOME_SETTLE_AFTER: Duration = Duration::from_secs(300);
 
 impl SandboxManagerService {
     /// Each candidate takes at most three bounded runtime probes and eleven
@@ -177,7 +191,9 @@ impl SandboxManagerService {
                 outcome: StartupRecoveryOutcome::Deferred,
             });
         };
-        {
+        // Only an unowned resume is deferred: its request is the one this
+        // manager can leave running on the node after giving up on it.
+        let resume_outcome_pending = {
             let db = self.startup_recovery_db()?;
             if !crate::db::startup_resident_witness_current(&db, &row)? {
                 return Ok(StartupRecoveryRecord {
@@ -186,7 +202,17 @@ impl SandboxManagerService {
                     outcome: StartupRecoveryOutcome::Deferred,
                 });
             }
-        }
+            row.state.is_unowned(SandboxState::Resuming)
+                && resume_outcome_may_be_pending(
+                    crate::db::read::state_changed_at_witness(&db, &row.id)?.as_deref(),
+                    jiff::Timestamp::now(),
+                )
+        };
+        let deferred = |row: SandboxRow| StartupRecoveryRecord {
+            id: row.id,
+            previous_state: row.state,
+            outcome: StartupRecoveryOutcome::Deferred,
+        };
         let mut target = SandboxState::Quarantined;
         let mut detail = "startup recovery lacks a retained runtime identity".to_string();
         match row.id.parse::<SandboxId>() {
@@ -199,7 +225,16 @@ impl SandboxManagerService {
             Ok(id) if row.has_runtime_fields() => {
                 use crate::runtime_reconciliation::observe_stable_resident_state;
                 use pplx_space_node_runtime_core::vm_state::VmState;
-                match observe_stable_resident_state(id, probe).await {
+                let observed = observe_stable_resident_state(id, probe).await;
+                if resume_outcome_pending
+                    && !matches!(
+                        observed,
+                        Ok(VmState::Running | VmState::NotStarted | VmState::Shutdown)
+                    )
+                {
+                    return Ok(deferred(row));
+                }
+                match observed {
                     // A stable pause needs no replay. Failure to reach the node
                     // is not proof of lost memory while its PID witness exists.
                     Ok(VmState::Paused) if row.state.is_unowned(SandboxState::Paused) => {
@@ -257,7 +292,38 @@ impl SandboxManagerService {
             // State observation alone does not attest runtime ownership or
             // prove required guest setup finished before the manager restarted.
             match tokio::time::timeout(RESIDENT_SETUP_TIMEOUT, prepare_resume(target)).await {
+                Ok(Ok(()))
+                    if target == SandboxState::Started
+                        && row.state.is_unowned(SandboxState::Resuming) =>
+                {
+                    // As a completed resume replays it after guest setup:
+                    // best effort, on its own budget, so a slow replay
+                    // neither defers nor quarantines a ready guest.
+                    let replay = crate::guest_config::apply_persisted_guest_config_if_present(
+                        &self.db, &row.id,
+                    );
+                    if tokio::time::timeout(GUEST_CONFIG_REPLAY_TIMEOUT, replay)
+                        .await
+                        .is_err()
+                    {
+                        tracing::warn!(sandbox_id = %row.id, "recovered resume guest config replay timed out");
+                    }
+                }
                 Ok(Ok(())) => {}
+                // A host too slow to resume in time is often too slow for
+                // guest setup too. Only a timeout or a temporarily unavailable
+                // endpoint proof defers; a refusal, such as a failed endpoint
+                // attestation (`PermissionDenied`), quarantines at once.
+                Ok(Err(error))
+                    if resume_outcome_pending
+                        && matches!(
+                            error.code(),
+                            tonic::Code::DeadlineExceeded | tonic::Code::Unavailable
+                        ) =>
+                {
+                    return Ok(deferred(row));
+                }
+                Err(_) if resume_outcome_pending => return Ok(deferred(row)),
                 Ok(Err(error)) => {
                     target = SandboxState::Quarantined;
                     // Guest status messages are untrusted, even on an attested
@@ -286,6 +352,14 @@ impl SandboxManagerService {
             self.watchdog.record_lifecycle_edge(&row.id).await;
             if target != SandboxState::Started {
                 self.snapshot_scheduler.remove_sandbox(&row.id).await;
+            } else if row.state.is_unowned(SandboxState::Resuming)
+                && row.snapshots_enabled
+                && row.pool_template.is_none()
+            {
+                // As a completed resume registers it.
+                self.snapshot_scheduler
+                    .add_sandbox(row.id.clone(), row.template.clone())
+                    .await;
             }
             mark_sandbox_dirty(&self.db, &row.id);
         }
@@ -301,12 +375,39 @@ impl SandboxManagerService {
     }
 }
 
+/// Whether a row that entered `resuming` at `entered` (its stored
+/// `state_changed_at`) did so less than [`RESUME_OUTCOME_SETTLE_AFTER`] before
+/// `now`. A missing or undecodable entry time answers `false`, so the row
+/// settles without deferral; so does one ahead of `now`, as after a backward
+/// clock step, which proves nothing about elapsed time.
+fn resume_outcome_may_be_pending(entered: Option<&str>, now: jiff::Timestamp) -> bool {
+    let Some(entered) =
+        entered.and_then(|raw| crate::db::timestamps::EpochSeconds::parse(raw).ok())
+    else {
+        return false;
+    };
+    let elapsed = now.as_second().saturating_sub(entered.get());
+    (0..RESUME_OUTCOME_SETTLE_AFTER.as_secs().cast_signed()).contains(&elapsed)
+}
+
 trait ResidentRecoveryPeer {
+    /// The guest is ready and compatible with this manager, as a resume
+    /// checks before it publishes `started`.
+    async fn require_ready(&mut self, timeout: Duration) -> Result<(), Status>;
     async fn configure(&mut self, env: &BTreeMap<String, String>) -> Result<(), Status>;
     async fn synchronize_clock(&mut self) -> Result<(), Status>;
 }
 
 impl ResidentRecoveryPeer for pplx_space_spaced_host_client::SpacedHostClient {
+    async fn require_ready(&mut self, timeout: Duration) -> Result<(), Status> {
+        let ready = self.wait_ready(timeout).await?;
+        super::activation_support::validate_ready_guest_identity(
+            ready.guest_version.as_ref(),
+            || self.get_status(),
+        )
+        .await
+    }
+
     async fn configure(&mut self, env: &BTreeMap<String, String>) -> Result<(), Status> {
         self.configure_process_env(env.clone().into_iter().collect())
             .await
@@ -337,8 +438,11 @@ async fn prepare_resident_peer<P: ResidentRecoveryPeer>(
 ) -> Result<(), Status> {
     let mut peer = tokio::time::timeout(ATTESTED_SETUP_TIMEOUT, async {
         let mut peer = connect.await?;
-        if source == SandboxState::Resuming && target == SandboxState::Started && !env.is_empty() {
-            peer.configure(env).await?;
+        if source == SandboxState::Resuming && target == SandboxState::Started {
+            peer.require_ready(ATTESTED_SETUP_TIMEOUT).await?;
+            if !env.is_empty() {
+                peer.configure(env).await?;
+            }
         }
         Ok::<_, Status>(peer)
     })

@@ -1041,7 +1041,7 @@ pub(super) async fn wait_ready_via_spaced_host(
     result
 }
 
-async fn validate_ready_guest_identity<F>(
+pub(super) async fn validate_ready_guest_identity<F>(
     guest: Option<&pplx_space_spaced_host_client::proto::VersionInfo>,
     legacy_status: impl FnOnce() -> F,
 ) -> Result<(), Status>

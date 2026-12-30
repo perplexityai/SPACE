@@ -835,9 +835,17 @@ impl SandboxManagerService {
                     )
                     .await??;
                 }
+                SandboxState::Resuming => {
+                    // Every resident resume holds this wake lock until it
+                    // settles the row, so a `resuming` row seen under it has no
+                    // live owner. Resident recovery settles it and needs this
+                    // lock; waiting here would only keep it from doing so.
+                    return Err(Status::unavailable(
+                        "sandbox resume outcome is not yet known; retry after resident recovery settles it",
+                    ));
+                }
                 SandboxState::Creating
                 | SandboxState::Pausing
-                | SandboxState::Resuming
                 | SandboxState::Checkpointing
                 | SandboxState::Suspending
                 | SandboxState::Restoring

@@ -122,6 +122,11 @@ pub fn settle_startup_resident(
              state_changed_at = ?3, updated_at = ?3 WHERE id = ?4",
         params![target.as_str(), error, timestamp, observed.id],
     )?;
+    // A recovered resume ends as a completed one does, with inactivity
+    // conditions armed for the running VM.
+    if target == SandboxState::Started && observed.state.is_unowned(SandboxState::Resuming) {
+        super::state_transitions::arm_auto_lifecycle_after_activation(&tx, &observed.id)?;
+    }
     if let StartupResidentSettlement::Quarantined {
         reason_code,
         message,
