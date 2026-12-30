@@ -96,6 +96,16 @@ fn a_process_that_proc_does_not_show_is_not_taken_as_absent() {
     assert_eq!(process_started(i32::MAX).unwrap(), None);
 }
 
+/// A `/proc` that hides processes needs a mount of its own, so the failed
+/// read is made by hand; the kernel is asked about real numbers.
+#[test]
+fn a_hidden_live_process_is_not_taken_as_absent() {
+    let hidden = || Err(io::Error::from(io::ErrorKind::NotFound));
+    let own = i32::try_from(std::process::id()).unwrap();
+    absent::<u64>(hidden(), own).unwrap_err();
+    assert_eq!(absent::<u64>(hidden(), i32::MAX).unwrap(), None);
+}
+
 /// The kernel cuts a name at 15 bytes, here in the middle of a character.
 #[test]
 fn a_name_that_is_cut_in_a_character_is_read_past() {

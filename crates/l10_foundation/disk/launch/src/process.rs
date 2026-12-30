@@ -43,15 +43,22 @@ fn unknown_to_kernel(pid: i32) -> bool {
     kill(Pid::from_raw(pid), None) == Err(Errno::ESRCH)
 }
 
+/// What a failed read of a process says: `None` when there is none.
+fn absent<T>(read: io::Result<T>, pid: i32) -> io::Result<Option<T>> {
+    match read {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if no_such(&error) && unknown_to_kernel(pid) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 /// When the process started, in the kernel's ticks since the boot, or `None`
 /// when the kernel has no such process. One that `/proc` only does not show is
 /// an error.
 pub fn process_started(pid: i32) -> io::Result<Option<u64>> {
-    match read_stat(pid) {
-        Ok(stat) => Ok(Some(state_and_start(&stat)?.1)),
-        Err(error) if no_such(&error) && unknown_to_kernel(pid) => Ok(None),
-        Err(error) => Err(error),
-    }
+    absent(read_stat(pid), pid)?
+        .map(|stat| Ok(state_and_start(&stat)?.1))
+        .transpose()
 }
 
 /// Whether the process that started at `recorded` is gone as a whole: every
