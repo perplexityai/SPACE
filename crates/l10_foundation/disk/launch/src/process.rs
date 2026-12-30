@@ -1,12 +1,13 @@
 //! Whether a process of this machine has ended, read in `/proc`.
 
-use std::ffi::OsString;
 use std::fs;
 use std::io;
 
 use nix::errno::Errno;
 use nix::sys::signal::kill;
 use nix::unistd::Pid;
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use rustix::process::{PidfdFlags, pidfd_open};
 
 /// The state and the start time in the text of `/proc/<pid>/stat`.
 pub fn state_and_start(stat: &str) -> io::Result<(&str, u64)> {
@@ -21,19 +22,6 @@ pub fn state_and_start(stat: &str) -> io::Result<(&str, u64)> {
     state
         .zip(started)
         .ok_or_else(|| io::Error::other("a process status does not parse"))
-}
-
-/// Whether the process that started at `recorded` is gone as a whole. A dead
-/// first thread is not enough: another one can still be in the kernel.
-fn gone_by(state: &str, started: u64, only_leader: bool, recorded: u64) -> bool {
-    started != recorded || (state == "Z" && only_leader)
-}
-
-/// Whether the threads listed for a process are its first one and no other.
-/// One that does not read makes the whole list not known.
-fn only_leader(threads: impl Iterator<Item = io::Result<OsString>>, pid: i32) -> io::Result<bool> {
-    let threads = threads.collect::<io::Result<Vec<_>>>()?;
-    Ok(threads == [OsString::from(pid.to_string())])
 }
 
 /// The text of `/proc/<pid>/stat`. The name in it can be cut in the middle of
@@ -66,27 +54,35 @@ pub fn process_started(pid: i32) -> io::Result<Option<u64>> {
     }
 }
 
-/// Whether the process that started at `recorded` is gone as a whole.
-/// Every error but "there is no such process" says not known.
+/// Whether the process that started at `recorded` is gone as a whole: every
+/// thread of it has exited. Every error says not known.
 pub fn process_ended(pid: i32, recorded: u64) -> io::Result<bool> {
+    let number = Some(pid)
+        .filter(|pid| *pid > 0)
+        .and_then(rustix::process::Pid::from_raw)
+        .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+    // Opened before the start time is read: if the number goes to another
+    // process in between, it is that one's start time that is read.
+    let process = match pidfd_open(number, PidfdFlags::empty()) {
+        Ok(process) => Some(process),
+        Err(rustix::io::Errno::SRCH) => return Ok(true),
+        // The number of a thread that is not the first of its process.
+        Err(rustix::io::Errno::INVAL | rustix::io::Errno::NOENT) => None,
+        Err(error) => return Err(error.into()),
+    };
     let stat = match read_stat(pid) {
         Ok(stat) => stat,
         Err(error) if no_such(&error) => return Ok(unknown_to_kernel(pid)),
         Err(error) => return Err(error),
     };
-    let (state, started) = state_and_start(&stat)?;
-    let threads = match fs::read_dir(format!("/proc/{pid}/task")) {
-        Ok(threads) => threads,
-        Err(error) if no_such(&error) => return Ok(unknown_to_kernel(pid)),
-        Err(error) => return Err(error),
-    };
-    let threads = threads.map(|thread| thread.map(|thread| thread.file_name()));
-    Ok(gone_by(
-        state,
-        started,
-        only_leader(threads, pid)?,
-        recorded,
-    ))
+    if state_and_start(&stat)?.1 != recorded {
+        return Ok(true);
+    }
+    let process = process.ok_or_else(|| io::Error::other("the number is a thread's"))?;
+    // Readable once the whole thread group has exited. A dead first thread is
+    // not enough, and the kernel answers for all of them at once.
+    let mut polled = [PollFd::new(&process, PollFlags::IN)];
+    Ok(poll(&mut polled, Some(&Timespec::default()))? > 0)
 }
 
 #[cfg(test)]

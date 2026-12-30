@@ -1,32 +1,90 @@
-use std::ffi::OsString;
 use std::io;
+
+use nix::sys::signal::Signal;
+use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
 
 use super::*;
 
 #[test]
-fn a_dead_first_thread_is_not_a_process_that_ended() {
-    assert!(!gone_by("Z", 5, false, 5));
-    assert!(gone_by("Z", 5, true, 5));
-    for state in ["D", "S", "X"] {
-        assert!(!gone_by(state, 5, true, 5), "{state}");
-    }
-    assert!(gone_by("S", 6, true, 5));
+fn a_status_is_read_past_the_name() {
     let stat = "7 (a ) b) Z 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 4242 0";
     assert_eq!(state_and_start(stat).unwrap(), ("Z", 4242));
     state_and_start("7 (a) Z 1").unwrap_err();
 }
 
+extern "C" fn wait_to_be_killed(_: *mut libc::c_void) -> *mut libc::c_void {
+    loop {
+        // SAFETY: `pause` takes nothing.
+        unsafe { libc::pause() };
+    }
+}
+
+/// Kills the forked process if a failed assertion left it: it holds the
+/// output of the test open.
+struct Forked(Pid);
+
+impl Drop for Forked {
+    fn drop(&mut self) {
+        // An error means it is already reaped, and the number not ours.
+        if waitpid(self.0, Some(WaitPidFlag::WNOHANG)) == Ok(WaitStatus::StillAlive) {
+            let _ = kill(self.0, Signal::SIGKILL);
+            let _ = waitpid(self.0, None);
+        }
+    }
+}
+
+/// A forked process whose first thread exits and whose second one stays.
+fn without_its_first_thread() -> i32 {
+    // SAFETY: the child starts one thread and ends its first one, and touches
+    // no state of the parent.
+    match unsafe { libc::fork() } {
+        0 => {
+            let mut thread = 0;
+            // SAFETY: the thread's function takes no data.
+            let created = unsafe {
+                libc::pthread_create(
+                    &raw mut thread,
+                    std::ptr::null(),
+                    wait_to_be_killed,
+                    std::ptr::null_mut(),
+                )
+            };
+            if created == 0 {
+                // SAFETY: ends this thread alone, not the process.
+                unsafe { libc::syscall(libc::SYS_exit, 0) };
+            }
+            // SAFETY: `_exit` takes a number only.
+            unsafe { libc::_exit(1) }
+        }
+        pid => {
+            assert!(pid > 0, "{}", io::Error::last_os_error());
+            pid
+        }
+    }
+}
+
 #[test]
-fn only_a_list_of_the_first_thread_alone_that_reads_says_so() {
-    let list = |threads: &[&str]| {
-        let threads: Vec<_> = threads.iter().map(|id| Ok(OsString::from(id))).collect();
-        only_leader(threads.into_iter(), 7).unwrap()
+fn a_dead_first_thread_is_not_a_process_that_ended() {
+    let pid = without_its_first_thread();
+    let forked = Forked(Pid::from_raw(pid));
+    let started = loop {
+        let stat = read_stat(pid).unwrap();
+        let (state, started) = state_and_start(&stat).unwrap();
+        if state == "Z" {
+            break started;
+        }
+        std::thread::yield_now();
     };
-    assert!(list(&["7"]));
-    assert!(!list(&["7", "8"]));
-    assert!(!list(&["8"]));
-    assert!(!list(&[]));
-    only_leader([Err(io::Error::other("no read"))].into_iter(), 7).unwrap_err();
+    assert!(!process_ended(pid, started).unwrap());
+    assert!(process_ended(pid, started + 1).unwrap());
+
+    kill(forked.0, Signal::SIGKILL).unwrap();
+    // Not reaped yet: the threads are gone and the number is still taken.
+    while !process_ended(pid, started).unwrap() {
+        std::thread::yield_now();
+    }
+    waitpid(forked.0, None).unwrap();
+    assert!(process_ended(pid, started).unwrap());
 }
 
 /// `/proc` has no entry 0, while `kill(0, ..)`, which asks after the group of
@@ -54,7 +112,10 @@ fn a_name_that_is_cut_in_a_character_is_read_past() {
                 .parse()
                 .unwrap();
             let started = process_started(id).unwrap().unwrap();
-            assert!(!process_ended(id, started).unwrap());
+            // A thread is not a process that this can answer for, but a
+            // start that is not its own still says the recorded one is gone.
+            process_ended(id, started).unwrap_err();
+            assert!(process_ended(id, started + 1).unwrap());
         })
         .unwrap();
     ran.join().unwrap();

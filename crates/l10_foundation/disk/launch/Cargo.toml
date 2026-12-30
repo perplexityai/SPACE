@@ -16,7 +16,7 @@ uuid = { workspace = true, features = ["serde"] }
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = { workspace = true }
 nix = { workspace = true, features = ["signal", "user"] }
-rustix = { workspace = true, features = ["fs", "net"] }
+rustix = { workspace = true, features = ["event", "fs", "net", "process"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
