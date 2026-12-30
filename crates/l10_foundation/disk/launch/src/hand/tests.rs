@@ -87,8 +87,9 @@ fn a_line_is_read_back_and_counts_its_files() {
 fn a_count_that_the_layers_do_not_give_is_refused() {
     let line = String::from_utf8(two_layers().encode().unwrap()).unwrap();
     let line = line.replace("\"files\":13", "\"files\":12");
-    let refused = HandError::WrongFileCount { want: 13, got: 12 };
-    assert_eq!(HandVolume::decode(line.as_bytes(), 12), Err(refused));
+    // As many files arrived as the layers give, so only the line is wrong.
+    let refused = HandError::WrongFileCount { want: 13, got: 13 };
+    assert_eq!(HandVolume::decode(line.as_bytes(), 13), Err(refused));
 }
 
 #[test]

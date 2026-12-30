@@ -28,3 +28,25 @@ fn only_a_list_of_the_first_thread_alone_that_reads_says_so() {
     assert!(!list(&[]));
     only_leader([Err(io::Error::other("no read"))].into_iter(), 7).unwrap_err();
 }
+
+/// The kernel cuts a name at 15 bytes, here in the middle of a character.
+#[test]
+fn a_name_that_is_cut_in_a_character_is_read_past() {
+    let ran = std::thread::Builder::new()
+        .name("abcdefghijklmn\u{e9}".to_owned())
+        .spawn(|| {
+            // A thread's own id reads as a process does.
+            let thread = std::fs::read_link("/proc/thread-self").unwrap();
+            let id = thread
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .parse()
+                .unwrap();
+            let started = process_started(id).unwrap().unwrap();
+            assert!(!process_ended(id, started).unwrap());
+        })
+        .unwrap();
+    ran.join().unwrap();
+}

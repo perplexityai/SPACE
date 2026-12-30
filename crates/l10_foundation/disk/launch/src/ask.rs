@@ -158,6 +158,7 @@ mod tests {
             Status::Later,
             Status::Failed,
             Status::Refused,
+            Status::Passed,
         ] {
             let answer = Answer { number: 7, status };
             assert_eq!(Answer::decode(&answer.encode()), Some(answer));

@@ -36,12 +36,31 @@ fn only_leader(threads: impl Iterator<Item = io::Result<OsString>>, pid: i32) ->
     Ok(threads == [OsString::from(pid.to_string())])
 }
 
+/// The text of `/proc/<pid>/stat`. The name in it can be cut in the middle of
+/// a character, and the fields that are read are all ASCII.
+fn read_stat(pid: i32) -> io::Result<String> {
+    let stat = fs::read(format!("/proc/{pid}/stat"))?;
+    Ok(String::from_utf8_lossy(&stat).into_owned())
+}
+
+/// Whether a read in `/proc/<pid>` failed for want of the process. One that is
+/// reaped while its file is open reads as `ESRCH`.
+fn no_such(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::NotFound || error.raw_os_error() == Some(libc::ESRCH)
+}
+
+/// Whether the kernel has no process of this number. A `/proc` can also hide
+/// one.
+fn unknown_to_kernel(pid: i32) -> bool {
+    kill(Pid::from_raw(pid), None) == Err(Errno::ESRCH)
+}
+
 /// When the process started, in the kernel's ticks since the boot, or `None`
 /// when there is no such process.
 pub fn process_started(pid: i32) -> io::Result<Option<u64>> {
-    match fs::read_to_string(format!("/proc/{pid}/stat")) {
+    match read_stat(pid) {
         Ok(stat) => Ok(Some(state_and_start(&stat)?.1)),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) if no_such(&error) => Ok(None),
         Err(error) => Err(error),
     }
 }
@@ -49,16 +68,17 @@ pub fn process_started(pid: i32) -> io::Result<Option<u64>> {
 /// Whether the process that started at `recorded` is gone as a whole.
 /// Every error but "there is no such process" says not known.
 pub fn process_ended(pid: i32, recorded: u64) -> io::Result<bool> {
-    let stat = match fs::read_to_string(format!("/proc/{pid}/stat")) {
+    let stat = match read_stat(pid) {
         Ok(stat) => stat,
-        // Also a `/proc` that hides it, so the kernel is asked too.
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            return Ok(kill(Pid::from_raw(pid), None) == Err(Errno::ESRCH));
-        }
+        Err(error) if no_such(&error) => return Ok(unknown_to_kernel(pid)),
         Err(error) => return Err(error),
     };
     let (state, started) = state_and_start(&stat)?;
-    let threads = fs::read_dir(format!("/proc/{pid}/task"))?;
+    let threads = match fs::read_dir(format!("/proc/{pid}/task")) {
+        Ok(threads) => threads,
+        Err(error) if no_such(&error) => return Ok(unknown_to_kernel(pid)),
+        Err(error) => return Err(error),
+    };
     let threads = threads.map(|thread| thread.map(|thread| thread.file_name()));
     Ok(gone_by(
         state,
